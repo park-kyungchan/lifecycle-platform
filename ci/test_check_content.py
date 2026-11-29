@@ -139,7 +139,7 @@ class RetiredNames(Scratch, unittest.TestCase):
 
 
 class ModelNamesAndLimits(Scratch, unittest.TestCase):
-    """Only the Lead's page form may name a model; the Lead's and report's files have byte limits."""
+    """Only the Lead's page form may name a model; the Lead's, report's and ontology-engineering's files have byte limits."""
 
     MODEL_FILE = "skills/lead/references/unit-page.md"
 
@@ -177,7 +177,8 @@ class ModelNamesAndLimits(Scratch, unittest.TestCase):
 
     def test_the_lead_skill_and_its_references_have_byte_limits(self):
         for name, limit in (("skills/lead/SKILL.md", 6500), ("skills/report/SKILL.md", 6500), ("skills/lead/references/interview.md", 8200),
-                            ("skills/lead/references/unit-page.md", 8000), ("skills/lead/references/judging.md", 8100)):
+                            ("skills/lead/references/unit-page.md", 8000), ("skills/lead/references/judging.md", 8100),
+                            ("skills/ontology-engineering/SKILL.md", 4500), ("skills/ontology-engineering/references/engine-map.md", 8000)):
             with self.subTest(name=name):
                 root = self.fixture()
                 size = len((root / "content" / name).read_bytes())

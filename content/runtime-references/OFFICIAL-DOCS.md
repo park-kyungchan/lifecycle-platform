@@ -66,9 +66,9 @@ The one route table of the corpus is the file ROUTES.md at the corpus root, `/ho
 - Context governance: which context an agent loads, from which one source, in what order — the instruction file, skills and subagents, progressive disclosure, a fresh context, evals of the instructions, one owner per policy.
 - The life cycle, stage by stage — intent, design, plan, build, test, evals, review, approval, deploy, delivery, maintenance and their measures.
 - Spec-Driven Development, the concrete method of the life cycle — what it is, its steps, a "done" that can be checked, its critiques, with Rust and with an Ontology store.
-- The Ontology in Palantir's sense — objects, links, actions, functions, interfaces, the action log, edits, indexing, query limits, the schema as code.
+- The Ontology in Palantir's sense — objects, links, actions, functions, interfaces, the action log, edits, indexing, query limits, the schema as code. Its decisions by part of the Ontology are in `/home/palantirkc/external/reference-docs/palantir/INDEX.md`, what Palantir said most recently in `/home/palantirkc/external/reference-docs/palantir/TRENDS.md`; the skill `ontology-engineering` (`/root/.agents/skills/ontology-engineering/SKILL.md`) is the method that applies them to a schema of this host's engine.
 - Rust — why Rust for code agents write, a port, a Rust diff, mutation testing, a checklist for a change.
 - Hosts and network: Tailscale — the tailnet, its devices, its access rules and its commands.
 - Vendor documentation indexes — where a vendor's own documentation starts, by publisher.
 
-A question no row answers: the catalog `/home/palantirkc/external/reference-docs/llms.txt` (one line per file), then `grep -rn '<words>' /home/palantirkc/external/reference-docs/docs/`. A route you had to find that way is reported for ROUTES.md (`CONTEXT-GOVERNANCE.md` section 5).
+A question no row answers: the catalog `/home/palantirkc/external/reference-docs/llms.txt` (one line per file), then `grep -rn '<words>' /home/palantirkc/external/reference-docs/docs/ /home/palantirkc/external/reference-docs/palantir/`. A route you had to find that way is reported for ROUTES.md (`CONTEXT-GOVERNANCE.md` section 5).

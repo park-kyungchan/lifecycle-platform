@@ -1,7 +1,7 @@
 # Public runtime guidance content
 
 Reviewed distribution source for canonical `AGENTS.md`, runtime references and
-the generic `herdr`, `lead` and `report` skill bundles. Repository source is edited through review and then installed on the host.
+the generic `herdr`, `lead`, `report` and `ontology-engineering` skill bundles. Repository source is edited through review and then installed on the host.
 This README is repository documentation, not an owned host entry.
 
 Generic Academy routing belongs to academy-platform; private teaching/reporting
@@ -24,7 +24,7 @@ The task owner separately authorizes and verifies any host installation.
 
 The owned files are `AGENTS.md`, the
 runtime references (including `ONTOLOGY-USE.md` for operational store reads
-and Lead writes) and the three generic skill bundles (the Lead's one skill is `lead`). Each reference is
+and Lead writes) and the four generic skill bundles (the Lead's one skill is `lead`). Each reference is
 self-contained and says in its first lines when it is read. Changing values
 (model names, efforts, versions, token windows, counts, dates of approvals) stay
 out of `AGENTS.md` and skill frontmatter; they belong in task STATE.
