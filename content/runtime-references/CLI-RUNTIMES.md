@@ -89,7 +89,7 @@ Do not export a hook-disable variable and do not remove an MCP server to isolate
 
 | Skill | Source |
 | --- | --- |
-| `lead`, `herdr`, `report` | `lifecycle-platform` `content/skills/` |
+| `lead`, `herdr`, `report`, `ontology-engineering` | `lifecycle-platform` `content/skills/` |
 | `academy-lesson-day`, `academy-dailyrecord-authoring`, `academy-prestudy-review` | `academy-platform` `content/skills/` |
 | Account-synced, marketplace and built-in skills | Their CLI or vendor; changed only through that CLI |
 

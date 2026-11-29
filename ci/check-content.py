@@ -127,6 +127,8 @@ if core > CORE_TERM_LIMIT:
     fail("core_terms_over_limit", "AGENTS.md", f"{core} entries, limit {CORE_TERM_LIMIT}: remove one before adding one; `ap status --term` answers a term of the store")
 LIMITS = [("AGENTS.md", AGENTS_BYTE_LIMIT), ("skills/lead/SKILL.md", SKILL_BYTE_LIMIT), ("skills/report/SKILL.md", SKILL_BYTE_LIMIT)]
 LIMITS += [(f"skills/lead/references/{n}.md", limit) for n, limit in LEAD_REFERENCE_LIMITS.items()]
+# The method of a schema decision of the Ontology engine and its table of the engine's constructs.
+LIMITS += [("skills/ontology-engineering/SKILL.md", 4500), ("skills/ontology-engineering/references/engine-map.md", 8000)]
 for path, limit in LIMITS:
     used = len(texts.get(path, "").encode())
     if used > limit:
