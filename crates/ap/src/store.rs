@@ -25,11 +25,12 @@ pub use generated::work;
 pub const REFUSED: &str = "store_refused";
 const RETRIES: usize = 5;
 const WAIT: Duration = Duration::from_millis(200);
-/// Objects asked per search page. Every answer of `ont` must fit `host::ANSWER_LIMIT` (8 MiB): one head is
-/// at most the engine's 65,536 canonical bytes plus about 1.1 KB of field wrappers and metadata, so
-/// 100 heads (at most ~6.7 MB) fit with the envelope; `search_bulk` starts at `BULK_PAGE` and halves on
-/// `output_too_large` down to `PAGE` (and down to 1 if ever needed).
-pub const PAGE: u64 = 100;
+/// Objects asked per default search page (`ap request`, `ap intent`): 15 heads of up to 65,536
+/// canonical bytes plus wrappers stay under 1 MiB even for worst-case request objects.
+pub const PAGE: u64 = 15;
+/// Objects asked per search page for `ap status` and `ap measure` scans (fits well within
+/// `host::ANSWER_LIMIT` of 8 MiB: 100 * 66.6 KB = 6.7 MB).
+pub const STATUS_PAGE: u64 = 100;
 /// Starting page size for bulk reads of compact objects (`review`, `run`, `unit`, etc.); adaptive halving
 /// prevents any page from overflowing `host::ANSWER_LIMIT`.
 pub const BULK_PAGE: u64 = 1_000;
@@ -676,6 +677,18 @@ pub fn search_seen(
     seen: &mut Seen,
 ) -> Result<Vec<Found>, Failure> {
     search_paged(s, store, kind, all, PAGE, seen)
+}
+/// `search_seen` with an explicit starting page size (`STATUS_PAGE` or `BULK_PAGE`), adaptively
+/// halving on `output_too_large`.
+pub fn search_limit(
+    s: &mut impl System,
+    store: Option<&str>,
+    kind: &str,
+    all: Vec<Value>,
+    limit: u64,
+    seen: &mut Seen,
+) -> Result<Vec<Found>, Failure> {
+    search_paged(s, store, kind, all, limit, seen)
 }
 /// Bulk `search`: starts at `BULK_PAGE` (1,000 objects per page) and adaptively halves the page limit
 /// if `ont` exceeds `host::ANSWER_LIMIT` (`output_too_large`), eliminating subprocess storms while

@@ -163,7 +163,17 @@ fn list(
     name: &str,
     all: Vec<Value>,
 ) -> Result<Vec<Found>, Failure> {
-    at(store::search(s, store, kind, all), name)
+    at(
+        store::search_limit(
+            s,
+            store,
+            kind,
+            all,
+            store::STATUS_PAGE,
+            &mut Seen::default(),
+        ),
+        name,
+    )
 }
 fn text(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
@@ -356,7 +366,7 @@ fn overview(s: &mut impl System, store: Option<&str>, remote: bool) -> Result<Va
     let mut seen = Seen::default();
     let unrouted = vec![eq("status", "current"), eq("route", "unrouted")];
     let mut requests = at(
-        store::search_seen(s, store, "request", unrouted, &mut seen),
+        store::search_limit(s, store, "request", unrouted, store::STATUS_PAGE, &mut seen),
         "requests",
     )?;
     let (Some(now), Some(schema)) = (seen.now, seen.schema) else {
@@ -655,7 +665,14 @@ struct Facts {
 fn facts(s: &mut impl System, store: Option<&str>, remote: bool) -> Result<Facts, Failure> {
     let mut seen = Seen::default();
     let mut units = at(
-        store::search_seen(s, store, "unit", vec![any("state", &UNITS)], &mut seen),
+        store::search_limit(
+            s,
+            store,
+            "unit",
+            vec![any("state", &UNITS)],
+            store::STATUS_PAGE,
+            &mut seen,
+        ),
         "units",
     )?;
     let now = seen

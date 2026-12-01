@@ -146,7 +146,9 @@ pub(super) fn flow(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
     let mut looks: BTreeMap<String, Vec<Look>> = BTreeMap::new();
     if merged > 0 {
         let filter = json!({"all": [{"eq": ["kind", "page"]}, {"eq": ["status", "closed"]}]});
-        for (key, r) in store::search_every_where(s, st, "review", Some(filter), store::PAGE)?.0 {
+        for (key, r) in
+            store::search_every_where(s, st, "review", Some(filter), store::STATUS_PAGE)?.0
+        {
             let unit = r["unit"]["native_key"]
                 .as_str()
                 .filter(|u| mine.contains(u));
