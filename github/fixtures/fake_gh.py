@@ -7,7 +7,8 @@ appended to FAKE_GH_LOG as one JSON line: its arguments, its body, and the files
 time of the call. Faults, in the state's "faults": "fail_write" (the k-th call that is not a GET answers 422),
 "fail_get" (a GET whose path ends with a key answers that key's status), "ignore_write" (a write whose path
 ends with one of these answers success and changes nothing), "strict_delete" (a DELETE of a feature that is
-off answers 422).
+off answers 422). A repository's Actions secrets are its "actions_secrets" (names only, none when absent; the fake
+holds no value), and "actions_secrets_total" overrides the total_count of their list.
 """
 import json
 import os
@@ -126,6 +127,17 @@ def handle(state, method, path, body):
             state["next_ruleset_id"] += 1
             repo["rulesets"].append(created)
             raise Reply(201, ruleset_full(name, created))
+    elif rest == "/actions/secrets":
+        if method == "GET":
+            names = repo.get("actions_secrets", [])
+            raise Reply(200, {"total_count": repo.get("actions_secrets_total", len(names)),
+                              "secrets": [{"name": n, "created_at": "2026-01-01T00:00:00Z",
+                                           "updated_at": "2026-01-01T00:00:00Z"} for n in names]})
+    elif rest.startswith("/actions/secrets/"):
+        name = rest[len("/actions/secrets/"):]
+        if method == "DELETE" and name in repo.get("actions_secrets", []):
+            repo["actions_secrets"].remove(name)
+            raise Reply(204)
     else:
         found = re.match(r"^/rulesets/(\d+)$", rest)
         match = [r for r in repo["rulesets"] if found and r["id"] == int(found.group(1))]
