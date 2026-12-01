@@ -3468,8 +3468,9 @@ fn d10_exact_calls_of_an_install() {
         launch("install-content.sh"),
         version,
         git(&["show", &format!("{tip}:content/SHA256SUMS")]),
-        // The unit files of T (R48): `deploy/` of the fake holds none.
+        // The unit files of T and from (R48): `deploy/` of the fake holds none.
         git(&["ls-tree", &tip, "deploy/"]),
+        git(&["ls-tree", &from, "deploy/"]),
         apply(
             json!({"action_type": "close_install", "request_id": format!("ap.{tip}.1.close"), "agent": "ap-deliver", "role": "deliver",
             "parameters": {"install": oid("install", &format!("act-ap.{tip}.1")), "outcome": "installed", "to": tip,
@@ -5555,7 +5556,7 @@ fn u2_each_result_of_one_file() {
 #[test]
 fn u2_a_file_whose_history_the_clone_cannot_answer_is_failed() {
     let mut w = W::new();
-    w.unit(0..=2, "a.service", "A\n");
+    w.unit(1..=2, "a.service", "A\n");
     std::fs::write(w.host("a.service"), "A by hand\n").unwrap();
     // The bytes of the tip cannot be read: failed, the host's copy untouched.
     w.deploy
@@ -5587,41 +5588,51 @@ fn u2_a_file_whose_history_the_clone_cannot_answer_is_failed() {
     assert_eq!(w.systemctl(), Vec::<String>::new());
 }
 
-/// What `specs/ap/clause.md` R11 says of `ap deliver`: it installs the clause service and its timer
-/// and enables the timer. The merged files of `deploy/` are the unit files of the tip, the host has
-/// neither, and the call writes both byte for byte, reloads the manager, and enables the timer.
-// spec: specs/ap/clause.md#R11
+/// Forward timer retirement: a timer+service pair present at `base` (commit 1) and removed at
+/// `tip` (commit 2) is disabled (`systemctl disable --now`) and removed on forward install,
+/// followed by `daemon-reload`.
+// spec: specs/ap/deliver.md#R48
+// spec: specs/ap/deliver.md#R50
 #[test]
-fn r11_clause_timer_is_installed_and_enabled_by_deliver() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let service = std::fs::read_to_string(root.join("deploy/ap-clause.service")).unwrap();
-    let timer = std::fs::read_to_string(root.join("deploy/ap-clause.timer")).unwrap();
+fn forward_install_retires_removed_timer_and_restarts_ont_serve() {
     let mut w = W::new();
-    w.unit(1..=2, "ap-clause.service", &service);
-    w.unit(1..=2, "ap-clause.timer", &timer);
+    w.unit(0..=1, "old.service", "[Unit]\nDescription=old\n");
+    w.unit(0..=1, "old.timer", "[Timer]\nOnCalendar=hourly\n");
+    w.unit(
+        0..=2,
+        "ont-serve.service",
+        "[Unit]\nDescription=ont\n[Install]\nWantedBy=multi-user.target\n",
+    );
+    std::fs::write(w.host("old.service"), "[Unit]\nDescription=old\n").unwrap();
+    std::fs::write(w.host("old.timer"), "[Timer]\nOnCalendar=hourly\n").unwrap();
+    std::fs::write(
+        w.host("ont-serve.service"),
+        "[Unit]\nDescription=ont-old\n[Install]\nWantedBy=multi-user.target\n",
+    )
+    .unwrap();
+    w.unit(
+        0..=1,
+        "ont-serve.service",
+        "[Unit]\nDescription=ont-old\n[Install]\nWantedBy=multi-user.target\n",
+    );
     let (v, exit) = w.run();
     assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
     assert_eq!(
         unit_rows(&v),
         [
-            urow("ap-clause.service", "written", Value::Null),
-            urow("ap-clause.timer", "written", json!(true)),
+            urow("old.service", "removed", Value::Null),
+            urow("old.timer", "removed", Value::Null),
+            urow("ont-serve.service", "written", Value::Null),
         ]
     );
-    assert_eq!(
-        std::fs::read_to_string(w.host("ap-clause.service")).unwrap(),
-        service
-    );
-    assert_eq!(
-        std::fs::read_to_string(w.host("ap-clause.timer")).unwrap(),
-        timer
-    );
+    assert!(!std::path::Path::new(&w.host("old.service")).exists());
+    assert!(!std::path::Path::new(&w.host("old.timer")).exists());
     assert_eq!(
         w.systemctl(),
         [
+            "disable --now old.timer",
             "daemon-reload",
-            "enable --now ap-clause.timer",
-            "is-enabled ap-clause.timer"
+            "try-restart ont-serve.service"
         ]
     );
 }
@@ -5893,7 +5904,7 @@ fn u6_every_service_of_deploy_is_confined() {
                 .any(|l| l.starts_with("ProtectSystem=") && l != "ProtectSystem=full")
         );
     }
-    assert!(seen >= 7);
+    assert!(seen >= 5);
 }
 
 // ---- X the configuration files (specs/ap/deliver.md R53 to R57) ----------------------------------

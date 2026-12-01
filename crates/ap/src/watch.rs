@@ -7,7 +7,6 @@
 //! `ap watch --record-login` records the login reading the detector `login` compares with.
 pub mod accounts;
 pub mod checks;
-pub mod credit;
 pub mod detect;
 pub mod drift;
 pub mod login;
@@ -32,9 +31,8 @@ use std::{
 /// The watch directory of the host (R1); a test passes its own.
 pub const DIRECTORY: &str = "/var/lib/agent-platform/watch";
 /// The detectors in the order of a pass (R4, R20).
-pub const DETECTORS: [&str; 10] = [
+pub const DETECTORS: [&str; 9] = [
     "delivery", "login", "services", "host", "records", "accounts", "checks", "runtimes", "drift",
-    "credit",
 ];
 /// Fixed CLI flags `ap run` invokes per runtime (R26).
 pub struct RuntimeSpec {
@@ -136,7 +134,6 @@ pub fn families(detector: &str) -> Vec<String> {
         "checks" => &["main red", "dependabot", "settings"],
         "runtimes" => &["cli"],
         "drift" => &["drift", "inventory"],
-        "credit" => &credit::FAMILIES,
         _ => &[],
     };
     let mut all: Vec<String> = fixed.iter().map(|f| (*f).to_owned()).collect();
@@ -523,8 +520,7 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
             "accounts" => accounts::detect(s, now, &policy),
             "checks" => checks::detect(s, &policy),
             "runtimes" => runtimes::detect(s, member(d)),
-            "drift" => drift::detect(s, &policy),
-            _ => credit::detect(s, now, &policy),
+            _ => drift::detect(s, &policy),
         };
         readings.push((d, reading));
     }

@@ -1142,7 +1142,7 @@ fn key_accounts(
                 "is not an account directory (absolute, no `..`, no final `/`)",
             ));
         }
-        let file = value.as_str().filter(|f| crate::api::credentials_file(f));
+        let file = value.as_str().filter(|f| crate::host::credentials_file(f));
         let file = file.ok_or_else(|| {
             invalid(
                 &at,
@@ -2606,7 +2606,7 @@ impl Request {
 /// `specs/ap/api.md` R4, not the bytes of `api.key_file`, and no sign-in in the account. The key,
 /// or the word of `auth_fault` that names the fault.
 fn key_of(s: &impl System, q: &Request, file: &str, account: &str) -> Result<String, String> {
-    let read = |path: &str| crate::api::key_by(s, path, |p| s.examine_key(p));
+    let read = |path: &str| crate::host::key_by(s, path, |p| s.examine_key(p));
     let key = read(file).map_err(|f| f.detail.as_str().unwrap_or("not_found").to_owned())?;
     if let Some(batch) = &q.batch_key_file
         && read(batch).is_ok_and(|b| b == key)

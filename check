@@ -62,7 +62,7 @@ python3 -I -B ci/check-schema-use.py
 python3 -I -B ci/skips.py declared
 # Every ci/test_*.py in sorted order, but those that build their stores with the engine: each of these has a step
 # of its own after the build.
-after_build="test_lesson_replay.py test_intake_suite.py test_cases_engine.py"
+after_build="test_lesson_replay.py test_intake_suite.py"
 for test in $(cd ci && printf '%s\n' test_*.py | LC_ALL=C sort); do
   case " $after_build " in *" $test "*) continue ;; esac
   python3 -I -B -m unittest discover -s ci -p "$test"
@@ -149,16 +149,11 @@ if [ "${CI:-}" = true ] && [ "$(id -u)" != 0 ]; then
 else
   bash ontology/rehearsal.sh "$ont_bin" > /dev/null
 fi
-# The tests of `ap route`, `ap clause`, `ap resource`, `ap api`, `ap run` and `ap measure` that run the real engine (crates/ap/tests/route_engine.rs
-# and the ignored tests of crates/ap/tests/clause.rs, crates/ap/tests/resource.rs, crates/ap/tests/api.rs, crates/ap/tests/run.rs and
-# crates/ap/tests/measure.rs, ignored by the cargo test above):
-# each test binary is built once and run with
-# --ignored and the engine of $ont_bin; in CI through sudo (the engine admits only uid 0; a bare `sudo cargo test`
-# can lose rustup's toolchain). Each test copies the built ap to a file of mode 0755 of its own temporary
-# directory, owned by the user it runs as.
-engine_tests=$(cargo test --locked -p ap --test route_engine --test clause --test resource --test api --test run --test measure --no-run --message-format=json \
-  | python3 -I -B -c 'import json, sys; print("\n".join(m["executable"] for m in map(json.loads, sys.stdin) if m.get("reason") == "compiler-artifact" and m.get("executable") and m["target"]["name"] in ("route_engine", "clause", "resource", "api", "run", "measure")))')
-[ "$(printf '%s\n' "$engine_tests" | grep -c .)" = 6 ] || { echo "engine_tests_missing@check" >&2; exit 1; }
+# The tests of `ap run` and `ap measure` that run the real engine (ignored tests of crates/ap/tests/run.rs
+# and crates/ap/tests/measure.rs, ignored by the cargo test above):
+engine_tests=$(cargo test --locked -p ap --test run --test measure --no-run --message-format=json \
+  | python3 -I -B -c 'import json, sys; print("\n".join(m["executable"] for m in map(json.loads, sys.stdin) if m.get("reason") == "compiler-artifact" and m.get("executable") and m["target"]["name"] in ("run", "measure")))')
+[ "$(printf '%s\n' "$engine_tests" | grep -c .)" = 2 ] || { echo "engine_tests_missing@check" >&2; exit 1; }
 for route_tests in $engine_tests; do
   if [ "${CI:-}" = true ] && [ "$(id -u)" != 0 ]; then
     sudo env "PATH=$PATH" "ONT_BIN=$ont_bin" "CHECK_SKIPS=$CHECK_SKIPS" "$route_tests" --ignored --test-threads=1 --quiet
@@ -166,15 +161,13 @@ for route_tests in $engine_tests; do
     ONT_BIN="$ont_bin" "$route_tests" --ignored --test-threads=1 --quiet
   fi
 done
-# The tests of evals/lesson/replay, of evals/intake/run and of evals/cases build their stores with that engine (which also admits only uid 0).
+# The tests of evals/lesson/replay and of evals/intake/run build their stores with that engine (which also admits only uid 0).
 if [ "${CI:-}" = true ] && [ "$(id -u)" != 0 ]; then
   sudo env "ONT_BIN=$ont_bin" "CHECK_SKIPS=$CHECK_SKIPS" python3 -I -B -m unittest discover -s ci -p 'test_lesson_replay.py'
   sudo env "ONT_BIN=$ont_bin" "CHECK_SKIPS=$CHECK_SKIPS" python3 -I -B -m unittest discover -s ci -p 'test_intake_suite.py'
-  sudo env "ONT_BIN=$ont_bin" "CHECK_SKIPS=$CHECK_SKIPS" python3 -I -B -m unittest discover -s ci -p 'test_cases_engine.py'
 else
   ONT_BIN="$ont_bin" python3 -I -B -m unittest discover -s ci -p 'test_lesson_replay.py'
   ONT_BIN="$ont_bin" python3 -I -B -m unittest discover -s ci -p 'test_intake_suite.py'
-  ONT_BIN="$ont_bin" python3 -I -B -m unittest discover -s ci -p 'test_cases_engine.py'
 fi
 # The walk of `ap deliver` on the real installer scripts, with the built ap and a scratch store of the same
 # engine; it kills real processes under one temporary directory. Skipped, saying so, under CI=true.

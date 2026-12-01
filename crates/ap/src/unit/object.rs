@@ -4,12 +4,12 @@
 use super::drive::{protected, protected_tree};
 use super::render::{self, Role};
 use crate::host::{Failure, Host, LIMIT, System, error, fail, new_session_id};
-use crate::review::{Reading, WRITE_SET_FORMS, outside, write_set_pattern};
-use crate::store::work::{self, Id, ObjectType, actions, objects, properties, values};
+use crate::review::{Reading, WRITE_SET_FORMS, write_set_pattern};
+use crate::store::work::{self, Id, ObjectType, actions, objects, values};
 use crate::store::{self, Actor, at, bad, shaped, sized};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     ffi::OsString,
     io::{Read, Seek, SeekFrom, Write},
     os::unix::fs::{DirBuilderExt, PermissionsExt},
@@ -18,8 +18,8 @@ use std::{
 };
 
 /// The first arguments that select this module; a page's path is absolute, so none is one.
-pub const WORDS: [&str; 8] = [
-    "add", "amend", "ready", "drop", "page", "defer", "undefer", "used",
+pub const WORDS: [&str; 9] = [
+    "add", "amend", "ready", "drop", "done", "page", "defer", "undefer", "used",
 ];
 /// The bound of a whole action request: the engine takes 65,536 bytes.
 const PAGE_LIMIT: usize = 60_000;
@@ -196,10 +196,9 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
     ExitCode::from(if written.is_ok() { status } else { 4 })
 }
 /// The words that have a key form besides their request form (R60).
-const KEY_FORMS: [&str; 2] = ["ready", "used"];
-/// `ap unit ready <key>` and `ap unit used <key> --evidence <text>`, each with `--store`, `--session`
-/// and `--agent` in any order (R60): the request the words stand for, applied as the request form
-/// with the same members is; no standard input is read.
+const KEY_FORMS: [&str; 3] = ["ready", "used", "done"];
+/// `ap unit ready <key>`, `ap unit used <key> --evidence <text>`, and `ap unit done <key> --evidence <text>`,
+/// each with `--store`, `--session` and `--agent` in any order (R60): no standard input is read.
 pub fn key_form(s: &mut impl System, argv: &[OsString]) -> Result<String, Box<Refusal>> {
     let refused = |f: Failure| {
         Box::new(Refusal {
@@ -214,11 +213,12 @@ pub fn key_form(s: &mut impl System, argv: &[OsString]) -> Result<String, Box<Re
     let usage = || refused(error("usage", "args"));
     let (first, rest) = argv.split_first().ok_or_else(usage)?;
     let op = *KEY_FORMS.iter().find(|w| first == **w).ok_or_else(usage)?;
-    let named: &[&'static str] = if op == "used" { &["evidence"] } else { &[] };
+    let needs_evidence = op == "used" || op == "done";
+    let named: &[&'static str] = if needs_evidence { &["evidence"] } else { &[] };
     let form = super::key_arguments(rest, named).map_err(refused)?;
     let key = form.key.clone().ok_or_else(usage)?;
     let evidence = form.named.get("evidence");
-    if op == "used" && evidence.is_none() {
+    if needs_evidence && evidence.is_none() {
         return Err(usage());
     }
     let mut r = form.request(s).map_err(refused)?;
@@ -563,33 +563,17 @@ fn read_first_word(entry: &str) -> (&str, Option<u64>) {
     (path.strip_suffix('/').unwrap_or(path), to)
 }
 /// R46: the citations of a page on the base `base` of the clone: every `read_first` entry names a path of
-/// the base, and a range inside the file; every clause a `specs` entry names is a `clause` of the store,
-/// unless its file is in the write set; every clause of the store whose test is in the write set and whose
-/// file is not is named. All failures come in one refusal. A unit without a repository is not judged.
+/// the base, and a range inside the file. A unit without a repository is not judged.
 pub(super) fn citations_judged(
     s: &mut impl System,
-    store: Option<&str>,
+    _store: Option<&str>,
     u: &Value,
     clone: &str,
     base: &str,
 ) -> Result<(), Failure> {
-    let Some(repository) = u["repository"].as_str().filter(|r| !r.is_empty()) else {
+    if u["repository"].as_str().is_none_or(str::is_empty) {
         return Ok(());
-    };
-    let set: Vec<String> = patterns(u.get("write_set"))
-        .iter()
-        .map(|p| (*p).to_owned())
-        .collect();
-    let inside = |path: &str| outside(&set, &[path]).is_empty();
-    // The clauses are indexed under the repository's current name (R55).
-    let repository = current_name(repository);
-    let property = properties::Clause::Repository.name();
-    let filter = vec![json!({"eq": [property, repository]})];
-    let found = at(
-        store::search_of::<objects::Clause>(s, store, filter),
-        "clause",
-    )?;
-    let clauses: BTreeMap<&str, &Value> = found.iter().map(|(k, f)| (k.as_str(), f)).collect();
+    }
     let mut failed: Vec<Cited> = vec![];
     let listed = |name: &str| -> Vec<(usize, &str)> {
         let all = u.get(name).and_then(Value::as_array).into_iter().flatten();
@@ -597,7 +581,7 @@ pub(super) fn citations_judged(
             .filter_map(|(i, e)| Some((i, e.as_str()?)))
             .collect()
     };
-    // (a) The first word of each `read_first` entry.
+    // The first word of each `read_first` entry.
     let mut seen: BTreeMap<String, Option<Node>> = BTreeMap::new();
     let mut counted: BTreeMap<String, u64> = BTreeMap::new();
     for (i, entry) in listed("read_first") {
@@ -623,56 +607,6 @@ pub(super) fn citations_judged(
                 field,
                 entry: entry.to_owned(),
                 test: None,
-            });
-        }
-    }
-    // (b) The clauses the entries `<path>#R<n>` of `specs` name.
-    let specs = listed("specs");
-    for (i, entry) in &specs {
-        let Some((path, rule)) = entry.rsplit_once('#') else {
-            continue;
-        };
-        let numbered = (rule.strip_prefix('R'))
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()));
-        let named = numbered && path.starts_with("specs/") && path.ends_with(".md");
-        let key = crate::clause::key(repository, path, rule);
-        if named && !inside(path) && !clauses.contains_key(key.as_str()) {
-            let field = format!("specs.{i}");
-            failed.push(Cited {
-                code: "clause_missing",
-                field,
-                entry: (*entry).to_owned(),
-                test: None,
-            });
-        }
-    }
-    // (c) The clauses whose test is written and whose file is not, each named by an entry.
-    let names: BTreeSet<&str> = specs.iter().map(|(_, e)| *e).collect();
-    for (key, fields) in &clauses {
-        let unreadable = || error("store_answer_unreadable", "clause");
-        let path = fields["path"].as_str().ok_or_else(unreadable)?;
-        let tests = fields["tests"].as_array().ok_or_else(unreadable)?;
-        let written = |t: &&str| t.rsplit_once(':').is_some_and(|(p, _)| inside(p));
-        let test = tests.iter().filter_map(Value::as_str).find(written);
-        let rule = key.rsplit_once('#').map_or("", |(_, r)| r);
-        // `<path>#R<n>` of the clause, or an entry without `#` that is its file or a directory holding it.
-        let holds = |e: &&str| {
-            let dir = e.strip_suffix('/').unwrap_or(e);
-            !e.contains('#')
-                && !dir.is_empty()
-                && path
-                    .strip_prefix(dir)
-                    .is_some_and(|t| t.is_empty() || t.starts_with('/'))
-        };
-        let named = names.contains(format!("{path}#{rule}").as_str()) || names.iter().any(holds);
-        if let (false, false, Some(test)) = (inside(path), named, test) {
-            let entry = (*key).to_owned();
-            let field = "specs".to_owned();
-            failed.push(Cited {
-                code: "clause_unnamed",
-                field,
-                entry,
-                test: Some(test.to_owned()),
             });
         }
     }
@@ -827,7 +761,6 @@ fn add_action(p: &Value) -> Result<actions::AddUnit, Failure> {
         acceptance: checks_of(p, |check, kind| actions::AddUnitAcceptance { check, kind })?,
         branch: text_of(p, "branch"),
         class: required(class, "class")?,
-        clauses: ids_of(p, "clauses"),
         depends_delivered: ids_of(p, "depends_delivered"),
         depends_on: ids_of(p, "depends_on"),
         estimate_lines: number_of(p, "estimate_lines"),
@@ -881,7 +814,6 @@ fn amend_action(p: &Value) -> Result<actions::AmendUnit, Failure> {
             .get("class")
             .map(|_| required(class, "class"))
             .transpose()?,
-        clauses: ids_of(p, "clauses"),
         depends_delivered: ids_of(p, "depends_delivered"),
         depends_on: ids_of(p, "depends_on"),
         estimate_lines: number_of(p, "estimate_lines"),
@@ -940,6 +872,14 @@ fn undefer_action(p: &Value) -> Result<actions::UndeferUnit, Failure> {
 fn use_action(p: &Value) -> Result<actions::RecordUse, Failure> {
     Ok(actions::RecordUse {
         evidence: required(text_of(p, "evidence"), "evidence")?,
+        unit: required(id_member(p, "unit"), "unit")?,
+    })
+}
+/// The request of `complete_unit` from its parameters.
+fn complete_action(p: &Value) -> Result<actions::CompleteUnit, Failure> {
+    Ok(actions::CompleteUnit {
+        evidence: required(text_of(p, "evidence"), "evidence")?,
+        intent: id_member(p, "intent"),
         unit: required(id_member(p, "unit"), "unit")?,
     })
 }
@@ -1096,27 +1036,6 @@ fn keys(
     }
     p.insert(k.into(), json!(ids));
 }
-/// The clauses the entries `<path>#R<n>` of `specs` name in the unit's own `repository`, each once, in the
-/// entries' order, as references of type `clause` (R43); none without a repository.
-fn named_clauses(repository: Option<&str>, specs: Option<&Value>) -> Vec<Value> {
-    let Some(repository) = repository.filter(|r| !r.is_empty()) else {
-        return vec![];
-    };
-    let mut keys: Vec<String> = vec![];
-    let entries = specs.and_then(Value::as_array).into_iter().flatten();
-    for e in entries.filter_map(Value::as_str) {
-        let Some((path, rule)) = e.rsplit_once('#') else {
-            continue;
-        };
-        let numbered = (rule.strip_prefix('R'))
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()));
-        let key = crate::clause::key(repository, path, rule);
-        if numbered && path.starts_with("specs/") && path.ends_with(".md") && !keys.contains(&key) {
-            keys.push(key);
-        }
-    }
-    keys.iter().map(|k| id::<objects::Clause>(k)).collect()
-}
 /// The size of the action request as it is sent (R8): the request of the op `op` for the checked parameters `p`.
 fn page_size(call: &work::Call, op: &str, p: &Value) -> Result<(), Failure> {
     let size = match op {
@@ -1126,6 +1045,7 @@ fn page_size(call: &work::Call, op: &str, p: &Value) -> Result<(), Failure> {
         "defer" => store::request_bytes(call, &defer_action(p)?),
         "undefer" => store::request_bytes(call, &undefer_action(p)?),
         "used" => store::request_bytes(call, &use_action(p)?),
+        "done" => store::request_bytes(call, &complete_action(p)?),
         _ => {
             let unit = id_member(p, "unit");
             let ready = actions::ReadyUnit {
@@ -1158,7 +1078,7 @@ fn members(op: &str) -> String {
         "amend" => format!("unit {PAGE}"),
         "ready" => "unit".into(),
         "defer" | "undefer" => "unit by".into(),
-        "used" => "unit evidence".into(),
+        "used" | "done" => "unit evidence".into(),
         _ => "unit reason".into(),
     }
 }
@@ -1207,7 +1127,7 @@ fn write(
             let by = id::<objects::Request>(by.unwrap_or_default());
             (json!({"unit": id::<objects::Unit>(key), "by": by}), vec![])
         }
-        "used" => {
+        "used" | "done" => {
             let evidence = sized(&r["evidence"], "evidence", EVIDENCE_BYTES);
             let evidence = b.text(evidence, r.get("evidence"), EVIDENCE_BYTES);
             let evidence = evidence.unwrap_or_default();
@@ -1229,13 +1149,6 @@ fn write(
     };
     let rid = format!("{}-{op}", rid.unwrap_or_default());
     let call = actor.call(rid.clone());
-    // The clauses the page names and the digest of the page as the action leaves it (R42, R43): for `add` from
-    // the request; for `amend` the clauses the request alone names and a digest of its length, until the read.
-    let names_clauses = r.get("specs").is_some() || r.get("repository").is_some();
-    let clauses = named_clauses(p["repository"].as_str(), p.get("specs"));
-    if (op == "add" && !clauses.is_empty()) || (op == "amend" && names_clauses) {
-        p["clauses"] = json!(clauses);
-    }
     match op {
         "add" => p["page_digest"] = json!(render::page_digest(key, &p)),
         "amend" => p["page_digest"] = json!("0".repeat(64)),
@@ -1255,8 +1168,8 @@ fn write(
     if op == "add" {
         plain_writes_protected(p["class"].as_str(), &patterns(p.get("write_set")))?;
     }
-    // `amend`, `drop`, `defer`, `undefer` and `used` of a unit the store does not have: the actions would
-    // answer another refusal.
+    // `amend`, `drop`, `defer`, `undefer`, `used` and `done` of a unit the store does not have:
+    // the actions would answer another refusal.
     let mut revision = None;
     // The unit as the op leaves it, for the routing map's tests (`specs/ap/routing.md` R3).
     let mut routed = p.clone();
@@ -1266,6 +1179,9 @@ fn write(
             return Err(error("unknown_unit", "unit"));
         };
         revision = Some(read);
+        if op == "done" && stored["lane"] == "objective" && !stored["intent"].is_null() {
+            p["intent"] = stored["intent"].clone();
+        }
         // The class and the write set the unit would have: the request's where it gives them (R39).
         if op == "amend" && (r.get("class").is_some() || r.get("write_set").is_some()) {
             let class = p.get("class").unwrap_or(&stored["class"]);
@@ -1277,10 +1193,6 @@ fn write(
             let mut page = stored.clone();
             for (k, v) in p.as_object().into_iter().flatten() {
                 page[k] = v.clone();
-            }
-            if names_clauses {
-                let named = named_clauses(page["repository"].as_str(), page.get("specs"));
-                p["clauses"] = json!(named);
             }
             p["page_digest"] = json!(render::page_digest(key, &page));
             page_size(&call, op, &p)?;
@@ -1317,6 +1229,7 @@ fn write(
         "defer" => (defer_action(&p)).and_then(|a| store::apply_action(s, store, &call, &a)),
         "undefer" => (undefer_action(&p)).and_then(|a| store::apply_action(s, store, &call, &a)),
         "used" => (use_action(&p)).and_then(|a| store::apply_action(s, store, &call, &a)),
+        "done" => (complete_action(&p)).and_then(|a| store::apply_action(s, store, &call, &a)),
         _ => (drop_action(&p)).and_then(|a| store::apply_action(s, store, &call, &a)),
     };
     let applied = match at(applied, op) {
@@ -1327,8 +1240,8 @@ fn write(
     };
     *after = Some(op.to_owned());
     let back = read_back(s, store, key)?;
-    if ["defer", "undefer", "used"].contains(&op) {
-        // The deferral and the use answer the unit, the outcome and the state as read back (R50).
+    if ["defer", "undefer", "used", "done"].contains(&op) {
+        // The deferral, completion and use answer the unit, the outcome and the state as read back (R50).
         return Ok(json!({"unit": key, "outcome": applied.outcome, "state": back["state"]}));
     }
     let mut answer = json!({"unit": key, "outcome": applied.outcome, "state": back["state"],
@@ -1495,7 +1408,7 @@ fn design_reviewed(s: &mut impl System, store: Option<&str>, u: &Value) -> Resul
         _ => return Err(fail("design_missing", "unit", json!({"intent": intent}))),
     };
     let reviewed = read["plan_design"].as_str();
-    let now = design_record(path)
+    let now = design_record_in(s, path)
         .ok()
         .map(|r| crate::host::digest(r.as_bytes()));
     match (now, reviewed) {
@@ -1506,6 +1419,37 @@ fn design_reviewed(s: &mut impl System, store: Option<&str>, u: &Value) -> Resul
             json!({"design": path, "reviewed": reviewed}),
         )),
     }
+}
+/// Read a design record from either an absolute host path (`/...`) or a repo-relative Git spec
+/// (`<owner>/<repo>:<path>` or `<owner>/<repo>:<path>@<sha>`).
+pub(super) fn design_record_in(s: &mut impl System, path: &str) -> Result<String, &'static str> {
+    if path.starts_with('/') {
+        return design_record(path);
+    }
+    let Some((repo, rest)) = path.split_once(':') else {
+        return Err("unreadable");
+    };
+    let (rel_path, rev) = match rest.rsplit_once('@') {
+        Some((p, sha))
+            if (7..=40).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            (p, sha)
+        }
+        _ => (rest, "origin/main"),
+    };
+    if rel_path.is_empty()
+        || rel_path.starts_with('/')
+        || rel_path.split('/').any(|c| c == ".." || c.is_empty())
+    {
+        return Err("unreadable");
+    }
+    let clone = clone_of(s, repo).map_err(|_| "absent")?;
+    let spec = format!("{rev}:{rel_path}");
+    let out = crate::review::git(s, &clone, &["show", &spec]).map_err(|_| "absent")?;
+    if out.len() as u64 > DESIGN_BYTES {
+        return Err("too_large");
+    }
+    Ok(out)
 }
 /// The design record at `path` (R53, `specs/ap/unit-review.md` R26): a regular file, a link as its last component
 /// not followed, valid UTF-8, at most 60,000 bytes; else the word of what it is: `absent`, `not_a_file`,

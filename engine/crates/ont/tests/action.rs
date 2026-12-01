@@ -1973,3 +1973,73 @@ fn now_is_refused_at_the_default_store() {
     let v: Value = serde_json::from_str(out.stdout.trim()).unwrap();
     assert_eq!(v["code"], "principal_not_trusted");
 }
+
+#[test]
+fn modify_object_drops_retired_properties_after_schema_upgrade() {
+    // spec: specs/ont/action.md#R117
+    let t = setup();
+    let (code, set_ans) = run_store(
+        &t,
+        &["action", "apply"],
+        &json!({
+            "action_type": "set_hold",
+            "request_id": "hold-r117",
+            "agent": "lead",
+            "parameters": {"task": task_id(), "effect": "merge", "until": "done"}
+        }),
+    );
+    assert_eq!(code, 0, "{set_ans}");
+    let hold_id = set_ans["result"]["edits"][0]["id"].clone();
+    // Upgrade schema to version 2 removing `task` property from `hold`, `task` OT, and `hold_task` link.
+    let mut v2: Value = serde_json::from_slice(FIXTURE).unwrap();
+    v2["version"] = json!(v2["version"].as_u64().unwrap() + 1);
+    v2["object_types"]["hold"]["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("task");
+    if let Some(note) = v2["object_types"].get_mut("note") {
+        note["properties"].as_object_mut().unwrap().remove("task");
+    }
+    v2["object_types"].as_object_mut().unwrap().remove("task");
+    v2["link_types"]
+        .as_object_mut()
+        .unwrap()
+        .retain(|_, l| l["from"] != "task" && l["to"] != "task");
+    v2["action_types"]
+        .as_object_mut()
+        .unwrap()
+        .retain(|k, _| k == "lift_hold");
+    for g in v2["grants"].as_array_mut().unwrap() {
+        for field in ["read", "write", "derive"] {
+            if let Some(arr) = g.get_mut(field).and_then(Value::as_array_mut) {
+                arr.retain(|x| x != "task");
+            }
+        }
+        if let Some(arr) = g.get_mut("actions").and_then(Value::as_array_mut) {
+            arr.retain(|x| x == "lift_hold");
+        }
+    }
+    install_bytes(&t, &serde_json::to_vec(&v2).unwrap());
+    // Modifying the pre-existing `hold` (which stored `task` under v1) succeeds and drops `task`.
+    let (code, lift_ans) = run_store(
+        &t,
+        &["action", "apply"],
+        &json!({
+            "action_type": "lift_hold",
+            "request_id": "lift-r117",
+            "agent": "lead",
+            "parameters": {"hold": hold_id}
+        }),
+    );
+    assert_eq!(code, 0, "{lift_ans}");
+    assert_eq!(lift_ans["result"]["outcome"], "applied");
+    let (code, got) = run_store(&t, &["get"], &json!({"id": hold_id}));
+    assert_eq!(code, 0, "{got}");
+    let fields = &got["result"]["objects"][0]["observations"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["fields"];
+    assert_eq!(fields["status"]["value"], "lifted");
+    assert!(fields.get("task").is_none());
+}

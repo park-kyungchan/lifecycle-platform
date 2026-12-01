@@ -1,7 +1,7 @@
 //! Store-owned reviews; a derived GitHub status is posted only after local checks.
 use crate::host::{
-    Failure, LIMIT, System, apply_answer, args, codes, complete_id, digest, error, fail, id,
-    json_cli, ont, parse, refused, require, text,
+    Failure, LIMIT, System, apply_answer, args, codes, complete_id, digest, error, fail, json_cli,
+    ont, parse, refused, require, text,
 };
 use serde_json::{Value, json};
 use std::{
@@ -53,15 +53,14 @@ pub(crate) fn accepting(
     r: &Value,
     repository: &str,
     head: &str,
-    task: Option<Value>,
+    _task: Option<Value>,
 ) -> Result<Vec<Value>, Failure> {
     let eq = |k: &str, v: Value| json!({"eq": [k, v]});
-    let mut all = vec![
+    let all = vec![
         eq("kind", json!("packet")),
         eq("head", json!(head)),
         eq("status", json!("closed")),
     ];
-    all.extend(task.map(|t| eq("task", t)));
     let (found, _) = objects(s, r, "review", all)?;
     let accepts = |o: &Value| {
         field(o, "verdict") == "accept"
@@ -168,26 +167,29 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
                 .ok_or_else(|| error("invalid_input", "attempt"))
         })
         .transpose()?;
-    let task_key = Path::new(text(r, "task_dir")?)
-        .file_name()
-        .and_then(|p| p.to_str())
-        .ok_or_else(|| error("invalid_input", "task_dir"))?;
-    let task = id("task", task_key);
+    let label = match r.get("task_dir") {
+        Some(_) => Path::new(text(r, "task_dir")?)
+            .file_name()
+            .and_then(|p| p.to_str())
+            .ok_or_else(|| error("invalid_input", "task_dir"))?,
+        None => r["repository"].as_str().unwrap_or("review"),
+    };
     let prompt = text(r, "prompt")?;
     let prompt_sha256 = digest(&file(s, prompt, "prompt", "review_prompt_unreadable")?);
     let kind = text(r, "kind")?;
     let head = text(r, "head")?;
-    let mut parameters = json!({"task":task,"kind":kind,"head":head,"model":text(r,"model")?,"effort":text(r,"effort")?,"prompt":prompt,"prompt_sha256":prompt_sha256});
-    for key in ["base", "repository", "pull_request", "runs"] {
+    let mut parameters = json!({"kind":kind,"head":head,"model":text(r,"model")?,"effort":text(r,"effort")?,"prompt":prompt,"prompt_sha256":prompt_sha256});
+    for key in [
+        "base",
+        "repository",
+        "pull_request",
+        "unit",
+        "intent",
+        "round",
+    ] {
         if let Some(v) = r.get(key) {
             parameters[key] = v.clone();
         }
-    }
-    if let Some(runs) = r.get("runs") {
-        let runs = runs
-            .as_array()
-            .ok_or_else(|| error("invalid_input", "runs"))?;
-        require!(runs.iter().enumerate().all(|(i,v)| complete_id(v) && v["object_type"] == "worker_run" && !runs[..i].contains(v)) => "invalid_input", "runs");
     }
     if let Some(number) = r.get("pull_request") {
         let repository = text(r, "repository")?;
@@ -197,16 +199,12 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
             return Err(fail("review_head_differs", "head", p["headRefOid"].clone()));
         }
     }
-    for run in r["runs"].as_array().into_iter().flatten() {
-        let f = fields(s, r, run, "review_run_unknown", "runs")?;
-        require!(f["task"] == task => "review_run_of_other_task", "runs");
-    }
-    let mut input = format!("{task_key}\n{kind}\n{head}\n{prompt_sha256}");
+    let mut input = format!("{label}\n{kind}\n{head}\n{prompt_sha256}");
     if let Some(attempt) = attempt {
         input.push_str(&format!("\n{attempt}"));
     }
     let request = format!("rv-start-{}", &digest(input.as_bytes())[..40]);
-    let v = apply(s, r, "start_review", request, parameters)?;
+    let v = apply(s, r, "start_unit_review", request, parameters)?;
     let edits = v["result"]["edits"]
         .as_array()
         .ok_or_else(|| error("store_answer_unreadable", "apply"))?;
@@ -260,7 +258,7 @@ pub(crate) fn close(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
         &digest(format!("{key}\n{}", report_sha256.as_str().unwrap_or("abandoned")).as_bytes())
             [..40]
     );
-    apply(s, r, "close_review", request, parameters)?;
+    apply(s, r, "close_unit_review", request, parameters)?;
     Ok(json!({"status":"closed","verdict":verdict,"report_sha256":report_sha256}))
 }
 /// Git diff options shared with the real-Git path controls.

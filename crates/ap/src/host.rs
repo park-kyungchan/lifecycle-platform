@@ -226,11 +226,9 @@ pub trait System {
         None
     }
     /// The examination of a key file or of an account's sign-in without following a link
-    /// (`specs/ap/api.md` R4, `specs/ap/run.md` R54): the one `ap run` makes before a key launch.
-    /// Its name is not `examine`, which `Api` has for `ap api batch`; a test replaces the paths
-    /// under `/etc/agent-platform/credentials/` and the owner it finds.
-    fn examine_key(&self, path: &str) -> std::io::Result<crate::api::Examined> {
-        crate::api::examine_path(path)
+    /// (`specs/ap/run.md` R54): the one `ap run` makes before a key launch.
+    fn examine_key(&self, path: &str) -> std::io::Result<Examined> {
+        examine_path(path)
     }
     /// This process's environment; `ap run` keeps only a fixed short list of it.
     fn environment(&self) -> Vec<(String, String)> {
@@ -542,6 +540,99 @@ pub(crate) fn json_cli(
         return ExitCode::from(4);
     }
     ExitCode::from(status)
+}
+
+const CREDENTIALS: &str = "/etc/agent-platform/credentials/";
+
+/// A path examined without following a link (`specs/ap/run.md` R54).
+#[derive(Clone, Copy, Debug)]
+pub struct Examined {
+    pub link: bool,
+    pub regular: bool,
+    pub uid: u32,
+    pub mode: u32,
+    /// The effective uid of this process, as `/proc/self/status` gives it.
+    pub euid: Option<u32>,
+}
+
+/// The second number of the line `Uid:` of a `/proc/<pid>/status` text: the effective uid.
+pub fn effective_uid(status: &str) -> Option<u32> {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
+/// The real examination: `lstat` of the path and the effective uid of `/proc/self/status`.
+pub fn examine_path(path: &str) -> std::io::Result<Examined> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(path)?;
+    let status = std::fs::read_to_string("/proc/self/status").ok();
+    Ok(Examined {
+        link: m.file_type().is_symlink(),
+        regular: m.file_type().is_file(),
+        uid: m.uid(),
+        mode: m.mode() & 0o7777,
+        euid: status.as_deref().and_then(effective_uid),
+    })
+}
+
+/// Whether `path` has the form of a key file: an absolute path directly under
+/// `/etc/agent-platform/credentials/`, exactly one component more, not `.` or `..`, no NUL byte.
+pub fn credentials_file(path: &str) -> bool {
+    let name = path.strip_prefix(CREDENTIALS).unwrap_or_default();
+    !(name.is_empty() || name.contains('/') || name == "." || name == ".." || name.contains('\0'))
+}
+
+fn key_unusable(reason: &str) -> Failure {
+    fail("key_unusable", "key_file", json!(reason))
+}
+
+/// Check ownership/mode and read a single-line ASCII key file (`specs/ap/run.md` R54).
+pub fn key_by(
+    s: &impl System,
+    path: &str,
+    examine: impl FnOnce(&str) -> std::io::Result<Examined>,
+) -> Result<String, Failure> {
+    let e = match examine(path) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(key_unusable("not_found"));
+        }
+        Err(_) => return Err(key_unusable("not_regular_file")),
+    };
+    if e.link || !e.regular {
+        return Err(key_unusable("not_regular_file"));
+    }
+    if e.uid != 0 && Some(e.uid) != e.euid {
+        return Err(key_unusable("owner_not_trusted"));
+    }
+    if e.mode & 0o077 != 0 {
+        return Err(key_unusable("group_or_other_access"));
+    }
+    let bytes = s.read(path).map_err(|_| key_unusable("not_found"))?;
+    let line = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+    let fits = (1..=256).contains(&line.len()) && line.iter().all(|b| (0x21..=0x7e).contains(b));
+    match fits {
+        true => String::from_utf8(line.to_vec()).map_err(|_| key_unusable("not_one_line")),
+        false => Err(key_unusable("not_one_line")),
+    }
+}
+
+pub(crate) fn print_json(value: &Value, out: bool, status: u8) -> ExitCode {
+    let written = if out {
+        writeln!(std::io::stdout(), "{value}")
+    } else {
+        writeln!(std::io::stderr(), "{value}")
+    };
+    ExitCode::from(if written.is_ok() { status } else { 4 })
+}
+
+pub(crate) fn refusal_json(e: &Failure) -> Value {
+    json!({"error": {"code": e.code, "field": e.field, "detail": e.detail}})
 }
 
 #[cfg(test)]

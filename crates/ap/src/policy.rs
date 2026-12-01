@@ -2,7 +2,7 @@
 //! effect (`specs/ap/policy.md` R12 to R16).
 use crate::host::{Answer, Failure, Host, System, error};
 use crate::unit::{drive, object, page_review, page_write, routing};
-use crate::{quota, run, work};
+use crate::{run, work};
 use serde_json::{Value, json};
 use std::{
     ffi::OsString,
@@ -12,7 +12,7 @@ use std::{
 };
 
 /// The readers, in the order the check runs them (R12).
-const READERS: [&str; 11] = [
+const READERS: [&str; 10] = [
     "models",
     "quota",
     "units",
@@ -21,7 +21,6 @@ const READERS: [&str; 11] = [
     "work",
     "check",
     "writer",
-    "api",
     "client",
     "routing",
 ];
@@ -84,7 +83,7 @@ pub fn check(s: &impl System, file: Option<&Path>) -> Result<Value, Refusal> {
         })
     };
     at("models", run::policy(&w).map(drop))?;
-    at("quota", quota::config(&w).map(drop))?;
+    at("quota", work::quota_config(&w).map(drop))?;
     // The same reading of the file as one object, for the readers of a member.
     let value = work::policy(&w).map_err(|failure| Refusal {
         reader: Some("models"),
@@ -106,7 +105,6 @@ pub fn check(s: &impl System, file: Option<&Path>) -> Result<Value, Refusal> {
     at("work", work::work(&value).map(drop))?;
     at("check", crate::check::hosts(&value).map(drop))?;
     at("writer", page_write::writer(&value).map(drop))?;
-    at("api", crate::api::config(&value).map(drop))?;
     at("client", crate::client::config(&value).map(drop))?;
     at("routing", routing::routing(&value).map(drop))?;
     let path = w.file.to_str().unwrap_or_default();

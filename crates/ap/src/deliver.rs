@@ -1629,6 +1629,9 @@ fn engine_attempt(
     let kept = engine_kept(s, c, &from_sha256);
     close(s, c, &request, p, (kept, None));
     c.rec["index"]["after"] = json!(index(s, c));
+    if outcome == "installed" {
+        restart_ont_serve(s, c);
+    }
     Ok(())
 }
 /// The installed version of the work schema, as a store's answer names it.
@@ -1790,7 +1793,18 @@ fn schema_step(s: &mut impl System, c: &mut Call, tip: &str, from: u64, to: u64)
         let detail = json!({"from": from, "to": to, "store": store});
         return Err(No("migrate_failed", detail));
     }
+    restart_ont_serve(s, c);
     Ok(())
+}
+/// Restart `ont-serve.service` when installed under `c.units` so it reloads the updated `ont`
+/// binary or schema cleanly.
+fn restart_ont_serve(s: &mut impl System, c: &Call) {
+    if matches!(
+        entry(&format!("{}/ont-serve.service", c.units)),
+        Entry::File(_)
+    ) {
+        let _ = systemctl(s, &["try-restart", "ont-serve.service"]);
+    }
 }
 /// One command of the fast-forward on a checkout (`specs/ap/deliver.md` R3): `git` with no optional
 /// lock, no hook and no automatic maintenance; the stdout of a command that exited 0 within `ms`.
@@ -2634,15 +2648,16 @@ struct Unit {
     new: bool,
 }
 /// The unit files of `to` on the host, from `base` (R48 to R51): the record's `units`, and the
-/// step's code. It changes neither the outcome nor the end.
-fn units(s: &mut impl System, c: &mut Call, base: &str, to: &str, rollback: bool) -> Value {
+/// step's code. Both forward installs and rollbacks retire unit files present in `base` that are
+/// absent from `to` (disabling and stopping removed timers and standalone services before removing
+/// their unit files). It changes neither the outcome nor the end.
+fn units(s: &mut impl System, c: &mut Call, base: &str, to: &str, _rollback: bool) -> Value {
     let dir = c.units.clone();
     let names = unit_files(s, c, to);
     let gone: Option<Vec<String>> = match &names {
-        Some(n) if rollback => {
+        Some(n) => {
             unit_files(s, c, base).map(|b| b.into_iter().filter(|x| !n.contains(x)).collect())
         }
-        Some(_) => Some(vec![]),
         None => None,
     };
     let (Some(names), Some(gone)) = (names, gone) else {
@@ -2700,13 +2715,20 @@ fn units(s: &mut impl System, c: &mut Call, base: &str, to: &str, rollback: bool
     }
     rows.sort_by(|a, b| a.name.cmp(&b.name));
     let mut failed = rows.iter().any(|r| r.result == "failed");
-    // A timer to remove is disabled and stopped before any file is written or removed; when that
-    // fails its file stays.
+    // A timer (or standalone service with no companion timer) to remove is disabled and stopped
+    // before any file is written or removed; when that fails its file stays.
+    let removed_timers: HashSet<String> = rows
+        .iter()
+        .filter(|r| r.result == "removed" && r.name.ends_with(".timer"))
+        .map(|r| r.name.trim_end_matches(".timer").to_owned())
+        .collect();
     for r in &mut rows {
-        if r.result == "removed"
-            && r.name.ends_with(".timer")
-            && systemctl(s, &["disable", "--now", &r.name]).is_none()
-        {
+        let disable_target = r.result == "removed"
+            && (r.name.ends_with(".timer")
+                || r.name
+                    .strip_suffix(".service")
+                    .is_some_and(|stem| !removed_timers.contains(stem)));
+        if disable_target && systemctl(s, &["disable", "--now", &r.name]).is_none() {
             (r.result, failed) = ("failed", true);
         }
     }
@@ -2726,10 +2748,23 @@ fn units(s: &mut impl System, c: &mut Call, base: &str, to: &str, rollback: bool
     let reloaded = changed && systemctl(s, &["daemon-reload"]).is_some();
     failed |= changed && !reloaded;
     if reloaded {
-        for r in rows
-            .iter_mut()
-            .filter(|r| r.result == "written" && r.name.ends_with(".timer"))
-        {
+        let present_timers: HashSet<String> = rows
+            .iter()
+            .filter(|r| r.result != "removed" && r.name.ends_with(".timer"))
+            .map(|r| r.name.trim_end_matches(".timer").to_owned())
+            .collect();
+        for r in rows.iter_mut().filter(|r| r.result == "written") {
+            let is_timer = r.name.ends_with(".timer");
+            let is_standalone_installable = r
+                .name
+                .strip_suffix(".service")
+                .is_some_and(|stem| !present_timers.contains(stem))
+                && r.bytes
+                    .as_deref()
+                    .is_some_and(|b| String::from_utf8_lossy(b).contains("[Install]"));
+            if !is_timer && !is_standalone_installable {
+                continue;
+            }
             if r.new {
                 let started = systemctl(s, &["enable", "--now", &r.name]).is_some();
                 let enabled = systemctl(s, &["is-enabled", &r.name])

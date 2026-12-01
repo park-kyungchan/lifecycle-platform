@@ -21,9 +21,8 @@ const PC_WINDOW: u64 = 3_600;
 /// The units `services` leaves to `delivery` and `records`.
 const COVERED: [&str; 2] = ["ap-deliver.service", "ont-backup.service"];
 /// The timers `services` reads, each with its interval in seconds (R11); `ap-work` only once installed.
-pub const TIMERS: [(&str, u64); 5] = [
+pub const TIMERS: [(&str, u64); 4] = [
     ("ap-deliver", 600),
-    ("ap-quota", 30),
     ("ont-backup", 3_600),
     ("ap-watch", 300),
     ("ap-work", 60),

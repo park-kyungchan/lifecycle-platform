@@ -2450,3 +2450,30 @@ the seven strings that name the checkout are exactly those of version 27); `ont 
 and `ont_action_list` stay within 262,144 bytes (the line `v28_mcp_bytes=`); `ontology/migrate` runs 27 28 and 26 28
 (exit 0, the store unchanged) and 28 29 (exit 2). The last line of standard output of the rehearsal is
 `v28 renamed checkout: ok`.
+
+## Version 29: atomic schema slimming and v4 primitives
+Version 28 remains pinned at
+`70797e81cdaffa23e5b6af0879724f4e62225613:ontology/work.schema.json`.
+Version 29 performs the atomic Tier B/C slimming of `work` (reducing live `ont describe` with `academy_memory@1` well
+under 180,000 bytes, >80 KB headroom under the 262,144-byte MCP limit) and adds v4 workflow primitives:
+
+1. **Retired 20 object types** (11 legacy v1–v2: `worker_run`, `decision`, `item`, `objective`, `task`, `thread`, `plan`,
+   `packet`, `report`, `board`, `memory_record`; 7 telemetry/index: `host_sample`, `check`, `clause`, `section`, `component`,
+   `case`, `instruction_file`; 2 KPI: `kpi`, `measurement`), 36 link types, 10 sources (retaining `installed_binaries` for
+   `installed_artifact`, which is referenced by historical `install` rows), 2 redundant views (`active_holds`, `reviews`),
+   5 functions (`route`, `clause`, `capacity`, `gate`, `api_spend`), 9 actions (`define_kpi`, `record_measurement`,
+   `set_kpi_target`, `set_kpi_intent`, `start_review`, `close_review`, `observe_host`, `observe_account`, `state_allowance`),
+   13 unused value types, and 2 roles (`api`, `route`).
+2. **`complete_unit` action** (Lead-only): closes non-repository units or `effect` units without `merged_commit` from
+   `ready|running|accepted|stopped` directly to `done` with `evidence` and `ended_at`.
+3. **5-Stage SDD intent support**: optional `intent.entry_mode` (`requirements_first` | `design_first`), optional
+   `intent.clarify_rounds` (`array<struct{index,round,focus}>`) paired with `clarify_intent` (repeatable multi-round
+   clarification without resetting `status`, up to 25 questions), and `amend_intent_metadata` (updating `directory`,
+   `entry_mode`, `notes`, `design`, `clarify_rounds` without resetting `confirmed` to `draft`).
+4. **Polyglot `unit_kind`**: adds `"python"` alongside `rust`, `typescript`, `script`, `schema`, `instructions`, `removal`,
+   `config`, `import`.
+5. **Engine compatibility**: `engine/specs/ont/action.md#R117` drops retired property keys during `modify_object` /
+   `set_reference` so pre-existing objects modified after `work@29` upgrade remain valid.
+
+`ontology/migrate` knows version 29 (`HIGHEST = 29`; its step is empty; `29 30` exits 2). The last line of standard output
+of the rehearsal is `v29 atomic slim: ok`.

@@ -7,7 +7,7 @@ Purpose: an agent of any CLI learns from `ap` itself which verbs it has, the req
 - R1: `ap --help` and `ap -h`, each the one argument, print the same text on standard output and exit 0: the line `Usage: ap <verb> [< request.json]`, the line `Verbs; the section is of crates/ap/README.md:`, then one line per verb the command dispatches, `  <verb>: ap <form> (README "<heading>")`, where `<form>` is the verb's request form and `<heading>` the `##` heading of `crates/ap/README.md` whose section routes to the verb's contract. Every verb the dispatch knows is listed once, and every heading named is a `##` heading of that README.
 - R2: `ap <verb> --help`, exactly these two arguments, prints that verb's own usage on standard output and exits 0, for every listed verb; `version`, which has no usage of its own, answers with its line of R1's list.
 - R3: `ap version` and `ap --version`, each the one argument, print one line `ap <Cargo package version> <40-hex commit>[-dirty]` and exit 0, with nothing on standard error; the commit is `unknown` when Git was unavailable at build time, and it is the commit of the tree the binary was built from (with `-dirty` when that tree had changes).
-- R4: Any other argument list is refused before any effect: no argument, unless `ONT_FN_NAME` names a function `ap` answers (`specs/ap/route.md`, `specs/ap/work.md`, `specs/ap/clause.md`, `specs/ap/resource.md`, `specs/ap/api.md`, `specs/ap/measure.md`), an argument `ap` dispatches no verb for (the earlier installer's verbs `install`, `doctor` and `render` among them: they were removed and are refused like any unknown verb), `--help`, `-h` or `--version` with a further argument, and `version` with a further argument other than the one `--help` of R2 (a listed verb with other arguments is that verb's to refuse). The refusal prints `{"error":{"code":"usage","field":"args"}}` and a newline on standard error, nothing on standard output, and exits 2.
+- R4: Any other argument list is refused before any effect: no argument, unless `ONT_FN_NAME` names a function `ap` answers (`specs/ap/work.md`, `specs/ap/measure.md`), an argument `ap` dispatches no verb for (including retired verbs `install`, `doctor`, `render`, `quota`, `route`, `clause`, `resource`, `api`), `--help`, `-h` or `--version` with a further argument, and `version` with a further argument other than the one `--help` of R2 (a listed verb with other arguments is that verb's to refuse). The refusal prints `{"error":{"code":"usage","field":"args"}}` and a newline on standard error, nothing on standard output, and exits 2.
 - R5: A failed write of the answer of R1 to R3 to standard output exits 4 with `{"error":{"code":"io_error","field":"stdout"}}` on standard error.
 
 ## Interface
@@ -18,22 +18,17 @@ Purpose: an agent of any CLI learns from `ap` itself which verbs it has, the req
 | --- | --- |
 | `version` | this file |
 | `run` | `specs/ap/run.md`, with `specs/ap/run-limits.md`, `specs/ap/door.md`, `specs/ap/run-object.md` and `specs/ap/policy.md` |
-| `unit` (the store forms `add`, `amend`, `ready`, `drop`, `page`, `review`, `run`, `write`, `approve`, `reject`; with a request on standard input, the case call of section "One case" of `crates/ap/README.md` and the refusal of a member `op`, `specs/ap/unit.md` R1) | `specs/ap/unit.md`, `specs/ap/unit-review.md`, `specs/ap/unit-run.md`, `specs/ap/unit-write.md` |
+| `unit` (the store forms `add`, `amend`, `ready`, `drop`, `done`, `defer`, `undefer`, `used`, `page`, `review`, `run`, `write`, `approve`, `reject`; with a request on standard input, the case call of section "One case" of `crates/ap/README.md` and the refusal of a member `op`, `specs/ap/unit.md` R1) | `specs/ap/unit.md`, `specs/ap/unit-review.md`, `specs/ap/unit-run.md`, `specs/ap/unit-write.md` |
 | `deliver` | `specs/ap/deliver.md` |
 | `request` | `specs/ap/request.md` |
 | `intent` | `specs/ap/intent.md` |
 | `status` | `specs/ap/status.md` |
-| `quota` | `specs/ap/quota.md` |
 | `work` (and `ap` with no argument as the function `horizon`) | `specs/ap/work.md` |
 | `policy` | `specs/ap/policy.md` R12 to R16 |
 | `watch` | `specs/ap/watch.md` |
 | `check` | `specs/ap/check.md` |
 | `fn` | `specs/ap/door.md` |
 | `hook` | `specs/ap/door.md` |
-| `route` (and `ap` with no argument as the function `route`) | `specs/ap/route.md` |
-| `clause` (and `ap` with no argument as the function `clause`) | `specs/ap/clause.md` |
-| `resource` (and `ap` with no argument as the functions `capacity` and `gate`) | `specs/ap/resource.md` |
-| `api` (and `ap` with no argument as the function `api_spend`) | `specs/ap/api.md` |
 | `measure` (and `ap` with no argument as the functions `cost`, `flow` and `share`) | `specs/ap/measure.md` |
 | `gate`, `review` | their sections of `crates/ap/README.md`, kept for a pull request merged by hand, whose review is recorded before delivery installs it (no specification) |
 

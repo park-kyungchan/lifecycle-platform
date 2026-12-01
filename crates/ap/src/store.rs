@@ -414,6 +414,8 @@ macro_rules! actions {
 actions!(
     draft_intent,
     amend_intent,
+    amend_intent_metadata,
+    clarify_intent,
     answer_questions,
     note_intent,
     name_lead,
@@ -424,10 +426,9 @@ actions!(
     waive_criterion,
     close_intent,
     retire_intent,
-    end_delegation
+    end_delegation,
+    complete_unit
 );
-// Schema version 17 on: the actions of `ap resource` (`specs/ap/resource.md` R5, R8).
-actions!(declare_host, observe_host, observe_account);
 /// Schema version 11 on: an action of `ap unit run`, `ap unit reject` on a unit (`start_unit`,
 /// `resume_unit`, `record_head`, `stop_unit`, `accept_unit`, `reopen_unit`, `merge_unit`), with the
 /// actor's role.

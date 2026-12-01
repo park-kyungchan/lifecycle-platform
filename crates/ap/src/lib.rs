@@ -20,8 +20,6 @@ pub mod intent;
 
 pub mod status;
 
-pub mod quota;
-
 pub mod work;
 
 pub mod policy;
@@ -31,14 +29,6 @@ pub mod watch;
 pub mod check;
 
 pub mod door;
-
-pub mod route;
-
-pub mod clause;
-
-pub mod resource;
-
-pub mod api;
 
 pub mod measure;
 

@@ -608,7 +608,7 @@ impl<S: System> System for Transport<'_, S> {
     fn git_hooks(&self) -> Option<PathBuf> {
         self.inner.git_hooks()
     }
-    fn examine_key(&self, path: &str) -> std::io::Result<crate::api::Examined> {
+    fn examine_key(&self, path: &str) -> std::io::Result<crate::host::Examined> {
         self.inner.examine_key(path)
     }
     fn environment(&self) -> Vec<(String, String)> {

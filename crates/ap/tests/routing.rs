@@ -882,21 +882,8 @@ fn routing_pass_without_the_member_reads_nothing_and_counts_a_refused_apply() {
 
 // spec: specs/ap/routing.md#R13
 #[test]
-fn routing_pass_runs_third_in_the_nightly_service() {
-    let service = include_str!("../../../deploy/ap-measure.service");
-    let steps: Vec<&str> = service
-        .lines()
-        .filter(|l| l.starts_with("ExecStart="))
-        .collect();
-    assert_eq!(
-        steps,
-        [
-            "ExecStart=-/usr/local/bin/ap measure sessions",
-            "ExecStart=-/usr/local/bin/ap measure kpis",
-            "ExecStart=/usr/local/bin/ap measure routing",
-        ]
-    );
-    // The help names the pass.
+fn routing_pass_help_names_pass() {
+    // The nightly ap-measure timer was retired in work@29; ap measure routing remains invocable directly.
     assert!(
         measure::HELP.contains("Usage: ap measure routing [--day <YYYY-MM-DD>] [--store <path>]")
     );

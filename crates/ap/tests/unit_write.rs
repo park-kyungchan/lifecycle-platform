@@ -347,19 +347,13 @@ impl F {
             .filter(|((t, _), v)| t == "review" && v["unit"]["native_key"] == key);
         all.map(|((_, k), v)| (k.clone(), v.clone())).collect()
     }
-    fn exists(&self, id: &Value) -> bool {
-        let (kind, key) = (id["object_type"].as_str(), id["native_key"].as_str());
-        matches!((kind, key), (Some(t), Some(n)) if self.objects.contains_key(&k(t, n)))
-    }
     fn start_failed(&self, p: &Value) -> Vec<&'static str> {
         let mut failed = vec![];
-        if !self.exists(&p["task"]) {
-            failed.push("unknown_task");
-        }
         let duplicate = self.objects.iter().any(|((t, _), r)| {
             t == "review"
                 && r["status"] == "running"
-                && r["running_in"] == p["task"]
+                && r.get("unit") == p.get("unit")
+                && r.get("intent") == p.get("intent")
                 && r["head"] == p["head"]
                 && r["kind"] == p["kind"]
         });
@@ -447,7 +441,7 @@ impl F {
                     return reply(false, &conflict);
                 }
                 let failed = self.start_failed(&input["parameters"]);
-                let criteria: Vec<Value> = ["unknown_task", "duplicate_running_review"]
+                let criteria: Vec<Value> = ["duplicate_running_review"]
                     .iter()
                     .map(|c| json!({"code": c, "passed": !failed.contains(c)}))
                     .collect();

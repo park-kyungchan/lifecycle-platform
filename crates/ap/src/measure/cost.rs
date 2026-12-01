@@ -209,9 +209,21 @@ pub(super) fn cost(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
         .map(|(_, f)| f.clone())
         .collect();
     let (mut settled, mut reserved) = (0i64, 0i64);
-    for t in crate::api::tally(&batch, (from, to)).values() {
-        settled = settled.saturating_add(t.settled);
-        reserved = reserved.saturating_add(t.reserved);
+    for fields in &batch {
+        let at = fields["started_at"].as_str().and_then(crate::watch::epoch);
+        if !at.is_some_and(|t| from <= t && t < to) {
+            continue;
+        }
+        match (
+            fields["status"] == "closed",
+            fields["settled_usd_micros"].as_i64(),
+        ) {
+            (true, Some(s)) => settled = settled.saturating_add(s),
+            _ => {
+                reserved =
+                    reserved.saturating_add(fields["reserved_usd_micros"].as_i64().unwrap_or(0))
+            }
+        }
     }
     let unmeasured = mine
         .iter()
