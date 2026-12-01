@@ -1697,6 +1697,48 @@ fn r10_a_checkout_not_forwarded_signals_and_null_checkouts_is_unknown() {
 
 // spec: specs/ap/watch.md#R10
 #[test]
+fn checkout_after_results_signal_in_the_delivery_family() {
+    // The results of an entry's `after` and its hold (deliver.md R77, R78) are neither `forwarded` nor
+    // `current`: each signals, and an entry whose `after` passed does not.
+    let mut f = F::quiet();
+    f.deliver.as_mut().unwrap()["checkouts"] = json!([
+        {"path": "/invented/a", "from": "a", "to": "b", "result": "after_failed_restored", "after": "failed_restored"},
+        {"path": "/invented/b", "from": "a", "to": "b", "result": "after_failed", "after": "failed"},
+        {"path": "/invented/c", "from": "a", "to": "b", "result": "held", "after": null},
+        {"path": "/invented/d", "from": "a", "to": "b", "result": "forwarded", "after": "ok"}]);
+    let v = f.pass();
+    let restored = k("delivery", "checkout /invented/a after_failed_restored");
+    let failed = k("delivery", "checkout /invented/b after_failed");
+    let held = k("delivery", "checkout /invented/c held");
+    let mut want = vec![restored.clone(), failed.clone(), held.clone()];
+    want.sort();
+    let mut opened: Vec<String> = v["opened"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o.as_str().unwrap().to_owned())
+        .collect();
+    opened.sort();
+    assert_eq!(opened, want);
+    // The tip moved and its `after` passed: every one closes.
+    f.deliver.as_mut().unwrap()["checkouts"] = json!([
+        {"path": "/invented/a", "from": "a", "to": "c", "result": "forwarded", "after": "ok"},
+        {"path": "/invented/b", "from": "a", "to": "c", "result": "forwarded", "after": "ok"},
+        {"path": "/invented/c", "from": "a", "to": "c", "result": "forwarded", "after": "ok"}]);
+    f.at(5);
+    let v = f.pass();
+    let mut closed: Vec<String> = v["closed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o.as_str().unwrap().to_owned())
+        .collect();
+    closed.sort();
+    assert_eq!(closed, want);
+}
+
+// spec: specs/ap/watch.md#R10
+#[test]
 fn r10_an_absent_last_json_makes_delivery_unreadable() {
     let mut f = F::quiet();
     f.deliver = None;

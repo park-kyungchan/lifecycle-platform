@@ -11,7 +11,7 @@ StandardInput=file:/etc/agent-platform/deliver.json
 StandardOutput=journal
 Slice=agents.slice
 Nice=10
-TimeoutStartSec=3600
+TimeoutStartSec=7200
 SuccessExitStatus=2
 # cargo is the rustup proxy, which reads its toolchains under HOME; a system service without User= has none.
 Environment=HOME=/root

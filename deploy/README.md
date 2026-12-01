@@ -4,9 +4,9 @@ The files of this directory make `ap deliver` run with no session in the path. T
 
 | File | What it is | Where it lies on the host |
 | --- | --- | --- |
-| `ap-deliver.service` | One run of `/usr/local/bin/ap deliver` with the host's request on stdin (`Type=oneshot`, in `agents.slice`, which holds the host's CPU and memory limits; `Nice=10`; at most an hour). `SuccessExitStatus=2`: a refusal (exit 2, nothing installed) is no failure of the unit; the exits 3, 4 and 5 fail it | `/etc/systemd/system/ap-deliver.service` |
+| `ap-deliver.service` | One run of `/usr/local/bin/ap deliver` with the host's request on stdin (`Type=oneshot`, in `agents.slice`, which holds the host's CPU and memory limits; `Nice=10`; at most two hours: an hour for the installers and up to 2,400 seconds for the checkouts' `after` runs, `specs/ap/deliver.md` R75). `SuccessExitStatus=2`: a refusal (exit 2, nothing installed) is no failure of the unit; the exits 3, 4 and 5 fail it | `/etc/systemd/system/ap-deliver.service` |
 | `ap-deliver.timer` | Starts the service ten minutes after boot and ten minutes after each run ended | `/etc/systemd/system/ap-deliver.timer` |
-| `deliver.json` | The timer's request of this host: `repository`, `url`, `state` (`/var/lib/agent-platform/deliver`), `build_lock` (the build lock `scripts/install-ap.sh` names), `build_wait_seconds: 480` (wait up to eight minutes for that lock), `etc` (this repository itself, `park-kyungchan/lifecycle-platform`: delivery also runs `host/scripts/install-etc.sh` of the tip it delivered, which installs the host's configuration files from `host/etc/`, section "The configuration files"), and `pc` (the PC checks account `apcheck@ap-checks`, host `pc`, and target `/home/apcheck/.cargo/bin/ont`: delivery pushes the host's `ont` binary to the checks account when the PC is reachable, section "The PC checks engine"). It has no `by` and no `reason`: that is the timer's form. It has no member `engine`: every call installs the engine of `engine/` of the tip and a higher version of `ontology/work.schema.json` (section "The engine and the schema"); a request that still carries `engine` is accepted and the member ignored (`specs/ap/deliver.md` R14) | `/etc/agent-platform/deliver.json` |
+| `deliver.json` | The timer's request of this host: `repository`, `url`, `state` (`/var/lib/agent-platform/deliver`), `build_lock` (the build lock `scripts/install-ap.sh` names), `build_wait_seconds: 480` (wait up to eight minutes for that lock), `etc` (this repository itself, `park-kyungchan/lifecycle-platform`: delivery also runs `host/scripts/install-etc.sh` of the tip it delivered, which installs the host's configuration files from `host/etc/`, section "The configuration files"), and `pc` (the PC checks account `apcheck@ap-checks`, host `pc`, and target `/home/apcheck/.cargo/bin/ont`: delivery pushes the host's `ont` binary to the checks account when the PC is reachable, section "The PC checks engine"), and `checkouts`, every main checkout of the host that delivery brings to its `origin/main`: `/root/workspace/platforms/lifecycle-platform` (a path: fast-forward only), `/root/workspace/platforms/academy-platform` with `after` `scripts/deliver-host.sh` and `/root/workspace/external/reference-docs` (lifecycle-corpus) with `after` `./check` (an object: after the fast-forward its `after` runs in the checkout at the new commit, and when it fails the checkout is reset to where it was, the `after` runs there again, and the tip is held until its `origin/main` moves, `specs/ap/deliver.md` R75 to R78). It has no `by` and no `reason`: that is the timer's form. It has no member `engine`: every call installs the engine of `engine/` of the tip and a higher version of `ontology/work.schema.json` (section "The engine and the schema"); a request that still carries `engine` is accepted and the member ignored (`specs/ap/deliver.md` R14) | `/etc/agent-platform/deliver.json` |
 
 The build lock is one file for every repository of the host, `/var/lib/agent-platform/build.lock`: the `check` of each repository and the installers that build (`scripts/install-ap.sh` and `engine/scripts/install-ont.sh` here) take it. The `check` of `academy-platform` also makes its fixture directory beside the lock, so a directory `edu-check.*` under `/var/lib/agent-platform` belongs to a running check of that repository and is removed when it ends.
 
@@ -134,7 +134,7 @@ An `etc` that names another repository (the request before the host's configurat
 
 Delivery writes no configuration file itself, adds nothing to the installer's environment, passes no `--past` and never calls its `rollback`. The step changes no end, code or exit of the call.
 
-Set the member in the host's request once, after delivery installed an `ap` that knows it (`ap deliver check` refuses `etc` with `invalid_input` before; an `ap` before R71 refuses an `etc` that names this repository). The same block moves an `etc` of the operations repository to this repository; the installer's record then names a commit of the operations repository, which the merge that imported its history into `host/` holds through its second parent, so the first call installs T forward (`specs/ap/deliver.md` R74). Read the next call's record back: `etc.result` `installed`, `etc.code` null, the host's policy sha256 equal before and after; from the call after it `same`. This is not the command of "Enable": that one replaces `/etc/agent-platform/deliver.json` whole, and the host's request holds members `deploy/deliver.json` does not (`checkouts`, which delivery and the watch's family `checkout` need). From a clean checkout of the merged commit, as root, the block below changes only the member `etc`, keeps the present file as `deliver.json.before-etc`, checks the new one, installs it with mode 0644 and prints the member names of the installed file:
+Set the member in the host's request once, after delivery installed an `ap` that knows it (`ap deliver check` refuses `etc` with `invalid_input` before; an `ap` before R71 refuses an `etc` that names this repository). The same block moves an `etc` of the operations repository to this repository; the installer's record then names a commit of the operations repository, which the merge that imported its history into `host/` holds through its second parent, so the first call installs T forward (`specs/ap/deliver.md` R74). Read the next call's record back: `etc.result` `installed`, `etc.code` null, the host's policy sha256 equal before and after; from the call after it `same`. This is not the command of "Enable": that one replaces `/etc/agent-platform/deliver.json` whole, and the host's request may hold members `deploy/deliver.json` does not. From a clean checkout of the merged commit, as root, the block below changes only the member `etc`, keeps the present file as `deliver.json.before-etc`, checks the new one, installs it with mode 0644 and prints the member names of the installed file:
 
 ```sh
 python3 -I -c 'import json, sys; r = json.load(open(sys.argv[1])); r["etc"] = json.load(open(sys.argv[2]))["etc"]; open(sys.argv[3], "w").write(json.dumps(r, indent=2) + "\n")' \
@@ -196,6 +196,23 @@ python3 -I -c 'import json; print(sorted(json.load(open("/etc/agent-platform/del
 Read the state in `last.json` or the journal (`r.get("pc")`: `host`, `target`, `from`, `to`, `sha256`, `install`, `result`, `code`). Undo: remove the `pc` member from `/etc/agent-platform/deliver.json` after checking with `ap deliver check`.
 
 The user's own account on the PC is never pushed to from the VPS; the user updates their own `ap` and `ont` binaries by running `scripts/pc-pull.sh` directly on the PC (`specs/ap/deliver.md` R64).
+
+## The checkouts and their `after`
+
+With the member `checkouts` (`specs/ap/deliver.md` R1 to R7, R75 to R78), after every call that ends `current` or `installed` and is not a rollback, delivery fast-forwards each listed main checkout to its `origin/main`. An object entry `{path, after, timeout_seconds}` then runs `after` (an argv, no shell, its first word a path relative to the checkout or absolute) in the checkout at the new commit, in a process group of its own killed at `timeout_seconds` (600 by default), with `AP_DELIVER_FROM` and `AP_DELIVER_TO` in its environment; its output goes to the journal of `ap-deliver.service`. When it fails the checkout is reset to the commit it came from and `after` runs there again; the row's `result` is `after_failed_restored` (back and passing) or `after_failed`, and the tip is held (`<state>/holds/`, result `held`) until that repository's `origin/main` moves. The pair `ap` and content is never affected by an `after`.
+
+Set the member `checkouts` of `/etc/agent-platform/deliver.json` to the list of `deploy/deliver.json` once, after delivery installed an `ap` that knows object entries (an older `ap deliver check` refuses them with `invalid_input`, field `checkouts`), keeping every other member:
+
+```sh
+python3 -I -c 'import json, sys; r = json.load(open(sys.argv[1])); r["checkouts"] = json.load(open(sys.argv[2]))["checkouts"]; open(sys.argv[3], "w").write(json.dumps(r, indent=2) + "\n")' \
+  /etc/agent-platform/deliver.json deploy/deliver.json /etc/agent-platform/deliver.json.new
+ap deliver check < /etc/agent-platform/deliver.json.new &&
+  cp -p /etc/agent-platform/deliver.json /etc/agent-platform/deliver.json.before-after &&
+  install -m 0644 /etc/agent-platform/deliver.json.new /etc/agent-platform/deliver.json &&
+  rm /etc/agent-platform/deliver.json.new
+```
+
+Read back after the next run of the timer: `python3 -I -c 'import json; [print(c["path"], c["result"], c.get("after")) for c in json.load(open("/var/lib/agent-platform/deliver/last.json"))["checkouts"]]'` prints each checkout with `forwarded ok` for an entry whose `after` ran (or `current None` when its `origin/main` did not move). Undo: `cp -p /etc/agent-platform/deliver.json.before-after /etc/agent-platform/deliver.json`; a hold is removed with its file under `/var/lib/agent-platform/deliver/holds/`.
 
 ## A Lead's call
 
@@ -818,8 +835,13 @@ r["repository"], r["url"] = new, url
 r["etc"] = {"repository": new, "url": url}
 moved = {"/home/palantirkc/platforms/agent-platform": "/home/palantirkc/platforms/lifecycle-platform",
          "/home/palantirkc/platforms/education-platform": "/home/palantirkc/platforms/academy-platform"}
+def move(c):
+    # A string entry is a path; an object entry names it by its member `path` (specs/ap/deliver.md R75).
+    if isinstance(c, dict):
+        return {**c, "path": moved.get(c["path"], c["path"])}
+    return moved.get(c, c)
 if "checkouts" in r:
-    r["checkouts"] = [moved.get(c, c) for c in r["checkouts"]]
+    r["checkouts"] = [move(c) for c in r["checkouts"]]
 with open(path + ".new", "w") as f:
     json.dump(r, f, indent=2); f.write("\n")
 os.chmod(path + ".new", 0o644)

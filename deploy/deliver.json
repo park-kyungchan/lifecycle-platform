@@ -12,5 +12,20 @@
     "host": "pc",
     "ssh": "apcheck@ap-checks",
     "bin": "/home/apcheck/.cargo/bin/ont"
-  }
+  },
+  "checkouts": [
+    "/root/workspace/platforms/lifecycle-platform",
+    {
+      "path": "/root/workspace/platforms/academy-platform",
+      "after": [
+        "scripts/deliver-host.sh"
+      ]
+    },
+    {
+      "path": "/root/workspace/external/reference-docs",
+      "after": [
+        "./check"
+      ]
+    }
+  ]
 }

@@ -219,7 +219,7 @@ What a case record means, for the read-out (`evals/readout.py`) and any other re
 
 ## Delivery
 
-`ap deliver [check] < request.json`: `specs/ap/deliver.md`. "What a Lead does after each end" is the part of that title in `specs/ap/deliver.md`, and steps 1 to 12 of a call are its ids R20 to R31 (step 1 R20, step 2 R21, step 3 R22, step 4 R23, step 5 R24, step 6 R25 with the timer's limits R32, step 7 R26, step 8 R27, step 9 R28, step 10 R29, step 11 R30, step 12 R31); a Lead's rollback is R33.
+`ap deliver [check] < request.json`: `specs/ap/deliver.md`. "What a Lead does after each end" is the part of that title in `specs/ap/deliver.md`, and steps 1 to 12 of a call are its ids R20 to R31 (step 1 R20, step 2 R21, step 3 R22, step 4 R23, step 5 R24, step 6 R25 with the timer's limits R32, step 7 R26, step 8 R27, step 9 R28, step 10 R29, step 11 R30, step 12 R31); a Lead's rollback is R33. The member `checkouts` (R1 to R7) fast-forwards the host's main checkouts after an end `current` or `installed`; an entry that is an object `{path, after, timeout_seconds}` runs its `after` in the checkout at the new commit and, when it fails, resets the checkout to where it was, runs it there again and holds that tip (R75 to R78); the output of an `after` goes to the standard error, the record alone to the standard output.
 
 ### The engine and the schema
 
