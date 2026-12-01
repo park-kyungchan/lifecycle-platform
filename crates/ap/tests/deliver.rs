@@ -1015,6 +1015,13 @@ impl System for W {
                 }
                 Self::text(true, &format!("Avail\n{}M\n", self.free))
             }
+            "/bin/kill" => {
+                // The kill of an `after`'s process group at its bound (R76), for real.
+                assert_eq!(ms, 10_000);
+                assert_eq!(a[..2], args(&["-KILL", "--"]));
+                let out = output_locked(marked("/bin/kill").args(a)).unwrap();
+                Self::text(out.status.success(), "")
+            }
             "systemctl" => {
                 assert_eq!(ms, 120_000);
                 let words = a.join(" ");
@@ -1114,6 +1121,21 @@ impl System for W {
                     .stderr(stderr)
                     .spawn_marked(),
             };
+        }
+        if argv[0] == "/usr/bin/setsid" {
+            // An entry's `after` (R76): the real program, its output to a file of the call's own.
+            assert!(files[1].metadata().unwrap().is_file(), "{argv:?}");
+            assert!(files[2].metadata().unwrap().is_file(), "{argv:?}");
+            let [stdin, stdout, stderr] = files;
+            return marked(&argv[0])
+                .args(&argv[1..])
+                .env_clear()
+                .envs(env.iter().map(|(k, v)| (k, v)))
+                .current_dir(cwd)
+                .stdin(stdin)
+                .stdout(stdout)
+                .stderr(stderr)
+                .spawn_marked();
         }
         if argv[0].ends_with("/ontology/migrate") || argv[1].ends_with("/scripts/install-ont.sh") {
             return self.launch_engine(argv, files);
@@ -4451,7 +4473,8 @@ fn e_schema_with_an_unreadable_migrate_entry_installs_nothing() {
 
 /// One checkout as the fake models it. `fails` names the commands that exit non-zero (`toplevel`,
 /// `branch`, `status`, `fetch`, `head`, `tip`, `merge-base`, `merge`, `after`: the read after the
-/// merge); `after` is what that read prints once a merge was called.
+/// merge, `reset`: the reset of R77, which then leaves `HEAD` where it was); `after` is what that read
+/// prints once a merge was called.
 #[derive(Clone)]
 struct Co {
     path: String,
@@ -4498,6 +4521,9 @@ fn ancestor_words(co: &Co) -> String {
 fn merge_words(co: &Co) -> String {
     format!("merge --ff-only --quiet {}", co.tip)
 }
+fn reset_words(co: &Co) -> String {
+    format!("reset --hard --quiet {}", co.head)
+}
 fn real_checkout(a: &[String]) -> Answer {
     let out = output_locked(
         marked("git")
@@ -4529,7 +4555,7 @@ impl W {
         let words: Vec<&str> = a[9..].iter().map(String::as_str).collect();
         let bound = match words[0] {
             "fetch" => 60_000,
-            "merge" => 600_000,
+            "merge" | "reset" => 600_000,
             _ => 30_000,
         };
         assert_eq!(ms, bound, "{words:?}");
@@ -4551,6 +4577,11 @@ impl W {
             _ if joined == merge_words(co) => {
                 co.merged = true;
                 ("merge", String::new())
+            }
+            // The reset after a failed `after` (R77): `HEAD` back at `from` unless it fails.
+            _ if joined == reset_words(co) => {
+                co.merged &= co.fails.contains(&"reset");
+                ("reset", String::new())
             }
             _ => panic!("unexpected checkout command {joined}"),
         };
@@ -7827,5 +7858,597 @@ fn old_name_review_accepts() {
     assert_eq!(
         v["detail"],
         json!({"commit": c(1), "why": "no_accepting_review"})
+    );
+}
+
+// ---- An entry's `after` and its hold (`specs/ap/deliver.md` R75 to R78) ------------------------------
+
+/// The script an `after` runs in the fake's checkout `dir`: each run appends one line to `log`
+/// (`<n> <cwd> <AP_DELIVER_FROM> <AP_DELIVER_TO> <pid> <process group>|<arguments>`) and the targets of
+/// its descriptors to `fds`, prints on both streams, and exits with line `<n>` of `codes` (0 when
+/// absent); the code `hang` leaves a sleeping child in its group (its pid in `bg`) and sleeps.
+const AFTER_SCRIPT: &str = r#"#!/bin/sh
+d=$(dirname "$0")
+n=$(( $(cat "$d/runs" 2>/dev/null || echo 0) + 1 ))
+echo "$n" > "$d/runs"
+group=$(cut -d' ' -f5 /proc/$$/stat)
+printf '%s %s %s %s %s %s|%s\n' "$n" "$PWD" "$AP_DELIVER_FROM" "$AP_DELIVER_TO" "$$" "$group" "$*" >> "$d/log"
+for f in /proc/$$/fd/*; do readlink "$f"; done >> "$d/fds"
+echo "after says on stdout"
+echo "after says on stderr" >&2
+code=$(sed -n "${n}p" "$d/codes" 2>/dev/null)
+if [ "$code" = hang ]; then
+  sleep 300 &
+  echo $! > "$d/bg"
+  sleep 300
+fi
+exit "${code:-0}"
+"#;
+/// The checkout `co` made on disk with the script `after.sh` and the codes of its runs.
+fn after_dir(co: &Co, codes: &[&str]) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(&co.path).unwrap();
+    let script = format!("{}/after.sh", co.path);
+    std::fs::write(&script, AFTER_SCRIPT).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut lines = codes.join("\n");
+    lines.push('\n');
+    std::fs::write(format!("{}/codes", co.path), lines).unwrap();
+}
+/// The lines of the script's log: (cwd, from, to, pid, group, arguments).
+fn after_log(co: &Co) -> Vec<(String, String, String, String, String, String)> {
+    let text = std::fs::read_to_string(format!("{}/log", co.path)).unwrap_or_default();
+    text.lines()
+        .map(|l| {
+            let (head, rest) = l.split_once('|').unwrap();
+            let w: Vec<&str> = head.split(' ').collect();
+            let own = |i: usize| w[i].to_owned();
+            (own(1), own(2), own(3), own(4), own(5), rest.to_owned())
+        })
+        .collect()
+}
+/// An object entry of `co` whose `after` is `after.sh x` (and `timeout_seconds` when given).
+fn after_entry(co: &Co, timeout: Option<u64>) -> Value {
+    let mut e = json!({"path": co.path, "after": ["after.sh", "x"]});
+    if let Some(t) = timeout {
+        e["timeout_seconds"] = json!(t);
+    }
+    e
+}
+impl W {
+    /// A request whose `checkouts` holds the entries given, the fake modelling `cos`.
+    fn with_entries(&mut self, entries: Vec<Value>, cos: Vec<Co>) -> Value {
+        let mut r = self.request();
+        r["checkouts"] = json!(entries);
+        self.cos = cos;
+        r
+    }
+    /// The launches of an `after`: (argv after `setsid`, cwd, env).
+    fn afters(&self) -> Vec<(Vec<String>, Value)> {
+        self.calls
+            .iter()
+            .filter(|(p, _, _)| p == "/usr/bin/setsid")
+            .map(|(_, a, b)| (a.clone(), b.clone()))
+            .collect()
+    }
+    /// The hold file of a checkout path (R78).
+    fn hold(&self, path: &str) -> String {
+        self.p(&format!("state/holds/{}.json", sha(path.as_bytes())))
+    }
+    /// One installing call with one object entry of `co`; its row.
+    fn after_call(&mut self, co: &Co, timeout: Option<u64>) -> Value {
+        let r = self.with_entries(vec![after_entry(co, timeout)], vec![co.clone()]);
+        let (v, exit) = self.run_with(&r);
+        // The first call installs the pair; a later one of the same world finds it current.
+        assert!(
+            ["installed", "current"].contains(&end(&v).0) && exit == 0,
+            "{v}"
+        );
+        assert_eq!(self.last().as_ref(), Some(&v));
+        v["checkouts"][0].clone()
+    }
+}
+fn after_row(co: &Co, from: &str, to: &str, result: &str, after: Value) -> Value {
+    json!({"path": co.path, "from": from, "to": to, "result": result, "after": after})
+}
+
+// spec: specs/ap/deliver.md#R76
+#[test]
+fn checkout_after_runs_in_the_checkout_at_the_tip_after_the_forward() {
+    let mut w = W::new();
+    let co = Co::new(w.co_path("a"));
+    after_dir(&co, &["0"]);
+    let row = w.after_call(&co, None);
+    assert_eq!(
+        row,
+        after_row(&co, &c(10), &c(11), "forwarded", json!("ok"))
+    );
+    // The steps of the forward, then the one `after`: no reset.
+    assert_eq!(w.at_checkouts(), steps_of(&co, 9));
+    let launches = w.afters();
+    assert_eq!(launches.len(), 1);
+    let (argv, body) = &launches[0];
+    assert_eq!(*argv, [format!("{}/after.sh", co.path), "x".into()]);
+    assert_eq!(body["cwd"], json!(co.path));
+    // The service's environment, with the two commits added.
+    let env = &body["env"];
+    assert_eq!(env["AP_DELIVER_FROM"], json!(c(10)));
+    assert_eq!(env["AP_DELIVER_TO"], json!(c(11)));
+    assert_eq!(env["AP_INSTALL_DIR"], json!(w.p("bin")));
+    let log = after_log(&co);
+    assert_eq!(log.len(), 1);
+    let (cwd, from, to, pid, group, words) = &log[0];
+    assert_eq!(
+        (cwd, from, to, words),
+        (&co.path, &c(10), &c(11), &"x".to_owned())
+    );
+    // A process group of its own, led by the program itself (no shell between).
+    assert_eq!(pid, group);
+    // The deliver lock is not inherited (unlike the installers').
+    assert_eq!(w.lock_inherited.last(), Some(&false));
+    let fds = std::fs::read_to_string(format!("{}/fds", co.path)).unwrap();
+    assert!(!fds.lines().any(|l| l == w.lock), "{fds}");
+    // The launch came after the read after the merge.
+    let read = w
+        .calls
+        .iter()
+        .rposition(|(p, a, _)| p == "git" && a[0] == "--no-optional-locks")
+        .unwrap();
+    let launch = w
+        .calls
+        .iter()
+        .position(|(p, _, _)| p == "/usr/bin/setsid")
+        .unwrap();
+    assert!(read < launch);
+    // No hold is written.
+    assert!(std::fs::metadata(w.hold(&co.path)).is_err());
+}
+
+// spec: specs/ap/deliver.md#R76
+#[test]
+fn checkout_after_names_the_program_relative_to_the_checkout_or_absolute() {
+    let w = W::new();
+    let co = Co::new(w.co_path("a"));
+    after_dir(&co, &["0"]);
+    std::fs::create_dir_all(format!("{}/sub", co.path)).unwrap();
+    std::fs::copy(
+        format!("{}/after.sh", co.path),
+        format!("{}/sub/after.sh", co.path),
+    )
+    .unwrap();
+    let cases = [
+        ("./after.sh".to_owned(), format!("{}/after.sh", co.path)),
+        (
+            "sub/after.sh".to_owned(),
+            format!("{}/sub/after.sh", co.path),
+        ),
+        (
+            format!("{}/after.sh", co.path),
+            format!("{}/after.sh", co.path),
+        ),
+    ];
+    for (named, run) in cases {
+        let mut w = W::new();
+        let co = Co::new(co.path.clone());
+        let _ = std::fs::remove_file(format!("{}/runs", co.path));
+        let entry = json!({"path": co.path, "after": [named]});
+        let r = w.with_entries(vec![entry], vec![co.clone()]);
+        let (v, _) = w.run_with(&r);
+        assert_eq!(v["checkouts"][0]["after"], "ok", "{v}");
+        assert_eq!(w.afters()[0].0, [run]);
+    }
+    // A name the checkout does not hold is no lookup in PATH: the `after` fails.
+    let mut w2 = W::new();
+    let co = Co::new(w2.co_path("b"));
+    std::fs::create_dir_all(&co.path).unwrap();
+    let entry = json!({"path": co.path, "after": ["true"]});
+    let r = w2.with_entries(vec![entry], vec![co.clone()]);
+    let (v, _) = w2.run_with(&r);
+    assert_eq!(v["checkouts"][0]["result"], "after_failed", "{v}");
+    assert_eq!(w2.afters()[0].0, [format!("{}/true", co.path)]);
+    drop(w);
+}
+
+// spec: specs/ap/deliver.md#R76
+#[test]
+fn checkout_after_runs_only_when_the_forward_moved_head() {
+    // `current`, `dirty`, `diverged`, a `git_failed` merge: no `after`, the member `after` null.
+    type Setup = fn(&mut Co);
+    let setups: [(&str, Setup); 4] = [
+        ("current", |co| co.tip = co.head.clone()),
+        ("dirty", |co| co.dirty = true),
+        ("diverged", |co| co.fails.push("merge-base")),
+        ("git_failed", |co| {
+            co.fails.push("merge");
+            co.after = c(10);
+        }),
+    ];
+    for (result, setup) in setups {
+        let mut w = W::new();
+        let mut co = Co::new(w.co_path("a"));
+        setup(&mut co);
+        after_dir(&co, &["0"]);
+        let row = w.after_call(&co, None);
+        assert_eq!(row["result"], result, "{row}");
+        assert_eq!(row["after"], Value::Null, "{row}");
+        assert!(w.afters().is_empty(), "{result}");
+        assert!(after_log(&co).is_empty(), "{result}");
+    }
+}
+
+// spec: specs/ap/deliver.md#R77
+// spec: specs/ap/deliver.md#R78
+#[test]
+fn checkout_after_failed_restored_resets_and_runs_at_from() {
+    let mut w = W::new();
+    let co = Co::new(w.co_path("a"));
+    after_dir(&co, &["1", "0"]);
+    let row = w.after_call(&co, None);
+    assert_eq!(
+        row,
+        after_row(
+            &co,
+            &c(10),
+            &c(11),
+            "after_failed_restored",
+            json!("failed_restored")
+        )
+    );
+    // The forward, the reset to `from`, the read again.
+    let mut want = steps_of(&co, 9);
+    want.push((co.path.clone(), reset_words(&co)));
+    want.push((co.path.clone(), HEAD.to_owned()));
+    assert_eq!(w.at_checkouts(), want);
+    // The `after` at the tip, then at `from`, each told where it comes from and where it is.
+    let log = after_log(&co);
+    assert_eq!(log.len(), 2);
+    assert_eq!((&log[0].1, &log[0].2), (&c(10), &c(11)));
+    assert_eq!((&log[1].1, &log[1].2), (&c(11), &c(10)));
+    let env = &w.afters()[1].1["env"];
+    assert_eq!(
+        (&env["AP_DELIVER_FROM"], &env["AP_DELIVER_TO"]),
+        (&json!(c(11)), &json!(c(10)))
+    );
+    // The hold names the tip that was tried.
+    let hold: Value = serde_json::from_slice(&std::fs::read(w.hold(&co.path)).unwrap()).unwrap();
+    assert_eq!(
+        hold,
+        json!({"path": co.path, "from": c(10), "tip": c(11), "result": "after_failed_restored"})
+    );
+}
+
+// spec: specs/ap/deliver.md#R77
+// spec: specs/ap/deliver.md#R2
+#[test]
+fn checkout_after_failed_when_the_after_at_from_or_the_reset_fails() {
+    // The `after` fails at the tip and at `from`.
+    let mut w = W::new();
+    let co = Co::new(w.co_path("a"));
+    after_dir(&co, &["1", "3"]);
+    let row = w.after_call(&co, None);
+    assert_eq!(
+        row,
+        after_row(&co, &c(10), &c(11), "after_failed", json!("failed"))
+    );
+    assert_eq!(after_log(&co).len(), 2);
+    assert!(std::fs::metadata(w.hold(&co.path)).is_ok());
+    // The pair and the call are those of a call with no `after`: end, code, exit unchanged.
+    assert_eq!((w.file.clone(), w.tree.clone()), (Some(c(2)), Some(c(2))));
+    // A reset that leaves `HEAD` at the tip: no `after` again, which would run at no commit judged.
+    let mut w = W::new();
+    let co = Co::new(w.co_path("b")).failing("reset");
+    after_dir(&co, &["1", "0"]);
+    let row = w.after_call(&co, None);
+    assert_eq!(
+        row,
+        after_row(&co, &c(10), &c(11), "after_failed", json!("failed"))
+    );
+    assert_eq!(after_log(&co).len(), 1);
+    assert_eq!(w.afters().len(), 1);
+}
+
+// spec: specs/ap/deliver.md#R78
+// spec: specs/ap/deliver.md#R3
+#[test]
+fn checkout_after_held_until_the_tip_moves() {
+    let mut w = W::new();
+    let co = Co::new(w.co_path("a"));
+    after_dir(&co, &["1", "0", "0"]);
+    w.after_call(&co, None);
+    let hold = w.hold(&co.path);
+    let kept = std::fs::read(&hold).unwrap();
+    // The next call, while origin/main still names the tip: no merge, no `after`, `held`.
+    let (calls, launches) = (w.calls.len(), w.afters().len());
+    let row = w.after_call(&co, None);
+    assert_eq!(row, after_row(&co, &c(10), &c(11), "held", Value::Null));
+    let since: Vec<String> = w.calls[calls..]
+        .iter()
+        .filter(|(p, a, _)| p == "git" && a[0] == "--no-optional-locks")
+        .map(|(_, a, _)| a[9..].join(" "))
+        .collect();
+    let want: Vec<String> = steps_of(&co, 6)
+        .into_iter()
+        .map(|(_, words)| words)
+        .collect();
+    assert_eq!(since, want);
+    assert_eq!(w.afters().len(), launches);
+    assert_eq!(std::fs::read(&hold).unwrap(), kept);
+    // A refused call leaves it as it is.
+    w.fetch_fails = true;
+    let r = w.with_entries(vec![after_entry(&co, None)], vec![co.clone()]);
+    let (v, _) = w.run_with(&r);
+    assert_eq!(end(&v), ("refused", "fetch_failed"));
+    assert_eq!(std::fs::read(&hold).unwrap(), kept);
+    w.fetch_fails = false;
+    // A step that ends before the tip is read leaves it too.
+    let mut dirty = co.clone();
+    dirty.dirty = true;
+    let row = w.after_call(&dirty, None);
+    assert_eq!(row["result"], "dirty");
+    assert_eq!(std::fs::read(&hold).unwrap(), kept);
+    // A string entry neither reads nor writes a hold: it forwards to the held tip.
+    let r = w.with_checkouts(vec![co.clone()]);
+    let (v, _) = w.run_with(&r);
+    row_is(
+        &v["checkouts"][0],
+        &co,
+        Some(&c(10)),
+        Some(&c(11)),
+        "forwarded",
+    );
+    assert_eq!(std::fs::read(&hold).unwrap(), kept);
+    // The tip moves: the hold is removed and the checkout forwarded, its `after` run.
+    let mut moved = co.clone();
+    (moved.tip, moved.after) = (c(12), c(12));
+    let row = w.after_call(&moved, None);
+    assert_eq!(
+        row,
+        after_row(&co, &c(10), &c(12), "forwarded", json!("ok"))
+    );
+    assert!(std::fs::metadata(&hold).is_err());
+    // A hold that does not name the entry's path, or names no tip, is none.
+    for planted in [
+        json!({"path": "/other", "tip": c(11)}),
+        json!({"path": co.path, "tip": "main"}),
+    ] {
+        std::fs::write(&hold, planted.to_string()).unwrap();
+        let _ = std::fs::remove_file(format!("{}/runs", co.path));
+        std::fs::write(format!("{}/codes", co.path), "0\n").unwrap();
+        let row = w.after_call(&co, None);
+        assert_eq!(row["result"], "forwarded", "{planted}");
+    }
+}
+
+// spec: specs/ap/deliver.md#R76
+#[test]
+fn checkout_after_at_its_bound_is_killed_with_its_group() {
+    let mut w = W::new();
+    let co = Co::new(w.co_path("a"));
+    after_dir(&co, &["hang", "0"]);
+    let started = std::time::Instant::now();
+    let row = w.after_call(&co, Some(1));
+    assert!(started.elapsed() < std::time::Duration::from_secs(60));
+    assert_eq!(
+        row,
+        after_row(
+            &co,
+            &c(10),
+            &c(11),
+            "after_failed_restored",
+            json!("failed_restored")
+        )
+    );
+    let log = after_log(&co);
+    let pid = &log[0].3;
+    let kills: Vec<&Vec<String>> = w
+        .calls
+        .iter()
+        .filter(|(p, _, _)| p == "/bin/kill")
+        .map(|(_, a, _)| a)
+        .collect();
+    assert_eq!(kills, [&args(&["-KILL", "--", &format!("-{pid}")])]);
+    // The sleeping child of its group is dead (gone, or a zombie not yet reaped).
+    let bg = std::fs::read_to_string(format!("{}/bg", co.path)).unwrap();
+    let gone = (0..100).any(|_| {
+        let state = std::fs::read_to_string(format!("/proc/{}/stat", bg.trim()));
+        let dead = state.map_or(true, |s| {
+            s.rsplit_once(')')
+                .is_some_and(|(_, r)| r.trim_start().starts_with('Z'))
+        });
+        if !dead {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        dead
+    });
+    assert!(gone, "the group's child {bg} lives");
+}
+
+// spec: specs/ap/deliver.md#R75
+// spec: specs/ap/deliver.md#R1
+#[test]
+fn checkout_after_entries_are_valid_or_refused() {
+    let words = |n: usize| json!(vec!["a"; n]);
+    let bad = [
+        json!([{"path": "/a"}]),
+        json!([{"after": ["x"]}]),
+        json!([{"path": "/a", "after": []}]),
+        json!([{"path": "/a", "after": "x"}]),
+        json!([{"path": "/a", "after": [""]}]),
+        json!([{"path": "/a", "after": ["x\ny"]}]),
+        json!([{"path": "/a", "after": ["x", "a\u{0}b"]}]),
+        json!([{"path": "/a", "after": ["x", 1]}]),
+        json!([{"path": "/a", "after": words(21)}]),
+        json!([{"path": "/a", "after": ["x", "a".repeat(4097)]}]),
+        json!([{"path": "/a/", "after": ["x"]}]),
+        json!([{"path": "a", "after": ["x"]}]),
+        json!([{"path": "/a", "after": ["x"], "timeout_seconds": 0}]),
+        json!([{"path": "/a", "after": ["x"], "timeout_seconds": 1201}]),
+        json!([{"path": "/a", "after": ["x"], "timeout_seconds": 1.5}]),
+        json!([{"path": "/a", "after": ["x"], "timeout_seconds": "60"}]),
+        json!([{"path": "/a", "after": ["x"], "other": 1}]),
+        json!(["/a", {"path": "/a", "after": ["x"]}]),
+        // The budget: the sum of 2 x timeout_seconds at most 2,400.
+        json!([{"path": "/a", "after": ["x"]}, {"path": "/b", "after": ["x"]}, {"path": "/c", "after": ["x"], "timeout_seconds": 1}]),
+        json!([{"path": "/a", "after": ["x"], "timeout_seconds": 1200}, {"path": "/b", "after": ["x"], "timeout_seconds": 1}]),
+    ];
+    for b in bad {
+        let mut w = W::new();
+        let mut r = w.request();
+        r["checkouts"] = b.clone();
+        let (v, exit) = w.run_with(&r);
+        assert_eq!((end(&v), exit), (("refused", "invalid_input"), 2), "{b}");
+        assert_eq!(v["detail"], json!({"field": "checkouts"}), "{b}");
+        assert!(w.last().is_none() && w.calls.is_empty(), "{b}");
+        assert_eq!(check_request(&r).1, 2, "{b}");
+    }
+    let good = [
+        json!([{"path": "/a", "after": ["x"]}, {"path": "/b", "after": ["/abs/y", ""]}, "/c"]),
+        json!([{"path": "/a", "after": words(20), "timeout_seconds": 1200}]),
+        json!([{"path": "/a", "after": ["x"], "timeout_seconds": 1}, "/b"]),
+        json!([{"path": "/a", "after": ["x", "a".repeat(4096)], "timeout_seconds": 600}, {"path": "/b", "after": ["./check"]}]),
+    ];
+    for g in good {
+        let mut r = W::new().request();
+        r["checkouts"] = g.clone();
+        assert_eq!(check_request(&r), (json!({"status": "ok"}), 0), "{g}");
+    }
+}
+
+// spec: specs/ap/deliver.md#R7
+// spec: specs/ap/deliver.md#R6
+#[test]
+fn checkout_after_string_entries_give_the_rows_of_before() {
+    // A string entry beside an object entry: its row has no member `after`, its steps are the plain ones.
+    let mut w = W::new();
+    let plain_co = Co::new(w.co_path("a"));
+    let co = Co::new(w.co_path("b"));
+    after_dir(&co, &["0"]);
+    let r = w.with_entries(
+        vec![json!(plain_co.path), after_entry(&co, None)],
+        vec![plain_co.clone(), co.clone()],
+    );
+    let (v, exit) = w.run_with(&r);
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    row_is(
+        &v["checkouts"][0],
+        &plain_co,
+        Some(&c(10)),
+        Some(&c(11)),
+        "forwarded",
+    );
+    assert_eq!(
+        v["checkouts"][1],
+        after_row(&co, &c(10), &c(11), "forwarded", json!("ok"))
+    );
+    assert_eq!(
+        w.at_checkouts(),
+        [steps_of(&plain_co, 9), steps_of(&co, 9)].concat()
+    );
+    assert_eq!(w.afters().len(), 1);
+    // Strings only: no launch, no `/bin/kill`, no holds directory.
+    let mut w = W::new();
+    let r = w.with_checkouts(vec![Co::new(w.co_path("a"))]);
+    let (v, _) = w.run_with(&r);
+    assert!(v["checkouts"][0].get("after").is_none());
+    assert!(w.afters().is_empty());
+    assert!(w.calls.iter().all(|(p, _, _)| p != "/bin/kill"));
+    assert!(std::fs::metadata(w.p("state/holds")).is_err());
+}
+
+// ---- `after` with the real `git` on a scratch bare origin ------------------------------------------
+
+/// A commit on the origin's `main` whose `check.sh` appends `<label> <AP_DELIVER_TO>` to `<checkout>/../ran`
+/// and exits `code`.
+fn advance_check(s: &Scratch, label: &str, code: i32) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = format!("{}/check.sh", s.seed);
+    let body =
+        format!("#!/bin/sh\necho \"{label} $AP_DELIVER_TO $(cat f.txt)\" >> ../ran\nexit {code}\n");
+    std::fs::write(&path, body).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(format!("{}/f.txt", s.seed), format!("{label}\n")).unwrap();
+    plain(&s.seed, &["add", "check.sh", "f.txt"]);
+    plain(&s.seed, &["commit", "--quiet", "-m", label]);
+    plain(&s.seed, &["push", "--quiet", "origin", "main"]);
+}
+fn real_after_call(w: &mut W, s: &Scratch) -> Value {
+    w.real_git = true;
+    let mut r = w.request();
+    r["checkouts"] = json!([{"path": s.clone, "after": ["./check.sh"], "timeout_seconds": 60}]);
+    let (v, exit) = w.run_with(&r);
+    assert!(
+        ["installed", "current"].contains(&end(&v).0) && exit == 0,
+        "{v}"
+    );
+    v["checkouts"][0].clone()
+}
+
+// spec: specs/ap/deliver.md#R77
+// spec: specs/ap/deliver.md#R78
+// spec: specs/ap/deliver.md#R5
+#[test]
+fn checkout_after_real_git_runs_each_tree_at_its_own_commit() {
+    let mut w = W::new();
+    let s = scratch(&w);
+    // The clone at a commit whose check passes; the origin one ahead whose check fails.
+    advance_check(&s, "good", 0);
+    plain(
+        &s.clone,
+        &["pull", "--quiet", "--ff-only", "origin", "main"],
+    );
+    let from = rev(&s.clone, "HEAD");
+    advance_check(&s, "bad", 1);
+    let bad = rev(&s.origin, "refs/heads/main");
+    let row = real_after_call(&mut w, &s);
+    assert_eq!(
+        row,
+        json!({"path": s.clone, "from": from, "to": bad, "result": "after_failed_restored", "after": "failed_restored"})
+    );
+    // Each `after` ran its own commit's script in its own commit's tree.
+    let ran = std::fs::read_to_string(format!("{}/../ran", s.clone)).unwrap();
+    assert_eq!(ran, format!("bad {bad} bad\ngood {from} good\n"));
+    // `HEAD` and `main` are back at `from`, on `main`, the tracked files those of `from`.
+    assert_eq!(rev(&s.clone, "HEAD"), from);
+    assert_eq!(rev(&s.clone, "refs/heads/main"), from);
+    assert_eq!(
+        plain(&s.clone, &["symbolic-ref", "--short", "HEAD"]),
+        "main"
+    );
+    assert_eq!(
+        plain(&s.clone, &["status", "--porcelain", "--untracked-files=no"]),
+        ""
+    );
+    // The next call holds the checkout while origin/main names the same tip.
+    let row = real_after_call(&mut w, &s);
+    assert_eq!(
+        row,
+        json!({"path": s.clone, "from": from, "to": bad, "result": "held", "after": null})
+    );
+    assert_eq!(rev(&s.clone, "HEAD"), from);
+    // A repair merged: forwarded, its `after` passes, the hold is gone.
+    advance_check(&s, "fixed", 0);
+    let fixed = rev(&s.origin, "refs/heads/main");
+    let row = real_after_call(&mut w, &s);
+    assert_eq!(
+        row,
+        json!({"path": s.clone, "from": from, "to": fixed, "result": "forwarded", "after": "ok"})
+    );
+    assert_eq!(rev(&s.clone, "HEAD"), fixed);
+    assert!(std::fs::metadata(w.hold(&s.clone)).is_err());
+}
+
+// spec: specs/ap/deliver.md#R75
+#[test]
+fn checkout_after_the_host_request_lists_every_checkout() {
+    let request: Value =
+        serde_json::from_str(include_str!("../../../deploy/deliver.json")).unwrap();
+    assert_eq!(check_request(&request), (json!({"status": "ok"}), 0));
+    assert_eq!(
+        request["checkouts"],
+        json!([
+            "/root/workspace/platforms/lifecycle-platform",
+            {"path": "/root/workspace/platforms/academy-platform", "after": ["scripts/deliver-host.sh"]},
+            {"path": "/root/workspace/external/reference-docs", "after": ["./check"]}
+        ])
     );
 }

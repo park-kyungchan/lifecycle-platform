@@ -1,8 +1,9 @@
 //! `ap deliver`: one call brings the pair `ap` and content of this repository to the accepted tip
 //! of `main` and leaves its record in the store (README "Delivery"). Every program it starts goes
 //! through `System`; the lock is the only file it holds, `<state>` the only directory it writes,
-//! except that a request with `checkouts` may fast-forward those checkouts and an install writes the
-//! unit files of `deploy/` under `AP_UNIT_DIR` (`specs/ap/deliver.md` R48 to R51). With the member `etc`
+//! except that a request with `checkouts` may fast-forward those checkouts (and run an entry's `after`
+//! there, R76) and an install writes the unit files of `deploy/` under `AP_UNIT_DIR`
+//! (`specs/ap/deliver.md` R48 to R51). With the member `etc`
 //! it also runs the installer of the operations repository's clone at its accepted tip (R53 to R57),
 //! which alone writes the host's configuration files; an `etc` that names the delivered repository
 //! itself runs `host/scripts/install-etc.sh` of its clone at the tip T (R71 to R74).
@@ -244,22 +245,70 @@ fn absolute(p: &str) -> bool {
     let path = Path::new(p);
     path.is_absolute() && !p.contains('\0') && !path.components().any(|c| c == Component::ParentDir)
 }
-/// The member `checkouts`: 1 to 20 distinct absolute paths with no `.` or `..` component, no control
+/// The path of a checkout (R1): absolute, at most 4,096 bytes, no `.` or `..` component, no control
 /// character and no trailing `/`.
-fn checkouts(v: &Value) -> bool {
-    let path = |p: &Value| {
-        p.as_str().is_some_and(|p| {
-            p.len() <= 4096
-                && p.starts_with('/')
-                && !p.ends_with('/')
-                && !p.chars().any(char::is_control)
-                && !p.split('/').any(|part| part == "." || part == "..")
-        })
+fn checkout_path(p: &str) -> bool {
+    p.len() <= 4096
+        && p.starts_with('/')
+        && !p.ends_with('/')
+        && !p.chars().any(char::is_control)
+        && !p.split('/').any(|part| part == "." || part == "..")
+}
+/// One entry of `checkouts`: its path and, for an object entry (R75), its `after` and bound.
+struct CheckoutEntry<'a> {
+    path: &'a str,
+    after: Option<(Vec<String>, u64)>,
+}
+/// The bound of an `after` when the entry names none (R75), and the bound of the sum over the entries
+/// of twice their bounds.
+const AFTER_SECONDS: u64 = 600;
+const AFTER_BUDGET: u64 = 2400;
+/// An entry of `checkouts` as R1 and R75 admit it: a path, or an object `{path, after, timeout_seconds}`.
+fn checkout_entry(v: &Value) -> Option<CheckoutEntry<'_>> {
+    if let Some(path) = v.as_str() {
+        return checkout_path(path).then_some(CheckoutEntry { path, after: None });
+    }
+    let o = v.as_object()?;
+    let known = ["path", "after", "timeout_seconds"];
+    if o.keys().any(|k| !known.contains(&k.as_str())) {
+        return None;
+    }
+    let path = o.get("path")?.as_str().filter(|p| checkout_path(p))?;
+    let words = o.get("after")?.as_array()?;
+    let word = |w: &Value| {
+        w.as_str()
+            .filter(|w| w.len() <= 4096 && !w.contains('\0'))
+            .map(str::to_owned)
     };
-    v.as_array().is_some_and(|a| {
-        let distinct: HashSet<&str> = a.iter().filter_map(Value::as_str).collect();
-        (1..=20).contains(&a.len()) && a.iter().all(path) && distinct.len() == a.len()
+    let after: Vec<String> = words.iter().map(word).collect::<Option<_>>()?;
+    let program = after.first()?;
+    if after.len() > 20 || program.is_empty() || program.chars().any(char::is_control) {
+        return None;
+    }
+    let seconds = match o.get("timeout_seconds") {
+        None => AFTER_SECONDS,
+        Some(t) => t.as_u64().filter(|t| (1..=1200).contains(t))?,
+    };
+    Some(CheckoutEntry {
+        path,
+        after: Some((after, seconds)),
     })
+}
+/// The member `checkouts`: 1 to 20 entries of distinct paths (R1), the object entries' bounds within
+/// the budget (R75).
+fn checkouts(v: &Value) -> bool {
+    let Some(list) = v.as_array() else {
+        return false;
+    };
+    let Some(entries) = list.iter().map(checkout_entry).collect::<Option<Vec<_>>>() else {
+        return false;
+    };
+    let distinct: HashSet<&str> = entries.iter().map(|e| e.path).collect();
+    let budget: u64 = entries
+        .iter()
+        .filter_map(|e| e.after.as_ref().map(|(_, t)| 2 * t))
+        .sum();
+    (1..=20).contains(&entries.len()) && distinct.len() == entries.len() && budget <= AFTER_BUDGET
 }
 /// The member that makes the request unusable, if one does.
 fn check(r: &Value) -> Result<(), String> {
@@ -860,6 +909,19 @@ fn accepted(s: &mut impl System, c: &Call, w: &Chain, from: &str, tip: &str) -> 
     }
     Ok((last.0, last.1, reviews, last.2))
 }
+/// An unlinked file of `<state>` that takes a program's output.
+fn scratch(state: &str) -> Option<File> {
+    (0..8).find_map(|n| {
+        let p = format!("{state}/.deliver-{}-{n}.tmp", std::process::id());
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&p)
+            .ok()?;
+        std::fs::remove_file(&p).ok().map(|()| f)
+    })
+}
 /// One installer from the clone, with the command's environment (and so its lock) and the build
 /// directory; its stdout and stderr go to unlinked files of `<state>`.
 /// The engine's installer and `ontology/migrate` get the command's environment unchanged.
@@ -899,18 +961,7 @@ fn installer(s: &mut impl System, c: &mut Call, name: &str, words: &[&str]) -> R
     if !matches!(kind, "ont" | "migrate" | "etc") {
         env.push(("CARGO_TARGET_DIR".into(), format!("{}/target", c.state)));
     }
-    let scratch = || {
-        (0..8).find_map(|n| {
-            let p = format!("{}/.deliver-{}-{n}.tmp", c.state, std::process::id());
-            let f = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(&p)
-                .ok()?;
-            std::fs::remove_file(&p).ok().map(|()| f)
-        })
-    };
+    let scratch = || scratch(&c.state);
     let back = |mut f: File| {
         let mut b = vec![];
         let _ = f.rewind().and_then(|()| f.read_to_end(&mut b));
@@ -1828,12 +1879,15 @@ fn commit_at(s: &mut impl System, path: &str, spec: &str) -> Option<String> {
     let out = at(s, path, &["rev-parse", "--verify", spec], 30_000)?;
     Some(out.trim_end().to_owned()).filter(|c| hex40(c))
 }
-/// The steps of one checkout (R3); `from` and `to` are the record's, set where the steps read them.
+/// The steps 1 to 6 of one checkout (R3); `from` and `to` are the record's, set where the steps read
+/// them, and `tip` the tip read in step 5. A checkout whose hold names the tip read is `held` (R78).
 fn steps(
     s: &mut impl System,
     path: &str,
+    held: Option<&str>,
     from: &mut Option<String>,
     to: &mut Option<String>,
+    tip: &mut Option<String>,
 ) -> &'static str {
     let line = |o: Option<String>| o.map(|o| o.strip_suffix('\n').unwrap_or(&o).to_owned());
     let top = line(at(s, path, &["rev-parse", "--show-toplevel"], 30_000));
@@ -1868,9 +1922,14 @@ fn steps(
     let Some(head) = from.clone() else {
         return "git_failed";
     };
-    let Some(tip) = commit_at(s, path, "refs/remotes/origin/main^{commit}") else {
+    *tip = commit_at(s, path, "refs/remotes/origin/main^{commit}");
+    let Some(tip) = tip.clone() else {
         return "git_failed";
     };
+    if held == Some(tip.as_str()) {
+        *to = Some(tip);
+        return "held";
+    }
     if head == tip {
         *to = Some(head);
         return "current";
@@ -1894,11 +1953,135 @@ fn steps(
         "git_failed"
     }
 }
-/// The record's row of one checkout.
-fn forward(s: &mut impl System, path: &str) -> Value {
-    let (mut from, mut to) = (None, None);
-    let result = steps(s, path, &mut from, &mut to);
-    json!({"path": path, "from": from, "to": to, "result": result})
+/// The record's row of one checkout: a string entry's as before R75; an object entry's with its
+/// `after` (R76, R77) and its hold (R78).
+fn forward(s: &mut impl System, c: &Call, e: &CheckoutEntry) -> Value {
+    let (mut from, mut to, mut tip) = (None, None, None);
+    let Some((argv, seconds)) = &e.after else {
+        let result = steps(s, e.path, None, &mut from, &mut to, &mut tip);
+        return json!({"path": e.path, "from": from, "to": to, "result": result});
+    };
+    let hold = format!("{}/holds/{}.json", c.state, digest(e.path.as_bytes()));
+    let held = held_tip(&hold, e.path);
+    let mut result = steps(s, e.path, held.as_deref(), &mut from, &mut to, &mut tip);
+    if held.is_some() && tip.is_some() && tip != held {
+        let _ = std::fs::remove_file(&hold);
+    }
+    let mut after = Value::Null;
+    if let ("forwarded", Some(f), Some(t)) = (result, from.clone(), to.clone()) {
+        let try_after =
+            |s: &mut _, from: &str, to: &str| after_run(s, c, e.path, argv, *seconds, from, to);
+        if try_after(s, &f, &t) {
+            after = json!("ok");
+            let _ = std::fs::remove_file(&hold);
+        } else {
+            // Back to `from`, read again, and the `after` of `from` there (R77).
+            let _ = at(s, e.path, &["reset", "--hard", "--quiet", &f], 600_000);
+            let back = commit_at(s, e.path, "HEAD^{commit}").as_deref() == Some(f.as_str());
+            (result, after) = if back && try_after(s, &t, &f) {
+                ("after_failed_restored", json!("failed_restored"))
+            } else {
+                ("after_failed", json!("failed"))
+            };
+            let row = json!({"path": e.path, "from": f, "tip": t, "result": result});
+            let _ = std::fs::create_dir_all(format!("{}/holds", c.state))
+                .ok()
+                .and_then(|()| write(&hold, format!("{row}\n").as_bytes()).ok());
+        }
+    }
+    json!({"path": e.path, "from": from, "to": to, "result": result, "after": after})
+}
+/// The tip a hold file names for `path` (R78); None when there is none or it cannot be read.
+fn held_tip(file: &str, path: &str) -> Option<String> {
+    let v: Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    let tip = v["tip"].as_str().filter(|t| hex40(t))?;
+    (v["path"] == path).then(|| tip.to_owned())
+}
+/// The bound of the output of an `after` that goes to the standard error of `ap deliver` (R76).
+const AFTER_OUTPUT: u64 = 65_536;
+/// One run of an object entry's `after` in the checkout at `to` (R76): through `setsid`, the leader of
+/// a process group of its own, with the command's environment and `AP_DELIVER_FROM` and
+/// `AP_DELIVER_TO`, without the deliver lock; its output to an unlinked file of `<state>`, whose last
+/// 65,536 bytes then go to the standard error. True when it exited 0 within `seconds`.
+fn after_run(
+    s: &mut impl System,
+    c: &Call,
+    path: &str,
+    argv: &[String],
+    seconds: u64,
+    from: &str,
+    to: &str,
+) -> bool {
+    let program = &argv[0];
+    let program = if program.starts_with('/') {
+        program.clone()
+    } else {
+        format!("{path}/{}", program.strip_prefix("./").unwrap_or(program))
+    };
+    let mut words = vec!["/usr/bin/setsid".to_owned(), program];
+    words.extend(argv[1..].iter().cloned());
+    let named = |k: &str| k == "AP_DELIVER_FROM" || k == "AP_DELIVER_TO";
+    let mut env: Vec<(String, String)> = c.env.iter().filter(|(k, _)| !named(k)).cloned().collect();
+    env.push(("AP_DELIVER_FROM".into(), from.to_owned()));
+    env.push(("AP_DELIVER_TO".into(), to.to_owned()));
+    let out = scratch(&c.state);
+    let files = (|| {
+        let out = out.as_ref()?;
+        Some([
+            File::open("/dev/null").ok()?,
+            out.try_clone().ok()?,
+            out.try_clone().ok()?,
+        ])
+    })();
+    let child = files.and_then(|files| {
+        // The deliver lock keeps close-on-exec: no other launch of this process clears it meanwhile.
+        let _launching = crate::host::LAUNCH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(l) = c.lock.as_ref() {
+            let _ = rustix::io::fcntl_setfd(l, rustix::io::FdFlags::CLOEXEC);
+        }
+        s.launch(&words, &env, path, files).ok()
+    });
+    let end = match child {
+        None => "not started".to_owned(),
+        Some(mut child) => {
+            let deadline = s.now() + std::time::Duration::from_secs(seconds);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        let exit = status.code().or_else(|| status.signal().map(|n| 128 + n));
+                        break exit.map_or("exit ?".to_owned(), |n| format!("exit {n}"));
+                    }
+                    Ok(None) if s.now() < deadline => {
+                        s.pause(std::time::Duration::from_millis(100));
+                    }
+                    _ => {
+                        let group = format!("-{}", child.id());
+                        let _ = run(s, "/bin/kill", args(&["-KILL", "--", &group]), 10_000);
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break "timeout".to_owned();
+                    }
+                }
+            }
+        }
+    };
+    let mut said = format!("ap deliver: after {path} at {to}: {end}\n").into_bytes();
+    if let Some(mut f) = out {
+        let len = f.seek(std::io::SeekFrom::End(0)).unwrap_or(0);
+        let from_byte = len.saturating_sub(AFTER_OUTPUT);
+        let mut tail = vec![];
+        let _ = f
+            .seek(std::io::SeekFrom::Start(from_byte))
+            .and_then(|_| f.take(AFTER_OUTPUT).read_to_end(&mut tail));
+        if !tail.is_empty() && !tail.ends_with(b"\n") {
+            tail.push(b'\n');
+        }
+        said.extend(tail);
+    }
+    let _ = std::io::stderr().write_all(&said);
+    end == "exit 0"
 }
 /// The configuration files (`specs/ap/deliver.md` R53 to R57): the clone of the operations repository
 /// at its fetched tip E, the merges after its `HEAD` F judged by the rule of step 6, the checkout of E,
@@ -2968,8 +3151,8 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
     if let (true, None, Some(list)) = (ended, r.get("rollback"), r["checkouts"].as_array()) {
         let rows: Vec<Value> = list
             .iter()
-            .filter_map(Value::as_str)
-            .map(|p| forward(s, p))
+            .filter_map(checkout_entry)
+            .map(|e| forward(s, &c, &e))
             .collect();
         c.rec["checkouts"] = json!(rows);
     }
