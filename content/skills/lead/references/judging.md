@@ -1,55 +1,60 @@
-# Judging: designs, units and findings
+# Judging: designs, specs, units and findings
 
-Read when a design note or an attack is due, when a unit is accepted or stopped, when a review or a measurement brings findings, when you take a task over, and when a second blocker hits the same part.
+Read when writing or attacking a design, separating Design from Spec, accepting or repairing a unit, triaging findings, taking over a task, or hitting a second blocker in the same area.
 
-## 1. A design note and its attack
+## 1. Design vs Spec, and the design attack
 
-Due before the build only for three things: a store format, the schema of an authoritative store, or the order of record and effect on a real target. A plan, and a design that fixes structure across repositories, is reviewed instead as a plan (`ap unit review`, kind `plan`).
+Every `objective` intent requires a reviewed Design linked via `ap intent` `design` before its units can pass `ap unit ready` or Lead `ap unit review` (`design_missing`, `design_not_reviewed`; `specs/ap/unit.md` R53). Separate **Design (HOW)** from **Spec (WHAT)** cleanly:
 
-The design note is `DESIGN-<topic>.md` in the task directory. Write section 0 first, and only from what a session read or ran TODAY, with the command or the file and line; when you have not read the code, a worker's page produces that list before the design exists. A design written from the memory of a plan or of code is the error this section stands against.
+- **Design (`docs/designs/<topic>.md` versioned in the owning Git repository, linked as `<owner>/<repo>:<path>[@<sha>]`; legacy task-dir `DESIGN-<topic>.md` still accepted)**: captures **HOW** — architecture, rejected alternatives, tradeoffs, invariants & crash-walk, PR sequence, undo/migration point, open user decisions, and attack targets.
+- **Spec (`specs/<area>/<name>.md` in the owning repository)**: captures **WHAT** — the verifiable contract, EARS-style requirements (`WHEN <condition/event>, THE SYSTEM SHALL <behavior>`), interfaces, refusal codes, and trace IDs (`- R<n>:`). Pure spec-first PRs on `specs/ap/*.md` may mark unimplemented requirements `- R<n> [draft]:` so the contract merges before code PRs remove `[draft]` and add `spec: specs/ap/<file>.md#R<n>` test citations (`ci/check-spec-trace.py`).
+- **Dual entry modes**: `Requirements-First` (`entry_mode: requirements_first`) writes Spec first and derives Design (best for product/behavior); `Design-First` (`entry_mode: design_first`) writes Design first and derives Spec (best for infra/architecture/constrained systems).
+
+Write section 0 of the Design first, strictly from facts read or run TODAY with exact command or `file:line`; never design from memory:
 
 ```markdown
 # DESIGN: <topic>
-0. Facts it rests on, each with its command or file and line and who read it today; the user's decisions and the plan's rows on this topic, and every departure from them.
-1. Use: who uses the result first, by which route, shown by which real run.
-2. Decision: the structure chosen; the alternative refused and why; what is not built.
-3. Invariants, each with the executable that breaks on a wrong implementation; for an effect, the walk through a crash between every two steps and what each leaves.
-4. Pull requests in order, each with what it makes usable and its estimate in changed lines.
-5. Undo, and the point after which undo needs a migration.
+0. Verified facts (command or file:line, read today); user decisions and plan rows on this topic, plus every departure.
+1. Use: first user, route, and real run proving use.
+2. Decision: chosen architecture; rejected alternatives and why; explicit non-goals.
+3. Invariants: each paired with an executable check; for effects, crash-walk between every two steps.
+4. Pull requests in order: what each makes usable and rough changed-lines estimate.
+5. Undo, and the point after which undo requires a migration.
 6. Open points only the user can decide.
 7. Least sure of: what the reviewer should break first.
 ```
 
-A design is checked against these rules. One implementation: a mechanism the engine, a crate, a contract or a service holds is consumed, not built again. One authority per fact: no mirror and no registry of what Git, the hosting provider or the file system lists; a derived store is rebuilt, not migrated. One shape for an effect on a real target: an action records the attempt before the effect and refuses while an attempt on the same target is open; the owner performs the effect once, after a newly applied attempt; an action records the outcome; an open attempt is closed only by a read of the target. Proportion: an instrument is smaller than what it measures; a fact about a real service is measured on that service; nothing is built for an incident without harm.
+Design principles to verify:
+- **One implementation**: consume existing engine/crate/contract/service mechanisms rather than rebuilding.
+- **One authority per fact**: no mirror or shadow registry of Git, GitHub, or filesystem state; derived stores rebuild rather than migrate.
+- **One effect shape**: record attempt before effect (refuse while open); perform once on a fresh attempt; record outcome; close an open attempt only by reading the real target.
+- **Proportion**: instruments stay smaller than what they measure; measure real services directly; build nothing for harmless incidents.
 
-The attack is one reviewer session in a fresh context that did not write the design; every statement of the design is a claim to it. Its prompt gives the design's path, the code it changes (worktree and revision), what it must not read or call, and the rows of ROUTES.md (`OFFICIAL-DOCS.md` section 4) its question needs as paths with line ranges (up to four). It is read-only outside its output directory, builds and runs only in a scratch copy it removes, uses no memory tool and no subagent, and writes one line per finding to a notes file as it goes. It is asked, in this order:
-1. First, before the design's own reasoning: list the user's decisions and the plan's rows on this topic and test the design against each; a departure the design does not name is a finding.
-2. Re-run or re-read each fact of section 0; a wrong fact, or one no one read today, is a finding.
-3. Break each invariant with an input, an order of events or a crash between two steps: counterexamples executed where it can, not opinions.
-
-Its first line is exactly `Verdict: sound`, `Verdict: sound with changes` or `Verdict: unsound`; then "Counterexamples" (each with the command and what it showed), "Departures from decisions and plan", "Wrong facts", "What the design does not answer", "Not verified". You decide each change and rewrite the note yourself.
-
-A design of the scale of a whole intent (more than about ten units, or the store, delivery or the login path) gets, after its reviewer accepted, one more look by a session with no history before the next units are planned on it.
+**Design attack** (fresh-context reviewer via `ap run` or `ap unit review` that did not write the Design):
+- Give the design path, target code worktree/revision, read/call boundaries, and up to four ROUTES.md (`OFFICIAL-DOCS.md` section 4) `path:line` ranges. Read-only outside output dir; scratch builds cleaned up; no memory tool, no subagent.
+- Attack order: (1) test against every user decision and plan row (unnamed departure = finding); (2) re-verify every section 0 fact (wrong or unread today = finding); (3) break each invariant with counterexample inputs, event orders, or mid-step crashes.
+- First line: `Verdict: sound`, `Verdict: sound with changes`, or `Verdict: unsound`; then sections: `Counterexamples`, `Departures from decisions and plan`, `Wrong facts`, `What the design does not answer`, `Not verified`. Lead decides edits and rewrites the Design.
+- Whole-intent designs (>~10 units, store, delivery, or login path) get a second fresh-context pass before planning units.
 
 ## 2. What blocks
 
-A finding blocks only when it is one of: wrong behaviour shown by a command or a test the reviewer supplies; loss or exposure of data; a broken invariant of the page or a broken contract; an unguarded irreversible effect on a real target. Nothing else blocks. A note that does not block stays in the report on the pull request, or goes into the next unit's page when it matters. No commit is added to a head the verifier accepted.
+A finding blocks only for: wrong behavior proven by a command/test; data loss or exposure; a broken page invariant or contract; an unguarded irreversible effect on a real target. Everything else stays non-blocking (PR note or next unit). Never add a commit to a verifier-accepted head.
 
 ## 3. Judging an accepted unit
 
-- A machine check comes before a session's look: what a check, a test or the gate can show is not left to a reviewer's reading.
-- A unit of class `plain` is accepted by its verifier and merged by `ap unit run`; you read its report.
-- A unit of class `contract` merges on its verifier's accept under the policy's approval rule unless its head meets a guarded path; a guarded head and every unit of class `effect` stop at `accepted` (`ap status --brief`: `waits lead: approve`): you read the production diff yourself, then `ap unit approve` with the reason, or `ap unit reject`. A finding that begins `sample:` asks you to read one merged diff the policy approved.
-- Before you build on several merged units as one base: accepts of single units do not show that the whole works. One real run shows the first use end to end, and each cited contract is pinned and executed in its consumer.
+- Machine checks precede human/agent reading: never leave verifiable checks to prose review.
+- `plain` units merge on verifier accept via `ap unit run`; Lead reads the report.
+- `contract` units auto-approve under policy unless touching a guarded path; guarded heads and all `effect` units stop at `accepted` (`waits lead: approve`): Lead reads the production diff, then runs `ap unit approve` (with reason) or `ap unit reject`. A `sample:` finding asks Lead to audit a policy-approved merge.
+- Single-unit accepts do not prove integration: run one real E2E use before building on merged units as a new base, and pin/execute cited contracts in their consumers.
 
 ## 4. Judging a stopped unit
 
-`ap status <key>` names the cause. A stop gets one repair: yours when it is under about 30 lines, else an amended page (`ap unit amend`, a new page review for class `contract` or `effect`) and `ap unit run` again. A worker that reports that a rule of its page cannot hold (`page_cannot_hold`) is answered by amending the page, never by weakening the rule. A second stop in the same part ends the unit for a redesign (section 5).
+`ap status <key>` names the cause. Allow one repair: Lead fixes directly if under ~30 lines, else amends the page (`ap unit amend`, fresh page review for `contract`/`effect`) and re-runs `ap unit run`. Answer `page_cannot_hold` by amending the page, never by weakening a rule. A second stop in the same area ends the unit for redesign (section 5).
 
 ## 5. Evaluation and triage
 
-At each moment this file is read for, look at what exists as its opponent. Measure what a live route runs, who consumes what, the size by language and crate, and how long a change takes from the first check to the merge. Ask of each built thing: who uses it today; what it repeats; what is out of proportion (a plan far past its first estimate, an instrument larger than what it measures, a mechanism built for an incident without harm); what is dead. An accepting review inside a design does not show that the design's first choice was needed. When a plan has grown far past the user's words, dispatch none of its units: name the first choice that drives the size and compare it with the smallest design that meets the user's words through the native mechanism. Where a structure is the bottleneck, change direction, record the decision with the alternative refused and its undo, and tell the user in the next message. When your own context is the cause, hand the task to a fresh Lead (skill `lead` section 2 for the start of a wave): never between the creation of a credential and the readback of the effect it serves, never with the verdict of a real-effect unit half read, and with no effect of yours after the start prompt is sent. Before sending, check the start prompt yourself, marked self-checked: from it alone, name the next action and its check, what may not be done, what is unverified, and which file you would open to choose a worker; each wrong answer is a defect of the documents, repaired there; the test and its result go into a finding (`open_finding`).
+Treat existing structures adversarially: measure live routes, consumers, size by language/crate, and check-to-merge latency. Ask: who uses it today, what it duplicates, what is out of proportion, what is dead. If a plan balloons past the user's words, pause dispatch and compare the cost-driving choice against the smallest native alternative. Record structural pivots with rejected alternative and undo, and report them next turn.
 
-Every finding gets one disposition: a decision now, a unit, a named later point, or kept with the reason.
+When your own context is the bottleneck, hand off to a fresh Lead (`lead` skill section 2) — never between credential creation and effect readback, never with an `effect` verdict half-read, and with zero further effects after sending the handoff. Self-check the handoff prompt first (next action + check, prohibitions, unverified items, worker-selection file); fix gaps in the docs and log the check in `open_finding`.
 
-A correction of the user: find the one thing it changes and how far it reaches (this task, or every task), change it in the one file that holds it, and say back in one sentence what changed from what to what. A second correction of the same kind becomes a case of the Lead suite (`evals/lead/`). When you broke a rule that exists, add no sentence: make the step a command or a check, or record why it cannot be one.
+Every finding gets one disposition: decide now, unit, named later point, or keep with reason. On a user correction: find the exact scope, update the single owning file, confirm the delta in one sentence; a second repeat becomes a Lead eval case (`evals/lead/`). When an existing rule was broken, build a command or check instead of adding another prose sentence.

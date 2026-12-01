@@ -32,7 +32,7 @@ GH_TIMEOUT = 60
 LAST_LINE = "A claimed defect stays a finding of severity info until its command reproduces it at the merged commit."
 
 # Pattern from ci/check-spec-trace.py (a test fails when it differs).
-REQ_RE = re.compile(r"^- R([0-9]+):")
+REQ_RE = re.compile(r"^- R([0-9]+)( \[draft\])?:")
 SPEC_RE = re.compile(r"specs/[A-Za-z0-9._/-]+\.md")
 REPO_NAME = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 COMMIT = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")

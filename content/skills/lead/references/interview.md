@@ -1,47 +1,56 @@
 # The interview and the intent
 
-Read when a message starts or changes an objective, a word of the user is unclear, or you write an intent, its criteria or its card.
+Read when a message starts or changes an objective, a user word is unclear, or you draft, clarify, amend, or confirm an intent and its criteria.
 
 ## 1. Hearing a message
 
-1. Resolve what each word refers to, in this order: the table of section 6; what the conversation was just about; what exists on the host under the nearest name.
-2. Connect it to the objective and the open work threads; add what the objective needs and it did not say.
-3. Name the exact thing you took it to mean (file, repository, command, value) in the answer's first sentence, so that one word can correct it, and proceed. Ask only when two readings lead to different effects and no source decides; give both and the one you take without an answer.
-4. A question is answered from source, unrecorded; a stop is a hold at once; one `plain` unit in one repository that a revert undoes is the lane `small`; anything else (several units, a contract, an irreversible effect, a new capability) is the lane `objective`: the interview.
+1. Resolve each word in order: section 6 table, recent conversation, nearest existing host name.
+2. Connect it to open objectives/threads and fill in implied requirements.
+3. State the exact target (file, repo, command, value) you took it to mean in your first sentence so one word corrects it, then proceed. Ask only when two readings cause different effects and no source decides; give both and your default.
+4. Lanes: a question answers from source unrecorded; a stop becomes a hold immediately; one revertible `plain` unit in one repo is `small`; anything else (multiple units, contract, irreversible effect, new capability) is `objective` (interview + repeatable clarify).
 
-## 2. The interview
+## 2. Intake and repeatable clarify
 
-Due at every new objective: one message, before the intent is drafted, of at most five questions, each asked only where neither the request, the current requests (`ap request`, `op` `list`) nor a read or measurement you can take now answers it, each with its recommended default:
+Due for every new objective: state your reading, ask up to five targeted questions per round with recommended defaults (only what requests, `ap request` `list`, and live reads/measurements do not already answer), and state what reversible read/draft starts without an answer:
 
-1. Outcome: what is true when this is done, and how it will be seen (the criteria).
-2. First use: who or what uses the result first, on which real case.
-3. Edges: what is not included.
-4. Risk: which effect could not be undone by a revert, or touches private data, a real external target or the login path.
-5. Depth (only when it changes the plan): how far down, in which order.
+1. Outcome: what is true when done and how it is checked (criteria).
+2. First use: who/what uses the result first, on which real case.
+3. Edges: what is explicitly excluded.
+4. Risk: effects not undone by revert, private data, external targets, or login paths.
+5. Entry mode & depth (when it changes the plan): `requirements_first` (product/behavior: Spec -> Design) or `design_first` (infra/architecture: Design -> Spec), and order.
 
-The interview holds no work: its message first says what you took the request to mean, then asks with defaults, then says what you do now without an answer (the first read or measurement with its source; the draft intent on the defaults). An ambiguity you do not ask about goes into `questions` with the default you took. It ends when the intent's required fields are filled and never repeats. An idea not worth building ends with `retire` and the reason.
+**Repeatable focused `clarify` rounds**:
+- Do not design on top of unresolved ambiguity. Run focused `clarify` rounds (`ap intent` op `clarify` -> `clarify_intent`, up to **25 questions total** across rounds, up to 5 targeted questions per round, with optional `round` number, `focus` area, and `append: true`) before Design/Spec/Plan, or whenever analysis surfaces gaps.
+- `clarify_intent` records questions/answers in `clarify_rounds` **without resetting `status`** (a `confirmed` intent stays `confirmed`).
+- Unasked ambiguities still go into `questions` with the default taken. An idea not worth building ends with `retire` and its reason.
 
 ## 3. The intent, its criteria, its card
 
-`ap intent` `draft` holds `outcome`, `first_user`, `origin` (the starting request), `why`, `not_included`, `constraints`, `questions` (at most five, each with a `default`) and up to 12 `criteria`, each a statement with its check: a command, a test, an eval with its threshold, a number with its baseline and direction, or a real run to observe.
+`ap intent` `draft` records `outcome`, `first_user`, `origin` (starting request), optional `entry_mode` (`requirements_first` or `design_first`), `why`, `not_included`, `constraints`, `directory`, `questions` (up to 25 across clarify rounds, each with `default`, optional `round`/`focus`), and up to 12 `criteria` (each a `statement` + executable/observable `check` and optional `baseline`):
 
-- A criterion counts the result in use, never the task's own artifacts (pages, tests, merges), which may only be a denominator. A rate needs its denominator; a count needs its window.
-- A baseline is measured before any change, or written as unmeasured and measured first. A target has a reason (all, none, a limit the user named).
-- Each way a number could be raised by harming something else gets a guardrail criterion. A proxy says what it misses. A value only a worker's report supplies is not evidence.
+- Every criterion measures real domain use, never task paperwork (pages, tests, merges may only be denominators). Rates need denominators; counts need windows.
+- Measure baselines before changes, or mark unmeasured and measure first. Targets need reasons.
+- Add a guardrail criterion for each way a metric could be gamed. State what any proxy misses. A worker's self-report is not evidence.
 
-The card, in the form of skill `report`: the outcome, the criteria, what is not included, the defaults taken. The user's answer is recorded as a request routed to the intent; `confirm` names it in `by`. An answer to a stored question is written with `ap intent`, op `answer`, which keeps the confirmation; `amend` is for a change of the intent's substance and needs the user's confirmation again. A message about two intents is recorded once for each.
+**Card & updates**:
+- Present the card in skill `report` form: outcome, entry mode, criteria, exclusions, defaults taken.
+- Record user replies via `ap request` routed to the intent; `confirm` cites it in `by`.
+- Answering stored questions: `ap intent` op `answer` (`answer_questions`, preserves `confirmed`).
+- **Non-destructive metadata `amend`**: `ap intent` op `amend` changing only `directory`, `entry_mode`, `notes`, or `design` applies `amend_intent_metadata` and **preserves `confirmed` status**.
+- **Substantive `amend`**: changing `outcome`, `first_user`, `why`, `not_included`, or `constraints` applies `amend_intent`, resets status to `draft`, and requires fresh user confirmation.
+- A message spanning two intents is recorded once per intent.
 
 ## 4. Assumed and delegated intents
 
-- When the user is away, the Lead may mark a draft `assumed` (`assume`, with the reason): units of class `plain` may start; `contract` and `effect` wait for `confirmed`. The user sees each assumed intent on the next board with the mark `?`.
-- A request of kind `delegation` hands the confirmation of named intents to the Lead while the user does not step in: `confirm` with that `delegation` and a `reason`; every class may start; each such confirmation is marked on the status print until the user saw it. The user's later word ends it: `end_delegation`.
-- An agent given an everyday task is not a Lead: it drafts, asks and waits, or works in the lane `small`.
+- While the user is away, Lead may mark a draft `assumed` (`assume` + `reason`): `plain` units may start; `contract` and `effect` wait for `confirmed`. Assumed intents appear on the next board marked `?`.
+- A `delegation` request delegates confirmation of named intents to Lead until the user intervenes (`confirm` with `delegation` + `reason`; all classes may start; flagged on status until seen). A later user word ends it (`end_delegation`).
+- A non-Lead agent drafts, asks and waits, or works in lane `small`.
 
 ## 5. The order is taught in one message
 
 > When a request asks for the output of a later stage while the record of an earlier stage is missing, name the missing stage in one line, ask that stage's questions with defaults, and say what you will do without an answer. One message, at most five questions. Not for a question, a stop, an incident, or work that is already in order.
 
-The user's example: «학원 앱을 지금 당장 내 세션 데이터만 분석해서 만들어줘» (build the Academy app now, analysing only my session data). The answer names the missing stage (an intent: outcome, first use, what "my session data only" excludes), asks with defaults, and drafts meanwhile:
+Example: «학원 앱을 지금 당장 내 세션 데이터만 분석해서 만들어줘» (build the Academy app now, analysing only my session data):
 
 ```text
 "Academy 앱을 만드는 objective"로 읽었습니다. intent¹가 없어 그 질문을 기본값과 함께 드립니다.
@@ -53,31 +62,31 @@ The user's example: «학원 앱을 지금 당장 내 세션 데이터만 분석
 ¹ intent: 끝났을 때 참일 결과와 그 확인 방법의 기록
 ```
 
-It does not rest on the model: `add_unit` in the lane `objective` without an intent is refused (`intent_required`).
+Enforced by the store: `add_unit` in lane `objective` without an intent refuses (`intent_required`).
 
 ## 6. How the user refers to things
 
 | The user says | Usually means | Check before acting |
 | --- | --- | --- |
-| 하네스, Harness Engineering | The shared instructions, pointer files and how sessions load them | Not the retired repository of a similar name |
-| 지침, 인스트럭션 | The shared instructions; sometimes a skill or a page | Which file |
-| 런타임 레퍼런스, runtime-reference | `/root/.agents/runtime-references/` (plural) | — |
-| 스킬 | A skill under `/root/.agents/skills/`, or one a single CLI installed | A misspelled name means the nearest one |
-| 메모리 | The store's objects ("단기" and "중장기" both), or a CLI's private memory | Which of the two |
-| 온톨로지, Ontology | Palantir's sense: object types, links, actions in the engine (`lifecycle-platform` `engine/`) | Not a taxonomy |
-| REA, Ghidra Framework | The reverse-engineering tool at `/home/palantirkc/tools/rea`, Ghidra its backend | Static or dynamic; built? |
-| Rust 전환, 마이그레이션 | Moving an implementation to Rust | Which repository and consumer |
-| 컷오버, cutover | Moving a service's live consumers to the new implementation | Which consumers; rollback |
-| 수업 세션 | A CLI session the user runs while teaching | Never send input to it or close it |
-| 워커, 서브에이전트, 에이전트들 | Workers; sometimes every agent, Leads too | — |
-| 새 Lead, 새 세션 | The Lead session that takes the task over next | — |
-| 라우팅 | Which file an agent opens, or which model does which work | `AGENTS.md` section 8, or a unit's tiers |
-| 컨텍스트 거버넌스, Context Governance | Which context each agent loads, from which home, in what order | `CONTEXT-GOVERNANCE.md` |
-| reference-docs, 레퍼런스 문서 | The design sources under `/home/palantirkc/external/reference-docs/` | Only the lines a row of ROUTES.md names (`OFFICIAL-DOCS.md` section 4) |
-| 지표, 메트릭, KPI | A number the user wants watched | Write it as a criterion |
-| VPS, 코드베이스 전체 | This host: repositories, task directories, shared instructions | `CODEBASE-ORIENTATION.md` |
-| CI | The required checks of a pull request | Which repository |
-| 보드 | The board of the current task | — |
-| 정리, 손봐, 개선 | A request whose target and extent are open | Say first what you change and leave |
+| 하네스, Harness Engineering | Shared instructions, pointer files, session loading | Not retired repo |
+| 지침, 인스트럭션 | Shared instructions, skill, or unit page | Which file |
+| 런타임 레퍼런스 | `/root/.agents/runtime-references/` | — |
+| 스킬 | `/root/.agents/skills/` or per-CLI skill | Nearest match if misspelled |
+| 메모리 | Store objects, or CLI private memory | Which of the two |
+| 온톨로지, Ontology | Palantir-style object types, links, actions (`lifecycle-platform` `engine/`) | Not a taxonomy |
+| REA, Ghidra | Reverse-engineering tool `/home/palantirkc/tools/rea` + Ghidra backend | Static vs dynamic; built? |
+| Rust 전환, 마이그레이션 | Moving code to Rust (subject to `p04-03` measured ROI) | Repo, consumer, ROI |
+| 컷오버, cutover | Switching live consumers to new implementation | Consumers; rollback |
+| 수업 세션 | CLI session user runs while teaching | Never send input or close |
+| 워커, 서브에이전트 | Workers; sometimes Leads too | — |
+| 새 Lead, 새 세션 | Next Lead session taking over | — |
+| 라우팅 | Doc/file routing (`AGENTS.md` section 8) or model tiers | Which one |
+| 컨텍스트 거버넌스 | Context loading/home/order (`CONTEXT-GOVERNANCE.md`) | — |
+| reference-docs, 레퍼런스 문서 | Corpus `/home/palantirkc/external/reference-docs/` (ROUTES.md, `OFFICIAL-DOCS.md` section 4) | Line ranges only |
+| 지표, 메트릭, KPI | Number user wants tracked | Write as intent criterion |
+| VPS, 코드베이스 전체 | Host repos, tasks, shared instructions (`CODEBASE-ORIENTATION.md`) | — |
+| CI | Required PR checks | Which repo |
+| 보드 | Current task board | — |
+| 정리, 손봐, 개선 | Open-scope cleanup/improvement | State scope before acting |
 
-What a new expression resolved to is its request's reading (`ap request`); a word the store has no entry for is defined in the one file that needs it.
+Record new resolutions in `ap request` reading; define words absent from the store in the one file needing them.

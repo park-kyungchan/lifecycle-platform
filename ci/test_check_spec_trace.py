@@ -140,6 +140,59 @@ class CheckSpecTraceTest(unittest.TestCase):
         self.assertTrue(r.stdout.endswith(" errors\n"))
         self.assertNotIn(" 0 errors", r.stdout)
 
+    def test_a_draft_requirement_passes_untested_and_activates_when_untagged(self):
+        # Pure spec-first PR: a draft requirement in specs/ap/ passes without any test citation.
+        files = self.base()
+        files["specs/ap/a.md"] += "- R3 [draft]: WHEN X happens, THE SYSTEM SHALL do Y.\n"
+        files["specs/ap/new.md"] = "# New\n\n## Requirements\n\n- R1 [draft]: standalone spec.\n"
+        root = self.make(files)
+        r = run(str(root))
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(r.stdout, "spec-trace: 4 requirements, 2 citations, 0 errors\n")
+        # A test may cite a draft requirement while implementation is in progress.
+        files["tests/a.rs"] += f"// {cite('specs/ap/a.md', 3)}\n"
+        root = self.make(files)
+        r = run(str(root))
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(r.stdout, "spec-trace: 4 requirements, 3 citations, 0 errors\n")
+        # Removing [draft] immediately enforces test traceability on that requirement.
+        files = self.base()
+        files["specs/ap/a.md"] += "- R3: WHEN X happens, THE SYSTEM SHALL do Y.\n"
+        root = self.make(files)
+        r = run(str(root))
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(
+            r.stdout,
+            "requirement_untested@specs/ap/a.md#R3\n"
+            "spec-trace: 3 requirements, 2 citations, 1 errors\n",
+        )
+        # Only exact ` [draft]:` before the colon waives traceability; `[draft]` after the colon is active.
+        files = self.base()
+        files["specs/ap/a.md"] += "- R3: [draft] still active because tag follows colon.\n"
+        root = self.make(files)
+        r = run(str(root))
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(
+            r.stdout,
+            "requirement_untested@specs/ap/a.md#R3\n"
+            "spec-trace: 3 requirements, 2 citations, 1 errors\n",
+        )
+
+    def test_duplicate_draft_and_active_ids_fail(self):
+        for label, extra in (
+            ("active-then-draft", "- R2 [draft]: collides with active R2.\n"),
+            ("draft-then-draft", "- R3 [draft]: first.\n- R3 [draft]: second.\n"),
+            ("draft-then-active", "- R3 [draft]: first.\n- R3: active duplicate.\n"),
+        ):
+            with self.subTest(label=label):
+                files = self.base()
+                files["specs/ap/a.md"] += extra
+                root = self.make(files)
+                r = run(str(root))
+                self.assertEqual(r.returncode, 1, r.stdout)
+                rid = "R2" if label == "active-then-draft" else "R3"
+                self.assertIn(f"requirement_duplicate@specs/ap/a.md#{rid}\n", r.stdout)
+
     def test_a_citation_inside_markdown_counts_for_nothing(self):
         files = self.base()
         files["tests/a.rs"] = f"// {cite('specs/ap/a.md', 1)}\n"
