@@ -4368,7 +4368,10 @@ fn e_engine_member_is_accepted_and_ignored() {
         let (v, exit) = execute(&mut W::new(), &r);
         assert_eq!((end(&v), exit), (("refused", "invalid_input"), 2), "{e}");
         assert_eq!(v["detail"], json!({"field": "engine"}), "{e}");
-        assert_eq!(check_request(&r), (v, 2), "{e}");
+        // The same record but `at`: each call stamps its own second, which two calls may straddle.
+        let (checked, checked_exit) = check_request(&r);
+        assert!(checked["at"].is_string() && v["at"].is_string(), "{e}");
+        assert_eq!((without_at(checked), checked_exit), (without_at(v), 2), "{e}");
     }
     // Any object, naming any repository with or without a URL, is accepted by the check.
     for e in [
