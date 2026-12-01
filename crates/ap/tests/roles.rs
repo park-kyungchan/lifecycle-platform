@@ -334,7 +334,7 @@ fn every_apply_of_ap_claims_its_role() {
     // and `ap deliver` (`deliver.rs`). Every other verb of the table, by the role its source names where it builds the request: the verbs of the Lead,
     // of the drivers (`dispatch`), of delivery, the watch and the pass of the measures.
     let table: [(&str, &[&str]); 9] = [
-        ("request.rs", &["lead", "lead"]),
+        ("request.rs", &["lead", "lead", "lead"]),
         ("intent.rs", &["lead"]),
         ("review.rs", &["lead"]),
         ("watch.rs", &["watch"]),
