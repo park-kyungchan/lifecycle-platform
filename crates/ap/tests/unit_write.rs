@@ -1417,10 +1417,26 @@ fn r53_a_writer_stage() {
     let base = json!({"role": "writer", "account": p("w1"), "model": "opus", "effort": "high",
         "permission_mode": "bypassPermissions", "cwd": p("origin"), "prompt": p("prompt.md"),
         "out": p("w.json"), "limits": {"scratch": p("ws")}});
+    // Admission: `agy` writer is admitted with valid model/effort and scratch-only `limits`,
+    // and refuses `invalid_input@effort` on a Claude model or `invalid_input@limits` without `limits`.
     let mut r = base.clone();
     r["runtime"] = json!("agy");
     let e = ap::run::execute(&mut f, &r).unwrap_err();
-    assert_eq!((e.code, e.field.as_str()), ("invalid_input", "role"), "agy");
+    assert_eq!(
+        (e.code, e.field.as_str()),
+        ("invalid_input", "effort"),
+        "agy"
+    );
+    let mut r = base.clone();
+    r["runtime"] = json!("agy");
+    r["model"] = json!("gemini-4-hydrogen-high");
+    r.as_object_mut().unwrap().remove("limits");
+    let e = ap::run::execute(&mut f, &r).unwrap_err();
+    assert_eq!(
+        (e.code, e.field.as_str()),
+        ("invalid_input", "limits"),
+        "agy-no-limits"
+    );
     let mut r = base.clone();
     r.as_object_mut().unwrap().remove("limits");
     let e = ap::run::execute(&mut f, &r).unwrap_err();

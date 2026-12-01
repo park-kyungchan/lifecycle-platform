@@ -10,6 +10,20 @@ pub const GITHUB_REPOSITORIES: &str =
     "/home/palantirkc/platforms/lifecycle-platform/github/repositories.json";
 const GH_MS: u64 = 30_000;
 
+fn github_apply(s: &impl System) -> String {
+    s.platforms_root()
+        .join("lifecycle-platform/github/apply")
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn github_repositories(s: &impl System) -> String {
+    s.platforms_root()
+        .join("lifecycle-platform/github/repositories.json")
+        .to_string_lossy()
+        .into_owned()
+}
+
 fn call_words(s: &mut impl System, program: &str, words: &[&str]) -> Result<Reply, String> {
     let args: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
     s.call(program, &args, &Value::Null, GH_MS)
@@ -17,19 +31,20 @@ fn call_words(s: &mut impl System, program: &str, words: &[&str]) -> Result<Repl
 }
 
 fn vuln_alert_repos(s: &impl System) -> Result<BTreeSet<String>, String> {
+    let repos_path = github_repositories(s);
     let bytes = s
-        .read(GITHUB_REPOSITORIES)
-        .map_err(|_| format!("{GITHUB_REPOSITORIES} cannot be read"))?;
+        .read(&repos_path)
+        .map_err(|_| format!("{repos_path} cannot be read"))?;
     let v: Value =
-        serde_json::from_slice(&bytes).map_err(|_| format!("{GITHUB_REPOSITORIES} is not JSON"))?;
+        serde_json::from_slice(&bytes).map_err(|_| format!("{repos_path} is not JSON"))?;
     let list = v["repositories"]
         .as_array()
-        .ok_or_else(|| format!("{GITHUB_REPOSITORIES} lacks repositories"))?;
+        .ok_or_else(|| format!("{repos_path} lacks repositories"))?;
     let mut enabled = BTreeSet::new();
     for entry in list {
         let name = entry["repository"]
             .as_str()
-            .ok_or_else(|| format!("{GITHUB_REPOSITORIES} has an entry without repository"))?;
+            .ok_or_else(|| format!("{repos_path} has an entry without repository"))?;
         if entry["vulnerability_alerts"] == true {
             enabled.insert(name.to_owned());
         }
@@ -202,17 +217,12 @@ fn collect_dependabot(
 }
 
 fn collect_settings(s: &mut impl System, out: &mut Vec<Signal>) -> Result<(), String> {
+    let apply_path = github_apply(s);
+    let repos_path = github_repositories(s);
     let r = call_words(
         s,
         "python3",
-        &[
-            "-I",
-            "-B",
-            GITHUB_APPLY,
-            "--check",
-            "--file",
-            GITHUB_REPOSITORIES,
-        ],
+        &["-I", "-B", &apply_path, "--check", "--file", &repos_path],
     )?;
     let v: Value = serde_json::from_slice(&r.stdout)
         .map_err(|_| "github/apply did not print JSON".to_owned())?;

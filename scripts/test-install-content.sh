@@ -93,4 +93,53 @@ fresh; mkdir -p "$t/evil" && echo e > "$t/evil/evil.txt" && tar -C "$t/evil" -cf
 fresh; echo '../escape' >> "$ck/k.tar.paths"; rcheck "an entry of .paths that is not owned" "unexpected path in .paths"
 fresh; rm "$ck/k.tar"; rcheck "a missing tarball" "tarball, .sha256 or .paths missing"
 AP_CONTENT_DST=$absent inst rollback-check; rc=$?; [ "$rc" -eq 2 ] && grep -q '^refuse: usage: rollback-check' "$t/err" && ok "rollback-check wants one tarball" || bad "rollback-check usage rc=$rc"
+# symmetric Claude + Antigravity skill symlink management:
+# links every installed skill in $DST/skills/* (including third-party skills already in $DST/skills/),
+# prunes dangling symlinks (retired skills), preserves non-managed regular dirs (e.g. synced/) and
+# valid external symlinks, and stays consistent across retire + rollback.
+rm -rf "$t/dst6" "$t/claude-skills" "$t/gemini-skills" "$t/ext-skill"
+mkdir -p "$t/dst6/skills/academy-counseling" "$t/claude-skills/synced" "$t/gemini-skills/custom-local" "$t/ext-skill"
+echo ac > "$t/dst6/skills/academy-counseling/SKILL.md"
+echo local > "$t/claude-skills/synced/keep.txt"
+echo local > "$t/gemini-skills/custom-local/SKILL.md"
+echo ext > "$t/ext-skill/SKILL.md"
+ln -s "$t/dst6/skills/explain-precisely" "$t/gemini-skills/explain-precisely"
+ln -s "$t/dst6/skills/herdr-hermes" "$t/gemini-skills/herdr-hermes"
+ln -s "$t/dst6/skills/lead-monitor" "$t/gemini-skills/lead-monitor"
+ln -s "$t/dst6/skills/explain-precisely" "$t/claude-skills/explain-precisely"
+ln -s "$t/ext-skill" "$t/gemini-skills/external-valid"
+git checkout -q "$c7"
+AP_CONTENT_DST=$t/dst6 AP_CLAUDE_SKILLS_DIR=$t/claude-skills AP_GEMINI_SKILLS_DIR=$t/gemini-skills inst install "$c7"; rc=$?; tar_sym=$(sed -n 's/.*backup=//p' "$t/out")
+{ [ "$rc" -eq 0 ] \
+  && [ "$(readlink "$t/claude-skills/x")" = "$t/dst6/skills/x" ] \
+  && [ "$(readlink "$t/claude-skills/z")" = "$t/dst6/skills/z" ] \
+  && [ "$(readlink "$t/claude-skills/academy-counseling")" = "$t/dst6/skills/academy-counseling" ] \
+  && [ "$(readlink "$t/gemini-skills/x")" = "$t/dst6/skills/x" ] \
+  && [ "$(readlink "$t/gemini-skills/z")" = "$t/dst6/skills/z" ] \
+  && [ "$(readlink "$t/gemini-skills/academy-counseling")" = "$t/dst6/skills/academy-counseling" ] \
+  && [ ! -L "$t/gemini-skills/explain-precisely" ] \
+  && [ ! -L "$t/gemini-skills/herdr-hermes" ] \
+  && [ ! -L "$t/gemini-skills/lead-monitor" ] \
+  && [ ! -L "$t/claude-skills/explain-precisely" ] \
+  && [ -d "$t/claude-skills/synced" ] && [ ! -L "$t/claude-skills/synced" ] && [ "$(cat "$t/claude-skills/synced/keep.txt")" = local ] \
+  && [ -d "$t/gemini-skills/custom-local" ] && [ ! -L "$t/gemini-skills/custom-local" ] \
+  && [ -L "$t/gemini-skills/external-valid" ] && [ "$(readlink "$t/gemini-skills/external-valid")" = "$t/ext-skill" ]; } \
+  && ok "symmetric skill sync links all skills, prunes dangling symlinks, keeps regular dirs" \
+  || bad "symmetric skill sync rc=$rc $(cat "$t/err")"
+# retiring a skill prunes its symlinks in both CLIs; rollback restores them.
+git checkout -q -- content && git checkout -q "$c7"
+git rm -q -r content/skills/z; c8=$(commit eight)
+AP_CONTENT_DST=$t/dst6 AP_CLAUDE_SKILLS_DIR=$t/claude-skills AP_GEMINI_SKILLS_DIR=$t/gemini-skills inst install "$c8"; rc=$?; tar_ret=$(sed -n 's/.*backup=//p' "$t/out")
+{ [ "$rc" -eq 0 ] && [ ! -L "$t/claude-skills/z" ] && [ ! -L "$t/gemini-skills/z" ] \
+  && [ -L "$t/claude-skills/x" ] && [ -L "$t/gemini-skills/x" ]; } \
+  && ok "retiring skill prunes symlinks symmetrically" || bad "retire symlink prune rc=$rc $(cat "$t/err")"
+AP_CONTENT_DST=$t/dst6 AP_CLAUDE_SKILLS_DIR=$t/claude-skills AP_GEMINI_SKILLS_DIR=$t/gemini-skills inst rollback "$tar_ret"; rc=$?
+{ [ "$rc" -eq 0 ] && [ "$(readlink "$t/claude-skills/z")" = "$t/dst6/skills/z" ] \
+  && [ "$(readlink "$t/gemini-skills/z")" = "$t/dst6/skills/z" ] \
+  && [ -d "$t/claude-skills/synced" ]; } \
+  && ok "rollback restores retired skill symlinks symmetrically" || bad "rollback symlink restore rc=$rc $(cat "$t/err")"
+# rollback-check never touches skill symlink dirs.
+AP_CONTENT_DST=$absent AP_CLAUDE_SKILLS_DIR=$t/no-claude-skills AP_GEMINI_SKILLS_DIR=$t/no-gemini-skills inst rollback-check "$tar_sym"; rc=$?
+{ [ "$rc" -eq 0 ] && [ ! -e "$t/no-claude-skills" ] && [ ! -e "$t/no-gemini-skills" ]; } \
+  && ok "rollback-check does not touch skill symlink dirs" || bad "rollback-check skill dirs rc=$rc"
 [ "$fails" -eq 0 ] && echo "test-install-content: PASS" || { echo "test-install-content: $fails FAILED"; exit 1; }

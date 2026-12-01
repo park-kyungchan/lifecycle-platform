@@ -9,7 +9,7 @@
 )]
 use ap::host::{Answer, Failure, Reply, System};
 use ap::watch::RUNTIMES;
-use ap::watch::checks::{GITHUB_APPLY, GITHUB_REPOSITORIES};
+use ap::watch::checks::GITHUB_REPOSITORIES;
 use ap::watch::detect::{APT, BACKUP, CHECKS_LOG, DELIVERY, DOOR_LOG, MEMORY_EVENTS};
 use ap::watch::drift::{
     DEFAULT_PC_ONT, DELIVER_CLONE, HOST_TREE, INSTALLED_AP, INSTALLED_ONT, INVENTORY_PATH, UNIT_DIR,
@@ -799,17 +799,17 @@ impl System for F {
                 }
             }
             "python3" => {
-                assert_eq!(
-                    args,
-                    [
-                        "-I",
-                        "-B",
-                        GITHUB_APPLY,
-                        "--check",
-                        "--file",
-                        GITHUB_REPOSITORIES
-                    ]
-                );
+                let apply = self
+                    .platforms_root()
+                    .join("lifecycle-platform/github/apply")
+                    .to_string_lossy()
+                    .into_owned();
+                let repos = self
+                    .platforms_root()
+                    .join("lifecycle-platform/github/repositories.json")
+                    .to_string_lossy()
+                    .into_owned();
+                assert_eq!(args, ["-I", "-B", &apply, "--check", "--file", &repos]);
                 dup(&self.apply_check)
             }
             "git" if args.get(1).is_some_and(|c| c == DELIVER_CLONE) => self.clone_git(args),
@@ -4262,4 +4262,36 @@ fn r33_pc_ont_drift_detects_absent_and_altered_and_skips_offline_or_unconfigured
     f.at(5);
     let v = f.pass();
     assert_eq!((drift_state(&v), opened(&v)), ("ok", vec![]), "{v}");
+}
+
+// spec: specs/ap/watch.md#R25
+#[test]
+fn ap_workspace_root_parametrizes_github_checks_paths() {
+    let mut f = F::quiet();
+    set_policy(
+        &mut f,
+        json!({"repositories": {"park-kyungchan/lifecycle-platform": {}}}),
+    );
+    f.extra_env
+        .push(("AP_WORKSPACE_ROOT".into(), "/root/workspace".into()));
+    let custom_repos = "/root/workspace/platforms/lifecycle-platform/github/repositories.json";
+    let custom_apply = "/root/workspace/platforms/lifecycle-platform/github/apply";
+    f.files.insert(
+        custom_repos.into(),
+        json!({"repositories": [{"repository": "park-kyungchan/lifecycle-platform", "vulnerability_alerts": false}]})
+            .to_string()
+            .into_bytes(),
+    );
+    let v = f.pass();
+    assert_eq!(v["detectors"]["checks"]["state"], "ok", "{v}");
+    let saw_apply = f.calls.borrow().iter().any(|(prog, args, _)| {
+        prog == "python3"
+            && args.iter().any(|a| a == custom_apply)
+            && args.iter().any(|a| a == custom_repos)
+    });
+    assert!(
+        saw_apply,
+        "expected watch checks to use AP_WORKSPACE_ROOT: {:?}",
+        f.calls.borrow()
+    );
 }

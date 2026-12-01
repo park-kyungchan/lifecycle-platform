@@ -15,3 +15,13 @@
 	path = /usr/local/lib/agents-git/work.gitconfig
 [includeIf "gitdir:/home/palantirkc/platforms/lifecycle-platform/"]
 	path = /usr/local/lib/agents-git/clones.gitconfig
+[includeIf "gitdir:/root/workspace/work/ws-*/"]
+	path = /usr/local/lib/agents-git/work.gitconfig
+[includeIf "gitdir:/root/workspace/work/ap-*/"]
+	path = /usr/local/lib/agents-git/work.gitconfig
+[includeIf "gitdir:/root/workspace/work/ont-*/"]
+	path = /usr/local/lib/agents-git/work.gitconfig
+[includeIf "gitdir:/root/workspace/work/mem-*/"]
+	path = /usr/local/lib/agents-git/work.gitconfig
+[includeIf "gitdir:/root/workspace/platforms/lifecycle-platform/"]
+	path = /usr/local/lib/agents-git/clones.gitconfig

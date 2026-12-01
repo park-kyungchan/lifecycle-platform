@@ -2714,3 +2714,177 @@ fn r29_the_hook_form_never_refuses_and_prints_at_most_one_line() {
         );
     }
 }
+
+// spec: specs/ap/request.md#R7
+// spec: specs/ap/request.md#R25
+// spec: specs/ap/request.md#R26
+// spec: specs/ap/request.md#R29
+// spec: specs/ap/request.md#R30
+#[test]
+fn r30_antigravity_transcript_verified_and_dual_hooks_with_dedup() {
+    let mut f = F::new();
+    let home = f.home.as_ref().unwrap().to_str().unwrap().to_owned();
+    let agy_record = format!(
+        "{home}/.gemini/antigravity-cli/brain/conv-1/.system_generated/logs/transcript.jsonl"
+    );
+    let transcript = concat!(
+        r#"{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-11-16T03:04:00Z","content":"sys"}"#,
+        "\n",
+        r#"{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-16T03:04:05Z","content":"ship stage 2b cleanly"}"#,
+        "\n",
+        r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-16T03:04:06Z","model":"gemini-4"}"#,
+        "\n"
+    );
+    f.files
+        .insert(agy_record.clone(), transcript.as_bytes().to_vec());
+
+    // 1. R25 + R7(d): explicit hookless `ap request` reads verified words from Antigravity transcript.jsonl,
+    // while refusing `.gemini/antigravity-cli/antigravity-oauth-token` and `.gemini/config/...`.
+    let q = json!({
+        "op": "record", "request_id": "agy-explicit-1", "agent": "lead", "session": "conv-1",
+        "runtime": "agy", "topic": "ws-v4", "kind": "order", "reading": "Ship Stage 2B.",
+        "words_from": {"record": agy_record, "at": "2026-11-16T03:04:05"}
+    });
+    let v = run(&mut f, &q);
+    assert_eq!(v["words_verified"], true, "{v}");
+    let key = v["request"].as_str().unwrap();
+    assert_eq!(f.request(key)["words"], "ship stage 2b cleanly");
+    assert_eq!(f.request(key)["said_at"], "2026-11-16T03:04:05Z");
+    assert_eq!(f.request(key)["record"], agy_record);
+
+    for bad_path in [
+        format!("{home}/.gemini/antigravity-cli/antigravity-oauth-token"),
+        format!("{home}/.gemini/config/hooks.json"),
+        format!("{home}/.gemini/antigravity-cli/brain/../antigravity-oauth-token"),
+    ] {
+        let mut bad = q.clone();
+        bad["request_id"] = json!("agy-bad-path");
+        bad["words_from"]["record"] = json!(bad_path);
+        let err = ap::request::execute(&mut f, None, &bad).unwrap_err();
+        assert_eq!(
+            (err.code.as_str(), err.field.as_str()),
+            ("invalid_input", "words_from.record"),
+            "{bad_path}"
+        );
+    }
+
+    // 2. R30(a): PreInvocation verified recording + deduplication across repeated tool-loop invocations.
+    let pre = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "conv-1",
+        "lastUserInput": "ship stage 2b cleanly",
+        "transcriptPath": agy_record,
+        "cwd": "/work/ws-lifecycle-v4/wt/repo",
+        "invocationNum": 1
+    });
+    assert!(ap::request::is_hook(&pre));
+    let out1 = ap::request::hook(&mut f, None, &pre).unwrap();
+    let j1: Value = serde_json::from_str(&out1).unwrap();
+    let msg1 = j1["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(msg1.contains("(verified, unrouted) by the hook"), "{msg1}");
+    assert!(msg1.contains(&agy_record), "{msg1}");
+
+    // Second invocation in the same turn (invocationNum: 2, same conversationId + lastUserInput) deduplicates to `{}`!
+    let mut pre2 = pre.clone();
+    pre2["invocationNum"] = json!(2);
+    let out2 = ap::request::hook(&mut f, None, &pre2).unwrap();
+    assert_eq!(out2, "{}", "second PreInvocation must deduplicate");
+
+    // Unverified PreInvocation (no matching line in transcript): records once, deduplicates on second invocation even in later second.
+    let pre_unv = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "conv-2",
+        "lastUserInput": "brand new unverified prompt",
+        "transcriptPath": format!("{home}/.gemini/antigravity-cli/brain/conv-2/.system_generated/logs/transcript.jsonl"),
+        "workspacePaths": ["/work/ws-v4"]
+    });
+    let out_u1 = ap::request::hook(&mut f, None, &pre_unv).unwrap();
+    let ju1: Value = serde_json::from_str(&out_u1).unwrap();
+    let msgu1 = ju1["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(
+        msgu1.contains("(unverified, unrouted) by the hook"),
+        "{msgu1}"
+    );
+    // Advance wall clock by 5s so `said_at` differs: store returns `request_id_reused`, hook deduplicates to `{}`!
+    f.wall += std::time::Duration::from_secs(5);
+    let out_u2 = ap::request::hook(&mut f, None, &pre_unv).unwrap();
+    assert_eq!(
+        out_u2, "{}",
+        "unverified repeat in later second must deduplicate"
+    );
+
+    // Skips: empty lastUserInput, slash command, envelope -> `{}` without calling store.
+    let calls_before = f.calls.len();
+    for skip_input in ["", "/plan", "<event>ping</event>"] {
+        let sk = json!({
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-3",
+            "lastUserInput": skip_input,
+            "cwd": "/work/ws-v4"
+        });
+        assert_eq!(ap::request::hook(&mut f, None, &sk).unwrap(), "{}");
+    }
+    assert_eq!(
+        f.calls.len(),
+        calls_before,
+        "skipped inputs must not call store"
+    );
+
+    // 3. R30(b): Antigravity Stop hook emits `{"decision":"continue","reason":...}` when unrouted requests exist,
+    // and `{}` when continuationActive is true or no unrouted requests exist.
+    let stop_unrouted = json!({
+        "hookEventName": "Stop",
+        "conversationId": "conv-2",
+        "continuationActive": false
+    });
+    let sout = ap::request::hook(&mut f, None, &stop_unrouted).unwrap();
+    let sj: Value = serde_json::from_str(&sout).unwrap();
+    assert_eq!(sj["decision"], "continue", "{sj}");
+    assert!(
+        sj["reason"]
+            .as_str()
+            .unwrap()
+            .contains("1 unrouted request(s) of this session"),
+        "{sj}"
+    );
+
+    let stop_cont = json!({
+        "hookEventName": "Stop",
+        "conversationId": "conv-2",
+        "continuationActive": true
+    });
+    let calls_before = f.calls.len();
+    assert_eq!(ap::request::hook(&mut f, None, &stop_cont).unwrap(), "{}");
+    assert_eq!(
+        f.calls.len(),
+        calls_before,
+        "continuationActive must not call store"
+    );
+
+    let stop_clean = json!({
+        "hookEventName": "Stop",
+        "conversationId": "conv-none",
+        "continuationActive": false
+    });
+    assert_eq!(ap::request::hook(&mut f, None, &stop_clean).unwrap(), "{}");
+
+    // Unknown Antigravity event prints nothing and calls no store.
+    let calls_before = f.calls.len();
+    assert!(ap::request::hook(&mut f, None, &json!({"hookEventName": "SessionStart"})).is_none());
+    assert_eq!(f.calls.len(), calls_before);
+
+    // Real CLI binary accepts Antigravity hook JSON with exit 0 and empty stderr.
+    let payload = serde_json::to_vec(
+        &json!({"hookEventName": "Stop", "conversationId": "c", "continuationActive": true}),
+    )
+    .unwrap();
+    let (status, stdout, stderr) = ap_raw(&[], &payload);
+    assert_eq!(
+        (status, String::from_utf8(stdout).unwrap(), stderr),
+        (Some(0), "{}\n".to_owned(), vec![])
+    );
+}

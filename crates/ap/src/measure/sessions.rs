@@ -160,16 +160,14 @@ fn options(s: &impl System, argv: &[OsString]) -> Result<Options, Failure> {
     } else {
         accounts.into_iter().map(PathBuf::from).collect()
     };
+    let default_work = s.work_root().to_string_lossy().into_owned();
+    let default_platforms = s.platforms_root().to_string_lossy().into_owned();
     Ok(Options {
         since,
         accounts,
         default_accounts,
-        work_root: once
-            .remove("--work-root")
-            .unwrap_or_else(|| "/home/palantirkc/work".into()),
-        platforms_root: once
-            .remove("--platforms-root")
-            .unwrap_or_else(|| "/home/palantirkc/platforms".into()),
+        work_root: once.remove("--work-root").unwrap_or(default_work),
+        platforms_root: once.remove("--platforms-root").unwrap_or(default_platforms),
         stage_dirs: if stage_dirs.is_empty() {
             STAGE_DIRS.iter().map(|d| (*d).to_owned()).collect()
         } else {
@@ -743,8 +741,11 @@ fn cache_path(s: &impl System, o: &Options) -> Option<PathBuf> {
             return (!v.is_empty() && v.starts_with('/')).then(|| PathBuf::from(v));
         }
     }
-    let live_host =
-        o.store.is_none() && o.default_accounts && o.work_root == "/home/palantirkc/work";
+    let default_work = s.work_root();
+    let default_work = default_work.to_string_lossy();
+    let live_host = o.store.is_none()
+        && o.default_accounts
+        && o.work_root.trim_end_matches('/') == default_work.trim_end_matches('/');
     live_host.then(|| PathBuf::from(DEFAULT_CACHE))
 }
 fn load_cache(path: Option<&Path>) -> SessionCache {

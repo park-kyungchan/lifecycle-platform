@@ -2983,3 +2983,35 @@ fn engine_the_kpi_pass_records_once_a_day_and_flow_and_share_answer() {
         "{v}"
     );
 }
+
+// spec: specs/ap/measure.md#R1
+#[test]
+fn ap_workspace_root_parametrizes_measure_sessions_defaults() {
+    let bed = Bed::new();
+    let cache = bed.dir.at("cache/sessions-cache.json");
+    let mut f = Fake::new(&bed.dir);
+    f.env.push((
+        "AP_WORKSPACE_ROOT".into(),
+        bed.dir.0.to_string_lossy().into_owned(),
+    ));
+    f.env.push((
+        "AP_SESSIONS_CACHE".into(),
+        cache.to_string_lossy().into_owned(),
+    ));
+    let cwd = bed.work("task-ws");
+    bed.file(
+        "home/.claude/projects/p/s-ws.jsonl",
+        &[msg("s-ws", "2026-11-18T10:00:00Z", &cwd, "m-ws-1")],
+        "2026-11-18T10:00:01Z",
+    );
+    // No `--work-root` or `--platforms-root`: defaults come from `AP_WORKSPACE_ROOT`!
+    let args: Vec<OsString> = ["sessions", "--since", "2026-11-18"]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+    let (v, status) = measure::run(&mut f, &args).unwrap();
+    assert_eq!(status, 0, "{v}");
+    assert_eq!(v["files"]["read"], 1, "{v}");
+    assert_eq!(v["runs"]["measured"], 1, "{v}");
+    assert!(cache.is_file(), "cache file written for AP_WORKSPACE_ROOT");
+}

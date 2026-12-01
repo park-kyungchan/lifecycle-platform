@@ -4928,18 +4928,6 @@ impl F {
         files
     }
 }
-/// The hidden paths of a run of hiding words (`specs/ap/run-limits.md` R10), each with its words.
-fn hidden_groups(words: &[String]) -> Vec<(String, Vec<String>)> {
-    let mut groups = vec![];
-    let mut i = 0;
-    while i < words.len() {
-        let n = if words[i] == "--tmpfs" { 4 } else { 3 };
-        let p = words[i + n - 1].clone();
-        groups.push((p, words[i..i + n].to_vec()));
-        i += n;
-    }
-    groups
-}
 /// The mode bits of a path.
 fn mode(p: &Path) -> u32 {
     std::fs::metadata(p).unwrap().permissions().mode() & 0o777
@@ -5423,33 +5411,67 @@ fn r12_a_check_on_the_head_runs_in_its_view_and_without_units_as_on_the_base() {
         ["env", "-i", "-C", wt.as_str()].map(str::to_owned)
     );
     assert!(run[at - 1].starts_with("AP_HEAD=") && run[at - 2].starts_with("AP_BASE="));
-    let head = [
-        BWRAP,
-        "--unshare-pid",
-        "--ro-bind",
-        "/",
-        "/",
-        "--dev",
-        "/dev",
-        "--proc",
-        "/proc",
-        "--ro-bind",
-        "/proc/sys",
-        "/proc/sys",
-        "--tmpfs",
-        "/tmp",
-        "--bind",
-        &wt,
-        &wt,
-        "--ro-bind",
-        &dotgit,
-        &dotgit,
-    ];
-    assert_eq!(run[at..at + head.len()], head.map(str::to_owned), "{run:?}");
-    let end = at + run[at..].iter().position(|a| a == "--").unwrap();
     assert_eq!(
-        run[end - 4..=end],
-        ["--cap-drop", "ALL", "--chdir", &wt, "--"].map(str::to_owned)
+        run[at..at + 7],
+        [
+            BWRAP,
+            "--unshare-user",
+            "--disable-userns",
+            "--unshare-pid",
+            "--unshare-net",
+            "--tmpfs",
+            "/tmp",
+        ]
+        .map(str::to_owned),
+        "{run:?}"
+    );
+    let end = at + run[at..].iter().position(|a| a == "--").unwrap();
+    let check_bwrap = &run[at..=end];
+    // Allow-list root: NEVER `--ro-bind / /`, and never binds host secret paths.
+    assert!(
+        !check_bwrap.windows(3).any(|w| w == ["--ro-bind", "/", "/"]),
+        "{check_bwrap:?}"
+    );
+    for secret in [
+        "/.ssh",
+        "/.claude",
+        "/.gemini",
+        "/.gnupg",
+        "/.google_authenticator",
+        "/etc/agent-platform/credentials",
+        "/private",
+    ] {
+        assert!(
+            !check_bwrap
+                .windows(3)
+                .any(|w| (w[0] == "--ro-bind" || w[0] == "--bind") && w[1].ends_with(secret)),
+            "secret {secret} must not be bound in R12 check view: {check_bwrap:?}"
+        );
+    }
+    assert!(
+        check_bwrap
+            .windows(3)
+            .any(|w| w == ["--bind", wt.as_str(), wt.as_str()]),
+        "{check_bwrap:?}"
+    );
+    assert!(
+        check_bwrap
+            .windows(3)
+            .any(|w| w == ["--ro-bind", dotgit.as_str(), dotgit.as_str()]),
+        "{check_bwrap:?}"
+    );
+    assert_eq!(
+        run[end - 6..=end],
+        [
+            "--remount-ro",
+            "/",
+            "--cap-drop",
+            "ALL",
+            "--chdir",
+            &wt,
+            "--"
+        ]
+        .map(str::to_owned)
     );
     assert_eq!(
         run[end + 1..],
@@ -5465,28 +5487,6 @@ fn r12_a_check_on_the_head_runs_in_its_view_and_without_units_as_on_the_base() {
         .map(str::to_owned)
     );
     assert_eq!(f.check_wraps[0], run[at..=end]);
-    // The check hides every existing path of the list, the state of `gh` too, nothing shown; a
-    // stage hides those of them a bind of its launch holds or lies in, the state of `gh` not
-    // (`specs/ap/run-limits.md` R10), with the same words.
-    let hidden = run[at + head.len()..end - 4].to_vec();
-    let dev = f.dev(0);
-    let stage = f.stage_hidden(0, dev + f.stage_words("a1", 1, true, &[]).len());
-    let (check, stage) = (hidden_groups(&hidden), hidden_groups(&stage));
-    let wrap = &f.wraps[0];
-    let mut targets = vec![];
-    for (i, w) in wrap.iter().enumerate() {
-        if (w == "--bind" || w == "--ro-bind") && wrap[i + 1] != "/dev/null" {
-            targets.push(Path::new(&wrap[i + 2]).to_path_buf());
-        }
-    }
-    let related =
-        |p: &str| (targets.iter()).any(|t| Path::new(p).starts_with(t) || t.starts_with(p));
-    let want: Vec<(String, Vec<String>)> = (check.iter())
-        .filter(|(p, _)| related(p) && !p.ends_with("/.config/gh"))
-        .cloned()
-        .collect();
-    assert_eq!(stage, want, "{wrap:?}");
-    assert!(!hidden.iter().any(|w| w == "--bind"), "{hidden:?}");
     // Without units: the plain `sh` call of the base, no view.
     let mut f = F::new();
     f.no_units_after = Some(1);

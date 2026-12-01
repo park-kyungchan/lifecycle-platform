@@ -17,11 +17,52 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
 REPO=$(cd -- "$(dirname -- "$(realpath "$0")")/.." && pwd -P)
 DST=${AP_CONTENT_DST:-/root/.agents}; DST=${DST%/}
 BK=${AP_CONTENT_BACKUP_DIR:-/var/backups/agent-platform-content}
+# Symmetric CLI skill symlink directories: managed by default for the host's /root/.agents target,
+# or explicitly via AP_CLAUDE_SKILLS_DIR / AP_GEMINI_SKILLS_DIR (empty disables).
+if [ -z "${AP_CONTENT_DST:-}" ]; then
+  CLAUDE_SKILLS=${AP_CLAUDE_SKILLS_DIR-/root/.claude/skills}
+  GEMINI_SKILLS=${AP_GEMINI_SKILLS_DIR-/root/.gemini/config/skills}
+else
+  CLAUDE_SKILLS=${AP_CLAUDE_SKILLS_DIR-}
+  GEMINI_SKILLS=${AP_GEMINI_SKILLS_DIR-}
+fi
+CLAUDE_SKILLS=${CLAUDE_SKILLS%/}
+GEMINI_SKILLS=${GEMINI_SKILLS%/}
 refuse() { echo "refuse: $*" >&2; exit 2; }
 stamp=$(date -u +%Y%m%dT%H%M%SZ)-$$
 moved_old=(); placed=()
 # A path is there when it exists or is a symbolic link: a relative link need not resolve where it is staged.
 there() { [ -e "$1" ] || [ -L "$1" ]; }
+# Synchronize one CLI's skills symlink directory with every skill directory under $DST/skills/:
+# - creates or updates symlinks for every directory in $DST/skills/* (never clobbering non-symlink dirs/files);
+# - prunes dangling symlinks (retired skills such as explain-precisely, herdr-hermes, lead-monitor);
+# - preserves non-managed regular directories (e.g. synced/) and valid external symlinks.
+sync_skill_dir() { local link_dir=$1 s name link want entry
+  [ -n "$link_dir" ] || return 0
+  mkdir -p -- "$link_dir"
+  if [ -d "$DST/skills" ]; then
+    for s in "$DST/skills"/*; do
+      [ -d "$s" ] || continue
+      name=$(basename -- "$s")
+      link="$link_dir/$name"
+      want="$DST/skills/$name"
+      if [ -L "$link" ]; then
+        [ "$(readlink -- "$link")" = "$want" ] || ln -sfn -- "$want" "$link"
+      elif [ ! -e "$link" ]; then
+        ln -s -- "$want" "$link"
+      fi
+    done
+  fi
+  for entry in "$link_dir"/*; do
+    [ -L "$entry" ] || continue
+    if [ ! -e "$entry" ]; then
+      rm -f -- "$entry"
+    fi
+  done; }
+sync_skill_links() {
+  sync_skill_dir "$CLAUDE_SKILLS"
+  sync_skill_dir "$GEMINI_SKILLS"
+}
 # Put back what a failed swap changed: remove what was newly placed, then move back what was moved aside.
 restore_moved() { local p
   for p in "${placed[@]:-}"; do [ -n "$p" ] || continue; rm -rf -- "$DST/$p" 2>/dev/null || true; done
@@ -89,6 +130,7 @@ install)
     echo "install_failed_restored@$DST: the previous files are back; kept copy $tarball" >&2; exit 1
   fi
   rm -rf -- "$DST/.old-$stamp"
+  sync_skill_links
   echo "installed $want files=$(grep -c . "$SRC/SHA256SUMS") paths=${#paths[@]} backup=$tarball"
   ;;
 rollback)
@@ -113,6 +155,7 @@ rollback)
   fi
   if [ -f "$tarball.owned-before" ]; then cp -p -- "$tarball.owned-before" "$DST/.content-paths"; else rm -f -- "$DST/.content-paths"; fi
   rm -rf -- "$DST/.old-$stamp"
+  sync_skill_links
   echo "rolled back to $tarball"
   ;;
 rollback-check)

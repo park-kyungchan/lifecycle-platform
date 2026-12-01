@@ -23,8 +23,15 @@ pub mod scan;
 /// The refusal of an argument list that reaches no verb (`specs/ap/verbs.md` R4), byte for byte.
 const UNKNOWN: &[u8] = b"{\"error\":{\"code\":\"usage\",\"field\":\"args\"}}\n";
 
-/// The variable that names the caller's session when a key form has no `--session` (`specs/ap/unit.md` R60).
+/// The legacy Claude Code session variable (`specs/ap/unit.md` R60).
 pub const SESSION_VARIABLE: &str = "CLAUDE_CODE_SESSION_ID";
+/// Neutral-first session environment variable precedence when `--session` is omitted (`specs/ap/unit.md` R60):
+/// `AP_SESSION_ID` > `CLAUDE_CODE_SESSION_ID` > `AGY_CONVERSATION_ID`.
+pub const SESSION_VARIABLES: [&str; 3] = [
+    "AP_SESSION_ID",
+    "CLAUDE_CODE_SESSION_ID",
+    "AGY_CONVERSATION_ID",
+];
 /// The arguments of a key form (`specs/ap/unit.md` R60): at most one word that is no option (the key),
 /// and the options `--store`, `--session`, `--agent` and the verb's own, each with one value, each
 /// at most once, in any order.
@@ -74,15 +81,17 @@ pub fn key_arguments(argv: &[OsString], named: &[&'static str]) -> Result<KeyFor
 }
 impl KeyForm {
     /// The members `request_id`, `agent` and `session` of the request the key form stands for: the
-    /// session `--session`, else the caller's `CLAUDE_CODE_SESSION_ID`, else `usage` (field
-    /// `session`) before any call to the store; the agent `--agent`, else `lead`; the request id drawn
-    /// anew (R60).
+    /// session `--session`, else `AP_SESSION_ID`, else `CLAUDE_CODE_SESSION_ID`, else
+    /// `AGY_CONVERSATION_ID`, else `usage` (field `session`) before any call to the store; the
+    /// agent `--agent`, else `lead`; the request id drawn anew (R60).
     pub fn request(&self, s: &impl System) -> Result<Value, Failure> {
         let caller = || {
-            let env = s.environment().into_iter();
-            env.filter(|(k, v)| k == SESSION_VARIABLE && !v.is_empty())
-                .map(|(_, v)| v)
-                .next()
+            let env = s.environment();
+            SESSION_VARIABLES.iter().find_map(|name| {
+                env.iter()
+                    .find(|(k, v)| k == name && !v.is_empty())
+                    .map(|(_, v)| v.clone())
+            })
         };
         let session = self.session.clone().or_else(caller);
         let session = session.ok_or_else(|| error("usage", "session"))?;

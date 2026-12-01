@@ -4208,12 +4208,11 @@ fn g1_refusals_name_their_field_and_come_before_any_effect() {
     };
     type Edit = Box<dyn Fn(&mut Value)>;
     let mut cases: Vec<(&str, Edit, &str)> = vec![
-        // Changed by the unit `run-any`: an `agy` implementer and fixer are admitted (R47); the
-        // writer stays Claude-only (R53).
+        // `agy` admits `writer` with `limits` (R47, R53); without `limits` it refuses `limits`.
         (
             "role",
             Box::new(set("role", json!("writer"))),
-            "invalid_input@role",
+            "invalid_input@limits",
         ),
         (
             "role",
@@ -4256,8 +4255,8 @@ fn g1_refusals_name_their_field_and_come_before_any_effect() {
             "invalid_input@answer_schema",
         ),
         (
-            "window",
-            Box::new(set("compact_window", json!(400_000))),
+            "window-out-of-range",
+            Box::new(set("compact_window", json!(10))),
             "invalid_input@compact_window",
         ),
         (
@@ -7361,8 +7360,11 @@ fn limits_r4_the_scratch_directory_is_made_once_with_mode_0700_tmp_and_target() 
     assert_eq!((status, &v["account"]), (0, &json!(f.p("a2"))), "{v}");
     assert_eq!(v["attempts"].as_array().unwrap().len(), 2);
     // The second launch finds what the first left: one directory for the call.
-    assert_eq!(f.text("bin/scratch.1"), "700\ntarget\ntmp\n");
-    assert_eq!(f.text("bin/scratch.2"), "700\nmark.1\ntarget\ntmp\n");
+    assert_eq!(f.text("bin/scratch.1"), "700\nfixtures\ntarget\ntmp\n");
+    assert_eq!(
+        f.text("bin/scratch.2"),
+        "700\nfixtures\nmark.1\ntarget\ntmp\n"
+    );
     assert!(!Path::new(&f.p("scratch")).exists());
 }
 
@@ -11880,6 +11882,7 @@ fn var<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
 }
 
 // spec: specs/ap/run.md#R47
+// spec: specs/ap/run.md#R53
 #[test]
 fn g_r47_an_agy_implementer_and_a_fixer_are_admitted_and_a_writer_is_not() {
     let mut f = Fake::new();
@@ -11895,10 +11898,31 @@ fn g_r47_an_agy_implementer_and_a_fixer_are_admitted_and_a_writer_is_not() {
         );
         assert_eq!(v["runtime"], "agy");
     }
+    // `writer` on `agy` requires `limits` with `scratch` only (R53), and runs cleanly under `bwrap`.
     let mut r = f.agy("w.md");
     r["role"] = json!("writer");
-    assert_eq!(code(f.run(&r)), "invalid_input@role");
+    assert_eq!(code(f.run(&r)), "invalid_input@limits");
     assert!(!Path::new(&f.p("w.md.run.json")).exists());
+    let mut rw = f.agy_limited("w-ok.md");
+    rw["role"] = json!("writer");
+    let (vw, status) = f.run(&rw).unwrap();
+    assert_eq!(
+        (status, &vw["state"], &vw["role"], &vw["runtime"]),
+        (0, &json!("ok"), &json!("writer"), &json!("agy")),
+        "{vw}"
+    );
+    // `compact_window` on `agy` is accepted as a warn/no-op (not refused; record stays null; warning in `.err`).
+    let mut rc = f.agy("cw.md");
+    rc["compact_window"] = json!(400_000);
+    let (vc, status) = f.run(&rc).unwrap();
+    assert_eq!((status, &vc["state"]), (0, &json!("ok")), "{vc}");
+    assert!(vc["compact_window"].is_null(), "{vc}");
+    assert!(
+        f.text("cw.md.err")
+            .contains("warning: compact_window ignored for runtime agy"),
+        "{}",
+        f.text("cw.md.err")
+    );
 }
 
 // spec: specs/ap/run.md#R49
@@ -11965,7 +11989,10 @@ fn g_r49_an_agy_stage_gets_the_toolchain_of_the_passwd_home_unless_the_request_n
 fn limits_r1_agy_admits_limits_for_three_roles() {
     let mut f = Fake::new();
     f.agy_lines(&g_run("stage ok"));
-    for (i, role) in ["reviewer", "implementer", "fixer"].into_iter().enumerate() {
+    for (i, role) in ["reviewer", "implementer", "fixer", "writer"]
+        .into_iter()
+        .enumerate()
+    {
         let mut r = f.agy_limited(&format!("x{i}.md"));
         r["role"] = json!(role);
         r["limits"]["scratch"] = json!(f.p(&format!("s{i}")));
@@ -11973,10 +12000,11 @@ fn limits_r1_agy_admits_limits_for_three_roles() {
         assert_eq!(v["state"], "ok", "{role}: {v}");
         assert_eq!(v["limits"]["scratch"], json!(f.p(&format!("s{i}"))));
     }
-    // A writer is refused by its role first.
+    // A writer with extra `limits` members is refused `invalid_input@limits` (R53).
     let mut r = f.agy_limited("w.md");
     r["role"] = json!("writer");
-    assert_eq!(code(f.run(&r)), "invalid_input@role");
+    r["limits"]["write"] = json!([f.p("cwd")]);
+    assert_eq!(code(f.run(&r)), "invalid_input@limits");
     // The paths of the request keep R1's rules on `agy`: a scratch inside the account is refused.
     let mut r = f.agy_limited("z.md");
     r["limits"]["scratch"] = json!(format!("{}/s", r["account"].as_str().unwrap()));
@@ -12030,6 +12058,8 @@ fn limits_r5_an_agy_stage_sees_its_home_and_the_logins_directory_of_its_account_
     );
     let gemini = format!("{account}/.gemini");
     let token = f.p("token");
+    let derived = format!("{home}.agy-token");
+    let token_dst = format!("{home}/.gemini/antigravity-cli/antigravity-oauth-token");
     let after = f.after_unit(0);
     let words = [
         "--tmpfs",
@@ -12041,8 +12071,8 @@ fn limits_r5_an_agy_stage_sees_its_home_and_the_logins_directory_of_its_account_
         &home,
         &home,
         "--ro-bind",
-        &token,
-        &token,
+        &derived,
+        &token_dst,
         "--remount-ro",
         &account,
         "--bind",
@@ -12054,13 +12084,22 @@ fn limits_r5_an_agy_stage_sees_its_home_and_the_logins_directory_of_its_account_
         .windows(words.len())
         .position(|w| w == words)
         .expect("the home's words");
-    // Right after the words of `/dev`, `/proc` and `/proc/sys`; no bind of the account itself.
+    // Right after the words of `/dev`, `/proc` and `/proc/sys`; no bind of the account itself,
+    // and NEVER binding the raw symlink target token path outside `<account>/.gemini`!
     assert_eq!(after[at - 3..at], ["--ro-bind", "/proc/sys", "/proc/sys"]);
     assert!(
         !after
             .windows(3)
             .any(|w| w == ["--bind", &account, &account]),
         "{after:?}"
+    );
+    assert!(
+        !after.iter().any(|w| w == &token),
+        "raw token target must not be bound into bwrap: {after:?}"
+    );
+    assert!(
+        !Path::new(&derived).exists(),
+        "derived agy token must be cleaned up after launch"
     );
     let ro = after
         .windows(2)
@@ -12176,4 +12215,266 @@ fn limits_r18_an_agy_stage_reaches_the_names_of_its_runtime_and_its_role() {
     let mut f = Fake::new();
     let (v, _) = f.run(&f.limited("c.md")).unwrap();
     assert_eq!(v["limits"]["egress"]["names"], json!(["api.anthropic.com"]));
+}
+
+// spec: specs/ap/run-limits.md#R4
+// spec: specs/ap/run-limits.md#R5
+// spec: specs/ap/run-limits.md#R6
+// spec: specs/ap/run-limits.md#R10
+// spec: specs/ap/run-limits.md#R12
+// spec: specs/ap/run-limits.md#R16
+// spec: specs/ap/run.md#R47
+// spec: specs/ap/run.md#R50
+#[test]
+fn v4_bwrap_hardening_ro_skills_corpus_bun_cache_agy_token_and_real_isolation() {
+    let mut f = Fake::new();
+    f.agy_lines(&g_run("stage ok"));
+
+    // Create host-like skills, corpus, bun-cache, private/, edu-*, and secret home dirs inside fake temp root.
+    let skills = f.t.join("home/.agents/skills/ontology-engineering");
+    std::fs::create_dir_all(&skills).unwrap();
+    std::fs::write(skills.join("SKILL.md"), "# OE Skill\n").unwrap();
+    let corpus = f.t.join("external/reference-docs/palantir");
+    std::fs::create_dir_all(&corpus).unwrap();
+    std::fs::write(corpus.join("INDEX.md"), "# Palantir Index\n").unwrap();
+    let bun_cache = f.t.join("bun-cache");
+    std::fs::create_dir_all(&bun_cache).unwrap();
+    std::fs::write(bun_cache.join("pkg.tgz"), "cached\n").unwrap();
+    for secret_dir in [
+        "home/.ssh",
+        "home/.claude",
+        "home/.gemini/antigravity-cli",
+        "home/.gnupg",
+        "private",
+        "work/edu-lessons",
+    ] {
+        std::fs::create_dir_all(f.t.join(secret_dir)).unwrap();
+        std::fs::write(f.t.join(secret_dir).join("secret.txt"), "top-secret\n").unwrap();
+    }
+    std::fs::write(f.t.join("home/.google_authenticator"), "TOTP\n").unwrap();
+
+    // Put a realistic OAuth JSON token with `refresh_token` under fake home/.gemini and symlink agy account to it.
+    let raw_agy_token =
+        f.t.join("home/.gemini/antigravity-cli/antigravity-oauth-token");
+    std::fs::write(
+        &raw_agy_token,
+        json!({
+            "auth_method": "oauth",
+            "id_token_email": "test@example.invalid",
+            "token": {
+                "access_token": "at-valid-123",
+                "refresh_token": "rt-must-be-stripped",
+                "token_type": "Bearer",
+                "expiry": "2026-12-01T15:00:00Z"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let agy_acc_cli = f.t.join("gsec/.gemini/antigravity-cli");
+    std::fs::create_dir_all(&agy_acc_cli).unwrap();
+    std::os::unix::fs::symlink(&raw_agy_token, agy_acc_cli.join("antigravity-oauth-token"))
+        .unwrap();
+
+    // 1. Canonicalized `in_hidden()` blocks `private/`, `.gnupg`, `.google_authenticator`, `.gemini`,
+    // `.claude` (for non-account paths), and symlink bridges pointing to `edu-lessons` or `private/`.
+    let bridge = f.t.join("bridge");
+    std::os::unix::fs::symlink(&f.t, &bridge).unwrap();
+    for (label, bad_path) in [
+        ("private", f.p("private")),
+        (
+            "private-via-symlink",
+            bridge.join("private").to_string_lossy().into_owned(),
+        ),
+        (
+            "edu-via-symlink",
+            bridge
+                .join("work/edu-lessons")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        ("gnupg", f.p("home/.gnupg")),
+        ("totp", f.p("home/.google_authenticator")),
+        ("gemini", f.p("home/.gemini")),
+        ("claude-non-account", f.p("home/.claude")),
+    ] {
+        let mut r = f.limited("bad.md");
+        r["limits"]["write"] = json!([bad_path]);
+        assert_eq!(code(f.run(&r)), "invalid_input@limits", "{label}");
+    }
+
+    // 2. Claude stage under limits: CHECK_FIXTURE_BASE, RO skills/corpus/bun-cache, BUN_INSTALL_CACHE_DIR.
+    let mut rc = f.limited("c-sec.md");
+    rc["env"] = json!({"AP_BUN_CACHE": f.p("bun-cache")});
+    let (vc, status) = f.run(&rc).unwrap();
+    assert_eq!((status, &vc["state"]), (0, &json!("ok")), "{vc}");
+    let c_after = f.after_unit(0);
+    let c_env = f.env_of(0);
+    assert_eq!(
+        var(&c_env, "CHECK_FIXTURE_BASE"),
+        Some(format!("{}/fixtures", f.p("scratch")).as_str())
+    );
+    assert_eq!(
+        var(&c_env, "BUN_INSTALL_CACHE_DIR"),
+        Some(f.p("bun-cache").as_str())
+    );
+    let c_home = vc["home"].as_str().unwrap();
+    assert!(
+        c_after.windows(3).any(|w| {
+            w == [
+                "--ro-bind",
+                f.p("home/.agents/skills").as_str(),
+                format!("{c_home}/skills").as_str(),
+            ]
+        }),
+        "Claude stage must bind host skills RO into stage home: {c_after:?}"
+    );
+    assert!(
+        c_after.windows(3).any(|w| {
+            w == [
+                "--ro-bind",
+                f.p("external/reference-docs").as_str(),
+                f.p("external/reference-docs").as_str(),
+            ]
+        }),
+        "Stage must bind corpus RO: {c_after:?}"
+    );
+    assert!(
+        c_after.windows(3).any(|w| {
+            w == [
+                "--ro-bind",
+                f.p("bun-cache").as_str(),
+                f.p("bun-cache").as_str(),
+            ]
+        }),
+        "Stage must bind bun-cache RO: {c_after:?}"
+    );
+
+    // 3. `agy` stage under limits: derived token strips `refresh_token`, NEVER binds raw `.gemini`,
+    // binds host skills RO into `.gemini/config/skills`, and exports CHECK_FIXTURE_BASE + BUN_INSTALL_CACHE_DIR.
+    // Capture the derived token file during launch via a tiny inspection wrapper.
+    let mut ra = f.agy_limited("a-sec.md");
+    ra["account"] = json!(f.p("gsec"));
+    ra["limits"]["scratch"] = json!(f.p("scratch-agy"));
+    ra["env"] = json!({"AP_BUN_CACHE": f.p("bun-cache")});
+    let (va, status) = f.run(&ra).unwrap();
+    assert_eq!((status, &va["state"]), (0, &json!("ok")), "{va}");
+    let a_after = f.after_unit(1);
+    let a_env = f.env_of(1);
+    let a_home = va["home"].as_str().unwrap();
+    assert_eq!(
+        var(&a_env, "CHECK_FIXTURE_BASE"),
+        Some(format!("{}/fixtures", f.p("scratch-agy")).as_str())
+    );
+    assert_eq!(
+        var(&a_env, "BUN_INSTALL_CACHE_DIR"),
+        Some(f.p("bun-cache").as_str())
+    );
+    assert!(
+        !a_after.iter().any(|w| w.contains("home/.gemini")),
+        "raw host .gemini must NEVER appear in agy bwrap args: {a_after:?}"
+    );
+    assert!(
+        a_after.windows(3).any(|w| {
+            w == [
+                "--ro-bind",
+                format!("{a_home}.agy-token").as_str(),
+                format!("{a_home}/.gemini/antigravity-cli/antigravity-oauth-token").as_str(),
+            ]
+        }),
+        "agy stage must bind derived token over stage home: {a_after:?}"
+    );
+    assert!(
+        a_after.windows(3).any(|w| {
+            w == [
+                "--ro-bind",
+                f.p("home/.agents/skills").as_str(),
+                format!("{a_home}/.gemini/config/skills").as_str(),
+            ]
+        }),
+        "agy stage must bind host skills RO into .gemini/config/skills: {a_after:?}"
+    );
+    // Derived token file is cleaned up on drop after launch.
+    assert!(!Path::new(&format!("{a_home}.agy-token")).exists());
+
+    // 4. Real kernel `bwrap` security probe (executes live on this VPS when userns is available):
+    // Proves raw /root/.ssh, /root/.claude, /root/.gemini, /root/.gnupg, /root/.google_authenticator,
+    // /etc/agent-platform/credentials, private/, and edu-* are ALL unreachable inside bwrap,
+    // while skills, corpus, and bun-cache ARE readable RO!
+    let probe = std::process::Command::new(BWRAP)
+        .args([
+            "--unshare-user",
+            "--disable-userns",
+            "--unshare-pid",
+            "--unshare-net",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--symlink",
+            "usr/bin",
+            "/bin",
+            "--symlink",
+            "usr/lib",
+            "/lib",
+            "--symlink",
+            "usr/lib64",
+            "/lib64",
+            "--symlink",
+            "usr/sbin",
+            "/sbin",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--",
+            "/bin/true",
+        ])
+        .status();
+    if probe.is_ok_and(|s| s.success()) {
+        // Test the REAL `bwrap` command generated for the Claude stage (minus `--` and fake CLI)
+        // AND for an R12 allow-list check view!
+        let sep = c_after.iter().position(|w| w == "--").unwrap();
+        let mut live_args = c_after[1..=sep].to_vec();
+        // Recreate scratch and door mountpoint targets so the recorded argv mounts cleanly.
+        let sdir = f.t.join("scratch");
+        for sub in ["tmp", "target", "fixtures"] {
+            std::fs::create_dir_all(sdir.join(sub)).unwrap();
+        }
+        std::fs::write(f.t.join("scratch.door"), "").unwrap();
+        // Replace derived sign-in if any wasn't present (a1 has no .credentials.json in Fake).
+        let skill_path = format!("{c_home}/skills/ontology-engineering/SKILL.md");
+        let check_script = format!(
+            concat!(
+                "for p in /root/.ssh /root/.claude /root/.gemini /root/.gnupg ",
+                "/root/.google_authenticator /etc/agent-platform/credentials ",
+                "'{priv}' '{edu}' '{fssh}' '{fgem}' '{fgnu}' '{ftotp}' '{fcl}'; do ",
+                "if [ -e \"$p\" ]; then echo \"LEAK:$p\"; exit 1; fi; done; ",
+                "test -r '{skill}' && test -r '{idx}' && test -r '{bun}' || {{ echo 'RO_MISSING'; exit 2; }}; ",
+                "if touch '{idx}.w' 2>/dev/null; then echo 'CORPUS_RW'; exit 3; fi; ",
+                "echo 'BWRAP_ISOLATION_OK'"
+            ),
+            priv = f.p("private/secret.txt"),
+            edu = f.p("work/edu-lessons/secret.txt"),
+            fssh = f.p("home/.ssh/secret.txt"),
+            fgem = f.p("home/.gemini/antigravity-cli/antigravity-oauth-token"),
+            fgnu = f.p("home/.gnupg/secret.txt"),
+            ftotp = f.p("home/.google_authenticator"),
+            fcl = f.p("home/.claude/secret.txt"),
+            skill = skill_path,
+            idx = f.p("external/reference-docs/palantir/INDEX.md"),
+            bun = f.p("bun-cache/pkg.tgz"),
+        );
+        live_args.extend(["/bin/sh", "-c", &check_script].map(str::to_owned));
+        let out = std::process::Command::new(BWRAP)
+            .args(&live_args)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("BWRAP_ISOLATION_OK"),
+            "real bwrap isolation probe failed: status={:?} stdout={stdout} stderr={stderr}",
+            out.status
+        );
+    }
 }

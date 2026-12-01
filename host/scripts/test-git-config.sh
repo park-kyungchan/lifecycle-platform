@@ -35,12 +35,15 @@ equals() { [[ "$1" == "$2" ]]; }
 
 # --- the scratch configuration -------------------------------------------------
 mkdir -p "$scratch/lib/hooks" "$scratch/roster" "$scratch/work" "$scratch/platforms" \
+  "$scratch/root-workspace/work" "$scratch/root-workspace/platforms" \
   "$scratch/other" "$scratch/elsewhere" "$scratch/home" "$scratch/xdg"
 
 rewrite() {
   sed -e "s|/usr/local/lib/agents-git|$scratch/lib|g" \
       -e "s|/home/palantirkc/work/|$scratch/work/|g" \
       -e "s|/home/palantirkc/platforms/|$scratch/platforms/|g" \
+      -e "s|/root/workspace/work/|$scratch/root-workspace/work/|g" \
+      -e "s|/root/workspace/platforms/|$scratch/root-workspace/platforms/|g" \
       -e "s|/root/.local/share/academy-capture-20261113/inputs/|$scratch/roster/|g" \
       "$1" >"$2"
 }
@@ -170,15 +173,35 @@ for unmatched in "$scratch/other/plain" "$scratch/platforms/lifecycle-platform-o
   pass_if "unmatched $(basename "$unmatched"): the commit passes" equals "$rc" 0
 done
 
+# The dual /root/workspace/ prefix matches the same work and clone scopes.
+for task_dir in ws-v4 ap-v4 ont-v4 mem-v4; do
+  make_repo "$scratch/root-workspace/work/$task_dir"
+  pass_if "root-workspace $task_dir: hooksPath" \
+    equals "$(git -C "$scratch/root-workspace/work/$task_dir" config --get core.hooksPath)" "$scratch/lib/hooks"
+  pass_if "root-workspace $task_dir: push.default" \
+    equals "$(git -C "$scratch/root-workspace/work/$task_dir" config --get push.default)" upstream
+done
+rw_clone="$scratch/root-workspace/platforms/lifecycle-platform"
+make_repo "$rw_clone"
+pass_if "root-workspace clone: hooksPath" equals "$(git -C "$rw_clone" config --get core.hooksPath)" "$scratch/lib/hooks"
+pass_if "root-workspace clone: no push.default" equals "$(git -C "$rw_clone" config --get push.default || true)" ""
+stage "$rw_clone" note.txt 'QX7741'
+commit_try "$rw_clone"
+refused_with "root-workspace clone holds a term" '^private_term_staged@note.txt: 1 added lines' 1
+git -C "$rw_clone" reset -q
+rm -f "$rw_clone/note.txt"
+
 # The system file names no excluded repository, and the clones' lines carry no ".git".
 system_file="$repo_root/git/system.gitconfig"
 pass_if "system file: no excluded name" \
   not grep -qE 'education-platform|academy-platform|education-dc-gang-a|/work/edu-' "$system_file"
-pass_if "system file: lifecycle-platform's line" \
+pass_if "system file: lifecycle-platform's line (legacy)" \
   grep -qx '\[includeIf "gitdir:/home/palantirkc/platforms/lifecycle-platform/"\]' "$system_file"
+pass_if "system file: lifecycle-platform's line (/root/workspace)" \
+  grep -qx '\[includeIf "gitdir:/root/workspace/platforms/lifecycle-platform/"\]' "$system_file"
 pass_if "system file: no absorbed or old clone" \
   not grep -qE 'platforms/(agent-platform|ontology-platform|agent-vps-operations)/' "$system_file"
-pass_if "system file: five gitdir lines" equals "$(grep -c '^\[includeIf "gitdir:' "$system_file")" 5
+pass_if "system file: ten gitdir lines" equals "$(grep -c '^\[includeIf "gitdir:' "$system_file")" 10
 pass_if "system file: no .git in a gitdir line" not grep -q '^\[includeIf.*\.git' "$system_file"
 pass_if "hook is executable" test -x "$repo_root/git/hooks/pre-commit"
 pass_if "work file has push.default upstream" \
@@ -457,6 +480,15 @@ alias_run "$scratch/other" task-new "$long"
 pass_if "task-new accepts 64 characters" equals "$rc" 0
 alias_run "$scratch/other" task-new ap-two-part-name
 pass_if "task-new accepts the ap scope" equals "$rc" 0
+
+# AP_WORKSPACE_ROOT sets the default work root when AGENTS_WORK_ROOT is unset.
+rc=0
+(cd "$scratch/other" && env -u AGENTS_WORK_ROOT AP_WORKSPACE_ROOT="$scratch/root-workspace/" git task-new ws-from-wsroot) >"$scratch/out" 2>&1 || rc=$?
+pass_if "task-new via AP_WORKSPACE_ROOT: exit status" equals "$rc" 0
+pass_if "task-new via AP_WORKSPACE_ROOT: created under root-workspace/work" \
+  test -d "$scratch/root-workspace/work/ws-from-wsroot/.git"
+pass_if "task-new via AP_WORKSPACE_ROOT: its own scope applies" \
+  equals "$(git -C "$scratch/root-workspace/work/ws-from-wsroot" config --get push.default)" upstream
 
 # Run from inside a linked worktree: that clone's remotes, branches and log do not change.
 snapshot() {
