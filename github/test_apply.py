@@ -43,6 +43,8 @@ ALLOWED = [
     (r"repos/{r}/rulesets\?per_page=100", {"GET"}),
     (r"repos/{r}/rulesets", {"POST"}),
     (r"repos/{r}/rulesets/\d+", {"GET", "PUT", "DELETE"}),
+    (r"repos/{r}/actions/secrets\?per_page=100", {"GET"}),
+    (r"repos/{r}/actions/secrets/[A-Z_][A-Z0-9_]*", {"DELETE"}),
 ]
 
 
@@ -614,6 +616,145 @@ class Refusals(Base):
         self.assert_reads_equal(self.initial["repositories"])
 
 
+class Secrets(Base):
+    """actions_secrets: compared by name, a live name not listed deleted by an apply, a listed name not live only reported."""
+
+    def with_secrets(self, **listed):
+        """The fixture file with actions_secrets set on the named entries (alpha, beta, gamma)."""
+        settings = json.loads(self.settings.read_text())
+        for entry in settings["repositories"]:
+            short = entry["repository"].split("/")[1]
+            if short in listed:
+                entry["actions_secrets"] = listed[short]
+        self.settings.write_text(json.dumps(settings))
+
+    def live(self, state=None, **names):
+        state = copy.deepcopy(wanted_state(self.initial) if state is None else state)
+        for short, value in names.items():
+            state["repositories"][f"example-owner/{short}"]["actions_secrets"] = value
+        self.set_state(state)
+        return state
+
+    def secret_calls(self):
+        return [(self.method(c), self.endpoint(c)) for c in self.calls() if "/actions/secrets" in self.endpoint(c)]
+
+    def test_an_entry_without_actions_secrets_is_not_read_for_secrets(self):
+        self.live(alpha=["EXTRA_ONE"], beta=["EXTRA_TWO"], gamma=["EXTRA_THREE"])
+        proc, output = self.check()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual([r["result"] for r in output["repositories"]], ["same"] * 3)
+        self.assertEqual(self.secret_calls(), [])
+
+    def test_check_reports_each_name_with_get_only(self):
+        self.with_secrets(alpha=["KEPT", "MISSING"], beta=[])
+        self.live(alpha=["STALE", "KEPT"], beta=[], gamma=["NOT_COMPARED"])
+        proc, output = self.check()
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        results = self.results(output)
+        self.assertEqual(results[ALPHA], {"repository": ALPHA, "result": "differs", "code": None, "undo": None, "differences": [
+            {"setting": "actions_secrets:STALE", "present": "present", "wanted": "absent"},
+            {"setting": "actions_secrets:MISSING", "present": None, "wanted": "present"}]})
+        self.assertEqual((results[BETA]["result"], results[GAMMA]["result"]), ("same", "same"))
+        self.assertTrue(all(d["wanted"] is not None for d in results[ALPHA]["differences"]))  # ap watch: act, never info
+        self.assertEqual(self.secret_calls(), [("GET", f"repos/{r}/actions/secrets?per_page=100") for r in (ALPHA, BETA)])
+        self.assert_only_gets(self.calls())
+
+    def test_a_total_count_above_the_names_received_is_read_failed(self):
+        self.with_secrets(alpha=[], beta=[])
+        state = self.live(alpha=["ONE"], beta=["TWO"])
+        state["repositories"][ALPHA]["actions_secrets_total"] = 101
+        self.set_state(state)
+        proc, output = self.check()
+        self.assertEqual(proc.returncode, 1)
+        results = self.results(output)
+        self.assertEqual((results[ALPHA]["result"], results[ALPHA]["code"], results[ALPHA]["differences"]), ("failed", "read_failed", []))
+        self.assertIn("total_count 101", proc.stderr)
+        self.assertEqual(results[BETA]["differences"], [{"setting": "actions_secrets:TWO", "present": "present", "wanted": "absent"}])
+        proc, output, directory = self.apply()
+        self.assertEqual([(r["result"], r["code"]) for r in output["repositories"]],
+                         [("failed", "read_failed"), ("not_run", None), ("not_run", None)])
+        self.assertFalse(self.writes())
+
+    def test_apply_deletes_after_the_undo_names_them_and_never_writes_a_missing_name(self):
+        self.with_secrets(alpha=["KEPT", "MISSING"], beta=["ONLY_OWNER"], gamma=[])
+        state = self.live(alpha=["STALE_B", "KEPT", "STALE_A"], beta=[], gamma=["OLD"])
+        state["repositories"][ALPHA]["settings"]["allow_squash_merge"] = True
+        self.set_state(state)
+        proc, output, directory = self.apply()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        results = self.results(output)
+        self.assertEqual([results[r]["result"] for r in REPOS], ["applied", "same", "applied"])
+        self.assertEqual(results[BETA]["differences"], [{"setting": "actions_secrets:ONLY_OWNER", "present": None, "wanted": "present"}])
+        self.assertIsNone(results[BETA]["undo"])
+        writes = self.writes()
+        self.assertEqual([(self.method(c), self.endpoint(c)) for c in writes], [
+            ("PATCH", f"repos/{ALPHA}"),
+            ("DELETE", f"repos/{ALPHA}/actions/secrets/STALE_B"), ("DELETE", f"repos/{ALPHA}/actions/secrets/STALE_A"),
+            ("DELETE", f"repos/{GAMMA}/actions/secrets/OLD")])
+        self.assertTrue(all(c["body"] is None for c in writes[1:]))
+        for repo, names in ((ALPHA, ["STALE_B", "STALE_A"]), (GAMMA, ["OLD"])):
+            prefix = repo.replace("/", "__")
+            first = next(c for c in writes if f"repos/{repo}" in self.endpoint(c))
+            self.assertIn(f"{prefix}.undo.sh", first["undo_files"])
+            script = (directory / f"{prefix}.undo.sh").read_text()
+            self.assertIn(f"# Actions secrets this run deletes, which this script does not put back: {' '.join(names)}\n", script)
+            self.assertIn("# a deleted value can only be re-added by the owner\n", script)
+            present = json.loads((directory / f"{prefix}.present.json").read_text())
+            self.assertEqual(present["actions_secrets"], state["repositories"][repo]["actions_secrets"])
+        live = self.repos_state()
+        self.assertEqual((live[ALPHA]["actions_secrets"], live[BETA]["actions_secrets"], live[GAMMA]["actions_secrets"]), (["KEPT"], [], []))
+        # Read again: only the names no apply can write are left.
+        proc, output = self.check()
+        self.assertEqual([r["differences"] for r in output["repositories"]], [
+            [{"setting": "actions_secrets:MISSING", "present": None, "wanted": "present"}],
+            [{"setting": "actions_secrets:ONLY_OWNER", "present": None, "wanted": "present"}], []])
+        # The undo puts back the other settings, says which secrets it cannot put back, and calls no secret endpoint.
+        self.log.write_text("")
+        undo = self.run_undo(results[ALPHA]["undo"])
+        self.assertEqual(undo.returncode, 0, undo.stdout)
+        self.assertEqual(undo.stdout.splitlines()[1:], [
+            f"not put back: actions secret {n}: a deleted value can only be re-added by the owner" for n in ("STALE_B", "STALE_A")])
+        self.assertEqual(self.secret_calls(), [])
+        self.assertTrue(self.repos_state()[ALPHA]["settings"]["allow_squash_merge"])
+
+    def test_a_failed_delete_stops_the_later_repositories(self):
+        self.with_secrets(alpha=[], beta=[])
+        self.live(alpha=["FIRST", "SECOND"], beta=["THIRD"])
+        self.set_faults(fail_write=1)
+        proc, output, directory = self.apply()
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual([(r["result"], r["code"]) for r in output["repositories"]],
+                         [("failed", "write_failed"), ("not_run", None), ("not_run", None)])
+        self.assertEqual([(self.method(c), self.endpoint(c)) for c in self.writes()], [("DELETE", f"repos/{ALPHA}/actions/secrets/FIRST")])
+        self.assertTrue((directory / "example-owner__alpha.undo.sh").exists())
+
+    def test_a_deleted_name_that_is_still_live_is_read_back_differs(self):
+        self.with_secrets(alpha=[])
+        self.live(alpha=["STUCK"])
+        self.set_faults(ignore_write=["/actions/secrets/STUCK"])
+        proc, output, directory = self.apply()
+        self.assertEqual(proc.returncode, 1)
+        results = self.results(output)
+        self.assertEqual((results[ALPHA]["result"], results[ALPHA]["code"]), ("failed", "read_back_differs"))
+        self.assertIn("actions_secrets:STUCK", proc.stderr)
+        self.assertEqual([results[r]["result"] for r in (BETA, GAMMA)], ["not_run", "not_run"])
+
+    def test_malformed_actions_secrets_is_invalid_file(self):
+        good = json.loads(self.settings.read_text())
+        for value in ("NAME", [""], ["lower"], ["1ST"], ["GITHUB_TOKEN"], ["A-B"], ["SAME", "SAME"], [None]):
+            with self.subTest(value=value):
+                body = copy.deepcopy(good)
+                body["repositories"][0]["actions_secrets"] = value
+                self.settings.write_text(json.dumps(body))
+                for mode in (["--check"], ["--undo-dir", str(self.tmp / "u")]):
+                    proc = subprocess.run([sys.executable, "-I", "-B", str(APPLY), *mode, "--file", str(self.settings)], env=self.env,
+                                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+                    self.assertEqual(proc.returncode, 2, proc.stderr)
+                    self.assertIn("invalid_file@github/apply", proc.stderr)
+                self.assertFalse((self.tmp / "u").exists())
+        self.assertEqual(self.calls(), [])
+
+
 class Files(unittest.TestCase):
     """The files of the repository hold exactly point 2's values; they are read in this process, never run."""
 
@@ -621,19 +762,19 @@ class Files(unittest.TestCase):
         module = load_module()
         rulesets, entries = module.load(str(HERE / "repositories.json"))
         settings = {"allow_merge_commit": True, "allow_squash_merge": False, "allow_rebase_merge": False, "delete_branch_on_merge": True}
-        public = {"settings": settings,
-                  "actions": {"enabled": True, "allowed_actions": "selected", "sha_pinning_required": True,
-                              "selected_actions": {"github_owned_allowed": True, "verified_allowed": False,
-                                                   "patterns_allowed": ["Swatinem/rust-cache@*"]}},
-                  "vulnerability_alerts": True, "automated_security_fixes": True}
+
+        def public(repository, patterns):
+            return {"repository": repository, "settings": settings,
+                    "actions": {"enabled": True, "allowed_actions": "selected", "sha_pinning_required": True,
+                                "selected_actions": {"github_owned_allowed": True, "verified_allowed": False,
+                                                     "patterns_allowed": patterns}},
+                    "vulnerability_alerts": True, "automated_security_fixes": True,
+                    "secret_scanning": "enabled", "secret_scanning_push_protection": "enabled", "actions_secrets": []}
+
         self.assertEqual(entries, [
-            dict(public, repository="park-kyungchan/lifecycle-platform"),
-            {"repository": "park-kyungchan/academy-platform", "settings": settings,
-             "actions": {"enabled": True, "allowed_actions": "all", "sha_pinning_required": True}},
-            {"repository": "park-kyungchan/lifecycle-corpus", "settings": settings,
-             "actions": {"enabled": True, "allowed_actions": "selected", "sha_pinning_required": True,
-                         "selected_actions": {"github_owned_allowed": True, "verified_allowed": False,
-                                              "patterns_allowed": []}}},
+            public("park-kyungchan/lifecycle-platform", ["Swatinem/rust-cache@*"]),
+            public("park-kyungchan/academy-platform", ["Swatinem/rust-cache@*", "oven-sh/setup-bun@*"]),
+            public("park-kyungchan/lifecycle-corpus", []),
         ])
         # The archived repositories have no entry, and the two regrouped ones are named by their new names only.
         text = (HERE / "repositories.json").read_text()

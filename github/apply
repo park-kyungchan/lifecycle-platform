@@ -6,7 +6,7 @@
 
 What the files hold, the output, the undo and who applies: github/README.md.
 Every GitHub call is one `gh api` process with the caller's own login, bounded to 60 seconds.
-`--check` makes only GET calls. Exit: 0 when every repository is `same` (check) or `same`/`applied`
+`--check` makes only GET calls. Actions secrets are compared by name only: no value is ever read. Exit: 0 when every repository is `same` (check) or `same`/`applied`
 (apply), 1 otherwise, 2 when nothing was called (invalid_usage, invalid_file, repository_not_listed,
 undo_dir_exists).
 """
@@ -25,7 +25,11 @@ FEATURES = ("vulnerability_alerts", "automated_security_fixes")
 STATUSES = ("secret_scanning", "secret_scanning_push_protection")
 STATUS_VALUES = ("enabled", "disabled")
 RULESET = ("name", "target", "enforcement", "conditions", "rules", "bypass_actors")
-ENTRY = ("repository", "settings", "actions") + FEATURES + STATUSES
+SECRETS = "actions_secrets"
+ENTRY = ("repository", "settings", "actions") + FEATURES + STATUSES + (SECRETS,)
+# GitHub keeps a secret's name in upper case; a name starting with GITHUB_ is refused by GitHub.
+SECRET_NAME = re.compile(r"^(?!GITHUB_)[A-Z_][A-Z0-9_]*$")
+OWNER_ONLY = "a deleted value can only be re-added by the owner"
 REPOSITORY_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$")
 TIMEOUT_SECONDS = 60
 
@@ -150,6 +154,11 @@ def check_entry(entry):
     for key in STATUSES:
         if key in entry and entry[key] not in STATUS_VALUES:
             raise invalid(f"{name}: {key} is enabled or disabled")
+    if SECRETS in entry:
+        names = entry[SECRETS]
+        if (not isinstance(names, list) or not all(isinstance(n, str) and SECRET_NAME.match(n) for n in names)
+                or len(set(names)) != len(names)):
+            raise invalid(f"{name}: {SECRETS} is a list of distinct secret names in upper case")
 
 
 def load(path):
@@ -249,8 +258,24 @@ def ruleset_members(ruleset):
     return {k: ruleset.get(k) for k in RULESET}
 
 
-def read_state(gh, repo):
-    """The values the comparison uses, and nothing else of GitHub's answers."""
+def read_secret_names(gh, base):
+    """The names of the repository's Actions secrets; a value is never read (GitHub's list holds none)."""
+    endpoint = f"{base}/actions/secrets?per_page=100"
+    answer = get_json(gh, endpoint)
+    total = answer.get("total_count") if isinstance(answer, dict) else None
+    secrets = answer.get("secrets") if isinstance(answer, dict) else None
+    if (type(total) is not int or not isinstance(secrets, list)
+            or not all(isinstance(s, dict) and isinstance(s.get("name"), str) for s in secrets)):
+        raise ReadFailed(f"{endpoint}: the answer lacks total_count or the secrets' names")
+    names = [s["name"] for s in secrets]
+    if total > len(names):
+        raise ReadFailed(f"{endpoint}: total_count {total} is above the {len(names)} names received")
+    return names
+
+
+def read_state(gh, repo, entry):
+    """The values the comparison uses, and nothing else of GitHub's answers. The Actions secrets' names are read
+    only for an entry that holds actions_secrets."""
     base = f"repos/{repo}"
     answer = get_json(gh, base)
     settings = members(answer, SETTINGS, base)
@@ -287,6 +312,8 @@ def read_state(gh, repo):
              "vulnerability_alerts": vulnerability_alerts, "automated_security_fixes": automated_security_fixes,
              "classic_protection": classic_protection, "rulesets": rulesets}
     state.update(statuses)
+    if SECRETS in entry:
+        state[SECRETS] = read_secret_names(gh, base)
     return state
 
 
@@ -321,7 +348,21 @@ def differences(entry, rulesets, state):
             add(f"ruleset:{wanted['name']}", ruleset_members(match), wanted, ruleset_id=match["id"])
     for other in live:
         add(f"ruleset:{other['name']}", ruleset_members(other), None, unnamed=True)
+    if SECRETS in entry:
+        # A live name the file does not list is deleted by an apply; a listed name that is not live is only
+        # reported (owner_only): only the owner can set a value, so it is never written nor read back.
+        for name in state[SECRETS]:
+            if name not in entry[SECRETS]:
+                add(f"{SECRETS}:{name}", "present", "absent", secret=name)
+        for name in entry[SECRETS]:
+            if name not in state[SECRETS]:
+                add(f"{SECRETS}:{name}", None, "present", owner_only=True)
     return found
+
+
+def written(found):
+    """The differences an apply writes and reads back: neither a live ruleset no file names nor a missing secret."""
+    return [d for d in found if not d.get("unnamed") and not d.get("owner_only")]
 
 
 def shown(found):
@@ -332,7 +373,7 @@ def plan_writes(entry, state, found):
     """The writes in the fixed order, each with its inverse (None for a create: its delete follows the create)."""
     repo = state["repository"]
     base = f"repos/{repo}"
-    by = {d["setting"]: d for d in found if not d.get("unnamed")}
+    by = {d["setting"]: d for d in written(found)}
     writes = []
     changed = [k for k in SETTINGS if f"settings.{k}" in by]
     if changed:
@@ -364,7 +405,14 @@ def plan_writes(entry, state, found):
         else:
             endpoint = f"{base}/rulesets/{difference['ruleset_id']}"
             writes.append((("PUT", endpoint, difference["wanted"]), ("PUT", endpoint, difference["present"])))
+    for difference in written(found):
+        if "secret" in difference:
+            writes.append((("DELETE", f"{base}/actions/secrets/{difference['secret']}", None), None))
     return writes
+
+
+def deleted_secrets(found):
+    return [d["secret"] for d in written(found) if "secret" in d]
 
 
 def write_file(path, text, mode):
@@ -398,11 +446,12 @@ call() {{
 class Undo:
     """present.json and undo.sh of one repository, written before its first write and after each create."""
 
-    def __init__(self, directory, state):
+    def __init__(self, directory, state, deleted=()):
         self.repo = state["repository"]
         self.prefix = os.path.join(directory, self.repo.replace("/", "__"))
         self.script = f"{self.prefix}.undo.sh"
         self.inverses = []
+        self.deleted = list(deleted)
         write_file(f"{self.prefix}.present.json", json.dumps(state, indent=2, sort_keys=True) + "\n", 0o600)
 
     def add(self, inverse):
@@ -420,6 +469,12 @@ class Undo:
             if path is not None:
                 line += f" --input {shlex.quote(path)}"
             lines.append(line + "\n")
+        if self.deleted:
+            # The names are checked against SECRET_NAME on load: letters, digits and underscores only.
+            lines.append(f"# Actions secrets this run deletes, which this script does not put back: {' '.join(self.deleted)}\n")
+            lines.append(f"# {OWNER_ONLY}\n")
+            for name in self.deleted:
+                lines.append(f"printf 'not put back: actions secret %s: %s\\n' {name} {shlex.quote(OWNER_ONLY)}\n")
         lines.append('exit "$failed"\n')
         write_file(self.script, "".join(lines), 0o700)
 
@@ -438,7 +493,7 @@ def say(code, repo, cause):
 def check_one(gh, entry, rulesets):
     repo = entry["repository"]
     try:
-        state = read_state(gh, repo)
+        state = read_state(gh, repo, entry)
     except ReadFailed as error:
         say("read_failed", repo, error)
         return result(repo, "failed", "read_failed")
@@ -452,7 +507,7 @@ def apply_one(gh, entry, rulesets, directory):
     """The result of one repository and whether every later write stops."""
     repo = entry["repository"]
     try:
-        state = read_state(gh, repo)
+        state = read_state(gh, repo, entry)
     except ReadFailed as error:
         say("read_failed", repo, error)
         return result(repo, "failed", "read_failed"), True
@@ -464,7 +519,7 @@ def apply_one(gh, entry, rulesets, directory):
     if not writes:
         return result(repo, "same", None, found), False
     try:
-        undo = Undo(directory, state)
+        undo = Undo(directory, state, deleted_secrets(found))
         for _, inverse in writes:
             if inverse is not None:
                 undo.add(inverse)
@@ -489,11 +544,11 @@ def apply_one(gh, entry, rulesets, directory):
                 say("write_failed", repo, f"{method} {endpoint}: created, but its delete is not in the undo ({error})")
                 return result(repo, "failed", "write_failed", found, undo.script), True
     try:
-        after = read_state(gh, repo)
+        after = read_state(gh, repo, entry)
     except ReadFailed as error:
         say("read_failed", repo, f"read-back: {error}")
         return result(repo, "failed", "read_failed", found, undo.script), True
-    left = [d["setting"] for d in differences(entry, rulesets, after) if not d.get("unnamed")]
+    left = [d["setting"] for d in written(differences(entry, rulesets, after))]
     if left:
         say("read_back_differs", repo, f"still different after the writes: {', '.join(left)}")
         return result(repo, "failed", "read_back_differs", found, undo.script), True

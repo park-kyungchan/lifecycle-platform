@@ -9,7 +9,7 @@ script. The files are the wanted state; GitHub is compared with them and changed
 | --- | --- |
 | `ruleset-main.json` | The ruleset of the branch `main`: no deletion, no force-push, a pull request merged by merge commit only, and the required checks `rust` and `lead-review`, each from one creator by its `integration_id`: `rust` from GitHub Actions (15368) and `lead-review` from the Lead's App (5863852). The same name from another creator (a stage's or a workflow's token, the owner's login) leaves a pull request blocked. |
 | `ruleset-tags.json` | The ruleset of every tag: no deletion, no force-push. |
-| `repositories.json` | The list of the ruleset files every listed repository gets (`rulesets`) and one entry per repository (`repositories`): the merge buttons (`settings`), the Actions policy (`actions`), Dependabot alerts (`vulnerability_alerts`), Dependabot security pull requests (`automated_security_fixes`) and secret scanning and its push protection (`secret_scanning`, `secret_scanning_push_protection`). An entry holds `secret_scanning` and `secret_scanning_push_protection` only for a repository whose `repos/<r>` answer holds `security_and_analysis`. An entry may hold `repository` alone, which gets the rulesets and nothing else. |
+| `repositories.json` | The list of the ruleset files every listed repository gets (`rulesets`) and one entry per repository (`repositories`): the merge buttons (`settings`), the Actions policy (`actions`), Dependabot alerts (`vulnerability_alerts`), Dependabot security pull requests (`automated_security_fixes`) secret scanning and its push protection (`secret_scanning`, `secret_scanning_push_protection`) and the names of the wanted Actions secrets (`actions_secrets`, "Actions secrets" below). An entry holds `secret_scanning` and `secret_scanning_push_protection` only for a repository whose `repos/<r>` answer holds `security_and_analysis`. An entry may hold `repository` alone, which gets the rulesets and nothing else. |
 | `apply` | The script that compares and applies, through `gh api` with the caller's own login. |
 | `test_apply.py`, `fixtures/` | Its tests, against a fake `gh` (`fixtures/fake_gh.py`) that answers from invented repositories. No test reaches GitHub. |
 
@@ -23,14 +23,14 @@ The file names three repositories. Two are the repositories of the host, by the 
 `park-kyungchan/lifecycle-platform` (formerly `agent-platform`: `ap`, the shared instructions, the engine in
 `engine/`, the host's configuration in `host/`) and `park-kyungchan/academy-platform` (formerly
 `education-platform`); GitHub renamed both and redirects the old names. The third, `park-kyungchan/lifecycle-corpus`,
-is the private repository of the corpus of design sources, whose clone is under /root/workspace/external.
+is the repository of the corpus of design sources, whose clone is under /root/workspace/external.
 
-`park-kyungchan/lifecycle-platform` is private: GitHub answers `security_and_analysis` null for it, so its
-entry holds neither `secret_scanning` nor `secret_scanning_push_protection`; it holds Actions policy
-`selected` with a pattern.
-
-The entry `park-kyungchan/academy-platform` differs: its Actions policy stays `all`, and it has no alerts
-and no Dependabot member, because those are decided by the owner of that repository.
+The three repositories are public. Each entry wants the same: the four merge settings; the Actions policy
+`selected` with the actions GitHub owns, no other verified creator, SHA pinning, and the patterns its
+workflows use (lifecycle-platform `Swatinem/rust-cache@*`; academy-platform `Swatinem/rust-cache@*` and
+`oven-sh/setup-bun@*`; lifecycle-corpus none); Dependabot alerts and Dependabot security pull requests on;
+secret scanning and its push protection `enabled` (the form of GitHub's `security_and_analysis` answer of a
+public repository); and no Actions secret (`actions_secrets` empty), since no workflow of the three reads one.
 
 The archived repositories have no entry, and nothing here compares or writes their settings:
 `ontology-platform` (the engine's former repository, now `engine/`), `agent-vps-operations` (the former
@@ -56,6 +56,10 @@ gets no write and no undo file; otherwise it writes the undo first, then only th
 then reads again and reports `applied`, or `failed` with `read_back_differs`. A failed write or read, or
 a read-back that differs, stops every later write: the repositories after it are `not_run`.
 
+A difference that only the owner can resolve (a secret the file lists and GitHub does not hold, "Actions
+secrets" below) is never written and is left out of the read-back: it alone makes a repository `same`
+in an apply, as a live ruleset that no file names does, and it stops no later repository.
+
 `--file PATH` names another settings file (the ruleset files are read beside it). `--repo` limits the run
 to the named entries. Exit 2 means nothing was called: `invalid_usage`, `invalid_file`,
 `repository_not_listed` or `undo_dir_exists`.
@@ -72,6 +76,23 @@ puts back each setting the run was about to change, in the reverse order of the 
 the run created by its new id, runs every call whatever the earlier ones answered, prints each result and
 exits 1 when one failed. Read `--check` again after an undo.
 
+## Actions secrets
+
+`actions_secrets` lists the names of the Actions secrets a repository is to hold; an entry without it is
+not read for secrets and not compared. Only names are compared: `--check` reads
+`GET repos/<r>/actions/secrets?per_page=100`, which lists names and dates and never a value, and a
+`total_count` above the names received is `read_failed`. Each name is one difference with the setting
+`actions_secrets:<name>`: a live name the file does not list has `present` `"present"` and `wanted`
+`"absent"`; a listed name GitHub does not hold has `present` null and `wanted` `"present"`. Neither has
+`wanted` null, so the watch (`specs/ap/watch.md` R25) acts on both.
+
+An apply deletes each `"absent"` name with `DELETE repos/<r>/actions/secrets/<name>`, after its other
+writes. The undo is written first and holds the names it deletes and the line `a deleted value can only be
+re-added by the owner`; `bash OWNER__NAME.undo.sh` prints that line for each name and calls nothing for
+it. A `"present"` difference is never written: only the owner can set a value, by hand, on the
+repository's settings page. A name is written as GitHub lists it: upper case, letters, digits and `_`,
+not starting with a digit or `GITHUB_`.
+
 ## Who applies
 
 Only the Lead applies, by hand, in a worktree at a merged commit of `main`, one repository at a time
@@ -80,6 +101,22 @@ No timer, workflow or `ap` verb applies these files.
 
 The classic protection of a refused repository is removed by the Lead by hand, immediately before the
 Lead's apply of that repository, and its `main` has no protection between those two calls.
+
+## The credentials
+
+Every credential that reaches these three repositories, and nothing else: no Actions secret is held by any
+of them (`actions_secrets` is empty for each), and no deploy key is named here.
+
+| Credential | Held by | Permissions | Expiry | Used for |
+| --- | --- | --- | --- | --- |
+| The Lead's App `kc-ap-lead`, id 5863852 | Its private key, in the file `units.github.lead_app.key` names; `ap` passes the path to `openssl` and never opens it | `Commit statuses: read and write`, nothing else | The key has none and is replaced from the App's page; each installation token it signs lasts one hour and reaches one repository | Posting the status `lead-review` only, on a repository where the App is installed |
+| A stage token, one fine-grained personal access token per repository (lifecycle-platform, academy-platform, lifecycle-corpus) | The file `units.github.stage_tokens` names for that repository, read anew before each author stage; `GH_TOKEN` of that repository's implementer and fixer | `Repository access` that repository alone; `Contents: read and write`, `Pull requests: read and write`, `Workflows: read and write`, `Actions: read-only`, `Commit statuses: read-only` (and `Metadata: read-only`, added by GitHub) | The expiry set at its creation, shown on the token's page; the user writes a new token to the file before it | An author's push and its writes to its own pull request |
+| The host's login (`gh` of the host, with the OAuth scope `workflow`) | The host's `gh` configuration; never given to a stage | The account's | None; the user revokes it from the account's settings | The Lead's and the user's hand work (`github/apply`, an archive, the removal of a classic protection, the pushes of (vii) below), the run's merge and update push, and the run again of a required check whose job never started (`check_not_started`) |
+
+`Workflows` on a stage token is also what the merge and the update push of a pull request that changes
+`.github/workflows/` need, once those two calls move from the host's login to the token. `Actions` is
+read-only on a stage token, so the run again of a `check_not_started` check, which writes to Actions,
+stays on the host's login.
 
 ## The Lead's App and the stage tokens
 
@@ -154,7 +191,7 @@ too (a push, a close, a branch deleted, a tag created). None of that reaches `ma
 pull request: `ap unit run` posts `lead-review` on the judged head alone, merges with
 `--match-head-commit <that head>` and judges a moved head again (`specs/ap/unit-run.md` R30, R31). With `Workflows`, a stage can change a
 workflow on its own branch, and that workflow runs on its push or pull request with the repository's
-Actions secrets, before `ap unit run`'s protected-path stop reads the diff; `main` still takes only a pull
+Actions secrets (none is wanted, "Actions secrets" above), before `ap unit run`'s protected-path stop reads the diff; `main` still takes only a pull
 request that passes `lead-review` and the required checks.
 
 (vii) What it does not reach: another repository and writing a commit status (it only reads them). A push
