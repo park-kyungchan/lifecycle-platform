@@ -491,6 +491,12 @@ impl System for Fake {
         self.alive.insert(unit);
         Ok(child)
     }
+    /// The fake is the service manager (its `launch` and its `systemctl`), so the stage's calls
+    /// do not depend on whether systemd is the init of the host the test runs on (a stage's view
+    /// of this host, or a runner).
+    fn units(&self) -> bool {
+        true
+    }
     fn home(&self) -> Option<PathBuf> {
         Some(self.t.join("home"))
     }
