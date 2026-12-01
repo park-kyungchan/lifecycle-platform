@@ -349,6 +349,72 @@
       "opus"
      ]
     }
+   },
+   "typescript": {
+    "small": {
+     "implementer": [
+      "claude",
+      "opus"
+     ],
+     "verifier": [
+      "claude",
+      "opus"
+     ]
+    },
+    "large": {
+     "implementer": [
+      "claude",
+      "opus"
+     ],
+     "verifier": [
+      "claude",
+      "opus"
+     ]
+    }
+   },
+   "script": {
+    "small": {
+     "implementer": [
+      "claude",
+      "opus"
+     ],
+     "verifier": [
+      "claude",
+      "opus"
+     ]
+    },
+    "large": {
+     "implementer": [
+      "claude",
+      "opus"
+     ],
+     "verifier": [
+      "claude",
+      "opus"
+     ]
+    }
+   },
+   "python": {
+    "small": {
+     "implementer": [
+      "claude",
+      "opus"
+     ],
+     "verifier": [
+      "claude",
+      "opus"
+     ]
+    },
+    "large": {
+     "implementer": [
+      "claude",
+      "opus"
+     ],
+     "verifier": [
+      "claude",
+      "opus"
+     ]
+    }
    }
   },
   "bar": {
