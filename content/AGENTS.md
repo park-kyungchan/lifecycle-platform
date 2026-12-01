@@ -57,8 +57,8 @@ English everywhere except user messages (prompts/notes too). Korean only in user
 
 ## 8. Where things are
 
-- `/home/palantirkc/platforms/<repo>/`: repos (`git -C /home/palantirkc/platforms/<repo> show origin/main:<path>` or worktree).
-- `/home/palantirkc/work/<scope>-<topic>/`: task dirs (`wt/<repo>/`); read `STATE.md` if present.
-- `/home/palantirkc/external/`: pinned source; corpus `/home/palantirkc/external/reference-docs/` (ROUTES.md; `/root/.agents/runtime-references/OFFICIAL-DOCS.md` section 4).
+- `/root/workspace/platforms/<repo>/`: repos (`git -C /root/workspace/platforms/<repo> show origin/main:<path>` or worktree).
+- `/root/workspace/work/<scope>-<topic>/`: task dirs (`wt/<repo>/`); read `STATE.md` if present.
+- `/root/workspace/external/`: pinned source; corpus `/root/workspace/external/reference-docs/` (ROUTES.md; `/root/.agents/runtime-references/OFFICIAL-DOCS.md` section 4).
 - `/root/.agents/`: instructions, `skills/`, `runtime-references/`.
 - Store: `ap status`, `ont`.

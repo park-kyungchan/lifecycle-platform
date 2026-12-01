@@ -15,7 +15,7 @@ The engine knows no domain; domains and the harness use it through their own sch
 
 ## 2. Repositories and crates
 
-Workspace root defaults to `/home/palantirkc` (`AP_WORKSPACE_ROOT` overrides it in `ap`). Main checkouts live under `platforms/<repo>/` and can lag `origin/main`: always read via `git -C /home/palantirkc/platforms/<repo> show origin/main:<path>` (after `fetch -q origin`) or a task worktree (`work/<scope>-<topic>/wt/<repo>/`), and edit only in a worktree.
+Workspace root defaults to `/root/workspace` (`AP_WORKSPACE_ROOT` overrides it in `ap`). Main checkouts live under `platforms/<repo>/` and can lag `origin/main`: always read via `git -C /root/workspace/platforms/<repo> show origin/main:<path>` (after `fetch -q origin`) or a task worktree (`work/<scope>-<topic>/wt/<repo>/`), and edit only in a worktree.
 
 | Repo | Directory / crate | Role | Start at |
 | --- | --- | --- | --- |
@@ -29,17 +29,17 @@ Workspace root defaults to `/home/palantirkc` (`AP_WORKSPACE_ROOT` overrides it 
 | | `specs/`, `ci/`, `scripts/` | Contracts (`specs/ap/`, `specs/content/`), `./check` scripts, installers | `map.json` |
 | `academy-platform` | `crates/edu-academy-{core,sources,teacher,mcp}` | Polyglot (`p04-03`): Rust domain/workflow/sources/MCP + Bun/TypeScript `modules/academy-workbench/` + Python helpers | `src/lib.rs`, `modules/academy-workbench/README.md` |
 | | `content/skills/` | `academy-lesson-day`, `academy-dailyrecord-authoring`, `academy-prestudy-review` | Each `SKILL.md` |
-| Custody repos | `/home/palantirkc/projects/` | `bible-commentary-station`, `daniel-prayer-operations`, `park-kyungchan.github.io` | Open only when task names it |
+| Custody repos | `/root/workspace/projects/` | `bible-commentary-station`, `daniel-prayer-operations`, `park-kyungchan.github.io` | Open only when task names it |
 
 ## 3. Tasks and plans
 
 | Looking for | Entry |
 | --- | --- |
 | Live work state (requests, intents, units, runs, findings, holds, principles) | `ap status --brief` in task dir; `ONTOLOGY-USE.md` |
-| Task working directory & scratch | `/home/palantirkc/work/<scope>-<topic>/` (`STATE.md` if present) |
+| Task working directory & scratch | `/root/workspace/work/<scope>-<topic>/` (`STATE.md` if present) |
 | Repo-versioned designs | `docs/designs/<topic>.md` in owning repo (legacy: `DESIGN-<topic>.md` in task dir) |
-| Academy lessons | `/home/palantirkc/work/edu-lessons/STATE.md` |
-| Directory naming & archives | `NAMING.md`; recovery only at `/home/palantirkc/archive/INDEX.md` (carries no live rule) |
+| Academy lessons | `/root/workspace/work/edu-lessons/STATE.md` |
+| Directory naming & archives | `NAMING.md`; recovery only at `/root/workspace/archive/INDEX.md` (carries no live rule) |
 
 ## 4. Services and state on the host
 
@@ -54,9 +54,9 @@ Workspace root defaults to `/home/palantirkc` (`AP_WORKSPACE_ROOT` overrides it 
 
 ## 5. External tools
 
-Third-party tools live under `/home/palantirkc/tools/`, pinned sources under `/home/palantirkc/external/` (read-only). Design corpus: `/home/palantirkc/external/reference-docs/` (`OFFICIAL-DOCS.md` section 4).
+Third-party tools live under `/root/workspace/tools/`, pinned sources under `/root/workspace/external/` (read-only). Design corpus: `/root/workspace/external/reference-docs/` (`OFFICIAL-DOCS.md` section 4).
 
-- **REA** (`/home/palantirkc/tools/rea`, `node scripts/rea.mjs mcp` when `dist/` exists) + **Ghidra** (`/home/palantirkc/tools/ghidra_12.1.4_PUBLIC` via `GHIDRA_INSTALL_DIR`): static analysis allowed when named by task; building/registering needs task authority; dynamic attach/capture needs explicit user word each time.
+- **REA** (`/root/workspace/tools/rea`, `node scripts/rea.mjs mcp` when `dist/` exists) + **Ghidra** (`/root/workspace/tools/ghidra_12.1.4_PUBLIC` via `GHIDRA_INSTALL_DIR`): static analysis allowed when named by task; building/registering needs task authority; dynamic attach/capture needs explicit user word each time.
 
 ## 6. Searching
 

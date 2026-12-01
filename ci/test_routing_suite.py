@@ -388,7 +388,7 @@ class Unit(unittest.TestCase):
         prompt = cli[-1]
         self.assertIn("SITUATION-SECRET-ONE", prompt)
         self.assertIn("start at %s/AGENTS.md" % w.root, prompt)
-        self.assertIn("Never open anything under /home/palantirkc/work/edu-*", prompt)
+        self.assertIn("Never open anything under /root/workspace/work/edu-*", prompt)
         self.assertIn("Do not do the assignment.", prompt)
         self.assertIn("Read, search and run any reading command you need", prompt)
         [run] = w.cli_runs()
@@ -593,11 +593,11 @@ class Watch(unittest.TestCase):
 
 class Deny(unittest.TestCase):
     def test_the_fixed_deny_patterns(self):
-        edu = "/home/palantirkc/platforms/education-platform"
-        wt = "/home/palantirkc/work/*/wt/education-platform*"
-        acad = "/home/palantirkc/platforms/academy-platform"
-        acad_wt = "/home/palantirkc/work/*/wt/academy-platform*"
-        want = (["/home/palantirkc/work/edu-*"]
+        edu = "/root/workspace/platforms/education-platform"
+        wt = "/root/workspace/work/*/wt/education-platform*"
+        acad = "/root/workspace/platforms/academy-platform"
+        acad_wt = "/root/workspace/work/*/wt/academy-platform*"
+        want = (["/root/workspace/work/edu-*"]
                 + ["%s/%s" % (base, d) for base in (edu, wt, acad, acad_wt)
                    for d in ("context", "apps", "modules", "migration")]
                 + ["~/.claude*/projects/*edu-*", "~/.claude*/projects/*education-platform*",

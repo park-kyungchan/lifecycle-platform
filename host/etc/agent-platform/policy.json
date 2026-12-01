@@ -43,13 +43,13 @@
  },
  "repositories": {
   "park-kyungchan/lifecycle-platform": {
-   "clone": "/home/palantirkc/platforms/lifecycle-platform"
+   "clone": "/root/workspace/platforms/lifecycle-platform"
   },
   "park-kyungchan/academy-platform": {
-   "clone": "/home/palantirkc/platforms/academy-platform"
+   "clone": "/root/workspace/platforms/academy-platform"
   },
   "park-kyungchan/lifecycle-corpus": {
-   "clone": "/home/palantirkc/external/reference-docs"
+   "clone": "/root/workspace/external/reference-docs"
   }
  },
  "reviews": {

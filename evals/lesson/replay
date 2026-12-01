@@ -294,7 +294,7 @@ def main(argv):
     ap.add_argument("--store", required=True)
     ap.add_argument("--day", action="append", required=True)
     ap.add_argument("--sessions")
-    ap.add_argument("--lesson-cwd", default="/home/palantirkc/work/edu-lessons")
+    ap.add_argument("--lesson-cwd", default="/root/workspace/work/edu-lessons")
     ap.add_argument("--ont", default="ont")
     ap.add_argument("--cut-marker", default="\u2026", help="the store's cut marker, removed from the end of a cut text")
     a = ap.parse_args(argv)

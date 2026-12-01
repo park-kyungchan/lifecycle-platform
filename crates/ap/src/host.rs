@@ -25,9 +25,9 @@ pub(crate) const LIMIT: u64 = 1_048_576;
 pub const ANSWER_LIMIT: u64 = 8_388_608;
 /// The directory of the host's Git hooks, which the host's Git configuration names.
 const GIT_HOOKS: &str = "/usr/local/lib/agents-git/hooks";
-/// The environment variable that overrides the host workspace root (default `/home/palantirkc`).
+/// The environment variable that overrides the host workspace root (default `/root/workspace`).
 pub const WORKSPACE_ROOT_ENV: &str = "AP_WORKSPACE_ROOT";
-pub(crate) const DEFAULT_WORKSPACE_ROOT: &str = "/home/palantirkc";
+pub(crate) const DEFAULT_WORKSPACE_ROOT: &str = "/root/workspace";
 #[derive(Debug)]
 pub struct Failure {
     pub code: &'static str,
@@ -157,7 +157,7 @@ pub trait System {
         }
         std::fs::read(path)
     }
-    /// The workspace root (`AP_WORKSPACE_ROOT` when set, non-empty and absolute, else `/home/palantirkc`).
+    /// The workspace root (`AP_WORKSPACE_ROOT` when set, non-empty and absolute, else `/root/workspace`).
     fn workspace_root(&self) -> PathBuf {
         self.environment()
             .into_iter()

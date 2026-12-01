@@ -74,7 +74,7 @@ Enforced by the store: `add_unit` in lane `objective` without an intent refuses 
 | 스킬 | `/root/.agents/skills/` or per-CLI skill | Nearest match if misspelled |
 | 메모리 | Store objects, or CLI private memory | Which of the two |
 | 온톨로지, Ontology | Palantir-style object types, links, actions (`lifecycle-platform` `engine/`) | Not a taxonomy |
-| REA, Ghidra | Reverse-engineering tool `/home/palantirkc/tools/rea` + Ghidra backend | Static vs dynamic; built? |
+| REA, Ghidra | Reverse-engineering tool `/root/workspace/tools/rea` + Ghidra backend | Static vs dynamic; built? |
 | Rust 전환, 마이그레이션 | Moving code to Rust (subject to `p04-03` measured ROI) | Repo, consumer, ROI |
 | 컷오버, cutover | Switching live consumers to new implementation | Consumers; rollback |
 | 수업 세션 | CLI session user runs while teaching | Never send input or close |
@@ -82,7 +82,7 @@ Enforced by the store: `add_unit` in lane `objective` without an intent refuses 
 | 새 Lead, 새 세션 | Next Lead session taking over | — |
 | 라우팅 | Doc/file routing (`AGENTS.md` section 8) or model tiers | Which one |
 | 컨텍스트 거버넌스 | Context loading/home/order (`CONTEXT-GOVERNANCE.md`) | — |
-| reference-docs, 레퍼런스 문서 | Corpus `/home/palantirkc/external/reference-docs/` (ROUTES.md, `OFFICIAL-DOCS.md` section 4) | Line ranges only |
+| reference-docs, 레퍼런스 문서 | Corpus `/root/workspace/external/reference-docs/` (ROUTES.md, `OFFICIAL-DOCS.md` section 4) | Line ranges only |
 | 지표, 메트릭, KPI | Number user wants tracked | Write as intent criterion |
 | VPS, 코드베이스 전체 | Host repos, tasks, shared instructions (`CODEBASE-ORIENTATION.md`) | — |
 | CI | Required PR checks | Which repo |

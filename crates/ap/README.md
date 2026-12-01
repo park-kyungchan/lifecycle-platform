@@ -81,7 +81,7 @@ Every path is absolute. Optional `store` forwards `--store` to every `ont` call.
 The review object owns the verdict; `lead-review` is a derived commit status.
 The rulesets of the three platform repositories require it beside `rust`.
 
-`start` reads and hashes a regular prompt file below `/home/palantirkc/work/`.
+`start` reads and hashes a regular prompt file below `/root/workspace/work/`.
 With a pull request, it checks that the request is open at exactly `head`.
 Each optional run must exist, belong to the task and occur once. It applies
 `start_review` with a stable request id based on task key, kind, head and prompt
@@ -93,7 +93,7 @@ A closed review is refused with `review_already_closed`; retry with a new `attem
 It does not launch a reviewer. Example stdin for `ap review start`:
 
 ```json
-{"task_dir":"/home/palantirkc/work/example","kind":"packet","head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","base":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","repository":"owner/repo","pull_request":12,"runs":[{"object_type":"worker_run","namespace":{"instance":"vps://palantirkc","account":"root"},"native_key":"run-key"}],"model":"reviewer-model","effort":"high","prompt":"/home/palantirkc/work/example/prompt.md"}
+{"task_dir":"/root/workspace/work/example","kind":"packet","head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","base":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","repository":"owner/repo","pull_request":12,"runs":[{"object_type":"worker_run","namespace":{"instance":"vps://palantirkc","account":"root"},"native_key":"run-key"}],"model":"reviewer-model","effort":"high","prompt":"/root/workspace/work/example/prompt.md"}
 ```
 
 `close` reads a regular report file below the work root, at most 1 MiB. Its
@@ -105,7 +105,7 @@ close request id hashes the review key and report hash (`abandoned` without a
 report). Example stdin for `ap review close`:
 
 ```json
-{"review":{"object_type":"review","namespace":{"instance":"vps://palantirkc","account":"root"},"native_key":"review-key"},"report":"/home/palantirkc/work/example/report.md","account":"b","session":"reviewer-session"}
+{"review":{"object_type":"review","namespace":{"instance":"vps://palantirkc","account":"root"},"native_key":"review-key"},"report":"/root/workspace/work/example/report.md","account":"b","session":"reviewer-session"}
 ```
 
 `revoke` reads a review with a repository and head. When its `status` is

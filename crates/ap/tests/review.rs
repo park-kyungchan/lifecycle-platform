@@ -14,10 +14,10 @@ use std::{
     path::PathBuf,
 };
 
-const TASK: &str = "/home/palantirkc/work/example";
-const PROMPT: &str = "/home/palantirkc/work/example/prompt.md";
-const REPORT: &str = "/home/palantirkc/work/example/report.md";
-const WT: &str = "/home/palantirkc/work/example/wt/repo";
+const TASK: &str = "/root/workspace/work/example";
+const PROMPT: &str = "/root/workspace/work/example/prompt.md";
+const REPORT: &str = "/root/workspace/work/example/report.md";
+const WT: &str = "/root/workspace/work/example/wt/repo";
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const BASE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const VERDICT: &[u8] = b"Verdict: accept\nEvidence\n";
@@ -260,7 +260,7 @@ fn revoke_exact_calls_and_status() {
 }
 #[test]
 fn prompt_unreadable() {
-    for path in [PROMPT, "/tmp/prompt", "/home/palantirkc/work/../prompt"] {
+    for path in [PROMPT, "/tmp/prompt", "/root/workspace/work/../prompt"] {
         let mut s = Script::new(vec![]);
         s.files.clear();
         let mut r = start_request();
@@ -407,7 +407,7 @@ fn store_refusal_preserves_codes() {
 #[test]
 fn optional_store_forwarded_everywhere() {
     let mut r = start_request();
-    r["store"] = json!("/home/palantirkc/work/example/store.sqlite");
+    r["store"] = json!("/root/workspace/work/example/store.sqlite");
     let mut steps = vec![pr(HEAD, "OPEN", "main"), start_apply()];
     for s in &mut steps {
         if s.program == "ont" {

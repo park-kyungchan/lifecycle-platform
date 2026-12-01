@@ -314,15 +314,15 @@ class PathsAndDesignRoutes(Scratch, unittest.TestCase):
 
     def test_an_elided_path_fails(self):
         root = self.fixture()
-        line = self.append(root, "Read `/home/palantirkc/work/ws-example/\u2026/REPORT.md` first.")
+        line = self.append(root, "Read `/root/workspace/work/ws-example/\u2026/REPORT.md` first.")
         code, out = run_check(root)
         self.assertEqual(code, 1, out)
         self.assertIn(f"elided_path@content/{TARGET}:{line}", out)
 
     def test_a_path_into_a_main_checkout_fails_and_a_pattern_passes(self):
         root = self.fixture()
-        line = self.append(root, "Read `/home/palantirkc/platforms/lifecycle-platform/crates/ap/src/run.rs`.")
-        self.append(root, "Read `git -C /home/palantirkc/platforms/<repo> show origin/main:<path>`.")
+        line = self.append(root, "Read `/root/workspace/platforms/lifecycle-platform/crates/ap/src/run.rs`.")
+        self.append(root, "Read `git -C /root/workspace/platforms/<repo> show origin/main:<path>`.")
         code, out = run_check(root)
         self.assertEqual(code, 1, out)
         self.assertIn(f"main_checkout_path@content/{TARGET}:{line}", out)

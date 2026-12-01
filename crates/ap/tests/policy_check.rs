@@ -839,9 +839,9 @@ fn r12_the_repository_policy_names_the_regrouped_repositories() {
     assert_eq!(
         p["repositories"],
         json!({
-            "park-kyungchan/lifecycle-platform": {"clone": "/home/palantirkc/platforms/lifecycle-platform"},
-            "park-kyungchan/academy-platform": {"clone": "/home/palantirkc/platforms/academy-platform"},
-            "park-kyungchan/lifecycle-corpus": {"clone": "/home/palantirkc/external/reference-docs"}
+            "park-kyungchan/lifecycle-platform": {"clone": "/root/workspace/platforms/lifecycle-platform"},
+            "park-kyungchan/academy-platform": {"clone": "/root/workspace/platforms/academy-platform"},
+            "park-kyungchan/lifecycle-corpus": {"clone": "/root/workspace/external/reference-docs"}
         })
     );
     assert_eq!(

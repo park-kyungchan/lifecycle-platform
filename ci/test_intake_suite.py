@@ -503,7 +503,7 @@ class Session(unittest.TestCase):
         self.assertNotIn(home + "/.git-credentials", hidden, "a path that does not exist is not listed")
         for path in ("/etc/agent-platform/credentials", "/etc/agent-platform/ci", "/run/user", "/run/docker.sock",
                      "/run/containerd/containerd.sock", "/run/tailscale", "/run/systemd/private",
-                     "/run/dbus/system_bus_socket", "/home/palantirkc/work/edu-*"):
+                     "/run/dbus/system_bus_socket", "/root/workspace/work/edu-*"):
             self.assertLessEqual(set(glob.glob(path)), hidden, path)
             self.assertEqual(os.path.exists(path), path in hidden) if "*" not in path else None
 

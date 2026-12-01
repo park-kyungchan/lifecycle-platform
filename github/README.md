@@ -23,7 +23,7 @@ The file names three repositories. Two are the repositories of the host, by the 
 `park-kyungchan/lifecycle-platform` (formerly `agent-platform`: `ap`, the shared instructions, the engine in
 `engine/`, the host's configuration in `host/`) and `park-kyungchan/academy-platform` (formerly
 `education-platform`); GitHub renamed both and redirects the old names. The third, `park-kyungchan/lifecycle-corpus`,
-is the private repository of the corpus of design sources, whose clone is under /home/palantirkc/external.
+is the private repository of the corpus of design sources, whose clone is under /root/workspace/external.
 
 `park-kyungchan/lifecycle-platform` is private: GitHub answers `security_and_analysis` null for it, so its
 entry holds neither `secret_scanning` nor `secret_scanning_push_protection`; it holds Actions policy
