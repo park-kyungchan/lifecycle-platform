@@ -388,6 +388,19 @@ impl Fake {
         if hold {
             fs::write(t.join("bin/wait"), "").unwrap();
         }
+        // With `limits`, `env.AP_BUN_CACHE` names an absent path unless the request names one, so
+        // the view holds no Bun cache of R16 (m) whether or not the host's default exists.
+        let mut r = r;
+        let absent = json!(t.join("absent-bun-cache"));
+        if r.get("limits").is_some() {
+            match r.get_mut("env") {
+                None => r["env"] = json!({"AP_BUN_CACHE": absent}),
+                Some(Value::Object(env)) => {
+                    env.entry("AP_BUN_CACHE").or_insert(absent);
+                }
+                Some(_) => {}
+            }
+        }
         let handle = std::thread::spawn(move || {
             let mut f = self;
             let result = ap::run::execute(&mut f, &r);
@@ -1889,13 +1902,8 @@ fn r9_a_commit_in_the_stage_asks_the_door_and_the_host_hook_refuses_a_planted_wo
     let usr = launch.windows(3).position(|w| w == usr).unwrap();
     assert_eq!(places.len(), 1, "{launch:?}");
     assert!(usr < places[0], "{launch:?}");
-    // The last entry but the host's default Bun cache of R16 (m), which follows it when it exists.
     assert_eq!(
-        v["limits"]["view"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .rfind(|e| **e != json!("/var/lib/agent-platform/bun-cache")),
+        v["limits"]["view"].as_array().unwrap().last(),
         Some(&json!(hook))
     );
     // One line of the record per commit, without a word of the hook's.

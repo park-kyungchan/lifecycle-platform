@@ -442,7 +442,24 @@ impl Fake {
         serde_json::from_slice(&std::fs::read(self.p(&format!("{out}.run.json"))).unwrap()).unwrap()
     }
     fn run(&mut self, r: &Value) -> Result<(Value, u8), Failure> {
-        execute(self, r)
+        execute(self, &self.no_bun_cache(r))
+    }
+    /// The request with `env.AP_BUN_CACHE` naming an absent path when it has `limits` and names
+    /// none, so its view holds no Bun cache of R16 (m) whether or not the host's default exists; a
+    /// request that names one, or whose `env` is not an object, is left as it is.
+    fn no_bun_cache(&self, r: &Value) -> Value {
+        let mut r = r.clone();
+        if r.get("limits").is_some() {
+            let absent = self.p("absent-bun-cache");
+            match r.get_mut("env") {
+                None => r["env"] = json!({"AP_BUN_CACHE": absent}),
+                Some(Value::Object(env)) => {
+                    env.entry("AP_BUN_CACHE").or_insert(json!(absent));
+                }
+                Some(_) => {}
+            }
+        }
+        r
     }
 }
 impl Drop for Fake {
@@ -6823,9 +6840,6 @@ const FAKE_LIMITS: &str = include_str!("fixtures/run_limits/fake-claude.sh");
 /// In front of `fixtures/run_limits/fake-claude.sh` (`claude-limits`): the account of the home it is
 /// given as its `CLAUDE_CONFIG_DIR`, the home as `STAGE_HOME`.
 const LIMITS_WRAPPER: &str = "#!/usr/bin/env bash\nexport STAGE_HOME=$CLAUDE_CONFIG_DIR\ncase $CLAUDE_CONFIG_DIR in */homes/*) export CLAUDE_CONFIG_DIR=${CLAUDE_CONFIG_DIR%/homes/*} ;; esac\nexec \"$(dirname \"$0\")/claude-limits\" \"$@\"\n";
-/// The host's default offline Bun cache (`specs/ap/run-limits.md` R16 (m)), which a launch whose
-/// request names no `AP_BUN_CACHE` binds read-only when it is a directory.
-const BUN_CACHE: &str = "/var/lib/agent-platform/bun-cache";
 /// The marker of systemd as init and the control groups, which a stage sees read-only when they
 /// exist (`specs/ap/run-limits.md` R16 (b)).
 const INIT: [&str; 2] = ["/run/systemd/system", "/sys/fs/cgroup"];
@@ -7044,11 +7058,6 @@ impl Fake {
         }
         if show {
             v.present(&self.p("home/.config/gh"));
-        }
-        // (m): the host's default offline Bun cache, read-only when it is a directory now (the
-        // fake's requests name no `AP_BUN_CACHE`).
-        if std::fs::metadata(BUN_CACHE).is_ok_and(|m| m.is_dir()) {
-            v.bind(BUN_CACHE, BUN_CACHE);
         }
         v
     }
@@ -8509,17 +8518,8 @@ fn limits_r5_the_named_paths_follow_the_scratch_in_their_order_and_the_record_na
     // `~/.config/gh`.
     let gh = f.p("home/.config/gh");
     let (plain, shown) = (f.head(false), f.head(true));
-    // The shown path comes last but the default Bun cache of (m), which ends both when it exists.
-    let k = match std::fs::metadata(BUN_CACHE).is_ok_and(|m| m.is_dir()) {
-        true => 3,
-        false => 0,
-    };
-    assert_eq!(
-        shown[shown.len() - 3 - k..shown.len() - k],
-        ["--ro-bind", &gh, &gh]
-    );
-    assert_eq!(shown[..plain.len() - k], plain[..plain.len() - k]);
-    assert_eq!(shown[shown.len() - k..], plain[plain.len() - k..]);
+    assert_eq!(shown[shown.len() - 3..], ["--ro-bind", &gh, &gh]);
+    assert_eq!(shown[..plain.len()], plain[..]);
     let scratch_end = base.len() - 7;
     let to_scratch = plain.len() + 13;
     let rest: Vec<String> = base[to_scratch..scratch_end].to_vec();
@@ -8535,7 +8535,7 @@ fn limits_r5_the_named_paths_follow_the_scratch_in_their_order_and_the_record_na
     // the view with the shown path.
     let s = f.p("scratch");
     let mut view = f.view_of(&[f.p("cwd")], &s, true, None).sources;
-    assert_eq!(view.iter().rfind(|e| *e != BUN_CACHE), Some(&gh));
+    assert_eq!(view.last(), Some(&gh));
     let hidden: Vec<String> = v["limits"]["hidden"]
         .as_array()
         .unwrap()
@@ -8558,7 +8558,7 @@ fn limits_r5_the_named_paths_follow_the_scratch_in_their_order_and_the_record_na
     let (v, _) = f.run(&r).unwrap();
     let after = f.after_unit(1);
     assert!(!after.contains(&gh), "{after:?}");
-    view.retain(|e| *e != gh);
+    view.pop();
     assert_eq!(v["limits"]["view"], json!(view), "{v}");
     let b = plain.len() + 13;
     assert_eq!(
@@ -9609,13 +9609,8 @@ fn limits_r16_the_state_of_gh_only_where_show_names_it_and_it_exists() {
     let bind = ["--ro-bind", &gh, &gh].map(str::to_owned);
     assert!(f.view_words(1).windows(3).any(|w| w == bind));
     assert_eq!(after.iter().filter(|w| **w == gh).count(), 2, "{after:?}");
-    // The last entry but the default Bun cache of (m), which follows it when it exists.
     assert_eq!(
-        v["limits"]["view"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .rfind(|e| **e != json!(BUN_CACHE)),
+        v["limits"]["view"].as_array().unwrap().last(),
         Some(&json!(gh))
     );
     assert!(
