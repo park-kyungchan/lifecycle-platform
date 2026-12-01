@@ -2361,7 +2361,8 @@ impl Run {
         let req = json!({"repository": self.repo, "pull_request": number, "head": head});
         loop {
             let gated = crate::gate::execute(s, &req);
-            let (a, _) = gated.map_err(|f| Halt::Stop("github_unreadable".into(), f.code.into()))?;
+            let (a, _) =
+                gated.map_err(|f| Halt::Stop("github_unreadable".into(), f.code.into()))?;
             let end = a["end"].as_str().unwrap_or("github_unreadable");
             if end == "check_not_started"
                 && self.resumed_not_started

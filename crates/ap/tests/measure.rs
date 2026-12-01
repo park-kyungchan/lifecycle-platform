@@ -1407,7 +1407,10 @@ fn sessions_mtime_size_cache_skips_unchanged_and_invalidates_on_change() {
 
     // Restoring valid JSON + appending a new message changes size and mtime -> cache miss for recent, hit for old.
     let mut grown = String::from_utf8(orig_bytes).unwrap();
-    grown += &format!("{}\n", msg("s-rec", "2026-11-19T10:00:00Z", &cwd, "m-rec-2"));
+    grown += &format!(
+        "{}\n",
+        msg("s-rec", "2026-11-19T10:00:00Z", &cwd, "m-rec-2")
+    );
     std::fs::write(&rec_path, grown).unwrap();
     touch(&rec_path, "2026-11-19T10:00:01Z");
     let third = bed.pass(&mut f, "2026-11-18");

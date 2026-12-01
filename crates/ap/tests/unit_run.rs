@@ -3162,10 +3162,7 @@ fn gate_check_not_started_stops_then_reruns_once_on_resume() {
     f.steps(&["implement", "accept"]);
     let stopped = f.stopped("check_not_started");
     assert!(
-        stopped["stop_detail"]
-            .as_str()
-            .unwrap()
-            .contains("555123"),
+        stopped["stop_detail"].as_str().unwrap().contains("555123"),
         "{stopped}"
     );
     assert!(f.reruns.is_empty(), "first stop does not rerun");
@@ -3176,9 +3173,7 @@ fn gate_check_not_started_stops_then_reruns_once_on_resume() {
     assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
     assert_eq!(
         f.reruns,
-        vec![vec![
-            "run", "rerun", "555123", "--failed", "--repo", repo
-        ]]
+        vec![vec!["run", "rerun", "555123", "--failed", "--repo", repo]]
     );
 
     // 2. Resume where the rerun STILL ends 0-step stops cleanly after at most one rerun (no loop).

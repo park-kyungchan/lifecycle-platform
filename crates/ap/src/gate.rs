@@ -286,7 +286,10 @@ fn job_not_started(s: &mut impl System, q: &Request, check: &Value) -> Option<St
     }
     let name = check["name"].as_str()?;
     let run_id = check["run"].as_str().and_then(workflow_run_id)?;
-    let path = format!("repos/{}/actions/runs/{run_id}/jobs?per_page=100", q.repository);
+    let path = format!(
+        "repos/{}/actions/runs/{run_id}/jobs?per_page=100",
+        q.repository
+    );
     let reply = s
         .call("gh", &args(&["api", &path]), &Value::Null, 60_000)
         .ok()?;
@@ -295,7 +298,10 @@ fn job_not_started(s: &mut impl System, q: &Request, check: &Value) -> Option<St
     }
     let v: Value = serde_json::from_slice(&reply.stdout).ok()?;
     let jobs = v["jobs"].as_array()?;
-    let job = jobs.iter().rev().find(|j| j["name"].as_str() == Some(name))?;
+    let job = jobs
+        .iter()
+        .rev()
+        .find(|j| j["name"].as_str() == Some(name))?;
     job["steps"]
         .as_array()
         .is_some_and(Vec::is_empty)

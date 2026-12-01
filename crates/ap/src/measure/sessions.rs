@@ -644,10 +644,7 @@ impl Read {
     }
     fn merge_cached(&mut self, entry: &CachedFile, include_full: bool) {
         for (sid, ts) in &entry.starts {
-            let start = self
-                .start
-                .entry(sid.clone())
-                .or_insert_with(|| ts.clone());
+            let start = self.start.entry(sid.clone()).or_insert_with(|| ts.clone());
             if ts.as_str() < start.as_str() {
                 *start = ts.clone();
             }

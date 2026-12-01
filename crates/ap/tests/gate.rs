@@ -883,7 +883,13 @@ fn failed_workflow_job_with_zero_steps_ends_check_not_started() {
                "isRequired":true,"checkSuite":{"workflowRun":{"url":format!("https://github.com/o/r/actions/runs/{run_id}")}}})
     };
     // 0-step job -> check_not_started with run_id.
-    let mut gh = Gh::new(vec![view("OPEN", false, H, vec![run_check("9001")], vec![])]);
+    let mut gh = Gh::new(vec![view(
+        "OPEN",
+        false,
+        H,
+        vec![run_check("9001")],
+        vec![],
+    )]);
     gh.jobs.insert(
         "repos/o/r/actions/runs/9001/jobs?per_page=100".into(),
         json!({"jobs": [{"name": "rust", "conclusion": "failure", "steps": []}]}),
@@ -893,7 +899,11 @@ fn failed_workflow_job_with_zero_steps_ends_check_not_started() {
         &json!({"repository":"o/r","pull_request":7,"head":H}),
     )
     .unwrap();
-    assert_eq!((v["end"].as_str(), code), (Some("check_not_started"), 11), "{v}");
+    assert_eq!(
+        (v["end"].as_str(), code),
+        (Some("check_not_started"), 11),
+        "{v}"
+    );
     assert_eq!(v["run_id"], "9001");
     assert_eq!(v["failed_check"]["name"], "rust");
     assert!(
@@ -903,7 +913,13 @@ fn failed_workflow_job_with_zero_steps_ends_check_not_started() {
     );
 
     // Non-empty steps -> real test/build failure stays check_failed with no run_id.
-    let mut gh = Gh::new(vec![view("OPEN", false, H, vec![run_check("9002")], vec![])]);
+    let mut gh = Gh::new(vec![view(
+        "OPEN",
+        false,
+        H,
+        vec![run_check("9002")],
+        vec![],
+    )]);
     gh.jobs.insert(
         "repos/o/r/actions/runs/9002/jobs?per_page=100".into(),
         json!({"jobs": [{"name": "rust", "conclusion": "failure", "steps": [{"name": "Run ./check"}]}]}),
@@ -917,7 +933,13 @@ fn failed_workflow_job_with_zero_steps_ends_check_not_started() {
     assert!(v.get("run_id").is_none(), "{v}");
 
     // Unreadable REST response -> falls back safely to check_failed.
-    let mut gh = Gh::new(vec![view("OPEN", false, H, vec![run_check("9003")], vec![])]);
+    let mut gh = Gh::new(vec![view(
+        "OPEN",
+        false,
+        H,
+        vec![run_check("9003")],
+        vec![],
+    )]);
     let (v, code) = execute(
         &mut gh,
         &json!({"repository":"o/r","pull_request":7,"head":H}),

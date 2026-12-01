@@ -3627,8 +3627,13 @@ fn search_bulk_halves_page_limit_on_output_too_large() {
         }
     }
     let mut s = Halving { limits: vec![] };
-    let rows = ap::store::search_bulk(&mut s, None, "unit", vec![json!({"eq": ["state", "merged"]})])
-        .unwrap();
+    let rows = ap::store::search_bulk(
+        &mut s,
+        None,
+        "unit",
+        vec![json!({"eq": ["state", "merged"]})],
+    )
+    .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].0, "u-1");
     assert_eq!(s.limits, [1000, 500, 250]);

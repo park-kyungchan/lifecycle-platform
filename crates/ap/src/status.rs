@@ -1122,7 +1122,11 @@ fn index_log(l: &store::Logged) -> BTreeMap<&str, Vec<&Value>> {
     by_unit
 }
 /// The time of the first logged row that names the unit; none where the engine withheld rows.
-fn first_at<'a>(by_unit: &BTreeMap<&str, Vec<&'a Value>>, withheld: u64, unit: &str) -> Option<&'a str> {
+fn first_at<'a>(
+    by_unit: &BTreeMap<&str, Vec<&'a Value>>,
+    withheld: u64,
+    unit: &str,
+) -> Option<&'a str> {
     if withheld != 0 {
         return None;
     }
@@ -1165,12 +1169,7 @@ struct IndexedLogs<'a> {
     stopped: (BTreeMap<&'a str, Vec<&'a Value>>, u64),
 }
 /// The indicators of one merged unit, read from its pre-indexed log rows, reviews and runs (README "The status").
-fn indicator(
-    (key, u): &Found,
-    reviews: &[Found],
-    runs: &[Found],
-    logs: &IndexedLogs<'_>,
-) -> Value {
+fn indicator((key, u): &Found, reviews: &[Found], runs: &[Found], logs: &IndexedLogs<'_>) -> Value {
     let mut reviews: Vec<&Found> = reviews
         .iter()
         .filter(|(_, r)| {
@@ -1286,12 +1285,7 @@ fn indicators(
             }
         }
         let all_runs = at(
-            store::search_bulk(
-                s,
-                store,
-                "run",
-                vec![any("status", &["running", "closed"])],
-            ),
+            store::search_bulk(s, store, "run", vec![any("status", &["running", "closed"])]),
             "runs",
         )?;
         for run in all_runs {
@@ -1314,9 +1308,7 @@ fn indicators(
         let revs = reviews_by_unit
             .get(&unit.0)
             .map_or(&empty[..], Vec::as_slice);
-        let runs = runs_by_unit
-            .get(&unit.0)
-            .map_or(&empty[..], Vec::as_slice);
+        let runs = runs_by_unit.get(&unit.0).map_or(&empty[..], Vec::as_slice);
         rows.push(indicator(unit, revs, runs, &indexed));
     }
     let summary = summarize(&rows.iter().collect::<Vec<_>>());
