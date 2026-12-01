@@ -31,7 +31,7 @@ def load_lib():
 L = load_lib()
 
 # The two patterns of ci/check-spec-trace.py: a requirement line of a spec file, and a citation.
-REQ_RE = re.compile(r"^- R([0-9]+):")
+REQ_RE = re.compile(r"^- R([0-9]+)( \[draft\])?:")
 CITE_RE = re.compile(r"spec: (specs/[^\s#]+\.md)#R([0-9]+)")
 GROUP = 12
 EXCERPT_LINES = 400

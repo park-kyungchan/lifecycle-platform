@@ -9,7 +9,7 @@ design sources, a line range of OFFICIAL-DOCS.md section 4 falls outside its fil
 route table ROUTES.md (or, where the corpus is present, that file is not at its root), or section 4 holds a route row of
 its own, (7) a file names a retired name
 (RETIRED_NAMES), (8) a file names the legacy memory service (RETIRED_MEMORY, without case), or (9) AGENTS.md
-breaks its form (specs/content/agents-file.md): over 6,500 bytes, its eight section headings not in
+breaks its form (specs/content/agents-file.md): over 4,200 bytes, its eight section headings not in
 order, a line over 400 characters or a table row, or, on the host, an absolute path that does not exist, or (10) the
 Lead skill's execution mode lacks the words of one of its rules (specs/content/lead-skill.md R4).
 Reads the repository, and the corpus and the host's paths when they are present. Run: python3 -I -B ci/check-content.py
@@ -119,13 +119,13 @@ for name in [n for n in texts if n.endswith(".md")]:
             fail("route_to_missing_reference", name, f"`{token}` is not in content/runtime-references")
 
 # The files have byte limits, and the core terms of AGENTS.md a count: a term the store describes is answered by `ap status --term`.
-CORE_TERM_LIMIT, AGENTS_BYTE_LIMIT, SKILL_BYTE_LIMIT, LEAD_REFERENCE_BYTE_LIMIT = 16, 6500, 6500, 8000
-# A Lead reference over the common limit has its own: the interview (the op `answer`), judging (the approval of a guarded head).
-LEAD_REFERENCE_LIMITS = {"interview": 8200, "unit-page": LEAD_REFERENCE_BYTE_LIMIT, "judging": 8100}
+CORE_TERM_LIMIT, AGENTS_BYTE_LIMIT, LEAD_SKILL_BYTE_LIMIT, REPORT_SKILL_BYTE_LIMIT = 16, 4200, 4600, 6000
+LEAD_REFERENCE_LIMITS = {"interview": 8000, "unit-page": 7000, "judging": 7200}
+RUNTIME_REFERENCES_TOTAL_BYTE_LIMIT = 48000
 core = len(re.findall(r"\*\*[^*]+\*\*", texts.get("AGENTS.md", "").split("## 8. ")[-1]))
 if core > CORE_TERM_LIMIT:
     fail("core_terms_over_limit", "AGENTS.md", f"{core} entries, limit {CORE_TERM_LIMIT}: remove one before adding one; `ap status --term` answers a term of the store")
-LIMITS = [("AGENTS.md", AGENTS_BYTE_LIMIT), ("skills/lead/SKILL.md", SKILL_BYTE_LIMIT), ("skills/report/SKILL.md", SKILL_BYTE_LIMIT)]
+LIMITS = [("AGENTS.md", AGENTS_BYTE_LIMIT), ("skills/lead/SKILL.md", LEAD_SKILL_BYTE_LIMIT), ("skills/report/SKILL.md", REPORT_SKILL_BYTE_LIMIT)]
 LIMITS += [(f"skills/lead/references/{n}.md", limit) for n, limit in LEAD_REFERENCE_LIMITS.items()]
 # The method of a schema decision of the Ontology engine and its table of the engine's constructs.
 LIMITS += [("skills/ontology-engineering/SKILL.md", 4500), ("skills/ontology-engineering/references/engine-map.md", 8000)]
@@ -133,6 +133,9 @@ for path, limit in LIMITS:
     used = len(texts.get(path, "").encode())
     if used > limit:
         fail("file_over_limit", path, f"{used} bytes, limit {limit}: cut or move text before adding")
+rr_used = sum(len(text.encode()) for name, text in texts.items() if name.startswith("runtime-references/"))
+if rr_used > RUNTIME_REFERENCES_TOTAL_BYTE_LIMIT:
+    fail("file_over_limit", "runtime-references", f"{rr_used} bytes, limit {RUNTIME_REFERENCES_TOTAL_BYTE_LIMIT}: cut or consolidate runtime-references before adding")
 # The execution mode of the Lead skill (specs/content/lead-skill.md R4): each of its five rules holds its fixed words.
 LEAD_EXECUTION_WORDS = ("session of its own", "ap status --wait", "never by a repeated", "subagent", "only the member", "ont render")
 execution = re.search(r"^### Execution mode\n(.*?)(?=^#{1,3} |\Z)", texts.get("skills/lead/SKILL.md", ""), re.M | re.S)

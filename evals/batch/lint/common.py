@@ -26,7 +26,7 @@ TEXT_LIMIT = 300_000
 EVIDENCE = 2000
 SUMMARY = 600
 # The pattern of a requirement line of ci/check-spec-trace.py; a test fails when it differs.
-REQ_RE = re.compile(r"^- R([0-9]+):")
+REQ_RE = re.compile(r"^- R([0-9]+)( \[draft\])?:")
 REPO_NAME = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 RULE = re.compile(r"^R[0-9]+$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")

@@ -176,8 +176,8 @@ class ModelNamesAndLimits(Scratch, unittest.TestCase):
                 self.assertEqual(out.count("model_name_in_content@"), 1, out)
 
     def test_the_lead_skill_and_its_references_have_byte_limits(self):
-        for name, limit in (("skills/lead/SKILL.md", 6500), ("skills/report/SKILL.md", 6500), ("skills/lead/references/interview.md", 8200),
-                            ("skills/lead/references/unit-page.md", 8000), ("skills/lead/references/judging.md", 8100),
+        for name, limit in (("skills/lead/SKILL.md", 4600), ("skills/report/SKILL.md", 6000), ("skills/lead/references/interview.md", 8000),
+                            ("skills/lead/references/unit-page.md", 7000), ("skills/lead/references/judging.md", 7200),
                             ("skills/ontology-engineering/SKILL.md", 4500), ("skills/ontology-engineering/references/engine-map.md", 8000)):
             with self.subTest(name=name):
                 root = self.fixture()
@@ -186,6 +186,14 @@ class ModelNamesAndLimits(Scratch, unittest.TestCase):
                 code, out = run_check(root)
                 self.assertEqual(code, 1, out)
                 self.assertIn(f"file_over_limit@content/{name}: {limit + 1} bytes, limit {limit}", out)
+
+    def test_runtime_references_total_over_limit_fails(self):
+        root = self.fixture()
+        total = sum(len(p.read_bytes()) for p in (root / "content/runtime-references").glob("*.md"))
+        self.append_to(root, TARGET, "x" * (48000 - total))
+        code, out = run_check(root)
+        self.assertEqual(code, 1, out)
+        self.assertIn("file_over_limit@content/runtime-references: 48001 bytes, limit 48000", out)
 
 
 class LeadExecutionMode(Scratch, unittest.TestCase):
@@ -411,10 +419,10 @@ class AgentsFile(Scratch, unittest.TestCase):
     def test_over_the_byte_limit_fails(self):
         root = self.fixture()
         size = len((root / "content/AGENTS.md").read_bytes())
-        self.append_lines(root, *(["y" * 99] * ((6500 - size) // 100)), "z" * ((6500 - size) % 100))
+        self.append_lines(root, *(["y" * 99] * ((4200 - size) // 100)), "z" * ((4200 - size) % 100))
         code, out = run_check(root)
         self.assertEqual(code, 1, out)
-        self.assertIn("file_over_limit@content/AGENTS.md: 6501 bytes, limit 6500", out)
+        self.assertIn("file_over_limit@content/AGENTS.md: 4201 bytes, limit 4200", out)
 
     def test_a_missing_section_fails(self):
         root = self.fixture()
@@ -469,7 +477,7 @@ class AgentsFile(Scratch, unittest.TestCase):
         # Cut the copy's last lines (section 8's body) so the added line fits the byte limit
         # whatever headroom the real file leaves.
         lines = (root / "content/AGENTS.md").read_text(encoding="utf-8").splitlines(keepends=True)
-        while len("".join(lines).encode()) + len(added.encode()) + 1 > 6500:
+        while len("".join(lines).encode()) + len(added.encode()) + 1 > 4200:
             self.assertFalse(lines[-1].startswith("## "), "no body line of section 8 is left to cut")
             lines.pop()
         self.write(root, "".join(lines))

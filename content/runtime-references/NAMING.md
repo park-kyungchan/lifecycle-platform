@@ -1,43 +1,35 @@
 # Names on this host
 
-Read this when you name a new repository, crate, binary, MCP server or tool, task directory, branch or file, or when you must tell which of two names is the right one.
+Read when naming a repository, crate, binary, MCP server/tool, task directory, branch, or design/task file.
 
 ## 1. Long and short name
 
-Every platform has one long name and one short name, and no third form. The long name is for the GitHub repository, its main checkout and installed directories. The short name is for crates, binaries, task scopes, branch prefixes, MCP servers and tool prefixes.
+Each platform has one long name (GitHub repo, checkout, installed dirs) and one short name (crates, binaries, task scopes, branch prefixes, MCP servers/tools):
 
-| Thing | Long name | Short name |
+| Area | Long name | Short name |
 | --- | --- | --- |
-| The life cycle platform: the command `ap`, the engine (`engine/`), the host's configuration (`host/`) | `lifecycle-platform` | `ap`; the engine's crates and command `ont` |
-| The Academy platform | `academy-platform` | `edu` |
-| Work on the whole host | none | `ws` |
-| Long-term memory work | none | `mem` |
+| Lifecycle platform (`ap`, `engine/`, `host/`) | `lifecycle-platform` | `ap`; engine crates/CLI: `ont` |
+| Academy platform | `academy-platform` | `edu` (`academy` is the teaching domain inside `edu`: `edu-academy-*`) |
+| Whole-host work | — | `ws` |
+| Long-term memory work | — | `mem` |
 
-- `academy` is the private-academy teaching domain inside `edu` (crates `edu-academy-*`, MCP server `academy`, tools `academy_*`). It is not another word for `edu`.
-- Not used as a task scope or branch prefix: `agent-`, `ontology-`, `workspace-`, `academy/`.
+Do not use `agent-`, `ontology-`, `workspace-`, or `academy/` as task scopes or branch prefixes.
 
 ## 2. Pattern per kind
 
 | Kind | Pattern |
 | --- | --- |
-| Repository and main checkout | `<word>-platform`, or `<platform word>-<module>` for a module; the checkout has the repository's name under `/home/palantirkc/platforms/` |
-| Crate and its directory | `<short>-<role>` or `<short>-<domain>-<role>` |
-| Binary | The crate's name, or the short name alone for the platform's one command |
-| MCP server | The short name or the domain, no suffix |
-| MCP tool | `<server>_<object>_<verb>`, or `<server>_<verb>` when there is no object; lower case with underscores |
-| Task directory | `<scope>-<topic>`, scope one of `ap`, `ont`, `edu`, `ws`, `mem`; no date in the name |
-| Task worktree | `work/<scope>-<topic>/wt/<repo>/` |
-| Branch | `<short>/<topic>-<YYYYMMDD>` |
-| File of a task or an instruction | Upper-case words joined by hyphens, extension `.md`; a packet is `TASK-<id>.md`, its report `REPORT-<id>.md`, a review `REVIEW-<what>.md`, a design note `DESIGN-<topic>.md` |
-| Shared skill | Lower case, hyphen, no date |
-| Top-level directory of `/home/palantirkc` | One of `platforms` (main checkouts), `work` (tasks), `external` (pinned outside source), `tools`, `scratch` (disposable), `archive` (recovery only), `private` (custody), `projects` (kept repositories); no new one without the user |
-| Installed first-party | `/usr/local/bin/<binary>`; state and previous binaries under `/var/lib/<long name>/` |
-| Other files in a repository | That repository's own convention |
+| Repo & checkout | `<word>-platform` (or `<platform>-<module>`) under `$AP_WORKSPACE_ROOT/platforms/` (default `/home/palantirkc/platforms/`) |
+| Crate & dir | `<short>-<role>` or `<short>-<domain>-<role>` |
+| Binary / MCP server | Crate name or `<short>` (MCP tool: `<server>_<object>_<verb>` or `<server>_<verb>`) |
+| Task dir & worktree | `<scope>-<topic>` (`ap`, `ont`, `edu`, `ws`, `mem`; no date); worktree `work/<scope>-<topic>/wt/<repo>/` |
+| Branch | `<short>/<topic>` (or `<short>/<topic>-<YYYYMMDD>`) |
+| Design & task docs | Repo-versioned design: `docs/designs/<topic>.md` (legacy task dir: `DESIGN-<topic>.md`); task packets/reports: `TASK-<id>.md`, `REPORT-<id>.md`, `REVIEW-<what>.md` |
+| Shared skill | Lower-case hyphenated, no date |
+| Workspace top-level dirs | `platforms`, `work`, `external`, `tools`, `scratch`, `archive`, `private`, `projects` |
+| Installed first-party | `/usr/local/bin/<binary>`, state under `/var/lib/<long name>/` |
 
 ## 3. Names that break a pattern
 
-- A closed task directory, an archived repository and a third-party tool keep their names.
-- An older name is renamed only in the order and on the conditions of `/home/palantirkc/work/workspace-strategy-reassessment-20261109/naming-20261111/NAMING-STANDARD.md`. Do not rename one because it breaks a pattern.
-- Known exceptions that stay until that order reaches them: the checkout `/home/palantirkc/work/problem-edit` of an archived Academy module; the MCP server name `academy_operations`; task directories with a date or a long scope word.
-- The installed paths kept their names when the repositories were regrouped: `/etc/agent-platform`, `/var/lib/agent-platform` and `/var/lib/ontology-platform` are host paths, not repository names.
-- Do not copy an exception: a new thing follows section 2.
+- Closed task dirs, archived repos, and third-party tools keep their existing names.
+- Known legacy names kept until explicitly migrated: `academy_operations` MCP server, `/etc/agent-platform`, `/var/lib/agent-platform`, `/var/lib/ontology-platform`. Never copy exceptions for new names.
