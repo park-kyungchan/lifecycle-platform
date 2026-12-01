@@ -267,47 +267,13 @@ class Queue(unittest.TestCase):
         self.assertEqual(self.calls(), [])
 
     def test_unit_files(self):
-        documentation = "Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md"
-        confinement = ["NoNewPrivileges=yes", "ProtectKernelModules=yes", "ProtectKernelLogs=yes",
-                       "ProtectKernelTunables=yes", "ProtectControlGroups=yes", "ProtectHostname=yes",
-                       "LockPersonality=yes", "RestrictRealtime=yes", "RestrictSUIDSGID=yes",
-                       "SystemCallArchitectures=native", "ProtectSystem=full"]
-        for name, model, calendar in [("nightly", "claude-sonnet-5-5", "*-*-* 18:00:00 UTC"),
-                                      ("weekly", "claude-opus-5-5", "Sun *-*-* 06:00:00 UTC")]:
-            with self.subTest(name=name):
-                service = (DEPLOY / f"ap-api-{name}.service").read_text().splitlines()
-                sections = {}
-                section = None
-                for line in service:
-                    if line.startswith("["):
-                        section = line
-                    elif line and not line.startswith("#"):
-                        sections.setdefault(section, []).append(line)
-                unit = sections["[Unit]"]
-                self.assertTrue(any(line.startswith("Description=") for line in unit))
-                for line in [documentation, "Wants=network-online.target", "After=network-online.target"]:
-                    self.assertEqual(unit.count(line), 1, line)
-                lines = sections["[Service]"]
-                for line in ["Type=oneshot",
-                             "ExecStart=/usr/bin/python3 -I -B /var/lib/agent-platform/deliver/lifecycle-platform/"
-                             f"evals/batch/queue --pass {name} --model {model}",
-                             "TimeoutStartSec=26h", "StateDirectory=agent-platform/api", "StateDirectoryMode=0700",
-                             "Slice=agents.slice", "Nice=10", "Environment=HOME=/root", "Environment=TZ=UTC",
-                             "Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin", *confinement]:
-                    self.assertEqual(lines.count(line), 1, line)
-                keys = [line.split("=", 1)[0] for line in lines if not line.startswith("Environment=")]
-                self.assertEqual(len(keys), len(set(keys)), "each line once")
-                self.assertFalse(any(line.startswith("Restart") for line in service))
-                timer = (DEPLOY / f"ap-api-{name}.timer").read_text().splitlines()
-                self.assertTrue(any(line.startswith("Description=") for line in timer))
-                for line in [documentation, "[Timer]", f"OnCalendar={calendar}", "Persistent=true", "[Install]",
-                             "WantedBy=timers.target"]:
-                    self.assertEqual(timer.count(line), 1, line)
-        readme = (DEPLOY / "README.md").read_text()
-        self.assertIn("\n## The API queue\n", readme)
+        # API-key batch timers are retired from deploy/ under hold-api-key-breach-20261126
+        # so ap deliver can never re-install or re-enable them.
         for name in ["ap-api-nightly.service", "ap-api-nightly.timer", "ap-api-weekly.service",
                      "ap-api-weekly.timer"]:
-            self.assertIn(name, readme)
+            self.assertFalse((DEPLOY / name).exists(), f"retired API unit still present in deploy/: {name}")
+        readme = (DEPLOY / "README.md").read_text()
+        self.assertIn("\n## The API queue\n", readme)
         self.assertIn("\n## The queue\n", (REPO / "evals" / "batch" / "README.md").read_text())
         self.assertEqual(QUEUE.read_text().splitlines()[0], "#!/usr/bin/env -S python3 -I -B")
         self.assertTrue(os.access(QUEUE, os.X_OK))

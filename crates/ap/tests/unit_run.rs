@@ -155,6 +155,14 @@ struct F {
     /// Further pull requests the list reports: a fork's of the same branch, or a second one.
     extra_prs: Vec<Value>,
     check: &'static str,
+    /// Optional workflow run URL for the required check (defaults to `https://example.invalid/1`).
+    check_run_url: Option<String>,
+    /// Optional REST jobs reply for `repos/.../actions/runs/<id>/jobs?per_page=100`.
+    check_jobs: Option<Value>,
+    /// What `self.check` becomes after a `gh run rerun <id> --failed` call (if `Some`).
+    check_after_rerun: Option<&'static str>,
+    /// Recorded `gh run rerun ...` argument lists.
+    reruns: Vec<Vec<String>>,
     threads: Vec<Value>,
     /// The processes that stand for a cut stage's unit, reaped at the end.
     sleepers: Vec<Child>,
@@ -267,6 +275,10 @@ impl F {
             pr_state: "OPEN",
             extra_prs: vec![],
             check: "SUCCESS",
+            check_run_url: None,
+            check_jobs: None,
+            check_after_rerun: None,
+            reruns: vec![],
             threads: vec![],
             sleepers: vec![],
             engine: None,
@@ -1358,13 +1370,34 @@ impl F {
                         "pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":self.threads}}}}}),
                     );
                 }
+                let url = self
+                    .check_run_url
+                    .as_deref()
+                    .unwrap_or("https://example.invalid/1");
                 let check = json!({"__typename":"CheckRun","name":"rust","status":"COMPLETED",
-                    "conclusion":self.check,"isRequired":true,"checkSuite":{"workflowRun":{"url":"https://example.invalid/1"}}});
+                    "conclusion":self.check,"isRequired":true,"checkSuite":{"workflowRun":{"url":url}}});
                 ok(
                     json!({"data":{"repository":{"pullRequest":{"state":self.pr_state,"isDraft":false,
                     "headRefOid":head,"commits":{"nodes":[{"commit":{"oid":head,
                     "statusCheckRollup":{"contexts":{"nodes":[check]}}}}]},"comments":{"nodes":[]}}}}}),
                 )
+            }
+            ("api", path) if path.contains("/actions/runs/") && path.contains("/jobs") => {
+                match &self.check_jobs {
+                    Some(v) => ok(v.clone()),
+                    None => Ok(Reply {
+                        success: false,
+                        bytes: b"not found".to_vec(),
+                        stdout: vec![],
+                    }),
+                }
+            }
+            ("run", "rerun") => {
+                self.reruns.push(a.to_vec());
+                if let Some(next) = self.check_after_rerun {
+                    self.check = next;
+                }
+                ok(json!({}))
             }
             _ => panic!("unexpected gh call {a:?}"),
         }
@@ -3113,6 +3146,52 @@ fn r17_the_required_check_and_the_review_threads() {
             .contains("T1")
     );
     assert!(f.packets().is_empty());
+}
+
+/// Replay of `gate-check-not-started-is-check-failed`: a 0-step workflow job stops the unit with
+/// `check_not_started` (no automatic rerun on first stop), and resuming triggers one automatic
+/// `gh run rerun <id> --failed` before either continuing to merge or stopping again if it still fails.
+#[test]
+fn gate_check_not_started_stops_then_reruns_once_on_resume() {
+    let repo = "invented/widgets";
+    // 1. First stop classifies `check_not_started` with `run_id`, then resume reruns once and merges.
+    let mut f = F::new();
+    f.check = "FAILURE";
+    f.check_run_url = Some(format!("https://github.com/{repo}/actions/runs/555123"));
+    f.check_jobs = Some(json!({"jobs": [{"name": "rust", "conclusion": "failure", "steps": []}]}));
+    f.steps(&["implement", "accept"]);
+    let stopped = f.stopped("check_not_started");
+    assert!(
+        stopped["stop_detail"].as_str().unwrap().contains("555123"),
+        "{stopped}"
+    );
+    assert!(f.reruns.is_empty(), "first stop does not rerun");
+
+    // Resume: rerun switches check to SUCCESS, so the resumed run passes the gate, verifies and merges.
+    f.check_after_rerun = Some("SUCCESS");
+    let (a, status) = f.ok();
+    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
+    assert_eq!(
+        f.reruns,
+        vec![vec!["run", "rerun", "555123", "--failed", "--repo", repo]]
+    );
+
+    // 2. Resume where the rerun STILL ends 0-step stops cleanly after at most one rerun (no loop).
+    let mut f = F::new();
+    f.check = "FAILURE";
+    f.check_run_url = Some(format!("https://github.com/{repo}/actions/runs/555124"));
+    f.check_jobs = Some(json!({"jobs": [{"name": "rust", "conclusion": "failure", "steps": []}]}));
+    f.steps(&["implement"]);
+    f.stopped("check_not_started");
+    assert!(f.reruns.is_empty());
+    let again = f.stopped("check_not_started");
+    assert_eq!(again["stop_cause"], "check_not_started");
+    assert_eq!(
+        f.reruns.len(),
+        1,
+        "at most one automatic rerun per resume: {:?}",
+        f.reruns
+    );
 }
 
 // spec: specs/ap/unit-run.md#R18

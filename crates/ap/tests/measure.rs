@@ -140,9 +140,14 @@ impl Fake {
             .iter()
             .filter(|((k, _), f)| {
                 k == kind
-                    && all
-                        .iter()
-                        .all(|c| f[c["eq"][0].as_str().unwrap()] == c["eq"][1])
+                    && all.iter().all(|c| match (c.get("eq"), c.get("in")) {
+                        (Some(e), _) => f[e[0].as_str().unwrap()] == e[1],
+                        (_, Some(i)) => i[1]
+                            .as_array()
+                            .unwrap()
+                            .contains(&f[i[0].as_str().unwrap()]),
+                        _ => panic!("filter {c}"),
+                    })
             })
             .map(|((k, key), f)| {
                 let fields: serde_json::Map<String, Value> = f
@@ -1351,6 +1356,83 @@ fn r8_the_line_holds_no_path_or_text_and_nothing_is_written() {
     assert!(broken.applies().is_empty());
 }
 
+#[test]
+fn sessions_mtime_size_cache_skips_unchanged_and_invalidates_on_change() {
+    let bed = Bed::new();
+    let cache = bed.dir.at("cache/sessions-cache.json");
+    let mut f = Fake::new(&bed.dir);
+    f.env.push((
+        "AP_SESSIONS_CACHE".into(),
+        cache.to_string_lossy().into_owned(),
+    ));
+    let cwd = bed.work("task-a");
+    let old_path = bed.file(
+        "accounts/claude-a/projects/p/s-old.jsonl",
+        &[msg("s-old", "2026-11-15T10:00:00Z", &cwd, "m-old")],
+        "2026-11-15T10:00:01Z",
+    );
+    let rec_path = bed.file(
+        "accounts/claude-a/projects/p/s-rec.jsonl",
+        &[msg("s-rec", "2026-11-18T10:00:00Z", &cwd, "m-rec-1")],
+        "2026-11-18T10:00:01Z",
+    );
+    // First pass: cold cache populates both old and recent files.
+    let first = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(first["files"]["read"], 2);
+    assert_eq!(first["files"]["cached"], 0);
+    assert_eq!(first["files"]["unreadable_lines"], 0);
+    assert!(cache.is_file(), "cache file written");
+    let mode = std::fs::metadata(&cache).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "cache file is 0600");
+    let before = f.run_of("session", "s-rec");
+
+    // Overwrite recent file with same-length invalid JSON and restore its exact mtime:
+    // proves the second pass skips opening/parsing when (mtime, size) is unchanged.
+    let orig_bytes = std::fs::read(&rec_path).unwrap();
+    let orig_mtime = std::fs::metadata(&rec_path).unwrap().modified().unwrap();
+    let garbage = vec![b'X'; orig_bytes.len()];
+    std::fs::write(&rec_path, &garbage).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&rec_path)
+        .unwrap()
+        .set_modified(orig_mtime)
+        .unwrap();
+
+    let second = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(second["files"]["read"], 2);
+    assert_eq!(second["files"]["cached"], 2);
+    assert_eq!(second["files"]["unreadable_lines"], 0);
+    assert_eq!(f.run_of("session", "s-rec"), before);
+
+    // Restoring valid JSON + appending a new message changes size and mtime -> cache miss for recent, hit for old.
+    let mut grown = String::from_utf8(orig_bytes).unwrap();
+    grown += &format!(
+        "{}\n",
+        msg("s-rec", "2026-11-19T10:00:00Z", &cwd, "m-rec-2")
+    );
+    std::fs::write(&rec_path, grown).unwrap();
+    touch(&rec_path, "2026-11-19T10:00:01Z");
+    let third = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(third["files"]["read"], 2);
+    assert_eq!(third["files"]["cached"], 1, "old file stays cached");
+    assert_eq!(third["runs"]["extended"], 1);
+    assert_eq!(
+        days(&f.run_of("session", "s-rec")),
+        [("2026-11-18".to_owned(), 1), ("2026-11-19".to_owned(), 1)]
+    );
+
+    // Corrupt cache recovers cleanly without failing the pass.
+    std::fs::write(&cache, "{not valid json").unwrap();
+    let fourth = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(fourth["files"]["read"], 2);
+    assert_eq!(fourth["files"]["cached"], 0);
+    assert!(old_path.is_file());
+    // Cache was rebuilt cleanly so the next pass hits again.
+    let fifth = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(fifth["files"]["cached"], 2);
+}
+
 // The function `cost`: runs of every role, two merged units, a batch run and an intent.
 fn cost_store(bed: &Bed) -> Fake {
     let mut f = Fake::new(&bed.dir);
@@ -2240,6 +2322,48 @@ fn r17_tier_flow_groups_the_merged_units_by_implementer_and_kind() {
     );
     // Nothing is applied.
     assert!(f.applies().is_empty());
+}
+
+#[test]
+fn tier_flow_excludes_check_not_started_from_routing_bar_stops() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    f.put("intent", "gadget", json!({"status": "confirmed"}));
+    f.put(
+        "unit",
+        "u-infra",
+        json!({"state": "merged", "intent": oid("intent", "gadget"), "class": "plain", "kind": "rust"}),
+    );
+    f.log.push(json!({"action_type": "start_unit", "submitted_at": "2026-11-17T08:00:00Z", "parameters": {"unit": oid("unit", "u-infra")}}));
+    f.log.push(json!({"action_type": "merge_unit", "submitted_at": "2026-11-17T09:00:00Z", "parameters": {"unit": oid("unit", "u-infra")}}));
+    f.log.push(json!({"action_type": "stop_unit", "submitted_at": "2026-11-17T08:30:00Z", "parameters": {"unit": oid("unit", "u-infra"), "cause": "check_not_started"}}));
+    f.put(
+        "review",
+        "rv-infra",
+        json!({"unit": oid("unit", "u-infra"), "kind": "packet", "status": "closed", "verdict": "accept", "closed_at": "2026-11-17T08:50:00Z"}),
+    );
+    f.put(
+        "run",
+        "run-infra",
+        json!({"role": "implementer", "runtime": "claude", "model": OPUS, "status": "closed", "started_at": "2026-11-17T08:00:00Z", "unit": oid("unit", "u-infra"), "days": [{"day": "2026-11-17", "messages": 5}]}),
+    );
+    let a = flow(&mut f, by_tier(window("gadget")));
+    // Overall flow still records the stop cause for visibility, but tier routing bar excludes it.
+    assert_eq!(a["stops"]["check_not_started"], 1);
+    assert_eq!(
+        a["groups"],
+        json!([{
+            "runtime": "claude",
+            "model": OPUS,
+            "kind": "rust",
+            "merged": 1,
+            "first_accept": 1.0,
+            "units_stopped": 0,
+            "repairs": 0,
+            "stopped_or_repaired": 0,
+            "stop_repair_rate": 0.0
+        }])
+    );
 }
 
 // spec: specs/ap/measure.md#R17

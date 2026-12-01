@@ -25,10 +25,15 @@ pub use generated::work;
 pub const REFUSED: &str = "store_refused";
 const RETRIES: usize = 5;
 const WAIT: Duration = Duration::from_millis(200);
-/// Objects asked per search page. Every answer of `ont` must fit `host::ANSWER_LIMIT` (8 MiB): one head is
-/// at most the engine's 65,536 canonical bytes plus about 1.1 KB of field wrappers and metadata, so
-/// 15 heads (about 1,000,000 bytes) fit with the envelope; a larger page fails once requests are long.
+/// Objects asked per default search page (`ap request`, `ap intent`): 15 heads of up to 65,536
+/// canonical bytes plus wrappers stay under 1 MiB even for worst-case request objects.
 pub const PAGE: u64 = 15;
+/// Objects asked per search page for `ap status` and `ap measure` scans (fits well within
+/// `host::ANSWER_LIMIT` of 8 MiB: 100 * 66.6 KB = 6.7 MB).
+pub const STATUS_PAGE: u64 = 100;
+/// Starting page size for bulk reads of compact objects (`review`, `run`, `unit`, etc.); adaptive halving
+/// prevents any page from overflowing `host::ANSWER_LIMIT`.
+pub const BULK_PAGE: u64 = 1_000;
 
 /// Who applies: the request's `agent` and `session`, with the client `ap`, and the `role` the verb claims
 /// (`specs/ap/roles.md` R3).
@@ -671,10 +676,65 @@ pub fn search_seen(
     all: Vec<Value>,
     seen: &mut Seen,
 ) -> Result<Vec<Found>, Failure> {
-    let mut q = json!({"object_type": kind, "where": {"all": all}, "limit": PAGE});
+    search_paged(s, store, kind, all, PAGE, seen)
+}
+/// `search_seen` with an explicit starting page size (`STATUS_PAGE` or `BULK_PAGE`), adaptively
+/// halving on `output_too_large`.
+pub fn search_limit(
+    s: &mut impl System,
+    store: Option<&str>,
+    kind: &str,
+    all: Vec<Value>,
+    limit: u64,
+    seen: &mut Seen,
+) -> Result<Vec<Found>, Failure> {
+    search_paged(s, store, kind, all, limit, seen)
+}
+/// Bulk `search`: starts at `BULK_PAGE` (1,000 objects per page) and adaptively halves the page limit
+/// if `ont` exceeds `host::ANSWER_LIMIT` (`output_too_large`), eliminating subprocess storms while
+/// keeping every page qualified (`store_answer_unqualified`).
+pub fn search_bulk(
+    s: &mut impl System,
+    store: Option<&str>,
+    kind: &str,
+    all: Vec<Value>,
+) -> Result<Vec<Found>, Failure> {
+    search_paged(s, store, kind, all, BULK_PAGE, &mut Seen::default())
+}
+/// `search_bulk`, noting the envelope of the first answer in `seen`.
+pub fn search_bulk_seen(
+    s: &mut impl System,
+    store: Option<&str>,
+    kind: &str,
+    all: Vec<Value>,
+    seen: &mut Seen,
+) -> Result<Vec<Found>, Failure> {
+    search_paged(s, store, kind, all, BULK_PAGE, seen)
+}
+fn search_paged(
+    s: &mut impl System,
+    store: Option<&str>,
+    kind: &str,
+    all: Vec<Value>,
+    start_limit: u64,
+    seen: &mut Seen,
+) -> Result<Vec<Found>, Failure> {
+    let mut limit = start_limit.clamp(1, BULK_PAGE);
+    let mut q = json!({"object_type": kind, "where": {"all": all}, "limit": limit});
     let mut found = vec![];
     loop {
-        let v = call(s, store, &["search"], &q)?;
+        q["limit"] = json!(limit);
+        let v = match call(s, store, &["search"], &q) {
+            Err(f)
+                if f.code == "process_failed"
+                    && f.detail["cause"] == "output_too_large"
+                    && limit > 1 =>
+            {
+                limit = (limit / 2).max(1);
+                continue;
+            }
+            other => other?,
+        };
         seen.note(&v);
         let r = &v["result"];
         if r["basis"]["qualified"] != true {
@@ -700,7 +760,7 @@ pub fn search_seen(
 }
 /// Every head of `kind` the store answers, page by page (`page` objects a page), and whether every page was
 /// qualified: unlike `search`, a page that is not (a head past its freshness) is read and counted
-/// (`specs/ap/route.md` R17). Each page is one attempt of 1.5 seconds and a `store_busy` answer one more.
+/// (`specs/ap/route.md` R17). Each page is one attempt of 5 seconds and a `store_busy` answer one more.
 pub fn search_every(
     s: &mut impl System,
     store: Option<&str>,
@@ -724,7 +784,7 @@ pub fn search_every_where(
     let mut found = vec![];
     let mut qualified = true;
     loop {
-        let v = call_in(s, store, &["search"], &q, (1, 1_500))?;
+        let v = call_in(s, store, &["search"], &q, (1, 5_000))?;
         let r = &v["result"];
         qualified &= r["basis"]["qualified"] == true;
         for o in r["objects"]

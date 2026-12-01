@@ -211,8 +211,6 @@ fn every_service_names_its_role() {
         ("ap-status-page", "measure"),
         ("ap-measure", "measure"),
         ("ap-measure-sessions", "measure"),
-        ("ap-api-nightly", "api"),
-        ("ap-api-weekly", "api"),
     ]);
     let mut seen = BTreeSet::new();
     for entry in fs::read_dir(repo("deploy")).unwrap() {

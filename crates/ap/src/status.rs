@@ -8,7 +8,7 @@ use crate::work;
 use serde_json::{Value, json};
 use std::{cmp::Reverse, ffi::OsString, io::Write, process::ExitCode};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -163,7 +163,17 @@ fn list(
     name: &str,
     all: Vec<Value>,
 ) -> Result<Vec<Found>, Failure> {
-    at(store::search(s, store, kind, all), name)
+    at(
+        store::search_limit(
+            s,
+            store,
+            kind,
+            all,
+            store::STATUS_PAGE,
+            &mut Seen::default(),
+        ),
+        name,
+    )
 }
 fn text(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
@@ -356,7 +366,7 @@ fn overview(s: &mut impl System, store: Option<&str>, remote: bool) -> Result<Va
     let mut seen = Seen::default();
     let unrouted = vec![eq("status", "current"), eq("route", "unrouted")];
     let mut requests = at(
-        store::search_seen(s, store, "request", unrouted, &mut seen),
+        store::search_limit(s, store, "request", unrouted, store::STATUS_PAGE, &mut seen),
         "requests",
     )?;
     let (Some(now), Some(schema)) = (seen.now, seen.schema) else {
@@ -368,10 +378,23 @@ fn overview(s: &mut impl System, store: Option<&str>, remote: bool) -> Result<Va
     intents.sort_by_key(|(k, _)| k.clone());
     let mut every = all_units(s, store)?;
     sort_units(&mut every);
+    let all_criteria = if intents.is_empty() {
+        vec![]
+    } else {
+        list(
+            s,
+            store,
+            "criterion",
+            "criteria",
+            vec![any("state", &["open", "pass", "fail", "waived"])],
+        )?
+    };
     let mut intent_rows = vec![];
     for (key, f) in &intents {
-        let mine = vec![json!({"eq": ["intent", crate::host::id("intent", key)]})];
-        let criteria = list(s, store, "criterion", "criteria", mine)?;
+        let criteria: Vec<&Found> = all_criteria
+            .iter()
+            .filter(|c| c.1["intent"]["native_key"] == key.as_str())
+            .collect();
         let count = |state: &str| criteria.iter().filter(|c| c.1["state"] == state).count();
         let mut units = serde_json::Map::new();
         for (_, u) in every
@@ -642,7 +665,14 @@ struct Facts {
 fn facts(s: &mut impl System, store: Option<&str>, remote: bool) -> Result<Facts, Failure> {
     let mut seen = Seen::default();
     let mut units = at(
-        store::search_seen(s, store, "unit", vec![any("state", &UNITS)], &mut seen),
+        store::search_limit(
+            s,
+            store,
+            "unit",
+            vec![any("state", &UNITS)],
+            store::STATUS_PAGE,
+            &mut seen,
+        ),
         "units",
     )?;
     let now = seen
@@ -1098,16 +1128,29 @@ fn median(mut v: Vec<u64>) -> Value {
         (_, m) => json!((v[m - 1] + v[m]) as f64 / 2.0),
     }
 }
-/// The rows of the action log that name the unit, oldest first (the log answers newest first).
-fn logged_of<'a>(l: &'a store::Logged, unit: &'a str) -> impl Iterator<Item = &'a Value> {
-    let named = move |r: &&Value| r["parameters"]["unit"]["native_key"] == unit;
-    l.rows.iter().rev().filter(named)
+/// The rows of an action log grouped by unit key, oldest first (the log answers newest first).
+fn index_log(l: &store::Logged) -> BTreeMap<&str, Vec<&Value>> {
+    let mut by_unit: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
+    for r in l.rows.iter().rev() {
+        if let Some(u) = r["parameters"]["unit"]["native_key"].as_str() {
+            by_unit.entry(u).or_default().push(r);
+        }
+    }
+    by_unit
 }
 /// The time of the first logged row that names the unit; none where the engine withheld rows.
-fn first_at<'a>(l: &'a store::Logged, unit: &'a str) -> Option<&'a str> {
-    let row = logged_of(l, unit).next();
-    row.and_then(|r| r["submitted_at"].as_str())
-        .filter(|_| l.withheld == 0)
+fn first_at<'a>(
+    by_unit: &BTreeMap<&str, Vec<&'a Value>>,
+    withheld: u64,
+    unit: &str,
+) -> Option<&'a str> {
+    if withheld != 0 {
+        return None;
+    }
+    by_unit
+        .get(unit)
+        .and_then(|rows| rows.first())
+        .and_then(|r| r["submitted_at"].as_str())
 }
 /// The messages a run counts: the sum of its `days`' `messages`, 0 for a run without days (R35).
 fn messages_of(run: &Value) -> u64 {
@@ -1136,25 +1179,27 @@ fn ran_of(runs: &[Found]) -> Value {
         None => Value::Null,
     }
 }
-/// The indicators of one merged unit, read from its log rows, reviews and runs (README "The status").
-fn indicator(
-    s: &mut impl System,
-    store: Option<&str>,
-    (key, u): &Found,
-    [began, merged, stopped]: [&store::Logged; 3],
-) -> Result<Value, Failure> {
-    let mut reviews = of_unit(s, store, ("reviews_of_unit", "review"), key)?;
-    reviews.retain(|(_, r)| {
-        let said = ["accept", "repair"].iter().any(|v| r["verdict"] == *v);
-        r["kind"] == "packet" && r["status"] == "closed" && said
-    });
+/// Pre-indexed logs for `indicator`: `(rows_by_unit, withheld)` for `start_unit`, `merge_unit`, `stop_unit`.
+struct IndexedLogs<'a> {
+    began: (BTreeMap<&'a str, Vec<&'a Value>>, u64),
+    merged: (BTreeMap<&'a str, Vec<&'a Value>>, u64),
+    stopped: (BTreeMap<&'a str, Vec<&'a Value>>, u64),
+}
+/// The indicators of one merged unit, read from its pre-indexed log rows, reviews and runs (README "The status").
+fn indicator((key, u): &Found, reviews: &[Found], runs: &[Found], logs: &IndexedLogs<'_>) -> Value {
+    let mut reviews: Vec<&Found> = reviews
+        .iter()
+        .filter(|(_, r)| {
+            let said = ["accept", "repair"].iter().any(|v| r["verdict"] == *v);
+            r["kind"] == "packet" && r["status"] == "closed" && said
+        })
+        .collect();
     reviews.sort_by_key(|(k, r)| (text(&r["closed_at"]).to_owned(), k.clone()));
     // A review `carry_review` made is a verdict but not a round: it is left out of the count alone.
     let rounds = reviews
         .iter()
         .filter(|(_, r)| r["carried_from"].is_null())
         .count();
-    let runs = of_unit(s, store, ("runs_of_unit", "run"), key)?;
     let mut tokens = serde_json::Map::new();
     for role in runs
         .iter()
@@ -1167,13 +1212,18 @@ fn indicator(
             "output": token_sum(&mine, "output_tokens")}));
     }
     // A log the engine withheld rows of reads nothing; a missing row is a member that is null.
-    let (started_at, merged_at) = (first_at(began, key), first_at(merged, key));
+    let started_at = first_at(&logs.began.0, logs.began.1, key);
+    let merged_at = first_at(&logs.merged.0, logs.merged.1, key);
     let minutes = (epoch(started_at.unwrap_or_default()))
         .zip(epoch(merged_at.unwrap_or_default()))
         .and_then(|(from, to)| to.checked_sub(from))
         .map(|secs| secs / 60);
-    let stops = (stopped.withheld == 0).then(|| {
-        logged_of(stopped, key)
+    let stops = (logs.stopped.1 == 0).then(|| {
+        logs.stopped
+            .0
+            .get(key.as_str())
+            .into_iter()
+            .flatten()
             .map(|r| r["parameters"]["cause"].clone())
             .collect::<Vec<_>>()
     });
@@ -1181,18 +1231,20 @@ fn indicator(
         "implementer": match u["implementer"].is_object() {
             true => json!({"runtime": u["implementer"]["runtime"], "model": u["implementer"]["model"], "effort": u["implementer"]["effort"]}),
             false => Value::Null },
-        "ran": ran_of(&runs), "kind": u["kind"].clone(),
+        "ran": ran_of(runs), "kind": u["kind"].clone(),
         "started_at": started_at, "merged_at": merged_at, "minutes": minutes, "rounds": rounds,
         "repairs": runs.iter().filter(|r| r.1["role"] == "fixer").count(),
         "first_verdict": reviews.first().map(|r| r.1["verdict"].clone()), "stops": stops, "tokens": tokens});
-    let cut = [began, merged, stopped].iter().any(|l| l.withheld > 0);
+    let cut = [logs.began.1, logs.merged.1, logs.stopped.1]
+        .iter()
+        .any(|w| *w > 0);
     if cut || started_at.is_none() || merged_at.is_none() {
         row["log_cut"] = json!(true);
     }
-    Ok(row)
+    row
 }
 /// `ap status --indicators`: one row for each merged unit (of the intent when one is named), from the log
-/// of `start_unit`, `merge_unit` and `stop_unit`, and the unit's reviews and runs; it writes nothing.
+/// of `start_unit`, `merge_unit` and `stop_unit`, and bulk reads of packet reviews and runs; it writes nothing.
 fn indicators(
     s: &mut impl System,
     store: Option<&str>,
@@ -1207,7 +1259,7 @@ fn indicators(
     }
     let merged = vec![eq("state", "merged")];
     let mut units = at(
-        store::search_seen(s, store, "unit", merged, &mut seen),
+        store::search_bulk_seen(s, store, "unit", merged, &mut seen),
         "units",
     )?;
     let now = seen
@@ -1220,6 +1272,8 @@ fn indicators(
         store::Logged::default(),
         store::Logged::default(),
     ];
+    let mut reviews_by_unit: BTreeMap<String, Vec<Found>> = BTreeMap::new();
+    let mut runs_by_unit: BTreeMap<String, Vec<Found>> = BTreeMap::new();
     if !units.is_empty() {
         for (log, action) in logs
             .iter_mut()
@@ -1227,11 +1281,52 @@ fn indicators(
         {
             *log = at(store::logged(s, store, action), "log")?;
         }
+        let wanted: BTreeSet<&str> = units.iter().map(|(k, _)| k.as_str()).collect();
+        let all_reviews = at(
+            store::search_bulk(
+                s,
+                store,
+                "review",
+                vec![eq("kind", "packet"), eq("status", "closed")],
+            ),
+            "reviews",
+        )?;
+        for review in all_reviews {
+            if let Some(uk) = review.1["unit"]["native_key"].as_str()
+                && wanted.contains(uk)
+            {
+                reviews_by_unit
+                    .entry(uk.to_owned())
+                    .or_default()
+                    .push(review);
+            }
+        }
+        let all_runs = at(
+            store::search_bulk(s, store, "run", vec![any("status", &["running", "closed"])]),
+            "runs",
+        )?;
+        for run in all_runs {
+            if let Some(uk) = run.1["unit"]["native_key"].as_str()
+                && wanted.contains(uk)
+            {
+                runs_by_unit.entry(uk.to_owned()).or_default().push(run);
+            }
+        }
     }
     let [began, merged_log, stopped] = &logs;
-    let mut rows = vec![];
+    let indexed = IndexedLogs {
+        began: (index_log(began), began.withheld),
+        merged: (index_log(merged_log), merged_log.withheld),
+        stopped: (index_log(stopped), stopped.withheld),
+    };
+    let empty: [Found; 0] = [];
+    let mut rows = Vec::with_capacity(units.len());
     for unit in &units {
-        rows.push(indicator(s, store, unit, [began, merged_log, stopped])?);
+        let revs = reviews_by_unit
+            .get(&unit.0)
+            .map_or(&empty[..], Vec::as_slice);
+        let runs = runs_by_unit.get(&unit.0).map_or(&empty[..], Vec::as_slice);
+        rows.push(indicator(unit, revs, runs, &indexed));
     }
     let summary = summarize(&rows.iter().collect::<Vec<_>>());
     Ok(json!({"at": utc(now), "units": rows, "summary": summary}))

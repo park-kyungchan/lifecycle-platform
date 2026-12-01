@@ -71,8 +71,13 @@ fn tiers(rows: &[&Value]) -> Value {
         .into_values()
         .map(|g| {
             let n = g.len();
-            // A row whose `stops` is null (a cut log) counts as no stop (R17).
-            let stopped = |r: &Value| r["stops"].as_array().is_some_and(|c| !c.is_empty());
+            // A row whose `stops` is null (a cut log) counts as no stop (R17); infrastructure
+            // `check_not_started` stops (0-step runner failures) are excluded from tier failure bars.
+            let stopped = |r: &Value| {
+                r["stops"]
+                    .as_array()
+                    .is_some_and(|c| c.iter().any(|cause| cause != "check_not_started"))
+            };
             let repairs = |r: &Value| r["repairs"].as_u64().unwrap_or(0);
             let count = |f: &dyn Fn(&Value) -> bool| g.iter().filter(|r| f(r)).count();
             let either = count(&|r| stopped(r) || repairs(r) > 0);
@@ -140,7 +145,10 @@ pub(super) fn flow(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
     let mine: BTreeSet<&str> = rows.iter().filter_map(|r| r["unit"].as_str()).collect();
     let mut looks: BTreeMap<String, Vec<Look>> = BTreeMap::new();
     if merged > 0 {
-        for (key, r) in store::search_every(s, st, "review", store::PAGE)?.0 {
+        let filter = json!({"all": [{"eq": ["kind", "page"]}, {"eq": ["status", "closed"]}]});
+        for (key, r) in
+            store::search_every_where(s, st, "review", Some(filter), store::STATUS_PAGE)?.0
+        {
             let unit = r["unit"]["native_key"]
                 .as_str()
                 .filter(|u| mine.contains(u));

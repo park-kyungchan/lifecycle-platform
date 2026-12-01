@@ -12,12 +12,6 @@
     "sanitization": "none; existing environment placeholders preserved"
   },
   {
-    "source": "/docker/tsidp/compose.yaml",
-    "destination": "deployments/tsidp/compose.yaml",
-    "sha256": "e443d39ade6d9c247a7aca24cd59e68d1b7e00fa7c5eefebc77755ddf2d1f006",
-    "sanitization": "none; existing environment placeholders preserved"
-  },
-  {
     "source": "/etc/cron.d/docker-builder-prune",
     "destination": "deployments/host-cron/docker-builder-prune",
     "sha256": "fa1d1b036998ea50948d9f17baa2a12ff7bdc9f155f47be01f74cb1ae58247c7",

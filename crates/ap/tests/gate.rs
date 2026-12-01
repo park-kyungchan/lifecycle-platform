@@ -26,6 +26,8 @@ struct Gh {
     ready_fails: usize,
     /// The readings of further pages of check entries, by cursor.
     pages: std::collections::BTreeMap<String, Value>,
+    /// REST answers for `repos/{repo}/actions/runs/{id}/jobs?per_page=100`, keyed by endpoint path.
+    jobs: std::collections::BTreeMap<String, Value>,
     /// `gh` cannot be started (also `gh --version`).
     missing: bool,
     /// The reading of the review threads fails.
@@ -43,6 +45,7 @@ impl Gh {
             clock: Duration::ZERO,
             ready_fails: 0,
             pages: Default::default(),
+            jobs: Default::default(),
             missing: false,
             threads_fail: false,
             repo: ("o", "r"),
@@ -90,6 +93,16 @@ impl System for Gh {
                 bytes: vec![],
                 stdout: vec![],
             });
+        }
+        if args.len() == 2 && args[0] == "api" && args[1].starts_with("repos/") {
+            return match self.jobs.get(&args[1]) {
+                Some(v) if !v.is_null() => Ok(ok(v.clone())),
+                _ => Ok(Reply {
+                    success: false,
+                    bytes: b"not found".to_vec(),
+                    stdout: vec![],
+                }),
+            };
         }
         let (owner, name) = (
             format!("owner={}", self.repo.0),
@@ -858,4 +871,80 @@ fn no_reviewer_named_waits_for_none() {
         "toggled":false,"threads_on_head":null})
     );
     assert!(gh.readies().is_empty() && gh.clock.is_zero());
+}
+
+/// Replay of a 0-step GitHub Actions failure (runner outage / billing cap): REST jobs endpoint
+/// returns `steps: []` for the required check, so the gate classifies `check_not_started` (exit 11)
+/// with `run_id` rather than `check_failed`. A job with steps or an unreadable REST reply stays `check_failed`.
+#[test]
+fn failed_workflow_job_with_zero_steps_ends_check_not_started() {
+    let run_check = |run_id: &str| {
+        json!({"__typename":"CheckRun","name":"rust","status":"COMPLETED","conclusion":"FAILURE",
+               "isRequired":true,"checkSuite":{"workflowRun":{"url":format!("https://github.com/o/r/actions/runs/{run_id}")}}})
+    };
+    // 0-step job -> check_not_started with run_id.
+    let mut gh = Gh::new(vec![view(
+        "OPEN",
+        false,
+        H,
+        vec![run_check("9001")],
+        vec![],
+    )]);
+    gh.jobs.insert(
+        "repos/o/r/actions/runs/9001/jobs?per_page=100".into(),
+        json!({"jobs": [{"name": "rust", "conclusion": "failure", "steps": []}]}),
+    );
+    let (v, code) = execute(
+        &mut gh,
+        &json!({"repository":"o/r","pull_request":7,"head":H}),
+    )
+    .unwrap();
+    assert_eq!(
+        (v["end"].as_str(), code),
+        (Some("check_not_started"), 11),
+        "{v}"
+    );
+    assert_eq!(v["run_id"], "9001");
+    assert_eq!(v["failed_check"]["name"], "rust");
+    assert!(
+        gh.calls
+            .iter()
+            .any(|c| c == &["api", "repos/o/r/actions/runs/9001/jobs?per_page=100"])
+    );
+
+    // Non-empty steps -> real test/build failure stays check_failed with no run_id.
+    let mut gh = Gh::new(vec![view(
+        "OPEN",
+        false,
+        H,
+        vec![run_check("9002")],
+        vec![],
+    )]);
+    gh.jobs.insert(
+        "repos/o/r/actions/runs/9002/jobs?per_page=100".into(),
+        json!({"jobs": [{"name": "rust", "conclusion": "failure", "steps": [{"name": "Run ./check"}]}]}),
+    );
+    let (v, code) = execute(
+        &mut gh,
+        &json!({"repository":"o/r","pull_request":7,"head":H}),
+    )
+    .unwrap();
+    assert_eq!((v["end"].as_str(), code), (Some("check_failed"), 11), "{v}");
+    assert!(v.get("run_id").is_none(), "{v}");
+
+    // Unreadable REST response -> falls back safely to check_failed.
+    let mut gh = Gh::new(vec![view(
+        "OPEN",
+        false,
+        H,
+        vec![run_check("9003")],
+        vec![],
+    )]);
+    let (v, code) = execute(
+        &mut gh,
+        &json!({"repository":"o/r","pull_request":7,"head":H}),
+    )
+    .unwrap();
+    assert_eq!((v["end"].as_str(), code), (Some("check_failed"), 11), "{v}");
+    assert!(v.get("run_id").is_none(), "{v}");
 }

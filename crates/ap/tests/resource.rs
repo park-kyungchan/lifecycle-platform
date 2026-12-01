@@ -1930,7 +1930,7 @@ fn merged(f: &mut Fake, key: &str, merged_at: u64, verdict: &str, stops: &[&str]
             .insert(0, json!({"submitted_at": utc(merged_at - 60), "parameters": {"unit": unit, "cause": cause}}));
     }
     let review = format!("review-{key}");
-    f.put("review", &review, json!({"kind": "packet", "status": "closed", "verdict": verdict, "closed_at": utc(merged_at - 30)}));
+    f.put("review", &review, json!({"kind": "packet", "status": "closed", "verdict": verdict, "closed_at": utc(merged_at - 30), "unit": unit}));
     f.views
         .insert(("reviews_of_unit".into(), key.into()), vec![review]);
 }
