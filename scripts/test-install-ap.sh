@@ -240,15 +240,21 @@ path_passes_check() {
 
 # The cases that create and clear a base run a copy of the installer in a
 # scratch repository, so its `git worktree prune` touches no real repository.
-if [[ -z "${HOME:-}" ]]; then
-  printf 'skip build_dir_created build_dir_leftover_removed: HOME is unset\n'
-  [ -z "${CHECK_SKIPS:-}" ] || echo install-ap-build-dir >> "$CHECK_SKIPS"
-elif ! HOME_ROOT="$(mktemp -d -p "$HOME" 2>/dev/null)"; then
-  HOME_ROOT=""
-  printf 'skip build_dir_created build_dir_leftover_removed: mktemp -d under HOME failed\n'
-  [ -z "${CHECK_SKIPS:-}" ] || echo install-ap-build-dir >> "$CHECK_SKIPS"
-elif ! path_passes_check "$HOME_ROOT"; then
-  printf 'skip build_dir_created build_dir_leftover_removed: the path of a directory under HOME fails the build base check\n'
+# Their base lies in a temporary home of the test's own, made under the first
+# of HOME, TMPDIR and /tmp where a directory can be made and its path passes
+# the installer's check: a stage's view holds HOME read-only, and a runner's
+# /tmp is sticky.
+for base in "${HOME:-}" "${TMPDIR:-}" /tmp; do
+  [[ -n "$base" ]] || continue
+  made="$(mktemp -d -p "$base" 2>/dev/null)" || continue
+  if path_passes_check "$made"; then
+    HOME_ROOT="$made"
+    break
+  fi
+  rm -rf -- "$made"
+done
+if [[ -z "$HOME_ROOT" ]]; then
+  printf 'skip build_dir_created build_dir_leftover_removed: no directory under HOME, TMPDIR or /tmp passes the build base check\n'
   [ -z "${CHECK_SKIPS:-}" ] || echo install-ap-build-dir >> "$CHECK_SKIPS"
 else
   SCRATCH_REPO="$HOME_ROOT/repo"

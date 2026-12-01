@@ -6823,6 +6823,9 @@ const FAKE_LIMITS: &str = include_str!("fixtures/run_limits/fake-claude.sh");
 /// In front of `fixtures/run_limits/fake-claude.sh` (`claude-limits`): the account of the home it is
 /// given as its `CLAUDE_CONFIG_DIR`, the home as `STAGE_HOME`.
 const LIMITS_WRAPPER: &str = "#!/usr/bin/env bash\nexport STAGE_HOME=$CLAUDE_CONFIG_DIR\ncase $CLAUDE_CONFIG_DIR in */homes/*) export CLAUDE_CONFIG_DIR=${CLAUDE_CONFIG_DIR%/homes/*} ;; esac\nexec \"$(dirname \"$0\")/claude-limits\" \"$@\"\n";
+/// The marker of systemd as init and the control groups, which a stage sees read-only when they
+/// exist (`specs/ap/run-limits.md` R16 (b)).
+const INIT: [&str; 2] = ["/run/systemd/system", "/sys/fs/cgroup"];
 /// The names of `/etc` a stage sees, in the order of `specs/ap/run-limits.md` R16 (c).
 const ETC: [&str; 33] = [
     "passwd",
@@ -6997,6 +7000,9 @@ impl Fake {
                 ]),
                 Err(_) => v.present(p),
             }
+        }
+        for p in INIT {
+            v.present(p);
         }
         for name in ETC {
             v.present(&format!("/etc/{name}"));
@@ -9277,8 +9283,8 @@ fn limits_r16_the_view_in_its_order_with_the_fakes_home() {
     ] {
         assert!(!after.contains(&f.p(not)), "{not}: {after:?}");
     }
-    // Of `/etc` only the names of the list (the default policy file aside), and no word of the
-    // view names `/run`.
+    // Of `/etc` only the names of the list (the default policy file aside), and of `/run` and
+    // `/sys` only the marker of systemd as init and the control groups (R16 (b)).
     let view = f.view_words(0);
     for w in view.iter().filter(|w| w.starts_with("/etc/")) {
         let name = &w["/etc/".len()..];
@@ -9287,7 +9293,13 @@ fn limits_r16_the_view_in_its_order_with_the_fakes_home() {
             "{w}"
         );
     }
-    assert!(!view.iter().any(|w| w == "/run" || w.starts_with("/run/")));
+    assert!(
+        !view
+            .iter()
+            .filter(|w| !INIT.contains(&w.as_str()))
+            .any(|w| ["/run", "/sys"].iter().any(|r| Path::new(w).starts_with(r))),
+        "{view:?}"
+    );
     // The working directory and the door, read-only.
     let (cwd, door) = (f.p("cwd"), f.p("scratch.door"));
     for p in [&cwd, &door] {
@@ -9331,6 +9343,39 @@ fn limits_r16_the_view_in_its_order_with_the_fakes_home() {
         );
     }
     assert_eq!(after[..f.head(false).len()], f.head(false)[..]);
+}
+
+// spec: specs/ap/run-limits.md#R16
+// spec: specs/ap/run-limits.md#R10
+/// The marker of systemd as init and the control groups are bound read-only, each when it exists
+/// now, after the top directories and before `/etc`, and recorded in `view`: so a check of the
+/// stage that asks whether systemd is init, or reads its own control group, runs as on the host.
+/// The manager's socket `/run/systemd/private` stays out of the view: no bind holds it and it
+/// gets no argument of R10, so the stage still starts no unit.
+#[test]
+fn limits_r16_the_view_binds_the_init_marker_and_the_control_groups_read_only() {
+    let f = Fake::new();
+    let (v, _) = f.run(&f.limited("x.md")).unwrap();
+    assert_eq!(v["state"], "ok", "{v}");
+    let view = f.view_words(0);
+    let record = v["limits"]["view"].as_array().unwrap();
+    let first_etc = view.iter().position(|w| w.starts_with("/etc/"));
+    for p in INIT {
+        let bind = ["--ro-bind", p, p].map(str::to_owned);
+        let at = view.windows(3).position(|w| w == bind);
+        assert_eq!(at.is_some(), Path::new(p).exists(), "{p}: {view:?}");
+        assert_eq!(record.contains(&json!(p)), Path::new(p).exists(), "{p}: {v}");
+        if let (Some(at), Some(etc)) = (at, first_etc) {
+            assert!(at < etc, "{p} before /etc: {view:?}");
+        }
+        assert!(!view.windows(3).any(|w| w[0] == "--bind" && w[2] == p), "{view:?}");
+    }
+    let after = f.after_unit(0);
+    let private = "/run/systemd/private";
+    assert!(!after.iter().any(|w| w == private), "{after:?}");
+    for t in bind_targets(&after) {
+        assert!(!Path::new(private).starts_with(&t), "{t} holds {private}");
+    }
 }
 
 // spec: specs/ap/run-limits.md#R16
