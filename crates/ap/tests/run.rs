@@ -9354,7 +9354,7 @@ fn limits_r16_the_view_in_its_order_with_the_fakes_home() {
 /// gets no argument of R10, so the stage still starts no unit.
 #[test]
 fn limits_r16_the_view_binds_the_init_marker_and_the_control_groups_read_only() {
-    let f = Fake::new();
+    let mut f = Fake::new();
     let (v, _) = f.run(&f.limited("x.md")).unwrap();
     assert_eq!(v["state"], "ok", "{v}");
     let view = f.view_words(0);
