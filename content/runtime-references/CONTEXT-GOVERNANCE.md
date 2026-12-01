@@ -8,8 +8,8 @@ Stop at the first step that answers:
 1. `ap status --brief` in task dir: intents, next action, units, holds (`AGENTS.md` section 3).
 2. The unit/packet `Read first:` paths (`path:a-b`): read those before anything else.
 3. The matching skill or reference under `/root/.agents/` (`AGENTS.md` section 8).
-4. Owning area/repo: `CODEBASE-ORIENTATION.md` sections 1–2 -> repo `AGENTS.md` at `origin/main` (`git -C /home/palantirkc/platforms/<repo> show origin/main:AGENTS.md`) -> table start file.
-5. Scoped search at `origin/main`: `git -C /home/palantirkc/platforms/<repo> grep -n '<words>' origin/main -- <dir>`.
+4. Owning area/repo: `CODEBASE-ORIENTATION.md` sections 1–2 -> repo `AGENTS.md` at `origin/main` (`git -C /root/workspace/platforms/<repo> show origin/main:AGENTS.md`) -> table start file.
+5. Scoped search at `origin/main`: `git -C /root/workspace/platforms/<repo> grep -n '<words>' origin/main -- <dir>`.
 6. Design questions (lifecycle, Ontology, Rust, SDD, context governance): `OFFICIAL-DOCS.md` section 4 (`palantir/INDEX.md` directly for Ontology; ROUTES.md for all other topics) -> `llms.txt` -> `grep`.
 
 ## 2. How to read without waste
@@ -23,9 +23,9 @@ Stop at the first step that answers:
 
 | Copy | Why stale | Read instead |
 | --- | --- | --- |
-| Main checkout files `/home/palantirkc/platforms/<repo>/<path>` | May lag `origin/main` or hold other edits | `git -C /home/palantirkc/platforms/<repo> show origin/main:<path>` or worktree |
-| `text/` and `sources/` in `/home/palantirkc/external/reference-docs/` | Alternate line numbers / raw downloads | `docs/` or `palantir/` via `OFFICIAL-DOCS.md` section 4 |
-| Missing/archived paths (`/home/palantirkc/archive/INDEX.md`) | Recovery only; carries no live rule | `ap status --brief` |
+| Main checkout files `/root/workspace/platforms/<repo>/<path>` | May lag `origin/main` or hold other edits | `git -C /root/workspace/platforms/<repo> show origin/main:<path>` or worktree |
+| `text/` and `sources/` in `/root/workspace/external/reference-docs/` | Alternate line numbers / raw downloads | `docs/` or `palantir/` via `OFFICIAL-DOCS.md` section 4 |
+| Missing/archived paths (`/root/workspace/archive/INDEX.md`) | Recovery only; carries no live rule | `ap status --brief` |
 | Copied instructions/skills in CLI homes | Drift from source | `/root/.agents/` |
 | Generated files | Point-in-time snapshots | Owning source |
 

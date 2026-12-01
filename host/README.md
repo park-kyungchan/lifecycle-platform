@@ -218,7 +218,7 @@ It reports `staged_unreadable` when Git cannot read the staged changes.
 
 **The alias** `git task-new <name>` (`<name>` is `ws-`, `ap-`, `ont-` or `mem-`
 and lower-case words joined by `-`, at most 64 characters) makes
-`/home/palantirkc/work/<name>`, runs `git init -b main`, adds the remote
+`/root/workspace/work/<name>`, runs `git init -b main`, adds the remote
 `origin` (`AGENTS_TASK_REMOTE`, default the program repository), makes one empty
 commit `task <name> started` and pushes `main` to the branch `task/<name>`. It
 writes nothing else. Its own commit runs the check: while the roster cannot be

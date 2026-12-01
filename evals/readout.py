@@ -551,8 +551,8 @@ def main(argv=None):
     ap.add_argument("--until", required=True)
     ap.add_argument("--accounts", nargs="*", help="Claude configuration directories, read at <account>/projects/**/*.jsonl and <account>/homes/*/projects/**/*.jsonl (default: ~/.claude*)")
     ap.add_argument("--codex-dir", default=str(Path.home() / ".codex" / "sessions"))
-    ap.add_argument("--work-root", default="/home/palantirkc/work")
-    ap.add_argument("--platforms-root", default="/home/palantirkc/platforms")
+    ap.add_argument("--work-root", default="/root/workspace/work")
+    ap.add_argument("--platforms-root", default="/root/workspace/platforms")
     ap.add_argument("--stage-dir", action="append", help="a directory of stage records, read at depth <dir>/*.run.json and <dir>/*/*.run.json, "
                     "beside the work root; repeatable (default: the store's unit and review directories)")
     ap.add_argument("--lesson-dir", help="default: <work-root>/edu-lessons")

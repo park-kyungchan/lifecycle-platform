@@ -4273,9 +4273,10 @@ fn ap_workspace_root_parametrizes_github_checks_paths() {
         json!({"repositories": {"park-kyungchan/lifecycle-platform": {}}}),
     );
     f.extra_env
-        .push(("AP_WORKSPACE_ROOT".into(), "/root/workspace".into()));
-    let custom_repos = "/root/workspace/platforms/lifecycle-platform/github/repositories.json";
-    let custom_apply = "/root/workspace/platforms/lifecycle-platform/github/apply";
+        .push(("AP_WORKSPACE_ROOT".into(), "/srv/custom-workspace".into()));
+    let custom_repos =
+        "/srv/custom-workspace/platforms/lifecycle-platform/github/repositories.json";
+    let custom_apply = "/srv/custom-workspace/platforms/lifecycle-platform/github/apply";
     f.files.insert(
         custom_repos.into(),
         json!({"repositories": [{"repository": "park-kyungchan/lifecycle-platform", "vulnerability_alerts": false}]})

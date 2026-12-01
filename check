@@ -142,7 +142,7 @@ bash ci/host-run-scope.sh "${CARGO_TARGET_DIR:-$PWD/target}/debug/ap"
 # answer `ap` parses is asserted. The engine is the one chosen before the build (ci/engine.sh).
 # The engine admits only uid 0, so in CI the rehearsal runs through sudo. The index sources of the schema name
 # the host's work directory; the rehearsal reads fixture files of the repository (ontology/fixtures/work) that it
-# copies under its own temporary root, and makes nothing under /home/palantirkc/work.
+# copies under its own temporary root, and makes nothing under /root/workspace/work.
 if [ "${CI:-}" = true ] && [ "$(id -u)" != 0 ]; then
   sudo env "PATH=$PATH" "CHECK_SKIPS=$CHECK_SKIPS" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory "GIT_CONFIG_VALUE_0=$PWD" \
     bash ontology/rehearsal.sh "$ont_bin" > /dev/null
@@ -173,8 +173,8 @@ fi
 # engine; it kills real processes under one temporary directory. Skipped, saying so, under CI=true.
 bash scripts/test-deliver.sh "$ont_bin" "${CARGO_TARGET_DIR:-$PWD/target}/debug/ap" | grep -v '^walk pass='
 # In CI no step has made the host's work directory: the rehearsal and every step after it ran without it.
-if [ "${CI:-}" = true ] && { [ -e /home/palantirkc/work ] || [ -L /home/palantirkc/work ]; }; then
-  echo "work_directory_exists@check: /home/palantirkc/work was made during the check" >&2
+if [ "${CI:-}" = true ] && { [ -e /root/workspace/work ] || [ -L /root/workspace/work ] || [ -e /home/palantirkc/work ] || [ -L /home/palantirkc/work ]; }; then
+  echo "work_directory_exists@check: /root/workspace/work was made during the check" >&2
   exit 1
 fi
 if [ "$mode" = test ]; then say_skips; echo "check: ok (test)"; exit 0; fi

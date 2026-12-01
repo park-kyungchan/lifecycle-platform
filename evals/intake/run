@@ -48,7 +48,7 @@ STORE_AT = "/var/lib/ontology-platform/ont"  # where the host's store is: the sc
 # What the unit hides beyond the routing suite's deny list; each existing path is its own InaccessiblePaths=.
 HIDDEN = ["~/.config/gh", "~/.git-credentials", "~/.netrc", "~/.ssh", "/etc/agent-platform/credentials",
           "/etc/agent-platform/ci", "/run/user", "/run/docker.sock", "/run/containerd/containerd.sock",
-          "/run/tailscale", "/run/systemd/private", "/run/dbus/system_bus_socket", "/home/palantirkc/work/edu-*"]
+          "/run/tailscale", "/run/systemd/private", "/run/dbus/system_bus_socket", "/root/workspace/work/edu-*"]
 CAPS = "CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_FSETID CAP_SETGID CAP_SETUID"
 READ_ONLY = ("/sys", "/proc/sys", "/proc/sysrq-trigger")  # not ProtectKernelTunables=yes: it undoes ReadOnlyPaths=/sys
 SECRET = re.compile(r"TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_?KEY|AUTH", re.I)

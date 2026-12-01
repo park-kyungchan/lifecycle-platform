@@ -173,14 +173,14 @@ for name, text in texts.items():
 
 # Paths a reader can open as written: never elided, never into the files of a main checkout (they lag origin/main).
 PATHLIKE = re.compile(r"`((?:/|~/|\$[A-Z_]+/|\./|docs/|content/|crates/)[^`\n]*)`")
-MAIN_CHECKOUT_FILE = re.compile(r"/home/palantirkc/platforms/([A-Za-z0-9][\w.-]*)/([A-Za-z0-9._-][^\s`)|,;]*)")
+MAIN_CHECKOUT_FILE = re.compile(r"/(?:root/workspace|home/palantirkc)/platforms/([A-Za-z0-9][\w.-]*)/([A-Za-z0-9._-][^\s`)|,;]*)")
 for name, text in texts.items():
     line_of = lambda at: text.count("\n", 0, at) + 1
     for m in PATHLIKE.finditer(text):
         if "\u2026" in m.group(1) or "..." in m.group(1):
             fail("elided_path", f"{name}:{line_of(m.start())}", f"`{m.group(1)}`: write the path in full or as a <pattern>")
     for m in MAIN_CHECKOUT_FILE.finditer(text):
-        fail("main_checkout_path", f"{name}:{line_of(m.start())}", f"{m.group(0)}: read it as `git -C /home/palantirkc/platforms/{m.group(1)} show origin/main:{m.group(2)}`")
+        fail("main_checkout_path", f"{name}:{line_of(m.start())}", f"{m.group(0)}: read it as `git -C /root/workspace/platforms/{m.group(1)} show origin/main:{m.group(2)}`")
 
 # The form of the always-loaded file (specs/content/agents-file.md): its eight sections in order, one page of prose.
 AGENTS_SECTIONS = ("Who decides", "The order of work", "Four commands", "Evidence", "Effects",
@@ -219,7 +219,7 @@ else:
 # The design sources (OFFICIAL-DOCS.md section 4): the section names the one route table of the corpus, ROUTE_TABLE at
 # the corpus root, and holds no route row of its own. Where the corpus is present (./check on the host; it is skipped in
 # GitHub's CI) the table's file exists, and every line range of a row the section still holds is inside its file.
-CORPUS = Path(os.environ.get("CONTENT_CHECK_CORPUS", "/home/palantirkc/external/reference-docs"))
+CORPUS = Path(os.environ.get("CONTENT_CHECK_CORPUS", "/root/workspace/external/reference-docs"))
 ROUTES = "runtime-references/OFFICIAL-DOCS.md"
 ROUTE_TABLE = "ROUTES.md"
 section = texts.get(ROUTES, "").split("\n## 4. ", 1)

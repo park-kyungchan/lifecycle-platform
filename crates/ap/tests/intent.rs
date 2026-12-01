@@ -957,7 +957,7 @@ fn r5_at_most_five_questions_each_with_a_default() {
             writer("amend", "am-meta"),
             json!({
                 "intent": "widget-report",
-                "directory": "/home/palantirkc/work/widget",
+                "directory": "/root/workspace/work/widget",
                 "entry_mode": "requirements_first",
                 "design": "park-kyungchan/lifecycle-platform:specs/widget.md@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
             }),

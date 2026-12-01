@@ -1,9 +1,9 @@
 # Engine map
 
-Read this at step 6 of the skill's order. One row for each cell of the reference's Language and Engine layers, and for each Toolchain cell this engine has a counterpart of: the cell id, this engine's construct, its state, and where the engine states it. What a cell means is the reference's (palantir/index/concepts.json under `/home/palantirkc/external/reference-docs/`); this file says only what the engine holds. It is written from `engine/specs/ont/`, `engine/README.md` and `ontology/work.schema.json` of lifecycle-platform.
+Read this at step 6 of the skill's order. One row for each cell of the reference's Language and Engine layers, and for each Toolchain cell this engine has a counterpart of: the cell id, this engine's construct, its state, and where the engine states it. What a cell means is the reference's (palantir/index/concepts.json under `/root/workspace/external/reference-docs/`); this file says only what the engine holds. It is written from `engine/specs/ont/`, `engine/README.md` and `ontology/work.schema.json` of lifecycle-platform.
 
 - State: `same`; `differs`, with how; or `absent`.
-- Where: `engine/specs/ont/<file>#R<n>` is requirement R<n> of that specification, read as `git -C /home/palantirkc/platforms/lifecycle-platform show origin/main:engine/specs/ont/<file>`; a bare member such as `link_types` is a top-level member of a schema file.
+- Where: `engine/specs/ont/<file>#R<n>` is requirement R<n> of that specification, read as `git -C /root/workspace/platforms/lifecycle-platform show origin/main:engine/specs/ont/<file>`; a bare member such as `link_types` is a top-level member of a schema file.
 
 | Cell | This engine | State | Where |
 | --- | --- | --- | --- |

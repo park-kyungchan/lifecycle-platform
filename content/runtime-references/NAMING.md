@@ -19,7 +19,7 @@ Do not use `agent-`, `ontology-`, `workspace-`, or `academy/` as task scopes or 
 
 | Kind | Pattern |
 | --- | --- |
-| Repo & checkout | `<word>-platform` (or `<platform>-<module>`) under `$AP_WORKSPACE_ROOT/platforms/` (default `/home/palantirkc/platforms/`) |
+| Repo & checkout | `<word>-platform` (or `<platform>-<module>`) under `$AP_WORKSPACE_ROOT/platforms/` (default `/root/workspace/platforms/`) |
 | Crate & dir | `<short>-<role>` or `<short>-<domain>-<role>` |
 | Binary / MCP server | Crate name or `<short>` (MCP tool: `<server>_<object>_<verb>` or `<server>_<verb>`) |
 | Task dir & worktree | `<scope>-<topic>` (`ap`, `ont`, `edu`, `ws`, `mem`; no date); worktree `work/<scope>-<topic>/wt/<repo>/` |
