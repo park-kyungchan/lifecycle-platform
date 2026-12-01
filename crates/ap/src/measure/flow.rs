@@ -71,8 +71,13 @@ fn tiers(rows: &[&Value]) -> Value {
         .into_values()
         .map(|g| {
             let n = g.len();
-            // A row whose `stops` is null (a cut log) counts as no stop (R17).
-            let stopped = |r: &Value| r["stops"].as_array().is_some_and(|c| !c.is_empty());
+            // A row whose `stops` is null (a cut log) counts as no stop (R17); infrastructure
+            // `check_not_started` stops (0-step runner failures) are excluded from tier failure bars.
+            let stopped = |r: &Value| {
+                r["stops"]
+                    .as_array()
+                    .is_some_and(|c| c.iter().any(|cause| cause != "check_not_started"))
+            };
             let repairs = |r: &Value| r["repairs"].as_u64().unwrap_or(0);
             let count = |f: &dyn Fn(&Value) -> bool| g.iter().filter(|r| f(r)).count();
             let either = count(&|r| stopped(r) || repairs(r) > 0);

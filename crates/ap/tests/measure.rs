@@ -2321,6 +2321,48 @@ fn r17_tier_flow_groups_the_merged_units_by_implementer_and_kind() {
     assert!(f.applies().is_empty());
 }
 
+#[test]
+fn tier_flow_excludes_check_not_started_from_routing_bar_stops() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    f.put("intent", "gadget", json!({"status": "confirmed"}));
+    f.put(
+        "unit",
+        "u-infra",
+        json!({"state": "merged", "intent": oid("intent", "gadget"), "class": "plain", "kind": "rust"}),
+    );
+    f.log.push(json!({"action_type": "start_unit", "submitted_at": "2026-11-17T08:00:00Z", "parameters": {"unit": oid("unit", "u-infra")}}));
+    f.log.push(json!({"action_type": "merge_unit", "submitted_at": "2026-11-17T09:00:00Z", "parameters": {"unit": oid("unit", "u-infra")}}));
+    f.log.push(json!({"action_type": "stop_unit", "submitted_at": "2026-11-17T08:30:00Z", "parameters": {"unit": oid("unit", "u-infra"), "cause": "check_not_started"}}));
+    f.put(
+        "review",
+        "rv-infra",
+        json!({"unit": oid("unit", "u-infra"), "kind": "packet", "status": "closed", "verdict": "accept", "closed_at": "2026-11-17T08:50:00Z"}),
+    );
+    f.put(
+        "run",
+        "run-infra",
+        json!({"role": "implementer", "runtime": "claude", "model": OPUS, "status": "closed", "started_at": "2026-11-17T08:00:00Z", "unit": oid("unit", "u-infra"), "days": [{"day": "2026-11-17", "messages": 5}]}),
+    );
+    let a = flow(&mut f, by_tier(window("gadget")));
+    // Overall flow still records the stop cause for visibility, but tier routing bar excludes it.
+    assert_eq!(a["stops"]["check_not_started"], 1);
+    assert_eq!(
+        a["groups"],
+        json!([{
+            "runtime": "claude",
+            "model": OPUS,
+            "kind": "rust",
+            "merged": 1,
+            "first_accept": 1.0,
+            "units_stopped": 0,
+            "repairs": 0,
+            "stopped_or_repaired": 0,
+            "stop_repair_rate": 0.0
+        }])
+    );
+}
+
 // spec: specs/ap/measure.md#R17
 #[test]
 fn r17_tier_flow_has_no_group_without_a_merged_unit_and_refuses_another_by() {

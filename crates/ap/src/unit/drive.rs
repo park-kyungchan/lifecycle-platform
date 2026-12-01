@@ -597,6 +597,7 @@ pub fn execute(
 ) -> Result<(Value, u8), Box<Refusal>> {
     let (mut run, _lock) = prepare(s, store, key).map_err(|f| refusal(f, 2, false))?;
     let state = run.u["state"].as_str().unwrap_or_default().to_owned();
+    run.resumed_not_started = state == "stopped" && run.u["stop_cause"] == "check_not_started";
     let ended = state == "merged" || state == "dropped";
     let begun = match state.as_str() {
         // The Lead's rejection is undone by an amendment or a drop, never by a run (R6).
@@ -759,6 +760,8 @@ struct Done {
     fixer_answer: Option<String>,
     /// The head whose checks passed in this call and the `guarded` recorded for it (R46, R47).
     guarded: Option<(String, bool)>,
+    /// Whether this call already triggered one automatic `gh run rerun <id> --failed` on a `check_not_started` resume.
+    reran_not_started: bool,
 }
 /// The heads this call's own fixer and updates moved, one after the other, from the head `from`
 /// (R19).
@@ -791,6 +794,8 @@ struct Run {
     approval: Option<Approval>,
     base: String,
     applied: bool,
+    /// True when this call resumed a unit stopped with `check_not_started`.
+    resumed_not_started: bool,
     done: Done,
 }
 /// The member `units` (R3): the directory and the timeouts by role.
@@ -1137,6 +1142,7 @@ fn prepare(s: &mut impl System, store: Option<&str>, key: &str) -> Result<(Run, 
         u,
         base: String::new(),
         applied: false,
+        resumed_not_started: false,
         done: Done::default(),
     };
     Ok((run, lock))
@@ -2350,23 +2356,40 @@ impl Run {
         Ok(shown.ok().and_then(|text| skip_rows(&text)))
     }
     /// The required check on the hosting service, without the automatic reviewer (R17).
+    /// On a resume after `check_not_started`, allows one automatic `gh run rerun <id> --failed` before stopping.
     fn gate(&mut self, s: &mut impl System, number: u64, head: &str) -> Step {
         let req = json!({"repository": self.repo, "pull_request": number, "head": head});
-        let gated = crate::gate::execute(s, &req);
-        let (a, _) = gated.map_err(|f| Halt::Stop("github_unreadable".into(), f.code.into()))?;
-        let end = a["end"].as_str().unwrap_or("github_unreadable");
-        if end != "passed" {
-            return stop(
-                end,
-                json!({"head": a["head"], "failed_check": a["failed_check"]}),
-            );
+        loop {
+            let gated = crate::gate::execute(s, &req);
+            let (a, _) = gated.map_err(|f| Halt::Stop("github_unreadable".into(), f.code.into()))?;
+            let end = a["end"].as_str().unwrap_or("github_unreadable");
+            if end == "check_not_started"
+                && self.resumed_not_started
+                && !self.done.reran_not_started
+                && let Some(run_id) = a["run_id"].as_str()
+            {
+                self.done.reran_not_started = true;
+                let rerun = args(&["run", "rerun", run_id, "--failed", "--repo", &self.repo]);
+                if s.call("gh", &rerun, &Value::Null, 60_000)
+                    .is_ok_and(|r| r.success)
+                {
+                    continue;
+                }
+            }
+            if end != "passed" {
+                let mut detail = json!({"head": a["head"], "failed_check": a["failed_check"]});
+                if !a["run_id"].is_null() {
+                    detail["run_id"] = a["run_id"].clone();
+                }
+                return stop(end, detail);
+            }
+            let threads = a["threads"].as_array();
+            if !threads.is_some_and(Vec::is_empty) {
+                let ids: Vec<&Value> = threads.into_iter().flatten().map(|t| &t["id"]).collect();
+                return stop("unresolved_threads", json!({"threads": ids}));
+            }
+            return Ok(());
         }
-        let threads = a["threads"].as_array();
-        if !threads.is_some_and(Vec::is_empty) {
-            let ids: Vec<&Value> = threads.into_iter().flatten().map(|t| &t["id"]).collect();
-            return stop("unresolved_threads", json!({"threads": ids}));
-        }
-        Ok(())
     }
 
     /// This call's own fixer or update moved the head `from` to `to` (R19).

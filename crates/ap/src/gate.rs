@@ -272,17 +272,46 @@ fn ready(s: &mut impl System, q: &Request, undo: bool) -> bool {
     s.call("gh", &a, &Value::Null, 60_000)
         .is_ok_and(|r| r.success)
 }
+/// The numeric workflow run id of a GitHub Actions run URL (`.../actions/runs/<id>[/...]`).
+fn workflow_run_id(url: &str) -> Option<&str> {
+    let rest = url.split_once("/actions/runs/")?.1;
+    let id = rest.split(['/', '?', '#']).next()?;
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
+}
+/// Inspects the jobs of a failed workflow run via GitHub REST API: returns `Some(run_id)` when
+/// the required check's job has `steps: []` (runner outage / billing cap — never started).
+fn job_not_started(s: &mut impl System, q: &Request, check: &Value) -> Option<String> {
+    if check["state"] != "FAILURE" {
+        return None;
+    }
+    let name = check["name"].as_str()?;
+    let run_id = check["run"].as_str().and_then(workflow_run_id)?;
+    let path = format!("repos/{}/actions/runs/{run_id}/jobs?per_page=100", q.repository);
+    let reply = s
+        .call("gh", &args(&["api", &path]), &Value::Null, 60_000)
+        .ok()?;
+    if !reply.success {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(&reply.stdout).ok()?;
+    let jobs = v["jobs"].as_array()?;
+    let job = jobs.iter().rev().find(|j| j["name"].as_str() == Some(name))?;
+    job["steps"]
+        .as_array()
+        .is_some_and(Vec::is_empty)
+        .then(|| run_id.to_owned())
+}
 /// The exit code of each end.
 fn status(end: &str) -> u8 {
     match end {
         "passed" => 0,
         "merged" | "closed" | "head_differs" | "head_moved" => 10,
-        "check_failed" | "check_timeout" => 11,
+        "check_failed" | "check_not_started" | "check_timeout" => 11,
         _ => 12,
     }
 }
 /// Blocks until one end of the closed list: `passed`, `merged`, `closed`, `head_differs`,
-/// `head_moved`, `check_failed`, `check_timeout`, `ready_failed`, `github_unreadable`.
+/// `head_moved`, `check_failed`, `check_not_started`, `check_timeout`, `ready_failed`, `github_unreadable`.
 pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
     let q = request(r)?;
     let mut a = json!({"end": null, "repository": q.repository, "pull_request": q.number,
@@ -341,6 +370,10 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
             .find(|c| c["state"] != "SUCCESS" && c["state"] != "PENDING");
         if let Some(c) = bad {
             a["failed_check"] = (*c).clone();
+            if let Some(run_id) = job_not_started(s, &q, c) {
+                a["run_id"] = json!(run_id);
+                break "check_not_started";
+            }
             break "check_failed";
         }
         if judged.is_empty() || judged.iter().any(|c| c["state"] == "PENDING") {
