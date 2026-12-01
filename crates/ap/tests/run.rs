@@ -9364,11 +9364,18 @@ fn limits_r16_the_view_binds_the_init_marker_and_the_control_groups_read_only() 
         let bind = ["--ro-bind", p, p].map(str::to_owned);
         let at = view.windows(3).position(|w| w == bind);
         assert_eq!(at.is_some(), Path::new(p).exists(), "{p}: {view:?}");
-        assert_eq!(record.contains(&json!(p)), Path::new(p).exists(), "{p}: {v}");
+        assert_eq!(
+            record.contains(&json!(p)),
+            Path::new(p).exists(),
+            "{p}: {v}"
+        );
         if let (Some(at), Some(etc)) = (at, first_etc) {
             assert!(at < etc, "{p} before /etc: {view:?}");
         }
-        assert!(!view.windows(3).any(|w| w[0] == "--bind" && w[2] == p), "{view:?}");
+        assert!(
+            !view.windows(3).any(|w| w[0] == "--bind" && w[2] == p),
+            "{view:?}"
+        );
     }
     let after = f.after_unit(0);
     let private = "/run/systemd/private";
