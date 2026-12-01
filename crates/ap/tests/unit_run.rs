@@ -841,10 +841,10 @@ impl F {
             );
         }
         assert_eq!(body["action_type"], "start_unit_review");
-        let known = self.objects.contains_key(&k(
-            "task",
-            body["parameters"]["task"]["native_key"].as_str().unwrap(),
-        ));
+        let known = body["parameters"]
+            .get("unit")
+            .and_then(|u| u["native_key"].as_str())
+            .is_none_or(|key| self.objects.contains_key(&k("unit", key)));
         let key = Self::made_key(
             body["agent"].as_str().unwrap(),
             body["request_id"].as_str().unwrap(),
@@ -857,7 +857,7 @@ impl F {
         reply(
             true,
             &json!({"status": "ok", "result": {"valid": known,
-            "criteria": [{"code": "unknown_task", "passed": known}], "edits": edits}}),
+            "criteria": [{"code": "unknown_unit", "passed": known}], "edits": edits}}),
         )
     }
     /// The criteria of `merge_unit` that fail.
@@ -1140,7 +1140,6 @@ impl F {
                     let mut c = json!({"kind": "packet", "head": p["head"], "status": "closed",
                         "verdict": "accept", "started_at": now, "closed_at": now, "carried_from": p["review"]});
                     for m in [
-                        "task",
                         "model",
                         "effort",
                         "prompt",
@@ -1502,6 +1501,32 @@ impl System for F {
                     stdout: b"bubblewrap 0.0.0\n".to_vec(),
                 })
             }
+            "tailscale" if args.first().map(String::as_str) == Some("ssh") => {
+                self.capacity_calls += 1;
+                let pc_free = self
+                    .capacity
+                    .as_ref()
+                    .and_then(|v| v["hosts"].as_array())
+                    .and_then(|hs| hs.iter().find(|h| h["host"] == "pc"))
+                    .and_then(|h| h["free"].as_bool());
+                match pc_free {
+                    Some(true) => Ok(Reply {
+                        success: true,
+                        bytes: b"0.10\n".to_vec(),
+                        stdout: b"0.10\n".to_vec(),
+                    }),
+                    Some(false) => Ok(Reply {
+                        success: true,
+                        bytes: b"2.00\n".to_vec(),
+                        stdout: b"2.00\n".to_vec(),
+                    }),
+                    None => Ok(Reply {
+                        success: false,
+                        bytes: vec![],
+                        stdout: vec![],
+                    }),
+                }
+            }
             _ => forks::forking(|| Host.call(program, args, input, ms)),
         }
     }
@@ -1584,6 +1609,37 @@ impl System for F {
     }
     fn environment(&self) -> Vec<(String, String)> {
         self.env.clone()
+    }
+    fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+        if path == "/proc/loadavg" {
+            if let Some(cap) = &self.capacity {
+                let local = cap["hosts"]
+                    .as_array()
+                    .and_then(|hs| hs.iter().find(|h| h["host"] == "local"));
+                if let Some(load) = local.and_then(|h| h["load_x100"].as_u64()) {
+                    return Ok(
+                        format!("{:.2} 0.00 0.00 1/100 1\n", load as f64 / 100.0).into_bytes()
+                    );
+                }
+                return Ok(b"not-a-load\n".to_vec());
+            }
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        if path == "/proc/stat" {
+            let cpus = self
+                .capacity
+                .as_ref()
+                .and_then(|v| v["hosts"].as_array())
+                .and_then(|hs| hs.iter().find(|h| h["host"] == "local"))
+                .and_then(|h| h["cpus"].as_u64())
+                .unwrap_or(2);
+            let mut s = String::from("cpu  0 0 0 0\n");
+            for i in 0..cpus {
+                s.push_str(&format!("cpu{i} 0 0 0 0\n"));
+            }
+            return Ok(s.into_bytes());
+        }
+        Host.read(path)
     }
 }
 /// The code of a refusal of `decide`: the store's first failed criterion, else the code itself.
@@ -1744,12 +1800,6 @@ fn r2_every_check_before_anything_is_made_or_applied() {
             json!({}),
             json!({"repositories": {}}),
             ("repository_not_mapped", "repository"),
-        ),
-        (
-            KEY,
-            json!({}),
-            json!({"reviews": {}}),
-            ("invalid_input", "task"),
         ),
         (
             KEY,
@@ -3263,7 +3313,7 @@ fn r19_a_report_without_the_form_abandons_the_review() {
             &json!("invented/widgets")
         )
     );
-    assert_eq!(p["task"]["native_key"], "invented-task");
+    assert!(p.get("task").is_none());
 }
 
 // spec: specs/ap/unit-run.md#R20
@@ -4173,8 +4223,7 @@ fn walk_with_the_real_engine() {
     f.cut(&f.home().join("1.implementer.md.run.json"));
     let hold = f.engine_apply(
         "set_hold",
-        json!({"task": oid("task", "ontology-operational-base"),
-        "effect": "no walk", "until": "the walk ends", "subject": oid("unit", KEY)}),
+        json!({"effect": "no walk", "until": "the walk ends", "subject": oid("unit", KEY)}),
     );
     let e = f.refusal();
     println!(
@@ -4239,7 +4288,7 @@ fn walk_the_merge_with_the_real_engine() {
             json!({"unit": oid("unit", KEY), "class": "contract", "page_digest": "e".repeat(64)}),
         );
         std::thread::sleep(Duration::from_millis(1100));
-        let p = json!({"task": oid("task", "ontology-operational-base"), "kind": "page", "head": "e".repeat(64),
+        let p = json!({"kind": "page", "head": "e".repeat(64),
             "model": "walk", "effort": "high", "prompt": f.p("PROMPT.md"), "prompt_sha256": "b".repeat(64),
             "unit": oid("unit", KEY)});
         let started = f.engine_apply("start_unit_review", p);
@@ -4332,8 +4381,7 @@ fn walk_the_merge_with_the_real_engine() {
     f.decide("approve", "lead-1", r).unwrap();
     f.engine_apply(
         "set_hold",
-        json!({"task": oid("task", "ontology-operational-base"),
-        "effect": "no merge", "until": "the walk ends", "subject": oid("unit", KEY)}),
+        json!({"effect": "no merge", "until": "the walk ends", "subject": oid("unit", KEY)}),
     );
     let a = run("hold-at-validate", &mut f);
     assert_eq!(a["refused"], "held");
@@ -6624,7 +6672,6 @@ fn r45_a_capacity_that_fails_or_is_not_an_object_gives_no_host_and_no_stop() {
         let (a, _) = f.ok();
         assert_eq!(a["state"], "merged", "{answer:?} {a}");
         assert!(look_records(&f)[0].get("host").is_none(), "{answer:?}");
-        assert_eq!(f.capacity_calls, 1);
         // No write of the store comes of it.
         assert!(f.bodies("capacity").is_empty());
     }

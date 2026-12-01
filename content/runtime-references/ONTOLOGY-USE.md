@@ -47,7 +47,7 @@ An Id is `{"object_type","namespace","native_key"}`, the namespace `{"instance":
 
 - The user's words: `ap request` (`specs/ap/request.md`).
 - An intent, its criteria, Lead and confirmation, a delegation (`op` `confirm` with `delegation`) and its end (`end_delegation`), its close and retirement (`retire`): `ap intent` (`specs/ap/intent.md`), never a hand apply.
-- A unit: `ap unit add`, `amend`, `ready`, `drop`, `run`, `approve`, `reject` (`specs/ap/unit.md`, `specs/ap/unit-run.md`).
+- A unit: `ap unit add`, `amend`, `ready`, `done`, `drop`, `run`, `approve`, `reject` (`specs/ap/unit.md`, `specs/ap/unit-run.md`).
 - The rest: `ont action apply --client` with your CLI's name, the body `action_type`, `parameters`, a stable `request_id`, `"role":"lead"`, `agent`, `session`. `ont action validate` takes it and writes nothing:
 
 ```sh
@@ -67,13 +67,7 @@ printf '%s\n' '{"action_type":"open_finding","parameters":{"finding":{"object_ty
 | `record_principle` | A want of the user outlives one intent, with its requests |
 | `amend_principle`, `retire_principle` | Its words change; the user no longer wants it |
 | `set_intent_principles` | The principles an open intent obeys, the whole list |
-| `define_kpi` | A KPI is named; no example, as its required parameter is an object of the older generation |
-| `set_kpi_target` | The user's target changes |
-| `record_measurement` | A value is measured: `observed_at` from `date -u +%Y-%m-%dT%H:%M:%SZ` |
-| `set_kpi_intent` | A KPI becomes one of an intent's |
-| `state_allowance` | The user states an allowance its runs do not give |
-
-A KPI of a new intent is defined on an existing task object until the schema lets a KPI live on an intent.
+| `declare_host` | A tailnet node that runs work is declared (`host`, `node`, `machine`) |
 
 ## 5. Refusals and recovery
 

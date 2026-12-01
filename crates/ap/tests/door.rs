@@ -1275,7 +1275,7 @@ fn r5_fn_asks_the_engine_as_the_stage_for_a_function_of_the_list() {
     );
 }
 
-// spec: specs/ap/clause.md#R10
+// spec: specs/ap/door.md#R5
 #[test]
 fn r10_clause_is_served_as_route_is_and_a_name_off_the_list_is_still_refused() {
     if on_pc() {

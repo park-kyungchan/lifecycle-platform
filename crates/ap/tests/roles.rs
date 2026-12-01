@@ -16,7 +16,7 @@ use std::{
 
 const SCHEMA: &str = include_str!("../../../ontology/work.schema.json");
 const STAGES: [&str; 5] = ["implementer", "fixer", "verifier", "reviewer", "writer"];
-const SERVICES: [&str; 5] = ["dispatch", "deliver", "watch", "measure", "api"];
+const SERVICES: [&str; 4] = ["dispatch", "deliver", "watch", "measure"];
 
 fn repo(path: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -41,24 +41,22 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
 #[test]
 fn grants_hold_the_roles_of_the_table() {
     let s = schema();
-    assert_eq!(s["version"], 28);
+    assert_eq!(s["version"], 29);
     let grants = s["grants"].as_array().unwrap();
-    assert_eq!(grants.len(), 13);
-    // The grant without a role: the reads and the derivations of the one grant of version 21, the function route.
+    assert_eq!(grants.len(), 11);
+    // The grant without a role: the reads and derivations of all kept OTs, no actions or functions.
     let base = &grants[0];
     assert!(base.get("role").is_none());
     assert_eq!(base["principal"], "agent");
     assert_eq!(base["scope"], json!({}));
     assert_eq!(base["actions"], json!([]));
-    assert_eq!(base["functions"], json!(["route"]));
+    assert_eq!(base["functions"], json!([]));
     let read = base["read"].clone();
     assert!(!strings(&read).is_empty() && !strings(&base["derive"]).is_empty());
-    let table: Vec<&str> = [
-        "lead", "dispatch", "deliver", "watch", "route", "measure", "api",
-    ]
-    .into_iter()
-    .chain(STAGES)
-    .collect();
+    let table: Vec<&str> = ["lead", "dispatch", "deliver", "watch", "measure"]
+        .into_iter()
+        .chain(STAGES)
+        .collect();
     let roles: Vec<&str> = grants[1..]
         .iter()
         .map(|g| g["role"].as_str().unwrap())
@@ -104,6 +102,7 @@ fn grants_hold_the_roles_of_the_table() {
     assert_eq!(strings(&held["lead"]["functions"]), functions);
     for gate in [
         "approve_unit",
+        "complete_unit",
         "record_principle",
         "name_design",
         "mark_plan_reviewed",
@@ -116,10 +115,10 @@ fn grants_hold_the_roles_of_the_table() {
             .collect();
         assert_eq!(owners, ["lead"], "{gate}");
     }
-    // A stage role applies nothing and calls `clause` (and `route` through the grant without a role).
+    // A stage role applies nothing and calls no schema function.
     for role in STAGES {
         assert_eq!(held[role]["actions"], json!([]), "{role}");
-        assert_eq!(held[role]["functions"], json!(["clause"]), "{role}");
+        assert_eq!(held[role]["functions"], json!([]), "{role}");
     }
     // The services hold what their programs apply and call.
     assert_eq!(
@@ -135,17 +134,12 @@ fn grants_hold_the_roles_of_the_table() {
             "see_finding_again"
         ])
     );
-    assert_eq!(held["route"]["actions"], json!([]));
-    assert!(held["route"].get("functions").is_none());
-    // `ap unit run` reads `capacity` as `dispatch` for the placement of a look (`unit-run.md` R45).
-    assert_eq!(held["dispatch"]["functions"], json!(["capacity"]));
-    for role in ["dispatch", "api"] {
-        let a = strings(&held[role]["actions"]);
-        assert!(
-            a.contains(&"start_run".into()) && a.contains(&"close_run".into()),
-            "{role}"
-        );
-    }
+    assert_eq!(held["dispatch"]["functions"], json!([]));
+    let dispatch_actions = strings(&held["dispatch"]["actions"]);
+    assert!(
+        dispatch_actions.contains(&"start_run".into())
+            && dispatch_actions.contains(&"close_run".into())
+    );
     for a in [
         "start_unit",
         "merge_unit",
@@ -153,15 +147,9 @@ fn grants_hold_the_roles_of_the_table() {
         "start_unit_review",
         "carry_review",
     ] {
-        assert!(
-            strings(&held["dispatch"]["actions"]).contains(&a.to_owned()),
-            "{a}"
-        );
+        assert!(dispatch_actions.contains(&a.to_owned()), "{a}");
     }
-    assert_eq!(
-        strings(&held["measure"]["functions"]),
-        ["api_spend", "capacity", "cost"]
-    );
+    assert_eq!(strings(&held["measure"]["functions"]), ["cost", "flow"]);
     // Every action of a service role is an action type of the schema.
     for role in SERVICES {
         for a in strings(&held[role]["actions"]) {
@@ -204,13 +192,6 @@ fn every_service_names_its_role() {
         ("ap-work", "dispatch"),
         ("ap-deliver", "deliver"),
         ("ap-watch", "watch"),
-        ("ap-route", "route"),
-        ("ap-clause", "route"),
-        ("ap-resource", "measure"),
-        ("ap-quota", "measure"),
-        ("ap-status-page", "measure"),
-        ("ap-measure", "measure"),
-        ("ap-measure-sessions", "measure"),
     ]);
     let mut seen = BTreeSet::new();
     for entry in fs::read_dir(repo("deploy")).unwrap() {
@@ -347,54 +328,18 @@ fn every_apply_of_ap_claims_its_role() {
         BTreeSet::from(["lead".to_owned()]),
         "{draft:?}"
     );
-    let dir = bed.dir.join("resource");
-    fs::create_dir_all(&dir).unwrap();
-    let store = bed.dir.join("store.sqlite");
-    let pass = bed.run(
-        &[
-            "resource",
-            "--directory",
-            dir.to_str().unwrap(),
-            "--store",
-            store.to_str().unwrap(),
-        ],
-        &Value::Null,
-    );
-    assert!(!pass.is_empty());
-    assert_eq!(
-        roles_of(&pass),
-        BTreeSet::from(["measure".to_owned()]),
-        "{pass:?}"
-    );
-    // `ap route` and `ap clause` apply no action: their only call of the engine is an index.
-    for verb in ["route", "clause"] {
-        let applied = bed.run(
-            &[
-                verb,
-                "index",
-                "--directory",
-                dir.to_str().unwrap(),
-                "--store",
-                store.to_str().unwrap(),
-            ],
-            &Value::Null,
-        );
-        assert!(applied.is_empty(), "{verb}: {applied:?}");
-    }
     // The bodies of the other verbs are asserted where their fakes record them: `ap watch` (`watch.rs`),
     // `ap review` (`review.rs`), `ap measure` (`measure.rs`), `ap work`
     // (`work.rs`), `ap unit` (`unit_object.rs`, `unit_review.rs`, `unit_run.rs`, `unit_write.rs`), `ap run` (`run.rs`),
-    // `ap api` (`api.rs`) and `ap deliver` (`deliver.rs`). Every other verb of the table, by the role its source names where it builds the request: the verbs of the Lead,
-    // of the drivers (`dispatch`), of delivery, the watch and the pass of the resources and measures.
-    let table: [(&str, &[&str]); 11] = [
+    // and `ap deliver` (`deliver.rs`). Every other verb of the table, by the role its source names where it builds the request: the verbs of the Lead,
+    // of the drivers (`dispatch`), of delivery, the watch and the pass of the measures.
+    let table: [(&str, &[&str]); 9] = [
         ("request.rs", &["lead", "lead"]),
         ("intent.rs", &["lead"]),
         ("review.rs", &["lead"]),
         ("watch.rs", &["watch"]),
         ("work.rs", &["dispatch", "dispatch"]),
         ("deliver.rs", &["deliver"]),
-        ("resource.rs", &["measure"]),
-        ("measure/kpis.rs", &["measure"]),
         ("measure/sessions.rs", &["measure"]),
         ("unit/object.rs", &["lead"]),
         (
@@ -409,29 +354,21 @@ fn every_apply_of_ap_claims_its_role() {
     // R50); their applies are asserted in `unit_object.rs`.
     let roles = fs::read_to_string(repo("specs/ap/roles.md")).unwrap();
     assert!(
-        roles.contains("`ap unit add|amend|ready|drop|defer|undefer|used|review|approve|reject`")
+        roles.contains(
+            "`ap unit add|amend|ready|drop|done|defer|undefer|used|review|approve|reject`"
+        )
     );
     // `ap unit write` amends and looks as `dispatch`; the stage's runs are claimed once, in the store module.
     assert!(claims("unit/page_write.rs").contains(&"dispatch".to_owned()));
     let write = fs::read_to_string(repo("crates/ap/src/unit/page_write.rs")).unwrap();
     assert!(write.contains("execute_as(s, work.store, &r, \"dispatch\")"));
     let store = fs::read_to_string(repo("crates/ap/src/store.rs")).unwrap();
-    for (action, claim) in [
-        ("start_run", "dispatch"),
-        ("close_run", "dispatch"),
-        ("start_run", "api"),
-        ("close_run", "api"),
-    ] {
+    for (action, claim) in [("start_run", "dispatch"), ("close_run", "dispatch")] {
         assert!(
             store.contains(&format!("(\"{action}\", \"{claim}\"")),
             "{action} {claim}"
         );
     }
-    // `ap api batch` claims `api` and keeps `batch` as the run's parameter; `ap work` names `dispatch` for its runs.
-    let api = fs::read_to_string(repo("crates/ap/src/api.rs")).unwrap();
-    assert!(api.contains("store::start_run_api(") && api.contains("store::close_run_api("));
-    assert!(!api.contains("store::start_run(") && !api.contains("store::close_run("));
-    assert!(api.contains("\"role\": \"batch\""));
     let work = fs::read_to_string(repo("crates/ap/src/work.rs")).unwrap();
     assert!(work.contains("\"ONT_ROLE=dispatch\""));
 }

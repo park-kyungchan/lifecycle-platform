@@ -436,13 +436,11 @@ impl F {
     }
     fn start_failed(&self, p: &Value) -> Vec<&'static str> {
         let mut failed = vec![];
-        if !self.exists(&p["task"]) {
-            failed.push("unknown_task");
-        }
         let duplicate = self.objects.iter().any(|((t, _), r)| {
             t == "review"
                 && r["status"] == "running"
-                && r["running_in"] == p["task"]
+                && r.get("unit") == p.get("unit")
+                && r.get("intent") == p.get("intent")
                 && r["head"] == p["head"]
                 && r["kind"] == p["kind"]
         });
@@ -594,7 +592,6 @@ impl F {
         }
         let failed = self.start_failed(&body["parameters"]);
         let criteria: Vec<Value> = [
-            "unknown_task",
             "duplicate_running_review",
             "subject_required",
             "unknown_unit",
@@ -1109,35 +1106,15 @@ fn r2_the_subject_and_every_key_are_checked_before_any_call() {
 // spec: specs/ap/unit-review.md#R3
 #[test]
 fn r3_the_task_is_the_request_s_or_the_policy_s() {
+    // In work@29 the legacy `task` object type is retired: `reviews.task` is optional and omitted
+    // from `start_unit_review`.
     let mut f = F::new();
     f.write_policy(json!({"task": null}));
-    assert_eq!(
-        code(&f.refusal(&f.req("unit", "u1"))),
-        ("invalid_input".into(), "task".into())
-    );
-    assert!(f.calls.is_empty() && !f.dir().exists());
-    let mut r = f.req("unit", "u1");
-    r["task"] = json!("missing-task");
-    let e = f.refusal(&r);
-    assert_eq!(
-        (code(&e), e.after),
-        (("unknown_task".into(), "start".into()), None)
-    );
-    assert!(f.actions().is_empty() && f.reviews_of("unit", "u1").is_empty());
-    let mut r = f.req("unit", "u1");
-    r["task"] = json!("invented-task");
-    let (v, _) = f.ok(&r);
-    assert_eq!(
-        f.get("review", v["review"].as_str().unwrap())["task"],
-        oid("task", "invented-task")
-    );
-    f.write_policy(json!({}));
-    f.put("task", "other-task", json!({}));
-    f.write_policy(json!({"task": "other-task"}));
     let (v, _) = f.ok(&f.req("unit", "u1"));
-    assert_eq!(
-        f.get("review", v["review"].as_str().unwrap())["task"],
-        oid("task", "other-task")
+    assert!(
+        f.get("review", v["review"].as_str().unwrap())
+            .get("task")
+            .is_none()
     );
 }
 
@@ -1225,10 +1202,6 @@ fn r4_the_reviewer_s_members_come_from_the_request_or_the_policy() {
     // Without a policy file the host has said nothing; refused before the default directory is made.
     f.policy = None;
     let e = f.refusal(&f.req("unit", "u1"));
-    assert_eq!(code(&e), ("invalid_input".into(), "task".into()));
-    let mut r = f.req("unit", "u1");
-    r["task"] = json!("invented-task");
-    let e = f.refusal(&r);
     assert_eq!(code(&e), ("invalid_input".into(), "reviewer".into()));
 }
 
@@ -1266,9 +1239,8 @@ fn r5_the_prompt_file_and_the_directories() {
     assert!(std::fs::symlink_metadata(&second).unwrap().is_file());
     assert_eq!(mode(&second), 0o600);
     // A call refused before its start removes the prompt it wrote.
-    let mut r = f.req("unit", "u1");
-    r["task"] = json!("missing-task");
-    f.refusal(&r);
+    f.amend_at_validate = Some("u1");
+    f.refusal(&f.req("unit", "u1"));
     assert!(
         !dir.join(format!("prompts/page-u1-{}-3.md", &digest[..16]))
             .exists()
@@ -1728,7 +1700,6 @@ fn r11_the_start_names_the_page_it_read_and_makes_no_pause() {
     assert_eq!(
         keys,
         BTreeSet::from([
-            "task",
             "kind",
             "head",
             "model",
@@ -2887,24 +2858,10 @@ fn r23_a_look_refuses_a_page_whose_citations_fail_on_the_base() {
         "u1",
         json!({"read_first": ["docs/notes.txt:1-3 what is read"]}),
     );
-    let c = "invented/widgets:specs/w.md#R1";
-    f.put(
-        "clause",
-        c,
-        json!({"repository": "invented/widgets", "path": "specs/w.md", "rule": "R1",
-            "tests": ["src/widgets.rs:4"]}),
-    );
-    let e = refused(&mut f, "u1", json!({"specs": ["specs/w.md#R2"]}));
-    assert_eq!(code(&e), ("clause_missing".into(), "specs.0".into()));
-    assert_eq!(failed(&e), "specs/w.md#R2");
-    let e = refused(&mut f, "u1", json!({"specs": []}));
-    assert_eq!(code(&e), ("clause_unnamed".into(), "specs".into()));
-    assert_eq!(e.detail["failed"][0]["test"], "src/widgets.rs:4");
-    assert_eq!(failed(&e), c);
     // R38 comes first when a page has both faults.
     let e = refused(&mut f, "u1", json!({"write_set": ["src/*.rs"]}));
     assert_eq!(code(&e).0, "write_set_form");
-    // A page whose citations hold is looked at, whether it names the clause or its file.
+    // A page whose read_first citations hold is looked at.
     for specs in [json!(["specs/w.md#R1"]), json!(["specs/w.md"])] {
         f.modify(
             "unit",

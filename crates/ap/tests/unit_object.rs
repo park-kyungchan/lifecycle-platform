@@ -52,7 +52,7 @@ fn refused(mut v: Value) -> Answer {
     v["status"] = json!("refused");
     reply(false, v)
 }
-const ACTIONS: [&str; 7] = [
+const ACTIONS: [&str; 8] = [
     "add_unit",
     "amend_unit",
     "ready_unit",
@@ -60,6 +60,7 @@ const ACTIONS: [&str; 7] = [
     "defer_unit",
     "undefer_unit",
     "record_use",
+    "complete_unit",
 ];
 /// The schema's value type `write_pattern`: `^[A-Za-z0-9._][A-Za-z0-9._/+@-]{0,296}(/\*\*)?$`.
 fn write_pattern(v: &Value) -> bool {
@@ -452,6 +453,19 @@ impl F {
                 );
                 need(p["reason"] != "", "reason_empty");
             }
+            "complete_unit" => {
+                let state = u("state");
+                need(
+                    ["ready", "running", "accepted", "stopped"]
+                        .iter()
+                        .any(|s| state == *s),
+                    "unit_not_completable_state",
+                );
+                let repo_absent = u("repository").is_null();
+                let effect_no_merge = u("class") == "effect" && u("merged_commit").is_null();
+                need(repo_absent || effect_no_merge, "not_completable");
+                need(p["evidence"] != "", "evidence_empty");
+            }
             other => panic!("action {other}"),
         }
         failed
@@ -531,6 +545,11 @@ impl F {
                 "unit",
                 &key,
                 json!({"state": "dropped", "drop_reason": p["reason"], "ended_at": now}),
+            ),
+            "complete_unit" => self.modify(
+                "unit",
+                &key,
+                json!({"state": "done", "use_evidence": p["evidence"], "ended_at": now}),
             ),
             other => panic!("action {other}"),
         }
@@ -840,6 +859,7 @@ fn r1_the_five_words_and_their_arguments() {
         vec!["defer"],
         vec!["undefer", "--store", "/s"],
         vec!["used"],
+        vec!["done"],
     ] {
         assert!(parse(&good).is_ok(), "{good:?}");
     }
@@ -894,7 +914,7 @@ fn r1_the_five_words_and_their_arguments() {
         "{help}"
     );
     assert!(
-        help.contains("ap unit add|amend|ready|drop [--store <path>] < request.json"),
+        help.contains("ap unit add|amend|ready|drop|done [--store <path>] < request.json"),
         "{help}"
     );
     assert!(help.contains("ap unit page <key> [--for implementer|verifier|reviewer] [--digest]"));
@@ -3775,133 +3795,6 @@ fn r42_add_and_amend_store_the_digest_of_the_page_they_leave() {
     assert!(f.unit("u-one").get("notes").is_none());
 }
 
-// spec: specs/ap/unit.md#R43
-#[test]
-fn r43_the_clauses_the_specs_name_in_the_unit_s_repository() {
-    let r = Repo::new(&[("AGENTS.md", "# Widgets\n")]);
-    let mut f = F::new();
-    f.policy = Some(r.policy.clone());
-    let specs = json!([
-        "specs/list.md#R2",
-        "docs/x.md#R1",
-        "specs/list.md",
-        "specs/a.md#R10",
-        "specs/list.md#R2"
-    ]);
-    let clause = |k: &str| oid("clause", &format!("invented/widgets:{k}"));
-    yes(
-        &mut f,
-        &["add"],
-        with(
-            added("u-one"),
-            json!({"repository": "invented/widgets", "specs": specs}),
-        ),
-    );
-    assert_eq!(
-        f.applies()[0]["parameters"]["clauses"],
-        json!([clause("specs/list.md#R2"), clause("specs/a.md#R10")])
-    );
-    // No repository, or no entry of the form: no clauses.
-    f.calls.clear();
-    yes(
-        &mut f,
-        &["add"],
-        with(added("u-bare"), json!({"specs": ["specs/list.md#R2"]})),
-    );
-    yes(
-        &mut f,
-        &["add"],
-        with(
-            added("u-none"),
-            json!({"repository": "invented/widgets", "specs": ["specs/list.md"]}),
-        ),
-    );
-    assert!(
-        f.applies()
-            .iter()
-            .all(|b| b["parameters"].get("clauses").is_none())
-    );
-    // An amendment with specs replaces them; with the repository alone they are derived from the stored specs;
-    // without either none are given; emptied when none is left.
-    f.calls.clear();
-    yes(
-        &mut f,
-        &["amend"],
-        with(
-            writer("m1"),
-            json!({"unit": "u-one", "specs": ["specs/b.md#R1"]}),
-        ),
-    );
-    yes(
-        &mut f,
-        &["amend"],
-        with(
-            writer("m2"),
-            json!({"unit": "u-bare", "repository": "invented/gadgets"}),
-        ),
-    );
-    yes(
-        &mut f,
-        &["amend"],
-        with(writer("m3"), json!({"unit": "u-one", "notes": "n"})),
-    );
-    yes(
-        &mut f,
-        &["amend"],
-        with(
-            writer("m4"),
-            json!({"unit": "u-one", "specs": ["specs/b.md"]}),
-        ),
-    );
-    let given: Vec<Value> = f
-        .applies()
-        .iter()
-        .map(|b| {
-            b["parameters"]
-                .get("clauses")
-                .cloned()
-                .unwrap_or(Value::Null)
-        })
-        .collect();
-    assert_eq!(
-        given,
-        [
-            json!([clause("specs/b.md#R1")]),
-            json!([oid("clause", "invented/gadgets:specs/list.md#R2")]),
-            Value::Null,
-            json!([])
-        ]
-    );
-    assert_eq!(f.unit("u-one")["clauses"], json!([]));
-    // R8's bound is judged once more after the read: a request within it whose clauses from the stored specs
-    // pass it is refused, nothing applied.
-    let long: Vec<String> = (0..20)
-        .map(|i| format!("specs/{}{i:02}.md#R1", "a".repeat(280)))
-        .collect();
-    yes(
-        &mut f,
-        &["add"],
-        with(added("u-big"), json!({"specs": long})),
-    );
-    let text = |n: usize| "t".repeat(n);
-    let req = json!({"unit": "u-big", "repository": "invented/widgets", "interface": text(20_000),
-        "verifier_questions": text(4000), "notes": text(3000), "invariants": text(3000), "objective": text(2000),
-        "not_built": text(1500), "report": text(1000),
-        "acceptance": (0..20).map(|_| json!({"check": text(600), "kind": "invariant"})).collect::<Vec<_>>(),
-        "read_first": (0..25).map(|i| format!("{}{i:02}", "r".repeat(298))).collect::<Vec<_>>()});
-    f.calls.clear();
-    let e = no(&mut f, &["amend"], with(writer("big"), req.clone()));
-    assert_eq!(
-        (e.code.as_str(), e.field.as_str(), &e.after),
-        ("page_too_large", "page", &None)
-    );
-    assert_eq!(f.names(), ["get unit"]);
-    // The same request without the repository is within the bound: the first judgement let it pass.
-    let mut small = req;
-    small.as_object_mut().unwrap().remove("repository");
-    yes(&mut f, &["amend"], with(writer("big2"), small));
-}
-
 // spec: specs/ap/unit.md#R44
 #[test]
 fn r44_a_stored_digest_that_is_not_the_page_s_refuses_ready_first() {
@@ -3941,63 +3834,6 @@ fn r44_a_stored_digest_that_is_not_the_page_s_refuses_ready_first() {
     );
 }
 
-// spec: specs/ap/unit.md#R45
-#[test]
-fn r45_the_clauses_after_the_section_for() {
-    let (mut f, _r) = fixture();
-    let plain = text(&mut f, &["page", "page-fixture"]);
-    let digest = page_digest("page-fixture", f.unit("page-fixture"));
-    assert!(!plain.contains("## Clauses"));
-    let keys = [
-        "invented/widgets:specs/list.md#R2",
-        "invented/widgets:specs/list.md#R1",
-    ];
-    f.modify(
-        "unit",
-        "page-fixture",
-        json!({"clauses": keys.iter().map(|k| oid("clause", k)).collect::<Vec<_>>(), "wave": 7}),
-    );
-    let line = "Sentences of the specifications this page names; one with its tests and the units that name it: `echo '{\"parameters\":{\"key\":\"<key>\"}}' | ap fn clause` (through the stage's door).";
-    let section = format!("\n## Clauses\n\n{line}\n\n- {}\n- {}\n", keys[0], keys[1]);
-    for role in [
-        None,
-        Some("implementer"),
-        Some("verifier"),
-        Some("reviewer"),
-    ] {
-        let mut words = vec!["page", "page-fixture"];
-        if let Some(r) = role {
-            words.extend(["--for", r]);
-        }
-        let with = text(&mut f, &words);
-        let at = with
-            .find("\n## Clauses\n")
-            .unwrap_or_else(|| panic!("{role:?}"));
-        // Directly after `## For`, then the repository part.
-        let before = &with[..at];
-        assert!(
-            before
-                .rfind("\n## ")
-                .is_some_and(|h| before[h..].starts_with("\n## For\n")),
-            "{role:?}"
-        );
-        assert!(
-            with[at..].starts_with(&format!("{section}\n## The repository at ")),
-            "{role:?}"
-        );
-        // Without the section, the text is the text without clauses.
-        if role.is_none() {
-            assert_eq!(with.replacen(&section, "", 1), plain);
-        }
-    }
-    // Neither the clauses nor the wave enter the digest.
-    assert_eq!(page_digest("page-fixture", f.unit("page-fixture")), digest);
-    assert_eq!(
-        text(&mut f, &["page", "page-fixture", "--digest"]),
-        format!("{digest}\n")
-    );
-}
-
 /// A repository whose base holds the files the citations of a page name: a three-line file, a file
 /// without a final line feed, an empty one, a link, a directory and a clause's test.
 fn cited_repo() -> Repo {
@@ -4013,16 +3849,6 @@ fn cited_repo() -> Repo {
     std::os::unix::fs::symlink("notes.txt", r.origin.join("docs/link.txt")).unwrap();
     r.commit(&[]);
     r
-}
-/// A clause of the store, as `ap clause index` leaves it: its tests are `path:line` citations.
-fn clause(f: &mut F, repository: &str, path: &str, rule: &str, tests: &[&str]) {
-    let key = format!("{repository}:{path}#{rule}");
-    f.put(
-        "clause",
-        &key,
-        json!({"repository": repository, "path": path, "rule": rule, "line": 1, "tests": tests,
-            "tests_total": tests.len(), "text": "A sentence."}),
-    );
 }
 /// A unit of `invented/widgets` with the write set `src/list/**`, the members of `extra` over it.
 fn cited(f: &mut F, r: &Repo, key: &str, extra: Value) {
@@ -4149,206 +3975,14 @@ fn r46_a_read_first_entry_names_a_path_of_the_base_and_its_range_lies_inside_the
 
 // spec: specs/ap/unit.md#R46
 #[test]
-fn r46_a_named_clause_is_a_clause_of_the_store_unless_its_file_is_written() {
-    let r = cited_repo();
-    let mut f = F::new();
-    clause(
-        &mut f,
-        "invented/widgets",
-        "specs/w.md",
-        "R1",
-        &["crates/w/tests/list.rs:1"],
-    );
-    // Another repository's clause with the same key parts is no clause of this unit's.
-    clause(&mut f, "invented/other", "specs/o.md", "R1", &[]);
-    cited(
-        &mut f,
-        &r,
-        "cl-present",
-        json!({"specs": ["specs/w.md#R1", "specs/w.md"]}),
-    );
-    ready(&mut f, "cl-present").unwrap();
-    cited(&mut f, &r, "cl-absent", json!({"specs": ["specs/w.md#R2"]}));
-    let e = ready(&mut f, "cl-absent").unwrap_err();
-    assert_eq!(
-        (e.code.as_str(), e.field.as_str()),
-        ("clause_missing", "specs.0")
-    );
-    assert_eq!(
-        e.detail,
-        json!({"failed": [{"code": "clause_missing", "field": "specs.0", "entry": "specs/w.md#R2"}],
-            "count": 1})
-    );
-    // A clause of another repository is no clause of this one.
-    cited(&mut f, &r, "cl-other", json!({"specs": ["specs/o.md#R1"]}));
-    assert_eq!(
-        ready(&mut f, "cl-other").unwrap_err().code,
-        "clause_missing"
-    );
-    // An entry that is a file alone, or of another form, is not judged.
-    cited(
-        &mut f,
-        &r,
-        "cl-form",
-        json!({"specs": ["specs/none.md", "docs/notes.txt#R9"]}),
-    );
-    ready(&mut f, "cl-form").unwrap();
-    // The spec file lies in the write set: the clause may be a new one.
-    for (key, set) in [
-        ("cl-written", json!(["src/list/**", "specs/w.md"])),
-        ("cl-dir", json!(["specs/**"])),
-    ] {
-        let page = json!({"specs": ["specs/w.md#R9"], "write_set": set, "class": "contract"});
-        cited(&mut f, &r, key, page);
-        accepted(&mut f, key);
-        ready(&mut f, key).unwrap();
-    }
-}
-
-// spec: specs/ap/unit.md#R46
-#[test]
-fn r46_a_clause_whose_test_is_written_and_whose_file_is_not_is_named() {
-    let r = cited_repo();
-    let mut f = F::new();
-    clause(
-        &mut f,
-        "invented/widgets",
-        "specs/w.md",
-        "R1",
-        &[
-            "crates/w/tests/list.rs:1",
-            "src/list/t.rs:7",
-            "src/list/u.rs:2",
-        ],
-    );
-    let key = "invented/widgets:specs/w.md#R1";
-    cited(&mut f, &r, "cn-none", json!({}));
-    let e = ready(&mut f, "cn-none").unwrap_err();
-    assert_eq!(
-        (e.code.as_str(), e.field.as_str()),
-        ("clause_unnamed", "specs")
-    );
-    assert_eq!(
-        e.detail,
-        json!({"failed": [{"code": "clause_unnamed", "field": "specs", "entry": key,
-            "test": "src/list/t.rs:7"}], "count": 1})
-    );
-    assert_eq!(e.after, None);
-    assert!(e.fields.is_none());
-    // Named by the clause, and by its file alone; the one named another rule does not name it.
-    for (i, named) in [json!(["specs/w.md#R1"]), json!(["specs/w.md"])]
-        .into_iter()
-        .enumerate()
-    {
-        let unit = format!("cn-named-{i}");
-        cited(&mut f, &r, &unit, json!({"specs": named}));
-        ready(&mut f, &unit).unwrap();
-    }
-    clause(
-        &mut f,
-        "invented/widgets",
-        "specs/w.md",
-        "R2",
-        &["src/list/t.rs:9"],
-    );
-    cited(
-        &mut f,
-        &r,
-        "cn-other-rule",
-        json!({"specs": ["specs/w.md#R1"]}),
-    );
-    let e = ready(&mut f, "cn-other-rule").unwrap_err();
-    assert_eq!(
-        e.detail["failed"][0]["entry"],
-        "invented/widgets:specs/w.md#R2"
-    );
-    // A file in the write set: its clauses are the page's own. A test outside it: nothing to name.
-    let page = json!({"write_set": ["src/list/**", "specs/w.md"], "class": "contract"});
-    cited(&mut f, &r, "cn-file-written", page);
-    accepted(&mut f, "cn-file-written");
-    ready(&mut f, "cn-file-written").unwrap();
-    let mut g = F::new();
-    clause(
-        &mut g,
-        "invented/widgets",
-        "specs/w.md",
-        "R1",
-        &["crates/w/tests/list.rs:1"],
-    );
-    cited(&mut g, &r, "cn-test-outside", json!({}));
-    ready(&mut g, "cn-test-outside").unwrap();
-}
-
-// spec: specs/ap/unit.md#R46
-#[test]
-fn r46_a_directory_that_holds_the_file_names_its_clauses() {
-    let r = cited_repo();
-    let mut f = F::new();
-    clause(
-        &mut f,
-        "invented/widgets",
-        "specs/ap/unit.md",
-        "R3",
-        &["src/list/t.rs:2"],
-    );
-    let key = "invented/widgets:specs/ap/unit.md#R3";
-    for (i, (entry, named)) in [
-        ("specs/ap", true),
-        ("specs/ap/", true),
-        ("specs", true),
-        ("specs/ap/unit.md", true),
-        ("specs/ap/unit.md#R3", true),
-        ("specs/a", false),
-        ("spec", false),
-        ("specs/ap/unit", false),
-        ("specs/ap/unit.md#R4", false),
-        ("docs", false),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let unit = format!("dir-{i}");
-        // Every entry but the one the clause is judged by is a file or a directory, never judged.
-        cited(&mut f, &r, &unit, json!({"specs": [entry]}));
-        match (ready(&mut f, &unit), named) {
-            (Ok(_), true) => {}
-            (Err(e), false) => {
-                let unnamed = e.detail["failed"].as_array().unwrap().iter();
-                assert!(
-                    unnamed.into_iter().any(|i| i["entry"] == key),
-                    "{entry}: {e:?}"
-                );
-            }
-            (got, _) => panic!("{entry}: {got:?}"),
-        }
-    }
-}
-
-// spec: specs/ap/unit.md#R46
-#[test]
 fn r46_one_refusal_lists_every_failure_in_order_with_its_count() {
     let r = cited_repo();
     let mut f = F::new();
-    clause(
-        &mut f,
-        "invented/widgets",
-        "specs/b.md",
-        "R2",
-        &["src/list/b.rs:2"],
-    );
-    clause(
-        &mut f,
-        "invented/widgets",
-        "specs/a.md",
-        "R3",
-        &["src/list/a.rs:1"],
-    );
     cited(
         &mut f,
         &r,
         "many",
-        json!({"read_first": ["docs/missing.txt", "AGENTS.md", "docs/notes.txt:1-9 why"],
-            "specs": ["specs/z.md#R7", "specs/x.md#R1"]}),
+        json!({"read_first": ["docs/missing.txt", "AGENTS.md", "docs/notes.txt:1-9 why"]}),
     );
     let e = ready(&mut f, "many").unwrap_err();
     assert_eq!(
@@ -4358,28 +3992,20 @@ fn r46_one_refusal_lists_every_failure_in_order_with_its_count() {
     let want = [
         ("read_first_missing", "read_first.0", "docs/missing.txt"),
         ("read_first_range", "read_first.2", "docs/notes.txt:1-9 why"),
-        ("clause_missing", "specs.0", "specs/z.md#R7"),
-        ("clause_missing", "specs.1", "specs/x.md#R1"),
-        ("clause_unnamed", "specs", "invented/widgets:specs/a.md#R3"),
-        ("clause_unnamed", "specs", "invented/widgets:specs/b.md#R2"),
     ];
     let want: Vec<(String, String, String)> = want
         .iter()
         .map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string()))
         .collect();
     assert_eq!(listed(&e), want);
-    assert_eq!(e.detail["count"], 6);
-    assert_eq!(e.detail["failed"][4]["test"], "src/list/a.rs:1");
-    assert_eq!(e.detail["failed"][5]["test"], "src/list/b.rs:2");
-    // At most fifty are listed, every one counted.
+    assert_eq!(e.detail["count"], 2);
+    // Every failure in read_first is counted and listed in order (up to the 40-entry limit).
     let rf: Vec<String> = (0..40).map(|i| format!("docs/none-{i}.txt")).collect();
-    let sp: Vec<String> = (0..20).map(|i| format!("specs/n.md#R{i}")).collect();
-    cited(&mut f, &r, "most", json!({"read_first": rf, "specs": sp}));
+    cited(&mut f, &r, "most", json!({"read_first": rf}));
     let e = ready(&mut f, "most").unwrap_err();
-    // The six of the page above are still failing: two unnamed clauses and no more.
-    assert_eq!(e.detail["count"], 62);
-    assert_eq!(listed(&e).len(), 50);
-    assert_eq!(listed(&e)[49].1, "specs.9");
+    assert_eq!(e.detail["count"], 40);
+    assert_eq!(listed(&e).len(), 40);
+    assert_eq!(listed(&e)[39].1, "read_first.39");
 }
 
 // spec: specs/ap/unit.md#R46
@@ -4407,33 +4033,69 @@ fn r46_a_refused_call_made_no_copy_ran_no_check_and_applied_nothing() {
         .collect();
     assert_eq!(git[0], "fetch", "{git:?}");
     assert!(f.applies().is_empty(), "nothing applied");
-    assert_eq!(f.names().iter().filter(|n| *n == "search").count(), 1);
     assert_eq!(f.unit("after-fetch")["state"], "draft");
     // Nothing is added to the clone, and no checkout is read: the objects only.
     assert_eq!(r.shown(), shown);
-    // A page whose citations hold is then made ready, with its one search.
+    // A page whose citations hold is then made ready.
     f.calls.clear();
     f.edit("unit", "after-fetch", json!({"read_first": ["AGENTS.md"]}));
     ready(&mut f, "after-fetch").unwrap();
-    assert_eq!(f.names().iter().filter(|n| *n == "search").count(), 1);
     assert_eq!(f.unit("after-fetch")["state"], "ready");
 }
 
-// spec: specs/ap/unit.md#R46
+// spec: specs/ap/unit.md#R50
 #[test]
-fn r46_a_search_that_is_not_qualified_is_refused_and_a_store_refusal_is_passed_on() {
-    let r = cited_repo();
+fn done_closes_non_repo_and_effect_units_and_python_kind_is_accepted() {
     let mut f = F::new();
-    cited(&mut f, &r, "unq", json!({}));
-    f.clauses_qualified = false;
-    f.calls.clear();
-    let e = ready(&mut f, "unq").unwrap_err();
-    assert_eq!(
-        (e.code.as_str(), e.field.as_str(), e.after.as_deref()),
-        ("store_answer_unqualified", "clause", None)
+    // Non-repository unit closed via JSON form `ap unit done`.
+    yes(
+        &mut f,
+        &["add"],
+        with(added("u-nonrepo"), json!({"kind": "python"})),
     );
-    assert_eq!(gone(&f), (false, false, false));
-    assert_eq!(f.unit("unq")["state"], "draft");
+    f.edit("unit", "u-nonrepo", json!({"state": "ready"}));
+    let ans = yes(
+        &mut f,
+        &["done"],
+        json!({
+            "request_id": "done-1",
+            "agent": "lead",
+            "session": "s-lead",
+            "unit": "u-nonrepo",
+            "evidence": "Verified manual step on host."
+        }),
+    );
+    assert_eq!(ans["state"], "done");
+    assert_eq!(f.unit("u-nonrepo")["state"], "done");
+    assert_eq!(
+        f.unit("u-nonrepo")["use_evidence"],
+        "Verified manual step on host."
+    );
+    // Repository-bearing `effect` unit without merged_commit closed via key-form `ap unit done <key> --evidence ...`.
+    yes(
+        &mut f,
+        &["add"],
+        with(
+            added("u-effect"),
+            json!({"repository": "invented/widgets", "class": "effect"}),
+        ),
+    );
+    f.edit("unit", "u-effect", json!({"state": "stopped"}));
+    let argv: Vec<OsString> = [
+        "done",
+        "u-effect",
+        "--evidence",
+        "Installed directly without PR.",
+        "--session",
+        "s-lead",
+    ]
+    .iter()
+    .map(OsString::from)
+    .collect();
+    let out = ap::unit::object::key_form(&mut f, &argv).unwrap();
+    let ans: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(ans["state"], "done");
+    assert_eq!(f.unit("u-effect")["state"], "done");
 }
 
 // spec: specs/ap/unit.md#R46

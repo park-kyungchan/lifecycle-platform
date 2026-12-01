@@ -107,8 +107,6 @@ printf '# walk\n\nOwner: walk\n' > "$W/work/walk/STATE.md"
 python3 -I - "$REPO/ontology/work.schema.json" "$O/ontology/work.schema.json" "$W/work" "$ONT_INSTALL_STATE_DIR/ont/roles.json" "$O/deploy/roles.json" <<'PY'
 import json, os, sys
 d = json.load(open(sys.argv[1]))
-d['sources']['task_states']['glob'] = sys.argv[3] + '/*/STATE.md'
-d['sources']['task_states']['exclude'] = []
 open(sys.argv[2], 'w').write(json.dumps(d, indent=1) + '\n')
 roles = json.dumps({'principals': {'uid:%d' % os.getuid(): sorted(g['role'] for g in d['grants'] if 'role' in g)}}) + '\n'
 os.makedirs(os.path.dirname(sys.argv[5]), exist_ok=True)
@@ -117,7 +115,7 @@ for path in sys.argv[4:]:
     os.chmod(path, 0o644)
 PY
 ont schema install "$O/ontology/work.schema.json" > /dev/null
-ont index --source task_states --source installed_binaries > /dev/null
+ont index --source installed_binaries > /dev/null
 # The origin's engine/: the walk's engine installer, with the real script's verbs. `install <T>` makes the engine
 # file answer the Git tree id of engine/ at T, keeping the file before; `rollback` puts that file back.
 mkdir -p "$O/engine/scripts"
@@ -191,10 +189,9 @@ def apply(action, rid, p):
     out = subprocess.run(['ont', 'action', 'apply', '--client', 'walk'], input=json.dumps(body), capture_output=True, text=True, check=True).stdout
     v = json.loads(out); assert v['result']['outcome'] == 'applied', v
     return v['result']['edits'][0]['id']
-task = dict(object_type='task', namespace=dict(instance='vps://palantirkc', account='root'), native_key='walk')
-review = apply('start_review', 'rv-' + head, dict(task=task, kind='packet', repository=repository, head=head, model='walk', effort='walk', prompt=w + '/reports/prompt.md', prompt_sha256='b' * 64))
+review = apply('start_unit_review', 'rv-' + head, dict(kind='packet', repository=repository, head=head, model='walk', effort='walk', prompt=w + '/reports/prompt.md', prompt_sha256='b' * 64))
 report = w + '/reports/' + head + '.md'
-apply('close_review', 'rv-' + head + '-close', dict(review=review, verdict='accept', report=report, report_sha256=hashlib.sha256(open(report, 'rb').read()).hexdigest()))
+apply('close_unit_review', 'rv-' + head + '-close', dict(review=review, verdict='accept', report=report, report_sha256=hashlib.sha256(open(report, 'rb').read()).hexdigest()))
 PY
 }
 

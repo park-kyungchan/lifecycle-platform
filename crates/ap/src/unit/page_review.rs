@@ -569,8 +569,7 @@ fn look_at(
     reviews: &Map<String, Value>,
     trace: &mut Trace,
 ) -> Result<(Value, u8), Failure> {
-    let task = new.task.or(reviews.get("task").and_then(Value::as_str));
-    let task = task.ok_or_else(|| bad("task"))?;
+    let _ = new.task;
     let read = match look.page {
         true => store::head_of::<objects::Unit>(s, look.store, look.key),
         false => store::head_of::<objects::Intent>(s, look.store, look.key),
@@ -725,7 +724,7 @@ fn look_at(
     // The design record the intent names, read once before the text is built (R26).
     let design = match text_of(&subject, "design").filter(|_| !look.page) {
         Some(path) => {
-            let record = object::design_record(&path);
+            let record = object::design_record_in(s, &path);
             let record = record.map_err(|why| fail("design_unreadable", "intent", json!(why)))?;
             Some((path, record))
         }
@@ -825,8 +824,6 @@ fn look_at(
             round,
             <actions::StartUnitReview as work::Action>::NAME,
         )?),
-        runs: None,
-        task: Id::new(task),
         unit: look.page.then(|| Id::new(look.key)),
     };
     let rid = format!("{}-start", look.rid);

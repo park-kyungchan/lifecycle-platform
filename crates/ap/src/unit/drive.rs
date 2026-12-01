@@ -784,7 +784,6 @@ struct Run {
     home: PathBuf,
     wt: String,
     reviews: PathBuf,
-    task: String,
     implementer: Value,
     verifier: Value,
     timeouts: Map<String, Value>,
@@ -1051,7 +1050,6 @@ pub(crate) struct Checked {
     branch: String,
     clone: String,
     reviews: Map<String, Value>,
-    task: String,
     directory: String,
     timeouts: Map<String, Value>,
     implementer: Value,
@@ -1079,10 +1077,6 @@ pub(crate) fn checked(s: &mut impl System, key: &str, u: &Value) -> Result<Check
     // `clone_of` read the file as one JSON object.
     let policy = policy_of(s);
     let reviews = page_review::policy(s)?;
-    let task = reviews.get("task").and_then(Value::as_str);
-    let task = task
-        .ok_or_else(|| error("invalid_input", "task"))?
-        .to_owned();
     let (directory, timeouts) = units(&policy)?;
     let github = github(&policy)?;
     let approval = approval(&policy)?;
@@ -1095,7 +1089,6 @@ pub(crate) fn checked(s: &mut impl System, key: &str, u: &Value) -> Result<Check
         branch,
         clone,
         reviews,
-        task,
         directory,
         timeouts,
         implementer,
@@ -1133,7 +1126,6 @@ fn prepare(s: &mut impl System, store: Option<&str>, key: &str) -> Result<(Run, 
         wt: home.join("wt").to_string_lossy().into_owned(),
         home,
         reviews: PathBuf::from(dir.unwrap_or(REVIEWS)),
-        task: c.task,
         implementer: c.implementer,
         verifier: c.verifier,
         timeouts: c.timeouts,
@@ -2497,40 +2489,58 @@ impl Run {
         Ok(review)
     }
     /// Whether the look of a fresh session asks for the PC (`specs/ap/unit-run.md` R45): the policy
-    /// has `hosts.pc.stages`, the look is a Claude one, the files it reads are each a regular file of at most 1 MiB, and
-    /// `capacity` (read through `store::function`, as the role `dispatch` that `ap work` sets) names the machine of the host `pc` free while the
-    /// host `local` carries a one-minute load of at least its CPUs. A read that fails, answers no
-    /// object or lacks a member gives no `host`: no stop, wait or write of the store comes of it.
+    /// has `hosts.pc.stages`, the look is a Claude one, the files it reads are each a regular file of at most 1 MiB,
+    /// and local load is at or above local CPUs while the PC answers free.
     fn pc_free(&self, s: &mut impl System, req: &Value, files: &[String]) -> bool {
-        let stages = crate::work::policy(s)
+        let Some(pc) = crate::work::policy(s)
             .ok()
             .flatten()
             .and_then(|v| crate::check::hosts(&v).ok().flatten())
-            .and_then(|pc| pc.stages);
+        else {
+            return false;
+        };
         let small =
             |p: &String| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() <= 1 << 20);
         let claude = req["runtime"].is_null() || req["runtime"] == "claude";
-        if stages.is_none() || !claude || !files.iter().all(small) {
+        if pc.stages.is_none() || !claude || !files.iter().all(small) {
             return false;
         }
-        let Ok(a) = store::function(s, self.store(), "capacity", &json!({})) else {
+        let Ok(loadavg) = s.read("/proc/loadavg") else {
             return false;
         };
-        let row = |name: &str| {
-            a["hosts"]
-                .as_array()?
-                .iter()
-                .find(|h| h["host"] == name)
-                .cloned()
-        };
-        let free = (|| {
-            let machine = row("pc")?["machine"].as_str()?.to_owned();
-            let named = a["can_start"].as_array()?.iter().any(|m| *m == machine);
-            let local = row("local")?;
-            let (load, cpus) = (local["load_x100"].as_u64()?, local["cpus"].as_u64()?);
-            Some(named && load >= cpus.checked_mul(100)?)
-        })();
-        free == Some(true)
+        let load1: f64 = String::from_utf8_lossy(&loadavg)
+            .split_whitespace()
+            .next()
+            .and_then(|w| w.parse().ok())
+            .unwrap_or(0.0);
+        let cpus = s
+            .read("/proc/stat")
+            .ok()
+            .map(|b| {
+                String::from_utf8_lossy(&b)
+                    .lines()
+                    .filter(|l| {
+                        l.strip_prefix("cpu")
+                            .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        if cpus == 0 || load1 < cpus as f64 {
+            return false;
+        }
+        let probe = s.call(
+            "tailscale",
+            &args(&["ssh", &pc.ssh, "--", "awk '{print $1}' /proc/loadavg"]),
+            &Value::Null,
+            5_000,
+        );
+        probe.ok().filter(|r| r.success).is_some_and(|r| {
+            String::from_utf8_lossy(&r.stdout)
+                .trim()
+                .parse::<f64>()
+                .is_ok_and(|l| l <= pc.busy_load)
+        })
     }
     /// A verifier round on `head`: its verdict and its review (R19, R20).
     fn verify(
@@ -2580,8 +2590,6 @@ impl Run {
             pull_request: Some(store::integer(number, name)?),
             repository: Some(self.repo.clone()),
             round: Some(store::integer(v.rounds() + 1, name)?),
-            runs: None,
-            task: Id::new(&self.task),
             unit: Some(Id::new(&self.key)),
         };
         let rid = self.rid();

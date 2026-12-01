@@ -139,7 +139,7 @@ fn r12_the_host_shape_passes_every_reader_after_one_read() {
     assert_eq!(
         answer,
         json!({"status": "ok", "path": PATH, "sha256": digest,
-            "readers": ["models", "quota", "units", "reviews", "repositories", "work", "check", "writer", "api", "client", "routing"]})
+            "readers": ["models", "quota", "units", "reviews", "repositories", "work", "check", "writer", "client", "routing"]})
     );
     assert_eq!(fake.reads.get(), 1);
     assert!(fake.calls.is_empty());
@@ -269,18 +269,6 @@ fn r14_one_planted_fault_per_reader_is_refused_by_that_reader() {
         )
     );
     assert_eq!(
-        refused(
-            "api",
-            json!({"key_file": "/etc/agent-platform/credentials/anthropic-api-key",
-                "stops_usd": {"standard": 160, "soak": 185}, "day_cap_usd": 40,
-                "jobs": {"drift": {"cap_usd": 60, "models": ["gpt-6.1-sol"], "max_tokens": 8000, "max_requests": 100}}})
-        ),
-        policy_invalid(
-            "api",
-            "api.jobs.drift.models is not 1 to 8 distinct Claude API model identifiers with an input and an output price"
-        )
-    );
-    assert_eq!(
         refused("store_url", json!("http://127.0.0.1:7432")),
         policy_invalid("client", "store_url is not http://<tailnet-ip>:<port>")
     );
@@ -339,12 +327,12 @@ fn r19_store_url_is_validated_by_client_after_api() {
             "{bad}: {detail}"
         );
     }
-    // `client` runs after `api`: a fault in both `api` and `store_url` is refused by `api`.
+    // `client` runs after `writer`: a fault in both `writer` and `store_url` is refused by `writer`.
     let mut p = host();
-    p["api"] = json!("bad");
+    p["writer"] = json!("bad");
     p["store_url"] = json!("http://127.0.0.1:7432");
     let Refusal { reader, .. } = check(&Fake::json(&p), None).unwrap_err();
-    assert_eq!(reader, Some("api"));
+    assert_eq!(reader, Some("writer"));
 }
 
 // spec: specs/ap/policy.md#R17
@@ -442,20 +430,6 @@ fn api_key_accounts_of_each_form() {
 }
 
 // spec: specs/ap/policy.md#R12
-// spec: specs/ap/policy.md#R13
-#[test]
-fn r12_the_reader_api_runs_after_writer() {
-    // A member api of a wrong form beside a fault of `writer`: the reader `writer` comes first.
-    let mut p = host();
-    p["api"] = json!("on");
-    let Refusal { reader, failure } = check(&Fake::json(&p), None).unwrap_err();
-    assert_eq!(reader, Some("api"));
-    assert_eq!(failure.detail, json!("api is not an object"));
-    p["writer"] = json!("opus");
-    let Refusal { reader, .. } = check(&Fake::json(&p), None).unwrap_err();
-    assert_eq!(reader, Some("writer"));
-}
-
 // spec: specs/ap/policy.md#R12
 // spec: specs/ap/policy.md#R13
 #[test]
@@ -835,6 +809,7 @@ fn routing_member_is_validated_by_the_reader_routing_after_client() {
         "removal",
         "script",
         "typescript",
+        "python",
         "config",
         "import",
     ] {

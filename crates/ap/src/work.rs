@@ -3,14 +3,13 @@
 //! each unit that may start as `ap unit run <key>` in a transient unit of its own; a `ready` unit that
 //! does not start gets what it waits on as its `waits_on`. When the policy has a writer, the pass also
 //! starts the writer of each draft unit of a horizon that has no page (R23 to R25).
-use crate::host::{Failure, Host, LIMIT, System, error, fail, id, new_session_id};
-use crate::quota;
+use crate::host::{Failure, Host, LIMIT, System, args, error, fail, id, new_session_id, require};
 use crate::run::KEEP;
 use crate::status;
 use crate::store::{self, Actor};
 use crate::unit::drive::{self, key_form};
 use crate::unit::{object, page_write, render, routing};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeSet,
     ffi::OsString,
@@ -88,7 +87,7 @@ pub(crate) fn work(policy: &Value) -> Result<Option<Work>, Failure> {
         "is not 1 to 16 characters of a-z0-9- that begin with a letter and do not end with -";
     let slice = text(
         "slice",
-        quota::slice_ok,
+        slice_ok,
         "agents.slice",
         "is not a slice name of a-z0-9 and .slice",
     )?;
@@ -196,6 +195,185 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
     ExitCode::from(if written.is_ok() { status } else { 4 })
 }
 
+const LOAD_GAP: Duration = Duration::from_secs(10);
+
+/// Inline host CPU load configuration (`quota` member of policy.json) checked by `ap work`.
+pub(crate) struct QuotaConfig {
+    pub(crate) slice: String,
+    pub(crate) busy_limit: i64,
+    pub(crate) floor: i64,
+}
+
+/// What one reading of a slice and the host says, per cent.
+pub struct Load {
+    pub cpus: i64,
+    pub busy: i64,
+    pub slice_use: i64,
+    pub outside: i64,
+}
+
+pub(crate) fn slice_ok(name: &str) -> bool {
+    name.strip_suffix(".slice").is_some_and(|n| {
+        (1..=32).contains(&n.len())
+            && n.bytes()
+                .all(|c| c.is_ascii_digit() || c.is_ascii_lowercase())
+    })
+}
+
+fn quota_number(
+    o: &Map<String, Value>,
+    key: &str,
+    default: i64,
+    range: (i64, i64),
+) -> Result<i64, Failure> {
+    let bad = || {
+        invalid(
+            &format!("quota.{key}"),
+            &format!("is not an integer from {} to {}", range.0, range.1),
+        )
+    };
+    o.get(key).map_or(Ok(default), |v| {
+        v.as_i64()
+            .filter(|n| (range.0..=range.1).contains(n))
+            .ok_or_else(bad)
+    })
+}
+
+/// The policy's `quota` member for host-load guarding in `ap work`: None without a file or member.
+pub(crate) fn quota_config(s: &impl System) -> Result<Option<QuotaConfig>, Failure> {
+    let Some(file) = s.policy_file() else {
+        return Ok(None);
+    };
+    let path = file
+        .to_str()
+        .ok_or_else(|| invalid("file", "path is not valid UTF-8"))?;
+    let bytes = match s.read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(invalid("file", "is unreadable")),
+    };
+    let value: Value =
+        serde_json::from_slice(&bytes).map_err(|_| invalid("file", "is not JSON"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| invalid("file", "is not one JSON object"))?;
+    let Some(q) = object.get("quota") else {
+        return Ok(None);
+    };
+    let q = q
+        .as_object()
+        .ok_or_else(|| invalid("quota", "is not an object"))?;
+    if let Some(key) = q
+        .keys()
+        .find(|k| !["slice", "busy_limit", "margin", "ceiling", "floor"].contains(&k.as_str()))
+    {
+        return Err(invalid(
+            "quota",
+            &format!("holds the member {key}, which is not read"),
+        ));
+    }
+    let slice = q
+        .get("slice")
+        .and_then(Value::as_str)
+        .filter(|n| slice_ok(n))
+        .ok_or_else(|| invalid("quota.slice", "is not a slice name of a-z0-9 and .slice"))?;
+    let ceiling = quota_number(q, "ceiling", 170, (10, 6_400))?;
+    let _ = quota_number(q, "margin", 5, (0, 50))?;
+    Ok(Some(QuotaConfig {
+        slice: slice.to_owned(),
+        busy_limit: quota_number(q, "busy_limit", 85, (10, 100))?,
+        floor: quota_number(q, "floor", 60.min(ceiling), (10, ceiling))?,
+    }))
+}
+
+fn reading(field: &str) -> Failure {
+    error("reading_failed", field)
+}
+
+fn ratio(part: u64, whole: u64, scale: u64) -> i64 {
+    (part as f64 * scale as f64 / whole as f64).round() as i64
+}
+
+fn sample_load(s: &mut impl System, slice: &str) -> Result<(u64, u64, i64, Option<u64>), Failure> {
+    let stat = s.read("/proc/stat").map_err(|_| reading("proc_stat"))?;
+    let stat = String::from_utf8(stat).map_err(|_| reading("proc_stat"))?;
+    let line = stat
+        .lines()
+        .find(|l| l.starts_with("cpu "))
+        .ok_or_else(|| reading("proc_stat"))?;
+    let numbers: Option<Vec<u64>> = line
+        .split_whitespace()
+        .skip(1)
+        .take(8)
+        .map(|n| n.parse().ok())
+        .collect();
+    let numbers = numbers
+        .filter(|n| n.len() == 8)
+        .ok_or_else(|| reading("proc_stat"))?;
+    let cpus = stat
+        .lines()
+        .filter(|l| {
+            l.strip_prefix("cpu")
+                .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))
+        })
+        .count();
+    require!(cpus > 0 => "reading_failed", "proc_stat");
+    let reply = s.call(
+        "systemctl",
+        &args(&["show", "-p", "ControlGroup", "--value", slice]),
+        &Value::Null,
+        10_000,
+    );
+    let reply = reply
+        .ok()
+        .filter(|r| r.success)
+        .ok_or_else(|| reading("control_group"))?;
+    let usage = if reply.stdout == format!("/{slice}\n").as_bytes() {
+        match s.read(&format!("/sys/fs/cgroup/{slice}/cpu.stat")) {
+            Ok(file) => {
+                let file = String::from_utf8_lossy(&file);
+                let count = file
+                    .lines()
+                    .find_map(|l| l.strip_prefix("usage_usec "))
+                    .and_then(|n| n.trim().parse().ok());
+                Some(count.ok_or_else(|| reading("cpu_stat"))?)
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(_) => return Err(reading("cpu_stat")),
+        }
+    } else {
+        None
+    };
+    Ok((numbers[3], numbers.iter().sum(), cpus as i64, usage))
+}
+
+/// Two readings of host and slice CPU load, ten seconds apart.
+pub fn quota_load(s: &mut impl System, slice: &str) -> Result<Load, Failure> {
+    require!(slice_ok(slice) => "reading_failed", "slice");
+    let first = sample_load(s, slice)?;
+    let began = s.now();
+    s.pause(LOAD_GAP);
+    let second = sample_load(s, slice)?;
+    let micros = s.now().duration_since(began).as_micros() as u64;
+    let total = second
+        .1
+        .checked_sub(first.1)
+        .filter(|t| *t > 0)
+        .ok_or_else(|| reading("proc_stat"))?;
+    let idle = second.0.saturating_sub(first.0).min(total);
+    let (cpus, busy) = (second.2, ratio(total - idle, total, 100));
+    let slice_use = match (first.3, second.3) {
+        (Some(a), Some(b)) if b >= a && micros > 0 => ratio(b - a, micros, 100),
+        _ => 0,
+    };
+    Ok(Load {
+        cpus,
+        busy,
+        slice_use,
+        outside: (busy * cpus - slice_use).max(0),
+    })
+}
+
 /// With `--store` the policy names the scratch units directory, slice and prefix, and with a writer
 /// the prefix of the writers' units and the pages directory (R3).
 pub(crate) fn scratch(policy: &Value, store: Option<&str>) -> Result<(), Failure> {
@@ -231,7 +409,7 @@ pub fn execute(s: &mut impl System, store: Option<&str>) -> Result<Value, Box<Re
     // A routing map of a wrong form refuses the pass before the lock (R27).
     let routing = routing::routing(&policy).map_err(before)?;
     let (directory, _) = drive::units(&policy).map_err(before)?;
-    let cpu = quota::config(s).map_err(before)?;
+    let cpu = quota_config(s).map_err(before)?;
     if !s.units() {
         return Ok(json!({"skipped": "no service manager"}));
     }
@@ -432,7 +610,7 @@ struct Pass {
     store: Option<String>,
     root: PathBuf,
     work: Work,
-    cpu: Option<quota::Config>,
+    cpu: Option<QuotaConfig>,
     session: String,
     prefix: String,
     count: u32,
@@ -796,7 +974,7 @@ impl Pass {
         };
         let (limit, floor, slice) = (c.busy_limit, c.floor, c.slice.clone());
         if self.load.is_none() {
-            let l = quota::load(s, &slice)?;
+            let l = quota_load(s, &slice)?;
             self.load = Some((l.busy, l.cpus, l.outside));
         }
         let (busy, cpus, outside) = self.load.unwrap_or_default();

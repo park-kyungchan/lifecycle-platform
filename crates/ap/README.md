@@ -6,17 +6,18 @@ The contract of each kept verb is its specification under `specs/ap/`; its secti
 | --- | --- | --- |
 | `version` | `ap version`, `ap --version`; `ap --help`, `ap <verb> --help` | `specs/ap/verbs.md` |
 | `run` | `ap run < request.json` | `specs/ap/run.md`, `specs/ap/run-limits.md`, `specs/ap/run-object.md`, `specs/ap/policy.md` |
-| `unit` | `ap unit add`, `amend`, `ready`, `drop`, `page`, `review`, `run`, `approve`, `reject` | `specs/ap/unit.md`, `specs/ap/unit-review.md`, `specs/ap/unit-run.md` |
+| `unit` | `ap unit add`, `amend`, `ready`, `drop`, `done`, `defer`, `undefer`, `used`, `page`, `review`, `write`, `run`, `approve`, `reject` | `specs/ap/unit.md`, `specs/ap/unit-review.md`, `specs/ap/unit-run.md` |
 | `deliver` | `ap deliver [check] < request.json` | `specs/ap/deliver.md` |
 | `request` | `ap request [--store <path>] [--text] < request.json` | `specs/ap/request.md` |
 | `intent` | `ap intent [--store <path>] [--text] < request.json` | `specs/ap/intent.md` |
 | `status` | `ap status [<key> [--requests] \| --term <word>]`, `--brief [<intent>] [--directory <path>]`, `--wait`, `--indicators` | `specs/ap/status.md` |
-| `quota` | `ap quota` | `specs/ap/quota.md` |
 | `work` | `ap work [--store <path>]` | `specs/ap/work.md` |
 | `policy` | `ap policy check [<file>]` | `specs/ap/policy.md` R12 to R16 |
 | `watch` | `ap watch [--record-login --totp-file <path> [--replace]]` | `specs/ap/watch.md` |
 | `check` | `ap check <dir> [--timeout <seconds>] [-- <command> [<arg>...]]` | `specs/ap/check.md` |
-| `route` | `ap route index [--directory <dir>] [--store <path>] [--prune] [--repository <owner/name>]... [--instructions <dir>]`; `ap` with no argument as the function `route` | `specs/ap/route.md` |
+| `measure` | `ap measure sessions [--since <YYYY-MM-DD>]` | `specs/ap/measure.md` |
+| `routing` | `ap routing [--store <path>] [--text]` | `specs/ap/routing.md` |
+| `door` | `ap door <socket>` | `specs/ap/door.md` |
 | `gate` | `ap gate < request.json` | section "The gate" |
 | `review` | `ap review <start\|close\|revoke> < request.json` | section "One review" |
 | `unit` (a request on standard input) | `ap unit < request.json` | sections "One unit", "One case" |

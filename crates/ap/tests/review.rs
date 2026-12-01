@@ -133,14 +133,14 @@ fn status(state: &str, description: &str) -> Step {
     s
 }
 fn start_request() -> Value {
-    json!({"task_dir":TASK,"kind":"packet","head":HEAD,"base":BASE,"repository":"owner/repo","pull_request":12,"runs":[id("worker_run")],"model":"model","effort":"high","prompt":PROMPT})
+    json!({"task_dir":TASK,"kind":"packet","head":HEAD,"base":BASE,"repository":"owner/repo","pull_request":12,"model":"model","effort":"high","prompt":PROMPT})
 }
 fn apply(action: &str, request: String, parameters: Value) -> Step {
     step(
         "ont",
         "action apply --client lead",
         json!({"action_type":action,"request_id":request,"role":"lead","parameters":parameters}),
-        json!({"status":"ok","result":{"outcome":"applied","edits":if action == "start_review" {
+        json!({"status":"ok","result":{"outcome":"applied","edits":if action == "start_unit_review" {
             json!([{"change":"initial","id":id("review")}])
         } else {
             json!([{"change":"update","id":id("review"),"revision":"close-action#0"},{"change":"update","id":id("review"),"revision":"close-action#1"}])
@@ -150,19 +150,16 @@ fn apply(action: &str, request: String, parameters: Value) -> Step {
 fn start_apply() -> Step {
     let prompt_hash = hash(b"Review this head\n");
     apply(
-        "start_review",
+        "start_unit_review",
         format!(
             "rv-start-{}",
             &hash(format!("example\npacket\n{HEAD}\n{prompt_hash}").as_bytes())[..40]
         ),
-        json!({"task":id("task"),"kind":"packet","head":HEAD,"base":BASE,"repository":"owner/repo","pull_request":12,"runs":[id("worker_run")],"model":"model","effort":"high","prompt":PROMPT,"prompt_sha256":prompt_hash}),
+        json!({"kind":"packet","head":HEAD,"base":BASE,"repository":"owner/repo","pull_request":12,"model":"model","effort":"high","prompt":PROMPT,"prompt_sha256":prompt_hash}),
     )
 }
 fn review() -> Value {
-    json!({"task":id("task"),"status":"closed","verdict":"accept","kind":"packet","repository":"owner/repo","pull_request":12,"head":HEAD,"base":BASE,"report":REPORT,"report_sha256":hash(VERDICT),"runs":[id("worker_run")]})
-}
-fn run() -> Value {
-    json!({"task":id("task"),"write_set":["a/b.rs","docs/**"]})
+    json!({"status":"closed","verdict":"accept","kind":"packet","repository":"owner/repo","pull_request":12,"head":HEAD,"base":BASE,"report":REPORT,"report_sha256":hash(VERDICT)})
 }
 fn accept_request() -> Value {
     json!({"review":id("review"),"worktree":WT})
@@ -178,11 +175,7 @@ fn refusal(s: &mut Script, verb: &str, r: &Value, code: &str, field: &str) -> Va
 }
 #[test]
 fn start_exact_calls_and_store() {
-    let mut s = Script::new(vec![
-        pr(HEAD, "OPEN", "main"),
-        get("worker_run", run()),
-        start_apply(),
-    ]);
+    let mut s = Script::new(vec![pr(HEAD, "OPEN", "main"), start_apply()]);
     let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
     assert_eq!(
         (v, code),
@@ -201,7 +194,7 @@ fn close_exact_calls_and_store() {
     ] {
         let h = hash(bytes);
         let a = apply(
-            "close_review",
+            "close_unit_review",
             format!(
                 "rv-close-{}",
                 &hash(format!("review\n{h}").as_bytes())[..40]
@@ -228,7 +221,7 @@ fn close_exact_calls_and_store() {
 #[test]
 fn abandoned_exact_calls_and_store() {
     let a = apply(
-        "close_review",
+        "close_unit_review",
         format!("rv-close-{}", &hash(b"review\nabandoned")[..40]),
         json!({"review":id("review"),"verdict":"abandoned"}),
     );
@@ -292,35 +285,6 @@ fn start_head_differs() {
     }
 }
 #[test]
-fn run_unknown_or_other_task() {
-    let mut s = Script::new(vec![
-        pr(HEAD, "OPEN", "main"),
-        step(
-            "ont",
-            "get",
-            json!({"id":id("worker_run")}),
-            json!({"status":"ok","result":{"objects":[]}}),
-        ),
-    ]);
-    refusal(
-        &mut s,
-        "start",
-        &start_request(),
-        "review_run_unknown",
-        "runs",
-    );
-    let mut f = run();
-    f["task"]["native_key"] = json!("other");
-    let mut s = Script::new(vec![pr(HEAD, "OPEN", "main"), get("worker_run", f)]);
-    refusal(
-        &mut s,
-        "start",
-        &start_request(),
-        "review_run_of_other_task",
-        "runs",
-    );
-}
-#[test]
 fn invalid_input_before_calls() {
     let mut cases = vec![
         ("start", json!([]), "stdin"),
@@ -330,15 +294,6 @@ fn invalid_input_before_calls() {
         let mut r = start_request();
         r[key] = json!("relative");
         cases.push(("start", r, key));
-    }
-    for runs in [
-        json!([id("worker_run"), id("worker_run")]),
-        json!([id("task")]),
-        json!("bad"),
-    ] {
-        let mut r = start_request();
-        r["runs"] = runs;
-        cases.push(("start", r, "runs"));
     }
     let mut r = start_request();
     r.as_object_mut().unwrap().remove("repository");
@@ -430,7 +385,7 @@ fn store_refusal_preserves_codes() {
     let mut a = start_apply();
     a.bytes=serde_json::to_vec(&json!({"status":"refused","result":{"criteria":[{"passed":false,"code":"duplicate_running_review"}]}})).unwrap();
     a.success = false;
-    let mut s = Script::new(vec![pr(HEAD, "OPEN", "main"), get("worker_run", run()), a]);
+    let mut s = Script::new(vec![pr(HEAD, "OPEN", "main"), a]);
     let e = execute(&mut s, "start", &start_request()).unwrap_err();
     assert_eq!(
         (e.code, e.field.as_str(), e.detail),
@@ -453,11 +408,7 @@ fn store_refusal_preserves_codes() {
 fn optional_store_forwarded_everywhere() {
     let mut r = start_request();
     r["store"] = json!("/home/palantirkc/work/example/store.sqlite");
-    let mut steps = vec![
-        pr(HEAD, "OPEN", "main"),
-        get("worker_run", run()),
-        start_apply(),
-    ];
+    let mut steps = vec![pr(HEAD, "OPEN", "main"), start_apply()];
     for s in &mut steps {
         if s.program == "ont" {
             s.argv
@@ -487,7 +438,7 @@ fn malformed_current_review_refused() {
 fn unreadable_store_answer_stops() {
     let mut a = start_apply();
     a.bytes = b"not JSON".to_vec();
-    let mut s = Script::new(vec![pr(HEAD, "OPEN", "main"), get("worker_run", run()), a]);
+    let mut s = Script::new(vec![pr(HEAD, "OPEN", "main"), a]);
     let e = execute(&mut s, "start", &start_request()).unwrap_err();
     assert_eq!(
         (e.code, e.field.as_str()),
@@ -541,7 +492,6 @@ fn repeated_start_steps(status: &str) -> Vec<Step> {
     a.bytes = serde_json::to_vec(&response).unwrap();
     vec![
         pr(HEAD, "OPEN", "main"),
-        get("worker_run", run()),
         a,
         get("review", json!({"status":status})),
     ]
@@ -583,7 +533,7 @@ fn start_attempt_changes_request_id() {
         ));
         assert!(!ids.contains(&a.body["request_id"]));
         ids.push(a.body["request_id"].clone());
-        let mut s = Script::new(vec![pr(HEAD, "OPEN", "main"), get("worker_run", run()), a]);
+        let mut s = Script::new(vec![pr(HEAD, "OPEN", "main"), a]);
         assert_eq!(
             execute(&mut s, "start", &r).unwrap().0["outcome"],
             "applied"

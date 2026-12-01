@@ -1678,6 +1678,9 @@ impl<'a> Planner<'a> {
     ) -> Result<Value, Failure> {
         let (id, (cur, head, _, scope)) = self.modify_target(at, rule, t, target)?;
         let mut fields = cur;
+        if let Some(ty) = self.schema.object_types.get(&id.object_type) {
+            fields.retain(|k, _| ty.properties.contains_key(k));
+        }
         for (k, v) in set_map {
             fields.insert(k.clone(), Knowledge::Value(v.clone()));
         }
@@ -1698,6 +1701,9 @@ impl<'a> Planner<'a> {
         )?;
         let (cur, head, _, scope) = self.target_state(&id)?;
         let mut fields = cur;
+        if let Some(ty) = self.schema.object_types.get(&id.object_type) {
+            fields.retain(|k, _| ty.properties.contains_key(k));
+        }
         if clear {
             fields.insert(r.property.clone(), Knowledge::Missing);
         } else {

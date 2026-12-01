@@ -446,7 +446,7 @@ conn /run/dbus/system_bus_socket && bus=connected || bus=failed
 conn "$AP_DOOR" && door=connected || door=failed
 echo '{}' | ont describe > /dev/null 2>&1 && ont=0 || ont=nonzero
 ap unit run view-probe-unit < /dev/null > /dev/null 2>&1 && run=0 || run=nonzero
-ap check "$PWD" -- true > /dev/null 2> "$TMPDIR/check.err"; crc=$?
+HOST_CARGO_LOCK="$TMPDIR/view.lock" ap check "$PWD" -- true > /dev/null 2> "$TMPDIR/check.err"; crc=$?
 c=$(tr '\n' '|' < "$TMPDIR/check.err" | tr -d '"\\')
 said="seen:$seen; uid_map $uid; CapEff $eff; CapBnd $bnd; userns $ns; system_bus_socket $bus; ont describe $ont; ap unit run $run; door $door; check $crc $c"
 printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"%s","session_id":"%s","usage":{"input_tokens":1,"output_tokens":1},"permission_denials":[]}\n' "$said" "$sid"

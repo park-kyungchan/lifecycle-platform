@@ -61,6 +61,10 @@ const SUBSTANCE: [(&str, usize); 6] = [
     ("constraints", 800),
     ("directory", 300),
 ];
+/// Maximum clarification questions across rounds.
+const MAX_QUESTIONS: usize = 25;
+/// Valid SDD entry modes on an intent.
+const ENTRY_MODES: [&str; 2] = ["requirements_first", "design_first"];
 /// A string of at most `max` bytes (an empty one is the store's to refuse), or none when not required.
 fn text<'a>(
     v: Option<&'a Value>,
@@ -96,37 +100,105 @@ fn new_key(r: &Value) -> Result<&str, Failure> {
     };
     r["intent"].as_str().filter(ok).ok_or_else(|| bad("intent"))
 }
-/// At most five questions, each with a nonempty `question` and `default`; `answer` empty when absent.
-fn questions(q: &Value) -> Result<Value, Failure> {
+/// At most 25 questions across rounds, each with a nonempty `question` and `default`, optional
+/// `answer`, and optional `round` (integer >= 1) and `focus` (1..=120 bytes) stored in `clarify_rounds`.
+fn questions(q: &Value) -> Result<(Value, Option<Value>), Failure> {
     let list = q.as_array().ok_or_else(|| bad("questions"))?;
-    if list.len() > 5 {
+    if list.len() > MAX_QUESTIONS {
         return Err(fail("too_many_questions", "questions", json!(list.len())));
     }
-    let one = |(i, q): (usize, &Value)| {
+    let mut qs = Vec::with_capacity(list.len());
+    let mut meta: Vec<Value> = vec![];
+    for (i, q) in list.iter().enumerate() {
         let at = format!("questions.{i}.");
-        only(q, "question default answer", &at)?;
+        only(q, "question default answer round focus", &at)?;
         let filled = |k: &str| {
             q[k].as_str()
                 .filter(|t| !t.is_empty())
                 .ok_or_else(|| bad(&format!("{at}{k}")))
         };
         let answer = text(q.get("answer"), &format!("{at}answer"), usize::MAX, false)?;
-        Ok(
-            json!({"question": filled("question")?, "default": filled("default")?, "answer": answer.unwrap_or("")}),
-        )
-    };
-    list.iter()
-        .enumerate()
-        .map(one)
-        .collect::<Result<Vec<_>, Failure>>()
-        .map(Value::from)
+        let round = match q.get("round") {
+            None => None,
+            Some(v) => Some(
+                v.as_i64()
+                    .filter(|n| *n >= 1)
+                    .ok_or_else(|| bad(&format!("{at}round")))?,
+            ),
+        };
+        let focus = match q.get("focus") {
+            None => None,
+            Some(v) => Some(sized(v, &format!("{at}focus"), 120)?),
+        };
+        if round.is_some() || focus.is_some() {
+            meta.push(json!({
+                "index": (i + 1) as i64,
+                "round": round.unwrap_or(1),
+                "focus": focus.unwrap_or(""),
+            }));
+        }
+        qs.push(json!({
+            "question": filled("question")?,
+            "default": filled("default")?,
+            "answer": answer.unwrap_or("")
+        }));
+    }
+    let clarify_rounds = (!meta.is_empty()).then_some(Value::from(meta));
+    Ok((Value::from(qs), clarify_rounds))
 }
-/// The path of a design record (R25): absolute, 1 to 300 bytes, no component `..`. The file is not read.
+/// Whether `s` is a valid repo-relative design path `<owner>/<repo>:<path>` with optional `@<sha>`.
+fn repo_design_ok(path: &str) -> bool {
+    let Some((repo, rest)) = path.split_once(':') else {
+        return false;
+    };
+    let Some((owner, name)) = repo.split_once('/') else {
+        return false;
+    };
+    let part_ok = |s: &str| {
+        !s.is_empty()
+            && !s.contains('/')
+            && s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    if !part_ok(owner) || !part_ok(name) {
+        return false;
+    }
+    let rel = match rest.rsplit_once('@') {
+        Some((p, sha))
+            if (7..=40).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            p
+        }
+        Some(_) => return false,
+        None => rest,
+    };
+    !rel.is_empty()
+        && !rel.starts_with('/')
+        && !rel
+            .split('/')
+            .any(|c| c.is_empty() || c == "." || c == "..")
+}
+/// The path of a design record (R25): either an absolute host path (`/...`) or a repo-relative
+/// Git path `<owner>/<repo>:<path>[@<sha>]`, 1 to 300 bytes, no component `..`. The file is not read.
 fn design(r: &Value) -> Result<&str, Failure> {
-    let path = r["design"]
-        .as_str()
-        .filter(|p| p.starts_with('/') && p.len() <= 300 && !p.split('/').any(|c| c == ".."));
+    let path = r["design"].as_str().filter(|p| {
+        !p.is_empty()
+            && p.len() <= 300
+            && ((p.starts_with('/') && !p.split('/').any(|c| c == "..")) || repo_design_ok(p))
+    });
     path.ok_or_else(|| bad("design"))
+}
+fn entry_mode(r: &Value) -> Result<Option<&str>, Failure> {
+    match r.get("entry_mode") {
+        None => Ok(None),
+        Some(v) => v
+            .as_str()
+            .filter(|m| ENTRY_MODES.contains(m))
+            .map(Some)
+            .ok_or_else(|| bad("entry_mode")),
+    }
 }
 /// The substance of `draft` (`required`) or `amend` into the parameters `p`.
 fn substance(r: &Value, p: &mut Map<String, Value>, required: bool) -> Result<(), Failure> {
@@ -135,8 +207,15 @@ fn substance(r: &Value, p: &mut Map<String, Value>, required: bool) -> Result<()
             p.insert(k.into(), json!(t));
         }
     }
+    if let Some(m) = entry_mode(r)? {
+        p.insert("entry_mode".into(), json!(m));
+    }
     if let Some(q) = r.get("questions") {
-        p.insert("questions".into(), questions(q)?);
+        let (qs, rounds) = questions(q)?;
+        p.insert("questions".into(), qs);
+        if let Some(rounds) = rounds {
+            p.insert("clarify_rounds".into(), rounds);
+        }
     }
     Ok(())
 }
@@ -164,12 +243,12 @@ fn criteria(r: &Value, key: &str) -> Result<Vec<Value>, Failure> {
     };
     list.iter().enumerate().map(one).collect()
 }
-/// The `answers` of `answer`: 1 to 5 objects of exactly `question` (a position from 1) and `answer`
+/// The `answers` of `answer`: 1 to 25 objects of exactly `question` (a position from 1) and `answer`
 /// (1 to 600 bytes), no position twice; the pairs of position and answer, from the request alone.
 fn answers(r: &Value) -> Result<Vec<(usize, String)>, Failure> {
     let list = r["answers"]
         .as_array()
-        .filter(|l| (1..=5).contains(&l.len()));
+        .filter(|l| (1..=MAX_QUESTIONS).contains(&l.len()));
     let list = list.ok_or_else(|| bad("answers"))?;
     let mut all: Vec<(usize, String)> = vec![];
     for (i, a) in list.iter().enumerate() {
@@ -221,6 +300,47 @@ fn plan<S: System>(op: &str, r: &Value) -> Result<Plan<S>, Failure> {
         "draft" | "amend" => {
             let k = if op == "draft" { new_key(r)? } else { k()? };
             let mut p = Map::from_iter([("intent".to_owned(), id("intent", k))]);
+            if op == "amend" {
+                let has_substance = [
+                    "outcome",
+                    "first_user",
+                    "why",
+                    "not_included",
+                    "constraints",
+                    "questions",
+                ]
+                .iter()
+                .any(|f| r.get(*f).is_some());
+                let has_meta_only = ["directory", "entry_mode", "notes", "design"]
+                    .iter()
+                    .any(|f| r.get(*f).is_some());
+                if !has_substance && has_meta_only {
+                    if let Some(d) = text(r.get("directory"), "directory", 300, false)? {
+                        p.insert("directory".into(), json!(d));
+                    }
+                    if let Some(m) = entry_mode(r)? {
+                        p.insert("entry_mode".into(), json!(m));
+                    }
+                    if let Some(n) = text(r.get("notes"), "notes", 4000, false)? {
+                        p.insert("notes".into(), json!(n));
+                    }
+                    if r.get("design").is_some() {
+                        p.insert("design".into(), json!(design(r)?));
+                    }
+                    return Ok(Plan::on(
+                        Act::Plain(store::amend_intent_metadata),
+                        "amend",
+                        p.into(),
+                        k,
+                    ));
+                }
+                if r.get("notes").is_some() {
+                    return Err(bad("notes"));
+                }
+                if r.get("design").is_some() {
+                    return Err(bad("design"));
+                }
+            }
             substance(r, &mut p, op == "draft")?;
             if op == "amend" {
                 return Ok(Plan::on(
@@ -232,6 +352,24 @@ fn plan<S: System>(op: &str, r: &Value) -> Result<Plan<S>, Failure> {
             }
             p.insert("origin".into(), id("request", key(r, "origin")?));
             Plan::on(Act::Plain(store::draft_intent), "draft", p.into(), k)
+        }
+        "clarify" => {
+            let k = k()?;
+            let mut p = Map::from_iter([("intent".to_owned(), id("intent", k))]);
+            let Some(q) = r.get("questions") else {
+                return Err(bad("questions"));
+            };
+            let (qs, rounds) = questions(q)?;
+            p.insert("questions".into(), qs);
+            if let Some(rounds) = rounds {
+                p.insert("clarify_rounds".into(), rounds);
+            }
+            if let Some(v) = r.get("append")
+                && !v.is_boolean()
+            {
+                return Err(bad("append"));
+            }
+            Plan::on(Act::Plain(store::clarify_intent), "clarify", p.into(), k)
         }
         "answer" => {
             // The whole list of questions is filled in `write`, once the intent is read.
@@ -340,9 +478,12 @@ fn plan<S: System>(op: &str, r: &Value) -> Result<Plan<S>, Failure> {
 fn members(op: &str, r: &Value) -> Result<&'static str, Failure> {
     Ok(match op {
         "draft" => {
-            "intent outcome first_user origin why not_included constraints directory questions criteria"
+            "intent outcome first_user origin why not_included constraints directory entry_mode questions criteria"
         }
-        "amend" => "intent outcome first_user why not_included constraints directory questions",
+        "amend" => {
+            "intent outcome first_user why not_included constraints directory entry_mode notes design questions"
+        }
+        "clarify" => "intent questions append",
         "answer" => "intent by answers",
         "note" => "intent notes",
         "lead" => "intent lead_session by",
@@ -456,6 +597,39 @@ fn write<S: System>(
     if op == "answer" {
         plan.p["questions"] = answered(s, store, plan.key.as_deref().unwrap_or_default(), &given)?;
     }
+    if op == "clarify" && r.get("append").and_then(Value::as_bool) == Some(true) {
+        let k = plan.key.as_deref().unwrap_or_default();
+        let read = at(store::get(s, store, "intent", k), "intent")?;
+        let intent = read.ok_or_else(|| error("unknown_intent", "intent"))?;
+        let mut existing = intent["questions"].as_array().cloned().unwrap_or_default();
+        let offset = existing.len() as i64;
+        let new_qs = plan.p["questions"].as_array().cloned().unwrap_or_default();
+        if existing.len() + new_qs.len() > MAX_QUESTIONS {
+            return Err(fail(
+                "too_many_questions",
+                "questions",
+                json!(existing.len() + new_qs.len()),
+            ));
+        }
+        existing.extend(new_qs);
+        plan.p["questions"] = Value::from(existing);
+        let mut rounds = intent["clarify_rounds"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if let Some(new_rounds) = plan.p.get("clarify_rounds").and_then(Value::as_array) {
+            for item in new_rounds {
+                let mut shifted = item.clone();
+                if let Some(idx) = item["index"].as_i64() {
+                    shifted["index"] = json!(idx + offset);
+                }
+                rounds.push(shifted);
+            }
+        }
+        if !rounds.is_empty() {
+            plan.p["clarify_rounds"] = Value::from(rounds);
+        }
+    }
     let name = plan.suffix.to_owned();
     let applied = step(s, store, &actor, (rid, name), &plan, lead.as_ref(), done);
     let (key, outcome, back) = match applied {
@@ -522,6 +696,9 @@ pub fn text_of(v: &Value) -> String {
         g("outcome"),
         g("first_user")
     ));
+    if v["entry_mode"].is_string() {
+        out.push_str(&format!("entry mode: {}\n", g("entry_mode")));
+    }
     if v["not_included"].is_string() {
         out.push_str(&format!("not included: {}\n", g("not_included")));
     }

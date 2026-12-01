@@ -686,8 +686,8 @@ impl System for Fake {
     /// The examination of a key file or a sign-in (`specs/ap/run.md` R54): the real one of the
     /// mapped path, and an owner of no trust for a path in `foreign`, so that no test needs root
     /// or a `chown`.
-    fn examine_key(&self, path: &str) -> std::io::Result<ap::api::Examined> {
-        let mut e = ap::api::examine_path(&self.mapped(path))?;
+    fn examine_key(&self, path: &str) -> std::io::Result<ap::host::Examined> {
+        let mut e = ap::host::examine_path(&self.mapped(path))?;
         if self.foreign.iter().any(|p| p == path) {
             e.uid = if e.euid == Some(4242) { 4243 } else { 4242 };
         }
@@ -5645,7 +5645,7 @@ fn policy_the_record_names_the_file_as_it_was_read() {
     assert_eq!(v["policy"]["sha256"], json!(f.sha("policy.json")));
 }
 
-// spec: specs/ap/quota.md#R14
+// spec: specs/ap/policy.md#R1
 #[test]
 fn policy_the_member_quota_is_not_read_by_a_stage() {
     let mut f = Fake::new();

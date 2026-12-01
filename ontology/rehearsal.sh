@@ -981,7 +981,7 @@ apply('triage_decision', 'v9-after-carry', dict(decision=third, triage='none', r
 unchanged = fingerprint()
 assert migrate(9, 10) == dict(carried=0, already=3)
 assert fingerprint() == unchanged and fields(third_request)['route_reason'] == 'carried from version 9'
-for before, after in [(9, 29), (10, 10), (10, 9)]:
+for before, after in [(9, 30), (10, 10), (10, 9)]:
     assert migrate(before, after, 2) == dict(status='unknown_pair')
 assert fingerprint() == unchanged
 assert migrate(9, 10) == dict(carried=0, already=3)
@@ -2747,7 +2747,7 @@ unchanged = fingerprint()
 assert migrate(21, 23) == dict(carried=0, already=0)
 assert migrate(20, 23) == dict(carried=0, already=0)
 assert migrate(22, 23) == dict(carried=0, already=0)
-assert migrate(23, 29, 2) == dict(status='unknown_pair')
+assert migrate(23, 30, 2) == dict(status='unknown_pair')
 assert fingerprint() == unchanged and [obj(i) for i in v21_objects] == v21_before
 print('v22_migration_rows_complete')
 phase = 'v22'
@@ -2881,7 +2881,7 @@ assert 'subject' in (listed_interfaces if isinstance(listed_interfaces, dict) el
 unchanged = fingerprint()
 assert migrate(23, 24) == dict(carried=0, already=0)
 assert migrate(22, 24) == dict(carried=0, already=0)
-assert migrate(24, 29, 2) == dict(status='unknown_pair')
+assert migrate(24, 30, 2) == dict(status='unknown_pair')
 assert fingerprint() == unchanged and [obj(i) for i in v23_objects] == v23_before
 print('v24_migration_rows_complete')
 # The walk. Each refusal row is before the action it guards; a refusal writes nothing.
@@ -3079,7 +3079,7 @@ assert described.returncode == 0 and json.loads(described.stdout)['schema']['wor
 unchanged = fingerprint()
 assert migrate(24, 25) == dict(carried=0, already=0)
 assert migrate(23, 25) == dict(carried=0, already=0)
-assert migrate(25, 29, 2) == dict(status='unknown_pair')
+assert migrate(25, 30, 2) == dict(status='unknown_pair')
 assert fingerprint() == unchanged and [obj(i) for i in v24_objects] == v24_before
 print('v25_migration_rows_complete')
 # The removed actions are unknown to the store.
@@ -3248,7 +3248,7 @@ print('v26_describe_bytes=' + str(len(described.stdout.encode())), file=sys.stde
 unchanged = fingerprint()
 assert migrate(25, 26) == dict(carried=0, already=0)
 assert migrate(24, 26) == dict(carried=0, already=0)
-assert migrate(26, 29, 2) == dict(status='unknown_pair')
+assert migrate(26, 30, 2) == dict(status='unknown_pair')
 assert fingerprint() == unchanged and [obj(i) for i in v25_objects] == v25_before
 print('v26_migration_rows_complete')
 # The removed actions are unknown to the store.
@@ -3370,7 +3370,7 @@ print('v27_describe_bytes=' + str(len(described.stdout.encode())), file=sys.stde
 unchanged = fingerprint()
 assert migrate(26, 27) == dict(carried=0, already=0)
 assert migrate(25, 27) == dict(carried=0, already=0)
-assert migrate(27, 29, 2) == dict(status='unknown_pair')
+assert migrate(27, 30, 2) == dict(status='unknown_pair')
 assert fingerprint() == unchanged and [obj(i) for i in v26_objects] == v26_before
 print('v27_migration_rows_complete')
 # The walk. Each refusal row is before the action it guards; a refusal writes nothing.
@@ -3459,7 +3459,11 @@ v27_before = [obj(i) for i in v27_objects]
 v27_views = [(view, args, call(['render'], dict(view=view, args=args))) for view, args in [(name, {a: ARGS22[a] for a in body.get('args', [])}) for name, body in v27_schema['views'].items()]]
 assert len(v27_views) == 16
 phase = 'v28'
-schema = json.loads(pathlib.Path(repo, 'ontology/work.schema.json').read_text())
+V28_PIN = ('70797e81cdaffa23e5b6af0879724f4e62225613', 'eacea60b4986e63fddae1290d13f8567138f5fb6e5229c3189f37b0e1ff1b1bf')
+v28_bytes = subprocess.check_output(['git', '-C', repo, 'show', V28_PIN[0] + ':ontology/work.schema.json'], timeout=10)
+assert hashlib.sha256(v28_bytes).hexdigest() == V28_PIN[1]
+v28_path = pathlib.Path(store).with_name('pinned-' + V28_PIN[0] + '.json'); v28_path.write_bytes(v28_bytes)
+schema = json.loads(v28_bytes)
 assert schema['version'] == 28
 head, old = json.loads(json.dumps(schema)), v27_schema
 OLD28, NEW28 = 'platforms/agent-platform/content/', 'platforms/lifecycle-platform/content/'
@@ -3474,7 +3478,7 @@ text28 = json.dumps(dict(head, version=27))
 assert json.loads(text28.replace('lifecycle-platform/content', 'agent-platform/content')) == old
 assert 'agent-platform/content' not in text28 and text28.count('lifecycle-platform/content') == json.dumps(old).count('agent-platform/content') == 7
 print('gate_row=v28-only-the-checkout-path expected=admitted actions=' + str(len(schema['action_types'])) + ' views=' + str(len(schema['views'])))
-copy28 = cases_copy(pathlib.Path(repo, 'ontology/work.schema.json'), 'repository.json', 'repository-route.json')
+copy28 = cases_copy(v28_path, 'pinned-v28.json', 'pinned-v28-route.json')
 copy28_schema = json.loads(copy28.read_text())
 for fn_ in copy28_schema['functions'].values(): fn_['program'] = str(fake_fn)
 copy28.write_text(json.dumps(copy28_schema))
@@ -3497,8 +3501,79 @@ print('v28_describe_bytes=' + str(len(described.stdout.encode())), file=sys.stde
 unchanged = fingerprint()
 assert migrate(27, 28) == dict(carried=0, already=0)
 assert migrate(26, 28) == dict(carried=0, already=0)
-assert migrate(28, 29, 2) == dict(status='unknown_pair')
 assert fingerprint() == unchanged and [obj(i) for i in v27_objects] == v27_before
 print('v28_migration_rows_complete')
 print('v28 renamed checkout: ok')
+
+# Version 29, the repository's file, over the objects made under version 28 (pinned in Git above):
+# Tier B/C slimming (20 retired OTs, 10 retired sources, 5 retired functions, 2 retired views, 9 retired actions)
+# plus v4 primitives (complete_unit, amend_intent_metadata, clarify_intent, entry_mode, clarify_rounds, python unit_kind).
+v28_schema, v28_sizes = schema, sizes
+phase = 'v29'
+schema = json.loads(pathlib.Path(repo, 'ontology/work.schema.json').read_text())
+assert schema['version'] == 29
+KEPT29 = sorted(schema['object_types'].keys())
+assert len(KEPT29) == 13 and 'python' in schema['value_types']['unit_kind']['enum']
+assert set(schema['value_types']['intent_entry_mode']['enum']) == {'requirements_first', 'design_first'}
+v28_kept_objects = [o['id'] for t in KEPT29 for o in call(['search'], dict(object_type=t, limit=1000))['objects']]
+v28_kept_before = [obj(i) for i in v28_kept_objects]
+v28_kept_views = [(view, args, call(['render'], dict(view=view, args=args))) for view, args in [(name, {a: ARGS22[a] for a in body.get('args', [])}) for name, body in schema['views'].items()]]
+copy29_schema = json.loads(json.dumps(schema))
+for fn_ in copy29_schema['functions'].values(): fn_['program'] = str(fake_fn)
+copy29 = pathlib.Path(store).with_name('repository-v29.json')
+copy29.write_text(json.dumps(copy29_schema))
+call(['schema', 'install', str(copy29)])
+# Keep roles.json aligned with v29 grants (retired api/route removed)
+roles_file.write_text(json.dumps(dict(principals={'uid:%d' % os.getuid(): sorted(g['role'] for g in schema['grants'] if 'role' in g)})) + '\n')
+os.chmod(roles_file, 0o644)
+assert [obj(i) for i in v28_kept_objects] == v28_kept_before
+for view, args, before in v28_kept_views:
+    answer = call(['render'], dict(view=view, args=args))
+    assert answer['rows'] == before['rows'] and answer['markdown'] == before['markdown'].replace('schema=work@28', 'schema=work@29'), view
+sizes = []
+for name in ('ont_describe', 'ont_action_list'):
+    wire = subprocess.run([binary, '--store', store, 'mcp'], input=json.dumps(dict(jsonrpc='2.0', id=1, method='tools/call', params=dict(name=name, arguments={}))) + '\n', text=True, capture_output=True, timeout=60)
+    answer = json.loads(wire.stdout.splitlines()[0])['result']; assert wire.returncode == 0 and not answer['isError'], answer
+    sizes.append(len(answer['content'][0]['text'].encode())); assert sizes[-1] <= 180000, (name, sizes[-1])
+print('v29_mcp_bytes=' + ','.join(map(str, sizes)) + ' v28=' + ','.join(map(str, v28_sizes)), file=sys.stderr)
+described = subprocess.run([binary, '--store', store, 'describe'], input='{}', text=True, capture_output=True, timeout=60, env=env)
+assert described.returncode == 0 and json.loads(described.stdout)['schema']['work']['version'] == 29, described.stdout[:300]
+assert len(described.stdout.encode()) <= 180000, len(described.stdout.encode())
+print('v29_describe_bytes=' + str(len(described.stdout.encode())), file=sys.stderr)
+# Test v4 actions on upgraded v29 store:
+# 1) amend_intent_metadata preserves confirmed status
+before_meta = fields(conf); assert before_meta['status'] == 'confirmed'
+apply('amend_intent_metadata', 'meta', dict(intent=conf, directory='/root/workspace/work/v29-test', entry_mode='design_first', design='park-kyungchan/lifecycle-platform:docs/designs/v29.md'))
+after_meta = fields(conf)
+assert after_meta['status'] == 'confirmed' and after_meta['directory'] == '/root/workspace/work/v29-test' and after_meta['entry_mode'] == 'design_first', after_meta
+# 2) clarify_intent accepts >5 questions + clarify_rounds while preserving confirmed status
+qs6 = [dict(question=f'Question {i}?', default=f'Default {i}', answer='') for i in range(1, 7)]
+cr6 = [dict(index=6, round=2, focus='scope')]
+apply('clarify_intent', 'clarify', dict(intent=conf, questions=qs6, clarify_rounds=cr6))
+after_cl = fields(conf)
+assert after_cl['status'] == 'confirmed' and len(after_cl['questions']) == 6 and after_cl['clarify_rounds'] == cr6, after_cl
+# 3) complete_unit closes an effect unit without merged_commit to done; refuses plain repo unit; lead-only
+tick(); eff29 = unit('v29-effect')
+apply('add_unit', 'eff', dict(page, unit=eff29, lane='objective', intent=conf, kind='python', page_digest=digest('v29 eff page'), plan_digest=PLAN27, **{'class': 'effect'}))
+tick(); eff_rev = created(apply('start_unit_review', 'v29-eff-page', dict(kind='page', head=digest('v29 eff page'), model='fixture-model', effort='xhigh', unit=eff29, **PROMPT)), 'review')
+apply('close_unit_review', 'v29-eff-page', dict(review=eff_rev, verdict='accept', session='fixture-verifier', unit=eff29, **REPORT))
+# Also test standalone packet review without task
+standalone = call(['action', 'apply'], dict(action_type='start_unit_review', request_id='v29-standalone-start', agent='rehearsal', role='lead', parameters=dict(kind='packet', repository='park-kyungchan/lifecycle-platform', head='a' * 40, model='m', effort='high', prompt='/tmp/p.md', prompt_sha256='b' * 64)))
+sr_id = standalone['edits'][0]['id']
+call(['action', 'apply'], dict(action_type='close_unit_review', request_id='v29-standalone-close', agent='rehearsal', role='lead', parameters=dict(review=sr_id, verdict='accept', report='/tmp/r.md', report_sha256='c' * 64)))
+apply('ready_unit', 'eff', dict(unit=eff29, intent=conf), 'plan_not_reviewed')
+apply('mark_plan_reviewed', 'eff-plan', dict(unit=eff29, review=conf_plan, digest=PLAN27))
+apply('ready_unit', 'eff-ready', dict(unit=eff29, intent=conf))
+apply('complete_unit', 'eff-dispatch', dict(unit=eff29, intent=conf, evidence='nope'), 'not_granted', role='dispatch')
+apply('complete_unit', 'eff-done', dict(unit=eff29, intent=conf, evidence='Installed on host and verified.'))
+f_eff = fields(eff29); assert f_eff['state'] == 'done' and f_eff['evidence'] == 'Installed on host and verified.' and f_eff['kind'] == 'python', f_eff
+# Plain repo unit cannot complete_unit
+apply('complete_unit', 'plain-refused', dict(unit=plan27, intent=conf, evidence='nope'), 'not_completable')
+# Migration check
+unchanged = fingerprint()
+assert migrate(28, 29) == dict(carried=0, already=0)
+assert migrate(29, 30, 2) == dict(status='unknown_pair')
+assert fingerprint() == unchanged
+print('v29_migration_rows_complete')
+print('v29 atomic slim + v4 primitives: ok')
 PY

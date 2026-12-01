@@ -33,10 +33,12 @@ fn refused(v: Value) -> Answer {
     v["status"] = json!("refused");
     reply(false, v)
 }
-const WRITERS: [&str; 15] = [
+const WRITERS: [&str; 17] = [
     "name_design",
     "draft_intent",
     "amend_intent",
+    "amend_intent_metadata",
+    "clarify_intent",
     "answer_questions",
     "note_intent",
     "name_lead",
@@ -215,6 +217,10 @@ impl F {
             "amend_intent" => {
                 need(open, "intent_closed");
                 need(p["outcome"] != "", "outcome_empty");
+            }
+            "amend_intent_metadata" | "clarify_intent" => {
+                need(open, "intent_closed");
+                need(lead, "not_the_lead");
             }
             "answer_questions" => {
                 need(open, "intent_closed");
@@ -426,6 +432,11 @@ impl F {
                         s["amended_at"] = json!(now);
                         s["confirmed_delegated"] = json!(false);
                         s["confirmed_by"] = Value::Null;
+                        s
+                    }
+                    "amend_intent_metadata" | "clarify_intent" => {
+                        let mut s = p.clone();
+                        s.as_object_mut().unwrap().remove("intent");
                         s
                     }
                     "answer_questions" => json!({"questions": p["questions"]}),
@@ -850,15 +861,15 @@ fn r5_at_most_five_questions_each_with_a_default() {
             .collect::<Vec<_>>()
     };
     let mut f = F::new();
-    let e = refusal(&mut f, &with(draft(), json!({"questions": q(6)})));
+    let e = refusal(&mut f, &with(draft(), json!({"questions": q(26)})));
     assert_eq!(
         (e.code.as_str(), e.field.as_str(), &e.detail),
-        ("too_many_questions", "questions", &json!(6))
+        ("too_many_questions", "questions", &json!(26))
     );
     assert!(e.after.is_none() && f.calls.is_empty());
     let amend = with(
         writer("amend", "m1"),
-        json!({"intent": "widget-report", "questions": q(6)}),
+        json!({"intent": "widget-report", "questions": q(26)}),
     );
     let e = refusal(&mut f, &amend);
     assert_eq!(e.code, "too_many_questions");
@@ -886,16 +897,78 @@ fn r5_at_most_five_questions_each_with_a_default() {
         );
     }
     assert!(f.calls.is_empty());
-    let mut five = q(5);
-    five[1]["answer"] = json!("no");
-    run(&mut f, &with(draft(), json!({"questions": five})));
+    let mut six = q(6);
+    six[1]["answer"] = json!("no");
+    six[0]["round"] = json!(1);
+    six[0]["focus"] = json!("scope");
+    run(
+        &mut f,
+        &with(
+            draft(),
+            json!({"entry_mode": "design_first", "questions": six}),
+        ),
+    );
     let stored = &f.o("widget-report")["questions"];
-    assert_eq!(stored.as_array().unwrap().len(), 5);
+    assert_eq!(stored.as_array().unwrap().len(), 6);
     assert_eq!(
         stored[0],
         json!({"question": "Q0?", "default": "yes", "answer": ""})
     );
     assert_eq!(stored[1]["answer"], "no");
+    assert_eq!(f.o("widget-report")["entry_mode"], "design_first");
+    assert_eq!(
+        f.o("widget-report")["clarify_rounds"],
+        json!([{"index": 1, "round": 1, "focus": "scope"}])
+    );
+    // Multi-round clarify appends questions without resetting confirmed status; metadata-only
+    // amend updates directory/entry_mode/notes/design while preserving confirmed status.
+    f.route("q-waive", "widget-report");
+    run(
+        &mut f,
+        &with(
+            writer("confirm", "c1"),
+            json!({"intent": "widget-report", "by": "q-waive"}),
+        ),
+    );
+    assert_eq!(f.o("widget-report")["status"], "confirmed");
+    let round2 = json!([{"question": "Q6?", "default": "maybe", "round": 2, "focus": "edge"}]);
+    run(
+        &mut f,
+        &with(
+            writer("clarify", "cl2"),
+            json!({"intent": "widget-report", "append": true, "questions": round2}),
+        ),
+    );
+    assert_eq!(f.o("widget-report")["status"], "confirmed");
+    assert_eq!(
+        f.o("widget-report")["questions"].as_array().unwrap().len(),
+        7
+    );
+    assert_eq!(
+        f.o("widget-report")["clarify_rounds"],
+        json!([
+            {"index": 1, "round": 1, "focus": "scope"},
+            {"index": 7, "round": 2, "focus": "edge"}
+        ])
+    );
+    run(
+        &mut f,
+        &with(
+            writer("amend", "am-meta"),
+            json!({
+                "intent": "widget-report",
+                "directory": "/home/palantirkc/work/widget",
+                "entry_mode": "requirements_first",
+                "design": "park-kyungchan/lifecycle-platform:specs/widget.md@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }),
+        ),
+    );
+    assert_eq!(f.o("widget-report")["status"], "confirmed");
+    assert_eq!(f.o("widget-report")["entry_mode"], "requirements_first");
+    assert_eq!(
+        f.o("widget-report")["design"],
+        "park-kyungchan/lifecycle-platform:specs/widget.md@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    );
 }
 
 // spec: specs/ap/intent.md#R6
@@ -923,19 +996,19 @@ fn r6_a_refusal_says_how_far_the_call_went() {
     let e = refusal(&mut f, &draft());
     assert_eq!((e.after.as_deref(), e.criteria.len()), (Some("draft"), 0));
     // The line on standard error, from the command (refused before any call: `PATH` names no program).
-    let six: Vec<_> = (0..6)
+    let twenty_six: Vec<_> = (0..26)
         .map(|_| json!({"question": "Q?", "default": "d"}))
         .collect();
     let (status, out, e) = ap(
         &[],
-        with(draft(), json!({"questions": six}))
+        with(draft(), json!({"questions": twenty_six}))
             .to_string()
             .as_bytes(),
     );
     assert_eq!((status, out.len()), (Some(2), 0));
     assert_eq!(
         e,
-        json!({"error": {"code": "too_many_questions", "field": "questions", "detail": 6, "after": null,
+        json!({"error": {"code": "too_many_questions", "field": "questions", "detail": 26, "after": null,
             "intent": "widget-report", "criteria": []}})
     );
 }
