@@ -10,11 +10,19 @@ use crate::watch::{epoch, utc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
+    io::Write,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
+
+/// The default mtime+size cache of parsed session JSONL summaries (used when `--store` is unset or
+/// `AP_SESSIONS_CACHE` names a path). Holds only numeric/metadata aggregates, never message text or tool inputs.
+const DEFAULT_CACHE: &str = "/var/lib/agent-platform/measure/sessions-cache.json";
+const CACHE_VERSION: u32 = 1;
 
 /// The prices `ap` was built with (R2).
 const PRICES: &str = include_str!("../../../../evals/prices.tsv");
@@ -48,6 +56,7 @@ type Rates = BTreeMap<String, BTreeMap<String, f64>>;
 struct Options {
     since: String,
     accounts: Vec<PathBuf>,
+    default_accounts: bool,
     work_root: String,
     platforms_root: String,
     stage_dirs: Vec<String>,
@@ -145,14 +154,16 @@ fn options(s: &impl System, argv: &[OsString]) -> Result<Options, Failure> {
             .ok_or_else(|| invalid("prices"))?,
         None => load_prices(PRICES).ok_or_else(|| invalid("prices"))?,
     };
-    let accounts = if accounts.is_empty() {
-        default_accounts(s)
+    let default_accounts = accounts.is_empty();
+    let accounts = if default_accounts {
+        default_accounts_of(s)
     } else {
         accounts.into_iter().map(PathBuf::from).collect()
     };
     Ok(Options {
         since,
         accounts,
+        default_accounts,
         work_root: once
             .remove("--work-root")
             .unwrap_or_else(|| "/home/palantirkc/work".into()),
@@ -177,7 +188,7 @@ fn variable(s: &impl System, name: &str) -> Option<String> {
 }
 
 /// Each directory `$HOME/.claude*` that holds a directory `projects`, by name.
-fn default_accounts(s: &impl System) -> Vec<PathBuf> {
+fn default_accounts_of(s: &impl System) -> Vec<PathBuf> {
     let Some(home) = variable(s, "HOME") else {
         return vec![];
     };
@@ -347,6 +358,7 @@ fn read_stages(work_root: &str, stage_dirs: &[String], skipped: &mut u64) -> Vec
 // The session records (R4, R7).
 
 const KINDS: usize = 5; // input, output, cache_read, cache_write_5m, cache_write_1h
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Message {
     ts: String,
     model: Option<String>,
@@ -354,6 +366,7 @@ struct Message {
     tok: [u64; KINDS],
     cwd: String,
 }
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Call {
     name: String,
     counts: Counts,
@@ -369,6 +382,78 @@ struct Shown {
     session: String,
     refusals: Refusals,
 }
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct CachedShown {
+    use_id: String,
+    ts: String,
+    session: String,
+    refusals: Vec<(String, String, u64)>,
+}
+impl CachedShown {
+    fn from_shown(s: &Shown) -> Self {
+        Self {
+            use_id: s.use_id.clone(),
+            ts: s.ts.clone(),
+            session: s.session.clone(),
+            refusals: s
+                .refusals
+                .iter()
+                .map(|((c, f), n)| (c.clone(), f.clone(), *n))
+                .collect(),
+        }
+    }
+    fn into_shown(self) -> Shown {
+        Shown {
+            use_id: self.use_id,
+            ts: self.ts,
+            session: self.session,
+            refusals: self
+                .refusals
+                .into_iter()
+                .map(|(c, f, n)| ((c, f), n))
+                .collect(),
+        }
+    }
+}
+/// Streaming minimal parser for old session JSONL lines (`mtime < since_epoch`): avoids allocating
+/// `serde_json::Value` trees for message bodies and tool outputs that old files never use.
+#[derive(serde::Deserialize)]
+struct OldLine<'a> {
+    #[serde(rename = "sessionId", default, borrow)]
+    session_id: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    timestamp: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    cwd: Option<Cow<'a, str>>,
+}
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct SessionCache {
+    version: u32,
+    files: BTreeMap<String, CachedFile>,
+}
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct CachedFile {
+    mtime_sec: u64,
+    mtime_nsec: u32,
+    size: u64,
+    full: bool,
+    #[serde(default)]
+    since: String,
+    #[serde(default)]
+    starts: BTreeMap<String, String>,
+    #[serde(default)]
+    first_cwds: BTreeMap<String, (String, String)>,
+    #[serde(default)]
+    accounts: BTreeMap<String, String>,
+    #[serde(default)]
+    messages: BTreeMap<String, Message>,
+    #[serde(default)]
+    calls: BTreeMap<String, Call>,
+    #[serde(default)]
+    shown: BTreeMap<String, CachedShown>,
+    #[serde(default)]
+    unreadable: u64,
+}
 #[derive(Default)]
 struct Read {
     messages: BTreeMap<String, Message>,
@@ -378,6 +463,7 @@ struct Read {
     first_cwd: BTreeMap<String, (String, String)>,
     account: BTreeMap<String, String>,
     files: u64,
+    cached: u64,
     unreadable: u64,
 }
 fn num(v: &Value) -> u64 {
@@ -533,30 +619,249 @@ impl Read {
             _ => {}
         }
     }
+    fn note_meta(&mut self, sid: &str, ts: &str, cwd: Option<&str>, account: &str) {
+        if !sid.is_empty() && !ts.is_empty() {
+            let start = self
+                .start
+                .entry(sid.to_owned())
+                .or_insert_with(|| ts.to_owned());
+            if ts < start.as_str() {
+                *start = ts.to_owned();
+            }
+            if let Some(cwd) = cwd.filter(|c| !c.is_empty()) {
+                let first = self.first_cwd.get(sid);
+                if first.is_none_or(|(t, c)| (ts, cwd) < (t.as_str(), c.as_str())) {
+                    self.first_cwd
+                        .insert(sid.to_owned(), (ts.to_owned(), cwd.to_owned()));
+                }
+            }
+        }
+        if !sid.is_empty() {
+            self.account
+                .entry(sid.to_owned())
+                .or_insert_with(|| account.to_owned());
+        }
+    }
+    fn merge_cached(&mut self, entry: &CachedFile, include_full: bool) {
+        for (sid, ts) in &entry.starts {
+            let start = self
+                .start
+                .entry(sid.clone())
+                .or_insert_with(|| ts.clone());
+            if ts.as_str() < start.as_str() {
+                *start = ts.clone();
+            }
+        }
+        for (sid, (ts, cwd)) in &entry.first_cwds {
+            let first = self.first_cwd.get(sid);
+            if first.is_none_or(|(t, c)| (ts.as_str(), cwd.as_str()) < (t.as_str(), c.as_str())) {
+                self.first_cwd
+                    .insert(sid.clone(), (ts.clone(), cwd.clone()));
+            }
+        }
+        for (sid, acc) in &entry.accounts {
+            self.account
+                .entry(sid.clone())
+                .or_insert_with(|| acc.clone());
+        }
+        if !include_full {
+            return;
+        }
+        self.unreadable += entry.unreadable;
+        for (mid, m) in &entry.messages {
+            match self.messages.get_mut(mid) {
+                None => {
+                    self.messages.insert(mid.clone(), m.clone());
+                }
+                Some(rec) => {
+                    for (k, v) in m.tok.iter().enumerate() {
+                        rec.tok[k] = rec.tok[k].max(*v);
+                    }
+                    for s in &m.sessions {
+                        rec.sessions.insert(s.clone());
+                    }
+                    if !m.ts.is_empty() && m.ts.as_str() < rec.ts.as_str() {
+                        rec.ts = m.ts.clone();
+                    }
+                }
+            }
+        }
+        for (use_id, call) in &entry.calls {
+            self.calls
+                .entry(use_id.clone())
+                .or_insert_with(|| call.clone());
+        }
+        for (use_id, sh) in &entry.shown {
+            self.shown
+                .entry(use_id.clone())
+                .or_insert_with(|| sh.clone().into_shown());
+        }
+    }
+    fn to_cached(
+        &self,
+        mtime_sec: u64,
+        mtime_nsec: u32,
+        size: u64,
+        full: bool,
+        since: &str,
+    ) -> CachedFile {
+        CachedFile {
+            mtime_sec,
+            mtime_nsec,
+            size,
+            full,
+            since: if full {
+                since.to_owned()
+            } else {
+                String::new()
+            },
+            starts: self.start.clone(),
+            first_cwds: self.first_cwd.clone(),
+            accounts: self.account.clone(),
+            messages: if full {
+                self.messages.clone()
+            } else {
+                BTreeMap::new()
+            },
+            calls: if full {
+                self.calls.clone()
+            } else {
+                BTreeMap::new()
+            },
+            shown: if full {
+                self.shown
+                    .iter()
+                    .map(|(k, v)| (k.clone(), CachedShown::from_shown(v)))
+                    .collect()
+            } else {
+                BTreeMap::new()
+            },
+            unreadable: if full { self.unreadable } else { 0 },
+        }
+    }
 }
-fn read_sessions(files: &[(PathBuf, String)], since_epoch: u64, since: &str) -> Read {
+fn cache_path(s: &impl System, o: &Options) -> Option<PathBuf> {
+    for (k, v) in s.environment() {
+        if k == "AP_SESSIONS_CACHE" {
+            return (!v.is_empty() && v.starts_with('/')).then(|| PathBuf::from(v));
+        }
+    }
+    let live_host =
+        o.store.is_none() && o.default_accounts && o.work_root == "/home/palantirkc/work";
+    live_host.then(|| PathBuf::from(DEFAULT_CACHE))
+}
+fn load_cache(path: Option<&Path>) -> SessionCache {
+    let Some(path) = path else {
+        return SessionCache::default();
+    };
+    let Ok(bytes) = std::fs::read(path) else {
+        return SessionCache::default();
+    };
+    match serde_json::from_slice::<SessionCache>(&bytes) {
+        Ok(c) if c.version == CACHE_VERSION => c,
+        _ => SessionCache::default(),
+    }
+}
+fn save_cache(path: &Path, cache: &SessionCache) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let mut dir = std::fs::DirBuilder::new();
+    dir.recursive(true).mode(0o700);
+    if dir.create(parent).is_err() {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec(cache) else {
+        return;
+    };
+    let tmp = parent.join(format!(".sessions-cache.{}.tmp", std::process::id()));
+    let wrote = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(&bytes));
+    if wrote.is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+fn read_sessions(
+    files: &[(PathBuf, String)],
+    since_epoch: u64,
+    since: &str,
+    cache_file: Option<&Path>,
+) -> Read {
     let mut r = Read::default();
+    let prev = load_cache(cache_file);
+    let mut next = SessionCache {
+        version: CACHE_VERSION,
+        files: BTreeMap::new(),
+    };
+    let mut dirty = false;
     for (f, account) in files {
         let Ok(meta) = std::fs::metadata(f) else {
             continue;
         };
-        let modified = meta
+        let dur = meta
             .modified()
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_secs());
-        let old = modified < since_epoch;
+            .unwrap_or_default();
+        let (mtime_sec, mtime_nsec, size) = (dur.as_secs(), dur.subsec_nanos(), meta.len());
+        let old = mtime_sec < since_epoch;
+        let key = f.to_string_lossy().into_owned();
+        if let Some(hit) = prev.files.get(&key)
+            && hit.mtime_sec == mtime_sec
+            && hit.mtime_nsec == mtime_nsec
+            && hit.size == size
+            && (old || (hit.full && hit.since == since))
+        {
+            r.merge_cached(hit, !old);
+            r.files += 1;
+            r.cached += 1;
+            if cache_file.is_some() {
+                next.files.insert(key, hit.clone());
+            }
+            continue;
+        }
         let Ok(bytes) = std::fs::read(f) else {
             continue;
         };
-        r.files += 1;
-        for raw in String::from_utf8_lossy(&bytes).lines() {
-            match serde_json::from_str::<Value>(raw) {
-                Ok(Value::Object(o)) => r.line(&o, account, old, since),
-                _ if old => {}
-                _ => r.unreadable += 1,
+        let mut one = Read::default();
+        if old {
+            for raw in String::from_utf8_lossy(&bytes).lines() {
+                if let Ok(line) = serde_json::from_str::<OldLine<'_>>(raw) {
+                    one.note_meta(
+                        line.session_id.as_deref().unwrap_or_default(),
+                        line.timestamp.as_deref().unwrap_or_default(),
+                        line.cwd.as_deref(),
+                        account,
+                    );
+                }
+            }
+        } else {
+            for raw in String::from_utf8_lossy(&bytes).lines() {
+                match serde_json::from_str::<Value>(raw) {
+                    Ok(Value::Object(o)) => one.line(&o, account, false, since),
+                    _ => one.unreadable += 1,
+                }
             }
         }
+        let entry = one.to_cached(mtime_sec, mtime_nsec, size, !old, since);
+        r.merge_cached(&entry, !old);
+        r.files += 1;
+        if cache_file.is_some() {
+            next.files.insert(key, entry);
+            dirty = true;
+        }
+    }
+    if let Some(path) = cache_file
+        && (dirty || next.files.len() != prev.files.len())
+    {
+        save_cache(path, &next);
     }
     r
 }
@@ -944,8 +1249,9 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
     let walked = session_files(&o.accounts);
     let mut skipped = walked.skipped;
     let stages = read_stages(&o.work_root, &o.stage_dirs, &mut skipped);
-    let read = read_sessions(&walked.files, since_epoch, &o.since);
-    let (files, unreadable) = (read.files, read.unreadable);
+    let cache_file = cache_path(s, &o);
+    let read = read_sessions(&walked.files, since_epoch, &o.since, cache_file.as_deref());
+    let (files, cached, unreadable) = (read.files, read.cached, read.unreadable);
     let stage_paths: BTreeSet<String> = stages.iter().map(|s| s.path.clone()).collect();
     let mut p = assemble(&o, read, stages);
     let doors = door_lines(s, &o.since);
@@ -1142,7 +1448,7 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
     }
     let unchanged = found.iter().filter(|(k, _)| !changed.contains(k)).count();
     let line = json!({"at": utc(now), "since": o.since,
-        "files": {"read": files, "skipped_academy": skipped, "unreadable_lines": unreadable},
+        "files": {"read": files, "cached": cached, "skipped_academy": skipped, "unreadable_lines": unreadable},
         "skipped_route": p.skipped_route.len(),
         "runs": {"recorded": t.recorded, "extended": t.extended, "measured": t.measured, "unchanged": unchanged},
         "failed": t.failed});
