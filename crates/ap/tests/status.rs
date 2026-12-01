@@ -128,7 +128,7 @@ impl F {
             .collect();
         let from: usize = b["continuation"].as_str().map_or(0, |c| c.parse().unwrap());
         let page = b["limit"].as_u64().unwrap() as usize;
-        assert!((1..=15).contains(&page), "a page of {page}");
+        assert!((1..=1000).contains(&page), "a page of {page}");
         let to = (from + page).min(found.len());
         let next = (to < found.len()).then(|| to.to_string());
         self.ok(
@@ -762,7 +762,7 @@ fn r2_the_log_is_read_by_the_indicators_only() {
 #[test]
 fn r3_every_list_is_complete_qualified_and_filtered_by_required_properties() {
     let mut f = fixture();
-    for i in 0..40 {
+    for i in 0..220 {
         unit(
             &mut f,
             &format!("p{i:03}"),
@@ -786,11 +786,11 @@ fn r3_every_list_is_complete_qualified_and_filtered_by_required_properties() {
         );
     }
     let v = run(&mut f, &Call::Overview);
-    assert_eq!(v["requests_unrouted"]["count"], 43);
-    assert_eq!(v["findings"].as_array().unwrap().len(), 46);
-    // Units of every state are read for the counts: all 40 merged ones are counted.
+    assert_eq!(v["requests_unrouted"]["count"], 223);
+    assert_eq!(v["findings"].as_array().unwrap().len(), 226);
+    // Units of every state are read for the counts: all 220 merged ones are counted.
     let alpha = &v["intents"].as_array().unwrap()[0];
-    assert_eq!(alpha["units"]["merged"], 41);
+    assert_eq!(alpha["units"]["merged"], 221);
     let pages = f
         .calls
         .iter()
@@ -3559,9 +3559,16 @@ fn r38_the_log_is_read_by_action_type_to_the_end_and_the_rest_through_the_unit_v
         3
     );
     assert_eq!(&names[..2], ["get", "search"]);
-    // Each unit's reviews and runs as `ap status <unit>` reads them: a view, then a get of each object.
+    // Reviews and runs are read in bulk (one search each, zero per-unit view renders).
     let rendered = f.calls.iter().filter(|c| c.0[0] == "render").count();
-    assert_eq!(rendered, 6, "two views of each of three units");
+    assert_eq!(rendered, 0, "no per-unit view renders in bulk indicators");
+    let bulk_searches: Vec<&str> = f
+        .calls
+        .iter()
+        .filter(|c| c.0[0] == "search")
+        .filter_map(|c| c.1["object_type"].as_str())
+        .collect();
+    assert_eq!(bulk_searches, ["unit", "review", "run"]);
     f.log_page = 100;
     assert_eq!(
         indicators_of(&mut f, Some("vps")),
@@ -3588,6 +3595,43 @@ fn r38_the_log_is_read_by_action_type_to_the_end_and_the_rest_through_the_unit_v
     );
     // Nothing is written and no file is read.
     assert!(f.reads.borrow().is_empty());
+}
+
+#[test]
+fn search_bulk_halves_page_limit_on_output_too_large() {
+    struct Halving {
+        limits: Vec<u64>,
+    }
+    impl System for Halving {
+        fn call(&mut self, program: &str, args: &[String], input: &Value, _ms: u64) -> Answer {
+            assert_eq!(program, "ont");
+            assert_eq!(args[0], "search");
+            let limit = input["limit"].as_u64().unwrap();
+            self.limits.push(limit);
+            if limit > 300 {
+                return Err(ap::host::Failure {
+                    code: "process_failed",
+                    field: "ont".into(),
+                    detail: json!({"cause": "output_too_large", "stream": "stdout"}),
+                });
+            }
+            let obj = json!({
+                "id": oid("unit", "u-1"),
+                "head": {"fields": {"state": {"kind": "value", "value": "merged"}}}
+            });
+            reply(
+                true,
+                json!({"status": "ok", "now": NOW, "schema": {"work": {"version": 28}},
+                       "result": {"basis": {"qualified": true}, "objects": [obj], "continuation": null}}),
+            )
+        }
+    }
+    let mut s = Halving { limits: vec![] };
+    let rows = ap::store::search_bulk(&mut s, None, "unit", vec![json!({"eq": ["state", "merged"]})])
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, "u-1");
+    assert_eq!(s.limits, [1000, 500, 250]);
 }
 
 // spec: specs/ap/status.md#R39

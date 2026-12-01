@@ -140,9 +140,14 @@ impl Fake {
             .iter()
             .filter(|((k, _), f)| {
                 k == kind
-                    && all
-                        .iter()
-                        .all(|c| f[c["eq"][0].as_str().unwrap()] == c["eq"][1])
+                    && all.iter().all(|c| match (c.get("eq"), c.get("in")) {
+                        (Some(e), _) => f[e[0].as_str().unwrap()] == e[1],
+                        (_, Some(i)) => i[1]
+                            .as_array()
+                            .unwrap()
+                            .contains(&f[i[0].as_str().unwrap()]),
+                        _ => panic!("filter {c}"),
+                    })
             })
             .map(|((k, key), f)| {
                 let fields: serde_json::Map<String, Value> = f

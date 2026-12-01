@@ -177,6 +177,12 @@ impl System for P {
         if let Some(code) = self.refuse.get(args[0].as_str()) {
             return refused(code);
         }
+        if args[0] == "search"
+            && let Some(kind) = input["object_type"].as_str()
+            && let Some(code) = self.refuse.get(format!("search:{kind}").as_str())
+        {
+            return refused(code);
+        }
         let answer = match args[0].as_str() {
             "get" => self.get(input),
             "search" => self.search(input),
@@ -981,9 +987,9 @@ fn r53_a_section_that_cannot_be_read_is_one_line_and_the_page_goes_on() {
         "cost alpha total 1.75 USD, merged 3, a pr 0.88, lead share -",
     );
     at(&lines, "HOSTS");
-    // A unit's view the store refuses is a refusal of the rows.
+    // A bulk review search the store refuses is a refusal of the rows.
     let mut p = fixture();
-    p.refuse.insert("render", "store_unavailable");
+    p.refuse.insert("search:review", "store_unavailable");
     let lines = page(&mut p);
     at(&lines, "flow alpha unreadable store_unavailable");
     at(
