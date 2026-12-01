@@ -709,6 +709,20 @@ fn here(call: &Call, tree: &Tree, deadline: Instant) -> i32 {
         true => command.env("CHECK_LOCKED", "1"),
         false => command.env_remove("CHECK_LOCKED"),
     };
+    // Propagate CHECK_FIXTURE_BASE from TMPDIR when unset so `./check` does not fall back to the
+    // read-only build-lock directory inside a worker sandbox (`ap-check-host-fallback-readonly-in-worker`).
+    let fixture_unset = std::env::var_os("CHECK_FIXTURE_BASE").is_none_or(|v| v.is_empty());
+    if fixture_unset && let Some(tmp) = std::env::var_os("TMPDIR").filter(|v| !v.is_empty()) {
+        command.env("CHECK_FIXTURE_BASE", tmp);
+    }
+    // Expose the offline bun cache read-only when present and not already set by the caller (`p04-03`).
+    let bun_unset = std::env::var_os("BUN_INSTALL_CACHE_DIR").is_none_or(|v| v.is_empty());
+    if bun_unset {
+        let bun_cache = variable("AP_BUN_CACHE", crate::run::BUN_CACHE_DEFAULT);
+        if bun_cache.starts_with('/') && Path::new(&bun_cache).is_dir() {
+            command.env("BUN_INSTALL_CACHE_DIR", bun_cache);
+        }
+    }
     let child = command
         .arg0(program)
         .args(rest)

@@ -61,7 +61,7 @@ fn envelope(text: &str) -> bool {
     ENVELOPES.iter().any(|p| text.starts_with(p))
 }
 /// The words of a session record at the second `at`: the strings of the user's lines of that second
-/// (`specs/ap/request.md` R7 (a) to (c)), byte-equal ones counted once; exactly one is the words.
+/// (`specs/ap/request.md` R7 (a) to (d)), byte-equal ones counted once; exactly one is the words.
 fn from_record(bytes: &[u8], at: &str) -> Result<String, Failure> {
     let mut found: Vec<String> = vec![];
     for line in bytes.split(|b| *b == b'\n') {
@@ -74,7 +74,7 @@ fn from_record(bytes: &[u8], at: &str) -> Result<String, Failure> {
         {
             continue;
         }
-        let said = match v["type"].as_str() {
+        let (time, said, by_user) = match v["type"].as_str() {
             Some("user") => {
                 let human = match &v["origin"] {
                     Value::Null => true,
@@ -84,21 +84,25 @@ fn from_record(bytes: &[u8], at: &str) -> Result<String, Failure> {
                 if !human || matches!(row, Some("harness" | "local" | "hook")) {
                     continue;
                 }
-                &v["message"]["content"]
+                (&v["timestamp"], &v["message"]["content"], true)
             }
-            Some("queue-operation") if v["operation"] == "enqueue" => &v["content"],
+            Some("queue-operation") if v["operation"] == "enqueue" => {
+                (&v["timestamp"], &v["content"], false)
+            }
             Some("attachment")
                 if v["attachment"]["type"] == "queued_command"
                     && v["attachment"]["origin"]["kind"] == "human" =>
             {
-                &v["attachment"]["prompt"]
+                (&v["timestamp"], &v["attachment"]["prompt"], false)
+            }
+            Some("USER_INPUT") if v["source"].is_null() || v["source"] == "USER_EXPLICIT" => {
+                (&v["created_at"], &v["content"], true)
             }
             _ => continue,
         };
-        let (Some(time), Some(w)) = (v["timestamp"].as_str(), said.as_str()) else {
+        let (Some(time), Some(w)) = (time.as_str(), said.as_str()) else {
             continue;
         };
-        let by_user = v["type"] == "user";
         if (by_user || !envelope(w)) && time.starts_with(at) && !found.iter().any(|f| f == w) {
             found.push(w.to_owned());
         }
@@ -180,10 +184,19 @@ fn words(s: &impl System, r: &Value) -> Result<Words, Failure> {
         said_at,
     })
 }
-/// A session record whose words count as verified (R25): `<home>/.claude/projects/` and one or more
-/// components, none empty, `.` or `..`, no control character, at most 400 bytes. `<home>` is the port's
-/// (the passwd entry of the effective user), not `HOME` or `CLAUDE_CONFIG_DIR`; the string is compared,
-/// no link is resolved; without a home nothing is admitted.
+/// The admitted session-record prefixes under `<home>` (R25): Claude Code projects and Antigravity
+/// brain transcripts (never `.gemini/antigravity-cli/antigravity-oauth-token` or `.gemini/config`).
+const ADMITTED_PREFIXES: [&str; 4] = [
+    ".claude/projects/",
+    ".gemini/antigravity-cli/brain/",
+    ".gemini/antigravity/brain/",
+    ".gemini/antigravity-ide/brain/",
+];
+/// A session record whose words count as verified (R25): `<home>/.claude/projects/` or
+/// `<home>/.gemini/antigravity{,-cli,-ide}/brain/` and one or more components, none empty, `.` or
+/// `..`, no control character, at most 400 bytes. `<home>` is the port's (the passwd entry of the
+/// effective user), not `HOME` or `CLAUDE_CONFIG_DIR`; the string is compared, no link is
+/// resolved; without a home nothing is admitted.
 fn admitted(s: &impl System, path: &str) -> bool {
     let Some(home) = s.home() else {
         return false;
@@ -191,13 +204,19 @@ fn admitted(s: &impl System, path: &str) -> bool {
     let Some(home) = home.to_str() else {
         return false;
     };
-    let dir = format!("{}/.claude/projects/", home.trim_end_matches('/'));
-    path.len() <= 400
-        && !path.chars().any(char::is_control)
-        && path.strip_prefix(&dir).is_some_and(|rest| {
-            rest.split('/')
-                .all(|c| !c.is_empty() && c != "." && c != "..")
+    if path.len() > 400 || path.chars().any(char::is_control) {
+        return false;
+    }
+    let home = home.trim_end_matches('/');
+    ADMITTED_PREFIXES.iter().any(|rel| {
+        let dir = format!("{home}/{rel}");
+        path.strip_prefix(&dir).is_some_and(|rest| {
+            !rest.is_empty()
+                && rest
+                    .split('/')
+                    .all(|c| !c.is_empty() && c != "." && c != "..")
         })
+    })
 }
 fn require_none(r: &Value, k: &str) -> Result<(), Failure> {
     r.get(k).map_or(Ok(()), |_| Err(bad(k)))
@@ -529,40 +548,266 @@ pub fn text(v: &Value) -> String {
 /// The reading the hook stores: no agent has read the message yet.
 const HOOK_READING: &str =
     "Recorded by the hook of the CLI; kind and reading are not yet an agent's.";
-/// A hook's input (R26): one object with a string `hook_event_name` and no `op`.
+/// A hook's input (R26): one object with a string `hook_event_name` (Claude Code) or
+/// `hookEventName` (Antigravity) and no `op`.
 pub fn is_hook(r: &Value) -> bool {
-    r.get("op").is_none() && r.get("hook_event_name").is_some_and(Value::is_string)
+    r.get("op").is_none()
+        && (r.get("hook_event_name").is_some_and(Value::is_string)
+            || r.get("hookEventName").is_some_and(Value::is_string))
 }
-/// The hook form (R26 to R29): the one line it prints, or none. It never ends as a refusal.
+/// The hook form (R26 to R30): the one line it prints, or none. It never ends as a refusal.
 pub fn hook(s: &mut impl System, store: Option<&str>, r: &Value) -> Option<String> {
-    let event = r["hook_event_name"].as_str()?;
+    if let Some(event) = r["hook_event_name"].as_str() {
+        let remote = match crate::client::resolve(s, store) {
+            Ok(endpoint) => endpoint,
+            Err(f) => {
+                return (event == "UserPromptSubmit").then(|| {
+                    let path = r["transcript_path"].as_str().filter(|p| admitted(s, p));
+                    let record =
+                        path.map_or(String::new(), |p| format!("; its session record is {p}"));
+                    let code = store::code(&f);
+                    format!(
+                        "ap request: not recorded by the hook ({code}). If this message is the user's, record it \
+                         with ap request{record}."
+                    )
+                });
+            }
+        };
+        return match (event, remote) {
+            ("UserPromptSubmit", Some(ep)) => {
+                let mut transport = crate::client::Transport::new(s, ep);
+                Some(prompt_hook(&mut transport, store, r))
+            }
+            ("UserPromptSubmit", None) => Some(prompt_hook(s, store, r)),
+            ("Stop", Some(ep)) => {
+                let mut transport = crate::client::Transport::new(s, ep);
+                stop_hook(&mut transport, store, r)
+            }
+            ("Stop", None) => stop_hook(s, store, r),
+            _ => None,
+        };
+    }
+    let event = r["hookEventName"].as_str()?;
+    if !matches!(event, "PreInvocation" | "Stop") {
+        return None;
+    }
     let remote = match crate::client::resolve(s, store) {
         Ok(endpoint) => endpoint,
         Err(f) => {
-            return (event == "UserPromptSubmit").then(|| {
-                let path = r["transcript_path"].as_str().filter(|p| admitted(s, p));
-                let record = path.map_or(String::new(), |p| format!("; its session record is {p}"));
-                let code = store::code(&f);
-                format!(
-                    "ap request: not recorded by the hook ({code}). If this message is the user's, record it \
-                     with ap request{record}."
-                )
-            });
+            return match event {
+                "PreInvocation" => {
+                    let path = r["transcriptPath"].as_str().filter(|p| admitted(s, p));
+                    let record =
+                        path.map_or(String::new(), |p| format!("; its session record is {p}"));
+                    let code = store::code(&f);
+                    Some(agy_inject_notice(&format!(
+                        "ap request: not recorded by the hook ({code}). If this message is the user's, record it \
+                         with ap request{record}."
+                    )))
+                }
+                "Stop" => Some("{}".to_owned()),
+                _ => None,
+            };
         }
     };
     match (event, remote) {
-        ("UserPromptSubmit", Some(ep)) => {
+        ("PreInvocation", Some(ep)) => {
             let mut transport = crate::client::Transport::new(s, ep);
-            Some(prompt_hook(&mut transport, store, r))
+            Some(agy_prompt_hook(&mut transport, store, r))
         }
-        ("UserPromptSubmit", None) => Some(prompt_hook(s, store, r)),
+        ("PreInvocation", None) => Some(agy_prompt_hook(s, store, r)),
         ("Stop", Some(ep)) => {
             let mut transport = crate::client::Transport::new(s, ep);
-            stop_hook(&mut transport, store, r)
+            Some(agy_stop_hook(&mut transport, store, r))
         }
-        ("Stop", None) => stop_hook(s, store, r),
+        ("Stop", None) => Some(agy_stop_hook(s, store, r)),
         _ => None,
     }
+}
+/// Wraps a notice string into Antigravity's `PreInvocation` `injectSteps` JSON output.
+fn agy_inject_notice(message: &str) -> String {
+    json!({"injectSteps": [{"systemMessage": {"systemMessage": message}}]}).to_string()
+}
+/// Antigravity `PreInvocation` (R30): records `lastUserInput` once per `(conversationId, lastUserInput)`
+/// (or per verified `(conversationId, at, lastUserInput)`), returning `{}` on skip or deduplication.
+fn agy_prompt_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> String {
+    let path = r["transcriptPath"].as_str().filter(|p| admitted(s, p));
+    match agy_prompt_recorded(s, store, r, path) {
+        Ok(None) => "{}".to_owned(),
+        Ok(Some((key, Some(at)))) => {
+            let path_json = serde_json::to_string(path.unwrap_or_default()).unwrap_or_default();
+            agy_inject_notice(&format!(
+                "ap request: recorded {key} (verified, unrouted) by the hook. Do not record this message again: \
+                 route it (op route, request {key}), or supersede it with your kind and reading and \
+                 \"words_from\":{{\"record\":{path_json},\"at\":\"{at}\"}}."
+            ))
+        }
+        Ok(Some((key, None))) => agy_inject_notice(&format!(
+            "ap request: recorded {key} (unverified, unrouted) by the hook. Do not record this message again: \
+             route it (op route, request {key}), or supersede it with your kind and reading."
+        )),
+        Err(code) => {
+            let record = path.map_or(String::new(), |p| format!("; its session record is {p}"));
+            agy_inject_notice(&format!(
+                "ap request: not recorded by the hook ({code}). If this message is the user's, record it \
+                 with ap request{record}."
+            ))
+        }
+    }
+}
+/// Records an Antigravity `PreInvocation` user input: `Ok(None)` when skipped or deduplicated,
+/// `Ok(Some((key, verified_at)))` when newly recorded, `Err(code)` on failure.
+fn agy_prompt_recorded(
+    s: &mut impl System,
+    store: Option<&str>,
+    r: &Value,
+    path: Option<&str>,
+) -> Result<Option<(String, Option<String>)>, String> {
+    let Some(prompt) = r["lastUserInput"].as_str().filter(|p| !p.is_empty()) else {
+        return Ok(None);
+    };
+    if envelope(prompt) || slash_command(prompt) {
+        return Ok(None);
+    }
+    let session =
+        shaped(r, "conversationId", 64, "._:-").map_err(|_| "invalid_input".to_owned())?;
+    let line = path.and_then(|p| {
+        let bytes = s.read(p).ok()?;
+        agy_prompt_line(&bytes, prompt).map(|at| (bytes, at))
+    });
+    let (verified, at, rid) = match line {
+        Some((bytes, at)) => {
+            match from_record(&bytes, &at) {
+                Ok(w) if w == prompt => {}
+                Ok(_) => return Err("words_not_found".to_owned()),
+                Err(f) => return Err(f.code.to_owned()),
+            }
+            let rid = format!(
+                "hook-{}",
+                &digest(format!("agy\n{session}\n{at}\n{prompt}").as_bytes())[..40]
+            );
+            (true, at, rid)
+        }
+        None => {
+            let secs = s
+                .wall()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let at = crate::watch::utc(secs)[..19].to_owned();
+            let rid = format!(
+                "hook-{}",
+                &digest(format!("agy\n{session}\n{prompt}").as_bytes())[..40]
+            );
+            (false, at, rid)
+        }
+    };
+    let (text, truncated) = bound(prompt.to_owned());
+    let w = Words {
+        text,
+        verified,
+        truncated,
+        record: verified.then(|| path.unwrap_or_default().to_owned()),
+        said_at: format!("{at}Z"),
+    };
+    let topic = agy_hook_topic(s, r);
+    let p = params(&w, (HOOK_READING, "order", &topic), session, Some("agy"));
+    let actor = Actor {
+        agent: "hook",
+        session,
+        role: "lead",
+    };
+    let applied = match store::record_request(s, store, &actor, format!("{rid}-record"), p) {
+        Ok(a) => a,
+        Err(f) => {
+            let code = store::code(&f);
+            // Same (conversationId, lastUserInput) already recorded in an earlier second of the same turn.
+            if code == "request_id_reused" {
+                return Ok(None);
+            }
+            return Err(code);
+        }
+    };
+    if applied.outcome != "applied" {
+        // Deduplicated: already recorded on an earlier invocation of this turn.
+        return Ok(None);
+    }
+    let key = applied
+        .created()
+        .and_then(|i| i["native_key"].as_str())
+        .ok_or_else(|| "store_answer_unreadable".to_owned())?
+        .to_owned();
+    let back = read_back(s, store, (&topic, &w.said_at), &key).map_err(|f| store::code(&f))?;
+    if back["words"].as_str() != Some(w.text.as_str()) {
+        return Err("readback_differs".to_owned());
+    }
+    Ok(Some((key, verified.then_some(at))))
+}
+/// The second (`YYYY-MM-DDTHH:MM:SS`) of the last `USER_INPUT` line in an Antigravity
+/// `transcript.jsonl` whose `content` equals `prompt`.
+fn agy_prompt_line(bytes: &[u8], prompt: &str) -> Option<String> {
+    let mut found = None;
+    for line in bytes.split(|b| *b == b'\n') {
+        let Ok(v) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        if v["type"] == "USER_INPUT"
+            && (v["source"].is_null() || v["source"] == "USER_EXPLICIT")
+            && v["content"].as_str() == Some(prompt)
+        {
+            found = Some(v["created_at"].clone());
+        }
+    }
+    let time = found?;
+    let at = time.as_str()?.as_bytes().get(..19)?;
+    let at = std::str::from_utf8(at).ok().filter(|a| utc(a, false))?;
+    Some(at.to_owned())
+}
+/// The topic of an Antigravity hook request: `cwd`, else first entry of `workspacePaths`, else `hook`.
+fn agy_hook_topic(s: &impl System, r: &Value) -> String {
+    if r["cwd"].as_str().is_some() {
+        return hook_topic(s, r);
+    }
+    if let Some(ws) = r["workspacePaths"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(Value::as_str)
+    {
+        return hook_topic(s, &json!({"cwd": ws}));
+    }
+    "hook".to_owned()
+}
+/// Antigravity `Stop` (R30): emits `{"decision":"continue","reason":...}` once when unrouted
+/// requests exist for `conversationId`; `{}` when `continuationActive` is true, none exist, or on error.
+fn agy_stop_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> String {
+    if r["continuationActive"] == true {
+        return "{}".to_owned();
+    }
+    let Some(session) = r["conversationId"].as_str().filter(|id| !id.is_empty()) else {
+        return "{}".to_owned();
+    };
+    let eq = |k: &str, v: &str| json!({"eq": [k, v]});
+    let all = vec![eq("route", "unrouted"), eq("status", "current")];
+    let Ok(mut found) = store::search(s, store, "request", all) else {
+        return "{}".to_owned();
+    };
+    found.retain(|(_, f)| f["session"] == session);
+    if found.is_empty() {
+        return "{}".to_owned();
+    }
+    found.sort_by_key(|o| {
+        (
+            o.1["said_at"].as_str().unwrap_or_default().to_owned(),
+            o.0.clone(),
+        )
+    });
+    let keys: Vec<&str> = found.iter().take(5).map(|o| o.0.as_str()).collect();
+    let reason = format!(
+        "ap request: {} unrouted request(s) of this session: {}. Route each (op route) or set it aside, \
+         then end the turn.",
+        found.len(),
+        keys.join(", ")
+    );
+    json!({"decision": "continue", "reason": reason}).to_string()
 }
 /// `UserPromptSubmit` (R27): the prompt recorded, verified or not, or why it is not.
 fn prompt_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> String {

@@ -5477,7 +5477,9 @@ fn r60_key_form_of_the_command_reads_no_standard_input() {
         let mut child = Command::new(env!("CARGO_BIN_EXE_ap"))
             .args(args)
             .env_remove("ONT_ROLE")
+            .env_remove("AP_SESSION_ID")
             .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("AGY_CONVERSATION_ID")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -5517,4 +5519,51 @@ fn r60_key_form_of_the_command_reads_no_standard_input() {
     ] {
         assert!(help.contains(form), "{help}");
     }
+}
+
+// spec: specs/ap/unit.md#R60
+#[test]
+fn r60_neutral_session_env_precedence_ap_over_claude_over_agy() {
+    let mut f = F::new();
+    yes(&mut f, &["add"], added("u-sess"));
+    f.objects.get_mut(&k("unit", "u-sess")).unwrap()["state"] = json!("merged");
+
+    // 1. AGY_CONVERSATION_ID alone works when AP_SESSION_ID and CLAUDE_CODE_SESSION_ID are absent.
+    f.env = vec![("AGY_CONVERSATION_ID".into(), "agy-conv-1".into())];
+    f.calls.clear();
+    let raw = keyed(&mut f, &["used", "u-sess", "--evidence", "ev1"]).unwrap();
+    let v: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(v["unit"], "u-sess");
+    assert_eq!(f.applies()[0]["session"], "agy-conv-1");
+
+    // 2. CLAUDE_CODE_SESSION_ID wins over AGY_CONVERSATION_ID.
+    f.objects.get_mut(&k("unit", "u-sess")).unwrap()["used_at"] = Value::Null;
+    f.env = vec![
+        ("AGY_CONVERSATION_ID".into(), "agy-conv-1".into()),
+        ("CLAUDE_CODE_SESSION_ID".into(), "claude-sess-2".into()),
+    ];
+    f.calls.clear();
+    let _ = keyed(&mut f, &["used", "u-sess", "--evidence", "ev2"]).unwrap();
+    assert_eq!(f.applies()[0]["session"], "claude-sess-2");
+
+    // 3. AP_SESSION_ID wins over both CLAUDE_CODE_SESSION_ID and AGY_CONVERSATION_ID.
+    f.objects.get_mut(&k("unit", "u-sess")).unwrap()["used_at"] = Value::Null;
+    f.env = vec![
+        ("AGY_CONVERSATION_ID".into(), "agy-conv-1".into()),
+        ("CLAUDE_CODE_SESSION_ID".into(), "claude-sess-2".into()),
+        ("AP_SESSION_ID".into(), "ap-neutral-3".into()),
+    ];
+    f.calls.clear();
+    let _ = keyed(&mut f, &["used", "u-sess", "--evidence", "ev3"]).unwrap();
+    assert_eq!(f.applies()[0]["session"], "ap-neutral-3");
+
+    // 4. Explicit --session wins over AP_SESSION_ID.
+    f.objects.get_mut(&k("unit", "u-sess")).unwrap()["used_at"] = Value::Null;
+    f.calls.clear();
+    let _ = keyed(
+        &mut f,
+        &["used", "u-sess", "--evidence", "ev4", "--session", "flag-4"],
+    )
+    .unwrap();
+    assert_eq!(f.applies()[0]["session"], "flag-4");
 }

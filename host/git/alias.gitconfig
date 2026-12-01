@@ -13,7 +13,8 @@ case \"$n\" in \
 ws-*|ap-*|ont-*|mem-*) ;; \
 *) echo 'task-new: invalid name' >&2; return 1;; \
 esac; \
-root=${AGENTS_WORK_ROOT:-/home/palantirkc/work}; \
+root=${AGENTS_WORK_ROOT:-${AP_WORKSPACE_ROOT:+${AP_WORKSPACE_ROOT%/}/work}}; \
+root=${root:-/home/palantirkc/work}; \
 remote=${AGENTS_TASK_REMOTE:-https://github.com/park-kyungchan/agent-vps-program.git}; \
 dir=$root/$n; \
 if [ -e \"$dir\" ] || [ -L \"$dir\" ]; then echo 'task-new: exists' >&2; return 1; fi; \

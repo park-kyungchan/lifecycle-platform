@@ -569,6 +569,9 @@ impl<S: System> System for Transport<'_, S> {
     fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
         self.inner.read(path)
     }
+    fn workspace_root(&self) -> PathBuf {
+        self.inner.workspace_root()
+    }
     fn work_root(&self) -> PathBuf {
         self.inner.work_root()
     }

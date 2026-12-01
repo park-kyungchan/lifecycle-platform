@@ -150,23 +150,14 @@ impl Runtime {
     fn unbuilt(self) -> &'static [&'static str] {
         match self {
             Self::Claude => &[],
-            Self::Agy => &[
-                "skills",
-                "memory",
-                "integration",
-                "compact_window",
-                "answer_schema",
-            ],
+            Self::Agy => &["skills", "memory", "integration", "answer_schema"],
         }
     }
-    /// The roles this runtime builds: an `agy` stage no writer (its `HOME` is
-    /// its own home, so `ap run` hands it the toolchain's paths by variables, R47); a page's writer
-    /// runs on Claude alone (R53).
-    fn role_ok(self, role: &str) -> bool {
-        match self {
-            Self::Claude => true,
-            Self::Agy => matches!(role, "reviewer" | "implementer" | "fixer"),
-        }
+    /// The roles this runtime builds: both Claude and `agy` run every stage role
+    /// (`reviewer`, `implementer`, `fixer`, `writer`; verifier via `reviewer` + `ont_role`)
+    /// under `bwrap` confinement (R47, R53).
+    fn role_ok(self, _role: &str) -> bool {
+        true
     }
     fn typed_answer(self) -> bool {
         match self {
@@ -265,6 +256,8 @@ struct Request {
     spent: Option<[u64; 4]>,
     /// The compaction window the stated `CLAUDE_CODE_AUTO_COMPACT_WINDOW` gets (a Claude stage).
     compact_window: Option<u64>,
+    /// True when an `agy` request supplied `compact_window` (accepted as warn/no-op).
+    compact_window_ignored: bool,
     /// An `agy` stage: the prompt's text, the one argument that carries it.
     argument: String,
     /// An `agy` stage on a resume: the home of the record, where the conversation lives.
@@ -311,9 +304,14 @@ const SHOWN: &str = "~/.config/gh";
 impl Limits {
     /// The paths of the hidden list that exist now and are equal to, inside or hold the target of
     /// a bind of the launch (`targets`), but the one `show` names (R10).
-    fn hidden(&self, work_root: &Path, targets: &[String]) -> Vec<(String, bool)> {
+    fn hidden(
+        &self,
+        work_root: &Path,
+        workspace_root: &Path,
+        targets: &[String],
+    ) -> Vec<(String, bool)> {
         let shown = Path::new(&self.home).join(&SHOWN[2..]);
-        let mut hidden = hidden_now(&self.home, work_root);
+        let mut hidden = hidden_now(&self.home, work_root, workspace_root);
         hidden.retain(|(p, _)| !self.show || Path::new(p) != shown);
         hidden.retain(|(p, _)| targets.iter().any(|t| related(p, t)));
         hidden
@@ -369,7 +367,18 @@ impl Limits {
     }
 }
 /// The hidden list's paths under the home, in the list's order (R10).
-const HIDDEN_HOME: [&str; 4] = [".config/gh", ".git-credentials", ".netrc", ".ssh"];
+const HIDDEN_HOME: [&str; 7] = [
+    ".config/gh",
+    ".git-credentials",
+    ".netrc",
+    ".ssh",
+    ".gnupg",
+    ".google_authenticator",
+    ".gemini",
+];
+/// Additional home secret paths hidden from acceptance checks and non-account request paths
+/// (never an `agy` account or `write`/`read_only`/`scratch`/`cwd`).
+const HIDDEN_EXTRA_HOME: [&str; 3] = [".claude", ".claude-api", ".claude.json"];
 /// The hidden list's host paths, after those under the home (R10).
 const HIDDEN_HOST: [&str; 8] = [
     "/etc/agent-platform/credentials",
@@ -383,6 +392,45 @@ const HIDDEN_HOST: [&str; 8] = [
 ];
 /// The hidden list's last entry is every name under the work root that begins with this (`edu-*`).
 const HIDDEN_PREFIX: &[u8] = b"edu-";
+/// The private directory under the workspace root (`<workspace_root>/private`), hidden alongside `edu-*`.
+const PRIVATE_DIR: &str = "private";
+/// Effective workspace root for `s`: respects `System::work_root()` overrides in tests whose
+/// `work_root` ends in `/work` without overriding `workspace_root`.
+fn effective_workspace_root(s: &impl System) -> PathBuf {
+    let work = s.work_root();
+    if work.file_name().is_some_and(|n| n == "work")
+        && let Some(parent) = work.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        return parent.to_path_buf();
+    }
+    s.workspace_root()
+}
+/// Canonicalizes `path`, or its longest existing ancestor plus remaining tail components, so a
+/// symlink bridge (such as `/home/palantirkc -> /root/workspace`) cannot bypass `in_hidden()`.
+fn resolve_for_check(path: &Path) -> PathBuf {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return real;
+    }
+    let mut tail = vec![];
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(mut real) = std::fs::canonicalize(parent) {
+            for part in tail.into_iter().rev() {
+                real.push(part);
+            }
+            return real;
+        }
+        if parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
 /// The fixed paths of the hidden list, `~` replaced by `home`, in the list's order (R10).
 fn hidden_fixed(home: &str) -> Vec<String> {
     let at = |rel: &str| Path::new(home).join(rel).to_string_lossy().into_owned();
@@ -390,22 +438,67 @@ fn hidden_fixed(home: &str) -> Vec<String> {
         .chain(HIDDEN_HOST.iter().map(|p| (*p).to_owned()))
         .collect()
 }
-/// Whether `p` is equal to or inside a path of the hidden list, by its components as written:
-/// a fixed path, or a name under the work root that the pattern `edu-*` matches (R1, R10).
-fn in_hidden(p: &str, home: &str, work_root: &Path) -> bool {
-    let p = Path::new(p);
-    let pattern = p
-        .strip_prefix(work_root)
-        .ok()
-        .and_then(|r| r.components().next());
-    let pattern =
-        matches!(pattern, Some(Component::Normal(n)) if n.as_bytes().starts_with(HIDDEN_PREFIX));
-    pattern || hidden_fixed(home).iter().any(|h| p.starts_with(h))
+/// Whether `p` is equal to or inside a path of the hidden list, checked both as written and after
+/// resolving symlinks through `resolve_for_check`: a fixed path, `<workspace_root>/private`, or a
+/// name under the work root that `edu-*` matches (R1, R10).
+fn in_hidden(p: &str, home: &str, work_root: &Path, workspace_root: &Path) -> bool {
+    let raw_p = Path::new(p);
+    let real_p = resolve_for_check(raw_p);
+    let candidates = [raw_p, real_p.as_path()];
+
+    let real_work = resolve_for_check(work_root);
+    let work_roots = [work_root, real_work.as_path()];
+    let is_edu = candidates.iter().any(|cand| {
+        work_roots.iter().any(|wr| {
+            let first = cand
+                .strip_prefix(wr)
+                .ok()
+                .and_then(|r| r.components().next());
+            matches!(first, Some(Component::Normal(n)) if n.as_bytes().starts_with(HIDDEN_PREFIX))
+        })
+    });
+    if is_edu {
+        return true;
+    }
+
+    let priv_raw = workspace_root.join(PRIVATE_DIR);
+    let priv_real = resolve_for_check(&priv_raw);
+    if candidates
+        .iter()
+        .any(|cand| cand.starts_with(&priv_raw) || cand.starts_with(&priv_real))
+    {
+        return true;
+    }
+
+    let real_home = resolve_for_check(Path::new(home));
+    let real_home_s = lossy(&real_home);
+    let fixed: Vec<String> = hidden_fixed(home)
+        .into_iter()
+        .chain(hidden_fixed(&real_home_s))
+        .collect();
+    candidates
+        .iter()
+        .any(|cand| fixed.iter().any(|h| cand.starts_with(h)))
+}
+/// Whether `p` is equal to or inside an extra home secret directory (`.claude`, `.claude-api`,
+/// `.claude.json`), for non-account request paths and acceptance checks.
+fn in_hidden_extra_home(p: &str, home: &str) -> bool {
+    let raw_p = Path::new(p);
+    let real_p = resolve_for_check(raw_p);
+    let real_home = resolve_for_check(Path::new(home));
+    let homes = [Path::new(home), real_home.as_path()];
+    [raw_p, real_p.as_path()].iter().any(|cand| {
+        homes.iter().any(|h| {
+            HIDDEN_EXTRA_HOME
+                .iter()
+                .any(|rel| cand.starts_with(h.join(rel)))
+        })
+    })
 }
 /// The paths of the hidden list that exist now, each with whether it is a directory (a link
-/// followed): the fixed paths in the list's order, then the names under the work root that begin
-/// with `edu-`, by name (R10).
-fn hidden_now(home: &str, work_root: &Path) -> Vec<(String, bool)> {
+/// followed): the fixed paths in the list's order, then `<workspace_root>/private` when present,
+/// then the names under the work root that begin with `edu-`, by name (R10).
+fn hidden_now(home: &str, work_root: &Path, workspace_root: &Path) -> Vec<(String, bool)> {
     let mut edu: Vec<PathBuf> = std::fs::read_dir(work_root)
         .into_iter()
         .flatten()
@@ -415,8 +508,10 @@ fn hidden_now(home: &str, work_root: &Path) -> Vec<(String, bool)> {
         .collect();
     edu.sort();
     let edu = edu.iter().map(|p| p.to_string_lossy().into_owned());
+    let private = std::iter::once(lossy(&workspace_root.join(PRIVATE_DIR)));
     hidden_fixed(home)
         .into_iter()
+        .chain(private)
         .chain(edu)
         .filter_map(|p| {
             let dir = std::fs::metadata(&p).ok()?.is_dir();
@@ -424,12 +519,95 @@ fn hidden_now(home: &str, work_root: &Path) -> Vec<(String, bool)> {
         })
         .collect()
 }
-/// The `bwrap` words that hide the paths of the hidden list that exist now, all of them (nothing
-/// shown): the view of an acceptance check (`specs/ap/run-limits.md` R12). None without a passwd
-/// entry for this user (R10).
-pub(crate) fn hidden_words(s: &impl System) -> Option<Vec<String>> {
+/// The allow-list `bwrap` command for an acceptance check (`specs/ap/run-limits.md` R12):
+/// unshares user, pid and net namespaces, disables nested userns, builds the root from nothing
+/// with explicit read-only binds (`/usr`, `VIEW_TOP`, `VIEW_ETC`, `VIEW_HOME`, `BUILD_LOCK`,
+/// corpus, bun cache, linked Git dirs), binds `dir` read-write with `dir/.git` read-only, overlays
+/// any related hidden path (including `.claude*`, `.gemini`, `.ssh`, `.gnupg`,
+/// `.google_authenticator`, `/etc/agent-platform/credentials`, `private/`, `edu-*`), remounts `/`
+/// read-only, and drops all capabilities. None without a passwd entry for this user (R10).
+pub(crate) fn check_view(s: &impl System, dir: &str) -> Option<Vec<String>> {
     let home = s.home()?.to_string_lossy().into_owned();
-    Some(hiding(&hidden_now(&home, &s.work_root())))
+    let work_root = s.work_root();
+    let workspace_root = effective_workspace_root(s);
+    let env = s.environment();
+    let mut v = View::default();
+    v.words.extend(args(&["--tmpfs", "/tmp"]));
+    v.bind_present("/usr");
+    for p in VIEW_TOP {
+        match top_words(p) {
+            words if words.first().is_some_and(|w| w == "--ro-bind") => v.bind(p, p),
+            words => v.words.extend(words),
+        }
+    }
+    for name in VIEW_ETC {
+        v.bind_present(&format!("/etc/{name}"));
+    }
+    let at_home = |rel: &str| lossy(&Path::new(&home).join(rel));
+    for rel in VIEW_HOME {
+        v.bind_present(&at_home(rel));
+    }
+    v.bind_present(BUILD_LOCK);
+    if let Some(corpus) = corpus_shown(&workspace_root, &home, &work_root) {
+        v.bind(&corpus, &corpus);
+    }
+    if let Some(cache) = bun_cache_shown(&env, &home, &work_root, &workspace_root) {
+        v.bind(&cache, &cache);
+    }
+    let real_dir = std::fs::canonicalize(dir).ok();
+    for p in git_dirs(dir) {
+        if p == dir || real_dir.as_ref().is_some_and(|r| lossy(r) == p) {
+            continue;
+        }
+        v.bind(&p, &p);
+    }
+
+    let mut targets = v.targets.clone();
+    targets.push(dir.to_owned());
+    let mut hidden = hidden_now(&home, &work_root, &workspace_root);
+    for rel in HIDDEN_EXTRA_HOME {
+        let p = at_home(rel);
+        if let Ok(m) = std::fs::metadata(&p) {
+            hidden.push((p, m.is_dir()));
+        }
+    }
+    hidden.retain(|(p, _)| targets.iter().any(|t| related(p, t)));
+
+    let git = format!("{dir}/.git");
+    let mut words = args(&[
+        BWRAP,
+        "--unshare-user",
+        "--disable-userns",
+        "--unshare-pid",
+        "--unshare-net",
+    ]);
+    words.extend(v.words);
+    words.extend(args(&[
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--ro-bind",
+        "/proc/sys",
+        "/proc/sys",
+        "--bind",
+        dir,
+        dir,
+    ]));
+    if Path::new(&git).symlink_metadata().is_ok() {
+        words.extend(args(&["--ro-bind", &git, &git]));
+    }
+    words.extend(hiding(&hidden));
+    words.extend(args(&[
+        "--remount-ro",
+        "/",
+        "--cap-drop",
+        "ALL",
+        "--chdir",
+        dir,
+        "--",
+    ]));
+    Some(words)
 }
 /// Whether one path is equal to or inside the other, by components as written (R10).
 fn related(a: &str, b: &str) -> bool {
@@ -485,6 +663,8 @@ const VIEW_HOME: [&str; 5] = [
 /// The host's build lock (`specs/ap/check.md` R5's default), which the stage's `ap check` takes
 /// (R16 (f)).
 const BUILD_LOCK: &str = "/var/lib/agent-platform/build.lock";
+/// The host's default offline Bun cache directory (`p04-03`), bound read-only when present.
+pub(crate) const BUN_CACHE_DEFAULT: &str = "/var/lib/agent-platform/bun-cache";
 /// The policy file without `AP_POLICY_FILE` (`specs/ap/policy.md` R1; R16 (i)).
 const POLICY_DEFAULT: &str = "/etc/agent-platform/policy.json";
 /// The store's directory (`specs/ap/deliver.md` R37): no policy file inside it is shown (R16 (i)).
@@ -496,6 +676,7 @@ struct View {
     words: Vec<String>,
     sources: Vec<String>,
     targets: Vec<String>,
+    bun_cache: Option<String>,
 }
 impl View {
     fn bind(&mut self, source: &str, target: &str) {
@@ -520,11 +701,60 @@ fn variable<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .find(|(k, _)| k == name)
         .map(|(_, v)| v.as_str())
 }
+/// The reference corpus directory under the workspace root (`<workspace_root>/external/reference-docs`),
+/// bound read-only when present (`lead-stage-limits-hide-skills`).
+fn corpus_shown(workspace_root: &Path, home: &str, work_root: &Path) -> Option<String> {
+    let path = workspace_root.join("external/reference-docs");
+    if !std::fs::metadata(&path).ok()?.is_dir() {
+        return None;
+    }
+    let resolved = std::fs::canonicalize(&path).ok()?;
+    let p_str = lossy(&path);
+    let r_str = lossy(&resolved);
+    let barred = |s: &str, p: &Path| {
+        in_hidden(s, home, work_root, workspace_root)
+            || in_hidden_extra_home(s, home)
+            || p.starts_with(STORE_DIR)
+            || p.starts_with("/etc")
+    };
+    (!barred(&p_str, &path) && !barred(&r_str, &resolved)).then_some(p_str)
+}
+/// The offline Bun cache directory (`AP_BUN_CACHE` when set and non-empty, else `BUN_CACHE_DEFAULT`),
+/// bound read-only when it is an existing directory and not in a barred location (`p04-03`).
+fn bun_cache_shown(
+    env: &[(String, String)],
+    home: &str,
+    work_root: &Path,
+    workspace_root: &Path,
+) -> Option<String> {
+    let p = variable(env, "AP_BUN_CACHE")
+        .filter(|p| !p.is_empty())
+        .unwrap_or(BUN_CACHE_DEFAULT);
+    let path = Path::new(p);
+    if !path.is_absolute() || !std::fs::metadata(path).ok()?.is_dir() {
+        return None;
+    }
+    let resolved = std::fs::canonicalize(path).ok()?;
+    let r_str = lossy(&resolved);
+    let barred = |s: &str, x: &Path| {
+        in_hidden(s, home, work_root, workspace_root)
+            || in_hidden_extra_home(s, home)
+            || x.starts_with(STORE_DIR)
+            || x.starts_with("/etc")
+    };
+    (!barred(p, path) && !barred(&r_str, &resolved)).then(|| p.to_owned())
+}
 /// The stage's root, built from nothing (R16): a `/tmp` of its own, `/usr` and its links, the
-/// fixed names of `/etc`, the toolchain of the home, the CLI's program, the build lock, the
-/// working directory with its Git directories, the door, the policy file, and the state of `gh`
-/// when `show` names it.
-fn view(q: &Request, l: &Limits, work_root: &Path, hooks: Option<&Path>) -> View {
+/// fixed names of `/etc`, the toolchain and skills of the home, the CLI's program, the build lock,
+/// the working directory with its Git directories, the door, the policy file, the state of `gh`
+/// when `show` names it, the reference corpus and offline bun cache when present.
+fn view(
+    q: &Request,
+    l: &Limits,
+    work_root: &Path,
+    workspace_root: &Path,
+    hooks: Option<&Path>,
+) -> View {
     let mut v = View::default();
     v.words.extend(args(&["--tmpfs", "/tmp"]));
     v.bind_present("/usr");
@@ -549,7 +779,7 @@ fn view(q: &Request, l: &Limits, work_root: &Path, hooks: Option<&Path>) -> View
         v.bind(&p, &p);
     }
     v.bind_present(&crate::door::path_of(&l.scratch));
-    if let Some(p) = policy_shown(&q.base_env, &l.home, work_root) {
+    if let Some(p) = policy_shown(&q.base_env, &l.home, work_root, workspace_root) {
         v.bind(&p, &p);
     }
     if l.show {
@@ -559,6 +789,15 @@ fn view(q: &Request, l: &Limits, work_root: &Path, hooks: Option<&Path>) -> View
     if let Some(hooks) = hooks {
         let script = Path::new(&l.scratch).join("hooks/pre-commit");
         v.bind(&lossy(&script), &lossy(&hooks.join("pre-commit")));
+    }
+    // (l): reference corpus (`<workspace_root>/external/reference-docs`) read-only when present.
+    if let Some(corpus) = corpus_shown(workspace_root, &l.home, work_root) {
+        v.bind(&corpus, &corpus);
+    }
+    // (m): offline Bun cache read-only when present (`p04-03`).
+    if let Some(cache) = bun_cache_shown(&q.base_env, &l.home, work_root, workspace_root) {
+        v.bind(&cache, &cache);
+        v.bun_cache = Some(cache);
     }
     v
 }
@@ -651,7 +890,12 @@ fn gitdir(dot: &Path, cwd: &str) -> Option<PathBuf> {
 /// when set and not empty, else the default), when it is a regular file and neither the path as
 /// written nor the file it resolves to is a hidden path or inside one, inside the store's
 /// directory, or under `/etc` but the default (R16 (i)).
-fn policy_shown(env: &[(String, String)], home: &str, work_root: &Path) -> Option<String> {
+fn policy_shown(
+    env: &[(String, String)],
+    home: &str,
+    work_root: &Path,
+    workspace_root: &Path,
+) -> Option<String> {
     let p = variable(env, "AP_POLICY_FILE")
         .filter(|p| !p.is_empty())
         .unwrap_or(POLICY_DEFAULT);
@@ -661,7 +905,9 @@ fn policy_shown(env: &[(String, String)], home: &str, work_root: &Path) -> Optio
     }
     let resolved = std::fs::canonicalize(path).ok()?;
     let barred = |x: &Path| {
-        in_hidden(&lossy(x), home, work_root)
+        let xs = lossy(x);
+        in_hidden(&xs, home, work_root, workspace_root)
+            || in_hidden_extra_home(&xs, home)
             || x.starts_with(STORE_DIR)
             || (x.starts_with("/etc") && x != Path::new(POLICY_DEFAULT))
     };
@@ -881,11 +1127,17 @@ fn scratch(
     let home = s.home().map(|h| h.to_string_lossy().into_owned());
     let home = home.ok_or_else(|| error("limits_unavailable", "limits"))?;
     let root = s.work_root();
+    let workspace_root = effective_workspace_root(s);
     let hidden = (accounts.iter().map(String::as_str))
         .chain([cwd, p.as_str()])
         .chain(writes.iter().copied())
         .chain(paired.iter().map(String::as_str))
-        .any(|a| in_hidden(a, &home, &root));
+        .any(|a| in_hidden(a, &home, &root, &workspace_root))
+        || [cwd, p.as_str()]
+            .into_iter()
+            .chain(writes.iter().copied())
+            .chain(paired.iter().map(String::as_str))
+            .any(|a| in_hidden_extra_home(a, &home));
     require!(!hidden => "invalid_input", "limits");
     let mut given = serde_json::Map::new();
     for k in ["over", "read_only", "show"] {
@@ -935,8 +1187,8 @@ fn make_hook(scratch: &str) -> std::io::Result<()> {
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))
 }
 /// One `mkdir` of the scratch directory that fails when the path exists (mode 0700), then its
-/// `tmp` and `target`, and with `hook` its `hooks/pre-commit`: whether this call made it, and
-/// whether everything was made (R4).
+/// `tmp`, `target` and `fixtures`, and with `hook` its `hooks/pre-commit`: whether this call made
+/// it, and whether everything was made (R4).
 fn make_scratch(scratch: &str, hook: bool) -> (bool, bool) {
     use std::os::unix::fs::DirBuilderExt;
     let mut dirs = std::fs::DirBuilder::new();
@@ -944,9 +1196,10 @@ fn make_scratch(scratch: &str, hook: bool) -> (bool, bool) {
     if dirs.create(scratch).is_err() {
         return (false, false);
     }
-    let made = ["tmp", "target"].map(|d| dirs.create(Path::new(scratch).join(d)).is_ok());
+    let made =
+        ["tmp", "target", "fixtures"].map(|d| dirs.create(Path::new(scratch).join(d)).is_ok());
     let hooked = !hook || make_hook(scratch).is_ok();
-    (true, made == [true, true] && hooked)
+    (true, made == [true, true, true] && hooked)
 }
 /// Removes the scratch directory this call made: only a directory that is not a link, and
 /// nothing through a link inside it (`remove_dir_all` does not follow one) (R8).
@@ -1265,22 +1518,16 @@ fn written(path: &str, before: &Value) -> bool {
         && (now["sha256"] != before["sha256"] || now["modified"] != before["modified"])
 }
 fn request(s: &mut impl System, r: &Value) -> Result<Request, Failure> {
-    request_at(s, r, true, true)
+    request_at(s, r, true)
 }
 /// Every check of a request but those that need its `cwd` to exist: for a caller that admits a
 /// stage before the stage's worktree exists (`ap unit`).
 pub(crate) fn admit_stage(s: &mut impl System, r: &Value) -> Result<(), Failure> {
-    request_at(s, r, false, false).map(|_| ())
+    request_at(s, r, false).map(|_| ())
 }
-/// `at_cwd`: the stage's `cwd` is checked as it exists now; `agy_authors`: an `agy` implementer or
-/// fixer is admitted (R47). A caller of `admit_stage` (`ap unit`'s case and a verifier's look)
-/// admits an `agy` stage as a reviewer alone, as it did before R47 admitted more.
-fn request_at(
-    s: &mut impl System,
-    r: &Value,
-    at_cwd: bool,
-    agy_authors: bool,
-) -> Result<Request, Failure> {
+/// `at_cwd`: the stage's `cwd` is checked as it exists now. Both Claude and `agy` stages are
+/// admitted for every role (`reviewer`, `implementer`, `fixer`, `writer`; verifier via `ont_role`).
+fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, Failure> {
     let object = r
         .as_object()
         .ok_or_else(|| error("invalid_input", "stdin"))?;
@@ -1289,9 +1536,7 @@ fn request_at(
     }
     let runtime = Runtime::of(r.get("runtime")).ok_or_else(|| error("invalid_input", "runtime"))?;
     let role = text(r, "role")?;
-    // Not built for every runtime: some roles (`agy` has no writer) and these members.
     require!(runtime.role_ok(role) => "invalid_input", "role");
-    require!(agy_authors || runtime != Runtime::Agy || role == "reviewer" => "invalid_input", "role");
     if let Some(k) = (runtime.unbuilt().iter()).find(|k| r.get(**k).is_some()) {
         return Err(error("invalid_input", k));
     }
@@ -1334,13 +1579,19 @@ fn request_at(
             .ok_or_else(|| error("invalid_input", "timeout_seconds"))?,
     };
     // An integer of the CLI's range; a fraction or an exponent is no integer here (as for timeout).
-    let compact_window = match r.get("compact_window") {
-        None => None,
-        Some(v) => Some(
-            v.as_u64()
+    // On `agy`, `compact_window` is accepted as warn/no-op rather than refused (R47).
+    let (compact_window, compact_window_ignored) = match r.get("compact_window") {
+        None => (None, false),
+        Some(v) => {
+            let n = v
+                .as_u64()
                 .filter(|n| (100_000..=1_000_000).contains(n))
-                .ok_or_else(|| error("invalid_input", "compact_window"))?,
-        ),
+                .ok_or_else(|| error("invalid_input", "compact_window"))?;
+            match runtime {
+                Runtime::Claude => (Some(n), false),
+                Runtime::Agy => (None, true),
+            }
+        }
     };
     let (account, cwd, prompt, out) = (
         path(r, "account")?,
@@ -1639,6 +1890,7 @@ fn request_at(
         memory,
         runtime,
         compact_window,
+        compact_window_ignored,
         argument: argument
             .filter(|_| runtime.prompt_argument())
             .unwrap_or_default(),
@@ -1771,21 +2023,34 @@ fn make_stage_home(home: &Path) -> std::io::Result<()> {
     }
     dirs.create(home)
 }
-/// The two names of a home that the binds of R5 cover: each must be absent or a regular file that is
-/// no link, read without following one (`specs/ap/run-limits.md` R15).
+/// The names of a home that the binds of R5 cover: `.credentials.json` and `CLAUDE.md` must be
+/// absent or a regular file (no link), and `skills` absent or a regular directory (no link), read
+/// without following one (`specs/ap/run-limits.md` R15).
 fn plain_names(home: &Path) -> bool {
-    [CREDENTIALS, "CLAUDE.md"]
-        .iter()
-        .all(|name| match std::fs::symlink_metadata(home.join(name)) {
+    let files_ok = [CREDENTIALS, "CLAUDE.md"].iter().all(|name| {
+        match std::fs::symlink_metadata(home.join(name)) {
             Ok(m) => m.file_type().is_file(),
             Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-        })
+        }
+    });
+    let skills_ok = match std::fs::symlink_metadata(home.join("skills")) {
+        Ok(m) => m.file_type().is_dir(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    files_ok && skills_ok
 }
 /// The `bwrap` words of the home of a launch on `account` (`specs/ap/run-limits.md` R5): each
 /// account of the request hidden by an empty directory, the home bound, with a sign-in the derived
 /// file over its `.credentials.json`, the account's `CLAUDE.md` when it is a regular file (a link
-/// followed), and each account read-only.
-fn home_words(accounts: &[String], account: &str, home: &Path, signed: bool) -> Vec<String> {
+/// followed), the host's `<passwd_home>/.agents/skills` read-only at `<home>/skills` when it is a
+/// directory (`lead-stage-limits-hide-skills`), and each account read-only.
+fn home_words(
+    accounts: &[String],
+    account: &str,
+    home: &Path,
+    passwd_home: &str,
+    signed: bool,
+) -> Vec<String> {
     let mut once: Vec<&str> = vec![];
     for a in accounts {
         if !once.contains(&a.as_str()) {
@@ -1811,30 +2076,104 @@ fn home_words(accounts: &[String], account: &str, home: &Path, signed: bool) -> 
             &at("CLAUDE.md"),
         ]));
     }
+    let skills = Path::new(passwd_home).join(".agents/skills");
+    if std::fs::metadata(&skills).is_ok_and(|m| m.is_dir()) {
+        words.extend(args(&["--ro-bind", &lossy(&skills), &at("skills")]));
+    }
     for a in &once {
         words.extend(args(&["--remount-ro", a]));
     }
     words
 }
 /// The `bwrap` words of the home of an `agy` launch (`specs/ap/run-limits.md` R5, R14): the account
-/// an empty directory, then only its `.gemini` read-only, the launch's home writable (so no
-/// sibling home under `<account>/homes` is seen), the one real token file read-only when the
-/// token's link leaves `.gemini` (the caller's `~/.gemini` stays absent), and the account
-/// read-only.
-fn agy_home_words(account: &str, home: &Path) -> Vec<String> {
+/// an empty directory, then its `.gemini` read-only (never binding any raw host `/root/.gemini`
+/// symlink target!), the launch's home writable (so no sibling home under `<account>/homes` is
+/// seen), the derived scoped token (without `refresh_token`) bound read-only over
+/// `<home>/.gemini/antigravity-cli/antigravity-oauth-token`, the host's `<passwd_home>/.agents/skills`
+/// bound read-only at `<home>/.gemini/config/skills` when present, and the account read-only.
+fn agy_home_words(account: &str, home: &Path, passwd_home: &str, derived: &str) -> Vec<String> {
     let gemini = Path::new(account).join(".gemini");
     let (gemini_text, home_text) = (lossy(&gemini), lossy(home));
     let mut words = args(&["--tmpfs", account]);
     words.extend(args(&["--ro-bind", &gemini_text, &gemini_text]));
     words.extend(args(&["--bind", &home_text, &home_text]));
-    if let Ok(token) = std::fs::canonicalize(gemini.join(AGY_TOKEN))
-        && !token.starts_with(&gemini)
-    {
-        let token = lossy(&token);
-        words.extend(args(&["--ro-bind", &token, &token]));
+    let token_dst = lossy(&home.join(".gemini").join(AGY_TOKEN));
+    words.extend(args(&["--ro-bind", derived, &token_dst]));
+    let skills = Path::new(passwd_home).join(".agents/skills");
+    if std::fs::metadata(&skills).is_ok_and(|m| m.is_dir()) {
+        let dst = lossy(&home.join(".gemini/config/skills"));
+        words.extend(args(&["--ro-bind", &lossy(&skills), &dst]));
     }
     words.extend(args(&["--remount-ro", account]));
     words
+}
+/// The derived scoped token path of an `agy` launch under `limits`: `<home>.agy-token`.
+fn agy_sign_in_path(home: &Path) -> String {
+    format!("{}.agy-token", home.to_string_lossy())
+}
+/// Derives a scoped `agy` OAuth token file by stripping `refresh_token` from JSON payloads
+/// (top-level and inside `token`) while preserving `access_token` and metadata; non-JSON fixtures
+/// within `SIGN_IN_MAX` are preserved as-is. Returns None when larger than `SIGN_IN_MAX`.
+fn derive_agy(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() > SIGN_IN_MAX {
+        return None;
+    }
+    if let Ok(mut v) = serde_json::from_slice::<Value>(bytes)
+        && let Some(obj) = v.as_object_mut()
+    {
+        obj.remove("refresh_token");
+        if let Some(tok) = obj.get_mut("token").and_then(Value::as_object_mut) {
+            tok.remove("refresh_token");
+        }
+        return serde_json::to_vec(&v).ok();
+    }
+    Some(bytes.to_vec())
+}
+/// Prepares `<home>/.gemini/antigravity-cli/antigravity-oauth-token` as a regular file (never a
+/// symlink pointing to host `/root/.gemini`) and `<home>/.gemini/config` when needed, so `bwrap`
+/// mounts the derived token and RO skills cleanly without following symlinks outside `<home>`.
+fn prepare_agy_limited_home(home: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let mut dirs = std::fs::DirBuilder::new();
+    dirs.mode(0o700);
+    for rel in [".gemini", ".gemini/antigravity-cli", ".gemini/config"] {
+        let d = home.join(rel);
+        match std::fs::symlink_metadata(&d) {
+            Ok(m) if m.file_type().is_dir() => (),
+            Ok(_) => return Err(std::io::ErrorKind::InvalidInput.into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => dirs.create(&d)?,
+            Err(e) => return Err(e),
+        }
+    }
+    let dst = home.join(".gemini").join(AGY_TOKEN);
+    match std::fs::symlink_metadata(&dst) {
+        Ok(m) if m.file_type().is_symlink() => {
+            std::fs::remove_file(&dst)?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(OWNER_ONLY)
+                .open(&dst)?;
+        }
+        Ok(m) if m.file_type().is_file() => (),
+        Ok(_) => return Err(std::io::ErrorKind::InvalidInput.into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(OWNER_ONLY)
+                .open(&dst)?;
+        }
+        Err(e) => return Err(e),
+    }
+    let skills = home.join(".gemini/config/skills");
+    match std::fs::symlink_metadata(&skills) {
+        Ok(m) if m.file_type().is_dir() => (),
+        Ok(_) => return Err(std::io::ErrorKind::InvalidInput.into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
+    }
+    Ok(())
 }
 /// The token of an `agy` account, below its `.gemini` (`specs/ap/run.md` R47).
 const AGY_TOKEN: &str = "antigravity-cli/antigravity-oauth-token";
@@ -1983,9 +2322,11 @@ impl Drop for SignIn {
         let _ = std::fs::remove_file(&self.path);
     }
 }
-/// A fresh `agy` stage's home: a new directory (mode 0700) under `<account>/homes` that holds three
-/// links and the directories that hold them: the account's token, `AGENTS.md` and `GEMINI.md`.
-fn make_home(account: &str, home: &Path) -> std::io::Result<()> {
+/// A fresh `agy` stage's home: a new directory (mode 0700) under `<account>/homes` that holds
+/// links to `AGENTS.md` and `GEMINI.md` and, without `limits`, the account's token link (with
+/// `limits`, `prepare_agy_limited_home` creates a regular mountpoint over which `bwrap` binds the
+/// derived token without `refresh_token`).
+fn make_home(account: &str, home: &Path, with_limits: bool) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, symlink};
     let mut dirs = std::fs::DirBuilder::new();
     dirs.mode(0o700);
@@ -1999,12 +2340,11 @@ fn make_home(account: &str, home: &Path) -> std::io::Result<()> {
         dirs.create(home.join(dir))?;
     }
     let (from, to) = (Path::new(account).join(".gemini"), home.join(".gemini"));
-    for link in [
-        "antigravity-cli/antigravity-oauth-token",
-        "AGENTS.md",
-        "GEMINI.md",
-    ] {
+    for link in ["AGENTS.md", "GEMINI.md"] {
         symlink(from.join(link), to.join(link))?;
+    }
+    if !with_limits {
+        symlink(from.join(AGY_TOKEN), to.join(AGY_TOKEN))?;
     }
     Ok(())
 }
@@ -2771,11 +3111,13 @@ fn attempt(
     }
     // The stage's view of the host (R16), and the hidden paths of this launch as they exist when
     // it is prepared: those a bind of the launch holds or lies in, but the one shown (R7, R10).
+    let work_root = s.work_root();
+    let workspace_root = effective_workspace_root(s);
     let view = q
         .limits
         .as_ref()
         .filter(|_| pc.is_none())
-        .map(|l| view(q, l, &s.work_root(), hooks))
+        .map(|l| view(q, l, &work_root, &workspace_root, hooks))
         .unwrap_or_default();
     let hidden = match (&q.limits, &stage_home) {
         (Some(l), Some(home)) => {
@@ -2783,7 +3125,7 @@ fn attempt(
             targets.push(account.to_owned());
             targets.extend(l.targets());
             targets.push(lossy(home));
-            l.hidden(&s.work_root(), &targets)
+            l.hidden(&work_root, &workspace_root, &targets)
         }
         _ => vec![],
     };
@@ -2827,16 +3169,22 @@ fn attempt(
         }
         None => input(q, lead, ask),
     };
-    let (Ok(prompt), Ok(stdout), Ok(stderr)) = (prompt, empty(output), empty(errs)) else {
+    let (Ok(prompt), Ok(stdout), Ok(mut stderr)) = (prompt, empty(output), empty(errs)) else {
         return not_launched(record, "launch");
     };
+    if q.compact_window_ignored {
+        let _ = writeln!(
+            stderr,
+            "ap run: warning: compact_window ignored for runtime agy"
+        );
+    }
     let reader = output;
     // The record names the session BEFORE the launch.
     if !persist(&q.out, &record) {
         return not_launched(record, "write");
     }
     if let (Some(home), None) = (&home, &q.home)
-        && make_home(account, home).is_err()
+        && make_home(account, home, stage_home.is_some()).is_err()
     {
         return not_launched(record, "launch");
     }
@@ -2854,10 +3202,11 @@ fn attempt(
             }
         }
     }
-    // The home: made for a new session; the two names its binds cover hold no link and no
-    // directory; then the derived sign-in, when the account has one (R14, R15).
+    // The home: made for a new session; the names its binds cover hold no link; then the derived
+    // sign-in (Claude without `refreshToken`; `agy` without `refresh_token`, never binding raw
+    // host `/root/.gemini`) (R14, R15).
     let mut sign = None;
-    // Only a Claude stage's home: an `agy` stage's is made above and holds no sign-in of this kind.
+    let mut agy_sign = None;
     if let (Some(home), Runtime::Claude) = (&stage_home, q.runtime) {
         if resume.is_none() && make_stage_home(home).is_err() {
             return not_launched(record, "launch");
@@ -2878,6 +3227,21 @@ fn attempt(
                 Ok(made) => sign = Some(made),
                 Err(_) => return not_launched(record, "launch"),
             },
+        }
+    } else if let (Some(home), Runtime::Agy) = (&stage_home, q.runtime) {
+        if prepare_agy_limited_home(home).is_err() {
+            return not_launched(record, "launch");
+        }
+        let src = lossy(&Path::new(account).join(".gemini").join(AGY_TOKEN));
+        let Ok(bytes) = s.read(&src) else {
+            return not_launched(record, "launch");
+        };
+        let Some(derived) = derive_agy(&bytes) else {
+            return not_launched(record, "launch");
+        };
+        match SignIn::create(agy_sign_in_path(home), derived, s.now()) {
+            Ok(made) => agy_sign = Some(made),
+            Err(_) => return not_launched(record, "launch"),
         }
     }
     let mut argv = args(&[
@@ -2967,15 +3331,26 @@ fn attempt(
         bwrap.extend(args(&["--dev", "/dev", "--proc", "/proc"]));
         bwrap.extend(args(&["--ro-bind", "/proc/sys", "/proc/sys"]));
         match (&stage_home, q.runtime) {
-            // An `agy` stage sees of its account the login's directory and its own home (R5, R14).
-            (Some(home), Runtime::Agy) => bwrap.extend(agy_home_words(account, home)),
+            // An `agy` stage sees of its account its `.gemini`, its own home, its derived token
+            // (no raw `/root/.gemini`, no `refresh_token`), and RO skills (R5, R14).
+            (Some(home), Runtime::Agy) => {
+                if let Some(derived) = agy_sign.as_ref() {
+                    bwrap.extend(agy_home_words(account, home, &limits.home, &derived.path));
+                }
+            }
             _ => bwrap.extend(args(&["--bind", account, account])),
         }
         bwrap.extend(args(&["--bind", scratch, scratch]));
         bwrap.extend(limits.named());
         // Each account of the request hidden but the home of the launch (R5, R14, R15).
         if let (Some(home), Runtime::Claude) = (&stage_home, q.runtime) {
-            bwrap.extend(home_words(&q.accounts, account, home, sign.is_some()));
+            bwrap.extend(home_words(
+                &q.accounts,
+                account,
+                home,
+                &limits.home,
+                sign.is_some(),
+            ));
         }
         // After the binds: the host's credentials and sockets, hidden (R10).
         bwrap.extend(hiding(&hidden));
@@ -2983,9 +3358,17 @@ fn attempt(
         bwrap.extend(args(&["--remount-ro", "/"]));
         bwrap.extend(args(&["--cap-drop", "ALL", "--chdir", &q.cwd, "--"]));
         argv.splice(cli + 1..cli + 1, bwrap);
-        env.retain(|(k, _)| k != "TMPDIR" && k != "CARGO_TARGET_DIR" && k != "AP_DOOR");
+        env.retain(|(k, _)| {
+            k != "TMPDIR" && k != "CARGO_TARGET_DIR" && k != "CHECK_FIXTURE_BASE" && k != "AP_DOOR"
+        });
         env.push(("TMPDIR".into(), format!("{scratch}/tmp")));
         env.push(("CARGO_TARGET_DIR".into(), format!("{scratch}/target")));
+        env.push(("CHECK_FIXTURE_BASE".into(), format!("{scratch}/fixtures")));
+        if let Some(cache) = &view.bun_cache
+            && !env.iter().any(|(k, _)| k == "BUN_INSTALL_CACHE_DIR")
+        {
+            env.push(("BUN_INSTALL_CACHE_DIR".into(), cache.clone()));
+        }
         // The stage's door, beside its scratch directory (R13).
         env.push(("AP_DOOR".into(), crate::door::path_of(scratch)));
         // The stage's proxy, in place of any the caller or the request names; no name passes by
@@ -3770,7 +4153,11 @@ fn answered(
 
 #[cfg(test)]
 mod tests {
-    use super::{MOVED, MOVED_WORK, glob, limit_text, stamp};
+    use super::{
+        BWRAP, MOVED, MOVED_WORK, SIGN_IN_MAX, check_view, derive_agy, glob, limit_text, lossy,
+        stamp,
+    };
+    use serde_json::{Value, json};
     use std::time::{Duration, UNIX_EPOCH};
     #[test]
     fn stamps_are_utc_rfc3339() {
@@ -3807,5 +4194,96 @@ mod tests {
             "You have hit your 5-hour limit · resets 6:30pm (UTC)"
         ));
         assert!(!limit_text("API Error: 500 internal"));
+    }
+    // spec: specs/ap/run-limits.md#R5
+    #[test]
+    fn derive_agy_strips_refresh_token_and_preserves_access_token() {
+        let raw = json!({
+            "auth_method": "oauth",
+            "id_token_email": "u@example.invalid",
+            "refresh_token": "top-rt-secret",
+            "token": {
+                "access_token": "at-keep-me",
+                "refresh_token": "inner-rt-secret",
+                "token_type": "Bearer",
+                "expiry": "2026-12-01T15:00:00Z"
+            }
+        })
+        .to_string();
+        let derived = derive_agy(raw.as_bytes()).expect("derived bytes");
+        let text = String::from_utf8(derived).unwrap();
+        assert!(!text.contains("refresh_token"), "{text}");
+        assert!(!text.contains("top-rt-secret"), "{text}");
+        assert!(!text.contains("inner-rt-secret"), "{text}");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["token"]["access_token"], "at-keep-me");
+        assert_eq!(v["auth_method"], "oauth");
+        assert!(derive_agy(&vec![b'x'; SIGN_IN_MAX + 1]).is_none());
+    }
+    // spec: specs/ap/run-limits.md#R12
+    #[test]
+    fn check_view_real_bwrap_isolates_secrets_and_network() {
+        let probe = std::process::Command::new(BWRAP)
+            .args([
+                "--unshare-user",
+                "--disable-userns",
+                "--unshare-pid",
+                "--unshare-net",
+                "--ro-bind",
+                "/usr",
+                "/usr",
+                "--symlink",
+                "usr/bin",
+                "/bin",
+                "--symlink",
+                "usr/lib",
+                "/lib",
+                "--symlink",
+                "usr/lib64",
+                "/lib64",
+                "--symlink",
+                "usr/sbin",
+                "/sbin",
+                "--dev",
+                "/dev",
+                "--proc",
+                "/proc",
+                "--",
+                "/bin/true",
+            ])
+            .status();
+        if !probe.is_ok_and(|s| s.success()) {
+            return;
+        }
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("ap-check-view-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let words = check_view(&crate::host::Host, &lossy(&dir)).expect("check_view words");
+        let mut live = words[1..].to_vec();
+        let script = concat!(
+            "for p in /root/.ssh /root/.claude /root/.gemini /root/.gnupg ",
+            "/root/.google_authenticator /etc/agent-platform/credentials ",
+            "/home/palantirkc/private /root/workspace/private; do ",
+            "if [ -e \"$p\" ]; then echo \"LEAK:$p\"; exit 1; fi; done; ",
+            "if touch /etc/ap-probe-ro 2>/dev/null; then echo 'ETC_RW'; exit 2; fi; ",
+            "touch ./probe-ok && rm ./probe-ok || { echo 'DIR_RO'; exit 3; }; ",
+            "echo 'CHECK_VIEW_ISOLATION_OK'"
+        );
+        live.extend(["/bin/sh", "-c", script].map(str::to_owned));
+        let out = std::process::Command::new(BWRAP)
+            .args(&live)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("CHECK_VIEW_ISOLATION_OK"),
+            "check_view bwrap probe failed: status={:?} stdout={stdout} stderr={stderr}",
+            out.status
+        );
     }
 }

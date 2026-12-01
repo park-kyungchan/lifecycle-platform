@@ -2064,3 +2064,65 @@ fn r15_a_record_file_is_made_with_mode_0600_and_one_that_exists_keeps_its_mode()
     );
     assert_eq!(mode(Path::new("/dev/null")), before);
 }
+
+// spec: specs/ap/check.md#R5
+#[test]
+fn r5_here_propagates_check_fixture_base_from_tmpdir_and_bun_cache() {
+    let w = World::new();
+    let no_policy = w.p("no-policy.json");
+    let d = w.s("repo");
+    let custom_tmp = w.p("custom-tmp");
+    let bun_cache = w.p("bun-cache");
+    fs::create_dir_all(&custom_tmp).unwrap();
+    fs::create_dir_all(&bun_cache).unwrap();
+
+    // 1. When CHECK_FIXTURE_BASE is unset and TMPDIR is set, `here()` propagates CHECK_FIXTURE_BASE=$TMPDIR,
+    // and exports BUN_INSTALL_CACHE_DIR when AP_BUN_CACHE points to an existing directory.
+    let out = w
+        .command(&[
+            &d,
+            "--",
+            "sh",
+            "-c",
+            "printf 'FIX=%s\nBUN=%s\n' \"$CHECK_FIXTURE_BASE\" \"$BUN_INSTALL_CACHE_DIR\"",
+        ])
+        .env("AP_POLICY_FILE", &no_policy)
+        .env_remove("CHECK_FIXTURE_BASE")
+        .env_remove("BUN_INSTALL_CACHE_DIR")
+        .env("TMPDIR", &custom_tmp)
+        .env("AP_BUN_CACHE", &bun_cache)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains(&format!("FIX={}", custom_tmp.display())),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("BUN={}", bun_cache.display())),
+        "{text}"
+    );
+
+    // 2. An explicit CHECK_FIXTURE_BASE is preserved.
+    let explicit_fix = w.p("explicit-fix");
+    let out2 = w
+        .command(&[
+            &d,
+            "--",
+            "sh",
+            "-c",
+            "printf 'FIX=%s\n' \"$CHECK_FIXTURE_BASE\"",
+        ])
+        .env("AP_POLICY_FILE", &no_policy)
+        .env("CHECK_FIXTURE_BASE", &explicit_fix)
+        .env("TMPDIR", &custom_tmp)
+        .output()
+        .unwrap();
+    assert_eq!(out2.status.code(), Some(0), "{out2:?}");
+    let text2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(
+        text2.contains(&format!("FIX={}", explicit_fix.display())),
+        "{text2}"
+    );
+}

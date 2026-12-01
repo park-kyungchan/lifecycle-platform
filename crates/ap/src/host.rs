@@ -25,7 +25,9 @@ pub(crate) const LIMIT: u64 = 1_048_576;
 pub const ANSWER_LIMIT: u64 = 8_388_608;
 /// The directory of the host's Git hooks, which the host's Git configuration names.
 const GIT_HOOKS: &str = "/usr/local/lib/agents-git/hooks";
-pub(crate) const ROOT: &str = "/home/palantirkc/work/";
+/// The environment variable that overrides the host workspace root (default `/home/palantirkc`).
+pub const WORKSPACE_ROOT_ENV: &str = "AP_WORKSPACE_ROOT";
+pub(crate) const DEFAULT_WORKSPACE_ROOT: &str = "/home/palantirkc";
 #[derive(Debug)]
 pub struct Failure {
     pub code: &'static str,
@@ -155,9 +157,29 @@ pub trait System {
         }
         std::fs::read(path)
     }
-    /// The work root (`/home/palantirkc/work/`); a test replaces it by a temporary directory.
+    /// The workspace root (`AP_WORKSPACE_ROOT` when set, non-empty and absolute, else `/home/palantirkc`).
+    fn workspace_root(&self) -> PathBuf {
+        self.environment()
+            .into_iter()
+            .rev()
+            .find(|(k, v)| k == WORKSPACE_ROOT_ENV && !v.is_empty() && v.starts_with('/'))
+            .map(|(_, v)| {
+                let trimmed = v.trim_end_matches('/');
+                PathBuf::from(if trimmed.is_empty() { "/" } else { trimmed })
+            })
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_WORKSPACE_ROOT))
+    }
+    /// The work root (`<workspace_root>/work`); a test replaces it by a temporary directory.
     fn work_root(&self) -> PathBuf {
-        PathBuf::from(ROOT)
+        self.workspace_root().join("work")
+    }
+    /// The platforms root (`<workspace_root>/platforms`).
+    fn platforms_root(&self) -> PathBuf {
+        self.workspace_root().join("platforms")
+    }
+    /// The external root (`<workspace_root>/external`).
+    fn external_root(&self) -> PathBuf {
+        self.workspace_root().join("external")
     }
     /// The home directory of the passwd entry of the user this process runs as (its effective
     /// user id), not `HOME`; None when no entry of `/etc/passwd` names that id. A test replaces it.

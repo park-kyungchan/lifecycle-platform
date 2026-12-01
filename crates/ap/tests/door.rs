@@ -1959,7 +1959,7 @@ fn r4_r16_no_hook_script_and_no_bind_without_the_host_hook_or_for_another_role()
         let scratch = f.text("scratch.ls");
         let what = format!("{hooks} {role}: {launch:?}");
         if scripted {
-            assert_eq!(scratch, "hooks\ntarget\ntmp\n", "{what}");
+            assert_eq!(scratch, "fixtures\nhooks\ntarget\ntmp\n", "{what}");
             assert_eq!(f.text("hooks.ls"), "pre-commit\n", "{what}");
             assert!(
                 launch.iter().any(|a| a.ends_with("/hooks/pre-commit")),
@@ -1970,7 +1970,7 @@ fn r4_r16_no_hook_script_and_no_bind_without_the_host_hook_or_for_another_role()
                     .any(|e| e.as_str().is_some_and(|e| e.ends_with("/hooks/pre-commit")))
             );
         } else {
-            assert_eq!(scratch, "target\ntmp\n", "{what}");
+            assert_eq!(scratch, "fixtures\ntarget\ntmp\n", "{what}");
             assert!(!launch.iter().any(|a| a.contains("hooks")), "{what}");
             assert!(
                 !view.iter().any(|e| e.as_str().unwrap().contains("hooks")),
