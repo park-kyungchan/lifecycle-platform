@@ -80,7 +80,7 @@ Undo: an installed engine goes back with its own rollback, with the timer stoppe
 
 ## Roles
 
-Each service that runs `ap` or applies to the store has one line `Environment=ONT_ROLE=<role>` (`specs/ap/roles.md` R4): `ap-work` `dispatch`; `ap-deliver` `deliver`; `ap-watch` `watch`; `ap-route` and `ap-clause` `route`; `ap-resource`, `ap-quota`, `ap-status-page`, `ap-measure` and `ap-measure-sessions` `measure`; `ap-api-nightly` and `ap-api-weekly` `api`; `ont-backup.service` and `ont-serve.service` have none (`ont serve` authenticates remote peers over Tailscale and never inherits server `ONT_ROLE`). It is the role of the service's function calls and of a program it runs that is not `ap`; `ap` names its own role in each apply (R3). The roles of the grants are those of `deploy/roles.json`, `{"principals":{"ts:park-kyungchan@github":["lead"],"uid:0":[...]}}`, the file the engine reads beside the store (`/var/lib/ontology-platform/ont/roles.json`, mode 0644): without it every claimed role is refused `role_not_admitted` (`roles_file_absent`) and every apply with no role `not_granted`.
+Each service that runs `ap` or applies to the store has one line `Environment=ONT_ROLE=<role>` (`specs/ap/roles.md` R4): `ap-work` `dispatch`; `ap-deliver` `deliver`; `ap-watch` `watch`; `ap-route` and `ap-clause` `route`; `ap-resource`, `ap-quota`, `ap-status-page`, `ap-measure` and `ap-measure-sessions` `measure` (`ap-api-nightly` and `ap-api-weekly` were retired from `deploy/` under `hold-api-key-breach-20261126`); `ont-backup.service` and `ont-serve.service` have none (`ont serve` authenticates remote peers over Tailscale and never inherits server `ONT_ROLE`). It is the role of the service's function calls and of a program it runs that is not `ap`; `ap` names its own role in each apply (R3). The roles of the grants are those of `deploy/roles.json`, `{"principals":{"ts:park-kyungchan@github":["lead"],"uid:0":[...]}}`, the file the engine reads beside the store (`/var/lib/ontology-platform/ont/roles.json`, mode 0644): without it every claimed role is refused `role_not_admitted` (`roles_file_absent`) and every apply with no role `not_granted`.
 
 A call of `ap deliver` installs a moving engine before running the roles step (`specs/ap/deliver.md` R42, R67, R58), so forward-only `roles.json` forms (such as `ts:` principals) wait until the new engine is installed and never brick an older engine; in that engine-move call the record's `roles` is `null` (R59). When the engine already names the tree id of `engine/` of the tip, `ap deliver` compares the blob `deploy/roles.json` of the tip with the host's file after the marker and before the schema and the pair (R58): equal bytes are `same`, a differing regular file is kept beside it as `roles.json.before-<12 hex>` and the tip's bytes are written (`written`), no blob at the tip is `absent`, and an entry that is not a regular file, or any failure, ends the call `roles_install_failed` (exit 4, `detail` `{"path"}`) with neither schema nor pair installed. The record's member `roles` is `{"before", "after", "result"}`. A change of the host's roles file by hand is put back only by the next merge's delivery (deliver.md R39, R58): the call that ends `current` does not look at it. No rollback of it is built: from the kept copy by hand (`install -m 0644 roles.json.before-<12 hex> roles.json` in that directory, read back by `sha256sum`).
 
@@ -452,29 +452,13 @@ systemctl is-active ap-watch.service                  # until it answers inactiv
 
 ## The API queue
 
-`ap-api-nightly.service` and `ap-api-weekly.service` (`Type=oneshot`, `python3 -I -B` of `evals/batch/queue` in delivery's clone `/var/lib/agent-platform/deliver/lifecycle-platform`, in `agents.slice`, `Nice=10`, `TZ=UTC`, `TimeoutStartSec=26h` because `ap api batch` polls a batch up to 25 hours, `StateDirectory=agent-platform/api` with mode 0700, no `Restart=`) each run one pass of the drift job on the API credit with no session. `ap-api-nightly.timer` starts the nightly pass at 18:00 UTC every day (`--pass nightly --model claude-sonnet-5-5`: only the groups no earlier pass settled); `ap-api-weekly.timer` the weekly pass at 06:00 UTC on Sundays (`--pass weekly --model claude-opus-5-5`: the full pass). Both timers are `Persistent=true`: a time missed while the host was down is made up at boot.
+The scheduled systemd units `ap-api-nightly.{service,timer}` and `ap-api-weekly.{service,timer}` were retired and removed from `deploy/` under `hold-api-key-breach-20261126` so `ap deliver` can never re-install or re-enable API-key timers. Historical pass directories under `/var/lib/agent-platform/api/drift/` remain as records; `evals/batch/queue` (`evals/batch/README.md`, section "The queue") is not scheduled by systemd.
 
-A pass (`evals/batch/README.md`, section "The queue"): it checks that delivery's clone is at the commit K the installed `ap` names (else it writes nothing and answers `not_installed`), copies `evals/batch` of K into its directory `/var/lib/agent-platform/api/drift/<start>-<pass>/`, and runs from that copy the builder, one `ap api batch drift` (`--queue soak` in the last six days of the UTC month, else `standard`) and the reader, which opens at most ten findings of the detector `batch:drift` a pass and counts the rest. The queue computes no amount: the admission, the caps and the stops are `ap api batch`'s. The answer of each pass is one JSON line in the journal: `status`, `queue`, `commit`, `dir` and per step `exit` and `answer`.
-
-A refused or failed pass exits 1 and fails its service, so the detector `services` of `ap watch` reports `failed ap-api-nightly.service` (or the weekly one) until the next pass succeeds. Two refusals of `ap api batch` belong here too: `over_max_requests` (the build asks more groups than `api.jobs.drift.max_requests` of the policy) and `budget_exceeded` (a cap or the month's stop would be passed); the cause is `batch.answer` of the journal's line. A pass whose batch is submitted keeps its worst case reserved against drift's cap, the day's cap and the stop until it settles, so a pass that starts while another one polls can be refused `budget_exceeded`. There is no retry before the next timer.
-
-`ap deliver` installs the four unit files and enables both timers (section "The unit files"). The policy's member `api`, the key file and `repositories` are the host's configuration; nothing else is by hand.
-
-Read the state:
+Read historical spend if needed:
 
 ```sh
-systemctl list-timers ap-api-nightly.timer ap-api-weekly.timer
-journalctl -u ap-api-nightly.service -n 1 -o cat      # the answer of the last nightly pass
-journalctl -u ap-api-weekly.service -n 1 -o cat       # the answer of the last weekly pass
-echo '{"parameters":{"month":"YYYY-MM"}}' | ont fn api_spend   # the month's spend by job, as the admission counts it
+echo '{"parameters":{"month":"YYYY-MM"}}' | ont fn api_spend   # the month's spend by job
 ap status                                             # the findings of batch:drift and watch:credit
-```
-
-Undo: disable both timers; the unit files stay in place. A pass that is already polling goes on and keeps its batch; one whose run never settles (its process stopped, a poll timeout) counts at its reservation and is reported by the detector `credit` as `unsettled` 26 hours after its start, and its close is the Lead's, by hand (`specs/ap/api.md`, "Not included"). The pass directories under `/var/lib/agent-platform/api/drift/` stay as records.
-
-```sh
-systemctl disable --now ap-api-nightly.timer ap-api-weekly.timer
-systemctl is-active ap-api-nightly.service ap-api-weekly.service   # inactive or failed once no pass runs
 ```
 
 ## The status page

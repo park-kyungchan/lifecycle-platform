@@ -69,7 +69,7 @@ The builder writes only into `--out`: remove that directory. The reader writes o
 
 ## The queue
 
-`evals/batch/queue --pass nightly|weekly --model <id>` runs one pass of the drift job with no session: `ap-api-nightly.service` at 18:00 UTC every day with `--pass nightly --model claude-sonnet-5-5`, `ap-api-weekly.service` at 06:00 UTC on Sundays with `--pass weekly --model claude-opus-5-5` (`deploy/README.md`, section "The API queue"). It is the builder, `ap api batch` (`specs/ap/api.md`) and the reader, run from the commit `ap deliver` installed. The tests are `ci/test_batch_queue.py`.
+`evals/batch/queue --pass nightly|weekly --model <id>` runs one pass of the drift job with no session (the former `ap-api-nightly` and `ap-api-weekly` systemd timers were retired from `deploy/` under `hold-api-key-breach-20261126`; see `deploy/README.md`, section "The API queue"). It is the builder, `ap api batch` (`specs/ap/api.md`) and the reader, run from the commit `ap deliver` installed. The tests are `ci/test_batch_queue.py`.
 
 - The form: `--pass` and `--model` (`claude-` and 1 to 57 of `[a-z0-9.-]`), each once, in any order. Anything else prints `{"status":"usage"}`, exit 2.
 - The variables, each with the host's default; only the tests set them: `AP_BIN` (`/usr/local/bin/ap`), `AP_DELIVER_CLONE` (`/var/lib/agent-platform/deliver/lifecycle-platform`, delivery's clone), `AP_API_STATE` (`/var/lib/agent-platform/api`, the service's state directory), `AP_POLICY_FILE` (as `specs/ap/policy.md` R1: when set and not empty, else `/etc/agent-platform/policy.json`) and `AP_QUEUE_NOW` (a UTC time `YYYY-MM-DDTHH:MM:SSZ` that stands for the clock; another form is `usage`). `ONT_BIN` reaches the reader unchanged.

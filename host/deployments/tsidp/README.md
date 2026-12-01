@@ -1,7 +1,3 @@
 # Host configuration sources
 
-Read-only byte copies captured on 2026-11-04. Tracking does not authorize installation.
-
-- `compose.yaml` → `/docker/tsidp/compose.yaml`
-
-Environment files and their values remain untracked. Existing `${VAR}` references require the host-owned environment at installation.
+`tsidp` was retired from the host (closing `watch-drift-3e8c16cdb9ec52bf`); no `compose.yaml` is tracked in `host/deployments/host-artifacts.json`.

@@ -15,7 +15,7 @@ only the rules of these files.
 | --- | --- |
 | `deployments/host-artifacts.json` | The inventory: for each recorded copy, the host file (`source`), the copy (`destination`, relative to `host/`) and the SHA-256 of the copy's bytes (`sha256`) |
 | `deployments/ssh/` | The Tailscale-only sshd drop-in, the plain-ssh drop-in `00-01-ssh-only.conf` and the `ssh.socket` override |
-| `deployments/tsidp/compose.yaml` | The tsidp compose file |
+| `deployments/tsidp/` | Retired (`README.md` note only; compose copy removed from `host-artifacts.json`) |
 | `deployments/host-cron/` | The Docker prune cron files |
 | `deployments/host-firewall/` | The nftables table of the public interface `eth0` and the unit that loads it at boot; its `README.md` maps each file to its host path |
 | `deployments/api-credit/`, `deployments/pc-account/`, `deployments/pc-stage-account/` | Notes on the API credit's key file and the PC's accounts (`README.md` only) |
