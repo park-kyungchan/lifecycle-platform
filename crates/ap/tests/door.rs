@@ -1889,8 +1889,13 @@ fn r9_a_commit_in_the_stage_asks_the_door_and_the_host_hook_refuses_a_planted_wo
     let usr = launch.windows(3).position(|w| w == usr).unwrap();
     assert_eq!(places.len(), 1, "{launch:?}");
     assert!(usr < places[0], "{launch:?}");
+    // The last entry but the host's default Bun cache of R16 (m), which follows it when it exists.
     assert_eq!(
-        v["limits"]["view"].as_array().unwrap().last(),
+        v["limits"]["view"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rfind(|e| **e != json!("/var/lib/agent-platform/bun-cache")),
         Some(&json!(hook))
     );
     // One line of the record per commit, without a word of the hook's.
