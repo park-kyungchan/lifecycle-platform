@@ -18,7 +18,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::OsString,
     fs::File,
-    io::ErrorKind,
+    io::{ErrorKind, Write},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -27,6 +27,20 @@ use std::{
 };
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
+const CHECK_SKIPS: &str = "CHECK_SKIPS";
+/// A test that cannot run here notes its row's id (`ci/skips.json`) as one line of the file `var`
+/// names, when that is set and not empty (`specs/ap/check.md` R22).
+fn skipped(var: &str, id: &str) {
+    let Some(path) = std::env::var_os(var).filter(|p| !p.is_empty()) else {
+        return;
+    };
+    let options = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path);
+    let mut file = options.expect(var);
+    std::io::Write::write_all(&mut file, format!("{id}\n").as_bytes()).expect(var);
+}
 const STORE: &str = "/invented/scratch/store.sqlite";
 const PREFIX: &str = "aptest";
 /// The prefix of the writers' units (R24).
@@ -1560,6 +1574,8 @@ fn r19_the_only_effects_and_no_call_of_a_test_reaches_the_real_service_manager()
         // The refusals and skips of the command make no call at all.
         std::fs::remove_file(&log).unwrap();
     } else {
+        let _ = writeln!(std::io::stderr(), "work: skipped (no systemd)");
+        skipped(CHECK_SKIPS, "work-systemd");
         assert_eq!(v, json!({"skipped": "no service manager"}));
     }
     for (args, env, code) in [

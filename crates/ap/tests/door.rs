@@ -3110,3 +3110,173 @@ fn hook_reads_unit_objects() {
         );
     }
 }
+
+/// A script of `git` in the stage's worktree `<t>/repo`, with the test's Git configuration.
+fn in_repo(t: &Path, script: &str) {
+    let done = forks::forking(|| {
+        Command::new("bash")
+            .args(["-c", &format!("set -e; {script}")])
+            .current_dir(t.join("repo"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", t.join("gitconfig"))
+            .output()
+            .unwrap()
+    });
+    assert!(done.status.success(), "{script}: {done:?}");
+}
+/// `ci/skips.json` with a `vps` row covering `crates/ap/src/door.rs`, a `vps-root` row covering
+/// `crates/ap/src/run.rs` and a `ci` row covering `crates/ap/src/status.rs`, committed, and
+/// `refs/remotes/origin/main` at that commit (`specs/ap/check.md` R27).
+fn skip_rows_at_base(f: &Fake) {
+    let row = |id: &str, covers: &str, runs_on: &str| json!({"id": id, "file": "a.txt", "covers": [covers], "runs_on": runs_on, "how": "true"});
+    let table = json!({"rows": [
+        row("here", "crates/ap/src/door.rs", "vps"),
+        row("root", "crates/ap/src/run.rs", "vps-root"),
+        row("runner", "crates/ap/src/status.rs", "ci"),
+    ]});
+    write(&f.t.join("repo/ci/skips.json"), &table.to_string(), 0o644);
+    in_repo(
+        &f.t,
+        "git add -A && git -c user.name=t -c user.email=t@e commit -q -m skips \
+         && git update-ref refs/remotes/origin/main HEAD",
+    );
+}
+/// A commit in the stage's worktree that changes `paths`.
+fn commit_changes(f: &Fake, paths: &[&str]) {
+    for p in paths {
+        write(&f.t.join("repo").join(p), "changed\n", 0o644);
+    }
+    in_repo(
+        &f.t,
+        "git add -A && git -c user.name=t -c user.email=t@e commit -q -m change",
+    );
+}
+fn pings(t: &Path) -> usize {
+    fs::read_to_string(t.join("pc/calls"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| *l == "ping")
+        .count()
+}
+
+// spec: specs/ap/check.md#R27
+// spec: specs/ap/door.md#R4
+#[test]
+fn r27_a_whole_check_of_a_head_that_meets_a_vps_skip_row_runs_here() {
+    if on_pc() {
+        return;
+    }
+    let f = Fake::new().with_policy();
+    write(&f.t.join("build.lock"), "", 0o644);
+    skip_rows_at_base(&f);
+    let (door, repo) = (f.door(), f.s("repo"));
+    let t = f.t.clone();
+    // The change only untracked: HEAD is origin/main, and the door still reads it.
+    write(&t.join("repo/crates/ap/src/door.rs"), "new\n", 0o644);
+    let r = f.request("implementer");
+    let running = f.start(r, true);
+    let (out, err, closing) = ask(&door, &check_request(&repo, &["./check"]));
+    let (closing, call) = split(closing);
+    assert_eq!(closing, Some(json!({"here": "skip_rows_here"})));
+    assert!(call.is_some());
+    assert!(out.is_empty() && err.is_empty(), "{}", text(&err));
+    // The same change committed.
+    in_repo(
+        &t,
+        "git add -A && git -c user.name=t -c user.email=t@e commit -q -m door",
+    );
+    for words in [&["./check"][..], &["./check", "all"]] {
+        let (_, _, closing) = ask(&door, &check_request(&repo, words));
+        let (closing, call) = split(closing);
+        assert_eq!(
+            closing,
+            Some(json!({"here": "skip_rows_here"})),
+            "{words:?}"
+        );
+        assert!(call.is_some(), "{words:?}");
+    }
+    // The client runs it here and reports it: the row is the stage's.
+    let ran = check_client(&t, &door, &[&repo]);
+    assert_eq!(ran.status.code(), Some(3), "{ran:?}");
+    assert_eq!(
+        text(&ran.stderr).lines().next(),
+        Some("check: on this host (skip_rows_here)")
+    );
+    assert_eq!(text(&ran.stdout), format!("check ran in {repo}\n"));
+    let (f, result) = running.finish();
+    assert_eq!(result.unwrap().1, 0);
+    assert_eq!(pings(&f.t), 0, "{}", f.text("pc/calls"));
+    let rows = f.lines("checks.jsonl");
+    let last = rows.last().unwrap();
+    assert_eq!(
+        (&last["host"], &last["reason"], &last["reported_by"]),
+        (&json!("local"), &json!("skip_rows_here"), &json!("stage"))
+    );
+    assert_eq!(last["command"], json!(["./check"]));
+}
+
+// spec: specs/ap/check.md#R27
+#[test]
+fn r27_a_check_outside_every_vps_skip_row_or_not_whole_goes_to_the_pc() {
+    if on_pc() {
+        return;
+    }
+    let f = Fake::new().with_policy();
+    skip_rows_at_base(&f);
+    // Paths that only a `ci` row and a `vps-root` row cover.
+    commit_changes(&f, &["crates/ap/src/status.rs", "crates/ap/src/run.rs"]);
+    let (door, repo) = (f.door(), f.s("repo"));
+    let t = f.t.clone();
+    let r = f.request("implementer");
+    let running = f.start(r, true);
+    let on_pc_ = |words: &[&str], exit: i32| {
+        let before = pings(&t);
+        let (_, err, closing) = ask(&door, &check_request(&repo, words));
+        assert_eq!(closing, Some(json!({ "exit": exit })), "{words:?}");
+        assert!(text(&err).starts_with("check: on pc ("), "{}", text(&err));
+        assert!(pings(&t) > before, "{words:?}");
+    };
+    on_pc_(&["./check"], 3);
+    // A command that is not a whole check, with a change a `vps` row covers.
+    write(&t.join("repo/crates/ap/src/door.rs"), "changed\n", 0o644);
+    in_repo(
+        &t,
+        "git add -A && git -c user.name=t -c user.email=t@e commit -q -m door",
+    );
+    on_pc_(&["sh", "-c", "true"], 0);
+    // No base to read: placed as before.
+    in_repo(&t, "git update-ref -d refs/remotes/origin/main");
+    on_pc_(&["./check"], 3);
+    let (f, result) = running.finish();
+    assert_eq!(result.unwrap().1, 0);
+    let rows = f.lines("checks.jsonl");
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    for row in &rows {
+        assert_eq!((&row["host"], &row["reason"]), (&json!("pc"), &Value::Null));
+    }
+}
+
+// spec: specs/ap/check.md#R27
+#[test]
+fn r27_a_verifiers_whole_check_is_placed_as_before() {
+    if on_pc() {
+        return;
+    }
+    let f = Fake::new().with_policy();
+    skip_rows_at_base(&f);
+    commit_changes(&f, &["crates/ap/src/door.rs"]);
+    let (door, repo) = (f.door(), f.s("repo"));
+    let r = f.request("verifier");
+    let running = f.start(r, true);
+    let mut request = check_request(&repo, &["./check"]);
+    request["reason"] = json!("a doubt of the gate");
+    let (_, err, closing) = ask(&door, &request);
+    assert_eq!(closing, Some(json!({"exit": 3})));
+    assert!(text(&err).starts_with("check: on pc ("), "{}", text(&err));
+    let (f, result) = running.finish();
+    assert_eq!(result.unwrap().1, 0);
+    assert_eq!(pings(&f.t), 1, "{}", f.text("pc/calls"));
+    let rows = f.lines("checks.jsonl");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["host"], json!("pc"));
+}
