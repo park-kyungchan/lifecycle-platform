@@ -2398,3 +2398,49 @@ fn r5_here_propagates_check_fixture_base_from_tmpdir_and_bun_cache() {
         "{text2}"
     );
 }
+
+// spec: specs/ap/check.md#R20
+#[test]
+fn r20_a_verifiers_bare_whole_check_runs_nothing_when_the_door_does_not_answer() {
+    let w = World::new();
+    let d = w.dir();
+    let marker = w.p("ran");
+    // The worktree's check notes that it ran.
+    write(
+        &w.repo.join("check"),
+        &format!("#!/bin/sh\necho ran >> {}\nexit 0\n", marker.display()),
+        0o755,
+    );
+    let door = w.s("no-door");
+    let call = |role: &str, args: &[&str]| {
+        let mut c = w.command(args);
+        c.env("AP_DOOR", &door).env("ONT_ROLE", role);
+        c.output().unwrap()
+    };
+    let refusal = serde_json::json!({"error": {"code": "reason_required", "field": "reason", "detail": null}});
+    for args in [vec![d.as_str()], vec![d.as_str(), "--", "./check", "all"]] {
+        let out = call("verifier", &args);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(err.lines().count(), 1, "{err}");
+        assert_eq!(serde_json::from_str::<Value>(&err).unwrap(), refusal);
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert!(!marker.exists(), "{args:?}");
+        assert!(!w.p("checks.jsonl").exists());
+        assert!(!w.p("pc/calls").exists());
+    }
+    // With its reason, or of another role, the call runs here as `no_door`.
+    let reasoned = call("verifier", &[&d, "--reason", "a doubt of the gate"]);
+    let implementer = call("implementer", &[&d]);
+    for out in [reasoned, implementer] {
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "check: on this host (no_door)\n"
+        );
+    }
+    let ran = fs::read_to_string(&marker).unwrap();
+    assert_eq!(ran.lines().count(), 2, "{ran}");
+    assert!(!w.p("checks.jsonl").exists());
+    assert!(!w.p("pc/calls").exists());
+}

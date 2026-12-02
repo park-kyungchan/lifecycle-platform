@@ -643,7 +643,38 @@ pub fn run(args: &[String], stdin: impl Read, real_uid: u32, effective_uid: u32)
     ctx.client = client;
     ctx.agent = std::env::var("ONT_AGENT").ok().filter(|s| !s.is_empty());
     ctx.role = std::env::var("ONT_ROLE").ok().filter(|s| !s.is_empty());
-    render(dispatch(&cli, stdin, &ctx), now)
+    // The capture (`specs/ont/log.md` "Capture"): one check of the switch
+    // for a capturable call; while it is off, `dispatch` gets `stdin` itself.
+    let capture = capture_name(&cli, &ctx).and_then(|name| {
+        crate::log::Capture::start(&cli.store, "process", cli.command.join(" "))
+            .map(|capture| (capture, name))
+    });
+    let Some((capture, name)) = capture else {
+        return render(dispatch(&cli, stdin, &ctx), now);
+    };
+    let mut tee = crate::log::CaptureTee::new(stdin);
+    let outcome = render(dispatch(&cli, &mut tee, &ctx), now);
+    capture.finish_outcome(tee.copied(), &outcome, name);
+    outcome
+}
+
+/// Where the capture finds the name of a capturable call (`specs/ont/log.md`
+/// R28, R29); `None` for a call that is not captured.
+fn capture_name<'a>(cli: &'a Cli, ctx: &Context) -> Option<crate::log::CaptureName<'a>> {
+    use crate::log::CaptureName as Name;
+    use crate::usage::Command::*;
+    if ctx.read_only {
+        return None;
+    }
+    match crate::usage::resolve(&cli.command).ok()? {
+        Describe | Search | Aggregate => Some(Name::ObjectType),
+        Get => Some(Name::Id),
+        Around | Log | ActionList => Some(Name::Unnamed),
+        ActionValidate | ActionApply => Some(Name::ActionType),
+        Fn => Some(Name::Function(cli.command.get(1).map(String::as_str))),
+        Render if cli.render_options.is_empty() && cli.render_args.is_empty() => Some(Name::View),
+        _ => None,
+    }
 }
 
 /// `ont schema gen FILE`: the text of `ont_gen::generate` for the bytes of

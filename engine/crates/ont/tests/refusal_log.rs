@@ -1172,3 +1172,343 @@ fn log_rows_carry_the_host_and_filter_by_it() {
     );
     assert!(old_row["actor"].get("host").is_none() && old_row["actor"].get("claimed").is_none());
 }
+
+// The capture (`specs/ont/log.md` "Capture"): the switch `capture.on` and
+// the file `capture.jsonl` beside the store.
+fn capture_switch(t: &Temp, text: &str) {
+    std::fs::write(t.0.join("capture.on"), text).unwrap();
+}
+/// The raw lines of `capture.jsonl` (none when it is absent).
+fn capture_raw(t: &Temp) -> Vec<String> {
+    std::fs::read_to_string(t.0.join("capture.jsonl"))
+        .map(|s| s.lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+fn capture_lines(t: &Temp) -> Vec<Value> {
+    capture_raw(t)
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+/// The names in the temporary directory.
+fn names(t: &Temp) -> std::collections::BTreeSet<String> {
+    std::fs::read_dir(&t.0)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect()
+}
+fn no_capture_file(t: &Temp) {
+    for name in ["capture.jsonl", "capture.jsonl.lock"] {
+        assert!(
+            std::fs::symlink_metadata(t.0.join(name)).is_err(),
+            "{name} exists"
+        );
+    }
+}
+const FULL_MEMBERS: [&str; 9] = [
+    "answer",
+    "at",
+    "domain",
+    "elapsed_ms",
+    "entry",
+    "exit",
+    "operation",
+    "request",
+    "schema",
+];
+fn members(line: &Value) -> Vec<&str> {
+    line.as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect()
+}
+fn raw_call(t: &Temp, cmd: &[&str], stdin: &[u8]) -> (i32, String, String) {
+    raw(t, NOW, cmd, stdin)
+}
+/// A stdio MCP session over the given lines: its whole output.
+fn mcp_session(t: &Temp, lines: &[Value]) -> Vec<u8> {
+    let config = ont::mcp::Config {
+        store: t.store().into(),
+        now: Some(NOW),
+        client: "test".into(),
+        read_only: false,
+    };
+    let input: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    let mut out = Vec::new();
+    ont::mcp::serve(&config, input.as_bytes(), &mut out).unwrap();
+    out
+}
+
+#[test]
+fn capture_a_process_search_writes_a_full_line() {
+    // spec: specs/ont/log.md#R14
+    // spec: specs/ont/log.md#R15
+    // spec: specs/ont/log.md#R17
+    // spec: specs/ont/log.md#R19
+    // spec: specs/ont/log.md#R20
+    // spec: specs/ont/log.md#R21
+    // spec: specs/ont/log.md#R23
+    // spec: specs/ont/log.md#R24
+    // spec: specs/ont/log.md#R29
+    use std::os::unix::fs::PermissionsExt;
+    let t = installed();
+    let domain = fixture()["domain"].clone();
+    capture_switch(
+        &t,
+        &format!("another\n  {} \t\n\n", domain.as_str().unwrap()),
+    );
+    let request = json!({"object_type":"task"});
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (code, answer) = run(&t, &["search"], &request);
+    assert_eq!(code, 0, "{answer}");
+    let raw = capture_raw(&t);
+    assert_eq!(raw.len(), 1, "{raw:?}");
+    let line: Value = serde_json::from_str(&raw[0]).unwrap();
+    // Members in name order: the text is that of the sorted object.
+    assert_eq!(raw[0], serde_json::to_string(&line).unwrap());
+    assert_eq!(members(&line), FULL_MEMBERS);
+    assert_eq!(line["entry"], "process");
+    assert_eq!(line["operation"], "search");
+    assert_eq!(line["domain"], domain);
+    assert_eq!(line["exit"], 0);
+    assert_eq!(line["request"], request);
+    assert_eq!(line["answer"], answer);
+    assert_eq!(line["answer"]["status"], "ok");
+    assert_eq!(line["schema"]["version"], fixture()["version"]);
+    assert_eq!(
+        line["schema"]["sha256"],
+        answer["schema"][domain.as_str().unwrap()]["sha256"]
+    );
+    assert!(line["elapsed_ms"].is_u64(), "{line}");
+    // The real clock, never `--now`.
+    assert!(line["at"].as_u64().unwrap() >= before, "{line}");
+    let mode = std::fs::metadata(t.0.join("capture.jsonl"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    // An empty request is recorded as `{}`.
+    let (code, out, _) = raw_call(&t, &["log"], b"  \n");
+    assert_eq!(code, 0, "{out}");
+    let lines = capture_lines(&t);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[1]["operation"], "log");
+    assert_eq!(lines[1]["request"], json!({}));
+}
+
+#[test]
+fn capture_an_unlisted_domain_writes_three_members() {
+    // spec: specs/ont/log.md#R25
+    let t = installed();
+    capture_switch(&t, "another\n");
+    let (code, answer) = run(&t, &["search"], &json!({"object_type":"task"}));
+    assert_eq!(code, 0, "{answer}");
+    assert_eq!(
+        capture_lines(&t),
+        [json!({"domain":fixture()["domain"],"entry":"process","operation":"search"})]
+    );
+    // A switch whose text is not UTF-8 names no domain but stays on.
+    std::fs::write(t.0.join("capture.on"), b"\xff\xfe\n").unwrap();
+    let (code, _) = run(&t, &["search"], &json!({"object_type":"task"}));
+    assert_eq!(code, 0);
+    assert_eq!(capture_lines(&t).len(), 2);
+    assert_eq!(
+        members(&capture_lines(&t)[1]),
+        ["domain", "entry", "operation"]
+    );
+}
+
+#[test]
+fn capture_off_or_a_linked_switch_creates_no_file() {
+    // spec: specs/ont/log.md#R14
+    // spec: specs/ont/log.md#R16
+    let t = installed();
+    let domain = fixture()["domain"].as_str().unwrap().to_string();
+    let request = json!({"object_type":"task"});
+    assert_eq!(run(&t, &["search"], &request).0, 0);
+    let before = names(&t);
+    assert_eq!(run(&t, &["search"], &request).0, 0);
+    assert_eq!(names(&t), before);
+    no_capture_file(&t);
+    // A symbolic link to a file that lists the domain is off.
+    std::fs::write(t.0.join("target.on"), format!("{domain}\n")).unwrap();
+    std::os::unix::fs::symlink(t.0.join("target.on"), t.0.join("capture.on")).unwrap();
+    let before = names(&t);
+    assert_eq!(run(&t, &["search"], &request).0, 0);
+    assert_eq!(names(&t), before);
+    no_capture_file(&t);
+    // So is a directory.
+    std::fs::remove_file(t.0.join("capture.on")).unwrap();
+    std::fs::create_dir(t.0.join("capture.on")).unwrap();
+    let before = names(&t);
+    assert_eq!(run(&t, &["search"], &request).0, 0);
+    assert_eq!(names(&t), before);
+    no_capture_file(&t);
+}
+
+#[test]
+fn capture_a_linked_or_foreign_file_is_left_unwritten() {
+    // spec: specs/ont/log.md#R17
+    // spec: specs/ont/log.md#R18
+    use std::os::unix::fs::PermissionsExt;
+    let t = installed();
+    let domain = fixture()["domain"].as_str().unwrap().to_string();
+    let request = json!({"object_type":"task"}).to_string();
+    let off = raw_call(&t, &["search"], request.as_bytes());
+    assert_eq!(off.0, 0, "{off:?}");
+    capture_switch(&t, &format!("{domain}\n"));
+    // A link at `capture.jsonl`: its target is not created.
+    let target = t.0.join("elsewhere.jsonl");
+    std::os::unix::fs::symlink(&target, t.0.join("capture.jsonl")).unwrap();
+    assert_eq!(raw_call(&t, &["search"], request.as_bytes()), off);
+    assert!(std::fs::symlink_metadata(&target).is_err());
+    assert!(
+        std::fs::symlink_metadata(t.0.join("capture.jsonl"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    // A file of mode 0644 is left as it is.
+    std::fs::remove_file(t.0.join("capture.jsonl")).unwrap();
+    std::fs::write(t.0.join("capture.jsonl"), b"").unwrap();
+    std::fs::set_permissions(
+        t.0.join("capture.jsonl"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    assert_eq!(raw_call(&t, &["search"], request.as_bytes()), off);
+    assert_eq!(std::fs::read(t.0.join("capture.jsonl")).unwrap(), b"");
+}
+
+#[test]
+fn capture_a_refused_apply_is_found_by_its_action_type() {
+    // spec: specs/ont/log.md#R22
+    // spec: specs/ont/log.md#R24
+    // spec: specs/ont/log.md#R27
+    // spec: specs/ont/log.md#R28
+    let t = installed();
+    let domain = fixture()["domain"].clone();
+    capture_switch(&t, &format!("{}\n", domain.as_str().unwrap()));
+    let request = json!({"action_type":"set_hold","parameters":{}});
+    let (code, answer) = apply(&t, request.clone());
+    assert_eq!(code, 2, "{answer}");
+    let lines = capture_lines(&t);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let line = &lines[0];
+    assert_eq!(members(line), FULL_MEMBERS);
+    assert_eq!(line["entry"], "process");
+    assert_eq!(line["operation"], "action apply");
+    assert_eq!(line["domain"], domain);
+    assert_eq!(line["exit"], 2);
+    assert_eq!(line["request"], request);
+    assert_eq!(line["answer"], answer);
+    assert_eq!(line["answer"]["status"], "refused");
+    // No envelope: the pin is the installed one.
+    assert_eq!(line["schema"]["version"], fixture()["version"]);
+    assert!(line["schema"]["sha256"].is_string(), "{line}");
+    // An action type no installed domain declares has no domain.
+    let (code, _) = apply(&t, json!({"action_type":"absent_type","parameters":{}}));
+    assert_eq!(code, 2);
+    assert_eq!(
+        capture_lines(&t)[1],
+        json!({"domain":null,"entry":"process","operation":"action apply"})
+    );
+}
+
+#[test]
+fn capture_writes_nothing_under_fn_read_only() {
+    // spec: specs/ont/log.md#R32
+    // Set the environment only in a child, never in the threaded test process.
+    // The parent installs the store (a read-only call may not); the child
+    // calls it with ONT_FN_READ_ONLY=1.
+    if let Some(store) = std::env::var_os("ONT_CAPTURE_READ_ONLY_STORE") {
+        let store = store.to_string_lossy().into_owned();
+        let call = |cmd: &[&str], stdin: &[u8]| {
+            let mut args = vec!["--store", store.as_str(), "--now", "1000"];
+            args.extend_from_slice(cmd);
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            let out = ont::run(&args, stdin, 0, 0);
+            (out.code, out.stdout, out.stderr)
+        };
+        let (code, out, _) = call(&["search"], br#"{"object_type":"task"}"#);
+        assert_eq!(code, 0, "{out}");
+        // The stdio MCP server of `ont mcp` reads the same variable.
+        let line = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"ont_search","arguments":{"object_type":"task"}}});
+        let (code, _, stderr) = call(&["mcp"], format!("{line}\n").as_bytes());
+        assert_eq!((code, stderr.as_str()), (0, ""));
+        return;
+    }
+    let t = installed();
+    capture_switch(&t, &format!("{}\n", fixture()["domain"].as_str().unwrap()));
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "capture_writes_nothing_under_fn_read_only",
+            "--nocapture",
+        ])
+        .env("ONT_FN_READ_ONLY", "1")
+        .env("ONT_CAPTURE_READ_ONLY_STORE", t.store())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // The child's MCP answered on its standard output.
+    assert!(stdout.contains(r#""isError":false"#), "{stdout}");
+    no_capture_file(&t);
+    // The same calls without the variable are captured.
+    let (code, answer) = run(&t, &["search"], &json!({"object_type":"task"}));
+    assert_eq!(code, 0, "{answer}");
+    assert_eq!(capture_lines(&t).len(), 1);
+}
+
+#[test]
+fn capture_on_and_off_answer_the_same() {
+    // spec: specs/ont/log.md#R18
+    // spec: specs/ont/log.md#R30
+    let t = installed();
+    let domain = fixture()["domain"].as_str().unwrap().to_string();
+    let search = json!({"object_type":"task"}).to_string();
+    let refused = json!({"action_type":"set_hold","parameters":{}}).to_string();
+    let session = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ont_action_apply",
+            "arguments":{"action_type":"set_hold","parameters":{},"request_id":"c-1"}}}),
+    ];
+    let calls = |t: &Temp| {
+        (
+            raw_call(t, &["search"], search.as_bytes()),
+            raw_call(t, &["action", "apply"], refused.as_bytes()),
+            mcp_session(t, &session),
+        )
+    };
+    let off = calls(&t);
+    assert_eq!(off.0.0, 0, "{off:?}");
+    assert_eq!(off.1.0, 2, "{off:?}");
+    no_capture_file(&t);
+    capture_switch(&t, &format!("{domain}\n"));
+    let on = calls(&t);
+    assert_eq!(on, off);
+    let lines = capture_lines(&t);
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    let seen: Vec<(&Value, &Value, &Value)> = lines
+        .iter()
+        .map(|l| (&l["entry"], &l["operation"], &l["exit"]))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (&json!("process"), &json!("search"), &json!(0)),
+            (&json!("process"), &json!("action apply"), &json!(2)),
+            (&json!("mcp"), &json!("ont_action_apply"), &json!(2)),
+        ]
+    );
+}
