@@ -76,7 +76,18 @@ struct Fake {
     made: u32,
     fail_search: bool,
     refuse: Vec<String>,
+    /// Searches answer as the engine pages: `limit` objects a page, after the key of `continuation`.
+    paging: bool,
+    /// The searches that fail as one call of `host` fails: of the kind, with a filter or not, of the limit, by the cause.
+    fail: Vec<(&'static str, bool, u64, &'static str)>,
+    /// The searches, of the kind with a filter or not, that answer their pages unqualified.
+    unqualified: Vec<(&'static str, bool)>,
+    /// The time bound of each call, in the order of `calls`.
+    bounds: Vec<u64>,
 }
+/// The limits of a read from 1,000 halved down to 1.
+const HALVED: [u64; 10] = [1000, 500, 250, 125, 62, 31, 15, 7, 3, 1];
+const STORE: &str = "/scratch/store.sqlite";
 impl Fake {
     fn new(dir: &Scratch) -> Self {
         Self {
@@ -92,7 +103,46 @@ impl Fake {
             made: 0,
             fail_search: false,
             refuse: vec![],
+            paging: false,
+            fail: vec![],
+            unqualified: vec![],
+            bounds: vec![],
         }
+    }
+    /// The searches of `kind`, with a filter or not, fail down to the limit 3: over ap's answer bound, at 3 on the
+    /// time bound.
+    fn halve(&mut self, kind: &'static str, filtered: bool) {
+        for limit in &HALVED[..8] {
+            self.fail.push((kind, filtered, *limit, "output_too_large"));
+        }
+        self.fail.push((kind, filtered, 3, "timeout"));
+    }
+    /// The cause by which the search `b` fails, if it does.
+    fn failing(&self, b: &Value) -> Option<&'static str> {
+        let (kind, filtered, limit) = (
+            b["object_type"].as_str()?,
+            b.get("where").is_some(),
+            b["limit"].as_u64()?,
+        );
+        (self.fail.iter())
+            .find(|(k, f, l, _)| *k == kind && *f == filtered && *l == limit)
+            .map(|(_, _, _, cause)| *cause)
+    }
+    /// The searches of `kind` with a filter or not, each with its time bound.
+    fn reads(&self, kind: &str, filtered: bool) -> Vec<(Value, u64)> {
+        (self.calls.iter().zip(&self.bounds))
+            .filter(|((a, b), _)| {
+                a[0] == "search" && b["object_type"] == kind && b.get("where").is_some() == filtered
+            })
+            .map(|((_, b), ms)| (b.clone(), *ms))
+            .collect()
+    }
+    /// The keys of the objects of `kind`, in the order a search answers them.
+    fn keys(&self, kind: &str) -> Vec<String> {
+        (self.objects.keys())
+            .filter(|(k, _)| k == kind)
+            .map(|(_, key)| key.clone())
+            .collect()
     }
     fn put(&mut self, kind: &str, key: &str, fields: Value) {
         self.objects.insert((kind.into(), key.into()), fields);
@@ -135,11 +185,13 @@ impl Fake {
     fn search(&self, b: &Value) -> Answer {
         let kind = b["object_type"].as_str().unwrap();
         let all = b["where"]["all"].as_array().cloned().unwrap_or_default();
-        let found: Vec<Value> = self
+        let after = b["continuation"].as_str();
+        let mut found: Vec<(String, Value)> = self
             .objects
             .iter()
-            .filter(|((k, _), f)| {
+            .filter(|((k, key), f)| {
                 k == kind
+                    && after.is_none_or(|a| key.as_str() > a)
                     && all.iter().all(|c| match (c.get("eq"), c.get("in")) {
                         (Some(e), _) => f[e[0].as_str().unwrap()] == e[1],
                         (_, Some(i)) => i[1]
@@ -156,10 +208,25 @@ impl Fake {
                     .iter()
                     .map(|(n, v)| (n.clone(), json!({"kind": "value", "value": v})))
                     .collect();
-                json!({"id": oid(k, key), "head": {"fields": fields}})
+                (
+                    key.clone(),
+                    json!({"id": oid(k, key), "head": {"fields": fields}}),
+                )
             })
             .collect();
-        self.ok(json!({"basis": {"qualified": true}, "objects": found, "continuation": null}))
+        let limit = b["limit"]
+            .as_u64()
+            .map_or(usize::MAX, |l| usize::try_from(l).unwrap());
+        let mut continuation = Value::Null;
+        if self.paging && found.len() > limit {
+            found.truncate(limit);
+            continuation = json!(found[limit - 1].0);
+        }
+        let objects: Vec<Value> = found.into_iter().map(|(_, o)| o).collect();
+        let qualified = !(self.unqualified).contains(&(kind, b.get("where").is_some()));
+        self.ok(
+            json!({"basis": {"qualified": qualified}, "objects": objects, "continuation": continuation}),
+        )
     }
     fn get(&self, b: &Value) -> Answer {
         let id = &b["id"];
@@ -272,10 +339,17 @@ fn reply(v: &Value) -> Answer {
     })
 }
 impl System for Fake {
-    fn call(&mut self, program: &str, args: &[String], input: &Value, _ms: u64) -> Answer {
+    fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
         assert_eq!(program, "ont");
         self.calls.push((args.to_vec(), input.clone()));
+        self.bounds.push(ms);
+        let failing = (args[0] == "search").then(|| self.failing(input)).flatten();
         match args[0].as_str() {
+            "search" if failing.is_some() => Err(ap::host::Failure {
+                code: "process_failed",
+                field: "ont".into(),
+                detail: json!({"cause": failing, "ms": ms, "bound_ms": ms}),
+            }),
             "search" if self.fail_search => {
                 reply(&json!({"status": "refused", "code": "store_unreadable"}))
             }
@@ -3076,4 +3150,202 @@ fn the_hourly_timer_runs_the_sessions_pass_alone() {
             assert!(!text.contains("ap measure"), "{name}");
         }
     }
+}
+
+/// The asks of `cost` and `share` whose reads the paging tests compare: by role, by intent, of one intent.
+fn paged_asks() -> Vec<(&'static str, Value)> {
+    let w = |extra: Value| {
+        let mut p = json!({"since": "2026-11-16", "until": "2026-11-22"});
+        p.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        p
+    };
+    vec![
+        ("cost", w(json!({}))),
+        ("cost", w(json!({"by": "intent"}))),
+        ("cost", w(json!({"intent": "gadget"}))),
+        ("share", w(json!({}))),
+        ("share", w(json!({"intent": "gadget"}))),
+    ]
+}
+/// Whether the ask `p` of `name` reads the units: cost with an intent or by intent, share with an intent.
+fn reads_units(name: &str, p: &Value) -> bool {
+    p.get("intent").is_some() || (name == "cost" && p["by"] == "intent")
+}
+
+// spec: specs/ap/measure.md#R9
+// spec: specs/ap/measure.md#R10
+// spec: specs/ap/measure.md#R12
+#[test]
+fn cost_and_share_read_pages_of_a_thousand_halving() {
+    let bed = Bed::new();
+    let mut base = cost_store(&bed);
+    let mut f = cost_store(&bed);
+    f.paging = true;
+    f.halve("run", false);
+    f.halve("unit", false);
+    for (name, p) in paged_asks() {
+        let want = measure::answer(&mut base, name, STORE, &p).unwrap();
+        f.calls.clear();
+        f.bounds.clear();
+        assert_eq!(
+            measure::answer(&mut f, name, STORE, &p).unwrap(),
+            want,
+            "{name} {p}"
+        );
+        for kind in ["run", "unit"] {
+            let reads = f.reads(kind, false);
+            if kind == "unit" && !reads_units(name, &p) {
+                assert!(reads.is_empty(), "{name} {p}");
+                continue;
+            }
+            // The first page asks 1,000 with no filter; each failed page is asked again with half the limit, and
+            // the read goes on at the limit it reached, each next page with the continuation of the last answer.
+            let keys = f.keys(kind);
+            assert!(keys.len() > 1);
+            assert_eq!(reads[0].0, json!({"object_type": kind, "limit": 1000}));
+            let limits: Vec<u64> = reads
+                .iter()
+                .map(|(b, _)| b["limit"].as_u64().unwrap())
+                .collect();
+            let mut want_limits = HALVED[..9].to_vec();
+            want_limits.extend(std::iter::repeat_n(1, keys.len()));
+            assert_eq!(limits, want_limits, "{name} {kind}");
+            let continuations: Vec<Value> = reads[9..]
+                .iter()
+                .map(|(b, _)| b["continuation"].clone())
+                .collect();
+            let mut want_continuations = vec![Value::Null];
+            want_continuations.extend(keys[..keys.len() - 1].iter().map(|k| json!(k)));
+            assert_eq!(continuations, want_continuations, "{name} {kind}");
+            assert!(
+                reads
+                    .iter()
+                    .all(|(b, ms)| b.get("where").is_none() && *ms == 5_000)
+            );
+        }
+        // The other reads keep their page: the indicators' bulk reads start at 1,000 and are not halved.
+        assert!(
+            (f.reads("run", true).iter()).all(|(b, _)| b["limit"] == 1000),
+            "{name}"
+        );
+    }
+    assert_eq!(f.applies().len(), 0, "a function applies nothing");
+    // At the limit 1 the failure is returned: exit 3, the run read asked at every limit once.
+    for cause in ["output_too_large", "timeout"] {
+        for name in ["cost", "share"] {
+            let mut g = cost_store(&bed);
+            g.fail
+                .extend(HALVED.iter().map(|l| ("run", false, *l, cause)));
+            let e = measure::answer(&mut g, name, STORE, &paged_asks()[0].1).unwrap_err();
+            assert_eq!(
+                (e.code, e.detail["cause"].as_str(), measure::exit_of(&e)),
+                ("process_failed", Some(cause), 3),
+                "{name}"
+            );
+            let limits: Vec<u64> = (g.reads("run", false).iter())
+                .map(|(b, _)| b["limit"].as_u64().unwrap())
+                .collect();
+            assert_eq!(limits, HALVED, "{name} {cause}");
+        }
+    }
+    // Another failure of the call is returned at once, as on the base.
+    for name in ["cost", "share"] {
+        let mut g = cost_store(&bed);
+        g.fail.push(("run", false, 1000, "spawn"));
+        let e = measure::answer(&mut g, name, STORE, &paged_asks()[0].1).unwrap_err();
+        assert_eq!((e.code, measure::exit_of(&e)), ("process_failed", 3));
+        assert_eq!(g.reads("run", false).len(), 1, "{name}");
+    }
+}
+
+// spec: specs/ap/measure.md#R9
+#[test]
+fn cost_and_share_count_an_unqualified_page() {
+    let bed = Bed::new();
+    let mut base = cost_store(&bed);
+    let mut f = cost_store(&bed);
+    // Every page of the runs and units is unqualified, one object a page.
+    f.paging = true;
+    f.unqualified = vec![("run", false), ("unit", false)];
+    f.halve("run", false);
+    f.halve("unit", false);
+    for (name, p) in paged_asks() {
+        let want = measure::answer(&mut base, name, STORE, &p).unwrap();
+        f.calls.clear();
+        f.bounds.clear();
+        assert_eq!(
+            measure::answer(&mut f, name, STORE, &p).unwrap(),
+            want,
+            "{name} {p}"
+        );
+        assert_eq!(f.reads("run", false).len(), 9 + f.keys("run").len());
+    }
+}
+
+// spec: specs/ap/measure.md#R6
+#[test]
+fn sessions_pass_reads_runs_by_a_thousand_halving() {
+    let bed = Bed::new();
+    let cwd = bed.work("task-a");
+    let session = |name: &str, at: &str| {
+        bed.file(
+            &format!("accounts/claude-a/projects/p/{name}.jsonl"),
+            &[msg(name, at, &cwd, &format!("m-{name}"))],
+            "2026-11-19T10:00:01Z",
+        );
+    };
+    let mut base = Fake::new(&bed.dir);
+    let mut f = Fake::new(&bed.dir);
+    for (g, cache) in [
+        (&mut base, "cache/base.json"),
+        (&mut f, "cache/halved.json"),
+    ] {
+        g.env
+            .push(("AP_SESSIONS_CACHE".into(), bed.dir.path(cache)));
+        g.put("run", "act-codex", json!({"role": "implementer", "runtime": "codex", "model": "gpt-6.1-sol", "status": "closed", "started_at": "2026-11-18T10:00:00Z"}));
+    }
+    session("s-one", "2026-11-18T10:00:00Z");
+    session("s-two", "2026-11-18T11:00:00Z");
+    bed.pass(&mut base, "2026-11-18");
+    bed.pass(&mut f, "2026-11-18");
+    session("s-three", "2026-11-19T10:00:00Z");
+    let want = bed.pass(&mut base, "2026-11-18");
+    f.calls.clear();
+    f.bounds.clear();
+    f.paging = true;
+    f.halve("run", true);
+    let line = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(line, want);
+    assert_eq!(line["failed"], json!({}));
+    assert_eq!(f.runs(), base.runs());
+    // The runs of the runtime are read with their filter from 1,000 a page, halved down to 1.
+    let reads = f.reads("run", true);
+    assert_eq!(
+        reads[0].0,
+        json!({"object_type": "run", "where": {"all": [{"eq": ["runtime", "claude"]}]}, "limit": 1000})
+    );
+    let limits: Vec<u64> = reads
+        .iter()
+        .map(|(b, _)| b["limit"].as_u64().unwrap())
+        .collect();
+    let mut want_limits = HALVED[..9].to_vec();
+    want_limits.extend([1, 1]);
+    assert_eq!(limits, want_limits);
+    // Its intents keep their page of 15.
+    assert!((f.reads("intent", false).iter()).all(|(b, _)| b["limit"] == 15));
+    // An unqualified page is refused as on the base: exit 3, nothing applied.
+    let mut g = Fake::new(&bed.dir);
+    g.env.push((
+        "AP_SESSIONS_CACHE".into(),
+        bed.dir.path("cache/refused.json"),
+    ));
+    g.unqualified = vec![("run", true)];
+    let e = measure::run(&mut g, &bed.args("2026-11-18")).unwrap_err();
+    assert_eq!(
+        (e.code, measure::exit_of(&e)),
+        ("store_answer_unqualified", 3)
+    );
+    assert!(g.applies().is_empty());
 }

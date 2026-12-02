@@ -113,10 +113,10 @@ pub(super) fn cost(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
         }
         None => None,
     };
-    let (runs, _) = store::search_every(s, st, "run", store::PAGE)?;
+    let (runs, _) = store::search_every(s, st, "run", store::BULK_PAGE)?;
     let needs_units = w.intent.is_some() || w.by == "intent";
     let units: BTreeMap<String, Value> = match needs_units {
-        true => store::search_every(s, st, "unit", store::PAGE)?
+        true => store::search_every(s, st, "unit", store::BULK_PAGE)?
             .0
             .into_iter()
             .collect(),

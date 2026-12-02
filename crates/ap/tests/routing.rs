@@ -68,7 +68,15 @@ struct Fake {
     /// The finding actions the store refuses, by key.
     refuse: Vec<String>,
     fail_search: bool,
+    /// Searches answer as the engine pages: `limit` objects a page, after the key of `continuation`.
+    paging: bool,
+    /// The searches without a filter that fail as one call of `host` fails: of the kind, of the limit, by the cause.
+    fail: Vec<(&'static str, u64, &'static str)>,
+    /// The time bound of each call, in the order of `calls`.
+    bounds: Vec<u64>,
 }
+/// The limits of a read from 1,000 halved down to 1.
+const HALVED: [u64; 10] = [1000, 500, 250, 125, 62, 31, 15, 7, 3, 1];
 impl Fake {
     fn new() -> Self {
         let dir = std::env::temp_dir().join(format!(
@@ -88,6 +96,9 @@ impl Fake {
             calls: vec![],
             refuse: vec![],
             fail_search: false,
+            paging: false,
+            fail: vec![],
+            bounds: vec![],
         };
         f.put(
             "intent",
@@ -159,11 +170,13 @@ impl Fake {
         }
         let kind = b["object_type"].as_str().unwrap();
         let all = b["where"]["all"].as_array().cloned().unwrap_or_default();
-        let found: Vec<Value> = self
+        let after = b["continuation"].as_str();
+        let mut found: Vec<(String, Value)> = self
             .objects
             .iter()
-            .filter(|((k, _), f)| {
+            .filter(|((k, key), f)| {
                 k == kind
+                    && after.is_none_or(|a| key.as_str() > a)
                     && all.iter().all(|c| match (c.get("eq"), c.get("in")) {
                         (Some(e), _) => f[e[0].as_str().unwrap()] == e[1],
                         (_, Some(i)) => i[1]
@@ -173,9 +186,25 @@ impl Fake {
                         _ => panic!("filter {c}"),
                     })
             })
-            .map(|((k, key), f)| json!({"id": oid(k, key), "head": {"fields": wrap(f)}}))
+            .map(|((k, key), f)| {
+                (
+                    key.clone(),
+                    json!({"id": oid(k, key), "head": {"fields": wrap(f)}}),
+                )
+            })
             .collect();
-        self.ok(json!({"basis": {"qualified": true}, "objects": found, "continuation": null}))
+        let limit = b["limit"]
+            .as_u64()
+            .map_or(usize::MAX, |l| usize::try_from(l).unwrap());
+        let mut continuation = Value::Null;
+        if self.paging && found.len() > limit {
+            found.truncate(limit);
+            continuation = json!(found[limit - 1].0);
+        }
+        let objects: Vec<Value> = found.into_iter().map(|(_, o)| o).collect();
+        self.ok(
+            json!({"basis": {"qualified": true}, "objects": objects, "continuation": continuation}),
+        )
     }
     fn get(&self, b: &Value) -> Answer {
         let id = &b["id"];
@@ -288,7 +317,7 @@ impl Drop for Fake {
     }
 }
 impl System for Fake {
-    fn call(&mut self, program: &str, args: &[String], input: &Value, _ms: u64) -> Answer {
+    fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
         assert_eq!(program, "ont");
         let mut args = args.to_vec();
         if let Some(i) = args.iter().position(|a| a == "--store") {
@@ -296,7 +325,21 @@ impl System for Fake {
             args.truncate(i);
         }
         self.calls.push((args.clone(), input.clone()));
+        self.bounds.push(ms);
+        let failing = (self.fail.iter())
+            .find(|(k, l, _)| {
+                args[0] == "search"
+                    && input.get("where").is_none()
+                    && input["object_type"] == *k
+                    && input["limit"] == *l
+            })
+            .map(|(_, _, cause)| *cause);
         match args[0].as_str() {
+            "search" if failing.is_some() => Err(ap::host::Failure {
+                code: "process_failed",
+                field: "ont".into(),
+                detail: json!({"cause": failing, "ms": ms, "bound_ms": ms}),
+            }),
             "search" => self.search(input),
             "get" => self.get(input),
             "action" => {
@@ -896,5 +939,70 @@ fn routing_pass_help_names_pass() {
         }
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("measure routing"), "{name}");
+    }
+}
+
+// spec: specs/ap/routing.md#R10
+#[test]
+fn routing_pass_reads_intents_by_a_thousand_halving() {
+    let mut base = Fake::new();
+    bar_store(&mut base);
+    let want = pass(&mut base, &["--store", "/scratch/store.sqlite"]);
+    assert_eq!(want.1, 0, "{}", want.0);
+    let mut f = Fake::new();
+    bar_store(&mut f);
+    f.paging = true;
+    for limit in &HALVED[..8] {
+        f.fail.push(("intent", *limit, "output_too_large"));
+    }
+    f.fail.push(("intent", 3, "timeout"));
+    assert_eq!(pass(&mut f, &["--store", "/scratch/store.sqlite"]), want);
+    assert_eq!(f.applies(), base.applies());
+    // The first page asks 1,000 with no filter; each failed page is asked again with half the limit, and the read
+    // goes on at the limit it reached, each next page with the continuation of the last answer.
+    let reads: Vec<(Value, u64)> = (f.calls.iter().zip(&f.bounds))
+        .filter(|((a, b), _)| a[0] == "search" && b["object_type"] == "intent")
+        .map(|((_, b), ms)| (b.clone(), *ms))
+        .collect();
+    let keys: Vec<String> = (f.objects.keys())
+        .filter(|(k, _)| k == "intent")
+        .map(|(_, key)| key.clone())
+        .collect();
+    assert_eq!(keys.len(), 3);
+    assert_eq!(reads[0].0, json!({"object_type": "intent", "limit": 1000}));
+    let limits: Vec<u64> = (reads.iter())
+        .map(|(b, _)| b["limit"].as_u64().unwrap())
+        .collect();
+    let mut want_limits = HALVED[..9].to_vec();
+    want_limits.extend([1, 1, 1]);
+    assert_eq!(limits, want_limits);
+    let continuations: Vec<Value> = (reads[9..].iter())
+        .map(|(b, _)| b["continuation"].clone())
+        .collect();
+    assert_eq!(continuations, [Value::Null, json!(keys[0]), json!(keys[1])]);
+    assert!(
+        (reads.iter()).all(|(b, ms)| b.get("where").is_none() && *ms == 5_000),
+        "{reads:?}"
+    );
+    // At the limit 1 the failure is returned: exit 3, nothing applied.
+    for cause in ["output_too_large", "timeout"] {
+        let mut g = Fake::new();
+        bar_store(&mut g);
+        g.fail.extend(HALVED.iter().map(|l| ("intent", *l, cause)));
+        let argv: Vec<OsString> = ["routing", "--store", "/scratch/store.sqlite"]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        let e = measure::run(&mut g, &argv).unwrap_err();
+        assert_eq!(
+            (e.code, e.detail["cause"].as_str(), measure::exit_of(&e)),
+            ("process_failed", Some(cause), 3)
+        );
+        assert!(g.applies().is_empty());
+        let asked: Vec<Value> = (g.calls.iter())
+            .filter(|(a, b)| a[0] == "search" && b["object_type"] == "intent")
+            .map(|(_, b)| b["limit"].clone())
+            .collect();
+        assert_eq!(asked, HALVED.map(|l| json!(l)));
     }
 }
