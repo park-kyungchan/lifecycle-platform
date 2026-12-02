@@ -867,3 +867,42 @@ fn r12_the_repository_policy_names_the_regrouped_repositories() {
     let guarded = p["units"]["approval"]["guarded"].as_array().unwrap();
     assert!(guarded.contains(&json!("engine/**")), "{guarded:?}");
 }
+
+// spec: specs/ap/policy.md#R21
+// spec: specs/ap/routing.md#R1
+#[test]
+fn r21_the_repository_policy_routes_every_tier_to_claude_opus() {
+    const REVIEW_MODELS: [&str; 4] = ["opus", "fable", "gemini-4-neon-high", "gemini-4-neon-xhigh"];
+    let bytes = include_bytes!("../../../host/etc/agent-platform/policy.json");
+    let answer = check(&Fake::with(bytes), None).unwrap();
+    assert_eq!(answer["status"], "ok", "{answer}");
+    let p: Value = serde_json::from_slice(bytes).unwrap();
+    // Every tier of every row of the map is claude/opus; a row that lacks a size or a role fails the count.
+    let map = p["routing"]["map"].as_object().expect("routing.map is an object");
+    assert!(!map.is_empty(), "routing.map is empty");
+    assert!(map.contains_key("default"), "routing.map has no default: {map:?}");
+    let mut tiers = 0;
+    for (kind, row) in map {
+        for size in ["small", "large"] {
+            for role in ["implementer", "verifier"] {
+                let tier = &row[size][role];
+                assert_eq!(
+                    tier,
+                    &json!(["claude", "opus"]),
+                    "routing.map.{kind}.{size}.{role} is {tier}"
+                );
+                tiers += 1;
+            }
+        }
+    }
+    assert_eq!(tiers, 4 * map.len(), "tiers visited of {} kinds", map.len());
+    // The review models name no model outside the four.
+    let models = p["reviews"]["models"].as_array().expect("reviews.models is an array");
+    assert!(!models.is_empty(), "reviews.models is empty");
+    for model in models {
+        assert!(
+            model.as_str().is_some_and(|m| REVIEW_MODELS.contains(&m)),
+            "reviews.models holds {model}, outside {REVIEW_MODELS:?}"
+        );
+    }
+}
