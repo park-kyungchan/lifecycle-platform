@@ -1242,8 +1242,8 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
     let since_epoch = day_start(&o.since).unwrap_or(0);
     let st = o.store.as_deref();
     // The reads of the store come before any effect: a failed one ends the pass with nothing applied.
-    let found = store::search(s, st, "run", vec![json!({"eq": ["runtime", RUNTIME]})])?;
-    let intents = store::search_every(s, st, "intent", store::PAGE)?.0;
+    let found = store::search_bulk_timed(s, st, "run", vec![json!({"eq": ["runtime", RUNTIME]})])?;
+    let intents = store::search_every_where(s, st, "intent", None, store::PAGE)?.0;
     let walked = session_files(&o.accounts);
     let mut skipped = walked.skipped;
     let stages = read_stages(&o.work_root, &o.stage_dirs, &mut skipped);

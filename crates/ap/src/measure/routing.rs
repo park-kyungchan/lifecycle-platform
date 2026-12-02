@@ -67,7 +67,7 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
     );
     let st = store.as_deref();
     // The reads come before any effect: a failed one ends the pass with nothing applied (R10).
-    let mut intents = store::search_every(s, st, "intent", store::PAGE)?.0;
+    let mut intents = store::search_every(s, st, "intent", store::BULK_PAGE)?.0;
     intents.retain(|(_, f)| f["status"] == "confirmed");
     intents.sort_by(|a, b| a.0.cmp(&b.0));
     let mut sums: BTreeMap<(String, String, String), Sum> = BTreeMap::new();
