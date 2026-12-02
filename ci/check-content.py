@@ -128,7 +128,8 @@ if core > CORE_TERM_LIMIT:
 LIMITS = [("AGENTS.md", AGENTS_BYTE_LIMIT), ("skills/lead/SKILL.md", LEAD_SKILL_BYTE_LIMIT), ("skills/report/SKILL.md", REPORT_SKILL_BYTE_LIMIT)]
 LIMITS += [(f"skills/lead/references/{n}.md", limit) for n, limit in LEAD_REFERENCE_LIMITS.items()]
 # The method of a schema decision of the Ontology engine and its table of the engine's constructs.
-LIMITS += [("skills/ontology-engineering/SKILL.md", 4500), ("skills/ontology-engineering/references/engine-map.md", 8000)]
+LIMITS += [("skills/ontology-engineering/SKILL.md", 4500), ("skills/ontology-engineering/references/engine-map.md", 8000),
+           ("skills/ontology-engineering/references/proposal-form.md", 6000)]
 for path, limit in LIMITS:
     used = len(texts.get(path, "").encode())
     if used > limit:
