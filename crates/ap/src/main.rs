@@ -45,7 +45,7 @@ const VERBS: [(&str, &str, &str); 16] = [
     ),
     (
         "check",
-        "check <dir> [--timeout <seconds>] [-- <command> [<arg>...]]",
+        "check <dir> [--timeout <seconds>] [--reason <text>] [-- <command> [<arg>...]]",
         "One check",
     ),
     ("fn", "fn <name> < request.json", "The door"),
@@ -69,7 +69,7 @@ const STATUS_HELP: &str = "Usage: ap status [<key> [--requests] | --term <word>]
 const WORK_HELP: &str = "Usage: ap work [--store <path>]\nOne dispatch pass: starts each unit of the store that may start now as a run of ap unit run in a transient unit of the service manager, and notes on every ready unit that does not start what it waits on; one JSON answer.\n";
 const POLICY_HELP: &str = "Usage: ap policy check [<file>]\nRuns the policy file (the given one, else AP_POLICY_FILE, else /etc/agent-platform/policy.json) through every reader ap has of it and prints {\"status\":\"ok\",...} or the first refusal with its reader; it writes nothing.\n";
 const WATCH_HELP: &str = "Usage: ap watch [--record-login --totp-file <path> [--replace]]\nOne pass of the detectors delivery, login, services, host and records: opens, sees again, reopens and closes the findings of the store whose detector is watch:<name>, and prints one JSON answer. With --record-login it records the login reading the detector login compares with (login.json) and prints it.\n";
-const CHECK_HELP: &str = "Usage: ap check <dir> [--timeout <seconds>] [-- <command> [<arg>...]]\nRuns a repository's check (default ./check; a given command without a shell) for the worktree <dir>: on the local PC when the policy file names it in hosts.pc and it answers, is not busy and has at least hosts.pc.min_available_mb (default 2048) MB available (the smaller of its Linux's MemAvailable and Windows' free memory), else in <dir> on this host. The output streams back, the exit status is the command's (124 at the timeout, 1 to 14400 seconds, default 2700), and one record line is appended to AP_CHECKS_LOG (default /var/lib/agent-platform/checks.jsonl), with what the probe read of the PC and the lowest MemAvailable of its Linux while the command ran there.\n";
+const CHECK_HELP: &str = "Usage: ap check <dir> [--timeout <seconds>] [--reason <text>] [-- <command> [<arg>...]]\nRuns a repository's check (default ./check; a given command without a shell) for the worktree <dir>: on the local PC when the policy file names it in hosts.pc and it answers, is not busy and has at least hosts.pc.min_available_mb (default 2048) MB available (the smaller of its Linux's MemAvailable and Windows' free memory), else in <dir> on this host. The output streams back, the exit status is the command's (124 at the timeout, 1 to 14400 seconds, default 2700), and one record line is appended to AP_CHECKS_LOG (default /var/lib/agent-platform/checks.jsonl), with what the probe read of the PC, the lowest MemAvailable of its Linux while the command ran there and the seconds a command run here waited for the host's build lock. Inside a stage with limits (AP_DOOR) every call asks the stage's door: a verifier's whole check needs --reason <text> (1 to 500 bytes, one line), else the door refuses it reason_required (exit 2, nothing runs).\n";
 const BUILD_REVISION: &str = match option_env!("AP_BUILD_REVISION") {
     Some(value) => value,
     None => "unknown",

@@ -564,7 +564,23 @@ fn refused(code: &str, field: &str) -> Option<Value> {
 fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
-/// Each line of the door's record has exactly its eight members.
+/// A closing without its member `call`, and the call: 32 lower-case hexadecimal digits.
+fn split(closing: Option<Value>) -> (Option<Value>, Option<String>) {
+    let Some(mut v) = closing else {
+        return (None, None);
+    };
+    let call = v.as_object_mut().unwrap().remove("call").map(|c| {
+        let c = c.as_str().unwrap().to_owned();
+        assert!(
+            c.len() == 32 && c.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "{c}"
+        );
+        c
+    });
+    (Some(v), call)
+}
+/// Each line of the door's record has exactly its eight members, and a line of `check` or
+/// `checked` the ninth, `why`.
 fn eight(line: &Value) {
     let keys: BTreeSet<&str> = line
         .as_object()
@@ -572,7 +588,12 @@ fn eight(line: &Value) {
         .keys()
         .map(String::as_str)
         .collect();
-    let want: BTreeSet<&str> = ["at", "run", "role", "verb", "name", "ms", "exit", "reason"].into();
+    let mut want: BTreeSet<&str> =
+        ["at", "run", "role", "verb", "name", "ms", "exit", "reason"].into();
+    if line["verb"] == "check" || line["verb"] == "checked" {
+        want.insert("why");
+        assert!(line["why"].is_null() || line["why"].is_string(), "{line}");
+    }
     assert_eq!(keys, want, "{line}");
     let at = line["at"].as_str().unwrap();
     assert!(at.len() == 20 && at.ends_with('Z'), "{at}");
@@ -818,6 +839,18 @@ fn r2_every_other_request_is_refused_invalid_request_without_effect() {
         r[k] = v;
         line(r)
     };
+    let checked_ok = json!({"door": 1, "verb": "checked", "call": "0".repeat(32), "exit": 0,
+        "seconds": 1.5, "lock_wait_seconds": null});
+    let checked = |k: &str, v: Value| {
+        let mut r = checked_ok.clone();
+        r[k] = v;
+        line(r)
+    };
+    let checked_without = |k: &str| {
+        let mut r = checked_ok.clone();
+        r.as_object_mut().unwrap().remove(k);
+        line(r)
+    };
     let mut long = b"{\"door\": 1, \"x\": \"".to_vec();
     long.extend(vec![b'a'; 65_536]);
     long.extend(b"\"}\n");
@@ -849,6 +882,46 @@ fn r2_every_other_request_is_refused_invalid_request_without_effect() {
         ),
         ("a word not text", check("command", json!([1])), "command"),
         ("dir not text", check("dir", json!(null)), "dir"),
+        ("an empty reason", check("reason", json!("")), "reason"),
+        (
+            "a reason too long",
+            check("reason", json!("a".repeat(501))),
+            "reason",
+        ),
+        (
+            "a reason with a line feed",
+            check("reason", json!("a\nb")),
+            "reason",
+        ),
+        (
+            "a reason with a NUL",
+            check("reason", json!("a\u{0}b")),
+            "reason",
+        ),
+        ("a reason not text", check("reason", Value::Null), "reason"),
+        ("a call not hex", checked("call", json!("x")), "call"),
+        (
+            "a call in upper case",
+            checked("call", json!("A".repeat(32))),
+            "call",
+        ),
+        ("exit 256", checked("exit", json!(256)), "exit"),
+        ("exit -1", checked("exit", json!(-1)), "exit"),
+        ("exit as text", checked("exit", json!("0")), "exit"),
+        ("seconds -1", checked("seconds", json!(-1)), "seconds"),
+        ("seconds null", checked("seconds", Value::Null), "seconds"),
+        (
+            "a lock wait as text",
+            checked("lock_wait_seconds", json!("1")),
+            "lock_wait_seconds",
+        ),
+        ("no exit", checked_without("exit"), "exit"),
+        (
+            "no lock wait",
+            checked_without("lock_wait_seconds"),
+            "lock_wait_seconds",
+        ),
+        ("checked with a dir", checked("dir", json!(repo)), "request"),
     ];
     for (name, bytes, field) in &cases {
         let (out, err, closing) = raw(&door, bytes);
@@ -949,7 +1022,12 @@ fn r3_check_is_admitted_for_its_three_roles_and_its_own_cwd_alone() {
         let (door, repo) = (f.door(), f.s("repo"));
         let r = f.request(role);
         let running = f.start(r, true);
-        let (_, _, closing) = ask(&door, &check_request(&repo, &["./check"]));
+        let mut request = check_request(&repo, &["./check"]);
+        request["reason"] = json!("a doubt");
+        let (_, _, closing) = ask(&door, &request);
+        // Each closing the stage runs here after carries a call (R4).
+        let (closing, call) = split(closing);
+        assert!(call.is_some(), "{role}");
         let calls = |t: &Path| fs::read_to_string(t.join("pc/calls")).unwrap_or_default();
         if role == "reviewer" {
             assert_eq!(closing, refused("not_admitted", "role"));
@@ -958,7 +1036,9 @@ fn r3_check_is_admitted_for_its_three_roles_and_its_own_cwd_alone() {
             assert_eq!(calls(&running.t), "ping\n", "{role}");
             for dir in [&other, &link] {
                 let (_, _, closing) = ask(&door, &check_request(dir, &["./check"]));
+                let (closing, call) = split(closing);
                 assert_eq!(closing, refused("not_admitted", "dir"), "{role} {dir}");
+                assert!(call.is_some(), "{role} {dir}");
             }
         }
         let t = running.t.clone();
@@ -970,6 +1050,162 @@ fn r3_check_is_admitted_for_its_three_roles_and_its_own_cwd_alone() {
         for l in f.lines("door.jsonl") {
             eight(&l);
         }
+    }
+}
+
+/// The built `ap check` with `AP_DOOR` `door`, as a stage's client: the test's policy, its record
+/// files and lock, a `tailscale` that notes it ran.
+fn check_client(t: &Path, door: &str, args: &[&str]) -> Output {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_ap"));
+    c.arg("check")
+        .args(args)
+        .env_clear()
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", t.join("client").display()),
+        )
+        .env("HOME", t.join("home"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", t.join("gitconfig"))
+        .env("AP_POLICY_FILE", t.join("policy.json"))
+        .env("AP_CHECKS_LOG", t.join("client-checks.jsonl"))
+        .env("HOST_CARGO_LOCK", t.join("build.lock"))
+        .env("TMPDIR", t.join("tmp"))
+        .env("AP_DOOR", door)
+        .stdin(Stdio::null());
+    forks::forking(|| c.output()).unwrap()
+}
+/// The refusal a verifier's bare whole check prints: one line of JSON on standard error.
+fn reason_required(stderr: &[u8]) {
+    let text = text(stderr);
+    assert_eq!(text.lines().count(), 1, "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        v,
+        json!({"error": {"code": "reason_required", "field": "reason", "detail": null}})
+    );
+}
+
+// spec: specs/ap/door.md#R3
+// spec: specs/ap/door.md#R6
+// spec: specs/ap/check.md#R20
+#[test]
+fn r3_a_verifiers_whole_check_without_a_reason_is_refused_and_runs_nothing() {
+    if on_pc() {
+        return;
+    }
+    for role in ["verifier", "implementer", "fixer"] {
+        let f = Fake::new().with_policy();
+        fs::write(f.t.join("pc/down"), "").unwrap();
+        let (door, repo, other) = (f.door(), f.s("repo"), f.s("elsewhere"));
+        let t = f.t.clone();
+        let r = f.request(role);
+        let running = f.start(r, true);
+        let whole: [&[&str]; 4] = [
+            &["./check"],
+            &["./check", "all"],
+            &["./check", "test"],
+            &["./check", "all", "more"],
+        ];
+        for words in whole {
+            let (out, err, closing) = ask(&door, &check_request(&repo, words));
+            if role == "verifier" {
+                // No call: nothing runs here after it.
+                assert_eq!(closing, refused("reason_required", "reason"), "{words:?}");
+                assert!(out.is_empty() && err.is_empty(), "{words:?}");
+            } else {
+                let here = Some(json!({"here": "pc_unreachable"}));
+                assert_eq!(split(closing).0, here, "{role} {words:?}");
+            }
+        }
+        // A check that is not whole, and a whole one with its reason, are admitted.
+        let admitted: [(&[&str], Option<&str>); 3] = [
+            (&["./check", "content"], None),
+            (&["sh", "-c", "true"], None),
+            (&["./check"], Some("the gate ran before a merge")),
+        ];
+        for (words, reason) in admitted {
+            let mut request = check_request(&repo, words);
+            if let Some(reason) = reason {
+                request["reason"] = json!(reason);
+            }
+            let (_, _, closing) = ask(&door, &request);
+            let (closing, call) = split(closing);
+            assert_eq!(closing, Some(json!({"here": "pc_unreachable"})), "{role}");
+            assert!(call.is_some());
+        }
+        // The role and the dir are judged first.
+        let (_, _, closing) = ask(&door, &check_request(&other, &["./check"]));
+        assert_eq!(split(closing).0, refused("not_admitted", "dir"), "{role}");
+        // The client: a verifier's bare whole check prints the refusal, runs nothing and exits 2.
+        let bare = check_client(&t, &door, &[&repo]);
+        let reasoned = check_client(&t, &door, &[&repo, "--reason", "a doubt of the gate"]);
+        let (f, result) = running.finish();
+        assert_eq!(result.unwrap().1, 0);
+        if role == "verifier" {
+            assert_eq!(bare.status.code(), Some(2), "{bare:?}");
+            reason_required(&bare.stderr);
+            assert!(bare.stdout.is_empty(), "{bare:?}");
+        } else {
+            assert_eq!(bare.status.code(), Some(3), "{bare:?}");
+            assert_eq!(
+                text(&bare.stderr),
+                "check: on this host (pc_unreachable)\ncheck err\n"
+            );
+        }
+        assert_eq!(reasoned.status.code(), Some(3), "{reasoned:?}");
+        assert_eq!(text(&reasoned.stdout), format!("check ran in {repo}\n"));
+        let lines = f.lines("door.jsonl");
+        for l in &lines {
+            eight(l);
+        }
+        let refusals: Vec<&Value> = lines
+            .iter()
+            .filter(|l| l["reason"] == "reason_required")
+            .collect();
+        let pings = f.text("pc/calls").lines().filter(|l| *l == "ping").count();
+        let rows = f.lines("checks.jsonl");
+        if role == "verifier" {
+            // Four refused requests and the bare client's: none reached the PC, none left a row.
+            assert_eq!(refusals.len(), 5);
+            assert!(
+                refusals
+                    .iter()
+                    .all(|l| l["why"].is_null() && l["verb"] == "check")
+            );
+            assert_eq!(pings, 4);
+            assert_eq!(rows.len(), 1, "{rows:?}");
+        } else {
+            assert!(refusals.is_empty());
+            assert_eq!(rows.len(), 2, "{rows:?}");
+        }
+        let whys: Vec<&Value> = lines
+            .iter()
+            .filter(|l| l["verb"] == "check" && !l["why"].is_null())
+            .map(|l| &l["why"])
+            .collect();
+        assert_eq!(
+            whys,
+            [
+                &json!("the gate ran before a merge"),
+                &json!("a doubt of the gate")
+            ],
+            "{role}"
+        );
+        // The reasoned whole check's report: a line of `checked` with its call's name and reason.
+        let checked: Vec<&Value> = lines.iter().filter(|l| l["verb"] == "checked").collect();
+        let last = checked.last().unwrap();
+        assert_eq!(
+            (&last["name"], &last["why"], &last["exit"], &last["reason"]),
+            (
+                &json!("./check"),
+                &json!("a doubt of the gate"),
+                &json!(0),
+                &Value::Null
+            )
+        );
+        assert_eq!(rows.last().unwrap()["exit"], json!(3));
+        assert!(!f.t.join("client-checks.jsonl").exists());
     }
 }
 
@@ -1086,7 +1322,7 @@ fn r4_a_pc_down_busy_or_lost_closes_here_without_a_row_or_a_command() {
             other => fs::write(t.join("pc").join(other), "").unwrap(),
         }
         let (out, err, closing) = ask(&door, &check_request(&repo, &command));
-        assert_eq!(closing, Some(json!({ "here": reason })), "{how}");
+        assert_eq!(split(closing).0, Some(json!({ "here": reason })), "{how}");
         assert!(out.is_empty(), "{how}");
         if how == "lose" {
             assert!(text(&err).starts_with("check: on pc ("), "{}", text(&err));
@@ -1126,12 +1362,15 @@ fn r4_a_policy_or_worktree_the_door_refuses_closes_here_with_its_code() {
     let t = f.t.clone();
     let r = f.request("verifier");
     let running = f.start(r, true);
+    // A verifier's whole check names its doubt (R3).
+    let mut reasoned = check_request(&repo, &["./check"]);
+    reasoned["reason"] = json!("a doubt");
     fs::write(t.join("policy.json"), "{\"hosts\": []}").unwrap();
-    let (_, _, closing) = ask(&door, &check_request(&repo, &["./check"]));
-    assert_eq!(closing, Some(json!({"here": "policy_invalid"})));
+    let (_, _, closing) = ask(&door, &reasoned);
+    assert_eq!(split(closing).0, Some(json!({"here": "policy_invalid"})));
     fs::write(t.join("policy.json"), "{}").unwrap();
-    let (_, _, closing) = ask(&door, &check_request(&repo, &["./check"]));
-    assert_eq!(closing, Some(json!({"here": "no_pc_in_policy"})));
+    let (_, _, closing) = ask(&door, &reasoned);
+    assert_eq!(split(closing).0, Some(json!({"here": "no_pc_in_policy"})));
     let made = forks::forking(|| {
         Command::new("git")
             .args(["-C", &repo, "remote", "set-url", "origin", "/srv/repo.git"])
@@ -1139,8 +1378,8 @@ fn r4_a_policy_or_worktree_the_door_refuses_closes_here_with_its_code() {
             .unwrap()
     });
     assert!(made.status.success());
-    let (_, _, closing) = ask(&door, &check_request(&repo, &["./check"]));
-    assert_eq!(closing, Some(json!({"here": "origin_not_github"})));
+    let (_, _, closing) = ask(&door, &reasoned);
+    assert_eq!(split(closing).0, Some(json!({"here": "origin_not_github"})));
     let (f, _) = running.finish();
     assert!(!f.t.join("pc/calls").exists());
 }
@@ -1711,7 +1950,7 @@ fn r20_ap_check_under_the_door_for_each_of_its_outcomes() {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(text(&out.stderr), "check: on this host (no_door)\n");
     assert_eq!(text(&out.stdout), format!("door=unset in {repo}\n"));
-    // A policy without `hosts.pc`: here, and the door is not asked.
+    // A policy without `hosts.pc`: the door is asked and closes here (two lines: `check`, `checked`).
     fs::remove_file(t.join("pc/down")).unwrap();
     let lines_before = fs::read_to_string(t.join("door.jsonl"))
         .unwrap()
@@ -1726,7 +1965,7 @@ fn r20_ap_check_under_the_door_for_each_of_its_outcomes() {
         .unwrap()
         .lines()
         .count();
-    assert_eq!(lines_before, lines_after);
+    assert_eq!(lines_before + 2, lines_after);
     // Without `AP_DOOR` a command here has none either, and `ap check` appends its own row.
     let out = check(None, &["sh", "-c", show]);
     assert_eq!(text(&out.stdout), format!("door=unset in {repo}\n"));
@@ -1753,10 +1992,292 @@ fn r20_ap_check_under_the_door_for_each_of_its_outcomes() {
         text(&door_refused.stdout),
         format!("door=unset in {repo}\n")
     );
-    // The client started no `tailscale` and appended no row; the PC's one row is the door's.
+    // The client started no `tailscale` and appended no row: every row is the door's, the PC's one
+    // and one of each call run here after `here` or a refusal (not after `no_door`).
     assert!(!f.t.join("client-tailscale").exists());
     assert_eq!(f.lines("client-checks.jsonl").len(), 1);
-    assert_eq!(f.lines("checks.jsonl").len(), 1);
+    let rows = f.lines("checks.jsonl");
+    let reasons: Vec<&Value> = rows.iter().map(|r| &r["reason"]).collect();
+    assert_eq!(
+        reasons,
+        [
+            &Value::Null,
+            &json!("pc_unreachable"),
+            &json!("no_pc_in_policy"),
+            &json!("door_refused")
+        ]
+    );
+}
+
+// spec: specs/ap/check.md#R20
+// spec: specs/ap/door.md#R4
+#[test]
+fn r20_without_hosts_pc_the_door_is_asked_and_answers_here() {
+    if on_pc() {
+        return;
+    }
+    for role in ["implementer", "verifier"] {
+        let f = Fake::new().with_policy();
+        f.policy_with_pc(false);
+        let (door, repo) = (f.door(), f.s("repo"));
+        let t = f.t.clone();
+        let r = f.request(role);
+        let running = f.start(r, true);
+        let show = "echo door=${AP_DOOR:-unset} in $PWD";
+        let out = check_client(&t, &door, &[&repo, "--", "sh", "-c", show]);
+        let bare = check_client(&t, &door, &[&repo]);
+        let (f, result) = running.finish();
+        assert_eq!(result.unwrap().1, 0);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(text(&out.stderr), "check: on this host (no_pc_in_policy)\n");
+        assert_eq!(text(&out.stdout), format!("door=unset in {repo}\n"));
+        let lines = f.lines("door.jsonl");
+        for l in &lines {
+            eight(l);
+        }
+        let seen: Vec<(&Value, &Value)> =
+            lines.iter().map(|l| (&l["verb"], &l["reason"])).collect();
+        if role == "verifier" {
+            // The door judges a verifier's whole check also without `hosts.pc`.
+            assert_eq!(bare.status.code(), Some(2), "{bare:?}");
+            reason_required(&bare.stderr);
+            assert!(bare.stdout.is_empty());
+            assert_eq!(
+                seen,
+                [
+                    (&json!("check"), &json!("no_pc_in_policy")),
+                    (&json!("checked"), &Value::Null),
+                    (&json!("check"), &json!("reason_required")),
+                ]
+            );
+        } else {
+            assert_eq!(bare.status.code(), Some(3), "{bare:?}");
+            assert_eq!(seen.len(), 4);
+        }
+        // The rows are the door's; no `tailscale` ran on either side.
+        let rows = f.lines("checks.jsonl");
+        assert!(!rows.is_empty());
+        for row in &rows {
+            assert_eq!(
+                (&row["host"], &row["reason"], &row["reported_by"]),
+                (&json!("local"), &json!("no_pc_in_policy"), &json!("stage"))
+            );
+        }
+        assert!(!f.t.join("client-checks.jsonl").exists());
+        assert!(!f.t.join("client-tailscale").exists());
+        assert!(!f.t.join("pc/calls").exists());
+    }
+}
+
+/// The keys of a row the door appends from a stage's report (`specs/ap/check.md` R15).
+const REPORTED_KEYS: [&str; 19] = [
+    "command",
+    "dir",
+    "end",
+    "exit",
+    "head",
+    "host",
+    "lock_wait_seconds",
+    "pc_available_mb",
+    "pc_cpus",
+    "pc_load",
+    "pc_min_wsl_available_mb",
+    "pc_windows_available_mb",
+    "pc_wsl_available_mb",
+    "reason",
+    "reported_by",
+    "repository",
+    "run",
+    "seconds",
+    "start",
+];
+fn epoch_of(stamp: &Value) -> i64 {
+    let out = Command::new("date")
+        .args(["-u", "-d", stamp.as_str().unwrap(), "+%s"])
+        .output()
+        .unwrap();
+    text(&out.stdout).trim().parse().unwrap()
+}
+
+// spec: specs/ap/check.md#R15
+// spec: specs/ap/check.md#R20
+// spec: specs/ap/door.md#R4
+// spec: specs/ap/door.md#R6
+// spec: specs/ap/door.md#R3
+#[test]
+fn r20_a_check_run_here_under_the_door_leaves_one_row_through_the_door() {
+    if on_pc() {
+        return;
+    }
+    let f = Fake::new().with_policy();
+    fs::write(f.t.join("pc/down"), "").unwrap();
+    write(&f.t.join("build.lock"), "", 0o644);
+    let (door, repo) = (f.door(), f.s("repo"));
+    let t = f.t.clone();
+    // A second worktree on GitHub, which is not the stage's: the door refuses it by its `dir`.
+    let other = f.s("other");
+    let made = forks::forking(|| {
+        Command::new("bash")
+            .args([
+                "-c",
+                &format!(
+                    "mkdir -p {other} && cd {other} && git init -q -b main . \
+                     && git remote add origin https://github.com/example/other.git \
+                     && git -c user.name=t -c user.email=t@e commit -q --allow-empty -m one"
+                ),
+            ])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", t.join("gitconfig"))
+            .output()
+            .unwrap()
+    });
+    assert!(made.status.success(), "{made:?}");
+    let head = text(
+        &Command::new("git")
+            .args(["-C", &repo, "rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_owned();
+    let r = f.request("implementer");
+    let running = f.start(r, true);
+    // The command's status is `ap check`'s; its row comes from the door.
+    let four = check_client(&t, &door, &[&repo, "--", "sh", "-c", "echo out; exit 4"]);
+    assert_eq!(four.status.code(), Some(4), "{four:?}");
+    assert_eq!(text(&four.stdout), "out\n");
+    assert_eq!(text(&four.stderr), "check: on this host (pc_unreachable)\n");
+    // A command that does not start: 127, and its row's exit is null.
+    let none = check_client(&t, &door, &[&repo, "--", "/nonexistent/program"]);
+    assert_eq!(none.status.code(), Some(127), "{none:?}");
+    // Refused by its dir: the command runs in the other worktree, as `door_refused`.
+    let refused_dir = check_client(&t, &door, &[&other, "--", "true"]);
+    assert_eq!(refused_dir.status.code(), Some(0), "{refused_dir:?}");
+    assert_eq!(
+        text(&refused_dir.stderr),
+        "check: on this host (door_refused)\n"
+    );
+    // A report of the test's own: the door takes the call it gave once, and no other.
+    let (_, _, closing) = ask(&door, &check_request(&repo, &["sh", "-c", "exit 9"]));
+    let (_, call) = split(closing);
+    let call = call.unwrap();
+    let report = json!({"door": 1, "verb": "checked", "call": call, "exit": 9,
+        "seconds": 2.5, "lock_wait_seconds": 0.125});
+    assert_eq!(ask(&door, &report).2, Some(json!({"exit": 0})));
+    assert_eq!(
+        ask(&door, &report).2,
+        refused("not_admitted", "call"),
+        "a call is reported once"
+    );
+    let mut unknown = report.clone();
+    unknown["call"] = json!("0123456789abcdef0123456789abcdef");
+    assert_eq!(ask(&door, &unknown).2, refused("not_admitted", "call"));
+    let (f, result) = running.finish();
+    assert_eq!(result.unwrap().1, 0);
+    let rows = f.lines("checks.jsonl");
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    let run = json!(f.s("x.md.run.json"));
+    for row in &rows {
+        let keys: Vec<&str> = row
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let mut keys = keys;
+        keys.sort_unstable();
+        assert_eq!(keys, REPORTED_KEYS, "{row}");
+        assert_eq!(
+            (&row["host"], &row["reported_by"], &row["run"]),
+            (&json!("local"), &json!("stage"), &run)
+        );
+        for k in REPORTED_KEYS.iter().filter(|k| k.starts_with("pc_")) {
+            assert_eq!(row[*k], Value::Null, "{k}");
+        }
+        let seconds = row["seconds"].as_f64().unwrap();
+        assert!(seconds >= 0.0, "{row}");
+        let (start, end) = (epoch_of(&row["start"]), epoch_of(&row["end"]));
+        assert!(
+            start <= end && end - start <= seconds.ceil() as i64 + 1,
+            "{row}"
+        );
+    }
+    let own = |row: &Value| {
+        (
+            row["dir"].clone(),
+            row["head"].clone(),
+            row["repository"].clone(),
+        )
+    };
+    let mine = (json!(repo), json!(head), json!("example/repo"));
+    assert_eq!(own(&rows[0]), mine);
+    assert_eq!(
+        (&rows[0]["reason"], &rows[0]["exit"], &rows[0]["command"]),
+        (
+            &json!("pc_unreachable"),
+            &json!(4),
+            &json!(["sh", "-c", "echo out; exit 4"])
+        )
+    );
+    // The lock file exists: a wrapped command's wait for it is measured in `ap check`.
+    let wait = rows[0]["lock_wait_seconds"].as_f64().unwrap();
+    assert!((0.0..30.0).contains(&wait), "{wait}");
+    assert_eq!(
+        (&rows[1]["exit"], &rows[1]["command"]),
+        (&Value::Null, &json!(["/nonexistent/program"]))
+    );
+    // A call refused by its dir: the request's dir as text, never opened, and no head or repository.
+    assert_eq!(own(&rows[2]), (json!(other), Value::Null, Value::Null));
+    assert_eq!(
+        (&rows[2]["reason"], &rows[2]["exit"]),
+        (&json!("door_refused"), &json!(0))
+    );
+    // The test's own report: its numbers, the door's record of the call, the head the door read.
+    assert_eq!(own(&rows[3]), mine);
+    assert_eq!(
+        (
+            &rows[3]["exit"],
+            &rows[3]["seconds"],
+            &rows[3]["lock_wait_seconds"],
+            &rows[3]["command"]
+        ),
+        (
+            &json!(9),
+            &json!(2.5),
+            &json!(0.125),
+            &json!(["sh", "-c", "exit 9"])
+        )
+    );
+    // Every line of the record: `check`, then `checked` for each call run here.
+    let lines = f.lines("door.jsonl");
+    for l in &lines {
+        eight(l);
+    }
+    let seen: Vec<(&Value, &Value, &Value, &Value)> = lines
+        .iter()
+        .map(|l| (&l["verb"], &l["name"], &l["exit"], &l["reason"]))
+        .collect();
+    let (check, checked) = (json!("check"), json!("checked"));
+    let (sh, prog, tru) = (json!("sh"), json!("/nonexistent/program"), json!("true"));
+    let (null, zero) = (Value::Null, json!(0));
+    let (here, gone) = (json!("pc_unreachable"), json!("not_admitted"));
+    assert_eq!(
+        seen,
+        [
+            (&check, &sh, &null, &here),
+            (&checked, &sh, &zero, &null),
+            (&check, &prog, &null, &here),
+            (&checked, &prog, &zero, &null),
+            (&check, &tru, &null, &gone),
+            (&checked, &tru, &zero, &null),
+            (&check, &sh, &null, &here),
+            (&checked, &sh, &zero, &null),
+            (&checked, &null, &null, &gone),
+            (&checked, &null, &null, &gone),
+        ]
+    );
+    assert!(!f.t.join("client-checks.jsonl").exists());
 }
 
 /// The host's hook of the tests: it notes its working directory and its environment, and refuses

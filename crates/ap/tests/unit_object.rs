@@ -2801,17 +2801,16 @@ fn r33_the_frames_and_the_change() {
     );
     assert!(verifier.ends_with(&change), "{verifier}");
     assert!(include_str!("../src/unit/frames/implementer.md").contains("page_cannot_hold"));
-    // The door's two functions and the page's `## Use` in the frames of the stages.
-    let route =
-        "echo '{\"parameters\":{\"words\":\"<what you look for>\",\"limit\":5}}' | ap fn route";
-    let clause = "echo '{\"parameters\":{\"key\":\"<owner>/<name>:<path>#R<n>\"}}' | ap fn clause";
-    let reads = "Read a requirement the page cites with clause instead of opening the specification whole; ask route before a search over the repository.";
+    // The door's one command and the page's `## Use` in the frames of the stages: no function a
+    // stage role's grant lacks, and no word that a check still reaches the local PC.
+    let door = "- One command leaves your view through the stage's door: `ap check <worktree>`, which the door places by the host's policy.\n";
     for frame in [
         include_str!("../src/unit/frames/implementer.md"),
         include_str!("../src/unit/frames/verifier.md"),
         include_str!("../src/unit/frames/fixer.md"),
     ] {
-        assert!(frame.contains(route) && frame.contains(clause) && frame.contains(reads));
+        assert!(frame.contains(door), "{frame}");
+        assert!(!frame.contains("ap fn") && !frame.contains("still reaches the local PC"));
     }
     assert!(include_str!("../src/unit/frames/implementer.md").contains(
         "- The page's section \"## Use\", when present, names the run that will show the result in use: build what that run needs, do not perform it, and say in your report how to perform it.\n"
