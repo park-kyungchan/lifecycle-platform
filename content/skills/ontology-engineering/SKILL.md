@@ -27,6 +27,7 @@ Each file of the reference has a class, which says what it may be cited for:
 5. Read palantir/TRENDS.md for what Palantir said most recently about it. Take it as direction, not as a rule.
 6. Translate with references/engine-map.md: the cell's row gives this engine's construct, its state and the requirement that states it; read that requirement. A decision the engine cannot hold (`absent`, or a `differs` that excludes it) is reported as a finding, not built around in a schema.
 7. Write the decision with its citation `palantir/<path>:<a>-<b>` and the engine construct it becomes. Where the reference is silent (the section Silent decisions of palantir/INDEX.md, or no row), say so and decide from this host's cases.
+8. A schema change is shown to the user in [references/proposal-form.md](references/proposal-form.md) and installed after the user's typed acceptance.
 
 ## 3. Before a schema change is done
 
@@ -42,8 +43,6 @@ Each file of the reference has a class, which says what it may be cited for:
 | --- | --- |
 | The reference | `/root/workspace/external/reference-docs/palantir/` |
 | Decisions by cell and band | `/root/workspace/external/reference-docs/palantir/INDEX.md` |
-| What Palantir said most recently | `/root/workspace/external/reference-docs/palantir/TRENDS.md` |
 | The cells | `/root/workspace/external/reference-docs/palantir/index/concepts.json` |
-| Each cell in this engine | [references/engine-map.md](references/engine-map.md) |
 | The engine's specifications | `git -C /root/workspace/platforms/lifecycle-platform show origin/main:engine/specs/ont/<file>` |
 | The engine | `git -C /root/workspace/platforms/lifecycle-platform show origin/main:engine/README.md` |
