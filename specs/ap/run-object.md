@@ -23,7 +23,7 @@ Purpose: a stage that works for a unit or an intent is one `run` object of the s
 
 ## Interface
 
-`unit` and `intent` name an object of the store at schema version 11; `store` is given to every `ont` call of the run as `--store`, as the older verbs give theirs; without it the calls reach the default store. A stage killed with its `ap run` leaves a `run` with status `running`: that is the truth the store holds, and the unit that comes back closes it, or the Lead, after it stopped the recorded scope by its name, with R14. `ap run` handles no signal (the standard library has none and `forbid(unsafe_code)` holds): after a signalled `ap run` the scope lives to its bound unless stopped.
+`unit` and `intent` name an object of the store at schema version 11; `store` is given to every `ont` call of the run as `--store`, as the older verbs give theirs; without it the calls reach the default store. A stage killed with its `ap run` leaves a `run` with status `running`: that is the truth the store holds, and the unit that comes back closes it, or the dispatch pass (`specs/ap/work.md` R28, at most three per pass), or the Lead, after it stopped the recorded scope by its name, with R14. `ap run` handles no signal (the standard library has none and `forbid(unsafe_code)` holds): after a signalled `ap run` the scope lives to its bound unless stopped.
 
 Refusals, all exit 2 before any effect: `invalid_input` (fields `unit`, `intent`, `store`, `git_author`, `ont_role`; for R14 `close`, `store` and any other member's name), `env_forbidden` (field `env`), `unknown_unit`, `unknown_intent`, and for R14 `unknown_run`, `record_mismatch` and `run_still_active` (field `close`); R14's failed store call is exit 3 with the store's code.
 
@@ -31,6 +31,6 @@ The role and the author are claims, not proofs: an account's settings file or an
 
 ## Not included
 
-- No sweep that closes a run left `running` by itself (R14 closes one object the Lead names), no indicator read from the objects, no change to the schema.
+- No sweep beyond that pass's (`specs/ap/work.md` R28), no indicator read from the objects, no change to the schema.
 - No change to `ap unit`: its stages get `unit` and `git_author` in later units.
 - No check that `unit`, `intent` or `store` belong together: the store answers.

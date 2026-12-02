@@ -211,7 +211,7 @@ What a case record means, for the read-out (`evals/readout.py`) and any other re
 
 ## The dispatch pass
 
-`ap work [--store <path>]`: `specs/ap/work.md`; the timer, its install, the switch and the undo are in `deploy/README.md`, "The dispatch pass". With the policy's member `writer` the pass also starts `ap unit write <key>` for the draft units of each intent's horizon that have no page, `ap` with no argument and `ONT_FN_NAME=horizon` being that horizon as the store's function (`specs/ap/work.md` R23 to R25).
+`ap work [--store <path>]`: `specs/ap/work.md`; the timer, its install, the switch and the undo are in `deploy/README.md`, "The dispatch pass". With the policy's member `writer` the pass also starts `ap unit write <key>` for the draft units of each intent's horizon that have no page, `ap` with no argument and `ONT_FN_NAME=horizon` being that horizon as the store's function (`specs/ap/work.md` R23 to R25). Each pass also closes at most three orphan run objects by `specs/ap/run-object.md` R14, as `specs/ap/work.md` R28 states, and lists them under `runs`.
 
 ## The watch
 
