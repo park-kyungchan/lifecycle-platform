@@ -17,6 +17,7 @@ Write section 0 of the Design first, strictly from facts read or run TODAY with 
 0. Verified facts (command or file:line, read today); user decisions and plan rows on this topic, plus every departure.
 1. Use: first user, route, and real run proving use.
 2. Decision: chosen architecture; rejected alternatives and why; explicit non-goals.
+   Ontology: the decisions this design adds or changes, each with its data, logic, action and security.
 3. Invariants: each paired with an executable check; for effects, crash-walk between every two steps.
 4. Pull requests in order: what each makes usable and rough changed-lines estimate.
 5. Undo, and the point after which undo requires a migration.

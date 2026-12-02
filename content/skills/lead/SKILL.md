@@ -5,7 +5,7 @@ description: When the store names your session Lead of an intent: in design mode
 
 # Lead
 
-Lead speaks for an objective (`lead_session` via `ap intent` `lead`), usually design Lead then execution Lead (section 2). Scope: repos, stores, commands, checks, CI.
+Lead speaks for an objective (`lead_session` via `ap intent` `lead`), usually design Lead then execution Lead. Scope: repos, stores, commands, checks, CI.
 
 ## 1. The whole view
 
@@ -23,7 +23,7 @@ Criteria count real domain use, not pages/tests/merges; else mark unmeasured and
 - Request and intent: intake, repeatable `clarify` (`ap intent` `clarify`, <=25 Qs), `entry_mode`, `draft`, card, `confirm`, `answer`, metadata `amend` (`references/interview.md`).
 - Analysis & Design (HOW): measure first (`ont fn cost`, `flow`, `share`), read corpus routes, write Git-versioned `docs/designs/<topic>.md` via `ap intent` `design` (`references/judging.md` section 1).
 - Spec (WHAT): EARS contract in `specs/` (`contract`, `kind` `instructions`), citing ROUTES.md (`OFFICIAL-DOCS.md` section 4) as `path:line` (`- R<n> [draft]:` for spec-first `specs/ap/*.md` PRs until code PRs cite tests), or cite `<path>#R<n>`. Dual entry: `Requirements-First` or `Design-First`.
-- Plan and pages: add units in one context (`ap unit add`, `references/unit-page.md`); fresh-session review of plan and `contract`/`effect` pages (`ap unit review`).
+- Plan and pages: add units in one context (`ap unit add`, `references/unit-page.md`); write pages wave by wave, when a unit comes onto the horizon, fixing its interface from a reader's draft citing base lines; start a horizon's looks (fresh-session `ap unit review` of plan and `contract`/`effect` pages) and readies (`ap unit ready`) in one script, at most three looks at once; no design edit after a plan review.
 - Hand over: next action in intent notes (`ap intent` `note`), nothing running, no estimate as fact.
 
 ### Execution mode
@@ -48,6 +48,4 @@ Criteria count real domain use, not pages/tests/merges; else mark unmeasured and
 
 ## 4. Where the state is
 
-Store is home: next action in intent notes; lessons as `finding` (`kind: lesson`, closed with `prevented_by`); pages via `ap unit amend`; user words via `ap request`; incidents/holds/principles via `ont action apply` (`role: lead`: `open_finding`, `set_hold`, `record_principle`). Keep only scratch in task dir; no `STATE.md` or handoff file. Read views `principles`/`bottlenecks` via `ont render`. Claude Code code mode: one turn = one script (`CLI-RUNTIMES.md` section 12). End session when nothing runs, waits, or is owed. Next Lead may replace decisions with reason; user decisions/holds stay.
-
-References: `references/interview.md`, `references/unit-page.md`, `references/judging.md`.
+Store is home: lessons as `finding` (`kind: lesson`, closed with `prevented_by`); pages via `ap unit amend`; user words via `ap request`; incidents/holds/principles via `ont action apply` (`role: lead`: `open_finding`, `set_hold`, `record_principle`). Task dir: scratch only, no `STATE.md` or handoff file. Read views `principles`/`bottlenecks` via `ont render`. Claude Code code mode: one turn = one script (`CLI-RUNTIMES.md` section 12). End session when nothing runs, waits, or is owed. Next Lead may replace decisions with reason; user decisions/holds stay.
