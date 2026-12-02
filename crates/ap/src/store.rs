@@ -677,7 +677,7 @@ pub fn search_seen(
     all: Vec<Value>,
     seen: &mut Seen,
 ) -> Result<Vec<Found>, Failure> {
-    search_paged(s, store, kind, all, PAGE, seen)
+    search_paged(s, store, kind, all, (PAGE, false), seen)
 }
 /// `search_seen` with an explicit starting page size (`STATUS_PAGE` or `BULK_PAGE`), adaptively
 /// halving on `output_too_large`.
@@ -689,7 +689,7 @@ pub fn search_limit(
     limit: u64,
     seen: &mut Seen,
 ) -> Result<Vec<Found>, Failure> {
-    search_paged(s, store, kind, all, limit, seen)
+    search_paged(s, store, kind, all, (limit, false), seen)
 }
 /// Bulk `search`: starts at `BULK_PAGE` (1,000 objects per page) and adaptively halves the page limit
 /// if `ont` exceeds `host::ANSWER_LIMIT` (`output_too_large`), eliminating subprocess storms while
@@ -700,7 +700,14 @@ pub fn search_bulk(
     kind: &str,
     all: Vec<Value>,
 ) -> Result<Vec<Found>, Failure> {
-    search_paged(s, store, kind, all, BULK_PAGE, &mut Seen::default())
+    search_paged(
+        s,
+        store,
+        kind,
+        all,
+        (BULK_PAGE, false),
+        &mut Seen::default(),
+    )
 }
 /// `search_bulk`, noting the envelope of the first answer in `seen`.
 pub fn search_bulk_seen(
@@ -710,14 +717,30 @@ pub fn search_bulk_seen(
     all: Vec<Value>,
     seen: &mut Seen,
 ) -> Result<Vec<Found>, Failure> {
-    search_paged(s, store, kind, all, BULK_PAGE, seen)
+    search_paged(s, store, kind, all, (BULK_PAGE, false), seen)
+}
+/// `search_bulk` that also halves the limit of a page that ends on its time bound (a `timeout` of the one call), down
+/// to 1, where the failure is returned; an unqualified page is refused as `search_bulk` refuses it.
+pub fn search_bulk_timed(
+    s: &mut impl System,
+    store: Option<&str>,
+    kind: &str,
+    all: Vec<Value>,
+) -> Result<Vec<Found>, Failure> {
+    search_paged(s, store, kind, all, (BULK_PAGE, true), &mut Seen::default())
+}
+/// Whether a page that failed with `f` is asked again with half its limit: on `output_too_large` (`host::ANSWER_LIMIT`),
+/// and with `late` also on `timeout` (the call's time bound).
+fn halves(f: &Failure, late: bool) -> bool {
+    f.code == "process_failed"
+        && (f.detail["cause"] == "output_too_large" || (late && f.detail["cause"] == "timeout"))
 }
 fn search_paged(
     s: &mut impl System,
     store: Option<&str>,
     kind: &str,
     all: Vec<Value>,
-    start_limit: u64,
+    (start_limit, late): (u64, bool),
     seen: &mut Seen,
 ) -> Result<Vec<Found>, Failure> {
     let mut limit = start_limit.clamp(1, BULK_PAGE);
@@ -726,11 +749,7 @@ fn search_paged(
     loop {
         q["limit"] = json!(limit);
         let v = match call(s, store, &["search"], &q) {
-            Err(f)
-                if f.code == "process_failed"
-                    && f.detail["cause"] == "output_too_large"
-                    && limit > 1 =>
-            {
+            Err(f) if halves(&f, late) && limit > 1 => {
                 limit = (limit / 2).max(1);
                 continue;
             }
@@ -759,18 +778,22 @@ fn search_paged(
         }
     }
 }
-/// Every head of `kind` the store answers, page by page (`page` objects a page), and whether every page was
-/// qualified: unlike `search`, a page that is not (a head past its freshness) is read and counted
-/// (`specs/ap/route.md` R17). Each page is one attempt of 5 seconds and a `store_busy` answer one more.
+/// Every head of `kind` the store answers, page by page from `page` objects a page (`BULK_PAGE` for the functions
+/// and the routing pass, `specs/ap/measure.md` R9), and whether every page was qualified: unlike `search`, a page
+/// that is not (a head past its freshness) is read and counted (`specs/ap/route.md` R17). Each page is one attempt
+/// of 5 seconds and a `store_busy` answer one more; a page that fails on `output_too_large` or on that bound (a
+/// `timeout`) is asked again with half the limit, and the read goes on at that limit; at the limit 1 the failure is
+/// returned.
 pub fn search_every(
     s: &mut impl System,
     store: Option<&str>,
     kind: &str,
     page: u64,
 ) -> Result<(Vec<Found>, bool), Failure> {
-    search_every_where(s, store, kind, None, page)
+    every_page(s, store, kind, None, (page, true))
 }
-/// `search_every` with the filter `filter` (`specs/ap/clause.md` R9).
+/// Every head of `kind` the filter `filter` matches (none: every head), page by page (`page` objects a page, never
+/// halved), read and counted as `search_every` reads them (`specs/ap/clause.md` R9).
 pub fn search_every_where(
     s: &mut impl System,
     store: Option<&str>,
@@ -778,14 +801,33 @@ pub fn search_every_where(
     filter: Option<Value>,
     page: u64,
 ) -> Result<(Vec<Found>, bool), Failure> {
-    let mut q = json!({"object_type": kind, "limit": page});
+    every_page(s, store, kind, filter, (page, false))
+}
+/// Every page of `kind` from `page` objects a page; with `halving`, a page that fails as `halves` names it is asked
+/// again with half the limit.
+fn every_page(
+    s: &mut impl System,
+    store: Option<&str>,
+    kind: &str,
+    filter: Option<Value>,
+    (page, halving): (u64, bool),
+) -> Result<(Vec<Found>, bool), Failure> {
+    let mut limit = page;
+    let mut q = json!({"object_type": kind, "limit": limit});
     if let Some(filter) = filter {
         q["where"] = filter;
     }
     let mut found = vec![];
     let mut qualified = true;
     loop {
-        let v = call_in(s, store, &["search"], &q, (1, 5_000))?;
+        q["limit"] = json!(limit);
+        let v = match call_in(s, store, &["search"], &q, (1, 5_000)) {
+            Err(f) if halving && halves(&f, true) && limit > 1 => {
+                limit = (limit / 2).max(1);
+                continue;
+            }
+            other => other?,
+        };
         let r = &v["result"];
         qualified &= r["basis"]["qualified"] == true;
         for o in r["objects"]

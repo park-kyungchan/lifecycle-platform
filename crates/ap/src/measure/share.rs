@@ -48,9 +48,9 @@ pub(super) fn share(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<
     {
         return Err(error("unknown_intent", "intent"));
     }
-    let (runs, _) = store::search_every(s, st, "run", store::PAGE)?;
+    let (runs, _) = store::search_every(s, st, "run", store::BULK_PAGE)?;
     let units: BTreeMap<String, Value> = match intent {
-        Some(_) => store::search_every(s, st, "unit", store::PAGE)?
+        Some(_) => store::search_every(s, st, "unit", store::BULK_PAGE)?
             .0
             .into_iter()
             .collect(),
