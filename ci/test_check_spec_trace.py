@@ -259,6 +259,61 @@ class CheckSpecTraceTest(unittest.TestCase):
         self.assertEqual(faults, sorted(faults))
         self.assertEqual(len(faults), 4, r.stdout)
 
+    def test_a_specification_that_cites_a_missing_file_or_requirement_is_refused_with_its_line(self):
+        files = self.base()
+        files["specs/ap/b.md"] = "- R1: b.\n"
+        files["tests/b.rs"] = f"// {cite('specs/ap/b.md', 1)}\n"
+        # Lines 7 to 11 of a.md, none a requirement.
+        files["specs/ap/a.md"] += (
+            "See `specs/ap/missing.md`.\n"
+            "See `specs/ap/b.md` R2.\n"
+            "See specs/ap/b.md#R3.\n"
+            "See `specs/ap/b.md` R1 to R9.\n"
+            "The engine `specs/ap/b.md` R1.\n"
+        )
+        root = self.make(files)
+        r = run(str(root))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertEqual(
+            r.stdout,
+            "reference_missing@specs/ap/a.md:10 specs/ap/b.md#R9\n"
+            "reference_missing@specs/ap/a.md:11 engine/specs/ap/b.md\n"
+            "reference_missing@specs/ap/a.md:7 specs/ap/missing.md\n"
+            "reference_missing@specs/ap/a.md:8 specs/ap/b.md#R2\n"
+            "reference_missing@specs/ap/a.md:9 specs/ap/b.md#R3\n"
+            "spec-trace: 3 requirements, 3 citations, 5 errors\n",
+        )
+
+    def test_a_reference_to_an_existing_draft_or_retired_requirement_or_an_engine_specification_passes(self):
+        files = self.base()
+        files["specs/ap/b.md"] = "- R1 [draft]: reserved.\n- R2: Retired with a test.\n- R3: cited.\n"
+        files["tests/b.rs"] = f"// {cite('specs/ap/b.md', 3)}\n"
+        files["engine/specs/ont/read.md"] = "- R74: read.\n"
+        files["specs/evals/ontology.md"] = "# Ontology\n"
+        files["specs/ap/a.md"] += (
+            "See `specs/ap/b.md` R1, R2 and R3.\n"
+            "See specs/ap/b.md#R2.\n"
+            "The engine `specs/ont/read.md` R74.\n"
+            "Every `specs/ap/*.md`.\n"
+            "See specs/evals/ontology.md#R<n>.\n"
+        )
+        root = self.make(files)
+        r = run(str(root))
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(r.stdout, "spec-trace: 5 requirements, 3 citations, 0 errors\n")
+
+    def test_a_reference_outside_specs_or_under_engine_or_untracked_or_a_pattern_is_not_read(self):
+        files = self.base()
+        files["notes.md"] = "See `specs/ap/x.md` R1.\n"
+        files["engine/specs/x.md"] = "See `specs/ap/x.md` R1.\n"
+        files["tests/a.rs"] += "// See `specs/ap/x.md` R1.\n"
+        files["specs/ap/a.md"] += "Every `specs/ap/*.md`.\n"
+        root = self.make(files, untracked={"specs/ap/new.md": "See `specs/ap/x.md` R1.\n"})
+        r = run(str(root))
+        self.assertNotIn("reference_missing", r.stdout)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(r.stdout, "spec-trace: 2 requirements, 2 citations, 0 errors\n")
+
     def test_a_bad_argument_or_no_repository_is_unreadable(self):
         r = run("a", "b")
         self.assertEqual(r.returncode, 2)
