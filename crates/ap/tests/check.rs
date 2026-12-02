@@ -758,6 +758,54 @@ fn r5_here_a_command_other_than_check_takes_the_build_lock() {
 }
 
 // spec: specs/ap/check.md#R5
+/// A wrapped command waits for the build lock in one blocking request, queued in the kernel with
+/// every other waiter: a `flock <lock>` that asked after it takes the lock after it. Three rounds,
+/// since a request that polled would lose about one race in ten.
+#[test]
+fn r5_a_wrapped_command_and_a_later_flock_take_the_lock_in_arrival_order() {
+    let w = World::new();
+    w.no_policy();
+    let d = w.dir();
+    let lock = w.p("build.lock");
+    write(&lock, "", 0o644);
+    let order = w.p("order");
+    let append = |word: &str| format!("echo {word} >> '{}'", order.display());
+    for round in 0..3 {
+        write(&order, "", 0o644);
+        let holder = hold(&lock, "120");
+        let wrapped = w
+            .command(&[&d, "--timeout", "60", "--", "sh", "-c", &append("wrapped")])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(1000));
+        let later = Command::new("flock")
+            .arg(&lock)
+            .args(["sh", "-c", &append("flock")])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        release(holder);
+        let wrapped = wrapped.wait_with_output().unwrap();
+        let later = later.wait_with_output().unwrap();
+        assert_eq!(wrapped.status.code(), Some(0), "round {round}: {wrapped:?}");
+        assert_eq!(later.status.code(), Some(0), "round {round}: {later:?}");
+        assert_eq!(
+            lines(&fs::read(&order).unwrap()),
+            ["wrapped", "flock"],
+            "round {round}"
+        );
+        let wait = w.records().pop().unwrap()["lock_wait_seconds"]
+            .as_f64()
+            .unwrap();
+        assert!((1.0..30.0).contains(&wait), "round {round}: {wait}");
+    }
+}
+
+// spec: specs/ap/check.md#R5
 /// A command `ap check` wraps under the build lock gets `CHECK_LOCKED=1`, so a copy of `./check`'s lock
 /// block inside it goes on at once instead of waiting on the lock its own wrapper holds; a command it
 /// does not wrap gets no inherited `CHECK_LOCKED`.
