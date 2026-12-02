@@ -18,6 +18,7 @@ Write section 0 of the Design first, strictly from facts read or run TODAY with 
 1. Use: first user, route, and real run proving use.
 2. Decision: chosen architecture; rejected alternatives and why; explicit non-goals.
    Ontology: the decisions this design adds or changes, each with its data, logic, action and security.
+   Schema change: load the skill ontology-engineering; show the change to the user in /root/.agents/skills/ontology-engineering/references/proposal-form.md; a decision that /root/.agents/skills/ontology-engineering/references/engine-map.md marks absent, or marks differs in a way the engine cannot hold, is a finding, not built around.
 3. Invariants: each paired with an executable check; for effects, crash-walk between every two steps.
 4. Pull requests in order: what each makes usable and rough changed-lines estimate.
 5. Undo, and the point after which undo requires a migration.
