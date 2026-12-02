@@ -300,6 +300,25 @@ fn get_pair() -> Pair {
         );
     }
     p.one("item", "h", "private", &[("code", val(json!("h")))]);
+    let task = fields(&[("directory", val(json!("t1"))), ("label", val(json!("x")))]);
+    p.put(
+        "task",
+        "t1",
+        "",
+        Observation {
+            fresh_until: 5000,
+            ..obs("r0", Change::Initial, None, task.clone())
+        },
+    );
+    p.put(
+        "task",
+        "t1",
+        "",
+        Observation {
+            fresh_until: 5000,
+            ..obs("r1", Change::Refresh, Some("r0"), task)
+        },
+    );
     p
 }
 
@@ -317,6 +336,21 @@ fn get_is_byte_equal_on_both_cores() {
     assert_eq!(observations.len(), 4);
     assert_eq!(observations[1]["fields"]["name"], json!({"kind":"missing"}));
     assert!(observations[3]["fields"].get("count").is_none());
+    // An object of the second domain, read from its own file.
+    let task = p.same("get", &json!({"id":id("task","t1")}));
+    assert_eq!(task["status"], "ok", "{task}");
+    assert_eq!(
+        task["schema"].as_object().map(|s| s.len()),
+        Some(1),
+        "{task}"
+    );
+    assert!(task["schema"].get("beta").is_some(), "{task}");
+    assert_eq!(
+        task["result"]["objects"][0]["observations"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
     let r = p.same("get", &json!({"op":"get","id":id("item","r")}));
     assert_eq!(r["status"], "ok", "{r}");
     p.same("get", &json!({"id":id("item","gone")}));

@@ -11,7 +11,7 @@ use crate::{Answer, Context, Failure, Internal, Refusal};
 use ont_core::schema::{ObjectType, Schema, SchemaPin, SchemaSet, valid_name};
 use ont_core::{Coverage, Id, Knowledge, Observation, Scope};
 use ont_sql::rusqlite::params;
-use ont_sql::{Head, Snapshot, Store};
+use ont_sql::{Head, Snapshot as SqlSnapshot, Store};
 use ont_store::schema_mode::{
     CandidateCondition, HeadAccess, MAX_HISTORY_OBSERVATIONS, SchemaHead, SchemaHistory,
     SchemaObservation, StoreRefusal,
@@ -153,7 +153,7 @@ fn open(dir: &Path) -> Result<Store, Failure> {
 fn snapshot<'a>(
     store: &Store,
     schema: Option<&'a Schema>,
-) -> Result<Option<(Snapshot, &'a Schema)>, Failure> {
+) -> Result<Option<(SqlSnapshot, &'a Schema)>, Failure> {
     match schema {
         None => Ok(None),
         Some(schema) => match store.snapshot(&schema.domain) {
@@ -298,7 +298,7 @@ fn store_failure() -> StoreRefusal {
 /// no snapshot, a source with no head and no candidate.
 pub(crate) struct SqlRead<'a> {
     set: &'a SchemaSet,
-    source: Option<(&'a Snapshot, &'a Schema)>,
+    source: Option<(&'a SqlSnapshot, &'a Schema)>,
     /// The null rule of R11 in the candidates and the filter of search.
     null_rule: bool,
     /// The newest observations a history keeps (R8), at least 1.
@@ -341,7 +341,7 @@ impl SqlRead<'_> {
 
     /// One page of the view `object_<ty>` after `after`, in key order.
     fn rows(
-        snapshot: &Snapshot,
+        snapshot: &SqlSnapshot,
         schema: &Schema,
         ty: &str,
         after: &str,
