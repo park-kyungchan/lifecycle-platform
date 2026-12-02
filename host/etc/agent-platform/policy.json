@@ -58,6 +58,7 @@
   "effort": "high",
   "account": "/root/.claude",
   "permission_mode": "auto",
+  "compact_window": 500000,
   "models": [
    "opus",
    "fable",
@@ -70,7 +71,8 @@
  "writer": {
   "model": "opus",
   "effort": "high",
-  "permission_mode": "auto"
+  "permission_mode": "auto",
+  "compact_window": 500000
  },
  "units": {
   "directory": "/var/lib/agent-platform/units",
@@ -138,7 +140,11 @@
   "pc": {
    "ssh": "apcheck@ap-checks",
    "work": "/home/apcheck/work/ap-checks",
-   "busy_load": 1.0
+   "busy_load": 1.0,
+   "stages": {
+    "ssh": "apstage@ap-stages",
+    "work": "/home/apstage/work/ap-stages"
+   }
   }
  },
  "api": {
