@@ -1996,7 +1996,11 @@ fn r24_an_author_runs_one_full_check_a_head_and_after_a_clean_merge_the_shared_f
     ];
     let at: Vec<usize> = order
         .iter()
-        .map(|w| implementer.find(w).unwrap_or_else(|| panic!("{w}: {implementer}")))
+        .map(|w| {
+            implementer
+                .find(w)
+                .unwrap_or_else(|| panic!("{w}: {implementer}"))
+        })
         .collect();
     assert!(at.windows(2).all(|w| w[0] < w[1]), "{at:?}");
     assert!(!implementer.contains("and the repository's check again"));
@@ -2030,7 +2034,9 @@ fn r24_an_author_runs_one_full_check_a_head_and_after_a_clean_merge_the_shared_f
         .map(|w| item.find(w).unwrap_or_else(|| panic!("{w}: {item}")))
         .collect();
     assert!(at.windows(2).all(|w| w[0] < w[1]), "{at:?}");
-    assert!(!FIXER.contains("the repository's check through `ap check <worktree>` until it passes"));
+    assert!(
+        !FIXER.contains("the repository's check through `ap check <worktree>` until it passes")
+    );
     // The stages read the rule: the implementer's prompt holds its frame, the fixer's its item.
     let (_, first) = f.launch(1);
     assert!(first.contains(implementer), "{first}");
