@@ -878,9 +878,14 @@ fn r21_the_repository_policy_routes_every_tier_to_claude_opus() {
     assert_eq!(answer["status"], "ok", "{answer}");
     let p: Value = serde_json::from_slice(bytes).unwrap();
     // Every tier of every row of the map is claude/opus; a row that lacks a size or a role fails the count.
-    let map = p["routing"]["map"].as_object().expect("routing.map is an object");
+    let map = p["routing"]["map"]
+        .as_object()
+        .expect("routing.map is an object");
     assert!(!map.is_empty(), "routing.map is empty");
-    assert!(map.contains_key("default"), "routing.map has no default: {map:?}");
+    assert!(
+        map.contains_key("default"),
+        "routing.map has no default: {map:?}"
+    );
     let mut tiers = 0;
     for (kind, row) in map {
         for size in ["small", "large"] {
@@ -897,7 +902,9 @@ fn r21_the_repository_policy_routes_every_tier_to_claude_opus() {
     }
     assert_eq!(tiers, 4 * map.len(), "tiers visited of {} kinds", map.len());
     // The review models name no model outside the four.
-    let models = p["reviews"]["models"].as_array().expect("reviews.models is an array");
+    let models = p["reviews"]["models"]
+        .as_array()
+        .expect("reviews.models is an array");
     assert!(!models.is_empty(), "reviews.models is empty");
     for model in models {
         assert!(
