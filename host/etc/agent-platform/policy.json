@@ -67,6 +67,11 @@
   "directory": "/var/lib/agent-platform/reviews",
   "task": "workspace-strategy-reassessment-20261109"
  },
+ "writer": {
+  "model": "opus",
+  "effort": "high",
+  "permission_mode": "auto"
+ },
  "units": {
   "directory": "/var/lib/agent-platform/units",
   "timeouts": {
@@ -128,6 +133,13 @@
   "slots": 6,
   "slice": "agents.slice",
   "prefix": "ap-unit"
+ },
+ "hosts": {
+  "pc": {
+   "ssh": "apcheck@ap-checks",
+   "work": "/home/apcheck/work/ap-checks",
+   "busy_load": 1.0
+  }
  },
  "api": {
   "key_file": "/etc/agent-platform/credentials/anthropic-api-key",
