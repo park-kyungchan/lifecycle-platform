@@ -751,7 +751,9 @@ fn take_lock(lock: &str, deadline: Instant) -> std::io::Result<Option<(File, Dur
         Ok(taken) => taken?,
         Err(RecvTimeoutError::Timeout) => return Ok(None),
         Err(RecvTimeoutError::Disconnected) => {
-            return Err(std::io::Error::other("the lock request ended without an answer"));
+            return Err(std::io::Error::other(
+                "the lock request ended without an answer",
+            ));
         }
     };
     let waited = asked.elapsed();
