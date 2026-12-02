@@ -1386,17 +1386,32 @@ fn intent_findings_are_its_own_and_the_others_counted() {
     let mut f = fixture();
     let about = |t: &str, k: &str| json!({"subject": oid(t, k)});
     // Of alpha: by its subject alone (no intent, no unit), the intent or a unit of any state.
-    let at = "2026-11-17T10:30:00Z";
-    finding(&mut f, "f-of-intent", "act", "open", at, about("intent", "alpha-report"));
-    finding(&mut f, "f-of-merged", "info", "open", at, about("unit", "u-merged"));
-    finding(&mut f, "f-of-draft", "urgent", "planned", "2026-11-17T09:30:00Z", about("unit", "u-draft"));
-    // Of beta: its unit as subject, and one planned into it.
-    finding(&mut f, "f-of-beta-unit", "urgent", "open", at, about("unit", "u-stop"));
-    finding(&mut f, "f-beta-info", "info", "open", at, about("intent", "beta-index"));
+    // Of beta: its unit as subject, and one by its intent.
+    let (at, before) = ("2026-11-17T10:30:00Z", "2026-11-17T09:30:00Z");
+    for (k, severity, state, seen, (t, of)) in [
+        ("f-of-intent", "act", "open", at, ("intent", "alpha-report")),
+        ("f-of-merged", "info", "open", at, ("unit", "u-merged")),
+        (
+            "f-of-draft",
+            "urgent",
+            "planned",
+            before,
+            ("unit", "u-draft"),
+        ),
+        ("f-of-beta-unit", "urgent", "open", at, ("unit", "u-stop")),
+        ("f-beta-info", "info", "open", at, ("intent", "beta-index")),
+    ] {
+        finding(&mut f, k, severity, state, seen, about(t, of));
+    }
     let v = run(&mut f, &key("alpha-report"));
     assert_eq!(
         strs(&column(&v["findings"], "finding")),
-        ["f-urgent-planned", "f-of-draft", "f-of-intent", "f-of-merged"]
+        [
+            "f-urgent-planned",
+            "f-of-draft",
+            "f-of-intent",
+            "f-of-merged"
+        ]
     );
     assert_eq!(
         v["findings"][2],
@@ -1423,7 +1438,12 @@ fn intent_findings_are_its_own_and_the_others_counted() {
     assert_eq!(strs(&column(&lone["findings"], "finding")), ["f-lone"]);
     assert_eq!(lone["findings_elsewhere"], 0);
     // A key that is also a unit keeps the intent form with these members.
-    unit(&mut f, "alpha-report", "ready", json!({"intent": oid("intent", "beta-index")}));
+    unit(
+        &mut f,
+        "alpha-report",
+        "ready",
+        json!({"intent": oid("intent", "beta-index")}),
+    );
     let both = run(&mut f, &key("alpha-report"));
     assert_eq!(both["also_unit"], true);
     assert_eq!(both["findings"], v["findings"]);
