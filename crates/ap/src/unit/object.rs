@@ -473,11 +473,70 @@ fn plain_writes_protected(class: Option<&str>, patterns: &[&str]) -> Result<(), 
         )),
     }
 }
-/// R38 and then R39 on the stored page of `u`, as `ready` and the look at a page judge it.
-pub(super) fn write_set_judged(u: &Value) -> Result<(), Failure> {
+/// Whether `x` lies strictly under the directory `d`: it begins with `d/` and has at least one byte more.
+fn strictly_under(x: &str, d: &str) -> bool {
+    x.strip_prefix(d)
+        .is_some_and(|tail| tail.starts_with('/') && tail.len() > 1)
+}
+/// R61: whether two write-set patterns can match one same path, read as the run's matcher reads them
+/// (`crate::review::outside`, case-sensitive): `<dir>/**` matches the descendants of `<dir>`, not `<dir>`.
+fn meets(a: &str, g: &str) -> bool {
+    match (write_set_pattern(a).reading, write_set_pattern(g).reading) {
+        (Reading::Exact(x), Reading::Exact(y)) => x == y,
+        (Reading::Exact(x), Reading::Below(d)) | (Reading::Below(d), Reading::Exact(x)) => {
+            strictly_under(x, d)
+        }
+        (Reading::Below(d), Reading::Below(e)) => {
+            d == e || strictly_under(d, e) || strictly_under(e, d)
+        }
+    }
+}
+/// R61: a unit of class `plain` whose pattern meets a pattern of the policy's `units.approval.guarded`
+/// is refused; the class `contract` or `effect` never is, nor is any unit when the list is empty.
+fn plain_writes_guarded(
+    class: Option<&str>,
+    patterns: &[&str],
+    guarded: &[String],
+) -> Result<(), Failure> {
+    if class != Some("plain") || guarded.is_empty() {
+        return Ok(());
+    }
+    let hit: Vec<&str> = (patterns.iter().copied())
+        .filter(|p| guarded.iter().any(|g| meets(p, g)))
+        .collect();
+    if hit.is_empty() {
+        return Ok(());
+    }
+    let met: Vec<&str> = (guarded.iter().map(String::as_str))
+        .filter(|g| hit.iter().any(|p| meets(p, g)))
+        .fold(vec![], |mut out, g| {
+            if !out.contains(&g) {
+                out.push(g);
+            }
+            out
+        });
+    Err(pattern_refusal(
+        "plain_writes_guarded",
+        &hit,
+        ("guarded", json!(met)),
+    ))
+}
+/// R38, R39 and then R61 on the stored page of `u`, as `ready` and the look at a page judge it; only a
+/// unit of class `plain` reads the policy, once.
+pub(super) fn write_set_judged(s: &impl System, u: &Value) -> Result<(), Failure> {
     let stored = patterns(u.get("write_set"));
+    let class = u["class"].as_str();
     write_set_form(&stored)?;
-    plain_writes_protected(u["class"].as_str(), &stored)
+    plain_writes_protected(class, &stored)?;
+    if class != Some("plain") {
+        return Ok(());
+    }
+    let approval = match crate::work::policy(s)? {
+        Some(policy) => super::drive::approval(&policy)?,
+        None => None,
+    };
+    let guarded = approval.map(|a| a.guarded).unwrap_or_default();
+    plain_writes_guarded(class, &stored, &guarded)
 }
 /// The most failures R46's refusal lists.
 const CITATIONS_LISTED: usize = 50;
@@ -1273,7 +1332,7 @@ fn ready(
     let digest = render::page_digest(key, &u);
     let (mut base, mut checks) = (Value::Null, vec![]);
     if u["state"] == "draft" {
-        write_set_judged(&u)?;
+        write_set_judged(s, &u)?;
         // The digest the unit stores is the page's as `add` or `amend` left it (R44).
         if let Some(stored) = u["page_digest"].as_str()
             && stored != digest

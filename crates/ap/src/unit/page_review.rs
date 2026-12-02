@@ -757,7 +757,7 @@ fn look_at(
     // The checks `ap unit ready` runs on the base, at the commit the text names (R23).
     if look.page {
         object::complete(&subject)?;
-        object::write_set_judged(&subject)?;
+        object::write_set_judged(s, &subject)?;
         // The Lead's look at a draft unit runs first the checks of `ready` that read only the page, the
         // store and the policy (R28); the look of `ap unit write` does not (R31).
         if look.actor.role == "lead" && subject["state"] == "draft" {

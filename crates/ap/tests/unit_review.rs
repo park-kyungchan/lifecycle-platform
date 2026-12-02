@@ -2800,6 +2800,59 @@ fn r23_a_look_refuses_a_pattern_outside_the_grammar_and_a_plain_page_of_protecte
     }
 }
 
+// spec: specs/ap/unit.md#R61
+// spec: specs/ap/unit-review.md#R23
+#[test]
+fn r61_a_look_refuses_a_plain_unit_whose_write_set_meets_a_guarded_pattern() {
+    let mut f = F::new();
+    let file = f.t.join("policy.json");
+    let mut policy: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    policy["units"] = json!({"approval": {"contract": "verifier",
+        "guarded": ["crates/ap/src/store.rs", "ci/**"], "sample": 5}});
+    std::fs::write(&file, policy.to_string()).unwrap();
+    f.page_unit("u6", "plain", true);
+    f.modify(
+        "unit",
+        "u6",
+        json!({"write_set": ["src/a.rs", "crates/ap/src/store.rs"]}),
+    );
+    f.git.clear();
+    let calls = f.calls.len();
+    let e = refused_look(
+        &mut f,
+        "u6",
+        json!([{"check": "exit 99", "kind": "invariant"}]),
+    );
+    assert_eq!(
+        code(&e),
+        ("plain_writes_guarded".into(), "write_set".into())
+    );
+    assert_eq!(
+        e.detail,
+        json!({"patterns": ["crates/ap/src/store.rs"], "count": 1,
+            "guarded": ["crates/ap/src/store.rs"]})
+    );
+    // No prompt file, no copy of the clone, no check.
+    let prompts = std::fs::read_dir(f.dir().join("prompts")).map_or(0, |d| d.count());
+    assert_eq!(prompts, 0);
+    assert!(f.git.iter().all(|a| !a.iter().any(|w| w == "clone")));
+    assert!(f.calls[calls..].iter().all(|c| c.0 != "systemctl"));
+    // The same page as class contract, and a plain page without a guarded path, are looked at.
+    for (class, set) in [
+        ("contract", json!(["src/a.rs", "crates/ap/src/store.rs"])),
+        ("plain", json!(["src/a.rs", "crates/ap/src/store.rs/**"])),
+    ] {
+        f.modify(
+            "unit",
+            "u6",
+            json!({"write_set": set, "class": class,
+                "acceptance": [{"check": "true", "kind": "invariant"}]}),
+        );
+        let (v, _) = f.ok(&f.req("unit", "u6"));
+        assert_eq!(v["verdict"], "accept", "{class}");
+    }
+}
+
 // spec: specs/ap/unit-review.md#R23
 // spec: specs/ap/unit.md#R46
 #[test]
