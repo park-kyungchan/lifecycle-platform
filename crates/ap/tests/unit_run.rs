@@ -2177,6 +2177,105 @@ fn r4_an_agy_tier_runs_on_its_one_account_never_on_auto_and_the_verifier_has_no_
     );
 }
 
+/// `units` of the default policy with the compaction members.
+fn compaction_units(f: &F) -> Value {
+    json!({"directory": f.p("units"), "github": f.github(None),
+        "compact_window": 500_000, "compact_percent": 90})
+}
+fn compaction_of(rec: &Value) -> (Value, Value) {
+    (
+        rec["compact_window"].clone(),
+        rec["compact_percent"].clone(),
+    )
+}
+
+// spec: specs/ap/unit-run.md#R3
+// spec: specs/ap/unit-run.md#R4
+#[test]
+fn units_compaction_reaches_every_claude_stage() {
+    let want = (json!(500_000), json!(90));
+    // The implementer, both looks and the fixer, all on Claude.
+    let mut f = F::new();
+    f.policy(json!({"units": compaction_units(&f)}));
+    f.steps(&["implement", "repair", "fix", "accept"]);
+    assert_eq!(f.ok().0["state"], "merged");
+    for rec in four_records(&f) {
+        assert_eq!(rec["runtime"], "claude", "{rec}");
+        assert_eq!(compaction_of(&rec), want, "{rec}");
+    }
+    for rec in [
+        f.record("1.implementer.md.run.json"),
+        f.record("3.fixer.md.run.json"),
+    ] {
+        assert_eq!(compaction_of(&rec), want, "{rec}");
+    }
+    let looks = look_records(&f);
+    assert_eq!(looks.len(), 2);
+    for rec in &looks {
+        assert_eq!(compaction_of(rec), want, "{rec}");
+    }
+    // A resumed Claude author keeps them.
+    let mut f = F::new();
+    f.policy(json!({"units": compaction_units(&f)}));
+    f.steps(&["dirty", "settle", "accept"]);
+    f.die_at_launch = Some(1);
+    assert_eq!(f.refusal().status, 3);
+    let record = f.home().join("1.implementer.md.run.json");
+    f.cut(&record);
+    assert_eq!(f.ok().0["state"], "merged");
+    let resumed = f.record("2.implementer.md.run.json");
+    assert!(!resumed["resumes"].is_null(), "{resumed}");
+    assert_eq!(compaction_of(&resumed), want, "{resumed}");
+    // An `agy` verifier gets neither: null in its record and no warning beside its report; the
+    // Claude implementer of the same unit gets both.
+    let mut f = F::new();
+    f.agy_tiers();
+    let accounts = json!({"claude/implementer": [f.p("a1")], "claude/fixer": [f.p("a1")],
+        "claude": [f.p("a3")], "agy/reviewer": [f.p("a5")]});
+    let models = json!({"allowed": ["opus", "gemini-4-neon-medium"], "never": []});
+    f.policy(json!({"accounts": accounts, "models": models, "units": compaction_units(&f)}));
+    let claude = json!({"runtime": "claude", "model": "opus", "effort": "high"});
+    f.set_unit(json!({ "implementer": claude }));
+    f.steps(&["implement", "accept"]);
+    assert_eq!(f.ok().0["state"], "merged");
+    assert_eq!(compaction_of(&f.record("1.implementer.md.run.json")), want);
+    let key = by_round(&f)[0].0.clone();
+    let look = look_records(&f).remove(0);
+    assert_eq!(look["runtime"], "agy", "{look}");
+    assert_eq!(compaction_of(&look), (Value::Null, Value::Null), "{look}");
+    let err =
+        std::fs::read_to_string(f.t.join(format!("reviews/{key}.md.err"))).unwrap_or_default();
+    assert!(!err.contains("ignored"), "{err}");
+}
+
+// spec: specs/ap/unit-run.md#R3
+#[test]
+fn units_compaction_out_of_range_is_policy_invalid() {
+    for (member, value, detail) in [
+        ("compact_window", json!(99_999), "units.compact_window"),
+        ("compact_window", json!(1_000_001), "units.compact_window"),
+        ("compact_percent", json!(0), "units.compact_percent"),
+        ("compact_percent", json!(101), "units.compact_percent"),
+        ("compact_percent", json!("90"), "units.compact_percent"),
+    ] {
+        let mut f = F::new();
+        let mut units = json!({"directory": f.p("units"), "github": f.github(None)});
+        units[member] = value.clone();
+        f.policy(json!({ "units": units }));
+        let e = f.refusal();
+        assert_eq!(
+            code(&e),
+            ("policy_invalid", "policy", 2),
+            "{member} {value}"
+        );
+        assert!(e.detail.as_str().unwrap().starts_with(detail), "{e:?}");
+        assert!(
+            f.actions().is_empty() && !f.t.join("units").exists(),
+            "{member} {value}"
+        );
+    }
+}
+
 // spec: specs/ap/unit-run.md#R5
 #[test]
 fn r5_one_run_per_unit_by_an_advisory_lock() {

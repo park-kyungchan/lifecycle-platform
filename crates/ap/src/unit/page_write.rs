@@ -79,6 +79,7 @@ pub struct Writer {
     pub effort: String,
     pub permission_mode: String,
     pub compact_window: Option<u64>,
+    pub compact_percent: Option<u64>,
     pub timeout: u64,
     pub directory: String,
 }
@@ -105,6 +106,7 @@ pub fn writer(policy: &Value) -> Result<Option<Writer>, Failure> {
         "effort",
         "permission_mode",
         "compact_window",
+        "compact_percent",
         "timeout_seconds",
         "directory",
     ];
@@ -139,6 +141,16 @@ pub fn writer(policy: &Value) -> Result<Option<Writer>, Failure> {
                 })?,
         ),
     };
+    let compact_percent = match w.get("compact_percent") {
+        None => None,
+        Some(v) => Some(
+            v.as_u64()
+                .filter(|n| (1..=100).contains(n))
+                .ok_or_else(|| {
+                    invalid("writer.compact_percent", "is not an integer from 1 to 100")
+                })?,
+        ),
+    };
     let timeout = match w.get("timeout_seconds") {
         None => TIMEOUT,
         Some(v) => v
@@ -159,6 +171,7 @@ pub fn writer(policy: &Value) -> Result<Option<Writer>, Failure> {
         effort,
         permission_mode,
         compact_window,
+        compact_percent,
         timeout,
         directory,
     }))
@@ -706,6 +719,9 @@ impl Stages<'_> {
         }
         if let Some(c) = self.w.compact_window {
             r["compact_window"] = json!(c);
+        }
+        if let Some(c) = self.w.compact_percent {
+            r["compact_percent"] = json!(c);
         }
         if let Some(store) = work.store {
             r["store"] = json!(store);

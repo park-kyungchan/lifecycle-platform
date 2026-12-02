@@ -1043,6 +1043,42 @@ fn r6_the_stage_and_its_working_directory() {
     assert!(!f.home().join("work/1").exists());
 }
 
+// spec: specs/ap/unit-write.md#R2
+#[test]
+fn writer_compact_percent_is_checked_and_reaches_the_stage() {
+    let mut f = F::new();
+    for value in [json!(0), json!(101), json!("90"), json!(1.5)] {
+        f.write_policy(json!({"writer": {"model": "opus", "effort": "high",
+            "permission_mode": "auto", "compact_percent": value, "directory": f.p("pages")}}));
+        let r = f.refusal();
+        assert_eq!(
+            code(&r),
+            ("policy_invalid".into(), "policy".into()),
+            "{value}"
+        );
+        assert!(
+            r.detail
+                .as_str()
+                .unwrap()
+                .starts_with("writer.compact_percent"),
+            "{}",
+            r.detail
+        );
+    }
+    let mut f = F::new();
+    f.write_policy(json!({"writer": {"model": "opus", "effort": "high",
+        "permission_mode": "auto", "compact_window": 500_000, "compact_percent": 90,
+        "directory": f.p("pages")}}));
+    f.says(&[F::good()]);
+    f.ok();
+    let rec = f.record(1);
+    assert_eq!(
+        (&rec["compact_window"], &rec["compact_percent"]),
+        (&json!(500_000), &json!(90)),
+        "{rec}"
+    );
+}
+
 // spec: specs/ap/unit-write.md#R7
 #[test]
 fn r7_the_bound_of_an_amendment() {
