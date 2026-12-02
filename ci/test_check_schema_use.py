@@ -18,11 +18,12 @@ def run(root):
 
 
 class CheckSchemaUseTest(unittest.TestCase):
-    def make(self, actions, views, files):
+    def make(self, actions, views, files, grants=()):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
-        schema = {"version": 1, "action_types": {a: {} for a in actions}, "views": {v: {} for v in views}}
+        schema = {"version": 1, "action_types": {a: {} for a in actions}, "views": {v: {} for v in views},
+                  "grants": list(grants)}
         (root / "ontology").mkdir()
         (root / "ontology/work.schema.json").write_text(json.dumps(schema))
         for rel, content in files.items():
@@ -85,6 +86,83 @@ class CheckSchemaUseTest(unittest.TestCase):
         )
         done = run(root)
         self.assertEqual((done.returncode, done.stdout), (1, "unused action close_unit\n"))
+
+    @staticmethod
+    def grant(role, functions):
+        g = {"principal": "agent", "scope": {}, "read": [], "derive": [], "actions": [], "functions": functions}
+        if role is not None:
+            g["role"] = role
+        return g
+
+    def test_ungranted_fn_in_a_frame_and_in_content_is_printed_and_fails(self):
+        root = self.make(
+            [],
+            [],
+            {
+                "crates/ap/src/unit/frames/implementer.md": "## How you work\n\n- `echo '{}' | ap fn route`, then `ap fn clause`.\n",
+                "crates/ap/src/unit/frames/writer.md": "- ask `ap fn cost`\n",
+                "content/skills/x/SKILL.md": "line one\nline two\nrun ap fn flow_of_day < in.json\n",
+                "content/AGENTS.md": "nothing here\n",
+            },
+            [
+                self.grant(None, ["route"]),
+                self.grant("lead", ["route", "clause", "cost", "flow_of_day"]),
+                self.grant("implementer", []),
+                self.grant("verifier", []),
+            ],
+        )
+        done = run(root)
+        self.assertEqual(done.returncode, 1)
+        self.assertEqual(
+            done.stdout,
+            "ungranted_fn crates/ap/src/unit/frames/implementer.md:3 route\n"
+            "ungranted_fn crates/ap/src/unit/frames/implementer.md:3 clause\n"
+            "ungranted_fn crates/ap/src/unit/frames/writer.md:1 cost\n"
+            "ungranted_fn content/skills/x/SKILL.md:3 flow_of_day\n",
+        )
+
+    def test_ungranted_fn_a_name_in_any_stage_grant_passes(self):
+        root = self.make(
+            [],
+            [],
+            {
+                "crates/ap/src/unit/frames/implementer.md": "ap fn route\n",
+                "crates/ap/src/unit/frames/reviewer.md": "ap fn clause\n",
+                "content/USE.md": "`ap fn horizon`\n",
+            },
+            [
+                self.grant("writer", ["route"]),
+                self.grant("fixer", ["clause"]),
+                self.grant("reviewer", ["horizon"]),
+            ],
+        )
+        done = run(root)
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "", ""))
+
+    def test_ungranted_fn_only_frames_and_content_are_read(self):
+        root = self.make(
+            [],
+            [],
+            {
+                "crates/ap/src/door.rs": "ap fn route\n",
+                "crates/ap/src/unit/frames/sub/x.md": "ap fn route\n",
+                "crates/ap/src/unit/frames/notes.txt": "ap fn route\n",
+                "crates/ap/README.md": "ap fn route\n",
+                "specs/ap/door.md": "ap fn route\n",
+                "scripts/x.sh": "ap fn route\n",
+            },
+        )
+        done = run(root)
+        self.assertEqual((done.returncode, done.stdout), (0, ""))
+
+    def test_ungranted_fn_only_a_name_of_the_form_counts(self):
+        root = self.make(
+            [],
+            [],
+            {"content/X.md": "`ap fn <name>` and `ap fn --help`, `ap fn`, map fn route, ap fn Route, ap fn route\n"},
+        )
+        done = run(root)
+        self.assertEqual((done.returncode, done.stdout), (1, "ungranted_fn content/X.md:1 route\n"))
 
     def test_the_repository_passes(self):
         done = run(REPO)

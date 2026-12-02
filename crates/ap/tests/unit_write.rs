@@ -1382,7 +1382,6 @@ fn r13_the_frame() {
         "The objective is sharpened and never widened",
         "Every fact about the source is read now",
         "Each acceptance check you give is run",
-        "echo '{\"parameters\":{\"words\":\"<what you look for>\",\"limit\":5}}' | ap fn route",
         "Each message you send re-reads this whole session",
     ];
     let mut at = 0;
@@ -1392,6 +1391,7 @@ fn r13_the_frame() {
     }
     assert!(FRAME.contains("mktemp -d") && FRAME.contains("English only"));
     assert!(!FRAME.contains("amend.json") && !FRAME.contains("scratch"));
+    assert!(!FRAME.contains("ap fn"));
 }
 
 // spec: specs/ap/run.md#R53
