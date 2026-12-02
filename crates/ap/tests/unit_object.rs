@@ -3587,6 +3587,112 @@ fn r39_a_plain_unit_whose_pattern_can_only_match_protected_paths_is_refused() {
     }
 }
 
+// spec: specs/ap/unit.md#R61
+#[test]
+fn r61_a_plain_unit_whose_write_set_meets_a_guarded_pattern_is_refused() {
+    let t = Tmp::new();
+    let file = t.at("policy.json");
+    let write = |policy: Value| std::fs::write(&file, policy.to_string()).unwrap();
+    let models = json!({"allowed": ["m"], "never": []});
+    write(json!({"models": models, "units": {"approval": {"contract": "verifier",
+        "guarded": ["crates/ap/src/store.rs", "ci/**"], "sample": 5}}}));
+    let mut f = F::new();
+    f.policy = Some(file.clone());
+    let store_rs = json!(["crates/ap/src/store.rs", "src/a.rs"]);
+    // A draft plain unit whose write set names a guarded path: one read of the unit, nothing else.
+    stored(&mut f, "u-g", "plain", store_rs.clone());
+    f.calls.clear();
+    let e = ready(&mut f, "u-g").unwrap_err();
+    assert_eq!(
+        (e.code.as_str(), e.field.as_str(), &e.after, &e.fields),
+        ("plain_writes_guarded", "write_set", &None, &None)
+    );
+    assert_eq!(
+        e.detail,
+        json!({"patterns": ["crates/ap/src/store.rs"], "count": 1,
+            "guarded": ["crates/ap/src/store.rs"]})
+    );
+    assert_eq!(f.names(), ["get unit"]);
+    assert_eq!(f.unit("u-g")["state"], "draft");
+    // A directory that holds a guarded path meets it too; every hit in its order, each guarded once.
+    for (i, (set, hits)) in [
+        (json!(["crates/ap/**"]), json!(["crates/ap/**"])),
+        (json!(["src/a.rs", "crates/ap/src/**"]), json!(["crates/ap/src/**"])),
+        (
+            json!(["crates/ap/src/**", "src/a.rs", "crates/ap/src/store.rs"]),
+            json!(["crates/ap/src/**", "crates/ap/src/store.rs"]),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let key = format!("u-gd{i}");
+        stored(&mut f, &key, "plain", set);
+        f.calls.clear();
+        let e = ready(&mut f, &key).unwrap_err();
+        assert_eq!((e.code.as_str(), e.field.as_str()), ("plain_writes_guarded", "write_set"));
+        let count = hits.as_array().unwrap().len();
+        assert_eq!(
+            e.detail,
+            json!({"patterns": hits, "count": count, "guarded": ["crates/ap/src/store.rs"]})
+        );
+        assert_eq!(f.names(), ["get unit"]);
+    }
+    // These cannot match a guarded path: compared as the run's matcher compares, `<dir>/**` not `<dir>`.
+    for (i, pattern) in [
+        "crates/ap/src/store.rs/**",
+        "crates/ap/src/unit/object.rs",
+        "src/a.rs",
+        "crates/ap/src/st",
+        "Crates/ap/src/store.rs",
+        "cis/**",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let key = format!("u-ok{i}");
+        stored(&mut f, &key, "plain", json!([pattern]));
+        let v: Value = serde_json::from_str(&ready(&mut f, &key).unwrap()).unwrap();
+        assert_eq!(v["state"], "ready", "{pattern}");
+    }
+    // R39 is judged first: a protected pattern that is also guarded is refused as protected.
+    stored(&mut f, "u-p", "plain", json!(["crates/ap/src/store.rs", "ci/**"]));
+    let e = ready(&mut f, "u-p").unwrap_err();
+    assert_eq!(e.code, "plain_writes_protected");
+    // The same unit as class contract gets past it, to the page review it lacks; effect too.
+    stored(&mut f, "u-c", "contract", store_rs.clone());
+    assert_eq!(ready(&mut f, "u-c").unwrap_err().code, "page_not_reviewed");
+    stored(&mut f, "u-e", "effect", store_rs.clone());
+    assert_eq!(ready(&mut f, "u-e").unwrap_err().code, "page_not_reviewed");
+    // A unit that is not draft is not judged.
+    f.edit("unit", "u-g", json!({"state": "stopped"}));
+    f.calls.clear();
+    assert_eq!(ready(&mut f, "u-g").unwrap_err().code, "unit_not_draft");
+    // A plain unit with only src/a.rs is made ready.
+    stored(&mut f, "u-a", "plain", json!(["src/a.rs"]));
+    let v: Value = serde_json::from_str(&ready(&mut f, "u-a").unwrap()).unwrap();
+    assert_eq!(v["state"], "ready");
+    // A units.approval of another form is refused as `ap unit run` refuses it.
+    write(json!({"models": models, "units": {"approval": {"contract": "anyone",
+        "guarded": ["crates/ap/src/store.rs"], "sample": 5}}}));
+    stored(&mut f, "u-bad", "plain", json!(["src/a.rs"]));
+    let e = ready(&mut f, "u-bad").unwrap_err();
+    assert_eq!(
+        (e.code.as_str(), e.field.as_str()),
+        ("policy_invalid", "policy")
+    );
+    assert_eq!(e.detail, json!("units.approval.contract is not lead or verifier"));
+    // A policy without units.approval, or no policy, refuses nothing new.
+    write(json!({"models": models}));
+    stored(&mut f, "u-n", "plain", store_rs.clone());
+    let v: Value = serde_json::from_str(&ready(&mut f, "u-n").unwrap()).unwrap();
+    assert_eq!(v["state"], "ready");
+    f.policy = None;
+    stored(&mut f, "u-none", "plain", store_rs);
+    let v: Value = serde_json::from_str(&ready(&mut f, "u-none").unwrap()).unwrap();
+    assert_eq!(v["state"], "ready");
+}
+
 /// The section of R40 as it prints.
 const SECTION: &str = "\n## Protected paths\n\nThis unit is of class plain: its run stops protected_path_changed when it changes one of these paths, compared without case, whatever its write set names. A page that needs one is class contract, lane objective.\n- exactly: check, review.md\n- the last component, in any directory: clippy.toml, .clippy.toml, rustfmt.toml, .rustfmt.toml, rust-toolchain, rust-toolchain.toml, build.rs, cargo.toml, cargo.lock\n- the last two components, in any directory: .cargo/config.toml, .cargo/config\n- the first component, the path itself or anything under it: ci, .github, specs, scripts, .cargo, deploy, etc, content, github, ontology, engine, host\n";
 
