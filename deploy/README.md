@@ -197,6 +197,39 @@ Read the state in `last.json` or the journal (`r.get("pc")`: `host`, `target`, `
 
 The user's own account on the PC is never pushed to from the VPS; the user updates their own `ap` and `ont` binaries by running `scripts/pc-pull.sh` directly on the PC (`specs/ap/deliver.md` R64).
 
+## The PC under the stop
+
+The user stopped the use of the local PC (request `act-rq-2ba8c6f2`, hold `act-rq-8d7e2437` on host `pc`). While the stop holds, `host/etc/agent-platform/policy.json` has no member `hosts`, and every check, look and stage runs on this host. The member as it was, to put back word for word:
+
+```json
+"hosts": {
+ "pc": {
+  "ssh": "apcheck@ap-checks",
+  "work": "/home/apcheck/work/ap-checks",
+  "busy_load": 1.0,
+  "stages": {
+   "ssh": "apstage@ap-stages",
+   "work": "/home/apstage/work/ap-stages"
+  }
+ }
+}
+```
+
+The host step is already done by the Lead: on 2026-12-02 the member `pc` was removed from `/etc/agent-platform/deliver.json` (the host's request, kept by hand, section "What stays by hand"; `deploy/deliver.json` is unchanged), and the file before that is kept beside it as `deliver.json.before-20261202T024910Z`. So delivery pushes no `ont` to the PC while the stop holds.
+
+The readers of a policy without `hosts`, none of them changed for the stop:
+
+- `ap check` (`specs/ap/check.md` R4, R16) runs here with the reason `no_pc_in_policy`, and so does a call under the door (R20): the door is not asked, and its line in `door.jsonl` carries that reason.
+- A look of `ap run` (`specs/ap/run.md` R57, R58) runs here with the reason `no_pc_in_policy`; a unit's verifier round asks for no `host` `pc` (`specs/ap/unit-run.md` R45).
+- `ap watch`: the family `host` is known with no signal and an open `pc down` closes (`specs/ap/watch.md` R30); `drift` skips its probe of the PC's `ont` (R33).
+
+The way back, when the user lifts the stop:
+
+1. A unit puts the member `hosts` above back into `host/etc/agent-platform/policy.json`; `ap policy check host/etc/agent-platform/policy.json` exits 0 on its head.
+2. After its merge, delivery installs the policy (section "The configuration files"); read back `/etc/agent-platform/policy.json` and run `ap policy check /etc/agent-platform/policy.json`.
+3. The Lead puts `pc` back into the host's request by the steps of the section "The PC checks engine" (from `deploy/deliver.json`, checked with `ap deliver check`, the file before kept beside it).
+4. The next delivery that ends `current` or `installed` pushes the PC's `ont` again; read its `pc` step in `last.json` or the journal.
+
 ## A Lead's call
 
 A Lead's install and a Lead's rollback take the host's request with `by` and `reason` added (and `rollback: true` for a rollback):

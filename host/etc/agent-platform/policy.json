@@ -60,7 +60,6 @@
   "permission_mode": "auto",
   "models": [
    "opus",
-   "gemini-4-argon-high",
    "fable",
    "gemini-4-neon-high",
    "gemini-4-neon-xhigh"
@@ -129,17 +128,6 @@
   "slots": 6,
   "slice": "agents.slice",
   "prefix": "ap-unit"
- },
- "hosts": {
-  "pc": {
-   "ssh": "apcheck@ap-checks",
-   "work": "/home/apcheck/work/ap-checks",
-   "busy_load": 1.0,
-   "stages": {
-    "ssh": "apstage@ap-stages",
-    "work": "/home/apstage/work/ap-stages"
-   }
-  }
  },
  "api": {
   "key_file": "/etc/agent-platform/credentials/anthropic-api-key",
@@ -222,7 +210,7 @@
     "small": {
      "implementer": [
       "claude",
-      "sonnet"
+      "opus"
      ],
      "verifier": [
       "claude",
@@ -288,7 +276,7 @@
     "small": {
      "implementer": [
       "claude",
-      "sonnet"
+      "opus"
      ],
      "verifier": [
       "claude",
@@ -298,7 +286,7 @@
     "large": {
      "implementer": [
       "claude",
-      "sonnet"
+      "opus"
      ],
      "verifier": [
       "claude",
@@ -310,7 +298,7 @@
     "small": {
      "implementer": [
       "claude",
-      "sonnet"
+      "opus"
      ],
      "verifier": [
       "claude",
@@ -320,7 +308,7 @@
     "large": {
      "implementer": [
       "claude",
-      "sonnet"
+      "opus"
      ],
      "verifier": [
       "claude",
@@ -332,7 +320,7 @@
     "small": {
      "implementer": [
       "claude",
-      "sonnet"
+      "opus"
      ],
      "verifier": [
       "claude",
@@ -342,7 +330,7 @@
     "large": {
      "implementer": [
       "claude",
-      "sonnet"
+      "opus"
      ],
      "verifier": [
       "claude",
