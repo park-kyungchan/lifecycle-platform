@@ -836,7 +836,7 @@ fn routing_pass_without_the_member_reads_nothing_and_counts_a_refused_apply() {
     let (line, _) = pass(&mut f, &[]);
     assert_eq!(line["skipped"], "no routing");
     assert!(f.calls.is_empty());
-    // The options of kpis: a day after today, a day off the calendar, an unknown option.
+    // The options of the pass: a day after today, a day off the calendar, an unknown option.
     for (args, code, field) in [
         (&["--day", "2026-11-24"][..], "invalid_input", "day"),
         (&["--day", "2026-02-30"][..], "invalid_input", "day"),
@@ -883,8 +883,18 @@ fn routing_pass_without_the_member_reads_nothing_and_counts_a_refused_apply() {
 // spec: specs/ap/routing.md#R13
 #[test]
 fn routing_pass_help_names_pass() {
-    // The nightly ap-measure timer was retired in work@29; ap measure routing remains invocable directly.
+    // The pass is the Lead's, by hand: its usage is printed, and no unit file of deploy/ runs it.
     assert!(
         measure::HELP.contains("Usage: ap measure routing [--day <YYYY-MM-DD>] [--store <path>]")
     );
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy");
+    for e in std::fs::read_dir(&dir).unwrap() {
+        let path = e.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        if !(name.ends_with(".service") || name.ends_with(".timer")) {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("measure routing"), "{name}");
+    }
 }

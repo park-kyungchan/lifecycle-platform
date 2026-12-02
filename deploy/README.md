@@ -80,7 +80,7 @@ Undo: an installed engine goes back with its own rollback, with the timer stoppe
 
 ## Roles
 
-Each service that runs `ap` or applies to the store has one line `Environment=ONT_ROLE=<role>` (`specs/ap/roles.md` R4): `ap-work` `dispatch`; `ap-deliver` `deliver`; `ap-watch` `watch`; `ap-route` and `ap-clause` `route`; `ap-resource`, `ap-quota`, `ap-status-page`, `ap-measure` and `ap-measure-sessions` `measure` (`ap-api-nightly` and `ap-api-weekly` were retired from `deploy/` under `hold-api-key-breach-20261126`); `ont-backup.service` and `ont-serve.service` have none (`ont serve` authenticates remote peers over Tailscale and never inherits server `ONT_ROLE`). It is the role of the service's function calls and of a program it runs that is not `ap`; `ap` names its own role in each apply (R3). The roles of the grants are those of `deploy/roles.json`, `{"principals":{"ts:park-kyungchan@github":["lead"],"uid:0":[...]}}`, the file the engine reads beside the store (`/var/lib/ontology-platform/ont/roles.json`, mode 0644): without it every claimed role is refused `role_not_admitted` (`roles_file_absent`) and every apply with no role `not_granted`.
+Each service that runs `ap` or applies to the store has one line `Environment=ONT_ROLE=<role>` (`specs/ap/roles.md` R4): `ap-work` `dispatch`; `ap-deliver` `deliver`; `ap-watch` `watch`; `ap-measure-sessions` `measure`; `ont-backup.service` and `ont-serve.service` have none (`ont serve` authenticates remote peers over Tailscale and never inherits server `ONT_ROLE`). It is the role of the service's function calls and of a program it runs that is not `ap`; `ap` names its own role in each apply (R3). The roles of the grants are those of `deploy/roles.json`, `{"principals":{"ts:park-kyungchan@github":["lead"],"uid:0":[...]}}`, the file the engine reads beside the store (`/var/lib/ontology-platform/ont/roles.json`, mode 0644): without it every claimed role is refused `role_not_admitted` (`roles_file_absent`) and every apply with no role `not_granted`.
 
 A call of `ap deliver` installs a moving engine before running the roles step (`specs/ap/deliver.md` R42, R67, R58), so forward-only `roles.json` forms (such as `ts:` principals) wait until the new engine is installed and never brick an older engine; in that engine-move call the record's `roles` is `null` (R59). When the engine already names the tree id of `engine/` of the tip, `ap deliver` compares the blob `deploy/roles.json` of the tip with the host's file after the marker and before the schema and the pair (R58): equal bytes are `same`, a differing regular file is kept beside it as `roles.json.before-<12 hex>` and the tip's bytes are written (`written`), no blob at the tip is `absent`, and an entry that is not a regular file, or any failure, ends the call `roles_install_failed` (exit 4, `detail` `{"path"}`) with neither schema nor pair installed. The record's member `roles` is `{"before", "after", "result"}`. A change of the host's roles file by hand is put back only by the next merge's delivery (deliver.md R39, R58): the call that ends `current` does not look at it. No rollback of it is built: from the kept copy by hand (`install -m 0644 roles.json.before-<12 hex> roles.json` in that directory, read back by `sha256sum`).
 
@@ -523,23 +523,18 @@ systemctl is-active ap-status-page.service            # until it answers inactiv
 
 `/var/lib/agent-platform/status-page/` (`status.txt` and `serve.before.json`) stays; remove it by hand when no longer needed.
 
-## The nightly measures
+## The hourly measure
 
-`ap-measure.timer` fires at 00:20 UTC and `ap-measure.service` runs three steps (`specs/ap/measure.md` R16): `ap measure sessions`, `ap measure kpis` and `ap measure routing` (`specs/ap/routing.md` R9 to R13). The first two have the `-` prefix, so that a failed measurement does not keep the routing pass from running. The routing pass applies nothing without the policy's member `routing`; with it, it opens, sees again, reopens or closes the findings `routing-bar-<runtime>-<model>-<kind>` of the detector `ap-routing`, which hold a tier off a kind of work at `ap unit add`, `amend`, `ready` and in the dispatch pass.
-
-```sh
-journalctl -u ap-measure.service -o cat | tail -n 3   # the last line of each pass
-```
-
-`ap-measure-sessions.timer` fires at minute 50 of every hour (UTC) and `ap-measure-sessions.service` runs one step, `ap measure sessions` with its default `--since` (`specs/ap/measure.md` R19), so that a run started after the nightly pass is measured within an hour of its end and `ont fn cost` answers `unmeasured` only for runs started after the last hourly pass. It has no `Persistent=`: a missed hour is caught by the next one. The nightly files are unchanged.
+`ap-measure-sessions.timer` fires at minute 50 of every hour (UTC) and `ap-measure-sessions.service` runs one step, `ap measure sessions` with its default `--since` (`specs/ap/measure.md` R19), with the role `measure`, so that a run is measured within an hour of its end and `ont fn cost` answers `unmeasured` only for runs started after the last hourly pass. It has no `Persistent=`: a missed hour is caught by the next one. It is the one timer of the measures: no timer runs `ap measure routing`, which the Lead runs by hand (`specs/ap/routing.md` R13).
 
 ```sh
-journalctl -u ap-measure-sessions.service -o cat | tail -n 1   # the last hourly pass
+systemctl is-enabled ap-measure-sessions.timer                  # enabled after the delivery that installs it
+journalctl -u ap-measure-sessions.service -o cat | tail -n 1   # the last hourly pass: failed {} and exit 0
 ```
 
-Undo of the hourly pass: `systemctl disable --now ap-measure-sessions.timer`.
+Undo of the hourly pass: `systemctl disable --now ap-measure-sessions.timer`; the runs it recorded or measured stay.
 
-Undo of the routing step: remove the member `routing` from the policy file (nothing is then refused, held or applied for a tier); a bar is lifted by the Lead's `close_finding` or, for good, `dismiss_finding`.
+The routing pass by hand (`specs/ap/routing.md` R9 to R12): it applies nothing without the policy's member `routing`; with it, it opens, sees again, reopens or closes the findings `routing-bar-<runtime>-<model>-<kind>` of the detector `ap-routing`, which hold a tier off a kind of work at `ap unit add`, `amend`, `ready` and in the dispatch pass. Undo of a bar: remove the member `routing` from the policy file (nothing is then refused, held or applied for a tier); a bar is lifted by the Lead's `close_finding` or, for good, `dismiss_finding`.
 
 ## The tailnet Ontology server (ont-serve)
 
