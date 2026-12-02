@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/ont-core", "crates/ont-store", "crates/ont", "crates/ont-gen"]
+members = ["crates/ont-core", "crates/ont-store", "crates/ont", "crates/ont-gen", "crates/ont-sql"]
 resolver = "3"
 
 [workspace.package]

@@ -33,6 +33,7 @@ specs/ont/schema-language.md#R23
 specs/ont/schema-language.md#R25
 specs/ont/schema-language.md#R26
 specs/ont/schema-language.md#R3
+specs/ont/store-sql.md#R4
 specs/ont/store.md#R14
 specs/ont/store.md#R15
 specs/ont/store.md#R25

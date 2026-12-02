@@ -1,0 +1,362 @@
+//! A second store core (`specs/ont/store-sql.md`): one SQLite file a domain, in
+//! WAL mode, under a directory given at open. `ont` does not use it yet.
+pub use rusqlite;
+
+mod install;
+mod read;
+mod write;
+
+pub use install::Install;
+pub use read::{Head, HistoryRow, fold};
+pub use write::{ActionRow, Edit, FnCall, Write};
+
+use ont_core::schema::{Schema, SchemaPin, SchemaSet, Violation, codes, valid_name};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// The tables of one domain's file.
+pub const SCHEMA: &str = include_str!("../schema.sql");
+pub const APPLICATION_ID: i64 = 1_330_533_459;
+pub const USER_VERSION: i64 = 1;
+const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
+const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+/// A refusal: `violations` is empty unless `code` is `schema_violation`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub code: &'static str,
+    pub violations: Vec<Violation>,
+}
+impl Refusal {
+    pub(crate) fn new(code: &'static str) -> Self {
+        Self {
+            code,
+            violations: Vec::new(),
+        }
+    }
+    pub(crate) fn store_failure() -> Self {
+        Self::new("store_failure")
+    }
+    pub(crate) fn schema(violations: Vec<Violation>) -> Self {
+        Self {
+            code: "schema_violation",
+            violations,
+        }
+    }
+    pub(crate) fn violation(code: &'static str, pointer: impl Into<String>) -> Self {
+        Self::schema(vec![Violation {
+            code,
+            pointer: pointer.into(),
+            message: None,
+        }])
+    }
+}
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.code)?;
+        for v in &self.violations {
+            write!(f, " {v}")?;
+        }
+        Ok(())
+    }
+}
+impl std::error::Error for Refusal {}
+
+/// SQLITE_BUSY is `store_busy` (never retried); any other SQLite error `store_failure`.
+pub(crate) fn db<T>(result: rusqlite::Result<T>) -> Result<T, Refusal> {
+    result.map_err(|e| match e {
+        rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::DatabaseBusy => {
+            Refusal::new("store_busy")
+        }
+        _ => Refusal::store_failure(),
+    })
+}
+pub(crate) fn to_i64(v: u64) -> Result<i64, Refusal> {
+    i64::try_from(v).map_err(|_| Refusal::new("value_out_of_range"))
+}
+pub(crate) fn to_u64(v: i64) -> Result<u64, Refusal> {
+    u64::try_from(v).map_err(|_| Refusal::store_failure())
+}
+pub(crate) fn esc(s: &str) -> String {
+    s.replace('~', "~0").replace('/', "~1")
+}
+fn is_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_os_string();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+/// The store: the files of every domain under one directory and the schema
+/// set their latest installs make.
+pub struct Store {
+    dir: PathBuf,
+    files: BTreeMap<String, Connection>,
+    set: SchemaSet,
+}
+
+impl Store {
+    /// Open the domain files under an existing directory; never creates it.
+    pub fn open(dir: &Path) -> Result<Store, Refusal> {
+        let dir = check_dir(dir)?;
+        let mut paths = BTreeMap::new();
+        for entry in std::fs::read_dir(&dir).map_err(|_| Refusal::store_failure())? {
+            let entry = entry.map_err(|_| Refusal::store_failure())?;
+            let name = entry.file_name();
+            let Some(domain) = name.to_str().and_then(|n| n.strip_suffix(".sqlite")) else {
+                continue;
+            };
+            if valid_name(domain) {
+                paths.insert(domain.to_string(), dir.join(&name));
+            }
+        }
+        for path in paths.values() {
+            check_file(path)?;
+        }
+        let mut files = BTreeMap::new();
+        let mut installs = BTreeMap::new();
+        for (domain, path) in paths {
+            let connection = open_existing(&path)?;
+            let latest = latest_install(&connection)?.ok_or_else(Refusal::store_failure)?;
+            installs.insert(domain.clone(), latest);
+            files.insert(domain, connection);
+        }
+        let set = load_set(&installs)?;
+        Ok(Store { dir, files, set })
+    }
+
+    /// The schema set of the latest installs this store has read.
+    pub fn schema_set(&self) -> &SchemaSet {
+        &self.set
+    }
+
+    /// The domains that have a file, in name order.
+    pub fn domains(&self) -> Vec<&str> {
+        self.files.keys().map(String::as_str).collect()
+    }
+
+    /// One IMMEDIATE transaction on the domain's file: commit when `f` returns
+    /// `Ok`, roll back otherwise.
+    pub fn write<T>(
+        &mut self,
+        domain: &str,
+        f: impl FnOnce(&mut Write<'_>) -> Result<T, Refusal>,
+    ) -> Result<T, Refusal> {
+        let Store { files, set, .. } = self;
+        let connection = files
+            .get_mut(domain)
+            .ok_or_else(|| Refusal::new("unknown_domain"))?;
+        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let refreshed = refresh(&tx, domain, set)?;
+        let out = {
+            let current = refreshed.as_ref().unwrap_or(set);
+            let mut w = Write::new(tx, domain, current)?;
+            let out = f(&mut w)?;
+            w.commit()?;
+            out
+        };
+        if let Some(fresh) = refreshed {
+            *set = fresh;
+        }
+        Ok(out)
+    }
+
+    /// A read-only connection to the domain's file, for its SQL views.
+    pub fn reader(&self, domain: &str) -> Result<Connection, Refusal> {
+        if !self.files.contains_key(domain) {
+            return Err(Refusal::new("unknown_domain"));
+        }
+        let path = self.domain_path(domain);
+        let connection = db(Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        ))?;
+        db(connection.busy_timeout(BUSY_TIMEOUT))?;
+        db(connection.execute_batch("PRAGMA query_only=1;"))?;
+        Ok(connection)
+    }
+
+    pub(crate) fn connection(&self, domain: &str) -> Result<&Connection, Refusal> {
+        self.files
+            .get(domain)
+            .ok_or_else(|| Refusal::new("unknown_domain"))
+    }
+    fn domain_path(&self, domain: &str) -> PathBuf {
+        self.dir.join(format!("{domain}.sqlite"))
+    }
+}
+
+/// `dir` and the parent of its absolute path are no symbolic links; `dir` is
+/// an existing directory; the answer is its canonical path.
+fn check_dir(dir: &Path) -> Result<PathBuf, Refusal> {
+    let absolute: PathBuf = std::path::absolute(dir)
+        .map_err(|_| Refusal::store_failure())?
+        .components()
+        .collect();
+    if is_link(&absolute) || absolute.parent().is_some_and(is_link) {
+        return Err(Refusal::new("store_path_is_symlink"));
+    }
+    if !std::fs::metadata(&absolute).is_ok_and(|m| m.is_dir()) {
+        return Err(Refusal::new("store_not_found"));
+    }
+    std::fs::canonicalize(&absolute).map_err(|_| Refusal::store_failure())
+}
+
+/// A domain file and its sidecars are no symbolic links; the file is a regular file.
+fn check_file(path: &Path) -> Result<(), Refusal> {
+    if is_link(path) || SIDECARS.iter().any(|s| is_link(&sidecar(path, s))) {
+        return Err(Refusal::new("store_path_is_symlink"));
+    }
+    let meta = std::fs::symlink_metadata(path).map_err(|_| Refusal::store_failure())?;
+    if !meta.file_type().is_file() {
+        return Err(Refusal::store_failure());
+    }
+    Ok(())
+}
+
+fn open_flags() -> OpenFlags {
+    OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW
+}
+
+fn set_wal(connection: &Connection) -> Result<(), Refusal> {
+    let mode: String = db(connection.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0)))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(Refusal::store_failure());
+    }
+    Ok(())
+}
+
+/// Open an existing domain file: identity and journal mode are read before
+/// any pragma that writes.
+fn open_existing(path: &Path) -> Result<Connection, Refusal> {
+    let connection = db(Connection::open_with_flags(path, open_flags()))?;
+    db(connection.busy_timeout(BUSY_TIMEOUT))?;
+    let app: i64 = db(connection.query_row("PRAGMA application_id", [], |r| r.get(0)))?;
+    let version: i64 = db(connection.query_row("PRAGMA user_version", [], |r| r.get(0)))?;
+    if app != APPLICATION_ID || version != USER_VERSION {
+        return Err(Refusal::store_failure());
+    }
+    let mode: String = db(connection.query_row("PRAGMA journal_mode", [], |r| r.get(0)))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(Refusal::store_failure());
+    }
+    set_wal(&connection)?;
+    db(connection.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;"))?;
+    Ok(connection)
+}
+
+/// Configure a file `create_new` has just made and create its tables.
+pub(crate) fn open_new(path: &Path) -> Result<Connection, Refusal> {
+    let connection = db(Connection::open_with_flags(path, open_flags()))?;
+    db(connection.busy_timeout(BUSY_TIMEOUT))?;
+    db(connection.execute_batch("PRAGMA page_size=16384;"))?;
+    set_wal(&connection)?;
+    db(connection.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;"))?;
+    Ok(connection)
+}
+
+pub(crate) struct LatestInstall {
+    version: i64,
+    sha256: String,
+    bytes: Vec<u8>,
+}
+
+fn latest_install(connection: &Connection) -> Result<Option<LatestInstall>, Refusal> {
+    db(connection
+        .query_row(
+            "SELECT version,sha256,bytes FROM schema_installs ORDER BY version DESC LIMIT 1",
+            [],
+            |r| {
+                Ok(LatestInstall {
+                    version: r.get(0)?,
+                    sha256: r.get(1)?,
+                    bytes: r.get(2)?,
+                })
+            },
+        )
+        .optional())
+}
+
+fn verify_pin(pin: &SchemaPin, domain: &str, install: &LatestInstall) -> Result<(), Refusal> {
+    if pin.domain != domain
+        || pin.version != to_u64(install.version)?
+        || pin.sha256 != install.sha256
+    {
+        return Err(Refusal::new("schema_pin_mismatch"));
+    }
+    Ok(())
+}
+
+fn invalid_schema() -> Refusal {
+    Refusal::violation(codes::INVALID_SCHEMA, String::new())
+}
+
+/// The schema set of every file's latest install, each re-verified against
+/// the other files' object type names and its own row.
+fn load_set(installs: &BTreeMap<String, LatestInstall>) -> Result<SchemaSet, Refusal> {
+    let mut parsed = Vec::new();
+    for install in installs.values() {
+        parsed.push(Schema::parse(&install.bytes).map_err(|_| invalid_schema())?);
+    }
+    let mut checked = Vec::new();
+    for (i, (domain, install)) in installs.iter().enumerate() {
+        let others: BTreeSet<String> = parsed
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != i)
+            .flat_map(|(_, s)| s.object_types.keys().cloned())
+            .collect();
+        let c = Schema::check_installed_bytes(&install.bytes, &others).map_err(Refusal::schema)?;
+        verify_pin(c.pin(), domain, install)?;
+        checked.push(c);
+    }
+    SchemaSet::new(checked).map_err(Refusal::schema)
+}
+
+/// The object type names of every domain of `set` but `domain`.
+pub(crate) fn other_types(set: &SchemaSet, domain: &str) -> BTreeSet<String> {
+    set.pins()
+        .keys()
+        .filter(|d| d.as_str() != domain)
+        .filter_map(|d| set.schema(d))
+        .flat_map(|s| s.object_types.keys().cloned())
+        .collect()
+}
+
+/// Inside a transaction: when the file's latest install differs from the
+/// cached pin, re-read and re-verify it; the answer is the set to use.
+pub(crate) fn refresh(
+    tx: &Connection,
+    domain: &str,
+    set: &SchemaSet,
+) -> Result<Option<SchemaSet>, Refusal> {
+    let latest: Option<(i64, String)> = db(tx
+        .query_row(
+            "SELECT version,sha256 FROM schema_installs ORDER BY version DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional())?;
+    let Some((version, sha256)) = latest else {
+        return Err(Refusal::store_failure());
+    };
+    if let Some(pin) = set.pin(domain)
+        && to_i64(pin.version)? == version
+        && pin.sha256 == sha256
+    {
+        return Ok(None);
+    }
+    let install = latest_install(tx)?.ok_or_else(Refusal::store_failure)?;
+    let checked = Schema::check_installed_bytes(&install.bytes, &other_types(set, domain))
+        .map_err(Refusal::schema)?;
+    verify_pin(checked.pin(), domain, &install)?;
+    Ok(Some(set.with_domain(checked).map_err(Refusal::schema)?))
+}

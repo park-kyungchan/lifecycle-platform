@@ -1,0 +1,51 @@
+{
+  "format": "ontology-schema/v1",
+  "domain": "alpha",
+  "version": 2,
+  "namespace": {"instance": "test", "account": "alpha"},
+  "scope_keys": ["team"],
+  "object_types": {
+    "shelf": {
+      "description": "A shelf that holds items.",
+      "owner": "ontology",
+      "primary_key": {"from": "/native_key"},
+      "title": "label",
+      "properties": {
+        "label": {"type": "string", "required": true}
+      }
+    },
+    "item": {
+      "description": "An item on a shelf.",
+      "owner": "ontology",
+      "primary_key": {"from": "/native_key"},
+      "title": "name",
+      "properties": {
+        "name": {"type": "string", "required": true},
+        "count": {"type": "integer", "required": false},
+        "shelf": {"type": {"ref": "shelf"}, "required": false},
+        "backups": {"type": {"array": {"ref": "shelf"}}, "required": false}
+      }
+    }
+  },
+  "link_types": {
+    "item_shelf": {
+      "from": "item", "via": "shelf", "to": "shelf", "cardinality": "many_to_one",
+      "names": {"forward": "shelf", "reverse": "items"}
+    },
+    "item_backup": {
+      "from": "item", "via": "backups", "to": "shelf", "cardinality": "many_to_many",
+      "names": {"forward": "backups", "reverse": "backed_items"}
+    }
+  },
+  "functions": {
+    "echo": {
+      "description": "Answers its parameters.",
+      "parameters": {
+        "word": {"type": "string", "required": true, "description": "A word."}
+      },
+      "program": "/bin/cat",
+      "answer_bytes": 4096,
+      "timeout_ms": 10000
+    }
+  }
+}
