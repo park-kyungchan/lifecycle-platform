@@ -46,7 +46,7 @@ Implementer: claude, sonnet, high. Verifier: claude, opus, xhigh. Estimate: 60 l
 - Unverified claim about the base: make it an `invariant` check or omit it.
 - Prose-only contract: enforce durable contracts by machine (type, test, schema, CI); consumers pin and execute contract vectors; call schemas via generated types, not raw strings.
 - Non-failing `fails_on_base` check or check unrelated to the change: `ap unit ready` catches the first; inspect every check for the second.
-- A check that runs cargo, the whole `./check`, or cannot end within 300 s: name the one command the change needs. A check's view has no crate registry or network (`specs/ap/run-limits.md` R12): one running cargo is refused `invariant_fails_on_base`, or passes `fails_on_base` vacuously and fails on the head. Grep that the test exists; `verifier_questions` name its `ap check` call and ask for its result line, since a filter matching nothing passes (section 2).
+- A check that runs cargo, the whole `./check`, or past 300 s: name the one command needed. A check's view has no crate registry or network (`specs/ap/run-limits.md` R12): cargo there is refused `invariant_fails_on_base`, or passes `fails_on_base` vacuously and fails on the head. Grep that the test exists; `verifier_questions` name its `ap check` call and ask for its result line, as a filter matching nothing passes (section 2).
 - Naming allowed-to-change tests in `invariants`: write "assertions on values changed here may update, each named in the PR".
 - Incomplete `write_set`: widen it or order a prerequisite unit first.
 - Hardcoding a literal next ID (requirement number, schema version): refer relatively ("next free R-number", "next schema version") and let checks read it.
@@ -57,7 +57,7 @@ Implementer: claude, sonnet, high. Verifier: claude, opus, xhigh. Estimate: 60 l
 - One mergeable PR per unit, targeting <= ~600 changed non-test lines; split larger changes. If actual size passes 1.5x estimate, stop and find the driving choice.
 - Class: `plain`; `contract` (changes spec, schema, CLI/API contract, store format, check, or workflow); `effect` (acts on host config, GitHub settings, or live data). Lane `small` allows `plain` only; changing checks requires `contract` (`protected_path_changed`).
 - Branch rules / required checks change only via Lead `github/apply` (`effect`) after the job passes on `main`.
-- Confinement: checks (`ap unit ready`) and stages (`ap run` / `ap unit run`, across both Claude and Antigravity) run under allow-list `bwrap` confinement with read-only skills/corpus/offline caches (e.g., `bun` cache for offline TypeScript checks) and hidden host secrets/private custody.
+- Confinement: checks (`ap unit ready`) and stages (`ap run` / `ap unit run`, across both Claude and Antigravity) run under allow-list `bwrap` with read-only skills/corpus/offline caches (e.g. `bun` cache for offline TypeScript) and hidden host secrets/private custody.
 - Tiers: policy `routing` (`specs/ap/routing.md`) sets minimum implementer/verifier tiers by `kind` and size (`ap unit add` refuses below-map or over-bar tiers). Verifier >= implementer.
 - Reviewers are models of policy `reviews.models` only: `contract`/`effect` page and plan by Opus at effort high; design attack (`references/judging.md` section 1) by Fable via `ap run`. Follow-up looks resume (`resume`, max 3 looks, `specs/ap/unit-review.md` R8) or pass `earlier`.
 
