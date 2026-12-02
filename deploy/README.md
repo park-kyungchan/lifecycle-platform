@@ -197,9 +197,9 @@ Read the state in `last.json` or the journal (`r.get("pc")`: `host`, `target`, `
 
 The user's own account on the PC is never pushed to from the VPS; the user updates their own `ap` and `ont` binaries by running `scripts/pc-pull.sh` directly on the PC (`specs/ap/deliver.md` R64).
 
-## The PC: checks only
+## The PC: checks and verifier looks
 
-The user let the local PC take `ap check` again (request `act-rq-8b0e561d`), and only that: the hold `act-rq-447e57f0` on host `pc` keeps every stage and every look off the PC until the user says otherwise. So `host/etc/agent-platform/policy.json` keeps `hosts.pc` (`ssh`, `work` and `busy_load`) and has no `hosts.pc.stages`. The member `stages` as it was, to put back word for word inside `hosts.pc`:
+The user let the local PC take `ap check` again (request `act-rq-8b0e561d`), and then, to use the PC as fully as possible, the verifier looks of `ap unit run` too (request `act-rq-af81bf13`, 2026-12-02). The hold `act-rq-447e57f0` on host `pc` stays until the delivery that installs this policy; the Lead lifts it after that delivery. Only a verifier look can run on the PC: `specs/ap/run.md` R57 admits `host` `pc` only for a Claude look of `role` `reviewer` and `ont_role` `verifier`, so no implementer, fixer, writer or page look runs there. So `host/etc/agent-platform/policy.json` keeps `hosts.pc` (`ssh`, `work` and `busy_load`) and holds the member `stages` inside it again:
 
 ```json
 "stages": {
@@ -208,18 +208,23 @@ The user let the local PC take `ap check` again (request `act-rq-8b0e561d`), and
 }
 ```
 
-The readers of such a policy, none of them changed for the hold:
+The readers of `hosts.pc.stages`, none of them changed by this:
 
-- `ap check` and its door (`specs/ap/check.md` R4, R16, R20) place a check on the PC when the PC answers and is free, else here, as before.
-- A look of `ap run` (`specs/ap/run.md` R57, R58) runs here with the reason `no_pc_in_policy`.
-- A verifier round of `ap unit run` (`specs/ap/unit-run.md` R45) asks for no `host` `pc` and reads no `capacity`: its look runs here.
-- Delivery (`specs/ap/deliver.md` R60 to R63): the host request's member `pc` stays, so delivery still pushes `ont` to the PC checks account (section "The PC checks engine").
+- `ap check` and its door (`specs/ap/check.md` R4, R16, R20) validate `stages` by R16 and otherwise ignore it: they place a check on the PC's checks account when the PC answers and is free, else here, as before.
+- A look of `ap run` with `host` `pc` (`specs/ap/run.md` R57 to R59) probes the stage account `apstage@ap-stages` and runs on the PC under `/home/apstage/work/ap-stages`, or here with the reason its probe gives.
+- A verifier round of `ap unit run` (`specs/ap/unit-run.md` R45) reads the store's `capacity` and asks for `host` `pc` when the PC can start a look and this host is loaded; else its look runs here.
+- Delivery (`specs/ap/deliver.md` R60 to R63) works as before: it pushes `ont` to the PC checks account only, never to the stage account (section "The PC checks engine").
 
-The way back, when the user says looks may run on the PC:
+The compaction windows: by request `act-rq-69b5b2d2` the policy sets `writer.compact_window` and `reviews.compact_window` to 500000 tokens (`specs/ap/unit-write.md` R2, `specs/ap/unit-review.md` R4, `specs/ap/run.md` R5), so the page writer and the review looks run with a window of 500,000 tokens. Two limits hold:
 
-1. A unit puts `stages` above back into `hosts.pc` of `host/etc/agent-platform/policy.json`; `ap policy check host/etc/agent-platform/policy.json` exits 0 on its head.
+- A Claude look of any model, Fable included, takes `reviews.compact_window` unless the look sets its own `reviewer.compact_window` (`specs/ap/unit-review.md` R4): `reviews.models` admits `fable`, and the policy has no window by model.
+- The implementers, verifiers and fixers of `ap unit run` take their window from the unit's case, not from the policy; these two members do not set it.
+
+The way off, when the user says looks may no longer run on the PC:
+
+1. A unit removes `stages` from `hosts.pc` of `host/etc/agent-platform/policy.json`; `ap policy check host/etc/agent-platform/policy.json` exits 0 on its head.
 2. After its merge, delivery installs the policy (section "The configuration files"); read back `/etc/agent-platform/policy.json`.
-3. The Lead lifts the hold on host `pc`.
+3. Until that delivery, the Lead puts a hold on host `pc`, which keeps the looks off the PC in the time between.
 
 ## A Lead's call
 
