@@ -1670,6 +1670,51 @@ fn r6_the_record_is_made_0600_under_any_umask_and_a_file_that_exists_keeps_its_m
     );
 }
 
+// spec: specs/ap/door.md#R6
+#[test]
+fn r6_the_line_is_appended_before_the_closing_is_sent() {
+    if on_pc() {
+        return;
+    }
+    // The record is a FIFO: the door's open of it waits for this test's reader, so a closing sent
+    // before the line would reach the client while the line is still unwritten.
+    let f = Fake::new();
+    let log = f.t.join("door.jsonl");
+    let made = forks::forking(|| Command::new("mkfifo").arg(&log).status());
+    assert!(made.unwrap().success());
+    let door = f.door();
+    let r = f.request("verifier");
+    let running = f.start(r, true);
+    let mut s = UnixStream::connect(&door).unwrap();
+    s.write_all(b"door please\n").unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let early = frames(&mut s);
+    // Whatever the order, the FIFO is read to its end, so neither side stays blocked.
+    let mut record = String::new();
+    fs::File::open(&log)
+        .unwrap()
+        .read_to_string(&mut record)
+        .unwrap();
+    let closing = if early.2.is_none() {
+        s.set_read_timeout(None).unwrap();
+        frames(&mut s).2
+    } else {
+        early.2.clone()
+    };
+    let (_f, result) = running.finish();
+    assert_eq!(result.unwrap().1, 0);
+    assert_eq!(early.2, None, "the closing came before the line");
+    let lines: Vec<&str> = record.lines().collect();
+    assert_eq!(lines.len(), 1, "{record}");
+    let line: Value = serde_json::from_str(lines[0]).unwrap();
+    eight(&line);
+    assert_eq!(
+        (&line["exit"], &line["reason"]),
+        (&Value::Null, &json!("invalid_request"))
+    );
+    assert_eq!(closing, refused("invalid_request", "request"));
+}
+
 // spec: specs/ap/door.md#R7
 #[test]
 fn r7_the_closing_ends_a_call_the_pc_holds_and_nothing_of_it_lives() {

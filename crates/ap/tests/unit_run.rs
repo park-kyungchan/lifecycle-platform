@@ -6693,9 +6693,11 @@ fn look_records(f: &F) -> Vec<Value> {
 
 // spec: specs/ap/unit-run.md#R45
 #[test]
-fn r45_a_free_pc_with_a_loaded_vps_gives_the_look_host_pc_and_the_description_to_read() {
+fn r45_a_look_asks_for_the_pc_while_this_host_is_idle() {
     let mut f = F::new();
-    pc_world(&mut f, Some(capacity_of(true, 200)));
+    // This host idle (0.00 on 2 CPUs) and drive's old probe of the PC answering busy: the look asks
+    // all the same, and `ap run`'s placement (run.md R58) keeps it here as the PC does not answer.
+    pc_world(&mut f, Some(capacity_of(false, 0)));
     f.steps(&["implement", "accept"]);
     let (a, _) = f.ok();
     assert_eq!(a["state"], "merged", "{a}");
@@ -6705,52 +6707,51 @@ fn r45_a_free_pc_with_a_loaded_vps_gives_the_look_host_pc_and_the_description_to
         "{}",
         records[0]
     );
-    assert_eq!(f.capacity_calls, 1);
     let wanted = f.home().join("2.description.md");
     assert_eq!(
         records[0]["limits"]["read_only"],
         json!([wanted.to_str().unwrap()])
     );
-}
-
-// spec: specs/ap/unit-run.md#R45
-#[test]
-fn r45_either_condition_alone_gives_no_host() {
-    for (free, load) in [(false, 400), (true, 199), (true, 0)] {
-        let mut f = F::new();
-        pc_world(&mut f, Some(capacity_of(free, load)));
-        f.steps(&["implement", "accept"]);
-        let (a, _) = f.ok();
-        assert_eq!(a["state"], "merged", "{free} {load} {a}");
-        assert!(look_records(&f)[0].get("host").is_none(), "{free} {load}");
-    }
-}
-
-// spec: specs/ap/unit-run.md#R45
-#[test]
-fn r45_a_capacity_that_fails_or_is_not_an_object_gives_no_host_and_no_stop() {
-    for answer in [
-        None,
-        Some(json!("free")),
-        Some(json!({})),
-        Some(json!({"can_start": ["desk"]})),
-        Some(json!({"can_start": ["desk"], "hosts": [{"host": "pc"}]})),
-    ] {
-        let mut f = F::new();
-        pc_world(&mut f, answer.clone());
-        f.steps(&["implement", "accept"]);
-        let (a, _) = f.ok();
-        assert_eq!(a["state"], "merged", "{answer:?} {a}");
-        assert!(look_records(&f)[0].get("host").is_none(), "{answer:?}");
-        // No write of the store comes of it.
-        assert!(f.bodies("capacity").is_empty());
-    }
-    // No `hosts.pc.stages`: `capacity` is not read at all.
-    let mut f = F::new();
-    f.capacity = Some(capacity_of(true, 400));
-    f.steps(&["implement", "accept"]);
-    f.ok();
+    // No store `capacity` and no `tailscale ssh` of drive's own.
     assert_eq!(f.capacity_calls, 0);
+}
+
+// spec: specs/ap/unit-run.md#R45
+#[test]
+fn r45_no_stages_another_runtime_or_a_large_file_gives_no_host() {
+    let run = |f: &mut F, case: &str| {
+        // This host loaded and the old probe answering free: none of it asks for the PC now.
+        f.capacity = Some(capacity_of(true, 400));
+        f.steps(&["implement", "accept"]);
+        let (a, _) = f.ok();
+        assert_eq!(a["state"], "merged", "{case} {a}");
+        assert!(look_records(f)[0].get("host").is_none(), "{case}");
+    };
+    // (i) `hosts.pc` without `stages`.
+    let mut f = F::new();
+    f.policy(
+        json!({"hosts": {"pc": {"ssh": "u@pc-1", "work": f.p("pcchecks"), "busy_load": 0.5}}}),
+    );
+    forks::settled();
+    run(&mut f, "no stages");
+    // (ii) A verifier of runtime `agy`.
+    let mut f = F::new();
+    pc_world(&mut f, None);
+    let file = f.t.join("policy.json");
+    let read = |p: &std::path::Path| -> Value {
+        serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
+    };
+    let hosts = read(&file)["hosts"].clone();
+    f.agy_tiers();
+    let mut policy = read(&file);
+    policy["hosts"] = hosts;
+    std::fs::write(&file, policy.to_string()).unwrap();
+    run(&mut f, "agy");
+    // (iii) A description file over 1 MiB.
+    let mut f = F::new();
+    pc_world(&mut f, None);
+    f.body = Some("x".repeat((1 << 20) + 1));
+    run(&mut f, "large file");
 }
 
 // spec: specs/ap/unit-run.md#R45
@@ -6783,14 +6784,14 @@ fn r45_a_second_look_after_one_on_the_pc_starts_a_fresh_session() {
     assert!(!look_records(&f)[1]["resumes"].is_null());
     // On the PC the second look starts a fresh session as a first round does, placed by the rule.
     let mut f = F::new();
-    pc_world(&mut f, Some(capacity_of(true, 300)));
+    pc_world(&mut f, None);
     two_calls(&mut f, true);
     let (_, prompt) = f.launch(3);
     assert!(!prompt.contains("## The round"), "{prompt}");
     let records = look_records(&f);
     assert!(records[1]["resumes"].is_null(), "{}", records[1]);
     assert_eq!(records[1]["host_reason"], "pc_unreachable");
-    assert_eq!(f.capacity_calls, 2);
+    assert_eq!(f.capacity_calls, 0);
 }
 
 impl F {

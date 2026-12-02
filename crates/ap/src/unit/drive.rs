@@ -2489,8 +2489,9 @@ impl Run {
         Ok(review)
     }
     /// Whether the look of a fresh session asks for the PC (`specs/ap/unit-run.md` R45): the policy
-    /// has `hosts.pc.stages`, the look is a Claude one, the files it reads are each a regular file of at most 1 MiB,
-    /// and local load is at or above local CPUs while the PC answers free.
+    /// has `hosts.pc.stages`, the look is a Claude one, and the files it reads are each a regular file
+    /// of at most 1 MiB. It reads nothing of this host's load or of the PC: where the look runs is
+    /// `ap run`'s placement (`specs/ap/run.md` R58), which may keep it here with its reason.
     fn pc_free(&self, s: &mut impl System, req: &Value, files: &[String]) -> bool {
         let Some(pc) = crate::work::policy(s)
             .ok()
@@ -2502,45 +2503,7 @@ impl Run {
         let small =
             |p: &String| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() <= 1 << 20);
         let claude = req["runtime"].is_null() || req["runtime"] == "claude";
-        if pc.stages.is_none() || !claude || !files.iter().all(small) {
-            return false;
-        }
-        let Ok(loadavg) = s.read("/proc/loadavg") else {
-            return false;
-        };
-        let load1: f64 = String::from_utf8_lossy(&loadavg)
-            .split_whitespace()
-            .next()
-            .and_then(|w| w.parse().ok())
-            .unwrap_or(0.0);
-        let cpus = s
-            .read("/proc/stat")
-            .ok()
-            .map(|b| {
-                String::from_utf8_lossy(&b)
-                    .lines()
-                    .filter(|l| {
-                        l.strip_prefix("cpu")
-                            .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))
-                    })
-                    .count()
-            })
-            .unwrap_or(0);
-        if cpus == 0 || load1 < cpus as f64 {
-            return false;
-        }
-        let probe = s.call(
-            "tailscale",
-            &args(&["ssh", &pc.ssh, "--", "awk '{print $1}' /proc/loadavg"]),
-            &Value::Null,
-            5_000,
-        );
-        probe.ok().filter(|r| r.success).is_some_and(|r| {
-            String::from_utf8_lossy(&r.stdout)
-                .trim()
-                .parse::<f64>()
-                .is_ok_and(|l| l <= pc.busy_load)
-        })
+        pc.stages.is_some() && claude && files.iter().all(small)
     }
     /// A verifier round on `head`: its verdict and its review (R19, R20).
     fn verify(

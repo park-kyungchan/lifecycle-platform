@@ -2138,6 +2138,165 @@ fn derive_agy(bytes: &[u8]) -> Option<Vec<u8>> {
     }
     Some(bytes.to_vec())
 }
+/// The suffix of the renewal home of an `agy` launch, `<home>.renew`, a sibling of the home under
+/// `<account>/homes` (`specs/ap/run-limits.md` R21 (c)).
+const AGY_RENEW_SUFFIX: &str = ".renew";
+/// The end written into the renewal home's copy of the account's token, so that the CLI must
+/// refresh it (`specs/ap/run-limits.md` R21 (c)).
+const AGY_PAST_END: &str = "2000-01-01T00:00:00Z";
+/// The bound of the call `agy --print /usage` that renews the copy, in milliseconds
+/// (`specs/ap/run-limits.md` R21 (d)).
+const AGY_RENEW_MS: u64 = 60_000;
+/// The end of an `agy` token (`specs/ap/run-limits.md` R21 (a)): the whole seconds since 1970 of a
+/// string `YYYY-MM-DDTHH:MM:SS`, optionally `.` and 1 to 9 digits, then `Z` or `+HH:MM`/`-HH:MM`
+/// (hours to 23, minutes to 59), the fraction dropped and the offset applied; None for any other
+/// value.
+fn agy_end(v: &Value) -> Option<u64> {
+    let t = v.as_str()?;
+    if t.len() < 20 || !t.is_char_boundary(19) {
+        return None;
+    }
+    let (head, mut rest) = t.split_at(19);
+    if let Some(after) = rest.strip_prefix('.') {
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        if !(1..=9).contains(&digits) {
+            return None;
+        }
+        rest = &after[digits..];
+    }
+    let offset: i64 = match rest.as_bytes() {
+        [b'Z'] => 0,
+        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2]
+            if [h1, h2, m1, m2].iter().all(|c| c.is_ascii_digit()) =>
+        {
+            let h = i64::from((h1 - b'0') * 10 + (h2 - b'0'));
+            let m = i64::from((m1 - b'0') * 10 + (m2 - b'0'));
+            if h > 23 || m > 59 {
+                return None;
+            }
+            let secs = h * 3_600 + m * 60;
+            if *sign == b'+' { secs } else { -secs }
+        }
+        _ => return None,
+    };
+    let local = crate::watch::epoch(&format!("{head}Z"))?;
+    u64::try_from(i64::try_from(local).ok()? - offset).ok()
+}
+/// Where the end of an `agy` token object is (`specs/ap/run-limits.md` R21 (a)): `token.expiry`
+/// when `token` is an object that holds `expiry`, else the top-level `expiry`.
+fn agy_end_pointer(v: &Value) -> Option<&'static str> {
+    let obj = v.as_object()?;
+    let inner = obj.get("token").and_then(Value::as_object);
+    if inner.is_some_and(|t| t.contains_key("expiry")) {
+        Some("/token/expiry")
+    } else if obj.contains_key("expiry") {
+        Some("/expiry")
+    } else {
+        None
+    }
+}
+/// An `agy` token of at most `SIGN_IN_MAX` bytes that is one JSON object with an end: the object,
+/// where its end is, and the end (`specs/ap/run-limits.md` R21 (a)).
+fn agy_token_end(bytes: &[u8]) -> Option<(Value, &'static str, u64)> {
+    if bytes.len() > SIGN_IN_MAX {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(bytes).ok()?;
+    let at = agy_end_pointer(&v)?;
+    let end = agy_end(v.pointer(at)?)?;
+    Some((v, at, end))
+}
+/// The text of the renewal home's copy (`specs/ap/run-limits.md` R21 (c)): the account's object
+/// with only its end replaced by `AGY_PAST_END`.
+fn agy_renewal_copy(mut v: Value, at: &str) -> Option<Vec<u8>> {
+    *v.pointer_mut(at)? = Value::String(AGY_PAST_END.to_owned());
+    serde_json::to_vec(&v).ok()
+}
+/// The access token of an `agy` token object, when it is a nonempty string: `token.access_token`
+/// when `token` is an object that holds `access_token`, else the top-level `access_token`.
+fn agy_access(v: &Value) -> Option<&str> {
+    let inner = v.get("token").and_then(Value::as_object);
+    let at = if inner.is_some_and(|t| t.contains_key("access_token")) {
+        "/token/access_token"
+    } else {
+        "/access_token"
+    };
+    v.pointer(at)?.as_str().filter(|a| !a.is_empty())
+}
+/// Removes what is at `path` without following a link: a directory recursively, anything else by
+/// unlink; nothing there is no error.
+fn remove_entry(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+/// Makes the renewal home `r` (`specs/ap/run-limits.md` R21 (c)): what a killed call left at its
+/// name removed, then `r`, `r/.gemini` and `r/.gemini/antigravity-cli` each by one `mkdir` with
+/// mode 0700, and the copy `copy` created anew with mode 0600; nothing else.
+fn make_renewal_home(r: &Path, copy: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    remove_entry(r)?;
+    let mut dirs = std::fs::DirBuilder::new();
+    dirs.mode(0o700);
+    for d in [
+        r.to_path_buf(),
+        r.join(".gemini"),
+        r.join(".gemini/antigravity-cli"),
+    ] {
+        dirs.create(d)?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(OWNER_ONLY)
+        .open(r.join(".gemini").join(AGY_TOKEN))?;
+    file.write_all(copy)
+}
+/// The seconds since 1970 of the port's wall clock.
+fn wall_secs(s: &impl System) -> u64 {
+    s.wall()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+/// The renewal of an `agy` launch's token (`specs/ap/run-limits.md` R21): when the account's token
+/// `bytes` ends within the launch's bound `bound` (seconds) plus `GRACE`, the CLI outside the limits
+/// refreshes a copy of it in the renewal home `<home>.renew`, which is removed again. Returns the
+/// bytes to derive the stage's token from: the renewed copy, else the account's as read. The
+/// account's file is never written; the call's exit and output are not read.
+fn agy_renewal(s: &mut impl System, home: &Path, bytes: Vec<u8>, bound: u64) -> Vec<u8> {
+    let Some((v, at, end)) = agy_token_end(&bytes) else {
+        return bytes;
+    };
+    if end > wall_secs(s).saturating_add(bound).saturating_add(GRACE) {
+        return bytes;
+    }
+    let Some(copy) = agy_renewal_copy(v, at) else {
+        return bytes;
+    };
+    let r = PathBuf::from(format!("{}{AGY_RENEW_SUFFIX}", home.to_string_lossy()));
+    let renewed = if make_renewal_home(&r, &copy).is_ok() {
+        let mut words = vec!["-i".to_owned()];
+        let kept = base_env(s, &[("HOME".to_owned(), lossy(&r))]);
+        words.extend(kept.into_iter().map(|(k, v)| format!("{k}={v}")));
+        words.push("AGY_CLI_DISABLE_AUTO_UPDATE=1".to_owned());
+        words.extend(args(&["agy", "--print", "/usage"]));
+        let _ = s.call("env", &words, &Value::Null, AGY_RENEW_MS);
+        let made = s.read(&lossy(&r.join(".gemini").join(AGY_TOKEN))).ok();
+        made.filter(|b| {
+            agy_token_end(b).is_some_and(|(v, _, new)| {
+                new > wall_secs(s) && new > end && agy_access(&v).is_some()
+            })
+        })
+    } else {
+        None
+    };
+    let _ = remove_entry(&r);
+    renewed.unwrap_or(bytes)
+}
 /// Prepares `<home>/.gemini/antigravity-cli/antigravity-oauth-token` as a regular file (never a
 /// symlink pointing to host `/root/.gemini`) and `<home>/.gemini/config` when needed, so `bwrap`
 /// mounts the derived token and RO skills cleanly without following symlinks outside `<home>`.
@@ -3245,6 +3404,8 @@ fn attempt(
         let Ok(bytes) = s.read(&src) else {
             return not_launched(record, "launch");
         };
+        // A token that ends within the launch's bound is renewed on a copy first (R21).
+        let bytes = agy_renewal(s, home, bytes, q.timeout);
         let Some(derived) = derive_agy(&bytes) else {
             return not_launched(record, "launch");
         };
@@ -4163,8 +4324,8 @@ fn answered(
 #[cfg(test)]
 mod tests {
     use super::{
-        BWRAP, MOVED, MOVED_WORK, SIGN_IN_MAX, check_view, derive_agy, glob, limit_text, lossy,
-        stamp,
+        AGY_PAST_END, BWRAP, MOVED, MOVED_WORK, SIGN_IN_MAX, agy_end, agy_renewal_copy,
+        agy_token_end, check_view, derive_agy, glob, limit_text, lossy, stamp,
     };
     use serde_json::{Value, json};
     use std::time::{Duration, UNIX_EPOCH};
@@ -4203,6 +4364,77 @@ mod tests {
             "You have hit your 5-hour limit · resets 6:30pm (UTC)"
         ));
         assert!(!limit_text("API Error: 500 internal"));
+    }
+    // spec: specs/ap/run-limits.md#R21
+    #[test]
+    fn agy_renewal_end_reads_one_instant_from_each_form() {
+        let want = Some(1_796_205_600);
+        for t in [
+            "2026-12-02T10:00:00Z",
+            "2026-12-02T10:00:00.123456789Z",
+            "2026-12-02T19:00:00+09:00",
+            "2026-12-02T09:30:00.5-00:30",
+        ] {
+            assert_eq!(agy_end(&json!(t)), want, "{t}");
+        }
+        assert_eq!(agy_end(&json!(AGY_PAST_END)), Some(946_684_800));
+    }
+    // spec: specs/ap/run-limits.md#R21
+    #[test]
+    fn agy_renewal_end_refuses_every_other_form() {
+        for t in [
+            "",
+            "2026-12-02T10:00:00",
+            "2026-12-02T10:00:00.1234567890Z",
+            "2026-12-02T10:00:00.Z",
+            "2026-12-02 10:00:00Z",
+            "2026-12-02T10:00:00+0900",
+            "2026-12-02T10:00:00+24:00",
+            "2026-02-30T10:00:00Z",
+            "2026-12-02T10:00:00Zx",
+            "2026-12-02T10:00:00\u{e9}",
+        ] {
+            assert_eq!(agy_end(&json!(t)), None, "{t}");
+        }
+        assert_eq!(agy_end(&json!(1_796_205_600)), None);
+        assert_eq!(agy_end(&Value::Null), None);
+    }
+    // spec: specs/ap/run-limits.md#R21
+    #[test]
+    fn agy_renewal_copy_replaces_only_the_end() {
+        let inner = json!({
+            "auth_method": "oauth",
+            "expiry": "2030-01-01T00:00:00Z",
+            "token": {
+                "access_token": "synthetic-access",
+                "refresh_token": "synthetic-refresh",
+                "token_type": "Bearer",
+                "expiry": "2026-12-02T10:00:00Z"
+            }
+        });
+        let top = json!({
+            "access_token": "synthetic-access",
+            "refresh_token": "synthetic-refresh",
+            "expiry": "2026-12-02T19:00:00+09:00"
+        });
+        for (raw, at) in [(inner, "/token/expiry"), (top, "/expiry")] {
+            let bytes = serde_json::to_vec(&raw).unwrap();
+            let (v, found, end) = agy_token_end(&bytes).expect("an end");
+            assert_eq!((found, end), (at, 1_796_205_600));
+            let copy = agy_renewal_copy(v, found).expect("a copy");
+            let mut read: Value = serde_json::from_slice(&copy).unwrap();
+            assert_eq!(read.pointer(at), Some(&json!(AGY_PAST_END)));
+            let mut want = raw.clone();
+            *want.pointer_mut(at).unwrap() = Value::Null;
+            *read.pointer_mut(at).unwrap() = Value::Null;
+            assert_eq!(read, want);
+        }
+        // No end, or no object: no copy is made.
+        assert!(agy_token_end(br#"{"token":{"access_token":"x"}}"#).is_none());
+        assert!(agy_token_end(b"not-a-token").is_none());
+        assert!(
+            agy_token_end(br#"{"token":{"expiry":7},"expiry":"2026-12-02T10:00:00Z"}"#).is_none()
+        );
     }
     // spec: specs/ap/run-limits.md#R5
     #[test]
