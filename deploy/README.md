@@ -215,10 +215,10 @@ The readers of `hosts.pc.stages`, none of them changed by this:
 - A verifier round of `ap unit run` (`specs/ap/unit-run.md` R45) reads the store's `capacity` and asks for `host` `pc` when the PC can start a look and this host is loaded; else its look runs here.
 - Delivery (`specs/ap/deliver.md` R60 to R63) works as before: it pushes `ont` to the PC checks account only, never to the stage account (section "The PC checks engine").
 
-The compaction windows: by request `act-rq-69b5b2d2` the policy sets `writer.compact_window` and `reviews.compact_window` to 500000 tokens (`specs/ap/unit-write.md` R2, `specs/ap/unit-review.md` R4, `specs/ap/run.md` R5), so the page writer and the review looks run with a window of 500,000 tokens. Two limits hold:
+The compaction windows: by request `act-rq-69b5b2d2` the policy sets `writer.compact_window` and `reviews.compact_window` to 500000 tokens and `writer.compact_percent` and `reviews.compact_percent` to 90 (`specs/ap/unit-write.md` R2, `specs/ap/unit-review.md` R4, `specs/ap/run.md` R5), so the page writer and the review looks run with a window of 500,000 tokens and compact automatically at 90 percent of it: the CLI starts with `CLAUDE_CODE_AUTO_COMPACT_WINDOW` and `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` in the `env` of its settings (`specs/ap/run.md` R12). Two limits hold:
 
-- A Claude look of any model, Fable included, takes `reviews.compact_window` unless the look sets its own `reviewer.compact_window` (`specs/ap/unit-review.md` R4): `reviews.models` admits `fable`, and the policy has no window by model.
-- The implementers, verifiers and fixers of `ap unit run` take their window from the unit's case, not from the policy; these two members do not set it.
+- A Claude look of any model, Fable included, takes `reviews.compact_window` unless the look sets its own `reviewer.compact_window`, and `reviews.compact_percent` unless it sets `reviewer.compact_percent` (`specs/ap/unit-review.md` R4): `reviews.models` admits `fable`, and the policy has no window by model.
+- By request `act-rq-69b5b2d2`, the implementers, verifiers, fixers and settling stages of `ap unit run` on Claude take `units.compact_window` and `units.compact_percent` (500000 and 90; `specs/ap/unit-run.md` R3, R4); a stage on `agy` gets neither.
 
 The way off, when the user says looks may no longer run on the PC:
 

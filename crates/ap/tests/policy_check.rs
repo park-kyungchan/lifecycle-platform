@@ -913,3 +913,22 @@ fn r21_the_repository_policy_routes_every_tier_to_claude_opus() {
         );
     }
 }
+
+// spec: specs/ap/policy.md#R12
+// spec: specs/ap/unit-run.md#R3
+// spec: specs/ap/unit-write.md#R2
+// spec: specs/ap/unit-review.md#R4
+#[test]
+fn r12_the_repository_policy_sets_every_stage_compaction() {
+    let bytes = include_bytes!("../../../host/etc/agent-platform/policy.json");
+    let answer = check(&Fake::with(bytes), None).unwrap();
+    assert_eq!(answer["status"], "ok", "{answer}");
+    let p: Value = serde_json::from_slice(bytes).unwrap();
+    for member in ["units", "writer", "reviews"] {
+        assert_eq!(
+            (&p[member]["compact_window"], &p[member]["compact_percent"]),
+            (&json!(500_000), &json!(90)),
+            "{member}"
+        );
+    }
+}

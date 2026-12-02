@@ -3264,6 +3264,66 @@ fn r13_an_agy_look_runs_under_limits_on_the_policys_account_and_resumes_in_its_h
 }
 
 // spec: specs/ap/unit-review.md#R4
+// spec: specs/ap/unit-review.md#R8
+#[test]
+fn reviews_compact_percent_reaches_a_claude_look_and_not_an_agy_look() {
+    // A Claude look inherits `reviews.compact_percent` beside `reviews.compact_window`.
+    let mut f = F::new();
+    f.write_policy(json!({"compact_window": 500_000, "compact_percent": 90}));
+    let (v, _) = f.ok(&f.req("unit", "u1"));
+    let rec = record(v["report"].as_str().unwrap());
+    assert_eq!(
+        (&rec["runtime"], &rec["compact_window"], &rec["compact_percent"]),
+        (&json!("claude"), &json!(500_000), &json!(90)),
+        "{rec}"
+    );
+    // The request's own value stands, and one out of range is the reviewer's member.
+    let mut r = f.req("unit", "u1");
+    r["reviewer"] = json!({"compact_percent": 70});
+    let (v, _) = f.ok(&r);
+    assert_eq!(record(v["report"].as_str().unwrap())["compact_percent"], 70);
+    let mut r = f.req("unit", "u1");
+    r["reviewer"] = json!({"compact_percent": 0});
+    assert_eq!(
+        code(&f.refusal(&r)),
+        ("invalid_input".into(), "reviewer.compact_percent".into())
+    );
+    // An `agy` look inherits neither member of Claude's `reviews`: no warning, null in the record.
+    let mut f = F::new();
+    f.agy_policy(json!({"compact_window": 500_000, "compact_percent": 90}));
+    let mut r = f.req("unit", "u1");
+    r["reviewer"] = json!({"runtime": "agy", "model": "gemini-4-neon-high", "effort": "high"});
+    f.answer("verdict", Some("accept"));
+    let (v, _) = f.ok(&r);
+    let report = v["report"].as_str().unwrap().to_owned();
+    let rec = record(&report);
+    assert_eq!(rec["runtime"], "agy", "{rec}");
+    assert!(
+        rec["compact_window"].is_null() && rec["compact_percent"].is_null(),
+        "{rec}"
+    );
+    let err = std::fs::read_to_string(format!("{report}.err")).unwrap_or_default();
+    assert!(!err.contains("compact_percent ignored"), "{err}");
+    assert!(!err.contains("compact_window ignored"), "{err}");
+    // `reviews` holds each member in its range only.
+    for (policy, member) in [
+        (json!({"compact_percent": 0}), "reviews.compact_percent"),
+        (json!({"compact_percent": 101}), "reviews.compact_percent"),
+        (json!({"compact_window": 10}), "reviews.compact_window"),
+        (json!({"compact_window": 1_000_001}), "reviews.compact_window"),
+    ] {
+        f.write_policy(policy);
+        let e = f.refusal(&f.req("unit", "u1"));
+        assert_eq!(code(&e), ("policy_invalid".into(), "policy".into()));
+        assert!(
+            e.detail.as_str().unwrap().starts_with(member),
+            "{:?}",
+            e.detail
+        );
+    }
+}
+
+// spec: specs/ap/unit-review.md#R4
 #[test]
 fn r4_the_runtime_of_the_look_is_settled_before_the_defaults_of_reviews_are_read() {
     // `reviews` names `agy`: a Claude look of the request inherits none of its defaults.

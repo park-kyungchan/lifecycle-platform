@@ -896,6 +896,7 @@ fn a1_answer_is_saved_byte_for_byte_and_the_record_has_every_member() {
         "limit",
         "attempts",
         "compact_window",
+        "compact_percent",
         "policy",
         "run_object",
         "auth",
@@ -3686,6 +3687,148 @@ fn compact_window_a_call_whose_files_cannot_be_opened_keeps_three_members() {
     assert_eq!(f.count_now(), 0, "no CLI call");
 }
 
+// ---- The auto-compact percent of a Claude stage (`compact_percent`) -------------------------------
+
+// spec: specs/ap/run.md#R2
+// spec: specs/ap/run.md#R5
+#[test]
+fn compact_percent_is_an_integer_from_1_to_100() {
+    let mut f = Fake::new();
+    let refused = [
+        json!(0),
+        json!(101),
+        json!(1.5),
+        json!(1e1),
+        json!("90"),
+        json!(null),
+    ];
+    for value in refused {
+        let mut r = f.request("p.md");
+        r["compact_percent"] = value.clone();
+        assert_eq!(code(f.run(&r)), "invalid_input@compact_percent", "{value}");
+    }
+    // A refusal comes before any effect: no record, no launch.
+    assert!(!f.t.join("p.md.run.json").exists());
+    assert_eq!(f.launches.len(), 0);
+    // Both bounds are admitted and reach the settings as decimal strings.
+    for (n, out) in [(1_u64, "lo.md"), (100, "hi.md")] {
+        let mut r = f.request(out);
+        r["compact_percent"] = json!(n);
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
+        assert_eq!(
+            settings_at(&f, f.launches.len() - 1)["env"]["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"],
+            json!(n.to_string())
+        );
+    }
+}
+
+// spec: specs/ap/run.md#R5
+// spec: specs/ap/run.md#R12
+#[test]
+fn compact_percent_starts_a_claude_stage_in_its_settings_and_nothing_else() {
+    let mut f = Fake::new();
+    let mut r = f.request("s.md");
+    r["compact_percent"] = json!(90);
+    let (v, _) = f.run(&r).unwrap();
+    assert_eq!(v["state"], "ok", "{v}");
+    let with = settings_at(&f, 0);
+    assert_eq!(with["env"]["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"], "90", "{with}");
+    let with_cli = f.cli_of(0);
+    // Without the member: no such variable, and the settings are otherwise the same.
+    let (v, _) = f.run(&f.request("t.md")).unwrap();
+    assert_eq!(v["state"], "ok", "{v}");
+    let without = settings_at(&f, 1);
+    assert!(
+        without["env"].get("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE").is_none(),
+        "{without}"
+    );
+    let mut stripped = with.clone();
+    stripped["env"]
+        .as_object_mut()
+        .unwrap()
+        .remove("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE");
+    assert_eq!(stripped, without);
+    // Apart from the session id (new in each launch), the arguments differ in the settings only.
+    let without_cli = f.cli_of(1);
+    let (a, b) = (
+        &with_cli[..with_cli.len() - 1],
+        &without_cli[..without_cli.len() - 1],
+    );
+    assert_eq!(a.len(), b.len());
+    let differ: Vec<_> = a.iter().zip(b).filter(|(a, b)| a != b).collect();
+    assert_eq!(differ.len(), 1, "{differ:?}");
+    // With both members, both variables are set.
+    let mut r = f.request("both.md");
+    (r["compact_window"], r["compact_percent"]) = (json!(500_000), json!(90));
+    let (v, _) = f.run(&r).unwrap();
+    assert_eq!(v["state"], "ok", "{v}");
+    let env = &settings_at(&f, 2)["env"];
+    assert_eq!(
+        (
+            &env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"],
+            &env["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"]
+        ),
+        (&json!("500000"), &json!("90"))
+    );
+}
+
+// spec: specs/ap/run.md#R25
+// spec: specs/ap/run.md#R29
+#[test]
+fn compact_percent_the_record_names_it_or_null_for_every_runtime() {
+    let mut f = Fake::new();
+    let mut r = f.request("with.md");
+    r["compact_percent"] = json!(90);
+    let (v, _) = f.run(&r).unwrap();
+    assert_eq!(v["compact_percent"], 90);
+    assert_eq!(f.record("with.md")["compact_percent"], 90);
+    let (v, _) = f.run(&f.request("none.md")).unwrap();
+    assert!(v["compact_percent"].is_null(), "{v}");
+    assert!(v.as_object().unwrap().contains_key("compact_percent"));
+    assert!(f.record("none.md")["compact_percent"].is_null());
+    // The record of three members (R29) does not name it.
+    f.precreate = Some(f.p("h.md.stream.jsonl"));
+    let mut r = f.request("h.md");
+    r["compact_percent"] = json!(90);
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!(status, 5, "{v}");
+    assert_eq!(
+        v,
+        json!({"state": "failed", "unmet": "launch", "account": f.p("a1")})
+    );
+}
+
+// spec: specs/ap/run.md#R47
+#[test]
+fn compact_percent_on_agy_is_validated_and_ignored_with_a_warning() {
+    let mut f = Fake::new();
+    f.agy_lines(&g_run("stage ok"));
+    for value in [json!(0), json!(101), json!("90")] {
+        let mut r = f.agy("bad.md");
+        r["compact_percent"] = value.clone();
+        assert_eq!(code(f.run(&r)), "invalid_input@compact_percent", "{value}");
+    }
+    assert!(!Path::new(&f.p("bad.md.run.json")).exists());
+    let mut r = f.agy("cp.md");
+    r["compact_percent"] = json!(90);
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!((status, &v["state"]), (0, &json!("ok")), "{v}");
+    assert!(v["compact_percent"].is_null(), "{v}");
+    assert!(f.record("cp.md")["compact_percent"].is_null());
+    assert!(
+        f.text("cp.md.err")
+            .contains("ap run: warning: compact_percent ignored for runtime agy"),
+        "{}",
+        f.text("cp.md.err")
+    );
+    // A request without the member writes no such line.
+    let (v, _) = f.run(&f.agy("none.md")).unwrap();
+    assert_eq!(v["state"], "ok", "{v}");
+    let err = std::fs::read_to_string(f.t.join("none.md.err")).unwrap_or_default();
+    assert!(!err.contains("compact_percent"), "{err}");
+}
+
 // ---- RF1: a resumed stage cut by a usage limit goes on as a new session on the next account -----
 
 /// What a launch after a cut launch of a resumed call reads before the prompt's bytes: one line and
@@ -4826,6 +4969,7 @@ fn g4_a_result_with_an_answer_is_ok_and_its_response_is_saved_byte_for_byte() {
         "limit",
         "attempts",
         "compact_window",
+        "compact_percent",
         "home",
         "policy",
         "run_object",
