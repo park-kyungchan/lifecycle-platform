@@ -819,6 +819,10 @@ fn serve(shared: &Arc<Shared>, mut stream: UnixStream, req: &Arc<Req>) {
                     let ctx = Ctx::of(shared.vars.clone(), io);
                     let r = req.clone();
                     let served = move || r.ended().is_none();
+                    // `specs/ap/check.md` R27 places a whole check here by the declared skips only
+                    // for an author stage: a verifier's worktree is read-only in its view
+                    // (`specs/ap/unit-run.md` R38), and `./check` writes under it.
+                    let by_skips = shared.stage.role != "verifier";
                     match check::for_door(
                         &ctx,
                         &call,
@@ -826,6 +830,7 @@ fn serve(shared: &Arc<Shared>, mut stream: UnixStream, req: &Arc<Req>) {
                         (arrival, at),
                         (&shared.stage.run, head.as_deref()),
                         &served,
+                        by_skips,
                     ) {
                         Ended::Exit(n) => Closing::Exit(n),
                         Ended::Here(reason) => Closing::Here(reason.into()),

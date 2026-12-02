@@ -1355,7 +1355,8 @@ pub(crate) enum Ended {
 /// file up to the placement, then the command on the PC with its row (R15), bound by `timeout`
 /// from `arrival`. Nothing of the worktree runs on this host. `served` says, once the PC answered,
 /// whether the request is still served: a request the door ended appends no row. The row carries
-/// the stage's run record and the head the stage sent (`door`).
+/// the stage's run record and the head the stage sent (`door`). With `by_skips`, a whole check whose
+/// paths meet a `vps` row of `ci/skips.json` is the stage's to run here (R27).
 pub(crate) fn for_door(
     ctx: &Ctx,
     call: &Call,
@@ -1363,6 +1364,7 @@ pub(crate) fn for_door(
     (arrival, start): (Instant, SystemTime),
     door: (&str, Option<&str>),
     served: &dyn Fn() -> bool,
+    by_skips: bool,
 ) -> Ended {
     let tree = match worktree(ctx, &call.dir) {
         Ok(t) => t,
@@ -1373,6 +1375,10 @@ pub(crate) fn for_door(
         Ok(None) => return Ended::Here("no_pc_in_policy"),
         Err(f) => return Ended::Here(f.code),
     };
+    // R27: `whole` first, so a command that is not a whole check starts no git for this.
+    if by_skips && whole(&call.command) && skip_rows_here(ctx, &tree.dir) {
+        return Ended::Here("skip_rows_here");
+    }
     let deadline = arrival + Duration::from_secs(call.timeout);
     let key = digest(tree.dir.as_bytes())[..16].to_owned();
     match place(ctx, &pc, &key, worktree_engine(ctx, &tree.dir).as_deref()) {
@@ -1406,6 +1412,108 @@ pub(crate) fn for_door(
             }
         }
     }
+}
+/// Whether the worktree at `dir` (the door's own resolved cwd) changes a path that a `vps` row of
+/// `ci/skips.json` covers, the rows of the base and of the worktree taken together (R27). The base is
+/// the merge base of `refs/remotes/origin/main` and `HEAD`; the paths are those of the worktree's
+/// files (through the index, which is not written) against it and the untracked ones. A table not of
+/// its form counts. Nothing of the worktree runs; no link at `ci` or `ci/skips.json` is followed.
+fn skip_rows_here(ctx: &Ctx, dir: &str) -> bool {
+    use crate::unit::drive::{SKIPS, SkipRow, skip_hits, skip_rows};
+    let rev = |words: &[&str]| git(ctx, dir, words).and_then(line).filter(|h| is_hex(h));
+    let Some(origin) = rev(&[
+        "rev-parse",
+        "-q",
+        "--verify",
+        "refs/remotes/origin/main^{commit}",
+    ]) else {
+        return false;
+    };
+    let Some(base) = rev(&["merge-base", &origin, "HEAD"]) else {
+        return false;
+    };
+    let changed = git(
+        ctx,
+        dir,
+        &[
+            "--no-optional-locks",
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            &base,
+        ],
+    );
+    let untracked = git(
+        ctx,
+        dir,
+        &["ls-files", "-z", "--others", "--exclude-standard"],
+    );
+    let (Some(changed), Some(untracked)) = (changed, untracked) else {
+        return false;
+    };
+    let text = [
+        String::from_utf8_lossy(&changed),
+        String::from_utf8_lossy(&untracked),
+    ]
+    .join("\0");
+    let paths: Vec<&str> = text.split('\0').filter(|p| !p.is_empty()).collect();
+    if paths.is_empty() {
+        return false;
+    }
+    // The rows at the base, as `ap unit run` reads a commit's (`specs/ap/unit-run.md` R49).
+    let at_base: Option<Vec<SkipRow>> =
+        match git(ctx, dir, &["ls-tree", "-z", &origin, "--", SKIPS]) {
+            None => None,
+            Some(listed) if listed.is_empty() => Some(vec![]),
+            Some(listed)
+                if listed.starts_with(b"100644 blob ") || listed.starts_with(b"100755 blob ") =>
+            {
+                git(ctx, dir, &["show", &format!("{origin}:{SKIPS}")])
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .and_then(|text| skip_rows(&text))
+            }
+            Some(_) => None,
+        };
+    let at_tree = worktree_skip_rows(Path::new(dir));
+    match skip_hits(at_base, at_tree, &paths, &|r| r == "vps") {
+        Some(hits) => !hits.is_empty(),
+        None => true,
+    }
+}
+/// The rows of `<dir>/ci/skips.json` as the worktree's files hold them (R27): none without `ci` or
+/// without the file; `None` when `ci` is not a directory or is a link, when the file is a link, is
+/// not a regular file or is larger than 1 MiB, or when its text is not of the form.
+fn worktree_skip_rows(dir: &Path) -> Option<Vec<crate::unit::drive::SkipRow>> {
+    const MAX: u64 = 1 << 20;
+    let ci = dir.join("ci");
+    match fs::symlink_metadata(&ci) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(vec![]),
+        Err(_) => return None,
+        Ok(m) if !m.file_type().is_dir() => return None,
+        Ok(_) => {}
+    }
+    let file = ci.join("skips.json");
+    match fs::symlink_metadata(&file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(vec![]),
+        Err(_) => return None,
+        Ok(_) => {}
+    }
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    let opened = options.open(&file).ok()?;
+    let meta = opened.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX {
+        return None;
+    }
+    let mut bytes = vec![];
+    opened.take(MAX + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX {
+        return None;
+    }
+    crate::unit::drive::skip_rows(&String::from_utf8(bytes).ok()?)
 }
 pub fn cli(argv: &[OsString]) -> ExitCode {
     let start = SystemTime::now();
