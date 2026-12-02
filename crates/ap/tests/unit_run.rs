@@ -2183,7 +2183,10 @@ fn compaction_units(f: &F) -> Value {
         "compact_window": 500_000, "compact_percent": 90})
 }
 fn compaction_of(rec: &Value) -> (Value, Value) {
-    (rec["compact_window"].clone(), rec["compact_percent"].clone())
+    (
+        rec["compact_window"].clone(),
+        rec["compact_percent"].clone(),
+    )
 }
 
 // spec: specs/ap/unit-run.md#R3
@@ -2235,16 +2238,13 @@ fn units_compaction_reaches_every_claude_stage() {
     f.set_unit(json!({ "implementer": claude }));
     f.steps(&["implement", "accept"]);
     assert_eq!(f.ok().0["state"], "merged");
-    assert_eq!(
-        compaction_of(&f.record("1.implementer.md.run.json")),
-        want
-    );
+    assert_eq!(compaction_of(&f.record("1.implementer.md.run.json")), want);
     let key = by_round(&f)[0].0.clone();
     let look = look_records(&f).remove(0);
     assert_eq!(look["runtime"], "agy", "{look}");
     assert_eq!(compaction_of(&look), (Value::Null, Value::Null), "{look}");
-    let err = std::fs::read_to_string(f.t.join(format!("reviews/{key}.md.err")))
-        .unwrap_or_default();
+    let err =
+        std::fs::read_to_string(f.t.join(format!("reviews/{key}.md.err"))).unwrap_or_default();
     assert!(!err.contains("ignored"), "{err}");
 }
 
@@ -2263,7 +2263,11 @@ fn units_compaction_out_of_range_is_policy_invalid() {
         units[member] = value.clone();
         f.policy(json!({ "units": units }));
         let e = f.refusal();
-        assert_eq!(code(&e), ("policy_invalid", "policy", 2), "{member} {value}");
+        assert_eq!(
+            code(&e),
+            ("policy_invalid", "policy", 2),
+            "{member} {value}"
+        );
         assert!(e.detail.as_str().unwrap().starts_with(detail), "{e:?}");
         assert!(
             f.actions().is_empty() && !f.t.join("units").exists(),

@@ -3733,14 +3733,19 @@ fn compact_percent_starts_a_claude_stage_in_its_settings_and_nothing_else() {
     let (v, _) = f.run(&r).unwrap();
     assert_eq!(v["state"], "ok", "{v}");
     let with = settings_at(&f, 0);
-    assert_eq!(with["env"]["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"], "90", "{with}");
+    assert_eq!(
+        with["env"]["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"], "90",
+        "{with}"
+    );
     let with_cli = f.cli_of(0);
     // Without the member: no such variable, and the settings are otherwise the same.
     let (v, _) = f.run(&f.request("t.md")).unwrap();
     assert_eq!(v["state"], "ok", "{v}");
     let without = settings_at(&f, 1);
     assert!(
-        without["env"].get("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE").is_none(),
+        without["env"]
+            .get("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE")
+            .is_none(),
         "{without}"
     );
     let mut stripped = with.clone();

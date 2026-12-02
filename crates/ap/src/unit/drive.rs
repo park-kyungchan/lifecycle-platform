@@ -828,7 +828,10 @@ pub(crate) fn units(policy: &Value) -> Result<(String, Map<String, Value>), Fail
                 approval_member(a)?;
             }
             ("compact_window", n) => {
-                if !n.as_u64().is_some_and(|n| (100_000..=1_000_000).contains(&n)) {
+                if !n
+                    .as_u64()
+                    .is_some_and(|n| (100_000..=1_000_000).contains(&n))
+                {
                     return Err(invalid(
                         "units.compact_window",
                         "is not an integer from 100000 to 1000000",

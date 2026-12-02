@@ -3273,7 +3273,11 @@ fn reviews_compact_percent_reaches_a_claude_look_and_not_an_agy_look() {
     let (v, _) = f.ok(&f.req("unit", "u1"));
     let rec = record(v["report"].as_str().unwrap());
     assert_eq!(
-        (&rec["runtime"], &rec["compact_window"], &rec["compact_percent"]),
+        (
+            &rec["runtime"],
+            &rec["compact_window"],
+            &rec["compact_percent"]
+        ),
         (&json!("claude"), &json!(500_000), &json!(90)),
         "{rec}"
     );
@@ -3310,7 +3314,10 @@ fn reviews_compact_percent_reaches_a_claude_look_and_not_an_agy_look() {
         (json!({"compact_percent": 0}), "reviews.compact_percent"),
         (json!({"compact_percent": 101}), "reviews.compact_percent"),
         (json!({"compact_window": 10}), "reviews.compact_window"),
-        (json!({"compact_window": 1_000_001}), "reviews.compact_window"),
+        (
+            json!({"compact_window": 1_000_001}),
+            "reviews.compact_window",
+        ),
     ] {
         f.write_policy(policy);
         let e = f.refusal(&f.req("unit", "u1"));
