@@ -1040,7 +1040,7 @@ pub(crate) fn ask(
 }
 
 /// `ap fn --help`.
-pub const FN_HELP: &str = "Usage: ap fn <name> < request.json\nInside a stage with limits: asks the stage's door (AP_DOOR) for the function <name> of the store, as the stage's role; the door answers route alone. The standard input is the function's input, one JSON object (empty: {}); the engine's standard output, standard error and exit status are ap fn's. A refusal exits 2, a door that cannot be reached 3 (no_door).\n";
+pub const FN_HELP: &str = "Usage: ap fn <name> < request.json\nInside a stage with limits: asks the stage's door (AP_DOOR) for the function <name> of the store, as the stage's role, whose grant decides. The standard input is the function's input, one JSON object (empty: {}); the engine's standard output, standard error and exit status are ap fn's. A refusal exits 2, a door that cannot be reached 3 (no_door).\n";
 
 /// `ap hook --help`.
 pub const HOOK_HELP: &str = "Usage: ap hook pre-commit\nInside a stage with limits: the program of the script that stands for the host's Git hook in the stage's view. It asks the stage's door (AP_DOOR) to run the host's pre-commit hook for the worktree it runs in, outside the stage, on the index Git is committing; the hook's first line of errors and its exit status are ap hook's, and any exit but 0 refuses the commit. A refusal exits 2, a door that cannot be reached 3 (no_door).\n";
