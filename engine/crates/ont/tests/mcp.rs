@@ -1530,3 +1530,85 @@ fn action_tools_offer_domain() {
         );
     }
 }
+
+/// The lines of `capture.jsonl` beside the stores of `t` (none when absent).
+fn capture_lines(t: &Temp) -> Vec<Value> {
+    std::fs::read_to_string(t.0.join("capture.jsonl"))
+        .map(|s| {
+            s.lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+fn no_capture_file(t: &Temp) {
+    for name in ["capture.jsonl", "capture.jsonl.lock"] {
+        assert!(
+            std::fs::symlink_metadata(t.0.join(name)).is_err(),
+            "{name} exists"
+        );
+    }
+}
+
+#[test]
+fn capture_a_stdio_tool_call_has_entry_mcp() {
+    // spec: specs/ont/log.md#R30
+    // spec: specs/ont/log.md#R27
+    let t = Temp::new();
+    t.task("a", "Owner: lead\n");
+    let store = install(&t, "capture.sqlite");
+    let (code, out, _) = sub(&store, &["index"], b"");
+    assert_eq!(code, 0, "{out}");
+    let domain = schema(&t)["domain"].clone();
+    std::fs::write(
+        t.0.join("capture.on"),
+        format!("{}\n", domain.as_str().unwrap()),
+    )
+    .unwrap();
+    let mut p = Peer::spawn(&store);
+    let (text, is_error) = p.call("ont_describe", json!({"domain":domain}));
+    assert!(!is_error, "{text}");
+    let (text, is_error) = p.call("ont_search", json!({"object_type":"task"}));
+    assert!(!is_error, "{text}");
+    assert_eq!(p.finish(), (Some(0), String::new()));
+    let lines = capture_lines(&t);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    for (line, tool) in lines.iter().zip(["ont_describe", "ont_search"]) {
+        assert_eq!(line["entry"], "mcp", "{line}");
+        assert_eq!(line["operation"], tool, "{line}");
+        assert_eq!(line["domain"], domain, "{line}");
+        assert_eq!(line["exit"], 0, "{line}");
+        assert_eq!(line["schema"]["version"], schema(&t)["version"], "{line}");
+    }
+    assert_eq!(lines[0]["request"], json!({"domain":domain}));
+    assert_eq!(lines[1]["answer"]["status"], "ok");
+}
+
+#[test]
+fn capture_initialize_and_tools_list_write_nothing() {
+    // spec: specs/ont/log.md#R30
+    let t = Temp::new();
+    let store = install(&t, "capture.sqlite");
+    let domain = schema(&t)["domain"].clone();
+    std::fs::write(
+        t.0.join("capture.on"),
+        format!("{}\n", domain.as_str().unwrap()),
+    )
+    .unwrap();
+    let mut p = Peer::spawn(&store);
+    p.request(json!(0), "initialize", initialize("2025-11-25"));
+    p.send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    p.request(json!(1), "ping", json!({}));
+    p.request(json!(2), "tools/list", json!({}));
+    // An unknown tool is a JSON-RPC error and reaches no tool call.
+    let r = p.request(json!(3), "tools/call", json!({"name":"ont_absent"}));
+    assert_eq!(r["error"]["code"], -32602, "{r}");
+    no_capture_file(&t);
+    let (text, is_error) = p.call("ont_describe", json!({}));
+    assert!(!is_error, "{text}");
+    assert_eq!(p.finish(), (Some(0), String::new()));
+    let lines = capture_lines(&t);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["entry"], "mcp");
+    assert_eq!(lines[0]["operation"], "ont_describe");
+}
