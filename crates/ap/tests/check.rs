@@ -2444,3 +2444,29 @@ fn r20_a_verifiers_bare_whole_check_runs_nothing_when_the_door_does_not_answer()
     assert!(!w.p("checks.jsonl").exists());
     assert!(!w.p("pc/calls").exists());
 }
+
+// spec: specs/ap/check.md#R27
+#[test]
+fn r27_without_the_door_a_skip_row_changes_no_placement() {
+    let w = World::new();
+    let d = w.dir();
+    let row = r#"{"rows": [{"id": "here", "file": "a.txt", "covers": ["a.txt"], "runs_on": "vps", "how": "true"}]}"#;
+    write(&w.repo.join("ci/skips.json"), row, 0o644);
+    sh(
+        &w.repo,
+        "git add -A && git -c user.name=t -c user.email=t@e commit -q -m skips \
+         && git update-ref refs/remotes/origin/main HEAD",
+    );
+    write(&w.repo.join("a.txt"), "changed\n", 0o644);
+    sh(
+        &w.repo,
+        "git add -A && git -c user.name=t -c user.email=t@e commit -q -m change",
+    );
+    let out = w.ap(&[&d]);
+    assert!(
+        lines(&out.stderr)[0].starts_with("check: on pc ("),
+        "{out:?}"
+    );
+    let r = w.records().pop().unwrap();
+    assert_eq!((&r["host"], &r["reason"]), (&"pc".into(), &Value::Null));
+}

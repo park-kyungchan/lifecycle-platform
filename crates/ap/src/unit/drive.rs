@@ -123,15 +123,15 @@ pub(super) fn protected(path: &str) -> bool {
         || config
 }
 /// The table of the declared skips of `./check` in a unit's repository (`specs/ap/check.md` R23).
-pub(super) const SKIPS: &str = "ci/skips.json";
-/// One row of `ci/skips.json` as the run reads it: its id, whether its `runs_on` is not `ci`, and its
-/// covers (`specs/ap/unit-run.md` R49).
-pub(super) type SkipRow = (String, bool, Vec<String>);
+pub(crate) const SKIPS: &str = "ci/skips.json";
+/// One row of `ci/skips.json` as its readers take it: its id, its `runs_on` as written (`vps-root`,
+/// `vps` or `ci`), and its covers (`specs/ap/unit-run.md` R49, `specs/ap/check.md` R27).
+pub(crate) type SkipRow = (String, String, Vec<String>);
 /// The rows of a text of `ci/skips.json`, or `None` when the text is not of its form: exactly
 /// `{"rows": [...]}`, each row exactly `id` (lower-case letters, digits and hyphens, unique), `file`
 /// (an exact path of the write-set grammar), `covers` (1 to 20 patterns of that grammar), `runs_on`
 /// (`vps-root`, `vps` or `ci`) and `how` (one line, not blank) (`specs/ap/check.md` R23).
-pub(super) fn skip_rows(text: &str) -> Option<Vec<SkipRow>> {
+pub(crate) fn skip_rows(text: &str) -> Option<Vec<SkipRow>> {
     let table: Value = serde_json::from_str(text).ok()?;
     let table = table.as_object().filter(|m| m.len() == 1)?;
     let mut seen = std::collections::BTreeSet::new();
@@ -164,20 +164,22 @@ pub(super) fn skip_rows(text: &str) -> Option<Vec<SkipRow>> {
         if how.trim().is_empty() || how.chars().any(char::is_control) {
             return None;
         }
-        rows.push((id.to_owned(), runs_on != "ci", covers));
+        rows.push((id.to_owned(), runs_on.to_owned(), covers));
     }
     Some(rows)
 }
-/// The changed paths that meet the covers of a row whose `runs_on` is not `ci`, the rows of the base
-/// and of the head taken together: an id of both counts when either is not `ci`, with the covers of
-/// both (R49, R50). `None` when the table of either is not of its form.
-pub(super) fn skip_hits<'p>(
+/// The changed paths that meet the covers of a row that counts, the rows of the base and of the head
+/// taken together: an id counts when `counts` holds for its `runs_on` in either table, and then with
+/// the covers of both. `ap unit run` counts every `runs_on` but `ci` (R49, R50); the door counts
+/// `vps` alone (`specs/ap/check.md` R27). `None` when the table of either is not of its form.
+pub(crate) fn skip_hits<'p>(
     at_base: Option<Vec<SkipRow>>,
     at_head: Option<Vec<SkipRow>>,
     paths: &[&'p str],
+    counts: &dyn Fn(&str) -> bool,
 ) -> Option<Vec<&'p str>> {
     let rows: Vec<SkipRow> = at_base?.into_iter().chain(at_head?).collect();
-    let host = |id: &str| rows.iter().any(|(i, h, _)| i == id && *h);
+    let host = |id: &str| rows.iter().any(|(i, r, _)| i == id && counts(r));
     let covers: Vec<String> = (rows.iter())
         .filter(|(id, _, _)| host(id))
         .flat_map(|(_, _, c)| c.iter().cloned())
@@ -2325,7 +2327,7 @@ impl Run {
                 let base = self.base.clone();
                 let at_base = self.skip_rows_at(s, &base)?;
                 let at_head = self.skip_rows_at(s, head)?;
-                Some(skip_hits(at_base, at_head, &paths))
+                Some(skip_hits(at_base, at_head, &paths, &|r| r != "ci"))
             }
             false => None,
         };
