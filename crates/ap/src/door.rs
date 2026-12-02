@@ -199,6 +199,8 @@ struct Report {
     exit: Option<u8>,
     seconds: f64,
     lock_wait: Option<f64>,
+    /// The head the stage sent in its report: the row's `head_reported` (R3).
+    head: Option<String>,
 }
 /// One request in service: how it was ended, if it was, the process groups of the programs
 /// started for it, its connection and its record line.
@@ -480,7 +482,8 @@ fn read_line(stream: &mut UnixStream) -> Option<Vec<u8>> {
 
 /// What a request asks, once read (R2, R3, R5).
 enum What {
-    Check(Call),
+    /// The call, and the head the stage sent: the row's `head_reported` (R4).
+    Check(Call, Option<String>),
     Checked(Report),
     Fn(String, Value),
     /// The stage's resolved `cwd`, the hook's file and the name of the index (R9).
@@ -545,8 +548,10 @@ fn asked(shared: &Shared, line: Option<&[u8]>) -> Asked {
         }
         let (members, optional): (&[&'static str], &[&'static str]) = match verb {
             Some("check") => (
-                &["door", "verb", "dir", "timeout", "command", "reason"],
-                &["reason"],
+                &[
+                    "door", "verb", "dir", "timeout", "command", "reason", "head",
+                ],
+                &["reason", "head"],
             ),
             Some("checked") => (
                 &[
@@ -556,8 +561,9 @@ fn asked(shared: &Shared, line: Option<&[u8]>) -> Asked {
                     "exit",
                     "seconds",
                     "lock_wait_seconds",
+                    "head",
                 ],
-                &[],
+                &["head"],
             ),
             Some("fn") => (&["door", "verb", "name", "input"], &[]),
             Some("hook") => (&["door", "verb", "dir", "index"], &[]),
@@ -584,8 +590,22 @@ fn asked(shared: &Shared, line: Option<&[u8]>) -> Asked {
         what,
     }
 }
-/// A `check` request (R3): its form, then the stage's role, then its `dir`, then the reason of a
-/// verifier's whole check. Once the form is read it is kept in `form`.
+/// The optional `head` of a `check` or `checked` request (R2): absent, or 40 or 64 lower-case
+/// hexadecimal digits. It is text the door copies into a row, never passed to Git.
+fn head_of(o: &serde_json::Map<String, Value>) -> Result<Option<String>, Refusal> {
+    let ok = |h: &&str| {
+        matches!(h.len(), 40 | 64) && h.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    match o.get("head") {
+        None => Ok(None),
+        Some(h) => match h.as_str().filter(ok) {
+            Some(h) => Ok(Some(h.to_owned())),
+            None => invalid("head"),
+        },
+    }
+}
+/// A `check` request (R3): its form, then the stage's role, then the reason of a verifier's whole
+/// check, then its `dir`. Once the form is read it is kept in `form`.
 fn check_of(
     shared: &Shared,
     o: &serde_json::Map<String, Value>,
@@ -616,6 +636,7 @@ fn check_of(
             None => return invalid("reason"),
         },
     };
+    let head = head_of(o)?;
     *form = Some(Form {
         dir: dir.to_owned(),
         command: command.clone(),
@@ -624,20 +645,21 @@ fn check_of(
     if !CHECKERS.contains(&shared.stage.role.as_str()) {
         return not_admitted("role");
     }
+    // A verifier's whole check names its doubt (R3), whatever its `dir`.
+    if shared.stage.role == "verifier" && check::whole(&command) && reason.is_none() {
+        return Err(("reason_required", "reason"));
+    }
     // The worktree is the door's own resolved `cwd`: no path of a request is opened.
     let Some(cwd) = shared.cwd.as_ref().filter(|c| c.as_str() == dir) else {
         return not_admitted("dir");
     };
-    // A verifier's whole check names its doubt (R3).
-    if shared.stage.role == "verifier" && check::whole(&command) && reason.is_none() {
-        return Err(("reason_required", "reason"));
-    }
-    Ok(What::Check(Call {
+    let call = Call {
         dir: cwd.clone(),
         timeout,
         command,
         reason,
-    }))
+    };
+    Ok(What::Check(call, head))
 }
 /// Whether `id` has the form of a call's id: 32 lower-case hexadecimal digits (R4).
 fn call_ok(id: &str) -> bool {
@@ -685,6 +707,7 @@ fn checked_of(shared: &Shared, o: &serde_json::Map<String, Value>) -> Result<Wha
             None => return invalid("lock_wait_seconds"),
         },
     };
+    let head = head_of(o)?;
     let mut calls = lock(&shared.calls);
     let Some(given) = calls.get_mut(id).filter(|g| !g.used) else {
         return not_admitted("call");
@@ -695,6 +718,7 @@ fn checked_of(shared: &Shared, o: &serde_json::Map<String, Value>) -> Result<Wha
         exit,
         seconds,
         lock_wait,
+        head,
     }))
 }
 /// Whether `index` is a name R9 takes: `index`, `index.lock` or `next-index-<1 to 20 digits>.lock`.
@@ -786,7 +810,7 @@ fn serve(shared: &Arc<Shared>, mut stream: UnixStream, req: &Arc<Req>) {
         Ok(what) => {
             watch(&stream, req, &done);
             match what {
-                What::Check(call) => {
+                What::Check(call, head) => {
                     let (arrival, at) = {
                         let l = lock(&req.line);
                         (l.arrival, l.at)
@@ -800,6 +824,7 @@ fn serve(shared: &Arc<Shared>, mut stream: UnixStream, req: &Arc<Req>) {
                         &call,
                         shared.policy.clone(),
                         (arrival, at),
+                        (&shared.stage.run, head.as_deref()),
                         &served,
                     ) {
                         Ended::Exit(n) => Closing::Exit(n),
@@ -867,6 +892,7 @@ fn checked(shared: &Shared, client: &Arc<Client>, req: &Req, r: &Report) -> Clos
             exit: r.exit,
             lock_wait: r.lock_wait,
             run: &shared.stage.run,
+            head_reported: r.head.clone(),
         },
     );
     Closing::Exit(0)
