@@ -360,7 +360,9 @@ sys.exit(oct(os.stat(f).st_mode & 0o777) != "0o600" or len(lines) != 2
   # The door (specs/ap/door.md): a verifier stage with limits asks for route and for another
   # function, and runs `ap check` for its worktree, whose PC (a host that does not exist) the ping
   # of a fake tailscale never reaches. The fakes ont and tailscale lie in bin, which the view cannot
-  # write: their files show they ran outside it. The stage's ap check reads this second policy.
+  # write: their files show they ran outside it. The stage's ap check reads this second policy. Its
+  # whole check without a reason is refused reason_required and runs nothing; with --reason it runs
+  # here, and the door appends its row from the stage's report (specs/ap/door.md R3).
   printf '{"models":{"allowed":["haiku"],"never":[]},"accounts":{"claude":["%s","%s"]},"hosts":{"pc":{"ssh":"nobody@no-such-pc.invalid","work":"/nonexistent/ap-checks","busy_load":0.75}}}' \
     "$t/acct" "$t/acctB" > "$t/policy-door.json"
   mkdir -p "$t/dcwd"; printf '#!/bin/sh\necho checked\n' > "$t/dcwd/check"; chmod 0755 "$t/dcwd/check"
@@ -385,8 +387,9 @@ printf '{"type":"system","subtype":"init","session_id":"%s","mcp_servers":[]}\n'
 r=$(ap fn route < /dev/null 2> /dev/null); rc1=$?
 ap fn other < /dev/null > "$TMPDIR/other.out" 2> "$TMPDIR/other.err"; rc2=$?
 grep -q 'not_granted' "$TMPDIR/other.err" "$TMPDIR/other.out" && code=not_granted || code=other
-c=$(ap check "$PWD" 2>&1 | tr '\n' '|'); rc3=${PIPESTATUS[0]}
-said="route $rc1 $r; other $rc2 $code; check $rc3 $c"
+n=$(ap check "$PWD" 2>&1 | tr '\n' '|' | tr -d '"'); rc0=${PIPESTATUS[0]}
+c=$(ap check "$PWD" --reason 'a doubt of the gate' 2>&1 | tr '\n' '|'); rc3=${PIPESTATUS[0]}
+said="route $rc1 $r; other $rc2 $code; bare $rc0 $n; check $rc3 $c"
 printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"%s","session_id":"%s","usage":{"input_tokens":1,"output_tokens":1},"permission_denials":[]}\n' "$said" "$sid"
 DOOR
   chmod 0755 "$t/bin/claude" "$t/bin/ont" "$t/bin/tailscale"
@@ -395,20 +398,33 @@ DOOR
     | env -i PATH="$t/bin:$PATH" HOME="${HOME:-/root}" LANG=C.UTF-8 AP_POLICY_FILE="$t/policy-door.json" \
       AP_DOOR_LOG="$t/door.jsonl" AP_CHECKS_LOG="$t/checks.jsonl" "$ap" run > "$t/door.out" 2> "$t/door.err"; rc=$?
   ans=$(cat "$t/door.md" 2> /dev/null)
-  { [ "$rc" -eq 0 ] && [ "$ans" = "route 0 route-answer; other 2 not_granted; check 0 check: on this host (pc_unreachable)|checked|" ]; } \
-    && ok "door: ap fn route answered, ap fn other was refused not_granted by the engine, ap check ran here after pc_unreachable: $ans" \
+  { [ "$rc" -eq 0 ] && [ "$ans" = "route 0 route-answer; other 2 not_granted; bare 2 {error:{code:reason_required,detail:null,field:reason}}|; check 0 check: on this host (pc_unreachable)|checked|" ]; } \
+    && ok "door: ap fn route answered, ap fn other was refused not_granted by the engine, a bare whole ap check was refused reason_required, one with a reason ran here after pc_unreachable: $ans" \
     || bad "door: rc=$rc $ans $(tail -c 400 "$t/door.err")"
   { [ "$(cat "$t/bin/ont.calls" 2> /dev/null)" = "$(printf 'fn route ONT_ROLE=verifier\nfn other ONT_ROLE=verifier')" ] && grep -q '^ping ' "$t/bin/tailscale.calls" 2> /dev/null; } \
     && ok "door: the engine was asked as the verifier for both names and the ping ran, both outside the view" \
     || bad "door: ont $(cat "$t/bin/ont.calls" 2> /dev/null) tailscale $(cat "$t/bin/tailscale.calls" 2> /dev/null)"
   python3 -I -c 'import json,os,sys; t=sys.argv[1]; f=t+"/door.jsonl"
 lines=[json.loads(l) for l in open(f)]
-sys.exit(oct(os.stat(f).st_mode & 0o777) != "0o600" or len(lines) != 3
-         or any(l["run"] != t+"/door.md.run.json" or l["role"] != "verifier" for l in lines))' "$t" \
-    && ok "door: its record is mode 0600 with three lines of this stage's run and role" || bad "door: record $(ls -l "$t/door.jsonl" 2> /dev/null) $(cat "$t/door.jsonl" 2> /dev/null)"
-  { [ ! -e "$t/checks.jsonl" ] && [ ! -e "$t/scratch3.door" ] && [ ! -e "$t/scratch3" ]; } \
-    && ok "door: no row of the checks log for a call placed here, and the door and the scratch directory are gone" \
-    || bad "door: $(ls -d "$t/checks.jsonl" "$t/scratch3.door" "$t/scratch3" 2> /dev/null | tr '\n' ' ')"
+checks=[(l["verb"], l["reason"], l["why"]) for l in lines if l["verb"] in ("check", "checked")]
+sys.exit(oct(os.stat(f).st_mode & 0o777) != "0o600" or len(lines) != 5
+         or any(l["run"] != t+"/door.md.run.json" or l["role"] != "verifier" for l in lines)
+         or checks != [("check", "reason_required", None), ("check", "pc_unreachable", "a doubt of the gate"),
+                       ("checked", None, "a doubt of the gate")])' "$t" \
+    && ok "door: its record is mode 0600 with five lines of this stage's run and role, the whole check's with its reason" || bad "door: record $(ls -l "$t/door.jsonl" 2> /dev/null) $(cat "$t/door.jsonl" 2> /dev/null)"
+  head=$(git -C "$t/dcwd" rev-parse HEAD)
+  python3 -I -c 'import json,sys; t,head=sys.argv[1:3]
+rows=[json.loads(l) for l in open(t+"/checks.jsonl")]
+r=rows[0] if len(rows)==1 else {}
+sys.exit(not (r.get("host")=="local" and r.get("reason")=="pc_unreachable" and r.get("head")==head
+         and r.get("dir")==t+"/dcwd" and r.get("repository")=="example/door" and r.get("command")==["./check"]
+         and r.get("exit")==0 and r.get("reported_by")=="stage" and r.get("run")==t+"/door.md.run.json"
+         and "lock_wait_seconds" in r))' "$t" "$head" \
+    && ok "door: the call run here left one row of the checks log, appended by the door from the stage's report, with the worktree's head" \
+    || bad "door: checks log $(cat "$t/checks.jsonl" 2> /dev/null)"
+  { [ ! -e "$t/scratch3.door" ] && [ ! -e "$t/scratch3" ]; } \
+    && ok "door: the door and the scratch directory are gone" \
+    || bad "door: $(ls -d "$t/scratch3.door" "$t/scratch3" 2> /dev/null | tr '\n' ' ')"
   # spec: specs/ap/run-limits.md#R16
   # The view (specs/ap/run-limits.md R16): a verifier stage with limits, in a worktree of a clone
   # with a GitHub origin, its policy (whose PC no one answers) named in its request and in the

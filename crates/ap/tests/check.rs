@@ -384,6 +384,96 @@ fn r1_a_malformed_call_is_refused_before_any_effect() {
     }
 }
 
+// spec: specs/ap/check.md#R1
+#[test]
+fn r1_reason_is_taken_once_and_refused_by_its_form() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let w = World::new();
+    let d = w.dir();
+    let long = "a".repeat(501);
+    let line_feed = "one\ntwo";
+    for (args, code, field) in [
+        (vec![&d, "--reason"], "usage", "args"),
+        (
+            vec![&d, "--reason", "why", "--timeout", "5"],
+            "usage",
+            "args",
+        ),
+        (vec![&d, "--reason", ""], "invalid_input", "reason"),
+        (vec![&d, "--reason", &long], "invalid_input", "reason"),
+        (vec![&d, "--reason", line_feed], "invalid_input", "reason"),
+        (
+            vec![&d, "--reason", "one", "--reason", "two"],
+            "invalid_input",
+            "reason",
+        ),
+        (
+            vec![&d, "--reason", "one", "--reason"],
+            "invalid_input",
+            "reason",
+        ),
+        (
+            vec![&d, "--timeout", "5", "--reason", "a", "--reason", "b"],
+            "invalid_input",
+            "reason",
+        ),
+    ] {
+        let e = error(&w.ap(&args));
+        assert_eq!(
+            (e["code"].as_str(), e["field"].as_str()),
+            (Some(code), Some(field)),
+            "{args:?}"
+        );
+    }
+    // A reason that is not UTF-8.
+    let out = w
+        .command(&[&d, "--reason"])
+        .arg(OsStr::from_bytes(b"\xff\xfe"))
+        .output()
+        .unwrap();
+    let e = error(&out);
+    assert_eq!(
+        (e["code"].as_str(), e["field"].as_str()),
+        (Some("invalid_input"), Some("reason"))
+    );
+    assert!(!w.p("checks.jsonl").exists());
+    assert!(!w.p("pc/calls").exists());
+    // Taken: one reason of 1 to 500 bytes, after the timeout and before the command; without
+    // `AP_DOOR` it changes nothing of the call or its row.
+    w.no_policy();
+    let most = "é".repeat(250);
+    for reason in ["a", most.as_str(), "the gate's result: a doubt"] {
+        let out = w.ap(&[
+            &d,
+            "--timeout",
+            "60",
+            "--reason",
+            reason,
+            "--",
+            "sh",
+            "-c",
+            "echo ran",
+        ]);
+        assert_eq!(
+            (out.status.code(), lines(&out.stdout)),
+            (Some(0), vec!["ran".to_owned()]),
+            "{out:?}"
+        );
+    }
+    let out = w.ap(&[&d, "--reason", "a doubt"]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let rows = w.records();
+    assert_eq!(rows.len(), 4);
+    for row in &rows {
+        assert!(
+            row.get("why").is_none() && row.get("reported_by").is_none(),
+            "{row}"
+        );
+        assert_eq!(row["reason"], "no_pc_in_policy");
+    }
+    assert_eq!(rows[3]["command"], serde_json::json!(["./check"]));
+}
+
 // spec: specs/ap/check.md#R2
 #[test]
 fn r2_a_directory_that_is_not_a_worktree_on_github_is_refused() {
@@ -1562,6 +1652,7 @@ fn r15_each_call_appends_one_record_line() {
         "exit",
         "head",
         "host",
+        "lock_wait_seconds",
         "pc_available_mb",
         "pc_cpus",
         "pc_load",
@@ -1595,6 +1686,9 @@ fn r15_each_call_appends_one_record_line() {
         ),
         (Some("pc"), &Value::Null, Some(7))
     );
+    // The PC's own wait is not measured; here no lock file exists.
+    assert_eq!(r[0]["lock_wait_seconds"], Value::Null);
+    assert_eq!(r[1]["lock_wait_seconds"], Value::Null);
     assert_eq!(r[0]["command"], serde_json::json!(["sh", "-c", "exit 7"]));
     // On the PC: what the probe read, and the lowest Linux memory while the command ran.
     for (k, v) in [
@@ -1655,6 +1749,136 @@ fn r15_each_call_appends_one_record_line() {
             .unwrap()
             .starts_with("check: the record could not be appended")
     );
+}
+
+/// A process group that holds the build lock `lock` for `seconds`, started and waited for until
+/// it holds the lock.
+fn hold(lock: &Path, seconds: &str) -> std::process::Child {
+    use std::os::unix::process::CommandExt;
+    let child = Command::new("flock")
+        .arg(lock)
+        .args(["sleep", seconds])
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while Command::new("flock")
+        .arg("-n")
+        .arg(lock)
+        .arg("true")
+        .status()
+        .unwrap()
+        .success()
+    {
+        assert!(start.elapsed() < Duration::from_secs(30), "the holder");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child
+}
+fn release(mut holder: std::process::Child) {
+    let _ = Command::new("kill")
+        .args(["-KILL", "--", &format!("-{}", holder.id())])
+        .status();
+    let _ = holder.wait();
+}
+/// The block of the repository's own `./check` that opens with `opening`, to its first `fi` at the
+/// start of a line.
+fn block_of(check: &str, opening: &str) -> String {
+    let start = check.find(opening).expect(opening);
+    let end = start + check[start..].find("\nfi\n").expect("the end of the block") + 4;
+    check[start..end].to_owned()
+}
+
+// spec: specs/ap/check.md#R5
+// spec: specs/ap/check.md#R15
+#[test]
+fn r15_the_row_holds_the_lock_wait() {
+    let w = World::new();
+    w.no_policy();
+    let d = w.dir();
+    let lock = w.p("build.lock");
+    let last_wait = |w: &World| w.records().pop().unwrap()["lock_wait_seconds"].clone();
+    // No lock file: no wait.
+    let out = w.ap(&[&d, "--", "true"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(last_wait(&w), Value::Null);
+    // A command `ap check` wraps: it waits for the lock in its own process and passes it on.
+    write(&lock, "", 0o644);
+    let holder = hold(&lock, "1.5");
+    let probe = "if flock -n \"$HOST_CARGO_LOCK\" true; then echo free; else echo held; fi";
+    let out = w.ap(&[&d, "--", "sh", "-c", probe]);
+    release(holder);
+    assert_eq!(lines(&out.stdout), ["held"], "{out:?}");
+    let wait = last_wait(&w).as_f64().unwrap();
+    assert!((0.5..30.0).contains(&wait), "{wait}");
+    assert_eq!((wait * 1000.0).round() / 1000.0, wait);
+    // Waiting at the deadline: 124, nothing started, no wait.
+    let holder = hold(&lock, "120");
+    let out = w.ap(&[&d, "--timeout", "2", "--", "sh", "-c", "echo ran"]);
+    release(holder);
+    assert_eq!(out.status.code(), Some(124), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let row = w.records().pop().unwrap();
+    assert_eq!(
+        (&row["exit"], &row["lock_wait_seconds"]),
+        (&Value::from(124), &Value::Null)
+    );
+    // `./check`: the lock block of the repository's own file writes its wait into the file
+    // `ap check` names, once, from the re-exec that holds the lock.
+    let check =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../check")).unwrap();
+    let writer = block_of(&check, "if [ -n \"${AP_CHECK_LOCK_WAIT_FILE:-}\" ]; then\n");
+    let locking = block_of(
+        &check,
+        "if [ \"${CI:-}\" != true ] && [ -z \"${CHECK_LOCKED:-}\" ]; then\n",
+    )
+    .replace("-lt 10240", "-lt 0");
+    let script = format!(
+        "#!/usr/bin/env bash\nset -euo pipefail\nself=$(realpath \"$0\")\n{writer}{locking}\
+         echo \"past ${{CHECK_LOCKED:-unset}} ${{CHECK_LOCK_ASKED_MS:-unset}}\"\n"
+    );
+    write(&w.repo.join("check"), &script, 0o755);
+    let holder = hold(&lock, "1.5");
+    let out = w.command(&[&d]).env_remove("CI").output().unwrap();
+    release(holder);
+    assert_eq!(
+        (out.status.code(), lines(&out.stdout)),
+        (Some(0), vec!["past 1 unset".to_owned()]),
+        "{out:?}"
+    );
+    let wait = last_wait(&w).as_f64().unwrap();
+    assert!((0.5..30.0).contains(&wait), "{wait}");
+    // A marker or a lock this call did not take is no wait of its own: `ap check` removes both.
+    let out = w
+        .command(&[&d])
+        .env_remove("CI")
+        .env("CHECK_LOCK_ASKED_MS", "1")
+        .env("CHECK_LOCKED", "1")
+        .output()
+        .unwrap();
+    assert_eq!(lines(&out.stdout), ["past 1 unset"], "{out:?}");
+    let wait = last_wait(&w).as_f64().unwrap();
+    assert!((0.0..30.0).contains(&wait), "{wait}");
+    // Under CI=true `./check` takes no lock and writes nothing.
+    let out = w.command(&[&d]).env("CI", "true").output().unwrap();
+    assert_eq!(lines(&out.stdout), ["past unset unset"], "{out:?}");
+    assert_eq!(last_wait(&w), Value::Null);
+    // Without the variable `./check` runs as on the base: it exports no marker.
+    let out = Command::new(w.repo.join("check"))
+        .current_dir(&w.repo)
+        .env("HOST_CARGO_LOCK", &lock)
+        .env_remove("AP_CHECK_LOCK_WAIT_FILE")
+        .env_remove("CHECK_LOCK_ASKED_MS")
+        .env_remove("CHECK_LOCKED")
+        .env_remove("CI")
+        .output()
+        .unwrap();
+    assert_eq!(lines(&out.stdout), ["past 1 unset"], "{out:?}");
+    // No lock file: nothing is written.
+    fs::remove_file(&lock).unwrap();
+    let out = w.command(&[&d]).env_remove("CI").output().unwrap();
+    assert_eq!(lines(&out.stdout), ["past unset unset"], "{out:?}");
+    assert_eq!(last_wait(&w), Value::Null);
 }
 
 /// A fake `cargo` on the fake PC: notes its directory, its arguments and three variables as it has

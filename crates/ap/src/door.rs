@@ -4,7 +4,9 @@
 //! requests and nothing else: `check`, the call of `ap check` for the stage's own worktree on the
 //! local PC (it never runs a command of a worktree here), `fn`, a function of the store on its
 //! list, asked as the stage, and `hook`, the host's Git hook `pre-commit` run for the stage's own
-//! worktree. Every request leaves one line of the door's record. `ap fn <name>` is the client of
+//! worktree; besides `checked`, the stage's report of a call it ran here after the door's answer
+//! to `check`, from which the door appends the call's row. Every request leaves one line of the
+//! door's record. `ap fn <name>` is the client of
 //! `fn`, `ap hook pre-commit` of `hook`, `ap check` under `AP_DOOR` the client of `check`. The bytes between the two ends are
 //! this crate's own: the request is one line of JSON; the answer is frames of one tag byte and a
 //! four-byte big-endian length, the two output streams as they are produced, then one closing
@@ -14,6 +16,7 @@ use crate::host::System;
 use crate::run::stamp;
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -105,7 +108,8 @@ pub(crate) enum Stream {
     Err,
 }
 /// The closing message of an answer (R2): the exit status of what ran, `here` with a reason
-/// (`check`, R4), `ended` with a reason (`bound`, `closed`), or a refusal's code and field.
+/// (`check`, R4), `ended` with a reason (`bound`, `closed`), or a refusal's code and field. The
+/// closing of a `check` that the stage is to run here carries besides the member `call` (R4).
 #[derive(Debug, PartialEq)]
 pub(crate) enum Closing {
     Exit(i32),
@@ -124,6 +128,9 @@ impl Closing {
     }
     fn of(v: &Value) -> Option<Self> {
         let o = v.as_object().filter(|o| o.len() == 1)?;
+        if o.contains_key("call") {
+            return None;
+        }
         let text = |k: &str| o.get(k).and_then(Value::as_str).map(str::to_owned);
         if let Some(n) = o.get("exit") {
             return n
@@ -163,6 +170,35 @@ struct Line {
     arrival: Instant,
     verb: Option<&'static str>,
     name: Option<String>,
+    /// The reason of a `check` request, or of the call a `checked` request reports (R6).
+    why: Option<String>,
+}
+/// A call the door closed here or refused, which the stage may then run here (R4): what the door
+/// read of its `check` request, kept until one `checked` request reports it (R3).
+#[derive(Clone)]
+struct Given {
+    /// The door's own resolved `cwd` when the request named it, else the request's `dir` as text,
+    /// never opened (R3).
+    dir: String,
+    own: bool,
+    command: Vec<String>,
+    /// The reason of `here`, or `door_refused` for a refusal.
+    reason: String,
+    why: Option<String>,
+    used: bool,
+}
+/// The form of a `check` request, once read: what a call given for it keeps.
+struct Form {
+    dir: String,
+    command: Vec<String>,
+    why: Option<String>,
+}
+/// A `checked` request admitted (R3): the call's id and what the door gave it, and the report.
+struct Report {
+    given: Given,
+    exit: Option<u8>,
+    seconds: f64,
+    lock_wait: Option<f64>,
 }
 /// One request in service: how it was ended, if it was, the process groups of the programs
 /// started for it, its connection and its record line.
@@ -249,6 +285,8 @@ struct Shared {
     policy: Option<PathBuf>,
     hooks: Option<PathBuf>,
     stop: AtomicBool,
+    /// The calls given to this stage, by id (R3, R4).
+    calls: Mutex<HashMap<String, Given>>,
     served: Mutex<Vec<Arc<Req>>>,
     busy: Mutex<usize>,
     freed: Condvar,
@@ -347,6 +385,7 @@ pub(crate) fn open(s: &impl System, stage: Stage, path: &str) -> std::io::Result
         policy,
         hooks,
         stop: AtomicBool::new(false),
+        calls: Mutex::new(HashMap::new()),
         served: Mutex::new(vec![]),
         busy: Mutex::new(0),
         freed: Condvar::new(),
@@ -390,6 +429,7 @@ fn accept(listener: &UnixListener, shared: &Arc<Shared>) {
                 arrival: Instant::now(),
                 verb: None,
                 name: None,
+                why: None,
             }),
             logged: AtomicBool::new(false),
         });
@@ -438,6 +478,7 @@ fn read_line(stream: &mut UnixStream) -> Option<Vec<u8>> {
 /// What a request asks, once read (R2, R3, R5).
 enum What {
     Check(Call),
+    Checked(Report),
     Fn(String, Value),
     /// The stage's resolved `cwd`, the hook's file and the name of the index (R9).
     Hook(String, PathBuf, String),
@@ -457,17 +498,28 @@ fn cut(name: &str) -> String {
     }
     name[..end].to_owned()
 }
+/// What a request asks, once read: its verb and the name of its record line, the form of a
+/// `check` request whose members were read, and what is asked, or the refusal.
+struct Asked {
+    verb: Option<&'static str>,
+    name: Option<String>,
+    form: Option<Form>,
+    what: Result<What, Refusal>,
+}
 /// The verb, the name of the record line and what is asked, or the refusal.
-fn asked(
-    shared: &Shared,
-    line: Option<&[u8]>,
-) -> (Option<&'static str>, Option<String>, Result<What, Refusal>) {
+fn asked(shared: &Shared, line: Option<&[u8]>) -> Asked {
     let v: Option<Value> = line.and_then(|l| serde_json::from_slice(l).ok());
     let Some(o) = v.as_ref().and_then(Value::as_object) else {
-        return (None, None, invalid("request"));
+        return Asked {
+            verb: None,
+            name: None,
+            form: None,
+            what: invalid("request"),
+        };
     };
     let verb = match o.get("verb").and_then(Value::as_str) {
         Some("check") => Some("check"),
+        Some("checked") => Some("checked"),
         Some("fn") => Some("fn"),
         Some("hook") => Some("hook"),
         _ => None,
@@ -483,32 +535,59 @@ fn asked(
     } else {
         name
     };
+    let mut form = None;
     let what = (|| {
         if o.get("door").and_then(Value::as_u64) != Some(1) {
             return invalid("door");
         }
-        let members: &[&'static str] = match verb {
-            Some("check") => &["door", "verb", "dir", "timeout", "command"],
-            Some("fn") => &["door", "verb", "name", "input"],
-            Some("hook") => &["door", "verb", "dir", "index"],
+        let (members, optional): (&[&'static str], &[&'static str]) = match verb {
+            Some("check") => (
+                &["door", "verb", "dir", "timeout", "command", "reason"],
+                &["reason"],
+            ),
+            Some("checked") => (
+                &[
+                    "door",
+                    "verb",
+                    "call",
+                    "exit",
+                    "seconds",
+                    "lock_wait_seconds",
+                ],
+                &[],
+            ),
+            Some("fn") => (&["door", "verb", "name", "input"], &[]),
+            Some("hook") => (&["door", "verb", "dir", "index"], &[]),
             _ => return invalid("verb"),
         };
         if o.keys().any(|k| !members.contains(&k.as_str())) {
             return invalid("request");
         }
-        if let Some(missing) = members.iter().find(|k| !o.contains_key(**k)) {
+        let required = members.iter().filter(|k| !optional.contains(k));
+        if let Some(missing) = required.clone().find(|k| !o.contains_key(**k)) {
             return invalid(missing);
         }
         match verb {
-            Some("check") => check_of(shared, o),
+            Some("check") => check_of(shared, o, &mut form),
+            Some("checked") => checked_of(shared, o),
             Some("hook") => hook_of(shared, o),
             _ => fn_of(o),
         }
     })();
-    (verb, name, what)
+    Asked {
+        verb,
+        name,
+        form,
+        what,
+    }
 }
-/// A `check` request (R3): its form, then the stage's role, then its `dir`.
-fn check_of(shared: &Shared, o: &serde_json::Map<String, Value>) -> Result<What, Refusal> {
+/// A `check` request (R3): its form, then the stage's role, then its `dir`, then the reason of a
+/// verifier's whole check. Once the form is read it is kept in `form`.
+fn check_of(
+    shared: &Shared,
+    o: &serde_json::Map<String, Value>,
+    form: &mut Option<Form>,
+) -> Result<What, Refusal> {
     let Some(dir) = o["dir"].as_str() else {
         return invalid("dir");
     };
@@ -527,6 +606,18 @@ fn check_of(shared: &Shared, o: &serde_json::Map<String, Value>) -> Result<What,
     let Some(command) = command.filter(|c| !c[0].is_empty()) else {
         return invalid("command");
     };
+    let reason = match o.get("reason") {
+        None => None,
+        Some(r) => match r.as_str().filter(|r| check::reason_ok(r)) {
+            Some(r) => Some(r.to_owned()),
+            None => return invalid("reason"),
+        },
+    };
+    *form = Some(Form {
+        dir: dir.to_owned(),
+        command: command.clone(),
+        why: reason.clone(),
+    });
     if !CHECKERS.contains(&shared.stage.role.as_str()) {
         return not_admitted("role");
     }
@@ -534,10 +625,73 @@ fn check_of(shared: &Shared, o: &serde_json::Map<String, Value>) -> Result<What,
     let Some(cwd) = shared.cwd.as_ref().filter(|c| c.as_str() == dir) else {
         return not_admitted("dir");
     };
+    // A verifier's whole check names its doubt (R3).
+    if shared.stage.role == "verifier" && check::whole(&command) && reason.is_none() {
+        return Err(("reason_required", "reason"));
+    }
     Ok(What::Check(Call {
         dir: cwd.clone(),
         timeout,
         command,
+        reason,
+    }))
+}
+/// Whether `id` has the form of a call's id: 32 lower-case hexadecimal digits (R4).
+fn call_ok(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+/// A new id of a call: 32 lower-case hexadecimal digits from the system's random source, else the
+/// digest of what makes this one unique.
+fn new_call() -> String {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let mut bytes = [0u8; 16];
+    let random = File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes));
+    match random {
+        Ok(()) => bytes.iter().map(|b| format!("{b:02x}")).collect(),
+        Err(_) => {
+            let n = N.fetch_add(1, Ordering::SeqCst);
+            let now = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let seed = format!("{}.{n}.{now}", std::process::id());
+            crate::host::digest(seed.as_bytes())[..32].to_owned()
+        }
+    }
+}
+/// A `checked` request (R3): its form, then its call, one the door gave its own stage that no
+/// `checked` has reported; the call is then used. The role and the `dir` are not judged again.
+fn checked_of(shared: &Shared, o: &serde_json::Map<String, Value>) -> Result<What, Refusal> {
+    let Some(id) = o["call"].as_str().filter(|c| call_ok(c)) else {
+        return invalid("call");
+    };
+    let exit = match &o["exit"] {
+        Value::Null => None,
+        v => match v.as_u64().and_then(|n| u8::try_from(n).ok()) {
+            Some(n) => Some(n),
+            None => return invalid("exit"),
+        },
+    };
+    let number = |v: &Value| v.as_f64().filter(|n| n.is_finite() && *n >= 0.0);
+    let Some(seconds) = number(&o["seconds"]) else {
+        return invalid("seconds");
+    };
+    let lock_wait = match &o["lock_wait_seconds"] {
+        Value::Null => None,
+        v => match number(v) {
+            Some(n) => Some(n),
+            None => return invalid("lock_wait_seconds"),
+        },
+    };
+    let mut calls = lock(&shared.calls);
+    let Some(given) = calls.get_mut(id).filter(|g| !g.used) else {
+        return not_admitted("call");
+    };
+    given.used = true;
+    Ok(What::Checked(Report {
+        given: given.clone(),
+        exit,
+        seconds,
+        lock_wait,
     }))
 }
 /// Whether `index` is a name R9 takes: `index`, `index.lock` or `next-index-<1 to 20 digits>.lock`.
@@ -601,11 +755,22 @@ fn serve(shared: &Arc<Shared>, mut stream: UnixStream, req: &Arc<Req>) {
     let _ = stream.set_nonblocking(false);
     let line = read_line(&mut stream);
     let _ = stream.set_read_timeout(None);
-    let (verb, name, what) = asked(shared, line.as_deref());
+    let Asked {
+        verb,
+        name,
+        form,
+        what,
+    } = asked(shared, line.as_deref());
     {
         let mut l = lock(&req.line);
         l.verb = verb;
         l.name = name;
+        l.why = form.as_ref().and_then(|f| f.why.clone());
+        // A `checked` line names the call it reports: its command's first word and its reason.
+        if let Ok(What::Checked(r)) = &what {
+            l.name = r.given.command.first().map(|w| cut(w));
+            l.why = r.given.why.clone();
+        }
     }
     let client = Arc::new(Client {
         stream: Mutex::new(stream.try_clone().ok()),
@@ -638,6 +803,7 @@ fn serve(shared: &Arc<Shared>, mut stream: UnixStream, req: &Arc<Req>) {
                         Ended::Here(reason) => Closing::Here(reason.into()),
                     }
                 }
+                What::Checked(report) => checked(shared, &client, req, &report),
                 What::Fn(name, input) => call_fn(shared, &client, &name, &input),
                 What::Hook(cwd, file, index) => call_hook(shared, &client, &cwd, &file, &index),
             }
@@ -647,10 +813,58 @@ fn serve(shared: &Arc<Shared>, mut stream: UnixStream, req: &Arc<Req>) {
         Some(reason) => Closing::Ended(reason.into()),
         None => closing,
     };
-    client.frame(TAG_END, closing.to_json().to_string().as_bytes());
+    let mut body = closing.to_json();
+    // A call the stage is to run here gets an id, kept before the closing is sent (R4).
+    let reason = match &closing {
+        Closing::Here(reason) => Some(reason.clone()),
+        Closing::Refused(code, _) if code == "not_admitted" => Some("door_refused".to_owned()),
+        _ => None,
+    };
+    if let (Some(reason), Some(form), Some("check")) = (reason, form, verb) {
+        let id = new_call();
+        let own = shared.cwd.as_deref() == Some(form.dir.as_str());
+        let given = Given {
+            dir: form.dir,
+            own,
+            command: form.command,
+            reason,
+            why: form.why,
+            used: false,
+        };
+        lock(&shared.calls).insert(id.clone(), given);
+        body["call"] = json!(id);
+    }
+    client.frame(TAG_END, body.to_string().as_bytes());
     log(shared, req, &closing);
     done.store(true, Ordering::SeqCst);
     let _ = stream.shutdown(Shutdown::Both);
+}
+/// The row of a call the stage ran here, from its report (R3): the door's own record of the call,
+/// the head and repository the door reads of its own worktree, the arrival of `checked` as its end.
+fn checked(shared: &Shared, client: &Arc<Client>, req: &Req, r: &Report) -> Closing {
+    let io: Arc<dyn Io> = client.clone();
+    let ctx = Ctx::of(shared.vars.clone(), io);
+    let (head, repository) = match r.given.own {
+        true => check::head_and_repository(&ctx, &r.given.dir),
+        false => (None, None),
+    };
+    let end = lock(&req.line).at;
+    check::record_reported(
+        &ctx,
+        &check::Reported {
+            end,
+            seconds: r.seconds,
+            reason: &r.given.reason,
+            dir: &r.given.dir,
+            head,
+            repository,
+            command: &r.given.command,
+            exit: r.exit,
+            lock_wait: r.lock_wait,
+            run: &shared.stage.run,
+        },
+    );
+    Closing::Exit(0)
 }
 /// A client that closes its connection ends its request (R4): the connection is read to its end.
 fn watch(stream: &UnixStream, req: &Arc<Req>, done: &Arc<AtomicBool>) {
@@ -940,8 +1154,12 @@ fn log(shared: &Shared, req: &Req, closing: &Closing) {
         Closing::Refused(code, _) => (Value::Null, json!(code)),
     };
     let ms = u64::try_from(l.arrival.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let line = json!({"at": stamp(l.at), "run": shared.stage.run, "role": shared.stage.role,
+    let mut line = json!({"at": stamp(l.at), "run": shared.stage.run, "role": shared.stage.role,
         "verb": l.verb, "name": l.name, "ms": ms, "exit": exit, "reason": reason});
+    // A line of `check` or `checked` holds the request's reason, under its own name (R6).
+    if matches!(l.verb, Some("check" | "checked")) {
+        line["why"] = json!(l.why);
+    }
     let path = shared
         .var("AP_DOOR_LOG")
         .filter(|p| !p.is_empty())
@@ -1015,8 +1233,16 @@ impl Drop for Door {
 pub(crate) fn ask(
     path: &Path,
     request: &Value,
-    mut each: impl FnMut(Stream, &[u8]),
+    each: impl FnMut(Stream, &[u8]),
 ) -> Option<Closing> {
+    ask_call(path, request, each).map(|(closing, _)| closing)
+}
+/// As `ask`, with the id of the call the closing carries, if any (R4).
+pub(crate) fn ask_call(
+    path: &Path,
+    request: &Value,
+    mut each: impl FnMut(Stream, &[u8]),
+) -> Option<(Closing, Option<String>)> {
     let mut stream = connect(path).ok()?;
     let mut line = request.to_string().into_bytes();
     line.push(b'\n');
@@ -1033,7 +1259,14 @@ pub(crate) fn ask(
         match head[0] {
             TAG_OUT => each(Stream::Out, &bytes),
             TAG_ERR => each(Stream::Err, &bytes),
-            TAG_END => return Closing::of(&serde_json::from_slice(&bytes).ok()?),
+            TAG_END => {
+                let mut v: Value = serde_json::from_slice(&bytes).ok()?;
+                let call = match v.as_object_mut()?.remove("call") {
+                    None => None,
+                    Some(c) => Some(c.as_str().filter(|c| call_ok(c))?.to_owned()),
+                };
+                return Closing::of(&v).map(|closing| (closing, call));
+            }
             _ => return None,
         }
     }

@@ -29,10 +29,19 @@
 # store and the installed `ap`, which the local PC lacks. AP_CHECK_HOST is `ap check`'s marker of a command
 # on the PC (specs/ap/check.md R17), which `ap check` removes from a command it runs here; it is no variable
 # of this host. The Lead's delivery check runs the walk without it, here.
+# In a stage's view, or in the view of a check run in a stage, it is skipped too (`deliver-walk: skipped (stage)`):
+# there /var/lib/agent-platform is read-only, the parent of the read-only binds of the build lock and the Bun cache
+# (specs/ap/run-limits.md R12, R16), so the walk's install-ap.sh cannot make its build directory there. The test is
+# that this caller cannot write that directory; as root on the host outside a stage it can, and the walk runs.
 set -euo pipefail
 [ "$#" -eq 2 ] || { echo "usage: scripts/test-deliver.sh <ont binary> <ap binary>" >&2; exit 2; }
 if [ "${CI:-}" = true ]; then echo "deliver-walk: skipped (CI)"; [ -z "${CHECK_SKIPS:-}" ] || echo deliver-walk-ci >> "$CHECK_SKIPS"; exit 0; fi
 if [ "${AP_CHECK_HOST:-}" = pc ]; then echo "deliver-walk: skipped (pc)"; [ -z "${CHECK_SKIPS:-}" ] || echo deliver-walk-pc >> "$CHECK_SKIPS"; exit 0; fi
+if ! { [ -d /var/lib/agent-platform ] && [ -w /var/lib/agent-platform ]; }; then
+  echo "deliver-walk: skipped (stage)"
+  [ -z "${CHECK_SKIPS:-}" ] || echo deliver-walk-stage >> "$CHECK_SKIPS"
+  exit 0
+fi
 ONT=$(realpath -- "$1"); AP=$(realpath -- "$2")
 REPO=$(cd -- "$(dirname -- "$(realpath "$0")")/.." && pwd -P)
 MV=$(command -v mv)

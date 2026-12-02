@@ -33,6 +33,18 @@ fi
 unset CHECK_SKIPS_KEEP
 export CHECK_SKIPS
 trap 'rm -rf -- "$skips_dir"' EXIT
+# The wait for the build lock (specs/ap/check.md R15): only while `ap check` names its file in AP_CHECK_LOCK_WAIT_FILE.
+# The lock block below then exports the marker CHECK_LOCK_ASKED_MS, the time it asked for the lock; its re-exec,
+# which runs once the lock is taken, writes the milliseconds since as seconds into that file, once. Any other
+# ./check removes the marker and writes nothing; without the variable nothing of this runs.
+if [ -n "${AP_CHECK_LOCK_WAIT_FILE:-}" ]; then
+  if [ -n "${CHECK_LOCKED:-}" ] && [[ "${CHECK_LOCK_ASKED_MS:-}" =~ ^[0-9]+$ ]]; then
+    waited=$(( $(date +%s%3N) - CHECK_LOCK_ASKED_MS ))
+    if [ "$waited" -lt 0 ]; then waited=0; fi
+    printf '%d.%03d\n' $((waited / 1000)) $((waited % 1000)) 2> /dev/null > "$AP_CHECK_LOCK_WAIT_FILE" || true
+  fi
+  unset CHECK_LOCK_ASKED_MS
+fi
 # The line of the skips, each id once in the order of its first line; nothing when no step skipped.
 say_skips() {
   local ids
@@ -81,6 +93,7 @@ if [ "${CI:-}" != true ] && [ -z "${CHECK_LOCKED:-}" ]; then
     export CHECK_LOCKED=1 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
     export CHECK_SKIPS_KEEP="${CHECK_SKIPS:-}"
     export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" RUST_TEST_THREADS="${RUST_TEST_THREADS:-2}"
+    if [ -n "${AP_CHECK_LOCK_WAIT_FILE:-}" ]; then export CHECK_LOCK_ASKED_MS="$(date +%s%3N)"; fi
     exec flock "$lock" "$self" "$@"
   fi
 fi
