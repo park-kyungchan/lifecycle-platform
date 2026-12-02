@@ -33,7 +33,7 @@ Objective: `ap status --text` prints the count of active holds on its first line
   sees a hold before any effect; first use: the Lead's first `ap status` of the next turn.
 Invariants: the JSON form of `ap status` is unchanged.
 Acceptance:
-  fails_on_base: cargo test --locked -p ap --test status holds_count_on_first_line
+  fails_on_base: cargo test --locked -p ap --test status -- --exact holds_count_on_first_line 2>&1 | grep -q 'test result: ok. 1 passed'
   invariant:     cargo test --locked -p ap --test status json_form
 Write set: crates/ap/src/status.rs, crates/ap/tests/status.rs, crates/ap/README.md
 Implementer: claude, sonnet, high. Verifier: claude, opus, xhigh. Estimate: 60 lines.
@@ -44,6 +44,8 @@ Implementer: claude, sonnet, high. Verifier: claude, opus, xhigh. Estimate: 60 l
 - Unverified claim about the base: make it an `invariant` check or omit it.
 - Prose-only contract: enforce durable contracts by machine (type, test, schema, CI); consumers pin and execute contract vectors; call schemas via generated types, not raw strings.
 - Non-failing `fails_on_base` check or check unrelated to the change: `ap unit ready` catches the first; inspect every check for the second.
+- A `fails_on_base` check that names a new cargo test in a form that passes when no test matches (`cargo test <filter>` runs 0 tests and passes on base): assert the count, as in section 2.
+- An acceptance check that runs the whole `./check` or cannot end within 300 s: name the one test or command the change needs.
 - Naming allowed-to-change tests in `invariants`: write "assertions on values changed here may update, each named in the PR".
 - Incomplete `write_set`: widen it or order a prerequisite unit first.
 - Hardcoding a literal next ID (requirement number, schema version): refer relatively ("next free R-number", "next schema version") and let checks read it.
@@ -56,7 +58,7 @@ Implementer: claude, sonnet, high. Verifier: claude, opus, xhigh. Estimate: 60 l
 - Branch rules / required checks change only via Lead `github/apply` (`effect`) after the job passes on `main`.
 - Confinement: checks (`ap unit ready`) and stages (`ap run` / `ap unit run`, across both Claude and Antigravity) run under allow-list `bwrap` confinement with read-only skills/corpus/offline caches (e.g., `bun` cache for offline TypeScript checks) and hidden host secrets/private custody.
 - Tiers: policy `routing` (`specs/ap/routing.md`) sets minimum implementer/verifier tiers by `kind` and size (`ap unit add` refuses below-map or over-bar tiers). Verifier >= implementer.
-- Reviewers: `contract`/`effect` page by Opus at effort high; plan by Opus (or `gemini-4-argon-high` on user word); design attack (`references/judging.md` section 1) by Fable via `ap run`. Models must be in policy `reviews.models`. Follow-up looks resume (`resume`, max 3 looks, `specs/ap/unit-review.md` R8) or pass `earlier`.
+- Reviewers are models of policy `reviews.models` only: `contract`/`effect` page and plan by Opus at effort high; design attack (`references/judging.md` section 1) by Fable via `ap run`. Follow-up looks resume (`resume`, max 3 looks, `specs/ap/unit-review.md` R8) or pass `earlier`.
 
 ## 5. The allowed models
 
