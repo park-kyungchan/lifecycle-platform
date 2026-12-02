@@ -3594,8 +3594,10 @@ fn r61_a_plain_unit_whose_write_set_meets_a_guarded_pattern_is_refused() {
     let file = t.at("policy.json");
     let write = |policy: Value| std::fs::write(&file, policy.to_string()).unwrap();
     let models = json!({"allowed": ["m"], "never": []});
-    write(json!({"models": models, "units": {"approval": {"contract": "verifier",
-        "guarded": ["crates/ap/src/store.rs", "ci/**"], "sample": 5}}}));
+    write(
+        json!({"models": models, "units": {"approval": {"contract": "verifier",
+        "guarded": ["crates/ap/src/store.rs", "ci/**"], "sample": 5}}}),
+    );
     let mut f = F::new();
     f.policy = Some(file.clone());
     let store_rs = json!(["crates/ap/src/store.rs", "src/a.rs"]);
@@ -3617,7 +3619,10 @@ fn r61_a_plain_unit_whose_write_set_meets_a_guarded_pattern_is_refused() {
     // A directory that holds a guarded path meets it too; every hit in its order, each guarded once.
     for (i, (set, hits)) in [
         (json!(["crates/ap/**"]), json!(["crates/ap/**"])),
-        (json!(["src/a.rs", "crates/ap/src/**"]), json!(["crates/ap/src/**"])),
+        (
+            json!(["src/a.rs", "crates/ap/src/**"]),
+            json!(["crates/ap/src/**"]),
+        ),
         (
             json!(["crates/ap/src/**", "src/a.rs", "crates/ap/src/store.rs"]),
             json!(["crates/ap/src/**", "crates/ap/src/store.rs"]),
@@ -3630,7 +3635,10 @@ fn r61_a_plain_unit_whose_write_set_meets_a_guarded_pattern_is_refused() {
         stored(&mut f, &key, "plain", set);
         f.calls.clear();
         let e = ready(&mut f, &key).unwrap_err();
-        assert_eq!((e.code.as_str(), e.field.as_str()), ("plain_writes_guarded", "write_set"));
+        assert_eq!(
+            (e.code.as_str(), e.field.as_str()),
+            ("plain_writes_guarded", "write_set")
+        );
         let count = hits.as_array().unwrap().len();
         assert_eq!(
             e.detail,
@@ -3656,7 +3664,12 @@ fn r61_a_plain_unit_whose_write_set_meets_a_guarded_pattern_is_refused() {
         assert_eq!(v["state"], "ready", "{pattern}");
     }
     // R39 is judged first: a protected pattern that is also guarded is refused as protected.
-    stored(&mut f, "u-p", "plain", json!(["crates/ap/src/store.rs", "ci/**"]));
+    stored(
+        &mut f,
+        "u-p",
+        "plain",
+        json!(["crates/ap/src/store.rs", "ci/**"]),
+    );
     let e = ready(&mut f, "u-p").unwrap_err();
     assert_eq!(e.code, "plain_writes_protected");
     // The same unit as class contract gets past it, to the page review it lacks; effect too.
@@ -3673,15 +3686,20 @@ fn r61_a_plain_unit_whose_write_set_meets_a_guarded_pattern_is_refused() {
     let v: Value = serde_json::from_str(&ready(&mut f, "u-a").unwrap()).unwrap();
     assert_eq!(v["state"], "ready");
     // A units.approval of another form is refused as `ap unit run` refuses it.
-    write(json!({"models": models, "units": {"approval": {"contract": "anyone",
-        "guarded": ["crates/ap/src/store.rs"], "sample": 5}}}));
+    write(
+        json!({"models": models, "units": {"approval": {"contract": "anyone",
+        "guarded": ["crates/ap/src/store.rs"], "sample": 5}}}),
+    );
     stored(&mut f, "u-bad", "plain", json!(["src/a.rs"]));
     let e = ready(&mut f, "u-bad").unwrap_err();
     assert_eq!(
         (e.code.as_str(), e.field.as_str()),
         ("policy_invalid", "policy")
     );
-    assert_eq!(e.detail, json!("units.approval.contract is not lead or verifier"));
+    assert_eq!(
+        e.detail,
+        json!("units.approval.contract is not lead or verifier")
+    );
     // A policy without units.approval, or no policy, refuses nothing new.
     write(json!({"models": models}));
     stored(&mut f, "u-n", "plain", store_rs.clone());

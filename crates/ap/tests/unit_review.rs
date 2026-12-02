@@ -2818,7 +2818,11 @@ fn r61_a_look_refuses_a_plain_unit_whose_write_set_meets_a_guarded_pattern() {
     );
     f.git.clear();
     let calls = f.calls.len();
-    let e = refused_look(&mut f, "u6", json!([{"check": "exit 99", "kind": "invariant"}]));
+    let e = refused_look(
+        &mut f,
+        "u6",
+        json!([{"check": "exit 99", "kind": "invariant"}]),
+    );
     assert_eq!(
         code(&e),
         ("plain_writes_guarded".into(), "write_set".into())
