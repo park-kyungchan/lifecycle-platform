@@ -207,6 +207,8 @@ struct Req {
     stream: Option<UnixStream>,
     line: Mutex<Line>,
     logged: AtomicBool,
+    /// Set once its closing message was sent: the close (R7) waits for this, not for its line.
+    answered: AtomicBool,
 }
 impl Req {
     /// Ends the request for `reason` (the first reason stands) and kills every program of it.
@@ -432,6 +434,7 @@ fn accept(listener: &UnixListener, shared: &Arc<Shared>) {
                 why: None,
             }),
             logged: AtomicBool::new(false),
+            answered: AtomicBool::new(false),
         });
         lock(&shared.served).push(req.clone());
         let handler = {
@@ -834,8 +837,10 @@ fn serve(shared: &Arc<Shared>, mut stream: UnixStream, req: &Arc<Req>) {
         lock(&shared.calls).insert(id.clone(), given);
         body["call"] = json!(id);
     }
-    client.frame(TAG_END, body.to_string().as_bytes());
+    // The line goes before the closing, so a client that read the closing finds the line (R6).
     log(shared, req, &closing);
+    client.frame(TAG_END, body.to_string().as_bytes());
+    req.answered.store(true, Ordering::SeqCst);
     done.store(true, Ordering::SeqCst);
     let _ = stream.shutdown(Shutdown::Both);
 }
@@ -1190,11 +1195,11 @@ impl Door {
         let begun = Instant::now();
         let served: Vec<Arc<Req>> = lock(&shared.served).clone();
         for r in &served {
-            if !r.logged.load(Ordering::SeqCst) {
+            if !r.answered.load(Ordering::SeqCst) {
                 r.end("closed");
             }
         }
-        let open = || served.iter().any(|r| !r.logged.load(Ordering::SeqCst));
+        let open = || served.iter().any(|r| !r.answered.load(Ordering::SeqCst));
         let mut cut = false;
         while open() && begun.elapsed() < CLOSE_WITHIN {
             // A request that does not end on its own loses its connection.
