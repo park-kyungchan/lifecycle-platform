@@ -185,7 +185,7 @@ impl Fake {
             b["parameters"].clone(),
         );
         assert_eq!(b["agent"], "ap-measure");
-        // `ap measure sessions` and `kpis` claim `measure` (specs/ap/roles.md R3).
+        // `ap measure sessions` and `routing` claim `measure` (specs/ap/roles.md R3).
         assert_eq!(b["role"], "measure", "{b}");
         assert!(rid.len() <= 64, "{rid}");
         if let Some((before, edits)) = self.requests.get(&rid) {
@@ -3014,4 +3014,66 @@ fn ap_workspace_root_parametrizes_measure_sessions_defaults() {
     assert_eq!(v["files"]["read"], 1, "{v}");
     assert_eq!(v["runs"]["measured"], 1, "{v}");
     assert!(cache.is_file(), "cache file written for AP_WORKSPACE_ROOT");
+}
+
+// spec: specs/ap/measure.md#R19
+#[test]
+fn the_hourly_timer_runs_the_sessions_pass_alone() {
+    let service = include_str!("../../../deploy/ap-measure-sessions.service");
+    let timer = include_str!("../../../deploy/ap-measure-sessions.timer");
+    let lines: Vec<&str> = service.lines().collect();
+    let steps: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| l.starts_with("ExecStart="))
+        .collect();
+    assert_eq!(steps, ["ExecStart=/usr/local/bin/ap measure sessions"]);
+    for l in [
+        "Type=oneshot",
+        "TimeoutStartSec=1800",
+        "Slice=agents.slice",
+        "Nice=10",
+        "Environment=HOME=/root",
+        "Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin",
+        "Environment=ONT_ROLE=measure",
+        "ProtectSystem=full",
+        "NoNewPrivileges=yes",
+        "ProtectKernelModules=yes",
+        "ProtectKernelLogs=yes",
+        "ProtectKernelTunables=yes",
+        "ProtectControlGroups=yes",
+        "ProtectHostname=yes",
+        "LockPersonality=yes",
+        "RestrictRealtime=yes",
+        "RestrictSUIDSGID=yes",
+        "SystemCallArchitectures=native",
+    ] {
+        assert_eq!(lines.iter().filter(|x| **x == l).count(), 1, "{l}");
+    }
+    let timer: Vec<&str> = timer.lines().collect();
+    assert_eq!(
+        timer
+            .iter()
+            .filter(|l| l.starts_with("OnCalendar="))
+            .collect::<Vec<_>>(),
+        [&"OnCalendar=*-*-* *:50:00 UTC"]
+    );
+    assert!(timer.contains(&"WantedBy=timers.target"));
+    assert!(!timer.iter().any(|l| l.starts_with("Persistent=")));
+    // It is the one timer of `ap measure`: no nightly pair, and no other unit file of deploy/ runs a pass.
+    let deploy = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy");
+    assert!(!deploy.join("ap-measure.service").exists());
+    assert!(!deploy.join("ap-measure.timer").exists());
+    for e in std::fs::read_dir(&deploy).unwrap() {
+        let path = e.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        if !(name.ends_with(".service") || name.ends_with(".timer")) {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("measure kpis"), "{name}");
+        if !name.starts_with("ap-measure-sessions.") {
+            assert!(!text.contains("ap measure"), "{name}");
+        }
+    }
 }

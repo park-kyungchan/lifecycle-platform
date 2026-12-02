@@ -192,6 +192,7 @@ fn every_service_names_its_role() {
         ("ap-work", "dispatch"),
         ("ap-deliver", "deliver"),
         ("ap-watch", "watch"),
+        ("ap-measure-sessions", "measure"),
     ]);
     let mut seen = BTreeSet::new();
     for entry in fs::read_dir(repo("deploy")).unwrap() {
