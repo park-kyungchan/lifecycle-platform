@@ -1,0 +1,1284 @@
+//! The second store core: synthetic schemas of the made-up domains `alpha`
+//! and `beta`, temporary directories only.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+use ont_core::{Change, Coverage, Knowledge, Lineage, Namespace, Observation, Scope};
+use ont_sql::rusqlite::{Connection, params};
+use ont_sql::{ActionRow, Edit, FnCall, Install, Refusal, Store, fold};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "ont-sql-{}-{nonce}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fixture(name: &str) -> Vec<u8> {
+    std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name),
+    )
+    .unwrap()
+}
+fn alpha() -> Vec<u8> {
+    fixture("alpha.schema.json")
+}
+fn install() -> Install {
+    Install {
+        installed_at: 1,
+        ..Install::default()
+    }
+}
+fn store_with(dir: &Path, schemas: &[&str]) -> Store {
+    let mut store = Store::open(dir).unwrap();
+    for name in schemas {
+        store.install_schema(&fixture(name), &install()).unwrap();
+    }
+    store
+}
+fn namespace(account: &str) -> Namespace {
+    Namespace {
+        instance: "test".into(),
+        account: account.into(),
+    }
+}
+fn scope() -> Scope {
+    Scope::Domain {
+        namespace: namespace("alpha"),
+        domain: "alpha".into(),
+        keys: BTreeMap::from([("team".to_string(), "red".to_string())]),
+    }
+}
+fn value(v: Value) -> Knowledge {
+    Knowledge::Value(v)
+}
+fn fields(items: &[(&str, Knowledge)]) -> BTreeMap<String, Knowledge> {
+    items
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.clone()))
+        .collect()
+}
+fn obs(
+    revision: &str,
+    change: Change,
+    supersedes: Option<&str>,
+    fields: BTreeMap<String, Knowledge>,
+) -> Observation {
+    Observation {
+        revision: revision.into(),
+        source_revision: format!("src-{revision}"),
+        observed_at: 10,
+        fresh_until: 20,
+        change,
+        supersedes: supersedes.map(str::to_string),
+        coverage: Coverage::Complete,
+        fields,
+        lineage: Lineage {
+            artifact_sha256: "0".repeat(64),
+            pointer: format!("/{revision}"),
+        },
+    }
+}
+fn edit(object_type: &str, key: &str, observation: Observation) -> Edit {
+    Edit {
+        object_type: object_type.into(),
+        key: key.into(),
+        scope: scope(),
+        observation,
+        ingested_at: 30,
+    }
+}
+fn append(store: &mut Store, e: &Edit) -> Result<i64, Refusal> {
+    store.write("alpha", |w| w.append(e))
+}
+fn shelf_ref(key: &str) -> Value {
+    json!({"object_type": "shelf", "namespace": {"instance": "test", "account": "alpha"}, "native_key": key})
+}
+fn shelf(store: &mut Store, key: &str) -> i64 {
+    let e = edit(
+        "shelf",
+        key,
+        obs(
+            "r1",
+            Change::Initial,
+            None,
+            fields(&[("label", value(json!(key)))]),
+        ),
+    );
+    append(store, &e).unwrap()
+}
+fn columns(c: &Connection, view: &str) -> Vec<String> {
+    let stmt = c.prepare(&format!("SELECT * FROM \"{view}\"")).unwrap();
+    stmt.column_names().iter().map(|s| s.to_string()).collect()
+}
+fn strings(c: &Connection, sql: &str) -> Vec<String> {
+    let mut stmt = c.prepare(sql).unwrap();
+    stmt.query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+fn count(c: &Connection, sql: &str) -> i64 {
+    c.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+fn code(r: Result<i64, Refusal>) -> (String, Vec<(String, String)>) {
+    let e = r.unwrap_err();
+    (
+        e.code.to_string(),
+        e.violations
+            .iter()
+            .map(|v| (v.code.to_string(), v.pointer.clone()))
+            .collect(),
+    )
+}
+fn refuse(store: &mut Store, e: Edit) -> (String, Vec<(String, String)>) {
+    code(append(store, &e))
+}
+fn violation(c: &str, p: &str) -> (String, Vec<(String, String)>) {
+    (
+        "schema_violation".into(),
+        vec![(c.to_string(), p.to_string())],
+    )
+}
+fn plain(c: &str) -> (String, Vec<(String, String)>) {
+    (c.to_string(), Vec::new())
+}
+
+#[test]
+fn fold_absent_key_missing_and_value() {
+    // spec: specs/ont/store-sql.md#R9
+    // spec: specs/ont/store-sql.md#R10
+    // spec: specs/ont/store-sql.md#R11
+    let t = Temp::new();
+    let mut store = store_with(&t.0, &["alpha.schema.json"]);
+    let o1 = obs(
+        "r1",
+        Change::Initial,
+        None,
+        fields(&[("a", value(json!(1))), ("b", value(json!("x")))]),
+    );
+    let o2 = obs(
+        "r2",
+        Change::Update,
+        Some("r1"),
+        fields(&[("a", value(json!(2))), ("b", Knowledge::Missing)]),
+    );
+    let o3 = obs(
+        "r3",
+        Change::Update,
+        Some("r2"),
+        fields(&[("a", value(json!(2)))]),
+    );
+    for o in [&o1, &o2, &o3] {
+        append(&mut store, &edit("tag", "k1", o.clone())).unwrap();
+    }
+    let rows = store.history("alpha", "tag", "k1").unwrap();
+    let changes: Vec<_> = rows.iter().map(|r| r.changes.clone()).collect();
+    assert_eq!(
+        changes,
+        vec![
+            BTreeMap::from([
+                ("a".to_string(), Some(value(json!(1)))),
+                ("b".to_string(), Some(value(json!("x")))),
+            ]),
+            BTreeMap::from([
+                ("a".to_string(), Some(value(json!(2)))),
+                ("b".to_string(), Some(Knowledge::Missing)),
+            ]),
+            BTreeMap::from([("b".to_string(), None)]),
+        ]
+    );
+    assert_eq!(fold(&rows), vec![o1.clone(), o2.clone(), o3.clone()]);
+    let head = store.head("alpha", "tag", "k1").unwrap().unwrap();
+    assert_eq!(head.fields, o3.fields);
+    assert_eq!(head.fields, fold(&rows).last().unwrap().fields);
+    assert_eq!(head.sequence, rows[2].sequence);
+    assert!(!head.retracted);
+    // spec: specs/ont/store-sql.md#R18
+    let reader = store.reader("alpha").unwrap();
+    let (a, b): (Option<i64>, Option<String>) = reader
+        .query_row("SELECT a, b FROM object_tag WHERE _key='k1'", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!((a, b), (Some(2), None));
+    // A retraction, then an initial.
+    let o4 = obs("r4", Change::Retraction, Some("r3"), BTreeMap::new());
+    let o5 = obs(
+        "r5",
+        Change::Initial,
+        None,
+        fields(&[("b", value(json!("y")))]),
+    );
+    append(&mut store, &edit("tag", "k1", o4.clone())).unwrap();
+    let retracted = store.head("alpha", "tag", "k1").unwrap().unwrap();
+    assert!(retracted.retracted);
+    assert!(retracted.fields.is_empty());
+    assert_eq!(count(&reader, "SELECT count(*) FROM object_tag"), 0);
+    append(&mut store, &edit("tag", "k1", o5.clone())).unwrap();
+    let rows = store.history("alpha", "tag", "k1").unwrap();
+    assert_eq!(rows[3].changes, BTreeMap::from([("a".to_string(), None)]));
+    assert_eq!(
+        rows[4].changes,
+        BTreeMap::from([("b".to_string(), Some(value(json!("y"))))])
+    );
+    assert_eq!(fold(&rows), vec![o1, o2, o3, o4, o5.clone()]);
+    let head = store.head("alpha", "tag", "k1").unwrap().unwrap();
+    assert!(!head.retracted);
+    assert_eq!(head.fields, o5.fields);
+    let (a, b): (Option<i64>, Option<String>) = reader
+        .query_row("SELECT a, b FROM object_tag WHERE _key='k1'", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!((a, b), (None, Some("y".to_string())));
+    assert!(store.history("alpha", "tag", "nope").unwrap().is_empty());
+    assert!(store.head("alpha", "tag", "nope").unwrap().is_none());
+    assert_eq!(
+        store.history("gamma", "tag", "k1").unwrap_err().code,
+        "unknown_domain"
+    );
+    assert_eq!(
+        store.head("gamma", "tag", "k1").unwrap_err().code,
+        "unknown_domain"
+    );
+}
+
+#[test]
+fn head_and_history_in_one_transaction() {
+    // spec: specs/ont/store-sql.md#R12
+    // spec: specs/ont/store-sql.md#R14
+    let t = Temp::new();
+    let mut store = store_with(&t.0, &["alpha.schema.json"]);
+    let e1 = edit(
+        "shelf",
+        "s1",
+        obs(
+            "r1",
+            Change::Initial,
+            None,
+            fields(&[("label", value(json!("one")))]),
+        ),
+    );
+    let refused = store.write("alpha", |w| {
+        w.append(&e1)?;
+        Err::<(), _>(Refusal {
+            code: "invalid_request",
+            violations: Vec::new(),
+        })
+    });
+    assert_eq!(refused.unwrap_err().code, "invalid_request");
+    let reader = store.reader("alpha").unwrap();
+    assert_eq!(count(&reader, "SELECT count(*) FROM heads"), 0);
+    assert_eq!(count(&reader, "SELECT count(*) FROM history"), 0);
+    let moved = edit(
+        "shelf",
+        "s1",
+        obs(
+            "r2",
+            Change::Update,
+            Some("zz"),
+            fields(&[("label", value(json!("two")))]),
+        ),
+    );
+    let refused = store.write("alpha", |w| {
+        w.append(&e1)?;
+        w.append(&moved)
+    });
+    assert_eq!(refused.unwrap_err().code, "revision_conflict");
+    assert_eq!(count(&reader, "SELECT count(*) FROM heads"), 0);
+    assert_eq!(count(&reader, "SELECT count(*) FROM history"), 0);
+    let e2 = edit(
+        "shelf",
+        "s1",
+        obs(
+            "r2",
+            Change::Update,
+            Some("r1"),
+            fields(&[("label", value(json!("two")))]),
+        ),
+    );
+    let seqs = store
+        .write("alpha", |w| Ok((w.append(&e1)?, w.append(&e2)?)))
+        .unwrap();
+    let (last_seq, last_rev): (i64, String) = reader
+        .query_row(
+            "SELECT sequence, revision FROM history ORDER BY sequence DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let (head_seq, head_rev): (i64, String) = reader
+        .query_row(
+            "SELECT sequence, revision FROM heads WHERE type='shelf' AND key='s1'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((head_seq, head_rev.as_str()), (last_seq, last_rev.as_str()));
+    assert_eq!((seqs.1, "r2"), (last_seq, last_rev.as_str()));
+    assert_eq!(count(&reader, "SELECT count(*) FROM history"), 2);
+    assert_eq!(
+        store.write("gamma", |_| Ok(())).unwrap_err().code,
+        "unknown_domain"
+    );
+}
+
+#[test]
+fn install_makes_object_and_link_views() {
+    // spec: specs/ont/store-sql.md#R18
+    // spec: specs/ont/store-sql.md#R19
+    let t = Temp::new();
+    let mut store = store_with(&t.0, &["alpha.schema.json"]);
+    let reader = store.reader("alpha").unwrap();
+    let head = ["_key", "_revision", "_sequence", "_scope"];
+    let with = |props: &[&str]| -> Vec<String> {
+        head.iter()
+            .chain(props.iter())
+            .map(|s| s.to_string())
+            .collect()
+    };
+    assert_eq!(columns(&reader, "object_shelf"), with(&["label"]));
+    assert_eq!(
+        columns(&reader, "object_item"),
+        with(&["backups", "count", "name", "shelf"])
+    );
+    assert_eq!(columns(&reader, "object_tag"), with(&["a", "b"]));
+    for link in ["link_item_shelf", "link_item_backup"] {
+        assert_eq!(columns(&reader, link), ["_from_key", "_to_type", "_to_key"]);
+    }
+    shelf(&mut store, "s1");
+    shelf(&mut store, "s2");
+    let item = |key: &str| {
+        edit(
+            "item",
+            key,
+            obs(
+                "r1",
+                Change::Initial,
+                None,
+                fields(&[
+                    ("name", value(json!(key))),
+                    ("shelf", value(shelf_ref("s1"))),
+                    ("backups", value(json!([shelf_ref("s1"), shelf_ref("s2")]))),
+                ]),
+            ),
+        )
+    };
+    append(&mut store, &item("i1")).unwrap();
+    append(&mut store, &item("i2")).unwrap();
+    append(
+        &mut store,
+        &edit(
+            "item",
+            "i2",
+            obs("r2", Change::Retraction, Some("r1"), BTreeMap::new()),
+        ),
+    )
+    .unwrap();
+    append(
+        &mut store,
+        &edit(
+            "shelf",
+            "s2",
+            obs("r2", Change::Retraction, Some("r1"), BTreeMap::new()),
+        ),
+    )
+    .unwrap();
+    let links = |view: &str| -> Vec<(String, String, String)> {
+        let mut stmt = reader
+            .prepare(&format!(
+                "SELECT _from_key, _to_type, _to_key FROM {view} ORDER BY 1, 3"
+            ))
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let row = |a: &str, b: &str, c: &str| (a.to_string(), b.to_string(), c.to_string());
+    assert_eq!(links("link_item_shelf"), vec![row("i1", "shelf", "s1")]);
+    assert_eq!(
+        links("link_item_backup"),
+        vec![row("i1", "shelf", "s1"), row("i1", "shelf", "s2")]
+    );
+    assert_eq!(strings(&reader, "SELECT _key FROM object_shelf"), ["s1"]);
+    assert_eq!(strings(&reader, "SELECT _key FROM object_item"), ["i1"]);
+    assert_eq!(strings(&reader, "SELECT name FROM object_item"), ["i1"]);
+    // spec: specs/ont/store-sql.md#R17
+    append(
+        &mut store,
+        &edit(
+            "tag",
+            "t1",
+            obs("r1", Change::Initial, None, BTreeMap::new()),
+        ),
+    )
+    .unwrap();
+    store
+        .install_schema(&fixture("alpha.v2.schema.json"), &install())
+        .unwrap();
+    assert_eq!(
+        count(
+            &reader,
+            "SELECT count(*) FROM sqlite_schema WHERE type='view' AND name='object_tag'"
+        ),
+        0
+    );
+    assert_eq!(
+        strings(
+            &reader,
+            "SELECT name FROM sqlite_schema WHERE type='view' ORDER BY name"
+        ),
+        [
+            "link_item_backup",
+            "link_item_shelf",
+            "object_item",
+            "object_shelf"
+        ]
+    );
+    assert_eq!(
+        count(&reader, "SELECT count(*) FROM heads WHERE type='tag'"),
+        1
+    );
+    assert_eq!(
+        code(append(
+            &mut store,
+            &edit(
+                "tag",
+                "t1",
+                obs("r2", Change::Update, Some("r1"), BTreeMap::new())
+            ),
+        )),
+        violation("unknown_type", "/object_types/tag")
+    );
+}
+
+#[test]
+fn file_per_domain_in_wal_mode() {
+    // spec: specs/ont/store-sql.md#R1
+    // spec: specs/ont/store-sql.md#R2
+    // spec: specs/ont/store-sql.md#R3
+    // spec: specs/ont/store-sql.md#R7
+    // spec: specs/ont/store-sql.md#R8
+    let t = Temp::new();
+    let mut store = store_with(&t.0, &["alpha.schema.json", "beta.schema.json"]);
+    shelf(&mut store, "s1");
+    let mut names: Vec<String> = std::fs::read_dir(&t.0)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.ends_with(".sqlite"))
+        .collect();
+    names.sort();
+    assert_eq!(names, ["alpha.sqlite", "beta.sqlite"]);
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    for domain in ["alpha", "beta"] {
+        let path = t.0.join(format!("{domain}.sqlite"));
+        assert_eq!(mode(&path), 0o600, "{domain}");
+        let reader = store.reader(domain).unwrap();
+        assert_eq!(strings(&reader, "PRAGMA journal_mode"), ["wal"], "{domain}");
+        assert_eq!(count(&reader, "PRAGMA application_id"), 1_330_533_459);
+        assert_eq!(count(&reader, "PRAGMA user_version"), 1);
+        assert_eq!(count(&reader, "PRAGMA page_size"), 16_384);
+        let mut tables = strings(
+            &reader,
+            "SELECT name FROM sqlite_schema WHERE type='table' AND substr(name,1,7)<>'sqlite_'",
+        );
+        tables.sort();
+        assert_eq!(
+            tables,
+            [
+                "action_edits",
+                "action_log",
+                "fn_calls",
+                "heads",
+                "history",
+                "schema_installs"
+            ]
+        );
+    }
+    assert_eq!(mode(&t.0.join("alpha.sqlite-wal")), 0o600);
+    // spec: specs/ont/store-sql.md#R20
+    let reader = store.reader("alpha").unwrap();
+    assert!(reader.execute("DELETE FROM heads", []).is_err());
+    assert_eq!(store.reader("gamma").unwrap_err().code, "unknown_domain");
+    drop(reader);
+    drop(store);
+    // A reopen reads both files.
+    let store = Store::open(&t.0).unwrap();
+    assert_eq!(store.domains(), ["alpha", "beta"]);
+    assert_eq!(
+        store
+            .head("alpha", "shelf", "s1")
+            .unwrap()
+            .unwrap()
+            .revision,
+        "r1"
+    );
+    drop(store);
+    // A symbolic link at the directory or at its parent.
+    let links = Temp::new();
+    let link = links.0.join("link");
+    std::os::unix::fs::symlink(&t.0, &link).unwrap();
+    assert_eq!(
+        Store::open(&link).err().unwrap().code,
+        "store_path_is_symlink"
+    );
+    let parent_link = links.0.join("parent");
+    std::os::unix::fs::symlink(&links.0, &parent_link).unwrap();
+    assert_eq!(
+        Store::open(&parent_link.join("link")).err().unwrap().code,
+        "store_path_is_symlink"
+    );
+    // A missing or non-directory path.
+    assert_eq!(
+        Store::open(&links.0.join("missing")).err().unwrap().code,
+        "store_not_found"
+    );
+    std::fs::write(links.0.join("plain"), b"x").unwrap();
+    assert_eq!(
+        Store::open(&links.0.join("plain")).err().unwrap().code,
+        "store_not_found"
+    );
+    assert!(!links.0.join("missing").exists());
+    // A symbolic link at a sidecar of a domain file.
+    let side = t.0.join("alpha.sqlite-journal");
+    std::os::unix::fs::symlink(links.0.join("nowhere"), &side).unwrap();
+    assert_eq!(
+        Store::open(&t.0).err().unwrap().code,
+        "store_path_is_symlink"
+    );
+    std::fs::remove_file(&side).unwrap();
+    // A directory named like a domain file.
+    std::fs::create_dir(t.0.join("gamma.sqlite")).unwrap();
+    assert_eq!(Store::open(&t.0).err().unwrap().code, "store_failure");
+    std::fs::remove_dir(t.0.join("gamma.sqlite")).unwrap();
+    // Names that are not domain names are ignored.
+    std::fs::write(t.0.join("Not-A-Domain.sqlite"), b"junk").unwrap();
+    std::fs::write(t.0.join("notes.txt"), b"junk").unwrap();
+    assert_eq!(Store::open(&t.0).unwrap().domains(), ["alpha", "beta"]);
+    // A foreign x.sqlite: a non-database, an empty file, a rollback-mode database.
+    let rollback = {
+        let f = Temp::new();
+        let p = f.0.join("x.sqlite");
+        let c = Connection::open(&p).unwrap();
+        c.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1);")
+            .unwrap();
+        drop(c);
+        std::fs::read(&p).unwrap()
+    };
+    let wal_alpha = {
+        // The right identity in rollback mode.
+        let f = Temp::new();
+        let p = f.0.join("x.sqlite");
+        let c = Connection::open(&p).unwrap();
+        c.execute_batch(include_str!("../schema.sql")).unwrap();
+        drop(c);
+        std::fs::read(&p).unwrap()
+    };
+    for bytes in [
+        b"not a database at all, just some bytes".to_vec(),
+        Vec::new(),
+        rollback,
+        wal_alpha,
+    ] {
+        let f = Temp::new();
+        let p = f.0.join("x.sqlite");
+        std::fs::write(&p, &bytes).unwrap();
+        assert_eq!(Store::open(&f.0).err().unwrap().code, "store_failure");
+        assert_eq!(std::fs::read(&p).unwrap(), bytes);
+    }
+    // A refused install creates no file.
+    let f = Temp::new();
+    let mut store = Store::open(&f.0).unwrap();
+    let bad = br#"{"format": "ontology-schema/v1", "domain": "gamma", "version": 0, "namespace": {"instance": "test", "account": "gamma"}}"#;
+    assert_eq!(
+        store.install_schema(bad, &install()).unwrap_err().code,
+        "schema_violation"
+    );
+    assert_eq!(std::fs::read_dir(&f.0).unwrap().count(), 0);
+    // A file that exists before a first install.
+    std::fs::write(f.0.join("alpha.sqlite"), b"").unwrap();
+    assert_eq!(
+        store.install_schema(&alpha(), &install()).unwrap_err().code,
+        "store_failure"
+    );
+    assert_eq!(std::fs::read(f.0.join("alpha.sqlite")).unwrap(), b"");
+}
+
+#[test]
+fn install_records_installer() {
+    // spec: specs/ont/store-sql.md#R17
+    // spec: specs/ont/store-sql.md#R14
+    let t = Temp::new();
+    let mut store = Store::open(&t.0).unwrap();
+    let who = Install {
+        installed_at: 7,
+        source_repository: Some("repo".into()),
+        source_commit: Some("commit".into()),
+        source_path: Some("schema.json".into()),
+        principal: Some("principal".into()),
+        host: Some("host".into()),
+        role: Some("role".into()),
+        client: Some("client".into()),
+        plan_sha256: Some("plan".into()),
+        request: Some("request".into()),
+    };
+    let pin = store.install_schema(&alpha(), &who).unwrap();
+    assert_eq!(pin.domain, "alpha");
+    assert_eq!(pin.version, 1);
+    let reader = store.reader("alpha").unwrap();
+    let read_back = |c: &Connection| -> (i64, String, Vec<u8>, i64, Vec<Option<String>>) {
+        c.query_row(
+            "SELECT version,sha256,bytes,installed_at,source_repository,source_commit,source_path,principal,host,role,client,plan_sha256,request FROM schema_installs",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    (4..13).map(|i| r.get(i)).collect::<Result<_, _>>()?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    let row = read_back(&reader);
+    assert_eq!(row.0, 1);
+    assert_eq!(row.1, pin.sha256);
+    assert_eq!(row.1.len(), 64);
+    assert!(
+        row.1
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    );
+    assert_eq!(row.2, alpha());
+    assert_eq!(row.3, 7);
+    assert_eq!(
+        row.4,
+        [
+            "repo",
+            "commit",
+            "schema.json",
+            "principal",
+            "host",
+            "role",
+            "client",
+            "plan",
+            "request"
+        ]
+        .map(|s| Some(s.to_string()))
+    );
+    // Equal bytes: a no-op that answers the same pin.
+    assert_eq!(store.install_schema(&alpha(), &install()).unwrap(), pin);
+    assert_eq!(count(&reader, "SELECT count(*) FROM schema_installs"), 1);
+    assert_eq!(read_back(&reader).3, 7);
+    // Other bytes, same version.
+    let mut other = alpha();
+    other.push(b'\n');
+    assert_eq!(
+        store.install_schema(&other, &install()).unwrap_err().code,
+        "schema_version_conflict"
+    );
+    assert_eq!(count(&reader, "SELECT count(*) FROM schema_installs"), 1);
+    // A history row's schema is the install it was written under.
+    shelf(&mut store, "s1");
+    let v2 = store
+        .install_schema(&fixture("alpha.v2.schema.json"), &install())
+        .unwrap();
+    assert_eq!(v2.version, 2);
+    append(
+        &mut store,
+        &edit(
+            "shelf",
+            "s1",
+            obs(
+                "r2",
+                Change::Update,
+                Some("r1"),
+                fields(&[("label", value(json!("two")))]),
+            ),
+        ),
+    )
+    .unwrap();
+    let rows = store.history("alpha", "shelf", "s1").unwrap();
+    assert_eq!(rows[0].schema, pin);
+    assert_eq!(rows[1].schema, v2);
+    // A version not above the latest.
+    assert_eq!(
+        store.install_schema(&alpha(), &install()).unwrap_err().code,
+        "schema_version_conflict"
+    );
+    // The type names of another domain.
+    let clash = String::from_utf8(fixture("beta.schema.json"))
+        .unwrap()
+        .replace("\"note\"", "\"shelf\"");
+    let refused = store
+        .install_schema(clash.as_bytes(), &install())
+        .unwrap_err();
+    assert_eq!(refused.code, "schema_violation");
+    assert!(
+        refused
+            .violations
+            .iter()
+            .any(|v| v.code == "duplicate_type_name")
+    );
+    assert!(!t.0.join("beta.sqlite").exists());
+}
+
+#[test]
+fn action_log_records_refusals_and_functions() {
+    // spec: specs/ont/store-sql.md#R15
+    // spec: specs/ont/store-sql.md#R16
+    let t = Temp::new();
+    let mut store = store_with(&t.0, &["alpha.schema.json"]);
+    let s1 = shelf(&mut store, "s1");
+    let s2 = shelf(&mut store, "s2");
+    let s3 = shelf(&mut store, "s3");
+    let applied = ActionRow {
+        action_id: Some("act-1".into()),
+        action_type: "add_shelf".into(),
+        actor: json!({"principal": "agent"}),
+        submitted_at: 40,
+        parameters: json!({"label": "one"}),
+        basis: json!([]),
+        edits: vec![s1, s2],
+        outcome: "applied".into(),
+        code: None,
+        failed: None,
+        request_id: Some("rq-0".into()),
+        elapsed_ms: Some(12),
+        functions: vec![json!({"function": "echo"})],
+    };
+    let seq = store.write("alpha", |w| w.log_action(&applied)).unwrap();
+    let reader = store.reader("alpha").unwrap();
+    let (domain, schema_domain, version, edits, elapsed, functions): (
+        String,
+        String,
+        i64,
+        String,
+        i64,
+        String,
+    ) = reader
+        .query_row(
+            "SELECT domain,schema_domain,schema_version,edits,elapsed_ms,functions FROM action_log WHERE seq=?1",
+            params![seq],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (domain.as_str(), schema_domain.as_str(), version),
+        ("alpha", "alpha", 1)
+    );
+    let edits: Value = serde_json::from_str(&edits).unwrap();
+    assert_eq!(
+        edits,
+        json!([
+            {"id": shelf_ref("s1"), "revision": "r1", "change": "initial"},
+            {"id": shelf_ref("s2"), "revision": "r1", "change": "initial"}
+        ])
+    );
+    assert_eq!(elapsed, 12);
+    assert_eq!(
+        serde_json::from_str::<Value>(&functions).unwrap(),
+        json!([{"function": "echo"}])
+    );
+    let mut stmt = reader
+        .prepare("SELECT e.ordinal, h.sequence, h.key FROM action_edits e JOIN history h ON h.sequence=e.history_sequence WHERE e.action_seq=?1 ORDER BY e.ordinal")
+        .unwrap();
+    let joined: Vec<(i64, i64, String)> = stmt
+        .query_map(params![seq], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        joined,
+        [(0, s1, "s1".to_string()), (1, s2, "s2".to_string())]
+    );
+    // A refused row.
+    let refused = ActionRow {
+        action_id: None,
+        edits: Vec::new(),
+        outcome: "refused".into(),
+        code: Some("submission_criteria".into()),
+        failed: Some(json!(["shelf_exists"])),
+        request_id: Some("rq-1".into()),
+        elapsed_ms: Some(3),
+        functions: Vec::new(),
+        ..applied.clone()
+    };
+    let rseq = store.write("alpha", |w| w.log_action(&refused)).unwrap();
+    let back: (Option<String>, String, String, String, String, i64, String) = reader
+        .query_row(
+            "SELECT action_id,edits,code,failed,request_id,elapsed_ms,functions FROM action_log WHERE seq=?1",
+            params![rseq],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        back,
+        (
+            None,
+            "[]".to_string(),
+            "submission_criteria".to_string(),
+            "[\"shelf_exists\"]".to_string(),
+            "rq-1".to_string(),
+            3,
+            "[]".to_string()
+        )
+    );
+    // Refusals of the log.
+    let log = |store: &mut Store, row: &ActionRow| store.write("alpha", |w| w.log_action(row));
+    let again = ActionRow {
+        edits: Vec::new(),
+        ..applied.clone()
+    };
+    assert_eq!(code(log(&mut store, &again)), plain("duplicate_action_id"));
+    for edits in [vec![9999], vec![s1], vec![s3, s3]] {
+        let row = ActionRow {
+            action_id: Some("act-2".into()),
+            edits,
+            ..applied.clone()
+        };
+        assert_eq!(code(log(&mut store, &row)), plain("unknown_edit"));
+    }
+    for row in [
+        ActionRow {
+            action_id: Some("act-3".into()),
+            ..refused.clone()
+        },
+        ActionRow {
+            edits: vec![s3],
+            ..refused.clone()
+        },
+        ActionRow {
+            code: None,
+            ..refused.clone()
+        },
+        ActionRow {
+            action_id: Some("act-4".into()),
+            failed: Some(json!([])),
+            edits: Vec::new(),
+            ..applied.clone()
+        },
+        ActionRow {
+            outcome: "done".into(),
+            ..applied.clone()
+        },
+    ] {
+        assert_eq!(code(log(&mut store, &row)), plain("invalid_action_row"));
+    }
+    assert_eq!(count(&reader, "SELECT count(*) FROM action_log"), 2);
+    assert_eq!(count(&reader, "SELECT count(*) FROM action_edits"), 2);
+    // Function calls.
+    let call = FnCall {
+        function: "echo".into(),
+        actor: json!({"principal": "agent"}),
+        called_at: 50,
+        parameters: json!({"word": "hi"}),
+        answer: Ok(json!({"word": "hi"})),
+        elapsed_ms: Some(5),
+    };
+    let c1 = store.write("alpha", |w| w.log_fn_call(&call)).unwrap();
+    let failed = FnCall {
+        answer: Err("function_timeout".into()),
+        elapsed_ms: None,
+        ..call.clone()
+    };
+    let c2 = store.write("alpha", |w| w.log_fn_call(&failed)).unwrap();
+    let mut stmt = reader
+        .prepare(
+            "SELECT seq,function,schema_version,answer,code,elapsed_ms FROM fn_calls ORDER BY seq",
+        )
+        .unwrap();
+    type Call = (
+        i64,
+        String,
+        i64,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+    );
+    let calls: Vec<Call> = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            (
+                c1,
+                "echo".to_string(),
+                1,
+                Some("{\"word\":\"hi\"}".to_string()),
+                None,
+                Some(5)
+            ),
+            (
+                c2,
+                "echo".to_string(),
+                1,
+                None,
+                Some("function_timeout".to_string()),
+                None
+            ),
+        ]
+    );
+    let unknown = FnCall {
+        function: "nope".into(),
+        ..call
+    };
+    assert_eq!(
+        code(store.write("alpha", |w| w.log_fn_call(&unknown))),
+        plain("unknown_function")
+    );
+}
+
+#[test]
+fn append_checks_in_order() {
+    // spec: specs/ont/store-sql.md#R13
+    // spec: specs/ont/store-sql.md#R21
+    let t = Temp::new();
+    let mut store = store_with(&t.0, &["alpha.schema.json", "beta.schema.json"]);
+    let label = || fields(&[("label", value(json!("x")))]);
+    let initial = || obs("r1", Change::Initial, None, label());
+    // (a)
+    let big = fields(&[("label", value(json!("x".repeat(70_000))))]);
+    assert_eq!(
+        refuse(
+            &mut store,
+            edit("shelf", "s1", obs("r1", Change::Initial, None, big))
+        ),
+        plain("observation_too_large")
+    );
+    // (b)
+    assert_eq!(
+        refuse(&mut store, edit("shelf", "", initial())),
+        plain("invalid_request")
+    );
+    // (b2) before (c): an initial with supersedes.
+    let mut o = initial();
+    o.supersedes = Some("r0".into());
+    o.revision = String::new();
+    assert_eq!(
+        refuse(&mut store, edit("shelf", "s1", o)),
+        violation("invalid_change_kind", "/supersedes")
+    );
+    // (c)
+    let mut o = initial();
+    o.fresh_until = 1;
+    assert_eq!(
+        refuse(&mut store, edit("shelf", "s1", o)),
+        plain("invalid_evidence")
+    );
+    // (d): a type of another domain, and an unknown one.
+    assert_eq!(
+        refuse(&mut store, edit("note", "n1", initial())),
+        violation("unknown_type", "/object_types/note")
+    );
+    assert_eq!(
+        refuse(&mut store, edit("a/b~c", "n1", initial())),
+        violation("unknown_type", "/object_types/a~1b~0c")
+    );
+    // (e)
+    let with_scope = |scope: Scope| Edit {
+        scope,
+        ..edit("shelf", "s1", initial())
+    };
+    let keys = |k: &str, v: &str| BTreeMap::from([(k.to_string(), v.to_string())]);
+    assert_eq!(
+        refuse(
+            &mut store,
+            with_scope(Scope::Program {
+                namespace: namespace("alpha"),
+                program_key: "p".into()
+            })
+        ),
+        violation("scope_domain_mismatch", "/scope")
+    );
+    assert_eq!(
+        refuse(
+            &mut store,
+            with_scope(Scope::Domain {
+                namespace: namespace("alpha"),
+                domain: "beta".into(),
+                keys: keys("team", "red")
+            })
+        ),
+        violation("scope_domain_mismatch", "/scope/domain")
+    );
+    assert_eq!(
+        refuse(
+            &mut store,
+            with_scope(Scope::Domain {
+                namespace: namespace("beta"),
+                domain: "alpha".into(),
+                keys: keys("team", "red")
+            })
+        ),
+        violation("scope_namespace_mismatch", "/scope/namespace")
+    );
+    for k in [keys("team", ""), keys("desk", "red"), BTreeMap::new()] {
+        assert_eq!(
+            refuse(
+                &mut store,
+                with_scope(Scope::Domain {
+                    namespace: namespace("alpha"),
+                    domain: "alpha".into(),
+                    keys: k
+                })
+            ),
+            violation("scope_keys_mismatch", "/scope/keys")
+        );
+    }
+    // (f)
+    assert_eq!(
+        refuse(
+            &mut store,
+            edit(
+                "shelf",
+                "s1",
+                obs("r1", Change::Backfill, Some("r0"), label())
+            )
+        ),
+        violation("invalid_change_kind", "/change")
+    );
+    // (g)
+    assert_eq!(
+        refuse(
+            &mut store,
+            edit(
+                "shelf",
+                "s1",
+                obs("r1", Change::Initial, None, BTreeMap::new())
+            )
+        ),
+        violation("missing_required_property", "/fields/label")
+    );
+    let foreign = json!({"object_type": "shelf", "namespace": {"instance": "test", "account": "beta"}, "native_key": "s1"});
+    assert_eq!(
+        refuse(
+            &mut store,
+            edit(
+                "item",
+                "i1",
+                obs(
+                    "r1",
+                    Change::Initial,
+                    None,
+                    fields(&[
+                        ("name", value(json!("i"))),
+                        ("backups", value(json!([foreign])))
+                    ])
+                )
+            )
+        ),
+        violation("ref_namespace_mismatch", "/fields/backups")
+    );
+    // Integers out of range.
+    let mut o = initial();
+    o.observed_at = u64::MAX;
+    o.fresh_until = u64::MAX;
+    assert_eq!(
+        refuse(&mut store, edit("shelf", "s1", o)),
+        plain("value_out_of_range")
+    );
+    // (h) to (k).
+    append(&mut store, &edit("shelf", "s1", initial())).unwrap();
+    let next = |revision: &str, change: Change, supersedes: &str| {
+        edit(
+            "shelf",
+            "s1",
+            obs(revision, change, Some(supersedes), label()),
+        )
+    };
+    assert_eq!(
+        refuse(&mut store, next("r1", Change::Update, "r1")),
+        plain("duplicate_revision")
+    );
+    let blue = Scope::Domain {
+        namespace: namespace("alpha"),
+        domain: "alpha".into(),
+        keys: keys("team", "blue"),
+    };
+    assert_eq!(
+        refuse(
+            &mut store,
+            Edit {
+                scope: blue.clone(),
+                ..next("r2", Change::Update, "r1")
+            }
+        ),
+        plain("scope_conflict")
+    );
+    assert_eq!(
+        refuse(
+            &mut store,
+            edit("shelf", "s1", obs("r2", Change::Initial, None, label()))
+        ),
+        plain("revision_conflict")
+    );
+    assert_eq!(
+        refuse(&mut store, next("r2", Change::Update, "zz")),
+        plain("revision_conflict")
+    );
+    assert_eq!(
+        refuse(
+            &mut store,
+            edit(
+                "shelf",
+                "s9",
+                obs("r2", Change::Update, Some("r1"), label())
+            )
+        ),
+        plain("revision_conflict")
+    );
+    let other = edit(
+        "shelf",
+        "s1",
+        obs(
+            "r2",
+            Change::Refresh,
+            Some("r1"),
+            fields(&[("label", value(json!("y")))]),
+        ),
+    );
+    assert_eq!(
+        refuse(&mut store, other),
+        violation("refresh_fields_differ", "/fields")
+    );
+    append(&mut store, &next("r2", Change::Refresh, "r1")).unwrap();
+    append(
+        &mut store,
+        &edit(
+            "shelf",
+            "s1",
+            obs("r3", Change::Retraction, Some("r2"), BTreeMap::new()),
+        ),
+    )
+    .unwrap();
+    // A retracted head takes only an initial, in the same scope.
+    assert_eq!(
+        refuse(&mut store, next("r4", Change::Update, "r3")),
+        plain("revision_conflict")
+    );
+    assert_eq!(
+        refuse(
+            &mut store,
+            Edit {
+                scope: blue,
+                ..edit("shelf", "s1", obs("r4", Change::Initial, None, label()))
+            }
+        ),
+        plain("scope_conflict")
+    );
+    append(
+        &mut store,
+        &edit("shelf", "s1", obs("r4", Change::Initial, None, label())),
+    )
+    .unwrap();
+}
+
+#[test]
+fn open_verifies_pins() {
+    // spec: specs/ont/store-sql.md#R5
+    let t = Temp::new();
+    drop(store_with(&t.0, &["alpha.schema.json", "beta.schema.json"]));
+    let raw = Connection::open_with_flags(
+        t.0.join("beta.sqlite"),
+        ont_sql::rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .unwrap();
+    raw.execute(
+        "UPDATE schema_installs SET sha256=?1",
+        params!["0".repeat(64)],
+    )
+    .unwrap();
+    assert_eq!(Store::open(&t.0).err().unwrap().code, "schema_pin_mismatch");
+    raw.execute(
+        "UPDATE schema_installs SET bytes=?1",
+        params![b"{".to_vec()],
+    )
+    .unwrap();
+    let refused = Store::open(&t.0).err().unwrap();
+    assert_eq!(refused.code, "schema_violation");
+    assert_eq!(refused.violations[0].code, "invalid_schema");
+}
+
+#[test]
+fn write_rereads_a_newer_install() {
+    // spec: specs/ont/store-sql.md#R6
+    let t = Temp::new();
+    let mut first = store_with(&t.0, &["alpha.schema.json"]);
+    let mut second = Store::open(&t.0).unwrap();
+    first
+        .install_schema(&fixture("alpha.v2.schema.json"), &install())
+        .unwrap();
+    assert_eq!(second.schema_set().pin("alpha").unwrap().version, 1);
+    let tag = edit(
+        "tag",
+        "t1",
+        obs("r1", Change::Initial, None, BTreeMap::new()),
+    );
+    assert_eq!(
+        code(append(&mut second, &tag)),
+        violation("unknown_type", "/object_types/tag")
+    );
+    // A refused transaction does not change the cache.
+    assert_eq!(second.schema_set().pin("alpha").unwrap().version, 1);
+    let s = shelf(&mut second, "s1");
+    assert_eq!(second.schema_set().pin("alpha").unwrap().version, 2);
+    assert_eq!(
+        second.history("alpha", "shelf", "s1").unwrap()[0]
+            .schema
+            .version,
+        2
+    );
+    assert!(s > 0);
+    // An install through the stale store sees the newer version.
+    let mut third = Store::open(&t.0).unwrap();
+    let v3 = String::from_utf8(fixture("alpha.v2.schema.json"))
+        .unwrap()
+        .replace("\"version\": 2", "\"version\": 3");
+    first.install_schema(v3.as_bytes(), &install()).unwrap();
+    assert_eq!(
+        third
+            .install_schema(&fixture("alpha.v2.schema.json"), &install())
+            .unwrap_err()
+            .code,
+        "schema_version_conflict"
+    );
+    assert_eq!(third.schema_set().pin("alpha").unwrap().version, 2);
+}

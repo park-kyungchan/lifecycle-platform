@@ -1,0 +1,429 @@
+//! The write transaction: appends, the action log and function calls.
+use crate::read::{Head, decode_word, read_head, word};
+use crate::{Refusal, db, esc, to_i64};
+use ont_core::schema::{PropertyType, Schema, SchemaPin, SchemaSet, codes};
+use ont_core::{Change, Id, Knowledge, Observation, Scope};
+use rusqlite::{OptionalExtension, Transaction, params};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// One edit of an object of the domain: the `Id` is the domain schema's
+/// namespace with `object_type` and `key`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Edit {
+    pub object_type: String,
+    pub key: String,
+    pub scope: Scope,
+    pub observation: Observation,
+    pub ingested_at: u64,
+}
+
+/// One row of `action_log`, applied or refused.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActionRow {
+    pub action_id: Option<String>,
+    pub action_type: String,
+    pub actor: Value,
+    pub submitted_at: u64,
+    pub parameters: Value,
+    pub basis: Value,
+    /// History sequences of the action's edits, in order.
+    pub edits: Vec<i64>,
+    pub outcome: String,
+    pub code: Option<String>,
+    pub failed: Option<Value>,
+    pub request_id: Option<String>,
+    pub elapsed_ms: Option<u64>,
+    pub functions: Vec<Value>,
+}
+
+/// One call of a declared function: `Ok` is its answer, `Err` its refusal code.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FnCall {
+    pub function: String,
+    pub actor: Value,
+    pub called_at: u64,
+    pub parameters: Value,
+    pub answer: Result<Value, String>,
+    pub elapsed_ms: Option<u64>,
+}
+
+/// The handle of one IMMEDIATE transaction on one domain's file.
+pub struct Write<'a> {
+    tx: Transaction<'a>,
+    domain: &'a str,
+    set: &'a SchemaSet,
+    schema: &'a Schema,
+    pin: &'a SchemaPin,
+}
+
+fn json_text(value: &impl serde::Serialize) -> Result<String, Refusal> {
+    serde_json::to_string(value).map_err(|_| Refusal::store_failure())
+}
+
+fn check_ref_namespaces(
+    set: &SchemaSet,
+    ty: &PropertyType,
+    value: &Value,
+    pointer: &str,
+) -> Result<(), Refusal> {
+    match ty {
+        PropertyType::Ref(r) => {
+            let id: Id = serde_json::from_value(value.clone())
+                .map_err(|_| Refusal::violation(codes::WRONG_VALUE_TYPE, pointer))?;
+            let Some(target) = set
+                .schema_of(&r.target)
+                .or_else(|| set.schema_of_interface(&r.target))
+            else {
+                return Ok(());
+            };
+            if id.namespace != target.namespace {
+                return Err(Refusal::violation(codes::REF_NAMESPACE_MISMATCH, pointer));
+            }
+            Ok(())
+        }
+        PropertyType::Array(a) => {
+            if let Value::Array(items) = value {
+                for item in items {
+                    check_ref_namespaces(set, &a.array, item, pointer)?;
+                }
+            }
+            Ok(())
+        }
+        PropertyType::Struct(s) => {
+            if let Value::Object(map) = value {
+                for (name, ty) in &s.struct_ {
+                    if let Some(v) = map.get(name) {
+                        check_ref_namespaces(set, ty, v, pointer)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The change of `next` against `previous`: a new or different property is a
+/// member with its knowledge, one removed is the member `null`.
+fn changes(
+    previous: &BTreeMap<String, Knowledge>,
+    next: &BTreeMap<String, Knowledge>,
+) -> BTreeMap<String, Option<Knowledge>> {
+    let mut out: BTreeMap<String, Option<Knowledge>> = next
+        .iter()
+        .filter(|(name, k)| previous.get(*name) != Some(*k))
+        .map(|(name, k)| (name.clone(), Some(k.clone())))
+        .collect();
+    for name in previous.keys() {
+        if !next.contains_key(name) {
+            out.insert(name.clone(), None);
+        }
+    }
+    out
+}
+
+impl<'a> Write<'a> {
+    pub(crate) fn new(
+        tx: Transaction<'a>,
+        domain: &'a str,
+        set: &'a SchemaSet,
+    ) -> Result<Self, Refusal> {
+        let schema = set.schema(domain).ok_or_else(Refusal::store_failure)?;
+        let pin = set.pin(domain).ok_or_else(Refusal::store_failure)?;
+        Ok(Self {
+            tx,
+            domain,
+            set,
+            schema,
+            pin,
+        })
+    }
+    pub(crate) fn commit(self) -> Result<(), Refusal> {
+        db(self.tx.commit())
+    }
+
+    /// The schema set this transaction checks against.
+    pub fn schema_set(&self) -> &SchemaSet {
+        self.set
+    }
+
+    /// An object's head as this transaction sees it.
+    pub fn head(&self, object_type: &str, key: &str) -> Result<Option<Head>, Refusal> {
+        read_head(&self.tx, self.domain, object_type, key)
+    }
+
+    /// Append one edit: check it, write its history row and its head; the
+    /// answer is the row's sequence.
+    pub fn append(&mut self, edit: &Edit) -> Result<i64, Refusal> {
+        let Edit {
+            object_type,
+            key,
+            scope,
+            observation,
+            ingested_at,
+        } = edit;
+        let schema = self.schema;
+        // (a)
+        ont_core::observation_payload(observation).map_err(|e| Refusal::new(e.code()))?;
+        // (b)
+        let id = Id {
+            object_type: object_type.clone(),
+            namespace: schema.namespace.clone(),
+            native_key: key.clone(),
+        };
+        id.validate().map_err(|_| Refusal::new("invalid_request"))?;
+        // (b2)
+        if observation.change == Change::Initial && observation.supersedes.is_some() {
+            return Err(Refusal::violation(
+                codes::INVALID_CHANGE_KIND,
+                "/supersedes",
+            ));
+        }
+        // (c)
+        observation
+            .validate()
+            .map_err(|_| Refusal::new("invalid_evidence"))?;
+        // (d)
+        if !schema.object_types.contains_key(object_type) {
+            return Err(Refusal::violation(
+                codes::UNKNOWN_TYPE,
+                format!("/object_types/{}", esc(object_type)),
+            ));
+        }
+        // (e)
+        let Scope::Domain {
+            namespace,
+            domain,
+            keys,
+        } = scope
+        else {
+            return Err(Refusal::violation(codes::SCOPE_DOMAIN_MISMATCH, "/scope"));
+        };
+        if *domain != schema.domain {
+            return Err(Refusal::violation(
+                codes::SCOPE_DOMAIN_MISMATCH,
+                "/scope/domain",
+            ));
+        }
+        if *namespace != schema.namespace {
+            return Err(Refusal::violation(
+                codes::SCOPE_NAMESPACE_MISMATCH,
+                "/scope/namespace",
+            ));
+        }
+        let declared: BTreeSet<&str> = schema.scope_keys.iter().map(String::as_str).collect();
+        let given: BTreeSet<&str> = keys.keys().map(String::as_str).collect();
+        if keys.iter().any(|(k, v)| k.is_empty() || v.is_empty()) || given != declared {
+            return Err(Refusal::violation(
+                codes::SCOPE_KEYS_MISMATCH,
+                "/scope/keys",
+            ));
+        }
+        // (f)
+        if observation.change == Change::Backfill {
+            return Err(Refusal::violation(codes::INVALID_CHANGE_KIND, "/change"));
+        }
+        // (g)
+        if observation.change != Change::Retraction {
+            self.set
+                .validate_fields(object_type, &observation.fields)
+                .map_err(|v| Refusal::schema(vec![v]))?;
+            if let Some(props) = schema.object_types.get(object_type).map(|t| &t.properties) {
+                for (name, prop) in props {
+                    if let Some(Knowledge::Value(v)) = observation.fields.get(name) {
+                        check_ref_namespaces(
+                            self.set,
+                            &prop.ty,
+                            v,
+                            &format!("/fields/{}", esc(name)),
+                        )?;
+                    }
+                }
+            }
+        }
+        // (h)
+        let duplicate: bool = db(self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM history WHERE type=?1 AND key=?2 AND revision=?3)",
+            params![object_type, key, observation.revision],
+            |r| r.get(0),
+        ))?;
+        if duplicate {
+            return Err(Refusal::new("duplicate_revision"));
+        }
+        let head = self.head(object_type, key)?;
+        // (i)
+        if let Some(h) = &head
+            && h.scope != *scope
+        {
+            return Err(Refusal::new("scope_conflict"));
+        }
+        // (j)
+        let live = head.as_ref().filter(|h| !h.retracted);
+        let order_ok = match live {
+            None => observation.change == Change::Initial,
+            Some(h) => {
+                observation.change != Change::Initial
+                    && observation.supersedes.as_deref() == Some(h.revision.as_str())
+            }
+        };
+        if !order_ok {
+            return Err(Refusal::new("revision_conflict"));
+        }
+        // (k)
+        if observation.change == Change::Refresh
+            && live.is_some_and(|h| h.fields != observation.fields)
+        {
+            return Err(Refusal::violation(codes::REFRESH_FIELDS_DIFFER, "/fields"));
+        }
+        let empty = BTreeMap::new();
+        let previous = live.map_or(&empty, |h| &h.fields);
+        let delta = changes(previous, &observation.fields);
+        let scope_json = serde_json::to_string(scope)
+            .map_err(|_| Refusal::violation(codes::SCOPE_KEYS_MISMATCH, "/scope/keys"))?;
+        db(self.tx.execute(
+            "INSERT INTO history(type,key,revision,source_revision,observed_at,fresh_until,change,supersedes,coverage,fields,lineage,ingested_at,schema_version) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+            params![
+                object_type,
+                key,
+                observation.revision,
+                observation.source_revision,
+                to_i64(observation.observed_at)?,
+                to_i64(observation.fresh_until)?,
+                word(&observation.change)?,
+                observation.supersedes,
+                word(&observation.coverage)?,
+                json_text(&delta)?,
+                json_text(&observation.lineage)?,
+                to_i64(*ingested_at)?,
+                to_i64(self.pin.version)?,
+            ],
+        ))?;
+        let sequence = self.tx.last_insert_rowid();
+        db(self.tx.execute(
+            "INSERT INTO heads(type,key,fields,revision,sequence,scope,retracted) VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(type,key) DO UPDATE SET fields=excluded.fields,revision=excluded.revision,sequence=excluded.sequence,scope=excluded.scope,retracted=excluded.retracted",
+            params![
+                object_type,
+                key,
+                json_text(&observation.fields)?,
+                observation.revision,
+                sequence,
+                scope_json,
+                i64::from(observation.change == Change::Retraction),
+            ],
+        ))?;
+        Ok(sequence)
+    }
+
+    /// Log one action, applied or refused; the answer is its `seq`.
+    pub fn log_action(&mut self, row: &ActionRow) -> Result<i64, Refusal> {
+        let shape = match row.outcome.as_str() {
+            "applied" => row.action_id.is_some() && row.code.is_none() && row.failed.is_none(),
+            "refused" => row.action_id.is_none() && row.code.is_some() && row.edits.is_empty(),
+            _ => false,
+        };
+        if !shape {
+            return Err(Refusal::new("invalid_action_row"));
+        }
+        let mut seen = BTreeSet::new();
+        let mut edits = Vec::new();
+        for sequence in &row.edits {
+            if !seen.insert(*sequence) {
+                return Err(Refusal::new("unknown_edit"));
+            }
+            let found: Option<(String, String, String, String)> = db(self
+                .tx
+                .query_row(
+                    "SELECT type,key,revision,change FROM history WHERE sequence=?1",
+                    params![sequence],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional())?;
+            let Some((object_type, native_key, revision, change)) = found else {
+                return Err(Refusal::new("unknown_edit"));
+            };
+            let logged: bool = db(self.tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM action_edits WHERE history_sequence=?1)",
+                params![sequence],
+                |r| r.get(0),
+            ))?;
+            if logged {
+                return Err(Refusal::new("unknown_edit"));
+            }
+            let change: Change = decode_word(change)?;
+            let id = Id {
+                object_type,
+                namespace: self.schema.namespace.clone(),
+                native_key,
+            };
+            edits.push(json!({"id": id, "revision": revision, "change": change}));
+        }
+        if let Some(action_id) = &row.action_id {
+            let duplicate: bool = db(self.tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM action_log WHERE action_id=?1)",
+                params![action_id],
+                |r| r.get(0),
+            ))?;
+            if duplicate {
+                return Err(Refusal::new("duplicate_action_id"));
+            }
+        }
+        let failed = row.failed.as_ref().map(json_text).transpose()?;
+        let elapsed = row.elapsed_ms.map(to_i64).transpose()?;
+        db(self.tx.execute(
+            "INSERT INTO action_log(action_id,action_type,domain,schema_domain,schema_version,actor,submitted_at,parameters,basis,edits,outcome,code,failed,request_id,elapsed_ms,functions) VALUES (?1,?2,?3,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+            params![
+                row.action_id,
+                row.action_type,
+                self.domain,
+                to_i64(self.pin.version)?,
+                json_text(&row.actor)?,
+                to_i64(row.submitted_at)?,
+                json_text(&row.parameters)?,
+                json_text(&row.basis)?,
+                json_text(&edits)?,
+                row.outcome,
+                row.code,
+                failed,
+                row.request_id,
+                elapsed,
+                json_text(&row.functions)?,
+            ],
+        ))?;
+        let seq = self.tx.last_insert_rowid();
+        for (ordinal, sequence) in row.edits.iter().enumerate() {
+            let ordinal = i64::try_from(ordinal).map_err(|_| Refusal::new("value_out_of_range"))?;
+            db(self.tx.execute(
+                "INSERT INTO action_edits(action_seq,ordinal,history_sequence) VALUES (?1,?2,?3)",
+                params![seq, ordinal, sequence],
+            ))?;
+        }
+        Ok(seq)
+    }
+
+    /// Log one call of a function the latest install declares; the answer is its `seq`.
+    pub fn log_fn_call(&mut self, call: &FnCall) -> Result<i64, Refusal> {
+        if !self.schema.functions.contains_key(&call.function) {
+            return Err(Refusal::new("unknown_function"));
+        }
+        let (answer, code) = match &call.answer {
+            Ok(v) => (Some(json_text(v)?), None),
+            Err(c) => (None, Some(c.as_str())),
+        };
+        let elapsed = call.elapsed_ms.map(to_i64).transpose()?;
+        db(self.tx.execute(
+            "INSERT INTO fn_calls(function,schema_version,actor,called_at,parameters,answer,code,elapsed_ms) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                call.function,
+                to_i64(self.pin.version)?,
+                json_text(&call.actor)?,
+                to_i64(call.called_at)?,
+                json_text(&call.parameters)?,
+                answer,
+                code,
+                elapsed,
+            ],
+        ))?;
+        Ok(self.tx.last_insert_rowid())
+    }
+}

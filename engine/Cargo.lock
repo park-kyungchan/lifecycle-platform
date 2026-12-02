@@ -206,6 +206,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ont-sql"
+version = "0.1.0"
+dependencies = [
+ "ont-core",
+ "rusqlite",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ont-store"
 version = "0.1.0"
 dependencies = [

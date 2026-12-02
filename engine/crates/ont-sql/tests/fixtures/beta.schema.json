@@ -1,0 +1,18 @@
+{
+  "format": "ontology-schema/v1",
+  "domain": "beta",
+  "version": 1,
+  "namespace": {"instance": "test", "account": "beta"},
+  "scope_keys": ["desk"],
+  "object_types": {
+    "note": {
+      "description": "A note.",
+      "owner": "ontology",
+      "primary_key": {"from": "/native_key"},
+      "title": "text",
+      "properties": {
+        "text": {"type": "string", "required": true}
+      }
+    }
+  }
+}

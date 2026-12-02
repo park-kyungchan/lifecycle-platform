@@ -8,6 +8,7 @@ The Ontology engine of this host: one generic engine, no domain knowledge. A dom
 | --- | --- |
 | `ont-core` | The schema language and the data model: identity, observations with their knowledge state, coverage, freshness and lineage, scopes, grants |
 | `ont-store` | The store: one SQLite file per store, atomic appends, snapshot reads |
+| `ont-sql` | A second store core: one SQLite file per domain in WAL mode under a directory, with heads, history, the action log and SQL views per type ([specs/ont/store-sql.md](specs/ont/store-sql.md)); `ont` does not use it yet |
 | `ont` | The command `ont` and its library: `schema check`, `schema install`, `schema gen`, `describe`, `get`, `search`, `around`, `aggregate`, `render`, `index`, `action list`, `action validate`, `action apply`, `backup` and `mcp` (the same reads and actions as an MCP server over standard input and output) |
 | `ont-gen` | The generator of a typed Rust module from one schema file: a type per object type, value type, action type and function, both directions of every link, and call functions that send each request through an engine the consumer implements |
 
