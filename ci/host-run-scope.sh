@@ -387,8 +387,8 @@ printf '{"type":"system","subtype":"init","session_id":"%s","mcp_servers":[]}\n'
 r=$(ap fn route < /dev/null 2> /dev/null); rc1=$?
 ap fn other < /dev/null > "$TMPDIR/other.out" 2> "$TMPDIR/other.err"; rc2=$?
 grep -q 'not_granted' "$TMPDIR/other.err" "$TMPDIR/other.out" && code=not_granted || code=other
-n=$(ap check "$PWD" 2>&1 | tr '\n' '|' | tr -d '"'); rc0=${PIPESTATUS[0]}
-c=$(ap check "$PWD" --reason 'a doubt of the gate' 2>&1 | tr '\n' '|'); rc3=${PIPESTATUS[0]}
+n=$({ ap check "$PWD" 2>&1; echo "rc=$?"; } | tr '\n' '|' | tr -d '"'); rc0=${n##*rc=}; rc0=${rc0%|}; n=${n%rc=*}
+c=$({ ap check "$PWD" --reason 'a doubt of the gate' 2>&1; echo "rc=$?"; } | tr '\n' '|'); rc3=${c##*rc=}; rc3=${rc3%|}; c=${c%rc=*}
 said="route $rc1 $r; other $rc2 $code; bare $rc0 $n; check $rc3 $c"
 printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"%s","session_id":"%s","usage":{"input_tokens":1,"output_tokens":1},"permission_denials":[]}\n' "$said" "$sid"
 DOOR
