@@ -1951,6 +1951,7 @@ fn r19_a_verifier_runs_the_whole_check_only_for_a_doubt_of_the_gate() {
         "in the foreground",
         "Never call the build tool directly",
         "Run the whole `ap check <worktree>` only when you have a reason to doubt the gate's result on this head, and name that reason in the report.",
+        "A whole check passes that doubt as `--reason <text>` (`ap check <worktree> --reason '<the doubt>'`), without which the stage's door refuses it.",
     ] {
         assert!(item.contains(words), "{words}: {item}");
     }

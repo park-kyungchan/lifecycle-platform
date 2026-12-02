@@ -309,11 +309,23 @@ pub struct Call {
     pub dir: String,
     pub timeout: u64,
     pub command: Vec<String>,
+    /// The text of `--reason`: a verifier's doubt for a whole check (R1, R20).
+    pub reason: Option<String>,
+}
+/// The form of a reason (R1, `specs/ap/door.md` R2): 1 to 500 bytes of UTF-8, no NUL, no line feed.
+pub(crate) fn reason_ok(text: &str) -> bool {
+    (1..=500).contains(&text.len()) && !text.bytes().any(|b| b == 0 || b == b'\n')
+}
+/// Whether a command is a whole check (`specs/ap/door.md` R3): the first word `./check` with no
+/// second word, or with the second word `all` or `test`.
+pub(crate) fn whole(command: &[String]) -> bool {
+    command.first().is_some_and(|w| w == "./check")
+        && command.get(1).is_none_or(|w| w == "all" || w == "test")
 }
 fn invalid_input(field: &str) -> Failure {
     fail("invalid_input", field, Value::Null)
 }
-/// `<dir> [--timeout <seconds>] [-- <command> [<arg>...]]` (R1).
+/// `<dir> [--timeout <seconds>] [--reason <text>] [-- <command> [<arg>...]]` (R1).
 pub fn arguments(argv: &[OsString]) -> Result<Call, Failure> {
     let usage = || fail("usage", "args", Value::Null);
     let (first, mut rest) = argv.split_first().ok_or_else(usage)?;
@@ -335,6 +347,21 @@ pub fn arguments(argv: &[OsString]) -> Result<Call, Failure> {
             .ok_or_else(|| invalid_input("timeout"))?;
         rest = more;
     }
+    let mut reason = None;
+    while rest.first().is_some_and(|a| a == "--reason") {
+        // At most once: a second `--reason` is refused by its field, with or without a value.
+        if reason.is_some() {
+            return Err(invalid_input("reason"));
+        }
+        let [_, value, more @ ..] = rest else {
+            return Err(usage());
+        };
+        let text = (value.to_str())
+            .filter(|v| reason_ok(v))
+            .ok_or_else(|| invalid_input("reason"))?;
+        reason = Some(text.to_owned());
+        rest = more;
+    }
     let command = match rest {
         [] => vec!["./check".to_owned()],
         [dash, words @ ..] if dash == "--" && !words.is_empty() => words
@@ -349,6 +376,7 @@ pub fn arguments(argv: &[OsString]) -> Result<Call, Failure> {
         dir: dir.to_owned(),
         timeout,
         command,
+        reason,
     })
 }
 
@@ -684,17 +712,81 @@ pub fn placement(pc: &Pc, probe: &Probe) -> Option<&'static str> {
     }
 }
 
+/// What a command run on this host left (R5, R14, R15): `ap check`'s exit status, whether the command
+/// started, and the seconds it waited for this host's build lock (None where no wait was measured).
+pub(crate) struct Ran {
+    pub exit: i32,
+    pub started: bool,
+    pub lock_wait: Option<f64>,
+}
+/// Seconds to the millisecond.
+fn seconds_of(d: Duration) -> f64 {
+    (d.as_millis() as f64) / 1000.0
+}
+/// The build lock taken in this process (R5): the lock file opened and locked exclusively, polled
+/// until `deadline`, and passed on to the command, which holds it with this process. The wait from
+/// the first try to the lock; None at the deadline; an error when the file cannot be opened or locked.
+fn take_lock(lock: &str, deadline: Instant) -> std::io::Result<Option<(File, Duration)>> {
+    use rustix::fs::{FlockOperation, flock};
+    let file = File::open(lock)?;
+    let asked = Instant::now();
+    loop {
+        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => break,
+            Err(rustix::io::Errno::WOULDBLOCK | rustix::io::Errno::INTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let waited = asked.elapsed();
+    // The command inherits the descriptor, as under `flock <lock>`: the lock lasts while either holds it.
+    rustix::io::fcntl_setfd(&file, rustix::io::FdFlags::empty())?;
+    Ok(Some((file, waited)))
+}
+/// The wait `./check` wrote into the file of `AP_CHECK_LOCK_WAIT_FILE` (R15): one number of seconds
+/// of at least 0, kept to the millisecond; None for anything else.
+fn written_wait(file: &Path) -> Option<f64> {
+    let text = fs::read_to_string(file).ok()?;
+    let v: f64 = text.trim().parse().ok()?;
+    (v.is_finite() && v >= 0.0).then(|| (v * 1000.0).round() / 1000.0)
+}
+/// A directory of this call's own, mode 0700, under the temporary directory.
+fn own_temp_dir() -> Option<Stage> {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("ap-check.{}.{n}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&dir).ok()?;
+    Some(Stage(dir))
+}
+
 /// The command in the worktree on this host (R5), bounded by the deadline (R10).
-fn here(call: &Call, tree: &Tree, deadline: Instant) -> i32 {
+fn here(call: &Call, tree: &Tree, deadline: Instant) -> Ran {
+    let not_started = |exit| Ran {
+        exit,
+        started: false,
+        lock_wait: None,
+    };
     if Instant::now() >= deadline {
-        return 124;
+        return not_started(124);
     }
     let lock = variable("HOST_CARGO_LOCK", DEFAULT_LOCK);
-    let mut argv = call.command.clone();
+    let argv = &call.command;
     // `./check` takes the lock by itself, with any of its arguments; taking it here too would wait on itself.
     let wrapped = argv[0] != "./check" && Path::new(&lock).exists();
+    // A wrapped command's lock is taken in this process, bounded by the deadline, and its wait measured (R5).
+    let mut held = None;
     if wrapped {
-        argv.splice(0..0, ["flock".to_owned(), lock]);
+        match take_lock(&lock, deadline) {
+            Ok(Some(taken)) => held = Some(taken),
+            Ok(None) => return not_started(124),
+            Err(_) => {
+                say("check: the build lock could not be taken");
+                return not_started(127);
+            }
+        }
     }
     let (program, rest) = argv.split_first().unwrap_or((&argv[0], &[]));
     let path = if program.contains('/') && !program.starts_with('/') {
@@ -708,6 +800,15 @@ fn here(call: &Call, tree: &Tree, deadline: Instant) -> i32 {
     match wrapped {
         true => command.env("CHECK_LOCKED", "1"),
         false => command.env_remove("CHECK_LOCKED"),
+    };
+    // The file `./check` writes its wait for the lock into, in a directory of this call's own (R15); a
+    // marker of `./check`'s own is never inherited.
+    let temp = own_temp_dir();
+    let wait_file = temp.as_ref().map(|t| t.0.join("lock-wait"));
+    command.env_remove("CHECK_LOCK_ASKED_MS");
+    match &wait_file {
+        Some(file) => command.env("AP_CHECK_LOCK_WAIT_FILE", file),
+        None => command.env_remove("AP_CHECK_LOCK_WAIT_FILE"),
     };
     // Propagate CHECK_FIXTURE_BASE from TMPDIR when unset so `./check` does not fall back to the
     // read-only build-lock directory inside a worker sandbox (`ap-check-host-fallback-readonly-in-worker`).
@@ -738,11 +839,23 @@ fn here(call: &Call, tree: &Tree, deadline: Instant) -> i32 {
         .stdin(Stdio::null())
         .process_group(0)
         .spawn();
+    let own_wait = held.as_ref().map(|(_, waited)| seconds_of(*waited));
     let Ok(mut child) = child else {
         say("check: the command could not be started");
-        return 127;
+        return Ran {
+            lock_wait: own_wait,
+            ..not_started(127)
+        };
     };
-    wait_until(&Ctx::own(), &mut child, deadline).map_or(124, code)
+    let exit = wait_until(&Ctx::own(), &mut child, deadline).map_or(124, code);
+    let lock_wait = own_wait.or_else(|| wait_file.as_deref().and_then(written_wait));
+    drop(held);
+    drop(temp);
+    Ran {
+        exit,
+        started: true,
+        lock_wait,
+    }
 }
 
 /// Removes the staging directory of one call's payload.
@@ -1108,6 +1221,7 @@ fn record(
     exit: i32,
     probe: Option<&Probe>,
     min_wsl_available_mb: Option<u64>,
+    lock_wait: Option<f64>,
 ) {
     let line = json!({
         "start": stamp(start),
@@ -1126,7 +1240,69 @@ fn record(
         "pc_windows_available_mb": probe.and_then(|p| p.windows_mb),
         "pc_available_mb": probe.map(Probe::available_mb),
         "pc_min_wsl_available_mb": min_wsl_available_mb,
+        "lock_wait_seconds": lock_wait,
     });
+    append(ctx, &line);
+}
+/// What the door knows of a call it closed here or refused and the stage then ran here, and the
+/// stage's report of it (`specs/ap/door.md` R6, R15 of this file).
+pub(crate) struct Reported<'a> {
+    /// The checked request's arrival: the row's end.
+    pub end: SystemTime,
+    pub seconds: f64,
+    pub reason: &'a str,
+    pub dir: &'a str,
+    pub head: Option<String>,
+    pub repository: Option<String>,
+    pub command: &'a [String],
+    pub exit: Option<u8>,
+    pub lock_wait: Option<f64>,
+    pub run: &'a str,
+}
+/// The row of a call the stage ran here under the door, appended by the door from the stage's
+/// report (R15): host `local`, nothing of the PC, `reported_by` `stage`.
+pub(crate) fn record_reported(ctx: &Ctx, r: &Reported) {
+    let start = Duration::try_from_secs_f64(r.seconds)
+        .ok()
+        .and_then(|d| r.end.checked_sub(d))
+        .filter(|t| *t >= SystemTime::UNIX_EPOCH)
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    let line = json!({
+        "start": stamp(start),
+        "end": stamp(r.end),
+        "seconds": r.seconds,
+        "host": "local",
+        "reason": r.reason,
+        "dir": r.dir,
+        "repository": r.repository,
+        "head": r.head,
+        "command": r.command,
+        "exit": r.exit,
+        "pc_cpus": null,
+        "pc_load": null,
+        "pc_wsl_available_mb": null,
+        "pc_windows_available_mb": null,
+        "pc_available_mb": null,
+        "pc_min_wsl_available_mb": null,
+        "lock_wait_seconds": r.lock_wait,
+        "run": r.run,
+        "reported_by": "stage",
+    });
+    append(ctx, &line);
+}
+/// The head and the repository of the door's worktree, each as R2 reads it, each None where it
+/// cannot be read (`specs/ap/door.md` R6).
+pub(crate) fn head_and_repository(ctx: &Ctx, dir: &str) -> (Option<String>, Option<String>) {
+    let head = git(ctx, dir, &["rev-parse", "-q", "--verify", "HEAD^{commit}"])
+        .and_then(line)
+        .filter(|h| is_hex(h));
+    let repository = git(ctx, dir, &["remote", "get-url", "origin"])
+        .and_then(line)
+        .and_then(|u| github(&u));
+    (head, repository)
+}
+/// One line of the checks log; a write that fails is said and changes no exit status (R15).
+fn append(ctx: &Ctx, line: &Value) {
     let path = ctx
         .var("AP_CHECKS_LOG")
         .unwrap_or_else(|| DEFAULT_LOG.to_owned());
@@ -1183,7 +1359,7 @@ pub(crate) fn for_door(
                         let (host, reason) = ("pc", None);
                         let probe = Some(&probe);
                         record(
-                            ctx, start, seconds, host, reason, &tree, call, exit, probe, low,
+                            ctx, start, seconds, host, reason, &tree, call, exit, probe, low, None,
                         );
                     }
                     Ended::Exit(exit)
@@ -1193,15 +1369,6 @@ pub(crate) fn for_door(
         }
     }
 }
-fn on_pc_line(probe: &Probe) -> String {
-    format!(
-        "check: on pc ({} CPUs, load {}, {} MB available)",
-        probe.cpus,
-        probe.load,
-        probe.available_mb()
-    )
-}
-
 pub fn cli(argv: &[OsString]) -> ExitCode {
     let start = SystemTime::now();
     let started = Instant::now();
@@ -1220,41 +1387,24 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         say(&format!("check: on this host ({reason})"));
         here(&call, &tree, deadline)
     };
-    // Inside a stage with limits the PC is reached through the stage's door alone, and the row is
-    // the door's (R20).
+    // Inside a stage with limits the door is asked on every call, and every row is the door's (R20).
     if let Some(at) = std::env::var_os("AP_DOOR").filter(|v| !v.is_empty()) {
-        let exit = match &pc {
-            None => local("no_pc_in_policy"),
-            Some(_) => {
-                let request = json!({"door": 1, "verb": "check", "dir": tree.dir,
-                    "timeout": call.timeout, "command": call.command});
-                let ended = door::ask(Path::new(&at), &request, |stream, bytes| {
-                    let _ = match stream {
-                        door::Stream::Out => std::io::stdout().write_all(bytes),
-                        door::Stream::Err => std::io::stderr().write_all(bytes),
-                    };
-                });
-                match ended {
-                    Some(door::Closing::Exit(exit)) => exit,
-                    Some(door::Closing::Here(reason)) => local(&reason),
-                    Some(door::Closing::Refused(..)) => local("door_refused"),
-                    Some(door::Closing::Ended(_)) | None => local("no_door"),
-                }
-            }
-        };
-        return ExitCode::from(u8::try_from(exit).unwrap_or(1));
+        return under_door(Path::new(&at), &call, &tree, started, local);
     }
     let ctx = Ctx::own();
     let key = digest(tree.dir.as_bytes())[..16].to_owned();
-    let local = |reason: &'static str| ("local", Some(reason), local(reason));
-    let (probe, low, (host, reason, exit)) = match &pc {
+    let local = |reason: &'static str| {
+        let ran = local(reason);
+        ("local", Some(reason), ran.exit, ran.lock_wait)
+    };
+    let (probe, low, (host, reason, exit, lock_wait)) = match &pc {
         None => (None, None, local("no_pc_in_policy")),
         Some(pc) => match place(&ctx, pc, &key, worktree_engine(&ctx, &tree.dir).as_deref()) {
             Place::Here(reason, probe) => (probe, None, local(reason)),
             Place::Pc { probe, head } => {
                 say(&on_pc_line(&probe));
                 match on_pc(&ctx, pc, &call, &tree, &key, head.as_deref(), deadline) {
-                    Ok((exit, low)) => (Some(probe), low, ("pc", None, exit)),
+                    Ok((exit, low)) => (Some(probe), low, ("pc", None, exit, None)),
                     Err(()) => (Some(probe), None, local("pc_lost")),
                 }
             }
@@ -1272,8 +1422,67 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         exit,
         probe.as_ref(),
         low,
+        lock_wait,
     );
     ExitCode::from(u8::try_from(exit).unwrap_or(1))
+}
+/// `ap check` under `AP_DOOR` (R20): one `check` request, whatever the policy says of the PC. The
+/// door ran the command on the PC; or refused a verifier's whole check without a reason, and
+/// nothing runs; or the command runs here, and when the door gave the call an id, the stage's
+/// report of it goes back in one `checked` request, from which the door appends the row.
+fn under_door(
+    at: &Path,
+    call: &Call,
+    tree: &Tree,
+    started: Instant,
+    local: impl Fn(&str) -> Ran,
+) -> ExitCode {
+    let mut request = json!({"door": 1, "verb": "check", "dir": tree.dir,
+        "timeout": call.timeout, "command": call.command});
+    if let Some(reason) = &call.reason {
+        request["reason"] = json!(reason);
+    }
+    let ended = door::ask_call(at, &request, |stream, bytes| {
+        let _ = match stream {
+            door::Stream::Out => std::io::stdout().write_all(bytes),
+            door::Stream::Err => std::io::stderr().write_all(bytes),
+        };
+    });
+    let (reason, id) = match ended {
+        Some((door::Closing::Exit(exit), _)) => {
+            return ExitCode::from(u8::try_from(exit).unwrap_or(1));
+        }
+        Some((door::Closing::Refused(code, field), _)) if code == "reason_required" => {
+            let v = json!({"error": {"code": code, "field": field, "detail": null}});
+            return match writeln!(std::io::stderr(), "{v}") {
+                Ok(()) => ExitCode::from(2),
+                Err(_) => ExitCode::from(4),
+            };
+        }
+        Some((door::Closing::Here(reason), id)) => (reason, id),
+        Some((door::Closing::Refused(..), id)) => ("door_refused".to_owned(), id),
+        Some((door::Closing::Ended(_), _)) | None => ("no_door".to_owned(), None),
+    };
+    let ran = local(&reason);
+    if let Some(id) = id {
+        let report = json!({"door": 1, "verb": "checked", "call": id,
+            "exit": ran.started.then_some(ran.exit),
+            "seconds": seconds_of(started.elapsed()),
+            "lock_wait_seconds": ran.lock_wait});
+        // A report the door does not take changes no exit status.
+        if door::ask(at, &report, |_, _| {}) != Some(door::Closing::Exit(0)) {
+            say("check: the door took no report of this call");
+        }
+    }
+    ExitCode::from(u8::try_from(ran.exit).unwrap_or(1))
+}
+fn on_pc_line(probe: &Probe) -> String {
+    format!(
+        "check: on pc ({} CPUs, load {}, {} MB available)",
+        probe.cpus,
+        probe.load,
+        probe.available_mb()
+    )
 }
 
 #[cfg(test)]

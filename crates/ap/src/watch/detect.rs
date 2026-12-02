@@ -484,6 +484,11 @@ fn pc_line(file: &'static str, line: &str) -> Option<PcReading> {
         let at = start.saturating_add(v["ms"].as_u64()? / 1_000);
         (at, v["exit"].is_i64() || v["exit"].is_u64())
     } else {
+        // A row the door appended from a stage's report is the call its door line already reads:
+        // one call, one reading.
+        if v.get("reported_by").is_some_and(|r| !r.is_null()) {
+            return None;
+        }
         (epoch(v["end"].as_str()?)?, v["host"] == "pc")
     };
     let answered = fixed(&ANSWERED, &v["reason"]);

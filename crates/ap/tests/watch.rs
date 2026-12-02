@@ -3857,6 +3857,62 @@ fn r30_a_door_check_that_fell_back_is_a_reading_and_a_door_fn_is_not() {
 }
 
 // spec: specs/ap/watch.md#R30
+#[test]
+fn r30_a_row_a_stage_reported_is_no_reading_and_its_door_line_is_one() {
+    let mut f = F::quiet();
+    pc_policy(&mut f);
+    f.at(40);
+    let now = f.now();
+    // The door's row of a call the stage ran here after `pc_unreachable`, and the door's lines of it.
+    let mut reported: Value =
+        serde_json::from_str(&checks_line(now - 100, "local", json!("pc_unreachable"))).unwrap();
+    reported["reported_by"] = json!("stage");
+    reported["run"] = json!("/planted/run-9.run.json");
+    reported["lock_wait_seconds"] = json!(0.5);
+    put(&mut f, CHECKS_LOG, &[reported.to_string()]);
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([]), "{v}");
+    // Neither a `checked` line, nor a check refused `reason_required`, nor one closed
+    // `no_pc_in_policy` is a reading; the `check` line of the call is the one.
+    let mut lines = vec![
+        door_line(now - 100, 1_000, json!("checked"), json!(0), Value::Null),
+        door_line(
+            now - 90,
+            10,
+            json!("check"),
+            Value::Null,
+            json!("reason_required"),
+        ),
+        door_line(
+            now - 80,
+            10,
+            json!("check"),
+            Value::Null,
+            json!("no_pc_in_policy"),
+        ),
+    ];
+    put(&mut f, DOOR_LOG, &lines);
+    f.at(41);
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([]), "{v}");
+    lines.push(door_line(
+        now - 101,
+        1_000,
+        json!("check"),
+        Value::Null,
+        json!("pc_unreachable"),
+    ));
+    put(&mut f, DOOR_LOG, &lines);
+    f.at(42);
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([pc_key()]), "{v}");
+    assert_eq!(
+        f.finding(&pc_key())["evidence"],
+        format!("door.jsonl at {}: reason pc_unreachable", utc(now - 100))
+    );
+}
+
+// spec: specs/ap/watch.md#R30
 // spec: specs/ap/watch.md#R7
 #[test]
 fn r30_without_a_reading_of_the_last_60_minutes_an_open_pc_down_is_neither_seen_nor_closed() {
