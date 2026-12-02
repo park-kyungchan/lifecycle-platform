@@ -1973,7 +1973,69 @@ fn r19_a_verifier_runs_the_whole_check_only_for_a_doubt_of_the_gate() {
         include_str!("../src/unit/frames/implementer.md")
             .contains("`ap check <worktree>` runs `./check`")
     );
-    assert!(FIXER.contains("the repository's check through `ap check <worktree>` until it passes"));
+    assert!(FIXER.contains(
+        "the whole `ap check <worktree>`, once a head; run it again only after a commit that changed the head, until it passes"
+    ));
+}
+
+// spec: specs/ap/unit-run.md#R24
+#[test]
+fn r24_an_author_runs_one_full_check_a_head_and_after_a_clean_merge_the_shared_files_tests() {
+    let mut f = F::new();
+    f.steps(&["implement", "repair", "fix", "accept"]);
+    assert_eq!(f.ok().0["state"], "merged");
+    let implementer = include_str!("../src/unit/frames/implementer.md");
+    // In this order: the whole check once a head, the merge, the shared files' tests after a clean
+    // merge or the whole check after a conflict, then the acceptance checks.
+    let order = [
+        "On your committed head with a clean worktree: the whole `ap check <worktree>`, once a head; run it again only after a commit that changed the head, until it passes.",
+        "`git fetch origin`; when `origin/main` is not an ancestor of your head, `git merge origin/main` (no rebase).",
+        "After a merge without a conflict, not the whole check (the gate's CI checks the merged head) but `ap check <worktree> -- cargo test --locked <the tests of the files changed on both sides>`",
+        "After a merge with a conflict, the whole `ap check <worktree>` again on the committed merge.",
+        "- Then each acceptance check of the page, run in the worktree as `AP_BASE=$(git merge-base origin/main HEAD) AP_HEAD=$(git rev-parse HEAD) bash -c '<the check>'`, ends as the page says.",
+    ];
+    let at: Vec<usize> = order
+        .iter()
+        .map(|w| implementer.find(w).unwrap_or_else(|| panic!("{w}: {implementer}")))
+        .collect();
+    assert!(at.windows(2).all(|w| w[0] < w[1]), "{at:?}");
+    assert!(!implementer.contains("and the repository's check again"));
+    assert!(!implementer.contains("the repository's check until it passes"));
+    // The build item keeps every build in `ap check`.
+    let build = implementer
+        .lines()
+        .find(|l| l.starts_with("- Build: "))
+        .unwrap();
+    for words in [
+        "every cargo build or test go through `ap check <worktree>`",
+        "Never call cargo outside `ap check`.",
+    ] {
+        assert!(build.contains(words), "{words}: {build}");
+    }
+    // The fixer's in-order item takes the same rule, in the same order.
+    let item = FIXER
+        .lines()
+        .find(|l| l.starts_with("- Then, in this order: "))
+        .unwrap();
+    let order = [
+        "on your committed head with a clean worktree, the whole `ap check <worktree>`, once a head; run it again only after a commit that changed the head, until it passes;",
+        "`git fetch origin`, and when `origin/main` is not an ancestor of your head, `git merge origin/main`;",
+        "after a merge without a conflict, not the whole check (the gate's CI checks the merged head) but `ap check <worktree> -- cargo test --locked <the tests of the files changed on both sides>`",
+        "after a merge with a conflict, the whole `ap check <worktree>` again on the committed merge;",
+        "each acceptance check of the page as before;",
+        "`git push origin HEAD` as one command of its own;",
+    ];
+    let at: Vec<usize> = order
+        .iter()
+        .map(|w| item.find(w).unwrap_or_else(|| panic!("{w}: {item}")))
+        .collect();
+    assert!(at.windows(2).all(|w| w[0] < w[1]), "{at:?}");
+    assert!(!FIXER.contains("the repository's check through `ap check <worktree>` until it passes"));
+    // The stages read the rule: the implementer's prompt holds its frame, the fixer's its item.
+    let (_, first) = f.launch(1);
+    assert!(first.contains(implementer), "{first}");
+    let (_, fixer) = f.launch(3);
+    assert!(fixer.contains(item), "{fixer}");
 }
 
 // spec: specs/ap/unit-run.md#R4
