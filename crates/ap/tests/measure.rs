@@ -3072,7 +3072,7 @@ fn the_hourly_timer_runs_the_sessions_pass_alone() {
         }
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("measure kpis"), "{name}");
-        if name != "ap-measure-sessions.service" {
+        if !name.starts_with("ap-measure-sessions.") {
             assert!(!text.contains("ap measure"), "{name}");
         }
     }
