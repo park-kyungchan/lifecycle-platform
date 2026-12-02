@@ -2667,7 +2667,11 @@ fn r28_a_run_whose_scope_is_live_is_never_closed() {
             ("run-d", "run_still_active")])})
     );
     assert!(w.closes().is_empty());
-    assert!(["run-a", "run-b", "run-c", "run-d"].iter().all(|k| w.status_of(k) == "running"));
+    assert!(
+        ["run-a", "run-b", "run-c", "run-d"]
+            .iter()
+            .all(|k| w.status_of(k) == "running")
+    );
 }
 
 // spec: specs/ap/work.md#R28
