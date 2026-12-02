@@ -103,6 +103,13 @@ struct Fake {
     auth: Vec<(Vec<String>, u64)>,
     /// The sign-in such a call writes over the account's, by a rename (as the CLI saves one).
     renew: Option<String>,
+    /// Every call of `env … agy --print /usage` (`specs/ap/run-limits.md` R21), with its bound: the
+    /// fake answers it itself and never starts the installed CLI.
+    renewals: Vec<(Vec<String>, u64)>,
+    /// The token such a call writes over the copy in its `HOME`, as the CLI saves a refresh.
+    agy_renew: Option<String>,
+    /// The renewal home as each such call finds it.
+    renew_seen: Vec<RenewSeen>,
     /// The socket of the last listener `network()` made, as `/proc/self/fd` names it
     /// (`socket:[<inode>]`), and whether it answers that the network cannot be made
     /// (`specs/ap/run-limits.md` R17).
@@ -116,6 +123,37 @@ struct Fake {
     /// The units of launches on the PC: `systemctl stop` ends their group as a closed connection
     /// ends the PC's side (a hang-up first, then the kill).
     pc_units: std::collections::BTreeSet<String>,
+}
+/// The renewal home of an `agy` launch as the call `agy --print /usage` finds it
+/// (`specs/ap/run-limits.md` R21): the modes of the copy, of its directory and of the home, the
+/// copy as JSON (null when it is none) and every name under the home.
+struct RenewSeen {
+    file_mode: u32,
+    dir_mode: u32,
+    home_mode: u32,
+    copy: Value,
+    names: Vec<String>,
+}
+/// Every name under `dir`, relative to it, in order, without following a link.
+fn names_under(dir: &Path) -> Vec<String> {
+    let mut found = vec![];
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let path = e.path();
+            found.push(
+                path.strip_prefix(dir)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                todo.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
 }
 /// The credentials directory of the host, which the fake maps to `<t>/credentials`.
 const CREDENTIALS: &str = "/etc/agent-platform/credentials/";
@@ -375,6 +413,9 @@ impl Fake {
             home,
             auth: vec![],
             renew: None,
+            renewals: vec![],
+            agy_renew: None,
+            renew_seen: vec![],
             inode: None,
             network_fails: false,
             way: Arc::new(FakeWay::default()),
@@ -489,6 +530,37 @@ impl System for Fake {
                 let tmp = file.with_extension("tmp");
                 std::fs::write(&tmp, text).unwrap();
                 std::fs::rename(&tmp, &file).unwrap();
+            }
+            return Ok(Reply {
+                success: false,
+                bytes: b"not read\n".to_vec(),
+                stdout: b"not read\n".to_vec(),
+            });
+        }
+        // The renewal of an `agy` token (`specs/ap/run-limits.md` R21): answered here, never by
+        // the CLI; the copy is seen as the call finds it, then the settable token is written.
+        if program == "env" && args.ends_with(&["agy".into(), "--print".into(), "/usage".into()]) {
+            self.renewals.push((args.to_vec(), ms));
+            self.events.push("agy-renew".into());
+            let home = args.iter().find_map(|a| a.strip_prefix("HOME=")).unwrap();
+            let home = PathBuf::from(home);
+            let dir = home.join(".gemini/antigravity-cli");
+            let file = dir.join("antigravity-oauth-token");
+            let mode = |p: &Path| {
+                std::fs::symlink_metadata(p).map_or(0, |m| m.permissions().mode() & 0o7777)
+            };
+            let copy = std::fs::read(&file).ok();
+            self.renew_seen.push(RenewSeen {
+                file_mode: mode(&file),
+                dir_mode: mode(&dir),
+                home_mode: mode(&home),
+                copy: copy
+                    .and_then(|b| serde_json::from_slice(&b).ok())
+                    .unwrap_or(Value::Null),
+                names: names_under(&home),
+            });
+            if let Some(text) = self.agy_renew.clone() {
+                std::fs::write(&file, text).unwrap();
             }
             return Ok(Reply {
                 success: false,
@@ -12546,4 +12618,326 @@ fn v4_bwrap_hardening_ro_skills_corpus_bun_cache_agy_token_and_real_isolation() 
             out.status
         );
     }
+}
+
+// ---- The renewal of an `agy` launch's token (specs/ap/run-limits.md R21) ----------------------
+
+/// The fake's wall clock `offset` seconds from now as `YYYY-MM-DDTHH:MM:SSZ`.
+fn agy_stamp(offset: i64) -> String {
+    let secs = i64::try_from(wall_ms() / 1_000).unwrap() + offset;
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    let (h, mi, se) = (rem / 3_600, rem % 3_600 / 60, rem % 60);
+    format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{se:02}Z")
+}
+/// A synthetic `agy` token: the access token `synthetic-access-<tag>`, the refresh token
+/// `synthetic-refresh-<tag>` and the end `expiry`, inside `token`, with members beside.
+fn agy_token(tag: &str, expiry: &str) -> String {
+    json!({"auth_method": "oauth", "id_token_email": "u@example.invalid",
+        "token": {"access_token": format!("synthetic-access-{tag}"),
+        "refresh_token": format!("synthetic-refresh-{tag}"), "token_type": "Bearer",
+        "expiry": expiry}})
+    .to_string()
+}
+impl Fake {
+    /// An `agy` stage on `g1` under `limits` (scratch `<t>/scratch-<out>`), bound to `timeout`
+    /// seconds, whose account's token (the file `<t>/token` its link names) holds `token`. While
+    /// the stage runs, the fake `agy` copies its derived token `$HOME.agy-token` to
+    /// `bin/seen.agy-token`.
+    fn agy_renewing(&self, out: &str, token: &str, timeout: u64) -> Value {
+        let mut r = self.agy_limited(out);
+        r["limits"]["scratch"] = json!(self.p(&format!("scratch-{out}")));
+        r["timeout_seconds"] = json!(timeout);
+        std::fs::write(self.t.join("token"), token).unwrap();
+        let _ = std::fs::remove_file(self.t.join("bin/seen.agy-token"));
+        self.mode("g1", "script");
+        let script = format!(
+            "cp \"$HOME.agy-token\" {}/seen.agy-token\necho seen\n",
+            self.p("bin")
+        );
+        std::fs::write(self.t.join("bin/script-g1.sh"), script).unwrap();
+        r
+    }
+    /// The derived token the stage saw, as text.
+    fn seen_agy(&self) -> String {
+        self.text("bin/seen.agy-token")
+    }
+    /// The names under `<account>/homes` of `g1` that end with `.renew`.
+    fn renew_homes(&self) -> Vec<String> {
+        names_under(&self.t.join("g1/homes"))
+            .into_iter()
+            .filter(|n| n.ends_with(".renew"))
+            .collect()
+    }
+    /// No byte of any of `secrets` in the answer `v` or the files of `out`.
+    fn no_token(&self, v: &Value, out: &str, secrets: &[&str]) {
+        let mut seen = vec![v.to_string()];
+        for ext in ["", ".run.json", ".stream.jsonl", ".err"] {
+            if let Ok(b) = std::fs::read(self.t.join(format!("{out}{ext}"))) {
+                seen.push(String::from_utf8_lossy(&b).into_owned());
+            }
+        }
+        for text in &seen {
+            for secret in secrets {
+                assert!(!text.contains(secret), "{secret} in {text}");
+            }
+        }
+    }
+}
+
+// spec: specs/ap/run-limits.md#R21
+#[test]
+fn limits_r21_a_token_that_ends_within_the_bound_is_renewed_on_a_copy_before_the_launch() {
+    let mut f = Fake::new();
+    let account = agy_token("a", &agy_stamp(600));
+    let r = f.agy_renewing("x.md", &account, 3_600);
+    f.agy_renew = Some(agy_token("b", &agy_stamp(3_600)));
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!((status, &v["state"]), (0, &json!("ok")), "{v}");
+    let home = v["home"].as_str().unwrap().to_owned();
+    let renew = format!("{home}.renew");
+    // One call, outside the limits, with the caller's kept variables and the renewal home as HOME.
+    assert_eq!(f.renewals.len(), 1);
+    let (words, ms) = &f.renewals[0];
+    assert_eq!(*ms, 60_000);
+    let path = f.env.iter().find(|(k, _)| k == "PATH").unwrap().1.clone();
+    let want: Vec<String> = [
+        "-i".to_owned(),
+        format!("PATH={path}"),
+        "LANG=C.UTF-8".to_owned(),
+        format!("HOME={renew}"),
+        "AGY_CLI_DISABLE_AUTO_UPDATE=1".to_owned(),
+        "agy".to_owned(),
+        "--print".to_owned(),
+        "/usage".to_owned(),
+    ]
+    .into();
+    assert_eq!(words, &want);
+    // At the call: the copy alone, its end past, the account's refresh token, modes 600 and 700.
+    let seen = &f.renew_seen[0];
+    assert_eq!(
+        (seen.file_mode, seen.dir_mode, seen.home_mode),
+        (0o600, 0o700, 0o700)
+    );
+    assert_eq!(
+        seen.names,
+        [
+            ".gemini",
+            ".gemini/antigravity-cli",
+            ".gemini/antigravity-cli/antigravity-oauth-token"
+        ]
+    );
+    assert_eq!(seen.copy["token"]["expiry"], "2000-01-01T00:00:00Z");
+    assert_eq!(seen.copy["token"]["refresh_token"], "synthetic-refresh-a");
+    let mut copy = seen.copy.clone();
+    copy["token"]["expiry"] = Value::Null;
+    let mut was: Value = serde_json::from_str(&account).unwrap();
+    was["token"]["expiry"] = Value::Null;
+    assert_eq!(copy, was);
+    // The stage derives from the renewed copy, without its refresh token.
+    let derived = f.seen_agy();
+    let read: Value = serde_json::from_str(&derived).unwrap();
+    assert_eq!(read["token"]["access_token"], "synthetic-access-b");
+    assert!(!derived.contains("refresh_token"), "{derived}");
+    // Nothing left; the account's token as it was; the renewal came before the launch.
+    assert!(!Path::new(&renew).exists());
+    assert!(!Path::new(&format!("{home}.agy-token")).exists());
+    assert_eq!(f.text("token"), account);
+    let order: Vec<&String> = f
+        .events
+        .iter()
+        .filter(|e| *e == "agy-renew" || *e == "launch")
+        .collect();
+    assert_eq!(order, ["agy-renew", "launch"]);
+    f.no_token(
+        &v,
+        "x.md",
+        &[
+            "synthetic-access-a",
+            "synthetic-refresh-a",
+            "synthetic-access-b",
+            "synthetic-refresh-b",
+        ],
+    );
+}
+
+// spec: specs/ap/run-limits.md#R21
+#[test]
+fn limits_r21_a_token_that_ends_beyond_the_bound_gets_no_renewal() {
+    let mut f = Fake::new();
+    let account = agy_token("a", &agy_stamp(7_200));
+    let r = f.agy_renewing("x.md", &account, 600);
+    f.agy_renew = Some(agy_token("b", &agy_stamp(10_800)));
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!((status, &v["state"]), (0, &json!("ok")), "{v}");
+    assert!(f.renewals.is_empty());
+    assert!(!f.events.iter().any(|e| e == "agy-renew"));
+    assert!(f.renew_homes().is_empty());
+    let derived = f.seen_agy();
+    let read: Value = serde_json::from_str(&derived).unwrap();
+    assert_eq!(read["token"]["access_token"], "synthetic-access-a");
+    assert!(!derived.contains("refresh_token"), "{derived}");
+    assert_eq!(f.text("token"), account);
+}
+
+// spec: specs/ap/run-limits.md#R21
+#[test]
+fn limits_r21_a_renewal_that_fails_leaves_the_launch_as_today() {
+    let mut f = Fake::new();
+    let renewed = [
+        None,
+        Some(agy_token("b", "2000-01-01T00:00:00Z")),
+        Some("not json".to_owned()),
+    ];
+    for (n, text) in renewed.into_iter().enumerate() {
+        let out = format!("x{n}.md");
+        let account = agy_token("a", &agy_stamp(60));
+        let r = f.agy_renewing(&out, &account, 600);
+        f.agy_renew = text;
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!((status, &v["state"]), (0, &json!("ok")), "{n}: {v}");
+        assert_eq!(f.renewals.len(), n + 1);
+        let derived = f.seen_agy();
+        let read: Value = serde_json::from_str(&derived).unwrap();
+        assert_eq!(read["token"]["access_token"], "synthetic-access-a", "{n}");
+        assert!(!derived.contains("refresh_token"), "{n}: {derived}");
+        let home = v["home"].as_str().unwrap();
+        assert!(!Path::new(&format!("{home}.renew")).exists(), "{n}");
+        assert_eq!(f.text("token"), account);
+        f.no_token(
+            &v,
+            &out,
+            &[
+                "synthetic-access-a",
+                "synthetic-refresh-a",
+                "synthetic-access-b",
+            ],
+        );
+    }
+}
+
+// spec: specs/ap/run-limits.md#R21
+#[test]
+fn limits_r21_no_call_for_a_token_without_an_end_or_a_request_without_limits() {
+    let mut f = Fake::new();
+    f.agy_renew = Some(agy_token("b", &agy_stamp(3_600)));
+    // The default `not-a-token` of `agy_home`: no JSON.
+    let mut r = f.agy_limited("n0.md");
+    r["limits"]["scratch"] = json!(f.p("scratch-n0"));
+    let (v, _) = f.run(&r).unwrap();
+    assert_eq!(v["state"], "ok", "{v}");
+    // A token without `expiry`, and one whose end has another form.
+    let no_end =
+        json!({"token": {"access_token": "synthetic-access-a", "refresh_token": "synthetic-refresh-a"}})
+            .to_string();
+    let other = agy_token("a", "2026-12-02 10:00:00");
+    for (n, token) in [no_end, other].iter().enumerate() {
+        let r = f.agy_renewing(&format!("n{}.md", n + 1), token, 600);
+        let (v, _) = f.run(&r).unwrap();
+        assert_eq!(v["state"], "ok", "{v}");
+        let read: Value = serde_json::from_str(&f.seen_agy()).unwrap();
+        assert_eq!(read["token"]["access_token"], "synthetic-access-a");
+    }
+    // An `agy` request without `limits`, its token due: the account's link as today.
+    f.clear("g1");
+    let account = agy_token("a", &agy_stamp(60));
+    let r = f.agy("n3.md");
+    std::fs::write(f.t.join("token"), &account).unwrap();
+    let (v, _) = f.run(&r).unwrap();
+    assert_eq!(v["state"], "ok", "{v}");
+    assert!(v.get("limits").is_none_or(Value::is_null), "{v}");
+    assert!(f.renewals.is_empty());
+    assert!(!f.events.iter().any(|e| e == "agy-renew"));
+    assert!(f.renew_homes().is_empty());
+    assert_eq!(f.text("token"), account);
+}
+
+// spec: specs/ap/run-limits.md#R21
+#[test]
+fn limits_r21_a_leftover_at_the_renewal_home_is_replaced_then_removed() {
+    let mut f = Fake::new();
+    let late = agy_token("a", &agy_stamp(86_400));
+    let (first, _) = f.run(&f.agy_renewing("r0.md", &late, 600)).unwrap();
+    assert_eq!(first["state"], "ok", "{first}");
+    assert!(f.renewals.is_empty());
+    let home = first["home"].as_str().unwrap().to_owned();
+    let renew = format!("{home}.renew");
+    // Outside the renewal home: what a leftover link names, which must stay.
+    let outside = f.t.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("keep"), "keep").unwrap();
+    let leftovers: [&dyn Fn(); 3] = [
+        &|| {
+            std::fs::create_dir_all(format!("{renew}/stale/deep")).unwrap();
+            std::fs::write(format!("{renew}/stale/deep/file"), "stale").unwrap();
+        },
+        &|| std::fs::write(&renew, "stale").unwrap(),
+        &|| std::os::unix::fs::symlink(&outside, &renew).unwrap(),
+    ];
+    let mut earlier = "r0.md".to_owned();
+    for (n, leave) in leftovers.iter().enumerate() {
+        leave();
+        let out = format!("r{}.md", n + 1);
+        let due = agy_token("a", &agy_stamp(60));
+        let r = f.agy_renewing(&out, &due, 600);
+        let r = f.resume(r, &out, &earlier);
+        f.agy_renew = Some(agy_token("b", &agy_stamp(3_600)));
+        let (v, _) = f.run(&r).unwrap();
+        assert_eq!(v["state"], "ok", "{n}: {v}");
+        assert_eq!(v["home"], json!(home));
+        assert_eq!(f.renewals.len(), n + 1);
+        let seen = &f.renew_seen[n];
+        assert_eq!(
+            seen.names,
+            [
+                ".gemini",
+                ".gemini/antigravity-cli",
+                ".gemini/antigravity-cli/antigravity-oauth-token"
+            ],
+            "{n}"
+        );
+        assert_eq!(
+            (seen.file_mode, seen.dir_mode, seen.home_mode),
+            (0o600, 0o700, 0o700)
+        );
+        let read: Value = serde_json::from_str(&f.seen_agy()).unwrap();
+        assert_eq!(read["token"]["access_token"], "synthetic-access-b", "{n}");
+        assert!(std::fs::symlink_metadata(&renew).is_err(), "{n}");
+        earlier = out;
+    }
+    assert_eq!(f.text("outside/keep"), "keep");
+}
+
+// spec: specs/ap/run-limits.md#R21
+#[test]
+fn limits_r21_no_byte_of_a_token_leaves_in_the_answer_or_the_files() {
+    let mut f = Fake::new();
+    let secrets = [
+        "synthetic-access-a",
+        "synthetic-refresh-a",
+        "synthetic-access-b",
+        "synthetic-refresh-b",
+    ];
+    let cases = [
+        Some(agy_token("b", &agy_stamp(3_600))),
+        Some("{\"broken\": \"synthetic-access-b synthetic-refresh-b\"".to_owned()),
+        None,
+    ];
+    for (n, text) in cases.into_iter().enumerate() {
+        let out = format!("s{n}.md");
+        let r = f.agy_renewing(&out, &agy_token("a", &agy_stamp(30)), 3_600);
+        f.agy_renew = text;
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!((status, &v["state"]), (0, &json!("ok")), "{n}: {v}");
+        f.no_token(&v, &out, &secrets);
+    }
+    assert_eq!(f.renewals.len(), 3);
 }
