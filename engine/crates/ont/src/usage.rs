@@ -86,7 +86,7 @@ const SPECS: &[Spec] = &[
         words: &["get"],
         files: &[0],
         form: "get",
-        options: &[],
+        options: &["--sql-store"],
         stdin: true,
         fields: "op?: get|null; id: {object_type:string,namespace:{instance:string,account:string},native_key:string}",
         example: "echo '{\"id\":{\"object_type\":\"task\",\"namespace\":{\"instance\":\"local\",\"account\":\"root\"},\"native_key\":\"demo\"}}' | ont get",
@@ -116,7 +116,7 @@ const SPECS: &[Spec] = &[
         words: &["search"],
         files: &[0],
         form: "search",
-        options: &[],
+        options: &["--sql-store"],
         stdin: true,
         fields: "op?: search|null; object_type: string; where?: filter|null; limit?: null or integer 1-1000; continuation?: null or string from previous result. Filter: eq|ne|lt|le|gt|ge|prefix [property,value], in [property,[values]], unresolved property, all|any|none [filters]",
         example: "echo '{\"object_type\":\"task\",\"limit\":10}' | ont search",
@@ -126,7 +126,7 @@ const SPECS: &[Spec] = &[
         words: &["around"],
         files: &[0],
         form: "around",
-        options: &[],
+        options: &["--sql-store"],
         stdin: true,
         fields: "op?: search_around|null; from: {object_type,where?:filter}; path: 1-3 link names; limit?: 1-1000 (default 100)",
         example: "echo '{\"from\":{\"object_type\":\"hold\"},\"path\":[\"task\"]}' | ont around",
@@ -231,7 +231,8 @@ const SPECS: &[Spec] = &[
 ];
 pub(crate) const OPTIONS: &[(&str, &str)] = &[
     ("--store", "PATH"),
-    ("--now", "U64 (requires --store)"),
+    ("--sql-store", "DIR"),
+    ("--now", "U64 (requires --store or --sql-store)"),
     (
         "--client",
         "NAME: ASCII lowercase letter/digit then lowercase letters/digits/'-', 1-32 bytes",
@@ -326,8 +327,8 @@ mod tests {
     fn usage_and_dispatch_have_the_same_commands_and_options() {
         let help = help(&[]).unwrap_or(Value::Null);
         assert_eq!(help["commands"].as_array().map(Vec::len), Some(SPECS.len()));
-        // Help text budget in bytes, raised from 5500 by 406 bytes when serve was added (2026-11-24).
-        assert!(help.to_string().len() < 5906);
+        // Help text budget in bytes, raised from 5500 by 406 bytes when serve was added (2026-11-24) and by 74 bytes when --sql-store was added.
+        assert!(help.to_string().len() < 5980);
         for spec in SPECS {
             for files in spec.files {
                 let mut words: Vec<String> = spec.words.iter().map(|s| s.to_string()).collect();

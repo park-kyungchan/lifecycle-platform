@@ -1,0 +1,616 @@
+//! `get`, `search` and `around` on the second store core, `ont-sql`
+//! (`specs/ont/read-sql.md`): the readers of the present core run unchanged
+//! over [`SqlRead`], one snapshot of one domain's file a request; candidates
+//! are chosen by SQL over the view `object_<type>`. Added here only:
+//! `history` and `select` in get, `select` in search, `limit: 0`, and the
+//! null rule of search (R11).
+use crate::around::{AroundRequest, AroundSource, MAX_HOPS};
+use crate::get::{GetRequest, GetSource};
+use crate::search::{self, DEFAULT_LIMIT, Filter, MAX_LIMIT, SCAN_LIMIT, SearchRequest};
+use crate::{Answer, Context, Failure, Internal, Refusal};
+use ont_core::schema::{ObjectType, Schema, SchemaPin, SchemaSet, valid_name};
+use ont_core::{Coverage, Id, Knowledge, Observation, Scope};
+use ont_sql::rusqlite::params;
+use ont_sql::{Head, Snapshot, Store};
+use ont_store::schema_mode::{
+    CandidateCondition, HeadAccess, MAX_HISTORY_OBSERVATIONS, SchemaHead, SchemaHistory,
+    SchemaObservation, StoreRefusal,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+/// The default and the largest `history` of a get (R8).
+const MAX_HISTORY: u64 = MAX_HISTORY_OBSERVATIONS as u64;
+/// The most names of one `select` (R9).
+const MAX_SELECT: usize = 64;
+/// The rows of the view one SQL page reads.
+const PAGE: i64 = 256;
+
+/// The get request of the SQL core: `GetRequest` and `history`, `select`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SqlGetRequest {
+    #[serde(default)]
+    op: Option<String>,
+    id: Id,
+    #[serde(default)]
+    history: Option<u64>,
+    #[serde(default)]
+    select: Option<Vec<String>>,
+}
+impl SqlGetRequest {
+    fn parse(bytes: &[u8]) -> Result<Self, Refusal> {
+        let req: Self = crate::cli::parse_request(bytes)?;
+        if req.op.as_deref().is_some_and(|op| op != "get") {
+            return Err(Refusal::input(
+                "invalid_request",
+                "/op",
+                "must be get when non-null",
+            ));
+        }
+        Ok(req)
+    }
+}
+
+/// The search request of the SQL core: `SearchRequest`'s members and `select`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SqlSearchRequest {
+    #[serde(default)]
+    op: Option<String>,
+    object_type: String,
+    #[serde(rename = "where", default)]
+    filter: Option<Filter>,
+    #[serde(default)]
+    limit: Option<u64>,
+    #[serde(default)]
+    continuation: Option<String>,
+    #[serde(default)]
+    select: Option<Vec<String>>,
+}
+impl SqlSearchRequest {
+    fn parse(bytes: &[u8]) -> Result<Self, Refusal> {
+        let value: Value = crate::cli::parse_request(bytes)?;
+        if value
+            .get("op")
+            .and_then(Value::as_str)
+            .is_some_and(|op| op != "search")
+        {
+            return Err(Refusal::input(
+                "invalid_request",
+                "/op",
+                "use search for op search, around for search_around, aggregate for aggregate",
+            ));
+        }
+        crate::cli::parse_request(bytes)
+    }
+}
+
+fn limit_too_large(field: &str, rule: &str) -> Failure {
+    Refusal::input("limit_too_large", field, rule).into()
+}
+
+/// The form of `select` (R9): 1 to 64 distinct names.
+fn check_select_form(select: Option<&[String]>) -> Result<(), Failure> {
+    let Some(names) = select else {
+        return Ok(());
+    };
+    let distinct: BTreeSet<&String> = names.iter().collect();
+    if names.is_empty() || names.len() > MAX_SELECT || distinct.len() != names.len() {
+        return Err(Refusal::input(
+            "invalid_request",
+            "/select",
+            "1 to 64 distinct declared property names",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// A refusal of `ont-sql` as an answer: `store_failure` is internal and
+/// located at the caller, `schema_violation` carries its violations.
+#[track_caller]
+fn sql_err(e: ont_sql::Refusal) -> Failure {
+    match e.code {
+        "store_failure" => {
+            let at = std::panic::Location::caller();
+            Failure::Internal(Internal {
+                code: "store_failure",
+                file: at.file(),
+                line: at.line(),
+            })
+        }
+        "schema_violation" => Refusal::new("schema_violation")
+            .with("violations", json!(e.violations))
+            .into(),
+        code => Refusal::new(code).into(),
+    }
+}
+
+/// Open the directory (R3).
+#[track_caller]
+fn open(dir: &Path) -> Result<Store, Failure> {
+    match Store::open(dir) {
+        Ok(store) => Ok(store),
+        Err(e) if e.code == "store_not_found" => Err(Refusal::new("store_not_found")
+            .with("path", json!(dir.display().to_string()))
+            .into()),
+        Err(e) if e.code == "store_path_is_symlink" => Err(Refusal::input(
+            "store_path_is_symlink",
+            "--sql-store",
+            "the store path, parent directories and adjacent files must not be symbolic links",
+        )
+        .into()),
+        Err(e) => Err(sql_err(e)),
+    }
+}
+
+/// The snapshot of the domain whose schema declares the requested name; none
+/// for a name no installed schema declares (R4).
+#[track_caller]
+fn snapshot<'a>(
+    store: &Store,
+    schema: Option<&'a Schema>,
+) -> Result<Option<(Snapshot, &'a Schema)>, Failure> {
+    match schema {
+        None => Ok(None),
+        Some(schema) => match store.snapshot(&schema.domain) {
+            Ok(snapshot) => Ok(Some((snapshot, schema))),
+            Err(e) => Err(sql_err(e)),
+        },
+    }
+}
+
+/// `get` (R2, R8, R9): the present core's reader over the snapshot.
+pub(crate) fn get(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, Failure> {
+    let req = SqlGetRequest::parse(request)?;
+    let history = match req.history {
+        None => MAX_HISTORY,
+        Some(n) if n > MAX_HISTORY => {
+            return Err(limit_too_large("/history", "integer from 0 to 100"));
+        }
+        Some(n) => n,
+    };
+    check_select_form(req.select.as_deref())?;
+    let store = open(dir)?;
+    let set = store.schema_set();
+    let opened = snapshot(&store, set.schema_of(&req.id.object_type))?;
+    let source = SqlRead {
+        set,
+        source: opened.as_ref().map(|(s, schema)| (s, *schema)),
+        null_rule: false,
+        window: usize::try_from(history.max(1)).unwrap_or(MAX_HISTORY_OBSERVATIONS),
+    };
+    let get = GetRequest {
+        op: req.op.clone(),
+        id: req.id.clone(),
+    };
+    let mut answer = crate::get::read_get(ctx, &get, &source)?;
+    if let Some(names) = req.select.as_deref() {
+        search::check_select(Some(names), |name| {
+            set.properties(&req.id.object_type)
+                .is_some_and(|props| props.contains_key(name))
+        })?;
+        if let Answer::Enveloped { result, .. } = &mut answer {
+            select_observations(result, names);
+        }
+    }
+    Ok(answer)
+}
+
+/// Keep in each observation's `fields` only the members `names` names.
+fn select_observations(result: &mut Value, names: &[String]) {
+    let Some(objects) = result.get_mut("objects").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for view in objects {
+        let Some(observations) = view.get_mut("observations").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for obs in observations {
+            if let Some(Value::Object(fields)) = obs.get_mut("fields") {
+                fields.retain(|name, _| names.iter().any(|n| n == name));
+            }
+        }
+    }
+}
+
+/// `search` (R2, R9, R10, R11): the present core's reader, the null rule on.
+pub(crate) fn search(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, Failure> {
+    let req = SqlSearchRequest::parse(request)?;
+    let limit = match req.limit {
+        None => DEFAULT_LIMIT,
+        Some(n) if n > MAX_LIMIT => {
+            return Err(limit_too_large("/limit", "integer from 1 to 1000"));
+        }
+        Some(n) => n,
+    } as usize;
+    check_select_form(req.select.as_deref())?;
+    let store = open(dir)?;
+    let set = store.schema_set();
+    let schema = set
+        .schema_of(&req.object_type)
+        .or_else(|| set.schema_of_interface(&req.object_type));
+    let opened = snapshot(&store, schema)?;
+    let source = SqlRead {
+        set,
+        source: opened.as_ref().map(|(s, schema)| (s, *schema)),
+        null_rule: true,
+        window: MAX_HISTORY_OBSERVATIONS,
+    };
+    let SqlSearchRequest {
+        op,
+        object_type,
+        filter,
+        limit: given,
+        continuation,
+        select,
+    } = req;
+    let search = SearchRequest {
+        op,
+        object_type,
+        filter,
+        limit: given,
+        continuation,
+    };
+    search::read_search_selected(ctx, &search, select.as_deref(), limit, SCAN_LIMIT, &source)
+}
+
+/// `around` (R2, R10): the present core's reader, ont-store's candidates.
+pub(crate) fn around(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, Failure> {
+    let req = AroundRequest::parse(request)?;
+    if req.limit.unwrap_or(DEFAULT_LIMIT) > MAX_LIMIT {
+        return Err(limit_too_large("/limit", "integer from 1 to 1000"));
+    }
+    if req.path.is_empty() || req.path.len() > MAX_HOPS {
+        return Err(Refusal::input(
+            "invalid_path",
+            "/path",
+            "1 to 3 forward or reverse link names",
+        )
+        .into());
+    }
+    let store = open(dir)?;
+    let set = store.schema_set();
+    let schema = set
+        .schema_of(&req.from.object_type)
+        .or_else(|| set.schema_of_interface(&req.from.object_type));
+    let opened = snapshot(&store, schema)?;
+    let source = SqlRead {
+        set,
+        source: opened.as_ref().map(|(s, schema)| (s, *schema)),
+        null_rule: false,
+        window: MAX_HISTORY_OBSERVATIONS,
+    };
+    crate::around::read_around(ctx, &req, &source)
+}
+
+fn store_refusal(e: ont_sql::Refusal) -> StoreRefusal {
+    StoreRefusal::new(e.code)
+}
+fn store_failure() -> StoreRefusal {
+    StoreRefusal::new("store_failure")
+}
+
+/// One request's reads over one snapshot of one domain's file (R6, R7); with
+/// no snapshot, a source with no head and no candidate.
+pub(crate) struct SqlRead<'a> {
+    set: &'a SchemaSet,
+    source: Option<(&'a Snapshot, &'a Schema)>,
+    /// The null rule of R11 in the candidates and the filter of search.
+    null_rule: bool,
+    /// The newest observations a history keeps (R8), at least 1.
+    window: usize,
+}
+
+/// A row of the view, with what the candidate rule reads.
+struct Row {
+    key: String,
+    scope: Scope,
+    fields: BTreeMap<String, Knowledge>,
+    coverage: Coverage,
+    fresh_until: u64,
+    pin: SchemaPin,
+}
+
+impl SqlRead<'_> {
+    /// The head of `id`, when its namespace is the domain schema's.
+    fn head(&self, id: &Id) -> Result<Option<Head>, StoreRefusal> {
+        let Some((snapshot, schema)) = self.source else {
+            return Ok(None);
+        };
+        if id.namespace != schema.namespace || id.object_type.is_empty() || id.native_key.is_empty()
+        {
+            return Ok(None);
+        }
+        snapshot
+            .head(&id.object_type, &id.native_key)
+            .map_err(store_refusal)
+    }
+
+    /// A stored scope: a `Scope::Domain` of the snapshot's domain.
+    fn scope(raw: &str, schema: &Schema) -> Result<Scope, StoreRefusal> {
+        let scope: Scope = serde_json::from_str(raw).map_err(|_| store_failure())?;
+        match &scope {
+            Scope::Domain { domain, .. } if *domain == schema.domain => Ok(scope),
+            _ => Err(store_failure()),
+        }
+    }
+
+    /// One page of the view `object_<ty>` after `after`, in key order.
+    fn rows(
+        snapshot: &Snapshot,
+        schema: &Schema,
+        ty: &str,
+        after: &str,
+    ) -> Result<Vec<Row>, StoreRefusal> {
+        if !valid_name(ty) {
+            return Err(store_failure());
+        }
+        let sql = format!(
+            "SELECT o._key, o._scope, hd.fields, hi.coverage, hi.fresh_until, hi.schema_version, s.sha256 \
+             FROM \"object_{ty}\" o JOIN heads hd ON hd.sequence=o._sequence \
+             JOIN history hi ON hi.sequence=o._sequence \
+             JOIN schema_installs s ON s.version=hi.schema_version \
+             WHERE o._key > ?1 ORDER BY o._key LIMIT ?2"
+        );
+        let db = |e: ont_sql::rusqlite::Error| match e {
+            ont_sql::rusqlite::Error::SqliteFailure(f, _)
+                if f.code == ont_sql::rusqlite::ErrorCode::DatabaseBusy =>
+            {
+                StoreRefusal::busy()
+            }
+            _ => store_failure(),
+        };
+        let connection = snapshot.connection();
+        let mut stmt = connection.prepare(&sql).map_err(db)?;
+        let raw = stmt
+            .query_map(params![after, PAGE], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, String>(6)?,
+                ))
+            })
+            .map_err(db)?;
+        let mut rows = Vec::new();
+        for r in raw {
+            let (key, scope, fields, coverage, fresh_until, version, sha256) = r.map_err(db)?;
+            rows.push(Row {
+                key,
+                scope: Self::scope(&scope, schema)?,
+                fields: serde_json::from_str(&fields).map_err(|_| store_failure())?,
+                coverage: serde_json::from_value(Value::String(coverage))
+                    .map_err(|_| store_failure())?,
+                fresh_until: u64::try_from(fresh_until).map_err(|_| store_failure())?,
+                pin: SchemaPin {
+                    domain: schema.domain.clone(),
+                    version: u64::try_from(version).map_err(|_| store_failure())?,
+                    sha256,
+                },
+            });
+        }
+        Ok(rows)
+    }
+
+    /// Whether a live head is a candidate for `condition` (R6): exactly the
+    /// heads ont-store's projection lists.
+    fn candidate(
+        &self,
+        ty: &ObjectType,
+        condition: &CandidateCondition,
+        row: &Row,
+        now: u64,
+    ) -> bool {
+        let current = self.set.pin(&row.pin.domain) == Some(&row.pin);
+        let exact = row.coverage == Coverage::Complete && current;
+        let declared = |p: &String| ty.properties.contains_key(p);
+        if declared(&condition.property)
+            && exact
+            && let Some(Knowledge::Value(v)) = row.fields.get(&condition.property)
+        {
+            let have = format!("v{v}");
+            if condition.values.iter().any(|x| format!("v{x}") == have) {
+                return true;
+            }
+        }
+        let nulls = if self.null_rule {
+            search::null_properties(Some(ty), &row.fields)
+        } else {
+            BTreeSet::new()
+        };
+        for p in condition
+            .used
+            .iter()
+            .chain(std::iter::once(&condition.property))
+            .filter(|p| declared(p))
+        {
+            match row.fields.get(p) {
+                Some(Knowledge::Value(_)) => {
+                    if !exact {
+                        return true;
+                    }
+                }
+                _ => {
+                    if condition.absent && !nulls.contains(p) {
+                        return true;
+                    }
+                }
+            }
+        }
+        row.fresh_until < now
+    }
+}
+
+impl GetSource for SqlRead<'_> {
+    fn schema_set(&self) -> &SchemaSet {
+        self.set
+    }
+    fn head_access(&self, id: &Id) -> Result<Option<HeadAccess>, StoreRefusal> {
+        Ok(self.head(id)?.map(|head| HeadAccess {
+            id: id.clone(),
+            scope: head.scope,
+            retracted: head.retracted,
+        }))
+    }
+    /// The folded rows of the object: the newest 100, then the newest
+    /// `window` of those, the head last (R7, R8).
+    fn history(&self, id: &Id) -> Result<Option<SchemaHistory>, StoreRefusal> {
+        let Some((snapshot, _)) = self.source else {
+            return Ok(None);
+        };
+        let Some(head) = self.head(id)? else {
+            return Ok(None);
+        };
+        let rows = snapshot
+            .history(&id.object_type, &id.native_key)
+            .map_err(store_refusal)?;
+        let Some(last) = rows.last() else {
+            return Err(store_failure());
+        };
+        if last.revision != head.revision || last.sequence != head.sequence {
+            return Err(store_failure());
+        }
+        let schema_pin = last.schema.clone();
+        let folded = ont_sql::fold(&rows);
+        let keep = rows
+            .len()
+            .min(MAX_HISTORY_OBSERVATIONS)
+            .min(self.window.max(1));
+        let older = rows.len() - keep;
+        let observations: Vec<SchemaObservation> = rows
+            .iter()
+            .zip(folded)
+            .skip(older)
+            .map(|(row, observation)| SchemaObservation {
+                observation,
+                ingested_at: row.ingested_at,
+                schema_pin: row.schema.clone(),
+            })
+            .collect();
+        if observations.last().map(|o| &o.observation.revision) != Some(&head.revision) {
+            return Err(store_failure());
+        }
+        Ok(Some(SchemaHistory {
+            older_omitted: older as u64,
+            oversized_excluded: 0,
+            id: id.clone(),
+            scope: head.scope,
+            head: head.revision,
+            observations,
+            retracted: head.retracted,
+            schema_pin,
+        }))
+    }
+}
+
+impl AroundSource for SqlRead<'_> {
+    fn schema_set(&self) -> &SchemaSet {
+        self.set
+    }
+    fn head_access(&self, id: &Id) -> Result<Option<HeadAccess>, StoreRefusal> {
+        GetSource::head_access(self, id)
+    }
+    fn candidate_access(
+        &self,
+        ty: &str,
+        condition: Option<&CandidateCondition>,
+        now: u64,
+        limit: usize,
+        after: Option<&Id>,
+        scopes: &[Scope],
+    ) -> Result<Vec<HeadAccess>, StoreRefusal> {
+        if now > ont_store::NEVER_STALE {
+            return Err(StoreRefusal::new("clock_out_of_range"));
+        }
+        let Some((snapshot, schema)) = self.source else {
+            return Ok(Vec::new());
+        };
+        let Some(ty_def) = schema.object_types.get(ty) else {
+            return Err(store_failure());
+        };
+        let mut out = Vec::new();
+        if limit == 0 {
+            return Ok(out);
+        }
+        let mut cursor = after.map(|id| id.native_key.clone()).unwrap_or_default();
+        loop {
+            let rows = Self::rows(snapshot, schema, ty, &cursor)?;
+            let Some(last) = rows.last() else {
+                return Ok(out);
+            };
+            cursor = last.key.clone();
+            for row in rows {
+                if !scopes.iter().any(|s| s.matches(&row.scope)) {
+                    continue;
+                }
+                if let Some(c) = condition
+                    && !self.candidate(ty_def, c, &row, now)
+                {
+                    continue;
+                }
+                out.push(HeadAccess {
+                    id: Id {
+                        object_type: ty.to_string(),
+                        namespace: schema.namespace.clone(),
+                        native_key: row.key,
+                    },
+                    scope: row.scope,
+                    retracted: false,
+                });
+                if out.len() == limit {
+                    return Ok(out);
+                }
+            }
+        }
+    }
+    fn head_after_access(&self, access: &HeadAccess) -> Result<Option<SchemaHead>, StoreRefusal> {
+        if access.retracted {
+            return Ok(None);
+        }
+        let Some((snapshot, _)) = self.source else {
+            return Ok(None);
+        };
+        let Some(head) = self.head(&access.id)? else {
+            return Ok(None);
+        };
+        if head.retracted || head.scope != access.scope {
+            return Ok(None);
+        }
+        let row = snapshot.head_row(&head).map_err(store_refusal)?;
+        let observation = Observation {
+            revision: row.revision,
+            source_revision: row.source_revision,
+            observed_at: row.observed_at,
+            fresh_until: row.fresh_until,
+            change: row.change,
+            supersedes: row.supersedes,
+            coverage: row.coverage,
+            fields: head.fields,
+            lineage: row.lineage,
+        };
+        if observation.validate().is_err() {
+            return Err(store_failure());
+        }
+        Ok(Some(SchemaHead {
+            id: access.id.clone(),
+            scope: head.scope,
+            head: SchemaObservation {
+                observation,
+                ingested_at: row.ingested_at,
+                schema_pin: row.schema.clone(),
+            },
+            retracted: false,
+            schema_pin: row.schema,
+        }))
+    }
+    fn null_rule(&self) -> bool {
+        self.null_rule
+    }
+}

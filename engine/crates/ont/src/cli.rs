@@ -20,7 +20,7 @@ use crate::{
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// What the process prints and returns.
 #[derive(Debug)]
@@ -47,6 +47,8 @@ pub fn parse_request<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, Re
 struct Cli {
     store: PathBuf,
     store_given: bool,
+    /// `--sql-store DIR`: `get`, `search` and `around` read the second core.
+    sql_store: Option<PathBuf>,
     now: Option<u64>,
     version: bool,
     help: bool,
@@ -79,6 +81,7 @@ fn parse_args(args: &[String]) -> Result<Cli, Refusal> {
     let mut cli = Cli {
         store: PathBuf::from(DEFAULT_STORE),
         store_given: false,
+        sql_store: None,
         now: None,
         version: false,
         help: false,
@@ -112,6 +115,11 @@ fn parse_args(args: &[String]) -> Result<Cli, Refusal> {
             "--store" => {
                 cli.store = PathBuf::from(it.next().ok_or_else(|| invalid_argument("--store"))?);
                 cli.store_given = true;
+            }
+            "--sql-store" => {
+                cli.sql_store = Some(PathBuf::from(
+                    it.next().ok_or_else(|| invalid_argument("--sql-store"))?,
+                ));
             }
             "--now" => {
                 let v = it.next().ok_or_else(|| invalid_argument("--now"))?;
@@ -262,6 +270,22 @@ pub fn execute(op: Op, request: &[u8], ctx: &Context) -> Result<Answer, Failure>
     }
 }
 
+/// `get`, `search` and `around` on the second store core under `dir`
+/// (`specs/ont/read-sql.md` R2); any other operation is `invalid_argument` at
+/// `--sql-store`.
+pub fn execute_sql(op: Op, request: &[u8], ctx: &Context, dir: &Path) -> Result<Answer, Failure> {
+    match op {
+        Op::Get => crate::sql::get(ctx, request, dir),
+        Op::Search => crate::sql::search(ctx, request, dir),
+        Op::Around => crate::sql::around(ctx, request, dir),
+        _ => Err(crate::usage::invalid(
+            "--sql-store",
+            "option must be used with its command listed by ont help",
+        )
+        .into()),
+    }
+}
+
 /// Take the member `role` out of an action request object before the
 /// request struct parses the rest: the role is a [`Context`] member. A
 /// request that is not a strict JSON object is returned unchanged, so its
@@ -362,6 +386,16 @@ fn dispatch(cli: &Cli, stdin: impl Read, ctx: &Context) -> Result<Answer, Failur
         .into());
     }
     use crate::usage::Command::*;
+    if let Some(dir) = &cli.sql_store {
+        let op = match command {
+            Get => Op::Get,
+            Search => Op::Search,
+            Around => Op::Around,
+            // `check_options` refused every other command above.
+            _ => return Err(invalid_argument("--sql-store").into()),
+        };
+        return execute_sql(op, &read_request(stdin)?, ctx, dir);
+    }
     match command {
         SchemaCheck => {
             let file = &cli.command[2];
@@ -582,7 +616,17 @@ pub fn run(args: &[String], stdin: impl Read, real_uid: u32, effective_uid: u32)
     if read_only && writes(&cli) {
         return render(Err(read_only_refusal().into()), 0);
     }
-    if cli.now.is_some() && !cli.store_given {
+    if cli.store_given && cli.sql_store.is_some() {
+        return render(
+            Err(crate::usage::invalid(
+                "--sql-store",
+                "use --store PATH or --sql-store DIR, not both",
+            )
+            .into()),
+            0,
+        );
+    }
+    if cli.now.is_some() && !cli.store_given && cli.sql_store.is_none() {
         return render(
             Err(Refusal::input(
                 "now_requires_store",
@@ -663,7 +707,8 @@ pub fn run(args: &[String], stdin: impl Read, real_uid: u32, effective_uid: u32)
 fn capture_name<'a>(cli: &'a Cli, ctx: &Context) -> Option<crate::log::CaptureName<'a>> {
     use crate::log::CaptureName as Name;
     use crate::usage::Command::*;
-    if ctx.read_only {
+    // A call on the second store core is not captured (R29).
+    if ctx.read_only || cli.sql_store.is_some() {
         return None;
     }
     match crate::usage::resolve(&cli.command).ok()? {

@@ -12,13 +12,14 @@
 //! logic): such an object is excluded and counted in `unresolved_excluded`.
 //! At most 10,000 admitted candidate heads are scanned per request, else `result_too_large`;
 //! retracted heads are never scanned.
+use crate::around::AroundSource;
 use crate::get::OneObject;
 use crate::principal::Principal;
 use crate::refusal::{open_store, st};
 use crate::{Answer, Context, Failure, Refusal, internal};
 use ont_core::schema::{InterfaceDef, PropertyType, ScalarType, Schema};
 use ont_core::{Id, Knowledge, Object, Output, Query, Response};
-use ont_store::schema_mode::{CandidateCondition, SchemaHead, SchemaRead};
+use ont_store::schema_mode::{CandidateCondition, SchemaHead};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::cmp::Ordering;
@@ -289,6 +290,22 @@ fn compare(a: &Value, b: &Value) -> Option<Ordering> {
 }
 
 pub(crate) fn eval(f: &Filter, fields: &BTreeMap<String, Knowledge>) -> Tri {
+    eval_null(f, fields, &BTreeSet::new())
+}
+
+/// `eval` with the properties in `nulls` known to hold no value
+/// (`specs/ont/read-sql.md` R11): a comparison of one is false, `ne` and
+/// `unresolved` are true. With an empty `nulls` it answers as `eval`.
+pub(crate) fn eval_null(
+    f: &Filter,
+    fields: &BTreeMap<String, Knowledge>,
+    nulls: &BTreeSet<String>,
+) -> Tri {
+    if let Some(p) = leaf_property(f)
+        && nulls.contains(p)
+    {
+        return Tri::from(matches!(f, Filter::Ne(..) | Filter::Unresolved(_)));
+    }
     let value_of = |p: &str| match fields.get(p) {
         Some(Knowledge::Value(v)) => Some(v),
         _ => None,
@@ -316,7 +333,7 @@ pub(crate) fn eval(f: &Filter, fields: &BTreeMap<String, Knowledge>) -> Tri {
         Filter::All(v) => {
             let mut out = Tri::True;
             for child in v {
-                match eval(child, fields) {
+                match eval_null(child, fields, nulls) {
                     Tri::False => return Tri::False,
                     Tri::Unknown => out = Tri::Unknown,
                     Tri::True => {}
@@ -327,7 +344,7 @@ pub(crate) fn eval(f: &Filter, fields: &BTreeMap<String, Knowledge>) -> Tri {
         Filter::Any(v) => {
             let mut out = Tri::False;
             for child in v {
-                match eval(child, fields) {
+                match eval_null(child, fields, nulls) {
                     Tri::True => return Tri::True,
                     Tri::Unknown => out = Tri::Unknown,
                     Tri::False => {}
@@ -335,7 +352,73 @@ pub(crate) fn eval(f: &Filter, fields: &BTreeMap<String, Knowledge>) -> Tri {
             }
             out
         }
-        Filter::NoneOf(v) => eval(&Filter::Any(v.clone()), fields).not(),
+        Filter::NoneOf(v) => eval_null(&Filter::Any(v.clone()), fields, nulls).not(),
+    }
+}
+
+/// The property a leaf filter reads; `None` for `all`, `any` and `none`.
+fn leaf_property(f: &Filter) -> Option<&String> {
+    match f {
+        Filter::Eq(p, _)
+        | Filter::Ne(p, _)
+        | Filter::In(p, _)
+        | Filter::Lt(p, _)
+        | Filter::Le(p, _)
+        | Filter::Gt(p, _)
+        | Filter::Ge(p, _)
+        | Filter::Prefix(p, _)
+        | Filter::Unresolved(p) => Some(p),
+        Filter::All(_) | Filter::Any(_) | Filter::NoneOf(_) => None,
+    }
+}
+
+/// The properties of a head that are null under R11 of
+/// `specs/ont/read-sql.md`: the properties its own Ontology-owned type
+/// declares optional that are not members of its fields.
+pub(crate) fn null_properties(
+    ty: Option<&ont_core::schema::ObjectType>,
+    fields: &BTreeMap<String, Knowledge>,
+) -> BTreeSet<String> {
+    match ty {
+        Some(t) if t.owner == ont_core::schema::Owner::Ontology => t
+            .properties
+            .iter()
+            .filter(|(name, def)| !def.required && !fields.contains_key(*name))
+            .map(|(name, _)| name.clone())
+            .collect(),
+        _ => BTreeSet::new(),
+    }
+}
+
+/// Refuse a `select` name the type (or interface) does not declare
+/// (`specs/ont/read-sql.md` R9), at the first such index.
+pub(crate) fn check_select(
+    select: Option<&[String]>,
+    declared: impl Fn(&str) -> bool,
+) -> Result<(), Failure> {
+    let Some(names) = select else {
+        return Ok(());
+    };
+    match names.iter().position(|n| !declared(n)) {
+        Some(i) => Err(Refusal::input(
+            "undeclared_property",
+            &format!("/select/{i}"),
+            "select names properties the requested object type or interface declares",
+        )
+        .into()),
+        None => Ok(()),
+    }
+}
+
+/// Keep in each row's `head.fields` only the members `select` names.
+fn apply_select(objects: &mut [Value], select: Option<&[String]>) {
+    let Some(names) = select else {
+        return;
+    };
+    for row in objects {
+        if let Some(Value::Object(fields)) = row.get_mut("head").and_then(|h| h.get_mut("fields")) {
+            fields.retain(|name, _| names.iter().any(|n| n == name));
+        }
     }
 }
 
@@ -469,7 +552,21 @@ pub(crate) fn read_search(
     req: &SearchRequest,
     limit: usize,
     scan_limit: usize,
-    tx: &SchemaRead<'_>,
+    tx: &dyn AroundSource,
+) -> Result<Answer, Failure> {
+    read_search_selected(ctx, req, None, limit, scan_limit, tx)
+}
+
+/// `read_search` with the `select` of the second store core
+/// (`specs/ont/read-sql.md` R9): its names are checked after the type is
+/// admitted and the filter checked, before the continuation is decoded.
+pub(crate) fn read_search_selected(
+    ctx: &Context,
+    req: &SearchRequest,
+    select: Option<&[String]>,
+    limit: usize,
+    scan_limit: usize,
+    tx: &dyn AroundSource,
 ) -> Result<Answer, Failure> {
     let set = tx.schema_set();
     let principal = Principal::bind(set)?;
@@ -477,7 +574,7 @@ pub(crate) fn read_search(
     if set.schema_of(&req.object_type).is_none()
         && let Some(schema) = set.schema_of_interface(&req.object_type)
     {
-        return read_interface_search(ctx, req, limit, scan_limit, tx, &principal, schema);
+        return read_interface_search(ctx, req, select, limit, scan_limit, tx, &principal, schema);
     }
     // A type that does not exist and one the principal may not read look the
     // same, before anything else about the request is judged.
@@ -503,6 +600,10 @@ pub(crate) fn read_search(
         checker.walk(f, 0)?;
     }
     let used = checker.used;
+    check_select(select, |name| {
+        set.properties(&req.object_type)
+            .is_some_and(|props| props.contains_key(name))
+    })?;
     let after = match &req.continuation {
         None => None,
         Some(token) => {
@@ -546,7 +647,10 @@ pub(crate) fn read_search(
                 .map(encode_continuation)
         })
         .flatten();
-    let Page { basis, objects, .. } = page;
+    let Page {
+        basis, mut objects, ..
+    } = page;
+    apply_select(&mut objects, select);
     Ok(answer(set, schema, revision, objects, basis, continuation))
 }
 
@@ -592,9 +696,9 @@ fn answer(
 /// The rows of one search, over one object type or the implementing types
 /// of an interface: the row limit, the scan budget and the basis count across
 /// every type scanned.
-struct Page<'a, 'b, 'c> {
+struct Page<'a, 'c> {
     ctx: &'a Context,
-    tx: &'a SchemaRead<'b>,
+    tx: &'a dyn AroundSource,
     admission: &'a ont_core::Admission<'c>,
     revision: u64,
     filter: Option<&'a Filter>,
@@ -605,7 +709,7 @@ struct Page<'a, 'b, 'c> {
     basis: Basis,
     objects: Vec<Value>,
 }
-impl Page<'_, '_, '_> {
+impl Page<'_, '_> {
     /// Scan the heads of `object_type` after `after`; `true` when the row
     /// limit is reached and another admitted candidate exists.
     fn scan(
@@ -623,6 +727,7 @@ impl Page<'_, '_, '_> {
             ont_core::schema::Owner::Source(s) => Some(s.clone()),
             ont_core::schema::Owner::Ontology => None,
         });
+        let null_rule = tx.null_rule();
         let basis = &mut self.basis;
         let objects = &mut self.objects;
         let mut cursor = after;
@@ -726,16 +831,20 @@ impl Page<'_, '_, '_> {
                 if partial {
                     basis.partial += 1;
                 }
-                let used_resolved = self
-                    .used
-                    .iter()
-                    .all(|p| matches!(obs.fields.get(p), Some(Knowledge::Value(_))));
+                let nulls = if null_rule {
+                    null_properties(ty, &obs.fields)
+                } else {
+                    BTreeSet::new()
+                };
+                let used_resolved = self.used.iter().all(|p| {
+                    matches!(obs.fields.get(p), Some(Knowledge::Value(_))) || nulls.contains(p)
+                });
                 if !used_resolved {
                     basis.used_unresolved = true;
                 }
                 let verdict = match self.filter {
                     None => Tri::True,
-                    Some(f) => eval(f, &obs.fields),
+                    Some(f) => eval_null(f, &obs.fields, &nulls),
                 };
                 match verdict {
                     Tri::False => {}
@@ -787,12 +896,14 @@ fn decode_interface_continuation(token: &str) -> Option<(String, String, String)
 /// A search whose `object_type` names an interface (read.md R105): the heads
 /// of the implementing types the principal reads, type after type in byte
 /// order, under one row limit, one scan budget and one basis.
+#[allow(clippy::too_many_arguments)]
 fn read_interface_search(
     ctx: &Context,
     req: &SearchRequest,
+    select: Option<&[String]>,
     limit: usize,
     scan_limit: usize,
-    tx: &SchemaRead<'_>,
+    tx: &dyn AroundSource,
     principal: &Principal,
     schema: &Schema,
 ) -> Result<Answer, Failure> {
@@ -809,6 +920,12 @@ fn read_interface_search(
         checker.walk(f, 0)?;
     }
     let used = checker.used;
+    check_select(select, |name| {
+        schema
+            .interfaces
+            .get(&req.object_type)
+            .is_some_and(|i| i.properties.contains_key(name))
+    })?;
     let resume = match &req.continuation {
         None => None,
         Some(token) => Some(
@@ -872,7 +989,10 @@ fn read_interface_search(
             })
         })
         .flatten();
-    let Page { basis, objects, .. } = page;
+    let Page {
+        basis, mut objects, ..
+    } = page;
+    apply_select(&mut objects, select);
     Ok(answer(set, schema, revision, objects, basis, continuation))
 }
 
