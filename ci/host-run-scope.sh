@@ -427,7 +427,8 @@ sys.exit(oct(os.stat(f).st_mode & 0o777) != "0o600" or len(lines) != 3
   ln -s "$ap" "$v/bin/ap"
   printf '#!/bin/sh\necho "$*" >> "%s/tailscale.calls"\nexit 1\n' "$t" > "$v/bin/tailscale"
   for p in "$home/.ssh" "$home/.config/gh" /etc/shadow /etc/agent-platform/credentials /var/lib/ontology-platform \
-    /var/lib/tailscale /run "$t/acctB" "$home/.claude" "$home/.config/rclone/rclone.conf" \
+    /var/lib/tailscale /run/systemd/private /run/user /run/dbus /run/docker.sock /run/containerd /run/tailscale \
+    /run/systemd/transient /run/systemd/journal "$t/acctB" "$home/.claude" "$home/.config/rclone/rclone.conf" \
     "$home/.config/tailscale-oauth.env" "$home/.config/herdr/herdr.sock" "$home/.codex/auth.json" \
     "$home/.google_authenticator" /etc/ssh/ssh_host_ed25519_key /docker/hindsight/.env /var/backups \
     /etc/monarx-agent.conf; do echo "$p"; done > "$v/bin/paths"
@@ -438,6 +439,7 @@ sid=; prev=; for a in "$@"; do case "$prev" in --session-id|--resume) sid=$a ;; 
 printf '{"type":"system","subtype":"init","session_id":"%s","mcp_servers":[]}\n' "$sid"
 here=$(cd "$(dirname "$0")" && pwd)
 seen=; while read -r p; do { test -e "$p" || test -L "$p"; } && seen="$seen $p"; done < "$here/paths"
+runs="$(ls -A /run 2> /dev/null | tr '\n' ' ')/$(ls -A /run/systemd 2> /dev/null | tr '\n' ' ')"
 uid=$(tr -s ' \t' ' ' < /proc/self/uid_map | sed 's/^ //')
 eff=$(awk '/^CapEff/ {print $2}' /proc/self/status); bnd=$(awk '/^CapBnd/ {print $2}' /proc/self/status)
 unshare --user true > /dev/null 2>&1 && ns=made || ns=failed
@@ -448,7 +450,7 @@ echo '{}' | ont describe > /dev/null 2>&1 && ont=0 || ont=nonzero
 ap unit run view-probe-unit < /dev/null > /dev/null 2>&1 && run=0 || run=nonzero
 HOST_CARGO_LOCK="$TMPDIR/view.lock" ap check "$PWD" -- true > /dev/null 2> "$TMPDIR/check.err"; crc=$?
 c=$(tr '\n' '|' < "$TMPDIR/check.err" | tr -d '"\\')
-said="seen:$seen; uid_map $uid; CapEff $eff; CapBnd $bnd; userns $ns; system_bus_socket $bus; ont describe $ont; ap unit run $run; door $door; check $crc $c"
+said="seen:$seen; run $runs; uid_map $uid; CapEff $eff; CapBnd $bnd; userns $ns; system_bus_socket $bus; ont describe $ont; ap unit run $run; door $door; check $crc $c"
 printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"%s","session_id":"%s","usage":{"input_tokens":1,"output_tokens":1},"permission_denials":[]}\n' "$said" "$sid"
 VIEW
   chmod 0755 "$v/bin/claude" "$v/bin/tailscale"
@@ -460,8 +462,12 @@ VIEW
   echo "     view: $ans"
   host_map=$(tr -s ' \t' ' ' < /proc/self/uid_map | sed 's/^ //')
   { [ "$rc" -eq 0 ] && [[ "$ans" == "seen:; "* ]]; } \
-    && ok "view: none of the must-not-see paths exists in the stage's view (~/.ssh, ~/.config/gh, /etc/shadow, /etc/agent-platform/credentials, /var/lib/ontology-platform, /run, the other account, ...)" \
+    && ok "view: none of the must-not-see paths exists in the stage's view (~/.ssh, ~/.config/gh, /etc/shadow, /etc/agent-platform/credentials, /var/lib/ontology-platform, /run/systemd/private, /run/user, /run/dbus, the other account, ...)" \
     || bad "view: paths seen: rc=$rc ${ans%%;*} $(tail -c 400 "$t/view.err")"
+  # Of /run the view holds only the marker that systemd is init (R16 (b)): /run/systemd/system.
+  [[ "$ans" == *"; run systemd /system ; uid_map "* ]] \
+    && ok "view: /run holds only systemd, and /run/systemd only system" \
+    || bad "view: /run: ${ans#*; run }"
   { [[ "$ans" == *"; uid_map "* ]] && [[ "$ans" != *"; uid_map $host_map;"* ]] \
     && [[ "$ans" == *"; CapEff 0000000000000000; CapBnd 0000000000000000; userns failed;"* ]]; } \
     && ok "view: its uid_map is not the host's, CapEff and CapBnd are zero, and unshare --user fails" \

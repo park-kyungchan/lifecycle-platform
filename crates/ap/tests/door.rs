@@ -388,6 +388,19 @@ impl Fake {
         if hold {
             fs::write(t.join("bin/wait"), "").unwrap();
         }
+        // With `limits`, `env.AP_BUN_CACHE` names an absent path unless the request names one, so
+        // the view holds no Bun cache of R16 (m) whether or not the host's default exists.
+        let mut r = r;
+        let absent = json!(t.join("absent-bun-cache"));
+        if r.get("limits").is_some() {
+            match r.get_mut("env") {
+                None => r["env"] = json!({"AP_BUN_CACHE": absent}),
+                Some(Value::Object(env)) => {
+                    env.entry("AP_BUN_CACHE").or_insert(absent);
+                }
+                Some(_) => {}
+            }
+        }
         let handle = std::thread::spawn(move || {
             let mut f = self;
             let result = ap::run::execute(&mut f, &r);
@@ -490,6 +503,12 @@ impl System for Fake {
         self.groups.insert(unit.clone(), child.id());
         self.alive.insert(unit);
         Ok(child)
+    }
+    /// The fake is the service manager (its `launch` and its `systemctl`), so the stage's calls
+    /// do not depend on whether systemd is the init of the host the test runs on (a stage's view
+    /// of this host, or a runner).
+    fn units(&self) -> bool {
+        true
     }
     fn home(&self) -> Option<PathBuf> {
         Some(self.t.join("home"))

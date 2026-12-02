@@ -615,6 +615,11 @@ fn related(a: &str, b: &str) -> bool {
 }
 /// The top directories beside `/usr` that R16 (b) places, each as a link or a directory.
 const VIEW_TOP: [&str; 4] = ["/bin", "/lib", "/lib64", "/sbin"];
+/// The marker that systemd is the host's init and the host's control groups, each read-only when
+/// it exists (R16 (b)): so a check in the stage that asks whether systemd is init or reads its own
+/// control group runs as on the host. Nothing else of `/run` or `/sys`: `/run/systemd/private`, the
+/// manager's socket, stays out of the view, so the stage still starts no unit.
+const VIEW_INIT: [&str; 2] = ["/run/systemd/system", "/sys/fs/cgroup"];
 /// The names of `/etc` a stage sees, in this order (R16 (c)); no other name of `/etc`.
 const VIEW_ETC: &[&str] = &[
     "passwd",
@@ -745,9 +750,10 @@ fn bun_cache_shown(
     (!barred(p, path) && !barred(&r_str, &resolved)).then(|| p.to_owned())
 }
 /// The stage's root, built from nothing (R16): a `/tmp` of its own, `/usr` and its links, the
-/// fixed names of `/etc`, the toolchain and skills of the home, the CLI's program, the build lock,
-/// the working directory with its Git directories, the door, the policy file, the state of `gh`
-/// when `show` names it, the reference corpus and offline bun cache when present.
+/// marker of systemd as init and the control groups, the fixed names of `/etc`, the toolchain and
+/// skills of the home, the CLI's program, the build lock, the working directory with its Git
+/// directories, the door, the policy file, the state of `gh` when `show` names it, the reference
+/// corpus and offline bun cache when present.
 fn view(
     q: &Request,
     l: &Limits,
@@ -763,6 +769,9 @@ fn view(
             words if words.first().is_some_and(|w| w == "--ro-bind") => v.bind(p, p),
             words => v.words.extend(words),
         }
+    }
+    for p in VIEW_INIT {
+        v.bind_present(p);
     }
     for name in VIEW_ETC {
         v.bind_present(&format!("/etc/{name}"));
