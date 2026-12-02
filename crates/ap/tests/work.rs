@@ -1548,12 +1548,15 @@ fn r19_the_only_effects_and_no_call_of_a_test_reaches_the_real_service_manager()
         assert_eq!(v["started"], json!([]));
         let calls = std::fs::read_to_string(&log).unwrap();
         let lines: Vec<&str> = calls.lines().collect();
-        assert_eq!(lines.len(), 2, "{calls}");
+        assert_eq!(lines.len(), 3, "{calls}");
         assert!(lines[0].starts_with("ont search --store "));
         assert_eq!(
             lines[1],
             "systemctl list-units --all --plain --no-legend aptest-*"
         );
+        // The search of the `running` runs (R28), which finds none: no close.
+        assert!(lines[2].starts_with("ont search --store "));
+        assert_eq!(v["runs"], json!({"closed": [], "kept": [], "left": 0}));
         // The refusals and skips of the command make no call at all.
         std::fs::remove_file(&log).unwrap();
     } else {
