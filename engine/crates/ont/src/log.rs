@@ -24,28 +24,43 @@ const CHUNK: u64 = 65_536;
 const PAGE: usize = 256;
 const CONTINUATION_PREFIX: &str = "l1:";
 
+/// The file `name` beside the store: the store's directory, or the current
+/// directory when the store path has none.
+fn beside(store: &Path, name: &str) -> PathBuf {
+    match store.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.join(name),
+        _ => PathBuf::from(name),
+    }
+}
+
 /// The file of refusal records beside the store.
 pub fn refusals_path(store: &Path) -> PathBuf {
-    match store.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.join("refusals.jsonl"),
-        _ => PathBuf::from("refusals.jsonl"),
-    }
+    beside(store, "refusals.jsonl")
 }
 
 /// Append one line to `refusals.jsonl` under an exclusive lock on
 /// `refusals.jsonl.lock`. Returns whether it was written; a failure is
 /// silent, so the refusal's answer never changes.
 pub(crate) fn append_refusal(store: &Path, line: &str) -> bool {
+    append_line(store, "refusals.jsonl", line)
+}
+
+/// Append one line to the file `name` beside the store under an exclusive
+/// lock on `<name>.lock`: both opened without following a link and created
+/// 0600; nothing is written to a file of another mode or owner. An
+/// incomplete last line gets its newline first. Returns whether it was
+/// written; every failure is silent.
+fn append_line(store: &Path, name: &str, line: &str) -> bool {
     use std::io::Write;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-    let path = refusals_path(store);
+    let path = beside(store, name);
     let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC).bits() as i32;
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
         .mode(0o600)
         .custom_flags(flags)
-        .open(path.with_file_name("refusals.jsonl.lock"));
+        .open(beside(store, &format!("{name}.lock")));
     let Ok(lock) = lock else { return false };
     if rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).is_err() {
         return false;
@@ -80,6 +95,269 @@ pub(crate) fn append_refusal(store: &Path, line: &str) -> bool {
     bytes.extend_from_slice(line.as_bytes());
     bytes.push(b'\n');
     file.write_all(&bytes).is_ok()
+}
+
+/// The capture switch beside the store (`specs/ont/log.md` "Capture").
+const CAPTURE_SWITCH: &str = "capture.on";
+/// The capture file beside the store; its lock is `capture.jsonl.lock`.
+const CAPTURE_FILE: &str = "capture.jsonl";
+/// The bytes of the switch file that are read.
+const CAPTURE_SWITCH_BYTES: u64 = 4_096;
+/// A full capture line longer than this loses its `request` and `answer`.
+const CAPTURE_MAX_LINE: usize = 1_048_576;
+
+/// Where rule (c) of the capture's domain finds the name a request names
+/// (`specs/ont/log.md` R28).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum CaptureName<'a> {
+    /// `object_type`, among the object types.
+    ObjectType,
+    /// `id.object_type`, among the object types.
+    Id,
+    /// `action_type`, among the action types.
+    ActionType,
+    /// The function's name, given by the command (`fn <name>`) or else the
+    /// request's `name`, among the functions.
+    Function(Option<&'a str>),
+    /// `view`, among the views.
+    View,
+    /// The operation names nothing rule (c) reads.
+    Unnamed,
+}
+
+/// One capturable call while the switch is on (`specs/ont/log.md`
+/// "Capture"): started just before the request is read, finished with the
+/// built answer. Nothing in it can change an answer.
+pub(crate) struct Capture {
+    store: PathBuf,
+    domains: std::collections::BTreeSet<String>,
+    entry: &'static str,
+    operation: String,
+    started: std::time::Instant,
+}
+
+/// The installed schema set, opened at most once per line.
+struct Installed<'a> {
+    store: &'a Path,
+    set: Option<Option<SchemaSet>>,
+}
+impl Installed<'_> {
+    fn get(&mut self) -> Option<&SchemaSet> {
+        let store = self.store;
+        self.set
+            .get_or_insert_with(|| {
+                let mut opened = open_store(store, false).ok()?;
+                opened.schema_set().ok().cloned()
+            })
+            .as_ref()
+    }
+}
+
+/// The domains a switch file names; none when its text cannot be opened,
+/// read or decoded.
+fn switch_domains(path: &Path) -> std::collections::BTreeSet<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC).bits() as i32)
+        .open(path);
+    let mut bytes = Vec::new();
+    let read = opened.and_then(|f| f.take(CAPTURE_SWITCH_BYTES).read_to_end(&mut bytes));
+    match (read, String::from_utf8(bytes)) {
+        (Ok(_), Ok(text)) => text
+            .split('\n')
+            .map(|l| l.trim_matches(|c: char| c.is_ascii_whitespace()))
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => Default::default(),
+    }
+}
+
+/// Bytes as JSON, or else as a JSON string of their lossy UTF-8 text.
+fn json_or_text(bytes: &[u8]) -> Value {
+    serde_json::from_slice(bytes)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(bytes).into_owned()))
+}
+
+/// The domain of a call, by the first rule that applies (R27).
+fn capture_domain(
+    answer: &Value,
+    request: &Value,
+    name: CaptureName<'_>,
+    installed: &mut Installed<'_>,
+) -> Option<String> {
+    if let Some(Value::Object(schema)) = answer.get("schema")
+        && schema.len() == 1
+        && let Some(domain) = schema.keys().next()
+    {
+        return Some(domain.clone());
+    }
+    if let Some(Value::String(domain)) = request.get("domain") {
+        return Some(domain.clone());
+    }
+    let text = |key: &str| request.get(key).and_then(Value::as_str);
+    let wanted = match name {
+        CaptureName::ObjectType => text("object_type"),
+        CaptureName::Id => request
+            .get("id")
+            .and_then(|id| id.get("object_type"))
+            .and_then(Value::as_str),
+        CaptureName::ActionType => text("action_type"),
+        CaptureName::Function(given) => given.or_else(|| text("name")),
+        CaptureName::View => text("view"),
+        CaptureName::Unnamed => None,
+    }?;
+    let set = installed.get()?;
+    let mut declaring = set
+        .pins()
+        .keys()
+        .filter_map(|domain| set.schema(domain))
+        .filter(|schema| match name {
+            CaptureName::ObjectType | CaptureName::Id => schema.object_types.contains_key(wanted),
+            CaptureName::ActionType => schema.action_types.contains_key(wanted),
+            CaptureName::Function(_) => schema.functions.contains_key(wanted),
+            CaptureName::View => schema.views.get(wanted).is_some(),
+            CaptureName::Unnamed => false,
+        });
+    let first = declaring.next()?;
+    if declaring.next().is_some() {
+        return None;
+    }
+    Some(first.domain.clone())
+}
+
+/// The schema pin of the domain: the answer's envelope entry, else the
+/// installed one, else null (R24).
+fn capture_schema(answer: &Value, domain: &str, installed: &mut Installed<'_>) -> Value {
+    if let Some(entry) = answer.get("schema").and_then(|s| s.get(domain)) {
+        let member = |key: &str| entry.get(key).cloned().unwrap_or(Value::Null);
+        return json!({"sha256":member("sha256"),"version":member("version")});
+    }
+    match installed.get().and_then(|set| set.pin(domain)) {
+        Some(pin) => json!({"sha256":pin.sha256,"version":pin.version}),
+        None => Value::Null,
+    }
+}
+
+/// The text of a full line, or of its stand-in without `request` and
+/// `answer` when it is over the bound (R26).
+fn full_line(mut line: Map<String, Value>) -> Option<String> {
+    let text = serde_json::to_string(&line).ok()?;
+    if text.len() <= CAPTURE_MAX_LINE {
+        return Some(text);
+    }
+    line.insert("request".into(), Value::Null);
+    line.insert("answer".into(), Value::Null);
+    line.insert("omitted_bytes".into(), json!(text.len()));
+    serde_json::to_string(&line).ok()
+}
+
+impl Capture {
+    /// The one `lstat` of the switch: `None` while it is off (not a regular
+    /// file, or not there). Nothing else is done while it is off.
+    pub(crate) fn start(store: &Path, entry: &'static str, operation: String) -> Option<Self> {
+        let switch = beside(store, CAPTURE_SWITCH);
+        let meta = std::fs::symlink_metadata(&switch).ok()?;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        Some(Self {
+            store: store.to_path_buf(),
+            domains: switch_domains(&switch),
+            entry,
+            operation,
+            started: std::time::Instant::now(),
+        })
+    }
+
+    /// The request bytes an entry received, as the line records them.
+    pub(crate) fn request(bytes: &[u8]) -> Value {
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            return json!({});
+        }
+        json_or_text(bytes)
+    }
+
+    /// Finish a process call: its answer is its stdout line, or for an
+    /// internal failure the object MCP builds from its stderr.
+    pub(crate) fn finish_outcome(
+        self,
+        stdin: &[u8],
+        outcome: &crate::cli::Outcome,
+        name: CaptureName<'_>,
+    ) {
+        let answer = if outcome.stdout.is_empty() {
+            json!({"status":"internal","code":outcome.stderr.trim()}).to_string()
+        } else {
+            outcome.stdout.trim_end_matches('\n').to_string()
+        };
+        self.finish(Self::request(stdin), &answer, outcome.code, name);
+    }
+
+    /// Append the line of one call; a line that cannot be built or written
+    /// is dropped.
+    pub(crate) fn finish(self, request: Value, answer: &str, exit: i32, name: CaptureName<'_>) {
+        let elapsed_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let answer = json_or_text(answer.as_bytes());
+        let mut installed = Installed {
+            store: &self.store,
+            set: None,
+        };
+        let domain = capture_domain(&answer, &request, name, &mut installed);
+        let listed = domain.as_ref().filter(|d| self.domains.contains(*d));
+        let text = match listed {
+            None => serde_json::to_string(
+                &json!({"domain":domain,"entry":self.entry,"operation":self.operation}),
+            )
+            .ok(),
+            Some(domain) => {
+                let schema = capture_schema(&answer, domain, &mut installed);
+                let mut line = Map::new();
+                line.insert("answer".into(), answer);
+                line.insert("at".into(), json!(crate::cli::now_seconds()));
+                line.insert("domain".into(), json!(domain));
+                line.insert("elapsed_ms".into(), json!(elapsed_ms));
+                line.insert("entry".into(), json!(self.entry));
+                line.insert("exit".into(), json!(exit));
+                line.insert("operation".into(), json!(self.operation));
+                line.insert("request".into(), request);
+                line.insert("schema".into(), schema);
+                full_line(line)
+            }
+        };
+        if let Some(text) = text {
+            append_line(&self.store, CAPTURE_FILE, &text);
+        }
+    }
+}
+
+/// A reader that passes each read through unchanged and keeps a copy of the
+/// bytes read: the process entry's standard input while the switch is on.
+pub(crate) struct CaptureTee<R> {
+    inner: R,
+    bytes: Vec<u8>,
+}
+impl<R> CaptureTee<R> {
+    pub(crate) fn new(inner: R) -> Self {
+        Self {
+            inner,
+            bytes: Vec::new(),
+        }
+    }
+    pub(crate) fn copied(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+impl<R: std::io::Read> std::io::Read for CaptureTee<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if let Some(read) = buf.get(..n) {
+            self.bytes.extend_from_slice(read);
+        }
+        Ok(n)
+    }
 }
 
 /// The request of `ont log` and `ont_log`.
@@ -633,6 +911,63 @@ mod tests {
         assert_eq!(r["scan_limited"], false);
         assert_eq!(r["continuation"], "l1:a4");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capture_requests_and_switch_text() {
+        // spec: specs/ont/log.md#R15
+        // spec: specs/ont/log.md#R20
+        assert_eq!(Capture::request(b" \n\t"), json!({}));
+        assert_eq!(Capture::request(b""), json!({}));
+        assert_eq!(Capture::request(br#"{"a":1}"#), json!({"a":1}));
+        assert_eq!(Capture::request(b"{not json"), json!("{not json"));
+        assert_eq!(Capture::request(b"\xff{"), json!("\u{fffd}{"));
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("ont-capture-unit-{}-{nonce}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let switch = dir.join("capture.on");
+        let domains = |bytes: &[u8]| {
+            let _ = std::fs::write(&switch, bytes);
+            switch_domains(&switch).into_iter().collect::<Vec<_>>()
+        };
+        assert_eq!(domains(b" one \n\n\ttwo\r\n  \n"), ["one", "two"]);
+        assert!(domains(b"one\n\xff\n").is_empty());
+        let mut long = vec![b' '; 4_096];
+        long.extend_from_slice(b"\nbeyond\n");
+        assert!(domains(&long).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capture_a_line_over_its_bound_omits_request_and_answer() {
+        // spec: specs/ont/log.md#R26
+        // spec: specs/ont/log.md#R19
+        let line = |size: usize| {
+            let mut line = Map::new();
+            line.insert("answer".into(), json!("a".repeat(size)));
+            line.insert("at".into(), json!(1));
+            line.insert("domain".into(), json!("d"));
+            line.insert("request".into(), json!({"z":1,"b":2}));
+            line
+        };
+        let small = full_line(line(10)).unwrap_or_default();
+        assert_eq!(
+            small,
+            r#"{"answer":"aaaaaaaaaa","at":1,"domain":"d","request":{"b":2,"z":1}}"#
+        );
+        let big = line(CAPTURE_MAX_LINE);
+        let full = serde_json::to_string(&big).unwrap_or_default();
+        let text = full_line(big).unwrap_or_default();
+        let value: Value = serde_json::from_str(&text).unwrap_or_default();
+        assert_eq!(
+            value,
+            json!({"answer":null,"at":1,"domain":"d","request":null,"omitted_bytes":full.len()})
+        );
+        assert!(full.len() > CAPTURE_MAX_LINE);
     }
 
     #[test]

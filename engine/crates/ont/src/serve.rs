@@ -1027,6 +1027,11 @@ fn process_connection(
             if body.iter().all(u8::is_ascii_whitespace) {
                 body = b"{}".to_vec();
             }
+            // The capture (`specs/ont/log.md` "Capture"): the request as
+            // read, before its role is taken out.
+            let capture = crate::log::Capture::start(&config.store, "serve", head.path.clone())
+                .map(|capture| (capture, crate::log::Capture::request(&body)));
+            let name = capture_name(v1_op);
 
             let mut ctx = Context::new(config.store.clone(), now);
             ctx.client = attr.client;
@@ -1070,19 +1075,35 @@ fn process_connection(
                 }
             };
             let outcome = render(result, now);
-            match outcome.code {
-                0 => Some(HttpResponse::json(
-                    200,
-                    "OK",
-                    outcome.stdout.trim_end_matches('\n').to_string(),
-                )),
-                2 => Some(HttpResponse::json(
+            let response = match outcome.code {
+                0 => {
+                    HttpResponse::json(200, "OK", outcome.stdout.trim_end_matches('\n').to_string())
+                }
+                2 => HttpResponse::json(
                     400,
                     "Bad Request",
                     outcome.stdout.trim_end_matches('\n').to_string(),
-                )),
-                _ => Some(HttpResponse::internal(outcome.stderr.trim_end())),
+                ),
+                _ => HttpResponse::internal(outcome.stderr.trim_end()),
+            };
+            if let Some((capture, request)) = capture {
+                capture.finish(request, &response.body, outcome.code, name);
             }
+            Some(response)
         }
+    }
+}
+
+/// Where the capture finds the name a `/v1/*` request names
+/// (`specs/ont/log.md` R28).
+fn capture_name(op: V1Op) -> crate::log::CaptureName<'static> {
+    use crate::log::CaptureName as Name;
+    match op {
+        V1Op::Describe | V1Op::Search | V1Op::Aggregate => Name::ObjectType,
+        V1Op::Get => Name::Id,
+        V1Op::Render => Name::View,
+        V1Op::Fn => Name::Function(None),
+        V1Op::ActionValidate | V1Op::ActionApply => Name::ActionType,
+        V1Op::Around | V1Op::Log | V1Op::ActionList => Name::Unnamed,
     }
 }

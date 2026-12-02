@@ -1734,3 +1734,141 @@ fn http_framing_header_limit_concurrency_cap_and_panic_containment() {
     // Clean shutdown drains and returns Ok(())
     srv.stop();
 }
+
+/// The lines of `capture.jsonl` beside the store of `t` (none when absent).
+fn capture_lines(t: &Temp) -> Vec<Value> {
+    std::fs::read_to_string(t.path("capture.jsonl"))
+        .map(|s| {
+            s.lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+fn capture_server(t: &Temp) -> RunningServer {
+    let fn_prog = t.write_script("echo_fn.sh", "cat >/dev/null; echo '{\"echoed\":\"yes\"}'");
+    t.install_schema(&synthetic_schema(&fn_prog));
+    RunningServer::start(
+        Config {
+            store: t.store(),
+            now: Some(NOW),
+            client: String::new(),
+        },
+        MockResolver::ok("ts:alice@example.com", "laptop-1"),
+    )
+}
+fn capture_on(t: &Temp) {
+    let domain = synthetic_schema("")["domain"].as_str().unwrap().to_string();
+    std::fs::write(t.path("capture.on"), format!("{domain}\n")).unwrap();
+}
+
+#[test]
+fn capture_a_v1_get_has_entry_serve_and_the_same_response() {
+    // spec: specs/ont/log.md#R31
+    // spec: specs/ont/log.md#R18
+    let t = Temp::new("cap1");
+    let srv = capture_server(&t);
+    let create = json!({
+        "action_type": "create_item",
+        "parameters": {"title": "alpha", "status": "open"},
+        "request_id": "cap-item-1"
+    });
+    let r = http_req(
+        srv.addr,
+        "POST",
+        "/v1/action/apply",
+        &[],
+        create.to_string().as_bytes(),
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    let request = json!({"id": r.json()["result"]["edits"][0]["id"].clone()});
+    let off = http_req(
+        srv.addr,
+        "POST",
+        "/v1/get",
+        &[],
+        request.to_string().as_bytes(),
+    );
+    assert_eq!(off.status, 200, "{}", off.body);
+    assert!(capture_lines(&t).is_empty());
+    capture_on(&t);
+    let on = http_req(
+        srv.addr,
+        "POST",
+        "/v1/get",
+        &[],
+        request.to_string().as_bytes(),
+    );
+    assert_eq!(
+        (on.status, &on.headers, &on.body),
+        (off.status, &off.headers, &off.body)
+    );
+    srv.stop();
+    let lines = capture_lines(&t);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let line = &lines[0];
+    assert_eq!(line["entry"], "serve");
+    assert_eq!(line["operation"], "/v1/get");
+    assert_eq!(line["domain"], synthetic_schema("")["domain"]);
+    assert_eq!(line["exit"], 0);
+    assert_eq!(line["request"], request);
+    assert_eq!(line["answer"], on.json());
+    assert_eq!(line["schema"]["version"], 1);
+}
+
+#[test]
+fn capture_a_tools_call_over_http_has_entry_serve() {
+    // spec: specs/ont/log.md#R30
+    // spec: specs/ont/log.md#R18
+    let t = Temp::new("cap2");
+    let srv = capture_server(&t);
+    let call = json!({"jsonrpc":"2.0","id":7,"method":"tools/call",
+        "params":{"name":"ont_search","arguments":{"object_type":"item"}}})
+    .to_string();
+    let off = http_req(srv.addr, "POST", "/mcp", &[], call.as_bytes());
+    assert_eq!(off.status, 200, "{}", off.body);
+    assert_eq!(off.json()["result"]["isError"], false, "{}", off.body);
+    assert!(capture_lines(&t).is_empty());
+    capture_on(&t);
+    let on = http_req(srv.addr, "POST", "/mcp", &[], call.as_bytes());
+    assert_eq!(
+        (on.status, &on.headers, &on.body),
+        (off.status, &off.headers, &off.body)
+    );
+    srv.stop();
+    let lines = capture_lines(&t);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let line = &lines[0];
+    assert_eq!(line["entry"], "serve");
+    assert_eq!(line["operation"], "ont_search");
+    assert_eq!(line["domain"], synthetic_schema("")["domain"]);
+    assert_eq!(line["exit"], 0);
+    assert_eq!(line["request"], json!({"object_type":"item"}));
+}
+
+#[test]
+fn capture_a_forbidden_call_writes_nothing() {
+    // spec: specs/ont/log.md#R31
+    let t = Temp::new("cap3");
+    let fn_prog = t.write_script("echo_fn.sh", "cat >/dev/null; echo '{}'");
+    t.install_schema(&synthetic_schema(&fn_prog));
+    capture_on(&t);
+    let resolver = MockResolver::ok("ts:alice@example.com", "laptop-1");
+    resolver.set(Err("not a tailnet peer".to_string()));
+    let srv = RunningServer::start(
+        Config {
+            store: t.store(),
+            now: Some(NOW),
+            client: String::new(),
+        },
+        resolver,
+    );
+    let r = http_req(srv.addr, "POST", "/v1/get", &[], b"{}");
+    assert_eq!(r.status, 403, "{}", r.body);
+    let r = http_req(srv.addr, "POST", "/v1/absent", &[], b"{}");
+    srv.stop();
+    assert_eq!(r.status, 403, "{}", r.body);
+    for name in ["capture.jsonl", "capture.jsonl.lock"] {
+        assert!(std::fs::symlink_metadata(t.path(name)).is_err(), "{name}");
+    }
+}

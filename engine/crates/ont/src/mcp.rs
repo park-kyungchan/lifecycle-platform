@@ -423,7 +423,7 @@ impl<'a> Server<'a> {
             Some(v @ Value::Object(_)) => v.clone(),
             Some(_) => return invalid(id),
         };
-        let (text, is_error) = self.call(tool.op, &arguments);
+        let (text, is_error) = self.call(tool.op, name, &arguments);
         rpc_result(
             id,
             json!({"content":[{"type":"text","text":text}],"isError":is_error}),
@@ -431,18 +431,48 @@ impl<'a> Server<'a> {
     }
 
     /// One tool call: the operation of the subcommand, rendered as the
-    /// subcommand renders it. Returns the `text` and `isError`. A panic is
-    /// contained here and answered as an internal failure of this call.
-    fn call(&self, op: ToolOp, arguments: &Value) -> (String, bool) {
+    /// subcommand renders it. Returns the `text` and `isError`. The capture
+    /// (`specs/ont/log.md` "Capture") records every return of the call,
+    /// except while the server only reads.
+    fn call(&self, op: ToolOp, tool: &str, arguments: &Value) -> (String, bool) {
+        let capture = if self.config.read_only {
+            None
+        } else {
+            let entry = if self.remote.is_some() {
+                "serve"
+            } else {
+                "mcp"
+            };
+            crate::log::Capture::start(&self.config.store, entry, tool.to_string())
+        };
+        let (text, is_error, exit) = self.answer(op, arguments);
+        if let Some(capture) = capture {
+            capture.finish(arguments.clone(), &text, exit, capture_name(op));
+        }
+        (text, is_error)
+    }
+
+    /// The answer of one tool call: the `text`, `isError` and the exit code
+    /// the subcommand returns or would return. A panic is contained here and
+    /// answered as an internal failure of this call.
+    fn answer(&self, op: ToolOp, arguments: &Value) -> (String, bool, i32) {
         let now = self.config.now.unwrap_or_else(now_seconds);
         if self.remote.is_some() && matches!(op, ToolOp::Read(Op::Index)) {
             let outcome = render(Err(Refusal::new("operation_not_served").into()), now);
-            return (outcome.stdout.trim_end_matches('\n').to_string(), true);
+            return (
+                outcome.stdout.trim_end_matches('\n').to_string(),
+                true,
+                outcome.code,
+            );
         }
         if self.config.read_only && matches!(op, ToolOp::Apply | ToolOp::Read(Op::Index)) {
             // Before any store is opened and before any refusal is recorded.
             let outcome = render(Err(crate::read_only_refusal().into()), now);
-            return (outcome.stdout.trim_end_matches('\n').to_string(), true);
+            return (
+                outcome.stdout.trim_end_matches('\n').to_string(),
+                true,
+                outcome.code,
+            );
         }
         let mut ctx = Context::new(self.config.store.clone(), now);
         ctx.read_only = self.config.read_only;
@@ -542,7 +572,7 @@ impl<'a> Server<'a> {
             Ok(o) => o,
             Err(loc) => {
                 let text = json!({"status":"internal","code":format!("panic@{loc}")});
-                return (text.to_string(), true);
+                return (text.to_string(), true, 1);
             }
         };
         let is_error = outcome.code != 0;
@@ -570,9 +600,26 @@ impl<'a> Server<'a> {
                 refusal = refusal.with("retry_with_smaller_limit", json!(true));
             }
             let outcome = render(Err(Failure::Refused(refusal)), now);
-            return (outcome.stdout.trim_end_matches('\n').to_string(), true);
+            return (
+                outcome.stdout.trim_end_matches('\n').to_string(),
+                true,
+                outcome.code,
+            );
         }
-        (text, is_error)
+        (text, is_error, outcome.code)
+    }
+}
+
+/// Where the capture finds the name a tool's arguments name
+/// (`specs/ont/log.md` R28).
+fn capture_name(op: ToolOp) -> crate::log::CaptureName<'static> {
+    use crate::log::CaptureName as Name;
+    match op {
+        ToolOp::Read(Op::Describe | Op::SetRead) => Name::ObjectType,
+        ToolOp::Read(Op::Get) => Name::Id,
+        ToolOp::Read(Op::Fn) => Name::Function(None),
+        ToolOp::Validate | ToolOp::Apply => Name::ActionType,
+        ToolOp::Read(_) | ToolOp::ListActions => Name::Unnamed,
     }
 }
 
