@@ -197,6 +197,30 @@ Read the state in `last.json` or the journal (`r.get("pc")`: `host`, `target`, `
 
 The user's own account on the PC is never pushed to from the VPS; the user updates their own `ap` and `ont` binaries by running `scripts/pc-pull.sh` directly on the PC (`specs/ap/deliver.md` R64).
 
+## The PC: checks only
+
+The user let the local PC take `ap check` again (request `act-rq-8b0e561d`), and only that: the hold `act-rq-447e57f0` on host `pc` keeps every stage and every look off the PC until the user says otherwise. So `host/etc/agent-platform/policy.json` keeps `hosts.pc` (`ssh`, `work` and `busy_load`) and has no `hosts.pc.stages`. The member `stages` as it was, to put back word for word inside `hosts.pc`:
+
+```json
+"stages": {
+ "ssh": "apstage@ap-stages",
+ "work": "/home/apstage/work/ap-stages"
+}
+```
+
+The readers of such a policy, none of them changed for the hold:
+
+- `ap check` and its door (`specs/ap/check.md` R4, R16, R20) place a check on the PC when the PC answers and is free, else here, as before.
+- A look of `ap run` (`specs/ap/run.md` R57, R58) runs here with the reason `no_pc_in_policy`.
+- A verifier round of `ap unit run` (`specs/ap/unit-run.md` R45) asks for no `host` `pc` and reads no `capacity`: its look runs here.
+- Delivery (`specs/ap/deliver.md` R60 to R63): the host request's member `pc` stays, so delivery still pushes `ont` to the PC checks account (section "The PC checks engine").
+
+The way back, when the user says looks may run on the PC:
+
+1. A unit puts `stages` above back into `hosts.pc` of `host/etc/agent-platform/policy.json`; `ap policy check host/etc/agent-platform/policy.json` exits 0 on its head.
+2. After its merge, delivery installs the policy (section "The configuration files"); read back `/etc/agent-platform/policy.json`.
+3. The Lead lifts the hold on host `pc`.
+
 ## A Lead's call
 
 A Lead's install and a Lead's rollback take the host's request with `by` and `reason` added (and `rollback: true` for a rollback):

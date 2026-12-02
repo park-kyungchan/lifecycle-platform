@@ -60,13 +60,17 @@
   "permission_mode": "auto",
   "models": [
    "opus",
-   "gemini-4-argon-high",
    "fable",
    "gemini-4-neon-high",
    "gemini-4-neon-xhigh"
   ],
   "directory": "/var/lib/agent-platform/reviews",
   "task": "workspace-strategy-reassessment-20261109"
+ },
+ "writer": {
+  "model": "opus",
+  "effort": "high",
+  "permission_mode": "auto"
  },
  "units": {
   "directory": "/var/lib/agent-platform/units",
@@ -134,11 +138,7 @@
   "pc": {
    "ssh": "apcheck@ap-checks",
    "work": "/home/apcheck/work/ap-checks",
-   "busy_load": 1.0,
-   "stages": {
-    "ssh": "apstage@ap-stages",
-    "work": "/home/apstage/work/ap-stages"
-   }
+   "busy_load": 1.0
   }
  },
  "api": {
@@ -222,7 +222,7 @@
     "small": {
      "implementer": [
       "claude",
-      "sonnet"
+      "opus"
      ],
      "verifier": [
       "claude",
@@ -288,7 +288,7 @@
     "small": {
      "implementer": [
       "claude",
-      "sonnet"
+      "opus"
      ],
      "verifier": [
       "claude",
@@ -298,7 +298,7 @@
     "large": {
      "implementer": [
       "claude",
-      "sonnet"
+      "opus"
      ],
      "verifier": [
       "claude",
@@ -310,7 +310,7 @@
     "small": {
      "implementer": [
       "claude",
-      "sonnet"
+      "opus"
      ],
      "verifier": [
       "claude",
@@ -320,7 +320,7 @@
     "large": {
      "implementer": [
       "claude",
-      "sonnet"
+      "opus"
      ],
      "verifier": [
       "claude",
@@ -332,7 +332,7 @@
     "small": {
      "implementer": [
       "claude",
-      "sonnet"
+      "opus"
      ],
      "verifier": [
       "claude",
@@ -342,7 +342,7 @@
     "large": {
      "implementer": [
       "claude",
-      "sonnet"
+      "opus"
      ],
      "verifier": [
       "claude",
