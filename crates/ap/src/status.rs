@@ -272,6 +272,20 @@ fn subject_of(f: &Value) -> Option<(&str, &str)> {
 fn names_of(f: &Value, kind: &str, key: &str) -> bool {
     subject_of(f) == Some((kind, key))
 }
+/// Whether the finding `f` belongs to the intent `key`, whose units `named` tells: its subject is the intent
+/// or one of its units, or it was planned into them, its `intent` the intent or its `unit` one of its units
+/// (R14, R46).
+fn belongs(f: &Value, key: &str, named: impl Fn(&str) -> bool) -> bool {
+    let subject = subject_of(f)
+        .is_some_and(|(t, k)| (t == "intent" && k == key) || (t == "unit" && named(k)));
+    let planned =
+        f["unit"]["native_key"].as_str().is_some_and(&named) || f["intent"]["native_key"] == key;
+    subject || planned
+}
+/// Whether the finding `f` is open with a severity of `act` or `urgent` (R28, R46).
+fn severe(f: &Value) -> bool {
+    f["state"] == "open" && (f["severity"] == "act" || f["severity"] == "urgent")
+}
 fn hold_row((k, f): &Found) -> Value {
     let subject = subject_of(f);
     let named = |kind: &str| subject.filter(|s| s.0 == kind).map(|s| s.1);
@@ -509,15 +523,11 @@ fn intent_in_full(
     mine.retain(|(_, u)| u["intent"]["native_key"] == key);
     sort_units(&mut mine);
     let names: Vec<&String> = mine.iter().map(|u| &u.0).collect();
-    let mut findings = open_findings(s, store)?;
-    let planned = |f: &Found| {
-        f.1["intent"]["native_key"] == key
-            || f.1["unit"]["native_key"]
-                .as_str()
-                .is_some_and(|u| names.iter().any(|n| *n == u))
-    };
-    findings.retain(|f| f.1["state"] == "open" || planned(f));
+    let named = |u: &str| names.iter().any(|n| *n == u);
+    let (mut findings, others): (Vec<Found>, Vec<Found>) =
+        (open_findings(s, store)?.into_iter()).partition(|f| belongs(&f.1, key, named));
     sort_findings(&mut findings);
+    let elsewhere = others.iter().filter(|f| severe(&f.1)).count();
     let mut reviews = list(s, store, "review", "plan_reviews", vec![eq("kind", "plan")])?;
     reviews.retain(|(_, r)| r["intent"]["native_key"] == key);
     reviews.sort_by_key(|(k, r)| (Reverse(text(&r["started_at"]).to_owned()), k.clone()));
@@ -530,6 +540,7 @@ fn intent_in_full(
     holds.sort_by_key(|h| !here(h));
     v["units"] = mine.iter().map(|u| unit_row(u, true)).collect();
     v["findings"] = findings.iter().map(finding_row).collect();
+    v["findings_elsewhere"] = json!(elsewhere);
     v["plan_reviews"] = reviews.iter().map(|(k, r)| json!({"review": k, "head": r["head"], "round": r["round"],
         "status": r["status"], "verdict": r["verdict"], "started_at": r["started_at"], "closed_at": r["closed_at"]})).collect();
     v["holds"] = holds
@@ -807,14 +818,8 @@ fn brief_block(
     unit.extend(capped("unit", entries, CAP_UNITS - 1));
 
     // The findings of the intent, newest first, and how many others of severity act or urgent are open.
-    let about = |f: &Found| {
-        let subject = subject_of(&f.1)
-            .is_some_and(|(t, k)| (t == "intent" && k == key) || (t == "unit" && named(k)));
-        let planned = f.1["unit"]["native_key"].as_str().is_some_and(named)
-            || f.1["intent"]["native_key"] == key;
-        subject || planned
-    };
-    let (own, other): (Vec<&Found>, Vec<&Found>) = facts.findings.iter().partition(|f| about(f));
+    let (own, other): (Vec<&Found>, Vec<&Found>) =
+        (facts.findings.iter()).partition(|f| belongs(&f.1, key, named));
     let found: Vec<String> = (own.iter())
         .map(|(k, f)| {
             format!(
@@ -825,9 +830,7 @@ fn brief_block(
             )
         })
         .collect();
-    let others = (other.iter())
-        .filter(|f| f.1["severity"] == "act" || f.1["severity"] == "urgent")
-        .count();
+    let others = other.iter().filter(|f| severe(&f.1)).count();
     let elsewhere = (others > 0).then(|| format!("needs (+{others} elsewhere: ap status)"));
     let needs = sectioned("needs", found, elsewhere, CAP_NEEDS);
 

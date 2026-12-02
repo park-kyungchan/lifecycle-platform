@@ -1340,17 +1340,12 @@ fn r14_an_intent_is_printed_in_full_with_its_units_findings_reviews_and_holds() 
     assert_eq!(v["units"][3]["ended_at"], "2026-11-16T10:00:00Z");
     assert_eq!(v["units"][3]["merged_commit"], "def456");
     assert_eq!(v["units"][0]["merged_commit"], Value::Null);
-    // Findings planned into it or its units, and every open one.
+    // Its own findings only (the fixture's open ones name no intent); the others of act or urgent counted.
     assert_eq!(
         strs(&column(&v["findings"], "finding")),
-        [
-            "f-urgent-planned",
-            "f-urgent",
-            "f-act-new",
-            "f-act-old",
-            "f-info"
-        ]
+        ["f-urgent-planned"]
     );
+    assert_eq!(v["findings_elsewhere"], 3);
     assert_eq!(
         strs(&column(&v["plan_reviews"], "review")),
         ["rv-new", "rv-old"]
@@ -1383,6 +1378,56 @@ fn r14_an_intent_is_printed_in_full_with_its_units_findings_reviews_and_holds() 
     let beta = run(&mut f, &key("beta-index"));
     assert!(strs(&column(&beta["findings"], "finding")).contains(&"f-act-planned"));
     assert_eq!(strs(&column(&beta["units"], "unit")), ["u-stop", "u-acc"]);
+}
+
+// spec: specs/ap/status.md#R14
+#[test]
+fn intent_findings_are_its_own_and_the_others_counted() {
+    let mut f = fixture();
+    let about = |t: &str, k: &str| json!({"subject": oid(t, k)});
+    // Of alpha: by its subject alone (no intent, no unit), the intent or a unit of any state.
+    let at = "2026-11-17T10:30:00Z";
+    finding(&mut f, "f-of-intent", "act", "open", at, about("intent", "alpha-report"));
+    finding(&mut f, "f-of-merged", "info", "open", at, about("unit", "u-merged"));
+    finding(&mut f, "f-of-draft", "urgent", "planned", "2026-11-17T09:30:00Z", about("unit", "u-draft"));
+    // Of beta: its unit as subject, and one planned into it.
+    finding(&mut f, "f-of-beta-unit", "urgent", "open", at, about("unit", "u-stop"));
+    finding(&mut f, "f-beta-info", "info", "open", at, about("intent", "beta-index"));
+    let v = run(&mut f, &key("alpha-report"));
+    assert_eq!(
+        strs(&column(&v["findings"], "finding")),
+        ["f-urgent-planned", "f-of-draft", "f-of-intent", "f-of-merged"]
+    );
+    assert_eq!(
+        v["findings"][2],
+        json!({"finding": "f-of-intent", "severity": "act", "kind": "drift", "state": "open",
+            "summary": "Summary of f-of-intent.", "last_seen_at": at})
+    );
+    // The others open of act or urgent: f-urgent, f-act-new, f-act-old and beta's unit's; no info, no planned.
+    assert_eq!(v["findings_elsewhere"], 4);
+    let text = text_of(&key("alpha-report"), &v);
+    assert!(text.contains("\nfindings_elsewhere: 4\n"), "{text}");
+    let beta = run(&mut f, &key("beta-index"));
+    assert_eq!(
+        strs(&column(&beta["findings"], "finding")),
+        ["f-of-beta-unit", "f-act-planned", "f-beta-info"]
+    );
+    // f-urgent, f-act-new, f-act-old and alpha's intent's; alpha's planned ones are not open.
+    assert_eq!(beta["findings_elsewhere"], 4);
+    // None elsewhere is 0.
+    let mut g = F::empty();
+    intent(&mut g, "lone", "confirmed", json!({}));
+    finding(&mut g, "f-lone", "act", "open", at, about("intent", "lone"));
+    finding(&mut g, "f-info-only", "info", "open", at, json!({}));
+    let lone = run(&mut g, &key("lone"));
+    assert_eq!(strs(&column(&lone["findings"], "finding")), ["f-lone"]);
+    assert_eq!(lone["findings_elsewhere"], 0);
+    // A key that is also a unit keeps the intent form with these members.
+    unit(&mut f, "alpha-report", "ready", json!({"intent": oid("intent", "beta-index")}));
+    let both = run(&mut f, &key("alpha-report"));
+    assert_eq!(both["also_unit"], true);
+    assert_eq!(both["findings"], v["findings"]);
+    assert_eq!(both["findings_elsewhere"], 4);
 }
 
 // spec: specs/ap/status.md#R15
