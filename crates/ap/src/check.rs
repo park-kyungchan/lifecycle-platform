@@ -1221,6 +1221,8 @@ fn on_pc(
 }
 
 /// The record line (R15); a write that fails is said on standard error and changes no exit status.
+/// A row the door appends for a call the PC ran has `door`: the stage's run record and the head
+/// the stage sent, its `run` and `head_reported`.
 #[allow(
     clippy::too_many_arguments,
     reason = "the record line is one value of each part of the run, named at the call"
@@ -1237,8 +1239,9 @@ fn record(
     probe: Option<&Probe>,
     min_wsl_available_mb: Option<u64>,
     lock_wait: Option<f64>,
+    door: Option<(&str, Option<&str>)>,
 ) {
-    let line = json!({
+    let mut line = json!({
         "start": stamp(start),
         "end": stamp(SystemTime::now()),
         "seconds": seconds,
@@ -1257,6 +1260,10 @@ fn record(
         "pc_min_wsl_available_mb": min_wsl_available_mb,
         "lock_wait_seconds": lock_wait,
     });
+    if let Some((run, head_reported)) = door {
+        line["run"] = json!(run);
+        line["head_reported"] = json!(head_reported);
+    }
     append(ctx, &line);
 }
 /// What the door knows of a call it closed here or refused and the stage then ran here, and the
@@ -1273,6 +1280,8 @@ pub(crate) struct Reported<'a> {
     pub exit: Option<u8>,
     pub lock_wait: Option<f64>,
     pub run: &'a str,
+    /// The head the stage sent in its report, null when it sent none.
+    pub head_reported: Option<String>,
 }
 /// The row of a call the stage ran here under the door, appended by the door from the stage's
 /// report (R15): host `local`, nothing of the PC, `reported_by` `stage`.
@@ -1291,6 +1300,7 @@ pub(crate) fn record_reported(ctx: &Ctx, r: &Reported) {
         "dir": r.dir,
         "repository": r.repository,
         "head": r.head,
+        "head_reported": r.head_reported,
         "command": r.command,
         "exit": r.exit,
         "pc_cpus": null,
@@ -1344,12 +1354,14 @@ pub(crate) enum Ended {
 /// The door's call for its stage's worktree (`specs/ap/door.md` R4): R2 to R4 and R19 of this
 /// file up to the placement, then the command on the PC with its row (R15), bound by `timeout`
 /// from `arrival`. Nothing of the worktree runs on this host. `served` says, once the PC answered,
-/// whether the request is still served: a request the door ended appends no row.
+/// whether the request is still served: a request the door ended appends no row. The row carries
+/// the stage's run record and the head the stage sent (`door`).
 pub(crate) fn for_door(
     ctx: &Ctx,
     call: &Call,
     policy: Option<PathBuf>,
     (arrival, start): (Instant, SystemTime),
+    door: (&str, Option<&str>),
     served: &dyn Fn() -> bool,
 ) -> Ended {
     let tree = match worktree(ctx, &call.dir) {
@@ -1374,7 +1386,18 @@ pub(crate) fn for_door(
                         let (host, reason) = ("pc", None);
                         let probe = Some(&probe);
                         record(
-                            ctx, start, seconds, host, reason, &tree, call, exit, probe, low, None,
+                            ctx,
+                            start,
+                            seconds,
+                            host,
+                            reason,
+                            &tree,
+                            call,
+                            exit,
+                            probe,
+                            low,
+                            None,
+                            Some(door),
                         );
                     }
                     Ended::Exit(exit)
@@ -1438,13 +1461,16 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         probe.as_ref(),
         low,
         lock_wait,
+        None,
     );
     ExitCode::from(u8::try_from(exit).unwrap_or(1))
 }
 /// `ap check` under `AP_DOOR` (R20): one `check` request, whatever the policy says of the PC. The
 /// door ran the command on the PC; or refused a verifier's whole check without a reason, and
 /// nothing runs; or the command runs here, and when the door gave the call an id, the stage's
-/// report of it goes back in one `checked` request, from which the door appends the row.
+/// report of it goes back in one `checked` request, from which the door appends the row. Both
+/// requests carry the head R2 read before the command ran. A verifier's (`ONT_ROLE`) whole check
+/// without a reason runs nothing here whatever the door answers, unless the door ran it.
 fn under_door(
     at: &Path,
     call: &Call,
@@ -1453,7 +1479,7 @@ fn under_door(
     local: impl Fn(&str) -> Ran,
 ) -> ExitCode {
     let mut request = json!({"door": 1, "verb": "check", "dir": tree.dir,
-        "timeout": call.timeout, "command": call.command});
+        "timeout": call.timeout, "command": call.command, "head": tree.head});
     if let Some(reason) = &call.reason {
         request["reason"] = json!(reason);
     }
@@ -1463,17 +1489,25 @@ fn under_door(
             door::Stream::Err => std::io::stderr().write_all(bytes),
         };
     });
+    let refuse = |code: &str, field: &str| {
+        let v = json!({"error": {"code": code, "field": field, "detail": null}});
+        match writeln!(std::io::stderr(), "{v}") {
+            Ok(()) => ExitCode::from(2),
+            Err(_) => ExitCode::from(4),
+        }
+    };
+    // The client's own gate (R20): not a boundary, the door is the gate whenever it answers.
+    let bare = std::env::var_os("ONT_ROLE").is_some_and(|r| r == "verifier")
+        && whole(&call.command)
+        && call.reason.is_none();
     let (reason, id) = match ended {
         Some((door::Closing::Exit(exit), _)) => {
             return ExitCode::from(u8::try_from(exit).unwrap_or(1));
         }
         Some((door::Closing::Refused(code, field), _)) if code == "reason_required" => {
-            let v = json!({"error": {"code": code, "field": field, "detail": null}});
-            return match writeln!(std::io::stderr(), "{v}") {
-                Ok(()) => ExitCode::from(2),
-                Err(_) => ExitCode::from(4),
-            };
+            return refuse(&code, &field);
         }
+        _ if bare => return refuse("reason_required", "reason"),
         Some((door::Closing::Here(reason), id)) => (reason, id),
         Some((door::Closing::Refused(..), id)) => ("door_refused".to_owned(), id),
         Some((door::Closing::Ended(_), _)) | None => ("no_door".to_owned(), None),
@@ -1483,7 +1517,7 @@ fn under_door(
         let report = json!({"door": 1, "verb": "checked", "call": id,
             "exit": ran.started.then_some(ran.exit),
             "seconds": seconds_of(started.elapsed()),
-            "lock_wait_seconds": ran.lock_wait});
+            "lock_wait_seconds": ran.lock_wait, "head": tree.head});
         // A report the door does not take changes no exit status.
         if door::ask(at, &report, |_, _| {}) != Some(door::Closing::Exit(0)) {
             say("check: the door took no report of this call");
