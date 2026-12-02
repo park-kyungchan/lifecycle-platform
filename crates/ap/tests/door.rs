@@ -3171,10 +3171,10 @@ fn r27_a_whole_check_of_a_head_that_meets_a_vps_skip_row_runs_here() {
     skip_rows_at_base(&f);
     let (door, repo) = (f.door(), f.s("repo"));
     let t = f.t.clone();
-    // The change only untracked: HEAD is origin/main, and the door still reads it.
-    write(&t.join("repo/crates/ap/src/door.rs"), "new\n", 0o644);
     let r = f.request("implementer");
     let running = f.start(r, true);
+    // The change only untracked: HEAD is origin/main, and the door still reads it.
+    write(&t.join("repo/crates/ap/src/door.rs"), "new\n", 0o644);
     let (out, err, closing) = ask(&door, &check_request(&repo, &["./check"]));
     let (closing, call) = split(closing);
     assert_eq!(closing, Some(json!({"here": "skip_rows_here"})));
