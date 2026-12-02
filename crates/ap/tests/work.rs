@@ -113,6 +113,13 @@ struct W {
     deliver: Option<String>,
     /// The pairs `(clone, commit, tip)` for which `git merge-base --is-ancestor` succeeds.
     ancestors: BTreeSet<(String, String, String)>,
+    /// What `systemctl is-active` prints for a scope not in `scope_words`; None is a failed call.
+    is_active: Option<String>,
+    scope_words: BTreeMap<String, Option<String>>,
+    /// The store fails every `close_run`.
+    close_fails: bool,
+    /// Files whose time moves at every pause (a record that changes between R14's two readings).
+    touched: Vec<PathBuf>,
 }
 impl W {
     fn new() -> Self {
@@ -158,6 +165,10 @@ impl W {
             broken: false,
             deliver: None,
             ancestors: BTreeSet::new(),
+            is_active: Some("inactive".into()),
+            scope_words: BTreeMap::new(),
+            close_fails: false,
+            touched: vec![],
         };
         w.policy_with(json!({}));
         w
@@ -351,6 +362,23 @@ impl W {
                     "objects": objects, "continuation": null}}),
                 )
             }
+            "search" if input["object_type"] == "run" => {
+                // The orphan runs (R28): the runs of the store by `status`.
+                let statuses = &input["where"]["all"][0]["in"];
+                assert_eq!(statuses[0], "status");
+                let statuses = statuses[1].as_array().unwrap();
+                let objects: Vec<Value> = self
+                    .others
+                    .iter()
+                    .filter(|((t, _), f)| t == "run" && statuses.contains(&f["status"]))
+                    .map(|((_, k), f)| json!({"id": json!({"object_type": "run", "native_key": k}), "head": {"fields": wrap(f)}}))
+                    .collect();
+                reply(
+                    true,
+                    &json!({"status": "ok", "result": {"basis": {"qualified": true},
+                    "objects": objects, "continuation": null}}),
+                )
+            }
             "search" => {
                 assert_eq!(input["object_type"], "unit");
                 let states = &input["where"]["all"][0]["in"];
@@ -428,6 +456,20 @@ impl W {
                     &json!({"status": "ok", "result": {"valid": failed.is_empty(), "criteria": criteria}}),
                 )
             }
+            "action" if input["action_type"] == "close_run" => {
+                assert_eq!(args[1], "apply");
+                if self.close_fails {
+                    return broken("ont");
+                }
+                let key = input["parameters"]["run"]["native_key"].as_str().unwrap();
+                let run = self.others.get_mut(&("run".into(), key.into())).unwrap();
+                run["status"] = json!("closed");
+                reply(
+                    true,
+                    &json!({"status": "ok", "result": {"outcome": "applied",
+                    "edits": [{"change": "update", "id": input["parameters"]["run"], "revision": "r#2"}]}}),
+                )
+            }
             "action" => {
                 assert_eq!(args[1], "apply");
                 assert_eq!(input["action_type"], "note_unit_wait", "{input}");
@@ -498,6 +540,16 @@ impl System for W {
                     None => broken("systemctl"),
                 }
             }
+            ("systemctl", ["is-active", scope]) => {
+                let word = match self.scope_words.get(*scope) {
+                    Some(w) => w.clone(),
+                    None => self.is_active.clone(),
+                };
+                match word {
+                    Some(w) => text(w == "active", &format!("{w}\n")),
+                    None => broken("systemctl"),
+                }
+            }
             ("systemctl", ["show", "-p", "ControlGroup", "--value", SLICE]) => {
                 text(true, &format!("/{SLICE}\n"))
             }
@@ -554,6 +606,12 @@ impl System for W {
     fn pause(&mut self, d: Duration) {
         self.held = None;
         self.clock.set(self.clock.get() + d);
+        // A second later than it was: still old, but no longer the first reading's time.
+        for f in &self.touched {
+            let file = File::options().write(true).open(f).unwrap();
+            let at = file.metadata().unwrap().modified().unwrap();
+            file.set_modified(at + Duration::from_secs(1)).unwrap();
+        }
     }
     fn launch(
         &mut self,
@@ -1391,10 +1449,13 @@ fn r18_the_answer() {
             "in_flight",
             "not_restarted",
             "outside",
+            "runs",
             "started",
             "waiting"
         ]
     );
+    // A pass that reached R28 says what it closed (none here).
+    assert_eq!(v["runs"], json!({"closed": [], "kept": [], "left": 0}));
     let out = ap_cli(&["work", "--help"], &[]);
     assert!(
         out.status.success()
@@ -1487,12 +1548,15 @@ fn r19_the_only_effects_and_no_call_of_a_test_reaches_the_real_service_manager()
         assert_eq!(v["started"], json!([]));
         let calls = std::fs::read_to_string(&log).unwrap();
         let lines: Vec<&str> = calls.lines().collect();
-        assert_eq!(lines.len(), 2, "{calls}");
+        assert_eq!(lines.len(), 3, "{calls}");
         assert!(lines[0].starts_with("ont search --store "));
         assert_eq!(
             lines[1],
             "systemctl list-units --all --plain --no-legend aptest-*"
         );
+        // The search of the `running` runs (R28), which finds none: no close.
+        assert!(lines[2].starts_with("ont search --store "));
+        assert_eq!(v["runs"], json!({"closed": [], "kept": [], "left": 0}));
         // The refusals and skips of the command make no call at all.
         std::fs::remove_file(&log).unwrap();
     } else {
@@ -2447,4 +2511,327 @@ fn r27_a_merge_candidate_is_not_tested_and_a_test_comes_after_not_delivered() {
     w.refuse.insert("barred".into(), vec!["held".into()]);
     let v = w.ok();
     assert_eq!(waiting(&v)[0], ("barred".to_owned(), "held".to_owned()));
+}
+
+// ---- R28 the orphan runs ---------------------------------------------------------------------
+
+impl W {
+    /// A `running` run `key`, started at second `at`, whose record `runs/<key>.md.run.json` holds
+    /// the state `running`, a scope of its own, the session `s-1` and the run's key, last written
+    /// `age` seconds ago. The record's path.
+    fn orphan(&mut self, key: &str, at: u32, age: u64) -> String {
+        std::fs::create_dir_all(self.dir.join("runs")).unwrap();
+        let record = self.p(&format!("runs/{key}.md.run.json"));
+        let rec = json!({"state": "running", "unit": scope(at), "session": "s-1",
+            "run_object": {"key": key, "start": "applied", "close": null}});
+        std::fs::write(&record, rec.to_string()).unwrap();
+        let file = File::options().write(true).open(&record).unwrap();
+        let then = std::time::SystemTime::now() - Duration::from_secs(age);
+        file.set_modified(then).unwrap();
+        self.others.insert(
+            ("run".into(), key.into()),
+            json!({"status": "running", "role": "implementer", "record": record,
+                "started_at": format!("2026-11-18T09:00:{at:02}Z")}),
+        );
+        record
+    }
+    fn run_record(&self, key: &str) -> Value {
+        let run = &self.others[&("run".to_owned(), key.to_owned())];
+        let text = std::fs::read(run["record"].as_str().unwrap()).unwrap();
+        serde_json::from_slice(&text).unwrap()
+    }
+    fn rewrite(&mut self, key: &str, change: impl FnOnce(&mut Value)) {
+        let mut rec = self.run_record(key);
+        change(&mut rec);
+        let path = self.p(&format!("runs/{key}.md.run.json"));
+        std::fs::write(&path, rec.to_string()).unwrap();
+        let file = File::options().write(true).open(&path).unwrap();
+        let then = std::time::SystemTime::now() - Duration::from_secs(120);
+        file.set_modified(then).unwrap();
+    }
+    /// The bodies of the `close_run` applies.
+    fn closes(&self) -> Vec<Value> {
+        let bodies = self.bodies("apply");
+        bodies
+            .into_iter()
+            .filter(|b| b["action_type"] == "close_run")
+            .collect()
+    }
+    /// The searches of `run`.
+    fn run_searches(&self) -> usize {
+        let calls = self.calls.borrow();
+        calls
+            .iter()
+            .filter(|c| c.0 == "ont" && c.1[0] == "search" && c.2["object_type"] == "run")
+            .count()
+    }
+    fn status_of(&self, key: &str) -> Value {
+        self.others[&("run".to_owned(), key.to_owned())]["status"].clone()
+    }
+}
+/// The scope a run's record names, told apart by `n`.
+fn scope(n: u32) -> String {
+    format!("ap-run-0123abcd-0000-4000-8000-{n:012x}.scope")
+}
+/// R14's request id of the close of the stage whose record is `record`.
+fn close_rid(record: &str) -> String {
+    use sha2::Digest as _;
+    let out = record.strip_suffix(".run.json").unwrap();
+    let sha = format!("{:x}", sha2::Sha256::digest(out.as_bytes()));
+    format!("run-{}-close", &sha[..32])
+}
+fn kept(list: &[(&str, &str)]) -> Value {
+    list.iter()
+        .map(|(run, code)| json!({"run": run, "code": code}))
+        .collect()
+}
+
+// spec: specs/ap/work.md#R28
+#[test]
+fn r28_the_three_oldest_orphans_are_closed_by_r14_and_the_next_pass_closes_the_rest() {
+    let mut w = W::new();
+    // The keys' order is not the order of `started_at`.
+    let records: Vec<String> = [("run-a", 4), ("run-b", 3), ("run-c", 2), ("run-d", 1)]
+        .iter()
+        .map(|(k, at)| w.orphan(k, *at, 120))
+        .collect();
+    let v = w.ok();
+    assert_eq!(
+        v["runs"],
+        json!({"closed": ["run-d", "run-c", "run-b"], "kept": [], "left": 1}),
+        "{v}"
+    );
+    // The pass's other members are as before.
+    assert_eq!(
+        v,
+        json!({"started": [], "cut": [], "not_restarted": [], "waiting": [], "in_flight": [],
+            "busy": null, "outside": null, "runs": v["runs"]})
+    );
+    let bodies = w.closes();
+    assert_eq!(bodies.len(), 3);
+    for (b, (key, record)) in bodies.iter().zip([
+        ("run-d", &records[3]),
+        ("run-c", &records[2]),
+        ("run-b", &records[1]),
+    ]) {
+        assert_eq!(b["request_id"], close_rid(record));
+        assert_eq!(
+            (&b["agent"], &b["role"]),
+            (&json!("ap-run"), &json!("dispatch"))
+        );
+        assert_eq!(b["parameters"]["run"]["native_key"], key);
+        assert_eq!(b["parameters"]["state"], "killed");
+        assert_eq!(b["parameters"]["session"], "s-1");
+    }
+    // Two readings of each scope, ten seconds apart; nothing stopped, removed or reloaded.
+    let readings = w.calls_of("systemctl");
+    let is_active: Vec<&Vec<String>> = readings.iter().filter(|c| c[0] == "is-active").collect();
+    assert_eq!(is_active.len(), 6);
+    assert_eq!(*is_active[0], ["is-active".to_owned(), scope(1)]);
+    assert!(
+        readings
+            .iter()
+            .all(|c| ["is-active", "list-units"].contains(&c[0].as_str()))
+    );
+    assert_eq!(w.status_of("run-a"), "running");
+    // The next pass closes the fourth.
+    w.reset();
+    let v = w.ok();
+    assert_eq!(
+        v["runs"],
+        json!({"closed": ["run-a"], "kept": [], "left": 0})
+    );
+    assert_eq!(w.closes()[0]["request_id"], close_rid(&records[0]));
+    // A third pass has nothing left to close.
+    w.reset();
+    let v = w.ok();
+    assert_eq!(v["runs"], json!({"closed": [], "kept": [], "left": 0}));
+    assert_eq!(w.run_searches(), 1);
+}
+
+// spec: specs/ap/work.md#R28
+#[test]
+fn r28_a_run_whose_scope_is_live_is_never_closed() {
+    let mut w = W::new();
+    for (key, at, word) in [
+        ("run-a", 1, "active"),
+        ("run-b", 2, "activating"),
+        ("run-c", 3, "deactivating"),
+        ("run-d", 4, "reloading"),
+    ] {
+        w.orphan(key, at, 120);
+        w.scope_words.insert(scope(at), Some(word.into()));
+    }
+    let v = w.ok();
+    assert_eq!(
+        v["runs"],
+        json!({"closed": [], "left": 0, "kept": kept(&[("run-a", "run_still_active"),
+            ("run-b", "run_still_active"), ("run-c", "run_still_active"),
+            ("run-d", "run_still_active")])})
+    );
+    assert!(w.closes().is_empty());
+    assert!(
+        ["run-a", "run-b", "run-c", "run-d"]
+            .iter()
+            .all(|k| w.status_of(k) == "running")
+    );
+}
+
+// spec: specs/ap/work.md#R28
+#[test]
+fn r28_a_pass_that_cannot_read_the_service_manager_closes_none() {
+    for word in [None, Some(String::new())] {
+        let mut w = W::new();
+        w.orphan("run-a", 1, 120);
+        w.orphan("run-b", 2, 120);
+        w.is_active = word;
+        let v = w.ok();
+        assert_eq!(
+            v["runs"],
+            json!({"closed": [], "left": 0,
+                "kept": kept(&[("run-a", "run_still_active"), ("run-b", "run_still_active")])})
+        );
+        assert!(w.closes().is_empty());
+    }
+}
+
+// spec: specs/ap/work.md#R28
+#[test]
+fn r28_a_pass_that_ended_earlier_closes_nothing() {
+    // R5's reading fails: no search of `run`, no close.
+    let mut w = W::new();
+    w.orphan("run-a", 1, 120);
+    w.listed = None;
+    let e = w.pass().unwrap_err();
+    assert_eq!(
+        (e.failure.code, e.failure.field.as_str(), e.status),
+        ("reading_failed", "list_units", 3)
+    );
+    assert_eq!(w.run_searches(), 0);
+    assert!(w.closes().is_empty() && w.calls_of("systemctl").iter().all(|c| c[0] != "is-active"));
+    assert_eq!(w.status_of("run-a"), "running");
+    // Each skip of R2 makes no call at all.
+    let mut w = W::new();
+    w.orphan("run-a", 1, 120);
+    w.policy = None;
+    assert_eq!(w.ok(), json!({"skipped": "no policy file"}));
+    w.policy = Some(w.dir.join("policy.json"));
+    w.policy_with(json!({"work": null}));
+    assert_eq!(w.ok(), json!({"skipped": "no work"}));
+    w.policy_with(json!({}));
+    w.units = false;
+    assert_eq!(w.ok(), json!({"skipped": "no service manager"}));
+    assert!(w.calls.borrow().is_empty());
+    // A pass that finds the lock held for 120 seconds.
+    w.units = true;
+    std::fs::create_dir_all(w.root()).unwrap();
+    let _held = hold(&w.root().join("work.lock"));
+    struct Keep<'a>(&'a mut W);
+    impl System for Keep<'_> {
+        fn call(&mut self, p: &str, a: &[String], i: &Value, ms: u64) -> Answer {
+            self.0.call(p, a, i, ms)
+        }
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            self.0.read(path)
+        }
+        fn policy_file(&self) -> Option<PathBuf> {
+            self.0.policy_file()
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.0.environment()
+        }
+        fn now(&self) -> Instant {
+            self.0.now()
+        }
+        fn pause(&mut self, d: Duration) {
+            self.0.clock.set(self.0.clock.get() + d);
+        }
+        fn units(&self) -> bool {
+            true
+        }
+    }
+    let v = execute(&mut Keep(&mut w), Some(STORE)).unwrap();
+    assert_eq!(v, json!({"skipped": "pass_running"}));
+    assert!(w.calls.borrow().is_empty());
+    assert_eq!(w.status_of("run-a"), "running");
+}
+
+// spec: specs/ap/work.md#R28
+#[test]
+fn r28_a_record_r14_refuses_is_kept_and_the_pass_goes_on() {
+    let mut w = W::new();
+    w.orphan("young", 1, 30);
+    w.orphan("changed", 2, 120);
+    w.orphan("other", 3, 120);
+    w.orphan("unscoped", 4, 120);
+    w.orphan("plain", 5, 120);
+    let changed = w.p("runs/changed.md.run.json");
+    w.touched.push(changed.into());
+    w.rewrite("other", |r| r["run_object"]["key"] = json!("another"));
+    w.rewrite("unscoped", |r| {
+        r.as_object_mut().unwrap().remove("unit");
+    });
+    let v = w.ok();
+    assert_eq!(
+        v["runs"],
+        json!({"closed": ["plain"], "left": 0, "kept": kept(&[("young", "run_still_active"),
+            ("changed", "run_still_active"), ("other", "record_mismatch"),
+            ("unscoped", "record_mismatch")])}),
+        "{v}"
+    );
+    assert_eq!(w.closes().len(), 1);
+    assert_eq!(w.closes()[0]["parameters"]["run"]["native_key"], "plain");
+}
+
+// spec: specs/ap/work.md#R28
+#[test]
+fn r28_a_store_that_fails_on_close_run_ends_the_pass_with_its_starts() {
+    let mut w = W::new();
+    w.ready("a", &["a/**"], 1);
+    w.orphan("run-a", 1, 120);
+    w.close_fails = true;
+    let e = w.pass().unwrap_err();
+    assert_eq!(
+        (e.failure.code, e.failure.field.as_str(), e.status),
+        ("process_failed", "close", 3)
+    );
+    assert_eq!(e.started, Some(vec!["a".to_owned()]));
+    assert_eq!(w.status_of("run-a"), "running");
+}
+
+// spec: specs/ap/work.md#R28
+#[test]
+fn r28_no_close_begins_sixty_seconds_after_the_first() {
+    // Every record changes at the pause: each try takes the ten seconds of R14's second reading.
+    let mut w = W::new();
+    for at in 1..=8 {
+        let record = w.orphan(&format!("run-{at}"), at, 120);
+        w.touched.push(record.into());
+    }
+    let v = w.ok();
+    let runs = &v["runs"];
+    assert_eq!(runs["closed"], json!([]));
+    let tried: Vec<String> = (1..=6).map(|n| format!("run-{n}")).collect();
+    let codes: Vec<(&str, &str)> = tried
+        .iter()
+        .map(|k| (k.as_str(), "run_still_active"))
+        .collect();
+    assert_eq!(runs["kept"], kept(&codes));
+    assert_eq!(runs["left"], 2);
+    let gets: Vec<String> = {
+        let calls = w.calls.borrow();
+        calls
+            .iter()
+            .filter(|c| c.0 == "ont" && c.1[0] == "get" && c.2["id"]["object_type"] == "run")
+            .map(|c| c.2["id"]["native_key"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(gets, tried);
+    // Three closes end the sweep before its time: the fourth run is left.
+    let mut w = W::new();
+    for at in 1..=5 {
+        w.orphan(&format!("run-{at}"), at, 120);
+    }
+    let v = w.ok();
+    assert_eq!(v["runs"]["left"], 2);
 }

@@ -4,7 +4,7 @@
 //! does not start gets what it waits on as its `waits_on`. When the policy has a writer, the pass also
 //! starts the writer of each draft unit of a horizon that has no page (R23 to R25).
 use crate::host::{Failure, Host, LIMIT, System, args, error, fail, id, new_session_id, require};
-use crate::run::KEEP;
+use crate::run::{self as stage, KEEP};
 use crate::status;
 use crate::store::{self, Actor};
 use crate::unit::drive::{self, key_form};
@@ -30,6 +30,10 @@ const WAITS_ON: usize = 300;
 const LIVE: [&str; 4] = ["active", "activating", "deactivating", "reloading"];
 /// The states of the units the pass reads (R5).
 const READ: [&str; 3] = ["ready", "running", "accepted"];
+/// The orphan runs one pass closes at most (R28).
+const CLOSES: usize = 3;
+/// The time after the sweep's first close within which it may begin another (R28).
+const SWEEP: Duration = Duration::from_secs(60);
 
 /// The member `work` of the policy file (R3).
 pub(crate) struct Work {
@@ -444,6 +448,24 @@ pub fn execute(s: &mut impl System, store: Option<&str>) -> Result<Value, Box<Re
         })
     })
 }
+/// A key of R14's form: 1 to 64 bytes of `A-Za-z0-9._-` (R28).
+fn run_key(k: &str) -> bool {
+    (1..=64).contains(&k.len())
+        && k.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+}
+/// A close whose store call failed (exit 3) as the pass's failure, field `close` (R28): the store
+/// module's own code, an engine's refusal being `store_refused` with the engine's answer as detail.
+fn close_failed(e: stage::Refused) -> Failure {
+    let codes = [
+        "process_failed",
+        "io_error",
+        "store_answer_unreadable",
+        "store_answer_unqualified",
+    ];
+    let code = codes.into_iter().find(|c| *c == e.code);
+    fail(code.unwrap_or(store::REFUSED), "close", e.detail)
+}
 /// The lock of the pass, let go by an explicit `LOCK_UN` before its descriptor closes: a child another
 /// thread of the process forked holds a copy of the descriptor until its `exec`, and a close alone would
 /// leave the lock held through that copy, so the next pass would wait for it.
@@ -801,7 +823,45 @@ impl Pass {
         if let Some(pages) = self.pages.clone() {
             answer["pages"] = self.writers(s, &pages)?;
         }
+        answer["runs"] = self.orphans(s)?;
         Ok(answer)
+    }
+
+    /// The orphan runs (R28): the `running` runs of the store, oldest first, each given to the close
+    /// of `specs/ap/run-object.md` R14 until three closed or 60 seconds passed since the first; a
+    /// refusal keeps the run, a failed store call ends the pass. The answer's member `runs`.
+    fn orphans(&mut self, s: &mut impl System) -> Result<Value, Failure> {
+        let all = vec![json!({"in": ["status", ["running"]]})];
+        let found = store::at(store::search(s, self.store(), "run", all), "runs")?;
+        let mut runs: Vec<(String, String)> = found
+            .into_iter()
+            .filter(|(k, _)| run_key(k))
+            .map(|(k, f)| (f["started_at"].as_str().unwrap_or_default().to_owned(), k))
+            .collect();
+        runs.sort();
+        let (mut closed, mut kept, mut tried) = (vec![], vec![], 0);
+        let mut first = None;
+        for (_, key) in &runs {
+            let now = s.now();
+            let late = first.is_some_and(|t| now.duration_since(t) >= SWEEP);
+            if closed.len() >= CLOSES || late {
+                break;
+            }
+            first.get_or_insert(now);
+            tried += 1;
+            let mut r = json!({"close": key});
+            if let Some(path) = self.store() {
+                r["store"] = json!(path);
+            }
+            match stage::close(s, &r) {
+                Ok(v) if v["closed"] == true => closed.push(key.clone()),
+                // Closed meanwhile: in neither list.
+                Ok(_) => {}
+                Err(e) if e.status == 2 => kept.push(json!({"run": key, "code": e.code})),
+                Err(e) => return Err(close_failed(e)),
+            }
+        }
+        Ok(json!({"closed": closed, "kept": kept, "left": runs.len() - tried}))
     }
 
     /// The writers (R24): every draft unit of a horizon that has no page and a write set, by
