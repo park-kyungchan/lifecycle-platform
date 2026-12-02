@@ -723,24 +723,39 @@ pub(crate) struct Ran {
 fn seconds_of(d: Duration) -> f64 {
     (d.as_millis() as f64) / 1000.0
 }
-/// The build lock taken in this process (R5): the lock file opened and locked exclusively, polled
-/// until `deadline`, and passed on to the command, which holds it with this process. The wait from
-/// the first try to the lock; None at the deadline; an error when the file cannot be opened or locked.
+/// The build lock taken in this process (R5): the lock file opened and locked exclusively in one
+/// blocking request, queued in the kernel as `flock <lock>`, so that it and every other waiter (a
+/// `./check`'s among them) take the lock in the order they asked; then passed on to the command, which
+/// holds it with this process. The request runs on a thread of its own, which owns the file, so that
+/// `deadline` bounds the wait: at the deadline None, and the thread stays queued until the process
+/// ends; if it gets the lock later, its send fails and the file it drops releases the lock at once.
+/// The wait from just before the request to the lock; an error when the file cannot be opened or locked.
 fn take_lock(lock: &str, deadline: Instant) -> std::io::Result<Option<(File, Duration)>> {
     use rustix::fs::{FlockOperation, flock};
+    use std::sync::mpsc::{RecvTimeoutError, channel};
     let file = File::open(lock)?;
+    let (sender, receiver) = channel::<std::io::Result<File>>();
     let asked = Instant::now();
-    loop {
-        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => break,
-            Err(rustix::io::Errno::WOULDBLOCK | rustix::io::Errno::INTR) => {}
-            Err(e) => return Err(e.into()),
+    std::thread::spawn(move || {
+        let taken = loop {
+            match flock(&file, FlockOperation::LockExclusive) {
+                Ok(()) => break Ok(file),
+                Err(rustix::io::Errno::INTR) => {}
+                Err(e) => break Err(e.into()),
+            }
+        };
+        // No receiver after the deadline: the file comes back in the error and is dropped, unlocked.
+        let _ = sender.send(taken);
+    });
+    let file = match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(taken) => taken?,
+        Err(RecvTimeoutError::Timeout) => return Ok(None),
+        Err(RecvTimeoutError::Disconnected) => {
+            return Err(std::io::Error::other(
+                "the lock request ended without an answer",
+            ));
         }
-        if Instant::now() >= deadline {
-            return Ok(None);
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    };
     let waited = asked.elapsed();
     // The command inherits the descriptor, as under `flock <lock>`: the lock lasts while either holds it.
     rustix::io::fcntl_setfd(&file, rustix::io::FdFlags::empty())?;
