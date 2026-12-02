@@ -789,6 +789,8 @@ struct Run {
     implementer: Value,
     verifier: Value,
     timeouts: Map<String, Value>,
+    /// `units.compact_window` and `units.compact_percent` of the policy, those present (R3, R4).
+    compaction: Map<String, Value>,
     /// The file of the repository's stage token, when `units.github.stage_tokens` names it (R41).
     token_file: Option<String>,
     /// `units.approval` of the policy (R46 to R48).
@@ -827,6 +829,25 @@ pub(crate) fn units(policy: &Value) -> Result<(String, Map<String, Value>), Fail
             ("approval", a) => {
                 approval_member(a)?;
             }
+            ("compact_window", n) => {
+                if !n
+                    .as_u64()
+                    .is_some_and(|n| (100_000..=1_000_000).contains(&n))
+                {
+                    return Err(invalid(
+                        "units.compact_window",
+                        "is not an integer from 100000 to 1000000",
+                    ));
+                }
+            }
+            ("compact_percent", n) => {
+                if !n.as_u64().is_some_and(|n| (1..=100).contains(&n)) {
+                    return Err(invalid(
+                        "units.compact_percent",
+                        "is not an integer from 1 to 100",
+                    ));
+                }
+            }
             ("timeouts", Value::Object(t)) => {
                 for (name, n) in t {
                     let seconds = n.as_u64().filter(|n| (1..=86_400).contains(n));
@@ -846,6 +867,14 @@ pub(crate) fn units(policy: &Value) -> Result<(String, Map<String, Value>), Fail
         }
     }
     Ok((directory, timeouts))
+}
+/// `units.compact_window` and `units.compact_percent` of the policy, those present (R3, R4): what
+/// every stage on Claude Code gets. Called only after `units` passed on the same policy.
+pub(crate) fn compaction(policy: &Value) -> Map<String, Value> {
+    ["compact_window", "compact_percent"]
+        .into_iter()
+        .filter_map(|k| Some((k.to_owned(), policy.get("units")?.get(k)?.clone())))
+        .collect()
 }
 /// The member `units.github` (R3): the Lead's App, and the file of each repository's stage token.
 #[derive(Default)]
@@ -1054,6 +1083,7 @@ pub(crate) struct Checked {
     reviews: Map<String, Value>,
     directory: String,
     timeouts: Map<String, Value>,
+    compaction: Map<String, Value>,
     implementer: Value,
     verifier: Value,
     github: Github,
@@ -1080,6 +1110,7 @@ pub(crate) fn checked(s: &mut impl System, key: &str, u: &Value) -> Result<Check
     let policy = policy_of(s);
     let reviews = page_review::policy(s)?;
     let (directory, timeouts) = units(&policy)?;
+    let compaction = compaction(&policy);
     let github = github(&policy)?;
     let approval = approval(&policy)?;
     let implementer = tier(u, "implementer", "implementer", &policy)?;
@@ -1093,6 +1124,7 @@ pub(crate) fn checked(s: &mut impl System, key: &str, u: &Value) -> Result<Check
         reviews,
         directory,
         timeouts,
+        compaction,
         implementer,
         verifier,
     })
@@ -1131,6 +1163,7 @@ fn prepare(s: &mut impl System, store: Option<&str>, key: &str) -> Result<(Run, 
         implementer: c.implementer,
         verifier: c.verifier,
         timeouts: c.timeouts,
+        compaction: c.compaction,
         token_file,
         approval: c.approval,
         u,
@@ -1295,7 +1328,21 @@ impl Run {
         if let Some(store) = &self.store {
             req["store"] = json!(store);
         }
+        self.compact(&mut req);
         req
+    }
+    /// The compaction of `units` for a stage on Claude Code by the request's runtime, none for
+    /// another runtime (R4).
+    fn compact(&self, req: &mut Value) {
+        let Some(m) = req.as_object_mut() else {
+            return;
+        };
+        if m.get("runtime").and_then(Value::as_str) == Some("claude") {
+            m.extend(self.compaction.clone());
+        } else {
+            m.remove("compact_window");
+            m.remove("compact_percent");
+        }
     }
 
     /// The reviews of kind `packet` of the unit (R18).
@@ -2110,6 +2157,8 @@ impl Run {
                 req[*k] = a.rec[*k].clone();
             }
             req["resume"] = json!({"record": a.path});
+            // The members follow the runtime the resume settled (R4).
+            self.compact(&mut req);
         }
         let (rec, _) = crate::run::execute(s, &req).map_err(refused)?;
         let admitted = json!({"stage": n, "role": role, "credential": credential});

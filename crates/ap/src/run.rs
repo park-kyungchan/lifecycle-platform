@@ -48,7 +48,7 @@ pub(crate) const MODES: [&str; 6] = [
 pub(crate) const KEEP: [&str; 10] = [
     "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TERM", "TMPDIR", "TZ",
 ];
-const MEMBERS: [&str; 29] = [
+const MEMBERS: [&str; 30] = [
     "role",
     "runtime",
     "account",
@@ -71,6 +71,7 @@ const MEMBERS: [&str; 29] = [
     "memory",
     "answer_schema",
     "compact_window",
+    "compact_percent",
     "unit",
     "intent",
     "store",
@@ -258,6 +259,10 @@ struct Request {
     compact_window: Option<u64>,
     /// True when an `agy` request supplied `compact_window` (accepted as warn/no-op).
     compact_window_ignored: bool,
+    /// The auto-compact percent the stated `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` gets (a Claude stage).
+    compact_percent: Option<u64>,
+    /// True when an `agy` request supplied `compact_percent` (accepted as warn/no-op).
+    compact_percent_ignored: bool,
     /// An `agy` stage: the prompt's text, the one argument that carries it.
     argument: String,
     /// An `agy` stage on a resume: the home of the record, where the conversation lives.
@@ -1602,6 +1607,20 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
             }
         }
     };
+    // The auto-compact percent, read as `compact_window` is read; a warn/no-op on `agy` (R47).
+    let (compact_percent, compact_percent_ignored) = match r.get("compact_percent") {
+        None => (None, false),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .filter(|n| (1..=100).contains(n))
+                .ok_or_else(|| error("invalid_input", "compact_percent"))?;
+            match runtime {
+                Runtime::Claude => (Some(n), false),
+                Runtime::Agy => (None, true),
+            }
+        }
+    };
     let (account, cwd, prompt, out) = (
         path(r, "account")?,
         path(r, "cwd")?,
@@ -1900,6 +1919,8 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
         runtime,
         compact_window,
         compact_window_ignored,
+        compact_percent,
+        compact_percent_ignored,
         argument: argument
             .filter(|_| runtime.prompt_argument())
             .unwrap_or_default(),
@@ -2980,6 +3001,9 @@ fn claude_args(q: &Request, argv: &mut Vec<String>, resume: Option<&str>, sessio
     if let Some(window) = q.compact_window {
         settings["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = json!(window.to_string());
     }
+    if let Some(p) = q.compact_percent {
+        settings["env"]["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"] = json!(p.to_string());
+    }
     argv.extend(args(&[
         "--",
         "claude",
@@ -3189,6 +3213,7 @@ fn attempt(
         "expect_file_before": q.expect_before, "unmet": null,
         "resumes": q.resume.as_ref().map(|(_, _, file)| file), "limit": null,
         "compact_window": q.compact_window,
+        "compact_percent": q.compact_percent,
         "policy": policy_member(q),
         "run_object": object.member(),
     });
@@ -3344,6 +3369,12 @@ fn attempt(
         let _ = writeln!(
             stderr,
             "ap run: warning: compact_window ignored for runtime agy"
+        );
+    }
+    if q.compact_percent_ignored {
+        let _ = writeln!(
+            stderr,
+            "ap run: warning: compact_percent ignored for runtime agy"
         );
     }
     let reader = output;

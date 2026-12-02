@@ -23,7 +23,7 @@ const EARLIER: &str =
 const CYCLE: &str = "These units depend on each other in a cycle:";
 const MEMBERS: &str =
     "request_id agent session unit intent task reviewer resume earlier timeout_seconds";
-const REVIEWER: [&str; 7] = [
+const REVIEWER: [&str; 8] = [
     "runtime",
     "model",
     "effort",
@@ -31,6 +31,7 @@ const REVIEWER: [&str; 7] = [
     "next_accounts",
     "permission_mode",
     "compact_window",
+    "compact_percent",
 ];
 const DIRECTORY: &str = "/var/lib/agent-platform/reviews";
 const TIMEOUT: u64 = 7200;
@@ -412,7 +413,10 @@ pub(crate) fn policy(s: &impl System) -> Result<Map<String, Value>, Failure> {
         let ok = match k.as_str() {
             "runtime" | "model" | "effort" | "permission_mode" | "task" => word.is_some(),
             "account" => word.is_some_and(|p| Path::new(p).is_absolute() && !p.contains('\0')),
-            "compact_window" => v.is_u64(),
+            "compact_window" => v
+                .as_u64()
+                .is_some_and(|n| (100_000..=1_000_000).contains(&n)),
+            "compact_percent" => v.as_u64().is_some_and(|n| (1..=100).contains(&n)),
             // The accounts a Claude look moves to when the first is cut (R4): 1 to 4 paths.
             "next_accounts" => v.as_array().is_some_and(|l| {
                 (1..=4).contains(&l.len())
@@ -631,8 +635,8 @@ fn look_at(
     }
     // The look's runtime is settled before any default is read (R4, R8): the resumed record's, else
     // the request's, else the policy's, else Claude. A default bound to a runtime (the model, the
-    // effort, the account, the permission mode, the compaction window and the next accounts) is
-    // inherited only from `reviews` of that same runtime.
+    // effort, the account, the permission mode, the compaction window and percent and the next
+    // accounts) is inherited only from `reviews` of that same runtime.
     let reviews_runtime = reviews.get("runtime").and_then(Value::as_str);
     let runtime = match &resumed_rec {
         Some(rec) => rec.get("runtime").and_then(Value::as_str),
