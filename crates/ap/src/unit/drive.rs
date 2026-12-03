@@ -3583,7 +3583,10 @@ fn decide_as(
     if !approve && object::lead_in_environment(s) {
         return Err(error("role_in_environment", "ONT_ROLE"));
     }
-    let (directory, _) = units(&policy_of(s))?;
+    // The policy by the reader of `specs/ap/work.md` R2: a file not of its form is refused before
+    // the lock and before any call to the store; an absent one gives the defaults (R35).
+    let policy = crate::work::policy(s)?.unwrap_or_default();
+    let (directory, _) = units(&policy)?;
     let (_, _lock) = locked(&directory, key)?;
     let u = at(store::get_of::<objects::Unit>(s, store, key), "unit")?;
     let u = u.ok_or_else(|| error("unknown_unit", "unit"))?;
