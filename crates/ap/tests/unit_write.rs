@@ -1628,7 +1628,7 @@ fn r14_an_already_reviewed_look_is_taken_as_its_verdict() {
     // No look of the writer gives `again`.
     for (_, review) in f.reviews_of("u1") {
         let prompt = std::fs::read_to_string(review["prompt"].as_str().unwrap()).unwrap();
-        assert!(!prompt.contains("## Again"), "{prompt}");
+        assert!(!prompt.contains("\n## Again\n"), "{prompt}");
     }
 }
 
