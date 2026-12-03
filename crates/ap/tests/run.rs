@@ -11003,7 +11003,8 @@ result() { printf '{"type":"result","subtype":"%s","is_error":%s,"num_turns":1,"
 case $(cat "$here/mode" 2>/dev/null) in
   cut) init; printf '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour"},"session_id":"%s"}\n' "$sid"
        result 'You have hit your 5-hour limit · resets 6:30pm (UTC)' true error_during_execution ;;
-  hang) init; sleep 600 ;;
+  # The fake clock moves 120 s, so the launch on the PC ends `timeout` at `ap run`'s next poll.
+  hang) init; echo 120 > @T@/clock; sleep 600 ;;
   nores) exit 1 ;;
   firstline) init; if [ "$resumed" = 1 ]; then result 'Verdict: accept\nhead'; else result 'no verdict here'; fi ;;
   build) init
@@ -12248,58 +12249,86 @@ fn pc_r62_an_ask_goes_to_the_pc_with_resume_of_the_session_there() {
     assert!(second.contains("--resume"), "{second}");
 }
 
+/// R62's way back, the shared assertions: a look whose launch on the PC ends other than ok (by the
+/// PC stand-in's mode `pc_mode` or the flag `flag`) is followed by one launch here on the look's own
+/// account, whose fake answers in `local_mode`. It returns the fake and the record for a caller's
+/// further assertions.
+fn way_back_here(
+    case: &str,
+    flag: Option<&str>,
+    pc_mode: &str,
+    local_mode: &str,
+    timeout: Option<Value>,
+) -> (Fake, Value) {
+    let mut f = Fake::new();
+    f.pc();
+    f.mode("a1", local_mode);
+    f.mode("a2", "answer");
+    std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+    if let Some(flag) = flag {
+        f.ts_flag(flag);
+    }
+    if !pc_mode.is_empty() {
+        f.pc_mode(pc_mode);
+    }
+    let mut r = f.look("x.md");
+    r["next_accounts"] = json!([f.p("a2")]);
+    if let Some(t) = timeout {
+        r["timeout_seconds"] = t;
+    }
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!(status, 0, "{case} {v}");
+    // One launch on the PC, one here on `account`: no move to `next_accounts`.
+    let attempts = v["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2, "{case} {v}");
+    assert_eq!(
+        (attempts[0]["host"].clone(), attempts[0]["account"].clone()),
+        (json!("pc"), json!("pc-stage")),
+        "{case}"
+    );
+    assert_eq!(
+        (attempts[1]["host"].clone(), attempts[1]["account"].clone()),
+        (json!("local"), json!(f.p("a1"))),
+        "{case}"
+    );
+    assert_ne!(attempts[0]["state"], "ok");
+    assert_eq!(v["host"], "local");
+    assert_eq!(v["host_reason"], "pc_lost");
+    assert_eq!(v["account"], f.p("a1"));
+    assert_ne!(
+        attempts[0]["session"], attempts[1]["session"],
+        "a new session"
+    );
+    assert_eq!(f.ts_launches().len(), 1);
+    assert_eq!(f.launches.len(), 2);
+    (f, v)
+}
+
 // spec: specs/ap/run.md#R62
 #[test]
 fn pc_r62_a_launch_on_the_pc_that_ends_other_than_ok_is_followed_by_one_launch_here() {
-    // A lost one (the connection ends with no result), a cut, a timeout and a failed launch.
+    // A lost one (the connection ends with no result), a cut and a failed launch.
     for (case, flag, mode) in [
         ("lost", Some("launch-lost"), ""),
         ("cut", None, "cut"),
-        ("timeout", None, "hang"),
         ("failed", Some("launch-fail"), ""),
     ] {
-        let mut f = Fake::new();
-        f.pc();
-        f.mode("a1", "answer");
-        f.mode("a2", "answer");
-        std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
-        if let Some(flag) = flag {
-            f.ts_flag(flag);
-        }
-        if !mode.is_empty() {
-            f.pc_mode(mode);
-        }
-        let mut r = f.look("x.md");
-        r["next_accounts"] = json!([f.p("a2")]);
-        if case == "timeout" {
-            r["timeout_seconds"] = json!(2);
-        }
-        let (v, status) = f.run(&r).unwrap();
-        assert_eq!(status, 0, "{case} {v}");
-        // One launch on the PC, one here on `account`: no move to `next_accounts`.
-        let attempts = v["attempts"].as_array().unwrap();
-        assert_eq!(attempts.len(), 2, "{case} {v}");
-        assert_eq!(
-            (attempts[0]["host"].clone(), attempts[0]["account"].clone()),
-            (json!("pc"), json!("pc-stage")),
-            "{case}"
-        );
-        assert_eq!(
-            (attempts[1]["host"].clone(), attempts[1]["account"].clone()),
-            (json!("local"), json!(f.p("a1"))),
-            "{case}"
-        );
-        assert_ne!(attempts[0]["state"], "ok");
-        assert_eq!(v["host"], "local");
-        assert_eq!(v["host_reason"], "pc_lost");
-        assert_eq!(v["account"], f.p("a1"));
-        assert_ne!(
-            attempts[0]["session"], attempts[1]["session"],
-            "a new session"
-        );
-        assert_eq!(f.ts_launches().len(), 1);
-        assert_eq!(f.launches.len(), 2);
+        way_back_here(case, flag, mode, "answer", None);
     }
+}
+
+// spec: specs/ap/run.md#R62
+#[test]
+fn pc_r62_a_timeout_on_the_pc_is_followed_by_one_launch_here() {
+    // The PC's timeout comes from the fake clock, which its stand-in moves by 120 s; the launch
+    // here has 120 real seconds and answers after 2.5 s, past the old bound of 2 s.
+    let (f, v) = way_back_here("timeout", None, "hang", "late", Some(json!(120)));
+    assert_eq!(v["attempts"][0]["state"], "timeout", "{v}");
+    assert_eq!(v["attempts"][1]["state"], "ok", "{v}");
+    assert_eq!(
+        std::fs::read_to_string(f.p("x.md")).unwrap(),
+        "Verdict: accept\nlate"
+    );
 }
 
 // spec: specs/ap/run.md#R62
