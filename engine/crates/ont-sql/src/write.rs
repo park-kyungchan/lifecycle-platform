@@ -3,7 +3,7 @@ use crate::read::{Head, decode_word, read_head, word};
 use crate::{Refusal, db, esc, to_i64};
 use ont_core::schema::{PropertyType, Schema, SchemaPin, SchemaSet, codes};
 use ont_core::{Change, Id, Knowledge, Observation, Scope};
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -161,7 +161,7 @@ impl<'a> Write<'a> {
             key,
             scope,
             observation,
-            ingested_at,
+            ingested_at: _,
         } = edit;
         let schema = self.schema;
         // (a)
@@ -242,77 +242,7 @@ impl<'a> Write<'a> {
                 }
             }
         }
-        // (h)
-        let duplicate: bool = db(self.tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM history WHERE type=?1 AND key=?2 AND revision=?3)",
-            params![object_type, key, observation.revision],
-            |r| r.get(0),
-        ))?;
-        if duplicate {
-            return Err(Refusal::new("duplicate_revision"));
-        }
-        let head = self.head(object_type, key)?;
-        // (i)
-        if let Some(h) = &head
-            && h.scope != *scope
-        {
-            return Err(Refusal::new("scope_conflict"));
-        }
-        // (j)
-        let live = head.as_ref().filter(|h| !h.retracted);
-        let order_ok = match live {
-            None => observation.change == Change::Initial,
-            Some(h) => {
-                observation.change != Change::Initial
-                    && observation.supersedes.as_deref() == Some(h.revision.as_str())
-            }
-        };
-        if !order_ok {
-            return Err(Refusal::new("revision_conflict"));
-        }
-        // (k)
-        if observation.change == Change::Refresh
-            && live.is_some_and(|h| h.fields != observation.fields)
-        {
-            return Err(Refusal::violation(codes::REFRESH_FIELDS_DIFFER, "/fields"));
-        }
-        let empty = BTreeMap::new();
-        let previous = live.map_or(&empty, |h| &h.fields);
-        let delta = changes(previous, &observation.fields);
-        let scope_json = serde_json::to_string(scope)
-            .map_err(|_| Refusal::violation(codes::SCOPE_KEYS_MISMATCH, "/scope/keys"))?;
-        db(self.tx.execute(
-            "INSERT INTO history(type,key,revision,source_revision,observed_at,fresh_until,change,supersedes,coverage,fields,lineage,ingested_at,schema_version) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
-            params![
-                object_type,
-                key,
-                observation.revision,
-                observation.source_revision,
-                to_i64(observation.observed_at)?,
-                to_i64(observation.fresh_until)?,
-                word(&observation.change)?,
-                observation.supersedes,
-                word(&observation.coverage)?,
-                json_text(&delta)?,
-                json_text(&observation.lineage)?,
-                to_i64(*ingested_at)?,
-                to_i64(self.pin.version)?,
-            ],
-        ))?;
-        let sequence = self.tx.last_insert_rowid();
-        db(self.tx.execute(
-            "INSERT INTO heads(type,key,fields,revision,sequence,scope,retracted) VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(type,key) DO UPDATE SET fields=excluded.fields,revision=excluded.revision,sequence=excluded.sequence,scope=excluded.scope,retracted=excluded.retracted",
-            params![
-                object_type,
-                key,
-                json_text(&observation.fields)?,
-                observation.revision,
-                sequence,
-                scope_json,
-                i64::from(observation.change == Change::Retraction),
-            ],
-        ))?;
-        Ok(sequence)
+        write_edit(&self.tx, self.domain, edit, self.pin.version)
     }
 
     /// Log one action, applied or refused; the answer is its `seq`.
@@ -426,4 +356,91 @@ impl<'a> Write<'a> {
         ))?;
         Ok(self.tx.last_insert_rowid())
     }
+}
+
+/// Checks (h) to (k) of an append, then its history row under
+/// `schema_version` and its head; the answer is the row's sequence.
+pub(crate) fn write_edit(
+    tx: &Connection,
+    domain: &str,
+    edit: &Edit,
+    schema_version: u64,
+) -> Result<i64, Refusal> {
+    let Edit {
+        object_type,
+        key,
+        scope,
+        observation,
+        ingested_at,
+    } = edit;
+    // (h)
+    let duplicate: bool = db(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM history WHERE type=?1 AND key=?2 AND revision=?3)",
+        params![object_type, key, observation.revision],
+        |r| r.get(0),
+    ))?;
+    if duplicate {
+        return Err(Refusal::new("duplicate_revision"));
+    }
+    let head = read_head(tx, domain, object_type, key)?;
+    // (i)
+    if let Some(h) = &head
+        && h.scope != *scope
+    {
+        return Err(Refusal::new("scope_conflict"));
+    }
+    // (j)
+    let live = head.as_ref().filter(|h| !h.retracted);
+    let order_ok = match live {
+        None => observation.change == Change::Initial,
+        Some(h) => {
+            observation.change != Change::Initial
+                && observation.supersedes.as_deref() == Some(h.revision.as_str())
+        }
+    };
+    if !order_ok {
+        return Err(Refusal::new("revision_conflict"));
+    }
+    // (k)
+    if observation.change == Change::Refresh && live.is_some_and(|h| h.fields != observation.fields)
+    {
+        return Err(Refusal::violation(codes::REFRESH_FIELDS_DIFFER, "/fields"));
+    }
+    let empty = BTreeMap::new();
+    let previous = live.map_or(&empty, |h| &h.fields);
+    let delta = changes(previous, &observation.fields);
+    let scope_json = serde_json::to_string(scope)
+        .map_err(|_| Refusal::violation(codes::SCOPE_KEYS_MISMATCH, "/scope/keys"))?;
+    db(tx.execute(
+        "INSERT INTO history(type,key,revision,source_revision,observed_at,fresh_until,change,supersedes,coverage,fields,lineage,ingested_at,schema_version) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+        params![
+            object_type,
+            key,
+            observation.revision,
+            observation.source_revision,
+            to_i64(observation.observed_at)?,
+            to_i64(observation.fresh_until)?,
+            word(&observation.change)?,
+            observation.supersedes,
+            word(&observation.coverage)?,
+            json_text(&delta)?,
+            json_text(&observation.lineage)?,
+            to_i64(*ingested_at)?,
+            to_i64(schema_version)?,
+        ],
+    ))?;
+    let sequence = tx.last_insert_rowid();
+    db(tx.execute(
+        "INSERT INTO heads(type,key,fields,revision,sequence,scope,retracted) VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(type,key) DO UPDATE SET fields=excluded.fields,revision=excluded.revision,sequence=excluded.sequence,scope=excluded.scope,retracted=excluded.retracted",
+        params![
+            object_type,
+            key,
+            json_text(&observation.fields)?,
+            observation.revision,
+            sequence,
+            scope_json,
+            i64::from(observation.change == Change::Retraction),
+        ],
+    ))?;
+    Ok(sequence)
 }

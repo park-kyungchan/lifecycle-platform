@@ -29,6 +29,7 @@ pub mod aggregate;
 pub mod around;
 pub mod backup;
 pub mod cli;
+pub mod convert;
 pub mod describe;
 pub mod function;
 pub mod get;

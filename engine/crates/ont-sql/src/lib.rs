@@ -2,10 +2,12 @@
 //! WAL mode, under a directory given at open. `ont` does not use it yet.
 pub use rusqlite;
 
+mod carry;
 mod install;
 mod read;
 mod write;
 
+pub use carry::{CarriedAction, CarriedEdit, CarriedInstall, Carry};
 pub use install::Install;
 pub use read::{Head, HistoryRow, Snapshot, fold};
 pub use write::{ActionRow, Edit, FnCall, Write};
