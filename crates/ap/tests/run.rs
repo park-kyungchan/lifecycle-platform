@@ -435,6 +435,9 @@ impl Fake {
     /// The path the fake reads for `path`: under `<t>/credentials` for a name of the host's
     /// credentials directory, else the path itself.
     fn mapped(&self, path: &str) -> String {
+        if let Some(rest) = path.strip_prefix("/sys/fs/cgroup/") {
+            return self.p(&format!("cgroup/{rest}"));
+        }
         match path.strip_prefix(CREDENTIALS) {
             Some(name) => self.p(&format!("credentials/{name}")),
             None => path.to_owned(),
@@ -697,6 +700,9 @@ impl System for Fake {
             ["systemd-run", "--scope", "--quiet", "--collect"]
         );
         assert!(argv[..unit_at].contains(&"--slice=agents.slice".to_owned()));
+        // The scope's name, for a fake CLI that writes its `cpu.stat` (`specs/ap/run.md` R64).
+        let scope = argv[..unit_at].iter().find_map(|a| a.strip_prefix("--unit="));
+        std::fs::write(self.t.join("unit"), scope.unwrap())?;
         // A launch on the PC (`specs/ap/run.md` R59): the stand-in `tailscale` runs the PC's side.
         if argv[unit_at + 1] == "tailscale" {
             let unit = argv[..unit_at]
@@ -763,9 +769,19 @@ impl System for Fake {
     fn policy_file(&self) -> Option<PathBuf> {
         self.policy.clone()
     }
-    /// A path under the host's credentials directory reads from `<t>/credentials`; any other path
-    /// as the default reads it (a test writes no `/etc`).
+    /// A path under the host's credentials directory reads from `<t>/credentials`, one under
+    /// `/sys/fs/cgroup/` from `<t>/cgroup`; any other path as the default reads it (a test writes no
+    /// `/etc`). A read of a `cpu.stat` (`specs/ap/run.md` R64) appends the fake clock's seconds as
+    /// one line to `<t>/cpu.reads`, so that a fake CLI can wait for it.
     fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+        if path.ends_with("/cpu.stat") {
+            use std::io::Write as _;
+            let mut reads = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.t.join("cpu.reads"))?;
+            writeln!(reads, "{}", self.shift().as_secs())?;
+        }
         let path = self.mapped(path);
         if !std::fs::metadata(&path)?.is_file() {
             return Err(std::io::ErrorKind::InvalidInput.into());
@@ -897,6 +913,7 @@ fn a1_answer_is_saved_byte_for_byte_and_the_record_has_every_member() {
         "attempts",
         "compact_window",
         "compact_percent",
+        "cpu_seconds",
         "policy",
         "run_object",
         "auth",
@@ -3211,6 +3228,7 @@ fn cut1_a_stream_without_the_event_has_no_limit_and_attempts_has_one_entry() {
         "worked",
         "continued",
         "asked",
+        "cpu_seconds",
         "limit",
         "auth",
         "auth_fault",
@@ -4975,6 +4993,7 @@ fn g4_a_result_with_an_answer_is_ok_and_its_response_is_saved_byte_for_byte() {
         "attempts",
         "compact_window",
         "compact_percent",
+        "cpu_seconds",
         "home",
         "policy",
         "run_object",
@@ -13389,4 +13408,152 @@ fn limits_r21_no_byte_of_a_token_leaves_in_the_answer_or_the_files() {
         f.no_token(&v, &out, &secrets);
     }
     assert_eq!(f.renewals.len(), 3);
+}
+
+/// What a fake CLI does with the CPU counters of its scope (`specs/ap/run.md` R64).
+impl Fake {
+    /// Shell text that writes `text` (with a newline) as the `cpu.stat` of the last launch's scope.
+    fn cpu_stat(&self, text: &str) -> String {
+        let t = self.t.display();
+        format!(
+            "s='{t}/cgroup/agents.slice/'\"$(cat '{t}/unit')\"; mkdir -p \"$s\"; printf '%s\\n' '{text}' > \"$s/cpu.stat\"\n"
+        )
+    }
+    /// Shell text that removes the `cpu.stat` of the last launch's scope.
+    fn cpu_gone(&self) -> String {
+        let t = self.t.display();
+        format!("rm -f '{t}/cgroup/agents.slice/'\"$(cat '{t}/unit')\"/cpu.stat\n")
+    }
+    /// Shell text that moves the fake clock to `at` seconds and waits up to 20 s until `cpu.reads`
+    /// holds `reads` lines, and a little more so that the reading's own step has ended.
+    fn cpu_due(&self, at: u64, reads: usize) -> String {
+        let t = self.t.display();
+        format!(
+            "echo {at} > '{t}/clock'\n\
+             for _ in $(seq 200); do [ \"$(cat '{t}/cpu.reads' 2>/dev/null | wc -l)\" -ge {reads} ] && break; sleep 0.1; done\n\
+             sleep 0.3\n"
+        )
+    }
+    /// The CLI on a1 runs `body` in its `cwd`, then answers `Verdict: accept` (mode `script`); the
+    /// clock and the readings start afresh.
+    fn cpu_script(&self, body: &str) {
+        let _ = std::fs::remove_file(self.t.join("clock"));
+        let _ = std::fs::remove_file(self.t.join("cpu.reads"));
+        let script = format!("{body}printf 'Verdict: accept\\ncpu'\n");
+        std::fs::write(self.t.join("bin/script-a1.sh"), script).unwrap();
+        self.mode("a1", "script");
+    }
+    /// The fake CLI behind a wrapper that first copies the file `<t>/cpu-<account basename>`, when
+    /// it exists, to the `cpu.stat` of the launch's scope.
+    fn cpu_wrapper(&self) {
+        let t = self.t.display();
+        let wrapper = format!(
+            "#!/usr/bin/env bash\n\
+             a=$(basename \"$CLAUDE_CONFIG_DIR\")\n\
+             if [ -f '{t}/cpu-'\"$a\" ]; then s='{t}/cgroup/agents.slice/'\"$(cat '{t}/unit')\"; mkdir -p \"$s\" && cp '{t}/cpu-'\"$a\" \"$s/cpu.stat\"; fi\n\
+             exec '{t}/bin/claude-fake' \"$@\"\n"
+        );
+        std::fs::write(self.t.join("bin/claude-fake"), FAKE).unwrap();
+        std::fs::write(self.t.join("bin/claude"), wrapper).unwrap();
+        for name in ["claude", "claude-fake"] {
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(self.t.join("bin").join(name), mode).unwrap();
+        }
+        forks::settled();
+    }
+}
+
+// spec: specs/ap/run.md#R64
+#[test]
+fn cpu_r64_usage_usec_is_read_every_30_seconds_and_once_at_the_end() {
+    let mut f = Fake::new();
+    // A launch without a sign-in (no `limits`): its CPU is still read every 30 seconds.
+    let body = [
+        f.cpu_stat("usage_usec 1000000\nuser_usec 7"),
+        f.cpu_due(31, 1),
+        f.cpu_stat("usage_usec 2000000"),
+        f.cpu_due(62, 2),
+        f.cpu_stat("usage_usec 2500000"),
+    ]
+    .concat();
+    f.cpu_script(&body);
+    let (v, status) = f.run(&f.request("x.md")).unwrap();
+    assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
+    let reads = f.text("cpu.reads");
+    let reads: Vec<&str> = reads.lines().collect();
+    // At 31 and 62 seconds, and once when the wait ended, before the stop.
+    assert_eq!(reads.len(), 3, "{reads:?}");
+    assert_eq!(reads[..2], ["31", "62"]);
+    assert_eq!(v["attempts"][0]["cpu_seconds"], json!(2.5), "{v}");
+    assert_eq!(v["cpu_seconds"], json!(2.5));
+    assert_eq!(f.record("x.md"), v);
+}
+
+// spec: specs/ap/run.md#R64
+#[test]
+fn cpu_r64_an_unreadable_or_malformed_cpu_stat_leaves_null_and_nothing_else() {
+    let mut f = Fake::new();
+    let cpu = |v: &Value| (v["attempts"][0]["cpu_seconds"].clone(), v["cpu_seconds"].clone());
+    // No file.
+    f.cpu_script("");
+    let (none, none_status) = f.run(&f.request("n.md")).unwrap();
+    assert_eq!(cpu(&none), (Value::Null, Value::Null), "{none}");
+    assert_eq!(f.record("n.md"), none);
+    // A file whose value is no number.
+    f.cpu_script(&f.cpu_stat("usage_usec x"));
+    let (v, _) = f.run(&f.request("m.md")).unwrap();
+    assert_eq!(cpu(&v), (Value::Null, Value::Null), "{v}");
+    // A file read at 31 seconds and removed before the end: the last reading that gave a number.
+    let body = [
+        f.cpu_stat("usage_usec 1500000"),
+        f.cpu_due(31, 1),
+        f.cpu_gone(),
+    ]
+    .concat();
+    f.cpu_script(&body);
+    let (v, _) = f.run(&f.request("r.md")).unwrap();
+    assert_eq!(f.text("cpu.reads").lines().count(), 2);
+    assert_eq!(cpu(&v), (json!(1.5), json!(1.5)), "{v}");
+    assert_eq!(f.record("r.md"), v);
+    // Nothing else differs from a run whose file gives a number.
+    f.cpu_script(&f.cpu_stat("usage_usec 1000000"));
+    let (read, read_status) = f.run(&f.request("w.md")).unwrap();
+    assert_eq!(cpu(&read), (json!(1.0), json!(1.0)), "{read}");
+    let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(keys(&none), keys(&read));
+    assert_eq!(keys(&none["attempts"][0]), keys(&read["attempts"][0]));
+    for k in ["state", "unmet"] {
+        assert_eq!(none[k], read[k], "{k}");
+    }
+    assert_eq!((none_status, read_status), (0, 0));
+    assert_eq!(none["answer"]["sha256"], read["answer"]["sha256"]);
+    assert_eq!(none["answer"]["sha256"], f.sha("n.md"));
+}
+
+// spec: specs/ap/run.md#R64
+#[test]
+fn cpu_r64_the_record_sums_the_cpu_seconds_of_its_launches() {
+    let mut f = Fake::new();
+    f.cpu_wrapper();
+    std::fs::write(f.t.join("cpu-a1"), "usage_usec 2500000\n").unwrap();
+    std::fs::write(f.t.join("cpu-a2"), "usage_usec 1250000\n").unwrap();
+    // a1 is cut before work, a2 answers: two launches, two scopes.
+    f.mode("a1", "limit1");
+    let cpu = |v: &Value| {
+        (
+            v["attempts"][0]["cpu_seconds"].clone(),
+            v["attempts"][1]["cpu_seconds"].clone(),
+            v["cpu_seconds"].clone(),
+        )
+    };
+    let (v, status) = f.run(&f_request_with_next(&f, "w.md")).unwrap();
+    assert_eq!((status, v["attempts"].as_array().unwrap().len()), (0, 2), "{v}");
+    assert_eq!(cpu(&v), (json!(2.5), json!(1.25), json!(3.75)), "{v}");
+    assert_eq!(f.record("w.md"), v);
+    // No file for the first: a null entry counts 0.
+    std::fs::remove_file(f.t.join("cpu-a1")).unwrap();
+    let (v, status) = f.run(&f_request_with_next(&f, "x.md")).unwrap();
+    assert_eq!((status, v["attempts"].as_array().unwrap().len()), (0, 2), "{v}");
+    assert_eq!(cpu(&v), (Value::Null, json!(1.25), json!(1.25)), "{v}");
+    assert_eq!(f.record("x.md"), v);
 }

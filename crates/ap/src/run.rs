@@ -2374,6 +2374,48 @@ const SIGN_IN_MAX: usize = 65_536;
 const SIGN_IN_BLOCK: usize = 4_096;
 /// A reading of the sign-in while a launch runs is due this long after the last one.
 const READING: Duration = Duration::from_secs(30);
+/// A reading of a launch's CPU is due this long after the last one, for every launch (R64).
+const CPU_READING: Duration = Duration::from_secs(30);
+/// The CPU counters of a launch's scope (R64): `unit` is the scope's name, `ap-run-<uuid>.scope`.
+fn cpu_stat(unit: &str) -> String {
+    format!("/sys/fs/cgroup/{SLICE}/{unit}/cpu.stat")
+}
+/// The CPU seconds `cpu.stat` holds: its first line whose first word is `usage_usec`, with exactly
+/// one more word, a `u64` of microseconds; None for any other content (R64).
+fn usage_seconds(bytes: &[u8]) -> Option<f64> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let line = text
+        .lines()
+        .find(|l| l.split_whitespace().next() == Some("usage_usec"))?;
+    let mut words = line.split_whitespace().skip(1);
+    let usec: u64 = words.next()?.parse().ok()?;
+    if words.next().is_some() {
+        return None;
+    }
+    Some(usec as f64 / 1_000_000.0)
+}
+/// The record's `cpu_seconds`: the sum of the numbers its entries hold, null when none holds one
+/// (R64).
+fn cpu_sum(attempts: &Value) -> Value {
+    let numbers: Vec<f64> = attempts
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e["cpu_seconds"].as_f64())
+        .collect();
+    match numbers.is_empty() {
+        true => Value::Null,
+        false => json!(numbers.iter().sum::<f64>()),
+    }
+}
+/// One reading of the launch's CPU (R64): a number sets the launch's entry and the record's sum;
+/// anything else changes nothing.
+fn read_cpu(s: &impl System, unit: &str, record: &mut Value, at: usize) {
+    if let Some(x) = s.read(&cpu_stat(unit)).ok().and_then(|b| usage_seconds(&b)) {
+        record["attempts"][at]["cpu_seconds"] = json!(x);
+        record["cpu_seconds"] = cpu_sum(&record["attempts"]);
+    }
+}
 /// At most one call of `claude auth status` for one account in this long.
 const RENEWAL_GAP: Duration = Duration::from_secs(60);
 /// An end this near (in milliseconds), or past, has the CLI outside `limits` renew the sign-in.
@@ -3231,7 +3273,7 @@ fn attempt(
         record["auth_fault"] = Value::Null;
     }
     let mut attempts = earlier.to_vec();
-    let mut entry = json!({"continued": continued, "asked": ask});
+    let mut entry = json!({"continued": continued, "asked": ask, "cpu_seconds": null});
     // A request with `host` says where each launch ran (R63).
     if q.host {
         let host = if pc.is_some() { "pc" } else { "local" };
@@ -3247,6 +3289,8 @@ fn attempt(
     }
     attempts.push(entry);
     record["attempts"] = json!(attempts);
+    // The sum of the launches' CPU, the earlier ones' from the first write (R64).
+    record["cpu_seconds"] = cpu_sum(&record["attempts"]);
     mirror(&mut record, false);
     if let Some((path, _, sha256)) = &q.schema {
         record["answer_schema"] = json!({"path": path, "sha256": sha256});
@@ -3596,6 +3640,8 @@ fn attempt(
         ..Seen::default()
     };
     let (mut offset, mut partial, mut kept) = (0, vec![], true);
+    // The launch's CPU is read every 30 seconds from its start, for every launch (R64).
+    let mut cpu_last = started;
     let end = loop {
         let exited = !matches!(child.try_wait(), Ok(None));
         follow(reader, &mut offset, &mut partial, &mut seen);
@@ -3613,6 +3659,10 @@ fn attempt(
         if s.now().duration_since(started) >= bound {
             break End::Timeout;
         }
+        if s.now().duration_since(cpu_last) >= CPU_READING {
+            read_cpu(&*s, &unit, &mut record, earlier.len());
+            cpu_last = s.now();
+        }
         // The derived sign-in follows the account's, read again every 30 seconds (R15).
         if let Some(sign) = &mut sign
             && s.now().duration_since(sign.last) >= READING
@@ -3624,6 +3674,8 @@ fn attempt(
         }
         s.pause(Duration::from_millis(100));
     };
+    // A last reading before the stop, after which the scope is collected (R64).
+    read_cpu(&*s, &unit, &mut record, earlier.len());
     let stopped = stop(s, &unit, &mut child);
     // The launch has ended: its derived sign-in goes (R15).
     drop(sign);
@@ -4356,10 +4408,37 @@ fn answered(
 mod tests {
     use super::{
         AGY_PAST_END, BWRAP, MOVED, MOVED_WORK, SIGN_IN_MAX, agy_end, agy_renewal_copy,
-        agy_token_end, check_view, derive_agy, glob, limit_text, lossy, stamp,
+        agy_token_end, check_view, cpu_stat, cpu_sum, derive_agy, glob, limit_text, lossy, stamp,
+        usage_seconds,
     };
     use serde_json::{Value, json};
     use std::time::{Duration, UNIX_EPOCH};
+    #[test]
+    fn cpu_stat_gives_usage_usec_alone() {
+        assert_eq!(
+            cpu_stat("ap-run-x.scope"),
+            "/sys/fs/cgroup/agents.slice/ap-run-x.scope/cpu.stat"
+        );
+        assert_eq!(usage_seconds(b"usage_usec 2500000\nuser_usec 7\n"), Some(2.5));
+        assert_eq!(usage_seconds(b"user_usec 7\nusage_usec 0\n"), Some(0.0));
+        for bad in [
+            &b"usage_usec x\n"[..],
+            b"usage_usec 1 2\n",
+            b"usage_usec\n",
+            b"usage_usec -1\n",
+            b"user_usec 7\n",
+            b"",
+            b"usage_usec 1\xff\n",
+        ] {
+            assert_eq!(usage_seconds(bad), None, "{bad:?}");
+        }
+        // The first `usage_usec` line decides.
+        assert_eq!(usage_seconds(b"usage_usec x\nusage_usec 1000000\n"), None);
+        assert_eq!(cpu_sum(&json!([])), Value::Null);
+        assert_eq!(cpu_sum(&json!([{"cpu_seconds": null}, {}])), Value::Null);
+        let sum = json!([{"cpu_seconds": null}, {"cpu_seconds": 1.25}, {"cpu_seconds": 2.5}]);
+        assert_eq!(cpu_sum(&sum), json!(3.75));
+    }
     #[test]
     fn stamps_are_utc_rfc3339() {
         assert_eq!(stamp(UNIX_EPOCH), "1970-01-01T00:00:00Z");
