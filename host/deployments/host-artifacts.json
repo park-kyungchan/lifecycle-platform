@@ -40,5 +40,17 @@
     "destination": "deployments/host-firewall/host-firewall.service",
     "sha256": "e492d2f4ceaf65b207d4744eb4277ce4e0a9a52ae585d9f8ce53d3429380df0d",
     "sanitization": "none"
+  },
+  {
+    "source": "/etc/systemd/system/agents.slice.d/10-ceiling.conf",
+    "destination": "deployments/cpu-ceiling/agents.slice.d/10-ceiling.conf",
+    "sha256": "c76cd362b9ccb9db4c89cb032608167dae553d50de0855dada5d4cb872e9590b",
+    "sanitization": "none; the repository's copy is the source, installed from the merged commit"
+  },
+  {
+    "source": "/etc/systemd/system/system.slice.d/10-ceiling.conf",
+    "destination": "deployments/cpu-ceiling/system.slice.d/10-ceiling.conf",
+    "sha256": "2890c8a0e67e8ada7ca48a68a389fc617e05293cb14dcd68ba4d216b56acf681",
+    "sanitization": "none; the repository's copy is the source, installed from the merged commit"
   }
 ]

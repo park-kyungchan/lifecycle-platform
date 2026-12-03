@@ -130,13 +130,13 @@
  },
  "quota": {
   "slice": "agents.slice",
-  "busy_limit": 95,
+  "busy_limit": 90,
   "margin": 5,
   "floor": 60,
-  "ceiling": 170
+  "ceiling": 120
  },
  "work": {
-  "slots": 6,
+  "slots": 4,
   "slice": "agents.slice",
   "prefix": "ap-unit"
  },
