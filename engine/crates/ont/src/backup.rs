@@ -190,101 +190,161 @@ fn failure_text(failure: Failure) -> String {
     }
 }
 
-/// Remove a copy of the second core and its `-wal` and `-shm`.
-fn remove_copy(path: &Path) {
-    let _ = std::fs::remove_file(path);
-    for suffix in ["-wal", "-shm"] {
-        let mut name = path.as_os_str().to_os_string();
-        name.push(suffix);
-        let _ = std::fs::remove_file(PathBuf::from(name));
+thread_local! {
+    static BEFORE_PUBLISH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+/// Test seam: run once on this thread, after the publication of a backup on
+/// the second store core finds its first free name and before it links it.
+#[doc(hidden)]
+pub fn __set_before_publish_hook(hook: impl FnOnce() + 'static) {
+    BEFORE_PUBLISH.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+/// A private directory `.tmp-<pid>-<k>` of mode 0700 in `dir`, k from 1.
+fn private_dir(dir: &Path) -> Result<PathBuf, Failure> {
+    let pid = std::process::id();
+    let mut k: u32 = 1;
+    loop {
+        let path = dir.join(format!(".tmp-{pid}-{k}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                k = k
+                    .checked_add(1)
+                    .ok_or(Failure::Internal(crate::internal!("backup_private_failed")))?;
+            }
+            Err(_) => return Err(Failure::Internal(crate::internal!("backup_private_failed"))),
+        }
     }
 }
 
-/// One verified copy of one domain's file into `dir` (R30): the target is
-/// `<domain>-<stamp>.sqlite`, else `-<n>` from 2; `VACUUM INTO`, mode 0600,
-/// the readback of the pin, then the sha256 of the bytes. A failure removes
-/// the copy it made.
-fn take_domain(
-    store: &ont_sql::Store,
-    dir: &Path,
-    domain: &str,
-    stamp: &str,
-) -> Result<(PathBuf, String), Failure> {
-    let pin = store
-        .schema_set()
-        .pin(domain)
-        .cloned()
-        .ok_or(Failure::Internal(crate::internal!("backup_pin_missing")))?;
-    let mut target = dir.join(format!("{domain}-{stamp}.sqlite"));
-    let mut n = 2;
-    while target.exists() {
-        target = dir.join(format!("{domain}-{stamp}-{n}.sqlite"));
-        n += 1;
-    }
-    if let Err(e) = store.backup_to(domain, &target) {
-        // `backup_to` refuses an existing target before it writes, so any
-        // other failure may have left a partial file of ours.
-        if e.code != "backup_target_exists" {
-            remove_copy(&target);
+/// A name is taken when it or its `-wal`, `-shm` or `-journal` exists, of
+/// any kind; nothing there is read or followed.
+fn taken(path: &Path) -> bool {
+    std::iter::once(String::new())
+        .chain(["-wal", "-shm", "-journal"].map(String::from))
+        .any(|suffix| {
+            let mut name = path.as_os_str().to_os_string();
+            name.push(suffix);
+            std::fs::symlink_metadata(PathBuf::from(name)).is_ok()
+        })
+}
+
+/// One verified copy of each domain's file in the private directory (R30):
+/// `VACUUM INTO <private>/<domain>.sqlite`, mode 0600, the readback of the
+/// pin, then the sha256 of the bytes.
+fn copy_domains<'a>(
+    store: &'a ont_sql::Store,
+    private: &Path,
+) -> Result<Vec<(&'a str, PathBuf, String)>, Failure> {
+    let mut copies = Vec::new();
+    for domain in store.domains() {
+        let pin = store
+            .schema_set()
+            .pin(domain)
+            .cloned()
+            .ok_or(Failure::Internal(crate::internal!("backup_pin_missing")))?;
+        let target = private.join(format!("{domain}.sqlite"));
+        if let Err(e) = store.backup_to(domain, &target) {
+            return Err(crate::sql::sql_err(e));
         }
-        return Err(crate::sql::sql_err(e));
-    }
-    let verified = (|| -> Result<String, Failure> {
         set_mode(&target, 0o600)?;
         if let Err(e) = ont_sql::verify_copy(&target, &pin) {
             return Err(crate::sql::sql_err(e));
         }
         let bytes = io!(std::fs::read(&target), "backup_read_failed");
-        Ok(sha256_hex(&bytes))
-    })();
-    match verified {
-        Ok(sha256) => Ok((target, sha256)),
-        Err(e) => {
-            remove_copy(&target);
-            Err(e)
-        }
+        copies.push((domain, target, sha256_hex(&bytes)));
     }
+    Ok(copies)
 }
 
-/// The copies of `backup` with `--sql-store DIR` (R30, R31): one of each
-/// domain's file under `DIR/backup`, in domain order; a failure removes every
-/// copy the call made and runs no retention. Then the newest three of each
-/// domain are kept; the first failure of that step is `retention_failure`.
+/// Publish each copy by a hard link under the first free name
+/// `<domain>-<stamp>.sqlite`, else `-<n>` from 2; a name another call made
+/// meanwhile takes the next n. Every name linked is pushed to `linked`.
+fn publish(
+    copies: &[(&str, PathBuf, String)],
+    dir: &Path,
+    stamp: &str,
+    linked: &mut Vec<PathBuf>,
+) -> Result<(), Failure> {
+    for (domain, source, _) in copies {
+        let mut n: u32 = 1;
+        loop {
+            let name = if n == 1 {
+                format!("{domain}-{stamp}.sqlite")
+            } else {
+                format!("{domain}-{stamp}-{n}.sqlite")
+            };
+            let target = dir.join(name);
+            if !taken(&target) {
+                let hook = BEFORE_PUBLISH.with(|slot| slot.borrow_mut().take());
+                if let Some(hook) = hook {
+                    hook();
+                }
+                match std::fs::hard_link(source, &target) {
+                    Ok(()) => {
+                        linked.push(target);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(_) => {
+                        return Err(Failure::Internal(crate::internal!("backup_publish_failed")));
+                    }
+                }
+            }
+            n = n
+                .checked_add(1)
+                .ok_or(Failure::Internal(crate::internal!("backup_publish_failed")))?;
+        }
+    }
+    Ok(())
+}
+
+/// The copies of `backup` with `--sql-store DIR` (R30, R31) under the
+/// store's canonical directory: every domain's file is copied and verified
+/// in a private directory, then published by hard links; the private
+/// directory is always removed, and a failure also removes the names this
+/// call linked and runs no retention. Then the newest three of each domain
+/// are kept; the first failure of that step is `retention_failure`. Each
+/// answer's `path` is `DIR/backup/<name>` with DIR as given.
 pub(crate) fn take_domains(
     store: &ont_sql::Store,
     dir: &Path,
     now: u64,
 ) -> Result<(Vec<Value>, Option<String>), Failure> {
-    let target_dir = dir.join("backup");
-    let backup = backup_dir(target_dir.clone())?;
+    let answer_dir = dir.join("backup");
+    let backup = backup_dir(store.dir().join("backup"))?;
     let stamp = utc_stamp(now);
-    let mut made: Vec<(&str, PathBuf, String)> = Vec::new();
-    for domain in store.domains() {
-        match take_domain(store, &backup, domain, &stamp) {
-            Ok((path, sha256)) => made.push((domain, path, sha256)),
-            Err(e) => {
-                for (_, path, _) in &made {
-                    remove_copy(path);
-                }
-                return Err(e);
+    let private = private_dir(&backup)?;
+    let mut linked = Vec::new();
+    let made = copy_domains(store, &private)
+        .and_then(|copies| publish(&copies, &backup, &stamp, &mut linked).map(|()| copies));
+    let _ = std::fs::remove_dir_all(&private);
+    let copies = match made {
+        Ok(copies) => copies,
+        Err(e) => {
+            for path in &linked {
+                let _ = std::fs::remove_file(path);
             }
+            return Err(e);
         }
-    }
+    };
     let mut retention_failure = None;
-    for (domain, path, _) in &made {
+    for ((domain, _, _), path) in copies.iter().zip(&linked) {
         if let Err(e) = retain(&backup, domain, path)
             && retention_failure.is_none()
         {
             retention_failure = Some(failure_text(e));
         }
     }
-    let files = made
+    let files = copies
         .iter()
-        .map(|(domain, path, sha256)| {
+        .zip(&linked)
+        .map(|((domain, _, sha256), path)| {
             let name = path.file_name().map(PathBuf::from).unwrap_or_default();
             json!({
                 "domain":domain,
-                "path":target_dir.join(name).display().to_string(),
+                "path":answer_dir.join(name).display().to_string(),
                 "sha256":sha256
             })
         })

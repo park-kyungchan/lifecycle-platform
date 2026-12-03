@@ -1080,3 +1080,122 @@ fn backup_keeps_the_newest_three_of_each_domain() {
         assert_eq!(std::fs::read(backup.join(other)).unwrap(), b"other");
     }
 }
+
+/// `ont --sql-store DIR --now NOW backup` in process: (exit, stdout, stderr).
+fn backup_at(dir: &Path, now: u64) -> (i32, String, String) {
+    let args = [
+        "--sql-store".to_string(),
+        dir.display().to_string(),
+        "--now".into(),
+        now.to_string(),
+        "backup".into(),
+    ];
+    let out = ont::run(&args, &b""[..], 0, 0);
+    (out.code, out.stdout, out.stderr)
+}
+fn entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn backup_works_under_an_alias_above_the_store() {
+    // spec: specs/ont/read-sql.md#R30
+    // spec: specs/ont/read-sql.md#R31
+    let p = Pair::new();
+    let real = p.0.join("real").join("sub").join("store");
+    std::fs::create_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink(p.0.join("real"), p.0.join("alias")).unwrap();
+    let mut sql = ont_sql::Store::open(&real).unwrap();
+    for schema in [board(), desk_schema()] {
+        sql.install_schema(
+            &serde_json::to_vec_pretty(&schema).unwrap(),
+            &ont_sql::Install {
+                installed_at: 1,
+                ..ont_sql::Install::default()
+            },
+        )
+        .unwrap();
+    }
+    drop(sql);
+    let given = p.0.join("alias").join("sub").join("store");
+    let (code, out, err) = backup_at(&given, NOW);
+    assert_eq!(code, 0, "{out}{err}");
+    let answer: Value = serde_json::from_str(&out).unwrap();
+    let files = answer["result"]["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+    for (file, domain) in files.iter().zip(["board", "desk"]) {
+        let path = format!("{}/backup/{domain}-{STAMP}.sqlite", given.display());
+        assert_eq!(file["path"], path);
+        assert_eq!(file["sha256"], sha256(&std::fs::read(&path).unwrap()));
+    }
+    assert_eq!(
+        entries(&real.join("backup")),
+        [
+            format!("board-{STAMP}.sqlite"),
+            format!("desk-{STAMP}.sqlite")
+        ]
+    );
+}
+
+#[test]
+fn backup_keeps_a_name_another_call_made() {
+    // spec: specs/ont/read-sql.md#R30
+    let p = desk_pair();
+    let backup = p.dir().join("backup");
+    std::fs::create_dir(&backup).unwrap();
+    let foreign = p.0.join("foreign");
+    std::fs::write(&foreign, b"foreign").unwrap();
+    let shm = backup.join(format!("desk-{STAMP}.sqlite-shm"));
+    std::os::unix::fs::symlink(&foreign, &shm).unwrap();
+    // Another call makes `board-<stamp>.sqlite` between the name's check and
+    // the link.
+    let hooked = backup.join(format!("board-{STAMP}.sqlite"));
+    let at = hooked.clone();
+    ont::backup::__set_before_publish_hook(move || std::fs::write(&at, b"hooked").unwrap());
+    let (code, out, err) = backup_at(&p.dir(), NOW);
+    assert_eq!(code, 0, "{out}{err}");
+    let answer: Value = serde_json::from_str(&out).unwrap();
+    for (file, domain) in answer["result"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(["board", "desk"])
+    {
+        let path = backup.join(format!("{domain}-{STAMP}-2.sqlite"));
+        assert_eq!(file["path"], path.display().to_string());
+        assert_eq!(file["sha256"], sha256(&std::fs::read(&path).unwrap()));
+    }
+    assert_eq!(std::fs::read(&hooked).unwrap(), b"hooked");
+    assert_eq!(std::fs::read_link(&shm).unwrap(), foreign);
+    assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign");
+    assert!(!entries(&backup).iter().any(|n| n.starts_with(".tmp-")));
+    // At another second the hook also removes the private copy of `desk`:
+    // the call fails, and removes its own link and its private directory.
+    let later = 2000;
+    let stamp = "19700101T003320Z";
+    let before = entries(&backup);
+    let hooked = backup.join(format!("board-{stamp}.sqlite"));
+    let (at, dir) = (hooked.clone(), backup.clone());
+    ont::backup::__set_before_publish_hook(move || {
+        std::fs::write(&at, b"hooked").unwrap();
+        for name in entries(&dir) {
+            if name.starts_with(".tmp-") {
+                std::fs::remove_file(dir.join(name).join("desk.sqlite")).unwrap();
+            }
+        }
+    });
+    let (code, out, err) = backup_at(&p.dir(), later);
+    assert_eq!(code, 1, "{out}{err}");
+    assert!(err.starts_with("backup_publish_failed@"), "{err}");
+    assert!(!backup.join(format!("board-{stamp}-2.sqlite")).exists());
+    assert_eq!(std::fs::read(&hooked).unwrap(), b"hooked");
+    let mut expected = before;
+    expected.push(format!("board-{stamp}.sqlite"));
+    expected.sort();
+    assert_eq!(entries(&backup), expected);
+}

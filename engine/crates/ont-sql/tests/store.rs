@@ -1313,7 +1313,7 @@ fn backup_to_copies_a_domain_file_and_verify_copy_reads_its_pin() {
     std::os::unix::fs::symlink(copies.join("absent"), &link).unwrap();
     assert_eq!(
         store.backup_to("alpha", &link).unwrap_err().code,
-        "backup_target_exists"
+        "store_path_is_symlink"
     );
     assert_eq!(std::fs::read(&copy).unwrap(), before);
     // The copy is put in WAL mode and its pin read back.
@@ -1348,4 +1348,70 @@ fn backup_to_copies_a_domain_file_and_verify_copy_reads_its_pin() {
         "store_failure"
     );
     assert!(!missing.exists());
+}
+
+#[test]
+fn backup_to_and_verify_copy_refuse_foreign_sidecars() {
+    // spec: specs/ont/store-sql.md#R26
+    // spec: specs/ont/store-sql.md#R27
+    let t = Temp::new();
+    let dir = t.0.join("store");
+    let copies = t.0.join("copies");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::create_dir(&copies).unwrap();
+    let store = store_with(&dir, &["alpha.schema.json"]);
+    let alpha = store.schema_set().pin("alpha").unwrap().clone();
+    assert_eq!(store.dir(), std::fs::canonicalize(&dir).unwrap());
+    let listing = |d: &Path| {
+        let mut names: Vec<String> = std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let foreign = t.0.join("foreign");
+    std::fs::write(&foreign, b"foreign").unwrap();
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let target = copies.join("copy.sqlite");
+        let side = copies.join(format!("copy.sqlite{suffix}"));
+        // A link beside an absent target.
+        std::os::unix::fs::symlink(&foreign, &side).unwrap();
+        assert_eq!(
+            store.backup_to("alpha", &target).unwrap_err().code,
+            "store_path_is_symlink",
+            "{suffix}"
+        );
+        assert_eq!(listing(&copies), [format!("copy.sqlite{suffix}")]);
+        std::fs::remove_file(&side).unwrap();
+        // A regular file beside an absent target.
+        std::fs::write(&side, b"other").unwrap();
+        assert_eq!(
+            store.backup_to("alpha", &target).unwrap_err().code,
+            "backup_target_exists",
+            "{suffix}"
+        );
+        assert_eq!(listing(&copies), [format!("copy.sqlite{suffix}")]);
+        assert_eq!(std::fs::read(&side).unwrap(), b"other");
+        std::fs::remove_file(&side).unwrap();
+    }
+    assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign");
+    // A copy beside a sidecar link is not opened.
+    let copy = copies.join("good.sqlite");
+    store.backup_to("alpha", &copy).unwrap();
+    let side = copies.join("good.sqlite-shm");
+    std::os::unix::fs::symlink(&foreign, &side).unwrap();
+    assert_eq!(
+        ont_sql::verify_copy(&copy, &alpha).unwrap_err().code,
+        "store_path_is_symlink"
+    );
+    let link = copies.join("linked.sqlite");
+    std::os::unix::fs::symlink(&copy, &link).unwrap();
+    assert_eq!(
+        ont_sql::verify_copy(&link, &alpha).unwrap_err().code,
+        "store_path_is_symlink"
+    );
+    std::fs::remove_file(&side).unwrap();
+    ont_sql::verify_copy(&copy, &alpha).unwrap();
+    assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign");
 }

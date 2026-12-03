@@ -192,13 +192,22 @@ impl Store {
         Snapshot::begin(connection, domain, self.set.pin(domain))
     }
 
+    /// The canonical directory the open checked (R1).
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// One copy of the domain's file into a new file `target` by
-    /// `VACUUM INTO` (`specs/ont/store-sql.md` R26): an unknown domain is
-    /// `unknown_domain`, an existing target `backup_target_exists` before any
-    /// write, a target that is not UTF-8 `store_failure`.
+    /// `VACUUM INTO` (`specs/ont/store-sql.md` R26). Before any write it
+    /// refuses an unknown domain (`unknown_domain`), a symbolic link at the
+    /// target or one of its sidecars (`store_path_is_symlink`), a target or
+    /// sidecar that exists (`backup_target_exists`) and a target that is not
+    /// UTF-8 (`store_failure`).
     pub fn backup_to(&self, domain: &str, target: &Path) -> Result<(), Refusal> {
         let connection = self.connection(domain)?;
-        if std::fs::symlink_metadata(target).is_ok() {
+        refuse_linked(target)?;
+        let exists = |p: &Path| std::fs::symlink_metadata(p).is_ok();
+        if exists(target) || SIDECARS.iter().any(|s| exists(&sidecar(target, s))) {
             return Err(Refusal::new("backup_target_exists"));
         }
         let target = target.to_str().ok_or_else(Refusal::store_failure)?;
@@ -217,12 +226,14 @@ impl Store {
 }
 
 /// Make a copy of [`Store::backup_to`] a domain file of this core and read
-/// back its pin (`specs/ont/store-sql.md` R27): opened read-write and never
+/// back its pin (`specs/ont/store-sql.md` R27): a link at the path or a
+/// sidecar is `store_path_is_symlink`; the copy is opened read-write and never
 /// created, its identity checked as R3, put in WAL mode, then its latest
 /// install must be `pin` and its bytes must check as installed bytes with
 /// that pin, else `backup_pin_mismatch`. The connection is closed before the
 /// answer.
 pub fn verify_copy(path: &Path, pin: &SchemaPin) -> Result<(), Refusal> {
+    refuse_linked(path)?;
     let connection = db(Connection::open_with_flags(path, open_flags()))?;
     let answer = read_copy(&connection, pin);
     let closed = connection.close().map_err(|_| Refusal::store_failure());
@@ -246,6 +257,14 @@ fn read_copy(connection: &Connection, pin: &SchemaPin) -> Result<(), Refusal> {
         Ok(checked) if checked.pin() == pin => Ok(()),
         _ => Err(mismatch()),
     }
+}
+
+/// A symbolic link at `path` or at one of its sidecars is `store_path_is_symlink`.
+fn refuse_linked(path: &Path) -> Result<(), Refusal> {
+    if is_link(path) || SIDECARS.iter().any(|s| is_link(&sidecar(path, s))) {
+        return Err(Refusal::new("store_path_is_symlink"));
+    }
+    Ok(())
 }
 
 /// `dir` and the parent of its absolute path are no symbolic links; `dir` is
