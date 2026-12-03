@@ -107,27 +107,47 @@ pub(crate) enum Stream {
     Out,
     Err,
 }
-/// The closing message of an answer (R2): the exit status of what ran, `here` with a reason
-/// (`check`, R4), `ended` with a reason (`bound`, `closed`), or a refusal's code and field. The
-/// closing of a `check` that the stage is to run here carries besides the member `call` (R4).
+/// The closing message of an answer (R2): the exit status of what ran, the exit status 0 with owed
+/// rows (`check`, R4), `here` with a reason (`check`, R4), `ended` with a reason (`bound`, `closed`),
+/// or a refusal's code and field. The closing of a `check` that the stage is to run here carries
+/// besides the member `call` (R4); each owed row carries its own.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Closing {
     Exit(i32),
+    Owed(Vec<OwedCall>),
     Here(String),
     Ended(String),
     Refused(String, String),
+}
+/// One entry of `owed` (R2, R4): the ids of the met `vps` rows of `specs/ap/check.md` R27 whose
+/// `how` is this line, and the call the stage reports its run of that line with.
+#[derive(Debug, PartialEq)]
+pub(crate) struct OwedCall {
+    pub ids: Vec<String>,
+    pub how: String,
+    pub call: String,
 }
 impl Closing {
     fn to_json(&self) -> Value {
         match self {
             Closing::Exit(n) => json!({ "exit": n }),
+            Closing::Owed(rows) => {
+                let owed: Vec<Value> = (rows.iter())
+                    .map(|r| json!({"ids": r.ids, "how": r.how, "call": r.call}))
+                    .collect();
+                json!({"exit": 0, "owed": owed})
+            }
             Closing::Here(r) => json!({ "here": r }),
             Closing::Ended(r) => json!({ "ended": r }),
             Closing::Refused(code, field) => json!({"refused": {"code": code, "field": field}}),
         }
     }
     fn of(v: &Value) -> Option<Self> {
-        let o = v.as_object().filter(|o| o.len() == 1)?;
+        let o = v.as_object()?;
+        if o.contains_key("owed") {
+            return Self::owed_of(o);
+        }
+        let o = Some(o).filter(|o| o.len() == 1)?;
         if o.contains_key("call") {
             return None;
         }
@@ -147,6 +167,37 @@ impl Closing {
         let r = o.get("refused")?;
         let (code, field) = (r["code"].as_str()?, r["field"].as_str()?);
         Some(Closing::Refused(code.to_owned(), field.to_owned()))
+    }
+    /// The exit status 0 with owed rows (R2): exactly `exit` 0 and `owed`, a non-empty array of
+    /// entries of exactly `ids` (a non-empty array of strings), `how` (not blank, no control
+    /// character) and `call` (a call's id), the calls distinct; else none.
+    fn owed_of(o: &serde_json::Map<String, Value>) -> Option<Self> {
+        if o.len() != 2 || o.get("exit")?.as_i64()? != 0 {
+            return None;
+        }
+        let entries = o.get("owed")?.as_array().filter(|a| !a.is_empty())?;
+        let mut calls = std::collections::HashSet::new();
+        let mut rows = vec![];
+        for e in entries {
+            let e = e.as_object().filter(|e| e.len() == 3)?;
+            let ids = (e.get("ids")?.as_array().filter(|a| !a.is_empty())?.iter())
+                .map(|id| id.as_str().map(str::to_owned))
+                .collect::<Option<Vec<String>>>()?;
+            let how = e.get("how")?.as_str()?;
+            if how.trim().is_empty() || how.chars().any(char::is_control) {
+                return None;
+            }
+            let call = e.get("call")?.as_str().filter(|c| call_ok(c))?;
+            if !calls.insert(call) {
+                return None;
+            }
+            rows.push(OwedCall {
+                ids,
+                how: how.to_owned(),
+                call: call.to_owned(),
+            });
+        }
+        Some(Closing::Owed(rows))
     }
 }
 
@@ -833,6 +884,15 @@ fn serve(shared: &Arc<Shared>, mut stream: UnixStream, req: &Arc<Req>) {
                         by_skips,
                     ) {
                         Ended::Exit(n) => Closing::Exit(n),
+                        Ended::Owed(rows) => Closing::Owed(
+                            (rows.into_iter())
+                                .map(|r| OwedCall {
+                                    ids: r.ids,
+                                    how: r.how,
+                                    call: String::new(),
+                                })
+                                .collect(),
+                        ),
                         Ended::Here(reason) => Closing::Here(reason.into()),
                     }
                 }
@@ -842,10 +902,26 @@ fn serve(shared: &Arc<Shared>, mut stream: UnixStream, req: &Arc<Req>) {
             }
         }
     };
-    let closing = match req.ended() {
+    let mut closing = match req.ended() {
         Some(reason) => Closing::Ended(reason.into()),
         None => closing,
     };
+    // Each owed row gets a call of its own, kept before the closing is sent: the stage runs its
+    // `how` here and reports it (R3, R4; `specs/ap/check.md` R27).
+    if let (Closing::Owed(rows), Some(form)) = (&mut closing, &form) {
+        for row in rows.iter_mut() {
+            row.call = new_call();
+            let given = Given {
+                dir: form.dir.clone(),
+                own: true,
+                command: vec!["bash".into(), "-c".into(), row.how.clone()],
+                reason: "skip_rows_owed".to_owned(),
+                why: form.why.clone(),
+                used: false,
+            };
+            lock(&shared.calls).insert(row.call.clone(), given);
+        }
+    }
     let mut body = closing.to_json();
     // A call the stage is to run here gets an id, kept before the closing is sent (R4).
     let reason = match &closing {
@@ -1186,6 +1262,7 @@ fn log(shared: &Shared, req: &Req, closing: &Closing) {
     let l = lock(&req.line);
     let (exit, reason) = match closing {
         Closing::Exit(n) => (json!(n), Value::Null),
+        Closing::Owed(_) => (json!(0), Value::Null),
         Closing::Here(r) | Closing::Ended(r) => (Value::Null, json!(r)),
         Closing::Refused(code, _) => (Value::Null, json!(code)),
     };

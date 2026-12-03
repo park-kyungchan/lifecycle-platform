@@ -3159,60 +3159,247 @@ fn pings(t: &Path) -> usize {
         .count()
 }
 
+/// The worktree's check that the PC runs green: where it ran, exit 0.
+const GREEN: &str = "#!/bin/sh\necho \"check ran in $PWD\"\nexit 0\n";
+const DOOR_RS: &str = "crates/ap/src/door.rs";
+/// The text of `ci/skips.json` with one row per `(id, covers, runs_on, how)`.
+fn skips_text(rows: &[(&str, &str, &str, &str)]) -> String {
+    let rows: Vec<Value> = (rows.iter())
+        .map(|(id, covers, runs_on, how)| json!({"id": id, "file": "a.txt", "covers": [covers], "runs_on": runs_on, "how": how}))
+        .collect();
+    json!({ "rows": rows }).to_string()
+}
+/// `rows` as the worktree's `ci/skips.json`, committed with the rest of the worktree, and
+/// `refs/remotes/origin/main` at that commit (`specs/ap/check.md` R27).
+fn base_with(t: &Path, rows: &[(&str, &str, &str, &str)]) {
+    write(&t.join("repo/ci/skips.json"), &skips_text(rows), 0o644);
+    in_repo(
+        t,
+        "git add -A && git -c user.name=t -c user.email=t@e commit -q -m skips \
+         && git update-ref refs/remotes/origin/main HEAD",
+    );
+}
+/// The entries of an owed closing without their calls, after checking its form: exactly `exit` 0
+/// and `owed`, each call 32 lower-case hexadecimal digits and distinct.
+fn owed_entries(closing: &Value) -> Vec<Value> {
+    let o = closing.as_object().unwrap();
+    assert_eq!(o.len(), 2, "{closing}");
+    assert_eq!(o["exit"], json!(0), "{closing}");
+    let mut calls = BTreeSet::new();
+    (o["owed"].as_array().unwrap().iter())
+        .map(|e| {
+            let mut e = e.clone();
+            let call = e.as_object_mut().unwrap().remove("call").unwrap();
+            let call = call.as_str().unwrap().to_owned();
+            assert!(
+                call.len() == 32 && call.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                "{call}"
+            );
+            assert!(calls.insert(call), "{closing}");
+            e
+        })
+        .collect()
+}
+fn rows_of(t: &Path) -> Vec<Value> {
+    fs::read_to_string(t.join("checks.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
 // spec: specs/ap/check.md#R27
+// spec: specs/ap/door.md#R2
 // spec: specs/ap/door.md#R4
 #[test]
-fn r27_a_whole_check_of_a_head_that_meets_a_vps_skip_row_runs_here() {
+fn r27_a_green_pc_check_that_meets_a_vps_row_closes_with_its_owed_hows() {
+    if on_pc() {
+        return;
+    }
+    let f = Fake::new().with_policy();
+    write(&f.t.join("repo/check"), GREEN, 0o755);
+    let mut rows = vec![
+        ("a", DOOR_RS, "vps", "echo ab"),
+        ("b", DOOR_RS, "vps", "echo ab"),
+        ("c", DOOR_RS, "vps", "echo c"),
+        ("root", DOOR_RS, "vps-root", "echo root"),
+        ("runner", DOOR_RS, "ci", "echo runner"),
+        ("far", "crates/ap/src/far.rs", "vps", "echo far"),
+    ];
+    base_with(&f.t, &rows);
+    let (door, repo) = (f.door(), f.s("repo"));
+    let t = f.t.clone();
+    let r = f.request("implementer");
+    let running = f.start(r, true);
+    let owed = |words: &[&str]| {
+        let before = rows_of(&t).len();
+        let (_, err, closing) = ask(&door, &check_request(&repo, words));
+        assert!(text(&err).starts_with("check: on pc ("), "{}", text(&err));
+        let entries = owed_entries(&closing.unwrap());
+        let rows = rows_of(&t);
+        assert_eq!(rows.len(), before + 1, "{rows:?}");
+        let last = rows.last().unwrap();
+        assert_eq!(
+            (&last["host"], &last["reason"]),
+            (&json!("pc"), &Value::Null)
+        );
+        entries
+    };
+    let want = vec![
+        json!({"ids": ["a", "b"], "how": "echo ab"}),
+        json!({"ids": ["c"], "how": "echo c"}),
+    ];
+    // The change only untracked, then committed.
+    write(&t.join("repo").join(DOOR_RS), "new\n", 0o644);
+    assert_eq!(owed(&["./check"]), want);
+    in_repo(
+        &t,
+        "git add -A && git -c user.name=t -c user.email=t@e commit -q -m door",
+    );
+    assert_eq!(owed(&["./check", "all"]), want);
+    // The base gains `d`; the worktree's table alone gives `c` a third how and drops `d`.
+    rows.push(("d", DOOR_RS, "vps", "echo d"));
+    base_with(&t, &rows);
+    write(&t.join("repo").join(DOOR_RS), "newer\n", 0o644);
+    rows.pop();
+    rows[2].3 = "echo c again";
+    write(&t.join("repo/ci/skips.json"), &skips_text(&rows), 0o644);
+    assert_eq!(
+        owed(&["./check"]),
+        vec![
+            json!({"ids": ["a", "b"], "how": "echo ab"}),
+            json!({"ids": ["c"], "how": "echo c again"}),
+            json!({"ids": ["d"], "how": "echo d"}),
+        ]
+    );
+    let (_, result) = running.finish();
+    assert_eq!(result.unwrap().1, 0);
+}
+
+// spec: specs/ap/check.md#R27
+// spec: specs/ap/check.md#R15
+// spec: specs/ap/check.md#R20
+// spec: specs/ap/door.md#R3
+#[test]
+fn r27_owed_hows_run_here_once_each_and_leave_their_rows() {
     if on_pc() {
         return;
     }
     let f = Fake::new().with_policy();
     write(&f.t.join("build.lock"), "", 0o644);
-    skip_rows_at_base(&f);
+    write(&f.t.join("repo/check"), GREEN, 0o755);
+    let m = f.s("owed");
+    let hows = [
+        format!("echo one >> {m} && echo \"$CHECK_LOCKED\" >> {m}"),
+        format!("echo two >> {m}; exit 5"),
+        format!("echo three >> {m}"),
+    ];
+    base_with(
+        &f.t,
+        &[
+            ("one", DOOR_RS, "vps", hows[0].as_str()),
+            ("two", DOOR_RS, "vps", hows[1].as_str()),
+            ("three", DOOR_RS, "vps", hows[2].as_str()),
+        ],
+    );
+    commit_changes(&f, &[DOOR_RS]);
     let (door, repo) = (f.door(), f.s("repo"));
     let t = f.t.clone();
     let r = f.request("implementer");
     let running = f.start(r, true);
-    // The change only untracked: HEAD is origin/main, and the door still reads it.
-    write(&t.join("repo/crates/ap/src/door.rs"), "new\n", 0o644);
-    let (out, err, closing) = ask(&door, &check_request(&repo, &["./check"]));
-    let (closing, call) = split(closing);
-    assert_eq!(closing, Some(json!({"here": "skip_rows_here"})));
-    assert!(call.is_some());
-    assert!(out.is_empty() && err.is_empty(), "{}", text(&err));
-    // The same change committed.
-    in_repo(
-        &t,
-        "git add -A && git -c user.name=t -c user.email=t@e commit -q -m door",
+    let ran = check_client(&t, &door, &[&repo]);
+    assert_eq!(ran.status.code(), Some(5), "{ran:?}");
+    let err = text(&ran.stderr);
+    assert!(err.starts_with("check: on pc ("), "{err}");
+    let owed_lines = err
+        .lines()
+        .filter(|l| *l == "check: on this host (skip_rows_owed)")
+        .count();
+    assert_eq!(owed_lines, 3, "{err}");
+    assert_eq!(fs::read_to_string(&m).unwrap(), "one\n1\ntwo\nthree\n");
+    let stdout = text(&ran.stdout);
+    let here_line = format!("check ran in {repo}");
+    assert!(!stdout.lines().any(|l| l == here_line), "{stdout}");
+    let rows = rows_of(&t);
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert_eq!(
+        (&rows[0]["host"], &rows[0]["reason"], &rows[0]["command"]),
+        (&json!("pc"), &Value::Null, &json!(["./check"]))
     );
-    for words in [&["./check"][..], &["./check", "all"]] {
-        let (_, _, closing) = ask(&door, &check_request(&repo, words));
-        let (closing, call) = split(closing);
+    for (row, (how, exit)) in rows[1..].iter().zip(hows.iter().zip([0, 5, 0])) {
         assert_eq!(
-            closing,
-            Some(json!({"here": "skip_rows_here"})),
-            "{words:?}"
+            (&row["host"], &row["reason"], &row["reported_by"]),
+            (&json!("local"), &json!("skip_rows_owed"), &json!("stage")),
+            "{row}"
         );
-        assert!(call.is_some(), "{words:?}");
+        assert_eq!(row["command"], json!(["bash", "-c", how]), "{row}");
+        assert_eq!(row["exit"], json!(exit), "{row}");
+        assert!(row["lock_wait_seconds"].is_number(), "{row}");
     }
-    // The client runs it here and reports it: the row is the stage's.
+    assert!(rows.iter().all(|r| r["reason"] != json!("skip_rows_here")));
+    assert!(!t.join("client-checks.jsonl").exists());
+    // A call of an owed row is reported once.
+    let (_, _, closing) = ask(&door, &check_request(&repo, &["./check"]));
+    let call = closing.unwrap()["owed"][0]["call"].clone();
+    let checked = json!({"door": 1, "verb": "checked", "call": call, "exit": 0,
+        "seconds": 0.5, "lock_wait_seconds": null});
+    assert_eq!(ask(&door, &checked).2, Some(json!({"exit": 0})));
+    assert_eq!(ask(&door, &checked).2, refused("not_admitted", "call"));
+    let (_, result) = running.finish();
+    assert_eq!(result.unwrap().1, 0);
+}
+
+// spec: specs/ap/check.md#R27
+// spec: specs/ap/door.md#R4
+#[test]
+fn r27_a_red_lost_or_busy_pc_check_owes_nothing() {
+    if on_pc() {
+        return;
+    }
+    let f = Fake::new().with_policy();
+    let m = f.s("owed");
+    let how = format!("echo how >> {m}");
+    base_with(&f.t, &[("here", DOOR_RS, "vps", how.as_str())]);
+    commit_changes(&f, &[DOOR_RS]);
+    let (door, repo) = (f.door(), f.s("repo"));
+    let t = f.t.clone();
+    let r = f.request("implementer");
+    let running = f.start(r, true);
+    // Red on the PC: its exit alone.
+    let (_, err, closing) = ask(&door, &check_request(&repo, &["./check"]));
+    assert_eq!(closing, Some(json!({"exit": 3})), "{}", text(&err));
+    // Lost: here, and the client runs the whole check here once.
+    write(&t.join("pc/lose"), "", 0o644);
+    let (_, _, closing) = ask(&door, &check_request(&repo, &["./check"]));
+    let (closing, call) = split(closing);
+    assert_eq!(closing, Some(json!({"here": "pc_lost"})));
+    assert!(call.is_some());
     let ran = check_client(&t, &door, &[&repo]);
     assert_eq!(ran.status.code(), Some(3), "{ran:?}");
-    assert_eq!(
-        text(&ran.stderr).lines().next(),
-        Some("check: on this host (skip_rows_here)")
-    );
     assert_eq!(text(&ran.stdout), format!("check ran in {repo}\n"));
+    let err = text(&ran.stderr);
+    assert!(err.contains("check: on this host (pc_lost)\n"), "{err}");
+    assert!(!err.contains("skip_rows_owed"), "{err}");
+    let last = rows_of(&t).pop().unwrap();
+    assert_eq!(
+        (&last["host"], &last["reason"], &last["command"]),
+        (&json!("local"), &json!("pc_lost"), &json!(["./check"]))
+    );
+    fs::remove_file(t.join("pc/lose")).unwrap();
+    // Busy: here.
+    fs::write(t.join("pc/loadavg"), "9.00 9.00 9.00 1/100 1\n").unwrap();
+    let (_, _, closing) = ask(&door, &check_request(&repo, &["./check"]));
+    assert_eq!(split(closing).0, Some(json!({"here": "pc_busy"})));
+    fs::write(t.join("pc/loadavg"), "0.10 0.10 0.10 1/100 1\n").unwrap();
+    // A worktree table not of its form: here before the ping.
+    write(&t.join("repo/ci/skips.json"), "{}", 0o644);
+    let before = pings(&t);
+    let (_, _, closing) = ask(&door, &check_request(&repo, &["./check"]));
+    assert_eq!(split(closing).0, Some(json!({"here": "skip_rows_here"})));
+    assert_eq!(pings(&t), before);
     let (f, result) = running.finish();
     assert_eq!(result.unwrap().1, 0);
-    assert_eq!(pings(&f.t), 0, "{}", f.text("pc/calls"));
-    let rows = f.lines("checks.jsonl");
-    let last = rows.last().unwrap();
-    assert_eq!(
-        (&last["host"], &last["reason"], &last["reported_by"]),
-        (&json!("local"), &json!("skip_rows_here"), &json!("stage"))
-    );
-    assert_eq!(last["command"], json!(["./check"]));
+    assert!(!f.t.join("owed").exists());
 }
 
 // spec: specs/ap/check.md#R27
@@ -3330,11 +3517,12 @@ fn r27_a_fifo_at_ci_skips_json_closes_here_in_bounded_time() {
 
 // spec: specs/ap/check.md#R27
 #[test]
-fn r27_a_file_named_as_the_base_does_not_send_a_covered_check_to_the_pc() {
+fn r27_a_file_named_as_the_base_still_leaves_the_covered_how_owed() {
     if on_pc() {
         return;
     }
     let f = Fake::new().with_policy();
+    write(&f.t.join("repo/check"), GREEN, 0o755);
     skip_rows_at_base(&f);
     commit_changes(&f, &["crates/ap/src/door.rs"]);
     let (door, repo) = (f.door(), f.s("repo"));
@@ -3345,15 +3533,11 @@ fn r27_a_file_named_as_the_base_does_not_send_a_covered_check_to_the_pc() {
     // ambiguous and fails.
     in_repo(&t, "touch \"$(git rev-parse refs/remotes/origin/main)\"");
     let (_, err, closing) = ask(&door, &check_request(&repo, &["./check"]));
-    let (closing, call) = split(closing);
+    assert!(text(&err).starts_with("check: on pc ("), "{}", text(&err));
     assert_eq!(
-        closing,
-        Some(json!({"here": "skip_rows_here"})),
-        "{}",
-        text(&err)
+        owed_entries(&closing.unwrap()),
+        vec![json!({"ids": ["here"], "how": "true"})]
     );
-    assert!(call.is_some());
-    let (f, result) = running.finish();
+    let (_, result) = running.finish();
     assert_eq!(result.unwrap().1, 0);
-    assert_eq!(pings(&f.t), 0, "{}", f.text("pc/calls"));
 }
