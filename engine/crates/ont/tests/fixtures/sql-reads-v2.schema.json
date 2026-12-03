@@ -1,0 +1,150 @@
+{
+ "format": "ontology-schema/v1",
+ "domain": "alpha",
+ "version": 2,
+ "namespace": {
+  "instance": "test",
+  "account": "alpha"
+ },
+ "scope_keys": [
+  "tenant"
+ ],
+ "value_types": {},
+ "interfaces": {
+  "thing": {
+   "description": "A named thing.",
+   "properties": {
+    "name": {
+     "type": "string",
+     "required": false
+    }
+   }
+  }
+ },
+ "object_types": {
+  "item": {
+   "description": "An item.",
+   "owner": "ontology",
+   "primary_key": {
+    "from": "$action_id"
+   },
+   "title": "name",
+   "implements": [
+    "thing"
+   ],
+   "properties": {
+    "name": {
+     "type": "string",
+     "required": false
+    },
+    "count": {
+     "type": "integer",
+     "required": true
+    },
+    "code": {
+     "type": "string",
+     "required": true
+    },
+    "parts": {
+     "type": {
+      "array": {
+       "ref": "part"
+      }
+     },
+     "required": false
+    },
+    "main": {
+     "type": {
+      "ref": "part"
+     },
+     "required": false
+    },
+    "about": {
+     "type": {
+      "ref": "thing"
+     },
+     "required": false
+    }
+   }
+  },
+  "part": {
+   "description": "A part.",
+   "owner": "ontology",
+   "primary_key": {
+    "from": "$action_id"
+   },
+   "title": "name",
+   "implements": [
+    "thing"
+   ],
+   "properties": {
+    "name": {
+     "type": "string",
+     "required": false
+    }
+   }
+  },
+  "vault": {
+   "description": "A type no grant reads.",
+   "owner": "ontology",
+   "primary_key": {
+    "from": "$action_id"
+   },
+   "properties": {
+    "secret": {
+     "type": "string",
+     "required": false
+    }
+   }
+  }
+ },
+ "link_types": {
+  "item_parts": {
+   "from": "item",
+   "via": "parts",
+   "to": "part",
+   "cardinality": "many_to_many",
+   "names": {
+    "forward": "parts",
+    "reverse": "part_of"
+   }
+  },
+  "item_main": {
+   "from": "item",
+   "via": "main",
+   "to": "part",
+   "cardinality": "many_to_one",
+   "names": {
+    "forward": "main",
+    "reverse": "main_of"
+   }
+  },
+  "item_about": {
+   "from": "item",
+   "via": "about",
+   "to": "thing",
+   "cardinality": "many_to_one",
+   "names": {
+    "forward": "about",
+    "reverse": "about_of"
+   }
+  }
+ },
+ "action_types": {},
+ "functions": {},
+ "grants": [
+  {
+   "principal": "agent",
+   "scope": {
+    "tenant": "public"
+   },
+   "read": [
+    "item",
+    "part"
+   ],
+   "derive": [],
+   "actions": []
+  }
+ ],
+ "sources": {}
+}

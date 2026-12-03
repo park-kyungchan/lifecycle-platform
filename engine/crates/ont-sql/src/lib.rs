@@ -7,7 +7,7 @@ mod read;
 mod write;
 
 pub use install::Install;
-pub use read::{Head, HistoryRow, fold};
+pub use read::{Head, HistoryRow, Snapshot, fold};
 pub use write::{ActionRow, Edit, FnCall, Write};
 
 use ont_core::schema::{Schema, SchemaPin, SchemaSet, Violation, codes, valid_name};
@@ -180,6 +180,14 @@ impl Store {
         db(connection.busy_timeout(BUSY_TIMEOUT))?;
         db(connection.execute_batch("PRAGMA query_only=1;"))?;
         Ok(connection)
+    }
+
+    /// A read snapshot of the domain's file over [`Store::reader`]: one
+    /// DEFERRED transaction whose first read is the file's latest install; an
+    /// install other than the one this store read is `store_busy`.
+    pub fn snapshot(&self, domain: &str) -> Result<Snapshot, Refusal> {
+        let connection = self.reader(domain)?;
+        Snapshot::begin(connection, domain, self.set.pin(domain))
     }
 
     pub(crate) fn connection(&self, domain: &str) -> Result<&Connection, Refusal> {
