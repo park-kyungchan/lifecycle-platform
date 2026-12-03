@@ -145,6 +145,7 @@
    "ssh": "apcheck@ap-checks",
    "work": "/home/apcheck/work/ap-checks",
    "busy_load": 1.0,
+   "min_available_mb": 2560,
    "stages": {
     "ssh": "apstage@ap-stages",
     "work": "/home/apstage/work/ap-stages"
