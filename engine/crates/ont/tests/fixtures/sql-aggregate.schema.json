@@ -1,0 +1,425 @@
+{
+ "format": "ontology-schema/v1",
+ "domain": "agg",
+ "version": 1,
+ "namespace": {
+  "instance": "test",
+  "account": "agg"
+ },
+ "scope_keys": [
+  "tenant"
+ ],
+ "value_types": {
+  "status": {
+   "base": "string",
+   "enum": [
+    "open",
+    "done"
+   ]
+  },
+  "day": {
+   "base": "date"
+  },
+  "e20": {
+   "base": "string",
+   "enum": [
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "10",
+    "11",
+    "12",
+    "13",
+    "14",
+    "15",
+    "16",
+    "17",
+    "18",
+    "19"
+   ]
+  },
+  "e50": {
+   "base": "string",
+   "enum": [
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "10",
+    "11",
+    "12",
+    "13",
+    "14",
+    "15",
+    "16",
+    "17",
+    "18",
+    "19",
+    "20",
+    "21",
+    "22",
+    "23",
+    "24",
+    "25",
+    "26",
+    "27",
+    "28",
+    "29",
+    "30",
+    "31",
+    "32",
+    "33",
+    "34",
+    "35",
+    "36",
+    "37",
+    "38",
+    "39",
+    "40",
+    "41",
+    "42",
+    "43",
+    "44",
+    "45",
+    "46",
+    "47",
+    "48",
+    "49"
+   ]
+  },
+  "e7": {
+   "base": "string",
+   "enum": [
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6"
+   ]
+  },
+  "e143": {
+   "base": "string",
+   "enum": [
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "10",
+    "11",
+    "12",
+    "13",
+    "14",
+    "15",
+    "16",
+    "17",
+    "18",
+    "19",
+    "20",
+    "21",
+    "22",
+    "23",
+    "24",
+    "25",
+    "26",
+    "27",
+    "28",
+    "29",
+    "30",
+    "31",
+    "32",
+    "33",
+    "34",
+    "35",
+    "36",
+    "37",
+    "38",
+    "39",
+    "40",
+    "41",
+    "42",
+    "43",
+    "44",
+    "45",
+    "46",
+    "47",
+    "48",
+    "49",
+    "50",
+    "51",
+    "52",
+    "53",
+    "54",
+    "55",
+    "56",
+    "57",
+    "58",
+    "59",
+    "60",
+    "61",
+    "62",
+    "63",
+    "64",
+    "65",
+    "66",
+    "67",
+    "68",
+    "69",
+    "70",
+    "71",
+    "72",
+    "73",
+    "74",
+    "75",
+    "76",
+    "77",
+    "78",
+    "79",
+    "80",
+    "81",
+    "82",
+    "83",
+    "84",
+    "85",
+    "86",
+    "87",
+    "88",
+    "89",
+    "90",
+    "91",
+    "92",
+    "93",
+    "94",
+    "95",
+    "96",
+    "97",
+    "98",
+    "99",
+    "100",
+    "101",
+    "102",
+    "103",
+    "104",
+    "105",
+    "106",
+    "107",
+    "108",
+    "109",
+    "110",
+    "111",
+    "112",
+    "113",
+    "114",
+    "115",
+    "116",
+    "117",
+    "118",
+    "119",
+    "120",
+    "121",
+    "122",
+    "123",
+    "124",
+    "125",
+    "126",
+    "127",
+    "128",
+    "129",
+    "130",
+    "131",
+    "132",
+    "133",
+    "134",
+    "135",
+    "136",
+    "137",
+    "138",
+    "139",
+    "140",
+    "141",
+    "142"
+   ]
+  }
+ },
+ "interfaces": {},
+ "sources": {},
+ "object_types": {
+  "unit": {
+   "description": "A unit of work.",
+   "owner": "ontology",
+   "primary_key": {
+    "from": "$action_id"
+   },
+   "properties": {
+    "status": {
+     "type": {
+      "value_type": "status"
+     },
+     "required": false
+    },
+    "kind": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 20
+    },
+    "label": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 40
+    },
+    "cost": {
+     "type": "integer",
+     "required": false
+    },
+    "at": {
+     "type": "timestamp",
+     "required": false
+    },
+    "due": {
+     "type": "date",
+     "required": false
+    },
+    "when": {
+     "type": {
+      "value_type": "day"
+     },
+     "required": false
+    },
+    "price": {
+     "type": "decimal",
+     "required": false,
+     "max_bytes": 20
+    },
+    "owner": {
+     "type": {
+      "ref": "person"
+     },
+     "required": false
+    },
+    "tags": {
+     "type": {
+      "array": "string"
+     },
+     "required": false
+    },
+    "note": {
+     "type": "string",
+     "required": false
+    },
+    "wide": {
+     "type": "decimal",
+     "required": false,
+     "max_bytes": 1023
+    },
+    "old": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 20
+    },
+    "p20": {
+     "type": {
+      "value_type": "e20"
+     },
+     "required": false
+    },
+    "p50": {
+     "type": {
+      "value_type": "e50"
+     },
+     "required": false
+    },
+    "p7": {
+     "type": {
+      "value_type": "e7"
+     },
+     "required": false
+    },
+    "p143": {
+     "type": {
+      "value_type": "e143"
+     },
+     "required": false
+    }
+   }
+  },
+  "person": {
+   "description": "A person.",
+   "owner": "ontology",
+   "primary_key": {
+    "from": "$action_id"
+   },
+   "properties": {
+    "name": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 40
+    }
+   }
+  },
+  "secret": {
+   "description": "A type read without derive.",
+   "owner": "ontology",
+   "primary_key": {
+    "from": "$action_id"
+   },
+   "properties": {
+    "kind": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 20
+    }
+   }
+  }
+ },
+ "link_types": {
+  "unit_owner": {
+   "from": "unit",
+   "via": "owner",
+   "to": "person",
+   "cardinality": "many_to_one",
+   "names": {
+    "forward": "owner",
+    "reverse": "owned"
+   }
+  }
+ },
+ "action_types": {},
+ "functions": {},
+ "grants": [
+  {
+   "principal": "agent",
+   "scope": {
+    "tenant": "public"
+   },
+   "read": [
+    "unit",
+    "person",
+    "secret"
+   ],
+   "derive": [
+    "unit"
+   ],
+   "actions": []
+  }
+ ]
+}
