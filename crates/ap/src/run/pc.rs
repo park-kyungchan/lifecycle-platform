@@ -19,20 +19,46 @@ use std::{
 /// The PC's side of a look, run as `bash -c` (R59, R60).
 const SCRIPT: &str = include_str!("../check/stage.sh");
 /// The probe (R58): the stage account's login environment, then the CPU count, the one-minute load and
-/// `MemAvailable` in kB; whether `PATH` finds `claude` and `bwrap`; what the proxy's `check` answers
-/// (its text is the second argument, sent within the command: nothing is installed); the Claude
-/// configuration directory; the end of the access token, which the third argument (a `python3 -I`
-/// program) reads out of `<directory>/.credentials.json` and prints as one number or `-`; and the
+/// `MemAvailable` in kB; whether `PATH` finds `claude`, `bwrap` and a C compiler, the last `yes` only
+/// where the compiler and the file it resolves to are regular files in a directory the look's view
+/// shows (the system's directories and the toolchain of `check.md` R8); what the proxy's `check`
+/// answers (its text is the second argument, sent within the command: nothing is installed); the
+/// Claude configuration directory; the end of the access token, which the third argument (a
+/// `python3 -I` program) reads out of `<directory>/.credentials.json` as one number or `-`. When that
+/// end is a number within now plus the fourth argument (the look's seconds), it first runs the
+/// account's own `claude auth status` (bounded to 30 s, its output and exit discarded), which
+/// refreshes a sign-in near its end, and reads the end again; it prints the last reading. Then the
 /// `HEAD` file of the key's repository, read as text. It runs no Windows program and writes nothing
-/// but what `check` makes and removes.
+/// but what `check` and the account's CLI make.
 const PROBE: &str = r#"if [ -r "$HOME/.profile" ]; then . "$HOME/.profile" >/dev/null 2>&1 </dev/null; fi
 cfg=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
-found() { if command -v "$1" >/dev/null 2>&1; then echo yes; else echo no; fi; }
+shown() { case $1 in /usr/* | /bin/* | /sbin/* | /lib/* | /lib32/* | /lib64/* | /libx32/* | "${RUSTUP_HOME:-$HOME/.rustup}"/* | "${CARGO_HOME:-$HOME/.cargo}/bin"/*) return 0 ;; esac; return 1; }
+found() {
+  local p r
+  p=$(command -v "$1" 2>/dev/null) || { echo no; return; }
+  if [ "$1" = cc ]; then
+    case $p in /*) ;; *) echo no; return ;; esac
+    r=$(readlink -f -- "$p" 2>/dev/null) || r=
+    if [ -f "$p" ] && [ -n "$r" ] && shown "$p" && shown "$r"; then echo yes; else echo no; fi
+    return
+  fi
+  echo yes
+}
+end() { timeout 10 python3 -I -c "$1" "$cfg/.credentials.json" </dev/null 2>/dev/null | head -n 1; }
 printf '%s %s %s\n' "$(nproc)" "$(cut -d ' ' -f 1 /proc/loadavg)" "$(sed -n 's/^MemAvailable: *\([0-9][0-9]*\) kB$/\1/p' /proc/meminfo 2>/dev/null)"
-printf 'programs %s %s\n' "$(found claude)" "$(found bwrap)"
+printf 'programs %s %s %s\n' "$(found claude)" "$(found bwrap)" "$(found cc)"
 printf 'egress %s\n' "$(timeout 30 python3 -I -c "$2" check </dev/null 2>/dev/null | head -n 1)"
 printf 'config %s\n' "$cfg"
-printf 'expires %s\n' "$(timeout 10 python3 -I -c "$3" "$cfg/.credentials.json" </dev/null 2>/dev/null | head -n 1)"
+e=$(end "$3")
+case $4 in '' | *[!0-9]*) ;; *)
+  case $e in '' | *[!0-9]*) ;; *)
+    if command -v claude >/dev/null 2>&1 && [ "$e" -le $(( ( $(date +%s) + 10#$4 ) * 1000 )) ] 2>/dev/null; then
+      CLAUDE_CONFIG_DIR="$cfg" timeout 30 claude auth status </dev/null >/dev/null 2>&1
+      e=$(end "$3")
+    fi ;;
+  esac ;;
+esac
+printf 'expires %s\n' "$e"
 printf 'head '
 [ -L "$1/HEAD" ] || head -c 80 -- "$1/HEAD" 2>/dev/null
 printf '\n'
@@ -60,6 +86,13 @@ flock -w 25 9 || exit 1
 f=$work/egress/$nonce.lines
 if [ -f "$f" ] && [ ! -L "$f" ]; then cat -- "$f" && rm -f -- "$f" || exit 1; fi
 exit 0"#;
+/// The bound of the probe (R58): 30 s for the proxy's `check`, 10 s for each of two readings of the
+/// token's end, 30 s for `claude auth status` and 10 s for the rest. A refresh past its 30 s is ended
+/// by its own `timeout` and the probe still answers, so a slow refresh is never `pc_unreachable`.
+const PROBE_MS: u64 = 90_000;
+/// What a token must have left for a look to run on the PC (R58): the PC's side refreshes it near its
+/// end during the look (R59).
+const SIGN_IN_LEFT_MS: u128 = 300_000;
 /// The placeholder the PC's side replaces with its proxy socket's path (R59).
 const SOCKET: &str = "/ap-egress.sock";
 
@@ -139,7 +172,7 @@ fn parse(text: &str) -> Option<Found> {
         (None, None, None, None, None);
     for line in lines {
         if let Some(rest) = line.strip_prefix("programs ") {
-            programs = Some(rest == "yes yes");
+            programs = Some(rest == "yes yes yes");
         } else if let Some(rest) = line.strip_prefix("egress ") {
             ready = Some(rest.starts_with("ap-egress ready "));
         } else if let Some(rest) = line.strip_prefix("config ") {
@@ -186,13 +219,14 @@ pub(super) fn place(s: &mut impl System, q: &Request) -> Place {
     let key = key_of(&q.cwd);
     let repo = format!("{}/repos/{key}", stages.work);
     let text = format!(
-        "bash -c {} ap-stage-probe {} {} {}",
+        "bash -c {} ap-stage-probe {} {} {} {}",
         quote(PROBE),
         quote(&repo),
         quote(proxy::PROGRAM),
-        quote(EXPIRES)
+        quote(EXPIRES),
+        quote(&q.timeout.to_string())
     );
-    let Some(out) = call(s, &["ssh", &stages.ssh, &text], 30_000) else {
+    let Some(out) = call(s, &["ssh", &stages.ssh, &text], PROBE_MS) else {
         return Place::Here("pc_unreachable");
     };
     let Some(found) = parse(&String::from_utf8_lossy(&out)) else {
@@ -205,8 +239,10 @@ pub(super) fn place(s: &mut impl System, q: &Request) -> Place {
         .wall()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
-    let bound = now + u128::from(q.timeout) * 1000;
-    if !found.expires.is_some_and(|e| u128::from(e) > bound) {
+    if !found
+        .expires
+        .is_some_and(|e| u128::from(e) > now + SIGN_IN_LEFT_MS)
+    {
         return Place::Here("pc_signed_out");
     }
     if let Some(reason) = check::placement(pc, &found.probe) {
