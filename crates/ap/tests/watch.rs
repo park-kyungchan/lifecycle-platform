@@ -10,7 +10,9 @@
 use ap::host::{Answer, Failure, Reply, System};
 use ap::watch::RUNTIMES;
 use ap::watch::checks::GITHUB_REPOSITORIES;
-use ap::watch::detect::{APT, BACKUP, CHECKS_LOG, DELIVERY, DOOR_LOG, MEMORY_EVENTS};
+use ap::watch::detect::{
+    APT, BACKUP, CGROUP, CHECKS_LOG, DELIVERY, DOOR_LOG, MEMORY_EVENTS, PROC_STAT,
+};
 use ap::watch::drift::{
     DEFAULT_PC_ONT, DELIVER_CLONE, HOST_TREE, INSTALLED_AP, INSTALLED_ONT, INVENTORY_PATH, UNIT_DIR,
 };
@@ -2307,7 +2309,11 @@ fn r17_the_answer_and_the_exits() {
         .collect();
     assert_eq!(names.len(), 9);
     for d in ap::watch::DETECTORS {
-        assert_eq!(v["detectors"][d], json!({"state": "ok", "signals": 0}));
+        let want = match d {
+            "host" => json!({"state": "ok", "signals": 0, "busy": null}),
+            _ => json!({"state": "ok", "signals": 0}),
+        };
+        assert_eq!(v["detectors"][d], want);
     }
     probe(&mut f, "z.service");
     f.refuse
@@ -2338,6 +2344,7 @@ fn r18_the_unit_files() {
         "Type=oneshot",
         "ExecStart=/usr/local/bin/ap watch",
         "Nice=10",
+        "CPUQuota=15%",
         "Environment=TZ=UTC",
         "Environment=HOME=/root",
     ] {
@@ -2540,6 +2547,220 @@ fn r11_a_failed_unit_starting_with_dash_passes_double_dash() {
     let dash = shown.1.iter().position(|a| a == "--").unwrap();
     let unit = shown.1.iter().position(|a| a == "-.mount").unwrap();
     assert!(dash < unit, "{:?}", shown.1);
+}
+
+// ---- host: cpu over (R12).
+
+/// The `cpu ` counters of a baseline: 2,000 ticks, half idle.
+const CPU0: [u64; 8] = [1_000, 0, 0, 1_000, 0, 0, 0, 0];
+/// 1,000 ticks after `CPU0`, 250 of them idle, iowait or steal: 75 per cent busy.
+const CPU75: [u64; 8] = [1_600, 0, 150, 1_100, 50, 0, 0, 100];
+/// 1,000 ticks after `CPU0`, 500 of them idle, iowait or steal: 50 per cent busy.
+const CPU50: [u64; 8] = [1_400, 0, 100, 1_300, 100, 0, 0, 100];
+
+/// `/proc/stat` with the `cpu ` counters `c` and two CPUs, and the `usage_usec` of the top-level
+/// groups `agents.slice` and `system.slice`, beside the root's own file `cgroup.procs`.
+fn cpu(f: &mut F, c: [u64; 8], agents: u64, system: u64) {
+    let line = c.map(|n| n.to_string()).join(" ");
+    let stat = format!("cpu  {line} 0 0\ncpu0 {line} 0 0\ncpu1 {line} 0 0\nintr 7 1\n");
+    f.files.insert(PROC_STAT.into(), stat.into_bytes());
+    for (g, u) in [("agents.slice", agents), ("system.slice", system)] {
+        let s = format!("usage_usec {u}\nuser_usec 1\nsystem_usec 1\n");
+        f.files
+            .insert(format!("{CGROUP}/{g}/cpu.stat"), s.into_bytes());
+    }
+    f.types.insert(CGROUP.into(), "directory".into());
+    f.finds.insert(
+        CGROUP.into(),
+        "agents.slice\td\t\nsystem.slice\td\t\ncgroup.procs\tf\t\n".into(),
+    );
+}
+fn cpu_policy(f: &mut F) {
+    set_policy(
+        f,
+        json!({"quota": {"slice": "agents.slice", "busy_limit": 50}}),
+    );
+}
+fn cpu_key() -> String {
+    k("host", "cpu over 50%")
+}
+fn plant_cpu(f: &mut F) {
+    f.plant(
+        &cpu_key(),
+        stored("host", "cpu over 50%: the host's CPU", "act", "open", BASE),
+    );
+}
+/// The actions of the pass on the finding `cpu over 50%`.
+fn cpu_actions(f: &F) -> Vec<String> {
+    let all = f.actions().into_iter();
+    all.filter(|(_, key)| key == &cpu_key())
+        .map(|(a, _)| a)
+        .collect()
+}
+
+// spec: specs/ap/watch.md#R12
+#[test]
+fn r12_cpu_over_the_limit_opens_with_each_groups_share() {
+    let mut f = F::quiet();
+    cpu_policy(&mut f);
+    cpu(&mut f, CPU0, 1_000_000, 2_000_000);
+    let v = f.pass();
+    assert_eq!(v["detectors"]["host"]["busy"], Value::Null, "{v}");
+    f.reset();
+    f.at(5);
+    let (agents, system) = (241_000_000, 47_000_000);
+    cpu(&mut f, CPU75, agents, system);
+    let v = f.pass();
+    assert_eq!(cpu_actions(&f), vec!["open_finding"], "{v}");
+    assert!(v["opened"].as_array().unwrap().contains(&json!(cpu_key())));
+    assert_eq!(v["detectors"]["host"]["busy"], 75, "{v}");
+    assert_eq!(v["detectors"]["host"]["state"], "ok", "{v}");
+    let o = f.finding(&cpu_key());
+    assert_eq!(o["severity"], "act");
+    assert_eq!(o["kind"], "incident");
+    assert_eq!(o["detector"], "watch:host");
+    assert_eq!(o["subject"]["native_key"], "local");
+    assert_eq!(
+        o["summary"],
+        "cpu over 50%: the host's CPU was 75% busy over the 300 seconds since the pass before \
+         (quota.busy_limit 50%; idle, iowait and steal are not busy)"
+    );
+    // Each group's share of one core over the 300 seconds.
+    let share = |du: u64| (du as f64 * 100.0 / 300_000_000.0).round() as i64;
+    let (pa, ps) = (share(agents - 1_000_000), share(system - 2_000_000));
+    assert_eq!((pa, ps), (80, 15));
+    let evidence = o["evidence"].as_str().unwrap();
+    assert_eq!(
+        evidence,
+        format!(
+            "busy 75% of 2 CPUs over 300 s (limit 50%); per cent of one core: \
+             agents.slice {pa}, system.slice {ps}"
+        )
+    );
+    assert!(!evidence.contains("cgroup.procs"), "{evidence}");
+    let s = f.state();
+    assert_eq!(
+        s["host"]["cpu"],
+        json!({"at": utc(BASE + 300), "total": 3_000, "not_busy": 1_250,
+            "groups": {"agents.slice": agents, "system.slice": system}})
+    );
+}
+
+// spec: specs/ap/watch.md#R12
+#[test]
+fn r12_cpu_at_the_limit_is_no_signal() {
+    let mut f = F::quiet();
+    cpu_policy(&mut f);
+    plant_cpu(&mut f);
+    cpu(&mut f, CPU0, 0, 0);
+    f.pass();
+    assert_eq!(cpu_actions(&f), Vec::<String>::new());
+    f.reset();
+    f.at(5);
+    cpu(&mut f, CPU50, 150_000_000, 0);
+    let v = f.pass();
+    assert_eq!(v["detectors"]["host"]["busy"], 50, "{v}");
+    assert_eq!(cpu_actions(&f), vec!["close_finding"], "{v}");
+    assert_eq!(f.finding(&cpu_key())["state"], "closed");
+    assert!(!v["opened"].as_array().unwrap().contains(&json!(cpu_key())));
+}
+
+// spec: specs/ap/watch.md#R12
+#[test]
+fn r12_cpu_first_pass_is_the_baseline_and_unknown() {
+    let mut f = F::new();
+    f.record();
+    cpu_policy(&mut f);
+    plant_cpu(&mut f);
+    // Counters that would be far over the limit had a pass before been kept.
+    cpu(&mut f, [9_000, 0, 0, 10, 0, 0, 0, 0], 5_000_000, 6_000_000);
+    let v = f.pass();
+    assert_eq!(cpu_actions(&f), Vec::<String>::new(), "{v}");
+    assert_eq!(f.finding(&cpu_key())["state"], "open");
+    assert_eq!(f.finding(&cpu_key())["last_seen_at"], utc(BASE));
+    assert_eq!(v["detectors"]["host"]["busy"], Value::Null, "{v}");
+    assert_eq!(v["detectors"]["host"]["state"], "ok", "{v}");
+    let c = &f.state()["host"]["cpu"];
+    assert_eq!(c["at"], utc(BASE));
+    assert_eq!(c["total"], 9_010);
+    assert_eq!(c["not_busy"], 10);
+    assert_eq!(
+        c["groups"],
+        json!({"agents.slice": 5_000_000, "system.slice": 6_000_000})
+    );
+}
+
+// spec: specs/ap/watch.md#R12
+#[test]
+fn r12_cpu_a_fallen_counter_is_unknown() {
+    let mut f = F::quiet();
+    cpu_policy(&mut f);
+    cpu(&mut f, CPU0, 9_000_000, 9_000_000);
+    f.pass();
+    plant_cpu(&mut f);
+    f.reset();
+    // A reboot: the counters start again below the pass before's.
+    f.at(5);
+    cpu(&mut f, [10, 0, 0, 10, 0, 0, 0, 0], 1_000, 1_000);
+    let v = f.pass();
+    assert_eq!(cpu_actions(&f), Vec::<String>::new(), "{v}");
+    assert_eq!(f.finding(&cpu_key())["state"], "open");
+    assert_eq!(v["detectors"]["host"]["busy"], Value::Null, "{v}");
+    let c = &f.state()["host"]["cpu"];
+    assert_eq!(
+        (c["total"].clone(), c["not_busy"].clone()),
+        (json!(20), json!(10))
+    );
+    assert_eq!(c["at"], utc(BASE + 300));
+    // The next pass compares with the new counters: 1,000 ticks, 250 of them not busy, 75 per
+    // cent, over the limit; it opens the finding (the planted one gone from the store).
+    f.findings.remove(&cpu_key());
+    f.reset();
+    f.at(10);
+    cpu(&mut f, [610, 0, 150, 110, 50, 0, 0, 100], 60_001_000, 1_000);
+    let v = f.pass();
+    assert_eq!(v["detectors"]["host"]["busy"], 75, "{v}");
+    assert_eq!(cpu_actions(&f), vec!["open_finding"], "{v}");
+    let evidence = f.finding(&cpu_key())["evidence"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        evidence.ends_with("per cent of one core: agents.slice 20, system.slice 0"),
+        "{evidence}"
+    );
+}
+
+// spec: specs/ap/watch.md#R12
+#[test]
+fn r12_cpu_without_quota_is_unknown() {
+    let mut f = F::quiet();
+    set_policy(&mut f, json!({"repositories": []}));
+    plant_cpu(&mut f);
+    cpu(&mut f, CPU0, 0, 0);
+    f.pass();
+    f.reset();
+    f.at(5);
+    cpu(&mut f, CPU75, 0, 0);
+    let v = f.pass();
+    assert_eq!(v["detectors"]["host"]["busy"], 75, "{v}");
+    assert_eq!(v["detectors"]["host"]["state"], "ok", "{v}");
+    assert_eq!(cpu_actions(&f), Vec::<String>::new(), "{v}");
+    assert_eq!(f.finding(&cpu_key())["state"], "open");
+    assert_eq!(f.state()["host"]["cpu"]["total"], 3_000);
+    // A `busy_limit` out of `quota_config`'s range: still unknown, still read.
+    set_policy(
+        &mut f,
+        json!({"quota": {"slice": "agents.slice", "busy_limit": 5}}),
+    );
+    f.reset();
+    f.at(10);
+    cpu(&mut f, [2_600, 0, 150, 1_100, 50, 0, 0, 100], 0, 0);
+    let v = f.pass();
+    assert_eq!(v["detectors"]["host"]["busy"], 100, "{v}");
+    assert_eq!(cpu_actions(&f), Vec::<String>::new(), "{v}");
+    assert_eq!(f.finding(&cpu_key())["state"], "open");
+    assert_eq!(f.state()["host"]["cpu"]["total"], 4_000);
 }
 
 // ---- accounts, checks, runtimes, drift.
@@ -3749,7 +3970,10 @@ fn r30_an_unreachable_check_opens_pc_down_and_a_newer_one_on_the_pc_closes_it() 
     );
     let v = f.pass();
     assert_eq!(v["opened"], json!([pc_key()]), "{v}");
-    assert_eq!(v["detectors"]["host"], json!({"state": "ok", "signals": 1}));
+    assert_eq!(
+        v["detectors"]["host"],
+        json!({"state": "ok", "signals": 1, "busy": null})
+    );
     let o = f.finding(&pc_key());
     assert_eq!(o["severity"], "act");
     assert_eq!(o["kind"], "incident");
@@ -3932,7 +4156,10 @@ fn r30_without_a_reading_of_the_last_60_minutes_an_open_pc_down_is_neither_seen_
     f.reset();
     // No record at all.
     let v = f.pass();
-    assert_eq!(v["detectors"]["host"], json!({"state": "ok", "signals": 0}));
+    assert_eq!(
+        v["detectors"]["host"],
+        json!({"state": "ok", "signals": 0, "busy": null})
+    );
     assert_eq!(f.actions(), vec![], "{v}");
     assert_eq!(f.finding(&pc_key())["state"], "open");
     // Only a reading 61 minutes old, among lines that are no reading (garbage included).
