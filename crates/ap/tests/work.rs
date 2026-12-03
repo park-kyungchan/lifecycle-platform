@@ -1292,7 +1292,8 @@ fn r13_the_cpu_limit_and_the_load_outside_the_slice() {
 // spec: specs/ap/work.md#R13
 #[test]
 fn r13_a_start_waits_while_the_slice_is_full() {
-    let answer_keys = |v: &Value| -> BTreeSet<String> { v.as_object().unwrap().keys().cloned().collect() };
+    let answer_keys =
+        |v: &Value| -> BTreeSet<String> { v.as_object().unwrap().keys().cloned().collect() };
     let members: BTreeSet<String> = [
         "started",
         "cut",
@@ -2183,7 +2184,10 @@ fn r24_each_dependency_and_each_units_reviews_are_read_once_a_pass() {
     let named: BTreeSet<&String> = rendered.iter().collect();
     assert_eq!(named.len(), rendered.len(), "{rendered:?}");
     assert!(rendered.iter().any(|k| k == "d0"), "{rendered:?}");
-    assert!(!rendered.iter().any(|k| k == "z1" || k == "z3"), "{rendered:?}");
+    assert!(
+        !rendered.iter().any(|k| k == "z1" || k == "z3"),
+        "{rendered:?}"
+    );
 }
 
 // spec: specs/ap/work.md#R25
