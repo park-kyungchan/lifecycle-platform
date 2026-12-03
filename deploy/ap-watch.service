@@ -6,6 +6,8 @@ Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/dep
 Type=oneshot
 ExecStart=/usr/local/bin/ap watch
 Nice=10
+# The pass's own CPU: at most 15 per cent of one CPU's time (p07-09).
+CPUQuota=15%
 # A pass makes at most about 40 calls bound to 10 seconds and the store's calls bound to 30.
 TimeoutStartSec=240
 # No Slice=: the pass reads the slice it watches from outside it.

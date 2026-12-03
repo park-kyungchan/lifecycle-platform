@@ -128,6 +128,7 @@ pub fn families(detector: &str) -> Vec<String> {
             "apt",
             "old cli",
             "pc down",
+            "cpu over",
         ],
         "records" => &["backup stale", "backup copy stale"],
         "accounts" => &["sign-in", "limit"],
@@ -510,12 +511,18 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
     };
     let policy = read_policy(s);
     let mut readings: Vec<(&str, Reading)> = vec![];
+    // The busy share `host` read beside its reading (R12, R17).
+    let mut busy: Option<i64> = None;
     for d in DETECTORS {
         let reading = match d {
             "delivery" => detect::delivery(s, now, member(d)),
             "login" => login::detect(s, dir),
             "services" => detect::services(s, now),
-            "host" => detect::host(s, now, member(d), &policy),
+            "host" => {
+                let (reading, share) = detect::host(s, now, member(d), &policy);
+                busy = share;
+                reading
+            }
             "records" => detect::records(s, now, member(d)),
             "accounts" => accounts::detect(s, now, &policy),
             "checks" => checks::detect(s, &policy),
@@ -549,7 +556,11 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
         if let Some(m) = member {
             next.insert((*d).to_owned(), m.clone());
         }
-        detectors.insert((*d).to_owned(), json!({"state": state, "signals": signals}));
+        let entry = match *d {
+            "host" => json!({"state": state, "signals": signals, "busy": busy}),
+            _ => json!({"state": state, "signals": signals}),
+        };
+        detectors.insert((*d).to_owned(), entry);
     }
     let bytes = format!("{}\n", Value::Object(next));
     if replace_file(dir, "state.json", bytes.as_bytes()).is_err() {
