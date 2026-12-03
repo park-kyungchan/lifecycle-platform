@@ -3363,9 +3363,11 @@ fn cut1_a_launch_after_work_and_a_cut_gets_the_continuation_for_an_implementer_a
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
     names.sort_unstable();
+    // `unit` and `cpu.reads` are the fake port's own (R64), not files of the call.
     for n in &names {
         assert!(
             ["a1", "a2", "bin", "cwd", "prompt.md"].contains(&n.as_str())
+                || ["unit", "cpu.reads"].contains(&n.as_str())
                 || n.starts_with("im.md")
                 || n.starts_with("fx.md"),
             "{n}"
