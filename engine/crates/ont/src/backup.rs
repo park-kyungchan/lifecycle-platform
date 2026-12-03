@@ -1,9 +1,11 @@
-//! `backup`: one verified copy of the store, newest three kept.
+//! `backup`: one verified copy of the store, newest three kept; on the
+//! second store core one verified copy of each domain's file
+//! (`specs/ont/read-sql.md` R30, R31).
 use crate::principal::fresh_revision;
 use crate::refusal::{io, open_store, st, store_err};
 use crate::{Answer, Context, Failure, Refusal, sha256_hex};
 use ont_store::Store;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -45,8 +47,17 @@ pub fn backup(ctx: &Context, _req: &BackupRequest) -> Result<Answer, Failure> {
 
 /// `(YYYYMMDDTHHMMSSZ, n)` of a name `ontology-<stamp>(-<n>)?.sqlite` as this
 /// command writes it; the first backup of a second has n = 1.
+#[cfg(test)]
 fn parse_name(name: &str) -> Option<(String, u32)> {
-    let mid = name.strip_prefix("ontology-")?.strip_suffix(".sqlite")?;
+    parse_prefixed("ontology", name)
+}
+
+/// `parse_name` of a name `<prefix>-<stamp>(-<n>)?.sqlite`.
+fn parse_prefixed(prefix: &str, name: &str) -> Option<(String, u32)> {
+    let mid = name
+        .strip_prefix(prefix)?
+        .strip_prefix('-')?
+        .strip_suffix(".sqlite")?;
     let (stamp, suffix) = match mid.split_once('-') {
         Some((s, n)) => (s, Some(n)),
         None => (mid, None),
@@ -101,11 +112,7 @@ fn set_mode(path: &Path, mode: u32) -> Result<(), Failure> {
 /// The backup directory: created with mode 0700 (`DirBuilder`, so there is
 /// no wider moment); an existing directory must be a real directory and is
 /// narrowed to 0700 when wider.
-fn backup_dir(store_path: &Path) -> Result<PathBuf, Failure> {
-    let dir = store_path
-        .parent()
-        .map(|p| p.join("backup"))
-        .unwrap_or_else(|| PathBuf::from("backup"));
+fn backup_dir(dir: PathBuf) -> Result<PathBuf, Failure> {
     match std::fs::symlink_metadata(&dir) {
         Ok(meta) => {
             if !meta.is_dir() {
@@ -132,7 +139,12 @@ fn backup_dir(store_path: &Path) -> Result<PathBuf, Failure> {
 /// newest three of the names this command writes; a failure of that step is
 /// reported in `retention_failure` and does not fail the backup.
 pub(crate) fn take(store: &mut Store, store_path: &Path, now: u64) -> Result<Taken, Failure> {
-    let dir = backup_dir(store_path)?;
+    let dir = backup_dir(
+        store_path
+            .parent()
+            .map(|p| p.join("backup"))
+            .unwrap_or_else(|| PathBuf::from("backup")),
+    )?;
     let stamp = utc_stamp(now);
     let mut target = dir.join(format!("ontology-{stamp}.sqlite"));
     let mut n = 2;
@@ -162,11 +174,7 @@ pub(crate) fn take(store: &mut Store, store_path: &Path, now: u64) -> Result<Tak
         return Err(e);
     }
     let bytes = io!(std::fs::read(&target), "backup_read_failed");
-    let retention_failure = match retain(&dir, &target) {
-        Ok(()) => None,
-        Err(Failure::Internal(i)) => Some(format!("{}@{}:{}", i.code, i.file, i.line)),
-        Err(Failure::Refused(r)) => Some(r.code.to_string()),
-    };
+    let retention_failure = retain(&dir, "ontology", &target).err().map(failure_text);
     Ok(Taken {
         path: target,
         sha256: sha256_hex(&bytes),
@@ -174,10 +182,180 @@ pub(crate) fn take(store: &mut Store, store_path: &Path, now: u64) -> Result<Tak
     })
 }
 
+/// A retention failure as `retention_failure` names it.
+fn failure_text(failure: Failure) -> String {
+    match failure {
+        Failure::Internal(i) => format!("{}@{}:{}", i.code, i.file, i.line),
+        Failure::Refused(r) => r.code.to_string(),
+    }
+}
+
+thread_local! {
+    static BEFORE_PUBLISH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+/// Test seam: run once on this thread, after the publication of a backup on
+/// the second store core finds its first free name and before it links it.
+#[doc(hidden)]
+pub fn __set_before_publish_hook(hook: impl FnOnce() + 'static) {
+    BEFORE_PUBLISH.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+/// A private directory `.tmp-<pid>-<k>` of mode 0700 in `dir`, k from 1.
+fn private_dir(dir: &Path) -> Result<PathBuf, Failure> {
+    let pid = std::process::id();
+    let mut k: u32 = 1;
+    loop {
+        let path = dir.join(format!(".tmp-{pid}-{k}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                k = k
+                    .checked_add(1)
+                    .ok_or(Failure::Internal(crate::internal!("backup_private_failed")))?;
+            }
+            Err(_) => return Err(Failure::Internal(crate::internal!("backup_private_failed"))),
+        }
+    }
+}
+
+/// A name is taken when it or its `-wal`, `-shm` or `-journal` exists, of
+/// any kind; nothing there is read or followed.
+fn taken(path: &Path) -> bool {
+    std::iter::once(String::new())
+        .chain(["-wal", "-shm", "-journal"].map(String::from))
+        .any(|suffix| {
+            let mut name = path.as_os_str().to_os_string();
+            name.push(suffix);
+            std::fs::symlink_metadata(PathBuf::from(name)).is_ok()
+        })
+}
+
+/// One verified copy of each domain's file in the private directory (R30):
+/// `VACUUM INTO <private>/<domain>.sqlite`, mode 0600, the readback of the
+/// pin, then the sha256 of the bytes.
+fn copy_domains<'a>(
+    store: &'a ont_sql::Store,
+    private: &Path,
+) -> Result<Vec<(&'a str, PathBuf, String)>, Failure> {
+    let mut copies = Vec::new();
+    for domain in store.domains() {
+        let pin = store
+            .schema_set()
+            .pin(domain)
+            .cloned()
+            .ok_or(Failure::Internal(crate::internal!("backup_pin_missing")))?;
+        let target = private.join(format!("{domain}.sqlite"));
+        if let Err(e) = store.backup_to(domain, &target) {
+            return Err(crate::sql::sql_err(e));
+        }
+        set_mode(&target, 0o600)?;
+        if let Err(e) = ont_sql::verify_copy(&target, &pin) {
+            return Err(crate::sql::sql_err(e));
+        }
+        let bytes = io!(std::fs::read(&target), "backup_read_failed");
+        copies.push((domain, target, sha256_hex(&bytes)));
+    }
+    Ok(copies)
+}
+
+/// Publish each copy by a hard link under the first free name
+/// `<domain>-<stamp>.sqlite`, else `-<n>` from 2; a name another call made
+/// meanwhile takes the next n. Every name linked is pushed to `linked`.
+fn publish(
+    copies: &[(&str, PathBuf, String)],
+    dir: &Path,
+    stamp: &str,
+    linked: &mut Vec<PathBuf>,
+) -> Result<(), Failure> {
+    for (domain, source, _) in copies {
+        let mut n: u32 = 1;
+        loop {
+            let name = if n == 1 {
+                format!("{domain}-{stamp}.sqlite")
+            } else {
+                format!("{domain}-{stamp}-{n}.sqlite")
+            };
+            let target = dir.join(name);
+            if !taken(&target) {
+                let hook = BEFORE_PUBLISH.with(|slot| slot.borrow_mut().take());
+                if let Some(hook) = hook {
+                    hook();
+                }
+                match std::fs::hard_link(source, &target) {
+                    Ok(()) => {
+                        linked.push(target);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(_) => {
+                        return Err(Failure::Internal(crate::internal!("backup_publish_failed")));
+                    }
+                }
+            }
+            n = n
+                .checked_add(1)
+                .ok_or(Failure::Internal(crate::internal!("backup_publish_failed")))?;
+        }
+    }
+    Ok(())
+}
+
+/// The copies of `backup` with `--sql-store DIR` (R30, R31) under the
+/// store's canonical directory: every domain's file is copied and verified
+/// in a private directory, then published by hard links; the private
+/// directory is always removed, and a failure also removes the names this
+/// call linked and runs no retention. Then the newest three of each domain
+/// are kept; the first failure of that step is `retention_failure`. Each
+/// answer's `path` is `DIR/backup/<name>` with DIR as given.
+pub(crate) fn take_domains(
+    store: &ont_sql::Store,
+    dir: &Path,
+    now: u64,
+) -> Result<(Vec<Value>, Option<String>), Failure> {
+    let answer_dir = dir.join("backup");
+    let backup = backup_dir(store.dir().join("backup"))?;
+    let stamp = utc_stamp(now);
+    let private = private_dir(&backup)?;
+    let mut linked = Vec::new();
+    let made = copy_domains(store, &private)
+        .and_then(|copies| publish(&copies, &backup, &stamp, &mut linked).map(|()| copies));
+    let _ = std::fs::remove_dir_all(&private);
+    let copies = match made {
+        Ok(copies) => copies,
+        Err(e) => {
+            for path in &linked {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(e);
+        }
+    };
+    let mut retention_failure = None;
+    for ((domain, _, _), path) in copies.iter().zip(&linked) {
+        if let Err(e) = retain(&backup, domain, path)
+            && retention_failure.is_none()
+        {
+            retention_failure = Some(failure_text(e));
+        }
+    }
+    let files = copies
+        .iter()
+        .zip(&linked)
+        .map(|((domain, _, sha256), path)| {
+            let name = path.file_name().map(PathBuf::from).unwrap_or_default();
+            json!({
+                "domain":domain,
+                "path":answer_dir.join(name).display().to_string(),
+                "sha256":sha256
+            })
+        })
+        .collect();
+    Ok((files, retention_failure))
+}
+
 /// Keep the newest `KEEP` backups by (name timestamp, suffix); consider only
-/// regular files (no symlink) named as this command names them; never remove
-/// `just_written`.
-fn retain(dir: &Path, just_written: &Path) -> Result<(), Failure> {
+/// regular files (no symlink) named as this command names them with
+/// `prefix`; never remove `just_written`.
+fn retain(dir: &Path, prefix: &str, just_written: &Path) -> Result<(), Failure> {
     let mut found: Vec<((String, u32), PathBuf)> = Vec::new();
     for entry in io!(std::fs::read_dir(dir), "backup_list_failed") {
         let entry = io!(entry, "backup_list_failed");
@@ -185,7 +363,7 @@ fn retain(dir: &Path, just_written: &Path) -> Result<(), Failure> {
         let Some(key) = path
             .file_name()
             .and_then(|n| n.to_str())
-            .and_then(parse_name)
+            .and_then(|n| parse_prefixed(prefix, n))
         else {
             continue;
         };

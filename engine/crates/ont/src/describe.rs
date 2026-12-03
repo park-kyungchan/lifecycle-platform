@@ -13,7 +13,8 @@
 use crate::principal::Principal;
 use crate::refusal::{open_store, st};
 use crate::{Answer, Context, Failure, Refusal};
-use ont_core::schema::Owner;
+use ont_core::schema::{ActionType, Owner, SchemaSet};
+use ont_store::schema_mode::InstallProvenance;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -48,7 +49,46 @@ pub fn describe(ctx: &Context, req: &DescribeRequest) -> Result<Answer, Failure>
     let mut store = open_store(&ctx.store, false)?;
     let provenance = st!(store.schema_provenance());
     let set = st!(store.schema_set()).clone();
-    let principal = Principal::bind(&set)?;
+    read_describe(req, &set, &provenance, None, false)
+}
+
+/// Whether an action type has a rule that edits `ty`: a rule that creates,
+/// modifies or deletes it, or sets or clears a reference of it.
+fn has_rule_on(at: &ActionType, ty: &str) -> bool {
+    at.rules.iter().any(|r| {
+        [
+            &r.create_object,
+            &r.modify_object,
+            &r.create_or_modify_object,
+            &r.delete_object,
+        ]
+        .into_iter()
+        .any(|t| t.as_deref() == Some(ty))
+            || [&r.set_reference, &r.clear_reference]
+                .into_iter()
+                .any(|reference| reference.as_ref().is_some_and(|x| x.object_type == ty))
+    })
+}
+
+/// An entry reduced to its `domain` and `name` (`specs/ont/read-sql.md` R28).
+fn name_only(entry: &Value) -> Value {
+    json!({"domain":entry["domain"],"name":entry["name"]})
+}
+
+/// The describe answer over `set`: `about` and `names` are the second
+/// core's (`specs/ont/read-sql.md` R27, R28); with `(None, false)` the
+/// present core's answer.
+pub(crate) fn read_describe(
+    req: &DescribeRequest,
+    set: &SchemaSet,
+    provenance: &BTreeMap<String, InstallProvenance>,
+    about: Option<&str>,
+    names: bool,
+) -> Result<Answer, Failure> {
+    // `about` filters the types, interfaces, links and views as
+    // `object_type` does.
+    let filter = req.object_type.as_deref().or(about);
+    let principal = Principal::bind(set)?;
     let view = principal.view();
     let listed = view.domains();
     if let Some(domain) = &req.domain
@@ -68,6 +108,8 @@ pub fn describe(ctx: &Context, req: &DescribeRequest) -> Result<Answer, Failure>
         None => listed.iter().cloned().collect(),
     };
     let all_read = view.all_read_types();
+    // An `about` that names no readable object type lists nothing.
+    let unreadable_about = about.is_some_and(|t| !all_read.contains(t));
     let mut object_types = Vec::new();
     let mut link_types = Vec::new();
     let mut action_types = Vec::new();
@@ -82,6 +124,8 @@ pub fn describe(ctx: &Context, req: &DescribeRequest) -> Result<Answer, Failure>
         let readable = view.read_types(domain);
         let actions = view.action_types(domain);
         let mut owning_sources: BTreeSet<&String> = BTreeSet::new();
+        // With `about`, only the source of the type it names, when listed.
+        let mut about_sources: BTreeSet<&String> = BTreeSet::new();
         for (name, ty) in &schema.object_types {
             if !readable.contains(name) {
                 continue;
@@ -89,8 +133,11 @@ pub fn describe(ctx: &Context, req: &DescribeRequest) -> Result<Answer, Failure>
             if let Owner::Source(s) = &ty.owner {
                 owning_sources.insert(s);
             }
-            if req.object_type.as_ref().is_some_and(|w| w != name) {
+            if filter.is_some_and(|w| w != name) {
                 continue;
+            }
+            if let Owner::Source(s) = &ty.owner {
+                about_sources.insert(s);
             }
             let mut listed = json!({
                 "domain":domain,
@@ -128,7 +175,7 @@ pub fn describe(ctx: &Context, req: &DescribeRequest) -> Result<Answer, Failure>
         };
         for (name, def) in &schema.interfaces {
             let by = implemented_by(name);
-            if by.is_empty() || req.object_type.as_ref().is_some_and(|w| w != name) {
+            if by.is_empty() || about.is_some() || filter.is_some_and(|w| w != name) {
                 continue;
             }
             interfaces.push(json!({
@@ -157,11 +204,7 @@ pub fn describe(ctx: &Context, req: &DescribeRequest) -> Result<Answer, Failure>
             if !all_read.contains(&lt.from) || !to_readable {
                 continue;
             }
-            if req
-                .object_type
-                .as_ref()
-                .is_some_and(|w| w != &lt.from && w != &lt.to)
-            {
+            if unreadable_about || filter.is_some_and(|w| w != lt.from && w != lt.to) {
                 continue;
             }
             link_types.push(json!({
@@ -175,7 +218,10 @@ pub fn describe(ctx: &Context, req: &DescribeRequest) -> Result<Answer, Failure>
             }));
         }
         for (name, at) in &schema.action_types {
-            if !actions.contains(name) {
+            if !actions.contains(name)
+                || unreadable_about
+                || about.is_some_and(|t| !has_rule_on(at, t))
+            {
                 continue;
             }
             action_types.push(json!({
@@ -197,16 +243,16 @@ pub fn describe(ctx: &Context, req: &DescribeRequest) -> Result<Answer, Failure>
         }
         for (name, definition) in &schema.views {
             if readable.contains(&definition.object_type)
-                && req
-                    .object_type
-                    .as_ref()
-                    .is_none_or(|t| t == &definition.object_type)
+                && filter.is_none_or(|t| t == definition.object_type)
             {
                 views.push(json!({"domain":domain,"name":name,
                     "args":definition.args,"object_type":definition.object_type}));
             }
         }
         for (name, def) in &schema.functions {
+            if about.is_some() {
+                break;
+            }
             functions.push(json!({
                 "domain":domain,
                 "name":name,
@@ -224,7 +270,12 @@ pub fn describe(ctx: &Context, req: &DescribeRequest) -> Result<Answer, Failure>
             }));
         }
         for (name, src) in &schema.sources {
-            if owning_sources.contains(name) {
+            let owned = if about.is_some() {
+                &about_sources
+            } else {
+                &owning_sources
+            };
+            if owned.contains(name) {
                 sources.push(json!({
                     "domain":domain,
                     "name":name,
@@ -234,6 +285,21 @@ pub fn describe(ctx: &Context, req: &DescribeRequest) -> Result<Answer, Failure>
                         "an exclude pattern that matches a directory excludes everything under it"
                     })
                 }));
+            }
+        }
+    }
+    if names {
+        for list in [
+            &mut object_types,
+            &mut interfaces,
+            &mut link_types,
+            &mut action_types,
+            &mut functions,
+            &mut sources,
+            &mut views,
+        ] {
+            for entry in list.iter_mut() {
+                *entry = name_only(entry);
             }
         }
     }
