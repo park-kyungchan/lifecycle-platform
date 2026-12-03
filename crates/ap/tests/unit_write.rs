@@ -1294,6 +1294,67 @@ fn r10_a_look_refused_for_a_citation_goes_back_to_the_writer() {
     assert_eq!(line["after"], Value::Null);
 }
 
+// spec: specs/ap/unit-write.md#R10
+#[test]
+fn r10_a_look_refused_plain_writes_guarded_goes_back_to_the_writer() {
+    // A policy whose `units.approval` guards the path the good amendment names.
+    let guarded = |f: &F| {
+        f.write_policy(json!({"units": {"directory": f.p("units"),
+            "approval": {"contract": "verifier", "guarded": ["src/widgets.rs"], "sample": 5}}}));
+    };
+    let detail = json!({"patterns": ["src/widgets.rs"], "count": 1, "guarded": ["src/widgets.rs"]});
+    // (a) A plain unit's page meets the guarded pattern: the look's refusal goes back once.
+    let mut f = F::new();
+    f.modify("unit", "u1", json!({"class": "plain"}));
+    guarded(&f);
+    let mut elsewhere = F::good();
+    elsewhere["write_set"] = json!(["src/list.rs"]);
+    f.says(&[F::good(), elsewhere]);
+    let (v, status) = f.ok();
+    assert_eq!((v["end"].as_str(), status), (Some("accept"), 0), "{v}");
+    assert_eq!(v["launches"].as_array().unwrap().len(), 2);
+    assert_eq!(v["amendments"], 2);
+    let back = f.prompt(2);
+    assert!(
+        back.starts_with("Your amendment was not taken as it stands:"),
+        "{back}"
+    );
+    let line: Value = serde_json::from_str(back.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(line["code"], "plain_writes_guarded");
+    assert_eq!(line["field"], "write_set");
+    assert_eq!(line["detail"], detail);
+    assert_eq!(line["after"], Value::Null);
+    let before = f.home().join("1.amend.json.run.json");
+    assert_eq!(f.record(2)["resumes"], before.to_string_lossy().as_ref());
+    // (b) Refused at every launch: the third ends the call `refused`, never `look_refused`.
+    let mut f = F::new();
+    f.modify("unit", "u1", json!({"class": "plain"}));
+    guarded(&f);
+    f.says(&[F::good(), F::good(), F::good()]);
+    let (v, status) = f.ok();
+    assert_eq!((v["end"].as_str(), status), (Some("refused"), 3), "{v}");
+    assert_eq!(v["launches"].as_array().unwrap().len(), 3);
+    assert_eq!(v["amendments"], 3);
+    assert_eq!(
+        v["refusal"],
+        json!({"code": "plain_writes_guarded", "field": "write_set", "detail": detail})
+    );
+    for n in [2, 3] {
+        let back = f.prompt(n);
+        let line: Value = serde_json::from_str(back.lines().nth(1).unwrap()).unwrap();
+        assert_eq!(line["code"], "plain_writes_guarded", "{n}");
+    }
+    // A refused look closes no review.
+    assert_eq!(v["reviews"], json!([]));
+    // (c) The control: a unit of class `contract` under the same policy is not refused by it.
+    let mut f = F::new();
+    guarded(&f);
+    f.says(&[F::good()]);
+    let (v, status) = f.ok();
+    assert_eq!((v["end"].as_str(), status), (Some("accept"), 0), "{v}");
+    assert_eq!(v["launches"].as_array().unwrap().len(), 1);
+}
+
 // spec: specs/ap/unit-write.md#R11
 #[test]
 fn r11_the_answer_and_each_end() {
