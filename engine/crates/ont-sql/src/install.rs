@@ -4,7 +4,7 @@ use crate::{
     Refusal, SCHEMA, SIDECARS, Store, db, is_link, open_new, other_types, refresh, sidecar, to_i64,
 };
 use ont_core::schema::{Cardinality, CheckedSchema, Schema, SchemaPin, valid_name};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
@@ -37,7 +37,7 @@ fn sql_name(name: &str) -> Result<&str, Refusal> {
 }
 
 /// Drop every `object_` and `link_` view and create the schema's views.
-fn replace_views(tx: &Connection, schema: &Schema) -> Result<(), Refusal> {
+pub(crate) fn replace_views(tx: &Connection, schema: &Schema) -> Result<(), Refusal> {
     let mut stmt = db(tx.prepare(
         "SELECT name FROM sqlite_schema WHERE type='view' AND (substr(name,1,7)='object_' OR substr(name,1,5)='link_')",
     ))?;
@@ -184,10 +184,28 @@ impl Store {
         next: ont_core::schema::SchemaSet,
     ) -> Result<SchemaPin, Refusal> {
         let domain = checked.pin().domain.clone();
-        if !valid_name(&domain) {
+        let (connection, (pin, _)) =
+            self.create_domain_file(&domain, |tx| install_in(tx, bytes, checked, install))?;
+        self.files.insert(domain, connection);
+        self.set = next;
+        Ok(pin)
+    }
+
+    /// Create a domain's file as its first install does: an invalid name is
+    /// `store_failure`, a link at a sidecar `store_path_is_symlink`; the file
+    /// is made exclusively with mode 0600, then configured, then its tables
+    /// are made and `f` runs in the same IMMEDIATE transaction, which commits
+    /// when `f` returns `Ok`. On any failure after the creation the file and
+    /// its sidecars are removed.
+    pub(crate) fn create_domain_file<T>(
+        &self,
+        domain: &str,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T, Refusal>,
+    ) -> Result<(Connection, T), Refusal> {
+        if !valid_name(domain) {
             return Err(Refusal::store_failure());
         }
-        let path = self.domain_path(&domain);
+        let path = self.domain_path(domain);
         if SIDECARS.iter().any(|s| is_link(&sidecar(&path, s))) {
             return Err(Refusal::new("store_path_is_symlink"));
         }
@@ -201,20 +219,13 @@ impl Store {
             let mut connection = open_new(&path)?;
             let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
             db(tx.execute_batch(SCHEMA))?;
-            let (pin, _) = install_in(&tx, bytes, checked, install)?;
+            let out = f(&tx)?;
             db(tx.commit())?;
-            Ok::<_, Refusal>((connection, pin))
+            Ok::<_, Refusal>((connection, out))
         })();
-        match created {
-            Ok((connection, pin)) => {
-                self.files.insert(domain, connection);
-                self.set = next;
-                Ok(pin)
-            }
-            Err(e) => {
-                remove_with_sidecars(&path);
-                Err(e)
-            }
+        if created.is_err() {
+            remove_with_sidecars(&path);
         }
+        created
     }
 }
