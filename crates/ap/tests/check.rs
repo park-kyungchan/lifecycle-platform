@@ -2747,6 +2747,7 @@ fn r27_the_client_runs_each_owed_how_once_under_the_lock_and_reports_it() {
     assert!(!w.p("checks.jsonl").exists());
 }
 
+// spec: specs/ap/check.md#R20
 // spec: specs/ap/check.md#R27
 #[test]
 fn r27_an_owed_how_past_the_deadline_is_124_and_the_rest_do_not_start() {
@@ -2768,6 +2769,7 @@ fn r27_an_owed_how_past_the_deadline_is_124_and_the_rest_do_not_start() {
     assert_eq!(exits, [&Value::from(124), &Value::Null], "{lines:?}");
 }
 
+// spec: specs/ap/check.md#R20
 // spec: specs/ap/check.md#R27
 #[test]
 fn r27_an_owed_closing_of_another_form_is_no_door() {
