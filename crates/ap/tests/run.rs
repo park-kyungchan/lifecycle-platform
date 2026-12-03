@@ -11969,7 +11969,7 @@ fn pc_sign_in_r59_the_look_sees_a_derived_sign_in_without_the_refresh_token() {
     let (mode, size) = stat.trim().split_once(' ').unwrap();
     let size: usize = size.parse().unwrap();
     assert_eq!(mode, "600");
-    assert!(size > 0 && size % 4096 == 0 && size == copy.len(), "{stat}");
+    assert!(size > 0 && size.is_multiple_of(4096) && size == copy.len(), "{stat}");
     assert!(copy.trim_end().ends_with('}'));
     // At its end the derived file went with `tmp/<id>`.
     let mut left: Vec<_> = vec![];
@@ -12009,7 +12009,7 @@ fn pc_sign_in_r59_the_derived_sign_in_is_rewritten_in_place_and_refreshed_near_i
     let copy = std::fs::read_to_string(f.t.join("pcbin/signin.copy")).unwrap();
     assert!(copy.contains("example-access-refreshed"), "{copy}");
     assert!(!copy.contains("refreshToken"), "{copy}");
-    assert_eq!(copy.len() % 4096, 0);
+    assert!(copy.len().is_multiple_of(4096));
     let inode =
         |n: u32| std::fs::read_to_string(f.t.join(format!("pcbin/signin.inode.{n}"))).unwrap();
     assert_eq!(inode(1), inode(2));
