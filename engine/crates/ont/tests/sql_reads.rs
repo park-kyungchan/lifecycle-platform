@@ -1057,7 +1057,7 @@ fn sql_store_option_and_open_refusals() {
         )
     };
     let get = json!({"id":id("item","a")});
-    for command in ["describe", "render"] {
+    for command in ["index", "mcp"] {
         let (answer, code) = run(&["--sql-store", &dir, command], &json!({}));
         assert_eq!(code, 2);
         refused(&answer, "invalid_argument", "--sql-store");
@@ -1091,7 +1091,7 @@ fn sql_store_option_and_open_refusals() {
     );
     refused(&answer, "store_path_is_symlink", "--sql-store");
     let ctx = ont::Context::new(p.store(), NOW);
-    match ont::cli::execute_sql(ont::cli::Op::Describe, b"{}", &ctx, &p.dir()) {
+    match ont::cli::execute_sql(ont::cli::Op::Index, b"{}", &ctx, &p.dir()) {
         Err(ont::Failure::Refused(r)) => {
             assert_eq!(r.code, "invalid_argument");
             assert_eq!(r.extra["field"], "--sql-store");

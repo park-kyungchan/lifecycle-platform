@@ -47,8 +47,8 @@ pub fn parse_request<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, Re
 struct Cli {
     store: PathBuf,
     store_given: bool,
-    /// `--sql-store DIR`: `get`, `search`, `around`, `aggregate` and `log`
-    /// read the second core.
+    /// `--sql-store DIR`: `get`, `search`, `around`, `aggregate`, `log`,
+    /// `describe` and `render` read the second core, `backup` copies it.
     sql_store: Option<PathBuf>,
     now: Option<u64>,
     version: bool,
@@ -271,9 +271,9 @@ pub fn execute(op: Op, request: &[u8], ctx: &Context) -> Result<Answer, Failure>
     }
 }
 
-/// `get`, `search`, `around`, `aggregate` and `log` on the second store core
-/// under `dir` (`specs/ont/read-sql.md` R2); any other operation is
-/// `invalid_argument` at `--sql-store`.
+/// `get`, `search`, `around`, `aggregate`, `log` and `describe` on the second
+/// store core under `dir` (`specs/ont/read-sql.md` R2); any other operation
+/// is `invalid_argument` at `--sql-store`.
 pub fn execute_sql(op: Op, request: &[u8], ctx: &Context, dir: &Path) -> Result<Answer, Failure> {
     match op {
         Op::Get => crate::sql::get(ctx, request, dir),
@@ -281,6 +281,7 @@ pub fn execute_sql(op: Op, request: &[u8], ctx: &Context, dir: &Path) -> Result<
         Op::Around => crate::sql::around(ctx, request, dir),
         Op::Aggregate => crate::sql::aggregate(ctx, request, dir),
         Op::Log => crate::sql::log(ctx, request, dir),
+        Op::Describe => crate::sql::describe(ctx, request, dir),
         _ => Err(crate::usage::invalid(
             "--sql-store",
             "option must be used with its command listed by ont help",
@@ -396,6 +397,9 @@ fn dispatch(cli: &Cli, stdin: impl Read, ctx: &Context) -> Result<Answer, Failur
             Around => Op::Around,
             Aggregate => Op::Aggregate,
             Log => Op::Log,
+            Describe => Op::Describe,
+            Render => return render_command(cli, stdin, ctx, Some(dir)),
+            Backup => return crate::sql::backup(ctx, dir),
             // `check_options` refused every other command above.
             _ => return Err(invalid_argument("--sql-store").into()),
         };
@@ -478,58 +482,7 @@ fn dispatch(cli: &Cli, stdin: impl Read, ctx: &Context) -> Result<Answer, Failur
         Aggregate => execute(Op::Aggregate, &read_request(stdin)?, ctx),
         Around => execute(Op::Around, &read_request(stdin)?, ctx),
         Log => execute(Op::Log, &read_request(stdin)?, ctx),
-        Render => {
-            use crate::render::{RenderRequest, write_file};
-            let opts = &cli.render_options;
-            if opts.is_empty() && cli.render_args.is_empty() {
-                return crate::render::render(ctx, &RenderRequest::parse(&read_request(stdin)?)?);
-            }
-            if (opts.len() == 1 || (opts.len() == 2 && opts.contains_key("--expect-blocks")))
-                && cli.render_args.is_empty()
-                && let Some(file) = opts.get("--check")
-            {
-                let expected = opts
-                    .get("--expect-blocks")
-                    .map(|n| {
-                        n.parse::<usize>().map_err(|_| {
-                            crate::usage::invalid(
-                                "--expect-blocks",
-                                "an unsigned integer fitting usize",
-                            )
-                        })
-                    })
-                    .transpose()?;
-                return crate::render::check_file_count(ctx, std::path::Path::new(file), expected);
-            }
-            if opts.len() == 3
-                && let (Some(file), Some(view), Some(dir)) = (
-                    opts.get("--write"),
-                    opts.get("--section"),
-                    opts.get("--preimage-dir"),
-                )
-            {
-                return write_file(
-                    ctx,
-                    std::path::Path::new(file),
-                    &RenderRequest {
-                        op: None,
-                        view: view.clone(),
-                        args: cli.render_args.clone(),
-                    },
-                    std::path::Path::new(dir),
-                );
-            }
-            let missing = if opts.contains_key("--check") {
-                "--check"
-            } else if !opts.contains_key("--write") {
-                "--write"
-            } else if !opts.contains_key("--section") {
-                "--section"
-            } else {
-                "--preimage-dir"
-            };
-            Err(crate::usage::invalid(missing, "use --check FILE [--expect-blocks N] alone, or --write FILE --section VIEW --preimage-dir DIR [--arg NAME=VALUE]...").into())
-        }
+        Render => render_command(cli, stdin, ctx, None),
         ActionList => list_actions(ctx, &ListActionsRequest::parse(&read_request(stdin)?)?),
         ActionValidate => {
             let (request, ctx) = action_request(stdin, ctx)?;
@@ -723,6 +676,64 @@ pub fn run(args: &[String], stdin: impl Read, real_uid: u32, effective_uid: u32)
     let outcome = render(dispatch(&cli, &mut tee, &ctx), now);
     capture.finish_outcome(tee.copied(), &outcome, name);
     outcome
+}
+
+/// `ont render` in its three forms, on the present core or, with `sql`, on
+/// the second store core under that directory (`specs/ont/read-sql.md` R24).
+fn render_command(
+    cli: &Cli,
+    stdin: impl Read,
+    ctx: &Context,
+    sql: Option<&Path>,
+) -> Result<Answer, Failure> {
+    use crate::render::{RenderRequest, write_file_in};
+    let opts = &cli.render_options;
+    if opts.is_empty() && cli.render_args.is_empty() {
+        return crate::render::render_in(ctx, &RenderRequest::parse(&read_request(stdin)?)?, sql);
+    }
+    if (opts.len() == 1 || (opts.len() == 2 && opts.contains_key("--expect-blocks")))
+        && cli.render_args.is_empty()
+        && let Some(file) = opts.get("--check")
+    {
+        let expected = opts
+            .get("--expect-blocks")
+            .map(|n| {
+                n.parse::<usize>().map_err(|_| {
+                    crate::usage::invalid("--expect-blocks", "an unsigned integer fitting usize")
+                })
+            })
+            .transpose()?;
+        return crate::render::check_file_count_in(ctx, std::path::Path::new(file), expected, sql);
+    }
+    if opts.len() == 3
+        && let (Some(file), Some(view), Some(dir)) = (
+            opts.get("--write"),
+            opts.get("--section"),
+            opts.get("--preimage-dir"),
+        )
+    {
+        return write_file_in(
+            ctx,
+            std::path::Path::new(file),
+            &RenderRequest {
+                op: None,
+                view: view.clone(),
+                args: cli.render_args.clone(),
+            },
+            std::path::Path::new(dir),
+            sql,
+        );
+    }
+    let missing = if opts.contains_key("--check") {
+        "--check"
+    } else if !opts.contains_key("--write") {
+        "--write"
+    } else if !opts.contains_key("--section") {
+        "--section"
+    } else {
+        "--preimage-dir"
+    };
+    Err(crate::usage::invalid(missing, "use --check FILE [--expect-blocks N] alone, or --write FILE --section VIEW --preimage-dir DIR [--arg NAME=VALUE]...").into())
 }
 
 /// Where the capture finds the name of a capturable call (`specs/ont/log.md`

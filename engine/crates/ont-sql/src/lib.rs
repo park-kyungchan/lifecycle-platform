@@ -192,6 +192,20 @@ impl Store {
         Snapshot::begin(connection, domain, self.set.pin(domain))
     }
 
+    /// One copy of the domain's file into a new file `target` by
+    /// `VACUUM INTO` (`specs/ont/store-sql.md` R26): an unknown domain is
+    /// `unknown_domain`, an existing target `backup_target_exists` before any
+    /// write, a target that is not UTF-8 `store_failure`.
+    pub fn backup_to(&self, domain: &str, target: &Path) -> Result<(), Refusal> {
+        let connection = self.connection(domain)?;
+        if std::fs::symlink_metadata(target).is_ok() {
+            return Err(Refusal::new("backup_target_exists"));
+        }
+        let target = target.to_str().ok_or_else(Refusal::store_failure)?;
+        db(connection.execute("VACUUM INTO ?1", rusqlite::params![target]))?;
+        Ok(())
+    }
+
     pub(crate) fn connection(&self, domain: &str) -> Result<&Connection, Refusal> {
         self.files
             .get(domain)
@@ -199,6 +213,38 @@ impl Store {
     }
     fn domain_path(&self, domain: &str) -> PathBuf {
         self.dir.join(format!("{domain}.sqlite"))
+    }
+}
+
+/// Make a copy of [`Store::backup_to`] a domain file of this core and read
+/// back its pin (`specs/ont/store-sql.md` R27): opened read-write and never
+/// created, its identity checked as R3, put in WAL mode, then its latest
+/// install must be `pin` and its bytes must check as installed bytes with
+/// that pin, else `backup_pin_mismatch`. The connection is closed before the
+/// answer.
+pub fn verify_copy(path: &Path, pin: &SchemaPin) -> Result<(), Refusal> {
+    let connection = db(Connection::open_with_flags(path, open_flags()))?;
+    let answer = read_copy(&connection, pin);
+    let closed = connection.close().map_err(|_| Refusal::store_failure());
+    answer.and(closed)
+}
+
+fn read_copy(connection: &Connection, pin: &SchemaPin) -> Result<(), Refusal> {
+    db(connection.busy_timeout(BUSY_TIMEOUT))?;
+    let app: i64 = db(connection.query_row("PRAGMA application_id", [], |r| r.get(0)))?;
+    let version: i64 = db(connection.query_row("PRAGMA user_version", [], |r| r.get(0)))?;
+    if app != APPLICATION_ID || version != USER_VERSION {
+        return Err(Refusal::store_failure());
+    }
+    set_wal(connection)?;
+    let latest = latest_install(connection)?.ok_or_else(Refusal::store_failure)?;
+    let mismatch = || Refusal::new("backup_pin_mismatch");
+    if to_u64(latest.version)? != pin.version || latest.sha256 != pin.sha256 {
+        return Err(mismatch());
+    }
+    match Schema::check_installed_bytes(&latest.bytes, &BTreeSet::new()) {
+        Ok(checked) if checked.pin() == pin => Ok(()),
+        _ => Err(mismatch()),
     }
 }
 

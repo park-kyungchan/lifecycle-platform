@@ -1,4 +1,5 @@
 //! Deterministic Markdown views and atomic replacement of generated blocks.
+use crate::around::AroundSource;
 use crate::refusal::{open_store, st};
 use crate::search::{self, Filter, SearchRequest};
 use crate::{Answer, Context, Failure, Refusal};
@@ -299,6 +300,18 @@ pub fn __set_between_pages_hook(hook: impl FnOnce() + 'static) {
 }
 
 pub fn render(ctx: &Context, req: &RenderRequest) -> Result<Answer, Failure> {
+    render_in(ctx, req, None)
+}
+/// `render` on the present core, or with `Some(dir)` on the second store
+/// core under `dir` (`specs/ont/read-sql.md` R24).
+pub(crate) fn render_in(
+    ctx: &Context,
+    req: &RenderRequest,
+    sql: Option<&Path>,
+) -> Result<Answer, Failure> {
+    if let Some(dir) = sql {
+        return crate::sql::render(ctx, req, dir);
+    }
     let mut store = open_store(&ctx.store, false)?;
     st!(store.read_schema(|tx| read_render(ctx, req, tx)))
 }
@@ -357,7 +370,7 @@ fn read_part(
     object_type: &str,
     filter: Option<Filter>,
     scanned: &mut u64,
-    tx: &ont_store::schema_mode::SchemaRead<'_>,
+    tx: &dyn AroundSource,
 ) -> Result<Vec<Value>, Failure> {
     let mut request = SearchRequest {
         op: None,
@@ -402,10 +415,10 @@ fn read_part(
     }
     Ok(objects)
 }
-fn read_render(
+pub(crate) fn read_render(
     ctx: &Context,
     req: &RenderRequest,
-    tx: &ont_store::schema_mode::SchemaRead<'_>,
+    tx: &dyn AroundSource,
 ) -> Result<Answer, Failure> {
     let set = tx.schema_set();
     let (schema, view) = set
@@ -693,6 +706,15 @@ pub fn check_file_count(
     path: &Path,
     expected: Option<usize>,
 ) -> Result<Answer, Failure> {
+    check_file_count_in(ctx, path, expected, None)
+}
+/// `check_file_count` on the core `sql` names (see [`render_in`]).
+pub(crate) fn check_file_count_in(
+    ctx: &Context,
+    path: &Path,
+    expected: Option<usize>,
+    sql: Option<&Path>,
+) -> Result<Answer, Failure> {
     let (text, _) = target(path)?;
     let found = blocks(&text).map_err(|line| {
         Refusal::new("render_drift").with(
@@ -714,7 +736,7 @@ pub fn check_file_count(
     for block in &found {
         let mut refusal_code = None;
         let equal = if let (Some(end), Some(req)) = (block.end, &block.request) {
-            match render(ctx, req) {
+            match render_in(ctx, req, sql) {
                 Ok(answer) => {
                     plain(answer)?["markdown"].as_str().map(str::as_bytes)
                         == Some(&text[block.start..end])
@@ -801,6 +823,16 @@ pub fn write_file(
     req: &RenderRequest,
     preimage_dir: &Path,
 ) -> Result<Answer, Failure> {
+    write_file_in(ctx, path, req, preimage_dir, None)
+}
+/// `write_file` on the core `sql` names (see [`render_in`]).
+pub(crate) fn write_file_in(
+    ctx: &Context,
+    path: &Path,
+    req: &RenderRequest,
+    preimage_dir: &Path,
+    sql: Option<&Path>,
+) -> Result<Answer, Failure> {
     crate::refuse_read_only(ctx)?;
     let _lock = writer_lock(path)?;
     let (text, meta) = target(path)?;
@@ -826,7 +858,7 @@ pub fn write_file(
     if found.iter().any(|b| b.start > block.start && b.start < end) {
         return Err(Refusal::new("render_block_ambiguous").into());
     }
-    let answer = plain(render(ctx, req)?)?;
+    let answer = plain(render_in(ctx, req, sql)?)?;
     let markdown = answer["markdown"]
         .as_str()
         .ok_or(crate::internal!("render_answer_invalid"))?;

@@ -1282,3 +1282,70 @@ fn write_rereads_a_newer_install() {
     );
     assert_eq!(third.schema_set().pin("alpha").unwrap().version, 2);
 }
+
+#[test]
+fn backup_to_copies_a_domain_file_and_verify_copy_reads_its_pin() {
+    // spec: specs/ont/store-sql.md#R26
+    // spec: specs/ont/store-sql.md#R27
+    let t = Temp::new();
+    let dir = t.0.join("store");
+    let copies = t.0.join("copies");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::create_dir(&copies).unwrap();
+    let mut store = store_with(&dir, &["alpha.schema.json", "beta.schema.json"]);
+    shelf(&mut store, "s1");
+    let alpha = store.schema_set().pin("alpha").unwrap().clone();
+    let beta = store.schema_set().pin("beta").unwrap().clone();
+    let copy = copies.join("alpha.sqlite");
+    store.backup_to("alpha", &copy).unwrap();
+    // An unknown domain is refused before the target is looked at; an
+    // existing target before any write.
+    let before = std::fs::read(&copy).unwrap();
+    assert_eq!(
+        store.backup_to("gamma", &copy).unwrap_err().code,
+        "unknown_domain"
+    );
+    assert_eq!(
+        store.backup_to("alpha", &copy).unwrap_err().code,
+        "backup_target_exists"
+    );
+    let link = copies.join("link.sqlite");
+    std::os::unix::fs::symlink(copies.join("absent"), &link).unwrap();
+    assert_eq!(
+        store.backup_to("alpha", &link).unwrap_err().code,
+        "backup_target_exists"
+    );
+    assert_eq!(std::fs::read(&copy).unwrap(), before);
+    // The copy is put in WAL mode and its pin read back.
+    ont_sql::verify_copy(&copy, &alpha).unwrap();
+    let c = Connection::open(&copy).unwrap();
+    let mode: String = c
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    drop(c);
+    let reopened = copies.join("reopened");
+    std::fs::create_dir(&reopened).unwrap();
+    std::fs::copy(&copy, reopened.join("alpha.sqlite")).unwrap();
+    let copied = Store::open(&reopened).unwrap();
+    assert_eq!(copied.schema_set().pin("alpha"), Some(&alpha));
+    assert_eq!(copied.history("alpha", "shelf", "s1").unwrap().len(), 1);
+    // Another pin, version or sha256 is a mismatch.
+    let mut later = alpha.clone();
+    later.version += 1;
+    let mut other = alpha.clone();
+    other.sha256 = "0".repeat(64);
+    for pin in [&beta, &later, &other] {
+        assert_eq!(
+            ont_sql::verify_copy(&copy, pin).unwrap_err().code,
+            "backup_pin_mismatch"
+        );
+    }
+    // A missing copy is never created.
+    let missing = copies.join("missing.sqlite");
+    assert_eq!(
+        ont_sql::verify_copy(&missing, &alpha).unwrap_err().code,
+        "store_failure"
+    );
+    assert!(!missing.exists());
+}
