@@ -981,6 +981,17 @@ fn kind_actions_across_versions_are_carried() {
         s["action_types"] = json!({"add_note": create("$title")});
         if ping {
             s["action_types"]["ping"] = create("$title");
+        } else {
+            // Version 2 adds an action that changes a note made under version 1.
+            s["action_types"]["rename_note"] = json!({
+                "description": "Rename a note.",
+                "parameters": {
+                    "note": {"type": {"ref": "note"}, "required": true},
+                    "title": {"type": "string", "required": true}
+                },
+                "submission_criteria": [],
+                "rules": [{"modify_object": "note", "set": {"title": "$title"}}]
+            });
         }
         granted(s)
     };
@@ -990,9 +1001,12 @@ fn kind_actions_across_versions_are_carried() {
     let b = fx.apply("ping", json!({"title": "pinged"}));
     fx.install(&notes(2, false));
     let c = fx.apply("add_note", json!({"title": "third"}));
+    // `a` is observed on both sides of the change, `b` only before it.
+    let renamed = fx.apply("rename_note", json!({"note": a, "title": "first-renamed"}));
+    assert_eq!(renamed, a);
     let answer = fx.convert();
-    assert_eq!(answer["source"]["actions"], 3);
-    assert_eq!(answer["source"]["last_action_seq"], 3);
+    assert_eq!(answer["source"]["actions"], 4);
+    assert_eq!(answer["source"]["last_action_seq"], 4);
     assert_eq!(
         answer["source"]["last_action_seq"],
         answer["target"]["last_action_seq"]
@@ -1019,6 +1033,7 @@ fn kind_actions_across_versions_are_carried() {
             (1, "add_note".into(), 1, 0, key(&a)),
             (2, "ping".into(), 1, 0, key(&b)),
             (3, "add_note".into(), 2, 0, key(&c)),
+            (4, "rename_note".into(), 2, 0, key(&a)),
         ]
     );
     drop(stmt);
@@ -1027,4 +1042,14 @@ fn kind_actions_across_versions_are_carried() {
     for id in [&a, &b, &c] {
         fx.same(id);
     }
+    let got = fx.same(&a);
+    let observations = &got["result"]["objects"][0]["observations"];
+    assert_eq!(
+        (
+            &observations[0]["schema"]["version"],
+            &observations[1]["schema"]["version"]
+        ),
+        (&json!(1), &json!(2))
+    );
+    assert_eq!(observations[1]["fields"]["title"]["value"], "first-renamed");
 }
