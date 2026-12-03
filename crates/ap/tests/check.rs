@@ -2062,6 +2062,109 @@ fn r18_the_dependencies_are_fetched_once_before_the_command_and_a_failed_fetch_i
     assert!(!running("ap-check-fetch-sleep-d4"), "the step is left");
 }
 
+// spec: specs/ap/check.md#R11
+// spec: specs/ap/check.md#R18
+#[test]
+fn r18_the_engine_workspace_is_fetched_too() {
+    let w = World::new();
+    let d = w.dir();
+    let tree = w.tree();
+    let tree = tree.to_str().unwrap().to_owned();
+    let work = w.s("pc/work");
+    write(
+        &w.p("pc/bin/cargo"),
+        &FAKE_CARGO.replace("@PC@", &w.s("pc")),
+        0o755,
+    );
+    write(
+        &w.p("pc/home/.profile"),
+        "export CARGO_NET_OFFLINE=false CARGO_TARGET_DIR=/nowhere\n",
+        0o644,
+    );
+    write(&w.repo.join("Cargo.toml"), "[workspace]\n", 0o644);
+    write(&w.repo.join("Cargo.lock"), "version = 4\n", 0o644);
+    write(&w.repo.join("engine/Cargo.toml"), "[workspace]\n", 0o644);
+    write(&w.repo.join("engine/Cargo.lock"), "version = 4\n", 0o644);
+    let calls = || {
+        let c = fs::read_to_string(w.p("pc/cargo-calls")).unwrap_or_default();
+        let _ = fs::remove_file(w.p("pc/cargo-calls"));
+        lines(c.as_bytes())
+    };
+    let command = [
+        "--",
+        "sh",
+        "-c",
+        "echo \"command $PWD\" >> \"$1/cargo-calls\"; echo ran",
+        "x",
+    ];
+    let pc = w.s("pc");
+    let args = [&[d.as_str()][..], &command, &[pc.as_str()]].concat();
+    // One step per lock file, each started outside the tree: the root's, then the engine's.
+    let step = |c: &[String], manifest: &str| {
+        assert_eq!(c.len(), 3, "{c:?}");
+        let dir = c[0].strip_prefix("dir ").unwrap();
+        assert!(!dir.starts_with(&tree), "{c:?}");
+        assert_eq!(
+            c[1..],
+            [
+                format!("args fetch --locked --manifest-path {manifest}"),
+                format!("env {work}/cargo-home unset unset"),
+            ]
+        );
+    };
+    let out = w.ap(&args);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(lines(&out.stdout), ["ran"], "{out:?}");
+    assert!(lines(&out.stderr)[0].starts_with("check: on pc"), "{out:?}");
+    let c = calls();
+    assert_eq!(c.len(), 7, "{c:?}");
+    step(&c[..3], &format!("{tree}/Cargo.toml"));
+    step(&c[3..6], &format!("{tree}/engine/Cargo.toml"));
+    assert_eq!(c[6], format!("command {tree}"));
+    let r = w.records().pop().unwrap();
+    assert_eq!(
+        (r["host"].as_str(), &r["reason"]),
+        (Some("pc"), &Value::Null)
+    );
+    // Without the root's files, the engine's step alone.
+    sh(&w.repo, "rm Cargo.toml Cargo.lock");
+    let out = w.ap(&args);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let c = calls();
+    assert_eq!(c.len(), 4, "{c:?}");
+    step(&c[..3], &format!("{tree}/engine/Cargo.toml"));
+    assert_eq!(c[3], format!("command {tree}"));
+    // A linked lock file, or engine/ a link to a directory that holds both files: no engine step.
+    for change in [
+        "rm engine/Cargo.lock && ln -s Cargo.toml engine/Cargo.lock",
+        "rm -rf engine && mkdir engine-real && echo t > engine-real/Cargo.toml \
+         && echo l > engine-real/Cargo.lock && ln -s engine-real engine",
+    ] {
+        sh(&w.repo, change);
+        let out = w.ap(&args);
+        assert_eq!(out.status.code(), Some(0), "{change}: {out:?}");
+        assert_eq!(calls(), [format!("command {tree}")], "{change}");
+    }
+    sh(&w.repo, "rm engine && mv engine-real engine");
+    // The engine's step that fails: the PC's side failed before the command; it runs here once.
+    write(&w.p("pc/cargo-fails"), "", 0o644);
+    let out = w.ap(&args);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let err = lines(&out.stderr);
+    assert!(err.contains(&"check: pc: fetch".to_owned()), "{out:?}");
+    assert_eq!(err.last().unwrap(), "check: on this host (pc_lost)");
+    assert_eq!(lines(&out.stdout), ["ran"], "{out:?}");
+    let c = calls();
+    assert_eq!(c.len(), 4, "{c:?}");
+    step(&c[..3], &format!("{tree}/engine/Cargo.toml"));
+    assert_eq!(c[3], format!("command {d}"));
+    let r = w.records().pop().unwrap();
+    assert_eq!(
+        (r["host"].as_str(), r["reason"].as_str()),
+        (Some("local"), Some("pc_lost"))
+    );
+}
+
 /// A fake `ont` of the PC's account: notes its arguments, fails with `ont-fails`, else prints the
 /// file `ont-version`.
 const FAKE_ONT: &str = r#"#!/bin/sh
@@ -2070,49 +2173,72 @@ echo "$*" >> @PC@/ont-calls
 cat @PC@/ont-version
 "#;
 
-// spec: specs/ap/check.md#R4
-// spec: specs/ap/check.md#R15
-// spec: specs/ap/check.md#R19
-#[test]
-fn r19_an_engine_the_pc_does_not_have_runs_here_as_pc_engine_differs() {
-    let w = World::new();
-    let d = w.dir();
-    let tree = w.tree();
-    let tree = tree.to_str().unwrap().to_owned();
-    write(&w.repo.join("engine/Cargo.toml"), "[workspace]\n", 0o644);
-    sh(
-        &w.repo,
-        "git add -A && git -c user.name=t -c user.email=t@e commit -q -m engine",
-    );
-    let pin = sh(&w.repo, "git rev-parse HEAD:engine").trim().to_owned();
-    let other = "fedcba9876543210fedcba9876543210fedcba98";
-    let ont = FAKE_ONT.replace("@PC@", &w.s("pc"));
-    write(&w.p("pc/bin/ont"), &ont, 0o755);
-    write(
-        &w.p("pc/ont-version"),
-        &format!("ont 0.1.0 {other}\n"),
-        0o644,
-    );
-    let where_ = ["--", "sh", "-c", "echo \"in $PWD\""];
-    let args = [&[d.as_str()][..], &where_].concat();
-    let ont_calls = || {
-        let c = fs::read_to_string(w.p("pc/ont-calls")).unwrap_or_default();
-        let _ = fs::remove_file(w.p("pc/ont-calls"));
+/// A fake engine installed on this host, its state in the directory @W@: notes its arguments in
+/// `host-ont-calls`, fails with `host-ont-fails`, else prints the file `host-ont-version`.
+const FAKE_HOST_ONT: &str = r#"#!/bin/sh
+echo "$*" >> @W@/host-ont-calls
+[ ! -e @W@/host-ont-fails ] || exit 1
+cat @W@/host-ont-version
+"#;
+
+impl World {
+    /// A fake engine of this host at `rel` whose state is the directory `state`, naming `rev`.
+    fn host_ont(&self, rel: &str, state: &Path, rev: &str, mode: u32) {
+        let text = FAKE_HOST_ONT.replace("@W@", state.to_str().unwrap());
+        write(&self.p(rel), &text, mode);
+        write(
+            &state.join("host-ont-version"),
+            &format!("ont 0.1.0 {rev}\n"),
+            0o644,
+        );
+    }
+    /// The lines of `host-ont-calls` under `state`, which it then removes.
+    fn host_ont_calls(&self, state: &Path) -> Vec<String> {
+        let path = state.join("host-ont-calls");
+        let c = fs::read_to_string(&path).unwrap_or_default();
+        let _ = fs::remove_file(&path);
         lines(c.as_bytes())
-    };
-    let differs = |what: &str, load: f64| {
-        let _ = fs::remove_file(w.p("pc/remote"));
-        let out = w.ap(&args);
+    }
+    /// Commits everything of the worktree.
+    fn commit(&self, message: &str) {
+        sh(
+            &self.repo,
+            &format!("git add -A && git -c user.name=t -c user.email=t@e commit -q -m {message}"),
+        );
+    }
+    /// Checks that the call ran on the PC with the line of R4, in the tree, recorded pc and null.
+    fn ran_on_pc(&self, what: &str, out: &Output) {
+        let tree = self.tree();
+        assert_eq!(out.status.code(), Some(0), "{what}: {out:?}");
+        assert_eq!(
+            lines(&out.stderr),
+            ["check: on pc (4 CPUs, load 0.10, 8192 MB available)"],
+            "{what}"
+        );
+        assert_eq!(
+            lines(&out.stdout),
+            [format!("in {}", tree.display())],
+            "{what}"
+        );
+        let r = self.records().pop().unwrap();
+        assert_eq!(
+            (r["host"].as_str(), &r["reason"]),
+            (Some("pc"), &Value::Null),
+            "{what}"
+        );
+    }
+    /// Checks that the call ran here as `pc_engine_differs`, the PC's script not started and the
+    /// probe's readings kept in the record with the load `load`.
+    fn ran_here_for_the_engine(&self, what: &str, out: &Output, load: f64) {
         assert_eq!(out.status.code(), Some(0), "{what}: {out:?}");
         assert_eq!(
             lines(&out.stderr),
             ["check: on this host (pc_engine_differs)"],
             "{what}"
         );
-        assert_eq!(lines(&out.stdout), [format!("in {d}")], "{what}");
-        // The PC's script is not started; the probe's readings are kept, as for pc_busy.
-        assert!(!w.p("pc/remote").exists(), "{what}");
-        let r = w.records().pop().unwrap();
+        assert_eq!(lines(&out.stdout), [format!("in {}", self.dir())], "{what}");
+        assert!(!self.p("pc/remote").exists(), "{what}");
+        let r = self.records().pop().unwrap();
         assert_eq!(
             (r["host"].as_str(), r["reason"].as_str()),
             (Some("local"), Some("pc_engine_differs")),
@@ -2128,10 +2254,46 @@ fn r19_an_engine_the_pc_does_not_have_runs_here_as_pc_engine_differs() {
         ] {
             assert_eq!((k, &r[k]), (k, &v), "{what}");
         }
+    }
+}
+
+/// The command of the placement tests: where it ran.
+const WHERE: [&str; 4] = ["--", "sh", "-c", "echo \"in $PWD\""];
+
+// spec: specs/ap/check.md#R4
+// spec: specs/ap/check.md#R15
+// spec: specs/ap/check.md#R19
+// spec: specs/ap/check.md#R25
+#[test]
+fn r19_a_clean_engine_this_host_has_and_the_pc_lacks_keeps_the_call_here() {
+    let w = World::new();
+    let d = w.dir();
+    write(&w.repo.join("engine/Cargo.toml"), "[workspace]\n", 0o644);
+    w.commit("engine");
+    let id = sh(&w.repo, "git rev-parse HEAD:engine").trim().to_owned();
+    let other = "fedcba9876543210fedcba9876543210fedcba98";
+    w.host_ont(&format!("bin/ont-{id}"), &w.root, &id, 0o755);
+    let ont = FAKE_ONT.replace("@PC@", &w.s("pc"));
+    write(&w.p("pc/bin/ont"), &ont, 0o755);
+    write(
+        &w.p("pc/ont-version"),
+        &format!("ont 0.1.0 {other}\n"),
+        0o644,
+    );
+    let args = [&[d.as_str()][..], &WHERE].concat();
+    let ont_calls = || {
+        let c = fs::read_to_string(w.p("pc/ont-calls")).unwrap_or_default();
+        let _ = fs::remove_file(w.p("pc/ont-calls"));
+        lines(c.as_bytes())
     };
-    // Another revision: once `ont --version`, in the probe.
+    let differs = |what: &str, load: f64| {
+        let _ = fs::remove_file(w.p("pc/remote"));
+        w.ran_here_for_the_engine(what, &w.ap(&args), load);
+    };
+    // Another revision on the PC: once `ont --version` there, in the probe, and once the host's engine.
     differs("another engine", 0.1);
     assert_eq!(ont_calls(), ["--version"]);
+    assert_eq!(w.host_ont_calls(&w.root), ["--version"]);
     write(&w.p("pc/ont-fails"), "", 0o644);
     differs("a failing ont", 0.1);
     fs::remove_file(w.p("pc/ont-fails")).unwrap();
@@ -2149,135 +2311,159 @@ fn r19_an_engine_the_pc_does_not_have_runs_here_as_pc_engine_differs() {
         "PATH=\"$HOME/.cargo/bin:$PATH\"\n",
         0o644,
     );
-    write(&w.p("pc/ont-version"), &format!("ont 0.1.0 {pin}\n"), 0o644);
+    write(&w.p("pc/ont-version"), &format!("ont 0.1.0 {id}\n"), 0o644);
     let _ = ont_calls();
-    let on_pc = |what: &str| {
-        let out = w.ap(&args);
-        assert_eq!(out.status.code(), Some(0), "{what}: {out:?}");
-        assert_eq!(
-            lines(&out.stderr),
-            ["check: on pc (4 CPUs, load 0.10, 8192 MB available)"],
-            "{what}"
-        );
-        assert_eq!(lines(&out.stdout), [format!("in {tree}")], "{what}");
-        let r = w.records().pop().unwrap();
-        assert_eq!(
-            (r["host"].as_str(), &r["reason"]),
-            (Some("pc"), &Value::Null)
-        );
-    };
-    on_pc("the same engine");
+    w.ran_on_pc("the same engine", &w.ap(&args));
     assert_eq!(ont_calls(), ["--version"]);
-    // A worktree without engine/ is placed as before, whatever the PC's engine.
+    // The host's engine as `ont` on PATH rather than `ont-<id>`: the same.
     write(
         &w.p("pc/ont-version"),
         &format!("ont 0.1.0 {other}\n"),
         0o644,
     );
-    fs::remove_dir_all(w.repo.join("engine")).unwrap();
-    sh(
-        &w.repo,
-        "git add -A && git -c user.name=t -c user.email=t@e commit -q -m none",
+    fs::remove_file(w.p(&format!("bin/ont-{id}"))).unwrap();
+    w.host_ont("bin/ont", &w.root, &id, 0o755);
+    let _ = w.host_ont_calls(&w.root);
+    differs("the host's ont", 0.1);
+    assert_eq!(w.host_ont_calls(&w.root), ["--version"]);
+}
+
+// spec: specs/ap/check.md#R4
+// spec: specs/ap/check.md#R19
+#[test]
+fn r19_an_engine_neither_host_has_installed_is_placed_on_the_pc() {
+    let w = World::new();
+    let d = w.dir();
+    write(&w.repo.join("engine/Cargo.toml"), "[workspace]\n", 0o644);
+    w.commit("engine");
+    let id = sh(&w.repo, "git rev-parse HEAD:engine").trim().to_owned();
+    let other = "fedcba9876543210fedcba9876543210fedcba98";
+    write(
+        &w.p("pc/bin/ont"),
+        &FAKE_ONT.replace("@PC@", &w.s("pc")),
+        0o755,
     );
-    on_pc("no engine");
-    fs::remove_file(w.p("pc/home/.cargo/bin/ont")).unwrap();
-    on_pc("no engine and no ont");
+    write(
+        &w.p("pc/ont-version"),
+        &format!("ont 0.1.0 {other}\n"),
+        0o644,
+    );
+    let args = [&[d.as_str()][..], &WHERE].concat();
+    let pinned = format!("bin/ont-{id}");
+    w.ran_on_pc("no engine on this host", &w.ap(&args));
+    // The host's engine names another id, fails, or is not executable.
+    w.host_ont(&pinned, &w.root, other, 0o755);
+    w.ran_on_pc("another id on this host", &w.ap(&args));
+    assert_eq!(w.host_ont_calls(&w.root), ["--version"]);
+    write(
+        &w.p("host-ont-version"),
+        &format!("ont 0.1.0 {id}\n"),
+        0o644,
+    );
+    write(&w.p("host-ont-fails"), "", 0o644);
+    w.ran_on_pc("a failing engine on this host", &w.ap(&args));
+    assert_eq!(w.host_ont_calls(&w.root), ["--version"]);
+    fs::remove_file(w.p("host-ont-fails")).unwrap();
+    fs::set_permissions(w.p(&pinned), fs::Permissions::from_mode(0o644)).unwrap();
+    w.ran_on_pc(
+        "an engine on this host that is not executable",
+        &w.ap(&args),
+    );
+    assert!(w.host_ont_calls(&w.root).is_empty());
+    // An engine that names the id but lies in the worktree (an untracked file outside engine/) is not run.
+    fs::remove_file(w.p(&pinned)).unwrap();
+    let in_tree = w.p("in-tree");
+    w.host_ont("repo/fake-ont", &in_tree, &id, 0o755);
+    std::os::unix::fs::symlink(w.repo.join("fake-ont"), w.p(&pinned)).unwrap();
+    w.ran_on_pc("an engine of the worktree", &w.ap(&args));
+    assert!(!in_tree.join("host-ont-calls").exists());
+    fs::remove_file(w.p(&pinned)).unwrap();
+    fs::remove_file(w.repo.join("fake-ont")).unwrap();
+    // ONT_BIN is not read.
+    let named = w.p("named");
+    w.host_ont("named/ont", &named, &id, 0o755);
+    let out = w
+        .command(&args)
+        .env("ONT_BIN", named.join("ont"))
+        .output()
+        .unwrap();
+    w.ran_on_pc("ONT_BIN", &out);
+    assert!(!named.join("host-ont-calls").exists());
 }
 
 // spec: specs/ap/check.md#R19
 // spec: specs/ap/check.md#R25
 #[test]
-fn r25_engine_tree_a_worktree_names_the_tree_id_of_engine() {
+fn r25_only_a_clean_engine_tree_this_host_has_is_named() {
     let w = World::new();
     let d = w.dir();
-    let tree = w.tree();
-    let tree = tree.to_str().unwrap().to_owned();
     write(&w.repo.join("engine/Cargo.toml"), "[workspace]\n", 0o644);
-    sh(
-        &w.repo,
-        "git add -A && git -c user.name=t -c user.email=t@e commit -q -m engine",
-    );
+    w.commit("engine");
     let id = sh(&w.repo, "git rev-parse HEAD:engine").trim().to_owned();
     assert_eq!(id.len(), 40, "{id:?}");
     let other = "fedcba9876543210fedcba9876543210fedcba98";
-    let ont = FAKE_ONT.replace("@PC@", &w.s("pc"));
-    write(&w.p("pc/bin/ont"), &ont, 0o755);
-    let version = |rev: &str| write(&w.p("pc/ont-version"), &format!("ont 0.2.0 {rev}\n"), 0o644);
-    let where_ = ["--", "sh", "-c", "echo \"in $PWD\""];
-    let args = [&[d.as_str()][..], &where_].concat();
-    let placed = |what: &str, want: &str| {
+    w.host_ont(&format!("bin/ont-{id}"), &w.root, &id, 0o755);
+    write(
+        &w.p("pc/bin/ont"),
+        &FAKE_ONT.replace("@PC@", &w.s("pc")),
+        0o755,
+    );
+    write(
+        &w.p("pc/ont-version"),
+        &format!("ont 0.2.0 {other}\n"),
+        0o644,
+    );
+    let args = [&[d.as_str()][..], &WHERE].concat();
+    let here = |what: &str| {
         let _ = fs::remove_file(w.p("pc/remote"));
-        let out = w.ap(&args);
-        assert_eq!(out.status.code(), Some(0), "{what}: {out:?}");
-        let r = w.records().pop().unwrap();
-        if want == "pc" {
-            assert_eq!(
-                lines(&out.stderr),
-                ["check: on pc (4 CPUs, load 0.10, 8192 MB available)"],
-                "{what}"
-            );
-            assert_eq!(lines(&out.stdout), [format!("in {tree}")], "{what}");
-            assert_eq!(
-                (r["host"].as_str(), &r["reason"]),
-                (Some("pc"), &Value::Null),
-                "{what}"
-            );
-        } else {
-            assert_eq!(
-                lines(&out.stderr),
-                ["check: on this host (pc_engine_differs)"],
-                "{what}"
-            );
-            assert_eq!(lines(&out.stdout), [format!("in {d}")], "{what}");
-            assert!(!w.p("pc/remote").exists(), "{what}");
-            assert_eq!(
-                (r["host"].as_str(), r["reason"].as_str()),
-                (Some("local"), Some("pc_engine_differs")),
-                "{what}"
-            );
-        }
+        w.ran_here_for_the_engine(what, &w.ap(&args), 0.1);
     };
-    // Another id on the PC: here. The tree id of engine/ at HEAD, whatever the version word: the PC.
-    version(other);
-    placed("another engine", "here");
-    version(&id);
-    placed("the engine of the tree", "pc");
-    // A modified engine/ names no tree: here, until the change is committed.
+    let pc = |what: &str| w.ran_on_pc(what, &w.ap(&args));
+    here("the clean engine");
+    // A modified engine/ names no engine: the PC, which runs the command on the modified tree.
     write(
         &w.repo.join("engine/Cargo.toml"),
         "[workspace]\n# edited\n",
         0o644,
     );
-    placed("a modified engine", "here");
+    pc("a modified engine");
+    let out = w.ap(&[d.as_str(), "--", "cat", "engine/Cargo.toml"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(
+        lines(&out.stderr)[0].starts_with("check: on pc ("),
+        "{out:?}"
+    );
+    assert_eq!(lines(&out.stdout), ["[workspace]", "# edited"], "{out:?}");
     write(&w.repo.join("engine/new.rs"), "\n", 0o644);
     write(&w.repo.join("engine/Cargo.toml"), "[workspace]\n", 0o644);
-    placed("an untracked file in engine", "here");
+    pc("an untracked file in engine");
     fs::remove_file(w.repo.join("engine/new.rs")).unwrap();
-    placed("the engine again", "pc");
+    here("the engine again");
     // A change elsewhere does not touch the engine's id.
     write(&w.repo.join("a.txt"), "changed\n", 0o644);
-    placed("a change outside engine", "pc");
-    // A tree that still holds the file of the retired pin (an older branch, a rollback target) is read by
-    // the tree rule: the file is not read.
+    here("a change outside engine");
+    // A tree that still holds the file of the retired pin is read by the tree rule: the file is not
+    // read, and a PC whose engine is the pin's has not the tree's.
     let pin = "0123456789abcdef0123456789abcdef01234567";
     let old_pin = w.repo.join(concat!("ontology/ENGINE", "-PIN"));
     write(&old_pin, &format!("{pin}\n"), 0o644);
-    sh(
-        &w.repo,
-        "git add -A && git -c user.name=t -c user.email=t@e commit -q -m pin",
-    );
-    placed("the old file beside engine", "pc");
+    w.commit("pin");
     write(&w.p("pc/ont-version"), &format!("ont 0.1.0 {pin}\n"), 0o644);
-    placed("the engine of the old file", "here");
-    // No engine/: placed as R4 says, whatever the PC's engine.
-    fs::remove_file(&old_pin).unwrap();
+    here("the engine of the old file");
+    // engine/ a link to a directory: no engine.
     fs::remove_dir_all(w.repo.join("engine")).unwrap();
-    sh(
-        &w.repo,
-        "git add -A && git -c user.name=t -c user.email=t@e commit -q -m none",
+    write(
+        &w.repo.join("engine-real/Cargo.toml"),
+        "[workspace]\n",
+        0o644,
     );
-    version(other);
-    placed("neither", "pc");
+    std::os::unix::fs::symlink("engine-real", w.repo.join("engine")).unwrap();
+    pc("engine a link");
+    // No engine/: placed as R4 says, whatever the PC's engine.
+    fs::remove_file(w.repo.join("engine")).unwrap();
+    fs::remove_dir_all(w.repo.join("engine-real")).unwrap();
+    w.commit("none");
+    pc("no engine");
 }
 
 /// `command` run under the umask `mask`, with its environment.
