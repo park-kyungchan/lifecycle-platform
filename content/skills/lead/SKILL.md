@@ -23,7 +23,7 @@ Criteria count real domain use, not pages/tests/merges; else mark unmeasured and
 - Request and intent: intake, repeatable `clarify` (`ap intent` `clarify`, <=25 Qs), `entry_mode`, `draft`, card, `confirm`, `answer`, metadata `amend` (`references/interview.md`).
 - Analysis & Design (HOW): measure first (`ont fn cost`, `flow`, `share`), read corpus routes, write Git-versioned `docs/designs/<topic>.md` via `ap intent` `design` (`references/judging.md` section 1).
 - Spec (WHAT): EARS contract in `specs/` (`contract`, `kind` `instructions`), citing ROUTES.md (`OFFICIAL-DOCS.md` section 4) as `path:line` (`- R<n> [draft]:` for spec-first `specs/ap/*.md` PRs until code PRs cite tests), or cite `<path>#R<n>`. Dual entry: `Requirements-First` or `Design-First`.
-- Plan and pages: add units in one context (`ap unit add`, `references/unit-page.md`); write pages wave by wave, when a unit comes onto the horizon, fixing its interface from a reader's draft citing base lines; start a horizon's looks (fresh-session `ap unit review` of plan and `contract`/`effect` pages) and readies (`ap unit ready`) in one script, at most three looks at once; no design edit after a plan review.
+- Plan and pages: add units in one context (`ap unit add`, `references/unit-page.md`); write pages wave by wave, when a unit comes onto the horizon, fixing its interface from a reader's draft citing base lines; start a horizon's looks (`ap unit review`: the plan; a page only by `references/page-looks.md`) and readies (`ap unit ready`) in one script, at most three looks at once; no design edit after a plan review.
 - Hand over: next action in intent notes (`ap intent` `note`), nothing running, no estimate as fact.
 
 ### Execution mode
