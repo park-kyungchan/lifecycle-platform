@@ -1474,9 +1474,13 @@ fn r8_a_repair_look_resumes_the_session_in_the_same_directory_three_times_at_mos
             &json!(format!("{}.run.json", first["report"].as_str().unwrap()))
         )
     );
+    f.tick(5);
+    f.amend("u1");
     let (third, _) = f.ok(&resume(&f, &second["review"]));
     assert_eq!(third["session"], first["session"]);
     // A fourth look of the session.
+    f.tick(5);
+    f.amend("u1");
     let e = f.refusal(&resume(&f, &third["review"]));
     assert_eq!(
         (code(&e), e.after),
@@ -4149,9 +4153,13 @@ fn r32_key_form_resumes_the_newest_session_three_times_then_gives_earlier_report
     assert_eq!(second["session"], first["session"]);
     assert_eq!(f.seen("cwd").trim(), dir.to_str().unwrap());
     assert!(prompt_of(&f, &second).contains(&format!("\n{REPAIR_LOOK}\nDigest: ")));
+    f.tick(5);
+    f.amend("u1");
     let third = keyed_ok(&mut f, &me);
     assert_eq!(third["session"], first["session"]);
     // Its fourth look would be `resume_limit`: a new session with the earlier reports instead.
+    f.tick(5);
+    f.amend("u1");
     let fourth = keyed_ok(&mut f, &me);
     assert_ne!(fourth["session"], first["session"]);
     let prompt = prompt_of(&f, &fourth);
@@ -4161,11 +4169,17 @@ fn r32_key_form_resumes_the_newest_session_three_times_then_gives_earlier_report
         "{prompt}"
     );
     // That new session is then the newest: it is resumed.
+    f.tick(5);
+    f.amend("u1");
     let fifth = keyed_ok(&mut f, &me);
     assert_eq!(fifth["session"], fourth["session"]);
     // Two more sessions of three looks each: the earlier reports are the newest five.
+    f.tick(5);
+    f.amend("u1");
     let sixth = keyed_ok(&mut f, &me);
     assert_eq!(sixth["session"], fourth["session"]);
+    f.tick(5);
+    f.amend("u1");
     let seventh = keyed_ok(&mut f, &me);
     assert!(![&first["session"], &fourth["session"]].contains(&&seventh["session"]));
     assert!(prompt_of(&f, &seventh).contains(&earlier_section(&[
@@ -4357,4 +4371,165 @@ fn r32_key_form_of_the_command_reads_no_standard_input() {
         ),
         "{help}"
     );
+    assert!(
+        help.contains(
+            "ap unit review <key>|--intent <intent> [--store <path>] [--session <id>] [--agent <name>] [--again <reason>]\n"
+        ),
+        "{help}"
+    );
+}
+
+/// The files of the reviews directory's `prompts`.
+fn prompts(f: &F) -> usize {
+    std::fs::read_dir(f.dir().join("prompts"))
+        .map(Iterator::count)
+        .unwrap_or(0)
+}
+/// What a look refused by R33 must leave as it was: the validates and applies of `start_unit_review`,
+/// the fetches of the clone and the prompt files.
+fn spent(f: &F) -> (usize, usize, usize, usize) {
+    let fetches = f.git.iter().filter(|a| a.iter().any(|w| w == "fetch"));
+    (
+        f.bodies("validate", "start_unit_review").len(),
+        f.bodies("apply", "start_unit_review").len(),
+        fetches.count(),
+        prompts(f),
+    )
+}
+fn already(e: &Refusal, review: &Value) {
+    assert_eq!(
+        (code(e), e.after, &e.unit),
+        (
+            ("already_reviewed".into(), "unit".into()),
+            None,
+            &Some("u1".to_owned())
+        ),
+        "{e:?}"
+    );
+    assert_eq!(
+        (&e.detail["review"], &e.detail["report"], &e.detail["verdict"]),
+        (&review["review"], &review["report"], &review["verdict"]),
+        "{e:?}"
+    );
+    assert!(e.detail["closed_at"].is_string(), "{e:?}");
+}
+
+// spec: specs/ap/unit-review.md#R33
+#[test]
+fn r33_a_look_at_a_digest_with_a_closed_review_is_refused_before_the_fetch() {
+    let mut f = F::new();
+    let first = first_look(&mut f, "accept");
+    assert_eq!(first["verdict"], "accept");
+    let before = spent(&f);
+    let e = f.refusal(&f.req("unit", "u1"));
+    already(&e, &first);
+    assert_eq!(e.reviews.as_array().unwrap().len(), 1, "{e:?}");
+    assert_eq!(spent(&f), before);
+    // The key form is refused the same, and spends nothing either.
+    let e = keyed(&mut f, &["u1", "--session", "lead-1"]).unwrap_err();
+    already(&e, &first);
+    assert_eq!(spent(&f), before);
+    // A repair at a new digest: the next look is refused naming that repair, the newest.
+    f.tick(5);
+    f.amend("u1");
+    let second = first_look(&mut f, "repair");
+    assert_eq!(second["verdict"], "repair");
+    let before = spent(&f);
+    let e = f.refusal(&f.req("unit", "u1"));
+    already(&e, &second);
+    assert_eq!(e.reviews.as_array().unwrap().len(), 2, "{e:?}");
+    assert_eq!(spent(&f), before);
+    // A review abandoned at a new digest never counts: the next look runs.
+    f.tick(5);
+    f.amend("u1");
+    let cut = cut_after_start(&mut f);
+    let (v, _) = f.ok(&ending(&f, "abandon", &cut));
+    assert_eq!(v["verdict"], "abandoned");
+    let (third, status) = f.ok(&f.req("unit", "u1"));
+    assert_eq!((status, &third["verdict"]), (0, &json!("accept")), "{third}");
+}
+
+// spec: specs/ap/unit-review.md#R33
+#[test]
+fn r33_again_lets_the_look_run_and_is_written_after_the_frames() {
+    const FRAME: &str = include_str!("../src/unit/frames/reviewer.md");
+    let mut f = F::new();
+    f.unit("dep", "plain", false);
+    f.modify("unit", "dep", json!({"state": "merged"}));
+    f.modify("unit", "u1", json!({"depends_on": [oid("unit", "dep")]}));
+    first_look(&mut f, "accept");
+    let reason = "the base moved under the page";
+    let section = format!("\n## Again\n\n{reason}\n");
+    // The prompt holds the section after the frame and before the dependencies and the digest.
+    let holds = |f: &F, v: &Value| {
+        let review = f.get("review", v["review"].as_str().unwrap());
+        let bytes = std::fs::read(review["prompt"].as_str().unwrap()).unwrap();
+        assert_eq!(review["prompt_sha256"], json!(sha(&bytes)));
+        let prompt = String::from_utf8(bytes).unwrap();
+        let at = prompt.find(&section).unwrap_or_else(|| panic!("{prompt}"));
+        let frame = prompt.find(FRAME).unwrap();
+        let deps = prompt.find("\n## Pages of the dependencies\n").unwrap();
+        let digest = prompt.rfind("\nDigest: ").unwrap();
+        assert!(frame < at && at < deps && deps < digest, "{prompt}");
+        assert_eq!(at + section.len(), deps, "{prompt}");
+        prompt
+    };
+    let mut r = f.req("unit", "u1");
+    r["again"] = json!(reason);
+    let (v, status) = f.ok(&r);
+    assert_eq!((status, &v["verdict"]), (0, &json!("accept")), "{v}");
+    holds(&f, &v);
+    // The key form's `--again` stands for the member; it resumes as R32 chooses.
+    let v = keyed_ok(&mut f, &["u1", "--session", "lead-1", "--again", reason]);
+    assert_eq!(v["verdict"], "accept", "{v}");
+    let prompt = holds(&f, &v);
+    assert!(prompt.contains(REPAIR_LOOK), "{prompt}");
+    // `again` of the wrong form, or beside `intent`, `abandon` or `finish`, before any call.
+    let before = f.calls.len();
+    for bad in [
+        json!(""),
+        json!("x".repeat(601)),
+        json!("a\nb"),
+        json!("a\rb"),
+        json!(42),
+    ] {
+        let mut r = f.req("unit", "u1");
+        r["again"] = bad.clone();
+        let e = f.refusal(&r);
+        assert_eq!(code(&e), ("invalid_input".into(), "again".into()), "{bad}");
+    }
+    let mut r = f.req("unit", "u1");
+    r["again"] = json!("x".repeat(601));
+    assert_eq!(
+        f.refusal(&r).detail,
+        json!({"bytes": 601, "limit": 600})
+    );
+    let mut r = f.req("intent", "widgets");
+    r["again"] = json!(reason);
+    assert_eq!(
+        code(&f.refusal(&r)),
+        ("invalid_input".into(), "again".into())
+    );
+    for which in ["abandon", "finish"] {
+        let mut r = ending(&f, which, "no-such-review");
+        r["again"] = json!(reason);
+        assert_eq!(
+            code(&f.refusal(&r)),
+            ("invalid_input".into(), "again".into()),
+            "{which}"
+        );
+    }
+    let e = keyed(
+        &mut f,
+        &["--intent", "widgets", "--session", "lead-1", "--again", "x"],
+    )
+    .unwrap_err();
+    assert_eq!(code(&e), ("invalid_input".into(), "again".into()));
+    assert_eq!(f.calls.len(), before, "refused before any call");
+    let e = keyed(
+        &mut f,
+        &["u1", "--session", "lead-1", "--again", "x", "--again", "y"],
+    )
+    .unwrap_err();
+    assert_eq!(code(&e), ("usage".into(), "args".into()));
 }
