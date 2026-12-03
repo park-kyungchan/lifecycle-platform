@@ -1,13 +1,17 @@
-//! `get`, `search`, `around`, `aggregate` and `log` on the second store
-//! core, `ont-sql` (`specs/ont/read-sql.md`): the readers of the present core
-//! run over [`SqlRead`], one snapshot of one domain's file a request;
-//! candidates are chosen by SQL over the view `object_<type>`. Added here
-//! only: `history` and `select` in get, `select` in search, `limit: 0`, the
-//! null rule of search (R11) and of aggregate (R16), the metrics and keys of
-//! aggregate (R13 to R15) and the filters of log (R17 to R21).
+//! `get`, `search`, `around`, `aggregate`, `log`, `describe`, `render` and
+//! `backup` on the second store core, `ont-sql` (`specs/ont/read-sql.md`):
+//! the readers of the present core run over [`SqlRead`], one snapshot of one
+//! domain's file a request; candidates are chosen by SQL over the view
+//! `object_<type>`. Added here only: `history` and `select` in get, `select`
+//! in search, `limit: 0`, the null rule of search (R11) and of aggregate
+//! (R16), the metrics and keys of aggregate (R13 to R15), the filters of log
+//! (R17 to R21), `about` and `names` of describe (R27, R28) and the copies of
+//! each domain's file (R30, R31).
 use crate::aggregate::{Bucket, GroupKey, MAX_GROUP_KEYS, Metric, Plan};
 use crate::around::{AroundRequest, AroundSource, MAX_HOPS};
+use crate::describe::DescribeRequest;
 use crate::get::{GetRequest, GetSource};
+use crate::render::RenderRequest;
 use crate::search::{self, DEFAULT_LIMIT, Filter, MAX_LIMIT, SCAN_LIMIT, SearchRequest};
 use crate::{Answer, Context, Failure, Internal, Refusal};
 use ont_core::schema::{ObjectType, Schema, SchemaPin, SchemaSet, valid_name};
@@ -15,8 +19,8 @@ use ont_core::{Coverage, Id, Knowledge, Observation, Scope};
 use ont_sql::rusqlite::params;
 use ont_sql::{Head, Snapshot as SqlSnapshot, Store};
 use ont_store::schema_mode::{
-    CandidateCondition, HeadAccess, MAX_HISTORY_OBSERVATIONS, SchemaHead, SchemaHistory,
-    SchemaObservation, StoreRefusal,
+    CandidateCondition, HeadAccess, InstallProvenance, MAX_HISTORY_OBSERVATIONS, SchemaHead,
+    SchemaHistory, SchemaObservation, StoreRefusal,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -472,6 +476,137 @@ pub(crate) fn log(_ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, 
         basis: basis.unwrap_or(false),
     };
     crate::log::read_log_sql(&log, &additions, dir, || open(dir))
+}
+
+/// `render` (R24): the view's schema is the first, in pin order, whose
+/// `views` holds the view; the present core's reader runs over one snapshot
+/// of that schema's domain, with no null rule in the view's filter.
+pub(crate) fn render(ctx: &Context, req: &RenderRequest, dir: &Path) -> Result<Answer, Failure> {
+    let store = open(dir)?;
+    let set = store.schema_set();
+    let schema = set
+        .pins()
+        .keys()
+        .filter_map(|d| set.schema(d))
+        .find(|s| s.views.contains_key(&req.view));
+    let opened = snapshot(&store, schema)?;
+    let source = SqlRead {
+        set,
+        source: opened.as_ref().map(|(s, schema)| (s, *schema)),
+        null_rule: false,
+        window: MAX_HISTORY_OBSERVATIONS,
+    };
+    crate::render::read_render(ctx, req, &source)
+}
+
+/// The describe request of the SQL core (R26): `DescribeRequest`'s members
+/// and `about`, `names`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SqlDescribeRequest {
+    #[serde(default)]
+    op: Option<String>,
+    #[serde(default)]
+    domain: Option<String>,
+    #[serde(default)]
+    object_type: Option<String>,
+    #[serde(default)]
+    about: Option<String>,
+    #[serde(default)]
+    names: Option<bool>,
+}
+
+/// SQLITE_BUSY is `store_busy`, any other SQLite error `store_failure`.
+#[track_caller]
+fn sqlite_err(e: ont_sql::rusqlite::Error) -> Failure {
+    match e {
+        ont_sql::rusqlite::Error::SqliteFailure(f, _)
+            if f.code == ont_sql::rusqlite::ErrorCode::DatabaseBusy =>
+        {
+            Refusal::new("store_busy").into()
+        }
+        _ => sql_err(ont_sql::Refusal {
+            code: "store_failure",
+            violations: Vec::new(),
+        }),
+    }
+}
+
+/// `describe` (R26 to R28): the request is checked before the open; the
+/// provenance is each domain's latest install, read in its own snapshot.
+pub(crate) fn describe(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, Failure> {
+    let _ = ctx;
+    let req: SqlDescribeRequest = crate::cli::parse_request(request)?;
+    if req.op.as_deref().is_some_and(|op| op != "describe") {
+        return Err(
+            Refusal::input("invalid_request", "/op", "must be describe when non-null").into(),
+        );
+    }
+    if req.object_type.is_some() && req.about.is_some() {
+        return Err(Refusal::input(
+            "invalid_request",
+            "/about",
+            "object_type or about, not both",
+        )
+        .into());
+    }
+    let store = open(dir)?;
+    let mut provenance = BTreeMap::new();
+    for domain in store.domains() {
+        let snapshot = match store.snapshot(domain) {
+            Ok(snapshot) => snapshot,
+            Err(e) => return Err(sql_err(e)),
+        };
+        let row = match snapshot.connection().query_row(
+            "SELECT source_repository,source_commit,source_path FROM schema_installs ORDER BY version DESC LIMIT 1",
+            [],
+            |r| {
+                Ok(InstallProvenance {
+                    repository: r.get(0)?,
+                    commit: r.get(1)?,
+                    path: r.get(2)?,
+                })
+            },
+        ) {
+            Ok(row) => row,
+            Err(e) => return Err(sqlite_err(e)),
+        };
+        provenance.insert(domain.to_string(), row);
+    }
+    let SqlDescribeRequest {
+        op,
+        domain,
+        object_type,
+        about,
+        names,
+    } = req;
+    let describe = DescribeRequest {
+        op,
+        domain,
+        object_type,
+    };
+    crate::describe::read_describe(
+        &describe,
+        store.schema_set(),
+        &provenance,
+        about.as_deref(),
+        names.unwrap_or(false),
+    )
+}
+
+/// `backup` (R30, R31): one verified copy of each domain's file under
+/// `DIR/backup`, then the newest three of each domain kept.
+pub(crate) fn backup(ctx: &Context, dir: &Path) -> Result<Answer, Failure> {
+    crate::refuse_read_only(ctx)?;
+    let store = open(dir)?;
+    let revision = crate::principal::fresh_revision()?;
+    let pins = store.schema_set().pins().clone();
+    let (files, retention_failure) = crate::backup::take_domains(&store, dir, ctx.now)?;
+    Ok(Answer::Enveloped {
+        pins,
+        revision,
+        result: json!({"files":files,"retention_failure":retention_failure}),
+    })
 }
 
 fn store_refusal(e: ont_sql::Refusal) -> StoreRefusal {

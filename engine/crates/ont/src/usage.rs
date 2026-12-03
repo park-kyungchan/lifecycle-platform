@@ -77,7 +77,7 @@ const SPECS: &[Spec] = &[
         words: &["describe"],
         files: &[0],
         form: "describe",
-        options: &[],
+        options: &["--sql-store"],
         stdin: true,
         fields: "op?: describe|null; domain?: string|null; object_type?: string|null",
         example: "echo '{}' | ont describe",
@@ -97,7 +97,7 @@ const SPECS: &[Spec] = &[
         words: &["backup"],
         files: &[0],
         form: "backup",
-        options: &[],
+        options: &["--sql-store"],
         stdin: false,
         fields: "",
         example: "ont backup",
@@ -174,6 +174,7 @@ const SPECS: &[Spec] = &[
             "--section",
             "--preimage-dir",
             "--arg",
+            "--sql-store",
         ],
         stdin: true,
         fields: "stdin only without options: op?: render|null; view: string from installed schema; args?: {name:string}",
@@ -316,7 +317,9 @@ pub(crate) fn help(words: &[String]) -> Result<Value, Refusal> {
                 "stdin_json":s.stdin,"fields":s.fields,"example":s.example
             });
             if s.command == Describe {
-                usage["notes"] = json!("lists views and args for readable object types");
+                usage["notes"] = json!(
+                    "lists views and args for readable object types; --sql-store: about?: string|null; names?: bool|null"
+                );
             }
             usage
         })
@@ -338,8 +341,8 @@ mod tests {
     fn usage_and_dispatch_have_the_same_commands_and_options() {
         let help = help(&[]).unwrap_or(Value::Null);
         assert_eq!(help["commands"].as_array().map(Vec::len), Some(SPECS.len()));
-        // Help text budget in bytes, raised from 5500 by 406 bytes when serve was added (2026-11-24) and by 74 bytes when --sql-store was added, and by 163 bytes when store convert was added, and by 150 bytes when aggregate and log took --sql-store.
-        assert!(help.to_string().len() < 6293);
+        // Help text budget in bytes, raised from 5500 by 406 bytes when serve was added (2026-11-24) and by 74 bytes when --sql-store was added, and by 163 bytes when store convert was added, and by 150 bytes when aggregate and log took --sql-store, and by 93 bytes when describe, render and backup took --sql-store.
+        assert!(help.to_string().len() < 6386);
         for spec in SPECS {
             for files in spec.files {
                 let mut words: Vec<String> = spec.words.iter().map(|s| s.to_string()).collect();
