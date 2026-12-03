@@ -2554,7 +2554,12 @@ fn r15_a_stage_report_of_a_call_placed_here_keeps_the_probe_readings() {
                 &row["command"],
                 &row["exit"]
             ),
-            (&json!("local"), &json!("stage"), &json!(["true"]), &json!(0)),
+            (
+                &json!("local"),
+                &json!("stage"),
+                &json!(["true"]),
+                &json!(0)
+            ),
             "{row}"
         );
         // No build lock: no wait is measured.
