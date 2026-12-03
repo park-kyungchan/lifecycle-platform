@@ -6,7 +6,8 @@
 use crate::principal::GrantView;
 use crate::refusal::{io, open_store, st};
 use crate::{Answer, Context, Failure, Refusal};
-use ont_core::schema::SchemaSet;
+use ont_core::Id;
+use ont_core::schema::{SchemaSet, valid_name};
 use ont_store::schema_mode::{ActionLogEntry, SchemaRead};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -425,6 +426,8 @@ struct Filter {
     until: Option<u64>,
     actor: BTreeMap<String, String>,
     parameters: bool,
+    /// The one domain of the second core's `domain` (`read-sql.md` R20).
+    domain: Option<String>,
 }
 impl Filter {
     fn from(req: &LogRequest) -> Result<Self, Failure> {
@@ -457,6 +460,7 @@ impl Filter {
             until: time("/until", &req.until)?,
             actor: req.actor.clone().unwrap_or_default(),
             parameters: req.parameters.unwrap_or(false),
+            domain: None,
         })
     }
     fn matches(&self, action_type: &str, submitted_at: u64, actor: &Value) -> bool {
@@ -558,12 +562,9 @@ pub fn log(ctx: &Context, req: &LogRequest) -> Result<Answer, Failure> {
     read_log(ctx, req, SCAN_LIMIT)
 }
 
-pub(crate) fn read_log(
-    ctx: &Context,
-    req: &LogRequest,
-    scan_limit: usize,
-) -> Result<Answer, Failure> {
-    let limit = match req.limit {
+/// The request's `limit`, checked as `search` checks it.
+fn limit_of(req: &LogRequest) -> Result<usize, Failure> {
+    Ok(match req.limit {
         None => DEFAULT_LIMIT,
         Some(0) => {
             return Err(
@@ -576,7 +577,15 @@ pub(crate) fn read_log(
             );
         }
         Some(n) => n,
-    } as usize;
+    } as usize)
+}
+
+pub(crate) fn read_log(
+    ctx: &Context,
+    req: &LogRequest,
+    scan_limit: usize,
+) -> Result<Answer, Failure> {
+    let limit = limit_of(req)?;
     let filter = Filter::from(req)?;
     let position = req
         .continuation
@@ -588,7 +597,7 @@ pub(crate) fn read_log(
         let set = st!(store.schema_set()).clone();
         let principal = crate::principal::Principal::bind(&set)?;
         let page = read_refused(
-            ctx,
+            &refusals_path(&ctx.store),
             &filter,
             &set,
             principal.view(),
@@ -671,6 +680,342 @@ fn read_applied(
     }
 }
 
+/// What the second core adds to a log request (`specs/ont/read-sql.md` R17).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LogAdditions {
+    /// Only the applied rows with an edit of this object (R18).
+    pub(crate) object: Option<Id>,
+    pub(crate) action_id: Option<String>,
+    /// Only the rows of this readable domain (R18, R20).
+    pub(crate) domain: Option<String>,
+    /// Each applied row with its logged `basis` (R21).
+    pub(crate) basis: bool,
+}
+
+/// The applied rows to read: below `seq`, and with `after` the rows of
+/// `seq` itself in a domain after that one (R19).
+struct SqlPosition {
+    seq: i64,
+    after: Option<String>,
+}
+
+fn invalid_continuation() -> Failure {
+    Refusal::input(
+        "invalid_continuation",
+        "/continuation",
+        "the continuation of a previous log answer with the same outcome",
+    )
+    .into()
+}
+
+/// `l1:a<S>` or `l1:a<S>:<D>` for applied rows (R19).
+fn decode_sql_continuation(token: &str) -> Result<SqlPosition, Failure> {
+    let (head, after) = match token
+        .strip_prefix(CONTINUATION_PREFIX)
+        .and_then(|t| t.strip_prefix('a'))
+        .and_then(|t| t.split_once(':'))
+    {
+        Some((digits, domain)) => {
+            if !valid_name(domain) {
+                return Err(invalid_continuation());
+            }
+            (
+                format!("{CONTINUATION_PREFIX}a{digits}"),
+                Some(domain.to_string()),
+            )
+        }
+        None => (token.to_string(), None),
+    };
+    let seq = decode_continuation(&head, false)?;
+    Ok(SqlPosition {
+        seq: i64::try_from(seq).map_err(|_| invalid_continuation())?,
+        after,
+    })
+}
+
+/// `ont --sql-store DIR log` (`specs/ont/read-sql.md` R17 to R22): the
+/// request is checked before `open`; applied rows come from one snapshot of
+/// each domain file, refused rows from `DIR/refusals.jsonl`.
+pub(crate) fn read_log_sql(
+    req: &LogRequest,
+    additions: &LogAdditions,
+    dir: &Path,
+    open: impl FnOnce() -> Result<ont_sql::Store, Failure>,
+) -> Result<Answer, Failure> {
+    let limit = limit_of(req)?;
+    let mut filter = Filter::from(req)?;
+    let (refused_at, applied_at) = match req.continuation.as_deref() {
+        None => (None, None),
+        Some(t) if filter.refused => (Some(decode_continuation(t, true)?), None),
+        Some(t) => (None, Some(decode_sql_continuation(t)?)),
+    };
+    if filter.refused {
+        let given = [
+            ("/object", additions.object.is_some()),
+            ("/action_id", additions.action_id.is_some()),
+            ("/basis", additions.basis),
+        ];
+        if let Some((field, _)) = given.iter().find(|(_, given)| *given) {
+            return Err(
+                Refusal::input("invalid_request", field, "filters applied rows only").into(),
+            );
+        }
+    }
+    let store = open()?;
+    let set = store.schema_set();
+    let principal = crate::principal::Principal::bind(set)?;
+    if let Some(domain) = &additions.domain
+        && !principal.view().domains().contains(domain)
+    {
+        return Err(Refusal::input(
+            "unknown_domain",
+            "/domain",
+            "a readable domain listed by describe",
+        )
+        .into());
+    }
+    filter.domain = additions.domain.clone();
+    if filter.refused {
+        let page = read_refused(
+            &dir.join("refusals.jsonl"),
+            &filter,
+            set,
+            principal.view(),
+            refused_at,
+            limit,
+            SCAN_LIMIT,
+        )?;
+        return Ok(answer(set, principal.revision()?, page));
+    }
+    let domains: Vec<&str> = match &additions.domain {
+        Some(d) => vec![d.as_str()],
+        None => store.domains(),
+    };
+    // Every snapshot is taken before the first row is read (R18).
+    let mut streams = Vec::with_capacity(domains.len());
+    for domain in domains {
+        let snapshot = store.snapshot(domain).map_err(crate::sql::sql_err)?;
+        let searched = additions.object.as_ref().is_none_or(|id| {
+            set.schema(domain)
+                .is_some_and(|s| s.namespace == id.namespace)
+        });
+        let (bound, inclusive) = match &applied_at {
+            None => (i64::MAX, false),
+            Some(p) => (p.seq, p.after.as_deref().is_some_and(|d| domain > d)),
+        };
+        streams.push(Stream {
+            domain,
+            snapshot,
+            bound,
+            inclusive,
+            buffer: VecDeque::new(),
+            done: !searched,
+        });
+    }
+    let page = read_applied_sql(
+        &mut streams,
+        &filter,
+        additions,
+        set,
+        principal.view(),
+        limit,
+        SCAN_LIMIT,
+    )?;
+    Ok(answer(set, principal.revision()?, page))
+}
+
+/// The applied rows of one domain file, newest first.
+struct Stream<'a> {
+    domain: &'a str,
+    snapshot: ont_sql::Snapshot,
+    /// The rows still to read have a `seq` below this, or equal to it when
+    /// `inclusive`.
+    bound: i64,
+    inclusive: bool,
+    buffer: VecDeque<(i64, ActionLogEntry)>,
+    done: bool,
+}
+
+fn sql_db(e: ont_sql::rusqlite::Error) -> Failure {
+    match e {
+        ont_sql::rusqlite::Error::SqliteFailure(f, _)
+            if f.code == ont_sql::rusqlite::ErrorCode::DatabaseBusy =>
+        {
+            Refusal::new("store_busy").into()
+        }
+        _ => Failure::Internal(crate::internal!("store_failure")),
+    }
+}
+
+impl Stream<'_> {
+    /// Fill an empty buffer with up to `want` rows of the SQL selection (R18).
+    fn fill(&mut self, additions: &LogAdditions, want: usize) -> Result<(), Failure> {
+        use ont_sql::rusqlite::types::Value as Sql;
+        if self.done || !self.buffer.is_empty() {
+            return Ok(());
+        }
+        let mut sql = format!(
+            "SELECT seq,action_id,action_type,domain,schema_domain,schema_version,actor,submitted_at,parameters,basis,edits,outcome \
+             FROM action_log WHERE outcome='applied' AND seq {} ?1",
+            if self.inclusive { "<=" } else { "<" }
+        );
+        let mut args = vec![Sql::Integer(self.bound)];
+        if let Some(action_id) = &additions.action_id {
+            args.push(Sql::Text(action_id.clone()));
+            sql.push_str(&format!(" AND action_id = ?{}", args.len()));
+        }
+        if let Some(id) = &additions.object {
+            args.push(Sql::Text(id.object_type.clone()));
+            args.push(Sql::Text(id.native_key.clone()));
+            sql.push_str(&format!(
+                " AND seq IN (SELECT e.action_seq FROM action_edits e JOIN history h ON h.sequence = e.history_sequence WHERE h.type = ?{} AND h.key = ?{})",
+                args.len() - 1,
+                args.len()
+            ));
+        }
+        args.push(Sql::Integer(i64::try_from(want).unwrap_or(i64::MAX)));
+        sql.push_str(&format!(" ORDER BY seq DESC LIMIT ?{}", args.len()));
+        let connection = self.snapshot.connection();
+        let mut stmt = connection.prepare(&sql).map_err(sql_db)?;
+        let raw = stmt
+            .query_map(ont_sql::rusqlite::params_from_iter(args), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, String>(9)?,
+                    r.get::<_, String>(10)?,
+                    r.get::<_, String>(11)?,
+                ))
+            })
+            .map_err(sql_db)?;
+        let failure = || Failure::Internal(crate::internal!("store_failure"));
+        let json = |text: &str| serde_json::from_str::<Value>(text).map_err(|_| failure());
+        for row in raw {
+            let (
+                seq,
+                action_id,
+                action_type,
+                domain,
+                schema_domain,
+                version,
+                actor,
+                at,
+                p,
+                b,
+                e,
+                o,
+            ) = row.map_err(sql_db)?;
+            self.buffer.push_back((
+                seq,
+                ActionLogEntry {
+                    action_id,
+                    action_type,
+                    domain,
+                    schema_domain,
+                    schema_version: u64::try_from(version).map_err(|_| failure())?,
+                    actor: json(&actor)?,
+                    submitted_at: u64::try_from(at).map_err(|_| failure())?,
+                    parameters: json(&p)?,
+                    basis: json(&b)?,
+                    edits: json(&e)?,
+                    outcome: o,
+                },
+            ));
+        }
+        match self.buffer.back() {
+            Some((seq, _)) => {
+                self.bound = *seq;
+                self.inclusive = false;
+            }
+            None => self.done = true,
+        }
+        Ok(())
+    }
+}
+
+/// The stream whose next row comes first: the greatest `seq`, and for
+/// equal `seq` the first domain by name (R19); `None` when every stream is
+/// read to its end.
+fn next_stream(
+    streams: &mut [Stream<'_>],
+    additions: &LogAdditions,
+    want: usize,
+) -> Result<Option<usize>, Failure> {
+    let mut best: Option<(usize, i64)> = None;
+    for (i, stream) in streams.iter_mut().enumerate() {
+        stream.fill(additions, want)?;
+        if let Some((seq, _)) = stream.buffer.front()
+            && best.is_none_or(|(_, b)| *seq > b)
+        {
+            best = Some((i, *seq));
+        }
+    }
+    Ok(best.map(|(i, _)| i))
+}
+
+fn read_applied_sql(
+    streams: &mut [Stream<'_>],
+    filter: &Filter,
+    additions: &LogAdditions,
+    set: &SchemaSet,
+    view: &GrantView,
+    limit: usize,
+    scan_limit: usize,
+) -> Result<Page, Failure> {
+    let mut page = Page::default();
+    let mut last: Option<(i64, String)> = None;
+    let mut examined = 0usize;
+    loop {
+        if page.rows.len() == limit || examined == scan_limit {
+            let next = next_stream(streams, additions, 1)?
+                .and_then(|i| streams.get(i))
+                .and_then(|s| s.buffer.front().map(|(seq, _)| *seq));
+            if let (Some(next), Some((seq, domain))) = (next, &last) {
+                let token = encode_continuation(false, *seq as u64);
+                page.continuation = Some(if next < *seq {
+                    token
+                } else {
+                    format!("{token}:{domain}")
+                });
+                page.scan_limited = page.rows.len() < limit;
+            }
+            return Ok(page);
+        }
+        let want = PAGE.min(scan_limit - examined);
+        let Some(i) = next_stream(streams, additions, want)? else {
+            return Ok(page);
+        };
+        let Some(stream) = streams.get_mut(i) else {
+            return Ok(page);
+        };
+        let Some((seq, entry)) = stream.buffer.pop_front() else {
+            return Ok(page);
+        };
+        examined += 1;
+        last = Some((seq, stream.domain.to_string()));
+        if !filter.matches(&entry.action_type, entry.submitted_at, &entry.actor) {
+            continue;
+        }
+        let edits = entry.edits.as_array().map(Vec::as_slice);
+        if !edits.is_some_and(|edits| admits(set, view, &entry.domain, &entry.action_type, edits)) {
+            page.withheld += 1;
+            continue;
+        }
+        let mut row = applied_row(&entry, filter.parameters);
+        if additions.basis {
+            row["basis"] = entry.basis.clone();
+        }
+        page.rows.push(row);
+    }
+}
+
 /// Reads `refusals.jsonl` backwards, one complete line at a time.
 struct Backward {
     file: std::fs::File,
@@ -735,7 +1080,7 @@ fn refused_row(line: &[u8], filter: &Filter) -> Option<(String, String, u64, Val
 }
 
 fn read_refused(
-    ctx: &Context,
+    path: &Path,
     filter: &Filter,
     set: &SchemaSet,
     view: &GrantView,
@@ -748,7 +1093,7 @@ fn read_refused(
     let opened = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC).bits() as i32)
-        .open(refusals_path(&ctx.store));
+        .open(path);
     let file = match opened {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(page),
@@ -796,7 +1141,9 @@ fn read_refused(
             page.skipped += 1;
             continue;
         };
-        if !filter.matches(&action_type, submitted_at, &actor) {
+        if !filter.matches(&action_type, submitted_at, &actor)
+            || filter.domain.as_ref().is_some_and(|d| *d != domain)
+        {
             continue;
         }
         if !admits(set, view, &domain, &action_type, &[]) {
