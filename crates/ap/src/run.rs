@@ -4419,7 +4419,10 @@ mod tests {
             cpu_stat("ap-run-x.scope"),
             "/sys/fs/cgroup/agents.slice/ap-run-x.scope/cpu.stat"
         );
-        assert_eq!(usage_seconds(b"usage_usec 2500000\nuser_usec 7\n"), Some(2.5));
+        assert_eq!(
+            usage_seconds(b"usage_usec 2500000\nuser_usec 7\n"),
+            Some(2.5)
+        );
         assert_eq!(usage_seconds(b"user_usec 7\nusage_usec 0\n"), Some(0.0));
         for bad in [
             &b"usage_usec x\n"[..],

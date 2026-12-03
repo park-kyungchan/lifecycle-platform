@@ -701,7 +701,9 @@ impl System for Fake {
         );
         assert!(argv[..unit_at].contains(&"--slice=agents.slice".to_owned()));
         // The scope's name, for a fake CLI that writes its `cpu.stat` (`specs/ap/run.md` R64).
-        let scope = argv[..unit_at].iter().find_map(|a| a.strip_prefix("--unit="));
+        let scope = argv[..unit_at]
+            .iter()
+            .find_map(|a| a.strip_prefix("--unit="));
         std::fs::write(self.t.join("unit"), scope.unwrap())?;
         // A launch on the PC (`specs/ap/run.md` R59): the stand-in `tailscale` runs the PC's side.
         if argv[unit_at + 1] == "tailscale" {
@@ -13493,7 +13495,12 @@ fn cpu_r64_usage_usec_is_read_every_30_seconds_and_once_at_the_end() {
 #[test]
 fn cpu_r64_an_unreadable_or_malformed_cpu_stat_leaves_null_and_nothing_else() {
     let mut f = Fake::new();
-    let cpu = |v: &Value| (v["attempts"][0]["cpu_seconds"].clone(), v["cpu_seconds"].clone());
+    let cpu = |v: &Value| {
+        (
+            v["attempts"][0]["cpu_seconds"].clone(),
+            v["cpu_seconds"].clone(),
+        )
+    };
     // No file.
     f.cpu_script("");
     let (none, none_status) = f.run(&f.request("n.md")).unwrap();
@@ -13547,13 +13554,21 @@ fn cpu_r64_the_record_sums_the_cpu_seconds_of_its_launches() {
         )
     };
     let (v, status) = f.run(&f_request_with_next(&f, "w.md")).unwrap();
-    assert_eq!((status, v["attempts"].as_array().unwrap().len()), (0, 2), "{v}");
+    assert_eq!(
+        (status, v["attempts"].as_array().unwrap().len()),
+        (0, 2),
+        "{v}"
+    );
     assert_eq!(cpu(&v), (json!(2.5), json!(1.25), json!(3.75)), "{v}");
     assert_eq!(f.record("w.md"), v);
     // No file for the first: a null entry counts 0.
     std::fs::remove_file(f.t.join("cpu-a1")).unwrap();
     let (v, status) = f.run(&f_request_with_next(&f, "x.md")).unwrap();
-    assert_eq!((status, v["attempts"].as_array().unwrap().len()), (0, 2), "{v}");
+    assert_eq!(
+        (status, v["attempts"].as_array().unwrap().len()),
+        (0, 2),
+        "{v}"
+    );
     assert_eq!(cpu(&v), (Value::Null, json!(1.25), json!(1.25)), "{v}");
     assert_eq!(f.record("x.md"), v);
 }
