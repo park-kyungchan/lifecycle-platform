@@ -11,7 +11,7 @@ use crate::unit::drive::{self, key_form};
 use crate::unit::{object, page_write, render, routing};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     ffi::OsString,
     fs::File,
     io::{ErrorKind, Read as _, Write},
@@ -1328,14 +1328,16 @@ fn page_accepted(
     reads: &mut Reads,
 ) -> Result<bool, Failure> {
     let digest = render::page_digest(key, u);
-    if !reads.reviews.contains_key(key) {
-        let keys = store::at(
-            store::view_keys(s, store, "reviews_of_unit", json!({ "unit": key })),
-            "reviews",
-        )?;
-        reads.reviews.insert(key.to_owned(), (keys, vec![]));
-    }
-    let (keys, read) = reads.reviews.get_mut(key).expect("inserted above");
+    let (keys, read) = match reads.reviews.entry(key.to_owned()) {
+        Entry::Occupied(e) => e.into_mut(),
+        Entry::Vacant(e) => {
+            let keys = store::at(
+                store::view_keys(s, store, "reviews_of_unit", json!({ "unit": key })),
+                "reviews",
+            )?;
+            e.insert((keys, vec![]))
+        }
+    };
     for (n, k) in keys.iter().enumerate() {
         if n == read.len() {
             read.push(store::at(store::get(s, store, "review", k), "reviews")?);
