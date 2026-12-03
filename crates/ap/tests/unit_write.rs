@@ -1259,7 +1259,9 @@ fn r10_each_way_back_resumes_the_launch_before() {
     // A repair then goes back as the path of the look's report.
     let mut f = F::new();
     f.verdicts = VecDeque::from(["repair", "accept"]);
-    f.says(&[F::good(), F::good()]);
+    let mut changed = F::good();
+    changed["interface"] = json!("1. `widgets list` prints each widget once.");
+    f.says(&[F::good(), changed]);
     let (v, _) = f.ok();
     let first = v["reviews"][0].as_str().unwrap();
     let report = f.get("review", first)["report"]
@@ -1420,7 +1422,9 @@ fn r11_the_answer_and_each_end() {
 fn r12_the_store_only_through_amend_the_look_and_the_run() {
     let mut f = F::new();
     f.verdicts = VecDeque::from(["repair", "accept"]);
-    f.says(&[json!({"class": "effect"}), F::good(), F::good()]);
+    let mut changed = F::good();
+    changed["interface"] = json!("1. `widgets list` prints each widget once.");
+    f.says(&[json!({"class": "effect"}), F::good(), changed]);
     let (v, _) = f.ok();
     assert_eq!(v["end"], "accept");
     let allowed = [
@@ -1551,4 +1555,152 @@ fn r53_a_writer_stage() {
     let e = ap::run::execute(&mut f, &r).unwrap_err();
     assert_eq!((e.code, e.field.as_str()), ("invalid_input", "limits"));
     assert!(!t.join("w.json.run.json").exists() && !t.join("ws").exists());
+}
+
+/// The reviewer's script with `line` in place of its finding, for every account.
+fn reviewer_says(f: &F, line: &str) {
+    let script = SCRIPT.replace("No blocking finding.", line);
+    assert_ne!(script, SCRIPT);
+    for account in ["a1", "a2"] {
+        std::fs::write(f.t.join(format!("bin/script-{account}.sh")), &script).unwrap();
+    }
+}
+/// A good amendment whose page digest differs from `F::good()`'s.
+fn changed() -> Value {
+    let mut a = F::good();
+    a["interface"] = json!("1. `widgets list` prints each widget once.");
+    a
+}
+
+// spec: specs/ap/unit-write.md#R14
+#[test]
+fn r14_an_already_reviewed_look_is_taken_as_its_verdict() {
+    // A second call whose amendment leaves the digest of an earlier accept: that accept, no new look.
+    let mut f = F::new();
+    f.says(&[F::good()]);
+    let (v, _) = f.ok();
+    assert_eq!(v["end"], "accept", "{v}");
+    let earlier = v["reviews"][0].clone();
+    let starts = f.bodies("start_unit_review").len();
+    f.says(&[F::good()]);
+    let (v, status) = f.ok();
+    assert_eq!((v["end"].as_str(), status), (Some("accept"), 0), "{v}");
+    assert_eq!(v["launches"].as_array().unwrap().len(), 1);
+    assert_eq!(v["reviews"], json!([earlier]));
+    assert_eq!(v["refusal"], Value::Null);
+    assert_eq!(f.bodies("start_unit_review").len(), starts);
+    // A repair, then an amendment of `estimate_lines` alone (outside the digest): the repair named
+    // goes back with its report, path and text, and is not a second entry of `reviews`.
+    let mut f = F::new();
+    f.verdicts = VecDeque::from(["repair"]);
+    f.says(&[F::good(), json!({"estimate_lines": 50}), changed()]);
+    let (v, status) = f.ok();
+    assert_eq!((v["end"].as_str(), status), (Some("accept"), 0), "{v}");
+    assert_eq!(v["launches"].as_array().unwrap().len(), 3);
+    let reviews = v["reviews"].as_array().unwrap();
+    assert_eq!(reviews.len(), 2, "{v}");
+    assert_eq!(f.bodies("start_unit_review").len(), 2);
+    let first = reviews[0].as_str().unwrap();
+    let report = f.get("review", first)["report"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let bytes = std::fs::read_to_string(&report).unwrap();
+    for n in [2, 3] {
+        let back = f.prompt(n);
+        assert!(
+            back.starts_with("Your amendment was not taken as it stands:"),
+            "{back}"
+        );
+        assert_eq!(back.lines().nth(1).unwrap(), report, "{n}");
+        assert!(
+            back.ends_with(&format!("\n{report}\n\n{bytes}")),
+            "{n}: {back}"
+        );
+    }
+    // The third look resumed the first, the last look that ran.
+    let third = reviews[1].as_str().unwrap();
+    let rec: Value = serde_json::from_slice(
+        &std::fs::read(f.p(&format!("reviews/{third}.md.run.json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rec["resumes"], format!("{report}.run.json"));
+    // No look of the writer gives `again`.
+    for (_, review) in f.reviews_of("u1") {
+        let prompt = std::fs::read_to_string(review["prompt"].as_str().unwrap()).unwrap();
+        assert!(!prompt.contains("\n## Again\n"), "{prompt}");
+    }
+}
+
+// spec: specs/ap/unit-write.md#R14
+#[test]
+fn r14_a_decision_needed_ends_the_call_with_repair() {
+    for line in [
+        "blocking contradiction: decision needed: (a) one (b) two",
+        "blocking check: missed before: decision needed: x",
+    ] {
+        let mut f = F::new();
+        reviewer_says(&f, line);
+        f.verdicts = VecDeque::from(["repair"]);
+        f.says(&[F::good()]);
+        let (v, status) = f.ok();
+        assert_eq!(
+            (v["end"].as_str(), status),
+            (Some("repair"), 3),
+            "{line}: {v}"
+        );
+        assert_eq!(v["launches"].as_array().unwrap().len(), 1, "{line}");
+        assert_eq!(v["reviews"].as_array().unwrap().len(), 1, "{line}");
+        assert_eq!(v["refusal"], Value::Null, "{line}");
+        assert!(!f.home().join("2.prompt.md").exists(), "{line}");
+    }
+    // A finding that asks no decision goes back as before.
+    for line in [
+        "blocking check: missed before: x",
+        "note: decision needed: x",
+        "blocking check: x, decision needed: y",
+        "Blocking contradiction: decision needed: x",
+    ] {
+        let mut f = F::new();
+        reviewer_says(&f, line);
+        f.verdicts = VecDeque::from(["repair", "accept"]);
+        f.says(&[F::good(), changed()]);
+        let (v, status) = f.ok();
+        assert_eq!(
+            (v["end"].as_str(), status),
+            (Some("accept"), 0),
+            "{line}: {v}"
+        );
+        let back = f.prompt(2);
+        assert!(back.ends_with(line), "{line}: {back}");
+    }
+}
+
+// spec: specs/ap/unit-write.md#R10
+#[test]
+fn r10_a_check_comparing_the_commits_goes_back_to_the_writer() {
+    let mut f = F::new();
+    let mut compares = F::good();
+    compares["acceptance"] = json!([{"check": "git diff --quiet \"$AP_BASE\" \"$AP_HEAD\"",
+        "kind": "fails_on_base"}]);
+    f.says(&[compares, F::good()]);
+    let (v, status) = f.ok();
+    assert_eq!((v["end"].as_str(), status), (Some("accept"), 0), "{v}");
+    assert_eq!(v["amendments"], 1);
+    let back = f.prompt(2);
+    assert!(
+        back.starts_with("Your amendment was not taken as it stands:"),
+        "{back}"
+    );
+    assert_eq!(back.lines().count(), 2, "{back}");
+    let line: Value = serde_json::from_str(back.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(
+        (&line["code"], &line["field"], &line["fields"][0]["rule"]),
+        (
+            &json!("invalid_input"),
+            &json!("acceptance.0.kind"),
+            &json!("compares_commits")
+        ),
+        "{line}"
+    );
 }

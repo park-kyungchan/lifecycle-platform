@@ -53,7 +53,11 @@ const AGAIN: Duration = Duration::from_secs(2);
 /// The most repeats of a look refused `fetch_failed` (R9).
 const LOOK_REPEATS: u32 = 2;
 /// The sentence that goes back to the writer before a refusal or a report (R10).
-const BACK: &str = "Your amendment was not taken as it stands: the next line is either the refusal of `ap` as one JSON object or the path of the report of the look at the page it made; read it, then give the whole amendment again as your final message, changed so that it holds.";
+const BACK: &str = "Your amendment was not taken as it stands: the next line is either the refusal of `ap` as one JSON object or the path of the report of the look at the page it made, and after a report's path an empty line and the report's text may follow; read it, then give the whole amendment again as your final message, changed so that it holds.";
+/// The most bytes of a report read once after a `repair` (R10, R14).
+const REPORT_MAX: u64 = 1 << 20;
+/// The most bytes of a prompt `ap run` takes (`specs/ap/run.md`).
+const RUN_PROMPT_MAX: usize = 1_048_576;
 /// The codes of `specs/ap/unit-review.md` R23 by which a look refuses the page it was to look at: they
 /// go back to the writer (R10).
 const PAGE_REFUSED: [&str; 14] = [
@@ -535,8 +539,8 @@ fn amend_back(r: &object::Refusal) -> Option<Value> {
 enum Back {
     /// A refusal of the amendment, the apply or the look at the page, as one JSON line.
     Refusal(Value),
-    /// The path of the report of a look that said `repair`.
-    Report(String),
+    /// The path of the report of a look that said `repair`, and the report's text when it was read.
+    Report(String, Option<String>),
 }
 /// How a call ends (R11).
 enum End {
@@ -800,14 +804,26 @@ fn launches(
                         // R9: the look at the page.
                         match look(s, work, last_look.as_deref())? {
                             Look::Accept(k) => {
-                                reviews.push(k);
+                                if !reviews.contains(&k) {
+                                    reviews.push(k);
+                                }
                                 refusal = Value::Null;
                                 break End::Accept;
                             }
-                            Look::Repair(k, report) => {
-                                reviews.push(k.clone());
-                                last_look = Some(k);
-                                Back::Report(report)
+                            Look::Repair(k, report, ran) => {
+                                if !reviews.contains(&k) {
+                                    reviews.push(k.clone());
+                                }
+                                if ran {
+                                    last_look = Some(k);
+                                }
+                                // R14: the report read once; one that asks a decision ends the call.
+                                let text = report_text(&report);
+                                if text.as_deref().is_some_and(asks_decision) {
+                                    refusal = Value::Null;
+                                    break End::Repair;
+                                }
+                                Back::Report(report, text)
                             }
                             Look::Abandoned(k) => {
                                 reviews.push(k);
@@ -830,7 +846,7 @@ fn launches(
                 refusal = json!({"code": v["code"], "field": v["field"], "detail": v["detail"]});
                 v.to_string()
             }
-            Back::Report(path) => {
+            Back::Report(path, _) => {
                 refusal = Value::Null;
                 path.clone()
             }
@@ -838,12 +854,22 @@ fn launches(
         if launched.len() >= LAUNCHES {
             break match back {
                 Back::Refusal(_) => End::Refused,
-                Back::Report(_) => End::Repair,
+                Back::Report(..) => End::Repair,
             };
         }
         *n += 1;
         prompt = stages.home.join(format!("{n}.prompt.md"));
-        new_file(&prompt, format!("{BACK}\n{line}\n").as_bytes()).map_err(|_| io("the prompt"))?;
+        let mut bytes = format!("{BACK}\n{line}\n").into_bytes();
+        // R10: after a report's path, an empty line and the report's text, unless `ap run` would refuse
+        // the prompt for its size or for naming the next launch's out file.
+        if let Back::Report(_, Some(text)) = &back {
+            let out = format!("{n}.amend.json");
+            if bytes.len() + 1 + text.len() <= RUN_PROMPT_MAX && !text.contains(&out) {
+                bytes.push(b'\n');
+                bytes.extend_from_slice(text.as_bytes());
+            }
+        }
+        new_file(&prompt, &bytes).map_err(|_| io("the prompt"))?;
     };
     let answer = json!({"unit": work.key, "end": end.word(), "launches": launched,
         "amendments": *amendments, "reviews": reviews,
@@ -851,10 +877,11 @@ fn launches(
     let status = if matches!(end, End::Accept) { 0 } else { 3 };
     Ok((answer, status))
 }
-/// What a look at the page gave (R9).
+/// What a look at the page gave (R9): a repair says `true` for a look that ran in this call, `false`
+/// for the review a refusal `already_reviewed` named (R14).
 enum Look {
     Accept(String),
-    Repair(String, String),
+    Repair(String, String, bool),
     Abandoned(String),
     /// A refusal of `specs/ap/unit-review.md` R23: it goes back to the writer.
     PageRefused(Value),
@@ -876,13 +903,23 @@ fn look(s: &mut impl System, work: &mut Work, resume: Option<&str>) -> Result<Lo
                 return Ok(match v["verdict"].as_str() {
                     Some("accept") => Look::Accept(k),
                     Some("repair") => {
-                        Look::Repair(k, v["report"].as_str().unwrap_or_default().to_owned())
+                        Look::Repair(k, v["report"].as_str().unwrap_or_default().to_owned(), true)
                     }
                     _ => Look::Abandoned(k),
                 });
             }
             Err(e) => e,
         };
+        // R14: a digest a closed review already judged is taken as that review's verdict.
+        if e.code == "already_reviewed" && e.after.is_none() {
+            let k = e.detail["review"].as_str().unwrap_or_default().to_owned();
+            let report = e.detail["report"].as_str().unwrap_or_default().to_owned();
+            match e.detail["verdict"].as_str() {
+                Some("accept") => return Ok(Look::Accept(k)),
+                Some("repair") => return Ok(Look::Repair(k, report, false)),
+                _ => {}
+            }
+        }
         let v = json!({"code": e.code, "field": e.field, "detail": e.detail});
         if e.code == "fetch_failed" && e.after.is_none() && repeats < LOOK_REPEATS {
             repeats += 1;
@@ -894,4 +931,32 @@ fn look(s: &mut impl System, work: &mut Work, resume: Option<&str>) -> Result<Lo
         }
         return Ok(Look::Refused(v));
     }
+}
+/// The text of a report, read once and at most 1 MiB; None when it cannot be read or is not UTF-8 (R10).
+fn report_text(path: &str) -> Option<String> {
+    use std::io::Read;
+    let mut bytes = vec![];
+    let file = File::open(path).ok()?;
+    file.take(REPORT_MAX).read_to_end(&mut bytes).ok()?;
+    String::from_utf8(bytes).ok()
+}
+/// A report holds a blocking finding that asks a decision: a line `blocking <kind>:` whose rest begins
+/// `decision needed:`, right after the kind or after a `missed before:` that follows it (R14).
+fn asks_decision(report: &str) -> bool {
+    report.lines().any(|line| {
+        let Some(rest) = line.strip_prefix("blocking ") else {
+            return false;
+        };
+        let Some((kind, rest)) = rest.split_once(':') else {
+            return false;
+        };
+        if kind.is_empty() || kind.contains(char::is_whitespace) {
+            return false;
+        }
+        let rest = rest.trim_start();
+        let rest = rest
+            .strip_prefix("missed before:")
+            .map_or(rest, str::trim_start);
+        rest.starts_with("decision needed:")
+    })
 }

@@ -726,6 +726,13 @@ fn acceptance(b: &mut Breaks, r: &Value) -> Option<Value> {
         }
         let kinds = ["fails_on_base", "invariant"];
         b.choice(c, "kind", &format!("{at}kind"), &kinds);
+        // On the base both commits are the base: a check comparing them is an invariant (R62).
+        let compares = c["check"]
+            .as_str()
+            .is_some_and(|t| t.contains("AP_BASE") && t.contains("AP_HEAD"));
+        if c["kind"] == "fails_on_base" && compares {
+            b.refuse(&format!("{at}kind"), ("compares_commits", None, None));
+        }
     }
     Some(json!(list))
 }

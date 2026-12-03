@@ -1130,6 +1130,8 @@ fn r4_the_reviewer_s_members_come_from_the_request_or_the_policy() {
         (&review["model"], &review["effort"]),
         (&json!("opus"), &json!("xhigh"))
     );
+    f.tick(5);
+    f.amend("u1");
     let mut r = f.req("unit", "u1");
     r["reviewer"] = json!({"colour": "blue"});
     assert_eq!(
@@ -1188,6 +1190,8 @@ fn r4_the_reviewer_s_members_come_from_the_request_or_the_policy() {
     let mut r = f.req("unit", "u1");
     r["reviewer"] = json!({"model": "opus"});
     f.ok(&r);
+    f.tick(5);
+    f.amend("u1");
     // The policy of `ap run` still applies to the stage: refused at admission, nothing applied.
     f.write_policy(json!({}));
     let mut r = f.req("unit", "u1");
@@ -1230,7 +1234,9 @@ fn r5_the_prompt_file_and_the_directories() {
     std::fs::write(&outside, "invented, not the verb's").unwrap();
     let second = dir.join(format!("prompts/page-u1-{}-2.md", &digest[..16]));
     symlink(&outside, &second).unwrap();
-    let (v, _) = f.ok(&f.req("unit", "u1"));
+    let mut r = f.req("unit", "u1");
+    r["again"] = json!("an invented reason");
+    let (v, _) = f.ok(&r);
     assert_eq!(v["round"], 2);
     assert_eq!(
         std::fs::read_to_string(&outside).unwrap(),
@@ -1240,7 +1246,10 @@ fn r5_the_prompt_file_and_the_directories() {
     assert_eq!(mode(&second), 0o600);
     // A call refused before its start removes the prompt it wrote.
     f.amend_at_validate = Some("u1");
-    f.refusal(&f.req("unit", "u1"));
+    let mut r = f.req("unit", "u1");
+    r["again"] = json!("an invented reason");
+    let e = f.refusal(&r);
+    assert_ne!(code(&e).0, "already_reviewed");
     assert!(
         !dir.join(format!("prompts/page-u1-{}-3.md", &digest[..16]))
             .exists()
@@ -1286,6 +1295,8 @@ fn r6_a_page_is_the_reviewer_s_page_and_its_digest_from_one_read() {
         .iter()
         .filter(|c| c.1[0] == "get" && c.2["id"]["object_type"] == "unit");
     assert_eq!(reads.count(), 1);
+    f.tick(5);
+    f.amend("u1");
     git(
         &f.t.join("clone"),
         &["remote", "set-url", "origin", "/invented/nowhere"],
@@ -1474,9 +1485,13 @@ fn r8_a_repair_look_resumes_the_session_in_the_same_directory_three_times_at_mos
             &json!(format!("{}.run.json", first["report"].as_str().unwrap()))
         )
     );
+    f.tick(5);
+    f.amend("u1");
     let (third, _) = f.ok(&resume(&f, &second["review"]));
     assert_eq!(third["session"], first["session"]);
     // A fourth look of the session.
+    f.tick(5);
+    f.amend("u1");
     let e = f.refusal(&resume(&f, &third["review"]));
     assert_eq!(
         (code(&e), e.after),
@@ -1491,6 +1506,8 @@ fn r8_a_repair_look_resumes_the_session_in_the_same_directory_three_times_at_mos
 fn r8_the_resumed_record_s_directory_and_the_running_reviews_are_checked() {
     let mut f = F::new();
     let first = first_look(&mut f, "repair");
+    f.tick(5);
+    f.amend("u1");
     let report = first["report"].as_str().unwrap().to_owned();
     let path = format!("{report}.run.json");
     let kept = std::fs::read(&path).unwrap();
@@ -1544,6 +1561,8 @@ fn r8_the_resumed_record_s_directory_and_the_running_reviews_are_checked() {
     let mut r = f.req("unit", "u1");
     r["finish"] = json!(running);
     f.ok(&r);
+    f.tick(5);
+    f.amend("u1");
     let (v, _) = f.ok(&resume(&f, &first["review"]));
     assert_eq!(v["verdict"], "accept");
     assert!(!f.seen("ls").contains("leftover.txt") && f.seen("ls").contains("AGENTS.md"));
@@ -1555,6 +1574,8 @@ fn r8_the_resumed_record_s_directory_and_the_running_reviews_are_checked() {
 fn r9_a_new_session_is_given_the_earlier_reports_as_claims() {
     let mut f = F::new();
     let first = first_look(&mut f, "repair");
+    f.tick(5);
+    f.amend("u1");
     let mut r = f.req("unit", "u1");
     r["earlier"] = json!([first["review"]]);
     let (v, _) = f.ok(&r);
@@ -1572,6 +1593,8 @@ fn r9_a_new_session_is_given_the_earlier_reports_as_claims() {
     );
     assert!(prompt.contains(&section), "{prompt}");
     assert!(!prompt.contains(REPAIR_LOOK));
+    f.tick(5);
+    f.amend("u1");
     let mut r = f.req("unit", "u1");
     r["earlier"] = json!(["no-such-review"]);
     let e = f.refusal(&r);
@@ -1633,6 +1656,8 @@ fn r10_the_start_is_validated_and_the_stage_admitted_before_anything_is_written(
         v["review"],
         json!(made_key("lead", applies[0]["request_id"].as_str().unwrap()))
     );
+    f.tick(5);
+    f.amend("u1");
     // A refusal of admission: nothing applied, the prompt removed.
     f.write_policy(json!({"account": f.p("bin")}));
     let before = f.actions().len();
@@ -1721,8 +1746,11 @@ fn r11_the_start_names_the_page_it_read_and_makes_no_pause() {
         )
     );
     f.tick(3);
+    f.amend("u1");
     f.ok(&f.req("unit", "u1"));
     assert_eq!(seconds(&f), 0, "nor a read later than the amendment");
+    f.tick(5);
+    f.amend("u1");
     // Amended between the read and the start: nothing started.
     f.amend_at_validate = Some("u1");
     let n = f.reviews_of("unit", "u1").len();
@@ -1734,7 +1762,8 @@ fn r11_the_start_names_the_page_it_read_and_makes_no_pause() {
     assert_eq!(f.reviews_of("unit", "u1").len(), n);
     // A running review of the same page.
     f.die_after = Some("close_run");
-    f.refusal(&f.req("unit", "u1"));
+    let e = f.refusal(&f.req("unit", "u1"));
+    assert_ne!(code(&e).0, "already_reviewed");
     (f.dead, f.die_after) = (false, None);
     let running = f
         .reviews_of("unit", "u1")
@@ -1758,6 +1787,8 @@ fn r11_the_start_names_the_page_it_read_and_makes_no_pause() {
     f.ok(&r);
     let reused = f.req("unit", "u1");
     f.ok(&reused);
+    f.tick(5);
+    f.amend("u1");
     let e = f.refusal(&reused);
     assert_eq!(
         (code(&e), e.after),
@@ -1825,6 +1856,8 @@ fn r13_the_stage_is_ap_run_s_and_a_stage_refused_at_its_start_abandons() {
     // The stage's `expect`: the verdict line, and the digest within the second line
     // (`second_line`): a second line without the digest is asked again in the same session, and
     // the ask that names it closes the review.
+    f.tick(5);
+    f.amend("u1");
     let digest = page_digest("u1", &f.get("unit", "u1"));
     f.answer("digest-once", Some(&"0".repeat(64)));
     let before = f.launches;
@@ -1869,6 +1902,8 @@ fn r13_the_stage_is_ap_run_s_and_a_stage_refused_at_its_start_abandons() {
         (&run["unit"], &run["status"]),
         (&oid("unit", "u1"), &json!("closed"))
     );
+    f.tick(5);
+    f.amend("u1");
     // A stage refused although it was admitted.
     f.block_out = true;
     let (v, status) = f.ok(&f.req("unit", "u1"));
@@ -1920,7 +1955,9 @@ fn r14_only_a_report_of_the_form_naming_the_digest_closes_accept_or_repair() {
     for (file, text, want, launches) in cases {
         f.answer(file, text);
         let before = f.launches;
-        let (v, status) = f.ok(&f.req("unit", "u1"));
+        let mut r = f.req("unit", "u1");
+        r["again"] = json!("an invented reason");
+        let (v, status) = f.ok(&r);
         f.answer(file, None);
         assert_eq!(f.launches - before, launches, "{file} {text:?}");
         match want {
@@ -1948,6 +1985,7 @@ fn r14_only_a_report_of_the_form_naming_the_digest_closes_accept_or_repair() {
         f.mode("a1", mode);
         let mut r = f.req("unit", "u1");
         r["timeout_seconds"] = json!(timeout);
+        r["again"] = json!("an invented reason");
         let (v, status) = f.ok(&r);
         let key = v["review"].as_str().unwrap();
         let state = record(f.dir().join(format!("{key}.md")).to_str().unwrap())["state"].clone();
@@ -1961,7 +1999,9 @@ fn r14_only_a_report_of_the_form_naming_the_digest_closes_accept_or_repair() {
     f.mode("a1", "script");
     // The report replaced between the stage's end and the close.
     f.replace_report = true;
-    let (v, _) = f.ok(&f.req("unit", "u1"));
+    let mut r = f.req("unit", "u1");
+    r["again"] = json!("an invented reason");
+    let (v, _) = f.ok(&r);
     assert_eq!(
         (&v["verdict"], &v["cause"]),
         (&json!("abandoned"), &json!("report_changed"))
@@ -2046,7 +2086,9 @@ fn r15_abandon_and_finish_read_the_review_first() {
     std::fs::create_dir_all(f.dir().join("work").join(&closed)).unwrap();
     f.page_unit("u2", "contract", false);
     f.die_after = Some("start_unit_review");
-    f.refusal(&f.req("unit", "u2"));
+    let e = f.refusal(&f.req("unit", "u2"));
+    assert_ne!(code(&e).0, "already_reviewed");
+
     (f.dead, f.die_after) = (false, None);
     let others = f.reviews_of("unit", "u2")[0].0.clone();
     std::fs::create_dir_all(f.dir().join("work").join(&others)).unwrap();
@@ -2078,6 +2120,8 @@ fn r15_abandon_and_finish_read_the_review_first() {
     kept.sort();
     assert_eq!(f.work(), kept);
     assert!(!f.calls[from..].iter().any(|c| c.0 == "systemctl"));
+    f.tick(5);
+    f.amend("u1");
     // `finish` needs the report and a record of state `ok`; `abandon` then needs `discard`.
     let running = cut_after_start(&mut f);
     let e = f.refusal(&ending(&f, "finish", &running));
@@ -2216,10 +2260,14 @@ fn r17_r19_a_call_cut_after_the_stage_is_finished_from_its_report() {
     );
     // A report whose second line the stage's pattern matches but that does not name the review's
     // own head as one run of 64 hexadecimal characters (here joined to a letter).
+    f.tick(5);
+    f.amend("u1");
     f.die_after = Some("close_run");
     let joined = format!("{}z", page_digest("u1", &f.get("unit", "u1")));
     f.answer("digest", Some(&joined));
-    f.refusal(&f.req("unit", "u1"));
+    let e = f.refusal(&f.req("unit", "u1"));
+    assert_ne!(code(&e).0, "already_reviewed");
+
     f.answer("digest", None);
     (f.dead, f.die_after) = (false, None);
     let key = f
@@ -2235,7 +2283,9 @@ fn r17_r19_a_call_cut_after_the_stage_is_finished_from_its_report() {
     );
     // A record whose run names another record: not closed.
     f.die_after = Some("start_run");
-    f.refusal(&f.req("unit", "u1"));
+    let e = f.refusal(&f.req("unit", "u1"));
+    assert_ne!(code(&e).0, "already_reviewed");
+
     (f.dead, f.die_after) = (false, None);
     let key = f
         .reviews_of("unit", "u1")
@@ -2318,8 +2368,12 @@ fn r18_a_resumed_look_cut_during_its_stage_is_abandoned_and_resumed_again() {
     let mut f = F::new();
     let first = first_look(&mut f, "repair");
     let dir = f.dir().join("work").join(first["review"].as_str().unwrap());
+    f.tick(5);
+    f.amend("u1");
     f.die_after = Some("start_run");
-    f.refusal(&resume(&f, &first["review"]));
+    let e = f.refusal(&resume(&f, &first["review"]));
+    assert_ne!(code(&e).0, "already_reviewed");
+
     (f.dead, f.die_after) = (false, None);
     let cut = f
         .reviews_of("unit", "u1")
@@ -2342,6 +2396,8 @@ fn r18_a_resumed_look_cut_during_its_stage_is_abandoned_and_resumed_again() {
     let (v, status) = f.ok(&resume(&f, &first["review"]));
     assert_eq!((status, &v["session"]), (0, &first["session"]));
     assert_eq!(f.seen("cwd").trim(), dir.to_str().unwrap());
+    f.tick(5);
+    f.amend("u1");
     let e = f.refusal(&resume(&f, &first["review"]));
     assert_eq!(code(&e).0, "resume_limit");
 }
@@ -2401,6 +2457,8 @@ fn r20_the_answer_names_the_review_and_every_review_of_the_subject() {
         v["reviews"],
         json!([{"review": v["review"], "head": review["head"], "round": 1, "status": "closed", "verdict": "accept"}])
     );
+    f.tick(5);
+    f.amend("u1");
     f.answer("digest", Some(&"2".repeat(64)));
     let (v, status) = f.ok(&f.req("unit", "u1"));
     assert_eq!(
@@ -2459,6 +2517,8 @@ fn r21_a_page_amended_while_its_review_ran_is_not_made_ready() {
 fn r22_the_verb_writes_only_its_actions_and_removes_only_its_own() {
     let mut f = F::new();
     let first = first_look(&mut f, "repair");
+    f.tick(5);
+    f.amend("u1");
     let key = cut_after_start(&mut f);
     f.ok(&ending(&f, "abandon", &key));
     let mut r = f.req("unit", "u1");
@@ -2960,6 +3020,8 @@ fn r23_a_look_that_resumes_runs_the_same_checks_first() {
         "u1",
         json!({"acceptance": [{"check": "true", "kind": "invariant"}]}),
     );
+    f.tick(5);
+    f.amend("u1");
     let (v, _) = f.ok(&resume(&f, &first["review"]));
     assert_eq!(
         (&v["verdict"], &v["session"]),
@@ -3088,6 +3150,7 @@ fn r13_a_look_on_claude_runs_under_limits_with_its_own_scratch_directory() {
     assert_eq!(f.probes, 2, "the admission and the stage each probe once");
     // A resumed look: its own key's scratch directory, the resumed record's working directory.
     f.tick(5);
+    f.amend("u1");
     let (v, _) = f.ok(&resume(&f, &first["review"]));
     let again = v["review"].as_str().unwrap().to_owned();
     assert_ne!(again, key);
@@ -3123,7 +3186,8 @@ fn r18_abandon_and_finish_remove_the_scratch_directory_a_killed_run_left() {
     assert!(std::fs::symlink_metadata(scratch(&f, &key)).is_err());
     // `finish` of a look cut after its stage; the path a link: removed as a link.
     f.die_after = Some("close_run");
-    f.refusal(&f.req("unit", "u1"));
+    let e = f.refusal(&f.req("unit", "u1"));
+    assert_ne!(code(&e).0, "already_reviewed");
     (f.dead, f.die_after) = (false, None);
     let key = f
         .reviews_of("unit", "u1")
@@ -3154,6 +3218,10 @@ fn r6_a_page_look_holds_the_pages_of_the_dependencies_after_the_earlier_reports(
         json!({"depends_on": [oid("unit", "dep"), oid("unit", "gone")]}),
     );
     let first = first_look(&mut f, "repair");
+    let first_digest = page_digest("u1", &f.get("unit", "u1"));
+    assert_eq!(first["digest"], json!(first_digest));
+    f.tick(5);
+    f.amend("u1");
     let mut r = f.req("unit", "u1");
     r["earlier"] = json!([first["review"]]);
     let (v, _) = f.ok(&r);
@@ -3185,9 +3253,11 @@ fn r6_a_page_look_holds_the_pages_of_the_dependencies_after_the_earlier_reports(
             .unwrap(),
     )
     .unwrap();
-    assert!(first_prompt.ends_with(&format!("{deps}\nDigest: {digest}\n")));
+    assert!(first_prompt.ends_with(&format!("{deps}\nDigest: {first_digest}\n")));
     // A unit without dependencies gets no section.
     f.modify("unit", "u1", json!({"depends_on": []}));
+    f.tick(5);
+    f.amend("u1");
     let (v, _) = f.ok(&f.req("unit", "u1"));
     let prompt = std::fs::read_to_string(
         f.get("review", v["review"].as_str().unwrap())["prompt"]
@@ -3211,7 +3281,11 @@ fn r13_a_look_reads_only_a_plans_clones_and_the_earlier_reports_beside_its_direc
     let rec = record(first["report"].as_str().unwrap());
     assert!(rec["limits"].get("read_only").is_none(), "{rec}");
     // A page with `earlier`: each report, in the order of `earlier`.
+    f.tick(5);
+    f.amend("u1");
     let second = first_look(&mut f, "repair");
+    f.tick(5);
+    f.amend("u1");
     let mut r = f.req("unit", "u1");
     r["earlier"] = json!([second["review"], first["review"]]);
     let (v, _) = f.ok(&r);
@@ -3343,10 +3417,14 @@ fn reviews_compact_percent_reaches_a_claude_look_and_not_an_agy_look() {
         "{rec}"
     );
     // The request's own value stands, and one out of range is the reviewer's member.
+    f.tick(5);
+    f.amend("u1");
     let mut r = f.req("unit", "u1");
     r["reviewer"] = json!({"compact_percent": 70});
     let (v, _) = f.ok(&r);
     assert_eq!(record(v["report"].as_str().unwrap())["compact_percent"], 70);
+    f.tick(5);
+    f.amend("u1");
     let mut r = f.req("unit", "u1");
     r["reviewer"] = json!({"compact_percent": 0});
     assert_eq!(
@@ -3406,6 +3484,8 @@ fn r4_the_runtime_of_the_look_is_settled_before_the_defaults_of_reviews_are_read
         (&rec["runtime"], &rec["model"]),
         (&json!("agy"), &json!("gemini-4-neon-high"))
     );
+    f.tick(5);
+    f.amend("u1");
     let mut r = f.req("unit", "u1");
     r["reviewer"] = json!({"runtime": "claude"});
     assert_eq!(
@@ -3788,7 +3868,9 @@ fn refused_first(f: &mut F, key: &str) -> (String, String, Value) {
     f.git.clear();
     let calls = f.calls.len();
     let before = untouched(f, key);
-    let e = f.refusal(&f.req("unit", key));
+    let mut r = f.req("unit", key);
+    r["again"] = json!("an invented reason");
+    let e = f.refusal(&r);
     assert_eq!(e.after, None, "{e:?}");
     assert_eq!(untouched(f, key), before, "{e:?}");
     assert!(
@@ -4149,9 +4231,13 @@ fn r32_key_form_resumes_the_newest_session_three_times_then_gives_earlier_report
     assert_eq!(second["session"], first["session"]);
     assert_eq!(f.seen("cwd").trim(), dir.to_str().unwrap());
     assert!(prompt_of(&f, &second).contains(&format!("\n{REPAIR_LOOK}\nDigest: ")));
+    f.tick(5);
+    f.amend("u1");
     let third = keyed_ok(&mut f, &me);
     assert_eq!(third["session"], first["session"]);
     // Its fourth look would be `resume_limit`: a new session with the earlier reports instead.
+    f.tick(5);
+    f.amend("u1");
     let fourth = keyed_ok(&mut f, &me);
     assert_ne!(fourth["session"], first["session"]);
     let prompt = prompt_of(&f, &fourth);
@@ -4161,11 +4247,17 @@ fn r32_key_form_resumes_the_newest_session_three_times_then_gives_earlier_report
         "{prompt}"
     );
     // That new session is then the newest: it is resumed.
+    f.tick(5);
+    f.amend("u1");
     let fifth = keyed_ok(&mut f, &me);
     assert_eq!(fifth["session"], fourth["session"]);
     // Two more sessions of three looks each: the earlier reports are the newest five.
+    f.tick(5);
+    f.amend("u1");
     let sixth = keyed_ok(&mut f, &me);
     assert_eq!(sixth["session"], fourth["session"]);
+    f.tick(5);
+    f.amend("u1");
     let seventh = keyed_ok(&mut f, &me);
     assert!(![&first["session"], &fourth["session"]].contains(&&seventh["session"]));
     assert!(prompt_of(&f, &seventh).contains(&earlier_section(&[
@@ -4190,6 +4282,8 @@ fn r32_key_form_gives_earlier_where_a_resume_would_be_refused() {
     let mut rec = record(&report);
     rec["cwd"] = json!(f.p("another-directory"));
     std::fs::write(&path, rec.to_string()).unwrap();
+    f.tick(5);
+    f.amend("u1");
     let v = keyed_ok(&mut f, &me);
     assert_ne!(v["session"], first["session"]);
     assert!(prompt_of(&f, &v).contains(&earlier_section(&[&first])));
@@ -4197,6 +4291,8 @@ fn r32_key_form_gives_earlier_where_a_resume_would_be_refused() {
     std::fs::write(&path, &kept).unwrap();
     let newest = format!("{}.run.json", v["report"].as_str().unwrap());
     std::fs::write(&newest, "not JSON").unwrap();
+    f.tick(5);
+    f.amend("u1");
     let w = keyed_ok(&mut f, &me);
     assert!(![&first["session"], &v["session"]].contains(&&w["session"]));
     assert!(prompt_of(&f, &w).contains(&earlier_section(&[&first, &v])));
@@ -4207,6 +4303,8 @@ fn r32_key_form_gives_earlier_where_a_resume_would_be_refused() {
     moved["accounts"]["claude"] = json!([f.p("a2")]);
     moved["reviews"]["account"] = json!(f.p("a2"));
     std::fs::write(f.t.join("policy.json"), moved.to_string()).unwrap();
+    f.tick(5);
+    f.amend("u1");
     let x = keyed_ok(&mut f, &me);
     assert!(![&first["session"], &v["session"], &w["session"]].contains(&&x["session"]));
     assert_eq!(
@@ -4219,11 +4317,15 @@ fn r32_key_form_gives_earlier_where_a_resume_would_be_refused() {
     let rec = record(x["report"].as_str().unwrap());
     let unit = rec["unit"].as_str().unwrap().to_owned();
     f.alive.insert(unit.clone());
+    f.tick(5);
+    f.amend("u1");
     let y = keyed_ok(&mut f, &me);
     assert_ne!(y["session"], x["session"]);
     f.alive.remove(&unit);
     // While a review of the unit runs, no resume: the call goes on as a look without `resume`
     // does, and is refused as the request form with the same `earlier` is.
+    f.tick(5);
+    f.amend("u1");
     f.die_after = Some("close_run");
     let e = keyed(&mut f, &me).unwrap_err();
     assert_eq!(e.after, Some("start"));
@@ -4357,4 +4459,170 @@ fn r32_key_form_of_the_command_reads_no_standard_input() {
         ),
         "{help}"
     );
+    assert!(
+        help.contains(
+            "ap unit review <key>|--intent <intent> [--store <path>] [--session <id>] [--agent <name>] [--again <reason>]\n"
+        ),
+        "{help}"
+    );
+}
+
+/// The files of the reviews directory's `prompts`.
+fn prompts(f: &F) -> usize {
+    std::fs::read_dir(f.dir().join("prompts"))
+        .map(Iterator::count)
+        .unwrap_or(0)
+}
+/// What a look refused by R33 must leave as it was: the validates and applies of `start_unit_review`,
+/// the fetches of the clone and the prompt files.
+fn spent(f: &F) -> (usize, usize, usize, usize) {
+    let fetches = f.git.iter().filter(|a| a.iter().any(|w| w == "fetch"));
+    (
+        f.bodies("validate", "start_unit_review").len(),
+        f.bodies("apply", "start_unit_review").len(),
+        fetches.count(),
+        prompts(f),
+    )
+}
+fn already(e: &Refusal, review: &Value) {
+    assert_eq!(
+        (code(e), e.after, &e.unit),
+        (
+            ("already_reviewed".into(), "unit".into()),
+            None,
+            &Some("u1".to_owned())
+        ),
+        "{e:?}"
+    );
+    assert_eq!(
+        (
+            &e.detail["review"],
+            &e.detail["report"],
+            &e.detail["verdict"]
+        ),
+        (&review["review"], &review["report"], &review["verdict"]),
+        "{e:?}"
+    );
+    assert!(e.detail["closed_at"].is_string(), "{e:?}");
+}
+
+// spec: specs/ap/unit-review.md#R33
+#[test]
+fn r33_a_look_at_a_digest_with_a_closed_review_is_refused_before_the_fetch() {
+    let mut f = F::new();
+    let first = first_look(&mut f, "accept");
+    assert_eq!(first["verdict"], "accept");
+    let before = spent(&f);
+    let e = f.refusal(&f.req("unit", "u1"));
+    already(&e, &first);
+    assert_eq!(e.reviews.as_array().unwrap().len(), 1, "{e:?}");
+    assert_eq!(spent(&f), before);
+    // The key form is refused the same, and spends nothing either.
+    let e = keyed(&mut f, &["u1", "--session", "lead-1"]).unwrap_err();
+    already(&e, &first);
+    assert_eq!(spent(&f), before);
+    // A repair at a new digest: the next look is refused naming that repair, the newest.
+    f.tick(5);
+    f.amend("u1");
+    let second = first_look(&mut f, "repair");
+    assert_eq!(second["verdict"], "repair");
+    let before = spent(&f);
+    let e = f.refusal(&f.req("unit", "u1"));
+    already(&e, &second);
+    assert_eq!(e.reviews.as_array().unwrap().len(), 2, "{e:?}");
+    assert_eq!(spent(&f), before);
+    // A review abandoned at a new digest never counts: the next look runs.
+    f.tick(5);
+    f.amend("u1");
+    let cut = cut_after_start(&mut f);
+    let (v, _) = f.ok(&ending(&f, "abandon", &cut));
+    assert_eq!(v["verdict"], "abandoned");
+    let (third, status) = f.ok(&f.req("unit", "u1"));
+    assert_eq!(
+        (status, &third["verdict"]),
+        (0, &json!("accept")),
+        "{third}"
+    );
+}
+
+// spec: specs/ap/unit-review.md#R33
+#[test]
+fn r33_again_lets_the_look_run_and_is_written_after_the_frames() {
+    const FRAME: &str = include_str!("../src/unit/frames/reviewer.md");
+    let mut f = F::new();
+    f.unit("dep", "plain", false);
+    f.modify("unit", "dep", json!({"state": "merged"}));
+    f.modify("unit", "u1", json!({"depends_on": [oid("unit", "dep")]}));
+    first_look(&mut f, "accept");
+    let reason = "the base moved under the page";
+    let section = format!("\n## Again\n\n{reason}\n");
+    // The prompt holds the section after the frame and before the dependencies and the digest.
+    let holds = |f: &F, v: &Value| {
+        let review = f.get("review", v["review"].as_str().unwrap());
+        let bytes = std::fs::read(review["prompt"].as_str().unwrap()).unwrap();
+        assert_eq!(review["prompt_sha256"], json!(sha(&bytes)));
+        let prompt = String::from_utf8(bytes).unwrap();
+        let at = prompt.find(&section).unwrap_or_else(|| panic!("{prompt}"));
+        let frame = prompt.find(FRAME).unwrap();
+        let deps = prompt.find("\n## Pages of the dependencies\n").unwrap();
+        let digest = prompt.rfind("\nDigest: ").unwrap();
+        assert!(frame < at && at < deps && deps < digest, "{prompt}");
+        assert_eq!(at + section.len(), deps, "{prompt}");
+        prompt
+    };
+    let mut r = f.req("unit", "u1");
+    r["again"] = json!(reason);
+    let (v, status) = f.ok(&r);
+    assert_eq!((status, &v["verdict"]), (0, &json!("accept")), "{v}");
+    holds(&f, &v);
+    // The key form's `--again` stands for the member; it resumes as R32 chooses.
+    let v = keyed_ok(&mut f, &["u1", "--session", "lead-1", "--again", reason]);
+    assert_eq!(v["verdict"], "accept", "{v}");
+    let prompt = holds(&f, &v);
+    assert!(prompt.contains(REPAIR_LOOK), "{prompt}");
+    // `again` of the wrong form, or beside `intent`, `abandon` or `finish`, before any call.
+    let before = f.calls.len();
+    for bad in [
+        json!(""),
+        json!("x".repeat(601)),
+        json!("a\nb"),
+        json!("a\rb"),
+        json!(42),
+    ] {
+        let mut r = f.req("unit", "u1");
+        r["again"] = bad.clone();
+        let e = f.refusal(&r);
+        assert_eq!(code(&e), ("invalid_input".into(), "again".into()), "{bad}");
+    }
+    let mut r = f.req("unit", "u1");
+    r["again"] = json!("x".repeat(601));
+    assert_eq!(f.refusal(&r).detail, json!({"bytes": 601, "limit": 600}));
+    let mut r = f.req("intent", "widgets");
+    r["again"] = json!(reason);
+    assert_eq!(
+        code(&f.refusal(&r)),
+        ("invalid_input".into(), "again".into())
+    );
+    for which in ["abandon", "finish"] {
+        let mut r = ending(&f, which, "no-such-review");
+        r["again"] = json!(reason);
+        assert_eq!(
+            code(&f.refusal(&r)),
+            ("invalid_input".into(), "again".into()),
+            "{which}"
+        );
+    }
+    let e = keyed(
+        &mut f,
+        &["--intent", "widgets", "--session", "lead-1", "--again", "x"],
+    )
+    .unwrap_err();
+    assert_eq!(code(&e), ("invalid_input".into(), "again".into()));
+    assert_eq!(f.calls.len(), before, "refused before any call");
+    let e = keyed(
+        &mut f,
+        &["u1", "--session", "lead-1", "--again", "x", "--again", "y"],
+    )
+    .unwrap_err();
+    assert_eq!(code(&e), ("usage".into(), "args".into()));
 }
