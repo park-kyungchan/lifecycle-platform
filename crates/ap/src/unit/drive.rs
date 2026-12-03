@@ -2881,8 +2881,27 @@ impl Run {
         let words = ["merge-base", "--is-ancestor", &self.base, head];
         self.git_ok(s, &self.clone, &words)
     }
+    /// The clone's `gc.packRefs` set `false` when it does not read `false` (R53), so that no gc in
+    /// the clone packs the unit's loose ref and removes the directory a stage's view holds (R38).
+    fn no_pack_refs(&self, s: &mut impl System) -> Step {
+        fn off(s: &mut impl System, clone: &str) -> bool {
+            let read = review::git(s, clone, &["config", "--local", "--get", "gc.packRefs"]);
+            read.is_ok_and(|v| v.trim() == "false")
+        }
+        if off(s, &self.clone) {
+            return Ok(());
+        }
+        let write = ["config", "--local", "gc.packRefs", "false"];
+        // A failed write can be another run's, holding `<G>/config.lock`: one read more.
+        if review::git(s, &self.clone, &write).is_ok() || off(s, &self.clone) {
+            return Ok(());
+        }
+        stop("git_failed", "config gc.packRefs")
+    }
     /// The loop: each pass reads, then takes the first step that applies (R8 to R21, R26 to R30).
     fn drive(&mut self, s: &mut impl System) -> Step<Outcome> {
+        // Before R51's import and before any write of the unit's branch in the clone (R53).
+        self.no_pack_refs(s)?;
         // What a stage of a cut call left in the unit's objects reaches `<G>` first (R51).
         if self.u["state"] == "running" {
             self.import(s)?;
