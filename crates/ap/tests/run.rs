@@ -10972,6 +10972,27 @@ esac
 "#;
 const PC_CLAUDE: &str = r#"#!/bin/bash
 here=$(dirname "$(readlink -f "$0")")
+# The account's own refresh (`claude auth status`), answered before the count of looks: it prints an
+# invented name, and with `refresh-ms` it writes an invented sign-in ending that many ms from now.
+if [ "${1-}" = auth ]; then
+  printf 'CLAUDE_CONFIG_DIR=%s %s\n' "${CLAUDE_CONFIG_DIR-}" "$*" >> "$here/auth.log"
+  echo 'example-user@example.invalid'; echo 'example-user@example.invalid' >&2
+  [ ! -e @T@/ts/slow-auth ] || sleep 40
+  if [ -e "$here/refresh-ms" ]; then
+    now=$(date +%s%3N)
+    printf '{"claudeAiOauth":{"accessToken":"example-access-refreshed","refreshToken":"example-refresh-refreshed","expiresAt":%s,"refreshTokenExpiresAt":%s}}' \
+      "$((now + $(cat "$here/refresh-ms")))" "$((now + 90000000))" > "$CLAUDE_CONFIG_DIR/.credentials.json"
+  fi
+  exit 0
+fi
+# The source `bwrap` bound at the look's `<home>/.credentials.json`.
+signin_src() {
+  local w=() i
+  mapfile -t w < @T@/ts/bwrap.1
+  for ((i = 2; i < ${#w[@]}; i++)); do
+    [ "${w[i]}" = "$CLAUDE_CONFIG_DIR/.credentials.json" ] && [ "${w[i-2]}" = --ro-bind ] && printf '%s' "${w[i-1]}"
+  done
+}
 n=$(( $(cat "$here/count" 2>/dev/null || echo 0) + 1 )); echo $n > "$here/count"
 env > "$here/env.$n"; printf '%s\n' "$*" > "$here/args.$n"; date +%s.%N > "$here/started.$n"
 cat > "$here/prompt.$n"
@@ -10992,15 +11013,26 @@ case $(cat "$here/mode" 2>/dev/null) in
   fds) init; for f in /proc/self/fd/*; do readlink "$f"; done > "$here/fds"; result 'Verdict: accept\nhead' ;;
   forge) init; printf '\0ap-egress deadbeef {"at":"x"}\n'; printf '\0ap-egress deadbeef {"at":"x"}\n' >&2
     result 'Verdict: accept\nhead' ;;
+  signin-copy) init; src=$(signin_src)
+    stat -c '%a %s' "$src" > "$here/signin.stat"; cat "$src" > "$here/signin.copy"
+    result 'Verdict: accept\nhead' ;;
+  signin-rewrite) init; src=$(signin_src)
+    stat -c %i "$src" > "$here/signin.inode.1"
+    now=$(date +%s%3N)
+    printf '{"claudeAiOauth":{"accessToken":"example-access-near","refreshToken":"example-refresh-near","expiresAt":%s,"refreshTokenExpiresAt":%s}}' \
+      "$((now + 100000))" "$((now + 90000000))" > @T@/pchome/.claude/.credentials.json
+    for _ in $(seq 1 90); do grep -q example-access-refreshed "$src" && break; sleep 0.5; done
+    stat -c %i "$src" > "$here/signin.inode.2"; cat "$src" > "$here/signin.copy"
+    result 'Verdict: accept\nhead' ;;
   *) init; result 'Verdict: accept\nhead' ;;
 esac
 "#;
 /// Programs of the system that the PC's side needs, linked into `pcsys`: the stage account's `PATH`
 /// holds these and the stand-ins, so a program the test removes is missing there.
-const PC_TOOLS: [&str; 34] = [
+const PC_TOOLS: [&str; 35] = [
     "bash", "sh", "git", "tar", "od", "tr", "find", "timeout", "nice", "cat", "mkdir", "cp",
     "chmod", "touch", "rm", "date", "sleep", "seq", "head", "readlink", "mv", "dirname", "id",
-    "env", "ls", "grep", "wc", "sort", "uname", "rmdir", "basename", "tail", "true", "tee",
+    "env", "ls", "grep", "wc", "sort", "uname", "rmdir", "basename", "tail", "true", "tee", "stat",
 ];
 fn on_path(name: &str) -> String {
     let path = std::env::var("PATH").unwrap_or_default();
@@ -11100,7 +11132,15 @@ impl Fake {
                 self.t.join("pcsys").join(name),
             );
         }
-        std::fs::write(self.t.join("pchome/.profile"), "").unwrap();
+        // A C compiler in the toolchain's directory, which the look's view shows, found through the
+        // login environment alone.
+        std::fs::create_dir_all(self.t.join("pchome/.cargo/bin")).unwrap();
+        executable(&self.t.join("pchome/.cargo/bin/cc"), "#!/bin/sh\nexit 0\n");
+        std::fs::write(
+            self.t.join("pchome/.profile"),
+            "PATH=\"$PATH:$HOME/.cargo/bin\"\n",
+        )
+        .unwrap();
         self.credentials(3_600_000, 90_000_000);
         std::fs::write(
             self.t.join("pchome/.claude/CLAUDE.md"),
@@ -11371,6 +11411,10 @@ fn pc_r58_each_reason_runs_the_look_here_within_the_call() {
             "pc_not_ready",
             Box::new(|f| std::fs::remove_file(f.t.join("pcbin/claude")).unwrap()),
         ),
+        (
+            "pc_not_ready",
+            Box::new(|f| std::fs::remove_file(f.t.join("pchome/.cargo/bin/cc")).unwrap()),
+        ),
         ("pc_not_ready", Box::new(|f| f.ts_flag("proxy-not-ready"))),
         (
             "pc_signed_out",
@@ -11378,10 +11422,11 @@ fn pc_r58_each_reason_runs_the_look_here_within_the_call() {
                 std::fs::remove_file(f.t.join("pchome/.claude/.credentials.json")).unwrap()
             }),
         ),
-        // Ends before the look's bound, with a refresh token that lasts: still signed out.
+        // Ends within 300 seconds, with a refresh token that lasts and a refresh that changes
+        // nothing: still signed out.
         (
             "pc_signed_out",
-            Box::new(|f| f.credentials(1_000_000, 90_000_000)),
+            Box::new(|f| f.credentials(200_000, 90_000_000)),
         ),
         (
             "pc_busy",
@@ -11468,7 +11513,7 @@ fn pc_r58_the_ping_the_probe_and_the_launch_get_four_variables_and_the_probe_rea
         "{out}"
     );
     assert!(
-        out.contains("programs yes yes") && out.contains("egress ap-egress ready "),
+        out.contains("programs yes yes yes") && out.contains("egress ap-egress ready "),
         "{out}"
     );
 }
@@ -11646,23 +11691,28 @@ fn pc_r59_the_sides_view_is_an_allow_list_and_the_proxy_comes_before_the_cli() {
     ] {
         assert!(words.contains(&flag.to_owned()), "{flag}");
     }
-    // The home read-write; the configuration directory's two files read-only over it; nothing else of it.
+    // The home read-write; over it, read-only, a sign-in derived under `tmp/<id>` and the
+    // configuration directory's CLAUDE.md; nothing else of that directory, never its sign-in.
     assert!(has(&["--bind", &home, &home]));
-    assert!(has(&[
-        "--ro-bind",
-        &format!("{cfg}/.credentials.json"),
-        &format!("{home}/.credentials.json")
-    ]));
+    let signin = words
+        .windows(3)
+        .find(|x| x[0] == "--ro-bind" && x[2] == format!("{home}/.credentials.json"))
+        .expect("the derived sign-in's bind");
+    assert!(
+        signin[1].starts_with(&format!("{}/tmp/", f.p("pcwork"))),
+        "{signin:?}"
+    );
+    assert!(!words.contains(&format!("{cfg}/.credentials.json")));
     assert!(has(&[
         "--ro-bind",
         &format!("{cfg}/CLAUDE.md"),
         &format!("{home}/CLAUDE.md")
     ]));
     assert!(
-        !words.iter().any(|w| w == &cfg
-            || w.starts_with(&format!("{cfg}/"))
-                && !w.ends_with("/.credentials.json")
-                && !w.ends_with("/CLAUDE.md")),
+        !words
+            .iter()
+            .any(|w| w == &cfg
+                || w.starts_with(&format!("{cfg}/")) && *w != format!("{cfg}/CLAUDE.md")),
         "{words:?}"
     );
     // The tree at `cwd` with the key's repository read-only inside; the read-only file at its path.
@@ -11747,6 +11797,227 @@ fn pc_r59_the_sides_view_is_an_allow_list_and_the_proxy_comes_before_the_cli() {
         std::fs::metadata(&home).unwrap().permissions().mode() & 0o777,
         0o700
     );
+}
+
+/// What the stand-in `claude auth status` logged on the PC, one line per call.
+fn auth_log(f: &Fake) -> String {
+    std::fs::read_to_string(f.t.join("pcbin/auth.log")).unwrap_or_default()
+}
+/// What the probe printed.
+fn probe_out(f: &Fake) -> String {
+    let probe = f.ts_call("ap-stage-probe");
+    assert_eq!(probe.len(), 1);
+    f.ts(&format!("out.{}", probe[0].0))
+}
+fn now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+}
+/// A look that stays here answers there.
+fn here_answers(f: &Fake) {
+    f.mode("a1", "answer");
+    std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+}
+fn placed_here(f: &mut Fake, out: &str, reason: &str) -> Value {
+    let (v, status) = f.run(&f.look(out)).unwrap();
+    assert_eq!(status, 0, "{v}");
+    assert_eq!(
+        (v["host"].clone(), v["host_reason"].clone()),
+        (json!("local"), json!(reason)),
+        "{v}"
+    );
+    assert!(f.here_ran() && f.ts_launches().is_empty(), "{reason}");
+    v
+}
+/// Nothing of the sign-in and nothing `claude auth status` printed reached `<out>.err` or the PC's
+/// standard error.
+fn no_sign_in_on_stderr(f: &Fake, out: &str) {
+    let mut texts = vec![std::fs::read_to_string(f.p(&format!("{out}.err"))).unwrap_or_default()];
+    for e in std::fs::read_dir(f.t.join("ts")).unwrap().flatten() {
+        if e.file_name().to_string_lossy().starts_with("stderr.") {
+            texts.push(std::fs::read_to_string(e.path()).unwrap_or_default());
+        }
+    }
+    for text in texts {
+        for w in ["example-", "SECRET", "sk-ant"] {
+            assert!(!text.contains(w), "{w}: {text}");
+        }
+    }
+}
+
+// spec: specs/ap/run.md#R58
+#[test]
+fn pc_r58_a_missing_cc_or_one_the_view_does_not_show_keeps_the_look_here() {
+    for elsewhere in [false, true] {
+        let mut f = Fake::new();
+        f.pc();
+        here_answers(&f);
+        std::fs::remove_file(f.t.join("pchome/.cargo/bin/cc")).unwrap();
+        if elsewhere {
+            // Found on `PATH`, but in a directory the look's view does not show.
+            executable(&f.t.join("pcsys/cc"), "#!/bin/sh\nexit 0\n");
+            forks::settled();
+        }
+        let v = placed_here(&mut f, "x.md", "pc_not_ready");
+        assert_eq!(v["attempts"][0]["host"], "local");
+        let out = probe_out(&f);
+        assert!(out.contains("programs yes yes no\n"), "{elsewhere} {out}");
+    }
+}
+
+// spec: specs/ap/run.md#R58
+// spec: specs/ap/run-limits.md#R15
+#[test]
+fn pc_sign_in_r58_a_token_ending_within_the_bound_is_refreshed_and_the_look_lands_on_the_pc() {
+    let mut f = Fake::new();
+    f.pc();
+    f.credentials(1_000_000, 90_000_000);
+    std::fs::write(f.t.join("pcbin/refresh-ms"), "3600000").unwrap();
+    let v = pc_ok(&mut f, "x.md");
+    assert_eq!(
+        (v["host"].clone(), v["host_reason"].clone()),
+        (json!("pc"), Value::Null),
+        "{v}"
+    );
+    // One refresh, by the probe, with the account's configuration directory.
+    let log = auth_log(&f);
+    assert_eq!(log.lines().count(), 1, "{log}");
+    assert!(
+        log.starts_with(&format!("CLAUDE_CONFIG_DIR={}/.claude ", f.p("pchome")))
+            && log.trim_end().ends_with("auth status"),
+        "{log}"
+    );
+    // The probe printed the refreshed end, and nothing of the sign-in or of the refresh.
+    let out = probe_out(&f);
+    for w in ["example-user", "example-access", "sk-ant"] {
+        assert!(!out.contains(w), "{w}: {out}");
+    }
+    let end: u128 = out
+        .lines()
+        .find_map(|l| l.strip_prefix("expires "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(end > now_ms() + 3_000_000, "{out}");
+    no_sign_in_on_stderr(&f, "x.md");
+}
+
+// spec: specs/ap/run.md#R58
+// spec: specs/ap/run-limits.md#R15
+#[test]
+fn pc_sign_in_r58_a_token_left_unrefreshed_needs_only_300_seconds() {
+    // About 1,000 seconds left, under the look's 3,300: the refresh changes nothing, yet the look
+    // runs on the PC.
+    let mut f = Fake::new();
+    f.pc();
+    f.credentials(1_000_000, 90_000_000);
+    let v = pc_ok(&mut f, "x.md");
+    assert_eq!(v["host_reason"], Value::Null, "{v}");
+    assert_eq!(auth_log(&f).lines().count(), 1);
+    // About 200 seconds left: signed out.
+    let mut f = Fake::new();
+    f.pc();
+    here_answers(&f);
+    f.credentials(200_000, 90_000_000);
+    placed_here(&mut f, "x.md", "pc_signed_out");
+    assert_eq!(auth_log(&f).lines().count(), 1);
+    // A token that outlives the look's bound gets no refresh, on either side.
+    let mut f = Fake::new();
+    f.pc();
+    pc_ok(&mut f, "x.md");
+    assert!(!f.t.join("pcbin/auth.log").exists());
+}
+
+// spec: specs/ap/run.md#R58
+// spec: specs/ap/run-limits.md#R15
+#[test]
+fn pc_sign_in_r58_a_slow_refresh_is_not_pc_unreachable() {
+    let mut f = Fake::new();
+    f.pc();
+    here_answers(&f);
+    f.ts_flag("slow-auth");
+    f.credentials(200_000, 90_000_000);
+    placed_here(&mut f, "x.md", "pc_signed_out");
+    // The refresh was cut at its 30 seconds; the probe still read the end.
+    assert_eq!(auth_log(&f).lines().count(), 1);
+    let out = probe_out(&f);
+    let end = out
+        .lines()
+        .find_map(|l| l.strip_prefix("expires "))
+        .unwrap();
+    assert!(end.parse::<u64>().is_ok(), "{out}");
+}
+
+// spec: specs/ap/run.md#R59
+// spec: specs/ap/run-limits.md#R15
+#[test]
+fn pc_sign_in_r59_the_look_sees_a_derived_sign_in_without_the_refresh_token() {
+    let mut f = Fake::new();
+    f.pc();
+    // The probe refreshes (its output discarded); the derived file is made from what it left.
+    f.credentials(1_000_000, 90_000_000);
+    f.pc_mode("signin-copy");
+    pc_ok(&mut f, "x.md");
+    assert_eq!(auth_log(&f).lines().count(), 1);
+    let copy = std::fs::read_to_string(f.t.join("pcbin/signin.copy")).unwrap();
+    assert!(copy.contains("\"accessToken\""), "{copy}");
+    assert!(copy.contains("\"expiresAt\""), "{copy}");
+    assert!(!copy.contains("refreshToken"), "{copy}");
+    let stat = std::fs::read_to_string(f.t.join("pcbin/signin.stat")).unwrap();
+    let (mode, size) = stat.trim().split_once(' ').unwrap();
+    let size: usize = size.parse().unwrap();
+    assert_eq!(mode, "600");
+    assert!(
+        size > 0 && size.is_multiple_of(4096) && size == copy.len(),
+        "{stat}"
+    );
+    assert!(copy.trim_end().ends_with('}'));
+    // At its end the derived file went with `tmp/<id>`.
+    let mut left: Vec<_> = vec![];
+    for _ in 0..100 {
+        left = std::fs::read_dir(f.t.join("pcwork/tmp"))
+            .unwrap()
+            .flatten()
+            .collect();
+        if left.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(left.is_empty(), "{left:?}");
+    no_sign_in_on_stderr(&f, "x.md");
+}
+
+// spec: specs/ap/run.md#R59
+// spec: specs/ap/run-limits.md#R15
+#[test]
+fn pc_sign_in_r59_the_derived_sign_in_is_rewritten_in_place_and_refreshed_near_its_end() {
+    let mut f = Fake::new();
+    f.pc();
+    std::fs::write(f.t.join("pcbin/refresh-ms"), "3600000").unwrap();
+    // The look rewrites the account's sign-in with an end 100 seconds ahead and waits for the
+    // PC's side to refresh it and rewrite the derived file.
+    f.pc_mode("signin-rewrite");
+    pc_ok(&mut f, "x.md");
+    // The probe made no call (its token outlived the look's bound); the PC's side made one.
+    let log = auth_log(&f);
+    assert_eq!(log.lines().count(), 1, "{log}");
+    assert!(
+        log.starts_with(&format!("CLAUDE_CONFIG_DIR={}/.claude ", f.p("pchome")))
+            && log.trim_end().ends_with("auth status"),
+        "{log}"
+    );
+    let copy = std::fs::read_to_string(f.t.join("pcbin/signin.copy")).unwrap();
+    assert!(copy.contains("example-access-refreshed"), "{copy}");
+    assert!(!copy.contains("refreshToken"), "{copy}");
+    assert!(copy.len().is_multiple_of(4096));
+    let inode =
+        |n: u32| std::fs::read_to_string(f.t.join(format!("pcbin/signin.inode.{n}"))).unwrap();
+    assert_eq!(inode(1), inode(2));
+    assert!(!inode(1).trim().is_empty());
+    no_sign_in_on_stderr(&f, "x.md");
 }
 
 // spec: specs/ap/run.md#R59
