@@ -331,7 +331,7 @@ pub enum Op {
 fn writes(cli: &Cli) -> bool {
     use crate::usage::Command::*;
     match crate::usage::resolve(&cli.command) {
-        Ok(SchemaInstall | Backup | Index | ActionApply | Serve) => true,
+        Ok(SchemaInstall | Backup | StoreConvert | Index | ActionApply | Serve) => true,
         Ok(Render) => cli.render_options.contains_key("--write"),
         _ => false,
     }
@@ -443,6 +443,24 @@ fn dispatch(cli: &Cli, stdin: impl Read, ctx: &Context) -> Result<Answer, Failur
         Describe => execute(Op::Describe, &read_request(stdin)?, ctx),
         Get => execute(Op::Get, &read_request(stdin)?, ctx),
         Backup => backup(ctx, &BackupRequest::default()),
+        StoreConvert => {
+            if !cli.store_given {
+                return Err(crate::usage::invalid(
+                    "--store",
+                    "store convert requires --store PATH, a copy of the store",
+                )
+                .into());
+            }
+            let Some(target) = cli.command.get(2) else {
+                return Err(invalid_argument("DIR").into());
+            };
+            crate::convert::convert(
+                ctx,
+                &crate::convert::ConvertRequest {
+                    target: PathBuf::from(target),
+                },
+            )
+        }
         Index => {
             let request = if cli.sources.is_empty() {
                 json!({"op":"index"})
