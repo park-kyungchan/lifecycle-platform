@@ -1289,6 +1289,78 @@ fn r13_the_cpu_limit_and_the_load_outside_the_slice() {
     assert!(!w.reads.borrow().iter().any(|r| r == "/proc/stat"));
 }
 
+// spec: specs/ap/work.md#R13
+#[test]
+fn r13_a_start_waits_while_the_slice_is_full() {
+    let answer_keys = |v: &Value| -> BTreeSet<String> { v.as_object().unwrap().keys().cloned().collect() };
+    let members: BTreeSet<String> = [
+        "started",
+        "cut",
+        "not_restarted",
+        "waiting",
+        "in_flight",
+        "busy",
+        "outside",
+        "runs",
+    ]
+    .map(str::to_owned)
+    .into();
+    // The defaults (ceiling 170, margin 5) and four CPUs: the slice may use 170 - 5 x 4 = 150.
+    let quota = json!({ "slice": SLICE });
+    let mut w = W::new();
+    w.policy_with(json!({ "quota": quota }));
+    w.ready("a", &["a/**"], 1);
+    w.load(4, 50, 165);
+    let v = w.ok();
+    assert_eq!(v["started"], json!([]));
+    assert_eq!(waiting(&v), pairs(&[("a", "cpu slice full")]));
+    assert_eq!(w.notes(), pairs(&[("a", "cpu slice full")]));
+    assert!(w.calls_of("systemd-run").is_empty());
+    assert_eq!(answer_keys(&v), members);
+    assert_eq!(
+        (v["busy"].clone(), v["outside"].clone()),
+        (json!(50), json!(35))
+    );
+    // The next pass with the same reading notes nothing: the text holds no reading.
+    w.load(4, 50, 165);
+    w.reset();
+    let v = w.ok();
+    assert_eq!(waiting(&v), pairs(&[("a", "cpu slice full")]));
+    assert!(w.notes().is_empty());
+    // Equal to the ceiling less the margin: the start.
+    let mut w = W::new();
+    w.policy_with(json!({ "quota": quota }));
+    w.ready("a", &["a/**"], 1);
+    w.load(4, 50, 150);
+    let v = w.ok();
+    assert_eq!(keys(&v["started"]), ["a"]);
+    assert_eq!(v["waiting"], json!([]));
+    assert_eq!(answer_keys(&v), members);
+    // A ceiling of 100 with no margin: 101 waits.
+    let mut w = W::new();
+    w.policy_with(json!({"quota": {"slice": SLICE, "ceiling": 100, "margin": 0}}));
+    w.ready("a", &["a/**"], 1);
+    w.load(4, 50, 101);
+    let v = w.ok();
+    assert_eq!(v["started"], json!([]));
+    assert_eq!(waiting(&v), pairs(&[("a", "cpu slice full")]));
+    // A merge candidate under a full slice starts, with no reading.
+    let head = "a".repeat(40);
+    let mut w = W::new();
+    w.policy_with(json!({ "quota": quota }));
+    w.put("m", accepted("plain", &head, None));
+    w.load(4, 50, 165);
+    let v = w.ok();
+    assert_eq!(keys(&v["started"]), ["m"]);
+    assert_eq!(v["waiting"], json!([]));
+    assert_eq!(stat_reads(&w), 0);
+    assert_eq!(
+        (v["busy"].clone(), v["outside"].clone()),
+        (Value::Null, Value::Null)
+    );
+    assert_eq!(answer_keys(&v), members);
+}
+
 // spec: specs/ap/work.md#R14
 #[test]
 fn r14_the_start_clears_waits_on_writes_started_and_runs_the_unit() {
@@ -1659,6 +1731,7 @@ fn r21_the_timer_and_its_service() {
         "Environment=HOME=/root",
         "Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin",
         "TimeoutStartSec=300",
+        "CPUQuota=20%",
     ] {
         assert!(lines.contains(&line), "{line}");
     }
@@ -2061,6 +2134,56 @@ fn r24_the_writers_of_the_pages() {
         json!({"writer": {"model": "opus", "effort": "high", "permission_mode": "auto"}}),
     );
     assert_eq!(w.refused(), ("invalid_input@policy".into(), 2));
+}
+
+// spec: specs/ap/work.md#R24
+#[test]
+fn r24_each_dependency_and_each_units_reviews_are_read_once_a_pass() {
+    let mut w = W::new();
+    w.writers(8);
+    // A dependency of three drafts of two intents: a draft with a page that is accepted.
+    w.draft("d0", "i1", 0, &[], &["a/**"]);
+    w.set(
+        "d0",
+        json!({"acceptance": [{"check": "true", "kind": "invariant"}]}),
+    );
+    w.accept_page("rv-d0", "d0");
+    w.draft("x1", "i1", 1, &["d0"], &["a/**"]);
+    w.draft("x2", "i1", 2, &["d0"], &["a/**"]);
+    w.draft("y1", "i2", 3, &["d0"], &["a/**"]);
+    // Drafts that can be no candidate: one with a page, one with an empty write set.
+    for (dep, at) in [("m1", 0), ("m3", 0)] {
+        w.draft(dep, "i9", at, &[], &["x/**"]);
+        w.set(dep, json!({"state": "merged"}));
+    }
+    w.draft("z1", "i1", 4, &["m1"], &["a/**"]);
+    w.set(
+        "z1",
+        json!({"acceptance": [{"check": "true", "kind": "invariant"}]}),
+    );
+    w.draft("z3", "i1", 5, &["m3"], &[]);
+    let v = w.ok();
+    assert_eq!(
+        v["pages"],
+        json!({"started": ["x1", "x2", "y1"], "not_restarted": [], "waiting": [], "in_flight": []})
+    );
+    let gets = w.gets();
+    assert_eq!(gets.iter().filter(|k| *k == "d0").count(), 1, "{gets:?}");
+    assert!(!gets.iter().any(|k| k == "m1" || k == "m3"), "{gets:?}");
+    let rendered: Vec<String> = w
+        .calls
+        .borrow()
+        .iter()
+        .filter(|c| c.0 == "ont" && c.1[0] == "render")
+        .map(|c| {
+            assert_eq!(c.2["view"], "reviews_of_unit");
+            c.2["args"]["unit"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    let named: BTreeSet<&String> = rendered.iter().collect();
+    assert_eq!(named.len(), rendered.len(), "{rendered:?}");
+    assert!(rendered.iter().any(|k| k == "d0"), "{rendered:?}");
+    assert!(!rendered.iter().any(|k| k == "z1" || k == "z3"), "{rendered:?}");
 }
 
 // spec: specs/ap/work.md#R25
