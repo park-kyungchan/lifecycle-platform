@@ -3,7 +3,7 @@
 # <seconds> <command>... Once the command's exit status is known it is the last thing written: one line
 # NUL `ap-check <nonce> <status> <MB>` on standard error, <MB> the lowest MemAvailable of this Linux
 # while the command ran, `-` where no command ran. Without that line the caller counts the call lost.
-# Before the command, a step fetches the dependencies of a tree with Cargo.toml and Cargo.lock (R18).
+# Before the command, a step fetches the dependencies of the tree's Cargo.lock, then of engine/Cargo.lock (R18).
 work=$1 key=$2 nonce=$3 limit=$4
 shift 4
 start=$(date +%s)
@@ -120,14 +120,15 @@ view+=(--dev /dev --proc /proc --bind "$tmp" /tmp)
 # One namespace each for the user (uid 0) and the processes, ended with the sandbox.
 ns=(--unshare-user --uid 0 --gid 0 --unshare-pid --die-with-parent --new-session)
 
-# The dependencies (R18): `cargo fetch` of the tree's lock file before the command, which has no
-# network. It reads the tree as data and runs none of its code: started outside the tree, so that
-# no .cargo/config.toml or rust-toolchain.toml of the tree chooses a program, a toolchain or a
-# source; in a sandbox of the view above with the PC's network, the cargo home writable, the tree
-# read-only, no target directory, and the file /etc/resolv.conf resolves to where that lies outside
-# /etc. Its outputs go to standard error. The bound ending it ends the call; a failure otherwise is
-# the PC's side failing before the command: no status line, so the call is lost and runs there.
-if [ -f "$tree/Cargo.toml" ] && [ ! -L "$tree/Cargo.toml" ] && [ -f "$tree/Cargo.lock" ] && [ ! -L "$tree/Cargo.lock" ]; then
+# The dependencies (R18): `cargo fetch` of a lock file of the tree before the command, which has no
+# network; fetch <manifest> is one step. It reads the tree as data and runs none of its code: started
+# outside the tree, so that no .cargo/config.toml or rust-toolchain.toml of the tree chooses a
+# program, a toolchain or a source; in a sandbox of the view above with the PC's network, the cargo
+# home writable, the tree read-only, no target directory, and the file /etc/resolv.conf resolves to
+# where that lies outside /etc. Its outputs go to standard error. The bound ending it ends the call; a
+# failure otherwise is the PC's side failing before the command: no status line, so the call is lost
+# and runs there. The root's step first, then the one of the engine's own workspace, engine/.
+fetch() {
   resolv=()
   r=$(readlink -f /etc/resolv.conf 2>/dev/null) || r=
   case $r in /etc/* | '') ;; /*) [ ! -f "$r" ] || resolv=(--ro-bind "$r" "$r") ;; esac
@@ -136,12 +137,20 @@ if [ -f "$tree/Cargo.toml" ] && [ ! -L "$tree/Cargo.toml" ] && [ -f "$tree/Cargo
   timeout -k 10 "$left" nice -n 10 bwrap "${ns[@]}" "${view[@]}" ${resolv[@]+"${resolv[@]}"} \
     --ro-bind "$tree" "$tree" --ro-bind "$repo" "$tree/.git" --bind "$home" "$home" --remount-ro / \
     --setenv CARGO_HOME "$home" --setenv TMPDIR /tmp --unsetenv CARGO_NET_OFFLINE --unsetenv CARGO_TARGET_DIR \
-    --chdir /tmp -- cargo fetch --locked --manifest-path "$tree/Cargo.toml" </dev/null >&2
+    --chdir /tmp -- cargo fetch --locked --manifest-path "$1" </dev/null >&2
   fetched=$?
   if [ "$fetched" -ne 0 ]; then
     case $fetched in 124 | 137) [ $(($(date +%s) - start)) -lt "$limit" ] || out_of_time ;; esac
     say "fetch"; exit 3
   fi
+}
+if [ -f "$tree/Cargo.toml" ] && [ ! -L "$tree/Cargo.toml" ] && [ -f "$tree/Cargo.lock" ] && [ ! -L "$tree/Cargo.lock" ]; then
+  fetch "$tree/Cargo.toml"
+fi
+if [ -d "$tree/engine" ] && [ ! -L "$tree/engine" ] &&
+  [ -f "$tree/engine/Cargo.toml" ] && [ ! -L "$tree/engine/Cargo.toml" ] &&
+  [ -f "$tree/engine/Cargo.lock" ] && [ ! -L "$tree/engine/Cargo.lock" ]; then
+  fetch "$tree/engine/Cargo.toml"
 fi
 
 # The memory while the command runs (R11): MemAvailable of this Linux in kB, read here, outside the

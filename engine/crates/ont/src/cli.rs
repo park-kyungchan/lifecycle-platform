@@ -47,7 +47,8 @@ pub fn parse_request<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, Re
 struct Cli {
     store: PathBuf,
     store_given: bool,
-    /// `--sql-store DIR`: `get`, `search` and `around` read the second core.
+    /// `--sql-store DIR`: `get`, `search`, `around`, `aggregate` and `log`
+    /// read the second core.
     sql_store: Option<PathBuf>,
     now: Option<u64>,
     version: bool,
@@ -270,14 +271,16 @@ pub fn execute(op: Op, request: &[u8], ctx: &Context) -> Result<Answer, Failure>
     }
 }
 
-/// `get`, `search` and `around` on the second store core under `dir`
-/// (`specs/ont/read-sql.md` R2); any other operation is `invalid_argument` at
-/// `--sql-store`.
+/// `get`, `search`, `around`, `aggregate` and `log` on the second store core
+/// under `dir` (`specs/ont/read-sql.md` R2); any other operation is
+/// `invalid_argument` at `--sql-store`.
 pub fn execute_sql(op: Op, request: &[u8], ctx: &Context, dir: &Path) -> Result<Answer, Failure> {
     match op {
         Op::Get => crate::sql::get(ctx, request, dir),
         Op::Search => crate::sql::search(ctx, request, dir),
         Op::Around => crate::sql::around(ctx, request, dir),
+        Op::Aggregate => crate::sql::aggregate(ctx, request, dir),
+        Op::Log => crate::sql::log(ctx, request, dir),
         _ => Err(crate::usage::invalid(
             "--sql-store",
             "option must be used with its command listed by ont help",
@@ -391,6 +394,8 @@ fn dispatch(cli: &Cli, stdin: impl Read, ctx: &Context) -> Result<Answer, Failur
             Get => Op::Get,
             Search => Op::Search,
             Around => Op::Around,
+            Aggregate => Op::Aggregate,
+            Log => Op::Log,
             // `check_options` refused every other command above.
             _ => return Err(invalid_argument("--sql-store").into()),
         };

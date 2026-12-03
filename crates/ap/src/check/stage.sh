@@ -38,14 +38,19 @@ cli=("$@")
 [ "${cli[0]-}" = claude ] || bad "not the CLI"
 tree=$work/trees/$key repo=$work/repos/$key home=$work/homes/$session
 tmp=$work/tmp/$nonce in=$work/tmp/$nonce/in lines=$work/egress/$nonce.lines
-run= outside_pid=
+run= outside_pid= signin_pid=
 # Removes paths; a link is removed, never followed (find does not follow one, even as an argument).
 clean() { find "$@" -type d ! -perm -u=rwx -exec chmod u+rwx {} + 2>/dev/null; rm -rf -- "$@"; }
-# At the end: the proxy's outside part ends (it removes its socket), then the call's directories go; the
-# lines file stays for the fetch of the caller, which removes it.
+# At the end: the keeping of the derived sign-in ends, the proxy's outside part ends (it removes its
+# socket), then the call's directories go, the derived sign-in with them; the lines file stays for the
+# fetch of the caller, which removes it.
 finish() {
   # A hang-up or a stop during the cleanup does not cut it short.
   trap '' HUP TERM INT
+  if [ -n "$signin_pid" ]; then
+    kill -TERM "$signin_pid" 2>/dev/null
+    wait "$signin_pid" 2>/dev/null
+  fi
   if [ -n "$outside_pid" ]; then
     kill -TERM "$outside_pid" 2>/dev/null
     for _ in $(seq 1 150); do kill -0 "$outside_pid" 2>/dev/null || break; sleep 0.1; done
@@ -135,9 +140,10 @@ tar -x -p -C "$tree" -f "$in/tree.tar" || bad "files"
 g update-index -z --index-info < "$in/index-info" || bad "index"
 g update-index -q --refresh >/dev/null 2>&1
 
-# The look's home, where the CLI keeps its session (so an ask resumes in it), and the two files of the
-# account's Claude configuration directory it may read: its sign-in and its CLAUDE.md. A name the binds
-# cover is absent or a regular file, never a link: no look loads what another wrote.
+# The look's home, where the CLI keeps its session (so an ask resumes in it), and what it may read of
+# the account's Claude configuration directory: its CLAUDE.md, and a sign-in derived from the account's
+# (below). A name the binds cover is absent or a regular file, never a link: no look loads what another
+# wrote.
 [ ! -L "$home" ] || bad "home"
 [ -d "$home" ] || mkdir -m 0700 -- "$home" || bad "home"
 cfg=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
@@ -146,8 +152,8 @@ for f in .credentials.json CLAUDE.md; do
   if [ -e "$home/$f" ] || [ -L "$home/$f" ]; then
     [ -f "$home/$f" ] && [ ! -L "$home/$f" ] || bad "home"
   fi
-  if [ -f "$cfg/$f" ] && [ ! -L "$cfg/$f" ]; then credentials+=(--ro-bind "$cfg/$f" "$home/$f"); fi
 done
+if [ -f "$cfg/CLAUDE.md" ] && [ ! -L "$cfg/CLAUDE.md" ]; then credentials+=(--ro-bind "$cfg/CLAUDE.md" "$home/CLAUDE.md"); fi
 
 # What only this call knows, under a random name that is not the nonce: the look's scratch directory,
 # the directory of the proxy's socket, the directory of its `ap`, and copies of its read-only files.
@@ -243,6 +249,121 @@ system "$claude" || view+=(--ro-bind "$claude" "$claude")
 system "$python" || view+=(--ro-bind "$python" "$python")
 view+=(--dev /dev --proc /proc)
 ns=(--unshare-user --uid 0 --gid 0 --unshare-pid --unshare-net --die-with-parent --new-session)
+
+# The look's sign-in (specs/ap/run.md R59, as specs/ap/run-limits.md R15 makes its own): never the
+# account's .credentials.json, which holds the refresh token, but a file derived from it under tmp/<id>
+# (mode 0600, without refreshToken and refreshTokenExpiresAt, padded with spaces to a multiple of 4,096
+# bytes), read-only at <home>/.credentials.json. Every 30 seconds until the look's end, outside the
+# sandbox, the account's own `claude auth status` runs when the token ends within 210 seconds (at most
+# once in 60 seconds), and the derived file is rewritten in place when it differs: the same inode, never
+# a rename, which a read-only bind of one file would not show. The program prints nothing of the file but
+# the number `expiresAt`; neither it nor `claude auth status` writes to standard error or the lines file.
+signin='import json, math, os, sys
+
+LIMIT = 65536
+BLOCK = 4096
+
+
+def source(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        data = b""
+        while len(data) <= LIMIT:
+            part = os.read(fd, LIMIT + 1 - len(data))
+            if not part:
+                break
+            data += part
+    finally:
+        os.close(fd)
+    if len(data) > LIMIT:
+        raise ValueError
+    whole = json.loads(data)
+    oauth = whole.get("claudeAiOauth") if isinstance(whole, dict) else None
+    token = oauth.get("accessToken") if isinstance(oauth, dict) else None
+    if not isinstance(token, str) or not token:
+        raise ValueError
+    return whole, oauth
+
+
+def derived(whole, oauth):
+    kept = {k: v for k, v in oauth.items() if k not in ("refreshToken", "refreshTokenExpiresAt")}
+    text = json.dumps({**whole, "claudeAiOauth": kept}, separators=(",", ":"), ensure_ascii=False).encode()
+    return text + b" " * (-len(text) % BLOCK)
+
+
+def write_all(fd, text):
+    done = 0
+    while done < len(text):
+        done += os.write(fd, text[done:])
+
+
+def main():
+    word = sys.argv[1]
+    whole, oauth = source(sys.argv[2])
+    if word == "expires":
+        v = oauth.get("expiresAt")
+        ok = isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+        print(int(v) if ok else "-")
+        return 0
+    text = derived(whole, oauth)
+    if word == "new":
+        fd = os.open(sys.argv[3], os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY | os.O_CLOEXEC, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            write_all(fd, text)
+        finally:
+            os.close(fd)
+        return 0
+    if word == "keep":
+        fd = os.open(sys.argv[3], os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            held = b""
+            while len(held) <= len(text):
+                part = os.read(fd, len(text) + 1 - len(held))
+                if not part:
+                    break
+                held += part
+            if held != text:
+                os.lseek(fd, 0, os.SEEK_SET)
+                write_all(fd, text)
+                if os.fstat(fd).st_size != len(text):
+                    os.ftruncate(fd, len(text))
+        finally:
+            os.close(fd)
+        return 0
+    return 2
+
+
+try:
+    sys.exit(main())
+except Exception:
+    sys.exit(1)
+'
+signin_at=0
+# The account's own refresh when the token ends within 210 seconds and none ran in the last 60.
+near_end() {
+  local e now
+  e=$("$python" -I -c "$signin" expires "$cfg/.credentials.json" </dev/null 2>/dev/null) || return 0
+  case ${e#-} in '' | *[!0-9]*) return 0 ;; esac
+  now=$(date +%s)
+  [ "$e" -le $((now * 1000 + 210000)) ] 2>/dev/null && [ $((now - signin_at)) -ge 60 ] || return 0
+  signin_at=$now
+  CLAUDE_CONFIG_DIR="$cfg" timeout 30 "$claude" auth status </dev/null >/dev/null 2>&1
+  return 0
+}
+if [ -e "$cfg/.credentials.json" ] || [ -L "$cfg/.credentials.json" ]; then
+  near_end
+  "$python" -I -c "$signin" new "$cfg/.credentials.json" "$run/sign-in" </dev/null >/dev/null 2>&1 || bad "sign-in"
+  credentials=(--ro-bind "$run/sign-in" "$home/.credentials.json" ${credentials[@]+"${credentials[@]}"})
+  (
+    while sleep 30; do
+      [ "$(date +%s)" -le $((start + limit + 10)) ] && kill -0 $$ 2>/dev/null || break
+      near_end
+      "$python" -I -c "$signin" keep "$cfg/.credentials.json" "$run/sign-in" </dev/null >/dev/null 2>&1
+    done
+  ) </dev/null >/dev/null 2>&1 9>&- &
+  signin_pid=$!
+fi
 
 # The look's environment: the request's, then the settings of this script, so that they win.
 port=$((20000 + RANDOM % 40000))
