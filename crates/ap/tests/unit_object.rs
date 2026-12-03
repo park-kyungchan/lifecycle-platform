@@ -5690,3 +5690,64 @@ fn r60_neutral_session_env_precedence_ap_over_claude_over_agy() {
     .unwrap();
     assert_eq!(f.applies()[0]["session"], "flag-4");
 }
+
+// spec: specs/ap/unit.md#R62
+#[test]
+fn r62_a_fails_on_base_check_that_compares_the_commits_is_refused() {
+    let mut f = F::new();
+    yes(&mut f, &["add"], added("u-one"));
+    let one = |c: &str, k: &str| json!({"check": c, "kind": k});
+    for compares in [
+        "git diff --quiet \"$AP_BASE\" \"$AP_HEAD\"",
+        "git log --oneline ${AP_BASE}..${AP_HEAD} | grep -q .",
+    ] {
+        let checks = json!([one("true", "invariant"), one(compares, "fails_on_base")]);
+        for (op, r) in [
+            (
+                "add",
+                with(added("u-two"), json!({"acceptance": checks.clone()})),
+            ),
+            (
+                "amend",
+                with(
+                    writer("m"),
+                    json!({"unit": "u-one", "acceptance": checks.clone()}),
+                ),
+            ),
+        ] {
+            f.calls.clear();
+            let e = no(&mut f, &[op], r);
+            assert_eq!(
+                (e.code.as_str(), e.field.as_str(), &e.after),
+                ("invalid_input", "acceptance.1.kind", &None),
+                "{op} {compares}"
+            );
+            assert_eq!(
+                e.fields,
+                Some(json!([entry(
+                    "acceptance.1.kind",
+                    "compares_commits",
+                    None,
+                    None
+                )])),
+                "{op} {compares}"
+            );
+            assert!(f.applies().is_empty(), "{op}: nothing applied");
+        }
+    }
+    // The same check as an invariant, and a check that names only one commit, are admitted.
+    for checks in [
+        json!([one(
+            "git diff --quiet \"$AP_BASE\" \"$AP_HEAD\"",
+            "invariant"
+        )]),
+        json!([one("test \"$AP_HEAD\" != x", "fails_on_base")]),
+    ] {
+        let r = with(
+            writer(&format!("m-{}", f.calls.len())),
+            json!({"unit": "u-one", "acceptance": checks.clone()}),
+        );
+        yes(&mut f, &["amend"], r);
+        assert_eq!(f.unit("u-one")["acceptance"], checks);
+    }
+}

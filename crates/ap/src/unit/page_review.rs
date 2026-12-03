@@ -22,7 +22,7 @@ const EARLIER: &str =
     "## Earlier reports (claims of earlier reviewers; check them, do not trust them)";
 const CYCLE: &str = "These units depend on each other in a cycle:";
 const MEMBERS: &str =
-    "request_id agent session unit intent task reviewer resume earlier timeout_seconds";
+    "request_id agent session unit intent task reviewer resume earlier timeout_seconds again";
 const REVIEWER: [&str; 8] = [
     "runtime",
     "model",
@@ -178,7 +178,7 @@ pub fn key_form(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8), B
             reviews: Value::Null,
         })
     };
-    let form = super::key_arguments(argv, &["intent"]).map_err(refused)?;
+    let form = super::key_arguments(argv, &["intent", "again"]).map_err(refused)?;
     let (member, subject) = match (&form.key, form.named.get("intent")) {
         (Some(key), None) => ("unit", key),
         (None, Some(intent)) => ("intent", intent),
@@ -186,6 +186,10 @@ pub fn key_form(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8), B
     };
     let mut r = form.request(s).map_err(refused)?;
     r[member] = json!(subject);
+    // `--again <reason>` stands for the member `again` (R33), for both subjects.
+    if let Some(again) = form.named.get("again") {
+        r["again"] = json!(again);
+    }
     look(s, form.store.as_deref(), &r, "lead", true)
 }
 /// One call: the answer and its exit (0 `accept` or `repair`, 3 `abandoned`), or the refusal.
@@ -265,6 +269,10 @@ fn call(
         (None, Some(i)) => (false, key(i, "intent")?),
         _ => return Err(bad("intent")),
     };
+    // A look that names why it looks again is a look at a page's digest, not an intent's plan (R33).
+    if !page && r.get("again").is_some() {
+        return Err(bad("again"));
+    }
     let mut new = None;
     if let Some(which) = ending {
         key(&r[which], which)?;
@@ -299,7 +307,7 @@ fn call(
         (None, None) => Err(bad("stdin")),
     }
 }
-/// The members of a new look, checked before any call (R2 to R4, R8, R9).
+/// The members of a new look, checked before any call (R2 to R4, R8, R9, R33).
 struct New<'a> {
     task: Option<&'a str>,
     reviewer: Map<String, Value>,
@@ -308,6 +316,8 @@ struct New<'a> {
     timeout: u64,
     /// The key form: the call chooses `resume` or `earlier` once it has read the list (R32).
     chooses: bool,
+    /// Why the caller looks again at a digest that has a closed review (R33): one line of 1 to 600 bytes.
+    again: Option<&'a str>,
 }
 fn request(r: &Value) -> Result<New<'_>, Failure> {
     let task = r.get("task").map(|t| sized(t, "task", 512)).transpose()?;
@@ -335,6 +345,10 @@ fn request(r: &Value) -> Result<New<'_>, Failure> {
     if resume.is_some() && reviewer.contains_key("next_accounts") {
         return Err(bad("reviewer.next_accounts"));
     }
+    let again = r.get("again").map(|v| sized(v, "again", 600)).transpose()?;
+    if again.is_some_and(|a| a.contains(['\n', '\r'])) {
+        return Err(bad("again"));
+    }
     let timeout = match r.get("timeout_seconds") {
         None => TIMEOUT,
         Some(v) => v
@@ -349,6 +363,7 @@ fn request(r: &Value) -> Result<New<'_>, Failure> {
         earlier,
         timeout,
         chooses: false,
+        again,
     })
 }
 /// The accounts of the first key present among `<runtime>/reviewer`, `<runtime>/<model>` and
@@ -586,6 +601,24 @@ fn look_at(
     };
     let (revision, subject) = read?.ok_or_else(|| error(unknown, look.member()))?;
     let list = reviews_of(s, look, trace)?;
+    // A page's digest that a closed review already judged is not looked at again unless the caller
+    // names why: refused before the fetch, the checks on the base, the prompt and the session (R33).
+    if look.page && new.again.is_none() {
+        let head = render::page_digest(look.key, &subject);
+        let judged = list.iter().rev().find(|(_, v)| {
+            v["status"] == "closed"
+                && (v["verdict"] == "accept" || v["verdict"] == "repair")
+                && v["head"] == head.as_str()
+        });
+        if let Some((k, v)) = judged {
+            return Err(fail(
+                "already_reviewed",
+                "unit",
+                json!({"review": k, "verdict": v["verdict"], "report": v["report"],
+                    "closed_at": v["closed_at"]}),
+            ));
+        }
+    }
     // The key form's choice, from the list as read here (R32).
     let chosen = new.chooses.then(|| chosen(s, look, &list, reviews));
     let (resume, earlier_keys): (Option<&str>, Vec<&str>) = match &chosen {
@@ -780,6 +813,10 @@ fn look_at(
     }
     if !earlier.is_empty() {
         text.push_str(&format!("\n{EARLIER}\n\n{earlier}"));
+    }
+    // Why the caller looks again, after the frames and the earlier reports (R33).
+    if let Some(again) = new.again {
+        text.push_str(&format!("\n## Again\n\n{again}\n"));
     }
     // The pages of a page's dependencies: the stage reads no store (R6).
     if look.page {
