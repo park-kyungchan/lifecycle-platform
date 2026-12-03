@@ -7997,7 +7997,10 @@ fn r53_the_run_sets_gc_pack_refs_false_before_it_writes_the_branch() {
     git(&clone, &["branch", &format!("unit/{KEY}"), "main"]);
     f.stopped("branch_in_use");
     assert_eq!(git(&clone, &PACK_READ), "false");
-    assert_eq!(f.calls.iter().filter(|c| git_ends(c, &PACK_WRITE)).count(), 1);
+    assert_eq!(
+        f.calls.iter().filter(|c| git_ends(c, &PACK_WRITE)).count(),
+        1
+    );
 
     // Another write holding the clone's config lock: the run reads once more, then stops before
     // any worktree is made.
