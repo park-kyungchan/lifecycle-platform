@@ -7937,3 +7937,122 @@ fn r52_key_form_of_approve_reads_no_standard_input_and_reject_has_none() {
         "{help}"
     );
 }
+
+/// Whether `c` is a call of `git` whose words end in `tail`.
+fn git_ends(c: &(String, Vec<String>, Value), tail: &[&str]) -> bool {
+    c.0 == "git" && c.1.len() >= tail.len() && c.1[c.1.len() - tail.len()..] == *tail
+}
+const PACK_READ: [&str; 4] = ["config", "--local", "--get", "gc.packRefs"];
+const PACK_WRITE: [&str; 4] = ["config", "--local", "gc.packRefs", "false"];
+
+// spec: specs/ap/unit-run.md#R53
+#[test]
+fn r53_the_run_sets_gc_pack_refs_false_before_it_writes_the_branch() {
+    // A clone with no `gc.packRefs`: a run that reaches the implementer leaves it `false`, written
+    // with R39's words before the worktree is made.
+    let mut f = F::new();
+    let clone = f.t.join("clone");
+    f.set_unit(json!({"class": "contract"}));
+    f.steps(&["implement", "accept"]);
+    let (a, _) = f.ok();
+    assert_eq!(
+        (a["state"].as_str(), a["waits_for"].as_str()),
+        (Some("accepted"), Some("approve")),
+        "{a}"
+    );
+    assert!(f.launches >= 1);
+    assert_eq!(git(&clone, &PACK_READ), "false");
+    let write = f.first(|c| git_ends(c, &PACK_WRITE)).unwrap();
+    let words = &f.calls[write].1;
+    let at = words.iter().position(|w| w == "config").unwrap();
+    assert!(at >= 4 && words[at - 4..at] == SAFE, "{words:?}");
+    let add = f
+        .first(|c| c.0 == "git" && c.1.windows(2).any(|w| w == ["worktree", "add"]))
+        .unwrap();
+    assert!(write < add, "{write} {add}");
+    let read = f.first(|c| git_ends(c, &PACK_READ)).unwrap();
+    assert!(read < write);
+    // A second call of the same unit, now accepted: one read, no write.
+    let from = f.calls.len();
+    let (a, _) = f.ok();
+    assert_eq!(a["state"], "accepted", "{a}");
+    let later = &f.calls[from..];
+    assert_eq!(later.iter().filter(|c| git_ends(c, &PACK_READ)).count(), 1);
+    assert!(!later.iter().any(|c| git_ends(c, &PACK_WRITE)));
+    // A merged or dropped unit's call is its cleanup alone: no `config` call.
+    for state in ["merged", "dropped"] {
+        f.set_unit(json!({"state": state}));
+        let from = f.calls.len();
+        f.ok();
+        let config = f.calls[from..]
+            .iter()
+            .any(|c| c.0 == "git" && c.1.iter().any(|w| w == "config"));
+        assert!(!config, "{state}");
+    }
+
+    // A clone with `gc.packRefs` true set locally ends `false`.
+    let mut f = F::new();
+    let clone = f.t.join("clone");
+    git(&clone, &["config", "--local", "gc.packRefs", "true"]);
+    git(&clone, &["branch", &format!("unit/{KEY}"), "main"]);
+    f.stopped("branch_in_use");
+    assert_eq!(git(&clone, &PACK_READ), "false");
+    assert_eq!(
+        f.calls.iter().filter(|c| git_ends(c, &PACK_WRITE)).count(),
+        1
+    );
+
+    // Another write holding the clone's config lock: the run reads once more, then stops before
+    // any worktree is made.
+    let mut f = F::new();
+    let clone = f.t.join("clone");
+    let lock = clone.join(".git/config.lock");
+    std::fs::write(&lock, "").unwrap();
+    let a = f.stopped("git_failed");
+    assert_eq!(a["stop_detail"], "config gc.packRefs", "{a}");
+    assert_eq!(f.unit()["stop_detail"], "config gc.packRefs");
+    let reads = f.calls.iter().filter(|c| git_ends(c, &PACK_READ)).count();
+    let writes = f.calls.iter().filter(|c| git_ends(c, &PACK_WRITE)).count();
+    assert_eq!((reads, writes), (2, 1));
+    let add = f.first(|c| c.0 == "git" && c.1.windows(2).any(|w| w == ["worktree", "add"]));
+    assert!(add.is_none());
+    assert_eq!(f.launches, 0);
+    std::fs::remove_file(&lock).unwrap();
+    // Once the lock is gone, the stopped unit is taken back and the value written.
+    f.steps(&["implement", "accept"]);
+    assert_eq!(f.ok().0["state"], "merged");
+    assert_eq!(git(&clone, &PACK_READ), "false");
+    assert_eq!(f.bodies("resume_unit").len(), 1);
+}
+
+// spec: specs/ap/unit-run.md#R53
+#[test]
+fn r53_a_gc_in_the_clone_leaves_the_loose_branch_ref_and_its_directory() {
+    use std::os::unix::fs::MetadataExt;
+    // After a run made the worktree and the branch, a gc keeps the ref's directory and loose ref.
+    let mut f = F::new();
+    f.steps(&["implement", "repair", "nothing"]);
+    f.stopped("repair_refused");
+    let clone = f.t.join("clone");
+    let holder = clone.join(".git/refs/heads/unit");
+    let loose = holder.join(KEY);
+    assert!(loose.symlink_metadata().unwrap().file_type().is_file());
+    let before = holder.symlink_metadata().unwrap();
+    assert!(before.file_type().is_dir());
+    git(&clone, &["gc", "--quiet"]);
+    let after = holder.symlink_metadata().unwrap();
+    assert!(after.file_type().is_dir());
+    assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+    assert!(loose.symlink_metadata().unwrap().file_type().is_file());
+    // The control: a gc that packs refs removes the directory a handle holds open.
+    let f = F::new();
+    let clone = f.t.join("clone");
+    git(&clone, &["branch", "unit/x"]);
+    let holder = clone.join(".git/refs/heads/unit");
+    let held = std::fs::File::open(&holder).unwrap();
+    assert!(held.metadata().unwrap().nlink() >= 2);
+    git(&clone, &["-c", "gc.packRefs=true", "gc", "--quiet"]);
+    assert_eq!(held.metadata().unwrap().nlink(), 0);
+    let x = holder.join("x").symlink_metadata();
+    assert!(!x.is_ok_and(|m| m.file_type().is_file()));
+}
