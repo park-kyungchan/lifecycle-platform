@@ -4,6 +4,7 @@
 //! the worktree's state.
 use crate::host::{Answer as Reply, Failure, Host, System, digest, fail, new_session_id};
 use crate::run::stamp;
+use crate::unit::drive::{SKIPS, SkipRow, skip_rows};
 use crate::{door, work};
 use serde_json::{Value, json};
 use std::{
@@ -1401,17 +1402,34 @@ fn append(ctx: &Ctx, line: &Value) {
 }
 
 /// How the door ended a call it was asked for (`specs/ap/door.md` R4): the PC ran the command and
-/// this is its exit status, or the call is the stage's to run here, for this reason.
+/// this is its exit status; or the PC's whole check exited 0 and these met `vps` rows are owed, their
+/// `how` lines the stage's to run here (R27); or the call is the stage's to run here, for this reason.
 pub(crate) enum Ended {
     Exit(i32),
+    Owed(Vec<Owed>),
     Here(&'static str),
+}
+/// What the reading of R27 found: nothing to owe (no reading, or no met `vps` row), a table not of
+/// its form (the whole check runs here), or the met rows.
+enum Skips {
+    No,
+    Here,
+    Owed(Vec<Owed>),
+}
+/// One `how` line a green whole check on the PC leaves owed (R27): the ids of the met `vps` rows
+/// whose `how` is this text, in the order of R27.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Owed {
+    pub ids: Vec<String>,
+    pub how: String,
 }
 /// The door's call for its stage's worktree (`specs/ap/door.md` R4): R2 to R4 and R19 of this
 /// file up to the placement, then the command on the PC with its row (R15), bound by `timeout`
 /// from `arrival`. Nothing of the worktree runs on this host. `served` says, once the PC answered,
 /// whether the request is still served: a request the door ended appends no row. The row carries
-/// the stage's run record and the head the stage sent (`door`). With `by_skips`, a whole check whose
-/// paths meet a `vps` row of `ci/skips.json` is the stage's to run here (R27).
+/// the stage's run record and the head the stage sent (`door`). With `by_skips`, a whole check is read
+/// against the `vps` rows of `ci/skips.json` (R27): a table not of its form makes it the stage's to
+/// run here; met rows, after an exit 0 on the PC, are owed, their `how` lines the stage's to run here.
 pub(crate) fn for_door(
     ctx: &Ctx,
     call: &Call,
@@ -1431,7 +1449,12 @@ pub(crate) fn for_door(
         Err(f) => return Ended::Here(f.code),
     };
     // R27: `whole` first, so a command that is not a whole check starts no git for this.
-    if by_skips && whole(&call.command) && skip_rows_here(ctx, &tree.dir) {
+    let owed = if by_skips && whole(&call.command) {
+        skip_reading(ctx, &tree.dir)
+    } else {
+        Skips::No
+    };
+    if let Skips::Here = owed {
         return Ended::Here("skip_rows_here");
     }
     let deadline = arrival + Duration::from_secs(call.timeout);
@@ -1461,20 +1484,24 @@ pub(crate) fn for_door(
                             Some(door),
                         );
                     }
-                    Ended::Exit(exit)
+                    // A green whole check that skipped a met `vps` row owes its `how` (R27).
+                    match owed {
+                        Skips::Owed(rows) if exit == 0 => Ended::Owed(rows),
+                        _ => Ended::Exit(exit),
+                    }
                 }
                 Err(()) => Ended::Here("pc_lost"),
             }
         }
     }
 }
-/// Whether the worktree at `dir` (the door's own resolved cwd) changes a path that a `vps` row of
-/// `ci/skips.json` covers, the rows of the base and of the worktree taken together (R27). The base is
-/// the merge base of `refs/remotes/origin/main` and `HEAD`; the paths are those of the worktree's
-/// files (through the index, which is not written) against it and the untracked ones. A table not of
-/// its form counts. Nothing of the worktree runs; no link at `ci` or `ci/skips.json` is followed.
-fn skip_rows_here(ctx: &Ctx, dir: &str) -> bool {
-    use crate::unit::drive::{SKIPS, SkipRow, skip_hits, skip_rows};
+/// The reading of R27 for the worktree at `dir` (the door's own resolved `cwd`): the `vps` rows of
+/// `ci/skips.json` whose covers meet a path the worktree changes, the rows of the base and of the
+/// worktree taken together. The base is the merge base of `refs/remotes/origin/main` and `HEAD`; the
+/// paths are those of the worktree's files (through the index, which is not written) against it and
+/// the untracked ones. `No` when there is no reading or no met row; `Here` when either table is not
+/// of its form. Nothing of the worktree runs; no link at `ci` or `ci/skips.json` is followed.
+fn skip_reading(ctx: &Ctx, dir: &str) -> Skips {
     let rev = |words: &[&str]| git(ctx, dir, words).and_then(line).filter(|h| is_hex(h));
     let Some(origin) = rev(&[
         "rev-parse",
@@ -1482,10 +1509,10 @@ fn skip_rows_here(ctx: &Ctx, dir: &str) -> bool {
         "--verify",
         "refs/remotes/origin/main^{commit}",
     ]) else {
-        return false;
+        return Skips::No;
     };
     let Some(base) = rev(&["merge-base", &origin, "HEAD"]) else {
-        return false;
+        return Skips::No;
     };
     let changed = git(
         ctx,
@@ -1506,7 +1533,7 @@ fn skip_rows_here(ctx: &Ctx, dir: &str) -> bool {
         &["ls-files", "-z", "--others", "--exclude-standard"],
     );
     let (Some(changed), Some(untracked)) = (changed, untracked) else {
-        return false;
+        return Skips::No;
     };
     let text = [
         String::from_utf8_lossy(&changed),
@@ -1515,10 +1542,10 @@ fn skip_rows_here(ctx: &Ctx, dir: &str) -> bool {
     .join("\0");
     let paths: Vec<&str> = text.split('\0').filter(|p| !p.is_empty()).collect();
     if paths.is_empty() {
-        return false;
+        return Skips::No;
     }
     // The rows at the base, as `ap unit run` reads a commit's (`specs/ap/unit-run.md` R49).
-    let at_base: Option<Vec<SkipRow>> =
+    let at_base: Option<Vec<(SkipRow, String)>> =
         match git(ctx, dir, &["ls-tree", "-z", &origin, "--", SKIPS]) {
             None => None,
             Some(listed) if listed.is_empty() => Some(vec![]),
@@ -1527,22 +1554,89 @@ fn skip_rows_here(ctx: &Ctx, dir: &str) -> bool {
             {
                 git(ctx, dir, &["show", &format!("{origin}:{SKIPS}")])
                     .and_then(|b| String::from_utf8(b).ok())
-                    .and_then(|text| skip_rows(&text))
+                    .and_then(|text| skip_table(&text))
             }
             Some(_) => None,
         };
     let at_tree = worktree_skip_rows(Path::new(dir));
-    match skip_hits(at_base, at_tree, &paths, &|r| r == "vps") {
-        Some(hits) => !hits.is_empty(),
-        None => true,
+    let (Some(at_base), Some(at_tree)) = (at_base, at_tree) else {
+        return Skips::Here;
+    };
+    let owed = met_rows(&at_base, &at_tree, &paths);
+    if owed.is_empty() {
+        Skips::No
+    } else {
+        Skips::Owed(owed)
     }
 }
-/// The rows of `<dir>/ci/skips.json` as the worktree's files hold them (R27): `ci` is opened as a
-/// directory without following a link, and `skips.json` relative to it without following a link
-/// and without blocking; none when either does not exist. `None` when `ci` is a link or not a
-/// directory, when the file is a link, a FIFO or any other file that is not a regular file, is
-/// larger than 1 MiB, or when its text is not of the form.
-fn worktree_skip_rows(dir: &Path) -> Option<Vec<crate::unit::drive::SkipRow>> {
+/// The rows of a text of `ci/skips.json` with their `how` lines (R23): `skip_rows` of the text, each
+/// row paired with the `how` of the row of the same index of the same text; `None` when the text is
+/// not of the form or any row does not match.
+fn skip_table(text: &str) -> Option<Vec<(SkipRow, String)>> {
+    let rows = skip_rows(text)?;
+    let table: Value = serde_json::from_str(text).ok()?;
+    let listed = table.get("rows")?.as_array()?;
+    if listed.len() != rows.len() {
+        return None;
+    }
+    rows.into_iter()
+        .zip(listed)
+        .map(|(row, r)| {
+            let id = r.get("id").and_then(Value::as_str)?;
+            let how = r.get("how").and_then(Value::as_str)?;
+            (id == row.0).then(|| (row, how.to_owned()))
+        })
+        .collect()
+}
+/// The met rows of R27, one entry per distinct `how`: an id counts when its `runs_on` is exactly
+/// `vps` in either table, with the covers of its rows in both, and is met when those covers meet a
+/// path. Its `how` is the worktree's row's when that row is `vps`, else the base's. The order is the
+/// worktree's ids in its order, then the ids only the base has, in its order; rows whose `how` is the
+/// same text are one entry at the place of the first.
+fn met_rows(base: &[(SkipRow, String)], tree: &[(SkipRow, String)], paths: &[&str]) -> Vec<Owed> {
+    let ids = (tree.iter()).map(|((id, _, _), _)| id).chain(
+        (base.iter())
+            .map(|((id, _, _), _)| id)
+            .filter(|id| !tree.iter().any(|((t, _, _), _)| t == *id)),
+    );
+    let mut owed: Vec<Owed> = vec![];
+    for id in ids {
+        let of_id =
+            |table: &'_ [(SkipRow, String)]| (table.iter()).find(|((i, _, _), _)| i == id).cloned();
+        let rows: Vec<(SkipRow, String)> =
+            [of_id(tree), of_id(base)].into_iter().flatten().collect();
+        if !rows.iter().any(|((_, runs_on, _), _)| runs_on == "vps") {
+            continue;
+        }
+        let covers: Vec<String> = (rows.iter())
+            .flat_map(|((_, _, c), _)| c.iter().cloned())
+            .collect();
+        if crate::review::outside(&covers, paths).len() >= paths.len() {
+            continue;
+        }
+        let how = match of_id(tree) {
+            Some(((_, runs_on, _), how)) if runs_on == "vps" => how,
+            _ => match of_id(base) {
+                Some((_, how)) => how,
+                None => continue,
+            },
+        };
+        match owed.iter_mut().find(|o| o.how == how) {
+            Some(o) => o.ids.push(id.clone()),
+            None => owed.push(Owed {
+                ids: vec![id.clone()],
+                how,
+            }),
+        }
+    }
+    owed
+}
+/// The rows of `<dir>/ci/skips.json` as the worktree's files hold them, with their `how` lines
+/// (R27): `ci` is opened as a directory without following a link, and `skips.json` relative to it
+/// without following a link and without blocking; none when either does not exist. `None` when `ci`
+/// is a link or not a directory, when the file is a link, a FIFO or any other file that is not a
+/// regular file, is larger than 1 MiB, or when its text is not of the form.
+fn worktree_skip_rows(dir: &Path) -> Option<Vec<(SkipRow, String)>> {
     use rustix::fs::{Mode, OFlags};
     use rustix::io::Errno;
     const MAX: u64 = 1 << 20;
@@ -1568,7 +1662,7 @@ fn worktree_skip_rows(dir: &Path) -> Option<Vec<crate::unit::drive::SkipRow>> {
     if bytes.len() as u64 > MAX {
         return None;
     }
-    crate::unit::drive::skip_rows(&String::from_utf8(bytes).ok()?)
+    skip_table(&String::from_utf8(bytes).ok()?)
 }
 pub fn cli(argv: &[OsString]) -> ExitCode {
     let start = SystemTime::now();
@@ -1590,7 +1684,7 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
     };
     // Inside a stage with limits the door is asked on every call, and every row is the door's (R20).
     if let Some(at) = std::env::var_os("AP_DOOR").filter(|v| !v.is_empty()) {
-        return under_door(Path::new(&at), &call, &tree, started, local);
+        return under_door(Path::new(&at), &call, &tree, (started, deadline), local);
     }
     let ctx = Ctx::own();
     let key = digest(tree.dir.as_bytes())[..16].to_owned();
@@ -1633,12 +1727,14 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
 /// nothing runs; or the command runs here, and when the door gave the call an id, the stage's
 /// report of it goes back in one `checked` request, from which the door appends the row. Both
 /// requests carry the head R2 read before the command ran. A verifier's (`ONT_ROLE`) whole check
-/// without a reason runs nothing here whatever the door answers, unless the door ran it.
+/// without a reason runs nothing here whatever the door answers, unless the door ran it. A green
+/// whole check on the PC that left owed rows runs each row's `how` here once, in order, within the
+/// call's deadline, each reported in a `checked` of its own (R27).
 fn under_door(
     at: &Path,
     call: &Call,
     tree: &Tree,
-    started: Instant,
+    (started, deadline): (Instant, Instant),
     local: impl Fn(&str) -> Ran,
 ) -> ExitCode {
     let mut request = json!({"door": 1, "verb": "check", "dir": tree.dir,
@@ -1667,6 +1763,26 @@ fn under_door(
         Some((door::Closing::Exit(exit), _)) => {
             return ExitCode::from(u8::try_from(exit).unwrap_or(1));
         }
+        Some((door::Closing::Owed(rows), _)) => {
+            // Every row runs, also after one failed; the exit is the first that is not 0 (R27).
+            let mut first = 0;
+            for row in &rows {
+                let begun = Instant::now();
+                say("check: on this host (skip_rows_owed)");
+                let how = Call {
+                    dir: call.dir.clone(),
+                    timeout: call.timeout,
+                    command: vec!["bash".into(), "-c".into(), row.how.clone()],
+                    reason: None,
+                };
+                let ran = here(&how, tree, deadline);
+                report(at, &row.call, &ran, seconds_of(begun.elapsed()), tree);
+                if first == 0 {
+                    first = ran.exit;
+                }
+            }
+            return ExitCode::from(u8::try_from(first).unwrap_or(1));
+        }
         Some((door::Closing::Refused(code, field), _)) if code == "reason_required" => {
             return refuse(&code, &field);
         }
@@ -1677,16 +1793,21 @@ fn under_door(
     };
     let ran = local(&reason);
     if let Some(id) = id {
-        let report = json!({"door": 1, "verb": "checked", "call": id,
-            "exit": ran.started.then_some(ran.exit),
-            "seconds": seconds_of(started.elapsed()),
-            "lock_wait_seconds": ran.lock_wait, "head": tree.head});
-        // A report the door does not take changes no exit status.
-        if door::ask(at, &report, |_, _| {}) != Some(door::Closing::Exit(0)) {
-            say("check: the door took no report of this call");
-        }
+        report(at, &id, &ran, seconds_of(started.elapsed()), tree);
     }
     ExitCode::from(u8::try_from(ran.exit).unwrap_or(1))
+}
+/// The stage's report of a call it ran here, one `checked` request (R20): the call, the exit status
+/// (null when the command did not start), the seconds, the wait of R5 and the head of R2. A report
+/// the door does not take is said and changes no exit status.
+fn report(at: &Path, id: &str, ran: &Ran, seconds: f64, tree: &Tree) {
+    let report = json!({"door": 1, "verb": "checked", "call": id,
+        "exit": ran.started.then_some(ran.exit),
+        "seconds": seconds,
+        "lock_wait_seconds": ran.lock_wait, "head": tree.head});
+    if door::ask(at, &report, |_, _| {}) != Some(door::Closing::Exit(0)) {
+        say("check: the door took no report of this call");
+    }
 }
 fn on_pc_line(probe: &Probe) -> String {
     format!(

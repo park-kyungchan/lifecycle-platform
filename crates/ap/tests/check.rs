@@ -13,10 +13,11 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::{BufRead, BufReader},
-    os::unix::fs::PermissionsExt,
+    io::{BufRead, BufReader, Write},
+    os::unix::{fs::PermissionsExt, net::UnixListener},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -2655,4 +2656,150 @@ fn r27_without_the_door_a_skip_row_changes_no_placement() {
     );
     let r = w.records().pop().unwrap();
     assert_eq!((&r["host"], &r["reason"]), (&"pc".into(), &Value::Null));
+}
+
+/// A fake door at `<root>/<name>`: its first connection gets one closing frame (tag 3, the length
+/// as u32 big-endian, `specs/ap/door.md` R2) holding `closing`, every later one `{"exit": 0}`. It
+/// keeps each request line, before it answers.
+fn fake_door(w: &World, name: &str, closing: &Value) -> (String, Arc<Mutex<Vec<Value>>>) {
+    let path = w.s(name);
+    let listener = UnixListener::bind(&path).unwrap();
+    let lines = Arc::new(Mutex::new(vec![]));
+    let kept = lines.clone();
+    let first = closing.to_string();
+    std::thread::spawn(move || {
+        for (n, stream) in listener.incoming().enumerate() {
+            let Ok(mut stream) = stream else {
+                return;
+            };
+            let mut line = String::new();
+            if BufReader::new(&stream).read_line(&mut line).is_err() {
+                continue;
+            }
+            kept.lock()
+                .unwrap()
+                .push(serde_json::from_str(&line).unwrap_or(Value::Null));
+            let body = match n {
+                0 => first.clone(),
+                _ => r#"{"exit": 0}"#.to_owned(),
+            };
+            let mut frame = vec![3u8];
+            frame.extend((body.len() as u32).to_be_bytes());
+            frame.extend(body.as_bytes());
+            let _ = stream.write_all(&frame);
+        }
+    });
+    (path, lines)
+}
+/// `ap check` with `args` as a stage's client of the door at `door`, of no role.
+fn door_client(w: &World, door: &str, args: &[&str]) -> Output {
+    let mut c = w.command(args);
+    c.env("AP_DOOR", door).env_remove("ONT_ROLE");
+    c.output().unwrap()
+}
+/// The worktree's check notes in `<root>/ran` that it ran, and exits 0.
+fn noting_check(w: &World) -> PathBuf {
+    let ran = w.p("ran");
+    write(
+        &w.repo.join("check"),
+        &format!("#!/bin/sh\necho ran >> {}\nexit 0\n", ran.display()),
+        0o755,
+    );
+    ran
+}
+
+// spec: specs/ap/check.md#R20
+// spec: specs/ap/check.md#R27
+#[test]
+fn r27_the_client_runs_each_owed_how_once_under_the_lock_and_reports_it() {
+    let w = World::new();
+    let d = w.dir();
+    let ran = noting_check(&w);
+    write(&w.p("build.lock"), "", 0o644);
+    let m = w.s("owed");
+    let calls = ["a".repeat(32), "b".repeat(32), "c".repeat(32)];
+    let closing = serde_json::json!({"exit": 0, "owed": [
+        {"ids": ["one", "uno"], "how": format!("echo one >> {m} && echo \"$CHECK_LOCKED\" >> {m}"), "call": calls[0]},
+        {"ids": ["two"], "how": format!("echo two >> {m}; exit 5"), "call": calls[1]},
+        {"ids": ["three"], "how": format!("echo three >> {m}"), "call": calls[2]},
+    ]});
+    let (door, lines) = fake_door(&w, "door", &closing);
+    let out = door_client(&w, &door, &[&d]);
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "check: on this host (skip_rows_owed)\n".repeat(3)
+    );
+    assert_eq!(fs::read_to_string(&m).unwrap(), "one\n1\ntwo\nthree\n");
+    assert!(!ran.exists());
+    let head = sh(&w.repo, "git rev-parse HEAD").trim().to_owned();
+    let lines = lines.lock().unwrap().clone();
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_eq!(lines[0]["verb"], "check");
+    for (line, (call, exit)) in lines[1..].iter().zip(calls.iter().zip([0, 5, 0])) {
+        assert_eq!(line["verb"], "checked", "{line}");
+        assert_eq!(line["call"], call.as_str(), "{line}");
+        assert_eq!(line["exit"], exit, "{line}");
+        assert_eq!(line["head"], head.as_str(), "{line}");
+        assert!(line["lock_wait_seconds"].is_number(), "{line}");
+        assert!(line["seconds"].as_f64().is_some_and(|s| s >= 0.0), "{line}");
+    }
+    assert!(!w.p("checks.jsonl").exists());
+}
+
+// spec: specs/ap/check.md#R27
+#[test]
+fn r27_an_owed_how_past_the_deadline_is_124_and_the_rest_do_not_start() {
+    let w = World::new();
+    let d = w.dir();
+    let file = w.p("written");
+    let closing = serde_json::json!({"exit": 0, "owed": [
+        {"ids": ["slow"], "how": "sleep 5", "call": "a".repeat(32)},
+        {"ids": ["late"], "how": format!(": > {}", file.display()), "call": "b".repeat(32)},
+    ]});
+    let (door, lines) = fake_door(&w, "door", &closing);
+    let start = Instant::now();
+    let out = door_client(&w, &door, &[&d, "--timeout", "2"]);
+    assert_eq!(out.status.code(), Some(124), "{out:?}");
+    assert!(start.elapsed() < Duration::from_secs(6));
+    assert!(!file.exists());
+    let lines = lines.lock().unwrap().clone();
+    let exits: Vec<&Value> = lines[1..].iter().map(|l| &l["exit"]).collect();
+    assert_eq!(exits, [&Value::from(124), &Value::Null], "{lines:?}");
+}
+
+// spec: specs/ap/check.md#R27
+#[test]
+fn r27_an_owed_closing_of_another_form_is_no_door() {
+    let w = World::new();
+    let d = w.dir();
+    let ran = noting_check(&w);
+    let m = w.s("owed");
+    let how = format!("echo how >> {m}");
+    let a = "a".repeat(32);
+    let entry = |call: &str| serde_json::json!({"ids": ["x"], "how": how, "call": call});
+    let mut more = entry(&a);
+    more["more"] = 1.into();
+    let cases = [
+        serde_json::json!({"exit": 3, "owed": [entry(&a)]}),
+        serde_json::json!({"exit": 0, "owed": []}),
+        serde_json::json!({"exit": 0, "owed": [more]}),
+        serde_json::json!({"exit": 0, "owed": [entry(&"1".repeat(31))]}),
+        serde_json::json!({"exit": 0, "owed": [entry(&a), entry(&a)]}),
+        serde_json::json!({"exit": 0, "owed": [{"ids": ["x"], "how": "", "call": a}]}),
+    ];
+    for (i, closing) in cases.iter().enumerate() {
+        let (door, lines) = fake_door(&w, &format!("door{i}"), closing);
+        let out = door_client(&w, &door, &[&d]);
+        assert_eq!(out.status.code(), Some(0), "{closing}: {out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "check: on this host (no_door)\n",
+            "{closing}"
+        );
+        let runs = fs::read_to_string(&ran).unwrap().lines().count();
+        assert_eq!(runs, i + 1, "{closing}");
+        assert!(!Path::new(&m).exists(), "{closing}");
+        assert_eq!(lines.lock().unwrap().len(), 1, "{closing}");
+    }
 }
