@@ -20,13 +20,13 @@ Who acts. Every step on the PC and in the tailnet's admin console is the user's,
 - **L2**: the reads `tailscale status`, `tailscale ping ap-checks`, `ss -H -ltn` and `tailscale serve status`. The Lead gives their output to the user, in a message and not in a file.
 - **L3**: the commands of the table in "The tailnet's rule" that start at the VPS (E1, E2, E3, E4, E7).
 - **L4**: the real run of "The real run".
-- **L5**: each time lifecycle-platform's engine pin (`ontology/ENGINE-PIN`) moves, until a program delivers the checks' toolchain into the account: the copy of the VPS's newly installed `/usr/local/bin/ont` to `/home/apcheck/.cargo/bin/ont`, its readback and its undo. The copy goes to a new file, the old one is kept beside it as `ont.before`, and then a rename puts the new file in place:
+- **L5**: the manual fallback of delivery's `pc` step, which pushes the engine into the account after each delivery (lifecycle-platform `deploy/README.md`, "The PC checks engine"): when the engine's id (the Git tree id of `engine/` at main) moved and that push did not reach the account, the copy of the VPS's newly installed `/usr/local/bin/ont` to `/home/apcheck/.cargo/bin/ont`, its readback and its undo. The copy goes to a new file, the old one is kept beside it as `ont.before`, and then a rename puts the new file in place:
 
   ```sh
   tailscale ssh apcheck@ap-checks 'cat > ~/.cargo/bin/ont.new && chmod 755 ~/.cargo/bin/ont.new && ln -f ~/.cargo/bin/ont ~/.cargo/bin/ont.before && mv ~/.cargo/bin/ont.new ~/.cargo/bin/ont' < /usr/local/bin/ont
   ```
 
-  Readback: `ap check <worktree> -- ont --version` of "The real run" prints `ont 0.1.0 <pin>` with `host` `pc`. Undo: `tailscale ssh apcheck@ap-checks 'mv -f ~/.cargo/bin/ont.before ~/.cargo/bin/ont'`, then the same readback, which names the old pin.
+  Readback: `ap check <worktree> -- ont --version` of "The real run" prints `ont 0.1.0 <id>` with `host` `pc`, `<id>` the Git tree id of `engine/` at main. Undo: `tailscale ssh apcheck@ap-checks 'mv -f ~/.cargo/bin/ont.before ~/.cargo/bin/ont'`, then the same readback, which names the old id.
 
 Nothing in this repository installs anything on the PC. A merge of this file or of the policy changes nothing on the host or on the PC until the Lead runs `scripts/install-etc.sh install <merge>`.
 
@@ -52,11 +52,11 @@ As the user prepared it on 2026-11-21. One line per property, with its read comm
 | the resolver file exists (that step is shown it) | `wsl -d ap-checks --exec readlink -f /etc/resolv.conf` and `wsl -d ap-checks --exec stat -L -c %F /etc/resolv.conf` | a path, and `regular file` |
 | `bwrap` runs a command in a new user namespace | `wsl -d ap-checks --exec bwrap --unshare-user --uid 0 --gid 0 --ro-bind / / id -u` | `0` |
 | the programs the PC's side calls, and `python3`, which lifecycle-platform's `./check` calls | `wsl -d ap-checks --exec bash -c 'command -v bash git tar flock timeout nice setsid find python3 bwrap'` | ten paths, one per name |
-| the engine, read through `~/.profile` | `wsl -d ap-checks --exec sh -c '. ~/.profile; command -v ont; ont --version'` | `/home/apcheck/.cargo/bin/ont`, then `ont 0.1.0 <pin>`. The pin is lifecycle-platform's `ontology/ENGINE-PIN` at main (`c600967d1d9725a318843fb693d1b71acd3b284f` on 2026-11-21, which the VPS's `/usr/local/bin/ont` equals). Step 1 of "The order" places this file, which is not there yet |
+| the engine, read through `~/.profile` | `wsl -d ap-checks --exec sh -c '. ~/.profile; command -v ont; ont --version'` | `/home/apcheck/.cargo/bin/ont`, then `ont 0.1.0 <id>`. The id is the Git tree id of lifecycle-platform's `engine/` at main (`git rev-parse origin/main:engine`), which the VPS's `/usr/local/bin/ont --version` also names. Step 1 of "The order" places this file, which is not there yet |
 | glibc for the VPS's dynamically linked `ont` | `wsl -d ap-checks --exec ldd --version` | first line ends with `2.39` or a later version. Where `ont` does not start, the user stops and tells the Lead |
 | no Windows program starts | the user copies a Windows program (for example `whoami.exe`) into `\\wsl.localhost\ap-checks\home\apcheck\`, runs `wsl -d ap-checks --exec /home/apcheck/whoami.exe`, then removes the copy | an error and a non-zero `$LASTEXITCODE`; nothing of Windows prints |
 
-lifecycle-platform's `./check` uses the installed `ont` only when its version names the pin. The account cannot build an `ont` itself, because the engine's repository is private. No credential is ever put into the account to make that possible.
+`ap check` keeps a call on the VPS (`pc_engine_differs`) only when `engine/` is unmodified, an engine installed on the VPS names its id and the account's `ont` does not; every other call is placed by reachability, load and memory. On the PC the fetch brings `engine/Cargo.lock`'s dependencies too, and lifecycle-platform's `./check` builds `engine/` in the worktree's target when the account's `ont` does not name the id: an engine the account lacks is built from the tree, offline, and no credential is needed (lifecycle-platform `specs/ap/check.md` R18, R19, R25).
 
 ## What the two distributions share
 
@@ -263,9 +263,9 @@ Expected:
 1. **The repository's check.** `ap check <worktree>` exits 0, its first line on standard error begins `check: on pc (`, and the record line prints `pc None 0 None`: `host` `pc`, `reason` null, `exit` 0 and `pc_windows_available_mb` null.
 2. **The Windows file and program.** The read of `/mnt/c/Windows/win.ini` and the start of `cmd.exe` each exit non-zero, with `host` `pc` in the line. Both would fail on the VPS too, and the command's view shows no path under `/mnt` on any distribution (lifecycle-platform `specs/ap/check.md` R8). So `host` shows the place, and the distribution's own state shows elsewhere: in `pc_windows_available_mb` null (the probe runs outside the sandbox, R4) and in "The distribution".
 3. **E3.** The command of E3 is refused: non-zero, 124 included.
-4. **The engine.** `ap check <worktree> -- ont --version` prints `ont 0.1.0 <pin>` with `host` `pc`, because the command sees the account's Cargo `bin` (R8). This is also the readback of L5.
+4. **The engine.** `ap check <worktree> -- ont --version` prints `ont 0.1.0 <id>`, `<id>` the Git tree id of `engine/` at main, with `host` `pc`, because the command sees the account's Cargo `bin` (R8). This is also the readback of L5.
 
-A worktree whose `ontology/ENGINE-PIN` the account's `ont --version` does not name is not checked on the PC. `ap check` answers before the command with the reason `pc_engine_differs` and runs it on the VPS, as for `pc_unreachable` (R19). So a move of the pin needs no rollback. L5 is done after the delivery that installs the new `ont` on the VPS, or when the PC is next on, and it only brings the PC back into use for worktrees at the new pin.
+`ap check` keeps a call on the VPS (`pc_engine_differs`) only when `engine/` is unmodified, an engine installed on the VPS names its id and the account's `ont` does not; every other call is placed by reachability, load and memory. On the PC the fetch brings `engine/Cargo.lock`'s dependencies too, and `./check` builds `engine/` in the worktree's target when the account's `ont` does not name the id: an engine the account lacks is built from the tree, offline, and no credential is needed (lifecycle-platform `specs/ap/check.md` R18, R19, R25). So a move of the engine's id needs no rollback; L5 only spares the PC that build.
 
 `<user-account>@<user-node>` stands for the user's own account and node: the value of `hosts.pc.ssh` before this change.
 

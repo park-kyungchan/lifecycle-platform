@@ -13,7 +13,7 @@ use std::{
     io::{Read, Write},
     os::unix::{
         ffi::OsStrExt,
-        fs::{DirBuilderExt, OpenOptionsExt},
+        fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
         process::{CommandExt, ExitStatusExt},
     },
     path::{Path, PathBuf},
@@ -579,11 +579,12 @@ pub fn engine_line(line: &str) -> Option<String> {
 pub fn engine_differs(pin: Option<&str>, engine: Option<&str>) -> bool {
     pin.is_some_and(|p| !(hex40(p) && engine == Some(p)))
 }
-/// The engine a worktree names (R19, R25), read on this host without running anything of the worktree.
-/// A worktree whose working tree holds the directory `engine/` names the Git tree id of `engine/` at `HEAD`
-/// (`git rev-parse HEAD:engine`); a modified `engine/` (`git status --porcelain -- engine` prints anything)
-/// or an id that cannot be read is an empty name, which no engine names. Any other file of the worktree is
-/// not read. Without `engine/`: no engine, and the call is placed as R4 says.
+/// The engine a worktree names (R19, R25), read on this host without running anything of the worktree:
+/// the Git tree id of `engine/` at `HEAD`, exactly when the working tree holds `engine/` as a directory
+/// (not a link), `git status --porcelain -- engine` succeeds and prints nothing, `git rev-parse
+/// HEAD:engine` reads 40 lowercase hexadecimal digits, and an engine installed on this host names that
+/// id (`installed_names`). Every other worktree names no engine and is placed as R4 says. No other file
+/// of the worktree is read for its engine.
 pub(crate) fn worktree_engine(ctx: &Ctx, dir: &str) -> Option<String> {
     let root = Path::new(dir);
     if !fs::symlink_metadata(root.join("engine")).is_ok_and(|m| m.is_dir()) {
@@ -591,11 +592,65 @@ pub(crate) fn worktree_engine(ctx: &Ctx, dir: &str) -> Option<String> {
     }
     let clean =
         git(ctx, dir, &["status", "--porcelain", "--", "engine"]).is_some_and(|o| o.is_empty());
-    let id = clean
-        .then(|| git(ctx, dir, &["rev-parse", "HEAD:engine"]).and_then(line))
-        .flatten()
-        .filter(|id| hex40(id));
-    Some(id.unwrap_or_default())
+    if !clean {
+        return None;
+    }
+    let id = git(ctx, dir, &["rev-parse", "HEAD:engine"])
+        .and_then(line)
+        .filter(|id| hex40(id))?;
+    installed_names(ctx, dir, &id).then_some(id)
+}
+/// Whether an engine installed on this host names the tree id `id` (R25), as `crates/ap/build.rs` takes
+/// one without `ONT_BIN`, which is not read: the candidates are `ont-<id>` in the first directory of
+/// `PATH` that holds it, `/usr/local/bin/ont-<id>`, `ont` in the first directory of `PATH` that holds
+/// it and `/usr/local/bin/ont`, each an executable file (links followed), each once. A candidate whose
+/// canonical path lies in the worktree `dir` is not run. Each other one runs in order as `timeout 10
+/// <path> --version`, its standard input empty and its standard error discarded; the first whose
+/// output, without its final line feeds, is `ont <version> <id>` names it.
+fn installed_names(ctx: &Ctx, dir: &str, id: &str) -> bool {
+    let executable = |p: &Path| {
+        fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    let path = ctx.raw("PATH").unwrap_or_default();
+    let on_path = |name: &str| {
+        std::env::split_paths(&path)
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(|d| d.join(name))
+            .find(|p| executable(p))
+    };
+    let pinned = format!("ont-{id}");
+    let listed = [
+        on_path(&pinned),
+        Some(Path::new("/usr/local/bin").join(&pinned)),
+        on_path("ont"),
+        Some(PathBuf::from("/usr/local/bin/ont")),
+    ];
+    let mut candidates: Vec<PathBuf> = vec![];
+    for p in listed.into_iter().flatten().filter(|p| executable(p)) {
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    }
+    let Ok(tree) = fs::canonicalize(dir) else {
+        return false;
+    };
+    candidates
+        .iter()
+        .filter(|p| !fs::canonicalize(p).is_ok_and(|c| c.starts_with(&tree)))
+        .any(|p| {
+            let mut c = ctx.command("timeout");
+            c.arg("10").arg(p).arg("--version");
+            answer(ctx, c, Duration::from_secs(12))
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .is_some_and(|text| version_names(id, text.trim_end_matches('\n')))
+        })
+}
+/// Whether a printed version line names the engine of the tree id `id` (R25), the reading of
+/// `crates/ap/build.rs`: exactly three words split on one space, `ont`, a version that is not empty,
+/// and `id`.
+fn version_names(id: &str, printed: &str) -> bool {
+    let words: Vec<&str> = printed.split(' ').collect();
+    words.len() == 3 && words[0] == "ont" && !words[1].is_empty() && words[2] == id
 }
 /// What the probe answered (R4, R19): its readings, the revision the account's `ont` names, and the
 /// HEAD of the worktree's repository on the PC.
@@ -1932,6 +1987,25 @@ mod tests {
         // A name that is not 40 hexadecimal digits equals none.
         for pin in ["", "abc", "0123456789ABCDEF0123456789ABCDEF01234567"] {
             assert!(engine_differs(Some(pin), Some(pin)), "{pin:?}");
+        }
+    }
+
+    // spec: specs/ap/check.md#R25
+    #[test]
+    fn an_installed_engine_names_an_id_by_its_whole_version_line() {
+        let id = "0123456789abcdef0123456789abcdef01234567";
+        let other = "1123456789abcdef0123456789abcdef01234567";
+        assert!(version_names(id, &format!("ont 0.1.0 {id}")));
+        for bad in [
+            String::new(),
+            format!("ont {id}"),
+            format!("ont  0.1.0 {id}"),
+            format!("ontx 0.1.0 {id}"),
+            format!("ont 0.1.0 {id} x"),
+            format!("ont 0.1.0 {other}"),
+            format!("ont 0.1.0 {}", id.to_uppercase()),
+        ] {
+            assert!(!version_names(id, &bad), "{bad:?}");
         }
     }
 
