@@ -3337,12 +3337,13 @@ fn r27_a_file_named_as_the_base_does_not_send_a_covered_check_to_the_pc() {
     let f = Fake::new().with_policy();
     skip_rows_at_base(&f);
     commit_changes(&f, &["crates/ap/src/door.rs"]);
-    // An untracked file whose name is the base's commit id: without `--`, `git diff <base>` is
-    // ambiguous and fails.
-    in_repo(&f.t, "touch \"$(git rev-parse refs/remotes/origin/main)\"");
     let (door, repo) = (f.door(), f.s("repo"));
+    let t = f.t.clone();
     let r = f.request("implementer");
     let running = f.start(r, true);
+    // An untracked file whose name is the base's commit id: without `--`, `git diff <base>` is
+    // ambiguous and fails.
+    in_repo(&t, "touch \"$(git rev-parse refs/remotes/origin/main)\"");
     let (_, err, closing) = ask(&door, &check_request(&repo, &["./check"]));
     let (closing, call) = split(closing);
     assert_eq!(
