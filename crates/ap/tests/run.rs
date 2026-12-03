@@ -11969,7 +11969,10 @@ fn pc_sign_in_r59_the_look_sees_a_derived_sign_in_without_the_refresh_token() {
     let (mode, size) = stat.trim().split_once(' ').unwrap();
     let size: usize = size.parse().unwrap();
     assert_eq!(mode, "600");
-    assert!(size > 0 && size.is_multiple_of(4096) && size == copy.len(), "{stat}");
+    assert!(
+        size > 0 && size.is_multiple_of(4096) && size == copy.len(),
+        "{stat}"
+    );
     assert!(copy.trim_end().ends_with('}'));
     // At its end the derived file went with `tmp/<id>`.
     let mut left: Vec<_> = vec![];
