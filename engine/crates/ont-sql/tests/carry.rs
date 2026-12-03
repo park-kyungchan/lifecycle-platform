@@ -187,6 +187,8 @@ fn no_file(dir: &Path) {
     }
 }
 type Code = (String, Vec<(String, String)>);
+/// An install row: version, sha256, bytes, `installed_at` and the optional members.
+type InstallRow = (i64, String, Vec<u8>, i64, Vec<Option<String>>);
 fn code(e: Refusal) -> Code {
     (
         e.code.to_string(),
@@ -276,7 +278,7 @@ fn carry_makes_a_domain_file_with_every_install() {
     );
     assert_eq!(reopened.schema_set().pin("beta").unwrap().version, 1);
     let c = reopened.reader("alpha").unwrap();
-    let rows: Vec<(i64, String, Vec<u8>, i64, Vec<Option<String>>)> = c
+    let rows: Vec<InstallRow> = c
         .prepare("SELECT version,sha256,bytes,installed_at,source_repository,source_commit,source_path,principal,host,role,client,plan_sha256,request FROM schema_installs ORDER BY version")
         .unwrap()
         .query_map([], |r| {
@@ -291,7 +293,7 @@ fn carry_makes_a_domain_file_with_every_install() {
         .unwrap()
         .map(Result::unwrap)
         .collect();
-    let expected: Vec<(i64, String, Vec<u8>, i64, Vec<Option<String>>)> = installs
+    let expected: Vec<InstallRow> = installs
         .iter()
         .map(|i| {
             let m = &i.install;
