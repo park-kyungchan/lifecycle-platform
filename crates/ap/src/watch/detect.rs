@@ -11,6 +11,13 @@ pub const BACKUP: &str = "/var/lib/agent-platform/backup/last.json";
 /// The directory whose file system `disk floor` reads.
 pub const DISK: &str = "/var/lib/agent-platform";
 pub const MEMORY_EVENTS: &str = "/sys/fs/cgroup/agents.slice/memory.events";
+/// The kernel's CPU counters `cpu over` reads (R12).
+pub const PROC_STAT: &str = "/proc/stat";
+/// The root of the control groups whose top-level groups `cpu over` names (R12).
+pub const CGROUP: &str = "/sys/fs/cgroup";
+/// `quota.busy_limit` when the policy's `quota` names none: the default of `quota_config`
+/// (`crates/ap/src/work.rs`), which reads the same member for `ap work`.
+const BUSY_LIMIT: i64 = 85;
 pub const APT: &str = "/var/log/apt/history.log";
 /// The checks log (`specs/ap/check.md` R15) and the door's record (`specs/ap/door.md` R6) `pc down`
 /// reads (R30), at these default paths only.
@@ -336,13 +343,27 @@ pub(crate) fn services(s: &mut impl System, now: u64) -> Reading {
     Ok(r)
 }
 
-/// `host` (R12): the disk floor, the slice's `memory.events`, the apt history and old agent CLIs.
+/// `host` (R12): the disk floor, the slice's `memory.events`, the apt history, old agent CLIs, the
+/// host's CPU against `quota.busy_limit` and the PC (R30). Beside the reading, the busy share of
+/// `cpu over` in per cent (R17): None on a first pass, a fallen counter, without `/proc/stat`, and
+/// whenever the reading is the cause it could not be read.
 pub(crate) fn host(
     s: &mut impl System,
     now: u64,
     prior: Option<&Value>,
     policy: &Result<Option<Value>, String>,
-) -> Reading {
+) -> (Reading, Option<i64>) {
+    match host_read(s, now, prior, policy) {
+        Ok((r, busy)) => (Ok(r), busy),
+        Err(e) => (Err(e), None),
+    }
+}
+fn host_read(
+    s: &mut impl System,
+    now: u64,
+    prior: Option<&Value>,
+    policy: &Result<Option<Value>, String>,
+) -> Result<(Read, Option<i64>), String> {
     let mut r = Read::default();
     let mut state = prior.cloned().unwrap_or_else(|| json!({}));
     let df = output(s, "df", &["-BM", "--output=avail", DISK])?;
@@ -451,9 +472,156 @@ pub(crate) fn host(
             ));
         }
     }
+    let busy = cpu_over(s, now, prior, policy, &mut r, &mut state)?;
     pc_down(s, now, policy, &mut r)?;
     r.state = Some(state);
-    Ok(r)
+    Ok((r, busy))
+}
+
+/// The limit of `cpu over` from the pass's one policy reading (R12, R30): `quota.busy_limit`, an
+/// integer from 10 to 100, or the default when `quota` names none; None makes the family unknown.
+fn busy_limit(policy: &Result<Option<Value>, String>) -> Option<i64> {
+    let Ok(Some(p)) = policy else {
+        return None;
+    };
+    let quota = p.get("quota").and_then(Value::as_object)?;
+    match quota.get("busy_limit") {
+        None => Some(BUSY_LIMIT),
+        Some(v) => v.as_i64().filter(|l| (10..=100).contains(l)),
+    }
+}
+/// Rounds `part * scale / whole` half away from zero.
+fn share(part: u64, whole: u64, scale: u64) -> i64 {
+    (part as f64 * scale as f64 / whole as f64).round() as i64
+}
+/// `cpu over` (R12): the share of the host's CPU time since the pass before that was not idle,
+/// iowait or steal, against `quota.busy_limit`; `state["cpu"]` keeps this pass's counters. Returns
+/// the share, or None when there is nothing to compare.
+fn cpu_over(
+    s: &mut impl System,
+    now: u64,
+    prior: Option<&Value>,
+    policy: &Result<Option<Value>, String>,
+    r: &mut Read,
+    state: &mut Value,
+) -> Result<Option<i64>, String> {
+    const FAMILY: &str = "cpu over";
+    let Some(stat) = text(s, PROC_STAT)? else {
+        r.unknown.push(FAMILY.into());
+        return Ok(None);
+    };
+    let no_line = || format!("{PROC_STAT}: no cpu line");
+    let line = stat
+        .lines()
+        .find(|l| l.starts_with("cpu "))
+        .ok_or_else(no_line)?;
+    let numbers: Vec<u64> = line
+        .split_whitespace()
+        .skip(1)
+        .take(8)
+        .map(|n| n.parse().ok())
+        .collect::<Option<Vec<u64>>>()
+        .filter(|n| n.len() == 8)
+        .ok_or_else(no_line)?;
+    let cpus = stat
+        .lines()
+        .filter(|l| {
+            l.strip_prefix("cpu")
+                .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+        })
+        .count();
+    if cpus == 0 {
+        return Err(no_line());
+    }
+    let total = numbers.iter().try_fold(0_u64, |a, n| a.checked_add(*n));
+    let total = total.ok_or_else(no_line)?;
+    let not_busy = numbers[3] + numbers[4] + numbers[7];
+    let listed = output(
+        s,
+        "find",
+        &[
+            CGROUP,
+            "-mindepth",
+            "1",
+            "-maxdepth",
+            "1",
+            "-printf",
+            "%f\\t%y\\t%l\\n",
+        ],
+    )?;
+    let mut groups = serde_json::Map::new();
+    for entry in listed.lines() {
+        let [name, y, _] = entry.split('\t').collect::<Vec<_>>()[..] else {
+            return Err(format!("find {CGROUP}: an entry cannot be read"));
+        };
+        if y != "d" {
+            continue;
+        }
+        let usage = text(s, &format!("{CGROUP}/{name}/cpu.stat"))?.and_then(|t| {
+            t.lines()
+                .find_map(|l| l.strip_prefix("usage_usec "))
+                .and_then(|n| n.trim().parse::<u64>().ok())
+        });
+        if let Some(u) = usage {
+            groups.insert(name.to_owned(), json!(u));
+        }
+    }
+    let before = prior.and_then(|p| p.get("cpu")).and_then(|c| {
+        let at = c.get("at").and_then(Value::as_str).and_then(epoch)?;
+        let total = c.get("total").and_then(Value::as_u64)?;
+        let not_busy = c.get("not_busy").and_then(Value::as_u64)?;
+        let groups = c.get("groups").and_then(Value::as_object)?;
+        Some((at, total, not_busy, groups.clone()))
+    });
+    state["cpu"] = json!({"at": utc(now), "total": total, "not_busy": not_busy,
+        "groups": Value::Object(groups.clone())});
+    let limit = busy_limit(policy);
+    // A first pass, a fallen counter (a reboot) or a clock step compares nothing.
+    let compared = before.filter(|(at, t0, nb0, _)| total > *t0 && not_busy >= *nb0 && now > *at);
+    let Some((at, t0, nb0, groups0)) = compared else {
+        r.unknown.push(FAMILY.into());
+        return Ok(None);
+    };
+    let (dt, dtot, dnb) = (now - at, total - t0, not_busy - nb0);
+    let busy = share(dtot - dnb.min(dtot), dtot, 100);
+    let Some(limit) = limit else {
+        r.unknown.push(FAMILY.into());
+        return Ok(Some(busy));
+    };
+    if busy > limit {
+        let mut shares: Vec<(String, Option<i64>)> = groups
+            .iter()
+            .map(|(name, u)| {
+                let u = u.as_u64().unwrap_or_default();
+                let p = groups0
+                    .get(name)
+                    .and_then(Value::as_u64)
+                    .filter(|u0| *u0 <= u)
+                    .map(|u0| share(u - u0, dt.saturating_mul(1_000_000), 100));
+                (name.clone(), p)
+            })
+            .collect();
+        shares.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let listed: Vec<String> = shares
+            .iter()
+            .map(|(n, p)| format!("{n} {}", p.map_or_else(|| "-".into(), |p| p.to_string())))
+            .collect();
+        let what = format!(
+            "the host's CPU was {busy}% busy over the {dt} seconds since the pass before \
+             (quota.busy_limit {limit}%; idle, iowait and steal are not busy)"
+        );
+        let evidence = format!(
+            "busy {busy}% of {cpus} CPUs over {dt} s (limit {limit}%); per cent of one core: {}",
+            listed.join(", ")
+        );
+        r.signals.push(Signal::new(
+            format!("cpu over {limit}%"),
+            "act",
+            &what,
+            evidence.trim_end().to_owned(),
+        ));
+    }
+    Ok(Some(busy))
 }
 
 /// One reading of the PC (R30): when it was made, and whether the PC took the call.
