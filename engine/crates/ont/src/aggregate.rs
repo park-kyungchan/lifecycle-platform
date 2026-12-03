@@ -1,4 +1,7 @@
 //! Bounded count/group reduction in one schema snapshot and native admission.
+//! On the second store core the same reader also takes `ref` keys, date
+//! buckets, sum, min, max and avg, and the null rule
+//! (`specs/ont/read-sql.md` R13 to R16).
 use crate::around::AroundSource;
 use crate::get::OneObject;
 use crate::principal::Principal;
@@ -167,15 +170,148 @@ fn read_aggregate(
     tx: &dyn AroundSource,
 ) -> Result<Answer, Failure> {
     req.check()?;
+    let plan = Plan {
+        object_type: &req.object_type,
+        filter: req.filter.as_ref(),
+        group_by: req
+            .group_by
+            .iter()
+            .cloned()
+            .map(GroupKey::Property)
+            .collect(),
+        metrics: vec![Metric::Count],
+        sql: false,
+    };
+    read_plan(ctx, &plan, tx)
+}
+
+/// The calendar unit of a date bucket (`specs/ont/read-sql.md` R15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Bucket {
+    Day,
+    Month,
+}
+impl Bucket {
+    /// The leading bytes of `YYYY-MM-DD` the bucket keeps.
+    fn bytes(self) -> usize {
+        match self {
+            Bucket::Day => 10,
+            Bucket::Month => 7,
+        }
+    }
+}
+
+/// One group key of a plan: a property's value, or a date bucket of a
+/// timestamp or date property, keyed under the property's name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GroupKey {
+    Property(String),
+    Bucket { property: String, bucket: Bucket },
+}
+impl GroupKey {
+    fn property(&self) -> &String {
+        match self {
+            GroupKey::Property(p) | GroupKey::Bucket { property: p, .. } => p,
+        }
+    }
+}
+
+/// One metric of a plan (`specs/ont/read-sql.md` R14).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Metric {
+    Count,
+    Sum(String),
+    Min(String),
+    Max(String),
+    Avg(String),
+}
+impl Metric {
+    /// The member name and the property of a metric other than `count`.
+    fn op(&self) -> Option<(&'static str, &String)> {
+        match self {
+            Metric::Count => None,
+            Metric::Sum(p) => Some(("sum", p)),
+            Metric::Min(p) => Some(("min", p)),
+            Metric::Max(p) => Some(("max", p)),
+            Metric::Avg(p) => Some(("avg", p)),
+        }
+    }
+}
+
+/// What one aggregation reads: the present core's request is the plan of
+/// `Property` keys and `[Count]` with `sql` false; the second core's plan
+/// may hold buckets, `ref` keys and metrics, and applies the null rule.
+pub(crate) struct Plan<'a> {
+    pub(crate) object_type: &'a str,
+    pub(crate) filter: Option<&'a Filter>,
+    pub(crate) group_by: Vec<GroupKey>,
+    pub(crate) metrics: Vec<Metric>,
+    pub(crate) sql: bool,
+}
+
+/// The scalar a declared type is, or the base of its value type.
+fn scalar_base(schema: &Schema, ty: &PropertyType) -> Option<ScalarType> {
+    match ty {
+        PropertyType::Scalar(s) => Some(*s),
+        PropertyType::ValueType(r) => schema.value_types.get(&r.value_type).map(|d| d.base),
+        _ => None,
+    }
+}
+
+/// Order of two stored metric values of one scalar: integers and
+/// timestamps as numbers (as search compares them), dates as strings,
+/// decimals by their value.
+fn metric_order(base: ScalarType, a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    let wide = |v: &Value| {
+        v.as_i64()
+            .map(i128::from)
+            .or_else(|| v.as_u64().map(i128::from))
+    };
+    match base {
+        ScalarType::Integer | ScalarType::Timestamp => Some(wide(a)?.cmp(&wide(b)?)),
+        ScalarType::Decimal => ont_core::schema::compare_decimal(a.as_str()?, b.as_str()?),
+        _ => Some(a.as_str()?.cmp(b.as_str()?)),
+    }
+}
+
+/// The key of a date bucket: the first bytes of the UTC string of a
+/// timestamp from 0 to 253402300799, or of a date; `None` otherwise.
+fn bucket_key(value: &Value, bucket: Bucket) -> Option<Value> {
+    const LAST: u64 = 253_402_300_799;
+    let text = match value {
+        Value::Number(n) => {
+            let t = n.as_u64().filter(|t| *t <= LAST)?;
+            crate::action::utc_string(t)
+        }
+        Value::String(s) => s.clone(),
+        _ => return None,
+    };
+    text.get(..bucket.bytes()).map(|s| json!(s))
+}
+
+/// The running value of one metric in one group.
+#[derive(Debug, Clone, Default)]
+struct Acc {
+    /// Heads that held a value.
+    n: u64,
+    sum: i128,
+    best: Option<Value>,
+}
+
+pub(crate) fn read_plan(
+    ctx: &Context,
+    plan: &Plan<'_>,
+    tx: &dyn AroundSource,
+) -> Result<Answer, Failure> {
     let set = tx.schema_set();
     let principal = Principal::bind(set)?;
     let schema = set
-        .schema_of(&req.object_type)
+        .schema_of(plan.object_type)
         .ok_or_else(|| Refusal::new("unavailable"))?;
     if !principal
         .view()
         .read_types(&schema.domain)
-        .contains(&req.object_type)
+        .contains(plan.object_type)
     {
         return Err(Refusal::new("unavailable").into());
     }
@@ -183,8 +319,8 @@ fn read_aggregate(
     // This preflight has the same result on empty and populated stores.
     if !principal.view().entries.iter().any(|e| {
         e.domain == schema.domain
-            && e.read.contains(&req.object_type)
-            && e.derive.contains(&req.object_type)
+            && e.read.contains(plan.object_type)
+            && e.derive.contains(plan.object_type)
     }) {
         return Err(Refusal::new(ont_core::Error::DeriveForbidden.code())
             .with(
@@ -194,22 +330,26 @@ fn read_aggregate(
             .into());
     }
     let properties = set
-        .properties(&req.object_type)
+        .properties(plan.object_type)
         .ok_or_else(|| Refusal::new("unavailable"))?;
+    let ty_def = schema.object_types.get(plan.object_type);
     let fits = |p: &String, v: &Value| {
-        schema.validate_value(&properties[p].ty, v).is_ok()
-            && properties[p]
-                .max_bytes
-                .is_none_or(|n| v.as_str().is_none_or(|s| s.len() as u64 <= n))
+        properties.get(p).is_some_and(|def| {
+            schema.validate_value(&def.ty, v).is_ok()
+                && def
+                    .max_bytes
+                    .is_none_or(|n| v.as_str().is_none_or(|s| s.len() as u64 <= n))
+        })
     };
-    let mut used = search::check_filter(set, &req.object_type, req.filter.as_ref())?;
-    if let Some(f) = &req.filter {
+    let mut used = search::check_filter(set, plan.object_type, plan.filter)?;
+    if let Some(f) = plan.filter {
         crate::around::unresolved_properties(f, &mut used);
     }
     let mut enums = BTreeMap::new();
     let mut seen = BTreeSet::new();
     let mut combinations = 1usize;
-    for (i, p) in req.group_by.iter().enumerate() {
+    for (i, key) in plan.group_by.iter().enumerate() {
+        let p = key.property();
         let def = properties
             .get(p)
             .filter(|_| seen.insert(p))
@@ -221,6 +361,25 @@ fn read_aggregate(
                 )
                 .with("available", json!(properties.keys().collect::<Vec<_>>()))
             })?;
+        if let GroupKey::Bucket { .. } = key {
+            if !matches!(
+                scalar_base(schema, &def.ty),
+                Some(ScalarType::Timestamp | ScalarType::Date)
+            ) {
+                return Err(Refusal::input(
+                    "unsupported_group_property",
+                    &format!("/group_by/{i}"),
+                    "a day or month bucket takes a timestamp or date property",
+                )
+                .with("property", json!(p))
+                .into());
+            }
+            continue;
+        }
+        // The second core keys a reference by its stored id (R15).
+        if plan.sql && matches!(def.ty, PropertyType::Ref(_)) {
+            continue;
+        }
         if declared_bytes(schema, &def.ty, def.max_bytes)
             .is_none_or(|n| n > MAX_GROUP_VALUE_BYTES as u64)
         {
@@ -249,11 +408,46 @@ fn read_aggregate(
             enums.insert(p, values);
         }
     }
+    // The scalar of each metric's property (R14), checked after the keys.
+    let mut bases: Vec<Option<ScalarType>> = Vec::with_capacity(plan.metrics.len());
+    for (i, metric) in plan.metrics.iter().enumerate() {
+        let Some((_, p)) = metric.op() else {
+            bases.push(None);
+            continue;
+        };
+        let base = properties
+            .get(p)
+            .and_then(|def| scalar_base(schema, &def.ty));
+        let allowed = match metric {
+            Metric::Sum(_) | Metric::Avg(_) => base == Some(ScalarType::Integer),
+            _ => matches!(
+                base,
+                Some(
+                    ScalarType::Integer
+                        | ScalarType::Timestamp
+                        | ScalarType::Date
+                        | ScalarType::Decimal
+                )
+            ),
+        };
+        if !allowed {
+            return Err(Refusal::input(
+                "unsupported_metric",
+                &format!("/metrics/{i}"),
+                "sum and avg take an integer property; min and max an integer, timestamp, date or decimal property",
+            )
+            .with("property", json!(p))
+            .into());
+        }
+        bases.push(base);
+    }
+    let measured = bases.iter().any(Option::is_some);
     let admission = principal
         .authority()
         .admit(principal.session())
         .map_err(|_| internal!("authority_failure"))?;
     let mut groups = BTreeMap::new();
+    let mut accs: BTreeMap<String, Vec<Acc>> = BTreeMap::new();
     // Complete enum products exist even on an empty store. Mixed enum keys
     // expand for each observed combination of non-enum keys.
     let expand = |key: &Value, groups: &mut BTreeMap<String, Value>| -> Result<(), Failure> {
@@ -276,20 +470,20 @@ fn read_aggregate(
         }
         Ok(())
     };
-    if enums.len() == req.group_by.len() {
+    if enums.len() == plan.group_by.len() {
         expand(&json!({}), &mut groups)?;
     }
     let (mut scanned, mut excluded, mut stale, mut partial) = (0, 0, 0, 0);
     let mut oversized_excluded = 0;
     let mut oldest: Option<u64> = None;
     let mut stale_sources = BTreeSet::new();
-    let condition = search::candidate_condition(req.filter.as_ref(), &used);
-    let scopes = search::read_scopes(&principal, &req.object_type);
+    let condition = search::candidate_condition(plan.filter, &used);
+    let scopes = search::read_scopes(&principal, plan.object_type);
     let mut after = None;
     let mut used_unresolved = false;
     loop {
         let page = st!(tx.candidate_access(
-            &req.object_type,
+            plan.object_type,
             condition.as_ref(),
             ctx.now,
             256,
@@ -351,18 +545,24 @@ fn read_aggregate(
             oldest = Some(oldest.map_or(obs.observed_at, |v| v.min(obs.observed_at)));
             if ctx.now > obs.fresh_until {
                 stale += 1;
-                if let Owner::Source(s) = &schema.object_types[&req.object_type].owner {
+                if let Some(Owner::Source(s)) = ty_def.map(|t| &t.owner) {
                     stale_sources.insert(format!("{s}: ont index --source {s}"));
                 }
             }
             if obs.coverage == ont_core::Coverage::Partial {
                 partial += 1;
             }
+            // The null rule of the second core (R16); none on the present one.
+            let nulls = if plan.sql {
+                search::null_properties(ty_def, &obs.fields)
+            } else {
+                BTreeSet::new()
+            };
             let mut valid = true;
             for p in &used {
                 if let Some(Knowledge::Value(v)) = obs.fields.get(p) {
                     valid &= fits(p, v);
-                } else {
+                } else if !nulls.contains(p) {
                     used_unresolved = true;
                 }
             }
@@ -370,10 +570,9 @@ fn read_aggregate(
                 excluded += 1;
                 continue;
             }
-            match req
+            match plan
                 .filter
-                .as_ref()
-                .map_or(Tri::True, |f| search::eval(f, &obs.fields))
+                .map_or(Tri::True, |f| search::eval_null(f, &obs.fields, &nulls))
             {
                 Tri::False => continue,
                 Tri::Unknown => {
@@ -383,11 +582,43 @@ fn read_aggregate(
                 Tri::True => {}
             }
             let mut key = json!({});
-            for p in &req.group_by {
-                match obs.fields.get(p) {
-                    Some(Knowledge::Value(v)) if bounded(v).is_ok() && fits(p, v) => {
-                        key[p] = v.clone();
+            for k in &plan.group_by {
+                let p = k.property();
+                let component = match (obs.fields.get(p), k) {
+                    (Some(Knowledge::Value(v)), GroupKey::Property(_)) => {
+                        (bounded(v).is_ok() && fits(p, v)).then(|| v.clone())
                     }
+                    (Some(Knowledge::Value(v)), GroupKey::Bucket { bucket, .. }) => {
+                        if fits(p, v) {
+                            bucket_key(v, *bucket)
+                        } else {
+                            None
+                        }
+                    }
+                    _ if nulls.contains(p) => Some(Value::Null),
+                    _ => None,
+                };
+                match component {
+                    Some(c) => key[p] = c,
+                    None => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if !valid {
+                excluded += 1;
+                continue;
+            }
+            let mut values: Vec<Option<&Value>> = Vec::with_capacity(plan.metrics.len());
+            for metric in &plan.metrics {
+                let Some((_, p)) = metric.op() else {
+                    values.push(None);
+                    continue;
+                };
+                match obs.fields.get(p) {
+                    Some(Knowledge::Value(v)) if fits(p, v) => values.push(Some(v)),
+                    None if nulls.contains(p) => values.push(None),
                     _ => {
                         valid = false;
                         break;
@@ -398,8 +629,9 @@ fn read_aggregate(
                 excluded += 1;
                 continue;
             }
+            let code = key_code(&key);
             // Existing zero buckets mark combinations already expanded.
-            if !groups.contains_key(&key_code(&key)) {
+            if !groups.contains_key(&code) {
                 let mut base = key.clone();
                 for p in enums.keys() {
                     base.as_object_mut().map(|m| m.remove(*p));
@@ -407,33 +639,109 @@ fn read_aggregate(
                 expand(&base, &mut groups)?;
             }
             bucket(&mut groups, key, 1)?;
+            if measured {
+                let group = accs
+                    .entry(code)
+                    .or_insert_with(|| vec![Acc::default(); plan.metrics.len()]);
+                for (((acc, value), metric), base) in
+                    group.iter_mut().zip(&values).zip(&plan.metrics).zip(&bases)
+                {
+                    let (Some(v), Some(base)) = (value, base) else {
+                        continue;
+                    };
+                    acc.n += 1;
+                    match metric {
+                        Metric::Count => {}
+                        Metric::Sum(_) | Metric::Avg(_) => {
+                            acc.sum += v
+                                .as_i64()
+                                .map(i128::from)
+                                .or_else(|| v.as_u64().map(i128::from))
+                                .unwrap_or(0);
+                        }
+                        Metric::Min(_) | Metric::Max(_) => {
+                            let wanted = if matches!(metric, Metric::Min(_)) {
+                                std::cmp::Ordering::Less
+                            } else {
+                                std::cmp::Ordering::Greater
+                            };
+                            let better = acc
+                                .best
+                                .as_ref()
+                                .is_none_or(|best| metric_order(*base, v, best) == Some(wanted));
+                            if better {
+                                acc.best = Some((*v).clone());
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
-    let ranks: BTreeMap<_, BTreeMap<_, _>> = enums
+    // Enum ranks; a null component sorts after every declared value.
+    let ranks: BTreeMap<_, (BTreeMap<_, _>, usize)> = enums
         .iter()
         .map(|(p, vs)| {
             (
                 *p,
-                vs.iter()
-                    .enumerate()
-                    .rev()
-                    .map(|(i, v)| (key_code(v), i))
-                    .collect(),
+                (
+                    vs.iter()
+                        .enumerate()
+                        .rev()
+                        .map(|(i, v)| (key_code(v), i))
+                        .collect(),
+                    vs.len(),
+                ),
             )
         })
         .collect();
     let mut groups: Vec<_> = groups.into_values().collect();
     groups.sort_by_cached_key(|g| {
-        req.group_by
+        plan.group_by
             .iter()
-            .map(|p| {
+            .map(|k| {
+                let p = k.property();
                 let code = key_code(&g["key"][p]);
-                ranks
-                    .get(p)
-                    .map_or_else(|| code.clone(), |r| format!("{:04}", r[&code]))
+                ranks.get(p).map_or_else(
+                    || code.clone(),
+                    |(r, len)| format!("{:04}", r.get(&code).copied().unwrap_or(*len)),
+                )
             })
             .collect::<Vec<_>>()
     });
+    if measured {
+        for g in &mut groups {
+            let found = accs.get(&key_code(&g["key"]));
+            let mut members = serde_json::Map::new();
+            for (i, metric) in plan.metrics.iter().enumerate() {
+                let Some((op, p)) = metric.op() else {
+                    continue;
+                };
+                let acc = found.and_then(|a| a.get(i)).filter(|a| a.n > 0);
+                let value = match (metric, acc) {
+                    (_, None) => Value::Null,
+                    (Metric::Sum(_), Some(a)) => json!(i64::try_from(a.sum).map_err(|_| {
+                        Refusal::input(
+                            "value_out_of_range",
+                            &format!("/metrics/{i}"),
+                            "a sum must fit a signed 64-bit integer",
+                        )
+                    })?),
+                    (Metric::Avg(_), Some(a)) => json!(a.sum as f64 / a.n as f64),
+                    (_, Some(a)) => a.best.clone().unwrap_or(Value::Null),
+                };
+                if let Value::Object(m) = members
+                    .entry(op)
+                    .or_insert_with(|| Value::Object(serde_json::Map::new()))
+                {
+                    m.insert(p.clone(), value);
+                }
+            }
+            if let Value::Object(group) = g {
+                group.extend(members);
+            }
+        }
+    }
     Ok(Answer::Enveloped {
         pins: set
             .pin(&schema.domain)

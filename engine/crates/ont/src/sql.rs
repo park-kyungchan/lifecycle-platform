@@ -1,9 +1,11 @@
-//! `get`, `search` and `around` on the second store core, `ont-sql`
-//! (`specs/ont/read-sql.md`): the readers of the present core run unchanged
-//! over [`SqlRead`], one snapshot of one domain's file a request; candidates
-//! are chosen by SQL over the view `object_<type>`. Added here only:
-//! `history` and `select` in get, `select` in search, `limit: 0`, and the
-//! null rule of search (R11).
+//! `get`, `search`, `around`, `aggregate` and `log` on the second store
+//! core, `ont-sql` (`specs/ont/read-sql.md`): the readers of the present core
+//! run over [`SqlRead`], one snapshot of one domain's file a request;
+//! candidates are chosen by SQL over the view `object_<type>`. Added here
+//! only: `history` and `select` in get, `select` in search, `limit: 0`, the
+//! null rule of search (R11) and of aggregate (R16), the metrics and keys of
+//! aggregate (R13 to R15) and the filters of log (R17 to R21).
+use crate::aggregate::{Bucket, GroupKey, MAX_GROUP_KEYS, Metric, Plan};
 use crate::around::{AroundRequest, AroundSource, MAX_HOPS};
 use crate::get::{GetRequest, GetSource};
 use crate::search::{self, DEFAULT_LIMIT, Filter, MAX_LIMIT, SCAN_LIMIT, SearchRequest};
@@ -112,7 +114,7 @@ fn check_select_form(select: Option<&[String]>) -> Result<(), Failure> {
 /// A refusal of `ont-sql` as an answer: `store_failure` is internal and
 /// located at the caller, `schema_violation` carries its violations.
 #[track_caller]
-fn sql_err(e: ont_sql::Refusal) -> Failure {
+pub(crate) fn sql_err(e: ont_sql::Refusal) -> Failure {
     match e.code {
         "store_failure" => {
             let at = std::panic::Location::caller();
@@ -285,6 +287,191 @@ pub(crate) fn around(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer
         window: MAX_HISTORY_OBSERVATIONS,
     };
     crate::around::read_around(ctx, &req, &source)
+}
+
+/// The aggregate request of the SQL core (R13): `AggregateRequest`'s
+/// members with group keys and metrics as JSON, checked by `aggregate`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SqlAggregateRequest {
+    #[serde(default)]
+    op: Option<String>,
+    object_type: String,
+    #[serde(default, rename = "where")]
+    filter: Option<Filter>,
+    #[serde(default)]
+    group_by: Vec<Value>,
+    metrics: Vec<Value>,
+}
+
+/// The most metrics of one aggregate on the SQL core (R14).
+const MAX_SQL_METRICS: usize = 4;
+const METRICS_RULE: &str = "1 to 4 distinct metrics: count or {sum|min|max|avg: property}";
+
+/// A group key: a property name or `{property, bucket: day|month}` (R15).
+fn group_key(value: &Value) -> Option<GroupKey> {
+    match value {
+        Value::String(p) => Some(GroupKey::Property(p.clone())),
+        Value::Object(m) if m.len() == 2 => {
+            let property = m.get("property")?.as_str()?.to_string();
+            let bucket = match m.get("bucket")?.as_str()? {
+                "day" => Bucket::Day,
+                "month" => Bucket::Month,
+                _ => return None,
+            };
+            Some(GroupKey::Bucket { property, bucket })
+        }
+        _ => None,
+    }
+}
+
+/// A metric: `"count"` or an object of one member `sum`, `min`, `max` or
+/// `avg` whose value is a property name (R14).
+fn metric(value: &Value) -> Option<Metric> {
+    if value == "count" {
+        return Some(Metric::Count);
+    }
+    let m = value.as_object().filter(|m| m.len() == 1)?;
+    let (op, p) = m.iter().next()?;
+    let p = p.as_str()?.to_string();
+    match op.as_str() {
+        "sum" => Some(Metric::Sum(p)),
+        "min" => Some(Metric::Min(p)),
+        "max" => Some(Metric::Max(p)),
+        "avg" => Some(Metric::Avg(p)),
+        _ => None,
+    }
+}
+
+/// `aggregate` (R13 to R16): the request is checked before the open, then
+/// the present core's reader runs over the snapshot with the null rule.
+pub(crate) fn aggregate(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, Failure> {
+    let req: SqlAggregateRequest = crate::cli::parse_request(request)?;
+    if req.op.as_deref().is_some_and(|op| op != "aggregate") {
+        return Err(Refusal::input(
+            "invalid_request",
+            "/op",
+            "use aggregate for aggregate, search for search, around for search_around",
+        )
+        .into());
+    }
+    if req.group_by.len() > MAX_GROUP_KEYS {
+        return Err(Refusal::input(
+            "invalid_group_by",
+            "/group_by",
+            "0 to 2 distinct declared properties",
+        )
+        .into());
+    }
+    let mut group_by = Vec::with_capacity(req.group_by.len());
+    for (i, value) in req.group_by.iter().enumerate() {
+        group_by.push(group_key(value).ok_or_else(|| {
+            Refusal::input(
+                "invalid_group_by",
+                &format!("/group_by/{i}"),
+                "a property name or {property, bucket: day|month}",
+            )
+        })?);
+    }
+    let repeated = req
+        .metrics
+        .iter()
+        .enumerate()
+        .any(|(i, a)| req.metrics.iter().skip(i + 1).any(|b| a == b));
+    if req.metrics.is_empty() || req.metrics.len() > MAX_SQL_METRICS || repeated {
+        return Err(Refusal::input("unsupported_metric", "/metrics", METRICS_RULE).into());
+    }
+    let mut metrics = Vec::with_capacity(req.metrics.len());
+    for (i, value) in req.metrics.iter().enumerate() {
+        metrics.push(metric(value).ok_or_else(|| {
+            Refusal::input("unsupported_metric", &format!("/metrics/{i}"), METRICS_RULE)
+        })?);
+    }
+    let store = open(dir)?;
+    let set = store.schema_set();
+    let opened = snapshot(&store, set.schema_of(&req.object_type))?;
+    let source = SqlRead {
+        set,
+        source: opened.as_ref().map(|(s, schema)| (s, *schema)),
+        null_rule: true,
+        window: MAX_HISTORY_OBSERVATIONS,
+    };
+    let plan = Plan {
+        object_type: &req.object_type,
+        filter: req.filter.as_ref(),
+        group_by,
+        metrics,
+        sql: true,
+    };
+    crate::aggregate::read_plan(ctx, &plan, &source)
+}
+
+/// The log request of the SQL core (R17): `LogRequest`'s members and
+/// `object`, `action_id`, `domain` and `basis`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SqlLogRequest {
+    #[serde(default)]
+    outcome: Option<String>,
+    #[serde(default)]
+    action_type: Option<String>,
+    #[serde(default)]
+    since: Option<String>,
+    #[serde(default)]
+    until: Option<String>,
+    #[serde(default)]
+    actor: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    parameters: Option<bool>,
+    #[serde(default)]
+    limit: Option<u64>,
+    #[serde(default)]
+    continuation: Option<String>,
+    #[serde(default)]
+    object: Option<Id>,
+    #[serde(default)]
+    action_id: Option<String>,
+    #[serde(default)]
+    domain: Option<String>,
+    #[serde(default)]
+    basis: Option<bool>,
+}
+
+/// `log` (R17 to R22): applied rows from the `action_log` of each domain
+/// file, refused rows from `DIR/refusals.jsonl`.
+pub(crate) fn log(_ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, Failure> {
+    let req: SqlLogRequest = crate::cli::parse_request(request)?;
+    let SqlLogRequest {
+        outcome,
+        action_type,
+        since,
+        until,
+        actor,
+        parameters,
+        limit,
+        continuation,
+        object,
+        action_id,
+        domain,
+        basis,
+    } = req;
+    let log = crate::log::LogRequest {
+        outcome,
+        action_type,
+        since,
+        until,
+        actor,
+        parameters,
+        limit,
+        continuation,
+    };
+    let additions = crate::log::LogAdditions {
+        object,
+        action_id,
+        domain,
+        basis: basis.unwrap_or(false),
+    };
+    crate::log::read_log_sql(&log, &additions, dir, || open(dir))
 }
 
 fn store_refusal(e: ont_sql::Refusal) -> StoreRefusal {
