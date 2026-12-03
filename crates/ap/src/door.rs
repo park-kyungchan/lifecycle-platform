@@ -237,6 +237,9 @@ struct Given {
     reason: String,
     why: Option<String>,
     used: bool,
+    /// What the door's probe read for the `check` request that gave the call, for its row (R3,
+    /// R4): None where the request was not probed or the probe did not answer.
+    probe: Option<check::Probe>,
 }
 /// The form of a `check` request, once read: what a call given for it keeps.
 struct Form {
@@ -855,6 +858,7 @@ fn serve(shared: &Arc<Shared>, mut stream: UnixStream, req: &Arc<Req>) {
         req: req.clone(),
     });
     let done = Arc::new(AtomicBool::new(false));
+    let mut probe: Option<check::Probe> = None;
     let closing = match what {
         Err((code, field)) => Closing::Refused(code.into(), field.into()),
         Ok(_) if req.ended().is_some() => Closing::Ended(String::new()),
@@ -874,7 +878,7 @@ fn serve(shared: &Arc<Shared>, mut stream: UnixStream, req: &Arc<Req>) {
                     // for an author stage: a verifier's worktree is read-only in its view
                     // (`specs/ap/unit-run.md` R38), and `./check` writes under it.
                     let by_skips = shared.stage.role != "verifier";
-                    match check::for_door(
+                    let (ended, read) = check::for_door(
                         &ctx,
                         &call,
                         shared.policy.clone(),
@@ -882,7 +886,9 @@ fn serve(shared: &Arc<Shared>, mut stream: UnixStream, req: &Arc<Req>) {
                         (&shared.stage.run, head.as_deref()),
                         &served,
                         by_skips,
-                    ) {
+                    );
+                    probe = read;
+                    match ended {
                         Ended::Exit(n) => Closing::Exit(n),
                         Ended::Owed(rows) => Closing::Owed(
                             (rows.into_iter())
@@ -918,6 +924,7 @@ fn serve(shared: &Arc<Shared>, mut stream: UnixStream, req: &Arc<Req>) {
                 reason: "skip_rows_owed".to_owned(),
                 why: form.why.clone(),
                 used: false,
+                probe: probe.clone(),
             };
             lock(&shared.calls).insert(row.call.clone(), given);
         }
@@ -939,6 +946,7 @@ fn serve(shared: &Arc<Shared>, mut stream: UnixStream, req: &Arc<Req>) {
             reason,
             why: form.why,
             used: false,
+            probe: probe.clone(),
         };
         lock(&shared.calls).insert(id.clone(), given);
         body["call"] = json!(id);
@@ -974,6 +982,7 @@ fn checked(shared: &Shared, client: &Arc<Client>, req: &Req, r: &Report) -> Clos
             lock_wait: r.lock_wait,
             run: &shared.stage.run,
             head_reported: r.head.clone(),
+            probe: r.given.probe.as_ref(),
         },
     );
     Closing::Exit(0)
