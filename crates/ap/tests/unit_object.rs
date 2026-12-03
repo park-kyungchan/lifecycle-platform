@@ -5737,7 +5737,10 @@ fn r62_a_fails_on_base_check_that_compares_the_commits_is_refused() {
     }
     // The same check as an invariant, and a check that names only one commit, are admitted.
     for checks in [
-        json!([one("git diff --quiet \"$AP_BASE\" \"$AP_HEAD\"", "invariant")]),
+        json!([one(
+            "git diff --quiet \"$AP_BASE\" \"$AP_HEAD\"",
+            "invariant"
+        )]),
         json!([one("test \"$AP_HEAD\" != x", "fails_on_base")]),
     ] {
         let r = with(

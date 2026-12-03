@@ -902,11 +902,9 @@ fn look(s: &mut impl System, work: &mut Work, resume: Option<&str>) -> Result<Lo
                 let k = v["review"].as_str().unwrap_or_default().to_owned();
                 return Ok(match v["verdict"].as_str() {
                     Some("accept") => Look::Accept(k),
-                    Some("repair") => Look::Repair(
-                        k,
-                        v["report"].as_str().unwrap_or_default().to_owned(),
-                        true,
-                    ),
+                    Some("repair") => {
+                        Look::Repair(k, v["report"].as_str().unwrap_or_default().to_owned(), true)
+                    }
                     _ => Look::Abandoned(k),
                 });
             }

@@ -4495,7 +4495,11 @@ fn already(e: &Refusal, review: &Value) {
         "{e:?}"
     );
     assert_eq!(
-        (&e.detail["review"], &e.detail["report"], &e.detail["verdict"]),
+        (
+            &e.detail["review"],
+            &e.detail["report"],
+            &e.detail["verdict"]
+        ),
         (&review["review"], &review["report"], &review["verdict"]),
         "{e:?}"
     );
@@ -4534,7 +4538,11 @@ fn r33_a_look_at_a_digest_with_a_closed_review_is_refused_before_the_fetch() {
     let (v, _) = f.ok(&ending(&f, "abandon", &cut));
     assert_eq!(v["verdict"], "abandoned");
     let (third, status) = f.ok(&f.req("unit", "u1"));
-    assert_eq!((status, &third["verdict"]), (0, &json!("accept")), "{third}");
+    assert_eq!(
+        (status, &third["verdict"]),
+        (0, &json!("accept")),
+        "{third}"
+    );
 }
 
 // spec: specs/ap/unit-review.md#R33
@@ -4588,10 +4596,7 @@ fn r33_again_lets_the_look_run_and_is_written_after_the_frames() {
     }
     let mut r = f.req("unit", "u1");
     r["again"] = json!("x".repeat(601));
-    assert_eq!(
-        f.refusal(&r).detail,
-        json!({"bytes": 601, "limit": 600})
-    );
+    assert_eq!(f.refusal(&r).detail, json!({"bytes": 601, "limit": 600}));
     let mut r = f.req("intent", "widgets");
     r["again"] = json!(reason);
     assert_eq!(
