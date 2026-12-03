@@ -1479,6 +1479,14 @@ fn r13_the_frame() {
         "The objective is sharpened and never widened",
         "Every fact about the source is read now",
         "Each acceptance check you give is run",
+        "cargo test --locked --manifest-path engine/Cargo.toml -p <crate>",
+        "A check that names both `AP_BASE` and `AP_HEAD` is of kind `invariant`",
+        "A page that fixes a schema fixture or a test schema",
+        "ont --store <dir>/store schema install <file>",
+        "A line of `## Notes` that begins `Fable`",
+        "`interface` 20,000",
+        "at most 20 acceptance checks, each one line of at most 600 bytes",
+        "every line of it that begins `blocking`",
         "Each message you send re-reads this whole session",
     ];
     let mut at = 0;

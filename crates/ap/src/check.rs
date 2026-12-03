@@ -1442,6 +1442,7 @@ fn skip_rows_here(ctx: &Ctx, dir: &str) -> bool {
             "-z",
             "--no-renames",
             &base,
+            "--",
         ],
     );
     let untracked = git(
@@ -1481,29 +1482,28 @@ fn skip_rows_here(ctx: &Ctx, dir: &str) -> bool {
         None => true,
     }
 }
-/// The rows of `<dir>/ci/skips.json` as the worktree's files hold them (R27): none without `ci` or
-/// without the file; `None` when `ci` is not a directory or is a link, when the file is a link, is
-/// not a regular file or is larger than 1 MiB, or when its text is not of the form.
+/// The rows of `<dir>/ci/skips.json` as the worktree's files hold them (R27): `ci` is opened as a
+/// directory without following a link, and `skips.json` relative to it without following a link
+/// and without blocking; none when either does not exist. `None` when `ci` is a link or not a
+/// directory, when the file is a link, a FIFO or any other file that is not a regular file, is
+/// larger than 1 MiB, or when its text is not of the form.
 fn worktree_skip_rows(dir: &Path) -> Option<Vec<crate::unit::drive::SkipRow>> {
+    use rustix::fs::{Mode, OFlags};
+    use rustix::io::Errno;
     const MAX: u64 = 1 << 20;
-    let ci = dir.join("ci");
-    match fs::symlink_metadata(&ci) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(vec![]),
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let ci = match rustix::fs::open(dir.join("ci"), flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Some(vec![]),
         Err(_) => return None,
-        Ok(m) if !m.file_type().is_dir() => return None,
-        Ok(_) => {}
-    }
-    let file = ci.join("skips.json");
-    match fs::symlink_metadata(&file) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(vec![]),
+    };
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = match rustix::fs::openat(&ci, "skips.json", flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Some(vec![]),
         Err(_) => return None,
-        Ok(_) => {}
-    }
-    let mut options = OpenOptions::new();
-    options
-        .read(true)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
-    let opened = options.open(&file).ok()?;
+    };
+    let opened = File::from(fd);
     let meta = opened.metadata().ok()?;
     if !meta.file_type().is_file() || meta.len() > MAX {
         return None;

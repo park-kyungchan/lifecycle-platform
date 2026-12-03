@@ -2997,6 +2997,14 @@ fn r24_the_frames_name_the_kinds_of_a_blocking_finding() {
     }
     assert!(REPAIR_LOOK.contains("`earlier <kind>: closed`"));
     assert!(REPAIR_LOOK.contains("`earlier <kind>: open`"));
+    assert!(page.contains("`decision needed:`"));
+    assert!(page.contains(
+        "each numbered point of `interface`, each rule of `invariants` and each acceptance check"
+    ));
+    assert!(page.contains("A line of `## Notes` that begins `Fable`"));
+    assert!(REPAIR_LOOK.contains("`missed before:`"));
+    assert!(REPAIR_LOOK.contains("`## Again`"));
+    assert!(REPAIR_LOOK.contains("where the text changed and where a fact moved"));
 }
 
 // ---- A look under `limits` (specs/ap/run-limits.md) -------------------------------------------
