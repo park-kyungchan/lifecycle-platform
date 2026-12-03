@@ -160,6 +160,12 @@ pub(crate) trait AroundSource {
         scopes: &[Scope],
     ) -> Result<Vec<HeadAccess>, StoreRefusal>;
     fn head_after_access(&self, access: &HeadAccess) -> Result<Option<SchemaHead>, StoreRefusal>;
+    /// Whether a search reads an absent optional property of an
+    /// Ontology-owned type as null (`specs/ont/read-sql.md` R11): only the
+    /// second store core's search turns it on.
+    fn null_rule(&self) -> bool {
+        false
+    }
 }
 impl AroundSource for SchemaRead<'_> {
     fn schema_set(&self) -> &SchemaSet {
@@ -368,7 +374,7 @@ pub fn around(ctx: &Context, req: &AroundRequest) -> Result<Answer, Failure> {
     st!(store.read_schema(|tx| read_around(ctx, req, tx)))
 }
 
-fn read_around(
+pub(crate) fn read_around(
     ctx: &Context,
     req: &AroundRequest,
     tx: &dyn AroundSource,

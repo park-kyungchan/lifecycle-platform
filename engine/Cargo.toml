@@ -15,6 +15,7 @@ rusqlite = { version = "=0.32.1", features = ["bundled"] }
 sha2 = "=0.10.9"
 ont-core = { path = "crates/ont-core", version = "=0.1.0" }
 ont-store = { path = "crates/ont-store", version = "=0.1.0" }
+ont-sql = { path = "crates/ont-sql", version = "=0.1.0" }
 ont = { path = "crates/ont", version = "=0.1.0" }
 
 [workspace.lints.cargo]

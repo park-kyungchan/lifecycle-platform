@@ -44,6 +44,7 @@ pub mod schema;
 pub mod search;
 pub mod serve;
 pub(crate) mod sources;
+mod sql;
 mod usage;
 
 pub use cli::{Outcome, run};

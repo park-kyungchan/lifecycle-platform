@@ -1,0 +1,58 @@
+{
+ "format": "ontology-schema/v1",
+ "domain": "beta",
+ "version": 1,
+ "namespace": {
+  "instance": "test",
+  "account": "beta"
+ },
+ "scope_keys": [],
+ "value_types": {},
+ "sources": {
+  "feed": {
+   "kind": "markdown_fields",
+   "glob": "/tmp/ont-sql-reads-fixture/*/STATE.md",
+   "head_lines": 40,
+   "complete_listing": true,
+   "fresh_for_s": 3600
+  }
+ },
+ "object_types": {
+  "task": {
+   "description": "A task of the source.",
+   "owner": {
+    "source": "feed"
+   },
+   "primary_key": {
+    "from": "/dir"
+   },
+   "title": "directory",
+   "properties": {
+    "directory": {
+     "type": "string",
+     "required": true,
+     "from": "/dir_path"
+    },
+    "label": {
+     "type": "string",
+     "required": false,
+     "from": "/line1"
+    }
+   }
+  }
+ },
+ "link_types": {},
+ "action_types": {},
+ "functions": {},
+ "grants": [
+  {
+   "principal": "agent",
+   "scope": {},
+   "read": [
+    "task"
+   ],
+   "derive": [],
+   "actions": []
+  }
+ ]
+}

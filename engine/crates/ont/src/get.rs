@@ -52,8 +52,9 @@ pub fn get(ctx: &Context, req: &GetRequest) -> Result<Answer, Failure> {
     let mut store = open_store(&ctx.store, false)?;
     st!(store.read_schema(|tx| read_get(ctx, req, tx)))
 }
-// Keep admission and the metadata count/load boundary observable in tests.
-trait GetSource {
+// Keep admission and the metadata count/load boundary observable in tests;
+// the second store core reads through it too (`crate::sql`).
+pub(crate) trait GetSource {
     fn schema_set(&self) -> &SchemaSet;
     fn head_access(&self, id: &Id) -> Result<Option<HeadAccess>, StoreRefusal>;
     fn history(&self, id: &Id) -> Result<Option<SchemaHistory>, StoreRefusal>;
@@ -69,7 +70,11 @@ impl GetSource for SchemaRead<'_> {
         self.history(id)
     }
 }
-fn read_get(ctx: &Context, req: &GetRequest, tx: &dyn GetSource) -> Result<Answer, Failure> {
+pub(crate) fn read_get(
+    ctx: &Context,
+    req: &GetRequest,
+    tx: &dyn GetSource,
+) -> Result<Answer, Failure> {
     let set = tx.schema_set();
     let principal = Principal::bind(set)?;
     let admission = principal
