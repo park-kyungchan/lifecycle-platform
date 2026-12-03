@@ -4205,6 +4205,41 @@ fn r34_reject_reopens_and_stops_the_unit_and_revokes_the_status() {
     assert!(f.bodies("reopen_unit").is_empty());
 }
 
+// spec: specs/ap/unit-run.md#R35
+#[test]
+fn r35_approve_and_reject_refuse_an_invalid_policy_before_the_lock() {
+    let mut f = F::new();
+    f.set_unit(json!({"class": "contract"}));
+    f.steps(&["implement", "accept"]);
+    f.ok();
+    let before = f.unit();
+    let approve = json!({"request_id": "pi", "head": "a".repeat(40), "reason": "r"});
+    let reject = json!({"request_id": "pi", "reason": "r"});
+    for text in ["{", "[]"] {
+        std::fs::write(f.t.join("policy.json"), text).unwrap();
+        let n = f.calls.len();
+        for (op, r) in [("approve", &approve), ("reject", &reject)] {
+            let (e, after) = f.decide(op, "lead-1", r.clone()).unwrap_err();
+            assert_eq!(
+                (e.code, e.field.as_str(), after),
+                ("policy_invalid", "policy", None),
+                "{op} {text}"
+            );
+            assert!(
+                e.detail.as_str().is_some_and(|d| d.starts_with("file")),
+                "{op} {text}: {}",
+                e.detail
+            );
+        }
+        assert_eq!(f.calls.len(), n, "{text}");
+        assert_eq!(f.unit(), before, "{text}");
+    }
+    // The policy was the only cause.
+    f.policy(json!({}));
+    let answer = f.decide("reject", "lead-1", reject).unwrap();
+    assert_eq!(answer["state"], json!("stopped"));
+}
+
 // spec: specs/ap/unit-run.md#R10
 #[test]
 fn r10_a_branch_taken_by_its_pull_request_must_be_that_ones_head_branch() {

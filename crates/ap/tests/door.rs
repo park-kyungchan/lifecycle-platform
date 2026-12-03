@@ -3280,3 +3280,79 @@ fn r27_a_verifiers_whole_check_is_placed_as_before() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["host"], json!("pc"));
 }
+
+// spec: specs/ap/check.md#R27
+#[test]
+fn r27_a_fifo_at_ci_skips_json_closes_here_in_bounded_time() {
+    if on_pc() {
+        return;
+    }
+    let f = Fake::new().with_policy();
+    skip_rows_at_base(&f);
+    let (door, repo) = (f.door(), f.s("repo"));
+    let t = f.t.clone();
+    let r = f.request("implementer");
+    let running = f.start(r, true);
+    // No writer ever opens it: a reading that blocks on it never closes.
+    in_repo(&t, "rm ci/skips.json && mkfifo ci/skips.json");
+    let start = Instant::now();
+    let mut s = UnixStream::connect(&door).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let line = format!("{}\n", check_request(&repo, &["./check"]));
+    s.write_all(line.as_bytes()).unwrap();
+    let (_, err, closing) = frames(&mut s);
+    let (closing, call) = split(closing);
+    assert_eq!(
+        closing,
+        Some(json!({"here": "skip_rows_here"})),
+        "{}",
+        text(&err)
+    );
+    assert!(call.is_some());
+    assert!(start.elapsed() < Duration::from_secs(10));
+    assert_eq!(
+        pings(&t),
+        0,
+        "{}",
+        fs::read_to_string(t.join("pc/calls")).unwrap_or_default()
+    );
+    let (f, result) = running.finish();
+    assert_eq!(result.unwrap().1, 0);
+    let lines = f.lines("door.jsonl");
+    let last = lines.last().unwrap();
+    assert_eq!(
+        (&last["verb"], &last["reason"]),
+        (&json!("check"), &json!("skip_rows_here")),
+        "{last}"
+    );
+    assert!(last["ms"].as_u64().is_some_and(|ms| ms < 5000), "{last}");
+}
+
+// spec: specs/ap/check.md#R27
+#[test]
+fn r27_a_file_named_as_the_base_does_not_send_a_covered_check_to_the_pc() {
+    if on_pc() {
+        return;
+    }
+    let f = Fake::new().with_policy();
+    skip_rows_at_base(&f);
+    commit_changes(&f, &["crates/ap/src/door.rs"]);
+    // An untracked file whose name is the base's commit id: without `--`, `git diff <base>` is
+    // ambiguous and fails.
+    in_repo(&f.t, "touch \"$(git rev-parse refs/remotes/origin/main)\"");
+    let (door, repo) = (f.door(), f.s("repo"));
+    let r = f.request("implementer");
+    let running = f.start(r, true);
+    let (_, err, closing) = ask(&door, &check_request(&repo, &["./check"]));
+    let (closing, call) = split(closing);
+    assert_eq!(
+        closing,
+        Some(json!({"here": "skip_rows_here"})),
+        "{}",
+        text(&err)
+    );
+    assert!(call.is_some());
+    let (f, result) = running.finish();
+    assert_eq!(result.unwrap().1, 0);
+    assert_eq!(pings(&f.t), 0, "{}", f.text("pc/calls"));
+}
