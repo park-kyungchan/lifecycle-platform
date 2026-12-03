@@ -2465,6 +2465,138 @@ fn r20_a_check_run_here_under_the_door_leaves_one_row_through_the_door() {
     assert!(!f.t.join("client-checks.jsonl").exists());
 }
 
+/// The PC's readings of a row, in the order of R15: CPUs, load, the Linux, Windows and available
+/// memory, and the lowest Linux memory of R11.
+fn readings(row: &Value) -> [&Value; 6] {
+    [
+        &row["pc_cpus"],
+        &row["pc_load"],
+        &row["pc_wsl_available_mb"],
+        &row["pc_windows_available_mb"],
+        &row["pc_available_mb"],
+        &row["pc_min_wsl_available_mb"],
+    ]
+}
+/// What the fake PC's probe reads: 4 CPUs, load 0.10, 16,384 MB of Linux and 8,192 of Windows.
+fn fake_readings() -> [Value; 6] {
+    [
+        json!(4),
+        json!(0.1),
+        json!(16384),
+        json!(8192),
+        json!(8192),
+        Value::Null,
+    ]
+}
+
+// spec: specs/ap/check.md#R15
+// spec: specs/ap/door.md#R3
+// spec: specs/ap/door.md#R4
+#[test]
+fn r15_a_stage_report_of_a_call_placed_here_keeps_the_probe_readings() {
+    if on_pc() {
+        return;
+    }
+    // busy_load 0.75 and no min_available_mb: the floor is 2,048 MB.
+    let f = Fake::new().with_policy();
+    let (door, repo) = (f.door(), f.s("repo"));
+    let t = f.t.clone();
+    let meminfo = "MemTotal: 32000000 kB\nMemAvailable:   16777216 kB\n";
+    let r = f.request("implementer");
+    let running = f.start(r, true);
+    // Busy: the probe answered, the load is over the policy's.
+    fs::write(t.join("pc/loadavg"), "9.00 9.00 9.00 1/100 1\n").unwrap();
+    let busy = check_client(&t, &door, &[&repo, "--", "true"]);
+    assert_eq!(busy.status.code(), Some(0), "{busy:?}");
+    assert_eq!(text(&busy.stderr), "check: on this host (pc_busy)\n");
+    fs::write(t.join("pc/loadavg"), "0.10 0.10 0.10 1/100 1\n").unwrap();
+    // Low memory: 1,024 MB of Linux, under the floor.
+    fs::write(
+        t.join("pc/meminfo"),
+        "MemTotal: 32000000 kB\nMemAvailable:   1048576 kB\n",
+    )
+    .unwrap();
+    let low = check_client(&t, &door, &[&repo, "--", "true"]);
+    assert_eq!(low.status.code(), Some(0), "{low:?}");
+    assert_eq!(text(&low.stderr), "check: on this host (pc_memory_low)\n");
+    fs::write(t.join("pc/meminfo"), meminfo).unwrap();
+    // Lost: the probe answered and the PC took the call, whose status never came back.
+    write(&t.join("pc/lose"), "", 0o644);
+    let lost = check_client(&t, &door, &[&repo, "--", "true"]);
+    assert_eq!(lost.status.code(), Some(0), "{lost:?}");
+    let err = text(&lost.stderr);
+    assert!(err.starts_with("check: on pc ("), "{err}");
+    assert!(err.ends_with("check: on this host (pc_lost)\n"), "{err}");
+    fs::remove_file(t.join("pc/lose")).unwrap();
+    // Down: no probe answered.
+    write(&t.join("pc/down"), "", 0o644);
+    let down = check_client(&t, &door, &[&repo, "--", "true"]);
+    assert_eq!(down.status.code(), Some(0), "{down:?}");
+    assert_eq!(text(&down.stderr), "check: on this host (pc_unreachable)\n");
+    fs::remove_file(t.join("pc/down")).unwrap();
+    let (f, result) = running.finish();
+    assert_eq!(result.unwrap().1, 0);
+    let rows = f.lines("checks.jsonl");
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    for row in &rows {
+        let mut keys: Vec<&str> = row
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, REPORTED_KEYS, "{row}");
+        assert_eq!(
+            (
+                &row["host"],
+                &row["reported_by"],
+                &row["command"],
+                &row["exit"]
+            ),
+            (&json!("local"), &json!("stage"), &json!(["true"]), &json!(0)),
+            "{row}"
+        );
+        // No build lock: no wait is measured.
+        assert_eq!(row["lock_wait_seconds"], Value::Null, "{row}");
+    }
+    let reasons: Vec<&Value> = rows.iter().map(|r| &r["reason"]).collect();
+    assert_eq!(
+        reasons,
+        [
+            &json!("pc_busy"),
+            &json!("pc_memory_low"),
+            &json!("pc_lost"),
+            &json!("pc_unreachable")
+        ]
+    );
+    // Busy, low and lost keep what the probe read; unreachable, whose probe never answered, none.
+    let expected: [[Value; 6]; 4] = [
+        [
+            json!(4),
+            json!(9.0),
+            json!(16384),
+            json!(8192),
+            json!(8192),
+            Value::Null,
+        ],
+        [
+            json!(4),
+            json!(0.1),
+            json!(1024),
+            json!(8192),
+            json!(1024),
+            Value::Null,
+        ],
+        fake_readings(),
+        std::array::from_fn(|_| Value::Null),
+    ];
+    for (row, want) in rows.iter().zip(&expected) {
+        assert_eq!(readings(row), want.each_ref(), "{row}");
+    }
+    assert!(!f.t.join("client-checks.jsonl").exists());
+}
+
 /// The stage's script of the head test: a commit in its worktree after the launch, then `ap check`
 /// of it through the door; its notes go to `@D@`, its worktree is `@R@`.
 const COMMIT_THEN_CHECK: &str = r#"export AP_POLICY_FILE=@D@/policy.json HOST_CARGO_LOCK=@D@/build.lock
@@ -3335,6 +3467,8 @@ fn r27_owed_hows_run_here_once_each_and_leave_their_rows() {
         assert_eq!(row["command"], json!(["bash", "-c", how]), "{row}");
         assert_eq!(row["exit"], json!(exit), "{row}");
         assert!(row["lock_wait_seconds"].is_number(), "{row}");
+        // The owed call keeps what the door's probe read for the whole check (R15).
+        assert_eq!(readings(row), fake_readings().each_ref(), "{row}");
     }
     assert!(rows.iter().all(|r| r["reason"] != json!("skip_rows_here")));
     assert!(!t.join("client-checks.jsonl").exists());
@@ -3385,6 +3519,7 @@ fn r27_a_red_lost_or_busy_pc_check_owes_nothing() {
         (&last["host"], &last["reason"], &last["command"]),
         (&json!("local"), &json!("pc_lost"), &json!(["./check"]))
     );
+    assert_eq!(readings(&last), fake_readings().each_ref(), "{last}");
     fs::remove_file(t.join("pc/lose")).unwrap();
     // Busy: here.
     fs::write(t.join("pc/loadavg"), "9.00 9.00 9.00 1/100 1\n").unwrap();

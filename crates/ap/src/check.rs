@@ -1338,9 +1338,12 @@ pub(crate) struct Reported<'a> {
     pub run: &'a str,
     /// The head the stage sent in its report, null when it sent none.
     pub head_reported: Option<String>,
+    /// What the door's probe read for the `check` request that gave the call, None where it was
+    /// not probed or the probe did not answer.
+    pub probe: Option<&'a Probe>,
 }
 /// The row of a call the stage ran here under the door, appended by the door from the stage's
-/// report (R15): host `local`, nothing of the PC, `reported_by` `stage`.
+/// report (R15): host `local`, what the door's probe read, `reported_by` `stage`.
 pub(crate) fn record_reported(ctx: &Ctx, r: &Reported) {
     let start = Duration::try_from_secs_f64(r.seconds)
         .ok()
@@ -1359,11 +1362,11 @@ pub(crate) fn record_reported(ctx: &Ctx, r: &Reported) {
         "head_reported": r.head_reported,
         "command": r.command,
         "exit": r.exit,
-        "pc_cpus": null,
-        "pc_load": null,
-        "pc_wsl_available_mb": null,
-        "pc_windows_available_mb": null,
-        "pc_available_mb": null,
+        "pc_cpus": r.probe.map(|p| p.cpus),
+        "pc_load": r.probe.map(Probe::load_value),
+        "pc_wsl_available_mb": r.probe.map(|p| p.wsl_mb),
+        "pc_windows_available_mb": r.probe.and_then(|p| p.windows_mb),
+        "pc_available_mb": r.probe.map(Probe::available_mb),
         "pc_min_wsl_available_mb": null,
         "lock_wait_seconds": r.lock_wait,
         "run": r.run,
@@ -1430,6 +1433,8 @@ pub(crate) struct Owed {
 /// the stage's run record and the head the stage sent (`door`). With `by_skips`, a whole check is read
 /// against the `vps` rows of `ci/skips.json` (R27): a table not of its form makes it the stage's to
 /// run here; met rows, after an exit 0 on the PC, are owed, their `how` lines the stage's to run here.
+/// Beside the end it returns what the probe of R4 read for this request, which the row of a call the
+/// stage then runs here keeps (R15): None where the request was not probed or the probe did not answer.
 pub(crate) fn for_door(
     ctx: &Ctx,
     call: &Call,
@@ -1438,15 +1443,15 @@ pub(crate) fn for_door(
     door: (&str, Option<&str>),
     served: &dyn Fn() -> bool,
     by_skips: bool,
-) -> Ended {
+) -> (Ended, Option<Probe>) {
     let tree = match worktree(ctx, &call.dir) {
         Ok(t) => t,
-        Err(f) => return Ended::Here(f.code),
+        Err(f) => return (Ended::Here(f.code), None),
     };
     let pc = match work::policy(&PolicyAt(policy)).and_then(|v| v.map_or(Ok(None), |v| hosts(&v))) {
         Ok(Some(pc)) => pc,
-        Ok(None) => return Ended::Here("no_pc_in_policy"),
-        Err(f) => return Ended::Here(f.code),
+        Ok(None) => return (Ended::Here("no_pc_in_policy"), None),
+        Err(f) => return (Ended::Here(f.code), None),
     };
     // R27: `whole` first, so a command that is not a whole check starts no git for this.
     let owed = if by_skips && whole(&call.command) {
@@ -1455,15 +1460,15 @@ pub(crate) fn for_door(
         Skips::No
     };
     if let Skips::Here = owed {
-        return Ended::Here("skip_rows_here");
+        return (Ended::Here("skip_rows_here"), None);
     }
     let deadline = arrival + Duration::from_secs(call.timeout);
     let key = digest(tree.dir.as_bytes())[..16].to_owned();
     match place(ctx, &pc, &key, worktree_engine(ctx, &tree.dir).as_deref()) {
-        Place::Here(reason, _) => Ended::Here(reason),
+        Place::Here(reason, probe) => (Ended::Here(reason), probe),
         Place::Pc { probe, head } => {
             ctx.say(&on_pc_line(&probe));
-            match on_pc(ctx, &pc, call, &tree, &key, head.as_deref(), deadline) {
+            let ended = match on_pc(ctx, &pc, call, &tree, &key, head.as_deref(), deadline) {
                 Ok((exit, low)) => {
                     if served() {
                         let seconds = (arrival.elapsed().as_millis() as f64) / 1000.0;
@@ -1491,7 +1496,8 @@ pub(crate) fn for_door(
                     }
                 }
                 Err(()) => Ended::Here("pc_lost"),
-            }
+            };
+            (ended, Some(probe))
         }
     }
 }
