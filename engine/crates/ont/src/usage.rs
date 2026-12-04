@@ -118,7 +118,7 @@ const SPECS: &[Spec] = &[
         words: &["index"],
         files: &[0],
         form: "index [--source NAME]...",
-        options: &["--source"],
+        options: &["--source", "--sql-store"],
         stdin: false,
         fields: "",
         example: "ont index --source task_states",

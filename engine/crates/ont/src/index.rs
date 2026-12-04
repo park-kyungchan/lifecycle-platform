@@ -23,14 +23,19 @@ use crate::principal::fresh_revision;
 use crate::refusal::{open_store, st, store_err};
 use crate::sources::{self, Listing, Record};
 use crate::{Answer, Context, Failure, Refusal};
-use ont_core::schema::{FileSourceKind, ObjectType, Owner, PropertyType, Schema, Transform};
+use ont_core::schema::{
+    FileSourceKind, ObjectType, Owner, PropertyType, Schema, SchemaPin, SchemaSet, Transform,
+    Violation,
+};
 use ont_core::{Change, Coverage, Id, Knowledge, Lineage, Observation, Scope};
+use ont_sql::DomainRead;
 use ont_store::Append;
-use ont_store::schema_mode::{SchemaHead, StoreRefusal};
+use ont_store::schema_mode::{SchemaWrite, StoreRefusal};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 /// Most existing heads of one source the retraction scan will list.
 const MAX_EXISTING_HEADS: usize = 100_000;
@@ -102,6 +107,33 @@ struct Mapped {
 
 pub fn index(ctx: &Context, req: &IndexRequest) -> Result<Answer, Failure> {
     crate::refuse_read_only(ctx)?;
+    check_sources(req)?;
+    let mut store = open_store(&ctx.store, true)?;
+    let mut lock = ctx.store.as_os_str().to_os_string();
+    lock.push(".index.lock");
+    let _run_lock = take_run_lock(Path::new(&lock))?;
+    let set = st!(store.schema_set()).clone();
+    run_plan(req, &set, |schema, name| {
+        run_source(&mut store, schema, name, ctx.now)
+    })
+}
+
+/// `index` on the second store core (`specs/ont/index.md` R44 to R47): the
+/// request and the plan as [`index`], each source in one
+/// `ont_sql::Store::write` on the file of the schema that declares it.
+pub fn index_sql(ctx: &Context, req: &IndexRequest, dir: &Path) -> Result<Answer, Failure> {
+    crate::refuse_read_only(ctx)?;
+    check_sources(req)?;
+    let mut store = crate::sql::open(dir)?;
+    let _run_lock = take_run_lock(&store.dir().join("index.lock"))?;
+    let set = store.schema_set().clone();
+    run_plan(req, &set, |schema, name| {
+        run_source_sql(&mut store, schema, name, ctx.now)
+    })
+}
+
+/// `sources`, when given, is a nonempty array of distinct names.
+fn check_sources(req: &IndexRequest) -> Result<(), Failure> {
     if let Some(names) = &req.sources {
         let distinct: BTreeSet<&String> = names.iter().collect();
         if names.is_empty() || distinct.len() != names.len() {
@@ -113,9 +145,20 @@ pub fn index(ctx: &Context, req: &IndexRequest) -> Result<Answer, Failure> {
             .into());
         }
     }
-    let mut store = open_store(&ctx.store, true)?;
-    let _run_lock = take_run_lock(&ctx.store)?;
-    let set = st!(store.schema_set()).clone();
+    Ok(())
+}
+
+/// What one source run answers: the outer `Err` fails the command, the inner
+/// one the source.
+type SourceRun = Result<Result<(usize, usize, Counts), Failed>, Failure>;
+
+/// The plan of the run, each source by `run`, and the answer: the same for
+/// both cores.
+fn run_plan(
+    req: &IndexRequest,
+    set: &SchemaSet,
+    mut run: impl FnMut(&Schema, &str) -> SourceRun,
+) -> Result<Answer, Failure> {
     let revision = fresh_revision()?;
     // (domain, source) in the order to run.
     let mut plan: Vec<(String, String)> = Vec::new();
@@ -159,7 +202,7 @@ pub fn index(ctx: &Context, req: &IndexRequest) -> Result<Answer, Failure> {
             .ok_or(Failure::Internal(crate::internal!("schema_missing")))?;
         let kind = schema.sources[name].kind.clone();
         let mut entry = json!({"domain":domain,"source":name,"kind":kind});
-        match run_source(&mut store, schema, name, ctx.now)? {
+        match run(schema, name)? {
             Ok((listing_records, skipped, counts)) => {
                 entry["records"] = json!(listing_records);
                 entry["skipped_symlinks"] = json!(skipped);
@@ -208,23 +251,22 @@ pub fn index(ctx: &Context, req: &IndexRequest) -> Result<Answer, Failure> {
 }
 
 /// One `index` run at a time per store: an exclusive non-blocking advisory
-/// lock on `<store>.index.lock` (mode 0600, opened `O_NOFOLLOW`, so a symlink
-/// at that name is not followed), held until the returned file is dropped.
+/// lock on `lock` (mode 0600, opened `O_NOFOLLOW`, so a symlink at that name
+/// is not followed), held until the returned file is dropped: the present
+/// core's `<store>.index.lock`, the second core's `DIR/index.lock`.
 /// A held lock is the refusal `index_busy`; a lock file that cannot be opened
 /// or created (a symlink, a directory without write permission) is the
 /// refusal `index_lock_unavailable`. The lock file is never removed.
-fn take_run_lock(store: &std::path::Path) -> Result<std::fs::File, Failure> {
+fn take_run_lock(lock: &Path) -> Result<std::fs::File, Failure> {
     use rustix::fs::OFlags;
     use std::os::unix::fs::OpenOptionsExt;
-    let mut name = store.as_os_str().to_os_string();
-    name.push(".index.lock");
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .mode(0o600)
         .custom_flags((OFlags::NOFOLLOW | OFlags::CLOEXEC).bits() as i32)
-        .open(&name)
+        .open(lock)
         .map_err(|_| Refusal::new("index_lock_unavailable"))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
@@ -233,15 +275,41 @@ fn take_run_lock(store: &std::path::Path) -> Result<std::fs::File, Failure> {
     }
 }
 
-/// Run one source. The outer `Err` is a failure of the whole command (a busy
-/// or damaged store); the inner `Err` is a failed source.
-#[allow(clippy::type_complexity)]
-fn run_source(
-    store: &mut ont_store::Store,
-    schema: &Schema,
-    name: &str,
-    now: u64,
-) -> Result<Result<(usize, usize, Counts), Failed>, Failure> {
+/// A source read and mapped, ready for its transaction.
+struct Prepared {
+    /// The object types the source owns, in name order.
+    owned: Vec<String>,
+    mapped: Vec<Mapped>,
+    records: usize,
+    skipped_symlinks: usize,
+    fresh_until: u64,
+    scope: Scope,
+    listing_sha: String,
+    complete_listing: bool,
+}
+impl Prepared {
+    fn fail(&self, code: impl Into<String>, at: impl Into<String>) -> Failed {
+        Failed {
+            code: code.into(),
+            at: at.into(),
+            records: self.records,
+            skipped_symlinks: self.skipped_symlinks,
+        }
+    }
+    /// A refusal of the source's transaction as the source's failure:
+    /// `code` or `code:<violation code>`, at the violation's pointer.
+    fn refused(&self, code: &str, violation: Option<&Violation>) -> Failed {
+        match violation {
+            Some(v) => self.fail(format!("{code}:{}", v.code), v.pointer.clone()),
+            None => self.fail(code, ""),
+        }
+    }
+}
+
+/// Read and map one source: the part of a run before its transaction, the
+/// same for both cores. The outer `Err` fails the command; the inner one the
+/// source.
+fn prepare(schema: &Schema, name: &str, now: u64) -> Result<Result<Prepared, Failed>, Failure> {
     let def = &schema.sources[name];
     let spec = match def.file_spec() {
         Ok(Some(spec)) => spec,
@@ -326,10 +394,357 @@ fn run_source(
             }
         }
     }
+    let listing_sha = {
+        let mut h = Sha256::new();
+        for r in &records {
+            h.update(r.path.as_bytes());
+            h.update(b"\n");
+        }
+        format!("{:x}", h.finalize())
+    };
+    Ok(Ok(Prepared {
+        owned: owned.iter().map(|(n, _)| (*n).clone()).collect(),
+        mapped,
+        records: record_count,
+        skipped_symlinks,
+        fresh_until,
+        scope,
+        listing_sha,
+        complete_listing: spec.complete_listing,
+    }))
+}
+
+/// An object's head as a core reads it inside the source's transaction:
+/// what the decision compares.
+struct HeadState {
+    revision: String,
+    fields: BTreeMap<String, Knowledge>,
+    coverage: Coverage,
+    /// `lineage.artifact_sha256` of the head's observation.
+    artifact_sha256: String,
+    observed_at: u64,
+    fresh_until: u64,
+    /// The pin of the install the head was written under.
+    pin: SchemaPin,
+    retracted: bool,
+}
+
+/// What a mapped record does to its object.
+#[derive(Debug, PartialEq)]
+enum Decision {
+    Append {
+        change: Change,
+        supersedes: Option<String>,
+        n: u64,
+        observed_at: u64,
+    },
+    Renew {
+        observed_at: u64,
+    },
+    Unchanged,
+}
+
+/// The decision for one mapped record over its head, the same for both
+/// cores (`specs/ont/index.md` R20 to R31): no head or a retracted head is
+/// `initial`; different fields an `update`; equal fields with other bytes,
+/// coverage or pin a `refresh`; a stale head, or a later record time, a
+/// renewal; else unchanged. `Err` is the source's failure `(code, place)`.
+fn decide(
+    head: Option<&HeadState>,
+    m: &Mapped,
+    now: u64,
+    store_pin: Option<&SchemaPin>,
+) -> Result<Decision, (String, String)> {
+    // The time of the observation this record makes: the run's time, or for
+    // a `records` source the record's own time `T`.
+    let at = m.time.unwrap_or(now);
+    let Some(h) = head else {
+        return Ok(Decision::Append {
+            change: Change::Initial,
+            supersedes: None,
+            n: 0,
+            observed_at: at,
+        });
+    };
+    let Some(n) = revision_number(&h.revision).and_then(|n| n.checked_add(1)) else {
+        return Err(("revision_unparseable".into(), m.id.native_key.clone()));
+    };
+    if h.retracted {
+        return Ok(Decision::Append {
+            change: Change::Initial,
+            supersedes: None,
+            n,
+            observed_at: at,
+        });
+    }
+    if h.fields != m.fields {
+        if m.time.is_some() && at < h.observed_at {
+            // Older content over newer: the source fails.
+            return Err(("record_older_than_head".into(), m.place.clone()));
+        }
+        return Ok(Decision::Append {
+            change: Change::Update,
+            supersedes: Some(h.revision.clone()),
+            n,
+            observed_at: at,
+        });
+    }
+    let later = if m.time.is_some() {
+        at.max(h.observed_at)
+    } else {
+        at
+    };
+    if h.artifact_sha256 != m.sha256 || h.coverage != m.coverage || Some(&h.pin) != store_pin {
+        return Ok(Decision::Append {
+            change: Change::Refresh,
+            supersedes: Some(h.revision.clone()),
+            n,
+            observed_at: later,
+        });
+    }
+    if now > h.fresh_until || (m.time.is_some() && at > h.observed_at) {
+        return Ok(Decision::Renew { observed_at: later });
+    }
+    Ok(Decision::Unchanged)
+}
+
+/// The writes one core gives the shared transaction of a source.
+trait SourceTx {
+    type Refusal;
+    fn head(&mut self, id: &Id) -> Result<Option<HeadState>, Self::Refusal>;
+    fn append(
+        &mut self,
+        id: &Id,
+        scope: &Scope,
+        observation: Observation,
+    ) -> Result<(), Self::Refusal>;
+    fn renew(&mut self, id: &Id, observed_at: u64, fresh_until: u64) -> Result<(), Self::Refusal>;
+    /// The pin of the source's domain in the transaction's schema set.
+    fn store_pin(&self) -> Option<&SchemaPin>;
+    /// The refusal that rolls the transaction back for a failed source.
+    fn abort(&self) -> Self::Refusal;
+}
+
+/// The transaction of one source on either core: the decision per mapped
+/// record, then with `complete_listing` a retraction of each live head in
+/// `existing` that no record named. A failure of the source is put in
+/// `aborted` and rolls the transaction back.
+fn write_source<T: SourceTx>(
+    tx: &mut T,
+    p: &Prepared,
+    existing: &[Id],
+    now: u64,
+    aborted: &mut Option<(String, String)>,
+) -> Result<Counts, T::Refusal> {
+    let mut counts = Counts::default();
+    let mut keys: BTreeSet<&Id> = BTreeSet::new();
+    for m in &p.mapped {
+        keys.insert(&m.id);
+        let head = tx.head(&m.id)?;
+        let (change, supersedes, n, observed_at) =
+            match decide(head.as_ref(), m, now, tx.store_pin()) {
+                Err(cause) => {
+                    *aborted = Some(cause);
+                    return Err(tx.abort());
+                }
+                Ok(Decision::Unchanged) => {
+                    counts.unchanged += 1;
+                    continue;
+                }
+                Ok(Decision::Renew { observed_at }) => {
+                    tx.renew(&m.id, observed_at, p.fresh_until)?;
+                    counts.renewed += 1;
+                    continue;
+                }
+                Ok(Decision::Append {
+                    change,
+                    supersedes,
+                    n,
+                    observed_at,
+                }) => (change, supersedes, n, observed_at),
+            };
+        match change {
+            Change::Initial => counts.initial += 1,
+            Change::Update => counts.update += 1,
+            _ => counts.refresh += 1,
+        }
+        tx.append(
+            &m.id,
+            &p.scope,
+            Observation {
+                revision: format!("r{n}@{now}"),
+                source_revision: m.sha256.clone(),
+                observed_at,
+                fresh_until: p.fresh_until,
+                change,
+                supersedes,
+                coverage: m.coverage.clone(),
+                fields: m.fields.clone(),
+                lineage: Lineage {
+                    artifact_sha256: m.sha256.clone(),
+                    pointer: String::new(),
+                },
+            },
+        )?;
+    }
+    if p.complete_listing {
+        for id in existing {
+            if keys.contains(id) {
+                continue;
+            }
+            let Some(head) = tx.head(id)? else {
+                continue;
+            };
+            if head.retracted {
+                continue;
+            }
+            let Some(n) = revision_number(&head.revision).and_then(|n| n.checked_add(1)) else {
+                *aborted = Some(("revision_unparseable".into(), id.native_key.clone()));
+                return Err(tx.abort());
+            };
+            counts.retraction += 1;
+            tx.append(
+                id,
+                &p.scope,
+                Observation {
+                    revision: format!("r{n}@{now}"),
+                    source_revision: p.listing_sha.clone(),
+                    observed_at: now,
+                    fresh_until: p.fresh_until,
+                    change: Change::Retraction,
+                    supersedes: Some(head.revision),
+                    coverage: Coverage::Complete,
+                    fields: BTreeMap::new(),
+                    lineage: Lineage {
+                        artifact_sha256: p.listing_sha.clone(),
+                        pointer: String::new(),
+                    },
+                },
+            )?;
+        }
+    }
+    Ok(counts)
+}
+
+/// The present core's transaction.
+struct PresentTx<'t, 'a> {
+    tx: &'t mut SchemaWrite<'a>,
+    pin: Option<SchemaPin>,
+}
+impl SourceTx for PresentTx<'_, '_> {
+    type Refusal = StoreRefusal;
+    fn head(&mut self, id: &Id) -> Result<Option<HeadState>, StoreRefusal> {
+        Ok(self.tx.head(id)?.map(|h| {
+            let obs = h.head.observation;
+            HeadState {
+                revision: obs.revision,
+                fields: obs.fields,
+                coverage: obs.coverage,
+                artifact_sha256: obs.lineage.artifact_sha256,
+                observed_at: obs.observed_at,
+                fresh_until: obs.fresh_until,
+                pin: h.schema_pin,
+                retracted: h.retracted,
+            }
+        }))
+    }
+    fn append(
+        &mut self,
+        id: &Id,
+        scope: &Scope,
+        observation: Observation,
+    ) -> Result<(), StoreRefusal> {
+        self.tx.append(&Append {
+            id: id.clone(),
+            scope: scope.clone(),
+            observation,
+        })
+    }
+    fn renew(&mut self, id: &Id, observed_at: u64, fresh_until: u64) -> Result<(), StoreRefusal> {
+        self.tx.renew(id, observed_at, fresh_until)
+    }
+    fn store_pin(&self) -> Option<&SchemaPin> {
+        self.pin.as_ref()
+    }
+    fn abort(&self) -> StoreRefusal {
+        StoreRefusal::new("index_aborted")
+    }
+}
+
+/// The second core's transaction (`specs/ont/index.md` R45): a head is its
+/// `heads` row with the history row of its sequence; an append is one
+/// `Write::append` with the run's time as `ingested_at`, a renewal one
+/// `Write::renew`.
+struct SqlTx<'t, 'a> {
+    w: &'t mut ont_sql::Write<'a>,
+    now: u64,
+    pin: Option<SchemaPin>,
+}
+impl SourceTx for SqlTx<'_, '_> {
+    type Refusal = ont_sql::Refusal;
+    fn head(&mut self, id: &Id) -> Result<Option<HeadState>, ont_sql::Refusal> {
+        let Some(head) = self.w.head(&id.object_type, &id.native_key)? else {
+            return Ok(None);
+        };
+        let row = DomainRead::head_row(&*self.w, &head)?;
+        Ok(Some(HeadState {
+            revision: head.revision,
+            fields: head.fields,
+            coverage: row.coverage,
+            artifact_sha256: row.lineage.artifact_sha256,
+            observed_at: row.observed_at,
+            fresh_until: row.fresh_until,
+            pin: row.schema,
+            retracted: head.retracted,
+        }))
+    }
+    fn append(
+        &mut self,
+        id: &Id,
+        scope: &Scope,
+        observation: Observation,
+    ) -> Result<(), ont_sql::Refusal> {
+        self.w
+            .append(&ont_sql::Edit {
+                object_type: id.object_type.clone(),
+                key: id.native_key.clone(),
+                scope: scope.clone(),
+                observation,
+                ingested_at: self.now,
+            })
+            .map(|_| ())
+    }
+    fn renew(
+        &mut self,
+        id: &Id,
+        observed_at: u64,
+        fresh_until: u64,
+    ) -> Result<(), ont_sql::Refusal> {
+        self.w
+            .renew(&id.object_type, &id.native_key, observed_at, fresh_until)
+    }
+    fn store_pin(&self) -> Option<&SchemaPin> {
+        self.pin.as_ref()
+    }
+    fn abort(&self) -> ont_sql::Refusal {
+        ont_sql::Refusal {
+            code: "index_aborted",
+            violations: vec![],
+        }
+    }
+}
+
+/// Run one source on the present core. The outer `Err` is a failure of the
+/// whole command (a busy or damaged store); the inner `Err` is a failed source.
+fn run_source(store: &mut ont_store::Store, schema: &Schema, name: &str, now: u64) -> SourceRun {
+    let p = match prepare(schema, name, now)? {
+        Ok(p) => p,
+        Err(f) => return Ok(Err(f)),
+    };
     // Retraction candidates: the non-retracted heads of the owned types.
     let mut existing: Vec<Id> = Vec::new();
-    if spec.complete_listing {
-        for (type_name, _) in &owned {
+    if p.complete_listing {
+        for type_name in &p.owned {
             let mut after: Option<Id> = None;
             loop {
                 let page = store
@@ -341,7 +756,7 @@ fn run_source(
                 }
                 existing.extend(page.into_iter().map(|h| h.id));
                 if existing.len() > MAX_EXISTING_HEADS {
-                    return fail("existing_heads_too_many", (*type_name).clone());
+                    return Ok(Err(p.fail("existing_heads_too_many", type_name.clone())));
                 }
                 if done {
                     break;
@@ -349,152 +764,109 @@ fn run_source(
             }
         }
     }
-    let listing_sha = {
-        let mut h = Sha256::new();
-        for r in &records {
-            h.update(r.path.as_bytes());
-            h.update(b"\n");
-        }
-        format!("{:x}", h.finalize())
-    };
     let mut aborted: Option<(String, String)> = None;
     let result = store.write(now, |tx| {
-        let store_pin = tx.schema_set().pin(&schema.domain).cloned();
-        let mut counts = Counts::default();
-        let mut keys: BTreeSet<&Id> = BTreeSet::new();
-        for m in &mapped {
-            keys.insert(&m.id);
-            let head = tx.head(&m.id)?;
-            // The time of the observation this record makes: the run's time,
-            // or for a `records` source the record's own time `T`.
-            let at = m.time.unwrap_or(now);
-            let (change, supersedes, n, observed_at) = match &head {
-                None => (Change::Initial, None, 0, at),
-                Some(h) => {
-                    let obs = &h.head.observation;
-                    let Some(n) = revision_number(&obs.revision).and_then(|n| n.checked_add(1))
-                    else {
-                        aborted = Some(("revision_unparseable".into(), m.id.native_key.clone()));
-                        return Err(StoreRefusal::new("index_aborted"));
-                    };
-                    if h.retracted {
-                        (Change::Initial, None, n, at)
-                    } else if obs.fields != m.fields {
-                        if m.time.is_some() && at < obs.observed_at {
-                            // Older content over newer: the source fails.
-                            aborted = Some(("record_older_than_head".into(), m.place.clone()));
-                            return Err(StoreRefusal::new("index_aborted"));
-                        }
-                        (Change::Update, Some(obs.revision.clone()), n, at)
-                    } else if obs.lineage.artifact_sha256 != m.sha256
-                        || obs.coverage != m.coverage
-                        || Some(&h.schema_pin) != store_pin.as_ref()
-                    {
-                        let later = if m.time.is_some() {
-                            at.max(obs.observed_at)
-                        } else {
-                            at
-                        };
-                        (Change::Refresh, Some(obs.revision.clone()), n, later)
-                    } else if now > obs.fresh_until || (m.time.is_some() && at > obs.observed_at) {
-                        let later = if m.time.is_some() {
-                            at.max(obs.observed_at)
-                        } else {
-                            at
-                        };
-                        tx.renew(&m.id, later, fresh_until)?;
-                        counts.renewed += 1;
-                        continue;
-                    } else {
-                        counts.unchanged += 1;
-                        continue;
-                    }
-                }
-            };
-            match change {
-                Change::Initial => counts.initial += 1,
-                Change::Update => counts.update += 1,
-                _ => counts.refresh += 1,
-            }
-            tx.append(&Append {
-                id: m.id.clone(),
-                scope: scope.clone(),
-                observation: Observation {
-                    revision: format!("r{n}@{now}"),
-                    source_revision: m.sha256.clone(),
-                    observed_at,
-                    fresh_until,
-                    change,
-                    supersedes,
-                    coverage: m.coverage.clone(),
-                    fields: m.fields.clone(),
-                    lineage: Lineage {
-                        artifact_sha256: m.sha256.clone(),
-                        pointer: String::new(),
-                    },
-                },
-            })?;
-        }
-        if spec.complete_listing {
-            for id in &existing {
-                if keys.contains(id) {
-                    continue;
-                }
-                let Some(head): Option<SchemaHead> = tx.head(id)? else {
-                    continue;
-                };
-                if head.retracted {
-                    continue;
-                }
-                let obs = &head.head.observation;
-                let Some(n) = revision_number(&obs.revision).and_then(|n| n.checked_add(1)) else {
-                    aborted = Some(("revision_unparseable".into(), id.native_key.clone()));
-                    return Err(StoreRefusal::new("index_aborted"));
-                };
-                counts.retraction += 1;
-                tx.append(&Append {
-                    id: id.clone(),
-                    scope: scope.clone(),
-                    observation: Observation {
-                        revision: format!("r{n}@{now}"),
-                        source_revision: listing_sha.clone(),
-                        observed_at: now,
-                        fresh_until,
-                        change: Change::Retraction,
-                        supersedes: Some(obs.revision.clone()),
-                        coverage: Coverage::Complete,
-                        fields: BTreeMap::new(),
-                        lineage: Lineage {
-                            artifact_sha256: listing_sha.clone(),
-                            pointer: String::new(),
-                        },
-                    },
-                })?;
-            }
-        }
-        Ok(counts)
+        let pin = tx.schema_set().pin(&schema.domain).cloned();
+        write_source(&mut PresentTx { tx, pin }, &p, &existing, now, &mut aborted)
     });
     match result {
-        Ok(counts) => Ok(Ok((record_count, skipped_symlinks, counts))),
-        Err(e) => {
-            if let Some((code, at)) = aborted {
-                return fail(&code, at);
+        Ok(counts) => Ok(Ok((p.records, p.skipped_symlinks, counts))),
+        Err(_) if aborted.is_some() => {
+            let (code, at) = aborted.unwrap_or_default();
+            Ok(Err(p.fail(code, at)))
+        }
+        Err(e) if e.code == "store_busy" || e.code == "store_failure" => Err(store_err(e)),
+        Err(e) => Ok(Err(p.refused(e.code, e.violation.as_ref()))),
+    }
+}
+
+/// Run one source on the second core (`specs/ont/index.md` R44 to R46): one
+/// `ont_sql::Store::write` on the file of the schema that declares the source;
+/// the retraction candidates are read inside it. Outer and inner `Err` as
+/// [`run_source`].
+fn run_source_sql(store: &mut ont_sql::Store, schema: &Schema, name: &str, now: u64) -> SourceRun {
+    let p = match prepare(schema, name, now)? {
+        Ok(p) => p,
+        Err(f) => return Ok(Err(f)),
+    };
+    let mut aborted: Option<(String, String)> = None;
+    let result = store.write(&schema.domain, |w| {
+        let pin = w.schema_set().pin(&schema.domain).cloned();
+        let existing = if p.complete_listing {
+            match live_heads(w, &schema.namespace, &p.owned)? {
+                Ok(existing) => existing,
+                Err(cause) => {
+                    aborted = Some(cause);
+                    return Err(ont_sql::Refusal {
+                        code: "index_aborted",
+                        violations: vec![],
+                    });
+                }
             }
-            if e.code == "store_busy" || e.code == "store_failure" {
-                return Err(store_err(e));
+        } else {
+            Vec::new()
+        };
+        write_source(&mut SqlTx { w, now, pin }, &p, &existing, now, &mut aborted)
+    });
+    match result {
+        Ok(counts) => Ok(Ok((p.records, p.skipped_symlinks, counts))),
+        Err(_) if aborted.is_some() => {
+            let (code, at) = aborted.unwrap_or_default();
+            Ok(Err(p.fail(code, at)))
+        }
+        Err(e) if e.code == "store_busy" || e.code == "store_failure" => {
+            Err(crate::sql::sql_err(e))
+        }
+        Err(e) => Ok(Err(p.refused(e.code, e.violations.first()))),
+    }
+}
+
+/// The non-retracted heads of the owned types inside the transaction, each
+/// type's in key order; more than [`MAX_EXISTING_HEADS`] in all fails the
+/// source at the type that passes the bound.
+fn live_heads(
+    w: &ont_sql::Write<'_>,
+    namespace: &ont_core::Namespace,
+    owned: &[String],
+) -> Result<Result<Vec<Id>, (String, String)>, ont_sql::Refusal> {
+    let mut existing: Vec<Id> = Vec::new();
+    let connection = DomainRead::connection(w);
+    for type_name in owned {
+        let mut stmt = sql_db(
+            connection.prepare("SELECT key FROM heads WHERE type=?1 AND retracted=0 ORDER BY key"),
+        )?;
+        let mut rows = sql_db(stmt.query([type_name]))?;
+        while let Some(row) = sql_db(rows.next())? {
+            let key: String = sql_db(row.get(0))?;
+            existing.push(Id {
+                object_type: type_name.clone(),
+                namespace: namespace.clone(),
+                native_key: key,
+            });
+            if existing.len() > MAX_EXISTING_HEADS {
+                return Ok(Err(("existing_heads_too_many".into(), type_name.clone())));
             }
-            let at = e
-                .violation
-                .as_ref()
-                .map(|v| v.pointer.clone())
-                .unwrap_or_default();
-            let code = match &e.violation {
-                Some(v) => format!("{}:{}", e.code, v.code),
-                None => e.code.to_string(),
-            };
-            fail(&code, at)
         }
     }
+    Ok(Ok(existing))
+}
+
+/// SQLITE_BUSY is `store_busy`; any other SQLite error `store_failure`.
+fn sql_db<T>(result: ont_sql::rusqlite::Result<T>) -> Result<T, ont_sql::Refusal> {
+    result.map_err(|e| {
+        let code = match e {
+            ont_sql::rusqlite::Error::SqliteFailure(f, _)
+                if f.code == ont_sql::rusqlite::ErrorCode::DatabaseBusy =>
+            {
+                "store_busy"
+            }
+            _ => "store_failure",
+        };
+        ont_sql::Refusal {
+            code,
+            violations: vec![],
+        }
+    })
 }
 
 /// `N` of a revision `r<N>@<written_at>`.

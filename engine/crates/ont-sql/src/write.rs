@@ -278,6 +278,49 @@ impl<'a> Write<'a> {
         write_edit(&self.tx, self.domain, edit, self.pin.version)
     }
 
+    /// Renew the head of an object in place (`specs/ont/store-sql.md` R38):
+    /// the `observed_at` and `fresh_until` of the history row of its
+    /// `heads.sequence` change, every other column and row stays. It refuses
+    /// as `ont-store`'s renewal and then writes nothing.
+    pub fn renew(
+        &mut self,
+        object_type: &str,
+        key: &str,
+        observed_at: u64,
+        fresh_until: u64,
+    ) -> Result<(), Refusal> {
+        let head = read_head(&self.tx, self.domain, object_type, key)?
+            .filter(|h| !h.retracted)
+            .ok_or_else(|| Refusal::new("revision_conflict"))?;
+        let row = read_head_row(&self.tx, self.domain, &head)?;
+        if observed_at < row.observed_at {
+            return Err(Refusal::new("renewal_goes_back"));
+        }
+        let observation = Observation {
+            revision: row.revision,
+            source_revision: row.source_revision,
+            observed_at,
+            fresh_until,
+            change: row.change,
+            supersedes: row.supersedes,
+            coverage: row.coverage,
+            fields: head.fields,
+            lineage: row.lineage,
+        };
+        observation
+            .validate()
+            .map_err(|_| Refusal::new("invalid_evidence"))?;
+        ont_core::observation_payload(&observation).map_err(|e| Refusal::new(e.code()))?;
+        let changed = db(self.tx.execute(
+            "UPDATE history SET observed_at=?1, fresh_until=?2 WHERE sequence=?3",
+            params![to_i64(observed_at)?, to_i64(fresh_until)?, head.sequence],
+        ))?;
+        if changed != 1 {
+            return Err(Refusal::store_failure());
+        }
+        Ok(())
+    }
+
     /// Log one action, applied or refused; the answer is its `seq`.
     pub fn log_action(&mut self, row: &ActionRow) -> Result<i64, Refusal> {
         let shape = match row.outcome.as_str() {

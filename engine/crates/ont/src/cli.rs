@@ -49,7 +49,8 @@ struct Cli {
     store_given: bool,
     /// `--sql-store DIR`: `get`, `search`, `around`, `aggregate`, `log`,
     /// `describe` and `render` read the second core, `backup` copies it,
-    /// `action validate`, `action apply`, `action batch` and `fn` run on it.
+    /// `action validate`, `action apply`, `action batch`, `fn` and `index`
+    /// run on it.
     sql_store: Option<PathBuf>,
     now: Option<u64>,
     version: bool,
@@ -403,6 +404,13 @@ fn dispatch(cli: &Cli, stdin: impl Read, ctx: &Context) -> Result<Answer, Failur
             Describe => Op::Describe,
             Render => return render_command(cli, stdin, ctx, Some(dir)),
             Backup => return crate::sql::backup(ctx, dir),
+            Index => {
+                return crate::index::index_sql(
+                    ctx,
+                    &IndexRequest::parse(index_request(cli).to_string().as_bytes())?,
+                    dir,
+                );
+            }
             ActionValidate => {
                 let (request, ctx) = action_request(stdin, ctx)?;
                 return crate::action::validate_action_sql(
@@ -507,14 +515,7 @@ fn dispatch(cli: &Cli, stdin: impl Read, ctx: &Context) -> Result<Answer, Failur
                 },
             )
         }
-        Index => {
-            let request = if cli.sources.is_empty() {
-                json!({"op":"index"})
-            } else {
-                json!({"op":"index","sources":cli.sources})
-            };
-            execute(Op::Index, request.to_string().as_bytes(), ctx)
-        }
+        Index => execute(Op::Index, index_request(cli).to_string().as_bytes(), ctx),
         Search => execute(Op::Search, &read_request(stdin)?, ctx),
         Aggregate => execute(Op::Aggregate, &read_request(stdin)?, ctx),
         Around => execute(Op::Around, &read_request(stdin)?, ctx),
@@ -539,6 +540,15 @@ fn dispatch(cli: &Cli, stdin: impl Read, ctx: &Context) -> Result<Answer, Failur
         ),
         // `run` answers these three before `dispatch`.
         SchemaGen | Mcp | Serve => Err(invalid_argument("command").into()),
+    }
+}
+
+/// The request of `index` from its options: `--source NAME`, repeated.
+fn index_request(cli: &Cli) -> Value {
+    if cli.sources.is_empty() {
+        json!({"op":"index"})
+    } else {
+        json!({"op":"index","sources":cli.sources})
     }
 }
 
