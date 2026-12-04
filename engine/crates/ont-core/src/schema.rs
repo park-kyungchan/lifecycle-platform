@@ -80,6 +80,7 @@ pub mod codes {
     pub const UNKNOWN_INTERFACE: &str = "unknown_interface";
     pub const MISSING_INTERFACE_PROPERTY: &str = "missing_interface_property";
     pub const INTERFACE_REFERENCE_FROM_SOURCE: &str = "interface_reference_from_source";
+    pub const SQL_LIMIT_WITHOUT_ORDER_BY: &str = "sql_limit_without_order_by";
     pub const ALL: &[&str] = &[
         INVALID_FORMAT,
         INVALID_VERSION,
@@ -149,6 +150,7 @@ pub mod codes {
         UNKNOWN_INTERFACE,
         MISSING_INTERFACE_PROPERTY,
         INTERFACE_REFERENCE_FROM_SOURCE,
+        SQL_LIMIT_WITHOUT_ORDER_BY,
     ];
 }
 /// Whether rule `j` of an action (a `modify_object`, `delete_object`,
@@ -1225,6 +1227,26 @@ pub const MAX_ANSWER_BYTES: u64 = 1_048_576;
 pub const MAX_TIMEOUT_MS: u64 = 600_000;
 /// Longest `program` path, in bytes.
 pub const MAX_PROGRAM_BYTES: usize = 4096;
+/// Longest `sql` text of a function of kind sql, in bytes.
+pub const MAX_SQL_BYTES: usize = 16_384;
+
+/// The body of a function: a program the engine starts, or one SELECT over
+/// the SQL views of the second store core (`specs/ont/fn.md` R23).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FunctionKind {
+    #[default]
+    Program,
+    Sql,
+}
+impl FunctionKind {
+    /// The kind's name: `program` or `sql`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Program => "program",
+            Self::Sql => "sql",
+        }
+    }
+}
 
 /// A function a domain declares (`specs/ont/fn.md`): its signature and the
 /// program the engine starts. It is read from any JSON value, so that
@@ -1235,12 +1257,20 @@ pub const MAX_PROGRAM_BYTES: usize = 4096;
 pub struct FunctionDef {
     pub description: Option<String>,
     pub parameters: BTreeMap<String, FunctionParameter>,
-    /// The absolute path of the program.
+    /// The absolute path of the program ("" for kind sql).
     pub program: String,
-    /// The bound on the bytes of the program's standard output.
+    /// The bound on the bytes of the program's standard output, or of the
+    /// answer of kind sql.
     pub answer_bytes: u64,
-    /// The time limit of one call, in milliseconds.
+    /// The time limit of one call, in milliseconds (0 for kind sql).
     pub timeout_ms: u64,
+    /// The body's kind: a program, or one SELECT over the SQL views
+    /// (`specs/ont/fn.md` R23).
+    pub kind: FunctionKind,
+    /// The SELECT of kind sql ("" for a program).
+    pub sql: String,
+    /// The returned type of kind sql (None for a program).
+    pub returns: Option<PropertyType>,
     /// JSON pointers, relative to the entry, of the members at fault.
     faults: Vec<String>,
 }
@@ -1255,11 +1285,20 @@ pub struct FunctionParameter {
 }
 
 const FUNCTION_MEMBERS: &[&str] = &[
+    "kind",
     "description",
     "parameters",
     "program",
     "answer_bytes",
     "timeout_ms",
+];
+const SQL_FUNCTION_MEMBERS: &[&str] = &[
+    "kind",
+    "description",
+    "parameters",
+    "returns",
+    "sql",
+    "answer_bytes",
 ];
 const FUNCTION_PARAMETER_MEMBERS: &[&str] = &["type", "required", "description"];
 
@@ -1282,6 +1321,144 @@ pub fn valid_program(path: &str) -> bool {
     path.starts_with('/') && path.len() <= MAX_PROGRAM_BYTES && !path.contains('\0')
 }
 
+/// The form of a function's SELECT (`specs/ont/fn.md` R24, R25), read as
+/// tokens: ASCII whitespace and comments (`--` to the line's end, `/* */`)
+/// separate them; a quoted string or identifier (`'…'` with `''`, `"…"` with
+/// `""`, `` `…` ``, `[…]`) is one token and never a word; a word is
+/// `[A-Za-z_\x80-\xff][A-Za-z0-9_$\x80-\xff]*`; a number runs from a digit;
+/// a parameter is `?`, `?<digits>`, `:<name>`, `@<name>` or `$<name>`;
+/// any other byte is one token. `invalid_function` when the length is not 1
+/// to [`MAX_SQL_BYTES`], a comment or quote is unterminated, the parentheses
+/// do not balance, the first token is not the word SELECT, a word is WITH,
+/// a `;` occurs, or a parameter is not `:<name>` with the name declared or
+/// `now`; else `sql_limit_without_order_by` when a word LIMIT at a depth has
+/// no ORDER BY at that depth since the `(` that opened it (the text's start
+/// for depth 0). The text is not compiled.
+pub fn check_sql_text(text: &str, parameters: &BTreeSet<&str>) -> Result<(), &'static str> {
+    const INVALID: Result<(), &str> = Err(codes::INVALID_FUNCTION);
+    if text.is_empty() || text.len() > MAX_SQL_BYTES {
+        return INVALID;
+    }
+    let b = text.as_bytes();
+    let at = |i: usize| b.get(i).copied();
+    let word_start = |c: u8| c.is_ascii_alphabetic() || c == b'_' || c >= 0x80;
+    let word_byte = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80;
+    let name_byte = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    // One flag per open depth: an ORDER BY was seen at it.
+    let mut ordered: Vec<bool> = vec![false];
+    let mut first = true;
+    let mut after_order = false;
+    let mut limit_unordered = false;
+    let mut i = 0;
+    while let Some(c) = at(i) {
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == b'-' && at(i + 1) == Some(b'-') {
+            while at(i).is_some_and(|c| c != b'\n') {
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'/' && at(i + 1) == Some(b'*') {
+            let Some(end) = text.get(i + 2..).and_then(|rest| rest.find("*/")) else {
+                return INVALID;
+            };
+            i += 2 + end + 2;
+            continue;
+        }
+        // Every branch below reads one token.
+        let mut word: Option<&str> = None;
+        match c {
+            b'\'' | b'"' | b'`' | b'[' => {
+                let close = if c == b'[' { b']' } else { c };
+                let doubles = c == b'\'' || c == b'"';
+                i += 1;
+                loop {
+                    match at(i) {
+                        None => return INVALID,
+                        Some(x) if x == close => {
+                            if doubles && at(i + 1) == Some(close) {
+                                i += 2;
+                            } else {
+                                i += 1;
+                                break;
+                            }
+                        }
+                        Some(_) => i += 1,
+                    }
+                }
+            }
+            c if word_start(c) => {
+                let start = i;
+                while at(i).is_some_and(word_byte) {
+                    i += 1;
+                }
+                word = text.get(start..i);
+            }
+            c if c.is_ascii_digit() => {
+                while at(i).is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.') {
+                    i += 1;
+                }
+            }
+            b'?' => return INVALID,
+            b'@' | b'$' | b':' => {
+                i += 1;
+                let start = i;
+                while at(i).is_some_and(name_byte) {
+                    i += 1;
+                }
+                // Without a name the byte is one other token.
+                let name = text.get(start..i).unwrap_or("");
+                if !name.is_empty() && (c != b':' || !(name == "now" || parameters.contains(name)))
+                {
+                    return INVALID;
+                }
+            }
+            b'(' => {
+                ordered.push(false);
+                i += 1;
+            }
+            b')' => {
+                ordered.pop();
+                if ordered.is_empty() {
+                    return INVALID;
+                }
+                i += 1;
+            }
+            b';' => return INVALID,
+            _ => i += 1,
+        }
+        let is = |w: &str| word.is_some_and(|x| x.eq_ignore_ascii_case(w));
+        if first && !is("SELECT") {
+            return INVALID;
+        }
+        first = false;
+        if is("WITH") {
+            return INVALID;
+        }
+        let depth_ordered = ordered.last_mut();
+        if after_order && is("BY") {
+            if let Some(flag) = depth_ordered {
+                *flag = true;
+            }
+        } else if is("LIMIT") && !depth_ordered.is_some_and(|f| *f) {
+            limit_unordered = true;
+        }
+        // `(` and `)` change the depth, so ORDER before them is not followed
+        // by BY at its depth.
+        after_order = is("ORDER");
+    }
+    if first || ordered.len() != 1 {
+        return INVALID;
+    }
+    if limit_unordered {
+        return Err(codes::SQL_LIMIT_WITHOUT_ORDER_BY);
+    }
+    Ok(())
+}
+
 impl FunctionDef {
     /// Read an entry of `functions`, noting each member at fault.
     pub fn from_value(value: &Value) -> Self {
@@ -1290,8 +1467,18 @@ impl FunctionDef {
             def.faults.push(String::new());
             return def;
         };
+        match entry.get("kind") {
+            None => {}
+            Some(Value::String(k)) if k == "program" => {}
+            Some(Value::String(k)) if k == "sql" => def.kind = FunctionKind::Sql,
+            Some(_) => def.faults.push("/kind".into()),
+        }
+        let members = match def.kind {
+            FunctionKind::Program => FUNCTION_MEMBERS,
+            FunctionKind::Sql => SQL_FUNCTION_MEMBERS,
+        };
         for key in entry.keys() {
-            if !FUNCTION_MEMBERS.contains(&key.as_str()) {
+            if !members.contains(&key.as_str()) {
                 def.faults.push(format!("/{}", esc(key)));
             }
         }
@@ -1312,6 +1499,26 @@ impl FunctionDef {
                 }
             }
             _ => def.faults.push("/parameters".into()),
+        }
+        if def.kind == FunctionKind::Sql {
+            match bounded_member(entry.get("answer_bytes"), MAX_ANSWER_BYTES) {
+                Some(n) => def.answer_bytes = n,
+                None => def.faults.push("/answer_bytes".into()),
+            }
+            // `program` and `timeout_ms` are unknown members of an sql entry
+            // (noted above); the text's form is checked by `check`.
+            match entry
+                .get("returns")
+                .map(|t| serde_json::from_value::<PropertyType>(t.clone()))
+            {
+                Some(Ok(ty)) => def.returns = Some(ty),
+                _ => def.faults.push("/returns".into()),
+            }
+            match entry.get("sql") {
+                Some(Value::String(s)) => def.sql = s.clone(),
+                _ => def.faults.push("/sql".into()),
+            }
+            return def;
         }
         match entry.get("program") {
             Some(Value::String(p)) if valid_program(p) => def.program = p.clone(),
@@ -1390,6 +1597,18 @@ impl FunctionDef {
             })
             .collect();
         entry.insert("parameters".into(), Value::Object(parameters));
+        if self.kind == FunctionKind::Sql {
+            entry.insert("kind".into(), Value::String("sql".into()));
+            if let Some(ty) = &self.returns {
+                entry.insert(
+                    "returns".into(),
+                    serde_json::to_value(ty).unwrap_or(Value::Null),
+                );
+            }
+            entry.insert("sql".into(), Value::String(self.sql.clone()));
+            entry.insert("answer_bytes".into(), Value::from(self.answer_bytes));
+            return Value::Object(entry);
+        }
         entry.insert("program".into(), Value::String(self.program.clone()));
         entry.insert("answer_bytes".into(), Value::from(self.answer_bytes));
         entry.insert("timeout_ms".into(), Value::from(self.timeout_ms));
@@ -2812,6 +3031,21 @@ pub fn check(schema: &Schema, other_domains_types: &BTreeSet<String>) -> Vec<Vio
             check_type(schema, &param.ty, &pointer, false, &mut type_faults);
             if !type_faults.is_empty() {
                 v(codes::INVALID_FUNCTION, pointer, &mut out);
+            }
+        }
+        if let Some(returns) = &def.returns {
+            // One diagnostic for a returned type at fault, whatever its depth.
+            let pointer = format!("{base}/returns");
+            let mut type_faults = Vec::new();
+            check_type(schema, returns, &pointer, false, &mut type_faults);
+            if !type_faults.is_empty() {
+                v(codes::INVALID_FUNCTION, pointer, &mut out);
+            }
+        }
+        if def.kind == FunctionKind::Sql && !def.faults().iter().any(|f| f == "/sql") {
+            let names: BTreeSet<&str> = def.parameters.keys().map(String::as_str).collect();
+            if let Err(code) = check_sql_text(&def.sql, &names) {
+                v(code, format!("{base}/sql"), &mut out);
             }
         }
     }

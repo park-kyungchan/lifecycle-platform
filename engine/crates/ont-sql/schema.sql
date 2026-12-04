@@ -1,5 +1,5 @@
 PRAGMA application_id = 1330533459;
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
 CREATE TABLE schema_installs (
  version INTEGER PRIMARY KEY,
  sha256 TEXT COLLATE BINARY NOT NULL,
@@ -74,12 +74,19 @@ CREATE TABLE action_edits (
 CREATE TABLE fn_calls (
  seq INTEGER PRIMARY KEY AUTOINCREMENT,
  function TEXT COLLATE BINARY NOT NULL,
+ kind TEXT COLLATE BINARY NOT NULL CHECK(kind IN ('program','sql')),
  schema_version INTEGER NOT NULL REFERENCES schema_installs(version),
+ schema_sha256 TEXT COLLATE BINARY NOT NULL,
+ text_sha256 TEXT COLLATE BINARY NOT NULL,
  actor TEXT NOT NULL CHECK(json_valid(actor)),
  called_at INTEGER NOT NULL,
- parameters TEXT NOT NULL CHECK(json_valid(parameters)),
- answer TEXT CHECK(answer IS NULL OR json_valid(answer)),
+ parameters_sha256 TEXT COLLATE BINARY NOT NULL,
+ outcome TEXT COLLATE BINARY NOT NULL CHECK(outcome IN ('answered','refused')),
  code TEXT,
- elapsed_ms INTEGER,
- CHECK((answer IS NULL) <> (code IS NULL))
+ answer TEXT CHECK(answer IS NULL OR json_valid(answer)),
+ answer_sha256 TEXT COLLATE BINARY,
+ elapsed_ms INTEGER NOT NULL,
+ action_seq INTEGER,
+ CHECK((outcome='answered' AND code IS NULL AND answer_sha256 IS NOT NULL)
+    OR (outcome='refused' AND code IS NOT NULL AND answer IS NULL AND answer_sha256 IS NULL))
 );

@@ -499,7 +499,7 @@ fn file_per_domain_in_wal_mode() {
         let reader = store.reader(domain).unwrap();
         assert_eq!(strings(&reader, "PRAGMA journal_mode"), ["wal"], "{domain}");
         assert_eq!(count(&reader, "PRAGMA application_id"), 1_330_533_459);
-        assert_eq!(count(&reader, "PRAGMA user_version"), 1);
+        assert_eq!(count(&reader, "PRAGMA user_version"), 2);
         assert_eq!(count(&reader, "PRAGMA page_size"), 16_384);
         let mut tables = strings(
             &reader,
@@ -895,16 +895,20 @@ fn action_log_records_refusals_and_functions() {
     // Function calls.
     let call = FnCall {
         function: "echo".into(),
+        kind: "program".into(),
+        text_sha256: "a".repeat(64),
         actor: json!({"principal": "agent"}),
         called_at: 50,
-        parameters: json!({"word": "hi"}),
+        parameters_sha256: "b".repeat(64),
         answer: Ok(json!({"word": "hi"})),
-        elapsed_ms: Some(5),
+        elapsed_ms: 5,
+        action_seq: Some(1),
     };
     let c1 = store.write("alpha", |w| w.log_fn_call(&call)).unwrap();
     let failed = FnCall {
         answer: Err("function_timeout".into()),
-        elapsed_ms: None,
+        elapsed_ms: 0,
+        action_seq: None,
         ..call.clone()
     };
     let c2 = store.write("alpha", |w| w.log_fn_call(&failed)).unwrap();
@@ -952,18 +956,37 @@ fn action_log_records_refusals_and_functions() {
                 1,
                 None,
                 Some("function_timeout".to_string()),
-                None
+                Some(0)
             ),
         ]
     );
     let unknown = FnCall {
         function: "nope".into(),
-        ..call
+        ..call.clone()
     };
     assert_eq!(
         code(store.write("alpha", |w| w.log_fn_call(&unknown))),
         plain("unknown_function")
     );
+    for bad in [
+        FnCall {
+            kind: "sql".into(),
+            ..call.clone()
+        },
+        FnCall {
+            text_sha256: "A".repeat(64),
+            ..call.clone()
+        },
+        FnCall {
+            parameters_sha256: "b".repeat(63),
+            ..call
+        },
+    ] {
+        assert_eq!(
+            code(store.write("alpha", |w| w.log_fn_call(&bad))),
+            plain("invalid_fn_call")
+        );
+    }
 }
 
 #[test]

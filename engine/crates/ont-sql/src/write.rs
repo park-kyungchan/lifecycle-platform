@@ -41,15 +41,40 @@ pub struct ActionRow {
     pub functions: Vec<Value>,
 }
 
-/// One call of a declared function: `Ok` is its answer, `Err` its refusal code.
+/// One call of a declared function (`specs/ont/store-sql.md` R16): `Ok` is
+/// its answer, `Err` its refusal code; the digests are lowercase sha256 hex
+/// of the function's text and of the request's canonical parameters.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FnCall {
     pub function: String,
+    pub kind: String,
+    pub text_sha256: String,
     pub actor: Value,
     pub called_at: u64,
-    pub parameters: Value,
+    pub parameters_sha256: String,
     pub answer: Result<Value, String>,
-    pub elapsed_ms: Option<u64>,
+    pub elapsed_ms: u64,
+    pub action_seq: Option<u64>,
+}
+
+/// The most bytes of an answer `fn_calls` keeps whole; above it only the
+/// digest (R16).
+pub const MAX_LOGGED_ANSWER_BYTES: usize = 8192;
+
+/// 64 lowercase hexadecimal digits.
+fn valid_digest(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The lowercase sha256 of `bytes`.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// The handle of one IMMEDIATE transaction on one domain's file.
@@ -362,27 +387,50 @@ impl<'a> Write<'a> {
         Snapshot::begin(open_reader(self.dir, domain)?, domain, Some(pin))
     }
 
-    /// Log one call of a function the latest install declares; the answer is its `seq`.
+    /// Log one call of a function the latest install declares
+    /// (`specs/ont/store-sql.md` R16); the answer is its `seq`. A function
+    /// the install does not declare is `unknown_function`; a kind other than
+    /// the declared one or a digest that is not 64 lowercase hex digits is
+    /// `invalid_fn_call`. The row carries the transaction's pin; an answer
+    /// is kept as compact JSON (keys sorted) up to
+    /// [`MAX_LOGGED_ANSWER_BYTES`], its sha256 always.
     pub fn log_fn_call(&mut self, call: &FnCall) -> Result<i64, Refusal> {
-        if !self.schema.functions.contains_key(&call.function) {
+        let Some(def) = self.schema.functions.get(&call.function) else {
             return Err(Refusal::new("unknown_function"));
-        }
-        let (answer, code) = match &call.answer {
-            Ok(v) => (Some(json_text(v)?), None),
-            Err(c) => (None, Some(c.as_str())),
         };
-        let elapsed = call.elapsed_ms.map(to_i64).transpose()?;
+        if call.kind != def.kind.as_str()
+            || !valid_digest(&call.text_sha256)
+            || !valid_digest(&call.parameters_sha256)
+        {
+            return Err(Refusal::new("invalid_fn_call"));
+        }
+        let (outcome, code, answer, answer_sha256) = match &call.answer {
+            Ok(v) => {
+                let text = json_text(v)?;
+                let digest = sha256_hex(text.as_bytes());
+                let kept = (text.len() <= MAX_LOGGED_ANSWER_BYTES).then_some(text);
+                ("answered", None, kept, Some(digest))
+            }
+            Err(c) => ("refused", Some(c.as_str()), None, None),
+        };
+        let action_seq = call.action_seq.map(to_i64).transpose()?;
         db(self.tx.execute(
-            "INSERT INTO fn_calls(function,schema_version,actor,called_at,parameters,answer,code,elapsed_ms) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            "INSERT INTO fn_calls(function,kind,schema_version,schema_sha256,text_sha256,actor,called_at,parameters_sha256,outcome,code,answer,answer_sha256,elapsed_ms,action_seq) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
             params![
                 call.function,
+                call.kind,
                 to_i64(self.pin.version)?,
+                self.pin.sha256,
+                call.text_sha256,
                 json_text(&call.actor)?,
                 to_i64(call.called_at)?,
-                json_text(&call.parameters)?,
-                answer,
+                call.parameters_sha256,
+                outcome,
                 code,
-                elapsed,
+                answer,
+                answer_sha256,
+                to_i64(call.elapsed_ms)?,
+                action_seq,
             ],
         ))?;
         Ok(self.tx.last_insert_rowid())

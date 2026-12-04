@@ -49,7 +49,7 @@ struct Cli {
     store_given: bool,
     /// `--sql-store DIR`: `get`, `search`, `around`, `aggregate`, `log`,
     /// `describe` and `render` read the second core, `backup` copies it,
-    /// `action validate`, `action apply` and `action batch` run on it.
+    /// `action validate`, `action apply`, `action batch` and `fn` run on it.
     sql_store: Option<PathBuf>,
     now: Option<u64>,
     version: bool,
@@ -424,6 +424,16 @@ fn dispatch(cli: &Cli, stdin: impl Read, ctx: &Context) -> Result<Answer, Failur
                 return crate::action::apply_batch_sql(
                     &ctx,
                     &ApplyBatchRequest::parse(&request)?,
+                    dir,
+                );
+            }
+            Fn => {
+                return crate::function::call_sql(
+                    ctx,
+                    &crate::function::FnRequest::parse_stdin(
+                        &cli.command[1],
+                        &read_request(stdin)?,
+                    )?,
                     dir,
                 );
             }

@@ -5,12 +5,17 @@ pub use rusqlite;
 mod carry;
 mod install;
 mod read;
+mod select;
 mod write;
 
 pub use carry::{CarriedAction, CarriedEdit, CarriedInstall, Carry};
 pub use install::Install;
 pub use read::{DomainRead, Head, HistoryRow, LoggedAction, Snapshot, fold};
-pub use write::{ActionRow, Edit, FnCall, Write};
+pub use select::{
+    MAX_SELECT_ROWS, MAX_SELECT_STEPS, SQL_FUNCTIONS, SelectRefusal, SelectRows, SqlCell,
+    run_select,
+};
+pub use write::{ActionRow, Edit, FnCall, MAX_LOGGED_ANSWER_BYTES, Write};
 
 use ont_core::schema::{Schema, SchemaPin, SchemaSet, Violation, codes, valid_name};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
@@ -21,7 +26,9 @@ use std::time::Duration;
 /// The tables of one domain's file.
 pub const SCHEMA: &str = include_str!("../schema.sql");
 pub const APPLICATION_ID: i64 = 1_330_533_459;
-pub const USER_VERSION: i64 = 1;
+pub const USER_VERSION: i64 = 2;
+/// The format a file may still hold at open, upgraded there (R32).
+const UPGRADABLE_VERSION: i64 = 1;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
 
@@ -315,13 +322,13 @@ fn set_wal(connection: &Connection) -> Result<(), Refusal> {
 }
 
 /// Open an existing domain file: identity and journal mode are read before
-/// any pragma that writes.
+/// any pragma that writes; a file of version 1 is then upgraded (R32).
 fn open_existing(path: &Path) -> Result<Connection, Refusal> {
-    let connection = db(Connection::open_with_flags(path, open_flags()))?;
+    let mut connection = db(Connection::open_with_flags(path, open_flags()))?;
     db(connection.busy_timeout(BUSY_TIMEOUT))?;
     let app: i64 = db(connection.query_row("PRAGMA application_id", [], |r| r.get(0)))?;
     let version: i64 = db(connection.query_row("PRAGMA user_version", [], |r| r.get(0)))?;
-    if app != APPLICATION_ID || version != USER_VERSION {
+    if app != APPLICATION_ID || (version != USER_VERSION && version != UPGRADABLE_VERSION) {
         return Err(Refusal::store_failure());
     }
     let mode: String = db(connection.query_row("PRAGMA journal_mode", [], |r| r.get(0)))?;
@@ -330,7 +337,46 @@ fn open_existing(path: &Path) -> Result<Connection, Refusal> {
     }
     set_wal(&connection)?;
     db(connection.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;"))?;
+    if version == UPGRADABLE_VERSION {
+        upgrade(&mut connection)?;
+    }
     Ok(connection)
+}
+
+/// The `CREATE TABLE fn_calls` statement of [`SCHEMA`], without its `;`.
+fn fn_calls_table() -> Result<&'static str, Refusal> {
+    let start = SCHEMA
+        .find("CREATE TABLE fn_calls (")
+        .ok_or_else(Refusal::store_failure)?;
+    let end = SCHEMA
+        .get(start..)
+        .and_then(|rest| rest.find("\n);"))
+        .ok_or_else(Refusal::store_failure)?;
+    SCHEMA
+        .get(start..start + end + 2)
+        .ok_or_else(Refusal::store_failure)
+}
+
+/// Upgrade a file read as version 1 (`specs/ont/store-sql.md` R32): in one
+/// IMMEDIATE transaction that reads `user_version` again, an empty
+/// `fn_calls` is replaced by [`SCHEMA`]'s and the version becomes 2; a row
+/// in it is `store_upgrade_required` and leaves the file unchanged; a file
+/// another open upgraded meanwhile is left as it is.
+fn upgrade(connection: &mut Connection) -> Result<(), Refusal> {
+    let table = fn_calls_table()?;
+    let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+    let version: i64 = db(tx.query_row("PRAGMA user_version", [], |r| r.get(0)))?;
+    if version != UPGRADABLE_VERSION {
+        return Ok(());
+    }
+    let rows: i64 = db(tx.query_row("SELECT count(*) FROM fn_calls", [], |r| r.get(0)))?;
+    if rows != 0 {
+        return Err(Refusal::new("store_upgrade_required"));
+    }
+    db(tx.execute_batch(&format!(
+        "DROP TABLE fn_calls; {table}; PRAGMA user_version = {USER_VERSION};"
+    )))?;
+    db(tx.commit())
 }
 
 /// Configure a file `create_new` has just made and create its tables.
