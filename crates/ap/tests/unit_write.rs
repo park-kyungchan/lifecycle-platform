@@ -264,7 +264,7 @@ impl F {
             "write_set": ["src/**", "README.md"],
             "implementer": {"runtime": "claude", "model": "opus", "effort": "high"},
             "verifier": {"runtime": "claude", "model": "opus", "effort": "xhigh"},
-            "notes": "Invented notes of the Lead.",
+            "notes": "Invented notes of the Lead.\nFable 2026-01-01T00:00Z: Reading: an invented card line.",
             "state": "draft", "writers": [], "rounds": 0, "added_at": now, "amended_at": now});
         if repository {
             u["repository"] = json!("invented/widgets");
@@ -867,6 +867,66 @@ fn r3_the_unit_is_a_draft_with_a_write_set() {
     );
 }
 
+// spec: specs/ap/unit-write.md#R3
+#[test]
+fn r3_readings_missing_for_a_unit_with_and_without_a_check() {
+    // Lane `objective`, class `contract` or `effect`, no stored acceptance (absent or empty) and no
+    // notes line beginning `Fable `: refused after the read, before anything of R4.
+    for (class, acceptance, notes) in [
+        ("contract", None, "Invented notes of the Lead."),
+        ("effect", None, "Invented notes of the Lead."),
+        ("contract", Some(json!([])), "Invented notes of the Lead."),
+        ("contract", None, "Invented notes of the Lead.\n Fable x"),
+        ("contract", None, "Fable:"),
+    ] {
+        let mut f = F::new();
+        let mut set = json!({"class": class, "notes": notes});
+        if let Some(a) = acceptance {
+            set["acceptance"] = a;
+        }
+        f.modify("unit", "u1", set);
+        let r = f.refusal();
+        assert_eq!(
+            code(&r),
+            ("readings_missing".into(), "unit".into()),
+            "{class} {notes:?}"
+        );
+        assert_eq!(r.after, None);
+        assert!(f.actions().is_empty(), "{notes:?}");
+        assert!(!f.t.join("pages").exists(), "{notes:?}");
+        assert!(f.roles.is_empty() && f.fetch_calls() == 0, "{notes:?}");
+    }
+    // A stored acceptance check, or a `Fable` line after another line: not refused.
+    let check = json!([{"check": "true", "kind": "invariant"}]);
+    for set in [
+        json!({"notes": "Invented notes of the Lead.", "acceptance": check}),
+        json!({"notes": "Invented notes of the Lead.\nFable 2026-01-01T00:00Z: Reading: invented."}),
+    ] {
+        let mut f = F::new();
+        f.modify("unit", "u1", set.clone());
+        f.says(&[F::good()]);
+        let (v, status) = f.ok();
+        assert_eq!((v["end"].as_str(), status), (Some("accept"), 0), "{set}: {v}");
+    }
+    // A plain unit, and a unit of lane `small`, without either: not refused.
+    for set in [
+        json!({"class": "plain", "notes": "Invented notes of the Lead."}),
+        json!({"lane": "small", "origin": oid("request", "rq-1"),
+            "notes": "Invented notes of the Lead."}),
+    ] {
+        let mut f = F::new();
+        f.put(
+            "request",
+            "rq-1",
+            json!({"words": "Invented words of the user.", "status": "open"}),
+        );
+        f.modify("unit", "u1", set.clone());
+        f.says(&[F::good()]);
+        let (v, status) = f.ok();
+        assert_eq!((v["end"].as_str(), status), (Some("accept"), 0), "{set}: {v}");
+    }
+}
+
 /// The text of the file `started` of `u1`, which is a regular file of mode 0600, with no
 /// `started.new` beside it.
 fn started_text(f: &F) -> String {
@@ -881,14 +941,8 @@ fn started_text(f: &F) -> String {
 // spec: specs/ap/unit-write.md#R4
 #[test]
 fn r4_the_file_started_holds_the_revision_last_read() {
-    // Three amendments refused by R7: no read of R8, so the file holds R3's read from the first launch.
-    let refused = || {
-        [
-            json!({"class": "plain"}),
-            json!({"class": "plain"}),
-            json!({"class": "plain"}),
-        ]
-    };
+    // Two amendments refused by R7: no read of R8, so the file holds R3's read from the first launch.
+    let refused = || [json!({"class": "plain"}), json!({"class": "plain"})];
     // An old empty file.
     let mut f = F::new();
     let read = format!("r#{}", f.revisions[&k("unit", "u1")]);
@@ -1082,7 +1136,12 @@ fn r6_the_stage_and_its_working_directory() {
         .keys()
         .map(String::as_str)
         .collect();
-    assert_eq!(members.len(), 12);
+    assert_eq!(members.len(), 13);
+    assert!(members.contains("needs_write_set"));
+    assert_eq!(
+        schema["properties"]["needs_write_set"],
+        json!({"type": "array", "items": {"type": "string"}})
+    );
     assert!(!members.contains("class") && !members.contains("notes"));
     // The working directory was the copy of the clone, and it is gone.
     assert!(
@@ -1155,9 +1214,8 @@ fn r7_the_bound_of_an_amendment() {
     // A member the Lead keeps, and a pattern outside: refused, and no `amend_unit` for either.
     let mut f = F::new();
     f.says(&[
-        json!({"class": "plain"}),
-        json!({"write_set": ["src/widgets.rs", "docs/**"]}),
         json!({"depends_on": []}),
+        json!({"write_set": ["src/widgets.rs", "docs/**"]}),
     ]);
     let (v, status) = f.ok();
     assert_eq!((v["end"].as_str(), status), (Some("refused"), 3), "{v}");
@@ -1165,10 +1223,101 @@ fn r7_the_bound_of_an_amendment() {
     assert!(f.bodies("amend_unit").is_empty());
     assert_eq!(
         v["refusal"],
-        json!({"code": "amendment_not_admitted", "field": "depends_on", "detail": null})
+        json!({"code": "write_set_outside", "field": "write_set.1",
+            "detail": {"pattern": "docs/**", "bound": ["src/**", "README.md"]}})
     );
-    let second = f.prompt(3);
-    assert!(second.contains("\"code\":\"write_set_outside\",\"detail\":{\"bound\":[\"src/**\",\"README.md\"],\"pattern\":\"docs/**\"},\"field\":\"write_set.1\""), "{second}");
+    let second = f.prompt(2);
+    assert!(
+        second.contains("\"code\":\"amendment_not_admitted\",\"detail\":null,\"field\":\"depends_on\""),
+        "{second}"
+    );
+}
+
+// spec: specs/ap/unit-write.md#R7
+// spec: specs/ap/unit-write.md#R11
+#[test]
+fn r7_needs_write_set_ends_the_call_write_set_gap_and_leaves_the_revision() {
+    let bound = json!(["src/**", "README.md"]);
+    // A non-empty `needs_write_set`: nothing applied, no look, the revision and `started` as they were.
+    let mut f = F::new();
+    let before = format!("r#{}", f.revisions[&k("unit", "u1")]);
+    let mut gap = F::good();
+    gap["needs_write_set"] = json!(["docs/x.md"]);
+    f.says(&[gap]);
+    let (v, status) = f.ok();
+    assert_eq!((v["end"].as_str(), status), (Some("write_set_gap"), 3), "{v}");
+    assert_eq!(v["launches"].as_array().unwrap().len(), 1);
+    assert_eq!(v["amendments"], 0);
+    assert!(f.bodies("amend_unit").is_empty());
+    assert!(f.bodies("start_unit_review").is_empty());
+    assert_eq!(v["reviews"], json!([]));
+    assert_eq!(format!("r#{}", f.revisions[&k("unit", "u1")]), before);
+    assert_eq!(started_text(&f), before);
+    assert_eq!(
+        v["refusal"],
+        json!({"code": "write_set_gap", "field": "needs_write_set",
+            "detail": {"paths": ["docs/x.md"], "bound": bound}})
+    );
+    assert_eq!(v["digest"], page_digest("u1", &f.get("unit", "u1")));
+    assert!(!f.home().join("2.prompt.md").exists());
+    // It ends the call before the bound of `write_set`.
+    let mut f = F::new();
+    f.says(&[json!({"write_set": ["docs/**"], "needs_write_set": ["docs/**"]})]);
+    let (v, _) = f.ok();
+    assert_eq!(v["end"], "write_set_gap", "{v}");
+    assert_eq!(v["refusal"]["detail"]["paths"], json!(["docs/**"]));
+    // A refused first answer, then a gap: `write_set_gap` at the second launch.
+    let mut f = F::new();
+    f.says(&[
+        json!({"class": "plain"}),
+        json!({"needs_write_set": ["docs/x.md", "docs/y/**"]}),
+    ]);
+    let (v, status) = f.ok();
+    assert_eq!((v["end"].as_str(), status), (Some("write_set_gap"), 3), "{v}");
+    assert_eq!(v["launches"].as_array().unwrap().len(), 2);
+    assert_eq!(v["amendments"], 0);
+    assert_eq!(
+        v["refusal"]["detail"]["paths"],
+        json!(["docs/x.md", "docs/y/**"])
+    );
+    // A path inside the bound, 21 paths, a text not of the write-set form: they go back.
+    let many: Vec<String> = (0..21).map(|i| format!("docs/{i}.md")).collect();
+    let mut f = F::new();
+    f.says(&[
+        json!({"needs_write_set": ["src/x.rs"]}),
+        json!({ "needs_write_set": many }),
+    ]);
+    let (v, status) = f.ok();
+    assert_eq!((v["end"].as_str(), status), (Some("refused"), 3), "{v}");
+    let line: Value = serde_json::from_str(f.prompt(2).lines().nth(1).unwrap()).unwrap();
+    assert_eq!(
+        (&line["code"], &line["field"]),
+        (&json!("amendment_not_admitted"), &json!("needs_write_set.0"))
+    );
+    assert_eq!(line["detail"], json!({"pattern": "src/x.rs", "bound": bound}));
+    assert_eq!(
+        v["refusal"],
+        json!({"code": "amendment_not_admitted", "field": "needs_write_set",
+            "detail": "not 0 to 20 paths"})
+    );
+    assert!(f.bodies("amend_unit").is_empty());
+    let mut f = F::new();
+    f.says(&[json!({"needs_write_set": ["docs/x.md", "docs/*"]}), F::good()]);
+    let (v, _) = f.ok();
+    assert_eq!(v["end"], "accept", "{v}");
+    let line: Value = serde_json::from_str(f.prompt(2).lines().nth(1).unwrap()).unwrap();
+    assert_eq!(line["field"], "needs_write_set.1");
+    // An empty one is taken as absent, and never reaches `amend_unit`.
+    let mut f = F::new();
+    let mut empty = F::good();
+    empty["needs_write_set"] = json!([]);
+    f.says(&[empty]);
+    let (v, status) = f.ok();
+    assert_eq!((v["end"].as_str(), status), (Some("accept"), 0), "{v}");
+    let [body] = &f.bodies("amend_unit")[..] else {
+        panic!()
+    };
+    assert!(body["parameters"].get("needs_write_set").is_none(), "{body}");
 }
 
 // spec: specs/ap/unit-write.md#R8
@@ -1196,7 +1345,10 @@ fn r8_the_apply_by_the_code_of_amend() {
         (&json!("ap-write"), &json!("p-u1"))
     );
     assert_eq!(body["parameters"]["write_set"], json!(["src/widgets.rs"]));
-    assert_eq!(f.get("unit", "u1")["notes"], "Invented notes of the Lead.");
+    assert_eq!(
+        f.get("unit", "u1")["notes"],
+        "Invented notes of the Lead.\nFable 2026-01-01T00:00Z: Reading: an invented card line."
+    );
     // Another session amended the unit while the writer ran.
     let mut f = F::new();
     f.amend_at_launch = Some("u1");
@@ -1278,30 +1430,26 @@ fn r9_the_look_resumes_the_last_closed_look_and_a_failed_fetch_is_repeated() {
 // spec: specs/ap/unit-write.md#R10
 #[test]
 fn r10_each_way_back_resumes_the_launch_before() {
-    // A refused amendment, a look refused on the base, a repair.
+    // A refused amendment, then a look refused on the base: the second launch's refusal ends the call.
     let mut f = F::new();
-    f.verdicts = VecDeque::from(["repair", "accept"]);
     f.says(&[
         json!({"branch": "x"}),
         json!({"acceptance": [{"check": "true", "kind": "fails_on_base"}], "write_set": ["src/widgets.rs"],
             "interface": "1. An invented point."}),
-        F::good(),
     ]);
     let (v, status) = f.ok();
-    assert_eq!((v["end"].as_str(), status), (Some("repair"), 3), "{v}");
+    assert_eq!((v["end"].as_str(), status), (Some("refused"), 3), "{v}");
     let ends: Vec<&str> = v["launches"]
         .as_array()
         .unwrap()
         .iter()
         .map(|l| l["state"].as_str().unwrap())
         .collect();
-    assert_eq!(ends, ["ok", "ok", "ok"]);
-    for n in [2, 3] {
-        let rec = f.record(n);
-        let before = f.home().join(format!("{}.amend.json.run.json", n - 1));
-        assert_eq!(rec["resumes"], before.to_string_lossy().as_ref(), "{n}");
-        assert_eq!(rec["session"], f.record(1)["session"]);
-    }
+    assert_eq!(ends, ["ok", "ok"]);
+    let rec = f.record(2);
+    let before = f.home().join("1.amend.json.run.json");
+    assert_eq!(rec["resumes"], before.to_string_lossy().as_ref());
+    assert_eq!(rec["session"], f.record(1)["session"]);
     let back = f.prompt(2);
     assert!(
         back.starts_with("Your amendment was not taken as it stands:"),
@@ -1311,21 +1459,19 @@ fn r10_each_way_back_resumes_the_launch_before() {
         serde_json::from_str::<Value>(back.lines().nth(1).unwrap()).unwrap()["code"],
         "amendment_not_admitted"
     );
-    let page = f.prompt(3);
-    assert_eq!(
-        serde_json::from_str::<Value>(page.lines().nth(1).unwrap()).unwrap()["code"],
-        "acceptance_passes_on_base"
-    );
-    // The third launch's look said `repair`: what would go back ends the call.
-    assert_eq!(v["amendments"], 2);
-    assert_eq!(v["refusal"], Value::Null);
-    // A repair then goes back as the path of the look's report.
+    assert_eq!(v["amendments"], 1);
+    assert_eq!(v["refusal"]["code"], "acceptance_passes_on_base");
+    assert!(!f.home().join("3.prompt.md").exists());
+    // A repair goes back as the path of the look's report, to the same session.
     let mut f = F::new();
     f.verdicts = VecDeque::from(["repair", "accept"]);
     let mut changed = F::good();
     changed["interface"] = json!("1. `widgets list` prints each widget once.");
     f.says(&[F::good(), changed]);
     let (v, _) = f.ok();
+    assert_eq!(v["end"], "accept", "{v}");
+    let before = f.home().join("1.amend.json.run.json");
+    assert_eq!(f.record(2)["resumes"], before.to_string_lossy().as_ref());
     let first = v["reviews"][0].as_str().unwrap();
     let report = f.get("review", first)["report"]
         .as_str()
@@ -1391,24 +1537,21 @@ fn r10_a_look_refused_plain_writes_guarded_goes_back_to_the_writer() {
     assert_eq!(line["after"], Value::Null);
     let before = f.home().join("1.amend.json.run.json");
     assert_eq!(f.record(2)["resumes"], before.to_string_lossy().as_ref());
-    // (b) Refused at every launch: the third ends the call `refused`, never `look_refused`.
+    // (b) Refused at every launch: the second ends the call `refused`, never `look_refused`.
     let mut f = F::new();
     f.modify("unit", "u1", json!({"class": "plain"}));
     guarded(&f);
-    f.says(&[F::good(), F::good(), F::good()]);
+    f.says(&[F::good(), F::good()]);
     let (v, status) = f.ok();
     assert_eq!((v["end"].as_str(), status), (Some("refused"), 3), "{v}");
-    assert_eq!(v["launches"].as_array().unwrap().len(), 3);
-    assert_eq!(v["amendments"], 3);
+    assert_eq!(v["launches"].as_array().unwrap().len(), 2);
+    assert_eq!(v["amendments"], 2);
     assert_eq!(
         v["refusal"],
         json!({"code": "plain_writes_guarded", "field": "write_set", "detail": detail})
     );
-    for n in [2, 3] {
-        let back = f.prompt(n);
-        let line: Value = serde_json::from_str(back.lines().nth(1).unwrap()).unwrap();
-        assert_eq!(line["code"], "plain_writes_guarded", "{n}");
-    }
+    let line: Value = serde_json::from_str(f.prompt(2).lines().nth(1).unwrap()).unwrap();
+    assert_eq!(line["code"], "plain_writes_guarded");
     // A refused look closes no review.
     assert_eq!(v["reviews"], json!([]));
     // (c) The control: a unit of class `contract` under the same policy is not refused by it.
@@ -1467,29 +1610,59 @@ fn r11_the_answer_and_each_end() {
         (Some("look_abandoned"), 3),
         "{v}"
     );
-    // `refused`: three amendments refused.
+    // `refused`: two amendments refused, the second ends the call.
     let mut f = F::new();
-    f.says(&[
-        json!({"notes": "x"}),
-        json!({"notes": "x"}),
-        json!({"repository": "o/r"}),
-    ]);
+    f.says(&[json!({"notes": "x"}), json!({"repository": "o/r"})]);
     let (v, status) = f.ok();
     assert_eq!((v["end"].as_str(), status), (Some("refused"), 3));
     assert_eq!(v["refusal"]["field"], "repository");
     assert_eq!(v["reviews"], json!([]));
+    // `write_set_gap`: a non-empty `needs_write_set` (R7).
+    let mut f = F::new();
+    f.says(&[json!({"needs_write_set": ["docs/x.md"]})]);
+    let (v, status) = f.ok();
+    assert_eq!((v["end"].as_str(), status), (Some("write_set_gap"), 3));
+    assert_eq!(v["refusal"]["code"], "write_set_gap");
+}
+
+// spec: specs/ap/unit-write.md#R10
+#[test]
+fn r10_a_call_makes_at_most_two_launches() {
+    // Three refused answers: the second ends the call, the third is never asked for.
+    let mut f = F::new();
+    f.says(&[
+        json!({"class": "plain"}),
+        json!({"notes": "x"}),
+        json!({"branch": "x"}),
+    ]);
+    let (v, status) = f.ok();
+    assert_eq!((v["end"].as_str(), status), (Some("refused"), 3), "{v}");
+    assert_eq!(v["launches"].as_array().unwrap().len(), 2);
+    assert_eq!(v["refusal"]["field"], "notes");
+    assert!(!f.home().join("3.prompt.md").exists());
+    assert_eq!(f.answers.len(), 1);
+    // Two looks that say `repair`: the second ends the call `repair`.
+    let mut f = F::new();
+    f.verdicts = VecDeque::from(["repair", "repair"]);
+    f.says(&[F::good(), changed()]);
+    let (v, status) = f.ok();
+    assert_eq!((v["end"].as_str(), status), (Some("repair"), 3), "{v}");
+    assert_eq!(v["launches"].as_array().unwrap().len(), 2);
+    assert_eq!(v["reviews"].as_array().unwrap().len(), 2);
+    assert_eq!(v["amendments"], 2);
+    assert_eq!(v["refusal"], Value::Null);
+    assert!(!f.home().join("3.prompt.md").exists());
 }
 
 // spec: specs/ap/unit-write.md#R12
 #[test]
 fn r12_the_store_only_through_amend_the_look_and_the_run() {
     let mut f = F::new();
-    f.verdicts = VecDeque::from(["repair", "accept"]);
-    let mut changed = F::good();
-    changed["interface"] = json!("1. `widgets list` prints each widget once.");
-    f.says(&[json!({"class": "effect"}), F::good(), changed]);
+    f.verdicts = VecDeque::from(["accept"]);
+    f.says(&[json!({"class": "effect"}), F::good()]);
     let (v, _) = f.ok();
     assert_eq!(v["end"], "accept");
+    assert_eq!(v["launches"].as_array().unwrap().len(), 2);
     let allowed = [
         "amend_unit",
         "start_unit_review",
@@ -1546,6 +1719,10 @@ fn r13_the_frame() {
         "The objective is sharpened and never widened",
         "Every fact about the source is read now",
         "Each acceptance check you give is run",
+        "shown passing on a copy of the repository",
+        "a fragment rustfmt cannot break",
+        "A path after `cd` in a check is relative to the directory `cd` entered",
+        "names what it breaks outside the write set",
         "cargo test --locked --manifest-path engine/Cargo.toml -p <crate>",
         "A check that names both `AP_BASE` and `AP_HEAD` is of kind `invariant`",
         "A page that fixes a schema fixture or a test schema",
@@ -1563,6 +1740,7 @@ fn r13_the_frame() {
     }
     assert!(FRAME.contains("mktemp -d") && FRAME.contains("English only"));
     assert!(!FRAME.contains("amend.json") && !FRAME.contains("scratch"));
+    assert!(FRAME.contains("`needs_write_set`"));
     assert!(!FRAME.contains("ap fn"));
 }
 
@@ -1652,24 +1830,36 @@ fn r14_an_already_reviewed_look_is_taken_as_its_verdict() {
     assert_eq!(v["reviews"], json!([earlier]));
     assert_eq!(v["refusal"], Value::Null);
     assert_eq!(f.bodies("start_unit_review").len(), starts);
-    // A repair, then an amendment of `estimate_lines` alone (outside the digest): the repair named
-    // goes back with its report, path and text, and is not a second entry of `reviews`.
+    // A repair, then an amendment of `estimate_lines` alone (outside the digest): the repair named is
+    // what would go back after the second launch, so it ends the call `repair`, and is not a second
+    // entry of `reviews`.
     let mut f = F::new();
     f.verdicts = VecDeque::from(["repair"]);
-    f.says(&[F::good(), json!({"estimate_lines": 50}), changed()]);
+    f.says(&[F::good(), json!({"estimate_lines": 50})]);
     let (v, status) = f.ok();
-    assert_eq!((v["end"].as_str(), status), (Some("accept"), 0), "{v}");
-    assert_eq!(v["launches"].as_array().unwrap().len(), 3);
-    let reviews = v["reviews"].as_array().unwrap();
-    assert_eq!(reviews.len(), 2, "{v}");
-    assert_eq!(f.bodies("start_unit_review").len(), 2);
+    assert_eq!((v["end"].as_str(), status), (Some("repair"), 3), "{v}");
+    assert_eq!(v["launches"].as_array().unwrap().len(), 2);
+    let reviews = v["reviews"].as_array().unwrap().clone();
+    assert_eq!(reviews.len(), 1, "{v}");
+    assert_eq!(f.bodies("start_unit_review").len(), 1);
     let first = reviews[0].as_str().unwrap();
     let report = f.get("review", first)["report"]
         .as_str()
         .unwrap()
         .to_owned();
     let bytes = std::fs::read_to_string(&report).unwrap();
-    for n in [2, 3] {
+    // A next call: the named repair goes back with its report, path and text, and the look after it
+    // resumes no look, the named one not being a look that ran.
+    f.verdicts = VecDeque::from(["accept"]);
+    f.says(&[F::good(), changed()]);
+    let (v, status) = f.ok();
+    assert_eq!((v["end"].as_str(), status), (Some("accept"), 0), "{v}");
+    assert_eq!(v["launches"][0]["n"], 3);
+    let reviews = v["reviews"].as_array().unwrap();
+    assert_eq!(reviews.len(), 2, "{v}");
+    assert_eq!(reviews[0].as_str(), Some(first));
+    assert_eq!(f.bodies("start_unit_review").len(), 2);
+    for n in [2, 4] {
         let back = f.prompt(n);
         assert!(
             back.starts_with("Your amendment was not taken as it stands:"),
@@ -1681,13 +1871,12 @@ fn r14_an_already_reviewed_look_is_taken_as_its_verdict() {
             "{n}: {back}"
         );
     }
-    // The third look resumed the first, the last look that ran.
-    let third = reviews[1].as_str().unwrap();
+    let last = reviews[1].as_str().unwrap();
     let rec: Value = serde_json::from_slice(
-        &std::fs::read(f.p(&format!("reviews/{third}.md.run.json"))).unwrap(),
+        &std::fs::read(f.p(&format!("reviews/{last}.md.run.json"))).unwrap(),
     )
     .unwrap();
-    assert_eq!(rec["resumes"], format!("{report}.run.json"));
+    assert_eq!(rec["resumes"], Value::Null);
     // No look of the writer gives `again`.
     for (_, review) in f.reviews_of("u1") {
         let prompt = std::fs::read_to_string(review["prompt"].as_str().unwrap()).unwrap();
