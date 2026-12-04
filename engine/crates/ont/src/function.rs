@@ -10,14 +10,22 @@
 //! No listener and no threads: the program's three pipes are served by one
 //! `poll` loop in the calling thread. A program over its time or its answer
 //! bound has its process group killed before it is reaped.
+//!
+//! A function of kind sql (`specs/ont/fn.md` R23 to R32) has no program: on
+//! the second store core (`--sql-store DIR`) its one SELECT runs in a read
+//! snapshot of its domain's file through `ont_sql::run_select`, its answer is
+//! built from the rows by its declared `returns`, and every call after the
+//! find appends one `fn_calls` row; the present core refuses it.
 use crate::action::{DeclaredParameter, check_parameter_values};
-use crate::principal::{Principal, RoleResolver, not_granted, role_checked};
+use crate::principal::{EngineIdentity, Principal, RoleResolver, not_granted, role_checked};
 use crate::refusal::{open_store, st};
 use crate::{Answer, Context, Failure, READ_ONLY_ENV, Refusal, internal};
-use ont_core::schema::FunctionDef;
+use ont_core::schema::{FunctionDef, FunctionKind, PropertyType, ScalarType, Schema, SchemaSet};
+use ont_sql::{SelectRefusal, SelectRows, SqlCell};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -28,6 +36,9 @@ use std::time::{Duration, Instant};
 
 /// `PATH` of the program when the caller has none.
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+/// The bytes of a program's standard error kept for its last line, and the
+/// largest error object relayed from it (`specs/ont/fn.md` R33).
+const STDERR_TAIL_BYTES: usize = 4096;
 
 /// A call: the function's name, the domain when several declare it, and the
 /// parameters (the arguments of the MCP tool `ont_fn`).
@@ -82,18 +93,35 @@ enum Ended {
         status: ExitStatus,
         answer: Vec<u8>,
         stderr_bytes: u64,
+        /// The last [`STDERR_TAIL_BYTES`] of standard error.
+        stderr_tail: Vec<u8>,
     },
     TooLarge,
     TimedOut,
 }
 
 /// The function `req` names among the domains `describe` lists for the
-/// caller: `(domain, declaration)`.
+/// caller: `(domain, declaration)`, found once its grant and its parameters
+/// are checked; the parameters as checked.
 fn resolve(ctx: &Context, req: &FnRequest) -> Result<(String, FunctionDef, Value), Failure> {
     let mut store = open_store(&ctx.store, false)?;
     let set = st!(store.schema_set()).clone();
     drop(store);
-    let principal = Principal::bind(&set)?;
+    let (domain, def) = find(&set, req)?;
+    let Some(schema) = set.schema(&domain) else {
+        return Err(unknown_function());
+    };
+    if role_checked(schema) {
+        admit_function(ctx, &set, schema, &req.name)?;
+    }
+    let checked = check_parameters(schema, &def, req)?;
+    Ok((domain, def, json!(checked)))
+}
+
+/// The domain and the declaration of the function `req` names among the
+/// domains `describe` lists for the caller (`specs/ont/fn.md` R5).
+fn find(set: &SchemaSet, req: &FnRequest) -> Result<(String, FunctionDef), Failure> {
+    let principal = Principal::bind(set)?;
     let declaring: Vec<String> = principal
         .view()
         .domains()
@@ -120,15 +148,23 @@ fn resolve(ctx: &Context, req: &FnRequest) -> Result<(String, FunctionDef, Value
             }
         },
     };
-    let Some(schema) = set.schema(&domain) else {
+    let Some(def) = set
+        .schema(&domain)
+        .and_then(|s| s.functions.get(&req.name))
+        .cloned()
+    else {
         return Err(unknown_function());
     };
-    let Some(def) = schema.functions.get(&req.name).cloned() else {
-        return Err(unknown_function());
-    };
-    if role_checked(schema) {
-        admit_function(ctx, &set, schema, &req.name)?;
-    }
+    Ok((domain, def))
+}
+
+/// The parameters of a call checked against the declaration
+/// (`specs/ont/fn.md` R6).
+fn check_parameters(
+    schema: &Schema,
+    def: &FunctionDef,
+    req: &FnRequest,
+) -> Result<BTreeMap<String, Value>, Failure> {
     let declared: Vec<DeclaredParameter<'_>> = def
         .parameters
         .iter()
@@ -140,8 +176,31 @@ fn resolve(ctx: &Context, req: &FnRequest) -> Result<(String, FunctionDef, Value
         })
         .collect();
     let supplied = req.parameters.clone().unwrap_or_else(|| json!({}));
-    let checked = check_parameter_values(schema, &declared, &supplied, "describe")?;
-    Ok((domain, def, json!(checked)))
+    check_parameter_values(schema, &declared, &supplied, "describe")
+}
+
+/// The refusal of a call by its role and grant in a role-checked domain
+/// (`specs/ont/fn.md` R21), none when a grant that applies lists the
+/// function; `roles_store` names the roles file beside it.
+fn grant_refusal(
+    ctx: &Context,
+    identity: &EngineIdentity,
+    set: &SchemaSet,
+    schema: &Schema,
+    name: &str,
+    roles_store: &Path,
+) -> Result<Option<Refusal>, Failure> {
+    let roles = RoleResolver::new(roles_store, &identity.principal, ctx.role.as_deref());
+    match roles.resolve(schema) {
+        Err(refusal) => Ok(Some(refusal)),
+        Ok(role) => {
+            let principal = Principal::bind_role(set, role)?;
+            if principal.view().functions(&schema.domain).contains(name) {
+                return Ok(None);
+            }
+            Ok(Some(not_granted()))
+        }
+    }
 }
 
 /// The role and the grant of a function found in a role-checked domain
@@ -152,22 +211,14 @@ fn resolve(ctx: &Context, req: &FnRequest) -> Result<(String, FunctionDef, Value
 /// `refusals.jsonl` (not while the call is read only); no program starts.
 fn admit_function(
     ctx: &Context,
-    set: &ont_core::schema::SchemaSet,
-    schema: &ont_core::schema::Schema,
+    set: &SchemaSet,
+    schema: &Schema,
     name: &str,
 ) -> Result<(), Failure> {
     crate::action::check_actor_bounds(ctx, &None, &None)?;
     let identity = ctx.identity()?;
-    let roles = RoleResolver::new(&ctx.store, &identity.principal, ctx.role.as_deref());
-    let refusal = match roles.resolve(schema) {
-        Err(refusal) => refusal,
-        Ok(role) => {
-            let principal = Principal::bind_role(set, role)?;
-            if principal.view().functions(&schema.domain).contains(name) {
-                return Ok(());
-            }
-            not_granted()
-        }
+    let Some(refusal) = grant_refusal(ctx, &identity, set, schema, name, &ctx.store)? else {
+        return Ok(());
     };
     if !ctx.read_only {
         let line = json!({
@@ -223,8 +274,13 @@ pub fn program_condition(program: &str) -> Result<(), &'static str> {
 }
 
 /// The program's whole environment: `PATH`, `HOME` and `LANG` (the caller's
-/// values, else defaults), the store, the function's name, read only.
-fn environment(store: &Path, name: &str) -> Vec<(&'static str, std::ffi::OsString)> {
+/// values, else defaults), the store (`ONT_FN_STORE`, or `ONT_FN_SQL_STORE`
+/// on the second core), the function's name, read only.
+fn environment(
+    store_var: &'static str,
+    store: &Path,
+    name: &str,
+) -> Vec<(&'static str, std::ffi::OsString)> {
     let inherited = |key: &str, default: &str| {
         std::env::var_os(key)
             .filter(|v| !v.is_empty())
@@ -234,7 +290,7 @@ fn environment(store: &Path, name: &str) -> Vec<(&'static str, std::ffi::OsStrin
         ("PATH", inherited("PATH", DEFAULT_PATH)),
         ("HOME", inherited("HOME", "/")),
         ("LANG", inherited("LANG", "C.UTF-8")),
-        ("ONT_FN_STORE", store.as_os_str().to_owned()),
+        (store_var, store.as_os_str().to_owned()),
         ("ONT_FN_NAME", name.into()),
         (READ_ONLY_ENV, "1".into()),
     ]
@@ -310,6 +366,7 @@ fn pump(
     }
     let mut pending = input;
     let mut answer = Vec::new();
+    let mut stderr_tail = Vec::new();
     let (mut answer_count, mut stderr_bytes) = (0u64, 0u64);
     let mut buf = vec![0u8; 65_536];
     while stdout.is_some() || stderr.is_some() {
@@ -373,9 +430,12 @@ fn pump(
             }
         }
         if err_ready && let Some(pipe) = stderr.as_mut() {
-            match drain(pipe, &mut buf, None, &mut stderr_bytes) {
+            match drain(pipe, &mut buf, Some(&mut stderr_tail), &mut stderr_bytes) {
                 Ok(true) | Err(_) => stderr = None,
                 Ok(false) => {}
+            }
+            if stderr_tail.len() > STDERR_TAIL_BYTES {
+                stderr_tail.drain(..stderr_tail.len() - STDERR_TAIL_BYTES);
             }
         }
     }
@@ -388,6 +448,7 @@ fn pump(
                     status,
                     answer,
                     stderr_bytes,
+                    stderr_tail,
                 });
             }
             Ok(None) => {}
@@ -405,11 +466,50 @@ fn pump(
     }
 }
 
-/// Run the function `req` names and return its answer.
+/// The error object of a program's last non-empty standard error line
+/// (`specs/ont/fn.md` R33): a JSON object of at most 4,096 compact bytes
+/// with a string `code`, else none.
+fn stderr_error(tail: &[u8]) -> Option<Value> {
+    let line = tail.split(|b| *b == b'\n').rev().find(|l| !l.is_empty())?;
+    let value: Value = serde_json::from_slice(line).ok()?;
+    let ok = value.get("code").is_some_and(Value::is_string)
+        && value.to_string().len() <= STDERR_TAIL_BYTES;
+    ok.then_some(value)
+}
+
+/// Run the function `req` names and return its answer. A function of kind
+/// sql is answered `function_kind_unsupported` (`specs/ont/fn.md` R27).
 pub fn call(ctx: &Context, req: &FnRequest) -> Result<Answer, Failure> {
     let (domain, def, parameters) = resolve(ctx, req)?;
+    if def.kind == FunctionKind::Sql {
+        return Err(Refusal::new("function_kind_unsupported")
+            .with("kind", json!("sql"))
+            .with("function", json!(req.name))
+            .with("domain", json!(domain))
+            .into());
+    }
+    let store: PathBuf = std::path::absolute(&ctx.store).unwrap_or_else(|_| ctx.store.clone());
+    run_program(
+        &req.name,
+        &domain,
+        &def,
+        &parameters,
+        ("ONT_FN_STORE", &store),
+    )
+}
+
+/// Start the program of a function and read its answer within its bounds
+/// (`specs/ont/fn.md` R7 to R13, R33); `store` is the store's variable and
+/// path in its environment.
+fn run_program(
+    name: &str,
+    domain: &str,
+    def: &FunctionDef,
+    parameters: &Value,
+    store: (&'static str, &Path),
+) -> Result<Answer, Failure> {
     let named = |r: Refusal| -> Failure {
-        r.with("function", json!(req.name))
+        r.with("function", json!(name))
             .with("domain", json!(domain))
             .into()
     };
@@ -418,13 +518,12 @@ pub fn call(ctx: &Context, req: &FnRequest) -> Result<Answer, Failure> {
             Refusal::new("function_program_unusable").with("detail", json!(condition)),
         ));
     }
-    let store: PathBuf = std::path::absolute(&ctx.store).unwrap_or_else(|_| ctx.store.clone());
     let input = parameters.to_string().into_bytes();
     let start = Instant::now();
     let deadline = start + Duration::from_millis(def.timeout_ms);
     let mut child = match Command::new(&def.program)
         .env_clear()
-        .envs(environment(&store, &req.name))
+        .envs(environment(store.0, store.1, name))
         .current_dir("/")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -451,14 +550,21 @@ pub fn call(ctx: &Context, req: &FnRequest) -> Result<Answer, Failure> {
         Ended::Exited {
             status,
             stderr_bytes,
+            stderr_tail,
             ..
-        } if !status.success() => Err(named(Refusal::new("function_failed").with(
-            "detail",
-            json!({"exit":status.code(),"stderr_bytes":stderr_bytes}),
-        ))),
+        } if !status.success() => {
+            let mut refusal = Refusal::new("function_failed").with(
+                "detail",
+                json!({"exit":status.code(),"stderr_bytes":stderr_bytes}),
+            );
+            if let Some(error) = stderr_error(&stderr_tail) {
+                refusal = refusal.with("error", error);
+            }
+            Err(named(refusal))
+        }
         Ended::Exited { answer, .. } => match serde_json::from_slice::<Value>(&answer) {
             Ok(answer) => Ok(Answer::Plain(json!({
-                "function":req.name,
+                "function":name,
                 "domain":domain,
                 "answer":answer,
                 "elapsed_ms":elapsed_ms
@@ -468,4 +574,234 @@ pub fn call(ctx: &Context, req: &FnRequest) -> Result<Answer, Failure> {
             )),
         },
     }
+}
+
+/// `ont --sql-store DIR fn NAME` (`specs/ont/fn.md` R28 to R32): the
+/// function found among the store's domains, its grant checked with the
+/// roles file `DIR/roles.json` (no `refusals.jsonl` line), its parameters
+/// checked; kind sql runs its SELECT in one read snapshot of its domain's
+/// file, kind program starts its program after a snapshot gave the last
+/// applied action. Every answer or refusal after the find appends one
+/// `fn_calls` row, unless the call is read only; a failed append leaves the
+/// answer as it is.
+pub fn call_sql(ctx: &Context, req: &FnRequest, dir: &Path) -> Result<Answer, Failure> {
+    let mut store = crate::sql::open(dir)?;
+    let set = store.schema_set().clone();
+    let (domain, def) = find(&set, req)?;
+    let found = Instant::now();
+    // The actor of the row: the one identity this call uses.
+    let identity = ctx.identity()?;
+    let mut action_seq = None;
+    let result = call_found_sql(
+        ctx,
+        &identity,
+        req,
+        dir,
+        &store,
+        (&set, &domain, &def),
+        &mut action_seq,
+    );
+    if !ctx.read_only {
+        let answer = match &result {
+            Ok(Answer::Plain(line)) => Ok(line.get("answer").cloned().unwrap_or(Value::Null)),
+            Ok(_) => Err("store_failure".to_string()),
+            Err(Failure::Refused(r)) => Err(r.code.to_string()),
+            Err(Failure::Internal(i)) => Err(i.code.to_string()),
+        };
+        let text = match def.kind {
+            FunctionKind::Sql => &def.sql,
+            FunctionKind::Program => &def.program,
+        };
+        let parameters = req.parameters.clone().unwrap_or_else(|| json!({}));
+        let call = ont_sql::FnCall {
+            function: req.name.clone(),
+            kind: def.kind.as_str().to_string(),
+            text_sha256: crate::sha256_hex(text.as_bytes()),
+            actor: crate::action::actor_json(ctx, &identity, &None, &None),
+            called_at: ctx.now,
+            parameters_sha256: crate::sha256_hex(
+                crate::action::canonical_string(&parameters).as_bytes(),
+            ),
+            answer,
+            elapsed_ms: found.elapsed().as_millis() as u64,
+            action_seq,
+        };
+        // The answer never depends on the append (R32).
+        let _ = store.write(&domain, |w| w.log_fn_call(&call));
+    }
+    result
+}
+
+/// The call after the find: R21, R6, then the body of its kind.
+fn call_found_sql(
+    ctx: &Context,
+    identity: &EngineIdentity,
+    req: &FnRequest,
+    dir: &Path,
+    store: &ont_sql::Store,
+    (set, domain, def): (&SchemaSet, &str, &FunctionDef),
+    action_seq: &mut Option<u64>,
+) -> Result<Answer, Failure> {
+    let named = |r: Refusal| -> Failure {
+        r.with("function", json!(req.name))
+            .with("domain", json!(domain))
+            .into()
+    };
+    let Some(schema) = set.schema(domain) else {
+        return Err(unknown_function());
+    };
+    if role_checked(schema) {
+        crate::action::check_actor_bounds(ctx, &None, &None)?;
+        // The roles file is DIR/roles.json (`principal::roles_path` of a path in DIR).
+        let roles_store = dir.join(crate::principal::ROLES_FILE);
+        if let Some(refusal) = grant_refusal(ctx, identity, set, schema, &req.name, &roles_store)? {
+            return Err(named(refusal));
+        }
+    }
+    let checked = check_parameters(schema, def, req)?;
+    let start = Instant::now();
+    let snapshot = store.snapshot(domain).map_err(crate::sql::sql_err)?;
+    *action_seq = snapshot.last_applied_seq().map_err(crate::sql::sql_err)?;
+    if def.kind == FunctionKind::Program {
+        drop(snapshot);
+        return run_program(
+            &req.name,
+            domain,
+            def,
+            &json!(checked),
+            ("ONT_FN_SQL_STORE", store.dir()),
+        );
+    }
+    let rows = ont_sql::run_select(snapshot.connection(), schema, def, &checked, ctx.now);
+    drop(snapshot);
+    let rows = rows.map_err(|r| named(select_refusal(r)))?;
+    let returns = def.returns.as_ref().ok_or_else(|| {
+        named(Refusal::new("function_answer_invalid").with("detail", json!({"returns":null})))
+    })?;
+    let answer = sql_answer(schema, returns, &rows)
+        .map_err(|detail| named(Refusal::new("function_answer_invalid").with("detail", detail)))?;
+    if let Err(violation) = schema.validate_value(returns, &answer) {
+        return Err(named(
+            Refusal::new("function_answer_invalid")
+                .with("detail", json!({"violation":violation.code})),
+        ));
+    }
+    if answer.to_string().len() as u64 > def.answer_bytes {
+        return Err(named(
+            Refusal::new("function_answer_too_large").with("answer_bytes", json!(def.answer_bytes)),
+        ));
+    }
+    Ok(Answer::Plain(json!({
+        "function":req.name,
+        "domain":domain,
+        "answer":answer,
+        "elapsed_ms":start.elapsed().as_millis() as u64
+    })))
+}
+
+/// The refusal of a SELECT that gave no rows (`specs/ont/fn.md` R29).
+fn select_refusal(refusal: SelectRefusal) -> Refusal {
+    let sql_refused = |detail: Value| Refusal::new("function_sql_refused").with("detail", detail);
+    match refusal {
+        SelectRefusal::Denied { action, name } => sql_refused(json!({"denied":action,"name":name})),
+        SelectRefusal::Prepare(message) => sql_refused(json!({"prepare":message})),
+        SelectRefusal::Step(message) => sql_refused(json!({"step":message})),
+        SelectRefusal::RowBound => {
+            Refusal::new("function_row_bound").with("rows", json!(ont_sql::MAX_SELECT_ROWS))
+        }
+        SelectRefusal::StepBound => {
+            Refusal::new("function_step_bound").with("steps", json!(ont_sql::MAX_SELECT_STEPS))
+        }
+    }
+}
+
+/// The scalar a type rests on: its own, or its value type's base; none for
+/// a reference, an array or a struct.
+fn scalar_base(schema: &Schema, ty: &PropertyType) -> Option<ScalarType> {
+    match ty {
+        PropertyType::Scalar(s) => Some(*s),
+        PropertyType::ValueType(vt) => schema.value_types.get(&vt.value_type).map(|d| d.base),
+        _ => None,
+    }
+}
+
+/// The answer of a function of kind sql from its rows by its returned type
+/// (`specs/ont/fn.md` R30); `Err` is the `detail` of
+/// `function_answer_invalid`.
+fn sql_answer(schema: &Schema, returns: &PropertyType, rows: &SelectRows) -> Result<Value, Value> {
+    if let PropertyType::Array(element) = returns {
+        let mut items = Vec::with_capacity(rows.rows.len());
+        for row in &rows.rows {
+            items.push(row_value(schema, &element.array, &rows.columns, row)?);
+        }
+        return Ok(Value::Array(items));
+    }
+    match rows.rows.as_slice() {
+        [row] => row_value(schema, returns, &rows.columns, row),
+        other => Err(json!({"rows":other.len()})),
+    }
+}
+
+/// One row: an object of its columns for a struct type (NULL cells left
+/// out), else its one column.
+fn row_value(
+    schema: &Schema,
+    ty: &PropertyType,
+    columns: &[String],
+    row: &[SqlCell],
+) -> Result<Value, Value> {
+    if let PropertyType::Struct(st) = ty {
+        let mut object = serde_json::Map::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for (name, cell) in columns.iter().zip(row) {
+            if !seen.insert(name.as_str()) {
+                return Err(json!({"column":name}));
+            }
+            if *cell == SqlCell::Null {
+                continue;
+            }
+            object.insert(
+                name.clone(),
+                cell_value(schema, st.struct_.get(name), name, cell)?,
+            );
+        }
+        return Ok(Value::Object(object));
+    }
+    match (columns, row) {
+        ([name], [cell]) => cell_value(schema, Some(ty), name, cell),
+        _ => Err(json!({"columns":columns.len()})),
+    }
+}
+
+/// One cell as the JSON value of its type (R30).
+fn cell_value(
+    schema: &Schema,
+    ty: Option<&PropertyType>,
+    column: &str,
+    cell: &SqlCell,
+) -> Result<Value, Value> {
+    let invalid = || json!({"column":column});
+    let base = ty.and_then(|t| scalar_base(schema, t));
+    Ok(match cell {
+        SqlCell::Null => Value::Null,
+        SqlCell::Integer(i) if base == Some(ScalarType::Boolean) && (*i == 0 || *i == 1) => {
+            Value::Bool(*i == 1)
+        }
+        SqlCell::Integer(i) => json!(i),
+        SqlCell::Real(r) => serde_json::Number::from_f64(*r)
+            .map(Value::Number)
+            .ok_or_else(invalid)?,
+        SqlCell::Text(text)
+            if ty.is_some_and(|t| {
+                matches!(
+                    t,
+                    PropertyType::Array(_) | PropertyType::Struct(_) | PropertyType::Ref(_)
+                )
+            }) =>
+        {
+            serde_json::from_str(text).map_err(|_| invalid())?
+        }
+        SqlCell::Text(text) => Value::String(text.clone()),
+        SqlCell::Blob => return Err(invalid()),
+    })
 }

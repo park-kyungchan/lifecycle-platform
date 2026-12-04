@@ -226,7 +226,7 @@ const SPECS: &[Spec] = &[
         words: &["fn"],
         files: &[1],
         form: "fn NAME",
-        options: &[],
+        options: &["--sql-store"],
         stdin: true,
         fields: "parameters?: object (functions in describe); domain?: string",
         example: "echo '{\"parameters\":{\"word\":\"demo\"}}' | ont fn lookup",
@@ -352,8 +352,8 @@ mod tests {
     fn usage_and_dispatch_have_the_same_commands_and_options() {
         let help = help(&[]).unwrap_or(Value::Null);
         assert_eq!(help["commands"].as_array().map(Vec::len), Some(SPECS.len()));
-        // Help text budget in bytes, raised from 5500 by 406 bytes when serve was added (2026-11-24) and by 74 bytes when --sql-store was added, and by 163 bytes when store convert was added, and by 150 bytes when aggregate and log took --sql-store, and by 93 bytes when describe, render and backup took --sql-store, and by 28 bytes when action validate and apply took --sql-store, and by 494 bytes when action batch was added.
-        assert!(help.to_string().len() < 6908);
+        // Help text budget in bytes, raised from 5500 by 406 bytes when serve was added (2026-11-24) and by 74 bytes when --sql-store was added, and by 163 bytes when store convert was added, and by 150 bytes when aggregate and log took --sql-store, and by 93 bytes when describe, render and backup took --sql-store, and by 28 bytes when action validate and apply took --sql-store, and by 494 bytes when action batch was added, and by 13 bytes when fn took --sql-store.
+        assert!(help.to_string().len() < 6921);
         for spec in SPECS {
             for files in spec.files {
                 let mut words: Vec<String> = spec.words.iter().map(|s| s.to_string()).collect();

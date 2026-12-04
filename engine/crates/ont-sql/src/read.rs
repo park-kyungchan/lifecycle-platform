@@ -338,6 +338,17 @@ impl Snapshot {
     pub fn find_action(&self, action_id: &str) -> Result<Option<LoggedAction>, Refusal> {
         read_logged(&self.connection, action_id)
     }
+
+    /// The highest `seq` of an applied `action_log` row in this snapshot,
+    /// none when no action applied (`specs/ont/store-sql.md` R36).
+    pub fn last_applied_seq(&self) -> Result<Option<u64>, Refusal> {
+        let seq: Option<i64> = db(self.connection.query_row(
+            "SELECT MAX(seq) FROM action_log WHERE outcome='applied'",
+            [],
+            |r| r.get(0),
+        ))?;
+        seq.map(to_u64).transpose()
+    }
 }
 
 /// The reads of one domain's file that a snapshot and a write transaction

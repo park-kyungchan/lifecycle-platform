@@ -463,6 +463,9 @@ pub(crate) fn schema_input_refusal(
                 "a function is {description?, parameters: {name: {type, required, description?}}, program, answer_bytes, timeout_ms}; parameter names follow action parameter names"
             }
         },
+        "sql_limit_without_order_by" => {
+            "a LIMIT of a function's sql needs an ORDER BY at the same depth of parentheses before it"
+        }
         "reserved_domain" => "program is a reserved domain name",
         "unknown_source_kind" => "source kind must be markdown_fields, file_digest or records",
         "invalid_source_option" => {

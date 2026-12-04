@@ -253,18 +253,37 @@ pub(crate) fn read_describe(
             if about.is_some() {
                 break;
             }
-            functions.push(json!({
-                "domain":domain,
-                "name":name,
-                "description":def.description,
-                "parameters":def.parameters.iter().map(|(pname,p)| {
+            let parameters = def
+                .parameters
+                .iter()
+                .map(|(pname, p)| {
                     json!({
                         "name":pname,
                         "description":p.description,
                         "type":serde_json::to_value(&p.ty).unwrap_or(Value::Null),
                         "required":p.required
                     })
-                }).collect::<Vec<_>>(),
+                })
+                .collect::<Vec<_>>();
+            // A function of kind sql lists its kind and returned type
+            // (`specs/ont/fn.md` R26); a program's entry is unchanged.
+            if def.kind == ont_core::schema::FunctionKind::Sql {
+                functions.push(json!({
+                    "domain":domain,
+                    "name":name,
+                    "description":def.description,
+                    "parameters":parameters,
+                    "kind":"sql",
+                    "returns":def.returns.as_ref().and_then(|t| serde_json::to_value(t).ok()),
+                    "answer_bytes":def.answer_bytes
+                }));
+                continue;
+            }
+            functions.push(json!({
+                "domain":domain,
+                "name":name,
+                "description":def.description,
+                "parameters":parameters,
                 "answer_bytes":def.answer_bytes,
                 "timeout_ms":def.timeout_ms
             }));

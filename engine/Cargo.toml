@@ -11,7 +11,7 @@ license = "MIT"
 [workspace.dependencies]
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = "=1.0.150"
-rusqlite = { version = "=0.32.1", features = ["bundled"] }
+rusqlite = { version = "=0.32.1", features = ["bundled", "functions", "hooks"] }
 sha2 = "=0.10.9"
 ont-core = { path = "crates/ont-core", version = "=0.1.0" }
 ont-store = { path = "crates/ont-store", version = "=0.1.0" }
