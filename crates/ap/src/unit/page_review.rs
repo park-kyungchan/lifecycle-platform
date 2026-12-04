@@ -851,7 +851,11 @@ fn look_at(
     let prompt = prompt.to_string_lossy().into_owned();
     // ONE validate of the start names the review's key before anything is written (R10, R11).
     let action = actions::StartUnitReview {
-        base: None,
+        // The commit the look judged the page at: the clone's `origin/main` after the fetch of R6, the
+        // one the text names and the checks of R23 ran at; none for a plan or a unit without one.
+        base: copy
+            .as_ref()
+            .map(|(_, commit)| values::CommitOrDigest(commit.clone())),
         effort,
         head: values::CommitOrDigest(head.clone()),
         intent: (!look.page).then(|| Id::new(look.key)),
