@@ -1,0 +1,20 @@
+{
+ "intent": "i-one",
+ "state": "confirmed",
+ "units": [
+  {
+   "unit": "u-beta",
+   "state": "merged"
+  },
+  {
+   "unit": "u-gamma",
+   "state": "ready"
+  },
+  {
+   "unit": "u-alpha",
+   "state": "merged"
+  }
+ ],
+ "findings": [],
+ "holds": []
+}

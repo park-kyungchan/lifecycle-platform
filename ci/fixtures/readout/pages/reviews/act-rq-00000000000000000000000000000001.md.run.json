@@ -1,0 +1,17 @@
+{
+ "role": "reviewer",
+ "model": "claude-opus-9-9",
+ "session": "s-invented",
+ "start": "2026-12-01T00:00:00Z",
+ "state": "ok",
+ "prompt": {
+  "path": "@PAGES@/prompts/look-1.md"
+ },
+ "tokens": {
+  "input": 10,
+  "output": 2,
+  "cache_read": 400,
+  "cache_creation": 1
+ },
+ "resumes": null
+}
