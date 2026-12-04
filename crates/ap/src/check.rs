@@ -82,12 +82,17 @@ impl Io for Own {
 pub(crate) struct Ctx {
     vars: Option<Arc<Vec<(String, String)>>>,
     io: Arc<dyn Io>,
+    /// The variables every `git` of the call gets beside its environment, each replacing one of
+    /// that name: the door's own Git directory of an author stage (`specs/ap/door.md` R4). Empty
+    /// for `ap check` and for every other call of the door.
+    git: Vec<(String, String)>,
 }
 impl Ctx {
     pub(crate) fn own() -> Self {
         Ctx {
             vars: None,
             io: Arc::new(Own),
+            git: vec![],
         }
     }
     /// The door's context: exactly these variables, the output to `io`.
@@ -95,7 +100,26 @@ impl Ctx {
         Ctx {
             vars: Some(vars),
             io,
+            git: vec![],
         }
+    }
+    /// This context, whose `git` programs also get `vars`, each replacing a variable of that name,
+    /// and neither `GIT_OBJECT_DIRECTORY` nor `GIT_COMMON_DIR` (`specs/ap/door.md` R4). `tar`,
+    /// `tailscale` and the engine's probe get none of them.
+    pub(crate) fn with_git(mut self, vars: Vec<(String, String)>) -> Self {
+        self.git = vars;
+        self
+    }
+    /// `git` with the call's environment, the variables of `with_git` and the words of R4.
+    fn git_command(&self) -> Command {
+        let mut c = self.command("git");
+        if !self.git.is_empty() {
+            c.env_remove("GIT_OBJECT_DIRECTORY")
+                .env_remove("GIT_COMMON_DIR")
+                .envs(self.git.iter().map(|(k, v)| (k, v)));
+        }
+        c.args(GIT_SETTINGS);
+        c
     }
     /// A variable as it is set, empty or not.
     fn raw(&self, name: &str) -> Option<OsString> {
@@ -390,8 +414,7 @@ pub struct Tree {
 }
 pub(crate) fn git(ctx: &Ctx, dir: &str, words: &[&str]) -> Option<Vec<u8>> {
     let out = ctx.output(
-        ctx.command("git")
-            .args(GIT_SETTINGS)
+        ctx.git_command()
             .arg("-C")
             .arg(dir)
             .args(words)
@@ -943,9 +966,8 @@ pub(crate) fn to_file(
     file: &Path,
 ) -> Result<(), &'static str> {
     let out = File::create(file).map_err(|_| "stage")?;
-    let mut c = ctx.command("git");
-    c.args(GIT_SETTINGS)
-        .arg("-C")
+    let mut c = ctx.git_command();
+    c.arg("-C")
         .arg(dir)
         .args(words)
         .stdin(Stdio::null())

@@ -3931,15 +3931,24 @@ fn door_stage(q: &Request) -> crate::door::Stage {
         objects: q.limits.as_ref().and_then(unit_objects),
     }
 }
-/// The unit's objects directory of an author's `limits` and the path its `info/alternates` names
-/// (`specs/ap/door.md` R9): the source of the `over` pair whose target is the source of a
-/// `read_only` pair, and that pair's target.
-fn unit_objects(l: &Limits) -> Option<(String, String)> {
+/// The unit's objects directory of an author's `limits` (`specs/ap/door.md` R4, R9): the source of
+/// the `over` pair whose target is the source of a `read_only` pair, the path its `info/alternates`
+/// names (that pair's target), `<G>` (the parent directory of the `over` pair's target
+/// `<G>/objects`) and the request's `over` pairs as given.
+fn unit_objects(l: &Limits) -> Option<crate::door::Objects> {
     (l.read_only.iter())
         .filter(|(source, target)| source != target)
         .find_map(|(source, target)| {
             let over = l.over.iter().find(|(_, t)| t == source)?;
-            Some((over.0.clone(), target.clone()))
+            let common = Path::new(&over.1)
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned());
+            Some(crate::door::Objects {
+                dir: over.0.clone(),
+                alternate: target.clone(),
+                common: common.unwrap_or_default(),
+                over: l.over.clone(),
+            })
         })
 }
 /// What the launches of a call here need (`specs/ap/run-limits.md` R4, R13, R17): the scratch

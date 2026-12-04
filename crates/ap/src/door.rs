@@ -96,9 +96,20 @@ pub(crate) struct Stage {
     pub run: String,
     pub cwd: String,
     pub store: Option<String>,
-    /// An author's own objects directory and the path its `info/alternates` names, from the
-    /// request's `limits` (R9): the hook reads the objects the stage wrote there.
-    pub objects: Option<(String, String)>,
+    /// An author's own objects directory, from the request's `limits` (R4, R9): the hook and the
+    /// door's `check` read the objects the stage wrote there.
+    pub objects: Option<Objects>,
+}
+/// What the door knows of an author stage of `ap unit run` (R4, R9), from its request's `limits`.
+pub(crate) struct Objects {
+    /// `<U>`: the source of the `over` pair whose target is the source of a `read_only` pair.
+    pub dir: String,
+    /// `<V>`: that `read_only` pair's target, the path `<U>/info/alternates` names.
+    pub alternate: String,
+    /// `<G>`: the parent directory of that `over` pair's target `<G>/objects`.
+    pub common: String,
+    /// The request's `over` pairs as given, (source, target).
+    pub over: Vec<(String, String)>,
 }
 
 /// One of the two output streams of an answer.
@@ -707,6 +718,15 @@ fn check_of(
     let Some(cwd) = shared.cwd.as_ref().filter(|c| c.as_str() == dir) else {
         return not_admitted("dir");
     };
+    // An author's objects directory is as the run left it (R3, R9): the door reads it below (R4).
+    if shared
+        .stage
+        .objects
+        .as_ref()
+        .is_some_and(|u| !objects_clear(u))
+    {
+        return not_admitted("objects");
+    }
     let call = Call {
         dir: cwd.clone(),
         timeout,
@@ -808,12 +828,13 @@ fn hook_of(shared: &Shared, o: &serde_json::Map<String, Value>) -> Result<What, 
         return not_admitted("dir");
     };
     // The unit's objects directory holds what the run wrote in `info` and no link (R9).
-    if let Some((objects, base)) = &shared.stage.objects {
-        let bytes = format!("{base}\n");
-        let walked = crate::unit::drive::walk_objects(Path::new(objects), bytes.as_bytes());
-        if !matches!(walked, crate::unit::drive::Walked::Clear(_)) {
-            return not_admitted("objects");
-        }
+    if shared
+        .stage
+        .objects
+        .as_ref()
+        .is_some_and(|u| !objects_clear(u))
+    {
+        return not_admitted("objects");
     }
     Ok(What::Hook(cwd.clone(), file, index.to_owned()))
 }
@@ -866,41 +887,9 @@ fn serve(shared: &Arc<Shared>, mut stream: UnixStream, req: &Arc<Req>) {
             watch(&stream, req, &done);
             match what {
                 What::Check(call, head) => {
-                    let (arrival, at) = {
-                        let l = lock(&req.line);
-                        (l.arrival, l.at)
-                    };
-                    let io: Arc<dyn Io> = client.clone();
-                    let ctx = Ctx::of(shared.vars.clone(), io);
-                    let r = req.clone();
-                    let served = move || r.ended().is_none();
-                    // `specs/ap/check.md` R27 places a whole check here by the declared skips only
-                    // for an author stage: a verifier's worktree is read-only in its view
-                    // (`specs/ap/unit-run.md` R38), and `./check` writes under it.
-                    let by_skips = shared.stage.role != "verifier";
-                    let (ended, read) = check::for_door(
-                        &ctx,
-                        &call,
-                        shared.policy.clone(),
-                        (arrival, at),
-                        (&shared.stage.run, head.as_deref()),
-                        &served,
-                        by_skips,
-                    );
+                    let (closing, read) = call_check(shared, &client, req, &call, head.as_deref());
                     probe = read;
-                    match ended {
-                        Ended::Exit(n) => Closing::Exit(n),
-                        Ended::Owed(rows) => Closing::Owed(
-                            (rows.into_iter())
-                                .map(|r| OwedCall {
-                                    ids: r.ids,
-                                    how: r.how,
-                                    call: String::new(),
-                                })
-                                .collect(),
-                        ),
-                        Ended::Here(reason) => Closing::Here(reason.into()),
-                    }
+                    closing
                 }
                 What::Checked(report) => checked(shared, &client, req, &report),
                 What::Fn(name, input) => call_fn(shared, &client, &name, &input),
@@ -958,14 +947,77 @@ fn serve(shared: &Arc<Shared>, mut stream: UnixStream, req: &Arc<Req>) {
     done.store(true, Ordering::SeqCst);
     let _ = stream.shutdown(Shutdown::Both);
 }
+/// A `check` request admitted (R4): for an author stage, `<A>` and `<H>` read and the door's own
+/// Git directory made first (`not_a_worktree` where it cannot), then the call of `check::for_door`
+/// with that directory's variables; the directory is removed when the call ends, on every path.
+fn call_check(
+    shared: &Shared,
+    client: &Arc<Client>,
+    req: &Arc<Req>,
+    call: &Call,
+    head: Option<&str>,
+) -> (Closing, Option<check::Probe>) {
+    let (arrival, at) = {
+        let l = lock(&req.line);
+        (l.arrival, l.at)
+    };
+    let io: Arc<dyn Io> = client.clone();
+    let ctx = Ctx::of(shared.vars.clone(), io);
+    let (_own, ctx) = match &shared.stage.objects {
+        None => (None, ctx),
+        Some(u) => match own_git(shared, req, u, &ctx.temp_dir(), &call.dir) {
+            Some((own, vars)) => (Some(own), ctx.with_git(vars)),
+            None => return (Closing::Here("not_a_worktree".into()), None),
+        },
+    };
+    let r = req.clone();
+    let served = move || r.ended().is_none();
+    // `specs/ap/check.md` R27 places a whole check here by the declared skips only for an author
+    // stage: a verifier's worktree is read-only in its view (`specs/ap/unit-run.md` R38), and
+    // `./check` writes under it.
+    let by_skips = shared.stage.role != "verifier";
+    let (ended, read) = check::for_door(
+        &ctx,
+        call,
+        shared.policy.clone(),
+        (arrival, at),
+        (&shared.stage.run, head),
+        &served,
+        by_skips,
+    );
+    let closing = match ended {
+        Ended::Exit(n) => Closing::Exit(n),
+        Ended::Owed(rows) => Closing::Owed(
+            (rows.into_iter())
+                .map(|r| OwedCall {
+                    ids: r.ids,
+                    how: r.how,
+                    call: String::new(),
+                })
+                .collect(),
+        ),
+        Ended::Here(reason) => Closing::Here(reason.into()),
+    };
+    (closing, read)
+}
 /// The row of a call the stage ran here, from its report (R3): the door's own record of the call,
 /// the head and repository the door reads of its own worktree, the arrival of `checked` as its end.
 fn checked(shared: &Shared, client: &Arc<Client>, req: &Req, r: &Report) -> Closing {
     let io: Arc<dyn Io> = client.clone();
     let ctx = Ctx::of(shared.vars.clone(), io);
-    let (head, repository) = match r.given.own {
-        true => check::head_and_repository(&ctx, &r.given.dir),
-        false => (None, None),
+    // For an author stage, the head is `<H>`, read as R4 reads it, at the arrival of `checked`.
+    let (head, repository) = match (r.given.own, &shared.stage.objects) {
+        (false, _) => (None, None),
+        (true, None) => check::head_and_repository(&ctx, &r.given.dir),
+        (true, Some(u)) => match objects_clear(u) {
+            false => (None, None),
+            true => match own_git(shared, req, u, &ctx.temp_dir(), &r.given.dir) {
+                Some((_own, vars)) => {
+                    check::head_and_repository(&ctx.clone().with_git(vars), &r.given.dir)
+                }
+                None => (None, None),
+            },
+        },
     };
     let end = lock(&req.line).at;
     check::record_reported(
@@ -1181,30 +1233,7 @@ fn call_hook(
 ) -> Closing {
     let req = &client.req;
     let arrival = lock(&req.line).arrival;
-    let mut probe = Command::new("git");
-    probe
-        .args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.fsmonitor=false",
-        ])
-        .args(["rev-parse", "--absolute-git-dir"])
-        .current_dir(cwd)
-        .env_clear()
-        .envs(hook_environment(shared))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let (status, out) = match probe_git(req, probe) {
-        Some(answer) => answer,
-        None => return Closing::Refused("not_admitted".into(), "dir".into()),
-    };
-    let a = String::from_utf8(out).ok().and_then(|s| {
-        let line = s.strip_suffix('\n')?.to_owned();
-        (status.success() && !line.is_empty() && !line.contains('\n')).then_some(line)
-    });
-    let Some(a) = a else {
+    let Some(a) = git_dir(shared, req, cwd) else {
         return Closing::Refused("not_admitted".into(), "dir".into());
     };
     let mut hook = Command::new(file);
@@ -1220,8 +1249,8 @@ fn call_hook(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    if let Some((objects, _)) = &shared.stage.objects {
-        hook.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", objects);
+    if let Some(u) = &shared.stage.objects {
+        hook.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &u.dir);
     }
     let Some((status, line)) = run_group(req, hook, arrival + HOOK_BOUND, first_line) else {
         return Closing::Exit(127);
@@ -1232,6 +1261,117 @@ fn call_hook(
         client.send(TAG_ERR, &bytes);
     }
     Closing::Exit(check::code(status))
+}
+/// `<A>` of R9: `git rev-parse --absolute-git-dir` in the resolved `cwd`, with R4's words and the
+/// environment of the hook, bound to 10 seconds, exit 0 and one line.
+fn git_dir(shared: &Shared, req: &Req, cwd: &str) -> Option<String> {
+    let mut probe = Command::new("git");
+    probe
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+        ])
+        .args(["rev-parse", "--absolute-git-dir"])
+        .current_dir(cwd)
+        .env_clear()
+        .envs(hook_environment(shared))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let (status, out) = probe_git(req, probe)?;
+    String::from_utf8(out).ok().and_then(|s| {
+        let line = s.strip_suffix('\n')?.to_owned();
+        (status.success() && !line.is_empty() && !line.contains('\n')).then_some(line)
+    })
+}
+/// R9's check of an author's objects directory `<U>`: as the run left it, its `info/alternates`
+/// exactly `<V>` and a line feed, no `info/http-alternates`, no link, no entry of another kind,
+/// no entry it cannot read, at most 10,000 entries.
+fn objects_clear(u: &Objects) -> bool {
+    let bytes = format!("{}\n", u.alternate);
+    let walked = crate::unit::drive::walk_objects(Path::new(&u.dir), bytes.as_bytes());
+    matches!(walked, crate::unit::drive::Walked::Clear(_))
+}
+/// At most 4,096 bytes of the file at `path`, opened without following a link (and without
+/// waiting on a FIFO): a regular file, else None.
+fn small_file(path: &Path) -> Option<Vec<u8>> {
+    use rustix::fs::OFlags;
+    let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let mut options = OpenOptions::new();
+    options.read(true).custom_flags(flags.bits() as i32);
+    let file = options.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = vec![];
+    file.take(4096).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+/// Exactly 40 lower-case hexadecimal digits and a line feed: the digits.
+fn id_line(bytes: &[u8]) -> Option<String> {
+    let id = bytes.strip_suffix(b"\n")?;
+    let hex = id.iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
+    (id.len() == 40 && hex).then(|| String::from_utf8_lossy(id).into_owned())
+}
+/// `<H>` of R4, read by the door itself, never by Git and never from a request: the id in
+/// `<A>/HEAD`, or, when that file is `ref: refs/heads/<B>`, the id in the file of the `over` pair
+/// laid over that ref's directory (the pair's source and the last component of `<B>`). Anything
+/// else (another ref, no such pair, a link, another form) reads none.
+fn stage_head(u: &Objects, a: &str) -> Option<String> {
+    let bytes = small_file(&Path::new(a).join("HEAD"))?;
+    if let Some(h) = id_line(&bytes) {
+        return Some(h);
+    }
+    let branch = bytes
+        .strip_prefix(b"ref: refs/heads/")?
+        .strip_suffix(b"\n")?;
+    let branch = std::str::from_utf8(branch).ok()?;
+    let plain = |c: &str| !c.is_empty() && c != "." && c != ".." && !c.contains(['\n', '\0']);
+    if u.common.is_empty() || !branch.split('/').all(plain) {
+        return None;
+    }
+    let full = format!("{}/refs/heads/{branch}", u.common);
+    let (parent, last) = full.rsplit_once('/')?;
+    let (source, _) = u.over.iter().find(|(_, target)| target == parent)?;
+    id_line(&small_file(&Path::new(source).join(last))?)
+}
+/// The door's own Git directory of one request (R4), removed with its content when it is dropped:
+/// when the request's call ends, on every path.
+struct OwnGit(PathBuf);
+impl Drop for OwnGit {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+/// The reading of an author stage's worktree `cwd` (R4), after R9's check of `<U>`: `<A>`, `<H>`,
+/// then a Git directory `D` of the door's own in `temp`, made fresh (mode 0700) and named
+/// `ap-door-git.` and 32 new hexadecimal digits, which holds only `HEAD` (`<H>`) and `commondir`
+/// (`<G>`); with the variables every `git` of the call gets (`GIT_DIR`, `GIT_WORK_TREE`,
+/// `GIT_INDEX_FILE` `<A>/index`, `GIT_ALTERNATE_OBJECT_DIRECTORIES` `<U>`). None where a step fails.
+fn own_git(
+    shared: &Shared,
+    req: &Req,
+    u: &Objects,
+    temp: &Path,
+    cwd: &str,
+) -> Option<(OwnGit, Vec<(String, String)>)> {
+    use std::os::unix::fs::DirBuilderExt;
+    let a = git_dir(shared, req, cwd)?;
+    let head = stage_head(u, &a)?;
+    let dir = temp.join(format!("ap-door-git.{}", new_call()));
+    fs::DirBuilder::new().mode(0o700).create(&dir).ok()?;
+    let own = OwnGit(dir);
+    fs::write(own.0.join("HEAD"), format!("{head}\n")).ok()?;
+    fs::write(own.0.join("commondir"), format!("{}\n", u.common)).ok()?;
+    let vars = vec![
+        ("GIT_DIR".to_owned(), own.0.to_str()?.to_owned()),
+        ("GIT_WORK_TREE".to_owned(), cwd.to_owned()),
+        ("GIT_INDEX_FILE".to_owned(), format!("{a}/index")),
+        ("GIT_ALTERNATE_OBJECT_DIRECTORIES".to_owned(), u.dir.clone()),
+    ];
+    Some((own, vars))
 }
 /// `git rev-parse` of R9, bound to 10 seconds, in a process group of the request: its status and
 /// its standard output.
