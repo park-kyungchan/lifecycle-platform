@@ -292,6 +292,34 @@ pub fn execute_sql(op: Op, request: &[u8], ctx: &Context, dir: &Path) -> Result<
     }
 }
 
+/// The operations of MCP's tools and of `ont serve`'s `/v1` reads and
+/// `/v1/fn` on the second store core under `dir` (`specs/ont/mcp.md` R21,
+/// `specs/ont/serve.md` R16): `Op::SetRead` by its `op` member as
+/// [`execute`] does, to the second core's aggregate, around or search;
+/// `Op::Index` to `index_sql`; `Op::Fn` to `function::call_sql` (fn.md R28
+/// to R33); every other operation to [`execute_sql`], which still refuses
+/// `Op::Index`.
+pub(crate) fn execute_sql_served(
+    op: Op,
+    request: &[u8],
+    ctx: &Context,
+    dir: &Path,
+) -> Result<Answer, Failure> {
+    match op {
+        Op::SetRead => {
+            let value: Value = parse_request(request)?;
+            match value.get("op").and_then(Value::as_str) {
+                Some("aggregate") => crate::sql::aggregate(ctx, request, dir),
+                Some("search_around") => crate::sql::around(ctx, request, dir),
+                _ => crate::sql::search(ctx, request, dir),
+            }
+        }
+        Op::Index => crate::index::index_sql(ctx, &IndexRequest::parse(request)?, dir),
+        Op::Fn => crate::function::call_sql(ctx, &crate::function::FnRequest::parse(request)?, dir),
+        _ => execute_sql(op, request, ctx, dir),
+    }
+}
+
 /// Take the member `role` out of an action request object before the
 /// request struct parses the rest: the role is a [`Context`] member. A
 /// request that is not a strict JSON object is returned unchanged, so its
@@ -856,7 +884,13 @@ fn run_mcp(cli: &Cli, stdin: impl Read, read_only: bool) -> Outcome {
         read_only,
     };
     let mut out = std::io::stdout().lock();
-    match crate::mcp::serve(&config, std::io::BufReader::new(stdin), &mut out) {
+    let served = match &cli.sql_store {
+        // The second store core (`specs/ont/mcp.md` R21): each tool call
+        // opens DIR itself.
+        Some(dir) => crate::mcp::serve_sql(&config, dir, std::io::BufReader::new(stdin), &mut out),
+        None => crate::mcp::serve(&config, std::io::BufReader::new(stdin), &mut out),
+    };
+    match served {
         Ok(_) => Outcome {
             stdout: String::new(),
             stderr: String::new(),
@@ -923,9 +957,14 @@ fn run_serve(cli: &Cli) -> Outcome {
             );
         }
     };
-    match crate::refusal::open_store(&cli.store, false) {
-        Ok(store) => drop(store),
-        Err(failure) => return render(Err(failure), 0),
+    // The second store core (`specs/ont/serve.md` R16): DIR opened as a
+    // read opens it (nothing created) in place of the present store.
+    let opened = match &cli.sql_store {
+        Some(dir) => crate::sql::open(dir).map(drop),
+        None => crate::refusal::open_store(&cli.store, false).map(drop),
+    };
+    if let Err(failure) = opened {
+        return render(Err(failure), 0);
     }
     let Ok(listener) = std::net::TcpListener::bind(addr) else {
         return render(
@@ -942,7 +981,13 @@ fn run_serve(cli: &Cli) -> Outcome {
     let resolver: std::sync::Arc<dyn crate::serve::PeerIdentityResolver> =
         std::sync::Arc::new(crate::serve::TailscaleWhois::new(PathBuf::from(socket_raw)));
     let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    match crate::serve::serve_listener(listener, config, resolver, shutdown) {
+    let served = match &cli.sql_store {
+        Some(dir) => {
+            crate::serve::serve_listener_sql(listener, config, dir.clone(), resolver, shutdown)
+        }
+        None => crate::serve::serve_listener(listener, config, resolver, shutdown),
+    };
+    match served {
         Ok(()) => Outcome {
             stdout: String::new(),
             stderr: String::new(),

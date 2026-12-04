@@ -13,7 +13,7 @@ pub use install::Install;
 pub use read::{DomainRead, Head, HistoryRow, LoggedAction, Snapshot, fold};
 pub use select::{
     MAX_SELECT_ROWS, MAX_SELECT_STEPS, SQL_FUNCTIONS, SelectRefusal, SelectRows, SqlCell,
-    run_select,
+    run_select, types_read,
 };
 pub use write::{ActionRow, Edit, FnCall, MAX_LOGGED_ANSWER_BYTES, Write};
 

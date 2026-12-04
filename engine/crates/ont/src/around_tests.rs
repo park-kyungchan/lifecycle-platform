@@ -14,6 +14,10 @@ fn id(ty: &str, key: &str) -> Id {
         native_key: key.into(),
     }
 }
+/// The present core's binding over the probe's schema set.
+fn bound(probe: &dyn AroundSource) -> Principal {
+    Principal::bind(probe.schema_set()).unwrap()
+}
 fn row(ty: &str, key: &str, hidden: bool) -> Append {
     let id = id(ty, key);
     Append {
@@ -145,8 +149,10 @@ fn around_admits_hidden_target_before_poison_payload_read() {
                     );
                     probe.payload_reads.borrow_mut().clear();
                 }
-                let answer =
-                    crate::cli::render(read_around(&ctx(), &request(&["next"]), &probe), 10);
+                let answer = crate::cli::render(
+                    read_around(&ctx(), &request(&["next"]), &probe, &bound(&probe)),
+                    10,
+                );
                 assert_eq!(answer.code, 0, "{}", answer.stderr);
                 assert_eq!(*probe.payload_reads.borrow(), vec![id("node", "a")]);
                 answers.push(answer.stdout);
@@ -168,14 +174,20 @@ fn around_validates_entire_path_before_any_head_metadata_or_payload_read() {
                 (vec!["next", "bad"], "invalid_link"),
                 (vec!["next"; 4], "invalid_path"),
             ] {
-                let answer = crate::cli::render(read_around(&ctx(), &request(&path), &probe), 10);
+                let answer = crate::cli::render(
+                    read_around(&ctx(), &request(&path), &probe, &bound(&probe)),
+                    10,
+                );
                 let answer: serde_json::Value = serde_json::from_str(&answer.stdout).unwrap();
                 assert_eq!(answer["code"], code);
                 assert_eq!(probe.metadata_reads.get(), 0);
                 assert!(probe.payload_reads.borrow().is_empty());
             }
             // The same nonempty store hits the poison on a valid path.
-            let answer = crate::cli::render(read_around(&ctx(), &request(&["next"]), &probe), 10);
+            let answer = crate::cli::render(
+                read_around(&ctx(), &request(&["next"]), &probe, &bound(&probe)),
+                10,
+            );
             assert_eq!(answer.code, 1);
             assert!(answer.stderr.contains("store_failure"));
             assert!(probe.metadata_reads.get() > 0);
@@ -235,7 +247,10 @@ fn around_historical_reference_type_is_excluded_before_named_lookup() {
     store
         .read_schema(|tx| {
             let probe = Probe::new(tx, Some(id("node", "z")));
-            let answer = crate::cli::render(read_around(&ctx(), &request(&["next"]), &probe), 10);
+            let answer = crate::cli::render(
+                read_around(&ctx(), &request(&["next"]), &probe, &bound(&probe)),
+                10,
+            );
             let answer: serde_json::Value = serde_json::from_str(&answer.stdout).unwrap();
             assert_eq!(answer["result"]["basis"]["unresolved_excluded"], 1);
             assert_eq!(answer["result"]["basis"]["qualified"], false);

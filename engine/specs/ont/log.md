@@ -44,6 +44,10 @@ A switch of the Lead's that, while it is on, appends each call of the reads and 
 - R31: Entry `serve` for `/v1/*`: captured after the body is read and a whitespace-only body became `{}`, with `operation` the path (`/v1/action/apply`); a call answered before its body is read (403, 404, 405, 413, 431, a 400 of the head, of the attribution headers or of the body read) and `/healthz` write nothing.
 - R32: Nothing is written while `ONT_FN_READ_ONLY=1` (a function program's own `ont` calls belong to the outer `fn` call), nor for help, `--version`, `schema *`, index, backup, render with `--check` or `--write`, or a call refused before its dispatch.
 
+## Roles on the second store core
+
+- R33: With `--sql-store`, `log` binds the role of `read-sql.md` R35 and admits rows by `read-sql.md` R36; in a role-checked domain (`schema-language.md` R30) it also reads `action_log.functions` with each applied row and counts in `withheld`, instead of returning it, a row one of whose function runs (each entry's `function`, `action-sql.md` R24) names a function that no grant applying to the call's role (`action.md` R114) lists in that domain. Without `--sql-store` the log answers as before.
+
 ## History
 
 O17 renamed the composition crate and synthetic CLI from `ontd` to `ont-daemon`

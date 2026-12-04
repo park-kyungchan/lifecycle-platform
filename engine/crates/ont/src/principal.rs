@@ -85,6 +85,33 @@ impl GrantView {
                 .is_none_or(|r| role.is_some_and(|c| c == r))
         })
     }
+    /// The grants of a read on the second store core whose resolved role is
+    /// `role` (`specs/ont/read-sql.md` R35): the grants of
+    /// [`GrantView::for_role`], and, in each domain one of them reaches (a
+    /// grant that applies lists a type to read, an action or a function),
+    /// every other grant of the principal with `read` and `derive` empty. So
+    /// the types read and the policy are the applying grants', the action
+    /// types and the functions of a reached domain every grant's.
+    pub fn for_read(set: &SchemaSet, role: Option<&str>) -> Result<Self, Failure> {
+        let applies = |r: Option<&str>| r.is_none_or(|r| role.is_some_and(|c| c == r));
+        let reached = Self::for_role(set, role)?.domains();
+        let entries = Self::from_set(set)?
+            .entries
+            .into_iter()
+            .filter_map(|mut e| {
+                if applies(e.role.as_deref()) {
+                    Some(e)
+                } else if reached.contains(&e.domain) {
+                    e.read.clear();
+                    e.derive.clear();
+                    Some(e)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        Ok(Self { entries })
+    }
     fn build(set: &SchemaSet, keep: impl Fn(&SchemaGrant) -> bool) -> Result<Self, Failure> {
         let mut entries = Vec::new();
         for domain in set.pins().keys() {
@@ -206,6 +233,11 @@ impl Principal {
     /// grants that apply to that role.
     pub fn bind_role(set: &SchemaSet, role: Option<&str>) -> Result<Self, Failure> {
         Self::with_view(GrantView::for_role(set, role)?)
+    }
+    /// The binding of a read on the second store core whose resolved role is
+    /// `role` (`specs/ont/read-sql.md` R35): [`GrantView::for_read`].
+    pub fn bind_read(set: &SchemaSet, role: Option<&str>) -> Result<Self, Failure> {
+        Self::with_view(GrantView::for_read(set, role)?)
     }
     fn with_view(view: GrantView) -> Result<Self, Failure> {
         let authority = Authority::new(view.policy());
@@ -341,26 +373,52 @@ pub(crate) fn principal_form(s: &str) -> bool {
 /// others) are read from the opened descriptor, and at most
 /// `ROLES_FILE_MAX_BYTES` + 1 bytes are read. Nothing is created or written.
 pub(crate) fn roles_file_admits(store: &Path, principal: &str, role: &str) -> RoleAdmission {
+    let principals = match read_roles_file(&roles_path(store)) {
+        Ok(principals) => principals,
+        Err(fault) => return fault,
+    };
+    match principals.get(principal) {
+        Some(roles) if roles.iter().any(|r| r == role) => RoleAdmission::Admitted,
+        _ => RoleAdmission::RoleNotListed,
+    }
+}
+
+/// Whether the roles file at exactly `roles_file` names `principal`
+/// (`specs/ont/serve.md` R17): read by the rules of `specs/ont/action.md`
+/// R113 with the reading of [`roles_file_admits`]; `Admitted` when the
+/// principal is a member of `principals`, whatever its roles, else
+/// `RoleNotListed`.
+pub(crate) fn roles_file_names(roles_file: &Path, principal: &str) -> RoleAdmission {
+    match read_roles_file(roles_file) {
+        Ok(principals) if principals.contains_key(principal) => RoleAdmission::Admitted,
+        Ok(_) => RoleAdmission::RoleNotListed,
+        Err(fault) => fault,
+    }
+}
+
+/// The principals of the roles file at `path` (`specs/ont/action.md`
+/// R113), or the fault that makes it absent or unusable.
+fn read_roles_file(path: &Path) -> Result<BTreeMap<String, Vec<String>>, RoleAdmission> {
     use rustix::fs::{FileType, Mode, OFlags};
     let unusable = RoleAdmission::RolesFileUnusable;
     let fd = match rustix::fs::open(
-        roles_path(store),
+        path,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
         Mode::empty(),
     ) {
         Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT) => return RoleAdmission::RolesFileAbsent,
-        Err(_) => return unusable,
+        Err(rustix::io::Errno::NOENT) => return Err(RoleAdmission::RolesFileAbsent),
+        Err(_) => return Err(unusable),
     };
     let Ok(stat) = rustix::fs::fstat(&fd) else {
-        return unusable;
+        return Err(unusable);
     };
     let real_uid = rustix::process::getuid().as_raw();
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
         || (stat.st_uid != 0 && stat.st_uid != real_uid)
         || stat.st_mode & 0o022 != 0
     {
-        return unusable;
+        return Err(unusable);
     }
     let mut bytes = Vec::new();
     if std::fs::File::from(fd)
@@ -369,21 +427,18 @@ pub(crate) fn roles_file_admits(store: &Path, principal: &str, role: &str) -> Ro
         .is_err()
         || bytes.len() > ROLES_FILE_MAX_BYTES
     {
-        return unusable;
+        return Err(unusable);
     }
     let Ok(file) = serde_json::from_slice::<RolesFile>(&bytes) else {
-        return unusable;
+        return Err(unusable);
     };
     let principals = file.principals.0;
     if principals.iter().any(|(p, roles)| {
         !principal_form(p) || roles.iter().any(|r| !crate::action::valid_actor_field(r))
     }) {
-        return unusable;
+        return Err(unusable);
     }
-    match principals.get(principal) {
-        Some(roles) if roles.iter().any(|r| r == role) => RoleAdmission::Admitted,
-        _ => RoleAdmission::RoleNotListed,
-    }
+    Ok(principals)
 }
 
 /// The refusal of a claimed role the roles file does not admit; the claimed
@@ -409,6 +464,9 @@ pub(crate) struct RoleResolver<'a> {
     store: &'a Path,
     principal: &'a str,
     claimed: Option<&'a str>,
+    /// The MCP server's role when the call gave its own `role` on the
+    /// second store core (`specs/ont/mcp.md` R22); `None` otherwise.
+    server_role: Option<Option<&'a str>>,
     read: OnceCell<RoleAdmission>,
 }
 impl<'a> RoleResolver<'a> {
@@ -419,8 +477,15 @@ impl<'a> RoleResolver<'a> {
             store,
             principal,
             claimed,
+            server_role: None,
             read: OnceCell::new(),
         }
+    }
+    /// The server's role a per-call role must equal (`specs/ont/mcp.md`
+    /// R22): `Context::server_role`, none outside MCP on the second core.
+    pub(crate) fn with_server_role(mut self, server_role: Option<Option<&'a str>>) -> Self {
+        self.server_role = server_role;
+        self
     }
     /// The resolved role of a call found in the domain of `schema`: `None`
     /// when the domain is not role-checked or no role is claimed, the
@@ -428,6 +493,11 @@ impl<'a> RoleResolver<'a> {
     pub(crate) fn resolve(&self, schema: &Schema) -> Result<Option<&'a str>, Refusal> {
         if !role_checked(schema) {
             return Ok(None);
+        }
+        if let Some(server) = self.server_role
+            && server != self.claimed
+        {
+            return Err(role_not_admitted("not_server_role"));
         }
         let Some(role) = self.claimed else {
             return Ok(None);

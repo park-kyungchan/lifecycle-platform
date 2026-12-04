@@ -17,7 +17,9 @@
 //! built from the rows by its declared `returns`, and every call after the
 //! find appends one `fn_calls` row; the present core refuses it.
 use crate::action::{DeclaredParameter, check_parameter_values};
-use crate::principal::{EngineIdentity, Principal, RoleResolver, not_granted, role_checked};
+use crate::principal::{
+    EngineIdentity, GrantView, Principal, RoleResolver, not_granted, role_checked,
+};
 use crate::refusal::{open_store, st};
 use crate::{Answer, Context, Failure, READ_ONLY_ENV, Refusal, internal};
 use ont_core::schema::{FunctionDef, FunctionKind, PropertyType, ScalarType, Schema, SchemaSet};
@@ -25,7 +27,7 @@ use ont_sql::{SelectRefusal, SelectRows, SqlCell};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -180,8 +182,9 @@ fn check_parameters(
 }
 
 /// The refusal of a call by its role and grant in a role-checked domain
-/// (`specs/ont/fn.md` R21), none when a grant that applies lists the
-/// function; `roles_store` names the roles file beside it.
+/// (`specs/ont/fn.md` R21), else the call's resolved role, when a grant
+/// that applies lists the function; `roles_store` names the roles file
+/// beside it.
 fn grant_refusal(
     ctx: &Context,
     identity: &EngineIdentity,
@@ -189,17 +192,47 @@ fn grant_refusal(
     schema: &Schema,
     name: &str,
     roles_store: &Path,
-) -> Result<Option<Refusal>, Failure> {
+) -> Result<Result<Option<String>, Refusal>, Failure> {
     let roles = RoleResolver::new(roles_store, &identity.principal, ctx.role.as_deref());
     match roles.resolve(schema) {
-        Err(refusal) => Ok(Some(refusal)),
+        Err(refusal) => Ok(Err(refusal)),
         Ok(role) => {
             let principal = Principal::bind_role(set, role)?;
             if principal.view().functions(&schema.domain).contains(name) {
-                return Ok(None);
+                return Ok(Ok(role.map(str::to_string)));
             }
-            Ok(Some(not_granted()))
+            Ok(Err(not_granted()))
         }
+    }
+}
+
+/// The read grant of a function of kind sql in a role-checked domain
+/// (`specs/ont/fn.md` R40): every type of `types` (the types whose views
+/// its text reads, [`ont_sql::types_read`]) must be read by an entry of
+/// `view` in the schema's domain whose grant's scope is `{}`; the first
+/// that is not, in name order, is `not_granted` with `object_type`. A
+/// refusal, never a filter; outside a role-checked domain nothing is
+/// checked.
+pub(crate) fn select_granted(
+    view: &GrantView,
+    schema: &Schema,
+    types: &BTreeSet<String>,
+) -> Result<(), Refusal> {
+    if !role_checked(schema) {
+        return Ok(());
+    }
+    let readable: BTreeSet<&String> = view
+        .entries
+        .iter()
+        .filter(|e| {
+            e.domain == schema.domain
+                && matches!(&e.scope, ont_core::Scope::Domain { keys, .. } if keys.is_empty())
+        })
+        .flat_map(|e| e.read.iter())
+        .collect();
+    match types.iter().find(|t| !readable.contains(t)) {
+        Some(t) => Err(not_granted().with("object_type", json!(t))),
+        None => Ok(()),
     }
 }
 
@@ -217,7 +250,7 @@ fn admit_function(
 ) -> Result<(), Failure> {
     crate::action::check_actor_bounds(ctx, &None, &None)?;
     let identity = ctx.identity()?;
-    let Some(refusal) = grant_refusal(ctx, &identity, set, schema, name, &ctx.store)? else {
+    let Err(refusal) = grant_refusal(ctx, &identity, set, schema, name, &ctx.store)? else {
         return Ok(());
     };
     if !ctx.read_only {
@@ -650,13 +683,13 @@ fn call_found_sql(
     let Some(schema) = set.schema(domain) else {
         return Err(unknown_function());
     };
+    let mut role = None;
     if role_checked(schema) {
         crate::action::check_actor_bounds(ctx, &None, &None)?;
         // The roles file is DIR/roles.json (`principal::roles_path` of a path in DIR).
         let roles_store = dir.join(crate::principal::ROLES_FILE);
-        if let Some(refusal) = grant_refusal(ctx, identity, set, schema, &req.name, &roles_store)? {
-            return Err(named(refusal));
-        }
+        role =
+            grant_refusal(ctx, identity, set, schema, &req.name, &roles_store)?.map_err(named)?;
     }
     let checked = check_parameters(schema, def, req)?;
     let start = Instant::now();
@@ -672,6 +705,12 @@ fn call_found_sql(
             ("ONT_FN_SQL_STORE", store.dir()),
         );
     }
+    // The views the text reads, each read by a grant that applies to the
+    // call's role (R40), before the SELECT runs.
+    let types = ont_sql::types_read(snapshot.connection(), schema, def)
+        .map_err(|r| named(select_refusal(r)))?;
+    let principal = Principal::bind_role(set, role.as_deref())?;
+    select_granted(principal.view(), schema, &types).map_err(named)?;
     let rows = ont_sql::run_select(snapshot.connection(), schema, def, &checked, ctx.now);
     drop(snapshot);
     let answer = sql_function_answer(schema, def, rows).map_err(named)?;
@@ -712,7 +751,7 @@ pub(crate) fn sql_function_answer(
 }
 
 /// The refusal of a SELECT that gave no rows (`specs/ont/fn.md` R29).
-fn select_refusal(refusal: SelectRefusal) -> Refusal {
+pub(crate) fn select_refusal(refusal: SelectRefusal) -> Refusal {
     let sql_refused = |detail: Value| Refusal::new("function_sql_refused").with("detail", detail);
     match refusal {
         SelectRefusal::Denied { action, name } => sql_refused(json!({"denied":action,"name":name})),

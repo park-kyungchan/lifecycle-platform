@@ -18,7 +18,7 @@ use crate::{Answer, Context, Failure, Refusal};
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Longest request line (bytes, newline excluded) that is parsed.
 pub const MAX_LINE: usize = 1_048_576;
@@ -314,6 +314,10 @@ pub struct Server<'a> {
     session: Session,
     exec: &'a Exec<'a>,
     remote: Option<RemoteCall>,
+    /// `--sql-store DIR` (`specs/ont/mcp.md` R21, `specs/ont/serve.md`
+    /// R16): every tool call runs on the second store core and opens DIR
+    /// itself; nothing is captured.
+    sql: Option<PathBuf>,
 }
 
 impl<'a> Server<'a> {
@@ -327,6 +331,7 @@ impl<'a> Server<'a> {
             session,
             exec,
             remote: None,
+            sql: None,
         }
     }
 
@@ -340,7 +345,14 @@ impl<'a> Server<'a> {
             session,
             exec,
             remote: Some(remote),
+            sql: None,
         }
+    }
+
+    /// The server on the second store core under `dir`, when given.
+    pub(crate) fn with_sql(mut self, dir: Option<PathBuf>) -> Self {
+        self.sql = dir;
+        self
     }
 
     pub fn session(&self) -> &Session {
@@ -435,7 +447,8 @@ impl<'a> Server<'a> {
     /// (`specs/ont/log.md` "Capture") records every return of the call,
     /// except while the server only reads.
     fn call(&self, op: ToolOp, tool: &str, arguments: &Value) -> (String, bool) {
-        let capture = if self.config.read_only {
+        // A call on the second store core is not captured (`log.md` R29).
+        let capture = if self.config.read_only || self.sql.is_some() {
             None
         } else {
             let entry = if self.remote.is_some() {
@@ -487,6 +500,11 @@ impl<'a> Server<'a> {
             },
             _ => Ok(None),
         };
+        // The server's role: `X-Ont-Role` remotely, else `ONT_ROLE`.
+        let server_role = match &self.remote {
+            Some(remote) => remote.role.clone(),
+            None => std::env::var("ONT_ROLE").ok().filter(|s| !s.is_empty()),
+        };
         if let Some(remote) = &self.remote {
             ctx.peer_identity = Some(remote.identity.clone());
             ctx.client = if self.config.client.is_empty() || self.config.client == "cli" {
@@ -499,7 +517,7 @@ impl<'a> Server<'a> {
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .or_else(|| remote.agent.clone());
-            ctx.role = role.clone().ok().flatten().or_else(|| remote.role.clone());
+            ctx.role = role.clone().ok().flatten().or_else(|| server_role.clone());
         } else {
             ctx.client = if self.config.client.is_empty() {
                 self.session
@@ -520,11 +538,12 @@ impl<'a> Server<'a> {
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .or_else(|| std::env::var("ONT_AGENT").ok().filter(|s| !s.is_empty()));
-            ctx.role = role
-                .clone()
-                .ok()
-                .flatten()
-                .or_else(|| std::env::var("ONT_ROLE").ok().filter(|s| !s.is_empty()));
+            ctx.role = role.clone().ok().flatten().or_else(|| server_role.clone());
+        }
+        // On the second store core a per-call role must be the server's
+        // (`specs/ont/mcp.md` R22); a `role` of null is not given.
+        if self.sql.is_some() && matches!(role, Ok(Some(_))) {
+            ctx.server_role = Some(server_role);
         }
         ctx.session = arguments
             .get("session")
@@ -538,6 +557,12 @@ impl<'a> Server<'a> {
         let arguments = &arguments;
         let request = arguments.to_string();
         let ran = catch_call_panic(|| {
+            if let Some(dir) = &self.sql {
+                return render(
+                    self.run_sql(op, dir, (arguments, &request), &ctx, &check_role),
+                    now,
+                );
+            }
             let result = match op {
                 ToolOp::Read(op) => (self.exec)(op, request.as_bytes(), &ctx),
                 ToolOp::ListActions => crate::action::ListActionsRequest::parse(request.as_bytes())
@@ -610,6 +635,51 @@ impl<'a> Server<'a> {
     }
 }
 
+impl Server<'_> {
+    /// One tool call on the second store core under `dir` (`specs/ont/mcp.md`
+    /// R21): the reads, `ont_index` and `ont_fn` through
+    /// `cli::execute_sql_served`, `ont_action_list` through
+    /// `list_actions_sql`, validate and apply through their sql functions.
+    /// Each opens DIR and drops the store before it answers.
+    fn run_sql(
+        &self,
+        op: ToolOp,
+        dir: &Path,
+        (arguments, request): (&Value, &str),
+        ctx: &Context,
+        check_role: &dyn Fn() -> Result<(), Failure>,
+    ) -> Result<Answer, Failure> {
+        match op {
+            ToolOp::Read(op) => crate::cli::execute_sql_served(op, request.as_bytes(), ctx, dir),
+            ToolOp::ListActions => crate::action::ListActionsRequest::parse(request.as_bytes())
+                .map_err(Failure::from)
+                .and_then(|req| crate::action::list_actions_sql(ctx, &req, dir)),
+            ToolOp::Validate => check_request_id(arguments, false)
+                .and_then(|()| check_role())
+                .and_then(|()| {
+                    crate::action::ValidateActionRequest::parse(request.as_bytes())
+                        .map_err(Failure::from)
+                })
+                .and_then(|mut req| {
+                    req.agent = None;
+                    req.session = None;
+                    crate::action::validate_action_sql(ctx, &req, dir)
+                }),
+            ToolOp::Apply => check_request_id(arguments, true)
+                .and_then(|()| check_role())
+                .and_then(|()| {
+                    crate::action::ApplyActionRequest::parse(request.as_bytes())
+                        .map_err(Failure::from)
+                        .and_then(|mut req| {
+                            req.agent = None;
+                            req.session = None;
+                            crate::action::apply_action_sql(ctx, &req, dir)
+                        })
+                }),
+        }
+    }
+}
+
 /// Where the capture finds the name a tool's arguments name
 /// (`specs/ont/log.md` R28).
 fn capture_name(op: ToolOp) -> crate::log::CaptureName<'static> {
@@ -669,15 +739,37 @@ pub fn serve(
     serve_with(config, reader, writer, &execute)
 }
 
+/// [`serve`] on the second store core under `dir` (`specs/ont/mcp.md`
+/// R21): each tool call opens DIR (`read-sql.md` R3) and drops it before
+/// it answers; no store lives from one call to the next and nothing is
+/// captured.
+pub fn serve_sql(
+    config: &Config,
+    dir: &Path,
+    reader: impl BufRead,
+    writer: impl Write,
+) -> std::io::Result<Session> {
+    let server = Server::new(config.clone(), &execute).with_sql(Some(dir.to_path_buf()));
+    serve_server(server, reader, writer)
+}
+
 /// [`serve`] with the operation runner given (a test seam).
 #[doc(hidden)]
 pub fn serve_with(
     config: &Config,
-    mut reader: impl BufRead,
-    mut writer: impl Write,
+    reader: impl BufRead,
+    writer: impl Write,
     exec: &Exec<'_>,
 ) -> std::io::Result<Session> {
-    let mut server = Server::new(config.clone(), exec);
+    serve_server(Server::new(config.clone(), exec), reader, writer)
+}
+
+/// The loop of one server over `reader` until its end.
+fn serve_server(
+    mut server: Server<'_>,
+    mut reader: impl BufRead,
+    mut writer: impl Write,
+) -> std::io::Result<Session> {
     let mut buf = Vec::new();
     loop {
         let response = match read_line(&mut reader, &mut buf, MAX_LINE)? {

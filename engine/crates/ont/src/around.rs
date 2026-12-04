@@ -371,16 +371,18 @@ pub fn around(ctx: &Context, req: &AroundRequest) -> Result<Answer, Failure> {
         .into());
     }
     let mut store = open_store(&ctx.store, false)?;
-    st!(store.read_schema(|tx| read_around(ctx, req, tx)))
+    st!(store.read_schema(|tx| read_around(ctx, req, tx, &Principal::bind(tx.schema_set())?)))
 }
 
+/// The traversal over `tx`, admitted by `principal`: `Principal::bind` on
+/// the present core, the read's binding on the second (`read-sql.md` R35).
 pub(crate) fn read_around(
     ctx: &Context,
     req: &AroundRequest,
     tx: &dyn AroundSource,
+    principal: &Principal,
 ) -> Result<Answer, Failure> {
     let set = tx.schema_set();
-    let principal = Principal::bind(set)?;
     // The starting set: the heads of one object type, or of the implementing
     // types of an interface the principal reads (read.md R106).
     let (schema, from_types) = match set.schema_of(&req.from.object_type) {
@@ -398,7 +400,7 @@ pub(crate) fn read_around(
             let schema = set
                 .schema_of_interface(&req.from.object_type)
                 .ok_or_else(|| Refusal::new("unavailable"))?;
-            let types = search::readable_implementers(set, &principal, &req.from.object_type);
+            let types = search::readable_implementers(set, principal, &req.from.object_type);
             if types.is_empty() {
                 return Err(Refusal::new("unavailable").into());
             }
@@ -442,7 +444,7 @@ pub(crate) fn read_around(
     let condition = search::candidate_condition(req.from.filter.as_ref(), &used);
     let mut start = Vec::new();
     for ty in &from_types {
-        let scopes = search::read_scopes(&principal, ty);
+        let scopes = search::read_scopes(principal, ty);
         start.extend(reader.scan(ty, condition.as_ref(), &scopes)?);
     }
     for head in start {
@@ -486,7 +488,7 @@ pub(crate) fn read_around(
                 for head in reader.scan(
                     target_type,
                     None,
-                    &search::read_scopes(&principal, target_type),
+                    &search::read_scopes(principal, target_type),
                 )? {
                     match refs(&head, &hop.link.via, &mut examined)? {
                         Some(ids) => {

@@ -1524,7 +1524,7 @@ fn sql_store_is_taken_by_action_validate_and_apply() {
     );
     assert_eq!(options("action apply"), json!(["--client", "--sql-store"]));
     assert_eq!(options("action list"), json!(["--client"]));
-    assert_eq!(options("mcp"), json!(["--client"]));
+    assert_eq!(options("mcp"), json!(["--client", "--sql-store"]));
     let t = setup();
     // `action list` does not take it.
     let out = t.outcome(true, &["action", "list"], b"{}");
