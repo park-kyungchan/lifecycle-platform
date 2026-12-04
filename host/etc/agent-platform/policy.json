@@ -38,7 +38,8 @@
    "/root/.claude"
   ],
   "agy": [
-   "/root/.agy-template"
+   "/root/.agy-template",
+   "/root/.agy-template-b"
   ]
  },
  "repositories": {
