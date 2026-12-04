@@ -1889,6 +1889,7 @@ impl Run {
             json!(text(&a.join("commondir"))),
             json!(text(&a.join("gitdir"))),
             json!(text(&worktree_config)),
+            json!(text(&a.join("HEAD"))),
             json!([text(&gp.join("objects")), text(&own[3])]),
             json!([text(&own_info), text(&info)]),
         ];
