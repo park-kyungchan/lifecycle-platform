@@ -81,6 +81,7 @@ pub mod codes {
     pub const MISSING_INTERFACE_PROPERTY: &str = "missing_interface_property";
     pub const INTERFACE_REFERENCE_FROM_SOURCE: &str = "interface_reference_from_source";
     pub const SQL_LIMIT_WITHOUT_ORDER_BY: &str = "sql_limit_without_order_by";
+    pub const INVALID_FUNCTION_CALL: &str = "invalid_function_call";
     pub const ALL: &[&str] = &[
         INVALID_FORMAT,
         INVALID_VERSION,
@@ -151,6 +152,7 @@ pub mod codes {
         MISSING_INTERFACE_PROPERTY,
         INTERFACE_REFERENCE_FROM_SOURCE,
         SQL_LIMIT_WITHOUT_ORDER_BY,
+        INVALID_FUNCTION_CALL,
     ];
 }
 /// Whether rule `j` of an action (a `modify_object`, `delete_object`,
@@ -1218,6 +1220,96 @@ impl ActionType {
         });
         let (name, _) = candidates.next()?;
         candidates.next().is_none().then_some(name.as_str())
+    }
+}
+
+/// A function value of an action (`specs/ont/fn.md` R35): the whole first
+/// operand of a comparison in a criterion, or the whole value of a member of
+/// a rule's `set`, of the form `{"fn": <name>, "args"?: {<parameter>: <value>}}`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FunctionCall<'a> {
+    pub function: &'a str,
+    /// The arguments; absent is `{}`.
+    pub args: Option<&'a serde_json::Map<String, Value>>,
+}
+
+/// The function value `value` holds when it is well formed: an object of
+/// the member `fn`, a string, and at most `args`, an object (`specs/ont/fn.md`
+/// R35); none for any other value. Only the positions R35 names read it.
+pub fn function_call(value: &Value) -> Option<FunctionCall<'_>> {
+    let m = value.as_object()?;
+    if m.keys().any(|k| k != "fn" && k != "args") {
+        return None;
+    }
+    let function = m.get("fn")?.as_str()?;
+    let args = match m.get("args") {
+        None => None,
+        Some(Value::Object(a)) => Some(a),
+        Some(_) => return None,
+    };
+    Some(FunctionCall { function, args })
+}
+
+/// Whether a value is an object with the member `fn`: a function value, well
+/// formed or not, where R35 reads one.
+fn holds_fn(value: &Value) -> bool {
+    value.as_object().is_some_and(|m| m.contains_key("fn"))
+}
+
+/// The first operand of a comparison, none for another condition.
+fn comparison_operand(c: &Condition) -> Option<&Value> {
+    match c {
+        Condition::Eq(p)
+        | Condition::Ne(p)
+        | Condition::In(p)
+        | Condition::Lt(p)
+        | Condition::Le(p)
+        | Condition::Gt(p)
+        | Condition::Ge(p) => Some(&p[0]),
+        _ => None,
+    }
+}
+
+impl ActionType {
+    /// The distinct names of the functions this action type's function
+    /// values call (`specs/ont/fn.md` R35), in first-use order: the criteria
+    /// in order, their conditions depth first (never inside `linked`); then
+    /// the rules in order, each `set` in member name order.
+    pub fn function_names(&self) -> Vec<&str> {
+        fn walk<'a>(c: &'a Condition, out: &mut Vec<&'a str>) {
+            match c {
+                Condition::All(cs) | Condition::Any(cs) | Condition::NoneOf(cs) => {
+                    for c in cs {
+                        walk(c, out);
+                    }
+                }
+                _ => {
+                    if let Some(call) = comparison_operand(c).and_then(function_call)
+                        && !out.contains(&call.function)
+                    {
+                        out.push(call.function);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for crit in &self.submission_criteria {
+            for cs in [&crit.all, &crit.any, &crit.none].into_iter().flatten() {
+                for c in cs {
+                    walk(c, &mut out);
+                }
+            }
+        }
+        for rule in &self.rules {
+            for value in rule.set.values() {
+                if let Some(call) = function_call(value)
+                    && !out.contains(&call.function)
+                {
+                    out.push(call.function);
+                }
+            }
+        }
+        out
     }
 }
 
@@ -3231,6 +3323,32 @@ pub fn check(schema: &Schema, other_domains_types: &BTreeSet<String>) -> Vec<Vio
             }
             for (key, val) in &rule.set {
                 let ptr = format!("{rp}/set/{}", esc(key));
+                if holds_fn(val) {
+                    let prop = rule.object_target().and_then(|(_, target)| {
+                        schema
+                            .object_types
+                            .get(target)
+                            .and_then(|t| t.properties.get(key))
+                    });
+                    check_function_value(schema, at, val, prop.map(|p| &p.ty), &ptr, &mut out);
+                    // action.md R66 for each argument; no argument's type is
+                    // compared with the property's (R36).
+                    if let Some(prop) = prop
+                        && prop.required
+                        && (rule.create_object.is_some() || rule.create_or_modify_object.is_some())
+                        && let Some(Value::Object(args)) = val.get("args")
+                    {
+                        for (name, arg) in args {
+                            check_required_input(
+                                at,
+                                arg,
+                                &format!("{ptr}/args/{}", esc(name)),
+                                &mut out,
+                            );
+                        }
+                    }
+                    continue;
+                }
                 scan_params(schema, at, val, &ptr, true, &mut out);
                 if let Some((_, target)) = rule.object_target()
                     && let Some(prop) = schema
@@ -3699,6 +3817,87 @@ fn check_rule_expression(
     }
 }
 
+/// The faults of one function value at `pointer` (`specs/ont/fn.md` R36,
+/// R37), one `invalid_function_call` each, in order: a member other than
+/// `fn` and `args`; `fn` not a string; `args` not an object; `fn` not a
+/// function of the schema; a function of kind program; each argument the
+/// function does not declare; each required parameter missing; in a `set`
+/// (`property` given), a `returns` neither the property's type nor of its
+/// scalar base. Then each argument is scanned as a parameter reference
+/// without `$now` at `<pointer>/args/<name>`.
+fn check_function_value(
+    schema: &Schema,
+    at: &ActionType,
+    value: &Value,
+    property: Option<&PropertyType>,
+    pointer: &str,
+    out: &mut Vec<Violation>,
+) {
+    let Some(m) = value.as_object() else {
+        return;
+    };
+    let fault = |out: &mut Vec<Violation>| {
+        out.push(Violation::new(codes::INVALID_FUNCTION_CALL, pointer.into()));
+    };
+    for key in m.keys() {
+        if key != "fn" && key != "args" {
+            fault(out);
+        }
+    }
+    let name = m.get("fn").and_then(Value::as_str);
+    if name.is_none() {
+        fault(out);
+    }
+    // `Err` when `args` is not an object: its members are not checked.
+    let args = match m.get("args") {
+        None => Ok(None),
+        Some(Value::Object(a)) => Ok(Some(a)),
+        Some(_) => {
+            fault(out);
+            Err(())
+        }
+    };
+    if let Some(name) = name {
+        match schema.functions.get(name) {
+            None => fault(out),
+            Some(def) => {
+                if def.kind == FunctionKind::Program {
+                    fault(out);
+                }
+                if let Ok(args) = args {
+                    for arg in args.into_iter().flat_map(|a| a.keys()) {
+                        if !def.parameters.contains_key(arg) {
+                            fault(out);
+                        }
+                    }
+                    for (p, d) in &def.parameters {
+                        if d.required && !args.is_some_and(|a| a.contains_key(p)) {
+                            fault(out);
+                        }
+                    }
+                }
+                if let (Some(ty), Some(returns)) = (property, &def.returns)
+                    && returns != ty
+                    && !(scalar_base(schema, returns).is_some()
+                        && scalar_base(schema, returns) == scalar_base(schema, ty))
+                {
+                    fault(out);
+                }
+            }
+        }
+    }
+    for (name, arg) in args.ok().flatten().into_iter().flatten() {
+        scan_params(
+            schema,
+            at,
+            arg,
+            &format!("{pointer}/args/{}", esc(name)),
+            false,
+            out,
+        );
+    }
+}
+
 fn param_name(s: &str) -> Option<&str> {
     s.strip_prefix('$')
 }
@@ -3772,6 +3971,12 @@ fn check_condition(
             // Legacy comparisons without $now keep their bare-property syntax.
             for (i, operand) in pair.iter().enumerate() {
                 let ptr = format!("{pointer}/{kind}/{i}");
+                if holds_fn(operand) {
+                    // A function value against the clock: nothing else is
+                    // checked there (`specs/ont/fn.md` R35, R36).
+                    out.push(Violation::new(codes::INVALID_CRITERION, ptr));
+                    continue;
+                }
                 scan_params(schema, at, operand, &ptr, true, out);
                 let string_typed = match operand.as_str() {
                     Some("$now") => true,
@@ -3848,14 +4053,18 @@ fn check_condition(
             }
         }
         for (i, operand) in pair.iter().enumerate() {
-            scan_params(
-                schema,
-                at,
-                operand,
-                &format!("{pointer}/{kind}/{i}"),
-                false,
-                out,
-            );
+            let ptr = format!("{pointer}/{kind}/{i}");
+            if holds_fn(operand) {
+                // Only the first operand outside `linked` (where `allow_now`
+                // is false) holds a function value (R35, R36).
+                if i == 0 && allow_now {
+                    check_function_value(schema, at, operand, None, &ptr, out);
+                } else {
+                    out.push(Violation::new(codes::INVALID_FUNCTION_CALL, ptr));
+                }
+                continue;
+            }
+            scan_params(schema, at, operand, &ptr, false, out);
         }
         return;
     }

@@ -370,6 +370,18 @@ impl<'a> Write<'a> {
         count_applied(&self.tx)
     }
 
+    /// The greatest `seq` of an applied `action_log` row inside the
+    /// transaction (`specs/ont/store-sql.md` R37): none when no action
+    /// applied; refused rows are not read. Integers go through R21.
+    pub fn last_applied_seq(&self) -> Result<Option<u64>, Refusal> {
+        let seq: Option<i64> = db(self.tx.query_row(
+            "SELECT MAX(seq) FROM action_log WHERE outcome='applied'",
+            [],
+            |r| r.get(0),
+        ))?;
+        seq.map(crate::to_u64).transpose()
+    }
+
     /// The `action_log` row of `action_id` inside the transaction
     /// (`specs/ont/store-sql.md` R30).
     pub fn find_action(&self, action_id: &str) -> Result<Option<LoggedAction>, Refusal> {

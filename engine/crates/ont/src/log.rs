@@ -874,7 +874,9 @@ struct Stream<'a> {
     /// `inclusive`.
     bound: i64,
     inclusive: bool,
-    buffer: VecDeque<(i64, ActionLogEntry)>,
+    /// The rows read: `seq`, the entry and the row's logged `functions`
+    /// (`read-sql.md` R34).
+    buffer: VecDeque<(i64, ActionLogEntry, Value)>,
     done: bool,
 }
 
@@ -897,7 +899,7 @@ impl Stream<'_> {
             return Ok(());
         }
         let mut sql = format!(
-            "SELECT seq,action_id,action_type,domain,schema_domain,schema_version,actor,submitted_at,parameters,basis,edits,outcome \
+            "SELECT seq,action_id,action_type,domain,schema_domain,schema_version,actor,submitted_at,parameters,basis,edits,outcome,functions \
              FROM action_log WHERE outcome='applied' AND seq {} ?1",
             if self.inclusive { "<=" } else { "<" }
         );
@@ -934,6 +936,7 @@ impl Stream<'_> {
                     r.get::<_, String>(9)?,
                     r.get::<_, String>(10)?,
                     r.get::<_, String>(11)?,
+                    r.get::<_, String>(12)?,
                 ))
             })
             .map_err(sql_db)?;
@@ -953,6 +956,7 @@ impl Stream<'_> {
                 b,
                 e,
                 o,
+                functions,
             ) = row.map_err(sql_db)?;
             self.buffer.push_back((
                 seq,
@@ -969,10 +973,11 @@ impl Stream<'_> {
                     edits: json(&e)?,
                     outcome: o,
                 },
+                json(&functions)?,
             ));
         }
         match self.buffer.back() {
-            Some((seq, _)) => {
+            Some((seq, _, _)) => {
                 self.bound = *seq;
                 self.inclusive = false;
             }
@@ -993,7 +998,7 @@ fn next_stream(
     let mut best: Option<(usize, i64)> = None;
     for (i, stream) in streams.iter_mut().enumerate() {
         stream.fill(additions, want)?;
-        if let Some((seq, _)) = stream.buffer.front()
+        if let Some((seq, _, _)) = stream.buffer.front()
             && best.is_none_or(|(_, b)| *seq > b)
         {
             best = Some((i, *seq));
@@ -1018,7 +1023,7 @@ fn read_applied_sql(
         if page.rows.len() == limit || examined == scan_limit {
             let next = next_stream(streams, additions, 1)?
                 .and_then(|i| streams.get(i))
-                .and_then(|s| s.buffer.front().map(|(seq, _)| *seq));
+                .and_then(|s| s.buffer.front().map(|(seq, _, _)| *seq));
             if let (Some(next), Some((seq, domain))) = (next, &last) {
                 let token = encode_continuation(false, *seq as u64);
                 page.continuation = Some(if next < *seq {
@@ -1037,7 +1042,7 @@ fn read_applied_sql(
         let Some(stream) = streams.get_mut(i) else {
             return Ok(page);
         };
-        let Some((seq, entry)) = stream.buffer.pop_front() else {
+        let Some((seq, entry, functions)) = stream.buffer.pop_front() else {
             return Ok(page);
         };
         examined += 1;
@@ -1053,6 +1058,10 @@ fn read_applied_sql(
         let mut row = applied_row(&entry, filter.parameters);
         if additions.basis {
             row["basis"] = entry.basis.clone();
+        }
+        // The function runs of the action, when it logged any (R34).
+        if functions.as_array().is_some_and(|f| !f.is_empty()) {
+            row["functions"] = functions;
         }
         page.rows.push(row);
     }

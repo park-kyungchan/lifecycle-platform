@@ -6,8 +6,8 @@ use crate::principal::{EngineIdentity, Principal, RoleResolver, not_granted, rol
 use crate::refusal::{open_store, st, store_err};
 use crate::{Answer, Context, Failure, Refusal, internal, sha256_hex};
 use ont_core::schema::{
-    ActionRule, ActionType, Condition, Criterion, Owner, PropertyType, ScalarType, Schema,
-    SchemaSet,
+    ActionRule, ActionType, Condition, Criterion, FunctionCall, FunctionDef, FunctionKind, Owner,
+    PropertyType, ScalarType, Schema, SchemaSet, function_call,
 };
 use ont_core::{
     Change, Coverage, Id, Knowledge, Lineage, Object, Observation, Query, Response, Scope,
@@ -816,7 +816,7 @@ fn check_reference_inputs(
     }
     Ok(inputs)
 }
-struct Eval<'a> {
+struct Eval<'a, 'r> {
     principal: &'a Principal,
     set: &'a SchemaSet,
     /// The action's own schema: its parameters' value types and its links.
@@ -827,8 +827,45 @@ struct Eval<'a> {
     now: u64,
     basis: BTreeMap<String, Value>,
     at: &'a ActionType,
+    /// The source and the calls of the action's function values; none
+    /// where no function runs.
+    run: Option<FnRun<'r>>,
 }
-impl Eval<'_> {
+impl Eval<'_, '_> {
+    /// The first operand of a comparison: a function value outside `linked`
+    /// is called (`specs/ont/action-sql.md` R22), any other value read as
+    /// [`Eval::resolve`] reads it.
+    fn operand(
+        &mut self,
+        v: &Value,
+        ctx: Option<&SchemaHead>,
+        property_position: bool,
+    ) -> Result<Option<Value>, Failure> {
+        if ctx.is_none()
+            && let Some(call) = function_call(v)
+        {
+            return self.call_function(call);
+        }
+        self.resolve(v, ctx, property_position)
+    }
+    /// The answer of a function value in a criterion: each argument read
+    /// as a literal, `$p` or `$p.prop`; one that reads none runs no call
+    /// (none, so the comparison is not evaluable).
+    fn call_function(&mut self, call: FunctionCall<'_>) -> Result<Option<Value>, Failure> {
+        let mut args = Map::new();
+        for (name, arg) in call.args.into_iter().flatten() {
+            let Some(value) = self.resolve(arg, None, false)? else {
+                return Ok(None);
+            };
+            args.insert(name.clone(), value);
+        }
+        let Some(run) = self.run.as_mut() else {
+            return Err(function_kind_unsupported(call.function).into());
+        };
+        run.calls
+            .call(&mut *run.source, self.schema, call.function, args, self.now)
+            .map(Some)
+    }
     fn note(&mut self, head: &SchemaHead) {
         self.basis.insert(
             Snapshot::key(&head.id),
@@ -998,7 +1035,7 @@ impl Eval<'_> {
                 let decimal = self.declared_decimal(&p[0], ctx, true)
                     || self.declared_decimal(&p[1], ctx, false);
                 let a = self
-                    .resolve(&p[0], ctx, true)?
+                    .operand(&p[0], ctx, true)?
                     .ok_or_else(Self::not_evaluable)?;
                 let b = self
                     .resolve(&p[1], ctx, false)?
@@ -1065,7 +1102,7 @@ impl Eval<'_> {
         let decimal = self.declared_decimal(&p[0], ctx, property_position)
             || self.declared_decimal(&p[1], ctx, false);
         let a = self
-            .resolve(&p[0], ctx, property_position)?
+            .operand(&p[0], ctx, property_position)?
             .ok_or_else(Self::not_evaluable)?;
         let b = self
             .resolve(&p[1], ctx, false)?
@@ -1085,7 +1122,7 @@ impl Eval<'_> {
         let decimal = self.declared_decimal(&p[0], ctx, property_position)
             || self.declared_decimal(&p[1], ctx, false);
         let a = self
-            .resolve(&p[0], ctx, property_position)?
+            .operand(&p[0], ctx, property_position)?
             .ok_or_else(Self::not_evaluable)?;
         let b = self
             .resolve(&p[1], ctx, false)?
@@ -1104,6 +1141,17 @@ impl Eval<'_> {
         ctx: Option<&SchemaHead>,
         property_position: bool,
     ) -> bool {
+        if ctx.is_none()
+            && let Some(call) = function_call(v)
+        {
+            // A function value names a decimal by its `returns` (R111).
+            return self
+                .schema
+                .functions
+                .get(call.function)
+                .and_then(|def| def.returns.as_ref())
+                .is_some_and(|ty| ont_core::schema::is_decimal_type(self.schema, ty));
+        }
         let Value::String(s) = v else {
             return false;
         };
@@ -1246,6 +1294,7 @@ fn eval_criteria(
     params: &BTreeMap<String, Value>,
     actor: &Value,
     now: u64,
+    run: Option<FnRun<'_>>,
 ) -> Result<CriteriaOutcome, Failure> {
     let mut ev = Eval {
         principal,
@@ -1257,6 +1306,7 @@ fn eval_criteria(
         now,
         basis: BTreeMap::new(),
         at,
+        run,
     };
     let mut results = Vec::new();
     let mut failed = Vec::new();
@@ -1532,7 +1582,45 @@ impl<'a> Planner<'a> {
         });
         json!({"id":id,"revision":revision,"change":serde_json::to_value(change).unwrap_or(Value::Null)})
     }
+    /// The plan of a test of the planner alone: no function runs.
+    #[cfg(test)]
     fn plan(&mut self, at: &ActionType) -> Result<Vec<Value>, Failure> {
+        self.plan_with(at, None)
+    }
+    /// The answer of a function value as a `set` value: each argument
+    /// substituted as a rule value; one that gives none runs no call (the
+    /// member is skipped); a null answer is refused
+    /// `function_answer_invalid` (`specs/ont/action-sql.md` R22).
+    fn call_function(
+        &mut self,
+        call: FunctionCall<'_>,
+        run: &mut Option<FnRun<'_>>,
+    ) -> Result<Option<Value>, Failure> {
+        let mut args = Map::new();
+        for (name, arg) in call.args.into_iter().flatten() {
+            let Some(value) = self.substitute(arg)? else {
+                return Ok(None);
+            };
+            args.insert(name.clone(), value);
+        }
+        let Some(run) = run.as_mut() else {
+            return Err(function_kind_unsupported(call.function).into());
+        };
+        let answer =
+            run.calls
+                .call(&mut *run.source, self.schema, call.function, args, self.now)?;
+        if answer.is_null() {
+            return Err(Refusal::new("function_answer_invalid")
+                .with("function", json!(call.function))
+                .into());
+        }
+        Ok(Some(answer))
+    }
+    fn plan_with(
+        &mut self,
+        at: &ActionType,
+        mut run: Option<FnRun<'_>>,
+    ) -> Result<Vec<Value>, Failure> {
         let mut edits = Vec::new();
         for rule in &at.rules {
             let first_edit = self.planned.len();
@@ -1561,7 +1649,11 @@ impl<'a> Planner<'a> {
             }
             let mut set_map = BTreeMap::new();
             for (key, value) in &rule.set {
-                if let Some(value) = self.substitute(value)? {
+                let value = match function_call(value) {
+                    Some(call) => self.call_function(call, &mut run)?,
+                    None => self.substitute(value)?,
+                };
+                if let Some(value) = value {
                     set_map.insert(key.clone(), value);
                 }
             }
@@ -1625,7 +1717,14 @@ impl<'a> Planner<'a> {
                 .set
                 .iter()
                 .filter(|(property, _)| set_map.contains_key(*property))
-                .map(|(property, value)| (property.clone(), rule_input(self.params, value)))
+                .map(|(property, value)| {
+                    // An answer is a literal: it names no input.
+                    let input = match function_call(value) {
+                        Some(_) => None,
+                        None => rule_input(self.params, value),
+                    };
+                    (property.clone(), input)
+                })
                 .collect();
             if let Some(r) = &rule.set_reference {
                 assignments.insert(
@@ -2396,6 +2495,144 @@ impl SnapshotSource for ont_store::schema_mode::SchemaWrite<'_> {
 /// applied actions an action id is allocated from.
 pub(crate) trait ActionSource: SnapshotSource {
     fn action_count(&mut self) -> Result<usize, Failure>;
+    /// Whether the function values of an action run on this source (the
+    /// second core's); the present core refuses such an action
+    /// (`specs/ont/fn.md` R39).
+    fn runs_functions(&self) -> bool {
+        false
+    }
+    /// The answer of the function `name` of kind sql of `schema`, its
+    /// arguments checked, read in the state this source reads
+    /// (`specs/ont/action-sql.md` R22); a refusal names no function.
+    fn run_function(
+        &mut self,
+        schema: &Schema,
+        name: &str,
+        def: &FunctionDef,
+        args: &BTreeMap<String, Value>,
+        now: u64,
+    ) -> Result<Value, Failure> {
+        let _ = (schema, def, args, now);
+        Err(function_kind_unsupported(name).into())
+    }
+    /// The greatest sequence of an applied action of `domain`'s file, in
+    /// the state this source reads (`specs/ont/action-sql.md` R24).
+    fn last_applied_seq(&mut self, domain: &str) -> Result<Option<u64>, Failure> {
+        let _ = domain;
+        Ok(None)
+    }
+}
+
+/// The refusal of a function value where no function runs
+/// (`specs/ont/fn.md` R39).
+fn function_kind_unsupported(function: &str) -> Refusal {
+    Refusal::new("function_kind_unsupported")
+        .with("kind", json!("sql"))
+        .with("function", json!(function))
+}
+
+/// The present core's refusal of an action type with a function value,
+/// after its grant check and before its parameters (`specs/ont/fn.md`
+/// R39): nothing runs.
+fn refuse_function_values(runs_functions: bool, at: &ActionType) -> Result<(), Failure> {
+    match at.function_names().first() {
+        Some(name) if !runs_functions => Err(function_kind_unsupported(name).into()),
+        _ => Ok(()),
+    }
+}
+
+/// The function runs of one action (`specs/ont/action-sql.md` R22 to R24):
+/// the keys answered with their answers, the entries of the runs in order
+/// and the last applied action sequence, read at the first run.
+#[derive(Debug, Default)]
+pub(crate) struct FunctionCalls {
+    answered: BTreeMap<(String, String), Value>,
+    entries: Vec<Value>,
+    action_seq: Option<Option<u64>>,
+}
+impl FunctionCalls {
+    /// The entries of the runs, in order.
+    pub(crate) fn entries(&self) -> &[Value] {
+        &self.entries
+    }
+    /// The answer of the function `name` of `schema` with `args`: the
+    /// arguments checked as a direct call's (`specs/ont/fn.md` R6); an
+    /// equal key already answered in this action gives its answer, else
+    /// one run on `source` and one entry. A refusal carries `function`.
+    fn call(
+        &mut self,
+        source: &mut dyn ActionSource,
+        schema: &Schema,
+        name: &str,
+        args: Map<String, Value>,
+        now: u64,
+    ) -> Result<Value, Failure> {
+        let named = |f: Failure| -> Failure {
+            match f {
+                Failure::Refused(r) => r.with("function", json!(name)).into(),
+                other => other,
+            }
+        };
+        let Some(def) = schema.functions.get(name) else {
+            return Err(named(Refusal::new("unknown_function").into()));
+        };
+        let declared: Vec<DeclaredParameter<'_>> = def
+            .parameters
+            .iter()
+            .map(|(name, p)| DeclaredParameter {
+                name,
+                ty: &p.ty,
+                required: p.required,
+                max_bytes: None,
+            })
+            .collect();
+        let checked =
+            check_parameter_values(schema, &declared, &Value::Object(args), "the function")
+                .map_err(named)?;
+        let parameters = canonical_string(&json!(checked));
+        let key = (name.to_string(), parameters);
+        if let Some(answer) = self.answered.get(&key) {
+            return Ok(answer.clone());
+        }
+        if def.kind != FunctionKind::Sql {
+            return Err(Refusal::new("function_kind_unsupported")
+                .with("kind", json!(def.kind.as_str()))
+                .with("function", json!(name))
+                .into());
+        }
+        let action_seq = match self.action_seq {
+            Some(seq) => seq,
+            None => {
+                let seq = source.last_applied_seq(&schema.domain)?;
+                self.action_seq = Some(seq);
+                seq
+            }
+        };
+        let answer = source
+            .run_function(schema, name, def, &checked, now)
+            .map_err(named)?;
+        let text = answer.to_string();
+        let mut entry = json!({
+            "function":name,
+            "text_sha256":sha256_hex(def.sql.as_bytes()),
+            "parameters_sha256":sha256_hex(key.1.as_bytes()),
+            "now":now,
+            "action_seq":action_seq,
+            "answer_sha256":sha256_hex(text.as_bytes())
+        });
+        if text.len() <= ont_sql::MAX_LOGGED_ANSWER_BYTES {
+            entry["answer"] = answer.clone();
+        }
+        self.entries.push(entry);
+        self.answered.insert(key, answer.clone());
+        Ok(answer)
+    }
+}
+
+/// The source and the calls of one action's function values.
+pub(crate) struct FnRun<'r> {
+    source: &'r mut dyn ActionSource,
+    calls: &'r mut FunctionCalls,
 }
 /// The transaction of an apply: its schema set, the domain it may write,
 /// the replay lookup, the appends and the log row.
@@ -2404,6 +2641,11 @@ pub(crate) trait ActionTx: ActionSource {
     fn admit_domain(&self, domain: &str) -> Result<(), Failure>;
     fn find_action(&mut self, action_id: &str) -> Result<Option<ActionLogEntry>, Failure>;
     fn append(&mut self, item: &Append) -> Result<(), Failure>;
+    /// The entries of the action's function runs for the next applied row
+    /// (`specs/ont/action-sql.md` R24); the present core keeps none.
+    fn set_functions(&mut self, entries: Vec<Value>) {
+        let _ = entries;
+    }
     fn log_action(&mut self, entry: &ActionLogEntry) -> Result<(), Failure>;
 }
 impl ActionSource for ont_store::Store {
@@ -2910,6 +3152,19 @@ fn admit_action(
         }
         return Err(Refusal::new("action_forbidden").into());
     }
+    // Every function the action type names is granted too (`specs/ont/fn.md` R38).
+    if role_checked(schema)
+        && let Some(at) = schema.action_types.get(name)
+    {
+        let granted = principal.view().functions(&schema.domain);
+        if let Some(function) = at
+            .function_names()
+            .into_iter()
+            .find(|f| !granted.contains(*f))
+        {
+            return Err(not_granted().with("function", json!(function)).into());
+        }
+    }
     Ok(principal)
 }
 
@@ -2918,11 +3173,20 @@ pub fn validate_action(ctx: &Context, req: &ValidateActionRequest) -> Result<Ans
     let identity = ctx.identity()?;
     let mut store = open_store(&ctx.store, false)?;
     let set = st!(store.schema_set()).clone();
-    validate_with(ctx, req, &identity, &set, &ctx.store, &mut store)
+    validate_with(
+        ctx,
+        req,
+        &identity,
+        &set,
+        &ctx.store,
+        &mut store,
+        &mut FunctionCalls::default(),
+    )
 }
 
 /// The validation from the resolution of the action type on, over `source`,
-/// with the roles file beside `roles_store` (`principal::roles_path`).
+/// with the roles file beside `roles_store` (`principal::roles_path`);
+/// `calls` holds the action's function runs (`specs/ont/action-sql.md` R26).
 fn validate_with(
     ctx: &Context,
     req: &ValidateActionRequest,
@@ -2930,6 +3194,7 @@ fn validate_with(
     set: &SchemaSet,
     roles_store: &Path,
     source: &mut dyn ActionSource,
+    calls: &mut FunctionCalls,
 ) -> Result<Answer, Failure> {
     let (schema, at) = resolve_action_type(set, &req.action_type, req.domain.as_deref())?;
     let (schema, at) = (schema.clone(), at.clone());
@@ -2941,6 +3206,7 @@ fn validate_with(
     }
     let roles = RoleResolver::new(roles_store, &identity.principal, ctx.role.as_deref());
     let principal = admit_action(set, &schema, &req.action_type, &roles)?;
+    refuse_function_values(source.runs_functions(), &at)?;
     if !checked {
         check_actor_bounds(ctx, &req.agent, &req.session)?;
     }
@@ -2974,7 +3240,18 @@ fn validate_with(
     )?;
     let references = check_reference_inputs(&principal, &snap, &at, &params, ctx.now)?;
     let (criteria, basis_map, failed) = eval_criteria(
-        &principal, set, &schema, &snap, &at, &params, &actor, ctx.now,
+        &principal,
+        set,
+        &schema,
+        &snap,
+        &at,
+        &params,
+        &actor,
+        ctx.now,
+        Some(FnRun {
+            source: &mut *source,
+            calls: &mut *calls,
+        }),
     )?;
     let stale = references.stale
         || criteria
@@ -3032,7 +3309,13 @@ fn validate_with(
             overlay: BTreeMap::new(),
         };
         augment_planner(&mut planner, &at, ctx.snapshot_max_heads, &mut *source)?;
-        edits = planner.plan(&at)?;
+        edits = planner.plan_with(
+            &at,
+            Some(FnRun {
+                source: &mut *source,
+                calls: &mut *calls,
+            }),
+        )?;
         check_planned(set, &planner)?;
         for b in planner.basis.values() {
             if !basis.contains(b) {
@@ -3046,6 +3329,9 @@ fn validate_with(
     }
     if stale {
         result["preconditions"] = json!([{"code":"rule_value_stale","passed":false}]);
+    }
+    if !calls.entries().is_empty() {
+        result["functions"] = json!(calls.entries());
     }
     Ok(Answer::Enveloped {
         pins: pins_for(set, &schema.domain),
@@ -3138,7 +3424,9 @@ pub fn apply_action(ctx: &Context, req: &ApplyActionRequest) -> Result<Answer, F
 
 /// The body of an apply inside its one transaction (`specs/ont/action.md`
 /// R4): role and grant check against the transaction's set, the replay, the
-/// snapshot, the criteria, the plan, the appends and the log row.
+/// snapshot, the criteria, the plan, the appends and the log row; `calls`
+/// holds the action's function runs, which read the state before its
+/// appends (`specs/ont/action-sql.md` R22).
 fn apply_in_tx(
     ctx: &Context,
     req: &ApplyActionRequest,
@@ -3146,12 +3434,14 @@ fn apply_in_tx(
     params_canon: &Value,
     actor: &Value,
     tx: &mut dyn ActionTx,
+    calls: &mut FunctionCalls,
 ) -> Result<ApplyOutcome, Failure> {
     let tx_set = tx.schema_set().clone();
     let (tschema, tat) = resolve_action_type(&tx_set, &req.action_type, req.domain.as_deref())?;
     let (tschema, tat) = (tschema.clone(), tat.clone());
     tx.admit_domain(&tschema.domain)?;
     let tprincipal = admit_action(&tx_set, &tschema, &req.action_type, roles)?;
+    refuse_function_values(tx.runs_functions(), &tat)?;
     check_create_keys(&tschema, &tat, &req.action_type)?;
     check_rule_targets(&tschema, &tat, &req.action_type)?;
     let tparams = validate_parameters(&tschema, &tat, &req.parameters)?;
@@ -3195,6 +3485,10 @@ fn apply_in_tx(
         &tparams,
         actor,
         ctx.now,
+        Some(FnRun {
+            source: &mut *tx,
+            calls: &mut *calls,
+        }),
     )?;
     if references.stale
         || criteria
@@ -3264,7 +3558,13 @@ fn apply_in_tx(
         overlay: BTreeMap::new(),
     };
     augment_planner(&mut planner, &tat, ctx.snapshot_max_heads, &mut *tx)?;
-    let edits = planner.plan(&tat)?;
+    let edits = planner.plan_with(
+        &tat,
+        Some(FnRun {
+            source: &mut *tx,
+            calls: &mut *calls,
+        }),
+    )?;
     check_planned(&tx_set, &planner)?;
     for b in planner.basis.values() {
         if !basis.contains(b) {
@@ -3311,6 +3611,7 @@ fn apply_in_tx(
         edits: edits_json,
         outcome: "applied".to_string(),
     };
+    tx.set_functions(calls.entries().to_vec());
     tx.log_action(&entry)?;
     Ok(ApplyOutcome::Applied {
         action_id,
@@ -3348,6 +3649,7 @@ fn apply_found(
     // transaction's repetition of the check.
     let roles = RoleResolver::new(&ctx.store, &identity.principal, ctx.role.as_deref());
     let principal = admit_action(&set, &schema, &req.action_type, &roles)?;
+    refuse_function_values(false, &at)?;
     let revision = principal.revision()?;
     check_create_keys(&schema, &at, &req.action_type)?;
     check_rule_targets(&schema, &at, &req.action_type)?;
@@ -3360,7 +3662,8 @@ fn apply_found(
     let mut outcome: Option<ApplyOutcome> = None;
     let write_result = store.write(ctx.now, |tx| {
         let tx_set = tx.schema_set().clone();
-        match apply_in_tx(ctx, req, &roles, &params_canon, &actor, tx) {
+        let mut calls = FunctionCalls::default();
+        match apply_in_tx(ctx, req, &roles, &params_canon, &actor, tx, &mut calls) {
             Ok(o) => {
                 outcome = Some(o);
                 Ok(())
@@ -3429,6 +3732,7 @@ pub fn validate_action_sql(
         crate::sql::import_busy(&mut store);
     }
     let set = store.schema_set().clone();
+    let mut calls = FunctionCalls::default();
     let result = {
         let mut source = crate::sql::SqlActionRead::new(&store);
         validate_with(
@@ -3438,6 +3742,7 @@ pub fn validate_action_sql(
             &set,
             &dir.join("roles.json"),
             &mut source,
+            &mut calls,
         )
     };
     // A request that fails a check an apply makes before its open is
@@ -3457,6 +3762,7 @@ pub fn validate_action_sql(
             parameters: canonical(&req.parameters),
             basis: json!({"op":"validate_action"}),
             request_id: req.request_id.clone(),
+            functions: calls.entries().to_vec(),
         };
         if refusal.code == "store_busy" {
             append_busy_line(ctx, &store, &call, "store_busy", None);
@@ -3477,6 +3783,9 @@ struct RefusedCall {
     parameters: Value,
     basis: Value,
     request_id: Option<String>,
+    /// The entries of the function runs answered before the refusal
+    /// (`specs/ont/action-sql.md` R25); busy lines hold none.
+    functions: Vec<Value>,
 }
 impl RefusedCall {
     fn row(&self, now: u64, code: &str, failed: Option<Value>) -> ont_sql::ActionRow {
@@ -3493,7 +3802,7 @@ impl RefusedCall {
             failed,
             request_id: self.request_id.clone(),
             elapsed_ms: None,
-            functions: Vec::new(),
+            functions: self.functions.clone(),
         }
     }
     /// The line of `busy.jsonl` that stands for the row (R18): canonical
@@ -3584,7 +3893,8 @@ pub fn apply_action_sql(
         crate::sql::import_busy(&mut store);
     }
     let mut found: Option<String> = None;
-    let result = apply_found_sql(ctx, &identity, req, dir, &mut store, &mut found);
+    let mut calls = FunctionCalls::default();
+    let result = apply_found_sql(ctx, &identity, req, dir, &mut store, &mut found, &mut calls);
     if let (Err(Failure::Refused(refusal)), Some(domain)) = (&result, &found) {
         let call = RefusedCall {
             domain: domain.clone(),
@@ -3593,6 +3903,7 @@ pub fn apply_action_sql(
             parameters: canonical(&req.parameters),
             basis: json!([]),
             request_id: req.request_id.clone(),
+            functions: calls.entries().to_vec(),
         };
         if refusal.code == "store_busy" {
             append_busy_line(ctx, &store, &call, "store_busy", None);
@@ -3606,7 +3917,8 @@ pub fn apply_action_sql(
 
 /// The apply on the second core after its open: as `apply_found`, with the
 /// transaction on the domain file of the action type (`specs/ont/action-sql.md`
-/// R4); `found` is the domain a refused row goes to.
+/// R4); `found` is the domain a refused row goes to and `calls` the
+/// action's function runs, whose entries it holds (R25).
 fn apply_found_sql(
     ctx: &Context,
     identity: &EngineIdentity,
@@ -3614,6 +3926,7 @@ fn apply_found_sql(
     dir: &Path,
     store: &mut ont_sql::Store,
     found: &mut Option<String>,
+    calls: &mut FunctionCalls,
 ) -> Result<Answer, Failure> {
     let set = store.schema_set().clone();
     let (schema, at) = resolve_action_type(&set, &req.action_type, req.domain.as_deref())?;
@@ -3637,7 +3950,7 @@ fn apply_found_sql(
         let tx_set = w.schema_set().clone();
         let mut tx =
             crate::sql::SqlActionTx::new(w, &schema.domain, ctx.now, req.request_id.clone());
-        match apply_in_tx(ctx, req, &roles, &params_canon, &actor, &mut tx) {
+        match apply_in_tx(ctx, req, &roles, &params_canon, &actor, &mut tx, calls) {
             Ok(o) => {
                 outcome = Some(o);
                 Ok(())
@@ -3708,6 +4021,8 @@ fn item_request_id(req: &ApplyBatchRequest, item: &BatchItem) -> String {
 struct BatchFound {
     domain: Option<String>,
     resolved: usize,
+    /// The entries of the refusing item's function runs (R25).
+    functions: Vec<Value>,
 }
 
 /// `action batch` on the second store core with `--sql-store DIR`
@@ -3761,6 +4076,7 @@ pub fn apply_batch_sql(
                 parameters: canonical(&item.parameters),
                 basis,
                 request_id: Some(item_request_id(req, item)),
+                functions: found.functions.clone(),
             })
         };
         let item = refusal
@@ -3863,7 +4179,17 @@ fn batch_found_sql(
                 expected: item.expected.clone(),
                 request_id: Some(request_id),
             };
-            let result = apply_in_tx(ctx, &item_req, &roles, params_canon, &actor, &mut tx);
+            // Each item is an action: its own function runs (R27).
+            let mut calls = FunctionCalls::default();
+            let result = apply_in_tx(
+                ctx,
+                &item_req,
+                &roles,
+                params_canon,
+                &actor,
+                &mut tx,
+                &mut calls,
+            );
             // An item whose outcome is not item 0's is a reused request id (R15).
             let mixed = match (&result, outcomes.first()) {
                 (Ok(o), Some(first)) => {
@@ -3881,6 +4207,7 @@ fn batch_found_sql(
                 Ok(o) => outcomes.push(o),
                 Err(f) => {
                     captured = Some(with_item(f, i));
+                    found.functions = calls.entries().to_vec();
                     return Err(ont_sql::Refusal {
                         code: "action_refused",
                         violations: Vec::new(),
@@ -4166,6 +4493,7 @@ mod tests {
                 &params,
                 &json!({}),
                 1000,
+                None,
             )
             .unwrap();
             assert_eq!(results[0]["passed"], state != "omitted", "{state}");
@@ -4201,6 +4529,7 @@ mod tests {
                     &params,
                     &json!({}),
                     1000,
+                    None,
                 )
                 .unwrap();
                 assert_eq!(results[0]["passed"], false);

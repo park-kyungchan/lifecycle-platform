@@ -19,7 +19,9 @@ use crate::refusal::store_err;
 use crate::render::RenderRequest;
 use crate::search::{self, DEFAULT_LIMIT, Filter, MAX_LIMIT, SCAN_LIMIT, SearchRequest};
 use crate::{Answer, Context, Failure, Internal, Refusal, internal};
-use ont_core::schema::{ObjectType, Schema, SchemaPin, SchemaSet, Violation, codes, valid_name};
+use ont_core::schema::{
+    FunctionDef, ObjectType, Schema, SchemaPin, SchemaSet, Violation, codes, valid_name,
+};
 use ont_core::{Coverage, Id, Knowledge, Observation, Scope};
 use ont_sql::rusqlite::{OptionalExtension, params};
 use ont_sql::{DomainRead, Head, Snapshot as SqlSnapshot, Store};
@@ -1486,6 +1488,28 @@ impl ActionSource for SqlActionRead<'_> {
         }
         Ok(total)
     }
+    fn runs_functions(&self) -> bool {
+        true
+    }
+    /// The SELECT in the snapshot of the action's domain, the one its reads
+    /// use (`specs/ont/action-sql.md` R22, R26).
+    fn run_function(
+        &mut self,
+        schema: &Schema,
+        _name: &str,
+        def: &FunctionDef,
+        args: &BTreeMap<String, Value>,
+        now: u64,
+    ) -> Result<Value, Failure> {
+        let snapshot = self.snapshot(&schema.domain)?;
+        let rows = ont_sql::run_select(snapshot.connection(), schema, def, args, now);
+        crate::function::sql_function_answer(schema, def, rows).map_err(Failure::from)
+    }
+    fn last_applied_seq(&mut self, domain: &str) -> Result<Option<u64>, Failure> {
+        self.snapshot(domain)?
+            .last_applied_seq()
+            .map_err(action_err)
+    }
 }
 
 /// The sources and the effects of `action apply` on the second core
@@ -1499,6 +1523,9 @@ pub(crate) struct SqlActionTx<'t, 'w> {
     request_id: Option<String>,
     others: BTreeMap<String, SqlSnapshot>,
     sequences: Vec<i64>,
+    /// The entries of the action's function runs for its applied row
+    /// (`specs/ont/action-sql.md` R24).
+    functions: Vec<Value>,
 }
 
 impl<'t, 'w> SqlActionTx<'t, 'w> {
@@ -1515,6 +1542,7 @@ impl<'t, 'w> SqlActionTx<'t, 'w> {
             request_id,
             others: BTreeMap::new(),
             sequences: Vec::new(),
+            functions: Vec::new(),
         }
     }
     /// The `request_id` of the next applied row: a batch sets each item's
@@ -1631,6 +1659,32 @@ impl ActionSource for SqlActionTx<'_, '_> {
         }
         Ok(total)
     }
+    fn runs_functions(&self) -> bool {
+        true
+    }
+    /// The SELECT on the transaction's own connection: the state before the
+    /// action's appends, after the earlier items' of a batch (R22, R27).
+    fn run_function(
+        &mut self,
+        schema: &Schema,
+        _name: &str,
+        def: &FunctionDef,
+        args: &BTreeMap<String, Value>,
+        now: u64,
+    ) -> Result<Value, Failure> {
+        if schema.domain != self.domain {
+            return Err(Failure::Internal(internal!("store_failure")));
+        }
+        let rows = ont_sql::run_select(DomainRead::connection(&*self.w), schema, def, args, now);
+        crate::function::sql_function_answer(schema, def, rows).map_err(Failure::from)
+    }
+    /// Inside the transaction (`store-sql.md` R37).
+    fn last_applied_seq(&mut self, domain: &str) -> Result<Option<u64>, Failure> {
+        if domain != self.domain {
+            return Err(Failure::Internal(internal!("store_failure")));
+        }
+        self.w.last_applied_seq().map_err(action_err)
+    }
 }
 
 impl ActionTx for SqlActionTx<'_, '_> {
@@ -1698,6 +1752,9 @@ impl ActionTx for SqlActionTx<'_, '_> {
         self.sequences.push(sequence);
         Ok(())
     }
+    fn set_functions(&mut self, entries: Vec<Value>) {
+        self.functions = entries;
+    }
     fn log_action(&mut self, entry: &ActionLogEntry) -> Result<(), Failure> {
         if entry.domain != entry.schema_domain {
             return Err(store_err(StoreRefusal::new("action_domain_mismatch")));
@@ -1720,7 +1777,7 @@ impl ActionTx for SqlActionTx<'_, '_> {
             failed: None,
             request_id: self.request_id.clone(),
             elapsed_ms: None,
-            functions: Vec::new(),
+            functions: std::mem::take(&mut self.functions),
         };
         self.w.log_action(&row).map(|_| ()).map_err(action_err)
     }
