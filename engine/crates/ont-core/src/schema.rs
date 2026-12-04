@@ -74,6 +74,7 @@ pub mod codes {
     pub const INVALID_FUNCTION: &str = "invalid_function";
     pub const INVALID_RULE_TARGET: &str = "invalid_rule_target";
     pub const AMBIGUOUS_RULE_TARGET: &str = "ambiguous_rule_target";
+    pub const RULE_AFTER_DELETE: &str = "rule_after_delete";
     pub const INVALID_DOCUMENT: &str = "invalid_document";
     pub const UNKNOWN_FUNCTION: &str = "unknown_function";
     pub const UNKNOWN_INTERFACE: &str = "unknown_interface";
@@ -142,6 +143,7 @@ pub mod codes {
         INVALID_FUNCTION,
         INVALID_RULE_TARGET,
         AMBIGUOUS_RULE_TARGET,
+        RULE_AFTER_DELETE,
         INVALID_DOCUMENT,
         UNKNOWN_FUNCTION,
         UNKNOWN_INTERFACE,
@@ -149,11 +151,46 @@ pub mod codes {
         INTERFACE_REFERENCE_FROM_SOURCE,
     ];
 }
+/// Whether rule `j` of an action (a `modify_object`, `delete_object`,
+/// `set_reference` or `clear_reference` of type T) edits the object an
+/// earlier `delete_object` of T retracted: both target the same parameter by
+/// `rule_target_parameter`, and no `create_object` or
+/// `create_or_modify_object` of T lies between them (`specs/ont/action.md`
+/// R118).
+fn rule_after_delete(at: &ActionType, j: usize, rule: &ActionRule) -> bool {
+    let edited = rule
+        .modify_object
+        .as_deref()
+        .or(rule.delete_object.as_deref())
+        .or(rule.set_reference.as_ref().map(|r| r.object_type.as_str()))
+        .or(rule.clear_reference.as_ref().map(|r| r.object_type.as_str()));
+    let Some(t) = edited else {
+        return false;
+    };
+    let Ok(Some(p)) = at.rule_target_parameter(rule, t) else {
+        return false;
+    };
+    for earlier in at.rules.iter().take(j).rev() {
+        if earlier.create_object.as_deref() == Some(t)
+            || earlier.create_or_modify_object.as_deref() == Some(t)
+        {
+            return false;
+        }
+        if earlier.delete_object.as_deref() == Some(t)
+            && at.rule_target_parameter(earlier, t) == Ok(Some(p))
+        {
+            return true;
+        }
+    }
+    false
+}
 /// The violations a schema installed before the rule that raises them may
 /// keep: the store still opens it, and the affected action refuses at
-/// execution (`specs/ont/action.md` R40 to R43, R110).
+/// execution (`specs/ont/action.md` R40 to R43, R110, R118).
 fn installed_exempt(code: &str) -> bool {
-    code == codes::AMBIGUOUS_CREATE_KEY || code == codes::AMBIGUOUS_RULE_TARGET
+    code == codes::AMBIGUOUS_CREATE_KEY
+        || code == codes::AMBIGUOUS_RULE_TARGET
+        || code == codes::RULE_AFTER_DELETE
 }
 const SOURCE_KINDS: &[&str] = &["markdown_fields", "file_digest", "records"];
 
@@ -2895,6 +2932,10 @@ pub fn check(schema: &Schema, other_domains_types: &BTreeSet<String>) -> Vec<Vio
             if rule.kind_count() != 1 {
                 v(codes::INVALID_RULE, rp.clone(), &mut out);
                 continue;
+            }
+            // An edit of an object an earlier rule deleted (R118).
+            if rule_after_delete(at, ri, rule) {
+                v(codes::RULE_AFTER_DELETE, rp.clone(), &mut out);
             }
             // The object a rule edits through one parameter (R108, R109).
             match rule.targeted_type(schema) {

@@ -1,8 +1,8 @@
 //! The command line: argument parsing, stdin, and the only place where the
 //! answer line, the exit code and the error text are built.
 use crate::action::{
-    ApplyActionRequest, ListActionsRequest, ValidateActionRequest, apply_action, list_actions,
-    validate_action,
+    ApplyActionRequest, ApplyBatchRequest, ListActionsRequest, ValidateActionRequest, apply_action,
+    list_actions, validate_action,
 };
 use crate::backup::{BackupRequest, backup};
 use crate::describe::{DescribeRequest, describe};
@@ -49,7 +49,7 @@ struct Cli {
     store_given: bool,
     /// `--sql-store DIR`: `get`, `search`, `around`, `aggregate`, `log`,
     /// `describe` and `render` read the second core, `backup` copies it,
-    /// `action validate` and `action apply` run on it.
+    /// `action validate`, `action apply` and `action batch` run on it.
     sql_store: Option<PathBuf>,
     now: Option<u64>,
     version: bool,
@@ -308,7 +308,7 @@ pub(crate) fn take_role(bytes: Vec<u8>) -> Result<(Vec<u8>, Option<String>), Ref
     Ok((Value::Object(object).to_string().into_bytes(), role))
 }
 
-/// `validate` and `apply` with the request's `role` (else the context's).
+/// `validate`, `apply` and `batch` with the request's `role` (else the context's).
 fn action_request(stdin: impl Read, ctx: &Context) -> Result<(Vec<u8>, Context), Failure> {
     let (bytes, role) = take_role(read_request(stdin)?)?;
     let mut ctx = ctx.clone();
@@ -336,7 +336,7 @@ pub enum Op {
 fn writes(cli: &Cli) -> bool {
     use crate::usage::Command::*;
     match crate::usage::resolve(&cli.command) {
-        Ok(SchemaInstall | Backup | StoreConvert | Index | ActionApply | Serve) => true,
+        Ok(SchemaInstall | Backup | StoreConvert | Index | ActionApply | ActionBatch | Serve) => true,
         Ok(Render) => cli.render_options.contains_key("--write"),
         _ => false,
     }
@@ -416,6 +416,10 @@ fn dispatch(cli: &Cli, stdin: impl Read, ctx: &Context) -> Result<Answer, Failur
                     &ApplyActionRequest::parse(&request)?,
                     dir,
                 );
+            }
+            ActionBatch => {
+                let (request, ctx) = action_request(stdin, ctx)?;
+                return crate::action::apply_batch_sql(&ctx, &ApplyBatchRequest::parse(&request)?, dir);
             }
             // `check_options` refused every other command above.
             _ => return Err(invalid_argument("--sql-store").into()),
@@ -509,6 +513,12 @@ fn dispatch(cli: &Cli, stdin: impl Read, ctx: &Context) -> Result<Answer, Failur
             let (request, ctx) = action_request(stdin, ctx)?;
             apply_action(&ctx, &ApplyActionRequest::parse(&request)?)
         }
+        // The batch runs on the second core only (`specs/ont/action-sql.md` R13).
+        ActionBatch => Err(crate::usage::invalid(
+            "--sql-store",
+            "action batch takes --sql-store DIR",
+        )
+        .into()),
         Fn => crate::function::call(
             ctx,
             &crate::function::FnRequest::parse_stdin(&cli.command[1], &read_request(stdin)?)?,
@@ -664,6 +674,7 @@ pub fn run(args: &[String], stdin: impl Read, real_uid: u32, effective_uid: u32)
             crate::usage::Command::ActionList
                 | crate::usage::Command::ActionValidate
                 | crate::usage::Command::ActionApply
+                | crate::usage::Command::ActionBatch
         )
     });
     let client = if is_action_cmd {

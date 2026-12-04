@@ -178,6 +178,49 @@ impl ApplyActionRequest {
     }
 }
 
+/// The request of `action batch` (`specs/ont/action-sql.md` R13): actions
+/// applied in one transaction, all or none.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyBatchRequest {
+    #[serde(default)]
+    pub op: Option<String>,
+    /// The installed domain every action type names; absent or null names
+    /// none (`specs/ont/action.md` R105).
+    #[serde(default)]
+    pub domain: Option<String>,
+    pub request_id: String,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub session: Option<String>,
+    pub actions: Vec<BatchItem>,
+}
+/// One action of a batch: an apply request's members and its own request id.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchItem {
+    pub action_type: String,
+    #[serde(default)]
+    pub parameters: Value,
+    #[serde(default)]
+    pub expected: Option<Vec<ExpectedHead>>,
+    pub request_id: String,
+}
+impl ApplyBatchRequest {
+    pub fn parse(bytes: &[u8]) -> Result<Self, Refusal> {
+        let req: Self = crate::cli::parse_request(bytes)?;
+        if req.op.as_deref().is_some_and(|op| op != "apply_batch") {
+            return Err(Refusal::input(
+                "invalid_request",
+                "/op",
+                "must be apply_batch when non-null",
+            ));
+        }
+        Ok(req)
+    }
+}
+
 pub fn canonical(v: &Value) -> Value {
     match v {
         Value::Object(m) => {
@@ -403,6 +446,11 @@ fn derive_request_action_id(client: &str, agent: Option<&str>, request_id: &str)
     }
     let h = sha256_hex(&buf);
     format!("act-rq-{}", &h[..32])
+}
+/// The action id `action.md` R9 derives from a client, an agent and a
+/// request id (`read-sql.md` R33).
+pub(crate) fn request_action_id(client: &str, agent: Option<&str>, request_id: &str) -> String {
+    derive_request_action_id(client, agent, request_id)
 }
 fn allocate_action_id(
     now: u64,
@@ -3366,9 +3414,9 @@ fn apply_found(
 }
 
 /// `action validate` on the second store core with `--sql-store DIR`
-/// (`specs/ont/action-sql.md` R1 to R3): the present core's validation over
-/// one snapshot a domain file, the roles file `DIR/roles.json`; it writes no
-/// row.
+/// (`specs/ont/action-sql.md` R1 to R3, R17 to R19): the present core's
+/// validation over one snapshot a domain file, the roles file
+/// `DIR/roles.json`; a refusal an apply records is a refused row.
 pub fn validate_action_sql(
     ctx: &Context,
     req: &ValidateActionRequest,
@@ -3376,25 +3424,141 @@ pub fn validate_action_sql(
 ) -> Result<Answer, Failure> {
     // Read once, before any refusal: the one identity this call uses.
     let identity = ctx.identity()?;
-    let store = crate::sql::open(dir)?;
+    let mut store = crate::sql::open(dir)?;
+    if !ctx.read_only {
+        crate::sql::import_busy(&mut store);
+    }
     let set = store.schema_set().clone();
-    let mut source = crate::sql::SqlActionRead::new(&store);
-    validate_with(
-        ctx,
-        req,
-        &identity,
-        &set,
-        &dir.join("roles.json"),
-        &mut source,
-    )
+    let result = {
+        let mut source = crate::sql::SqlActionRead::new(&store);
+        validate_with(
+            ctx,
+            req,
+            &identity,
+            &set,
+            &dir.join("roles.json"),
+            &mut source,
+        )
+    };
+    // A request that fails a check an apply makes before its open is
+    // recorded nowhere, whatever it answers (R17).
+    let checked = req.request_id.as_deref().is_none_or(valid_request_id)
+        && check_actor_bounds(ctx, &req.agent, &req.session).is_ok()
+        && check_parameters_size(&req.parameters).is_ok();
+    if let Err(Failure::Refused(refusal)) = &result
+        && checked
+        && !ctx.read_only
+        && let Ok((schema, _)) = resolve_action_type(&set, &req.action_type, req.domain.as_deref())
+    {
+        let call = RefusedCall {
+            domain: schema.domain.clone(),
+            action_type: req.action_type.clone(),
+            actor: actor_json(ctx, &identity, &req.agent, &req.session),
+            parameters: canonical(&req.parameters),
+            basis: json!({"op":"validate_action"}),
+            request_id: req.request_id.clone(),
+        };
+        if refusal.code == "store_busy" {
+            append_busy_line(ctx, &store, &call, "store_busy", None);
+        } else if records_refusal(refusal.code) {
+            write_refused(ctx, &mut store, &call, refusal);
+        }
+    }
+    result
+}
+
+/// What a refused row of the second core holds but its code and `failed`
+/// (`specs/ont/action-sql.md` R10, R17, R18).
+struct RefusedCall {
+    domain: String,
+    action_type: String,
+    actor: Value,
+    /// The request's parameters, canonical.
+    parameters: Value,
+    basis: Value,
+    request_id: Option<String>,
+}
+impl RefusedCall {
+    fn row(&self, now: u64, code: &str, failed: Option<Value>) -> ont_sql::ActionRow {
+        ont_sql::ActionRow {
+            action_id: None,
+            action_type: self.action_type.clone(),
+            actor: self.actor.clone(),
+            submitted_at: now,
+            parameters: self.parameters.clone(),
+            basis: self.basis.clone(),
+            edits: Vec::new(),
+            outcome: "refused".to_string(),
+            code: Some(code.to_string()),
+            failed,
+            request_id: self.request_id.clone(),
+            elapsed_ms: None,
+            functions: Vec::new(),
+        }
+    }
+    /// The line of `busy.jsonl` that stands for the row (R18): canonical
+    /// JSON of its members.
+    fn busy_line(&self, now: u64, code: &str, failed: Option<Value>) -> String {
+        let mut m = Map::new();
+        m.insert("action_type".into(), json!(self.action_type));
+        m.insert("actor".into(), self.actor.clone());
+        m.insert("basis".into(), self.basis.clone());
+        m.insert("code".into(), json!(code));
+        m.insert("domain".into(), json!(self.domain));
+        if let Some(failed) = failed {
+            m.insert("failed".into(), failed);
+        }
+        m.insert("parameters".into(), self.parameters.clone());
+        if let Some(r) = &self.request_id {
+            m.insert("request_id".into(), json!(r));
+        }
+        m.insert("submitted_at".into(), json!(now));
+        canonical_string(&Value::Object(m))
+    }
+}
+
+/// `failed` of a refused row: the failed codes of `submission_criteria` only.
+fn refused_failed(refusal: &Refusal) -> Option<Value> {
+    if refusal.code == "submission_criteria" {
+        refusal.extra.get("failed").cloned()
+    } else {
+        None
+    }
+}
+
+/// One line in `busy.jsonl` beside the domain files (R18); none in a read
+/// only call. The answer never depends on it.
+fn append_busy_line(
+    ctx: &Context,
+    store: &ont_sql::Store,
+    call: &RefusedCall,
+    code: &str,
+    failed: Option<Value>,
+) {
+    if !ctx.read_only {
+        crate::log::append_busy(store.dir(), &call.busy_line(ctx.now, code, failed));
+    }
+}
+
+/// The refused row of `refusal` in its own transaction after the call's
+/// (R10, R17); a write refused `store_busy` is a line of `busy.jsonl`
+/// (R18). The answer is the same whether or not either is written.
+fn write_refused(ctx: &Context, store: &mut ont_sql::Store, call: &RefusedCall, refusal: &Refusal) {
+    let failed = refused_failed(refusal);
+    let row = call.row(ctx.now, refusal.code, failed.clone());
+    if let Err(e) = store.write(&call.domain, |w| w.log_action(&row).map(|_| ()))
+        && e.code == "store_busy"
+    {
+        append_busy_line(ctx, store, call, refusal.code, failed);
+    }
 }
 
 /// `action apply` on the second store core with `--sql-store DIR`
-/// (`specs/ont/action-sql.md` R1, R2, R4 to R10): the present core's apply in
-/// one IMMEDIATE transaction on the file of the action type's domain; a
-/// refusal the present core records in `refusals.jsonl` is a `refused` row
-/// of that file, written in a second transaction after the first rolled
-/// back.
+/// (`specs/ont/action-sql.md` R1, R2, R4 to R10, R18, R19): the present
+/// core's apply in one IMMEDIATE transaction on the file of the action
+/// type's domain; a refusal the present core records in `refusals.jsonl` is
+/// a `refused` row of that file, written in a second transaction after the
+/// first rolled back.
 pub fn apply_action_sql(
     ctx: &Context,
     req: &ApplyActionRequest,
@@ -3416,33 +3580,26 @@ pub fn apply_action_sql(
     check_actor_bounds(ctx, &req.agent, &req.session)?;
     check_parameters_size(&req.parameters)?;
     let mut store = crate::sql::open(dir)?;
+    if !ctx.read_only {
+        crate::sql::import_busy(&mut store);
+    }
     let mut found: Option<String> = None;
     let result = apply_found_sql(ctx, &identity, req, dir, &mut store, &mut found);
-    if let (Err(Failure::Refused(refusal)), Some(domain)) = (&result, &found)
-        && records_refusal(refusal.code)
-    {
-        let failed = if refusal.code == "submission_criteria" {
-            refusal.extra.get("failed").cloned()
-        } else {
-            None
-        };
-        let row = ont_sql::ActionRow {
-            action_id: None,
+    if let (Err(Failure::Refused(refusal)), Some(domain)) = (&result, &found) {
+        let call = RefusedCall {
+            domain: domain.clone(),
             action_type: req.action_type.clone(),
             actor: actor_json(ctx, &identity, &req.agent, &req.session),
-            submitted_at: ctx.now,
             parameters: canonical(&req.parameters),
             basis: json!([]),
-            edits: Vec::new(),
-            outcome: "refused".to_string(),
-            code: Some(refusal.code.to_string()),
-            failed,
             request_id: req.request_id.clone(),
-            elapsed_ms: None,
-            functions: Vec::new(),
         };
-        // The answer is the same whether or not the row is written (R10).
-        let _ = store.write(domain, |w| w.log_action(&row).map(|_| ()));
+        if refusal.code == "store_busy" {
+            append_busy_line(ctx, &store, &call, "store_busy", None);
+        } else if records_refusal(refusal.code) {
+            // The answer is the same whether or not the row is written (R10).
+            write_refused(ctx, &mut store, &call, refusal);
+        }
     }
     result
 }
@@ -3515,6 +3672,256 @@ fn apply_found_sql(
         pins: pins_for(&set, &schema.domain),
         revision,
         result: json!({"outcome":outcome,"action_id":action_id,"edits":edits,"action_type":req.action_type,"actor_trust":"self_reported"}),
+    })
+}
+
+/// The most actions one batch takes (`specs/ont/action-sql.md` R13).
+const MAX_BATCH: usize = 64;
+
+/// The refusal of a request id's form at `field`.
+fn invalid_request_id(field: &str) -> Failure {
+    Refusal::input(
+        "invalid_request",
+        field,
+        "1 to 64 ASCII characters: letters, digits, '.', '_', '-'",
+    )
+    .into()
+}
+
+/// A refusal raised by a check of item `i` names it (R14).
+fn with_item(failure: Failure, i: usize) -> Failure {
+    match failure {
+        Failure::Refused(r) => Failure::Refused(r.with("item", json!(i))),
+        other => other,
+    }
+}
+
+/// The request id of a batch item: `<batch request_id>/<item request_id>`
+/// (R15); no single apply's request id holds a `/`.
+fn item_request_id(req: &ApplyBatchRequest, item: &BatchItem) -> String {
+    format!("{}/{}", req.request_id, item.request_id)
+}
+
+/// What a batch found before its refusal: the domain of item 0 and how
+/// many items had their action type resolved.
+#[derive(Default)]
+struct BatchFound {
+    domain: Option<String>,
+    resolved: usize,
+}
+
+/// `action batch` on the second store core with `--sql-store DIR`
+/// (`specs/ont/action-sql.md` R13 to R19): the actions of the request, in
+/// order, in one IMMEDIATE transaction on the file of item 0's domain, all
+/// applied or none; a refusal of item k an apply records is one refused row
+/// of that item, written after the rollback.
+pub fn apply_batch_sql(
+    ctx: &Context,
+    req: &ApplyBatchRequest,
+    dir: &Path,
+) -> Result<Answer, Failure> {
+    // Read once, before any refusal: the one identity this call uses.
+    let identity = ctx.identity()?;
+    crate::refuse_read_only(ctx)?;
+    if !valid_request_id(&req.request_id) {
+        return Err(invalid_request_id("/request_id"));
+    }
+    if req.actions.is_empty() || req.actions.len() > MAX_BATCH {
+        return Err(Refusal::input("invalid_request", "/actions", "1 to 64 actions").into());
+    }
+    let mut seen = BTreeSet::new();
+    for (i, item) in req.actions.iter().enumerate() {
+        let field = format!("/actions/{i}/request_id");
+        if !valid_request_id(&item.request_id) {
+            return Err(invalid_request_id(&field));
+        }
+        if !seen.insert(item.request_id.as_str()) {
+            return Err(
+                Refusal::input("invalid_request", &field, "distinct within the batch").into(),
+            );
+        }
+    }
+    check_actor_bounds(ctx, &req.agent, &req.session)?;
+    for (i, item) in req.actions.iter().enumerate() {
+        check_parameters_size(&item.parameters).map_err(|f| with_item(f, i))?;
+    }
+    let mut store = crate::sql::open(dir)?;
+    if !ctx.read_only {
+        crate::sql::import_busy(&mut store);
+    }
+    let mut found = BatchFound::default();
+    let result = batch_found_sql(ctx, &identity, req, dir, &mut store, &mut found);
+    if let (Err(Failure::Refused(refusal)), Some(domain)) = (&result, &found.domain) {
+        let actor = actor_json(ctx, &identity, &req.agent, &req.session);
+        let call_of = |i: usize, basis: Value| {
+            req.actions.get(i).map(|item| RefusedCall {
+                domain: domain.clone(),
+                action_type: item.action_type.clone(),
+                actor: actor.clone(),
+                parameters: canonical(&item.parameters),
+                basis,
+                request_id: Some(item_request_id(req, item)),
+            })
+        };
+        let item = refusal
+            .extra
+            .get("item")
+            .and_then(Value::as_u64)
+            .and_then(|k| usize::try_from(k).ok());
+        if refusal.code == "store_busy" {
+            if let Some(call) = call_of(0, json!({"op":"apply_batch"})) {
+                append_busy_line(ctx, &store, &call, "store_busy", None);
+            }
+        } else if refusal.code != "batch_domain_mismatch"
+            && records_refusal(refusal.code)
+            && let Some(k) = item
+            && k < found.resolved
+            && let Some(call) = call_of(k, json!({"op":"apply_batch","item":k}))
+        {
+            write_refused(ctx, &mut store, &call, refusal);
+        }
+    }
+    result
+}
+
+/// The checks of one item before the transaction, as `apply_found_sql`'s:
+/// its canonical parameters and its principal's revision.
+fn batch_item_checks(
+    set: &SchemaSet,
+    roles: &RoleResolver<'_>,
+    req: &ApplyBatchRequest,
+    i: usize,
+    item: &BatchItem,
+    found: &mut BatchFound,
+) -> Result<(Value, u64), Failure> {
+    let (schema, at) = resolve_action_type(set, &item.action_type, req.domain.as_deref())?;
+    match &found.domain {
+        None => found.domain = Some(schema.domain.clone()),
+        Some(d) if *d != schema.domain => {
+            return Err(Refusal::input(
+                "batch_domain_mismatch",
+                &format!("/actions/{i}/action_type"),
+                "an action type of the domain of the batch's first action",
+            )
+            .into());
+        }
+        Some(_) => {}
+    }
+    found.resolved = i + 1;
+    let principal = admit_action(set, schema, &item.action_type, roles)?;
+    let revision = principal.revision()?;
+    check_create_keys(schema, at, &item.action_type)?;
+    check_rule_targets(schema, at, &item.action_type)?;
+    let params = validate_parameters(schema, at, &item.parameters)?;
+    let params_canon = canonical(&Value::Object(
+        params.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+    ));
+    Ok((params_canon, revision))
+}
+
+/// The batch after its open (R14 to R16): every item checked in order, then
+/// one transaction of the domain file in which each item is applied as
+/// `apply_in_tx` with its own request id; the first refusal rolls it back.
+fn batch_found_sql(
+    ctx: &Context,
+    identity: &EngineIdentity,
+    req: &ApplyBatchRequest,
+    dir: &Path,
+    store: &mut ont_sql::Store,
+    found: &mut BatchFound,
+) -> Result<Answer, Failure> {
+    let set = store.schema_set().clone();
+    // The roles file is DIR/roles.json (`principal::roles_path` of a path in DIR).
+    let roles_file = dir.join("roles.json");
+    let roles = RoleResolver::new(&roles_file, &identity.principal, ctx.role.as_deref());
+    let mut canons = Vec::with_capacity(req.actions.len());
+    let mut revision = None;
+    for (i, item) in req.actions.iter().enumerate() {
+        let (params_canon, item_revision) = batch_item_checks(&set, &roles, req, i, item, found)
+            .map_err(|f| with_item(f, i))?;
+        revision.get_or_insert(item_revision);
+        canons.push(params_canon);
+    }
+    let (Some(domain), Some(revision)) = (found.domain.clone(), revision) else {
+        return Err(Failure::Internal(internal!("authority_failure")));
+    };
+    let actor = actor_json(ctx, identity, &req.agent, &req.session);
+    let mut captured: Option<Failure> = None;
+    let mut outcomes: Vec<ApplyOutcome> = Vec::with_capacity(req.actions.len());
+    let write_result = store.write(&domain, |w| {
+        let mut tx = crate::sql::SqlActionTx::new(w, &domain, ctx.now, None);
+        for (i, (item, params_canon)) in req.actions.iter().zip(&canons).enumerate() {
+            let request_id = item_request_id(req, item);
+            tx.set_request_id(Some(request_id.clone()));
+            let item_req = ApplyActionRequest {
+                op: None,
+                action_type: item.action_type.clone(),
+                domain: Some(domain.clone()),
+                parameters: item.parameters.clone(),
+                agent: req.agent.clone(),
+                session: req.session.clone(),
+                expected: item.expected.clone(),
+                request_id: Some(request_id),
+            };
+            let result = apply_in_tx(ctx, &item_req, &roles, params_canon, &actor, &mut tx);
+            // An item whose outcome is not item 0's is a reused request id (R15).
+            let mixed = match (&result, outcomes.first()) {
+                (Ok(o), Some(first)) => {
+                    matches!(o, ApplyOutcome::Already { .. })
+                        != matches!(first, ApplyOutcome::Already { .. })
+                }
+                _ => false,
+            };
+            let result = if mixed {
+                Err(Refusal::new("request_id_reused").into())
+            } else {
+                result
+            };
+            match result {
+                Ok(o) => outcomes.push(o),
+                Err(f) => {
+                    captured = Some(with_item(f, i));
+                    return Err(ont_sql::Refusal {
+                        code: "action_refused",
+                        violations: Vec::new(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    });
+    if let Some(f) = captured {
+        return Err(f);
+    }
+    if let Err(e) = write_result {
+        return Err(crate::sql::action_err(e));
+    }
+    let replayed = outcomes
+        .first()
+        .is_some_and(|o| matches!(o, ApplyOutcome::Already { .. }));
+    let items: Vec<Value> = outcomes
+        .into_iter()
+        .zip(&req.actions)
+        .map(|(o, item)| {
+            let (outcome, action_id, edits) = match o {
+                ApplyOutcome::Already { action_id, edits } => ("already_applied", action_id, edits),
+                ApplyOutcome::Applied { action_id, edits } => ("applied", action_id, edits),
+            };
+            json!({"outcome":outcome,"action_id":action_id,"edits":edits,"action_type":item.action_type})
+        })
+        .collect();
+    if items.len() != req.actions.len() {
+        return Err(Failure::Internal(internal!("authority_failure")));
+    }
+    Ok(Answer::Enveloped {
+        pins: pins_for(&set, &domain),
+        revision,
+        result: json!({
+            "outcome": if replayed { "already_applied" } else { "applied" },
+            "request_id": req.request_id,
+            "items": items,
+            "actor_trust": "self_reported"
+        }),
     })
 }
 

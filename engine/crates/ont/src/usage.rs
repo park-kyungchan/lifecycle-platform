@@ -20,6 +20,7 @@ pub(crate) enum Command {
     ActionList,
     ActionValidate,
     ActionApply,
+    ActionBatch,
     Fn,
     Mcp,
     Serve,
@@ -211,6 +212,16 @@ const SPECS: &[Spec] = &[
         example: "echo '{\"action_type\":\"create_tag\",\"parameters\":{\"label\":\"demo\"},\"request_id\":\"demo-1\"}' | ont action apply",
     },
     Spec {
+        command: ActionBatch,
+        words: &["action", "batch"],
+        files: &[0],
+        form: "action batch",
+        options: &["--client", "--sql-store"],
+        stdin: true,
+        fields: "op?: apply_batch|null; request_id: 1-64 of [A-Za-z0-9._-]; domain?,agent?,session?: as apply; actions: 1-64 of {action_type, parameters, request_id, expected?} as apply's; needs --sql-store DIR",
+        example: "echo '{\"request_id\":\"b-1\",\"actions\":[{\"action_type\":\"create_tag\",\"parameters\":{\"label\":\"demo\"},\"request_id\":\"i-1\"}]}' | ont --sql-store DIR action batch",
+    },
+    Spec {
         command: Fn,
         words: &["fn"],
         files: &[1],
@@ -341,8 +352,8 @@ mod tests {
     fn usage_and_dispatch_have_the_same_commands_and_options() {
         let help = help(&[]).unwrap_or(Value::Null);
         assert_eq!(help["commands"].as_array().map(Vec::len), Some(SPECS.len()));
-        // Help text budget in bytes, raised from 5500 by 406 bytes when serve was added (2026-11-24) and by 74 bytes when --sql-store was added, and by 163 bytes when store convert was added, and by 150 bytes when aggregate and log took --sql-store, and by 93 bytes when describe, render and backup took --sql-store, and by 28 bytes when action validate and apply took --sql-store.
-        assert!(help.to_string().len() < 6414);
+        // Help text budget in bytes, raised from 5500 by 406 bytes when serve was added (2026-11-24) and by 74 bytes when --sql-store was added, and by 163 bytes when store convert was added, and by 150 bytes when aggregate and log took --sql-store, and by 93 bytes when describe, render and backup took --sql-store, and by 28 bytes when action validate and apply took --sql-store, and by 494 bytes when action batch was added.
+        assert!(help.to_string().len() < 6908);
         for spec in SPECS {
             for files in spec.files {
                 let mut words: Vec<String> = spec.words.iter().map(|s| s.to_string()).collect();
