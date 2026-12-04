@@ -3307,11 +3307,7 @@ fn r4_an_author_stage_check_reads_its_own_head_and_objects() {
     // The stage's HEAD names its branch, whose ref file is the stage's own.
     assert_eq!(asked(&["sh", "-c", "exit 0"]), Some(json!({"exit": 0})));
     // A raw id in `<A>/HEAD`, a commit only the unit's objects hold, is no `not_a_worktree`.
-    fs::write(
-        t.join("repo/.git/worktrees/wt/HEAD"),
-        format!("{id}\n"),
-    )
-    .unwrap();
+    fs::write(t.join("repo/.git/worktrees/wt/HEAD"), format!("{id}\n")).unwrap();
     assert_eq!(asked(&["sh", "-c", "exit 4"]), Some(json!({"exit": 4})));
     // A PC lost: no row, and the door's own Git directory is removed on this path too.
     fs::write(t.join("pc/lose"), "").unwrap();

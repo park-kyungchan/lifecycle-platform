@@ -3940,7 +3940,9 @@ fn unit_objects(l: &Limits) -> Option<crate::door::Objects> {
         .filter(|(source, target)| source != target)
         .find_map(|(source, target)| {
             let over = l.over.iter().find(|(_, t)| t == source)?;
-            let common = Path::new(&over.1).parent().map(|p| p.to_string_lossy().into_owned());
+            let common = Path::new(&over.1)
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned());
             Some(crate::door::Objects {
                 dir: over.0.clone(),
                 alternate: target.clone(),

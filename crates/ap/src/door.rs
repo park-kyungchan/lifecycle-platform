@@ -719,7 +719,12 @@ fn check_of(
         return not_admitted("dir");
     };
     // An author's objects directory is as the run left it (R3, R9): the door reads it below (R4).
-    if shared.stage.objects.as_ref().is_some_and(|u| !objects_clear(u)) {
+    if shared
+        .stage
+        .objects
+        .as_ref()
+        .is_some_and(|u| !objects_clear(u))
+    {
         return not_admitted("objects");
     }
     let call = Call {
@@ -823,7 +828,12 @@ fn hook_of(shared: &Shared, o: &serde_json::Map<String, Value>) -> Result<What, 
         return not_admitted("dir");
     };
     // The unit's objects directory holds what the run wrote in `info` and no link (R9).
-    if shared.stage.objects.as_ref().is_some_and(|u| !objects_clear(u)) {
+    if shared
+        .stage
+        .objects
+        .as_ref()
+        .is_some_and(|u| !objects_clear(u))
+    {
         return not_admitted("objects");
     }
     Ok(What::Hook(cwd.clone(), file, index.to_owned()))
@@ -1314,7 +1324,9 @@ fn stage_head(u: &Objects, a: &str) -> Option<String> {
     if let Some(h) = id_line(&bytes) {
         return Some(h);
     }
-    let branch = bytes.strip_prefix(b"ref: refs/heads/")?.strip_suffix(b"\n")?;
+    let branch = bytes
+        .strip_prefix(b"ref: refs/heads/")?
+        .strip_suffix(b"\n")?;
     let branch = std::str::from_utf8(branch).ok()?;
     let plain = |c: &str| !c.is_empty() && c != "." && c != ".." && !c.contains(['\n', '\0']);
     if u.common.is_empty() || !branch.split('/').all(plain) {
