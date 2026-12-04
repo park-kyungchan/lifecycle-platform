@@ -112,7 +112,7 @@ fn set_mode(path: &Path, mode: u32) -> Result<(), Failure> {
 /// The backup directory: created with mode 0700 (`DirBuilder`, so there is
 /// no wider moment); an existing directory must be a real directory and is
 /// narrowed to 0700 when wider.
-fn backup_dir(dir: PathBuf) -> Result<PathBuf, Failure> {
+pub(crate) fn backup_dir(dir: PathBuf) -> Result<PathBuf, Failure> {
     match std::fs::symlink_metadata(&dir) {
         Ok(meta) => {
             if !meta.is_dir() {

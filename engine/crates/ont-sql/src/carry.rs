@@ -56,13 +56,15 @@ fn json_text(value: &Value) -> Result<String, Refusal> {
 impl Store {
     /// Create `domain`'s file with every install of `installs` and run `f` in
     /// the same IMMEDIATE transaction; commit when `f` returns `Ok`. On any
-    /// refusal no file is left.
+    /// refusal no file is left. The directory lock of
+    /// `specs/ont/schema-plan.md` R10 is taken first and held to the answer.
     pub fn carry<T>(
         &mut self,
         domain: &str,
         installs: &[CarriedInstall],
         f: impl FnOnce(&mut Carry<'_>) -> Result<T, Refusal>,
     ) -> Result<T, Refusal> {
+        let _lock = self.lock_for_install(domain)?;
         if self.files.contains_key(domain) {
             return Err(Refusal::new("domain_exists"));
         }

@@ -68,6 +68,11 @@ struct Cli {
     command: Vec<String>,
     render_options: std::collections::BTreeMap<String, String>,
     render_args: std::collections::BTreeMap<String, String>,
+    /// `--markdown`: `schema plan` answers its Markdown table.
+    markdown: bool,
+    /// `--accepted-by KEY`: the request that accepted the plan of a
+    /// `schema install` on the second store core.
+    accepted_by: Option<String>,
 }
 
 fn invalid_argument(argument: &str) -> Refusal {
@@ -101,6 +106,8 @@ fn parse_args(args: &[String]) -> Result<Cli, Refusal> {
         command: Vec::new(),
         render_options: Default::default(),
         render_args: Default::default(),
+        markdown: false,
+        accepted_by: None,
     };
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -202,6 +209,14 @@ fn parse_args(args: &[String]) -> Result<Cli, Refusal> {
                         "NAME=VALUE with each NAME supplied once",
                     ));
                 }
+            }
+            "--markdown" => cli.markdown = true,
+            "--accepted-by" => {
+                cli.accepted_by = Some(
+                    it.next()
+                        .ok_or_else(|| invalid_argument("--accepted-by"))?
+                        .clone(),
+                );
             }
             "--version" => cli.version = true,
             "--help" | "-h" => cli.help = true,
@@ -391,6 +406,26 @@ fn check_options(cli: &Cli, command: crate::usage::Command) -> Result<(), Refusa
 fn dispatch(cli: &Cli, stdin: impl Read, ctx: &Context) -> Result<Answer, Failure> {
     let command = crate::usage::resolve(&cli.command)?;
     check_options(cli, command)?;
+    // `schema plan`, `--accepted-by` and `--markdown` need the second store
+    // core (`specs/ont/schema-plan.md` R16).
+    if cli.sql_store.is_none() {
+        let needs = if cli.accepted_by.is_some() {
+            Some("--accepted-by")
+        } else if cli.markdown {
+            Some("--markdown")
+        } else if command == crate::usage::Command::SchemaPlan {
+            Some("--sql-store")
+        } else {
+            None
+        };
+        if let Some(option) = needs {
+            return Err(crate::usage::invalid(
+                option,
+                "schema plan, --accepted-by and --markdown take --sql-store DIR",
+            )
+            .into());
+        }
+    }
     let is_file_install = command == crate::usage::Command::SchemaInstall && cli.command.len() == 3;
     let is_commit_install =
         command == crate::usage::Command::SchemaInstall && cli.command.len() == 2;
@@ -432,6 +467,21 @@ fn dispatch(cli: &Cli, stdin: impl Read, ctx: &Context) -> Result<Answer, Failur
             Describe => Op::Describe,
             Render => return render_command(cli, stdin, ctx, Some(dir)),
             Backup => return crate::sql::backup(ctx, dir),
+            SchemaPlan => {
+                let file = cli.command.get(2).ok_or_else(|| invalid_argument("FILE"))?;
+                return crate::schema_sql::plan(Path::new(file), dir);
+            }
+            SchemaInstall => {
+                let form = match cli.command.get(2) {
+                    Some(file) => crate::schema_sql::InstallForm::File(InstallRequest {
+                        file: PathBuf::from(file),
+                        source_repository: cli.source_repository.clone(),
+                        source_commit: cli.source_commit.clone(),
+                    }),
+                    None => crate::schema_sql::InstallForm::Commit(commit_request(cli)?),
+                };
+                return crate::schema_sql::install(ctx, &form, cli.accepted_by.as_deref(), dir);
+            }
             Index => {
                 return crate::index::index_sql(
                     ctx,
@@ -498,30 +548,7 @@ fn dispatch(cli: &Cli, stdin: impl Read, ctx: &Context) -> Result<Answer, Failur
                 source_commit: cli.source_commit.clone(),
             },
         ),
-        SchemaInstall => {
-            let (Some(checkout), Some(commit), Some(path)) = (
-                cli.from_checkout.clone(),
-                cli.from_commit.clone(),
-                cli.from_path.clone(),
-            ) else {
-                let missing = if cli.from_checkout.is_none() {
-                    "--from"
-                } else if cli.from_commit.is_none() {
-                    "--commit"
-                } else {
-                    "--path"
-                };
-                return Err(crate::usage::invalid(missing, "schema install from a commit requires --from CHECKOUT, --commit SHA and --path PATH").into());
-            };
-            install_commit(
-                ctx,
-                &CommitInstallRequest {
-                    checkout: PathBuf::from(checkout),
-                    commit,
-                    path,
-                },
-            )
-        }
+        SchemaInstall => install_commit(ctx, &commit_request(cli)?),
         Describe => execute(Op::Describe, &read_request(stdin)?, ctx),
         Get => execute(Op::Get, &read_request(stdin)?, ctx),
         Backup => backup(ctx, &BackupRequest::default()),
@@ -566,9 +593,37 @@ fn dispatch(cli: &Cli, stdin: impl Read, ctx: &Context) -> Result<Answer, Failur
             ctx,
             &crate::function::FnRequest::parse_stdin(&cli.command[1], &read_request(stdin)?)?,
         ),
-        // `run` answers these three before `dispatch`.
-        SchemaGen | Mcp | Serve => Err(invalid_argument("command").into()),
+        // `run` answers these three before `dispatch`; `schema plan` was
+        // refused above without `--sql-store`.
+        SchemaGen | Mcp | Serve | SchemaPlan => Err(invalid_argument("command").into()),
     }
+}
+
+/// The request of `schema install --from CHECKOUT --commit SHA --path PATH`;
+/// a missing option is `invalid_argument` at it.
+fn commit_request(cli: &Cli) -> Result<CommitInstallRequest, Refusal> {
+    let (Some(checkout), Some(commit), Some(path)) = (
+        cli.from_checkout.clone(),
+        cli.from_commit.clone(),
+        cli.from_path.clone(),
+    ) else {
+        let missing = if cli.from_checkout.is_none() {
+            "--from"
+        } else if cli.from_commit.is_none() {
+            "--commit"
+        } else {
+            "--path"
+        };
+        return Err(crate::usage::invalid(
+            missing,
+            "schema install from a commit requires --from CHECKOUT, --commit SHA and --path PATH",
+        ));
+    };
+    Ok(CommitInstallRequest {
+        checkout: PathBuf::from(checkout),
+        commit,
+        path,
+    })
 }
 
 /// The request of `index` from its options: `--source NAME`, repeated.
@@ -750,6 +805,22 @@ pub fn run(args: &[String], stdin: impl Read, real_uid: u32, effective_uid: u32)
             .map(|capture| (capture, name))
     });
     let Some((capture, name)) = capture else {
+        // `schema plan --markdown` on the second store core: the table of
+        // the plan's answer; a refusal stays the JSON line (R12).
+        if cli.markdown
+            && cli.sql_store.is_some()
+            && crate::usage::resolve(&cli.command)
+                .is_ok_and(|c| c == crate::usage::Command::SchemaPlan)
+        {
+            return match dispatch(&cli, stdin, &ctx) {
+                Ok(Answer::Plain(plan)) => Outcome {
+                    stdout: crate::schema_sql::plan_markdown(&plan),
+                    stderr: String::new(),
+                    code: 0,
+                },
+                other => render(other, now),
+            };
+        }
         return render(dispatch(&cli, stdin, &ctx), now);
     };
     let mut tee = crate::log::CaptureTee::new(stdin);

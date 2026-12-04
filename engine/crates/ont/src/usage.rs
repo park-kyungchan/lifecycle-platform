@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 pub(crate) enum Command {
     SchemaCheck,
     SchemaInstall,
+    SchemaPlan,
     SchemaGen,
     Describe,
     Get,
@@ -58,10 +59,22 @@ const SPECS: &[Spec] = &[
             "--from",
             "--commit",
             "--path",
+            "--sql-store",
+            "--accepted-by",
         ],
         stdin: false,
         fields: "",
         example: "ont schema install --from /repo --commit <sha> --path work.schema.json",
+    },
+    Spec {
+        command: SchemaPlan,
+        words: &["schema", "plan"],
+        files: &[1],
+        form: "schema plan FILE [--markdown]",
+        options: &["--sql-store", "--markdown"],
+        stdin: false,
+        fields: "",
+        example: "ont --sql-store DIR schema plan work.schema.json",
     },
     Spec {
         command: SchemaGen,
@@ -276,6 +289,11 @@ pub(crate) const OPTIONS: &[(&str, &str)] = &[
         "--path",
         "nonempty relative PATH without a parent (..) component",
     ),
+    ("--markdown", ""),
+    (
+        "--accepted-by",
+        "KEY: 1-128 of [A-Za-z0-9._:-], first alphanumeric",
+    ),
     ("--source", "NAME (repeatable)"),
     ("--write", "FILE"),
     ("--check", "FILE"),
@@ -352,8 +370,8 @@ mod tests {
     fn usage_and_dispatch_have_the_same_commands_and_options() {
         let help = help(&[]).unwrap_or(Value::Null);
         assert_eq!(help["commands"].as_array().map(Vec::len), Some(SPECS.len()));
-        // Help text budget in bytes, raised from 5500 by 406 bytes when serve was added (2026-11-24) and by 74 bytes when --sql-store was added, and by 163 bytes when store convert was added, and by 150 bytes when aggregate and log took --sql-store, and by 93 bytes when describe, render and backup took --sql-store, and by 28 bytes when action validate and apply took --sql-store, and by 494 bytes when action batch was added, and by 13 bytes when fn took --sql-store; mcp and serve taking --sql-store (28 bytes) fit under it.
-        assert!(help.to_string().len() < 6921);
+        // Help text budget in bytes, raised from 5500 by 406 bytes when serve was added (2026-11-24) and by 74 bytes when --sql-store was added, and by 163 bytes when store convert was added, and by 150 bytes when aggregate and log took --sql-store, and by 93 bytes when describe, render and backup took --sql-store, and by 28 bytes when action validate and apply took --sql-store, and by 494 bytes when action batch was added, and by 13 bytes when fn took --sql-store; mcp and serve taking --sql-store (28 bytes) fit under it; and by 310 bytes when schema plan was added (the entry 196, --markdown 16, --accepted-by 68, schema install's --sql-store and --accepted-by 30).
+        assert!(help.to_string().len() < 7231);
         for spec in SPECS {
             for files in spec.files {
                 let mut words: Vec<String> = spec.words.iter().map(|s| s.to_string()).collect();

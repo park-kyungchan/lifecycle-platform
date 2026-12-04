@@ -91,7 +91,7 @@ pub(crate) fn replace_views(tx: &Connection, schema: &Schema) -> Result<(), Refu
 /// Inside the install transaction: a no-op for the latest install's bytes,
 /// `schema_version_conflict` for a version not above it, else the row and
 /// the views. The answer is the pin the domain holds after it.
-fn install_in(
+pub(crate) fn install_in(
     tx: &Connection,
     bytes: &[u8],
     checked: &CheckedSchema,
@@ -144,13 +144,15 @@ fn remove_with_sidecars(path: &Path) {
 
 impl Store {
     /// Install a schema into its domain's file, creating the file on the
-    /// domain's first install.
+    /// domain's first install; no plan and no gate (`specs/ont/store-sql.md`
+    /// R17), under the directory lock of `specs/ont/schema-plan.md` R10.
     pub fn install_schema(
         &mut self,
         bytes: &[u8],
         install: &Install,
     ) -> Result<SchemaPin, Refusal> {
         let candidate = Schema::parse(bytes).map(|s| s.domain).unwrap_or_default();
+        let _lock = self.lock_for_install(&candidate)?;
         let checked = Schema::check_bytes(bytes, &other_types(&self.set, &candidate))
             .map_err(Refusal::schema)?;
         let next = self
@@ -176,7 +178,7 @@ impl Store {
         Ok(pin)
     }
 
-    fn install_first(
+    pub(crate) fn install_first(
         &mut self,
         bytes: &[u8],
         checked: &CheckedSchema,
@@ -192,7 +194,8 @@ impl Store {
     }
 
     /// Create a domain's file as its first install does: an invalid name is
-    /// `store_failure`, a link at a sidecar `store_path_is_symlink`; the file
+    /// `store_failure`, a link at the file or at a sidecar
+    /// `store_path_is_symlink` (the link is left); the file
     /// is made exclusively with mode 0600, then configured, then its tables
     /// are made and `f` runs in the same IMMEDIATE transaction, which commits
     /// when `f` returns `Ok`. On any failure after the creation the file and
@@ -206,7 +209,7 @@ impl Store {
             return Err(Refusal::store_failure());
         }
         let path = self.domain_path(domain);
-        if SIDECARS.iter().any(|s| is_link(&sidecar(&path, s))) {
+        if is_link(&path) || SIDECARS.iter().any(|s| is_link(&sidecar(&path, s))) {
             return Err(Refusal::new("store_path_is_symlink"));
         }
         std::fs::OpenOptions::new()

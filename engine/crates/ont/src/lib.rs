@@ -42,6 +42,7 @@ pub mod principal;
 pub mod refusal;
 pub mod render;
 pub mod schema;
+mod schema_sql;
 pub mod search;
 pub mod serve;
 pub(crate) mod sources;
