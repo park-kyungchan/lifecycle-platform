@@ -25,7 +25,7 @@ A change of an answer's shape or of the schema language is a change of a contrac
 
 ## Check, install
 
-- The repository's `./check` is the one check; `./check engine` runs the engine's steps: format, lints as errors, all tests of this workspace, the trace of `specs/ont/`, the test of the install script. `./check` runs them when it had to build the engine, and the CI job `test` when `engine/` changed.
+- The repository's `./check` is the one check; `./check engine` runs the engine's steps: format, lints as errors, all tests of this workspace, the trace of `specs/ont/`, the test of the install script. `./check` runs them when it had to build the engine, and the CI job `engine` when `engine/` changed.
 - `scripts/install-ont.sh install <commit>` builds and installs the command from `engine/` of a commit of the repository around it, building in a new 0700 directory under `/var/lib/ontology-platform/build` (never under `/tmp`), and refuses when a component of that path is a link or writable by an account other than root; `check` compares the installed files with the record that install wrote (sha256 and commit); `rollback` restores the previous one. It installs no schema and runs no index.
 
 ## Capture
