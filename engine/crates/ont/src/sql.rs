@@ -6,8 +6,9 @@
 //! in search, `limit: 0`, the null rule of search (R11) and of aggregate
 //! (R16), the second scan of a search over a range (R32), the metrics and keys of aggregate (R13 to R15), the filters of log
 //! (R17 to R21), `about` and `names` of describe (R27, R28) and the copies of
-//! each domain's file (R30, R31). `action validate` and `action apply` read
-//! their snapshot through [`SqlActionRead`] and [`SqlActionTx`]
+//! each domain's file (R30, R31). `action validate`, `action apply` and
+//! `action batch` read their snapshot through [`SqlActionRead`] and
+//! [`SqlActionTx`] and import `busy.jsonl` at their open
 //! (`specs/ont/action-sql.md`).
 use crate::action::{ActionSource, ActionTx, SnapshotSource};
 use crate::aggregate::{Bucket, GroupKey, MAX_GROUP_KEYS, Metric, Plan};
@@ -137,6 +138,144 @@ pub(crate) fn sql_err(e: ont_sql::Refusal) -> Failure {
             .with("violations", json!(e.violations))
             .into(),
         code => Refusal::new(code).into(),
+    }
+}
+
+/// The bytes of `busy.jsonl` an import reads (`specs/ont/action-sql.md` R19).
+const BUSY_READ: u64 = 1_048_576;
+
+/// One line of `busy.jsonl` as the refused row it stands for, with its
+/// domain; `None` for a line without the members of R18.
+fn busy_row(line: &[u8]) -> Option<(String, ont_sql::ActionRow)> {
+    let Ok(Value::Object(m)) = serde_json::from_slice::<Value>(line) else {
+        return None;
+    };
+    let text = |k: &str| m.get(k).and_then(Value::as_str).map(str::to_string);
+    let (action_type, code, domain) = (text("action_type")?, text("code")?, text("domain")?);
+    let actor = m.get("actor").filter(|a| a.is_object())?.clone();
+    let submitted_at = m
+        .get("submitted_at")
+        .and_then(Value::as_u64)
+        .filter(|t| i64::try_from(*t).is_ok())?;
+    let parameters = m.get("parameters")?.clone();
+    let basis = m.get("basis")?.clone();
+    let failed = match m.get("failed") {
+        None => None,
+        Some(Value::Array(a)) if a.iter().all(Value::is_string) => Some(Value::Array(a.clone())),
+        Some(_) => return None,
+    };
+    let request_id = match m.get("request_id") {
+        None => None,
+        Some(Value::String(r)) => Some(r.clone()),
+        Some(_) => return None,
+    };
+    Some((
+        domain,
+        ont_sql::ActionRow {
+            action_id: None,
+            action_type,
+            actor,
+            submitted_at,
+            parameters,
+            basis,
+            edits: Vec::new(),
+            outcome: "refused".to_string(),
+            code: Some(code),
+            failed,
+            request_id,
+            elapsed_ms: None,
+            functions: Vec::new(),
+        },
+    ))
+}
+
+/// Import `busy.jsonl` of the store's directory as refused rows
+/// (`specs/ont/action-sql.md` R19): under the exclusive lock of
+/// `busy.jsonl.lock`, the complete lines of its first 1,048,576 bytes, one
+/// transaction a domain in name order; a line that does not decode, or whose
+/// domain the store lacks, is dropped, a domain whose write is refused keeps
+/// its lines. The file is then rewritten in one write: the kept lines, then
+/// every byte after the last complete line read. Nothing here changes the
+/// call's answer; no file is created when there is none.
+pub(crate) fn import_busy(store: &mut ont_sql::Store) {
+    use std::io::Read;
+    use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    let dir = store.dir().to_path_buf();
+    let path = dir.join(crate::log::BUSY_FILE);
+    if std::fs::symlink_metadata(&path).is_err() {
+        return;
+    }
+    let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC).bits() as i32;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(flags)
+        .open(dir.join(crate::log::BUSY_LOCK));
+    let Ok(lock) = lock else { return };
+    if rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).is_err() {
+        return;
+    }
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(flags)
+        .open(&path);
+    let Ok(mut file) = opened else { return };
+    let Ok(meta) = file.metadata() else { return };
+    let caller_uid = std::fs::metadata("/proc/self")
+        .map(|m| m.uid())
+        .unwrap_or(u32::MAX);
+    if !meta.is_file() || meta.permissions().mode() & 0o777 != 0o600 || meta.uid() != caller_uid {
+        return;
+    }
+    let mut head = Vec::new();
+    if (&mut file).take(BUSY_READ).read_to_end(&mut head).is_err() {
+        return;
+    }
+    let Some(last) = head.iter().rposition(|b| *b == b'\n') else {
+        return;
+    };
+    let (Some(complete), Some(tail)) = (head.get(..last), head.get(last + 1..)) else {
+        return;
+    };
+    let mut rest = tail.to_vec();
+    if file.read_to_end(&mut rest).is_err() {
+        return;
+    }
+    let lines: Vec<&[u8]> = complete.split(|b| *b == b'\n').collect();
+    let mut by_domain: BTreeMap<String, Vec<(usize, ont_sql::ActionRow)>> = BTreeMap::new();
+    let domains: Vec<String> = store.domains().iter().map(|d| d.to_string()).collect();
+    for (i, line) in lines.iter().enumerate() {
+        if let Some((domain, row)) = busy_row(line)
+            && domains.contains(&domain)
+        {
+            by_domain.entry(domain).or_default().push((i, row));
+        }
+    }
+    let mut kept: Vec<usize> = Vec::new();
+    for (domain, rows) in &by_domain {
+        let written = store.write(domain, |w| {
+            for (_, row) in rows {
+                w.log_action(row)?;
+            }
+            Ok(())
+        });
+        if written.is_err() {
+            kept.extend(rows.iter().map(|(i, _)| *i));
+        }
+    }
+    kept.sort_unstable();
+    let mut out = Vec::new();
+    for i in kept {
+        if let Some(line) = lines.get(i) {
+            out.extend_from_slice(line);
+            out.push(b'\n');
+        }
+    }
+    out.extend_from_slice(&rest);
+    if file.set_len(0).is_ok() {
+        let _ = file.write_all_at(&out, 0);
     }
 }
 
@@ -1378,6 +1517,11 @@ impl<'t, 'w> SqlActionTx<'t, 'w> {
             sequences: Vec::new(),
         }
     }
+    /// The `request_id` of the next applied row: a batch sets each item's
+    /// (`specs/ont/action-sql.md` R15).
+    pub(crate) fn set_request_id(&mut self, request_id: Option<String>) {
+        self.request_id = request_id;
+    }
     /// The snapshot of another domain, opened at the first read and kept.
     fn other(&mut self, domain: &str) -> Result<&SqlSnapshot, Failure> {
         if !self.others.contains_key(domain) {
@@ -1569,7 +1713,8 @@ impl ActionTx for SqlActionTx<'_, '_> {
             submitted_at: entry.submitted_at,
             parameters: entry.parameters.clone(),
             basis: entry.basis.clone(),
-            edits: self.sequences.clone(),
+            // The appends since the previous row: one row an item of a batch (R14).
+            edits: std::mem::take(&mut self.sequences),
             outcome: "applied".to_string(),
             code: None,
             failed: None,

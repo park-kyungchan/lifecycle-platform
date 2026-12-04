@@ -52,16 +52,36 @@ pub(crate) fn append_refusal(store: &Path, line: &str) -> bool {
 /// incomplete last line gets its newline first. Returns whether it was
 /// written; every failure is silent.
 fn append_line(store: &Path, name: &str, line: &str) -> bool {
+    append_at(
+        &beside(store, name),
+        &beside(store, &format!("{name}.lock")),
+        line,
+    )
+}
+
+/// Append one line to `busy.jsonl` in the second core's directory `dir`
+/// (`specs/ont/action-sql.md` R18), with the rules of `append_line`: the
+/// lock `busy.jsonl.lock`, no link followed, 0600, the caller's uid, a
+/// newline first after an incomplete line. Returns whether it was written.
+pub(crate) fn append_busy(dir: &Path, line: &str) -> bool {
+    append_at(&dir.join(BUSY_FILE), &dir.join(BUSY_LOCK), line)
+}
+
+/// The file of `store_busy` refusals in the second core's directory and its lock.
+pub(crate) const BUSY_FILE: &str = "busy.jsonl";
+pub(crate) const BUSY_LOCK: &str = "busy.jsonl.lock";
+
+/// `append_line` at `path` under the lock file `lock_path`.
+fn append_at(path: &Path, lock_path: &Path, line: &str) -> bool {
     use std::io::Write;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-    let path = beside(store, name);
     let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC).bits() as i32;
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
         .mode(0o600)
         .custom_flags(flags)
-        .open(beside(store, &format!("{name}.lock")));
+        .open(lock_path);
     let Ok(lock) = lock else { return false };
     if rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).is_err() {
         return false;
@@ -72,7 +92,7 @@ fn append_line(store: &Path, name: &str, line: &str) -> bool {
         .read(true)
         .mode(0o600)
         .custom_flags(flags)
-        .open(&path);
+        .open(path);
     let Ok(mut file) = file else { return false };
     let Ok(meta) = file.metadata() else {
         return false;
@@ -733,9 +753,10 @@ fn decode_sql_continuation(token: &str) -> Result<SqlPosition, Failure> {
     })
 }
 
-/// `ont --sql-store DIR log` (`specs/ont/read-sql.md` R17 to R22): the
+/// `ont --sql-store DIR log` (`specs/ont/read-sql.md` R17 to R22, R33): the
 /// request is checked before `open`; applied rows come from one snapshot of
-/// each domain file, refused rows from `DIR/refusals.jsonl`.
+/// each domain file, refused rows from `DIR/refusals.jsonl`, or with
+/// `action_id` from the files' refused rows.
 pub(crate) fn read_log_sql(
     req: &LogRequest,
     additions: &LogAdditions,
@@ -752,13 +773,16 @@ pub(crate) fn read_log_sql(
     if filter.refused {
         let given = [
             ("/object", additions.object.is_some()),
-            ("/action_id", additions.action_id.is_some()),
             ("/basis", additions.basis),
         ];
         if let Some((field, _)) = given.iter().find(|(_, given)| *given) {
             return Err(
                 Refusal::input("invalid_request", field, "filters applied rows only").into(),
             );
+        }
+        // The refused rows of one action id are one page (R33).
+        if additions.action_id.is_some() && refused_at.is_some() {
+            return Err(invalid_continuation());
         }
     }
     let store = open()?;
@@ -775,6 +799,24 @@ pub(crate) fn read_log_sql(
         .into());
     }
     filter.domain = additions.domain.clone();
+    if filter.refused
+        && let Some(action_id) = &additions.action_id
+    {
+        let domains: Vec<&str> = match &additions.domain {
+            Some(d) => vec![d.as_str()],
+            None => store.domains(),
+        };
+        let page = read_refused_by_id(
+            &store,
+            &domains,
+            &filter,
+            set,
+            principal.view(),
+            action_id,
+            limit,
+        )?;
+        return Ok(answer(set, principal.revision()?, page));
+    }
     if filter.refused {
         let page = read_refused(
             &dir.join("refusals.jsonl"),
@@ -1014,6 +1056,121 @@ fn read_applied_sql(
         }
         page.rows.push(row);
     }
+}
+
+/// The refused `action_log` rows of the domain files whose action id, derived
+/// as `action.md` R9 from the row's actor and `request_id`, is `action_id`
+/// (`read-sql.md` R33): every snapshot taken before the first row, at most
+/// `SCAN_LIMIT` rows a file, newest first and then by domain name.
+fn read_refused_by_id(
+    store: &ont_sql::Store,
+    domains: &[&str],
+    filter: &Filter,
+    set: &SchemaSet,
+    view: &GrantView,
+    action_id: &str,
+    limit: usize,
+) -> Result<Page, Failure> {
+    let mut snapshots = Vec::with_capacity(domains.len());
+    for domain in domains {
+        let snapshot = store.snapshot(domain).map_err(crate::sql::sql_err)?;
+        snapshots.push((*domain, snapshot));
+    }
+    let failure = || Failure::Internal(crate::internal!("store_failure"));
+    let mut page = Page::default();
+    let mut found: Vec<(i64, &str, Vec<u8>)> = Vec::new();
+    let bound = i64::try_from(SCAN_LIMIT).unwrap_or(i64::MAX);
+    for (domain, snapshot) in &snapshots {
+        let mut stmt = snapshot
+            .connection()
+            .prepare(
+                "SELECT seq,action_type,actor,submitted_at,parameters,code,failed,request_id,schema_version \
+                 FROM action_log WHERE outcome='refused' AND request_id IS NOT NULL ORDER BY seq DESC LIMIT ?1",
+            )
+            .map_err(sql_db)?;
+        let raw = stmt
+            .query_map([bound], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, i64>(8)?,
+                ))
+            })
+            .map_err(sql_db)?;
+        let mut read = 0usize;
+        for row in raw {
+            let (seq, action_type, actor, at, parameters, code, failed, request_id, version) =
+                row.map_err(sql_db)?;
+            read += 1;
+            let actor: Value = serde_json::from_str(&actor).map_err(|_| failure())?;
+            let Some(client) = actor.get("client").and_then(Value::as_str) else {
+                continue;
+            };
+            let agent = actor.get("agent").and_then(Value::as_str);
+            if crate::action::request_action_id(client, agent, &request_id) != action_id {
+                continue;
+            }
+            // The row as the refusal line of `action.md` R93.
+            let mut line = Map::new();
+            line.insert("action_type".into(), json!(action_type));
+            line.insert("actor".into(), actor);
+            if let Some(code) = code {
+                line.insert("code".into(), json!(code));
+            }
+            line.insert("domain".into(), json!(domain));
+            if let Some(failed) = failed {
+                let failed: Value = serde_json::from_str(&failed).map_err(|_| failure())?;
+                line.insert("failed".into(), failed);
+            }
+            line.insert("outcome".into(), json!("refused"));
+            let parameters: Value = serde_json::from_str(&parameters).map_err(|_| failure())?;
+            line.insert("parameters".into(), parameters);
+            line.insert("request_id".into(), json!(request_id));
+            line.insert("schema_version".into(), json!(version));
+            line.insert("submitted_at".into(), json!(at));
+            let bytes = serde_json::to_vec(&Value::Object(line)).map_err(|_| failure())?;
+            found.push((seq, domain, bytes));
+        }
+        if read >= SCAN_LIMIT {
+            page.scan_limited = true;
+        }
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    for (_, _, line) in found {
+        let Some((action_type, domain, submitted_at, actor, row)) = refused_row(&line, filter)
+        else {
+            page.skipped += 1;
+            continue;
+        };
+        if !filter.matches(&action_type, submitted_at, &actor)
+            || filter.domain.as_ref().is_some_and(|d| *d != domain)
+        {
+            continue;
+        }
+        if !admits(set, view, &domain, &action_type, &[]) {
+            page.withheld += 1;
+            continue;
+        }
+        if page.rows.len() == limit {
+            page.scan_limited = true;
+            break;
+        }
+        let mut row = row;
+        if !defines(set, &domain, &action_type)
+            && let Some(row) = row.as_object_mut()
+        {
+            row.remove("parameters");
+            row.insert("parameters_withheld".into(), json!(true));
+        }
+        page.rows.push(row);
+    }
+    Ok(page)
 }
 
 /// Reads `refusals.jsonl` backwards, one complete line at a time.

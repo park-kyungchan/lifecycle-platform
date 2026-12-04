@@ -1337,7 +1337,6 @@ fn log_action_id_domain_and_basis_on_the_sql_core() {
             json!({"outcome":"refused","object":a["edits"][0]["id"]}),
             "/object",
         ),
-        (json!({"outcome":"refused","action_id":"x"}), "/action_id"),
         (json!({"outcome":"refused","basis":true}), "/basis"),
         (
             json!({"outcome":"refused","basis":true,"action_id":"x","object":a["edits"][0]["id"]}),
@@ -1345,7 +1344,7 @@ fn log_action_id_domain_and_basis_on_the_sql_core() {
         ),
         (
             json!({"outcome":"refused","basis":true,"action_id":"x"}),
-            "/action_id",
+            "/basis",
         ),
     ] {
         for at in [&dir, &missing] {
