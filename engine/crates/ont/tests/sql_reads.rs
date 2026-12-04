@@ -1136,3 +1136,193 @@ fn sql_store_option_and_open_refusals() {
         Some("unknown_domain")
     );
 }
+
+/// The heads of the range searches: one more than the scan budget.
+const RANGE_HEADS: usize = 10_001;
+
+impl Pair {
+    /// Append `items` (type, key, tenant, observation) to both stores in
+    /// order, with `ingested_at` NOW as `put`, at most 1,000 a write.
+    fn put_many(&self, items: &[(&str, String, &str, Observation)]) {
+        for batch in items.chunks(1_000) {
+            let appends: Vec<ont_store::Append> = batch
+                .iter()
+                .map(|(ty, key, tenant, observation)| ont_store::Append {
+                    id: serde_json::from_value(id(ty, key)).unwrap(),
+                    scope: scope_of(ty, tenant),
+                    observation: observation.clone(),
+                })
+                .collect();
+            ont_store::Store::open_schema_existing_writable(&self.store())
+                .unwrap()
+                .append_schema(&appends, NOW)
+                .unwrap();
+            let mut sql = ont_sql::Store::open(&self.dir()).unwrap();
+            sql.write(domain(batch[0].0), |w| {
+                for (ty, key, tenant, observation) in batch {
+                    w.append(&ont_sql::Edit {
+                        object_type: (*ty).into(),
+                        key: key.clone(),
+                        scope: scope_of(ty, tenant),
+                        observation: observation.clone(),
+                        ingested_at: NOW,
+                    })?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+}
+
+/// RANGE_HEADS heads of `item`, `i00000` to `i10000`, each with code "c",
+/// name `n<n>` and count n; `i00000` stale at NOW, `i00001` of partial
+/// coverage, `i00002`'s count missing, `i00003` without a count (R11).
+fn range_pair() -> Pair {
+    let p = Pair::new();
+    let items: Vec<_> = (0..RANGE_HEADS)
+        .map(|n| {
+            let mut members = vec![
+                ("code", val(json!("c"))),
+                ("name", val(json!(format!("n{n:05}")))),
+            ];
+            match n {
+                2 => members.push(("count", Knowledge::Missing)),
+                3 => {}
+                _ => members.push(("count", val(json!(n)))),
+            }
+            let mut o = obs("r0", Change::Initial, None, fields(&members));
+            o.fresh_until = if n == 0 { 500 } else { 2000 };
+            if n == 1 {
+                o.coverage = Coverage::Partial;
+            }
+            ("item", format!("i{n:05}"), "public", o)
+        })
+        .collect();
+    p.put_many(&items);
+    p
+}
+
+#[test]
+fn range_search_past_the_scan_budget_on_both_cores() {
+    // spec: specs/ont/read-sql.md#R32
+    // spec: specs/ont/read-sql.md#R5
+    let p = range_pair();
+    let item = |filter: Value| json!({"op":"search","object_type":"item","where":filter});
+    let present_refused = |request: &Value| {
+        let (answer, code) = p.one_core(false, "search", request);
+        assert_eq!(answer["status"], "refused", "{answer}");
+        assert_eq!(answer["code"], "result_too_large", "{answer}");
+        assert_ne!(code, 0, "{answer}");
+    };
+    let sql = |request: &Value| {
+        let (answer, code) = p.one_core(true, "search", request);
+        assert_eq!(code, 0, "{answer}");
+        assert_eq!(answer["result"]["kind"], "object_set", "{answer}");
+        answer
+    };
+    let basis = |scanned: u64, matched: u64, unresolved: u64, stale: u64, partial: u64| {
+        json!({
+            "scanned":scanned,"matched":matched,"unresolved_excluded":unresolved,
+            "oversized_excluded":0,"stale":stale,"partial":partial,
+            "qualified":unresolved == 0 && stale == 0 && partial == 0,
+            "stale_sources":[]
+        })
+    };
+
+    // a. A range no head matches: every fresh, complete, resolved head is
+    // left out (i00003 by R11), the stale, partial and missing ones stay.
+    let a = item(json!({"gt":["count",20000]}));
+    present_refused(&a);
+    let answer = sql(&a);
+    assert_eq!(answer["result"]["objects"], json!([]), "{answer}");
+    assert_eq!(answer["result"]["continuation"], Value::Null, "{answer}");
+    assert_eq!(answer["result"]["basis"], basis(3, 0, 1, 1, 1), "{answer}");
+
+    // b. A range three heads match.
+    let b = item(json!({"ge":["count",9998]}));
+    present_refused(&b);
+    let answer = sql(&b);
+    assert_eq!(keys(&answer), ["i09998", "i09999", "i10000"], "{answer}");
+    assert_eq!(answer["result"]["continuation"], Value::Null, "{answer}");
+    assert_eq!(answer["result"]["basis"], basis(6, 3, 1, 1, 1), "{answer}");
+
+    // c. The leaf under nested `all` nodes beside an equality condition.
+    let c = item(json!({"all":[{"eq":["code","c"]},{"all":[{"ge":["count",9998]}]}]}));
+    present_refused(&c);
+    assert_eq!(sql(&c), answer);
+
+    // d. A second scan that ends at the row limit has no continuation.
+    let d = json!({"op":"search","object_type":"item","where":{"ge":["count",9998]},"limit":3});
+    present_refused(&d);
+    assert_eq!(sql(&d), answer);
+
+    // e. A scan that reaches the row limit answers on both cores; they
+    // differ only by i00003, null by R11 (R5).
+    let e = json!({"op":"search","object_type":"item","where":{"ge":["count",9998]},"limit":2});
+    let (present, code) = p.one_core(false, "search", &e);
+    assert_eq!(code, 0, "{present}");
+    let answer = sql(&e);
+    for (answer, unresolved) in [(&present, 2), (&answer, 1)] {
+        assert_eq!(keys(answer), ["i09998", "i09999"], "{answer}");
+        assert_eq!(
+            answer["result"]["continuation"], "c1:693039393939",
+            "{answer}"
+        );
+        assert_eq!(
+            answer["result"]["basis"],
+            basis(10_000, 2, unresolved, 1, 1),
+            "{answer}"
+        );
+    }
+    let next = p.same(
+        "search",
+        &json!({"op":"search","object_type":"item","where":{"ge":["count",9998]},
+            "limit":2,"continuation":"c1:693039393939"}),
+    );
+    assert_eq!(keys(&next), ["i10000"], "{next}");
+    assert_eq!(next["result"]["continuation"], Value::Null, "{next}");
+    assert_eq!(next["result"]["basis"], basis(1, 1, 0, 0, 0), "{next}");
+
+    // f. An interface: each implementing type's heads, by the interface's
+    // properties.
+    let f = json!({"op":"search","object_type":"thing","where":{"gt":["name","o"]}});
+    present_refused(&f);
+    let answer = sql(&f);
+    assert_eq!(answer["result"]["objects"], json!([]), "{answer}");
+    assert_eq!(answer["result"]["continuation"], Value::Null, "{answer}");
+    assert_eq!(answer["result"]["basis"], basis(2, 0, 0, 1, 1), "{answer}");
+
+    // g. A range under `any` is no range leaf: no second scan.
+    let g = p.same("search", &item(json!({"any":[{"gt":["count",20000]}]})));
+    assert_eq!(g["status"], "refused", "{g}");
+    assert_eq!(g["code"], "result_too_large", "{g}");
+
+    // h. Every head stale: every head stays a candidate.
+    let h = p.same_at(3000, "search", &a);
+    assert_eq!(h["status"], "refused", "{h}");
+    assert_eq!(h["code"], "result_too_large", "{h}");
+
+    // i. Under the scan budget a range search is byte-equal on both cores.
+    let i = p.same(
+        "search",
+        &json!({"op":"search","object_type":"item","where":{"ge":["count",4]},
+            "limit":5,"continuation":"c1:693030303033"}),
+    );
+    assert_eq!(
+        keys(&i),
+        ["i00004", "i00005", "i00006", "i00007", "i00008"],
+        "{i}"
+    );
+    assert_eq!(i["result"]["continuation"], "c1:693030303038", "{i}");
+    assert_eq!(i["result"]["basis"], basis(5, 5, 0, 0, 0), "{i}");
+    let i = p.same(
+        "search",
+        &json!({"op":"search","object_type":"item",
+            "where":{"all":[{"ge":["count",5000]},{"lt":["count",5003]}]},
+            "continuation":"c1:693030303033"}),
+    );
+    assert_eq!(keys(&i), ["i05000", "i05001", "i05002"], "{i}");
+    assert_eq!(i["result"]["continuation"], Value::Null, "{i}");
+    assert_eq!(i["result"]["basis"], basis(9997, 3, 0, 0, 0), "{i}");
+}

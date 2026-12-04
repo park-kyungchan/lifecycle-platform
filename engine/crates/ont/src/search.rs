@@ -514,6 +514,15 @@ pub(crate) fn candidate_condition(
     })
 }
 
+/// The `lt`, `le`, `gt` and `ge` leaves reachable through `all` nodes (`read-sql.md` R32).
+pub(crate) fn range_leaves(filter: Option<&Filter>) -> Vec<&Filter> {
+    match filter {
+        Some(f @ (Filter::Lt(..) | Filter::Le(..) | Filter::Gt(..) | Filter::Ge(..))) => vec![f],
+        Some(Filter::All(fs)) => fs.iter().flat_map(|f| range_leaves(Some(f))).collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn unavailable() -> Failure {
     Refusal::new(ont_core::Error::Unavailable.code()).into()
 }
