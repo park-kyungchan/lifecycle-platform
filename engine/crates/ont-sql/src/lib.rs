@@ -1,15 +1,19 @@
 //! A second store core (`specs/ont/store-sql.md`): one SQLite file a domain, in
-//! WAL mode, under a directory given at open. `ont` does not use it yet.
+//! WAL mode, under a directory given at open. `ont` does not use it yet. The
+//! plan of a schema change and the install it gates are in `plan`
+//! (`specs/ont/schema-plan.md`).
 pub use rusqlite;
 
 mod carry;
 mod install;
+mod plan;
 mod read;
 mod select;
 mod write;
 
 pub use carry::{CarriedAction, CarriedEdit, CarriedInstall, Carry};
 pub use install::Install;
+pub use plan::{MAX_PLAN_KEYS, Plan, PlanChange, PlanPin, Planned};
 pub use read::{DomainRead, Head, HistoryRow, LoggedAction, Snapshot, fold};
 pub use select::{
     MAX_SELECT_ROWS, MAX_SELECT_STEPS, SQL_FUNCTIONS, SelectRefusal, SelectRows, SqlCell,
@@ -112,17 +116,7 @@ impl Store {
     /// Open the domain files under an existing directory; never creates it.
     pub fn open(dir: &Path) -> Result<Store, Refusal> {
         let dir = check_dir(dir)?;
-        let mut paths = BTreeMap::new();
-        for entry in std::fs::read_dir(&dir).map_err(|_| Refusal::store_failure())? {
-            let entry = entry.map_err(|_| Refusal::store_failure())?;
-            let name = entry.file_name();
-            let Some(domain) = name.to_str().and_then(|n| n.strip_suffix(".sqlite")) else {
-                continue;
-            };
-            if valid_name(domain) {
-                paths.insert(domain.to_string(), dir.join(&name));
-            }
-        }
+        let paths = domain_paths(&dir)?;
         for path in paths.values() {
             check_file(path)?;
         }
@@ -221,6 +215,75 @@ impl Store {
     fn domain_path(&self, domain: &str) -> PathBuf {
         self.dir.join(format!("{domain}.sqlite"))
     }
+
+    /// The lock every install takes first (`specs/ont/schema-plan.md` R10):
+    /// the canonical directory opened as a file and locked exclusively
+    /// without waiting (would-block `store_busy`, another error
+    /// `store_failure`); then the domain files are listed as [`Store::open`]
+    /// lists them and the latest `(version, sha256)` of every domain but
+    /// `own` is read through [`open_reader`]: a set of domains or a pin
+    /// other than this store's set is `store_busy`. The lock is held until
+    /// the answer is dropped.
+    pub(crate) fn lock_for_install(&self, own: &str) -> Result<std::fs::File, Refusal> {
+        let file = std::fs::File::open(&self.dir).map_err(|_| Refusal::store_failure())?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Err(Refusal::new("store_busy")),
+            Err(std::fs::TryLockError::Error(_)) => return Err(Refusal::store_failure()),
+        }
+        let paths = domain_paths(&self.dir)?;
+        let on_disk: BTreeSet<&str> = paths
+            .keys()
+            .map(String::as_str)
+            .filter(|d| *d != own)
+            .collect();
+        let pins = self.set.pins();
+        let known: BTreeSet<&str> = pins
+            .keys()
+            .map(String::as_str)
+            .filter(|d| *d != own)
+            .collect();
+        if on_disk != known {
+            return Err(Refusal::new("store_busy"));
+        }
+        for domain in on_disk {
+            let reader = open_reader(&self.dir, domain)?;
+            let latest: Option<(i64, String)> = db(reader
+                .query_row(
+                    "SELECT version,sha256 FROM schema_installs ORDER BY version DESC LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional())?;
+            let same = match (latest, pins.get(domain)) {
+                (Some((version, sha256)), Some(pin)) => {
+                    to_i64(pin.version)? == version && pin.sha256 == sha256
+                }
+                _ => false,
+            };
+            if !same {
+                return Err(Refusal::new("store_busy"));
+            }
+        }
+        Ok(file)
+    }
+}
+
+/// The entries `<n>.sqlite` of `dir` whose `<n>` is a valid schema name, by
+/// domain (R2); other names are ignored.
+fn domain_paths(dir: &Path) -> Result<BTreeMap<String, PathBuf>, Refusal> {
+    let mut paths = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).map_err(|_| Refusal::store_failure())? {
+        let entry = entry.map_err(|_| Refusal::store_failure())?;
+        let name = entry.file_name();
+        let Some(domain) = name.to_str().and_then(|n| n.strip_suffix(".sqlite")) else {
+            continue;
+        };
+        if valid_name(domain) {
+            paths.insert(domain.to_string(), dir.join(&name));
+        }
+    }
+    Ok(paths)
 }
 
 /// The read-only connection of [`Store::reader`] to `<dir>/<domain>.sqlite`

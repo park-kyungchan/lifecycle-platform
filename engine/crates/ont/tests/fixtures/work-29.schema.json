@@ -1,0 +1,3901 @@
+{
+  "format": "ontology-schema/v1",
+  "domain": "work",
+  "version": 29,
+  "namespace": {"instance": "vps://palantirkc", "account": "root"},
+  "scope_keys": [],
+  "interfaces": {
+    "subject": {"description": "What a hold, a request or a finding is about: an intent, a unit, a finding or a host.", "properties": {}}
+  },
+  "value_types": {
+    "hold_status": {"base": "string", "enum": ["active", "lifted"]},
+    "utc_time": {"base": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"},
+    "review_kind": {"base": "string", "enum": ["packet", "integrated", "design", "integration", "page", "plan"]},
+    "review_status": {"base": "string", "enum": ["running", "closed", "revoked"]},
+    "install_kind": {"base": "string", "enum": ["forward", "rollback"]},
+    "install_status": {"base": "string", "enum": ["running", "closed"]},
+    "install_outcome": {"base": "string", "enum": ["installed", "not_started", "failed_restored", "failed"]},
+    "review_verdict": {"base": "string", "pattern": "^[a-z_]{1,32}$"},
+    "commit_or_digest": {"base": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"},
+    "sha256_hex": {"base": "string", "pattern": "^[0-9a-f]{64}$"},
+    "write_pattern": {"base": "string", "pattern": "^[A-Za-z0-9._][A-Za-z0-9._/+@-]{0,296}(/\\*\\*)?$"},
+    "file_path": {"base": "string", "pattern": "^/[!-~]{1,399}$"},
+    "nonempty_text": {"base": "string", "pattern": "^[\\s\\S]+$"},
+    "request_kind": {
+      "base": "string",
+      "enum": ["order", "decision", "preference", "correction", "stop", "answer", "delegation"]
+    },
+    "request_status": {"base": "string", "enum": ["current", "superseded"]},
+    "request_route": {"base": "string", "enum": ["unrouted", "intent", "aside", "unit", "finding", "subject"]},
+    "intent_status": {"base": "string", "enum": ["draft", "assumed", "confirmed", "met", "retired"]},
+    "principle_status": {"base": "string", "enum": ["current", "retired"]},
+    "criterion_state": {"base": "string", "enum": ["open", "pass", "fail", "waived"]},
+    "unit_lane": {"base": "string", "enum": ["small", "objective"]},
+    "unit_class": {"base": "string", "enum": ["plain", "contract", "effect"]},
+    "unit_state": {
+      "base": "string",
+      "enum": ["draft", "ready", "running", "accepted", "stopped", "merged", "done", "dropped"]
+    },
+    "unit_kind": {
+      "base": "string",
+      "enum": ["rust", "typescript", "python", "script", "schema", "instructions", "removal", "config", "import"]
+    },
+    "unit_approver": {"base": "string", "enum": ["lead", "policy"]},
+    "acceptance_kind": {"base": "string", "enum": ["fails_on_base", "invariant"]},
+    "run_status": {"base": "string", "enum": ["running", "closed"]},
+    "finding_kind": {"base": "string", "enum": ["incident", "lesson", "drift", "security", "note", "bottleneck"]},
+    "finding_severity": {"base": "string", "enum": ["info", "act", "urgent"]},
+    "finding_state": {"base": "string", "enum": ["open", "planned", "dismissed", "closed"]},
+    "intent_entry_mode": {"base": "string", "enum": ["requirements_first", "design_first"]}
+  },
+  "sources": {
+    "installed_binaries": {
+      "kind": "file_digest",
+      "paths": ["/usr/local/bin/ap", "/usr/local/bin/vps-ops", "/usr/local/bin/ont", "/usr/local/bin/ont-program-pilot"],
+      "complete_listing": true,
+      "fresh_for_s": 86400
+    }
+  },
+  "object_types": {
+    "installed_artifact": {
+      "description": "One installed binary under /usr/local/bin; four paths are declared and only those that exist become objects. Properties: path, sha256, size in bytes, mtime in seconds and mode (permission bits) of the file.",
+      "owner": {"source": "installed_binaries"},
+      "primary_key": {"from": "/path"},
+      "title": "path",
+      "properties": {
+        "path": {"type": "string", "required": true, "from": "/path", "description": "Absolute path of the indexed file."},
+        "sha256": {"type": "string", "required": true, "from": "/sha256", "description": "SHA-256 digest of the indexed file bytes."},
+        "size": {"type": "integer", "required": true, "from": "/size", "description": "File size in bytes."},
+        "mtime": {"type": "integer", "required": true, "from": "/mtime", "description": "File modification time as Unix seconds."},
+        "mode": {"type": "integer", "required": true, "from": "/mode", "description": "File permission bits as an integer."}
+      }
+    },
+    "hold": {
+      "description": "Ontology-owned hold, written only by actions. Task references are authoritative; times of application come from the trusted action clock.",
+      "owner": "ontology",
+      "primary_key": {"from": "$action_id"},
+      "title": "effect",
+      "properties": {
+        "effect": {"type": "string", "required": true, "max_bytes": 300, "description": "Change blocked by this hold; unique among active holds on the task."},
+        "until": {
+          "type": "string",
+          "required": true,
+          "max_bytes": 300,
+          "description": "Condition that must be satisfied before lifting this hold; free text, not an expiry timestamp."
+        },
+        "status": {
+          "type": {"value_type": "hold_status"},
+          "required": true,
+          "description": "Current hold status; allowed values are declared by its value type."
+        },
+        "lift_reason": {"type": "string", "required": false, "max_bytes": 300, "description": "Optional explanation of why the hold condition was satisfied."},
+        "set_at": {
+          "type": {"value_type": "utc_time"},
+          "required": true,
+          "max_bytes": 40,
+          "description": "Trusted UTC application time when the hold was set; generated by $now."
+        },
+        "unit": {
+          "type": {"ref": "unit"},
+          "required": false,
+          "description": "Kept for a hold written before version 24 (set_hold_on); set by no action, and such a hold stops nothing."
+        },
+        "intent": {
+          "type": {"ref": "intent"},
+          "required": false,
+          "description": "Kept for a hold written before version 24 (set_hold_on); set by no action, and such a hold stops nothing."
+        },
+        "subject": {
+          "type": {"ref": "subject"},
+          "required": false,
+          "description": "What the hold is about (set_hold): a hold on a unit or an intent stops its work while it is active."
+        },
+        "scope": {"type": "string", "required": false, "max_bytes": 200, "description": "What the hold covers, in words."}
+      }
+    },
+    "review": {
+      "description": "Ontology-owned review of one head by one model, written only by actions.",
+      "owner": "ontology",
+      "primary_key": {"from": "$action_id"},
+      "title": "head",
+      "properties": {
+        "kind": {"type": {"value_type": "review_kind"}, "required": true},
+        "repository": {"type": "string", "required": false, "max_bytes": 200},
+        "pull_request": {"type": "integer", "required": false},
+        "head": {"type": {"value_type": "commit_or_digest"}, "required": true},
+        "base": {"type": {"value_type": "commit_or_digest"}, "required": false},
+        "model": {"type": "string", "required": true, "max_bytes": 80},
+        "effort": {"type": "string", "required": true, "max_bytes": 20},
+        "prompt": {"type": {"value_type": "file_path"}, "required": true, "max_bytes": 400},
+        "prompt_sha256": {"type": {"value_type": "sha256_hex"}, "required": true},
+        "report": {"type": {"value_type": "file_path"}, "required": false, "max_bytes": 400},
+        "report_sha256": {"type": {"value_type": "sha256_hex"}, "required": false},
+        "verdict": {"type": {"value_type": "review_verdict"}, "required": false},
+        "account": {"type": "string", "required": false, "max_bytes": 40},
+        "session": {"type": "string", "required": false, "max_bytes": 200},
+        "status": {"type": {"value_type": "review_status"}, "required": true},
+        "started_at": {"type": {"value_type": "utc_time"}, "required": true, "max_bytes": 40},
+        "closed_at": {"type": {"value_type": "utc_time"}, "required": false, "max_bytes": 40},
+        "revoked_at": {"type": {"value_type": "utc_time"}, "required": false, "max_bytes": 40},
+        "revoke_reason": {"type": "string", "required": false, "max_bytes": 100},
+        "unit": {
+          "type": {"ref": "unit"},
+          "required": false,
+          "description": "The unit whose page (kind page) or head (kind packet) is reviewed; such a review closes with close_unit_review."
+        },
+        "intent": {"type": {"ref": "intent"}, "required": false, "description": "The intent whose plan is reviewed (kind plan)."},
+        "round": {"type": "integer", "required": false, "description": "The verifier's round on the unit."},
+        "carried_from": {
+          "type": {"ref": "review"},
+          "required": false,
+          "description": "The accepting review carry_review carried to this head; its other members are read there."
+        }
+      }
+    },
+    "install": {
+      "description": "Ontology-owned record of one install attempt on one installed file, written only by actions: started before an installer runs, closed after a read of the target.",
+      "owner": "ontology",
+      "primary_key": {"from": "$action_id"},
+      "title": "commit",
+      "properties": {
+        "target": {"type": {"ref": "installed_artifact"}, "required": true, "description": "The installed file the attempt changes."},
+        "kind": {"type": {"value_type": "install_kind"}, "required": true},
+        "repository": {"type": "string", "required": true, "max_bytes": 200, "description": "owner/name of the repository of the commit."},
+        "commit": {"type": {"value_type": "commit_or_digest"}, "required": true, "description": "The commit the attempt installs, or rolls back to."},
+        "attempt": {"type": "integer", "required": true, "description": "1 for the first attempt on this target and commit."},
+        "from": {"type": {"value_type": "commit_or_digest"}, "required": true, "description": "What a read of the target showed before the attempt."},
+        "from_sha256": {
+          "type": {"value_type": "sha256_hex"},
+          "required": false,
+          "description": "The digest of the target file before: the name of the copy the installer keeps is made of it."
+        },
+        "by": {"type": "string", "required": true, "max_bytes": 200, "description": "Who ran it: a timer's invocation or a Lead's session."},
+        "head": {"type": {"value_type": "commit_or_digest"}, "required": false, "description": "The accepted head whose merge is the commit."},
+        "review": {"type": {"ref": "review"}, "required": false, "description": "The accepting review of head."},
+        "reviews": {"type": {"array": {"ref": "review"}}, "required": false, "description": "Every accepting review of the installed range."},
+        "past": {"type": "string", "required": false, "max_bytes": 2049, "description": "Commits a Lead stepped over, 40 hex each, joined by one space."},
+        "reason": {"type": "string", "required": false, "max_bytes": 400, "description": "A Lead's reason."},
+        "status": {"type": {"value_type": "install_status"}, "required": true},
+        "started_at": {"type": {"value_type": "utc_time"}, "required": true, "max_bytes": 40},
+        "running_in": {
+          "type": {"ref": "installed_artifact"},
+          "required": false,
+          "description": "Set only by the start action while running; cleared by the close action for the duplicate check."
+        },
+        "outcome": {"type": {"value_type": "install_outcome"}, "required": false},
+        "to": {"type": "string", "required": false, "max_bytes": 200, "description": "What the read after the installers showed."},
+        "rollback_binary": {"type": {"value_type": "file_path"}, "required": false, "max_bytes": 400, "description": "The copy of the file that the installer kept."},
+        "rollback_content": {
+          "type": {"value_type": "file_path"},
+          "required": false,
+          "max_bytes": 400,
+          "description": "The tarball of the content that the installer kept."
+        },
+        "rolls_back": {"type": {"ref": "install"}, "required": false, "description": "For kind rollback: the attempt whose install it undoes."},
+        "code": {"type": "string", "required": false, "max_bytes": 100},
+        "closed_at": {"type": {"value_type": "utc_time"}, "required": false, "max_bytes": 40},
+        "host": {"type": {"ref": "host"}, "required": false}
+      }
+    },
+    "request": {
+      "description": "One message of the user that orders, decides, prefers, corrects, stops, answers or delegates, in the user's own words. Record it with record_request, then route it to an intent or set it aside; correct it with supersede_request.",
+      "owner": "ontology",
+      "primary_key": {"from": "$action_id"},
+      "title": "topic",
+      "properties": {
+        "words": {"type": "string", "required": true, "max_bytes": 24000, "description": "The user's own text in the user's language, unchanged."},
+        "words_verified": {
+          "type": "boolean",
+          "required": true,
+          "description": "True when a program read the words from a session record; false when an agent wrote them otherwise."
+        },
+        "truncated": {
+          "type": "boolean",
+          "required": false,
+          "description": "True when the words were cut to fit 24,000 bytes; the record holds the whole message."
+        },
+        "record": {
+          "type": "string",
+          "required": false,
+          "max_bytes": 400,
+          "description": "The session record the words were read from (a path, with a line or id), so a reader can check them."
+        },
+        "reading": {
+          "type": "string",
+          "required": true,
+          "max_bytes": 1000,
+          "description": "What the agent took the message to mean, in English: the order, decision or answer in a sentence or two."
+        },
+        "kind": {
+          "type": {"value_type": "request_kind"},
+          "required": true,
+          "description": "order, decision, preference, correction, stop, answer, or delegation: the user hands the confirmation of named intents to the Lead for a time the user does not step in."
+        },
+        "topic": {
+          "type": "string",
+          "required": true,
+          "max_bytes": 120,
+          "description": "A short label that groups related requests (view requests_by_topic); not unique."
+        },
+        "said_at": {
+          "type": {"value_type": "utc_time"},
+          "required": true,
+          "description": "When the user said it, UTC (YYYY-MM-DDTHH:MM:SSZ); never later than the time of recording."
+        },
+        "recorded_at": {"type": {"value_type": "utc_time"}, "required": true, "description": "When the request was recorded, from the action clock."},
+        "session": {"type": "string", "required": false, "max_bytes": 120, "description": "The session in which the user said it."},
+        "runtime": {"type": "string", "required": false, "max_bytes": 40, "description": "The CLI that held the session, such as claude or codex."},
+        "status": {
+          "type": {"value_type": "request_status"},
+          "required": true,
+          "description": "current, or superseded: replaced by a correction (supersede_request) or ended by the user (end_delegation)."
+        },
+        "supersedes": {"type": {"ref": "request"}, "required": false, "description": "The request this one corrects."},
+        "route": {
+          "type": {"value_type": "request_route"},
+          "required": true,
+          "description": "unrouted (not handled yet), subject (about the subject named by subject), aside (part of no intent; route_reason says why); intent, unit and finding were written before version 24."
+        },
+        "intent": {
+          "type": {"ref": "intent"},
+          "required": false,
+          "description": "The intent the request is part of while route is intent; cleared by set_request_aside."
+        },
+        "route_reason": {"type": "string", "required": false, "max_bytes": 600, "description": "Why the request was set aside."},
+        "routed_at": {"type": {"value_type": "utc_time"}, "required": false, "description": "When the request was last routed or set aside."},
+        "unit": {"type": {"ref": "unit"}, "required": false, "description": "Kept for a request written before version 24 (route unit); set by no action."},
+        "finding": {
+          "type": {"ref": "finding"},
+          "required": false,
+          "description": "Kept for a request written before version 24 (route finding); set by no action."
+        },
+        "subject": {
+          "type": {"ref": "subject"},
+          "required": false,
+          "description": "What the request is about while route is subject (route_request); cleared by set_request_aside."
+        }
+      }
+    },
+    "intent": {
+      "description": "One objective of the user, keyed by a short name. Draft it from the request that started it, add criteria, have the user confirm it, check the criteria, then close it met or retire it.",
+      "owner": "ontology",
+      "implements": ["subject"],
+      "primary_key": {"from": "/native_key"},
+      "properties": {
+        "outcome": {
+          "type": "string",
+          "required": true,
+          "max_bytes": 1200,
+          "description": "What is true when the intent is met, as sentences that can each be checked true or false."
+        },
+        "why": {"type": "string", "required": false, "max_bytes": 800, "description": "Why the user wants it: the need behind the outcome."},
+        "first_user": {
+          "type": "string",
+          "required": true,
+          "max_bytes": 600,
+          "description": "Who or what uses the result first, and the real run that shows it working."
+        },
+        "not_included": {"type": "string", "required": false, "max_bytes": 800, "description": "What the user does not want done under this intent."},
+        "constraints": {
+          "type": "string",
+          "required": false,
+          "max_bytes": 800,
+          "description": "Limits the work keeps: tools, data, cost, time, places not to touch."
+        },
+        "questions": {
+          "type": {
+            "array": {
+              "struct": {"question": {"value_type": "nonempty_text"}, "default": {"value_type": "nonempty_text"}, "answer": "string"}
+            }
+          },
+          "required": false,
+          "description": "Open clarification questions (up to 25 across rounds), each with default and answer."
+        },
+        "origin": {"type": {"ref": "request"}, "required": true, "description": "The request that started the intent."},
+        "status": {
+          "type": {"value_type": "intent_status"},
+          "required": true,
+          "description": "draft (being written), assumed (the Lead proceeds unconfirmed), confirmed (by the user's word or a delegation), met (closed with its criteria passed) or retired."
+        },
+        "amended_at": {
+          "type": {"value_type": "utc_time"},
+          "required": true,
+          "description": "Time of draft_intent or of the last amend_intent: a confirming request is said later."
+        },
+        "confirmed_by": {
+          "type": {"ref": "request"},
+          "required": false,
+          "description": "The request that confirmed the intent: the user's word, or a delegation when confirmed_delegated is true."
+        },
+        "confirmed_at": {
+          "type": {"value_type": "utc_time"},
+          "required": false,
+          "description": "When it was confirmed. Valid only while status is confirmed or met: it cannot be cleared and stays after an amendment."
+        },
+        "confirmed_delegated": {
+          "type": "boolean",
+          "required": false,
+          "description": "True when the Lead confirmed it under a delegation of the user, not by the user's own word."
+        },
+        "assumed_reason": {
+          "type": "string",
+          "required": false,
+          "max_bytes": 600,
+          "description": "Why the Lead proceeds without the user's confirmation. Valid only while status is assumed."
+        },
+        "lead_session": {"type": "string", "required": false, "max_bytes": 120, "description": "The session that leads the work of this intent."},
+        "lead_named_by": {"type": {"ref": "request"}, "required": false, "description": "The user's request that named the Lead."},
+        "directory": {"type": "string", "required": false, "max_bytes": 300, "description": "The task directory of the work for this intent."},
+        "notes": {
+          "type": "string",
+          "required": false,
+          "max_bytes": 4000,
+          "description": "The Lead's free text for the next Lead: the state, the next step, where things are. Replaced whole by note_intent."
+        },
+        "closed_at": {"type": {"value_type": "utc_time"}, "required": false, "description": "When the intent was closed met or retired."},
+        "closed_reason": {
+          "type": "string",
+          "required": false,
+          "max_bytes": 600,
+          "description": "Why it was closed: how the outcome was shown, or why it was retired."
+        },
+        "principles": {
+          "type": {"array": {"ref": "principle"}},
+          "required": false,
+          "description": "The principles the intent obeys; set whole by set_intent_principles."
+        },
+        "design": {
+          "type": "string",
+          "required": false,
+          "max_bytes": 300,
+          "description": "Design record path: repo-relative <owner>/<repo>:<path>[@<sha>] or absolute path."
+        },
+        "plan_design": {
+          "type": {"value_type": "sha256_hex"},
+          "required": false,
+          "description": "The digest of the design record's bytes the last accepting plan review read (mark_design_reviewed)."
+        },
+        "entry_mode": {"type": {"value_type": "intent_entry_mode"}, "required": false, "description": "SDD entry mode: requirements_first or design_first."},
+        "clarify_rounds": {
+          "type": {"array": {"struct": {"index": "integer", "round": "integer", "focus": "string"}}},
+          "required": false,
+          "description": "Optional round and focus metadata keyed by 1-based question index."
+        }
+      }
+    },
+    "principle": {
+      "description": "A want of the user that outlives one intent: a pillar, or a want under one. Record it from the requests that state it; an intent names the principles it obeys.",
+      "owner": "ontology",
+      "primary_key": {"from": "/native_key"},
+      "properties": {
+        "order_key": {
+          "type": "string",
+          "required": true,
+          "max_bytes": 40,
+          "description": "The place in the hierarchy: two-digit segments joined by a dot, such as 01 for a pillar and 01."
+        },
+        "statement": {"type": "string", "required": true, "max_bytes": 1000, "description": "The want, in the user's sense."},
+        "parent": {"type": {"ref": "principle"}, "required": false, "description": "The pillar or want this one is under; none for a pillar."},
+        "requests": {"type": {"array": {"ref": "request"}}, "required": true, "description": "The requests that state it."},
+        "status": {"type": {"value_type": "principle_status"}, "required": true, "description": "current, or retired when the user no longer wants it."},
+        "recorded_at": {"type": {"value_type": "utc_time"}, "required": true, "description": "Time of record_principle."},
+        "amended_at": {"type": {"value_type": "utc_time"}, "required": true, "description": "Time of record_principle or of the last amend_principle."},
+        "retired_at": {"type": {"value_type": "utc_time"}, "required": false, "description": "When the principle was retired."},
+        "retired_reason": {"type": "string", "required": false, "max_bytes": 600, "description": "Why it was retired."}
+      }
+    },
+    "criterion": {
+      "description": "One success criterion of an intent: a statement checkable true or false and how to check it. An intent is confirmed only with one that is not waived, and closed only when none is open or failed.",
+      "owner": "ontology",
+      "primary_key": {"from": "$action_id"},
+      "title": "statement",
+      "properties": {
+        "intent": {"type": {"ref": "intent"}, "required": true, "description": "The intent this criterion belongs to."},
+        "statement": {"type": "string", "required": true, "max_bytes": 600, "description": "What must be true, checkable as true or false."},
+        "check": {
+          "type": "string",
+          "required": true,
+          "max_bytes": 800,
+          "description": "How to check it: the command, the test, the eval with its threshold, or the real run to observe."
+        },
+        "baseline": {"type": "string", "required": false, "max_bytes": 300, "description": "For a number: its value before the work, with its source and time."},
+        "state": {"type": {"value_type": "criterion_state"}, "required": true, "description": "open (not checked yet), pass, fail, or waived by the user."},
+        "evidence": {
+          "type": "string",
+          "required": false,
+          "max_bytes": 1000,
+          "description": "What showed the state: the command and its result, or the reason of a waiver."
+        },
+        "checked_at": {"type": {"value_type": "utc_time"}, "required": false, "description": "When check_criterion last set the state."},
+        "waived_by": {"type": {"ref": "request"}, "required": false, "description": "The user's request that waived the criterion."},
+        "added_at": {"type": {"value_type": "utc_time"}, "required": true, "description": "When the criterion was added."}
+      }
+    },
+    "unit": {
+      "description": "One piece of work that ends alone (for code: one pull request), keyed by a short name. Its properties are its page (add_unit, amend_unit) and its state (the other unit actions).",
+      "owner": "ontology",
+      "implements": ["subject"],
+      "primary_key": {"from": "/native_key"},
+      "properties": {
+        "lane": {
+          "type": {"value_type": "unit_lane"},
+          "required": true,
+          "description": "small (one request of the user, one repository, class plain) or objective (part of an open intent). Never changes."
+        },
+        "class": {
+          "type": {"value_type": "unit_class"},
+          "required": true,
+          "description": "plain; contract or effect: a page review before ready, and the Lead's approval of the head before the merge or close."
+        },
+        "intent": {"type": {"ref": "intent"}, "required": false, "description": "The intent the unit serves; required in the lane objective. Never changes."},
+        "origin": {
+          "type": {"ref": "request"},
+          "required": false,
+          "description": "The current request the unit answers; required in the lane small. Never changes."
+        },
+        "objective": {
+          "type": "string",
+          "required": true,
+          "max_bytes": 2000,
+          "description": "The state after the merge, as sentences that can each be checked true or false."
+        },
+        "interface": {"type": "string", "required": false, "max_bytes": 20000, "description": "What the Lead fixes: names, forms and answers the worker keeps."},
+        "invariants": {"type": "string", "required": false, "max_bytes": 3000, "description": "What must stay true while the unit changes things."},
+        "acceptance": {
+          "type": {
+            "array": {
+              "struct": {"check": {"value_type": "nonempty_text"}, "kind": {"value_type": "acceptance_kind"}}
+            }
+          },
+          "required": false,
+          "description": "The checks: a command and its kind, fails_on_base (fails before the change) or invariant (holds before and after)."
+        },
+        "not_built": {"type": "string", "required": false, "max_bytes": 1500, "description": "What the unit must not build."},
+        "write_set": {"type": {"array": {"value_type": "write_pattern"}}, "required": false, "description": "The paths the unit may change (globs)."},
+        "read_first": {"type": {"array": "string"}, "required": false, "description": "The files the worker reads before any effect."},
+        "specs": {"type": {"array": "string"}, "required": false, "description": "The design sources the unit implements."},
+        "notes": {"type": "string", "required": false, "max_bytes": 3000, "description": "Notes for the worker."},
+        "verifier_questions": {"type": "string", "required": false, "max_bytes": 4000, "description": "The questions the verifier answers."},
+        "report": {"type": "string", "required": false, "max_bytes": 1000, "description": "What the worker's report must hold."},
+        "repository": {
+          "type": "string",
+          "required": false,
+          "max_bytes": 200,
+          "description": "owner/name; absent for a document, a measurement or an effect on the host."
+        },
+        "branch": {"type": "string", "required": false, "max_bytes": 200, "description": "The branch of the unit's pull request."},
+        "implementer": {
+          "type": {"struct": {"runtime": "string", "model": "string", "effort": "string"}},
+          "required": false,
+          "description": "Runtime, model and effort of the implementer."
+        },
+        "verifier": {
+          "type": {"struct": {"runtime": "string", "model": "string", "effort": "string"}},
+          "required": false,
+          "description": "Runtime, model and effort of the verifier."
+        },
+        "estimate_lines": {"type": "integer", "required": false, "description": "The estimate of changed lines."},
+        "depends_on": {"type": {"array": {"ref": "unit"}}, "required": false, "description": "Units that must be merged or done before this one starts."},
+        "wave": {"type": "integer", "required": false, "description": "The Lead's number of the wave the unit belongs to."},
+        "page_digest": {"type": {"value_type": "sha256_hex"}, "required": false, "description": "The digest of the page as add_unit or amend_unit left it."},
+        "state": {
+          "type": {"value_type": "unit_state"},
+          "required": true,
+          "description": "draft, ready, running, accepted, stopped, merged, done (ended without a repository) or dropped."
+        },
+        "added_at": {"type": {"value_type": "utc_time"}, "required": true, "description": "When add_unit applied."},
+        "amended_at": {
+          "type": {"value_type": "utc_time"},
+          "required": true,
+          "description": "Time of add_unit or of the last amend_unit: a review of the page or of a head counts only when it started later."
+        },
+        "ready_at": {"type": {"value_type": "utc_time"}, "required": false, "description": "When ready_unit last applied."},
+        "started_at": {"type": {"value_type": "utc_time"}, "required": false, "description": "When start_unit last applied."},
+        "ended_at": {"type": {"value_type": "utc_time"}, "required": false, "description": "When the unit stopped, merged, was closed done or dropped."},
+        "pull_request": {"type": "integer", "required": false, "description": "The number of the unit's pull request."},
+        "head": {
+          "type": {"value_type": "commit_or_digest"},
+          "required": false,
+          "description": "The head under review: a commit, or for a unit without a repository the SHA-256 of its evidence."
+        },
+        "approved_head": {
+          "type": {"value_type": "commit_or_digest"},
+          "required": false,
+          "description": "The head the Lead approved (approve_unit). Valid only while it equals head."
+        },
+        "merged_commit": {"type": {"value_type": "commit_or_digest"}, "required": false, "description": "The commit the merge made."},
+        "rounds": {
+          "type": "integer",
+          "required": true,
+          "description": "Verifier rounds so far: 0 from add_unit; the caller of record_head passes the new number."
+        },
+        "writers": {
+          "type": {"array": "string"},
+          "required": true,
+          "description": "The sessions that wrote to the unit's branch, empty from add_unit on; none of them closes a review of the unit."
+        },
+        "stop_cause": {
+          "type": "string",
+          "required": false,
+          "max_bytes": 100,
+          "description": "Why the unit stopped, a short code. Valid only while state is stopped."
+        },
+        "stop_detail": {"type": "string", "required": false, "max_bytes": 1000, "description": "The stop in words. Valid only while state is stopped."},
+        "waits_on": {
+          "type": "string",
+          "required": false,
+          "max_bytes": 300,
+          "description": "The constraint a ready unit waits on, as the dispatch pass last saw it."
+        },
+        "evidence": {
+          "type": "string",
+          "required": false,
+          "max_bytes": 1500,
+          "description": "What shows a unit without a pull request is done; its SHA-256 is the head."
+        },
+        "delivered_lines": {"type": "integer", "required": false, "description": "The changed lines delivered."},
+        "drop_reason": {"type": "string", "required": false, "max_bytes": 600, "description": "Why the unit was dropped."},
+        "kind": {
+          "type": {"value_type": "unit_kind"},
+          "required": false,
+          "description": "Unit kind: rust, typescript, python, script, schema, instructions, removal, config or import."
+        },
+        "use": {
+          "type": "string",
+          "required": false,
+          "max_bytes": 600,
+          "description": "The real run that shows the first use of the result; \"none:\" and the reason where there is none."
+        },
+        "used_at": {"type": {"value_type": "utc_time"}, "required": false, "description": "When record_use applied."},
+        "use_evidence": {"type": "string", "required": false, "max_bytes": 1000, "description": "What the run of the first use showed (record_use)."},
+        "depends_delivered": {
+          "type": {"array": {"ref": "unit"}},
+          "required": false,
+          "description": "Units whose result must be delivered, not only merged, before this one starts."
+        },
+        "deferred_by": {
+          "type": {"ref": "request"},
+          "required": false,
+          "description": "The user's request that deferred the unit (defer_unit); while it is set the unit is not made ready."
+        },
+        "approved_by": {
+          "type": {"value_type": "unit_approver"},
+          "required": false,
+          "description": "Who approved approved_head: lead (approve_unit) or policy (approve_unit_by_policy)."
+        },
+        "guarded": {
+          "type": "boolean",
+          "required": false,
+          "description": "Whether the head changes a guarded path, as record_head last said; only false lets the policy approve."
+        },
+        "plan_digest": {
+          "type": {"value_type": "sha256_hex"},
+          "required": false,
+          "description": "The digest of the unit's block of the plan as add_unit or amend_unit left it."
+        },
+        "plan_reviewed": {
+          "type": {"value_type": "sha256_hex"},
+          "required": false,
+          "description": "The plan_digest an accepting plan review read (mark_plan_reviewed)."
+        }
+      }
+    },
+    "run": {
+      "description": "One stage of one agent: who ran, on what, how long, how many tokens. start_run, then close_run.",
+      "owner": "ontology",
+      "primary_key": {"from": "$action_id"},
+      "title": "role",
+      "properties": {
+        "unit": {"type": {"ref": "unit"}, "required": false, "description": "The unit the run worked on."},
+        "intent": {"type": {"ref": "intent"}, "required": false, "description": "The intent the run worked on, for a stage outside a unit."},
+        "role": {"type": "string", "required": true, "max_bytes": 40, "description": "The stage: lead, implementer, verifier, reviewer, dispatch."},
+        "runtime": {"type": "string", "required": true, "max_bytes": 40, "description": "The CLI that ran, such as claude or codex."},
+        "model": {"type": "string", "required": true, "max_bytes": 80, "description": "The model asked for."},
+        "effort": {"type": "string", "required": false, "max_bytes": 20, "description": "The reasoning effort asked for."},
+        "account": {"type": "string", "required": false, "max_bytes": 200, "description": "The account the run used."},
+        "session": {"type": "string", "required": false, "max_bytes": 200, "description": "The session of the run."},
+        "status": {"type": {"value_type": "run_status"}, "required": true, "description": "running, or closed by close_run."},
+        "state": {"type": "string", "required": false, "max_bytes": 40, "description": "The end state the run record names."},
+        "served_by": {"type": "string", "required": false, "max_bytes": 80, "description": "The model that served, when it differs from model."},
+        "started_at": {"type": {"value_type": "utc_time"}, "required": true, "description": "When start_run applied."},
+        "ended_at": {"type": {"value_type": "utc_time"}, "required": false, "description": "When close_run applied."},
+        "input_tokens": {"type": "integer", "required": false, "description": "Input tokens not read from the cache."},
+        "cache_read_tokens": {"type": "integer", "required": false, "description": "Input tokens read from the cache."},
+        "cache_write_tokens": {"type": "integer", "required": false, "description": "Input tokens written to the cache."},
+        "output_tokens": {"type": "integer", "required": false, "description": "Output tokens."},
+        "limit": {"type": "string", "required": false, "max_bytes": 300, "description": "The usage-limit reading as the run record holds it."},
+        "record": {"type": {"value_type": "file_path"}, "required": false, "description": "The run record."},
+        "stream": {"type": {"value_type": "file_path"}, "required": false, "description": "The raw stream of the run."},
+        "running_in": {"type": {"ref": "unit"}, "required": false, "description": "The unit while the run is running; cleared by close_run."},
+        "host": {"type": {"ref": "host"}, "required": false},
+        "uses": {"type": {"ref": "account"}, "required": false},
+        "job": {"type": "string", "required": false, "max_bytes": 40},
+        "reserved_usd_micros": {"type": "integer", "required": false},
+        "settled_usd_micros": {"type": "integer", "required": false},
+        "days": {
+          "type": {
+            "array": {
+              "struct": {
+                "day": "string",
+                "messages": "integer",
+                "usd_micros": "integer",
+                "refusals": "integer",
+                "file_reads": "integer",
+                "file_writes": "integer",
+                "store_reads": "integer",
+                "store_writes": "integer"
+              }
+            }
+          },
+          "required": false
+        },
+        "refusals": {"type": "integer", "required": false},
+        "measured_at": {"type": {"value_type": "utc_time"}, "required": false}
+      }
+    },
+    "finding": {
+      "description": "Something that should change the system, keyed by its detector and signature. Open it, see it again, plan it into a unit or an intent, dismiss or close it.",
+      "owner": "ontology",
+      "implements": ["subject"],
+      "primary_key": {"from": "/native_key"},
+      "properties": {
+        "kind": {"type": {"value_type": "finding_kind"}, "required": true, "description": "incident, lesson, drift, security, note or bottleneck."},
+        "detector": {"type": "string", "required": true, "max_bytes": 60, "description": "What found it: a check, a command or an agent's role."},
+        "summary": {"type": "string", "required": true, "max_bytes": 600, "description": "What should change, in a sentence or two."},
+        "evidence": {"type": "string", "required": false, "max_bytes": 2000, "description": "The last evidence: output, a path and line, a record."},
+        "severity": {"type": {"value_type": "finding_severity"}, "required": true, "description": "info, act (plan it) or urgent (act now)."},
+        "state": {"type": {"value_type": "finding_state"}, "required": true, "description": "open, planned (into a unit or an intent), dismissed or closed."},
+        "first_seen_at": {"type": {"value_type": "utc_time"}, "required": true, "description": "When open_finding applied."},
+        "last_seen_at": {"type": {"value_type": "utc_time"}, "required": true, "description": "When it was last opened, seen again or reopened."},
+        "unit": {"type": {"ref": "unit"}, "required": false, "description": "The unit it was planned into."},
+        "intent": {"type": {"ref": "intent"}, "required": false, "description": "The intent it was planned into."},
+        "subject": {
+          "type": {"ref": "subject"},
+          "required": false,
+          "description": "What the finding is about (open_finding, see_finding_again, reopen_finding); may name no object."
+        },
+        "reason": {"type": "string", "required": false, "max_bytes": 600, "description": "Why it was dismissed or closed."},
+        "ended_at": {"type": {"value_type": "utc_time"}, "required": false, "description": "When it was dismissed or closed."},
+        "prevented_by": {"type": "string", "required": false, "max_bytes": 300, "description": "What prevents the lesson from coming back (close_finding)."}
+      }
+    },
+    "host": {
+      "description": "A tailnet node that runs work: local, the host of the store; a key of the policy's hosts; or a node a Lead declares. Its machine groups the nodes of one computer.",
+      "owner": "ontology",
+      "implements": ["subject"],
+      "primary_key": {"from": "/native_key"},
+      "title": "node",
+      "properties": {
+        "node": {"type": "string", "required": true, "max_bytes": 200},
+        "machine": {"type": "string", "required": true, "max_bytes": 100},
+        "declared_at": {"type": {"value_type": "utc_time"}, "required": true},
+        "answers": {"type": "boolean", "required": false},
+        "free": {"type": "boolean", "required": false},
+        "observed_at": {"type": {"value_type": "utc_time"}, "required": false},
+        "seen_at": {"type": {"value_type": "utc_time"}, "required": false},
+        "cpus": {"type": "integer", "required": false},
+        "load_x100": {"type": "integer", "required": false},
+        "available_mb": {"type": "integer", "required": false}
+      }
+    },
+    "account": {
+      "description": "An account of a runtime, keyed by the last path component of its directory: the allowance its newest run reports, or one the user states (specs/ap/resource.md).",
+      "owner": "ontology",
+      "primary_key": {"from": "/native_key"},
+      "properties": {
+        "runtime": {"type": "string", "required": false, "max_bytes": 40},
+        "limit": {"type": "string", "required": false, "max_bytes": 300},
+        "limit_at": {"type": {"value_type": "utc_time"}, "required": false},
+        "limit_run": {"type": {"ref": "run"}, "required": false},
+        "observed_at": {"type": {"value_type": "utc_time"}, "required": false},
+        "allowance": {"type": "string", "required": false, "max_bytes": 300},
+        "allowance_at": {"type": {"value_type": "utc_time"}, "required": false},
+        "allowance_by": {"type": {"ref": "request"}, "required": false}
+      }
+    }
+  },
+  "link_types": {
+    "install_target": {
+      "from": "install",
+      "via": "target",
+      "to": "installed_artifact",
+      "cardinality": "many_to_one",
+      "names": {"forward": "install_target", "reverse": "installs"}
+    },
+    "install_running_target": {
+      "from": "install",
+      "via": "running_in",
+      "to": "installed_artifact",
+      "cardinality": "many_to_one",
+      "names": {"forward": "install_running_target", "reverse": "running_installs"}
+    },
+    "install_review": {
+      "from": "install",
+      "via": "review",
+      "to": "review",
+      "cardinality": "many_to_one",
+      "names": {"forward": "install_review", "reverse": "review_installs"}
+    },
+    "install_reviews": {
+      "from": "install",
+      "via": "reviews",
+      "to": "review",
+      "cardinality": "many_to_many",
+      "names": {"forward": "install_reviews", "reverse": "range_installs"}
+    },
+    "install_rolls_back": {
+      "from": "install",
+      "via": "rolls_back",
+      "to": "install",
+      "cardinality": "many_to_one",
+      "names": {"forward": "install_rolls_back", "reverse": "rolled_back_by"}
+    },
+    "request_intent": {
+      "from": "request",
+      "via": "intent",
+      "to": "intent",
+      "cardinality": "many_to_one",
+      "names": {"forward": "request_intent", "reverse": "intent_requests"}
+    },
+    "intent_origin": {
+      "from": "intent",
+      "via": "origin",
+      "to": "request",
+      "cardinality": "many_to_one",
+      "names": {"forward": "intent_origin", "reverse": "request_started_intents"}
+    },
+    "criterion_intent": {
+      "from": "criterion",
+      "via": "intent",
+      "to": "intent",
+      "cardinality": "many_to_one",
+      "names": {"forward": "criterion_intent", "reverse": "intent_criteria"}
+    },
+    "request_supersedes": {
+      "from": "request",
+      "via": "supersedes",
+      "to": "request",
+      "cardinality": "many_to_one",
+      "names": {"forward": "request_supersedes", "reverse": "request_successors"}
+    },
+    "intent_confirmed_by": {
+      "from": "intent",
+      "via": "confirmed_by",
+      "to": "request",
+      "cardinality": "many_to_one",
+      "names": {"forward": "intent_confirmed_by", "reverse": "request_confirmed_intents"}
+    },
+    "intent_lead_named_by": {
+      "from": "intent",
+      "via": "lead_named_by",
+      "to": "request",
+      "cardinality": "many_to_one",
+      "names": {"forward": "intent_lead_named_by", "reverse": "request_named_leads"}
+    },
+    "criterion_waived_by": {
+      "from": "criterion",
+      "via": "waived_by",
+      "to": "request",
+      "cardinality": "many_to_one",
+      "names": {"forward": "criterion_waived_by", "reverse": "request_waived_criteria"}
+    },
+    "unit_intent": {
+      "from": "unit",
+      "via": "intent",
+      "to": "intent",
+      "cardinality": "many_to_one",
+      "names": {"forward": "unit_intent", "reverse": "intent_units"}
+    },
+    "unit_origin": {
+      "from": "unit",
+      "via": "origin",
+      "to": "request",
+      "cardinality": "many_to_one",
+      "names": {"forward": "unit_origin", "reverse": "request_units"}
+    },
+    "unit_depends_on": {
+      "from": "unit",
+      "via": "depends_on",
+      "to": "unit",
+      "cardinality": "many_to_many",
+      "names": {"forward": "unit_depends_on", "reverse": "unit_dependents"}
+    },
+    "review_unit": {
+      "from": "review",
+      "via": "unit",
+      "to": "unit",
+      "cardinality": "many_to_one",
+      "names": {"forward": "review_unit", "reverse": "unit_reviews"}
+    },
+    "review_intent": {
+      "from": "review",
+      "via": "intent",
+      "to": "intent",
+      "cardinality": "many_to_one",
+      "names": {"forward": "review_intent", "reverse": "intent_reviews"}
+    },
+    "review_carried_from": {
+      "from": "review",
+      "via": "carried_from",
+      "to": "review",
+      "cardinality": "many_to_one",
+      "names": {"forward": "review_carried_from", "reverse": "review_carries"}
+    },
+    "run_unit": {"from": "run", "via": "unit", "to": "unit", "cardinality": "many_to_one", "names": {"forward": "run_unit", "reverse": "unit_runs"}},
+    "run_intent": {"from": "run", "via": "intent", "to": "intent", "cardinality": "many_to_one", "names": {"forward": "run_intent", "reverse": "intent_runs"}},
+    "run_running_in": {
+      "from": "run",
+      "via": "running_in",
+      "to": "unit",
+      "cardinality": "many_to_one",
+      "names": {"forward": "run_running_in", "reverse": "unit_running_runs"}
+    },
+    "finding_unit": {
+      "from": "finding",
+      "via": "unit",
+      "to": "unit",
+      "cardinality": "many_to_one",
+      "names": {"forward": "finding_unit", "reverse": "unit_findings"}
+    },
+    "finding_intent": {
+      "from": "finding",
+      "via": "intent",
+      "to": "intent",
+      "cardinality": "many_to_one",
+      "names": {"forward": "finding_intent", "reverse": "intent_findings"}
+    },
+    "hold_unit": {"from": "hold", "via": "unit", "to": "unit", "cardinality": "many_to_one", "names": {"forward": "hold_unit", "reverse": "unit_holds"}},
+    "hold_intent": {
+      "from": "hold",
+      "via": "intent",
+      "to": "intent",
+      "cardinality": "many_to_one",
+      "names": {"forward": "hold_intent", "reverse": "intent_holds"}
+    },
+    "request_unit": {
+      "from": "request",
+      "via": "unit",
+      "to": "unit",
+      "cardinality": "many_to_one",
+      "names": {"forward": "request_unit", "reverse": "unit_requests"}
+    },
+    "request_finding": {
+      "from": "request",
+      "via": "finding",
+      "to": "finding",
+      "cardinality": "many_to_one",
+      "names": {"forward": "request_finding", "reverse": "finding_requests"}
+    },
+    "hold_subject": {
+      "from": "hold",
+      "via": "subject",
+      "to": "subject",
+      "cardinality": "many_to_one",
+      "names": {"forward": "hold_subject", "reverse": "subject_holds"}
+    },
+    "finding_subject": {
+      "from": "finding",
+      "via": "subject",
+      "to": "subject",
+      "cardinality": "many_to_one",
+      "names": {"forward": "finding_subject", "reverse": "subject_findings"}
+    },
+    "request_subject": {
+      "from": "request",
+      "via": "subject",
+      "to": "subject",
+      "cardinality": "many_to_one",
+      "names": {"forward": "request_subject", "reverse": "subject_requests"}
+    },
+    "principle_parent": {
+      "from": "principle",
+      "via": "parent",
+      "to": "principle",
+      "cardinality": "many_to_one",
+      "names": {"forward": "principle_parent", "reverse": "principle_children"}
+    },
+    "principle_requests": {
+      "from": "principle",
+      "via": "requests",
+      "to": "request",
+      "cardinality": "many_to_many",
+      "names": {"forward": "principle_requests", "reverse": "request_principles"}
+    },
+    "intent_principles": {
+      "from": "intent",
+      "via": "principles",
+      "to": "principle",
+      "cardinality": "many_to_many",
+      "names": {"forward": "intent_principles", "reverse": "principle_intents"}
+    },
+    "run_host": {"from": "run", "via": "host", "to": "host", "cardinality": "many_to_one", "names": {"forward": "run_host", "reverse": "host_runs"}},
+    "run_account": {
+      "from": "run",
+      "via": "uses",
+      "to": "account",
+      "cardinality": "many_to_one",
+      "names": {"forward": "run_account", "reverse": "account_runs"}
+    },
+    "install_host": {
+      "from": "install",
+      "via": "host",
+      "to": "host",
+      "cardinality": "many_to_one",
+      "names": {"forward": "install_host", "reverse": "host_installs"}
+    },
+    "account_limit_run": {
+      "from": "account",
+      "via": "limit_run",
+      "to": "run",
+      "cardinality": "many_to_one",
+      "names": {"forward": "account_limit_run", "reverse": "run_account_limits"}
+    },
+    "account_allowance_by": {
+      "from": "account",
+      "via": "allowance_by",
+      "to": "request",
+      "cardinality": "many_to_one",
+      "names": {"forward": "account_allowance_by", "reverse": "request_allowances"}
+    }
+  },
+  "action_types": {
+    "set_hold": {
+      "description": "Record a hold on a subject (intent, unit, finding or host).",
+      "parameters": {
+        "subject": {"type": {"ref": "subject"}, "required": true},
+        "effect": {"type": "string", "required": true, "max_bytes": 300},
+        "until": {"type": "string", "required": true, "max_bytes": 300},
+        "scope": {"type": "string", "required": false, "max_bytes": 200}
+      },
+      "submission_criteria": [
+        {"code": "unknown_subject", "message": "Name an existing subject (intent, unit, finding or host).", "all": [{"exists": "$subject"}]},
+        {
+          "code": "duplicate_active_hold",
+          "message": "Lift the existing active hold on this effect first.",
+          "none": [{"linked": {"from": "$subject", "link": "subject_holds", "where": {"all": [{"eq": ["effect", "$effect"]}, {"eq": ["status", "active"]}]}}}]
+        }
+      ],
+      "rules": [
+        {
+          "create_object": "hold",
+          "set": {"subject": "$subject", "effect": "$effect", "until": "$until", "scope": "$scope", "status": "active", "set_at": "$now"}
+        }
+      ]
+    },
+    "lift_hold": {
+      "description": "Lift hold (a hold reference); reason explains why its condition is satisfied. Actions take the full Id from search; view arguments take the native key.",
+      "parameters": {"hold": {"type": {"ref": "hold"}, "required": true}, "reason": {"type": "string", "required": false, "max_bytes": 300}},
+      "submission_criteria": [{"code": "hold_not_active", "message": "Read hold and choose one whose status is active.", "all": [{"eq": ["$hold.status", "active"]}]}],
+      "rules": [{"modify_object": "hold", "set": {"status": "lifted", "lift_reason": "$reason"}}]
+    },
+    "start_install": {
+      "description": "Start one install attempt on an existing installed file, before any installer runs.",
+      "parameters": {
+        "target": {"type": {"ref": "installed_artifact"}, "required": true},
+        "kind": {"type": {"value_type": "install_kind"}, "required": true},
+        "repository": {"type": "string", "required": true, "max_bytes": 200},
+        "commit": {"type": {"value_type": "commit_or_digest"}, "required": true},
+        "attempt": {"type": "integer", "required": true},
+        "from": {"type": {"value_type": "commit_or_digest"}, "required": true},
+        "by": {"type": "string", "required": true, "max_bytes": 200},
+        "head": {"type": {"value_type": "commit_or_digest"}, "required": false},
+        "review": {"type": {"ref": "review"}, "required": false},
+        "reviews": {"type": {"array": {"ref": "review"}}, "required": false},
+        "past": {"type": "string", "required": false, "max_bytes": 2049},
+        "reason": {"type": "string", "required": false, "max_bytes": 400},
+        "from_sha256": {"type": {"value_type": "sha256_hex"}, "required": false},
+        "rolls_back": {"type": {"ref": "install"}, "required": false},
+        "host": {"type": {"ref": "host"}, "required": false}
+      },
+      "submission_criteria": [
+        {"code": "unknown_target", "message": "Choose an existing installed file.", "all": [{"exists": "$target"}]},
+        {
+          "code": "install_running",
+          "message": "Close the running install attempt of this target.",
+          "none": [{"linked": {"from": "$target", "link": "running_installs"}}]
+        },
+        {
+          "code": "review_not_accepting",
+          "message": "A forward attempt needs the closed accepting packet review of exactly head in repository.",
+          "any": [
+            {"eq": ["$kind", "rollback"]},
+            {
+              "all": [
+                {"present": "$review"},
+                {"present": "$head"},
+                {"exists": "$review"},
+                {"eq": ["$review.status", "closed"]},
+                {"present": "$review.verdict"},
+                {"eq": ["$review.verdict", "accept"]},
+                {"eq": ["$review.kind", "packet"]},
+                {"present": "$review.repository"},
+                {"eq": ["$review.repository", "$repository"]},
+                {"eq": ["$review.head", "$head"]}
+              ]
+            }
+          ]
+        },
+        {
+          "code": "unknown_rolled_back",
+          "message": "Supply an existing install attempt or omit rolls_back.",
+          "any": [{"none": [{"present": "$rolls_back"}]}, {"all": [{"present": "$rolls_back"}, {"exists": "$rolls_back"}]}]
+        }
+      ],
+      "rules": [
+        {
+          "create_object": "install",
+          "set": {
+            "target": "$target",
+            "kind": "$kind",
+            "repository": "$repository",
+            "commit": "$commit",
+            "attempt": "$attempt",
+            "from": "$from",
+            "by": "$by",
+            "head": "$head",
+            "review": "$review",
+            "reviews": "$reviews",
+            "past": "$past",
+            "reason": "$reason",
+            "from_sha256": "$from_sha256",
+            "rolls_back": "$rolls_back",
+            "status": "running",
+            "started_at": "$now",
+            "running_in": "$target",
+            "host": "$host"
+          }
+        }
+      ]
+    },
+    "close_install": {
+      "description": "Close a running install attempt after a read of its target.",
+      "parameters": {
+        "install": {"type": {"ref": "install"}, "required": true},
+        "outcome": {"type": {"value_type": "install_outcome"}, "required": true},
+        "to": {"type": "string", "required": true, "max_bytes": 200},
+        "rollback_binary": {"type": {"value_type": "file_path"}, "required": false, "max_bytes": 400},
+        "rollback_content": {"type": {"value_type": "file_path"}, "required": false, "max_bytes": 400},
+        "code": {"type": "string", "required": false, "max_bytes": 100}
+      },
+      "submission_criteria": [
+        {
+          "code": "install_not_running",
+          "message": "Choose a running install attempt.",
+          "all": [{"exists": "$install"}, {"eq": ["$install.status", "running"]}]
+        }
+      ],
+      "rules": [
+        {
+          "modify_object": "install",
+          "set": {
+            "outcome": "$outcome",
+            "to": "$to",
+            "rollback_binary": "$rollback_binary",
+            "rollback_content": "$rollback_content",
+            "code": "$code",
+            "status": "closed",
+            "closed_at": "$now"
+          }
+        },
+        {"clear_reference": {"object_type": "install", "property": "running_in"}}
+      ]
+    },
+    "revoke_review": {
+      "description": "Revoke the acceptance of a closed review; no reader of a closed review finds it again.",
+      "parameters": {"review": {"type": {"ref": "review"}, "required": true}, "reason": {"type": "string", "required": true, "max_bytes": 100}},
+      "submission_criteria": [{"code": "review_not_closed", "message": "Choose a closed review.", "all": [{"exists": "$review"}, {"eq": ["$review.status", "closed"]}]}],
+      "rules": [{"modify_object": "review", "set": {"status": "revoked", "revoked_at": "$now", "revoke_reason": "$reason"}}]
+    },
+    "record_request": {
+      "description": "Record one message of the user that orders, decides, prefers, corrects, stops, answers or delegates, in the user's own words. It starts current and unrouted; then route it to an intent (route_request, draft_intent) or set it aside.",
+      "parameters": {
+        "words": {"type": "string", "required": true, "max_bytes": 24000},
+        "words_verified": {"type": "boolean", "required": true},
+        "truncated": {"type": "boolean", "required": false},
+        "record": {"type": "string", "required": false, "max_bytes": 400},
+        "reading": {"type": "string", "required": true, "max_bytes": 1000},
+        "kind": {"type": {"value_type": "request_kind"}, "required": true},
+        "topic": {"type": "string", "required": true, "max_bytes": 120},
+        "said_at": {"type": {"value_type": "utc_time"}, "required": true},
+        "session": {"type": "string", "required": false, "max_bytes": 120},
+        "runtime": {"type": "string", "required": false, "max_bytes": 40}
+      },
+      "submission_criteria": [
+        {"code": "words_empty", "message": "Give the user's words; an empty text is no message.", "all": [{"ne": ["$words", ""]}]},
+        {
+          "code": "said_in_the_future",
+          "message": "said_at is after now: give the UTC time the user said it. A local time written with Z can lie in the future.",
+          "all": [{"le": ["$said_at", "$now"]}]
+        }
+      ],
+      "rules": [
+        {
+          "create_object": "request",
+          "set": {
+            "words": "$words",
+            "words_verified": "$words_verified",
+            "truncated": "$truncated",
+            "record": "$record",
+            "reading": "$reading",
+            "kind": "$kind",
+            "topic": "$topic",
+            "said_at": "$said_at",
+            "session": "$session",
+            "runtime": "$runtime",
+            "status": "current",
+            "route": "unrouted",
+            "recorded_at": "$now"
+          }
+        }
+      ]
+    },
+    "supersede_request": {
+      "description": "Correct a current request: it becomes superseded and a new current, unrouted request carries the corrected words. A request that confirmed an intent is corrected after amend_intent of that intent, which clears the confirmation.",
+      "parameters": {
+        "request": {"type": {"ref": "request"}, "required": true},
+        "words": {"type": "string", "required": true, "max_bytes": 24000},
+        "words_verified": {"type": "boolean", "required": true},
+        "truncated": {"type": "boolean", "required": false},
+        "record": {"type": "string", "required": false, "max_bytes": 400},
+        "reading": {"type": "string", "required": true, "max_bytes": 1000},
+        "kind": {"type": {"value_type": "request_kind"}, "required": true},
+        "topic": {"type": "string", "required": true, "max_bytes": 120},
+        "said_at": {"type": {"value_type": "utc_time"}, "required": true},
+        "session": {"type": "string", "required": false, "max_bytes": 120},
+        "runtime": {"type": "string", "required": false, "max_bytes": 40}
+      },
+      "submission_criteria": [
+        {
+          "code": "request_not_current",
+          "message": "Name a current request; a superseded one was replaced: use the request that supersedes it.",
+          "all": [{"exists": "$request"}, {"eq": ["$request.status", "current"]}]
+        },
+        {"code": "words_empty", "message": "Give the user's words; an empty text is no message.", "all": [{"ne": ["$words", ""]}]},
+        {
+          "code": "said_in_the_future",
+          "message": "said_at is after now: give the UTC time the user said it. A local time written with Z can lie in the future.",
+          "all": [{"le": ["$said_at", "$now"]}]
+        },
+        {
+          "code": "request_confirms_an_intent",
+          "message": "This request confirmed an intent: amend_intent of that intent first (it clears the confirmation), then act on the request.",
+          "none": [{"linked": {"from": "$request", "link": "request_confirmed_intents"}}]
+        }
+      ],
+      "rules": [
+        {"modify_object": "request", "set": {"status": "superseded"}},
+        {
+          "create_object": "request",
+          "set": {
+            "words": "$words",
+            "words_verified": "$words_verified",
+            "truncated": "$truncated",
+            "record": "$record",
+            "reading": "$reading",
+            "kind": "$kind",
+            "topic": "$topic",
+            "said_at": "$said_at",
+            "session": "$session",
+            "runtime": "$runtime",
+            "status": "current",
+            "route": "unrouted",
+            "recorded_at": "$now",
+            "supersedes": "$request"
+          }
+        }
+      ]
+    },
+    "route_request": {
+      "description": "Route a current request to its subject (an intent, a unit, a finding or a host). Only a request routed to an intent confirms it, names its Lead or waives one of its criteria.",
+      "parameters": {"request": {"type": {"ref": "request"}, "required": true}, "subject": {"type": {"ref": "subject"}, "required": true}},
+      "submission_criteria": [
+        {
+          "code": "request_not_current",
+          "message": "Name a current request; a superseded one was replaced: use the request that supersedes it.",
+          "all": [{"exists": "$request"}, {"eq": ["$request.status", "current"]}]
+        },
+        {
+          "code": "unknown_subject",
+          "message": "Name an existing subject (search intent, unit, finding or host), or draft an intent with draft_intent from this request.",
+          "all": [{"exists": "$subject"}]
+        },
+        {
+          "code": "request_confirms_an_intent",
+          "message": "This request confirmed an intent: amend_intent of that intent first (it clears the confirmation), then act on the request.",
+          "none": [{"linked": {"from": "$request", "link": "request_confirmed_intents"}}]
+        }
+      ],
+      "rules": [
+        {"modify_object": "request", "set": {"route": "subject", "subject": "$subject", "routed_at": "$now"}},
+        {"clear_reference": {"object_type": "request", "property": "intent"}},
+        {"clear_reference": {"object_type": "request", "property": "unit"}},
+        {"clear_reference": {"object_type": "request", "property": "finding"}}
+      ]
+    },
+    "set_request_aside": {
+      "description": "Set a current request aside: it is part of no intent (a remark, a question answered at once). Give the reason; the references of its route are cleared.",
+      "parameters": {"request": {"type": {"ref": "request"}, "required": true}, "reason": {"type": "string", "required": true, "max_bytes": 600}},
+      "submission_criteria": [
+        {
+          "code": "request_not_current",
+          "message": "Name a current request; a superseded one was replaced: use the request that supersedes it.",
+          "all": [{"exists": "$request"}, {"eq": ["$request.status", "current"]}]
+        },
+        {"code": "reason_empty", "message": "Give the reason in words.", "all": [{"ne": ["$reason", ""]}]},
+        {
+          "code": "request_confirms_an_intent",
+          "message": "This request confirmed an intent: amend_intent of that intent first (it clears the confirmation), then act on the request.",
+          "none": [{"linked": {"from": "$request", "link": "request_confirmed_intents"}}]
+        }
+      ],
+      "rules": [
+        {"modify_object": "request", "set": {"route": "aside", "route_reason": "$reason", "routed_at": "$now"}},
+        {"clear_reference": {"object_type": "request", "property": "intent"}},
+        {"clear_reference": {"object_type": "request", "property": "unit"}},
+        {"clear_reference": {"object_type": "request", "property": "finding"}},
+        {"clear_reference": {"object_type": "request", "property": "subject"}}
+      ]
+    },
+    "end_delegation": {
+      "description": "The user ends a delegation: the delegation becomes superseded and confirm_intent_delegated refuses it from then on; the intents it confirmed keep it. stopped_by is the user's later word that ended it.",
+      "parameters": {"request": {"type": {"ref": "request"}, "required": true}, "stopped_by": {"type": {"ref": "request"}, "required": true}},
+      "submission_criteria": [
+        {
+          "code": "not_a_delegation",
+          "message": "Name a current request of kind delegation; a delegation the user ended is superseded.",
+          "all": [{"exists": "$request"}, {"eq": ["$request.status", "current"]}, {"eq": ["$request.kind", "delegation"]}]
+        },
+        {
+          "code": "by_not_the_users_word",
+          "message": "stopped_by must be a current request of kind order, decision, correction or stop: record the user's word that ends the delegation.",
+          "all": [
+            {"exists": "$stopped_by"},
+            {"eq": ["$stopped_by.status", "current"]},
+            {"in": ["$stopped_by.kind", ["order", "decision", "correction", "stop"]]}
+          ]
+        },
+        {
+          "code": "by_not_later",
+          "message": "stopped_by must be said after the delegation it ends.",
+          "all": [{"exists": "$request"}, {"exists": "$stopped_by"}, {"gt": ["$stopped_by.said_at", "$request.said_at"]}]
+        }
+      ],
+      "rules": [{"modify_object": "request", "target": "$request", "set": {"status": "superseded"}}]
+    },
+    "draft_intent": {
+      "description": "Draft an intent from the request that started it; that request is routed to it. The key is the native key of the parameter intent (lower-case letters, digits and -, at most 60 bytes); a used key is refused by the engine (revision_conflict).",
+      "parameters": {
+        "intent": {"type": {"ref": "intent"}, "required": true},
+        "outcome": {"type": "string", "required": true, "max_bytes": 1200},
+        "first_user": {"type": "string", "required": true, "max_bytes": 600},
+        "origin": {"type": {"ref": "request"}, "required": true},
+        "why": {"type": "string", "required": false, "max_bytes": 800},
+        "not_included": {"type": "string", "required": false, "max_bytes": 800},
+        "constraints": {"type": "string", "required": false, "max_bytes": 800},
+        "questions": {
+          "type": {
+            "array": {
+              "struct": {"question": {"value_type": "nonempty_text"}, "default": {"value_type": "nonempty_text"}, "answer": "string"}
+            }
+          },
+          "required": false
+        },
+        "directory": {"type": "string", "required": false, "max_bytes": 300},
+        "entry_mode": {"type": {"value_type": "intent_entry_mode"}, "required": false},
+        "clarify_rounds": {
+          "type": {"array": {"struct": {"index": "integer", "round": "integer", "focus": "string"}}},
+          "required": false
+        }
+      },
+      "submission_criteria": [
+        {
+          "code": "origin_not_current",
+          "message": "Name a current request as origin; record the message first (record_request).",
+          "all": [{"exists": "$origin"}, {"eq": ["$origin.status", "current"]}]
+        },
+        {
+          "code": "origin_confirms_an_intent",
+          "message": "That request confirmed an intent; record the message that starts this intent as its own request.",
+          "none": [{"linked": {"from": "$origin", "link": "request_confirmed_intents"}}]
+        },
+        {"code": "outcome_empty", "message": "State the outcome: what is true when the intent is met.", "all": [{"ne": ["$outcome", ""]}]},
+        {
+          "code": "first_user_empty",
+          "message": "Name who or what uses the result first and the real run that shows it.",
+          "all": [{"ne": ["$first_user", ""]}]
+        }
+      ],
+      "rules": [
+        {
+          "create_object": "intent",
+          "set": {
+            "outcome": "$outcome",
+            "first_user": "$first_user",
+            "origin": "$origin",
+            "why": "$why",
+            "not_included": "$not_included",
+            "constraints": "$constraints",
+            "questions": "$questions",
+            "directory": "$directory",
+            "status": "draft",
+            "amended_at": "$now",
+            "entry_mode": "$entry_mode",
+            "clarify_rounds": "$clarify_rounds"
+          }
+        },
+        {"modify_object": "request", "set": {"route": "intent", "intent": "$intent", "routed_at": "$now"}}
+      ]
+    },
+    "amend_intent": {
+      "description": "Change the substance of an open intent: a member given replaces its value, one not given keeps it. The intent returns to draft and its confirmation is cleared: the user confirms it again.",
+      "parameters": {
+        "intent": {"type": {"ref": "intent"}, "required": true},
+        "outcome": {"type": "string", "required": false, "max_bytes": 1200},
+        "first_user": {"type": "string", "required": false, "max_bytes": 600},
+        "why": {"type": "string", "required": false, "max_bytes": 800},
+        "not_included": {"type": "string", "required": false, "max_bytes": 800},
+        "constraints": {"type": "string", "required": false, "max_bytes": 800},
+        "questions": {
+          "type": {
+            "array": {
+              "struct": {"question": {"value_type": "nonempty_text"}, "default": {"value_type": "nonempty_text"}, "answer": "string"}
+            }
+          },
+          "required": false
+        },
+        "directory": {"type": "string", "required": false, "max_bytes": 300},
+        "entry_mode": {"type": {"value_type": "intent_entry_mode"}, "required": false},
+        "clarify_rounds": {
+          "type": {"array": {"struct": {"index": "integer", "round": "integer", "focus": "string"}}},
+          "required": false
+        }
+      },
+      "submission_criteria": [
+        {
+          "code": "intent_closed",
+          "message": "Name an intent that exists and is neither met nor retired; for new work draft a new intent.",
+          "all": [{"exists": "$intent"}, {"none": [{"in": ["$intent.status", ["met", "retired"]]}]}]
+        },
+        {
+          "code": "outcome_empty",
+          "message": "An outcome given is not empty; omit it to keep the outcome.",
+          "none": [{"all": [{"present": "$outcome"}, {"eq": ["$outcome", ""]}]}]
+        },
+        {
+          "code": "first_user_empty",
+          "message": "A first_user given is not empty; omit it to keep it.",
+          "none": [{"all": [{"present": "$first_user"}, {"eq": ["$first_user", ""]}]}]
+        }
+      ],
+      "rules": [
+        {
+          "modify_object": "intent",
+          "set": {
+            "outcome": "$outcome",
+            "first_user": "$first_user",
+            "why": "$why",
+            "not_included": "$not_included",
+            "constraints": "$constraints",
+            "questions": "$questions",
+            "directory": "$directory",
+            "status": "draft",
+            "amended_at": "$now",
+            "confirmed_delegated": false,
+            "entry_mode": "$entry_mode",
+            "clarify_rounds": "$clarify_rounds"
+          }
+        },
+        {"clear_reference": {"object_type": "intent", "property": "confirmed_by"}}
+      ]
+    },
+    "answer_questions": {
+      "description": "Record the user's answers to an open intent's questions, by the user's word routed to it. The intent keeps its status and its confirmation.",
+      "parameters": {
+        "intent": {"type": {"ref": "intent"}, "required": true},
+        "questions": {
+          "type": {
+            "array": {
+              "struct": {"question": {"value_type": "nonempty_text"}, "default": {"value_type": "nonempty_text"}, "answer": "string"}
+            }
+          },
+          "required": true
+        },
+        "by": {"type": {"ref": "request"}, "required": true}
+      },
+      "submission_criteria": [
+        {
+          "code": "intent_closed",
+          "message": "Name an intent that exists and is neither met nor retired; for new work draft a new intent.",
+          "all": [{"exists": "$intent"}, {"none": [{"in": ["$intent.status", ["met", "retired"]]}]}]
+        },
+        {
+          "code": "by_not_the_users_word",
+          "message": "by must be a current request of kind order, decision or answer: the user's own word.",
+          "all": [{"exists": "$by"}, {"eq": ["$by.status", "current"]}, {"in": ["$by.kind", ["order", "decision", "answer"]]}]
+        },
+        {
+          "code": "by_not_routed_here",
+          "message": "Route the request to this intent first (route_request), then answer with it.",
+          "all": [
+            {"exists": "$by"},
+            {
+              "any": [
+                {
+                  "all": [{"eq": ["$by.route", "intent"]}, {"present": "$by.intent"}, {"eq": ["$by.intent", "$intent"]}]
+                },
+                {
+                  "all": [{"eq": ["$by.route", "subject"]}, {"present": "$by.subject"}, {"eq": ["$by.subject", "$intent"]}]
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "rules": [{"modify_object": "intent", "set": {"questions": "$questions"}}]
+    },
+    "note_intent": {
+      "description": "Replace the Lead's notes of an open intent for the next Lead; nothing else changes.",
+      "parameters": {"intent": {"type": {"ref": "intent"}, "required": true}, "notes": {"type": "string", "required": true, "max_bytes": 4000}},
+      "submission_criteria": [
+        {
+          "code": "intent_closed",
+          "message": "Name an intent that exists and is neither met nor retired; for new work draft a new intent.",
+          "all": [{"exists": "$intent"}, {"none": [{"in": ["$intent.status", ["met", "retired"]]}]}]
+        }
+      ],
+      "rules": [{"modify_object": "intent", "set": {"notes": "$notes"}}]
+    },
+    "name_design": {
+      "description": "Set an open intent's design path (repo-relative <owner>/<repo>:<path>[@<sha>] or absolute path) without changing status.",
+      "parameters": {"intent": {"type": {"ref": "intent"}, "required": true}, "design": {"type": "string", "required": true, "max_bytes": 300}},
+      "submission_criteria": [
+        {
+          "code": "intent_closed",
+          "message": "Name an intent that exists and is neither met nor retired; for new work draft a new intent.",
+          "all": [{"exists": "$intent"}, {"none": [{"in": ["$intent.status", ["met", "retired"]]}]}]
+        },
+        {"code": "design_empty", "message": "Give the path of the design record.", "all": [{"ne": ["$design", ""]}]}
+      ],
+      "rules": [{"modify_object": "intent", "set": {"design": "$design"}}]
+    },
+    "name_lead": {
+      "description": "Record the session that leads an open intent, named by the user's request routed to it.",
+      "parameters": {
+        "intent": {"type": {"ref": "intent"}, "required": true},
+        "session": {"type": "string", "required": true, "max_bytes": 120},
+        "by": {"type": {"ref": "request"}, "required": true}
+      },
+      "submission_criteria": [
+        {
+          "code": "intent_closed",
+          "message": "Name an intent that exists and is neither met nor retired; for new work draft a new intent.",
+          "all": [{"exists": "$intent"}, {"none": [{"in": ["$intent.status", ["met", "retired"]]}]}]
+        },
+        {
+          "code": "by_not_the_users_word",
+          "message": "by must be a current request of kind order, decision or delegation: the user's word that names the Lead.",
+          "all": [{"exists": "$by"}, {"eq": ["$by.status", "current"]}, {"in": ["$by.kind", ["order", "decision", "delegation"]]}]
+        },
+        {
+          "code": "by_not_routed_here",
+          "message": "Route the request to this intent first (route_request), then name the Lead with it.",
+          "all": [
+            {"exists": "$by"},
+            {
+              "any": [
+                {
+                  "all": [{"eq": ["$by.route", "intent"]}, {"present": "$by.intent"}, {"eq": ["$by.intent", "$intent"]}]
+                },
+                {
+                  "all": [{"eq": ["$by.route", "subject"]}, {"present": "$by.subject"}, {"eq": ["$by.subject", "$intent"]}]
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "rules": [{"modify_object": "intent", "set": {"lead_session": "$session", "lead_named_by": "$by"}}]
+    },
+    "assume_intent": {
+      "description": "The Lead proceeds on a draft intent without the user's confirmation, giving the reason; only an actor with the role lead. The user can still confirm or amend it.",
+      "parameters": {"intent": {"type": {"ref": "intent"}, "required": true}, "reason": {"type": "string", "required": true, "max_bytes": 600}},
+      "submission_criteria": [
+        {
+          "code": "intent_not_draft",
+          "message": "Only a draft intent is assumed; amend_intent returns an intent to draft.",
+          "all": [{"exists": "$intent"}, {"eq": ["$intent.status", "draft"]}]
+        },
+        {
+          "code": "not_the_lead",
+          "message": "Only the Lead does this: apply it with the role lead (ONT_ROLE=lead or the request member role).",
+          "all": [{"actor": {"role": "lead"}}]
+        },
+        {"code": "reason_empty", "message": "Give the reason in words.", "all": [{"ne": ["$reason", ""]}]}
+      ],
+      "rules": [{"modify_object": "intent", "set": {"status": "assumed", "assumed_reason": "$reason"}}]
+    },
+    "confirm_intent": {
+      "description": "Confirm a draft or assumed intent by the user's word: a current order, decision or answer routed to it and said after its last amendment. The intent needs a criterion that is not waived.",
+      "parameters": {"intent": {"type": {"ref": "intent"}, "required": true}, "by": {"type": {"ref": "request"}, "required": true}},
+      "submission_criteria": [
+        {
+          "code": "intent_not_open",
+          "message": "Only a draft or assumed intent is confirmed; a confirmed one is amended first, a closed one stays closed.",
+          "all": [{"exists": "$intent"}, {"in": ["$intent.status", ["draft", "assumed"]]}]
+        },
+        {
+          "code": "by_not_the_users_word",
+          "message": "by must be a current request of kind order, decision or answer: the user's own word.",
+          "all": [{"exists": "$by"}, {"eq": ["$by.status", "current"]}, {"in": ["$by.kind", ["order", "decision", "answer"]]}]
+        },
+        {
+          "code": "by_not_routed_here",
+          "message": "Route the request to this intent first (route_request), then confirm with it.",
+          "all": [
+            {"exists": "$by"},
+            {
+              "any": [
+                {
+                  "all": [{"eq": ["$by.route", "intent"]}, {"present": "$by.intent"}, {"eq": ["$by.intent", "$intent"]}]
+                },
+                {
+                  "all": [{"eq": ["$by.route", "subject"]}, {"present": "$by.subject"}, {"eq": ["$by.subject", "$intent"]}]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "code": "by_older_than_amendment",
+          "message": "The request was said before the last amendment: the user confirms the intent as it now stands, with a later message.",
+          "all": [{"exists": "$by"}, {"exists": "$intent"}, {"gt": ["$by.said_at", "$intent.amended_at"]}]
+        },
+        {
+          "code": "no_criterion",
+          "message": "Add a success criterion first (add_criterion): an intent is confirmed only with one that is not waived.",
+          "all": [{"linked": {"from": "$intent", "link": "intent_criteria", "where": {"all": [{"ne": ["state", "waived"]}]}}}]
+        }
+      ],
+      "rules": [{"modify_object": "intent", "set": {"status": "confirmed", "confirmed_by": "$by", "confirmed_at": "$now", "confirmed_delegated": false}}]
+    },
+    "confirm_intent_delegated": {
+      "description": "The Lead confirms a draft or assumed intent under a current delegation of the user. Route the delegation or set it aside BEFORE its first use: after it, neither is possible. The reason stays in the action log.",
+      "parameters": {
+        "intent": {"type": {"ref": "intent"}, "required": true},
+        "delegation": {"type": {"ref": "request"}, "required": true},
+        "reason": {"type": "string", "required": true, "max_bytes": 600}
+      },
+      "submission_criteria": [
+        {
+          "code": "intent_not_open",
+          "message": "Only a draft or assumed intent is confirmed; a confirmed one is amended first, a closed one stays closed.",
+          "all": [{"exists": "$intent"}, {"in": ["$intent.status", ["draft", "assumed"]]}]
+        },
+        {
+          "code": "not_the_lead",
+          "message": "Only the Lead does this: apply it with the role lead (ONT_ROLE=lead or the request member role).",
+          "all": [{"actor": {"role": "lead"}}]
+        },
+        {
+          "code": "not_a_delegation",
+          "message": "Name a current request of kind delegation; a delegation the user ended is superseded.",
+          "all": [{"exists": "$delegation"}, {"eq": ["$delegation.status", "current"]}, {"eq": ["$delegation.kind", "delegation"]}]
+        },
+        {"code": "reason_empty", "message": "Give the reason in words.", "all": [{"ne": ["$reason", ""]}]},
+        {
+          "code": "no_criterion",
+          "message": "Add a success criterion first (add_criterion): an intent is confirmed only with one that is not waived.",
+          "all": [{"linked": {"from": "$intent", "link": "intent_criteria", "where": {"all": [{"ne": ["state", "waived"]}]}}}]
+        }
+      ],
+      "rules": [
+        {
+          "modify_object": "intent",
+          "set": {"status": "confirmed", "confirmed_by": "$delegation", "confirmed_at": "$now", "confirmed_delegated": true}
+        }
+      ]
+    },
+    "close_intent": {
+      "description": "Close a confirmed intent as met once every criterion passed or is waived.",
+      "parameters": {"intent": {"type": {"ref": "intent"}, "required": true}, "reason": {"type": "string", "required": true, "max_bytes": 600}},
+      "submission_criteria": [
+        {
+          "code": "intent_not_confirmed",
+          "message": "Only a confirmed intent closes as met: have it confirmed first.",
+          "all": [{"exists": "$intent"}, {"eq": ["$intent.status", "confirmed"]}]
+        },
+        {
+          "code": "criterion_not_passed",
+          "message": "Check each open or failed criterion until it passes (check_criterion), or have the user waive it.",
+          "none": [{"linked": {"from": "$intent", "link": "intent_criteria", "where": {"all": [{"in": ["state", ["open", "fail"]]}]}}}]
+        },
+        {
+          "code": "unit_not_ended",
+          "message": "Every unit of the intent is merged, done or dropped first: end or drop the others.",
+          "none": [{"linked": {"from": "$intent", "link": "intent_units", "where": {"none": [{"in": ["state", ["merged", "done", "dropped"]]}]}}}]
+        }
+      ],
+      "rules": [{"modify_object": "intent", "set": {"status": "met", "closed_at": "$now", "closed_reason": "$reason"}}]
+    },
+    "retire_intent": {
+      "description": "Retire an intent that is neither met nor retired: the user no longer wants it, or another intent replaces it.",
+      "parameters": {"intent": {"type": {"ref": "intent"}, "required": true}, "reason": {"type": "string", "required": true, "max_bytes": 600}},
+      "submission_criteria": [
+        {
+          "code": "intent_closed",
+          "message": "Name an intent that exists and is neither met nor retired; for new work draft a new intent.",
+          "all": [{"exists": "$intent"}, {"none": [{"in": ["$intent.status", ["met", "retired"]]}]}]
+        },
+        {"code": "reason_empty", "message": "Give the reason in words.", "all": [{"ne": ["$reason", ""]}]}
+      ],
+      "rules": [{"modify_object": "intent", "set": {"status": "retired", "closed_at": "$now", "closed_reason": "$reason"}}]
+    },
+    "add_criterion": {
+      "description": "Add a success criterion to an open intent: a statement checkable true or false and the check that shows it. It starts open.",
+      "parameters": {
+        "intent": {"type": {"ref": "intent"}, "required": true},
+        "statement": {"type": "string", "required": true, "max_bytes": 600},
+        "check": {"type": "string", "required": true, "max_bytes": 800},
+        "baseline": {"type": "string", "required": false, "max_bytes": 300}
+      },
+      "submission_criteria": [
+        {
+          "code": "intent_closed",
+          "message": "Name an intent that exists and is neither met nor retired; for new work draft a new intent.",
+          "all": [{"exists": "$intent"}, {"none": [{"in": ["$intent.status", ["met", "retired"]]}]}]
+        },
+        {"code": "statement_empty", "message": "State what must be true.", "all": [{"ne": ["$statement", ""]}]},
+        {"code": "check_empty", "message": "Say how the statement is checked.", "all": [{"ne": ["$check", ""]}]}
+      ],
+      "rules": [
+        {
+          "create_object": "criterion",
+          "set": {"intent": "$intent", "statement": "$statement", "check": "$check", "baseline": "$baseline", "state": "open", "added_at": "$now"}
+        }
+      ]
+    },
+    "check_criterion": {
+      "description": "Record the result of a criterion's check: pass or fail, with the evidence. A later check replaces it.",
+      "parameters": {
+        "criterion": {"type": {"ref": "criterion"}, "required": true},
+        "state": {"type": {"value_type": "criterion_state"}, "required": true},
+        "evidence": {"type": "string", "required": true, "max_bytes": 1000}
+      },
+      "submission_criteria": [
+        {
+          "code": "state_not_a_result",
+          "message": "state is pass or fail; a criterion is waived only by waive_criterion.",
+          "all": [{"in": ["$state", ["pass", "fail"]]}]
+        },
+        {"code": "evidence_empty", "message": "Give the evidence: the command and its result.", "all": [{"ne": ["$evidence", ""]}]},
+        {
+          "code": "criterion_waived",
+          "message": "Name an existing criterion that is not waived; a waived criterion keeps its state.",
+          "all": [{"exists": "$criterion"}, {"ne": ["$criterion.state", "waived"]}]
+        }
+      ],
+      "rules": [{"modify_object": "criterion", "set": {"state": "$state", "evidence": "$evidence", "checked_at": "$now"}}]
+    },
+    "waive_criterion": {
+      "description": "The user waives a criterion: name the user's request, routed to the criterion's intent, that says so, and the reason. The reason becomes the evidence.",
+      "parameters": {
+        "criterion": {"type": {"ref": "criterion"}, "required": true},
+        "by": {"type": {"ref": "request"}, "required": true},
+        "reason": {"type": "string", "required": true, "max_bytes": 1000}
+      },
+      "submission_criteria": [
+        {
+          "code": "by_not_the_users_word",
+          "message": "by must be a current request of kind decision, order or answer: the user's own word.",
+          "all": [{"exists": "$by"}, {"eq": ["$by.status", "current"]}, {"in": ["$by.kind", ["decision", "order", "answer"]]}]
+        },
+        {
+          "code": "by_not_routed_here",
+          "message": "Route the request to the criterion's intent first (route_request), then waive with it.",
+          "all": [
+            {"exists": "$by"},
+            {"exists": "$criterion"},
+            {
+              "any": [
+                {
+                  "all": [{"eq": ["$by.route", "intent"]}, {"present": "$by.intent"}, {"eq": ["$by.intent", "$criterion.intent"]}]
+                },
+                {
+                  "all": [{"eq": ["$by.route", "subject"]}, {"present": "$by.subject"}, {"eq": ["$by.subject", "$criterion.intent"]}]
+                }
+              ]
+            }
+          ]
+        },
+        {"code": "reason_empty", "message": "Give the reason in words.", "all": [{"ne": ["$reason", ""]}]}
+      ],
+      "rules": [{"modify_object": "criterion", "set": {"state": "waived", "waived_by": "$by", "evidence": "$reason"}}]
+    },
+    "add_unit": {
+      "description": "Add a draft unit with its page. The key is the native key of the parameter unit; a used key is refused by the engine (revision_conflict).",
+      "parameters": {
+        "unit": {"type": {"ref": "unit"}, "required": true},
+        "lane": {"type": {"value_type": "unit_lane"}, "required": true},
+        "class": {"type": {"value_type": "unit_class"}, "required": true},
+        "intent": {"type": {"ref": "intent"}, "required": false},
+        "origin": {"type": {"ref": "request"}, "required": false},
+        "objective": {"type": "string", "required": true, "max_bytes": 2000},
+        "interface": {"type": "string", "required": false, "max_bytes": 20000},
+        "invariants": {"type": "string", "required": false, "max_bytes": 3000},
+        "acceptance": {
+          "type": {
+            "array": {
+              "struct": {"check": {"value_type": "nonempty_text"}, "kind": {"value_type": "acceptance_kind"}}
+            }
+          },
+          "required": false
+        },
+        "not_built": {"type": "string", "required": false, "max_bytes": 1500},
+        "write_set": {"type": {"array": {"value_type": "write_pattern"}}, "required": false},
+        "read_first": {"type": {"array": "string"}, "required": false},
+        "specs": {"type": {"array": "string"}, "required": false},
+        "notes": {"type": "string", "required": false, "max_bytes": 3000},
+        "verifier_questions": {"type": "string", "required": false, "max_bytes": 4000},
+        "report": {"type": "string", "required": false, "max_bytes": 1000},
+        "repository": {"type": "string", "required": false, "max_bytes": 200},
+        "branch": {"type": "string", "required": false, "max_bytes": 200},
+        "implementer": {"type": {"struct": {"runtime": "string", "model": "string", "effort": "string"}}, "required": false},
+        "verifier": {"type": {"struct": {"runtime": "string", "model": "string", "effort": "string"}}, "required": false},
+        "estimate_lines": {"type": "integer", "required": false},
+        "depends_on": {"type": {"array": {"ref": "unit"}}, "required": false},
+        "wave": {"type": "integer", "required": false},
+        "page_digest": {"type": {"value_type": "sha256_hex"}, "required": false},
+        "kind": {"type": {"value_type": "unit_kind"}, "required": false},
+        "use": {"type": "string", "required": false, "max_bytes": 600},
+        "depends_delivered": {"type": {"array": {"ref": "unit"}}, "required": false},
+        "plan_digest": {"type": {"value_type": "sha256_hex"}, "required": false}
+      },
+      "submission_criteria": [
+        {
+          "code": "intent_required",
+          "message": "A unit of the lane objective names its intent.",
+          "none": [{"all": [{"eq": ["$lane", "objective"]}, {"none": [{"present": "$intent"}]}]}]
+        },
+        {
+          "code": "intent_not_open_for_units",
+          "message": "The unit's intent must be confirmed or assumed: confirm it (confirm_intent) or let the Lead assume it (assume_intent).",
+          "none": [
+            {
+              "all": [
+                {"eq": ["$lane", "objective"]},
+                {"present": "$intent"},
+                {
+                  "none": [{"all": [{"exists": "$intent"}, {"in": ["$intent.status", ["confirmed", "assumed"]]}]}]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "code": "origin_required",
+          "message": "A unit of the lane small names the request it answers in origin.",
+          "none": [{"all": [{"eq": ["$lane", "small"]}, {"none": [{"present": "$origin"}]}]}]
+        },
+        {
+          "code": "origin_not_current",
+          "message": "Name a current request as origin; a superseded one was replaced.",
+          "none": [
+            {
+              "all": [{"eq": ["$lane", "small"]}, {"present": "$origin"}, {"none": [{"all": [{"exists": "$origin"}, {"eq": ["$origin.status", "current"]}]}]}]
+            }
+          ]
+        },
+        {
+          "code": "small_must_be_plain",
+          "message": "A unit of the lane small is of class plain; a contract or an effect goes through an intent.",
+          "none": [{"all": [{"eq": ["$lane", "small"]}, {"ne": ["$class", "plain"]}]}]
+        },
+        {
+          "code": "small_needs_one_repository_and_a_write_set",
+          "message": "A unit of the lane small names its repository and a nonempty write_set.",
+          "none": [
+            {
+              "all": [
+                {"eq": ["$lane", "small"]},
+                {
+                  "none": [{"all": [{"present": "$repository"}, {"ne": ["$repository", ""]}, {"present": "$write_set"}, {"ne": ["$write_set", []]}]}]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "code": "request_has_a_live_unit",
+          "message": "Another unit answers this request and has not ended: amend that unit, or drop it first.",
+          "none": [
+            {
+              "all": [
+                {"eq": ["$lane", "small"]},
+                {"present": "$origin"},
+                {
+                  "linked": {"from": "$origin", "link": "request_units", "where": {"none": [{"in": ["state", ["merged", "done", "dropped"]]}]}}
+                }
+              ]
+            }
+          ]
+        },
+        {"code": "objective_empty", "message": "State the objective: the state after the merge.", "all": [{"ne": ["$objective", ""]}]},
+        {
+          "code": "depends_on_itself",
+          "message": "Remove the unit itself from depends_on.",
+          "none": [{"all": [{"present": "$depends_on"}, {"in": ["$unit", "$depends_on"]}]}]
+        }
+      ],
+      "rules": [
+        {
+          "create_object": "unit",
+          "set": {
+            "lane": "$lane",
+            "class": "$class",
+            "intent": "$intent",
+            "origin": "$origin",
+            "objective": "$objective",
+            "interface": "$interface",
+            "invariants": "$invariants",
+            "acceptance": "$acceptance",
+            "not_built": "$not_built",
+            "write_set": "$write_set",
+            "read_first": "$read_first",
+            "specs": "$specs",
+            "notes": "$notes",
+            "verifier_questions": "$verifier_questions",
+            "report": "$report",
+            "repository": "$repository",
+            "branch": "$branch",
+            "implementer": "$implementer",
+            "verifier": "$verifier",
+            "estimate_lines": "$estimate_lines",
+            "depends_on": "$depends_on",
+            "wave": "$wave",
+            "page_digest": "$page_digest",
+            "kind": "$kind",
+            "use": "$use",
+            "depends_delivered": "$depends_delivered",
+            "plan_digest": "$plan_digest",
+            "state": "draft",
+            "rounds": 0,
+            "writers": [],
+            "added_at": "$now",
+            "amended_at": "$now"
+          }
+        }
+      ]
+    },
+    "amend_unit": {
+      "description": "Change the page of a draft, ready or stopped unit: a member given replaces its value, one not given keeps it. The unit returns to draft; its lane, intent and origin never change.",
+      "parameters": {
+        "unit": {"type": {"ref": "unit"}, "required": true},
+        "class": {"type": {"value_type": "unit_class"}, "required": false},
+        "objective": {"type": "string", "required": false, "max_bytes": 2000},
+        "interface": {"type": "string", "required": false, "max_bytes": 20000},
+        "invariants": {"type": "string", "required": false, "max_bytes": 3000},
+        "acceptance": {
+          "type": {
+            "array": {
+              "struct": {"check": {"value_type": "nonempty_text"}, "kind": {"value_type": "acceptance_kind"}}
+            }
+          },
+          "required": false
+        },
+        "not_built": {"type": "string", "required": false, "max_bytes": 1500},
+        "write_set": {"type": {"array": {"value_type": "write_pattern"}}, "required": false},
+        "read_first": {"type": {"array": "string"}, "required": false},
+        "specs": {"type": {"array": "string"}, "required": false},
+        "notes": {"type": "string", "required": false, "max_bytes": 3000},
+        "verifier_questions": {"type": "string", "required": false, "max_bytes": 4000},
+        "report": {"type": "string", "required": false, "max_bytes": 1000},
+        "repository": {"type": "string", "required": false, "max_bytes": 200},
+        "branch": {"type": "string", "required": false, "max_bytes": 200},
+        "implementer": {"type": {"struct": {"runtime": "string", "model": "string", "effort": "string"}}, "required": false},
+        "verifier": {"type": {"struct": {"runtime": "string", "model": "string", "effort": "string"}}, "required": false},
+        "estimate_lines": {"type": "integer", "required": false},
+        "depends_on": {"type": {"array": {"ref": "unit"}}, "required": false},
+        "wave": {"type": "integer", "required": false},
+        "page_digest": {"type": {"value_type": "sha256_hex"}, "required": true},
+        "kind": {"type": {"value_type": "unit_kind"}, "required": false},
+        "use": {"type": "string", "required": false, "max_bytes": 600},
+        "depends_delivered": {"type": {"array": {"ref": "unit"}}, "required": false},
+        "plan_digest": {"type": {"value_type": "sha256_hex"}, "required": false}
+      },
+      "submission_criteria": [
+        {
+          "code": "unit_not_amendable",
+          "message": "Only a draft, ready or stopped unit is amended; stop a running one first (stop_unit).",
+          "all": [{"exists": "$unit"}, {"in": ["$unit.state", ["draft", "ready", "stopped"]]}]
+        },
+        {
+          "code": "objective_empty",
+          "message": "State the objective: the state after the merge.",
+          "none": [{"all": [{"present": "$objective"}, {"eq": ["$objective", ""]}]}]
+        },
+        {
+          "code": "small_must_be_plain",
+          "message": "A unit of the lane small is of class plain; a contract or an effect goes through an intent.",
+          "none": [{"all": [{"exists": "$unit"}, {"eq": ["$unit.lane", "small"]}, {"present": "$class"}, {"ne": ["$class", "plain"]}]}]
+        },
+        {
+          "code": "depends_on_itself",
+          "message": "Remove the unit itself from depends_on.",
+          "none": [{"all": [{"present": "$depends_on"}, {"in": ["$unit", "$depends_on"]}]}]
+        }
+      ],
+      "rules": [
+        {
+          "modify_object": "unit",
+          "set": {
+            "class": "$class",
+            "objective": "$objective",
+            "interface": "$interface",
+            "invariants": "$invariants",
+            "acceptance": "$acceptance",
+            "not_built": "$not_built",
+            "write_set": "$write_set",
+            "read_first": "$read_first",
+            "specs": "$specs",
+            "notes": "$notes",
+            "verifier_questions": "$verifier_questions",
+            "report": "$report",
+            "repository": "$repository",
+            "branch": "$branch",
+            "implementer": "$implementer",
+            "verifier": "$verifier",
+            "estimate_lines": "$estimate_lines",
+            "depends_on": "$depends_on",
+            "wave": "$wave",
+            "page_digest": "$page_digest",
+            "kind": "$kind",
+            "use": "$use",
+            "depends_delivered": "$depends_delivered",
+            "plan_digest": "$plan_digest",
+            "state": "draft",
+            "amended_at": "$now"
+          }
+        }
+      ]
+    },
+    "ready_unit": {
+      "description": "A draft unit becomes ready: its page is complete and reviewed.",
+      "parameters": {
+        "unit": {"type": {"ref": "unit"}, "required": true},
+        "intent": {"type": {"ref": "intent"}, "required": false},
+        "page_digest": {"type": {"value_type": "sha256_hex"}, "required": false}
+      },
+      "submission_criteria": [
+        {"code": "unit_not_draft", "message": "Choose a draft unit.", "all": [{"exists": "$unit"}, {"in": ["$unit.state", ["draft"]]}]},
+        {
+          "code": "write_set_missing",
+          "message": "Give the unit a nonempty write_set (amend_unit).",
+          "all": [{"exists": "$unit"}, {"present": "$unit.write_set"}, {"ne": ["$unit.write_set", []]}]
+        },
+        {
+          "code": "acceptance_missing",
+          "message": "Give the unit at least one acceptance check (amend_unit).",
+          "all": [{"exists": "$unit"}, {"present": "$unit.acceptance"}, {"ne": ["$unit.acceptance", []]}]
+        },
+        {
+          "code": "tiers_missing",
+          "message": "Give the unit an implementer and a verifier (amend_unit).",
+          "all": [{"exists": "$unit"}, {"present": "$unit.implementer"}, {"present": "$unit.verifier"}]
+        },
+        {
+          "code": "dependency_dropped",
+          "message": "A unit of depends_on was dropped: amend depends_on, or drop this unit.",
+          "none": [{"linked": {"from": "$unit", "link": "unit_depends_on", "where": {"all": [{"eq": ["state", "dropped"]}]}}}]
+        },
+        {
+          "code": "intent_not_open_for_units",
+          "message": "The unit's intent must be confirmed or assumed: confirm it (confirm_intent) or let the Lead assume it (assume_intent).",
+          "none": [
+            {
+              "all": [
+                {"exists": "$unit"},
+                {"eq": ["$unit.lane", "objective"]},
+                {"present": "$intent"},
+                {
+                  "none": [{"all": [{"exists": "$intent"}, {"in": ["$intent.status", ["confirmed", "assumed"]]}]}]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "code": "intent_differs",
+          "message": "Give the unit's own intent, or none in the lane small.",
+          "none": [
+            {
+              "all": [{"present": "$intent"}, {"none": [{"all": [{"exists": "$unit"}, {"present": "$unit.intent"}, {"eq": ["$unit.intent", "$intent"]}]}]}]
+            }
+          ]
+        },
+        {
+          "code": "intent_parameter_required",
+          "message": "A unit of the lane objective names its intent in the parameter intent.",
+          "none": [{"all": [{"exists": "$unit"}, {"eq": ["$unit.lane", "objective"]}, {"none": [{"present": "$intent"}]}]}]
+        },
+        {
+          "code": "plan_not_reviewed",
+          "message": "No accepting plan review counts for this unit's plan as it stands: run ap unit review with the intent.",
+          "none": [
+            {
+              "all": [
+                {"exists": "$unit"},
+                {"eq": ["$unit.lane", "objective"]},
+                {"present": "$intent"},
+                {
+                  "none": [
+                    {
+                      "any": [
+                        {
+                          "all": [{"present": "$unit.plan_digest"}, {"present": "$unit.plan_reviewed"}, {"eq": ["$unit.plan_reviewed", "$unit.plan_digest"]}]
+                        },
+                        {
+                          "all": [
+                            {"none": [{"present": "$unit.plan_digest"}]},
+                            {
+                              "linked": {
+                                "from": "$intent",
+                                "link": "intent_reviews",
+                                "where": {
+                                  "all": [{"eq": ["kind", "plan"]}, {"eq": ["status", "closed"]}, {"eq": ["verdict", "accept"]}, {"gt": ["started_at", "$unit.added_at"]}]
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "code": "page_digest_differs",
+          "message": "Give the digest the unit stores, or amend the unit (amend_unit stores the digest of its page).",
+          "none": [
+            {
+              "all": [{"present": "$page_digest"}, {"exists": "$unit"}, {"present": "$unit.page_digest"}, {"ne": ["$page_digest", "$unit.page_digest"]}]
+            }
+          ]
+        },
+        {
+          "code": "page_not_reviewed",
+          "message": "Review the page first: a review of kind page of the unit, closed accept, whose head is the page_digest the unit stores.",
+          "none": [
+            {
+              "all": [
+                {"exists": "$unit"},
+                {"in": ["$unit.class", ["contract", "effect"]]},
+                {
+                  "none": [
+                    {
+                      "linked": {
+                        "from": "$unit",
+                        "link": "unit_reviews",
+                        "where": {
+                          "all": [
+                            {"eq": ["kind", "page"]},
+                            {"eq": ["status", "closed"]},
+                            {"eq": ["verdict", "accept"]},
+                            {"present": "$unit.page_digest"},
+                            {"eq": ["head", "$unit.page_digest"]}
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "code": "deferred",
+          "message": "The user deferred the unit: undefer it first (undefer_unit).",
+          "none": [{"all": [{"exists": "$unit"}, {"present": "$unit.deferred_by"}]}]
+        }
+      ],
+      "rules": [{"modify_object": "unit", "set": {"state": "ready", "ready_at": "$now"}}]
+    },
+    "mark_plan_reviewed": {
+      "description": "Mark the unit's block of the plan as read by an accepting plan review of its intent: plan_reviewed becomes the digest of the block the review read. Any state; nothing else changes.",
+      "parameters": {
+        "unit": {"type": {"ref": "unit"}, "required": true},
+        "review": {"type": {"ref": "review"}, "required": true},
+        "digest": {"type": {"value_type": "sha256_hex"}, "required": true}
+      },
+      "submission_criteria": [
+        {
+          "code": "review_not_accepting",
+          "message": "Give a review of kind plan, closed with the verdict accept.",
+          "all": [
+            {"exists": "$review"},
+            {"eq": ["$review.kind", "plan"]},
+            {"eq": ["$review.status", "closed"]},
+            {"present": "$review.verdict"},
+            {"eq": ["$review.verdict", "accept"]}
+          ]
+        },
+        {
+          "code": "review_of_another_intent",
+          "message": "Give a plan review of the unit's own intent.",
+          "all": [
+            {"exists": "$review"},
+            {"exists": "$unit"},
+            {"present": "$review.intent"},
+            {"present": "$unit.intent"},
+            {"eq": ["$review.intent", "$unit.intent"]}
+          ]
+        }
+      ],
+      "rules": [{"modify_object": "unit", "set": {"plan_reviewed": "$digest"}}]
+    },
+    "mark_design_reviewed": {
+      "description": "Mark the intent's design record as read by an accepting plan review of the intent: plan_design becomes the digest of the bytes the review read. Any state; nothing else changes.",
+      "parameters": {
+        "intent": {"type": {"ref": "intent"}, "required": true},
+        "review": {"type": {"ref": "review"}, "required": true},
+        "digest": {"type": {"value_type": "sha256_hex"}, "required": true}
+      },
+      "submission_criteria": [
+        {
+          "code": "review_not_accepting",
+          "message": "Give a review of kind plan, closed with the verdict accept.",
+          "all": [
+            {"exists": "$review"},
+            {"eq": ["$review.kind", "plan"]},
+            {"eq": ["$review.status", "closed"]},
+            {"present": "$review.verdict"},
+            {"eq": ["$review.verdict", "accept"]}
+          ]
+        },
+        {
+          "code": "review_of_another_intent",
+          "message": "Give a plan review of this intent.",
+          "all": [{"exists": "$review"}, {"present": "$review.intent"}, {"eq": ["$review.intent", "$intent"]}]
+        }
+      ],
+      "rules": [{"modify_object": "intent", "set": {"plan_design": "$digest"}}]
+    },
+    "defer_unit": {
+      "description": "Defer a draft, ready or stopped unit by the user's word: it returns to draft and is not made ready until undefer_unit.",
+      "parameters": {"unit": {"type": {"ref": "unit"}, "required": true}, "by": {"type": {"ref": "request"}, "required": true}},
+      "submission_criteria": [
+        {
+          "code": "unit_not_deferrable",
+          "message": "Only a draft, ready or stopped unit is deferred; stop a running one first (stop_unit).",
+          "all": [{"exists": "$unit"}, {"in": ["$unit.state", ["draft", "ready", "stopped"]]}]
+        },
+        {
+          "code": "by_not_the_users_word",
+          "message": "by must be a current request of kind decision, order or answer: the user's own word.",
+          "all": [{"exists": "$by"}, {"eq": ["$by.status", "current"]}, {"in": ["$by.kind", ["decision", "order", "answer"]]}]
+        }
+      ],
+      "rules": [{"modify_object": "unit", "set": {"deferred_by": "$by", "state": "draft"}}]
+    },
+    "undefer_unit": {
+      "description": "Lift the deferral of a unit by the user's word: ready_unit admits it again.",
+      "parameters": {"unit": {"type": {"ref": "unit"}, "required": true}, "by": {"type": {"ref": "request"}, "required": true}},
+      "submission_criteria": [
+        {
+          "code": "by_not_the_users_word",
+          "message": "by must be a current request of kind decision, order or answer: the user's own word.",
+          "all": [{"exists": "$by"}, {"eq": ["$by.status", "current"]}, {"in": ["$by.kind", ["decision", "order", "answer"]]}]
+        }
+      ],
+      "rules": [{"clear_reference": {"object_type": "unit", "property": "deferred_by"}}]
+    },
+    "start_unit": {
+      "description": "A ready unit starts running: its dependencies are merged or done and no hold names it or its intent.",
+      "parameters": {"unit": {"type": {"ref": "unit"}, "required": true}, "intent": {"type": {"ref": "intent"}, "required": false}},
+      "submission_criteria": [
+        {"code": "unit_not_ready", "message": "Choose a ready unit (ready_unit).", "all": [{"exists": "$unit"}, {"in": ["$unit.state", ["ready"]]}]},
+        {
+          "code": "intent_differs",
+          "message": "Give the unit's own intent, or none in the lane small.",
+          "none": [
+            {
+              "all": [{"present": "$intent"}, {"none": [{"all": [{"exists": "$unit"}, {"present": "$unit.intent"}, {"eq": ["$unit.intent", "$intent"]}]}]}]
+            }
+          ]
+        },
+        {
+          "code": "intent_parameter_required",
+          "message": "A unit of the lane objective names its intent in the parameter intent.",
+          "none": [{"all": [{"exists": "$unit"}, {"eq": ["$unit.lane", "objective"]}, {"none": [{"present": "$intent"}]}]}]
+        },
+        {
+          "code": "intent_not_open_for_units",
+          "message": "The unit's intent must be confirmed or assumed: confirm it (confirm_intent) or let the Lead assume it (assume_intent).",
+          "none": [
+            {
+              "all": [
+                {"exists": "$unit"},
+                {"eq": ["$unit.lane", "objective"]},
+                {"present": "$intent"},
+                {
+                  "none": [{"all": [{"exists": "$intent"}, {"in": ["$intent.status", ["confirmed", "assumed"]]}]}]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "code": "dependency_not_merged",
+          "message": "Wait until every unit of depends_on is merged or done.",
+          "none": [{"linked": {"from": "$unit", "link": "unit_depends_on", "where": {"none": [{"in": ["state", ["merged", "done"]]}]}}}]
+        },
+        {
+          "code": "held",
+          "message": "An active hold names this unit or its intent: wait for its condition, then lift_hold.",
+          "none": [
+            {
+              "linked": {"from": "$unit", "link": "subject_holds", "where": {"all": [{"eq": ["status", "active"]}]}}
+            },
+            {
+              "all": [{"present": "$intent"}, {"linked": {"from": "$intent", "link": "subject_holds", "where": {"all": [{"eq": ["status", "active"]}]}}}]
+            }
+          ]
+        },
+        {
+          "code": "intent_not_confirmed",
+          "message": "A unit of class contract or effect enters running only under a confirmed intent: have the user confirm it.",
+          "none": [
+            {
+              "all": [
+                {"exists": "$unit"},
+                {"in": ["$unit.class", ["contract", "effect"]]},
+                {"present": "$intent"},
+                {"none": [{"all": [{"exists": "$intent"}, {"eq": ["$intent.status", "confirmed"]}]}]}
+              ]
+            }
+          ]
+        }
+      ],
+      "rules": [{"modify_object": "unit", "set": {"state": "running", "started_at": "$now"}}]
+    },
+    "record_head": {
+      "description": "Record the head of a running or stopped unit, with the whole list of writers and the new number of rounds.",
+      "parameters": {
+        "unit": {"type": {"ref": "unit"}, "required": true},
+        "head": {"type": {"value_type": "commit_or_digest"}, "required": true},
+        "writers": {"type": {"array": "string"}, "required": true},
+        "pull_request": {"type": "integer", "required": false},
+        "rounds": {"type": "integer", "required": false},
+        "delivered_lines": {"type": "integer", "required": false},
+        "guarded": {"type": "boolean", "required": false}
+      },
+      "submission_criteria": [
+        {
+          "code": "unit_not_running",
+          "message": "Choose a running or stopped unit.",
+          "all": [{"exists": "$unit"}, {"in": ["$unit.state", ["running", "stopped"]]}]
+        }
+      ],
+      "rules": [
+        {
+          "modify_object": "unit",
+          "set": {
+            "head": "$head",
+            "writers": "$writers",
+            "pull_request": "$pull_request",
+            "rounds": "$rounds",
+            "delivered_lines": "$delivered_lines",
+            "guarded": "$guarded"
+          }
+        }
+      ]
+    },
+    "stop_unit": {
+      "description": "A running unit stops, with a cause; resume_unit takes it up on the same page, amend_unit changes the page.",
+      "parameters": {
+        "unit": {"type": {"ref": "unit"}, "required": true},
+        "cause": {"type": "string", "required": true, "max_bytes": 100},
+        "detail": {"type": "string", "required": false, "max_bytes": 1000}
+      },
+      "submission_criteria": [
+        {"code": "unit_not_running", "message": "Choose a running unit.", "all": [{"exists": "$unit"}, {"in": ["$unit.state", ["running"]]}]},
+        {"code": "cause_empty", "message": "Give the cause.", "all": [{"ne": ["$cause", ""]}]}
+      ],
+      "rules": [{"modify_object": "unit", "set": {"state": "stopped", "stop_cause": "$cause", "stop_detail": "$detail", "ended_at": "$now"}}]
+    },
+    "resume_unit": {
+      "description": "A stopped unit runs again on the same page. An amended page goes through ready_unit and start_unit instead.",
+      "parameters": {"unit": {"type": {"ref": "unit"}, "required": true}, "intent": {"type": {"ref": "intent"}, "required": false}},
+      "submission_criteria": [
+        {"code": "unit_not_stopped", "message": "Choose a stopped unit.", "all": [{"exists": "$unit"}, {"in": ["$unit.state", ["stopped"]]}]},
+        {
+          "code": "intent_differs",
+          "message": "Give the unit's own intent, or none in the lane small.",
+          "none": [
+            {
+              "all": [{"present": "$intent"}, {"none": [{"all": [{"exists": "$unit"}, {"present": "$unit.intent"}, {"eq": ["$unit.intent", "$intent"]}]}]}]
+            }
+          ]
+        },
+        {
+          "code": "intent_parameter_required",
+          "message": "A unit of the lane objective names its intent in the parameter intent.",
+          "none": [{"all": [{"exists": "$unit"}, {"eq": ["$unit.lane", "objective"]}, {"none": [{"present": "$intent"}]}]}]
+        },
+        {
+          "code": "held",
+          "message": "An active hold names this unit or its intent: wait for its condition, then lift_hold.",
+          "none": [
+            {
+              "linked": {"from": "$unit", "link": "subject_holds", "where": {"all": [{"eq": ["status", "active"]}]}}
+            },
+            {
+              "all": [{"present": "$intent"}, {"linked": {"from": "$intent", "link": "subject_holds", "where": {"all": [{"eq": ["status", "active"]}]}}}]
+            }
+          ]
+        },
+        {
+          "code": "intent_not_confirmed",
+          "message": "A unit of class contract or effect enters running only under a confirmed intent: have the user confirm it.",
+          "none": [
+            {
+              "all": [
+                {"exists": "$unit"},
+                {"in": ["$unit.class", ["contract", "effect"]]},
+                {"present": "$intent"},
+                {"none": [{"all": [{"exists": "$intent"}, {"eq": ["$intent.status", "confirmed"]}]}]}
+              ]
+            }
+          ]
+        }
+      ],
+      "rules": [{"modify_object": "unit", "set": {"state": "running"}}]
+    },
+    "accept_unit": {
+      "description": "A running unit is accepted on its head: a review of kind packet of that head, started after the last amendment, closed accept.",
+      "parameters": {"unit": {"type": {"ref": "unit"}, "required": true}, "head": {"type": {"value_type": "commit_or_digest"}, "required": true}},
+      "submission_criteria": [
+        {"code": "unit_not_running", "message": "Choose a running unit.", "all": [{"exists": "$unit"}, {"in": ["$unit.state", ["running"]]}]},
+        {
+          "code": "head_differs",
+          "message": "Give the unit's current head (record_head records a new one).",
+          "all": [{"exists": "$unit"}, {"present": "$unit.head"}, {"eq": ["$unit.head", "$head"]}]
+        },
+        {
+          "code": "head_not_reviewed",
+          "message": "A review of kind packet of this head, started after the unit's last amendment, must be closed accept (close_unit_review or carry_review).",
+          "all": [
+            {"exists": "$unit"},
+            {
+              "linked": {
+                "from": "$unit",
+                "link": "unit_reviews",
+                "where": {
+                  "all": [
+                    {"eq": ["kind", "packet"]},
+                    {"eq": ["status", "closed"]},
+                    {"eq": ["verdict", "accept"]},
+                    {"eq": ["head", "$head"]},
+                    {"gt": ["started_at", "$unit.amended_at"]}
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "rules": [{"modify_object": "unit", "set": {"state": "accepted"}}]
+    },
+    "approve_unit": {
+      "description": "The Lead approves the accepted head of a unit of class contract or effect; the reason stays in the action log.",
+      "parameters": {
+        "unit": {"type": {"ref": "unit"}, "required": true},
+        "head": {"type": {"value_type": "commit_or_digest"}, "required": true},
+        "reason": {"type": "string", "required": true, "max_bytes": 600}
+      },
+      "submission_criteria": [
+        {"code": "unit_not_accepted", "message": "Choose an accepted unit.", "all": [{"exists": "$unit"}, {"in": ["$unit.state", ["accepted"]]}]},
+        {
+          "code": "not_the_lead",
+          "message": "Only the Lead does this: apply it with the role lead (ONT_ROLE=lead or the request member role).",
+          "all": [{"actor": {"role": "lead"}}]
+        },
+        {
+          "code": "head_differs",
+          "message": "Give the unit's current head (record_head records a new one).",
+          "all": [{"exists": "$unit"}, {"present": "$unit.head"}, {"eq": ["$unit.head", "$head"]}]
+        },
+        {"code": "reason_empty", "message": "Give the reason in words.", "all": [{"ne": ["$reason", ""]}]}
+      ],
+      "rules": [{"modify_object": "unit", "set": {"approved_head": "$head", "approved_by": "lead"}}]
+    },
+    "approve_unit_by_policy": {
+      "description": "The driver approves by policy the accepted head of a contract unit whose head changes no guarded path (specs/ap/roles.md R2).",
+      "parameters": {"unit": {"type": {"ref": "unit"}, "required": true}, "head": {"type": {"value_type": "commit_or_digest"}, "required": true}},
+      "submission_criteria": [
+        {"code": "unit_not_accepted", "message": "Choose an accepted unit.", "all": [{"exists": "$unit"}, {"in": ["$unit.state", ["accepted"]]}]},
+        {
+          "code": "head_differs",
+          "message": "Give the unit's current head (record_head records a new one).",
+          "all": [{"exists": "$unit"}, {"present": "$unit.head"}, {"eq": ["$unit.head", "$head"]}]
+        },
+        {
+          "code": "class_not_contract",
+          "message": "The policy approves a unit of class contract only; the Lead approves the others (approve_unit).",
+          "all": [{"exists": "$unit"}, {"eq": ["$unit.class", "contract"]}]
+        },
+        {
+          "code": "guarded",
+          "message": "The head changes a guarded path, or record_head did not say: the Lead approves it (approve_unit).",
+          "all": [{"exists": "$unit"}, {"present": "$unit.guarded"}, {"eq": ["$unit.guarded", false]}]
+        },
+        {
+          "code": "not_dispatch",
+          "message": "Only the driver applies this, with the role dispatch; the Lead approves with approve_unit.",
+          "all": [{"actor": {"role": "dispatch"}}]
+        }
+      ],
+      "rules": [{"modify_object": "unit", "set": {"approved_head": "$head", "approved_by": "policy"}}]
+    },
+    "merge_unit": {
+      "description": "Record the merge of an accepted unit with a repository. Validate it (ont action validate) before the merge on the hosting service.",
+      "parameters": {
+        "unit": {"type": {"ref": "unit"}, "required": true},
+        "head": {"type": {"value_type": "commit_or_digest"}, "required": true},
+        "merged_commit": {"type": {"value_type": "commit_or_digest"}, "required": true},
+        "intent": {"type": {"ref": "intent"}, "required": false}
+      },
+      "submission_criteria": [
+        {"code": "unit_not_accepted", "message": "Choose an accepted unit.", "all": [{"exists": "$unit"}, {"in": ["$unit.state", ["accepted"]]}]},
+        {
+          "code": "head_differs",
+          "message": "Give the unit's current head (record_head records a new one).",
+          "all": [{"exists": "$unit"}, {"present": "$unit.head"}, {"eq": ["$unit.head", "$head"]}]
+        },
+        {
+          "code": "head_not_reviewed",
+          "message": "A review of kind packet of this head, started after the unit's last amendment, must be closed accept (close_unit_review or carry_review).",
+          "all": [
+            {"exists": "$unit"},
+            {
+              "linked": {
+                "from": "$unit",
+                "link": "unit_reviews",
+                "where": {
+                  "all": [
+                    {"eq": ["kind", "packet"]},
+                    {"eq": ["status", "closed"]},
+                    {"eq": ["verdict", "accept"]},
+                    {"eq": ["head", "$head"]},
+                    {"gt": ["started_at", "$unit.amended_at"]}
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        {
+          "code": "intent_differs",
+          "message": "Give the unit's own intent, or none in the lane small.",
+          "none": [
+            {
+              "all": [{"present": "$intent"}, {"none": [{"all": [{"exists": "$unit"}, {"present": "$unit.intent"}, {"eq": ["$unit.intent", "$intent"]}]}]}]
+            }
+          ]
+        },
+        {
+          "code": "intent_parameter_required",
+          "message": "A unit of the lane objective names its intent in the parameter intent.",
+          "none": [{"all": [{"exists": "$unit"}, {"eq": ["$unit.lane", "objective"]}, {"none": [{"present": "$intent"}]}]}]
+        },
+        {
+          "code": "held",
+          "message": "An active hold names this unit or its intent: wait for its condition, then lift_hold.",
+          "none": [
+            {
+              "linked": {"from": "$unit", "link": "subject_holds", "where": {"all": [{"eq": ["status", "active"]}]}}
+            },
+            {
+              "all": [{"present": "$intent"}, {"linked": {"from": "$intent", "link": "subject_holds", "where": {"all": [{"eq": ["status", "active"]}]}}}]
+            }
+          ]
+        },
+        {
+          "code": "not_approved",
+          "message": "The Lead approves this head first (approve_unit, role lead): the class is contract or effect.",
+          "none": [
+            {
+              "all": [
+                {"exists": "$unit"},
+                {"in": ["$unit.class", ["contract", "effect"]]},
+                {
+                  "none": [{"all": [{"present": "$unit.approved_head"}, {"eq": ["$unit.approved_head", "$head"]}]}]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "code": "no_repository",
+          "message": "merge_unit records a merge in a repository: choose a unit with one.",
+          "all": [{"exists": "$unit"}, {"present": "$unit.repository"}]
+        }
+      ],
+      "rules": [{"modify_object": "unit", "set": {"state": "merged", "merged_commit": "$merged_commit", "ended_at": "$now"}}]
+    },
+    "record_use": {
+      "description": "Record the first real use of a merged or done unit's result: the run its use names, and what it showed.",
+      "parameters": {"unit": {"type": {"ref": "unit"}, "required": true}, "evidence": {"type": "string", "required": true, "max_bytes": 1000}},
+      "submission_criteria": [
+        {
+          "code": "unit_not_merged",
+          "message": "Choose a merged or done unit.",
+          "all": [{"exists": "$unit"}, {"in": ["$unit.state", ["merged", "done"]]}]
+        },
+        {
+          "code": "use_not_named",
+          "message": "The unit names no use: its use is absent or begins with none:.",
+          "all": [{"exists": "$unit"}, {"present": "$unit.use"}, {"none": [{"all": [{"ge": ["$unit.use", "none:"]}, {"lt": ["$unit.use", "none;"]}]}]}]
+        },
+        {"code": "evidence_empty", "message": "Give the evidence in words.", "all": [{"ne": ["$evidence", ""]}]}
+      ],
+      "rules": [{"modify_object": "unit", "set": {"used_at": "$now", "use_evidence": "$evidence"}}]
+    },
+    "drop_unit": {
+      "description": "Drop a unit that has not ended.",
+      "parameters": {"unit": {"type": {"ref": "unit"}, "required": true}, "reason": {"type": "string", "required": true, "max_bytes": 600}},
+      "submission_criteria": [
+        {
+          "code": "unit_ended",
+          "message": "The unit is merged, done or dropped already.",
+          "all": [{"exists": "$unit"}, {"none": [{"in": ["$unit.state", ["merged", "done", "dropped"]]}]}]
+        },
+        {"code": "reason_empty", "message": "Give the reason in words.", "all": [{"ne": ["$reason", ""]}]}
+      ],
+      "rules": [{"modify_object": "unit", "set": {"state": "dropped", "drop_reason": "$reason", "ended_at": "$now"}}]
+    },
+    "note_unit_wait": {
+      "description": "Note what a ready unit waits on, as the dispatch pass saw it.",
+      "parameters": {"unit": {"type": {"ref": "unit"}, "required": true}, "waits_on": {"type": "string", "required": true, "max_bytes": 300}},
+      "submission_criteria": [{"code": "unit_not_ready", "message": "Choose a ready unit.", "all": [{"exists": "$unit"}, {"in": ["$unit.state", ["ready"]]}]}],
+      "rules": [{"modify_object": "unit", "set": {"waits_on": "$waits_on"}}]
+    },
+    "reopen_unit": {
+      "description": "An accepted unit runs again: main moved, the merge failed, the Lead rejected the diff, or the review was revoked. The cause stays in the action log.",
+      "parameters": {
+        "unit": {"type": {"ref": "unit"}, "required": true},
+        "cause": {"type": "string", "required": true, "max_bytes": 100},
+        "intent": {"type": {"ref": "intent"}, "required": false}
+      },
+      "submission_criteria": [
+        {"code": "unit_not_accepted", "message": "Choose an accepted unit.", "all": [{"exists": "$unit"}, {"in": ["$unit.state", ["accepted"]]}]},
+        {"code": "cause_empty", "message": "Give the cause.", "all": [{"ne": ["$cause", ""]}]},
+        {
+          "code": "intent_differs",
+          "message": "Give the unit's own intent, or none in the lane small.",
+          "none": [
+            {
+              "all": [{"present": "$intent"}, {"none": [{"all": [{"exists": "$unit"}, {"present": "$unit.intent"}, {"eq": ["$unit.intent", "$intent"]}]}]}]
+            }
+          ]
+        },
+        {
+          "code": "intent_parameter_required",
+          "message": "A unit of the lane objective names its intent in the parameter intent.",
+          "none": [{"all": [{"exists": "$unit"}, {"eq": ["$unit.lane", "objective"]}, {"none": [{"present": "$intent"}]}]}]
+        },
+        {
+          "code": "held",
+          "message": "An active hold names this unit or its intent: wait for its condition, then lift_hold.",
+          "none": [
+            {
+              "linked": {"from": "$unit", "link": "subject_holds", "where": {"all": [{"eq": ["status", "active"]}]}}
+            },
+            {
+              "all": [{"present": "$intent"}, {"linked": {"from": "$intent", "link": "subject_holds", "where": {"all": [{"eq": ["status", "active"]}]}}}]
+            }
+          ]
+        },
+        {
+          "code": "intent_not_confirmed",
+          "message": "A unit of class contract or effect enters running only under a confirmed intent: have the user confirm it.",
+          "none": [
+            {
+              "all": [
+                {"exists": "$unit"},
+                {"in": ["$unit.class", ["contract", "effect"]]},
+                {"present": "$intent"},
+                {"none": [{"all": [{"exists": "$intent"}, {"eq": ["$intent.status", "confirmed"]}]}]}
+              ]
+            }
+          ]
+        }
+      ],
+      "rules": [{"modify_object": "unit", "set": {"state": "running"}}]
+    },
+    "start_unit_review": {
+      "description": "Start a review of a unit (page or packet), an intent (plan), or a standalone packet commit.",
+      "parameters": {
+        "kind": {"type": {"value_type": "review_kind"}, "required": true},
+        "repository": {"type": "string", "required": false, "max_bytes": 200},
+        "pull_request": {"type": "integer", "required": false},
+        "head": {"type": {"value_type": "commit_or_digest"}, "required": true},
+        "base": {"type": {"value_type": "commit_or_digest"}, "required": false},
+        "model": {"type": "string", "required": true, "max_bytes": 80},
+        "effort": {"type": "string", "required": true, "max_bytes": 20},
+        "prompt": {"type": {"value_type": "file_path"}, "required": true, "max_bytes": 400},
+        "prompt_sha256": {"type": {"value_type": "sha256_hex"}, "required": true},
+        "unit": {"type": {"ref": "unit"}, "required": false},
+        "intent": {"type": {"ref": "intent"}, "required": false},
+        "round": {"type": "integer", "required": false}
+      },
+      "submission_criteria": [
+        {
+          "code": "duplicate_running_review",
+          "message": "Close the running review of this subject, head and kind first.",
+          "none": [
+            {
+              "all": [
+                {"present": "$unit"},
+                {
+                  "linked": {
+                    "from": "$unit",
+                    "link": "unit_reviews",
+                    "where": {
+                      "all": [{"eq": ["status", "running"]}, {"eq": ["head", "$head"]}, {"eq": ["kind", "$kind"]}]
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "all": [
+                {"present": "$intent"},
+                {
+                  "linked": {
+                    "from": "$intent",
+                    "link": "intent_reviews",
+                    "where": {
+                      "all": [{"eq": ["status", "running"]}, {"eq": ["head", "$head"]}, {"eq": ["kind", "$kind"]}]
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "code": "subject_required",
+          "message": "A review of kind page names its unit, one of kind plan its intent.",
+          "none": [
+            {"all": [{"eq": ["$kind", "page"]}, {"none": [{"present": "$unit"}]}]},
+            {"all": [{"eq": ["$kind", "plan"]}, {"none": [{"present": "$intent"}]}]}
+          ]
+        },
+        {
+          "code": "unknown_unit",
+          "message": "Name an existing unit (search unit).",
+          "none": [{"all": [{"present": "$unit"}, {"none": [{"exists": "$unit"}]}]}]
+        },
+        {
+          "code": "unknown_intent",
+          "message": "Name an existing intent (search intent).",
+          "none": [{"all": [{"present": "$intent"}, {"none": [{"exists": "$intent"}]}]}]
+        }
+      ],
+      "rules": [
+        {
+          "create_object": "review",
+          "set": {
+            "kind": "$kind",
+            "repository": "$repository",
+            "pull_request": "$pull_request",
+            "head": "$head",
+            "base": "$base",
+            "model": "$model",
+            "effort": "$effort",
+            "prompt": "$prompt",
+            "prompt_sha256": "$prompt_sha256",
+            "status": "running",
+            "started_at": "$now",
+            "unit": "$unit",
+            "intent": "$intent",
+            "round": "$round"
+          }
+        }
+      ]
+    },
+    "close_unit_review": {
+      "description": "Close a running review with verdict and report; unit reviews require a non-writer session.",
+      "parameters": {
+        "review": {"type": {"ref": "review"}, "required": true},
+        "verdict": {"type": {"value_type": "review_verdict"}, "required": true},
+        "report": {"type": {"value_type": "file_path"}, "required": false, "max_bytes": 400},
+        "report_sha256": {"type": {"value_type": "sha256_hex"}, "required": false},
+        "account": {"type": "string", "required": false, "max_bytes": 40},
+        "session": {"type": "string", "required": false, "max_bytes": 200},
+        "unit": {"type": {"ref": "unit"}, "required": false}
+      },
+      "submission_criteria": [
+        {"code": "review_not_running", "message": "Choose a running review.", "all": [{"exists": "$review"}, {"eq": ["$review.status", "running"]}]},
+        {
+          "code": "report_required",
+          "message": "Supply both report and report_sha256 unless abandoned.",
+          "any": [{"eq": ["$verdict", "abandoned"]}, {"all": [{"present": "$report"}, {"present": "$report_sha256"}]}]
+        },
+        {
+          "code": "unit_differs",
+          "message": "Give the unit the review names.",
+          "none": [
+            {
+              "all": [{"exists": "$review"}, {"present": "$review.unit"}, {"none": [{"all": [{"present": "$unit"}, {"eq": ["$review.unit", "$unit"]}]}]}]
+            }
+          ]
+        },
+        {
+          "code": "session_required",
+          "message": "A review of a unit names the session that closes it.",
+          "none": [{"all": [{"present": "$unit"}, {"none": [{"present": "$session"}]}]}]
+        },
+        {
+          "code": "writer_cannot_review",
+          "message": "This session wrote to the unit: another session reviews it.",
+          "none": [{"all": [{"present": "$unit"}, {"present": "$session"}, {"exists": "$unit"}, {"in": ["$session", "$unit.writers"]}]}]
+        }
+      ],
+      "rules": [
+        {
+          "modify_object": "review",
+          "set": {
+            "verdict": "$verdict",
+            "report": "$report",
+            "report_sha256": "$report_sha256",
+            "account": "$account",
+            "session": "$session",
+            "status": "closed",
+            "closed_at": "$now"
+          }
+        }
+      ]
+    },
+    "carry_review": {
+      "description": "Carry an accepting review of a unit's head to its new head when only main moved under it: a closed review of kind packet, verdict accept, carried_from the given one.",
+      "parameters": {
+        "review": {"type": {"ref": "review"}, "required": true},
+        "unit": {"type": {"ref": "unit"}, "required": true},
+        "head": {"type": {"value_type": "commit_or_digest"}, "required": true}
+      },
+      "submission_criteria": [
+        {
+          "code": "review_not_accepting",
+          "message": "Choose a closed review of kind packet with verdict accept.",
+          "all": [
+            {"exists": "$review"},
+            {"eq": ["$review.status", "closed"]},
+            {"eq": ["$review.kind", "packet"]},
+            {"present": "$review.verdict"},
+            {"eq": ["$review.verdict", "accept"]}
+          ]
+        },
+        {
+          "code": "review_incomplete",
+          "message": "The review lacks repository, unit, report or report_sha256: a verifier reviews the new head instead.",
+          "all": [
+            {"exists": "$review"},
+            {"present": "$review.repository"},
+            {"present": "$review.unit"},
+            {"present": "$review.report"},
+            {"present": "$review.report_sha256"}
+          ]
+        },
+        {
+          "code": "review_older_than_amendment",
+          "message": "The review started before the unit's last amendment: a verifier reviews the new head instead.",
+          "all": [{"exists": "$review"}, {"exists": "$unit"}, {"gt": ["$review.started_at", "$unit.amended_at"]}]
+        },
+        {
+          "code": "unit_differs",
+          "message": "Give the unit the review names.",
+          "none": [{"all": [{"exists": "$review"}, {"present": "$review.unit"}, {"ne": ["$review.unit", "$unit"]}]}]
+        },
+        {
+          "code": "head_unchanged",
+          "message": "The head is the review's own: nothing to carry.",
+          "all": [{"exists": "$review"}, {"ne": ["$review.head", "$head"]}]
+        }
+      ],
+      "rules": [
+        {
+          "create_object": "review",
+          "set": {
+            "model": "$review.model",
+            "effort": "$review.effort",
+            "prompt": "$review.prompt",
+            "prompt_sha256": "$review.prompt_sha256",
+            "repository": "$review.repository",
+            "unit": "$review.unit",
+            "report": "$review.report",
+            "report_sha256": "$review.report_sha256",
+            "kind": "packet",
+            "head": "$head",
+            "status": "closed",
+            "verdict": "accept",
+            "started_at": "$now",
+            "closed_at": "$now",
+            "carried_from": "$review"
+          }
+        }
+      ]
+    },
+    "start_run": {
+      "description": "Start the record of one stage of one agent.",
+      "parameters": {
+        "unit": {"type": {"ref": "unit"}, "required": false},
+        "intent": {"type": {"ref": "intent"}, "required": false},
+        "role": {"type": "string", "required": true, "max_bytes": 40},
+        "runtime": {"type": "string", "required": true, "max_bytes": 40},
+        "model": {"type": "string", "required": true, "max_bytes": 80},
+        "effort": {"type": "string", "required": false, "max_bytes": 20},
+        "account": {"type": "string", "required": false, "max_bytes": 200},
+        "session": {"type": "string", "required": false, "max_bytes": 200},
+        "record": {"type": {"value_type": "file_path"}, "required": false},
+        "stream": {"type": {"value_type": "file_path"}, "required": false},
+        "host": {"type": {"ref": "host"}, "required": false},
+        "uses": {"type": {"ref": "account"}, "required": false},
+        "job": {"type": "string", "required": false, "max_bytes": 40},
+        "reserved_usd_micros": {"type": "integer", "required": false}
+      },
+      "submission_criteria": [
+        {
+          "code": "unknown_unit",
+          "message": "Name an existing unit (search unit).",
+          "none": [{"all": [{"present": "$unit"}, {"none": [{"exists": "$unit"}]}]}]
+        },
+        {
+          "code": "unknown_intent",
+          "message": "Name an existing intent (search intent).",
+          "none": [{"all": [{"present": "$intent"}, {"none": [{"exists": "$intent"}]}]}]
+        }
+      ],
+      "rules": [
+        {
+          "create_object": "run",
+          "set": {
+            "unit": "$unit",
+            "intent": "$intent",
+            "role": "$role",
+            "runtime": "$runtime",
+            "model": "$model",
+            "effort": "$effort",
+            "account": "$account",
+            "session": "$session",
+            "record": "$record",
+            "stream": "$stream",
+            "status": "running",
+            "started_at": "$now",
+            "running_in": "$unit",
+            "host": "$host",
+            "uses": "$uses",
+            "job": "$job",
+            "reserved_usd_micros": "$reserved_usd_micros"
+          }
+        }
+      ]
+    },
+    "close_run": {
+      "description": "Close a running run with its end state and the counts of its run record.",
+      "parameters": {
+        "run": {"type": {"ref": "run"}, "required": true},
+        "state": {"type": "string", "required": true, "max_bytes": 40},
+        "session": {"type": "string", "required": false, "max_bytes": 200},
+        "served_by": {"type": "string", "required": false, "max_bytes": 80},
+        "input_tokens": {"type": "integer", "required": false},
+        "cache_read_tokens": {"type": "integer", "required": false},
+        "cache_write_tokens": {"type": "integer", "required": false},
+        "output_tokens": {"type": "integer", "required": false},
+        "limit": {"type": "string", "required": false, "max_bytes": 300},
+        "record": {"type": {"value_type": "file_path"}, "required": false},
+        "stream": {"type": {"value_type": "file_path"}, "required": false},
+        "settled_usd_micros": {"type": "integer", "required": false}
+      },
+      "submission_criteria": [{"code": "run_not_running", "message": "Choose a running run.", "all": [{"exists": "$run"}, {"eq": ["$run.status", "running"]}]}],
+      "rules": [
+        {
+          "modify_object": "run",
+          "set": {
+            "state": "$state",
+            "session": "$session",
+            "served_by": "$served_by",
+            "input_tokens": "$input_tokens",
+            "cache_read_tokens": "$cache_read_tokens",
+            "cache_write_tokens": "$cache_write_tokens",
+            "output_tokens": "$output_tokens",
+            "limit": "$limit",
+            "record": "$record",
+            "stream": "$stream",
+            "status": "closed",
+            "ended_at": "$now",
+            "settled_usd_micros": "$settled_usd_micros"
+          }
+        },
+        {"clear_reference": {"object_type": "run", "property": "running_in"}}
+      ]
+    },
+    "open_finding": {
+      "description": "Open a finding. The key is the native key of the parameter finding, formed from the detector and a signature; a used key is refused by the engine (revision_conflict): see it again or reopen it.",
+      "parameters": {
+        "finding": {"type": {"ref": "finding"}, "required": true},
+        "kind": {"type": {"value_type": "finding_kind"}, "required": true},
+        "detector": {"type": "string", "required": true, "max_bytes": 60},
+        "summary": {"type": "string", "required": true, "max_bytes": 600},
+        "evidence": {"type": "string", "required": false, "max_bytes": 2000},
+        "severity": {"type": {"value_type": "finding_severity"}, "required": true},
+        "subject": {"type": {"ref": "subject"}, "required": false}
+      },
+      "submission_criteria": [],
+      "rules": [
+        {
+          "create_object": "finding",
+          "set": {
+            "kind": "$kind",
+            "detector": "$detector",
+            "summary": "$summary",
+            "evidence": "$evidence",
+            "severity": "$severity",
+            "subject": "$subject",
+            "state": "open",
+            "first_seen_at": "$now",
+            "last_seen_at": "$now"
+          }
+        }
+      ]
+    },
+    "see_finding_again": {
+      "description": "Record that an open or planned finding was seen again.",
+      "parameters": {
+        "finding": {"type": {"ref": "finding"}, "required": true},
+        "evidence": {"type": "string", "required": false, "max_bytes": 2000},
+        "severity": {"type": {"value_type": "finding_severity"}, "required": false},
+        "subject": {"type": {"ref": "subject"}, "required": false}
+      },
+      "submission_criteria": [
+        {
+          "code": "finding_not_live",
+          "message": "Choose an open or planned finding; reopen a closed or dismissed one (reopen_finding).",
+          "all": [{"exists": "$finding"}, {"in": ["$finding.state", ["open", "planned"]]}]
+        }
+      ],
+      "rules": [{"modify_object": "finding", "set": {"evidence": "$evidence", "severity": "$severity", "subject": "$subject", "last_seen_at": "$now"}}]
+    },
+    "reopen_finding": {
+      "description": "A dismissed or closed finding is open again.",
+      "parameters": {
+        "finding": {"type": {"ref": "finding"}, "required": true},
+        "evidence": {"type": "string", "required": true, "max_bytes": 2000},
+        "subject": {"type": {"ref": "subject"}, "required": false}
+      },
+      "submission_criteria": [
+        {
+          "code": "finding_live",
+          "message": "The finding is open or planned: see it again (see_finding_again).",
+          "all": [{"exists": "$finding"}, {"in": ["$finding.state", ["dismissed", "closed"]]}]
+        }
+      ],
+      "rules": [{"modify_object": "finding", "set": {"evidence": "$evidence", "state": "open", "subject": "$subject", "last_seen_at": "$now"}}]
+    },
+    "plan_finding_as_unit": {
+      "description": "Plan an open finding into a unit; the reference intent is cleared.",
+      "parameters": {"finding": {"type": {"ref": "finding"}, "required": true}, "unit": {"type": {"ref": "unit"}, "required": true}},
+      "submission_criteria": [
+        {"code": "finding_not_open", "message": "Choose an open finding.", "all": [{"exists": "$finding"}, {"in": ["$finding.state", ["open"]]}]},
+        {"code": "unknown_unit", "message": "Name an existing unit (search unit).", "all": [{"exists": "$unit"}]}
+      ],
+      "rules": [
+        {"modify_object": "finding", "set": {"unit": "$unit", "state": "planned"}},
+        {"clear_reference": {"object_type": "finding", "property": "intent"}}
+      ]
+    },
+    "plan_finding_as_intent": {
+      "description": "Plan an open finding into an intent; the reference unit is cleared.",
+      "parameters": {"finding": {"type": {"ref": "finding"}, "required": true}, "intent": {"type": {"ref": "intent"}, "required": true}},
+      "submission_criteria": [
+        {"code": "finding_not_open", "message": "Choose an open finding.", "all": [{"exists": "$finding"}, {"in": ["$finding.state", ["open"]]}]},
+        {"code": "unknown_intent", "message": "Name an existing intent (search intent).", "all": [{"exists": "$intent"}]}
+      ],
+      "rules": [
+        {"modify_object": "finding", "set": {"intent": "$intent", "state": "planned"}},
+        {"clear_reference": {"object_type": "finding", "property": "unit"}}
+      ]
+    },
+    "dismiss_finding": {
+      "description": "Dismiss an open or planned finding: it needs no change.",
+      "parameters": {"finding": {"type": {"ref": "finding"}, "required": true}, "reason": {"type": "string", "required": true, "max_bytes": 600}},
+      "submission_criteria": [
+        {
+          "code": "finding_not_live",
+          "message": "Choose an open or planned finding; reopen a closed or dismissed one (reopen_finding).",
+          "all": [{"exists": "$finding"}, {"in": ["$finding.state", ["open", "planned"]]}]
+        },
+        {"code": "reason_empty", "message": "Give the reason in words.", "all": [{"ne": ["$reason", ""]}]}
+      ],
+      "rules": [{"modify_object": "finding", "set": {"state": "dismissed", "reason": "$reason", "ended_at": "$now"}}]
+    },
+    "close_finding": {
+      "description": "Close an open or planned finding: the change is made. A lesson names what prevents it in prevented_by, in one of three forms: \"unit:<key>\" (a refusal or a check that unit delivered), \"eval:<suite>/<case>\" (a case of a suite under evals/) or \"text:<path>#<section>\" (a sentence of an instruction file, for a lesson nothing can check).",
+      "parameters": {
+        "finding": {"type": {"ref": "finding"}, "required": true},
+        "reason": {"type": "string", "required": true, "max_bytes": 600},
+        "prevented_by": {"type": {"value_type": "nonempty_text"}, "required": false, "max_bytes": 300}
+      },
+      "submission_criteria": [
+        {
+          "code": "finding_not_live",
+          "message": "Choose an open or planned finding; reopen a closed or dismissed one (reopen_finding).",
+          "all": [{"exists": "$finding"}, {"in": ["$finding.state", ["open", "planned"]]}]
+        },
+        {"code": "reason_empty", "message": "Give the reason in words.", "all": [{"ne": ["$reason", ""]}]},
+        {
+          "code": "lesson_needs_prevention",
+          "message": "A lesson closes with what prevents it: give prevented_by (unit:<key>, eval:<suite>/<case> or text:<path>#<section>).",
+          "none": [{"all": [{"exists": "$finding"}, {"eq": ["$finding.kind", "lesson"]}, {"none": [{"present": "$prevented_by"}]}]}]
+        }
+      ],
+      "rules": [{"modify_object": "finding", "set": {"state": "closed", "reason": "$reason", "ended_at": "$now", "prevented_by": "$prevented_by"}}]
+    },
+    "record_principle": {
+      "description": "Record a principle: a want of the user that outlives one intent, under its parent, with the requests that state it. The key is the native key of the parameter principle (lower-case letters, digits and -, at most 60 bytes); a used key is refused by the engine (revision_conflict).",
+      "parameters": {
+        "principle": {"type": {"ref": "principle"}, "required": true},
+        "order_key": {"type": "string", "required": true, "max_bytes": 40},
+        "statement": {"type": "string", "required": true, "max_bytes": 1000},
+        "requests": {"type": {"array": {"ref": "request"}}, "required": true},
+        "parent": {"type": {"ref": "principle"}, "required": false}
+      },
+      "submission_criteria": [
+        {"code": "statement_empty", "message": "State the want.", "all": [{"ne": ["$statement", ""]}]},
+        {"code": "order_key_empty", "message": "Give the order key.", "all": [{"ne": ["$order_key", ""]}]},
+        {
+          "code": "parent_not_current",
+          "message": "Name a parent principle that exists and is current, or leave the parent out.",
+          "all": [{"none": [{"all": [{"present": "$parent"}, {"none": [{"all": [{"exists": "$parent"}, {"eq": ["$parent.status", "current"]}]}]}]}]}]
+        },
+        {"code": "requests_empty", "message": "Name the requests that state the principle.", "all": [{"ne": ["$requests", []]}]}
+      ],
+      "rules": [
+        {
+          "create_object": "principle",
+          "set": {
+            "order_key": "$order_key",
+            "statement": "$statement",
+            "parent": "$parent",
+            "requests": "$requests",
+            "status": "current",
+            "recorded_at": "$now",
+            "amended_at": "$now"
+          }
+        }
+      ]
+    },
+    "amend_principle": {
+      "description": "Amend a current principle: the members given replace their values; the parent cannot be cleared.",
+      "parameters": {
+        "principle": {"type": {"ref": "principle"}, "required": true},
+        "order_key": {"type": "string", "required": false, "max_bytes": 40},
+        "statement": {"type": "string", "required": false, "max_bytes": 1000},
+        "requests": {"type": {"array": {"ref": "request"}}, "required": false},
+        "parent": {"type": {"ref": "principle"}, "required": false}
+      },
+      "submission_criteria": [
+        {
+          "code": "principle_not_current",
+          "message": "Name a principle that exists and is current.",
+          "all": [{"exists": "$principle"}, {"eq": ["$principle.status", "current"]}]
+        },
+        {
+          "code": "statement_empty",
+          "message": "A statement given is not empty; omit it to keep the statement.",
+          "none": [{"all": [{"present": "$statement"}, {"eq": ["$statement", ""]}]}]
+        },
+        {
+          "code": "parent_not_current",
+          "message": "Name a parent principle that exists and is current, or leave the parent out.",
+          "all": [{"none": [{"all": [{"present": "$parent"}, {"none": [{"all": [{"exists": "$parent"}, {"eq": ["$parent.status", "current"]}]}]}]}]}]
+        },
+        {
+          "code": "requests_empty",
+          "message": "A list of requests given is not empty; omit it to keep the list.",
+          "none": [{"all": [{"present": "$requests"}, {"eq": ["$requests", []]}]}]
+        }
+      ],
+      "rules": [
+        {
+          "modify_object": "principle",
+          "target": "$principle",
+          "set": {"order_key": "$order_key", "statement": "$statement", "parent": "$parent", "requests": "$requests", "amended_at": "$now"}
+        }
+      ]
+    },
+    "retire_principle": {
+      "description": "Retire a current principle: the user no longer wants it.",
+      "parameters": {"principle": {"type": {"ref": "principle"}, "required": true}, "reason": {"type": "string", "required": true, "max_bytes": 600}},
+      "submission_criteria": [
+        {
+          "code": "principle_not_current",
+          "message": "Name a principle that exists and is current.",
+          "all": [{"exists": "$principle"}, {"eq": ["$principle.status", "current"]}]
+        }
+      ],
+      "rules": [{"modify_object": "principle", "set": {"status": "retired", "retired_at": "$now", "retired_reason": "$reason"}}]
+    },
+    "set_intent_principles": {
+      "description": "Set the principles an open intent obeys, given whole; replaces the list.",
+      "parameters": {"intent": {"type": {"ref": "intent"}, "required": true}, "principles": {"type": {"array": {"ref": "principle"}}, "required": true}},
+      "submission_criteria": [
+        {
+          "code": "intent_not_open",
+          "message": "Name an intent that exists and is neither met nor retired.",
+          "all": [{"exists": "$intent"}, {"none": [{"in": ["$intent.status", ["met", "retired"]]}]}]
+        }
+      ],
+      "rules": [{"modify_object": "intent", "set": {"principles": "$principles"}}]
+    },
+    "declare_host": {
+      "description": "Declare a host: its tailnet node and the machine it is a node of. A second declare changes node and machine and keeps the readings.",
+      "parameters": {
+        "host": {"type": {"ref": "host"}, "required": true},
+        "node": {"type": {"value_type": "nonempty_text"}, "required": true, "max_bytes": 200},
+        "machine": {"type": {"value_type": "nonempty_text"}, "required": true, "max_bytes": 100}
+      },
+      "submission_criteria": [],
+      "rules": [{"create_or_modify_object": "host", "set": {"node": "$node", "machine": "$machine", "declared_at": "$now"}}]
+    },
+    "record_session": {
+      "description": "Record one closed run of a Claude Code session no ap run started, from its session records (ap measure sessions, specs/ap/measure.md R6).",
+      "parameters": {
+        "session": {"type": {"value_type": "nonempty_text"}, "required": true, "max_bytes": 200},
+        "role": {"type": {"value_type": "nonempty_text"}, "required": true, "max_bytes": 40},
+        "runtime": {"type": {"value_type": "nonempty_text"}, "required": true, "max_bytes": 40},
+        "model": {"type": {"value_type": "nonempty_text"}, "required": true, "max_bytes": 80},
+        "started_at": {"type": {"value_type": "utc_time"}, "required": true},
+        "ended_at": {"type": {"value_type": "utc_time"}, "required": true},
+        "account": {"type": "string", "required": false, "max_bytes": 200},
+        "record": {"type": {"value_type": "file_path"}, "required": false},
+        "intent": {"type": {"ref": "intent"}, "required": false},
+        "host": {"type": {"ref": "host"}, "required": false},
+        "uses": {"type": {"ref": "account"}, "required": false},
+        "input_tokens": {"type": "integer", "required": false},
+        "cache_read_tokens": {"type": "integer", "required": false},
+        "cache_write_tokens": {"type": "integer", "required": false},
+        "output_tokens": {"type": "integer", "required": false}
+      },
+      "submission_criteria": [
+        {
+          "code": "ended_before_started",
+          "message": "ended_at is before started_at: give the times of the first and the last message.",
+          "none": [{"gt": ["$started_at", "$ended_at"]}]
+        },
+        {
+          "code": "ended_in_future",
+          "message": "ended_at is after now: give the UTC time of the last message.",
+          "none": [{"gt": ["$ended_at", "$now"]}]
+        }
+      ],
+      "rules": [
+        {
+          "create_object": "run",
+          "set": {
+            "session": "$session",
+            "role": "$role",
+            "runtime": "$runtime",
+            "model": "$model",
+            "started_at": "$started_at",
+            "ended_at": "$ended_at",
+            "account": "$account",
+            "record": "$record",
+            "intent": "$intent",
+            "host": "$host",
+            "uses": "$uses",
+            "input_tokens": "$input_tokens",
+            "cache_read_tokens": "$cache_read_tokens",
+            "cache_write_tokens": "$cache_write_tokens",
+            "output_tokens": "$output_tokens",
+            "status": "closed",
+            "state": "session",
+            "measured_at": "$now"
+          }
+        }
+      ]
+    },
+    "extend_session": {
+      "description": "Extend a run of state session to its later messages: the new end and the token counts; a parameter not given stays (specs/ap/measure.md R6).",
+      "parameters": {
+        "run": {"type": {"ref": "run"}, "required": true},
+        "ended_at": {"type": {"value_type": "utc_time"}, "required": true},
+        "model": {"type": {"value_type": "nonempty_text"}, "required": false, "max_bytes": 80},
+        "input_tokens": {"type": "integer", "required": false},
+        "cache_read_tokens": {"type": "integer", "required": false},
+        "cache_write_tokens": {"type": "integer", "required": false},
+        "output_tokens": {"type": "integer", "required": false}
+      },
+      "submission_criteria": [
+        {
+          "code": "not_a_session_run",
+          "message": "Choose a run of state session (record_session made it); a stage's run is not extended.",
+          "all": [{"exists": "$run"}, {"present": "$run.state"}, {"eq": ["$run.state", "session"]}]
+        },
+        {
+          "code": "ended_in_future",
+          "message": "ended_at is after now: give the UTC time of the last message.",
+          "none": [{"gt": ["$ended_at", "$now"]}]
+        },
+        {
+          "code": "ended_before_started",
+          "message": "ended_at is before the run's started_at.",
+          "none": [{"all": [{"exists": "$run"}, {"gt": ["$run.started_at", "$ended_at"]}]}]
+        }
+      ],
+      "rules": [
+        {
+          "modify_object": "run",
+          "set": {
+            "ended_at": "$ended_at",
+            "model": "$model",
+            "input_tokens": "$input_tokens",
+            "cache_read_tokens": "$cache_read_tokens",
+            "cache_write_tokens": "$cache_write_tokens",
+            "output_tokens": "$output_tokens"
+          }
+        }
+      ]
+    },
+    "measure_run": {
+      "description": "Set a run's spend at list price and its refusals by UTC day, and when they were measured (ap measure sessions, specs/ap/measure.md R6, R7).",
+      "parameters": {
+        "run": {"type": {"ref": "run"}, "required": true},
+        "days": {
+          "type": {
+            "array": {
+              "struct": {
+                "day": "string",
+                "messages": "integer",
+                "usd_micros": "integer",
+                "refusals": "integer",
+                "file_reads": "integer",
+                "file_writes": "integer",
+                "store_reads": "integer",
+                "store_writes": "integer"
+              }
+            }
+          },
+          "required": true
+        },
+        "refusals": {"type": "integer", "required": true}
+      },
+      "submission_criteria": [{"code": "unknown_run", "message": "Name an existing run (search run).", "all": [{"exists": "$run"}]}],
+      "rules": [{"modify_object": "run", "set": {"days": "$days", "refusals": "$refusals", "measured_at": "$now"}}]
+    },
+    "complete_unit": {
+      "description": "Close a non-repository unit or a host effect unit without a merged commit to done with evidence.",
+      "parameters": {
+        "unit": {"type": {"ref": "unit"}, "required": true},
+        "evidence": {"type": "string", "required": true, "max_bytes": 1000},
+        "intent": {"type": {"ref": "intent"}, "required": false}
+      },
+      "submission_criteria": [
+        {
+          "code": "unit_not_open",
+          "message": "Choose a unit in state ready, running, accepted or stopped.",
+          "all": [{"exists": "$unit"}, {"in": ["$unit.state", ["ready", "running", "accepted", "stopped"]]}]
+        },
+        {
+          "code": "not_completable",
+          "message": "Only a non-repository unit or an effect unit without a merged commit may close with complete_unit.",
+          "any": [
+            {"all": [{"exists": "$unit"}, {"none": [{"present": "$unit.repository"}]}]},
+            {
+              "all": [{"exists": "$unit"}, {"eq": ["$unit.class", "effect"]}, {"none": [{"present": "$unit.merged_commit"}]}]
+            }
+          ]
+        },
+        {"code": "evidence_empty", "message": "Give completion evidence.", "all": [{"ne": ["$evidence", ""]}]},
+        {
+          "code": "intent_differs",
+          "message": "Give the unit's own intent.",
+          "none": [
+            {
+              "all": [{"present": "$intent"}, {"exists": "$unit"}, {"none": [{"all": [{"present": "$unit.intent"}, {"eq": ["$unit.intent", "$intent"]}]}]}]
+            }
+          ]
+        },
+        {
+          "code": "intent_parameter_required",
+          "message": "A unit in lane objective must pass intent.",
+          "none": [{"all": [{"exists": "$unit"}, {"eq": ["$unit.lane", "objective"]}, {"none": [{"present": "$intent"}]}]}]
+        },
+        {
+          "code": "held",
+          "message": "Lift active holds on this unit or its intent first.",
+          "none": [
+            {
+              "linked": {"from": "$unit", "link": "subject_holds", "where": {"all": [{"eq": ["status", "active"]}]}}
+            },
+            {
+              "all": [{"present": "$intent"}, {"linked": {"from": "$intent", "link": "subject_holds", "where": {"all": [{"eq": ["status", "active"]}]}}}]
+            }
+          ]
+        }
+      ],
+      "rules": [{"modify_object": "unit", "set": {"state": "done", "evidence": "$evidence", "ended_at": "$now"}}]
+    },
+    "amend_intent_metadata": {
+      "description": "Update metadata (directory, entry_mode, notes, design, clarify_rounds) of an open intent without resetting status or confirmation.",
+      "parameters": {
+        "intent": {"type": {"ref": "intent"}, "required": true},
+        "directory": {"type": "string", "required": false, "max_bytes": 300},
+        "entry_mode": {"type": {"value_type": "intent_entry_mode"}, "required": false},
+        "notes": {"type": "string", "required": false, "max_bytes": 4000},
+        "design": {"type": "string", "required": false, "max_bytes": 300},
+        "clarify_rounds": {
+          "type": {"array": {"struct": {"index": "integer", "round": "integer", "focus": "string"}}},
+          "required": false
+        }
+      },
+      "submission_criteria": [
+        {
+          "code": "intent_closed",
+          "message": "Choose an open intent (not met or retired).",
+          "all": [{"exists": "$intent"}, {"none": [{"in": ["$intent.status", ["met", "retired"]]}]}]
+        }
+      ],
+      "rules": [
+        {
+          "modify_object": "intent",
+          "set": {"directory": "$directory", "entry_mode": "$entry_mode", "notes": "$notes", "design": "$design", "clarify_rounds": "$clarify_rounds"}
+        }
+      ]
+    },
+    "clarify_intent": {
+      "description": "Update clarification questions and round metadata on an open intent across rounds without resetting status or confirmation.",
+      "parameters": {
+        "intent": {"type": {"ref": "intent"}, "required": true},
+        "questions": {
+          "type": {
+            "array": {
+              "struct": {"question": {"value_type": "nonempty_text"}, "default": {"value_type": "nonempty_text"}, "answer": "string"}
+            }
+          },
+          "required": true
+        },
+        "clarify_rounds": {
+          "type": {"array": {"struct": {"index": "integer", "round": "integer", "focus": "string"}}},
+          "required": false
+        }
+      },
+      "submission_criteria": [
+        {
+          "code": "intent_closed",
+          "message": "Choose an open intent (not met or retired).",
+          "all": [{"exists": "$intent"}, {"none": [{"in": ["$intent.status", ["met", "retired"]]}]}]
+        }
+      ],
+      "rules": [{"modify_object": "intent", "set": {"questions": "$questions", "clarify_rounds": "$clarify_rounds"}}]
+    }
+  },
+  "functions": {
+    "horizon": {
+      "description": "The draft units of an intent whose every dependency is merged, done, ready, running, accepted or stopped, or a draft with an accepted page, and the state of each one's page (specs/ap/work.md R23).",
+      "parameters": {"intent": {"type": "string", "required": true, "description": "The intent's key."}},
+      "program": "/usr/local/bin/ap",
+      "answer_bytes": 65536,
+      "timeout_ms": 30000
+    },
+    "cost": {
+      "description": "What a window of UTC days cost at list price: by role, intent, unit or day, per merged unit, the Lead's share, the API credit's spend (specs/ap/measure.md R10).",
+      "parameters": {
+        "since": {"type": "string", "required": true},
+        "until": {"type": "string", "required": true},
+        "by": {"type": "string", "required": false},
+        "intent": {"type": "string", "required": false}
+      },
+      "program": "/usr/local/bin/ap",
+      "answer_bytes": 65536,
+      "timeout_ms": 600000
+    },
+    "flow": {
+      "description": "The flow of an intent's units over a window of UTC days (specs/ap/measure.md; answered from unit m-kpi on).",
+      "parameters": {
+        "intent": {"type": "string", "required": true},
+        "since": {"type": "string", "required": true},
+        "until": {"type": "string", "required": true},
+        "by": {"type": "string", "required": false}
+      },
+      "program": "/usr/local/bin/ap",
+      "answer_bytes": 65536,
+      "timeout_ms": 600000
+    },
+    "share": {
+      "description": "The share of the work done through the Ontology over a window of UTC days (specs/ap/measure.md; answered from unit m-kpi on).",
+      "parameters": {
+        "since": {"type": "string", "required": true},
+        "until": {"type": "string", "required": true},
+        "intent": {"type": "string", "required": false}
+      },
+      "program": "/usr/local/bin/ap",
+      "answer_bytes": 65536,
+      "timeout_ms": 600000
+    }
+  },
+  "grants": [
+    {
+      "principal": "agent",
+      "scope": {},
+      "read": [
+        "account",
+        "criterion",
+        "finding",
+        "hold",
+        "host",
+        "install",
+        "installed_artifact",
+        "intent",
+        "principle",
+        "request",
+        "review",
+        "run",
+        "unit"
+      ],
+      "derive": [
+        "account",
+        "criterion",
+        "finding",
+        "hold",
+        "host",
+        "install",
+        "installed_artifact",
+        "intent",
+        "principle",
+        "request",
+        "review",
+        "run",
+        "unit"
+      ],
+      "actions": [],
+      "functions": []
+    },
+    {
+      "principal": "agent",
+      "role": "lead",
+      "scope": {},
+      "read": [
+        "account",
+        "criterion",
+        "finding",
+        "hold",
+        "host",
+        "install",
+        "installed_artifact",
+        "intent",
+        "principle",
+        "request",
+        "review",
+        "run",
+        "unit"
+      ],
+      "derive": [],
+      "actions": [
+        "accept_unit",
+        "add_criterion",
+        "add_unit",
+        "amend_intent",
+        "amend_intent_metadata",
+        "amend_principle",
+        "amend_unit",
+        "answer_questions",
+        "approve_unit",
+        "approve_unit_by_policy",
+        "assume_intent",
+        "carry_review",
+        "check_criterion",
+        "clarify_intent",
+        "close_finding",
+        "close_install",
+        "close_intent",
+        "close_run",
+        "close_unit_review",
+        "complete_unit",
+        "confirm_intent",
+        "confirm_intent_delegated",
+        "declare_host",
+        "defer_unit",
+        "dismiss_finding",
+        "draft_intent",
+        "drop_unit",
+        "end_delegation",
+        "extend_session",
+        "lift_hold",
+        "mark_design_reviewed",
+        "mark_plan_reviewed",
+        "measure_run",
+        "merge_unit",
+        "name_design",
+        "name_lead",
+        "note_intent",
+        "note_unit_wait",
+        "open_finding",
+        "plan_finding_as_intent",
+        "plan_finding_as_unit",
+        "ready_unit",
+        "record_head",
+        "record_principle",
+        "record_request",
+        "record_session",
+        "record_use",
+        "reopen_finding",
+        "reopen_unit",
+        "resume_unit",
+        "retire_intent",
+        "retire_principle",
+        "revoke_review",
+        "route_request",
+        "see_finding_again",
+        "set_hold",
+        "set_intent_principles",
+        "set_request_aside",
+        "start_install",
+        "start_run",
+        "start_unit",
+        "start_unit_review",
+        "stop_unit",
+        "supersede_request",
+        "undefer_unit",
+        "waive_criterion"
+      ],
+      "functions": ["cost", "flow", "horizon", "share"]
+    },
+    {
+      "principal": "agent",
+      "role": "dispatch",
+      "scope": {},
+      "read": [
+        "account",
+        "criterion",
+        "finding",
+        "hold",
+        "host",
+        "install",
+        "installed_artifact",
+        "intent",
+        "principle",
+        "request",
+        "review",
+        "run",
+        "unit"
+      ],
+      "derive": [],
+      "actions": [
+        "accept_unit",
+        "amend_unit",
+        "approve_unit_by_policy",
+        "carry_review",
+        "close_run",
+        "close_unit_review",
+        "merge_unit",
+        "note_unit_wait",
+        "open_finding",
+        "record_head",
+        "reopen_unit",
+        "resume_unit",
+        "start_run",
+        "start_unit",
+        "start_unit_review",
+        "stop_unit"
+      ],
+      "functions": []
+    },
+    {
+      "principal": "agent",
+      "role": "deliver",
+      "scope": {},
+      "read": [
+        "account",
+        "criterion",
+        "finding",
+        "hold",
+        "host",
+        "install",
+        "installed_artifact",
+        "intent",
+        "principle",
+        "request",
+        "review",
+        "run",
+        "unit"
+      ],
+      "derive": [],
+      "actions": ["close_install", "start_install"],
+      "functions": []
+    },
+    {
+      "principal": "agent",
+      "role": "watch",
+      "scope": {},
+      "read": [
+        "account",
+        "criterion",
+        "finding",
+        "hold",
+        "host",
+        "install",
+        "installed_artifact",
+        "intent",
+        "principle",
+        "request",
+        "review",
+        "run",
+        "unit"
+      ],
+      "derive": [],
+      "actions": ["close_finding", "open_finding", "reopen_finding", "see_finding_again"],
+      "functions": []
+    },
+    {
+      "principal": "agent",
+      "role": "measure",
+      "scope": {},
+      "read": [
+        "account",
+        "criterion",
+        "finding",
+        "hold",
+        "host",
+        "install",
+        "installed_artifact",
+        "intent",
+        "principle",
+        "request",
+        "review",
+        "run",
+        "unit"
+      ],
+      "derive": [],
+      "actions": ["close_finding", "extend_session", "measure_run", "open_finding", "record_session", "reopen_finding", "see_finding_again"],
+      "functions": ["cost", "flow"]
+    },
+    {"principal": "agent", "role": "implementer", "scope": {}, "read": [], "derive": [], "actions": [], "functions": []},
+    {"principal": "agent", "role": "fixer", "scope": {}, "read": [], "derive": [], "actions": [], "functions": []},
+    {"principal": "agent", "role": "verifier", "scope": {}, "read": [], "derive": [], "actions": [], "functions": []},
+    {"principal": "agent", "role": "reviewer", "scope": {}, "read": [], "derive": [], "actions": [], "functions": []},
+    {"principal": "agent", "role": "writer", "scope": {}, "read": [], "derive": [], "actions": [], "functions": []}
+  ],
+  "views": {
+    "installs": {
+      "object_type": "install",
+      "args": [],
+      "filter": {"all": [{"in": ["status", ["running", "closed"]]}]},
+      "order": [{"property": "started_at", "direction": "desc"}],
+      "columns": [
+        {"header": "Started", "property": "started_at"},
+        {"header": "Kind", "property": "kind"},
+        {"header": "Commit", "property": "commit"},
+        {"header": "Attempt", "property": "attempt"},
+        {"header": "Status", "property": "status"},
+        {"header": "Outcome", "property": "outcome"},
+        {"header": "To", "property": "to"},
+        {"header": "By", "property": "by"}
+      ]
+    },
+    "requests_unrouted": {
+      "object_type": "request",
+      "args": [],
+      "filter": {"all": [{"eq": ["status", "current"]}, {"eq": ["route", "unrouted"]}]},
+      "order": [{"property": "said_at", "direction": "asc"}],
+      "columns": [
+        {"header": "Topic", "property": "topic"},
+        {"header": "Kind", "property": "kind"},
+        {"header": "Said at", "property": "said_at"},
+        {"header": "Verified", "property": "words_verified"},
+        {"header": "Reading", "property": "reading"}
+      ]
+    },
+    "requests_by_topic": {
+      "object_type": "request",
+      "args": ["topic"],
+      "filter": {"all": [{"eq": ["topic", "$topic"]}, {"eq": ["status", "current"]}]},
+      "order": [{"property": "said_at", "direction": "desc"}],
+      "columns": [
+        {"header": "Said at", "property": "said_at"},
+        {"header": "Kind", "property": "kind"},
+        {"header": "Route", "property": "route"},
+        {"header": "Intent", "property": "intent"},
+        {"header": "Subject", "property": "subject"},
+        {"header": "Reading", "property": "reading"}
+      ]
+    },
+    "intents_open": {
+      "object_type": "intent",
+      "args": [],
+      "filter": {"all": [{"in": ["status", ["draft", "assumed", "confirmed"]]}]},
+      "order": [{"property": "amended_at", "direction": "asc"}],
+      "columns": [
+        {"header": "Key", "property": "$key"},
+        {"header": "Status", "property": "status"},
+        {"header": "Delegated", "property": "confirmed_delegated"},
+        {"header": "Outcome", "property": "outcome"},
+        {"header": "Lead", "property": "lead_session"}
+      ]
+    },
+    "criteria_of_intent": {
+      "object_type": "criterion",
+      "args": ["intent"],
+      "filter": {"all": [{"eq": ["intent", "$intent"]}]},
+      "order": [{"property": "added_at", "direction": "asc"}],
+      "columns": [
+        {"header": "Statement", "property": "statement"},
+        {"header": "State", "property": "state"},
+        {"header": "Check", "property": "check"},
+        {"header": "Evidence", "property": "evidence"}
+      ]
+    },
+    "units_of_intent": {
+      "object_type": "unit",
+      "args": ["intent"],
+      "filter": {"all": [{"eq": ["intent", "$intent"]}]},
+      "order": [{"property": "added_at", "direction": "asc"}],
+      "columns": [
+        {"header": "Key", "property": "$key"},
+        {"header": "State", "property": "state"},
+        {"header": "Class", "property": "class"},
+        {"header": "Repository", "property": "repository"},
+        {"header": "Pull request", "property": "pull_request"},
+        {"header": "Waits on", "property": "waits_on"}
+      ]
+    },
+    "units_live": {
+      "object_type": "unit",
+      "args": [],
+      "filter": {"all": [{"in": ["state", ["ready", "running", "accepted", "stopped"]]}]},
+      "order": [{"property": "added_at", "direction": "asc"}],
+      "columns": [
+        {"header": "Key", "property": "$key"},
+        {"header": "State", "property": "state"},
+        {"header": "Class", "property": "class"},
+        {"header": "Repository", "property": "repository"},
+        {"header": "Waits on", "property": "waits_on"},
+        {"header": "Stop cause", "property": "stop_cause"}
+      ]
+    },
+    "runs_running": {
+      "object_type": "run",
+      "args": [],
+      "filter": {"all": [{"eq": ["status", "running"]}]},
+      "order": [{"property": "started_at", "direction": "asc"}],
+      "columns": [
+        {"header": "Role", "property": "role"},
+        {"header": "Model", "property": "model"},
+        {"header": "Unit", "property": "unit"},
+        {"header": "Started at", "property": "started_at"}
+      ]
+    },
+    "findings_open": {
+      "object_type": "finding",
+      "args": [],
+      "filter": {"all": [{"in": ["state", ["open", "planned"]]}]},
+      "order": [{"property": "last_seen_at", "direction": "desc"}],
+      "columns": [
+        {"header": "Key", "property": "$key"},
+        {"header": "Severity", "property": "severity"},
+        {"header": "Kind", "property": "kind"},
+        {"header": "Summary", "property": "summary"},
+        {"header": "Last seen", "property": "last_seen_at"}
+      ]
+    },
+    "holds_on_work": {
+      "object_type": "hold",
+      "args": [],
+      "filter": {"all": [{"eq": ["status", "active"]}, {"none": [{"unresolved": "subject"}]}]},
+      "order": [{"property": "set_at", "direction": "asc"}],
+      "columns": [
+        {"header": "Effect", "property": "effect"},
+        {"header": "Until", "property": "until"},
+        {"header": "Subject", "property": "subject"},
+        {"header": "Scope", "property": "scope"}
+      ]
+    },
+    "reviews_of_unit": {
+      "object_type": "review",
+      "args": ["unit"],
+      "filter": {"all": [{"eq": ["unit", "$unit"]}]},
+      "order": [{"property": "started_at", "direction": "asc"}],
+      "columns": [
+        {"header": "Key", "property": "$key"},
+        {"header": "Kind", "property": "kind"},
+        {"header": "Head", "property": "head"},
+        {"header": "Round", "property": "round"},
+        {"header": "Status", "property": "status"},
+        {"header": "Verdict", "property": "verdict"},
+        {"header": "Closed at", "property": "closed_at"}
+      ]
+    },
+    "runs_of_unit": {
+      "object_type": "run",
+      "args": ["unit"],
+      "filter": {"all": [{"eq": ["unit", "$unit"]}]},
+      "order": [{"property": "started_at", "direction": "asc"}],
+      "columns": [
+        {"header": "Key", "property": "$key"},
+        {"header": "Role", "property": "role"},
+        {"header": "Model", "property": "model"},
+        {"header": "Status", "property": "status"},
+        {"header": "State", "property": "state"},
+        {"header": "Started at", "property": "started_at"},
+        {"header": "Ended at", "property": "ended_at"}
+      ]
+    },
+    "principles": {
+      "object_type": "principle",
+      "args": [],
+      "filter": {"all": [{"eq": ["status", "current"]}]},
+      "order": [{"property": "order_key", "direction": "asc"}],
+      "limit": 1000,
+      "columns": [
+        {"header": "Order", "property": "order_key"},
+        {"header": "Key", "property": "$key"},
+        {"header": "Parent", "property": "parent"},
+        {"header": "Statement", "property": "statement"},
+        {"header": "Requests", "property": "requests"}
+      ]
+    },
+    "bottlenecks": {
+      "blocks": [
+        {
+          "heading": "Open",
+          "table": {
+            "object_type": "finding",
+            "filter": {"all": [{"eq": ["kind", "bottleneck"]}, {"in": ["state", ["open", "planned"]]}]},
+            "order": [{"property": "$key", "direction": "asc"}],
+            "columns": [
+              {"header": "Key", "property": "$key"},
+              {"header": "Bottleneck", "property": "summary"},
+              {"header": "Value and command", "property": "evidence"},
+              {"header": "Last seen", "property": "last_seen_at"}
+            ],
+            "limit": 200
+          }
+        },
+        {
+          "heading": "Closed",
+          "list": {
+            "object_type": "finding",
+            "filter": {"all": [{"eq": ["kind", "bottleneck"]}, {"in": ["state", ["closed", "dismissed"]]}]},
+            "order": [{"property": "$key", "direction": "asc"}],
+            "properties": ["$key", "summary", "reason"],
+            "limit": 200
+          }
+        }
+      ]
+    }
+  }
+}

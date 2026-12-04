@@ -1288,3 +1288,142 @@ fn actions_read_no_property_through_an_interface() {
         vec![("invalid_rule_target", "/action_types/act/rules/0/target")]
     );
 }
+
+#[test]
+fn migrations_and_status_are_checked() {
+    // spec: specs/ont/schema-plan.md#R1
+    // spec: specs/ont/schema-plan.md#R2
+    // A schema without the new members serializes without them.
+    let plain: Schema = serde_json::from_value(base_value()).unwrap();
+    let out = serde_json::to_value(&plain).unwrap();
+    assert!(out.get("migrations").is_none());
+    assert!(out["object_types"]["thing"].get("status").is_none());
+    assert!(
+        out["object_types"]["thing"]["properties"]["name"]
+            .get("status")
+            .is_none()
+    );
+    let base = || {
+        let mut m = base_value();
+        m["object_types"]["thing"]["properties"]["note"] =
+            json!({"type":"string","max_bytes":4,"status":"deprecated"});
+        m["object_types"]["thing"]["status"] = json!("deprecated");
+        m
+    };
+    let with = |migrations: Value| {
+        let mut m = base();
+        m["migrations"] = migrations;
+        m
+    };
+    // Every rule held: no violation, and the members serialize as given.
+    let good = json!([
+        {"drop":{"object_type":"gone"}},
+        {"drop":{"object_type":"thing","property":"old"}},
+        {"retire":{"object_type":"thing","with":"deprecate"}},
+        {"retire":{"object_type":"thing","property":"note","with":"deprecate"}},
+        {"retire":{"object_type":"lost","with":"archive"}},
+        {"backfill":{"object_type":"thing","property":"name","value":"x"}},
+        {"narrow":{"object_type":"thing","property":"note","value":null}},
+        {"narrow":{"object_type":"thing","property":"name","value":"y"}}
+    ]);
+    assert_eq!(pairs(&check_of(with(good.clone()))), vec![]);
+    let parsed: Schema = serde_json::from_value(with(good.clone())).unwrap();
+    let out = serde_json::to_value(&parsed).unwrap();
+    assert_eq!(out["migrations"], good);
+    assert_eq!(out["object_types"]["thing"]["status"], "deprecated");
+    // Each broken rule is one invalid_migration at its index.
+    for broken in [
+        json!({"drop":{"object_type":"thing"}}),
+        json!({"drop":{"object_type":"thing","property":"name"}}),
+        json!({"drop":{"object_type":"gone","property":"name"}}),
+        json!({"retire":{"object_type":"thing","property":"name","with":"archive"}}),
+        json!({"retire":{"object_type":"thing","with":"archive"}}),
+        json!({"retire":{"object_type":"thing","property":"name","with":"deprecate"}}),
+        json!({"retire":{"object_type":"gone","with":"deprecate"}}),
+        json!({"backfill":{"object_type":"thing","property":"name","value":null}}),
+        json!({"backfill":{"object_type":"thing","property":"name","value":5}}),
+        json!({"backfill":{"object_type":"thing","property":"note","value":"too long"}}),
+        json!({"backfill":{"object_type":"thing","property":"missing","value":"x"}}),
+        json!({"backfill":{"object_type":"gone","property":"name","value":"x"}}),
+        json!({"narrow":{"object_type":"thing","property":"name","value":null}}),
+        json!({"narrow":{"object_type":"thing","property":"note","value":3}}),
+    ] {
+        assert_eq!(
+            pairs(&check_of(with(json!([broken])))),
+            vec![("invalid_migration", "/migrations/0")],
+            "{broken}"
+        );
+    }
+    // A type that is not deprecated takes no retire with deprecate.
+    let mut m = with(json!([{"retire":{"object_type":"thing","with":"deprecate"}}]));
+    m["object_types"]["thing"]
+        .as_object_mut()
+        .unwrap()
+        .remove("status");
+    assert_eq!(
+        pairs(&check_of(m)),
+        vec![("invalid_migration", "/migrations/0")]
+    );
+    // A second migration of the same member, type and property.
+    let twice = json!([
+        {"backfill":{"object_type":"thing","property":"name","value":"a"}},
+        {"narrow":{"object_type":"thing","property":"name","value":"b"}},
+        {"backfill":{"object_type":"thing","property":"name","value":"c"}}
+    ]);
+    assert_eq!(
+        pairs(&check_of(with(twice))),
+        vec![("invalid_migration", "/migrations/2")]
+    );
+    // An action parameter has no status.
+    let mut m = base_value();
+    m["grants"][0]["actions"] = json!(["act"]);
+    m["action_types"] = json!({"act":{"parameters":{"p":{"type":"string","status":"deprecated"}},
+        "submission_criteria":[],"rules":[]}});
+    assert_eq!(
+        pairs(&check_of(m.clone())),
+        vec![("invalid_status", "/action_types/act/parameters/p/status")]
+    );
+    // Installed bytes exempt neither code.
+    let bytes = serde_json::to_vec(&m).unwrap();
+    let refused = Schema::check_installed_bytes(&bytes, &BTreeSet::new()).unwrap_err();
+    assert_eq!(refused[0].code, "invalid_status");
+    let bytes = serde_json::to_vec(&with(json!([{"drop":{"object_type":"thing"}}]))).unwrap();
+    let refused = Schema::check_installed_bytes(&bytes, &BTreeSet::new()).unwrap_err();
+    assert_eq!(refused[0].code, "invalid_migration");
+    // Another word, another member or two members are parse refusals.
+    for (status, migration) in [
+        (json!("retired"), json!([])),
+        (
+            json!("deprecated"),
+            json!([{"remove":{"object_type":"gone"}}]),
+        ),
+        (
+            json!("deprecated"),
+            json!([{"drop":{"object_type":"gone"},"narrow":{"object_type":"thing","property":"name","value":"x"}}]),
+        ),
+        (
+            json!("deprecated"),
+            json!([{"drop":{"object_type":"gone","value":1}}]),
+        ),
+        (
+            json!("deprecated"),
+            json!([{"retire":{"object_type":"lost","with":"forget"}}]),
+        ),
+        (
+            json!("deprecated"),
+            json!([{"backfill":{"object_type":"thing","property":"name"}}]),
+        ),
+    ] {
+        let mut m = with(migration.clone());
+        m["object_types"]["thing"]["status"] = status;
+        let bytes = serde_json::to_vec(&m).unwrap();
+        assert!(Schema::parse(&bytes).is_err(), "{migration}");
+        assert!(
+            Schema::check_bytes(&bytes, &BTreeSet::new()).is_err(),
+            "{migration}"
+        );
+    }
+    for code in ["invalid_migration", "invalid_status"] {
+        assert!(ont_core::schema::codes::ALL.contains(&code), "{code}");
+    }
+}

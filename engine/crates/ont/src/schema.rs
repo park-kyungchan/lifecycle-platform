@@ -170,6 +170,21 @@ fn install_at_default(
         )
         .into());
     }
+    check_provenance(req)?;
+    let bytes = read_schema_file(&req.file)?;
+    install_bytes(
+        ctx,
+        &bytes,
+        req.source_repository.clone(),
+        req.source_commit.clone(),
+        None,
+    )
+}
+
+/// The provenance options of the file form: `--source-repository` an
+/// `OWNER/REPO` slug and `--source-commit` 40 hexadecimal characters, else
+/// `invalid_argument` at the option.
+pub(crate) fn check_provenance(req: &InstallRequest) -> Result<(), Failure> {
     if let Some(repo) = &req.source_repository
         && !valid_slug(repo)
     {
@@ -188,14 +203,7 @@ fn install_at_default(
         .with("argument", json!("--source-commit"))
         .into());
     }
-    let bytes = read_schema_file(&req.file)?;
-    install_bytes(
-        ctx,
-        &bytes,
-        req.source_repository.clone(),
-        req.source_commit.clone(),
-        None,
-    )
+    Ok(())
 }
 
 /// Install the schema at a merged commit of a repository checkout.

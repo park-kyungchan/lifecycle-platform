@@ -82,6 +82,8 @@ pub mod codes {
     pub const INTERFACE_REFERENCE_FROM_SOURCE: &str = "interface_reference_from_source";
     pub const SQL_LIMIT_WITHOUT_ORDER_BY: &str = "sql_limit_without_order_by";
     pub const INVALID_FUNCTION_CALL: &str = "invalid_function_call";
+    pub const INVALID_MIGRATION: &str = "invalid_migration";
+    pub const INVALID_STATUS: &str = "invalid_status";
     pub const ALL: &[&str] = &[
         INVALID_FORMAT,
         INVALID_VERSION,
@@ -153,6 +155,8 @@ pub mod codes {
         INTERFACE_REFERENCE_FROM_SOURCE,
         SQL_LIMIT_WITHOUT_ORDER_BY,
         INVALID_FUNCTION_CALL,
+        INVALID_MIGRATION,
+        INVALID_STATUS,
     ];
 }
 /// Whether rule `j` of an action (a `modify_object`, `delete_object`,
@@ -392,6 +396,86 @@ pub struct PropertyDef {
     /// property of a source-owned type that has `from` or `template`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transform: Option<Transform>,
+    /// `deprecated` marks a property a later version removes
+    /// (`specs/ont/schema-plan.md` R1); only the plan reads it, and an action
+    /// parameter has none (`invalid_status`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<Status>,
+}
+
+/// The status of an object type or a property (`specs/ont/schema-plan.md`
+/// R1): `deprecated` is the only word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Deprecated,
+}
+
+/// What a retirement does with the stored heads (`specs/ont/schema-plan.md`
+/// R1): `deprecate` keeps a declared type or property with the status
+/// `deprecated`, `archive` keeps the heads of a type the schema no longer
+/// declares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetireWith {
+    Deprecate,
+    Archive,
+}
+
+/// One migration a schema declares for the heads its install changes
+/// (`specs/ont/schema-plan.md` R1, R2): exactly one member, `drop`,
+/// `retire`, `backfill` or `narrow`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Migration {
+    Drop {
+        object_type: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        property: Option<String>,
+    },
+    Retire {
+        object_type: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        property: Option<String>,
+        with: RetireWith,
+    },
+    Backfill {
+        object_type: String,
+        property: String,
+        value: Value,
+    },
+    Narrow {
+        object_type: String,
+        property: String,
+        value: Value,
+    },
+}
+impl Migration {
+    /// The member's name: `drop`, `retire`, `backfill` or `narrow`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Drop { .. } => "drop",
+            Self::Retire { .. } => "retire",
+            Self::Backfill { .. } => "backfill",
+            Self::Narrow { .. } => "narrow",
+        }
+    }
+    /// The object type the migration names.
+    pub fn object_type(&self) -> &str {
+        match self {
+            Self::Drop { object_type, .. }
+            | Self::Retire { object_type, .. }
+            | Self::Backfill { object_type, .. }
+            | Self::Narrow { object_type, .. } => object_type,
+        }
+    }
+    /// The property the migration names, if any.
+    pub fn property(&self) -> Option<&str> {
+        match self {
+            Self::Drop { property, .. } | Self::Retire { property, .. } => property.as_deref(),
+            Self::Backfill { property, .. } | Self::Narrow { property, .. } => Some(property),
+        }
+    }
 }
 
 /// The only named transforms a mapping may name (applied by the indexer).
@@ -980,6 +1064,10 @@ pub struct ObjectType {
     /// (`specs/ont/schema-language.md` R32).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub implements: Vec<String>,
+    /// `deprecated` marks a type a later version removes
+    /// (`specs/ont/schema-plan.md` R1); only the plan reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<Status>,
 }
 
 /// An interface: a name and the properties every type that implements it
@@ -2350,6 +2438,10 @@ pub struct Schema {
     pub functions: BTreeMap<String, FunctionDef>,
     #[serde(default)]
     pub grants: Vec<SchemaGrant>,
+    /// What an install of this version does with the stored heads its
+    /// breaking changes touch (`specs/ont/schema-plan.md` R1, R2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub migrations: Vec<Migration>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3473,7 +3565,68 @@ pub fn check(schema: &Schema, other_domains_types: &BTreeSet<String>) -> Vec<Vio
             }
         }
     }
+    check_migrations(schema, &mut out);
     out
+}
+
+/// `invalid_status` at a status of an action parameter and
+/// `invalid_migration` at `/migrations/<i>` for a migration that breaks its
+/// rule (`specs/ont/schema-plan.md` R2).
+fn check_migrations(schema: &Schema, out: &mut Vec<Violation>) {
+    for (name, at) in &schema.action_types {
+        for (p, def) in &at.parameters {
+            if def.status.is_some() {
+                out.push(Violation::new(
+                    codes::INVALID_STATUS,
+                    format!("/action_types/{}/parameters/{}/status", esc(name), esc(p)),
+                ));
+            }
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for (i, m) in schema.migrations.iter().enumerate() {
+        let ty = schema.object_types.get(m.object_type());
+        let prop = |p: &str| ty.and_then(|t| t.properties.get(p));
+        let deprecated = |s: Option<Status>| s == Some(Status::Deprecated);
+        let valid = match m {
+            Migration::Drop { property: None, .. } => ty.is_none(),
+            Migration::Drop {
+                property: Some(p), ..
+            } => ty.is_some() && prop(p).is_none(),
+            Migration::Retire { property, with, .. } => match (with, property) {
+                (RetireWith::Archive, None) => ty.is_none(),
+                (RetireWith::Archive, Some(_)) => false,
+                (RetireWith::Deprecate, Some(p)) => prop(p).is_some_and(|d| deprecated(d.status)),
+                (RetireWith::Deprecate, None) => ty.is_some_and(|t| deprecated(t.status)),
+            },
+            Migration::Backfill {
+                property, value, ..
+            } => prop(property).is_some_and(|d| !value.is_null() && value_fits(schema, d, value)),
+            Migration::Narrow {
+                property, value, ..
+            } => prop(property).is_some_and(|d| {
+                if value.is_null() {
+                    !d.required
+                } else {
+                    value_fits(schema, d, value)
+                }
+            }),
+        };
+        let again = !seen.insert((m.kind(), m.object_type(), m.property()));
+        if !valid || again {
+            out.push(Violation::new(
+                codes::INVALID_MIGRATION,
+                format!("/migrations/{i}"),
+            ));
+        }
+    }
+}
+
+/// Whether `value` is a value the property admits, as `validate_fields`
+/// checks one: its type and its `max_bytes`.
+fn value_fits(schema: &Schema, def: &PropertyDef, value: &Value) -> bool {
+    validate_value(schema, &def.ty, value).is_ok()
+        && !matches!((def.max_bytes, value), (Some(limit), Value::String(s)) if s.len() as u64 > limit)
 }
 
 /// Whether the parameter `name` of `at` is a reference to an interface.
