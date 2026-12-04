@@ -4,7 +4,7 @@
 //! domain's file a request; candidates are chosen by SQL over the view
 //! `object_<type>`. Added here only: `history` and `select` in get, `select`
 //! in search, `limit: 0`, the null rule of search (R11) and of aggregate
-//! (R16), the metrics and keys of aggregate (R13 to R15), the filters of log
+//! (R16), the second scan of a search over a range (R32), the metrics and keys of aggregate (R13 to R15), the filters of log
 //! (R17 to R21), `about` and `names` of describe (R27, R28) and the copies of
 //! each domain's file (R30, R31). `action validate` and `action apply` read
 //! their snapshot through [`SqlActionRead`] and [`SqlActionTx`]
@@ -230,7 +230,10 @@ fn select_observations(result: &mut Value, names: &[String]) {
     }
 }
 
-/// `search` (R2, R9, R10, R11): the present core's reader, the null rule on.
+/// `search` (R2, R9, R10, R11, R32): the present core's reader, the null
+/// rule on; a scan that ends `result_too_large` with range leaves reachable
+/// through `all` nodes is scanned again over the candidates those leaves
+/// leave (R32), else its answer stands (R5).
 pub(crate) fn search(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, Failure> {
     let req = SqlSearchRequest::parse(request)?;
     let limit = match req.limit {
@@ -270,7 +273,29 @@ pub(crate) fn search(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer
         limit: given,
         continuation,
     };
-    search::read_search_selected(ctx, &search, select.as_deref(), limit, SCAN_LIMIT, &source)
+    match search::read_search_selected(ctx, &search, select.as_deref(), limit, SCAN_LIMIT, &source)
+    {
+        Err(Failure::Refused(r)) if r.code == "result_too_large" => {
+            let ranges = search::range_leaves(search.filter.as_ref());
+            if ranges.is_empty() {
+                return Err(Failure::Refused(r));
+            }
+            let used = search::check_filter(set, &search.object_type, search.filter.as_ref())?;
+            search::read_search_selected(
+                ctx,
+                &search,
+                select.as_deref(),
+                limit,
+                SCAN_LIMIT,
+                &Narrowed {
+                    read: &source,
+                    ranges,
+                    used,
+                },
+            )
+        }
+        answered => answered,
+    }
 }
 
 /// `around` (R2, R10): the present core's reader, ont-store's candidates.
@@ -783,6 +808,102 @@ impl SqlRead<'_> {
         }
         row.fresh_until < now
     }
+
+    /// The candidates of `ty` after `after` (R6), in key order, at most
+    /// `limit`; with `narrow`, less each head [`Self::excluded`] leaves out
+    /// (R32).
+    #[allow(clippy::too_many_arguments)]
+    fn candidates(
+        &self,
+        ty: &str,
+        condition: Option<&CandidateCondition>,
+        now: u64,
+        limit: usize,
+        after: Option<&Id>,
+        scopes: &[Scope],
+        narrow: Option<(&[&Filter], &BTreeSet<String>)>,
+    ) -> Result<Vec<HeadAccess>, StoreRefusal> {
+        if now > ont_store::NEVER_STALE {
+            return Err(StoreRefusal::new("clock_out_of_range"));
+        }
+        let Some((snapshot, schema)) = self.source else {
+            return Ok(Vec::new());
+        };
+        let Some(ty_def) = schema.object_types.get(ty) else {
+            return Err(store_failure());
+        };
+        let mut out = Vec::new();
+        if limit == 0 {
+            return Ok(out);
+        }
+        let mut cursor = after.map(|id| id.native_key.clone()).unwrap_or_default();
+        loop {
+            let rows = Self::rows(snapshot, schema, ty, &cursor)?;
+            let Some(last) = rows.last() else {
+                return Ok(out);
+            };
+            cursor = last.key.clone();
+            for row in rows {
+                if !scopes.iter().any(|s| s.matches(&row.scope)) {
+                    continue;
+                }
+                if let Some(c) = condition
+                    && !self.candidate(ty_def, c, &row, now)
+                {
+                    continue;
+                }
+                if let Some((ranges, used)) = narrow
+                    && self.excluded(ty_def, ranges, used, &row, now)
+                {
+                    continue;
+                }
+                out.push(HeadAccess {
+                    id: Id {
+                        object_type: ty.to_string(),
+                        namespace: schema.namespace.clone(),
+                        native_key: row.key,
+                    },
+                    scope: row.scope,
+                    retracted: false,
+                });
+                if out.len() == limit {
+                    return Ok(out);
+                }
+            }
+        }
+    }
+
+    /// Whether the second scan of R32 leaves `row` out: a head fresh at
+    /// `now`, of complete coverage and the latest pin, every used property a
+    /// value or null by R11, on which one range leaf is false as search
+    /// compares values; a scan would count it in `scanned` only.
+    fn excluded(
+        &self,
+        ty: &ObjectType,
+        ranges: &[&Filter],
+        used: &BTreeSet<String>,
+        row: &Row,
+        now: u64,
+    ) -> bool {
+        if row.fresh_until < now
+            || row.coverage != Coverage::Complete
+            || self.set.pin(&row.pin.domain) != Some(&row.pin)
+        {
+            return false;
+        }
+        let nulls = if self.null_rule {
+            search::null_properties(Some(ty), &row.fields)
+        } else {
+            BTreeSet::new()
+        };
+        let resolved = used
+            .iter()
+            .all(|p| matches!(row.fields.get(p), Some(Knowledge::Value(_))) || nulls.contains(p));
+        resolved
+            && ranges
+                .iter()
+                .any(|leaf| search::eval_null(leaf, &row.fields, &nulls) == search::Tri::False)
+    }
 }
 
 impl GetSource for SqlRead<'_> {
@@ -863,49 +984,7 @@ impl AroundSource for SqlRead<'_> {
         after: Option<&Id>,
         scopes: &[Scope],
     ) -> Result<Vec<HeadAccess>, StoreRefusal> {
-        if now > ont_store::NEVER_STALE {
-            return Err(StoreRefusal::new("clock_out_of_range"));
-        }
-        let Some((snapshot, schema)) = self.source else {
-            return Ok(Vec::new());
-        };
-        let Some(ty_def) = schema.object_types.get(ty) else {
-            return Err(store_failure());
-        };
-        let mut out = Vec::new();
-        if limit == 0 {
-            return Ok(out);
-        }
-        let mut cursor = after.map(|id| id.native_key.clone()).unwrap_or_default();
-        loop {
-            let rows = Self::rows(snapshot, schema, ty, &cursor)?;
-            let Some(last) = rows.last() else {
-                return Ok(out);
-            };
-            cursor = last.key.clone();
-            for row in rows {
-                if !scopes.iter().any(|s| s.matches(&row.scope)) {
-                    continue;
-                }
-                if let Some(c) = condition
-                    && !self.candidate(ty_def, c, &row, now)
-                {
-                    continue;
-                }
-                out.push(HeadAccess {
-                    id: Id {
-                        object_type: ty.to_string(),
-                        namespace: schema.namespace.clone(),
-                        native_key: row.key,
-                    },
-                    scope: row.scope,
-                    retracted: false,
-                });
-                if out.len() == limit {
-                    return Ok(out);
-                }
-            }
-        }
+        self.candidates(ty, condition, now, limit, after, scopes, None)
     }
     fn head_after_access(&self, access: &HeadAccess) -> Result<Option<SchemaHead>, StoreRefusal> {
         if access.retracted {
@@ -949,6 +1028,50 @@ impl AroundSource for SqlRead<'_> {
     }
     fn null_rule(&self) -> bool {
         self.null_rule
+    }
+}
+
+/// The source of the second scan of a search (R32): the heads and the null
+/// rule of `read`, its candidates less each head `excluded` leaves out by
+/// `ranges`, the range leaves reachable through `all` nodes, and `used`,
+/// the properties the filter names.
+struct Narrowed<'a> {
+    read: &'a SqlRead<'a>,
+    ranges: Vec<&'a Filter>,
+    used: BTreeSet<String>,
+}
+
+impl AroundSource for Narrowed<'_> {
+    fn schema_set(&self) -> &SchemaSet {
+        AroundSource::schema_set(self.read)
+    }
+    fn head_access(&self, id: &Id) -> Result<Option<HeadAccess>, StoreRefusal> {
+        AroundSource::head_access(self.read, id)
+    }
+    fn candidate_access(
+        &self,
+        ty: &str,
+        condition: Option<&CandidateCondition>,
+        now: u64,
+        limit: usize,
+        after: Option<&Id>,
+        scopes: &[Scope],
+    ) -> Result<Vec<HeadAccess>, StoreRefusal> {
+        self.read.candidates(
+            ty,
+            condition,
+            now,
+            limit,
+            after,
+            scopes,
+            Some((self.ranges.as_slice(), &self.used)),
+        )
+    }
+    fn head_after_access(&self, access: &HeadAccess) -> Result<Option<SchemaHead>, StoreRefusal> {
+        self.read.head_after_access(access)
+    }
+    fn null_rule(&self) -> bool {
+        AroundSource::null_rule(self.read)
     }
 }
 
@@ -996,9 +1119,19 @@ fn file_access(
     };
     Ok(Some(HeadAccess {
         id: id.clone(),
-        scope: SqlRead::scope(&scope, schema).map_err(store_err)?,
+        scope: file_scope(&scope, schema)?,
         retracted: retracted_flag(retracted)?,
     }))
+}
+
+/// A stored scope of the action layer: read-sql's, and one that fails
+/// `Scope::validate` is `store_failure`, as `ont-sql` decodes a scope.
+fn file_scope(raw: &str, schema: &Schema) -> Result<Scope, Failure> {
+    let scope = SqlRead::scope(raw, schema).map_err(store_err)?;
+    if scope.validate().is_err() {
+        return Err(Failure::Internal(internal!("store_failure")));
+    }
+    Ok(scope)
 }
 
 /// The heads of `ty` after `after`'s key in key order, retracted ones
@@ -1036,7 +1169,7 @@ fn file_scan(
                 namespace: schema.namespace.clone(),
                 native_key: key,
             },
-            scope: SqlRead::scope(&scope, schema).map_err(store_err)?,
+            scope: file_scope(&scope, schema)?,
             retracted: retracted_flag(retracted)?,
         });
     }
@@ -1054,6 +1187,23 @@ fn file_read<'a>(set: &'a SchemaSet, file: &'a dyn DomainRead, schema: &'a Schem
         null_rule: false,
         window: 1,
     }
+}
+
+/// The head of an admission in the file of its schema: none for a retracted
+/// admission or one whose `scope` or `retracted` changed since, read before
+/// the payload (`specs/ont/action-sql.md` R7); else read-sql's head read.
+fn file_head(
+    set: &SchemaSet,
+    file: &dyn DomainRead,
+    schema: &Schema,
+    access: &HeadAccess,
+) -> Result<Option<SchemaHead>, Failure> {
+    if access.retracted || file_access(file, schema, &access.id)?.as_ref() != Some(access) {
+        return Ok(None);
+    }
+    file_read(set, file, schema)
+        .head_after_access(access)
+        .map_err(store_err)
 }
 
 /// The candidates of `ty` whose `via` holds `target`, as the present core's
@@ -1147,9 +1297,7 @@ impl SnapshotSource for SqlActionRead<'_> {
     }
     fn fetch_head(&mut self, access: &HeadAccess) -> Result<Option<SchemaHead>, Failure> {
         match self.parts(&access.id.object_type)? {
-            (set, Some((file, schema))) => file_read(set, file, schema)
-                .head_after_access(access)
-                .map_err(store_err),
+            (set, Some((file, schema))) => file_head(set, file, schema, access),
             (_, None) => Ok(None),
         }
     }
@@ -1289,9 +1437,7 @@ impl SnapshotSource for SqlActionTx<'_, '_> {
     }
     fn fetch_head(&mut self, access: &HeadAccess) -> Result<Option<SchemaHead>, Failure> {
         match self.parts(&access.id.object_type)? {
-            (set, Some((file, schema))) => file_read(set, file, schema)
-                .head_after_access(access)
-                .map_err(store_err),
+            (set, Some((file, schema))) => file_head(set, file, schema, access),
             (_, None) => Ok(None),
         }
     }
@@ -1672,6 +1818,8 @@ mod tests {
             );
             assert!(tx.fetch_scan("thing", 1, Some(&target)).unwrap().is_empty());
             assert!(tx.fetch_head(&current).is_err());
+            // A stale admission answers none before the fields are read.
+            assert_eq!(tx.fetch_head(&access).unwrap(), None);
         });
         // The validation source reads the same in its snapshot.
         let mut read = SqlActionRead::new(&store);
@@ -1681,5 +1829,98 @@ mod tests {
             vec![current.clone()]
         );
         assert!(read.fetch_head(&current).is_err());
+        assert_eq!(read.fetch_head(&access).unwrap(), None);
+        drop(read);
+        // A stored scope that does not validate: the admission and the scan
+        // fail `store_failure`.
+        let raw = ont_sql::rusqlite::Connection::open(t.0.join("work.sqlite")).unwrap();
+        raw.execute(
+            "UPDATE heads SET scope=?1",
+            [r#"{"namespace":{"instance":"vps://synthetic","account":"root"},"domain":"work","keys":{"tenant":""}}"#],
+        )
+        .unwrap();
+        drop(raw);
+        assert_eq!(
+            in_tx(&mut store, |tx| (
+                code(tx.fetch_access(&target).unwrap_err()),
+                code(tx.fetch_scan("thing", 1, None).unwrap_err())
+            )),
+            ("store_failure", "store_failure")
+        );
+    }
+
+    #[test]
+    fn append_refuses_unknown_type_other_domain_and_foreign_namespace() {
+        // spec: specs/ont/action-sql.md#R4
+        let t = Temp::new();
+        let mut store = store(&t);
+        let academy = serde_json::to_vec(&json!({
+            "format":"ontology-schema/v1","domain":"academy","version":1,
+            "namespace":{"instance":"vps://synthetic","account":"academy"},
+            "scope_keys":["tenant"],
+            "object_types":{"desk":{"owner":"ontology","primary_key":{"from":"/native_key"},
+                "properties":{"name":{"type":"string","required":true}}}}
+        }))
+        .unwrap();
+        store
+            .install_schema(
+                &academy,
+                &ont_sql::Install {
+                    installed_at: 1,
+                    ..ont_sql::Install::default()
+                },
+            )
+            .unwrap();
+        let item = |object_type: &str, account: &str| Append {
+            id: Id {
+                object_type: object_type.into(),
+                namespace: Namespace {
+                    instance: "vps://synthetic".into(),
+                    account: account.into(),
+                },
+                native_key: "k".into(),
+            },
+            scope: scope("t1"),
+            observation: observation("x"),
+        };
+        let (ghost, desk, foreign, sequences) = store
+            .write("work", |w| {
+                let mut tx = SqlActionTx::new(w, "work", 100, None);
+                let ghost = tx.append(&item("ghost", "root")).unwrap_err();
+                let desk = tx.append(&item("desk", "academy")).unwrap_err();
+                let foreign = tx.append(&item("thing", "other")).unwrap_err();
+                Ok((ghost, desk, foreign, tx.sequences.clone()))
+            })
+            .unwrap();
+        let violation = |f: &Failure| match f {
+            Failure::Refused(r) if r.code == "schema_violation" => {
+                r.extra["violation"]["code"].as_str().map(str::to_string)
+            }
+            _ => None,
+        };
+        assert_eq!(
+            violation(&ghost).as_deref(),
+            Some("unknown_type"),
+            "{ghost:?}"
+        );
+        assert!(
+            matches!(&desk, Failure::Internal(i) if i.code == "store_failure"),
+            "{desk:?}"
+        );
+        assert_eq!(
+            violation(&foreign).as_deref(),
+            Some("id_namespace_mismatch"),
+            "{foreign:?}"
+        );
+        assert!(sequences.is_empty());
+        for domain in ["work", "academy"] {
+            let reader = store.reader(domain).unwrap();
+            for table in ["heads", "history"] {
+                let rows: i64 = reader
+                    .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(rows, 0, "{domain} {table}");
+            }
+        }
     }
 }
