@@ -17,6 +17,7 @@
 mod forks;
 use ap::host::{Answer, Failure, Host, Reply, System};
 use ap::unit::drive::{Refusal, approve_key_form, arguments, decide, execute};
+use ap::unit::render::page_digest;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -8332,4 +8333,93 @@ fn r53_a_gc_in_the_clone_leaves_the_loose_branch_ref_and_its_directory() {
     assert_eq!(held.metadata().unwrap().nlink(), 0);
     let x = holder.join("x").symlink_metadata();
     assert!(!x.is_ok_and(|m| m.file_type().is_file()));
+}
+
+/// A commit of `main` pushed from elsewhere whose `specs/w.md` is `text`: the commit.
+fn main_with(f: &F, text: &str) -> String {
+    let other = f.t.join("other");
+    if !other.exists() {
+        f.push_from_elsewhere("main", "notes-a.md");
+    }
+    std::fs::create_dir_all(other.join("specs")).unwrap();
+    std::fs::write(other.join("specs/w.md"), text).unwrap();
+    git(&other, &["add", "-A"]);
+    git(&other, &["commit", "--quiet", "-m", "invented requirement"]);
+    git(
+        &other,
+        &["push", "--quiet", "origin", "HEAD:refs/heads/main"],
+    );
+    git(&other, &["rev-parse", "HEAD"])
+}
+/// A review that accepted the unit's page as it is now, with the base `base`, closed at `closed`.
+fn page_accepted(f: &mut F, key: &str, base: &str, closed: &str) {
+    let review = json!({"kind": "page", "unit": oid("unit", KEY), "status": "closed",
+        "verdict": "accept", "head": page_digest(KEY, &f.unit()), "base": base,
+        "started_at": "2026-11-18T00:00:00Z", "closed_at": closed});
+    f.put("review", key, review);
+}
+
+// spec: specs/ap/unit-run.md#R54
+#[test]
+fn r54_a_changed_cited_requirement_stops_the_unit_before_an_author_stage() {
+    let mut f = F::new();
+    let b = main_with(&f, "- R1: a widget is listed once.\n");
+    let t = main_with(&f, "- R1: a widget is listed twice.\n");
+    f.set_unit(json!({"specs": ["specs/w.md#R1", "specs/w.md"]}));
+    page_accepted(&mut f, "page-1", &b, "2026-11-18T01:00:00Z");
+    f.steps(&["implement", "accept"]);
+    let a = f.stopped("cited_requirement_changed");
+    assert_eq!(a["stop_detail"], "specs/w.md#R1", "{a}");
+    assert_eq!(f.launches, 0);
+    let actions = f.actions();
+    assert_eq!(
+        (
+            actions.first().map(String::as_str),
+            actions.last().map(String::as_str)
+        ),
+        (Some("start_unit"), Some("stop_unit")),
+        "{actions:?}"
+    );
+    assert!(
+        !actions
+            .iter()
+            .any(|a| a == "start_unit_review" || a == "record_head"),
+        "{actions:?}"
+    );
+    assert!(f.wt().symlink_metadata().is_err(), "no worktree");
+    // A look accepts the page anew at the call's base: the resumed unit goes on.
+    page_accepted(&mut f, "page-2", &t, "2026-11-18T02:00:00Z");
+    let (a, _) = f.ok();
+    assert!(f.actions().iter().any(|a| a == "resume_unit"));
+    assert_eq!(a["state"], "merged", "{a}");
+    assert!(f.launches >= 1);
+}
+
+// spec: specs/ap/unit-run.md#R54
+#[test]
+fn r54_the_stop_detail_lists_the_entries_and_ends_with_their_count_when_cut() {
+    let entry = |i: usize| format!("specs/{}-{i:02}.md#R1", "w".repeat(80));
+    let mut f = F::new();
+    let entries: Vec<String> = (0..20).map(entry).collect();
+    f.set_unit(json!({ "specs": entries }));
+    page_accepted(&mut f, "page-1", &"0".repeat(40), "2026-11-18T01:00:00Z");
+    f.steps(&["implement", "accept"]);
+    let a = f.stopped("cited_requirement_changed");
+    let detail = a["stop_detail"].as_str().unwrap();
+    assert!(detail.len() <= 1000, "{detail}");
+    assert!(detail.ends_with("; 20 entries"), "{detail}");
+    let (list, _) = detail.rsplit_once("; ").unwrap();
+    let kept: Vec<&str> = list.split(", ").collect();
+    let k = kept.len();
+    assert_eq!(kept, entries[..k], "{detail}");
+    let one_more = format!("{}; 20 entries", entries[..=k].join(", "));
+    assert!(one_more.len() > 1000, "{k}");
+    // Two entries fit: the detail is the list alone.
+    let mut f = F::new();
+    let entries: Vec<String> = (0..2).map(entry).collect();
+    f.set_unit(json!({ "specs": entries }));
+    page_accepted(&mut f, "page-1", &"0".repeat(40), "2026-11-18T01:00:00Z");
+    f.steps(&["implement", "accept"]);
+    let a = f.stopped("cited_requirement_changed");
+    assert_eq!(a["stop_detail"], entries.join(", "), "{a}");
 }

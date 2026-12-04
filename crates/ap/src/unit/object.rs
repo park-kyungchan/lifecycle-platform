@@ -683,6 +683,146 @@ pub(super) fn citations_judged(
     let detail = json!({"failed": shown, "count": failed.len()});
     Err(fail(first.code, &first.field, detail))
 }
+/// A `specs` entry of the form `<path>#R<n>` (R63): its path and its requirement's digits as the entry
+/// writes them; another entry is none.
+fn cited_entry(entry: &str) -> Option<(&str, &str)> {
+    let (path, requirement) = entry.rsplit_once('#')?;
+    let digits = requirement.strip_prefix('R')?;
+    let cited =
+        !path.is_empty() && !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit());
+    cited.then_some((path, digits))
+}
+/// The text of the file `path` of the tree `commit` of the clone, read as UTF-8 with U+FFFD for a sequence
+/// that is not one; `None` when the tree names no file of mode 100644 or 100755 there (R63).
+fn file_text(
+    s: &mut impl System,
+    clone: &str,
+    commit: &str,
+    path: &str,
+) -> Result<Option<String>, Failure> {
+    let Some(n) = node(s, clone, commit, path)? else {
+        return Ok(None);
+    };
+    if n.mode != "100644" && n.mode != "100755" {
+        return Ok(None);
+    }
+    let bytes = git_bytes(s, &["-C", clone, "cat-file", "blob", &n.object], "cat-file")?;
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+}
+/// The wording of the requirement `R<digits>` in a file's text (R63): the text after the colon, white space
+/// stripped at both ends, of its first line that begins with `- R<n>:` or `- R<n> [draft]:`.
+fn wording(text: &str, digits: &str) -> Option<String> {
+    let (plain, draft) = (format!("- R{digits}:"), format!("- R{digits} [draft]:"));
+    text.split('\n').find_map(|line| {
+        let rest = line
+            .strip_prefix(&plain)
+            .or_else(|| line.strip_prefix(&draft))?;
+        Some(rest.trim().to_owned())
+    })
+}
+/// R63: the cited requirements of the unit `key` read as `u`, compared between B, the `base` of the newest
+/// accepting page review of the unit's page digest, and `base`, the commit of the call's fetch: the
+/// changed `specs` entries with their index, in entry order. A unit that cites no `<path>#R<n>` reads
+/// nothing; one without such a review, or whose newest one has no `base`, and a B equal to `base`, are not
+/// compared. A B that cannot be read counts every entry changed, and a failed read at B its entry: a read
+/// of B is never `git_failed`; a failed read at `base` is. It fetches nothing and writes nothing. Called
+/// by `ready` (`on_base`) and by `ap unit run` (`specs/ap/unit-run.md` R54), never by a look.
+pub(super) fn cited_changed(
+    s: &mut impl System,
+    store: Option<&str>,
+    key: &str,
+    u: &Value,
+    clone: &str,
+    base: &str,
+) -> Result<Vec<(usize, String)>, Failure> {
+    let specs = u
+        .get("specs")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten();
+    let entries: Vec<(usize, &str, &str, &str)> = specs
+        .enumerate()
+        .filter_map(|(i, e)| {
+            let e = e.as_str()?;
+            cited_entry(e).map(|(path, digits)| (i, e, path, digits))
+        })
+        .collect();
+    if entries.is_empty() {
+        return Ok(vec![]);
+    }
+    // The newest accepting review of the page as read, by `closed_at` as text and then by key.
+    let digest = render::page_digest(key, u);
+    let keys = at(
+        store::view_keys(s, store, "reviews_of_unit", json!({"unit": key})),
+        "reviews",
+    )?;
+    let mut newest: Option<(String, String, Value)> = None;
+    for k in keys {
+        let review = at(store::get_of::<objects::Review>(s, store, &k), "reviews")?;
+        let Some(v) = review else { continue };
+        if v["kind"] != "page"
+            || v["status"] != "closed"
+            || v["verdict"] != "accept"
+            || v["head"] != digest
+        {
+            continue;
+        }
+        let closed = v["closed_at"].as_str().unwrap_or_default().to_owned();
+        let newer = newest
+            .as_ref()
+            .is_none_or(|(c, n, _)| (closed.as_str(), k.as_str()) > (c.as_str(), n.as_str()));
+        if newer {
+            newest = Some((closed, k, v));
+        }
+    }
+    let Some(b) = newest.and_then(|(_, _, v)| v["base"].as_str().map(str::to_owned)) else {
+        return Ok(vec![]);
+    };
+    if b == base {
+        return Ok(vec![]);
+    }
+    let all = || entries.iter().map(|e| (e.0, e.1.to_owned())).collect();
+    let hex = b.len() == 40
+        && b.bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
+    if !hex {
+        return Ok(all());
+    }
+    let exists: Vec<String> = ["-C", clone, "cat-file", "-e", &format!("{b}^{{commit}}")]
+        .iter()
+        .map(|w| (*w).to_owned())
+        .collect();
+    if !s
+        .call("git", &exists, &Value::Null, 60_000)
+        .is_ok_and(|r| r.success)
+    {
+        return Ok(all());
+    }
+    // The text of each file at each commit, read once: at B a failed read is kept as such.
+    let mut at_b: BTreeMap<&str, Option<Option<String>>> = BTreeMap::new();
+    let mut at_t: BTreeMap<&str, Option<String>> = BTreeMap::new();
+    let mut changed = vec![];
+    for (i, entry, path, digits) in entries.iter().copied() {
+        if !at_b.contains_key(path) {
+            at_b.insert(path, file_text(s, clone, &b, path).ok());
+        }
+        if !at_t.contains_key(path) {
+            at_t.insert(path, file_text(s, clone, base, path)?);
+        }
+        let then = match &at_b[path] {
+            None => {
+                changed.push((i, entry.to_owned()));
+                continue;
+            }
+            Some(text) => text.as_deref().and_then(|t| wording(t, digits)),
+        };
+        let now = at_t[path].as_deref().and_then(|t| wording(t, digits));
+        if then != now {
+            changed.push((i, entry.to_owned()));
+        }
+    }
+    Ok(changed)
+}
 fn read_first_ok(e: &str) -> bool {
     let Some((path, range)) = e.rsplit_once(':') else {
         return true;
@@ -1355,7 +1495,7 @@ fn ready(
         }
         // The routing map's tests, before the acceptance checks run on the base (`specs/ap/routing.md` R7).
         super::routing::check_unit(s, store, &u)?;
-        (base, checks) = on_base(s, store, &u)?;
+        (base, checks) = on_base(s, store, key, &u)?;
     }
     let action = ready_action(key, &u, digest)?;
     let call = work::Call {
@@ -1728,18 +1868,33 @@ pub(super) fn copy(s: &mut impl System, clone: &str, dir: &str, base: &str) -> R
     git_step(s, &checkout, "checkout").map(|_| ())
 }
 /// The acceptance checks of `u` on the base, in a throwaway copy (R23 to R27): the base and the checks.
+/// Before the copy, the citations on the base (R46) and the cited requirements of R63, which only
+/// `ready` compares here: a look judges R46 itself and never compares them.
 fn on_base(
     s: &mut impl System,
     store: Option<&str>,
+    key: &str,
     u: &Value,
 ) -> Result<(Value, Vec<Value>), Failure> {
     let Some(repository) = u["repository"].as_str().filter(|r| !r.is_empty()) else {
         return checks_on_base(s, u, None, None);
     };
-    // The fetch, then the citations on the base (R46), then the copy and the checks.
+    // The fetch, then the citations on the base (R46), the cited requirements (R63), then the copy
+    // and the checks.
     let clone = clone_of(s, repository)?;
     let base = fetch(s, &clone)?;
     citations_judged(s, store, u, &clone, &base)?;
+    let changed = cited_changed(s, store, key, u, &clone, &base)?;
+    if let Some((i, _)) = changed.first() {
+        let listed = changed.iter().take(CITATIONS_LISTED);
+        let entries: Vec<&str> = listed.map(|(_, e)| e.as_str()).collect();
+        let detail = json!({"entries": entries, "count": changed.len()});
+        return Err(fail(
+            "cited_requirement_changed",
+            &format!("specs.{i}"),
+            detail,
+        ));
+    }
     checks_on_base(s, u, Some(&clone), Some(&base))
 }
 /// The criteria of the store's `ready_unit` on the page itself, in the store's order, judged from the

@@ -461,6 +461,22 @@ fn link_detail(links: &[PathBuf]) -> String {
         kept -= 1;
     }
 }
+/// The stop detail of `cited_requirement_changed` (R54): the entries joined by `, `, or, when that is
+/// over R22's bound, the most entries from the first followed by `; <n> entries` that fit.
+fn cited_detail(entries: &[String]) -> String {
+    let all = entries.join(", ");
+    if all.len() <= DETAIL {
+        return all;
+    }
+    let mut kept = entries.len();
+    loop {
+        let text = format!("{}; {} entries", entries[..kept].join(", "), entries.len());
+        if text.len() <= DETAIL || kept == 0 {
+            return text;
+        }
+        kept -= 1;
+    }
+}
 /// The first `max` bytes of `t`, cut back to a character boundary.
 fn cut(t: &str, max: usize) -> String {
     let mut end = t.len().min(max);
@@ -799,6 +815,9 @@ struct Run {
     applied: bool,
     /// True when this call resumed a unit stopped with `check_not_started`.
     resumed_not_started: bool,
+    /// True from `start_unit` or `resume_unit` until the first base of the call is taken: the cited
+    /// requirements are compared then, once (R54).
+    cited: bool,
     done: Done,
 }
 /// The member `units` (R3): the directory and the timeouts by role.
@@ -1170,6 +1189,7 @@ fn prepare(s: &mut impl System, store: Option<&str>, key: &str) -> Result<(Run, 
         base: String::new(),
         applied: false,
         resumed_not_started: false,
+        cited: false,
         done: Done::default(),
     };
     Ok((run, lock))
@@ -1230,6 +1250,7 @@ impl Run {
             let intent = self.intent(actions::ResumeUnit::NAME)?;
             self.apply(s, &actions::ResumeUnit { intent, unit })?;
         }
+        self.cited = true;
         self.u["state"] = json!("running");
         Ok(())
     }
@@ -2882,6 +2903,28 @@ impl Run {
         let words = ["merge-base", "--is-ancestor", &self.base, head];
         self.git_ok(s, &self.clone, &words)
     }
+    /// R54: the unit's cited requirements compared by the function of `specs/ap/unit.md` R63 between the
+    /// base of its newest accepting page review and the base just taken; a changed one stops the unit.
+    /// A failed read at the base taken stops `git_failed`; a failed read of the store ends the call.
+    fn cited_requirements(&mut self, s: &mut impl System) -> Step {
+        let compared =
+            object::cited_changed(s, self.store(), &self.key, &self.u, &self.clone, &self.base);
+        let changed = match compared {
+            Err(f) if f.code == "git_failed" => {
+                let detail = match &f.detail {
+                    Value::String(t) => t.clone(),
+                    other => other.to_string(),
+                };
+                return stop("git_failed", detail);
+            }
+            other => other?,
+        };
+        if changed.is_empty() {
+            return Ok(());
+        }
+        let entries: Vec<String> = changed.into_iter().map(|(_, e)| e).collect();
+        stop("cited_requirement_changed", cited_detail(&entries))
+    }
     /// The clone's `gc.packRefs` set `false` when it does not read `false` (R53), so that no gc in
     /// the clone packs the unit's loose ref and removes the directory a stage's view holds (R38).
     fn no_pack_refs(&self, s: &mut impl System) -> Step {
@@ -2915,6 +2958,10 @@ impl Run {
                 }
             }
             self.take_base(s)?;
+            // On a start or a resume, before the pull request is read and any stage launched (R54).
+            if std::mem::take(&mut self.cited) {
+                self.cited_requirements(s)?;
+            }
             let pr = self.read(s)?;
             if Path::new(&self.wt).symlink_metadata().is_err() {
                 self.make_worktree(s)?;
