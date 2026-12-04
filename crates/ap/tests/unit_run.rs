@@ -7715,8 +7715,10 @@ fn r38_an_authors_head_is_read_only_in_its_view() {
     .map(str::to_owned)
     .to_vec();
     let path = |v: &Value| v.as_str().unwrap().to_owned();
-    for p in limits["write"].as_array().unwrap() {
-        words.extend(["--bind".to_owned(), path(p), path(p)]);
+    // R38's `write`, named here: the record keeps no `write` member (`specs/ap/run-limits.md` R7).
+    let wt = text(&f.wt());
+    for p in [&wt, &text(&admin)] {
+        words.extend(["--bind", p, p].map(str::to_owned));
     }
     for pair in limits["over"].as_array().unwrap() {
         words.extend(["--bind".to_owned(), path(&pair[0]), path(&pair[1])]);
@@ -7739,7 +7741,6 @@ fn r38_an_authors_head_is_read_only_in_its_view() {
         git switch -q -c other; echo \"switch=$?\"; git reset -q --hard\n\
         git rebase -q origin/main >/dev/null 2>&1; echo \"rebase=$?\"; git reset -q --hard\n\
         git bisect start HEAD HEAD~2 >/dev/null 2>&1; echo \"bisect=$?\"; git reset -q --hard\n";
-    let wt = text(&f.wt());
     words.extend(["--chdir", &wt, "--", "bash", "-c", script, "view", &branch].map(str::to_owned));
     let out = forks::forking(|| {
         Command::new(BWRAP)
