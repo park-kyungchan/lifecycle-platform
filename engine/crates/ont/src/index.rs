@@ -19,6 +19,13 @@
 //! A source that fails appends nothing and is reported `source_failed` with
 //! a located cause (`code@place`); the other sources still run. A busy or
 //! damaged store is not a source failure: it fails the whole command.
+//!
+//! Both store cores run the same code from the listing to the answer: the
+//! present core (`index`) through `ont_store::Store::write`, the second
+//! (`index_sql`, `--sql-store DIR`) through `ont_sql::Store::write` on the
+//! file of the domain that declares the source (`specs/ont/index.md` R44 to
+//! R47); `decide` is the one decision per object, `write_source` the one
+//! transaction body, and `SourceTx` what each core gives it.
 use crate::principal::fresh_revision;
 use crate::refusal::{open_store, st, store_err};
 use crate::sources::{self, Listing, Record};
