@@ -8,6 +8,9 @@ ExecStart=/usr/local/bin/ap work
 # A pass waits up to 120 seconds for the lock of the pass before it, reads the load for ten seconds
 # when the policy has `quota`, and does not wait for the runs it starts.
 TimeoutStartSec=300
+# CPUQuota bounds only the pass's own CPU: the runs it starts are transient units of their own and
+# do not inherit it.
+CPUQuota=20%
 # No Slice=: the pass runs outside the slice it fills. Each run it starts is a transient unit of its
 # own in the slice of the policy's member `work`, not a child of this service.
 # The runs it starts keep HOME and PATH of this service: the stages need the CLIs and every program a

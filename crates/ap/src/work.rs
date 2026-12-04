@@ -11,7 +11,7 @@ use crate::unit::drive::{self, key_form};
 use crate::unit::{object, page_write, render, routing};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     ffi::OsString,
     fs::File,
     io::{ErrorKind, Read as _, Write},
@@ -206,6 +206,10 @@ pub(crate) struct QuotaConfig {
     pub(crate) slice: String,
     pub(crate) busy_limit: i64,
     pub(crate) floor: i64,
+    /// Per cent of one CPU: the slice's ceiling (R13).
+    pub(crate) ceiling: i64,
+    /// Per cent of all CPUs kept under the ceiling (R13).
+    pub(crate) margin: i64,
 }
 
 /// What one reading of a slice and the host says, per cent.
@@ -282,11 +286,13 @@ pub(crate) fn quota_config(s: &impl System) -> Result<Option<QuotaConfig>, Failu
         .filter(|n| slice_ok(n))
         .ok_or_else(|| invalid("quota.slice", "is not a slice name of a-z0-9 and .slice"))?;
     let ceiling = quota_number(q, "ceiling", 170, (10, 6_400))?;
-    let _ = quota_number(q, "margin", 5, (0, 50))?;
+    let margin = quota_number(q, "margin", 5, (0, 50))?;
     Ok(Some(QuotaConfig {
         slice: slice.to_owned(),
         busy_limit: quota_number(q, "busy_limit", 85, (10, 100))?,
         floor: quota_number(q, "floor", 60.min(ceiling), (10, ceiling))?,
+        ceiling,
+        margin,
     }))
 }
 
@@ -637,8 +643,8 @@ struct Pass {
     prefix: String,
     count: u32,
     started: Vec<String>,
-    /// The one reading of the load: the busy share and `outside` (R13).
-    load: Option<(i64, i64, i64)>,
+    /// The one reading of the load: the busy share, the CPUs, `outside` and the slice's own use (R13).
+    load: Option<(i64, i64, i64, i64)>,
     /// The pages directory, in a pass that reaches the writers (R24).
     pages: Option<PathBuf>,
     /// The delivery's files, read once by the first candidate with `depends_delivered` (R26).
@@ -815,7 +821,7 @@ impl Pass {
             }
         }
         let (busy, outside) = match self.load {
-            Some((busy, _, outside)) => (json!(busy), json!(outside)),
+            Some((busy, _, outside, _)) => (json!(busy), json!(outside)),
             None => (Value::Null, Value::Null),
         };
         let mut answer = json!({"started": self.started, "cut": cut, "not_restarted": not_restarted,
@@ -869,6 +875,18 @@ impl Pass {
     fn writers(&mut self, s: &mut impl System, pages: &Path) -> Result<Value, Failure> {
         let all = vec![json!({"in": ["state", ["draft"]]})];
         let drafts = store::at(store::search(s, self.store(), "unit", all), "units")?;
+        // Only a draft that can be a candidate is read further (R24): a draft left out could never
+        // have page `none` with lane `objective`, a key of R6's form and a write set.
+        let drafts: Vec<store::Found> = drafts
+            .into_iter()
+            .filter(|(key, f)| {
+                f["lane"] == "objective"
+                    && key_form(key)
+                    && f["write_set"].as_array().is_some_and(|w| !w.is_empty())
+                    && !f["acceptance"].as_array().is_some_and(|a| !a.is_empty())
+            })
+            .collect();
+        let mut reads = Reads::default();
         let mut intents: Vec<String> = vec![];
         for (key, f) in &drafts {
             let intent = f["intent"]["native_key"].as_str();
@@ -880,7 +898,7 @@ impl Pass {
         }
         let mut candidates: Vec<(String, String)> = vec![];
         for intent in &intents {
-            for h in horizon_of(s, self.store(), intent, &drafts)? {
+            for h in horizon_of(s, self.store(), intent, &drafts, &mut reads)? {
                 let f = drafts.iter().find(|(k, _)| *k == h.key).map(|(_, f)| f);
                 let written =
                     f.is_some_and(|f| f["write_set"].as_array().is_some_and(|w| !w.is_empty()));
@@ -1033,16 +1051,22 @@ impl Pass {
             return Ok(None);
         };
         let (limit, floor, slice) = (c.busy_limit, c.floor, c.slice.clone());
+        let (ceiling, margin) = (c.ceiling, c.margin);
         if self.load.is_none() {
             let l = quota_load(s, &slice)?;
-            self.load = Some((l.busy, l.cpus, l.outside));
+            self.load = Some((l.busy, l.cpus, l.outside, l.slice_use));
         }
-        let (busy, cpus, outside) = self.load.unwrap_or_default();
+        let (busy, cpus, outside, slice_use) = self.load.unwrap_or_default();
         if busy > limit {
             return Ok(Some(format!("cpu over {limit}%")));
         }
         if limit * cpus - outside < floor {
             return Ok(Some("cpu outside".into()));
+        }
+        // The slice's own use over the ten seconds, per cent of one CPU, against its ceiling less the
+        // margin of all CPUs.
+        if slice_use > ceiling - margin * cpus {
+            return Ok(Some("cpu slice full".into()));
         }
         Ok(None)
     }
@@ -1266,21 +1290,59 @@ pub struct Horizon {
     pub page: &'static str,
     added_at: String,
 }
+/// The reads of one pass of the writers or of one call of `horizon` (R24): each dependency read at
+/// most once, and each unit's reviews at most once. Made at the start of that one call and dropped at
+/// its end; a failed read is not kept.
+#[derive(Default)]
+pub struct Reads {
+    /// The answer of `ont get` of a unit read as a dependency, by key, `None` included.
+    units: BTreeMap<String, Option<Value>>,
+    /// By unit key: the keys of the view `reviews_of_unit`, and the reviews read so far, in that
+    /// order (`None` for a review the store does not have).
+    reviews: BTreeMap<String, (Vec<String>, Vec<Option<Value>>)>,
+}
+impl Reads {
+    /// The unit `key` as a dependency: one `ont get` the first time.
+    fn unit(
+        &mut self,
+        s: &mut impl System,
+        store: Option<&str>,
+        key: &str,
+    ) -> Result<Option<Value>, Failure> {
+        if let Some(found) = self.units.get(key) {
+            return Ok(found.clone());
+        }
+        let found = store::at(store::get(s, store, "unit", key), "depends_on")?;
+        self.units.insert(key.to_owned(), found.clone());
+        Ok(found)
+    }
+}
 /// Whether the unit `key`, read as `u`, has a review of kind `page`, `closed` with the verdict
-/// `accept`, whose `head` is its page digest as read (R23).
+/// `accept`, whose `head` is its page digest as read (R23). The reviews come from `reads`: the view
+/// and each review are read once, in the view's order, and only as far as the first that accepts.
 fn page_accepted(
     s: &mut impl System,
     store: Option<&str>,
     key: &str,
     u: &Value,
+    reads: &mut Reads,
 ) -> Result<bool, Failure> {
     let digest = render::page_digest(key, u);
-    let keys = store::at(
-        store::view_keys(s, store, "reviews_of_unit", json!({ "unit": key })),
-        "reviews",
-    )?;
-    for k in keys {
-        let Some(v) = store::at(store::get(s, store, "review", &k), "reviews")? else {
+    let (keys, read) = match reads.reviews.entry(key.to_owned()) {
+        Entry::Occupied(e) => e.into_mut(),
+        Entry::Vacant(e) => {
+            let keys = store::at(
+                store::view_keys(s, store, "reviews_of_unit", json!({ "unit": key })),
+                "reviews",
+            )?;
+            e.insert((keys, vec![]))
+        }
+    };
+    for (n, k) in keys.iter().enumerate() {
+        if n == read.len() {
+            read.push(store::at(store::get(s, store, "review", k), "reviews")?);
+        }
+        let Some(v) = &read[n] else {
             continue;
         };
         if v["kind"] == "page"
@@ -1300,6 +1362,7 @@ pub fn horizon_of(
     store: Option<&str>,
     intent: &str,
     drafts: &[store::Found],
+    reads: &mut Reads,
 ) -> Result<Vec<Horizon>, Failure> {
     let mut found = vec![];
     for (key, f) in drafts {
@@ -1312,12 +1375,12 @@ pub fn horizon_of(
                 counts = false;
                 break;
             };
-            let dep = store::at(store::get(s, store, "unit", d), "depends_on")?;
+            let dep = reads.unit(s, store, d)?;
             let ok = match dep {
                 None => false,
                 Some(dep) => match dep["state"].as_str().unwrap_or_default() {
                     "merged" | "done" | "ready" | "running" | "accepted" | "stopped" => true,
-                    "draft" => page_accepted(s, store, d, &dep)?,
+                    "draft" => page_accepted(s, store, d, &dep, reads)?,
                     _ => false,
                 },
             };
@@ -1329,7 +1392,7 @@ pub fn horizon_of(
         if !counts {
             continue;
         }
-        let page = if page_accepted(s, store, key, f)? {
+        let page = if page_accepted(s, store, key, f, reads)? {
             "accepted"
         } else if f["acceptance"].as_array().is_some_and(|a| !a.is_empty()) {
             "written"
@@ -1362,7 +1425,8 @@ pub fn horizon(s: &mut impl System, store: &str, p: &Value) -> Result<Value, (Fa
     }
     let all = vec![json!({"in": ["state", ["draft"]]})];
     let drafts = store::at(store::search(s, Some(store), "unit", all), "units").map_err(failed)?;
-    let units = horizon_of(s, Some(store), key, &drafts).map_err(failed)?;
+    let mut reads = Reads::default();
+    let units = horizon_of(s, Some(store), key, &drafts, &mut reads).map_err(failed)?;
     let units: Vec<Value> = units
         .iter()
         .map(|h| json!({"unit": h.key, "class": h.class, "page": h.page}))
