@@ -5141,6 +5141,7 @@ impl F {
                 admin.join("commondir"),
                 admin.join("gitdir"),
                 admin.join("config.worktree"),
+                admin.join("HEAD"),
             ] {
                 read_only.push((p.clone(), p));
             }
@@ -5301,6 +5302,7 @@ fn r38_every_stage_runs_under_limits_and_an_author_writes_its_worktree_and_its_o
                     json!(admin.join("commondir")),
                     json!(admin.join("gitdir")),
                     json!(admin.join("config.worktree")),
+                    json!(admin.join("HEAD")),
                     json!([g.join("objects"), home.join("base")]),
                     json!([home.join("objects/info"), g.join("objects/info")]),
                 ]
@@ -5393,9 +5395,9 @@ fn r38_a_fixer_and_a_verifier_read_the_files_their_prompts_name() {
         let tail = &read_only[read_only.len() - files.len()..];
         let want: Vec<Value> = files.iter().map(|p| json!(p)).collect();
         assert_eq!(tail, &want[..], "{i}: {}", records[i]["limits"]);
-        // The implementer's six (four paths and the two pairs of R38), the fixer's seven, a
+        // The implementer's seven (five paths and the two pairs of R38), the fixer's eight, a
         // verifier's one or two (`specs/ap/run-limits.md` R1: at most 8).
-        let count = [6, 1, 7, 2][i];
+        let count = [7, 1, 8, 2][i];
         assert_eq!(read_only.len(), count, "{i}");
         // Each a read-only bind of the stage's launch.
         for p in files {
@@ -7533,7 +7535,7 @@ fn objects_own_directory() {
     );
     let read_only = limits["read_only"].as_array().unwrap();
     assert_eq!(
-        read_only[4..6],
+        read_only[5..7],
         [
             json!([g.join("objects"), home.join("base")]),
             json!([home.join("objects/info"), g.join("objects/info")]),
@@ -7608,6 +7610,178 @@ fn objects_own_directory() {
     let a = f.stopped("invalid_input");
     assert_eq!(a["stop_detail"], json!({"field": "branch"}).to_string());
     assert_eq!(f.launches, 0);
+}
+
+/// The variable that names the file of the skips of `./check` (`specs/ap/check.md` R22).
+const CHECK_SKIPS: &str = "CHECK_SKIPS";
+/// A test that cannot run here notes its row's id (`ci/skips.json`) as one line of the file `var`
+/// names, when that is set and not empty (`specs/ap/check.md` R22).
+fn skipped(var: &str, id: &str) {
+    let Some(path) = std::env::var_os(var).filter(|p| !p.is_empty()) else {
+        return;
+    };
+    let options = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path);
+    let mut file = options.expect(var);
+    std::io::Write::write_all(&mut file, format!("{id}\n").as_bytes()).expect(var);
+}
+/// Whether the real `bwrap` of the stages can make the view's first namespaces here: a user and a
+/// PID namespace (not inside a stage's own view, not on every CI runner).
+fn bwrap_works() -> bool {
+    forks::forking(|| {
+        Command::new(BWRAP)
+            .args([
+                "--unshare-user",
+                "--uid",
+                "0",
+                "--gid",
+                "0",
+                "--unshare-pid",
+                "--die-with-parent",
+                "--new-session",
+            ])
+            .args([
+                "--ro-bind",
+                "/",
+                "/",
+                "--dev",
+                "/dev",
+                "--proc",
+                "/proc",
+                "--",
+                "true",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+    })
+    .is_ok_and(|s| s.success())
+}
+
+// spec: specs/ap/unit-run.md#R38
+#[test]
+fn r38_an_authors_head_is_read_only_in_its_view() {
+    let mut f = F::new();
+    f.set_unit(json!({"class": "contract"}));
+    f.steps(&["viewimplement", "accept"]);
+    let (a, _) = f.ok();
+    assert_eq!(a["state"], "accepted", "{a}");
+    let (_, admin) = f.git_dirs();
+    let head = admin.join("HEAD");
+    let text = |p: &Path| p.to_str().unwrap().to_owned();
+    // The author's record and launch hold `<A>/HEAD` read-only, after the bind of `<A>`.
+    let rec = f.record("1.implementer.md.run.json");
+    let limits = &rec["limits"];
+    assert_eq!(limits["read_only"][4], json!(head), "{limits}");
+    let wrap = &f.wraps[0];
+    let at = |words: [String; 3]| wrap.windows(3).position(|w| w == words);
+    let bind = at(["--bind".to_owned(), text(&admin), text(&admin)]);
+    let ro = at(["--ro-bind".to_owned(), text(&head), text(&head)]);
+    assert!(
+        bind.is_some() && ro.is_some() && bind < ro,
+        "{bind:?} {ro:?}: {wrap:?}"
+    );
+    if !bwrap_works() {
+        eprintln!("skipped: bwrap cannot make a user namespace on this host");
+        skipped(CHECK_SKIPS, "unit-run-bwrap");
+        return;
+    }
+    f.push_from_elsewhere("main", "src/main-moved.rs");
+    // The view of the stage from its record (`specs/ap/run-limits.md` R5), the origin writable in
+    // place of GitHub.
+    let origin = text(&f.t.join("origin.git"));
+    let mut words: Vec<String> = [
+        "--unshare-user",
+        "--uid",
+        "0",
+        "--gid",
+        "0",
+        "--unshare-pid",
+        "--die-with-parent",
+        "--new-session",
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--bind",
+        &origin,
+        &origin,
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    let path = |v: &Value| v.as_str().unwrap().to_owned();
+    for p in limits["write"].as_array().unwrap() {
+        words.extend(["--bind".to_owned(), path(p), path(p)]);
+    }
+    for pair in limits["over"].as_array().unwrap() {
+        words.extend(["--bind".to_owned(), path(&pair[0]), path(&pair[1])]);
+    }
+    for entry in limits["read_only"].as_array().unwrap() {
+        let (from, to) = match entry.as_array() {
+            Some(pair) => (path(&pair[0]), path(&pair[1])),
+            None => (path(entry), path(entry)),
+        };
+        words.extend(["--ro-bind".to_owned(), from, to]);
+    }
+    let branch = format!("unit/{KEY}");
+    let script = "b=$1\n\
+        echo view >> src/view.rs; git add -A; git commit -qm view; echo \"commit=$?\"\n\
+        git fetch -q origin main; echo \"fetch=$?\"\n\
+        git merge --no-ff -q -m merge origin/main; echo \"merge=$?\"\n\
+        git reset -q --hard HEAD~1; echo \"reset=$?\"\n\
+        git push -q origin \"HEAD:refs/heads/$b\"; echo \"push=$?\"\n\
+        git checkout -q --detach; echo \"detach=$?\"; git reset -q --hard\n\
+        git switch -q -c other; echo \"switch=$?\"; git reset -q --hard\n\
+        git rebase -q origin/main >/dev/null 2>&1; echo \"rebase=$?\"; git reset -q --hard\n\
+        git bisect start HEAD HEAD~2 >/dev/null 2>&1; echo \"bisect=$?\"; git reset -q --hard\n";
+    let wt = text(&f.wt());
+    words.extend(["--chdir", &wt, "--", "bash", "-c", script, "view", &branch].map(str::to_owned));
+    let out = forks::forking(|| {
+        Command::new(BWRAP)
+            .args(&words)
+            .env("GIT_AUTHOR_NAME", "Invented")
+            .env("GIT_AUTHOR_EMAIL", "invented@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Invented")
+            .env("GIT_COMMITTER_EMAIL", "invented@example.invalid")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+    })
+    .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    eprintln!("{stdout}");
+    eprintln!("{}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "{:?}", out.status);
+    // The gate: a commit, a fetch, a merge, a reset and a push go on with `<A>/HEAD` read-only; a
+    // detach, a switch, a rebase and a bisect fail.
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert!(lines.len() >= 9, "{stdout}");
+    assert_eq!(
+        lines[..5],
+        ["commit=0", "fetch=0", "merge=0", "reset=0", "push=0"],
+        "{stdout}"
+    );
+    for (line, name) in lines[5..9]
+        .iter()
+        .zip(["detach", "switch", "rebase", "bisect"])
+    {
+        let ended = line.strip_prefix(&format!("{name}=")).unwrap_or("0");
+        assert_ne!(ended, "0", "{name}: {stdout}");
+    }
+    // `<A>/HEAD` still names the branch, the origin holds the unit's head, and the clone fetches.
+    assert_eq!(
+        std::fs::read_to_string(&head).unwrap(),
+        format!("ref: refs/heads/{branch}\n")
+    );
+    let own = std::fs::read_to_string(f.home().join("heads").join(KEY)).unwrap();
+    let pushed = f.origin(&["rev-parse", &format!("refs/heads/{branch}")]);
+    assert_eq!(pushed, own.strip_suffix('\n').unwrap_or(&own));
+    assert!(git_ok(&f.t.join("clone"), &["fetch", "--quiet", "origin"]));
 }
 
 // spec: specs/ap/unit-run.md#R51
