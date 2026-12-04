@@ -3248,6 +3248,120 @@ fn hook_reads_unit_objects() {
     }
 }
 
+/// The files under `dir`, every level, sorted.
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut found = vec![];
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(at) = todo.pop() {
+        for entry in fs::read_dir(&at).unwrap() {
+            let path = entry.unwrap().path();
+            match path.symlink_metadata().unwrap().is_dir() {
+                true => todo.push(path),
+                false => found.push(path),
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+// spec: specs/ap/door.md#R4
+#[test]
+fn r4_an_author_stage_check_reads_its_own_head_and_objects() {
+    if on_pc() {
+        return;
+    }
+    let f = Fake::new().with_policy();
+    f.worktree();
+    let mut r = f.unit_objects();
+    fs::create_dir_all(f.t.join("heads")).unwrap();
+    let heads = json!([f.s("heads"), f.s("repo/.git/refs/heads")]);
+    r["limits"]["over"].as_array_mut().unwrap().push(heads);
+    let (door, wt, t) = (f.door(), f.s("wt"), f.t.clone());
+    // Clean when it starts: `worktree_dirty` does not refuse it.
+    let running = f.start(r, true);
+    // The stage's commit as an author's view makes it: its objects only in the unit's own
+    // directory, its id only in the stage's ref file; the clone's `refs/heads/stage` stays the base.
+    in_repo(
+        &t,
+        &format!(
+            "cd ../wt && export GIT_OBJECT_DIRECTORY={u} GIT_ALTERNATE_OBJECT_DIRECTORIES={o} \
+             && mkdir engine && echo x > engine/x && git add engine/x && tree=$(git write-tree) \
+             && id=$(git commit-tree -p \"$(git rev-parse HEAD)\" -m stage \"$tree\") \
+             && printf '%s\\n' \"$id\" > {heads}/stage",
+            u = f_s(&t, "uobj"),
+            o = f_s(&t, "repo/.git/objects"),
+            heads = f_s(&t, "heads"),
+        ),
+    );
+    let id = fs::read_to_string(t.join("heads/stage")).unwrap();
+    let id = id.trim().to_owned();
+    let base = fs::read_to_string(t.join("repo/.git/refs/heads/stage")).unwrap();
+    assert_ne!(base.trim(), id);
+    let objects = files_under(&t.join("repo/.git/objects"));
+    let asked = |command: &[&str]| {
+        let mut q = check_request(&wt, command);
+        q["head"] = json!(id);
+        ask(&door, &q).2
+    };
+    // The stage's HEAD names its branch, whose ref file is the stage's own.
+    assert_eq!(asked(&["sh", "-c", "exit 0"]), Some(json!({"exit": 0})));
+    // A raw id in `<A>/HEAD`, a commit only the unit's objects hold, is no `not_a_worktree`.
+    fs::write(
+        t.join("repo/.git/worktrees/wt/HEAD"),
+        format!("{id}\n"),
+    )
+    .unwrap();
+    assert_eq!(asked(&["sh", "-c", "exit 4"]), Some(json!({"exit": 4})));
+    // A PC lost: no row, and the door's own Git directory is removed on this path too.
+    fs::write(t.join("pc/lose"), "").unwrap();
+    let lost = split(asked(&["sh", "-c", "exit 0"])).0;
+    assert_eq!(lost, Some(json!({"here": "pc_lost"})));
+    fs::remove_file(t.join("pc/lose")).unwrap();
+    let (f, result) = running.finish();
+    assert_eq!(result.unwrap().1, 0);
+    let rows = f.lines("checks.jsonl");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for row in &rows {
+        assert_eq!(row["host"], json!("pc"), "{row}");
+        assert_eq!(row["head"], json!(id), "{row}");
+        assert_eq!(row["head_reported"], json!(id), "{row}");
+    }
+    for log in ["checks.jsonl", "door.jsonl"] {
+        assert!(!f.text(log).contains("not_a_worktree"), "{}", f.text(log));
+    }
+    // The PC's tree is at the stage's commit: the payload's head is its id.
+    let payload = forks::forking(|| {
+        Command::new("tar")
+            .args(["-xOf", &f.s("pc/payload.tar"), "head"])
+            .output()
+            .unwrap()
+    });
+    assert_eq!(text(&payload.stdout).trim(), id);
+    // The clone's shared object store took no object: it still lacks the stage's commit.
+    let found = forks::forking(|| {
+        Command::new("git")
+            .args(["-C", &f.s("repo"), "cat-file", "-e", &id])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", f.t.join("gitconfig"))
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+    });
+    assert!(!found.success());
+    assert_eq!(files_under(&f.t.join("repo/.git/objects")), objects);
+    let left: Vec<String> = fs::read_dir(f.t.join("tmp"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("ap-door-git."))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+/// `<t>/<rel>` as text.
+fn f_s(t: &Path, rel: &str) -> String {
+    t.join(rel).to_str().unwrap().to_owned()
+}
+
 /// A script of `git` in the stage's worktree `<t>/repo`, with the test's Git configuration.
 fn in_repo(t: &Path, script: &str) {
     let done = forks::forking(|| {
