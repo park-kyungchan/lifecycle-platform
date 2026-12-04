@@ -39,7 +39,7 @@ fn remove_with_sidecars(path: &Path) {
 /// `install_requires_commit` at `--sql-store` (R14), any other as the
 /// second core's reads answer it.
 #[track_caller]
-fn refused(bytes: &[u8], e: ont_sql::Refusal) -> Failure {
+pub(crate) fn refused(bytes: &[u8], e: ont_sql::Refusal) -> Failure {
     match e.code {
         "schema_violation" => schema_input_refusal(bytes, &e.violations)
             .with("violations", json!(e.violations))

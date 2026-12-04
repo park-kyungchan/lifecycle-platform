@@ -346,6 +346,69 @@ fn head_and_history_in_one_transaction() {
 }
 
 #[test]
+fn trial_rolls_back_and_a_step_rolls_back_to_its_savepoint() {
+    // spec: specs/ont/store-sql.md#R39
+    // spec: specs/ont/store-sql.md#R40
+    let t = Temp::new();
+    let mut store = store_with(&t.0, &["alpha.schema.json"]);
+    let label = |v: &str| fields(&[("label", value(json!(v)))]);
+    let e1 = edit(
+        "shelf",
+        "s1",
+        obs("r1", Change::Initial, None, label("one")),
+    );
+    let e2 = edit(
+        "shelf",
+        "s2",
+        obs("r1", Change::Initial, None, label("two")),
+    );
+    let history = |w: &ont_sql::Write<'_>| -> i64 {
+        DomainRead::connection(w)
+            .query_row("SELECT count(*) FROM history", [], |r| r.get(0))
+            .unwrap()
+    };
+    let answer = store
+        .trial("alpha", |w| {
+            w.append(&e1)?;
+            w.begin_step()?;
+            w.append(&e2)?;
+            let in_step = history(w);
+            w.end_step(false)?;
+            let after_step = history(w);
+            // A kept step keeps its rows inside the transaction.
+            w.begin_step()?;
+            let nested = w.begin_step().unwrap_err().code;
+            w.append(&e2)?;
+            w.end_step(true)?;
+            let kept = history(w);
+            let without = w.end_step(true).unwrap_err().code;
+            Ok((in_step, after_step, kept, nested, without))
+        })
+        .unwrap();
+    assert_eq!(answer, (2, 1, 2, "store_failure", "store_failure"));
+    let reader = store.reader("alpha").unwrap();
+    assert_eq!(count(&reader, "SELECT count(*) FROM history"), 0);
+    assert_eq!(count(&reader, "SELECT count(*) FROM heads"), 0);
+    // A refusal of `f` is the answer, rolled back too.
+    let refused = store.trial("alpha", |w| {
+        w.append(&e1)?;
+        Err::<(), _>(Refusal {
+            code: "invalid_request",
+            violations: Vec::new(),
+        })
+    });
+    assert_eq!(refused.unwrap_err().code, "invalid_request");
+    assert_eq!(count(&reader, "SELECT count(*) FROM history"), 0);
+    assert_eq!(
+        store.trial("gamma", |_| Ok(())).unwrap_err().code,
+        "unknown_domain"
+    );
+    // The store still writes.
+    append(&mut store, &e1).unwrap();
+    assert_eq!(count(&reader, "SELECT count(*) FROM history"), 1);
+}
+
+#[test]
 fn install_makes_object_and_link_views() {
     // spec: specs/ont/store-sql.md#R18
     // spec: specs/ont/store-sql.md#R19

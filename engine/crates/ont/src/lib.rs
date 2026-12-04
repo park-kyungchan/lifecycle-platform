@@ -41,6 +41,7 @@ pub mod mcp;
 pub mod principal;
 pub mod refusal;
 pub mod render;
+pub mod scenario;
 pub mod schema;
 mod schema_sql;
 pub mod search;

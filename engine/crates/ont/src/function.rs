@@ -162,7 +162,7 @@ fn find(set: &SchemaSet, req: &FnRequest) -> Result<(String, FunctionDef), Failu
 
 /// The parameters of a call checked against the declaration
 /// (`specs/ont/fn.md` R6).
-fn check_parameters(
+pub(crate) fn check_parameters(
     schema: &Schema,
     def: &FunctionDef,
     req: &FnRequest,
@@ -185,7 +185,7 @@ fn check_parameters(
 /// (`specs/ont/fn.md` R21), else the call's resolved role, when a grant
 /// that applies lists the function; `roles_store` names the roles file
 /// beside it.
-fn grant_refusal(
+pub(crate) fn grant_refusal(
     ctx: &Context,
     identity: &EngineIdentity,
     set: &SchemaSet,

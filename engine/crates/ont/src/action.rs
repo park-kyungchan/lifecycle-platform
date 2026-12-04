@@ -296,7 +296,7 @@ fn rule_input(params: &BTreeMap<String, Value>, expression: &Value) -> Option<St
 /// installed domain that declares it (`specs/ont/action.md` R105). Only the
 /// request and the installed schemas decide: never a grant, never the order
 /// of domain names.
-fn resolve_action_type<'a>(
+pub(crate) fn resolve_action_type<'a>(
     set: &'a SchemaSet,
     name: &str,
     domain: Option<&str>,
@@ -381,7 +381,7 @@ pub(crate) fn invalid_actor_field(field: &str) -> Refusal {
         "1 to 64 ASCII characters: letters, digits, '.', '_', ':', '-'",
     )
 }
-fn check_parameters_size(params: &Value) -> Result<(), Failure> {
+pub(crate) fn check_parameters_size(params: &Value) -> Result<(), Failure> {
     if serde_json::to_string(&canonical(params)).is_ok_and(|s| s.len() > crate::MAX_REQUEST) {
         return Err(Refusal::input(
             "invalid_request",
@@ -433,7 +433,7 @@ pub(crate) fn actor_json(
 fn effective_agent(ctx: &Context, agent: &Option<String>) -> Option<String> {
     agent.clone().or_else(|| ctx.agent.clone())
 }
-fn valid_request_id(s: &str) -> bool {
+pub(crate) fn valid_request_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
         && s.bytes()
@@ -627,7 +627,7 @@ pub(crate) fn check_parameter_values(
     Ok(out)
 }
 
-fn validate_parameters(
+pub(crate) fn validate_parameters(
     schema: &Schema,
     at: &ActionType,
     params: &Value,
@@ -3137,7 +3137,11 @@ fn list_actions_bound(
 
 // Installed schemas remain readable even if a newer admission rule rejects
 // their key declarations. Refuse only the affected action, after authorization.
-fn check_create_keys(schema: &Schema, at: &ActionType, name: &str) -> Result<(), Failure> {
+pub(crate) fn check_create_keys(
+    schema: &Schema,
+    at: &ActionType,
+    name: &str,
+) -> Result<(), Failure> {
     for rule in &at.rules {
         let Some(target) = rule
             .create_object
@@ -3170,7 +3174,11 @@ fn check_create_keys(schema: &Schema, at: &ActionType, name: &str) -> Result<(),
 // An installed schema may keep a rule whose target parameter it does not
 // determine (`specs/ont/action.md` R110); refuse only the affected action,
 // after authorization and before anything is read or written.
-fn check_rule_targets(schema: &Schema, at: &ActionType, name: &str) -> Result<(), Failure> {
+pub(crate) fn check_rule_targets(
+    schema: &Schema,
+    at: &ActionType,
+    name: &str,
+) -> Result<(), Failure> {
     for (i, rule) in at.rules.iter().enumerate() {
         if let Some(t) = rule.targeted_type(schema)
             && at.rule_target_parameter(rule, t).is_err()
@@ -3197,7 +3205,7 @@ fn ambiguous_rule_target(name: &str, rule: usize) -> Failure {
 /// principal bound with the grants that apply to it, and the action must be
 /// listed by one of them in that domain; else `not_granted` in a
 /// role-checked domain and `action_forbidden` in any other.
-fn admit_action(
+pub(crate) fn admit_action(
     set: &SchemaSet,
     schema: &Schema,
     name: &str,
@@ -3402,7 +3410,7 @@ fn validate_with(
     })
 }
 
-enum ApplyOutcome {
+pub(crate) enum ApplyOutcome {
     Applied { action_id: String, edits: Value },
     Already { action_id: String, edits: Value },
 }
@@ -3489,7 +3497,7 @@ pub fn apply_action(ctx: &Context, req: &ApplyActionRequest) -> Result<Answer, F
 /// snapshot, the criteria, the plan, the appends and the log row; `calls`
 /// holds the action's function runs, which read the state before its
 /// appends (`specs/ont/action-sql.md` R22).
-fn apply_in_tx(
+pub(crate) fn apply_in_tx(
     ctx: &Context,
     req: &ApplyActionRequest,
     roles: &RoleResolver<'_>,
@@ -4057,7 +4065,7 @@ fn apply_found_sql(
 const MAX_BATCH: usize = 64;
 
 /// The refusal of a request id's form at `field`.
-fn invalid_request_id(field: &str) -> Failure {
+pub(crate) fn invalid_request_id(field: &str) -> Failure {
     Refusal::input(
         "invalid_request",
         field,

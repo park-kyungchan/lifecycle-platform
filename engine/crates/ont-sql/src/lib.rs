@@ -168,6 +168,30 @@ impl Store {
         Ok(out)
     }
 
+    /// One IMMEDIATE transaction on the domain's file over the set
+    /// [`Store::write`] would check against, rolled back whatever `f`
+    /// answers (`specs/ont/store-sql.md` R39): the answer is `f`'s and the
+    /// store keeps the set it had.
+    pub fn trial<T>(
+        &mut self,
+        domain: &str,
+        f: impl FnOnce(&mut Write<'_>) -> Result<T, Refusal>,
+    ) -> Result<T, Refusal> {
+        let Store { dir, files, set } = self;
+        let connection = files
+            .get_mut(domain)
+            .ok_or_else(|| Refusal::new("unknown_domain"))?;
+        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let refreshed = refresh(&tx, domain, set)?;
+        let current = refreshed.as_ref().unwrap_or(set);
+        let mut w = Write::new(tx, domain, current, dir)?;
+        let out = f(&mut w);
+        let rolled_back = w.rollback();
+        let out = out?;
+        rolled_back?;
+        Ok(out)
+    }
+
     /// A read-only connection to the domain's file, for its SQL views.
     pub fn reader(&self, domain: &str) -> Result<Connection, Refusal> {
         if !self.files.contains_key(domain) {
