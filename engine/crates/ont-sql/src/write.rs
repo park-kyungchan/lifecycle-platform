@@ -1,11 +1,15 @@
 //! The write transaction: appends, the action log and function calls.
-use crate::read::{Head, decode_word, read_head, word};
-use crate::{Refusal, db, esc, to_i64};
+use crate::read::{
+    DomainRead, Head, HistoryRow, LoggedAction, Snapshot, count_applied, decode_word, read_head,
+    read_head_row, read_history, read_logged, word,
+};
+use crate::{Refusal, db, esc, open_reader, to_i64};
 use ont_core::schema::{PropertyType, Schema, SchemaPin, SchemaSet, codes};
 use ont_core::{Change, Id, Knowledge, Observation, Scope};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 /// One edit of an object of the domain: the `Id` is the domain schema's
 /// namespace with `object_type` and `key`.
@@ -55,6 +59,8 @@ pub struct Write<'a> {
     set: &'a SchemaSet,
     schema: &'a Schema,
     pin: &'a SchemaPin,
+    /// The store's directory, where the other domains' files are (R31).
+    dir: &'a Path,
 }
 
 fn json_text(value: &impl serde::Serialize) -> Result<String, Refusal> {
@@ -128,6 +134,7 @@ impl<'a> Write<'a> {
         tx: Transaction<'a>,
         domain: &'a str,
         set: &'a SchemaSet,
+        dir: &'a Path,
     ) -> Result<Self, Refusal> {
         let schema = set.schema(domain).ok_or_else(Refusal::store_failure)?;
         let pin = set.pin(domain).ok_or_else(Refusal::store_failure)?;
@@ -137,6 +144,7 @@ impl<'a> Write<'a> {
             set,
             schema,
             pin,
+            dir,
         })
     }
     pub(crate) fn commit(self) -> Result<(), Refusal> {
@@ -331,6 +339,29 @@ impl<'a> Write<'a> {
         Ok(seq)
     }
 
+    /// The applied rows of this file's `action_log` inside the transaction
+    /// (`specs/ont/store-sql.md` R29); refused rows are not counted.
+    pub fn action_count(&self) -> Result<usize, Refusal> {
+        count_applied(&self.tx)
+    }
+
+    /// The `action_log` row of `action_id` inside the transaction
+    /// (`specs/ont/store-sql.md` R30).
+    pub fn find_action(&self, action_id: &str) -> Result<Option<LoggedAction>, Refusal> {
+        read_logged(&self.tx, action_id)
+    }
+
+    /// A read snapshot of another domain's file (`specs/ont/store-sql.md`
+    /// R31): opened as [`crate::Store::reader`] and begun with this
+    /// transaction's pin of that domain; this transaction's own domain, or a
+    /// domain its set has no pin for, is `unknown_domain`.
+    pub fn snapshot_of(&self, domain: &str) -> Result<Snapshot, Refusal> {
+        let Some(pin) = self.set.pin(domain).filter(|_| domain != self.domain) else {
+            return Err(Refusal::new("unknown_domain"));
+        };
+        Snapshot::begin(open_reader(self.dir, domain)?, domain, Some(pin))
+    }
+
     /// Log one call of a function the latest install declares; the answer is its `seq`.
     pub fn log_fn_call(&mut self, call: &FnCall) -> Result<i64, Refusal> {
         if !self.schema.functions.contains_key(&call.function) {
@@ -355,6 +386,22 @@ impl<'a> Write<'a> {
             ],
         ))?;
         Ok(self.tx.last_insert_rowid())
+    }
+}
+
+/// The reads of the transaction see its own appends (`specs/ont/store-sql.md` R28).
+impl DomainRead for Write<'_> {
+    fn head(&self, object_type: &str, key: &str) -> Result<Option<Head>, Refusal> {
+        read_head(&self.tx, self.domain, object_type, key)
+    }
+    fn history(&self, object_type: &str, key: &str) -> Result<Vec<HistoryRow>, Refusal> {
+        read_history(&self.tx, self.domain, object_type, key)
+    }
+    fn head_row(&self, head: &Head) -> Result<HistoryRow, Refusal> {
+        read_head_row(&self.tx, self.domain, head)
+    }
+    fn connection(&self) -> &Connection {
+        &self.tx
     }
 }
 
