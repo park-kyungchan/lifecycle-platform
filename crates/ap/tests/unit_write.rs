@@ -906,7 +906,11 @@ fn r3_readings_missing_for_a_unit_with_and_without_a_check() {
         f.modify("unit", "u1", set.clone());
         f.says(&[F::good()]);
         let (v, status) = f.ok();
-        assert_eq!((v["end"].as_str(), status), (Some("accept"), 0), "{set}: {v}");
+        assert_eq!(
+            (v["end"].as_str(), status),
+            (Some("accept"), 0),
+            "{set}: {v}"
+        );
     }
     // A plain unit, and a unit of lane `small`, without either: not refused.
     for set in [
@@ -923,7 +927,11 @@ fn r3_readings_missing_for_a_unit_with_and_without_a_check() {
         f.modify("unit", "u1", set.clone());
         f.says(&[F::good()]);
         let (v, status) = f.ok();
-        assert_eq!((v["end"].as_str(), status), (Some("accept"), 0), "{set}: {v}");
+        assert_eq!(
+            (v["end"].as_str(), status),
+            (Some("accept"), 0),
+            "{set}: {v}"
+        );
     }
 }
 
@@ -1228,7 +1236,9 @@ fn r7_the_bound_of_an_amendment() {
     );
     let second = f.prompt(2);
     assert!(
-        second.contains("\"code\":\"amendment_not_admitted\",\"detail\":null,\"field\":\"depends_on\""),
+        second.contains(
+            "\"code\":\"amendment_not_admitted\",\"detail\":null,\"field\":\"depends_on\""
+        ),
         "{second}"
     );
 }
@@ -1245,7 +1255,11 @@ fn r7_needs_write_set_ends_the_call_write_set_gap_and_leaves_the_revision() {
     gap["needs_write_set"] = json!(["docs/x.md"]);
     f.says(&[gap]);
     let (v, status) = f.ok();
-    assert_eq!((v["end"].as_str(), status), (Some("write_set_gap"), 3), "{v}");
+    assert_eq!(
+        (v["end"].as_str(), status),
+        (Some("write_set_gap"), 3),
+        "{v}"
+    );
     assert_eq!(v["launches"].as_array().unwrap().len(), 1);
     assert_eq!(v["amendments"], 0);
     assert!(f.bodies("amend_unit").is_empty());
@@ -1273,7 +1287,11 @@ fn r7_needs_write_set_ends_the_call_write_set_gap_and_leaves_the_revision() {
         json!({"needs_write_set": ["docs/x.md", "docs/y/**"]}),
     ]);
     let (v, status) = f.ok();
-    assert_eq!((v["end"].as_str(), status), (Some("write_set_gap"), 3), "{v}");
+    assert_eq!(
+        (v["end"].as_str(), status),
+        (Some("write_set_gap"), 3),
+        "{v}"
+    );
     assert_eq!(v["launches"].as_array().unwrap().len(), 2);
     assert_eq!(v["amendments"], 0);
     assert_eq!(
@@ -1292,9 +1310,15 @@ fn r7_needs_write_set_ends_the_call_write_set_gap_and_leaves_the_revision() {
     let line: Value = serde_json::from_str(f.prompt(2).lines().nth(1).unwrap()).unwrap();
     assert_eq!(
         (&line["code"], &line["field"]),
-        (&json!("amendment_not_admitted"), &json!("needs_write_set.0"))
+        (
+            &json!("amendment_not_admitted"),
+            &json!("needs_write_set.0")
+        )
     );
-    assert_eq!(line["detail"], json!({"pattern": "src/x.rs", "bound": bound}));
+    assert_eq!(
+        line["detail"],
+        json!({"pattern": "src/x.rs", "bound": bound})
+    );
     assert_eq!(
         v["refusal"],
         json!({"code": "amendment_not_admitted", "field": "needs_write_set",
@@ -1302,7 +1326,10 @@ fn r7_needs_write_set_ends_the_call_write_set_gap_and_leaves_the_revision() {
     );
     assert!(f.bodies("amend_unit").is_empty());
     let mut f = F::new();
-    f.says(&[json!({"needs_write_set": ["docs/x.md", "docs/*"]}), F::good()]);
+    f.says(&[
+        json!({"needs_write_set": ["docs/x.md", "docs/*"]}),
+        F::good(),
+    ]);
     let (v, _) = f.ok();
     assert_eq!(v["end"], "accept", "{v}");
     let line: Value = serde_json::from_str(f.prompt(2).lines().nth(1).unwrap()).unwrap();
@@ -1317,7 +1344,10 @@ fn r7_needs_write_set_ends_the_call_write_set_gap_and_leaves_the_revision() {
     let [body] = &f.bodies("amend_unit")[..] else {
         panic!()
     };
-    assert!(body["parameters"].get("needs_write_set").is_none(), "{body}");
+    assert!(
+        body["parameters"].get("needs_write_set").is_none(),
+        "{body}"
+    );
 }
 
 // spec: specs/ap/unit-write.md#R8

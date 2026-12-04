@@ -549,9 +549,9 @@ fn judged(out: &str, bound: &[String]) -> Result<(Map<String, Value>, Vec<String
 /// The paths of a `needs_write_set` (R7): at most 20 texts, each of the write-set form and not
 /// inside the bound.
 fn needs_write_set(v: &Value, bound: &[String]) -> Result<Vec<String>, Value> {
-    let list = v.as_array().filter(|l| {
-        l.len() <= GAP_MAX && l.iter().all(Value::is_string)
-    });
+    let list = v
+        .as_array()
+        .filter(|l| l.len() <= GAP_MAX && l.iter().all(Value::is_string));
     let Some(list) = list else {
         return Err(
             json!({"code": "amendment_not_admitted", "field": "needs_write_set", "detail": "not 0 to 20 paths"}),
