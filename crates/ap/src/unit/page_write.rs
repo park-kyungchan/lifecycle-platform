@@ -318,6 +318,19 @@ fn new_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
     options.open(path)?.write_all(bytes)
 }
+/// The file `<home>/started` replaced with `revision`, the unit as the call last read it (R4): a
+/// leftover `started.new` removed (no link followed), `started.new` made new by `new_file` and
+/// renamed over `started` (a rename replaces a link without following it).
+fn mark(home: &Path, revision: &str) -> Result<(), Failure> {
+    let new = home.join("started.new");
+    let fresh = match std::fs::remove_file(&new) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+        _ => new_file(&new, revision.as_bytes()),
+    };
+    fresh
+        .and_then(|()| std::fs::rename(&new, home.join("started")))
+        .map_err(|_| io("the file started"))
+}
 /// Every entry of `dir`, when it is a directory and no link, removed without following a link.
 fn empty(dir: &Path) {
     if !real_dir(dir) {
@@ -646,10 +659,7 @@ fn call(
     taken.map_err(|_| error("write_active", "unit"))?;
     let _held = Held(lock);
     leftovers(s, store, &home)?;
-    match new_file(&home.join("started"), b"") {
-        Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(io("the file started").into()),
-        _ => {}
-    }
+    mark(&home, &work.revision)?;
     // R5: the fetch and the text.
     let clone = match work.unit["repository"].as_str().filter(|r| !r.is_empty()) {
         Some(r) => Some(clone_of(s, r)?),
@@ -768,6 +778,7 @@ fn launches(
                 // R8: the unit as this call last read it, then the apply by `ap unit amend`'s code.
                 let last = work.revision.clone();
                 work.read(s)?;
+                mark(stages.home, &work.revision)?;
                 if work.revision != last {
                     return Err(error("unit_changed", "unit").into());
                 }
@@ -801,6 +812,7 @@ fn launches(
                     Ok(_) => {
                         *amendments += 1;
                         work.read(s)?;
+                        mark(stages.home, &work.revision)?;
                         // R9: the look at the page.
                         match look(s, work, last_look.as_deref())? {
                             Look::Accept(k) => {
