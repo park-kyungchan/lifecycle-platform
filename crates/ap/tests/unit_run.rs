@@ -4690,7 +4690,10 @@ fn r31_a_merge_refused_because_main_moved_is_reopened_main_moved() {
     let states = |f: &F| -> Vec<String> { f.statuses.iter().map(|s| s.1.clone()).collect() };
     let causes = |f: &F| -> Vec<Value> {
         let bodies = f.bodies("reopen_unit");
-        bodies.iter().map(|b| b["parameters"]["cause"].clone()).collect()
+        bodies
+            .iter()
+            .map(|b| b["parameters"]["cause"].clone())
+            .collect()
     };
     // `main` moves between the base and the merge: reopened `main_moved`, updated, the accept
     // carried, merged in the same call; no `failure`, no read of the head's statuses.
@@ -4708,7 +4711,11 @@ fn r31_a_merge_refused_because_main_moved_is_reopened_main_moved() {
     assert_eq!(causes(&f), [json!("main_moved")]);
     assert_eq!(states(&f), ["success", "success"]);
     assert_eq!(f.merges(), (2, 1));
-    assert!(!gh(&f).iter().any(|c| c.ends_with("/status")), "{:?}", gh(&f));
+    assert!(
+        !gh(&f).iter().any(|c| c.ends_with("/status")),
+        "{:?}",
+        gh(&f)
+    );
     // A contract unit the Lead approved: updated, then it waits for `approve` on its new head.
     let mut f = F::new();
     f.set_unit(json!({"class": "contract"}));
