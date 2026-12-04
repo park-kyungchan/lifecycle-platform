@@ -23,7 +23,7 @@ Criteria count real domain use, not pages/tests/merges; else mark unmeasured and
 - Request and intent: intake, repeatable `clarify` (`ap intent` `clarify`, <=25 Qs), `entry_mode`, `draft`, card, `confirm`, `answer`, metadata `amend` (`references/interview.md`).
 - Analysis & Design (HOW): measure first (`ont fn cost`, `flow`, `share`), read corpus routes, write Git-versioned `docs/designs/<topic>.md` via `ap intent` `design` (`references/judging.md` section 1).
 - Spec (WHAT): EARS contract in `specs/` (`contract`, `kind` `instructions`), citing ROUTES.md (`OFFICIAL-DOCS.md` section 4) as `path:line` (`- R<n> [draft]:` for spec-first `specs/ap/*.md` PRs until code PRs cite tests), or cite `<path>#R<n>`. Dual entry: `Requirements-First` or `Design-First`.
-- Plan and pages: add units in one context (`ap unit add`, `references/unit-page.md`); write pages wave by wave, when a unit comes onto the horizon, fixing its interface from a reader's draft citing base lines; start a horizon's looks (`ap unit review`: the plan; a page only by `references/page-looks.md`) and readies (`ap unit ready`) in one script, at most three looks at once; no design edit after a plan review.
+- Plan and pages: add units in one context (`ap unit add`, `references/unit-page.md`), the design owner writing each `contract`/`effect` unit's readings card into its `notes` (`references/page-looks.md` section 2); write pages wave by wave, when a unit comes onto the horizon, fixing its interface from a reader's draft citing base lines; start a horizon's looks (`ap unit review`: the plan; a page only by `references/page-looks.md`) and readies (`ap unit ready`) in one script, at most three looks at once; no design edit after a plan review.
 - Hand over: next action in intent notes (`ap intent` `note`), nothing running, no estimate as fact.
 
 ### Execution mode
@@ -45,6 +45,14 @@ Criteria count real domain use, not pages/tests/merges; else mark unmeasured and
 - Write code only <~30 lines or cross-repo contracts; scripts starting sessions or writing stores/services need review or disposable E2E run first.
 - At worker end: record result, reconcile processes/builds/uncertain effects, close created tabs.
 - Propose unasked when a step is suboptimal (what, evidence, effect, cost, undo).
+
+| Mid-course | Goes to | Answer |
+| --- | --- | --- |
+| Objective change, irreversible step, passed budget | User | One typed message, recorded by `ap request` |
+| `decision needed`, `page_cannot_hold`, a card the base contradicts, design gap | Design owner | One message; one `notes` line; no question to the user |
+| Wrong page, platform defect, changed requirement inside the objective | Execution Lead | `references/page-looks.md` section 4 |
+
+Bounds: a card at most 2,000 bytes; a consult at most five questions in one message; a workaround's expiry within 24 h; a re-plan inside the horizon and the confirmed objective; at most one re-look for three units of a wave; a cause met in three units is a finding; a unit blocked 4 h is reported to the user, no question; at 100 percent of a wave's budget tell the user, at 150 percent the wave holds until the user answers.
 
 ## 4. Where the state is
 

@@ -1,5 +1,6 @@
-"""Tests of ci/engine.sh, the choice of the engine of the Git tree id of engine/ (specs/ap/check.md R26), run as a
-program with a fake `cargo` and fake engines in a temporary directory (no network, no real engine)."""
+"""Tests of ci/engine.sh and of the workflow's job `engine`, which also reads .github/workflows/rust.yml as text.
+ci/engine.sh, the choice of the engine of the Git tree id of engine/ (specs/ap/check.md R26), runs as a program
+with a fake `cargo` and fake engines in a temporary directory (no network, no real engine)."""
 import json
 import os
 import shutil
@@ -145,6 +146,64 @@ class EngineTree(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertTrue(r.stderr.startswith("engine_tree_unreadable"), r.stderr)
         self.assertEqual(self.cargo_calls(), [])
+
+
+WORKFLOW = REPO / ".github" / "workflows" / "rust.yml"
+
+
+def workflow_jobs(text):
+    """The jobs of the workflow in their order: a job starts at each line below `jobs:` of two spaces, a name and a
+    colon, and holds the lines up to the next one."""
+    jobs, name, below = {}, None, False
+    for line in text.split("\n"):
+        if line == "jobs:":
+            below = True
+            continue
+        if not below:
+            continue
+        head = line[2:-1] if line.startswith("  ") and line.endswith(":") else ""
+        if head and head[0] not in " -" and " " not in head and ":" not in head:
+            name = head
+            jobs[name] = []
+        elif name is not None:
+            jobs[name].append(line)
+    return jobs
+
+
+# spec: specs/ap/check.md#R26
+class CiEngineJob(unittest.TestCase):
+    """The engine's steps run in the CI job `engine`, beside `lint` and `test`; the job `rust` requires all three."""
+
+    def setUp(self):
+        self.jobs = workflow_jobs(WORKFLOW.read_text())
+
+    def test_ci_engine_job_check_engine_runs_only_in_job_engine(self):
+        self.assertEqual(list(self.jobs), ["lint", "test", "engine", "rust"])
+        holders = [name for name, lines in self.jobs.items() if any(x.strip() == "./check engine" for x in lines)]
+        self.assertEqual(holders, ["engine"])
+        engine = "\n".join(self.jobs["engine"])
+        self.assertIn("BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}", engine)
+        for word in ("rust-cache", "actions/cache", "engine-tree", "GITHUB_PATH", "cargo build", "needs:",
+                     "steps.scope"):
+            with self.subTest(word=word):
+                self.assertNotIn(word, engine)
+        for name, lines in self.jobs.items():
+            with self.subTest(job=name):
+                ifs = [x for x in lines if x.startswith("    if:")]
+                self.assertEqual([x for x in ifs if x != "    if: always()"], [])
+                self.assertEqual(sum(1 for x in lines if x.startswith("    timeout-minutes:")), 1)
+                self.assertEqual(lines.count("    timeout-minutes: 20"), 1)
+
+    def test_ci_engine_job_rust_needs_lint_test_and_engine(self):
+        self.assertIn("    needs: [lint, test, engine]", self.jobs["rust"])
+        self.assertIn("    if: always()", self.jobs["rust"])
+
+    def test_ci_engine_job_rust_requires_each_of_the_three_results(self):
+        rust = "\n".join(self.jobs["rust"])
+        for job in ("lint", "test", "engine"):
+            with self.subTest(job=job):
+                self.assertIn(f"{job.upper()}_RESULT: ${{{{ needs.{job}.result }}}}", rust)
+                self.assertIn(f'[ "${job.upper()}_RESULT" = success ]', rust)
 
 
 if __name__ == "__main__":

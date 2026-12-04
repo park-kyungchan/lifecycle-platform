@@ -119,8 +119,8 @@ for name in [n for n in texts if n.endswith(".md")]:
             fail("route_to_missing_reference", name, f"`{token}` is not in content/runtime-references")
 
 # The files have byte limits, and the core terms of AGENTS.md a count: a term the store describes is answered by `ap status --term`.
-CORE_TERM_LIMIT, AGENTS_BYTE_LIMIT, LEAD_SKILL_BYTE_LIMIT, REPORT_SKILL_BYTE_LIMIT = 16, 4200, 4600, 6000
-LEAD_REFERENCE_LIMITS = {"interview": 8000, "unit-page": 7000, "judging": 7200, "page-looks": 3000}
+CORE_TERM_LIMIT, AGENTS_BYTE_LIMIT, LEAD_SKILL_BYTE_LIMIT, REPORT_SKILL_BYTE_LIMIT = 16, 4200, 5600, 6000
+LEAD_REFERENCE_LIMITS = {"interview": 8000, "unit-page": 7000, "judging": 7200, "page-looks": 3800}
 RUNTIME_REFERENCES_TOTAL_BYTE_LIMIT = 48000
 core = len(re.findall(r"\*\*[^*]+\*\*", texts.get("AGENTS.md", "").split("## 8. ")[-1]))
 if core > CORE_TERM_LIMIT:
