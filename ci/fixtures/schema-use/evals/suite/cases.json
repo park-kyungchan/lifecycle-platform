@@ -1,0 +1,7 @@
+[
+  {
+    "name": "a closed unit",
+    "action_type": "close_unit",
+    "object_type": "unit"
+  }
+]

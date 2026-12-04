@@ -2306,6 +2306,18 @@ it does not find and exits 1 when there is one. It takes no list of exceptions: 
 named in `content/runtime-references/ONTOLOGY-USE.md`. The tests, the rehearsal, the evaluations and this file are not
 read: a name used only there is unused.
 
+The same script checks the consumers of the schema: the frames of the stages and every file under `content`, `evals`
+and `specs`. A name counts there only in a form tied to the Ontology, never as a bare word: `ap fn <name>` or
+`ont fn <name>` (a function); a JSON member `"action_type"` or `"object_type"` whose value is a string of the name form
+(an action or an object type; the member `"type"` is not read); and, only under `specs`, a backticked name or a list of
+them right after `action`, `function`, `type`, `action type` or `object type`, or a backticked name right before one of
+these words (value, link and interface types are not read). A kind is checked only when the schema has its member
+(`action_types`, `object_types`, `functions`). Each use the schema lacks prints `missing <kind> <path>:<line> <name>`,
+so a change that removes or renames a member names each file that still uses it. A name a file keeps for a part that
+left is one line `<kind> <name> <reason>` of `ci/schema-use-allow.txt`; a malformed or repeated line prints
+`bad_allow`, and an entry the schema holds again or no file uses prints `stale_allow <kind> <name>`, so the list
+cannot grow silently.
+
 ### The migration and the rehearsal
 `ontology/migrate` knows version 26; its step is empty. `HIGHEST = 26`; `26 27` is a pair it does not know (exit 2);
 the pairs refused on the version 10 part of the rehearsal are (9, 27), (10, 10) and (10, 9), the walk of versions 22

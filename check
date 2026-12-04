@@ -69,6 +69,7 @@ bash host/scripts/test-retire-hindsight.sh
 python3 -I -B ci/check-map.py crates/ ci/ content/ deploy/ engine/ evals/ github/ host/ ontology/ scripts/ specs/ .github/ check rust-toolchain.toml Cargo.toml Cargo.lock
 python3 -I -B ci/check-spec-trace.py
 # The work schema declares no action type and no view that the code, the content and the host's scripts do not name.
+# It also refuses a frame, content file, eval or specification naming a member the schema lacks, apart from ci/schema-use-allow.txt.
 python3 -I -B ci/check-schema-use.py
 # Every skip site appends a declared id of ci/skips.json, and every declared id has its site.
 python3 -I -B ci/skips.py declared
