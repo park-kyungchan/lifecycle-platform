@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use ont_core::{Change, Coverage, Knowledge, Lineage, Namespace, Observation, Scope};
 use ont_sql::rusqlite::{Connection, params};
-use ont_sql::{ActionRow, Edit, FnCall, Install, Refusal, Store, fold};
+use ont_sql::{ActionRow, DomainRead, Edit, FnCall, Install, LoggedAction, Refusal, Store, fold};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
@@ -1414,4 +1414,503 @@ fn backup_to_and_verify_copy_refuse_foreign_sidecars() {
     std::fs::remove_file(&side).unwrap();
     ont_sql::verify_copy(&copy, &alpha).unwrap();
     assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign");
+}
+
+// ---- The reads of an apply on this core (R28 to R31) and the ports of
+// ont-store's action log and transaction tests ----
+
+/// An applied row of `alpha` with no edit.
+fn applied(action_id: &str) -> ActionRow {
+    ActionRow {
+        action_id: Some(action_id.into()),
+        action_type: "add_shelf".into(),
+        actor: json!({"principal": "agent"}),
+        submitted_at: 42,
+        parameters: json!({}),
+        basis: json!([]),
+        edits: Vec::new(),
+        outcome: "applied".into(),
+        code: None,
+        failed: None,
+        request_id: None,
+        elapsed_ms: None,
+        functions: Vec::new(),
+    }
+}
+/// The row `find_action` answers for `applied(action_id)` logged at `seq`.
+fn logged(seq: i64, action_id: &str) -> LoggedAction {
+    LoggedAction {
+        seq,
+        domain: "alpha".into(),
+        action_id: action_id.into(),
+        action_type: "add_shelf".into(),
+        schema_version: 1,
+        actor: json!({"principal": "agent"}),
+        submitted_at: 42,
+        parameters: json!({}),
+        basis: json!([]),
+        edits: json!([]),
+        request_id: None,
+    }
+}
+fn log(store: &mut Store, row: &ActionRow) -> Result<i64, Refusal> {
+    store.write("alpha", |w| w.log_action(row))
+}
+fn label_obs(revision: &str, change: Change, supersedes: Option<&str>, label: &str) -> Observation {
+    obs(
+        revision,
+        change,
+        supersedes,
+        fields(&[("label", value(json!(label)))]),
+    )
+}
+
+#[test]
+fn ported_action_log_assigns_seq_and_reads_back() {
+    // spec: specs/ont/store-sql.md#R15
+    // spec: specs/ont/store-sql.md#R30
+    let t = Temp::new();
+    let mut store = store_with(&t.0, &["alpha.schema.json"]);
+    let mut first = applied("act-1");
+    first.parameters = json!({"effect": "x"});
+    first.actor = json!({"principal": "agent", "agent": "lead"});
+    assert_eq!(log(&mut store, &first).unwrap(), 1);
+    assert_eq!(log(&mut store, &applied("act-2")).unwrap(), 2);
+    let snapshot = store.snapshot("alpha").unwrap();
+    assert_eq!(snapshot.action_count().unwrap(), 2);
+    let mut want = logged(1, "act-1");
+    want.parameters = json!({"effect": "x"});
+    want.actor = json!({"principal": "agent", "agent": "lead"});
+    assert_eq!(snapshot.find_action("act-1").unwrap(), Some(want));
+    assert_eq!(
+        snapshot.find_action("act-2").unwrap().map(|r| r.seq),
+        Some(2)
+    );
+}
+
+#[test]
+fn ported_write_transaction_is_atomic_and_sees_its_own_appends() {
+    // spec: specs/ont/store-sql.md#R12
+    // spec: specs/ont/store-sql.md#R28
+    // spec: specs/ont/store-sql.md#R29
+    let t = Temp::new();
+    let mut store = store_with(&t.0, &["alpha.schema.json"]);
+    store
+        .write("alpha", |w| {
+            w.append(&edit(
+                "shelf",
+                "k1",
+                label_obs("r1", Change::Initial, None, "a"),
+            ))?;
+            w.append(&edit(
+                "shelf",
+                "k1",
+                label_obs("r2", Change::Update, Some("r1"), "b"),
+            ))?;
+            let mut row = applied("act-1");
+            row.edits = Vec::new();
+            assert_eq!(w.log_action(&row)?, 1);
+            let read: &dyn DomainRead = w;
+            assert_eq!(read.head("shelf", "k1")?.unwrap().revision, "r2");
+            assert_eq!(w.action_count()?, 1);
+            assert_eq!(w.find_action("act-1")?.map(|r| r.seq), Some(1));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(store.history("alpha", "shelf", "k1").unwrap().len(), 2);
+    assert_eq!(store.snapshot("alpha").unwrap().action_count().unwrap(), 1);
+    let err = store
+        .write("alpha", |w| {
+            w.append(&edit(
+                "shelf",
+                "k2",
+                label_obs("r1", Change::Initial, None, "a"),
+            ))?;
+            w.log_action(&applied("act-2"))?;
+            Err::<(), _>(Refusal {
+                code: "test_abort",
+                violations: Vec::new(),
+            })
+        })
+        .unwrap_err();
+    assert_eq!(err.code, "test_abort");
+    assert_eq!(store.head("alpha", "shelf", "k2").unwrap(), None);
+    let snapshot = store.snapshot("alpha").unwrap();
+    assert_eq!(snapshot.action_count().unwrap(), 1);
+    assert_eq!(snapshot.find_action("act-2").unwrap(), None);
+}
+
+#[test]
+fn ported_duplicate_action_id_outcome_check_and_install_source_are_recorded() {
+    // spec: specs/ont/store-sql.md#R15
+    // spec: specs/ont/store-sql.md#R17
+    let t = Temp::new();
+    let mut store = Store::open(&t.0).unwrap();
+    store
+        .install_schema(
+            &alpha(),
+            &Install {
+                installed_at: 5,
+                source_repository: Some("example/ontology".into()),
+                source_commit: Some("abc123".into()),
+                ..Install::default()
+            },
+        )
+        .unwrap();
+    let reader = store.reader("alpha").unwrap();
+    let (repo, commit): (Option<String>, Option<String>) = reader
+        .query_row(
+            "SELECT source_repository, source_commit FROM schema_installs WHERE version=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(repo.as_deref(), Some("example/ontology"));
+    assert_eq!(commit.as_deref(), Some("abc123"));
+    assert_eq!(log(&mut store, &applied("act-1")).unwrap(), 1);
+    assert_eq!(
+        log(&mut store, &applied("act-1")).unwrap_err().code,
+        "duplicate_action_id"
+    );
+    // Where ont-store answers store_failure, this core refuses the row's
+    // shape (R15).
+    let mut bad = applied("act-2");
+    bad.outcome = "bogus".into();
+    assert_eq!(
+        log(&mut store, &bad).unwrap_err().code,
+        "invalid_action_row"
+    );
+    assert_eq!(store.snapshot("alpha").unwrap().action_count().unwrap(), 1);
+}
+
+#[test]
+fn ported_two_items_for_one_object_in_one_batch_see_each_other() {
+    // spec: specs/ont/store-sql.md#R12
+    // spec: specs/ont/store-sql.md#R14
+    let t = Temp::new();
+    let mut store = store_with(&t.0, &["alpha.schema.json"]);
+    store
+        .write("alpha", |w| {
+            w.append(&edit(
+                "shelf",
+                "k1",
+                label_obs("r1", Change::Initial, None, "a"),
+            ))?;
+            w.append(&edit(
+                "shelf",
+                "k1",
+                label_obs("r2", Change::Update, Some("r1"), "b"),
+            ))
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .head("alpha", "shelf", "k1")
+            .unwrap()
+            .unwrap()
+            .revision,
+        "r2"
+    );
+    assert_eq!(store.history("alpha", "shelf", "k1").unwrap().len(), 2);
+}
+
+#[test]
+fn ported_busy_writer_holds_transaction_while_reader_reads_committed_row() {
+    // spec: specs/ont/store-sql.md#R12
+    let t = Temp::new();
+    let mut first = store_with(&t.0, &["alpha.schema.json"]);
+    append(
+        &mut first,
+        &edit(
+            "shelf",
+            "committed",
+            label_obs("r1", Change::Initial, None, "a"),
+        ),
+    )
+    .unwrap();
+    first
+        .write("alpha", |w| {
+            w.append(&edit(
+                "shelf",
+                "held",
+                label_obs("r1", Change::Initial, None, "a"),
+            ))?;
+            let mut other = Store::open(&t.0).unwrap();
+            // The other store reads the committed row, not the held append.
+            let snapshot = other.snapshot("alpha").unwrap();
+            assert_eq!(
+                snapshot
+                    .head("shelf", "committed")
+                    .unwrap()
+                    .unwrap()
+                    .revision,
+                "r1"
+            );
+            assert_eq!(snapshot.head("shelf", "held").unwrap(), None);
+            drop(snapshot);
+            // A second writer waits out the busy timeout, then is refused.
+            let err = append(
+                &mut other,
+                &edit(
+                    "shelf",
+                    "other",
+                    label_obs("r1", Change::Initial, None, "a"),
+                ),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "store_busy");
+            Ok(())
+        })
+        .unwrap();
+    assert!(first.head("alpha", "shelf", "held").unwrap().is_some());
+}
+
+#[test]
+fn ported_panic_inside_write_closure_leaves_nothing_written() {
+    // spec: specs/ont/store-sql.md#R12
+    let t = Temp::new();
+    let mut store = store_with(&t.0, &["alpha.schema.json"]);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _: Result<(), Refusal> = store.write("alpha", |w| {
+            w.append(&edit(
+                "shelf",
+                "panic",
+                label_obs("r1", Change::Initial, None, "a"),
+            ))?;
+            w.log_action(&applied("act-panic"))?;
+            panic!("simulated closure panic");
+        });
+    }));
+    assert!(result.is_err());
+    assert_eq!(store.head("alpha", "shelf", "panic").unwrap(), None);
+    assert_eq!(store.snapshot("alpha").unwrap().action_count().unwrap(), 0);
+    // The store still works afterwards.
+    append(
+        &mut store,
+        &edit(
+            "shelf",
+            "panic",
+            label_obs("r1", Change::Initial, None, "a"),
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn ported_find_action_reads_one_row() {
+    // spec: specs/ont/store-sql.md#R29
+    // spec: specs/ont/store-sql.md#R30
+    let t = Temp::new();
+    let mut store = store_with(&t.0, &["alpha.schema.json"]);
+    for id in ["act-1", "act-2", "act-3"] {
+        log(&mut store, &applied(id)).unwrap();
+    }
+    store
+        .write("alpha", |w| {
+            assert_eq!(w.find_action("act-2")?, Some(logged(2, "act-2")));
+            assert_eq!(w.find_action("unknown")?, None);
+            assert_eq!(w.action_count()?, 3);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn ported_action_count_and_log_from() {
+    // spec: specs/ont/store-sql.md#R29
+    let t = Temp::new();
+    let mut store = store_with(&t.0, &["alpha.schema.json"]);
+    assert_eq!(store.snapshot("alpha").unwrap().action_count().unwrap(), 0);
+    for id in ["act-1", "act-2", "act-3"] {
+        log(&mut store, &applied(id)).unwrap();
+    }
+    let snapshot = store.snapshot("alpha").unwrap();
+    assert_eq!(snapshot.action_count().unwrap(), 3);
+    // ont-store's `action_log_from` has no counterpart here: each row is
+    // read back by its id in `seq` order.
+    let seqs: Vec<i64> = ["act-1", "act-2", "act-3"]
+        .iter()
+        .map(|id| snapshot.find_action(id).unwrap().unwrap().seq)
+        .collect();
+    assert_eq!(seqs, [1, 2, 3]);
+}
+
+#[test]
+fn domain_read_answers_in_a_snapshot_and_inside_a_write() {
+    // spec: specs/ont/store-sql.md#R28
+    let t = Temp::new();
+    let mut store = store_with(&t.0, &["alpha.schema.json"]);
+    append(
+        &mut store,
+        &edit("shelf", "k1", label_obs("r1", Change::Initial, None, "a")),
+    )
+    .unwrap();
+    let snapshot = store.snapshot("alpha").unwrap();
+    let read: &dyn DomainRead = &snapshot;
+    let head = read.head("shelf", "k1").unwrap().unwrap();
+    let history = read.history("shelf", "k1").unwrap();
+    assert_eq!(read.head_row(&head).unwrap(), history[0]);
+    assert_eq!(head, snapshot.head("shelf", "k1").unwrap().unwrap());
+    let one: i64 = read
+        .connection()
+        .query_row("SELECT COUNT(*) FROM heads", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(one, 1);
+    drop(snapshot);
+    store
+        .write("alpha", |w| {
+            w.append(&edit(
+                "shelf",
+                "k1",
+                label_obs("r2", Change::Update, Some("r1"), "b"),
+            ))?;
+            let read: &dyn DomainRead = w;
+            let head = read.head("shelf", "k1")?.unwrap();
+            assert_eq!(head.revision, "r2");
+            let rows = read.history("shelf", "k1")?;
+            assert_eq!(rows.len(), 2);
+            assert_eq!(read.head_row(&head)?, rows[1]);
+            // A head whose revision is not its row's is store_failure.
+            let mut stale = head.clone();
+            stale.revision = "r1".into();
+            assert_eq!(read.head_row(&stale).unwrap_err().code, "store_failure");
+            let n: i64 = read
+                .connection()
+                .query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 2);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn action_count_counts_applied_rows_only() {
+    // spec: specs/ont/store-sql.md#R29
+    let t = Temp::new();
+    let mut store = store_with(&t.0, &["alpha.schema.json"]);
+    log(&mut store, &applied("act-1")).unwrap();
+    let refused = ActionRow {
+        action_id: None,
+        code: Some("submission_criteria".into()),
+        outcome: "refused".into(),
+        ..applied("x")
+    };
+    log(&mut store, &refused).unwrap();
+    log(&mut store, &refused).unwrap();
+    assert_eq!(store.snapshot("alpha").unwrap().action_count().unwrap(), 1);
+    store
+        .write("alpha", |w| {
+            assert_eq!(w.action_count()?, 1);
+            w.log_action(&applied("act-2"))?;
+            assert_eq!(w.action_count()?, 2);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn find_action_answers_the_row_and_refuses_one_that_does_not_decode() {
+    // spec: specs/ont/store-sql.md#R30
+    let t = Temp::new();
+    let mut store = store_with(&t.0, &["alpha.schema.json"]);
+    let s1 = shelf(&mut store, "s1");
+    let mut row = applied("act-1");
+    row.edits = vec![s1];
+    row.request_id = Some("rq-1".into());
+    row.basis = json!([{"id": shelf_ref("s1"), "revision": "r1"}]);
+    log(&mut store, &row).unwrap();
+    let mut want = logged(1, "act-1");
+    want.edits = json!([{"id": shelf_ref("s1"), "revision": "r1", "change": "initial"}]);
+    want.request_id = Some("rq-1".into());
+    want.basis = json!([{"id": shelf_ref("s1"), "revision": "r1"}]);
+    assert_eq!(
+        store
+            .snapshot("alpha")
+            .unwrap()
+            .find_action("act-1")
+            .unwrap(),
+        Some(want)
+    );
+    // A refused row has no action id.
+    let refused = ActionRow {
+        action_id: None,
+        edits: Vec::new(),
+        code: Some("submission_criteria".into()),
+        outcome: "refused".into(),
+        ..applied("x")
+    };
+    log(&mut store, &refused).unwrap();
+    assert_eq!(
+        store.snapshot("alpha").unwrap().find_action("").unwrap(),
+        None
+    );
+    // A time that does not fit u64 does not decode (R21).
+    let raw = Connection::open(t.0.join("alpha.sqlite")).unwrap();
+    raw.execute("UPDATE action_log SET submitted_at=-1 WHERE seq=1", [])
+        .unwrap();
+    drop(raw);
+    assert_eq!(
+        store
+            .snapshot("alpha")
+            .unwrap()
+            .find_action("act-1")
+            .unwrap_err()
+            .code,
+        "store_failure"
+    );
+    let err = store
+        .write("alpha", |w| w.find_action("act-1").map(|_| ()))
+        .unwrap_err();
+    assert_eq!(err.code, "store_failure");
+}
+
+#[test]
+fn snapshot_of_reads_another_domain_at_the_write_pin() {
+    // spec: specs/ont/store-sql.md#R31
+    let t = Temp::new();
+    let mut store = store_with(&t.0, &["alpha.schema.json", "beta.schema.json"]);
+    let note = Edit {
+        object_type: "note".into(),
+        key: "n1".into(),
+        scope: Scope::Domain {
+            namespace: namespace("beta"),
+            domain: "beta".into(),
+            keys: BTreeMap::from([("desk".to_string(), "d1".to_string())]),
+        },
+        observation: obs(
+            "r1",
+            Change::Initial,
+            None,
+            fields(&[("text", value(json!("hello")))]),
+        ),
+        ingested_at: 30,
+    };
+    store.write("beta", |w| w.append(&note)).unwrap();
+    store
+        .write("alpha", |w| {
+            let beta = w.snapshot_of("beta")?;
+            assert_eq!(beta.head("note", "n1")?.unwrap().revision, "r1");
+            assert_eq!(
+                w.snapshot_of("alpha").err().map(|e| e.code),
+                Some("unknown_domain")
+            );
+            assert_eq!(
+                w.snapshot_of("gamma").err().map(|e| e.code),
+                Some("unknown_domain")
+            );
+            Ok(())
+        })
+        .unwrap();
+    // Another install of beta since this store read it is store_busy.
+    let mut v2: Value = serde_json::from_slice(&fixture("beta.schema.json")).unwrap();
+    v2["version"] = json!(2);
+    Store::open(&t.0)
+        .unwrap()
+        .install_schema(&serde_json::to_vec(&v2).unwrap(), &install())
+        .unwrap();
+    let err = store
+        .write("alpha", |w| w.snapshot_of("beta").map(|_| ()))
+        .unwrap_err();
+    assert_eq!(err.code, "store_busy");
 }

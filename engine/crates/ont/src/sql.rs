@@ -6,21 +6,26 @@
 //! in search, `limit: 0`, the null rule of search (R11) and of aggregate
 //! (R16), the metrics and keys of aggregate (R13 to R15), the filters of log
 //! (R17 to R21), `about` and `names` of describe (R27, R28) and the copies of
-//! each domain's file (R30, R31).
+//! each domain's file (R30, R31). `action validate` and `action apply` read
+//! their snapshot through [`SqlActionRead`] and [`SqlActionTx`]
+//! (`specs/ont/action-sql.md`).
+use crate::action::{ActionSource, ActionTx, SnapshotSource};
 use crate::aggregate::{Bucket, GroupKey, MAX_GROUP_KEYS, Metric, Plan};
 use crate::around::{AroundRequest, AroundSource, MAX_HOPS};
 use crate::describe::DescribeRequest;
 use crate::get::{GetRequest, GetSource};
+use crate::refusal::store_err;
 use crate::render::RenderRequest;
 use crate::search::{self, DEFAULT_LIMIT, Filter, MAX_LIMIT, SCAN_LIMIT, SearchRequest};
-use crate::{Answer, Context, Failure, Internal, Refusal};
-use ont_core::schema::{ObjectType, Schema, SchemaPin, SchemaSet, valid_name};
+use crate::{Answer, Context, Failure, Internal, Refusal, internal};
+use ont_core::schema::{ObjectType, Schema, SchemaPin, SchemaSet, Violation, codes, valid_name};
 use ont_core::{Coverage, Id, Knowledge, Observation, Scope};
-use ont_sql::rusqlite::params;
-use ont_sql::{Head, Snapshot as SqlSnapshot, Store};
+use ont_sql::rusqlite::{OptionalExtension, params};
+use ont_sql::{DomainRead, Head, Snapshot as SqlSnapshot, Store};
+use ont_store::Append;
 use ont_store::schema_mode::{
-    CandidateCondition, HeadAccess, InstallProvenance, MAX_HISTORY_OBSERVATIONS, SchemaHead,
-    SchemaHistory, SchemaObservation, StoreRefusal,
+    ActionLogEntry, CandidateCondition, HeadAccess, InstallProvenance, MAX_HISTORY_OBSERVATIONS,
+    SchemaHead, SchemaHistory, SchemaObservation, StoreRefusal,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -137,7 +142,7 @@ pub(crate) fn sql_err(e: ont_sql::Refusal) -> Failure {
 
 /// Open the directory (R3).
 #[track_caller]
-fn open(dir: &Path) -> Result<Store, Failure> {
+pub(crate) fn open(dir: &Path) -> Result<Store, Failure> {
     match Store::open(dir) {
         Ok(store) => Ok(store),
         Err(e) if e.code == "store_not_found" => Err(Refusal::new("store_not_found")
@@ -185,7 +190,9 @@ pub(crate) fn get(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, F
     let opened = snapshot(&store, set.schema_of(&req.id.object_type))?;
     let source = SqlRead {
         set,
-        source: opened.as_ref().map(|(s, schema)| (s, *schema)),
+        source: opened
+            .as_ref()
+            .map(|(s, schema)| (s as &dyn DomainRead, *schema)),
         null_rule: false,
         window: usize::try_from(history.max(1)).unwrap_or(MAX_HISTORY_OBSERVATIONS),
     };
@@ -242,7 +249,9 @@ pub(crate) fn search(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer
     let opened = snapshot(&store, schema)?;
     let source = SqlRead {
         set,
-        source: opened.as_ref().map(|(s, schema)| (s, *schema)),
+        source: opened
+            .as_ref()
+            .map(|(s, schema)| (s as &dyn DomainRead, *schema)),
         null_rule: true,
         window: MAX_HISTORY_OBSERVATIONS,
     };
@@ -286,7 +295,9 @@ pub(crate) fn around(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer
     let opened = snapshot(&store, schema)?;
     let source = SqlRead {
         set,
-        source: opened.as_ref().map(|(s, schema)| (s, *schema)),
+        source: opened
+            .as_ref()
+            .map(|(s, schema)| (s as &dyn DomainRead, *schema)),
         null_rule: false,
         window: MAX_HISTORY_OBSERVATIONS,
     };
@@ -396,7 +407,9 @@ pub(crate) fn aggregate(ctx: &Context, request: &[u8], dir: &Path) -> Result<Ans
     let opened = snapshot(&store, set.schema_of(&req.object_type))?;
     let source = SqlRead {
         set,
-        source: opened.as_ref().map(|(s, schema)| (s, *schema)),
+        source: opened
+            .as_ref()
+            .map(|(s, schema)| (s as &dyn DomainRead, *schema)),
         null_rule: true,
         window: MAX_HISTORY_OBSERVATIONS,
     };
@@ -492,7 +505,9 @@ pub(crate) fn render(ctx: &Context, req: &RenderRequest, dir: &Path) -> Result<A
     let opened = snapshot(&store, schema)?;
     let source = SqlRead {
         set,
-        source: opened.as_ref().map(|(s, schema)| (s, *schema)),
+        source: opened
+            .as_ref()
+            .map(|(s, schema)| (s as &dyn DomainRead, *schema)),
         null_rule: false,
         window: MAX_HISTORY_OBSERVATIONS,
     };
@@ -620,7 +635,7 @@ fn store_failure() -> StoreRefusal {
 /// no snapshot, a source with no head and no candidate.
 pub(crate) struct SqlRead<'a> {
     set: &'a SchemaSet,
-    source: Option<(&'a SqlSnapshot, &'a Schema)>,
+    source: Option<(&'a dyn ont_sql::DomainRead, &'a Schema)>,
     /// The null rule of R11 in the candidates and the filter of search.
     null_rule: bool,
     /// The newest observations a history keeps (R8), at least 1.
@@ -663,7 +678,7 @@ impl SqlRead<'_> {
 
     /// One page of the view `object_<ty>` after `after`, in key order.
     fn rows(
-        snapshot: &SqlSnapshot,
+        snapshot: &dyn DomainRead,
         schema: &Schema,
         ty: &str,
         after: &str,
@@ -934,5 +949,737 @@ impl AroundSource for SqlRead<'_> {
     }
     fn null_rule(&self) -> bool {
         self.null_rule
+    }
+}
+
+/// A refusal of `ont-sql` in the action layer (`specs/ont/action-sql.md` R7):
+/// `StoreRefusal` with its first violation, through `store_err`.
+#[track_caller]
+pub(crate) fn action_err(e: ont_sql::Refusal) -> Failure {
+    store_err(StoreRefusal {
+        code: e.code,
+        violation: e.violations.into_iter().next(),
+    })
+}
+
+/// `retracted` of a `heads` row: 0 or 1, else `store_failure`.
+fn retracted_flag(value: i64) -> Result<bool, Failure> {
+    match value {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(Failure::Internal(internal!("store_failure"))),
+    }
+}
+
+/// The admission metadata of `id` in the file of its schema: `scope` and
+/// `retracted` of `heads`, the fields not read (`action.md` R31); an id not
+/// in the schema's namespace, or with an empty type or key, has no head.
+fn file_access(
+    file: &dyn DomainRead,
+    schema: &Schema,
+    id: &Id,
+) -> Result<Option<HeadAccess>, Failure> {
+    if id.namespace != schema.namespace || id.object_type.is_empty() || id.native_key.is_empty() {
+        return Ok(None);
+    }
+    let row: Option<(String, i64)> = file
+        .connection()
+        .query_row(
+            "SELECT scope,retracted FROM heads WHERE type=?1 AND key=?2",
+            params![id.object_type, id.native_key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(sqlite_err)?;
+    let Some((scope, retracted)) = row else {
+        return Ok(None);
+    };
+    Ok(Some(HeadAccess {
+        id: id.clone(),
+        scope: SqlRead::scope(&scope, schema).map_err(store_err)?,
+        retracted: retracted_flag(retracted)?,
+    }))
+}
+
+/// The heads of `ty` after `after`'s key in key order, retracted ones
+/// included, as ont-store's scan; the fields are not read.
+fn file_scan(
+    file: &dyn DomainRead,
+    schema: &Schema,
+    ty: &str,
+    limit: usize,
+    after: Option<&Id>,
+) -> Result<Vec<HeadAccess>, Failure> {
+    let after = after.map_or("", |id| id.native_key.as_str());
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut stmt = file
+        .connection()
+        .prepare(
+            "SELECT key,scope,retracted FROM heads WHERE type=?1 AND key>?2 ORDER BY key LIMIT ?3",
+        )
+        .map_err(sqlite_err)?;
+    let rows = stmt
+        .query_map(params![ty, after, limit], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })
+        .map_err(sqlite_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (key, scope, retracted) = row.map_err(sqlite_err)?;
+        out.push(HeadAccess {
+            id: Id {
+                object_type: ty.to_string(),
+                namespace: schema.namespace.clone(),
+                native_key: key,
+            },
+            scope: SqlRead::scope(&scope, schema).map_err(store_err)?,
+            retracted: retracted_flag(retracted)?,
+        });
+    }
+    Ok(out)
+}
+
+/// The reader of an action over the file of one domain (R7): heads through
+/// `head_after_access`, which rechecks retraction and scope against the
+/// admission before it answers a payload, and the candidates of read-sql R6
+/// with no null rule.
+fn file_read<'a>(set: &'a SchemaSet, file: &'a dyn DomainRead, schema: &'a Schema) -> SqlRead<'a> {
+    SqlRead {
+        set,
+        source: Some((file, schema)),
+        null_rule: false,
+        window: 1,
+    }
+}
+
+/// The candidates of `ty` whose `via` holds `target`, as the present core's
+/// `fetch_linked`.
+#[allow(clippy::too_many_arguments)]
+fn file_linked(
+    read: &SqlRead<'_>,
+    ty: &str,
+    via: &str,
+    target: &Id,
+    scopes: &[Scope],
+    now: u64,
+    limit: usize,
+    after: Option<&Id>,
+) -> Result<Vec<HeadAccess>, Failure> {
+    let condition = CandidateCondition {
+        property: via.into(),
+        values: vec![serde_json::to_value(target).map_err(|_| Refusal::new("invalid_request"))?],
+        used: BTreeSet::new(),
+        // linked already answers not linked when the backing field has no value.
+        absent: false,
+    };
+    read.candidate_access(ty, Some(&condition), now, limit, after, scopes)
+        .map_err(store_err)
+}
+
+/// A logged row as the present core's entry: an applied row of its file's domain.
+fn logged_entry(row: ont_sql::LoggedAction) -> ActionLogEntry {
+    ActionLogEntry {
+        action_id: row.action_id,
+        action_type: row.action_type,
+        schema_domain: row.domain.clone(),
+        domain: row.domain,
+        schema_version: row.schema_version,
+        actor: row.actor,
+        submitted_at: row.submitted_at,
+        parameters: row.parameters,
+        basis: row.basis,
+        edits: row.edits,
+        outcome: "applied".to_string(),
+    }
+}
+
+/// The sources of `action validate` on the second core
+/// (`specs/ont/action-sql.md` R3, R6, R7): one snapshot a domain file,
+/// opened at its first read in the call and kept.
+pub(crate) struct SqlActionRead<'a> {
+    store: &'a Store,
+    snapshots: BTreeMap<String, SqlSnapshot>,
+}
+
+impl<'a> SqlActionRead<'a> {
+    pub(crate) fn new(store: &'a Store) -> Self {
+        Self {
+            store,
+            snapshots: BTreeMap::new(),
+        }
+    }
+    /// The snapshot of `domain`, opened at the first read and kept.
+    fn snapshot(&mut self, domain: &str) -> Result<&SqlSnapshot, Failure> {
+        if !self.snapshots.contains_key(domain) {
+            let snapshot = self.store.snapshot(domain).map_err(action_err)?;
+            self.snapshots.insert(domain.to_string(), snapshot);
+        }
+        self.snapshots
+            .get(domain)
+            .ok_or(Failure::Internal(internal!("store_failure")))
+    }
+    /// The set, and the file and schema of the domain that declares `ty`;
+    /// none for an undeclared type.
+    #[allow(clippy::type_complexity)]
+    fn parts(
+        &mut self,
+        ty: &str,
+    ) -> Result<(&'a SchemaSet, Option<(&dyn DomainRead, &'a Schema)>), Failure> {
+        let set = self.store.schema_set();
+        let Some(schema) = set.schema_of(ty) else {
+            return Ok((set, None));
+        };
+        let file: &dyn DomainRead = self.snapshot(&schema.domain)?;
+        Ok((set, Some((file, schema))))
+    }
+}
+
+impl SnapshotSource for SqlActionRead<'_> {
+    fn fetch_access(&mut self, id: &Id) -> Result<Option<HeadAccess>, Failure> {
+        match self.parts(&id.object_type)? {
+            (_, Some((file, schema))) => file_access(file, schema, id),
+            (_, None) => Ok(None),
+        }
+    }
+    fn fetch_head(&mut self, access: &HeadAccess) -> Result<Option<SchemaHead>, Failure> {
+        match self.parts(&access.id.object_type)? {
+            (set, Some((file, schema))) => file_read(set, file, schema)
+                .head_after_access(access)
+                .map_err(store_err),
+            (_, None) => Ok(None),
+        }
+    }
+    fn fetch_linked(
+        &mut self,
+        ty: &str,
+        via: &str,
+        target: &Id,
+        scopes: &[Scope],
+        now: u64,
+        limit: usize,
+        after: Option<&Id>,
+    ) -> Result<Vec<HeadAccess>, Failure> {
+        match self.parts(ty)? {
+            (set, Some((file, schema))) => file_linked(
+                &file_read(set, file, schema),
+                ty,
+                via,
+                target,
+                scopes,
+                now,
+                limit,
+                after,
+            ),
+            (_, None) => Ok(Vec::new()),
+        }
+    }
+    fn fetch_scan(
+        &mut self,
+        ty: &str,
+        limit: usize,
+        after: Option<&Id>,
+    ) -> Result<Vec<HeadAccess>, Failure> {
+        match self.parts(ty)? {
+            (_, Some((file, schema))) => file_scan(file, schema, ty, limit, after),
+            (_, None) => Ok(Vec::new()),
+        }
+    }
+}
+
+impl ActionSource for SqlActionRead<'_> {
+    /// The applied rows of every domain file (R6).
+    fn action_count(&mut self) -> Result<usize, Failure> {
+        let mut total = 0usize;
+        for domain in self.store.domains() {
+            total += self.snapshot(domain)?.action_count().map_err(action_err)?;
+        }
+        Ok(total)
+    }
+}
+
+/// The sources and the effects of `action apply` on the second core
+/// (`specs/ont/action-sql.md` R4 to R7): the transaction of the action
+/// type's domain file, a snapshot of each other domain file opened at its
+/// first read and kept, and the sequences of the appends in order.
+pub(crate) struct SqlActionTx<'t, 'w> {
+    w: &'t mut ont_sql::Write<'w>,
+    domain: String,
+    now: u64,
+    request_id: Option<String>,
+    others: BTreeMap<String, SqlSnapshot>,
+    sequences: Vec<i64>,
+}
+
+impl<'t, 'w> SqlActionTx<'t, 'w> {
+    pub(crate) fn new(
+        w: &'t mut ont_sql::Write<'w>,
+        domain: &str,
+        now: u64,
+        request_id: Option<String>,
+    ) -> Self {
+        Self {
+            w,
+            domain: domain.to_string(),
+            now,
+            request_id,
+            others: BTreeMap::new(),
+            sequences: Vec::new(),
+        }
+    }
+    /// The snapshot of another domain, opened at the first read and kept.
+    fn other(&mut self, domain: &str) -> Result<&SqlSnapshot, Failure> {
+        if !self.others.contains_key(domain) {
+            let snapshot = self.w.snapshot_of(domain).map_err(action_err)?;
+            self.others.insert(domain.to_string(), snapshot);
+        }
+        self.others
+            .get(domain)
+            .ok_or(Failure::Internal(internal!("store_failure")))
+    }
+    /// The other domains of the write's set, in name order.
+    fn other_domains(&self) -> Vec<String> {
+        self.w
+            .schema_set()
+            .pins()
+            .keys()
+            .filter(|d| **d != self.domain)
+            .cloned()
+            .collect()
+    }
+    /// The set, and the file and schema of the domain that declares `ty`:
+    /// the transaction for its own domain, a snapshot for another; none for
+    /// an undeclared type.
+    #[allow(clippy::type_complexity)]
+    fn parts(
+        &mut self,
+        ty: &str,
+    ) -> Result<(&SchemaSet, Option<(&dyn DomainRead, &Schema)>), Failure> {
+        let declaring = self.w.schema_set().schema_of(ty).map(|s| s.domain.clone());
+        let Some(domain) = declaring else {
+            return Ok((self.w.schema_set(), None));
+        };
+        if domain != self.domain {
+            self.other(&domain)?;
+        }
+        let set = self.w.schema_set();
+        let schema = set
+            .schema_of(ty)
+            .ok_or(Failure::Internal(internal!("store_failure")))?;
+        let file: &dyn DomainRead = if domain == self.domain {
+            &*self.w
+        } else {
+            self.others
+                .get(&domain)
+                .ok_or(Failure::Internal(internal!("store_failure")))?
+        };
+        Ok((set, Some((file, schema))))
+    }
+}
+
+impl SnapshotSource for SqlActionTx<'_, '_> {
+    fn fetch_access(&mut self, id: &Id) -> Result<Option<HeadAccess>, Failure> {
+        match self.parts(&id.object_type)? {
+            (_, Some((file, schema))) => file_access(file, schema, id),
+            (_, None) => Ok(None),
+        }
+    }
+    fn fetch_head(&mut self, access: &HeadAccess) -> Result<Option<SchemaHead>, Failure> {
+        match self.parts(&access.id.object_type)? {
+            (set, Some((file, schema))) => file_read(set, file, schema)
+                .head_after_access(access)
+                .map_err(store_err),
+            (_, None) => Ok(None),
+        }
+    }
+    fn fetch_linked(
+        &mut self,
+        ty: &str,
+        via: &str,
+        target: &Id,
+        scopes: &[Scope],
+        now: u64,
+        limit: usize,
+        after: Option<&Id>,
+    ) -> Result<Vec<HeadAccess>, Failure> {
+        match self.parts(ty)? {
+            (set, Some((file, schema))) => file_linked(
+                &file_read(set, file, schema),
+                ty,
+                via,
+                target,
+                scopes,
+                now,
+                limit,
+                after,
+            ),
+            (_, None) => Ok(Vec::new()),
+        }
+    }
+    fn fetch_scan(
+        &mut self,
+        ty: &str,
+        limit: usize,
+        after: Option<&Id>,
+    ) -> Result<Vec<HeadAccess>, Failure> {
+        match self.parts(ty)? {
+            (_, Some((file, schema))) => file_scan(file, schema, ty, limit, after),
+            (_, None) => Ok(Vec::new()),
+        }
+    }
+}
+
+impl ActionSource for SqlActionTx<'_, '_> {
+    /// The applied rows of every domain file, its own inside the transaction (R6).
+    fn action_count(&mut self) -> Result<usize, Failure> {
+        let mut total = self.w.action_count().map_err(action_err)?;
+        for domain in self.other_domains() {
+            total += self.other(&domain)?.action_count().map_err(action_err)?;
+        }
+        Ok(total)
+    }
+}
+
+impl ActionTx for SqlActionTx<'_, '_> {
+    fn schema_set(&self) -> &SchemaSet {
+        self.w.schema_set()
+    }
+    /// A domain other than the write's came between the open and the
+    /// transaction: `store_busy` (R4).
+    fn admit_domain(&self, domain: &str) -> Result<(), Failure> {
+        if domain == self.domain {
+            Ok(())
+        } else {
+            Err(store_err(StoreRefusal::busy()))
+        }
+    }
+    /// The replay across files: its own file first, then every other
+    /// domain's in name order (R5).
+    fn find_action(&mut self, action_id: &str) -> Result<Option<ActionLogEntry>, Failure> {
+        if let Some(row) = self.w.find_action(action_id).map_err(action_err)? {
+            return Ok(Some(logged_entry(row)));
+        }
+        for domain in self.other_domains() {
+            let found = self
+                .other(&domain)?
+                .find_action(action_id)
+                .map_err(action_err)?;
+            if let Some(row) = found {
+                return Ok(Some(logged_entry(row)));
+            }
+        }
+        Ok(None)
+    }
+    fn append(&mut self, item: &Append) -> Result<(), Failure> {
+        let set = self.w.schema_set();
+        let Some(schema) = set.schema_of(&item.id.object_type) else {
+            return Err(store_err(StoreRefusal::schema(Violation {
+                code: codes::UNKNOWN_TYPE,
+                pointer: format!(
+                    "/object_types/{}",
+                    item.id.object_type.replace('~', "~0").replace('/', "~1")
+                ),
+                message: None,
+            })));
+        };
+        if schema.domain != self.domain {
+            return Err(Failure::Internal(internal!("store_failure")));
+        }
+        if item.id.namespace != schema.namespace {
+            return Err(store_err(StoreRefusal::schema(Violation {
+                code: codes::ID_NAMESPACE_MISMATCH,
+                pointer: "/id/namespace".to_string(),
+                message: None,
+            })));
+        }
+        let sequence = self
+            .w
+            .append(&ont_sql::Edit {
+                object_type: item.id.object_type.clone(),
+                key: item.id.native_key.clone(),
+                scope: item.scope.clone(),
+                observation: item.observation.clone(),
+                ingested_at: self.now,
+            })
+            .map_err(action_err)?;
+        self.sequences.push(sequence);
+        Ok(())
+    }
+    fn log_action(&mut self, entry: &ActionLogEntry) -> Result<(), Failure> {
+        if entry.domain != entry.schema_domain {
+            return Err(store_err(StoreRefusal::new("action_domain_mismatch")));
+        }
+        let version = self.w.schema_set().pin(&self.domain).map(|p| p.version);
+        if entry.schema_domain != self.domain || version != Some(entry.schema_version) {
+            return Err(store_err(StoreRefusal::new("action_schema_mismatch")));
+        }
+        let row = ont_sql::ActionRow {
+            action_id: Some(entry.action_id.clone()),
+            action_type: entry.action_type.clone(),
+            actor: entry.actor.clone(),
+            submitted_at: entry.submitted_at,
+            parameters: entry.parameters.clone(),
+            basis: entry.basis.clone(),
+            edits: self.sequences.clone(),
+            outcome: "applied".to_string(),
+            code: None,
+            failed: None,
+            request_id: self.request_id.clone(),
+            elapsed_ms: None,
+            functions: Vec::new(),
+        };
+        self.w.log_action(&row).map(|_| ()).map_err(action_err)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use ont_core::{Change, Lineage, Namespace};
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "ont-sql-action-{}-{nonce}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn ns() -> Namespace {
+        Namespace {
+            instance: "vps://synthetic".into(),
+            account: "root".into(),
+        }
+    }
+    fn scope(tenant: &str) -> Scope {
+        Scope::domain(
+            ns(),
+            "work",
+            BTreeMap::from([("tenant".to_string(), tenant.to_string())]),
+        )
+        .unwrap()
+    }
+    fn thing(key: &str) -> Id {
+        Id {
+            object_type: "thing".into(),
+            namespace: ns(),
+            native_key: key.into(),
+        }
+    }
+    /// A store of the synthetic domain `work` with one type `thing`.
+    fn store(t: &Temp) -> Store {
+        let bytes = serde_json::to_vec(&json!({
+            "format":"ontology-schema/v1","domain":"work","version":1,
+            "namespace":{"instance":"vps://synthetic","account":"root"},
+            "scope_keys":["tenant"],
+            "object_types":{"thing":{"owner":"ontology","primary_key":{"from":"/native_key"},
+                "properties":{"name":{"type":"string","required":true}}}}
+        }))
+        .unwrap();
+        let mut store = Store::open(&t.0).unwrap();
+        store
+            .install_schema(
+                &bytes,
+                &ont_sql::Install {
+                    installed_at: 1,
+                    ..ont_sql::Install::default()
+                },
+            )
+            .unwrap();
+        store
+    }
+    fn observation(name: &str) -> Observation {
+        Observation {
+            revision: "r1".into(),
+            source_revision: "s1".into(),
+            observed_at: 10,
+            fresh_until: 2000,
+            change: Change::Initial,
+            supersedes: None,
+            coverage: Coverage::Complete,
+            fields: BTreeMap::from([("name".to_string(), Knowledge::Value(json!(name)))]),
+            lineage: Lineage {
+                artifact_sha256: "a".repeat(64),
+                pointer: "/0".into(),
+            },
+        }
+    }
+    fn entry(action_id: &str) -> ActionLogEntry {
+        ActionLogEntry {
+            action_id: action_id.into(),
+            action_type: "set_hold".into(),
+            domain: "work".into(),
+            schema_domain: "work".into(),
+            schema_version: 1,
+            actor: json!({"principal":"agent"}),
+            submitted_at: 42,
+            parameters: json!({}),
+            basis: json!([]),
+            edits: json!([]),
+            outcome: "applied".into(),
+        }
+    }
+    fn code(f: Failure) -> &'static str {
+        match f {
+            Failure::Refused(r) => r.code,
+            Failure::Internal(i) => i.code,
+        }
+    }
+    /// Run `f` over an apply's transaction of `work`; it always rolls back.
+    fn in_tx<T>(store: &mut Store, f: impl FnOnce(&mut SqlActionTx<'_, '_>) -> T) -> T {
+        let mut out = None;
+        let _ = store.write("work", |w| {
+            let mut tx = SqlActionTx::new(w, "work", 100, None);
+            out = Some(f(&mut tx));
+            Err::<(), _>(ont_sql::Refusal {
+                code: "test_rollback",
+                violations: Vec::new(),
+            })
+        });
+        out.unwrap()
+    }
+
+    #[test]
+    fn ported_log_action_refuses_domain_and_stale_schema_version() {
+        // spec: specs/ont/action-sql.md#R4
+        // spec: specs/ont/action-sql.md#R7
+        let t = Temp::new();
+        let mut store = store(&t);
+        let codes = store
+            .write("work", |w| {
+                let mut tx = SqlActionTx::new(w, "work", 100, None);
+                let mut wrong_domain = entry("act-x");
+                wrong_domain.domain = "academy".into();
+                let mut stale = entry("act-y");
+                stale.schema_version = 99;
+                let mut other_schema = entry("act-z");
+                other_schema.domain = "academy".into();
+                other_schema.schema_domain = "academy".into();
+                Ok([
+                    code(tx.log_action(&wrong_domain).unwrap_err()),
+                    code(tx.log_action(&stale).unwrap_err()),
+                    code(tx.log_action(&other_schema).unwrap_err()),
+                ])
+            })
+            .unwrap();
+        assert_eq!(
+            codes,
+            [
+                "action_domain_mismatch",
+                "action_schema_mismatch",
+                "action_schema_mismatch"
+            ]
+        );
+        assert_eq!(store.snapshot("work").unwrap().action_count().unwrap(), 0);
+        let rows: i64 = store
+            .reader("work")
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM action_log", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+
+    #[test]
+    fn ported_admission_metadata_avoids_payloads_and_rechecks_scope_in_one_read() {
+        // spec: specs/ont/action-sql.md#R7
+        let t = Temp::new();
+        let mut store = store(&t);
+        let target = thing("admission");
+        store
+            .write("work", |w| {
+                w.append(&ont_sql::Edit {
+                    object_type: "thing".into(),
+                    key: "admission".into(),
+                    scope: scope("t1"),
+                    observation: observation("value"),
+                    ingested_at: 100,
+                })
+            })
+            .unwrap();
+        let pin = store.schema_set().pin("work").unwrap().clone();
+        let access = in_tx(&mut store, |tx| tx.fetch_access(&target).unwrap().unwrap());
+        assert_eq!(
+            access,
+            HeadAccess {
+                id: target.clone(),
+                scope: scope("t1"),
+                retracted: false
+            }
+        );
+        let head = in_tx(&mut store, |tx| tx.fetch_head(&access).unwrap());
+        assert_eq!(
+            head,
+            Some(SchemaHead {
+                id: target.clone(),
+                scope: scope("t1"),
+                head: SchemaObservation {
+                    observation: observation("value"),
+                    ingested_at: 100,
+                    schema_pin: pin.clone(),
+                },
+                retracted: false,
+                schema_pin: pin,
+            })
+        );
+        // A changed scope cannot authorize a payload with the old admission.
+        let raw = ont_sql::rusqlite::Connection::open(t.0.join("work.sqlite")).unwrap();
+        raw.execute(
+            "UPDATE heads SET scope=?1",
+            [serde_json::to_string(&scope("t2")).unwrap()],
+        )
+        .unwrap();
+        assert_eq!(
+            in_tx(&mut store, |tx| tx.fetch_head(&access).unwrap()),
+            None
+        );
+        // Fields that are not knowledge: the admission and the scan never read
+        // them, the payload read of the current admission fails.
+        raw.execute("UPDATE heads SET fields='{\"x\":1}'", [])
+            .unwrap();
+        drop(raw);
+        let current = HeadAccess {
+            id: target.clone(),
+            scope: scope("t2"),
+            retracted: false,
+        };
+        in_tx(&mut store, |tx| {
+            assert_eq!(tx.fetch_access(&target).unwrap(), Some(current.clone()));
+            assert_eq!(
+                tx.fetch_scan("thing", 1, None).unwrap(),
+                vec![current.clone()]
+            );
+            assert!(tx.fetch_scan("thing", 1, Some(&target)).unwrap().is_empty());
+            assert!(tx.fetch_head(&current).is_err());
+        });
+        // The validation source reads the same in its snapshot.
+        let mut read = SqlActionRead::new(&store);
+        assert_eq!(read.fetch_access(&target).unwrap(), Some(current.clone()));
+        assert_eq!(
+            read.fetch_scan("thing", 1, None).unwrap(),
+            vec![current.clone()]
+        );
+        assert!(read.fetch_head(&current).is_err());
     }
 }

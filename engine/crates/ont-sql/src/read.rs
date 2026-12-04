@@ -320,27 +320,169 @@ impl Snapshot {
     /// The history row of a head: the row with its `sequence`, of its object
     /// and revision; none is `store_failure`.
     pub fn head_row(&self, head: &Head) -> Result<HistoryRow, Refusal> {
-        let mut rows = rows_where(
-            &self.connection,
-            &self.domain,
-            "h.sequence=?1",
-            params![head.sequence],
-        )?;
-        match rows.pop() {
-            Some(row)
-                if rows.is_empty()
-                    && row.object_type == head.object_type
-                    && row.key == head.key
-                    && row.revision == head.revision =>
-            {
-                Ok(row)
-            }
-            _ => Err(Refusal::store_failure()),
-        }
+        read_head_row(&self.connection, &self.domain, head)
     }
 
     /// The connection, for SQL over the domain's views inside this snapshot.
     pub fn connection(&self) -> &Connection {
         &self.connection
     }
+
+    /// The applied rows of the file's `action_log` (`specs/ont/store-sql.md`
+    /// R29); refused rows are not counted.
+    pub fn action_count(&self) -> Result<usize, Refusal> {
+        count_applied(&self.connection)
+    }
+
+    /// The `action_log` row of `action_id` (`specs/ont/store-sql.md` R30).
+    pub fn find_action(&self, action_id: &str) -> Result<Option<LoggedAction>, Refusal> {
+        read_logged(&self.connection, action_id)
+    }
+}
+
+/// The reads of one domain's file that a snapshot and a write transaction
+/// both answer (`specs/ont/store-sql.md` R28).
+pub trait DomainRead {
+    /// An object's head, a retracted one too (`retracted: true`).
+    fn head(&self, object_type: &str, key: &str) -> Result<Option<Head>, Refusal>;
+    /// An object's history rows in `sequence` order; empty for an unknown object.
+    fn history(&self, object_type: &str, key: &str) -> Result<Vec<HistoryRow>, Refusal>;
+    /// The history row of a head: the row with its `sequence`, of its object
+    /// and revision; none is `store_failure`.
+    fn head_row(&self, head: &Head) -> Result<HistoryRow, Refusal>;
+    /// The connection the reads run on.
+    fn connection(&self) -> &Connection;
+}
+
+impl DomainRead for Snapshot {
+    fn head(&self, object_type: &str, key: &str) -> Result<Option<Head>, Refusal> {
+        Snapshot::head(self, object_type, key)
+    }
+    fn history(&self, object_type: &str, key: &str) -> Result<Vec<HistoryRow>, Refusal> {
+        Snapshot::history(self, object_type, key)
+    }
+    fn head_row(&self, head: &Head) -> Result<HistoryRow, Refusal> {
+        Snapshot::head_row(self, head)
+    }
+    fn connection(&self) -> &Connection {
+        Snapshot::connection(self)
+    }
+}
+
+/// The history row of a head, by its `sequence`; it must be of the head's
+/// object and revision, else `store_failure`.
+pub(crate) fn read_head_row(
+    connection: &Connection,
+    domain: &str,
+    head: &Head,
+) -> Result<HistoryRow, Refusal> {
+    let mut rows = rows_where(connection, domain, "h.sequence=?1", params![head.sequence])?;
+    match rows.pop() {
+        Some(row)
+            if rows.is_empty()
+                && row.object_type == head.object_type
+                && row.key == head.key
+                && row.revision == head.revision =>
+        {
+            Ok(row)
+        }
+        _ => Err(Refusal::store_failure()),
+    }
+}
+
+/// One row of `action_log` found by its action id (`specs/ont/store-sql.md` R30).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoggedAction {
+    pub seq: i64,
+    pub domain: String,
+    pub action_id: String,
+    pub action_type: String,
+    pub schema_version: u64,
+    pub actor: Value,
+    pub submitted_at: u64,
+    pub parameters: Value,
+    pub basis: Value,
+    pub edits: Value,
+    pub request_id: Option<String>,
+}
+
+/// `SELECT COUNT(*)` of the applied rows of `action_log`.
+pub(crate) fn count_applied(connection: &Connection) -> Result<usize, Refusal> {
+    let n: i64 = db(connection.query_row(
+        "SELECT COUNT(*) FROM action_log WHERE outcome='applied'",
+        [],
+        |r| r.get(0),
+    ))?;
+    usize::try_from(n).map_err(|_| Refusal::store_failure())
+}
+
+/// The row of `action_id`, decoded; a column that does not decode is
+/// `store_failure`.
+pub(crate) fn read_logged(
+    connection: &Connection,
+    action_id: &str,
+) -> Result<Option<LoggedAction>, Refusal> {
+    type Raw = (
+        i64,
+        String,
+        String,
+        String,
+        i64,
+        String,
+        i64,
+        String,
+        String,
+        String,
+        Option<String>,
+    );
+    let raw: Option<Raw> = db(connection
+        .query_row(
+            "SELECT seq,domain,action_id,action_type,schema_version,actor,submitted_at,parameters,basis,edits,request_id FROM action_log WHERE action_id=?1",
+            params![action_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                ))
+            },
+        )
+        .optional())?;
+    let Some((
+        seq,
+        row_domain,
+        id,
+        action_type,
+        schema_version,
+        actor,
+        submitted_at,
+        parameters,
+        basis,
+        edits,
+        request_id,
+    )) = raw
+    else {
+        return Ok(None);
+    };
+    Ok(Some(LoggedAction {
+        seq,
+        domain: row_domain,
+        action_id: id,
+        action_type,
+        schema_version: to_u64(schema_version)?,
+        actor: decode(&actor)?,
+        submitted_at: to_u64(submitted_at)?,
+        parameters: decode(&parameters)?,
+        basis: decode(&basis)?,
+        edits: decode(&edits)?,
+        request_id,
+    }))
 }
