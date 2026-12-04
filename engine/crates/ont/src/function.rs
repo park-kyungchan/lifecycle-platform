@@ -10,6 +10,12 @@
 //! No listener and no threads: the program's three pipes are served by one
 //! `poll` loop in the calling thread. A program over its time or its answer
 //! bound has its process group killed before it is reaped.
+//!
+//! A function of kind sql (`specs/ont/fn.md` R23 to R32) has no program: on
+//! the second store core (`--sql-store DIR`) its one SELECT runs in a read
+//! snapshot of its domain's file through `ont_sql::run_select`, its answer is
+//! built from the rows by its declared `returns`, and every call after the
+//! find appends one `fn_calls` row; the present core refuses it.
 use crate::action::{DeclaredParameter, check_parameter_values};
 use crate::principal::{EngineIdentity, Principal, RoleResolver, not_granted, role_checked};
 use crate::refusal::{open_store, st};
