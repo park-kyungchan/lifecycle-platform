@@ -882,7 +882,13 @@ fn started_text(f: &F) -> String {
 #[test]
 fn r4_the_file_started_holds_the_revision_last_read() {
     // Three amendments refused by R7: no read of R8, so the file holds R3's read from the first launch.
-    let refused = || [json!({"class": "plain"}), json!({"class": "plain"}), json!({"class": "plain"})];
+    let refused = || {
+        [
+            json!({"class": "plain"}),
+            json!({"class": "plain"}),
+            json!({"class": "plain"}),
+        ]
+    };
     // An old empty file.
     let mut f = F::new();
     let read = format!("r#{}", f.revisions[&k("unit", "u1")]);

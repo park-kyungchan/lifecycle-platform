@@ -2265,7 +2265,9 @@ fn r24_a_written_page_with_an_empty_or_no_file_started_gets_no_writer() {
     assert!(w.calls_of("systemd-run").is_empty());
     let gets = w.gets();
     assert!(
-        !gets.iter().any(|k| ["e1", "e2", "l1", "l2", "h1"].contains(&k.as_str())),
+        !gets
+            .iter()
+            .any(|k| ["e1", "e2", "l1", "l2", "h1"].contains(&k.as_str())),
         "{gets:?}"
     );
     let rendered: Vec<String> = w
@@ -2278,7 +2280,10 @@ fn r24_a_written_page_with_an_empty_or_no_file_started_gets_no_writer() {
     assert!(!rendered.iter().any(|k| k == "h1"), "{rendered:?}");
     assert!(!w.dir.join("pages/h1").exists());
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "r#1");
-    assert_eq!(std::fs::read_to_string(real.join("started")).unwrap(), "r#1");
+    assert_eq!(
+        std::fs::read_to_string(real.join("started")).unwrap(),
+        "r#1"
+    );
     assert!(!real.join("started.new").exists());
     for key in ["e1", "e2"] {
         assert_eq!(started_of(&w, key), "");
@@ -2295,8 +2300,7 @@ fn r24_a_restart_that_fails_leaves_the_file_started_as_it_was() {
     let home = w.dir.join("pages/f1");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(home.join("started"), "r#1").unwrap();
-    std::fs::set_permissions(home.join("started"), std::fs::Permissions::from_mode(0o600))
-        .unwrap();
+    std::fs::set_permissions(home.join("started"), std::fs::Permissions::from_mode(0o600)).unwrap();
     // A leftover of a killed write is removed.
     std::fs::write(home.join("started.new"), "left").unwrap();
     w.run_fails.insert("f1".into());
@@ -2309,7 +2313,11 @@ fn r24_a_restart_that_fails_leaves_the_file_started_as_it_was() {
         .permissions()
         .mode();
     assert_eq!(mode & 0o777, 0o600);
-    assert!(std::fs::symlink_metadata(home.join("started")).unwrap().is_file());
+    assert!(
+        std::fs::symlink_metadata(home.join("started"))
+            .unwrap()
+            .is_file()
+    );
     assert!(!home.join("started.new").exists());
     // The next pass tries again; a start leaves the revision and no `started.new`.
     w.run_fails.clear();
@@ -2317,7 +2325,10 @@ fn r24_a_restart_that_fails_leaves_the_file_started_as_it_was() {
     let p = w.ok()["pages"].clone();
     assert_eq!(keys(&p["started"]), ["f1"]);
     assert_eq!(started_of(&w, "f1"), w.revision("f1"));
-    let mode = std::fs::metadata(home.join("started")).unwrap().permissions().mode();
+    let mode = std::fs::metadata(home.join("started"))
+        .unwrap()
+        .permissions()
+        .mode();
     assert_eq!(mode & 0o777, 0o600);
     assert!(!home.join("started.new").exists());
 }
