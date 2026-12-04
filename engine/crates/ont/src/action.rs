@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub use ont_store::NEVER_STALE as FRESH_UNTIL_MAX;
 
@@ -2247,7 +2247,7 @@ fn collect_linked_scans(
         _ => {}
     }
 }
-trait SnapshotSource {
+pub(crate) trait SnapshotSource {
     fn fetch_access(&mut self, id: &Id) -> Result<Option<HeadAccess>, Failure>;
     fn fetch_head(&mut self, access: &HeadAccess) -> Result<Option<SchemaHead>, Failure>;
     #[allow(clippy::too_many_arguments)]
@@ -2342,6 +2342,51 @@ impl SnapshotSource for ont_store::schema_mode::SchemaWrite<'_> {
         after: Option<&Id>,
     ) -> Result<Vec<HeadAccess>, Failure> {
         self.scan_head_access(ty, limit, after).map_err(store_err)
+    }
+}
+/// The reads of a validation: the snapshot's sources and the number of
+/// applied actions an action id is allocated from.
+pub(crate) trait ActionSource: SnapshotSource {
+    fn action_count(&mut self) -> Result<usize, Failure>;
+}
+/// The transaction of an apply: its schema set, the domain it may write,
+/// the replay lookup, the appends and the log row.
+pub(crate) trait ActionTx: ActionSource {
+    fn schema_set(&self) -> &SchemaSet;
+    fn admit_domain(&self, domain: &str) -> Result<(), Failure>;
+    fn find_action(&mut self, action_id: &str) -> Result<Option<ActionLogEntry>, Failure>;
+    fn append(&mut self, item: &Append) -> Result<(), Failure>;
+    fn log_action(&mut self, entry: &ActionLogEntry) -> Result<(), Failure>;
+}
+impl ActionSource for ont_store::Store {
+    fn action_count(&mut self) -> Result<usize, Failure> {
+        ont_store::Store::action_count(self).map_err(store_err)
+    }
+}
+impl ActionSource for ont_store::schema_mode::SchemaWrite<'_> {
+    fn action_count(&mut self) -> Result<usize, Failure> {
+        ont_store::schema_mode::SchemaWrite::action_count(self).map_err(store_err)
+    }
+}
+impl ActionTx for ont_store::schema_mode::SchemaWrite<'_> {
+    fn schema_set(&self) -> &SchemaSet {
+        ont_store::schema_mode::SchemaWrite::schema_set(self)
+    }
+    fn admit_domain(&self, _domain: &str) -> Result<(), Failure> {
+        Ok(())
+    }
+    fn find_action(&mut self, action_id: &str) -> Result<Option<ActionLogEntry>, Failure> {
+        ont_store::schema_mode::SchemaWrite::find_action(self, action_id)
+            .map(|found| found.map(|(_, entry)| entry))
+            .map_err(store_err)
+    }
+    fn append(&mut self, item: &Append) -> Result<(), Failure> {
+        ont_store::schema_mode::SchemaWrite::append(self, item).map_err(store_err)
+    }
+    fn log_action(&mut self, entry: &ActionLogEntry) -> Result<(), Failure> {
+        ont_store::schema_mode::SchemaWrite::log_action(self, entry)
+            .map(|_| ())
+            .map_err(store_err)
     }
 }
 // All payload fetches pass here after metadata-only native admission. Filtered
@@ -2825,7 +2870,20 @@ pub fn validate_action(ctx: &Context, req: &ValidateActionRequest) -> Result<Ans
     let identity = ctx.identity()?;
     let mut store = open_store(&ctx.store, false)?;
     let set = st!(store.schema_set()).clone();
-    let (schema, at) = resolve_action_type(&set, &req.action_type, req.domain.as_deref())?;
+    validate_with(ctx, req, &identity, &set, &ctx.store, &mut store)
+}
+
+/// The validation from the resolution of the action type on, over `source`,
+/// with the roles file beside `roles_store` (`principal::roles_path`).
+fn validate_with(
+    ctx: &Context,
+    req: &ValidateActionRequest,
+    identity: &EngineIdentity,
+    set: &SchemaSet,
+    roles_store: &Path,
+    source: &mut dyn ActionSource,
+) -> Result<Answer, Failure> {
+    let (schema, at) = resolve_action_type(set, &req.action_type, req.domain.as_deref())?;
     let (schema, at) = (schema.clone(), at.clone());
     // In a role-checked domain the claimed members are bounded before the
     // role is resolved; elsewhere the order of the base stays.
@@ -2833,8 +2891,8 @@ pub fn validate_action(ctx: &Context, req: &ValidateActionRequest) -> Result<Ans
     if checked {
         check_actor_bounds(ctx, &req.agent, &req.session)?;
     }
-    let roles = RoleResolver::new(&ctx.store, &identity.principal, ctx.role.as_deref());
-    let principal = admit_action(&set, &schema, &req.action_type, &roles)?;
+    let roles = RoleResolver::new(roles_store, &identity.principal, ctx.role.as_deref());
+    let principal = admit_action(set, &schema, &req.action_type, &roles)?;
     if !checked {
         check_actor_bounds(ctx, &req.agent, &req.session)?;
     }
@@ -2855,20 +2913,20 @@ pub fn validate_action(ctx: &Context, req: &ValidateActionRequest) -> Result<Ans
     let params_canon = canonical(&Value::Object(
         params.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
     ));
-    let actor = actor_json(ctx, &identity, &req.agent, &req.session);
+    let actor = actor_json(ctx, identity, &req.agent, &req.session);
     let snap = load_snapshot(
         ctx,
-        &set,
+        set,
         &schema,
         &principal,
         &at,
         &params,
         &req.expected,
-        &mut store,
+        &mut *source,
     )?;
     let references = check_reference_inputs(&principal, &snap, &at, &params, ctx.now)?;
     let (criteria, basis_map, failed) = eval_criteria(
-        &principal, &set, &schema, &snap, &at, &params, &actor, ctx.now,
+        &principal, set, &schema, &snap, &at, &params, &actor, ctx.now,
     )?;
     let stale = references.stale
         || criteria
@@ -2894,7 +2952,7 @@ pub fn validate_action(ctx: &Context, req: &ValidateActionRequest) -> Result<Ans
     let valid = failed.is_empty() && !stale;
     let mut edits = Vec::new();
     if valid {
-        let log_len = st!(store.action_count());
+        let log_len = source.action_count()?;
         let basis_json = Value::Array(basis.clone());
         let request_action_id = req.request_id.as_ref().map(|r| {
             derive_request_action_id(
@@ -2915,7 +2973,7 @@ pub fn validate_action(ctx: &Context, req: &ValidateActionRequest) -> Result<Ans
             action_name: req.action_type.clone(),
             principal: &principal,
             schema: &schema,
-            set: &set,
+            set,
             snap: snap.clone(),
             params: &params,
             action_id,
@@ -2925,9 +2983,9 @@ pub fn validate_action(ctx: &Context, req: &ValidateActionRequest) -> Result<Ans
             planned: Vec::new(),
             overlay: BTreeMap::new(),
         };
-        augment_planner(&mut planner, &at, ctx.snapshot_max_heads, &mut store)?;
+        augment_planner(&mut planner, &at, ctx.snapshot_max_heads, &mut *source)?;
         edits = planner.plan(&at)?;
-        check_planned(&set, &planner)?;
+        check_planned(set, &planner)?;
         for b in planner.basis.values() {
             if !basis.contains(b) {
                 basis.push(b.clone());
@@ -2942,7 +3000,7 @@ pub fn validate_action(ctx: &Context, req: &ValidateActionRequest) -> Result<Ans
         result["preconditions"] = json!([{"code":"rule_value_stale","passed":false}]);
     }
     Ok(Answer::Enveloped {
-        pins: pins_for(&set, &schema.domain),
+        pins: pins_for(set, &schema.domain),
         revision: principal.revision()?,
         result,
     })
@@ -3030,6 +3088,188 @@ pub fn apply_action(ctx: &Context, req: &ApplyActionRequest) -> Result<Answer, F
     result
 }
 
+/// The body of an apply inside its one transaction (`specs/ont/action.md`
+/// R4): role and grant check against the transaction's set, the replay, the
+/// snapshot, the criteria, the plan, the appends and the log row.
+fn apply_in_tx(
+    ctx: &Context,
+    req: &ApplyActionRequest,
+    roles: &RoleResolver<'_>,
+    params_canon: &Value,
+    actor: &Value,
+    tx: &mut dyn ActionTx,
+) -> Result<ApplyOutcome, Failure> {
+    let tx_set = tx.schema_set().clone();
+    let (tschema, tat) = resolve_action_type(&tx_set, &req.action_type, req.domain.as_deref())?;
+    let (tschema, tat) = (tschema.clone(), tat.clone());
+    tx.admit_domain(&tschema.domain)?;
+    let tprincipal = admit_action(&tx_set, &tschema, &req.action_type, roles)?;
+    check_create_keys(&tschema, &tat, &req.action_type)?;
+    check_rule_targets(&tschema, &tat, &req.action_type)?;
+    let tparams = validate_parameters(&tschema, &tat, &req.parameters)?;
+    // Idempotent retry inside the transaction.
+    if let Some(rid) = &req.request_id {
+        let derived = derive_request_action_id(
+            &effective_client(ctx),
+            effective_agent(ctx, &req.agent).as_deref(),
+            rid,
+        );
+        if let Some(entry) = tx.find_action(&derived)? {
+            if entry.action_type == req.action_type
+                && entry.domain == tschema.domain
+                && canonical(&entry.parameters) == *params_canon
+            {
+                return Ok(ApplyOutcome::Already {
+                    action_id: derived,
+                    edits: entry.edits.clone(),
+                });
+            }
+            return Err(Refusal::new("request_id_reused").into());
+        }
+    }
+    let snap = load_snapshot(
+        ctx,
+        &tx_set,
+        &tschema,
+        &tprincipal,
+        &tat,
+        &tparams,
+        &req.expected,
+        &mut *tx,
+    )?;
+    let references = check_reference_inputs(&tprincipal, &snap, &tat, &tparams, ctx.now)?;
+    let (criteria, basis_map, failed) = eval_criteria(
+        &tprincipal,
+        &tx_set,
+        &tschema,
+        &snap,
+        &tat,
+        &tparams,
+        actor,
+        ctx.now,
+    )?;
+    if references.stale
+        || criteria
+            .iter()
+            .any(|c| c["precondition"] == "rule_value_stale")
+    {
+        return Err(Refusal::new("rule_value_stale").into());
+    }
+    let expected_basis = check_expected(&snap, &req.expected, &tprincipal, ctx.now)?;
+    if !failed.is_empty() {
+        let codes: Vec<String> = failed.iter().map(|c| c.code.clone()).collect();
+        let failures: Vec<Value> = failed
+            .iter()
+            .map(|c| json!({"code":c.code,"message":c.message}))
+            .collect();
+        let message = failed
+            .first()
+            .map(|c| c.message.clone())
+            .unwrap_or_default();
+        return Err(Refusal::new("submission_criteria")
+            .with("hint", json!(submission_hint(&codes)))
+            .with("failed", json!(codes))
+            .with("failures", json!(failures))
+            .with("message", json!(message))
+            .into());
+    }
+    let mut basis: Vec<Value> = references.basis.values().cloned().collect();
+    for b in basis_map.values() {
+        if !basis.contains(b) {
+            basis.push(b.clone());
+        }
+    }
+    for b in expected_basis {
+        if !basis.contains(&b) {
+            basis.push(b);
+        }
+    }
+    let basis_json = Value::Array(basis.clone());
+    let log_len = tx.action_count()?;
+    let request_action_id = req.request_id.as_ref().map(|r| {
+        derive_request_action_id(
+            &effective_client(ctx),
+            effective_agent(ctx, &req.agent).as_deref(),
+            r,
+        )
+    });
+    let action_id = allocate_action_id(
+        ctx.now,
+        &req.action_type,
+        params_canon,
+        &basis_json,
+        log_len,
+        &request_action_id,
+    );
+    let mut planner = Planner {
+        action_name: req.action_type.clone(),
+        principal: &tprincipal,
+        schema: &tschema,
+        set: &tx_set,
+        snap: snap.clone(),
+        params: &tparams,
+        action_id: action_id.clone(),
+        now: ctx.now,
+        basis: BTreeMap::new(),
+        edit_index: 0,
+        planned: Vec::new(),
+        overlay: BTreeMap::new(),
+    };
+    augment_planner(&mut planner, &tat, ctx.snapshot_max_heads, &mut *tx)?;
+    let edits = planner.plan(&tat)?;
+    check_planned(&tx_set, &planner)?;
+    for b in planner.basis.values() {
+        if !basis.contains(b) {
+            basis.push(b.clone());
+        }
+    }
+    let basis_json = Value::Array(basis);
+    let edits_json = Value::Array(edits.clone());
+    let pin_version = tx_set.pin(&tschema.domain).map(|p| p.version).unwrap_or(0);
+    let record = json!({"action_id":action_id,"action_type":req.action_type,"domain":tschema.domain,"schema_domain":tschema.domain,"schema_version":pin_version,"actor":actor,"submitted_at":ctx.now,"parameters":params_canon,"basis":basis_json,"edits":edits_json,"outcome":"applied"});
+    let artifact = sha256_hex(canonical_string(&record).as_bytes());
+    let planned = planner.planned.clone();
+    for (i, p) in planned.iter().enumerate() {
+        let obs = Observation {
+            revision: p.revision.clone(),
+            source_revision: action_id.clone(),
+            observed_at: ctx.now,
+            fresh_until: FRESH_UNTIL_MAX,
+            change: p.change.clone(),
+            supersedes: p.supersedes.clone(),
+            coverage: Coverage::Complete,
+            fields: p.fields.clone(),
+            lineage: Lineage {
+                artifact_sha256: artifact.clone(),
+                pointer: format!("/edits/{i}"),
+            },
+        };
+        tx.append(&Append {
+            id: p.id.clone(),
+            scope: p.scope.clone(),
+            observation: obs,
+        })?;
+    }
+    let entry = ActionLogEntry {
+        action_id: action_id.clone(),
+        action_type: req.action_type.clone(),
+        domain: tschema.domain.clone(),
+        schema_domain: tschema.domain.clone(),
+        schema_version: pin_version,
+        actor: actor.clone(),
+        submitted_at: ctx.now,
+        parameters: params_canon.clone(),
+        basis: basis_json,
+        edits: edits_json,
+        outcome: "applied".to_string(),
+    };
+    tx.log_action(&entry)?;
+    Ok(ApplyOutcome::Applied {
+        action_id,
+        edits: entry.edits.clone(),
+    })
+}
+
 fn apply_found(
     ctx: &Context,
     identity: &EngineIdentity,
@@ -3072,80 +3312,20 @@ fn apply_found(
     let mut outcome: Option<ApplyOutcome> = None;
     let write_result = store.write(ctx.now, |tx| {
         let tx_set = tx.schema_set().clone();
-        let run = |tx: &mut ont_store::schema_mode::SchemaWrite<'_>| -> Result<ApplyOutcome, Failure> {
-            let (tschema, tat) = resolve_action_type(&tx_set, &req.action_type, req.domain.as_deref())?;
-            let (tschema, tat) = (tschema.clone(), tat.clone());
-            let tprincipal = admit_action(&tx_set, &tschema, &req.action_type, &roles)?;
-            check_create_keys(&tschema, &tat, &req.action_type)?;
-            check_rule_targets(&tschema, &tat, &req.action_type)?;
-            let tparams = validate_parameters(&tschema, &tat, &req.parameters)?;
-            // Idempotent retry inside the transaction.
-            if let Some(rid) = &req.request_id {
-                let derived = derive_request_action_id(
-                    &effective_client(ctx),
-                    effective_agent(ctx, &req.agent).as_deref(),
-                    rid,
-                );
-                if let Some((_, entry)) = tx.find_action(&derived).map_err(store_err)? {
-                    if entry.action_type == req.action_type && entry.domain == tschema.domain && canonical(&entry.parameters) == params_canon {
-                        return Ok(ApplyOutcome::Already { action_id: derived, edits: entry.edits.clone() });
-                    }
-                    return Err(Refusal::new("request_id_reused").into());
-                }
+        match apply_in_tx(ctx, req, &roles, &params_canon, &actor, tx) {
+            Ok(o) => {
+                outcome = Some(o);
+                Ok(())
             }
-            let snap = load_snapshot(ctx, &tx_set, &tschema, &tprincipal, &tat, &tparams, &req.expected, tx)?;
-            let references = check_reference_inputs(&tprincipal, &snap, &tat, &tparams, ctx.now)?;
-            let (criteria, basis_map, failed) = eval_criteria(&tprincipal, &tx_set, &tschema, &snap, &tat, &tparams, &actor, ctx.now)?;
-            if references.stale || criteria.iter().any(|c| c["precondition"] == "rule_value_stale") {
-                return Err(Refusal::new("rule_value_stale").into());
-            }
-            let expected_basis = check_expected(&snap, &req.expected, &tprincipal, ctx.now)?;
-            if !failed.is_empty() {
-                let codes: Vec<String> = failed.iter().map(|c| c.code.clone()).collect();
-                let failures: Vec<Value> = failed.iter().map(|c| json!({"code":c.code,"message":c.message})).collect();
-                let message = failed.first().map(|c| c.message.clone()).unwrap_or_default();
-                return Err(Refusal::new("submission_criteria")
-                    .with("hint", json!(submission_hint(&codes)))
-                    .with("failed", json!(codes)).with("failures", json!(failures)).with("message", json!(message)).into());
-            }
-            let mut basis: Vec<Value> = references.basis.values().cloned().collect();
-            for b in basis_map.values() { if !basis.contains(b) { basis.push(b.clone()); } }
-            for b in expected_basis { if !basis.contains(&b) { basis.push(b); } }
-            let basis_json = Value::Array(basis.clone());
-            let log_len = tx.action_count().map_err(store_err)?;
-            let request_action_id = req.request_id.as_ref().map(|r| {
-                derive_request_action_id(
-                    &effective_client(ctx),
-                    effective_agent(ctx, &req.agent).as_deref(),
-                    r,
-                )
-            });
-            let action_id = allocate_action_id(ctx.now, &req.action_type, &params_canon, &basis_json, log_len, &request_action_id);
-            let mut planner = Planner { action_name: req.action_type.clone(), principal: &tprincipal, schema: &tschema, set: &tx_set, snap: snap.clone(), params: &tparams, action_id: action_id.clone(), now: ctx.now, basis: BTreeMap::new(), edit_index: 0, planned: Vec::new(), overlay: BTreeMap::new() };
-            augment_planner(&mut planner, &tat, ctx.snapshot_max_heads, tx)?;
-            let edits = planner.plan(&tat)?;
-            check_planned(&tx_set, &planner)?;
-            for b in planner.basis.values() { if !basis.contains(b) { basis.push(b.clone()); } }
-            let basis_json = Value::Array(basis);
-            let edits_json = Value::Array(edits.clone());
-            let pin_version = tx_set.pin(&tschema.domain).map(|p| p.version).unwrap_or(0);
-            let record = json!({"action_id":action_id,"action_type":req.action_type,"domain":tschema.domain,"schema_domain":tschema.domain,"schema_version":pin_version,"actor":actor,"submitted_at":ctx.now,"parameters":params_canon,"basis":basis_json,"edits":edits_json,"outcome":"applied"});
-            let artifact = sha256_hex(canonical_string(&record).as_bytes());
-            let planned = planner.planned.clone();
-            for (i, p) in planned.iter().enumerate() {
-                let obs = Observation { revision: p.revision.clone(), source_revision: action_id.clone(), observed_at: ctx.now, fresh_until: FRESH_UNTIL_MAX, change: p.change.clone(), supersedes: p.supersedes.clone(), coverage: Coverage::Complete, fields: p.fields.clone(), lineage: Lineage { artifact_sha256: artifact.clone(), pointer: format!("/edits/{i}") } };
-                tx.append(&Append { id: p.id.clone(), scope: p.scope.clone(), observation: obs }).map_err(store_err)?;
-            }
-            let entry = ActionLogEntry { action_id: action_id.clone(), action_type: req.action_type.clone(), domain: tschema.domain.clone(), schema_domain: tschema.domain.clone(), schema_version: pin_version, actor: actor.clone(), submitted_at: ctx.now, parameters: params_canon.clone(), basis: basis_json, edits: edits_json, outcome: "applied".to_string() };
-            tx.log_action(&entry).map_err(store_err)?;
-            Ok(ApplyOutcome::Applied { action_id, edits: entry.edits.clone() })
-        };
-        match run(tx) {
-            Ok(o) => { outcome = Some(o); Ok(()) }
             Err(f) => {
                 // The record names the domain and version this transaction read.
-                if let Ok((tschema, _)) = resolve_action_type(&tx_set, &req.action_type, req.domain.as_deref()) {
-                    *found = Some((tschema.domain.clone(), tx_set.pin(&tschema.domain).map(|p| p.version).unwrap_or(0)));
+                if let Ok((tschema, _)) =
+                    resolve_action_type(&tx_set, &req.action_type, req.domain.as_deref())
+                {
+                    *found = Some((
+                        tschema.domain.clone(),
+                        tx_set.pin(&tschema.domain).map(|p| p.version).unwrap_or(0),
+                    ));
                 }
                 captured = Some(f);
                 Err(ont_store::schema_mode::StoreRefusal::new("action_refused"))
@@ -3183,6 +3363,159 @@ fn apply_found(
         }
         None => Err(Failure::Internal(internal!("authority_failure"))),
     }
+}
+
+/// `action validate` on the second store core with `--sql-store DIR`
+/// (`specs/ont/action-sql.md` R1 to R3): the present core's validation over
+/// one snapshot a domain file, the roles file `DIR/roles.json`; it writes no
+/// row.
+pub fn validate_action_sql(
+    ctx: &Context,
+    req: &ValidateActionRequest,
+    dir: &Path,
+) -> Result<Answer, Failure> {
+    // Read once, before any refusal: the one identity this call uses.
+    let identity = ctx.identity()?;
+    let store = crate::sql::open(dir)?;
+    let set = store.schema_set().clone();
+    let mut source = crate::sql::SqlActionRead::new(&store);
+    validate_with(
+        ctx,
+        req,
+        &identity,
+        &set,
+        &dir.join("roles.json"),
+        &mut source,
+    )
+}
+
+/// `action apply` on the second store core with `--sql-store DIR`
+/// (`specs/ont/action-sql.md` R1, R2, R4 to R10): the present core's apply in
+/// one IMMEDIATE transaction on the file of the action type's domain; a
+/// refusal the present core records in `refusals.jsonl` is a `refused` row
+/// of that file, written in a second transaction after the first rolled
+/// back.
+pub fn apply_action_sql(
+    ctx: &Context,
+    req: &ApplyActionRequest,
+    dir: &Path,
+) -> Result<Answer, Failure> {
+    // Read once, before any refusal: the one identity this call uses.
+    let identity = ctx.identity()?;
+    crate::refuse_read_only(ctx)?;
+    if let Some(r) = &req.request_id
+        && !valid_request_id(r)
+    {
+        return Err(Refusal::input(
+            "invalid_request",
+            "/request_id",
+            "1 to 64 ASCII characters: letters, digits, '.', '_', '-'",
+        )
+        .into());
+    }
+    check_actor_bounds(ctx, &req.agent, &req.session)?;
+    check_parameters_size(&req.parameters)?;
+    let mut store = crate::sql::open(dir)?;
+    let mut found: Option<String> = None;
+    let result = apply_found_sql(ctx, &identity, req, dir, &mut store, &mut found);
+    if let (Err(Failure::Refused(refusal)), Some(domain)) = (&result, &found)
+        && records_refusal(refusal.code)
+    {
+        let failed = if refusal.code == "submission_criteria" {
+            refusal.extra.get("failed").cloned()
+        } else {
+            None
+        };
+        let row = ont_sql::ActionRow {
+            action_id: None,
+            action_type: req.action_type.clone(),
+            actor: actor_json(ctx, &identity, &req.agent, &req.session),
+            submitted_at: ctx.now,
+            parameters: canonical(&req.parameters),
+            basis: json!([]),
+            edits: Vec::new(),
+            outcome: "refused".to_string(),
+            code: Some(refusal.code.to_string()),
+            failed,
+            request_id: req.request_id.clone(),
+            elapsed_ms: None,
+            functions: Vec::new(),
+        };
+        // The answer is the same whether or not the row is written (R10).
+        let _ = store.write(domain, |w| w.log_action(&row).map(|_| ()));
+    }
+    result
+}
+
+/// The apply on the second core after its open: as `apply_found`, with the
+/// transaction on the domain file of the action type (`specs/ont/action-sql.md`
+/// R4); `found` is the domain a refused row goes to.
+fn apply_found_sql(
+    ctx: &Context,
+    identity: &EngineIdentity,
+    req: &ApplyActionRequest,
+    dir: &Path,
+    store: &mut ont_sql::Store,
+    found: &mut Option<String>,
+) -> Result<Answer, Failure> {
+    let set = store.schema_set().clone();
+    let (schema, at) = resolve_action_type(&set, &req.action_type, req.domain.as_deref())?;
+    let (schema, at) = (schema.clone(), at.clone());
+    *found = Some(schema.domain.clone());
+    // The roles file is DIR/roles.json (`principal::roles_path` of a path in DIR).
+    let roles_file = dir.join("roles.json");
+    let roles = RoleResolver::new(&roles_file, &identity.principal, ctx.role.as_deref());
+    let principal = admit_action(&set, &schema, &req.action_type, &roles)?;
+    let revision = principal.revision()?;
+    check_create_keys(&schema, &at, &req.action_type)?;
+    check_rule_targets(&schema, &at, &req.action_type)?;
+    let params = validate_parameters(&schema, &at, &req.parameters)?;
+    let params_canon = canonical(&Value::Object(
+        params.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+    ));
+    let actor = actor_json(ctx, identity, &req.agent, &req.session);
+    let mut captured: Option<Failure> = None;
+    let mut outcome: Option<ApplyOutcome> = None;
+    let write_result = store.write(&schema.domain, |w| {
+        let tx_set = w.schema_set().clone();
+        let mut tx =
+            crate::sql::SqlActionTx::new(w, &schema.domain, ctx.now, req.request_id.clone());
+        match apply_in_tx(ctx, req, &roles, &params_canon, &actor, &mut tx) {
+            Ok(o) => {
+                outcome = Some(o);
+                Ok(())
+            }
+            Err(f) => {
+                // The row names the domain this transaction resolved to.
+                if let Ok((tschema, _)) =
+                    resolve_action_type(&tx_set, &req.action_type, req.domain.as_deref())
+                {
+                    *found = Some(tschema.domain.clone());
+                }
+                captured = Some(f);
+                Err(ont_sql::Refusal {
+                    code: "action_refused",
+                    violations: Vec::new(),
+                })
+            }
+        }
+    });
+    if let Some(f) = captured {
+        return Err(f);
+    }
+    if let Err(e) = write_result {
+        return Err(crate::sql::action_err(e));
+    }
+    let (outcome, action_id, edits) = match outcome {
+        Some(ApplyOutcome::Already { action_id, edits }) => ("already_applied", action_id, edits),
+        Some(ApplyOutcome::Applied { action_id, edits }) => ("applied", action_id, edits),
+        None => return Err(Failure::Internal(internal!("authority_failure"))),
+    };
+    Ok(Answer::Enveloped {
+        pins: pins_for(&set, &schema.domain),
+        revision,
+        result: json!({"outcome":outcome,"action_id":action_id,"edits":edits,"action_type":req.action_type,"actor_trust":"self_reported"}),
+    })
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ mod write;
 
 pub use carry::{CarriedAction, CarriedEdit, CarriedInstall, Carry};
 pub use install::Install;
-pub use read::{Head, HistoryRow, Snapshot, fold};
+pub use read::{DomainRead, Head, HistoryRow, LoggedAction, Snapshot, fold};
 pub use write::{ActionRow, Edit, FnCall, Write};
 
 use ont_core::schema::{Schema, SchemaPin, SchemaSet, Violation, codes, valid_name};
@@ -148,7 +148,7 @@ impl Store {
         domain: &str,
         f: impl FnOnce(&mut Write<'_>) -> Result<T, Refusal>,
     ) -> Result<T, Refusal> {
-        let Store { files, set, .. } = self;
+        let Store { dir, files, set } = self;
         let connection = files
             .get_mut(domain)
             .ok_or_else(|| Refusal::new("unknown_domain"))?;
@@ -156,7 +156,7 @@ impl Store {
         let refreshed = refresh(&tx, domain, set)?;
         let out = {
             let current = refreshed.as_ref().unwrap_or(set);
-            let mut w = Write::new(tx, domain, current)?;
+            let mut w = Write::new(tx, domain, current, dir)?;
             let out = f(&mut w)?;
             w.commit()?;
             out
@@ -172,16 +172,7 @@ impl Store {
         if !self.files.contains_key(domain) {
             return Err(Refusal::new("unknown_domain"));
         }
-        let path = self.domain_path(domain);
-        let connection = db(Connection::open_with_flags(
-            &path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        ))?;
-        db(connection.busy_timeout(BUSY_TIMEOUT))?;
-        db(connection.execute_batch("PRAGMA query_only=1;"))?;
-        Ok(connection)
+        open_reader(&self.dir, domain)
     }
 
     /// A read snapshot of the domain's file over [`Store::reader`]: one
@@ -223,6 +214,20 @@ impl Store {
     fn domain_path(&self, domain: &str) -> PathBuf {
         self.dir.join(format!("{domain}.sqlite"))
     }
+}
+
+/// The read-only connection of [`Store::reader`] to `<dir>/<domain>.sqlite`
+/// (`specs/ont/store-sql.md` R20).
+pub(crate) fn open_reader(dir: &Path, domain: &str) -> Result<Connection, Refusal> {
+    let connection = db(Connection::open_with_flags(
+        dir.join(format!("{domain}.sqlite")),
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    ))?;
+    db(connection.busy_timeout(BUSY_TIMEOUT))?;
+    db(connection.execute_batch("PRAGMA query_only=1;"))?;
+    Ok(connection)
 }
 
 /// Make a copy of [`Store::backup_to`] a domain file of this core and read

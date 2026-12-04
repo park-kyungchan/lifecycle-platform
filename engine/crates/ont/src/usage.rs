@@ -195,7 +195,7 @@ const SPECS: &[Spec] = &[
         words: &["action", "validate"],
         files: &[0],
         form: "action validate",
-        options: &["--client"],
+        options: &["--client", "--sql-store"],
         stdin: true,
         fields: "op?: validate_action|null; action_type: string; parameters: object (names/types from action list); agent?,session?: null or 1-64 of [A-Za-z0-9._:-]; request_id?: null or 1-64 of [A-Za-z0-9._-]; expected?: null or [{id,revision:string}]",
         example: "echo '{\"action_type\":\"create_tag\",\"parameters\":{\"label\":\"demo\"},\"request_id\":\"demo-1\"}' | ont action validate",
@@ -205,7 +205,7 @@ const SPECS: &[Spec] = &[
         words: &["action", "apply"],
         files: &[0],
         form: "action apply",
-        options: &["--client"],
+        options: &["--client", "--sql-store"],
         stdin: true,
         fields: "op?: apply_action|null; action_type: string; parameters: object (action list); agent?,session?: null or 1-64 of [A-Za-z0-9._:-]; request_id?: null or 1-64 of [A-Za-z0-9._-] (reuse unchanged on retry); expected?: null or [{id,revision:string}] from validate basis; id form as get",
         example: "echo '{\"action_type\":\"create_tag\",\"parameters\":{\"label\":\"demo\"},\"request_id\":\"demo-1\"}' | ont action apply",
@@ -341,8 +341,8 @@ mod tests {
     fn usage_and_dispatch_have_the_same_commands_and_options() {
         let help = help(&[]).unwrap_or(Value::Null);
         assert_eq!(help["commands"].as_array().map(Vec::len), Some(SPECS.len()));
-        // Help text budget in bytes, raised from 5500 by 406 bytes when serve was added (2026-11-24) and by 74 bytes when --sql-store was added, and by 163 bytes when store convert was added, and by 150 bytes when aggregate and log took --sql-store, and by 93 bytes when describe, render and backup took --sql-store.
-        assert!(help.to_string().len() < 6386);
+        // Help text budget in bytes, raised from 5500 by 406 bytes when serve was added (2026-11-24) and by 74 bytes when --sql-store was added, and by 163 bytes when store convert was added, and by 150 bytes when aggregate and log took --sql-store, and by 93 bytes when describe, render and backup took --sql-store, and by 28 bytes when action validate and apply took --sql-store.
+        assert!(help.to_string().len() < 6414);
         for spec in SPECS {
             for files in spec.files {
                 let mut words: Vec<String> = spec.words.iter().map(|s| s.to_string()).collect();

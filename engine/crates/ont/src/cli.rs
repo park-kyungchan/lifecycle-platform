@@ -48,7 +48,8 @@ struct Cli {
     store: PathBuf,
     store_given: bool,
     /// `--sql-store DIR`: `get`, `search`, `around`, `aggregate`, `log`,
-    /// `describe` and `render` read the second core, `backup` copies it.
+    /// `describe` and `render` read the second core, `backup` copies it,
+    /// `action validate` and `action apply` run on it.
     sql_store: Option<PathBuf>,
     now: Option<u64>,
     version: bool,
@@ -400,6 +401,22 @@ fn dispatch(cli: &Cli, stdin: impl Read, ctx: &Context) -> Result<Answer, Failur
             Describe => Op::Describe,
             Render => return render_command(cli, stdin, ctx, Some(dir)),
             Backup => return crate::sql::backup(ctx, dir),
+            ActionValidate => {
+                let (request, ctx) = action_request(stdin, ctx)?;
+                return crate::action::validate_action_sql(
+                    &ctx,
+                    &ValidateActionRequest::parse(&request)?,
+                    dir,
+                );
+            }
+            ActionApply => {
+                let (request, ctx) = action_request(stdin, ctx)?;
+                return crate::action::apply_action_sql(
+                    &ctx,
+                    &ApplyActionRequest::parse(&request)?,
+                    dir,
+                );
+            }
             // `check_options` refused every other command above.
             _ => return Err(invalid_argument("--sql-store").into()),
         };
