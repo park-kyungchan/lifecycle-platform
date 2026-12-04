@@ -3,7 +3,7 @@
 //! dependencies and the repository at `origin/main`; its one output is an amendment, refused when it
 //! names a member the Lead keeps or a path outside the write set the call read, applied by the code of
 //! `ap unit amend`, then looked at by the code of `ap unit review`. A refusal or a repair goes back to
-//! the same session, at most three launches a call (`specs/ap/unit-write.md`).
+//! the same session, at most two launches a call (`specs/ap/unit-write.md`).
 use super::drive::{key_form, racing};
 use super::object::{self, Call, clone_of};
 use super::page_review::{self, stage_unit, unit_ended};
@@ -28,7 +28,7 @@ const FRAME: &str = include_str!("frames/writer.md");
 const DIRECTORY: &str = "/var/lib/agent-platform/pages";
 const TIMEOUT: u64 = 5_400;
 /// The members an amendment may hold (R7): every other one is the Lead's.
-pub const MEMBERS: [&str; 12] = [
+pub const MEMBERS: [&str; 13] = [
     "objective",
     "interface",
     "invariants",
@@ -41,9 +41,10 @@ pub const MEMBERS: [&str; 12] = [
     "implementer",
     "verifier",
     "estimate_lines",
+    "needs_write_set",
 ];
 /// The most launches of one call (R10).
-const LAUNCHES: usize = 3;
+const LAUNCHES: usize = 2;
 /// The largest text of a first launch, in bytes (R5).
 const PROMPT_MAX: usize = 1_000_000;
 const FETCH_MS: u64 = 120_000;
@@ -54,6 +55,8 @@ const AGAIN: Duration = Duration::from_secs(2);
 const LOOK_REPEATS: u32 = 2;
 /// The sentence that goes back to the writer before a refusal or a report (R10).
 const BACK: &str = "Your amendment was not taken as it stands: the next line is either the refusal of `ap` as one JSON object or the path of the report of the look at the page it made, and after a report's path an empty line and the report's text may follow; read it, then give the whole amendment again as your final message, changed so that it holds.";
+/// The most paths of `needs_write_set` (R7).
+const GAP_MAX: usize = 20;
 /// The most bytes of a report read once after a `repair` (R10, R14).
 const REPORT_MAX: u64 = 1 << 20;
 /// The most bytes of a prompt `ap run` takes (`specs/ap/run.md`).
@@ -475,7 +478,7 @@ fn answer_schema() -> Value {
     for m in MEMBERS {
         let v = match m {
             "acceptance" => json!({"type": "array", "items": check}),
-            "write_set" | "read_first" | "specs" => list.clone(),
+            "write_set" | "read_first" | "specs" | "needs_write_set" => list.clone(),
             "implementer" | "verifier" => tier.clone(),
             "estimate_lines" => json!({"type": "integer", "minimum": 0}),
             _ => text.clone(),
@@ -509,18 +512,27 @@ pub fn inside(p: &str, bound: &[String]) -> bool {
         }
     })
 }
-/// The amendment of a launch that ended `ok`, read once, judged before any other check (R7).
-fn judged(out: &str, bound: &[String]) -> Result<Map<String, Value>, Value> {
+/// The amendment of a launch that ended `ok`, read once, judged before any other check (R7), with
+/// the paths of its `needs_write_set` beside it: the member is removed from the amendment, and a
+/// non-empty list returns before the bound of `write_set`.
+fn judged(out: &str, bound: &[String]) -> Result<(Map<String, Value>, Vec<String>), Value> {
     let read = std::fs::read(out)
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-    let Some(Value::Object(a)) = read else {
+    let Some(Value::Object(mut a)) = read else {
         return Err(
             json!({"code": "amendment_not_admitted", "field": "out", "detail": "the answer is not one JSON object"}),
         );
     };
     if let Some(k) = a.keys().find(|k| !MEMBERS.contains(&k.as_str())) {
         return Err(json!({"code": "amendment_not_admitted", "field": k, "detail": null}));
+    }
+    let gap = match a.remove("needs_write_set") {
+        None => vec![],
+        Some(v) => needs_write_set(&v, bound)?,
+    };
+    if !gap.is_empty() {
+        return Ok((a, gap));
     }
     if let Some(Value::Array(list)) = a.get("write_set") {
         for (i, p) in list.iter().enumerate() {
@@ -532,7 +544,30 @@ fn judged(out: &str, bound: &[String]) -> Result<Map<String, Value>, Value> {
             }
         }
     }
-    Ok(a)
+    Ok((a, gap))
+}
+/// The paths of a `needs_write_set` (R7): at most 20 texts, each of the write-set form and not
+/// inside the bound.
+fn needs_write_set(v: &Value, bound: &[String]) -> Result<Vec<String>, Value> {
+    let list = v
+        .as_array()
+        .filter(|l| l.len() <= GAP_MAX && l.iter().all(Value::is_string));
+    let Some(list) = list else {
+        return Err(
+            json!({"code": "amendment_not_admitted", "field": "needs_write_set", "detail": "not 0 to 20 paths"}),
+        );
+    };
+    let mut paths = vec![];
+    for (i, p) in list.iter().filter_map(Value::as_str).enumerate() {
+        if !write_set_pattern(p).grammar || inside(p, bound) {
+            return Err(
+                json!({"code": "amendment_not_admitted", "field": format!("needs_write_set.{i}"),
+                "detail": {"pattern": p, "bound": bound}}),
+            );
+        }
+        paths.push(p.to_owned());
+    }
+    Ok(paths)
 }
 /// A refusal of `ap unit amend` as it goes back to the writer (R10): its code, field, detail and
 /// `fields`; None for one that ends the call.
@@ -561,6 +596,7 @@ enum End {
     Repair,
     Refused,
     Stage,
+    WriteSetGap,
     LookAbandoned,
     LookRefused,
 }
@@ -571,6 +607,7 @@ impl End {
             End::Repair => "repair",
             End::Refused => "refused",
             End::Stage => "stage",
+            End::WriteSetGap => "write_set_gap",
             End::LookAbandoned => "look_abandoned",
             End::LookRefused => "look_refused",
         }
@@ -644,6 +681,14 @@ fn call(
     if work.unit["write_set"].as_array().is_none_or(Vec::is_empty) {
         return Err(error("write_set_missing", "unit").into());
     }
+    if readings_missing(&work.unit) {
+        return Err(fail(
+            "readings_missing",
+            "unit",
+            json!("the page has no acceptance check and its notes no line beginning Fable"),
+        )
+        .into());
+    }
     // R4: the home, the lock, the leftovers, the file `started`.
     let pages = PathBuf::from(&w.directory);
     made(&pages, true)?;
@@ -711,6 +756,19 @@ fn call(
     remove(&wd);
     ended
 }
+/// A unit of the lane `objective` and the class `contract` or `effect` whose stored acceptance is
+/// absent or empty (the test of `specs/ap/work.md` R24 for a page not yet written) and whose notes
+/// hold no line beginning `Fable ` (R3).
+fn readings_missing(u: &Value) -> bool {
+    u["lane"] == "objective"
+        && (u["class"] == "contract" || u["class"] == "effect")
+        && !u["acceptance"].as_array().is_some_and(|a| !a.is_empty())
+        && !u["notes"]
+            .as_str()
+            .unwrap_or_default()
+            .lines()
+            .any(|l| l.starts_with("Fable "))
+}
 /// What every launch of a call has in common (R6).
 struct Stages<'a> {
     w: &'a Writer,
@@ -774,7 +832,13 @@ fn launches(
         }
         let back = match judged(&out, bound) {
             Err(r) => Back::Refusal(r),
-            Ok(a) => {
+            // R7: a non-empty `needs_write_set` ends the call before R8, nothing applied.
+            Ok((_, gap)) if !gap.is_empty() => {
+                refusal = json!({"code": "write_set_gap", "field": "needs_write_set",
+                    "detail": {"paths": gap, "bound": bound}});
+                break End::WriteSetGap;
+            }
+            Ok((a, _)) => {
                 // R8: the unit as this call last read it, then the apply by `ap unit amend`'s code.
                 let last = work.revision.clone();
                 work.read(s)?;
@@ -852,7 +916,7 @@ fn launches(
                 }
             }
         };
-        // R10: the way back to the same session, three launches at most.
+        // R10: the way back to the same session, two launches at most.
         let line = match &back {
             Back::Refusal(v) => {
                 refusal = json!({"code": v["code"], "field": v["field"], "detail": v["detail"]});
