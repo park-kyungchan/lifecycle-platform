@@ -51,7 +51,7 @@ A finding blocks only for: wrong behavior proven by a command/test; data loss or
 
 ## 4. Judging a stopped unit
 
-`ap status <key>` names the cause. Allow one repair: Lead fixes directly if under ~30 lines, else amends the page (`ap unit amend`, fresh page review for `contract`/`effect`) and re-runs `ap unit run`. Answer `page_cannot_hold` by amending the page, never by weakening a rule. A second stop in the same area ends the unit for redesign (section 5).
+`ap status <key>` names the cause; class it by `references/page-looks.md` section 4. Allow one repair: Lead fixes directly only a cause in the unit's own write set and under ~30 lines, else amends the page (`ap unit amend`, fresh page review for `contract`/`effect`) and re-runs `ap unit run`. Answer `page_cannot_hold` by amending the page, never by weakening a rule. A second stop in the same area ends the unit for redesign (section 5).
 
 ## 5. Evaluation and triage
 
