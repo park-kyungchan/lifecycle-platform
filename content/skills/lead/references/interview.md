@@ -11,7 +11,7 @@ Read when a message starts or changes an objective, a user word is unclear, or y
 
 ## 2. Intake and repeatable clarify
 
-Due for every new objective. Before each round, read the topic's recorded requests (`ap request` `list`), the principles and the findings of `kind: note` (`ont render` views `principles`, `findings_open`). Then state your reading, ask at most five questions a round, each with a default (only what those and live reads/measurements leave open), and say what reversible read/draft starts without one:
+Due for every new objective. Before each round, read the topic's recorded requests (`ap request` `list`), the principles and the findings of `kind: note` (`ont render` views `principles`, `findings_open`). Then state your reading, ask at most five questions a round, each with a default (only what those and live reads/measurements leave open), and say what reversible read/draft starts without an answer:
 
 1. Outcome: what is true when done and how it is checked (criteria).
 2. First use: who/what uses the result first, on which real case.
