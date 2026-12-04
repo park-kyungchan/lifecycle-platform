@@ -262,6 +262,104 @@ fn cell(value: ValueRef<'_>) -> SqlCell {
     }
 }
 
+/// The SQL views of `schema`: `object_<type>` of each type and `link_<link>`
+/// of each link.
+fn schema_views(schema: &Schema) -> BTreeSet<String> {
+    schema
+        .object_types
+        .keys()
+        .map(|t| format!("object_{t}"))
+        .chain(schema.link_types.keys().map(|l| format!("link_{l}")))
+        .collect()
+}
+
+/// The table a read names, when the action is a read.
+fn read_table<'c>(ctx: &AuthContext<'c>) -> Option<&'c str> {
+    match ctx.action {
+        AuthAction::Read { table_name, .. } => Some(table_name),
+        AuthAction::Unknown {
+            code: rusqlite::ffi::SQLITE_READ,
+            arg1: Some(table_name),
+            ..
+        } => Some(table_name),
+        _ => None,
+    }
+}
+
+/// The object types whose views the text of a function of kind sql reads
+/// (`specs/ont/fn.md` R41): the text is prepared on `connection` under the
+/// authorizer of [`run_select`] (R33), each allowed read of a view of the
+/// schema is kept (a read of the view itself, or of a table through it),
+/// the statement is dropped unrun and the hooks are removed on every
+/// return. `object_<T>` answers T and `link_<L>` the `from` of L. A denial
+/// or a prepare error is refused as [`run_select`] refuses it.
+pub fn types_read(
+    connection: &Connection,
+    schema: &Schema,
+    def: &FunctionDef,
+) -> Result<BTreeSet<String>, SelectRefusal> {
+    let views = schema_views(schema);
+    register_functions(connection)?;
+    let denial: Arc<Mutex<Option<Denial>>> = Arc::new(Mutex::new(None));
+    let read: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
+    let seen = Arc::clone(&denial);
+    let kept = Arc::clone(&read);
+    let _hooks = Hooks(connection);
+    connection.authorizer(Some(move |ctx: AuthContext<'_>| {
+        match judge(&views, &ctx) {
+            Ok(()) => {
+                if let Some(table) = read_table(&ctx)
+                    && let Ok(mut kept) = kept.lock()
+                {
+                    for name in [Some(table), ctx.accessor].into_iter().flatten() {
+                        if views.contains(name) {
+                            kept.insert(name.to_string());
+                        }
+                    }
+                }
+                Authorization::Allow
+            }
+            Err(found) => {
+                if let Ok(mut first) = seen.lock()
+                    && first.is_none()
+                {
+                    *first = Some(found);
+                }
+                Authorization::Deny
+            }
+        }
+    }));
+    let first_denial = || {
+        denial
+            .lock()
+            .ok()
+            .and_then(|mut d| d.take())
+            .map(|(action, name)| SelectRefusal::Denied { action, name })
+    };
+    let stmt = match connection.prepare(&def.sql) {
+        Ok(stmt) => stmt,
+        Err(e) => return Err(first_denial().unwrap_or_else(|| SelectRefusal::Prepare(message(&e)))),
+    };
+    if let Some(denied) = first_denial() {
+        return Err(denied);
+    }
+    drop(stmt);
+    let views_read = read.lock().map(|r| r.clone()).unwrap_or_default();
+    let mut types = BTreeSet::new();
+    for view in views_read {
+        if let Some(t) = view.strip_prefix("object_")
+            && schema.object_types.contains_key(t)
+        {
+            types.insert(t.to_string());
+        } else if let Some(l) = view.strip_prefix("link_")
+            && let Some(link) = schema.link_types.get(l)
+        {
+            types.insert(link.from.clone());
+        }
+    }
+    Ok(types)
+}
+
 /// Run the SELECT of a function of kind sql on `connection` (a snapshot's
 /// or a write transaction's): the authorizer is set before the prepare,
 /// the progress handler before the first step, and both are removed on
@@ -274,12 +372,7 @@ pub fn run_select(
     parameters: &BTreeMap<String, Value>,
     now: u64,
 ) -> Result<SelectRows, SelectRefusal> {
-    let views: BTreeSet<String> = schema
-        .object_types
-        .keys()
-        .map(|t| format!("object_{t}"))
-        .chain(schema.link_types.keys().map(|l| format!("link_{l}")))
-        .collect();
+    let views = schema_views(schema);
     register_functions(connection)?;
     let denial: Arc<Mutex<Option<Denial>>> = Arc::new(Mutex::new(None));
     let seen = Arc::clone(&denial);

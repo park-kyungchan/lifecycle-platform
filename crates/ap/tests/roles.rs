@@ -176,12 +176,26 @@ fn roles_file_lists_every_role() {
         .iter()
         .filter_map(|g| g["role"].as_str().map(str::to_owned))
         .collect();
-    assert_eq!(listed.iter().cloned().collect::<BTreeSet<_>>(), granted);
-    assert_eq!(listed.len(), granted.len());
+    // `uid:0` holds the roles of the grants and `academy`, the role of the
+    // Academy's domain, which no work grant names.
+    assert!(!granted.contains("academy"));
+    let mut expected = granted.clone();
+    expected.insert("academy".to_owned());
+    assert_eq!(listed.iter().cloned().collect::<BTreeSet<_>>(), expected);
+    assert_eq!(listed.len(), expected.len());
     let ts_roles = strings(&principals["ts:park-kyungchan@github"]);
     assert_eq!(ts_roles, ["lead"]);
     for role in &ts_roles {
         assert!(granted.contains(role), "{role}");
+    }
+    // No `ts:` principal holds `academy`.
+    for (principal, roles) in principals {
+        if principal.starts_with("ts:") {
+            assert!(
+                !strings(roles).contains(&"academy".to_owned()),
+                "{principal}"
+            );
+        }
     }
 }
 

@@ -2,7 +2,9 @@
 //! Ontology-owned types: grant check, parameter typing, expected-head
 //! check, criteria, observations and the `action_log` row in ONE
 //! IMMEDIATE transaction, then the `edits.jsonl` append after commit.
-use crate::principal::{EngineIdentity, Principal, RoleResolver, not_granted, role_checked};
+use crate::principal::{
+    EngineIdentity, GrantView, Principal, RoleResolver, not_granted, role_checked,
+};
 use crate::refusal::{open_store, st, store_err};
 use crate::{Answer, Context, Failure, Refusal, internal, sha256_hex};
 use ont_core::schema::{
@@ -863,7 +865,14 @@ impl Eval<'_, '_> {
             return Err(function_kind_unsupported(call.function).into());
         };
         run.calls
-            .call(&mut *run.source, self.schema, call.function, args, self.now)
+            .call(
+                &mut *run.source,
+                run.grants,
+                self.schema,
+                call.function,
+                args,
+                self.now,
+            )
             .map(Some)
     }
     fn note(&mut self, head: &SchemaHead) {
@@ -1606,9 +1615,14 @@ impl<'a> Planner<'a> {
         let Some(run) = run.as_mut() else {
             return Err(function_kind_unsupported(call.function).into());
         };
-        let answer =
-            run.calls
-                .call(&mut *run.source, self.schema, call.function, args, self.now)?;
+        let answer = run.calls.call(
+            &mut *run.source,
+            run.grants,
+            self.schema,
+            call.function,
+            args,
+            self.now,
+        )?;
         if answer.is_null() {
             return Err(Refusal::new("function_answer_invalid")
                 .with("function", json!(call.function))
@@ -2503,7 +2517,9 @@ pub(crate) trait ActionSource: SnapshotSource {
     }
     /// The answer of the function `name` of kind sql of `schema`, its
     /// arguments checked, read in the state this source reads
-    /// (`specs/ont/action-sql.md` R22); a refusal names no function.
+    /// (`specs/ont/action-sql.md` R22), each view its text reads read by a
+    /// grant of `grants` in a role-checked domain (`specs/ont/fn.md` R40);
+    /// a refusal names no function.
     fn run_function(
         &mut self,
         schema: &Schema,
@@ -2511,8 +2527,9 @@ pub(crate) trait ActionSource: SnapshotSource {
         def: &FunctionDef,
         args: &BTreeMap<String, Value>,
         now: u64,
+        grants: &GrantView,
     ) -> Result<Value, Failure> {
-        let _ = (schema, def, args, now);
+        let _ = (schema, def, args, now, grants);
         Err(function_kind_unsupported(name).into())
     }
     /// The greatest sequence of an applied action of `domain`'s file, in
@@ -2558,10 +2575,12 @@ impl FunctionCalls {
     /// The answer of the function `name` of `schema` with `args`: the
     /// arguments checked as a direct call's (`specs/ont/fn.md` R6); an
     /// equal key already answered in this action gives its answer, else
-    /// one run on `source` and one entry. A refusal carries `function`.
+    /// one run on `source`, its reads admitted by `grants`, and one entry.
+    /// A refusal carries `function`.
     fn call(
         &mut self,
         source: &mut dyn ActionSource,
+        grants: &GrantView,
         schema: &Schema,
         name: &str,
         args: Map<String, Value>,
@@ -2609,7 +2628,7 @@ impl FunctionCalls {
             }
         };
         let answer = source
-            .run_function(schema, name, def, &checked, now)
+            .run_function(schema, name, def, &checked, now, grants)
             .map_err(named)?;
         let text = answer.to_string();
         let mut entry = json!({
@@ -2629,10 +2648,13 @@ impl FunctionCalls {
     }
 }
 
-/// The source and the calls of one action's function values.
+/// The source and the calls of one action's function values, and the
+/// grants that apply to the action's role, by which a function's reads are
+/// admitted (`specs/ont/fn.md` R40).
 pub(crate) struct FnRun<'r> {
     source: &'r mut dyn ActionSource,
     calls: &'r mut FunctionCalls,
+    grants: &'r GrantView,
 }
 /// The transaction of an apply: its schema set, the domain it may write,
 /// the replay lookup, the appends and the log row.
@@ -3006,7 +3028,34 @@ pub fn list_actions(ctx: &Context, req: &ListActionsRequest) -> Result<Answer, F
     let mut store = open_store(&ctx.store, false)?;
     let set = st!(store.schema_set()).clone();
     let principal = Principal::bind(&set)?;
-    let view = principal.view().clone();
+    refuse_unknown_domain(&set, req)?;
+    list_actions_bound(&set, req, &principal)
+}
+
+/// `action list` on the second store core (`specs/ont/read-sql.md` R37),
+/// for `ont_action_list` and `/v1/action/list` with `--sql-store`: DIR
+/// opened (R3), a `domain` that is not installed refused, the read's
+/// binding of R35 on that domain's schema or on every one, then the body
+/// of [`list_actions`]. The store is dropped before the answer.
+pub fn list_actions_sql(
+    ctx: &Context,
+    req: &ListActionsRequest,
+    dir: &Path,
+) -> Result<Answer, Failure> {
+    let store = crate::sql::open(dir)?;
+    let set = store.schema_set();
+    refuse_unknown_domain(set, req)?;
+    let principal = crate::sql::read_principal(
+        ctx,
+        dir,
+        set,
+        &crate::sql::domain_schemas(set, req.domain.as_deref()),
+    )?;
+    list_actions_bound(set, req, &principal)
+}
+
+/// A `domain` of `action list` that is not installed.
+fn refuse_unknown_domain(set: &SchemaSet, req: &ListActionsRequest) -> Result<(), Failure> {
     if let Some(d) = &req.domain
         && set.schema(d).is_none()
     {
@@ -3017,6 +3066,16 @@ pub fn list_actions(ctx: &Context, req: &ListActionsRequest) -> Result<Answer, F
         )
         .into());
     }
+    Ok(())
+}
+
+/// The body of `action list` over `set`, admitted by `principal`.
+fn list_actions_bound(
+    set: &SchemaSet,
+    req: &ListActionsRequest,
+    principal: &Principal,
+) -> Result<Answer, Failure> {
+    let view = principal.view();
     let domains: Vec<String> = match &req.domain {
         Some(d) => vec![d.clone()],
         None => set.pins().keys().cloned().collect(),
@@ -3204,7 +3263,8 @@ fn validate_with(
     if checked {
         check_actor_bounds(ctx, &req.agent, &req.session)?;
     }
-    let roles = RoleResolver::new(roles_store, &identity.principal, ctx.role.as_deref());
+    let roles = RoleResolver::new(roles_store, &identity.principal, ctx.role.as_deref())
+        .with_server_role(ctx.server_role.as_ref().map(Option::as_deref));
     let principal = admit_action(set, &schema, &req.action_type, &roles)?;
     refuse_function_values(source.runs_functions(), &at)?;
     if !checked {
@@ -3251,6 +3311,7 @@ fn validate_with(
         Some(FnRun {
             source: &mut *source,
             calls: &mut *calls,
+            grants: principal.view(),
         }),
     )?;
     let stale = references.stale
@@ -3314,6 +3375,7 @@ fn validate_with(
             Some(FnRun {
                 source: &mut *source,
                 calls: &mut *calls,
+                grants: principal.view(),
             }),
         )?;
         check_planned(set, &planner)?;
@@ -3488,6 +3550,7 @@ fn apply_in_tx(
         Some(FnRun {
             source: &mut *tx,
             calls: &mut *calls,
+            grants: tprincipal.view(),
         }),
     )?;
     if references.stale
@@ -3563,6 +3626,7 @@ fn apply_in_tx(
         Some(FnRun {
             source: &mut *tx,
             calls: &mut *calls,
+            grants: tprincipal.view(),
         }),
     )?;
     check_planned(&tx_set, &planner)?;
@@ -3934,7 +3998,8 @@ fn apply_found_sql(
     *found = Some(schema.domain.clone());
     // The roles file is DIR/roles.json (`principal::roles_path` of a path in DIR).
     let roles_file = dir.join("roles.json");
-    let roles = RoleResolver::new(&roles_file, &identity.principal, ctx.role.as_deref());
+    let roles = RoleResolver::new(&roles_file, &identity.principal, ctx.role.as_deref())
+        .with_server_role(ctx.server_role.as_ref().map(Option::as_deref));
     let principal = admit_action(&set, &schema, &req.action_type, &roles)?;
     let revision = principal.revision()?;
     check_create_keys(&schema, &at, &req.action_type)?;

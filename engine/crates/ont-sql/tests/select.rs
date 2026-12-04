@@ -6,11 +6,11 @@ use ont_core::{Change, Coverage, Knowledge, Lineage, Namespace, Observation, Sco
 use ont_sql::rusqlite::{Connection, OpenFlags};
 use ont_sql::{
     ActionRow, Edit, FnCall, Install, MAX_SELECT_ROWS, SelectRefusal, SelectRows, SqlCell, Store,
-    run_select,
+    run_select, types_read,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -776,4 +776,78 @@ fn fn_call_rows_hold_digests_and_bounded_answers() {
     let mut short = call(Ok(json!(0)));
     short.parameters_sha256.pop();
     assert_eq!(refused(short), "invalid_fn_call");
+}
+
+#[test]
+fn types_read_answers_the_types_of_the_views_a_text_reads() {
+    // spec: specs/ont/fn.md#R41
+    let t = Temp::new();
+    let schema = json!({"format":"ontology-schema/v1","domain":"desk","version":1,
+        "namespace":{"instance":"test","account":"root"},
+        "object_types":{
+            "desk_task":{"owner":"ontology","primary_key":{"from":"$action_id"},
+                "properties":{"title":{"type":"string","required":true}}},
+            "desk_note":{"owner":"ontology","primary_key":{"from":"$action_id"},
+                "properties":{"task":{"type":{"ref":"desk_task"},"required":true}}},
+            "desk_tag":{"owner":"ontology","primary_key":{"from":"$action_id"},
+                "properties":{"label":{"type":"string","required":true}}}},
+        "link_types":{"note_task":{"from":"desk_note","via":"task","to":"desk_task",
+            "cardinality":"many_to_one","names":{"forward":"task","reverse":"notes"}}},
+        "action_types":{},
+        "grants":[{"principal":"agent","scope":{},"read":["desk_task"],"derive":[],"actions":[]}]});
+    let mut store = Store::open(&t.0).unwrap();
+    store
+        .install_schema(
+            schema.to_string().as_bytes(),
+            &Install {
+                installed_at: 1,
+                ..Install::default()
+            },
+        )
+        .unwrap();
+    let snapshot = store.snapshot("desk").unwrap();
+    let schema = store.schema_set().schema("desk").unwrap();
+    let read = |sql: &str| types_read(snapshot.connection(), schema, &def(json!({}), sql));
+    let set =
+        |names: &[&str]| -> BTreeSet<String> { names.iter().map(|n| n.to_string()).collect() };
+    // An object view: its type; a count reads the view's table through it.
+    assert_eq!(
+        read("SELECT count(*) FROM object_desk_task"),
+        Ok(set(&["desk_task"]))
+    );
+    assert_eq!(
+        read("SELECT title FROM object_desk_task ORDER BY title"),
+        Ok(set(&["desk_task"]))
+    );
+    // A link view: the type of its `from`.
+    assert_eq!(
+        read("SELECT _from_key FROM link_note_task ORDER BY _from_key"),
+        Ok(set(&["desk_note"]))
+    );
+    assert_eq!(
+        read(
+            "SELECT t._key FROM object_desk_task AS t JOIN link_note_task AS l ON l._to_key = t._key ORDER BY t._key"
+        ),
+        Ok(set(&["desk_note", "desk_task"]))
+    );
+    // `json_each` reads no view.
+    assert_eq!(
+        read("SELECT value FROM json_each('[1,2]') ORDER BY value"),
+        Ok(set(&[]))
+    );
+    // A read of a table outside the views is denied, as `run_select` denies it.
+    assert_eq!(
+        read("SELECT count(*) FROM heads"),
+        Err(denied("read", "heads"))
+    );
+    assert!(matches!(
+        read("SELECT nope FROM object_desk_task"),
+        Err(SelectRefusal::Prepare(_))
+    ));
+    // The hooks are gone: the connection reads `heads` after.
+    let n: i64 = snapshot
+        .connection()
+        .query_row("SELECT count(*) FROM heads", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 0);
 }

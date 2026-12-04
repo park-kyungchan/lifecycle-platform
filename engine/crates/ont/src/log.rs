@@ -11,7 +11,7 @@ use ont_core::schema::{SchemaSet, valid_name};
 use ont_store::schema_mode::{ActionLogEntry, SchemaRead};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
@@ -758,6 +758,7 @@ fn decode_sql_continuation(token: &str) -> Result<SqlPosition, Failure> {
 /// each domain file, refused rows from `DIR/refusals.jsonl`, or with
 /// `action_id` from the files' refused rows.
 pub(crate) fn read_log_sql(
+    ctx: &Context,
     req: &LogRequest,
     additions: &LogAdditions,
     dir: &Path,
@@ -787,7 +788,24 @@ pub(crate) fn read_log_sql(
     }
     let store = open()?;
     let set = store.schema_set();
-    let principal = crate::principal::Principal::bind(set)?;
+    // The read's binding (`read-sql.md` R35): the one domain asked, when
+    // installed, else every one.
+    let role = crate::sql::read_role(
+        ctx,
+        dir,
+        &crate::sql::domain_schemas(set, additions.domain.as_deref()),
+    )?;
+    let principal = crate::principal::Principal::bind_read(set, role.as_deref())?;
+    // The functions the applying grants list in each role-checked domain
+    // (R33): a row naming another is withheld.
+    let applying = GrantView::for_role(set, role.as_deref())?;
+    let function_grants: BTreeMap<String, BTreeSet<String>> = set
+        .pins()
+        .keys()
+        .filter_map(|d| set.schema(d))
+        .filter(|s| crate::principal::role_checked(s))
+        .map(|s| (s.domain.clone(), applying.functions(&s.domain)))
+        .collect();
     if let Some(domain) = &additions.domain
         && !principal.view().domains().contains(domain)
     {
@@ -858,8 +876,7 @@ pub(crate) fn read_log_sql(
         &mut streams,
         &filter,
         additions,
-        set,
-        principal.view(),
+        (set, principal.view(), &function_grants),
         limit,
         SCAN_LIMIT,
     )?;
@@ -1007,12 +1024,15 @@ fn next_stream(
     Ok(best.map(|(i, _)| i))
 }
 
+/// The applied rows of the streams, merged (R19), admitted by `view` and,
+/// in a role-checked domain, by the functions `function_grants` lists for
+/// it (`log.md` R33).
+#[allow(clippy::type_complexity)]
 fn read_applied_sql(
     streams: &mut [Stream<'_>],
     filter: &Filter,
     additions: &LogAdditions,
-    set: &SchemaSet,
-    view: &GrantView,
+    (set, view, function_grants): (&SchemaSet, &GrantView, &BTreeMap<String, BTreeSet<String>>),
     limit: usize,
     scan_limit: usize,
 ) -> Result<Page, Failure> {
@@ -1051,7 +1071,9 @@ fn read_applied_sql(
             continue;
         }
         let edits = entry.edits.as_array().map(Vec::as_slice);
-        if !edits.is_some_and(|edits| admits(set, view, &entry.domain, &entry.action_type, edits)) {
+        if !edits.is_some_and(|edits| admits(set, view, &entry.domain, &entry.action_type, edits))
+            || !functions_admitted(function_grants, &entry.domain, &functions)
+        {
             page.withheld += 1;
             continue;
         }
@@ -1065,6 +1087,26 @@ fn read_applied_sql(
         }
         page.rows.push(row);
     }
+}
+
+/// Whether every function a row's logged `functions` names (each entry's
+/// `function`, `action-sql.md` R24) is listed by a grant that applies in
+/// the row's domain, when that domain is role-checked (`log.md` R33).
+fn functions_admitted(
+    function_grants: &BTreeMap<String, BTreeSet<String>>,
+    domain: &str,
+    functions: &Value,
+) -> bool {
+    let Some(granted) = function_grants.get(domain) else {
+        return true;
+    };
+    functions.as_array().is_none_or(|entries| {
+        entries.iter().all(|entry| {
+            entry["function"]
+                .as_str()
+                .is_some_and(|name| granted.contains(name))
+        })
+    })
 }
 
 /// The refused `action_log` rows of the domain files whose action id, derived

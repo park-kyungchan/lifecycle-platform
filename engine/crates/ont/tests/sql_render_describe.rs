@@ -718,11 +718,10 @@ fn sql_store_is_taken_by_describe_render_and_backup() {
     );
     let dir = p.dir().display().to_string();
     let store = p.store().display().to_string();
-    for command in ["mcp"].iter().copied() {
-        let (code, answer) = run(&["--sql-store", &dir, command]);
-        assert_eq!(code, 2);
-        refused(&answer, "invalid_argument", "--sql-store");
-    }
+    // `action list` takes no `--sql-store` (`mcp` and `serve` do, R1).
+    let (code, answer) = run(&["--sql-store", &dir, "action", "list"]);
+    assert_eq!(code, 2);
+    refused(&answer, "invalid_argument", "--sql-store");
     for command in ["render", "backup", "describe"] {
         let (code, answer) = run(&["--store", &store, "--sql-store", &dir, command]);
         assert_eq!(code, 2);

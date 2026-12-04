@@ -236,7 +236,7 @@ const SPECS: &[Spec] = &[
         words: &["mcp"],
         files: &[0],
         form: "mcp [--client NAME]",
-        options: &["--client"],
+        options: &["--client", "--sql-store"],
         stdin: false,
         fields: "newline JSON-RPC 2.0: initialize, ping, tools/list, tools/call; discover tool request fields with tools/list",
         example: "ont mcp --client codex",
@@ -246,7 +246,7 @@ const SPECS: &[Spec] = &[
         words: &["serve"],
         files: &[0],
         form: "serve --bind ADDR:PORT [--tailscale-socket PATH] [--client NAME]",
-        options: &["--bind", "--tailscale-socket", "--client"],
+        options: &["--bind", "--tailscale-socket", "--client", "--sql-store"],
         stdin: false,
         fields: "HTTP/1.1 tailnet server: GET /healthz, POST /mcp, POST /v1/<op>",
         example: "ont serve --bind 100.64.0.1:8080",
@@ -352,7 +352,7 @@ mod tests {
     fn usage_and_dispatch_have_the_same_commands_and_options() {
         let help = help(&[]).unwrap_or(Value::Null);
         assert_eq!(help["commands"].as_array().map(Vec::len), Some(SPECS.len()));
-        // Help text budget in bytes, raised from 5500 by 406 bytes when serve was added (2026-11-24) and by 74 bytes when --sql-store was added, and by 163 bytes when store convert was added, and by 150 bytes when aggregate and log took --sql-store, and by 93 bytes when describe, render and backup took --sql-store, and by 28 bytes when action validate and apply took --sql-store, and by 494 bytes when action batch was added, and by 13 bytes when fn took --sql-store.
+        // Help text budget in bytes, raised from 5500 by 406 bytes when serve was added (2026-11-24) and by 74 bytes when --sql-store was added, and by 163 bytes when store convert was added, and by 150 bytes when aggregate and log took --sql-store, and by 93 bytes when describe, render and backup took --sql-store, and by 28 bytes when action validate and apply took --sql-store, and by 494 bytes when action batch was added, and by 13 bytes when fn took --sql-store; mcp and serve taking --sql-store (28 bytes) fit under it.
         assert!(help.to_string().len() < 6921);
         for spec in SPECS {
             for files in spec.files {

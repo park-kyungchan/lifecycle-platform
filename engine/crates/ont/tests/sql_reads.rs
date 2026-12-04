@@ -1057,11 +1057,10 @@ fn sql_store_option_and_open_refusals() {
         )
     };
     let get = json!({"id":id("item","a")});
-    for command in ["mcp"].iter().copied() {
-        let (answer, code) = run(&["--sql-store", &dir, command], &json!({}));
-        assert_eq!(code, 2);
-        refused(&answer, "invalid_argument", "--sql-store");
-    }
+    // `action list` takes no `--sql-store` (`mcp` and `serve` do, R1).
+    let (answer, code) = run(&["--sql-store", &dir, "action", "list"], &json!({}));
+    assert_eq!(code, 2);
+    refused(&answer, "invalid_argument", "--sql-store");
     let store = p.store().display().to_string();
     let (answer, _) = run(&["--store", &store, "--sql-store", &dir, "get"], &get);
     refused(&answer, "invalid_argument", "--sql-store");

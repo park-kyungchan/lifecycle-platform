@@ -313,7 +313,12 @@ pub(crate) fn render_in(
         return crate::sql::render(ctx, req, dir);
     }
     let mut store = open_store(&ctx.store, false)?;
-    st!(store.read_schema(|tx| read_render(ctx, req, tx)))
+    st!(store.read_schema(|tx| read_render(
+        ctx,
+        req,
+        tx,
+        &crate::principal::Principal::bind(tx.schema_set())?
+    )))
 }
 /// One selection of a view: a table view is one part without a heading; a
 /// document has one part per document block, in the declared order.
@@ -371,6 +376,7 @@ fn read_part(
     filter: Option<Filter>,
     scanned: &mut u64,
     tx: &dyn AroundSource,
+    principal: &crate::principal::Principal,
 ) -> Result<Vec<Value>, Failure> {
     let mut request = SearchRequest {
         op: None,
@@ -387,6 +393,7 @@ fn read_part(
             1000,
             crate::search::SCAN_LIMIT - *scanned as usize,
             tx,
+            principal,
         )?
         else {
             return Err(crate::internal!("render_search_failed").into());
@@ -415,10 +422,13 @@ fn read_part(
     }
     Ok(objects)
 }
+/// The render over `tx`, admitted by `principal`: `Principal::bind` on the
+/// present core, the read's binding on the second (`read-sql.md` R35).
 pub(crate) fn read_render(
     ctx: &Context,
     req: &RenderRequest,
     tx: &dyn AroundSource,
+    principal: &crate::principal::Principal,
 ) -> Result<Answer, Failure> {
     let set = tx.schema_set();
     let (schema, view) = set
@@ -431,7 +441,6 @@ pub(crate) fn read_render(
     let declared = view.args();
     // Type admission precedes argument checks without scanning extra heads;
     // one unreadable part refuses the whole view.
-    let principal = crate::principal::Principal::bind(set)?;
     let readable = principal.view().read_types(&schema.domain);
     if parts.iter().any(|p| !readable.contains(p.object_type)) {
         return Err(Refusal::new("unavailable").into());
@@ -496,7 +505,7 @@ pub(crate) fn read_render(
     let mut scanned = 0;
     let mut selected = Vec::with_capacity(parts.len());
     for (part, filter) in parts.iter().zip(filters) {
-        let mut objects = read_part(ctx, part.object_type, filter, &mut scanned, tx)?;
+        let mut objects = read_part(ctx, part.object_type, filter, &mut scanned, tx, principal)?;
         objects.sort_by(|a, b| {
             for order in part.order {
                 let c = compare(

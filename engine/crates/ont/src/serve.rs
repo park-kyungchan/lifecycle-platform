@@ -7,13 +7,16 @@
 //! body field, or server environment variable (`ONT_ROLE`, `ONT_AGENT`) can
 //! forge or inject identity or role.
 use crate::action::{
-    ApplyActionRequest, ListActionsRequest, ValidateActionRequest, apply_action,
-    invalid_actor_field, list_actions, valid_actor_field, validate_action,
+    ApplyActionRequest, ListActionsRequest, ValidateActionRequest, apply_action, apply_action_sql,
+    invalid_actor_field, list_actions, list_actions_sql, valid_actor_field, validate_action,
+    validate_action_sql,
 };
-use crate::cli::{Op, execute, now_seconds, render, take_role};
+use crate::cli::{Op, execute, execute_sql_served, now_seconds, render, take_role};
 use crate::mcp::{self, MAX_LINE as MCP_MAX_LINE, RemoteCall};
-use crate::principal::{EngineIdentity, principal_form};
-use crate::{Context, Failure, MAX_REQUEST, Refusal};
+use crate::principal::{
+    EngineIdentity, ROLES_FILE, RoleAdmission, principal_form, roles_file_names,
+};
+use crate::{Answer, Context, Failure, MAX_REQUEST, Refusal};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -429,7 +432,32 @@ pub fn serve_listener(
     resolver: Arc<dyn PeerIdentityResolver>,
     shutdown: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
+    listen(listener, config, None, resolver, shutdown)
+}
+
+/// [`serve_listener`] on the second store core under `dir`
+/// (`specs/ont/serve.md` R16, R17): a peer the roles file `dir/roles.json`
+/// does not list is refused `peer_not_listed` on every path; each request
+/// opens DIR itself and drops it before it answers; nothing is captured.
+pub fn serve_listener_sql(
+    listener: TcpListener,
+    config: Config,
+    dir: PathBuf,
+    resolver: Arc<dyn PeerIdentityResolver>,
+    shutdown: Arc<AtomicBool>,
+) -> std::io::Result<()> {
+    listen(listener, config, Some(dir), resolver, shutdown)
+}
+
+fn listen(
+    listener: TcpListener,
+    config: Config,
+    sql: Option<PathBuf>,
+    resolver: Arc<dyn PeerIdentityResolver>,
+    shutdown: Arc<AtomicBool>,
+) -> std::io::Result<()> {
     listener.set_nonblocking(true)?;
+    let sql = Arc::new(sql);
     let config = Arc::new(config);
     let in_flight = Arc::new(InFlight::new());
     let timeout = Timespec {
@@ -466,9 +494,10 @@ pub fn serve_listener(
                     let fallback = stream.try_clone().ok();
                     let cfg = Arc::clone(&config);
                     let res = Arc::clone(&resolver);
+                    let dir = Arc::clone(&sql);
                     let spawn = std::thread::Builder::new().spawn(move || {
                         let _slot = slot;
-                        handle_connection(stream, &cfg, &*res);
+                        handle_connection(stream, &cfg, (*dir).as_deref(), &*res);
                     });
                     if spawn.is_err()
                         && let Some(mut s) = fallback
@@ -553,16 +582,21 @@ fn write_response(stream: &mut TcpStream, resp: &HttpResponse) -> std::io::Resul
     Ok(())
 }
 
-fn handle_connection(mut stream: TcpStream, config: &Config, resolver: &dyn PeerIdentityResolver) {
+fn handle_connection(
+    mut stream: TcpStream,
+    config: &Config,
+    sql: Option<&Path>,
+    resolver: &dyn PeerIdentityResolver,
+) {
     let _ = stream.set_read_timeout(Some(CONNECTION_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CONNECTION_TIMEOUT));
 
-    let response = match mcp::catch_call_panic(|| process_connection(&mut stream, config, resolver))
-    {
-        Ok(Some(resp)) => resp,
-        Ok(None) => return,
-        Err(loc) => HttpResponse::internal(&format!("panic@{loc}")),
-    };
+    let response =
+        match mcp::catch_call_panic(|| process_connection(&mut stream, config, sql, resolver)) {
+            Ok(Some(resp)) => resp,
+            Ok(None) => return,
+            Err(loc) => HttpResponse::internal(&format!("panic@{loc}")),
+        };
     let _ = write_response(&mut stream, &response);
 }
 
@@ -854,6 +888,7 @@ fn read_body(
 fn process_connection(
     stream: &mut TcpStream,
     config: &Config,
+    sql: Option<&Path>,
     resolver: &dyn PeerIdentityResolver,
 ) -> Option<HttpResponse> {
     let now = config.now.unwrap_or_else(now_seconds);
@@ -875,6 +910,25 @@ fn process_connection(
             now,
         ));
     };
+
+    // On the second store core the roles file must name the peer, read once
+    // for the connection before its head (`specs/ont/serve.md` R17).
+    if let Some(dir) = sql {
+        let detail = match roles_file_names(&dir.join(ROLES_FILE), &identity.principal) {
+            RoleAdmission::Admitted => None,
+            RoleAdmission::RolesFileAbsent => Some("roles_file_absent"),
+            RoleAdmission::RolesFileUnusable => Some("roles_file_unusable"),
+            RoleAdmission::RoleNotListed => Some("principal_not_listed"),
+        };
+        if let Some(detail) = detail {
+            return Some(HttpResponse::refusal(
+                403,
+                "Forbidden",
+                Refusal::new("peer_not_listed").with("detail", json!(detail)),
+                now,
+            ));
+        }
+    }
 
     let head = match read_request_head(stream) {
         Ok(Some(head)) => head,
@@ -984,7 +1038,8 @@ fn process_connection(
                 agent: attr.agent,
                 role: attr.role,
             };
-            let mut server = mcp::Server::new_remote(mcp_cfg, &execute, remote);
+            let mut server = mcp::Server::new_remote(mcp_cfg, &execute, remote)
+                .with_sql(sql.map(Path::to_path_buf));
             match server.handle_line(&body) {
                 Some(resp) => Some(HttpResponse::json(200, "OK", resp.to_string())),
                 None => Some(HttpResponse::empty(202, "Accepted")),
@@ -1029,8 +1084,13 @@ fn process_connection(
             }
             // The capture (`specs/ont/log.md` "Capture"): the request as
             // read, before its role is taken out.
-            let capture = crate::log::Capture::start(&config.store, "serve", head.path.clone())
-                .map(|capture| (capture, crate::log::Capture::request(&body)));
+            // A request on the second store core is not captured (`log.md` R29).
+            let capture = if sql.is_some() {
+                None
+            } else {
+                crate::log::Capture::start(&config.store, "serve", head.path.clone())
+            }
+            .map(|capture| (capture, crate::log::Capture::request(&body)));
             let name = capture_name(v1_op);
 
             let mut ctx = Context::new(config.store.clone(), now);
@@ -1039,41 +1099,43 @@ fn process_connection(
             ctx.role = attr.role;
             ctx.peer_identity = Some(identity);
 
-            let result = match v1_op {
-                V1Op::Describe => execute(Op::Describe, &body, &ctx),
-                V1Op::Get => execute(Op::Get, &body, &ctx),
-                V1Op::Search => execute(Op::Search, &body, &ctx),
-                V1Op::Around => execute(Op::Around, &body, &ctx),
-                V1Op::Aggregate => execute(Op::Aggregate, &body, &ctx),
-                V1Op::Log => execute(Op::Log, &body, &ctx),
-                V1Op::Render => crate::render::RenderRequest::parse(&body)
-                    .map_err(Failure::from)
-                    .and_then(|req| crate::render::render(&ctx, &req)),
-                V1Op::Fn => execute(Op::Fn, &body, &ctx),
-                V1Op::ActionList => ListActionsRequest::parse(&body)
-                    .map_err(Failure::from)
-                    .and_then(|req| list_actions(&ctx, &req)),
-                V1Op::ActionValidate => {
-                    take_role(body)
-                        .map_err(Failure::from)
-                        .and_then(|(bytes, body_role)| {
-                            let mut call_ctx = ctx.clone();
-                            call_ctx.role = body_role.or(call_ctx.role);
-                            let req = ValidateActionRequest::parse(&bytes)?;
-                            validate_action(&call_ctx, &req)
-                        })
-                }
-                V1Op::ActionApply => {
-                    take_role(body)
-                        .map_err(Failure::from)
-                        .and_then(|(bytes, body_role)| {
-                            let mut call_ctx = ctx.clone();
-                            call_ctx.role = body_role.or(call_ctx.role);
-                            let req = ApplyActionRequest::parse(&bytes)?;
-                            apply_action(&call_ctx, &req)
-                        })
-                }
-            };
+            let result =
+                match sql {
+                    Some(dir) => serve_v1_sql(v1_op, body, &ctx, dir),
+                    None => {
+                        match v1_op {
+                            V1Op::Describe => execute(Op::Describe, &body, &ctx),
+                            V1Op::Get => execute(Op::Get, &body, &ctx),
+                            V1Op::Search => execute(Op::Search, &body, &ctx),
+                            V1Op::Around => execute(Op::Around, &body, &ctx),
+                            V1Op::Aggregate => execute(Op::Aggregate, &body, &ctx),
+                            V1Op::Log => execute(Op::Log, &body, &ctx),
+                            V1Op::Render => crate::render::RenderRequest::parse(&body)
+                                .map_err(Failure::from)
+                                .and_then(|req| crate::render::render(&ctx, &req)),
+                            V1Op::Fn => execute(Op::Fn, &body, &ctx),
+                            V1Op::ActionList => ListActionsRequest::parse(&body)
+                                .map_err(Failure::from)
+                                .and_then(|req| list_actions(&ctx, &req)),
+                            V1Op::ActionValidate => take_role(body)
+                                .map_err(Failure::from)
+                                .and_then(|(bytes, body_role)| {
+                                    let mut call_ctx = ctx.clone();
+                                    call_ctx.role = body_role.or(call_ctx.role);
+                                    let req = ValidateActionRequest::parse(&bytes)?;
+                                    validate_action(&call_ctx, &req)
+                                }),
+                            V1Op::ActionApply => take_role(body).map_err(Failure::from).and_then(
+                                |(bytes, body_role)| {
+                                    let mut call_ctx = ctx.clone();
+                                    call_ctx.role = body_role.or(call_ctx.role);
+                                    let req = ApplyActionRequest::parse(&bytes)?;
+                                    apply_action(&call_ctx, &req)
+                                },
+                            ),
+                        }
+                    }
+                };
             let outcome = render(result, now);
             let response = match outcome.code {
                 0 => {
@@ -1090,6 +1152,42 @@ fn process_connection(
                 capture.finish(request, &response.body, outcome.code, name);
             }
             Some(response)
+        }
+    }
+}
+
+/// One `/v1` request on the second store core under `dir`
+/// (`specs/ont/serve.md` R16): the reads and `/v1/fn` through
+/// `cli::execute_sql_served`, render through `sql::render`, the actions
+/// through their sql functions, validate and apply with the body's role
+/// over the header's. Each opens DIR and drops it before it answers.
+fn serve_v1_sql(op: V1Op, body: Vec<u8>, ctx: &Context, dir: &Path) -> Result<Answer, Failure> {
+    let read = |op: Op| execute_sql_served(op, &body, ctx, dir);
+    match op {
+        V1Op::Describe => read(Op::Describe),
+        V1Op::Get => read(Op::Get),
+        V1Op::Search => read(Op::Search),
+        V1Op::Around => read(Op::Around),
+        V1Op::Aggregate => read(Op::Aggregate),
+        V1Op::Log => read(Op::Log),
+        V1Op::Fn => read(Op::Fn),
+        V1Op::Render => crate::render::RenderRequest::parse(&body)
+            .map_err(Failure::from)
+            .and_then(|req| crate::sql::render(ctx, &req, dir)),
+        V1Op::ActionList => ListActionsRequest::parse(&body)
+            .map_err(Failure::from)
+            .and_then(|req| list_actions_sql(ctx, &req, dir)),
+        V1Op::ActionValidate => {
+            let (bytes, body_role) = take_role(body)?;
+            let mut call_ctx = ctx.clone();
+            call_ctx.role = body_role.or(call_ctx.role);
+            validate_action_sql(&call_ctx, &ValidateActionRequest::parse(&bytes)?, dir)
+        }
+        V1Op::ActionApply => {
+            let (bytes, body_role) = take_role(body)?;
+            let mut call_ctx = ctx.clone();
+            call_ctx.role = body_role.or(call_ctx.role);
+            apply_action_sql(&call_ctx, &ApplyActionRequest::parse(&bytes)?, dir)
         }
     }
 }

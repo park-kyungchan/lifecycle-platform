@@ -182,7 +182,7 @@ fn read_aggregate(
         metrics: vec![Metric::Count],
         sql: false,
     };
-    read_plan(ctx, &plan, tx)
+    read_plan(ctx, &plan, tx, &Principal::bind(tx.schema_set())?)
 }
 
 /// The calendar unit of a date bucket (`specs/ont/read-sql.md` R15).
@@ -298,13 +298,15 @@ struct Acc {
     best: Option<Value>,
 }
 
+/// The aggregation over `tx`, admitted by `principal`: `Principal::bind` on
+/// the present core, the read's binding on the second (`read-sql.md` R35).
 pub(crate) fn read_plan(
     ctx: &Context,
     plan: &Plan<'_>,
     tx: &dyn AroundSource,
+    principal: &Principal,
 ) -> Result<Answer, Failure> {
     let set = tx.schema_set();
-    let principal = Principal::bind(set)?;
     let schema = set
         .schema_of(plan.object_type)
         .ok_or_else(|| Refusal::new("unavailable"))?;
@@ -478,7 +480,7 @@ pub(crate) fn read_plan(
     let mut oldest: Option<u64> = None;
     let mut stale_sources = BTreeSet::new();
     let condition = search::candidate_condition(plan.filter, &used);
-    let scopes = search::read_scopes(&principal, plan.object_type);
+    let scopes = search::read_scopes(principal, plan.object_type);
     let mut after = None;
     let mut used_unresolved = false;
     loop {

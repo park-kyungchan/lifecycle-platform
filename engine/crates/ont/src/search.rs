@@ -553,7 +553,14 @@ pub fn search(ctx: &Context, req: &SearchRequest) -> Result<Answer, Failure> {
         Some(n) => n,
     } as usize;
     let mut store = open_store(&ctx.store, false)?;
-    st!(store.read_schema(|tx| read_search(ctx, req, limit, SCAN_LIMIT, tx)))
+    st!(store.read_schema(|tx| read_search(
+        ctx,
+        req,
+        limit,
+        SCAN_LIMIT,
+        tx,
+        &Principal::bind(tx.schema_set())?
+    )))
 }
 
 pub(crate) fn read_search(
@@ -562,8 +569,9 @@ pub(crate) fn read_search(
     limit: usize,
     scan_limit: usize,
     tx: &dyn AroundSource,
+    principal: &Principal,
 ) -> Result<Answer, Failure> {
-    read_search_selected(ctx, req, None, limit, scan_limit, tx)
+    read_search_selected(ctx, req, None, limit, scan_limit, tx, principal)
 }
 
 /// `read_search` with the `select` of the second store core
@@ -576,14 +584,14 @@ pub(crate) fn read_search_selected(
     limit: usize,
     scan_limit: usize,
     tx: &dyn AroundSource,
+    principal: &Principal,
 ) -> Result<Answer, Failure> {
     let set = tx.schema_set();
-    let principal = Principal::bind(set)?;
     let revision = principal.revision()?;
     if set.schema_of(&req.object_type).is_none()
         && let Some(schema) = set.schema_of_interface(&req.object_type)
     {
-        return read_interface_search(ctx, req, select, limit, scan_limit, tx, &principal, schema);
+        return read_interface_search(ctx, req, select, limit, scan_limit, tx, principal, schema);
     }
     // A type that does not exist and one the principal may not read look the
     // same, before anything else about the request is judged.
@@ -646,7 +654,7 @@ pub(crate) fn read_search_selected(
     let more = page.scan(
         &req.object_type,
         after,
-        &read_scopes(&principal, &req.object_type),
+        &read_scopes(principal, &req.object_type),
     )?;
     let continuation = more
         .then(|| {

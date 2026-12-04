@@ -86,7 +86,9 @@ fn hidden_101_history_is_unavailable_without_count_before_admission() {
                 op: None,
                 id: id(key),
             };
-            let render = |key| crate::cli::render(read_get(&ctx, &request(key), &probe), 10);
+            let principal = crate::principal::Principal::bind(tx.schema_set()).unwrap();
+            let render =
+                |key| crate::cli::render(read_get(&ctx, &request(key), &probe, &principal), 10);
             let hidden = render("hidden");
             assert_eq!(
                 probe.history_reads.get(),

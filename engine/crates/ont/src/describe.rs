@@ -49,7 +49,7 @@ pub fn describe(ctx: &Context, req: &DescribeRequest) -> Result<Answer, Failure>
     let mut store = open_store(&ctx.store, false)?;
     let provenance = st!(store.schema_provenance());
     let set = st!(store.schema_set()).clone();
-    read_describe(req, &set, &provenance, None, false)
+    read_describe(req, &set, &provenance, None, false, &Principal::bind(&set)?)
 }
 
 /// Whether an action type has a rule that edits `ty`: a rule that creates,
@@ -84,11 +84,11 @@ pub(crate) fn read_describe(
     provenance: &BTreeMap<String, InstallProvenance>,
     about: Option<&str>,
     names: bool,
+    principal: &Principal,
 ) -> Result<Answer, Failure> {
     // `about` filters the types, interfaces, links and views as
     // `object_type` does.
     let filter = req.object_type.as_deref().or(about);
-    let principal = Principal::bind(set)?;
     let view = principal.view();
     let listed = view.domains();
     if let Some(domain) = &req.domain

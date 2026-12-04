@@ -122,6 +122,11 @@ pub struct Context {
     /// Local calls and external library callers leave this `None` and read
     /// `principal::engine_identity()` from the kernel.
     pub(crate) peer_identity: Option<crate::principal::EngineIdentity>,
+    /// The MCP server's role (`ONT_ROLE`, or `X-Ont-Role` over `ont serve`)
+    /// when a tool call on the second store core gave its own `role`
+    /// (`specs/ont/mcp.md` R22): the claimed role must equal it. `None`
+    /// everywhere else; `Context::new` leaves it `None`.
+    pub(crate) server_role: Option<Option<String>>,
 }
 thread_local! {
     static TEST_SNAPSHOT_BOUNDS: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
@@ -152,6 +157,7 @@ impl Context {
             snapshot_max_heads: max,
             read_only: false,
             peer_identity: None,
+            server_role: None,
         }
     }
     /// The identity of this call: the peer identity authenticated by

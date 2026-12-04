@@ -15,6 +15,7 @@ use crate::aggregate::{Bucket, GroupKey, MAX_GROUP_KEYS, Metric, Plan};
 use crate::around::{AroundRequest, AroundSource, MAX_HOPS};
 use crate::describe::DescribeRequest;
 use crate::get::{GetRequest, GetSource};
+use crate::principal::GrantView;
 use crate::refusal::store_err;
 use crate::render::RenderRequest;
 use crate::search::{self, DEFAULT_LIMIT, Filter, MAX_LIMIT, SCAN_LIMIT, SearchRequest};
@@ -299,6 +300,57 @@ pub(crate) fn open(dir: &Path) -> Result<Store, Failure> {
     }
 }
 
+/// The resolved role of a read on this core (R35): none when the call
+/// claims no role or none of `domains` is role-checked, and then no file is
+/// read; else the claimed role within the bound of `action.md` R14
+/// (`invalid_request` at `/role`), admitted for the call's principal (the
+/// peer's on `ont serve`) by `DIR/roles.json`, resolved on the first
+/// role-checked schema of `domains` (`action.md` R112). Nothing is recorded.
+pub(crate) fn read_role(
+    ctx: &Context,
+    dir: &Path,
+    domains: &[&Schema],
+) -> Result<Option<String>, Failure> {
+    let Some(role) = ctx.role.as_deref() else {
+        return Ok(None);
+    };
+    let Some(first) = domains.iter().find(|s| crate::principal::role_checked(s)) else {
+        return Ok(None);
+    };
+    if !crate::action::valid_actor_field(role) {
+        return Err(crate::action::invalid_actor_field("/role").into());
+    }
+    let identity = ctx.identity()?;
+    let roles_file = dir.join(crate::principal::ROLES_FILE);
+    let resolver =
+        crate::principal::RoleResolver::new(&roles_file, &identity.principal, Some(role));
+    Ok(resolver.resolve(first)?.map(str::to_string))
+}
+
+/// The binding of a read on this core (R35): `Principal::bind_read` with the
+/// role [`read_role`] resolves on `domains`, the schemas the request reads
+/// (R4, R24; for describe, log and `action list` the one of `domain` when
+/// installed, else every one). It runs after the open and the find, before
+/// any snapshot.
+pub(crate) fn read_principal(
+    ctx: &Context,
+    dir: &Path,
+    set: &SchemaSet,
+    domains: &[&Schema],
+) -> Result<crate::principal::Principal, Failure> {
+    let role = read_role(ctx, dir, domains)?;
+    crate::principal::Principal::bind_read(set, role.as_deref())
+}
+
+/// The schemas a read of every domain, or of the one `domain` names when
+/// it is installed, binds its role on (R35).
+pub(crate) fn domain_schemas<'s>(set: &'s SchemaSet, domain: Option<&str>) -> Vec<&'s Schema> {
+    match domain.and_then(|d| set.schema(d)) {
+        Some(schema) => vec![schema],
+        None => set.pins().keys().filter_map(|d| set.schema(d)).collect(),
+    }
+}
+
 /// The snapshot of the domain whose schema declares the requested name; none
 /// for a name no installed schema declares (R4).
 #[track_caller]
@@ -328,7 +380,9 @@ pub(crate) fn get(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, F
     check_select_form(req.select.as_deref())?;
     let store = open(dir)?;
     let set = store.schema_set();
-    let opened = snapshot(&store, set.schema_of(&req.id.object_type))?;
+    let schema = set.schema_of(&req.id.object_type);
+    let principal = read_principal(ctx, dir, set, schema.as_slice())?;
+    let opened = snapshot(&store, schema)?;
     let source = SqlRead {
         set,
         source: opened
@@ -341,7 +395,7 @@ pub(crate) fn get(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, F
         op: req.op.clone(),
         id: req.id.clone(),
     };
-    let mut answer = crate::get::read_get(ctx, &get, &source)?;
+    let mut answer = crate::get::read_get(ctx, &get, &source, &principal)?;
     if let Some(names) = req.select.as_deref() {
         search::check_select(Some(names), |name| {
             set.properties(&req.id.object_type)
@@ -390,6 +444,7 @@ pub(crate) fn search(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer
     let schema = set
         .schema_of(&req.object_type)
         .or_else(|| set.schema_of_interface(&req.object_type));
+    let principal = read_principal(ctx, dir, set, schema.as_slice())?;
     let opened = snapshot(&store, schema)?;
     let source = SqlRead {
         set,
@@ -414,8 +469,15 @@ pub(crate) fn search(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer
         limit: given,
         continuation,
     };
-    match search::read_search_selected(ctx, &search, select.as_deref(), limit, SCAN_LIMIT, &source)
-    {
+    match search::read_search_selected(
+        ctx,
+        &search,
+        select.as_deref(),
+        limit,
+        SCAN_LIMIT,
+        &source,
+        &principal,
+    ) {
         Err(Failure::Refused(r)) if r.code == "result_too_large" => {
             let ranges = search::range_leaves(search.filter.as_ref());
             if ranges.is_empty() {
@@ -433,6 +495,7 @@ pub(crate) fn search(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer
                     ranges,
                     used,
                 },
+                &principal,
             )
         }
         answered => answered,
@@ -458,6 +521,7 @@ pub(crate) fn around(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer
     let schema = set
         .schema_of(&req.from.object_type)
         .or_else(|| set.schema_of_interface(&req.from.object_type));
+    let principal = read_principal(ctx, dir, set, schema.as_slice())?;
     let opened = snapshot(&store, schema)?;
     let source = SqlRead {
         set,
@@ -467,7 +531,7 @@ pub(crate) fn around(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer
         null_rule: false,
         window: MAX_HISTORY_OBSERVATIONS,
     };
-    crate::around::read_around(ctx, &req, &source)
+    crate::around::read_around(ctx, &req, &source, &principal)
 }
 
 /// The aggregate request of the SQL core (R13): `AggregateRequest`'s
@@ -570,7 +634,9 @@ pub(crate) fn aggregate(ctx: &Context, request: &[u8], dir: &Path) -> Result<Ans
     }
     let store = open(dir)?;
     let set = store.schema_set();
-    let opened = snapshot(&store, set.schema_of(&req.object_type))?;
+    let schema = set.schema_of(&req.object_type);
+    let principal = read_principal(ctx, dir, set, schema.as_slice())?;
+    let opened = snapshot(&store, schema)?;
     let source = SqlRead {
         set,
         source: opened
@@ -586,7 +652,7 @@ pub(crate) fn aggregate(ctx: &Context, request: &[u8], dir: &Path) -> Result<Ans
         metrics,
         sql: true,
     };
-    crate::aggregate::read_plan(ctx, &plan, &source)
+    crate::aggregate::read_plan(ctx, &plan, &source, &principal)
 }
 
 /// The log request of the SQL core (R17): `LogRequest`'s members and
@@ -622,7 +688,7 @@ struct SqlLogRequest {
 
 /// `log` (R17 to R22): applied rows from the `action_log` of each domain
 /// file, refused rows from `DIR/refusals.jsonl`.
-pub(crate) fn log(_ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, Failure> {
+pub(crate) fn log(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, Failure> {
     let req: SqlLogRequest = crate::cli::parse_request(request)?;
     let SqlLogRequest {
         outcome,
@@ -654,7 +720,7 @@ pub(crate) fn log(_ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, 
         domain,
         basis: basis.unwrap_or(false),
     };
-    crate::log::read_log_sql(&log, &additions, dir, || open(dir))
+    crate::log::read_log_sql(ctx, &log, &additions, dir, || open(dir))
 }
 
 /// `render` (R24): the view's schema is the first, in pin order, whose
@@ -668,6 +734,7 @@ pub(crate) fn render(ctx: &Context, req: &RenderRequest, dir: &Path) -> Result<A
         .keys()
         .filter_map(|d| set.schema(d))
         .find(|s| s.views.contains_key(&req.view));
+    let principal = read_principal(ctx, dir, set, schema.as_slice())?;
     let opened = snapshot(&store, schema)?;
     let source = SqlRead {
         set,
@@ -677,7 +744,7 @@ pub(crate) fn render(ctx: &Context, req: &RenderRequest, dir: &Path) -> Result<A
         null_rule: false,
         window: MAX_HISTORY_OBSERVATIONS,
     };
-    crate::render::read_render(ctx, req, &source)
+    crate::render::read_render(ctx, req, &source, &principal)
 }
 
 /// The describe request of the SQL core (R26): `DescribeRequest`'s members
@@ -716,7 +783,6 @@ fn sqlite_err(e: ont_sql::rusqlite::Error) -> Failure {
 /// `describe` (R26 to R28): the request is checked before the open; the
 /// provenance is each domain's latest install, read in its own snapshot.
 pub(crate) fn describe(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, Failure> {
-    let _ = ctx;
     let req: SqlDescribeRequest = crate::cli::parse_request(request)?;
     if req.op.as_deref().is_some_and(|op| op != "describe") {
         return Err(
@@ -732,6 +798,12 @@ pub(crate) fn describe(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answ
         .into());
     }
     let store = open(dir)?;
+    let principal = read_principal(
+        ctx,
+        dir,
+        store.schema_set(),
+        &domain_schemas(store.schema_set(), req.domain.as_deref()),
+    )?;
     let mut provenance = BTreeMap::new();
     for domain in store.domains() {
         let snapshot = match store.snapshot(domain) {
@@ -772,6 +844,7 @@ pub(crate) fn describe(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answ
         &provenance,
         about.as_deref(),
         names.unwrap_or(false),
+        &principal,
     )
 }
 
@@ -1500,8 +1573,14 @@ impl ActionSource for SqlActionRead<'_> {
         def: &FunctionDef,
         args: &BTreeMap<String, Value>,
         now: u64,
+        grants: &GrantView,
     ) -> Result<Value, Failure> {
         let snapshot = self.snapshot(&schema.domain)?;
+        // The views the text reads, each read by a grant that applies
+        // (`specs/ont/fn.md` R40), before the SELECT runs.
+        let types = ont_sql::types_read(snapshot.connection(), schema, def)
+            .map_err(crate::function::select_refusal)?;
+        crate::function::select_granted(grants, schema, &types)?;
         let rows = ont_sql::run_select(snapshot.connection(), schema, def, args, now);
         crate::function::sql_function_answer(schema, def, rows).map_err(Failure::from)
     }
@@ -1671,10 +1750,16 @@ impl ActionSource for SqlActionTx<'_, '_> {
         def: &FunctionDef,
         args: &BTreeMap<String, Value>,
         now: u64,
+        grants: &GrantView,
     ) -> Result<Value, Failure> {
         if schema.domain != self.domain {
             return Err(Failure::Internal(internal!("store_failure")));
         }
+        // The views the text reads, each read by a grant that applies
+        // (`specs/ont/fn.md` R40), before the SELECT runs.
+        let types = ont_sql::types_read(DomainRead::connection(&*self.w), schema, def)
+            .map_err(crate::function::select_refusal)?;
+        crate::function::select_granted(grants, schema, &types)?;
         let rows = ont_sql::run_select(DomainRead::connection(&*self.w), schema, def, args, now);
         crate::function::sql_function_answer(schema, def, rows).map_err(Failure::from)
     }

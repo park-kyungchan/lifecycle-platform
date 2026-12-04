@@ -50,7 +50,7 @@ fn not_found() -> Failure {
 
 pub fn get(ctx: &Context, req: &GetRequest) -> Result<Answer, Failure> {
     let mut store = open_store(&ctx.store, false)?;
-    st!(store.read_schema(|tx| read_get(ctx, req, tx)))
+    st!(store.read_schema(|tx| read_get(ctx, req, tx, &Principal::bind(tx.schema_set())?)))
 }
 // Keep admission and the metadata count/load boundary observable in tests;
 // the second store core reads through it too (`crate::sql`).
@@ -70,13 +70,15 @@ impl GetSource for SchemaRead<'_> {
         self.history(id)
     }
 }
+/// The get over `tx`, admitted by `principal`: `Principal::bind` on the
+/// present core, the read's binding on the second (`read-sql.md` R35).
 pub(crate) fn read_get(
     ctx: &Context,
     req: &GetRequest,
     tx: &dyn GetSource,
+    principal: &Principal,
 ) -> Result<Answer, Failure> {
     let set = tx.schema_set();
-    let principal = Principal::bind(set)?;
     let admission = principal
         .authority()
         .admit(principal.session())
