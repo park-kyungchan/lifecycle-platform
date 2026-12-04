@@ -2166,6 +2166,244 @@ fn r18_the_engine_workspace_is_fetched_too() {
     );
 }
 
+/// A fake `bun` of the PC: appends to `cargo-calls` (so the order with the cargo steps and the
+/// command shows) its arguments, its `BUN_INSTALL_CACHE_DIR` and the sorted regular files of its
+/// copy, the last argument with `/tmp/` read as the call's temporary directory; writes to both
+/// outputs; fails with `bun-fails`.
+const FAKE_BUN: &str = r#"#!/bin/sh
+pc=@PC@
+for last; do :; done
+t=$(ls "$pc/work/tmp" | grep -v '\.in$')
+copy=$pc/work/tmp/$t/${last#/tmp/}
+{
+  echo "bun $*"
+  echo "bun env ${BUN_INSTALL_CACHE_DIR-unset}"
+  printf 'bun files'
+  (cd "$copy" && find . -type f | sed 's#^\./##' | LC_ALL=C sort) | while IFS= read -r f; do printf ' %s' "$f"; done
+  echo
+} >> "$pc/cargo-calls"
+echo bun-out; echo bun-err >&2
+[ ! -e "$pc/bun-fails" ] || exit 1
+exit 0
+"#;
+
+/// The stand-in `bwrap` behind a wrapper that notes each call's arguments, one line, in `bwrap-calls`.
+fn logged_bwrap(w: &World) {
+    write(
+        &w.p("pc/stand-in/bwrap"),
+        &BWRAP.replace("@PC@", &w.s("pc")),
+        0o755,
+    );
+    let wrapper = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nexec {} \"$@\"\n",
+        w.s("pc/bwrap-calls"),
+        w.s("pc/stand-in/bwrap")
+    );
+    write(&w.p("pc/bin/bwrap"), &wrapper, 0o755);
+}
+
+// spec: specs/ap/check.md#R18
+#[test]
+fn r18_bun_locks_are_fetched_before_the_command() {
+    let w = World::new();
+    logged_bwrap(&w);
+    let d = w.dir();
+    let tree = w.tree();
+    let tree = tree.to_str().unwrap().to_owned();
+    let work = w.s("pc/work");
+    let target = format!("{work}/targets/{}", w.key(&w.repo));
+    let cache = format!("{work}/bun-cache");
+    write(
+        &w.p("pc/bin/cargo"),
+        &FAKE_CARGO.replace("@PC@", &w.s("pc")),
+        0o755,
+    );
+    write(
+        &w.p("pc/bin/bun"),
+        &FAKE_BUN.replace("@PC@", &w.s("pc")),
+        0o755,
+    );
+    write(&w.repo.join("Cargo.toml"), "[workspace]\n", 0o644);
+    write(&w.repo.join("Cargo.lock"), "version = 4\n", 0o644);
+    // The root's lock, a file: tarball inside its directory, and what reaches no step.
+    write(&w.repo.join("bun.lock"), "{}\n", 0o644);
+    write(
+        &w.repo.join("package.json"),
+        r#"{"dependencies":{"tiny":"file:releases/tiny-1.0.0.tgz"}}"#,
+        0o644,
+    );
+    write(&w.repo.join("releases/tiny-1.0.0.tgz"), "tgz\n", 0o644);
+    write(&w.repo.join("bunfig.toml"), "[install]\n", 0o644);
+    write(&w.repo.join(".npmrc"), "registry=x\n", 0o644);
+    write(&w.repo.join("apps/web/bun.lock"), "{}\n", 0o644);
+    write(&w.repo.join("apps/web/package.json"), "{}\n", 0o644);
+    write(&w.repo.join("apps/web/src/package.json"), "{}\n", 0o644);
+    // A link: dependency outside its lock's directory: no step for that lock.
+    write(&w.repo.join("other/bun.lock"), "{}\n", 0o644);
+    write(
+        &w.repo.join("other/package.json"),
+        r#"{"dependencies":{"y":"link:../shared"}}"#,
+        0o644,
+    );
+    // Locks under node_modules, imported or target, and a linked lock: none of them is fetched.
+    write(&w.repo.join("node_modules/q/bun.lock"), "{}\n", 0o644);
+    write(&w.repo.join("node_modules/q/package.json"), "{}\n", 0o644);
+    write(&w.repo.join("imported/x/bun.lock"), "{}\n", 0o644);
+    write(&w.repo.join("target/bun.lock"), "{}\n", 0o644);
+    write(&w.repo.join("sub/real.lock"), "{}\n", 0o644);
+    std::os::unix::fs::symlink("real.lock", w.repo.join("sub/bun.lock")).unwrap();
+    let calls = || {
+        let c = fs::read_to_string(w.p("pc/cargo-calls")).unwrap_or_default();
+        let _ = fs::remove_file(w.p("pc/cargo-calls"));
+        lines(c.as_bytes())
+    };
+    let bwrap_calls = || {
+        let c = fs::read_to_string(w.p("pc/bwrap-calls")).unwrap_or_default();
+        let _ = fs::remove_file(w.p("pc/bwrap-calls"));
+        lines(c.as_bytes())
+    };
+    let command = [
+        "--",
+        "sh",
+        "-c",
+        "echo \"command $PWD\" >> \"$1/cargo-calls\"; echo \"ran ${CARGO_NET_OFFLINE-unset} ${CARGO_TARGET_DIR-unset}\"",
+        "x",
+    ];
+    let pc = w.s("pc");
+    let args = [&[d.as_str()][..], &command, &[pc.as_str()]].concat();
+    let out = w.ap(&args);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let r = w.records().pop().unwrap();
+    assert_eq!(
+        (r["host"].as_str(), &r["reason"]),
+        (Some("pc"), &Value::Null)
+    );
+    assert_eq!(
+        lines(&out.stdout),
+        [format!("ran true {target}")],
+        "{out:?}"
+    );
+    let err = lines(&out.stderr);
+    for l in [
+        "bun-out",
+        "bun-err",
+        "check: pc: bun fetch other: dependency outside",
+    ] {
+        assert!(err.contains(&l.to_owned()), "{l}: {out:?}");
+    }
+    // The cargo step, then one step per lock in the byte order of its path, then the command.
+    let c = calls();
+    assert_eq!(c.len(), 10, "{c:?}");
+    assert!(c[0].starts_with("dir "), "{c:?}");
+    assert_eq!(
+        c[1..],
+        [
+            format!("args fetch --locked --manifest-path {tree}/Cargo.toml"),
+            format!("env {work}/cargo-home unset unset"),
+            "bun install --frozen-lockfile --ignore-scripts --cwd /tmp/bun/1".to_owned(),
+            format!("bun env {cache}"),
+            "bun files bun.lock package.json src/package.json".to_owned(),
+            "bun install --frozen-lockfile --ignore-scripts --cwd /tmp/bun/2".to_owned(),
+            format!("bun env {cache}"),
+            "bun files apps/web/package.json apps/web/src/package.json bun.lock other/package.json package.json releases/tiny-1.0.0.tgz".to_owned(),
+            format!("command {tree}"),
+        ],
+        "{c:?}"
+    );
+    // Each bun step: the network on, the tree read-only, the bun cache writable, no cargo home.
+    let b = bwrap_calls();
+    let steps: Vec<&String> = b
+        .iter()
+        .filter(|l| l.contains("install --frozen-lockfile"))
+        .collect();
+    assert_eq!(steps.len(), 2, "{b:?}");
+    for l in steps {
+        for part in [
+            format!(" --bind {cache} {cache}"),
+            format!(" --ro-bind {tree} {tree}"),
+            " --remount-ro /".to_owned(),
+            " --chdir /tmp".to_owned(),
+        ] {
+            assert!(l.contains(&part), "{part}: {l}");
+        }
+        assert!(!l.contains(" --unshare-net"), "{l}");
+        assert!(!l.contains(&format!(" --bind {work}/cargo-home")), "{l}");
+    }
+    assert_eq!(fs::read_dir(w.p("pc/work/tmp")).unwrap().count(), 0);
+    // A bun step that fails says so, and the command still runs on the PC.
+    write(&w.p("pc/bun-fails"), "", 0o644);
+    let out = w.ap(&args);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let r = w.records().pop().unwrap();
+    assert_eq!(
+        (r["host"].as_str(), &r["reason"]),
+        (Some("pc"), &Value::Null)
+    );
+    let err = lines(&out.stderr);
+    for l in [
+        "check: pc: bun fetch apps/web: exit 1",
+        "check: pc: bun fetch .: exit 1",
+    ] {
+        assert!(err.contains(&l.to_owned()), "{l}: {out:?}");
+    }
+    assert_eq!(calls().last().unwrap(), &format!("command {tree}"));
+    fs::remove_file(w.p("pc/bun-fails")).unwrap();
+    // Without bun, no bun step.
+    fs::rename(w.p("pc/bin/bun"), w.p("pc/bun-away")).unwrap();
+    let out = w.ap(&args);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let c = calls();
+    assert_eq!(c.len(), 4, "{c:?}");
+    assert_eq!(c[3], format!("command {tree}"));
+    assert!(!c.iter().any(|l| l.starts_with("bun")), "{c:?}");
+}
+
+// spec: specs/ap/check.md#R8
+// spec: specs/ap/check.md#R18
+#[test]
+fn r18_the_command_installs_from_the_bun_cache_offline() {
+    let w = World::new();
+    logged_bwrap(&w);
+    let d = w.dir();
+    let work = w.s("pc/work");
+    let cache = format!("{work}/bun-cache");
+    let home = w.s("pc/home");
+    write(&w.p("pc/home/.bun/bin/bun"), "#!/bin/sh\nexit 0\n", 0o755);
+    write(
+        &w.p("pc/home/.profile"),
+        "export PATH=\"$HOME/.bun/bin:$PATH\"\n",
+        0o644,
+    );
+    let out = w.ap(&[
+        &d,
+        "--",
+        "sh",
+        "-c",
+        "echo \"bun ${BUN_INSTALL_CACHE_DIR-unset}\"",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let r = w.records().pop().unwrap();
+    assert_eq!(r["host"].as_str(), Some("pc"));
+    assert_eq!(lines(&out.stdout), [format!("bun {cache}")], "{out:?}");
+    assert!(Path::new(&cache).is_dir());
+    // The command's sandbox: the bun cache read-only and named, the account's bun shown.
+    let b = lines(&fs::read(w.p("pc/bwrap-calls")).unwrap());
+    let last = b.last().unwrap();
+    assert!(last.contains(" --unshare-net"), "{last}");
+    for part in [
+        format!(" --ro-bind {cache} {cache}"),
+        format!(" --setenv BUN_INSTALL_CACHE_DIR {cache}"),
+        format!(" --ro-bind {home}/.bun/bin/bun {home}/.bun/bin/bun"),
+    ] {
+        assert!(last.contains(&part), "{part}: {last}");
+    }
+    assert!(!last.contains(&format!(" --bind {cache}")), "{last}");
+    assert!(
+        !b.iter().any(|l| l.contains("install --frozen-lockfile")),
+        "{b:?}"
+    );
+}
+
 /// A fake `ont` of the PC's account: notes its arguments, fails with `ont-fails`, else prints the
 /// file `ont-version`.
 const FAKE_ONT: &str = r#"#!/bin/sh
