@@ -870,20 +870,23 @@ impl Pass {
         Ok(json!({"closed": closed, "kept": kept, "left": runs.len() - tried}))
     }
 
-    /// The writers (R24): every draft unit of a horizon that has no page and a write set, by
-    /// `added_at`, then key, started up to `pages` in flight; the answer's member `pages` (R25).
+    /// The writers (R24): every draft unit of a horizon whose page is `none`, or `written` with a
+    /// file `started`, and with a write set, by `added_at`, then key, started up to `pages` in
+    /// flight, once per revision; the answer's member `pages` (R25).
     fn writers(&mut self, s: &mut impl System, pages: &Path) -> Result<Value, Failure> {
         let all = vec![json!({"in": ["state", ["draft"]]})];
         let drafts = store::at(store::search(s, self.store(), "unit", all), "units")?;
         // Only a draft that can be a candidate is read further (R24): a draft left out could never
-        // have page `none` with lane `objective`, a key of R6's form and a write set.
+        // have page `none`, or `written` with a file `started`, with lane `objective`, a key of R6's
+        // form and a write set. The path is built only after the key's form is checked.
         let drafts: Vec<store::Found> = drafts
             .into_iter()
             .filter(|(key, f)| {
                 f["lane"] == "objective"
                     && key_form(key)
                     && f["write_set"].as_array().is_some_and(|w| !w.is_empty())
-                    && !f["acceptance"].as_array().is_some_and(|a| !a.is_empty())
+                    && (!f["acceptance"].as_array().is_some_and(|a| !a.is_empty())
+                        || marked(pages, key))
             })
             .collect();
         let mut reads = Reads::default();
@@ -903,7 +906,12 @@ impl Pass {
                 let written =
                     f.is_some_and(|f| f["write_set"].as_array().is_some_and(|w| !w.is_empty()));
                 let objective = f.is_some_and(|f| f["lane"] == "objective");
-                if h.page == "none" && written && objective && key_form(&h.key) {
+                // An accepted page is never a candidate; a written one only with a file `started`.
+                if key_form(&h.key)
+                    && written
+                    && objective
+                    && (h.page == "none" || (h.page == "written" && marked(pages, &h.key)))
+                {
                     candidates.push((h.added_at, h.key));
                 }
             }
@@ -931,10 +939,30 @@ impl Pass {
                 continue;
             }
             let home = pages.join(key);
-            if home.join("started").symlink_metadata().is_ok() {
+            // The file `started`: absent, or its text; an entry not read so is not restarted.
+            let Ok(held) = started_text(&home) else {
                 not_restarted.push(key.clone());
                 continue;
-            }
+            };
+            // A file with text: the unit's revision now, by one `ont get`; an empty file costs none.
+            let revision = match held.as_deref() {
+                None => None,
+                Some("") => {
+                    not_restarted.push(key.clone());
+                    continue;
+                }
+                Some(text) => {
+                    let read = store::at(store::head(s, self.store(), "unit", key), "unit")?;
+                    let Some((revision, u)) = read.filter(|(_, u)| u["state"] == "draft") else {
+                        continue;
+                    };
+                    if text == revision {
+                        not_restarted.push(key.clone());
+                        continue;
+                    }
+                    Some(revision)
+                }
+            };
             let n = flying + started.len();
             if n >= self.work.pages {
                 waiting.push(
@@ -942,26 +970,38 @@ impl Pass {
                 );
                 continue;
             }
-            let mut dirs = std::fs::DirBuilder::new();
-            dirs.recursive(true).mode(0o700);
-            let made =
-                dirs.create(&home).is_ok() && home.symlink_metadata().is_ok_and(|m| m.is_dir());
-            if !made {
-                return Err(fail("io_error", "started", json!(key)));
-            }
             let path = home.join("started");
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true).mode(0o600);
-            options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
-            options
-                .open(&path)
-                .map_err(|_| fail("io_error", "started", json!(key)))?;
+            match &revision {
+                // No file yet: `<pages>/<key>` made, and `started` made new and empty.
+                None => {
+                    let mut dirs = std::fs::DirBuilder::new();
+                    dirs.recursive(true).mode(0o700);
+                    let made = dirs.create(&home).is_ok()
+                        && home.symlink_metadata().is_ok_and(|m| m.is_dir());
+                    if !made {
+                        return Err(fail("io_error", "started", json!(key)));
+                    }
+                    let mut options = std::fs::OpenOptions::new();
+                    options.write(true).create_new(true).mode(0o600);
+                    options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+                    options
+                        .open(&path)
+                        .map_err(|_| fail("io_error", "started", json!(key)))?;
+                }
+                // Another revision: the unit's revision written first, by a write and a rename.
+                Some(revision) => replace_started(&home, revision)
+                    .map_err(|_| fail("io_error", "started", json!(key)))?,
+            }
             let argv = self.command(s, key, true);
             let called = s.call("systemd-run", &argv, &Value::Null, 60_000);
             if called.is_ok_and(|r| r.success) {
                 started.push(key.clone());
             } else {
-                let _ = std::fs::remove_file(&path);
+                // No start: the file as it was before the pass.
+                let _ = match &held {
+                    None => std::fs::remove_file(&path),
+                    Some(text) => replace_started(&home, text),
+                };
                 waiting.push(json!({"unit": key, "waits_on": "start failed"}));
             }
         }
@@ -1283,6 +1323,60 @@ fn this_ap() -> String {
     path.strip_suffix(" (deleted)").unwrap_or(&path).to_owned()
 }
 
+/// Whether `<pages>/<key>/started` has an entry, tested without following a link (R24). `key` has
+/// R6's form.
+fn marked(pages: &Path, key: &str) -> bool {
+    pages.join(key).join("started").symlink_metadata().is_ok()
+}
+/// The most bytes of a writer's file `started` that the pass reads (R24).
+const STARTED_MAX: u64 = 1024;
+/// The text of `<home>/started` as the pass reads it (R24): `None` when `<home>` or its file is
+/// absent; an error when `<home>` is no directory or a link, or the file cannot be read (a link, not
+/// a regular file, over 1,024 bytes, not UTF-8).
+fn started_text(home: &Path) -> Result<Option<String>, ()> {
+    match home.symlink_metadata() {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Ok(m) if m.is_dir() => {}
+        _ => return Err(()),
+    }
+    let path = home.join("started");
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Ok(m) if m.is_file() => {}
+        _ => return Err(()),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+    options.custom_flags(flags.bits() as i32);
+    let file = options.open(&path).map_err(|_| ())?;
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Err(());
+    }
+    let mut bytes = vec![];
+    file.take(STARTED_MAX + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ())?;
+    if bytes.len() as u64 > STARTED_MAX {
+        return Err(());
+    }
+    String::from_utf8(bytes).map(Some).map_err(|_| ())
+}
+/// `<home>/started` replaced with `text` (R24): a leftover `started.new` removed (no link followed),
+/// `started.new` made new (mode 0600, never through a link) with the text's bytes, and renamed over
+/// `started`.
+fn replace_started(home: &Path, text: &str) -> std::io::Result<()> {
+    let new = home.join("started.new");
+    match std::fs::remove_file(&new) {
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true).mode(0o600);
+    options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    options.open(&new)?.write_all(text.as_bytes())?;
+    std::fs::rename(&new, home.join("started"))
+}
 /// One unit of a horizon (R23).
 pub struct Horizon {
     pub key: String,

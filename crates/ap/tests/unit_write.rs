@@ -867,6 +867,63 @@ fn r3_the_unit_is_a_draft_with_a_write_set() {
     );
 }
 
+/// The text of the file `started` of `u1`, which is a regular file of mode 0600, with no
+/// `started.new` beside it.
+fn started_text(f: &F) -> String {
+    let path = f.home().join("started");
+    let m = std::fs::symlink_metadata(&path).unwrap();
+    assert!(m.is_file());
+    assert_eq!(m.permissions().mode() & 0o777, 0o600);
+    assert!(std::fs::symlink_metadata(f.home().join("started.new")).is_err());
+    std::fs::read_to_string(path).unwrap()
+}
+
+// spec: specs/ap/unit-write.md#R4
+#[test]
+fn r4_the_file_started_holds_the_revision_last_read() {
+    // Three amendments refused by R7: no read of R8, so the file holds R3's read from the first launch.
+    let refused = || [json!({"class": "plain"}), json!({"class": "plain"}), json!({"class": "plain"})];
+    // An old empty file.
+    let mut f = F::new();
+    let read = format!("r#{}", f.revisions[&k("unit", "u1")]);
+    std::fs::create_dir_all(f.home()).unwrap();
+    std::fs::write(f.home().join("started"), "").unwrap();
+    f.says(&refused());
+    let (v, _) = f.ok();
+    assert_eq!(v["end"], "refused", "{v}");
+    assert_eq!(started_text(&f), read);
+    // A link named `started`: replaced, its target unchanged.
+    let mut f = F::new();
+    let read = format!("r#{}", f.revisions[&k("unit", "u1")]);
+    std::fs::create_dir_all(f.home()).unwrap();
+    let target = f.t.join("elsewhere");
+    std::fs::write(&target, "kept").unwrap();
+    symlink(&target, f.home().join("started")).unwrap();
+    f.says(&refused());
+    f.ok();
+    assert_eq!(started_text(&f), read);
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
+    // After an accepted amendment: the revision of the read after the amend.
+    let mut f = F::new();
+    let first = format!("r#{}", f.revisions[&k("unit", "u1")]);
+    f.says(&[F::good()]);
+    let (v, _) = f.ok();
+    assert_eq!(v["end"], "accept", "{v}");
+    let now = format!("r#{}", f.revisions[&k("unit", "u1")]);
+    assert_ne!(now, first);
+    assert_eq!(started_text(&f), now);
+    // A call refused `unit_changed` leaves the revision of the read that refused it.
+    let mut f = F::new();
+    let first = format!("r#{}", f.revisions[&k("unit", "u1")]);
+    f.amend_at_launch = Some("u1");
+    f.says(&[F::good()]);
+    let r = f.refusal();
+    assert_eq!(code(&r), ("unit_changed".into(), "unit".into()));
+    let now = format!("r#{}", f.revisions[&k("unit", "u1")]);
+    assert_ne!(now, first);
+    assert_eq!(started_text(&f), now);
+}
+
 // spec: specs/ap/unit-write.md#R4
 #[test]
 fn r4_the_lock_and_a_record_left_running() {

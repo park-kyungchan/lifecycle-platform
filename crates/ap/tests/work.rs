@@ -2137,6 +2137,191 @@ fn r24_the_writers_of_the_pages() {
     assert_eq!(w.refused(), ("invalid_input@policy".into(), 2));
 }
 
+/// The words after `<this ap>` of each `systemd-run` of a writer, joined.
+fn writes(w: &W) -> Vec<String> {
+    let runs = w.calls_of("systemd-run");
+    runs.iter()
+        .map(|a| {
+            let at = a.iter().position(|x| x == "--").unwrap();
+            a[at + 2..at + 5].join(" ")
+        })
+        .collect()
+}
+/// The text of the file `started` of the writer of `key`.
+fn started_of(w: &W, key: &str) -> String {
+    std::fs::read_to_string(w.dir.join("pages").join(key).join("started")).unwrap()
+}
+fn acceptance() -> Value {
+    json!({"acceptance": [{"check": "true", "kind": "invariant"}]})
+}
+
+// spec: specs/ap/work.md#R24
+#[test]
+fn r24_a_writer_is_started_again_once_for_a_new_revision() {
+    let mut w = W::new();
+    w.writers(2);
+    w.draft("c1", "i1", 1, &[], &["a/**"]);
+    let p = w.ok()["pages"].clone();
+    assert_eq!(keys(&p["started"]), ["c1"]);
+    // The call writes the revision it read (`specs/ap/unit-write.md` R4).
+    let at = w.dir.join("pages/c1/started");
+    std::fs::write(&at, w.revision("c1")).unwrap();
+    w.reset();
+    let p = w.ok()["pages"].clone();
+    assert_eq!(keys(&p["not_restarted"]), ["c1"]);
+    assert!(w.calls_of("systemd-run").is_empty());
+    // A written page and a new revision: one start, the file holding the new revision first.
+    w.set("c1", acceptance());
+    let before = started_of(&w, "c1");
+    assert_ne!(before, w.revision("c1"));
+    w.reset();
+    let p = w.ok()["pages"].clone();
+    assert_eq!(keys(&p["started"]), ["c1"]);
+    assert_eq!(writes(&w), ["unit write c1"]);
+    assert_eq!(started_of(&w, "c1"), w.revision("c1"));
+    assert!(!w.dir.join("pages/c1/started.new").exists());
+    w.reset();
+    let p = w.ok()["pages"].clone();
+    assert_eq!(keys(&p["not_restarted"]), ["c1"]);
+    assert!(w.calls_of("systemd-run").is_empty());
+    // An amendment of `wave` alone, and one of `implementer` alone, each restart it once.
+    for set in [
+        json!({"wave": 2}),
+        json!({"implementer": {"runtime": "claude", "model": "opus", "effort": "max"}}),
+    ] {
+        w.set("c1", set);
+        w.reset();
+        let p = w.ok()["pages"].clone();
+        assert_eq!(keys(&p["started"]), ["c1"]);
+        assert_eq!(writes(&w), ["unit write c1"]);
+        assert_eq!(started_of(&w, "c1"), w.revision("c1"));
+        w.reset();
+        let p = w.ok()["pages"].clone();
+        assert_eq!(keys(&p["not_restarted"]), ["c1"]);
+        assert!(w.calls_of("systemd-run").is_empty());
+    }
+    // A page `none` whose file holds an older revision is started.
+    let mut w = W::new();
+    w.writers(2);
+    w.draft("n1", "i1", 1, &[], &["a/**"]);
+    w.set("n1", json!({"wave": 1}));
+    std::fs::create_dir_all(w.dir.join("pages/n1")).unwrap();
+    std::fs::write(w.dir.join("pages/n1/started"), "r#1").unwrap();
+    let p = w.ok()["pages"].clone();
+    assert_eq!(keys(&p["started"]), ["n1"]);
+    assert_eq!(writes(&w), ["unit write n1"]);
+    assert_eq!(started_of(&w, "n1"), "r#2");
+    // A page whose look accepted it, with an older revision in its file, is no candidate.
+    let mut w = W::new();
+    w.writers(2);
+    w.draft("a1", "i1", 1, &[], &["a/**"]);
+    w.set("a1", acceptance());
+    w.accept_page("rv-a1", "a1");
+    std::fs::create_dir_all(w.dir.join("pages/a1")).unwrap();
+    std::fs::write(w.dir.join("pages/a1/started"), "r#1").unwrap();
+    let p = w.ok()["pages"].clone();
+    assert_eq!(
+        p,
+        json!({"started": [], "not_restarted": [], "waiting": [], "in_flight": []})
+    );
+    assert!(w.calls_of("systemd-run").is_empty());
+    assert_eq!(started_of(&w, "a1"), "r#1");
+}
+
+// spec: specs/ap/work.md#R24
+#[test]
+fn r24_a_written_page_with_an_empty_or_no_file_started_gets_no_writer() {
+    let mut w = W::new();
+    w.writers(8);
+    // A page written by hand: no file `started`.
+    w.draft("h1", "i1", 1, &[], &["a/**"]);
+    w.set("h1", acceptance());
+    // An empty file, with a page and without one.
+    w.draft("e1", "i1", 2, &[], &["a/**"]);
+    w.set("e1", acceptance());
+    w.draft("e2", "i1", 3, &[], &["a/**"]);
+    for key in ["e1", "e2"] {
+        std::fs::create_dir_all(w.dir.join("pages").join(key)).unwrap();
+        std::fs::write(w.dir.join("pages").join(key).join("started"), "").unwrap();
+    }
+    // A file `started` that is a link to a file holding another revision.
+    w.draft("l1", "i1", 4, &[], &["a/**"]);
+    w.set("l1", acceptance());
+    let target = w.dir.join("elsewhere-started");
+    std::fs::write(&target, "r#1").unwrap();
+    std::fs::create_dir_all(w.dir.join("pages/l1")).unwrap();
+    std::os::unix::fs::symlink(&target, w.dir.join("pages/l1/started")).unwrap();
+    // A `<pages>/<key>` that is a link to a directory whose `started` holds another revision.
+    w.draft("l2", "i1", 5, &[], &["a/**"]);
+    w.set("l2", acceptance());
+    let real = w.dir.join("elsewhere-home");
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::write(real.join("started"), "r#1").unwrap();
+    std::os::unix::fs::symlink(&real, w.dir.join("pages/l2")).unwrap();
+    let p = w.ok()["pages"].clone();
+    assert_eq!(p["started"], json!([]));
+    assert_eq!(keys(&p["not_restarted"]), ["e1", "e2", "l1", "l2"]);
+    assert_eq!(p["waiting"], json!([]));
+    assert!(w.calls_of("systemd-run").is_empty());
+    let gets = w.gets();
+    assert!(
+        !gets.iter().any(|k| ["e1", "e2", "l1", "l2", "h1"].contains(&k.as_str())),
+        "{gets:?}"
+    );
+    let rendered: Vec<String> = w
+        .calls
+        .borrow()
+        .iter()
+        .filter(|c| c.0 == "ont" && c.1[0] == "render")
+        .map(|c| c.2["args"]["unit"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(!rendered.iter().any(|k| k == "h1"), "{rendered:?}");
+    assert!(!w.dir.join("pages/h1").exists());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "r#1");
+    assert_eq!(std::fs::read_to_string(real.join("started")).unwrap(), "r#1");
+    assert!(!real.join("started.new").exists());
+    for key in ["e1", "e2"] {
+        assert_eq!(started_of(&w, key), "");
+    }
+}
+
+// spec: specs/ap/work.md#R24
+#[test]
+fn r24_a_restart_that_fails_leaves_the_file_started_as_it_was() {
+    let mut w = W::new();
+    w.writers(2);
+    w.draft("f1", "i1", 1, &[], &["a/**"]);
+    w.set("f1", acceptance());
+    let home = w.dir.join("pages/f1");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("started"), "r#1").unwrap();
+    std::fs::set_permissions(home.join("started"), std::fs::Permissions::from_mode(0o600))
+        .unwrap();
+    // A leftover of a killed write is removed.
+    std::fs::write(home.join("started.new"), "left").unwrap();
+    w.run_fails.insert("f1".into());
+    let p = w.ok()["pages"].clone();
+    assert_eq!(waiting(&p), pairs(&[("f1", "start failed")]));
+    assert_eq!(writes(&w), ["unit write f1"]);
+    assert_eq!(started_of(&w, "f1"), "r#1");
+    let mode = std::fs::symlink_metadata(home.join("started"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert!(std::fs::symlink_metadata(home.join("started")).unwrap().is_file());
+    assert!(!home.join("started.new").exists());
+    // The next pass tries again; a start leaves the revision and no `started.new`.
+    w.run_fails.clear();
+    w.reset();
+    let p = w.ok()["pages"].clone();
+    assert_eq!(keys(&p["started"]), ["f1"]);
+    assert_eq!(started_of(&w, "f1"), w.revision("f1"));
+    let mode = std::fs::metadata(home.join("started")).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert!(!home.join("started.new").exists());
+}
+
 // spec: specs/ap/work.md#R24
 #[test]
 fn r24_each_dependency_and_each_units_reviews_are_read_once_a_pass() {
