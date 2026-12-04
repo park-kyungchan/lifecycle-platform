@@ -1310,6 +1310,51 @@ fn r6_a_page_is_the_reviewer_s_page_and_its_digest_from_one_read() {
     assert_eq!(code(&e), ("unknown_unit".into(), "unit".into()));
 }
 
+// spec: specs/ap/unit-review.md#R6
+#[test]
+fn r6_a_page_look_stores_its_base() {
+    let mut f = F::new();
+    // A commit on the origin the clone has not fetched: the base is the commit the fetch names.
+    std::fs::write(f.t.join("origin/AGENTS.md"), "# Invented widgets, second\n").unwrap();
+    git(&f.t.join("origin"), &["commit", "--quiet", "-am", "second"]);
+    let commit = git(&f.t.join("origin"), &["rev-parse", "HEAD"]);
+    let (v, _) = f.ok(&f.req("unit", "u1"));
+    let apply = &f.bodies("apply", "start_unit_review")[0];
+    let validate = &f.bodies("validate", "start_unit_review")[0];
+    assert_eq!(apply["parameters"]["base"], json!(commit));
+    assert_eq!(validate["parameters"]["base"], json!(commit));
+    let base = f.get("review", v["review"].as_str().unwrap())["base"].clone();
+    assert_eq!(base, json!(commit));
+    let base = base.as_str().unwrap();
+    assert!(
+        base.len() == 40
+            && base
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "{base}"
+    );
+    assert_eq!(base, git(&f.t.join("clone"), &["rev-parse", "origin/main"]));
+    // A unit without a repository: no base.
+    f.page_unit("u2", "contract", false);
+    f.modify(
+        "unit",
+        "u2",
+        json!({"acceptance": [{"check": "true", "kind": "invariant"}]}),
+    );
+    let (v, _) = f.ok(&f.req("unit", "u2"));
+    let start = f.bodies("apply", "start_unit_review").pop().unwrap();
+    assert_eq!(start["parameters"]["unit"], oid("unit", "u2"));
+    assert!(start["parameters"].get("base").is_none(), "{start}");
+    let review = f.get("review", v["review"].as_str().unwrap());
+    assert!(review.get("base").is_none_or(Value::is_null), "{review}");
+    // A plan: no base.
+    let mut f = F::new();
+    plan_fixture(&mut f);
+    f.ok(&f.req("intent", "widgets"));
+    let start = &f.bodies("apply", "start_unit_review")[0];
+    assert!(start["parameters"].get("base").is_none(), "{start}");
+}
+
 /// The intent `widgets` with two criteria and seven units: `a`, `b` after `a`, `c` and `d` on a cycle,
 /// `e` dropped, `f` of another intent, and `g` of the lane `small` that names the intent.
 fn plan_fixture(f: &mut F) {
@@ -1733,16 +1778,25 @@ fn r11_the_start_names_the_page_it_read_and_makes_no_pause() {
             "prompt_sha256",
             "unit",
             "round",
-            "repository"
+            "repository",
+            "base"
         ])
     );
+    let base = git(&f.t.join("clone"), &["rev-parse", "origin/main"]);
     assert_eq!(
-        (&p["kind"], &p["head"], &p["repository"], &p["round"]),
+        (
+            &p["kind"],
+            &p["head"],
+            &p["repository"],
+            &p["round"],
+            &p["base"]
+        ),
         (
             &json!("page"),
             &json!(page_digest("u1", &unit)),
             &json!("invented/widgets"),
-            &json!(1)
+            &json!(1),
+            &json!(base)
         )
     );
     f.tick(3);
