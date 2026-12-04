@@ -4,13 +4,13 @@ Read when writing or attacking a design, separating Design from Spec, accepting 
 
 ## 1. Design vs Spec, and the design attack
 
-Every `objective` intent requires a reviewed Design linked via `ap intent` `design` before its units can pass `ap unit ready` or Lead `ap unit review` (`design_missing`, `design_not_reviewed`; `specs/ap/unit.md` R53). Separate **Design (HOW)** from **Spec (WHAT)** cleanly:
+Every `objective` intent requires a reviewed Design linked via `ap intent` `design` before its units can pass `ap unit ready` or Lead `ap unit review` (`design_missing`, `design_not_reviewed`; `specs/ap/unit.md` R53). Separate **Design (HOW)** from **Spec (WHAT)**:
 
-- **Design (`docs/designs/<topic>.md` versioned in the owning Git repository, linked as `<owner>/<repo>:<path>[@<sha>]`; legacy task-dir `DESIGN-<topic>.md` still accepted)**: captures **HOW** — architecture, rejected alternatives, tradeoffs, invariants & crash-walk, PR sequence, undo/migration point, open user decisions, and attack targets.
-- **Spec (`specs/<area>/<name>.md` in the owning repository)**: captures **WHAT** — the verifiable contract, EARS-style requirements (`WHEN <condition/event>, THE SYSTEM SHALL <behavior>`), interfaces, refusal codes, and trace IDs (`- R<n>:`). Pure spec-first PRs on `specs/ap/*.md` may mark unimplemented requirements `- R<n> [draft]:` so the contract merges before code PRs remove `[draft]` and add `spec: specs/ap/<file>.md#R<n>` test citations (`ci/check-spec-trace.py`).
+- **Design (`docs/designs/<topic>.md` versioned in the owning Git repository, linked as `<owner>/<repo>:<path>[@<sha>]`; legacy task-dir `DESIGN-<topic>.md` still accepted)**: captures HOW — architecture, rejected alternatives, tradeoffs, invariants & crash-walk, PR sequence, undo/migration point, open user decisions, and attack targets.
+- **Spec (`specs/<area>/<name>.md` in the owning repository)**: captures WHAT — the verifiable contract, EARS-style requirements (`WHEN <condition/event>, THE SYSTEM SHALL <behavior>`), interfaces, refusal codes, and trace IDs (`- R<n>:`). Pure spec-first PRs on `specs/ap/*.md` may mark unimplemented requirements `- R<n> [draft]:` so the contract merges before code PRs remove `[draft]` and add `spec: specs/ap/<file>.md#R<n>` test citations (`ci/check-spec-trace.py`).
 - **Dual entry modes**: `Requirements-First` (`entry_mode: requirements_first`) writes Spec first and derives Design (best for product/behavior); `Design-First` (`entry_mode: design_first`) writes Design first and derives Spec (best for infra/architecture/constrained systems).
 
-Write section 0 of the Design first, strictly from facts read or run TODAY with exact command or `file:line`; never design from memory:
+Write section 0 of the Design first, from facts read or run TODAY with exact command or `file:line`; never design from memory:
 
 ```markdown
 # DESIGN: <topic>
@@ -28,19 +28,19 @@ Write section 0 of the Design first, strictly from facts read or run TODAY with 
 
 Design principles to verify:
 - **One implementation**: consume existing engine/crate/contract/service mechanisms rather than rebuilding.
-- **One authority per fact**: no mirror or shadow registry of Git, GitHub, or filesystem state; derived stores rebuild rather than migrate.
+- **One authority per fact**: no mirror or shadow registry of Git, GitHub or filesystem state; derived stores rebuild rather than migrate.
 - **One effect shape**: record attempt before effect (refuse while open); perform once on a fresh attempt; record outcome; close an open attempt only by reading the real target.
 - **Proportion**: instruments stay smaller than what they measure; measure real services directly; build nothing for harmless incidents.
 
 **Design attack** (fresh-context reviewer via `ap run` or `ap unit review` that did not write the Design):
-- Give the design path, target code worktree/revision, read/call boundaries, and up to four ROUTES.md (`OFFICIAL-DOCS.md` section 4) `path:line` ranges. Read-only outside output dir; scratch builds cleaned up; no memory tool, no subagent.
+- Give the design path, target code worktree/revision, read/call boundaries and up to four ROUTES.md (`OFFICIAL-DOCS.md` section 4) `path:line` ranges. Read-only outside output dir; scratch builds cleaned up; no memory tool, no subagent.
 - Attack order: (1) test against every user decision and plan row (unnamed departure = finding); (2) re-verify every section 0 fact (wrong or unread today = finding); (3) break each invariant with counterexample inputs, event orders, or mid-step crashes.
 - First line: `Verdict: sound`, `Verdict: sound with changes`, or `Verdict: unsound`; then sections: `Counterexamples`, `Departures from decisions and plan`, `Wrong facts`, `What the design does not answer`, `Not verified`. Lead decides edits and rewrites the Design.
-- Whole-intent designs (>~10 units, store, delivery, or login path) get a second fresh-context pass before planning units.
+- Whole-intent designs (>~10 units, store, delivery or login path) get a second fresh-context pass before planning units.
 
 ## 2. What blocks
 
-A finding blocks only for: wrong behavior proven by a command/test; data loss or exposure; a broken page invariant or contract; an unguarded irreversible effect on a real target. Everything else stays non-blocking (PR note or next unit). Never add a commit to a verifier-accepted head.
+A finding blocks only for: wrong behavior proven by a command/test; data loss or exposure; a broken page invariant or contract; an unguarded irreversible effect on a real target. Everything else is non-blocking (PR note or next unit). Never add a commit to a verifier-accepted head.
 
 ## 3. Judging an accepted unit
 
@@ -51,11 +51,11 @@ A finding blocks only for: wrong behavior proven by a command/test; data loss or
 
 ## 4. Judging a stopped unit
 
-`ap status <key>` names the cause. Allow one repair: Lead fixes directly if under ~30 lines, else amends the page (`ap unit amend`, fresh page review for `contract`/`effect`) and re-runs `ap unit run`. Answer `page_cannot_hold` by amending the page, never by weakening a rule. A second stop in the same area ends the unit for redesign (section 5).
+`ap status <key>` names the cause; class it by `references/page-looks.md` section 4. Allow one repair. Class (a), a wrong page: Lead fixes directly a cause in the unit's own write set under ~30 lines, else amends the page (`ap unit amend`, fresh page review for `contract`/`effect`) and re-runs `ap unit run`; classes (b) to (d) follow that section. Answer `page_cannot_hold` by amending the page, never by weakening a rule. A second stop in the same area ends the unit for redesign (section 5).
 
 ## 5. Evaluation and triage
 
-Treat existing structures adversarially: measure live routes, consumers, size by language/crate, and check-to-merge latency. Ask: who uses it today, what it duplicates, what is out of proportion, what is dead. If a plan balloons past the user's words, pause dispatch and compare the cost-driving choice against the smallest native alternative. Record structural pivots with rejected alternative and undo, and report them next turn.
+Treat existing structures adversarially: measure live routes, consumers, size by language/crate and check-to-merge latency. Ask: who uses it today, what it duplicates, what is out of proportion, what is dead. If a plan balloons past the user's words, pause dispatch and compare the cost-driving choice with the smallest native alternative. Record structural pivots with rejected alternative and undo, and report them next turn.
 
 When your own context is the bottleneck, hand off to a fresh Lead (`lead` skill section 2) — never between credential creation and effect readback, never with an `effect` verdict half-read, and with zero further effects after sending the handoff. Self-check the handoff prompt first (next action + check, prohibitions, unverified items, worker-selection file); fix gaps in the docs and log the check in `open_finding`.
 

@@ -176,9 +176,9 @@ class ModelNamesAndLimits(Scratch, unittest.TestCase):
                 self.assertEqual(out.count("model_name_in_content@"), 1, out)
 
     def test_the_lead_skill_and_its_references_have_byte_limits(self):
-        for name, limit in (("skills/lead/SKILL.md", 4600), ("skills/report/SKILL.md", 6000), ("skills/lead/references/interview.md", 8000),
+        for name, limit in (("skills/lead/SKILL.md", 5600), ("skills/report/SKILL.md", 6000), ("skills/lead/references/interview.md", 8000),
                             ("skills/lead/references/unit-page.md", 7000), ("skills/lead/references/judging.md", 7200),
-                            ("skills/lead/references/page-looks.md", 3000),
+                            ("skills/lead/references/page-looks.md", 3800),
                             ("skills/ontology-engineering/SKILL.md", 4500), ("skills/ontology-engineering/references/engine-map.md", 8000),
                             ("skills/ontology-engineering/references/proposal-form.md", 6000)):
             with self.subTest(name=name):
