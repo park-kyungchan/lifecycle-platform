@@ -163,7 +163,10 @@ fn rule_after_delete(at: &ActionType, j: usize, rule: &ActionRule) -> bool {
         .as_deref()
         .or(rule.delete_object.as_deref())
         .or(rule.set_reference.as_ref().map(|r| r.object_type.as_str()))
-        .or(rule.clear_reference.as_ref().map(|r| r.object_type.as_str()));
+        .or(rule
+            .clear_reference
+            .as_ref()
+            .map(|r| r.object_type.as_str()));
     let Some(t) = edited else {
         return false;
     };

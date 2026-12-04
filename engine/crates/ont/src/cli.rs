@@ -336,7 +336,9 @@ pub enum Op {
 fn writes(cli: &Cli) -> bool {
     use crate::usage::Command::*;
     match crate::usage::resolve(&cli.command) {
-        Ok(SchemaInstall | Backup | StoreConvert | Index | ActionApply | ActionBatch | Serve) => true,
+        Ok(SchemaInstall | Backup | StoreConvert | Index | ActionApply | ActionBatch | Serve) => {
+            true
+        }
         Ok(Render) => cli.render_options.contains_key("--write"),
         _ => false,
     }
@@ -419,7 +421,11 @@ fn dispatch(cli: &Cli, stdin: impl Read, ctx: &Context) -> Result<Answer, Failur
             }
             ActionBatch => {
                 let (request, ctx) = action_request(stdin, ctx)?;
-                return crate::action::apply_batch_sql(&ctx, &ApplyBatchRequest::parse(&request)?, dir);
+                return crate::action::apply_batch_sql(
+                    &ctx,
+                    &ApplyBatchRequest::parse(&request)?,
+                    dir,
+                );
             }
             // `check_options` refused every other command above.
             _ => return Err(invalid_argument("--sql-store").into()),
@@ -514,11 +520,9 @@ fn dispatch(cli: &Cli, stdin: impl Read, ctx: &Context) -> Result<Answer, Failur
             apply_action(&ctx, &ApplyActionRequest::parse(&request)?)
         }
         // The batch runs on the second core only (`specs/ont/action-sql.md` R13).
-        ActionBatch => Err(crate::usage::invalid(
-            "--sql-store",
-            "action batch takes --sql-store DIR",
-        )
-        .into()),
+        ActionBatch => {
+            Err(crate::usage::invalid("--sql-store", "action batch takes --sql-store DIR").into())
+        }
         Fn => crate::function::call(
             ctx,
             &crate::function::FnRequest::parse_stdin(&cli.command[1], &read_request(stdin)?)?,

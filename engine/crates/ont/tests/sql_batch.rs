@@ -346,7 +346,10 @@ fn action_batch_takes_sql_store_only() {
     .collect();
     let out = ont::run(&args, body.to_string().as_bytes(), 0, 0);
     let v: Value = serde_json::from_str(out.stdout.trim()).unwrap();
-    assert_eq!((out.code, v["code"].as_str()), (2, Some("invalid_argument")));
+    assert_eq!(
+        (out.code, v["code"].as_str()),
+        (2, Some("invalid_argument"))
+    );
     assert_eq!(v["field"], "--sql-store");
     assert!(t.rows("work").is_empty());
     // MCP lists no batch.
@@ -404,8 +407,16 @@ fn batch_form_is_checked_before_the_open() {
             "/op",
             None,
         ),
-        (json!({"request_id":"bad id","actions":one()}), "/request_id", None),
-        (json!({"request_id":"b/1","actions":one()}), "/request_id", None),
+        (
+            json!({"request_id":"bad id","actions":one()}),
+            "/request_id",
+            None,
+        ),
+        (
+            json!({"request_id":"b/1","actions":one()}),
+            "/request_id",
+            None,
+        ),
         (json!({"request_id":"b-1","actions":[]}), "/actions", None),
         (json!({"request_id":"b-1","actions":many}), "/actions", None),
         (
@@ -623,10 +634,7 @@ fn batch_replay_is_already_applied_and_a_mixed_one_reused() {
     assert_eq!(code, 0, "{again}");
     assert_eq!(again["result"]["outcome"], "already_applied");
     for i in 0..2 {
-        let (a, b) = (
-            &applied["result"]["items"][i],
-            &again["result"]["items"][i],
-        );
+        let (a, b) = (&applied["result"]["items"][i], &again["result"]["items"][i]);
         assert_eq!(b["outcome"], "already_applied");
         assert_eq!(a["action_id"], b["action_id"]);
         assert_eq!(a["edits"], b["edits"]);
@@ -642,7 +650,8 @@ fn batch_replay_is_already_applied_and_a_mixed_one_reused() {
     assert_eq!(t.rows_of("work", "applied").len(), 2);
     // Some applied and some already: reused, rolled back.
     let heads = t.heads("work");
-    let (code, mixed) = t.batch(json!({"request_id":"r-1","actions":[tag("a", "i-1"), tag("c", "i-3")]}));
+    let (code, mixed) =
+        t.batch(json!({"request_id":"r-1","actions":[tag("a", "i-1"), tag("c", "i-3")]}));
     assert_eq!(code, 2, "{mixed}");
     assert_eq!(mixed["code"], "request_id_reused");
     assert_eq!(mixed["item"], 1);
@@ -664,9 +673,8 @@ fn refused_validate_writes_a_refused_row() {
     // spec: specs/ont/action-sql.md#R17
     let t = setup();
     let bad = json!({"title":42,"task":task_id()});
-    let (code, ans) = t.validate(
-        json!({"action_type":"record_note","parameters":bad,"request_id":"v-1"}),
-    );
+    let (code, ans) =
+        t.validate(json!({"action_type":"record_note","parameters":bad,"request_id":"v-1"}));
     assert_eq!((code, ans["code"].as_str()), (2, Some("invalid_parameter")));
     let rows = t.rows("work");
     assert_eq!(rows.len(), 1, "{rows:?}");
@@ -705,7 +713,8 @@ fn refused_validate_writes_a_refused_row() {
     }
     // `valid:false` is no refusal.
     let probe = probe(&t);
-    let (code, ans) = t.validate(json!({"action_type":"check_probe_kind","parameters":{"probe":probe}}));
+    let (code, ans) =
+        t.validate(json!({"action_type":"check_probe_kind","parameters":{"probe":probe}}));
     assert_eq!((code, &ans["result"]["valid"]), (0, &json!(false)));
     assert_eq!(t.rows_of("work", "refused").len(), 1);
     // A read only call writes none.
@@ -745,9 +754,14 @@ fn busy_store_is_counted_beside_the_store_and_imported_at_next_open() {
     let t = setup();
     let holder = Connection::open(t.dir().join("work.sqlite")).unwrap();
     holder.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let body = json!({"action_type":"create_tag","parameters":{"label":"busy"},"request_id":"busy-1"});
+    let body =
+        json!({"action_type":"create_tag","parameters":{"label":"busy"},"request_id":"busy-1"});
     let (code, ans) = t.apply(body);
-    assert_eq!((code, ans["code"].as_str()), (2, Some("store_busy")), "{ans}");
+    assert_eq!(
+        (code, ans["code"].as_str()),
+        (2, Some("store_busy")),
+        "{ans}"
+    );
     let text = std::fs::read_to_string(t.busy()).unwrap();
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 1, "{text}");
@@ -792,7 +806,9 @@ fn busy_store_is_counted_beside_the_store_and_imported_at_next_open() {
     assert_eq!(rows[1]["outcome"], "applied");
     // Kept lines and an incomplete tail survive an import; lines that do not
     // decode, or of an unknown domain, are dropped.
-    let unknown = line.to_string().replace("\"domain\":\"work\"", "\"domain\":\"nope\"");
+    let unknown = line
+        .to_string()
+        .replace("\"domain\":\"work\"", "\"domain\":\"nope\"");
     let mut file = std::fs::OpenOptions::new()
         .append(true)
         .open(t.busy())
@@ -832,7 +848,8 @@ fn refusal_is_read_back_from_log_by_action_id() {
     let probe = probe(&t);
     let (code, _) = t.batch(failing_batch(&probe));
     assert_eq!(code, 2);
-    let (code, ans) = t.log(json!({"outcome":"refused","action_id":derived("b-2/i-3"),"parameters":true}));
+    let (code, ans) =
+        t.log(json!({"outcome":"refused","action_id":derived("b-2/i-3"),"parameters":true}));
     assert_eq!(code, 0, "{ans}");
     let result = &ans["result"];
     assert_eq!(
@@ -856,8 +873,12 @@ fn refusal_is_read_back_from_log_by_action_id() {
     // The domain, the other filters and a continuation.
     let (_, ans) = t.log(json!({"outcome":"refused","action_id":derived("b-2/i-3"),"domain":"work","action_type":"create_tag"}));
     assert_eq!(ans["result"]["rows"], json!([]));
-    let (code, ans) = t.log(json!({"outcome":"refused","action_id":derived("b-2/i-3"),"continuation":"l1:r10"}));
-    assert_eq!((code, ans["code"].as_str()), (2, Some("invalid_continuation")));
+    let (code, ans) =
+        t.log(json!({"outcome":"refused","action_id":derived("b-2/i-3"),"continuation":"l1:r10"}));
+    assert_eq!(
+        (code, ans["code"].as_str()),
+        (2, Some("invalid_continuation"))
+    );
     // The applied rows keep their filter by action id.
     let (code, ans) = t.log(json!({"action_id":derived("b-2/i-3")}));
     assert_eq!(code, 0, "{ans}");
@@ -937,7 +958,8 @@ fn single_apply_answer_is_unchanged() {
     assert_eq!(both(&["action", "apply"], &bad).0, 2);
     assert_eq!(both(&["action", "validate"], &bad).0, 2);
     // A refused batch and a busy line on the second core only.
-    let probe_body = json!({"action_type":"create_probe","parameters":{"kind":"other","note":"n","count":1}});
+    let probe_body =
+        json!({"action_type":"create_probe","parameters":{"kind":"other","note":"n","count":1}});
     let (code, probe) = both(&["action", "apply"], &probe_body);
     assert_eq!(code, 0);
     let probe = probe["result"]["edits"][0]["id"].clone();

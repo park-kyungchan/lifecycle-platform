@@ -3837,8 +3837,8 @@ fn batch_found_sql(
     let mut canons = Vec::with_capacity(req.actions.len());
     let mut revision = None;
     for (i, item) in req.actions.iter().enumerate() {
-        let (params_canon, item_revision) = batch_item_checks(&set, &roles, req, i, item, found)
-            .map_err(|f| with_item(f, i))?;
+        let (params_canon, item_revision) =
+            batch_item_checks(&set, &roles, req, i, item, found).map_err(|f| with_item(f, i))?;
         revision.get_or_insert(item_revision);
         canons.push(params_canon);
     }
