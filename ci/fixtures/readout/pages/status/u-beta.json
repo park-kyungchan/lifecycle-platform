@@ -1,0 +1,58 @@
+{
+ "unit": "u-beta",
+ "intent": "i-one",
+ "state": "merged",
+ "ended_at": "2026-12-03T00:00:00Z",
+ "repository": "park-kyungchan/lifecycle-platform",
+ "reviews": [
+  {
+   "review": "act-rq-00000000000000000000000000000015",
+   "kind": "page",
+   "head": "0000000000000000000000000000000000000000",
+   "round": 1,
+   "status": "closed",
+   "verdict": "repair",
+   "closed_at": "2026-12-02T05:00:00Z",
+   "report": "@PAGES@/reports/beta-missing.md"
+  },
+  {
+   "review": "act-rq-00000000000000000000000000000016",
+   "kind": "packet",
+   "head": "0000000000000000000000000000000000000000",
+   "round": 1,
+   "status": "closed",
+   "verdict": "repair",
+   "closed_at": "2026-12-03T23:59:59Z",
+   "report": null
+  },
+  {
+   "review": "not-a-review-key",
+   "kind": "page",
+   "head": "0000000000000000000000000000000000000000",
+   "round": 1,
+   "status": "closed",
+   "verdict": "accept",
+   "closed_at": "2026-12-02T06:00:00+09:00",
+   "report": "@PAGES@/reports/beta-3.md"
+  }
+ ],
+ "runs": [
+  {
+   "run": "run-x",
+   "role": "fixer",
+   "model": "claude-opus-9-9",
+   "status": "closed",
+   "state": "ok",
+   "started_at": "2026-12-03T12:00:00Z",
+   "ended_at": "2026-12-03T12:00:00Z",
+   "tokens": {
+    "input": 1,
+    "cache_read": 1,
+    "cache_write": 1,
+    "output": 1
+   }
+  }
+ ],
+ "holds": [],
+ "blocked_by": []
+}

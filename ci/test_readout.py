@@ -15,8 +15,10 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -340,6 +342,260 @@ class Readout(unittest.TestCase):
             self.assertNotIn(secret, text + later)
         self.assertFalse([l for l in self.run_readout().splitlines() if l.startswith("BLOCKING")])  # no review in the window, no line
 
+
+
+class Pages(unittest.TestCase):
+    """--pages and --replay on invented records (ci/fixtures/readout/pages/): `ap status` answers come from a stub of
+    run_ap; the replay tests build their own Git repository with two commits under this test's directory."""
+
+    WINDOW = ("--since", "2026-12-01", "--until", "2026-12-03")
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="readout-pages-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.root = self.tmp / "pages"
+        src = FIXTURES / "pages"
+        for f in src.rglob("*"):
+            if f.is_file():
+                dst = self.root / f.relative_to(src)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(f.read_bytes().replace(b"@PAGES@", str(self.root).encode()))
+        at = datetime.datetime(2026, 12, 1, 11, tzinfo=datetime.timezone.utc).timestamp()  # the launch without a record
+        os.utime(self.root / "writer" / "u-alpha" / "3.prompt.md", (at, at))
+        self.status = {p.stem: json.loads(p.read_text()) for p in (self.root / "status").glob("*.json")}
+        self.calls = []
+
+        def stub(key):
+            self.calls.append(["status", key])
+            return json.loads(json.dumps(self.status[key])) if key in self.status else None
+        self.addCleanup(setattr, readout, "run_ap", readout.run_ap)
+        readout.run_ap = stub
+        (self.tmp / "platforms").mkdir()
+
+    def run_pages(self, *keys, window=WINDOW, extra=()):
+        out = io.StringIO()
+        args = [*window, "--pages", *keys, "--pages-dir", str(self.root / "writer"), "--platforms-root", str(self.tmp / "platforms"),
+                "--stage-dir", str(self.root / "reviews"), "--stage-dir", str(self.root / "units"), *extra]
+        with contextlib.redirect_stdout(out):
+            readout.main(args)
+        return out.getvalue()
+
+    def unit_line(self, text, key):
+        return re.search(rf"^pages unit {key} (.*)$", text, re.M).group(1)
+
+    ZERO = {c: 0 for c in readout.PAGE_COUNTS}
+
+    def counts(self, line):
+        return {k: (int(v) if v.isdigit() else v) for k, v in re.findall(r"(\w+)=(\S+)", line)}
+
+    def test_pages_columns(self):
+        text = self.run_pages("i-one")
+        lines = text.splitlines()
+        self.assertEqual(lines[0], "pages window 2026-12-01T00:00:00Z..2026-12-03T23:59:59Z (UTC, inclusive)")
+        self.assertEqual(lines[1], "pages input units=3 ap_status_failed=0 launch_records_missing=1 look_records_missing=2 reports_unreadable=1")
+        self.assertEqual(lines[2], "pages unit u-alpha launches=3 first_prompt=2026-12-01T08:00Z looks=8 repairs=7 first_unbuildable=1 "
+                         "first_contradiction=1 first_check=1 first_write_set=1 first_unguarded_effect=1 first_unnamed=1 repair_no_blocking=1 "
+                         "decision=3 launch_tokens=328 look_tokens=324 verifier_looks=2 verifier_repairs=1 fixer_rounds=1 hours=24.0")
+        self.assertEqual(lines[3], "pages unit u-beta launches=1 first_prompt=2026-11-20T00:00Z looks=2 repairs=1 first_unbuildable=0 "
+                         "first_contradiction=0 first_check=0 first_write_set=0 first_unguarded_effect=0 first_unnamed=0 repair_no_blocking=1 "
+                         "decision=1 launch_tokens=1000 look_tokens=7 verifier_looks=1 verifier_repairs=1 fixer_rounds=1 hours=312.0")
+        self.assertEqual(lines[4], "pages unit u-gamma launches=0 first_prompt=- looks=0 repairs=0 first_unbuildable=0 first_contradiction=0 "
+                         "first_check=0 first_write_set=0 first_unguarded_effect=0 first_unnamed=0 repair_no_blocking=0 decision=0 "
+                         "launch_tokens=0 look_tokens=0 verifier_looks=0 verifier_repairs=0 fixer_rounds=0 hours=-")
+        self.assertEqual(lines[5], "pages total units=3 launches=4 looks=10 repairs=8 first_unbuildable=1 first_contradiction=1 first_check=1 "
+                         "first_write_set=1 first_unguarded_effect=1 first_unnamed=1 repair_no_blocking=2 decision=4 launch_tokens=1328 "
+                         "look_tokens=331 verifier_looks=3 verifier_repairs=2 fixer_rounds=2 hours_median=168.0")
+        self.assertEqual(len(lines), 6)
+        total = self.counts(lines[5])
+        self.assertTrue(all(total[c] > 0 for c in readout.PAGE_COUNTS))  # every column has a value
+        self.assertEqual(total["repairs"], sum(total[f"first_{k}"] for k in (*readout.BLOCKING_KINDS["page"], "unnamed")) + total["repair_no_blocking"])
+        self.assertEqual(text, self.run_pages("i-one"))  # the same records give the same output
+
+    def test_pages_repair_without_blocking_line(self):
+        text = self.run_pages("u-beta", "u-alpha")
+        # u-alpha's look 7 holds no blocking line; u-beta's repair names a report that cannot be read
+        self.assertEqual(self.counts(self.unit_line(text, "u-alpha"))["repair_no_blocking"], 1)
+        beta = self.counts(self.unit_line(text, "u-beta"))
+        self.assertEqual((beta["repairs"], beta["repair_no_blocking"]), (1, 1))
+        self.assertIn("reports_unreadable=1", text)
+        # a report over 1 MiB or not UTF-8 holds no line either
+        for n, data in ((1, b"blocking check: x\n" + b"y" * (1 << 20)), (2, b"blocking check: \xff\n")):
+            (self.root / "reports" / f"alpha-{n}.md").write_bytes(data)
+        alpha = self.counts(self.unit_line(self.run_pages("u-alpha"), "u-alpha"))
+        self.assertEqual((alpha["first_unbuildable"], alpha["first_contradiction"], alpha["repair_no_blocking"]), (0, 0, 3))
+        self.assertIn("reports_unreadable=2", self.run_pages("u-alpha"))
+
+    def test_pages_decision_needed(self):
+        self.assertTrue(readout.asks_decision(["blocking check: decision needed: a"]))
+        self.assertTrue(readout.asks_decision(["blocking write_set:  missed before:\tdecision needed: a"]))
+        self.assertTrue(readout.asks_decision(["x", "blocking a:decision needed:"]))
+        for line in ("- blocking check: decision needed: a", "1. blocking check: decision needed: a", "blocking : decision needed: a",
+                     "blocking two words: decision needed: a", "blocking check: missed before: missed before: decision needed: a",
+                     "blocking check: Decision needed: a", "blocking check decision needed: a", "Blocking check: decision needed: a",
+                     "blocking check: why, decision needed: a"):
+            self.assertFalse(readout.asks_decision([line]), line)
+        # u-alpha: look 3 (right after the kind), look 4 (after `missed before:`), look 8 (an accept; its `- ` line does not count)
+        self.assertEqual(self.counts(self.unit_line(self.run_pages("u-alpha"), "u-alpha"))["decision"], 3)
+        (self.root / "reports" / "alpha-8.md").write_text("Verdict: accept\n- blocking check: decision needed: z\n")
+        self.assertEqual(self.counts(self.unit_line(self.run_pages("u-alpha"), "u-alpha"))["decision"], 2)
+
+    def test_pages_window_and_totals(self):
+        text = self.run_pages("i-one", window=("--since", "2026-12-01T09:00Z", "--until", "2026-12-03T23:59Z"))
+        self.assertIn("pages window 2026-12-01T09:00:00Z..2026-12-03T23:59:00Z (UTC, inclusive)", text)
+        alpha, beta = (self.counts(self.unit_line(text, k)) for k in ("u-alpha", "u-beta"))
+        self.assertEqual((alpha["launches"], alpha["launch_tokens"], alpha["first_prompt"]), (2, 205, "2026-12-01T08:00Z"))  # 08:00 is before
+        self.assertEqual((alpha["looks"], alpha["first_unbuildable"]), (8, 1))  # look 1 closed at the bound itself
+        self.assertEqual((beta["verifier_looks"], beta["decision"]), (0, 1))  # 23:59:59 is after; 06:00+09:00 is 21:00Z of the 1st
+        self.assertRegex(text, r"(?m)^pages total units=3 launches=3 .* hours_median=168\.0$")
+        text = self.run_pages("i-one", window=("--since", "2026-12-01T09:00:01Z", "--until", "2026-12-02T07:59:59Z"))
+        alpha = self.counts(self.unit_line(text, "u-alpha"))
+        self.assertEqual((alpha["looks"], alpha["first_unbuildable"], alpha["fixer_rounds"], alpha["hours"]), (6, 0, 1, "-"))  # merged after until
+        self.assertRegex(text, r"(?m)^pages total units=3 .* hours_median=-$")
+        self.assertRegex(self.run_pages("u-alpha"), r"(?m)^pages total units=1 .* hours_median=24\.0$")
+        # the median of an even count is the mean of the two middle values: 24.0, 30.0, 312.0, 1000.0 give 171.0
+        for key, first, ended in (("u-c", "2026-12-01T00:00:00Z", "2026-12-02T06:00:00Z"), ("u-d", "2026-11-01T00:00:00Z", "2026-12-12T16:00:00Z")):
+            self.status[key] = {"unit": key, "state": "merged", "ended_at": ended, "reviews": [], "runs": []}
+            (self.root / "writer" / key).mkdir()
+            (self.root / "writer" / key / "1.prompt.md").write_text("x\n")
+            (self.root / "writer" / key / "1.amend.json.run.json").write_text(json.dumps({"start": first}))
+        text = self.run_pages("i-one", "u-c", "u-d", window=("--since", "2026-11-01", "--until", "2026-12-31"))
+        self.assertEqual(re.findall(r"hours=(\S+)", text), ["24.0", "312.0", "30.0", "1000.0", "-"])
+        self.assertRegex(text, r"hours_median=171\.0$")
+        with self.assertRaises(SystemExit) as e, contextlib.redirect_stderr(io.StringIO()):
+            self.run_pages("i-one", window=("--since", "2026-12-01T09:00", "--until", "2026-12-03"))  # no Z
+        self.assertEqual(e.exception.code, 2)
+
+    def test_pages_intent_key_and_ap_status_only(self):
+        ran = []
+        with unittest.mock.patch.object(readout.subprocess, "run", lambda *a, **k: ran.append(a)):
+            text = self.run_pages("i-one", "u-alpha", "u-alpha", "u-missing", "i-one")
+        self.assertEqual(self.calls, [["status", "i-one"], ["status", "u-beta"], ["status", "u-gamma"], ["status", "u-alpha"], ["status", "u-missing"]])
+        self.assertEqual(ran, [])  # no gh, no git, no other ap call without --replay
+        self.assertIn("pages input units=3 ap_status_failed=1 ", text)
+        self.assertEqual(re.findall(r"(?m)^pages unit (\S+)", text), ["u-alpha", "u-beta", "u-gamma"])
+        self.calls.clear()
+        self.assertIn("pages input units=1 ap_status_failed=0 ", self.run_pages("u-gamma"))
+        self.assertEqual(self.calls, [["status", "u-gamma"]])
+
+    # --replay: a repository with a base commit and a look commit under this test's platforms root.
+    def git(self, *args):
+        env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"}
+        r = subprocess.run(["git", "-C", str(self.clone), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                           capture_output=True, text=True, check=True, env=env)
+        return r.stdout.strip()
+
+    def commit(self, files):
+        for rel, text in files.items():
+            (self.clone / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.clone / rel).write_text(text)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "x")
+        return self.git("rev-parse", "HEAD")
+
+    def make_repo(self):
+        self.clone = self.tmp / "platforms" / "lifecycle-platform"
+        self.clone.mkdir()
+        self.git("init", "-q")
+        self.base = self.commit({"specs/a.md": "# A\n\n- R1: old wording\n- R2 [draft]: same wording\n- R12: twelve\n",
+                                 "src/x.py": "one\ntwo\nthree\n"})
+        self.look = self.commit({"specs/a.md": "# A\n\n- R1: new wording\n- R2 [draft]:   same wording\n- R12: twelve\n",
+                                 "specs/b.md": "- R1: only at the look\n", "src/x.py": "one\ntwo\nTHREE\n"})
+        for p in (self.root / "prompts").glob("*.md"):
+            p.write_text(p.read_text().replace("@LOOK@", self.look).replace("@BASE@", self.base))
+
+    def replay_unit(self, key, specs=(), read_first=(), repository="park-kyungchan/lifecycle-platform", look=True, base=True,
+                    look_record=True, base_record=True, verdict="accept", state="merged", ended_at="2026-12-02T00:00:00Z"):
+        review = "act-rq-" + hashlib.sha256(key.encode()).hexdigest()[:32]
+        prompt = lambda name, commit: (self.root / "prompts" / name).write_text(
+            "PROMPTWORD\n\n" + (f"## The repository at {commit}\n" if commit else "## The repository at origin/main\n"))
+        prompt(f"{key}-look.md", look if isinstance(look, str) else self.look if look else None)
+        prompt(f"{key}-base.md", base if isinstance(base, str) else self.base if base else None)
+        record = lambda path: json.dumps({"role": "x", "session": "s", "start": "2026-12-01T00:00:00Z", "prompt": {"path": str(path)}})
+        if look_record:
+            (self.root / "reviews" / f"{review}.md.run.json").write_text(record(self.root / "prompts" / f"{key}-look.md"))
+        if base_record:
+            (self.root / "units" / key).mkdir(parents=True, exist_ok=True)
+            (self.root / "units" / key / "1.implementer.md.run.json").write_text(record(self.root / "prompts" / f"{key}-base.md"))
+        self.status[key] = {"unit": key, "state": state, "ended_at": ended_at, "specs": list(specs), "read_first": list(read_first),
+                            "reviews": [{"review": review, "kind": "page", "status": "closed", "verdict": verdict, "closed_at": "2026-12-01T12:00:00Z",
+                                         "report": None}], "runs": []}
+        if repository:
+            self.status[key]["repository"] = repository
+        return key
+
+    def replay_lines(self, *keys):
+        text = self.run_pages(*keys, extra=("--replay",))
+        return dict(re.findall(r"(?m)^replay (specs|read_first) (.*)$", text))
+
+    def test_replay_specs_count(self):
+        self.make_repo()
+        keys = [self.replay_unit("r-diff", specs=["specs/a.md#R1"]),  # the wording changed
+                self.replay_unit("r-draft", specs=["specs/a.md#R2"]),  # a [draft] line, the same after the colon, stripped
+                self.replay_unit("r-absent", specs=["specs/none.md#R3", "specs/a.md#R9"]),  # absent at both commits
+                self.replay_unit("r-new", specs=["specs/a.md#R12", "specs/b.md#R1"]),  # absent at the base, present at the look
+                self.replay_unit("r-none", specs=["specs/a.md", "R1", "specs/a.md#R"])]  # nothing of the form
+        lines = self.replay_lines(*keys)
+        self.assertEqual(lines["specs"], "merged=5 compared=5 cited=4 differed=2 no_clone=0 no_look=0 no_base=0 unreadable=0")
+        self.assertEqual(lines["read_first"], "merged=5 compared=5 cited=0 differed=0 no_clone=0 no_look=0 no_base=0 unreadable=0")
+        # the fixture's unit names its repository by its old name (read as lifecycle-platform) and cites R1, which changed
+        self.assertEqual(self.replay_lines("u-alpha")["specs"], "merged=1 compared=1 cited=1 differed=1 no_clone=0 no_look=0 no_base=0 unreadable=0")
+
+    def test_replay_read_first_count(self):
+        self.make_repo()
+        keys = [self.replay_unit("f-diff", read_first=["src/x.py:2-3 the last two lines"]),  # line 3 changed
+                self.replay_unit("f-same", read_first=["src/x.py:1-2", "src/x.py"]),
+                self.replay_unit("f-absent", read_first=["src/gone.py:1-2"]),  # absent at both commits
+                self.replay_unit("f-plain", read_first=["src/x.py", "src/x.py:0-2", "src/x.py:3-2", "specs/"])]  # no range
+        lines = self.replay_lines(*keys)
+        self.assertEqual(lines["read_first"], "merged=4 compared=4 cited=3 differed=1 no_clone=0 no_look=0 no_base=0 unreadable=0")
+        self.assertEqual(lines["specs"], "merged=4 compared=4 cited=0 differed=0 no_clone=0 no_look=0 no_base=0 unreadable=0")
+        self.assertEqual(self.replay_lines("u-alpha")["read_first"], "merged=1 compared=1 cited=1 differed=0 no_clone=0 no_look=0 no_base=0 unreadable=0")
+
+    def test_replay_no_base_no_look_no_clone(self):
+        self.make_repo()
+        keys = [self.replay_unit("b-no-repo", repository=None),
+                self.replay_unit("b-other-repo", repository="park-kyungchan/academy-platform"),  # no such clone
+                self.replay_unit("b-repair", verdict="repair"),  # no accepting look
+                self.replay_unit("b-look-record", look_record=False),
+                self.replay_unit("b-look-line", look=False),
+                self.replay_unit("b-base-record", base_record=False),
+                self.replay_unit("b-base-line", base=False),
+                self.replay_unit("b-unknown", look="0123456789abcdef0123456789abcdef01234567"),  # a commit the clone lacks
+                self.replay_unit("b-ok", specs=["specs/a.md#R1"]),
+                self.replay_unit("b-later", ended_at="2026-12-04T00:00:00Z"),  # merged after the window: not counted
+                self.replay_unit("b-ready", state="ready")]
+        # the implementer record of the smallest n names no commit: no base, though a later one does
+        (self.root / "units" / "b-base-line" / "10.implementer.md.run.json").write_text(
+            (self.root / "units" / "b-ok" / "1.implementer.md.run.json").read_text())
+        lines = self.replay_lines(*keys)
+        for kind in ("specs", "read_first"):
+            self.assertRegex(lines[kind], r"^merged=9 compared=1 cited=\d differed=\d no_clone=2 no_look=3 no_base=2 unreadable=1$")
+        self.assertEqual(lines["specs"], "merged=9 compared=1 cited=1 differed=1 no_clone=2 no_look=3 no_base=2 unreadable=1")
+
+    def test_pages_prints_no_text_no_path_and_writes_nothing(self):
+        self.make_repo()
+        self.replay_unit("r-diff", specs=["specs/a.md#R1"], read_first=["src/x.py:2-3"])
+        before = tree_digest(self.tmp)
+        text = self.run_pages("i-one", "r-diff", extra=("--replay",))
+        self.assertEqual(before, tree_digest(self.tmp))
+        self.assertIn("replay specs merged=3 compared=2 ", text)
+        for secret in (str(self.tmp), "REPORTWORD", "PROMPTWORD", "act-rq-", "wording", "THREE", "specs/", "src/", "agent-platform",
+                       self.look, self.base, "i-one", "decision needed"):
+            self.assertNotIn(secret, text)
+        allowed = re.compile(r"pages (window|input|total) .*|pages unit (u-alpha|u-beta|u-gamma|r-diff) .*|replay (specs|read_first) .*")
+        self.assertTrue(all(allowed.fullmatch(l) for l in text.splitlines()), text)
+
+    def test_pages_options_refused(self):
+        for extra in (("--replay",), ("--pages", "u-alpha", "--detail"), ("--pages", "u-alpha", "--calibrate"),
+                      ("--pages", "u-alpha", "--list-no-reviewer"), ("--pages", "u-alpha", "--until", "2026-12-04T05:43"),
+                      ("--pages", "u-alpha", "--until", "2026-12-04 05:43Z"), ("--pages", "u-alpha", "--since", "2026-13-01")):
+            with self.assertRaises(SystemExit) as e, contextlib.redirect_stderr(io.StringIO()):
+                readout.main(["--since", "2026-12-01", "--until", "2026-12-03", *extra])
+            self.assertEqual(e.exception.code, 2, extra)
+        self.assertEqual(self.calls, [])  # refused before any read
+        with self.assertRaises(ValueError):  # without --pages the date check stays: a time is refused as before
+            readout.main(["--since", "2026-12-01", "--until", "2026-12-04T05:43Z", "--stage-dir", str(self.tmp / "none")])
+        self.assertIn("pages input units=1 ", self.run_pages("u-alpha", window=("--since", "2026-12-01", "--until", "2026-12-04T05:43Z")))
 
 
 class WithoutAcademy(unittest.TestCase):
