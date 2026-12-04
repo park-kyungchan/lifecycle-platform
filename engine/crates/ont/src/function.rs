@@ -674,29 +674,41 @@ fn call_found_sql(
     }
     let rows = ont_sql::run_select(snapshot.connection(), schema, def, &checked, ctx.now);
     drop(snapshot);
-    let rows = rows.map_err(|r| named(select_refusal(r)))?;
-    let returns = def.returns.as_ref().ok_or_else(|| {
-        named(Refusal::new("function_answer_invalid").with("detail", json!({"returns":null})))
-    })?;
-    let answer = sql_answer(schema, returns, &rows)
-        .map_err(|detail| named(Refusal::new("function_answer_invalid").with("detail", detail)))?;
-    if let Err(violation) = schema.validate_value(returns, &answer) {
-        return Err(named(
-            Refusal::new("function_answer_invalid")
-                .with("detail", json!({"violation":violation.code})),
-        ));
-    }
-    if answer.to_string().len() as u64 > def.answer_bytes {
-        return Err(named(
-            Refusal::new("function_answer_too_large").with("answer_bytes", json!(def.answer_bytes)),
-        ));
-    }
+    let answer = sql_function_answer(schema, def, rows).map_err(named)?;
     Ok(Answer::Plain(json!({
         "function":req.name,
         "domain":domain,
         "answer":answer,
         "elapsed_ms":start.elapsed().as_millis() as u64
     })))
+}
+
+/// The answer of a function of kind sql from the result of its SELECT
+/// (`specs/ont/fn.md` R29, R30): a refusal of the SELECT, the rows built by
+/// the declared `returns`, the type held, the bound on its bytes. A refusal
+/// names neither the function nor its domain; `call_sql` and a call inside
+/// an action (`specs/ont/action-sql.md` R22) each add their members.
+pub(crate) fn sql_function_answer(
+    schema: &Schema,
+    def: &FunctionDef,
+    rows: Result<SelectRows, SelectRefusal>,
+) -> Result<Value, Refusal> {
+    let rows = rows.map_err(select_refusal)?;
+    let returns = def.returns.as_ref().ok_or_else(|| {
+        Refusal::new("function_answer_invalid").with("detail", json!({"returns":null}))
+    })?;
+    let answer = sql_answer(schema, returns, &rows)
+        .map_err(|detail| Refusal::new("function_answer_invalid").with("detail", detail))?;
+    if let Err(violation) = schema.validate_value(returns, &answer) {
+        return Err(Refusal::new("function_answer_invalid")
+            .with("detail", json!({"violation":violation.code})));
+    }
+    if answer.to_string().len() as u64 > def.answer_bytes {
+        return Err(
+            Refusal::new("function_answer_too_large").with("answer_bytes", json!(def.answer_bytes))
+        );
+    }
+    Ok(answer)
 }
 
 /// The refusal of a SELECT that gave no rows (`specs/ont/fn.md` R29).

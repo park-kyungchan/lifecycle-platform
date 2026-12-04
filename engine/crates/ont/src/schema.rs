@@ -463,6 +463,9 @@ pub(crate) fn schema_input_refusal(
                 "a function is {description?, parameters: {name: {type, required, description?}}, program, answer_bytes, timeout_ms}; parameter names follow action parameter names"
             }
         },
+        "invalid_function_call" => {
+            "a function value is {\"fn\": a function of kind sql of this schema, \"args\"?: {declared parameter: literal, $parameter or $parameter.property}} with every required parameter; it is the first operand of a comparison outside linked, or a set value whose type the function's returns matches"
+        }
         "sql_limit_without_order_by" => {
             "a LIMIT of a function's sql needs an ORDER BY at the same depth of parentheses before it"
         }
