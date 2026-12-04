@@ -1,0 +1,194 @@
+{
+ "unit": "u-alpha",
+ "intent": "i-one",
+ "state": "merged",
+ "ended_at": "2026-12-02T08:00:00Z",
+ "repository": "park-kyungchan/agent-platform",
+ "specs": [
+  "specs/a.md#R1"
+ ],
+ "read_first": [
+  "src/x.py:1-2"
+ ],
+ "reviews": [
+  {
+   "review": "act-rq-00000000000000000000000000000001",
+   "kind": "page",
+   "head": "0000000000000000000000000000000000000000",
+   "round": 1,
+   "status": "closed",
+   "verdict": "repair",
+   "closed_at": "2026-12-01T09:00:00Z",
+   "report": "@PAGES@/reports/alpha-1.md"
+  },
+  {
+   "review": "act-rq-00000000000000000000000000000002",
+   "kind": "page",
+   "head": "0000000000000000000000000000000000000000",
+   "round": 1,
+   "status": "closed",
+   "verdict": "repair",
+   "closed_at": "2026-12-01T12:00:00Z",
+   "report": "@PAGES@/reports/alpha-2.md"
+  },
+  {
+   "review": "act-rq-00000000000000000000000000000003",
+   "kind": "page",
+   "head": "0000000000000000000000000000000000000000",
+   "round": 1,
+   "status": "closed",
+   "verdict": "repair",
+   "closed_at": "2026-12-01T13:00:00Z",
+   "report": "@PAGES@/reports/alpha-3.md"
+  },
+  {
+   "review": "act-rq-00000000000000000000000000000004",
+   "kind": "page",
+   "head": "0000000000000000000000000000000000000000",
+   "round": 1,
+   "status": "closed",
+   "verdict": "repair",
+   "closed_at": "2026-12-01T14:00:00Z",
+   "report": "@PAGES@/reports/alpha-4.md"
+  },
+  {
+   "review": "act-rq-00000000000000000000000000000005",
+   "kind": "page",
+   "head": "0000000000000000000000000000000000000000",
+   "round": 1,
+   "status": "closed",
+   "verdict": "repair",
+   "closed_at": "2026-12-01T15:00:00Z",
+   "report": "@PAGES@/reports/alpha-5.md"
+  },
+  {
+   "review": "act-rq-00000000000000000000000000000006",
+   "kind": "page",
+   "head": "0000000000000000000000000000000000000000",
+   "round": 1,
+   "status": "closed",
+   "verdict": "repair",
+   "closed_at": "2026-12-01T16:00:00Z",
+   "report": "@PAGES@/reports/alpha-6.md"
+  },
+  {
+   "review": "act-rq-00000000000000000000000000000007",
+   "kind": "page",
+   "head": "0000000000000000000000000000000000000000",
+   "round": 1,
+   "status": "closed",
+   "verdict": "repair",
+   "closed_at": "2026-12-01T17:00:00Z",
+   "report": "@PAGES@/reports/alpha-7.md"
+  },
+  {
+   "review": "act-rq-00000000000000000000000000000008",
+   "kind": "page",
+   "head": "0000000000000000000000000000000000000000",
+   "round": 1,
+   "status": "closed",
+   "verdict": "accept",
+   "closed_at": "2026-12-02T09:00:00Z",
+   "report": "@PAGES@/reports/alpha-8.md"
+  },
+  {
+   "review": "act-rq-00000000000000000000000000000009",
+   "kind": "page",
+   "head": "0000000000000000000000000000000000000000",
+   "round": 1,
+   "status": "closed",
+   "verdict": "repair",
+   "closed_at": "2026-12-04T00:00:01Z",
+   "report": "@PAGES@/reports/alpha-9.md"
+  },
+  {
+   "review": "act-rq-0000000000000000000000000000000a",
+   "kind": "page",
+   "head": "0000000000000000000000000000000000000000",
+   "round": 1,
+   "status": "running",
+   "verdict": null,
+   "closed_at": null,
+   "report": null
+  },
+  {
+   "review": "act-rq-0000000000000000000000000000000b",
+   "kind": "packet",
+   "head": "0000000000000000000000000000000000000000",
+   "round": 1,
+   "status": "closed",
+   "verdict": "repair",
+   "closed_at": "2026-12-02T10:00:00Z",
+   "report": null
+  },
+  {
+   "review": "act-rq-0000000000000000000000000000000c",
+   "kind": "packet",
+   "head": "0000000000000000000000000000000000000000",
+   "round": 1,
+   "status": "closed",
+   "verdict": "accept",
+   "closed_at": "2026-12-02T11:00:00Z",
+   "report": null
+  },
+  {
+   "review": "act-rq-0000000000000000000000000000000d",
+   "kind": "plan",
+   "head": "0000000000000000000000000000000000000000",
+   "round": 1,
+   "status": "closed",
+   "verdict": "repair",
+   "closed_at": "2026-12-02T12:00:00Z",
+   "report": null
+  }
+ ],
+ "runs": [
+  {
+   "run": "run-x",
+   "role": "fixer",
+   "model": "claude-opus-9-9",
+   "status": "closed",
+   "state": "ok",
+   "started_at": "2026-12-02T00:00:00Z",
+   "ended_at": "2026-12-02T00:00:00Z",
+   "tokens": {
+    "input": 1,
+    "cache_read": 1,
+    "cache_write": 1,
+    "output": 1
+   }
+  },
+  {
+   "run": "run-x",
+   "role": "fixer",
+   "model": "claude-opus-9-9",
+   "status": "closed",
+   "state": "ok",
+   "started_at": "2026-11-30T00:00:00Z",
+   "ended_at": "2026-11-30T00:00:00Z",
+   "tokens": {
+    "input": 1,
+    "cache_read": 1,
+    "cache_write": 1,
+    "output": 1
+   }
+  },
+  {
+   "run": "run-x",
+   "role": "implementer",
+   "model": "claude-opus-9-9",
+   "status": "closed",
+   "state": "ok",
+   "started_at": "2026-12-01T20:00:00Z",
+   "ended_at": "2026-12-01T20:00:00Z",
+   "tokens": {
+    "input": 1,
+    "cache_read": 1,
+    "cache_write": 1,
+    "output": 1
+   }
+  }
+ ],
+ "holds": [],
+ "blocked_by": []
+}

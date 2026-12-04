@@ -18,8 +18,17 @@ one read of the store is `ap status <key>` per merged pull request of a head bra
                            keys `ap status <key>` names, <reviews>/<key>.md.run.json (`cwd`) and .md.stream.jsonl:
                            type, subtype, model of `init`, total_cost_usd, num_turns, message.usage (counts), compact_boundary
   --calibrate also reads   total_cost_usd of the `result` lines of the stream of first-run stages
+  --pages reads instead    `ap status <key>` of each key given and of each unit of an intent (unit, units[].unit, state,
+                           ended_at, repository, specs, read_first, reviews[] kind/status/verdict/closed_at/report,
+                           runs[] role/started_at); the writer's files <pages-dir>/<key>/<n>.prompt.md (modification time)
+                           and <n>.amend.json.run.json (start, tokens); <reviews>/<review>.md.run.json (tokens, prompt.path);
+                           the report a page look names (its lines `blocking`, counted by kind and never printed)
+  --replay also reads      prompt.path of a look's and of the first implementer's run record (<units>/<key>/<n>.implementer.md.run.json),
+                           the line `## The repository at <commit>` of those prompt files, and Git objects of the clone
+                           <platforms-root>/<name> (`git cat-file -e`, `git show <commit>:<path>`; read-only)
 It prints no message text, no tool input and no path, and writes nothing. Prices: evals/prices.tsv.
 Run: python3 -I -B evals/readout.py --since 2026-11-11 --until 2026-11-14
+     python3 -I -B evals/readout.py --since 2026-12-01 --until 2026-12-04T05:43Z --pages <intent or unit key>... [--replay]
 """
 import argparse
 import bisect
@@ -544,6 +553,361 @@ def stage_lines(key, pr_label, rep):
     return out
 
 
+# --pages: one line a unit of the page-writing life cycle (writer launches, page looks, verifier looks, fixer rounds).
+PAGES_DIR = "/var/lib/agent-platform/pages"  # the policy default of writer.directory (specs/ap/unit-write.md R2)
+REPORT_MAX = 1 << 20  # a report is read once, at most 1 MiB (specs/ap/unit-write.md R14)
+WINDOW = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2})(?:T([0-9]{2}):([0-9]{2})(?::([0-9]{2}))?Z)?")
+LAUNCH = re.compile(r"([0-9]+)\.prompt\.md")
+IMPLEMENTER_RECORD = re.compile(r"([0-9]+)\.implementer\.md\.run\.json")
+REPOSITORY_LINE = re.compile(r"## The repository at ([0-9a-f]{40})")
+SPEC_ENTRY = re.compile(r"(.+)#R([0-9]+)")
+RANGE_WORD = re.compile(r"(.+):([0-9]+)-([0-9]+)")
+RENAMED = {"agent-platform": "lifecycle-platform", "education-platform": "academy-platform"}  # specs/ap/unit.md R55
+# Rust's char::is_whitespace (the Unicode property White_Space), which asks_decision and trim_start use.
+WHITE_SPACE = "\t\n\x0b\x0c\r \x85\xa0                　"
+UTC = datetime.timezone.utc
+PAGE_COUNTS = ("launches", "looks", "repairs", *(f"first_{k}" for k in (*BLOCKING_KINDS["page"], "unnamed")), "repair_no_blocking",
+               "decision", "launch_tokens", "look_tokens", "verifier_looks", "verifier_repairs", "fixer_rounds")
+
+
+def window_bound(text, end):
+    """A bound of the --pages window: `YYYY-MM-DD` (the day's first or last second), `YYYY-MM-DDTHH:MMZ` or
+    `YYYY-MM-DDTHH:MM:SSZ`, as an aware UTC time; None for another form."""
+    m = WINDOW.fullmatch(text)
+    if not m:
+        return None
+    try:
+        day = datetime.date.fromisoformat(m.group(1))
+        if m.group(2) is None:
+            return datetime.datetime.combine(day, datetime.time(23, 59, 59) if end else datetime.time(0), UTC)
+        return datetime.datetime.combine(day, datetime.time(int(m.group(2)), int(m.group(3)), int(m.group(4) or 0)), UTC)
+    except ValueError:
+        return None
+
+
+def utc_time(x):
+    """A time of a record as an aware UTC time; None when absent, unparsable or without an offset."""
+    if not isinstance(x, str):
+        return None
+    try:
+        t = datetime.datetime.fromisoformat(x)
+    except ValueError:
+        return None
+    return t.astimezone(UTC) if t.tzinfo is not None else None
+
+
+def show_minute(t):
+    return t.strftime("%Y-%m-%dT%H:%MZ") if t else "-"
+
+
+def json_object(path):
+    try:
+        o = json.loads(Path(path).read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return None
+    return o if isinstance(o, dict) else None
+
+
+def run_tokens(rec):
+    """input + cache write + output of a run record (specs/ap/run.md R25); a member that is no positive int counts 0."""
+    t = rec.get("tokens") if isinstance(rec, dict) else None
+    return num(t.get("input")) + num(t.get("cache_creation")) + num(t.get("output")) if isinstance(t, dict) else 0
+
+
+def report_lines(path):
+    """The lines of a review's report, read once: None when it cannot be read, is over REPORT_MAX or is not UTF-8."""
+    if not isinstance(path, str) or not path:
+        return None
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(REPORT_MAX + 1)
+        if len(data) > REPORT_MAX:
+            return None
+        text = data.decode("utf-8")
+    except (OSError, ValueError):
+        return None
+    return [line[:-1] if line.endswith("\r") else line for line in text.split("\n")]
+
+
+def asks_decision(lines):
+    """A port of asks_decision (crates/ap/src/unit/page_write.rs): a line `blocking <kind>:` (a kind not empty and
+    without white space) whose rest begins `decision needed:`, right after the kind or after a `missed before:`."""
+    for line in lines:
+        if not line.startswith("blocking "):
+            continue
+        kind, colon, rest = line[len("blocking "):].partition(":")
+        if not colon or not kind or any(c in WHITE_SPACE for c in kind):
+            continue
+        rest = rest.lstrip(WHITE_SPACE)
+        if rest.startswith("missed before:"):
+            rest = rest[len("missed before:"):].lstrip(WHITE_SPACE)
+        if rest.startswith("decision needed:"):
+            return True
+    return False
+
+
+def first_blocking(lines):
+    """The kind of the first line BLOCKING_LINE matches: a name of the page frame's list, else `unnamed`; None without one."""
+    for line in lines:
+        m = BLOCKING_LINE.match(line)
+        if m:
+            return m.group(1) if m.group(1) in BLOCKING_KINDS["page"] else "unnamed"
+    return None
+
+
+def plain_key(key):
+    return isinstance(key, str) and bool(UNIT_KEY.fullmatch(key)) and ".." not in key
+
+
+def pages_units(keys):
+    """The units of the keys given: {unit key: ap status answer}, and the count of failed reads. A key whose answer
+    names it as `unit` is a unit; an answer with a list `units` is an intent, whose units are read in turn."""
+    units, asked, failed = {}, set(), 0
+
+    def ask(key):
+        nonlocal failed
+        asked.add(key)
+        o = run_ap(key)
+        if o is None:
+            failed += 1
+        return o
+
+    for key in keys:
+        if key in asked:
+            continue
+        o = ask(key)
+        if o is None:
+            continue
+        if o.get("unit") == key:
+            units[key] = o
+        elif isinstance(o.get("units"), list):
+            for row in o["units"]:
+                name = row.get("unit") if isinstance(row, dict) else None
+                if not isinstance(name, str) or name in asked:
+                    continue
+                u = ask(name)
+                if u is not None and u.get("unit") == name:
+                    units[name] = u
+    return units, failed
+
+
+def dicts(o, member):
+    return [x for x in o.get(member) or [] if isinstance(x, dict)] if isinstance(o.get(member), list) else []
+
+
+def closed_reviews(o, kind):
+    return [r for r in dicts(o, "reviews") if r.get("kind") == kind and r.get("status") == "closed"]
+
+
+def review_record(reviews_dir, review):
+    key = review.get("review")
+    if reviews_dir is None or not isinstance(key, str) or not REVIEW_KEY.fullmatch(key):
+        return None
+    return json_object(reviews_dir / f"{key}.md.run.json")
+
+
+def page_row(key, o, a, dirs, counts):
+    """One unit's row (points 5 to 8 of the page read-out); adds the unit's missing records to `counts`."""
+    inside = lambda t: t is not None and a.since <= t <= a.until
+    row = collections.Counter({k: 0 for k in PAGE_COUNTS})
+    first = None
+    home = Path(a.pages_dir) / key
+    names = sorted(p.name for p in home.iterdir() if LAUNCH.fullmatch(p.name) and p.is_file()) if plain_key(key) and home.is_dir() else []
+    for name in names:
+        rec = json_object(home / f"{LAUNCH.fullmatch(name).group(1)}.amend.json.run.json")
+        if rec is None:
+            counts["launch_records_missing"] += 1
+            try:
+                t = datetime.datetime.fromtimestamp((home / name).stat().st_mtime, UTC)
+            except OSError:
+                t = None
+        else:
+            t = utc_time(rec.get("start"))
+        if t is not None and (first is None or t < first):
+            first = t
+        if inside(t):
+            row["launches"] += 1
+            row["launch_tokens"] += run_tokens(rec)
+    for r in closed_reviews(o, "page"):
+        if not inside(utc_time(r.get("closed_at"))):
+            continue
+        row["looks"] += 1
+        rec = review_record(dirs.get("reviews"), r)
+        if rec is None:
+            counts["look_records_missing"] += 1
+        row["look_tokens"] += run_tokens(rec)
+        lines = report_lines(r.get("report"))
+        if lines is None:
+            counts["reports_unreadable"] += 1
+            lines = []
+        if r.get("verdict") == "repair":
+            row["repairs"] += 1
+            kind = first_blocking(lines)
+            row[f"first_{kind}" if kind else "repair_no_blocking"] += 1
+        if asks_decision(lines):
+            row["decision"] += 1
+    for r in closed_reviews(o, "packet"):
+        if inside(utc_time(r.get("closed_at"))):
+            row["verifier_looks"] += 1
+            row["verifier_repairs"] += r.get("verdict") == "repair"
+    row["fixer_rounds"] = sum(1 for r in dicts(o, "runs") if r.get("role") == "fixer" and inside(utc_time(r.get("started_at"))))
+    ended = utc_time(o.get("ended_at"))
+    tenths = None
+    if o.get("state") == "merged" and ended is not None and ended <= a.until and first is not None and first <= ended:
+        tenths = (ended - first + datetime.timedelta(seconds=180)) // datetime.timedelta(seconds=360)  # hours, one decimal, half up
+    return row, first, tenths
+
+
+def show_tenths(t):
+    return "-" if t is None else f"{t // 10}.{t % 10}"
+
+
+def git(clone, *args):
+    """A read-only Git call in the clone: its standard output, or None when it fails."""
+    try:
+        r = subprocess.run(["git", "-C", str(clone), *args], capture_output=True, check=False, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def repository_commit(prompt):
+    """The commit of the first line `## The repository at <40 hex>` of a prompt file, or None."""
+    try:
+        with open(prompt, "rb") as fh:
+            for raw in fh:
+                m = REPOSITORY_LINE.fullmatch(raw.rstrip(b"\n").decode("utf-8", "replace"))
+                if m:
+                    return m.group(1)
+    except (OSError, TypeError, ValueError):
+        return None
+    return None
+
+
+def record_commit(rec):
+    p = rec.get("prompt") if isinstance(rec, dict) else None
+    return repository_commit(p["path"]) if isinstance(p, dict) and isinstance(p.get("path"), str) and p["path"] else None
+
+
+def clone_of(o, platforms):
+    repo = o.get("repository")
+    if not isinstance(repo, str) or not repo:
+        return None
+    name = repo.rsplit("/", 1)[-1]
+    name = RENAMED.get(name, name)
+    clone = Path(platforms) / name
+    return clone if plain_key(name) and clone.is_dir() else None
+
+
+def relative(path):
+    return bool(path) and not path.startswith("/") and all(c not in ("", ".", "..") for c in path.split("/"))
+
+
+def replay_texts(entry, kind):
+    """The cited part of an entry: (path, R number) for specs, (path, from, to) for read_first; None when it is not of the form."""
+    if not isinstance(entry, str):
+        return None
+    if kind == "specs":
+        m = SPEC_ENTRY.fullmatch(entry)
+        return (m.group(1), int(m.group(2))) if m else None
+    m = RANGE_WORD.fullmatch(entry.split(" ", 1)[0])
+    if not m or not 1 <= int(m.group(2)) <= int(m.group(3)):
+        return None
+    return m.group(1), int(m.group(2)), int(m.group(3))
+
+
+def cited_text(clone, commit, cited, cache):
+    """The wording of a cited part at a commit (bytes or text), or None when it is absent."""
+    path = cited[0]
+    if (commit, path) not in cache:
+        cache[(commit, path)] = git(clone, "show", f"{commit}:{path}") if relative(path) else None
+    data = cache[(commit, path)]
+    if data is None:
+        return None
+    if len(cited) == 2:
+        line = re.compile(rf"- R{cited[1]}(?: \[draft\])?:")
+        for text in data.decode("utf-8", "replace").split("\n"):
+            m = line.match(text)
+            if m:
+                return text[m.end():].strip()
+        return None
+    lines = data.split(b"\n")
+    if data.endswith(b"\n"):
+        lines.pop()
+    return lines[cited[1] - 1:cited[2]]
+
+
+def replay(units, a, dirs):
+    """The two --replay lines: of the merged units, which cited a requirement or a range whose wording differed between
+    the commit of their accepting page look and the base of their run (point 10 of the page read-out)."""
+    inside = lambda t: t is not None and a.since <= t <= a.until
+    out = {k: collections.Counter({c: 0 for c in ("merged", "compared", "cited", "differed", "no_clone", "no_look", "no_base", "unreadable")})
+           for k in ("specs", "read_first")}
+    for key in sorted(units):
+        o = units[key]
+        if o.get("state") != "merged" or not inside(utc_time(o.get("ended_at"))):
+            continue
+        for c in out.values():
+            c["merged"] += 1
+        bucket, clone, look, base = None, clone_of(o, a.platforms_root), None, None
+        if clone is None:
+            bucket = "no_clone"
+        if bucket is None:
+            accepted = [r for r in closed_reviews(o, "page") if r.get("verdict") == "accept"]
+            last = max(accepted, key=lambda r: (utc_time(r.get("closed_at")) or datetime.datetime.min.replace(tzinfo=UTC),
+                                                str(r.get("review")))) if accepted else None
+            look = record_commit(review_record(dirs.get("reviews"), last)) if last else None
+            bucket = None if look else "no_look"
+        if bucket is None:
+            home = dirs.get("units") / key if dirs.get("units") is not None and plain_key(key) else None
+            names = sorted((p.name for p in home.iterdir() if IMPLEMENTER_RECORD.fullmatch(p.name)), key=natural) if home and home.is_dir() else []
+            base = record_commit(json_object(home / names[0])) if names else None
+            bucket = None if base else "no_base"
+        if bucket is None and any(git(clone, "cat-file", "-e", f"{c}^{{commit}}") is None for c in (look, base)):
+            bucket = "unreadable"
+        if bucket is not None:
+            for c in out.values():
+                c[bucket] += 1
+            continue
+        cache = {}
+        for kind, c in out.items():
+            c["compared"] += 1
+            cited = [t for t in (replay_texts(e, kind) for e in (o.get(kind) if isinstance(o.get(kind), list) else [])) if t]
+            c["cited"] += bool(cited)
+            c["differed"] += any(cited_text(clone, look, t, cache) != cited_text(clone, base, t, cache) for t in cited)
+    return [f"replay {k} " + " ".join(f"{n}={v}" for n, v in c.items()) for k, c in out.items()]
+
+
+def pages_main(a, ap):
+    """The page read-out: no session record, Codex record, `gh` call, price file or K1/K2 line."""
+    since, until = window_bound(a.since, False), window_bound(a.until, True)
+    if since is None or until is None:
+        ap.error("--since and --until with --pages: YYYY-MM-DD, YYYY-MM-DDTHH:MMZ or YYYY-MM-DDTHH:MM:SSZ")
+    a.since, a.until = since, until
+    dirs = {}
+    for d in a.stage_dir or STAGE_DIRS:
+        dirs.setdefault(Path(d).name, Path(d))
+    units, failed = pages_units(a.pages)
+    counts = collections.Counter({k: 0 for k in ("launch_records_missing", "look_records_missing", "reports_unreadable")})
+    rows = [(key, *page_row(key, units[key], a, dirs, counts)) for key in sorted(units)]
+    stamp = lambda t: t.strftime("%Y-%m-%dT%H:%M:%SZ")
+    print(f"pages window {stamp(since)}..{stamp(until)} (UTC, inclusive)")
+    print(f"pages input units={len(units)} ap_status_failed={failed} " + " ".join(f"{k}={v}" for k, v in counts.items()))
+    total = collections.Counter({k: 0 for k in PAGE_COUNTS})
+    for key, row, first, tenths in rows:
+        cols = [f"{k}={row[k]}" for k in PAGE_COUNTS]
+        cols.insert(1, f"first_prompt={show_minute(first)}")
+        print(f"pages unit {key} " + " ".join(cols) + f" hours={show_tenths(tenths)}")
+        total.update(row)
+    hours = sorted(t for _, _, _, t in rows if t is not None)
+    n = len(hours)
+    median = None if not n else hours[n // 2] if n % 2 else (hours[n // 2 - 1] + hours[n // 2] + 1) // 2
+    print(f"pages total units={len(rows)} " + " ".join(f"{k}={total[k]}" for k in PAGE_COUNTS) + f" hours_median={show_tenths(median)}")
+    if a.replay:
+        for line in replay(units, a, dirs):
+            print(line)
+
+
 def main(argv=None):
     here = Path(__file__).resolve().parent
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
@@ -564,7 +928,18 @@ def main(argv=None):
     ap.add_argument("--calibrate", action="store_true", help="also compare the cost of first-run stages with the CLI's own figure")
     ap.add_argument("--without-academy", action="store_true", help="open no directory of the Academy: a name beginning edu-, and a project "
                     "directory whose name holds -edu- or -education-platform (specs/ap/measure.md R3)")
+    ap.add_argument("--pages", nargs="+", metavar="KEY", help="the page read-out instead of K1/K2: one line a unit of these intent or "
+                    "unit keys (each read with `ap status <key>`); --since/--until also take YYYY-MM-DDTHH:MM[:SS]Z")
+    ap.add_argument("--replay", action="store_true", help="with --pages: count the merged units whose cited requirements or read_first "
+                    "ranges differ between the accepting page look's commit and the run's base (Git objects of <platforms-root>/<name>)")
+    ap.add_argument("--pages-dir", default=PAGES_DIR, help=f"the writer's directory, read at <dir>/<key>/<n>.prompt.md (default: {PAGES_DIR})")
     a = ap.parse_args(argv)
+    if a.replay and a.pages is None:
+        ap.error("--replay needs --pages")
+    if a.pages is not None and (a.detail or a.calibrate or a.list_no_reviewer):
+        ap.error("--pages goes with none of --detail, --calibrate, --list-no-reviewer")
+    if a.pages is not None:
+        return pages_main(a, ap)
     for d in (a.since, a.until):
         datetime.date.fromisoformat(d)
     a.lesson_dir = a.lesson_dir or a.work_root.rstrip("/") + "/edu-lessons"
