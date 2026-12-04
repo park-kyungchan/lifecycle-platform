@@ -171,7 +171,9 @@ struct F {
     /// The merge of the pull request on the hosting service: its head and its merge commit.
     merged: Option<(String, String)>,
     /// What `gh pr merge` does: `ok`, `fail` (nothing merged, the call fails), `unconfirmed` (the call
-    /// succeeds, nothing merged), `cut` (merged, then the store dies).
+    /// succeeds, nothing merged), `cut` (merged, then the store dies), `main_moves` (once: a commit
+    /// outside `src/**` pushed to `main` from another clone, so the head is behind and the call
+    /// fails; then `ok`).
     merge_mode: &'static str,
     /// Every status posted: the head, the state, the description.
     statuses: Vec<(String, String, String)>,
@@ -1262,6 +1264,10 @@ impl F {
                         return said(self.gh_says);
                     }
                     "unconfirmed" => return ok(json!({})),
+                    "main_moves" => {
+                        self.push_from_elsewhere("main", "notes-main.md");
+                        self.merge_mode = "ok";
+                    }
                     _ => {}
                 }
                 let origin = self.t.join("origin.git");
@@ -4671,6 +4677,60 @@ fn r22_a_failed_gh_call_of_a_running_unit_keeps_its_reply_redacted_in_the_stop()
         reply.len() <= 200 && reply.len() >= 199 && reply.ends_with("é end"),
         "{reply}"
     );
+}
+
+// spec: specs/ap/unit-run.md#R31
+// spec: specs/ap/unit-run.md#R30
+#[test]
+fn r31_a_merge_refused_because_main_moved_is_reopened_main_moved() {
+    let gh = |f: &F| -> Vec<String> {
+        let calls = f.calls.iter().filter(|c| c.0 == "gh");
+        calls.map(|c| c.1[..2].join(" ")).collect()
+    };
+    let states = |f: &F| -> Vec<String> { f.statuses.iter().map(|s| s.1.clone()).collect() };
+    let causes = |f: &F| -> Vec<Value> {
+        let bodies = f.bodies("reopen_unit");
+        bodies.iter().map(|b| b["parameters"]["cause"].clone()).collect()
+    };
+    // `main` moves between the base and the merge: reopened `main_moved`, updated, the accept
+    // carried, merged in the same call; no `failure`, no read of the head's statuses.
+    let mut f = F::new();
+    f.merge_mode = "main_moves";
+    f.steps(&["implement", "accept"]);
+    let (a, status) = f.ok();
+    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
+    assert_eq!(
+        (a["updates"].as_u64(), a["rounds"].as_u64()),
+        (Some(1), Some(1)),
+        "{a}"
+    );
+    assert_eq!(a["carried"]["from"], a["reviews"][0]["key"], "{a}");
+    assert_eq!(causes(&f), [json!("main_moved")]);
+    assert_eq!(states(&f), ["success", "success"]);
+    assert_eq!(f.merges(), (2, 1));
+    assert!(!gh(&f).iter().any(|c| c.ends_with("/status")), "{:?}", gh(&f));
+    // A contract unit the Lead approved: updated, then it waits for `approve` on its new head.
+    let mut f = F::new();
+    f.set_unit(json!({"class": "contract"}));
+    f.steps(&["implement", "accept"]);
+    let (a, _) = f.ok();
+    assert_eq!(a["waits_for"], "approve", "{a}");
+    let r = json!({"request_id": "ap-1", "head": a["head"], "reason": "Read the diff."});
+    f.decide("approve", "lead-1", r).unwrap();
+    f.merge_mode = "main_moves";
+    let merges = f.merges().0;
+    let (b, status) = f.ok();
+    assert_eq!(
+        (b["state"].as_str(), b["waits_for"].as_str(), status),
+        (Some("accepted"), Some("approve"), 0),
+        "{b}"
+    );
+    assert_eq!(b["updates"].as_u64(), Some(1), "{b}");
+    assert!(b.get("refused").is_none(), "{b}");
+    assert_ne!(b["head"], a["head"], "{b}");
+    assert!(!states(&f).iter().any(|s| s == "failure"));
+    assert_eq!(f.merges().0 - merges, 1);
+    assert_eq!(causes(&f), [json!("main_moved")]);
 }
 
 // spec: specs/ap/unit-run.md#R31

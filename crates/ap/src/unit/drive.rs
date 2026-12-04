@@ -3091,7 +3091,8 @@ impl Run {
     }
 
     /// An accepted unit: the pull request read against a new base, then the merge, the reopen or the
-    /// wait for the Lead's approval (R30). `None` when the unit runs again.
+    /// wait for the Lead's approval (R30). `None` when the unit runs again: reopened here, or by a
+    /// merge refused because `main` moved past the head (R31).
     fn land(&mut self, s: &mut impl System) -> Step<Option<Outcome>> {
         self.take_base(s)?;
         let head = self.u["head"].as_str().unwrap_or_default().to_owned();
@@ -3118,10 +3119,10 @@ impl Run {
             "OPEN" if *now != *head => self.reopen(s, "head_moved").map(|()| None),
             "OPEN" if !self.contains_base(s, &head) => self.reopen(s, "main_moved").map(|()| None),
             "OPEN" if self.u["class"] == "plain" || self.u["approved_head"] == *head => {
-                self.merged(s, n, &head).map(Some)
+                self.merged(s, n, &head)
             }
             "OPEN" if self.unguarded(&head) => match self.approve_by_policy(s, &head)? {
-                true => self.merged(s, n, &head).map(Some),
+                true => self.merged(s, n, &head),
                 false => Ok(Some(Outcome::default())),
             },
             "OPEN" => Ok(Some(Outcome::default())),
@@ -3161,10 +3162,12 @@ impl Run {
             }
         }
     }
-    /// The merge of R31, then, for a unit the policy approved, the sample of R48.
-    fn merged(&mut self, s: &mut impl System, n: u64, head: &str) -> Step<Outcome> {
+    /// The merge of R31, then, for a unit the policy approved, the sample of R48. `None` when the
+    /// merge was refused because `main` moved past the head and the unit was reopened (R31).
+    fn merged(&mut self, s: &mut impl System, n: u64, head: &str) -> Step<Option<Outcome>> {
         let out = self.merge(s, n, head)?;
-        if out.cleanup.is_some() && self.u["approved_by"] == "policy" {
+        let landed = out.as_ref().is_some_and(|o| o.cleanup.is_some());
+        if landed && self.u["approved_by"] == "policy" {
             self.sample(s, n);
         }
         Ok(out)
@@ -3225,8 +3228,10 @@ impl Run {
         })
     }
     /// The merge: `merge_unit` validated, the status `lead-review`, the merge with the head pinned,
-    /// read back, then `merge_unit` applied with the merge commit (R31).
-    fn merge(&mut self, s: &mut impl System, n: u64, head: &str) -> Step<Outcome> {
+    /// read back, then `merge_unit` applied with the merge commit (R31). A failed merge on an open
+    /// head that does not contain a freshly fetched `main` posts nothing more: the unit is reopened
+    /// `main_moved` and `None` sends it through the update and the carry (R30, R26, R37).
+    fn merge(&mut self, s: &mut impl System, n: u64, head: &str) -> Step<Option<Outcome>> {
         let rid = self.rid();
         let action = self.merge_action(head, &"0".repeat(40))?;
         let actor = Actor {
@@ -3259,6 +3264,19 @@ impl Run {
         let mut called = merge_call(s, &words);
         // The read decides, also after a call that failed: it may have merged.
         let mut read = self.pull(s, n).ok();
+        // A merge refused on a head that `main` moved past since the base was taken: Git's ancestry
+        // against `main` fetched again decides, never GitHub's reply; no `failure`, no second merge
+        // call, the update of R30 in this call (R31).
+        let at_head = read
+            .as_ref()
+            .is_some_and(|p| p["state"] == "OPEN" && p["headRefOid"] == head);
+        if called.is_err() && at_head {
+            self.take_base(s)?;
+            if !self.contains_base(s, head) {
+                self.reopen(s, "main_moved")?;
+                return Ok(None);
+            }
+        }
         // A merge refused for a status GitHub had not yet taken: once more, when the head's
         // `lead-review` reads `success`, after a pause (R31).
         let open = read.as_ref().is_some_and(|p| p["state"] != "MERGED");
@@ -3282,7 +3300,7 @@ impl Run {
             return said("merge_failed", json!({"head": head}), reply);
         };
         let action = self.merge_action(head, &commit)?;
-        self.record_merge(s, rid, action)
+        self.record_merge(s, rid, action).map(Some)
     }
     /// `merge_unit` applied, then the cleanup; the store's refusal leaves the unit as it reads (R30,
     /// R31, R35).
