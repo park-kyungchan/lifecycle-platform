@@ -1057,7 +1057,7 @@ fn sql_store_option_and_open_refusals() {
         )
     };
     let get = json!({"id":id("item","a")});
-    for command in ["mcp"] {
+    for command in ["mcp"].iter().copied() {
         let (answer, code) = run(&["--sql-store", &dir, command], &json!({}));
         assert_eq!(code, 2);
         refused(&answer, "invalid_argument", "--sql-store");
