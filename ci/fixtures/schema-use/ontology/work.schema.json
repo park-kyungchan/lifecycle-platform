@@ -1,0 +1,83 @@
+{
+  "format": "ontology-schema/v1",
+  "domain": "fixture",
+  "version": 1,
+  "namespace": {
+    "instance": "fixture",
+    "account": "fixture"
+  },
+  "scope_keys": [],
+  "interfaces": {},
+  "value_types": {},
+  "sources": {},
+  "object_types": {
+    "unit": {
+      "description": "A unit of the fixture.",
+      "owner": "ontology",
+      "primary_key": {
+        "from": "/native_key"
+      },
+      "properties": {
+        "name": {
+          "type": "string",
+          "required": true,
+          "description": "The unit's name."
+        }
+      }
+    }
+  },
+  "link_types": {},
+  "action_types": {
+    "open_unit": {
+      "description": "Open a unit.",
+      "parameters": {
+        "unit": {
+          "type": {
+            "ref": "unit"
+          },
+          "required": true
+        },
+        "name": {
+          "type": "string",
+          "required": true,
+          "max_bytes": 200
+        }
+      },
+      "rules": [
+        {
+          "create_object": "unit",
+          "set": {
+            "name": "$name"
+          }
+        }
+      ]
+    }
+  },
+  "functions": {
+    "cost": {
+      "description": "The cost of a unit.",
+      "parameters": {},
+      "program": "/bin/true",
+      "answer_bytes": 4096,
+      "timeout_ms": 1000
+    }
+  },
+  "grants": [
+    {
+      "principal": "agent",
+      "role": "implementer",
+      "scope": {},
+      "read": [
+        "unit"
+      ],
+      "derive": [],
+      "actions": [
+        "open_unit"
+      ],
+      "functions": [
+        "cost"
+      ]
+    }
+  ],
+  "views": {}
+}
