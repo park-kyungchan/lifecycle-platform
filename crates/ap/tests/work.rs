@@ -2163,9 +2163,10 @@ fn r24_a_writer_is_started_again_once_for_a_new_revision() {
     w.draft("c1", "i1", 1, &[], &["a/**"]);
     let p = w.ok()["pages"].clone();
     assert_eq!(keys(&p["started"]), ["c1"]);
-    // The call writes the revision it read (`specs/ap/unit-write.md` R4).
-    let at = w.dir.join("pages/c1/started");
-    std::fs::write(&at, w.revision("c1")).unwrap();
+    // The pass wrote the revision it read, by a write and a rename.
+    assert_eq!(started_of(&w, "c1"), w.revision("c1"));
+    assert_eq!(w.gets(), ["c1"]);
+    assert!(!w.dir.join("pages/c1/started.new").exists());
     w.reset();
     let p = w.ok()["pages"].clone();
     assert_eq!(keys(&p["not_restarted"]), ["c1"]);

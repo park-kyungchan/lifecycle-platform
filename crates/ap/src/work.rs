@@ -944,25 +944,19 @@ impl Pass {
                 not_restarted.push(key.clone());
                 continue;
             };
-            // A file with text: the unit's revision now, by one `ont get`; an empty file costs none.
-            let revision = match held.as_deref() {
-                None => None,
-                Some("") => {
-                    not_restarted.push(key.clone());
-                    continue;
-                }
-                Some(text) => {
-                    let read = store::at(store::head(s, self.store(), "unit", key), "unit")?;
-                    let Some((revision, _)) = read.filter(|(_, u)| u["state"] == "draft") else {
-                        continue;
-                    };
-                    if text == revision {
-                        not_restarted.push(key.clone());
-                        continue;
-                    }
-                    Some(revision)
-                }
+            // An empty file costs no store read; else the unit's revision now, by one `ont get`.
+            if held.as_deref() == Some("") {
+                not_restarted.push(key.clone());
+                continue;
+            }
+            let read = store::at(store::head(s, self.store(), "unit", key), "unit")?;
+            let Some((revision, _)) = read.filter(|(_, u)| u["state"] == "draft") else {
+                continue;
             };
+            if held.as_deref() == Some(revision.as_str()) {
+                not_restarted.push(key.clone());
+                continue;
+            }
             let n = flying + started.len();
             if n >= self.work.pages {
                 waiting.push(
@@ -970,28 +964,18 @@ impl Pass {
                 );
                 continue;
             }
-            let path = home.join("started");
-            match &revision {
-                // No file yet: `<pages>/<key>` made, and `started` made new and empty.
-                None => {
-                    let mut dirs = std::fs::DirBuilder::new();
-                    dirs.recursive(true).mode(0o700);
-                    let made = dirs.create(&home).is_ok()
-                        && home.symlink_metadata().is_ok_and(|m| m.is_dir());
-                    if !made {
-                        return Err(fail("io_error", "started", json!(key)));
-                    }
-                    let mut options = std::fs::OpenOptions::new();
-                    options.write(true).create_new(true).mode(0o600);
-                    options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
-                    options
-                        .open(&path)
-                        .map_err(|_| fail("io_error", "started", json!(key)))?;
-                }
-                // Another revision: the unit's revision written first, by a write and a rename.
-                Some(revision) => replace_started(&home, revision)
-                    .map_err(|_| fail("io_error", "started", json!(key)))?,
+            // `<pages>/<key>` made when absent, then the unit's revision written first, by a write
+            // and a rename.
+            let mut dirs = std::fs::DirBuilder::new();
+            dirs.recursive(true).mode(0o700);
+            let made =
+                dirs.create(&home).is_ok() && home.symlink_metadata().is_ok_and(|m| m.is_dir());
+            if !made {
+                return Err(fail("io_error", "started", json!(key)));
             }
+            replace_started(&home, &revision)
+                .map_err(|_| fail("io_error", "started", json!(key)))?;
+            let path = home.join("started");
             let argv = self.command(s, key, true);
             let called = s.call("systemd-run", &argv, &Value::Null, 60_000);
             if called.is_ok_and(|r| r.success) {
