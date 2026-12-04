@@ -50,7 +50,7 @@ A pull request that adds, removes or renames a file under the coverage roots (`c
 - This repository: its schema and the command `ap`, which calls the installed `ont`.
 - Domain crates in other repositories, which pin this repository by Git revision and link `ont`, `ont-core` and `ont-store` as libraries.
 
-The engine is generic: a change that names a domain (a lesson, a student, a packet) belongs in that domain's schema or repository, not in `engine/`. The engine changes only for a named use: say in the pull request which consumer needs it and which real run will show it. Its steps of the check (`./check engine`: rustfmt, clippy and the tests of its workspace, `engine/scripts/check-spec-trace.py`, `engine/scripts/test-install-ont.sh`) run inside `./check` when the engine had to be built, and in the CI job `test` when `engine/` changed. `engine/rust-toolchain.toml` names the root's channel: `engine/scripts/install-ont.sh` builds from `engine/` alone.
+The engine is generic: a change that names a domain (a lesson, a student, a packet) belongs in that domain's schema or repository, not in `engine/`. The engine changes only for a named use: say in the pull request which consumer needs it and which real run will show it. Its steps of the check (`./check engine`: rustfmt, clippy and the tests of its workspace, `engine/scripts/check-spec-trace.py`, `engine/scripts/test-install-ont.sh`) run inside `./check` when the engine had to be built, and in the CI job `engine` when `engine/` changed. `engine/rust-toolchain.toml` names the root's channel: `engine/scripts/install-ont.sh` builds from `engine/` alone.
 
 | Contract | Where it is stated | What relies on it |
 | --- | --- | --- |

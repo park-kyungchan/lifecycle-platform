@@ -8,7 +8,7 @@
 #   ./check lint     the content steps, then rustfmt and clippy (the CI job `lint`)
 #   ./check test     everything of ./check but the content steps, rustfmt and clippy (the CI job `test`)
 #   ./check engine   only the engine's steps: rustfmt, clippy and the tests of the workspace engine/, its trace of
-#                    specs/ont/ and the test of its installer (the CI job `test` when engine/ changed)
+#                    specs/ont/ and the test of its installer (the CI job `engine` when engine/ changed)
 set -euo pipefail
 self=$(realpath "$0")
 cd "$(dirname "$self")"
