@@ -1,4 +1,5 @@
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -7,6 +8,7 @@ from pathlib import Path
 
 SCRIPT = Path(__file__).with_name("check-schema-use.py")
 REPO = Path(__file__).resolve().parent.parent
+FIXTURE = Path(__file__).resolve().parent / "fixtures" / "schema-use"
 
 
 def run(root):
@@ -163,6 +165,186 @@ class CheckSchemaUseTest(unittest.TestCase):
         )
         done = run(root)
         self.assertEqual((done.returncode, done.stdout), (1, "ungranted_fn content/X.md:1 route\n"))
+
+    def fixture(self, allow=None):
+        """A temporary copy of the fixture tree, with ci/schema-use-allow.txt when allow is given."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name) / "r"
+        shutil.copytree(FIXTURE, root)
+        if allow is not None:
+            (root / "ci").mkdir()
+            (root / "ci/schema-use-allow.txt").write_text(allow)
+        return root
+
+    def consumers(self, schema, files):
+        """A temporary tree of the given schema and files."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / "ontology").mkdir()
+        (root / "ontology/work.schema.json").write_text(json.dumps(schema))
+        for rel, content in files.items():
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content)
+        return root
+
+    def test_missing_a_removed_action_is_named_in_a_frame_an_eval_and_a_spec(self):
+        done = run(self.fixture())
+        self.assertEqual(
+            (done.returncode, done.stdout),
+            (
+                1,
+                "missing action crates/ap/src/unit/frames/implementer.md:3 close_unit\n"
+                "missing action evals/suite/cases.json:4 close_unit\n"
+                "missing action specs/ap/unit.md:2 close_unit\n",
+            ),
+        )
+
+    def test_missing_the_allow_file_silences_a_kept_name_and_prints_a_stale_entry(self):
+        kept = "# names kept by the fixture\n\naction close_unit kept by the fixture\n"
+        done = run(self.fixture(kept))
+        self.assertEqual((done.returncode, done.stdout), (0, ""))
+        done = run(self.fixture(kept + "object_type unit held by the schema\nfunction gone used by no file\n"))
+        self.assertEqual(
+            (done.returncode, done.stdout),
+            (1, "stale_allow object_type unit\nstale_allow function gone\n"),
+        )
+
+    def test_missing_a_malformed_allow_line_is_printed(self):
+        allow = (
+            "action close_unit kept\n"
+            "function cost_left\n"
+            "view kpi_board a view is no kind\n"
+            "action Close_unit not a name\n"
+            "action close_unit kept twice\n"
+            "function cost_left  \n"
+        )
+        done = run(self.fixture(allow))
+        self.assertEqual(
+            (done.returncode, done.stdout),
+            (
+                1,
+                "bad_allow ci/schema-use-allow.txt:2\n"
+                "bad_allow ci/schema-use-allow.txt:3\n"
+                "bad_allow ci/schema-use-allow.txt:4\n"
+                "bad_allow ci/schema-use-allow.txt:5\n"
+                "bad_allow ci/schema-use-allow.txt:6\n",
+            ),
+        )
+
+    def test_missing_fn_form_ap_fn_and_ont_fn_in_frames_content_evals_and_specs(self):
+        schema = {"version": 1, "action_types": {}, "views": {}, "functions": {"cost": {}},
+                  "grants": [self.grant("implementer", ["cost"])]}
+        root = self.consumers(
+            schema,
+            {
+                "crates/ap/src/unit/frames/implementer.md": "ap fn cost, ap fn gone and `ont fn gone`\n",
+                "content/AGENTS.md": "one\nont fn left, map fn other, ap fn Gone, ap fn <name>\n",
+                "evals/run": "ap fn gone\n",
+                "specs/ap/x.md": "`ont fn gone` or ap fn cost, then ont fn spec_left\n",
+                "crates/ap/src/door.rs": "ap fn rust_left\n",
+                "scripts/x.sh": "ont fn script_left\n",
+            },
+        )
+        done = run(root)
+        self.assertEqual(
+            (done.returncode, done.stdout),
+            (
+                1,
+                "ungranted_fn crates/ap/src/unit/frames/implementer.md:1 gone\n"
+                "missing function crates/ap/src/unit/frames/implementer.md:1 gone\n"
+                "missing function content/AGENTS.md:2 left\n"
+                "missing function evals/run:1 gone\n"
+                "missing function specs/ap/x.md:1 gone\n"
+                "missing function specs/ap/x.md:1 spec_left\n",
+            ),
+        )
+
+    def test_missing_json_form_action_type_and_object_type_but_not_type(self):
+        schema = {"version": 1, "action_types": {}, "object_types": {"unit": {}}, "views": {}}
+        root = self.consumers(
+            schema,
+            {
+                "crates/ap/src/unit/frames/reviewer.md": '{"object_type": "frame_left"}\n',
+                "content/x.py": 'object_type="py_left"\nd.get("object_type") == "py_left"\n',
+                "deploy/x.json": '{"action_type": "deploy_left"}\n',
+                "evals/a.json": (
+                    '{"action_type": "close_unit", "object_type": "unit"}\n'
+                    '{"type": "ephemeral", "object_type" :  "lesson"}\n'
+                    '{"action_type": "<type>", "object_type": "Unit", "type": "object"}\n'
+                    '{"action_type": name, "object_type": "a\\"b", "action_type": 3}\n'
+                ),
+                "specs/s.md": '`{"action_type":"spec_left"}`\n',
+            },
+        )
+        done = run(root)
+        self.assertEqual(
+            (done.returncode, done.stdout),
+            (
+                1,
+                "missing object_type crates/ap/src/unit/frames/reviewer.md:1 frame_left\n"
+                "missing action evals/a.json:1 close_unit\n"
+                "missing object_type evals/a.json:2 lesson\n"
+                "missing action specs/s.md:1 spec_left\n",
+            ),
+        )
+
+    def test_missing_spec_form_a_backticked_name_next_to_action_function_or_type(self):
+        schema = {"version": 1, "action_types": {"open_unit": {}}, "object_types": {"unit": {}},
+                  "functions": {"cost": {}}, "views": {}}
+        root = self.consumers(
+            schema,
+            {
+                "specs/ap/x.md": (
+                    "The actions `a1`, `a2`, and `a3` or `a4` apply, as the action `open_unit`.\n"
+                    "Functions `f1` and `f2`, or `cost`; the Action types `a5`, or `a6`.\n"
+                    "The object types `o1` and `unit`; Types `o2`.\n"
+                    "`a7` action, `f3` functions, `o3` type and `o4` object types.\n"
+                    "Not read: the value type `v1`, link types `l1`, the Interface type `i1`, a bare x1, action: `x2`,"
+                    " an object action `x3`, a value function `x4`, `x5` value type, `x6` link types, `x7`.\n"
+                    "The action `a8`, the action `a8` and `a8` action.\n"
+                ),
+                "content/x.md": "The action `c1`, and open_unit by hand.\n",
+                "evals/y.md": "The function `e1` and `e2` type.\n",
+            },
+        )
+        done = run(root)
+        self.assertEqual(
+            (done.returncode, done.stdout),
+            (
+                1,
+                "missing action specs/ap/x.md:1 a1\n"
+                "missing action specs/ap/x.md:1 a2\n"
+                "missing action specs/ap/x.md:1 a3\n"
+                "missing action specs/ap/x.md:1 a4\n"
+                "missing function specs/ap/x.md:2 f1\n"
+                "missing function specs/ap/x.md:2 f2\n"
+                "missing action specs/ap/x.md:2 a5\n"
+                "missing action specs/ap/x.md:2 a6\n"
+                "missing object_type specs/ap/x.md:3 o1\n"
+                "missing object_type specs/ap/x.md:3 o2\n"
+                "missing action specs/ap/x.md:4 a7\n"
+                "missing function specs/ap/x.md:4 f3\n"
+                "missing object_type specs/ap/x.md:4 o3\n"
+                "missing object_type specs/ap/x.md:4 o4\n"
+                "missing action specs/ap/x.md:6 a8\n",
+            ),
+        )
+
+    def test_missing_a_schema_without_a_kind_checks_nothing_of_it(self):
+        files = {
+            "specs/x.md": "The action `a`, the function `f`, the type `t` and `ont fn g`.\n",
+            "evals/x.json": '{"action_type": "a", "object_type": "t"}\n',
+        }
+        root = self.consumers({"version": 1, "views": {}}, files)
+        done = run(root)
+        self.assertEqual((done.returncode, done.stdout), (0, ""))
+        (root / "ci").mkdir()
+        (root / "ci/schema-use-allow.txt").write_text("action a kept\nfunction g kept\nfunction nowhere used by none\n")
+        done = run(root)
+        self.assertEqual((done.returncode, done.stdout), (1, "stale_allow function nowhere\n"))
 
     def test_the_repository_passes(self):
         done = run(REPO)
