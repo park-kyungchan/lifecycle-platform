@@ -685,7 +685,7 @@ fn call(
         return Err(fail(
             "readings_missing",
             "unit",
-            json!("the page has no acceptance check and its notes no line beginning Fable"),
+            json!("the page has no acceptance check and its notes no card line"),
         )
         .into());
     }
@@ -758,7 +758,7 @@ fn call(
 }
 /// A unit of the lane `objective` and the class `contract` or `effect` whose stored acceptance is
 /// absent or empty (the test of `specs/ap/work.md` R24 for a page not yet written) and whose notes
-/// hold no line beginning `Fable ` (R3).
+/// hold no card line (R3).
 fn readings_missing(u: &Value) -> bool {
     u["lane"] == "objective"
         && (u["class"] == "contract" || u["class"] == "effect")
@@ -767,7 +767,51 @@ fn readings_missing(u: &Value) -> bool {
             .as_str()
             .unwrap_or_default()
             .lines()
-            .any(|l| l.starts_with("Fable "))
+            .any(card_line)
+}
+/// A card line of `notes` (R3), read from its first byte: a line beginning `Fable ` counts
+/// whatever follows; any other line only in the full form
+/// `<author> <YYYY-MM-DDTHH:MMZ>: <kind>: <text>`, the author 1 to 32 bytes of ASCII letters,
+/// digits and `-` ending at the first space, the 17 bytes after it the time (its shape only), the
+/// kind one of the card's kinds and the text not empty.
+fn card_line(l: &str) -> bool {
+    const KINDS: [&str; 6] = [
+        "Reading",
+        "Interface",
+        "Acceptance",
+        "Constraint",
+        "Spec",
+        "Write set",
+    ];
+    const TIME: &[u8; 17] = b"0000-00-00T00:00Z";
+    if l.starts_with("Fable ") {
+        return true;
+    }
+    let Some((author, rest)) = l.split_once(' ') else {
+        return false;
+    };
+    let author_ok = (1..=32).contains(&author.len())
+        && author
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let Some(time) = rest.as_bytes().get(..TIME.len()) else {
+        return false;
+    };
+    let time_ok = time.iter().zip(TIME).all(|(b, t)| match t {
+        b'0' => b.is_ascii_digit(),
+        t => b == t,
+    });
+    if !author_ok || !time_ok {
+        return false;
+    }
+    let Some(rest) = rest[TIME.len()..].strip_prefix(": ") else {
+        return false;
+    };
+    KINDS.iter().any(|k| {
+        rest.strip_prefix(k)
+            .and_then(|r| r.strip_prefix(": "))
+            .is_some_and(|text| !text.is_empty())
+    })
 }
 /// What every launch of a call has in common (R6).
 struct Stages<'a> {

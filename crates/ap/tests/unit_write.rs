@@ -871,7 +871,7 @@ fn r3_the_unit_is_a_draft_with_a_write_set() {
 #[test]
 fn r3_readings_missing_for_a_unit_with_and_without_a_check() {
     // Lane `objective`, class `contract` or `effect`, no stored acceptance (absent or empty) and no
-    // notes line beginning `Fable `: refused after the read, before anything of R4.
+    // card line in the notes: refused after the read, before anything of R4.
     for (class, acceptance, notes) in [
         ("contract", None, "Invented notes of the Lead."),
         ("effect", None, "Invented notes of the Lead."),
@@ -932,6 +932,67 @@ fn r3_readings_missing_for_a_unit_with_and_without_a_check() {
             (Some("accept"), 0),
             "{set}: {v}"
         );
+    }
+}
+
+// spec: specs/ap/unit-write.md#R3
+#[test]
+fn r3_a_card_line_of_any_author_counts() {
+    // A unit of lane `objective`, class `contract` and no stored acceptance: a card line of any
+    // author in the full form starts the call, and a line beginning `Fable ` still does.
+    for notes in [
+        "Lead 2026-12-04T16:30Z: Reading: x",
+        "Invented notes of the Lead.\nopus-consult-2 2026-12-04T16:30Z: Write set: x",
+        "Fable 2026-12-03: x",
+    ] {
+        let mut f = F::new();
+        f.modify("unit", "u1", json!({"class": "contract", "notes": notes}));
+        f.says(&[F::good()]);
+        let (v, status) = f.ok();
+        assert_eq!(
+            (v["end"].as_str(), status),
+            (Some("accept"), 0),
+            "{notes:?}: {v}"
+        );
+    }
+    // A line not in the full form: refused after the read, before anything of R4.
+    for notes in [
+        "Lead: x",
+        "Lead 2026-12-04T16:30Z: Note: x",
+        "Lead 2026-12-04 16:30Z: Reading: x",
+        "Lead 2026-12-04T16:30Z: Reading: ",
+        "Lead 2026-12-04T16:30Z: Reading x",
+        " Lead 2026-12-04T16:30Z: Reading: x",
+        "lead_1 2026-12-04T16:30Z: Reading: x",
+        "Lead 2026-12-04T16:3xZ: Reading: x",
+        "Fable: x",
+    ] {
+        let mut f = F::new();
+        f.modify("unit", "u1", json!({"class": "contract", "notes": notes}));
+        let r = f.refusal();
+        assert_eq!(
+            code(&r),
+            ("readings_missing".into(), "unit".into()),
+            "{notes:?}"
+        );
+        assert!(f.actions().is_empty(), "{notes:?}");
+        assert!(!f.t.join("pages").exists(), "{notes:?}");
+        assert!(f.roles.is_empty() && f.fetch_calls() == 0, "{notes:?}");
+    }
+    // An author of 32 bytes counts; one of 33 does not.
+    for (author, refused) in [("a".repeat(32), false), ("a".repeat(33), true)] {
+        let notes = format!("{author} 2026-12-04T16:30Z: Spec: x");
+        let mut f = F::new();
+        f.modify("unit", "u1", json!({"class": "contract", "notes": notes}));
+        if refused {
+            assert_eq!(
+                code(&f.refusal()),
+                ("readings_missing".into(), "unit".into())
+            );
+        } else {
+            f.says(&[F::good()]);
+            assert_eq!(f.ok().0["end"].as_str(), Some("accept"), "{notes:?}");
+        }
     }
 }
 
@@ -1757,7 +1818,7 @@ fn r13_the_frame() {
         "A check that names both `AP_BASE` and `AP_HEAD` is of kind `invariant`",
         "A page that fixes a schema fixture or a test schema",
         "ont --store <dir>/store schema install <file>",
-        "A line of `## Notes` that begins `Fable`",
+        "A card line of `## Notes` (unit-write.md R3)",
         "`interface` 20,000",
         "at most 20 acceptance checks, each one line of at most 600 bytes",
         "every line of it that begins `blocking`",
