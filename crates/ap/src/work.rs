@@ -953,7 +953,7 @@ impl Pass {
                 }
                 Some(text) => {
                     let read = store::at(store::head(s, self.store(), "unit", key), "unit")?;
-                    let Some((revision, u)) = read.filter(|(_, u)| u["state"] == "draft") else {
+                    let Some((revision, _)) = read.filter(|(_, u)| u["state"] == "draft") else {
                         continue;
                     };
                     if text == revision {
