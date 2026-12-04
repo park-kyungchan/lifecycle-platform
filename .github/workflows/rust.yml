@@ -198,8 +198,26 @@ jobs:
       - name: Test
         if: steps.scope.outputs.run_rust == 'true'
         run: ./check test
+  engine:
+    name: engine
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install repository-pinned Rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain="$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml)"
+          test -n "$toolchain"
+          rustup toolchain install "$toolchain" --profile minimal --component clippy --component rustfmt
       - name: The engine's steps when engine/ changed
-        if: steps.scope.outputs.run_rust == 'true'
         shell: bash
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
@@ -221,15 +239,16 @@ jobs:
     name: rust
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    needs: [lint, test]
+    needs: [lint, test, engine]
     if: always()
     steps:
-      - name: Both jobs succeeded
+      - name: The three jobs succeeded
         shell: bash
         env:
           LINT_RESULT: ${{ needs.lint.result }}
           TEST_RESULT: ${{ needs.test.result }}
+          ENGINE_RESULT: ${{ needs.engine.result }}
         run: |
           set -euo pipefail
-          echo "lint: $LINT_RESULT, test: $TEST_RESULT"
-          [ "$LINT_RESULT" = success ] && [ "$TEST_RESULT" = success ]
+          echo "lint: $LINT_RESULT, test: $TEST_RESULT, engine: $ENGINE_RESULT"
+          [ "$LINT_RESULT" = success ] && [ "$TEST_RESULT" = success ] && [ "$ENGINE_RESULT" = success ]
