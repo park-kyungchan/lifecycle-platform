@@ -119,6 +119,9 @@ fn same() -> Value {
     s
 }
 
+/// Rows of two text columns.
+type Pairs = Vec<(String, String)>;
+
 fn listing(dir: &Path) -> BTreeSet<String> {
     std::fs::read_dir(dir)
         .unwrap()
@@ -225,9 +228,9 @@ impl T {
         self.file().query_row(sql, [], |r| r.get(0)).unwrap()
     }
     /// The action log, heads and history of `work`, as counts and keys.
-    fn rows(&self) -> (Vec<(String, String)>, Vec<(String, String)>, i64) {
+    fn rows(&self) -> (Pairs, Pairs, i64) {
         let file = self.file();
-        let pairs = |sql: &str| -> Vec<(String, String)> {
+        let pairs = |sql: &str| -> Pairs {
             let mut stmt = file.prepare(sql).unwrap();
             stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
                 .unwrap()
