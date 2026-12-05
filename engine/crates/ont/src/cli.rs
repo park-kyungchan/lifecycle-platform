@@ -49,8 +49,8 @@ struct Cli {
     store_given: bool,
     /// `--sql-store DIR`: `get`, `search`, `around`, `aggregate`, `log`,
     /// `describe` and `render` read the second core, `backup` copies it,
-    /// `action validate`, `action apply`, `action batch`, `fn` and `index`
-    /// run on it.
+    /// `action validate`, `action apply`, `action batch`, `scenario`, `fn`
+    /// and `index` run on it.
     sql_store: Option<PathBuf>,
     now: Option<u64>,
     version: bool,
@@ -380,9 +380,10 @@ pub enum Op {
 fn writes(cli: &Cli) -> bool {
     use crate::usage::Command::*;
     match crate::usage::resolve(&cli.command) {
-        Ok(SchemaInstall | Backup | StoreConvert | Index | ActionApply | ActionBatch | Serve) => {
-            true
-        }
+        Ok(
+            SchemaInstall | Backup | StoreConvert | Index | ActionApply | ActionBatch | Scenario
+            | Serve,
+        ) => true,
         Ok(Render) => cli.render_options.contains_key("--write"),
         _ => false,
     }
@@ -513,6 +514,14 @@ fn dispatch(cli: &Cli, stdin: impl Read, ctx: &Context) -> Result<Answer, Failur
                     dir,
                 );
             }
+            Scenario => {
+                let (request, ctx) = action_request(stdin, ctx)?;
+                return crate::scenario::run_scenario_sql(
+                    &ctx,
+                    &crate::scenario::ScenarioRequest::parse(&request)?,
+                    dir,
+                );
+            }
             Fn => {
                 return crate::function::call_sql(
                     ctx,
@@ -588,6 +597,10 @@ fn dispatch(cli: &Cli, stdin: impl Read, ctx: &Context) -> Result<Answer, Failur
         // The batch runs on the second core only (`specs/ont/action-sql.md` R13).
         ActionBatch => {
             Err(crate::usage::invalid("--sql-store", "action batch takes --sql-store DIR").into())
+        }
+        // A scenario runs on the second core only (`specs/ont/scenario.md` R1).
+        Scenario => {
+            Err(crate::usage::invalid("--sql-store", "scenario takes --sql-store DIR").into())
         }
         Fn => crate::function::call(
             ctx,
@@ -782,6 +795,7 @@ pub fn run(args: &[String], stdin: impl Read, real_uid: u32, effective_uid: u32)
                 | crate::usage::Command::ActionValidate
                 | crate::usage::Command::ActionApply
                 | crate::usage::Command::ActionBatch
+                | crate::usage::Command::Scenario
         )
     });
     let client = if is_action_cmd {

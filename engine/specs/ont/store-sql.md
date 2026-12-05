@@ -62,3 +62,8 @@ Where this core and `ont-store` both answer a case, this core gives `ont-store`'
 ## Renewal
 
 - R38: `Write::renew(object_type, key, observed_at, fresh_until)` changes, inside the transaction, the columns `observed_at` and `fresh_until` of the history row of the object's head (`heads.sequence`), by the one `UPDATE` of `history` this core makes; the `heads` row, every other column and row and the number of rows stay, so the revision and the sequence stay (`index.md` R32, R33). It refuses as `ont-store`'s renewal and writes nothing: no head or a retracted head `revision_conflict`; an `observed_at` before the row's `renewal_goes_back`; the head's observation with the two new times (its fields the head's, every other member its row's) failing `Observation::validate` `invalid_evidence`, or `ont_core::observation_payload` that error's code (`observation_too_large`); integers go through R21.
+
+## Trials
+
+- R39: `Store::trial(domain, f)` runs `f` on the `Write` of one IMMEDIATE transaction on the domain's file, over the set `Store::write` would check against (R6's refresh), and rolls the transaction back whatever `f` answers; the store keeps the set it had. The answer is `f`'s; a domain without a file is `unknown_domain` and a busy file `store_busy`, as for `Store::write`.
+- R40: `Write::begin_step()` runs `SAVEPOINT ont_step`; `Write::end_step(keep)` runs `RELEASE ont_step` when `keep` is true, else `ROLLBACK TO ont_step` then `RELEASE ont_step`, after which the transaction's rows are those it held at `begin_step`. A `begin_step` inside an open step, or an `end_step` without one, is `store_failure`.

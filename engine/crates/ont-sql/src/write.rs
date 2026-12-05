@@ -86,6 +86,8 @@ pub struct Write<'a> {
     pin: &'a SchemaPin,
     /// The store's directory, where the other domains' files are (R31).
     dir: &'a Path,
+    /// Whether a step of R40 is open.
+    step: bool,
 }
 
 fn json_text(value: &impl serde::Serialize) -> Result<String, Refusal> {
@@ -170,10 +172,40 @@ impl<'a> Write<'a> {
             schema,
             pin,
             dir,
+            step: false,
         })
     }
     pub(crate) fn commit(self) -> Result<(), Refusal> {
         db(self.tx.commit())
+    }
+    pub(crate) fn rollback(self) -> Result<(), Refusal> {
+        db(self.tx.rollback())
+    }
+
+    /// Open a step of the transaction (`specs/ont/store-sql.md` R40):
+    /// `SAVEPOINT ont_step`; inside an open step `store_failure`.
+    pub fn begin_step(&mut self) -> Result<(), Refusal> {
+        if self.step {
+            return Err(Refusal::store_failure());
+        }
+        db(self.tx.execute_batch("SAVEPOINT ont_step"))?;
+        self.step = true;
+        Ok(())
+    }
+
+    /// Close the open step (R40): kept, `RELEASE ont_step`; else
+    /// `ROLLBACK TO ont_step` then `RELEASE ont_step`, the transaction's
+    /// rows then those it held at [`Write::begin_step`]. Without an open
+    /// step `store_failure`.
+    pub fn end_step(&mut self, keep: bool) -> Result<(), Refusal> {
+        if !self.step {
+            return Err(Refusal::store_failure());
+        }
+        self.step = false;
+        if !keep {
+            db(self.tx.execute_batch("ROLLBACK TO ont_step"))?;
+        }
+        db(self.tx.execute_batch("RELEASE ont_step"))
     }
 
     /// The schema set this transaction checks against.
