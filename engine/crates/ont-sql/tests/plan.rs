@@ -838,11 +838,11 @@ fn held(version: u64) -> Value {
     types["box"] = json!({"owner":"ontology","primary_key":{"from":"$action_id"},
         "implements":["thing"],"properties":{}});
     types["hold"] = json!({"owner":"ontology","primary_key":{"from":"$action_id"},
-        "properties":{
-            "item":{"type":{"ref":"thing"}},
-            "items":{"type":{"array":{"ref":"thing"}}},
-            "spot":{"type":{"struct":{"at":{"ref":"thing"}}}}
-        }});
+    "properties":{
+        "item":{"type":{"ref":"thing"}},
+        "items":{"type":{"array":{"ref":"thing"}}},
+        "spot":{"type":{"struct":{"at":{"ref":"thing"}}}}
+    }});
     v
 }
 /// The id of the crate `c1`.
