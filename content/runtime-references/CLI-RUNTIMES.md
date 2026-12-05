@@ -53,8 +53,8 @@ Target compaction window is a task decision; verify effective values rather than
 
 | CLI | Native control |
 | --- | --- |
-| Claude Code | `CLAUDE_CODE_AUTO_COMPACT_WINDOW` and `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` in `~/.claude/settings.json` `env` (check `/context` in TUI; single-run: section 10) |
-| Antigravity | Automatic checkpoint summaries; no flag/setting found (section 11) |
+| Claude Code | Window: `/autocompact <size>` (saved per model in `modelSettings`), `autoCompactWindow` in `~/.claude/settings.json`, or `--autocompact <tokens>` for one launch; `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (environment or settings `env`) overrides all three; `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` only compacts earlier. Check with `/autocompact` (no value) in TUI; single-run: section 10 |
+| Antigravity | Automatic checkpoint near the context limit; `/compact [instructions]` checkpoints on demand; no window flag in `agy --help` (section 11) |
 
 ## 5. MCP servers
 
@@ -91,7 +91,7 @@ Installed path: `/root/.agents/skills/<skill>/SKILL.md`, linked symmetrically in
 
 | CLI | Location | Loaded when |
 | --- | --- | --- |
-| Claude Code | `~/.claude/projects/<cwd-dashes>/memory/` (`MEMORY.md` + entries) | Every session in that cwd |
+| Claude Code | `~/.claude/projects/<project>/memory/` (`MEMORY.md` + entries; `<project>` is the Git repository, shared by its worktrees and subdirectories) | Every session in that repository |
 | Antigravity | `~/.gemini/antigravity-cli/brain/` | Per conversation |
 
 Private memory is unreviewed and invisible to other agents (`AGENTS.md` section 5). Delete any entry contradicting shared instructions or task state.
@@ -113,7 +113,7 @@ Single-run flags change no saved config. Account dir: `~/.claude` or `CLAUDE_CON
 | Time / budget cap | Wrap in `timeout <sec>` or `ap run`; `--max-turns <n>`, `--max-budget-usd <amt>` |
 | Permissions | `--permission-mode bypassPermissions` (skip prompts); `--permission-mode auto` (classifier approves/denies without human); `--permission-mode dontAsk` + `--allowedTools "<rule>"`; `--permission-prompts none` (denials in `result.permission_denials`) |
 | Isolation | `--strict-mcp-config` (+ `--mcp-config <file>`); `--settings '{"disableAllHooks":true,"autoMemoryEnabled":false}'` (merge all keys into ONE `--settings`); `--disable-slash-commands`; `--setting-sources user`; `--safe-mode` (skips `CLAUDE.md` too; `--bare` needs API key) |
-| Compaction window | `--settings '{"env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"<tokens>"}}'` (overrides account setting; `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` lowers only; inspect via `--debug-file`) |
+| Compaction window | `--autocompact <tokens>` (this launch only; overrides every settings scope, saves nothing); `CLAUDE_CODE_AUTO_COMPACT_WINDOW` in the environment overrides the flag (a bare number is tokens); `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` lowers only; inspect via `--debug-file` |
 | Events & usage | `session_id` on `init`; `result` (`is_error`, `num_turns`, `permission_denials`, `usage`, `modelUsage`); `tool_use` blocks in `assistant` lines |
 | Resume | `claude --print --output-format stream-json --verbose --resume <session-id> "<prompt>"` in same cwd |
 | Rate limits | `rate_limit_event` (`rate_limit_info.status`, `unifiedWindows.{five_hour,seven_day}.{utilization,resetsAt}`); hit shows `"error":"rate_limit"` / `ap run` exit 75 (`cut`) |
@@ -124,15 +124,15 @@ Single-run flags change no saved config. Config dir: `~/.gemini`.
 
 | Need | Flag / detail |
 | --- | --- |
-| Run | `agy --print "<prompt>" --output-format stream-json --model <slug> --effort <effort>` (`--add-dir <dir>`; `agy models` lists valid slugs; stdin JSON uses `--input-format stream-json` without `--print`) |
-| Auto-update | `AGY_CLI_DISABLE_AUTO_UPDATE=1` (a short-lived `--bg-updater` child may still spawn) |
+| Run | `agy --print "<prompt>" --output-format stream-json --model <slug> --effort <effort>` (`--add-dir <dir>`; `agy models` lists valid slugs; stdin JSON uses `--input-format stream-json` with `--output-format stream-json` and without `--print`, one `{"event":"user","message":{"content":"<prompt>"}}` line per turn) |
+| Auto-update | `AGY_CLI_DISABLE_AUTO_UPDATE=true` (a short-lived `--bg-updater` child may still spawn) |
 | Time bound | `--print-timeout <duration>` (e.g. `15m`; may stop output while turn finishes — read result before retrying) |
-| Permissions & confinement | `--dangerously-skip-permissions` (approve all); `--mode auto` (needs terminal sandbox); without either, `read_file` soft-denies (`denied_actions`) while `run_command` executes unrestricted — ALWAYS wrap headless runs in allow-list `bwrap` |
+| Permissions & confinement | `--dangerously-skip-permissions` (approve all); `--mode auto\|accept-edits\|plan`. Unless `agentMode` is set, `agy --print` runs in `auto` where the terminal sandbox is available (it is not where unprivileged user namespaces are blocked), else in `default`, where commands ask; an action needing approval is soft-denied (the run goes on, exit 0, a notice on stderr). Grant ahead with `permissions.allow` rules (`~/.gemini/antigravity-cli/settings.json`, or `--settings` for one run); `--sandbox` forces the sandbox. ALWAYS wrap headless runs in allow-list `bwrap` |
 | Isolation (MCP/hooks/skills) | No CLI flag: run with disposable `HOME=<dir>` containing symlinks only for `.gemini/antigravity-cli/antigravity-oauth-token` (and `.gemini/{AGENTS,GEMINI}.md` if needed) and no `.gemini/config/` (never edit `mcp_config.json` or run `agy mcp disable/remove`). Also `--disable-slash-commands`, `--settings '<json>'` |
-| Compaction | Automatic checkpoint summaries; check `/context` in TUI |
+| Compaction | Automatic checkpoint near the limit; `/compact` on demand; check `/context` in TUI |
 | Events & usage | `conversation_id` on `init`/`step_update`/`result`; `result.{response,status,error,usage}`; `step_update` (`step_type: "tool"`, `tool_name`, `tool_info`) |
 | Resume | `agy --print "<prompt>" --output-format stream-json --conversation <conversation_id>` in same cwd & `HOME` (`--continue` for latest) |
-| Quota | `agy --print /usage` (tab-separated model group, limit, remaining %, reset time) |
+| Quota | `agy usage` (`--json` for JSON) or `agy --print /usage` (tab-separated model group, limit, remaining %, reset time); a model group shares a weekly and a five-hour limit |
 
 ## 12. Claude Code's code mode
 

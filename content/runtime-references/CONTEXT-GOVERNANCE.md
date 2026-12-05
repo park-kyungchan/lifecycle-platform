@@ -10,7 +10,7 @@ Stop at the first step that answers:
 3. The matching skill or reference under `/root/.agents/` (`AGENTS.md` section 8).
 4. Owning area/repo: `CODEBASE-ORIENTATION.md` sections 1–2 -> repo `AGENTS.md` at `origin/main` (`git -C /root/workspace/platforms/<repo> show origin/main:AGENTS.md`) -> table start file.
 5. Scoped search at `origin/main`: `git -C /root/workspace/platforms/<repo> grep -n '<words>' origin/main -- <dir>`.
-6. Design questions (lifecycle, Ontology, Rust, SDD, context governance): `OFFICIAL-DOCS.md` section 4 (`palantir/INDEX.md` directly for Ontology; ROUTES.md for all other topics) -> `llms.txt` -> `grep`.
+6. Design questions (lifecycle, Ontology, Rust, SDD, context governance): `OFFICIAL-DOCS.md` section 4 (`palantir/START.md` and `tools/find.py` for Ontology; ROUTES.md for all other topics) -> `llms.txt` -> `grep`.
 
 ## 2. How to read without waste
 
