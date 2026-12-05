@@ -1,0 +1,205 @@
+#!/usr/bin/env -S python3 -I -B
+"""The fixture store of the question set (specs/evals/questions.md R6), synthetic values only.
+
+  ci/question_set/build --ont BIN --schema FILE --out DIR
+
+Makes DIR (mode 0700): installs FILE into a store of the present core, `DIR/source/store`, applies the
+fixture's 41 actions to it (role `lead`, action 24 `dispatch`; request ids qs-01 to qs-41; action n at
+2026-11-02T09:00:00Z plus n minutes), and converts it into the store of the second core, `DIR/store`. Each
+store has a `roles.json` that gives the calling uid every role of FILE's grants. The last line is
+`{"actions":41,"sql_store":"<DIR>/store","status":"ok"}`; a refusal is one line with exit 2, a refused action
+`{"status":"failed","code":"action_refused","step":n,...}` with exit 1. Standard library only; `ont` is
+called by its arguments, never through a shell.
+"""
+import datetime
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+START = int(datetime.datetime(2026, 11, 2, 9, 0, tzinfo=datetime.timezone.utc).timestamp())
+CALL_SECONDS = 120
+REPOSITORY = "fixture-owner/widgets"
+IMPLEMENTER = {"runtime": "fixture-cli", "model": "fixture-model-a", "effort": "high"}
+VERIFIER = {"runtime": "fixture-cli", "model": "fixture-model-b", "effort": "xhigh"}
+REVIEW = {"model": "fixture-model-b", "effort": "xhigh", "prompt": "/fixture/prompt.md", "prompt_sha256": "b" * 64}
+CLOSE = {"verdict": "accept", "report": "/fixture/report.md", "report_sha256": "c" * 64, "session": "fixture-verifier"}
+HEAD, MERGED = "1" * 40, "e" * 40
+
+
+def sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def stamp(n):
+    return datetime.datetime.fromtimestamp(START + 60 * n, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def say(obj):
+    sys.stdout.write(json.dumps(obj, sort_keys=True) + "\n")
+
+
+class Stop(Exception):
+    def __init__(self, exit_code, **line):
+        super().__init__(line.get("code"))
+        self.exit_code, self.line = exit_code, line
+
+
+def arguments(argv):
+    got, i = {}, 0
+    while i < len(argv):
+        word = argv[i]
+        if word not in ("--ont", "--schema", "--out") or word in got or i + 1 >= len(argv):
+            raise Stop(2, status="refused", code="invalid_argument", field=word)
+        got[word] = argv[i + 1]
+        i += 2
+    for name in ("--ont", "--schema", "--out"):
+        if name not in got:
+            raise Stop(2, status="refused", code="invalid_argument", field=name)
+    return got["--ont"], got["--schema"], got["--out"]
+
+
+class Fixture:
+    def __init__(self, binary, store, namespace):
+        self.binary, self.store, self.namespace = binary, store, namespace
+        self.env = {k: v for k, v in os.environ.items() if k not in ("ONT_AGENT", "ONT_ROLE")}
+        self.step = 0
+
+    def oid(self, kind, key):
+        return {"object_type": kind, "namespace": self.namespace, "native_key": key}
+
+    def call(self, args, request=None, now=None):
+        argv = [self.binary, "--store", self.store, *(["--now", str(now)] if now is not None else []), *args]
+        try:
+            p = subprocess.run(argv, input=json.dumps(request) if request is not None else None, text=True,
+                               capture_output=True, timeout=CALL_SECONDS, env=self.env)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise Stop(1, status="failed", code="ont_failed", args=args[:2], detail=type(e).__name__)
+        try:
+            answer = json.loads(p.stdout)
+        except ValueError:
+            answer = None
+        return p.returncode, answer
+
+    def apply(self, action, parameters, role="lead"):
+        """Action n of the fixture, at START + n minutes; answers the created id of `created` when given."""
+        self.step += 1
+        n = self.step
+        request = {"action_type": action, "parameters": parameters, "request_id": "qs-%02d" % n, "role": role}
+        code, answer = self.call(["action", "apply"], request, now=START + 60 * n)
+        result = answer.get("result", answer) if isinstance(answer, dict) else None
+        if code != 0 or not isinstance(result, dict) or result.get("outcome") != "applied":
+            refusal = answer if isinstance(answer, dict) else {}
+            raise Stop(1, status="failed", code="action_refused", step=n, action_type=action, exit=code,
+                       refusal=refusal.get("code"), failed=refusal.get("failed"))
+        return result
+
+    def created(self, result, kind):
+        return next(e["id"] for e in result["edits"] if e["id"]["object_type"] == kind and e["change"] == "initial")
+
+
+def walk(f):
+    """The fixture's 41 actions, in order."""
+    def request(kind, topic, words, reading):
+        said = stamp(f.step)  # said a minute before the action that records it
+        return f.created(f.apply("record_request", {"words": words, "words_verified": True, "reading": reading, "kind": kind,
+                                                    "topic": topic, "said_at": said}), "request")
+    intent = f.oid("intent", "widget-board")
+    order = request("order", "widget-board", "Build the widget board.", "The user orders a widget board.")  # 1
+    request("decision", "board-colour", "The board stays grey.", "The user decides the board's colour.")  # 2
+    f.apply("draft_intent", {"intent": intent, "outcome": "The widget board lists every widget.",  # 3
+                             "first_user": "The fixture reader, in its first run.", "origin": order})
+    f.apply("add_criterion", {"intent": intent, "statement": "The board lists every widget.", "check": "fixture-check board"})  # 4
+    answer = request("answer", "widget-board", "Yes, build it as drafted.", "The user confirms the widget board.")  # 5
+    f.apply("route_request", {"request": answer, "subject": intent})  # 6
+    f.apply("confirm_intent", {"intent": intent, "by": answer})  # 7
+    plan = f.created(f.apply("start_unit_review", dict(REVIEW, kind="plan", head=sha("plan"), intent=intent)), "review")  # 8
+    f.apply("close_unit_review", dict(CLOSE, review=plan))  # 9
+
+    def unit(key):
+        u = f.oid("unit", key)
+        f.apply("add_unit", {"unit": u, "lane": "objective", "class": "contract", "intent": intent,
+                             "objective": "The widget board shows " + key + ".", "repository": REPOSITORY,
+                             "acceptance": [{"check": "fixture-check " + key, "kind": "fails_on_base"}], "write_set": ["src/**"],
+                             "implementer": IMPLEMENTER, "verifier": VERIFIER, "page_digest": sha("page " + key),
+                             "plan_digest": sha("plan")})
+        f.apply("mark_plan_reviewed", {"unit": u, "review": plan, "digest": sha("plan")})
+        page = f.created(f.apply("start_unit_review", dict(REVIEW, kind="page", head=sha("page " + key), unit=u)), "review")
+        f.apply("close_unit_review", dict(CLOSE, review=page, unit=u))
+        return u
+
+    def finding(key, kind, subject):
+        f.apply("open_finding", {"finding": f.oid("finding", key), "kind": kind, "detector": "fixture-detector",
+                                 "summary": "The fixture's finding " + key + ".", "severity": "act", "subject": subject})
+
+    merged = unit("u-merged")  # 10-13
+    f.apply("ready_unit", {"unit": merged, "intent": intent})  # 14
+    f.apply("start_unit", {"unit": merged, "intent": intent})  # 15
+    run = f.created(f.apply("start_run", dict(IMPLEMENTER, unit=merged, intent=intent, role="implementer")), "run")  # 16
+    f.apply("close_run", {"run": run, "state": "ended", "input_tokens": 1000, "cache_read_tokens": 500,  # 17
+                          "cache_write_tokens": 100, "output_tokens": 200, "settled_usd_micros": 30000})
+    run = f.created(f.apply("start_run", dict(VERIFIER, unit=merged, intent=intent, role="verifier")), "run")  # 18
+    f.apply("close_run", {"run": run, "state": "ended", "input_tokens": 400, "cache_read_tokens": 0,  # 19
+                          "cache_write_tokens": 0, "output_tokens": 100, "settled_usd_micros": 12000})
+    f.apply("record_head", {"unit": merged, "head": HEAD, "writers": ["fixture-writer"], "guarded": False})  # 20
+    packet = f.created(f.apply("start_unit_review", dict(REVIEW, kind="packet", head=HEAD, unit=merged, repository=REPOSITORY)), "review")  # 21
+    f.apply("close_unit_review", dict(CLOSE, review=packet, unit=merged))  # 22
+    f.apply("accept_unit", {"unit": merged, "head": HEAD})  # 23
+    f.apply("approve_unit_by_policy", {"unit": merged, "head": HEAD}, role="dispatch")  # 24
+    f.apply("merge_unit", {"unit": merged, "head": HEAD, "merged_commit": MERGED, "intent": intent})  # 25
+    finding("routing-bar-u-merged", "drift", merged)  # 26
+    amended = unit("u-amended")  # 27-30
+    f.apply("amend_unit", {"unit": amended, "page_digest": sha("page u-amended 2")})  # 31
+    stopped = unit("u-stopped")  # 32-35
+    f.apply("ready_unit", {"unit": stopped, "intent": intent})  # 36
+    f.apply("start_unit", {"unit": stopped, "intent": intent})  # 37
+    f.apply("start_run", dict(IMPLEMENTER, unit=stopped, intent=intent, role="implementer"))  # 38, left running
+    f.apply("stop_unit", {"unit": stopped, "cause": "check_failed", "detail": "The fixture check failed twice."})  # 39
+    f.apply("set_hold", {"subject": stopped, "effect": "fixture effect", "until": "the fixture check passes", "scope": "the fixture"})  # 40
+    finding("u-stopped-check", "incident", stopped)  # 41
+
+
+def build(argv):
+    binary, schema_path, out = arguments(argv)
+    if os.path.lexists(out):
+        raise Stop(2, status="refused", code="out_exists", field="--out")
+    try:
+        schema = json.loads(Path(schema_path).read_text())
+        namespace = schema["namespace"]
+        roles = sorted({g["role"] for g in schema.get("grants", []) if isinstance(g, dict) and isinstance(g.get("role"), str)})
+        assert isinstance(namespace, dict)
+    except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError, AssertionError):
+        raise Stop(2, status="refused", code="schema_unreadable", field="--schema")
+    out = Path(out)
+    os.mkdir(out, 0o700)
+    source = out / "source"
+    os.mkdir(source, 0o700)
+    principals = json.dumps({"principals": {"uid:%d" % os.getuid(): roles}}) + "\n"
+    (source / "roles.json").write_text(principals)
+    (source / "roles.json").chmod(0o644)
+    f = Fixture(binary, str(source / "store"), namespace)
+    code, answer = f.call(["schema", "install", schema_path])
+    if code != 0 or not isinstance(answer, dict) or answer.get("status") != "ok":
+        raise Stop(1, status="failed", code="install_failed", exit=code, refusal=(answer or {}).get("code") if isinstance(answer, dict) else None)
+    walk(f)
+    code, answer = f.call(["store", "convert", str(out / "store")])
+    if code != 0 or not isinstance(answer, dict) or answer.get("status") != "ok":
+        raise Stop(1, status="failed", code="convert_failed", exit=code, refusal=answer.get("code") if isinstance(answer, dict) else None)
+    (out / "store" / "roles.json").write_text(principals)
+    (out / "store" / "roles.json").chmod(0o644)
+    say({"actions": f.step, "sql_store": str(out / "store"), "status": "ok"})
+    return 0
+
+
+def main(argv):
+    try:
+        return build(argv)
+    except Stop as s:
+        say(s.line)
+        return s.exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -75,7 +75,7 @@ python3 -I -B ci/check-schema-use.py
 python3 -I -B ci/skips.py declared
 # Every ci/test_*.py in sorted order, but those that build their stores with the engine: each of these has a step
 # of its own after the build.
-after_build="test_lesson_replay.py test_intake_suite.py"
+after_build="test_lesson_replay.py test_intake_suite.py test_question_set.py"
 for test in $(cd ci && printf '%s\n' test_*.py | LC_ALL=C sort); do
   case " $after_build " in *" $test "*) continue ;; esac
   python3 -I -B -m unittest discover -s ci -p "$test"
@@ -182,6 +182,13 @@ if [ "${CI:-}" = true ] && [ "$(id -u)" != 0 ]; then
 else
   ONT_BIN="$ont_bin" python3 -I -B -m unittest discover -s ci -p 'test_lesson_replay.py'
   ONT_BIN="$ont_bin" python3 -I -B -m unittest discover -s ci -p 'test_intake_suite.py'
+fi
+# The question set (specs/evals/questions.md R7): its fixture store is built with that engine and the set is asked
+# of it through `ont scenario`; a change that answers fewer questions than evals/questions/baseline.json fails.
+if [ "${CI:-}" = true ] && [ "$(id -u)" != 0 ]; then
+  sudo env "ONT_BIN=$ont_bin" "CHECK_SKIPS=$CHECK_SKIPS" python3 -I -B -m unittest discover -s ci -p 'test_question_set.py'
+else
+  ONT_BIN="$ont_bin" python3 -I -B -m unittest discover -s ci -p 'test_question_set.py'
 fi
 # The walk of `ap deliver` on the real installer scripts, with the built ap and a scratch store of the same
 # engine; it kills real processes under one temporary directory. Skipped, saying so, under CI=true.

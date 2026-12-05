@@ -1,0 +1,271 @@
+#!/usr/bin/env -S python3 -I -B
+"""The question set of the engine evaluation: builders' questions with expected reads (specs/evals/questions.md).
+
+  run probe --schema FILE --version N [--cases FILE] [--role ROLE]
+  run answer --sql-store DIR --schema FILE [--cases FILE] [--ont BIN] [--role ROLE] [--expect]
+  run gate --baseline FILE --candidate FILE
+
+`probe` prints FILE's schema with each case's read as the function `question_<id>`, granted to ROLE (default
+`lead`), at version N. `answer` asks each case of a store of the second core through `ont scenario` with the
+probe as the candidate schema, so every read runs on a private copy and nothing is kept; one JSON line a case,
+then a last line with the ids answered. `gate` fails when the candidate answers fewer ids than the baseline.
+A refusal is one line `{"status":"refused","code",...}` with exit 2. Standard library only; `ont` is called by
+its arguments, never through a shell.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CASES = HERE / "cases.json"
+CALL_SECONDS = 300
+CASE_MEMBERS = {"id", "case", "question", "args", "fn", "expect", "gap"}
+
+
+class Refusal(Exception):
+    def __init__(self, code, **members):
+        super().__init__(code)
+        self.line = dict(members, status="refused", code=code)
+
+
+class Failure(Exception):
+    def __init__(self, code, **members):
+        super().__init__(code)
+        self.line = dict(members, status="failed", code=code)
+
+
+def say(obj):
+    sys.stdout.write(json.dumps(obj, sort_keys=True) + "\n")
+    sys.stdout.flush()
+
+
+def options(argv, names, flags=()):
+    """Each of `names` takes one value and is given at most once; `flags` take none. Anything else refuses."""
+    got, i = {}, 0
+    while i < len(argv):
+        word = argv[i]
+        if word in flags and word not in got:
+            got[word] = True
+            i += 1
+        elif word in names and word not in got and i + 1 < len(argv):
+            got[word] = argv[i + 1]
+            i += 2
+        else:
+            raise Refusal("invalid_argument", field=word)
+    return got
+
+
+def need(got, *names):
+    for name in names:
+        if name not in got:
+            raise Refusal("invalid_argument", field=name)
+
+
+def read_cases(path):
+    try:
+        cases = json.loads(Path(path).read_text())
+    except (OSError, UnicodeDecodeError, ValueError):
+        raise Refusal("cases_unreadable", path=str(path))
+    ok = isinstance(cases, list) and all(
+        isinstance(c, dict) and set(c) == CASE_MEMBERS and isinstance(c["id"], str) and c["id"]
+        and (c["fn"] is None) == (c["gap"] is not None)
+        and (c["fn"] is None or (isinstance(c["fn"], dict) and (c["args"] is None or isinstance(c["args"], dict))))
+        for c in cases)
+    if not ok or len({c["id"] for c in cases}) != len(cases):
+        raise Refusal("cases_unreadable", path=str(path))
+    return cases
+
+
+def read_schema(path):
+    try:
+        schema = json.loads(Path(path).read_text())
+    except (OSError, UnicodeDecodeError, ValueError):
+        raise Refusal("schema_unreadable", path=str(path))
+    if not (isinstance(schema, dict) and isinstance(schema.get("domain"), str) and type(schema.get("version")) is int
+            and isinstance(schema.get("functions", {}), dict) and isinstance(schema.get("grants", []), list)):
+        raise Refusal("schema_unreadable", path=str(path))
+    return schema
+
+
+def make_probe(schema, cases, version, role):
+    """FILE's schema with each case's read as `question_<id>`, its name appended to each grant of `role`."""
+    probe = json.loads(json.dumps(schema))
+    functions = probe.setdefault("functions", {})
+    names = []
+    for case in cases:
+        if case["fn"] is None:
+            continue
+        name = "question_" + case["id"]
+        if name in functions:
+            raise Refusal("function_name_taken", name=name)
+        functions[name] = case["fn"]
+        names.append(name)
+    if "grants" in probe:
+        grants = [g for g in probe["grants"] if isinstance(g, dict) and g.get("role") == role]
+        if not grants:
+            raise Refusal("role_not_granted", role=role)
+        for grant in grants:
+            grant["functions"] = list(grant.get("functions", [])) + names
+    probe["version"] = version
+    return probe
+
+
+def probe_verb(argv):
+    got = options(argv, ("--schema", "--version", "--cases", "--role"))
+    need(got, "--schema", "--version")
+    try:
+        version = int(got["--version"])
+    except ValueError:
+        raise Refusal("invalid_argument", field="--version")
+    if version < 1 or str(version) != got["--version"]:
+        raise Refusal("invalid_argument", field="--version")
+    cases = read_cases(got.get("--cases", CASES))
+    schema = read_schema(got["--schema"])
+    probe = make_probe(schema, cases, version, got.get("--role", "lead"))
+    sys.stdout.write(json.dumps(probe, indent=1, ensure_ascii=False) + "\n")
+    return 0
+
+
+def ont(binary, store, verb, request, case=None):
+    """One call `BIN --sql-store DIR <verb>`; answers (exit, parsed answer). An exit other than 0 and 2, or an
+    answer that is not one JSON object, is ont_failed."""
+    env = {k: v for k, v in os.environ.items() if k not in ("ONT_AGENT", "ONT_ROLE")}
+    try:
+        p = subprocess.run([binary, "--sql-store", store, verb], input=json.dumps(request), text=True,
+                           capture_output=True, timeout=CALL_SECONDS, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        raise Failure("ont_failed", case=case, exit=None)
+    if p.returncode not in (0, 2):
+        raise Failure("ont_failed", case=case, exit=p.returncode)
+    try:
+        answer = json.loads(p.stdout)
+    except ValueError:
+        raise Failure("ont_failed", case=case, exit=p.returncode)
+    if not isinstance(answer, dict):
+        raise Failure("ont_failed", case=case, exit=p.returncode)
+    return p.returncode, answer
+
+
+def store_version(answer, domain):
+    """`schema.<domain>.version` of a describe answer (at its top or in `result`), else None."""
+    for where in (answer, answer.get("result")):
+        if isinstance(where, dict) and isinstance(where.get("schema"), dict):
+            pin = where["schema"].get(domain)
+            if isinstance(pin, dict) and type(pin.get("version")) is int:
+                return pin["version"]
+    return None
+
+
+def ask(binary, store, domain, role, probe_path, case, expect):
+    """One case as one scenario; its line, and the pin the step ran under when it answered."""
+    request = {"domain": domain, "role": role, "schema": probe_path,
+               "steps": [{"fn": "question_" + case["id"], "args": case["args"] or {}}]}
+    started = time.monotonic()
+    code, answer = ont(binary, store, "scenario", request, case["id"])
+    line = {"id": case["id"], "case": case["case"], "elapsed_ms": int((time.monotonic() - started) * 1000)}
+    if code == 2:
+        return dict(line, outcome="refused", refusal=answer.get("code")), None
+    steps = answer.get("steps")
+    if answer.get("status") != "ok" or not isinstance(steps, list) or len(steps) != 1 or not isinstance(steps[0], dict):
+        raise Failure("ont_failed", case=case["id"], exit=code)
+    step = steps[0]
+    if step.get("outcome") == "answered":
+        given = step.get("answer")
+        outcome = "differs" if expect and given != case["expect"] else "answered"
+        return dict(line, outcome=outcome, answer=given), answer.get("schema")
+    if step.get("outcome") == "refused" and isinstance(step.get("refusal"), dict):
+        return dict(line, outcome="refused", refusal=step["refusal"].get("code")), answer.get("schema")
+    raise Failure("ont_failed", case=case["id"], exit=code)
+
+
+def answer_verb(argv):
+    got = options(argv, ("--sql-store", "--schema", "--cases", "--ont", "--role"), flags=("--expect",))
+    need(got, "--sql-store", "--schema")
+    cases = read_cases(got.get("--cases", CASES))
+    schema = read_schema(got["--schema"])
+    binary, store, role, domain = got.get("--ont", "ont"), got["--sql-store"], got.get("--role", "lead"), schema["domain"]
+    code, described = ont(binary, store, "describe", {})
+    if code == 2:
+        raise Refusal(described.get("code") or "ont_refused", **{k: v for k, v in described.items() if k not in ("status", "code")})
+    installed = store_version(described, domain)
+    if installed is None:
+        raise Refusal("unknown_domain", domain=domain)
+    probe = make_probe(schema, cases, max(schema["version"], installed + 1), role)
+    scratch = tempfile.mkdtemp()
+    try:
+        probe_path = os.path.join(scratch, "probe.schema.json")
+        with open(probe_path, "w") as f:
+            f.write(json.dumps(probe, indent=1, ensure_ascii=False) + "\n")
+        answered, pin = [], None
+        for case in cases:
+            if case["fn"] is None:
+                say({"id": case["id"], "case": case["case"], "outcome": "gap", "gap": case["gap"]})
+                continue
+            line, ran_under = ask(binary, store, domain, role, probe_path, case, "--expect" in got)
+            if line["outcome"] in ("answered", "differs"):
+                pin = ran_under
+            if line["outcome"] == "answered":
+                answered.append(case["id"])
+            say(line)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    say({"status": "ok", "domain": domain, "schema": pin, "answered": answered, "count": len(answered), "cases": len(cases)})
+    return 0
+
+
+def answered_of(path, field):
+    """`answered` of a JSON object, or of the last line of an answer's output."""
+    try:
+        text = Path(path).read_text()
+    except (OSError, UnicodeDecodeError):
+        raise Refusal("result_unreadable", field=field)
+    candidates = [text]
+    lines = [line for line in text.splitlines() if line.strip()]
+    if lines:
+        candidates.append(lines[-1])
+    for candidate in candidates:
+        try:
+            obj = json.loads(candidate)
+        except ValueError:
+            continue
+        ids = obj.get("answered") if isinstance(obj, dict) else None
+        if isinstance(ids, list) and all(isinstance(i, str) for i in ids):
+            return ids
+    raise Refusal("result_unreadable", field=field)
+
+
+def gate_verb(argv):
+    got = options(argv, ("--baseline", "--candidate"))
+    need(got, "--baseline", "--candidate")
+    baseline = answered_of(got["--baseline"], "--baseline")
+    candidate = answered_of(got["--candidate"], "--candidate")
+    missing = [i for i in baseline if i not in candidate]
+    if missing:
+        say({"status": "failed", "code": "fewer_answered", "missing": missing, "baseline": baseline, "answered": candidate})
+        return 1
+    say({"status": "ok", "baseline": baseline, "answered": candidate})
+    return 0
+
+
+def main(argv):
+    verbs = {"probe": probe_verb, "answer": answer_verb, "gate": gate_verb}
+    if not argv or argv[0] not in verbs:
+        say({"status": "refused", "code": "invalid_argument", "field": argv[0] if argv else "verb"})
+        return 2
+    try:
+        return verbs[argv[0]](argv[1:])
+    except Refusal as r:
+        say(r.line)
+        return 2
+    except Failure as f:
+        say(f.line)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
