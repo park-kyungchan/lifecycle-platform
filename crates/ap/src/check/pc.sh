@@ -3,7 +3,8 @@
 # <seconds> <command>... Once the command's exit status is known it is the last thing written: one line
 # NUL `ap-check <nonce> <status> <MB>` on standard error, <MB> the lowest MemAvailable of this Linux
 # while the command ran, `-` where no command ran. Without that line the caller counts the call lost.
-# Before the command, a step fetches the dependencies of the tree's Cargo.lock, then of engine/Cargo.lock (R18).
+# Before the command, a step fetches the dependencies of the tree's Cargo.lock, then of engine/Cargo.lock,
+# then one step for each bun.lock of the tree fetches its packages into the bun cache (R18).
 work=$1 key=$2 nonce=$3 limit=$4
 shift 4
 start=$(date +%s)
@@ -18,6 +19,7 @@ case $limit in '' | *[!0-9]*) say "bad limit"; exit 3 ;; esac
 case $work in /*) ;; *) say "bad work"; exit 3 ;; esac
 tree=$work/trees/$key repo=$work/repos/$key target=$work/targets/$key home=$work/cargo-home
 in=$work/tmp/$nonce.in tmp=$work/tmp/$nonce
+bun_cache=$work/bun-cache
 # Removes paths; a link is removed, never followed (find does not follow one, even as an argument).
 clean() { find "$@" -type d ! -perm -u=rwx -exec chmod u+rwx {} + 2>/dev/null; rm -rf -- "$@"; }
 # The sampler of the memory (R11), its own process group and session once its setsid ran: ended
@@ -38,7 +40,7 @@ out_of_time() {
   printf '\0ap-check %s %s -\n' "$nonce" 124 >&2
   exit 0
 }
-mkdir -p -- "$work/trees" "$work/repos" "$work/targets" "$home" "$work/locks" "$work/used" "$in" "$tmp" || { say "work directory"; exit 3; }
+mkdir -p -- "$work/trees" "$work/repos" "$work/targets" "$home" "$bun_cache" "$work/locks" "$work/used" "$in" "$tmp" || { say "work directory"; exit 3; }
 tar -x -C "$in" -f - || { say "payload"; exit 3; }
 cat >/dev/null
 
@@ -95,8 +97,8 @@ mkdir -p -- "$target" || { say "target"; exit 3; }
 # What a sandbox of this script sees of the PC (R8), and nothing else: the system's programs
 # read-only at their own paths (a link stays a link); the toolchain of the login environment
 # read-only at its own paths, each part where it exists: rustup's home, the bin of the account's
-# own Cargo home, and the file of ont where neither those nor the system's directories show it; a
-# /proc and a /dev of its own; the call's temporary directory at /tmp. No other path of the account's
+# own Cargo home, and the files of ont and of bun where neither those nor the system's directories
+# show them; a /proc and a /dev of its own; the call's temporary directory at /tmp. No other path of the account's
 # home, of /mnt, /run or /var: the parents of a shown path hold only the names that lead to it, and
 # the root is made read-only once the binds are in place (--remount-ro /).
 rustup_home=${RUSTUP_HOME:-$HOME/.rustup}
@@ -104,6 +106,10 @@ cargo_bin=${CARGO_HOME:-$HOME/.cargo}/bin
 ont=$(command -v ont 2>/dev/null) || ont=
 case $ont in /*) [ -f "$ont" ] || ont= ;; *) ont= ;; esac
 case $ont in /usr/* | /etc/* | /bin/* | /sbin/* | /lib/* | /lib32/* | /lib64/* | /libx32/* | "$rustup_home"/* | "$cargo_bin"/*) ont= ;; esac
+bun=$(command -v bun 2>/dev/null) || bun=
+case $bun in /*) [ -f "$bun" ] || bun= ;; *) bun= ;; esac
+bun_shown=$bun
+case $bun_shown in /usr/* | /etc/* | /bin/* | /sbin/* | /lib/* | /lib32/* | /lib64/* | /libx32/* | "$rustup_home"/* | "$cargo_bin"/*) bun_shown= ;; esac
 view=(--ro-bind /usr /usr --ro-bind /etc /etc)
 for p in /bin /sbin /lib /lib32 /lib64 /libx32; do
   if [ -L "$p" ]; then
@@ -116,6 +122,7 @@ for p in "$rustup_home" "$cargo_bin"; do
   case $p in /*) [ ! -d "$p" ] || view+=(--ro-bind "$p" "$p") ;; esac
 done
 [ -z "$ont" ] || view+=(--ro-bind "$ont" "$ont")
+[ -z "$bun_shown" ] || view+=(--ro-bind "$bun_shown" "$bun_shown")
 view+=(--dev /dev --proc /proc --bind "$tmp" /tmp)
 # One namespace each for the user (uid 0) and the processes, ended with the sandbox.
 ns=(--unshare-user --uid 0 --gid 0 --unshare-pid --die-with-parent --new-session)
@@ -128,22 +135,26 @@ ns=(--unshare-user --uid 0 --gid 0 --unshare-pid --die-with-parent --new-session
 # where that lies outside /etc. Its outputs go to standard error. The bound ending it ends the call; a
 # failure otherwise is the PC's side failing before the command: no status line, so the call is lost
 # and runs there. The root's step first, then the one of the engine's own workspace, engine/.
-fetch() {
+# step <writable path> <command>...: one step in that sandbox, the path given writable in it; its
+# status is the command's, and the bound reached ends the call.
+step() {
+  rw=$1
+  shift
   resolv=()
   r=$(readlink -f /etc/resolv.conf 2>/dev/null) || r=
   case $r in /etc/* | '') ;; /*) [ ! -f "$r" ] || resolv=(--ro-bind "$r" "$r") ;; esac
   left=$((start + limit - $(date +%s)))
   [ "$left" -ge 1 ] || out_of_time
   timeout -k 10 "$left" nice -n 10 bwrap "${ns[@]}" "${view[@]}" ${resolv[@]+"${resolv[@]}"} \
-    --ro-bind "$tree" "$tree" --ro-bind "$repo" "$tree/.git" --bind "$home" "$home" --remount-ro / \
-    --setenv CARGO_HOME "$home" --setenv TMPDIR /tmp --unsetenv CARGO_NET_OFFLINE --unsetenv CARGO_TARGET_DIR \
-    --chdir /tmp -- cargo fetch --locked --manifest-path "$1" </dev/null >&2
-  fetched=$?
-  if [ "$fetched" -ne 0 ]; then
-    case $fetched in 124 | 137) [ $(($(date +%s) - start)) -lt "$limit" ] || out_of_time ;; esac
-    say "fetch"; exit 3
-  fi
+    --ro-bind "$tree" "$tree" --ro-bind "$repo" "$tree/.git" --bind "$rw" "$rw" --remount-ro / \
+    --setenv CARGO_HOME "$home" --setenv BUN_INSTALL_CACHE_DIR "$bun_cache" --setenv TMPDIR /tmp \
+    --unsetenv CARGO_NET_OFFLINE --unsetenv CARGO_TARGET_DIR \
+    --chdir /tmp -- "$@" </dev/null >&2
+  stepped=$?
+  case $stepped in 124 | 137) [ $(($(date +%s) - start)) -lt "$limit" ] || out_of_time ;; esac
+  return "$stepped"
 }
+fetch() { step "$home" cargo fetch --locked --manifest-path "$1" || { say "fetch"; exit 3; }; }
 if [ -f "$tree/Cargo.toml" ] && [ ! -L "$tree/Cargo.toml" ] && [ -f "$tree/Cargo.lock" ] && [ ! -L "$tree/Cargo.lock" ]; then
   fetch "$tree/Cargo.toml"
 fi
@@ -151,6 +162,44 @@ if [ -d "$tree/engine" ] && [ ! -L "$tree/engine" ] &&
   [ -f "$tree/engine/Cargo.toml" ] && [ ! -L "$tree/engine/Cargo.toml" ] &&
   [ -f "$tree/engine/Cargo.lock" ] && [ ! -L "$tree/engine/Cargo.lock" ]; then
   fetch "$tree/engine/Cargo.toml"
+fi
+# The packages of each bun.lock (R18): a regular file named bun.lock, found without following a link
+# and outside .git, imported, target and node_modules, in the byte order of its path. Its step runs
+# bun install --frozen-lockfile --ignore-scripts in a copy under the call's /tmp that holds the lock,
+# every package.json under the lock's directory (outside .git and node_modules) and each regular file
+# a file: dependency of those names inside that directory: no bunfig.toml or .npmrc reaches bun, so
+# the tree chooses no registry, and --ignore-scripts, so no code runs. The sandbox is the one of the
+# cargo steps with the bun cache, not the cargo home, writable. A lock with a file: or link:
+# dependency outside its directory has no step; a step that fails says so and the command still runs.
+# bun_copy <lock's directory> <copy>: 0 copied, 2 a dependency outside, 1 a failure.
+bun_copy() {
+  top=$(readlink -f -- "$1") && mkdir -p -- "$2" && cp -- "$1/bun.lock" "$2/bun.lock" || return 1
+  while IFS= read -r -d '' f; do
+    mkdir -p -- "$2/${f%/*}" && cp -- "$1/$f" "$2/$f" || return 1
+    while IFS= read -r spec; do
+      spec=${spec#\"} spec=${spec%\"}
+      spec=${spec#*:}
+      case $spec in /*) p=$spec ;; *) p=$1/${f%/*}/$spec ;; esac
+      real=$(readlink -m -- "$p") || return 1
+      case $real in "$top" | "$top"/*) ;; *) return 2 ;; esac
+      [ ! -f "$real" ] || { mkdir -p -- "$2/$(dirname -- "${real#"$top"/}")" && cp -- "$real" "$2/${real#"$top"/}"; } || return 1
+    done < <(grep -oE '"(file|link):[^"]*"' -- "$1/$f")
+  done < <(cd -- "$1" && find . \( -name .git -o -name node_modules \) -prune -o -name package.json -type f -print0)
+}
+if [ -n "$bun" ]; then
+  n=0
+  while IFS= read -r -d '' lock; do
+    n=$((n + 1)) dir=${lock%/bun.lock} copy=$tmp/bun/$n
+    rel=${dir#"$tree"} rel=${rel#/}
+    rel=${rel:-.}
+    bun_copy "$dir" "$copy"
+    case $? in
+    0) step "$bun_cache" "$bun" install --frozen-lockfile --ignore-scripts --cwd "/tmp/bun/$n" || say "bun fetch $rel: exit $?" ;;
+    2) say "bun fetch $rel: dependency outside" ;;
+    *) say "fetch"; exit 3 ;;
+    esac
+    clean "$copy"
+  done < <(find "$tree" \( -name .git -o -name imported -o -name target -o -name node_modules \) -prune -o -name bun.lock -type f -print0 | LC_ALL=C sort -z)
 fi
 
 # The memory while the command runs (R11): MemAvailable of this Linux in kB, read here, outside the
@@ -177,10 +226,11 @@ else
     sampler=$!
   fi
   # The command (R8): the view above, a network namespace of its own with the loopback alone, the
-  # tree and the target directory writable, the cargo home read-only, the network off for cargo.
+  # tree and the target directory writable, the cargo home read-only, the network off for cargo; the
+  # bun cache read-only and named by BUN_INSTALL_CACHE_DIR, so that ./check installs offline from it.
   timeout -k 10 "$left" nice -n 10 bwrap "${ns[@]}" --unshare-net "${view[@]}" \
-    --bind "$tree" "$tree" --ro-bind "$repo" "$tree/.git" --bind "$target" "$target" --ro-bind "$home" "$home" --remount-ro / \
-    --setenv CARGO_TARGET_DIR "$target" --setenv CARGO_HOME "$home" --setenv TMPDIR /tmp \
+    --bind "$tree" "$tree" --ro-bind "$repo" "$tree/.git" --bind "$target" "$target" --ro-bind "$home" "$home" --ro-bind "$bun_cache" "$bun_cache" --remount-ro / \
+    --setenv CARGO_TARGET_DIR "$target" --setenv CARGO_HOME "$home" --setenv BUN_INSTALL_CACHE_DIR "$bun_cache" --setenv TMPDIR /tmp \
     --setenv AP_CHECK_HOST pc --setenv CARGO_INCREMENTAL 0 --setenv CARGO_PROFILE_DEV_DEBUG 0 --setenv CARGO_PROFILE_TEST_DEBUG 0 \
     --setenv CARGO_NET_OFFLINE true \
     --chdir "$tree" -- "$@" </dev/null
