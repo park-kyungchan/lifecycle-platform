@@ -34,6 +34,12 @@ fn remove_with_sidecars(path: &Path) {
     }
 }
 
+/// Whether the path or one of its sidecars is there, a link counted (R15).
+fn found_with_sidecars(path: &Path) -> bool {
+    let exists = |p: &Path| std::fs::symlink_metadata(p).is_ok();
+    exists(path) || SIDECARS.iter().any(|s| exists(&sidecar(path, s)))
+}
+
 /// A refusal of `ont-sql` to a schema command: `schema_violation` with the
 /// input feedback of the present core and the violations,
 /// `install_requires_commit` at `--sql-store` (R14), any other as the
@@ -232,10 +238,14 @@ pub(crate) fn install(
         Some(d) => Some(backup_target(&store, d)?),
         None => None,
     };
+    // A target or sidecar there before the install is left as found (R15).
+    let found = target.as_deref().is_some_and(found_with_sidecars);
     let planned = match store.install_planned(&bytes, &install, target.as_deref()) {
         Ok(planned) => planned,
         Err(e) => {
-            if let Some(target) = &target {
+            if let Some(target) = &target
+                && !found
+            {
                 remove_with_sidecars(target);
             }
             let plan = matches!(e.code, "migration_missing" | "plan_not_accepted")
@@ -257,7 +267,9 @@ pub(crate) fn install(
                 .then(|| dir.join("backup").join(name).display().to_string())
         }
         (Some(target), _) => {
-            remove_with_sidecars(target);
+            if !found {
+                remove_with_sidecars(target);
+            }
             None
         }
         _ => None,
