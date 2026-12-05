@@ -4,7 +4,7 @@ Read this before a schema or engine change goes to the user. Section 1 is the pa
 
 ## 1. The path of a change
 
-1. A real case and its row of palantir/INDEX.md (steps 1 and 2 of the skill's order). No case, no change.
+1. A real case and its row of the map of its cell, found from palantir/START.md (steps 1 and 2 of the skill's order). No case, no change.
 2. The proposal, in the form of section 2. The skill `into` picks the frame: `codebase` for what is, `design-doc` for a proposal, `concept` for a term.
 3. The user's acceptance is a typed message of the user. Proposals are batched before a wave, not shown one by one inside it. The questions to the user follow the form as a typed message of their own, apart from it.
 4. A fresh session that did not write the change attacks it. The stages and their reviewers come from the member `reviews.models` of the host's policy.
