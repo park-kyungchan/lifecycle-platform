@@ -229,12 +229,17 @@
    ]
   ],
   "large_lines": 500,
+  "implementer_efforts": [
+   "low",
+   "medium",
+   "high"
+  ],
   "map": {
    "default": {
     "small": {
      "implementer": [
       "claude",
-      "opus"
+      "sonnet"
      ],
      "verifier": [
       "claude",
@@ -256,7 +261,7 @@
     "small": {
      "implementer": [
       "claude",
-      "opus"
+      "sonnet"
      ],
      "verifier": [
       "claude",
@@ -278,7 +283,7 @@
     "small": {
      "implementer": [
       "claude",
-      "opus"
+      "sonnet"
      ],
      "verifier": [
       "claude",
@@ -300,7 +305,7 @@
     "small": {
      "implementer": [
       "claude",
-      "opus"
+      "sonnet"
      ],
      "verifier": [
       "claude",
@@ -322,7 +327,7 @@
     "small": {
      "implementer": [
       "claude",
-      "opus"
+      "sonnet"
      ],
      "verifier": [
       "claude",
@@ -344,7 +349,7 @@
     "small": {
      "implementer": [
       "claude",
-      "opus"
+      "sonnet"
      ],
      "verifier": [
       "claude",
@@ -366,7 +371,7 @@
     "small": {
      "implementer": [
       "claude",
-      "opus"
+      "sonnet"
      ],
      "verifier": [
       "claude",
@@ -388,7 +393,7 @@
     "small": {
      "implementer": [
       "claude",
-      "opus"
+      "sonnet"
      ],
      "verifier": [
       "claude",
@@ -410,7 +415,7 @@
     "small": {
      "implementer": [
       "claude",
-      "opus"
+      "sonnet"
      ],
      "verifier": [
       "claude",

@@ -1096,11 +1096,15 @@ impl Pass {
     }
 
     /// The routing map's tests of a `ready` candidate (R27), as its `waits_on`: nothing without the member
-    /// `routing` or for a unit without a kind and both tiers; the live bars come from one search a pass.
+    /// `routing`; the effort test runs on every candidate and takes no search; the three tests skip a unit without a
+    /// kind and both tiers; the live bars come from one search a pass.
     fn routed(&mut self, s: &mut impl System, f: &Value) -> Result<Option<String>, Failure> {
         let Some(r) = self.routing.clone() else {
             return Ok(None);
         };
+        if let Err(e) = routing::effort(&r, f) {
+            return Ok(Some(routing::wait_text(&e)));
+        }
         if !routing::checked(f) {
             return Ok(None);
         }
