@@ -827,3 +827,145 @@ fn a_link_at_a_new_domain_file_is_store_path_is_symlink() {
     assert!(!elsewhere.exists());
     assert!(store.domains().is_empty());
 }
+
+/// `shelf` at `version` with the interface `thing`, implemented by `crate`
+/// and a type `box`, and a type `hold` that refers to it three ways.
+fn held(version: u64) -> Value {
+    let mut v = shelf(version);
+    v["interfaces"] = json!({"thing":{"properties":{}}});
+    let types = &mut v["object_types"];
+    types["crate"]["implements"] = json!(["thing"]);
+    types["box"] = json!({"owner":"ontology","primary_key":{"from":"$action_id"},
+        "implements":["thing"],"properties":{}});
+    types["hold"] = json!({"owner":"ontology","primary_key":{"from":"$action_id"},
+        "properties":{
+            "item":{"type":{"ref":"thing"}},
+            "items":{"type":{"array":{"ref":"thing"}}},
+            "spot":{"type":{"struct":{"at":{"ref":"thing"}}}}
+        }});
+    v
+}
+/// The id of the crate `c1`.
+fn crate_c1() -> Value {
+    json!({"object_type":"crate","namespace":{"instance":"test","account":"shelf"},"native_key":"c1"})
+}
+/// The `narrowed` changes of a plan, as `summary` reads them.
+fn narrowed_rows(plan: &ont_sql::Plan) -> Vec<(&'static str, String, bool, u64)> {
+    summary(plan)
+        .into_iter()
+        .filter(|c| c.0 == "narrowed")
+        .collect()
+}
+
+#[test]
+fn r4_a_shrunk_interface_narrows_its_references() {
+    // spec: specs/ont/schema-plan.md#R4
+    // spec: specs/ont/schema-plan.md#R5
+    // spec: specs/ont/schema-plan.md#R6
+    let t = Temp::new();
+    let mut store = Store::open(&t.dir()).unwrap();
+    store.install_schema(&bytes(&held(1)), &install()).unwrap();
+    let c1 = crate_c1();
+    put(
+        &mut store,
+        &[
+            ("crate", "c1", vec![]),
+            ("box", "x1", vec![]),
+            (
+                "hold",
+                "h1",
+                vec![
+                    ("item", c1.clone()),
+                    ("items", json!([c1.clone()])),
+                    ("spot", json!({"at": c1})),
+                ],
+            ),
+        ],
+    );
+    let before = state(&t.dir());
+    let refs = [
+        "/object_types/hold/properties/item",
+        "/object_types/hold/properties/items",
+        "/object_types/hold/properties/spot",
+    ];
+    let expected: Vec<_> = refs.iter().map(|p| row("narrowed", p, true, 1)).collect();
+    let check = |plan: &ont_sql::Plan| {
+        assert_eq!(narrowed_rows(plan), expected);
+        for change in plan.changes.iter().filter(|c| c.kind == "narrowed") {
+            assert_eq!(change.keys, vec!["h1".to_string()]);
+            assert_eq!(change.migration, None);
+        }
+        assert_eq!(plan.uncovered, refs.map(str::to_string).to_vec());
+        assert!(plan.breaking);
+    };
+    // `crate` no longer implements `thing`.
+    let mut shrunk = held(2);
+    shrunk["object_types"]["crate"]
+        .as_object_mut()
+        .unwrap()
+        .remove("implements");
+    check(&store.plan_schema(&bytes(&shrunk)).unwrap());
+    // The interface removed, `thing` an object type of its own.
+    let mut gone = held(2);
+    gone.as_object_mut().unwrap().remove("interfaces");
+    for ty in ["crate", "box"] {
+        gone["object_types"][ty]
+            .as_object_mut()
+            .unwrap()
+            .remove("implements");
+    }
+    gone["object_types"]["thing"] =
+        json!({"owner":"ontology","primary_key":{"from":"$action_id"},"properties":{}});
+    let plan = store.plan_schema(&bytes(&gone)).unwrap();
+    check(&plan);
+    let removed: Vec<_> = summary(&plan)
+        .into_iter()
+        .filter(|c| c.1 == "/interfaces/thing")
+        .collect();
+    assert_eq!(removed, vec![row("removed", "/interfaces/thing", true, 0)]);
+    // The gate: uncovered, then without a request, then installed.
+    let refusal = store.install_planned(&bytes(&shrunk), &accepted("req-1"), Some(&t.target()));
+    assert_eq!(refused(refusal), "migration_missing");
+    assert_eq!(state(&t.dir()), before);
+    assert!(!t.target().exists());
+    shrunk["migrations"] = json!([
+        {"narrow":{"object_type":"hold","property":"item","value":null}},
+        {"narrow":{"object_type":"hold","property":"items","value":null}},
+        {"narrow":{"object_type":"hold","property":"spot","value":null}}
+    ]);
+    let plan = store.plan_schema(&bytes(&shrunk)).unwrap();
+    assert!(plan.uncovered.is_empty());
+    let migrations: Vec<_> = plan
+        .changes
+        .iter()
+        .filter(|c| c.kind == "narrowed")
+        .map(|c| c.migration)
+        .collect();
+    assert_eq!(migrations, vec![Some(0), Some(1), Some(2)]);
+    let refusal = store.install_planned(&bytes(&shrunk), &install(), Some(&t.target()));
+    assert_eq!(refused(refusal), "plan_not_accepted");
+    assert_eq!(state(&t.dir()), before);
+    let planned = store
+        .install_planned(&bytes(&shrunk), &accepted("req-1"), Some(&t.target()))
+        .unwrap();
+    assert_eq!(planned.migrated, 1);
+    let head = store.head("shelf", "hold", "h1").unwrap().unwrap();
+    assert!(head.fields.is_empty(), "{:?}", head.fields);
+    // An added implementer narrows nothing.
+    let t2 = Temp::new();
+    let mut fresh = Store::open(&t2.dir()).unwrap();
+    fresh.install_schema(&bytes(&held(1)), &install()).unwrap();
+    put(
+        &mut fresh,
+        &[
+            ("crate", "c1", vec![]),
+            ("hold", "h1", vec![("item", crate_c1())]),
+        ],
+    );
+    let mut wider = held(2);
+    wider["object_types"]["book"]["implements"] = json!(["thing"]);
+    let plan = fresh.plan_schema(&bytes(&wider)).unwrap();
+    assert!(narrowed_rows(&plan).is_empty(), "{:?}", summary(&plan));
+    assert!(!plan.breaking);
+    assert!(plan.uncovered.is_empty());
+}

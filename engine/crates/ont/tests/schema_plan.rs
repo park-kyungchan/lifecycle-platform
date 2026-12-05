@@ -855,3 +855,92 @@ fn plan_and_accepted_by_need_the_second_core() {
     let options = help["commands"][0]["options"].as_array().unwrap();
     assert!(options.contains(&json!("--sql-store")) && options.contains(&json!("--accepted-by")));
 }
+
+#[test]
+fn r15_a_target_already_there_is_kept() {
+    // spec: specs/ont/schema-plan.md#R15
+    let t = Temp::new();
+    let v1_path = t.schema("v1.json", &shelf(1));
+    let (code, first) = ont(&[
+        "--sql-store",
+        &t.dir_arg(),
+        "--now",
+        "100",
+        "schema",
+        "install",
+        &v1_path,
+    ]);
+    assert_eq!(code, 0, "{first}");
+    put(
+        &t.dir(),
+        "shelf",
+        &shelf_scope(),
+        &[("crate", "c1", json!({}))],
+    );
+    let before = state(&t.dir(), "shelf");
+    // A private target and its `-wal` there before the install.
+    let backup = t.dir().canonicalize().unwrap().join("backup");
+    std::fs::create_dir(&backup).unwrap();
+    std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let target = backup.join(format!(".install-{}-shelf.sqlite", std::process::id()));
+    let wal = backup.join(format!(".install-{}-shelf.sqlite-wal", std::process::id()));
+    std::fs::write(&target, b"not this install's copy").unwrap();
+    std::fs::write(&wal, b"not this install's wal").unwrap();
+    let found = |t: &Temp| {
+        assert_eq!(std::fs::read(&target).unwrap(), b"not this install's copy");
+        assert_eq!(std::fs::read(&wal).unwrap(), b"not this install's wal");
+        assert!(!t.kept().exists());
+        assert_eq!(state(&t.dir(), "shelf"), before);
+    };
+    // A gate refusal before any copy.
+    let mut v2 = without_crate(2);
+    v2["object_types"]["book"]["properties"]["shelf_no"] = json!({"type":"integer"});
+    let v2_path = t.schema("v2.json", &v2);
+    let (code, missing) = ont(&[
+        "--sql-store",
+        &t.dir_arg(),
+        "--now",
+        "200",
+        "schema",
+        "install",
+        &v2_path,
+        "--accepted-by",
+        "req-2",
+    ]);
+    assert_eq!(
+        (code, missing["code"].clone()),
+        (2, json!("migration_missing")),
+        "{missing}"
+    );
+    found(&t);
+    // The copy refused at its target.
+    let mut v3 = shelf(3);
+    v3["object_types"]["book"]["properties"]["shelf_no"] = json!({"type":"integer"});
+    let v3_path = t.schema("v3.json", &v3);
+    let args = [
+        "--sql-store",
+        &t.dir_arg(),
+        "--now",
+        "300",
+        "schema",
+        "install",
+        &v3_path,
+    ];
+    let (code, exists) = ont(&args);
+    assert_eq!(
+        (code, exists["code"].clone()),
+        (2, json!("backup_target_exists")),
+        "{exists}"
+    );
+    found(&t);
+    // Removed by its owner, the same install copies and keeps.
+    std::fs::remove_file(&target).unwrap();
+    std::fs::remove_file(&wal).unwrap();
+    let (code, installed) = ont(&args);
+    assert_eq!(code, 0, "{installed}");
+    assert_eq!(
+        installed["result"]["backup"],
+        json!(t.kept().display().to_string())
+    );
+    assert!(t.no_private_copy());
+}

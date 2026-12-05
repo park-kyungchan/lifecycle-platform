@@ -300,8 +300,9 @@ fn definition_narrows(a: &Value, b: &Value) -> bool {
     })
 }
 
-/// A property's `type` or `max_bytes` narrowed (R4): `max_bytes` raised or
-/// removed in B does not narrow.
+/// A property's `type` or `max_bytes` narrowed, or a reference of its type
+/// admitting fewer object types in B (R4): `max_bytes` raised or removed in
+/// B does not narrow.
 fn narrowed(a: &Value, b: &Value, x: &Value, y: &Value) -> bool {
     let null = Value::Null;
     let ta = resolve(x.get("type").unwrap_or(&null), object(a, "value_types"));
@@ -312,7 +313,59 @@ fn narrowed(a: &Value, b: &Value, x: &Value, y: &Value) -> bool {
         (None, Some(_)) => true,
         (Some(old), Some(new)) => new < old,
     };
-    narrows(&ta, &tb) || max_narrowed
+    narrows(&ta, &tb) || max_narrowed || references_narrowed(a, b, y)
+}
+
+/// The target of every `{"ref": t}` in the JSON of a property type, at any
+/// depth: the type itself, an array's item, each field of a struct.
+fn ref_targets<'a>(ty: &'a Value, out: &mut BTreeSet<&'a str>) {
+    let Value::Object(map) = ty else {
+        return;
+    };
+    if let Some(target) = map.get("ref").and_then(Value::as_str) {
+        out.insert(target);
+    }
+    if let Some(inner) = map.get("array") {
+        ref_targets(inner, out);
+    }
+    if let Some(Value::Object(fields)) = map.get("struct") {
+        for field in fields.values() {
+            ref_targets(field, out);
+        }
+    }
+}
+
+/// The object types a reference `{"ref": target}` of the parsed schema
+/// admits: those that implement `target` when the schema declares the
+/// interface `target` (possibly none), else `target` alone, as
+/// `Schema::reference_admits` reads them.
+fn admitted<'a>(schema: &'a Value, target: &'a str) -> BTreeSet<&'a str> {
+    if member(object(schema, "interfaces"), target).is_none() {
+        return BTreeSet::from([target]);
+    }
+    object(schema, "object_types")
+        .into_iter()
+        .flatten()
+        .filter(|(_, def)| {
+            def.get("implements")
+                .and_then(Value::as_array)
+                .is_some_and(|list| list.iter().any(|i| i.as_str() == Some(target)))
+        })
+        .map(|(name, _)| name.as_str())
+        .collect()
+}
+
+/// Whether a reference in B's property type `y` admits fewer object types
+/// in B than in A (R4). B's type is read: when A's differs, `narrows`
+/// answers already.
+fn references_narrowed(a: &Value, b: &Value, y: &Value) -> bool {
+    let mut targets = BTreeSet::new();
+    if let Some(ty) = y.get("type") {
+        ref_targets(ty, &mut targets);
+    }
+    targets
+        .into_iter()
+        .any(|t| !admitted(a, t).is_subset(&admitted(b, t)))
 }
 
 /// The `deprecated` or `undeprecated` change of a member in both.
