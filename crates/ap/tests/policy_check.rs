@@ -921,11 +921,7 @@ fn r21_the_repository_policy_routes_small_implementers_to_claude_sonnet() {
                     ("small", "implementer") => json!(["claude", "sonnet"]),
                     _ => json!(["claude", "opus"]),
                 };
-                assert_eq!(
-                    tier,
-                    &lowest,
-                    "routing.map.{kind}.{size}.{role} is {tier}"
-                );
+                assert_eq!(tier, &lowest, "routing.map.{kind}.{size}.{role} is {tier}");
                 tiers += 1;
             }
         }

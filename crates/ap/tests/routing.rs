@@ -675,22 +675,47 @@ fn r5_an_implementer_effort_outside_the_list_is_refused() {
         u[field]["effort"] = json!(effort);
         u
     };
-    let refused = || ("effort_not_allowed".to_owned(), "implementer".to_owned(), allowed.clone());
+    let refused = || {
+        (
+            "effort_not_allowed".to_owned(),
+            "implementer".to_owned(),
+            allowed.clone(),
+        )
+    };
     let mut f = Fake::new();
     f.policy(efforts.clone());
     // An add whose implementer effort is xhigh: refused, nothing applied.
-    let e = op(&mut f, &["add"], at(unit("u1", "rust", HAIKU, SONNET), "implementer", "xhigh")).unwrap_err();
+    let e = op(
+        &mut f,
+        &["add"],
+        at(unit("u1", "rust", HAIKU, SONNET), "implementer", "xhigh"),
+    )
+    .unwrap_err();
     assert_eq!(refusal(&e), refused());
     assert!(!f.objects.contains_key(&("unit".into(), "u1".into())));
     // A unit without a kind at xhigh likewise, without a search.
     f.calls.clear();
-    let e = op(&mut f, &["add"], at(unit("u2", "", HAIKU, SONNET), "implementer", "xhigh")).unwrap_err();
+    let e = op(
+        &mut f,
+        &["add"],
+        at(unit("u2", "", HAIKU, SONNET), "implementer", "xhigh"),
+    )
+    .unwrap_err();
     assert_eq!(refusal(&e), refused());
     assert!(!f.objects.contains_key(&("unit".into(), "u2".into())));
-    assert!(!f.names().iter().any(|n| n.starts_with("search")), "{:?}", f.names());
+    assert!(
+        !f.names().iter().any(|n| n.starts_with("search")),
+        "{:?}",
+        f.names()
+    );
     // High passes; a verifier at xhigh is not tested.
     op(&mut f, &["add"], unit("u3", "rust", HAIKU, SONNET)).unwrap();
-    op(&mut f, &["add"], at(unit("u4", "rust", HAIKU, SONNET), "verifier", "xhigh")).unwrap();
+    op(
+        &mut f,
+        &["add"],
+        at(unit("u4", "rust", HAIKU, SONNET), "verifier", "xhigh"),
+    )
+    .unwrap();
     assert!(f.obj("unit", "u4").is_object());
     // An amend to max is refused, and the unit keeps its tier.
     let amend = json!({"request_id": "m1", "agent": "lead", "session": "s-lead", "unit": "u3",
@@ -699,19 +724,39 @@ fn r5_an_implementer_effort_outside_the_list_is_refused() {
     assert_eq!(refusal(&e), refused());
     assert_eq!(f.obj("unit", "u3")["implementer"]["effort"], "high");
     // Below the map at xhigh: the effort first; below the map at high: tier_below_map.
-    let e = op(&mut f, &["add"], at(unit("u5", "schema", SONNET, OPUS), "implementer", "xhigh")).unwrap_err();
+    let e = op(
+        &mut f,
+        &["add"],
+        at(unit("u5", "schema", SONNET, OPUS), "implementer", "xhigh"),
+    )
+    .unwrap_err();
     assert_eq!(refusal(&e), refused());
     let e = op(&mut f, &["add"], unit("u6", "schema", SONNET, OPUS)).unwrap_err();
     assert_eq!(
         refusal(&e),
-        ("tier_below_map".into(), "implementer".into(), json!({"lowest": pair(OPUS)}))
+        (
+            "tier_below_map".into(),
+            "implementer".into(),
+            json!({"lowest": pair(OPUS)})
+        )
     );
     // Without the member, xhigh passes.
     f.policy(map());
-    op(&mut f, &["add"], at(unit("u7", "rust", HAIKU, SONNET), "implementer", "xhigh")).unwrap();
+    op(
+        &mut f,
+        &["add"],
+        at(unit("u7", "rust", HAIKU, SONNET), "implementer", "xhigh"),
+    )
+    .unwrap();
     // judge over an order with agy tiers: the effort in the model name is tested too.
     let mut agy = efforts.clone();
-    agy["order"] = json!([["claude", HAIKU], ["agy", "g-4-high"], ["agy", "g-4-xhigh"], ["claude", SONNET], ["claude", OPUS]]);
+    agy["order"] = json!([
+        ["claude", HAIKU],
+        ["agy", "g-4-high"],
+        ["agy", "g-4-xhigh"],
+        ["claude", SONNET],
+        ["claude", OPUS]
+    ]);
     let r = routing::routing(&json!({"routing": agy})).unwrap().unwrap();
     let live = std::collections::BTreeSet::new();
     let agy_unit = |model: &str| {
@@ -720,7 +765,10 @@ fn r5_an_implementer_effort_outside_the_list_is_refused() {
     };
     assert!(routing::judge(&r, &live, &agy_unit("g-4-high")).is_ok());
     let e = routing::judge(&r, &live, &agy_unit("g-4-xhigh")).unwrap_err();
-    assert_eq!((e.code, e.field.as_str(), &e.detail), ("effort_not_allowed", "implementer", &allowed));
+    assert_eq!(
+        (e.code, e.field.as_str(), &e.detail),
+        ("effort_not_allowed", "implementer", &allowed)
+    );
     assert_eq!(routing::wait_text(&e), "effort not allowed");
 }
 
