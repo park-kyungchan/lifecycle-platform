@@ -4876,6 +4876,40 @@ fn r51_ready_tier_over_bar_holds_a_draft_before_its_checks_run() {
     assert_eq!(f.names(), ["get unit", "get intent", "search"]);
 }
 
+// spec: specs/ap/unit.md#R51
+// spec: specs/ap/routing.md#R7
+#[test]
+fn r51_ready_refuses_an_implementer_effort_outside_the_list() {
+    let mut f = F::new();
+    // Added before the map existed, its implementer at xhigh.
+    let req = with(
+        added("u-eager"),
+        json!({"kind": "schema", "acceptance": check("exit 1", "fails_on_base"),
+            "implementer": {"runtime": "claude", "model": "m", "effort": "xhigh"}}),
+    );
+    yes(&mut f, &["add"], req);
+    let t = Tmp::new();
+    let path = routing_policy(&t);
+    let mut policy: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    policy["routing"]["implementer_efforts"] = json!(["low", "medium", "high"]);
+    std::fs::write(&path, policy.to_string()).unwrap();
+    f.policy = Some(path);
+    f.calls.clear();
+    let e = ready(&mut f, "u-eager").unwrap_err();
+    assert_eq!(
+        (e.code.as_str(), e.field.as_str(), &e.detail, &e.after),
+        (
+            "effort_not_allowed",
+            "implementer",
+            &json!({"allowed": ["low", "medium", "high"]}),
+            &None
+        )
+    );
+    // The effort test takes no search; no check runs and nothing is applied.
+    assert_eq!(f.names(), ["get unit", "get intent"]);
+    assert_eq!(f.unit("u-eager")["state"], "draft");
+}
+
 // spec: specs/ap/unit.md#R52
 #[test]
 fn r52_add_sends_the_plan_digest_and_an_amendment_of_no_plan_field_keeps_it_plan_digest_kept() {

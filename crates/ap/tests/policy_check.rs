@@ -789,6 +789,22 @@ fn routing_member_is_validated_by_the_reader_routing_after_client() {
             set(&["bar", "min_merged"], json!(0)),
             "routing.bar.min_merged is not an integer from 1 to 100",
         ),
+        (
+            set(&["implementer_efforts"], json!([])),
+            "routing.implementer_efforts is not a list of 1 to 10 texts of 1 to 80 bytes",
+        ),
+        (
+            set(&["implementer_efforts"], json!(["low", ""])),
+            "routing.implementer_efforts is not a list of 1 to 10 texts of 1 to 80 bytes",
+        ),
+        (
+            set(&["implementer_efforts"], json!("high")),
+            "routing.implementer_efforts is not a list of 1 to 10 texts of 1 to 80 bytes",
+        ),
+        (
+            set(&["implementer_efforts"], json!(["low", "high", "low"])),
+            "routing.implementer_efforts.2 is named twice",
+        ),
     ] {
         assert_eq!(
             refused("routing", r),
@@ -817,6 +833,10 @@ fn routing_member_is_validated_by_the_reader_routing_after_client() {
     }
     let mut p = host();
     p["routing"] = r;
+    assert_eq!(check(&Fake::json(&p), None).unwrap()["status"], "ok");
+    // The list of implementer efforts passes.
+    let mut p = host();
+    p["routing"] = set(&["implementer_efforts"], json!(["low", "medium", "high"]));
     assert_eq!(check(&Fake::json(&p), None).unwrap()["status"], "ok");
     // `routing` runs after `client`: a fault in both is refused by `client`.
     let mut p = host();
@@ -871,13 +891,19 @@ fn r12_the_repository_policy_names_the_regrouped_repositories() {
 // spec: specs/ap/policy.md#R21
 // spec: specs/ap/routing.md#R1
 #[test]
-fn r21_the_repository_policy_routes_every_tier_to_claude_opus() {
+fn r21_the_repository_policy_routes_small_implementers_to_claude_sonnet() {
     const REVIEW_MODELS: [&str; 4] = ["opus", "fable", "gemini-4-neon-high", "gemini-4-neon-xhigh"];
     let bytes = include_bytes!("../../../host/etc/agent-platform/policy.json");
     let answer = check(&Fake::with(bytes), None).unwrap();
     assert_eq!(answer["status"], "ok", "{answer}");
     let p: Value = serde_json::from_slice(bytes).unwrap();
-    // Every tier of every row of the map is claude/opus; a row that lacks a size or a role fails the count.
+    // The user's word act-rq-7ead02bc: a small unit's implementer may be claude/sonnet by the Lead's judgment, every
+    // other tier of every row stays claude/opus, and an implementer effort is at most high. A row that lacks a size
+    // or a role fails the count.
+    assert_eq!(
+        p["routing"]["implementer_efforts"],
+        json!(["low", "medium", "high"])
+    );
     let map = p["routing"]["map"]
         .as_object()
         .expect("routing.map is an object");
@@ -891,9 +917,13 @@ fn r21_the_repository_policy_routes_every_tier_to_claude_opus() {
         for size in ["small", "large"] {
             for role in ["implementer", "verifier"] {
                 let tier = &row[size][role];
+                let lowest = match (size, role) {
+                    ("small", "implementer") => json!(["claude", "sonnet"]),
+                    _ => json!(["claude", "opus"]),
+                };
                 assert_eq!(
                     tier,
-                    &json!(["claude", "opus"]),
+                    &lowest,
                     "routing.map.{kind}.{size}.{role} is {tier}"
                 );
                 tiers += 1;

@@ -4060,6 +4060,43 @@ fn r28_program_first_tiers_the_routing_map_refuses_are_refused_as_ready_does() {
 }
 
 // spec: specs/ap/unit-review.md#R28
+// spec: specs/ap/unit.md#R51
+#[test]
+fn r28_program_first_an_implementer_effort_outside_the_list_is_refused() {
+    let mut f = F::new();
+    routing_policy(&f);
+    let path = f.t.join("policy.json");
+    let mut policy: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    policy["routing"]["implementer_efforts"] = json!(["low", "medium", "high"]);
+    std::fs::write(&path, policy.to_string()).unwrap();
+    f.page_unit("p1", "plain", true);
+    f.modify(
+        "unit",
+        "p1",
+        json!({"kind": "rust", "implementer": {"runtime": "claude", "model": "opus", "effort": "xhigh"}}),
+    );
+    let e = refused_first(&mut f, "p1");
+    assert_eq!(
+        e,
+        (
+            "effort_not_allowed".to_owned(),
+            "implementer".to_owned(),
+            json!({"allowed": ["low", "medium", "high"]})
+        )
+    );
+    assert_eq!(ready_of(&mut f, "p1").unwrap_err(), e);
+    assert!(f.bodies("validate", "ready_unit").is_empty(), "no validate");
+    // At high the look goes on.
+    f.modify(
+        "unit",
+        "p1",
+        json!({"implementer": {"runtime": "claude", "model": "opus", "effort": "high"}}),
+    );
+    let (v, _) = f.ok(&f.req("unit", "p1"));
+    assert_eq!(v["verdict"], "accept", "{v}");
+}
+
+// spec: specs/ap/unit-review.md#R28
 // spec: specs/ap/unit-review.md#R29
 // spec: specs/ap/unit.md#R56
 #[test]

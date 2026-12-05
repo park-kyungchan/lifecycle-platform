@@ -42,18 +42,27 @@ pub struct Routing {
     pub large_lines: u64,
     pub map: BTreeMap<String, Row>,
     pub bar: Bar,
+    /// The efforts an implementer tier may name (R1, R5); None when the member is absent.
+    pub implementer_efforts: Option<Vec<String>>,
 }
+
+/// The efforts an `agy` model name may end in after its last `-` (R5).
+const EFFORT_WORDS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 fn invalid(member: &str, why: &str) -> Failure {
     fail("policy_invalid", "policy", json!(format!("{member} {why}")))
 }
 /// The members of `v`, which must be exactly `names`.
 fn exactly(v: &Value, names: &[&str], at: &str) -> Result<(), Failure> {
+    exactly_and(v, names, &[], at)
+}
+/// The members of `v`: every one of `names`, and of `optional` any.
+fn exactly_and(v: &Value, names: &[&str], optional: &[&str], at: &str) -> Result<(), Failure> {
     let o = v
         .as_object()
         .ok_or_else(|| invalid(at, "is not an object"))?;
     for k in o.keys() {
-        if !names.contains(&k.as_str()) {
+        if !names.contains(&k.as_str()) && !optional.contains(&k.as_str()) {
             return Err(invalid(&format!("{at}.{k}"), "is not a member"));
         }
     }
@@ -111,7 +120,12 @@ pub fn routing(policy: &Value) -> Result<Option<Routing>, Failure> {
     let Some(r) = policy.get("routing") else {
         return Ok(None);
     };
-    exactly(r, &["order", "large_lines", "map", "bar"], "routing")?;
+    exactly_and(
+        r,
+        &["order", "large_lines", "map", "bar"],
+        &["implementer_efforts"],
+        "routing",
+    )?;
     let list = r["order"]
         .as_array()
         .filter(|l| (2..=20).contains(&l.len()))
@@ -153,12 +167,38 @@ pub fn routing(policy: &Value) -> Result<Option<Routing>, Failure> {
         window_days: integer(&b["window_days"], 1..=92, "routing.bar.window_days")?,
         min_merged: integer(&b["min_merged"], 1..=100, "routing.bar.min_merged")?,
     };
+    let implementer_efforts = match r.get("implementer_efforts") {
+        None => None,
+        Some(v) => Some(efforts(v)?),
+    };
     Ok(Some(Routing {
         order,
         large_lines,
         map,
         bar,
+        implementer_efforts,
     }))
+}
+
+/// The member `routing.implementer_efforts` (R1): 1 to 10 texts of 1 to 80 bytes, none twice.
+fn efforts(v: &Value) -> Result<Vec<String>, Failure> {
+    const AT: &str = "routing.implementer_efforts";
+    let list = v
+        .as_array()
+        .filter(|l| (1..=10).contains(&l.len()))
+        .ok_or_else(|| invalid(AT, "is not a list of 1 to 10 texts of 1 to 80 bytes"))?;
+    let mut out: Vec<String> = vec![];
+    for (i, e) in list.iter().enumerate() {
+        let e = e
+            .as_str()
+            .filter(|t| (1..=80).contains(&t.len()))
+            .ok_or_else(|| invalid(AT, "is not a list of 1 to 10 texts of 1 to 80 bytes"))?;
+        if out.iter().any(|o| o == e) {
+            return Err(invalid(&format!("{AT}.{i}"), "is named twice"));
+        }
+        out.push(e.to_owned());
+    }
+    Ok(out)
 }
 
 /// The member `routing` of the host's policy file for `ap unit add`, `amend` and `ready` (R3): None when the file
@@ -202,9 +242,39 @@ fn pair_value(p: &Pair) -> Value {
     json!([p.0, p.1])
 }
 
-/// The three tests of a unit's tiers (R3 to R5), the implementer's before the verifier's: the first refusal, or
-/// Ok for a unit that passes or is not checked. `live` are the live bars.
+/// The effort test of R5: with the member `implementer_efforts`, an implementer tier whose `effort` is not in the
+/// list, or whose runtime is `agy` and whose model ends in an effort word not in the list, is `effort_not_allowed`.
+/// Ok without the member or for a unit without an implementer tier; it reads neither the kind nor the verifier.
+pub fn effort(r: &Routing, u: &Value) -> Result<(), Failure> {
+    let Some(list) = &r.implementer_efforts else {
+        return Ok(());
+    };
+    let t = &u["implementer"];
+    if !t.is_object() {
+        return Ok(());
+    }
+    let allowed = |e: &str| list.iter().any(|a| a == e);
+    let named = t["effort"].as_str().unwrap_or_default();
+    let in_model = (t["runtime"] == "agy")
+        .then(|| t["model"].as_str().unwrap_or_default())
+        .and_then(|m| m.rsplit_once('-'))
+        .map(|(_, w)| w)
+        .filter(|w| EFFORT_WORDS.contains(w));
+    if !allowed(named) || in_model.is_some_and(|w| !allowed(w)) {
+        return Err(fail(
+            "effort_not_allowed",
+            "implementer",
+            json!({"allowed": list}),
+        ));
+    }
+    Ok(())
+}
+
+/// The tests of a unit's tiers (R3 to R5): the implementer's effort first, then for a checked unit the three tests,
+/// the implementer's before the verifier's: the first refusal, or Ok for a unit that passes. `live` are the live
+/// bars.
 pub fn judge(r: &Routing, live: &BTreeSet<String>, u: &Value) -> Result<(), Failure> {
+    effort(r, u)?;
     if !checked(u) {
         return Ok(());
     }
@@ -263,17 +333,19 @@ pub fn wait_text(f: &Failure) -> String {
             f.detail["finding"].as_str().unwrap_or_default()
         ),
         "tier_below_map" => "tier below map".into(),
+        "effort_not_allowed" => "effort not allowed".into(),
         _ => "tier not in order".into(),
     }
 }
 
-/// The check of `ap unit add`, `amend` and `ready` (R3, R7): with the host's member `routing`, one search of the
-/// findings and the three tests over the unit `u` as the op leaves it; nothing without the member or for a unit
-/// without a kind and both tiers.
+/// The check of `ap unit add`, `amend` and `ready` (R3, R7): with the host's member `routing`, the effort test over
+/// every unit with an implementer tier, then one search of the findings and the three tests over the unit `u` as the
+/// op leaves it; nothing without the member, and no search for a unit without a kind and both tiers.
 pub fn check_unit(s: &mut impl System, store: Option<&str>, u: &Value) -> Result<(), Failure> {
     let Some(r) = of_host(s)? else {
         return Ok(());
     };
+    effort(&r, u)?;
     if !checked(u) {
         return Ok(());
     }

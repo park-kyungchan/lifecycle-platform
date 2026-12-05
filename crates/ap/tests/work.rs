@@ -2811,6 +2811,33 @@ fn r27_pass_holds_tier_over_bar_below_map_and_not_in_order() {
 // spec: specs/ap/work.md#R27
 // spec: specs/ap/routing.md#R8
 #[test]
+fn r27_pass_holds_an_implementer_effort_outside_the_list() {
+    let mut w = W::new();
+    let mut map = routing_map();
+    map["implementer_efforts"] = json!(["low", "medium", "high"]);
+    w.routing_trial(map);
+    let xhigh = json!({"runtime": "claude", "model": "opus", "effort": "xhigh"});
+    // A candidate of a kind at xhigh, and one without a kind at xhigh.
+    w.ready("eager", &["e/**"], 6);
+    w.set("eager", json!({"kind": "script", "implementer": xhigh}));
+    w.ready("kindless", &["k/**"], 7);
+    w.set("kindless", json!({"implementer": xhigh}));
+    let v = w.ok();
+    assert_eq!(keys(&v["started"]), ["free", "plain"], "{v}");
+    let expected = [
+        ("barred", "tier over bar: routing-bar-claude-opus-rust"),
+        ("under", "tier below map"),
+        ("stranger", "tier not in order"),
+        ("eager", "effort not allowed"),
+        ("kindless", "effort not allowed"),
+    ];
+    assert_eq!(waiting(&v), pairs(&expected));
+    assert_eq!(finding_searches(&w), 1);
+}
+
+// spec: specs/ap/work.md#R27
+// spec: specs/ap/routing.md#R8
+#[test]
 fn r27_without_routing_nothing_is_held_and_a_bad_member_refuses_the_pass() {
     let mut w = W::new();
     w.routing_trial(Value::Null);
