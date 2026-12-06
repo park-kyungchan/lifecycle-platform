@@ -54,6 +54,15 @@ const AGY_BUILD: [&str; 8] = [
 ];
 /// The names every role of a Codex stage reaches (R18).
 const CODEX_MODEL: [&str; 2] = ["chatgpt.com", "api.openai.com"];
+/// Author and verifier stages use the same GitHub and crate registry boundary as other CLIs.
+const CODEX_BUILD: [&str; 6] = [
+    "chatgpt.com",
+    "api.openai.com",
+    "github.com",
+    "api.github.com",
+    "index.crates.io",
+    "static.crates.io",
+];
 /// The ranges no stage reaches, in CIDR form, in the order of R18: what `forbidden` judges by, and
 /// what the proxy of a look on the PC is given (`specs/ap/pc-egress.md` R6).
 pub(crate) const RANGES: [&str; 13] = [
@@ -91,11 +100,12 @@ pub(crate) fn names(role: &str) -> &'static [&'static str] {
 }
 
 /// The list of names of a role on a runtime (R18): `names` for a Claude stage, an `agy` stage's
-/// own, and `CODEX_MODEL` for every role of a Codex stage.
+/// own, and the model or build names for a Codex stage.
 pub(crate) fn names_for(runtime: Runtime, role: &str) -> &'static [&'static str] {
     match (runtime, role) {
         (Runtime::Agy, "implementer" | "fixer" | "verifier") => &AGY_BUILD,
         (Runtime::Agy, _) => &AGY_MODEL,
+        (Runtime::Codex, "implementer" | "fixer" | "verifier") => &CODEX_BUILD,
         (Runtime::Codex, _) => &CODEX_MODEL,
         _ => names(role),
     }
@@ -640,10 +650,17 @@ mod tests {
             );
         }
         assert!(!names_for(Runtime::Agy, "reviewer").contains(&"api.anthropic.com"));
-        for role in ["reviewer", "verifier", "implementer", "fixer", "writer"] {
+        for role in ["reviewer", "writer"] {
             assert_eq!(
                 names_for(Runtime::Codex, role),
-                ["chatgpt.com", "api.openai.com"],
+                super::CODEX_MODEL,
+                "{role}"
+            );
+        }
+        for role in ["implementer", "fixer", "verifier"] {
+            assert_eq!(
+                names_for(Runtime::Codex, role),
+                super::CODEX_BUILD,
                 "{role}"
             );
         }

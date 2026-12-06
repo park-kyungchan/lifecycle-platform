@@ -1810,7 +1810,7 @@ fn r2_every_check_before_anything_is_made_or_applied() {
         ),
         (
             KEY,
-            json!({"verifier": {"runtime": "codex", "model": "o", "effort": "high"}}),
+            json!({"verifier": {"runtime": "muse", "model": "o", "effort": "high"}}),
             json!({}),
             ("tier_not_supported", "verifier"),
         ),
@@ -2182,6 +2182,66 @@ fn r4_an_agy_tier_runs_on_its_one_account_never_on_auto_and_the_verifier_has_no_
             .len(),
         5
     );
+}
+
+// spec: specs/ap/unit-run.md#R4
+// spec: specs/ap/unit-run.md#R11
+// spec: specs/ap/unit-run.md#R19
+// spec: specs/ap/unit-run.md#R21
+#[test]
+fn codex_unit_routes_authors_and_verifiers_and_reopens_repairs_fresh() {
+    let mut f = F::new();
+    let account = f.t.join("codex-account");
+    std::fs::create_dir(&account).unwrap();
+    std::fs::write(
+        account.join("auth.json"),
+        br#"{"auth_mode":"chatgpt","tokens":{"access_token":"synthetic","refresh_token":"synthetic"}}"#,
+    )
+    .unwrap();
+    let cli = f.t.join("bin/codex");
+    std::fs::write(
+        &cli,
+        r#"#!/bin/sh
+set -eu
+here=$(dirname "$0")
+printf '%s\n' "$*" >> "$here/calls.log"
+n=$(wc -l < "$here/calls.log")
+cat > "$here/prompt.$n"
+printf '%s\n' "$n" > "$here/count"
+sh "$here/codex-stage.sh" > "$here/codex-answer.$n"
+python3 - "$n" "$here/codex-answer.$n" <<'PYTHON'
+import json, sys
+n, answer = sys.argv[1:]
+print(json.dumps({"type":"thread.started","thread_id":"stage-"+n}))
+print(json.dumps({"type":"turn.started"}))
+print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":open(answer).read()}}))
+print(json.dumps({"type":"turn.completed"}))
+PYTHON
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(f.t.join("bin/codex-stage.sh"), STAGE).unwrap();
+    let tier = json!({"runtime":"codex", "model":"gpt-6.2-sol", "effort":"low"});
+    f.policy(
+        json!({"accounts":{"codex":[account]}, "models":{"allowed":["gpt-6.2-sol"],"never":[]}}),
+    );
+    f.set_unit(json!({"implementer":tier,"verifier":tier}));
+    f.steps(&["implement", "repair", "fix", "accept"]);
+
+    let (result, _) = f.ok();
+    assert_eq!(result["state"], "merged", "{result}");
+    let [author, look, fixer, final_look]: [Value; 4] = four_records(&f).try_into().unwrap();
+    for record in [&author, &look, &fixer, &final_look] {
+        assert_eq!(record["runtime"], "codex");
+        assert_eq!(record["state"], "ok", "{record}");
+        assert!(record["resumes"].is_null(), "{record}");
+    }
+    assert_eq!(author["role"], "implementer");
+    assert_eq!(fixer["role"], "fixer");
+    assert_ne!(author["session"], fixer["session"]);
+    assert_ne!(look["session"], final_look["session"]);
+    assert!(f.launch(3).1.contains("This is a fresh Codex session."));
 }
 
 /// `units` of the default policy with the compaction members.

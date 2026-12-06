@@ -1029,8 +1029,7 @@ pub(crate) fn github(policy: &Value) -> Result<Github, Failure> {
 fn tier(u: &Value, which: &str, role: &str, policy: &Value) -> Result<Value, Failure> {
     let t = &u[which];
     let (runtime, model) = (text(t, "runtime").unwrap_or_default(), text(t, "model"));
-    // Claude and `agy` only (R2): any other word stays out.
-    if !matches!(runtime, "claude" | "agy") {
+    if !matches!(runtime, "claude" | "agy" | "codex") {
         return Err(fail("tier_not_supported", which, json!(runtime)));
     }
     let model = model.unwrap_or_default();
@@ -1050,13 +1049,12 @@ fn tier(u: &Value, which: &str, role: &str, policy: &Value) -> Result<Value, Fai
     if paths.is_empty() || paths.len() > 5 || paths.len() != list.len() {
         return Err(invalid(&format!("accounts.{key}"), "is not 1 to 5 paths"));
     }
-    // An `agy` stage has one account and never `auto` (`specs/ap/run.md` R47); a Claude stage's
-    // other accounts follow it.
-    let agy = runtime == "agy";
-    let mode = if agy { "bypassPermissions" } else { "auto" };
+    // Claude stages can resume on another account. AGY and Codex use one account per stage.
+    let claude = runtime == "claude";
+    let mode = if claude { "auto" } else { "bypassPermissions" };
     let mut req = json!({"runtime": runtime, "model": model, "effort": t["effort"],
         "account": paths[0], "permission_mode": mode});
-    if paths.len() > 1 && !agy {
+    if paths.len() > 1 && claude {
         req["next_accounts"] = json!(paths[1..]);
     }
     Ok(req)
@@ -2132,8 +2130,8 @@ impl Run {
     /// One author stage of `role` with `git_author`, resuming `from` when given, reading `files`
     /// beside its worktree: its record and its answer's path (R11 to R13, R21, R38). Its text is the
     /// page, then the frame when there is one. A `from` of another runtime than the page's
-    /// implementer tier is not resumed: the stage starts fresh on the tier, with `continue_dirty` and
-    /// the line `NEW_SESSION` before the frame (R11).
+    /// implementer tier starts a fresh stage. Codex authors always start a fresh stage. Both
+    /// keep the worktree and read the previous author's work (R11).
     fn author(
         &mut self,
         s: &mut impl System,
@@ -2142,13 +2140,21 @@ impl Run {
         (page, frame): (&str, &str),
         files: &[String],
     ) -> Step<(Value, String)> {
-        let other = |a: &&Author| runtime_of(&a.rec) != runtime_of(&self.implementer);
-        let fresh = from.filter(other).is_some();
-        let from = from.filter(|_| !fresh);
-        let text = match (frame.is_empty(), fresh) {
+        let runtime = runtime_of(&self.implementer);
+        let new_session = from.and_then(|previous| {
+            if runtime_of(&previous.rec) != runtime {
+                Some(NEW_SESSION)
+            } else if runtime == Some("codex") {
+                Some("This is a fresh Codex session. Use the worktree as your previous context for this frame. Read git status and git log origin/main..HEAD to see what the earlier stage left.")
+            } else {
+                None
+            }
+        });
+        let from = from.filter(|_| new_session.is_none());
+        let text = match (frame.is_empty(), new_session) {
             (true, _) => page.to_owned(),
-            (false, false) => format!("{page}\n{frame}"),
-            (false, true) => format!("{page}\n{NEW_SESSION}\n\n{frame}"),
+            (false, None) => format!("{page}\n{frame}"),
+            (false, Some(line)) => format!("{page}\n{line}\n\n{frame}"),
         };
         let n = self.next();
         // The credential: the stage token read anew, or the host's login; named in its file (R41).
@@ -2168,7 +2174,7 @@ impl Run {
         let mut req = self.stage(&self.implementer, role, role, (&prompt, &out));
         req["git_author"] = json!(true);
         (req["limits"], req["env"]) = (limits, env);
-        if fresh {
+        if new_session.is_some() {
             req["continue_dirty"] = json!(true);
         }
         if let Some(a) = from {
@@ -2502,8 +2508,11 @@ impl Run {
         };
         let record = format!("{}.run.json", self.report(k)?);
         let fit = own.is_some() && !self.done.moved && !abandoned && !writer;
-        // A session that ran on the PC lives there: a second look starts fresh (`specs/ap/unit-run.md` R45).
-        let fit = fit && json_file(&record).is_some_and(|r| r["host"] != "pc");
+        // A verifier starts fresh after a runtime change, on Codex, or when its prior look ran on the PC.
+        let runtime = runtime_of(&self.verifier);
+        let fit = fit
+            && runtime != Some("codex")
+            && json_file(&record).is_some_and(|r| r["host"] != "pc" && runtime_of(&r) == runtime);
         let repaired = own.is_some_and(|o| o.repair);
         fit.then(|| (record, judged.to_owned(), what, repaired))
     }

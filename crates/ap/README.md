@@ -209,6 +209,8 @@ What a case record means, for the read-out (`evals/readout.py`) and any other re
 
 `ap status [<key> [--requests] | --term <word>] [--text] [--store <path>]`, `ap status --brief [<intent>] [--directory <absolute path>] [--store <path>]` (one block of at most 40 lines for the intent, or for each open intent of the directory, the working directory without `--directory`), `ap status --wait <intent> [--timeout <seconds>] [--store <path>]` and `ap status --indicators [<intent>] [--text] [--store <path>]` and `ap status --page [--store <path>]` (the status page the service `ap-status-page.service` writes: the lines of `ap status --text`, each open intent's brief, flow and week's cost by role, the flow, cost and month's API spend of all, and the capacity of the hosts, machines and accounts; plain lines, a section that cannot be read as one line with its code): `specs/ap/status.md`.
 
+`ap status --quota`: reads configured AGY and Codex accounts through their CLIs and reports recent Claude stage observations with their timestamps. Each account row shows its configured routes, available percentage and reset windows, and the source of the data.
+
 ## The CPU quota
 
 `ap quota`: `specs/ap/quota.md`; the timer and its install are in `deploy/README.md`, "The CPU quota".
