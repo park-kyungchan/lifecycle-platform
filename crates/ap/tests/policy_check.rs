@@ -896,6 +896,22 @@ fn r21_the_repository_policy_routes_to_non_claude_tiers() {
     let bytes = include_bytes!("../../../host/etc/agent-platform/policy.json");
     let answer = check(&Fake::with(bytes), None).unwrap();
     assert_eq!(answer["status"], "ok", "{answer}");
+    assert_eq!(
+        answer["readers"],
+        json!([
+            "models",
+            "quota",
+            "units",
+            "reviews",
+            "repositories",
+            "work",
+            "check",
+            "writer",
+            "client",
+            "routing"
+        ]),
+        "{answer}"
+    );
     let p: Value = serde_json::from_slice(bytes).unwrap();
     // Non-Claude models only, no *-xhigh, and gpt-6.2-sol is allowed.
     let allowed = p["models"]["allowed"]
@@ -929,6 +945,11 @@ fn r21_the_repository_policy_routes_to_non_claude_tiers() {
     for key in ["agy/reviewer", "agy/gemini-4-neon-high"] {
         assert_eq!(accounts.get(key), Some(&ag_b_first), "accounts.{key}");
     }
+    assert_eq!(
+        accounts.get("codex"),
+        Some(&json!(["/root/.codex-template"])),
+        "accounts.codex"
+    );
     // Non-Claude routing order and map, with implementer effort at most high.
     assert_eq!(
         p["routing"]["implementer_efforts"],
