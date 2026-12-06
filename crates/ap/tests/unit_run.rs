@@ -792,6 +792,26 @@ impl F {
                     &json!({"status": "ok", "now": epoch, "result": {"basis": {"qualified": true}, "objects": found, "continuation": null}}),
                 )
             }
+            "search" if matches!(input["object_type"].as_str(), Some("run" | "finding")) => {
+                let kind = input["object_type"].as_str().unwrap();
+                let all = input["where"]["all"].as_array().unwrap();
+                let found: Vec<Value> = self.objects.iter().filter(|((t, _), v)| {
+                    t == kind && all.iter().all(|c| {
+                        if let Some(eq) = c.get("eq") {
+                            v[eq[0].as_str().unwrap()] == eq[1]
+                        } else {
+                            let ge = &c["ge"];
+                            v[ge[0].as_str().unwrap()].as_str() >= ge[1].as_str()
+                        }
+                    })
+                }).map(|((_, key), v)| {
+                    json!({"id": oid(kind, key), "head": {"fields": Self::wrap(v)}})
+                }).collect();
+                reply(
+                    true,
+                    &json!({"status": "ok", "now": epoch, "result": {"basis": {"qualified": true}, "objects": found, "continuation": null}}),
+                )
+            }
             // Schema 25: the sample of R48 counts the units the policy approved that merged.
             "search" if input["object_type"] == "unit" => {
                 let want = json!({"all": [{"eq": ["approved_by", "policy"]},
@@ -2268,6 +2288,61 @@ fn agy_author_uses_a_fresh_session_after_the_selected_account_changes() {
             .1
             .contains("This is a fresh AGY session on the selected account.")
     );
+}
+
+// spec: specs/ap/unit-run.md#R11
+// spec: specs/ap/routing.md#R8
+#[test]
+fn claude_author_starts_fresh_on_the_selected_model_when_the_previous_one_is_barred() {
+    let mut f = F::new();
+    f.steps(&["nopr", "settle", "accept"]);
+    f.stopped("no_pull_request");
+    let first = f.record("1.implementer.md.run.json");
+    assert_eq!(first["model"], "opus");
+    std::fs::create_dir(f.wt().join("src")).unwrap();
+    std::fs::write(f.wt().join("src/widgets.rs"), "work left by the author\n").unwrap();
+
+    let tiers = json!({"implementer": ["claude", "sonnet"], "verifier": ["claude", "sonnet"]});
+    f.policy(json!({
+        "accounts": {"claude/opus": [f.p("a1")], "claude/sonnet": [f.p("a2")]},
+        "routing": {"order": [["claude", "sonnet"], ["claude", "opus"]], "large_lines": 500,
+            "map": {"default": {"small": tiers, "large": tiers}},
+            "bar": {"rate": 0.25, "window_days": 7, "min_merged": 2}},
+        "quota_routing": {"tiers": {"large": [
+            {"runtime": "claude", "model": "opus", "effort": "high"},
+            {"runtime": "claude", "model": "sonnet", "effort": "high"}
+        ]}}
+    }));
+    f.set_unit(json!({"kind": "rust"}));
+    f.put(
+        "finding",
+        "routing-bar-claude-opus-rust",
+        json!({"detector": "ap-routing", "state": "open"}),
+    );
+    for (account, used) in [("a1", 0.10), ("a2", 0.40)] {
+        let at = now();
+        f.put(
+            "run",
+            &format!("quota-{account}"),
+            json!({"runtime": "claude", "account": account,
+            "started_at": at, "ended_at": at,
+            "limit": json!({"window": "five_hour", "utilization": used}).to_string()}),
+        );
+    }
+
+    let (result, _) = f.ok();
+    assert_eq!(result["state"], "merged", "{result}");
+    let second = f.record("2.implementer.md.run.json");
+    assert_eq!(second["model"], "sonnet");
+    assert_eq!(second["account"], f.p("a2"));
+    assert!(second["resumes"].is_null(), "{second}");
+    assert_ne!(second["session"], first["session"]);
+    let (args, prompt) = f.launch(2);
+    assert!(
+        args.contains("--model sonnet") && !args.contains("--resume"),
+        "{args}"
+    );
+    assert!(prompt.contains("This is a fresh Claude session on the selected model."));
 }
 
 /// `units` of the default policy with the compaction members.

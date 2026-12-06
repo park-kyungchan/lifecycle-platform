@@ -2,14 +2,16 @@
 //! `limits` with its scratch directory alone) is given the page as the Lead added it, the pages of its
 //! dependencies and the repository at `origin/main`; its one output is an amendment, refused when it
 //! names a member the Lead keeps or a path outside the write set the call read, applied by the code of
-//! `ap unit amend`, then looked at by the code of `ap unit review`. A refusal or a repair goes back to
-//! the same session, at most two launches a call (`specs/ap/unit-write.md`).
+//! `ap unit amend`, then looked at by the code of `ap unit review`. A refusal or a repair prompts a
+//! second launch (`specs/ap/unit-write.md` R10).
 use super::drive::{key_form, racing};
 use super::object::{self, Call, clone_of};
 use super::page_review::{self, stage_unit, unit_ended};
 use super::render;
 use crate::host::{Failure, Host, System, digest, error, fail, id, new_session_id};
 use crate::review::{Reading, write_set_pattern};
+use crate::run::Runtime;
+use crate::status::quota::{SelectedRoute, select_live_route};
 use crate::store;
 use serde_json::{Map, Value, json};
 use std::{
@@ -80,6 +82,13 @@ const PAGE_REFUSED: [&str; 14] = [
     "invariant_fails_on_base",
 ];
 
+/// A complexity-tier override (`writer.small` or `writer.large`) of the policy's member `writer` (R2).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WriterTier {
+    pub runtime: String,
+    pub model: String,
+    pub effort: String,
+}
 /// The member `writer` of the policy file (R2).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Writer {
@@ -91,9 +100,66 @@ pub struct Writer {
     pub compact_percent: Option<u64>,
     pub timeout: u64,
     pub directory: String,
+    pub small: Option<WriterTier>,
+    pub large: Option<WriterTier>,
 }
 fn invalid(member: &str, why: &str) -> Failure {
     fail("policy_invalid", "policy", json!(format!("{member} {why}")))
+}
+/// Validate a `{runtime, model, effort}` tier sub-object (`writer.small` / `writer.large`) against
+/// `models.allowed` (when present) and runtime effort rules.
+fn writer_tier(policy: &Value, v: &Value, at: &str) -> Result<WriterTier, Failure> {
+    let o = v
+        .as_object()
+        .ok_or_else(|| invalid(at, "is not an object"))?;
+    let known = ["runtime", "model", "effort"];
+    if let Some(k) = o.keys().find(|k| !known.contains(&k.as_str())) {
+        return Err(invalid(
+            at,
+            &format!("holds the member {k}, which is not read"),
+        ));
+    }
+    let runtime = o
+        .get("runtime")
+        .and_then(Value::as_str)
+        .filter(|name| matches!(*name, "claude" | "agy" | "codex"))
+        .ok_or_else(|| invalid(&format!("{at}.runtime"), "must be claude, agy or codex"))?
+        .to_owned();
+    let word = |k: &str, max: usize| {
+        o.get(k)
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty() && crate::run::word_ok(v, max))
+            .map(str::to_owned)
+            .ok_or_else(|| invalid(&format!("{at}.{k}"), "is not a word ap run takes"))
+    };
+    let (model, effort) = (word("model", 40)?, word("effort", 16)?);
+    if let Some(allowed) = policy
+        .get("models")
+        .and_then(|m| m.get("allowed"))
+        .and_then(Value::as_array)
+        && !allowed.iter().any(|a| a.as_str() == Some(model.as_str()))
+    {
+        return Err(invalid(&format!("{at}.model"), "is not in models.allowed"));
+    }
+    if matches!(runtime.as_str(), "agy" | "codex") {
+        if !matches!(effort.as_str(), "low" | "medium" | "high") {
+            return Err(invalid(
+                &format!("{at}.effort"),
+                "must be low, medium or high",
+            ));
+        }
+        if runtime == "agy" && model.rsplit('-').next() != Some(effort.as_str()) {
+            return Err(invalid(
+                &format!("{at}.effort"),
+                "does not match agy model slug",
+            ));
+        }
+    }
+    Ok(WriterTier {
+        runtime,
+        model,
+        effort,
+    })
 }
 /// A path of the schema's `file_path`: `/` then 1 to 399 printable ASCII bytes, no space.
 fn file_path(d: &str) -> bool {
@@ -119,6 +185,8 @@ pub fn writer(policy: &Value) -> Result<Option<Writer>, Failure> {
         "compact_percent",
         "timeout_seconds",
         "directory",
+        "small",
+        "large",
     ];
     if let Some(k) = w.keys().find(|k| !known.contains(&k.as_str())) {
         return Err(invalid(
@@ -132,17 +200,18 @@ pub fn writer(policy: &Value) -> Result<Option<Writer>, Failure> {
             .map(str::to_owned)
             .ok_or_else(|| invalid(&format!("writer.{k}"), "is not a word ap run takes"))
     };
-    let runtime = match w.get("runtime") {
-        None => "claude",
-        Some(v) => v
-            .as_str()
-            .filter(|name| matches!(*name, "claude" | "agy"))
-            .ok_or_else(|| invalid("writer.runtime", "must be claude or agy"))?,
-    };
+    let runtime = Runtime::of(w.get("runtime"))
+        .ok_or_else(|| invalid("writer.runtime", "must be claude, agy or codex"))?;
     let (model, effort) = (word("model", 40)?, word("effort", 16)?);
+    if !runtime.effort_ok(&model, &effort) {
+        return Err(invalid(
+            "writer.effort",
+            "is not admitted by ap run for the runtime and model",
+        ));
+    }
     let mode = w.get("permission_mode").and_then(Value::as_str);
     let mode = mode.filter(|m| {
-        crate::run::MODES.contains(m) && (runtime == "claude" || *m == "bypassPermissions")
+        crate::run::MODES.contains(m) && (runtime == Runtime::Claude || *m == "bypassPermissions")
     });
     let permission_mode = mode
         .ok_or_else(|| invalid("writer.permission_mode", "is not a mode ap run takes"))?
@@ -185,8 +254,16 @@ pub fn writer(policy: &Value) -> Result<Option<Writer>, Failure> {
             .ok_or_else(|| invalid("writer.directory", "is not a file_path of the schema"))?
             .to_owned(),
     };
+    let small = match w.get("small") {
+        None => None,
+        Some(v) => Some(writer_tier(policy, v, "writer.small")?),
+    };
+    let large = match w.get("large") {
+        None => None,
+        Some(v) => Some(writer_tier(policy, v, "writer.large")?),
+    };
     Ok(Some(Writer {
-        runtime: runtime.into(),
+        runtime: runtime.word().into(),
         model,
         effort,
         permission_mode,
@@ -194,7 +271,36 @@ pub fn writer(policy: &Value) -> Result<Option<Writer>, Failure> {
         compact_percent,
         timeout,
         directory,
+        small,
+        large,
     }))
+}
+/// Select the effective `(runtime, model, effort, permission_mode)` for `unit` using `writer.small`
+/// / `writer.large` when configured, falling back to top-level `writer`.
+pub(crate) fn select_tier(policy: &Value, w: &Writer, unit: &Value) -> Writer {
+    let large_lines = super::routing::routing(policy)
+        .ok()
+        .flatten()
+        .map_or(500, |r| r.large_lines);
+    let complex = unit["class"].as_str() == Some("effect")
+        || unit["estimate_lines"]
+            .as_u64()
+            .is_some_and(|n| n > large_lines);
+    let chosen = if complex {
+        w.large.as_ref()
+    } else {
+        w.small.as_ref()
+    };
+    let mut out = w.clone();
+    if let Some(tier) = chosen {
+        out.runtime = tier.runtime.clone();
+        out.model = tier.model.clone();
+        out.effort = tier.effort.clone();
+        if out.runtime != "claude" {
+            out.permission_mode = "bypassPermissions".to_owned();
+        }
+    }
+    out
 }
 /// The writer's route uses the same role, model and runtime precedence as `ap run` (R2).
 fn accounts(policy: &Value, writer: &Writer) -> Result<Vec<String>, Failure> {
@@ -216,7 +322,7 @@ fn accounts(policy: &Value, writer: &Writer) -> Result<Vec<String>, Failure> {
     if paths.is_empty() || paths.len() > 5 || paths.len() != list.len() {
         return Err(invalid(&format!("accounts.{key}"), "is not 1 to 5 paths"));
     }
-    if runtime == "agy" {
+    if runtime != "claude" {
         paths.truncate(1);
     }
     Ok(paths)
@@ -671,7 +777,11 @@ fn call(
     if store.is_some() && policy["writer"].get("directory").is_none() {
         return Err(error("invalid_input", "policy").into());
     }
-    let accounts = accounts(&policy, &w)?;
+    let early_accounts = if w.small.is_none() && w.large.is_none() {
+        Some(accounts(&policy, &w)?)
+    } else {
+        None
+    };
     // R3: the unit; its write set is the bound of the call.
     let drawn = new_session_id(s)?.replace('-', "");
     let mut work = Work {
@@ -686,6 +796,25 @@ fn call(
     if work.unit["state"] != "draft" {
         return Err(error("unit_not_draft", "unit").into());
     }
+    let mut w = select_tier(&policy, &w, &work.unit);
+    let static_accounts = match early_accounts {
+        Some(a) => a,
+        None => accounts(&policy, &w)?,
+    };
+    let requested = SelectedRoute {
+        runtime: w.runtime.clone(),
+        model: w.model.clone(),
+        effort: w.effort.clone(),
+        accounts: static_accounts,
+    };
+    let selected = select_live_route(s, &policy, store, "writer", &requested, None, None)?;
+    w.runtime = selected.runtime;
+    w.model = selected.model;
+    w.effort = selected.effort;
+    if w.runtime != "claude" {
+        w.permission_mode = "bypassPermissions".to_owned();
+    }
+    let accounts = selected.accounts;
     let bound: Vec<String> = work.unit["write_set"]
         .as_array()
         .into_iter()
@@ -730,7 +859,7 @@ fn call(
     }
     let (mut text, commit) = text(s, store, key, &work.unit)?;
     let schema_body = serde_json::to_string_pretty(&answer_schema()).unwrap_or_default();
-    if w.runtime == "agy" {
+    if w.runtime != "claude" {
         text.push_str(
             "\n\n## Amendment JSON schema\n\nReturn the JSON object as your entire answer.\n\n",
         );
@@ -771,6 +900,7 @@ fn call(
             home: &home,
             wd: &wd,
             schema: &schema,
+            first_prompt: &text,
         };
         launches(s, &mut work, &stages, &bound, (&mut n, prompt), amendments)
     });
@@ -841,8 +971,18 @@ struct Stages<'a> {
     home: &'a Path,
     wd: &'a Path,
     schema: &'a Path,
+    first_prompt: &'a str,
 }
 impl Stages<'_> {
+    fn can_resume(&self, record: &Value) -> bool {
+        self.w.runtime != "codex"
+            && record["runtime"] == self.w.runtime.as_str()
+            && self
+                .accounts
+                .iter()
+                .any(|account| record["account"] == account.as_str())
+    }
+
     /// The request of `ap run` for the launch `n` with its prompt, resuming `resume` when given.
     fn request(&self, work: &Work, n: u64, prompt: &Path, resume: Option<&str>) -> Value {
         let p = |p: &Path| p.to_string_lossy().into_owned();
@@ -884,17 +1024,16 @@ fn launches(
 ) -> Result<(Value, u8), Stop> {
     let mut launched: Vec<Value> = vec![];
     let mut reviews: Vec<String> = vec![];
-    let mut last_look: Option<String> = None;
-    let mut record: Option<String> = None;
+    let mut prior_repair: Option<String> = None;
+    let mut resume: Option<String> = None;
     let mut refusal = Value::Null;
     let end = loop {
-        let req = stages.request(work, *n, &prompt, record.as_deref());
+        let req = stages.request(work, *n, &prompt, resume.as_deref());
         let out = req["out"].as_str().unwrap_or_default().to_owned();
         let (rec, _) = crate::run::execute(s, &req)?;
         let this = format!("{out}.run.json");
         launched.push(json!({"n": *n, "record": this, "state": rec["state"],
             "run": rec["run_object"]["key"]}));
-        record = Some(this);
         if rec["state"] != "ok" {
             break End::Stage;
         }
@@ -946,7 +1085,7 @@ fn launches(
                         work.read(s)?;
                         mark(stages.home, &work.revision)?;
                         // R9: the look at the page.
-                        match look(s, work, last_look.as_deref())? {
+                        match look(s, work, prior_repair.as_deref())? {
                             Look::Accept(k) => {
                                 if !reviews.contains(&k) {
                                     reviews.push(k);
@@ -959,7 +1098,7 @@ fn launches(
                                     reviews.push(k.clone());
                                 }
                                 if ran {
-                                    last_look = Some(k);
+                                    prior_repair = Some(k);
                                 }
                                 // R14: the report read once; one that asks a decision ends the call.
                                 let text = report_text(&report);
@@ -984,7 +1123,7 @@ fn launches(
                 }
             }
         };
-        // R10: the way back to the same session, two launches at most.
+        // R10: one more launch, resuming only when the stage can use the preceding record.
         let line = match &back {
             Back::Refusal(v) => {
                 refusal = json!({"code": v["code"], "field": v["field"], "detail": v["detail"]});
@@ -1003,7 +1142,10 @@ fn launches(
         }
         *n += 1;
         prompt = stages.home.join(format!("{n}.prompt.md"));
-        let mut bytes = format!("{BACK}\n{line}\n").into_bytes();
+        resume = stages.can_resume(&rec).then_some(this);
+        let original = resume.is_none().then_some(stages.first_prompt);
+        let mut bytes = original.map_or_else(Vec::new, |text| format!("{text}\n\n").into_bytes());
+        bytes.extend_from_slice(format!("{BACK}\n{line}\n").as_bytes());
         // R10: after a report's path, an empty line and the report's text, unless `ap run` would refuse
         // the prompt for its size or for naming the next launch's out file.
         if let Back::Report(_, Some(text)) = &back {
@@ -1033,15 +1175,12 @@ enum Look {
     Refused(Value),
 }
 /// One look by the code of `ap unit review`, repeated after a refusal `fetch_failed` (R9).
-fn look(s: &mut impl System, work: &mut Work, resume: Option<&str>) -> Result<Look, Stop> {
+fn look(s: &mut impl System, work: &mut Work, prior_repair: Option<&str>) -> Result<Look, Stop> {
     let mut repeats = 0;
     loop {
-        let mut r = json!({"request_id": work.rid(), "agent": "ap-write",
+        let r = json!({"request_id": work.rid(), "agent": "ap-write",
             "session": format!("p-{}", work.key), "unit": work.key});
-        if let Some(k) = resume {
-            r["resume"] = json!(k);
-        }
-        let e = match page_review::execute_as(s, work.store, &r, "dispatch") {
+        let e = match page_review::for_writer(s, work.store, &r, prior_repair) {
             Ok((v, _)) => {
                 let k = v["review"].as_str().unwrap_or_default().to_owned();
                 return Ok(match v["verdict"].as_str() {
@@ -1103,4 +1242,167 @@ fn asks_decision(report: &str) -> bool {
             .map_or(rest, str::trim_start);
         rest.starts_with("decision needed:")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // spec: specs/ap/unit-write.md#R2
+    #[test]
+    fn writer_admits_codex_and_selects_small_or_large_by_complexity() {
+        let policy = json!({
+            "models": {
+                "allowed": [
+                    "gpt-6.1-terra",
+                    "gpt-6.2-sol",
+                    "gemini-4-hydrogen-high",
+                    "gemini-4-neon-high"
+                ],
+                "never": []
+            },
+            "writer": {
+                "runtime": "codex",
+                "model": "gpt-6.2-sol",
+                "effort": "high",
+                "permission_mode": "bypassPermissions",
+                "small": {
+                    "runtime": "agy",
+                    "model": "gemini-4-hydrogen-high",
+                    "effort": "high"
+                },
+                "large": {
+                    "runtime": "codex",
+                    "model": "gpt-6.2-sol",
+                    "effort": "high"
+                }
+            }
+        });
+        let w = writer(&policy).expect("valid writer").expect("some writer");
+        assert_eq!(w.runtime, "codex");
+
+        // Non-complex unit (plain, <= 500 lines) picks small.
+        let small_unit = json!({"class": "plain", "estimate_lines": 200});
+        let chosen = select_tier(&policy, &w, &small_unit);
+        assert_eq!(chosen.runtime, "agy");
+        assert_eq!(chosen.model, "gemini-4-hydrogen-high");
+        assert_eq!(chosen.permission_mode, "bypassPermissions");
+
+        // Complex unit (estimate_lines > 500) picks large.
+        let large_unit = json!({"class": "plain", "estimate_lines": 800});
+        let chosen = select_tier(&policy, &w, &large_unit);
+        assert_eq!(chosen.runtime, "codex");
+        assert_eq!(chosen.model, "gpt-6.2-sol");
+
+        // Effect class always picks large even when estimate_lines is absent.
+        let effect_unit = json!({"class": "effect"});
+        let chosen = select_tier(&policy, &w, &effect_unit);
+        assert_eq!(chosen.runtime, "codex");
+        assert_eq!(chosen.model, "gpt-6.2-sol");
+    }
+
+    // spec: specs/ap/unit-write.md#R2
+    #[test]
+    fn writer_rejects_invalid_small_effort_or_unallowed_model() {
+        let bad_effort = json!({
+            "models": {"allowed": ["gpt-6.2-sol"], "never": []},
+            "writer": {
+                "runtime": "codex",
+                "model": "gpt-6.2-sol",
+                "effort": "high",
+                "permission_mode": "bypassPermissions",
+                "large": {"runtime": "codex", "model": "gpt-6.2-sol", "effort": "xhigh"}
+            }
+        });
+        let err = writer(&bad_effort).unwrap_err();
+        assert_eq!(err.code, "policy_invalid");
+        assert!(
+            err.detail
+                .as_str()
+                .unwrap()
+                .starts_with("writer.large.effort")
+        );
+
+        let bad_model = json!({
+            "models": {"allowed": ["gpt-6.2-sol"], "never": []},
+            "writer": {
+                "runtime": "codex",
+                "model": "gpt-6.2-sol",
+                "effort": "high",
+                "permission_mode": "bypassPermissions",
+                "small": {"runtime": "codex", "model": "not-allowed", "effort": "medium"}
+            }
+        });
+        let err = writer(&bad_model).unwrap_err();
+        assert_eq!(err.code, "policy_invalid");
+        assert!(
+            err.detail
+                .as_str()
+                .unwrap()
+                .starts_with("writer.small.model")
+        );
+    }
+
+    // spec: specs/ap/unit-write.md#R2
+    // spec: specs/ap/run.md#R47
+    // spec: specs/ap/run.md#R65
+    #[test]
+    fn top_level_writer_validates_effort_for_the_runtime_and_model() {
+        let policy = |runtime, model, effort| {
+            json!({"writer": {
+                "runtime": runtime, "model": model, "effort": effort, "permission_mode": "bypassPermissions"
+            }})
+        };
+        for (runtime, model, effort) in [
+            ("codex", "gpt-6.2-sol", "xhigh"),
+            ("agy", "gemini-4-neon-high", "medium"),
+            ("agy", "gemini-4-neon-max", "max"),
+        ] {
+            let error = writer(&policy(runtime, model, effort)).unwrap_err();
+            assert_eq!(
+                (error.code, error.field.as_str()),
+                ("policy_invalid", "policy")
+            );
+            assert!(error.detail.as_str().unwrap().starts_with("writer.effort"));
+        }
+        assert!(writer(&policy("codex", "gpt-6.2-sol", "high")).is_ok());
+        assert!(writer(&policy("agy", "gemini-4-hydrogen-xhigh", "xhigh")).is_ok());
+    }
+
+    // spec: specs/ap/unit-write.md#R10
+    #[test]
+    fn writer_resume_requires_a_supported_runtime_and_the_prior_account() {
+        let can_resume = |runtime, accounts: &[&str], record| {
+            let w = writer(
+                &json!({"writer": {"runtime": runtime, "model": "model-high",
+                "effort": "high", "permission_mode": "bypassPermissions"}}),
+            )
+            .unwrap()
+            .unwrap();
+            let accounts: Vec<String> = accounts.iter().map(|path| (*path).into()).collect();
+            let stages = Stages {
+                w: &w,
+                accounts: &accounts,
+                home: Path::new("/pages/unit"),
+                wd: Path::new("/pages/unit/work/1"),
+                schema: Path::new("/pages/unit/schema.json"),
+                first_prompt: "Original page",
+            };
+            stages.can_resume(&record)
+        };
+        let agy = json!({"runtime": "agy", "account": "/agy-1"});
+        assert!(can_resume("agy", &["/agy-1"], agy.clone()));
+        assert!(!can_resume("agy", &["/agy-2"], agy.clone()));
+        assert!(!can_resume("claude", &["/agy-1"], agy));
+        assert!(!can_resume(
+            "codex",
+            &["/codex-1"],
+            json!({"runtime": "codex", "account": "/codex-1"})
+        ));
+        assert!(can_resume(
+            "claude",
+            &["/claude-1", "/claude-2"],
+            json!({"runtime": "claude", "account": "/claude-2"})
+        ));
+    }
 }

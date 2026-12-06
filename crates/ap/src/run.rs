@@ -127,14 +127,14 @@ const ALIVE: [&str; 5] = [
 /// The CLI a stage runs on. The only value of the request's `runtime` after it is read: every
 /// place that depends on it matches on it with one arm per variant.
 #[derive(Clone, Copy, Default, PartialEq)]
-enum Runtime {
+pub(crate) enum Runtime {
     #[default]
     Claude,
     Agy,
     Codex,
 }
 impl Runtime {
-    fn of(word: Option<&Value>) -> Option<Self> {
+    pub(crate) fn of(word: Option<&Value>) -> Option<Self> {
         match word.map(Value::as_str) {
             None | Some(Some("claude")) => Some(Self::Claude),
             Some(Some("agy")) => Some(Self::Agy),
@@ -143,7 +143,7 @@ impl Runtime {
         }
     }
     /// The word of the record, made here only.
-    fn word(self) -> &'static str {
+    pub(crate) fn word(self) -> &'static str {
         match self {
             Self::Claude => "claude",
             Self::Agy => "agy",
@@ -165,14 +165,12 @@ impl Runtime {
             ],
         }
     }
-    /// The roles this runtime builds: Claude and `agy` run every stage role
+    /// The roles this runtime builds: Claude, `agy`, and `codex` run every stage role
     /// (`reviewer`, `implementer`, `fixer`, `writer`; verifier via `reviewer` + `ont_role`),
-    /// while `codex` runs reviewers and authors under `bwrap` confinement
-    /// (R47, R53, R65).
-    fn role_ok(self, role: &str) -> bool {
+    /// with `codex` confined under `bwrap` (R47, R53, R65).
+    fn role_ok(self, _role: &str) -> bool {
         match self {
-            Self::Claude | Self::Agy => true,
-            Self::Codex => matches!(role, "implementer" | "fixer" | "reviewer"),
+            Self::Claude | Self::Agy | Self::Codex => true,
         }
     }
     fn typed_answer(self) -> bool {
@@ -205,7 +203,7 @@ impl Runtime {
     }
     /// An `agy` slug carries the level of its stage, which the CLI is not given apart from it;
     /// `codex` takes `low`, `medium` or `high` (R65).
-    fn effort_ok(self, model: &str, effort: &str) -> bool {
+    pub(crate) fn effort_ok(self, model: &str, effort: &str) -> bool {
         match self {
             Self::Claude => true,
             Self::Agy => LEVELS.contains(&effort) && model.rsplit('-').next() == Some(effort),
@@ -2710,7 +2708,7 @@ pub(crate) fn stamp(t: SystemTime) -> String {
     )
 }
 /// `*` matches any run of characters; every other character matches itself.
-fn glob(pattern: &str, line: &str) -> bool {
+pub(crate) fn glob(pattern: &str, line: &str) -> bool {
     let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), line.chars().collect());
     let (mut i, mut j, mut star, mut mark) = (0, 0, None, 0);
     while j < t.len() {
@@ -4896,5 +4894,17 @@ mod tests {
             "check_view bwrap probe failed: status={:?} stdout={stdout} stderr={stderr}",
             out.status
         );
+    }
+
+    // spec: specs/ap/run.md#R65
+    #[test]
+    fn codex_admits_writer_role_and_caps_effort_at_high() {
+        use super::Runtime;
+        assert!(Runtime::Codex.role_ok("writer"));
+        assert!(Runtime::Codex.effort_ok("gpt-6.2-sol", "low"));
+        assert!(Runtime::Codex.effort_ok("gpt-6.2-sol", "medium"));
+        assert!(Runtime::Codex.effort_ok("gpt-6.2-sol", "high"));
+        assert!(!Runtime::Codex.effort_ok("gpt-6.2-sol", "xhigh"));
+        assert!(!Runtime::Codex.typed_answer());
     }
 }

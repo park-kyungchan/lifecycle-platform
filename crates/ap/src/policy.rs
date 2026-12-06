@@ -12,7 +12,7 @@ use std::{
 };
 
 /// The readers, in the order the check runs them (R12).
-const READERS: [&str; 10] = [
+const READERS: [&str; 11] = [
     "models",
     "quota",
     "units",
@@ -23,6 +23,7 @@ const READERS: [&str; 10] = [
     "writer",
     "client",
     "routing",
+    "quota_routing",
 ];
 
 /// The file as read once: every reader meets this answer for the path, never the file system.
@@ -107,6 +108,10 @@ pub fn check(s: &impl System, file: Option<&Path>) -> Result<Value, Refusal> {
     at("writer", page_write::writer(&value).map(drop))?;
     at("client", crate::client::config(&value).map(drop))?;
     at("routing", routing::routing(&value).map(drop))?;
+    at(
+        "quota_routing",
+        crate::status::quota::config(&value).map(drop),
+    )?;
     let path = w.file.to_str().unwrap_or_default();
     Ok(json!({"status": "ok", "path": path, "sha256": sha256, "readers": READERS}))
 }

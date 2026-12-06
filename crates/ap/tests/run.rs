@@ -13674,11 +13674,11 @@ impl Fake {
 #[test]
 fn codex_r65_admits_fresh_limited_authors_and_reviewers() {
     let mut f = Fake::new();
-    let mut writer = f.codex("bad-role.md");
-    writer["role"] = json!("writer");
-    assert_eq!(code(f.run(&writer)), "invalid_input@role");
+    let mut bad_role = f.codex("bad-role.md");
+    bad_role["role"] = json!("unknown");
+    assert_eq!(code(f.run(&bad_role)), "invalid_input@role");
     f.untouched("bad-role.md");
-    for role in ["implementer", "fixer"] {
+    for role in ["implementer", "fixer", "writer"] {
         let mut f = Fake::new();
         let mut r = f.codex("author.md");
         r["role"] = json!(role);
