@@ -167,12 +167,12 @@ impl Runtime {
     }
     /// The roles this runtime builds: Claude and `agy` run every stage role
     /// (`reviewer`, `implementer`, `fixer`, `writer`; verifier via `reviewer` + `ont_role`),
-    /// while `codex` runs `reviewer` (verifier via `ont_role` included) under `bwrap` confinement
+    /// while `codex` runs reviewers and authors under `bwrap` confinement
     /// (R47, R53, R65).
     fn role_ok(self, role: &str) -> bool {
         match self {
             Self::Claude | Self::Agy => true,
-            Self::Codex => role == "reviewer",
+            Self::Codex => matches!(role, "implementer" | "fixer" | "reviewer"),
         }
     }
     fn typed_answer(self) -> bool {
@@ -812,6 +812,19 @@ fn view(
     }
     if let Some((found, file)) = program(q.runtime.word(), variable(&q.base_env, "PATH"), &q.cwd) {
         v.bind(&file, &found);
+        if q.runtime == Runtime::Codex {
+            use std::os::unix::fs::PermissionsExt;
+            let installed = Path::new(&file);
+            let visible = Path::new(&found);
+            for name in ["codex-code-mode-host", "codex-exec-server"] {
+                let helper = installed.with_file_name(name);
+                if std::fs::symlink_metadata(&helper)
+                    .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+                {
+                    v.bind(&lossy(&helper), &lossy(&visible.with_file_name(name)));
+                }
+            }
+        }
     }
     v.bind_present(BUILD_LOCK);
     for p in git_dirs(&q.cwd) {
@@ -2198,8 +2211,8 @@ fn create_codex_auth_mount(home: &Path) -> std::io::Result<()> {
         .open(home.join("auth.json"))?;
     Ok(())
 }
-/// Derives a scoped Codex `auth.json` by stripping `refresh_token` at the top level and inside
-/// `tokens`. Returns None when larger than `SIGN_IN_MAX` or not one JSON object (`specs/ap/run.md` R67).
+/// Derives a scoped Codex `auth.json` without any usable refresh token. The CLI requires
+/// `tokens.refresh_token` to be present as a string even when it uses only the access token.
 fn derive_codex(bytes: &[u8]) -> Option<Vec<u8>> {
     if bytes.len() > SIGN_IN_MAX {
         return None;
@@ -2208,7 +2221,7 @@ fn derive_codex(bytes: &[u8]) -> Option<Vec<u8>> {
     let obj = v.as_object_mut()?;
     obj.remove("refresh_token");
     if let Some(tokens) = obj.get_mut("tokens").and_then(Value::as_object_mut) {
-        tokens.remove("refresh_token");
+        tokens.insert("refresh_token".into(), json!(""));
     }
     serde_json::to_vec(&v).ok()
 }
@@ -2440,7 +2453,7 @@ fn prepare_agy_limited_home(home: &Path) -> std::io::Result<()> {
     Ok(())
 }
 /// The token of an `agy` account, below its `.gemini` (`specs/ap/run.md` R47).
-const AGY_TOKEN: &str = "antigravity-cli/antigravity-oauth-token";
+pub(crate) const AGY_TOKEN: &str = "antigravity-cli/antigravity-oauth-token";
 /// The name of an account's sign-in, and of the derived file in a home.
 const CREDENTIALS: &str = ".credentials.json";
 /// The largest sign-in `ap run` derives from (`specs/ap/run-limits.md` R15).

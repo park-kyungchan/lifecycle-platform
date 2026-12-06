@@ -13672,14 +13672,19 @@ impl Fake {
 // spec: specs/ap/run.md#R3
 // spec: specs/ap/policy.md#R6
 #[test]
-fn codex_r65_admits_a_fresh_limited_reviewer_alone() {
+fn codex_r65_admits_fresh_limited_authors_and_reviewers() {
     let mut f = Fake::new();
-    // Non-reviewer roles are refused before any effect.
-    for role in ["implementer", "fixer", "writer"] {
-        let mut r = f.codex("bad-role.md");
+    let mut writer = f.codex("bad-role.md");
+    writer["role"] = json!("writer");
+    assert_eq!(code(f.run(&writer)), "invalid_input@role");
+    f.untouched("bad-role.md");
+    for role in ["implementer", "fixer"] {
+        let mut f = Fake::new();
+        let mut r = f.codex("author.md");
         r["role"] = json!(role);
-        assert_eq!(code(f.run(&r)), "invalid_input@role", "{role}");
-        f.untouched("bad-role.md");
+        let (record, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{record}");
+        assert_eq!(record["role"], role);
     }
     // Unbuilt members: skills, memory, integration, answer_schema, resume, host.
     let schema_file = f.p("schema.json");
@@ -13861,6 +13866,8 @@ fn codex_r65_admits_a_fresh_limited_reviewer_alone() {
 fn codex_r66_launch_words_stdin_and_environment() {
     let mut f = Fake::new();
     f.program_at("p1/codex");
+    f.program_at("p1/codex-code-mode-host");
+    f.program_at("p1/codex-exec-server");
     f.program_at("p1/claude");
     f.env.retain(|(k, _)| k != "PATH");
     f.env
@@ -13927,6 +13934,13 @@ fn codex_r66_launch_words_stdin_and_environment() {
             .any(|w| w == ["--ro-bind", &codex_bin, &codex_bin]),
         "{view:?}"
     );
+    for helper in ["codex-code-mode-host", "codex-exec-server"] {
+        let path = f.p(&format!("p1/{helper}"));
+        assert!(
+            view.windows(3).any(|w| w == ["--ro-bind", &path, &path]),
+            "{view:?}"
+        );
+    }
     assert!(!view.contains(&f.p("p1/claude")), "{view:?}");
 }
 
@@ -13976,9 +13990,8 @@ fn codex_r67_home_holds_the_derived_auth_without_refresh_token() {
             .any(|w| w == ["--bind", &account, &account]),
         "{after:?}"
     );
-    // Derived auth seen at launch has no refresh_token (top-level or inside tokens) and keeps access_token.
+    // The derived auth retains the required inner string field with an empty value.
     let seen_raw = std::fs::read_to_string(f.t.join("bin/codex-auth.1")).unwrap();
-    assert!(!seen_raw.contains("refresh_token"), "{seen_raw}");
     assert!(
         !seen_raw.contains("synthetic-top-refresh-token"),
         "{seen_raw}"
@@ -13988,6 +14001,8 @@ fn codex_r67_home_holds_the_derived_auth_without_refresh_token() {
         "{seen_raw}"
     );
     let seen_json: Value = serde_json::from_str(&seen_raw).unwrap();
+    assert!(seen_json.get("refresh_token").is_none());
+    assert_eq!(seen_json["tokens"]["refresh_token"], "");
     assert_eq!(
         seen_json["tokens"]["access_token"],
         "synthetic-access-token"
@@ -14209,7 +14224,7 @@ fn codex_r69_record_holds_tokens_home_and_no_limit() {
 // spec: specs/ap/run-limits.md#R18
 // spec: specs/ap/run-limits.md#R7
 #[test]
-fn limits_r18_a_codex_stage_reaches_chatgpt_and_openai_alone() {
+fn limits_r18_a_codex_verifier_gets_build_egress_and_a_reviewer_does_not() {
     for ont_role in [None, Some("verifier")] {
         let mut f = Fake::new();
         let mut r = f.codex("x.md");
@@ -14218,9 +14233,18 @@ fn limits_r18_a_codex_stage_reaches_chatgpt_and_openai_alone() {
         }
         let (v, status) = f.run(&r).unwrap();
         assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
+        let mut expected = vec!["chatgpt.com", "api.openai.com"];
+        if ont_role.is_some() {
+            expected.extend([
+                "github.com",
+                "api.github.com",
+                "index.crates.io",
+                "static.crates.io",
+            ]);
+        }
         assert_eq!(
             v["limits"]["egress"]["names"],
-            json!(["chatgpt.com", "api.openai.com"]),
+            json!(expected),
             "{ont_role:?}"
         );
     }
