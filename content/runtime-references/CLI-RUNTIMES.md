@@ -1,6 +1,6 @@
 # The coding CLIs on this host: files, commands and what a session loads
 
-Read when starting, running headless, resuming, or configuring Claude Code (`claude`) or Antigravity (`agy`), registering MCP servers, or verifying what a session loaded. Commands show mechanisms, not permission (which comes from task authority).
+Read when starting, running headless, resuming, or configuring Claude Code (`claude`), Antigravity (`agy`) or Grok Build (`grok`), registering MCP servers, or verifying what a session loaded. Commands show mechanisms, not permission (which comes from task authority).
 
 | Need | Section |
 | --- | --- |
@@ -14,6 +14,7 @@ Read when starting, running headless, resuming, or configuring Claude Code (`cla
 | Headless Claude Code (`claude --print`) | 10 |
 | Headless Antigravity (`agy --print`) | 11 |
 | Claude Code code-mode REPL gotchas | 12 |
+| Headless Grok Build (`grok -p`) | 13 |
 
 ## 1. Files per CLI
 
@@ -21,8 +22,11 @@ Read when starting, running headless, resuming, or configuring Claude Code (`cla
 | --- | --- | --- | --- |
 | Claude Code | `~/.claude/CLAUDE.md` (`@` import) | `~/.claude.json` / `mcpServers` | `~/.claude/skills/` (symlinks to `/root/.agents/skills/*`) |
 | Antigravity | `~/.gemini/AGENTS.md`, `~/.gemini/GEMINI.md` (symlinks) | `~/.gemini/config/mcp_config.json` / `mcpServers` | `~/.gemini/config/skills/` (symlinks to `/root/.agents/skills/*`) |
+| Grok Build | `~/.grok/AGENTS.md` (symlink) | `~/.grok/config.toml` / `[mcp_servers.<name>]` | `/root/.agents/skills/`, read natively |
 
 Every pointer resolves to `/root/.agents/AGENTS.md`. Repair broken pointers rather than pasting instructions or copying files.
+
+Grok Build is present only where `command -v grok` answers. Its rows come from its official docs and are verified only by `grok inspect` (rules, skills, hooks and MCP servers found, with their origin). It also reads Claude Code's files, so a fact can load twice.
 
 ## 2. Start, run without a terminal UI, resume
 
@@ -30,9 +34,10 @@ Every pointer resolves to `/root/.agents/AGENTS.md`. Repair broken pointers rath
 | --- | --- | --- | --- |
 | Claude Code | `claude --model <model> --effort <effort>` | `claude --print <prompt>` (section 10; stage: `ap run`, section 9) | `claude --print --resume <session-id> <prompt>` |
 | Antigravity | `agy --model <model>` | `agy --print <prompt> --output-format stream-json` (section 11) | `agy --print <prompt> --conversation <id>` |
+| Grok Build | `grok --model <model> --effort <effort>` | `grok -p <prompt> --output-format streaming-json` (section 13) | `grok -p <prompt> --resume <session-id>` |
 
 - Resume by exact session/conversation ID, never `--last`; re-read task limits after resuming.
-- Neutral session env precedence for `ap`: `--session` > `AP_SESSION_ID` > `CLAUDE_CODE_SESSION_ID` / `AGY_CONVERSATION_ID`.
+- Neutral session env precedence for `ap`: `--session` > `AP_SESSION_ID` > `CLAUDE_CODE_SESSION_ID` / `AGY_CONVERSATION_ID`. Grok: pass `--session`.
 - Pass `--timeout` below the CLI foreground command limit (e.g., `BASH_MAX_TIMEOUT_MS`) to blocking `ap status --wait <intent>`.
 - Check installed `<cli> --help` on unknown flags; update a CLI only with its own updater and task authority; inspecting help/config never lifts a store hold (`ap status --text`).
 
@@ -44,6 +49,7 @@ Every pointer resolves to `/root/.agents/AGENTS.md`. Repair broken pointers rath
 | --- | --- | --- |
 | Claude Code | `~/.claude/projects/<cwd-dashes>/<session-id>.jsonl` (or `$CLAUDE_CONFIG_DIR/projects/<cwd-dashes>/<session-id>.jsonl`) | Subagents may omit project files; excluding ToolSearch loads all MCP schemas |
 | Antigravity | `~/.gemini/antigravity-cli/conversations/<conversation-id>.db` (and `brain/<id>/.system_generated/logs/transcript.jsonl`) | Native rule include is `@[label](path)`; bare `@filename` is a reference only |
+| Grok Build | Saved automatically per session; `grok sessions list`, `grok export <session-id> <file>` (Markdown). | `grok inspect` lists what a directory would load, not what a session read |
 
 A skill's listing (name/description), body read, and application are distinct; child agents do not inherit parent-activated skills. Config edits affect new sessions only; verify with a new session of your own.
 
@@ -75,17 +81,18 @@ Both Claude Code (`~/.claude/settings.json`: `UserPromptSubmit`, `Stop`) and Ant
   - `not recorded by the hook`: record only if it is a human message (hooks skip subagents, harness envelopes, slash commands).
   - `Stop`: route or set aside every hook-recorded request before ending the turn.
   - No hook line (or queued mid-turn message, section 12): record explicitly with `ap request`; set aside duplicates if a hook later records the same queued message.
-- Never export hook-disable globals or remove MCP servers to isolate a worker; use per-run flags (sections 9–11).
+- Grok Build also reads Claude Code's hook settings, so the hook above may fire there; its camelCase input is not the hook form's: record a Grok message with an explicit `ap request`.
+- Never export hook-disable globals or remove MCP servers to isolate a worker; use per-run flags (sections 9–11, 13).
 
 ## 7. Skills
 
 | Skill | Source |
 | --- | --- |
-| `lead`, `herdr`, `report`, `ontology-engineering` | `lifecycle-platform` `content/skills/` |
+| `lead`, `herdr`, `report`, `ontology-engineering`, `egress-tunnel` | `lifecycle-platform` `content/skills/` |
 | `academy-lesson-day`, `academy-dailyrecord-authoring`, `academy-prestudy-review` | `academy-platform` `content/skills/` |
 | Built-in / marketplace / synced | Vendor CLI only |
 
-Installed path: `/root/.agents/skills/<skill>/SKILL.md`, linked symmetrically into `~/.claude/skills/` and `~/.gemini/config/skills/` by `scripts/install-content.sh`. Edit source repos only (`BUILD-AND-DELIVERY.md` section 6). Only `name` and `description` frontmatter fields are portable across CLIs.
+Installed path: `/root/.agents/skills/<skill>/SKILL.md`, linked symmetrically into `~/.claude/skills/` and `~/.gemini/config/skills/` by `scripts/install-content.sh`. Grok reads `/root/.agents/skills/` itself. Edit source repos only (`BUILD-AND-DELIVERY.md` section 6). Only `name` and `description` frontmatter fields are portable across CLIs.
 
 ## 8. Private memory of each CLI
 
@@ -93,6 +100,7 @@ Installed path: `/root/.agents/skills/<skill>/SKILL.md`, linked symmetrically in
 | --- | --- | --- |
 | Claude Code | `~/.claude/projects/<project>/memory/` (`MEMORY.md` + entries; `<project>` is the Git repository, shared by its worktrees and subdirectories) | Every session in that repository |
 | Antigravity | `~/.gemini/antigravity-cli/brain/` | Per conversation |
+| Grok Build | Cross-session memory, off unless `--experimental-memory` | Never pass the flag (`AGENTS.md` section 6) |
 
 Private memory is unreviewed and invisible to other agents (`AGENTS.md` section 5). Delete any entry contradicting shared instructions or task state.
 
@@ -142,3 +150,15 @@ In code-mode JS REPL turns:
 - Stdin JSON: write a file and redirect `< file`, never `< /dev/stdin`.
 - Backslashes in shell commands: store regex in a JS string and interpolate `${re}` (template literals pass `\\` verbatim).
 - Mid-turn user messages: `queue-operation` (`operation: "enqueue"`) lines in the session record (section 3), matched by text.
+
+## 13. Grok Build without a terminal UI
+
+Config dir: `~/.grok`. Sign-in: `grok login --device-auth` on a remote machine, `XAI_API_KEY` from the environment in scripts.
+
+| Need | Flag / detail |
+| --- | --- |
+| Run | `grok --no-auto-update -p "<prompt>" --output-format streaming-json --model <model> --effort <effort> --cwd <dir>`; formats `plain`, `json`, `streaming-json`; `grok agent stdio` is ACP over stdin and stdout |
+| Bounds | `--max-turns <n>`; wrap in `timeout <sec>`; `--no-memory`, `--no-subagents`, `--disable-web-search` |
+| Permissions | `--allow <rule>`, `--deny <rule>`, `--sandbox <profile>`; `--always-approve` needs task authority; wrap in `bwrap` (section 11) |
+| Session | `--session-id <uuid>` names a new session; a `json` run prints it as `.sessionId` |
+| Resume | `grok -p "<prompt>" --resume <session-id>` in the same cwd |

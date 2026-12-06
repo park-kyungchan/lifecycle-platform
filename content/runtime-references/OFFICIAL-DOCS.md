@@ -1,6 +1,6 @@
 # Official documentation: when to look it up and where
 
-Read when Claude Code, Antigravity, the Claude API, Herdr, Tailscale or Hostinger behaves unexpectedly and local evidence does not settle it. Read only section 4 for design sources (lifecycle, Ontology, Rust, SDD, context governance).
+Read when Claude Code, Antigravity, Grok Build, the Claude API, Herdr, Tailscale or Hostinger behaves unexpectedly and local evidence does not settle it. Read only section 4 for design sources (lifecycle, Ontology, Rust, SDD, context governance).
 
 ## 1. Lookup order
 
@@ -15,7 +15,7 @@ Verify fetched pages are not HTML fallbacks; never retry failed fetches unchange
 
 | Question | Local first | Official owner |
 | --- | --- | --- |
-| CLI launch, resume, compaction, pointers, skills, MCP, plugins, hooks | `CLI-RUNTIMES.md`, `<cli> --help`, config, session record | Claude Code or Antigravity (not Herdr) |
+| CLI launch, resume, compaction, pointers, skills, MCP, plugins, hooks | `CLI-RUNTIMES.md`, `<cli> --help`, config, session record | Claude Code, Antigravity or Grok Build (not Herdr) |
 | Claude API: models, Messages, tools, caching, SDKs | The API's error body, the installed SDK | Claude API |
 | Pane/tab/terminal state | skill `herdr`, `herdr --help` | Herdr |
 | Tailnet, Tailscale SSH, grants | `tailscale status` / `--help` | Tailscale |
@@ -28,6 +28,7 @@ Each owner's routing documents are kept verbatim under `/root/workspace/external
 - **Claude Code**: `/root/workspace/external/reference-docs/official/claude-code/llms.txt` (live `https://code.claude.com/docs/llms.txt`)
 - **Claude API**: `/root/workspace/external/reference-docs/official/claude-api/llms.txt` (live `https://platform.claude.com/llms.txt`; `https://docs.claude.com/llms.txt` redirects there)
 - **Antigravity**: `/root/workspace/external/reference-docs/official/antigravity/llms.txt` (live `https://antigravity.google/llms.txt`; a page `https://antigravity.google/docs/<page>` is served as Markdown at `<page>.md`)
+- **Grok Build** (live only): `https://docs.grok.com/llms.txt`; append `.md` to a page URL for Markdown; the CLI's pages are under `build/`
 - **Herdr**: `/root/workspace/external/reference-docs/official/herdr/llms.txt` and `/root/workspace/external/reference-docs/official/herdr/agent-guide.md` (live `https://herdr.dev/llms.txt`, `https://herdr.dev/agent-guide.md`)
 - **Tailscale**: `/root/workspace/external/reference-docs/official/tailscale/llms.txt` (live `https://tailscale.com/docs/llms.txt`)
 - **Hostinger**: `/root/workspace/external/reference-docs/official/hostinger/llms.txt`, `/root/workspace/external/reference-docs/official/hostinger/api/llms.txt` and `/root/workspace/external/reference-docs/official/hostinger/openapi.json` (search it, never read it whole) (live `https://www.hostinger.com/llms.txt`, `https://www.hostinger.com/api/llms.txt`, `https://developers.hostinger.com/openapi/openapi.json`)
