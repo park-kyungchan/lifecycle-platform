@@ -7,6 +7,8 @@ use crate::review::{self, DIFF_OPTIONS, GIT_SAFE};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
+/// The stdout byte bound of one per-path `git diff` scan (`specs/ap/unit-run.md` R44).
+pub const DIFF_LIMIT: u64 = 16 * 1024 * 1024;
 /// The most bytes of the JSON text of a `secret_in_diff` detail (R22's cut never falls inside it).
 const DETAIL: usize = 1000;
 /// The most hits a detail names.
@@ -334,7 +336,7 @@ pub fn scan(
             path,
         ];
         argv.extend(args(&diff));
-        let reply = match s.call("git", &argv, &Value::Null, 30_000) {
+        let reply = match s.call_limit("git", &argv, &Value::Null, 30_000, DIFF_LIMIT) {
             Ok(reply) if reply.success => reply,
             Ok(_) => return Err(git_failed(&diff)),
             Err(_) => {

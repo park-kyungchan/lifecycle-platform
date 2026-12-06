@@ -151,6 +151,17 @@ fn stage_network() -> std::io::Result<Network> {
 /// All subprocesses cross this boundary; tests supply literal replies and record calls.
 pub trait System {
     fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer;
+    /// Like `call`, with an explicit stdout byte bound (stderr stays capped at `LIMIT`).
+    fn call_limit(
+        &mut self,
+        program: &str,
+        args: &[String],
+        input: &Value,
+        ms: u64,
+        _limit: u64,
+    ) -> Answer {
+        self.call(program, args, input, ms)
+    }
     fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
         if !std::fs::metadata(path)?.is_file() {
             return Err(std::io::ErrorKind::InvalidInput.into());
@@ -428,6 +439,22 @@ impl System for Host {
         Some(PathBuf::from(GIT_HOOKS))
     }
     fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+        let out_limit =
+            if std::path::Path::new(program).file_name() == Some(std::ffi::OsStr::new("ont")) {
+                ANSWER_LIMIT
+            } else {
+                LIMIT
+            };
+        self.call_limit(program, args, input, ms, out_limit)
+    }
+    fn call_limit(
+        &mut self,
+        program: &str,
+        args: &[String],
+        input: &Value,
+        ms: u64,
+        out_limit: u64,
+    ) -> Answer {
         let start = Instant::now();
         // `process_failed` names its cause and the time of the call; never a word of the arguments,
         // the input, the output or the environment.
@@ -461,12 +488,6 @@ impl System for Host {
         });
         let (out_tx, out_rx) = std::sync::mpsc::channel();
         let stdout = child.stdout.take().ok_or_else(|| failed("spawn", None))?;
-        let out_limit =
-            if std::path::Path::new(program).file_name() == Some(std::ffi::OsStr::new("ont")) {
-                ANSWER_LIMIT
-            } else {
-                LIMIT
-            };
         let stderr = child.stderr.take().ok_or_else(|| failed("spawn", None))?;
         for (which, pipe, limit) in [
             (true, Box::new(stdout) as Box<dyn Read + Send>, out_limit),

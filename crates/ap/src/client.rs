@@ -566,6 +566,20 @@ impl<S: System> System for Transport<'_, S> {
             self.inner.call(program, args, input, ms)
         }
     }
+    fn call_limit(
+        &mut self,
+        program: &str,
+        args: &[String],
+        input: &Value,
+        ms: u64,
+        limit: u64,
+    ) -> Answer {
+        if program == "ont" {
+            call_http(self.inner, &self.endpoint, args, input, ms)
+        } else {
+            self.inner.call_limit(program, args, input, ms, limit)
+        }
+    }
     fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
         self.inner.read(path)
     }

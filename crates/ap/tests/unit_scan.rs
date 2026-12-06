@@ -388,15 +388,33 @@ fn a_moved_file_has_its_hits_at_the_new_path() {
     );
 }
 
+// spec: specs/ap/unit-run.md#R44
+#[test]
+fn a_diff_between_one_and_sixteen_mib_is_scanned_and_catches_secrets() {
+    let r = Repo::new();
+    let base = r.commit();
+    let line = "x".repeat(99) + "\n";
+    let mut big = line.repeat(12_000);
+    big.push_str(&format!("{}\n", github(36)));
+    assert!(big.len() > 1_048_576 && big.len() < 16_777_216);
+    r.put("data/catalog.json", big.as_bytes());
+    let head = r.commit();
+    assert_eq!(
+        hits(&r.scan(&base, &head, "").unwrap_err()),
+        want(&[("data/catalog.json", 12_001, "github_token")])
+    );
+}
+
+// spec: specs/ap/unit-run.md#R44
 #[test]
 fn a_diff_past_the_ports_limit_ends_without_a_reply_and_names_its_path() {
     let r = Repo::new();
     let base = r.commit();
-    let line = "x".repeat(99) + "\n";
+    let line = "x".repeat(999) + "\n";
     r.put("small.txt", b"ok\n");
-    r.put("big dir/huge.txt", line.repeat(10_700).as_bytes());
+    r.put("big dir/huge.txt", line.repeat(17_000).as_bytes());
     let head = r.commit();
-    assert!(line.len() * 10_700 > 1_048_576);
+    assert!(line.len() * 17_000 > 16_777_216);
     let ended = r.scan(&base, &head, "").unwrap_err();
     assert_eq!(ended.cause, "diff_unread");
     assert_eq!(
