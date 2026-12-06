@@ -165,14 +165,12 @@ impl Runtime {
             ],
         }
     }
-    /// The roles this runtime builds: Claude and `agy` run every stage role
+    /// The roles this runtime builds: Claude, `agy`, and `codex` run every stage role
     /// (`reviewer`, `implementer`, `fixer`, `writer`; verifier via `reviewer` + `ont_role`),
-    /// while `codex` runs reviewers and authors under `bwrap` confinement
-    /// (R47, R53, R65).
-    fn role_ok(self, role: &str) -> bool {
+    /// with `codex` confined under `bwrap` (R47, R53, R65).
+    fn role_ok(self, _role: &str) -> bool {
         match self {
-            Self::Claude | Self::Agy => true,
-            Self::Codex => matches!(role, "implementer" | "fixer" | "reviewer"),
+            Self::Claude | Self::Agy | Self::Codex => true,
         }
     }
     fn typed_answer(self) -> bool {
@@ -4883,5 +4881,17 @@ mod tests {
             "check_view bwrap probe failed: status={:?} stdout={stdout} stderr={stderr}",
             out.status
         );
+    }
+
+    // spec: specs/ap/run.md#R65
+    #[test]
+    fn codex_admits_writer_role_and_caps_effort_at_high() {
+        use super::Runtime;
+        assert!(Runtime::Codex.role_ok("writer"));
+        assert!(Runtime::Codex.effort_ok("gpt-6.2-sol", "low"));
+        assert!(Runtime::Codex.effort_ok("gpt-6.2-sol", "medium"));
+        assert!(Runtime::Codex.effort_ok("gpt-6.2-sol", "high"));
+        assert!(!Runtime::Codex.effort_ok("gpt-6.2-sol", "xhigh"));
+        assert!(!Runtime::Codex.typed_answer());
     }
 }

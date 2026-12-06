@@ -1,7 +1,7 @@
 //! `ap status`: what is asked, planned, running, waiting and broken, read from the store alone; one
 //! intent or unit in full; and what a word of the life cycle means (README "The status",
 //! `specs/ap/status.md`). It writes nothing.
-mod quota;
+pub(crate) mod quota;
 
 use crate::host::{Failure, Host, System, error};
 use crate::store::{self, Found, Seen, at};

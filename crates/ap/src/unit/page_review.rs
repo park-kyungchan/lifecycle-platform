@@ -735,7 +735,8 @@ fn look_at(
             .map(str::to_owned)
             .ok_or_else(|| bad(&format!("reviewer.{k}")))
     };
-    let (model, effort) = (word("model")?, word("effort")?);
+    let (mut model, mut effort) = (word("model")?, word("effort")?);
+    let mut runtime = runtime;
     // A Claude look on a mapped list of accounts (`policy.md` R6) that starts with its account moves
     // on to the rest when the first is cut, unless the request or `reviews` names them (R4); a
     // resume does not (R8).
@@ -748,6 +749,47 @@ fn look_at(
         && stage.get("account").and_then(Value::as_str) == Some(paths[0].as_str())
     {
         stage.insert("next_accounts".into(), json!(&paths[1..]));
+    }
+    if resumed.is_none() && policy.get("quota_routing").is_some() {
+        let mut static_accounts = Vec::new();
+        if let Some(a) = stage.get("account").and_then(Value::as_str) {
+            static_accounts.push(a.to_owned());
+        }
+        if let Some(next) = stage.get("next_accounts").and_then(Value::as_array) {
+            for a in next.iter().filter_map(Value::as_str) {
+                static_accounts.push(a.to_owned());
+            }
+        }
+        let selected = crate::status::quota::select_live_route(
+            s,
+            &policy,
+            &runtime,
+            &model,
+            &effort,
+            "reviewer",
+            &static_accounts,
+        );
+        let allowed_by_reviews = reviews
+            .get("models")
+            .and_then(Value::as_array)
+            .is_none_or(|models| models.iter().any(|m| m == selected.model.as_str()));
+        if allowed_by_reviews && !selected.accounts.is_empty() {
+            runtime = selected.runtime;
+            model = selected.model;
+            effort = selected.effort;
+            stage.insert("runtime".into(), json!(runtime));
+            stage.insert("model".into(), json!(model));
+            stage.insert("effort".into(), json!(effort));
+            stage.insert("account".into(), json!(selected.accounts[0]));
+            if runtime != "claude" {
+                stage.insert("permission_mode".into(), json!("bypassPermissions"));
+                stage.remove("next_accounts");
+            } else if selected.accounts.len() > 1 {
+                stage.insert("next_accounts".into(), json!(&selected.accounts[1..]));
+            } else {
+                stage.remove("next_accounts");
+            }
+        }
     }
     if let Some(models) = reviews.get("models").and_then(Value::as_array)
         && !models.iter().any(|m| m == model.as_str())

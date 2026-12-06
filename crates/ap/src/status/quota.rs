@@ -1,6 +1,6 @@
 //! Account quota before dispatch. AGY and Codex are read through their CLI. Claude reports the
 //! newest recorded subscription-stage observation per account and window.
-use crate::host::{Failure, Host, LIMIT, System, args, error, new_session_id};
+use crate::host::{Failure, Host, LIMIT, System, args, error, fail, new_session_id};
 use crate::{
     run::{AGY_TOKEN, stamp},
     store,
@@ -380,6 +380,362 @@ fn report(s: &mut impl System) -> Result<Value, Failure> {
     Ok(json!({"accounts": rows, "allowed_models": policy["models"]["allowed"]}))
 }
 
+/// One candidate entry in `quota_routing.tiers.<tier>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RouteCandidate {
+    pub runtime: String,
+    pub model: String,
+    pub effort: String,
+}
+
+/// The optional top-level `quota_routing` member of the policy file (`specs/ap/policy.md`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct QuotaRouting {
+    pub min_remaining_percent: f64,
+    pub tiers: BTreeMap<String, Vec<RouteCandidate>>,
+}
+
+/// The route chosen by the zero-token quota-aware selector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SelectedRoute {
+    pub runtime: String,
+    pub model: String,
+    pub effort: String,
+    pub accounts: Vec<String>,
+}
+
+fn policy_invalid(member: &str, why: &str) -> Failure {
+    fail("policy_invalid", "policy", json!(format!("{member} {why}")))
+}
+
+fn route_candidate(policy: &Value, v: &Value, at: &str) -> Result<RouteCandidate, Failure> {
+    let o = v
+        .as_object()
+        .ok_or_else(|| policy_invalid(at, "is not an object"))?;
+    let known = ["runtime", "model", "effort"];
+    if let Some(k) = o.keys().find(|k| !known.contains(&k.as_str())) {
+        return Err(policy_invalid(
+            at,
+            &format!("holds the member {k}, which is not read"),
+        ));
+    }
+    let runtime = o
+        .get("runtime")
+        .and_then(Value::as_str)
+        .filter(|name| matches!(*name, "claude" | "agy" | "codex"))
+        .ok_or_else(|| policy_invalid(&format!("{at}.runtime"), "must be claude, agy or codex"))?
+        .to_owned();
+    let word = |k: &str, max: usize| {
+        o.get(k)
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty() && crate::run::word_ok(v, max))
+            .map(str::to_owned)
+            .ok_or_else(|| policy_invalid(&format!("{at}.{k}"), "is not a word ap run takes"))
+    };
+    let (model, effort) = (word("model", 40)?, word("effort", 16)?);
+    if let Some(allowed) = policy
+        .get("models")
+        .and_then(|m| m.get("allowed"))
+        .and_then(Value::as_array)
+        && !allowed.iter().any(|a| a.as_str() == Some(model.as_str()))
+    {
+        return Err(policy_invalid(
+            &format!("{at}.model"),
+            "is not in models.allowed",
+        ));
+    }
+    if matches!(runtime.as_str(), "agy" | "codex") {
+        if !matches!(effort.as_str(), "low" | "medium" | "high") {
+            return Err(policy_invalid(
+                &format!("{at}.effort"),
+                "must be low, medium or high",
+            ));
+        }
+        if runtime == "agy" && model.rsplit('-').next() != Some(effort.as_str()) {
+            return Err(policy_invalid(
+                &format!("{at}.effort"),
+                "does not match agy model slug",
+            ));
+        }
+    }
+    Ok(RouteCandidate {
+        runtime,
+        model,
+        effort,
+    })
+}
+
+/// Validate and parse the optional top-level `quota_routing` member of `policy`.
+pub(crate) fn config(policy: &Value) -> Result<Option<QuotaRouting>, Failure> {
+    let Some(qr) = policy.get("quota_routing") else {
+        return Ok(None);
+    };
+    let o = qr
+        .as_object()
+        .ok_or_else(|| policy_invalid("quota_routing", "is not an object"))?;
+    let known = ["min_remaining_percent", "tiers"];
+    if let Some(k) = o.keys().find(|k| !known.contains(&k.as_str())) {
+        return Err(policy_invalid(
+            "quota_routing",
+            &format!("holds the member {k}, which is not read"),
+        ));
+    }
+    let min_remaining_percent = match o.get("min_remaining_percent") {
+        None => 10.0,
+        Some(v) => v
+            .as_f64()
+            .filter(|n| n.is_finite() && (0.0..=100.0).contains(n))
+            .ok_or_else(|| {
+                policy_invalid(
+                    "quota_routing.min_remaining_percent",
+                    "is not a number from 0 to 100",
+                )
+            })?,
+    };
+    let tiers_obj = o
+        .get("tiers")
+        .and_then(Value::as_object)
+        .filter(|m| !m.is_empty())
+        .ok_or_else(|| {
+            policy_invalid(
+                "quota_routing.tiers",
+                "is not a non-empty object of large/medium tiers",
+            )
+        })?;
+    let mut tiers = BTreeMap::new();
+    for (tier_name, list) in tiers_obj {
+        if !matches!(tier_name.as_str(), "large" | "medium") {
+            return Err(policy_invalid(
+                &format!("quota_routing.tiers.{tier_name}"),
+                "must be large or medium",
+            ));
+        }
+        let arr = list
+            .as_array()
+            .filter(|a| (1..=10).contains(&a.len()))
+            .ok_or_else(|| {
+                policy_invalid(
+                    &format!("quota_routing.tiers.{tier_name}"),
+                    "is not an array of 1 to 10 entries",
+                )
+            })?;
+        let mut entries = Vec::with_capacity(arr.len());
+        for (i, item) in arr.iter().enumerate() {
+            entries.push(route_candidate(
+                policy,
+                item,
+                &format!("quota_routing.tiers.{tier_name}[{i}]"),
+            )?);
+        }
+        tiers.insert(tier_name.clone(), entries);
+    }
+    Ok(Some(QuotaRouting {
+        min_remaining_percent,
+        tiers,
+    }))
+}
+
+fn family_tier(model: &str) -> Option<&'static str> {
+    if model == "opus" || model == "gpt-6.2-sol" || model.starts_with("gemini-4-neon-") {
+        Some("large")
+    } else if model == "sonnet"
+        || model == "gpt-6.1-terra"
+        || model.starts_with("gemini-4-hydrogen-")
+    {
+        Some("medium")
+    } else {
+        None
+    }
+}
+
+fn tier_for<'a>(cfg: &'a QuotaRouting, runtime: &str, model: &str) -> Option<&'a [RouteCandidate]> {
+    for list in cfg.tiers.values() {
+        if list
+            .iter()
+            .any(|c| c.runtime == runtime && c.model == model)
+        {
+            return Some(list.as_slice());
+        }
+    }
+    family_tier(model).and_then(|name| cfg.tiers.get(name).map(Vec::as_slice))
+}
+
+fn route_accounts(policy: &Value, runtime: &str, model: &str, role: &str) -> Vec<String> {
+    let keys = [
+        format!("{runtime}/{role}"),
+        format!("{runtime}/{model}"),
+        runtime.to_owned(),
+    ];
+    let all = &policy["accounts"];
+    let Some(key) = keys.iter().find(|k| all.get(k.as_str()).is_some()) else {
+        return Vec::new();
+    };
+    all[key.as_str()]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn account_remaining(snapshot: &Value, runtime: &str, account: &str) -> Option<f64> {
+    let needle = account.trim_end_matches('/');
+    let row = snapshot["accounts"].as_array()?.iter().find(|r| {
+        r["runtime"].as_str() == Some(runtime)
+            && r["account"].as_str().map(|a| a.trim_end_matches('/')) == Some(needle)
+    })?;
+    let windows = row["windows"].as_array()?;
+    match runtime {
+        "agy" => windows.iter().find_map(|w| {
+            (w["pool"].as_str() == Some("Gemini Models")
+                && w["window"].as_str() == Some("5h")
+                && w["disabled"] != true)
+                .then(|| w["remaining_percent"].as_f64())
+                .flatten()
+        }),
+        "codex" => windows.iter().find_map(|w| {
+            (w["pool"].as_str() == Some("codex") && w["window"].as_str() == Some("primary"))
+                .then(|| w["remaining_percent"].as_f64())
+                .flatten()
+        }),
+        "claude" => {
+            let mut best: Option<f64> = None;
+            for w in windows {
+                if matches!(w["window"].as_str(), Some("five_hour" | "seven_day"))
+                    && let Some(pct) = w["remaining_percent"].as_f64()
+                {
+                    best = Some(best.map_or(pct, |cur| cur.min(pct)));
+                }
+            }
+            best
+        }
+        _ => None,
+    }
+}
+
+fn effort_rank(effort: &str) -> u8 {
+    match effort {
+        "low" => 1,
+        "medium" => 2,
+        "high" => 3,
+        _ => 4,
+    }
+}
+
+/// Pure zero-token route selector: picks the eligible `(candidate, account)` in the matching
+/// equivalence tier with the highest remaining quota percentage, or falls back to the static
+/// requested route when `quota_routing` is absent, unmatched, or no candidate meets the threshold.
+pub(crate) fn select_route(
+    policy: &Value,
+    snapshot: Option<&Value>,
+    requested_runtime: &str,
+    requested_model: &str,
+    requested_effort: &str,
+    role: &str,
+    static_accounts: &[String],
+) -> SelectedRoute {
+    let fallback = || SelectedRoute {
+        runtime: requested_runtime.to_owned(),
+        model: requested_model.to_owned(),
+        effort: requested_effort.to_owned(),
+        accounts: static_accounts.to_vec(),
+    };
+    let Ok(Some(cfg)) = config(policy) else {
+        return fallback();
+    };
+    let Some(snapshot) = snapshot else {
+        return fallback();
+    };
+    let Some(candidates) = tier_for(&cfg, requested_runtime, requested_model) else {
+        return fallback();
+    };
+    let mut best: Option<(f64, &RouteCandidate, String, Vec<String>)> = None;
+    for candidate in candidates {
+        let paths = route_accounts(policy, &candidate.runtime, &candidate.model, role);
+        for account in &paths {
+            let Some(remaining) = account_remaining(snapshot, &candidate.runtime, account) else {
+                continue;
+            };
+            if remaining < cfg.min_remaining_percent {
+                continue;
+            }
+            if best.as_ref().is_none_or(|(score, ..)| remaining > *score) {
+                best = Some((remaining, candidate, account.clone(), paths.clone()));
+            }
+        }
+    }
+    let Some((_, candidate, best_account, all_paths)) = best else {
+        return fallback();
+    };
+    let effort = match candidate.runtime.as_str() {
+        "agy" => candidate.effort.clone(),
+        "codex" => {
+            if matches!(requested_effort, "low" | "medium" | "high")
+                && effort_rank(requested_effort) < effort_rank(&candidate.effort)
+            {
+                requested_effort.to_owned()
+            } else {
+                candidate.effort.clone()
+            }
+        }
+        _ => {
+            if effort_rank(requested_effort) < effort_rank(&candidate.effort) {
+                requested_effort.to_owned()
+            } else {
+                candidate.effort.clone()
+            }
+        }
+    };
+    let accounts = if candidate.runtime == "claude" {
+        let mut ordered = vec![best_account.clone()];
+        for p in all_paths {
+            if p != best_account {
+                ordered.push(p);
+            }
+        }
+        ordered
+    } else {
+        vec![best_account]
+    };
+    SelectedRoute {
+        runtime: candidate.runtime.clone(),
+        model: candidate.model.clone(),
+        effort,
+        accounts,
+    }
+}
+
+/// Live wrapper around `select_route`: only probes `report(s)` when `policy.quota_routing` is set.
+pub(crate) fn select_live_route(
+    s: &mut impl System,
+    policy: &Value,
+    requested_runtime: &str,
+    requested_model: &str,
+    requested_effort: &str,
+    role: &str,
+    static_accounts: &[String],
+) -> SelectedRoute {
+    if policy.get("quota_routing").is_none() {
+        return SelectedRoute {
+            runtime: requested_runtime.to_owned(),
+            model: requested_model.to_owned(),
+            effort: requested_effort.to_owned(),
+            accounts: static_accounts.to_vec(),
+        };
+    }
+    let snapshot = report(s).ok();
+    select_route(
+        policy,
+        snapshot.as_ref(),
+        requested_runtime,
+        requested_model,
+        requested_effort,
+        role,
+        static_accounts,
+    )
+}
+
 fn refusal(f: Failure) -> Value {
     json!({"error":{"code":f.code,"field":f.field,"detail":f.detail}})
 }
@@ -665,5 +1021,171 @@ mod tests {
             refusal(f),
             json!({"error":{"code":"policy_invalid","field":"policy","detail":"bad accounts"}})
         );
+    }
+
+    fn sample_quota_policy() -> Value {
+        json!({
+            "models": {
+                "allowed": [
+                    "gemini-4-neon-high",
+                    "gemini-4-hydrogen-high",
+                    "gpt-6.2-sol",
+                    "gpt-6.1-terra",
+                    "opus",
+                    "sonnet"
+                ],
+                "never": []
+            },
+            "accounts": {
+                "agy": ["/agy-a", "/agy-b"],
+                "codex": ["/codex-a"],
+                "claude": ["/claude-a"]
+            },
+            "quota_routing": {
+                "min_remaining_percent": 10,
+                "tiers": {
+                    "large": [
+                        {"runtime": "agy", "model": "gemini-4-neon-high", "effort": "high"},
+                        {"runtime": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+                        {"runtime": "claude", "model": "opus", "effort": "high"}
+                    ],
+                    "medium": [
+                        {"runtime": "agy", "model": "gemini-4-hydrogen-high", "effort": "high"},
+                        {"runtime": "codex", "model": "gpt-6.1-terra", "effort": "high"},
+                        {"runtime": "claude", "model": "sonnet", "effort": "high"}
+                    ]
+                }
+            }
+        })
+    }
+
+    // spec: specs/ap/policy.md#R22
+    #[test]
+    fn quota_routing_policy_validation_accepts_valid_and_rejects_bad_shapes() {
+        let valid = sample_quota_policy();
+        let parsed = config(&valid).expect("valid quota_routing").expect("some");
+        assert_eq!(parsed.min_remaining_percent, 10.0);
+        assert_eq!(parsed.tiers["large"].len(), 3);
+        assert_eq!(parsed.tiers["medium"].len(), 3);
+
+        // Invalid threshold > 100
+        let mut bad_pct = valid.clone();
+        bad_pct["quota_routing"]["min_remaining_percent"] = json!(150);
+        let err = config(&bad_pct).unwrap_err();
+        assert_eq!(err.code, "policy_invalid");
+        assert!(err.detail.as_str().unwrap().starts_with("quota_routing"));
+
+        // Unknown key
+        let mut bad_key = valid.clone();
+        bad_key["quota_routing"]["extra"] = json!(true);
+        let err = config(&bad_key).unwrap_err();
+        assert_eq!(err.code, "policy_invalid");
+        assert!(err.detail.as_str().unwrap().starts_with("quota_routing"));
+
+        // Disallowed model
+        let mut bad_model = valid.clone();
+        bad_model["quota_routing"]["tiers"]["large"][0]["model"] = json!("unknown-model");
+        let err = config(&bad_model).unwrap_err();
+        assert_eq!(err.code, "policy_invalid");
+        assert!(err.detail.as_str().unwrap().starts_with("quota_routing"));
+
+        // Invalid effort (xhigh on codex)
+        let mut bad_effort = valid.clone();
+        bad_effort["quota_routing"]["tiers"]["large"][1]["effort"] = json!("xhigh");
+        let err = config(&bad_effort).unwrap_err();
+        assert_eq!(err.code, "policy_invalid");
+        assert!(err.detail.as_str().unwrap().starts_with("quota_routing"));
+    }
+
+    // spec: specs/ap/policy.md#R22
+    #[test]
+    fn quota_route_selector_picks_highest_remaining_account_and_runtime() {
+        let policy = sample_quota_policy();
+        let static_accounts = vec!["/agy-a".to_owned()];
+
+        // 1. Picks agy-b (80%) over low agy-a (15%)
+        let snap1 = json!({"accounts": [
+            {"runtime": "agy", "account": "/agy-a", "windows": [{"pool": "Gemini Models", "window": "5h", "remaining_percent": 15.0, "disabled": false}]},
+            {"runtime": "agy", "account": "/agy-b", "windows": [{"pool": "Gemini Models", "window": "5h", "remaining_percent": 80.0, "disabled": false}]},
+            {"runtime": "codex", "account": "/codex-a", "windows": [{"pool": "codex", "window": "primary", "remaining_percent": 50.0}]}
+        ]});
+        let r1 = select_route(
+            &policy,
+            Some(&snap1),
+            "agy",
+            "gemini-4-neon-high",
+            "high",
+            "implementer",
+            &static_accounts,
+        );
+        assert_eq!(r1.runtime, "agy");
+        assert_eq!(r1.model, "gemini-4-neon-high");
+        assert_eq!(r1.accounts, vec!["/agy-b"]);
+
+        // 2. Switches large from exhausted AGY (0% / 5%) to codex gpt-6.2-sol (75%)
+        let snap2 = json!({"accounts": [
+            {"runtime": "agy", "account": "/agy-a", "windows": [{"pool": "Gemini Models", "window": "5h", "remaining_percent": 0.0, "disabled": false}]},
+            {"runtime": "agy", "account": "/agy-b", "windows": [{"pool": "Gemini Models", "window": "5h", "remaining_percent": 5.0, "disabled": false}]},
+            {"runtime": "codex", "account": "/codex-a", "windows": [{"pool": "codex", "window": "primary", "remaining_percent": 75.0}]}
+        ]});
+        let r2 = select_route(
+            &policy,
+            Some(&snap2),
+            "agy",
+            "gemini-4-neon-high",
+            "high",
+            "implementer",
+            &static_accounts,
+        );
+        assert_eq!(r2.runtime, "codex");
+        assert_eq!(r2.model, "gpt-6.2-sol");
+        assert_eq!(r2.effort, "high");
+        assert_eq!(r2.accounts, vec!["/codex-a"]);
+
+        // 3. Switches medium writer to gpt-6.1-terra (90%) over gemini-4-hydrogen-high (40%)
+        let snap3 = json!({"accounts": [
+            {"runtime": "agy", "account": "/agy-a", "windows": [{"pool": "Gemini Models", "window": "5h", "remaining_percent": 40.0, "disabled": false}]},
+            {"runtime": "codex", "account": "/codex-a", "windows": [{"pool": "codex", "window": "primary", "remaining_percent": 90.0}]}
+        ]});
+        let r3 = select_route(
+            &policy,
+            Some(&snap3),
+            "agy",
+            "gemini-4-hydrogen-high",
+            "medium",
+            "writer",
+            &static_accounts,
+        );
+        assert_eq!(r3.runtime, "codex");
+        assert_eq!(r3.model, "gpt-6.1-terra");
+        assert_eq!(r3.effort, "medium");
+        assert_eq!(r3.accounts, vec!["/codex-a"]);
+
+        // 4. Falls back cleanly to static config when probes unavailable or quota_routing absent
+        let r4 = select_route(
+            &policy,
+            None,
+            "agy",
+            "gemini-4-neon-high",
+            "high",
+            "implementer",
+            &static_accounts,
+        );
+        assert_eq!(r4.runtime, "agy");
+        assert_eq!(r4.model, "gemini-4-neon-high");
+        assert_eq!(r4.accounts, static_accounts);
+
+        let no_qr = json!({"models": policy["models"], "accounts": policy["accounts"]});
+        let r5 = select_route(
+            &no_qr,
+            Some(&snap2),
+            "agy",
+            "gemini-4-neon-high",
+            "high",
+            "implementer",
+            &static_accounts,
+        );
+        assert_eq!(r5.runtime, "agy");
+        assert_eq!(r5.accounts, static_accounts);
     }
 }

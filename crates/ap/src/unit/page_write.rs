@@ -80,6 +80,13 @@ const PAGE_REFUSED: [&str; 14] = [
     "invariant_fails_on_base",
 ];
 
+/// A complexity-tier override (`writer.small` or `writer.large`) of the policy's member `writer` (R2).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WriterTier {
+    pub runtime: String,
+    pub model: String,
+    pub effort: String,
+}
 /// The member `writer` of the policy file (R2).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Writer {
@@ -91,9 +98,66 @@ pub struct Writer {
     pub compact_percent: Option<u64>,
     pub timeout: u64,
     pub directory: String,
+    pub small: Option<WriterTier>,
+    pub large: Option<WriterTier>,
 }
 fn invalid(member: &str, why: &str) -> Failure {
     fail("policy_invalid", "policy", json!(format!("{member} {why}")))
+}
+/// Validate a `{runtime, model, effort}` tier sub-object (`writer.small` / `writer.large`) against
+/// `models.allowed` (when present) and runtime effort rules.
+fn writer_tier(policy: &Value, v: &Value, at: &str) -> Result<WriterTier, Failure> {
+    let o = v
+        .as_object()
+        .ok_or_else(|| invalid(at, "is not an object"))?;
+    let known = ["runtime", "model", "effort"];
+    if let Some(k) = o.keys().find(|k| !known.contains(&k.as_str())) {
+        return Err(invalid(
+            at,
+            &format!("holds the member {k}, which is not read"),
+        ));
+    }
+    let runtime = o
+        .get("runtime")
+        .and_then(Value::as_str)
+        .filter(|name| matches!(*name, "claude" | "agy" | "codex"))
+        .ok_or_else(|| invalid(&format!("{at}.runtime"), "must be claude, agy or codex"))?
+        .to_owned();
+    let word = |k: &str, max: usize| {
+        o.get(k)
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty() && crate::run::word_ok(v, max))
+            .map(str::to_owned)
+            .ok_or_else(|| invalid(&format!("{at}.{k}"), "is not a word ap run takes"))
+    };
+    let (model, effort) = (word("model", 40)?, word("effort", 16)?);
+    if let Some(allowed) = policy
+        .get("models")
+        .and_then(|m| m.get("allowed"))
+        .and_then(Value::as_array)
+        && !allowed.iter().any(|a| a.as_str() == Some(model.as_str()))
+    {
+        return Err(invalid(&format!("{at}.model"), "is not in models.allowed"));
+    }
+    if matches!(runtime.as_str(), "agy" | "codex") {
+        if !matches!(effort.as_str(), "low" | "medium" | "high") {
+            return Err(invalid(
+                &format!("{at}.effort"),
+                "must be low, medium or high",
+            ));
+        }
+        if runtime == "agy" && model.rsplit('-').next() != Some(effort.as_str()) {
+            return Err(invalid(
+                &format!("{at}.effort"),
+                "does not match agy model slug",
+            ));
+        }
+    }
+    Ok(WriterTier {
+        runtime,
+        model,
+        effort,
+    })
 }
 /// A path of the schema's `file_path`: `/` then 1 to 399 printable ASCII bytes, no space.
 fn file_path(d: &str) -> bool {
@@ -119,6 +183,8 @@ pub fn writer(policy: &Value) -> Result<Option<Writer>, Failure> {
         "compact_percent",
         "timeout_seconds",
         "directory",
+        "small",
+        "large",
     ];
     if let Some(k) = w.keys().find(|k| !known.contains(&k.as_str())) {
         return Err(invalid(
@@ -136,8 +202,8 @@ pub fn writer(policy: &Value) -> Result<Option<Writer>, Failure> {
         None => "claude",
         Some(v) => v
             .as_str()
-            .filter(|name| matches!(*name, "claude" | "agy"))
-            .ok_or_else(|| invalid("writer.runtime", "must be claude or agy"))?,
+            .filter(|name| matches!(*name, "claude" | "agy" | "codex"))
+            .ok_or_else(|| invalid("writer.runtime", "must be claude, agy or codex"))?,
     };
     let (model, effort) = (word("model", 40)?, word("effort", 16)?);
     let mode = w.get("permission_mode").and_then(Value::as_str);
@@ -185,6 +251,14 @@ pub fn writer(policy: &Value) -> Result<Option<Writer>, Failure> {
             .ok_or_else(|| invalid("writer.directory", "is not a file_path of the schema"))?
             .to_owned(),
     };
+    let small = match w.get("small") {
+        None => None,
+        Some(v) => Some(writer_tier(policy, v, "writer.small")?),
+    };
+    let large = match w.get("large") {
+        None => None,
+        Some(v) => Some(writer_tier(policy, v, "writer.large")?),
+    };
     Ok(Some(Writer {
         runtime: runtime.into(),
         model,
@@ -194,7 +268,36 @@ pub fn writer(policy: &Value) -> Result<Option<Writer>, Failure> {
         compact_percent,
         timeout,
         directory,
+        small,
+        large,
     }))
+}
+/// Select the effective `(runtime, model, effort, permission_mode)` for `unit` using `writer.small`
+/// / `writer.large` when configured, falling back to top-level `writer`.
+pub(crate) fn select_tier(policy: &Value, w: &Writer, unit: &Value) -> Writer {
+    let large_lines = super::routing::routing(policy)
+        .ok()
+        .flatten()
+        .map_or(500, |r| r.large_lines);
+    let complex = unit["class"].as_str() == Some("effect")
+        || unit["estimate_lines"]
+            .as_u64()
+            .is_some_and(|n| n > large_lines);
+    let chosen = if complex {
+        w.large.as_ref()
+    } else {
+        w.small.as_ref()
+    };
+    let mut out = w.clone();
+    if let Some(tier) = chosen {
+        out.runtime = tier.runtime.clone();
+        out.model = tier.model.clone();
+        out.effort = tier.effort.clone();
+        if out.runtime != "claude" {
+            out.permission_mode = "bypassPermissions".to_owned();
+        }
+    }
+    out
 }
 /// The writer's route uses the same role, model and runtime precedence as `ap run` (R2).
 fn accounts(policy: &Value, writer: &Writer) -> Result<Vec<String>, Failure> {
@@ -216,7 +319,7 @@ fn accounts(policy: &Value, writer: &Writer) -> Result<Vec<String>, Failure> {
     if paths.is_empty() || paths.len() > 5 || paths.len() != list.len() {
         return Err(invalid(&format!("accounts.{key}"), "is not 1 to 5 paths"));
     }
-    if runtime == "agy" {
+    if runtime != "claude" {
         paths.truncate(1);
     }
     Ok(paths)
@@ -671,7 +774,11 @@ fn call(
     if store.is_some() && policy["writer"].get("directory").is_none() {
         return Err(error("invalid_input", "policy").into());
     }
-    let accounts = accounts(&policy, &w)?;
+    let early_accounts = if w.small.is_none() && w.large.is_none() {
+        Some(accounts(&policy, &w)?)
+    } else {
+        None
+    };
     // R3: the unit; its write set is the bound of the call.
     let drawn = new_session_id(s)?.replace('-', "");
     let mut work = Work {
@@ -686,6 +793,27 @@ fn call(
     if work.unit["state"] != "draft" {
         return Err(error("unit_not_draft", "unit").into());
     }
+    let mut w = select_tier(&policy, &w, &work.unit);
+    let static_accounts = match early_accounts {
+        Some(a) => a,
+        None => accounts(&policy, &w)?,
+    };
+    let selected = crate::status::quota::select_live_route(
+        s,
+        &policy,
+        &w.runtime,
+        &w.model,
+        &w.effort,
+        "writer",
+        &static_accounts,
+    );
+    w.runtime = selected.runtime;
+    w.model = selected.model;
+    w.effort = selected.effort;
+    if w.runtime != "claude" {
+        w.permission_mode = "bypassPermissions".to_owned();
+    }
+    let accounts = selected.accounts;
     let bound: Vec<String> = work.unit["write_set"]
         .as_array()
         .into_iter()
@@ -730,7 +858,7 @@ fn call(
     }
     let (mut text, commit) = text(s, store, key, &work.unit)?;
     let schema_body = serde_json::to_string_pretty(&answer_schema()).unwrap_or_default();
-    if w.runtime == "agy" {
+    if w.runtime != "claude" {
         text.push_str(
             "\n\n## Amendment JSON schema\n\nReturn the JSON object as your entire answer.\n\n",
         );
@@ -1103,4 +1231,104 @@ fn asks_decision(report: &str) -> bool {
             .map_or(rest, str::trim_start);
         rest.starts_with("decision needed:")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // spec: specs/ap/unit-write.md#R2
+    #[test]
+    fn writer_admits_codex_and_selects_small_or_large_by_complexity() {
+        let policy = json!({
+            "models": {
+                "allowed": [
+                    "gpt-6.1-terra",
+                    "gpt-6.2-sol",
+                    "gemini-4-hydrogen-high",
+                    "gemini-4-neon-high"
+                ],
+                "never": []
+            },
+            "writer": {
+                "runtime": "codex",
+                "model": "gpt-6.2-sol",
+                "effort": "high",
+                "permission_mode": "bypassPermissions",
+                "small": {
+                    "runtime": "agy",
+                    "model": "gemini-4-hydrogen-high",
+                    "effort": "high"
+                },
+                "large": {
+                    "runtime": "codex",
+                    "model": "gpt-6.2-sol",
+                    "effort": "high"
+                }
+            }
+        });
+        let w = writer(&policy).expect("valid writer").expect("some writer");
+        assert_eq!(w.runtime, "codex");
+
+        // Non-complex unit (plain, <= 500 lines) picks small.
+        let small_unit = json!({"class": "plain", "estimate_lines": 200});
+        let chosen = select_tier(&policy, &w, &small_unit);
+        assert_eq!(chosen.runtime, "agy");
+        assert_eq!(chosen.model, "gemini-4-hydrogen-high");
+        assert_eq!(chosen.permission_mode, "bypassPermissions");
+
+        // Complex unit (estimate_lines > 500) picks large.
+        let large_unit = json!({"class": "plain", "estimate_lines": 800});
+        let chosen = select_tier(&policy, &w, &large_unit);
+        assert_eq!(chosen.runtime, "codex");
+        assert_eq!(chosen.model, "gpt-6.2-sol");
+
+        // Effect class always picks large even when estimate_lines is absent.
+        let effect_unit = json!({"class": "effect"});
+        let chosen = select_tier(&policy, &w, &effect_unit);
+        assert_eq!(chosen.runtime, "codex");
+        assert_eq!(chosen.model, "gpt-6.2-sol");
+    }
+
+    // spec: specs/ap/unit-write.md#R2
+    #[test]
+    fn writer_rejects_invalid_small_effort_or_unallowed_model() {
+        let bad_effort = json!({
+            "models": {"allowed": ["gpt-6.2-sol"], "never": []},
+            "writer": {
+                "runtime": "codex",
+                "model": "gpt-6.2-sol",
+                "effort": "high",
+                "permission_mode": "bypassPermissions",
+                "large": {"runtime": "codex", "model": "gpt-6.2-sol", "effort": "xhigh"}
+            }
+        });
+        let err = writer(&bad_effort).unwrap_err();
+        assert_eq!(err.code, "policy_invalid");
+        assert!(
+            err.detail
+                .as_str()
+                .unwrap()
+                .starts_with("writer.large.effort")
+        );
+
+        let bad_model = json!({
+            "models": {"allowed": ["gpt-6.2-sol"], "never": []},
+            "writer": {
+                "runtime": "codex",
+                "model": "gpt-6.2-sol",
+                "effort": "high",
+                "permission_mode": "bypassPermissions",
+                "small": {"runtime": "codex", "model": "not-allowed", "effort": "medium"}
+            }
+        });
+        let err = writer(&bad_model).unwrap_err();
+        assert_eq!(err.code, "policy_invalid");
+        assert!(
+            err.detail
+                .as_str()
+                .unwrap()
+                .starts_with("writer.small.model")
+        );
+    }
 }

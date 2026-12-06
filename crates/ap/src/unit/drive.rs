@@ -1026,7 +1026,13 @@ pub(crate) fn github(policy: &Value) -> Result<Github, Failure> {
     }
 }
 /// A tier as members of an `ap run` request, its accounts by `specs/ap/policy.md` R6 (R4).
-fn tier(u: &Value, which: &str, role: &str, policy: &Value) -> Result<Value, Failure> {
+fn tier(
+    s: &mut impl System,
+    u: &Value,
+    which: &str,
+    role: &str,
+    policy: &Value,
+) -> Result<Value, Failure> {
     let t = &u[which];
     let (runtime, model) = (text(t, "runtime").unwrap_or_default(), text(t, "model"));
     if !matches!(runtime, "claude" | "agy" | "codex") {
@@ -1045,17 +1051,31 @@ fn tier(u: &Value, which: &str, role: &str, policy: &Value) -> Result<Value, Fai
         .as_array()
         .cloned()
         .unwrap_or_default();
-    let paths: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
+    let paths: Vec<String> = list
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
     if paths.is_empty() || paths.len() > 5 || paths.len() != list.len() {
         return Err(invalid(&format!("accounts.{key}"), "is not 1 to 5 paths"));
     }
+    let effort_str = t["effort"].as_str().unwrap_or_default();
+    let selected = crate::status::quota::select_live_route(
+        s, policy, runtime, model, effort_str, role, &paths,
+    );
     // Claude stages can resume on another account. AGY and Codex use one account per stage.
-    let claude = runtime == "claude";
+    let claude = selected.runtime == "claude";
     let mode = if claude { "auto" } else { "bypassPermissions" };
-    let mut req = json!({"runtime": runtime, "model": model, "effort": t["effort"],
-        "account": paths[0], "permission_mode": mode});
-    if paths.len() > 1 && claude {
-        req["next_accounts"] = json!(paths[1..]);
+    let effort_val =
+        if selected.runtime == runtime && selected.model == model && t["effort"].is_null() {
+            t["effort"].clone()
+        } else {
+            json!(selected.effort)
+        };
+    let mut req = json!({"runtime": selected.runtime, "model": selected.model, "effort": effort_val,
+        "account": selected.accounts[0], "permission_mode": mode});
+    if selected.accounts.len() > 1 && claude {
+        req["next_accounts"] = json!(selected.accounts[1..]);
     }
     Ok(req)
 }
@@ -1130,8 +1150,8 @@ pub(crate) fn checked(s: &mut impl System, key: &str, u: &Value) -> Result<Check
     let compaction = compaction(&policy);
     let github = github(&policy)?;
     let approval = approval(&policy)?;
-    let implementer = tier(u, "implementer", "implementer", &policy)?;
-    let verifier = tier(u, "verifier", "reviewer", &policy)?;
+    let implementer = tier(s, u, "implementer", "implementer", &policy)?;
+    let verifier = tier(s, u, "verifier", "reviewer", &policy)?;
     Ok(Checked {
         github,
         approval,

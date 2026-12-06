@@ -139,7 +139,7 @@ fn r12_the_host_shape_passes_every_reader_after_one_read() {
     assert_eq!(
         answer,
         json!({"status": "ok", "path": PATH, "sha256": digest,
-            "readers": ["models", "quota", "units", "reviews", "repositories", "work", "check", "writer", "client", "routing"]})
+            "readers": ["models", "quota", "units", "reviews", "repositories", "work", "check", "writer", "client", "routing", "quota_routing"]})
     );
     assert_eq!(fake.reads.get(), 1);
     assert!(fake.calls.is_empty());
@@ -693,10 +693,10 @@ fn routing_member_is_validated_by_the_reader_routing_after_client() {
     let mut p = host();
     p.as_object_mut().unwrap().remove("routing");
     let ans = check(&Fake::json(&p), None).unwrap();
-    assert_eq!(
-        ans["readers"].as_array().unwrap().last().unwrap(),
-        "routing"
-    );
+    let readers = ans["readers"].as_array().unwrap();
+    let client_idx = readers.iter().position(|r| r == "client").unwrap();
+    let routing_idx = readers.iter().position(|r| r == "routing").unwrap();
+    assert_eq!(routing_idx, client_idx + 1);
     let set = |path: &[&str], v: Value| {
         let mut r = routing();
         let (last, up) = path.split_last().unwrap();
@@ -908,7 +908,8 @@ fn r21_the_repository_policy_routes_to_non_claude_tiers() {
             "check",
             "writer",
             "client",
-            "routing"
+            "routing",
+            "quota_routing"
         ]),
         "{answer}"
     );
