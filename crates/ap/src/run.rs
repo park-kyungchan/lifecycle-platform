@@ -2453,7 +2453,7 @@ fn prepare_agy_limited_home(home: &Path) -> std::io::Result<()> {
     Ok(())
 }
 /// The token of an `agy` account, below its `.gemini` (`specs/ap/run.md` R47).
-const AGY_TOKEN: &str = "antigravity-cli/antigravity-oauth-token";
+pub(crate) const AGY_TOKEN: &str = "antigravity-cli/antigravity-oauth-token";
 /// The name of an account's sign-in, and of the derived file in a home.
 const CREDENTIALS: &str = ".credentials.json";
 /// The largest sign-in `ap run` derives from (`specs/ap/run-limits.md` R15).

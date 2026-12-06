@@ -1,14 +1,25 @@
 //! Account quota before dispatch. AGY and Codex are read through their CLI. Claude reports the
 //! newest recorded subscription-stage observation per account and window.
-use crate::host::{Failure, Host, LIMIT, System, args, error};
-use crate::{run::stamp, store, watch::epoch, work};
+use crate::host::{Failure, Host, LIMIT, System, args, error, new_session_id};
+use crate::{
+    run::{AGY_TOKEN, stamp},
+    store,
+    watch::epoch,
+    work,
+};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    fs::File,
+    fs::{self, File},
     io::{self, Read, Write},
-    os::{fd::OwnedFd, unix::net::UnixStream},
-    path::Path,
+    os::{
+        fd::OwnedFd,
+        unix::{
+            fs::{DirBuilderExt, symlink},
+            net::UnixStream,
+        },
+    },
+    path::{Path, PathBuf},
     process::ExitCode,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -63,6 +74,48 @@ fn agy_windows(body: &Value) -> Vec<Value> {
                 })
         })
         .collect()
+}
+
+/// A quota call lets AGY create its CLI defaults in an isolated home. Only its sign-in path is
+/// linked, so config created by the CLI never makes an account template ineligible for stages.
+struct AgyProbeHome(PathBuf);
+
+impl Drop for AgyProbeHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn agy(s: &mut impl System, account: &str, path: &str) -> Option<Value> {
+    let source = Path::new(account).join(".gemini").join(AGY_TOKEN);
+    if !source.is_file() {
+        return None;
+    }
+    let id = new_session_id(s).ok()?;
+    let root = std::env::temp_dir().join(format!("ap-agy-quota-{id}"));
+    fs::DirBuilder::new().mode(0o700).create(&root).ok()?;
+    let home = AgyProbeHome(root);
+    let token = home.0.join(".gemini").join(AGY_TOKEN);
+    fs::create_dir_all(token.parent()?).ok()?;
+    symlink(&source, &token).ok()?;
+    let argv = args(&[
+        "-i",
+        "-C",
+        "/",
+        &format!("PATH={path}"),
+        &format!("HOME={}", home.0.display()),
+        "AGY_CLI_DISABLE_AUTO_UPDATE=1",
+        "agy",
+        "usage",
+        "--json",
+    ]);
+    let reply = s
+        .call("env", &argv, &Value::Null, PROBE.as_millis() as u64)
+        .ok()?;
+    reply
+        .success
+        .then(|| serde_json::from_slice(&reply.stdout).ok())
+        .flatten()
 }
 
 fn codex_windows(body: &Value) -> Vec<Value> {
@@ -247,29 +300,11 @@ fn report(s: &mut impl System) -> Result<Value, Failure> {
     let mut rows = Vec::new();
     for (&(runtime, account), routes) in &configured {
         let (source, windows, problem) = match runtime {
-            "agy" => {
-                let argv = args(&[
-                    "-i",
-                    "-C",
-                    "/",
-                    &format!("PATH={path}"),
-                    &format!("HOME={account}"),
-                    "AGY_CLI_DISABLE_AUTO_UPDATE=1",
-                    "agy",
-                    "usage",
-                    "--json",
-                ]);
-                let result = s
-                    .call("env", &argv, &Value::Null, PROBE.as_millis() as u64)
-                    .ok()
-                    .filter(|reply| reply.success)
-                    .and_then(|reply| serde_json::from_slice::<Value>(&reply.stdout).ok());
-                (
-                    "agy_usage",
-                    result.as_ref().map(agy_windows),
-                    "live_quota_unavailable",
-                )
-            }
+            "agy" => (
+                "agy_usage",
+                agy(s, account, &path).as_ref().map(agy_windows),
+                "live_quota_unavailable",
+            ),
             "codex" => (
                 "codex_app_server",
                 codex(s, account, &path).ok().as_ref().map(codex_windows),
@@ -423,5 +458,63 @@ mod tests {
         assert_eq!(windows["five_hour"]["observed_at"], "2026-12-06T09:00:00Z");
         assert_eq!(windows["seven_day"]["resets_at"], "2026-12-08T15:00:00Z");
         assert_eq!(windows["seven_day"]["observed_at"], "2026-12-06T08:00:00Z");
+    }
+
+    // spec: specs/ap/status.md#R56
+    #[test]
+    fn agy_probe_keeps_generated_config_out_of_the_stage_template() {
+        struct Probe {
+            template: PathBuf,
+            home: Option<PathBuf>,
+        }
+        impl System for Probe {
+            fn call(
+                &mut self,
+                program: &str,
+                argv: &[String],
+                _: &Value,
+                _: u64,
+            ) -> crate::host::Answer {
+                assert_eq!(program, "env");
+                let home = PathBuf::from(
+                    argv.iter()
+                        .find_map(|arg| arg.strip_prefix("HOME="))
+                        .unwrap(),
+                );
+                assert_ne!(home, self.template);
+                let token = Path::new(".gemini").join(AGY_TOKEN);
+                assert_eq!(
+                    fs::read_link(home.join(&token)).unwrap(),
+                    self.template.join(&token)
+                );
+                fs::create_dir(home.join(".gemini/config")).unwrap();
+                self.home = Some(home);
+                Ok(crate::host::Reply {
+                    success: true,
+                    bytes: vec![],
+                    stdout: b"{}".to_vec(),
+                })
+            }
+        }
+        let mut probe = Probe {
+            template: PathBuf::new(),
+            home: None,
+        };
+        let root = std::env::temp_dir().join(format!(
+            "ap-agy-template-test-{}",
+            new_session_id(&probe).unwrap()
+        ));
+        fs::create_dir(&root).unwrap();
+        let template = AgyProbeHome(root);
+        let token = template.0.join(".gemini").join(AGY_TOKEN);
+        fs::create_dir_all(token.parent().unwrap()).unwrap();
+        fs::write(&token, "synthetic").unwrap();
+        probe.template = template.0.clone();
+        assert_eq!(
+            agy(&mut probe, template.0.to_str().unwrap(), "/usr/bin"),
+            Some(json!({}))
+        );
+        assert!(!template.0.join(".gemini/config").exists());
+        assert!(!probe.home.unwrap().exists());
     }
 }
