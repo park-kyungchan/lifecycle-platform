@@ -10,12 +10,12 @@ use crate::{
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::{
         fd::OwnedFd,
         unix::{
-            fs::{DirBuilderExt, symlink},
+            fs::{DirBuilderExt, OpenOptionsExt},
             net::UnixStream,
         },
     },
@@ -77,13 +77,27 @@ fn agy_windows(body: &Value) -> Vec<Value> {
 }
 
 /// A quota call lets AGY create its CLI defaults in an isolated home. Only its sign-in path is
-/// linked, so config created by the CLI never makes an account template ineligible for stages.
-struct AgyProbeHome(PathBuf);
+/// Temporary private home for live CLI quota probes. Holds only a 0600 copy of the sign-in
+/// file so CLI-created config or SQLite state never mutates a live account template.
+struct ProbeHome(PathBuf);
 
-impl Drop for AgyProbeHome {
+impl Drop for ProbeHome {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+fn copy_secret(source: &Path, destination: &Path) -> io::Result<()> {
+    let bytes = fs::read(source)?;
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(destination)?;
+    file.write_all(&bytes)
 }
 
 fn agy(s: &mut impl System, account: &str, path: &str) -> Option<Value> {
@@ -94,10 +108,9 @@ fn agy(s: &mut impl System, account: &str, path: &str) -> Option<Value> {
     let id = new_session_id(s).ok()?;
     let root = std::env::temp_dir().join(format!("ap-agy-quota-{id}"));
     fs::DirBuilder::new().mode(0o700).create(&root).ok()?;
-    let home = AgyProbeHome(root);
+    let home = ProbeHome(root);
     let token = home.0.join(".gemini").join(AGY_TOKEN);
-    fs::create_dir_all(token.parent()?).ok()?;
-    symlink(&source, &token).ok()?;
+    copy_secret(&source, &token).ok()?;
     let argv = args(&[
         "-i",
         "-C",
@@ -178,12 +191,22 @@ fn codex_response(read: &mut UnixStream) -> io::Result<Value> {
 }
 
 fn codex(s: &mut impl System, account: &str, path: &str) -> io::Result<Value> {
+    let source = Path::new(account).join("auth.json");
+    if !source.is_file() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let id = new_session_id(s).map_err(|_| io::Error::other("probe_session_id"))?;
+    let root = std::env::temp_dir().join(format!("ap-codex-quota-{id}"));
+    fs::DirBuilder::new().mode(0o700).create(&root)?;
+    let home = ProbeHome(root);
+    copy_secret(&source, &home.0.join("auth.json"))?;
+    let home_str = home.0.to_string_lossy().into_owned();
     let (mut request, child_in) = UnixStream::pair()?;
     let (mut reply, child_out) = UnixStream::pair()?;
     let env = [
         ("PATH".into(), path.into()),
-        ("CODEX_HOME".into(), account.into()),
-        ("HOME".into(), account.into()),
+        ("CODEX_HOME".into(), home_str.clone()),
+        ("HOME".into(), home_str),
     ];
     request.set_write_timeout(Some(PROBE))?;
     let mut child = s.launch(
@@ -238,7 +261,11 @@ fn claude_windows(runs: Vec<store::Found>) -> ClaudeWindows {
                 .unwrap_or("unknown")
                 .to_owned()
         };
-        let windows = match limit.get("windows").and_then(Value::as_object) {
+        let windows = match limit
+            .get("windows")
+            .and_then(Value::as_object)
+            .filter(|windows| !windows.is_empty())
+        {
             Some(windows) => windows.clone(),
             None => [(single(&limit), limit)].into_iter().collect(),
         };
@@ -353,11 +380,15 @@ fn report(s: &mut impl System) -> Result<Value, Failure> {
     Ok(json!({"accounts": rows, "allowed_models": policy["models"]["allowed"]}))
 }
 
+fn refusal(f: Failure) -> Value {
+    json!({"error":{"code":f.code,"field":f.field,"detail":f.detail}})
+}
+
 pub(super) fn cli() -> ExitCode {
     let (result, code) = match report(&mut Host) {
         Ok(value) => (writeln!(io::stdout().lock(), "{value}"), 0),
         Err(f) => {
-            let value = json!({"error":{"code":f.code,"field":f.field}});
+            let value = refusal(f);
             (writeln!(io::stderr().lock(), "{value}"), 2)
         }
     };
@@ -463,6 +494,7 @@ mod tests {
     // spec: specs/ap/status.md#R56
     #[test]
     fn agy_probe_keeps_generated_config_out_of_the_stage_template() {
+        use std::os::unix::fs::PermissionsExt;
         struct Probe {
             template: PathBuf,
             home: Option<PathBuf>,
@@ -482,11 +514,11 @@ mod tests {
                         .unwrap(),
                 );
                 assert_ne!(home, self.template);
-                let token = Path::new(".gemini").join(AGY_TOKEN);
-                assert_eq!(
-                    fs::read_link(home.join(&token)).unwrap(),
-                    self.template.join(&token)
-                );
+                let token = home.join(".gemini").join(AGY_TOKEN);
+                let meta = fs::symlink_metadata(&token).unwrap();
+                assert!(meta.file_type().is_file());
+                assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+                assert_eq!(fs::read_to_string(&token).unwrap(), "synthetic");
                 fs::create_dir(home.join(".gemini/config")).unwrap();
                 self.home = Some(home);
                 Ok(crate::host::Reply {
@@ -505,7 +537,7 @@ mod tests {
             new_session_id(&probe).unwrap()
         ));
         fs::create_dir(&root).unwrap();
-        let template = AgyProbeHome(root);
+        let template = ProbeHome(root);
         let token = template.0.join(".gemini").join(AGY_TOKEN);
         fs::create_dir_all(token.parent().unwrap()).unwrap();
         fs::write(&token, "synthetic").unwrap();
@@ -516,5 +548,122 @@ mod tests {
         );
         assert!(!template.0.join(".gemini/config").exists());
         assert!(!probe.home.unwrap().exists());
+    }
+
+    // spec: specs/ap/status.md#R56
+    #[test]
+    fn codex_probe_isolates_state_from_the_stage_template() {
+        use std::os::unix::fs::PermissionsExt;
+        struct Probe {
+            template: PathBuf,
+            home: Option<PathBuf>,
+            stdin: Option<File>,
+        }
+        impl System for Probe {
+            fn call(&mut self, _: &str, _: &[String], _: &Value, _: u64) -> crate::host::Answer {
+                unreachable!()
+            }
+            fn launch(
+                &mut self,
+                argv: &[String],
+                env: &[(String, String)],
+                _: &str,
+                files: [File; 3],
+            ) -> io::Result<std::process::Child> {
+                let [stdin, mut stdout, _] = files;
+                assert_eq!(
+                    argv,
+                    &args(&["codex", "app-server", "--listen", "stdio://"])
+                );
+                let codex_home = PathBuf::from(
+                    env.iter()
+                        .find_map(|(k, v)| (k == "CODEX_HOME").then_some(v.as_str()))
+                        .unwrap(),
+                );
+                let home = PathBuf::from(
+                    env.iter()
+                        .find_map(|(k, v)| (k == "HOME").then_some(v.as_str()))
+                        .unwrap(),
+                );
+                assert_eq!(codex_home, home);
+                assert_ne!(codex_home, self.template);
+                let auth = codex_home.join("auth.json");
+                let meta = fs::symlink_metadata(&auth).unwrap();
+                assert!(meta.file_type().is_file());
+                assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+                assert_eq!(
+                    fs::read_to_string(&auth).unwrap(),
+                    "{\"auth_mode\":\"chatgpt\"}"
+                );
+                fs::write(codex_home.join("state_5.sqlite"), b"sqlite").unwrap();
+                stdout
+                    .write_all(b"{\"id\":2,\"result\":{\"rateLimits\":{}}}\n")
+                    .unwrap();
+                self.stdin = Some(stdin);
+                self.home = Some(codex_home);
+                std::process::Command::new("true").spawn()
+            }
+        }
+        let mut probe = Probe {
+            template: PathBuf::new(),
+            home: None,
+            stdin: None,
+        };
+        let root = std::env::temp_dir().join(format!(
+            "ap-codex-template-test-{}",
+            new_session_id(&probe).unwrap()
+        ));
+        fs::create_dir(&root).unwrap();
+        let template = ProbeHome(root);
+        probe.template = template.0.clone();
+        assert_eq!(
+            codex(&mut probe, template.0.to_str().unwrap(), "/usr/bin")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        fs::write(template.0.join("auth.json"), "{\"auth_mode\":\"chatgpt\"}").unwrap();
+        assert_eq!(
+            codex(&mut probe, template.0.to_str().unwrap(), "/usr/bin").unwrap(),
+            json!({"rateLimits": {}})
+        );
+        assert!(!template.0.join("state_5.sqlite").exists());
+        assert!(!probe.home.unwrap().exists());
+    }
+
+    // spec: specs/ap/status.md#R57
+    #[test]
+    fn claude_falls_back_to_single_window_when_windows_object_is_empty() {
+        let observed = claude_windows(vec![(
+            "2026-12-06T09:30:00Z".to_owned(),
+            json!({
+                "account": ".claude",
+                "ended_at": "2026-12-06T09:30:00Z",
+                "limit": json!({
+                    "status": "rejected",
+                    "kind": "five_hour",
+                    "resets_at": 1796742000,
+                    "windows": {}
+                })
+                .to_string(),
+            }),
+        )]);
+        let windows = &observed[".claude"];
+        assert_eq!(windows["five_hour"]["resets_at"], "2026-12-08T15:00:00Z");
+        assert_eq!(windows["five_hour"]["observed_at"], "2026-12-06T09:30:00Z");
+    }
+
+    // spec: specs/ap/status.md#R22
+    #[test]
+    fn quota_refusal_json_includes_detail() {
+        let f = Failure {
+            code: "policy_invalid",
+            field: "policy".into(),
+            detail: json!("bad accounts"),
+        };
+        assert_eq!(
+            refusal(f),
+            json!({"error":{"code":"policy_invalid","field":"policy","detail":"bad accounts"}})
+        );
     }
 }
