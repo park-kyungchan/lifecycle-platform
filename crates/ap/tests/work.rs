@@ -1158,6 +1158,59 @@ fn r10_a_repository_the_runs_own_checks_and_the_stores_validate() {
     assert_eq!(gets.iter().filter(|g| *g == "open").count(), 1);
 }
 
+// spec: specs/ap/work.md#R10
+// spec: specs/ap/work.md#R19
+#[test]
+fn work_preflight_checks_quota_policy_without_starting_probes() {
+    for minimum in [10, 101] {
+        let mut w = W::new();
+        w.ready("a", &["a/**"], 1);
+        let agy_token = w
+            .dir
+            .join("agy/.gemini/antigravity-cli/antigravity-oauth-token");
+        std::fs::create_dir_all(agy_token.parent().unwrap()).unwrap();
+        std::fs::write(agy_token, "synthetic").unwrap();
+        std::fs::create_dir(w.dir.join("codex")).unwrap();
+        std::fs::write(w.dir.join("codex/auth.json"), "{}").unwrap();
+        w.policy_with(json!({
+            "models": {"allowed": ["opus", "gemini-4-neon-high", "gpt-6.2-sol"], "never": []},
+            "accounts": {"claude": [w.p("a1")], "agy": [w.p("agy")], "codex": [w.p("codex")]},
+            "quota_routing": {"min_remaining_percent": minimum, "tiers": {"large": [
+                {"runtime": "claude", "model": "opus", "effort": "high"},
+                {"runtime": "agy", "model": "gemini-4-neon-high", "effort": "high"},
+                {"runtime": "codex", "model": "gpt-6.2-sol", "effort": "high"}
+            ]}}
+        }));
+        // The fake rejects both `env agy usage` and any launcher call. Each probe also
+        // needs a UUID before creating its temporary home. The pass itself needs one.
+        let result = w.ok();
+        assert_eq!(
+            w.reads
+                .borrow()
+                .iter()
+                .filter(|p| *p == "/proc/sys/kernel/random/uuid")
+                .count(),
+            1
+        );
+        assert!(!w.calls.borrow().iter().any(|(program, _, input)| {
+            program == "ont"
+                && input["object_type"] == "run"
+                && input["where"]["all"]
+                    .as_array()
+                    .is_some_and(|filters| filters.contains(&json!({"eq": ["runtime", "claude"]})))
+        }));
+        if minimum == 10 {
+            assert_eq!(keys(&result["started"]), ["a"], "{result}");
+        } else {
+            assert!(result["started"].as_array().unwrap().is_empty());
+            assert_eq!(
+                waiting(&result),
+                pairs(&[("a", "run refused: policy_invalid")])
+            );
+        }
+    }
+}
+
 // spec: specs/ap/work.md#R11
 #[test]
 fn r11_the_overlap_rule() {

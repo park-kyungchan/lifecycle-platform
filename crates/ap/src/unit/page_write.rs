@@ -807,7 +807,7 @@ fn call(
         effort: w.effort.clone(),
         accounts: static_accounts,
     };
-    let selected = select_live_route(s, &policy, store, "writer", &requested, None)?;
+    let selected = select_live_route(s, &policy, store, "writer", &requested, None, None)?;
     w.runtime = selected.runtime;
     w.model = selected.model;
     w.effort = selected.effort;
@@ -1024,7 +1024,7 @@ fn launches(
 ) -> Result<(Value, u8), Stop> {
     let mut launched: Vec<Value> = vec![];
     let mut reviews: Vec<String> = vec![];
-    let mut last_look: Option<String> = None;
+    let mut prior_repair: Option<String> = None;
     let mut resume: Option<String> = None;
     let mut refusal = Value::Null;
     let end = loop {
@@ -1085,7 +1085,7 @@ fn launches(
                         work.read(s)?;
                         mark(stages.home, &work.revision)?;
                         // R9: the look at the page.
-                        match look(s, work, last_look.as_deref())? {
+                        match look(s, work, prior_repair.as_deref())? {
                             Look::Accept(k) => {
                                 if !reviews.contains(&k) {
                                     reviews.push(k);
@@ -1098,7 +1098,7 @@ fn launches(
                                     reviews.push(k.clone());
                                 }
                                 if ran {
-                                    last_look = Some(k);
+                                    prior_repair = Some(k);
                                 }
                                 // R14: the report read once; one that asks a decision ends the call.
                                 let text = report_text(&report);
@@ -1175,15 +1175,12 @@ enum Look {
     Refused(Value),
 }
 /// One look by the code of `ap unit review`, repeated after a refusal `fetch_failed` (R9).
-fn look(s: &mut impl System, work: &mut Work, resume: Option<&str>) -> Result<Look, Stop> {
+fn look(s: &mut impl System, work: &mut Work, prior_repair: Option<&str>) -> Result<Look, Stop> {
     let mut repeats = 0;
     loop {
-        let mut r = json!({"request_id": work.rid(), "agent": "ap-write",
+        let r = json!({"request_id": work.rid(), "agent": "ap-write",
             "session": format!("p-{}", work.key), "unit": work.key});
-        if let Some(k) = resume {
-            r["resume"] = json!(k);
-        }
-        let e = match page_review::execute_as(s, work.store, &r, "dispatch") {
+        let e = match page_review::for_writer(s, work.store, &r, prior_repair) {
             Ok((v, _)) => {
                 let k = v["review"].as_str().unwrap_or_default().to_owned();
                 return Ok(match v["verdict"].as_str() {

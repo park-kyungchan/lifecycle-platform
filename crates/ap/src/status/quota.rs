@@ -649,13 +649,20 @@ fn select_route(
     snapshot: &Value,
     role: &str,
     requested: &SelectedRoute,
+    allowed_models: Option<&[Value]>,
     barred: impl Fn(&RouteCandidate) -> bool,
 ) -> SelectedRoute {
+    if !matches!(requested.runtime.as_str(), "claude" | "agy" | "codex") {
+        return requested.clone();
+    }
     let Some(candidates) = tier_for(cfg, &requested.runtime, &requested.model) else {
         return requested.clone();
     };
     let mut best: Option<(f64, &RouteCandidate, String, Vec<String>)> = None;
-    for candidate in candidates.iter().filter(|candidate| !barred(candidate)) {
+    for candidate in candidates.iter().filter(|candidate| {
+        allowed_models.is_none_or(|models| models.iter().any(|m| m == candidate.model.as_str()))
+            && !barred(candidate)
+    }) {
         let paths = route_accounts(policy, &candidate.runtime, &candidate.model, role);
         for account in &paths {
             let Some(remaining) = account_remaining(snapshot, &candidate.runtime, account) else {
@@ -720,13 +727,18 @@ pub(crate) fn select_live_route(
     role: &str,
     requested: &SelectedRoute,
     implementer_kind: Option<&str>,
+    allowed_models: Option<&[Value]>,
 ) -> Result<SelectedRoute, Failure> {
     let Some(cfg) = config(policy)? else {
         return Ok(requested.clone());
     };
+    if !matches!(requested.runtime.as_str(), "claude" | "agy" | "codex")
+        || tier_for(&cfg, &requested.runtime, &requested.model).is_none()
+    {
+        return Ok(requested.clone());
+    }
     let bars = if let Some(kind) = implementer_kind
         && policy.get("routing").is_some()
-        && tier_for(&cfg, &requested.runtime, &requested.model).is_some()
     {
         Some((kind, routing::live_bars(s, store)?))
     } else {
@@ -739,6 +751,7 @@ pub(crate) fn select_live_route(
         &snapshot,
         role,
         requested,
+        allowed_models,
         |candidate| {
             bars.as_ref().is_some_and(|(kind, keys)| {
                 keys.contains(&routing::bar_key(
@@ -1189,26 +1202,26 @@ mod tests {
         let store = Some("/test/store");
         let mut invalid = policy.clone();
         invalid["quota_routing"]["min_remaining_percent"] = json!(101);
-        let err =
-            select_live_route(&mut host, &invalid, store, "writer", &requested, None).unwrap_err();
+        let err = select_live_route(&mut host, &invalid, store, "writer", &requested, None, None)
+            .unwrap_err();
         assert_eq!((err.code, err.field.as_str()), ("policy_invalid", "policy"));
         assert_eq!(host.reads, 0);
 
         let selected =
-            select_live_route(&mut host, &policy, store, "writer", &requested, None).unwrap();
+            select_live_route(&mut host, &policy, store, "writer", &requested, None, None).unwrap();
         assert_eq!(selected.accounts, ["/claude-observed", "/claude-static"]);
         assert_eq!(host.reads, 1);
 
         host.available = false;
         host.reads = 0;
         let selected =
-            select_live_route(&mut host, &policy, store, "writer", &requested, None).unwrap();
+            select_live_route(&mut host, &policy, store, "writer", &requested, None, None).unwrap();
         assert_eq!(selected, requested);
         assert_eq!(host.reads, 1);
 
         policy.as_object_mut().unwrap().remove("quota_routing");
         let selected =
-            select_live_route(&mut host, &policy, store, "writer", &requested, None).unwrap();
+            select_live_route(&mut host, &policy, store, "writer", &requested, None, None).unwrap();
         assert_eq!(selected, requested);
         assert_eq!(host.reads, 1);
     }
@@ -1231,7 +1244,15 @@ mod tests {
             {"runtime": "agy", "account": "/agy-b", "windows": [{"pool": "Gemini Models", "window": "5h", "remaining_percent": 80.0, "disabled": false}]},
             {"runtime": "codex", "account": "/codex-a", "windows": [{"pool": "codex", "window": "primary", "remaining_percent": 50.0}]}
         ]});
-        let r1 = select_route(&policy, &cfg, &snap1, "implementer", &requested, |_| false);
+        let r1 = select_route(
+            &policy,
+            &cfg,
+            &snap1,
+            "implementer",
+            &requested,
+            None,
+            |_| false,
+        );
         assert_eq!(r1.runtime, "agy");
         assert_eq!(r1.model, "gemini-4-neon-high");
         assert_eq!(r1.accounts, vec!["/agy-b"]);
@@ -1242,7 +1263,15 @@ mod tests {
             {"runtime": "agy", "account": "/agy-b", "windows": [{"pool": "Gemini Models", "window": "5h", "remaining_percent": 5.0, "disabled": false}]},
             {"runtime": "codex", "account": "/codex-a", "windows": [{"pool": "codex", "window": "primary", "remaining_percent": 75.0}]}
         ]});
-        let r2 = select_route(&policy, &cfg, &snap2, "implementer", &requested, |_| false);
+        let r2 = select_route(
+            &policy,
+            &cfg,
+            &snap2,
+            "implementer",
+            &requested,
+            None,
+            |_| false,
+        );
         assert_eq!(r2.runtime, "codex");
         assert_eq!(r2.model, "gpt-6.2-sol");
         assert_eq!(r2.effort, "high");
@@ -1258,7 +1287,7 @@ mod tests {
             effort: "medium".into(),
             ..requested.clone()
         };
-        let r3 = select_route(&policy, &cfg, &snap3, "writer", &medium, |_| false);
+        let r3 = select_route(&policy, &cfg, &snap3, "writer", &medium, None, |_| false);
         assert_eq!(r3.runtime, "codex");
         assert_eq!(r3.model, "gpt-6.1-terra");
         assert_eq!(r3.effort, "medium");
@@ -1266,7 +1295,45 @@ mod tests {
 
         let empty = json!({"accounts": []});
         assert_eq!(
-            select_route(&policy, &cfg, &empty, "implementer", &requested, |_| false),
+            select_route(
+                &policy,
+                &cfg,
+                &empty,
+                "implementer",
+                &requested,
+                None,
+                |_| false
+            ),
+            requested
+        );
+    }
+
+    // spec: specs/ap/policy.md#R22
+    #[test]
+    fn quota_route_selector_does_not_replace_an_unsupported_runtime() {
+        let policy = sample_quota_policy();
+        let cfg = config(&policy).unwrap().unwrap();
+        let requested = SelectedRoute {
+            runtime: "unsupported".into(),
+            model: "opus".into(),
+            effort: "high".into(),
+            accounts: vec!["/static".into()],
+        };
+        let snapshot = json!({"accounts": [
+            {"runtime": "claude", "account": "/claude-a", "windows": [
+                {"window": "five_hour", "remaining_percent": 90.0}
+            ]}
+        ]});
+        assert_eq!(
+            select_route(
+                &policy,
+                &cfg,
+                &snapshot,
+                "reviewer",
+                &requested,
+                None,
+                |_| false
+            ),
             requested
         );
     }

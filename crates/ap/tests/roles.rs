@@ -376,7 +376,9 @@ fn every_apply_of_ap_claims_its_role() {
     // `ap unit write` amends and looks as `dispatch`; the stage's runs are claimed once, in the store module.
     assert!(claims("unit/page_write.rs").contains(&"dispatch".to_owned()));
     let write = fs::read_to_string(repo("crates/ap/src/unit/page_write.rs")).unwrap();
-    assert!(write.contains("execute_as(s, work.store, &r, \"dispatch\")"));
+    assert!(write.contains("page_review::for_writer(s, work.store, &r, prior_repair)"));
+    let page_review = fs::read_to_string(repo("crates/ap/src/unit/page_review.rs")).unwrap();
+    assert!(page_review.contains("look(s, store, r, \"dispatch\", history)"));
     let store = fs::read_to_string(repo("crates/ap/src/store.rs")).unwrap();
     for (action, claim) in [("start_run", "dispatch"), ("close_run", "dispatch")] {
         assert!(

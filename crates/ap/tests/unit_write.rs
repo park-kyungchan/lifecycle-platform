@@ -139,6 +139,8 @@ struct F {
     answers: VecDeque<Value>,
     /// The reviewer's verdicts, one per look (default accept).
     verdicts: VecDeque<&'static str>,
+    /// Replaces the policy's reviewer once the first look has been admitted.
+    next_reviewer: Option<Value>,
     /// The answers of the next calls of `git … fetch`: a failure with this text, or None for the real
     /// fetch.
     fetches: VecDeque<Option<&'static str>>,
@@ -199,6 +201,7 @@ impl F {
             ],
             answers: VecDeque::new(),
             verdicts: VecDeque::new(),
+            next_reviewer: None,
             fetches: VecDeque::new(),
             amend_at_launch: None,
             state_at_launch: None,
@@ -698,6 +701,13 @@ impl System for F {
                 .as_str()
                 .map_or_else(|| answer.to_string(), str::to_owned)
         } else {
+            if let Some(reviews) = self.next_reviewer.take() {
+                let path = self.t.join("policy.json");
+                let mut policy: Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                policy["reviews"] = reviews;
+                std::fs::write(path, policy.to_string()).unwrap();
+            }
             let verdict = self.verdicts.pop_front().unwrap_or("accept");
             std::fs::write(self.t.join("bin/verdict"), verdict).unwrap();
             let digest = page_digest("u1", &self.get("unit", "u1"));
@@ -1721,6 +1731,67 @@ fn codex_page_review_launches_with_limits() {
     assert_eq!(rec["runtime"], "codex");
     let scratch = f.p(&format!("reviews/scratch/{review}"));
     assert_eq!(rec["limits"]["writable"][1], scratch);
+}
+
+// spec: specs/ap/unit-write.md#R9
+#[test]
+fn page_reviewer_starts_fresh_after_repair_on_codex_or_a_changed_runtime_or_account() {
+    for (first_runtime, next_runtime) in [
+        ("codex", "codex"),
+        ("codex", "claude"),
+        ("claude", "codex"),
+        ("claude", "claude"),
+    ] {
+        let mut f = F::new();
+        let path = f.t.join("policy.json");
+        let base: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        f.codex_for("reviewer");
+        let mut policy: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let codex = policy["reviews"].clone();
+        if first_runtime == "claude" {
+            policy["reviews"] = base["reviews"].clone();
+            std::fs::write(path, policy.to_string()).unwrap();
+        }
+        if next_runtime == "claude" {
+            let mut next = base["reviews"].clone();
+            next["account"] = json!(f.p("a2"));
+            f.next_reviewer = Some(next);
+        } else if first_runtime == "claude" {
+            f.next_reviewer = Some(codex);
+        }
+        f.verdicts = VecDeque::from(["repair", "accept"]);
+        f.says(&[
+            F::good(),
+            json!({"interface": "1. `widgets list` prints each widget once."}),
+        ]);
+
+        let (result, status) = f.ok();
+        assert_eq!(
+            (result["end"].as_str(), status),
+            (Some("accept"), 0),
+            "{first_runtime} to {next_runtime}: {result}"
+        );
+        assert_eq!(result["amendments"], 2);
+        let reviews = result["reviews"].as_array().unwrap();
+        assert_eq!(reviews.len(), 2);
+        let first = f.get("review", reviews[0].as_str().unwrap());
+        let second = f.get("review", reviews[1].as_str().unwrap());
+        assert_eq!(first["verdict"], "repair");
+        assert_eq!(second["verdict"], "accept");
+        assert_ne!(first["session"], second["session"]);
+        let earlier = first["report"].as_str().unwrap();
+        assert!(f.prompt(2).contains(earlier));
+        let prompt = std::fs::read_to_string(second["prompt"].as_str().unwrap()).unwrap();
+        assert!(prompt.contains(&format!("- {}: {earlier}", reviews[0].as_str().unwrap())));
+        let report = second["report"].as_str().unwrap();
+        let record: Value =
+            serde_json::from_slice(&std::fs::read(format!("{report}.run.json")).unwrap()).unwrap();
+        assert_eq!(record["runtime"], next_runtime);
+        if next_runtime == "claude" {
+            assert_eq!(record["account"], f.p("a2"));
+        }
+        assert!(record["resumes"].is_null(), "{record}");
+    }
 }
 
 // spec: specs/ap/unit-write.md#R10

@@ -4,7 +4,7 @@
 use super::object::{self, clone_of};
 use super::render::{self, Role};
 use crate::host::{Failure, Host, System, digest, error, fail};
-use crate::status::quota::{SelectedRoute, select_live_route};
+use crate::status::quota::{self, SelectedRoute, select_live_route};
 use crate::store::work::{self, Id, actions, objects, properties, values};
 use crate::store::{self, Actor, Found, at, bad, only, shaped, sized};
 use serde_json::{Map, Value, json};
@@ -191,7 +191,7 @@ pub fn key_form(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8), B
     if let Some(again) = form.named.get("again") {
         r["again"] = json!(again);
     }
-    look(s, form.store.as_deref(), &r, "lead", true)
+    look(s, form.store.as_deref(), &r, "lead", History::Latest)
 }
 /// One call: the answer and its exit (0 `accept` or `repair`, 3 `abandoned`), or the refusal.
 pub fn execute(
@@ -208,18 +208,33 @@ pub fn execute_as(
     r: &Value,
     claim: &str,
 ) -> Result<(Value, u8), Box<Refusal>> {
-    look(s, store, r, claim, false)
+    look(s, store, r, claim, History::Request)
 }
-/// One call; `chooses` for the key form, whose `resume` and `earlier` the call chooses (R32).
+pub(super) fn for_writer(
+    s: &mut impl System,
+    store: Option<&str>,
+    r: &Value,
+    prior_repair: Option<&str>,
+) -> Result<(Value, u8), Box<Refusal>> {
+    let history = prior_repair.map_or(History::Request, History::AfterRepair);
+    look(s, store, r, "dispatch", history)
+}
+
+enum History<'a> {
+    Request,
+    Latest,
+    AfterRepair(&'a str),
+}
+
 fn look(
     s: &mut impl System,
     store: Option<&str>,
     r: &Value,
     claim: &str,
-    chooses: bool,
+    history: History<'_>,
 ) -> Result<(Value, u8), Box<Refusal>> {
     let mut trace = Trace::default();
-    let result = call(s, store, r, (claim, chooses), &mut trace);
+    let result = call(s, store, r, (claim, history), &mut trace);
     result.map_err(|f| {
         // A call refused before its start removes the prompt it wrote (R5).
         if let (None, false, Some(p)) = (trace.after, trace.sent, &trace.prompt) {
@@ -241,7 +256,7 @@ fn call(
     s: &mut impl System,
     store: Option<&str>,
     r: &Value,
-    (claim, chooses): (&str, bool),
+    (claim, history): (&str, History<'_>),
     trace: &mut Trace,
 ) -> Result<(Value, u8), Failure> {
     if !r.is_object() {
@@ -282,7 +297,7 @@ fn call(
         }
     } else {
         new = Some(New {
-            chooses,
+            history,
             ..request(r)?
         });
     }
@@ -315,8 +330,7 @@ struct New<'a> {
     resume: Option<&'a str>,
     earlier: Vec<&'a str>,
     timeout: u64,
-    /// The key form: the call chooses `resume` or `earlier` once it has read the list (R32).
-    chooses: bool,
+    history: History<'a>,
     /// Why the caller looks again at a digest that has a closed review (R33): one line of 1 to 600 bytes.
     again: Option<&'a str>,
 }
@@ -329,6 +343,11 @@ fn request(r: &Value) -> Result<New<'_>, Failure> {
             v.as_object().cloned().unwrap_or_default()
         }
     };
+    if let Some(runtime) = reviewer.get("runtime")
+        && !matches!(runtime.as_str(), Some("claude" | "agy" | "codex"))
+    {
+        return Err(bad("reviewer.runtime"));
+    }
     let resume = r.get("resume").map(|v| key(v, "resume")).transpose()?;
     let earlier = match r.get("earlier") {
         None => vec![],
@@ -363,7 +382,7 @@ fn request(r: &Value) -> Result<New<'_>, Failure> {
         resume,
         earlier,
         timeout,
-        chooses: false,
+        history: History::Request,
         again,
     })
 }
@@ -538,7 +557,7 @@ fn work_of(look: &Look, cwd: &str, list: &[Found]) -> Option<PathBuf> {
 /// and kind when a resume of it passes every check of R8 and the admission of `ap run`, its session
 /// has looked fewer than three times, and no review of the subject runs; else the newest five closed
 /// reviews with a report, in the list's order; else nothing.
-fn chosen(
+fn chosen_history(
     s: &mut impl System,
     look: &Look,
     list: &[Found],
@@ -605,6 +624,124 @@ fn json_file(path: &str) -> Option<Value> {
     let v: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
     v.is_object().then_some(v)
 }
+
+fn inherit_route(stage: &mut Map<String, Value>, record: &Value) {
+    for k in ["runtime", "model", "effort", "account"] {
+        if let Some(v) = record.get(k).filter(|v| v.is_string()) {
+            stage.insert(k.to_owned(), v.clone());
+        }
+    }
+}
+
+fn reviewer_stage(
+    s: &mut impl System,
+    store: Option<&str>,
+    policy: &Value,
+    reviews: &Map<String, Value>,
+    reviewer: &Map<String, Value>,
+    resumed_rec: Option<&Value>,
+    allowed_models: Option<&[Value]>,
+) -> Result<Map<String, Value>, Failure> {
+    // The look's runtime is settled before any default is read (R4, R8): the resumed record's, else
+    // the request's, else the policy's, else Claude. A default bound to a runtime (the model, the
+    // effort, the account, the permission mode, the compaction window and percent and the next
+    // accounts) is inherited only from `reviews` of that same runtime.
+    let reviews_runtime = reviews.get("runtime").and_then(Value::as_str);
+    let runtime = match resumed_rec {
+        Some(rec) => rec.get("runtime").and_then(Value::as_str),
+        None => reviewer.get("runtime").and_then(Value::as_str),
+    };
+    let runtime = runtime.or(reviews_runtime).unwrap_or("claude").to_owned();
+    if !matches!(runtime.as_str(), "claude" | "agy" | "codex") {
+        return Err(bad("reviewer.runtime"));
+    }
+    let same = runtime == reviews_runtime.unwrap_or("claude");
+    let mut stage = Map::new();
+    for k in REVIEWER {
+        let inherited = reviews.get(k).filter(|_| k == "runtime" || same);
+        // A resume never moves to other accounts (R8).
+        let inherited = inherited.filter(|_| k != "next_accounts" || resumed_rec.is_none());
+        if let Some(v) = reviewer.get(k).or(inherited) {
+            stage.insert(k.to_owned(), v.clone());
+        }
+    }
+    if let Some(rec) = resumed_rec {
+        inherit_route(&mut stage, rec);
+    }
+    stage.insert("runtime".into(), json!(runtime));
+    let model_of = |stage: &Map<String, Value>| {
+        stage
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    if runtime == "agy" {
+        // An `agy` look has one account and runs without approval (`specs/ap/run.md` R47).
+        stage
+            .entry("permission_mode")
+            .or_insert_with(|| json!("bypassPermissions"));
+        if !stage.contains_key("account")
+            && let Some(model) = model_of(&stage)
+            && let Some(paths) = mapped(policy, "agy", &model)?
+        {
+            stage.insert("account".into(), json!(paths[0]));
+        }
+    }
+    for k in ["model", "effort", "account", "permission_mode"] {
+        if !stage.contains_key(k) {
+            return Err(bad("reviewer"));
+        }
+    }
+    let word = |k: &str| {
+        stage[k]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| bad(&format!("reviewer.{k}")))
+    };
+    let (model, effort) = (word("model")?, word("effort")?);
+    // A Claude look on a mapped list of accounts (`policy.md` R6) that starts with its account moves
+    // on to the rest when the first is cut, unless the request or `reviews` names them (R4); a
+    // resume does not (R8).
+    let named = reviewer.contains_key("next_accounts") || reviews.contains_key("next_accounts");
+    if runtime == "claude"
+        && resumed_rec.is_none()
+        && !named
+        && let Ok(Some(paths)) = mapped(policy, "claude", &model)
+        && paths.len() > 1
+        && stage.get("account").and_then(Value::as_str) == Some(paths[0].as_str())
+    {
+        stage.insert("next_accounts".into(), json!(&paths[1..]));
+    }
+    if resumed_rec.is_none() && policy.get("quota_routing").is_some() {
+        let mut static_accounts = Vec::new();
+        if let Some(a) = stage.get("account").and_then(Value::as_str) {
+            static_accounts.push(a.to_owned());
+        }
+        if let Some(next) = stage.get("next_accounts").and_then(Value::as_array) {
+            for a in next.iter().filter_map(Value::as_str) {
+                static_accounts.push(a.to_owned());
+            }
+        }
+        let requested = SelectedRoute {
+            runtime,
+            model,
+            effort,
+            accounts: static_accounts,
+        };
+        let selected = select_live_route(
+            s,
+            policy,
+            store,
+            "reviewer",
+            &requested,
+            None,
+            allowed_models,
+        )?;
+        apply_route(&mut stage, &requested, &selected);
+    }
+    Ok(stage)
+}
+
 /// A new look (R5 to R14, R20, R21, R23).
 fn look_at(
     s: &mut impl System,
@@ -644,17 +781,51 @@ fn look_at(
             ));
         }
     }
-    // The key form's choice, from the list as read here (R32).
-    let chosen = new.chooses.then(|| chosen(s, look, &list, reviews));
-    let (resume, earlier_keys): (Option<&str>, Vec<&str>) = match &chosen {
-        Some((resume, earlier)) => (
-            resume.as_deref(),
-            earlier.iter().map(String::as_str).collect(),
-        ),
-        None => (new.resume, new.earlier.clone()),
-    };
+    let policy = crate::work::policy(s)?.unwrap_or_default();
+    quota::config(&policy)?;
+    let allowed_models = reviews
+        .get("models")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice);
     let found = |k: &str| list.iter().find(|(key, _)| key == k).map(|(_, v)| v);
     let text_of = |v: &Value, k: &str| v[k].as_str().filter(|t| !t.is_empty()).map(str::to_owned);
+    let mut fresh_stage = None;
+    let chosen;
+    let (resume, earlier_keys) = match new.history {
+        History::Latest => {
+            chosen = chosen_history(s, look, &list, reviews);
+            (
+                chosen.0.as_deref(),
+                chosen.1.iter().map(String::as_str).collect(),
+            )
+        }
+        History::AfterRepair(key) => {
+            // Choose the next route before deciding whether to inherit the previous session.
+            let stage = reviewer_stage(
+                s,
+                look.store,
+                &policy,
+                reviews,
+                &new.reviewer,
+                None,
+                allowed_models,
+            )?;
+            let can_resume = stage["runtime"] != "codex"
+                && found(key)
+                    .and_then(|v| text_of(v, "report"))
+                    .and_then(|report| json_file(&format!("{report}.run.json")))
+                    .is_some_and(|rec| {
+                        rec["runtime"] == stage["runtime"] && rec["account"] == stage["account"]
+                    });
+            fresh_stage = Some(stage);
+            if can_resume {
+                (Some(key), vec![])
+            } else {
+                (None, vec![key])
+            }
+        }
+        History::Request => (new.resume, new.earlier),
+    };
     let mut resumed = None;
     let mut resumed_rec = None;
     if let Some(k) = resume {
@@ -691,51 +862,29 @@ fn look_at(
         resumed_rec = Some(rec);
         resumed = Some((record, cwd, wd));
     }
-    // The look's runtime is settled before any default is read (R4, R8): the resumed record's, else
-    // the request's, else the policy's, else Claude. A default bound to a runtime (the model, the
-    // effort, the account, the permission mode, the compaction window and percent and the next
-    // accounts) is inherited only from `reviews` of that same runtime.
-    let reviews_runtime = reviews.get("runtime").and_then(Value::as_str);
-    let runtime = match &resumed_rec {
-        Some(rec) => rec.get("runtime").and_then(Value::as_str),
-        None => new.reviewer.get("runtime").and_then(Value::as_str),
-    };
-    let runtime = runtime.or(reviews_runtime).unwrap_or("claude").to_owned();
-    let same = runtime == reviews_runtime.unwrap_or("claude");
-    let mut stage = Map::new();
-    for k in REVIEWER {
-        let inherited = reviews.get(k).filter(|_| k == "runtime" || same);
-        // A resume never moves to other accounts (R8).
-        let inherited = inherited.filter(|_| k != "next_accounts" || resumed_rec.is_none());
-        if let Some(v) = new.reviewer.get(k).or(inherited) {
-            stage.insert(k.to_owned(), v.clone());
-        }
-    }
-    if let Some(rec) = &resumed_rec {
-        for k in ["runtime", "model", "effort", "account"] {
-            if let Some(v) = rec.get(k).filter(|v| v.is_string()) {
-                stage.insert(k.to_owned(), v.clone());
+    let stage = match fresh_stage {
+        Some(mut stage) => {
+            if let Some(rec) = &resumed_rec {
+                // Keep the selected runtime's options. The session stays on the recorded route.
+                stage.remove("next_accounts");
+                inherit_route(&mut stage, rec);
             }
+            stage
         }
-    }
-    let policy = crate::work::policy(s)?.unwrap_or_default();
-    let model_of = |stage: &Map<String, Value>| {
-        stage
-            .get("model")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
+        None => reviewer_stage(
+            s,
+            look.store,
+            &policy,
+            reviews,
+            &new.reviewer,
+            resumed_rec.as_ref(),
+            allowed_models,
+        )?,
     };
-    if runtime == "agy" {
-        // An `agy` look has one account and runs without approval (`specs/ap/run.md` R47).
-        stage
-            .entry("permission_mode")
-            .or_insert_with(|| json!("bypassPermissions"));
-        if !stage.contains_key("account")
-            && let Some(model) = model_of(&stage)
-            && let Some(paths) = mapped(&policy, "agy", &model)?
-        {
-            stage.insert("account".into(), json!(paths[0]));
-        }
+    let model = stage["model"].as_str().unwrap_or_default().to_owned();
+    let effort = stage["effort"].as_str().unwrap_or_default().to_owned();
+    if allowed_models.is_some_and(|models| !models.iter().any(|m| m == model.as_str())) {
+        return Err(error("reviewer_model_not_allowed", "reviewer.model"));
     }
     let mut earlier = String::new();
     // The paths the stage reads outside its working directory (R13): a plan's clones, then the
@@ -748,66 +897,6 @@ fn look_at(
         let report = report.ok_or_else(|| fail("earlier_not_possible", "earlier", json!(k)))?;
         earlier.push_str(&format!("- {k}: {report}\n"));
         reports.push(report);
-    }
-    for k in ["model", "effort", "account", "permission_mode"] {
-        if !stage.contains_key(k) {
-            return Err(bad("reviewer"));
-        }
-    }
-    let word = |k: &str| {
-        stage[k]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| bad(&format!("reviewer.{k}")))
-    };
-    let (mut model, mut effort) = (word("model")?, word("effort")?);
-    // A Claude look on a mapped list of accounts (`policy.md` R6) that starts with its account moves
-    // on to the rest when the first is cut, unless the request or `reviews` names them (R4); a
-    // resume does not (R8).
-    let named = new.reviewer.contains_key("next_accounts") || reviews.contains_key("next_accounts");
-    if runtime == "claude"
-        && resumed.is_none()
-        && !named
-        && let Ok(Some(paths)) = mapped(&policy, "claude", &model)
-        && paths.len() > 1
-        && stage.get("account").and_then(Value::as_str) == Some(paths[0].as_str())
-    {
-        stage.insert("next_accounts".into(), json!(&paths[1..]));
-    }
-    if resumed.is_none() && policy.get("quota_routing").is_some() {
-        let mut static_accounts = Vec::new();
-        if let Some(a) = stage.get("account").and_then(Value::as_str) {
-            static_accounts.push(a.to_owned());
-        }
-        if let Some(next) = stage.get("next_accounts").and_then(Value::as_array) {
-            for a in next.iter().filter_map(Value::as_str) {
-                static_accounts.push(a.to_owned());
-            }
-        }
-        let requested = SelectedRoute {
-            runtime,
-            model,
-            effort,
-            accounts: static_accounts,
-        };
-        let selected = select_live_route(s, &policy, look.store, "reviewer", &requested, None)?;
-        let allowed_by_reviews = reviews
-            .get("models")
-            .and_then(Value::as_array)
-            .is_none_or(|models| models.iter().any(|m| m == selected.model.as_str()));
-        if allowed_by_reviews && !selected.accounts.is_empty() {
-            apply_route(&mut stage, &requested, &selected);
-            model = selected.model;
-            effort = selected.effort;
-        } else {
-            model = requested.model;
-            effort = requested.effort;
-        }
-    }
-    if let Some(models) = reviews.get("models").and_then(Value::as_array)
-        && !models.iter().any(|m| m == model.as_str())
-    {
-        return Err(error("reviewer_model_not_allowed", "reviewer.model"));
     }
     // The text and its digest, from the one read of the subject (R6, R7).
     let repository = text_of(&subject, "repository").filter(|_| look.page);

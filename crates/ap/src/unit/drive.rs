@@ -10,7 +10,7 @@ use super::render::{self, Role};
 use super::scan;
 use crate::host::{Failure, Host, System, args, digest, error, fail, new_session_id};
 use crate::review::{self, DIFF_OPTIONS, GIT_SAFE};
-use crate::status::quota::{SelectedRoute, select_live_route};
+use crate::status::quota::{self, SelectedRoute, select_live_route};
 use crate::store::work::{self, Action, Id, ObjectType, actions, objects, properties, values};
 use crate::store::{self, Actor, Applied, at};
 use serde_json::{Map, Value, json};
@@ -803,8 +803,9 @@ struct Run {
     home: PathBuf,
     wt: String,
     reviews: PathBuf,
-    implementer: Value,
-    verifier: Value,
+    implementer: Tier,
+    verifier: Tier,
+    policy: Value,
     timeouts: Map<String, Value>,
     /// `units.compact_window` and `units.compact_percent` of the policy, those present (R3, R4).
     compaction: Map<String, Value>,
@@ -1026,16 +1027,13 @@ pub(crate) fn github(policy: &Value) -> Result<Github, Failure> {
         Some(g) => github_member(g),
     }
 }
-/// A tier as members of an `ap run` request, its accounts by `specs/ap/policy.md` R6 (R4).
-fn tier(
-    s: &mut impl System,
-    store: Option<&str>,
-    u: &Value,
-    which: &str,
-    role: &str,
-    policy: &Value,
-    implementer_kind: Option<&str>,
-) -> Result<Value, Failure> {
+struct Tier {
+    route: SelectedRoute,
+    omit_effort: bool,
+}
+
+/// The static tier and its accounts by `specs/ap/policy.md` R6 (R4).
+fn tier(u: &Value, which: &str, role: &str, policy: &Value) -> Result<Tier, Failure> {
     let t = &u[which];
     let (runtime, model) = (text(t, "runtime").unwrap_or_default(), text(t, "model"));
     if !matches!(runtime, "claude" | "agy" | "codex") {
@@ -1062,28 +1060,48 @@ fn tier(
     if paths.is_empty() || paths.len() > 5 || paths.len() != list.len() {
         return Err(invalid(&format!("accounts.{key}"), "is not 1 to 5 paths"));
     }
-    let requested = SelectedRoute {
+    let route = SelectedRoute {
         runtime: runtime.into(),
         model: model.into(),
         effort: t["effort"].as_str().unwrap_or_default().into(),
         accounts: paths,
     };
-    let selected = select_live_route(s, policy, store, role, &requested, implementer_kind)?;
-    // Claude stages can resume on another account. AGY and Codex use one account per stage.
-    let claude = selected.runtime == "claude";
-    let mode = if claude { "auto" } else { "bypassPermissions" };
-    let effort_val =
-        if selected.runtime == runtime && selected.model == model && t["effort"].is_null() {
-            t["effort"].clone()
+    Ok(Tier {
+        route,
+        omit_effort: t["effort"].is_null(),
+    })
+}
+
+impl Tier {
+    /// Select a live route for a stage about to launch and build its request members.
+    fn live(
+        &self,
+        s: &mut impl System,
+        policy: &Value,
+        store: Option<&str>,
+        role: &str,
+        implementer_kind: Option<&str>,
+    ) -> Result<Value, Failure> {
+        let selected =
+            select_live_route(s, policy, store, role, &self.route, implementer_kind, None)?;
+        // Claude stages can resume on another account. AGY and Codex use one account per stage.
+        let claude = selected.runtime == "claude";
+        let mode = if claude { "auto" } else { "bypassPermissions" };
+        let effort = if self.omit_effort
+            && selected.runtime == self.route.runtime
+            && selected.model == self.route.model
+        {
+            Value::Null
         } else {
             json!(selected.effort)
         };
-    let mut req = json!({"runtime": selected.runtime, "model": selected.model, "effort": effort_val,
-        "account": selected.accounts[0], "permission_mode": mode});
-    if selected.accounts.len() > 1 && claude {
-        req["next_accounts"] = json!(selected.accounts[1..]);
+        let mut req = json!({"runtime": selected.runtime, "model": selected.model, "effort": effort,
+            "account": selected.accounts[0], "permission_mode": mode});
+        if selected.accounts.len() > 1 && claude {
+            req["next_accounts"] = json!(selected.accounts[1..]);
+        }
+        Ok(req)
     }
-    Ok(req)
 }
 /// The policy file as one JSON object, or null.
 fn policy_of(s: &impl System) -> Value {
@@ -1127,22 +1145,16 @@ pub(crate) struct Checked {
     directory: String,
     timeouts: Map<String, Value>,
     compaction: Map<String, Value>,
-    implementer: Value,
-    verifier: Value,
+    implementer: Tier,
+    verifier: Tier,
+    policy: Value,
     github: Github,
     approval: Option<Approval>,
 }
 /// The checks `ap unit run` makes on the unit `u` of the key `key` before any action (R2 to R4): the
 /// key, the repository, the branch, the policy's entries and the tiers. The dispatch pass
-/// (`specs/ap/work.md` R10) calls the same function and checks bars separately (R27). The run passes
-/// the unit's kind to enforce the bars when choosing its actual implementer.
-pub(crate) fn checked(
-    s: &mut impl System,
-    store: Option<&str>,
-    key: &str,
-    u: &Value,
-    implementer_kind: Option<&str>,
-) -> Result<Checked, Failure> {
+/// (`specs/ap/work.md` R10) calls the same function and checks bars separately (R27).
+pub(crate) fn checked(s: &mut impl System, key: &str, u: &Value) -> Result<Checked, Failure> {
     if !key_form(key) {
         return Err(error("invalid_input", "unit"));
     }
@@ -1163,16 +1175,9 @@ pub(crate) fn checked(
     let compaction = compaction(&policy);
     let github = github(&policy)?;
     let approval = approval(&policy)?;
-    let implementer = tier(
-        s,
-        store,
-        u,
-        "implementer",
-        "implementer",
-        &policy,
-        implementer_kind,
-    )?;
-    let verifier = tier(s, store, u, "verifier", "reviewer", &policy, None)?;
+    let implementer = tier(u, "implementer", "implementer", &policy)?;
+    quota::config(&policy)?;
+    let verifier = tier(u, "verifier", "reviewer", &policy)?;
     Ok(Checked {
         github,
         approval,
@@ -1185,6 +1190,7 @@ pub(crate) fn checked(
         compaction,
         implementer,
         verifier,
+        policy,
     })
 }
 /// The checks before any effect (R1 to R4), then the directories and the lock (R3, R5).
@@ -1197,7 +1203,7 @@ fn prepare(s: &mut impl System, store: Option<&str>, key: &str) -> Result<(Run, 
     }
     let u = at(store::get_of::<objects::Unit>(s, store, key), "unit")?;
     let u = u.ok_or_else(|| error("unknown_unit", "unit"))?;
-    let c = checked(s, store, key, &u, text(&u, "kind"))?;
+    let c = checked(s, key, &u)?;
     // The status needs the Lead's App; the run alone refuses its absence, before the lock (R41).
     if c.github.lead_app.is_none() {
         return Err(error("github_not_mapped", "lead_app"));
@@ -1220,6 +1226,7 @@ fn prepare(s: &mut impl System, store: Option<&str>, key: &str) -> Result<(Run, 
         reviews: PathBuf::from(dir.unwrap_or(REVIEWS)),
         implementer: c.implementer,
         verifier: c.verifier,
+        policy: c.policy,
         timeouts: c.timeouts,
         compaction: c.compaction,
         token_file,
@@ -2181,14 +2188,23 @@ impl Run {
         (page, frame): (&str, &str),
         files: &[String],
     ) -> Step<(Value, String)> {
-        let runtime = runtime_of(&self.implementer);
+        let tier = self.implementer.live(
+            s,
+            &self.policy,
+            self.store(),
+            "implementer",
+            text(&self.u, "kind"),
+        )?;
+        let runtime = runtime_of(&tier);
         let new_session = from.and_then(|previous| {
             if runtime_of(&previous.rec) != runtime {
                 Some(NEW_SESSION)
             } else if runtime == Some("codex") {
                 Some("This is a fresh Codex session. Use the worktree as your previous context for this frame. Read git status and git log origin/main..HEAD to see what the earlier stage left.")
-            } else if runtime == Some("agy") && previous.rec["account"] != self.implementer["account"] {
+            } else if runtime == Some("agy") && previous.rec["account"] != tier["account"] {
                 Some("This is a fresh AGY session on the selected account. Use the worktree as your previous context for this frame. Read git status and git log origin/main..HEAD to see what the earlier stage left.")
+            } else if runtime == Some("claude") && previous.rec["model"] != tier["model"] {
+                Some("This is a fresh Claude session on the selected model. Use the worktree as your previous context for this frame. Read git status and git log origin/main..HEAD to see what the earlier stage left.")
             } else {
                 None
             }
@@ -2214,7 +2230,7 @@ impl Run {
             .join(format!("{n}.{role}.md"))
             .to_string_lossy()
             .into_owned();
-        let mut req = self.stage(&self.implementer, role, role, (&prompt, &out));
+        let mut req = self.stage(&tier, role, role, (&prompt, &out));
         req["git_author"] = json!(true);
         (req["limits"], req["env"]) = (limits, env);
         if new_session.is_some() {
@@ -2532,6 +2548,7 @@ impl Run {
         &self,
         v: &Verdicts,
         head: &str,
+        tier: &Value,
     ) -> Option<(String, String, &'static str, bool)> {
         let since = v.list.iter().rfind(|(_, r)| v.later(r));
         let abandoned = since.is_some_and(|(_, r)| r["verdict"] == "abandoned");
@@ -2551,14 +2568,18 @@ impl Run {
         };
         let record = format!("{}.run.json", self.report(k)?);
         let fit = own.is_some() && !self.done.moved && !abandoned && !writer;
-        // A verifier starts fresh after a runtime change, on Codex, or when its prior look ran on the PC.
-        let runtime = runtime_of(&self.verifier);
+        // A verifier can resume a local Claude or AGY look that still fits the selected tier.
+        let runtime = runtime_of(tier);
         let fit = fit
             && runtime != Some("codex")
             && json_file(&record).is_some_and(|r| {
                 r["host"] != "pc"
                     && runtime_of(&r) == runtime
-                    && (runtime != Some("agy") || r["account"] == self.verifier["account"])
+                    && r["model"] == tier["model"]
+                    && (r["account"] == tier["account"]
+                        || tier["next_accounts"]
+                            .as_array()
+                            .is_some_and(|a| a.contains(&r["account"])))
             });
         let repaired = own.is_some_and(|o| o.repair);
         fit.then(|| (record, judged.to_owned(), what, repaired))
@@ -2642,7 +2663,10 @@ impl Run {
         head: &str,
         v: &Verdicts,
     ) -> Step<(String, String)> {
-        let resumed = self.second_look(v, head);
+        let tier = self
+            .verifier
+            .live(s, &self.policy, self.store(), "reviewer", None)?;
+        let resumed = self.second_look(v, head, &tier);
         let n = self.next();
         // The description as the run read it with the host's login, before the round (R19).
         let description = self.description(s, number, n)?;
@@ -2665,10 +2689,9 @@ impl Run {
             text.push_str(&format!("\n{SECOND_LOOK}\n## The round\n\n{round}"));
         }
         let prompt = self.prompt(&format!("{n}.verifier.prompt.md"), &text)?;
-        let t = &self.verifier;
         // The tier is the policy's: a model or an effort that is no text ends the form before the start.
         let name = actions::StartUnitReview::NAME;
-        let word = |k: &str| t[k].as_str().map(str::to_owned);
+        let word = |k: &str| tier[k].as_str().map(str::to_owned);
         let word = |k: &str| word(k).ok_or_else(|| error("store_answer_unreadable", name));
         let action = actions::StartUnitReview {
             base: Some(values::CommitOrDigest(self.base.clone())),
@@ -2691,7 +2714,7 @@ impl Run {
             role: "dispatch",
         };
         let call = actor.call(rid);
-        let mut req = self.stage(&self.verifier, "reviewer", "verifier", (&prompt, ""));
+        let mut req = self.stage(&tier, "reviewer", "verifier", (&prompt, ""));
         (req["ont_role"], req["expect"]) = (json!("verifier"), json!({"first_line": "Verdict: *"}));
         (req["limits"], req["env"]) = self.limits(s, n, false, false, &files)?;
         if let Some((record, ..)) = &resumed {
@@ -3858,16 +3881,16 @@ mod tests {
         });
         let mut unit = json!({"kind": "rust", "implementer": {"runtime": "claude", "model": "sonnet", "effort": "high"}});
         let select = |state, unit: &Value| {
-            super::tier(
-                &mut RoutingStore(state),
-                Some("/test/routing-store"),
-                unit,
-                "implementer",
-                "implementer",
-                &policy,
-                super::text(unit, "kind"),
-            )
-            .unwrap()
+            super::tier(unit, "implementer", "implementer", &policy)
+                .unwrap()
+                .live(
+                    &mut RoutingStore(state),
+                    &policy,
+                    Some("/test/routing-store"),
+                    "implementer",
+                    super::text(unit, "kind"),
+                )
+                .unwrap()
         };
         assert_eq!(select("open", &unit)["model"], "sonnet");
         assert_eq!(select("planned", &unit)["account"], "/sonnet-account");

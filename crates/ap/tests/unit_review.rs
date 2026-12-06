@@ -27,7 +27,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command},
     sync::atomic::{AtomicU32, Ordering},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -503,14 +503,19 @@ impl F {
                     .unwrap_or_default();
                 let found = self.objects.iter().filter(|((t, _), o)| {
                     t == kind
-                        && all.iter().all(|c| match (c.get("eq"), c.get("in")) {
-                            (Some(eq), _) => o[eq[0].as_str().unwrap()] == eq[1],
-                            (_, Some(any)) => any[1]
-                                .as_array()
-                                .unwrap()
-                                .contains(&o[any[0].as_str().unwrap()]),
-                            _ => panic!("filter {c}"),
-                        })
+                        && all
+                            .iter()
+                            .all(|c| match (c.get("eq"), c.get("in"), c.get("ge")) {
+                                (Some(eq), _, _) => o[eq[0].as_str().unwrap()] == eq[1],
+                                (_, Some(any), _) => any[1]
+                                    .as_array()
+                                    .unwrap()
+                                    .contains(&o[any[0].as_str().unwrap()]),
+                                (_, _, Some(ge)) => o[ge[0].as_str().unwrap()]
+                                    .as_str()
+                                    .is_some_and(|at| at >= ge[1].as_str().unwrap()),
+                                _ => panic!("filter {c}"),
+                            })
                 });
                 let objects: Vec<Value> = found
                     .map(|((t, key), o)| json!({"id": oid(t, key), "head": {"fields": Self::wrap(o)}}))
@@ -954,6 +959,9 @@ impl System for F {
     }
     fn environment(&self) -> Vec<(String, String)> {
         self.env.clone()
+    }
+    fn wall(&self) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(EPOCH + self.clock)
     }
 }
 fn code(e: &Refusal) -> (String, String) {
@@ -1483,6 +1491,100 @@ fn resume(f: &F, key: &Value) -> Value {
     let mut r = f.req("unit", "u1");
     r["resume"] = key.clone();
     r
+}
+
+// spec: specs/ap/policy.md#R22
+// spec: specs/ap/unit-review.md#R8
+#[test]
+fn resumed_review_refuses_invalid_quota_routing() {
+    let mut f = F::new();
+    let first = first_look(&mut f, "repair");
+    f.amend("u1");
+    let path = f.t.join("policy.json");
+    let mut policy: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    policy["quota_routing"] = json!({"min_remaining_percent": 101, "tiers": {"medium": [
+        {"runtime": "claude", "model": "sonnet", "effort": "high"}
+    ]}});
+    std::fs::write(path, policy.to_string()).unwrap();
+    let actions = f.actions();
+    let launches = f.launches;
+    let refused = f.refusal(&resume(&f, &first["review"]));
+    assert_eq!(code(&refused), ("policy_invalid".into(), "policy".into()));
+    assert!(
+        refused
+            .detail
+            .as_str()
+            .unwrap()
+            .starts_with("quota_routing.min_remaining_percent")
+    );
+    assert_eq!(refused.after, None);
+    assert_eq!(f.actions(), actions);
+    assert_eq!(f.launches, launches);
+}
+
+fn reviewer_quota(f: &mut F) {
+    let path = f.t.join("policy.json");
+    let mut policy: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    policy["models"]["allowed"] = json!(["sonnet", "opus", "haiku"]);
+    policy["accounts"] = json!({
+        "claude/sonnet": [f.p("a1")], "claude/opus": [f.p("a2")], "claude/haiku": [f.p("a3")]
+    });
+    policy["reviews"]["models"] = json!(["sonnet", "opus"]);
+    policy["quota_routing"] = json!({"min_remaining_percent": 10, "tiers": {"large": [
+        {"runtime": "claude", "model": "sonnet", "effort": "high"},
+        {"runtime": "claude", "model": "opus", "effort": "high"},
+        {"runtime": "claude", "model": "haiku", "effort": "high"}
+    ]}});
+    std::fs::write(path, policy.to_string()).unwrap();
+    for (account, used) in [("a1", 0.95), ("a2", 0.40), ("a3", 0.10)] {
+        let at = stamp(f.clock);
+        f.put(
+            "run",
+            account,
+            json!({"runtime": "claude", "account": account,
+            "started_at": at, "ended_at": at,
+            "limit": json!({"window": "five_hour", "utilization": used}).to_string()}),
+        );
+    }
+}
+
+// spec: specs/ap/policy.md#R22
+// spec: specs/ap/unit-review.md#R4
+#[test]
+fn quota_routing_cannot_replace_an_unsupported_reviewer_runtime() {
+    let mut f = F::new();
+    reviewer_quota(&mut f);
+    // Opus is the highest-quota candidate here and would mask the unsupported runtime.
+    f.objects.remove(&k("run", "a3"));
+    let mut r = f.req("unit", "u1");
+    r["reviewer"] = json!({"runtime": "unsupported", "model": "opus", "effort": "high",
+        "account": f.p("a1"), "permission_mode": "auto"});
+    let refused = f.refusal(&r);
+    assert_eq!(
+        code(&refused),
+        ("invalid_input".into(), "reviewer.runtime".into())
+    );
+    assert_eq!(refused.after, None);
+    assert!(f.calls.is_empty(), "{:?}", f.calls);
+}
+
+// spec: specs/ap/policy.md#R22
+// spec: specs/ap/unit-review.md#R4
+#[test]
+fn review_quota_ranks_only_models_allowed_by_reviews() {
+    let mut f = F::new();
+    reviewer_quota(&mut f);
+    let (result, status) = f.ok(&f.req("unit", "u1"));
+    assert_eq!(
+        (result["verdict"].as_str(), status),
+        (Some("accept"), 0),
+        "{result}"
+    );
+    let look = f.get("review", result["review"].as_str().unwrap());
+    let stage = record(look["report"].as_str().unwrap());
+    // Static Sonnet has 5%, allowed Opus has 60%, and excluded Haiku has 90%.
+    assert_eq!(stage["model"], "opus");
+    assert_eq!(stage["account"], f.p("a2"));
 }
 
 // spec: specs/ap/unit-review.md#R8
