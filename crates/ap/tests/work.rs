@@ -1144,7 +1144,7 @@ fn r10_a_repository_the_runs_own_checks_and_the_stores_validate() {
         ("m-bad", "held"),
         ("no-repo", "no repository"),
         ("branch", "run refused: invalid_branch"),
-        ("tier", "run refused: tier_not_supported"),
+        ("tier", "run refused: account_not_mapped"),
         ("unmapped", "run refused: repository_not_mapped"),
         ("held", "held, intent_not_confirmed"),
         ("dep", "dependency dropped: gone"),
