@@ -1241,6 +1241,29 @@ fn prepare(s: &mut impl System, store: Option<&str>, key: &str) -> Result<(Run, 
     Ok((run, lock))
 }
 
+fn author_new_session(previous: &Value, tier: &Value) -> Option<&'static str> {
+    let runtime = runtime_of(tier);
+    if runtime_of(previous) != runtime {
+        Some(NEW_SESSION)
+    } else if runtime == Some("codex") {
+        Some(
+            "This is a fresh Codex session. Use the worktree as your previous context for this frame. Read git status and git log origin/main..HEAD to see what the earlier stage left.",
+        )
+    } else if runtime == Some("agy")
+        && (previous["account"] != tier["account"] || previous["model"] != tier["model"])
+    {
+        Some(
+            "This is a fresh AGY session on the selected account or model. Use the worktree as your previous context for this frame. Read git status and git log origin/main..HEAD to see what the earlier stage left.",
+        )
+    } else if runtime == Some("claude") && previous["model"] != tier["model"] {
+        Some(
+            "This is a fresh Claude session on the selected model. Use the worktree as your previous context for this frame. Read git status and git log origin/main..HEAD to see what the earlier stage left.",
+        )
+    } else {
+        None
+    }
+}
+
 impl Run {
     fn store(&self) -> Option<&str> {
         self.store.as_deref()
@@ -2195,20 +2218,7 @@ impl Run {
             "implementer",
             text(&self.u, "kind"),
         )?;
-        let runtime = runtime_of(&tier);
-        let new_session = from.and_then(|previous| {
-            if runtime_of(&previous.rec) != runtime {
-                Some(NEW_SESSION)
-            } else if runtime == Some("codex") {
-                Some("This is a fresh Codex session. Use the worktree as your previous context for this frame. Read git status and git log origin/main..HEAD to see what the earlier stage left.")
-            } else if runtime == Some("agy") && previous.rec["account"] != tier["account"] {
-                Some("This is a fresh AGY session on the selected account. Use the worktree as your previous context for this frame. Read git status and git log origin/main..HEAD to see what the earlier stage left.")
-            } else if runtime == Some("claude") && previous.rec["model"] != tier["model"] {
-                Some("This is a fresh Claude session on the selected model. Use the worktree as your previous context for this frame. Read git status and git log origin/main..HEAD to see what the earlier stage left.")
-            } else {
-                None
-            }
-        });
+        let new_session = from.and_then(|previous| author_new_session(&previous.rec, &tier));
         let from = from.filter(|_| new_session.is_none());
         let text = match (frame.is_empty(), new_session) {
             (true, _) => page.to_owned(),
@@ -3897,6 +3907,36 @@ mod tests {
         assert_eq!(select("closed", &unit)["model"], "opus");
         unit["kind"] = json!("python");
         assert_eq!(select("open", &unit)["model"], "opus");
+    }
+
+    // spec: specs/ap/unit-run.md#R11
+    // spec: specs/ap/unit-run.md#R21
+    // spec: specs/ap/routing.md#R8
+    #[test]
+    fn author_new_session_starts_fresh_on_agy_model_change_same_account() {
+        let prev = json!({
+            "runtime": "agy",
+            "account": "/root/.agy-template-b",
+            "model": "gemini-4-neon-high"
+        });
+        let switched_model = json!({
+            "runtime": "agy",
+            "account": "/root/.agy-template-b",
+            "model": "gemini-4-neon-low"
+        });
+        let same = json!({
+            "runtime": "agy",
+            "account": "/root/.agy-template-b",
+            "model": "gemini-4-neon-high"
+        });
+        let switched_account = json!({
+            "runtime": "agy",
+            "account": "/root/.agy-template",
+            "model": "gemini-4-neon-high"
+        });
+        assert!(super::author_new_session(&prev, &switched_model).is_some());
+        assert!(super::author_new_session(&prev, &switched_account).is_some());
+        assert!(super::author_new_session(&prev, &same).is_none());
     }
 
     /// Every protected path of R36, and the neighbours that are not (`specs/ap/unit-run.md` R36).
