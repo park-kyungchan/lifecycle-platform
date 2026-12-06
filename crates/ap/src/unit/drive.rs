@@ -2130,8 +2130,8 @@ impl Run {
     /// One author stage of `role` with `git_author`, resuming `from` when given, reading `files`
     /// beside its worktree: its record and its answer's path (R11 to R13, R21, R38). Its text is the
     /// page, then the frame when there is one. A `from` of another runtime than the page's
-    /// implementer tier starts a fresh stage. Codex authors always start a fresh stage. Both
-    /// keep the worktree and read the previous author's work (R11).
+    /// implementer tier starts a fresh stage, as do Codex authors and AGY authors that change
+    /// accounts. A fresh lane keeps the worktree and reads the previous author's work (R11).
     fn author(
         &mut self,
         s: &mut impl System,
@@ -2146,6 +2146,8 @@ impl Run {
                 Some(NEW_SESSION)
             } else if runtime == Some("codex") {
                 Some("This is a fresh Codex session. Use the worktree as your previous context for this frame. Read git status and git log origin/main..HEAD to see what the earlier stage left.")
+            } else if runtime == Some("agy") && previous.rec["account"] != self.implementer["account"] {
+                Some("This is a fresh AGY session on the selected account. Use the worktree as your previous context for this frame. Read git status and git log origin/main..HEAD to see what the earlier stage left.")
             } else {
                 None
             }
@@ -2512,7 +2514,11 @@ impl Run {
         let runtime = runtime_of(&self.verifier);
         let fit = fit
             && runtime != Some("codex")
-            && json_file(&record).is_some_and(|r| r["host"] != "pc" && runtime_of(&r) == runtime);
+            && json_file(&record).is_some_and(|r| {
+                r["host"] != "pc"
+                    && runtime_of(&r) == runtime
+                    && (runtime != Some("agy") || r["account"] == self.verifier["account"])
+            });
         let repaired = own.is_some_and(|o| o.repair);
         fit.then(|| (record, judged.to_owned(), what, repaired))
     }

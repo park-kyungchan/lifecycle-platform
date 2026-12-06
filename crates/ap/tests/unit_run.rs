@@ -2244,6 +2244,32 @@ PYTHON
     assert!(f.launch(3).1.contains("This is a fresh Codex session."));
 }
 
+// spec: specs/ap/unit-run.md#R11
+#[test]
+fn agy_author_uses_a_fresh_session_after_the_selected_account_changes() {
+    let mut f = F::new();
+    f.agy_tiers();
+    f.steps(&["nopr", "implement", "accept"]);
+    let (stopped, _) = f.ok();
+    assert_eq!(stopped["state"], "stopped", "{stopped}");
+    assert_eq!(f.record("1.implementer.md.run.json")["account"], f.p("a4"));
+    let policy_path = f.t.join("policy.json");
+    let mut policy: Value = serde_json::from_slice(&std::fs::read(&policy_path).unwrap()).unwrap();
+    policy["accounts"]["agy/implementer"] = json!([f.p("a5"), f.p("a4")]);
+    std::fs::write(policy_path, policy.to_string()).unwrap();
+
+    let (result, _) = f.ok();
+    assert_eq!(result["state"], "merged", "{result}");
+    let resumed = f.record("2.implementer.md.run.json");
+    assert_eq!(resumed["account"], f.p("a5"));
+    assert!(resumed["resumes"].is_null());
+    assert!(
+        f.launch(2)
+            .1
+            .contains("This is a fresh AGY session on the selected account.")
+    );
+}
+
 /// `units` of the default policy with the compaction members.
 fn compaction_units(f: &F) -> Value {
     json!({"directory": f.p("units"), "github": f.github(None),

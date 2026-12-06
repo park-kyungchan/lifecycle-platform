@@ -83,6 +83,7 @@ const PAGE_REFUSED: [&str; 14] = [
 /// The member `writer` of the policy file (R2).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Writer {
+    pub runtime: String,
     pub model: String,
     pub effort: String,
     pub permission_mode: String,
@@ -110,6 +111,7 @@ pub fn writer(policy: &Value) -> Result<Option<Writer>, Failure> {
         .as_object()
         .ok_or_else(|| invalid("writer", "is not an object"))?;
     let known = [
+        "runtime",
         "model",
         "effort",
         "permission_mode",
@@ -130,9 +132,18 @@ pub fn writer(policy: &Value) -> Result<Option<Writer>, Failure> {
             .map(str::to_owned)
             .ok_or_else(|| invalid(&format!("writer.{k}"), "is not a word ap run takes"))
     };
+    let runtime = match w.get("runtime") {
+        None => "claude",
+        Some(v) => v
+            .as_str()
+            .filter(|name| matches!(*name, "claude" | "agy"))
+            .ok_or_else(|| invalid("writer.runtime", "must be claude or agy"))?,
+    };
     let (model, effort) = (word("model", 40)?, word("effort", 16)?);
     let mode = w.get("permission_mode").and_then(Value::as_str);
-    let mode = mode.filter(|m| crate::run::MODES.contains(m));
+    let mode = mode.filter(|m| {
+        crate::run::MODES.contains(m) && (runtime == "claude" || *m == "bypassPermissions")
+    });
     let permission_mode = mode
         .ok_or_else(|| invalid("writer.permission_mode", "is not a mode ap run takes"))?
         .to_owned();
@@ -175,6 +186,7 @@ pub fn writer(policy: &Value) -> Result<Option<Writer>, Failure> {
             .to_owned(),
     };
     Ok(Some(Writer {
+        runtime: runtime.into(),
         model,
         effort,
         permission_mode,
@@ -184,25 +196,28 @@ pub fn writer(policy: &Value) -> Result<Option<Writer>, Failure> {
         directory,
     }))
 }
-/// The accounts of the writer's stage: the list of the first key present among `claude/writer`,
-/// `claude/<model>` and `claude` of `accounts` (R2).
-fn accounts(policy: &Value, model: &str) -> Result<Vec<String>, Failure> {
+/// The writer's route uses the same role, model and runtime precedence as `ap run` (R2).
+fn accounts(policy: &Value, writer: &Writer) -> Result<Vec<String>, Failure> {
+    let runtime = &writer.runtime;
     let keys = [
-        "claude/writer".to_owned(),
-        format!("claude/{model}"),
-        "claude".to_owned(),
+        format!("{runtime}/writer"),
+        format!("{runtime}/{}", writer.model),
+        runtime.clone(),
     ];
     let all = &policy["accounts"];
     let key = keys.iter().find(|k| all.get(k.as_str()).is_some());
     let key = key.ok_or_else(|| error("account_not_mapped", "writer"))?;
     let list = all[key.as_str()].as_array().cloned().unwrap_or_default();
-    let paths: Vec<String> = list
+    let mut paths: Vec<String> = list
         .iter()
         .filter_map(Value::as_str)
         .map(str::to_owned)
         .collect();
     if paths.is_empty() || paths.len() > 5 || paths.len() != list.len() {
         return Err(invalid(&format!("accounts.{key}"), "is not 1 to 5 paths"));
+    }
+    if runtime == "agy" {
+        paths.truncate(1);
     }
     Ok(paths)
 }
@@ -656,7 +671,7 @@ fn call(
     if store.is_some() && policy["writer"].get("directory").is_none() {
         return Err(error("invalid_input", "policy").into());
     }
-    let accounts = accounts(&policy, &w.model)?;
+    let accounts = accounts(&policy, &w)?;
     // R3: the unit; its write set is the bound of the call.
     let drawn = new_session_id(s)?.replace('-', "");
     let mut work = Work {
@@ -713,7 +728,14 @@ fn call(
     if let Some(clone) = &clone {
         fetch(s, clone)?;
     }
-    let (text, commit) = text(s, store, key, &work.unit)?;
+    let (mut text, commit) = text(s, store, key, &work.unit)?;
+    let schema_body = serde_json::to_string_pretty(&answer_schema()).unwrap_or_default();
+    if w.runtime == "agy" {
+        text.push_str(
+            "\n\n## Amendment JSON schema\n\nReturn the JSON object as your entire answer.\n\n",
+        );
+        text.push_str(&schema_body);
+    }
     if text.len() > PROMPT_MAX {
         return Err(fail(
             "prompt_too_large",
@@ -728,8 +750,7 @@ fn call(
     // R6: the schema, the working directory of every launch, the stages.
     let schema = home.join("amendment.schema.json");
     remove(&schema);
-    let bytes = serde_json::to_vec_pretty(&answer_schema()).unwrap_or_default();
-    new_file(&schema, &bytes).map_err(|_| io("the schema"))?;
+    new_file(&schema, schema_body.as_bytes()).map_err(|_| io("the schema"))?;
     for sub in ["work", "scratch"] {
         made(&home.join(sub), false)?;
     }
@@ -827,18 +848,21 @@ impl Stages<'_> {
         let p = |p: &Path| p.to_string_lossy().into_owned();
         let out = self.home.join(format!("{n}.amend.json"));
         let scratch = self.home.join("scratch").join(n.to_string());
-        let mut r = json!({"role": "writer", "runtime": "claude", "account": self.accounts[0],
+        let mut r = json!({"role": "writer", "runtime": self.w.runtime, "account": self.accounts[0],
             "model": self.w.model, "effort": self.w.effort, "permission_mode": self.w.permission_mode,
             "timeout_seconds": self.w.timeout, "cwd": p(self.wd), "prompt": p(prompt), "out": p(&out),
-            "answer_schema": p(self.schema), "limits": {"scratch": p(&scratch)}, "unit": work.key});
-        if self.accounts.len() > 1 {
-            r["next_accounts"] = json!(self.accounts[1..]);
-        }
-        if let Some(c) = self.w.compact_window {
-            r["compact_window"] = json!(c);
-        }
-        if let Some(c) = self.w.compact_percent {
-            r["compact_percent"] = json!(c);
+            "limits": {"scratch": p(&scratch)}, "unit": work.key});
+        if self.w.runtime == "claude" {
+            r["answer_schema"] = json!(p(self.schema));
+            if self.accounts.len() > 1 {
+                r["next_accounts"] = json!(self.accounts[1..]);
+            }
+            if let Some(c) = self.w.compact_window {
+                r["compact_window"] = json!(c);
+            }
+            if let Some(c) = self.w.compact_percent {
+                r["compact_percent"] = json!(c);
+            }
         }
         if let Some(store) = work.store {
             r["store"] = json!(store);

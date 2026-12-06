@@ -847,6 +847,52 @@ fn r2_the_policy_member_writer_and_its_accounts() {
     assert_eq!(rec["model"], "opus");
 }
 
+// spec: specs/ap/unit-write.md#R2
+// spec: specs/ap/unit-write.md#R5
+// spec: specs/ap/unit-write.md#R6
+#[test]
+fn agy_writes_and_applies_a_page_amendment_on_its_first_account() {
+    let mut f = F::new();
+    let cli = f.t.join("bin/agy");
+    std::fs::write(
+        &cli,
+        r#"#!/bin/sh
+set -eu
+python3 - "$(dirname "$0")/object" <<'PYTHON'
+import json,sys
+print('{"event":"init","conversation_id":"agy-writer-test"}')
+answer=open(sys.argv[1]).readline().strip()
+print(json.dumps({"event":"result","result":{"status":"SUCCESS","response":answer}}))
+PYTHON
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let account = f.t.join("w1/.gemini/antigravity-cli");
+    std::fs::create_dir_all(&account).unwrap();
+    std::fs::write(account.join("antigravity-oauth-token"), "synthetic").unwrap();
+    f.write_policy(json!({
+        "models":{"allowed":["sonnet","gemini-4-neon-high"],"never":[]},
+        "accounts":{"agy/writer":[f.p("w1"),f.p("a2")],"claude":[f.p("a1")]},
+        "writer":{"runtime":"agy","model":"gemini-4-neon-high","effort":"high",
+            "permission_mode":"bypassPermissions","directory":f.p("pages")}
+    }));
+    f.says(&[F::good()]);
+    let (result, status) = f.ok();
+    assert_eq!(
+        (result["end"].as_str(), status),
+        (Some("accept"), 0),
+        "{result}"
+    );
+    let record = f.record(1);
+    assert_eq!(record["runtime"], "agy");
+    assert_eq!(record["account"], f.p("w1"));
+    assert!(record["answer_schema"].is_null());
+    let prompt = std::fs::read_to_string(f.home().join("1.prompt.md")).unwrap();
+    assert!(prompt.contains("## Amendment JSON schema"));
+    assert!(prompt.contains(r#""additionalProperties": false"#));
+}
+
 // spec: specs/ap/unit-write.md#R3
 #[test]
 fn r3_the_unit_is_a_draft_with_a_write_set() {
