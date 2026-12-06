@@ -13872,8 +13872,18 @@ fn codex_r66_launch_words_stdin_and_environment() {
     f.env.retain(|(k, _)| k != "PATH");
     f.env
         .push(("PATH".into(), format!("{}:/usr/bin:/bin", f.p("p1"))));
+    std::fs::create_dir_all(f.p("home/.codex")).unwrap();
+    std::fs::write(
+        f.p("home/.codex/config.toml"),
+        "model_context_window = 272000\nmodel_auto_compact_token_limit = 244800\n",
+    )
+    .unwrap();
     let r = f.codex("x.md");
     let (v, status) = f.run(&r).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(format!("{}/config.toml", v["home"].as_str().unwrap())).unwrap(),
+        "model_context_window = 272000\nmodel_auto_compact_token_limit = 244800\n"
+    );
     assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
     let after = f.after_unit(0);
     let sep = after.iter().position(|w| w == "--").unwrap();
@@ -13885,7 +13895,6 @@ fn codex_r66_launch_words_stdin_and_environment() {
             "exec",
             "--json",
             "--ephemeral",
-            "--ignore-user-config",
             "--ignore-rules",
             "--skip-git-repo-check",
             "--dangerously-bypass-approvals-and-sandbox",

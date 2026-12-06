@@ -3284,7 +3284,6 @@ fn codex_args(q: &Request) -> Vec<String> {
         "exec",
         "--json",
         "--ephemeral",
-        "--ignore-user-config",
         "--ignore-rules",
         "--skip-git-repo-check",
         "--dangerously-bypass-approvals-and-sandbox",
@@ -3688,6 +3687,20 @@ fn attempt(
     } else if let (Some(home), Runtime::Codex) = (&stage_home, q.runtime) {
         if make_stage_home(home).is_err() || create_codex_auth_mount(home).is_err() {
             return not_launched(record, "launch");
+        }
+        // Snapshot the invoking user's global Codex configuration into the isolated home.
+        let Some(limits) = &q.limits else {
+            return not_launched(record, "launch");
+        };
+        let global_config = Path::new(&limits.home).join(".codex/config.toml");
+        match std::fs::read(global_config) {
+            Ok(config) => {
+                if std::fs::write(home.join("config.toml"), config).is_err() {
+                    return not_launched(record, "launch");
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return not_launched(record, "launch"),
         }
         let src = lossy(&Path::new(account).join("auth.json"));
         let Ok(bytes) = s.read(&src) else {
