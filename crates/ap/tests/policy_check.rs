@@ -1008,3 +1008,25 @@ fn r12_the_repository_policy_sets_every_stage_compaction() {
         );
     }
 }
+
+// spec: specs/ap/policy.md#R12
+// spec: specs/ap/policy.md#R6
+#[test]
+fn r12_accounts_of_runtime_codex_pass_the_reader_models() {
+    let mut p = host();
+    p["accounts"]["codex"] = json!(["/root/.codex-stage"]);
+    p["accounts"]["codex/reviewer"] = json!(["/root/.codex-stage"]);
+    p["accounts"]["codex/gpt-6.2-sol"] = json!(["/root/.codex-stage"]);
+    let answer = check(&Fake::json(&p), None).unwrap();
+    assert_eq!(answer["status"], "ok", "{answer}");
+
+    let mut bad = host();
+    bad["accounts"]["muse"] = json!(["/root/.muse"]);
+    let Refusal { reader, failure } = check(&Fake::json(&bad), None).unwrap_err();
+    assert_eq!(
+        (reader, failure.code, failure.field.as_str()),
+        (Some("models"), "policy_invalid", "policy")
+    );
+    let detail = failure.detail.as_str().unwrap();
+    assert!(detail.starts_with("accounts.muse "), "{detail}");
+}

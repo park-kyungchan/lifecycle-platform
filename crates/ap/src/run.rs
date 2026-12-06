@@ -131,12 +131,14 @@ enum Runtime {
     #[default]
     Claude,
     Agy,
+    Codex,
 }
 impl Runtime {
     fn of(word: Option<&Value>) -> Option<Self> {
         match word.map(Value::as_str) {
             None | Some(Some("claude")) => Some(Self::Claude),
             Some(Some("agy")) => Some(Self::Agy),
+            Some(Some("codex")) => Some(Self::Codex),
             Some(_) => None,
         }
     }
@@ -145,6 +147,7 @@ impl Runtime {
         match self {
             Self::Claude => "claude",
             Self::Agy => "agy",
+            Self::Codex => "codex",
         }
     }
     /// The members of the request this runtime does not build (each refuses by its name).
@@ -152,25 +155,37 @@ impl Runtime {
         match self {
             Self::Claude => &[],
             Self::Agy => &["skills", "memory", "integration", "answer_schema"],
+            Self::Codex => &[
+                "skills",
+                "memory",
+                "integration",
+                "answer_schema",
+                "resume",
+                "host",
+            ],
         }
     }
-    /// The roles this runtime builds: both Claude and `agy` run every stage role
-    /// (`reviewer`, `implementer`, `fixer`, `writer`; verifier via `reviewer` + `ont_role`)
-    /// under `bwrap` confinement (R47, R53).
-    fn role_ok(self, _role: &str) -> bool {
-        true
+    /// The roles this runtime builds: Claude and `agy` run every stage role
+    /// (`reviewer`, `implementer`, `fixer`, `writer`; verifier via `reviewer` + `ont_role`),
+    /// while `codex` runs `reviewer` (verifier via `ont_role` included) under `bwrap` confinement
+    /// (R47, R53, R65).
+    fn role_ok(self, role: &str) -> bool {
+        match self {
+            Self::Claude | Self::Agy => true,
+            Self::Codex => role == "reviewer",
+        }
     }
     fn typed_answer(self) -> bool {
         match self {
             Self::Claude => true,
-            Self::Agy => false,
+            Self::Agy | Self::Codex => false,
         }
     }
     /// No approval and no sandbox of the CLI's own, one account and no MCP file.
     fn bare(self) -> bool {
         match self {
             Self::Claude => false,
-            Self::Agy => true,
+            Self::Agy | Self::Codex => true,
         }
     }
     /// The names `env` may not hold, so that the account named in the record is the one that answers.
@@ -178,42 +193,51 @@ impl Runtime {
         match self {
             Self::Claude => false,
             Self::Agy => name.starts_with("AGY_") || name.starts_with("GEMINI_"),
+            Self::Codex => name.starts_with("CODEX_") || name.starts_with("OPENAI_"),
         }
     }
     /// A value that reaches the CLI as an argument of its own must not read as a flag there.
     fn argument_ok(self, value: &str) -> bool {
         match self {
             Self::Claude => true,
-            Self::Agy => !value.starts_with('-'),
+            Self::Agy | Self::Codex => !value.starts_with('-'),
         }
     }
-    /// An `agy` slug carries the level of its stage, which the CLI is not given apart from it.
+    /// An `agy` slug carries the level of its stage, which the CLI is not given apart from it;
+    /// `codex` takes `low`, `medium` or `high` (R65).
     fn effort_ok(self, model: &str, effort: &str) -> bool {
         match self {
             Self::Claude => true,
             Self::Agy => LEVELS.contains(&effort) && model.rsplit('-').next() == Some(effort),
+            Self::Codex => matches!(effort, "low" | "medium" | "high"),
         }
     }
     /// The prompt reaches an `agy` stage as one argument of the program.
     fn prompt_argument(self) -> bool {
         match self {
-            Self::Claude => false,
+            Self::Claude | Self::Codex => false,
             Self::Agy => true,
         }
     }
-    /// An `agy` account is the template of the stage's
-    /// homes: it holds the login token and no `.gemini/config`, where the CLI reads what is
-    /// registered for it.
+    /// An `agy` account is the template of the stage's homes: it holds the login token and no
+    /// `.gemini/config`. A `codex` account holds `auth.json` (regular file, link followed) and no
+    /// `config.toml` (R47, R65).
     fn account_named(self, account: &str) -> bool {
-        let (home, token) = (
-            Path::new(account).join(".gemini"),
-            "antigravity-cli/antigravity-oauth-token",
-        );
         match self {
             Self::Claude => true,
             Self::Agy => {
+                let (home, token) = (
+                    Path::new(account).join(".gemini"),
+                    "antigravity-cli/antigravity-oauth-token",
+                );
                 let config = std::fs::symlink_metadata(home.join("config"));
                 home.join(token).metadata().is_ok_and(|m| m.is_file())
+                    && config.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            }
+            Self::Codex => {
+                let dir = Path::new(account);
+                let config = std::fs::symlink_metadata(dir.join("config.toml"));
+                dir.join("auth.json").metadata().is_ok_and(|m| m.is_file())
                     && config.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
             }
         }
@@ -372,7 +396,7 @@ impl Limits {
     }
 }
 /// The hidden list's paths under the home, in the list's order (R10).
-const HIDDEN_HOME: [&str; 7] = [
+const HIDDEN_HOME: [&str; 8] = [
     ".config/gh",
     ".git-credentials",
     ".netrc",
@@ -380,6 +404,7 @@ const HIDDEN_HOME: [&str; 7] = [
     ".gnupg",
     ".google_authenticator",
     ".gemini",
+    ".codex",
 ];
 /// Additional home secret paths hidden from acceptance checks and non-account request paths
 /// (never an `agy` account or `write`/`read_only`/`scratch`/`cwd`).
@@ -1134,7 +1159,7 @@ fn scratch(
     let roles = ["reviewer", "implementer", "fixer", "writer"];
     // A writer's `limits` names no path but its scratch directory (`specs/ap/run.md` R53).
     let only_scratch = role != "writer" || o.len() == 1;
-    let runs = matches!(runtime, Runtime::Claude | Runtime::Agy);
+    let runs = matches!(runtime, Runtime::Claude | Runtime::Agy | Runtime::Codex);
     let stage = roles.contains(&role) && runs && !expect_file && only_scratch;
     require!(stage && !up && !inside && !holds && !held && !in_account => "invalid_input", "limits");
     // The hidden list's `~`: without a passwd entry for this user there is no list to hide (R10).
@@ -1603,11 +1628,11 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
                 .ok_or_else(|| error("invalid_input", "compact_window"))?;
             match runtime {
                 Runtime::Claude => (Some(n), false),
-                Runtime::Agy => (None, true),
+                Runtime::Agy | Runtime::Codex => (None, true),
             }
         }
     };
-    // The auto-compact percent, read as `compact_window` is read; a warn/no-op on `agy` (R47).
+    // The auto-compact percent, read as `compact_window` is read; a warn/no-op on `agy`/`codex` (R47, R65).
     let (compact_percent, compact_percent_ignored) = match r.get("compact_percent") {
         None => (None, false),
         Some(v) => {
@@ -1617,7 +1642,7 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
                 .ok_or_else(|| error("invalid_input", "compact_percent"))?;
             match runtime {
                 Runtime::Claude => (Some(n), false),
-                Runtime::Agy => (None, true),
+                Runtime::Agy | Runtime::Codex => (None, true),
             }
         }
     };
@@ -1682,8 +1707,9 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
             [&cwd, &out, &prompt],
         )?),
     };
-    // No writer stage without `limits` (R53).
+    // No writer stage without `limits` (R53); no Codex stage without `limits` (R65).
     require!(role != "writer" || limits.is_some() => "invalid_input", "limits");
+    require!(runtime != Runtime::Codex || limits.is_some() => "invalid_input", "limits");
     // A look on the PC (R57): a Claude verifier's look with `limits` of `scratch` and
     // `read_only` files of at most 1 MiB, and without `resume`, `mcp_config` and `expect.file`.
     if host {
@@ -1907,7 +1933,7 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
         mcp,
         spent: match (runtime, &earlier) {
             (Runtime::Agy, Some((_, (_, _, file)))) => spent(file),
-            (Runtime::Agy, None) | (Runtime::Claude, _) => Some([0; 4]),
+            (Runtime::Agy, None) | (Runtime::Claude | Runtime::Codex, _) => Some([0; 4]),
         },
         resume: earlier.map(|(_, r)| r),
         moved,
@@ -1959,6 +1985,7 @@ fn resumed_record(
         .ok_or_else(|| error("resume_record_missing", "resume"))?;
     let missing = |_| error("resume_record_missing", "resume");
     require!(Runtime::of(rec.get("runtime")) == Some(runtime) => "resume_runtime_differs", "runtime");
+    require!(runtime != Runtime::Codex => "invalid_input", "resume");
     let (session, account) = (
         text(&rec, "session").map_err(missing)?,
         text(&rec, "account").map_err(missing)?,
@@ -1987,7 +2014,7 @@ fn resumed_record(
         Runtime::Agy => {
             Some(resumed_home(&rec, account).ok_or_else(|| error("invalid_input", "resume"))?)
         }
-        Runtime::Claude => None,
+        Runtime::Claude | Runtime::Codex => None,
     };
     let (session, account) = (session.to_owned(), account.to_owned());
     Ok((rec, session, account, home))
@@ -2136,6 +2163,54 @@ fn agy_home_words(account: &str, home: &Path, passwd_home: &str, derived: &str) 
     }
     words.extend(args(&["--remount-ro", account]));
     words
+}
+/// The `bwrap` words of the home of a Codex launch (`specs/ap/run.md` R67): the account as an
+/// empty directory, the launch's home writable, the derived `auth.json` (without `refresh_token`)
+/// bound read-only at `<home>/auth.json`, and the account read-only.
+fn codex_home_words(account: &str, home: &Path, derived: &str) -> Vec<String> {
+    let home_text = lossy(home);
+    let auth_dst = lossy(&home.join("auth.json"));
+    args(&[
+        "--tmpfs",
+        account,
+        "--bind",
+        &home_text,
+        &home_text,
+        "--ro-bind",
+        derived,
+        &auth_dst,
+        "--remount-ro",
+        account,
+    ])
+}
+/// The derived auth file path of a Codex launch: `<home>.codex-auth` (`specs/ap/run.md` R67).
+fn codex_sign_in_path(home: &Path) -> String {
+    format!("{}.codex-auth", home.to_string_lossy())
+}
+/// Creates the empty regular mountpoint `<home>/auth.json` (mode 0600, exclusive) for the
+/// read-only bind of the derived Codex auth file (`specs/ap/run.md` R67).
+fn create_codex_auth_mount(home: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(OWNER_ONLY)
+        .open(home.join("auth.json"))?;
+    Ok(())
+}
+/// Derives a scoped Codex `auth.json` by stripping `refresh_token` at the top level and inside
+/// `tokens`. Returns None when larger than `SIGN_IN_MAX` or not one JSON object (`specs/ap/run.md` R67).
+fn derive_codex(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() > SIGN_IN_MAX {
+        return None;
+    }
+    let mut v: Value = serde_json::from_slice(bytes).ok()?;
+    let obj = v.as_object_mut()?;
+    obj.remove("refresh_token");
+    if let Some(tokens) = obj.get_mut("tokens").and_then(Value::as_object_mut) {
+        tokens.remove("refresh_token");
+    }
+    serde_json::to_vec(&v).ok()
 }
 /// The derived scoped token path of an `agy` launch under `limits`: `<home>.agy-token`.
 fn agy_sign_in_path(home: &Path) -> String {
@@ -2723,6 +2798,10 @@ struct Seen {
     /// An `agy` stream: the current `agent_response` step index and its accumulated `text_delta`.
     agy_step: Option<u64>,
     agy_text: String,
+    /// A Codex stream: the current turn's last `agent_message`, completed items, and pending error.
+    codex_message: Option<String>,
+    codex_items: u64,
+    codex_error: Option<String>,
 }
 impl Seen {
     fn done(&self) -> bool {
@@ -2738,6 +2817,7 @@ impl Seen {
         match self.runtime {
             Runtime::Claude => self.claude_line(e),
             Runtime::Agy => self.agy_line(&e),
+            Runtime::Codex => self.codex_line(&e),
         }
     }
     fn claude_line(&mut self, e: Value) {
@@ -2816,6 +2896,79 @@ impl Seen {
             }
             _ => (),
         }
+    }
+    /// A Codex event, read into the shape of a `result`: `thread.started` names the session,
+    /// `turn.started` resets the turn's message and item count, `item.started`/`item.completed`
+    /// record work and count completed items, `turn.completed` and `turn.failed` push a result,
+    /// and `error` holds a pending message that decides nothing while the CLI runs (`specs/ap/run.md` R68).
+    fn codex_line(&mut self, e: &Value) {
+        let (item, kind) = (&e["item"], e["item"]["type"].as_str());
+        match e["type"].as_str() {
+            Some("thread.started") => {
+                let id = e["thread_id"].as_str().filter(|id| !id.is_empty());
+                self.thread = self.thread.take().or(id.map(str::to_owned));
+            }
+            Some("turn.started") => {
+                self.codex_message = None;
+                self.codex_items = 0;
+            }
+            Some(t @ ("item.started" | "item.completed")) => {
+                self.worked |= !matches!(kind, Some("agent_message" | "reasoning" | "error"));
+                if t == "item.completed" {
+                    self.codex_items += 1;
+                    if kind == Some("agent_message") {
+                        self.codex_message = Some(item["text"].as_str().unwrap_or("").to_owned());
+                    }
+                }
+            }
+            Some("turn.completed") => {
+                self.codex_error = None;
+                let message = self.codex_message.take().unwrap_or_default();
+                let turns = std::mem::take(&mut self.codex_items);
+                let u = |k: &str| e["usage"][k].as_u64().unwrap_or(0);
+                let cached = u("cached_input_tokens");
+                let input = u("input_tokens").saturating_sub(cached);
+                let output = u("output_tokens");
+                self.results.push(json!({
+                    "type": "result",
+                    "is_error": false,
+                    "result": message,
+                    "num_turns": turns,
+                    "permission_denials": [],
+                    "usage": {
+                        "input_tokens": input,
+                        "output_tokens": output,
+                        "cache_read_input_tokens": cached,
+                        "cache_creation_input_tokens": 0,
+                    }
+                }));
+            }
+            Some("turn.failed") => {
+                self.codex_error = None;
+                self.push_codex_failed(e["error"]["message"].clone());
+            }
+            Some("error") => {
+                self.codex_error = Some(e["message"].as_str().unwrap_or("").to_owned());
+            }
+            _ => (),
+        }
+    }
+    fn push_codex_failed(&mut self, message: Value) {
+        self.codex_message = None;
+        let turns = std::mem::take(&mut self.codex_items);
+        self.results.push(json!({
+            "type": "result",
+            "is_error": true,
+            "result": message,
+            "num_turns": turns,
+            "permission_denials": [],
+            "usage": {
+                "input_tokens": null,
+                "output_tokens": null,
+                "cache_read_input_tokens": null,
+                "cache_creation_input_tokens": null,
+            }
+        }));
     }
 }
 /// `status` and `resets_at` of a rate-limit event or of one of its windows, by the shape stated in
@@ -3108,6 +3261,29 @@ fn agy_args(q: &Request, resume: Option<&str>) -> Vec<String> {
     }
     a
 }
+/// The Codex CLI after `systemd-run … --` and the `bwrap` words: ephemeral, headless, prompt on
+/// stdin (`specs/ap/run.md` R66).
+fn codex_args(q: &Request) -> Vec<String> {
+    let effort = format!("model_reasoning_effort={}", q.effort);
+    args(&[
+        "--",
+        "codex",
+        "exec",
+        "--json",
+        "--ephemeral",
+        "--ignore-user-config",
+        "--ignore-rules",
+        "--skip-git-repo-check",
+        "--dangerously-bypass-approvals-and-sandbox",
+        "-C",
+        &q.cwd,
+        "--model",
+        &q.model,
+        "-c",
+        &effort,
+        "-",
+    ])
+}
 /// The `agy` conversation named at its `init` enters the record at once. False when
 /// that write of the record failed, which counts as every failed write of it after the launch.
 fn named(out: &str, record: &mut Value, seen: &Seen) -> bool {
@@ -3143,7 +3319,7 @@ fn input(q: &Request, lead: Option<&str>, ask: bool) -> std::io::Result<File> {
     // An `agy` stage has its text as an argument and does not read stdin.
     let file = match q.runtime {
         Runtime::Agy => return File::open("/dev/null"),
-        Runtime::Claude => File::open(&q.prompt)?,
+        Runtime::Claude | Runtime::Codex => File::open(&q.prompt)?,
     };
     let Some(lead) = lead else {
         return Ok(file);
@@ -3316,31 +3492,36 @@ fn attempt(
         return not_launched(record, "launch");
     };
     let unit = format!("ap-run-{unit}.scope");
-    // The `agy` CLI names a fresh session itself, at its `init`.
+    // The `agy` and `codex` CLIs name a fresh session themselves (`init` / `thread.started`).
     let names_itself = match q.runtime {
         Runtime::Agy => resume.is_none(),
+        Runtime::Codex => true,
         Runtime::Claude => false,
     };
     if !names_itself {
         record["session"] = json!(session);
     }
-    // An `agy` stage's home: the record's on a resume, else a new one named by the fresh id.
-    let home = (q.runtime == Runtime::Agy).then(|| match &q.home {
-        Some(home) => PathBuf::from(home),
-        None => Path::new(account).join("homes").join(&session),
-    });
+    // An `agy` or `codex` stage's home: the record's on a resume, else a new one named by the fresh id.
+    let home = match q.runtime {
+        Runtime::Agy => Some(match &q.home {
+            Some(home) => PathBuf::from(home),
+            None => Path::new(account).join("homes").join(&session),
+        }),
+        Runtime::Codex => Some(Path::new(account).join("homes").join(&session)),
+        Runtime::Claude => None,
+    };
     if let Some(home) = &home {
         record["home"] = json!(home);
     }
     // A stage with `limits` runs in its home of the launch: a Claude stage's `<account>/homes/<session>`
-    // (a new session's, or the one of the session it continues), an `agy` stage's own home above,
-    // the record's on a resume and never one named by the conversation (`specs/ap/run-limits.md` R14).
+    // (a new session's, or the one of the session it continues), an `agy` or `codex` stage's own home
+    // above (`specs/ap/run-limits.md` R14, `specs/ap/run.md` R67).
     let stage_home = q
         .limits
         .as_ref()
         .filter(|_| pc.is_none())
         .map(|_| match (&home, q.runtime) {
-            (Some(home), Runtime::Agy) => home.clone(),
+            (Some(home), Runtime::Agy | Runtime::Codex) => home.clone(),
             _ => Path::new(account).join("homes").join(&session),
         });
     if let Some(home) = &stage_home {
@@ -3412,13 +3593,15 @@ fn attempt(
     if q.compact_window_ignored {
         let _ = writeln!(
             stderr,
-            "ap run: warning: compact_window ignored for runtime agy"
+            "ap run: warning: compact_window ignored for runtime {}",
+            q.runtime.word()
         );
     }
     if q.compact_percent_ignored {
         let _ = writeln!(
             stderr,
-            "ap run: warning: compact_percent ignored for runtime agy"
+            "ap run: warning: compact_percent ignored for runtime {}",
+            q.runtime.word()
         );
     }
     let reader = output;
@@ -3426,7 +3609,7 @@ fn attempt(
     if !persist(&q.out, &record) {
         return not_launched(record, "write");
     }
-    if let (Some(home), None) = (&home, &q.home)
+    if let (Some(home), None, Runtime::Agy) = (&home, &q.home, q.runtime)
         && make_home(account, home, stage_home.is_some()).is_err()
     {
         return not_launched(record, "launch");
@@ -3450,6 +3633,7 @@ fn attempt(
     // host `/root/.gemini`) (R14, R15).
     let mut sign = None;
     let mut agy_sign = None;
+    let mut codex_sign = None;
     if let (Some(home), Runtime::Claude) = (&stage_home, q.runtime) {
         if resume.is_none() && make_stage_home(home).is_err() {
             return not_launched(record, "launch");
@@ -3486,6 +3670,21 @@ fn attempt(
         };
         match SignIn::create(agy_sign_in_path(home), derived, s.now()) {
             Ok(made) => agy_sign = Some(made),
+            Err(_) => return not_launched(record, "launch"),
+        }
+    } else if let (Some(home), Runtime::Codex) = (&stage_home, q.runtime) {
+        if make_stage_home(home).is_err() || create_codex_auth_mount(home).is_err() {
+            return not_launched(record, "launch");
+        }
+        let src = lossy(&Path::new(account).join("auth.json"));
+        let Ok(bytes) = s.read(&src) else {
+            return not_launched(record, "launch");
+        };
+        let Some(derived) = derive_codex(&bytes) else {
+            return not_launched(record, "launch");
+        };
+        match SignIn::create(codex_sign_in_path(home), derived, s.now()) {
+            Ok(made) => codex_sign = Some(made),
             Err(_) => return not_launched(record, "launch"),
         }
     }
@@ -3564,6 +3763,13 @@ fn attempt(
                 }
             }
         }
+        Runtime::Codex => {
+            argv.extend(codex_args(q));
+            env.push((
+                "CODEX_HOME".into(),
+                home.as_deref().map(lossy).unwrap_or_default(),
+            ));
+        }
     }
     if let Some(limits @ Limits { scratch, .. }) = q.limits.as_ref().filter(|_| pc.is_none()) {
         // After `systemd-run … --`, in front of the CLI: its own user namespace, in which it can
@@ -3581,6 +3787,13 @@ fn attempt(
             (Some(home), Runtime::Agy) => {
                 if let Some(derived) = agy_sign.as_ref() {
                     bwrap.extend(agy_home_words(account, home, &limits.home, &derived.path));
+                }
+            }
+            // A Codex stage sees of its account only its own home and its derived `auth.json`
+            // without `refresh_token` (`specs/ap/run.md` R67).
+            (Some(home), Runtime::Codex) => {
+                if let Some(derived) = codex_sign.as_ref() {
+                    bwrap.extend(codex_home_words(account, home, &derived.path));
                 }
             }
             _ => bwrap.extend(args(&["--bind", account, account])),
@@ -3677,8 +3890,9 @@ fn attempt(
     // A last reading before the stop, after which the scope is collected (R64).
     read_cpu(&*s, &unit, &mut record, earlier.len());
     let stopped = stop(s, &unit, &mut child);
-    // The launch has ended: its derived sign-in goes (R15).
+    // The launch has ended: its derived sign-in goes (R15, R67).
     drop(sign);
+    drop(codex_sign);
     // The proxy's lines of a launch on the PC, fetched once the launch has ended (R60).
     if let (Some(p), Some(made)) = (pc, &staged) {
         let lines = pc::fetch(s, q, p, &made.nonce);
@@ -3696,6 +3910,14 @@ fn attempt(
         seen.line(&partial);
     }
     kept &= named(&q.out, &mut record, &seen);
+    // A pending Codex `error` with no turn end after it becomes a failed turn's result when the
+    // CLI ended by itself (`specs/ap/run.md` R68).
+    if matches!(end, End::Exit)
+        && seen.results.is_empty()
+        && let Some(message) = seen.codex_error.take()
+    {
+        seen.push_codex_failed(Value::String(message));
+    }
     // The bound decides for every role: a result read during the shutdown gives the saved answer
     // and `expect_met`, never another state.
     let timed_out = matches!(end, End::Timeout);
@@ -3723,7 +3945,7 @@ fn attempt(
     }
     record["limit"] = match q.runtime {
         Runtime::Claude => limit_of(seen.limit.as_ref()),
-        Runtime::Agy => Value::Null,
+        Runtime::Agy | Runtime::Codex => Value::Null,
     };
     mirror(&mut record, seen.worked);
     let saved = persist(&q.out, &record);
@@ -3761,7 +3983,7 @@ impl Object {
         self.session = match (&q.resume, q.runtime) {
             (Some((session, _, _)), _) => Some(session.clone()),
             (None, Runtime::Claude) => new_session_id(s).ok(),
-            (None, Runtime::Agy) => None,
+            (None, Runtime::Agy | Runtime::Codex) => None,
         };
         let fits = |p: String| {
             (p.len() <= 400 && p.bytes().all(|c| (b'!'..=b'~').contains(&c))).then_some(p)

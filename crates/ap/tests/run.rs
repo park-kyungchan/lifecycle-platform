@@ -50,6 +50,45 @@ mod roles_file;
 static NEXT: AtomicU32 = AtomicU32::new(0);
 const FAKE: &str = include_str!("fixtures/fake-claude.sh");
 const FAKE_AGY: &str = include_str!("fixtures/fake-agy.sh");
+const FAKE_CODEX: &str = r#"#!/usr/bin/env bash
+here=$(cd "$(dirname "$0")" && pwd)
+n=$(( $(cat "$here/count" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$here/count"
+printf '%s|%s\n' "$CODEX_HOME" "$*" >> "$here/calls.log"
+env > "$here/env.$n"
+cat > "$here/prompt.$n"
+if [ -n "$CODEX_HOME" ] && [ -f "${CODEX_HOME}.codex-auth" ]; then
+  cp "${CODEX_HOME}.codex-auth" "$here/codex-auth.$n"
+fi
+tid=$(printf '00000000-0000-7000-8000-%012d' "$n")
+if [ -f "$here/codex-lines" ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    out=${line//@TID@/$tid}
+    printf '%s\n' "$out"
+    if [ -f "$here/codex-watch" ]; then
+      case "$out" in
+        *'"thread.started"'*)
+          watch=$(cat "$here/codex-watch")
+          for _ in $(seq 100); do
+            grep -q "$tid" "$watch" 2>/dev/null && break
+            sleep 0.05
+          done
+          cp "$watch" "$here/codex-seen.json"
+          ;;
+      esac
+    fi
+  done < "$here/codex-lines"
+else
+  printf '{"type":"thread.started","thread_id":"%s"}\n' "$tid"
+  printf '{"type":"turn.started"}\n'
+  printf '{"type":"item.completed","item":{"id":"item_0","type":"reasoning","text":"thinking"}}\n'
+  printf '{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"true","status":"in_progress"}}\n'
+  printf '{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"true","exit_code":0,"status":"completed"}}\n'
+  printf '{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"first message"}}\n'
+  printf '{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"stage ok"}}\n'
+  printf '{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":50}}\n'
+fi
+exit "$(cat "$here/codex-exit" 2>/dev/null || echo 0)"
+"#;
 const BWRAP: &str = "/usr/bin/bwrap";
 
 /// What a pause does: given the word `systemctl is-active` answers from then on.
@@ -361,7 +400,7 @@ impl Fake {
         for d in ["bin", "a1", "a2", "cwd"] {
             std::fs::create_dir_all(t.join(d)).unwrap();
         }
-        for (name, text) in [("claude", FAKE), ("agy", FAKE_AGY)] {
+        for (name, text) in [("claude", FAKE), ("agy", FAKE_AGY), ("codex", FAKE_CODEX)] {
             let fake = t.join("bin").join(name);
             std::fs::write(&fake, text).unwrap();
             std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -735,7 +774,7 @@ impl System for Fake {
             true => unit_at + 1 + argv[unit_at + 1..].iter().position(|a| a == "--").unwrap(),
             false => unit_at,
         };
-        assert!(["claude", "agy"].contains(&argv[at + 1].as_str()));
+        assert!(["claude", "agy", "codex"].contains(&argv[at + 1].as_str()));
         let unit = argv[..unit_at]
             .iter()
             .find_map(|a| a.strip_prefix("--unit="))
@@ -4275,7 +4314,7 @@ fn m11_a_resume_across_runtimes_is_refused_in_both_directions() {
 // spec: specs/ap/policy.md#R3
 #[test]
 fn retired_runtimes_refused_in_a_request_a_resumed_record_and_the_policy() {
-    for word in ["codex", "muse"] {
+    for word in ["muse"] {
         let mut f = Fake::new();
         // In a request: the answer of any unknown word, before any effect.
         let mut r = f.request("r.md");
@@ -13573,4 +13612,663 @@ fn cpu_r64_the_record_sums_the_cpu_seconds_of_its_launches() {
     );
     assert_eq!(cpu(&v), (Value::Null, json!(1.25), json!(1.25)), "{v}");
     assert_eq!(f.record("x.md"), v);
+}
+
+// ---- runtime codex: a fresh limited reviewer stage (specs/ap/run.md R65 to R69) ----------------
+
+const CODEX_MODEL: &str = "gpt-6.2-sol";
+
+fn synthetic_codex_auth() -> Value {
+    json!({
+        "auth_mode": "chatgpt",
+        "refresh_token": "synthetic-top-refresh-token",
+        "tokens": {
+            "id_token": "synthetic-id-token",
+            "access_token": "synthetic-access-token",
+            "refresh_token": "synthetic-inner-refresh-token",
+            "account_id": "synthetic-account-id"
+        },
+        "last_refresh": "2026-12-06T00:00:00Z"
+    })
+}
+
+impl Fake {
+    /// A Codex account directory with a synthetic `auth.json` and no `config.toml`.
+    fn codex_account(&self, name: &str) -> String {
+        let dir = self.t.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("auth.json"),
+            serde_json::to_vec_pretty(&synthetic_codex_auth()).unwrap(),
+        )
+        .unwrap();
+        self.p(name)
+    }
+    /// A fresh limited Codex reviewer request on `out`.
+    fn codex(&self, out: &str) -> Value {
+        let mut r = json!({
+            "role": "reviewer",
+            "runtime": "codex",
+            "account": self.codex_account("c1"),
+            "model": CODEX_MODEL,
+            "effort": "high",
+            "permission_mode": "bypassPermissions",
+            "cwd": self.p("cwd"),
+            "prompt": self.p("prompt.md"),
+            "out": self.p(out),
+        });
+        r["limits"] = self.limited(out)["limits"].clone();
+        r
+    }
+    /// Sets the JSONL lines the fake `codex` emits (and optional exit status).
+    fn codex_lines(&self, lines: &[Value], exit: i32) {
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(self.t.join("bin/codex-lines"), text).unwrap();
+        std::fs::write(self.t.join("bin/codex-exit"), exit.to_string()).unwrap();
+    }
+}
+
+// spec: specs/ap/run.md#R65
+// spec: specs/ap/run.md#R3
+// spec: specs/ap/policy.md#R6
+#[test]
+fn codex_r65_admits_a_fresh_limited_reviewer_alone() {
+    let mut f = Fake::new();
+    // Non-reviewer roles are refused before any effect.
+    for role in ["implementer", "fixer", "writer"] {
+        let mut r = f.codex("bad-role.md");
+        r["role"] = json!(role);
+        assert_eq!(code(f.run(&r)), "invalid_input@role", "{role}");
+        f.untouched("bad-role.md");
+    }
+    // Unbuilt members: skills, memory, integration, answer_schema, resume, host.
+    let schema_file = f.p("schema.json");
+    std::fs::write(&schema_file, r#"{"type":"object"}"#).unwrap();
+    for (field, value) in [
+        ("skills", json!(true)),
+        ("memory", json!(true)),
+        ("integration", json!(true)),
+        ("answer_schema", json!(schema_file)),
+        ("resume", json!({"record": f.p("earlier.run.json")})),
+        ("host", json!("pc")),
+    ] {
+        let mut r = f.codex("unbuilt.md");
+        r[field] = value;
+        assert_eq!(code(f.run(&r)), format!("invalid_input@{field}"), "{field}");
+        f.untouched("unbuilt.md");
+    }
+    // `limits` is required.
+    {
+        let mut r = f.codex("nolim.md");
+        r.as_object_mut().unwrap().remove("limits");
+        assert_eq!(code(f.run(&r)), "invalid_input@limits");
+        f.untouched("nolim.md");
+    }
+    // Bare runtime rules: bypassPermissions only, single account, no mcp_config.
+    {
+        let mut r = f.codex("perm.md");
+        r["permission_mode"] = json!("auto");
+        assert_eq!(code(f.run(&r)), "invalid_input@permission_mode");
+        f.untouched("perm.md");
+    }
+    {
+        let mut r = f.codex("next.md");
+        r["next_accounts"] = json!([f.codex_account("c2")]);
+        assert_eq!(code(f.run(&r)), "invalid_input@next_accounts");
+        f.untouched("next.md");
+    }
+    {
+        let mut r = f.codex("mcp.md");
+        r["mcp_config"] = json!([f.p("mcp.json")]);
+        assert_eq!(code(f.run(&r)), "invalid_input@mcp_config");
+        f.untouched("mcp.md");
+    }
+    // Leading '-' in model or effort; disallowed effort words (`xhigh`, `max`).
+    {
+        let mut r = f.codex("badm.md");
+        r["model"] = json!("-gpt");
+        assert_eq!(code(f.run(&r)), "invalid_input@model");
+        f.untouched("badm.md");
+    }
+    for effort in ["-h", "xhigh", "max"] {
+        let mut r = f.codex("bade.md");
+        r["effort"] = json!(effort);
+        assert_eq!(code(f.run(&r)), "invalid_input@effort", "{effort}");
+        f.untouched("bade.md");
+    }
+    // Reserved environment prefixes: CODEX_* and OPENAI_*.
+    for name in [
+        "CODEX_HOME",
+        "CODEX_API",
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+    ] {
+        let mut r = f.codex("env.md");
+        r["env"] = json!({ name: "x" });
+        assert_eq!(code(f.run(&r)), "env_forbidden@env", "{name}");
+        f.untouched("env.md");
+    }
+    // Missing account directory -> account_missing@account.
+    {
+        let mut r = f.codex("noacc.md");
+        r["account"] = json!(f.p("absent-codex-acc"));
+        assert_eq!(code(f.run(&r)), "account_missing@account");
+        f.untouched("noacc.md");
+    }
+    // Account without auth.json, or with auth.json as a directory, or with config.toml (even a broken link).
+    {
+        std::fs::create_dir_all(f.t.join("c-empty")).unwrap();
+        let mut r = f.codex("noauth.md");
+        r["account"] = json!(f.p("c-empty"));
+        assert_eq!(code(f.run(&r)), "invalid_input@account");
+        f.untouched("noauth.md");
+    }
+    {
+        std::fs::create_dir_all(f.t.join("c-dir-auth/auth.json")).unwrap();
+        let mut r = f.codex("dirauth.md");
+        r["account"] = json!(f.p("c-dir-auth"));
+        assert_eq!(code(f.run(&r)), "invalid_input@account");
+        f.untouched("dirauth.md");
+    }
+    {
+        let acc = f.codex_account("c-cfg");
+        std::fs::write(Path::new(&acc).join("config.toml"), "model = \"x\"\n").unwrap();
+        let mut r = f.codex("cfg.md");
+        r["account"] = json!(acc);
+        assert_eq!(code(f.run(&r)), "invalid_input@account");
+        f.untouched("cfg.md");
+    }
+    {
+        let acc = f.codex_account("c-cfg-link");
+        std::os::unix::fs::symlink(
+            f.t.join("does-not-exist"),
+            Path::new(&acc).join("config.toml"),
+        )
+        .unwrap();
+        let mut r = f.codex("cfglink.md");
+        r["account"] = json!(acc);
+        assert_eq!(code(f.run(&r)), "invalid_input@account");
+        f.untouched("cfglink.md");
+    }
+    // Policy admission: without a codex accounts key -> account_not_allowed@account.
+    let mut pol = f.open_policy();
+    pol["models"]["allowed"] = json!(["sonnet", CODEX_MODEL]);
+    f.policy_is(&pol);
+    assert_eq!(
+        code(f.run(&f.codex("pol-no.md"))),
+        "account_not_allowed@account"
+    );
+    f.untouched("pol-no.md");
+    // Policy with `codex/reviewer` naming the account passes, including with a symlinked auth.json,
+    // `ont_role: "verifier"`, efforts low/medium/high, and warn/no-op compact_window/compact_percent.
+    let link_acc = f.t.join("c-link");
+    std::fs::create_dir_all(&link_acc).unwrap();
+    let real_auth = f.t.join("real-codex-auth.json");
+    std::fs::write(
+        &real_auth,
+        serde_json::to_vec_pretty(&synthetic_codex_auth()).unwrap(),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&real_auth, link_acc.join("auth.json")).unwrap();
+    let link_acc_s = f.p("c-link");
+    pol["accounts"]["codex/reviewer"] = json!([f.p("c1"), link_acc_s]);
+    f.policy_is(&pol);
+    for (i, (effort, ont_role, acc)) in [
+        ("low", None, f.p("c1")),
+        ("medium", Some("verifier"), f.p("c1")),
+        ("high", None, f.p("c-link")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let out = format!("ok-{i}.md");
+        let mut r = f.codex(&out);
+        r["effort"] = json!(effort);
+        r["account"] = json!(acc);
+        r["limits"]["scratch"] = json!(f.p(&format!("s-ok-{i}")));
+        if let Some(o) = ont_role {
+            r["ont_role"] = json!(o);
+        }
+        if i == 0 {
+            r["compact_window"] = json!(400_000);
+            r["compact_percent"] = json!(85);
+        }
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
+        if i == 0 {
+            assert!(v["compact_window"].is_null());
+            assert!(v["compact_percent"].is_null());
+            let err = f.text(&format!("{out}.err"));
+            assert!(
+                err.contains("warning: compact_window ignored for runtime codex"),
+                "{err}"
+            );
+            assert!(
+                err.contains("warning: compact_percent ignored for runtime codex"),
+                "{err}"
+            );
+        }
+    }
+    // Resuming a Codex record from a Claude request refuses `resume_runtime_differs@runtime`.
+    f.policy = None;
+    let r = f.resume(f.request("x"), "res-from-claude.md", "ok-0.md");
+    assert_eq!(code(f.run(&r)), "resume_runtime_differs@runtime");
+}
+
+// spec: specs/ap/run.md#R66
+// spec: specs/ap/run-limits.md#R16
+#[test]
+fn codex_r66_launch_words_stdin_and_environment() {
+    let mut f = Fake::new();
+    f.program_at("p1/codex");
+    f.program_at("p1/claude");
+    f.env.retain(|(k, _)| k != "PATH");
+    f.env
+        .push(("PATH".into(), format!("{}:/usr/bin:/bin", f.p("p1"))));
+    let r = f.codex("x.md");
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
+    let after = f.after_unit(0);
+    let sep = after.iter().position(|w| w == "--").unwrap();
+    let cli_words = &after[sep + 1..];
+    assert_eq!(
+        cli_words,
+        [
+            "codex",
+            "exec",
+            "--json",
+            "--ephemeral",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--skip-git-repo-check",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "-C",
+            &f.p("cwd"),
+            "--model",
+            CODEX_MODEL,
+            "-c",
+            "model_reasoning_effort=high",
+            "-",
+        ]
+    );
+    // Prompt bytes reached stdin byte-for-byte.
+    assert_eq!(f.input(1), b"review this\n");
+    // Environment: CODEX_HOME=<home>, no CLAUDE_CONFIG_DIR, HOME unchanged, limits & proxy vars set.
+    let env = f.env_of(0);
+    let home = v["home"].as_str().unwrap();
+    let scratch = f.p("scratch");
+    assert_eq!(var(&env, "CODEX_HOME"), Some(home));
+    assert_eq!(var(&env, "CLAUDE_CONFIG_DIR"), None);
+    assert_eq!(var(&env, "HOME"), Some("/root"));
+    assert_eq!(var(&env, "TMPDIR"), Some(format!("{scratch}/tmp").as_str()));
+    assert_eq!(
+        var(&env, "CARGO_TARGET_DIR"),
+        Some(format!("{scratch}/target").as_str())
+    );
+    assert_eq!(
+        var(&env, "CHECK_FIXTURE_BASE"),
+        Some(format!("{scratch}/fixtures").as_str())
+    );
+    assert_eq!(
+        var(&env, "AP_DOOR"),
+        Some(format!("{scratch}.door").as_str())
+    );
+    assert_eq!(var(&env, "ONT_ROLE"), Some("reviewer"));
+    assert_eq!(var(&env, "ONT_AGENT"), Some("codex:gpt-6.2-sol"));
+    let proxy_url = v["limits"]["egress"]["proxy"].as_str().unwrap();
+    for name in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+        assert_eq!(var(&env, name), Some(proxy_url), "{name}");
+    }
+    // View binds `codex` binary read-only, not `claude`.
+    let view = f.view_words(0);
+    let codex_bin = f.p("p1/codex");
+    assert!(
+        view.windows(3)
+            .any(|w| w == ["--ro-bind", &codex_bin, &codex_bin]),
+        "{view:?}"
+    );
+    assert!(!view.contains(&f.p("p1/claude")), "{view:?}");
+}
+
+// spec: specs/ap/run.md#R67
+// spec: specs/ap/run-limits.md#R5
+// spec: specs/ap/run-limits.md#R14
+#[test]
+fn codex_r67_home_holds_the_derived_auth_without_refresh_token() {
+    let mut f = Fake::new();
+    let account = f.codex_account("c1");
+    let before_auth = std::fs::read(Path::new(&account).join("auth.json")).unwrap();
+    let (v, status) = f.run(&f.codex("x.md")).unwrap();
+    assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
+    let home = v["home"].as_str().unwrap();
+    assert_eq!(
+        Path::new(home).parent(),
+        Some(Path::new(&format!("{account}/homes")))
+    );
+    let derived = format!("{home}.codex-auth");
+    let auth_dst = format!("{home}/auth.json");
+    let scratch = f.p("scratch");
+    let after = f.after_unit(0);
+    let expected = [
+        "--tmpfs",
+        &account,
+        "--bind",
+        home,
+        home,
+        "--ro-bind",
+        &derived,
+        &auth_dst,
+        "--remount-ro",
+        &account,
+        "--bind",
+        &scratch,
+        &scratch,
+    ]
+    .map(str::to_owned);
+    let at = after
+        .windows(expected.len())
+        .position(|w| w == expected)
+        .expect("codex home bwrap words");
+    assert_eq!(after[at - 3..at], ["--ro-bind", "/proc/sys", "/proc/sys"]);
+    assert!(
+        !after
+            .windows(3)
+            .any(|w| w == ["--bind", &account, &account]),
+        "{after:?}"
+    );
+    // Derived auth seen at launch has no refresh_token (top-level or inside tokens) and keeps access_token.
+    let seen_raw = std::fs::read_to_string(f.t.join("bin/codex-auth.1")).unwrap();
+    assert!(!seen_raw.contains("refresh_token"), "{seen_raw}");
+    assert!(
+        !seen_raw.contains("synthetic-top-refresh-token"),
+        "{seen_raw}"
+    );
+    assert!(
+        !seen_raw.contains("synthetic-inner-refresh-token"),
+        "{seen_raw}"
+    );
+    let seen_json: Value = serde_json::from_str(&seen_raw).unwrap();
+    assert_eq!(
+        seen_json["tokens"]["access_token"],
+        "synthetic-access-token"
+    );
+    assert_eq!(seen_json["tokens"]["id_token"], "synthetic-id-token");
+    assert_eq!(seen_json["auth_mode"], "chatgpt");
+    // Derived auth is removed after the launch; home mountpoint stays; account auth.json unchanged.
+    assert!(!Path::new(&derived).exists());
+    assert!(Path::new(&auth_dst).is_file());
+    assert_eq!(
+        std::fs::read(Path::new(&account).join("auth.json")).unwrap(),
+        before_auth
+    );
+    // An auth.json that is not a JSON object (e.g. array or invalid JSON) fails with unmet: launch.
+    for (i, bad_bytes) in [b"[1, 2, 3]".as_slice(), b"not-json".as_slice()]
+        .into_iter()
+        .enumerate()
+    {
+        let bad_acc = f.t.join(format!("c-bad-{i}"));
+        std::fs::create_dir_all(&bad_acc).unwrap();
+        std::fs::write(bad_acc.join("auth.json"), bad_bytes).unwrap();
+        let before_launches = f.launches.len();
+        let mut r = f.codex(&format!("bad-{i}.md"));
+        r["account"] = json!(f.p(&format!("c-bad-{i}")));
+        r["limits"]["scratch"] = json!(f.p(&format!("s-bad-{i}")));
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(
+            (status, v["state"].as_str(), v["unmet"].as_str()),
+            (3, Some("failed"), Some("launch")),
+            "{v}"
+        );
+        assert_eq!(f.launches.len(), before_launches);
+    }
+}
+
+// spec: specs/ap/run.md#R68
+#[test]
+fn codex_r68_stream_gives_session_answer_and_tokens() {
+    let mut f = Fake::new();
+    std::fs::write(f.t.join("bin/codex-watch"), f.p("x.md.run.json")).unwrap();
+    f.codex_lines(
+        &[
+            json!({"type": "thread.started", "thread_id": "@TID@"}),
+            json!({"type": "turn.started"}),
+            json!({"type": "item.completed", "item": {"id": "i0", "type": "agent_message", "text": "discarded earlier turn"}}),
+            json!({"type": "turn.started"}),
+            json!({"type": "error", "message": "Reconnecting... 1/5 (unexpected status 401)"}),
+            json!({"type": "error", "message": "You have hit your usage limit, reconnecting"}),
+            json!({"type": "item.completed", "item": {"id": "i1", "type": "reasoning", "text": "plan"}}),
+            json!({"type": "item.started", "item": {"id": "i2", "type": "command_execution", "command": "ls"}}),
+            json!({"type": "item.completed", "item": {"id": "i2", "type": "command_execution", "exit_code": 0}}),
+            json!({"type": "item.completed", "item": {"id": "i3", "type": "agent_message", "text": "first draft"}}),
+            json!({"type": "item.completed", "item": {"id": "i4", "type": "agent_message", "text": "final answer\nwith citation"}}),
+            json!({"type": "turn.completed", "usage": {"input_tokens": 1800, "cached_input_tokens": 500, "output_tokens": 250}}),
+        ],
+        0,
+    );
+    let (v, status) = f.run(&f.codex("x.md")).unwrap();
+    assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
+    let tid = "00000000-0000-7000-8000-000000000001";
+    assert_eq!(v["session"], json!(tid));
+    // Session was persisted into the record while the CLI was still running.
+    let seen_running: Value =
+        serde_json::from_str(&std::fs::read_to_string(f.t.join("bin/codex-seen.json")).unwrap())
+            .unwrap();
+    assert_eq!(seen_running["session"], json!(tid));
+    assert_eq!(seen_running["state"], "running");
+    // Answer is the last agent_message of the completed turn; reconnection errors decided nothing.
+    assert_eq!(f.text("x.md"), "final answer\nwith citation");
+    assert_eq!(v["attempts"][0]["worked"], json!(true));
+    assert_eq!(v["turns"], json!(4));
+    assert_eq!(
+        v["tokens"],
+        json!({"input": 1300, "output": 250, "cache_read": 500, "cache_creation": 0})
+    );
+    // Non-number usage fields count as 0, and cached > input saturates at 0.
+    let _ = std::fs::remove_file(f.t.join("bin/codex-watch"));
+    f.codex_lines(
+        &[
+            json!({"type": "thread.started", "thread_id": "@TID@"}),
+            json!({"type": "turn.started"}),
+            json!({"type": "item.completed", "item": {"id": "i1", "type": "agent_message", "text": "ok"}}),
+            json!({"type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 300, "output_tokens": "bad"}}),
+        ],
+        0,
+    );
+    let mut r2 = f.codex("y.md");
+    r2["limits"]["scratch"] = json!(f.p("s-y"));
+    let (v2, status2) = f.run(&r2).unwrap();
+    assert_eq!((status2, v2["state"].as_str()), (0, Some("ok")), "{v2}");
+    assert_eq!(v2["attempts"][0]["worked"], json!(false));
+    assert_eq!(
+        v2["tokens"],
+        json!({"input": 0, "output": 0, "cache_read": 300, "cache_creation": 0})
+    );
+}
+
+// spec: specs/ap/run.md#R68
+#[test]
+fn codex_r68_failed_turn_is_failed_or_cut() {
+    let mut f = Fake::new();
+    // 1. turn.failed with non-limit error -> failed, exit 3, usage all null, no answer file.
+    f.codex_lines(
+        &[
+            json!({"type": "thread.started", "thread_id": "@TID@"}),
+            json!({"type": "turn.started"}),
+            json!({"type": "turn.failed", "error": {"message": "model unavailable"}}),
+        ],
+        1,
+    );
+    let (v, status) = f.run(&f.codex("f1.md")).unwrap();
+    assert_eq!((status, v["state"].as_str()), (3, Some("failed")), "{v}");
+    assert_eq!(
+        v["tokens"],
+        json!({"input": null, "output": null, "cache_read": null, "cache_creation": null})
+    );
+    assert!(!Path::new(&f.p("f1.md")).exists());
+
+    // 2. turn.failed with usage-limit text -> cut, exit 75, single launch.
+    f.codex_lines(
+        &[
+            json!({"type": "thread.started", "thread_id": "@TID@"}),
+            json!({"type": "turn.started"}),
+            json!({"type": "turn.failed", "error": {"message": "You've hit your usage limit. Try again later."}}),
+        ],
+        1,
+    );
+    let mut r2 = f.codex("f2.md");
+    r2["limits"]["scratch"] = json!(f.p("s-f2"));
+    let (v2, status2) = f.run(&r2).unwrap();
+    assert_eq!((status2, v2["state"].as_str()), (75, Some("cut")), "{v2}");
+    assert_eq!(v2["attempts"].as_array().unwrap().len(), 1);
+    assert!(!Path::new(&f.p("f2.md")).exists());
+
+    // 3. Pending `error` then exit (non-limit) -> failed, exit 3, results == 1.
+    f.codex_lines(
+        &[
+            json!({"type": "thread.started", "thread_id": "@TID@"}),
+            json!({"type": "error", "message": "stream disconnected"}),
+        ],
+        1,
+    );
+    let mut r3 = f.codex("f3.md");
+    r3["limits"]["scratch"] = json!(f.p("s-f3"));
+    let (v3, status3) = f.run(&r3).unwrap();
+    assert_eq!(
+        (status3, v3["state"].as_str(), v3["results"].as_u64()),
+        (3, Some("failed"), Some(1)),
+        "{v3}"
+    );
+    assert_eq!(
+        v3["tokens"],
+        json!({"input": null, "output": null, "cache_read": null, "cache_creation": null})
+    );
+
+    // 4. Pending `error` with usage-limit text then exit -> cut, exit 75.
+    f.codex_lines(
+        &[
+            json!({"type": "thread.started", "thread_id": "@TID@"}),
+            json!({"type": "error", "message": "Usage limit reached. Please wait."}),
+        ],
+        1,
+    );
+    let mut r4 = f.codex("f4.md");
+    r4["limits"]["scratch"] = json!(f.p("s-f4"));
+    let (v4, status4) = f.run(&r4).unwrap();
+    assert_eq!((status4, v4["state"].as_str()), (75, Some("cut")), "{v4}");
+
+    // 5. No line at all then exit -> failed, unmet: result_event.
+    f.codex_lines(&[], 1);
+    let mut r5 = f.codex("f5.md");
+    r5["limits"]["scratch"] = json!(f.p("s-f5"));
+    let (v5, status5) = f.run(&r5).unwrap();
+    assert_eq!(
+        (status5, v5["state"].as_str(), v5["unmet"].as_str()),
+        (3, Some("failed"), Some("result_event")),
+        "{v5}"
+    );
+    assert_eq!(v5["results"], json!(0));
+}
+
+// spec: specs/ap/run.md#R69
+// spec: specs/ap/run.md#R25
+#[test]
+fn codex_r69_record_holds_tokens_home_and_no_limit() {
+    let mut f = Fake::new();
+    f.ont = Some(FakeOnt::with(&["unit:u1"]));
+    let mut r = f.codex("x.md");
+    r["unit"] = json!("u1");
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
+    let rec = f.record("x.md");
+    assert_eq!(rec, v);
+    assert_eq!(rec["runtime"], "codex");
+    assert_eq!(
+        rec["tokens"],
+        json!({"input": 600, "output": 50, "cache_read": 400, "cache_creation": 0})
+    );
+    assert_eq!(rec["turns"], json!(4));
+    assert!(rec["limit"].is_null(), "{rec}");
+    assert_eq!(rec["permission_denials"], json!([]));
+    assert_eq!(rec["results"], json!(1));
+    let home = rec["home"].as_str().unwrap();
+    assert!(home.starts_with(&format!("{}/homes/", f.p("c1"))), "{home}");
+    assert_eq!(rec["limits"]["writable"][0], json!(home));
+    for absent in ["auth", "auth_fault", "served_by"] {
+        assert!(rec.get(absent).is_none(), "unexpected {absent} in {rec}");
+        assert!(
+            rec["attempts"][0].get(absent).is_none(),
+            "unexpected {absent} in attempt"
+        );
+    }
+    let starts = f.ont.as_ref().unwrap().bodies("start_run");
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0]["parameters"]["runtime"], "codex");
+    assert!(starts[0]["parameters"]["session"].is_null());
+}
+
+// spec: specs/ap/run-limits.md#R18
+// spec: specs/ap/run-limits.md#R7
+#[test]
+fn limits_r18_a_codex_stage_reaches_chatgpt_and_openai_alone() {
+    for ont_role in [None, Some("verifier")] {
+        let mut f = Fake::new();
+        let mut r = f.codex("x.md");
+        if let Some(o) = ont_role {
+            r["ont_role"] = json!(o);
+        }
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
+        assert_eq!(
+            v["limits"]["egress"]["names"],
+            json!(["chatgpt.com", "api.openai.com"]),
+            "{ont_role:?}"
+        );
+    }
+}
+
+// spec: specs/ap/run-limits.md#R10
+// spec: specs/ap/run-limits.md#R1
+#[test]
+fn limits_r10_dot_codex_is_on_the_hidden_list() {
+    let mut f = Fake::new();
+    let dot_codex = f.t.join("home/.codex");
+    let dot_gemini = f.t.join("home/.gemini");
+    std::fs::create_dir_all(&dot_codex).unwrap();
+    std::fs::create_dir_all(&dot_gemini).unwrap();
+    let codex_file = dot_codex.join("auth.json");
+    let gemini_file = dot_gemini.join("tok");
+    std::fs::write(&codex_file, r#"{"tokens":{"access_token":"x"}}"#).unwrap();
+    std::fs::write(&gemini_file, "x").unwrap();
+    // 1. A `read_only` file under `<home>/.codex` gets `--tmpfs`/`--remount-ro` of `<home>/.codex`
+    // and appears in `limits.hidden` right after `<home>/.gemini`.
+    let mut r = f.codex("x.md");
+    r["limits"]["read_only"] = json!([f.p("home/.gemini/tok"), f.p("home/.codex/auth.json"),]);
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
+    let after = f.after_unit(0);
+    let dot_codex_s = f.p("home/.codex");
+    let dot_gemini_s = f.p("home/.gemini");
+    assert!(
+        after
+            .windows(4)
+            .any(|w| w == ["--tmpfs", &dot_codex_s, "--remount-ro", &dot_codex_s]),
+        "{after:?}"
+    );
+    let hidden = v["limits"]["hidden"].as_array().unwrap();
+    let pos_gem = hidden
+        .iter()
+        .position(|p| p == &json!(dot_gemini_s))
+        .expect(".gemini in hidden");
+    let pos_cod = hidden
+        .iter()
+        .position(|p| p == &json!(dot_codex_s))
+        .expect(".codex in hidden");
+    assert_eq!(pos_cod, pos_gem + 1, "{hidden:?}");
+
+    // 2. An account under `<home>/.codex` refuses `invalid_input@limits`.
+    let mut r2 = f.codex("bad-acc.md");
+    r2["account"] = json!(dot_codex_s);
+    r2["limits"]["scratch"] = json!(f.p("s-bad"));
+    assert_eq!(code(f.run(&r2)), "invalid_input@limits");
+    assert!(!Path::new(&f.p("bad-acc.md.run.json")).exists());
 }
