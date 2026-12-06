@@ -1249,11 +1249,13 @@ fn author_new_session(previous: &Value, tier: &Value) -> Option<&'static str> {
         Some(
             "This is a fresh Codex session. Use the worktree as your previous context for this frame. Read git status and git log origin/main..HEAD to see what the earlier stage left.",
         )
-    } else if runtime == Some("agy")
-        && (previous["account"] != tier["account"] || previous["model"] != tier["model"])
-    {
+    } else if runtime == Some("agy") && previous["account"] != tier["account"] {
         Some(
-            "This is a fresh AGY session on the selected account or model. Use the worktree as your previous context for this frame. Read git status and git log origin/main..HEAD to see what the earlier stage left.",
+            "This is a fresh AGY session on the selected account. Use the worktree as your previous context for this frame. Read git status and git log origin/main..HEAD to see what the earlier stage left.",
+        )
+    } else if runtime == Some("agy") && previous["model"] != tier["model"] {
+        Some(
+            "This is a fresh AGY session on the selected model. Use the worktree as your previous context for this frame. Read git status and git log origin/main..HEAD to see what the earlier stage left.",
         )
     } else if runtime == Some("claude") && previous["model"] != tier["model"] {
         Some(
