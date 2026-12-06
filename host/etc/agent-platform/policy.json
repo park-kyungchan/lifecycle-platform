@@ -39,6 +39,9 @@
   "agy/gemini-4-neon-high": [
    "/root/.agy-template-b",
    "/root/.agy-template"
+  ],
+  "codex": [
+   "/root/.codex-template"
   ]
  },
  "repositories": {
