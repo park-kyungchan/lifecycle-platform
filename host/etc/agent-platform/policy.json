@@ -1,18 +1,13 @@
 {
  "models": {
   "allowed": [
-   "fable",
-   "opus",
-   "sonnet",
-   "haiku",
+   "gpt-6.2-sol",
    "gemini-4-hydrogen-low",
    "gemini-4-hydrogen-medium",
    "gemini-4-hydrogen-high",
-   "gemini-4-hydrogen-xhigh",
    "gemini-4-neon-low",
    "gemini-4-neon-medium",
    "gemini-4-neon-high",
-   "gemini-4-neon-xhigh",
    "gemini-4-argon-low",
    "gemini-4-argon-medium",
    "gemini-4-argon-high",
@@ -25,21 +20,25 @@
   ]
  },
  "accounts": {
-  "claude": [
-   "/root/.claude"
-  ],
-  "claude/reviewer": [
-   "/root/.claude"
-  ],
-  "claude/sonnet": [
-   "/root/.claude"
-  ],
-  "claude/haiku": [
-   "/root/.claude"
-  ],
   "agy": [
    "/root/.agy-template",
    "/root/.agy-template-b"
+  ],
+  "agy/implementer": [
+   "/root/.agy-template",
+   "/root/.agy-template-b"
+  ],
+  "agy/fixer": [
+   "/root/.agy-template",
+   "/root/.agy-template-b"
+  ],
+  "agy/reviewer": [
+   "/root/.agy-template-b",
+   "/root/.agy-template"
+  ],
+  "agy/gemini-4-neon-high": [
+   "/root/.agy-template-b",
+   "/root/.agy-template"
   ]
  },
  "repositories": {
@@ -54,28 +53,19 @@
   }
  },
  "reviews": {
-  "runtime": "claude",
-  "model": "opus",
+  "runtime": "agy",
+  "model": "gemini-4-neon-high",
   "effort": "high",
-  "account": "/root/.claude",
-  "permission_mode": "auto",
+  "account": "/root/.agy-template-b",
+  "permission_mode": "bypassPermissions",
   "compact_window": 500000,
   "compact_percent": 90,
   "models": [
-   "opus",
-   "fable",
    "gemini-4-neon-high",
-   "gemini-4-neon-xhigh"
+   "gpt-6.2-sol"
   ],
   "directory": "/var/lib/agent-platform/reviews",
   "task": "workspace-strategy-reassessment-20261109"
- },
- "writer": {
-  "model": "opus",
-  "effort": "high",
-  "permission_mode": "auto",
-  "compact_window": 500000,
-  "compact_percent": 90
  },
  "units": {
   "directory": "/var/lib/agent-platform/units",
@@ -204,28 +194,32 @@
  "routing": {
   "order": [
    [
-    "claude",
-    "haiku"
+    "agy",
+    "gemini-4-hydrogen-low"
    ],
    [
-    "claude",
-    "sonnet"
+    "agy",
+    "gemini-4-hydrogen-medium"
    ],
    [
     "agy",
     "gemini-4-hydrogen-high"
    ],
    [
-    "claude",
-    "opus"
+    "agy",
+    "gemini-4-neon-low"
+   ],
+   [
+    "agy",
+    "gemini-4-neon-medium"
    ],
    [
     "agy",
     "gemini-4-neon-high"
    ],
    [
-    "claude",
-    "fable"
+    "codex",
+    "gpt-6.2-sol"
    ]
   ],
   "large_lines": 500,
@@ -238,198 +232,198 @@
    "default": {
     "small": {
      "implementer": [
-      "claude",
-      "sonnet"
+      "agy",
+      "gemini-4-hydrogen-low"
      ],
      "verifier": [
-      "claude",
-      "opus"
+      "agy",
+      "gemini-4-neon-low"
      ]
     },
     "large": {
      "implementer": [
-      "claude",
-      "opus"
+      "agy",
+      "gemini-4-neon-low"
      ],
      "verifier": [
-      "claude",
-      "opus"
+      "agy",
+      "gemini-4-neon-low"
      ]
     }
    },
    "schema": {
     "small": {
      "implementer": [
-      "claude",
-      "sonnet"
+      "agy",
+      "gemini-4-hydrogen-low"
      ],
      "verifier": [
-      "claude",
-      "opus"
+      "agy",
+      "gemini-4-neon-low"
      ]
     },
     "large": {
      "implementer": [
-      "claude",
-      "opus"
+      "agy",
+      "gemini-4-neon-low"
      ],
      "verifier": [
-      "claude",
-      "opus"
+      "agy",
+      "gemini-4-neon-low"
      ]
     }
    },
    "instructions": {
     "small": {
      "implementer": [
-      "claude",
-      "sonnet"
+      "agy",
+      "gemini-4-hydrogen-low"
      ],
      "verifier": [
-      "claude",
-      "opus"
+      "agy",
+      "gemini-4-neon-low"
      ]
     },
     "large": {
      "implementer": [
-      "claude",
-      "opus"
+      "agy",
+      "gemini-4-neon-low"
      ],
      "verifier": [
-      "claude",
-      "opus"
+      "agy",
+      "gemini-4-neon-low"
      ]
     }
    },
    "removal": {
     "small": {
      "implementer": [
-      "claude",
-      "sonnet"
+      "agy",
+      "gemini-4-hydrogen-low"
      ],
      "verifier": [
-      "claude",
-      "opus"
+      "agy",
+      "gemini-4-neon-low"
      ]
     },
     "large": {
      "implementer": [
-      "claude",
-      "opus"
+      "agy",
+      "gemini-4-neon-low"
      ],
      "verifier": [
-      "claude",
-      "opus"
+      "agy",
+      "gemini-4-neon-low"
      ]
     }
    },
    "config": {
     "small": {
      "implementer": [
-      "claude",
-      "sonnet"
+      "agy",
+      "gemini-4-hydrogen-low"
      ],
      "verifier": [
-      "claude",
-      "opus"
+      "agy",
+      "gemini-4-neon-low"
      ]
     },
     "large": {
      "implementer": [
-      "claude",
-      "opus"
+      "agy",
+      "gemini-4-neon-low"
      ],
      "verifier": [
-      "claude",
-      "opus"
+      "agy",
+      "gemini-4-neon-low"
      ]
     }
    },
    "import": {
     "small": {
      "implementer": [
-      "claude",
-      "sonnet"
+      "agy",
+      "gemini-4-hydrogen-low"
      ],
      "verifier": [
-      "claude",
-      "opus"
+      "agy",
+      "gemini-4-neon-low"
      ]
     },
     "large": {
      "implementer": [
-      "claude",
-      "opus"
+      "agy",
+      "gemini-4-neon-low"
      ],
      "verifier": [
-      "claude",
-      "opus"
+      "agy",
+      "gemini-4-neon-low"
      ]
     }
    },
    "typescript": {
     "small": {
      "implementer": [
-      "claude",
-      "sonnet"
+      "agy",
+      "gemini-4-hydrogen-low"
      ],
      "verifier": [
-      "claude",
-      "opus"
+      "agy",
+      "gemini-4-neon-low"
      ]
     },
     "large": {
      "implementer": [
-      "claude",
-      "opus"
+      "agy",
+      "gemini-4-neon-low"
      ],
      "verifier": [
-      "claude",
-      "opus"
+      "agy",
+      "gemini-4-neon-low"
      ]
     }
    },
    "script": {
     "small": {
      "implementer": [
-      "claude",
-      "sonnet"
+      "agy",
+      "gemini-4-hydrogen-low"
      ],
      "verifier": [
-      "claude",
-      "opus"
+      "agy",
+      "gemini-4-neon-low"
      ]
     },
     "large": {
      "implementer": [
-      "claude",
-      "opus"
+      "agy",
+      "gemini-4-neon-low"
      ],
      "verifier": [
-      "claude",
-      "opus"
+      "agy",
+      "gemini-4-neon-low"
      ]
     }
    },
    "python": {
     "small": {
      "implementer": [
-      "claude",
-      "sonnet"
+      "agy",
+      "gemini-4-hydrogen-low"
      ],
      "verifier": [
-      "claude",
-      "opus"
+      "agy",
+      "gemini-4-neon-low"
      ]
     },
     "large": {
      "implementer": [
-      "claude",
-      "opus"
+      "agy",
+      "gemini-4-neon-low"
      ],
      "verifier": [
-      "claude",
-      "opus"
+      "agy",
+      "gemini-4-neon-low"
      ]
     }
    }
