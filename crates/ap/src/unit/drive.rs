@@ -10,6 +10,7 @@ use super::render::{self, Role};
 use super::scan;
 use crate::host::{Failure, Host, System, args, digest, error, fail, new_session_id};
 use crate::review::{self, DIFF_OPTIONS, GIT_SAFE};
+use crate::status::quota::{SelectedRoute, select_live_route};
 use crate::store::work::{self, Action, Id, ObjectType, actions, objects, properties, values};
 use crate::store::{self, Actor, Applied, at};
 use serde_json::{Map, Value, json};
@@ -1028,10 +1029,12 @@ pub(crate) fn github(policy: &Value) -> Result<Github, Failure> {
 /// A tier as members of an `ap run` request, its accounts by `specs/ap/policy.md` R6 (R4).
 fn tier(
     s: &mut impl System,
+    store: Option<&str>,
     u: &Value,
     which: &str,
     role: &str,
     policy: &Value,
+    implementer_kind: Option<&str>,
 ) -> Result<Value, Failure> {
     let t = &u[which];
     let (runtime, model) = (text(t, "runtime").unwrap_or_default(), text(t, "model"));
@@ -1059,10 +1062,13 @@ fn tier(
     if paths.is_empty() || paths.len() > 5 || paths.len() != list.len() {
         return Err(invalid(&format!("accounts.{key}"), "is not 1 to 5 paths"));
     }
-    let effort_str = t["effort"].as_str().unwrap_or_default();
-    let selected = crate::status::quota::select_live_route(
-        s, policy, runtime, model, effort_str, role, &paths,
-    );
+    let requested = SelectedRoute {
+        runtime: runtime.into(),
+        model: model.into(),
+        effort: t["effort"].as_str().unwrap_or_default().into(),
+        accounts: paths,
+    };
+    let selected = select_live_route(s, policy, store, role, &requested, implementer_kind)?;
     // Claude stages can resume on another account. AGY and Codex use one account per stage.
     let claude = selected.runtime == "claude";
     let mode = if claude { "auto" } else { "bypassPermissions" };
@@ -1128,8 +1134,15 @@ pub(crate) struct Checked {
 }
 /// The checks `ap unit run` makes on the unit `u` of the key `key` before any action (R2 to R4): the
 /// key, the repository, the branch, the policy's entries and the tiers. The dispatch pass
-/// (`specs/ap/work.md` R10) calls the same function, so a unit the run refuses is not started.
-pub(crate) fn checked(s: &mut impl System, key: &str, u: &Value) -> Result<Checked, Failure> {
+/// (`specs/ap/work.md` R10) calls the same function and checks bars separately (R27). The run passes
+/// the unit's kind to enforce the bars when choosing its actual implementer.
+pub(crate) fn checked(
+    s: &mut impl System,
+    store: Option<&str>,
+    key: &str,
+    u: &Value,
+    implementer_kind: Option<&str>,
+) -> Result<Checked, Failure> {
     if !key_form(key) {
         return Err(error("invalid_input", "unit"));
     }
@@ -1150,8 +1163,16 @@ pub(crate) fn checked(s: &mut impl System, key: &str, u: &Value) -> Result<Check
     let compaction = compaction(&policy);
     let github = github(&policy)?;
     let approval = approval(&policy)?;
-    let implementer = tier(s, u, "implementer", "implementer", &policy)?;
-    let verifier = tier(s, u, "verifier", "reviewer", &policy)?;
+    let implementer = tier(
+        s,
+        store,
+        u,
+        "implementer",
+        "implementer",
+        &policy,
+        implementer_kind,
+    )?;
+    let verifier = tier(s, store, u, "verifier", "reviewer", &policy, None)?;
     Ok(Checked {
         github,
         approval,
@@ -1176,7 +1197,7 @@ fn prepare(s: &mut impl System, store: Option<&str>, key: &str) -> Result<(Run, 
     }
     let u = at(store::get_of::<objects::Unit>(s, store, key), "unit")?;
     let u = u.ok_or_else(|| error("unknown_unit", "unit"))?;
-    let c = checked(s, key, &u)?;
+    let c = checked(s, store, key, &u, text(&u, "kind"))?;
     // The status needs the Lead's App; the run alone refuses its absence, before the lock (R41).
     if c.github.lead_app.is_none() {
         return Err(error("github_not_mapped", "lead_app"));
@@ -3776,6 +3797,84 @@ fn decide_as(
 #[cfg(test)]
 mod tests {
     use super::{PROTECTED_CONFIGS, PROTECTED_EXACT, PROTECTED_NAMES, PROTECTED_TREES, protected};
+    use crate::host::{Answer, Reply, System};
+    use serde_json::{Value, json};
+
+    struct RoutingStore(&'static str);
+
+    impl System for RoutingStore {
+        fn call(&mut self, program: &str, args: &[String], input: &Value, _: u64) -> Answer {
+            assert_eq!(program, "ont");
+            assert_eq!(args, ["search", "--store", "/test/routing-store"]);
+            let field = |v: Value| json!({"kind": "value", "value": v});
+            let objects = match input["object_type"].as_str() {
+                Some("finding") => {
+                    assert_eq!(
+                        input["where"]["all"],
+                        json!([{"eq": ["detector", "ap-routing"]}])
+                    );
+                    vec![
+                        json!({"id": {"native_key": "routing-bar-claude-opus-rust"}, "head": {"fields": {
+                            "detector": field(json!("ap-routing")), "state": field(json!(self.0))
+                        }}}),
+                    ]
+                }
+                Some("run") => [("sonnet-account", 0.6), ("opus-account", 0.1)]
+                    .map(|(account, used)| {
+                        let limit = json!({"window": "five_hour", "utilization": used});
+                        json!({"id": {"native_key": account}, "head": {"fields": {
+                            "account": field(json!(account)),
+                            "ended_at": field(json!("2026-01-01T00:00:00Z")),
+                            "limit": field(json!(limit.to_string()))
+                        }}})
+                    })
+                    .to_vec(),
+                _ => panic!("unexpected query: {input}"),
+            };
+            let answer = json!({"status": "ok", "result": {"basis": {"qualified": true}, "objects": objects}});
+            Ok(Reply {
+                success: true,
+                bytes: answer.to_string().into_bytes(),
+                stdout: vec![],
+            })
+        }
+    }
+
+    // spec: specs/ap/unit-run.md#R4
+    // spec: specs/ap/routing.md#R8
+    #[test]
+    fn implementer_quota_routing_skips_active_bars_for_the_units_kind() {
+        let tiers = json!({"implementer": ["claude", "sonnet"], "verifier": ["claude", "sonnet"]});
+        let policy = json!({
+            "models": {"allowed": ["sonnet", "opus"], "never": []},
+            "accounts": {"claude/sonnet": ["/sonnet-account"], "claude/opus": ["/opus-account"]},
+            "routing": {"order": [["claude", "sonnet"], ["claude", "opus"]], "large_lines": 500,
+                "map": {"default": {"small": tiers, "large": tiers}},
+                "bar": {"rate": 0.25, "window_days": 7, "min_merged": 2}},
+            "quota_routing": {"tiers": {"large": [
+                {"runtime": "claude", "model": "sonnet", "effort": "high"},
+                {"runtime": "claude", "model": "opus", "effort": "high"}
+            ]}}
+        });
+        let mut unit = json!({"kind": "rust", "implementer": {"runtime": "claude", "model": "sonnet", "effort": "high"}});
+        let select = |state, unit: &Value| {
+            super::tier(
+                &mut RoutingStore(state),
+                Some("/test/routing-store"),
+                unit,
+                "implementer",
+                "implementer",
+                &policy,
+                super::text(unit, "kind"),
+            )
+            .unwrap()
+        };
+        assert_eq!(select("open", &unit)["model"], "sonnet");
+        assert_eq!(select("planned", &unit)["account"], "/sonnet-account");
+        assert_eq!(select("closed", &unit)["model"], "opus");
+        unit["kind"] = json!("python");
+        assert_eq!(select("open", &unit)["model"], "opus");
+    }
 
     /// Every protected path of R36, and the neighbours that are not (`specs/ap/unit-run.md` R36).
     #[test]

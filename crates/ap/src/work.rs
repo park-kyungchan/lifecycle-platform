@@ -1012,7 +1012,7 @@ impl Pass {
         let Some(repository) = f["repository"].as_str().filter(|r| !r.is_empty()) else {
             return Ok(Some("no repository".into()));
         };
-        if let Err(refused) = drive::checked(s, key, f) {
+        if let Err(refused) = drive::checked(s, self.store.as_deref(), key, f, None) {
             return Ok(Some(format!("run refused: {}", refused.code)));
         }
         let mut p = json!({"unit": id("unit", key)});

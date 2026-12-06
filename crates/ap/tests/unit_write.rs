@@ -282,6 +282,37 @@ impl F {
     fn says(&mut self, answers: &[Value]) {
         self.answers = answers.iter().cloned().collect();
     }
+    fn codex_for(&self, role: &str) {
+        let account = self.t.join("codex-account");
+        std::fs::create_dir(&account).unwrap();
+        std::fs::write(
+            account.join("auth.json"),
+            r#"{"tokens":{"access_token":"synthetic"}}"#,
+        )
+        .unwrap();
+        let bin = self.t.join("bin/codex");
+        std::fs::write(&bin, "#!/bin/sh\ncat \"${0%/*}/codex-output\"\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = self.t.join("policy.json");
+        let mut policy: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        policy["models"]["allowed"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("gpt-6.2-sol"));
+        policy["accounts"][format!("codex/{role}")] = json!([account]);
+        let member = if role == "writer" {
+            "writer"
+        } else {
+            "reviews"
+        };
+        policy[member]["runtime"] = json!("codex");
+        policy[member]["model"] = json!("gpt-6.2-sol");
+        policy[member]["permission_mode"] = json!("bypassPermissions");
+        if role == "reviewer" {
+            policy[member]["account"] = json!(account);
+        }
+        std::fs::write(path, policy.to_string()).unwrap();
+    }
     fn write(&mut self) -> Result<(Value, u8), Box<Refusal>> {
         execute(self, "u1", Some(STORE))
     }
@@ -643,7 +674,7 @@ impl System for F {
             .find(|(k, _)| k == "ONT_ROLE")
             .map(|(_, v)| v.clone());
         let role = role.unwrap_or_default();
-        if role == "writer" {
+        let codex_text = if role == "writer" {
             if let Some(key) = self.amend_at_launch.take() {
                 let now = stamp(self.clock);
                 self.modify(
@@ -663,10 +694,15 @@ impl System for F {
                 .expect("a writer launch no answer was given for");
             let text = format!("{answer}\n{}\n", json!({"objective": "A second result."}));
             std::fs::write(self.t.join("bin/object"), text).unwrap();
+            answer
+                .as_str()
+                .map_or_else(|| answer.to_string(), str::to_owned)
         } else {
             let verdict = self.verdicts.pop_front().unwrap_or("accept");
             std::fs::write(self.t.join("bin/verdict"), verdict).unwrap();
-        }
+            let digest = page_digest("u1", &self.get("unit", "u1"));
+            format!("Verdict: {verdict}\nDigest: {digest}\nNo blocking finding.")
+        };
         self.roles.push(role);
         let at = argv.iter().position(|a| a == "--").unwrap();
         assert_eq!(
@@ -686,6 +722,20 @@ impl System for F {
             at = end;
         }
         self.wraps.push(wrap);
+        if argv[at + 1] == "codex" {
+            let lines = [
+                json!({"type": "thread.started", "thread_id": unit}),
+                json!({"type": "turn.started"}),
+                json!({"type": "item.completed", "item": {"type": "agent_message", "text": codex_text}}),
+                json!({"type": "turn.completed", "usage": {"input_tokens": 2, "output_tokens": 1}}),
+            ];
+            let output: Vec<String> = lines.iter().map(Value::to_string).collect();
+            std::fs::write(
+                self.t.join("bin/codex-output"),
+                format!("{}\n", output.join("\n")),
+            )
+            .unwrap();
+        }
         let child = Command::new(self.t.join("bin").join(&argv[at + 1]))
             .args(&argv[at + 2..])
             .env_clear()
@@ -1615,6 +1665,62 @@ fn r10_each_way_back_resumes_the_launch_before() {
         .unwrap()
         .to_owned();
     assert_eq!(f.prompt(2).lines().nth(1).unwrap(), report);
+}
+
+// spec: specs/ap/unit-write.md#R10
+#[test]
+fn r10_codex_writer_retries_bad_json_and_repairs_in_fresh_sessions() {
+    for repair in [false, true] {
+        let mut f = F::new();
+        f.codex_for("writer");
+        let mut amended = F::good();
+        amended["interface"] = json!("1. `widgets list` prints each widget once.");
+        if repair {
+            f.verdicts = VecDeque::from(["repair", "accept"]);
+            f.says(&[F::good(), amended]);
+        } else {
+            f.says(&[json!("unparseable amendment"), amended]);
+        }
+        let (v, status) = f.ok();
+        assert_eq!((v["end"].as_str(), status), (Some("accept"), 0), "{v}");
+        let (first, second) = (f.record(1), f.record(2));
+        assert_eq!(first["runtime"], "codex");
+        assert_eq!(second["runtime"], "codex");
+        assert!(second["resumes"].is_null(), "{second}");
+        assert_ne!(first["session"], second["session"]);
+        let retry = f.prompt(2);
+        assert!(retry.starts_with(&f.prompt(1)));
+        if repair {
+            let key = v["reviews"][0].as_str().unwrap();
+            let review = f.get("review", key);
+            let report = review["report"].as_str().unwrap();
+            assert!(
+                retry.contains(&format!("\n{report}\n\nVerdict: repair\n")),
+                "{retry}"
+            );
+        } else {
+            assert!(retry.contains("amendment_not_admitted"), "{retry}");
+        }
+    }
+}
+
+// spec: specs/ap/unit-review.md#R13
+// spec: specs/ap/run.md#R65
+#[test]
+fn codex_page_review_launches_with_limits() {
+    let mut f = F::new();
+    f.codex_for("reviewer");
+    f.says(&[F::good()]);
+    let (v, status) = f.ok();
+    assert_eq!((v["end"].as_str(), status), (Some("accept"), 0), "{v}");
+    let review = v["reviews"][0].as_str().unwrap();
+    let obj = f.get("review", review);
+    let report = obj["report"].as_str().unwrap();
+    let rec: Value =
+        serde_json::from_slice(&std::fs::read(format!("{report}.run.json")).unwrap()).unwrap();
+    assert_eq!(rec["runtime"], "codex");
+    let scratch = f.p(&format!("reviews/scratch/{review}"));
+    assert_eq!(rec["limits"]["writable"][1], scratch);
 }
 
 // spec: specs/ap/unit-write.md#R10

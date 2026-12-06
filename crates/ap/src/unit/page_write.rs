@@ -2,14 +2,16 @@
 //! `limits` with its scratch directory alone) is given the page as the Lead added it, the pages of its
 //! dependencies and the repository at `origin/main`; its one output is an amendment, refused when it
 //! names a member the Lead keeps or a path outside the write set the call read, applied by the code of
-//! `ap unit amend`, then looked at by the code of `ap unit review`. A refusal or a repair goes back to
-//! the same session, at most two launches a call (`specs/ap/unit-write.md`).
+//! `ap unit amend`, then looked at by the code of `ap unit review`. A refusal or a repair prompts a
+//! second launch (`specs/ap/unit-write.md` R10).
 use super::drive::{key_form, racing};
 use super::object::{self, Call, clone_of};
 use super::page_review::{self, stage_unit, unit_ended};
 use super::render;
 use crate::host::{Failure, Host, System, digest, error, fail, id, new_session_id};
 use crate::review::{Reading, write_set_pattern};
+use crate::run::Runtime;
+use crate::status::quota::{SelectedRoute, select_live_route};
 use crate::store;
 use serde_json::{Map, Value, json};
 use std::{
@@ -198,17 +200,18 @@ pub fn writer(policy: &Value) -> Result<Option<Writer>, Failure> {
             .map(str::to_owned)
             .ok_or_else(|| invalid(&format!("writer.{k}"), "is not a word ap run takes"))
     };
-    let runtime = match w.get("runtime") {
-        None => "claude",
-        Some(v) => v
-            .as_str()
-            .filter(|name| matches!(*name, "claude" | "agy" | "codex"))
-            .ok_or_else(|| invalid("writer.runtime", "must be claude, agy or codex"))?,
-    };
+    let runtime = Runtime::of(w.get("runtime"))
+        .ok_or_else(|| invalid("writer.runtime", "must be claude, agy or codex"))?;
     let (model, effort) = (word("model", 40)?, word("effort", 16)?);
+    if !runtime.effort_ok(&model, &effort) {
+        return Err(invalid(
+            "writer.effort",
+            "is not admitted by ap run for the runtime and model",
+        ));
+    }
     let mode = w.get("permission_mode").and_then(Value::as_str);
     let mode = mode.filter(|m| {
-        crate::run::MODES.contains(m) && (runtime == "claude" || *m == "bypassPermissions")
+        crate::run::MODES.contains(m) && (runtime == Runtime::Claude || *m == "bypassPermissions")
     });
     let permission_mode = mode
         .ok_or_else(|| invalid("writer.permission_mode", "is not a mode ap run takes"))?
@@ -260,7 +263,7 @@ pub fn writer(policy: &Value) -> Result<Option<Writer>, Failure> {
         Some(v) => Some(writer_tier(policy, v, "writer.large")?),
     };
     Ok(Some(Writer {
-        runtime: runtime.into(),
+        runtime: runtime.word().into(),
         model,
         effort,
         permission_mode,
@@ -798,15 +801,13 @@ fn call(
         Some(a) => a,
         None => accounts(&policy, &w)?,
     };
-    let selected = crate::status::quota::select_live_route(
-        s,
-        &policy,
-        &w.runtime,
-        &w.model,
-        &w.effort,
-        "writer",
-        &static_accounts,
-    );
+    let requested = SelectedRoute {
+        runtime: w.runtime.clone(),
+        model: w.model.clone(),
+        effort: w.effort.clone(),
+        accounts: static_accounts,
+    };
+    let selected = select_live_route(s, &policy, store, "writer", &requested, None)?;
     w.runtime = selected.runtime;
     w.model = selected.model;
     w.effort = selected.effort;
@@ -899,6 +900,7 @@ fn call(
             home: &home,
             wd: &wd,
             schema: &schema,
+            first_prompt: &text,
         };
         launches(s, &mut work, &stages, &bound, (&mut n, prompt), amendments)
     });
@@ -969,8 +971,18 @@ struct Stages<'a> {
     home: &'a Path,
     wd: &'a Path,
     schema: &'a Path,
+    first_prompt: &'a str,
 }
 impl Stages<'_> {
+    fn can_resume(&self, record: &Value) -> bool {
+        self.w.runtime != "codex"
+            && record["runtime"] == self.w.runtime.as_str()
+            && self
+                .accounts
+                .iter()
+                .any(|account| record["account"] == account.as_str())
+    }
+
     /// The request of `ap run` for the launch `n` with its prompt, resuming `resume` when given.
     fn request(&self, work: &Work, n: u64, prompt: &Path, resume: Option<&str>) -> Value {
         let p = |p: &Path| p.to_string_lossy().into_owned();
@@ -1013,16 +1025,15 @@ fn launches(
     let mut launched: Vec<Value> = vec![];
     let mut reviews: Vec<String> = vec![];
     let mut last_look: Option<String> = None;
-    let mut record: Option<String> = None;
+    let mut resume: Option<String> = None;
     let mut refusal = Value::Null;
     let end = loop {
-        let req = stages.request(work, *n, &prompt, record.as_deref());
+        let req = stages.request(work, *n, &prompt, resume.as_deref());
         let out = req["out"].as_str().unwrap_or_default().to_owned();
         let (rec, _) = crate::run::execute(s, &req)?;
         let this = format!("{out}.run.json");
         launched.push(json!({"n": *n, "record": this, "state": rec["state"],
             "run": rec["run_object"]["key"]}));
-        record = Some(this);
         if rec["state"] != "ok" {
             break End::Stage;
         }
@@ -1112,7 +1123,7 @@ fn launches(
                 }
             }
         };
-        // R10: the way back to the same session, two launches at most.
+        // R10: one more launch, resuming only when the stage can use the preceding record.
         let line = match &back {
             Back::Refusal(v) => {
                 refusal = json!({"code": v["code"], "field": v["field"], "detail": v["detail"]});
@@ -1131,7 +1142,10 @@ fn launches(
         }
         *n += 1;
         prompt = stages.home.join(format!("{n}.prompt.md"));
-        let mut bytes = format!("{BACK}\n{line}\n").into_bytes();
+        resume = stages.can_resume(&rec).then_some(this);
+        let original = resume.is_none().then_some(stages.first_prompt);
+        let mut bytes = original.map_or_else(Vec::new, |text| format!("{text}\n\n").into_bytes());
+        bytes.extend_from_slice(format!("{BACK}\n{line}\n").as_bytes());
         // R10: after a report's path, an empty line and the report's text, unless `ap run` would refuse
         // the prompt for its size or for naming the next launch's out file.
         if let Back::Report(_, Some(text)) = &back {
@@ -1330,5 +1344,68 @@ mod tests {
                 .unwrap()
                 .starts_with("writer.small.model")
         );
+    }
+
+    // spec: specs/ap/unit-write.md#R2
+    // spec: specs/ap/run.md#R47
+    // spec: specs/ap/run.md#R65
+    #[test]
+    fn top_level_writer_validates_effort_for_the_runtime_and_model() {
+        let policy = |runtime, model, effort| {
+            json!({"writer": {
+                "runtime": runtime, "model": model, "effort": effort, "permission_mode": "bypassPermissions"
+            }})
+        };
+        for (runtime, model, effort) in [
+            ("codex", "gpt-6.2-sol", "xhigh"),
+            ("agy", "gemini-4-neon-high", "medium"),
+            ("agy", "gemini-4-neon-max", "max"),
+        ] {
+            let error = writer(&policy(runtime, model, effort)).unwrap_err();
+            assert_eq!(
+                (error.code, error.field.as_str()),
+                ("policy_invalid", "policy")
+            );
+            assert!(error.detail.as_str().unwrap().starts_with("writer.effort"));
+        }
+        assert!(writer(&policy("codex", "gpt-6.2-sol", "high")).is_ok());
+        assert!(writer(&policy("agy", "gemini-4-hydrogen-xhigh", "xhigh")).is_ok());
+    }
+
+    // spec: specs/ap/unit-write.md#R10
+    #[test]
+    fn writer_resume_requires_a_supported_runtime_and_the_prior_account() {
+        let can_resume = |runtime, accounts: &[&str], record| {
+            let w = writer(
+                &json!({"writer": {"runtime": runtime, "model": "model-high",
+                "effort": "high", "permission_mode": "bypassPermissions"}}),
+            )
+            .unwrap()
+            .unwrap();
+            let accounts: Vec<String> = accounts.iter().map(|path| (*path).into()).collect();
+            let stages = Stages {
+                w: &w,
+                accounts: &accounts,
+                home: Path::new("/pages/unit"),
+                wd: Path::new("/pages/unit/work/1"),
+                schema: Path::new("/pages/unit/schema.json"),
+                first_prompt: "Original page",
+            };
+            stages.can_resume(&record)
+        };
+        let agy = json!({"runtime": "agy", "account": "/agy-1"});
+        assert!(can_resume("agy", &["/agy-1"], agy.clone()));
+        assert!(!can_resume("agy", &["/agy-2"], agy.clone()));
+        assert!(!can_resume("claude", &["/agy-1"], agy));
+        assert!(!can_resume(
+            "codex",
+            &["/codex-1"],
+            json!({"runtime": "codex", "account": "/codex-1"})
+        ));
+        assert!(can_resume(
+            "claude",
+            &["/claude-1", "/claude-2"],
+            json!({"runtime": "claude", "account": "/claude-2"})
+        ));
     }
 }

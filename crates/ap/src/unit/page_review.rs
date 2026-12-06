@@ -4,6 +4,7 @@
 use super::object::{self, clone_of};
 use super::render::{self, Role};
 use crate::host::{Failure, Host, System, digest, error, fail};
+use crate::status::quota::{SelectedRoute, select_live_route};
 use crate::store::work::{self, Id, actions, objects, properties, values};
 use crate::store::{self, Actor, Found, at, bad, only, shaped, sized};
 use serde_json::{Map, Value, json};
@@ -392,6 +393,30 @@ fn mapped(policy: &Value, runtime: &str, model: &str) -> Result<Option<Vec<Strin
     }
     Ok(Some(paths))
 }
+
+/// Reflect a changed quota route in the stage. A move to AGY or Codex needs its permission mode.
+fn apply_route(
+    stage: &mut Map<String, Value>,
+    requested: &SelectedRoute,
+    selected: &SelectedRoute,
+) {
+    if selected == requested || selected.accounts.is_empty() {
+        return;
+    }
+    stage.insert("runtime".into(), json!(selected.runtime));
+    stage.insert("model".into(), json!(selected.model));
+    stage.insert("effort".into(), json!(selected.effort));
+    stage.insert("account".into(), json!(selected.accounts[0]));
+    if selected.runtime != requested.runtime && matches!(selected.runtime.as_str(), "agy" | "codex")
+    {
+        stage.insert("permission_mode".into(), json!("bypassPermissions"));
+    }
+    if selected.runtime == "claude" && selected.accounts.len() > 1 {
+        stage.insert("next_accounts".into(), json!(&selected.accounts[1..]));
+    } else {
+        stage.remove("next_accounts");
+    }
+}
 fn invalid(member: &str, why: &str) -> Failure {
     fail("policy_invalid", "policy", json!(format!("{member} {why}")))
 }
@@ -693,7 +718,7 @@ fn look_at(
             }
         }
     }
-    let policy = crate::work::policy(s).ok().flatten().unwrap_or_default();
+    let policy = crate::work::policy(s)?.unwrap_or_default();
     let model_of = |stage: &Map<String, Value>| {
         stage
             .get("model")
@@ -736,7 +761,6 @@ fn look_at(
             .ok_or_else(|| bad(&format!("reviewer.{k}")))
     };
     let (mut model, mut effort) = (word("model")?, word("effort")?);
-    let mut runtime = runtime;
     // A Claude look on a mapped list of accounts (`policy.md` R6) that starts with its account moves
     // on to the rest when the first is cut, unless the request or `reviews` names them (R4); a
     // resume does not (R8).
@@ -760,35 +784,24 @@ fn look_at(
                 static_accounts.push(a.to_owned());
             }
         }
-        let selected = crate::status::quota::select_live_route(
-            s,
-            &policy,
-            &runtime,
-            &model,
-            &effort,
-            "reviewer",
-            &static_accounts,
-        );
+        let requested = SelectedRoute {
+            runtime,
+            model,
+            effort,
+            accounts: static_accounts,
+        };
+        let selected = select_live_route(s, &policy, look.store, "reviewer", &requested, None)?;
         let allowed_by_reviews = reviews
             .get("models")
             .and_then(Value::as_array)
             .is_none_or(|models| models.iter().any(|m| m == selected.model.as_str()));
         if allowed_by_reviews && !selected.accounts.is_empty() {
-            runtime = selected.runtime;
+            apply_route(&mut stage, &requested, &selected);
             model = selected.model;
             effort = selected.effort;
-            stage.insert("runtime".into(), json!(runtime));
-            stage.insert("model".into(), json!(model));
-            stage.insert("effort".into(), json!(effort));
-            stage.insert("account".into(), json!(selected.accounts[0]));
-            if runtime != "claude" {
-                stage.insert("permission_mode".into(), json!("bypassPermissions"));
-                stage.remove("next_accounts");
-            } else if selected.accounts.len() > 1 {
-                stage.insert("next_accounts".into(), json!(&selected.accounts[1..]));
-            } else {
-                stage.remove("next_accounts");
-            }
+        } else {
+            model = requested.model;
+            effort = requested.effort;
         }
     }
     if let Some(models) = reviews.get("models").and_then(Value::as_array)
@@ -976,15 +989,12 @@ fn look_at(
     if let Some((record, ..)) = &resumed {
         req["resume"] = json!({"record": record});
     }
-    // A reviewer on the Claude CLI or on `agy` runs under `limits`: it writes only its home of the
-    // launch (`specs/ap/run-limits.md` R14) and its own scratch directory, the working directory is
-    // read-only to it, and it reads outside it only a plan's clones and the earlier reports (R13).
-    if matches!(runtime.as_str(), "claude" | "agy") {
-        let scratch = look.scratch(&review).to_string_lossy().into_owned();
-        req["limits"] = json!({ "scratch": scratch });
-        if !read_only.is_empty() {
-            req["limits"]["read_only"] = json!(read_only);
-        }
+    // The reviewer writes only its launch home and scratch directory. The working directory, a
+    // plan's clones and earlier reports are read-only (R13, `specs/ap/run-limits.md` R14).
+    let scratch = look.scratch(&review);
+    req["limits"] = json!({"scratch": scratch.to_string_lossy()});
+    if !read_only.is_empty() {
+        req["limits"]["read_only"] = json!(read_only);
     }
     crate::run::admit_stage(s, &req).map_err(|f| match REVIEWER.contains(&f.field.as_str()) {
         true => fail(f.code, &format!("reviewer.{}", f.field), f.detail),
@@ -1605,4 +1615,45 @@ fn plan(
         clones,
         blocks,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // spec: specs/ap/unit-review.md#R4
+    // spec: specs/ap/policy.md#R22
+    #[test]
+    fn quota_fallback_and_same_runtime_routes_preserve_permission_mode() {
+        for runtime in ["agy", "codex"] {
+            let requested = SelectedRoute {
+                runtime: runtime.into(),
+                model: "model-high".into(),
+                effort: "high".into(),
+                accounts: vec!["/account-1".into()],
+            };
+            let mut stage = Map::from_iter([
+                ("account".into(), json!("/account-1")),
+                ("permission_mode".into(), json!("auto")),
+            ]);
+            let original = stage.clone();
+            apply_route(&mut stage, &requested, &requested);
+            assert_eq!(stage, original);
+
+            let selected = SelectedRoute {
+                accounts: vec!["/account-2".into()],
+                ..requested.clone()
+            };
+            apply_route(&mut stage, &requested, &selected);
+            assert_eq!(stage["account"], "/account-2");
+            assert_eq!(stage["permission_mode"], "auto");
+
+            let claude = SelectedRoute {
+                runtime: "claude".into(),
+                ..requested
+            };
+            apply_route(&mut stage, &claude, &selected);
+            assert_eq!(stage["permission_mode"], "bypassPermissions");
+        }
+    }
 }
