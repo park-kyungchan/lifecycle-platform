@@ -146,6 +146,8 @@ struct F {
     fetches: VecDeque<Option<&'static str>>,
     /// When the writer launches, this unit is amended by another session.
     amend_at_launch: Option<&'static str>,
+    /// When the writer launches, this unit receives a metadata-only edit from another session.
+    metadata_at_launch: Option<(&'static str, Value)>,
     /// When the writer launches, the state of `u1` becomes this one, its revision kept.
     state_at_launch: Option<&'static str>,
     /// The roles of the stages launched, in order (`writer` or `reviewer`), and the words of each launch
@@ -204,6 +206,7 @@ impl F {
             next_reviewer: None,
             fetches: VecDeque::new(),
             amend_at_launch: None,
+            metadata_at_launch: None,
             state_at_launch: None,
             roles: vec![],
             wraps: vec![],
@@ -685,6 +688,10 @@ impl System for F {
                     key,
                     json!({"objective": "Another session's objective.", "amended_at": now}),
                 );
+            }
+            if let Some((key, mut patch)) = self.metadata_at_launch.take() {
+                patch["amended_at"] = json!(stamp(self.clock));
+                self.modify("unit", key, patch);
             }
             // The state alone, at the same revision: the revision check of R8 passes, its state check not.
             if let Some(state) = self.state_at_launch.take() {
@@ -1311,13 +1318,15 @@ fn r6_the_stage_and_its_working_directory() {
         .keys()
         .map(String::as_str)
         .collect();
-    assert_eq!(members.len(), 13);
+    assert_eq!(members.len(), 12);
     assert!(members.contains("needs_write_set"));
     assert_eq!(
         schema["properties"]["needs_write_set"],
         json!({"type": "array", "items": {"type": "string"}})
     );
-    assert!(!members.contains("class") && !members.contains("notes"));
+    assert!(
+        !members.contains("objective") && !members.contains("class") && !members.contains("notes")
+    );
     // The working directory was the copy of the clone, and it is gone.
     assert!(
         f.env_of(1)
@@ -1546,13 +1555,38 @@ fn r8_the_apply_by_the_code_of_amend() {
         f.get("unit", "u1")["notes"],
         "Invented notes of the Lead.\nFable 2026-01-01T00:00Z: Reading: an invented card line."
     );
-    // Another session amended the unit while the writer ran.
+    // Another session amended a contract field of the unit while the writer ran.
     let mut f = F::new();
     f.amend_at_launch = Some("u1");
     f.says(&[F::good()]);
     let r = f.refusal();
     assert_eq!(code(&r), ("unit_changed".into(), "unit".into()));
     assert_eq!(r.after, None);
+    // A concurrent metadata-only edit (`notes` / `plan_reviewed`) bumps revision without
+    // changing `page_digest` or `plan_digest`: the writer amendment is applied cleanly.
+    let mut f = F::new();
+    f.metadata_at_launch = Some((
+        "u1",
+        json!({
+            "notes": "Invented notes of the Lead.\nFable 2026-01-01T00:00Z: Reading: an invented card line.\nLead note added concurrently.",
+            "plan_reviewed": "deadbeef"
+        }),
+    ));
+    f.says(&[F::good()]);
+    let (v, status) = f.ok();
+    assert_eq!((v["end"].as_str(), status), (Some("accept"), 0), "{v}");
+    assert_eq!(v["amendments"], 1);
+    // Attempting to mutate `objective` is refused `amendment_not_admitted` (field `objective`).
+    let mut f = F::new();
+    f.says(&[json!({"objective": "Widened objective."}), F::good()]);
+    let (v, status) = f.ok();
+    assert_eq!((v["end"].as_str(), status), (Some("accept"), 0), "{v}");
+    let back = f.prompt(2);
+    let line: Value = serde_json::from_str(back.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(
+        (&line["code"], &line["field"]),
+        (&json!("amendment_not_admitted"), &json!("objective"))
+    );
     // The unit left `draft`.
     let mut f = F::new();
     f.state_at_launch = Some("dropped");
@@ -1560,7 +1594,7 @@ fn r8_the_apply_by_the_code_of_amend() {
     assert_eq!(code(&f.refusal()), ("unit_not_draft".into(), "unit".into()));
     // A refusal of the checks of `amend` goes back with its `fields`.
     let mut f = F::new();
-    f.says(&[json!({"objective": "x".repeat(2001)}), F::good()]);
+    f.says(&[json!({"not_built": "x".repeat(1501)}), F::good()]);
     let (v, _) = f.ok();
     assert_eq!(v["end"], "accept");
     assert_eq!(v["amendments"], 1);
@@ -2030,7 +2064,7 @@ fn r13_the_frame() {
         "You are the writer of this unit's PAGE",
         "Your final message is the amendment",
         "The write set stays inside the one above",
-        "The objective is sharpened and never widened",
+        "The objective is the Lead's and never changed",
         "Every fact about the source is read now",
         "Each acceptance check you give is run",
         "shown passing on a copy of the repository",

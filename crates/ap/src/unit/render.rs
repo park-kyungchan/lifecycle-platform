@@ -88,11 +88,12 @@ pub fn page_text(
     }
     Ok((out, commit))
 }
-/// The SHA-256 of the page part as built for the reviewer, without its line `Depends on: ...`: the
-/// unit's own page properties but its dependencies, and neither its tiers nor its estimate (R34), nor its
-/// kind, its units delivered before the start and its use (R49).
+/// The SHA-256 of the unit's contract page fields (`objective`, `interface`, `invariants`, `acceptance`,
+/// `write_set`, `not_built`, `read_first`, `specs`, `class`, `lane`, `repository`, `branch`): excluding
+/// `depends_on`, tiers, `estimate_lines`, `kind`, `depends_delivered`, `use`, `notes`, `report`, and
+/// `verifier_questions` (R34, R49).
 pub fn page_digest(key: &str, u: &Value) -> String {
-    digest(part(key, u, true, false).as_bytes())
+    digest(part(key, u, false, false).as_bytes())
 }
 /// The structure of the unit's block of the plan (`specs/ap/unit.md` R52): the heading line `### <key>: ...`,
 /// the empty line, the objective and the line `Depends on:` when the unit has dependencies; without the lines
@@ -169,8 +170,9 @@ fn unit_keys<'a>(u: &'a Value, k: &str) -> Vec<&'a str> {
     let keys = u[k].as_array().into_iter().flatten();
     keys.filter_map(|d| d["native_key"].as_str()).collect()
 }
-/// The page part; its line `Depends on: ...`, its lines `Kind: ...` and `Delivered before start: ...` and
-/// its section `## Use` only when `full`, which the digest is not (R30, R34, R49).
+/// The page part; its line `Depends on: ...`, its lines `Kind: ...` and `Delivered before start: ...`,
+/// and its sections `## Use`, `## Notes`, `## Report` and `## Verifier questions` only when `full`,
+/// which `page_digest` is not (R30, R34, R49).
 fn part(key: &str, u: &Value, questions: bool, full: bool) -> String {
     let class = u["class"].as_str().unwrap_or_default();
     let lane = u["lane"].as_str().unwrap_or_default();
@@ -220,10 +222,12 @@ fn part(key: &str, u: &Value, questions: bool, full: bool) -> String {
     section(&mut out, "Write set", list(u, "write_set"));
     section(&mut out, "Read first", list(u, "read_first"));
     section(&mut out, "Specifications", list(u, "specs"));
-    section(&mut out, "Notes", body("notes"));
-    section(&mut out, "Report", body("report"));
-    if questions {
-        section(&mut out, "Verifier questions", body("verifier_questions"));
+    if full {
+        section(&mut out, "Notes", body("notes"));
+        section(&mut out, "Report", body("report"));
+        if questions {
+            section(&mut out, "Verifier questions", body("verifier_questions"));
+        }
     }
     out
 }
