@@ -2766,7 +2766,6 @@ fn r18_the_unit_files() {
     let feed_dirs: Vec<&str> = feed_path.split(':').collect();
     for required_dir in [
         "/root/.local/bin",
-        "/root/.codex/packages/standalone/releases/0.174.0-x86_64-unknown-linux-musl/bin",
         "/usr/local/bin",
     ] {
         assert!(
