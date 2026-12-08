@@ -33,7 +33,7 @@ All pointers resolve to `/root/.agents/AGENTS.md`; repair broken pointers instea
 
 | CLI | Session record | Key limits |
 | --- | --- | --- |
-| Claude Code | `~/.claude/projects/<cwd-dashes>/<session-id>.jsonl` (or `$CLAUDE_CONFIG_DIR/projects/<cwd-dashes>/<session-id>.jsonl`) | Subagents may omit project files; excluding ToolSearch loads all MCP schemas |
+| Claude Code | `~/.claude/projects/<cwd-dashes>/<session-id>.jsonl` (or under `$CLAUDE_CONFIG_DIR`) | Subagents may omit project files; excluding ToolSearch loads all MCP schemas |
 | Antigravity | `~/.gemini/antigravity-cli/conversations/<conversation-id>.db` + `brain/<id>/.system_generated/logs/transcript.jsonl` | Native include is `@[label](path)`; bare `@filename` is a reference only |
 
 Listing, body read, and application of a skill are distinct; child agents inherit no parent-activated skills. Config edits apply to new sessions only.
@@ -42,7 +42,7 @@ Listing, body read, and application of a skill are distinct; child agents inheri
 
 | CLI | Native control |
 | --- | --- |
-| Claude Code | `/autocompact <size>`, `autoCompactWindow` in `~/.claude/settings.json`, or `--autocompact <tokens>` (one launch); `CLAUDE_CODE_AUTO_COMPACT_WINDOW` overrides; `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` lowers only (section 10) |
+| Claude Code | `/autocompact <size>`, `autoCompactWindow` in `~/.claude/settings.json`, or `--autocompact <tokens>` (one launch); environment overrides: section 10 |
 | Antigravity | Automatic checkpoint near limit; `/compact [instructions]` on demand; no window flag in `agy --help` (section 11) |
 
 ## 5. MCP servers
@@ -107,7 +107,7 @@ Account dir: `~/.claude` or `CLAUDE_CONFIG_DIR`.
 
 ## 11. Antigravity CLI without a terminal UI
 
-Config dir: `~/.gemini` (multi-account profiles `/root/.agy-accounts/<acct>` override `HOME`; prefix `HOME=/root` for `gh`/`gcloud`/`rclone`).
+Config dir: `~/.gemini` (multi-account profiles: section 1).
 
 | Need | Flag / detail |
 | --- | --- |
@@ -121,7 +121,7 @@ Config dir: `~/.gemini` (multi-account profiles `/root/.agy-accounts/<acct>` ove
 ## 12. Claude Code's code mode
 
 In code-mode JS REPL turns:
-- Blocking wait: one `ap status --wait <intent>` with `--timeout` per section 2.
+- Blocking wait: one `ap status --wait <intent>` (section 2).
 - UTF-8 byte count: `unescape(encodeURIComponent(s)).length` (no `Buffer`/`TextEncoder`/`process`).
 - Stdin JSON: write a file and redirect `< file`, never `< /dev/stdin`.
 - Backslashes: store regex in a JS string and interpolate `${re}` (template literals pass `\\` verbatim).
