@@ -316,12 +316,35 @@ fn accounts(policy: &Value) -> BTreeMap<(&str, &str), Vec<&str>> {
     all
 }
 
+/// Unique configured absolute account paths for `runtime` in policy order.
+pub(crate) fn policy_runtime_accounts(policy: &Value, runtime: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (route, paths) in policy["accounts"].as_object().into_iter().flatten() {
+        let route_runtime = route.split('/').next().unwrap_or_default();
+        if route_runtime != runtime {
+            continue;
+        }
+        for path in paths
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            let normalized = path.trim_end_matches('/');
+            if Path::new(normalized).is_absolute() && !out.iter().any(|p| p == normalized) {
+                out.push(normalized.to_owned());
+            }
+        }
+    }
+    out
+}
+
 fn report(s: &mut impl System) -> Result<Value, Failure> {
     let policy = work::policy(s)?.ok_or_else(|| error("policy_absent", "policy"))?;
     Ok(report_with_store(s, &policy, None))
 }
 
-fn report_with_store(s: &mut impl System, policy: &Value, store: Option<&str>) -> Value {
+pub(crate) fn report_with_store(s: &mut impl System, policy: &Value, store: Option<&str>) -> Value {
     let configured = accounts(policy);
     let path = s
         .environment()
@@ -598,46 +621,106 @@ fn route_accounts(policy: &Value, runtime: &str, model: &str, role: &str) -> Vec
         .collect()
 }
 
-fn account_remaining(snapshot: &Value, runtime: &str, account: &str) -> Option<f64> {
+/// One routed quota window of an account.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RoutedWindow {
+    pub pool: Option<String>,
+    pub window: String,
+    pub remaining_percent: Option<f64>,
+    pub resets_at: Option<String>,
+}
+
+/// Minimum remaining percentage across an account's routed windows, its reset time, and the windows.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AccountSummary {
+    pub min_pct: f64,
+    pub resets_at: Option<String>,
+    pub windows: Vec<RoutedWindow>,
+}
+
+/// Minimum remaining percentage, winning reset time, and routed windows for `(runtime, account)`.
+/// Ties on percentage break deterministically by earliest `resets_at` (present before absent),
+/// then window name.
+pub(crate) fn account_summary(
+    snapshot: &Value,
+    runtime: &str,
+    account: &str,
+) -> Option<AccountSummary> {
     let needle = account.trim_end_matches('/');
     let row = snapshot["accounts"].as_array()?.iter().find(|r| {
         r["runtime"].as_str() == Some(runtime)
             && r["account"].as_str().map(|a| a.trim_end_matches('/')) == Some(needle)
     })?;
     let windows = row["windows"].as_array()?;
-    match runtime {
-        "agy" | "codex" => {
-            let pool = if runtime == "agy" {
-                "Gemini Models"
+    let mut routed = Vec::new();
+    let mut best: Option<(f64, Option<String>, String)> = None;
+    for w in windows {
+        let is_routed = match runtime {
+            "agy" => w["pool"].as_str() == Some("Gemini Models"),
+            "codex" => w["pool"].as_str() == Some("codex"),
+            "claude" => matches!(w["window"].as_str(), Some("five_hour" | "seven_day")),
+            _ => return None,
+        };
+        if !is_routed {
+            continue;
+        }
+        let pool = w["pool"].as_str().map(str::to_owned);
+        let window = w["window"].as_str().unwrap_or("-").to_owned();
+        let raw_pct = if w["disabled"] == true {
+            None
+        } else {
+            w["remaining_percent"].as_f64()
+        };
+        let resets_at = w["resets_at"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        routed.push(RoutedWindow {
+            pool,
+            window: window.clone(),
+            remaining_percent: raw_pct,
+            resets_at: resets_at.clone(),
+        });
+        let candidate_pct = match runtime {
+            "agy" | "codex" => Some(if w["disabled"] == true {
+                0.0
             } else {
-                "codex"
-            };
-            let mut best: Option<f64> = None;
-            for w in windows {
-                if w["pool"].as_str() == Some(pool) {
-                    let pct = if w["disabled"] == true {
-                        0.0
-                    } else {
-                        w["remaining_percent"].as_f64().unwrap_or(0.0)
-                    };
-                    best = Some(best.map_or(pct, |cur| cur.min(pct)));
+                w["remaining_percent"].as_f64().unwrap_or(0.0)
+            }),
+            "claude" => raw_pct,
+            _ => None,
+        };
+        let Some(pct) = candidate_pct else {
+            continue;
+        };
+        let beats = match &best {
+            None => true,
+            Some((best_pct, best_reset, best_window)) => match pct.total_cmp(best_pct) {
+                std::cmp::Ordering::Less => true,
+                std::cmp::Ordering::Greater => false,
+                std::cmp::Ordering::Equal => {
+                    (resets_at.is_none(), resets_at.as_deref(), window.as_str())
+                        < (
+                            best_reset.is_none(),
+                            best_reset.as_deref(),
+                            best_window.as_str(),
+                        )
                 }
-            }
-            best
+            },
+        };
+        if beats {
+            best = Some((pct, resets_at, window));
         }
-        "claude" => {
-            let mut best: Option<f64> = None;
-            for w in windows {
-                if matches!(w["window"].as_str(), Some("five_hour" | "seven_day"))
-                    && let Some(pct) = w["remaining_percent"].as_f64()
-                {
-                    best = Some(best.map_or(pct, |cur| cur.min(pct)));
-                }
-            }
-            best
-        }
-        _ => None,
     }
+    best.map(|(min_pct, resets_at, _)| AccountSummary {
+        min_pct,
+        resets_at,
+        windows: routed,
+    })
+}
+
+fn account_remaining(snapshot: &Value, runtime: &str, account: &str) -> Option<f64> {
+    account_summary(snapshot, runtime, account).map(|summary| summary.min_pct)
 }
 
 fn effort_rank(effort: &str) -> u8 {
@@ -1468,5 +1551,50 @@ mod tests {
             account_remaining(&snapshot, "codex", "/codex-a"),
             Some(72.0)
         );
+    }
+
+    // spec: specs/ap/status.md#R56
+    // spec: specs/ap/watch.md#R39
+    #[test]
+    fn account_summary_breaks_ties_deterministically_and_returns_routed_windows() {
+        // Equal min_pct breaks by earliest resets_at (Some before None), then window name.
+        let snapshot = json!({"accounts": [
+            {"runtime": "agy", "account": "/agy-a", "windows": [
+                {"pool": "Claude Models", "window": "5h", "remaining_percent": 0.0, "resets_at": "2026-12-08T19:00:00Z", "disabled": false},
+                {"pool": "Gemini Models", "window": "weekly", "remaining_percent": 50.0, "resets_at": "2026-12-12T00:00:00Z", "disabled": false},
+                {"pool": "Gemini Models", "window": "5h", "remaining_percent": 50.0, "resets_at": "2026-12-08T23:00:00Z", "disabled": false}
+            ]},
+            {"runtime": "agy", "account": "/agy-b", "windows": [
+                {"pool": "Gemini Models", "window": "weekly", "remaining_percent": 50.0, "resets_at": "2026-12-12T00:00:00Z", "disabled": false},
+                {"pool": "Gemini Models", "window": "5h", "remaining_percent": 50.0, "resets_at": "2026-12-12T00:00:00Z", "disabled": false}
+            ]},
+            {"runtime": "agy", "account": "/agy-c", "windows": [
+                {"pool": "Gemini Models", "window": "weekly", "remaining_percent": 50.0, "resets_at": null, "disabled": false},
+                {"pool": "Gemini Models", "window": "5h", "remaining_percent": 50.0, "resets_at": "2026-12-09T00:00:00Z", "disabled": false}
+            ]},
+            {"runtime": "claude", "account": "/claude-a", "windows": [
+                {"window": "seven_day_sonnet", "remaining_percent": 40.0, "resets_at": "2026-12-10T00:00:00Z"},
+                {"window": "five_hour", "remaining_percent": null, "resets_at": "2026-12-08T20:00:00Z"}
+            ]}
+        ]});
+
+        let a = account_summary(&snapshot, "agy", "/agy-a").unwrap();
+        assert_eq!(a.min_pct, 50.0);
+        assert_eq!(a.resets_at.as_deref(), Some("2026-12-08T23:00:00Z"));
+        assert_eq!(a.windows.len(), 2);
+        assert_eq!(account_remaining(&snapshot, "agy", "/agy-a"), Some(50.0));
+
+        // Same min_pct and same resets_at -> window name "5h" < "weekly".
+        let b = account_summary(&snapshot, "agy", "/agy-b").unwrap();
+        assert_eq!(b.resets_at.as_deref(), Some("2026-12-12T00:00:00Z"));
+        assert_eq!(b.windows.len(), 2);
+
+        // Some(resets_at) beats None on tie.
+        let c = account_summary(&snapshot, "agy", "/agy-c").unwrap();
+        assert_eq!(c.resets_at.as_deref(), Some("2026-12-09T00:00:00Z"));
+
+        // Claude with only seven_day_sonnet + null five_hour has no usable routed window.
+        assert_eq!(account_summary(&snapshot, "claude", "/claude-a"), None);
+        assert_eq!(account_remaining(&snapshot, "claude", "/claude-a"), None);
     }
 }

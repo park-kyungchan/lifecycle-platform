@@ -222,7 +222,7 @@ What a case record means, for the read-out (`evals/readout.py`) and any other re
 
 ## The watch
 
-`ap watch [--read-settings | --record-login --totp-file <path> [--replace]]`: `specs/ap/watch.md`; the timers, their install, the record of the login reading and the undo are in `deploy/README.md`, "The watch". The `checks` detector also monitors expiry of fine-grained stage tokens configured under `units.github.stage_tokens` (`specs/ap/watch.md` R37), passing `GH_TOKEN` only in the child environment of `gh api --include /rate_limit` and alerting within 14 days without recording token bytes.
+`ap watch [--read-settings | --feed-quota | --record-login --totp-file <path> [--replace]]`: `specs/ap/watch.md`; the timers, their install, the record of the login reading and the undo are in `deploy/README.md`, "The watch". `--feed-quota` reads live and observed account quota under `quota.lock` and updates `quota-agy`, `quota-codex` and `quota-claude` `credit_pool` rows via one `ont action batch` (`specs/ap/watch.md` R39). The `checks` detector also monitors expiry of fine-grained stage tokens configured under `units.github.stage_tokens` (`specs/ap/watch.md` R37), passing `GH_TOKEN` only in the child environment of `gh api --include /rate_limit` and alerting within 14 days without recording token bytes.
 
 ## Delivery
 

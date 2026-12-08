@@ -466,7 +466,7 @@
     }
   },
   "quota_routing": {
-    "min_remaining_percent": 12,
+    "min_remaining_percent": 15,
     "tiers": {
       "large": [
         {

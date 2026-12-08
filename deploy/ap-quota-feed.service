@@ -1,0 +1,27 @@
+[Unit]
+Description=ap watch --feed-quota: feed live runtime quota into credit_pool rows
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ap watch --feed-quota
+Nice=10
+# The quota feed's own CPU: at most 15 per cent of one CPU's time (p07-09).
+CPUQuota=15%
+TimeoutStartSec=240
+Environment=TZ=UTC
+Environment=HOME=/root
+# agy and codex directories on this host, plus system paths for ont.
+Environment=PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=ONT_ROLE=watch
+NoNewPrivileges=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+ProtectSystem=full
