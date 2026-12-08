@@ -606,18 +606,25 @@ fn account_remaining(snapshot: &Value, runtime: &str, account: &str) -> Option<f
     })?;
     let windows = row["windows"].as_array()?;
     match runtime {
-        "agy" => windows.iter().find_map(|w| {
-            (w["pool"].as_str() == Some("Gemini Models")
-                && w["window"].as_str() == Some("5h")
-                && w["disabled"] != true)
-                .then(|| w["remaining_percent"].as_f64())
-                .flatten()
-        }),
-        "codex" => windows.iter().find_map(|w| {
-            (w["pool"].as_str() == Some("codex") && w["window"].as_str() == Some("primary"))
-                .then(|| w["remaining_percent"].as_f64())
-                .flatten()
-        }),
+        "agy" | "codex" => {
+            let pool = if runtime == "agy" {
+                "Gemini Models"
+            } else {
+                "codex"
+            };
+            let mut best: Option<f64> = None;
+            for w in windows {
+                if w["pool"].as_str() == Some(pool) {
+                    let pct = if w["disabled"] == true {
+                        0.0
+                    } else {
+                        w["remaining_percent"].as_f64().unwrap_or(0.0)
+                    };
+                    best = Some(best.map_or(pct, |cur| cur.min(pct)));
+                }
+            }
+            best
+        }
         "claude" => {
             let mut best: Option<f64> = None;
             for w in windows {
@@ -1337,6 +1344,129 @@ mod tests {
                 |_| false
             ),
             requested
+        );
+    }
+
+    // spec: specs/ap/status.md#R56
+    // spec: specs/ap/policy.md#R22
+    #[test]
+    fn agy_weekly_below_min_skips_route_even_when_5h_is_healthy() {
+        let mut policy = sample_quota_policy();
+        policy["quota_routing"]["min_remaining_percent"] = json!(12);
+        let cfg = config(&policy).unwrap().unwrap();
+        let requested = SelectedRoute {
+            runtime: "agy".into(),
+            model: "gemini-4-neon-high".into(),
+            effort: "high".into(),
+            accounts: vec!["/agy-a".into()],
+        };
+        let snapshot = json!({"accounts": [
+            {"runtime": "agy", "account": "/agy-a", "windows": [
+                {"pool": "Gemini Models", "window": "5h", "remaining_percent": 99.0, "disabled": false},
+                {"pool": "Gemini Models", "window": "weekly", "remaining_percent": 0.62, "disabled": false}
+            ]},
+            {"runtime": "codex", "account": "/codex-a", "windows": [
+                {"pool": "codex", "window": "primary", "remaining_percent": 50.0},
+                {"pool": "codex", "window": "secondary", "remaining_percent": 50.0}
+            ]}
+        ]});
+        let remaining = account_remaining(&snapshot, "agy", "/agy-a").unwrap();
+        assert_eq!(remaining.floor(), 0.0);
+        assert_eq!(remaining, 0.62);
+        let selected = select_route(
+            &policy,
+            &cfg,
+            &snapshot,
+            "implementer",
+            &requested,
+            None,
+            |_| false,
+        );
+        assert_eq!(selected.runtime, "codex");
+        assert_eq!(selected.model, "gpt-6.2-sol");
+        assert_eq!(selected.accounts, vec!["/codex-a"]);
+    }
+
+    // spec: specs/ap/status.md#R56
+    // spec: specs/ap/policy.md#R22
+    #[test]
+    fn codex_secondary_window_bounds_account_remaining() {
+        let mut policy = sample_quota_policy();
+        policy["quota_routing"]["min_remaining_percent"] = json!(12);
+        let cfg = config(&policy).unwrap().unwrap();
+        let requested = SelectedRoute {
+            runtime: "codex".into(),
+            model: "gpt-6.2-sol".into(),
+            effort: "high".into(),
+            accounts: vec!["/codex-a".into()],
+        };
+        let snapshot = json!({"accounts": [
+            {"runtime": "agy", "account": "/agy-a", "windows": [
+                {"pool": "Gemini Models", "window": "5h", "remaining_percent": 40.0, "disabled": false},
+                {"pool": "Gemini Models", "window": "weekly", "remaining_percent": 40.0, "disabled": false}
+            ]},
+            {"runtime": "codex", "account": "/codex-a", "windows": [
+                {"pool": "codex", "window": "primary", "remaining_percent": 100.0},
+                {"pool": "codex", "window": "secondary", "remaining_percent": 2.0}
+            ]}
+        ]});
+        assert_eq!(account_remaining(&snapshot, "codex", "/codex-a"), Some(2.0));
+        let selected = select_route(
+            &policy,
+            &cfg,
+            &snapshot,
+            "implementer",
+            &requested,
+            None,
+            |_| false,
+        );
+        assert_eq!(selected.runtime, "agy");
+        assert_eq!(selected.accounts, vec!["/agy-a"]);
+    }
+
+    // spec: specs/ap/status.md#R56
+    #[test]
+    fn disabled_or_null_weekly_window_counts_as_zero() {
+        let disabled_snap = json!({"accounts": [
+            {"runtime": "agy", "account": "/agy-a", "windows": [
+                {"pool": "Gemini Models", "window": "5h", "remaining_percent": 99.0, "disabled": false},
+                {"pool": "Gemini Models", "window": "weekly", "remaining_percent": null, "disabled": true}
+            ]}
+        ]});
+        assert_eq!(
+            account_remaining(&disabled_snap, "agy", "/agy-a"),
+            Some(0.0)
+        );
+
+        let null_pct_snap = json!({"accounts": [
+            {"runtime": "codex", "account": "/codex-a", "windows": [
+                {"pool": "codex", "window": "primary", "remaining_percent": 99.0},
+                {"pool": "codex", "window": "secondary", "remaining_percent": null}
+            ]}
+        ]});
+        assert_eq!(
+            account_remaining(&null_pct_snap, "codex", "/codex-a"),
+            Some(0.0)
+        );
+    }
+
+    // spec: specs/ap/status.md#R56
+    #[test]
+    fn healthy_windows_take_minimum_across_pool() {
+        let snapshot = json!({"accounts": [
+            {"runtime": "agy", "account": "/agy-a", "windows": [
+                {"pool": "Gemini Models", "window": "5h", "remaining_percent": 99.0, "disabled": false},
+                {"pool": "Gemini Models", "window": "weekly", "remaining_percent": 72.0, "disabled": false}
+            ]},
+            {"runtime": "codex", "account": "/codex-a", "windows": [
+                {"pool": "codex", "window": "primary", "remaining_percent": 99.0},
+                {"pool": "codex", "window": "secondary", "remaining_percent": 72.0}
+            ]}
+        ]});
+        assert_eq!(account_remaining(&snapshot, "agy", "/agy-a"), Some(72.0));
+        assert_eq!(
+            account_remaining(&snapshot, "codex", "/codex-a"),
+            Some(72.0)
         );
     }
 }
