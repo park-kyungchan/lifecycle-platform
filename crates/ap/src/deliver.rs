@@ -1660,7 +1660,7 @@ fn marked(c: &Call) -> bool {
 }
 /// `ontology/migrate` of T from `from` to `to`: true when it exited 0, and the marker is gone.
 fn migrate(s: &mut impl System, c: &mut Call, from: u64, to: u64) -> bool {
-    let store = format!("{}/ont/ontology.sqlite", c.ont_state);
+    let store = format!("{}/ont/v2", c.ont_state);
     let ran = installer(
         s,
         c,
@@ -1709,7 +1709,7 @@ fn marker(s: &mut impl System, c: &mut Call, tip: &str) -> Step<()> {
 /// written through a temporary name and read back. A host entry that is no regular file, or any failure, ends
 /// the call `roles_install_failed` and leaves that entry as it was.
 fn roles_step(s: &mut impl System, c: &mut Call, tip: &str) -> Step<()> {
-    let dir = format!("{}/ont", c.ont_state);
+    let dir = format!("{}/ont/v2", c.ont_state);
     let path = format!("{dir}/roles.json");
     let before = file_digest(&path);
     let result = roles_result(s, c, tip, &dir);
@@ -1773,8 +1773,18 @@ fn schema_step(s: &mut impl System, c: &mut Call, tip: &str, from: u64, to: u64)
     };
     // Whether a migration is owed is read before any effect: unreadable is not "absent".
     let owed = executable(s, c, tip).ok_or_else(|| failed(json!(from)))?;
-    let backup = ont_ok(s, &["backup"]);
-    let backup = backup.and_then(|v| v["result"]["path"].as_str().map(str::to_owned));
+    let backup = ont_ok(s, &["backup"]).and_then(|v| {
+        if let Some(files) = v["result"]["files"].as_array() {
+            files
+                .iter()
+                .find(|f| f["domain"] == "work")
+                .or_else(|| files.first())
+                .and_then(|f| f["path"].as_str())
+                .map(str::to_owned)
+        } else {
+            v["result"]["path"].as_str().map(str::to_owned)
+        }
+    });
     c.rec["schema"]["backup"] = json!(backup.ok_or_else(|| failed(json!(from)))?);
     let pending = json!({"from": from, "to": to}).to_string();
     if owed && write(&format!("{}/{MARKER}", c.state), pending.as_bytes()).is_err() {

@@ -75,6 +75,57 @@ struct Cli {
     accepted_by: Option<String>,
 }
 
+impl Cli {
+    /// The `ont-sql` directory this invocation targets:
+    /// - `--sql-store DIR` always targets `DIR`.
+    /// - Without `--store` or `--sql-store`, targets `DEFAULT_STORE`
+    ///   (`/var/lib/ontology-platform/ont/v2`).
+    /// - `--store PATH` where `PATH` is an existing real directory (not a
+    ///   symbolic link) targets `PATH`, except `store convert` (which always
+    ///   reads a legacy single-file store).
+    /// - Explicit non-directory `--store PATH` stays on the legacy `ont-store`
+    ///   core (except `LEGACY_DEFAULT_STORE`, which refuses `store_format_old`).
+    fn effective_sql_dir(&self) -> Option<&Path> {
+        if let Some(dir) = &self.sql_store {
+            return Some(dir.as_path());
+        }
+        if crate::usage::resolve(&self.command)
+            .is_ok_and(|c| c == crate::usage::Command::StoreConvert)
+        {
+            return None;
+        }
+        if !self.store_given {
+            return Some(self.store.as_path());
+        }
+        if std::fs::symlink_metadata(&self.store).is_ok_and(|m| m.is_dir()) {
+            return Some(self.store.as_path());
+        }
+        None
+    }
+}
+
+/// Refuse explicit `--store` targeting the legacy default file
+/// `/var/lib/ontology-platform/ont/ontology.sqlite` for every command other
+/// than `store convert` (`specs/ont/cli.md` R15).
+fn check_legacy_default(cli: &Cli, command: crate::usage::Command) -> Result<(), Failure> {
+    if cli.store_given
+        && command != crate::usage::Command::StoreConvert
+        && crate::schema::is_legacy_default_store(&cli.store)
+    {
+        return Err(Refusal::new("store_format_old")
+            .with("field", json!("--store"))
+            .with("path", json!(cli.store.display().to_string()))
+            .with(
+                "hint",
+                json!(
+                    "Convert the legacy store with `ont --store PATH store convert DIR` and use the SQL store directory."
+                ),
+            )
+            .into());
+    }
+    Ok(())
+}
+
 fn invalid_argument(argument: &str) -> Refusal {
     let rule = match crate::usage::option(argument) {
         Some("") | None => "a command/option combination listed by ont help".to_string(),
@@ -407,9 +458,11 @@ fn check_options(cli: &Cli, command: crate::usage::Command) -> Result<(), Refusa
 fn dispatch(cli: &Cli, stdin: impl Read, ctx: &Context) -> Result<Answer, Failure> {
     let command = crate::usage::resolve(&cli.command)?;
     check_options(cli, command)?;
-    // `schema plan`, `--accepted-by` and `--markdown` need the second store
-    // core (`specs/ont/schema-plan.md` R16).
-    if cli.sql_store.is_none() {
+    check_legacy_default(cli, command)?;
+    let sql_dir = cli.effective_sql_dir();
+    // `schema plan`, `--accepted-by` and `--markdown` need the SQL store core
+    // (`specs/ont/schema-plan.md` R16).
+    if sql_dir.is_none() {
         let needs = if cli.accepted_by.is_some() {
             Some("--accepted-by")
         } else if cli.markdown {
@@ -458,7 +511,7 @@ fn dispatch(cli: &Cli, stdin: impl Read, ctx: &Context) -> Result<Answer, Failur
         .into());
     }
     use crate::usage::Command::*;
-    if let Some(dir) = &cli.sql_store {
+    if let Some(dir) = sql_dir {
         let op = match command {
             Get => Op::Get,
             Search => Op::Search,
@@ -468,6 +521,12 @@ fn dispatch(cli: &Cli, stdin: impl Read, ctx: &Context) -> Result<Answer, Failur
             Describe => Op::Describe,
             Render => return render_command(cli, stdin, ctx, Some(dir)),
             Backup => return crate::sql::backup(ctx, dir),
+            SchemaCheck => {
+                let file = Path::new(&cli.command[2]);
+                let answer = crate::schema_sql::check(file, dir)?;
+                crate::render::check_view_names_sql(file, dir)?;
+                return Ok(answer);
+            }
             SchemaPlan => {
                 let file = cli.command.get(2).ok_or_else(|| invalid_argument("FILE"))?;
                 return crate::schema_sql::plan(Path::new(file), dir);
@@ -487,6 +546,13 @@ fn dispatch(cli: &Cli, stdin: impl Read, ctx: &Context) -> Result<Answer, Failur
                 return crate::index::index_sql(
                     ctx,
                     &IndexRequest::parse(index_request(cli).to_string().as_bytes())?,
+                    dir,
+                );
+            }
+            ActionList => {
+                return crate::action::list_actions_sql(
+                    ctx,
+                    &ListActionsRequest::parse(&read_request(stdin)?)?,
                     dir,
                 );
             }
@@ -762,7 +828,12 @@ pub fn run(args: &[String], stdin: impl Read, real_uid: u32, effective_uid: u32)
     }
     // The host's default store keeps the real clock: `--now` is for a store
     // of a test or a rehearsal, so it is refused there by any spelling.
-    if cli.now.is_some() && cli.store_given && crate::schema::install_requires_commit(&cli.store) {
+    let explicit_store = if cli.store_given {
+        Some(cli.store.as_path())
+    } else {
+        cli.sql_store.as_deref()
+    };
+    if cli.now.is_some() && explicit_store.is_some_and(crate::schema::install_requires_commit) {
         return render(
             Err(Refusal::input(
                 "now_at_default_store",
@@ -822,7 +893,7 @@ pub fn run(args: &[String], stdin: impl Read, real_uid: u32, effective_uid: u32)
         // `schema plan --markdown` on the second store core: the table of
         // the plan's answer; a refusal stays the JSON line (R12).
         if cli.markdown
-            && cli.sql_store.is_some()
+            && cli.effective_sql_dir().is_some()
             && crate::usage::resolve(&cli.command)
                 .is_ok_and(|c| c == crate::usage::Command::SchemaPlan)
         {
@@ -906,8 +977,8 @@ fn render_command(
 fn capture_name<'a>(cli: &'a Cli, ctx: &Context) -> Option<crate::log::CaptureName<'a>> {
     use crate::log::CaptureName as Name;
     use crate::usage::Command::*;
-    // A call on the second store core is not captured (R29).
-    if ctx.read_only || cli.sql_store.is_some() {
+    // A call on the SQL store core is not captured (R29).
+    if ctx.read_only || cli.effective_sql_dir().is_some() {
         return None;
     }
     match crate::usage::resolve(&cli.command).ok()? {
@@ -956,6 +1027,9 @@ fn run_mcp(cli: &Cli, stdin: impl Read, read_only: bool) -> Outcome {
             0,
         );
     }
+    if let Err(failure) = check_legacy_default(cli, crate::usage::Command::Mcp) {
+        return render(Err(failure), 0);
+    }
     let client = match cli.client.as_deref() {
         None => "",
         Some(client) if crate::mcp::valid_client(client) => client,
@@ -969,8 +1043,8 @@ fn run_mcp(cli: &Cli, stdin: impl Read, read_only: bool) -> Outcome {
         read_only,
     };
     let mut out = std::io::stdout().lock();
-    let served = match &cli.sql_store {
-        // The second store core (`specs/ont/mcp.md` R21): each tool call
+    let served = match cli.effective_sql_dir() {
+        // The SQL store core (`specs/ont/mcp.md` R21): each tool call
         // opens DIR itself.
         Some(dir) => crate::mcp::serve_sql(&config, dir, std::io::BufReader::new(stdin), &mut out),
         None => crate::mcp::serve(&config, std::io::BufReader::new(stdin), &mut out),
@@ -990,6 +1064,9 @@ fn run_mcp(cli: &Cli, stdin: impl Read, read_only: bool) -> Outcome {
 fn run_serve(cli: &Cli) -> Outcome {
     if let Err(r) = check_options(cli, crate::usage::Command::Serve) {
         return render(Err(r.into()), 0);
+    }
+    if let Err(failure) = check_legacy_default(cli, crate::usage::Command::Serve) {
+        return render(Err(failure), 0);
     }
     let Some(bind_raw) = cli.bind.as_deref() else {
         return render(
@@ -1042,9 +1119,10 @@ fn run_serve(cli: &Cli) -> Outcome {
             );
         }
     };
-    // The second store core (`specs/ont/serve.md` R16): DIR opened as a
-    // read opens it (nothing created) in place of the present store.
-    let opened = match &cli.sql_store {
+    let sql_dir = cli.effective_sql_dir();
+    // The SQL store core (`specs/ont/serve.md` R16): DIR opened as a
+    // read opens it (nothing created) in place of the legacy store.
+    let opened = match sql_dir {
         Some(dir) => crate::sql::open(dir).map(drop),
         None => crate::refusal::open_store(&cli.store, false).map(drop),
     };
@@ -1066,10 +1144,14 @@ fn run_serve(cli: &Cli) -> Outcome {
     let resolver: std::sync::Arc<dyn crate::serve::PeerIdentityResolver> =
         std::sync::Arc::new(crate::serve::TailscaleWhois::new(PathBuf::from(socket_raw)));
     let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let served = match &cli.sql_store {
-        Some(dir) => {
-            crate::serve::serve_listener_sql(listener, config, dir.clone(), resolver, shutdown)
-        }
+    let served = match sql_dir {
+        Some(dir) => crate::serve::serve_listener_sql(
+            listener,
+            config,
+            dir.to_path_buf(),
+            resolver,
+            shutdown,
+        ),
         None => crate::serve::serve_listener(listener, config, resolver, shutdown),
     };
     match served {
