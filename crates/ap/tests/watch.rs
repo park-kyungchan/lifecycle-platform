@@ -2155,6 +2155,39 @@ fn r11_ap_quota_feed_is_read_once_installed() {
 
 // spec: specs/ap/watch.md#R11
 #[test]
+fn r11_a_timer_that_never_fired_is_late_from_its_activation_not_the_boot() {
+    // Host up for days; the timer was installed and activated 10 minutes ago and has not fired.
+    let mut f = F::quiet();
+    f.files
+        .insert("/proc/uptime".into(), b"760000.00 190000.00\n".to_vec());
+    let recent = shown(f.now() - 600);
+    f.show(
+        "ap-quota-feed.timer",
+        &[
+            ("LoadState", "loaded"),
+            ("ActiveState", "active"),
+            ("ActiveEnterTimestamp", recent.as_str()),
+        ],
+    );
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([]), "{v}");
+    // Three intervals and one second after its activation, still not fired: late.
+    let old = shown(f.now() - 3 * 3_600 - 1);
+    f.show(
+        "ap-quota-feed.timer",
+        &[
+            ("LoadState", "loaded"),
+            ("ActiveState", "active"),
+            ("ActiveEnterTimestamp", old.as_str()),
+        ],
+    );
+    f.at(5);
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([k("services", "timer ap-quota-feed")]));
+}
+
+// spec: specs/ap/watch.md#R11
+#[test]
 fn r11_ap_storage_check_is_read_once_installed() {
     let mut f = F::quiet();
     f.files
