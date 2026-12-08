@@ -309,7 +309,13 @@ pub(crate) fn services(s: &mut impl System, now: u64) -> Reading {
     let blocks = show(
         s,
         &units,
-        &["Id", "LoadState", "ActiveState", "LastTriggerUSec"],
+        &[
+            "Id",
+            "LoadState",
+            "ActiveState",
+            "LastTriggerUSec",
+            "ActiveEnterTimestamp",
+        ],
     )?;
     let of = |u: &str| {
         blocks
@@ -334,17 +340,22 @@ pub(crate) fn services(s: &mut impl System, now: u64) -> Reading {
         let last = timestamp(timer["LastTriggerUSec"].as_str().unwrap_or_default())?;
         let active = ["active", "activating", "deactivating", "reloading"]
             .contains(&service["ActiveState"].as_str().unwrap_or_default());
+        // A timer that never fired is measured from when it became active (its install or the
+        // boot), not from the boot alone: a timer installed today is not three intervals late.
+        let since = timestamp(timer["ActiveEnterTimestamp"].as_str().unwrap_or_default())?
+            .map_or(uptime as u64, |at| now.saturating_sub(at));
         let late = match last {
-            None => uptime as u64 > 3 * interval,
+            None => since > 3 * interval,
             Some(at) => now.saturating_sub(at) > 3 * interval && !active,
         };
         if late {
             let what =
                 format!("the timer {t} did not fire within three intervals of {interval} seconds");
             let evidence = format!(
-                "{t} LoadState={} LastTriggerUSec={}; {u} ActiveState={}; uptime {} seconds",
+                "{t} LoadState={} LastTriggerUSec={} ActiveEnterTimestamp={}; {u} ActiveState={}; uptime {} seconds",
                 word(&timer["LoadState"]),
                 word(&timer["LastTriggerUSec"]),
+                word(&timer["ActiveEnterTimestamp"]),
                 word(&service["ActiveState"]),
                 uptime as u64
             );
