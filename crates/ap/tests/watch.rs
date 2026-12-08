@@ -2155,6 +2155,38 @@ fn r11_ap_quota_feed_is_read_once_installed() {
 
 // spec: specs/ap/watch.md#R11
 #[test]
+fn r11_ap_storage_check_is_read_once_installed() {
+    let mut f = F::quiet();
+    f.files
+        .insert("/proc/uptime".into(), b"260000.00 190000.00\n".to_vec());
+    f.show(
+        "ap-storage-check.timer",
+        &[("LoadState", "loaded"), ("ActiveState", "active")],
+    );
+    let v = f.pass();
+    assert_eq!(
+        v["opened"],
+        json!([k("services", "timer ap-storage-check")])
+    );
+    // 24-hour interval (86400s): 3 intervals = 259200s.
+    f.trigger_age
+        .insert("ap-storage-check.timer".into(), 259_100);
+    f.at(5);
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([]));
+    f.trigger_age
+        .insert("ap-storage-check.timer".into(), 259_201);
+    f.at(10);
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([]), "a closed finding reopens");
+    assert_eq!(
+        v["reopened"],
+        json!([k("services", "timer ap-storage-check")])
+    );
+}
+
+// spec: specs/ap/watch.md#R11
+#[test]
 fn r11_a_timestamp_not_in_utc_makes_services_unreadable() {
     let mut f = F::quiet();
     f.trigger_age.remove("ap-deliver.timer");
@@ -2764,10 +2796,7 @@ fn r18_the_unit_files() {
         .find_map(|l| l.strip_prefix("Environment=PATH="))
         .unwrap();
     let feed_dirs: Vec<&str> = feed_path.split(':').collect();
-    for required_dir in [
-        "/root/.local/bin",
-        "/usr/local/bin",
-    ] {
+    for required_dir in ["/root/.local/bin", "/usr/local/bin"] {
         assert!(
             feed_dirs.contains(&required_dir),
             "ap-quota-feed.service PATH missing {required_dir}: {feed_path}"

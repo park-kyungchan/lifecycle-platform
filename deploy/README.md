@@ -7,6 +7,8 @@ The files of this directory make `ap deliver` run with no session in the path. T
 | `ap-deliver.service` | One run of `/usr/local/bin/ap deliver` with the host's request on stdin (`Type=oneshot`, in `agents.slice`, which holds the host's CPU and memory limits; `Nice=10`; at most an hour). `SuccessExitStatus=2`: a refusal (exit 2, nothing installed) is no failure of the unit; the exits 3, 4 and 5 fail it | `/etc/systemd/system/ap-deliver.service` |
 | `ap-deliver.timer` | Starts the service ten minutes after boot and ten minutes after each run ended | `/etc/systemd/system/ap-deliver.timer` |
 | `deliver.json` | The timer's request of this host: `repository`, `url`, `state` (`/var/lib/agent-platform/deliver`), `build_lock` (the build lock `scripts/install-ap.sh` names), `build_wait_seconds: 480` (wait up to eight minutes for that lock), `etc` (this repository itself, `park-kyungchan/lifecycle-platform`: delivery also runs `host/scripts/install-etc.sh` of the tip it delivered, which installs the host's configuration files from `host/etc/`, section "The configuration files"), and `pc` (the PC checks account `apcheck@ap-checks`, host `pc`, and target `/home/apcheck/.cargo/bin/ont`: delivery pushes the host's `ont` binary to the checks account when the PC is reachable, section "The PC checks engine"). It has no `by` and no `reason`: that is the timer's form. It has no member `engine`: every call installs the engine of `engine/` of the tip and a higher version of `ontology/work.schema.json` (section "The engine and the schema"); a request that still carries `engine` is accepted and the member ignored (`specs/ap/deliver.md` R14) | `/etc/agent-platform/deliver.json` |
+| `ap-storage-check.service` | Daily read-only run of `scripts/ap-storage-check --record /var/lib/agent-platform/storage-check.jsonl` (`Type=oneshot`, `Slice=agents.slice`, `Nice=10`, `CPUQuota=15%`, `Environment=ONT_ROLE=verifier`, R52 confinement lines) | `/etc/systemd/system/ap-storage-check.service` |
+| `ap-storage-check.timer` | Starts `ap-storage-check.service` daily at 03:20 UTC (`OnCalendar=*-*-* 03:20:00 UTC`, `Persistent=true`) | `/etc/systemd/system/ap-storage-check.timer` |
 
 The build lock is one file for every repository of the host, `/var/lib/agent-platform/build.lock`: the `check` of each repository and the installers that build (`scripts/install-ap.sh` and `engine/scripts/install-ont.sh` here) take it. The `check` of `academy-platform` also makes its fixture directory beside the lock, so a directory `edu-check.*` under `/var/lib/agent-platform` belongs to a running check of that repository and is removed when it ends.
 
@@ -80,7 +82,7 @@ Undo: an installed engine goes back with its own rollback, with the timer stoppe
 
 ## Roles
 
-Each service that runs `ap` or applies to the store has one line `Environment=ONT_ROLE=<role>` (`specs/ap/roles.md` R4): `ap-work` `dispatch`; `ap-deliver` `deliver`; `ap-watch`, `ap-watch-settings` and `ap-quota-feed` `watch`; `ap-measure-sessions` `measure`; `ont-backup.service` and `ont-serve.service` have none (`ont serve` authenticates remote peers over Tailscale and never inherits server `ONT_ROLE`). It is the role of the service's function calls and of a program it runs that is not `ap`; `ap` names its own role in each apply (R3). The roles of the grants, and `academy` (the role of the Academy's domain, for `uid:0` alone), are those of `deploy/roles.json`, `{"principals":{"ts:park-kyungchan@github":["lead"],"uid:0":[...]}}`, the file the engine reads beside the store (`/var/lib/ontology-platform/ont/roles.json`, mode 0644): without it every claimed role is refused `role_not_admitted` (`roles_file_absent`) and every apply with no role `not_granted`.
+Each service that runs `ap` or applies to the store has one line `Environment=ONT_ROLE=<role>` (`specs/ap/roles.md` R4): `ap-work` `dispatch`; `ap-deliver` `deliver`; `ap-watch`, `ap-watch-settings` and `ap-quota-feed` `watch`; `ap-measure-sessions` `measure`; `ap-storage-check` `verifier` (read-only `ont describe`); `ont-backup.service` and `ont-serve.service` have none (`ont serve` authenticates remote peers over Tailscale and never inherits server `ONT_ROLE`). It is the role of the service's function calls and of a program it runs that is not `ap`; `ap` names its own role in each apply (R3). The roles of the grants, and `academy` (the role of the Academy's domain, for `uid:0` alone), are those of `deploy/roles.json`, `{"principals":{"ts:park-kyungchan@github":["lead"],"uid:0":[...]}}`, the file the engine reads beside the store (`/var/lib/ontology-platform/ont/roles.json`, mode 0644): without it every claimed role is refused `role_not_admitted` (`roles_file_absent`) and every apply with no role `not_granted`.
 
 A call of `ap deliver` installs a moving engine before running the roles step (`specs/ap/deliver.md` R42, R67, R58), so forward-only `roles.json` forms (such as `ts:` principals) wait until the new engine is installed and never brick an older engine; in that engine-move call the record's `roles` is `null` (R59). When the engine already names the tree id of `engine/` of the tip, `ap deliver` compares the blob `deploy/roles.json` of the tip with the host's file after the marker and before the schema and the pair (R58): equal bytes are `same`, a differing regular file is kept beside it as `roles.json.before-<12 hex>` and the tip's bytes are written (`written`), no blob at the tip is `absent`, and an entry that is not a regular file, or any failure, ends the call `roles_install_failed` (exit 4, `detail` `{"path"}`) with neither schema nor pair installed. The record's member `roles` is `{"before", "after", "result"}`. A change of the host's roles file by hand is put back only by the next merge's delivery (deliver.md R39, R58): the call that ends `current` does not look at it. No rollback of it is built: from the kept copy by hand (`install -m 0644 roles.json.before-<12 hex> roles.json` in that directory, read back by `sha256sum`).
 
@@ -336,6 +338,17 @@ systemctl is-active ont-backup.service       # until it answers inactive or fail
 ```
 
 The script, `/etc/agent-platform/backup.json`, the public key file, the state directory and the files already on the remote stay; remove the last three by hand when no run will happen again.
+
+## Storage telemetry
+
+`scripts/ap-storage-check` inspects the SQLite stores, `ont --sql-store <store> describe` byte size (`describe_bytes`), and the vector corpus read-only against ADR-001 Stage 3 thresholds; with `--record <path>` it appends one compact JSON line per run to the JSONL time series (created mode `0644`, never rewriting earlier lines). `ap-storage-check.timer` starts `ap-storage-check.service` daily at `03:20:00 UTC` (`Persistent=true`); `ap deliver` installs and enables both (`specs/ap/deliver.md` R48 to R50).
+
+```sh
+systemctl is-enabled ap-storage-check.timer
+tail -n 1 /var/lib/agent-platform/storage-check.jsonl | python3 -m json.tool
+```
+
+Undo: `systemctl disable --now ap-storage-check.timer`; the unit files and `/var/lib/agent-platform/storage-check.jsonl` stay.
 
 ## The CPU quota
 

@@ -266,6 +266,7 @@ fn every_service_names_its_role() {
         ("ap-watch-settings", "watch"),
         ("ap-quota-feed", "watch"),
         ("ap-measure-sessions", "measure"),
+        ("ap-storage-check", "verifier"),
     ]);
     let mut seen = BTreeSet::new();
     for entry in fs::read_dir(repo("deploy")).unwrap() {

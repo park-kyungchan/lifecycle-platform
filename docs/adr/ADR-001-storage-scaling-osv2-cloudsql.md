@@ -53,7 +53,7 @@ Palantir's Object Storage v2 architecture (`overview.md:17-33,68-71,94-114`) sep
    - Optional `--upload-gcs <bucket>` offloads verified archives to GCS (or 30TB Drive workflow via `ap-drive`).
    - Pruning deletes archived rows and runs `PRAGMA wal_checkpoint(TRUNCATE); VACUUM;` **only** when `--prune --confirm` are both passed **and** on-disk `.jsonl.gz` decompression + SHA-256 checksum verification succeed **and** `PRAGMA foreign_key_check` passes cleanly. **`heads` is never modified or pruned.**
 3. **Stage 3 Trigger Telemetry (`scripts/ap-storage-check`):**
-   - Inspects domain SQLite files (`/var/lib/ontology-platform/ont/v2/*.sqlite`) and vector corpus (`/var/lib/agent-platform/corpus-vectors.sqlite`) read-only, reporting sizes, `heads`/`history`/`action_log` row counts, `idx_ont_*` counts, vector chunk counts, and Stage 3 trigger status (`status: "ok" | "warn"`, `stage3_triggers: [...]`).
+   - Inspects domain SQLite files (`/var/lib/ontology-platform/ont/v2/*.sqlite`), `ont --sql-store <store> describe` payload size (`describe_bytes`), and vector corpus (`/var/lib/agent-platform/corpus-vectors.sqlite`) read-only, reporting sizes, `heads`/`history`/`action_log` row counts, `idx_ont_*` counts, vector chunk counts, `describe_bytes`, and Stage 3 trigger status (`status: "ok" | "warn"`, `stage3_triggers: [...]`), with optional `--record <path>` JSONL time-series append.
 
 ### Stage 2 (Immediate — Palantir Object Data Funnel in `ont serve`)
 
@@ -100,10 +100,11 @@ Migration to **Google Cloud SQL (PostgreSQL 16+) + `pgvector`** (or AlloyDB if >
 | **Active/Total Heads** | `heads >= 50,000` | `scripts/ap-storage-check` (`SELECT COUNT(*) FROM heads`) |
 | **Database Size** | `db_size >= 500 MiB` | `scripts/ap-storage-check` (SQLite file + WAL size per DB) |
 | **Vector Corpus Size** | `vector_chunks >= 150,000` | `scripts/ap-storage-check` (`SELECT COUNT(*) FROM chunks` in `corpus-vectors.sqlite`) |
+| **Describe Payload Size** | `describe_bytes >= 235,930` (90% of 262,144 MCP limit) | `scripts/ap-storage-check` (`echo '{}' \| ont --sql-store <store> describe` stdout bytes) |
 | **Write Contention** | `store_busy >= 5 / week` | `ont serve` / `action_log` refusal telemetry |
 | **Deployment Topology** | `multi_host_active_write = true` | Architectural requirement (active-active writers on >=2 hosts) |
 
-Below all five thresholds, Stages 1 + 2 provide fast indexed reads, serialized conflict-free HTTP writes, bounded disk growth via 90-day cold archiving, and zero added cloud database operational cost.
+Below all six thresholds, Stages 1 + 2 provide fast indexed reads, serialized conflict-free HTTP writes, bounded disk growth via 90-day cold archiving, and zero added cloud database operational cost.
 
 ## 7. Consequences
 

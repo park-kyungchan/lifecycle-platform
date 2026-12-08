@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -349,6 +350,141 @@ class StorageScalingTests(unittest.TestCase):
             self.assertEqual(mdata["status"], "ok")
             self.assertFalse(mdata["vectors"]["present"])
             self.assertEqual(mdata["totals"]["vector_chunks"], 0)
+
+    def test_storage_check_describe_bytes_and_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store_dir = root / "ont"
+            store_dir.mkdir()
+            create_ont_store(store_dir / "work.sqlite")
+            vectors_db = root / "missing-vectors.sqlite"
+            record_file = root / "logs" / "storage-check.jsonl"
+
+            fake_ont = root / "fake-ont"
+            stdin_capture = root / "ont-stdin.txt"
+            argv_capture = root / "ont-argv.txt"
+            prefix = '{"status":"ok","result":{"domains":["work"]}}'
+            payload = prefix + (" " * (100 - len(prefix) - 1)) + "\n"
+            self.assertEqual(len(payload.encode("utf-8")), 100)
+            fake_ont.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                f"open({str(argv_capture)!r}, 'w').write(' '.join(sys.argv[1:]))\n"
+                f"open({str(stdin_capture)!r}, 'w').write(sys.stdin.read())\n"
+                f"sys.stdout.write({payload!r})\n",
+                encoding="utf-8",
+            )
+            fake_ont.chmod(0o755)
+
+            # 1. Below threshold without --record -> ok, no file written.
+            ok_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(CHECK_BIN),
+                    "--store-dir",
+                    str(store_dir),
+                    "--vectors-db",
+                    str(vectors_db),
+                    "--ont",
+                    str(fake_ont),
+                    "--max-describe-bytes",
+                    "101",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
+            ok_data = json.loads(ok_proc.stdout)
+            self.assertEqual(ok_data["status"], "ok")
+            self.assertEqual(ok_data["stage3_triggers"], [])
+            self.assertEqual(ok_data["totals"]["describe_bytes"], 100)
+            self.assertEqual(ok_data["describe"], {"describe_bytes": 100, "cause": None})
+            self.assertEqual(ok_data["thresholds"]["describe_bytes"], 101)
+            self.assertEqual(argv_capture.read_text(encoding="utf-8"), f"--sql-store {store_dir} describe")
+            self.assertEqual(stdin_capture.read_text(encoding="utf-8"), "{}")
+            self.assertFalse(record_file.exists())
+
+            # 2. At threshold + --record -> warn (exit 1 with --fail-on-warn), creates 0644 JSONL line.
+            warn_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(CHECK_BIN),
+                    "--store-dir",
+                    str(store_dir),
+                    "--vectors-db",
+                    str(vectors_db),
+                    "--ont",
+                    str(fake_ont),
+                    "--max-describe-bytes",
+                    "100",
+                    "--record",
+                    str(record_file),
+                    "--fail-on-warn",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(warn_proc.returncode, 1, warn_proc.stdout + warn_proc.stderr)
+            warn_data = json.loads(warn_proc.stdout)
+            self.assertEqual(warn_data["status"], "warn")
+            self.assertEqual(
+                warn_data["stage3_triggers"],
+                [
+                    {
+                        "metric": "describe_bytes",
+                        "target": "all_domains",
+                        "value": 100,
+                        "threshold": 100,
+                    }
+                ],
+            )
+            self.assertTrue(record_file.is_file())
+            self.assertEqual(stat.S_IMODE(record_file.stat().st_mode), 0o644)
+            lines1 = record_file.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines1), 1)
+            self.assertEqual(json.loads(lines1[0]), warn_data)
+
+            # 3. Failing ont -> describe_bytes is null with cause, no trigger, --record appends 2nd line keeping 1st.
+            failing_ont = root / "fail-ont"
+            failing_ont.write_text(
+                "#!/bin/sh\necho 'store_unreadable' >&2\nexit 2\n",
+                encoding="utf-8",
+            )
+            failing_ont.chmod(0o755)
+            fail_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(CHECK_BIN),
+                    "--store-dir",
+                    str(store_dir),
+                    "--vectors-db",
+                    str(vectors_db),
+                    "--ont",
+                    str(failing_ont),
+                    "--max-describe-bytes",
+                    "100",
+                    "--record",
+                    str(record_file),
+                    "--fail-on-warn",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(fail_proc.returncode, 0, fail_proc.stdout + fail_proc.stderr)
+            fail_data = json.loads(fail_proc.stdout)
+            self.assertEqual(fail_data["status"], "ok")
+            self.assertEqual(fail_data["stage3_triggers"], [])
+            self.assertIsNone(fail_data["totals"]["describe_bytes"])
+            self.assertIsNone(fail_data["describe"]["describe_bytes"])
+            self.assertIn("exit 2", fail_data["describe"]["cause"])
+
+            lines2 = record_file.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines2), 2)
+            self.assertEqual(lines2[0], lines1[0])
+            self.assertEqual(json.loads(lines2[1]), fail_data)
 
 
 if __name__ == "__main__":
