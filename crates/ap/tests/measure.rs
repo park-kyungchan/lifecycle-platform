@@ -1069,7 +1069,7 @@ fn r6_a_second_pass_applies_nothing_new_and_a_run_it_reads_nothing_of_is_unchang
     let first = bed.pass(&mut f, "2026-11-18");
     assert_eq!(
         first["runs"],
-        json!({"recorded": 1, "extended": 0, "measured": 1, "unchanged": 2})
+        json!({"recorded": 1, "extended": 0, "measured": 1, "unchanged": 3})
     );
     let made = f.run_of("session", "s-new");
     let base = &hex("claude:s-new:")[..32];
@@ -1089,7 +1089,7 @@ fn r6_a_second_pass_applies_nothing_new_and_a_run_it_reads_nothing_of_is_unchang
     let second = bed.pass(&mut f, "2026-11-18");
     assert_eq!(
         second["runs"],
-        json!({"recorded": 0, "extended": 0, "measured": 0, "unchanged": 3})
+        json!({"recorded": 0, "extended": 0, "measured": 0, "unchanged": 4})
     );
     assert_eq!(f.objects, before);
     assert!(
@@ -1104,7 +1104,7 @@ fn r6_a_second_pass_applies_nothing_new_and_a_run_it_reads_nothing_of_is_unchang
     assert_eq!(searches.len(), 2, "one search of run a pass");
     assert_eq!(
         searches[0].1["where"],
-        json!({"all": [{"eq": ["runtime", "claude"]}]})
+        json!({"all": [{"in": ["runtime", ["claude", "agy", "codex"]]}]})
     );
 }
 
@@ -3079,10 +3079,17 @@ fn ap_workspace_root_parametrizes_measure_sessions_defaults() {
         "2026-11-18T10:00:01Z",
     );
     // No `--work-root` or `--platforms-root`: defaults come from `AP_WORKSPACE_ROOT`!
-    let args: Vec<OsString> = ["sessions", "--since", "2026-11-18"]
-        .into_iter()
-        .map(OsString::from)
-        .collect();
+    // Pass `--stage-dir` so the test never reads the real host's `/var/lib/agent-platform/*`.
+    let args: Vec<OsString> = [
+        "sessions",
+        "--since",
+        "2026-11-18",
+        "--stage-dir",
+        &bed.dir.path("units"),
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
     let (v, status) = measure::run(&mut f, &args).unwrap();
     assert_eq!(status, 0, "{v}");
     assert_eq!(v["files"]["read"], 1, "{v}");
@@ -3320,18 +3327,18 @@ fn sessions_pass_reads_runs_by_a_thousand_halving() {
     assert_eq!(line, want);
     assert_eq!(line["failed"], json!({}));
     assert_eq!(f.runs(), base.runs());
-    // The runs of the runtime are read with their filter from 1,000 a page, halved down to 1.
+    // The runs of the measured runtimes are read with their filter from 1,000 a page, halved down to 1.
     let reads = f.reads("run", true);
     assert_eq!(
         reads[0].0,
-        json!({"object_type": "run", "where": {"all": [{"eq": ["runtime", "claude"]}]}, "limit": 1000})
+        json!({"object_type": "run", "where": {"all": [{"in": ["runtime", ["claude", "agy", "codex"]]}]}, "limit": 1000})
     );
     let limits: Vec<u64> = reads
         .iter()
         .map(|(b, _)| b["limit"].as_u64().unwrap())
         .collect();
     let mut want_limits = HALVED[..9].to_vec();
-    want_limits.extend([1, 1]);
+    want_limits.extend([1, 1, 1]);
     assert_eq!(limits, want_limits);
     // Its intents keep their page of 15.
     assert!((f.reads("intent", false).iter()).all(|(b, _)| b["limit"] == 15));
@@ -3348,4 +3355,196 @@ fn sessions_pass_reads_runs_by_a_thousand_halving() {
         ("store_answer_unqualified", 3)
     );
     assert!(g.applies().is_empty());
+}
+
+// spec: specs/ap/measure.md#R2
+// spec: specs/ap/measure.md#R3
+// spec: specs/ap/measure.md#R6
+#[test]
+fn multi_runtime_and_pages_run_json_are_measured_directly() {
+    assert!(
+        measure::STAGE_DIRS.contains(&"/var/lib/agent-platform/pages"),
+        "default stage dirs include pages/"
+    );
+    let bed = Bed::new();
+    std::fs::create_dir_all(bed.dir.at("pages")).unwrap();
+    let mut f = Fake::new(&bed.dir);
+    let elsewhere = bed.dir.path("elsewhere");
+
+    let write_stage = |rel: &str, body: Value| -> String {
+        let path = bed.dir.at(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, body.to_string()).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+
+    // 1. Existing AGY implementer run in units/ with tokens -> measured directly via .run.json.
+    let agy_rec = write_stage(
+        "units/u-agy/1.implementer.md.run.json",
+        json!({
+            "role": "implementer",
+            "runtime": "agy",
+            "model": "gemini-4-neon-high",
+            "account": "/root/.agy-accounts/c",
+            "session": "agy-conv-1",
+            "cwd": elsewhere,
+            "start": "2026-11-18T09:00:00Z",
+            "end": "2026-11-18T09:15:00Z",
+            "state": "ok",
+            "turns": 4,
+            "tokens": {"input": 100_000, "output": 10_000, "cache_read": 200_000, "cache_creation": 0}
+        }),
+    );
+    f.put(
+        "run",
+        "run-agy-1",
+        json!({
+            "role": "implementer", "runtime": "agy", "model": "gemini-4-neon-high",
+            "status": "closed", "state": "ok",
+            "started_at": "2026-11-18T09:00:00Z", "ended_at": "2026-11-18T09:15:00Z",
+            "record": agy_rec, "session": "agy-conv-1"
+        }),
+    );
+
+    // 2. Existing Codex verifier run in units/ (even with null session) -> measured directly via .run.json.
+    let codex_rec = write_stage(
+        "units/u-codex/2.verifier.md.run.json",
+        json!({
+            "role": "verifier",
+            "runtime": "codex",
+            "model": "gpt-6.2-sol",
+            "account": "/root/.codex-accounts/a",
+            "session": null,
+            "cwd": elsewhere,
+            "start": "2026-11-18T10:00:00Z",
+            "end": "2026-11-18T10:20:00Z",
+            "state": "ok",
+            "turns": 2,
+            "tokens": {"input": 50_000, "output": 5_000, "cache_read": 100_000, "cache_creation": 20_000}
+        }),
+    );
+    f.put(
+        "run",
+        "run-codex-1",
+        json!({
+            "role": "verifier", "runtime": "codex", "model": "gpt-6.2-sol",
+            "status": "closed", "state": "ok",
+            "started_at": "2026-11-18T10:00:00Z", "ended_at": "2026-11-18T10:20:00Z",
+            "record": codex_rec
+        }),
+    );
+
+    // 3. Unrecorded AGY writer run under pages/ -> discovered, recorded, and measured.
+    let writer_rec = write_stage(
+        "pages/u-page/1.amend.json.run.json",
+        json!({
+            "role": "writer",
+            "runtime": "agy",
+            "model": "gemini-4-hydrogen-medium",
+            "account": "/root/.agy-accounts/b",
+            "session": "agy-writer-1",
+            "cwd": elsewhere,
+            "start": "2026-11-18T11:00:00Z",
+            "end": "2026-11-18T11:05:00Z",
+            "state": "ok",
+            "turns": 3,
+            "tokens": {"input": 80_000, "output": 4_000, "cache_read": 0, "cache_creation": 0}
+        }),
+    );
+
+    // 4. Existing Claude stage run without a local JSONL transcript -> measured via .run.json.
+    let claude_no_jsonl = write_stage(
+        "pages/u-claude/1.amend.json.run.json",
+        json!({
+            "role": "writer",
+            "runtime": "claude",
+            "model": OPUS,
+            "account": "/root/.claude-a",
+            "session": "claude-no-jsonl",
+            "cwd": elsewhere,
+            "start": "2026-11-18T12:00:00Z",
+            "end": "2026-11-18T12:10:00Z",
+            "state": "ok",
+            "turns": 2,
+            "tokens": {"input": 10_000, "output": 2_000, "cache_read": 0, "cache_creation": 0}
+        }),
+    );
+    f.put(
+        "run",
+        "run-claude-no-jsonl",
+        json!({
+            "role": "writer", "runtime": "claude", "model": OPUS,
+            "status": "closed", "state": "ok",
+            "started_at": "2026-11-18T12:00:00Z", "ended_at": "2026-11-18T12:10:00Z",
+            "record": claude_no_jsonl, "session": "claude-no-jsonl"
+        }),
+    );
+
+    // 5. Still-running stage and academy dir under pages/ -> neither measured nor recorded.
+    write_stage(
+        "pages/u-live/1.amend.json.run.json",
+        json!({
+            "role": "writer", "runtime": "agy", "model": "gemini-4-neon-high",
+            "session": "agy-running", "cwd": elsewhere,
+            "start": "2026-11-18T12:30:00Z", "end": null, "state": "running",
+            "tokens": {"input": 1000, "output": 100, "cache_read": 0, "cache_creation": 0}
+        }),
+    );
+    write_stage(
+        "pages/edu-secret/1.amend.json.run.json",
+        json!({
+            "role": "writer", "runtime": "agy", "model": "gemini-4-neon-high",
+            "session": "edu-skip", "cwd": elsewhere,
+            "start": "2026-11-18T12:30:00Z", "end": "2026-11-18T12:31:00Z", "state": "ok",
+            "tokens": {"input": 1000, "output": 100, "cache_read": 0, "cache_creation": 0}
+        }),
+    );
+
+    let mut args = bed.args("2026-11-18");
+    args.extend(["--stage-dir", &bed.dir.path("pages")].map(OsString::from));
+    let (line, status) = measure::run(&mut f, &args).unwrap();
+    assert_eq!(status, 0, "{line}");
+    assert_eq!(line["files"]["skipped_academy"], 1);
+    assert_eq!(line["runs"]["recorded"], 1);
+    assert_eq!(line["runs"]["measured"], 4);
+
+    // Verify AGY implementer cost: 100k*2.5 + 10k*15 + 200k*0.25 = 250_000 + 150_000 + 50_000 = 450_000 micros.
+    let agy = f.run_of("record", &agy_rec);
+    assert!(agy["measured_at"].is_string());
+    assert_eq!(day(&agy, "2026-11-18")["messages"], 4);
+    assert_eq!(day(&agy, "2026-11-18")["usd_micros"], 450_000);
+
+    // Verify Codex verifier cost: 50k*2 + 5k*10 + 100k*0.1 + 20k*2.5 = 100_000 + 50_000 + 10_000 + 50_000 = 210_000 micros.
+    let codex = f.run_of("record", &codex_rec);
+    assert!(codex["measured_at"].is_string());
+    assert_eq!(day(&codex, "2026-11-18")["messages"], 2);
+    assert_eq!(day(&codex, "2026-11-18")["usd_micros"], 210_000);
+
+    // Verify pages/ writer run recorded with runtime=agy, account=b, cost: 80k*1.25 + 4k*10 = 140_000 micros.
+    let writer = f.run_of("record", &writer_rec);
+    assert_eq!(writer["runtime"], "agy");
+    assert_eq!(writer["role"], "writer");
+    assert_eq!(writer["model"], "gemini-4-hydrogen-medium");
+    assert_eq!(writer["account"], "b");
+    assert_eq!(writer["uses"], oid("account", "b"));
+    assert_eq!(writer["input_tokens"], 80_000);
+    assert_eq!(writer["output_tokens"], 4_000);
+    assert_eq!(day(&writer, "2026-11-18")["messages"], 3);
+    assert_eq!(day(&writer, "2026-11-18")["usd_micros"], 140_000);
+
+    // Verify Claude stage without JSONL measured directly: 10k*4 + 2k*20 = 80_000 micros.
+    let claude = f.run_of("record", &claude_no_jsonl);
+    assert!(claude["measured_at"].is_string());
+    assert_eq!(day(&claude, "2026-11-18")["messages"], 2);
+    assert_eq!(day(&claude, "2026-11-18")["usd_micros"], 80_000);
+
+    // Verify running stage and academy dir were skipped.
+    assert!(f.runs().iter().all(|(_, r)| r["session"] != "agy-running"));
+    assert!(f.runs().iter().all(|(_, r)| r["session"] != "edu-skip"));
+
+    // Idempotency: second pass applies nothing new.
+    let (second, status) = measure::run(&mut f, &args).unwrap();
+    assert_eq!(status, 0);
+    assert_eq!(second["runs"]["recorded"], 0);
+    assert_eq!(second["runs"]["measured"], 0);
 }

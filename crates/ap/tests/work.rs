@@ -1919,12 +1919,13 @@ fn iid(key: &str) -> Value {
 }
 impl W {
     /// A draft unit of the lane `objective` of the intent `intent`, added at second `at`, with
-    /// dependencies `deps` and the write set `ws`.
+    /// dependencies `deps` and the write set `ws`. Defaults to `kind: "schema"` (High risk) so
+    /// writer-dispatch tests exercise `ap unit write` launching; lean-pipeline tests override `kind`/`class`.
     fn draft(&mut self, key: &str, intent: &str, at: u32, deps: &[&str], ws: &[&str]) {
         let deps: Vec<Value> = deps.iter().map(|d| uid(d)).collect();
         self.put(
             key,
-            json!({"lane": "objective", "class": "contract", "intent": iid(intent),
+            json!({"lane": "objective", "class": "contract", "kind": "schema", "intent": iid(intent),
             "objective": format!("invented {key}"), "repository": "o/r", "write_set": ws,
             "state": "draft", "added_at": format!("2026-11-18T10:00:{at:02}Z"), "depends_on": deps}),
         );
@@ -2493,6 +2494,67 @@ fn r25_the_member_pages_only_in_a_pass_of_the_writers() {
     assert_eq!(
         tree(&w.dir.join("pages")),
         BTreeSet::from(["c1/".to_owned(), "c1/started".to_owned()])
+    );
+}
+
+// spec: specs/ap/work.md#R24
+#[test]
+fn r24_lean_pipeline_auto_launches_page_writer_only_for_high_risk_drafts() {
+    let mut w = W::new();
+    let dir = w.p("pages");
+    let units_dir = w.p("units");
+    w.policy_with(json!({
+        "units": {
+            "directory": units_dir,
+            "approval": {
+                "contract": "verifier",
+                "guarded": ["ontology/**", "deploy/**"],
+                "sample": 10
+            }
+        },
+        "writer": {"model": "opus", "effort": "high", "permission_mode": "auto", "directory": dir},
+        "work": {"prefix": PREFIX, "slice": SLICE, "page_prefix": PAGES, "pages": 8}
+    }));
+    // Low-risk plain draft -> skipped.
+    w.draft("low-plain", "i1", 1, &[], &["crates/ap/src/a.rs"]);
+    w.set(
+        "low-plain",
+        json!({"class": "plain", "kind": "rust", "estimate_lines": 100}),
+    );
+    // Low-risk docs contract draft -> skipped.
+    w.draft("low-docs", "i1", 2, &[], &["docs/guide.md"]);
+    w.set("low-docs", json!({"kind": "docs", "estimate_lines": 120}));
+    // Medium-risk standard code contract draft -> skipped.
+    w.draft("med-rust", "i1", 3, &[], &["crates/ap/src/work.rs"]);
+    w.set("med-rust", json!({"kind": "rust", "estimate_lines": 250}));
+    // High-risk by kind ("security") -> launched.
+    w.draft("high-kind", "i1", 4, &[], &["crates/ap/src/auth.rs"]);
+    w.set("high-kind", json!({"kind": "security"}));
+    // High-risk by class ("effect") -> launched.
+    w.draft("high-effect", "i1", 5, &[], &["scripts/run.sh"]);
+    w.set("high-effect", json!({"class": "effect", "kind": "script"}));
+    // High-risk by guarded pattern ("ontology/**") -> launched.
+    w.draft("high-guarded", "i1", 6, &[], &["ontology/work.schema.json"]);
+    w.set(
+        "high-guarded",
+        json!({"kind": "rust", "estimate_lines": 40}),
+    );
+
+    let v = w.ok();
+    let p = &v["pages"];
+    assert_eq!(
+        keys(&p["started"]),
+        ["high-kind", "high-effect", "high-guarded"]
+    );
+    assert_eq!(p["waiting"], json!([]));
+    assert_eq!(p["not_restarted"], json!([]));
+    assert_eq!(
+        writes(&w),
+        [
+            "unit write high-kind",
+            "unit write high-effect",
+            "unit write high-guarded"
+        ]
     );
 }
 

@@ -1636,15 +1636,25 @@ fn r8_a_repair_look_resumes_the_session_in_the_same_directory_three_times_at_mos
     f.amend("u1");
     let (third, _) = f.ok(&resume(&f, &second["review"]));
     assert_eq!(third["session"], first["session"]);
-    // A fourth look of the session.
+    // A fourth look of the session: without `again`, refused by `review_round_cap` (R34);
+    // with `again`, reaches `resume_limit` (R8).
     f.tick(5);
     f.amend("u1");
     let e = f.refusal(&resume(&f, &third["review"]));
     assert_eq!(
         (code(&e), e.after),
+        (("review_round_cap".into(), "unit".into()), None)
+    );
+    let mut r4 = resume(&f, &third["review"]);
+    r4["again"] = json!("override cap to test session resume_limit");
+    let e = f.refusal(&r4);
+    assert_eq!(
+        (code(&e), e.after),
         (("resume_limit".into(), "resume".into()), None)
     );
-    let e = f.refusal(&resume(&f, &json!("no-such-review")));
+    let mut r_bad = resume(&f, &json!("no-such-review"));
+    r_bad["again"] = json!("override cap to test resume_not_possible");
+    let e = f.refusal(&r_bad);
     assert_eq!(code(&e), ("resume_not_possible".into(), "resume".into()));
 }
 
@@ -1941,7 +1951,8 @@ fn r11_the_start_names_the_page_it_read_and_makes_no_pause() {
     r["abandon"] = json!(running);
     r["discard"] = json!(true);
     f.ok(&r);
-    let reused = f.req("unit", "u1");
+    let mut reused = f.req("unit", "u1");
+    reused["again"] = json!("override cap to verify request_id_reused");
     f.ok(&reused);
     f.tick(5);
     f.amend("u1");
@@ -3907,13 +3918,17 @@ fn r25_marks_on_accept_name_every_block_read_and_the_design_record() {
     assert_eq!((status, &v["verdict"]), (0, &json!("accept")));
     assert_eq!(v["marks"], json!({"applied": 5, "failed": ["b"]}));
     f.mark_fails = Some("design");
-    let (v, status) = f.ok(&f.req("intent", "widgets"));
+    let mut r4 = f.req("intent", "widgets");
+    r4["again"] = json!("test mark_design_reviewed failure past cap");
+    let (v, status) = f.ok(&r4);
     assert_eq!((status, &v["verdict"]), (0, &json!("accept")));
     assert_eq!(v["marks"], json!({"applied": 5, "failed": ["design"]}));
     // An intent without a design: the units alone. A page review marks nothing.
     f.mark_fails = None;
     f.modify("intent", "widgets", json!({"design": null}));
-    let (v, _) = f.ok(&f.req("intent", "widgets"));
+    let mut r5 = f.req("intent", "widgets");
+    r5["again"] = json!("test plan without design past cap");
+    let (v, _) = f.ok(&r5);
     assert_eq!(v["marks"], json!({"applied": 5, "failed": []}));
     let mut g = F::new();
     let (v, _) = g.ok(&g.req("unit", "u1"));
@@ -4393,6 +4408,21 @@ fn earlier_section(reviews: &[&Value]) -> String {
         "\n## Earlier reports (claims of earlier reviewers; check them, do not trust them)\n\n{lines}\nDigest: "
     )
 }
+fn earlier_section_again(reviews: &[&Value], reason: &str) -> String {
+    let lines: String = reviews
+        .iter()
+        .map(|v| {
+            format!(
+                "- {}: {}\n",
+                v["review"].as_str().unwrap(),
+                v["report"].as_str().unwrap()
+            )
+        })
+        .collect();
+    format!(
+        "\n## Earlier reports (claims of earlier reviewers; check them, do not trust them)\n\n{lines}\n## Again\n\n{reason}\n\nDigest: "
+    )
+}
 
 // spec: specs/ap/unit-review.md#R32
 #[test]
@@ -4428,34 +4458,46 @@ fn r32_key_form_resumes_the_newest_session_three_times_then_gives_earlier_report
     f.amend("u1");
     let third = keyed_ok(&mut f, &me);
     assert_eq!(third["session"], first["session"]);
-    // Its fourth look would be `resume_limit`: a new session with the earlier reports instead.
+    // Its fourth look would be `resume_limit` (with `--again` past the 3-round cap): a new session
+    // with the earlier reports instead.
+    let me_again = [
+        "u1",
+        "--session",
+        "lead-1",
+        "--again",
+        "re-review after amendment",
+    ];
     f.tick(5);
     f.amend("u1");
-    let fourth = keyed_ok(&mut f, &me);
+    let fourth = keyed_ok(&mut f, &me_again);
     assert_ne!(fourth["session"], first["session"]);
     let prompt = prompt_of(&f, &fourth);
     assert!(!prompt.contains(REPAIR_LOOK));
     assert!(
-        prompt.contains(&earlier_section(&[&first, &second, &third])),
+        prompt.contains(&earlier_section_again(
+            &[&first, &second, &third],
+            "re-review after amendment"
+        )),
         "{prompt}"
     );
     // That new session is then the newest: it is resumed.
     f.tick(5);
     f.amend("u1");
-    let fifth = keyed_ok(&mut f, &me);
+    let fifth = keyed_ok(&mut f, &me_again);
     assert_eq!(fifth["session"], fourth["session"]);
     // Two more sessions of three looks each: the earlier reports are the newest five.
     f.tick(5);
     f.amend("u1");
-    let sixth = keyed_ok(&mut f, &me);
+    let sixth = keyed_ok(&mut f, &me_again);
     assert_eq!(sixth["session"], fourth["session"]);
     f.tick(5);
     f.amend("u1");
-    let seventh = keyed_ok(&mut f, &me);
+    let seventh = keyed_ok(&mut f, &me_again);
     assert!(![&first["session"], &fourth["session"]].contains(&&seventh["session"]));
-    assert!(prompt_of(&f, &seventh).contains(&earlier_section(&[
-        &second, &third, &fourth, &fifth, &sixth
-    ])));
+    assert!(prompt_of(&f, &seventh).contains(&earlier_section_again(
+        &[&second, &third, &fourth, &fifth, &sixth],
+        "re-review after amendment"
+    )));
     // The answer's list is the list of R20, every look of the subject.
     assert_eq!(seventh["reviews"].as_array().unwrap().len(), 7);
 }
@@ -4496,15 +4538,25 @@ fn r32_key_form_gives_earlier_where_a_resume_would_be_refused() {
     moved["accounts"]["claude"] = json!([f.p("a2")]);
     moved["reviews"]["account"] = json!(f.p("a2"));
     std::fs::write(f.t.join("policy.json"), moved.to_string()).unwrap();
+    let me_again = [
+        "u1",
+        "--session",
+        "lead-1",
+        "--again",
+        "re-review after amendment",
+    ];
     f.tick(5);
     f.amend("u1");
-    let x = keyed_ok(&mut f, &me);
+    let x = keyed_ok(&mut f, &me_again);
     assert!(![&first["session"], &v["session"], &w["session"]].contains(&&x["session"]));
     assert_eq!(
         record(x["report"].as_str().unwrap())["account"],
         json!(f.p("a2"))
     );
-    assert!(prompt_of(&f, &x).contains(&earlier_section(&[&first, &v, &w])));
+    assert!(prompt_of(&f, &x).contains(&earlier_section_again(
+        &[&first, &v, &w],
+        "re-review after amendment"
+    )));
     std::fs::write(f.t.join("policy.json"), policy.to_string()).unwrap();
     // A stage of the record whose unit still lives (`run_still_active` at admission): earlier.
     let rec = record(x["report"].as_str().unwrap());
@@ -4512,7 +4564,7 @@ fn r32_key_form_gives_earlier_where_a_resume_would_be_refused() {
     f.alive.insert(unit.clone());
     f.tick(5);
     f.amend("u1");
-    let y = keyed_ok(&mut f, &me);
+    let y = keyed_ok(&mut f, &me_again);
     assert_ne!(y["session"], x["session"]);
     f.alive.remove(&unit);
     // While a review of the unit runs, no resume: the call goes on as a look without `resume`
@@ -4520,7 +4572,7 @@ fn r32_key_form_gives_earlier_where_a_resume_would_be_refused() {
     f.tick(5);
     f.amend("u1");
     f.die_after = Some("close_run");
-    let e = keyed(&mut f, &me).unwrap_err();
+    let e = keyed(&mut f, &me_again).unwrap_err();
     assert_eq!(e.after, Some("start"));
     f.die_after = None;
     f.dead = false;
@@ -4538,8 +4590,9 @@ fn r32_key_form_gives_earlier_where_a_resume_would_be_refused() {
     assert_eq!(reported.len(), 5);
     let mut r = f.req("unit", "u1");
     r["earlier"] = json!(reported[reported.len() - 5..]);
+    r["again"] = json!("re-review after amendment");
     let want = f.refusal(&r);
-    let e = keyed(&mut f, &me).unwrap_err();
+    let e = keyed(&mut f, &me_again).unwrap_err();
     assert_eq!((code(&e), &e.after), (code(&want), &want.after));
     assert_ne!(code(&e).0, "resume_not_possible");
     let mut r = f.req("unit", "u1");
@@ -4773,7 +4826,7 @@ fn r33_again_lets_the_look_run_and_is_written_after_the_frames() {
     assert_eq!(v["verdict"], "accept", "{v}");
     let prompt = holds(&f, &v);
     assert!(prompt.contains(REPAIR_LOOK), "{prompt}");
-    // `again` of the wrong form, or beside `intent`, `abandon` or `finish`, before any call.
+    // `again` of the wrong form, or beside `abandon` or `finish`, before any call.
     let before = f.calls.len();
     for bad in [
         json!(""),
@@ -4790,12 +4843,6 @@ fn r33_again_lets_the_look_run_and_is_written_after_the_frames() {
     let mut r = f.req("unit", "u1");
     r["again"] = json!("x".repeat(601));
     assert_eq!(f.refusal(&r).detail, json!({"bytes": 601, "limit": 600}));
-    let mut r = f.req("intent", "widgets");
-    r["again"] = json!(reason);
-    assert_eq!(
-        code(&f.refusal(&r)),
-        ("invalid_input".into(), "again".into())
-    );
     for which in ["abandon", "finish"] {
         let mut r = ending(&f, which, "no-such-review");
         r["again"] = json!(reason);
@@ -4805,12 +4852,6 @@ fn r33_again_lets_the_look_run_and_is_written_after_the_frames() {
             "{which}"
         );
     }
-    let e = keyed(
-        &mut f,
-        &["--intent", "widgets", "--session", "lead-1", "--again", "x"],
-    )
-    .unwrap_err();
-    assert_eq!(code(&e), ("invalid_input".into(), "again".into()));
     assert_eq!(f.calls.len(), before, "refused before any call");
     let e = keyed(
         &mut f,
@@ -4818,4 +4859,106 @@ fn r33_again_lets_the_look_run_and_is_written_after_the_frames() {
     )
     .unwrap_err();
     assert_eq!(code(&e), ("usage".into(), "args".into()));
+}
+
+// spec: specs/ap/unit-review.md#R34
+#[test]
+fn r34_hard_three_round_review_cap_for_pages_and_plans_with_again_override() {
+    assert_eq!(ap::unit::page_review::MAX_REVIEW_ROUNDS, 3);
+
+    // 1. Page reviews: 3 closed accept/repair reviews allowed (abandoned does not count),
+    // 4th without `--again` refused `review_round_cap` before fetch/prompt/start,
+    // 4th WITH `--again <reason>` succeeds and records `## Again`.
+    let mut f = F::new();
+    let r1 = first_look(&mut f, "repair");
+    assert_eq!(r1["verdict"], "repair");
+    f.tick(5);
+    f.amend("u1");
+    let r2 = first_look(&mut f, "repair");
+    assert_eq!(r2["verdict"], "repair");
+    // An abandoned review does NOT count toward the 3-round cap.
+    f.tick(5);
+    f.amend("u1");
+    let cut = cut_after_start(&mut f);
+    let (ab, _) = f.ok(&ending(&f, "abandon", &cut));
+    assert_eq!(ab["verdict"], "abandoned");
+    // 3rd closed accept/repair review still allowed.
+    let r3 = first_look(&mut f, "accept");
+    assert_eq!(r3["verdict"], "accept");
+    // Amend to a new digest so `already_reviewed` does not fire; 4th review hits `review_round_cap`.
+    f.tick(5);
+    f.amend("u1");
+    let before = spent(&f);
+    let e = f.refusal(&f.req("unit", "u1"));
+    assert_eq!(
+        (code(&e), e.after, &e.unit, &e.detail),
+        (
+            ("review_round_cap".into(), "unit".into()),
+            None,
+            &Some("u1".to_owned()),
+            &json!({"closed": 3, "limit": 3})
+        )
+    );
+    assert_eq!(
+        spent(&f),
+        before,
+        "no fetch, prompt or start on cap refusal"
+    );
+    // Key form without `--again` is also refused `review_round_cap`.
+    let e = keyed(&mut f, &["u1", "--session", "lead-1"]).unwrap_err();
+    assert_eq!(code(&e), ("review_round_cap".into(), "unit".into()));
+    assert_eq!(spent(&f), before);
+    // Key form WITH `--again <reason>` overrides the cap and writes `## Again`.
+    let r4 = keyed_ok(
+        &mut f,
+        &[
+            "u1",
+            "--session",
+            "lead-1",
+            "--again",
+            "Lead approved extra round after architecture pivot",
+        ],
+    );
+    assert_eq!(r4["verdict"], "accept");
+    assert!(
+        prompt_of(&f, &r4)
+            .contains("## Again\n\nLead approved extra round after architecture pivot\n")
+    );
+
+    // 2. Plan reviews (intent subject): 3 closed reviews allowed, 4th refused `review_round_cap`
+    // (field `intent`), overridden with `--again <reason>`.
+    let mut pf = F::new();
+    plan_fixture(&mut pf);
+    let me = ["--intent", "widgets", "--session", "lead-1"];
+    for _ in 0..3 {
+        let v = keyed_ok(&mut pf, &me);
+        assert_eq!(v["kind"], "plan");
+        pf.tick(5);
+    }
+    let before = spent(&pf);
+    let e = keyed(&mut pf, &me).unwrap_err();
+    assert_eq!(
+        (code(&e), e.after, &e.intent, &e.detail),
+        (
+            ("review_round_cap".into(), "intent".into()),
+            None,
+            &Some("widgets".to_owned()),
+            &json!({"closed": 3, "limit": 3})
+        )
+    );
+    assert_eq!(spent(&pf), before);
+    let p4 = keyed_ok(
+        &mut pf,
+        &[
+            "--intent",
+            "widgets",
+            "--session",
+            "lead-1",
+            "--again",
+            "Design updated after feedback",
+        ],
+    );
+    assert_eq!(p4["kind"], "plan");
+    assert_eq!(p4["verdict"], "accept");
+    assert!(prompt_of(&pf, &p4).contains("## Again\n\nDesign updated after feedback\n"));
 }
