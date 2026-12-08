@@ -1827,15 +1827,41 @@ fn r11_ap_work_is_read_once_installed() {
     );
     let v = f.pass();
     assert_eq!(v["opened"], json!([k("services", "timer ap-work")]));
-    f.trigger_age.insert("ap-work.timer".into(), 100);
+    // 5-minute interval (300s): 3 intervals = 900s.
+    f.trigger_age.insert("ap-work.timer".into(), 800);
     f.at(5);
     let v = f.pass();
     assert_eq!(v["opened"], json!([]));
-    f.trigger_age.insert("ap-work.timer".into(), 181);
+    f.trigger_age.insert("ap-work.timer".into(), 901);
     f.at(10);
     let v = f.pass();
     assert_eq!(v["opened"], json!([]), "a closed finding reopens");
     assert_eq!(v["reopened"], json!([k("services", "timer ap-work")]));
+}
+
+// spec: specs/ap/watch.md#R11
+#[test]
+fn r11_ap_orchestrate_is_read_once_installed() {
+    let mut f = F::quiet();
+    f.show(
+        "ap-orchestrate.timer",
+        &[("LoadState", "loaded"), ("ActiveState", "active")],
+    );
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([k("services", "timer ap-orchestrate")]));
+    // 5-minute interval (300s): 3 intervals = 900s.
+    f.trigger_age.insert("ap-orchestrate.timer".into(), 800);
+    f.at(5);
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([]));
+    f.trigger_age.insert("ap-orchestrate.timer".into(), 901);
+    f.at(10);
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([]), "a closed finding reopens");
+    assert_eq!(
+        v["reopened"],
+        json!([k("services", "timer ap-orchestrate")])
+    );
 }
 
 // spec: specs/ap/watch.md#R11

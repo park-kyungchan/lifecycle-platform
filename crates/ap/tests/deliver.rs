@@ -7334,6 +7334,14 @@ fn r64_deliver_json_and_pc_pull_script_present() {
         "url": "https://github.com/park-kyungchan/ontology-platform.git"});
     assert_eq!(check_request(&host), (json!({"status": "ok"}), 0));
     assert_eq!(
+        request["checkouts"],
+        json!([
+            "/root/workspace/platforms/lifecycle-platform",
+            "/root/workspace/platforms/academy-platform",
+            "/root/workspace/external/reference-docs"
+        ])
+    );
+    assert_eq!(
         request["pc"],
         json!({"host": "pc", "ssh": "apcheck@ap-checks", "bin": "/home/apcheck/.cargo/bin/ont"})
     );
