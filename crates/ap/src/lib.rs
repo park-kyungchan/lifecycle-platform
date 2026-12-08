@@ -16,6 +16,8 @@ pub mod deliver_apollo;
 
 pub mod orchestrate;
 
+pub mod evolve;
+
 pub mod store;
 
 pub mod request;

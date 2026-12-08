@@ -1,7 +1,7 @@
 {
   "format": "ontology-schema/v1",
   "domain": "work",
-  "version": 30,
+  "version": 31,
   "namespace": {
     "instance": "vps://palantirkc",
     "account": "root"
@@ -307,6 +307,16 @@
         "planned",
         "blocked",
         "deferred"
+      ]
+    },
+    "credit_pool_kind": {
+      "base": "string",
+      "enum": [
+        "rolling_5h",
+        "monthly_credit",
+        "gpu_unit",
+        "storage_tb",
+        "creative_credit"
       ]
     }
   },
@@ -2435,6 +2445,72 @@
           },
           "required": true,
           "description": "UTC timestamp when recorded."
+        }
+      }
+    },
+    "credit_pool": {
+      "description": "Tracked subscription, credit, or rolling quota pool used for model routing and credit-expiry watch.",
+      "owner": "ontology",
+      "primary_key": {
+        "from": "/native_key"
+      },
+      "title": "provider",
+      "properties": {
+        "provider": {
+          "type": "string",
+          "required": true,
+          "max_bytes": 80,
+          "description": "Provider or billing account identifier."
+        },
+        "pool_kind": {
+          "type": {
+            "value_type": "credit_pool_kind"
+          },
+          "required": true,
+          "description": "Category of credit or rolling quota pool."
+        },
+        "remaining_pct": {
+          "type": "integer",
+          "required": false,
+          "description": "Estimated remaining percentage (0..=100)."
+        },
+        "remaining_units": {
+          "type": "string",
+          "required": false,
+          "max_bytes": 120,
+          "description": "Human-readable remaining units (e.g. USD, GPU units, TB)."
+        },
+        "resets_at": {
+          "type": {
+            "value_type": "utc_time"
+          },
+          "required": false,
+          "description": "UTC timestamp when a rolling quota window resets."
+        },
+        "expires_at": {
+          "type": {
+            "value_type": "utc_time"
+          },
+          "required": false,
+          "description": "UTC timestamp when credits expire."
+        },
+        "priority": {
+          "type": "integer",
+          "required": true,
+          "description": "Routing priority (lower integer means higher priority)."
+        },
+        "notes": {
+          "type": "string",
+          "required": false,
+          "max_bytes": 600,
+          "description": "Optional operational notes about the pool."
+        },
+        "updated_at": {
+          "type": {
+            "value_type": "utc_time"
+          },
+          "required": true,
+          "description": "UTC timestamp when this pool record was last updated."
         }
       }
     }
@@ -11241,6 +11317,77 @@
           }
         }
       ]
+    },
+    "upsert_credit_pool": {
+      "description": "Create or update a credit_pool record for quota routing and expiry watch.",
+      "parameters": {
+        "credit_pool": {
+          "type": {
+            "ref": "credit_pool"
+          },
+          "required": true
+        },
+        "provider": {
+          "type": {
+            "value_type": "nonempty_text"
+          },
+          "required": true,
+          "max_bytes": 80
+        },
+        "pool_kind": {
+          "type": {
+            "value_type": "credit_pool_kind"
+          },
+          "required": true
+        },
+        "remaining_pct": {
+          "type": "integer",
+          "required": false
+        },
+        "remaining_units": {
+          "type": "string",
+          "required": false,
+          "max_bytes": 120
+        },
+        "resets_at": {
+          "type": {
+            "value_type": "utc_time"
+          },
+          "required": false
+        },
+        "expires_at": {
+          "type": {
+            "value_type": "utc_time"
+          },
+          "required": false
+        },
+        "priority": {
+          "type": "integer",
+          "required": true
+        },
+        "notes": {
+          "type": "string",
+          "required": false,
+          "max_bytes": 600
+        }
+      },
+      "submission_criteria": [],
+      "rules": [
+        {
+          "create_or_modify_object": "credit_pool",
+          "set": {
+            "provider": "$provider",
+            "pool_kind": "$pool_kind",
+            "remaining_pct": "$remaining_pct",
+            "remaining_units": "$remaining_units",
+            "resets_at": "$resets_at",
+            "expires_at": "$expires_at",
+            "priority": "$priority",
+            "notes": "$notes",
+            "updated_at": "$now"
+          }
+        }
+      ]
     }
   },
   "functions": {
@@ -11464,6 +11611,83 @@
       },
       "sql": "SELECT p._key AS key, p.product AS product, p.channel AS channel, p.spoke AS spoke, p.spoke_mode AS spoke_mode, p.action AS action, p.status AS status, p.to_commit AS to_commit, iif(p.recalled = 1, 1, 0) AS recalled, p.at AS at FROM object_release_plan AS p WHERE (:product IS NULL OR p.product = :product) ORDER BY p.at DESC, p._key DESC LIMIT coalesce(:limit, 50)",
       "answer_bytes": 65536
+    },
+    "sql_merge_clearance": {
+      "kind": "sql",
+      "description": "Deterministic merge clearance decision for a unit across object_unit, active object_hold, and object_review.",
+      "parameters": {
+        "unit": {
+          "type": "string",
+          "required": true,
+          "description": "Unit native key."
+        }
+      },
+      "returns": {
+        "struct": {
+          "unit_key": "string",
+          "unit_state": "string",
+          "risk_tier": "string",
+          "active_holds": "integer",
+          "review_count": "integer",
+          "accepted_reviews": "integer",
+          "clearance": "string",
+          "reason": "string"
+        }
+      },
+      "sql": "SELECT :unit AS unit_key, coalesce((SELECT u.state FROM object_unit AS u WHERE u._key = :unit ORDER BY u._key ASC LIMIT 1), 'missing') AS unit_state, coalesce((SELECT CASE WHEN coalesce(u.guarded, 0) = 1 OR u.class IN ('contract', 'effect') THEN 'high' WHEN u.lane = 'objective' THEN 'medium' ELSE 'low' END FROM object_unit AS u WHERE u._key = :unit ORDER BY u._key ASC LIMIT 1), 'unknown') AS risk_tier, (SELECT count(*) FROM object_hold AS hd WHERE hd.status = 'active' AND ((json_extract(hd.subject, '$.object_type') = 'unit' AND json_extract(hd.subject, '$.native_key') = :unit) OR json_extract(hd.unit, '$.native_key') = :unit OR (EXISTS(SELECT 1 FROM object_unit AS ui WHERE ui._key = :unit AND ui.intent IS NOT NULL) AND ((json_extract(hd.subject, '$.object_type') = 'intent' AND json_extract(hd.subject, '$.native_key') = (SELECT json_extract(ui2.intent, '$.native_key') FROM object_unit AS ui2 WHERE ui2._key = :unit ORDER BY ui2._key ASC LIMIT 1)) OR json_extract(hd.intent, '$.native_key') = (SELECT json_extract(ui3.intent, '$.native_key') FROM object_unit AS ui3 WHERE ui3._key = :unit ORDER BY ui3._key ASC LIMIT 1))))) AS active_holds, (SELECT count(*) FROM object_review AS rv WHERE json_extract(rv.unit, '$.native_key') = :unit AND rv.status != 'revoked') AS review_count, (SELECT count(*) FROM object_review AS rv WHERE json_extract(rv.unit, '$.native_key') = :unit AND rv.status = 'closed' AND rv.verdict IN ('accept', 'accepted', 'approved', 'pass')) AS accepted_reviews, CASE WHEN NOT EXISTS(SELECT 1 FROM object_unit AS u WHERE u._key = :unit) THEN 'blocked' WHEN (SELECT count(*) FROM object_hold AS hd WHERE hd.status = 'active' AND ((json_extract(hd.subject, '$.object_type') = 'unit' AND json_extract(hd.subject, '$.native_key') = :unit) OR json_extract(hd.unit, '$.native_key') = :unit OR (EXISTS(SELECT 1 FROM object_unit AS ui WHERE ui._key = :unit AND ui.intent IS NOT NULL) AND ((json_extract(hd.subject, '$.object_type') = 'intent' AND json_extract(hd.subject, '$.native_key') = (SELECT json_extract(ui2.intent, '$.native_key') FROM object_unit AS ui2 WHERE ui2._key = :unit ORDER BY ui2._key ASC LIMIT 1)) OR json_extract(hd.intent, '$.native_key') = (SELECT json_extract(ui3.intent, '$.native_key') FROM object_unit AS ui3 WHERE ui3._key = :unit ORDER BY ui3._key ASC LIMIT 1))))) > 0 THEN 'blocked' WHEN (SELECT u.state FROM object_unit AS u WHERE u._key = :unit ORDER BY u._key ASC LIMIT 1) != 'accepted' THEN 'blocked' WHEN (SELECT count(*) FROM object_review AS rv WHERE json_extract(rv.unit, '$.native_key') = :unit AND rv.status = 'closed' AND rv.verdict IN ('accept', 'accepted', 'approved', 'pass')) = 0 THEN 'blocked' WHEN EXISTS(SELECT 1 FROM object_review AS rv WHERE json_extract(rv.unit, '$.native_key') = :unit AND rv.status != 'revoked' AND rv._key = (SELECT rv2._key FROM object_review AS rv2 WHERE json_extract(rv2.unit, '$.native_key') = :unit AND rv2.status != 'revoked' ORDER BY rv2.started_at DESC, rv2._key DESC LIMIT 1) AND (rv.status != 'closed' OR coalesce(rv.verdict, '') NOT IN ('accept', 'accepted', 'approved', 'pass'))) THEN 'blocked' ELSE 'clear' END AS clearance, CASE WHEN NOT EXISTS(SELECT 1 FROM object_unit AS u WHERE u._key = :unit) THEN 'unit_not_found' WHEN (SELECT count(*) FROM object_hold AS hd WHERE hd.status = 'active' AND ((json_extract(hd.subject, '$.object_type') = 'unit' AND json_extract(hd.subject, '$.native_key') = :unit) OR json_extract(hd.unit, '$.native_key') = :unit OR (EXISTS(SELECT 1 FROM object_unit AS ui WHERE ui._key = :unit AND ui.intent IS NOT NULL) AND ((json_extract(hd.subject, '$.object_type') = 'intent' AND json_extract(hd.subject, '$.native_key') = (SELECT json_extract(ui2.intent, '$.native_key') FROM object_unit AS ui2 WHERE ui2._key = :unit ORDER BY ui2._key ASC LIMIT 1)) OR json_extract(hd.intent, '$.native_key') = (SELECT json_extract(ui3.intent, '$.native_key') FROM object_unit AS ui3 WHERE ui3._key = :unit ORDER BY ui3._key ASC LIMIT 1))))) > 0 THEN 'active_hold' WHEN (SELECT u.state FROM object_unit AS u WHERE u._key = :unit ORDER BY u._key ASC LIMIT 1) != 'accepted' THEN 'unit_not_accepted' WHEN (SELECT count(*) FROM object_review AS rv WHERE json_extract(rv.unit, '$.native_key') = :unit AND rv.status = 'closed' AND rv.verdict IN ('accept', 'accepted', 'approved', 'pass')) = 0 THEN 'no_accepted_review' WHEN EXISTS(SELECT 1 FROM object_review AS rv WHERE json_extract(rv.unit, '$.native_key') = :unit AND rv.status != 'revoked' AND rv._key = (SELECT rv2._key FROM object_review AS rv2 WHERE json_extract(rv2.unit, '$.native_key') = :unit AND rv2.status != 'revoked' ORDER BY rv2.started_at DESC, rv2._key DESC LIMIT 1) AND (rv.status != 'closed' OR coalesce(rv.verdict, '') NOT IN ('accept', 'accepted', 'approved', 'pass'))) THEN 'unaccepted_review' ELSE 'all_gates_clear' END AS reason",
+      "answer_bytes": 4096
+    },
+    "sql_stop_disposition": {
+      "kind": "sql",
+      "description": "Deterministic stop/escalate/continue disposition for a unit against the 3-round review cap and repeated run failure threshold.",
+      "parameters": {
+        "unit": {
+          "type": "string",
+          "required": true,
+          "description": "Unit native key."
+        }
+      },
+      "returns": {
+        "struct": {
+          "unit_key": "string",
+          "unit_state": "string",
+          "review_rounds": "integer",
+          "failed_runs": "integer",
+          "disposition": "string",
+          "reason": "string"
+        }
+      },
+      "sql": "SELECT :unit AS unit_key, coalesce((SELECT u.state FROM object_unit AS u WHERE u._key = :unit ORDER BY u._key ASC LIMIT 1), 'missing') AS unit_state, max(coalesce((SELECT u.rounds FROM object_unit AS u WHERE u._key = :unit ORDER BY u._key ASC LIMIT 1), 0), (SELECT count(*) FROM object_review AS rv WHERE json_extract(rv.unit, '$.native_key') = :unit AND rv.status != 'revoked')) AS review_rounds, (SELECT count(*) FROM object_run AS r WHERE json_extract(r.unit, '$.native_key') = :unit AND r.status = 'closed' AND coalesce(r.state, '') != '' AND r.state NOT IN ('ok', 'session')) AS failed_runs, CASE WHEN NOT EXISTS(SELECT 1 FROM object_unit AS u WHERE u._key = :unit) THEN 'stop' WHEN (SELECT u.state FROM object_unit AS u WHERE u._key = :unit ORDER BY u._key ASC LIMIT 1) IN ('stopped', 'dropped') THEN 'stop' WHEN max(coalesce((SELECT u.rounds FROM object_unit AS u WHERE u._key = :unit ORDER BY u._key ASC LIMIT 1), 0), (SELECT count(*) FROM object_review AS rv WHERE json_extract(rv.unit, '$.native_key') = :unit AND rv.status != 'revoked')) >= 3 THEN 'stop' WHEN (SELECT count(*) FROM object_run AS r WHERE json_extract(r.unit, '$.native_key') = :unit AND r.status = 'closed' AND coalesce(r.state, '') != '' AND r.state NOT IN ('ok', 'session')) >= 3 THEN 'stop' WHEN max(coalesce((SELECT u.rounds FROM object_unit AS u WHERE u._key = :unit ORDER BY u._key ASC LIMIT 1), 0), (SELECT count(*) FROM object_review AS rv WHERE json_extract(rv.unit, '$.native_key') = :unit AND rv.status != 'revoked')) = 2 THEN 'escalate' WHEN (SELECT count(*) FROM object_run AS r WHERE json_extract(r.unit, '$.native_key') = :unit AND r.status = 'closed' AND coalesce(r.state, '') != '' AND r.state NOT IN ('ok', 'session')) = 2 THEN 'escalate' ELSE 'continue' END AS disposition, CASE WHEN NOT EXISTS(SELECT 1 FROM object_unit AS u WHERE u._key = :unit) THEN 'unit_not_found' WHEN (SELECT u.state FROM object_unit AS u WHERE u._key = :unit ORDER BY u._key ASC LIMIT 1) IN ('stopped', 'dropped') THEN 'unit_already_stopped' WHEN max(coalesce((SELECT u.rounds FROM object_unit AS u WHERE u._key = :unit ORDER BY u._key ASC LIMIT 1), 0), (SELECT count(*) FROM object_review AS rv WHERE json_extract(rv.unit, '$.native_key') = :unit AND rv.status != 'revoked')) >= 3 THEN 'review_round_cap_reached' WHEN (SELECT count(*) FROM object_run AS r WHERE json_extract(r.unit, '$.native_key') = :unit AND r.status = 'closed' AND coalesce(r.state, '') != '' AND r.state NOT IN ('ok', 'session')) >= 3 THEN 'repeated_run_failures' WHEN max(coalesce((SELECT u.rounds FROM object_unit AS u WHERE u._key = :unit ORDER BY u._key ASC LIMIT 1), 0), (SELECT count(*) FROM object_review AS rv WHERE json_extract(rv.unit, '$.native_key') = :unit AND rv.status != 'revoked')) = 2 THEN 'review_round_nearing_cap' WHEN (SELECT count(*) FROM object_run AS r WHERE json_extract(r.unit, '$.native_key') = :unit AND r.status = 'closed' AND coalesce(r.state, '') != '' AND r.state NOT IN ('ok', 'session')) = 2 THEN 'repeated_failures_warning' ELSE 'within_budget' END AS reason",
+      "answer_bytes": 4096
+    },
+    "sql_route_model": {
+      "kind": "sql",
+      "description": "Deterministic credit-pool and model-tier router prioritizing healthy rolling_5h pools (>=15%), earliest-expiring monthly_credit pools, then other healthy pools by priority ASC.",
+      "parameters": {
+        "risk_tier": {
+          "type": "string",
+          "required": true,
+          "description": "Risk tier (low, medium, or high)."
+        }
+      },
+      "returns": {
+        "array": {
+          "struct": {
+            "pool_key": "string",
+            "provider": "string",
+            "pool_kind": "string",
+            "remaining_pct": "integer",
+            "remaining_units": "string",
+            "expires_at": "string",
+            "priority": "integer",
+            "tier_rank": "integer",
+            "recommended_tier": "string",
+            "route_reason": "string"
+          }
+        }
+      },
+      "sql": "SELECT p._key AS pool_key, p.provider AS provider, p.pool_kind AS pool_kind, coalesce(p.remaining_pct, 100) AS remaining_pct, coalesce(p.remaining_units, '') AS remaining_units, coalesce(p.expires_at, '') AS expires_at, p.priority AS priority, CASE WHEN p.pool_kind = 'rolling_5h' AND coalesce(p.remaining_pct, 100) >= 15 THEN 1 WHEN p.pool_kind = 'monthly_credit' AND coalesce(p.remaining_pct, 100) > 0 THEN 2 WHEN coalesce(p.remaining_pct, 100) >= 15 THEN 3 ELSE 4 END AS tier_rank, CASE lower(coalesce(:risk_tier, 'medium')) WHEN 'low' THEN 'fast_low' WHEN 'high' THEN 'frontier_high' ELSE 'balanced_medium' END AS recommended_tier, CASE WHEN p.pool_kind = 'rolling_5h' AND coalesce(p.remaining_pct, 100) >= 15 THEN 'rolling_5h_preferred' WHEN p.pool_kind = 'monthly_credit' AND coalesce(p.remaining_pct, 100) > 0 THEN 'monthly_credit_expiring_first' WHEN coalesce(p.remaining_pct, 100) >= 15 THEN 'priority_pool' ELSE 'depleted_fallback' END AS route_reason FROM object_credit_pool AS p ORDER BY tier_rank ASC, CASE WHEN p.pool_kind = 'monthly_credit' THEN coalesce(p.expires_at, '9999-12-31T23:59:59Z') ELSE '9999-12-31T23:59:59Z' END ASC, p.priority ASC, coalesce(p.remaining_pct, 100) DESC, p._key ASC",
+      "answer_bytes": 65536
     }
   },
   "grants": [
@@ -11475,6 +11699,7 @@
         "agent_session",
         "automation_rule",
         "check_run",
+        "credit_pool",
         "criterion",
         "disposition",
         "eval_run",
@@ -11526,6 +11751,7 @@
         "agent_session",
         "automation_rule",
         "check_run",
+        "credit_pool",
         "criterion",
         "disposition",
         "eval_run",
@@ -11618,6 +11844,7 @@
         "transition_agent_session",
         "undefer_unit",
         "upsert_automation_rule",
+        "upsert_credit_pool",
         "waive_criterion"
       ],
       "functions": [
@@ -11627,8 +11854,11 @@
         "share",
         "sql_check_host",
         "sql_cost_by_role",
+        "sql_merge_clearance",
         "sql_open_sessions",
         "sql_release_plans",
+        "sql_route_model",
+        "sql_stop_disposition",
         "sql_unit_trace"
       ]
     },
@@ -11641,6 +11871,7 @@
         "agent_session",
         "automation_rule",
         "check_run",
+        "credit_pool",
         "criterion",
         "disposition",
         "eval_run",
@@ -11684,7 +11915,10 @@
       ],
       "functions": [
         "sql_check_host",
+        "sql_merge_clearance",
         "sql_open_sessions",
+        "sql_route_model",
+        "sql_stop_disposition",
         "sql_unit_trace"
       ]
     },
@@ -11697,6 +11931,7 @@
         "agent_session",
         "automation_rule",
         "check_run",
+        "credit_pool",
         "criterion",
         "disposition",
         "eval_run",
@@ -11722,7 +11957,10 @@
       ],
       "functions": [
         "sql_check_host",
-        "sql_release_plans"
+        "sql_merge_clearance",
+        "sql_release_plans",
+        "sql_route_model",
+        "sql_stop_disposition"
       ]
     },
     {
@@ -11734,6 +11972,7 @@
         "agent_session",
         "automation_rule",
         "check_run",
+        "credit_pool",
         "criterion",
         "disposition",
         "eval_run",
@@ -11757,11 +11996,15 @@
         "open_finding",
         "record_disposition",
         "reopen_finding",
-        "see_finding_again"
+        "see_finding_again",
+        "upsert_credit_pool"
       ],
       "functions": [
         "sql_check_host",
-        "sql_open_sessions"
+        "sql_merge_clearance",
+        "sql_open_sessions",
+        "sql_route_model",
+        "sql_stop_disposition"
       ]
     },
     {
@@ -11773,6 +12016,7 @@
         "agent_session",
         "automation_rule",
         "check_run",
+        "credit_pool",
         "criterion",
         "disposition",
         "eval_run",
@@ -11799,12 +12043,16 @@
         "record_eval_run",
         "record_session",
         "reopen_finding",
-        "see_finding_again"
+        "see_finding_again",
+        "upsert_credit_pool"
       ],
       "functions": [
         "cost",
         "flow",
         "sql_cost_by_role",
+        "sql_merge_clearance",
+        "sql_route_model",
+        "sql_stop_disposition",
         "sql_unit_trace"
       ]
     },
@@ -12562,6 +12810,54 @@
             ],
             "limit": 200
           }
+        }
+      ]
+    },
+    "credit_pools": {
+      "object_type": "credit_pool",
+      "args": [],
+      "order": [
+        {
+          "property": "priority",
+          "direction": "asc"
+        },
+        {
+          "property": "$key",
+          "direction": "asc"
+        }
+      ],
+      "columns": [
+        {
+          "header": "Key",
+          "property": "$key"
+        },
+        {
+          "header": "Provider",
+          "property": "provider"
+        },
+        {
+          "header": "Kind",
+          "property": "pool_kind"
+        },
+        {
+          "header": "Remaining %",
+          "property": "remaining_pct"
+        },
+        {
+          "header": "Units",
+          "property": "remaining_units"
+        },
+        {
+          "header": "Resets",
+          "property": "resets_at"
+        },
+        {
+          "header": "Expires",
+          "property": "expires_at"
+        },
+        {
+          "header": "Priority",
+          "property": "priority"
         }
       ]
     }

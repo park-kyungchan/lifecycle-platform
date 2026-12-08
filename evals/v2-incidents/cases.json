@@ -1,0 +1,404 @@
+{
+  "suite": "v2-incidents",
+  "version": 1,
+  "description": "20-case deterministic incident regression suite derived from 2026-12-01..08 lifecycle bottlenecks (Palantir AIP Evals style; zero PII or credentials).",
+  "cases": [
+    {
+      "id": "inc-01-risk-low-docs-tests",
+      "category": "risk_tier",
+      "description": "Docs and test-only small unit classifies as low risk.",
+      "input": {
+        "lane": "small",
+        "class": "plain",
+        "guarded": false,
+        "paths": ["docs/guide.md", "crates/ap/tests/help.rs"]
+      },
+      "expected": {
+        "risk_tier": "low"
+      }
+    },
+    {
+      "id": "inc-02-risk-medium-feature",
+      "category": "risk_tier",
+      "description": "Objective plain unit modifying ap source and specs classifies as medium risk.",
+      "input": {
+        "lane": "objective",
+        "class": "plain",
+        "guarded": false,
+        "paths": ["crates/ap/src/evolve.rs", "specs/ap/evolve.md"]
+      },
+      "expected": {
+        "risk_tier": "medium"
+      }
+    },
+    {
+      "id": "inc-03-risk-high-critical-paths",
+      "category": "risk_tier",
+      "description": "Any touch to engine/, ontology/, host/, deploy/, or github/ forces high risk.",
+      "input": {
+        "lane": "small",
+        "class": "plain",
+        "guarded": false,
+        "paths_matrix": [
+          ["engine/crates/ont-sql/src/lib.rs"],
+          ["ontology/work.schema.json"],
+          ["host/policy.json"],
+          ["deploy/ap-work.service"],
+          ["github/rulesets.json"]
+        ]
+      },
+      "expected": {
+        "all_risk_tiers": ["high", "high", "high", "high", "high"]
+      }
+    },
+    {
+      "id": "inc-04-stop-continue-round1",
+      "category": "sql_stop_disposition",
+      "description": "Running unit with 1 review round and 0 failed runs continues.",
+      "input": {
+        "unit_key": "u-eval-stop-1",
+        "unit_state": "running",
+        "reviews": [
+          {"verdict": "revise", "round": 1}
+        ],
+        "runs": [
+          {"state": "ok"}
+        ]
+      },
+      "expected": {
+        "disposition": "continue",
+        "reason": "within_budget",
+        "review_rounds": 1,
+        "failed_runs": 0
+      }
+    },
+    {
+      "id": "inc-05-stop-escalate-round2",
+      "category": "sql_stop_disposition",
+      "description": "Running unit at 2 review rounds escalates before hitting 3-round cap.",
+      "input": {
+        "unit_key": "u-eval-stop-2",
+        "unit_state": "running",
+        "reviews": [
+          {"verdict": "revise", "round": 1},
+          {"verdict": "revise", "round": 2}
+        ],
+        "runs": [
+          {"state": "ok"}
+        ]
+      },
+      "expected": {
+        "disposition": "escalate",
+        "reason": "review_round_nearing_cap",
+        "review_rounds": 2,
+        "failed_runs": 0
+      }
+    },
+    {
+      "id": "inc-06-stop-cap-round3",
+      "category": "sql_stop_disposition",
+      "description": "Running unit at 3 review rounds stops on review_round_cap_reached.",
+      "input": {
+        "unit_key": "u-eval-stop-3",
+        "unit_state": "running",
+        "reviews": [
+          {"verdict": "revise", "round": 1},
+          {"verdict": "revise", "round": 2},
+          {"verdict": "revise", "round": 3}
+        ],
+        "runs": []
+      },
+      "expected": {
+        "disposition": "stop",
+        "reason": "review_round_cap_reached",
+        "review_rounds": 3,
+        "failed_runs": 0
+      }
+    },
+    {
+      "id": "inc-07-stop-repeated-failures",
+      "category": "sql_stop_disposition",
+      "description": "Running unit with 3 failed runs stops on repeated_run_failures.",
+      "input": {
+        "unit_key": "u-eval-stop-4",
+        "unit_state": "running",
+        "reviews": [
+          {"verdict": "revise", "round": 1}
+        ],
+        "runs": [
+          {"state": "failed"},
+          {"state": "timeout"},
+          {"state": "error"}
+        ]
+      },
+      "expected": {
+        "disposition": "stop",
+        "reason": "repeated_run_failures",
+        "review_rounds": 1,
+        "failed_runs": 3
+      }
+    },
+    {
+      "id": "inc-08-merge-clear",
+      "category": "sql_merge_clearance",
+      "description": "Accepted unit with accepted review and no active holds clears merge gate.",
+      "input": {
+        "unit_key": "u-eval-mc-clear",
+        "unit_state": "accepted",
+        "active_hold": false,
+        "reviews": [
+          {"verdict": "accept", "round": 1}
+        ]
+      },
+      "expected": {
+        "clearance": "clear",
+        "reason": "all_gates_clear",
+        "active_holds": 0,
+        "accepted_reviews": 1
+      }
+    },
+    {
+      "id": "inc-09-merge-blocked-hold",
+      "category": "sql_merge_clearance",
+      "description": "Accepted unit with an active hold is blocked by active_hold.",
+      "input": {
+        "unit_key": "u-eval-mc-hold",
+        "unit_state": "accepted",
+        "active_hold": true,
+        "reviews": [
+          {"verdict": "accept", "round": 1}
+        ]
+      },
+      "expected": {
+        "clearance": "blocked",
+        "reason": "active_hold",
+        "active_holds": 1
+      }
+    },
+    {
+      "id": "inc-10-merge-blocked-unaccepted",
+      "category": "sql_merge_clearance",
+      "description": "Accepted unit whose latest review verdict is revise is blocked by unaccepted_review.",
+      "input": {
+        "unit_key": "u-eval-mc-revise",
+        "unit_state": "accepted",
+        "active_hold": false,
+        "reviews": [
+          {"verdict": "accept", "round": 1},
+          {"verdict": "revise", "round": 2}
+        ]
+      },
+      "expected": {
+        "clearance": "blocked",
+        "reason": "unaccepted_review",
+        "review_count": 2,
+        "accepted_reviews": 1
+      }
+    },
+    {
+      "id": "inc-11-merge-blocked-wrong-state",
+      "category": "sql_merge_clearance",
+      "description": "Running unit even with an accepted review is blocked by unit_not_accepted.",
+      "input": {
+        "unit_key": "u-eval-mc-state",
+        "unit_state": "running",
+        "active_hold": false,
+        "reviews": [
+          {"verdict": "accept", "round": 1}
+        ]
+      },
+      "expected": {
+        "clearance": "blocked",
+        "reason": "unit_not_accepted",
+        "unit_state": "running"
+      }
+    },
+    {
+      "id": "inc-12-route-5h-first",
+      "category": "sql_route_model",
+      "description": "Healthy rolling_5h pool (>=15%) outranks monthly_credit for high risk tier.",
+      "input": {
+        "risk_tier": "high",
+        "pools": [
+          {"key": "agy-ultra-5h", "provider": "provider-a", "pool_kind": "rolling_5h", "remaining_pct": 75, "priority": 20},
+          {"key": "gcp-genai-monthly", "provider": "provider-b", "pool_kind": "monthly_credit", "remaining_pct": 80, "expires_at": "2026-12-12T00:00:00Z", "priority": 10}
+        ]
+      },
+      "expected": {
+        "top_pool": "agy-ultra-5h",
+        "tier_rank": 1,
+        "recommended_tier": "frontier_high",
+        "route_reason": "rolling_5h_preferred"
+      }
+    },
+    {
+      "id": "inc-13-route-expiring-monthly",
+      "category": "sql_route_model",
+      "description": "When rolling_5h is below 15%, earliest-expiring monthly_credit wins.",
+      "input": {
+        "risk_tier": "medium",
+        "pools": [
+          {"key": "agy-ultra-5h", "provider": "provider-a", "pool_kind": "rolling_5h", "remaining_pct": 10, "priority": 10},
+          {"key": "gcp-later", "provider": "provider-b", "pool_kind": "monthly_credit", "remaining_pct": 90, "expires_at": "2026-12-28T00:00:00Z", "priority": 15},
+          {"key": "gcp-soon", "provider": "provider-b", "pool_kind": "monthly_credit", "remaining_pct": 60, "expires_at": "2026-12-10T00:00:00Z", "priority": 25}
+        ]
+      },
+      "expected": {
+        "top_pool": "gcp-soon",
+        "tier_rank": 2,
+        "recommended_tier": "balanced_medium",
+        "route_reason": "monthly_credit_expiring_first"
+      }
+    },
+    {
+      "id": "inc-14-route-depleted-fallback",
+      "category": "sql_route_model",
+      "description": "With depleted 5h and no monthly credits, other healthy pools sort by priority ASC.",
+      "input": {
+        "risk_tier": "low",
+        "pools": [
+          {"key": "agy-ultra-5h", "provider": "provider-a", "pool_kind": "rolling_5h", "remaining_pct": 5, "priority": 5},
+          {"key": "gdrive-ultra-storage", "provider": "provider-c", "pool_kind": "storage_tb", "remaining_pct": 90, "priority": 20},
+          {"key": "colab-gpu-monthly", "provider": "provider-c", "pool_kind": "gpu_unit", "remaining_pct": 80, "priority": 10}
+        ]
+      },
+      "expected": {
+        "top_pool": "colab-gpu-monthly",
+        "tier_rank": 3,
+        "recommended_tier": "fast_low",
+        "route_reason": "priority_pool"
+      }
+    },
+    {
+      "id": "inc-15-telemetry-multi-runtime",
+      "category": "multi_runtime_telemetry",
+      "description": "Telemetry rollup tracks claude, agy, and codex runs without dropping any runtime.",
+      "input": {
+        "records": [
+          {"runtime": "claude", "route": "engineering", "usd_micros": 1200000, "tokens": 40000},
+          {"runtime": "agy", "route": "engineering", "usd_micros": 350000, "tokens": 25000},
+          {"runtime": "codex", "route": "engineering", "usd_micros": 450000, "tokens": 30000},
+          {"runtime": "agy", "route": "engineering", "usd_micros": 150000, "tokens": 10000}
+        ]
+      },
+      "expected": {
+        "runtimes": {
+          "claude": {"runs": 1, "usd_micros": 1200000},
+          "agy": {"runs": 2, "usd_micros": 500000},
+          "codex": {"runs": 1, "usd_micros": 450000}
+        },
+        "total_usd_micros": 2150000
+      }
+    },
+    {
+      "id": "inc-16-telemetry-pages-isolation",
+      "category": "multi_runtime_telemetry",
+      "description": "Sessions under pages/ are routed separately from engineering spend.",
+      "input": {
+        "records": [
+          {"runtime": "claude", "cwd": "/root/workspace/work/ws-1/wt/lp", "usd_micros": 500000},
+          {"runtime": "agy", "cwd": "/root/workspace/work/ws-1/pages/u-1", "usd_micros": 200000},
+          {"runtime": "codex", "cwd": "/root/workspace/work/ws-1/pages/u-2", "usd_micros": 100000}
+        ]
+      },
+      "expected": {
+        "engineering_usd_micros": 500000,
+        "pages_usd_micros": 300000,
+        "pages_runs": 2
+      }
+    },
+    {
+      "id": "inc-17-writer-objective-immutable",
+      "category": "writer_invariants",
+      "description": "Page writer cannot mutate objective, but may amend interface within write_set.",
+      "input": {
+        "original": {
+          "objective": "Add SQL decision functions.",
+          "interface": "initial",
+          "write_set": ["ontology/**"]
+        },
+        "bad_amendment": {
+          "objective": "Rewrite everything.",
+          "interface": "updated"
+        },
+        "good_amendment": {
+          "objective": "Add SQL decision functions.",
+          "interface": "updated"
+        }
+      },
+      "expected": {
+        "bad_result": "objective_immutable",
+        "good_result": "admitted"
+      }
+    },
+    {
+      "id": "inc-18-page-digest-excludes-notes",
+      "category": "writer_invariants",
+      "description": "Changing notes preserves page_digest while changing acceptance changes page_digest.",
+      "input": {
+        "base": {
+          "objective": "Verify credit pools.",
+          "write_set": ["ontology/work.schema.json"],
+          "acceptance": ["./check python"],
+          "notes": "initial note"
+        },
+        "notes_only_change": {
+          "objective": "Verify credit pools.",
+          "write_set": ["ontology/work.schema.json"],
+          "acceptance": ["./check python"],
+          "notes": "updated operational note"
+        },
+        "acceptance_change": {
+          "objective": "Verify credit pools.",
+          "write_set": ["ontology/work.schema.json"],
+          "acceptance": ["./check python", "bash ontology/rehearsal.sh /usr/local/bin/ont"],
+          "notes": "initial note"
+        }
+      },
+      "expected": {
+        "notes_preserves_digest": true,
+        "acceptance_changes_digest": true
+      }
+    },
+    {
+      "id": "inc-19-apollo-detached-spoke",
+      "category": "apollo_release",
+      "description": "Schema downgrade is refused; additive upgrade on connected VPS and pull_only on detached PC are admitted.",
+      "input": {
+        "plans": [
+          {"spoke": "vps", "spoke_mode": "connected", "from_schema": 30, "to_schema": 29, "action": "rollback"},
+          {"spoke": "vps", "spoke_mode": "connected", "from_schema": 30, "to_schema": 31, "action": "upgrade"},
+          {"spoke": "pc", "spoke_mode": "detached", "from_schema": 30, "to_schema": 31, "action": "upgrade"}
+        ]
+      },
+      "expected": {
+        "verdicts": [
+          {"admitted": false, "code": "schema_rollback_incompatible"},
+          {"admitted": true, "mode": "direct_push"},
+          {"admitted": true, "mode": "pull_only"}
+        ]
+      }
+    },
+    {
+      "id": "inc-20-token-and-credit-expiry",
+      "category": "expiry_watch",
+      "description": "Detects token expiring within 24h and credit_pool expiring within 5d with remaining_pct >= 20.",
+      "input": {
+        "now": "2026-12-08T12:00:00Z",
+        "tokens": [
+          {"account": "acct-expiring", "expires_at": "2026-12-09T06:00:00Z"},
+          {"account": "acct-fresh", "expires_at": "2026-12-20T00:00:00Z"}
+        ],
+        "credit_pools": [
+          {"key": "gcp-expiring-unused", "remaining_pct": 65, "expires_at": "2026-12-11T00:00:00Z"},
+          {"key": "gcp-expiring-spent", "remaining_pct": 10, "expires_at": "2026-12-11T00:00:00Z"},
+          {"key": "gcp-distant", "remaining_pct": 80, "expires_at": "2026-12-25T00:00:00Z"}
+        ]
+      },
+      "expected": {
+        "expiring_tokens": ["acct-expiring"],
+        "expiring_credit_pools": ["gcp-expiring-unused"]
+      }
+    }
+  ]
+}

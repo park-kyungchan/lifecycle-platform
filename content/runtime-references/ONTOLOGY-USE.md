@@ -24,9 +24,9 @@ printf '{"view":"units_of_intent","args":{"intent":"%s"}}\n' "$KEY" | ont render
 printf '{"id":{"object_type":"intent","namespace":{"instance":"vps://palantirkc","account":"root"},"native_key":"%s"}}\n' "$KEY" | ont get
 ```
 
-- Zero-arg views: `intents_open`, `units_live`, `runs_running`, `findings_open`, `holds_on_work`, `principles`, `requests_unrouted`, `installs`, `bottlenecks`.
+- Zero-arg views: `intents_open`, `units_live`, `runs_running`, `findings_open`, `holds_on_work`, `principles`, `requests_unrouted`, `installs`, `bottlenecks`, `credit_pools`.
 - Single-arg views (native key): `units_of_intent` / `criteria_of_intent` (`intent`), `runs_of_unit` / `reviews_of_unit` (`unit`), `requests_by_topic` (`topic`).
-- Store functions (`ont fn <name>` with JSON stdin): `horizon`, `cost`, `flow`, `share`; SQL functions `sql_cost_by_role`, `sql_unit_trace`, `sql_check_host`, `sql_open_sessions`, `sql_release_plans`.
+- Store functions (`ont fn <name>` with JSON stdin): `horizon`, `cost`, `flow`, `share`; SQL functions `sql_cost_by_role`, `sql_unit_trace`, `sql_check_host`, `sql_open_sessions`, `sql_release_plans`, `sql_merge_clearance`, `sql_stop_disposition`, `sql_route_model`.
 - Schema planning: `ont schema plan <schema-file>` diffs a candidate schema before `ont schema install`.
 - Response: `search`/`around` -> `result.objects[].head.fields.<prop>.value`; `get` -> `observations[]` matching `head`; `render` -> `markdown`, `rows`, `truncated`. Check `result.basis.qualified` and loop `result.continuation` until null.
 
@@ -49,7 +49,7 @@ Full Id: `{"object_type","namespace":{"instance":"vps://palantirkc","account":"r
 | `record_principle`, `amend_principle`, `retire_principle`, `set_intent_principles` | Standing user wants & bindings |
 | `declare_host` | Register worker node (`host`, `node`, `machine`) |
 | `start_agent_session`, `transition_agent_session`, `record_session_event`, `upsert_automation_rule` | Orchestrator sessions, events, rules |
-| `record_disposition`, `record_check_run`, `record_release_plan`, `record_eval_run` | Dispositions, checks, release/eval runs |
+| `record_disposition`, `record_check_run`, `record_release_plan`, `record_eval_run`, `upsert_credit_pool` | Dispositions, checks, release/eval runs, credit pools |
 
 ## 5. Refusals and recovery
 
