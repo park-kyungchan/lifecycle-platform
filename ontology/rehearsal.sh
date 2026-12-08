@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fast ont-sql v30 schema rehearsal for ontology/work.schema.json.
+# Fast ont-sql v31 schema rehearsal for ontology/work.schema.json.
 # Usage: bash ontology/rehearsal.sh /path/to/ont
 set -euo pipefail
 [[ $# == 1 ]] || { echo 'usage: rehearsal.sh /path/to/ont' >&2; exit 2; }
@@ -75,7 +75,7 @@ def created(res, kind):
     return next(e["id"] for e in res["edits"] if e["id"]["object_type"] == kind and e["change"] == "initial")
 
 
-# 1. Seed roles.json from deploy/roles.json and install work@30 into the fresh ont-sql store.
+# 1. Seed roles.json from deploy/roles.json and install work@31 into the fresh ont-sql store.
 all_roles = sorted(json.loads(ROLES_SRC.read_text(encoding="utf-8"))["principals"]["uid:0"])
 principals = {"uid:0": all_roles}
 if os.geteuid() != 0:
@@ -84,12 +84,12 @@ if os.geteuid() != 0:
 (STORE / "roles.json").chmod(0o644)
 
 schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
-assert schema["version"] == 30, schema["version"]
+assert schema["version"] == 31, schema["version"]
 inst = ok(["schema", "install", str(SCHEMA)])
-assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 30 and (STORE / "work.sqlite").is_file(), inst
+assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 31 and (STORE / "work.sqlite").is_file(), inst
 
 desc = ok(["describe"])
-assert desc["schema"]["work"]["version"] == 30
+assert desc["schema"]["work"]["version"] == 31
 assert len(desc["result"]["object_types"]) == len(schema["object_types"])
 assert len(desc["result"]["action_types"]) == len(schema["action_types"])
 
@@ -197,5 +197,66 @@ assert fn_sess == [{"id": "sess-v30", "state": "waiting_signal", "risk_tier": "h
 fn_rel = fn("sql_release_plans", {"product": "ap", "limit": 10}, "deliver")
 assert len(fn_rel) == 1 and fn_rel[0]["product"] == "ap" and fn_rel[0]["action"] == "upgrade" and fn_rel[0]["recalled"] is False, fn_rel
 
-print("v30 ont-sql rehearsal: ok")
+# 7. work@31 additions: credit_pool, upsert_credit_pool, view credit_pools, and 3 SQL decision functions.
+pool_5h = oid("credit_pool", "agy-ultra-5h")
+pool_monthly = oid("credit_pool", "gcp-genai-monthly")
+pool_gpu = oid("credit_pool", "colab-gpu-monthly")
+apply("upsert_credit_pool", "pool-1", {"credit_pool": pool_5h, "provider": "provider-a", "pool_kind": "rolling_5h",
+                                       "remaining_pct": 80, "remaining_units": "80pct", "resets_at": "2026-12-08T15:00:00Z", "priority": 10}, role="watch")
+apply("upsert_credit_pool", "pool-2", {"credit_pool": pool_monthly, "provider": "provider-b", "pool_kind": "monthly_credit",
+                                       "remaining_pct": 65, "remaining_units": "100usd", "expires_at": "2026-12-12T00:00:00Z", "priority": 20}, role="measure")
+apply("upsert_credit_pool", "pool-3", {"credit_pool": pool_gpu, "provider": "provider-c", "pool_kind": "gpu_unit",
+                                       "remaining_pct": 90, "remaining_units": "400u", "priority": 30}, role="lead")
+
+v_pools = ok(["render"], body={"view": "credit_pools", "args": {}})
+v_pools = v_pools.get("result", v_pools)
+assert v_pools["rows"] == 3 and "agy-ultra-5h" in v_pools["markdown"] and "gcp-genai-monthly" in v_pools["markdown"], v_pools
+
+fn_route_high = fn("sql_route_model", {"risk_tier": "high"}, "dispatch")
+assert len(fn_route_high) == 3 and fn_route_high[0]["pool_key"] == "agy-ultra-5h" and fn_route_high[0]["tier_rank"] == 1, fn_route_high
+assert fn_route_high[0]["recommended_tier"] == "frontier_high" and fn_route_high[1]["pool_key"] == "gcp-genai-monthly", fn_route_high
+
+# Deplete rolling_5h below 15% and verify monthly_credit takes priority 1.
+apply("upsert_credit_pool", "pool-1-low", {"credit_pool": pool_5h, "provider": "provider-a", "pool_kind": "rolling_5h",
+                                           "remaining_pct": 10, "remaining_units": "10pct", "resets_at": "2026-12-08T15:00:00Z", "priority": 10}, role="watch")
+fn_route_fallback = fn("sql_route_model", {"risk_tier": "low"}, "measure")
+assert fn_route_fallback[0]["pool_key"] == "gcp-genai-monthly" and fn_route_fallback[0]["recommended_tier"] == "fast_low", fn_route_fallback
+assert fn_route_fallback[-1]["pool_key"] == "agy-ultra-5h" and fn_route_fallback[-1]["route_reason"] == "depleted_fallback", fn_route_fallback
+
+# sql_merge_clearance: running unit -> blocked (unit_not_accepted); after accept + review -> clear; with hold -> blocked.
+mc_running = fn("sql_merge_clearance", {"unit": "u-v30"}, "deliver")
+assert mc_running["clearance"] == "blocked" and mc_running["reason"] == "unit_not_accepted", mc_running
+
+head_sha = "c" * 40
+apply("record_head", "head-1", {"unit": unit_id, "head": head_sha, "writers": ["rehearsal-writer"]}, role="dispatch")
+rev_id = created(apply("start_unit_review", "rev-1", {"kind": "packet", "head": head_sha, "model": "fixture-model", "effort": "high",
+                                                      "prompt": "/tmp/p.md", "prompt_sha256": "d" * 64, "unit": unit_id, "round": 1}, role="dispatch"), "review")
+apply("close_unit_review", "rev-1-close", {"review": rev_id, "verdict": "accept", "report": "/tmp/r.md", "report_sha256": "e" * 64,
+                                           "session": "rehearsal-reviewer", "unit": unit_id}, role="dispatch")
+apply("accept_unit", "acc-1", {"unit": unit_id, "head": head_sha}, role="dispatch")
+mc_clear = fn("sql_merge_clearance", {"unit": "u-v30"}, "lead")
+assert mc_clear["clearance"] == "clear" and mc_clear["reason"] == "all_gates_clear" and mc_clear["accepted_reviews"] == 1, mc_clear
+
+hold_u = created(apply("set_hold", "hold-u", {"subject": unit_id, "effect": "merge", "until": "rehearsal"}), "hold")
+mc_held = fn("sql_merge_clearance", {"unit": "u-v30"}, "watch")
+assert mc_held["clearance"] == "blocked" and mc_held["reason"] == "active_hold" and mc_held["active_holds"] == 1, mc_held
+apply("lift_hold", "lift-u", {"hold": hold_u, "reason": "done"})
+
+# sql_stop_disposition: 1 review -> continue; 2 reviews -> escalate; 3 reviews -> stop.
+sd_1 = fn("sql_stop_disposition", {"unit": "u-v30"}, "dispatch")
+assert sd_1["disposition"] == "continue" and sd_1["review_rounds"] == 1, sd_1
+rev_2 = created(apply("start_unit_review", "rev-2", {"kind": "packet", "head": head_sha, "model": "fixture-model", "effort": "high",
+                                                     "prompt": "/tmp/p2.md", "prompt_sha256": "d" * 64, "unit": unit_id, "round": 2}, role="dispatch"), "review")
+apply("close_unit_review", "rev-2-close", {"review": rev_2, "verdict": "revise", "report": "/tmp/r2.md", "report_sha256": "e" * 64,
+                                           "session": "rehearsal-reviewer-2", "unit": unit_id}, role="dispatch")
+sd_2 = fn("sql_stop_disposition", {"unit": "u-v30"}, "watch")
+assert sd_2["disposition"] == "escalate" and sd_2["review_rounds"] == 2, sd_2
+rev_3 = created(apply("start_unit_review", "rev-3", {"kind": "packet", "head": head_sha, "model": "fixture-model", "effort": "high",
+                                                     "prompt": "/tmp/p3.md", "prompt_sha256": "d" * 64, "unit": unit_id, "round": 3}, role="dispatch"), "review")
+apply("close_unit_review", "rev-3-close", {"review": rev_3, "verdict": "revise", "report": "/tmp/r3.md", "report_sha256": "e" * 64,
+                                           "session": "rehearsal-reviewer-3", "unit": unit_id}, role="dispatch")
+sd_3 = fn("sql_stop_disposition", {"unit": "u-v30"}, "lead")
+assert sd_3["disposition"] == "stop" and sd_3["reason"] == "review_round_cap_reached" and sd_3["review_rounds"] == 3, sd_3
+
+print("v31 ont-sql rehearsal: ok")
 PY

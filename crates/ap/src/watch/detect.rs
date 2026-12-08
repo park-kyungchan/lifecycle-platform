@@ -822,3 +822,11 @@ pub(crate) fn records(s: &mut impl System, now: u64, prior: Option<&Value>) -> R
     r.state = Some(json!({"backup_at": utc(backup_at), "copied_at": utc(copied_at)}));
     Ok(r)
 }
+
+/// Offline check for `credit_pool` objects expiring within 5 days with `remaining_pct >= 20`.
+pub fn credit_expiry(
+    pools: &[super::credit_expiry::CreditPoolReading],
+    now: u64,
+) -> Vec<super::credit_expiry::CreditExpiryAlert> {
+    super::credit_expiry::detect_expiring_pools(pools, now)
+}
