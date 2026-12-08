@@ -156,6 +156,17 @@ form=$(ls "$t/remote/r/dir" | grep -cE '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite
 sleep 1; conf "$R,\"keep\":1"; echo four > "$store"; run
 { [ "$rc" -eq 0 ] && [ "$(ls "$t/remote/r/dir" | grep -cE '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite(\.gpg)?$')" -eq 1 ] && [ -e "$t/remote/r/dir/notes.txt" ]; } && ok "keep 1 leaves the newest file of the form" || bad "keep 1 rc=$rc"
 
+# keep_daily: besides the newest keep=2, the newest file of each of the newest 3 UTC days stays; the rest of the form goes.
+mkdir -p "$t/remote/r/daily"
+for day in 01 02 03 04 05; do for hh in 01 02 03; do echo old > "$t/remote/r/daily/202001${day}T${hh}0000Z-aaaaaaaaaaaa.sqlite.gpg"; done; done
+echo x > "$t/remote/r/daily/notes.txt"
+printf '{"store":"%s","state":"%s","remote":"r:daily","recipient":"%s","keep":2,"keep_daily":3}\n' "$store" "$state" "$rcp" > "$t/c.json"
+echo daily > "$store"; run; name=$(rec 'r["remote_name"]')
+left=$(ls "$t/remote/r/daily" | tr '\n' ' ')
+{ [ "$rc" -eq 0 ] && [ "$left" = "20200104T030000Z-aaaaaaaaaaaa.sqlite.gpg 20200105T030000Z-aaaaaaaaaaaa.sqlite.gpg $name notes.txt " ] \
+  && [ "$(rec 'len(r["deleted"])')" -eq 13 ]; } \
+  && ok "keep_daily 3 with keep 2: the new file, the newest of 2020-01-05 and of 2020-01-04 stay; 13 older deleted; foreign kept" || bad "keep_daily rc=$rc left=$left"
+conf "$R"
 # a listing of more than 64 KiB after the new name: the name is still found (no SIGPIPE of the match), the run ends 0 and prunes.
 conf "$R,\"keep\":2"; echo big > "$store"
 LSF_EXTRA=4000 run
@@ -260,10 +271,10 @@ run; { [ "$rc" -eq 0 ] && state_clean; } && ok "the first run after that kill le
 
 # settings that are refused: exit 2 before the lock; nothing runs, no record, nothing under a bad path.
 rm -rf "$state"; : > "$t/calls.log"
-for bad_conf in ',"remote":"r:../x"' ',"remote":"r:dir; touch pwn"' ',"remote":"-r:dir"' ',"remote":"r:dir x"' ',"remote":"dir"' ',"remote":"r:$(id)"' ',"remote":5' ',"keep":0' ',"keep":61' ',"keep":"5"' ',"keep":true' ',"keep":1.5'; do
+for bad_conf in ',"remote":"r:../x"' ',"remote":"r:dir; touch pwn"' ',"remote":"-r:dir"' ',"remote":"r:dir x"' ',"remote":"dir"' ',"remote":"r:$(id)"' ',"remote":5' ',"keep":0' ',"keep":61' ',"keep":"5"' ',"keep":true' ',"keep":1.5' ',"keep_daily":-1' ',"keep_daily":401' ',"keep_daily":"3"' ',"keep_daily":true'; do
   conf ",\"remote\":\"r:dir\"$bad_conf"; case "$bad_conf" in *remote*) conf "$bad_conf" ;; esac
   run; { [ "$rc" -eq 2 ] && [ ! -e "$state" ] && [ ! -s "$t/calls.log" ] && [ ! -e "$PWD/pwn" ] && [ -z "$(cat "$t/out")" ]; } || bad "refuse $bad_conf rc=$rc"
-done; ok "refused settings (shell characters, spaces, a leading dash, no colon, wrong types, keep out of 1..60): exit 2, nothing run"
+done; ok "refused settings (shell characters, spaces, a leading dash, no colon, wrong types, keep out of 1..60, keep_daily out of 0..400): exit 2, nothing run"
 good=1
 for bad_rcp in '"rel/path"' '5' '"/a\u0001b"' '"/a\nb"' '""' 'null' '["/x"]' 'true'; do
   conf ",\"remote\":\"r:dir\",\"recipient\":$bad_rcp"; : > "$t/calls.log"; run

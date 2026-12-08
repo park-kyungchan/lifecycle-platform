@@ -6,11 +6,13 @@
 #   state     a directory             (default /var/lib/agent-platform/backup): lock, last.json
 #   remote    an rclone path such as name:dir/sub, or absent
 #   keep      files that stay on the remote per domain (or total for legacy single-file), 1 to 60 (default 14)
+#   keep_daily besides those, the newest file of each of the newest `keep_daily` UTC days that hold one stays,
+#             per domain, 0 to 400 (default 0: none)
 #   recipient an absolute path of a file that holds exactly one OpenPGP public key (binary or armored); required
 #             for a remote: only the backup encrypted with `gpg` to that key leaves the host, never the plain
 #             backup; no private key or passphrase is read, made or kept here
 # The name on the remote: `<domain>-<YYYYMMDDTHHMMSSZ>-<12 hex of the plain backup's sha256>.sqlite.gpg` for SQL-core
-# multi-domain backups (pruned per domain, newest `keep` each), or `<YYYYMMDDTHHMMSSZ>-<12 hex>.sqlite.gpg` for a
+# multi-domain backups (pruned per domain, newest `keep` each and the newest of each of `keep_daily` days), or `<YYYYMMDDTHHMMSSZ>-<12 hex>.sqlite.gpg` for a
 # legacy single-file backup (pruning keeps newest `keep` of `.sqlite.gpg` and `.sqlite` together). No other name is deleted.
 # Exit 0: backup made, remote step copied, unchanged or none (also `backup: busy`). 3: backup made, a remote step
 # failed (code recipient_missing, encrypt_failed, remote_copy_failed, remote_list_failed, remote_prune_failed).
@@ -21,7 +23,7 @@ set -euo pipefail
 
 cfg=${AP_BACKUP_CONFIG-/etc/agent-platform/backup.json}
 [ -n "$cfg" ] || { echo "refuse: AP_BACKUP_CONFIG is empty" >&2; exit 2; }
-# The settings, validated, one per line: store, state, remote (empty: none), keep, recipient (empty: none).
+# The settings, validated, one per line: store, state, remote (empty: none), keep, keep_daily, recipient (empty: none).
 mapfile -t cfgv < <(python3 -I -c '
 import json, os, re, sys
 p = sys.argv[1]
@@ -39,11 +41,13 @@ remote = d.get("remote") or ""
 assert isinstance(remote, str) and (remote == "" or re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*:[A-Za-z0-9_./-]*", remote) and ".." not in remote), "remote"
 keep = d.get("keep", 14)
 assert type(keep) is int and 1 <= keep <= 60, "keep"
+keep_daily = d.get("keep_daily", 0)
+assert type(keep_daily) is int and 0 <= keep_daily <= 400, "keep_daily"
 recipient = text("recipient", "/") if "recipient" in d else ""
-print(store, state, remote, keep, recipient, sep="\n")
+print(store, state, remote, keep, keep_daily, recipient, sep="\n")
 ' "$cfg" 2> /dev/null) || { echo "refuse: the settings file is not valid" >&2; exit 2; }
-[ "${#cfgv[@]}" -eq 5 ] || { echo "refuse: the settings file is not valid" >&2; exit 2; }
-store=${cfgv[0]}; state=${cfgv[1]}; remote=${cfgv[2]}; keep=${cfgv[3]}; recipient=${cfgv[4]}
+[ "${#cfgv[@]}" -eq 6 ] || { echo "refuse: the settings file is not valid" >&2; exit 2; }
+store=${cfgv[0]}; state=${cfgv[1]}; remote=${cfgv[2]}; keep=${cfgv[3]}; keep_daily=${cfgv[4]}; recipient=${cfgv[5]}
 [ -n "$store" ] && [ -n "$state" ] || { echo "refuse: a path setting is empty" >&2; exit 2; }
 
 mkdir -p -- "$state"
@@ -52,6 +56,26 @@ flock -n 9 || { echo "backup: busy"; exit 0; }
 rm -rf -- "$state"/.last.json.* "$state"/.enc.*   # files a killed run left; this run holds the lock
 
 now() { date -u "$1"; }
+
+# prune_names <keep> <keep_daily> <new name>: reads candidate names on stdin (sorted, oldest first) and prints the
+# ones to delete, oldest first: all but the newest `keep`, the newest name of each of the newest `keep_daily` UTC days
+# (the YYYYMMDD of the name) and the new name.
+prune_names() {
+  python3 -I -c '
+import re, sys
+keep, daily, new = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+names = [n for n in sys.stdin.read().split("\n") if n]
+stay = set(names[-keep:]) | {new}
+newest = {}
+for n in names:
+    newest[re.search(r"([0-9]{8})T[0-9]{6}Z-", n).group(1)] = n
+for day in (sorted(newest)[-daily:] if daily else []):
+    stay.add(newest[day])
+for n in names:
+    if n not in stay:
+        print(n)
+' "$1" "$2" "$3"
+}
 at=$(now +%Y-%m-%dT%H:%M:%SZ)
 backup=""; sha=""; bytes=""; retention=null; remote_state=none; remote_name=""; rsha=""; code=""; deleted=()
 
@@ -201,10 +225,10 @@ if [ "$mode" = sql ]; then
   for (( i = 0; i < ${#domains[@]}; i++ )); do
     domain=${domains[i]}; name=${remote_names[i]}
     mapfile -t old < <(printf '%s\n' "$listing" | grep -E "^${domain}-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite(\.gpg)?$" | LC_ALL=C sort || true)
-    excess=$(( ${#old[@]} - keep ))
-    for (( j = 0; j < excess; j++ )); do
-      [ "${old[j]}" != "$name" ] || continue
-      if rclone deletefile "$base${old[j]}" > /dev/null 2>&1; then deleted+=("${old[j]}")
+    mapfile -t gone < <(printf '%s\n' "${old[@]}" | prune_names "$keep" "$keep_daily" "$name")
+    for g in "${gone[@]}"; do
+      [ -n "$g" ] || continue
+      if rclone deletefile "$base$g" > /dev/null 2>&1; then deleted+=("$g")
       else remote_state=failed; code=remote_prune_failed; finish 3; fi
     done
   done
@@ -216,12 +240,13 @@ else
   listing=$(rclone lsf "$remote" 2> /dev/null) || { code=remote_list_failed; finish 3; }
   grep -xF -- "$name" <<< "$listing" > /dev/null || { code=remote_list_failed; finish 3; }   # a here-string: no pipe, so no SIGPIPE on a long listing
   remote_state=copied; remote_name=$name
-  # Only names of the two forms this script writes or wrote are candidates; the newest `keep` stay; the new file never goes.
+  # Only names of the two forms this script writes or wrote are candidates; the newest `keep` and the daily ones stay;
+  # the new file never goes.
   mapfile -t old < <(printf '%s\n' "$listing" | grep -E '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite(\.gpg)?$' | LC_ALL=C sort || true)
-  excess=$(( ${#old[@]} - keep ))
-  for (( i = 0; i < excess; i++ )); do
-    [ "${old[i]}" != "$name" ] || continue
-    if rclone deletefile "$base${old[i]}" > /dev/null 2>&1; then deleted+=("${old[i]}")
+  mapfile -t gone < <(printf '%s\n' "${old[@]}" | prune_names "$keep" "$keep_daily" "$name")
+  for g in "${gone[@]}"; do
+    [ -n "$g" ] || continue
+    if rclone deletefile "$base$g" > /dev/null 2>&1; then deleted+=("$g")
     else remote_state=failed; code=remote_prune_failed; finish 3; fi
   done
 fi
