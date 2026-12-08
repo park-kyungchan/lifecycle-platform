@@ -26,14 +26,17 @@ const CACHE_VERSION: u32 = 1;
 
 /// The prices `ap` was built with (R2).
 const PRICES: &str = include_str!("../../../../evals/prices.tsv");
-const STAGE_DIRS: [&str; 2] = [
+pub const STAGE_DIRS: [&str; 3] = [
     "/var/lib/agent-platform/units",
     "/var/lib/agent-platform/reviews",
+    "/var/lib/agent-platform/pages",
 ];
 const DOOR_LOG: &str = "/var/lib/agent-platform/door.jsonl";
 const TEMP_ROOTS: [&str; 2] = ["/tmp", "/var/tmp"];
-/// The word `crates/ap/src/run.rs` gives a Claude stage's `runtime` (`Runtime::word`), also the pass's.
+/// The word `crates/ap/src/run.rs` gives a Claude stage's `runtime` (`Runtime::word`), also the pass's default.
 const RUNTIME: &str = "claude";
+/// The runtimes `ap measure sessions` reads and measures (`crates/ap/src/run.rs` `Runtime::word`).
+const RUNTIMES: [&str; 3] = ["claude", "agy", "codex"];
 /// The model of the lines a code-mode script produces: no model of its own (R5).
 const SYNTHETIC: &str = "<synthetic>";
 const DAY: u64 = 86_400;
@@ -269,9 +272,18 @@ fn session_files(accounts: &[PathBuf]) -> Walked {
 
 struct Stage {
     path: String,
+    runtime: String,
+    model: String,
     session: String,
     role: String,
+    account: String,
+    cwd: String,
     start: String,
+    end: String,
+    state: String,
+    turns: u64,
+    tokens: [u64; KINDS],
+    has_tokens: bool,
     from_store: bool,
 }
 fn stage_walk(
@@ -335,18 +347,48 @@ fn read_stages(work_root: &str, stage_dirs: &[String], skipped: &mut u64) -> Vec
         else {
             continue;
         };
-        let Some(session) = o.get("session").and_then(Value::as_str) else {
-            continue;
-        };
         let text = |k: &str, default: &str| match o.get(k) {
             Some(Value::String(v)) if !v.is_empty() => v.clone(),
             _ => default.to_owned(),
         };
+        let account = o
+            .get("account")
+            .and_then(Value::as_str)
+            .filter(|a| !a.is_empty())
+            .and_then(|a| Path::new(a).file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        let tok_obj = o.get("tokens").and_then(Value::as_object);
+        let tok_of = |k: &str| tok_obj.and_then(|t| t.get(k)).and_then(Value::as_u64);
+        let (ti, to, tcr, tcc) = (
+            tok_of("input"),
+            tok_of("output"),
+            tok_of("cache_read"),
+            tok_of("cache_creation"),
+        );
+        let has_tokens = ti.is_some() || to.is_some() || tcr.is_some() || tcc.is_some();
+        let tokens = [
+            ti.unwrap_or(0),
+            to.unwrap_or(0),
+            tcr.unwrap_or(0),
+            tcc.unwrap_or(0),
+            0,
+        ];
         stages.push(Stage {
             path: f.to_string_lossy().into_owned(),
-            session: session.to_owned(),
+            runtime: text("runtime", RUNTIME),
+            model: text("model", "unknown"),
+            session: text("session", ""),
             role: text("role", "unknown"),
+            account,
+            cwd: text("cwd", ""),
             start: text("start", ""),
+            end: text("end", ""),
+            state: text("state", ""),
+            turns: o.get("turns").and_then(Value::as_u64).unwrap_or(0),
+            tokens,
+            has_tokens,
             from_store,
         });
     }
@@ -881,6 +923,7 @@ struct Day {
 }
 #[derive(Default)]
 struct Run {
+    runtime: String,
     session: String,
     role: String,
     cwd: String,
@@ -889,6 +932,8 @@ struct Run {
     messages: Vec<(String, [u64; KINDS])>,
     models: BTreeMap<String, u64>,
     days: BTreeMap<String, Day>,
+    started_at: Option<String>,
+    ended_at: Option<String>,
 }
 
 fn under(path: &str, root: &str) -> bool {
@@ -1002,6 +1047,7 @@ impl Pass<'_> {
         }
         let account = self.read.account.get(session).cloned().unwrap_or_default();
         self.runs.entry(key.clone()).or_insert_with(|| Run {
+            runtime: RUNTIME.to_owned(),
             session: session.to_owned(),
             role,
             cwd,
@@ -1024,16 +1070,19 @@ impl Pass<'_> {
     }
 }
 
-/// Assigns messages, calls and refusals to their runs.
+/// Assigns messages, calls and refusals to their runs, plus direct `.run.json` stage summaries for
+/// `agy`, `codex`, and any completed `claude` stage run without a local JSONL transcript.
 fn assemble(o: &Options, read: Read, stages: Vec<Stage>) -> Pass<'_> {
     let mut by_session: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut order: Vec<usize> = (0..stages.len()).collect();
     order.sort_by(|a, b| stages[*a].start.cmp(&stages[*b].start));
     for i in order {
-        by_session
-            .entry(stages[i].session.clone())
-            .or_default()
-            .push(i);
+        if stages[i].runtime == RUNTIME && !stages[i].session.is_empty() {
+            by_session
+                .entry(stages[i].session.clone())
+                .or_default()
+                .push(i);
+        }
     }
     let mut owner = BTreeMap::new();
     for (mid, m) in &read.messages {
@@ -1142,6 +1191,89 @@ fn assemble(o: &Options, read: Read, stages: Vec<Stage>) -> Pass<'_> {
                 .refusals += direct.max(carried);
         }
     }
+    // Direct `.run.json` measurement for `agy`, `codex`, and any completed `claude` stage run
+    // without a local JSONL transcript (R3, R5, R6).
+    for st in &p.stages {
+        if !RUNTIMES.contains(&st.runtime.as_str()) || st.state == "running" {
+            continue;
+        }
+        let key = Key::Record(st.path.clone());
+        if p.runs.get(&key).is_some_and(|r| !r.messages.is_empty()) {
+            continue;
+        }
+        let route = route_of(&st.cwd, o, Some(st));
+        if route != "engineering" {
+            p.skipped_route.insert(key);
+            continue;
+        }
+        let ts = if st.end.len() >= 10 {
+            st.end.as_str()
+        } else if st.start.len() >= 10 {
+            st.start.as_str()
+        } else {
+            continue;
+        };
+        let Some(day) = ts.get(..10) else {
+            continue;
+        };
+        if day < o.since.as_str() {
+            continue;
+        }
+        let usd = micros(Some(&st.model), &st.tokens, &o.rates);
+        let msgs = if st.turns > 0 {
+            st.turns
+        } else if st.has_tokens || usd > 0 {
+            1
+        } else {
+            0
+        };
+        let started = if st.start.len() >= 19 {
+            second(&st.start)
+        } else {
+            second(ts)
+        };
+        let mut ended = if st.end.len() >= 19 {
+            second(&st.end)
+        } else {
+            started.clone()
+        };
+        if ended < started {
+            ended = started.clone();
+        }
+        let session = if !st.session.is_empty() {
+            st.session.clone()
+        } else {
+            format!("stage-{}", &hex32(&st.runtime, "", &st.path)[..16])
+        };
+        let run = p.runs.entry(key).or_insert_with(|| Run {
+            runtime: st.runtime.clone(),
+            session: session.clone(),
+            role: st.role.clone(),
+            cwd: st.cwd.clone(),
+            account: st.account.clone(),
+            stage_read: true,
+            ..Run::default()
+        });
+        run.runtime = st.runtime.clone();
+        run.session = session;
+        run.role = st.role.clone();
+        if run.cwd.is_empty() {
+            run.cwd = st.cwd.clone();
+        }
+        if run.account.is_empty() {
+            run.account = st.account.clone();
+        }
+        run.stage_read = true;
+        run.started_at = Some(started.clone());
+        run.ended_at = Some(ended);
+        if st.has_tokens || msgs > 0 {
+            run.messages.push((started, st.tokens));
+            *run.models.entry(st.model.clone()).or_default() += msgs.max(1);
+        }
+        let d = run.days.entry(day.to_owned()).or_default();
+        d.messages += msgs;
+        d.usd_micros += usd;
+    }
     p
 }
 
@@ -1242,7 +1374,7 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
     let since_epoch = day_start(&o.since).unwrap_or(0);
     let st = o.store.as_deref();
     // The reads of the store come before any effect: a failed one ends the pass with nothing applied.
-    let found = store::search_bulk_timed(s, st, "run", vec![json!({"eq": ["runtime", RUNTIME]})])?;
+    let found = store::search_bulk_timed(s, st, "run", vec![json!({"in": ["runtime", RUNTIMES]})])?;
     let intents = store::search_every_where(s, st, "intent", None, store::PAGE)?.0;
     let walked = session_files(&o.accounts);
     let mut skipped = walked.skipped;
@@ -1294,7 +1426,13 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
             .map(|r| r.session.clone())
             .or_else(|| existing.and_then(|(_, f)| f["session"].as_str().map(str::to_owned)))
             .unwrap_or_default();
-        let base = hex32(RUNTIME, &session, &record);
+        let runtime = mine
+            .as_ref()
+            .map(|r| r.runtime.as_str())
+            .or_else(|| existing.and_then(|(_, f)| f["runtime"].as_str()))
+            .filter(|r| !r.is_empty())
+            .unwrap_or(RUNTIME);
+        let base = hex32(runtime, &session, &record);
         let mut days: BTreeMap<String, Day> =
             mine.as_ref().map(|r| r.days.clone()).unwrap_or_default();
         for (day, n) in doors.get(&record).into_iter().flatten() {
@@ -1360,18 +1498,20 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
                 let model = most(true)
                     .or_else(|| most(false))
                     .unwrap_or_else(|| "unknown".to_owned());
-                let first = run
-                    .messages
-                    .iter()
-                    .map(|(ts, _)| second(ts))
-                    .min()
-                    .unwrap_or_default();
-                let last = run
-                    .messages
-                    .iter()
-                    .map(|(ts, _)| second(ts))
-                    .max()
-                    .unwrap_or_default();
+                let first = run.started_at.clone().unwrap_or_else(|| {
+                    run.messages
+                        .iter()
+                        .map(|(ts, _)| second(ts))
+                        .min()
+                        .unwrap_or_default()
+                });
+                let last = run.ended_at.clone().unwrap_or_else(|| {
+                    run.messages
+                        .iter()
+                        .map(|(ts, _)| second(ts))
+                        .max()
+                        .unwrap_or_default()
+                });
                 let sum = |i: &[usize]| -> u64 {
                     run.messages
                         .iter()
@@ -1379,7 +1519,7 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
                         .sum()
                 };
                 let mut x = json!({"session": cut(&run.session, 200), "role": cut(&run.role, 40),
-                    "runtime": RUNTIME, "model": cut(&model, 80), "started_at": first, "ended_at": last,
+                    "runtime": cut(runtime, 40), "model": cut(&model, 80), "started_at": first, "ended_at": last,
                     "host": id("host", "local"),
                     "input_tokens": sum(&[0]), "cache_read_tokens": sum(&[2]),
                     "cache_write_tokens": sum(&[3, 4]), "output_tokens": sum(&[1])});

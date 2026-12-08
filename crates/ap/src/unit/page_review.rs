@@ -36,6 +36,9 @@ const REVIEWER: [&str; 8] = [
 ];
 const DIRECTORY: &str = "/var/lib/agent-platform/reviews";
 const TIMEOUT: u64 = 7200;
+/// Hard review convergence cap: at most 3 closed `accept`/`repair` reviews per unit or intent
+/// subject unless `--again <reason>` (or `again` in JSON) is explicitly given (R34).
+pub const MAX_REVIEW_ROUNDS: usize = 3;
 /// The states `systemctl is-active` answers while something of a unit may live.
 const ALIVE: [&str; 5] = [
     "active",
@@ -285,10 +288,6 @@ fn call(
         (None, Some(i)) => (false, key(i, "intent")?),
         _ => return Err(bad("intent")),
     };
-    // A look that names why it looks again is a look at a page's digest, not an intent's plan (R33).
-    if !page && r.get("again").is_some() {
-        return Err(bad("again"));
-    }
     let mut new = None;
     if let Some(which) = ending {
         key(&r[which], which)?;
@@ -778,6 +777,23 @@ fn look_at(
                 "unit",
                 json!({"review": k, "verdict": v["verdict"], "report": v["report"],
                     "closed_at": v["closed_at"]}),
+            ));
+        }
+    }
+    // Hard 3-round review convergence cap (R34): at most MAX_REVIEW_ROUNDS closed accept/repair
+    // reviews per unit/intent subject unless `again` / `--again <reason>` is explicitly passed.
+    if new.again.is_none() {
+        let closed = list
+            .iter()
+            .filter(|(_, v)| {
+                v["status"] == "closed" && (v["verdict"] == "accept" || v["verdict"] == "repair")
+            })
+            .count();
+        if closed >= MAX_REVIEW_ROUNDS {
+            return Err(fail(
+                "review_round_cap",
+                look.member(),
+                json!({"closed": closed, "limit": MAX_REVIEW_ROUNDS}),
             ));
         }
     }
