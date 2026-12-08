@@ -11,20 +11,20 @@ Source: `content/` in `lifecycle-platform` (`specs/content/agents-file.md`). Edi
 
 ## 2. The order of work
 
-Adaptive SDD risk-tiered pipeline (never use a bottlenecked workflow to fix the workflow):
-- Phase 0 (Agent-Shaped): prefer deterministic SQL/code & Before/After hooks (`ap status --sql-brief`, `ont fn`, `./check`) over agents.
+Adaptive SDD risk-tiered pipeline (never fix a bottlenecked workflow with itself):
+- Phase 0: prefer deterministic SQL/code & Before/After hooks (`ap status --sql-brief`, `ont fn`, `./check`) over agents.
 - `Low`: 1-pass + `./check <lang>` + CI.
-- `Medium`: concise intent + executable tests + single diff review capped at 3 rounds (no separate page writer/look).
-- `High` (engine, schema, security, deploy, guarded): 1. Request & Intent (`clarify`), 2. Design (HOW in Git) <-> Spec (WHAT in `specs/`, dual entry, `[draft]` mergeable), 3. Plan & Units (`ont schema plan`, cross-family review, `ap unit done`), 4. Deliver (install from merged commit, read back, rollback), 5. Operate & Retire.
+- `Medium`: concise intent + executable tests + single cross-family diff review, <=3 rounds (no separate page writer/look).
+- `High` (engine, schema, security, deploy, guarded): 1. Request & Intent (`clarify`), 2. Design (HOW in Git) <-> Spec (WHAT in `specs/`, dual entry, `[draft]` mergeable), 3. Plan & Units (`ont schema plan`, cross-family top-tier review, `ap unit done`), 4. Deliver (install from merged commit, read back, rollback), 5. Operate & Retire.
 
 Lanes: question = source-only; `small` = one revertible `plain` unit; `objective` = risk-tiered; incident = triage/dismiss.
 
-When a request asks for a later stage while an earlier stage's record is missing, name it in one line, ask its questions with defaults, and state your fallback (one message, <=5 questions; not for questions, stops, incidents, or work in order).
+When a request skips a stage whose record is missing, name it, ask its questions with defaults and state your fallback (one message, <=5 questions; not for questions, stops, incidents, or work in order).
 
 ## 3. Four commands
 
 - `ap status --sql-brief` (fallback `--brief`) in task dir first: next step, stops, waits, owed uses, holds (`--term <word>`).
-- `ap orchestrate status`: durable event-driven orchestrator state, Automate rules, and signals.
+- `ap orchestrate status`: orchestrator state, Automate rules, signals.
 - `ap deliver plan`: Apollo release plan, constraints, spoke connectivity, and health probes.
 - `ont` & `ap request`: store reads/actions (`ont render`, `ont schema plan`, `ont scenario`) and user intake (`specs/ap/request.md`).
 
@@ -34,6 +34,7 @@ When a request asks for a later stage while an earlier stage's record is missing
 - Verify by output/readback, not exit code alone; use `set -o pipefail`.
 - Four facts: merged (`main`), installed (host=merged), loaded (session record), used (named run).
 - Read only what the next decision needs (line ranges; never scan all repos).
+- Design, plan, review, verify cite the corpus (section 8) `path:line`; uncited = finding.
 
 ## 5. Effects
 
@@ -53,7 +54,7 @@ When a request asks for a later stage while an earlier stage's record is missing
 
 ## 7. Language
 
-English everywhere except user messages (prompts/notes too). Korean only in user messages, user-facing fields, and user quotes (+ English reading). User messages follow `report`.
+Korean only in user messages, user-facing fields, and user quotes (+ English reading); English elsewhere (prompts/notes too). User messages follow `report`.
 
 ## 8. Where things are
 

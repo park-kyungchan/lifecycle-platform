@@ -15,6 +15,7 @@
       "gemini-4-carbon-medium",
       "gemini-4-carbon-high",
       "sonnet",
+      "opus",
       "haiku",
       "gpt-6.1-terra",
       "gpt-6-luna"
@@ -43,6 +44,9 @@
       "/root/.codex-template"
     ],
     "claude/sonnet": [
+      "/root/.claude"
+    ],
+    "claude/opus": [
       "/root/.claude"
     ],
     "claude/haiku": [
@@ -232,6 +236,10 @@
         "gemini-4-neon-high"
       ],
       [
+        "claude",
+        "opus"
+      ],
+      [
         "codex",
         "gpt-6.2-sol"
       ]
@@ -250,8 +258,8 @@
             "gemini-4-hydrogen-low"
           ],
           "verifier": [
-            "agy",
-            "gemini-4-neon-low"
+            "claude",
+            "opus"
           ]
         },
         "large": {
@@ -260,8 +268,8 @@
             "gemini-4-neon-low"
           ],
           "verifier": [
-            "agy",
-            "gemini-4-neon-low"
+            "claude",
+            "opus"
           ]
         }
       },
@@ -272,8 +280,8 @@
             "gemini-4-hydrogen-low"
           ],
           "verifier": [
-            "agy",
-            "gemini-4-neon-low"
+            "claude",
+            "opus"
           ]
         },
         "large": {
@@ -282,8 +290,8 @@
             "gemini-4-neon-low"
           ],
           "verifier": [
-            "agy",
-            "gemini-4-neon-low"
+            "claude",
+            "opus"
           ]
         }
       },
@@ -294,8 +302,8 @@
             "gemini-4-hydrogen-low"
           ],
           "verifier": [
-            "agy",
-            "gemini-4-neon-low"
+            "claude",
+            "opus"
           ]
         },
         "large": {
@@ -304,8 +312,8 @@
             "gemini-4-neon-low"
           ],
           "verifier": [
-            "agy",
-            "gemini-4-neon-low"
+            "claude",
+            "opus"
           ]
         }
       },
@@ -316,8 +324,8 @@
             "gemini-4-hydrogen-low"
           ],
           "verifier": [
-            "agy",
-            "gemini-4-neon-low"
+            "claude",
+            "opus"
           ]
         },
         "large": {
@@ -326,8 +334,8 @@
             "gemini-4-neon-low"
           ],
           "verifier": [
-            "agy",
-            "gemini-4-neon-low"
+            "claude",
+            "opus"
           ]
         }
       },
@@ -338,8 +346,8 @@
             "gemini-4-hydrogen-low"
           ],
           "verifier": [
-            "agy",
-            "gemini-4-neon-low"
+            "claude",
+            "opus"
           ]
         },
         "large": {
@@ -348,8 +356,8 @@
             "gemini-4-neon-low"
           ],
           "verifier": [
-            "agy",
-            "gemini-4-neon-low"
+            "claude",
+            "opus"
           ]
         }
       },
@@ -360,8 +368,8 @@
             "gemini-4-hydrogen-low"
           ],
           "verifier": [
-            "agy",
-            "gemini-4-neon-low"
+            "claude",
+            "opus"
           ]
         },
         "large": {
@@ -370,8 +378,8 @@
             "gemini-4-neon-low"
           ],
           "verifier": [
-            "agy",
-            "gemini-4-neon-low"
+            "claude",
+            "opus"
           ]
         }
       },
@@ -382,8 +390,8 @@
             "gemini-4-hydrogen-low"
           ],
           "verifier": [
-            "agy",
-            "gemini-4-neon-low"
+            "claude",
+            "opus"
           ]
         },
         "large": {
@@ -392,8 +400,8 @@
             "gemini-4-neon-low"
           ],
           "verifier": [
-            "agy",
-            "gemini-4-neon-low"
+            "claude",
+            "opus"
           ]
         }
       },
@@ -404,8 +412,8 @@
             "gemini-4-hydrogen-low"
           ],
           "verifier": [
-            "agy",
-            "gemini-4-neon-low"
+            "claude",
+            "opus"
           ]
         },
         "large": {
@@ -414,8 +422,8 @@
             "gemini-4-neon-low"
           ],
           "verifier": [
-            "agy",
-            "gemini-4-neon-low"
+            "claude",
+            "opus"
           ]
         }
       },
@@ -426,8 +434,8 @@
             "gemini-4-hydrogen-low"
           ],
           "verifier": [
-            "agy",
-            "gemini-4-neon-low"
+            "claude",
+            "opus"
           ]
         },
         "large": {
@@ -436,8 +444,8 @@
             "gemini-4-neon-low"
           ],
           "verifier": [
-            "agy",
-            "gemini-4-neon-low"
+            "claude",
+            "opus"
           ]
         }
       }

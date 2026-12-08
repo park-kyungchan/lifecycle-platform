@@ -914,11 +914,12 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         "{answer}"
     );
     let p: Value = serde_json::from_slice(bytes).unwrap();
-    // Multi-provider allowed models (codex, agy, claude sonnet/haiku), no *-xhigh, no opus/fable.
+    // Multi-provider allowed models (codex, agy, claude sonnet/opus/haiku), no *-xhigh, no fable.
+    // opus is allowed as the cross-family top-tier verifier/reviewer of agy work (user's word, 2026-12-08).
     let allowed = p["models"]["allowed"]
         .as_array()
         .expect("models.allowed is an array");
-    for required in ["gpt-6.2-sol", "gpt-6.1-terra", "sonnet", "haiku"] {
+    for required in ["gpt-6.2-sol", "gpt-6.1-terra", "sonnet", "opus", "haiku"] {
         assert!(
             allowed.contains(&json!(required)),
             "models.allowed lacks {required}: {allowed:?}"
@@ -927,7 +928,7 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
     for model in allowed {
         let m = model.as_str().expect("model name is a string");
         assert!(
-            !matches!(m, "fable" | "opus") && !m.starts_with("claude") && !m.ends_with("-xhigh"),
+            m != "fable" && !m.starts_with("claude") && !m.ends_with("-xhigh"),
             "models.allowed holds disallowed model {m}"
         );
     }
@@ -970,6 +971,7 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
             ["agy", "gemini-4-neon-low"],
             ["agy", "gemini-4-neon-medium"],
             ["agy", "gemini-4-neon-high"],
+            ["claude", "opus"],
             ["codex", "gpt-6.2-sol"]
         ])
     );
@@ -986,9 +988,11 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         for size in ["small", "large"] {
             for role in ["implementer", "verifier"] {
                 let tier = &row[size][role];
+                // An agy implementer is verified by another family at the top tier (claude/opus).
                 let lowest = match (size, role) {
                     ("small", "implementer") => json!(["agy", "gemini-4-hydrogen-low"]),
-                    _ => json!(["agy", "gemini-4-neon-low"]),
+                    (_, "implementer") => json!(["agy", "gemini-4-neon-low"]),
+                    _ => json!(["claude", "opus"]),
                 };
                 assert_eq!(tier, &lowest, "routing.map.{kind}.{size}.{role} is {tier}");
                 tiers += 1;
