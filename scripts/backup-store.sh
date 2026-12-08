@@ -2,15 +2,16 @@
 # Back up the Ontology store with `ont backup` and copy each new backup, encrypted, to an rclone remote
 # (deploy/README.md, "The store's backup"). No argument. Settings: the JSON file named by AP_BACKUP_CONFIG
 # (default /etc/agent-platform/backup.json; a missing file means the defaults and no remote):
-#   store     the store's file        (default /var/lib/ontology-platform/ont/ontology.sqlite)
+#   store     the store's path        (default /var/lib/ontology-platform/ont/v2)
 #   state     a directory             (default /var/lib/agent-platform/backup): lock, last.json
 #   remote    an rclone path such as name:dir/sub, or absent
-#   keep      files that stay on the remote, 1 to 60 (default 14)
+#   keep      files that stay on the remote per domain (or total for legacy single-file), 1 to 60 (default 14)
 #   recipient an absolute path of a file that holds exactly one OpenPGP public key (binary or armored); required
 #             for a remote: only the backup encrypted with `gpg` to that key leaves the host, never the plain
 #             backup; no private key or passphrase is read, made or kept here
-# The name on the remote: <YYYYMMDDTHHMMSSZ>-<12 hex of the plain backup's sha256>.sqlite.gpg. Pruning keeps the
-# newest `keep` names of that form and of the older plain form (.sqlite) together; it deletes no other name.
+# The name on the remote: `<domain>-<YYYYMMDDTHHMMSSZ>-<12 hex of the plain backup's sha256>.sqlite.gpg` for SQL-core
+# multi-domain backups (pruned per domain, newest `keep` each), or `<YYYYMMDDTHHMMSSZ>-<12 hex>.sqlite.gpg` for a
+# legacy single-file backup (pruning keeps newest `keep` of `.sqlite.gpg` and `.sqlite` together). No other name is deleted.
 # Exit 0: backup made, remote step copied, unchanged or none (also `backup: busy`). 3: backup made, a remote step
 # failed (code recipient_missing, encrypt_failed, remote_copy_failed, remote_list_failed, remote_prune_failed).
 # 4: the backup failed. 2: the settings are refused (before the lock; nothing is run, no record written).
@@ -32,7 +33,7 @@ def text(k, default):
     v = d.get(k, default)
     assert isinstance(v, str) and v and v.startswith("/") and not re.search(r"[\x00-\x1f]", v), k
     return v
-store = text("store", "/var/lib/ontology-platform/ont/ontology.sqlite")
+store = text("store", "/var/lib/ontology-platform/ont/v2")
 state = text("state", "/var/lib/agent-platform/backup")
 remote = d.get("remote") or ""
 assert isinstance(remote, str) and (remote == "" or re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*:[A-Za-z0-9_./-]*", remote) and ".." not in remote), "remote"
@@ -87,19 +88,67 @@ except Exception:
 fi
 
 answer=$(ont --store "$store" backup 2> /dev/null) || answer=""
+# Parse and verify `ont backup` output:
+# - SQL core: result.files = [{domain, path, sha256}] (non-empty); every file's on-disk sha256 is verified.
+# - Legacy single-file fallback: result.path + result.sha256; on-disk sha256 is verified.
+# Output lines: mode (sql|single), primary backup path, overall sha256, total bytes, retention_failure JSON,
+# followed by `<domain>\t<sha256>\t<path>` lines when mode=sql.
 mapfile -t got < <(python3 -I -c '
-import json, os, re, sys
+import hashlib, json, os, re, sys
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
 try:
     a = json.loads(sys.argv[1])
+    assert a["status"] == "ok"
     r = a["result"]
-    assert a["status"] == "ok" and isinstance(r["path"], str) and "\n" not in r["path"] and os.path.isfile(r["path"])
-    assert re.fullmatch(r"[0-9a-f]{64}", r["sha256"])
-    print(r["path"], r["sha256"], os.path.getsize(r["path"]), json.dumps(r.get("retention_failure")), sep="\n")
+    retention = json.dumps(r.get("retention_failure"))
+    if isinstance(r.get("files"), list):
+        files = r["files"]
+        assert len(files) > 0
+        seen = set()
+        entries = []
+        total_bytes = 0
+        for item in files:
+            assert isinstance(item, dict)
+            domain = item["domain"]
+            path = item["path"]
+            sha = item["sha256"]
+            assert isinstance(domain, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", domain) and domain not in seen
+            assert isinstance(path, str) and "\n" not in path and "\t" not in path and os.path.isfile(path)
+            assert isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha)
+            assert file_sha256(path) == sha
+            seen.add(domain)
+            total_bytes += os.path.getsize(path)
+            entries.append((domain, sha, path))
+        entries.sort(key=lambda e: e[0])
+        combined = hashlib.sha256("".join(f"{d}:{s}\n" for d, s, _ in entries).encode()).hexdigest()
+        primary = next((p for d, _, p in entries if d == "work"), entries[0][2])
+        print("sql", primary, combined, total_bytes, retention, sep="\n")
+        for d, s, p in entries:
+            print(f"{d}\t{s}\t{p}")
+    else:
+        path = r["path"]
+        sha = r["sha256"]
+        assert isinstance(path, str) and "\n" not in path and os.path.isfile(path)
+        assert isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha)
+        assert file_sha256(path) == sha
+        print("single", path, sha, os.path.getsize(path), retention, sep="\n")
 except Exception:
     pass
 ' "$answer")
-if [ "${#got[@]}" -ne 4 ]; then code=backup_failed; remote_state=none; finish 4; fi
-backup=${got[0]}; sha=${got[1]}; bytes=${got[2]}; retention=${got[3]}
+if [ "${#got[@]}" -lt 5 ]; then code=backup_failed; remote_state=none; finish 4; fi
+mode=${got[0]}; backup=${got[1]}; sha=${got[2]}; bytes=${got[3]}; retention=${got[4]}
+sql_entries=()
+if [ "$mode" = sql ]; then
+  if [ "${#got[@]}" -lt 6 ]; then code=backup_failed; remote_state=none; finish 4; fi
+  sql_entries=("${got[@]:5}")
+elif [ "$mode" != single ] || [ "${#got[@]}" -ne 5 ]; then
+  code=backup_failed; remote_state=none; finish 4
+fi
 
 [ -n "$remote" ] || finish 0
 
@@ -117,26 +166,63 @@ if [ -n "$prev" ] && [ "$sha" = "$prev" ] && [ "$rsha" = "$prev_rsha" ]; then re
 command -v gpg > /dev/null 2>&1 || { code=encrypt_failed; finish 3; }
 work=$(mktemp -d "$state/.enc.XXXXXX") || { code=encrypt_failed; finish 3; }
 mkdir -m 0700 -- "$work/home" || { code=encrypt_failed; finish 3; }
-enc=$work/backup.gpg
-gpg --homedir "$work/home" --batch --no-tty --quiet --encrypt --recipient-file "$recipient" --output "$enc" -- "$backup" \
-  < /dev/null > /dev/null 2>&1 || { code=encrypt_failed; finish 3; }
-# The encrypted file must exist, be nonempty and not be an SQLite file, whatever gpg did.
-{ [ -f "$enc" ] && [ -s "$enc" ] && [ "$(head -c 16 -- "$enc" | od -An -v -tx1 | tr -d ' \n')" != 53514c69746520666f726d6174203300 ]; } \
-  || { code=encrypt_failed; finish 3; }
 
-name=$(now +%Y%m%dT%H%M%SZ)-${sha:0:12}.sqlite.gpg
+encrypt_one() {
+  local src=$1 dst=$2
+  gpg --homedir "$work/home" --batch --no-tty --quiet --encrypt --recipient-file "$recipient" --output "$dst" -- "$src" \
+    < /dev/null > /dev/null 2>&1 || return 1
+  # The encrypted file must exist, be nonempty and not be an SQLite file, whatever gpg did.
+  [ -f "$dst" ] && [ -s "$dst" ] \
+    && [ "$(head -c 16 -- "$dst" | od -An -v -tx1 | tr -d ' \n')" != 53514c69746520666f726d6174203300 ]
+}
+
+stamp=$(now +%Y%m%dT%H%M%SZ)
 base=$remote; case "$base" in *:|*/) ;; *) base=$base/ ;; esac
-rclone copyto "$enc" "$base$name" > /dev/null 2>&1 || { code=remote_copy_failed; finish 3; }
-listing=$(rclone lsf "$remote" 2> /dev/null) || { code=remote_list_failed; finish 3; }
-grep -xF -- "$name" <<< "$listing" > /dev/null || { code=remote_list_failed; finish 3; }   # a here-string: no pipe, so no SIGPIPE on a long listing
-remote_state=copied; remote_name=$name
 
-# Only names of the two forms this script writes or wrote are candidates; the newest `keep` stay; the new file never goes.
-mapfile -t old < <(printf '%s\n' "$listing" | grep -E '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite(\.gpg)?$' | LC_ALL=C sort || true)
-excess=$(( ${#old[@]} - keep ))
-for (( i = 0; i < excess; i++ )); do
-  [ "${old[i]}" != "$name" ] || continue
-  if rclone deletefile "$base${old[i]}" > /dev/null 2>&1; then deleted+=("${old[i]}")
-  else remote_state=failed; code=remote_prune_failed; finish 3; fi
-done
+if [ "$mode" = sql ]; then
+  enc_paths=(); remote_names=(); domains=()
+  for entry in "${sql_entries[@]}"; do
+    IFS=$'\t' read -r domain fsha fpath <<< "$entry"
+    enc=$work/${domain}.gpg
+    encrypt_one "$fpath" "$enc" || { code=encrypt_failed; finish 3; }
+    domains+=("$domain")
+    enc_paths+=("$enc")
+    remote_names+=("${domain}-${stamp}-${fsha:0:12}.sqlite.gpg")
+  done
+  for (( i = 0; i < ${#domains[@]}; i++ )); do
+    rclone copyto "${enc_paths[i]}" "$base${remote_names[i]}" > /dev/null 2>&1 || { code=remote_copy_failed; finish 3; }
+  done
+  listing=$(rclone lsf "$remote" 2> /dev/null) || { code=remote_list_failed; finish 3; }
+  for name in "${remote_names[@]}"; do
+    grep -xF -- "$name" <<< "$listing" > /dev/null || { code=remote_list_failed; finish 3; }
+  done
+  remote_state=copied
+  remote_name=$(IFS=,; printf '%s' "${remote_names[*]}")
+  for (( i = 0; i < ${#domains[@]}; i++ )); do
+    domain=${domains[i]}; name=${remote_names[i]}
+    mapfile -t old < <(printf '%s\n' "$listing" | grep -E "^${domain}-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite(\.gpg)?$" | LC_ALL=C sort || true)
+    excess=$(( ${#old[@]} - keep ))
+    for (( j = 0; j < excess; j++ )); do
+      [ "${old[j]}" != "$name" ] || continue
+      if rclone deletefile "$base${old[j]}" > /dev/null 2>&1; then deleted+=("${old[j]}")
+      else remote_state=failed; code=remote_prune_failed; finish 3; fi
+    done
+  done
+else
+  enc=$work/backup.gpg
+  encrypt_one "$backup" "$enc" || { code=encrypt_failed; finish 3; }
+  name=${stamp}-${sha:0:12}.sqlite.gpg
+  rclone copyto "$enc" "$base$name" > /dev/null 2>&1 || { code=remote_copy_failed; finish 3; }
+  listing=$(rclone lsf "$remote" 2> /dev/null) || { code=remote_list_failed; finish 3; }
+  grep -xF -- "$name" <<< "$listing" > /dev/null || { code=remote_list_failed; finish 3; }   # a here-string: no pipe, so no SIGPIPE on a long listing
+  remote_state=copied; remote_name=$name
+  # Only names of the two forms this script writes or wrote are candidates; the newest `keep` stay; the new file never goes.
+  mapfile -t old < <(printf '%s\n' "$listing" | grep -E '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite(\.gpg)?$' | LC_ALL=C sort || true)
+  excess=$(( ${#old[@]} - keep ))
+  for (( i = 0; i < excess; i++ )); do
+    [ "${old[i]}" != "$name" ] || continue
+    if rclone deletefile "$base${old[i]}" > /dev/null 2>&1; then deleted+=("${old[i]}")
+    else remote_state=failed; code=remote_prune_failed; finish 3; fi
+  done
+fi
 finish 0

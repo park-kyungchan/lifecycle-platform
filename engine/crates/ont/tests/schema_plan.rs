@@ -791,7 +791,6 @@ fn plan_and_accepted_by_need_the_second_core() {
             vec!["--store", &store, "schema", "plan", &file],
             "--sql-store",
         ),
-        (vec!["schema", "plan", &file], "--sql-store"),
         (
             vec!["--store", &store, "schema", "plan", &file, "--markdown"],
             "--markdown",

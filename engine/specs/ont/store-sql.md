@@ -1,6 +1,6 @@
 # Store core `ont-sql`
 
-Purpose: A second store core beside `ont-store`: one SQLite file a domain, in WAL mode, under a directory given at open, with heads, history, the action log and SQL views per type. `ont` does not use it yet.
+Purpose: The default SQL store core (`ont-sql`): one SQLite file a domain, in WAL mode, under a directory given at open (default `/var/lib/ontology-platform/ont/v2`), with heads, history, the action log and SQL views per type.
 
 Where this core and `ont-store` both answer a case, this core gives `ont-store`'s code (`store.md`). Every refusal is `Refusal { code, violations }`; `violations` is empty unless `code` is `schema_violation`.
 

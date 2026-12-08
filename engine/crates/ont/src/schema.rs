@@ -33,6 +33,12 @@ pub fn install_requires_commit(store: &std::path::Path) -> bool {
     same_store_path(store, std::path::Path::new(crate::DEFAULT_STORE))
 }
 
+/// True when `store` names the legacy default single-file store path
+/// (`/var/lib/ontology-platform/ont/ontology.sqlite`) by any spelling.
+pub fn is_legacy_default_store(store: &std::path::Path) -> bool {
+    same_store_path(store, std::path::Path::new(crate::LEGACY_DEFAULT_STORE))
+}
+
 fn same_store_path(store: &std::path::Path, default: &std::path::Path) -> bool {
     fn resolved(path: &std::path::Path) -> Option<PathBuf> {
         let name = path.file_name()?;
@@ -74,7 +80,7 @@ pub(crate) fn read_schema_file(file: &std::path::Path) -> Result<Vec<u8>, Failur
             .into()
     })
 }
-fn others_for(set: &ont_core::schema::SchemaSet, candidate: &str) -> BTreeSet<String> {
+pub(crate) fn others_for(set: &ont_core::schema::SchemaSet, candidate: &str) -> BTreeSet<String> {
     set.pins()
         .keys()
         .filter(|d| d.as_str() != candidate)
@@ -82,11 +88,11 @@ fn others_for(set: &ont_core::schema::SchemaSet, candidate: &str) -> BTreeSet<St
         .flat_map(|s| s.object_types.keys().cloned())
         .collect()
 }
-fn candidate_domain(bytes: &[u8]) -> String {
+pub(crate) fn candidate_domain(bytes: &[u8]) -> String {
     Schema::parse(bytes).map(|s| s.domain).unwrap_or_default()
 }
 
-fn check_outcome(
+pub(crate) fn check_outcome(
     bytes: &[u8],
     others: &BTreeSet<String>,
     checked_against: Vec<String>,

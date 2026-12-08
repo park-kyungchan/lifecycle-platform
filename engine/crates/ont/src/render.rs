@@ -953,17 +953,10 @@ pub(crate) fn write_file_in(
     ))
 }
 
-/// The schema command's ordinary checks cover one domain; check view names
-/// against installed domains too, without changing the schema operation API.
-pub(crate) fn check_view_names(ctx: &Context, file: &Path) -> Result<(), Failure> {
-    if !ctx.store.exists() {
-        return Ok(());
-    }
+fn check_view_names_against(file: &Path, set: &ont_core::schema::SchemaSet) -> Result<(), Failure> {
     let bytes = fs::read(file).map_err(|_| Refusal::new("schema_file_unreadable"))?;
     let candidate =
         Schema::parse(&bytes).map_err(|_| crate::schema::schema_input_refusal(&bytes, &[]))?;
-    let mut store = open_store(&ctx.store, false)?;
-    let set = st!(store.schema_set());
     for domain in set.pins().keys().filter(|d| *d != &candidate.domain) {
         if let Some(schema) = set.schema(domain) {
             for name in candidate.views.keys() {
@@ -983,4 +976,24 @@ pub(crate) fn check_view_names(ctx: &Context, file: &Path) -> Result<(), Failure
         }
     }
     Ok(())
+}
+
+/// The schema command's ordinary checks cover one domain; check view names
+/// against installed domains too, without changing the schema operation API.
+pub(crate) fn check_view_names(ctx: &Context, file: &Path) -> Result<(), Failure> {
+    if !ctx.store.exists() {
+        return Ok(());
+    }
+    let mut store = open_store(&ctx.store, false)?;
+    let set = st!(store.schema_set());
+    check_view_names_against(file, set)
+}
+
+/// [`check_view_names`] against an `ont-sql` store directory.
+pub(crate) fn check_view_names_sql(file: &Path, dir: &Path) -> Result<(), Failure> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    let store = crate::sql::open(dir)?;
+    check_view_names_against(file, store.schema_set())
 }

@@ -231,6 +231,7 @@ struct W {
     migrate_exit: i32,
     migrates: Vec<(Vec<String>, Option<String>)>,
     backup_fails: bool,
+    legacy_backup_shape: bool,
     schema_install_fails: bool,
     /// The install answers ok and the store's version stays.
     schema_noop: bool,
@@ -318,7 +319,7 @@ impl W {
             "units",
             "ont-bin",
             "ont-state/install",
-            "ont-state/ont",
+            "ont-state/ont/v2",
         ] {
             std::fs::create_dir_all(t.join(d)).unwrap();
         }
@@ -381,6 +382,7 @@ impl W {
             migrate_exit: 0,
             migrates: vec![],
             backup_fails: false,
+            legacy_backup_shape: false,
             schema_install_fails: false,
             schema_noop: false,
             marker_at_install: vec![],
@@ -809,9 +811,17 @@ impl W {
             "--version" => Self::text(true, &format!("ont 0.1.0 {}\n", self.ont)),
             "backup" => {
                 assert_eq!(a, args(&["backup"]));
-                let path = self.p("ont-state/ont/backup/ontology-20261117T000000Z.sqlite");
+                let path = self.p("ont-state/ont/v2/backup/work-20261117T000000Z.sqlite");
                 let status = if self.backup_fails { "refused" } else { "ok" };
-                Self::ok(json!({"status": status, "result": {"path": path}, "schema": schema}))
+                let result = if self.legacy_backup_shape {
+                    json!({"path": path})
+                } else {
+                    json!({"files": [
+                        {"domain": "academy_memory", "path": self.p("ont-state/ont/v2/backup/academy_memory-20261117T000000Z.sqlite"), "sha256": "a".repeat(64)},
+                        {"domain": "work", "path": path, "sha256": "b".repeat(64)}
+                    ], "retention_failure": null})
+                };
+                Self::ok(json!({"status": status, "result": result, "schema": schema}))
             }
             "schema" => {
                 let (clone, tip) = (self.p(&format!("state/{}", self.name)), self.tip());
@@ -3735,7 +3745,7 @@ impl W {
     fn engine() -> Self {
         let mut w = W::new();
         w.engine = true;
-        for d in ["ont-bin", "ont-state/install", "ont-state/ont"] {
+        for d in ["ont-bin", "ont-state/install", "ont-state/ont/v2"] {
             std::fs::create_dir_all(w.t.join(d)).unwrap();
         }
         (w.ont, w.pin) = (ec(0), ec(2));
@@ -4037,7 +4047,7 @@ fn e_schema_higher_is_backed_up_then_installed_and_the_pair_follows() {
         (("installed", ""), 0, json!(TARGET)),
         "{v}"
     );
-    let backup = w.p("ont-state/ont/backup/ontology-20261117T000000Z.sqlite");
+    let backup = w.p("ont-state/ont/v2/backup/work-20261117T000000Z.sqlite");
     assert_eq!(
         v["schema"],
         json!({"from": 8, "to": 9, "backup": backup, "migrate": "none"})
@@ -4053,6 +4063,16 @@ fn e_schema_higher_is_backed_up_then_installed_and_the_pair_follows() {
     assert_eq!(rows(&v), [row("ap", 0, None), row("content", 0, None)]);
     // No `install` object stands for the schema.
     assert_eq!(w.applies("start_install").len(), 1);
+    // Fallback single-file `result.path` backup shape is also accepted.
+    let mut w = W::at_pin();
+    w.tip_schema = 9;
+    w.legacy_backup_shape = true;
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(
+        v["schema"]["backup"],
+        w.p("ont-state/ont/v2/backup/work-20261117T000000Z.sqlite")
+    );
 }
 
 // spec: specs/ap/deliver.md#R40
@@ -4116,7 +4136,7 @@ fn e_migrate_present_runs_after_the_install_and_clears_the_marker() {
     // The marker is there before the install and while the migration runs; it is gone after.
     let marker = Some(json!({"from": 8, "to": 9}).to_string());
     assert_eq!(w.marker_at_install, std::slice::from_ref(&marker));
-    let store = w.p("ont-state/ont/ontology.sqlite");
+    let store = w.p("ont-state/ont/v2");
     assert_eq!(w.migrates, [(args(&[&store, "8", "9"]), marker)]);
     assert_eq!(w.marker(), None);
     assert_eq!(w.launched(), ["migrate", "ap", "content"]);
@@ -4178,7 +4198,7 @@ fn e_marker_with_the_store_at_to_is_migrated_first() {
     w.set_marker(8, 9);
     let (v, exit) = w.run();
     assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
-    let store = w.p("ont-state/ont/ontology.sqlite");
+    let store = w.p("ont-state/ont/v2");
     assert_eq!(w.migrates[0].0, args(&[&store, "8", "9"]));
     assert_eq!(w.launched(), ["migrate", "ap", "content"]);
     assert_eq!(
@@ -6599,7 +6619,7 @@ fn x_the_step_runs_after_current_and_before_the_checkouts() {
 
 /// The roles file the engine reads, in the directory of the scratch store's path.
 fn roles_path(w: &W) -> PathBuf {
-    w.t.join("ont-state/ont/roles.json")
+    w.t.join("ont-state/ont/v2/roles.json")
 }
 const ROLES_NEW: &str = "{\"principals\":{\"uid:0\":[\"lead\"]}}\n";
 const ROLES_TS: &str =
@@ -6650,7 +6670,7 @@ fn r58_roles_file_that_differs_is_kept_and_written_through_a_temporary_name() {
     );
     assert_eq!(std::fs::read_to_string(roles_path(&w)).unwrap(), ROLES_NEW);
     let kept =
-        w.t.join(format!("ont-state/ont/roles.json.before-{}", &old[..12]));
+        w.t.join(format!("ont-state/ont/v2/roles.json.before-{}", &old[..12]));
     assert_eq!(std::fs::read_to_string(&kept).unwrap(), ROLES_OLD);
     for p in [kept, roles_path(&w)] {
         assert_eq!(
@@ -6658,7 +6678,7 @@ fn r58_roles_file_that_differs_is_kept_and_written_through_a_temporary_name() {
             0o644
         );
     }
-    let names: Vec<String> = std::fs::read_dir(w.t.join("ont-state/ont"))
+    let names: Vec<String> = std::fs::read_dir(w.t.join("ont-state/ont/v2"))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
@@ -6672,7 +6692,7 @@ fn r58_roles_file_that_differs_is_kept_and_written_through_a_temporary_name() {
         json!({"before": null, "after": sha(ROLES_NEW.as_bytes()), "result": "written"})
     );
     assert_eq!(
-        std::fs::read_dir(w.t.join("ont-state/ont"))
+        std::fs::read_dir(w.t.join("ont-state/ont/v2"))
             .unwrap()
             .count(),
         1
@@ -6694,7 +6714,7 @@ fn r58_no_blob_at_the_tip_is_absent_and_writes_nothing() {
     );
     assert_eq!(std::fs::read_to_string(roles_path(&w)).unwrap(), ROLES_OLD);
     assert_eq!(
-        std::fs::read_dir(w.t.join("ont-state/ont"))
+        std::fs::read_dir(w.t.join("ont-state/ont/v2"))
             .unwrap()
             .count(),
         1
@@ -6720,7 +6740,7 @@ fn r42_engine_moves_before_roles_step_so_forward_only_roles_wait_for_the_new_eng
     );
     assert_eq!(std::fs::read_to_string(roles_path(&w)).unwrap(), ROLES_OLD);
     assert_eq!(
-        std::fs::read_dir(w.t.join("ont-state/ont"))
+        std::fs::read_dir(w.t.join("ont-state/ont/v2"))
             .unwrap()
             .count(),
         1
@@ -6827,7 +6847,7 @@ fn r59_every_call_reads_the_roles_file_and_records_it() {
         let mut w = W::new();
         w.engine = with_engine;
         w.roles_blob = Some(ROLES_NEW);
-        std::fs::create_dir_all(w.t.join("ont-state/ont/roles.json")).unwrap();
+        std::fs::create_dir_all(w.t.join("ont-state/ont/v2/roles.json")).unwrap();
         let (v, exit) = w.run();
         assert_eq!(
             (end(&v), exit),

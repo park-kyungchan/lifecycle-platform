@@ -61,8 +61,11 @@ use std::path::PathBuf;
 
 pub const TRUST_LIMIT: &str = "OS-account principal only; on this host every agent shares this UID, so the CLI does not authenticate a human.";
 pub const MAX_REQUEST: usize = 65_536;
-/// The store `ont` uses without `--store`.
-pub const DEFAULT_STORE: &str = "/var/lib/ontology-platform/ont/ontology.sqlite";
+/// The store `ont` uses without `--store` or `--sql-store`: an `ont-sql` directory.
+pub const DEFAULT_STORE: &str = "/var/lib/ontology-platform/ont/v2";
+/// The former default single-file `ont-store` path; refused with `store_format_old`
+/// for commands other than `store convert`.
+pub const LEGACY_DEFAULT_STORE: &str = "/var/lib/ontology-platform/ont/ontology.sqlite";
 /// The variable a function's program finds set to `1`: `ont` then only reads.
 pub const READ_ONLY_ENV: &str = "ONT_FN_READ_ONLY";
 

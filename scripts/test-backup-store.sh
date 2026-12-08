@@ -15,15 +15,37 @@ cleanup() {
 }
 trap cleanup EXIT
 fake=$t/bin; fakegpg=$t/fakegpg; mkdir -p "$fake" "$fakegpg" "$t/remote/r" "$t/home"
-# fake ont: `--store S backup` copies S into $t/backups/ and answers like the engine; ONT_FAIL=1 refuses.
+# fake ont: `--store S backup` copies S (file or dir of `<domain>.sqlite` files) into $t/backups/ and answers like the engine;
+# ONT_FAIL=1 refuses; ONT_BAD_SHA=1 corrupts a reported sha256; ONT_EMPTY_FILES=1 returns empty files=[].
 cat > "$fake/ont" <<'FAKE'
 #!/usr/bin/env bash
 [ "$1" = --store ] && [ "$3" = backup ] && [ "$#" -eq 3 ] || { echo "fake ont: unexpected: $*" >> "$FAKE_LOG"; exit 9; }
 echo "ont $*" >> "$FAKE_LOG"
 [ -z "${ONT_FAIL:-}" ] || { echo '{"code":"store_not_found","status":"refused"}'; exit 2; }
-mkdir -p "$FAKE_DIR/backups"; n=$(ls "$FAKE_DIR/backups" | wc -l); f=$FAKE_DIR/backups/ontology-$n.sqlite
-cp "$2" "$f"; s=$(sha256sum "$f" | cut -d' ' -f1)
-printf '{"result":{"edits_log":"written","path":"%s","retention_failure":%s,"sha256":"%s"},"status":"ok"}\n' "$f" "${ONT_RETENTION:-null}" "$s"
+mkdir -p "$FAKE_DIR/backups"; n=$(ls "$FAKE_DIR/backups" | wc -l)
+if [ -n "${ONT_EMPTY_FILES:-}" ]; then
+  printf '{"result":{"files":[],"retention_failure":%s},"status":"ok"}\n' "${ONT_RETENTION:-null}"
+  exit 0
+fi
+if [ -d "$2" ]; then
+  items=()
+  for src in "$2"/*.sqlite; do
+    [ -f "$src" ] || continue
+    dom=$(basename "$src" .sqlite)
+    f=$FAKE_DIR/backups/${dom}-${n}.sqlite
+    cp "$src" "$f"
+    s=$(sha256sum "$f" | cut -d' ' -f1)
+    [ -z "${ONT_BAD_SHA:-}" ] || s=0000000000000000000000000000000000000000000000000000000000000000
+    items+=("$(printf '{"domain":"%s","path":"%s","sha256":"%s"}' "$dom" "$f" "$s")")
+  done
+  joined=$(IFS=,; printf '%s' "${items[*]}")
+  printf '{"result":{"files":[%s],"retention_failure":%s},"status":"ok"}\n' "$joined" "${ONT_RETENTION:-null}"
+else
+  f=$FAKE_DIR/backups/ontology-$n.sqlite
+  cp "$2" "$f"; s=$(sha256sum "$f" | cut -d' ' -f1)
+  [ -z "${ONT_BAD_SHA:-}" ] || s=0000000000000000000000000000000000000000000000000000000000000000
+  printf '{"result":{"edits_log":"written","path":"%s","retention_failure":%s,"sha256":"%s"},"status":"ok"}\n' "$f" "${ONT_RETENTION:-null}" "$s"
+fi
 FAKE
 # fake rclone: the remote `r:dir` is the directory $t/remote/r/dir; it prints a secret on both streams.
 cat > "$fake/rclone" <<'FAKE'
@@ -285,6 +307,62 @@ else
     bad "round trip: the test could not make its key pair"
   fi
 fi
+# SQL-core multi-domain store (`files: [{domain, path, sha256}]`) and default store path `/var/lib/ontology-platform/ont/v2`.
+# 1. Default store path check (when `store` is omitted from config):
+rm -rf "$state"; printf '{"state":"%s"}\n' "$state" > "$t/c.json"; : > "$t/calls.log"; ONT_FAIL=1 run
+{ [ "$rc" -eq 4 ] && grep -qxF 'ont --store /var/lib/ontology-platform/ont/v2 backup' "$t/calls.log" && [ "$(rec 'r["store"]')" = /var/lib/ontology-platform/ont/v2 ]; } \
+  && ok "default store path is /var/lib/ontology-platform/ont/v2" || bad "default store path: $(cat "$t/calls.log") $(cat "$state/last.json")"
+
+# 2. Multi-domain SQL-core backup: copies & encrypts every domain, verifies sha256, prunes per domain, detects unchanged/changed.
+sqldir=$t/sql\ v2; mkdir -p "$sqldir"
+printf 'SQLite format 3\0work-v1' > "$sqldir/work.sqlite"
+printf 'SQLite format 3\0acad-v1' > "$sqldir/academy_memory.sqlite"
+rm -rf "$state" "$t/remote/r/dir"; mkdir -p "$t/remote/r/dir"
+printf '{"store":"%s","state":"%s","remote":"r:dir","recipient":"%s","keep":2}\n' "$sqldir" "$state" "$rcp" > "$t/c.json"
+: > "$t/calls.log"; run
+rnames=$(rec 'r["remote_name"]')
+IFS=, read -r n1 n2 <<< "$rnames"
+{ [ "$rc" -eq 0 ] && [ "$(rec 'r["remote"]')" = copied ] && [ "$(rec 'r["code"]')" = null ] \
+  && [[ "$n1" =~ ^academy_memory-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite\.gpg$ ]] \
+  && [[ "$n2" =~ ^work-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite\.gpg$ ]] \
+  && [ "$(gcalls)" -eq 2 ] && [ "$(calls copyto)" -eq 2 ] \
+  && tail -n +2 "$t/remote/r/dir/$n1" | cmp -s - "$sqldir/academy_memory.sqlite" \
+  && tail -n +2 "$t/remote/r/dir/$n2" | cmp -s - "$sqldir/work.sqlite" \
+  && ! grep -q PLAIN_COPIED "$t/calls.log" && state_clean; } \
+  && ok "sql multi-domain: encrypts and copies each domain separately, records comma-joined remote_name" \
+  || bad "sql multi-domain rc=$rc rnames=$rnames $(cat "$t/out" "$t/err" "$state/last.json")"
+
+# Unchanged multi-domain store: 0 gpg, 0 rclone.
+: > "$t/calls.log"; run
+{ [ "$rc" -eq 0 ] && [ "$(rec 'r["remote"]')" = unchanged ] && nothing_left; } \
+  && ok "sql multi-domain unchanged: no gpg and no rclone calls" || bad "sql unchanged rc=$rc"
+
+# Changing one domain triggers re-copy, and per-domain pruning keeps newest keep=2 per domain.
+: > "$t/remote/r/dir/academy_memory-20200101T000000Z-aaaaaaaaaaaa.sqlite.gpg"
+: > "$t/remote/r/dir/academy_memory-20200201T000000Z-bbbbbbbbbbbb.sqlite.gpg"
+: > "$t/remote/r/dir/work-20200101T000000Z-cccccccccccc.sqlite.gpg"
+: > "$t/remote/r/dir/work-20200201T000000Z-dddddddddddd.sqlite.gpg"
+: > "$t/remote/r/dir/foreign.txt"
+sleep 1
+printf 'SQLite format 3\0work-v2' > "$sqldir/work.sqlite"
+: > "$t/calls.log"; run
+acad_cnt=$(ls "$t/remote/r/dir" | grep -cE '^academy_memory-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite\.gpg$')
+work_cnt=$(ls "$t/remote/r/dir" | grep -cE '^work-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite\.gpg$')
+{ [ "$rc" -eq 0 ] && [ "$(rec 'r["remote"]')" = copied ] && [ "$acad_cnt" -eq 2 ] && [ "$work_cnt" -eq 2 ] \
+  && [ -e "$t/remote/r/dir/foreign.txt" ] \
+  && [ ! -e "$t/remote/r/dir/academy_memory-20200101T000000Z-aaaaaaaaaaaa.sqlite.gpg" ] \
+  && [ ! -e "$t/remote/r/dir/work-20200101T000000Z-cccccccccccc.sqlite.gpg" ]; } \
+  && ok "sql multi-domain pruning: keeps newest keep=2 per domain independently, foreign kept" \
+  || bad "sql prune rc=$rc acad=$acad_cnt work=$work_cnt $(remote_files)"
+
+# Mismatched sha256 or empty files[] refuses with backup_failed (exit 4) and runs no gpg/rclone.
+: > "$t/calls.log"; ONT_BAD_SHA=1 run
+{ [ "$rc" -eq 4 ] && [ "$(rec 'r["code"]')" = backup_failed ] && nothing_left; } \
+  && ok "sql sha256 mismatch: backup_failed, exit 4, nothing encrypted or copied" || bad "sql bad sha rc=$rc"
+: > "$t/calls.log"; ONT_EMPTY_FILES=1 run
+{ [ "$rc" -eq 4 ] && [ "$(rec 'r["code"]')" = backup_failed ] && nothing_left; } \
+  && ok "sql empty files[]: backup_failed, exit 4, nothing encrypted or copied" || bad "sql empty files rc=$rc"
+
 # the home of the user was neither read nor written: HOME is still empty and GNUPGHOME was never made.
 [ -z "$(ls -A "$HOME")" ] && [ ! -e "$GNUPGHOME" ] && ok "the GnuPG home of the user is untouched (HOME empty, GNUPGHOME not made)" || bad "HOME or GNUPGHOME touched: $(ls -A "$HOME")"
 [ "$fails" -eq 0 ] && echo "test-backup-store: PASS" || { echo "test-backup-store: $fails FAILED"; exit 1; }

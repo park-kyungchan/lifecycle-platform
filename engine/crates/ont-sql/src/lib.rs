@@ -1,5 +1,5 @@
-//! A second store core (`specs/ont/store-sql.md`): one SQLite file a domain, in
-//! WAL mode, under a directory given at open. `ont` does not use it yet. The
+//! The default SQL store core (`specs/ont/store-sql.md`): one SQLite file a
+//! domain, in WAL mode, under a directory given at open. The
 //! plan of a schema change and the install it gates are in `plan`
 //! (`specs/ont/schema-plan.md`).
 pub use rusqlite;
