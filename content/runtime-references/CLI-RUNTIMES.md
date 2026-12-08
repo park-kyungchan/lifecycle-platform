@@ -11,9 +11,9 @@ Sections: 1 files; 2 start/resume; 3 session records; 4 compaction; 5 MCP; 6 hoo
 | Claude Code | `~/.claude/CLAUDE.md` (`@` import) | `~/.claude.json` / `mcpServers` | `~/.claude/skills/` (symlinks to `/root/.agents/skills/*`) |
 | Antigravity | `~/.gemini/AGENTS.md`, `~/.gemini/GEMINI.md` (symlinks) | `~/.gemini/config/mcp_config.json` / `mcpServers` | `~/.gemini/config/skills/` (symlinks to `/root/.agents/skills/*`) |
 | Grok Build | `~/.grok/AGENTS.md` (symlink) | `~/.grok/config.toml` / `[mcp_servers.<name>]` | `/root/.agents/skills/`, native |
-| Codex | `~/.codex/AGENTS.md` (symlink) | `~/.codex/config.toml` / `[mcp_servers.<name>]` | `~/.agents/skills/`, native |
+| Codex | `~/.codex/AGENTS.md` (symlink -> `/root/.agents/AGENTS.md`) | `~/.codex/config.toml` / `[mcp_servers.<name>]` | `/root/.agents/skills/`, native |
 
-All pointers resolve to `/root/.agents/AGENTS.md`; repair broken pointers instead of pasting instructions. Grok Build and Codex exist only where `command -v grok|codex` answers; Grok also reads Claude Code's files, so a fact can load twice.
+All pointers resolve to `/root/.agents/AGENTS.md`; repair broken pointers instead of pasting instructions. Antigravity multi-account profiles (`/root/.agy-accounts/<acct>`) override `HOME`: prefix `HOME=/root` when calling `gh`, `gcloud`, or `rclone` so they read `/root/.config/` credentials. Grok Build and Codex exist only where `command -v grok|codex` answers; Grok also reads Claude Code's files, so a fact can load twice.
 
 ## 2. Start, run without a terminal UI, resume
 
@@ -48,7 +48,7 @@ Listing, body read, and application of a skill are distinct; child agents inheri
 ## 5. MCP servers
 
 - Shared custom servers: `academy_operations` (registered in each CLI's section 1 file); `ont` (`ont mcp`) where configured, else `ont` CLI (`ONTOLOGY-USE.md`).
-- Google Drive across CLIs: use Google Official Managed Remote MCP (`https://drivemcp.googleapis.com/mcp/v1`) for interactive CLI-agnostic Drive access instead of shared-client `rclone` mounts (see `google-ultra` skill).
+- Remote MCPs (Google Drive `https://drivemcp.googleapis.com/mcp/v1`, NotebookLM) are optional/unregistered unless configured in section 1 MCP settings; use `scripts/ap-drive` / `google-ultra` otherwise.
 - Never copy another CLI's cache into custom MCP configs. Registered, enabled, handshake OK, tool visible, and effect allowed are five separate facts.
 - `academy_operations` uses one lock/account: only the current lesson owner acts; never bypass via direct HTTP/browser/shell or swap unaccepted binaries. Never print credential values.
 
@@ -59,14 +59,14 @@ Claude Code (`~/.claude/settings.json`: `UserPromptSubmit`, `Stop`) and Antigrav
 - Claude `UserPromptSubmit`: records verified (`words_from`) if transcript already holds the line, else unverified at UTC second.
 - Antigravity `PreInvocation`: reads `conversationId`, `lastUserInput`, `transcriptPath`, `cwd`; deduplicates per `(conversationId, lastUserInput)`; `words_from.record` reads Antigravity `transcript.jsonl` and `.claude/projects/`.
 - Handling: `recorded <key> (...)` -> route or supersede without re-recording; `not recorded by the hook` -> record only if human message; `Stop` -> route/set aside hook-recorded requests before turn end; queued mid-turn messages (section 12) -> record with `ap request` and set aside later hook duplicates.
-- Grok Build and Codex do not emit the hook input `ap request` reads; record their human messages with `ap request`. Never export hook-disable globals or strip MCP configs to isolate a worker; use per-run flags (sections 9–11, 13).
+- Hook skip (`specs/ap/request.md` R31): `AP_REQUEST_SKIP=1` in hook mode (never explicit `op` calls) makes `ap request` exit 0 with zero file/store reads. Grok/Codex lack hook envelopes; record via `ap request`. Never export global hook-disable vars or strip MCP configs; use per-run flags (sections 9–11, 13).
 
 ## 7. Skills
 
 | Skill | Source |
 | --- | --- |
 | `lead`, `herdr`, `report`, `ontology-engineering`, `egress-tunnel`, `google-ultra` | `lifecycle-platform` `content/skills/` |
-| `academy-lesson-day`, `academy-dailyrecord-authoring`, `academy-prestudy-review` | `academy-platform` `content/skills/` |
+| `academy-lesson-day`, `academy-dailyrecord-authoring`, `academy-prestudy-review`, `academy-counseling` | `academy-platform` `content/skills/` |
 | Built-in / marketplace / synced | Vendor CLI only |
 
 Installed at `/root/.agents/skills/<skill>/SKILL.md`, symlinked into `~/.claude/skills/` and `~/.gemini/config/skills/` by `scripts/install-content.sh`; Grok and Codex read `/root/.agents/skills/` natively. Edit source repos only (`BUILD-AND-DELIVERY.md` section 6). Only `name` and `description` frontmatter fields are portable.
@@ -83,7 +83,7 @@ Private memory is unreviewed and invisible to other agents (`AGENTS.md` section 
 
 ## 9. A stage or a unit of work on this host
 
-- Start one stage (`implementer`, `fixer`, `verifier`, `reviewer`, `writer`) on `claude`, `agy` (`runtime: "agy"`), or `codex` (`runtime: "codex"`) via `ap run < request.json` (`crates/ap/README.md`, "One stage"): headless in a transient systemd scope with `timeout_seconds`, `<out>.run.json`, and allow-list `bwrap` confinement (secrets and `private/` hidden).
+- Start one default stage (`implementer`, `fixer`, `verifier`, `reviewer`) on `claude`, `agy` (`runtime: "agy"`), or `codex` (`runtime: "codex"`) via `ap run < request.json` (`crates/ap/README.md`, "One stage"): headless in a transient systemd scope with `timeout_seconds`, `<out>.run.json`, and allow-list `bwrap` confinement (secrets and `private/` hidden).
 - `codex` stages mount derived `auth.json` (refresh token stripped) under `CODEX_HOME=<home>`, cap `effort` to `low`/`medium`/`high`, ignore `compact_window`/`compact_percent` with warning, and cannot resume (`specs/ap/run.md`).
 - Multi-runtime telemetry (`ap measure sessions`) records runs across `claude`, `agy`, and `codex` (`specs/ap/measure.md`).
 - Full unit pipeline: `ap unit run <key>` (`specs/ap/unit-run.md`). `compact_window` (`100000`–`1000000`) sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW` on Claude; `env` refuses `CLAUDE_*`, `CODEX_*`, and `OPENAI_*` (`env_forbidden`).
@@ -105,7 +105,7 @@ Account dir: `~/.claude` or `CLAUDE_CONFIG_DIR`.
 
 ## 11. Antigravity CLI without a terminal UI
 
-Config dir: `~/.gemini`.
+Config dir: `~/.gemini` (multi-account profiles `/root/.agy-accounts/<acct>` override `HOME`; prefix `HOME=/root` for `gh`/`gcloud`/`rclone`).
 
 | Need | Flag / detail |
 | --- | --- |

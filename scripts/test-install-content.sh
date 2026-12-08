@@ -139,7 +139,20 @@ AP_CONTENT_DST=$t/dst6 AP_CLAUDE_SKILLS_DIR=$t/claude-skills AP_GEMINI_SKILLS_DI
   && [ -d "$t/claude-skills/synced" ]; } \
   && ok "rollback restores retired skill symlinks symmetrically" || bad "rollback symlink restore rc=$rc $(cat "$t/err")"
 # rollback-check never touches skill symlink dirs.
-AP_CONTENT_DST=$absent AP_CLAUDE_SKILLS_DIR=$t/no-claude-skills AP_GEMINI_SKILLS_DIR=$t/no-gemini-skills inst rollback-check "$tar_sym"; rc=$?
-{ [ "$rc" -eq 0 ] && [ ! -e "$t/no-claude-skills" ] && [ ! -e "$t/no-gemini-skills" ]; } \
+AP_CONTENT_DST=$absent AP_CLAUDE_SKILLS_DIR=$t/no-claude-skills AP_GEMINI_SKILLS_DIR=$t/no-gemini-skills AP_AGY_ACCOUNTS_DIR=$t/no-agy-accts inst rollback-check "$tar_sym"; rc=$?
+{ [ "$rc" -eq 0 ] && [ ! -e "$t/no-claude-skills" ] && [ ! -e "$t/no-gemini-skills" ] && [ ! -e "$t/no-agy-accts" ]; } \
   && ok "rollback-check does not touch skill symlink dirs" || bad "rollback-check skill dirs rc=$rc"
+# multi-account Antigravity skill dir sync: syncs per-account dir, skips already-symlinked account, prunes dangling links.
+rm -rf "$t/agy-accts"
+mkdir -p "$t/agy-accts/own/.gemini/config/skills" "$t/agy-accts/linked/.gemini/config"
+ln -s "$t/dst6/skills/retired-old" "$t/agy-accts/own/.gemini/config/skills/retired-old"
+ln -s "$t/gemini-skills" "$t/agy-accts/linked/.gemini/config/skills"
+AP_CONTENT_DST=$t/dst6 AP_CLAUDE_SKILLS_DIR=$t/claude-skills AP_GEMINI_SKILLS_DIR=$t/gemini-skills AP_AGY_ACCOUNTS_DIR=$t/agy-accts inst install "$c8"; rc=$?
+{ [ "$rc" -eq 0 ] \
+  && [ "$(readlink "$t/agy-accts/own/.gemini/config/skills/x")" = "$t/dst6/skills/x" ] \
+  && [ ! -L "$t/agy-accts/own/.gemini/config/skills/retired-old" ] \
+  && [ -L "$t/agy-accts/linked/.gemini/config/skills" ] \
+  && [ "$(readlink "$t/agy-accts/linked/.gemini/config/skills")" = "$t/gemini-skills" ]; } \
+  && ok "multi-account AGY skill sync links own dirs and preserves symlinked accounts" \
+  || bad "multi-account AGY skill sync rc=$rc $(cat "$t/err")"
 [ "$fails" -eq 0 ] && echo "test-install-content: PASS" || { echo "test-install-content: $fails FAILED"; exit 1; }

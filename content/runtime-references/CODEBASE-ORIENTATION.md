@@ -24,19 +24,19 @@ Workspace root defaults to `/root/workspace` (`AP_WORKSPACE_ROOT` overrides in `
 | | `ontology/` | `work.schema.json` (13 core object types active; `work.schema.json` expands to 20 object types with Agent Stack/Apollo/Eval: `agent_session`, `session_event`, `automation_rule`, `disposition`, `check_run`, `release_plan`, `eval_run`) | `ontology/README.md` |
 | | `evals/` | Engineering, intake, Lead, ontology, routing, and lesson-replay suites; `readout.py` | `evals/README.md` |
 | | `deploy/` | Timers (`ap-deliver`, `ap-watch`, `ap-work` 5-min fallback, `ap-orchestrate` 5-min fallback, `ap-measure-sessions` hourly, `ont-backup`) + `ont-serve.service` + `deliver.json` + `roles.json` | `deploy/README.md` |
-| | `engine/` | Ontology workspace (`ont-core`, `ont-sql` default per-domain WAL store, `ont-store` legacy until Wave C, `ont`, `ont-gen`), specs, installer | `engine/README.md` |
+| | `engine/` | Ontology workspace (`ont-core`, `ont-sql` per-domain WAL store, `ont`, `ont-gen`), specs, installer | `engine/README.md` |
 | | `host/`, `github/` | Policy/Git config (`host/`); repo rulesets/settings (`github/`) | `host/README.md`, `github/README.md` |
-| | `specs/`, `ci/`, `scripts/` | Contracts (`specs/ap/`, `specs/content/`), `./check` scripts, installers | `map.json` |
-| `academy-platform` | `crates/edu-academy-{core,sources,teacher,mcp}` | Polyglot (`p04-03`): Rust domain/workflow/sources/MCP + Bun/TS `modules/academy-workbench/` + Python helpers | `src/lib.rs`, `modules/academy-workbench/README.md` |
-| | `content/skills/` | `academy-lesson-day`, `academy-dailyrecord-authoring`, `academy-prestudy-review` | Each `SKILL.md` |
+| | `specs/`, `ci/`, `scripts/` | Contracts (`specs/ap/`, `specs/content/`), `./check` scripts, installers, host helpers (`ap-batch-claude`, `ap-batch-vertex`, `ap-drive`, `ap-store-archive`, `ap-storage-check`) | `map.json` |
+| `academy-platform` | `crates/edu-academy-{core,memory,ontology,sources,teacher}`, `crates/edu` | Polyglot (`p04-03`): Rust domain/workflow/memory/sources/CLI + Bun/TS `modules/academy-workbench/` + Python helpers | `src/lib.rs`, `modules/academy-workbench/README.md` |
+| | `content/skills/` | `academy-lesson-day`, `academy-dailyrecord-authoring`, `academy-prestudy-review`, `academy-counseling` | Each `SKILL.md` |
 | Custody repos | `/root/workspace/projects/` | `bible-commentary-station`, `daniel-prayer-operations`, `park-kyungchan.github.io` | Open only when task names it |
 
 ## 3. Tasks and plans
 
 | Looking for | Entry |
 | --- | --- |
-| Live work state (requests, intents, units, runs, findings, holds, principles) | `ap status --brief` in task dir; `ONTOLOGY-USE.md` |
-| Task working directory & scratch | `/root/workspace/work/<scope>-<topic>/` (`STATE.md` if present) |
+| Live work state (requests, intents, units, runs, findings, holds, principles) | `ap status --sql-brief` / `--brief` in task dir; `ONTOLOGY-USE.md` |
+| Task working directory & scratch | `/root/workspace/work/<scope>-<topic>/` (`work` store is primary; `STATE.md` scratch/legacy only) |
 | Repo-versioned designs | `docs/designs/<topic>.md` in owning repo (legacy: `DESIGN-<topic>.md` in task dir) |
 | Academy lessons | `/root/workspace/work/edu-lessons/STATE.md` |
 | Directory naming & archives | `NAMING.md`; recovery only at `/root/workspace/archive/INDEX.md` (no live rule) |
