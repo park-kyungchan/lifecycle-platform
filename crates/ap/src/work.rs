@@ -1536,6 +1536,7 @@ pub fn function() -> ExitCode {
         let p: Value =
             serde_json::from_slice(&bytes).map_err(|_| (error("invalid_input", "stdin"), 2))?;
         let store = std::env::var("ONT_FN_STORE")
+            .or_else(|_| std::env::var("ONT_FN_SQL_STORE"))
             .ok()
             .filter(|v| v.starts_with('/'));
         let store = store.ok_or_else(|| (error("invalid_input", "ONT_FN_STORE"), 2))?;

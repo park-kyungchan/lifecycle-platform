@@ -6829,7 +6829,8 @@ fn run_object_r15_every_start_run_names_host_local_and_the_account_it_uses() {
 fn engine_run_object_r15_the_run_reads_back_with_host_and_uses() {
     let engine = PathBuf::from(std::env::var("ONT_BIN").expect("ONT_BIN names the engine"));
     let mut f = Fake::new();
-    let store = f.p("engine-store.sqlite");
+    let store = f.p("engine-store");
+    std::fs::create_dir_all(&store).unwrap();
     let ont = |args: &[&str], input: &Value| -> Value {
         use std::io::Write;
         let mut child = Command::new(&engine)
@@ -6863,9 +6864,9 @@ fn engine_run_object_r15_the_run_reads_back_with_host_and_uses() {
     std::fs::write(&schema, include_str!("../../../ontology/work.schema.json")).unwrap();
     let installed = ont(&["schema", "install", &schema], &Value::Null);
     assert_eq!(installed["status"], "ok", "{installed}");
-    // The roles file beside the store; this test's own applies claim `lead`.
+    // The roles file inside the ont-sql store directory; this test's own applies claim `lead`.
     roles_file::put(
-        Path::new(&store).parent().unwrap(),
+        Path::new(&store),
         &serde_json::from_str(include_str!("../../../ontology/work.schema.json")).unwrap(),
     );
     let apply = |action: &str, rid: &str, parameters: Value| -> Value {
@@ -6928,7 +6929,8 @@ fn engine_run_object_r16_run_leaves_what_ap_run_wrote_after_a_measure_pass() {
     use std::io::Write;
     let engine = PathBuf::from(std::env::var("ONT_BIN").expect("ONT_BIN names the engine"));
     let mut f = Fake::new();
-    let store = f.p("engine-store.sqlite");
+    let store = f.p("engine-store");
+    std::fs::create_dir_all(&store).unwrap();
     let ont = |args: &[&str], input: &Value| -> Value {
         let mut child = Command::new(&engine)
             .arg("--store")
@@ -6963,7 +6965,7 @@ fn engine_run_object_r16_run_leaves_what_ap_run_wrote_after_a_measure_pass() {
     let installed = ont(&["schema", "install", &schema], &Value::Null);
     assert_eq!(installed["status"], "ok", "{installed}");
     roles_file::put(
-        Path::new(&store).parent().unwrap(),
+        Path::new(&store),
         &serde_json::from_str(schema_text).unwrap(),
     );
     let apply = |action: &str, rid: &str, parameters: Value| -> Value {

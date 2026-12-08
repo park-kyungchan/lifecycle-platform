@@ -2708,7 +2708,9 @@ fn engine_a_pass_measures_a_stage_run_and_cost_answers_from_it() {
     assert_eq!(schema["functions"]["cost"]["program"], "/usr/local/bin/ap");
     schema["functions"]["cost"]["program"] = json!(ap.to_str().unwrap());
     std::fs::write(root.join("schema.json"), schema.to_string()).unwrap();
-    let store = root.join("store.sqlite").to_str().unwrap().to_owned();
+    let store_dir = root.join("store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let store = store_dir.to_str().unwrap().to_owned();
     let path = format!(
         "{}:{}",
         ont.parent().unwrap().display(),
@@ -2744,7 +2746,7 @@ fn engine_a_pass_measures_a_stage_run_and_cost_answers_from_it() {
         "",
     );
     assert_eq!(installed["status"], "ok", "{installed}");
-    roles_file::put(root, &schema);
+    roles_file::put(&store_dir, &schema);
     let record = bed.stage(
         "units/u1/1.implementer.md.run.json",
         "implementer",
@@ -2877,7 +2879,7 @@ fn engine_a_pass_measures_a_stage_run_and_cost_answers_from_it() {
 }
 
 // The sessions pass and the functions `flow` and `share` against the real engine (`ONT_BIN`, run by `./check`):
-// a scratch store with the repository's work@29 schema (its functions redirected to a copy of the built `ap`),
+// a scratch store with the repository's work@30 schema (its functions redirected to a copy of the built `ap`),
 // a confirmed intent, a sessions pass, and the `flow` and `share` functions.
 // spec: specs/ap/measure.md#R11
 // spec: specs/ap/measure.md#R12
@@ -2897,7 +2899,9 @@ fn engine_the_kpi_pass_records_once_a_day_and_flow_and_share_answer() {
         schema["functions"][f]["program"] = json!(ap.to_str().unwrap());
     }
     std::fs::write(root.join("schema.json"), schema.to_string()).unwrap();
-    let store = root.join("store.sqlite").to_str().unwrap().to_owned();
+    let store_dir = root.join("store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let store = store_dir.to_str().unwrap().to_owned();
     let path = format!(
         "{}:{}",
         ont.parent().unwrap().display(),
@@ -2933,7 +2937,7 @@ fn engine_the_kpi_pass_records_once_a_day_and_flow_and_share_answer() {
         "",
     );
     assert_eq!(installed["status"], "ok", "{installed}");
-    roles_file::put(root, &schema);
+    roles_file::put(&store_dir, &schema);
     let apply = |action: &str, rid: &str, p: Value| -> Value {
         let v = ont_call(
             &["action", "apply"],

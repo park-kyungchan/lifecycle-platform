@@ -537,6 +537,7 @@ fn cli_end_to_end_and_systemd_units_match_contract() {
     assert!(svc.contains("CPUQuota=15%"));
     assert!(svc.contains("Environment=ONT_ROLE=dispatch"));
     assert!(svc.contains("NoNewPrivileges=yes"));
+    assert!(svc.contains("StateDirectory=agent-platform/orchestrator"));
     let timer = fs::read_to_string(repo_root.join("deploy/ap-orchestrate.timer")).unwrap();
     assert!(timer.contains("OnUnitInactiveSec=5min"));
 }
