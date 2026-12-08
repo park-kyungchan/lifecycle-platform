@@ -1,28 +1,38 @@
 #!/usr/bin/env python3
 """Read-only storage telemetry and Stage 3 Cloud SQL trigger check (scripts/ap-storage-check).
 
-Inspects ontology SQLite stores (`/var/lib/ontology-platform/ont/v2/*.sqlite`)
-and the semantic search vector store (`/var/lib/agent-platform/corpus-vectors.sqlite`),
-comparing live sizes and row counts against ADR-001 Stage 3 thresholds:
+Inspects ontology SQLite stores (`/var/lib/ontology-platform/ont/v2/*.sqlite`),
+`ont --sql-store <store> describe` payload size, and the semantic search vector store
+(`/var/lib/agent-platform/corpus-vectors.sqlite`), comparing live sizes and row counts
+against ADR-001 Stage 3 thresholds:
   - heads >= 50,000
   - db_size >= 500 MiB
   - vector_chunks >= 150,000
+  - describe_bytes >= 235,930 (90% of 262,144 MCP answer limit)
 
 Outputs structured JSON with `status: "ok" | "warn"` and `stage3_triggers: [...]`.
+With `--record <path>`, appends the JSON answer as one line to `<path>` (mode 0644);
+without `--record`, nothing is written.
 """
 import argparse
+import datetime as dt
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 
 DEFAULT_STORE_DIR = "/var/lib/ontology-platform/ont/v2"
 DEFAULT_VECTORS_DB = "/var/lib/agent-platform/corpus-vectors.sqlite"
+DEFAULT_ONT = "ont"
 
 DEFAULT_MAX_HEADS = 50_000
 DEFAULT_MAX_DB_MIB = 500.0
 DEFAULT_MAX_VECTOR_CHUNKS = 150_000
+MCP_ANSWER_LIMIT_BYTES = 262_144
+DEFAULT_MAX_DESCRIBE_BYTES = 235_930  # 90% of 262,144
+DESCRIBE_TIMEOUT_SECONDS = 30
 
 MIB = 1024 * 1024
 
@@ -105,6 +115,46 @@ def inspect_vectors_db(path: Path) -> dict:
     }
 
 
+def measure_describe_bytes(ont_bin: str, store_dir: Path) -> tuple[int | None, str | None]:
+    """Run `ont --sql-store <store> describe` with stdin `{}` (30s timeout) and return (bytes, cause)."""
+    try:
+        proc = subprocess.run(
+            [ont_bin, "--sql-store", str(store_dir), "describe"],
+            input=b"{}",
+            capture_output=True,
+            timeout=DESCRIBE_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return None, f"timeout ({DESCRIBE_TIMEOUT_SECONDS}s)"
+    except OSError as exc:
+        return None, f"spawn: {exc}"
+    if proc.returncode != 0:
+        err_lines = proc.stderr.decode("utf-8", "replace").strip().splitlines()
+        detail = err_lines[0][:160] if err_lines else ""
+        cause = f"exit {proc.returncode}: {detail}" if detail else f"exit {proc.returncode}"
+        return None, cause
+    return len(proc.stdout), None
+
+
+def append_record(path: Path, report: dict) -> None:
+    """Append the JSON report as one line to `path` (mode 0644 on creation, never rewriting earlier lines)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = (json.dumps(report, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    existed = path.exists()
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o644)
+    try:
+        if not existed:
+            os.fchmod(fd, 0o644)
+        view = memoryview(line)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+    finally:
+        os.close(fd)
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="Inspect ont-sql stores and vector corpus against ADR-001 Stage 3 thresholds."
@@ -118,6 +168,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--vectors-db",
         default=os.environ.get("AP_CORPUS_VECTORS_DB", DEFAULT_VECTORS_DB),
         help=f"Path to corpus-vectors.sqlite (default: {DEFAULT_VECTORS_DB})",
+    )
+    p.add_argument(
+        "--ont",
+        default=DEFAULT_ONT,
+        help=f"ont binary path or name on PATH (default: {DEFAULT_ONT})",
     )
     p.add_argument(
         "--max-heads",
@@ -136,6 +191,17 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         type=int,
         default=DEFAULT_MAX_VECTOR_CHUNKS,
         help=f"Stage 3 vector chunk threshold (default: {DEFAULT_MAX_VECTOR_CHUNKS})",
+    )
+    p.add_argument(
+        "--max-describe-bytes",
+        type=int,
+        default=DEFAULT_MAX_DESCRIBE_BYTES,
+        help=f"Stage 3 describe stdout byte threshold (default: {DEFAULT_MAX_DESCRIBE_BYTES})",
+    )
+    p.add_argument(
+        "--record",
+        default=None,
+        help="Append the JSON answer as one line to this JSONL file (created 0644); omitted stays read-only",
     )
     p.add_argument(
         "--fail-on-warn",
@@ -157,6 +223,7 @@ def main(argv: list[str]) -> int:
                 domains.append(inspect_domain_db(sqlite_file))
 
     vectors = inspect_vectors_db(vectors_path)
+    describe_bytes, describe_cause = measure_describe_bytes(args.ont, store_dir)
 
     total_heads = sum(d["heads_count"] for d in domains)
     total_active_heads = sum(d["active_heads_count"] for d in domains)
@@ -207,19 +274,34 @@ def main(argv: list[str]) -> int:
                 "threshold": args.max_vector_chunks,
             }
         )
+    if describe_bytes is not None and describe_bytes >= args.max_describe_bytes:
+        triggers.append(
+            {
+                "metric": "describe_bytes",
+                "target": "all_domains",
+                "value": describe_bytes,
+                "threshold": args.max_describe_bytes,
+            }
+        )
 
     status = "warn" if triggers else "ok"
     report = {
+        "at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "status": status,
         "stage3_triggers": triggers,
         "thresholds": {
             "heads": args.max_heads,
             "db_mib": args.max_db_mib,
             "vector_chunks": args.max_vector_chunks,
+            "describe_bytes": args.max_describe_bytes,
         },
         "store_dir": str(store_dir),
         "domains": domains,
         "vectors": vectors,
+        "describe": {
+            "describe_bytes": describe_bytes,
+            "cause": describe_cause,
+        },
         "totals": {
             "heads": total_heads,
             "active_heads": total_active_heads,
@@ -229,8 +311,11 @@ def main(argv: list[str]) -> int:
             "ont_db_mib": round(ont_total_bytes / MIB, 2),
             "max_db_mib": max_db_mib,
             "vector_chunks": vectors["vector_chunks"],
+            "describe_bytes": describe_bytes,
         },
     }
+    if args.record is not None:
+        append_record(Path(args.record), report)
     print(json.dumps(report, indent=2, sort_keys=True))
     if args.fail_on_warn and status == "warn":
         return 1
