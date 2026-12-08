@@ -53,6 +53,7 @@ say_skips() {
   if [ -n "$ids" ]; then echo "check: skipped $ids"; fi
 }
 
+after_build="test_lesson_replay.py test_intake_suite.py test_question_set.py"
 python_steps() {
   python3 -I -B ci/check-content.py
   python3 -I -B -m unittest discover -s github -p 'test_*.py'
@@ -68,8 +69,7 @@ python_steps() {
   python3 -I -B ci/skips.py declared
   # Every ci/test_*.py in sorted order, but those that build their stores with the engine: each of these has a step
   # of its own after the build.
-  local after_build test
-  after_build="test_lesson_replay.py test_intake_suite.py test_question_set.py"
+  local test
   for test in $(cd ci && printf '%s\n' test_*.py | LC_ALL=C sort); do
     case " $after_build " in *" $test "*) continue ;; esac
     python3 -I -B -m unittest discover -s ci -p "$test"
