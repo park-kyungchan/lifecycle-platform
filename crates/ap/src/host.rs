@@ -162,6 +162,18 @@ pub trait System {
     ) -> Answer {
         self.call(program, args, input, ms)
     }
+    /// Like `call`, adding extra `(key, value)` environment pairs to the inherited environment.
+    /// Implementations and test fakes must never log or persist environment values (keys only).
+    fn call_env(
+        &mut self,
+        program: &str,
+        args: &[String],
+        input: &Value,
+        ms: u64,
+        _env: &[(&str, &str)],
+    ) -> Answer {
+        self.call(program, args, input, ms)
+    }
     fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
         if !std::fs::metadata(path)?.is_file() {
             return Err(std::io::ErrorKind::InvalidInput.into());
@@ -447,6 +459,22 @@ impl System for Host {
             };
         self.call_limit(program, args, input, ms, out_limit)
     }
+    fn call_env(
+        &mut self,
+        program: &str,
+        args: &[String],
+        input: &Value,
+        ms: u64,
+        env: &[(&str, &str)],
+    ) -> Answer {
+        let out_limit =
+            if std::path::Path::new(program).file_name() == Some(std::ffi::OsStr::new("ont")) {
+                ANSWER_LIMIT
+            } else {
+                LIMIT
+            };
+        run_command(program, args, input, ms, out_limit, env)
+    }
     fn call_limit(
         &mut self,
         program: &str,
@@ -455,96 +483,105 @@ impl System for Host {
         ms: u64,
         out_limit: u64,
     ) -> Answer {
-        let start = Instant::now();
-        // `process_failed` names its cause and the time of the call; never a word of the arguments,
-        // the input, the output or the environment.
-        let failed = |cause: &str, stream: Option<&str>| {
-            let mut detail = json!({
-                "cause": cause,
-                "ms": u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
-                "bound_ms": ms,
-            });
-            if let Some(stream) = stream {
-                detail["stream"] = json!(stream);
-            }
-            fail("process_failed", program, detail)
-        };
-        let mut child = Command::new(program)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|_| failed("spawn", None))?;
-        let mut stdin = child.stdin.take().ok_or_else(|| failed("spawn", None))?;
-        let body = if input.is_null() {
-            vec![]
-        } else {
-            serde_json::to_vec(input).map_err(|_| failed("stdin", None))?
-        };
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(stdin.write_all(&body));
-        });
-        let (out_tx, out_rx) = std::sync::mpsc::channel();
-        let stdout = child.stdout.take().ok_or_else(|| failed("spawn", None))?;
-        let stderr = child.stderr.take().ok_or_else(|| failed("spawn", None))?;
-        for (which, pipe, limit) in [
-            (true, Box::new(stdout) as Box<dyn Read + Send>, out_limit),
-            (false, Box::new(stderr) as Box<dyn Read + Send>, LIMIT),
-        ] {
-            let tx = out_tx.clone();
-            std::thread::spawn(move || {
-                let mut bytes = vec![];
-                let result = pipe
-                    .take(limit + 1)
-                    .read_to_end(&mut bytes)
-                    .map(|_| (which, bytes, limit));
-                let _ = tx.send(result);
-            });
-        }
-        let deadline = start + Duration::from_millis(ms);
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10))
-                }
-                // The bound passed, or the state of the program cannot be read: it is killed.
-                _ => {
-                    let _ = child.kill().and_then(|()| child.wait());
-                    return Err(failed("timeout", None));
-                }
-            }
-        };
-        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .map_err(|_| failed("stdin", None))?
-            .map_err(|_| failed("stdin", None))?;
-        let mut out = vec![];
-        let mut err = vec![];
-        for _ in 0..2 {
-            let (which, bytes, limit) = out_rx
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .map_err(|_| failed("output_read", None))?
-                .map_err(|_| failed("output_read", None))?;
-            if bytes.len() as u64 > limit {
-                return Err(failed(
-                    "output_too_large",
-                    Some(if which { "stdout" } else { "stderr" }),
-                ));
-            }
-            if which {
-                out = bytes;
-            } else {
-                err = bytes;
-            }
-        }
-        Ok(Reply {
-            success: status.success(),
-            bytes: if out.is_empty() { err } else { out.clone() },
-            stdout: out,
-        })
+        run_command(program, args, input, ms, out_limit, &[])
     }
+}
+
+fn run_command(
+    program: &str,
+    args: &[String],
+    input: &Value,
+    ms: u64,
+    out_limit: u64,
+    extra_env: &[(&str, &str)],
+) -> Answer {
+    let start = Instant::now();
+    // `process_failed` names its cause and the time of the call; never a word of the arguments,
+    // the input, the output or the environment.
+    let failed = |cause: &str, stream: Option<&str>| {
+        let mut detail = json!({
+            "cause": cause,
+            "ms": u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "bound_ms": ms,
+        });
+        if let Some(stream) = stream {
+            detail["stream"] = json!(stream);
+        }
+        fail("process_failed", program, detail)
+    };
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .envs(extra_env.iter().copied())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|_| failed("spawn", None))?;
+    let mut stdin = child.stdin.take().ok_or_else(|| failed("spawn", None))?;
+    let body = if input.is_null() {
+        vec![]
+    } else {
+        serde_json::to_vec(input).map_err(|_| failed("stdin", None))?
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(stdin.write_all(&body));
+    });
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    let stdout = child.stdout.take().ok_or_else(|| failed("spawn", None))?;
+    let stderr = child.stderr.take().ok_or_else(|| failed("spawn", None))?;
+    for (which, pipe, limit) in [
+        (true, Box::new(stdout) as Box<dyn Read + Send>, out_limit),
+        (false, Box::new(stderr) as Box<dyn Read + Send>, LIMIT),
+    ] {
+        let tx = out_tx.clone();
+        std::thread::spawn(move || {
+            let mut bytes = vec![];
+            let result = pipe
+                .take(limit + 1)
+                .read_to_end(&mut bytes)
+                .map(|_| (which, bytes, limit));
+            let _ = tx.send(result);
+        });
+    }
+    let deadline = start + Duration::from_millis(ms);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            // The bound passed, or the state of the program cannot be read: it is killed.
+            _ => {
+                let _ = child.kill().and_then(|()| child.wait());
+                return Err(failed("timeout", None));
+            }
+        }
+    };
+    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| failed("stdin", None))?
+        .map_err(|_| failed("stdin", None))?;
+    let mut out = vec![];
+    let mut err = vec![];
+    for _ in 0..2 {
+        let (which, bytes, limit) = out_rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|_| failed("output_read", None))?
+            .map_err(|_| failed("output_read", None))?;
+        if bytes.len() as u64 > limit {
+            return Err(failed(
+                "output_too_large",
+                Some(if which { "stdout" } else { "stderr" }),
+            ));
+        }
+        if which {
+            out = bytes;
+        } else {
+            err = bytes;
+        }
+    }
+    Ok(Reply {
+        success: status.success(),
+        bytes: if out.is_empty() { err } else { out.clone() },
+        stdout: out,
+    })
 }
 pub(crate) fn json_cli(
     args: &[OsString],

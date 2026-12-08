@@ -5,7 +5,8 @@
 # when the file system has less than 10,240 MiB free.
 #   ./check          everything
 #   ./check content  only the steps that need no Rust build (a change of content/ or documents)
-#   ./check lint     the content steps, then rustfmt and clippy (the CI job `lint`)
+#   ./check python   only the non-engine Python checks and unit tests (the CI job `python`)
+#   ./check lint     the non-Python content steps, then rustfmt and clippy (the CI job `lint`)
 #   ./check test     everything of ./check but the content steps, rustfmt and clippy (the CI job `test`)
 #   ./check engine   only the engine's steps: rustfmt, clippy and the tests of the workspace engine/, its trace of
 #                    specs/ont/ and the test of its installer (the CI job `engine` when engine/ changed)
@@ -14,8 +15,8 @@ self=$(realpath "$0")
 cd "$(dirname "$self")"
 mode=${1:-all}
 case "$mode" in
-  all|content|lint|test|engine) ;;
-  *) echo "usage: ./check [all|content|lint|test|engine]" >&2; exit 2 ;;
+  all|content|python|lint|test|engine) ;;
+  *) echo "usage: ./check [all|content|python|lint|test|engine]" >&2; exit 2 ;;
 esac
 # The declared skips (ci/skips.json, specs/ap/check.md R22): a step that cannot run here appends its row's id as one
 # line to the file CHECK_SKIPS names, and the line `check: skipped <id> ...` before the last line names them. The file
@@ -52,34 +53,50 @@ say_skips() {
   if [ -n "$ids" ]; then echo "check: skipped $ids"; fi
 }
 
-if [ "$mode" != test ] && [ "$mode" != engine ]; then
-python3 -I -B ci/check-content.py
-bash scripts/test-install-content.sh
-bash scripts/test-pc-pull.sh
-bash scripts/test-backup-store.sh
-python3 -I -B -m unittest discover -s github -p 'test_*.py'
-# host/, the host's configuration files: the steps of the operations repository's own check (its JSON parses, its
-# shell scripts pass bash -n, the inventory's copies match their digests, nothing unlisted under deployments/), then
-# the tests of the Git configuration, of the policy's installer and of the retirement script (scratch directories
-# and fakes; no network, no root, no host file).
-python3 -I -B ci/check-host.py
-bash host/scripts/test-git-config.sh
-bash host/scripts/test-install-etc.sh
-bash host/scripts/test-retire-hindsight.sh
-python3 -I -B ci/check-map.py crates/ ci/ content/ deploy/ engine/ evals/ github/ host/ ontology/ scripts/ specs/ .github/ check rust-toolchain.toml Cargo.toml Cargo.lock
-python3 -I -B ci/check-spec-trace.py
-# The work schema declares no action type and no view that the code, the content and the host's scripts do not name.
-# It also refuses a frame, content file, eval or specification naming a member the schema lacks, apart from ci/schema-use-allow.txt.
-python3 -I -B ci/check-schema-use.py
-# Every skip site appends a declared id of ci/skips.json, and every declared id has its site.
-python3 -I -B ci/skips.py declared
-# Every ci/test_*.py in sorted order, but those that build their stores with the engine: each of these has a step
-# of its own after the build.
 after_build="test_lesson_replay.py test_intake_suite.py test_question_set.py"
-for test in $(cd ci && printf '%s\n' test_*.py | LC_ALL=C sort); do
-  case " $after_build " in *" $test "*) continue ;; esac
-  python3 -I -B -m unittest discover -s ci -p "$test"
-done
+python_steps() {
+  python3 -I -B ci/check-content.py
+  python3 -I -B -m unittest discover -s github -p 'test_*.py'
+  # host/, the host's configuration files: the steps of the operations repository's own check (its JSON parses, its
+  # shell scripts pass bash -n, the inventory's copies match their digests, nothing unlisted under deployments/).
+  python3 -I -B ci/check-host.py
+  python3 -I -B ci/check-map.py crates/ ci/ content/ deploy/ engine/ evals/ github/ host/ ontology/ scripts/ specs/ .github/ check rust-toolchain.toml Cargo.toml Cargo.lock
+  python3 -I -B ci/check-spec-trace.py
+  # The work schema declares no action type and no view that the code, the content and the host's scripts do not name.
+  # It also refuses a frame, content file, eval or specification naming a member the schema lacks, apart from ci/schema-use-allow.txt.
+  python3 -I -B ci/check-schema-use.py
+  # Every skip site appends a declared id of ci/skips.json, and every declared id has its site.
+  python3 -I -B ci/skips.py declared
+  # Every ci/test_*.py in sorted order, but those that build their stores with the engine: each of these has a step
+  # of its own after the build.
+  local test
+  for test in $(cd ci && printf '%s\n' test_*.py | LC_ALL=C sort); do
+    case " $after_build " in *" $test "*) continue ;; esac
+    python3 -I -B -m unittest discover -s ci -p "$test"
+  done
+}
+shell_steps() {
+  bash scripts/test-install-content.sh
+  bash scripts/test-pc-pull.sh
+  bash scripts/test-backup-store.sh
+  # The tests of the Git configuration, of the policy's installer and of the retirement script (scratch directories
+  # and fakes; no network, no root, no host file).
+  bash host/scripts/test-git-config.sh
+  bash host/scripts/test-install-etc.sh
+  bash host/scripts/test-retire-hindsight.sh
+}
+
+if [ "$mode" = python ]; then
+  python_steps
+  say_skips
+  echo "check: ok (python)"
+  exit 0
+fi
+if [ "$mode" = all ] || [ "$mode" = content ]; then
+  python_steps
+  shell_steps
+elif [ "$mode" = lint ]; then
+  shell_steps
 fi
 if [ "$mode" = content ]; then say_skips; echo "check: ok (content)"; exit 0; fi
 

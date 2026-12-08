@@ -29,9 +29,8 @@ const FRAME: &str = include_str!("frames/writer.md");
 /// The defaults of the policy's member `writer` (R2).
 const DIRECTORY: &str = "/var/lib/agent-platform/pages";
 const TIMEOUT: u64 = 5_400;
-/// The members an amendment may hold (R7): every other one is the Lead's.
-pub const MEMBERS: [&str; 13] = [
-    "objective",
+/// The members an amendment may hold (R7): every other one is the Lead's (including `objective`).
+pub const MEMBERS: [&str; 12] = [
     "interface",
     "invariants",
     "acceptance",
@@ -1046,11 +1045,16 @@ fn launches(
                 break End::WriteSetGap;
             }
             Ok((a, _)) => {
-                // R8: the unit as this call last read it, then the apply by `ap unit amend`'s code.
-                let last = work.revision.clone();
+                // R8: verify the unit's contract digests (`page_digest` + `plan_digest`) did not
+                // change while the writer ran; metadata-only concurrent edits (`notes`,
+                // `plan_reviewed`, etc.) bump revision without invalidating the amendment.
+                let prev_page = render::page_digest(work.key, &work.unit);
+                let prev_plan = render::plan_digest(work.key, &work.unit);
                 work.read(s)?;
                 mark(stages.home, &work.revision)?;
-                if work.revision != last {
+                let now_page = render::page_digest(work.key, &work.unit);
+                let now_plan = render::plan_digest(work.key, &work.unit);
+                if now_page != prev_page || now_plan != prev_plan {
                     return Err(error("unit_changed", "unit").into());
                 }
                 if work.unit["state"] != "draft" {

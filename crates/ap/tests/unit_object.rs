@@ -1803,9 +1803,25 @@ fn r17_page_review_outdated_is_whether_an_accept_names_the_digest_read_back() {
         let v = amend(&mut f, rid, change.clone());
         assert_eq!(v["page_review_outdated"], false, "{change}");
     }
-    let v = amend(&mut f, "m7", json!({"notes": "Read the list twice."}));
-    assert_eq!(v["page_review_outdated"], true, "another page property");
-    let v = amend(&mut f, "m8", json!({"notes": "Read the list."}));
+    // `notes` and `verifier_questions` are excluded from `page_digest`: editing them keeps the accept.
+    let v = amend(&mut f, "m7a", json!({"notes": "Read the list twice."}));
+    assert_eq!(
+        v["page_review_outdated"], false,
+        "notes excluded from page_digest"
+    );
+    let v = amend(
+        &mut f,
+        "m7b",
+        json!({"verifier_questions": "1. New question?"}),
+    );
+    assert_eq!(
+        v["page_review_outdated"], false,
+        "verifier_questions excluded from page_digest"
+    );
+    // Amending a contract field (`interface`) outdates the review; reverting restores it.
+    let v = amend(&mut f, "m7", json!({"interface": "1. Changed contract."}));
+    assert_eq!(v["page_review_outdated"], true, "a contract page property");
+    let v = amend(&mut f, "m8", json!({"interface": ""}));
     assert_eq!(v["page_review_outdated"], false, "the accepted page again");
     let v = amend(&mut f, "m9", json!({"class": "plain"}));
     assert_eq!(v["page_review_outdated"], false, "a plain unit");
@@ -2847,20 +2863,25 @@ fn r34_the_digest_is_of_the_page_part_alone() {
     assert_eq!(f.names(), ["get unit"], "nothing but the unit is read");
     let part = page_part("page-fixture", f.unit("page-fixture"), true);
     // The part as built for the reviewer, without its line `Depends on: ...`.
-    let hashed = part.replacen("Depends on: base-unit\n", "", 1);
+    // The digest hashes contract fields only: no `Depends on:`, `Notes`, `Report`, or `Verifier questions`.
+    let hashed = part
+        .replacen("Depends on: base-unit\n", "", 1)
+        .split("\n## Notes\n")
+        .next()
+        .unwrap()
+        .to_owned();
     assert_ne!(hashed, part);
     assert_eq!(line, format!("{:x}\n", Sha256::digest(hashed.as_bytes())));
     assert_eq!(line.len(), 65);
-    // The reviewer's text begins with exactly the bytes hashed, a stored heading or not.
+    // The reviewer's text begins with the full page part, a stored heading or not.
     let reviewer = text(&mut f, &["page", "page-fixture", "--for", "reviewer"]);
     assert!(reviewer.starts_with(&format!("{part}\n## For\n")));
-    // Not changed by the repository, its AGENTS.md, the intent or what is not on the page.
+    // Not changed by the repository, its AGENTS.md, the intent, or non-contract metadata (`notes`, `verifier_questions`).
     r.commit(&[("AGENTS.md", "Changed.\n")]);
     r.fetch();
     f.edit("intent", "widgets", json!({"outcome": "Another outcome."}));
     f.policy = None;
     assert_eq!(text(&mut f, &["page", "page-fixture", "--digest"]), line);
-    // Changed by an amendment of the page.
     yes(
         &mut f,
         &["amend"],
@@ -2869,8 +2890,11 @@ fn r34_the_digest_is_of_the_page_part_alone() {
             json!({"unit": "page-fixture", "notes": "Other notes."}),
         ),
     );
-    let amended = text(&mut f, &["page", "page-fixture", "--digest"]);
-    assert_ne!(amended, line);
+    assert_eq!(
+        text(&mut f, &["page", "page-fixture", "--digest"]),
+        line,
+        "notes changes do not invalidate page_digest"
+    );
     yes(
         &mut f,
         &["amend"],
@@ -2879,7 +2903,21 @@ fn r34_the_digest_is_of_the_page_part_alone() {
             json!({"unit": "page-fixture", "verifier_questions": "2. Other?"}),
         ),
     );
-    assert_ne!(text(&mut f, &["page", "page-fixture", "--digest"]), amended);
+    assert_eq!(
+        text(&mut f, &["page", "page-fixture", "--digest"]),
+        line,
+        "verifier_questions changes do not invalidate page_digest"
+    );
+    // Changed by an amendment of a contract field (`interface`).
+    yes(
+        &mut f,
+        &["amend"],
+        with(
+            writer("m3"),
+            json!({"unit": "page-fixture", "interface": "1. Updated contract."}),
+        ),
+    );
+    assert_ne!(text(&mut f, &["page", "page-fixture", "--digest"]), line);
 }
 
 // spec: specs/ap/unit.md#R34
@@ -2913,12 +2951,17 @@ fn r34_the_dependencies_the_tiers_and_the_estimate_enter_no_digest() {
             "{change}"
         );
     }
-    // The text every role reads still shows the line; the digest is of that text without it.
+    // The text every role reads still shows the line; the digest hashes contract fields only.
     let shown = text(&mut f, &["page", "page-fixture", "--for", "reviewer"]);
     assert!(shown.contains("\nDepends on: u-dep\n"), "{shown}");
     let part = page_part("page-fixture", f.unit("page-fixture"), true);
     assert!(shown.starts_with(&part));
-    let without = part.replacen("Depends on: u-dep\n", "", 1);
+    let without = part
+        .replacen("Depends on: u-dep\n", "", 1)
+        .split("\n## Notes\n")
+        .next()
+        .unwrap()
+        .to_owned();
     assert_ne!(without, part);
     assert_eq!(line, format!("{:x}\n", Sha256::digest(without.as_bytes())));
     for role in ["implementer", "verifier"] {
@@ -3778,12 +3821,13 @@ fn r40_the_page_of_a_plain_unit_lists_the_protected_paths() {
     for key in ["page-fixture", "u-norepo"] {
         let line = text(&mut f, &["page", key, "--digest"]);
         let part = page_part(key, f.unit(key), true);
-        // Neither the dependencies nor the use enter the digest (R34, R49).
-        let hashed = (part.replacen("Depends on: base-unit\n", "", 1)).replacen(
-            &format!("\n## Use\n\n{USE}\n"),
-            "",
-            1,
-        );
+        // Neither dependencies, use, nor non-contract metadata (`notes`/`report`/`verifier_questions`) enter the digest (R34, R49).
+        let hashed = (part.replacen("Depends on: base-unit\n", "", 1))
+            .replacen(&format!("\n## Use\n\n{USE}\n"), "", 1)
+            .split("\n## Notes\n")
+            .next()
+            .unwrap()
+            .to_owned();
         assert_eq!(
             line,
             format!("{:x}\n", Sha256::digest(hashed.as_bytes())),
@@ -4580,11 +4624,23 @@ fn r49_kind_delivered_and_use_are_printed_outside_digest() {
     assert!(page.contains("\n## Use\n\nThe Lead runs the list once.\n"));
     let v: Value = serde_json::from_str(&ready(&mut f, "u-one").unwrap()).unwrap();
     assert_eq!(v["state"], "ready");
-    // The notes stay in the digest: a stage reads them as instructions.
+    // Notes and verifier_questions stay on the rendered page, outside the digest (R34, R49).
     let v = yes(
         &mut f,
         &["amend"],
         on("m5", json!({"unit": "u-one", "notes": "Other notes."})),
+    );
+    assert_eq!(v["page_review_outdated"], false);
+    assert_eq!(f.unit("u-one")["page_digest"], json!(digest));
+    assert!(text(&mut f, &["page", "u-one"]).contains("\n## Notes\n\nOther notes.\n"));
+    // Amending a contract field (`interface`) updates `page_digest` and outdates the review.
+    let v = yes(
+        &mut f,
+        &["amend"],
+        on(
+            "m6",
+            json!({"unit": "u-one", "interface": "1. New contract."}),
+        ),
     );
     assert_eq!(v["page_review_outdated"], true);
     assert_ne!(f.unit("u-one")["page_digest"], json!(digest));

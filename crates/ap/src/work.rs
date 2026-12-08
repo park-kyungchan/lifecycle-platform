@@ -8,7 +8,7 @@ use crate::run::{self as stage, KEEP};
 use crate::status;
 use crate::store::{self, Actor};
 use crate::unit::drive::{self, key_form};
-use crate::unit::{object, page_write, render, routing};
+use crate::unit::{object, page_write, render, risk, routing};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
@@ -419,6 +419,11 @@ pub fn execute(s: &mut impl System, store: Option<&str>) -> Result<Value, Box<Re
     // A routing map of a wrong form refuses the pass before the lock (R27).
     let routing = routing::routing(&policy).map_err(before)?;
     let (directory, _) = drive::units(&policy).map_err(before)?;
+    let guarded = drive::approval(&policy)
+        .ok()
+        .flatten()
+        .map(|a| a.guarded)
+        .unwrap_or_default();
     let cpu = quota_config(s).map_err(before)?;
     if !s.units() {
         return Ok(json!({"skipped": "no service manager"}));
@@ -442,6 +447,7 @@ pub fn execute(s: &mut impl System, store: Option<&str>) -> Result<Value, Box<Re
         started: vec![],
         load: None,
         pages,
+        guarded,
         delivery: None,
         routing,
         bars: None,
@@ -647,6 +653,8 @@ struct Pass {
     load: Option<(i64, i64, i64, i64)>,
     /// The pages directory, in a pass that reaches the writers (R24).
     pages: Option<PathBuf>,
+    /// The policy's `units.approval.guarded` patterns for risk-tier classification (R24).
+    guarded: Vec<String>,
     /// The delivery's files, read once by the first candidate with `depends_delivered` (R26).
     delivery: Option<status::DeliveryFiles>,
     /// The policy's routing map, and the live bars read once by the first candidate it tests (R27).
@@ -887,6 +895,7 @@ impl Pass {
                     && f["write_set"].as_array().is_some_and(|w| !w.is_empty())
                     && (!f["acceptance"].as_array().is_some_and(|a| !a.is_empty())
                         || marked(pages, key))
+                    && risk::classify(f, &self.guarded) == risk::RiskTier::High
             })
             .collect();
         let mut reads = Reads::default();

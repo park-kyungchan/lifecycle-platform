@@ -20,7 +20,7 @@ use std::{
 };
 
 pub use count::{Counts, of_bash, of_tool, refusals};
-pub use sessions::academy;
+pub use sessions::{STAGE_DIRS, academy};
 
 /// The usage of every pass (R1).
 pub const HELP: &str = "Usage: ap measure sessions [--since <YYYY-MM-DD>] [--accounts <dir>]... [--work-root <dir>] [--platforms-root <dir>] [--stage-dir <dir>]... [--prices <file>] [--store <path>]\nOne pass: reads the Claude Code session records of each account (projects/**/*.jsonl and homes/*/projects/**/*.jsonl), the stage records and the door's record, and makes every session of route engineering a run of the store (record_session, extend_session) with its list-price spend, refusals, reads and writes by UTC day (measure_run); one JSON line. Default --since: two days before today (UTC).\nUsage: ap measure routing [--day <YYYY-MM-DD>] [--store <path>]\nOne pass, with the policy's member routing: over the bar's window before --day (default: today, UTC), each tier's stop-and-repair rate on each kind of work from the function flow by tier over the confirmed intents, and the findings of the detector ap-routing that bar a tier above the rate (open_finding, see_finding_again, reopen_finding, close_finding); one JSON line. ap with no argument and ONT_FN_NAME=cost, flow or share answers that function of the store.\n";
