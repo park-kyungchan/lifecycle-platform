@@ -3,6 +3,7 @@
 - scripts/ap-store-archive (90d cold archive export, checksum verification, --prune --confirm safety)
 - scripts/ap-storage-check (read-only telemetry & Stage 3 Cloud SQL trigger firing)
 """
+import ast
 import gzip
 import hashlib
 import json
@@ -18,6 +19,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ARCHIVE_BIN = REPO_ROOT / "scripts" / "ap-store-archive"
 CHECK_BIN = REPO_ROOT / "scripts" / "ap-storage-check"
+STORAGE_CHECK_SERVICE = REPO_ROOT / "deploy" / "ap-storage-check.service"
 ONT_SCHEMA_SQL = REPO_ROOT / "engine" / "crates" / "ont-sql" / "schema.sql"
 
 NOW = 1_760_000_000
@@ -282,6 +284,25 @@ class StorageScalingTests(unittest.TestCase):
             vectors_db = root / "corpus-vectors.sqlite"
             create_vectors_db(vectors_db, n_chunks=12)
 
+            fake_ont = root / "fake-ont"
+            fake_ont.write_text(
+                '#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\nsys.stdout.write(\'{"status":"ok"}\\n\')\n',
+                encoding="utf-8",
+            )
+            fake_ont.chmod(0o755)
+
+            poison_bin = root / "poison-bin"
+            poison_bin.mkdir()
+            poison_marker = root / "host-ont-invoked"
+            poison_ont = poison_bin / "ont"
+            poison_ont.write_text(
+                f"#!/usr/bin/env python3\nfrom pathlib import Path\nPath({str(poison_marker)!r}).write_text('called')\nraise SystemExit(99)\n",
+                encoding="utf-8",
+            )
+            poison_ont.chmod(0o755)
+            isolated_env = dict(os.environ)
+            isolated_env["PATH"] = f"{poison_bin}{os.pathsep}{isolated_env.get('PATH', '')}"
+
             # 1. Well below default Stage 3 thresholds -> status == "ok"
             ok_proc = subprocess.run(
                 [
@@ -291,15 +312,19 @@ class StorageScalingTests(unittest.TestCase):
                     str(store_dir),
                     "--vectors-db",
                     str(vectors_db),
+                    "--ont",
+                    str(fake_ont),
                 ],
                 capture_output=True,
                 text=True,
+                env=isolated_env,
                 check=False,
             )
             self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
             ok_data = json.loads(ok_proc.stdout)
             self.assertEqual(ok_data["status"], "ok")
             self.assertEqual(ok_data["stage3_triggers"], [])
+            self.assertEqual(ok_data["measurement_failed"], [])
             self.assertEqual(ok_data["totals"]["heads"], 2)
             self.assertEqual(ok_data["totals"]["history"], 3)
             self.assertEqual(ok_data["totals"]["action_log"], 2)
@@ -316,6 +341,8 @@ class StorageScalingTests(unittest.TestCase):
                     str(store_dir),
                     "--vectors-db",
                     str(vectors_db),
+                    "--ont",
+                    str(fake_ont),
                     "--max-heads",
                     "2",
                     "--max-vector-chunks",
@@ -326,20 +353,27 @@ class StorageScalingTests(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
+                env=isolated_env,
                 check=False,
             )
             self.assertEqual(warn_proc.returncode, 1, warn_proc.stdout + warn_proc.stderr)
             warn_data = json.loads(warn_proc.stdout)
             self.assertEqual(warn_data["status"], "warn")
+            self.assertEqual(warn_data["measurement_failed"], [])
             metrics = {t["metric"] for t in warn_data["stage3_triggers"]}
             self.assertEqual(metrics, {"heads", "db_mib", "vector_chunks"})
 
             # 3. Missing vectors DB is handled cleanly via env overrides.
-            env = dict(os.environ)
+            env = dict(isolated_env)
             env["AP_ONT_STORE_DIR"] = str(store_dir)
             env["AP_CORPUS_VECTORS_DB"] = str(root / "missing-vectors.sqlite")
             missing_proc = subprocess.run(
-                [sys.executable, str(CHECK_BIN)],
+                [
+                    sys.executable,
+                    str(CHECK_BIN),
+                    "--ont",
+                    str(fake_ont),
+                ],
                 capture_output=True,
                 text=True,
                 env=env,
@@ -348,8 +382,10 @@ class StorageScalingTests(unittest.TestCase):
             self.assertEqual(missing_proc.returncode, 0, missing_proc.stdout + missing_proc.stderr)
             mdata = json.loads(missing_proc.stdout)
             self.assertEqual(mdata["status"], "ok")
+            self.assertEqual(mdata["measurement_failed"], [])
             self.assertFalse(mdata["vectors"]["present"])
             self.assertEqual(mdata["totals"]["vector_chunks"], 0)
+            self.assertFalse(poison_marker.exists())
 
     def test_storage_check_describe_bytes_and_record(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -398,6 +434,7 @@ class StorageScalingTests(unittest.TestCase):
             ok_data = json.loads(ok_proc.stdout)
             self.assertEqual(ok_data["status"], "ok")
             self.assertEqual(ok_data["stage3_triggers"], [])
+            self.assertEqual(ok_data["measurement_failed"], [])
             self.assertEqual(ok_data["totals"]["describe_bytes"], 100)
             self.assertEqual(ok_data["describe"], {"describe_bytes": 100, "cause": None})
             self.assertEqual(ok_data["thresholds"]["describe_bytes"], 101)
@@ -429,6 +466,7 @@ class StorageScalingTests(unittest.TestCase):
             self.assertEqual(warn_proc.returncode, 1, warn_proc.stdout + warn_proc.stderr)
             warn_data = json.loads(warn_proc.stdout)
             self.assertEqual(warn_data["status"], "warn")
+            self.assertEqual(warn_data["measurement_failed"], [])
             self.assertEqual(
                 warn_data["stage3_triggers"],
                 [
@@ -446,10 +484,11 @@ class StorageScalingTests(unittest.TestCase):
             self.assertEqual(len(lines1), 1)
             self.assertEqual(json.loads(lines1[0]), warn_data)
 
-            # 3. Failing ont -> describe_bytes is null with cause, no trigger, --record appends 2nd line keeping 1st.
+            # 3. Failing ont -> status is "warn" with measurement_failed (not a Stage 3 trigger),
+            #    --fail-on-warn exits 1, and --record appends 2nd line keeping 1st.
             failing_ont = root / "fail-ont"
             failing_ont.write_text(
-                "#!/bin/sh\necho 'store_unreadable' >&2\nexit 2\n",
+                "#!/bin/sh\necho 'role_not_admitted' >&2\nexit 2\n",
                 encoding="utf-8",
             )
             failing_ont.chmod(0o755)
@@ -473,18 +512,149 @@ class StorageScalingTests(unittest.TestCase):
                 text=True,
                 check=False,
             )
-            self.assertEqual(fail_proc.returncode, 0, fail_proc.stdout + fail_proc.stderr)
+            self.assertEqual(fail_proc.returncode, 1, fail_proc.stdout + fail_proc.stderr)
             fail_data = json.loads(fail_proc.stdout)
-            self.assertEqual(fail_data["status"], "ok")
+            self.assertEqual(fail_data["status"], "warn")
             self.assertEqual(fail_data["stage3_triggers"], [])
+            self.assertEqual(
+                fail_data["measurement_failed"],
+                [
+                    {
+                        "metric": "describe_bytes",
+                        "target": "all_domains",
+                        "cause": "exit 2: role_not_admitted",
+                    }
+                ],
+            )
             self.assertIsNone(fail_data["totals"]["describe_bytes"])
             self.assertIsNone(fail_data["describe"]["describe_bytes"])
-            self.assertIn("exit 2", fail_data["describe"]["cause"])
+            self.assertEqual(fail_data["describe"]["cause"], "exit 2: role_not_admitted")
 
             lines2 = record_file.read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(lines2), 2)
             self.assertEqual(lines2[0], lines1[0])
             self.assertEqual(json.loads(lines2[1]), fail_data)
+
+            # Without --fail-on-warn, failed measurement still reports status == "warn" and exits 0.
+            fail_no_exit_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(CHECK_BIN),
+                    "--store-dir",
+                    str(store_dir),
+                    "--vectors-db",
+                    str(vectors_db),
+                    "--ont",
+                    str(failing_ont),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(fail_no_exit_proc.returncode, 0, fail_no_exit_proc.stdout + fail_no_exit_proc.stderr)
+            self.assertEqual(json.loads(fail_no_exit_proc.stdout)["status"], "warn")
+
+            # 4. Timed-out ont -> status is "warn" with measurement_failed naming describe_bytes and timeout cause.
+            slow_ont = root / "slow-ont"
+            slow_ont.write_text(
+                "#!/usr/bin/env python3\nimport time\ntime.sleep(5)\n",
+                encoding="utf-8",
+            )
+            slow_ont.chmod(0o755)
+            timeout_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(CHECK_BIN),
+                    "--store-dir",
+                    str(store_dir),
+                    "--vectors-db",
+                    str(vectors_db),
+                    "--ont",
+                    str(slow_ont),
+                    "--describe-timeout",
+                    "0.1",
+                    "--fail-on-warn",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(timeout_proc.returncode, 1, timeout_proc.stdout + timeout_proc.stderr)
+            timeout_data = json.loads(timeout_proc.stdout)
+            self.assertEqual(timeout_data["status"], "warn")
+            self.assertEqual(timeout_data["stage3_triggers"], [])
+            self.assertEqual(len(timeout_data["measurement_failed"]), 1)
+            self.assertEqual(timeout_data["measurement_failed"][0]["metric"], "describe_bytes")
+            self.assertIn("timeout", timeout_data["measurement_failed"][0]["cause"])
+
+            # 5. Missing ont -> status is "warn" with measurement_failed naming describe_bytes and spawn cause.
+            missing_ont_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(CHECK_BIN),
+                    "--store-dir",
+                    str(store_dir),
+                    "--vectors-db",
+                    str(vectors_db),
+                    "--ont",
+                    str(root / "missing-ont"),
+                    "--fail-on-warn",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(missing_ont_proc.returncode, 1, missing_ont_proc.stdout + missing_ont_proc.stderr)
+            missing_ont_data = json.loads(missing_ont_proc.stdout)
+            self.assertEqual(missing_ont_data["status"], "warn")
+            self.assertEqual(missing_ont_data["stage3_triggers"], [])
+            self.assertEqual(len(missing_ont_data["measurement_failed"]), 1)
+            self.assertEqual(missing_ont_data["measurement_failed"][0]["metric"], "describe_bytes")
+            self.assertIn("spawn:", missing_ont_data["measurement_failed"][0]["cause"])
+
+    def test_storage_check_service_and_explicit_ont_in_tests(self):
+        service_text = STORAGE_CHECK_SERVICE.read_text(encoding="utf-8")
+        exec_lines = [l for l in service_text.splitlines() if l.startswith("ExecStart=")]
+        self.assertEqual(len(exec_lines), 1)
+        self.assertIn("--record /var/lib/agent-platform/storage-check.jsonl", exec_lines[0])
+        self.assertIn("--fail-on-warn", exec_lines[0])
+        self.assertIn("Environment=ONT_ROLE=verifier", service_text.splitlines())
+
+        tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+        check_calls = 0
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            if not (
+                isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "subprocess"
+                and node.func.attr == "run"
+                and node.args
+                and isinstance(node.args[0], ast.List)
+            ):
+                continue
+            elts = node.args[0].elts
+            uses_check_bin = any(
+                isinstance(e, ast.Call)
+                and isinstance(e.func, ast.Name)
+                and e.func.id == "str"
+                and len(e.args) == 1
+                and isinstance(e.args[0], ast.Name)
+                and e.args[0].id == "CHECK_BIN"
+                for e in elts
+            )
+            if not uses_check_bin:
+                continue
+            check_calls += 1
+            has_ont_flag = any(
+                isinstance(e, ast.Constant) and e.value == "--ont" for e in elts
+            )
+            self.assertTrue(
+                has_ont_flag,
+                f"CHECK_BIN call at line {node.lineno} must pass --ont with an explicit fake ont",
+            )
+        self.assertGreaterEqual(check_calls, 8)
 
 
 if __name__ == "__main__":
