@@ -1,18 +1,18 @@
 # Using the Ontology work store
 
-Read when querying work state or writing as Lead.
+Read when querying work state or writing as Lead. Default store core is `ont-sql` (per-domain WAL SQLite under `/var/lib/ontology-platform/ont/v2/`: `work.sqlite`, `academy_memory.sqlite`).
 
 ## 1. Who may do what
 
 | Who | Allowed |
 | --- | --- |
-| Every agent | `ap status`, `ap request` (`op: list`), `ont` reads (`help`, `describe`, `search`, `around`, `get`, `aggregate`, `render`, `action list`, `action validate`) |
-| Lead & helpers | `ap request`, `ap intent`, `ap unit`, `ont action apply` (`role: lead`, section 4) |
+| Every agent | `ap status`, `ap request` (`op: list`), `ont` reads (`help`, `describe`, `search`, `around`, `get`, `aggregate`, `render`, `fn`, `action list`, `action validate`) |
+| Lead & helpers | `ap request`, `ap intent`, `ap unit`, `ont action apply` (`role: lead`, section 4), `ont schema plan` / `install` |
 | Stages | Read-only |
 
-Roles match `specs/ap/roles.md`. Run `ont describe < /dev/null` and `ont action list < /dev/null`.
+Roles match `deploy/roles.json` (`specs/ap/roles.md`). Run `ont describe < /dev/null` and `ont action list < /dev/null`.
 
-## 2. Reads
+## 2. Reads and functions
 
 ```sh
 set -o pipefail
@@ -26,8 +26,9 @@ printf '{"id":{"object_type":"intent","namespace":{"instance":"vps://palantirkc"
 
 - Zero-arg views: `intents_open`, `units_live`, `runs_running`, `findings_open`, `holds_on_work`, `principles`, `requests_unrouted`, `installs`, `bottlenecks`.
 - Single-arg views (native key): `units_of_intent` / `criteria_of_intent` (`intent`), `runs_of_unit` / `reviews_of_unit` (`unit`), `requests_by_topic` (`topic`).
-- Response: `search`/`around` -> `result.objects[].head.fields.<prop>.value`; `get` -> `observations[]` matching `head`; `render` -> `markdown`, `rows`, `truncated`.
-- Check `result.basis.qualified` and loop `result.continuation` until null.
+- Store functions (`ont fn <name>` with JSON stdin): `horizon`, `cost`, `flow`, `share`; SQL functions `sql_cost_by_role`, `sql_unit_trace`, `sql_check_host`, `sql_open_sessions`, `sql_release_plans`.
+- Schema planning: `ont schema plan <schema-file>` diffs a candidate schema before `ont schema install`.
+- Response: `search`/`around` -> `result.objects[].head.fields.<prop>.value`; `get` -> `observations[]` matching `head`; `render` -> `markdown`, `rows`, `truncated`. Check `result.basis.qualified` and loop `result.continuation` until null.
 
 ## 3. Ids
 
@@ -68,4 +69,4 @@ Fix `code`, `field`, `rule`, `hint`; never retry refused calls unchanged.
 | `projection_stale` | Repair schema/projection mismatch |
 | `store_busy` | Retry after short wait (`ap` retries) |
 
-Reconnect `ont` MCP after engine installs (`BUILD-AND-DELIVERY.md` section 5). Backups: `/var/lib/ontology-platform/ont/backup/`.
+Reconnect `ont` MCP after engine installs (`BUILD-AND-DELIVERY.md` section 5). Backups: `/var/lib/ontology-platform/ont/v2/backup/`; only an authorized Lead restores them.
