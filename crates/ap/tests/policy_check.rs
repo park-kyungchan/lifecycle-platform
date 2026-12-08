@@ -892,7 +892,7 @@ fn r12_the_repository_policy_names_the_regrouped_repositories() {
 // spec: specs/ap/routing.md#R1
 #[test]
 fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
-    const REVIEW_MODELS: [&str; 2] = ["gpt-6.2-sol", "gemini-4-neon-high"];
+    const REVIEW_MODELS: [&str; 3] = ["gpt-6.2-sol", "gemini-4-neon-high", "opus"];
     let bytes = include_bytes!("../../../host/etc/agent-platform/policy.json");
     let answer = check(&Fake::with(bytes), None).unwrap();
     assert_eq!(answer["status"], "ok", "{answer}");
@@ -949,11 +949,24 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         Some(&json!(["/root/.codex-template"])),
         "accounts.codex"
     );
-    for key in ["claude/sonnet", "claude/haiku"] {
+    // claude/reviewer, not claude/opus: opus is admitted for the reviewer role only (R6 key order).
+    for key in ["claude/sonnet", "claude/haiku", "claude/reviewer"] {
         assert_eq!(
             accounts.get(key),
             Some(&json!(["/root/.claude"])),
             "accounts.{key}"
+        );
+    }
+    for key in [
+        "claude",
+        "claude/opus",
+        "claude/implementer",
+        "claude/fixer",
+        "claude/writer",
+    ] {
+        assert!(
+            accounts.get(key).is_none(),
+            "accounts.{key} would admit opus outside review"
         );
     }
     // Routing order and map, with implementer effort at most high.
@@ -970,8 +983,8 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
             ["codex", "gpt-6.1-terra"],
             ["agy", "gemini-4-neon-low"],
             ["agy", "gemini-4-neon-medium"],
-            ["agy", "gemini-4-neon-high"],
             ["claude", "opus"],
+            ["agy", "gemini-4-neon-high"],
             ["codex", "gpt-6.2-sol"]
         ])
     );
@@ -1000,11 +1013,11 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         }
     }
     assert_eq!(tiers, 4 * map.len(), "tiers visited of {} kinds", map.len());
-    // Reviews default to codex/gpt-6.2-sol (effort high) and allow only gpt-6.2-sol and gemini-4-neon-high.
-    assert_eq!(p["reviews"]["runtime"], json!("codex"));
-    assert_eq!(p["reviews"]["model"], json!("gpt-6.2-sol"));
+    // Page looks judge agy-written pages: they default to claude/opus (effort high), cross-family top tier.
+    assert_eq!(p["reviews"]["runtime"], json!("claude"));
+    assert_eq!(p["reviews"]["model"], json!("opus"));
     assert_eq!(p["reviews"]["effort"], json!("high"));
-    assert_eq!(p["reviews"]["account"], json!("/root/.codex-template"));
+    assert_eq!(p["reviews"]["account"], json!("/root/.claude"));
     let models = p["reviews"]["models"]
         .as_array()
         .expect("reviews.models is an array");
@@ -1020,7 +1033,9 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         );
     }
     assert!(
-        models.contains(&json!("gemini-4-neon-high")) && models.contains(&json!("gpt-6.2-sol")),
+        models.contains(&json!("gemini-4-neon-high"))
+            && models.contains(&json!("gpt-6.2-sol"))
+            && models.contains(&json!("opus")),
         "reviews.models lacks expected models: {models:?}"
     );
     // Multi-provider quota_routing tiers (large + medium), all efforts <= high.

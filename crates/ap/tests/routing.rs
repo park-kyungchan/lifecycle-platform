@@ -412,6 +412,46 @@ fn pair(model: &str) -> Value {
     json!(["claude", model])
 }
 
+// spec: specs/ap/routing.md#R1
+// spec: specs/ap/routing.md#R5
+#[test]
+fn cross_family_refuses_a_verifier_on_its_implementers_runtime() {
+    let mut f = Fake::new();
+    let mut routing = map();
+    routing["order"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(["agy", "gemini-4-neon-high"]));
+    // Without the member a same-runtime pair passes (absent is false).
+    f.policy(routing.clone());
+    let a = op(&mut f, &["add"], unit("u-same-off", "schema", OPUS, OPUS)).unwrap();
+    assert_eq!(a["state"], "draft");
+    routing["cross_family"] = json!(true);
+    f.policy(routing.clone());
+    let e = op(&mut f, &["add"], unit("u-same", "schema", OPUS, OPUS)).unwrap_err();
+    assert_eq!(
+        refusal(&e),
+        (
+            "verifier_same_family".into(),
+            "verifier".into(),
+            json!({"implementer": "claude"})
+        )
+    );
+    // Another family at or above the row passes.
+    let mut other = unit("u-other", "schema", OPUS, OPUS);
+    other["verifier"] = json!({"runtime": "agy", "model": "gemini-4-neon-high", "effort": "high"});
+    let a = op(&mut f, &["add"], other).unwrap();
+    assert_eq!(a["state"], "draft");
+    // A tier below the row is still reported first.
+    let e = op(&mut f, &["add"], unit("u-low", "schema", HAIKU, HAIKU)).unwrap_err();
+    assert_eq!(e.code, "tier_below_map");
+    // The member is a boolean.
+    routing["cross_family"] = json!("yes");
+    f.policy(routing);
+    let e = op(&mut f, &["add"], unit("u-bad", "schema", OPUS, OPUS)).unwrap_err();
+    assert_eq!(e.code, "policy_invalid");
+}
+
 // spec: specs/ap/routing.md#R3
 // spec: specs/ap/routing.md#R5
 // spec: specs/ap/routing.md#R14

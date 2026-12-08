@@ -2,7 +2,8 @@
 //! size bound, the lowest implementer and verifier tier for each kind of work and size, and the bar on a tier's
 //! stop-and-repair rate), its reader, the live bars (the open or planned findings of the detector `ap-routing`)
 //! and the three tests a unit's tiers meet where `ap unit add`, `amend` and `ready` apply and where the dispatch
-//! pass would start a stage: `tier_not_in_order`, `tier_below_map` and `tier_over_bar`.
+//! pass would start a stage: `tier_not_in_order`, `tier_below_map`, `tier_over_bar` and
+//! `verifier_same_family`.
 use crate::host::{Failure, System, fail};
 use crate::store::{self, work::values};
 use serde_json::{Value, json};
@@ -44,6 +45,8 @@ pub struct Routing {
     pub bar: Bar,
     /// The efforts an implementer tier may name (R1, R5); None when the member is absent.
     pub implementer_efforts: Option<Vec<String>>,
+    /// `cross_family` (R1, R5): a verifier never on its implementer's runtime; false when absent.
+    pub cross_family: bool,
 }
 
 /// The efforts an `agy` model name may end in after its last `-` (R5).
@@ -123,7 +126,7 @@ pub fn routing(policy: &Value) -> Result<Option<Routing>, Failure> {
     exactly_and(
         r,
         &["order", "large_lines", "map", "bar"],
-        &["implementer_efforts"],
+        &["implementer_efforts", "cross_family"],
         "routing",
     )?;
     let list = r["order"]
@@ -171,12 +174,19 @@ pub fn routing(policy: &Value) -> Result<Option<Routing>, Failure> {
         None => None,
         Some(v) => Some(efforts(v)?),
     };
+    let cross_family = match r.get("cross_family") {
+        None => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| invalid("routing.cross_family", "is not true or false"))?,
+    };
     Ok(Some(Routing {
         order,
         large_lines,
         map,
         bar,
         implementer_efforts,
+        cross_family,
     }))
 }
 
@@ -322,7 +332,25 @@ pub fn judge(r: &Routing, live: &BTreeSet<String>, u: &Value) -> Result<(), Fail
             }
         }
     }
+    // With `cross_family`, the verifier judges another family's work: never the implementer's runtime (R5).
+    let runtime = |field: &str| u[field]["runtime"].as_str().unwrap_or_default().to_owned();
+    if r.cross_family && runtime("verifier") == runtime("implementer") {
+        return Err(fail(
+            "verifier_same_family",
+            "verifier",
+            json!({"implementer": runtime("implementer")}),
+        ));
+    }
     Ok(())
+}
+
+/// Whether the policy's `routing.cross_family` is `true` (R1): a look then never runs on the runtime of the work
+/// it judges (`specs/ap/policy.md` R22). An unreadable or absent member is `false`.
+pub fn cross_family(policy: &Value) -> bool {
+    policy
+        .pointer("/routing/cross_family")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 /// The `waits_on` of the dispatch pass for a refusal of `judge` (R8).
@@ -334,6 +362,7 @@ pub fn wait_text(f: &Failure) -> String {
         ),
         "tier_below_map" => "tier below map".into(),
         "effort_not_allowed" => "effort not allowed".into(),
+        "verifier_same_family" => "verifier same family".into(),
         _ => "tier not in order".into(),
     }
 }

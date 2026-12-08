@@ -1081,9 +1081,18 @@ impl Tier {
         store: Option<&str>,
         role: &str,
         implementer_kind: Option<&str>,
+        avoid: Option<&str>,
     ) -> Result<Value, Failure> {
-        let selected =
-            select_live_route(s, policy, store, role, &self.route, implementer_kind, None)?;
+        let selected = select_live_route(
+            s,
+            policy,
+            store,
+            role,
+            &self.route,
+            implementer_kind,
+            None,
+            avoid,
+        )?;
         // Claude stages can resume on another account. AGY and Codex use one account per stage.
         let claude = selected.runtime == "claude";
         let mode = if claude { "auto" } else { "bypassPermissions" };
@@ -2219,6 +2228,7 @@ impl Run {
             self.store(),
             "implementer",
             text(&self.u, "kind"),
+            None,
         )?;
         let new_session = from.and_then(|previous| author_new_session(&previous.rec, &tier));
         let from = from.filter(|_| new_session.is_none());
@@ -2675,9 +2685,17 @@ impl Run {
         head: &str,
         v: &Verdicts,
     ) -> Step<(String, String)> {
-        let tier = self
-            .verifier
-            .live(s, &self.policy, self.store(), "reviewer", None)?;
+        // The verifier never runs on the implementer's runtime (`specs/ap/policy.md` R22).
+        let avoid = crate::unit::routing::cross_family(&self.policy)
+            .then(|| self.implementer.route.runtime.clone());
+        let tier = self.verifier.live(
+            s,
+            &self.policy,
+            self.store(),
+            "reviewer",
+            None,
+            avoid.as_deref(),
+        )?;
         let resumed = self.second_look(v, head, &tier);
         let n = self.next();
         // The description as the run read it with the host's login, before the round (R19).
@@ -3902,14 +3920,33 @@ mod tests {
                     Some("/test/routing-store"),
                     "implementer",
                     super::text(unit, "kind"),
+                    None,
                 )
                 .unwrap()
         };
         assert_eq!(select("open", &unit)["model"], "sonnet");
         assert_eq!(select("planned", &unit)["account"], "/sonnet-account");
-        assert_eq!(select("closed", &unit)["model"], "opus");
+        // No bar: the static route keeps its turn while it has quota (40% left), `specs/ap/policy.md` R22.
+        assert_eq!(select("closed", &unit)["model"], "sonnet");
         unit["kind"] = json!("python");
-        assert_eq!(select("open", &unit)["model"], "opus");
+        assert_eq!(select("open", &unit)["model"], "sonnet");
+        // A short static route (sonnet at 5%) moves to the candidate with the most quota.
+        let short = |state, unit: &Value| {
+            let mut p = policy.clone();
+            p["quota_routing"]["min_remaining_percent"] = json!(50);
+            super::tier(unit, "implementer", "implementer", &p)
+                .unwrap()
+                .live(
+                    &mut RoutingStore(state),
+                    &p,
+                    Some("/test/routing-store"),
+                    "implementer",
+                    super::text(unit, "kind"),
+                    None,
+                )
+                .unwrap()
+        };
+        assert_eq!(short("closed", &unit)["model"], "opus");
     }
 
     // spec: specs/ap/unit-run.md#R11

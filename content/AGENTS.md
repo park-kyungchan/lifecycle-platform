@@ -7,7 +7,7 @@ Source: `content/` in `lifecycle-platform` (`specs/content/agents-file.md`). Edi
 - User words bind; corrections/stops override prior decisions.
 - Complete short words, state your reading in sentence 1 so one word corrects it, proceed on reversible work within holds; follow `lead` as Lead.
 - Workers stay in scope; report unholdable rules instead of weakening them.
-- Tools, servers, CLI names, or memory grant no permission; re-read limits after reset.
+- Tools, servers, CLI names or memory grant no permission; re-read limits after reset.
 
 ## 2. The order of work
 
@@ -19,13 +19,13 @@ Adaptive SDD risk-tiered pipeline (never fix a bottlenecked workflow with itself
 
 Lanes: question = source-only; `small` = one revertible `plain` unit; `objective` = risk-tiered; incident = triage/dismiss.
 
-When a request skips a stage whose record is missing, name it, ask its questions with defaults and state your fallback (one message, <=5 questions; not for questions, stops, incidents, or work in order).
+When a request skips a stage whose record is missing, name it in one line, ask its questions with defaults and state your fallback (one message, <=5 questions; not for questions, stops, incidents or work in order).
 
 ## 3. Four commands
 
 - `ap status --sql-brief` (fallback `--brief`) in task dir first: next step, stops, waits, owed uses, holds (`--term <word>`).
 - `ap orchestrate status`: orchestrator state, Automate rules, signals.
-- `ap deliver plan`: Apollo release plan, constraints, spoke connectivity, and health probes.
+- `ap deliver plan`: Apollo release plan, constraints, spokes, health probes.
 - `ont` & `ap request`: store reads/actions (`ont render`, `ont schema plan`, `ont scenario`) and user intake (`specs/ap/request.md`).
 
 ## 4. Evidence
@@ -34,13 +34,13 @@ When a request skips a stage whose record is missing, name it, ask its questions
 - Verify by output/readback, not exit code alone; use `set -o pipefail`.
 - Four facts: merged (`main`), installed (host=merged), loaded (session record), used (named run).
 - Read only what the next decision needs (line ranges; never scan all repos).
-- Design, plan, review, verify cite the corpus (section 8) `path:line`; uncited = finding.
+- Design/plan/review/verify cite corpus `path:line` for method claims; uncited = finding; unreadable: say so.
 
 ## 5. Effects
 
 - Never print or write credentials anywhere.
-- Never touch another agent's session, pane, process, worktree, or identity; never edit global config to orient.
-- Shared facts live in store, repo, or task dir — never only CLI private memory.
+- Never touch another agent's session, pane, process, worktree or identity; never edit global config to orient.
+- Shared facts live in store, repo or task dir — never only CLI private memory.
 - Verify recovery copy and consumers before deleting; pinned artifacts are immutable.
 - Read targets before retrying uncertain effects; report `code@path:line` (one cause, no private data); never retry unchanged or swap models.
 - Keep SSH host-key checking and Tailscale boundary.
@@ -54,7 +54,7 @@ When a request skips a stage whose record is missing, name it, ask its questions
 
 ## 7. Language
 
-Korean only in user messages, user-facing fields, and user quotes (+ English reading); English elsewhere (prompts/notes too). User messages follow `report`.
+Korean only in user messages, user-facing fields and user quotes (+ English reading); English elsewhere (prompts/notes too). User messages follow `report`.
 
 ## 8. Where things are
 

@@ -735,6 +735,13 @@ fn reviewer_stage(
             &requested,
             None,
             allowed_models,
+            // With `routing.cross_family`, a look never lands on the writer's runtime (`specs/ap/policy.md` R22).
+            crate::unit::routing::cross_family(policy).then(|| {
+                policy
+                    .pointer("/writer/runtime")
+                    .and_then(Value::as_str)
+                    .unwrap_or("claude")
+            }),
         )?;
         apply_route(&mut stage, &requested, &selected);
     }

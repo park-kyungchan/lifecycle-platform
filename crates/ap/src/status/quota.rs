@@ -732,7 +732,10 @@ fn effort_rank(effort: &str) -> u8 {
     }
 }
 
-/// Pick the eligible candidate and account with the most quota, or keep the requested route.
+/// Keep the requested route while it has quota; only when it is short, pick the eligible candidate and
+/// account with the most quota (`specs/ap/policy.md` R22). Short: the route is barred or not allowed, or
+/// every one of its accounts is measured below `min_remaining_percent`. An account with no measurement is
+/// not short: the static route stays, as it does when no candidate qualifies.
 fn select_route(
     policy: &Value,
     cfg: &QuotaRouting,
@@ -748,6 +751,51 @@ fn select_route(
     let Some(candidates) = tier_for(cfg, &requested.runtime, &requested.model) else {
         return requested.clone();
     };
+    let own = RouteCandidate {
+        runtime: requested.runtime.clone(),
+        model: requested.model.clone(),
+        effort: requested.effort.clone(),
+    };
+    let eligible = allowed_models
+        .is_none_or(|models| models.iter().any(|m| m == requested.model.as_str()))
+        && !barred(&own);
+    if eligible {
+        let measured: Vec<(String, Option<f64>)> = requested
+            .accounts
+            .iter()
+            .map(|a| {
+                (
+                    a.clone(),
+                    account_remaining(snapshot, &requested.runtime, a),
+                )
+            })
+            .collect();
+        let short = !measured.is_empty()
+            && measured
+                .iter()
+                .all(|(_, r)| r.is_some_and(|r| r < cfg.min_remaining_percent));
+        if !short {
+            // Enough quota: the requested route, its measured accounts with enough first (most first).
+            let mut ok: Vec<(String, f64)> = measured
+                .iter()
+                .filter_map(|(a, r)| {
+                    r.filter(|r| *r >= cfg.min_remaining_percent)
+                        .map(|r| (a.clone(), r))
+                })
+                .collect();
+            ok.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let mut accounts: Vec<String> = ok.into_iter().map(|(a, _)| a).collect();
+            for (a, _) in measured {
+                if !accounts.contains(&a) {
+                    accounts.push(a);
+                }
+            }
+            return SelectedRoute {
+                accounts,
+                ..requested.clone()
+            };
+        }
+    }
     let mut best: Option<(f64, &RouteCandidate, String, Vec<String>)> = None;
     for candidate in candidates.iter().filter(|candidate| {
         allowed_models.is_none_or(|models| models.iter().any(|m| m == candidate.model.as_str()))
@@ -810,6 +858,12 @@ fn select_route(
 
 /// Validate quota routing before reading live bars or probing quota. `implementer_kind` is set only
 /// for a unit's implementer. Its active bars come from the same findings as the dispatch pass.
+/// `avoid` is the runtime of the work a look judges (a unit's implementer, a page's writer): no
+/// candidate of that runtime is selected, so a look stays cross-family (`specs/ap/policy.md` R22).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a route's inputs: the host, the policy, the store, the role, the request and three filters"
+)]
 pub(crate) fn select_live_route(
     s: &mut impl System,
     policy: &Value,
@@ -818,6 +872,7 @@ pub(crate) fn select_live_route(
     requested: &SelectedRoute,
     implementer_kind: Option<&str>,
     allowed_models: Option<&[Value]>,
+    avoid: Option<&str>,
 ) -> Result<SelectedRoute, Failure> {
     let Some(cfg) = config(policy)? else {
         return Ok(requested.clone());
@@ -843,13 +898,14 @@ pub(crate) fn select_live_route(
         requested,
         allowed_models,
         |candidate| {
-            bars.as_ref().is_some_and(|(kind, keys)| {
-                keys.contains(&routing::bar_key(
-                    &candidate.runtime,
-                    &candidate.model,
-                    kind,
-                ))
-            })
+            avoid == Some(candidate.runtime.as_str())
+                || bars.as_ref().is_some_and(|(kind, keys)| {
+                    keys.contains(&routing::bar_key(
+                        &candidate.runtime,
+                        &candidate.model,
+                        kind,
+                    ))
+                })
         },
     ))
 }
@@ -1275,6 +1331,44 @@ mod tests {
     }
 
     // spec: specs/ap/policy.md#R22
+    #[test]
+    fn a_look_never_routes_to_the_runtime_it_judges() {
+        let mut policy = sample_quota_policy();
+        policy["accounts"] = json!({"claude": ["/claude-static", "/claude-observed"]});
+        let mut host = QuotaStore {
+            reads: 0,
+            available: true,
+        };
+        let requested = SelectedRoute {
+            runtime: "claude".into(),
+            model: "opus".into(),
+            effort: "high".into(),
+            accounts: vec!["/claude-static".into(), "/claude-observed".into()],
+        };
+        let store = Some("/test/store");
+        // Free to choose, the observed Claude account comes first.
+        let free = select_live_route(
+            &mut host, &policy, store, "reviewer", &requested, None, None, None,
+        )
+        .unwrap();
+        assert_eq!(free.accounts, ["/claude-observed", "/claude-static"]);
+        // Judging Claude's work, no Claude candidate is selected: with no other above the minimum, the static
+        // route stays (and `ap unit` refuses a same-family pair before a run, `specs/ap/routing.md` R5).
+        let avoided = select_live_route(
+            &mut host,
+            &policy,
+            store,
+            "reviewer",
+            &requested,
+            None,
+            None,
+            Some("claude"),
+        )
+        .unwrap();
+        assert_eq!(avoided, requested);
+    }
+
+    // spec: specs/ap/policy.md#R22
     // spec: specs/ap/unit-write.md#R1
     // spec: specs/ap/unit-review.md#R1
     #[test]
@@ -1294,26 +1388,34 @@ mod tests {
         let store = Some("/test/store");
         let mut invalid = policy.clone();
         invalid["quota_routing"]["min_remaining_percent"] = json!(101);
-        let err = select_live_route(&mut host, &invalid, store, "writer", &requested, None, None)
-            .unwrap_err();
+        let err = select_live_route(
+            &mut host, &invalid, store, "writer", &requested, None, None, None,
+        )
+        .unwrap_err();
         assert_eq!((err.code, err.field.as_str()), ("policy_invalid", "policy"));
         assert_eq!(host.reads, 0);
 
-        let selected =
-            select_live_route(&mut host, &policy, store, "writer", &requested, None, None).unwrap();
+        let selected = select_live_route(
+            &mut host, &policy, store, "writer", &requested, None, None, None,
+        )
+        .unwrap();
         assert_eq!(selected.accounts, ["/claude-observed", "/claude-static"]);
         assert_eq!(host.reads, 1);
 
         host.available = false;
         host.reads = 0;
-        let selected =
-            select_live_route(&mut host, &policy, store, "writer", &requested, None, None).unwrap();
+        let selected = select_live_route(
+            &mut host, &policy, store, "writer", &requested, None, None, None,
+        )
+        .unwrap();
         assert_eq!(selected, requested);
         assert_eq!(host.reads, 1);
 
         policy.as_object_mut().unwrap().remove("quota_routing");
-        let selected =
-            select_live_route(&mut host, &policy, store, "writer", &requested, None, None).unwrap();
+        let selected = select_live_route(
+            &mut host, &policy, store, "writer", &requested, None, None, None,
+        )
+        .unwrap();
         assert_eq!(selected, requested);
         assert_eq!(host.reads, 1);
     }
@@ -1330,9 +1432,26 @@ mod tests {
             accounts: vec!["/agy-a".into()],
         };
 
-        // 1. Picks agy-b (80%) over low agy-a (15%)
-        let snap1 = json!({"accounts": [
+        // 0. The static route keeps its turn while it has quota: agy-a (15%) is at or above the minimum (10%).
+        let snap0 = json!({"accounts": [
             {"runtime": "agy", "account": "/agy-a", "windows": [{"pool": "Gemini Models", "window": "5h", "remaining_percent": 15.0, "disabled": false}]},
+            {"runtime": "agy", "account": "/agy-b", "windows": [{"pool": "Gemini Models", "window": "5h", "remaining_percent": 80.0, "disabled": false}]},
+            {"runtime": "codex", "account": "/codex-a", "windows": [{"pool": "codex", "window": "primary", "remaining_percent": 50.0}]}
+        ]});
+        let r0 = select_route(
+            &policy,
+            &cfg,
+            &snap0,
+            "implementer",
+            &requested,
+            None,
+            |_| false,
+        );
+        assert_eq!(r0, requested);
+
+        // 1. Short static agy-a (5%): picks agy-b (80%), the most quota.
+        let snap1 = json!({"accounts": [
+            {"runtime": "agy", "account": "/agy-a", "windows": [{"pool": "Gemini Models", "window": "5h", "remaining_percent": 5.0, "disabled": false}]},
             {"runtime": "agy", "account": "/agy-b", "windows": [{"pool": "Gemini Models", "window": "5h", "remaining_percent": 80.0, "disabled": false}]},
             {"runtime": "codex", "account": "/codex-a", "windows": [{"pool": "codex", "window": "primary", "remaining_percent": 50.0}]}
         ]});
@@ -1369,9 +1488,9 @@ mod tests {
         assert_eq!(r2.effort, "high");
         assert_eq!(r2.accounts, vec!["/codex-a"]);
 
-        // 3. Switches medium writer to gpt-6.1-terra (90%) over gemini-4-hydrogen-high (40%)
+        // 3. Switches a short medium writer (gemini-4-hydrogen-high at 4%) to gpt-6.1-terra (90%)
         let snap3 = json!({"accounts": [
-            {"runtime": "agy", "account": "/agy-a", "windows": [{"pool": "Gemini Models", "window": "5h", "remaining_percent": 40.0, "disabled": false}]},
+            {"runtime": "agy", "account": "/agy-a", "windows": [{"pool": "Gemini Models", "window": "5h", "remaining_percent": 4.0, "disabled": false}]},
             {"runtime": "codex", "account": "/codex-a", "windows": [{"pool": "codex", "window": "primary", "remaining_percent": 90.0}]}
         ]});
         let medium = SelectedRoute {

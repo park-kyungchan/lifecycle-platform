@@ -46,7 +46,7 @@
     "claude/sonnet": [
       "/root/.claude"
     ],
-    "claude/opus": [
+    "claude/reviewer": [
       "/root/.claude"
     ],
     "claude/haiku": [
@@ -65,16 +65,17 @@
     }
   },
   "reviews": {
-    "runtime": "codex",
-    "model": "gpt-6.2-sol",
+    "runtime": "claude",
+    "model": "opus",
     "effort": "high",
-    "account": "/root/.codex-template",
+    "account": "/root/.claude",
     "permission_mode": "bypassPermissions",
     "compact_window": 500000,
     "compact_percent": 90,
     "models": [
       "gpt-6.2-sol",
-      "gemini-4-neon-high"
+      "gemini-4-neon-high",
+      "opus"
     ],
     "directory": "/var/lib/agent-platform/reviews",
     "task": "workspace-strategy-reassessment-20261109"
@@ -206,6 +207,7 @@
     }
   },
   "routing": {
+    "cross_family": true,
     "order": [
       [
         "agy",
@@ -232,12 +234,12 @@
         "gemini-4-neon-medium"
       ],
       [
-        "agy",
-        "gemini-4-neon-high"
-      ],
-      [
         "claude",
         "opus"
+      ],
+      [
+        "agy",
+        "gemini-4-neon-high"
       ],
       [
         "codex",
@@ -491,6 +493,11 @@
           "runtime": "agy",
           "model": "gemini-4-neon-low",
           "effort": "low"
+        },
+        {
+          "runtime": "claude",
+          "model": "opus",
+          "effort": "high"
         }
       ],
       "medium": [
