@@ -34,9 +34,6 @@ pub const DEFAULT_STORE_DIR: &str = "/var/lib/ontology-platform/ont/v2";
 /// Closed list of effect actions accepted by `ap orchestrate rule` (`specs/ap/orchestrate.md` R6).
 pub const ALLOWED_EFFECTS: &[&str] = &["notify:local"];
 
-/// Number of trailing lines scanned in `outbox.jsonl` for crash-replay deduplication.
-const OUTBOX_DEDUP_TAIL: usize = 50;
-
 /// Maximum bytes of `text` retained in `outbox_recent` (`specs/ap/orchestrate.md` R8).
 const OUTBOX_RECENT_TEXT_MAX_BYTES: usize = 200;
 
@@ -260,12 +257,16 @@ pub struct DurableState {
     pub rule_runs: Vec<RuleExecution>,
     /// Index mapping `"<session>\0<idempotency_key>"` -> ledger sequence number for O(1) dedup.
     pub idempotency_index: BTreeMap<String, u64>,
-    /// Finding key -> severity already notified (`specs/ap/orchestrate.md` R10).
+    /// Finding key -> rule name -> severity already notified (`specs/ap/orchestrate.md` R10).
     #[serde(default)]
-    pub notified: BTreeMap<String, String>,
+    pub notified: BTreeMap<String, BTreeMap<String, String>>,
     /// Line count in `outbox.jsonl` when a key left `notified`, so re-escalation notifies again.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub notified_cleared_line: BTreeMap<String, usize>,
+    /// Line count in `outbox.jsonl` already reflected in saved `state.json`, so crash-replay
+    /// deduplicates against every line appended since the last committed state.
+    #[serde(default)]
+    pub outbox_committed_lines: usize,
     /// Last ISO week-year (`%G-W%V`) for which a `weekly_digest` was emitted (`R11`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_digest_week: Option<String>,
@@ -284,6 +285,7 @@ impl Default for DurableState {
             idempotency_index: BTreeMap::new(),
             notified: BTreeMap::new(),
             notified_cleared_line: BTreeMap::new(),
+            outbox_committed_lines: 0,
             last_digest_week: None,
         }
     }
@@ -1198,43 +1200,59 @@ impl Orchestrator {
         }
         let text = fs::read_to_string(&path)
             .map_err(|_| OrchestrateError::new("io_error", "outbox", "cannot read outbox.jsonl"))?;
-        let mut entries = Vec::new();
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let entry: OutboxEntry = serde_json::from_str(trimmed).map_err(|_| {
-                OrchestrateError::new("outbox_corrupt", "outbox", "outbox line is malformed")
-            })?;
-            entries.push(entry);
-        }
-        Ok(entries)
-    }
-
-    fn read_outbox_tail(
-        &self,
-        last_n: usize,
-    ) -> Result<(usize, Vec<OutboxEntry>), OrchestrateError> {
-        let mut entries = self.read_outbox_entries()?;
-        let total = entries.len();
-        let start = total.saturating_sub(last_n);
-        Ok((total, entries.split_off(start)))
+        parse_outbox_text(&text)
     }
 
     fn append_outbox(&self, entry: &OutboxEntry) -> Result<(), OrchestrateError> {
+        use std::io::{Seek, SeekFrom};
         use std::os::unix::fs::OpenOptionsExt;
         self.ensure_dir()?;
         let mut line = serde_json::to_vec(entry).map_err(|_| {
             OrchestrateError::new("io_error", "outbox", "cannot serialize outbox entry")
         })?;
         line.push(b'\n');
+        let path = self.outbox_path();
         let mut file = OpenOptions::new()
             .create(true)
-            .append(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
             .mode(0o600)
-            .open(self.outbox_path())
+            .open(&path)
             .map_err(|_| OrchestrateError::new("io_error", "outbox", "cannot open outbox.jsonl"))?;
+        let mut existing = Vec::new();
+        file.read_to_end(&mut existing)
+            .map_err(|_| OrchestrateError::new("io_error", "outbox", "cannot read outbox.jsonl"))?;
+        if !existing.is_empty() && existing.last() != Some(&b'\n') {
+            let last_nl = existing
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |i| i + 1);
+            let tail = &existing[last_nl..];
+            if serde_json::from_slice::<OutboxEntry>(tail).is_ok() {
+                line.insert(0, b'\n');
+            } else {
+                let first_non_ws = tail.iter().copied().find(|b| !b.is_ascii_whitespace());
+                if first_non_ws.is_none() || first_non_ws == Some(b'{') {
+                    // Clean up incomplete trailing JSON fragment left by a crash before appending.
+                    file.set_len(last_nl as u64).map_err(|_| {
+                        OrchestrateError::new(
+                            "io_error",
+                            "outbox",
+                            "cannot trim partial outbox line",
+                        )
+                    })?;
+                } else {
+                    return Err(OrchestrateError::new(
+                        "outbox_corrupt",
+                        "outbox",
+                        "outbox line is malformed",
+                    ));
+                }
+            }
+        }
+        file.seek(SeekFrom::End(0))
+            .map_err(|_| OrchestrateError::new("io_error", "outbox", "cannot seek outbox.jsonl"))?;
         file.write_all(&line).map_err(|_| {
             OrchestrateError::new("io_error", "outbox", "cannot append to outbox.jsonl")
         })?;
@@ -1400,6 +1418,7 @@ impl Orchestrator {
         let epoch = now_epoch(now);
         let mut counters = TickCounters::default();
         let mut state_dirty = false;
+        let mut outbox_cache = OutboxCache::new();
         let mut synthetic_events: Vec<(InboxEvent, SyntheticKind)> = Vec::new();
 
         // 1. Poll open urgent findings if any enabled rule watches `finding_urgent`.
@@ -1415,7 +1434,7 @@ impl Orchestrator {
                         .cloned()
                         .collect();
                     if !dropped.is_empty() {
-                        let outbox_lines = self.read_outbox_tail(0)?.0;
+                        let outbox_lines = outbox_cache.len_or(self, state.outbox_committed_lines);
                         for key in dropped {
                             state.notified.remove(&key);
                             state.notified_cleared_line.insert(key, outbox_lines);
@@ -1423,9 +1442,6 @@ impl Orchestrator {
                         state_dirty = true;
                     }
                     for f in findings {
-                        if state.notified.get(&f.key).map(String::as_str) == Some("urgent") {
-                            continue;
-                        }
                         let ev = InboxEvent {
                             id: format!("finding-urgent:{}", f.key),
                             event_kind: "finding_urgent".to_owned(),
@@ -1451,7 +1467,6 @@ impl Orchestrator {
                         "finding_urgent",
                         "store-refused:finding_urgent",
                         &ts,
-                        epoch,
                         &mut counters,
                     ) {
                         state_dirty = true;
@@ -1487,7 +1502,6 @@ impl Orchestrator {
                         "weekly_digest",
                         &err_id,
                         &ts,
-                        epoch,
                         &mut counters,
                     ) {
                         state_dirty = true;
@@ -1558,46 +1572,54 @@ impl Orchestrator {
                 counters.signals_delivered += 1;
             }
 
-            self.evaluate_rules_for_event(&mut state, &event, 0, &ts, epoch, &mut counters)?;
+            self.evaluate_rules_for_event(
+                &mut state,
+                &event,
+                None,
+                0,
+                &ts,
+                epoch,
+                &mut outbox_cache,
+                &mut counters,
+            );
             state.inbox[idx].processed = true;
             state_dirty = true;
         }
 
         // 4. Evaluate synthetic events in memory (never persisted in `state.inbox`).
         for (event, syn_kind) in synthetic_events {
-            counters.events_processed += 1;
             let min_line = match &syn_kind {
                 SyntheticKind::FindingUrgent(key) => {
                     state.notified_cleared_line.get(key).copied().unwrap_or(0)
                 }
                 SyntheticKind::WeeklyDigest(_) => 0,
             };
-            let fired_now = self.evaluate_rules_for_event(
+            let recorded = self.evaluate_rules_for_event(
                 &mut state,
                 &event,
+                Some(&syn_kind),
                 min_line,
                 &ts,
                 epoch,
+                &mut outbox_cache,
                 &mut counters,
-            )?;
-            if fired_now {
-                match syn_kind {
-                    SyntheticKind::FindingUrgent(key) => {
-                        state.notified.insert(key.clone(), "urgent".to_owned());
-                        state.notified_cleared_line.remove(&key);
-                    }
-                    SyntheticKind::WeeklyDigest(week) => {
-                        state.last_digest_week = Some(week);
-                    }
-                }
+            );
+            if recorded {
+                counters.events_processed += 1;
+                state_dirty = true;
             }
-            state_dirty = true;
         }
 
         for ev in &counters.new_ledger_events {
             self.append_ledger(ev)?;
         }
         if state_dirty {
+            if let Some(committed) = outbox_cache.committed_len() {
+                state.outbox_committed_lines = committed;
+                state
+                    .notified_cleared_line
+                    .retain(|_, line| *line > committed);
+            }
             self.save_state_atomic(&state)?;
         }
 
@@ -1618,22 +1640,38 @@ impl Orchestrator {
         })
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper evaluating all Automate rules for one event with shared outbox cache"
+    )]
     fn evaluate_rules_for_event(
         &self,
         state: &mut DurableState,
         event: &InboxEvent,
+        syn_kind: Option<&SyntheticKind>,
         min_outbox_line: usize,
         ts: &str,
         epoch: u64,
+        outbox_cache: &mut OutboxCache,
         counters: &mut TickCounters,
-    ) -> Result<bool, OrchestrateError> {
-        let mut any_fired = false;
+    ) -> bool {
+        let mut any_recorded = false;
         let rule_names: Vec<String> = state.rules.keys().cloned().collect();
         for rule_name in rule_names {
             let Some(rule) = state.rules.get(&rule_name).cloned() else {
                 continue;
             };
             if rule.event_kind != event.event_kind || !rule.enabled {
+                continue;
+            }
+            if let Some(SyntheticKind::FindingUrgent(key)) = syn_kind
+                && state
+                    .notified
+                    .get(key)
+                    .and_then(|m| m.get(&rule.name))
+                    .map(String::as_str)
+                    == Some("urgent")
+            {
                 continue;
             }
             if !rule.condition.matches(&event.payload) {
@@ -1653,20 +1691,28 @@ impl Orchestrator {
                 counters.cooldown_skipped += 1;
                 state.rule_runs.push(exec.clone());
                 counters.executions.push(exec);
+                any_recorded = true;
                 continue;
             }
 
-            // Legacy free-string effects stay readable in `state.json` but never execute.
+            // Legacy free-string effects stay readable in `state.json` but never execute;
+            // record once per `(rule, event)` so synthetic events do not grow `rule_runs` forever.
             if rule.effect_action != "notify:local" {
-                let exec = RuleExecution {
-                    event_id: event.id.clone(),
-                    rule: rule.name.clone(),
-                    status: "not_executed".to_owned(),
-                    action: rule.effect_action.clone(),
-                    at: ts.to_owned(),
-                };
-                state.rule_runs.push(exec.clone());
-                counters.executions.push(exec);
+                let already_recorded = state.rule_runs.iter().any(|e| {
+                    e.rule == rule.name && e.event_id == event.id && e.status == "not_executed"
+                });
+                if !already_recorded {
+                    let exec = RuleExecution {
+                        event_id: event.id.clone(),
+                        rule: rule.name.clone(),
+                        status: "not_executed".to_owned(),
+                        action: rule.effect_action.clone(),
+                        at: ts.to_owned(),
+                    };
+                    state.rule_runs.push(exec.clone());
+                    counters.executions.push(exec);
+                    any_recorded = true;
+                }
                 continue;
             }
 
@@ -1678,18 +1724,19 @@ impl Orchestrator {
 
             let succeeded = if simulated_failure {
                 false
-            } else {
-                let (total, tail) = self.read_outbox_tail(OUTBOX_DEDUP_TAIL)?;
-                let start_idx = total.saturating_sub(tail.len());
-                let effective_min = if total >= min_outbox_line {
+            } else if let Some(entries) = outbox_cache.entries_mut(self) {
+                let base_min = state.outbox_committed_lines.max(min_outbox_line);
+                let effective_min = if entries.len() >= base_min {
+                    base_min
+                } else if entries.len() >= min_outbox_line {
                     min_outbox_line
                 } else {
                     0
                 };
-                let already_present = tail.iter().enumerate().any(|(offset, entry)| {
-                    start_idx + offset >= effective_min
-                        && entry.rule == rule.name
-                        && entry.event == event.id
+                let already_present = entries.get(effective_min..).is_some_and(|slice| {
+                    slice
+                        .iter()
+                        .any(|entry| entry.rule == rule.name && entry.event == event.id)
                 });
                 if already_present {
                     true
@@ -1700,8 +1747,15 @@ impl Orchestrator {
                         event: event.id.clone(),
                         text: format_outbox_text(event),
                     };
-                    self.append_outbox(&entry).is_ok()
+                    if self.append_outbox(&entry).is_ok() {
+                        entries.push(entry);
+                        true
+                    } else {
+                        false
+                    }
                 }
+            } else {
+                false
             };
 
             if succeeded {
@@ -1713,9 +1767,22 @@ impl Orchestrator {
                     at: ts.to_owned(),
                 };
                 counters.rules_fired += 1;
-                any_fired = true;
+                any_recorded = true;
                 if let Some(r_mut) = state.rules.get_mut(&rule_name) {
                     r_mut.last_fired_at = Some(epoch);
+                }
+                match syn_kind {
+                    Some(SyntheticKind::FindingUrgent(key)) => {
+                        state
+                            .notified
+                            .entry(key.clone())
+                            .or_default()
+                            .insert(rule.name.clone(), "urgent".to_owned());
+                    }
+                    Some(SyntheticKind::WeeklyDigest(week)) => {
+                        state.last_digest_week = Some(week.clone());
+                    }
+                    None => {}
                 }
                 record_session_rule_ledger(
                     state,
@@ -1739,9 +1806,7 @@ impl Orchestrator {
                     at: ts.to_owned(),
                 };
                 counters.fallback_fired += 1;
-                if let Some(r_mut) = state.rules.get_mut(&rule_name) {
-                    r_mut.last_fired_at = Some(epoch);
-                }
+                any_recorded = true;
                 record_session_rule_ledger(
                     state,
                     event,
@@ -1763,11 +1828,12 @@ impl Orchestrator {
                     action: rule.effect_action.clone(),
                     at: ts.to_owned(),
                 };
+                any_recorded = true;
                 state.rule_runs.push(exec.clone());
                 counters.executions.push(exec);
             }
         }
-        Ok(any_fired)
+        any_recorded
     }
 
     /// Read-only status summary (`specs/ap/orchestrate.md` R8).
@@ -1869,6 +1935,61 @@ struct TickCounters {
     new_ledger_events: Vec<SessionEvent>,
 }
 
+struct OutboxCache {
+    loaded: Option<Result<Vec<OutboxEntry>, OrchestrateError>>,
+}
+
+impl OutboxCache {
+    fn new() -> Self {
+        Self { loaded: None }
+    }
+
+    fn entries_mut(&mut self, orch: &Orchestrator) -> Option<&mut Vec<OutboxEntry>> {
+        let slot = self
+            .loaded
+            .get_or_insert_with(|| orch.read_outbox_entries());
+        slot.as_mut().ok()
+    }
+
+    fn len_or(&mut self, orch: &Orchestrator, fallback: usize) -> usize {
+        self.entries_mut(orch).map_or(fallback, |v| v.len())
+    }
+
+    fn committed_len(&self) -> Option<usize> {
+        match &self.loaded {
+            Some(Ok(entries)) => Some(entries.len()),
+            _ => None,
+        }
+    }
+}
+
+fn parse_outbox_text(text: &str) -> Result<Vec<OutboxEntry>, OrchestrateError> {
+    let has_trailing_newline = text.ends_with('\n');
+    let lines: Vec<&str> = text.lines().collect();
+    let last_idx = lines.len().saturating_sub(1);
+    let mut entries = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<OutboxEntry>(trimmed) {
+            Ok(entry) => entries.push(entry),
+            Err(_) if idx == last_idx && !has_trailing_newline && trimmed.starts_with('{') => {
+                // Crash mid-write left an incomplete trailing JSON line; tolerate and ignore it.
+            }
+            Err(_) => {
+                return Err(OrchestrateError::new(
+                    "outbox_corrupt",
+                    "outbox",
+                    "outbox line is malformed",
+                ));
+            }
+        }
+    }
+    Ok(entries)
+}
+
 enum SyntheticKind {
     FindingUrgent(String),
     WeeklyDigest(String),
@@ -1945,7 +2066,6 @@ fn record_store_refusal(
     event_kind: &str,
     err_event_id: &str,
     ts: &str,
-    epoch: u64,
     counters: &mut TickCounters,
 ) -> bool {
     let mut recorded = false;
@@ -1954,7 +2074,7 @@ fn record_store_refusal(
         let Some(rule) = state.rules.get(&rule_name).cloned() else {
             continue;
         };
-        if rule.event_kind != event_kind || !rule.enabled {
+        if rule.event_kind != event_kind || !rule.enabled || rule.effect_action != "notify:local" {
             continue;
         }
         recorded = true;
@@ -1967,9 +2087,6 @@ fn record_store_refusal(
                 at: ts.to_owned(),
             };
             counters.fallback_fired += 1;
-            if let Some(r_mut) = state.rules.get_mut(&rule_name) {
-                r_mut.last_fired_at = Some(epoch);
-            }
             state.rule_runs.push(exec.clone());
             counters.executions.push(exec);
         } else {
@@ -2121,7 +2238,7 @@ fn search_findings(
     loop {
         let v = ont_dispatch_call(sys, store_dir, "search", &q)?;
         let r = &v["result"];
-        if r["basis"].is_object() && r["basis"]["qualified"] != true {
+        if r["basis"]["qualified"] != true {
             return Err("store_answer_unqualified".to_owned());
         }
         let objects = r["objects"]
@@ -2179,7 +2296,7 @@ fn fetch_weekly_digest(
         "metrics": ["count"],
     });
     let agg = ont_dispatch_call(sys, store_dir, "aggregate", &agg_body)?;
-    if agg["result"]["basis"].is_object() && agg["result"]["basis"]["qualified"] != true {
+    if agg["result"]["basis"]["qualified"] != true {
         return Err("store_answer_unqualified".to_owned());
     }
     let mut counts: BTreeMap<String, u64> = BTreeMap::from([
