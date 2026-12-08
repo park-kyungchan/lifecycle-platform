@@ -834,6 +834,8 @@ fn urgent_finding_notifies_once_and_skips_repeat_next_tick() {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0].id, "n1");
+    assert_eq!(lines[1].id, "n2");
     assert_eq!(lines[0].event, "finding-urgent:f-1");
     assert_eq!(lines[1].event, "finding-urgent:f-2");
     assert_eq!(lines[0].rule, "urgent-notify");
@@ -927,90 +929,176 @@ fn severity_drop_then_reescalation_notifies_again() {
 // spec: specs/ap/orchestrate.md#R6
 // spec: specs/ap/orchestrate.md#R10
 #[test]
-fn crash_replay_outbox_present_state_unsaved_writes_no_duplicate() {
-    let dir = TempDir::new("crash-replay");
+fn transactional_outbox_crash_before_commit_loses_nothing() {
+    let dir = TempDir::new("tx-crash-before-commit");
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(store_rule("urgent-notify", "finding_urgent", None))
         .unwrap();
 
-    // Simulate crash right after appending outbox.jsonl, before saving state.json.
-    let prior = OutboxEntry {
-        at: "2026-12-08T10:00:00Z".to_owned(),
-        rule: "urgent-notify".to_owned(),
-        event: "finding-urgent:f-crash".to_owned(),
-        text: "[urgent] f-crash".to_owned(),
-    };
-    fs::write(
-        dir.path().join("outbox.jsonl"),
-        format!("{}\n", serde_json::to_string(&prior).unwrap()),
-    )
-    .unwrap();
-
+    // 1. Before commit (e.g., store failure before state save): nothing staged or written.
     let mut fake = FakeOnt::default();
+    fake.push_refused(json!({"status": "refused", "code": "store_refused"}));
+    let r_fail = orch.tick_with(&mut fake, t(1_796_000_000)).unwrap();
+    assert_eq!(r_fail.rules_fired, 0);
+    assert!(!dir.path().join("outbox.jsonl").exists());
+    let st_before: DurableState =
+        serde_json::from_slice(&fs::read(dir.path().join("state.json")).unwrap()).unwrap();
+    assert!(st_before.outbox_pending.is_empty());
+    assert_eq!(st_before.outbox_seq, 0);
+    assert!(st_before.notified.is_empty());
+
+    // 2. Store recovers while delivery is blocked -> commit still lands in state.json BEFORE delivery.
+    let outbox_path = dir.path().join("outbox.jsonl");
+    fs::create_dir_all(&outbox_path).unwrap();
     fake.push_ok(json!({
         "status": "ok",
         "result": {
             "basis": {"qualified": true},
-            "objects": [finding_obj("f-crash", "urgent", "incident", "watch:host", "crash test", "2026-12-08T09:55:00Z")],
+            "objects": [finding_obj("f-1", "urgent", "incident", "watch:host", "crash before commit", "2026-12-08T09:55:00Z")],
             "continuation": null
         }
     }));
-
-    let r = orch.tick_with(&mut fake, t(1_796_000_000)).unwrap();
-    assert_eq!(r.rules_fired, 1);
-    assert_eq!(
-        fs::read_to_string(dir.path().join("outbox.jsonl"))
-            .unwrap()
-            .lines()
-            .count(),
-        1
+    let r_commit = orch.tick_with(&mut fake, t(1_796_000_100)).unwrap();
+    assert_eq!(r_commit.rules_fired, 1);
+    assert!(
+        r_commit
+            .executions
+            .iter()
+            .any(|e| e.status == "effect_failed")
     );
-    let saved: DurableState =
+    let st_committed: DurableState =
         serde_json::from_slice(&fs::read(dir.path().join("state.json")).unwrap()).unwrap();
-    assert_eq!(
-        saved
-            .notified
-            .get("f-crash")
-            .and_then(|m| m.get("urgent-notify"))
-            .map(String::as_str),
-        Some("urgent")
-    );
+    assert_eq!(st_committed.outbox_pending.len(), 1);
+    assert_eq!(st_committed.outbox_pending[0].id, "n1");
+    assert_eq!(st_committed.outbox_seq, 1);
+    assert!(st_committed.notified.contains_key("f-1"));
 
-    // Also verify crash replay after a drop + re-escalation still writes no duplicate.
+    // 3. Simulate crash after n1 was appended (before outbox_pending cleared): replay skips n1.
+    fs::remove_dir_all(&outbox_path).unwrap();
+    fs::write(
+        &outbox_path,
+        format!(
+            "{}\n",
+            serde_json::to_string(&st_committed.outbox_pending[0]).unwrap()
+        ),
+    )
+    .unwrap();
+    fake.push_ok(json!({
+        "status": "ok",
+        "result": {
+            "basis": {"qualified": true},
+            "objects": [finding_obj("f-1", "urgent", "incident", "watch:host", "crash before commit", "2026-12-08T09:55:00Z")],
+            "continuation": null
+        }
+    }));
+    let r_replay = orch.tick_with(&mut fake, t(1_796_000_200)).unwrap();
+    assert!(!r_replay.idle);
+    assert_eq!(r_replay.rules_fired, 0);
+    let entries: Vec<OutboxEntry> = fs::read_to_string(&outbox_path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].id, "n1");
+    let st_done: DurableState =
+        serde_json::from_slice(&fs::read(dir.path().join("state.json")).unwrap()).unwrap();
+    assert!(st_done.outbox_pending.is_empty());
+}
+
+// spec: specs/ap/orchestrate.md#R6
+// spec: specs/ap/orchestrate.md#R10
+// spec: specs/ap/orchestrate.md#R11
+#[test]
+fn transactional_outbox_crash_after_commit_before_any_append() {
+    let dir = TempDir::new("tx-crash-after-commit");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(store_rule("urgent-notify", "finding_urgent", None))
+        .unwrap();
+    orch.upsert_rule(store_rule("weekly-digest", "weekly_digest", None))
+        .unwrap();
+    orch.upsert_rule(store_rule("inbox-rule", "custom_ev", None))
+        .unwrap();
+    orch.emit_event(
+        &EmitRequest {
+            id: Some("evt-1".to_owned()),
+            event_kind: "custom_ev".to_owned(),
+            session: None,
+            signal_kind: None,
+            payload: json!({"text": "hello"}),
+        },
+        t(1_796_000_000),
+    )
+    .unwrap();
+
+    // Block delivery so Tick 1 commits state.json and fails delivery before any append.
+    let outbox_path = dir.path().join("outbox.jsonl");
+    fs::create_dir_all(&outbox_path).unwrap();
+
+    let urgent_reply = json!({
+        "status": "ok",
+        "result": {
+            "basis": {"qualified": true},
+            "objects": [finding_obj("f-1", "urgent", "incident", "watch:host", "after commit", "2026-12-08T09:55:00Z")],
+            "continuation": null
+        }
+    });
+    let mut fake = FakeOnt::default();
+    fake.push_ok(urgent_reply.clone());
+    fake.push_ok(json!({
+        "status": "ok",
+        "result": {"kind": "aggregation", "groups": [], "basis": {"qualified": true}}
+    }));
     fake.push_ok(json!({
         "status": "ok",
         "result": {"basis": {"qualified": true}, "objects": [], "continuation": null}
     }));
-    orch.tick_with(&mut fake, t(1_796_000_100)).unwrap();
-    let reesc = OutboxEntry {
-        at: "2026-12-08T10:05:00Z".to_owned(),
-        rule: "urgent-notify".to_owned(),
-        event: "finding-urgent:f-crash".to_owned(),
-        text: "[urgent] f-crash again".to_owned(),
-    };
-    let mut f = fs::OpenOptions::new()
-        .append(true)
-        .open(dir.path().join("outbox.jsonl"))
+
+    let now = utc_secs(2026, 12, 8, 12);
+    let r1 = orch.tick_with(&mut fake, now).unwrap();
+    assert_eq!(r1.rules_fired, 3);
+    let st_committed: DurableState =
+        serde_json::from_slice(&fs::read(dir.path().join("state.json")).unwrap()).unwrap();
+    assert_eq!(st_committed.outbox_pending.len(), 3);
+    assert_eq!(st_committed.outbox_seq, 3);
+    assert_eq!(st_committed.last_digest_week.as_deref(), Some("2026-W50"));
+    assert!(st_committed.notified.contains_key("f-1"));
+    assert!(st_committed.inbox[0].processed);
+
+    // Unblock outbox.jsonl (still empty, 0 lines appended) -> replay delivers all 3 lines once.
+    fs::remove_dir_all(&outbox_path).unwrap();
+    fake.push_ok(urgent_reply.clone());
+    let r2 = orch
+        .tick_with(&mut fake, utc_secs(2026, 12, 8, 13))
         .unwrap();
-    writeln!(f, "{}", serde_json::to_string(&reesc).unwrap()).unwrap();
-    drop(f);
-    fake.push_ok(json!({
-        "status": "ok",
-        "result": {
-            "basis": {"qualified": true},
-            "objects": [finding_obj("f-crash", "urgent", "incident", "watch:host", "crash test", "2026-12-08T09:55:00Z")],
-            "continuation": null
-        }
-    }));
-    let r2 = orch.tick_with(&mut fake, t(1_796_000_200)).unwrap();
-    assert_eq!(r2.rules_fired, 1);
-    assert_eq!(
-        fs::read_to_string(dir.path().join("outbox.jsonl"))
-            .unwrap()
-            .lines()
-            .count(),
-        2
-    );
+    assert!(!r2.idle);
+    assert_eq!(r2.rules_fired, 0);
+    let entries: Vec<OutboxEntry> = fs::read_to_string(&outbox_path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0].id, "n1");
+    assert_eq!(entries[1].id, "n2");
+    assert_eq!(entries[2].id, "n3");
+
+    // Re-stage crash right after appending all 3 before clearing outbox_pending -> id check prevents duplicates.
+    let mut st_crash: DurableState =
+        serde_json::from_slice(&fs::read(dir.path().join("state.json")).unwrap()).unwrap();
+    assert!(st_crash.outbox_pending.is_empty());
+    st_crash.outbox_pending = entries;
+    fs::write(
+        dir.path().join("state.json"),
+        serde_json::to_vec_pretty(&st_crash).unwrap(),
+    )
+    .unwrap();
+    fake.push_ok(urgent_reply);
+    let r3 = orch
+        .tick_with(&mut fake, utc_secs(2026, 12, 8, 14))
+        .unwrap();
+    assert!(!r3.idle);
+    assert_eq!(fs::read_to_string(&outbox_path).unwrap().lines().count(), 3);
 }
 
 fn utc_secs(y: i64, m: u32, d: u32, hh: u64) -> SystemTime {
@@ -1236,6 +1324,7 @@ fn status_shows_rule_runs_and_outbox_recent_bounded() {
 
     // Seed an older (> 24h) entry and verify it is excluded from outbox_recent.
     let old_entry = OutboxEntry {
+        id: "n0".to_owned(),
         at: "2026-12-06T00:00:00Z".to_owned(),
         rule: "urgent-notify".to_owned(),
         event: "finding-urgent:f-old".to_owned(),
@@ -1389,113 +1478,283 @@ fn status_shows_rule_runs_and_outbox_recent_bounded() {
 // spec: specs/ap/orchestrate.md#R6
 // spec: specs/ap/orchestrate.md#R10
 #[test]
-fn crash_replay_51_notifications_does_not_cascade_duplicates() {
-    let dir = TempDir::new("crash-51");
+fn transactional_outbox_crash_after_k_of_n_appends_over_50_and_multi_rule() {
+    // Part A: n = 55 open urgent findings -> commit before deliver, crash after k = 30 appends.
+    let dir = TempDir::new("tx-crash-55-findings");
     let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
     orch.upsert_rule(store_rule("urgent-notify", "finding_urgent", None))
         .unwrap();
 
-    // Tick 1: 50 urgent findings notify cleanly (state.json saved after each append).
-    let mut wave1_objs = Vec::new();
-    for i in 1..=50 {
-        let key = format!("f-{i:02}");
-        wave1_objs.push(finding_obj(
-            &key,
+    let mut objs = Vec::new();
+    for i in 1..=55 {
+        objs.push(finding_obj(
+            &format!("f-{i:02}"),
             "urgent",
             "drift",
             "watch:host",
-            "wave 1",
+            "wave",
             "2026-12-08T09:55:00Z",
         ));
     }
+    let reply = json!({
+        "status": "ok",
+        "result": {
+            "basis": {"qualified": true},
+            "objects": objs,
+            "continuation": null
+        }
+    });
+
+    let outbox_path = dir.path().join("outbox.jsonl");
+    fs::create_dir_all(&outbox_path).unwrap();
+    let mut fake = FakeOnt::default();
+    fake.push_ok(reply.clone());
+    let r1 = orch.tick_with(&mut fake, t(1_796_000_000)).unwrap();
+    assert_eq!(r1.rules_fired, 55);
+    let st1: DurableState =
+        serde_json::from_slice(&fs::read(dir.path().join("state.json")).unwrap()).unwrap();
+    assert_eq!(st1.outbox_pending.len(), 55);
+    assert_eq!(st1.notified.len(), 55);
+
+    // Simulate crash after k = 30 of 55 appends.
+    fs::remove_dir_all(&outbox_path).unwrap();
+    let mut partial = String::new();
+    for entry in &st1.outbox_pending[..30] {
+        partial.push_str(&serde_json::to_string(entry).unwrap());
+        partial.push('\n');
+    }
+    fs::write(&outbox_path, partial).unwrap();
+
+    fake.push_ok(reply.clone());
+    let r2 = orch.tick_with(&mut fake, t(1_796_000_300)).unwrap();
+    assert!(!r2.idle);
+    assert_eq!(r2.rules_fired, 0);
+    let delivered: Vec<OutboxEntry> = fs::read_to_string(&outbox_path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(delivered.len(), 55);
+    for (idx, entry) in delivered.iter().enumerate() {
+        assert_eq!(entry.id, format!("n{}", idx + 1));
+    }
+
+    fake.push_ok(reply);
+    let r3 = orch.tick_with(&mut fake, t(1_796_000_600)).unwrap();
+    assert!(r3.idle);
+
+    // Part B: 55 enabled rules on one inbox event (r01 with cooldown_seconds = 60 -> round-3 #3).
+    let dir_m = TempDir::new("tx-crash-55-rules");
+    let orch_m = Orchestrator::with_store(dir_m.path(), "/fake/sql-store");
+    for i in 1..=55 {
+        let mut r = store_rule(&format!("r{i:02}"), "multi_ev", None);
+        if i == 1 {
+            r.cooldown_seconds = 60;
+        }
+        orch_m.upsert_rule(r).unwrap();
+    }
+    orch_m
+        .emit_event(
+            &EmitRequest {
+                id: Some("evt-multi".to_owned()),
+                event_kind: "multi_ev".to_owned(),
+                session: None,
+                signal_kind: None,
+                payload: json!({"text": "fanout"}),
+            },
+            t(1_796_000_000),
+        )
+        .unwrap();
+
+    let outbox_m = dir_m.path().join("outbox.jsonl");
+    fs::create_dir_all(&outbox_m).unwrap();
+    let rm1 = orch_m.tick(t(1_796_000_010)).unwrap();
+    assert_eq!(rm1.rules_fired, 55);
+    let stm1: DurableState =
+        serde_json::from_slice(&fs::read(dir_m.path().join("state.json")).unwrap()).unwrap();
+    assert!(stm1.inbox[0].processed);
+    assert_eq!(stm1.rules["r01"].last_fired_at, Some(1_796_000_010));
+    assert_eq!(stm1.outbox_pending.len(), 55);
+
+    // Simulate crash after k = 51 of 55 appends (so n1 is > 50 lines from the tail!).
+    fs::remove_dir_all(&outbox_m).unwrap();
+    let mut partial_m = String::new();
+    for entry in &stm1.outbox_pending[..51] {
+        partial_m.push_str(&serde_json::to_string(entry).unwrap());
+        partial_m.push('\n');
+    }
+    fs::write(&outbox_m, partial_m).unwrap();
+
+    // Replay within r01's 60s cooldown: no bogus cooldown_skipped and no cascading duplicates!
+    let rm2 = orch_m.tick(t(1_796_000_020)).unwrap();
+    assert!(!rm2.idle);
+    assert_eq!(rm2.cooldown_skipped, 0);
+    assert_eq!(rm2.rules_fired, 0);
+    let delivered_m: Vec<OutboxEntry> = fs::read_to_string(&outbox_m)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(delivered_m.len(), 55);
+    for (idx, entry) in delivered_m.iter().enumerate() {
+        assert_eq!(entry.id, format!("n{}", idx + 1));
+        assert_eq!(entry.rule, format!("r{:02}", idx + 1));
+    }
+    let stm2: DurableState =
+        serde_json::from_slice(&fs::read(dir_m.path().join("state.json")).unwrap()).unwrap();
+    assert!(stm2.outbox_pending.is_empty());
+    assert_eq!(
+        stm2.rule_runs
+            .iter()
+            .filter(|e| e.status == "cooldown_skipped")
+            .count(),
+        0
+    );
+}
+
+// spec: specs/ap/orchestrate.md#R6
+// spec: specs/ap/orchestrate.md#R10
+#[test]
+fn transactional_outbox_reescalation_after_resolve_with_pending_undelivered() {
+    let dir = TempDir::new("tx-reesc-pending");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(store_rule("urgent-notify", "finding_urgent", None))
+        .unwrap();
+
+    let f1_reply = json!({
+        "status": "ok",
+        "result": {
+            "basis": {"qualified": true},
+            "objects": [finding_obj("f-1", "urgent", "incident", "watch:host", "esc", "2026-12-08T01:00:00Z")],
+            "continuation": null
+        }
+    });
+    let empty_reply = json!({
+        "status": "ok",
+        "result": {"basis": {"qualified": true}, "objects": [], "continuation": null}
+    });
+    let mut fake = FakeOnt::default();
+
+    // Tick 1: f-1 is urgent while outbox.jsonl is corrupt -> commits n1 into outbox_pending and notified["f-1"].
+    let outbox_path = dir.path().join("outbox.jsonl");
+    fs::write(&outbox_path, "corrupt-line\n").unwrap();
+    fake.push_ok(f1_reply.clone());
+    let r1 = orch.tick_with(&mut fake, t(1_796_000_000)).unwrap();
+    assert_eq!(r1.rules_fired, 1);
+    let st1: DurableState =
+        serde_json::from_slice(&fs::read(dir.path().join("state.json")).unwrap()).unwrap();
+    assert_eq!(st1.outbox_pending.len(), 1);
+    assert_eq!(st1.outbox_pending[0].id, "n1");
+    assert!(st1.notified.contains_key("f-1"));
+
+    // Tick 2: f-1 resolves while outbox.jsonl is still corrupt -> notified drops f-1, n1 stays pending!
+    fake.push_ok(empty_reply);
+    let r2 = orch.tick_with(&mut fake, t(1_796_000_300)).unwrap();
+    assert!(!r2.idle);
+    let st2: DurableState =
+        serde_json::from_slice(&fs::read(dir.path().join("state.json")).unwrap()).unwrap();
+    assert!(st2.notified.is_empty());
+    assert_eq!(st2.outbox_pending.len(), 1);
+    assert_eq!(st2.outbox_pending[0].id, "n1");
+
+    // Outbox is repaired, then Tick 3 sees f-1 re-escalate -> commits n2 alongside pending n1, delivers both!
+    fs::write(&outbox_path, "").unwrap();
+    fake.push_ok(f1_reply.clone());
+    let r3 = orch.tick_with(&mut fake, t(1_796_000_600)).unwrap();
+    assert_eq!(r3.rules_fired, 1);
+    let delivered: Vec<OutboxEntry> = fs::read_to_string(&outbox_path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(delivered.len(), 2);
+    assert_eq!(delivered[0].id, "n1");
+    assert_eq!(delivered[1].id, "n2");
+    assert_eq!(delivered[0].event, "finding-urgent:f-1");
+    assert_eq!(delivered[1].event, "finding-urgent:f-1");
+
+    // Re-stage crash after delivering n1 & n2 before clearing outbox_pending -> id check prevents duplicates.
+    let mut st3: DurableState =
+        serde_json::from_slice(&fs::read(dir.path().join("state.json")).unwrap()).unwrap();
+    assert!(st3.outbox_pending.is_empty());
+    st3.outbox_pending = delivered;
+    fs::write(
+        dir.path().join("state.json"),
+        serde_json::to_vec_pretty(&st3).unwrap(),
+    )
+    .unwrap();
+    fake.push_ok(f1_reply);
+    orch.tick_with(&mut fake, t(1_796_000_900)).unwrap();
+    assert_eq!(fs::read_to_string(&outbox_path).unwrap().lines().count(), 2);
+}
+
+// spec: specs/ap/orchestrate.md#R6
+// spec: specs/ap/orchestrate.md#R11
+#[test]
+fn transactional_outbox_two_digest_rules_crash_between_deliveries() {
+    let dir = TempDir::new("tx-two-digests");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(store_rule("digest-a", "weekly_digest", None))
+        .unwrap();
+    orch.upsert_rule(store_rule("digest-b", "weekly_digest", None))
+        .unwrap();
+
+    // Tick 1: block delivery so commit happens before delivery with both digest rules and last_digest_week set.
+    let outbox_path = dir.path().join("outbox.jsonl");
+    fs::create_dir_all(&outbox_path).unwrap();
+
     let mut fake = FakeOnt::default();
     fake.push_ok(json!({
         "status": "ok",
-        "result": {
-            "basis": {"qualified": true},
-            "objects": wave1_objs.clone(),
-            "continuation": null
-        }
+        "result": {"kind": "aggregation", "groups": [], "basis": {"qualified": true}}
+    }));
+    fake.push_ok(json!({
+        "status": "ok",
+        "result": {"basis": {"qualified": true}, "objects": [], "continuation": null}
     }));
 
-    let r1 = orch.tick_with(&mut fake, t(1_796_000_000)).unwrap();
-    assert_eq!(r1.rules_fired, 50);
-    assert_eq!(
-        fs::read_to_string(dir.path().join("outbox.jsonl"))
-            .unwrap()
-            .lines()
-            .count(),
-        50
-    );
-    let saved1: DurableState =
-        serde_json::from_slice(&fs::read(dir.path().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved1.notified.len(), 50);
-    assert_eq!(saved1.rule_runs.len(), 50);
-
-    // Simulate crash right after appending the 51st outbox line, before state.json was saved.
-    let f51_entry = OutboxEntry {
-        at: "2026-12-08T10:05:00Z".to_owned(),
-        rule: "urgent-notify".to_owned(),
-        event: "finding-urgent:f-51".to_owned(),
-        text: "[urgent] f-51".to_owned(),
-    };
-    let mut f = fs::OpenOptions::new()
-        .append(true)
-        .open(dir.path().join("outbox.jsonl"))
+    let r1 = orch
+        .tick_with(&mut fake, utc_secs(2026, 12, 8, 12))
         .unwrap();
-    writeln!(f, "{}", serde_json::to_string(&f51_entry).unwrap()).unwrap();
-    drop(f);
-
-    let mut all_objs = wave1_objs;
-    all_objs.push(finding_obj(
-        "f-51",
-        "urgent",
-        "drift",
-        "watch:host",
-        "wave 2",
-        "2026-12-08T10:04:00Z",
-    ));
-    fake.push_ok(json!({
-        "status": "ok",
-        "result": {
-            "basis": {"qualified": true},
-            "objects": all_objs.clone(),
-            "continuation": null
-        }
-    }));
-    let r2 = orch.tick_with(&mut fake, t(1_796_000_300)).unwrap();
-    assert_eq!(r2.rules_fired, 1);
-    assert_eq!(
-        fs::read_to_string(dir.path().join("outbox.jsonl"))
-            .unwrap()
-            .lines()
-            .count(),
-        51
-    );
-    let saved2: DurableState =
+    assert_eq!(r1.rules_fired, 2);
+    let st1: DurableState =
         serde_json::from_slice(&fs::read(dir.path().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved2.notified.len(), 51);
-    assert_eq!(saved2.rule_runs.len(), 51);
+    assert_eq!(st1.last_digest_week.as_deref(), Some("2026-W50"));
+    assert_eq!(st1.outbox_pending.len(), 2);
+    assert_eq!(st1.outbox_pending[0].rule, "digest-a");
+    assert_eq!(st1.outbox_pending[1].rule, "digest-b");
 
-    // Replay tick with all 51 notifications committed -> idle, still 51 outbox lines (no duplicate).
-    fake.push_ok(json!({
-        "status": "ok",
-        "result": {
-            "basis": {"qualified": true},
-            "objects": all_objs,
-            "continuation": null
-        }
-    }));
-    let r3 = orch.tick_with(&mut fake, t(1_796_000_600)).unwrap();
-    assert!(r3.idle);
-    assert_eq!(r3.rules_fired, 0);
-    assert_eq!(
-        fs::read_to_string(dir.path().join("outbox.jsonl"))
-            .unwrap()
-            .lines()
-            .count(),
-        51
-    );
+    // Simulate crash right after appending digest-a (n1), before digest-b (n2).
+    fs::remove_dir_all(&outbox_path).unwrap();
+    fs::write(
+        &outbox_path,
+        format!(
+            "{}\n",
+            serde_json::to_string(&st1.outbox_pending[0]).unwrap()
+        ),
+    )
+    .unwrap();
+
+    // Tick 2 in the same week: zero ont calls, skips n1, appends n2 (digest-b)!
+    fake.calls.clear();
+    let r2 = orch
+        .tick_with(&mut fake, utc_secs(2026, 12, 8, 13))
+        .unwrap();
+    assert!(!r2.idle);
+    assert!(fake.calls.is_empty());
+    let entries: Vec<OutboxEntry> = fs::read_to_string(&outbox_path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].id, "n1");
+    assert_eq!(entries[0].rule, "digest-a");
+    assert_eq!(entries[1].id, "n2");
+    assert_eq!(entries[1].rule, "digest-b");
+    let st2: DurableState =
+        serde_json::from_slice(&fs::read(dir.path().join("state.json")).unwrap()).unwrap();
+    assert!(st2.outbox_pending.is_empty());
 }
 
 // spec: specs/ap/orchestrate.md#R6
@@ -1580,7 +1839,7 @@ fn truncation_of_outbox_then_reescalation_notifies() {
     fake.push_ok(f0_only_reply);
     assert!(orch.tick_with(&mut fake, t(1_796_000_900)).unwrap().idle);
     fs::write(&outbox_path, "").unwrap();
-    fake.push_ok(both_reply);
+    fake.push_ok(both_reply.clone());
     let r_empty = orch.tick_with(&mut fake, t(1_796_001_200)).unwrap();
     assert_eq!(r_empty.rules_fired, 1);
     let after_empty: Vec<OutboxEntry> = fs::read_to_string(&outbox_path)
@@ -1590,63 +1849,90 @@ fn truncation_of_outbox_then_reescalation_notifies() {
         .collect();
     assert_eq!(after_empty.len(), 1);
     assert_eq!(after_empty[0].event, "finding-urgent:f-1");
+
+    // 6. Manual truncation while pending lines exist re-appends pending lines cleanly without suppressing any,
+    // and replay when one of those lines is already in the file skips that line via id check.
+    let dir_pend = TempDir::new("trunc-pending");
+    let orch_p = Orchestrator::with_store(dir_pend.path(), "/fake/sql-store");
+    orch_p
+        .upsert_rule(store_rule("urgent-notify", "finding_urgent", None))
+        .unwrap();
+    let outbox_p = dir_pend.path().join("outbox.jsonl");
+    fs::create_dir_all(&outbox_p).unwrap();
+    let mut fake_p = FakeOnt::default();
+    fake_p.push_ok(both_reply.clone());
+    orch_p.tick_with(&mut fake_p, t(1_796_000_000)).unwrap();
+    let st_p: DurableState =
+        serde_json::from_slice(&fs::read(dir_pend.path().join("state.json")).unwrap()).unwrap();
+    assert_eq!(st_p.outbox_pending.len(), 2);
+    // Simulate n1 delivered then outbox manually truncated to empty before replay.
+    fs::remove_dir_all(&outbox_p).unwrap();
+    fs::write(&outbox_p, "").unwrap();
+    fake_p.push_ok(both_reply.clone());
+    orch_p.tick_with(&mut fake_p, t(1_796_000_300)).unwrap();
+    let reappended: Vec<OutboxEntry> = fs::read_to_string(&outbox_p)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(reappended.len(), 2);
+    assert_eq!(reappended[0].id, "n1");
+    assert_eq!(reappended[1].id, "n2");
+    // Now test id check when n1 is already in outbox and [n1, n2] are pending.
+    fs::write(
+        &outbox_p,
+        format!("{}\n", serde_json::to_string(&reappended[0]).unwrap()),
+    )
+    .unwrap();
+    let mut st_rep: DurableState =
+        serde_json::from_slice(&fs::read(dir_pend.path().join("state.json")).unwrap()).unwrap();
+    st_rep.outbox_pending = reappended;
+    fs::write(
+        dir_pend.path().join("state.json"),
+        serde_json::to_vec_pretty(&st_rep).unwrap(),
+    )
+    .unwrap();
+    fake_p.push_ok(both_reply);
+    orch_p.tick_with(&mut fake_p, t(1_796_000_600)).unwrap();
+    let after_id_check: Vec<OutboxEntry> = fs::read_to_string(&outbox_p)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(after_id_check.len(), 2);
+    assert_eq!(after_id_check[0].id, "n1");
+    assert_eq!(after_id_check[1].id, "n2");
 }
 
 // spec: specs/ap/orchestrate.md#R5
 // spec: specs/ap/orchestrate.md#R6
 #[test]
-fn unreadable_or_corrupt_outbox_fails_effect_without_aborting_tick_and_tolerates_partial_last_line()
-{
-    // 1. Partial last line from a crash mid-write is tolerated; dedup and append both succeed.
+fn transactional_outbox_corrupt_or_unreadable_keeps_pending_and_records_effect_failed_once() {
+    // 1. Partial EOF last line from a crash mid-write is ignored when reading status_at.
     let dir_partial = TempDir::new("outbox-partial");
     let orch_p = Orchestrator::with_store(dir_partial.path(), "/fake/sql-store");
-    orch_p
-        .upsert_rule(store_rule("urgent-notify", "finding_urgent", None))
-        .unwrap();
     let valid_line = OutboxEntry {
+        id: "n1".to_owned(),
         at: "2026-12-08T10:00:00Z".to_owned(),
         rule: "urgent-notify".to_owned(),
         event: "finding-urgent:f-1".to_owned(),
         text: "[urgent] f-1".to_owned(),
     };
-    fs::write(
-        dir_partial.path().join("outbox.jsonl"),
-        format!(
-            "{}\n{{\"at\":\"2026-12-08T10:01:00Z\",\"rule\":\"urgent",
-            serde_json::to_string(&valid_line).unwrap()
-        ),
-    )
-    .unwrap();
+    let partial_content = format!(
+        "{}\n{{\"id\":\"n2\",\"at\":\"2026-12-08T10:01:00Z\",\"rule\":\"urgent",
+        serde_json::to_string(&valid_line).unwrap()
+    );
+    fs::write(dir_partial.path().join("outbox.jsonl"), &partial_content).unwrap();
     let st_p = orch_p.status_at(utc_secs(2026, 12, 8, 12)).unwrap();
     assert_eq!(st_p.outbox_recent.len(), 1);
     assert_eq!(st_p.outbox_recent[0].event, "finding-urgent:f-1");
+    assert_eq!(
+        fs::read_to_string(dir_partial.path().join("outbox.jsonl")).unwrap(),
+        partial_content
+    );
 
-    let mut fake_p = FakeOnt::default();
-    fake_p.push_ok(json!({
-        "status": "ok",
-        "result": {
-            "basis": {"qualified": true},
-            "objects": [
-                finding_obj("f-1", "urgent", "note", "d", "already", "2026-12-08T09:00:00Z"),
-                finding_obj("f-2", "urgent", "note", "d", "new", "2026-12-08T09:30:00Z")
-            ],
-            "continuation": null
-        }
-    }));
-    let rp = orch_p
-        .tick_with(&mut fake_p, utc_secs(2026, 12, 8, 12))
-        .unwrap();
-    assert_eq!(rp.rules_fired, 2);
-    let entries_p: Vec<OutboxEntry> = fs::read_to_string(dir_partial.path().join("outbox.jsonl"))
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    assert_eq!(entries_p.len(), 2);
-    assert_eq!(entries_p[0].event, "finding-urgent:f-1");
-    assert_eq!(entries_p[1].event, "finding-urgent:f-2");
-
-    // 2. Corrupt outbox line records fallback_fired and still delivers subsequent session signals.
+    // 2. Corrupt outbox at deliver time keeps lines in outbox_pending (even with fallback_action set),
+    // records effect_failed once per tick, still delivers session signals, and delivers once repaired!
     let dir_corrupt = TempDir::new("outbox-corrupt");
     let orch_c = Orchestrator::with_store(dir_corrupt.path(), "/fake/sql-store");
     orch_c
@@ -1656,9 +1942,13 @@ fn unreadable_or_corrupt_outbox_fails_effect_without_aborting_tick_and_tolerates
         .signal_wait("sess-c", "wake_now", None, None, t(1_796_000_001))
         .unwrap();
     orch_c
-        .upsert_rule(store_rule("on-alert", "alert_ev", Some("notify:local")))
+        .upsert_rule(store_rule("r1-alert", "alert_ev", Some("notify:local")))
         .unwrap();
-    fs::write(dir_corrupt.path().join("outbox.jsonl"), "not-valid-json\n").unwrap();
+    orch_c
+        .upsert_rule(store_rule("r2-alert", "alert_ev", None))
+        .unwrap();
+    let outbox_c = dir_corrupt.path().join("outbox.jsonl");
+    fs::write(&outbox_c, "not-valid-json\n").unwrap();
     orch_c
         .emit_event(
             &EmitRequest {
@@ -1666,7 +1956,7 @@ fn unreadable_or_corrupt_outbox_fails_effect_without_aborting_tick_and_tolerates
                 event_kind: "alert_ev".to_owned(),
                 session: None,
                 signal_kind: None,
-                payload: json!({}),
+                payload: json!({"text": "alert"}),
             },
             t(1_796_000_002),
         )
@@ -1685,20 +1975,63 @@ fn unreadable_or_corrupt_outbox_fails_effect_without_aborting_tick_and_tolerates
         .unwrap();
 
     let mut fake_c = FakeOnt::default();
-    let rc = orch_c.tick_with(&mut fake_c, t(1_796_000_010)).unwrap();
-    assert_eq!(rc.events_processed, 2);
-    assert_eq!(rc.fallback_fired, 1);
-    assert_eq!(rc.signals_delivered, 1);
-    assert_eq!(rc.executions[0].status, "fallback_fired");
+    let rc1 = orch_c.tick_with(&mut fake_c, t(1_796_000_010)).unwrap();
+    assert_eq!(rc1.events_processed, 2);
+    assert_eq!(rc1.rules_fired, 2);
+    assert_eq!(rc1.fallback_fired, 0);
+    assert_eq!(rc1.signals_delivered, 1);
+    assert_eq!(
+        rc1.executions
+            .iter()
+            .filter(|e| e.status == "effect_failed")
+            .count(),
+        1
+    );
+    assert_eq!(fs::read_to_string(&outbox_c).unwrap(), "not-valid-json\n");
     let st_err = orch_c.status_at(t(1_796_000_011)).unwrap_err();
     assert_eq!(st_err.code, "outbox_corrupt");
-    let saved_c: DurableState =
+    let saved_c1: DurableState =
         serde_json::from_slice(&fs::read(dir_corrupt.path().join("state.json")).unwrap()).unwrap();
-    assert!(saved_c.inbox.iter().all(|e| e.processed));
-    assert_eq!(saved_c.sessions["sess-c"].state, SessionState::Queued);
+    assert!(saved_c1.inbox.iter().all(|e| e.processed));
+    assert_eq!(saved_c1.sessions["sess-c"].state, SessionState::Queued);
+    assert_eq!(saved_c1.outbox_pending.len(), 2);
+
+    // Tick 2 while outbox.jsonl is still corrupt: lines stay pending, effect_failed recorded once.
+    let rc2 = orch_c.tick_with(&mut fake_c, t(1_796_000_020)).unwrap();
+    assert!(!rc2.idle);
+    assert_eq!(rc2.rules_fired, 0);
+    assert_eq!(rc2.fallback_fired, 0);
+    assert_eq!(rc2.executions.len(), 1);
+    assert_eq!(rc2.executions[0].status, "effect_failed");
+    let saved_c2: DurableState =
+        serde_json::from_slice(&fs::read(dir_corrupt.path().join("state.json")).unwrap()).unwrap();
+    assert_eq!(saved_c2.outbox_pending.len(), 2);
+
+    // Repair outbox.jsonl with n1 already written (crash recovery): skips n1 and delivers n2!
+    fs::write(
+        &outbox_c,
+        format!(
+            "{}\n",
+            serde_json::to_string(&saved_c2.outbox_pending[0]).unwrap()
+        ),
+    )
+    .unwrap();
+    let rc3 = orch_c.tick_with(&mut fake_c, t(1_796_000_030)).unwrap();
+    assert!(!rc3.idle);
+    let delivered_c: Vec<OutboxEntry> = fs::read_to_string(&outbox_c)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(delivered_c.len(), 2);
+    assert_eq!(delivered_c[0].id, "n1");
+    assert_eq!(delivered_c[1].id, "n2");
+    let saved_c3: DurableState =
+        serde_json::from_slice(&fs::read(dir_corrupt.path().join("state.json")).unwrap()).unwrap();
+    assert!(saved_c3.outbox_pending.is_empty());
 
     // 3. Unreadable outbox (a directory) while dropping an old finding and polling a new one
-    // records fallback/effect failure and delivers signals without aborting tick.
+    // commits notified & outbox_pending, records effect_failed once (not fallback_fired), and delivers signals.
     let dir_unreadable = TempDir::new("outbox-dir");
     let orch_u = Orchestrator::with_store(dir_unreadable.path(), "/fake/sql-store");
     orch_u
@@ -1747,13 +2080,80 @@ fn unreadable_or_corrupt_outbox_fails_effect_without_aborting_tick_and_tolerates
         }
     }));
     let ru = orch_u.tick_with(&mut fake_u, t(1_796_000_030)).unwrap();
-    assert_eq!(ru.fallback_fired, 1);
+    assert_eq!(ru.rules_fired, 1);
+    assert_eq!(ru.fallback_fired, 0);
     assert_eq!(ru.signals_delivered, 1);
+    assert_eq!(
+        ru.executions
+            .iter()
+            .filter(|e| e.status == "effect_failed")
+            .count(),
+        1
+    );
     let saved_u: DurableState =
         serde_json::from_slice(&fs::read(dir_unreadable.path().join("state.json")).unwrap())
             .unwrap();
-    assert!(saved_u.notified.is_empty());
+    assert!(!saved_u.notified.contains_key("f-old"));
+    assert!(saved_u.notified.contains_key("f-new"));
+    assert_eq!(saved_u.outbox_pending.len(), 1);
     assert_eq!(saved_u.sessions["sess-u"].state, SessionState::Queued);
+}
+
+// spec: specs/ap/orchestrate.md#R6
+// spec: specs/ap/orchestrate.md#R10
+#[test]
+fn transactional_outbox_pending_bounded_at_500() {
+    let dir = TempDir::new("tx-bound-500");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(store_rule("urgent-notify", "finding_urgent", None))
+        .unwrap();
+
+    let mut objs = Vec::new();
+    for i in 1..=505 {
+        objs.push(finding_obj(
+            &format!("f-{i:03}"),
+            "urgent",
+            "drift",
+            "watch:host",
+            "bound",
+            "2026-12-08T09:55:00Z",
+        ));
+    }
+    let reply = json!({
+        "status": "ok",
+        "result": {
+            "basis": {"qualified": true},
+            "objects": objs,
+            "continuation": null
+        }
+    });
+
+    let mut fake = FakeOnt::default();
+    fake.push_ok(reply.clone());
+    let r1 = orch.tick_with(&mut fake, t(1_796_000_000)).unwrap();
+    assert_eq!(r1.rules_fired, 500);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("outbox.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        500
+    );
+
+    fake.push_ok(reply.clone());
+    let r2 = orch.tick_with(&mut fake, t(1_796_000_300)).unwrap();
+    assert_eq!(r2.rules_fired, 5);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("outbox.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        505
+    );
+
+    fake.push_ok(reply);
+    let r3 = orch.tick_with(&mut fake, t(1_796_000_600)).unwrap();
+    assert!(r3.idle);
 }
 
 // spec: specs/ap/orchestrate.md#R6
@@ -2150,14 +2550,20 @@ fn non_eof_corrupt_last_lines_without_newline_fail_as_outbox_corrupt_and_are_nev
             }
         }));
         let report = orch.tick_with(&mut fake, t(1_796_000_010)).unwrap();
-        if with_fallback {
-            assert_eq!(report.fallback_fired, 1, "tag={tag}");
-            assert_eq!(report.executions[0].status, "fallback_fired", "tag={tag}");
-        } else {
-            assert_eq!(report.fallback_fired, 0, "tag={tag}");
-            assert_eq!(report.executions[0].status, "effect_failed", "tag={tag}");
-        }
-        assert_eq!(report.rules_fired, 0, "tag={tag}");
+        assert_eq!(report.fallback_fired, 0, "tag={tag}");
+        assert_eq!(report.rules_fired, 1, "tag={tag}");
+        assert_eq!(
+            report
+                .executions
+                .iter()
+                .filter(|e| e.status == "effect_failed")
+                .count(),
+            1,
+            "tag={tag}"
+        );
+        let saved: DurableState =
+            serde_json::from_slice(&fs::read(dir.path().join("state.json")).unwrap()).unwrap();
+        assert_eq!(saved.outbox_pending.len(), 1, "tag={tag}");
         assert_eq!(
             fs::read_to_string(&outbox_path).unwrap(),
             raw,

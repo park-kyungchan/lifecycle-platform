@@ -274,7 +274,7 @@ Every apply of `ap` names its role, and the work schema's grants give each role 
 
 ## Orchestrator
 
-`ap orchestrate <start|step|signal|emit|rule|tick|status> [--state-dir <dir>] [--store <dir>]`: `specs/ap/orchestrate.md`. Durable WAL-backed event orchestrator implementing Palantir Agent Stack sessions, DevCon 6 idempotent `step_run` replay deduplication and zero-compute `signal_wait`/`signal_recv` suspend/rehydrate, immutable L3 session-boundary affinity, closed-effect Palantir Automate rules (`notify:local` appending to `<state-dir>/outbox.jsonl` with crash-safe tail dedup, cooldown, fallback), read-only store polling for `finding_urgent` and ISO-weekly `weekly_digest` events (`ont --sql-store` under role `dispatch`), and `status` visibility (`rule_runs`, `outbox_recent`) (`deploy/ap-orchestrate.service` and `deploy/ap-orchestrate.timer`).
+`ap orchestrate <start|step|signal|emit|rule|tick|status> [--state-dir <dir>] [--store <dir>]`: `specs/ap/orchestrate.md`. Durable WAL-backed event orchestrator implementing Palantir Agent Stack sessions, DevCon 6 idempotent `step_run` replay deduplication and zero-compute `signal_wait`/`signal_recv` suspend/rehydrate, immutable L3 session-boundary affinity, closed-effect Palantir Automate rules (`notify:local` using a transactional outbox staged in `outbox_pending` and delivered to `<state-dir>/outbox.jsonl` with `"n<seq>"` tail-id check, cooldown, fallback), read-only store polling for `finding_urgent` and ISO-weekly `weekly_digest` events (`ont --sql-store` under role `dispatch`), and `status` visibility (`rule_runs`, `outbox_recent`) (`deploy/ap-orchestrate.service` and `deploy/ap-orchestrate.timer`).
 
 ## Evolve
 
