@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""CLI-agnostic Google Drive / GCS helper (scripts/ap-drive).
+
+Subcommands:
+  ap-drive status [--json]
+      Read-only inspection of:
+        (a) Managed Google Drive Remote MCP (https://drivemcp.googleapis.com/mcp/v1)
+            presence across ~/.claude.json, ~/.gemini/config/mcp_config.json,
+            and ~/.codex/config.toml,
+        (b) gcloud storage availability & active account count/masked identity,
+        (c) rclone remotes and boolean has_client_id flag.
+      NEVER prints secrets, tokens, client_id, or client_secret values.
+
+  ap-drive offload <local_file> <gs://bucket/path> [--dry-run]
+      Computes local SHA-256, checks gcloud storage availability, and either
+      prints the dry-run plan (--dry-run) or runs `gcloud storage cp`.
+"""
+import argparse
+import configparser
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+DRIVE_MCP_URL = "https://drivemcp.googleapis.com/mcp/v1"
+
+
+def mask_email(raw):
+    text = raw.strip()
+    if not text or "@" not in text:
+        return None
+    local, domain = text.split("@", 1)
+    if not local or not domain:
+        return "***"
+    return f"{local[0]}***@{domain}"
+
+
+def check_mcp_file(path):
+    p = Path(path)
+    if not p.is_file():
+        return {"path": str(p), "exists": False, "managed_drive_mcp": False}
+    try:
+        content = p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {"path": str(p), "exists": True, "managed_drive_mcp": False}
+    return {
+        "path": str(p),
+        "exists": True,
+        "managed_drive_mcp": DRIVE_MCP_URL in content,
+    }
+
+
+def inspect_gcloud():
+    gcloud = shutil.which("gcloud")
+    if not gcloud:
+        return {
+            "available": False,
+            "storage_ready": False,
+            "active_accounts_count": 0,
+            "active_account_masked": None,
+        }
+    storage_ready = False
+    try:
+        p = subprocess.run(
+            [gcloud, "storage", "--help"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+        storage_ready = p.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        storage_ready = False
+
+    accounts = []
+    try:
+        p = subprocess.run(
+            [gcloud, "auth", "list", "--filter=status:ACTIVE", "--format=value(account)"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if p.returncode == 0:
+            accounts = [line.strip() for line in p.stdout.splitlines() if line.strip()]
+    except (OSError, subprocess.SubprocessError):
+        accounts = []
+
+    return {
+        "available": True,
+        "storage_ready": storage_ready,
+        "active_accounts_count": len(accounts),
+        "active_account_masked": mask_email(accounts[0]) if accounts else None,
+    }
+
+
+def inspect_rclone(home):
+    cfg_path = os.environ.get("RCLONE_CONFIG", "").strip()
+    path = Path(cfg_path) if cfg_path else home / ".config" / "rclone" / "rclone.conf"
+    if not path.is_file():
+        return {"config_path": str(path), "exists": False, "remotes": []}
+
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        parser.read(path, encoding="utf-8")
+    except (OSError, configparser.Error):
+        return {"config_path": str(path), "exists": True, "remotes": []}
+
+    remotes = []
+    for section in sorted(parser.sections()):
+        sec = parser[section]
+        remote_type = sec.get("type", "").strip() or "unknown"
+        has_client_id = bool(sec.get("client_id", "").strip())
+        remotes.append(
+            {
+                "name": section,
+                "type": remote_type,
+                "has_client_id": has_client_id,
+            }
+        )
+    return {"config_path": str(path), "exists": True, "remotes": remotes}
+
+
+def cmd_status(as_json):
+    home = Path(os.environ.get("HOME", str(Path.home())))
+    claude_cfg = os.environ.get("AP_DRIVE_CLAUDE_CONFIG") or str(home / ".claude.json")
+    gemini_cfg = os.environ.get("AP_DRIVE_GEMINI_CONFIG") or str(
+        home / ".gemini" / "config" / "mcp_config.json"
+    )
+    codex_cfg = os.environ.get("AP_DRIVE_CODEX_CONFIG") or str(home / ".codex" / "config.toml")
+
+    report = {
+        "managed_drive_mcp_url": DRIVE_MCP_URL,
+        "mcp_configs": {
+            "claude": check_mcp_file(claude_cfg),
+            "gemini": check_mcp_file(gemini_cfg),
+            "codex": check_mcp_file(codex_cfg),
+        },
+        "gcloud": inspect_gcloud(),
+        "rclone": inspect_rclone(home),
+    }
+
+    if as_json:
+        print(json.dumps(report, indent=2))
+        return 0
+
+    print("ap-drive status")
+    print("MCP configs (managed Drive MCP):")
+    for cli, info in report["mcp_configs"].items():
+        state = "configured" if info["managed_drive_mcp"] else ("present_unconfigured" if info["exists"] else "absent")
+        print(f"  {cli}: {state}")
+    gc = report["gcloud"]
+    print(
+        f"gcloud storage: available={gc['available']} storage_ready={gc['storage_ready']} "
+        f"active_accounts={gc['active_accounts_count']} account={gc['active_account_masked'] or '-'}"
+    )
+    rc = report["rclone"]
+    print(f"rclone config: exists={rc['exists']} remotes={len(rc['remotes'])}")
+    for rem in rc["remotes"]:
+        print(f"  {rem['name']} ({rem['type']}): has_client_id={rem['has_client_id']}")
+    return 0
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    size = 0
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            size += len(chunk)
+            h.update(chunk)
+    return h.hexdigest(), size
+
+
+def cmd_offload(local_file, destination, dry_run):
+    src = Path(local_file)
+    if not src.is_file():
+        print(json.dumps({"error": {"code": "invalid_input", "field": "local_file"}}), file=sys.stderr)
+        return 2
+    if not destination.startswith("gs://") or "/" not in destination[5:]:
+        print(json.dumps({"error": {"code": "invalid_input", "field": "destination"}}), file=sys.stderr)
+        return 2
+
+    digest, size_bytes = sha256_file(src)
+    gcloud = shutil.which("gcloud")
+    command = ["gcloud", "storage", "cp", str(src), destination]
+
+    if dry_run:
+        plan = {
+            "mode": "dry_run",
+            "source": str(src),
+            "destination": destination,
+            "size_bytes": size_bytes,
+            "sha256": digest,
+            "gcloud_available": gcloud is not None,
+            "command": command,
+        }
+        print(json.dumps(plan, indent=2))
+        return 0
+
+    if not gcloud:
+        print(json.dumps({"error": {"code": "gcloud_missing", "field": "gcloud"}}), file=sys.stderr)
+        return 2
+
+    proc = subprocess.run(
+        [gcloud, "storage", "cp", str(src), destination],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        print(json.dumps({"error": {"code": "offload_failed", "field": "gcloud"}}), file=sys.stderr)
+        return 3
+
+    result = {
+        "mode": "executed",
+        "source": str(src),
+        "destination": destination,
+        "size_bytes": size_bytes,
+        "sha256": digest,
+        "status": "ok",
+    }
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog="ap-drive", description="CLI-agnostic Google Drive / GCS helper.")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_status = sub.add_parser("status", help="Inspect Drive MCP, gcloud storage, and rclone status.")
+    p_status.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_offload = sub.add_parser("offload", help="Offload a local file to gs://bucket/path.")
+    p_offload.add_argument("local_file", help="Local file to upload.")
+    p_offload.add_argument("destination", help="GCS URI gs://bucket/path.")
+    p_offload.add_argument("--dry-run", action="store_true", help="Print plan without executing gcloud.")
+
+    args = parser.parse_args(argv)
+    if args.cmd == "status":
+        return cmd_status(args.json)
+    if args.cmd == "offload":
+        return cmd_offload(args.local_file, args.destination, args.dry_run)
+
+    parser.print_help(sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

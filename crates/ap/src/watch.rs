@@ -7,6 +7,7 @@
 //! `ap watch --record-login` records the login reading the detector `login` compares with.
 pub mod accounts;
 pub mod checks;
+pub mod credit_expiry;
 pub mod detect;
 pub mod drift;
 pub mod login;

@@ -41,7 +41,7 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
 #[test]
 fn grants_hold_the_roles_of_the_table() {
     let s = schema();
-    assert_eq!(s["version"], 30);
+    assert_eq!(s["version"], 31);
     let grants = s["grants"].as_array().unwrap();
     assert_eq!(grants.len(), 11);
     // The grant without a role: the reads and derivations of all kept OTs, no actions or functions.
@@ -127,7 +127,13 @@ fn grants_hold_the_roles_of_the_table() {
     );
     assert_eq!(
         strings(&held["deliver"]["functions"]),
-        ["sql_check_host", "sql_release_plans"]
+        [
+            "sql_check_host",
+            "sql_merge_clearance",
+            "sql_release_plans",
+            "sql_route_model",
+            "sql_stop_disposition"
+        ]
     );
     assert_eq!(
         held["watch"]["actions"],
@@ -136,16 +142,30 @@ fn grants_hold_the_roles_of_the_table() {
             "open_finding",
             "record_disposition",
             "reopen_finding",
-            "see_finding_again"
+            "see_finding_again",
+            "upsert_credit_pool"
         ])
     );
     assert_eq!(
         strings(&held["watch"]["functions"]),
-        ["sql_check_host", "sql_open_sessions"]
+        [
+            "sql_check_host",
+            "sql_merge_clearance",
+            "sql_open_sessions",
+            "sql_route_model",
+            "sql_stop_disposition"
+        ]
     );
     assert_eq!(
         strings(&held["dispatch"]["functions"]),
-        ["sql_check_host", "sql_open_sessions", "sql_unit_trace"]
+        [
+            "sql_check_host",
+            "sql_merge_clearance",
+            "sql_open_sessions",
+            "sql_route_model",
+            "sql_stop_disposition",
+            "sql_unit_trace"
+        ]
     );
     let dispatch_actions = strings(&held["dispatch"]["actions"]);
     assert!(
@@ -168,7 +188,15 @@ fn grants_hold_the_roles_of_the_table() {
     }
     assert_eq!(
         strings(&held["measure"]["functions"]),
-        ["cost", "flow", "sql_cost_by_role", "sql_unit_trace"]
+        [
+            "cost",
+            "flow",
+            "sql_cost_by_role",
+            "sql_merge_clearance",
+            "sql_route_model",
+            "sql_stop_disposition",
+            "sql_unit_trace"
+        ]
     );
     // Every action of a service role is an action type of the schema.
     for role in SERVICES {

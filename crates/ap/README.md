@@ -275,3 +275,7 @@ Every apply of `ap` names its role, and the work schema's grants give each role 
 ## Orchestrator
 
 `ap orchestrate <start|step|signal|emit|rule|tick|status> [--state-dir <dir>]`: `specs/ap/orchestrate.md`. Durable WAL-backed event orchestrator implementing Palantir Agent Stack sessions, DevCon 6 idempotent `step_run` replay deduplication and zero-compute `signal_wait`/`signal_recv` suspend/rehydrate, immutable L3 session-boundary affinity, Palantir Automate declarative rules (condition, cooldown, fallback), and Anthropic Always-On event inbox sweeps (`deploy/ap-orchestrate.service` and `deploy/ap-orchestrate.timer`).
+
+## Evolve
+
+`ap evolve --target <path> --goal <reduce_cost|improve_accuracy|reduce_latency> --suite <runner_path> [--candidate <path>] [--max-iterations <1..5>] [--record] [--store <path>]`: `specs/ap/evolve.md`. Bounded baseline-vs-candidate evaluation runner enforcing a 1..=5 iteration cap (`iteration_cap_exceeded`), emitting a structured JSON Proposal (`accept` or `reject`, never accepting an accuracy regression), and optionally recording the outcome to the work store via `record_eval_run` under role `measure`.
