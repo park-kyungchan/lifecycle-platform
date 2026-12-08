@@ -1,440 +1,509 @@
 {
- "models": {
-  "allowed": [
-   "gpt-6.2-sol",
-   "gemini-4-hydrogen-low",
-   "gemini-4-hydrogen-medium",
-   "gemini-4-hydrogen-high",
-   "gemini-4-neon-low",
-   "gemini-4-neon-medium",
-   "gemini-4-neon-high",
-   "gemini-4-argon-low",
-   "gemini-4-argon-medium",
-   "gemini-4-argon-high",
-   "gemini-4-carbon-low",
-   "gemini-4-carbon-medium",
-   "gemini-4-carbon-high"
-  ],
-  "never": [
-   "*-contributor"
-  ]
- },
- "accounts": {
-  "agy": [
-   "/root/.agy-template",
-   "/root/.agy-template-b"
-  ],
-  "agy/implementer": [
-   "/root/.agy-template",
-   "/root/.agy-template-b"
-  ],
-  "agy/fixer": [
-   "/root/.agy-template",
-   "/root/.agy-template-b"
-  ],
-  "agy/reviewer": [
-   "/root/.agy-template-b",
-   "/root/.agy-template"
-  ],
-  "agy/gemini-4-neon-high": [
-   "/root/.agy-template-b",
-   "/root/.agy-template"
-  ],
-  "codex": [
-   "/root/.codex-template"
-  ]
- },
- "repositories": {
-  "park-kyungchan/lifecycle-platform": {
-   "clone": "/root/workspace/platforms/lifecycle-platform"
-  },
-  "park-kyungchan/academy-platform": {
-   "clone": "/root/workspace/platforms/academy-platform"
-  },
-  "park-kyungchan/lifecycle-corpus": {
-   "clone": "/root/workspace/external/reference-docs"
-  }
- },
- "reviews": {
-  "runtime": "agy",
-  "model": "gemini-4-neon-high",
-  "effort": "high",
-  "account": "/root/.agy-template-b",
-  "permission_mode": "bypassPermissions",
-  "compact_window": 500000,
-  "compact_percent": 90,
-  "models": [
-   "gemini-4-neon-high",
-   "gpt-6.2-sol"
-  ],
-  "directory": "/var/lib/agent-platform/reviews",
-  "task": "workspace-strategy-reassessment-20261109"
- },
- "units": {
-  "directory": "/var/lib/agent-platform/units",
-  "timeouts": {
-   "implementer": 14400,
-   "verifier": 7200,
-   "fixer": 7200
-  },
-  "compact_window": 500000,
-  "compact_percent": 90,
-  "github": {
-   "lead_app": {
-    "id": 5863852,
-    "key": "/etc/agent-platform/credentials/kc-ap-lead.pem"
-   },
-   "stage_tokens": {
-    "park-kyungchan/lifecycle-platform": "/etc/agent-platform/credentials/stage-token-lifecycle-platform",
-    "park-kyungchan/academy-platform": "/etc/agent-platform/credentials/stage-token-academy-platform",
-    "park-kyungchan/lifecycle-corpus": "/etc/agent-platform/credentials/stage-token-lifecycle-corpus"
-   }
-  },
-  "approval": {
-   "contract": "verifier",
-   "guarded": [
-    "engine/**",
-    "ontology/**",
-    "deploy/**",
-    "host/**",
-    "etc/**",
-    "github/**",
-    "git/**",
-    ".github/**",
-    "ci/**",
-    "scripts/**",
-    "check",
-    "Cargo.toml",
-    "Cargo.lock",
-    "AGENTS.md",
-    "REVIEW.md",
-    "content/AGENTS.md",
-    "content/skills/**",
-    "content/runtime-references/**",
-    "crates/ap/src/deliver.rs",
-    "crates/ap/src/run.rs",
-    "crates/ap/src/run/**",
-    "crates/ap/src/door.rs",
-    "crates/ap/src/store.rs",
-    "crates/ap/src/unit/drive.rs",
-    "deployments/**"
-   ],
-   "sample": 5
-  }
- },
- "quota": {
-  "slice": "agents.slice",
-  "busy_limit": 90,
-  "margin": 5,
-  "floor": 60,
-  "ceiling": 120
- },
- "work": {
-  "slots": 4,
-  "slice": "agents.slice",
-  "prefix": "ap-unit"
- },
- "hosts": {
-  "pc": {
-   "ssh": "apcheck@ap-checks",
-   "work": "/home/apcheck/work/ap-checks",
-   "busy_load": 1.0,
-   "min_available_mb": 2560,
-   "stages": {
-    "ssh": "apstage@ap-stages",
-    "work": "/home/apstage/work/ap-stages"
-   }
-  }
- },
- "api": {
-  "key_file": "/etc/agent-platform/credentials/anthropic-api-key",
-  "stops_usd": {
-   "standard": 160,
-   "soak": 185
-  },
-  "day_cap_usd": 40,
-  "jobs": {
-   "drift": {
-    "cap_usd": 60,
-    "models": [
-     "claude-sonnet-5-5",
-     "claude-opus-5-5"
+  "models": {
+    "allowed": [
+      "gpt-6.2-sol",
+      "gemini-4-hydrogen-low",
+      "gemini-4-hydrogen-medium",
+      "gemini-4-hydrogen-high",
+      "gemini-4-neon-low",
+      "gemini-4-neon-medium",
+      "gemini-4-neon-high",
+      "gemini-4-argon-low",
+      "gemini-4-argon-medium",
+      "gemini-4-argon-high",
+      "gemini-4-carbon-low",
+      "gemini-4-carbon-medium",
+      "gemini-4-carbon-high",
+      "sonnet",
+      "haiku",
+      "gpt-6.1-terra"
     ],
-    "max_tokens": 8000,
-    "max_requests": 200
-   },
-   "merge-review": {
-    "cap_usd": 45,
-    "models": [
-     "claude-opus-5-5",
-     "claude-fable-5-2"
-    ],
-    "max_tokens": 8000,
-    "max_requests": 100
-   },
-   "mining": {
-    "cap_usd": 18,
-    "models": [
-     "claude-sonnet-5-5",
-     "claude-fable-5-2"
-    ],
-    "max_tokens": 8000,
-    "max_requests": 400
-   },
-   "evals": {
-    "cap_usd": 39,
-    "models": [
-     "claude-haiku-5-5",
-     "claude-sonnet-5-5",
-     "claude-opus-5-5",
-     "claude-fable-5-2"
-    ],
-    "max_tokens": 8000,
-    "max_requests": 300
-   }
-  }
- },
- "routing": {
-  "order": [
-   [
-    "agy",
-    "gemini-4-hydrogen-low"
-   ],
-   [
-    "agy",
-    "gemini-4-hydrogen-medium"
-   ],
-   [
-    "agy",
-    "gemini-4-hydrogen-high"
-   ],
-   [
-    "agy",
-    "gemini-4-neon-low"
-   ],
-   [
-    "agy",
-    "gemini-4-neon-medium"
-   ],
-   [
-    "agy",
-    "gemini-4-neon-high"
-   ],
-   [
-    "codex",
-    "gpt-6.2-sol"
-   ]
-  ],
-  "large_lines": 500,
-  "implementer_efforts": [
-   "low",
-   "medium",
-   "high"
-  ],
-  "map": {
-   "default": {
-    "small": {
-     "implementer": [
-      "agy",
-      "gemini-4-hydrogen-low"
-     ],
-     "verifier": [
-      "agy",
-      "gemini-4-neon-low"
-     ]
-    },
-    "large": {
-     "implementer": [
-      "agy",
-      "gemini-4-neon-low"
-     ],
-     "verifier": [
-      "agy",
-      "gemini-4-neon-low"
-     ]
-    }
-   },
-   "schema": {
-    "small": {
-     "implementer": [
-      "agy",
-      "gemini-4-hydrogen-low"
-     ],
-     "verifier": [
-      "agy",
-      "gemini-4-neon-low"
-     ]
-    },
-    "large": {
-     "implementer": [
-      "agy",
-      "gemini-4-neon-low"
-     ],
-     "verifier": [
-      "agy",
-      "gemini-4-neon-low"
-     ]
-    }
-   },
-   "instructions": {
-    "small": {
-     "implementer": [
-      "agy",
-      "gemini-4-hydrogen-low"
-     ],
-     "verifier": [
-      "agy",
-      "gemini-4-neon-low"
-     ]
-    },
-    "large": {
-     "implementer": [
-      "agy",
-      "gemini-4-neon-low"
-     ],
-     "verifier": [
-      "agy",
-      "gemini-4-neon-low"
-     ]
-    }
-   },
-   "removal": {
-    "small": {
-     "implementer": [
-      "agy",
-      "gemini-4-hydrogen-low"
-     ],
-     "verifier": [
-      "agy",
-      "gemini-4-neon-low"
-     ]
-    },
-    "large": {
-     "implementer": [
-      "agy",
-      "gemini-4-neon-low"
-     ],
-     "verifier": [
-      "agy",
-      "gemini-4-neon-low"
-     ]
-    }
-   },
-   "config": {
-    "small": {
-     "implementer": [
-      "agy",
-      "gemini-4-hydrogen-low"
-     ],
-     "verifier": [
-      "agy",
-      "gemini-4-neon-low"
-     ]
-    },
-    "large": {
-     "implementer": [
-      "agy",
-      "gemini-4-neon-low"
-     ],
-     "verifier": [
-      "agy",
-      "gemini-4-neon-low"
-     ]
-    }
-   },
-   "import": {
-    "small": {
-     "implementer": [
-      "agy",
-      "gemini-4-hydrogen-low"
-     ],
-     "verifier": [
-      "agy",
-      "gemini-4-neon-low"
-     ]
-    },
-    "large": {
-     "implementer": [
-      "agy",
-      "gemini-4-neon-low"
-     ],
-     "verifier": [
-      "agy",
-      "gemini-4-neon-low"
-     ]
-    }
-   },
-   "typescript": {
-    "small": {
-     "implementer": [
-      "agy",
-      "gemini-4-hydrogen-low"
-     ],
-     "verifier": [
-      "agy",
-      "gemini-4-neon-low"
-     ]
-    },
-    "large": {
-     "implementer": [
-      "agy",
-      "gemini-4-neon-low"
-     ],
-     "verifier": [
-      "agy",
-      "gemini-4-neon-low"
-     ]
-    }
-   },
-   "script": {
-    "small": {
-     "implementer": [
-      "agy",
-      "gemini-4-hydrogen-low"
-     ],
-     "verifier": [
-      "agy",
-      "gemini-4-neon-low"
-     ]
-    },
-    "large": {
-     "implementer": [
-      "agy",
-      "gemini-4-neon-low"
-     ],
-     "verifier": [
-      "agy",
-      "gemini-4-neon-low"
-     ]
-    }
-   },
-   "python": {
-    "small": {
-     "implementer": [
-      "agy",
-      "gemini-4-hydrogen-low"
-     ],
-     "verifier": [
-      "agy",
-      "gemini-4-neon-low"
-     ]
-    },
-    "large": {
-     "implementer": [
-      "agy",
-      "gemini-4-neon-low"
-     ],
-     "verifier": [
-      "agy",
-      "gemini-4-neon-low"
-     ]
-    }
-   }
+    "never": [
+      "*-contributor"
+    ]
   },
-  "bar": {
-   "rate": 0.34,
-   "window_days": 14,
-   "min_merged": 5
+  "accounts": {
+    "agy": [
+      "/root/.agy-template"
+    ],
+    "agy/implementer": [
+      "/root/.agy-template"
+    ],
+    "agy/fixer": [
+      "/root/.agy-template"
+    ],
+    "agy/reviewer": [
+      "/root/.agy-template"
+    ],
+    "agy/gemini-4-neon-high": [
+      "/root/.agy-template"
+    ],
+    "codex": [
+      "/root/.codex-template"
+    ],
+    "claude/sonnet": [
+      "/root/.claude"
+    ],
+    "claude/haiku": [
+      "/root/.claude"
+    ]
+  },
+  "repositories": {
+    "park-kyungchan/lifecycle-platform": {
+      "clone": "/root/workspace/platforms/lifecycle-platform"
+    },
+    "park-kyungchan/academy-platform": {
+      "clone": "/root/workspace/platforms/academy-platform"
+    },
+    "park-kyungchan/lifecycle-corpus": {
+      "clone": "/root/workspace/external/reference-docs"
+    }
+  },
+  "reviews": {
+    "runtime": "codex",
+    "model": "gpt-6.2-sol",
+    "effort": "high",
+    "account": "/root/.codex-template",
+    "permission_mode": "bypassPermissions",
+    "compact_window": 500000,
+    "compact_percent": 90,
+    "models": [
+      "gpt-6.2-sol",
+      "gemini-4-neon-high"
+    ],
+    "directory": "/var/lib/agent-platform/reviews",
+    "task": "workspace-strategy-reassessment-20261109"
+  },
+  "units": {
+    "directory": "/var/lib/agent-platform/units",
+    "timeouts": {
+      "implementer": 14400,
+      "verifier": 7200,
+      "fixer": 7200
+    },
+    "compact_window": 500000,
+    "compact_percent": 90,
+    "github": {
+      "lead_app": {
+        "id": 5863852,
+        "key": "/etc/agent-platform/credentials/kc-ap-lead.pem"
+      },
+      "stage_tokens": {
+        "park-kyungchan/lifecycle-platform": "/etc/agent-platform/credentials/stage-token-lifecycle-platform",
+        "park-kyungchan/academy-platform": "/etc/agent-platform/credentials/stage-token-academy-platform",
+        "park-kyungchan/lifecycle-corpus": "/etc/agent-platform/credentials/stage-token-lifecycle-corpus"
+      }
+    },
+    "approval": {
+      "contract": "verifier",
+      "guarded": [
+        "engine/**",
+        "ontology/**",
+        "deploy/**",
+        "host/**",
+        "etc/**",
+        "github/**",
+        "git/**",
+        ".github/**",
+        "ci/**",
+        "scripts/**",
+        "check",
+        "Cargo.toml",
+        "Cargo.lock",
+        "AGENTS.md",
+        "REVIEW.md",
+        "content/AGENTS.md",
+        "content/skills/**",
+        "content/runtime-references/**",
+        "crates/ap/src/deliver.rs",
+        "crates/ap/src/run.rs",
+        "crates/ap/src/run/**",
+        "crates/ap/src/door.rs",
+        "crates/ap/src/store.rs",
+        "crates/ap/src/unit/drive.rs",
+        "deployments/**"
+      ],
+      "sample": 5
+    }
+  },
+  "quota": {
+    "slice": "agents.slice",
+    "busy_limit": 90,
+    "margin": 5,
+    "floor": 60,
+    "ceiling": 120
+  },
+  "work": {
+    "slots": 4,
+    "slice": "agents.slice",
+    "prefix": "ap-unit"
+  },
+  "hosts": {
+    "pc": {
+      "ssh": "apcheck@ap-checks",
+      "work": "/home/apcheck/work/ap-checks",
+      "busy_load": 1.0,
+      "min_available_mb": 2560,
+      "stages": {
+        "ssh": "apstage@ap-stages",
+        "work": "/home/apstage/work/ap-stages"
+      }
+    }
+  },
+  "api": {
+    "key_file": "/etc/agent-platform/credentials/anthropic-api-key",
+    "stops_usd": {
+      "standard": 160,
+      "soak": 185
+    },
+    "day_cap_usd": 40,
+    "jobs": {
+      "drift": {
+        "cap_usd": 60,
+        "models": [
+          "claude-sonnet-5-5",
+          "claude-opus-5-5"
+        ],
+        "max_tokens": 8000,
+        "max_requests": 200
+      },
+      "merge-review": {
+        "cap_usd": 45,
+        "models": [
+          "claude-opus-5-5",
+          "claude-fable-5-2"
+        ],
+        "max_tokens": 8000,
+        "max_requests": 100
+      },
+      "mining": {
+        "cap_usd": 18,
+        "models": [
+          "claude-sonnet-5-5",
+          "claude-fable-5-2"
+        ],
+        "max_tokens": 8000,
+        "max_requests": 400
+      },
+      "evals": {
+        "cap_usd": 39,
+        "models": [
+          "claude-haiku-5-5",
+          "claude-sonnet-5-5",
+          "claude-opus-5-5",
+          "claude-fable-5-2"
+        ],
+        "max_tokens": 8000,
+        "max_requests": 300
+      }
+    }
+  },
+  "routing": {
+    "order": [
+      [
+        "agy",
+        "gemini-4-hydrogen-low"
+      ],
+      [
+        "agy",
+        "gemini-4-hydrogen-medium"
+      ],
+      [
+        "agy",
+        "gemini-4-hydrogen-high"
+      ],
+      [
+        "codex",
+        "gpt-6.1-terra"
+      ],
+      [
+        "agy",
+        "gemini-4-neon-low"
+      ],
+      [
+        "agy",
+        "gemini-4-neon-medium"
+      ],
+      [
+        "agy",
+        "gemini-4-neon-high"
+      ],
+      [
+        "codex",
+        "gpt-6.2-sol"
+      ]
+    ],
+    "large_lines": 500,
+    "implementer_efforts": [
+      "low",
+      "medium",
+      "high"
+    ],
+    "map": {
+      "default": {
+        "small": {
+          "implementer": [
+            "agy",
+            "gemini-4-hydrogen-low"
+          ],
+          "verifier": [
+            "agy",
+            "gemini-4-neon-low"
+          ]
+        },
+        "large": {
+          "implementer": [
+            "agy",
+            "gemini-4-neon-low"
+          ],
+          "verifier": [
+            "agy",
+            "gemini-4-neon-low"
+          ]
+        }
+      },
+      "schema": {
+        "small": {
+          "implementer": [
+            "agy",
+            "gemini-4-hydrogen-low"
+          ],
+          "verifier": [
+            "agy",
+            "gemini-4-neon-low"
+          ]
+        },
+        "large": {
+          "implementer": [
+            "agy",
+            "gemini-4-neon-low"
+          ],
+          "verifier": [
+            "agy",
+            "gemini-4-neon-low"
+          ]
+        }
+      },
+      "instructions": {
+        "small": {
+          "implementer": [
+            "agy",
+            "gemini-4-hydrogen-low"
+          ],
+          "verifier": [
+            "agy",
+            "gemini-4-neon-low"
+          ]
+        },
+        "large": {
+          "implementer": [
+            "agy",
+            "gemini-4-neon-low"
+          ],
+          "verifier": [
+            "agy",
+            "gemini-4-neon-low"
+          ]
+        }
+      },
+      "removal": {
+        "small": {
+          "implementer": [
+            "agy",
+            "gemini-4-hydrogen-low"
+          ],
+          "verifier": [
+            "agy",
+            "gemini-4-neon-low"
+          ]
+        },
+        "large": {
+          "implementer": [
+            "agy",
+            "gemini-4-neon-low"
+          ],
+          "verifier": [
+            "agy",
+            "gemini-4-neon-low"
+          ]
+        }
+      },
+      "config": {
+        "small": {
+          "implementer": [
+            "agy",
+            "gemini-4-hydrogen-low"
+          ],
+          "verifier": [
+            "agy",
+            "gemini-4-neon-low"
+          ]
+        },
+        "large": {
+          "implementer": [
+            "agy",
+            "gemini-4-neon-low"
+          ],
+          "verifier": [
+            "agy",
+            "gemini-4-neon-low"
+          ]
+        }
+      },
+      "import": {
+        "small": {
+          "implementer": [
+            "agy",
+            "gemini-4-hydrogen-low"
+          ],
+          "verifier": [
+            "agy",
+            "gemini-4-neon-low"
+          ]
+        },
+        "large": {
+          "implementer": [
+            "agy",
+            "gemini-4-neon-low"
+          ],
+          "verifier": [
+            "agy",
+            "gemini-4-neon-low"
+          ]
+        }
+      },
+      "typescript": {
+        "small": {
+          "implementer": [
+            "agy",
+            "gemini-4-hydrogen-low"
+          ],
+          "verifier": [
+            "agy",
+            "gemini-4-neon-low"
+          ]
+        },
+        "large": {
+          "implementer": [
+            "agy",
+            "gemini-4-neon-low"
+          ],
+          "verifier": [
+            "agy",
+            "gemini-4-neon-low"
+          ]
+        }
+      },
+      "script": {
+        "small": {
+          "implementer": [
+            "agy",
+            "gemini-4-hydrogen-low"
+          ],
+          "verifier": [
+            "agy",
+            "gemini-4-neon-low"
+          ]
+        },
+        "large": {
+          "implementer": [
+            "agy",
+            "gemini-4-neon-low"
+          ],
+          "verifier": [
+            "agy",
+            "gemini-4-neon-low"
+          ]
+        }
+      },
+      "python": {
+        "small": {
+          "implementer": [
+            "agy",
+            "gemini-4-hydrogen-low"
+          ],
+          "verifier": [
+            "agy",
+            "gemini-4-neon-low"
+          ]
+        },
+        "large": {
+          "implementer": [
+            "agy",
+            "gemini-4-neon-low"
+          ],
+          "verifier": [
+            "agy",
+            "gemini-4-neon-low"
+          ]
+        }
+      }
+    },
+    "bar": {
+      "rate": 0.34,
+      "window_days": 14,
+      "min_merged": 5
+    }
+  },
+  "writer": {
+    "runtime": "agy",
+    "model": "gemini-4-hydrogen-high",
+    "effort": "high",
+    "permission_mode": "bypassPermissions",
+    "timeout_seconds": 2400,
+    "small": {
+      "runtime": "agy",
+      "model": "gemini-4-hydrogen-high",
+      "effort": "high"
+    },
+    "large": {
+      "runtime": "agy",
+      "model": "gemini-4-neon-high",
+      "effort": "high"
+    }
+  },
+  "quota_routing": {
+    "min_remaining_percent": 12,
+    "tiers": {
+      "large": [
+        {
+          "runtime": "codex",
+          "model": "gpt-6.2-sol",
+          "effort": "high"
+        },
+        {
+          "runtime": "agy",
+          "model": "gemini-4-neon-high",
+          "effort": "high"
+        },
+        {
+          "runtime": "agy",
+          "model": "gemini-4-neon-low",
+          "effort": "low"
+        }
+      ],
+      "medium": [
+        {
+          "runtime": "codex",
+          "model": "gpt-6.1-terra",
+          "effort": "high"
+        },
+        {
+          "runtime": "agy",
+          "model": "gemini-4-hydrogen-high",
+          "effort": "high"
+        },
+        {
+          "runtime": "agy",
+          "model": "gemini-4-hydrogen-low",
+          "effort": "low"
+        },
+        {
+          "runtime": "claude",
+          "model": "sonnet",
+          "effort": "high"
+        }
+      ]
+    }
   }
- }
 }

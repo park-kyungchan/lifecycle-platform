@@ -1,6 +1,7 @@
-//! The detector `checks` of `ap watch` (`specs/ap/watch.md` R20, R23 to R25): GitHub main
-//! workflow conclusions, open Dependabot alerts and settings drift from `github/apply --check`.
-use super::{Read, Reading, Signal};
+//! The detector `checks` of `ap watch` (`specs/ap/watch.md` R20, R23 to R25, R37): GitHub main
+//! workflow conclusions, open Dependabot alerts, settings drift from `github/apply --check`, and
+//! stage-token expiry via `gh api --include /rate_limit`.
+use super::{Read, Reading, Signal, epoch, utc};
 use crate::host::{Reply, System};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,6 +10,8 @@ pub const GITHUB_APPLY: &str = "/root/workspace/platforms/lifecycle-platform/git
 pub const GITHUB_REPOSITORIES: &str =
     "/root/workspace/platforms/lifecycle-platform/github/repositories.json";
 const GH_MS: u64 = 30_000;
+const TOKEN_EXPIRY_WINDOW: u64 = 14 * 86_400;
+const PAT_PREFIX: &str = "github_pat_";
 
 fn github_apply(s: &impl System) -> String {
     s.platforms_root()
@@ -282,38 +285,283 @@ fn collect_settings(s: &mut impl System, out: &mut Vec<Signal>) -> Result<(), St
     Ok(())
 }
 
-/// `checks` (R20, R23 to R25): GitHub main workflow runs, open Dependabot alerts and settings.
-pub(crate) fn detect(s: &mut impl System, policy: &Result<Option<Value>, String>) -> Reading {
+/// Parse a `github-authentication-token-expiration` header value into UTC epoch seconds.
+/// Accepts RFC 3339 (`YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`) and GitHub's UTC header form
+/// (`YYYY-MM-DD HH:MM:SS UTC` or `YYYY-MM-DD HH:MM:SS ±HHMM`/`±HH:MM`).
+pub fn parse_token_expiry(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    let b = s.as_bytes();
+    if b.len() < 20 || !matches!(b[10], b'T' | b't' | b' ') {
+        return None;
+    }
+    let iso_base = format!("{}T{}Z", &s[..10], &s[11..19]);
+    let base_secs = i64::try_from(epoch(&iso_base)?).ok()?;
+    let mut rest = &s[19..];
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits = after_dot.bytes().take_while(|c| c.is_ascii_digit()).count();
+        if digits == 0 {
+            return None;
+        }
+        rest = &after_dot[digits..];
+    }
+    let offset_secs: i64 = if matches!(rest, "Z" | "z" | " UTC") {
+        0
+    } else {
+        let tz = rest.strip_prefix(' ').unwrap_or(rest);
+        let tb = tz.as_bytes();
+        let sign: i64 = match tb.first()? {
+            b'+' => 1,
+            b'-' => -1,
+            _ => return None,
+        };
+        let (hh_str, mm_str) = match tb.len() {
+            6 if tb[3] == b':' => (&tz[1..3], &tz[4..6]),
+            5 => (&tz[1..3], &tz[3..5]),
+            _ => return None,
+        };
+        if !hh_str.bytes().all(|c| c.is_ascii_digit())
+            || !mm_str.bytes().all(|c| c.is_ascii_digit())
+        {
+            return None;
+        }
+        let hh: i64 = hh_str.parse().ok()?;
+        let mm: i64 = mm_str.parse().ok()?;
+        if hh > 23 || mm > 59 {
+            return None;
+        }
+        sign * (hh * 3_600 + mm * 60)
+    };
+    u64::try_from(base_secs.checked_sub(offset_secs)?).ok()
+}
+
+/// Parse the HTTP status code and optional `github-authentication-token-expiration` header
+/// from the response header block of `gh api --include`.
+fn parse_http_response(stdout: &[u8]) -> Option<(u16, Option<String>)> {
+    let text = std::str::from_utf8(stdout).ok()?;
+    let mut rest = text;
+    loop {
+        let (head, tail) = if let Some((h, t)) = rest.split_once("\r\n\r\n") {
+            (h, Some(t))
+        } else if let Some((h, t)) = rest.split_once("\n\n") {
+            (h, Some(t))
+        } else {
+            (rest, None)
+        };
+        let mut lines = head.lines().map(|l| l.trim_end_matches('\r'));
+        let status_line = lines.next()?;
+        let after_http = status_line.strip_prefix("HTTP/")?;
+        let (_, after_ver) = after_http.split_once(' ')?;
+        let code_str = after_ver.split_whitespace().next()?;
+        if code_str.len() != 3 || !code_str.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let status: u16 = code_str.parse().ok()?;
+        // Skip interim 1xx or redirect blocks if another HTTP response header immediately follows.
+        if let Some(next) = tail
+            && next.starts_with("HTTP/")
+            && ((100..200).contains(&status) || (300..400).contains(&status))
+        {
+            rest = next;
+            continue;
+        }
+        let mut expiry = None;
+        for line in lines {
+            if let Some((name, val)) = line.split_once(':')
+                && name
+                    .trim()
+                    .eq_ignore_ascii_case("github-authentication-token-expiration")
+            {
+                expiry = Some(val.trim().to_owned());
+            }
+        }
+        return Some((status, expiry));
+    }
+}
+
+fn is_http_401(reply: &Reply) -> bool {
+    if let Some((401, _)) = parse_http_response(&reply.stdout) {
+        return true;
+    }
+    if let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&reply.bytes)
+        && obj.get("status").is_some_and(|v| v == "401" || v == 401)
+    {
+        return true;
+    }
+    let text = String::from_utf8_lossy(&reply.bytes);
+    text.contains("(HTTP 401)")
+        || text.starts_with("HTTP/2.0 401")
+        || text.starts_with("HTTP/2 401")
+        || text.starts_with("HTTP/1.1 401")
+}
+
+/// Read a stage token file in memory only, trimmed of one trailing newline (`specs/ap/unit-run.md` R41).
+/// Never returns token bytes in any error value.
+fn read_stage_token(s: &impl System, path: &str) -> Result<String, &'static str> {
+    let bytes = s.read(path).map_err(|_| "token_unreadable")?;
+    let trimmed = match bytes.strip_suffix(b"\n") {
+        Some(t) => t.strip_suffix(b"\r").unwrap_or(t),
+        None => &bytes[..],
+    };
+    let rest = trimmed.strip_prefix(PAT_PREFIX.as_bytes());
+    let valid = rest.is_some_and(|r| {
+        (1..=255).contains(&r.len()) && r.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+    });
+    if valid {
+        String::from_utf8(trimmed.to_vec()).map_err(|_| "token_invalid_form")
+    } else {
+        Err("token_invalid_form")
+    }
+}
+
+fn collect_token_expiry(
+    s: &mut impl System,
+    now: u64,
+    policy: &Value,
+    out: &mut Vec<Signal>,
+) -> Result<(), String> {
+    let Some(tokens_val) = policy
+        .get("units")
+        .and_then(|u| u.get("github"))
+        .and_then(|g| g.get("stage_tokens"))
+        .filter(|v| !v.is_null())
+    else {
+        return Ok(());
+    };
+    let tokens_obj = tokens_val
+        .as_object()
+        .ok_or_else(|| "policy units.github.stage_tokens is not an object".to_owned())?;
+    let mut entries: BTreeMap<&str, &str> = BTreeMap::new();
+    for (repo, path_val) in tokens_obj {
+        let path = path_val
+            .as_str()
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| format!("policy units.github.stage_tokens.{repo} is not a path"))?;
+        entries.insert(repo.as_str(), path);
+    }
+    let args: Vec<String> = ["api", "--include", "/rate_limit"]
+        .iter()
+        .map(|w| (*w).to_owned())
+        .collect();
+    for (repo, path) in entries {
+        let token = match read_stage_token(s, path) {
+            Ok(t) => t,
+            Err(status) => {
+                out.push(Signal::new(
+                    format!("token expiry {repo}"),
+                    "act",
+                    &format!("stage token file for {repo} is unusable ({status})"),
+                    format!("repository {repo}, status {status}"),
+                ));
+                continue;
+            }
+        };
+        let reply = s
+            .call_env("gh", &args, &Value::Null, GH_MS, &[("GH_TOKEN", &token)])
+            .map_err(|_| format!("gh api /rate_limit for {repo} could not run"));
+        drop(token);
+        let reply = reply?;
+        if !reply.success {
+            if is_http_401(&reply) {
+                out.push(Signal::new(
+                    format!("token expiry {repo}"),
+                    "act",
+                    &format!("stage token for {repo} was rejected (HTTP 401)"),
+                    format!("repository {repo}, status unauthorized"),
+                ));
+                continue;
+            }
+            return Err(format!("gh api /rate_limit for {repo} failed"));
+        }
+        let Some((status, header)) = parse_http_response(&reply.stdout) else {
+            return Err(format!(
+                "gh api /rate_limit for {repo}: unreadable HTTP response"
+            ));
+        };
+        if !(200..300).contains(&status) {
+            return Err(format!(
+                "gh api /rate_limit for {repo}: unexpected HTTP status {status}"
+            ));
+        }
+        let Some(raw_expiry) = header else {
+            out.push(Signal::new(
+                format!("token expiry {repo}"),
+                "act",
+                &format!("stage token expiry header absent for {repo}"),
+                format!("repository {repo}, status header_absent"),
+            ));
+            continue;
+        };
+        let Some(expires_at) = parse_token_expiry(&raw_expiry) else {
+            out.push(Signal::new(
+                format!("token expiry {repo}"),
+                "act",
+                &format!("stage token expiry header unparsable for {repo}"),
+                format!("repository {repo}, status header_unparsable"),
+            ));
+            continue;
+        };
+        if expires_at <= now {
+            let exp_utc = utc(expires_at);
+            out.push(Signal::new(
+                format!("token expiry {repo}"),
+                "act",
+                &format!("stage token for {repo} expired at {exp_utc}"),
+                format!("repository {repo}, status expired, expires_at {exp_utc}"),
+            ));
+        } else if expires_at.saturating_sub(now) <= TOKEN_EXPIRY_WINDOW {
+            let exp_utc = utc(expires_at);
+            out.push(Signal::new(
+                format!("token expiry {repo}"),
+                "act",
+                &format!("stage token for {repo} expires at {exp_utc} (within 14 days)"),
+                format!("repository {repo}, status expiring, expires_at {exp_utc}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `checks` (R20, R23 to R25, R37): GitHub main workflow runs, open Dependabot alerts, settings
+/// and stage-token expiry.
+pub(crate) fn detect(
+    s: &mut impl System,
+    now: u64,
+    policy: &Result<Option<Value>, String>,
+) -> Reading {
     let policy = match policy {
         Ok(Some(p)) => p,
         Ok(None) => {
             return Ok(Read {
                 signals: vec![],
-                unknown: vec!["main red".into(), "dependabot".into(), "settings".into()],
+                unknown: vec![
+                    "main red".into(),
+                    "dependabot".into(),
+                    "settings".into(),
+                    "token expiry".into(),
+                ],
                 state: None,
             });
         }
         Err(cause) => return Err(cause.clone()),
     };
-    let Some(repos_val) = policy.get("repositories") else {
-        return Ok(Read {
-            signals: vec![],
-            unknown: vec!["main red".into(), "dependabot".into(), "settings".into()],
-            state: None,
-        });
-    };
-    let repos_map = repos_val
-        .as_object()
-        .ok_or_else(|| "policy repositories is not an object".to_owned())?;
-    let repos: BTreeSet<String> = repos_map.keys().cloned().collect();
-    let vuln_enabled = vuln_alert_repos(s)?;
     let mut r = Read::default();
-    for repo in &repos {
-        collect_main_red(s, repo, &mut r.signals)?;
-        if vuln_enabled.contains(repo) {
-            collect_dependabot(s, repo, &mut r.signals)?;
+    if let Some(repos_val) = policy.get("repositories") {
+        let repos_map = repos_val
+            .as_object()
+            .ok_or_else(|| "policy repositories is not an object".to_owned())?;
+        let repos: BTreeSet<String> = repos_map.keys().cloned().collect();
+        let vuln_enabled = vuln_alert_repos(s)?;
+        for repo in &repos {
+            collect_main_red(s, repo, &mut r.signals)?;
+            if vuln_enabled.contains(repo) {
+                collect_dependabot(s, repo, &mut r.signals)?;
+            }
         }
+        collect_settings(s, &mut r.signals)?;
+    } else {
+        r.unknown
+            .extend(["main red".into(), "dependabot".into(), "settings".into()]);
     }
-    collect_settings(s, &mut r.signals)?;
+    collect_token_expiry(s, now, policy, &mut r.signals)?;
     Ok(r)
 }

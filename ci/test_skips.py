@@ -306,6 +306,17 @@ class CheckSkips(unittest.TestCase):
         self.assertEqual(lines[-2:], ["check: skipped earlier", "check: ok (content)"])
         self.assertFalse(kept.exists())
 
+    # spec: specs/ap/check.md#R22
+    def test_check_python_runs_python_steps_without_shell_steps_or_lock(self):
+        # Shell steps fail if invoked; ./check python must not run them or wait on a held lock.
+        (self.repo / "scripts" / "test-install-content.sh").write_text("exit 99\n")
+        lock = self.root / "build.lock"
+        lock.write_text("")
+        code, lines = self.run_check({"HOST_CARGO_LOCK": str(lock)}, mode="python")
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(lines[-2:], ["check: skipped second first", "check: ok (python)"])
+        self.assertEqual(list(self.tmp.iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()
