@@ -933,7 +933,7 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
     }
     // Multi-provider accounts: agy, codex, and claude/sonnet + claude/haiku.
     let accounts = p["accounts"].as_object().expect("accounts is an object");
-    let agy_tpl = json!(["/root/.agy-template"]);
+    let agy_tpl = json!(["/root/.agy-template-c"]);
     for key in [
         "agy",
         "agy/implementer",
