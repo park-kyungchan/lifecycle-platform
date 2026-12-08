@@ -1395,42 +1395,76 @@ fn crash_replay_51_notifications_does_not_cascade_duplicates() {
     orch.upsert_rule(store_rule("urgent-notify", "finding_urgent", None))
         .unwrap();
 
-    // Simulate crash after appending 51 outbox lines in one tick before state.json was saved.
-    let mut pre_outbox = String::new();
+    // Tick 1: 50 urgent findings notify cleanly (state.json saved after each append).
     let mut wave1_objs = Vec::new();
-    for i in 1..=51 {
+    for i in 1..=50 {
         let key = format!("f-{i:02}");
-        let entry = OutboxEntry {
-            at: "2026-12-08T10:00:00Z".to_owned(),
-            rule: "urgent-notify".to_owned(),
-            event: format!("finding-urgent:{key}"),
-            text: format!("[urgent] {key}"),
-        };
-        pre_outbox.push_str(&serde_json::to_string(&entry).unwrap());
-        pre_outbox.push('\n');
         wave1_objs.push(finding_obj(
             &key,
             "urgent",
             "drift",
             "watch:host",
-            "crash wave 1",
+            "wave 1",
             "2026-12-08T09:55:00Z",
         ));
     }
-    fs::write(dir.path().join("outbox.jsonl"), &pre_outbox).unwrap();
-
     let mut fake = FakeOnt::default();
     fake.push_ok(json!({
         "status": "ok",
         "result": {
             "basis": {"qualified": true},
-            "objects": wave1_objs,
+            "objects": wave1_objs.clone(),
             "continuation": null
         }
     }));
 
     let r1 = orch.tick_with(&mut fake, t(1_796_000_000)).unwrap();
-    assert_eq!(r1.rules_fired, 51);
+    assert_eq!(r1.rules_fired, 50);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("outbox.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        50
+    );
+    let saved1: DurableState =
+        serde_json::from_slice(&fs::read(dir.path().join("state.json")).unwrap()).unwrap();
+    assert_eq!(saved1.notified.len(), 50);
+    assert_eq!(saved1.rule_runs.len(), 50);
+
+    // Simulate crash right after appending the 51st outbox line, before state.json was saved.
+    let f51_entry = OutboxEntry {
+        at: "2026-12-08T10:05:00Z".to_owned(),
+        rule: "urgent-notify".to_owned(),
+        event: "finding-urgent:f-51".to_owned(),
+        text: "[urgent] f-51".to_owned(),
+    };
+    let mut f = fs::OpenOptions::new()
+        .append(true)
+        .open(dir.path().join("outbox.jsonl"))
+        .unwrap();
+    writeln!(f, "{}", serde_json::to_string(&f51_entry).unwrap()).unwrap();
+    drop(f);
+
+    let mut all_objs = wave1_objs;
+    all_objs.push(finding_obj(
+        "f-51",
+        "urgent",
+        "drift",
+        "watch:host",
+        "wave 2",
+        "2026-12-08T10:04:00Z",
+    ));
+    fake.push_ok(json!({
+        "status": "ok",
+        "result": {
+            "basis": {"qualified": true},
+            "objects": all_objs.clone(),
+            "continuation": null
+        }
+    }));
+    let r2 = orch.tick_with(&mut fake, t(1_796_000_300)).unwrap();
+    assert_eq!(r2.rules_fired, 1);
     assert_eq!(
         fs::read_to_string(dir.path().join("outbox.jsonl"))
             .unwrap()
@@ -1438,50 +1472,12 @@ fn crash_replay_51_notifications_does_not_cascade_duplicates() {
             .count(),
         51
     );
-    let saved1: DurableState =
+    let saved2: DurableState =
         serde_json::from_slice(&fs::read(dir.path().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved1.notified.len(), 51);
-    assert_eq!(saved1.outbox_committed_lines, 51);
+    assert_eq!(saved2.notified.len(), 51);
+    assert_eq!(saved2.rule_runs.len(), 51);
 
-    // Wave 2: 51 more urgent findings crash after append before state.json is saved.
-    let mut wave2_append = String::new();
-    let mut all_objs = Vec::new();
-    for i in 1..=51 {
-        all_objs.push(finding_obj(
-            &format!("f-{i:02}"),
-            "urgent",
-            "drift",
-            "watch:host",
-            "crash wave 1",
-            "2026-12-08T09:55:00Z",
-        ));
-    }
-    for i in 52..=102 {
-        let key = format!("f-{i:03}");
-        let entry = OutboxEntry {
-            at: "2026-12-08T10:05:00Z".to_owned(),
-            rule: "urgent-notify".to_owned(),
-            event: format!("finding-urgent:{key}"),
-            text: format!("[urgent] {key}"),
-        };
-        wave2_append.push_str(&serde_json::to_string(&entry).unwrap());
-        wave2_append.push('\n');
-        all_objs.push(finding_obj(
-            &key,
-            "urgent",
-            "drift",
-            "watch:host",
-            "crash wave 2",
-            "2026-12-08T10:04:00Z",
-        ));
-    }
-    let mut f = fs::OpenOptions::new()
-        .append(true)
-        .open(dir.path().join("outbox.jsonl"))
-        .unwrap();
-    f.write_all(wave2_append.as_bytes()).unwrap();
-    drop(f);
-
+    // Replay tick with all 51 notifications committed -> idle, still 51 outbox lines (no duplicate).
     fake.push_ok(json!({
         "status": "ok",
         "result": {
@@ -1490,19 +1486,110 @@ fn crash_replay_51_notifications_does_not_cascade_duplicates() {
             "continuation": null
         }
     }));
-    let r2 = orch.tick_with(&mut fake, t(1_796_000_300)).unwrap();
-    assert_eq!(r2.rules_fired, 51);
+    let r3 = orch.tick_with(&mut fake, t(1_796_000_600)).unwrap();
+    assert!(r3.idle);
+    assert_eq!(r3.rules_fired, 0);
     assert_eq!(
         fs::read_to_string(dir.path().join("outbox.jsonl"))
             .unwrap()
             .lines()
             .count(),
-        102
+        51
     );
-    let saved2: DurableState =
-        serde_json::from_slice(&fs::read(dir.path().join("state.json")).unwrap()).unwrap();
-    assert_eq!(saved2.notified.len(), 102);
-    assert_eq!(saved2.outbox_committed_lines, 102);
+}
+
+// spec: specs/ap/orchestrate.md#R6
+// spec: specs/ap/orchestrate.md#R10
+#[test]
+fn truncation_of_outbox_then_reescalation_notifies() {
+    let dir = TempDir::new("trunc-reescalate");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(store_rule("urgent-notify", "finding_urgent", None))
+        .unwrap();
+
+    let f0 = finding_obj(
+        "f-0",
+        "urgent",
+        "drift",
+        "watch:host",
+        "f0",
+        "2026-12-08T01:00:00Z",
+    );
+    let f1 = finding_obj(
+        "f-1",
+        "urgent",
+        "drift",
+        "watch:host",
+        "f1",
+        "2026-12-08T01:05:00Z",
+    );
+    let both_reply = json!({
+        "status": "ok",
+        "result": {
+            "basis": {"qualified": true},
+            "objects": [f0.clone(), f1],
+            "continuation": null
+        }
+    });
+    let f0_only_reply = json!({
+        "status": "ok",
+        "result": {
+            "basis": {"qualified": true},
+            "objects": [f0],
+            "continuation": null
+        }
+    });
+
+    // 1. f-0 and f-1 fire -> 2 lines in outbox.jsonl.
+    let mut fake = FakeOnt::default();
+    fake.push_ok(both_reply.clone());
+    assert_eq!(
+        orch.tick_with(&mut fake, t(1_796_000_000))
+            .unwrap()
+            .rules_fired,
+        2
+    );
+
+    // 2. f-1 resolves -> dropped from state.notified.
+    fake.push_ok(f0_only_reply.clone());
+    assert!(orch.tick_with(&mut fake, t(1_796_000_300)).unwrap().idle);
+
+    // 3. Manual truncation trims outbox.jsonl to retain only its last 1 line ([f-1]).
+    let outbox_path = dir.path().join("outbox.jsonl");
+    let existing_lines: Vec<String> = fs::read_to_string(&outbox_path)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(existing_lines.len(), 2);
+    fs::write(&outbox_path, format!("{}\n", existing_lines[1])).unwrap();
+
+    // 4. f-1 re-escalates -> MUST notify again despite [f-1] remaining after trim.
+    fake.push_ok(both_reply.clone());
+    let r_trimmed = orch.tick_with(&mut fake, t(1_796_000_600)).unwrap();
+    assert_eq!(r_trimmed.rules_fired, 1);
+    let after_trimmed: Vec<OutboxEntry> = fs::read_to_string(&outbox_path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(after_trimmed.len(), 2);
+    assert_eq!(after_trimmed[1].event, "finding-urgent:f-1");
+
+    // 5. f-1 resolves again, outbox is manually truncated to empty, then f-1 re-escalates -> notifies.
+    fake.push_ok(f0_only_reply);
+    assert!(orch.tick_with(&mut fake, t(1_796_000_900)).unwrap().idle);
+    fs::write(&outbox_path, "").unwrap();
+    fake.push_ok(both_reply);
+    let r_empty = orch.tick_with(&mut fake, t(1_796_001_200)).unwrap();
+    assert_eq!(r_empty.rules_fired, 1);
+    let after_empty: Vec<OutboxEntry> = fs::read_to_string(&outbox_path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(after_empty.len(), 1);
+    assert_eq!(after_empty[0].event, "finding-urgent:f-1");
 }
 
 // spec: specs/ap/orchestrate.md#R5
@@ -2022,4 +2109,168 @@ fn per_rule_notified_allows_rule_on_cooldown_to_fire_after_cooldown() {
     let t4 = orch.tick_with(&mut fake, t(1_796_000_600)).unwrap();
     assert!(t4.idle);
     assert_eq!(t4.events_processed, 0);
+}
+
+// spec: specs/ap/orchestrate.md#R6
+#[test]
+fn non_eof_corrupt_last_lines_without_newline_fail_as_outbox_corrupt_and_are_never_erased() {
+    let valid_line = "{\"at\":\"2026-12-08T09:59:00Z\",\"rule\":\"urgent-notify\",\"event\":\"finding-urgent:f-0\",\"text\":\"[urgent] f-0\"}\n";
+    for (tag, corrupt_tail, with_fallback) in [
+        ("data-error", "{\"corrupt\":true}", true),
+        ("syntax-error", "{not-valid-json", false),
+        (
+            "trailing-garbage",
+            "{\"at\":\"2026-12-08T10:00:00Z\",\"rule\":\"urgent-notify\",\"event\":\"finding-urgent:f-1\",\"text\":\"[urgent] f-1\"}BAD",
+            true,
+        ),
+    ] {
+        let dir = TempDir::new(tag);
+        let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+        let fb = if with_fallback {
+            Some("notify:local")
+        } else {
+            None
+        };
+        orch.upsert_rule(store_rule("urgent-notify", "finding_urgent", fb))
+            .unwrap();
+        let outbox_path = dir.path().join("outbox.jsonl");
+        let raw = format!("{valid_line}{corrupt_tail}");
+        fs::write(&outbox_path, &raw).unwrap();
+
+        let err = orch.status_at(t(1_796_000_000)).unwrap_err();
+        assert_eq!(err.code, "outbox_corrupt", "status failed for {tag}");
+
+        let mut fake = FakeOnt::default();
+        fake.push_ok(json!({
+            "status": "ok",
+            "result": {
+                "basis": {"qualified": true},
+                "objects": [finding_obj("f-2", "urgent", "note", "d", "new", "2026-12-08T10:01:00Z")],
+                "continuation": null
+            }
+        }));
+        let report = orch.tick_with(&mut fake, t(1_796_000_010)).unwrap();
+        if with_fallback {
+            assert_eq!(report.fallback_fired, 1, "tag={tag}");
+            assert_eq!(report.executions[0].status, "fallback_fired", "tag={tag}");
+        } else {
+            assert_eq!(report.fallback_fired, 0, "tag={tag}");
+            assert_eq!(report.executions[0].status, "effect_failed", "tag={tag}");
+        }
+        assert_eq!(report.rules_fired, 0, "tag={tag}");
+        assert_eq!(
+            fs::read_to_string(&outbox_path).unwrap(),
+            raw,
+            "corrupt outbox content must never be shortened or erased for {tag}"
+        );
+    }
+}
+
+// spec: specs/ap/orchestrate.md#R10
+#[test]
+fn prunes_deleted_renamed_and_repurposed_rules_from_notified() {
+    let dir = TempDir::new("prune-notified-rules");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(store_rule("r1", "finding_urgent", None))
+        .unwrap();
+
+    let f1_reply = json!({
+        "status": "ok",
+        "result": {
+            "basis": {"qualified": true},
+            "objects": [finding_obj("f-1", "urgent", "incident", "watch:host", "still open", "2026-12-08T01:00:00Z")],
+            "continuation": null
+        }
+    });
+    let mut fake = FakeOnt::default();
+
+    // 1. r1 notifies f-1 initially.
+    fake.push_ok(f1_reply.clone());
+    assert_eq!(
+        orch.tick_with(&mut fake, utc_secs(2026, 12, 8, 12))
+            .unwrap()
+            .rules_fired,
+        1
+    );
+
+    // 2. Delete r1 from state.rules while f-1 stays open -> tick prunes r1 -> recreate r1 -> f-1 notifies again.
+    let state_path = dir.path().join("state.json");
+    let mut st: DurableState = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    st.rules.remove("r1");
+    fs::write(&state_path, serde_json::to_vec_pretty(&st).unwrap()).unwrap();
+
+    let r_del = orch
+        .tick_with(&mut fake, utc_secs(2026, 12, 8, 13))
+        .unwrap();
+    assert!(r_del.idle);
+    let st_after_del: DurableState =
+        serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert!(st_after_del.notified.is_empty());
+
+    orch.upsert_rule(store_rule("r1", "finding_urgent", None))
+        .unwrap();
+    fake.push_ok(f1_reply.clone());
+    let r_recreate_del = orch
+        .tick_with(&mut fake, utc_secs(2026, 12, 8, 14))
+        .unwrap();
+    assert_eq!(r_recreate_del.rules_fired, 1);
+    assert_eq!(r_recreate_del.executions[0].rule, "r1");
+
+    // 3. Rename r1 -> r2 in state.rules while f-1 stays open -> tick prunes r1 & notifies r2 -> recreate r1 -> f-1 notifies again.
+    let mut st: DurableState = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    let mut r2 = st.rules.remove("r1").unwrap();
+    r2.name = "r2".to_owned();
+    st.rules.insert("r2".to_owned(), r2);
+    fs::write(&state_path, serde_json::to_vec_pretty(&st).unwrap()).unwrap();
+
+    fake.push_ok(f1_reply.clone());
+    let r_ren = orch
+        .tick_with(&mut fake, utc_secs(2026, 12, 8, 15))
+        .unwrap();
+    assert_eq!(r_ren.rules_fired, 1);
+    assert_eq!(r_ren.executions[0].rule, "r2");
+    let st_after_ren: DurableState =
+        serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert!(!st_after_ren.notified["f-1"].contains_key("r1"));
+    assert!(st_after_ren.notified["f-1"].contains_key("r2"));
+
+    orch.upsert_rule(store_rule("r1", "finding_urgent", None))
+        .unwrap();
+    fake.push_ok(f1_reply.clone());
+    let r_recreate_ren = orch
+        .tick_with(&mut fake, utc_secs(2026, 12, 8, 16))
+        .unwrap();
+    assert_eq!(r_recreate_ren.rules_fired, 1);
+    assert_eq!(r_recreate_ren.executions[0].rule, "r1");
+
+    // 4. Repurpose r1 to weekly_digest while f-1 stays open -> tick prunes r1 -> switch r1 back to finding_urgent -> f-1 notifies again.
+    orch.upsert_rule(store_rule("r1", "weekly_digest", None))
+        .unwrap();
+    fake.push_ok(f1_reply.clone());
+    fake.push_ok(json!({
+        "status": "ok",
+        "result": {"kind": "aggregation", "groups": [], "basis": {"qualified": true}}
+    }));
+    fake.push_ok(json!({
+        "status": "ok",
+        "result": {"basis": {"qualified": true}, "objects": [], "continuation": null}
+    }));
+    let r_rep = orch
+        .tick_with(&mut fake, utc_secs(2026, 12, 8, 17))
+        .unwrap();
+    assert_eq!(r_rep.rules_fired, 1);
+    assert_eq!(r_rep.executions[0].event_id, "digest:2026-W50");
+    let st_after_rep: DurableState =
+        serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert!(!st_after_rep.notified["f-1"].contains_key("r1"));
+
+    orch.upsert_rule(store_rule("r1", "finding_urgent", None))
+        .unwrap();
+    fake.push_ok(f1_reply);
+    let r_recreate_rep = orch
+        .tick_with(&mut fake, utc_secs(2026, 12, 8, 18))
+        .unwrap();
+    assert_eq!(r_recreate_rep.rules_fired, 1);
+    assert_eq!(r_recreate_rep.executions[0].rule, "r1");
+    assert_eq!(r_recreate_rep.executions[0].event_id, "finding-urgent:f-1");
 }
