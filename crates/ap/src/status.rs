@@ -55,6 +55,8 @@ pub enum Call {
     /// `--brief` without an intent, with `--directory <path>` or without: the block of each open intent of
     /// that directory, or of the working directory.
     Open(Option<String>),
+    /// `--sql-brief`: deterministic pre-turn context packet from `sql_work_brief` + `sql_route_model`.
+    SqlBrief,
 }
 pub struct Args {
     pub store: Option<String>,
@@ -69,7 +71,7 @@ pub fn parse(argv: &[OsString]) -> Result<Args, Failure> {
     let usage = || error("usage", "args");
     let (mut store, mut text, mut term, mut key) = (None, false, None, None);
     let (mut wait, mut timeout, mut indicators) = (None, None, false);
-    let (mut brief, mut requests, mut directory) = (None, false, None);
+    let (mut brief, mut requests, mut directory, mut sql_brief) = (None, false, None, false);
     let plain = |k: &str| {
         !k.starts_with('-') && (1..=512).contains(&k.len()) && !k.chars().any(char::is_control)
     };
@@ -95,6 +97,7 @@ pub fn parse(argv: &[OsString]) -> Result<Args, Failure> {
                 );
             }
             "--indicators" if !indicators => indicators = true,
+            "--sql-brief" if !sql_brief => sql_brief = true,
             "--requests" if !requests => requests = true,
             "--brief" if brief.is_none() => {
                 let named = it.next_if(|a| !a.is_some_and(|a| a.starts_with('-')));
@@ -123,21 +126,26 @@ pub fn parse(argv: &[OsString]) -> Result<Args, Failure> {
     if directory.is_some() && brief.is_none() {
         return Err(usage());
     }
-    let call = match (term, key, wait, timeout, indicators, brief, requests) {
-        (None, None, None, None, false, None, false) => Call::Overview,
-        (None, Some(k), None, None, false, None, false) => Call::Key(k),
-        (None, Some(k), None, None, false, None, true) => Call::KeyAll(k),
-        (Some(w), None, None, None, false, None, false) => Call::Term(w),
-        (None, None, Some(i), t, false, None, false) if !text => {
+    let call = match (
+        term, key, wait, timeout, indicators, brief, requests, sql_brief,
+    ) {
+        (None, None, None, None, false, None, false, false) => Call::Overview,
+        (None, Some(k), None, None, false, None, false, false) => Call::Key(k),
+        (None, Some(k), None, None, false, None, true, false) => Call::KeyAll(k),
+        (Some(w), None, None, None, false, None, false, false) => Call::Term(w),
+        (None, None, Some(i), t, false, None, false, false) if !text => {
             Call::Wait(i.to_owned(), t.unwrap_or(14_400))
         }
-        (None, k, None, None, true, None, false) => Call::Indicators(k),
-        (None, None, None, None, false, Some(Some(i)), false) if !text && directory.is_none() => {
+        (None, k, None, None, true, None, false, false) => Call::Indicators(k),
+        (None, None, None, None, false, Some(Some(i)), false, false)
+            if !text && directory.is_none() =>
+        {
             Call::Brief(i.to_owned())
         }
-        (None, None, None, None, false, Some(None), false) if !text => {
+        (None, None, None, None, false, Some(None), false, false) if !text => {
             Call::Open(directory.map(str::to_owned))
         }
+        (None, None, None, None, false, None, false, true) => Call::SqlBrief,
         _ => return Err(usage()),
     };
     Ok(Args { store, text, call })
@@ -1099,7 +1107,40 @@ fn dispatch(
         Call::Term(word) => term(s, store, word),
         Call::Wait(intent, timeout) => wait(s, store, intent, *timeout, remote),
         Call::Indicators(intent) => indicators(s, store, intent.as_deref()),
+        Call::SqlBrief => sql_brief(s, store),
     }
+}
+
+/// Deterministic fast pre-turn context packet (R58): two SQL function calls, zero writes.
+fn sql_brief(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure> {
+    let intents =
+        store::function_with_default_role(s, store, "sql_work_brief", &json!({}), "watch")?;
+    let routes = store::function_with_default_role(
+        s,
+        store,
+        "sql_route_model",
+        &json!({"risk_tier": "high"}),
+        "watch",
+    )?;
+    let first_intent = intents.as_array().and_then(|rows| rows.first());
+    let active_holds = first_intent
+        .and_then(|row| row["active_holds"].as_u64())
+        .unwrap_or(0);
+    let open_findings = first_intent
+        .and_then(|row| row["open_findings"].as_u64())
+        .unwrap_or(0);
+    let top_pool = routes
+        .as_array()
+        .and_then(|rows| rows.first())
+        .cloned()
+        .unwrap_or(Value::Null);
+    Ok(json!({
+        "intents": intents,
+        "active_holds": active_holds,
+        "open_findings": open_findings,
+        "top_pool": top_pool,
+        "routes": routes,
+    }))
 }
 
 pub fn execute(s: &mut impl System, store: Option<&str>, call: &Call) -> Result<Value, Failure> {
@@ -1807,6 +1848,49 @@ fn indicators_text(v: &Value) -> String {
     let m = &v["summary"];
     out + &format!("summary {} units {}\n", g(&m["count"]), median_tail(m))
 }
+/// Compact deterministic plain-text pre-turn context packet for `--sql-brief --text` (R58).
+fn sql_brief_text(v: &Value) -> String {
+    let intents = v["intents"].as_array().map_or(&[][..], Vec::as_slice);
+    let routes = v["routes"].as_array().map_or(&[][..], Vec::as_slice);
+    let top_pool = if v["top_pool"].is_object() {
+        format!(
+            "{} ({}, {}%)",
+            one(text(&v["top_pool"]["pool_key"])),
+            one(text(&v["top_pool"]["recommended_tier"])),
+            cell(&v["top_pool"]["remaining_pct"])
+        )
+    } else {
+        "none".to_owned()
+    };
+    let mut out = format!(
+        "sql-brief intents={} active_holds={} open_findings={} top_pool={top_pool}\n",
+        intents.len(),
+        cell(&v["active_holds"]),
+        cell(&v["open_findings"]),
+    );
+    for row in intents {
+        out.push_str(&format!(
+            "intent {} [{}] merged={} draft={} owing_use={}: {}\n",
+            one(text(&row["intent_key"])),
+            one(text(&row["status"])),
+            cell(&row["units_merged"]),
+            cell(&row["units_draft"]),
+            cell(&row["units_owing_use"]),
+            one(text(&row["outcome"])),
+        ));
+    }
+    for route in routes {
+        out.push_str(&format!(
+            "route {} rank={} tier={} pct={} reason={}\n",
+            one(text(&route["pool_key"])),
+            cell(&route["tier_rank"]),
+            one(text(&route["recommended_tier"])),
+            cell(&route["remaining_pct"]),
+            one(text(&route["route_reason"])),
+        ));
+    }
+    out
+}
 /// The plain lines of an answer.
 pub fn text_of(call: &Call, v: &Value) -> String {
     match call {
@@ -1817,6 +1901,7 @@ pub fn text_of(call: &Call, v: &Value) -> String {
             let lines = v["brief"].as_array().into_iter().flatten();
             lines.map(|l| format!("{}\n", text(l))).collect()
         }
+        Call::SqlBrief => sql_brief_text(v),
         Call::Key(_) | Call::KeyAll(_) => {
             let mut out = String::new();
             labelled(v, 0, &mut out);

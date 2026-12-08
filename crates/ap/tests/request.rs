@@ -61,6 +61,8 @@ struct F {
     reads: std::cell::Cell<usize>,
     /// The port's wall clock: fixed, and no later than the store's `NOW`.
     wall: std::time::SystemTime,
+    /// Controlled environment variables for the fake host.
+    env: Vec<(String, String)>,
 }
 /// The bound of `Host::call`: an answer over 1 MiB is `process_failed`.
 const LIMIT: usize = 1_048_576;
@@ -101,6 +103,7 @@ impl F {
             reads: std::cell::Cell::new(0),
             wall: std::time::UNIX_EPOCH
                 + std::time::Duration::from_secs(ap::watch::epoch(NOW).unwrap()),
+            env: vec![],
         };
         f.files.insert(PATH.into(), RECORD.to_vec());
         for (key, status) in [("open", "draft"), ("met", "met"), ("gone", "retired")] {
@@ -366,6 +369,9 @@ impl System for F {
     }
     fn wall(&self) -> std::time::SystemTime {
         self.wall
+    }
+    fn environment(&self) -> Vec<(String, String)> {
+        self.env.clone()
     }
 }
 fn rec() -> Value {
@@ -2887,4 +2893,78 @@ fn r30_antigravity_transcript_verified_and_dual_hooks_with_dedup() {
         (status, String::from_utf8(stdout).unwrap(), stderr),
         (Some(0), "{}\n".to_owned(), vec![])
     );
+}
+
+// spec: specs/ap/request.md#R31
+#[test]
+fn r31_ap_request_skip_silently_exits_zero_in_hook_mode_only() {
+    let mut f = F::new();
+    f.env.push(("AP_REQUEST_SKIP".into(), "1".into()));
+
+    let payloads = [
+        json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "s-skip",
+            "transcript_path": PATH,
+            "cwd": "/w/work/edu-lessons",
+            "prompt": "do not record in skipped directory"
+        }),
+        json!({
+            "hook_event_name": "Stop",
+            "session_id": "s-skip",
+            "stop_hook_active": false
+        }),
+        json!({
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-skip",
+            "lastUserInput": "do not record in skipped directory",
+            "cwd": "/w/work/edu-lessons"
+        }),
+        json!({
+            "hookEventName": "Stop",
+            "conversationId": "conv-skip",
+            "continuationActive": false
+        }),
+    ];
+    for p in &payloads {
+        assert!(is_hook(p));
+        assert!(hook(&mut f, None, p).is_none(), "{p}");
+    }
+    assert_eq!(
+        f.calls.len(),
+        0,
+        "AP_REQUEST_SKIP=1 must make zero store calls"
+    );
+    assert_eq!(
+        f.reads.get(),
+        0,
+        "AP_REQUEST_SKIP=1 must make zero file reads"
+    );
+
+    // Explicit `op` CLI forms are unaffected by AP_REQUEST_SKIP=1.
+    let v = run(&mut f, &rec());
+    assert_eq!(v["record"], "applied");
+    assert_eq!(f.writes(), 1);
+
+    // Real CLI binary with AP_REQUEST_SKIP=1 exits 0 with zero stdout and zero stderr.
+    use std::io::Write;
+    for p in &payloads {
+        let bytes = serde_json::to_vec(p).unwrap();
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ap"))
+            .arg("request")
+            .env("PATH", "/nonexistent")
+            .env("AP_REQUEST_SKIP", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(&bytes);
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(
+            (out.status.code(), out.stdout, out.stderr),
+            (Some(0), vec![], vec![]),
+            "{p}"
+        );
+    }
 }

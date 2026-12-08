@@ -60,6 +60,8 @@ struct F {
     log_loops: bool,
     /// The working directory of the process; none cannot be read.
     cwd: Option<String>,
+    /// Pre-canned `ont fn <name>` answers keyed by function name.
+    fns: BTreeMap<String, Value>,
 }
 impl F {
     fn empty() -> Self {
@@ -80,6 +82,7 @@ impl F {
             withheld: BTreeMap::new(),
             log_loops: false,
             cwd: None,
+            fns: BTreeMap::new(),
         }
     }
     fn put(&mut self, kind: &str, key: &str, fields: Value) {
@@ -323,6 +326,16 @@ impl System for F {
             "describe" => self.describe(),
             "aggregate" => self.aggregate(input),
             "log" => self.log(input),
+            "fn" => {
+                let name = args.get(1).map_or("", String::as_str);
+                match self.fns.get(name) {
+                    Some(answer) => reply(
+                        true,
+                        json!({"function": name, "domain": "work", "answer": answer, "elapsed_ms": 1}),
+                    ),
+                    None => refused(json!({"code": "unknown_function", "function": name})),
+                }
+            }
             other => panic!("ont {other}: the verb reads only"),
         }
     }
@@ -840,7 +853,7 @@ fn r4_the_time_and_the_schema_are_the_first_answers_of_the_store() {
     let v = run(&mut f, &Call::Overview);
     // The fake's clock moves with every answer: the first one is the verb's `at`.
     assert_eq!(v["at"], "2026-11-17T12:00:00Z");
-    assert_eq!(v["schema"], 31);
+    assert_eq!(v["schema"], 32);
     let first_schema = v["schema"].clone();
     let members: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
     assert_eq!(
@@ -1569,7 +1582,7 @@ fn r17_the_overview_text_is_one_golden_text() {
     assert!(text.is_ascii());
 }
 const GOLDEN: &str = "\
-status 2026-11-17T12:00:00Z schema work@31
+status 2026-11-17T12:00:00Z schema work@32
 NEEDS THE LEAD
 finding f-urgent: Summary of f-urgent.
 unit u-stop: ci_failed
@@ -1697,7 +1710,7 @@ fn r17_the_text_stays_within_80_lines_and_says_what_it_cut() {
     assert!(text.ends_with("DELIVERY\nunreadable\n"), "{text}");
     assert_eq!(
         text.lines().next(),
-        Some("status 2026-11-17T12:00:00Z schema work@31")
+        Some("status 2026-11-17T12:00:00Z schema work@32")
     );
 }
 
@@ -4699,4 +4712,107 @@ fn a_carried_review_is_not_a_round() {
         ),
         (json!("u-b"), json!(1), json!("accept"))
     );
+}
+
+// spec: specs/ap/status.md#R58
+#[test]
+fn r58_sql_brief_runs_two_sql_functions_and_formats_json_and_text() {
+    let args = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
+    // Valid argument forms.
+    assert!(matches!(
+        parse(&args(&["--sql-brief"])).unwrap(),
+        ap::status::Args {
+            store: None,
+            text: false,
+            call: Call::SqlBrief
+        }
+    ));
+    assert!(matches!(
+        parse(&args(&["--sql-brief", "--text", "--store", "/s"])).unwrap(),
+        ap::status::Args {
+            store: Some(ref s),
+            text: true,
+            call: Call::SqlBrief
+        } if s == "/s"
+    ));
+    // Invalid argument combinations are refused `usage` before any store call.
+    for bad in [
+        vec!["--sql-brief", "--sql-brief"],
+        vec!["--sql-brief", "intent-a"],
+        vec!["--sql-brief", "--brief"],
+        vec!["--sql-brief", "--term", "unit"],
+        vec!["--sql-brief", "--wait", "intent-a"],
+        vec!["--sql-brief", "--indicators"],
+        vec!["--sql-brief", "--requests"],
+        vec!["--sql-brief", "--directory", "/w"],
+    ] {
+        let err = parse(&args(&bad)).err().expect("usage refusal");
+        assert_eq!((err.code, err.field.as_str()), ("usage", "args"), "{bad:?}");
+    }
+
+    let mut f = F::empty();
+    f.fns.insert(
+        "sql_work_brief".into(),
+        json!([
+            {
+                "intent_key": "psul-v32",
+                "status": "confirmed",
+                "outcome": "Fast SQL brief\nwith newline",
+                "units_merged": 2,
+                "units_draft": 1,
+                "units_owing_use": 1,
+                "active_holds": 1,
+                "open_findings": 3,
+                "top_credit_pool": "agy-ultra-5h"
+            }
+        ]),
+    );
+    f.fns.insert(
+        "sql_route_model".into(),
+        json!([
+            {
+                "pool_key": "agy-ultra-5h",
+                "provider": "provider-a",
+                "pool_kind": "rolling_5h",
+                "remaining_pct": 85,
+                "remaining_units": "85pct",
+                "expires_at": "",
+                "priority": 10,
+                "tier_rank": 1,
+                "recommended_tier": "frontier_high",
+                "route_reason": "rolling_5h_preferred"
+            }
+        ]),
+    );
+
+    let v = execute(&mut f, Some("/tmp/store"), &Call::SqlBrief).unwrap();
+    assert_eq!(f.calls.len(), 2, "must execute exactly 2 SQL functions");
+    assert_eq!(f.calls[0].0, vec!["fn", "sql_work_brief"]);
+    assert_eq!(f.calls[0].1, json!({"parameters": {}}));
+    assert_eq!(f.calls[1].0, vec!["fn", "sql_route_model"]);
+    assert_eq!(f.calls[1].1, json!({"parameters": {"risk_tier": "high"}}));
+    assert_eq!(
+        f.stores,
+        vec![Some("/tmp/store".into()), Some("/tmp/store".into())]
+    );
+    assert_eq!(v["active_holds"], 1);
+    assert_eq!(v["open_findings"], 3);
+    assert_eq!(v["top_pool"]["pool_key"], "agy-ultra-5h");
+    assert_eq!(v["intents"][0]["intent_key"], "psul-v32");
+
+    let rendered = text_of(&Call::SqlBrief, &v);
+    assert!(rendered.contains("sql-brief intents=1 active_holds=1 open_findings=3 top_pool=agy-ultra-5h (frontier_high, 85%)\n"), "{rendered}");
+    assert!(rendered.contains("intent psul-v32 [confirmed] merged=2 draft=1 owing_use=1: Fast SQL brief with newline\n"), "{rendered}");
+    assert!(
+        rendered.contains(
+            "route agy-ultra-5h rank=1 tier=frontier_high pct=85 reason=rolling_5h_preferred\n"
+        ),
+        "{rendered}"
+    );
+
+    // Refusal from `ont fn` propagates cleanly.
+    let mut f_err = F::empty();
+    f_err.refuse = Some(("fn", json!({"code": "not_granted"})));
+    let err = execute(&mut f_err, None, &Call::SqlBrief).unwrap_err();
+    assert_eq!(ap::store::code(&err), "not_granted");
 }

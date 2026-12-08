@@ -41,7 +41,7 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
 #[test]
 fn grants_hold_the_roles_of_the_table() {
     let s = schema();
-    assert_eq!(s["version"], 31);
+    assert_eq!(s["version"], 32);
     let grants = s["grants"].as_array().unwrap();
     assert_eq!(grants.len(), 11);
     // The grant without a role: the reads and derivations of all kept OTs, no actions or functions.
@@ -132,7 +132,9 @@ fn grants_hold_the_roles_of_the_table() {
             "sql_merge_clearance",
             "sql_release_plans",
             "sql_route_model",
-            "sql_stop_disposition"
+            "sql_stop_disposition",
+            "sql_units_owing_use",
+            "sql_work_brief"
         ]
     );
     assert_eq!(
@@ -153,7 +155,9 @@ fn grants_hold_the_roles_of_the_table() {
             "sql_merge_clearance",
             "sql_open_sessions",
             "sql_route_model",
-            "sql_stop_disposition"
+            "sql_stop_disposition",
+            "sql_units_owing_use",
+            "sql_work_brief"
         ]
     );
     assert_eq!(
@@ -164,7 +168,9 @@ fn grants_hold_the_roles_of_the_table() {
             "sql_open_sessions",
             "sql_route_model",
             "sql_stop_disposition",
-            "sql_unit_trace"
+            "sql_unit_trace",
+            "sql_units_owing_use",
+            "sql_work_brief"
         ]
     );
     let dispatch_actions = strings(&held["dispatch"]["actions"]);
@@ -195,7 +201,9 @@ fn grants_hold_the_roles_of_the_table() {
             "sql_merge_clearance",
             "sql_route_model",
             "sql_stop_disposition",
-            "sql_unit_trace"
+            "sql_unit_trace",
+            "sql_units_owing_use",
+            "sql_work_brief"
         ]
     );
     // Every action of a service role is an action type of the schema.

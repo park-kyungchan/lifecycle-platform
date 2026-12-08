@@ -555,8 +555,14 @@ pub fn is_hook(r: &Value) -> bool {
         && (r.get("hook_event_name").is_some_and(Value::is_string)
             || r.get("hookEventName").is_some_and(Value::is_string))
 }
-/// The hook form (R26 to R30): the one line it prints, or none. It never ends as a refusal.
+/// The hook form (R26 to R31): the one line it prints, or none. It never ends as a refusal.
 pub fn hook(s: &mut impl System, store: Option<&str>, r: &Value) -> Option<String> {
+    if s.environment()
+        .iter()
+        .any(|(k, v)| k == "AP_REQUEST_SKIP" && v == "1")
+    {
+        return None;
+    }
     if let Some(event) = r["hook_event_name"].as_str() {
         let remote = match crate::client::resolve(s, store) {
             Ok(endpoint) => endpoint,
