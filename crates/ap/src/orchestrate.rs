@@ -37,6 +37,17 @@ pub const ALLOWED_EFFECTS: &[&str] = &["notify:local"];
 /// Maximum number of pending outbox entries staged in `DurableState.outbox_pending` at once.
 const OUTBOX_PENDING_LIMIT: usize = 500;
 
+/// Maximum number of `RuleExecution` records retained in `DurableState.rule_runs` (newest kept;
+/// bounded retention per `/root/workspace/external/reference-docs/palantir/docs/foundry/automate/history.md:54-56`
+/// and `/root/workspace/external/reference-docs/palantir/docs/foundry/automate/retries.md:79-80`).
+const RULE_RUNS_LIMIT: usize = 500;
+
+/// Minimum, maximum, and default retry counts after an initial primary effect failure
+/// (`/root/workspace/external/reference-docs/palantir/docs/foundry/automate/retries.md:79-80`: 1 to 5).
+pub const MIN_EFFECT_RETRIES: u8 = 1;
+pub const MAX_EFFECT_RETRIES: u8 = 5;
+pub const DEFAULT_EFFECT_RETRIES: u8 = 3;
+
 /// Maximum bytes of `text` retained in `outbox_recent` (`specs/ap/orchestrate.md` R8).
 const OUTBOX_RECENT_TEXT_MAX_BYTES: usize = 200;
 
@@ -199,6 +210,18 @@ pub struct AutomationRule {
     pub cooldown_seconds: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_fired_at: Option<u64>,
+    /// Bounded retry count (1..=5, default 3) before `fallback_action` may run
+    /// (`/root/workspace/external/reference-docs/palantir/docs/foundry/automate/retries.md:79-80`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_retries: Option<u8>,
+}
+
+impl AutomationRule {
+    pub fn effective_max_retries(&self) -> u8 {
+        self.max_retries
+            .unwrap_or(DEFAULT_EFFECT_RETRIES)
+            .clamp(MIN_EFFECT_RETRIES, MAX_EFFECT_RETRIES)
+    }
 }
 
 fn default_true() -> bool {
@@ -275,6 +298,20 @@ pub struct DurableState {
     /// Transactional outbox lines committed in `state.json`, awaiting delivery to `outbox.jsonl` (`R6`).
     #[serde(default)]
     pub outbox_pending: Vec<OutboxEntry>,
+    /// Active failing condition reads (`event_kind -> set of rule names`) so `evaluation_failed`
+    /// is recorded only on transition (`/root/workspace/external/reference-docs/palantir/docs/foundry/automate/history.md:48`,
+    /// `/root/workspace/external/reference-docs/palantir/docs/foundry/automate/history.md:54-56`).
+    #[serde(default)]
+    pub failing_conditions: BTreeMap<String, BTreeSet<String>>,
+    /// Whether outbox delivery is currently failing, so `effect_failed` is recorded on transition only.
+    #[serde(default)]
+    pub outbox_delivery_failed: bool,
+    /// Per-event, per-rule retry counter for failed primary effects (`retries.md:79-80`).
+    #[serde(default)]
+    pub effect_retries: BTreeMap<String, BTreeMap<String, u8>>,
+    /// Per-event set of rule names already resolved while sibling rules are still retrying.
+    #[serde(default)]
+    pub event_rule_done: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Default for DurableState {
@@ -292,6 +329,10 @@ impl Default for DurableState {
             last_digest_week: None,
             outbox_seq: 0,
             outbox_pending: Vec::new(),
+            failing_conditions: BTreeMap::new(),
+            outbox_delivery_failed: false,
+            effect_retries: BTreeMap::new(),
+            event_rule_done: BTreeMap::new(),
         }
     }
 }
@@ -544,20 +585,52 @@ impl Orchestrator {
     }
 
     fn ensure_dir(&self) -> Result<(), OrchestrateError> {
+        use std::os::unix::fs::PermissionsExt;
+        let existed = self.state_dir.exists();
         fs::create_dir_all(&self.state_dir).map_err(|_| {
             OrchestrateError::new("io_error", "state_dir", "cannot create state directory")
-        })
+        })?;
+        if !existed {
+            fs::set_permissions(&self.state_dir, fs::Permissions::from_mode(0o700)).map_err(
+                |_| {
+                    OrchestrateError::new(
+                        "io_error",
+                        "state_dir",
+                        "cannot set state directory permissions",
+                    )
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn sync_state_dir(&self) -> Result<(), OrchestrateError> {
+        let dir = File::open(&self.state_dir).map_err(|_| {
+            OrchestrateError::new(
+                "io_error",
+                "state_dir",
+                "cannot open state directory to sync",
+            )
+        })?;
+        dir.sync_all().map_err(|_| {
+            OrchestrateError::new("io_error", "state_dir", "cannot sync state directory")
+        })?;
+        Ok(())
     }
 
     fn acquire_lock(&self) -> Result<File, OrchestrateError> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         self.ensure_dir()?;
         let f = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
+            .mode(0o600)
             .open(self.lock_path())
             .map_err(|_| OrchestrateError::new("io_error", "lock", "cannot open lock file"))?;
+        f.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|_| OrchestrateError::new("io_error", "lock", "cannot chmod lock file"))?;
         rustix::fs::flock(&f, rustix::fs::FlockOperation::LockExclusive)
             .map_err(|_| OrchestrateError::new("busy", "lock", "cannot lock state directory"))?;
         Ok(f)
@@ -596,6 +669,7 @@ impl Orchestrator {
     }
 
     fn append_ledger(&self, event: &SessionEvent) -> Result<(), OrchestrateError> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         self.ensure_dir()?;
         let mut line = serde_json::to_vec(event).map_err(|_| {
             OrchestrateError::new("io_error", "ledger", "cannot serialize ledger event")
@@ -604,8 +678,13 @@ impl Orchestrator {
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
+            .mode(0o600)
             .open(self.ledger_path())
             .map_err(|_| OrchestrateError::new("io_error", "ledger", "cannot open ledger.jsonl"))?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|_| {
+                OrchestrateError::new("io_error", "ledger", "cannot chmod ledger.jsonl")
+            })?;
         file.write_all(&line).map_err(|_| {
             OrchestrateError::new("io_error", "ledger", "cannot append to ledger.jsonl")
         })?;
@@ -615,6 +694,7 @@ impl Orchestrator {
     }
 
     fn save_state_atomic(&self, state: &DurableState) -> Result<(), OrchestrateError> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         self.ensure_dir()?;
         let bytes = serde_json::to_vec_pretty(state).map_err(|_| {
             OrchestrateError::new("io_error", "state", "cannot serialize state.json")
@@ -627,9 +707,14 @@ impl Orchestrator {
                 .write(true)
                 .create(true)
                 .truncate(true)
+                .mode(0o600)
                 .open(&tmp)
                 .map_err(|_| {
                     OrchestrateError::new("io_error", "state", "cannot create temporary state file")
+                })?;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|_| {
+                    OrchestrateError::new("io_error", "state", "cannot chmod temporary state file")
                 })?;
             file.write_all(&bytes).map_err(|_| {
                 OrchestrateError::new("io_error", "state", "cannot write temporary state file")
@@ -642,6 +727,9 @@ impl Orchestrator {
             let _ = fs::remove_file(&tmp);
             OrchestrateError::new("io_error", "state", "cannot atomically replace state.json")
         })?;
+        // Fsync parent directory after rename so a state.json commit cannot roll back after
+        // subsequent outbox.jsonl appends hit disk.
+        self.sync_state_dir()?;
         Ok(())
     }
 
@@ -1208,9 +1296,27 @@ impl Orchestrator {
         parse_outbox_text(&text)
     }
 
+    fn max_outbox_seq_in_file(&self) -> u64 {
+        let path = self.outbox_path();
+        let Ok(text) = fs::read_to_string(&path) else {
+            return 0;
+        };
+        text.lines()
+            .filter_map(|line| {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                let entry = serde_json::from_str::<OutboxEntry>(trimmed).ok()?;
+                parse_outbox_seq_id(&entry.id)
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     fn append_outbox(&self, entry: &OutboxEntry) -> Result<(), OrchestrateError> {
         use std::io::{Seek, SeekFrom};
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         self.ensure_dir()?;
         let mut line = serde_json::to_vec(entry).map_err(|_| {
             OrchestrateError::new("io_error", "outbox", "cannot serialize outbox entry")
@@ -1225,6 +1331,10 @@ impl Orchestrator {
             .mode(0o600)
             .open(&path)
             .map_err(|_| OrchestrateError::new("io_error", "outbox", "cannot open outbox.jsonl"))?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|_| {
+                OrchestrateError::new("io_error", "outbox", "cannot chmod outbox.jsonl")
+            })?;
         let len = file
             .metadata()
             .map_err(|_| OrchestrateError::new("io_error", "outbox", "cannot stat outbox.jsonl"))?
@@ -1257,13 +1367,15 @@ impl Orchestrator {
         }
         let existing = self.read_outbox_entries()?;
         let tail_start = existing.len().saturating_sub(pending.len());
-        let tail_ids: BTreeSet<&str> = existing[tail_start..]
+        // Deduplicate on `(id, rule, event)` so a restored `state.json` reusing an id
+        // cannot suppress a different `(rule, event)` notification.
+        let tail_ids: BTreeSet<(&str, &str, &str)> = existing[tail_start..]
             .iter()
-            .map(|e| e.id.as_str())
-            .filter(|id| !id.is_empty())
+            .filter(|e| !e.id.is_empty())
+            .map(|e| (e.id.as_str(), e.rule.as_str(), e.event.as_str()))
             .collect();
         for entry in pending {
-            if !tail_ids.contains(entry.id.as_str()) {
+            if !tail_ids.contains(&(entry.id.as_str(), entry.rule.as_str(), entry.event.as_str())) {
                 self.append_outbox(entry)?;
             }
         }
@@ -1300,6 +1412,15 @@ impl Orchestrator {
                 "invalid_effect",
                 "fallback_action",
                 "fallback_action must be one of: notify:local",
+            ));
+        }
+        if let Some(retries) = rule.max_retries
+            && !(MIN_EFFECT_RETRIES..=MAX_EFFECT_RETRIES).contains(&retries)
+        {
+            return Err(OrchestrateError::new(
+                "invalid_input",
+                "max_retries",
+                "max_retries must be between 1 and 5",
             ));
         }
         let _lock = self.acquire_lock()?;
@@ -1442,6 +1563,9 @@ impl Orchestrator {
         if has_finding_urgent_rule {
             match fetch_open_urgent_findings(sys, &self.store_dir) {
                 Ok(findings) => {
+                    if state.failing_conditions.remove("finding_urgent").is_some() {
+                        state_dirty = true;
+                    }
                     let open_urgent_keys: BTreeSet<String> =
                         findings.iter().map(|f| f.key.clone()).collect();
                     let before_len = state.notified.len();
@@ -1470,7 +1594,7 @@ impl Orchestrator {
                     }
                 }
                 Err(_) => {
-                    if record_store_refusal(
+                    if record_condition_failure(
                         &mut state,
                         "finding_urgent",
                         "store-refused:finding_urgent",
@@ -1487,6 +1611,9 @@ impl Orchestrator {
         if needs_weekly_digest {
             match fetch_weekly_digest(sys, &self.store_dir) {
                 Ok((counts, oldest_act)) => {
+                    if state.failing_conditions.remove("weekly_digest").is_some() {
+                        state_dirty = true;
+                    }
                     let ev = InboxEvent {
                         id: format!("digest:{current_week}"),
                         event_kind: "weekly_digest".to_owned(),
@@ -1505,7 +1632,7 @@ impl Orchestrator {
                 }
                 Err(_) => {
                     let err_id = format!("store-refused:weekly_digest:{current_week}");
-                    if record_store_refusal(
+                    if record_condition_failure(
                         &mut state,
                         "weekly_digest",
                         &err_id,
@@ -1547,14 +1674,20 @@ impl Orchestrator {
             });
         }
 
+        // Read highest existing `n<seq>` in outbox.jsonl before staging so a rolled-back
+        // `state.json` never reuses an existing id.
+        let file_max_outbox_seq = if pending_indices.is_empty() && synthetic_events.is_empty() {
+            0
+        } else {
+            self.max_outbox_seq_in_file()
+        };
+
         // 3. Decide in memory: drain persistent inbox events.
         for idx in pending_indices {
             let event = state.inbox[idx].clone();
-            let needed = pending_notify_slots_needed(&state, &event, epoch);
+            let needed = pending_notify_slots_needed(&state, &event, epoch, None);
             if needed > 0
-                && (state.outbox_pending.len() >= OUTBOX_PENDING_LIMIT
-                    || (!state.outbox_pending.is_empty()
-                        && state.outbox_pending.len() + needed > OUTBOX_PENDING_LIMIT))
+                && state.outbox_pending.len().saturating_add(needed) > OUTBOX_PENDING_LIMIT
             {
                 continue;
             }
@@ -1592,22 +1725,41 @@ impl Orchestrator {
                 counters.signals_delivered += 1;
             }
 
-            evaluate_rules_for_event(&mut state, &event, None, &ts, epoch, &mut counters);
-            state.inbox[idx].processed = true;
+            let outcome = evaluate_rules_for_event(
+                &mut state,
+                &event,
+                None,
+                &ts,
+                epoch,
+                file_max_outbox_seq,
+                &mut counters,
+            );
+            if outcome.all_resolved {
+                state.inbox[idx].processed = true;
+                state.effect_retries.remove(&event.id);
+                state.event_rule_done.remove(&event.id);
+            }
             state_dirty = true;
         }
 
         // 4. Decide in memory: evaluate synthetic events (never persisted in `state.inbox`).
         for (event, syn_kind) in synthetic_events {
-            let recorded = evaluate_rules_for_event(
+            let needed = pending_notify_slots_needed(&state, &event, epoch, Some(&syn_kind));
+            if needed > 0
+                && state.outbox_pending.len().saturating_add(needed) > OUTBOX_PENDING_LIMIT
+            {
+                continue;
+            }
+            let outcome = evaluate_rules_for_event(
                 &mut state,
                 &event,
                 Some(&syn_kind),
                 &ts,
                 epoch,
+                file_max_outbox_seq,
                 &mut counters,
             );
-            if recorded {
+            if outcome.any_recorded || outcome.state_mutated {
                 counters.events_processed += 1;
                 state_dirty = true;
             }
@@ -1628,20 +1780,27 @@ impl Orchestrator {
             match self.deliver_pending_outbox(&state.outbox_pending) {
                 Ok(()) => {
                     state.outbox_pending.clear();
+                    state.outbox_delivery_failed = false;
                     self.save_state_atomic(&state)?;
                 }
                 Err(_) => {
-                    let first = &state.outbox_pending[0];
-                    let exec = RuleExecution {
-                        event_id: first.event.clone(),
-                        rule: first.rule.clone(),
-                        status: "effect_failed".to_owned(),
-                        action: "notify:local".to_owned(),
-                        at: ts.clone(),
-                    };
-                    state.rule_runs.push(exec.clone());
-                    counters.executions.push(exec);
-                    self.save_state_atomic(&state)?;
+                    // Record outbox delivery failure on transition only so persistent corruption
+                    // does not grow `rule_runs` or rewrite `state.json` every tick
+                    // (`/root/workspace/external/reference-docs/palantir/docs/foundry/automate/history.md:54-56`).
+                    if !state.outbox_delivery_failed {
+                        state.outbox_delivery_failed = true;
+                        let first = &state.outbox_pending[0];
+                        let exec = RuleExecution {
+                            event_id: first.event.clone(),
+                            rule: first.rule.clone(),
+                            status: "effect_failed".to_owned(),
+                            action: "notify:local".to_owned(),
+                            at: ts.clone(),
+                        };
+                        push_rule_run(&mut state, exec.clone());
+                        counters.executions.push(exec);
+                        self.save_state_atomic(&state)?;
+                    }
                 }
             }
         }
@@ -1764,28 +1923,122 @@ struct TickCounters {
     new_ledger_events: Vec<SessionEvent>,
 }
 
-fn pending_notify_slots_needed(state: &DurableState, event: &InboxEvent, epoch: u64) -> usize {
-    if event
+fn parse_outbox_seq_id(id: &str) -> Option<u64> {
+    id.strip_prefix('n')?.parse::<u64>().ok()
+}
+
+fn push_rule_run(state: &mut DurableState, exec: RuleExecution) {
+    state.rule_runs.push(exec);
+    if state.rule_runs.len() > RULE_RUNS_LIMIT {
+        let excess = state.rule_runs.len() - RULE_RUNS_LIMIT;
+        state.rule_runs.drain(..excess);
+    }
+}
+
+fn stage_outbox_entry(
+    state: &mut DurableState,
+    file_max_outbox_seq: u64,
+    ts: &str,
+    rule_name: &str,
+    event_id: &str,
+    text: String,
+) {
+    let pending_max = state
+        .outbox_pending
+        .iter()
+        .filter_map(|e| parse_outbox_seq_id(&e.id))
+        .max()
+        .unwrap_or(0);
+    state.outbox_seq = state.outbox_seq.max(file_max_outbox_seq).max(pending_max) + 1;
+    state.outbox_pending.push(OutboxEntry {
+        id: format!("n{}", state.outbox_seq),
+        at: ts.to_owned(),
+        rule: rule_name.to_owned(),
+        event: event_id.to_owned(),
+        text,
+    });
+}
+
+fn rule_will_stage_outbox_line(
+    state: &DurableState,
+    rule: &AutomationRule,
+    event: &InboxEvent,
+    syn_kind: Option<&SyntheticKind>,
+    epoch: u64,
+) -> bool {
+    if !rule.enabled || rule.event_kind != event.event_kind {
+        return false;
+    }
+    if let Some(SyntheticKind::FindingUrgent(key)) = syn_kind
+        && state
+            .notified
+            .get(key)
+            .and_then(|m| m.get(&rule.name))
+            .map(String::as_str)
+            == Some("urgent")
+    {
+        return false;
+    }
+    if syn_kind.is_none()
+        && state
+            .event_rule_done
+            .get(&event.id)
+            .is_some_and(|done| done.contains(&rule.name))
+    {
+        return false;
+    }
+    if !rule.condition.matches(&event.payload) {
+        return false;
+    }
+    if let Some(last) = rule.last_fired_at
+        && rule.cooldown_seconds > 0
+        && epoch < last.saturating_add(rule.cooldown_seconds)
+    {
+        return false;
+    }
+    if rule.effect_action != "notify:local" {
+        return false;
+    }
+    let simulated_failure = event
         .payload
         .get("simulate_effect_failure")
         .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return 0;
+        .unwrap_or(false);
+    if simulated_failure {
+        let non_retryable = event
+            .payload
+            .get("non_retryable")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let retries_done = state
+            .effect_retries
+            .get(&event.id)
+            .and_then(|m| m.get(&rule.name))
+            .copied()
+            .unwrap_or(0);
+        return (non_retryable || retries_done >= rule.effective_max_retries())
+            && rule.fallback_action.as_deref() == Some("notify:local");
     }
+    true
+}
+
+fn pending_notify_slots_needed(
+    state: &DurableState,
+    event: &InboxEvent,
+    epoch: u64,
+    syn_kind: Option<&SyntheticKind>,
+) -> usize {
     state
         .rules
         .values()
-        .filter(|rule| {
-            rule.enabled
-                && rule.event_kind == event.event_kind
-                && rule.effect_action == "notify:local"
-                && rule.condition.matches(&event.payload)
-                && !rule.last_fired_at.is_some_and(|last| {
-                    rule.cooldown_seconds > 0 && epoch < last.saturating_add(rule.cooldown_seconds)
-                })
-        })
+        .filter(|rule| rule_will_stage_outbox_line(state, rule, event, syn_kind, epoch))
         .count()
+}
+
+struct EvalOutcome {
+    any_recorded: bool,
+    all_resolved: bool,
+    state_mutated: bool,
 }
 
 fn evaluate_rules_for_event(
@@ -1794,9 +2047,12 @@ fn evaluate_rules_for_event(
     syn_kind: Option<&SyntheticKind>,
     ts: &str,
     epoch: u64,
+    file_max_outbox_seq: u64,
     counters: &mut TickCounters,
-) -> bool {
+) -> EvalOutcome {
     let mut any_recorded = false;
+    let mut all_resolved = true;
+    let mut state_mutated = false;
     let rule_names: Vec<String> = state.rules.keys().cloned().collect();
     for rule_name in rule_names {
         let Some(rule) = state.rules.get(&rule_name).cloned() else {
@@ -1815,6 +2071,14 @@ fn evaluate_rules_for_event(
         {
             continue;
         }
+        if syn_kind.is_none()
+            && state
+                .event_rule_done
+                .get(&event.id)
+                .is_some_and(|done| done.contains(&rule.name))
+        {
+            continue;
+        }
         if !rule.condition.matches(&event.payload) {
             continue;
         }
@@ -1830,9 +2094,17 @@ fn evaluate_rules_for_event(
                 at: ts.to_owned(),
             };
             counters.cooldown_skipped += 1;
-            state.rule_runs.push(exec.clone());
+            push_rule_run(state, exec.clone());
             counters.executions.push(exec);
             any_recorded = true;
+            state_mutated = true;
+            if syn_kind.is_none() {
+                state
+                    .event_rule_done
+                    .entry(event.id.clone())
+                    .or_default()
+                    .insert(rule.name.clone());
+            }
             continue;
         }
 
@@ -1850,9 +2122,17 @@ fn evaluate_rules_for_event(
                     action: rule.effect_action.clone(),
                     at: ts.to_owned(),
                 };
-                state.rule_runs.push(exec.clone());
+                push_rule_run(state, exec.clone());
                 counters.executions.push(exec);
                 any_recorded = true;
+                state_mutated = true;
+            }
+            if syn_kind.is_none() {
+                state
+                    .event_rule_done
+                    .entry(event.id.clone())
+                    .or_default()
+                    .insert(rule.name.clone());
             }
             continue;
         }
@@ -1864,7 +2144,63 @@ fn evaluate_rules_for_event(
             .unwrap_or(false);
 
         if simulated_failure {
+            let non_retryable = event
+                .payload
+                .get("non_retryable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let retries_done = state
+                .effect_retries
+                .get(&event.id)
+                .and_then(|m| m.get(&rule.name))
+                .copied()
+                .unwrap_or(0);
+            let max_retries = rule.effective_max_retries();
+
+            // Retry primary effect up to `max_retries` (1..=5, `retries.md:79-80`) before
+            // invoking `fallback_action` (`effect-fallback.md:13`: only after non-retryable
+            // error or max retries, and never retried itself).
+            if !non_retryable && retries_done < max_retries {
+                if retries_done == 0 {
+                    let exec = RuleExecution {
+                        event_id: event.id.clone(),
+                        rule: rule.name.clone(),
+                        status: "effect_failed".to_owned(),
+                        action: rule.effect_action.clone(),
+                        at: ts.to_owned(),
+                    };
+                    push_rule_run(state, exec.clone());
+                    counters.executions.push(exec);
+                    any_recorded = true;
+                }
+                state
+                    .effect_retries
+                    .entry(event.id.clone())
+                    .or_default()
+                    .insert(rule.name.clone(), retries_done + 1);
+                all_resolved = false;
+                state_mutated = true;
+                continue;
+            }
+
+            // Fallback runs once and stages its outbox line once
+            // (`/root/workspace/external/reference-docs/palantir/docs/foundry/automate/effect-fallback.md:13`,
+            // `/root/workspace/external/reference-docs/palantir/docs/foundry/automate/effects.md:30`).
             if let Some(fallback) = &rule.fallback_action {
+                if fallback == "notify:local" {
+                    if state.outbox_pending.len() >= OUTBOX_PENDING_LIMIT {
+                        all_resolved = false;
+                        continue;
+                    }
+                    stage_outbox_entry(
+                        state,
+                        file_max_outbox_seq,
+                        ts,
+                        &rule.name,
+                        &event.id,
+                        format!("[fallback] {}", format_outbox_text(event)),
+                    );
+                }
                 let exec = RuleExecution {
                     event_id: event.id.clone(),
                     rule: rule.name.clone(),
@@ -1874,6 +2210,7 @@ fn evaluate_rules_for_event(
                 };
                 counters.fallback_fired += 1;
                 any_recorded = true;
+                state_mutated = true;
                 record_session_rule_ledger(
                     state,
                     event,
@@ -1885,9 +2222,9 @@ fn evaluate_rules_for_event(
                     ts,
                     &mut counters.new_ledger_events,
                 );
-                state.rule_runs.push(exec.clone());
+                push_rule_run(state, exec.clone());
                 counters.executions.push(exec);
-            } else {
+            } else if retries_done == 0 {
                 let exec = RuleExecution {
                     event_id: event.id.clone(),
                     rule: rule.name.clone(),
@@ -1895,26 +2232,35 @@ fn evaluate_rules_for_event(
                     action: rule.effect_action.clone(),
                     at: ts.to_owned(),
                 };
-                any_recorded = true;
-                state.rule_runs.push(exec.clone());
+                push_rule_run(state, exec.clone());
                 counters.executions.push(exec);
+                any_recorded = true;
+                state_mutated = true;
+            }
+            if syn_kind.is_none() {
+                state
+                    .event_rule_done
+                    .entry(event.id.clone())
+                    .or_default()
+                    .insert(rule.name.clone());
+                state_mutated = true;
             }
             continue;
         }
 
         if state.outbox_pending.len() >= OUTBOX_PENDING_LIMIT {
+            all_resolved = false;
             continue;
         }
 
-        state.outbox_seq += 1;
-        let entry = OutboxEntry {
-            id: format!("n{}", state.outbox_seq),
-            at: ts.to_owned(),
-            rule: rule.name.clone(),
-            event: event.id.clone(),
-            text: format_outbox_text(event),
-        };
-        state.outbox_pending.push(entry);
+        stage_outbox_entry(
+            state,
+            file_max_outbox_seq,
+            ts,
+            &rule.name,
+            &event.id,
+            format_outbox_text(event),
+        );
 
         let exec = RuleExecution {
             event_id: event.id.clone(),
@@ -1925,6 +2271,7 @@ fn evaluate_rules_for_event(
         };
         counters.rules_fired += 1;
         any_recorded = true;
+        state_mutated = true;
         if let Some(r_mut) = state.rules.get_mut(&rule_name) {
             r_mut.last_fired_at = Some(epoch);
         }
@@ -1939,7 +2286,13 @@ fn evaluate_rules_for_event(
             Some(SyntheticKind::WeeklyDigest(week)) => {
                 state.last_digest_week = Some(week.clone());
             }
-            None => {}
+            None => {
+                state
+                    .event_rule_done
+                    .entry(event.id.clone())
+                    .or_default()
+                    .insert(rule.name.clone());
+            }
         }
         record_session_rule_ledger(
             state,
@@ -1952,10 +2305,14 @@ fn evaluate_rules_for_event(
             ts,
             &mut counters.new_ledger_events,
         );
-        state.rule_runs.push(exec.clone());
+        push_rule_run(state, exec.clone());
         counters.executions.push(exec);
     }
-    any_recorded
+    EvalOutcome {
+        any_recorded,
+        all_resolved,
+        state_mutated,
+    }
 }
 
 fn prune_notified_rules(state: &mut DurableState) -> bool {
@@ -1974,24 +2331,35 @@ fn prune_notified_rules(state: &mut DurableState) -> bool {
         }
         !rules_map.is_empty()
     });
+    state.failing_conditions.retain(|kind, rules_set| {
+        let before = rules_set.len();
+        rules_set.retain(|rule_name| {
+            state
+                .rules
+                .get(rule_name)
+                .is_some_and(|r| r.enabled && r.event_kind == *kind)
+        });
+        if rules_set.len() != before {
+            changed = true;
+        }
+        !rules_set.is_empty()
+    });
     changed
 }
 
 fn parse_outbox_text(text: &str) -> Result<Vec<OutboxEntry>, OrchestrateError> {
-    let has_trailing_newline = text.ends_with('\n');
-    let lines: Vec<&str> = text.lines().collect();
-    let last_idx = lines.len().saturating_sub(1);
     let mut entries = Vec::new();
-    for (idx, line) in lines.iter().enumerate() {
+    for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         match serde_json::from_str::<OutboxEntry>(trimmed) {
             Ok(entry) => entries.push(entry),
-            Err(err) if idx == last_idx && !has_trailing_newline && err.is_eof() => {
-                // Crash mid-write left an incomplete trailing JSON line; tolerate and ignore it.
-            }
+            // Any EOF-truncated line is a crash fragment wherever it sits (including a non-last
+            // fragment after a subsequent append adds `\n`); every other parse error stays
+            // `outbox_corrupt`.
+            Err(err) if err.is_eof() => {}
             Err(_) => {
                 return Err(OrchestrateError::new(
                     "outbox_corrupt",
@@ -2075,7 +2443,12 @@ fn record_session_rule_ledger(
     new_ledger_events.push(ev);
 }
 
-fn record_store_refusal(
+/// Record a failed condition read as `evaluation_failed` (never `fallback_fired`), and only on
+/// transition from healthy to failing so consecutive failing ticks do not grow `rule_runs`
+/// (`/root/workspace/external/reference-docs/palantir/docs/foundry/automate/history.md:48`,
+/// `/root/workspace/external/reference-docs/palantir/docs/foundry/automate/history.md:54-56`,
+/// `/root/workspace/external/reference-docs/palantir/docs/foundry/automate/effects.md:30`).
+fn record_condition_failure(
     state: &mut DurableState,
     event_kind: &str,
     err_event_id: &str,
@@ -2091,29 +2464,28 @@ fn record_store_refusal(
         if rule.event_kind != event_kind || !rule.enabled || rule.effect_action != "notify:local" {
             continue;
         }
-        recorded = true;
-        if let Some(fallback) = &rule.fallback_action {
-            let exec = RuleExecution {
-                event_id: err_event_id.to_owned(),
-                rule: rule.name.clone(),
-                status: "fallback_fired".to_owned(),
-                action: fallback.clone(),
-                at: ts.to_owned(),
-            };
-            counters.fallback_fired += 1;
-            state.rule_runs.push(exec.clone());
-            counters.executions.push(exec);
-        } else {
-            let exec = RuleExecution {
-                event_id: err_event_id.to_owned(),
-                rule: rule.name.clone(),
-                status: "effect_failed".to_owned(),
-                action: rule.effect_action.clone(),
-                at: ts.to_owned(),
-            };
-            state.rule_runs.push(exec.clone());
-            counters.executions.push(exec);
+        let already_failing = state
+            .failing_conditions
+            .get(event_kind)
+            .is_some_and(|s| s.contains(&rule.name));
+        if already_failing {
+            continue;
         }
+        state
+            .failing_conditions
+            .entry(event_kind.to_owned())
+            .or_default()
+            .insert(rule.name.clone());
+        recorded = true;
+        let exec = RuleExecution {
+            event_id: err_event_id.to_owned(),
+            rule: rule.name.clone(),
+            status: "evaluation_failed".to_owned(),
+            action: rule.effect_action.clone(),
+            at: ts.to_owned(),
+        };
+        push_rule_run(state, exec.clone());
+        counters.executions.push(exec);
     }
     recorded
 }
@@ -2810,6 +3182,7 @@ mod tests {
             enabled: true,
             cooldown_seconds: 0,
             last_fired_at: None,
+            max_retries: None,
         };
         orch.upsert_rule(rule).unwrap();
         let mut state = orch.load_state().unwrap();
@@ -2824,15 +3197,16 @@ mod tests {
             processed: false,
         };
         let mut counters = TickCounters::default();
-        let recorded = evaluate_rules_for_event(
+        let outcome = evaluate_rules_for_event(
             &mut state,
             &event,
             Some(&SyntheticKind::FindingUrgent("f-1".to_owned())),
             "2026-12-08T10:00:00Z",
             1_796_000_000,
+            0,
             &mut counters,
         );
-        assert!(recorded);
+        assert!(outcome.any_recorded);
         assert_eq!(state.outbox_seq, 1);
         assert_eq!(state.outbox_pending.len(), 1);
         assert_eq!(state.outbox_pending[0].id, "n1");
