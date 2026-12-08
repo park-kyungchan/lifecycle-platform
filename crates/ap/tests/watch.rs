@@ -1141,9 +1141,13 @@ fn r2_a_held_lock_is_watch_busy_with_nothing_done() {
     let (v, exit) = f.run(&["--read-settings"]);
     assert_eq!((v, exit), (json!({"status": "settings_busy"}), 0));
     assert!(f.calls.borrow().is_empty() && f.reads.borrow().is_empty());
-    // A pass is never blocked by `settings.lock`.
-    let (_, exit) = f.run(&[]);
+    // A pass is never blocked by `settings.lock`: it runs its detectors.
+    let (v, exit) = f.run(&[]);
     assert_eq!(exit, 0);
+    assert!(
+        v["detectors"].is_object() && v.get("status").is_none(),
+        "{v}"
+    );
     drop(settings_held);
 
     std::fs::remove_dir_all(&f.dir).unwrap();
@@ -2619,9 +2623,13 @@ fn r19_a_pass_only_reads_and_writes_only_its_directory() {
     ops(&mut f);
     set_policy(
         &mut f,
-        json!({"hosts": {"pc": {"ssh": "apcheck@ap-checks", "work": "/invented/work", "busy_load": 0.5}}}),
+        json!({"hosts": {"pc": {"ssh": "apcheck@ap-checks", "work": "/invented/work", "busy_load": 0.5}},
+            "repositories": {"example-owner/app": {}}}),
     );
-    f.pass();
+    let v = f.pass();
+    // With repositories the detector checks reads its sources (settings from settings.json).
+    assert_eq!(v["detectors"]["checks"]["state"], "ok", "{v}");
+    assert!(f.programs().iter().any(|(p, _)| p == "gh"));
     assert!(
         f.programs()
             .iter()
@@ -3668,6 +3676,15 @@ fn r38_unreadable_escalates_to_urgent_on_twelfth_consecutive_pass() {
     let s = f.state();
     assert!(s.get("unreadable").is_some_and(Value::is_object));
     assert_eq!(s["unreadable"].get("checks"), None);
+
+    // An unreadable pass after the close reopens the finding at `act`, not at the stored `urgent`.
+    f.settings = None;
+    f.at(15 * 5);
+    f.reset();
+    let v = f.pass();
+    assert_eq!(f.state()["unreadable"]["checks"], json!(1));
+    assert_eq!(v["reopened"], json!([ku]));
+    assert_eq!(f.finding(&ku)["severity"], "act");
 }
 
 // spec: specs/ap/watch.md#R26

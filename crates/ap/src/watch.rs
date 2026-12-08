@@ -491,11 +491,21 @@ impl Pass {
                     }
                 }
                 Some("closed") => {
-                    let mut p = json!({"finding": finding, "evidence": evidence});
+                    let stored = f.map(|f| f["severity"].clone()).unwrap_or(Value::Null);
+                    let mut p = json!({"finding": finding.clone(), "evidence": evidence.clone()});
                     if let Some(subject) = subject(d, sig) {
                         p["subject"] = subject;
                     }
                     self.apply(s, actions::ReopenFinding::NAME, &key, p, Done::Reopened);
+                    // reopen_finding keeps the stored severity (R38): set the signal's in the same pass.
+                    if stored != sig.severity {
+                        let mut p = json!({"finding": finding, "evidence": evidence,
+                            "severity": sig.severity});
+                        if let Some(subject) = subject(d, sig) {
+                            p["subject"] = subject;
+                        }
+                        self.apply(s, actions::SeeFindingAgain::NAME, &key, p, Done::Seen);
+                    }
                 }
                 Some(_) => {}
             }

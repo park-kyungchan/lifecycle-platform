@@ -13,7 +13,7 @@ The contract of each kept verb is its specification under `specs/ap/`; its secti
 | `status` | `ap status [<key> [--requests] \| --term <word>]`, `--brief [<intent>] [--directory <path>]`, `--wait`, `--indicators` | `specs/ap/status.md` |
 | `work` | `ap work [--store <path>]` | `specs/ap/work.md` |
 | `policy` | `ap policy check [<file>]` | `specs/ap/policy.md` R12 to R16 |
-| `watch` | `ap watch [--read-settings | --record-login --totp-file <path> [--replace]]` | `specs/ap/watch.md` |
+| `watch` | `ap watch [--read-settings \| --record-login --totp-file <path> [--replace]]` | `specs/ap/watch.md` |
 | `check` | `ap check <dir> [--timeout <seconds>] [--reason <text>] [-- <command> [<arg>...]]` | `specs/ap/check.md` |
 | `measure` | `ap measure sessions [--since <YYYY-MM-DD>]` | `specs/ap/measure.md` |
 | `orchestrate` | `ap orchestrate <start\|step\|signal\|emit\|rule\|tick\|status> [--state-dir <dir>]` | `specs/ap/orchestrate.md` |
