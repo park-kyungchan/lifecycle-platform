@@ -32,6 +32,12 @@ workflows use (lifecycle-platform `Swatinem/rust-cache@*`; academy-platform `Swa
 secret scanning and its push protection `enabled` (the form of GitHub's `security_and_analysis` answer of a
 public repository); and no Actions secret (`actions_secrets` empty), since no workflow of the three reads one.
 
+The ruleset of `main` names one bypass actor: the repository role Admin (`RepositoryRole` 5, `always`). The
+user switched it on so that a merge can skip a bottlenecked review harness (decision D4 of the intent
+`meta-opt-loop`, 2026-12-08); it is declared here so that the watch no longer reports a decided state. A merge
+through it still needs the required check `rust` green, and the Lead names it with its commit. The user reviews
+the bypass on 2026-12-22; removing it is one edit of `bypass_actors` here and one apply.
+
 The archived repositories have no entry, and nothing here compares or writes their settings:
 `ontology-platform` (the engine's former repository, now `engine/`), `agent-vps-operations` (the former
 operations repository, now `host/`) and `education-dc-gang-a` (an Academy module), each archived by the Lead
