@@ -23,11 +23,11 @@ impl Temp {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("sql")).unwrap();
         Self(dir)
     }
     fn store(&self) -> String {
-        self.0.join("store.sqlite").display().to_string()
+        self.0.join("sql").display().to_string()
     }
     /// The command in process (uid 0 passed): (exit code, stdout as JSON).
     fn run(&self, args: &[&str], stdin: &Value) -> (i32, Value) {
@@ -80,13 +80,32 @@ impl Temp {
             })
             .collect()
     }
-    /// The lines of `refusals.jsonl` (none when it is absent).
+    /// The refused `action_log` rows recorded across installed domain files.
     fn refusal_lines(&self) -> Vec<Value> {
-        std::fs::read_to_string(self.0.join("refusals.jsonl"))
-            .unwrap_or_default()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect()
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(self.0.join("sql")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("sqlite") {
+                continue;
+            }
+            let db = rusqlite::Connection::open(path).unwrap();
+            let mut stmt = db
+                .prepare("SELECT domain,code,action_type FROM action_log WHERE outcome='refused' ORDER BY seq")
+                .unwrap();
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(json!({
+                        "domain": r.get::<_, String>(0)?,
+                        "code": r.get::<_, String>(1)?,
+                        "action_type": r.get::<_, String>(2)?,
+                    }))
+                })
+                .unwrap();
+            for row in rows {
+                out.push(row.unwrap());
+            }
+        }
+        out
     }
     fn search(&self, object_type: &str) -> Vec<Value> {
         let (code, out) = self.run(&["search"], &json!({"object_type":object_type}));
@@ -238,7 +257,7 @@ fn grant_of_one_domain_admits_nothing_in_another() {
     assert!(t.log_rows().is_empty());
     assert!(t.search("beta_item").is_empty());
     let lines = t.refusal_lines();
-    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines.len(), 2, "{lines:?}");
     assert_eq!(lines[0]["domain"], "beta");
     assert_eq!(lines[0]["code"], "action_forbidden");
     assert_eq!(lines[0]["action_type"], "mark");

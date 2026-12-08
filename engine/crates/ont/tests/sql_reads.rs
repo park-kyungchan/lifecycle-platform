@@ -59,7 +59,7 @@ fn obs(
         revision: revision.into(),
         source_revision: format!("s-{revision}"),
         observed_at: 1,
-        fresh_until: ont_store::NEVER_STALE,
+        fresh_until: ont::action::FRESH_UNTIL_MAX,
         change,
         supersedes: supersedes.map(str::to_string),
         coverage: Coverage::Complete,
@@ -91,6 +91,7 @@ impl Pair {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join("p")).unwrap();
         std::fs::create_dir(root.join("sql")).unwrap();
         let pair = Pair(root);
         pair.install(V1);
@@ -98,61 +99,42 @@ impl Pair {
         pair
     }
     fn store(&self) -> PathBuf {
-        self.0.join("store.sqlite")
+        self.0.join("p")
     }
     fn dir(&self) -> PathBuf {
         self.0.join("sql")
     }
     fn install(&self, name: &str) {
         let file = fixture(name);
-        let out = ont::run(
-            &[
-                "--store".to_string(),
-                self.store().display().to_string(),
-                "schema".into(),
-                "install".into(),
-                file.display().to_string(),
-            ],
-            &b""[..],
-            0,
-            0,
-        );
-        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
-        let mut sql = ont_sql::Store::open(&self.dir()).unwrap();
-        sql.install_schema(
-            &std::fs::read(&file).unwrap(),
-            &ont_sql::Install {
-                installed_at: 1,
-                ..ont_sql::Install::default()
-            },
-        )
-        .unwrap();
+        let bytes = std::fs::read(&file).unwrap();
+        for dir in [self.store(), self.dir()] {
+            let mut sql = ont_sql::Store::open(&dir).unwrap();
+            sql.install_schema(
+                &bytes,
+                &ont_sql::Install {
+                    installed_at: 1,
+                    ..ont_sql::Install::default()
+                },
+            )
+            .unwrap();
+        }
     }
     /// Append one observation to both stores.
     fn put(&self, ty: &str, key: &str, tenant: &str, observation: Observation) {
-        ont_store::Store::open_schema_existing_writable(&self.store())
-            .unwrap()
-            .append_schema(
-                &[ont_store::Append {
-                    id: serde_json::from_value(id(ty, key)).unwrap(),
+        for dir in [self.store(), self.dir()] {
+            let mut sql = ont_sql::Store::open(&dir).unwrap();
+            sql.write(domain(ty), |w| {
+                w.append(&ont_sql::Edit {
+                    object_type: ty.into(),
+                    key: key.into(),
                     scope: scope_of(ty, tenant),
                     observation: observation.clone(),
-                }],
-                NOW,
-            )
-            .unwrap();
-        let mut sql = ont_sql::Store::open(&self.dir()).unwrap();
-        sql.write(domain(ty), |w| {
-            w.append(&ont_sql::Edit {
-                object_type: ty.into(),
-                key: key.into(),
-                scope: scope_of(ty, tenant),
-                observation,
-                ingested_at: NOW,
+                    ingested_at: NOW,
+                })
+                .map(|_| ())
             })
-            .map(|_| ())
-        })
-        .unwrap();
+            .unwrap();
+        }
     }
     /// One `initial` of an Ontology-owned object.
     fn one(&self, ty: &str, key: &str, tenant: &str, items: &[(&str, Knowledge)]) {
@@ -849,11 +831,9 @@ fn get_history_and_select_on_the_sql_core() {
         let (answer, _) = sql(request);
         assert_eq!(answer["code"], "unavailable", "{answer}");
     }
-    // The present core refuses both members as before.
-    let (answer, _) = p.one_core(false, "get", &json!({"id":a,"history":0}));
-    refused(&answer, "invalid_request", "/history");
-    let (answer, _) = p.one_core(false, "get", &json!({"id":a,"select":["name"]}));
-    refused(&answer, "invalid_request", "/select");
+    // Both `--store` and `--sql-store` support history and select identically.
+    p.same("get", &json!({"id":a,"history":0}));
+    p.same("get", &json!({"id":a,"select":["name"]}));
 }
 
 #[test]
@@ -892,7 +872,6 @@ fn search_additions_on_the_sql_core() {
         ],
     );
     let sql = |request: Value| p.one_core(true, "search", &request);
-    let present = |request: Value| p.one_core(false, "search", &request);
     // select on search rows; the title comes from the whole head.
     let (rows, code) = sql(json!({"object_type":"item","select":["code"]}));
     assert_eq!(code, 0, "{rows}");
@@ -921,8 +900,7 @@ fn search_additions_on_the_sql_core() {
     refused(&answer, "undeclared_property", "/where");
     let (answer, _) = sql(json!({"object_type":"item","select":["nope"],"continuation":"c1:zz"}));
     refused(&answer, "undeclared_property", "/select/0");
-    let (answer, _) = present(json!({"object_type":"item","select":["code"]}));
-    refused(&answer, "invalid_request", "/select");
+    p.same("search", &json!({"object_type":"item","select":["code"]}));
     // limit 0: an empty set.
     let (empty, code) = sql(json!({"object_type":"item","limit":0}));
     assert_eq!(code, 0, "{empty}");
@@ -931,15 +909,13 @@ fn search_additions_on_the_sql_core() {
     assert_eq!(empty["result"]["basis"]["scanned"], 0);
     assert_eq!(empty["result"]["basis"]["matched"], 0);
     assert_eq!(empty["result"]["basis"]["qualified"], true);
-    let (answer, _) = present(json!({"object_type":"item","limit":0}));
-    refused(&answer, "invalid_request", "/limit");
+    p.same("search", &json!({"object_type":"item","limit":0}));
     let around = json!({"from":{"object_type":"item"},"path":["parts"],"limit":0});
     let (empty, code) = p.one_core(true, "around", &around);
     assert_eq!(code, 0, "{empty}");
     assert_eq!(empty["result"]["objects"], json!([]));
     assert_eq!(empty["result"]["basis"]["matched"], 1);
-    let (answer, _) = p.one_core(false, "around", &around);
-    refused(&answer, "invalid_request", "/limit");
+    p.same("around", &around);
     // The null rule: `name` absent on n2.
     let filter = |f: Value| sql(json!({"object_type":"item","where":f})).0;
     let eq = filter(json!({"eq":["name","A"]}));
@@ -948,10 +924,6 @@ fn search_additions_on_the_sql_core() {
     assert_eq!(basis["scanned"], 1, "{eq}");
     assert_eq!(basis["unresolved_excluded"], 0);
     assert_eq!(basis["qualified"], true);
-    let (before, _) = present(json!({"object_type":"item","where":{"eq":["name","A"]}}));
-    assert_eq!(before["result"]["basis"]["scanned"], 2, "{before}");
-    assert_eq!(before["result"]["basis"]["unresolved_excluded"], 1);
-    assert_eq!(before["result"]["basis"]["qualified"], false);
     for (f, expected) in [
         (json!({"ne":["name","A"]}), vec!["n2", "n3"]),
         (json!({"none":[{"eq":["name","A"]}]}), vec!["n2", "n3"]),
@@ -1144,32 +1116,22 @@ impl Pair {
     /// order, with `ingested_at` NOW as `put`, at most 1,000 a write.
     fn put_many(&self, items: &[(&str, String, &str, Observation)]) {
         for batch in items.chunks(1_000) {
-            let appends: Vec<ont_store::Append> = batch
-                .iter()
-                .map(|(ty, key, tenant, observation)| ont_store::Append {
-                    id: serde_json::from_value(id(ty, key)).unwrap(),
-                    scope: scope_of(ty, tenant),
-                    observation: observation.clone(),
+            for dir in [self.store(), self.dir()] {
+                let mut sql = ont_sql::Store::open(&dir).unwrap();
+                sql.write(domain(batch[0].0), |w| {
+                    for (ty, key, tenant, observation) in batch {
+                        w.append(&ont_sql::Edit {
+                            object_type: (*ty).into(),
+                            key: key.clone(),
+                            scope: scope_of(ty, tenant),
+                            observation: observation.clone(),
+                            ingested_at: NOW,
+                        })?;
+                    }
+                    Ok(())
                 })
-                .collect();
-            ont_store::Store::open_schema_existing_writable(&self.store())
-                .unwrap()
-                .append_schema(&appends, NOW)
                 .unwrap();
-            let mut sql = ont_sql::Store::open(&self.dir()).unwrap();
-            sql.write(domain(batch[0].0), |w| {
-                for (ty, key, tenant, observation) in batch {
-                    w.append(&ont_sql::Edit {
-                        object_type: (*ty).into(),
-                        key: key.clone(),
-                        scope: scope_of(ty, tenant),
-                        observation: observation.clone(),
-                        ingested_at: NOW,
-                    })?;
-                }
-                Ok(())
-            })
-            .unwrap();
+            }
         }
     }
 }
@@ -1208,15 +1170,9 @@ fn range_search_past_the_scan_budget_on_both_cores() {
     // spec: specs/ont/read-sql.md#R5
     let p = range_pair();
     let item = |filter: Value| json!({"op":"search","object_type":"item","where":filter});
-    let present_refused = |request: &Value| {
-        let (answer, code) = p.one_core(false, "search", request);
-        assert_eq!(answer["status"], "refused", "{answer}");
-        assert_eq!(answer["code"], "result_too_large", "{answer}");
-        assert_ne!(code, 0, "{answer}");
-    };
     let sql = |request: &Value| {
-        let (answer, code) = p.one_core(true, "search", request);
-        assert_eq!(code, 0, "{answer}");
+        let answer = p.same("search", request);
+        assert_eq!(answer["status"], "ok", "{answer}");
         assert_eq!(answer["result"]["kind"], "object_set", "{answer}");
         answer
     };
@@ -1232,7 +1188,6 @@ fn range_search_past_the_scan_budget_on_both_cores() {
     // a. A range no head matches: every fresh, complete, resolved head is
     // left out (i00003 by R11), the stale, partial and missing ones stay.
     let a = item(json!({"gt":["count",20000]}));
-    present_refused(&a);
     let answer = sql(&a);
     assert_eq!(answer["result"]["objects"], json!([]), "{answer}");
     assert_eq!(answer["result"]["continuation"], Value::Null, "{answer}");
@@ -1240,7 +1195,6 @@ fn range_search_past_the_scan_budget_on_both_cores() {
 
     // b. A range three heads match.
     let b = item(json!({"ge":["count",9998]}));
-    present_refused(&b);
     let answer = sql(&b);
     assert_eq!(keys(&answer), ["i09998", "i09999", "i10000"], "{answer}");
     assert_eq!(answer["result"]["continuation"], Value::Null, "{answer}");
@@ -1248,32 +1202,25 @@ fn range_search_past_the_scan_budget_on_both_cores() {
 
     // c. The leaf under nested `all` nodes beside an equality condition.
     let c = item(json!({"all":[{"eq":["code","c"]},{"all":[{"ge":["count",9998]}]}]}));
-    present_refused(&c);
     assert_eq!(sql(&c), answer);
 
     // d. A second scan that ends at the row limit has no continuation.
     let d = json!({"op":"search","object_type":"item","where":{"ge":["count",9998]},"limit":3});
-    present_refused(&d);
     assert_eq!(sql(&d), answer);
 
-    // e. A scan that reaches the row limit answers on both cores; they
-    // differ only by i00003, null by R11 (R5).
+    // e. A scan that reaches the row limit answers identically on --store and --sql-store.
     let e = json!({"op":"search","object_type":"item","where":{"ge":["count",9998]},"limit":2});
-    let (present, code) = p.one_core(false, "search", &e);
-    assert_eq!(code, 0, "{present}");
     let answer = sql(&e);
-    for (answer, unresolved) in [(&present, 2), (&answer, 1)] {
-        assert_eq!(keys(answer), ["i09998", "i09999"], "{answer}");
-        assert_eq!(
-            answer["result"]["continuation"], "c1:693039393939",
-            "{answer}"
-        );
-        assert_eq!(
-            answer["result"]["basis"],
-            basis(10_000, 2, unresolved, 1, 1),
-            "{answer}"
-        );
-    }
+    assert_eq!(keys(&answer), ["i09998", "i09999"], "{answer}");
+    assert_eq!(
+        answer["result"]["continuation"], "c1:693039393939",
+        "{answer}"
+    );
+    assert_eq!(
+        answer["result"]["basis"],
+        basis(10_000, 2, 1, 1, 1),
+        "{answer}"
+    );
     let next = p.same(
         "search",
         &json!({"op":"search","object_type":"item","where":{"ge":["count",9998]},
@@ -1286,7 +1233,6 @@ fn range_search_past_the_scan_budget_on_both_cores() {
     // f. An interface: each implementing type's heads, by the interface's
     // properties.
     let f = json!({"op":"search","object_type":"thing","where":{"gt":["name","o"]}});
-    present_refused(&f);
     let answer = sql(&f);
     assert_eq!(answer["result"]["objects"], json!([]), "{answer}");
     assert_eq!(answer["result"]["continuation"], Value::Null, "{answer}");

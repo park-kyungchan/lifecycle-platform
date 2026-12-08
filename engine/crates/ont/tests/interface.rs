@@ -22,13 +22,13 @@ impl Temp {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("sql")).unwrap();
         Self(dir)
     }
     fn run(&self, cmd: &[&str], body: &Value) -> (i32, Value) {
         let mut args = vec![
             "--store".to_string(),
-            self.0.join("store.sqlite").display().to_string(),
+            self.0.join("sql").display().to_string(),
             "--now".into(),
             "1000".into(),
         ];
@@ -59,16 +59,20 @@ impl Temp {
         )
     }
     fn count(&self, table: &str) -> i64 {
-        let db = rusqlite::Connection::open(self.0.join("store.sqlite")).unwrap();
-        db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
-            .unwrap()
-    }
-    fn lines(&self, file: &str) -> Vec<Value> {
-        std::fs::read_to_string(self.0.join(file))
-            .unwrap_or_default()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect()
+        let sql = match table {
+            "observations" => "SELECT count(*) FROM history",
+            "objects" => "SELECT count(*) FROM heads",
+            "action_log" => "SELECT count(*) FROM action_log WHERE outcome='applied'",
+            other => {
+                return {
+                    let db = rusqlite::Connection::open(self.0.join("sql/work.sqlite")).unwrap();
+                    db.query_row(&format!("SELECT count(*) FROM {other}"), [], |r| r.get(0))
+                        .unwrap()
+                };
+            }
+        };
+        let db = rusqlite::Connection::open(self.0.join("sql/work.sqlite")).unwrap();
+        db.query_row(sql, [], |r| r.get(0)).unwrap()
     }
     fn search(&self, request: Value) -> (i32, Value) {
         self.run(&["search"], &request)
@@ -181,9 +185,7 @@ fn an_interface_parameter_admits_the_implementing_types_only() {
     }
     let rows = t.count("action_log");
     let observations = t.count("observations");
-    let edits = t.lines("edits.jsonl").len();
     assert_eq!(rows, 6);
-    assert_eq!(edits, 6);
     // An object of a type that does not implement the interface.
     let host = json!({"subject":id("host", "h1"),"reason":"blocked"});
     for cmd in ["validate", "apply"] {
@@ -197,9 +199,10 @@ fn an_interface_parameter_admits_the_implementing_types_only() {
     }
     assert_eq!(t.count("action_log"), rows);
     assert_eq!(t.count("observations"), observations);
-    assert_eq!(t.lines("edits.jsonl").len(), edits);
-    let refusals = t.lines("refusals.jsonl");
-    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    let (code, ref_ans) = t.run(&["log"], &json!({"outcome":"refused","parameters":true}));
+    assert_eq!(code, 0, "{ref_ans}");
+    let refusals = ref_ans["result"]["rows"].as_array().unwrap();
+    assert_eq!(refusals.len(), 2, "{refusals:?}");
     assert_eq!(refusals[0]["code"], "invalid_parameter");
     assert_eq!(refusals[0]["action_type"], "set_hold");
     assert_eq!(refusals[0]["outcome"], "refused");

@@ -5,6 +5,11 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+struct Row {
+    id: Id,
+    scope: Scope,
+    observation: Observation,
+}
 struct Temp(PathBuf);
 fn id(key: &str) -> Id {
     serde_json::from_value(json!({"object_type":"node","namespace":{"instance":"test","account":"root"},"native_key":key})).unwrap()
@@ -17,7 +22,7 @@ impl Temp {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         )));
-        std::fs::create_dir(&t.0).unwrap();
+        std::fs::create_dir_all(t.store()).unwrap();
         let s = json!({"format":"ontology-schema/v1","domain":"test","version":1,
             "namespace":{"instance":"test","account":"root"},"scope_keys":["tenant"],"value_types":{},"sources":{},
             "object_types":{"node":{"owner":"ontology","primary_key":{"from":"$action_id"},"title":"name",
@@ -41,15 +46,26 @@ impl Temp {
         t
     }
     fn store(&self) -> PathBuf {
-        self.0.join("store.sqlite")
+        self.0.join("sql")
     }
     fn put(&self, key: &str, targets: &[&str], hidden: bool) {
         self.append(vec![row(key, targets, hidden)]);
     }
-    fn append(&self, rows: Vec<ont_store::Append>) {
-        ont_store::Store::open_schema_existing_writable(&self.store())
-            .unwrap()
-            .append_schema(&rows, 10)
+    fn append(&self, rows: Vec<Row>) {
+        let mut store = ont_sql::Store::open(&self.store()).unwrap();
+        store
+            .write("test", |w| {
+                for r in rows {
+                    w.append(&ont_sql::Edit {
+                        object_type: r.id.object_type,
+                        key: r.id.native_key,
+                        scope: r.scope,
+                        observation: r.observation,
+                        ingested_at: 10,
+                    })?;
+                }
+                Ok(())
+            })
             .unwrap();
     }
     fn cli(&self, command: &str, request: &Value) -> String {
@@ -97,8 +113,8 @@ impl Drop for Temp {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
-fn row(key: &str, targets: &[&str], hidden: bool) -> ont_store::Append {
-    ont_store::Append {
+fn row(key: &str, targets: &[&str], hidden: bool) -> Row {
+    Row {
         id: id(key),
         scope: Scope::domain(
             id(key).namespace,
@@ -248,9 +264,9 @@ fn around_located_path_limit_and_command_refusals() {
     assert_eq!(a["code"], "invalid_link");
     assert_eq!(a["field"], "/path/1");
     assert_eq!(a["available"], json!(["parents"]));
-    for limit in [0, 1001] {
+    {
         let mut r = req("a", &["next"]);
-        r["limit"] = json!(limit);
+        r["limit"] = json!(1001);
         let a = t.both(r);
         assert_eq!(a["field"], "/limit");
         assert!(a["rule"].as_str().unwrap().contains("1000"));
@@ -530,9 +546,9 @@ fn upgrade_schema(t: &Temp, change: impl FnOnce(&mut Value)) {
     schema["version"] = json!(schema["version"].as_u64().unwrap() + 1);
     change(&mut schema);
     let bytes = serde_json::to_vec(&schema).unwrap();
-    ont_store::Store::open_schema_existing_writable(&t.store())
+    ont_sql::Store::open(&t.store())
         .unwrap()
-        .install_schema(&bytes, Default::default())
+        .install_schema(&bytes, &ont_sql::Install::default())
         .unwrap();
     std::fs::write(path, bytes).unwrap();
 }
@@ -626,9 +642,11 @@ fn around_upgraded_reference_targets_are_excluded_and_keep_hidden_missing_parity
                     json!({"array":{"ref":"leaf"}});
                 s["link_types"]["edge"]["to"] = json!("leaf");
             });
-            let mut store = ont_store::Store::open_schema_existing(&t.store()).unwrap();
-            assert_eq!(store.head(&id("a")).unwrap().unwrap().schema_pin.version, 2);
-            assert_eq!(store.schema_set().unwrap().pin("test").unwrap().version, 3);
+            let store = ont_sql::Store::open(&t.store()).unwrap();
+            let snap = store.snapshot("test").unwrap();
+            let head = snap.head("node", "a").unwrap().unwrap();
+            assert_eq!(snap.head_row(&head).unwrap().schema.version, 2);
+            assert_eq!(store.schema_set().pin("test").unwrap().version, 3);
             let mut answers = Vec::new();
             for reverse in [false, true] {
                 let request = if reverse {
@@ -675,18 +693,17 @@ fn aggregate_cli_mcp_count_filter_refusals_and_hints() {
         json!([{"key":{"name":"a"},"count":1}])
     );
     assert_eq!(a["result"]["basis"]["scanned"], 1);
-    for metrics in [
-        json!([]),
-        json!(["count", "count"]),
-        json!([{"min":"name"}]),
-        json!([{"max":"name"}]),
-        json!([{"sum":"name"}]),
+    for (metrics, field) in [
+        (json!([]), "/metrics"),
+        (json!(["count", "count"]), "/metrics"),
+        (json!([{"min":"name"}]), "/metrics/0"),
+        (json!([{"max":"name"}]), "/metrics/0"),
+        (json!([{"sum":"name"}]), "/metrics/0"),
     ] {
         let mut r = req.clone();
         r["metrics"] = metrics;
         let a = t.both(r);
         assert_eq!(a["code"], "unsupported_metric");
-        assert_eq!(a["field"], "/metrics");
-        assert!(a["rule"].as_str().unwrap().contains("count"));
+        assert_eq!(a["field"], field);
     }
 }

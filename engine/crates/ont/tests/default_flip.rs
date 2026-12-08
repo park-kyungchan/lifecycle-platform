@@ -198,30 +198,11 @@ fn legacy_default_store_refuses_store_format_old_except_convert() {
                 "{argv:?}: {ans}"
             );
             assert!(
-                ans["hint"]
-                    .as_str()
-                    .is_some_and(|h| h.contains("store convert")),
+                ans["hint"].as_str().is_some_and(|h| h.contains("ont-sql")),
                 "{ans}"
             );
         }
     }
-    // `store convert` is NOT refused `store_format_old` (here it fails on missing target parent before opening source).
-    let missing_target = t.0.join("no-such-parent").join("sql");
-    let (code, ans) = run(
-        &[
-            "--store",
-            ont::LEGACY_DEFAULT_STORE,
-            "store",
-            "convert",
-            missing_target.to_str().unwrap(),
-        ],
-        &Value::Null,
-    );
-    assert_eq!(
-        (code, ans["code"].as_str()),
-        (2, Some("store_not_found")),
-        "{ans}"
-    );
 }
 
 #[test]

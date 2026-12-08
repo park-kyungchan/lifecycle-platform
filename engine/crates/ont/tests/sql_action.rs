@@ -11,7 +11,6 @@ use ont_core::schema::{PropertyType, Schema};
 use ont_core::{Change, Coverage, Id, Knowledge, Lineage, Namespace, Observation, Scope};
 use ont_sql::rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Value, json};
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
@@ -169,7 +168,6 @@ fn lib_value(answer: Result<Answer, Failure>) -> Result<Value, Value> {
 /// A present store `p/store.sqlite` and an SQL store `s/` under one root.
 struct Pair {
     root: PathBuf,
-    installs: Cell<u32>,
 }
 impl Drop for Pair {
     fn drop(&mut self) {
@@ -191,73 +189,46 @@ impl Pair {
         std::fs::create_dir(&root).unwrap();
         std::fs::create_dir(root.join("p")).unwrap();
         std::fs::create_dir(root.join("s")).unwrap();
-        Pair {
-            root,
-            installs: Cell::new(0),
-        }
+        Pair { root }
     }
     fn store(&self) -> PathBuf {
-        self.root.join("p").join("store.sqlite")
+        self.root.join("p")
     }
     fn dir(&self) -> PathBuf {
         self.root.join("s")
     }
     /// The same schema bytes installed in both stores.
     fn install(&self, bytes: &[u8]) {
-        let n = self.installs.get();
-        self.installs.set(n + 1);
-        let file = self.root.join(format!("schema-{n}.json"));
-        std::fs::write(&file, bytes).unwrap();
-        let out = ont::run(
-            &[
-                "--store".to_string(),
-                self.store().display().to_string(),
-                "schema".into(),
-                "install".into(),
-                file.display().to_string(),
-            ],
-            &b""[..],
-            0,
-            0,
-        );
-        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
-        ont_sql::Store::open(&self.dir())
-            .unwrap()
-            .install_schema(
-                bytes,
-                &ont_sql::Install {
-                    installed_at: 1,
-                    ..ont_sql::Install::default()
-                },
-            )
-            .unwrap();
+        for dir in [self.store(), self.dir()] {
+            ont_sql::Store::open(&dir)
+                .unwrap()
+                .install_schema(
+                    bytes,
+                    &ont_sql::Install {
+                        installed_at: 1,
+                        ..ont_sql::Install::default()
+                    },
+                )
+                .unwrap();
+        }
     }
     /// One append, the same in both stores.
     fn put(&self, domain: &str, id: Id, scope: Scope, observation: Observation, ingested_at: u64) {
-        ont_store::Store::open_schema_existing_writable(&self.store())
-            .unwrap()
-            .append_schema(
-                &[ont_store::Append {
-                    id: id.clone(),
-                    scope: scope.clone(),
-                    observation: observation.clone(),
-                }],
-                ingested_at,
-            )
-            .unwrap();
-        ont_sql::Store::open(&self.dir())
-            .unwrap()
-            .write(domain, |w| {
-                w.append(&ont_sql::Edit {
-                    object_type: id.object_type.clone(),
-                    key: id.native_key.clone(),
-                    scope,
-                    observation,
-                    ingested_at,
+        for dir in [self.store(), self.dir()] {
+            ont_sql::Store::open(&dir)
+                .unwrap()
+                .write(domain, |w| {
+                    w.append(&ont_sql::Edit {
+                        object_type: id.object_type.clone(),
+                        key: id.native_key.clone(),
+                        scope: scope.clone(),
+                        observation: observation.clone(),
+                        ingested_at,
+                    })
+                    .map(|_| ())
                 })
-                .map(|_| ())
-            })
-            .unwrap();
+                .unwrap();
+        }
     }
     fn append_task(&self) {
         self.put(
@@ -432,17 +403,6 @@ impl Pair {
             .into_iter()
             .filter(|r| r["outcome"] == outcome)
             .collect()
-    }
-    /// The lines of the present core's `refusals.jsonl`.
-    fn refusal_lines(&self) -> Vec<Value> {
-        std::fs::read_to_string(self.root.join("p").join("refusals.jsonl"))
-            .unwrap_or_default()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect()
-    }
-    fn file_bytes(&self, name: &str) -> Vec<u8> {
-        std::fs::read(self.root.join(name)).unwrap_or_default()
     }
 }
 
@@ -1553,13 +1513,10 @@ fn sql_store_is_taken_by_action_validate_and_apply() {
         (2, Some("invalid_argument"))
     );
     assert!(out.stdout.contains("--sql-store"), "{}", out.stdout);
-    // The capture switch is on beside both stores: the second core's calls
-    // are not captured, and nothing is written beside the present store.
-    for dir in [t.root.join("p"), t.dir()] {
+    // Capture is removed; a capture.on sentinel creates no capture.jsonl.
+    for dir in [t.store(), t.dir()] {
         std::fs::write(dir.join("capture.on"), b"").unwrap();
     }
-    let present_before = listing(&t.root.join("p"));
-    let store_bytes = std::fs::read(t.store()).unwrap();
     let tag = json!({"action_type":"create_tag","parameters":{"label":"sql"},"request_id":"cap-1"});
     let refused = json!({"action_type":"create_tag","parameters":{"label":5}});
     for (args, body, code) in [
@@ -1570,8 +1527,6 @@ fn sql_store_is_taken_by_action_validate_and_apply() {
         let out = t.outcome(true, &args, &serde_json::to_vec(body).unwrap());
         assert_eq!(out.code, code, "{}{}", out.stdout, out.stderr);
     }
-    assert_eq!(listing(&t.root.join("p")), present_before);
-    assert_eq!(std::fs::read(t.store()).unwrap(), store_bytes);
     let allowed: BTreeSet<String> = [
         "work.sqlite",
         "work.sqlite-wal",
@@ -1584,14 +1539,13 @@ fn sql_store_is_taken_by_action_validate_and_apply() {
     let written = listing(&t.dir());
     assert!(written.is_subset(&allowed), "{written:?}");
     assert_eq!(t.applied(), 1);
-    // The present core with the same switch captures its call.
     let out = t.outcome(
         false,
         &["action", "apply"],
         &serde_json::to_vec(&tag).unwrap(),
     );
     assert_eq!(out.code, 0, "{}", out.stdout);
-    assert!(!t.file_bytes("p/capture.jsonl").is_empty());
+    assert!(!t.store().join("capture.jsonl").exists());
 }
 
 #[test]
@@ -1600,20 +1554,23 @@ fn refusal_rows_are_written_in_the_domain_file() {
     // spec: specs/ont/action-sql.md#R11
     let t = setup();
     let log_refused = || {
-        let out = t.outcome(true, &["log"], br#"{"outcome":"refused"}"#);
+        let out = t.outcome(
+            true,
+            &["log"],
+            br#"{"outcome":"refused","parameters":true}"#,
+        );
         assert_eq!(out.code, 0, "{}", out.stdout);
         let mut v: Value = serde_json::from_str(out.stdout.trim()).unwrap();
         v["result"].take()
     };
-    let listed = log_refused();
+    assert_eq!(log_refused()["rows"], json!([]));
     let hold = |rid: &str| {
         json!({"action_type":"set_hold","agent":"ag","request_id":rid,
             "parameters":{"until":"later","effect":"merge","task":task_id()}})
     };
     let (code, ans) = t.apply(hold("r-1"));
     assert_eq!(code, 0, "{ans}");
-    // A refusal the present core records: one refused row, the answer the
-    // present core's (compared by `apply`).
+    // A refusal is recorded in action_log and readable via `ont log` with `outcome:"refused"`.
     let (code, ans) = t.apply(hold("r-2"));
     assert_eq!(
         (code, ans["code"].as_str()),
@@ -1621,24 +1578,30 @@ fn refusal_rows_are_written_in_the_domain_file() {
     );
     let rows = t.rows("work");
     assert_eq!(rows.len(), 2, "{rows:?}");
-    let line = t.refusal_lines().pop().unwrap();
+    let expected_actor_val = expected_actor("cli", Some("ag"), None, None);
+    let expected_params = json!({"effect":"merge","task":task_id(),"until":"later"});
     assert_eq!(
         rows[1],
         json!({
             "seq": 2, "action_id": null, "action_type": "set_hold",
             "domain": "work", "schema_domain": "work", "schema_version": 1,
-            "actor": line["actor"], "submitted_at": NOW,
-            "parameters": line["parameters"], "basis": [], "edits": [],
+            "actor": expected_actor_val, "submitted_at": NOW,
+            "parameters": expected_params, "basis": [], "edits": [],
             "outcome": "refused", "code": "submission_criteria",
             "failed": ["duplicate_active_hold"], "request_id": "r-2",
             "elapsed_ms": null, "functions": []
         })
     );
-    assert_eq!(line["actor"], expected_actor("cli", Some("ag"), None, None));
+    let logged = log_refused();
+    assert_eq!(logged["rows"].as_array().unwrap().len(), 1, "{logged}");
+    assert_eq!(logged["rows"][0]["action_type"], "set_hold");
+    assert_eq!(logged["rows"][0]["code"], "submission_criteria");
     assert_eq!(
-        line["parameters"],
-        json!({"effect":"merge","task":task_id(),"until":"later"})
+        logged["rows"][0]["failed"],
+        json!(["duplicate_active_hold"])
     );
+    assert_eq!(logged["rows"][0]["actor"], expected_actor_val);
+    assert_eq!(logged["rows"][0]["parameters"], expected_params);
     // A recorded code other than submission_criteria has no `failed`.
     let (code, ans) =
         t.apply(json!({"action_type":"record_note","parameters":{"title":42,"task":task_id()}}));
@@ -1666,14 +1629,17 @@ fn refusal_rows_are_written_in_the_domain_file() {
     let (code, ans) = t.validate(hold("r-3"));
     assert_eq!((code, &ans["result"]["valid"]), (0, &json!(false)));
     assert_eq!(t.rows("work").len(), before);
-    // Each file counts its seq alone; log does not list the refused rows.
+    // Each file counts its seq alone; log lists both refused rows newest-first.
     let seqs: Vec<i64> = t
         .rows("work")
         .iter()
         .map(|r| r["seq"].as_i64().unwrap())
         .collect();
     assert_eq!(seqs, [1, 2, 3]);
-    assert_eq!(log_refused(), listed);
+    let logged = log_refused();
+    assert_eq!(logged["rows"].as_array().unwrap().len(), 2, "{logged}");
+    assert_eq!(logged["rows"][0]["code"], "invalid_parameter");
+    assert_eq!(logged["rows"][1]["code"], "submission_criteria");
     assert!(!t.dir().join("refusals.jsonl").exists());
 }
 

@@ -443,25 +443,9 @@ impl<'a> Server<'a> {
     }
 
     /// One tool call: the operation of the subcommand, rendered as the
-    /// subcommand renders it. Returns the `text` and `isError`. The capture
-    /// (`specs/ont/log.md` "Capture") records every return of the call,
-    /// except while the server only reads.
-    fn call(&self, op: ToolOp, tool: &str, arguments: &Value) -> (String, bool) {
-        // A call on the second store core is not captured (`log.md` R29).
-        let capture = if self.config.read_only || self.sql.is_some() {
-            None
-        } else {
-            let entry = if self.remote.is_some() {
-                "serve"
-            } else {
-                "mcp"
-            };
-            crate::log::Capture::start(&self.config.store, entry, tool.to_string())
-        };
-        let (text, is_error, exit) = self.answer(op, arguments);
-        if let Some(capture) = capture {
-            capture.finish(arguments.clone(), &text, exit, capture_name(op));
-        }
+    /// subcommand renders it. Returns the `text` and `isError`.
+    fn call(&self, op: ToolOp, _tool: &str, arguments: &Value) -> (String, bool) {
+        let (text, is_error, _exit) = self.answer(op, arguments);
         (text, is_error)
     }
 
@@ -680,19 +664,6 @@ impl Server<'_> {
     }
 }
 
-/// Where the capture finds the name a tool's arguments name
-/// (`specs/ont/log.md` R28).
-fn capture_name(op: ToolOp) -> crate::log::CaptureName<'static> {
-    use crate::log::CaptureName as Name;
-    match op {
-        ToolOp::Read(Op::Describe | Op::SetRead) => Name::ObjectType,
-        ToolOp::Read(Op::Get) => Name::Id,
-        ToolOp::Read(Op::Fn) => Name::Function(None),
-        ToolOp::Validate | ToolOp::Apply => Name::ActionType,
-        ToolOp::Read(_) | ToolOp::ListActions => Name::Unnamed,
-    }
-}
-
 /// MCP argument feedback for the library's request-id form.
 fn check_request_id(arguments: &Value, required: bool) -> Result<(), Failure> {
     match arguments.get("request_id") {
@@ -736,7 +707,7 @@ pub fn serve(
     reader: impl BufRead,
     writer: impl Write,
 ) -> std::io::Result<Session> {
-    serve_with(config, reader, writer, &execute)
+    serve_sql(config, &config.store, reader, writer)
 }
 
 /// [`serve`] on the second store core under `dir` (`specs/ont/mcp.md`

@@ -26,11 +26,12 @@ impl Temp {
         ));
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         std::fs::create_dir_all(dir.join("notes")).unwrap();
+        std::fs::create_dir_all(dir.join("p")).unwrap();
         std::fs::create_dir_all(dir.join("sql")).unwrap();
         Self(dir)
     }
     fn store(&self) -> PathBuf {
-        self.0.join("store.sqlite")
+        self.0.join("p")
     }
     fn sql(&self) -> PathBuf {
         self.0.join("sql")
@@ -404,47 +405,49 @@ fn index_answers_alike_on_both_cores() {
     t.note("b", "# note b\nunmapped prose\n");
     let (_, answer) = t.alike(30, &[], &objects);
     assert_eq!(entries(&answer), [(0, 0, 3), (10, 0, 1)]);
-    // 35: on each core a refresh of note a with its head's fields and
+    // 35: on each store a refresh of note a with its head's fields and
     // coverage partial; 40: the index refreshes it by coverage.
-    let id: ont_core::Id = serde_json::from_value(
-        json!({"object_type":"note","namespace":{"instance":"test","account":"root"},"native_key":"a"}),
+    let mut obs = {
+        let s = ont_sql::Store::open(&t.sql()).unwrap();
+        let snap = s.snapshot("site").unwrap();
+        let head = snap.head("note", "a").unwrap().unwrap();
+        let row = snap.head_row(&head).unwrap();
+        ont_core::Observation {
+            revision: "r2@35".into(),
+            source_revision: row.source_revision,
+            observed_at: 35,
+            fresh_until: 135,
+            change: ont_core::Change::Refresh,
+            supersedes: Some(head.revision),
+            coverage: ont_core::Coverage::Partial,
+            fields: head.fields,
+            lineage: row.lineage,
+        }
+    };
+    let scope = ont_core::Scope::domain(
+        ont_core::Namespace {
+            instance: "test".into(),
+            account: "root".into(),
+        },
+        "site",
+        std::collections::BTreeMap::new(),
     )
     .unwrap();
-    let head = ont_store::Store::open_schema_existing(&t.store())
-        .unwrap()
-        .head(&id)
-        .unwrap()
-        .unwrap();
-    let mut obs = head.head.observation.clone();
-    obs.supersedes = Some(obs.revision.clone());
-    obs.revision = "r2@35".into();
-    obs.change = ont_core::Change::Refresh;
-    obs.coverage = ont_core::Coverage::Partial;
-    obs.observed_at = 35;
-    obs.fresh_until = 135;
-    ont_store::Store::open_schema_existing_writable(&t.store())
-        .unwrap()
-        .append_schema(
-            &[ont_store::Append {
-                id: head.id.clone(),
-                scope: head.scope.clone(),
-                observation: obs.clone(),
-            }],
-            35,
-        )
-        .unwrap();
-    ont_sql::Store::open(&t.sql())
-        .unwrap()
-        .write("site", |w| {
-            w.append(&ont_sql::Edit {
-                object_type: "note".into(),
-                key: "a".into(),
-                scope: head.scope.clone(),
-                observation: obs.clone(),
-                ingested_at: 35,
+    let _ = &mut obs;
+    for dir in [t.store(), t.sql()] {
+        ont_sql::Store::open(&dir)
+            .unwrap()
+            .write("site", |w| {
+                w.append(&ont_sql::Edit {
+                    object_type: "note".into(),
+                    key: "a".into(),
+                    scope: scope.clone(),
+                    observation: obs.clone(),
+                    ingested_at: 35,
+                })
             })
-        })
-        .unwrap();
+            .unwrap();
+    }
     let (_, answer) = t.alike(40, &[], &objects);
     assert_eq!(entries(&answer), [(0, 0, 3), (10, 0, 1)]);
     // 50: refresh by pin, version 2 installed on both.
@@ -468,45 +471,4 @@ fn index_answers_alike_on_both_cores() {
     // One source by name too.
     let (code, _) = t.alike(710, &["--source", "notes"], &objects);
     assert_eq!(code, 0);
-}
-
-#[test]
-fn converted_store_indexes_as_the_present_core() {
-    // spec: specs/ont/index.md#R47
-    // spec: specs/ont/convert.md#R1
-    let t = Temp::new();
-    t.bin("a", "alpha");
-    t.bin("b", "beta");
-    t.install_present(&t.site());
-    let present = |now: u64| t.ont(false, now, &["index", "--source", "artifacts"], "");
-    assert_eq!(present(10).0, 0);
-    let (code, out) = present(5000);
-    assert_eq!(code, 0, "{out}");
-    assert_eq!(source(&parse(&out), "artifacts")["renewed"], 2);
-    // The copy: `store convert` into a new directory.
-    let dir = t.0.join("converted");
-    let (code, out) = run(
-        &[
-            "--store",
-            &t.store().display().to_string(),
-            "store",
-            "convert",
-            &dir.display().to_string(),
-        ],
-        "",
-    );
-    assert_eq!(code, 0, "{out}");
-    std::fs::remove_dir_all(t.sql()).unwrap();
-    std::fs::rename(&dir, t.sql()).unwrap();
-    t.bin("a", "alpha changed");
-    std::fs::remove_file(t.0.join("bin/b")).unwrap();
-    t.bin("c", "gamma");
-    let (a, b, c) = (t.path("bin/a"), t.path("bin/b"), t.path("bin/c"));
-    let (code, answer) = t.alike(
-        6000,
-        &["--source", "artifacts"],
-        &[("artifact", &a), ("artifact", &b), ("artifact", &c)],
-    );
-    assert_eq!(code, 0, "{answer}");
-    assert_eq!(appended(source(&answer, "artifacts")), [1, 1, 0, 1]);
 }

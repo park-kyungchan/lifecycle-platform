@@ -20,13 +20,13 @@ impl Temp {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("sql")).unwrap();
         Self(dir)
     }
     fn run(&self, cmd: &[&str], body: &Value) -> (i32, Value) {
         let mut args = vec![
             "--store".to_string(),
-            self.0.join("store.sqlite").display().to_string(),
+            self.0.join("sql").display().to_string(),
             "--now".into(),
             "1000".into(),
         ];

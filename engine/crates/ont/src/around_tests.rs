@@ -1,7 +1,8 @@
 //! Ordering probes exercise the same snapshot evaluator as the public read.
 use super::*;
+use crate::sql::{SqlRead, TestStore as Store};
+use crate::store_types::Append;
 use ont_core::{Change, Coverage, Lineage, Namespace, Observation};
-use ont_store::{Append, Store};
 use std::cell::{Cell, RefCell};
 
 fn id(ty: &str, key: &str) -> Id {
@@ -73,14 +74,14 @@ fn memory(hidden: bool) -> Store {
     store
 }
 struct Probe<'a, 'b> {
-    tx: &'a SchemaRead<'b>,
+    tx: &'a SqlRead<'b>,
     poison: Option<Id>,
     metadata_reads: Cell<usize>,
     named_reads: Cell<usize>,
     payload_reads: RefCell<Vec<Id>>,
 }
 impl<'a, 'b> Probe<'a, 'b> {
-    fn new(tx: &'a SchemaRead<'b>, poison: Option<Id>) -> Self {
+    fn new(tx: &'a SqlRead<'b>, poison: Option<Id>) -> Self {
         Self {
             tx,
             poison,
@@ -92,32 +93,31 @@ impl<'a, 'b> Probe<'a, 'b> {
 }
 impl AroundSource for Probe<'_, '_> {
     fn schema_set(&self) -> &SchemaSet {
-        self.tx.schema_set()
+        AroundSource::schema_set(self.tx)
     }
     fn head_access(&self, id: &Id) -> Result<Option<HeadAccess>, StoreRefusal> {
         self.metadata_reads.set(self.metadata_reads.get() + 1);
         self.named_reads.set(self.named_reads.get() + 1);
-        self.tx.head_access(id)
+        AroundSource::head_access(self.tx, id)
     }
     fn candidate_access(
         &self,
         ty: &str,
-        condition: Option<&ont_store::schema_mode::CandidateCondition>,
+        condition: Option<&CandidateCondition>,
         now: u64,
         limit: usize,
         after: Option<&Id>,
         scopes: &[Scope],
     ) -> Result<Vec<HeadAccess>, StoreRefusal> {
         self.metadata_reads.set(self.metadata_reads.get() + 1);
-        self.tx
-            .candidate_access(ty, condition, now, limit, after, scopes)
+        AroundSource::candidate_access(self.tx, ty, condition, now, limit, after, scopes)
     }
     fn head_after_access(&self, access: &HeadAccess) -> Result<Option<SchemaHead>, StoreRefusal> {
         self.payload_reads.borrow_mut().push(access.id.clone());
         if self.poison.as_ref() == Some(&access.id) {
             return Err(StoreRefusal::new("store_failure"));
         }
-        self.tx.head_after_access(access)
+        AroundSource::head_after_access(self.tx, access)
     }
 }
 fn request(path: &[&str]) -> AroundRequest {
@@ -142,7 +142,9 @@ fn around_admits_hidden_target_before_poison_payload_read() {
             .read_schema(|tx| {
                 let probe = Probe::new(tx, Some(id("node", "z")));
                 if hidden {
-                    let access = tx.head_access(&id("node", "z")).unwrap().unwrap();
+                    let access = AroundSource::head_access(tx, &id("node", "z"))
+                        .unwrap()
+                        .unwrap();
                     assert!(
                         probe.head_after_access(&access).is_err(),
                         "poison must be active"
@@ -202,7 +204,7 @@ fn around_named_target_type_head_cap_is_independent_of_start_and_reference_budge
     // spec: specs/ont/read.md#R72
     let mut store = memory(false);
     store
-        .write(10, |tx| {
+        .write("test", 10, |tx| {
             for i in 0..=SCAN_LIMIT {
                 tx.append(&row("leaf", &i.to_string(), false))?;
             }
@@ -210,7 +212,7 @@ fn around_named_target_type_head_cap_is_independent_of_start_and_reference_budge
         })
         .unwrap();
     store.read_schema(|tx| {
-        let principal=Principal::bind(tx.schema_set()).unwrap();
+        let principal=Principal::bind(AroundSource::schema_set(tx)).unwrap();
         let admission=principal.authority().admit(principal.session()).unwrap();
         let mut reader=Reader {tx,admission:&admission,now:10,loaded:BTreeMap::new(),counts:BTreeMap::new(),oversized:BTreeSet::new(),basis:Basis::default()};
         assert!(reader.named(&id("node","a")).unwrap().is_some());
@@ -225,7 +227,12 @@ fn around_reference_limit_refuses_before_iteration() {
     // spec: specs/ont/read.md#R77
     let mut store = memory(false);
     store.read_schema(|tx| {
-        let head = tx.head_after_access(&tx.head_access(&id("node", "a")).unwrap().unwrap()).unwrap().unwrap();
+        let head = AroundSource::head_after_access(
+            tx,
+            &AroundSource::head_access(tx, &id("node", "a")).unwrap().unwrap(),
+        )
+        .unwrap()
+        .unwrap();
         let mut examined = MAX_REFERENCE_ENTRIES;
         assert!(matches!(refs(&head, "edges", &mut examined), Err(Failure::Refused(r)) if r.code == "result_too_large"));
         assert_eq!(examined, MAX_REFERENCE_ENTRIES);

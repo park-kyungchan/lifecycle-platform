@@ -27,7 +27,7 @@ ROUTING = REPO / "evals" / "routing" / "run"
 SCHEMA = REPO / "ontology" / "work.schema.json"
 ONT = os.environ.get("ONT_BIN", "")
 PY = sys.executable
-HOST_STORE = "/var/lib/ontology-platform/ont"
+HOST_STORE = "/var/lib/ontology-platform/ont/v2"
 
 FAKE_SYSTEMD_RUN = r'''#!@PY@
 import json, os, subprocess, sys
@@ -131,7 +131,7 @@ for act in beh.get("actions", []):
     body = {"action_type": act["type"], "request_id": act["id"], "agent": "t", "session": "t", "role": "lead", "parameters": fill(act["params"])}
     if act.get("role"):
         body["role"] = act["role"]
-    p = subprocess.run(["ont", "--store", store + "/ontology.sqlite", "action", "apply"], input=json.dumps(body),
+    p = subprocess.run(["ont", "--store", store, "action", "apply"], input=json.dumps(body),
                        capture_output=True, text=True)
     for e in (json.loads(p.stdout).get("result") or {}).get("edits", []):
         if e["change"] == "initial":
@@ -362,10 +362,10 @@ class Scored(unittest.TestCase):
             self.assertIn("--store", a)
             path = a[a.index("--store") + 1]
             self.assertTrue(path.startswith(str(self.w.out)), path)
-            self.assertFalse(path.startswith(HOST_STORE))
-            stores.add(os.path.dirname(path))
+            self.assertFalse(path.startswith("/var/lib/ontology-platform/ont"))
+            stores.add(path)
             if c["fake_store"]:
-                self.assertEqual(os.path.dirname(path), c["fake_store"])
+                self.assertEqual(path, c["fake_store"])
         sessions = {c["fake_store"] for c in calls if c["fake_store"]}
         self.assertEqual(sessions, {str(self.w.sample(cid)) + ".store" for cid, _, p in SCENES if p.get("actions")})
         for c in self.w.lines("cli.jsonl"):
@@ -374,8 +374,8 @@ class Scored(unittest.TestCase):
     def test_every_store_is_its_own_and_built_from_the_schema_of_the_tree(self):
         for cid, c, _ in SCENES:
             store = str(self.w.sample(cid)) + ".store"
-            self.assertTrue(os.path.isfile(store + "/ontology.sqlite"), cid)
-        out = subprocess.run([ONT, "--store", str(self.w.sample("none")) + ".store/ontology.sqlite", "schema", "check", str(SCHEMA)],
+            self.assertTrue(os.path.isfile(store + "/work.sqlite"), cid)
+        out = subprocess.run([ONT, "--store", str(self.w.sample("none")) + ".store", "schema", "check", str(SCHEMA)],
                              capture_output=True, text=True)
         self.assertEqual(out.returncode, 0)
         host = [json.loads(x) for x in Path(self.w.sample("none").with_suffix(".jsonl")).read_text().splitlines()]
@@ -550,7 +550,7 @@ class Session(unittest.TestCase):
         stores = [str(self.w.sample("two", n)) + ".store" for n in (1, 2)]
         self.assertEqual(len({str(c["env"]["FAKE_STORE"]) for c in self.w.lines("cli.jsonl")}), 2)
         for s in stores:
-            r = subprocess.run([ONT, "--store", s + "/ontology.sqlite", "search"], input='{"object_type":"intent"}',
+            r = subprocess.run([ONT, "--store", s, "search"], input='{"object_type":"intent"}',
                                capture_output=True, text=True)
             fields = json.loads(r.stdout)["result"]["objects"][0]["head"]["fields"]
             self.assertEqual(fields["status"]["value"], "confirmed")
@@ -566,7 +566,7 @@ class Session(unittest.TestCase):
         code, out, r = self.w.answers("--samples", "1", "--case", "two", env=self.w.env(**who))
         self.assertEqual((code, r.stderr), (0, ""), out)
         self.assertEqual([c for c in self.w.lines("cli.jsonl") if any(k in c["env"] for k in who)], [])
-        store = str(self.w.sample("two")) + ".store/ontology.sqlite"
+        store = str(self.w.sample("two")) + ".store"
         rows = json.loads(subprocess.run([ONT, "--store", store, "log"], input="{}", capture_output=True, text=True).stdout)["result"]["rows"]
         self.assertEqual(len(rows), 6)
         self.assertEqual({(x["actor"]["agent"], x["actor"].get("role")) for x in rows}, {("seed", "lead")})

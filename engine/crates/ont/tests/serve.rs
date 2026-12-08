@@ -37,7 +37,7 @@ impl Temp {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("sql")).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         Self { dir }
     }
@@ -47,7 +47,7 @@ impl Temp {
     }
 
     fn store(&self) -> PathBuf {
-        self.path("store.sqlite")
+        self.path("sql")
     }
 
     fn write_script(&self, name: &str, body: &str) -> String {
@@ -82,15 +82,33 @@ impl Temp {
     }
 
     fn write_roles(&self, roles: &Value) {
-        let path = self.path("roles.json");
+        let path = self.store().join("roles.json");
         std::fs::write(&path, roles.to_string()).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
     fn last_edit_actor(&self) -> Value {
-        let text = std::fs::read_to_string(self.path("edits.jsonl")).unwrap();
-        let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
-        last["actor"].clone()
+        let mut latest: Option<(i64, Value)> = None;
+        for entry in std::fs::read_dir(self.store()).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("sqlite") {
+                continue;
+            }
+            let db = rusqlite::Connection::open(path).unwrap();
+            let row: Option<(i64, String)> = db
+                .query_row(
+                    "SELECT seq,actor FROM action_log WHERE outcome='applied' ORDER BY seq DESC LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .ok();
+            if let Some((seq, actor)) = row
+                && latest.as_ref().is_none_or(|(best, _)| seq >= *best)
+            {
+                latest = Some((seq, serde_json::from_str(&actor).unwrap()));
+            }
+        }
+        latest.unwrap().1
     }
 }
 
@@ -584,12 +602,13 @@ fn cli_argument_validation_bind_tailnet_only_and_store_precheck() {
     let body: Value = serde_json::from_slice(&ro.stdout).unwrap();
     assert_eq!(body["code"], "read_only_call");
 
-    // Missing store refuses store_not_found and never creates a store file
-    assert!(!t.store().exists());
+    // Missing store refuses store_not_found and never creates a store directory
+    let missing_store = t.path("missing-store");
+    assert!(!missing_store.exists());
     let out = ont::run(
         &[
             "--store".into(),
-            store.clone(),
+            missing_store.display().to_string(),
             "serve".into(),
             "--bind".into(),
             "100.64.0.1:8080".into(),
@@ -601,11 +620,15 @@ fn cli_argument_validation_bind_tailnet_only_and_store_precheck() {
     assert_eq!(out.code, 2);
     let body: Value = serde_json::from_str(&out.stdout).unwrap();
     assert_eq!(body["code"], "store_not_found");
-    assert!(!t.store().exists(), "serve must never create a store file");
+    assert!(
+        !missing_store.exists(),
+        "serve must never create a store directory"
+    );
 
     // Corrupt/foreign store refuses internal exit 1
-    let bad_store = t.path("corrupt.sqlite");
-    std::fs::write(&bad_store, b"not a sqlite database").unwrap();
+    let bad_store = t.path("corrupt");
+    std::fs::create_dir(&bad_store).unwrap();
+    std::fs::write(bad_store.join("work.sqlite"), b"not a sqlite database").unwrap();
     let out = ont::run(
         &[
             "--store".into(),
@@ -1036,8 +1059,9 @@ fn all_v1_endpoints_status_codes_and_excluded_admin_endpoints() {
     srv.stop();
 
     // 500 Internal Server Error on damaged store
-    let bad_store = t.path("damaged.sqlite");
-    std::fs::write(&bad_store, b"corrupt-bytes").unwrap();
+    let bad_store = t.path("damaged");
+    std::fs::create_dir(&bad_store).unwrap();
+    std::fs::write(bad_store.join("work.sqlite"), b"corrupt-bytes").unwrap();
     let srv_bad = RunningServer::start(
         Config {
             store: bad_store,
@@ -1197,8 +1221,17 @@ fn remote_attribution_roles_json_and_spoofing_resistance() {
     let j = r.json();
     assert_eq!(j["code"], "role_not_admitted");
     assert_eq!(j["detail"], "role_not_listed");
-    let refusals_text = std::fs::read_to_string(t.path("refusals.jsonl")).unwrap();
-    let last_refusal: Value = serde_json::from_str(refusals_text.lines().last().unwrap()).unwrap();
+    let log_args = vec![
+        "--store".to_string(),
+        t.store().display().to_string(),
+        "--now".to_string(),
+        NOW.to_string(),
+        "log".to_string(),
+    ];
+    let log_out = ont::run(&log_args, &br#"{"outcome":"refused","limit":1}"#[..], 0, 0);
+    assert_eq!(log_out.code, 0, "{} {}", log_out.stdout, log_out.stderr);
+    let log_ans: Value = serde_json::from_str(&log_out.stdout).unwrap();
+    let last_refusal = &log_ans["result"]["rows"][0];
     assert_eq!(last_refusal["actor"]["principal"], "ts:tag:worker");
     assert_eq!(last_refusal["actor"]["host"], "worker-2");
     assert_eq!(last_refusal["code"], "role_not_admitted");
@@ -1733,142 +1766,4 @@ fn http_framing_header_limit_concurrency_cap_and_panic_containment() {
 
     // Clean shutdown drains and returns Ok(())
     srv.stop();
-}
-
-/// The lines of `capture.jsonl` beside the store of `t` (none when absent).
-fn capture_lines(t: &Temp) -> Vec<Value> {
-    std::fs::read_to_string(t.path("capture.jsonl"))
-        .map(|s| {
-            s.lines()
-                .map(|l| serde_json::from_str(l).unwrap())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-fn capture_server(t: &Temp) -> RunningServer {
-    let fn_prog = t.write_script("echo_fn.sh", "cat >/dev/null; echo '{\"echoed\":\"yes\"}'");
-    t.install_schema(&synthetic_schema(&fn_prog));
-    RunningServer::start(
-        Config {
-            store: t.store(),
-            now: Some(NOW),
-            client: String::new(),
-        },
-        MockResolver::ok("ts:alice@example.com", "laptop-1"),
-    )
-}
-fn capture_on(t: &Temp) {
-    let domain = synthetic_schema("")["domain"].as_str().unwrap().to_string();
-    std::fs::write(t.path("capture.on"), format!("{domain}\n")).unwrap();
-}
-
-#[test]
-fn capture_a_v1_get_has_entry_serve_and_the_same_response() {
-    // spec: specs/ont/log.md#R31
-    // spec: specs/ont/log.md#R18
-    let t = Temp::new("cap1");
-    let srv = capture_server(&t);
-    let create = json!({
-        "action_type": "create_item",
-        "parameters": {"title": "alpha", "status": "open"},
-        "request_id": "cap-item-1"
-    });
-    let r = http_req(
-        srv.addr,
-        "POST",
-        "/v1/action/apply",
-        &[],
-        create.to_string().as_bytes(),
-    );
-    assert_eq!(r.status, 200, "{}", r.body);
-    let request = json!({"id": r.json()["result"]["edits"][0]["id"].clone()});
-    let off = http_req(
-        srv.addr,
-        "POST",
-        "/v1/get",
-        &[],
-        request.to_string().as_bytes(),
-    );
-    assert_eq!(off.status, 200, "{}", off.body);
-    assert!(capture_lines(&t).is_empty());
-    capture_on(&t);
-    let on = http_req(
-        srv.addr,
-        "POST",
-        "/v1/get",
-        &[],
-        request.to_string().as_bytes(),
-    );
-    assert_eq!(
-        (on.status, &on.headers, &on.body),
-        (off.status, &off.headers, &off.body)
-    );
-    srv.stop();
-    let lines = capture_lines(&t);
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    let line = &lines[0];
-    assert_eq!(line["entry"], "serve");
-    assert_eq!(line["operation"], "/v1/get");
-    assert_eq!(line["domain"], synthetic_schema("")["domain"]);
-    assert_eq!(line["exit"], 0);
-    assert_eq!(line["request"], request);
-    assert_eq!(line["answer"], on.json());
-    assert_eq!(line["schema"]["version"], 1);
-}
-
-#[test]
-fn capture_a_tools_call_over_http_has_entry_serve() {
-    // spec: specs/ont/log.md#R30
-    // spec: specs/ont/log.md#R18
-    let t = Temp::new("cap2");
-    let srv = capture_server(&t);
-    let call = json!({"jsonrpc":"2.0","id":7,"method":"tools/call",
-        "params":{"name":"ont_search","arguments":{"object_type":"item"}}})
-    .to_string();
-    let off = http_req(srv.addr, "POST", "/mcp", &[], call.as_bytes());
-    assert_eq!(off.status, 200, "{}", off.body);
-    assert_eq!(off.json()["result"]["isError"], false, "{}", off.body);
-    assert!(capture_lines(&t).is_empty());
-    capture_on(&t);
-    let on = http_req(srv.addr, "POST", "/mcp", &[], call.as_bytes());
-    assert_eq!(
-        (on.status, &on.headers, &on.body),
-        (off.status, &off.headers, &off.body)
-    );
-    srv.stop();
-    let lines = capture_lines(&t);
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    let line = &lines[0];
-    assert_eq!(line["entry"], "serve");
-    assert_eq!(line["operation"], "ont_search");
-    assert_eq!(line["domain"], synthetic_schema("")["domain"]);
-    assert_eq!(line["exit"], 0);
-    assert_eq!(line["request"], json!({"object_type":"item"}));
-}
-
-#[test]
-fn capture_a_forbidden_call_writes_nothing() {
-    // spec: specs/ont/log.md#R31
-    let t = Temp::new("cap3");
-    let fn_prog = t.write_script("echo_fn.sh", "cat >/dev/null; echo '{}'");
-    t.install_schema(&synthetic_schema(&fn_prog));
-    capture_on(&t);
-    let resolver = MockResolver::ok("ts:alice@example.com", "laptop-1");
-    resolver.set(Err("not a tailnet peer".to_string()));
-    let srv = RunningServer::start(
-        Config {
-            store: t.store(),
-            now: Some(NOW),
-            client: String::new(),
-        },
-        resolver,
-    );
-    let r = http_req(srv.addr, "POST", "/v1/get", &[], b"{}");
-    assert_eq!(r.status, 403, "{}", r.body);
-    let r = http_req(srv.addr, "POST", "/v1/absent", &[], b"{}");
-    srv.stop();
-    assert_eq!(r.status, 403, "{}", r.body);
-    for name in ["capture.jsonl", "capture.jsonl.lock"] {
-        assert!(std::fs::symlink_metadata(t.path(name)).is_err(), "{name}");
-    }
 }

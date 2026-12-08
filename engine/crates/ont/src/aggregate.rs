@@ -5,7 +5,7 @@
 use crate::around::AroundSource;
 use crate::get::OneObject;
 use crate::principal::Principal;
-use crate::refusal::{open_store, st};
+use crate::refusal::st;
 use crate::search::{self, Filter, SCAN_LIMIT, Tri};
 use crate::{Answer, Context, Failure, Refusal, internal};
 use ont_core::schema::{Owner, PropertyType, ScalarType, Schema};
@@ -38,7 +38,7 @@ impl AggregateRequest {
         req.check()?;
         Ok(req)
     }
-    fn check(&self) -> Result<(), Refusal> {
+    pub(crate) fn check(&self) -> Result<(), Refusal> {
         if self.op.as_deref().is_some_and(|op| op != "aggregate") {
             return Err(Refusal::input(
                 "invalid_request",
@@ -160,10 +160,9 @@ fn bucket(groups: &mut BTreeMap<String, Value>, key: Value, count: u64) -> Resul
 }
 
 pub fn aggregate(ctx: &Context, req: &AggregateRequest) -> Result<Answer, Failure> {
-    req.check()?;
-    let mut store = open_store(&ctx.store, false)?;
-    st!(store.read_schema(|tx| read_aggregate(ctx, req, tx)))
+    crate::sql::aggregate_req(ctx, req, &ctx.store)
 }
+#[cfg(test)]
 fn read_aggregate(
     ctx: &Context,
     req: &AggregateRequest,

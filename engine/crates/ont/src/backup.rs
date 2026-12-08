@@ -1,10 +1,7 @@
-//! `backup`: one verified copy of the store, newest three kept; on the
-//! second store core one verified copy of each domain's file
+//! `backup`: one verified copy of each domain's file, newest three kept
 //! (`specs/ont/read-sql.md` R30, R31).
-use crate::principal::fresh_revision;
-use crate::refusal::{io, open_store, st, store_err};
-use crate::{Answer, Context, Failure, Refusal, sha256_hex};
-use ont_store::Store;
+use crate::refusal::io;
+use crate::{Answer, Context, Failure, sha256_hex};
 use serde_json::{Value, json};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -14,35 +11,10 @@ pub struct BackupRequest {}
 
 const KEEP: usize = 3;
 
-/// A finished backup. `retention_failure` is `code@file:line` when the
-/// copy is good but removing an older copy failed.
-#[derive(Debug)]
-pub(crate) struct Taken {
-    pub path: PathBuf,
-    pub sha256: String,
-    pub retention_failure: Option<String>,
-}
-
-/// Back up an existing store (opened read-only, never created), comparing
-/// and repairing the edits export beside it in full. No principal is bound:
-/// a backup needs no grant.
+/// Back up an existing SQL store directory (`ont-sql`), keeping the newest
+/// three copies per domain. No principal is bound: a backup needs no grant.
 pub fn backup(ctx: &Context, _req: &BackupRequest) -> Result<Answer, Failure> {
-    crate::refuse_read_only(ctx)?;
-    let mut store = open_store(&ctx.store, false)?;
-    let revision = fresh_revision()?;
-    let pins = st!(store.schema_pins());
-    let edits_log = crate::action::verify_edits_file(&ctx.store);
-    let taken = take(&mut store, &ctx.store, ctx.now)?;
-    Ok(Answer::Enveloped {
-        pins,
-        revision,
-        result: json!({
-            "path":taken.path.display().to_string(),
-            "sha256":taken.sha256,
-            "retention_failure":taken.retention_failure,
-            "edits_log":edits_log.as_str()
-        }),
-    })
+    crate::sql::backup(ctx, &ctx.store)
 }
 
 /// `(YYYYMMDDTHHMMSSZ, n)` of a name `ontology-<stamp>(-<n>)?.sqlite` as this
@@ -130,56 +102,6 @@ pub(crate) fn backup_dir(dir: PathBuf) -> Result<PathBuf, Failure> {
         }
     }
     Ok(dir)
-}
-
-/// One backup of `store` into `<store dir>/backup/`: `VACUUM INTO` inside the
-/// 0700 directory, then mode 0600 before anything is answered, then a
-/// readback in mode `Schema` that compares pins (a copy that fails is
-/// removed). A failed `VACUUM INTO` removes its partial target. Keeps the
-/// newest three of the names this command writes; a failure of that step is
-/// reported in `retention_failure` and does not fail the backup.
-pub(crate) fn take(store: &mut Store, store_path: &Path, now: u64) -> Result<Taken, Failure> {
-    let dir = backup_dir(
-        store_path
-            .parent()
-            .map(|p| p.join("backup"))
-            .unwrap_or_else(|| PathBuf::from("backup")),
-    )?;
-    let stamp = utc_stamp(now);
-    let mut target = dir.join(format!("ontology-{stamp}.sqlite"));
-    let mut n = 2;
-    while target.exists() {
-        target = dir.join(format!("ontology-{stamp}-{n}.sqlite"));
-        n += 1;
-    }
-    let before = st!(store.schema_pins());
-    if let Err(e) = store.backup_to(&target) {
-        // `backup_to` refuses an existing target before it writes, so any
-        // other failure may have left a partial file of ours.
-        if e.code != "backup_target_exists" {
-            let _ = std::fs::remove_file(&target);
-        }
-        return Err(store_err(e));
-    }
-    let verified = (|| -> Result<(), Failure> {
-        set_mode(&target, 0o600)?;
-        let mut copy = st!(Store::open_schema_existing(&target));
-        if st!(copy.schema_pins()) != before {
-            return Err(Refusal::new("backup_pin_mismatch").into());
-        }
-        Ok(())
-    })();
-    if let Err(e) = verified {
-        let _ = std::fs::remove_file(&target);
-        return Err(e);
-    }
-    let bytes = io!(std::fs::read(&target), "backup_read_failed");
-    let retention_failure = retain(&dir, "ontology", &target).err().map(failure_text);
-    Ok(Taken {
-        path: target,
-        sha256: sha256_hex(&bytes),
-        retention_failure,
-    })
 }
 
 /// A retention failure as `retention_failure` names it.

@@ -69,18 +69,22 @@ impl Temp {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("sql")).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(dir.join("sql"), std::fs::Permissions::from_mode(0o755)).unwrap();
         Self(dir)
     }
     fn path(&self, name: &str) -> PathBuf {
         self.0.join(name)
     }
+    fn store_dir(&self) -> PathBuf {
+        self.path("sql")
+    }
     fn store(&self) -> String {
-        self.path("store.sqlite").display().to_string()
+        self.store_dir().display().to_string()
     }
     fn roles(&self) -> PathBuf {
-        self.path("roles.json")
+        self.store_dir().join("roles.json")
     }
     fn file(&self, name: &str, text: &str, mode: u32) -> String {
         let path = self.path(name);
@@ -102,7 +106,7 @@ impl Temp {
     /// `roles.json` with `text`, mode 0600, owned by this process.
     fn write_roles(&self, text: &str) {
         let _ = std::fs::remove_file(self.roles());
-        self.file("roles.json", text, 0o600);
+        self.file("sql/roles.json", text, 0o600);
     }
     /// `roles.json` admitting this process's principal to `roles`.
     fn admit(&self, roles: &[&str]) {
@@ -156,15 +160,52 @@ impl Temp {
             Err(Failure::Internal(i)) => panic!("{i:?}"),
         }
     }
-    /// The lines of `refusals.jsonl`, parsed.
+    /// Refused action rows in `alpha.sqlite`'s `action_log`, in `seq` order.
     fn lines(&self) -> Vec<Value> {
-        match std::fs::read_to_string(self.path("refusals.jsonl")) {
-            Ok(text) => text
-                .lines()
-                .map(|l| serde_json::from_str(l).unwrap())
-                .collect(),
-            Err(_) => Vec::new(),
+        let db = self.store_dir().join("alpha.sqlite");
+        if !db.exists() {
+            return Vec::new();
         }
+        let conn = ont_sql::rusqlite::Connection::open(&db).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT action_type, actor, code, schema_version, submitted_at FROM action_log WHERE outcome='refused' ORDER BY seq ASC")
+            .unwrap();
+        stmt.query_map([], |r| {
+            let actor: String = r.get(1)?;
+            Ok(json!({
+                "action_type": r.get::<_, String>(0)?,
+                "actor": serde_json::from_str::<Value>(&actor).unwrap(),
+                "code": r.get::<_, Option<String>>(2)?,
+                "schema_version": r.get::<_, u64>(3)?,
+                "submitted_at": r.get::<_, u64>(4)?,
+            }))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    }
+    /// Refused function call rows in `alpha.sqlite`'s `fn_calls`, in `seq` order.
+    fn fn_refusal_rows(&self) -> Vec<Value> {
+        let db = self.store_dir().join("alpha.sqlite");
+        if !db.exists() {
+            return Vec::new();
+        }
+        let conn = ont_sql::rusqlite::Connection::open(&db).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT function, actor, code, called_at FROM fn_calls WHERE outcome='refused' ORDER BY seq ASC")
+            .unwrap();
+        stmt.query_map([], |r| {
+            let actor: String = r.get(1)?;
+            Ok(json!({
+                "function": r.get::<_, String>(0)?,
+                "actor": serde_json::from_str::<Value>(&actor).unwrap(),
+                "code": r.get::<_, Option<String>>(2)?,
+                "called_at": r.get::<_, u64>(3)?,
+            }))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
     }
     /// The rows `ont log` returns for `request`.
     fn log(&self, request: Value) -> Value {
@@ -277,11 +318,15 @@ fn outside_the_roles_grant_is_refused_not_granted_and_logged() {
         );
     }
     let lines = t.lines();
-    assert_eq!(lines.len(), 2, "validate records nothing: {lines:?}");
+    assert_eq!(
+        lines.len(),
+        4,
+        "validate and apply record role refusals: {lines:?}"
+    );
     assert_eq!(lines[0]["code"], "not_granted");
     assert_eq!(lines[0]["action_type"], "write_note");
     assert_eq!(lines[0]["actor"]["role"], "auditor");
-    assert!(lines[1]["actor"].get("role").is_none(), "{}", lines[1]);
+    assert!(lines[2]["actor"].get("role").is_none(), "{}", lines[2]);
 
     // The function of `scribe`, in the other role and with no role.
     for role in [Some("auditor"), None] {
@@ -290,37 +335,17 @@ fn outside_the_roles_grant_is_refused_not_granted_and_logged() {
         assert_eq!(out["function"], "write_fn");
         assert_eq!(out["domain"], "alpha");
     }
-    let lines = t.lines();
-    assert_eq!(lines.len(), 4, "{lines:?}");
-    for line in &lines[2..] {
-        let keys: Vec<&str> = line
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
-        assert_eq!(
-            keys,
-            [
-                "actor",
-                "code",
-                "domain",
-                "function",
-                "outcome",
-                "schema_version",
-                "submitted_at"
-            ]
-        );
+    let fn_lines = t.fn_refusal_rows();
+    assert_eq!(fn_lines.len(), 2, "{fn_lines:?}");
+    for line in &fn_lines {
         assert_eq!(line["code"], "not_granted");
         assert_eq!(line["function"], "write_fn");
-        assert_eq!(line["outcome"], "refused");
-        assert_eq!(line["schema_version"], 1);
-        assert_eq!(line["submitted_at"], NOW);
+        assert_eq!(line["called_at"], NOW);
         assert_eq!(line["actor"]["principal"], principal());
         assert_eq!(line["actor"]["actor_trust"], "self_reported");
     }
-    assert_eq!(lines[2]["actor"]["role"], "auditor");
-    assert!(lines[3]["actor"].get("role").is_none());
+    assert_eq!(fn_lines[0]["actor"]["role"], "auditor");
+    assert!(fn_lines[1]["actor"].get("role").is_none());
 
     // In its own role each passes.
     let (code, out) = t.apply(write(Some("scribe"), Some("w-1")));
@@ -378,11 +403,10 @@ fn outside_the_roles_grant_is_refused_not_granted_and_logged() {
         let req = ont::action::ListActionsRequest::parse(b"{}").unwrap();
         assert!(ont::action::list_actions(&ctx, &req).is_ok());
     }
-    // The refused rows: the action lines are returned, the two function
-    // lines (no `action_type`) are counted in `skipped`.
+    // The refused rows: the 5 refused action rows are returned; fn refusals live in fn_calls.
     let refused = t.log(json!({"outcome":"refused"}));
-    assert_eq!(refused["rows"].as_array().unwrap().len(), 3, "{refused}");
-    assert_eq!(refused["skipped"], 2, "{refused}");
+    assert_eq!(refused["rows"].as_array().unwrap().len(), 5, "{refused}");
+    assert_eq!(refused["skipped"], 0, "{refused}");
 }
 
 #[test]
@@ -414,7 +438,7 @@ fn role_the_file_does_not_admit_is_refused() {
         );
         assert_eq!(out["detail"], detail, "{out}");
         assert!(!out.to_string().contains("scribe"), "{out}");
-        expected_lines += 1;
+        expected_lines += 2;
         let lines = t.lines();
         assert_eq!(lines.len(), expected_lines, "{lines:?}");
         let last = lines.last().unwrap();
@@ -498,6 +522,7 @@ fn role_the_file_does_not_admit_is_refused() {
         serde_json::from_str(&rx.recv_timeout(Duration::from_secs(30)).unwrap()).unwrap();
     assert_eq!(out["code"], "role_not_admitted", "{out}");
     assert_eq!(out["detail"], "roles_file_unusable", "{out}");
+    expected_lines += 1;
     std::fs::remove_file(t.roles()).unwrap();
 
     // `fn` resolves the role the same way, and records its refusal.
@@ -511,13 +536,13 @@ fn role_the_file_does_not_admit_is_refused() {
         (out["function"].as_str(), out["domain"].as_str()),
         (Some("write_fn"), Some("alpha"))
     );
-    let lines = t.lines();
-    assert_eq!(lines.len(), expected_lines + 1);
-    assert_eq!(lines.last().unwrap()["code"], "role_not_admitted");
-    assert_eq!(lines.last().unwrap()["function"], "write_fn");
+    let fn_lines = t.fn_refusal_rows();
+    assert_eq!(fn_lines.len(), 1);
+    assert_eq!(fn_lines[0]["code"], "role_not_admitted");
+    assert_eq!(fn_lines[0]["function"], "write_fn");
 
     // A claimed role outside R14's bound: `invalid_request` before the role
-    // is resolved, with no line.
+    // is resolved, with no action_log refusal row.
     let long = "r".repeat(65);
     for out in [
         t.validate(write(Some(&long), None)).1,
@@ -527,7 +552,7 @@ fn role_the_file_does_not_admit_is_refused() {
         assert_eq!(out["code"], "invalid_request", "{out}");
         assert_eq!(out["field"], "/role", "{out}");
     }
-    assert_eq!(t.lines().len(), expected_lines + 1);
+    assert_eq!(t.lines().len(), expected_lines);
 }
 
 #[test]
@@ -598,8 +623,8 @@ fn domain_without_role_grants_answers_as_before() {
     assert_eq!(out["code"], "role_not_admitted", "{out}");
     // The bound principal of a call without a resolved role holds no grant
     // that names a role; `Principal::bind` keeps every grant.
-    let mut store = ont_store::Store::open_schema_existing(Path::new(&t.store())).unwrap();
-    let set = store.schema_set().unwrap().clone();
+    let store = ont_sql::Store::open(Path::new(&t.store())).unwrap();
+    let set = store.schema_set().clone();
     let call = ont::principal::Principal::bind_role(&set, None).unwrap();
     assert!(call.view().entries.iter().all(|e| e.role.is_none()));
     assert!(call.view().action_types("alpha").is_empty());
@@ -649,8 +674,8 @@ fn one_account_may_claim_each_role_the_file_admits() {
                 .contains(&json!("role"))
         );
     }
-    // The account opens the store file without `ont`.
-    assert!(std::fs::File::open(t.store()).is_ok());
+    // The account opens the domain database file without `ont`.
+    assert!(std::fs::File::open(t.store_dir().join("alpha.sqlite")).is_ok());
 }
 
 #[test]
@@ -665,13 +690,11 @@ fn store_files_have_no_bit_for_group_or_others() {
     assert_eq!(code, 0, "{out}");
     let (code, out) = t.apply(write(None, None));
     assert_eq!(code, 2, "{out}");
-    for name in ["store.sqlite", "edits.jsonl", "refusals.jsonl"] {
-        let mode = std::fs::metadata(t.path(name))
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600, "{name}: {mode:o}");
-    }
+    let mode = std::fs::metadata(t.store_dir().join("alpha.sqlite"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600, "alpha.sqlite: {mode:o}");
 }
 
 #[test]
@@ -717,10 +740,11 @@ fn another_account_cannot_open_the_store() {
     };
     let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(answer["code"], "principal_not_trusted", "{answer}");
-    // A plain open of the store file by that uid fails: the file's mode,
+    // A plain open of the domain database file by that uid fails: the file's mode,
     // not `ont`, keeps the account out.
-    let out = run(Path::new("/bin/cat"), &[&store]).unwrap();
+    let db = t.store_dir().join("alpha.sqlite").display().to_string();
+    let out = run(Path::new("/bin/cat"), &[&db]).unwrap();
     assert!(!out.status.success());
     assert!(out.stdout.is_empty());
-    assert!(std::fs::File::open(&store).is_ok());
+    assert!(std::fs::File::open(&db).is_ok());
 }

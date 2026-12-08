@@ -1,13 +1,8 @@
 //! `schema check` and `schema install`.
-use crate::principal::fresh_revision;
-use crate::refusal::{open_store, st};
-use crate::{Answer, Context, Failure, Refusal, TRUST_LIMIT, backup, pin_json, sha256_hex};
+use crate::{Answer, Context, Failure, Refusal, TRUST_LIMIT, pin_json, sha256_hex};
 use ont_core::schema::Schema;
-use ont_store::Store;
-use ont_store::schema_mode::InstallArgs;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
@@ -128,19 +123,7 @@ pub(crate) fn check_outcome(
 /// Check a schema file against the domains of the store (when it exists).
 /// Never creates or writes a store.
 pub fn check(ctx: &Context, req: &CheckRequest) -> Result<Answer, Failure> {
-    let bytes = read_schema_file(&req.file)?;
-    let store_exists = ctx.store.exists();
-    let (others, against) = if store_exists {
-        let mut store = open_store(&ctx.store, false)?;
-        let set = st!(store.schema_set()).clone();
-        (
-            others_for(&set, &candidate_domain(&bytes)),
-            set.pins().keys().cloned().collect(),
-        )
-    } else {
-        (BTreeSet::new(), Vec::new())
-    };
-    check_outcome(&bytes, &others, against, store_exists)
+    crate::schema_sql::check(&req.file, &ctx.store)
 }
 
 /// The text of the Rust module `ont_gen::generate` gives for a schema file
@@ -155,35 +138,13 @@ pub(crate) fn generate_module(file: &std::path::Path) -> Result<String, Failure>
     })
 }
 
-/// Install a schema file. The only operation that may create a store: the
-/// file is created with mode 0600 (`create_new`) before SQLite opens it, and
-/// only when its parent directory exists.
+/// Install a schema file into the SQL store directory `ctx.store`.
 pub fn install(ctx: &Context, req: &InstallRequest) -> Result<Answer, Failure> {
-    crate::refuse_read_only(ctx)?;
-    install_at_default(ctx, req, std::path::Path::new(crate::DEFAULT_STORE))
-}
-
-fn install_at_default(
-    ctx: &Context,
-    req: &InstallRequest,
-    default: &std::path::Path,
-) -> Result<Answer, Failure> {
-    if same_store_path(&ctx.store, default) {
-        return Err(Refusal::input(
-            "install_requires_commit",
-            "--store",
-            "default store schema install requires a merged commit",
-        )
-        .into());
-    }
-    check_provenance(req)?;
-    let bytes = read_schema_file(&req.file)?;
-    install_bytes(
+    crate::schema_sql::install(
         ctx,
-        &bytes,
-        req.source_repository.clone(),
-        req.source_commit.clone(),
+        &crate::schema_sql::InstallForm::File(req.clone()),
         None,
+        &ctx.store,
     )
 }
 
@@ -214,110 +175,12 @@ pub(crate) fn check_provenance(req: &InstallRequest) -> Result<(), Failure> {
 
 /// Install the schema at a merged commit of a repository checkout.
 pub fn install_commit(ctx: &Context, req: &CommitInstallRequest) -> Result<Answer, Failure> {
-    crate::refuse_read_only(ctx)?;
-    let got = crate::gitread::read_schema(&req.checkout, &req.commit, &req.path)?;
-    install_bytes(
+    crate::schema_sql::install(
         ctx,
-        &got.bytes,
-        Some(got.repository),
-        Some(req.commit.clone()),
-        Some(req.path.clone()),
+        &crate::schema_sql::InstallForm::Commit(req.clone()),
+        None,
+        &ctx.store,
     )
-}
-
-// Both install forms check before creating the file; the store boundary also
-// checks on every schema open. SQLite NOFOLLOW protects the final database open.
-fn open_install_store(ctx: &Context, bytes: &[u8]) -> Result<(Store, bool), Failure> {
-    ont_store::schema_mode::check_store_path(&ctx.store).map_err(crate::refusal::store_err)?;
-    let store_exists = ctx.store.exists();
-    if !store_exists {
-        // Check first; a refused check must not create a store.
-        check_outcome(bytes, &BTreeSet::new(), Vec::new(), false)?;
-        let parent = ctx.store.parent();
-        if parent.is_some_and(|p| !p.as_os_str().is_empty() && !p.exists()) {
-            return Err(Refusal::new("store_parent_missing")
-                .with("directory", json!(parent.map(|p| p.display().to_string())))
-                .into());
-        }
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&ctx.store)
-        {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(_) => {
-                return Err(Failure::Internal(crate::internal!("store_create_failed")));
-            }
-        }
-    }
-    Ok((st!(Store::open_schema(&ctx.store)), store_exists))
-}
-
-fn install_bytes(
-    ctx: &Context,
-    bytes: &[u8],
-    source_repository: Option<String>,
-    source_commit: Option<String>,
-    source_path: Option<String>,
-) -> Result<Answer, Failure> {
-    let (mut store, store_exists) = open_install_store(ctx, bytes)?;
-    let set = st!(store.schema_set()).clone();
-    let checked = match Schema::check_bytes(bytes, &others_for(&set, &candidate_domain(bytes))) {
-        Ok(c) => c,
-        Err(_) => {
-            return check_outcome(
-                bytes,
-                &others_for(&set, &candidate_domain(bytes)),
-                set.pins().keys().cloned().collect(),
-                true,
-            );
-        }
-    };
-    let pin = checked.pin().clone();
-    let previous = st!(store.schema_pins()).get(&pin.domain).cloned();
-    let changed = previous.as_ref() != Some(&pin);
-    // Refuse before making a backup; the store repeats this rule in its
-    // install transaction as protection against concurrent installs.
-    if changed && previous.as_ref().is_some_and(|p| pin.version <= p.version) {
-        return Err(Refusal::new("schema_version_conflict").into());
-    }
-    // Taken before the commit: nothing after `install_schema` can fail the
-    // answer of a committed install.
-    let revision = fresh_revision()?;
-    let mut backup_path: Option<String> = None;
-    let mut backup_retention_failure: Option<String> = None;
-    if store_exists && changed && !st!(store.schema_pins()).is_empty() {
-        let taken = backup::take(&mut store, &ctx.store, ctx.now)?;
-        backup_path = Some(taken.path.display().to_string());
-        backup_retention_failure = taken.retention_failure;
-    }
-    st!(store.install_schema_with_provenance(
-        bytes,
-        InstallArgs {
-            installed_at: ctx.now,
-            source_repository: source_repository.clone(),
-            source_commit: source_commit.clone(),
-        },
-        source_path.clone(),
-    ));
-    Ok(Answer::Enveloped {
-        pins: st!(store.schema_pins()),
-        revision,
-        result: json!({
-            "domain":pin.domain,
-            "previous_version":previous.map(|p| p.version),
-            "version":pin.version,
-            "pin":pin_json(&pin),
-            "changed":changed,
-            "backup":backup_path,
-            "backup_retention_failure":backup_retention_failure,
-            "source_repository":source_repository,
-            "source_commit":source_commit,
-            "source_path":source_path
-        }),
-    })
 }
 
 /// Preserve schema violation codes/pointers; add the same outer input feedback
@@ -537,25 +400,22 @@ mod tests {
         // spec: specs/ont/store.md#R9
         // spec: specs/ont/schema-language.md#R16
         let root = std::env::temp_dir().join(format!("ont-default-aliases-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("real")).unwrap();
-        let default = root.join("real/store.sqlite");
-        let mut store = Store::open_schema(&default).unwrap();
+        let default = root.join("real/v2");
+        std::fs::create_dir_all(&default).unwrap();
+        let mut store = ont_sql::Store::open(&default).unwrap();
         let bytes = include_bytes!("../../ont-core/tests/schema-fixtures/example.json");
         store
             .install_schema(
                 bytes,
-                InstallArgs {
+                &ont_sql::Install {
                     installed_at: 1,
-                    source_repository: None,
-                    source_commit: None,
+                    ..ont_sql::Install::default()
                 },
             )
             .unwrap();
         drop(store);
         std::os::unix::fs::symlink(root.join("real"), root.join("alias")).unwrap();
-        std::os::unix::fs::symlink(&default, root.join("file-symlink.sqlite")).unwrap();
-        std::fs::hard_link(&default, root.join("file-hardlink.sqlite")).unwrap();
-        let before = std::fs::read(&default).unwrap();
+        std::os::unix::fs::symlink(&default, root.join("dir-symlink")).unwrap();
         let cwd = std::env::current_dir().unwrap();
         // No process-wide chdir: spell an absolute path relative to cwd.
         let relative = format!(
@@ -565,29 +425,18 @@ mod tests {
         );
         for alias in [
             default.display().to_string(),
-            root.join("file-symlink.sqlite").display().to_string(),
-            root.join("file-hardlink.sqlite").display().to_string(),
-            format!("{}/alias/store.sqlite", root.display()),
-            format!("{}/real/../real/store.sqlite", root.display()),
-            format!("{}/real//store.sqlite", root.display()),
-            format!("{}/real/store.sqlite/", root.display()),
+            root.join("dir-symlink").display().to_string(),
+            format!("{}/alias/v2", root.display()),
+            format!("{}/real/../real/v2", root.display()),
+            format!("{}/real//v2", root.display()),
+            format!("{}/real/v2/", root.display()),
             relative,
         ] {
             let ctx = Context::new(PathBuf::from(&alias), 1);
-            let req = InstallRequest {
-                file: root.join("missing.json"),
-                source_repository: None,
-                source_commit: None,
-            };
             assert!(same_store_path(&ctx.store, &default), "{alias}");
-            assert!(
-                matches!(install_at_default(&ctx, &req, &default), Err(Failure::Refused(r)) if r.code == "install_requires_commit" && r.extra["field"] == "--store")
-            );
-            assert_eq!(std::fs::read(&default).unwrap(), before);
-            assert!(!root.join("real/backup").exists());
         }
-        std::fs::remove_file(&default).unwrap();
-        assert!(same_store_path(&root.join("alias/store.sqlite"), &default));
+        std::fs::remove_dir_all(&default).unwrap();
+        assert!(same_store_path(&root.join("alias/v2"), &default));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

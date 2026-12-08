@@ -11,10 +11,9 @@
 //! functions of a listed domain with their signatures, not their programs
 //! (no function grant exists yet).
 use crate::principal::Principal;
-use crate::refusal::{open_store, st};
+use crate::store_types::InstallProvenance;
 use crate::{Answer, Context, Failure, Refusal};
 use ont_core::schema::{ActionType, Owner, SchemaSet};
-use ont_store::schema_mode::InstallProvenance;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,10 +45,7 @@ impl DescribeRequest {
 }
 
 pub fn describe(ctx: &Context, req: &DescribeRequest) -> Result<Answer, Failure> {
-    let mut store = open_store(&ctx.store, false)?;
-    let provenance = st!(store.schema_provenance());
-    let set = st!(store.schema_set()).clone();
-    read_describe(req, &set, &provenance, None, false, &Principal::bind(&set)?)
+    crate::sql::describe_req(ctx, req, &ctx.store)
 }
 
 /// Whether an action type has a rule that edits `ty`: a rule that creates,

@@ -1,14 +1,12 @@
 //! Object-set reads over declared reference links, in one snapshot/admission.
 use crate::get::OneObject;
 use crate::principal::Principal;
-use crate::refusal::{open_store, st};
-use crate::search::{self, DEFAULT_LIMIT, Filter, MAX_LIMIT, SCAN_LIMIT, Tri};
+use crate::refusal::st;
+use crate::search::{self, DEFAULT_LIMIT, Filter, SCAN_LIMIT, Tri};
+use crate::store_types::{CandidateCondition, HeadAccess, SchemaHead, StoreRefusal};
 use crate::{Answer, Context, Failure, Refusal, internal};
 use ont_core::schema::{LinkType, Owner, SchemaSet};
 use ont_core::{Admission, Id, Knowledge, Object, Query, Response, Scope};
-use ont_store::schema_mode::{
-    CandidateCondition, HeadAccess, SchemaHead, SchemaRead, StoreRefusal,
-};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -165,28 +163,6 @@ pub(crate) trait AroundSource {
     /// second store core's search turns it on.
     fn null_rule(&self) -> bool {
         false
-    }
-}
-impl AroundSource for SchemaRead<'_> {
-    fn schema_set(&self) -> &SchemaSet {
-        self.schema_set()
-    }
-    fn head_access(&self, id: &Id) -> Result<Option<HeadAccess>, StoreRefusal> {
-        self.head_access(id)
-    }
-    fn candidate_access(
-        &self,
-        ty: &str,
-        condition: Option<&CandidateCondition>,
-        now: u64,
-        limit: usize,
-        after: Option<&Id>,
-        scopes: &[Scope],
-    ) -> Result<Vec<HeadAccess>, StoreRefusal> {
-        self.candidate_access(ty, condition, now, limit, after, scopes)
-    }
-    fn head_after_access(&self, access: &HeadAccess) -> Result<Option<SchemaHead>, StoreRefusal> {
-        self.head_after_access(access)
     }
 }
 struct Reader<'a, 'b> {
@@ -348,30 +324,7 @@ pub(crate) fn unresolved_properties(filter: &Filter, used: &mut BTreeSet<String>
 }
 
 pub fn around(ctx: &Context, req: &AroundRequest) -> Result<Answer, Failure> {
-    let limit = req.limit.unwrap_or(DEFAULT_LIMIT);
-    if limit == 0 || limit > MAX_LIMIT {
-        return Err(Refusal::input(
-            if limit == 0 {
-                "invalid_request"
-            } else {
-                "limit_too_large"
-            },
-            "/limit",
-            "integer from 1 to 1000",
-        )
-        .into());
-    }
-    // Structural refusals also precede opening the store.
-    if req.path.is_empty() || req.path.len() > MAX_HOPS {
-        return Err(Refusal::input(
-            "invalid_path",
-            "/path",
-            "1 to 3 forward or reverse link names",
-        )
-        .into());
-    }
-    let mut store = open_store(&ctx.store, false)?;
-    st!(store.read_schema(|tx| read_around(ctx, req, tx, &Principal::bind(tx.schema_set())?)))
+    crate::sql::around_req(ctx, req, &ctx.store)
 }
 
 /// The traversal over `tx`, admitted by `principal`: `Principal::bind` on

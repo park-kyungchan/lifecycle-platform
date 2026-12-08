@@ -1,9 +1,7 @@
 //! Action tests: temporary stores only, through `ont::run` and the
 //! public library API.
 #![allow(clippy::unwrap_used)]
-use ont::action::{__set_fail_after_commit, log_line};
 use ont::{Context, Failure};
-use ont_store::Store;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -26,17 +24,30 @@ impl Temp {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("sql")).unwrap();
         Self(dir)
     }
     fn store(&self) -> String {
-        self.0.join("store.sqlite").display().to_string()
+        self.0.join("sql").display().to_string()
     }
     fn store_path(&self) -> PathBuf {
-        self.0.join("store.sqlite")
+        self.0.join("sql")
     }
-    fn edits(&self) -> PathBuf {
-        self.0.join("edits.jsonl")
+    fn db(&self) -> PathBuf {
+        self.0.join("sql").join("work.sqlite")
+    }
+    fn applied_actors(&self) -> Vec<Value> {
+        let conn = ont_sql::rusqlite::Connection::open(self.db()).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT actor FROM action_log WHERE outcome='applied' ORDER BY seq ASC")
+            .unwrap();
+        stmt.query_map([], |r| {
+            let s: String = r.get(0)?;
+            Ok(serde_json::from_str::<Value>(&s).unwrap())
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
     }
     fn file(&self, name: &str, bytes: &[u8]) -> String {
         let p = self.0.join(name);
@@ -70,10 +81,17 @@ fn install(t: &Temp) -> Value {
     install_bytes(t, FIXTURE)
 }
 fn install_bytes(t: &Temp, bytes: &[u8]) -> Value {
-    let file = t.file("schema.json", bytes);
-    let (code, ans) = run(&["--store", &t.store(), "schema", "install", &file], b"");
-    assert_eq!(code, 0, "{ans}");
-    ans
+    let pin = ont_sql::Store::open(&t.store_path())
+        .unwrap()
+        .install_schema(
+            bytes,
+            &ont_sql::Install {
+                installed_at: NOW,
+                ..ont_sql::Install::default()
+            },
+        )
+        .unwrap();
+    json!({"status":"ok","pin":pin})
 }
 fn ns() -> ont_core::Namespace {
     ont_core::Namespace {
@@ -88,8 +106,8 @@ fn id_json(object_type: &str, key: &str) -> Value {
     json!({"object_type":object_type,"namespace":{"instance":"vps://palantirkc","account":"root"},"native_key":key})
 }
 fn append_task(t: &Temp) {
-    use ont_core::{Coverage, Id, Knowledge, Lineage, Observation, Scope};
-    let mut store = Store::open_schema(&t.store_path()).unwrap();
+    use ont_core::{Coverage, Knowledge, Lineage, Observation, Scope};
+    let mut store = ont_sql::Store::open(&t.store_path()).unwrap();
     let fields = BTreeMap::from([
         (
             "directory".to_string(),
@@ -102,13 +120,10 @@ fn append_task(t: &Temp) {
         ),
     ]);
     store
-        .append_schema(
-            &[ont_store::Append {
-                id: Id {
-                    object_type: "task".into(),
-                    namespace: ns(),
-                    native_key: "task1".into(),
-                },
+        .write("work", |w| {
+            w.append(&ont_sql::Edit {
+                object_type: "task".into(),
+                key: "task1".into(),
                 scope: Scope::domain(ns(), "work", BTreeMap::new()).unwrap(),
                 observation: Observation {
                     revision: "r1".into(),
@@ -124,9 +139,10 @@ fn append_task(t: &Temp) {
                         pointer: "/0".into(),
                     },
                 },
-            }],
-            15,
-        )
+                ingested_at: 15,
+            })
+            .map(|_| ())
+        })
         .unwrap();
 }
 fn setup() -> Temp {
@@ -139,9 +155,19 @@ fn apply(t: &Temp, body: Value) -> (i32, Value) {
     run_store(t, &["action", "apply"], &body)
 }
 fn counts(t: &Temp) -> (usize, usize) {
-    let mut store = Store::open_schema(&t.store_path()).unwrap();
-    let log = store.action_log().unwrap().len();
-    let holds = store.scan_heads("hold", 100, None).unwrap().len();
+    let conn = ont_sql::rusqlite::Connection::open(t.db()).unwrap();
+    let log: usize = conn
+        .query_row(
+            "SELECT count(*) FROM action_log WHERE outcome='applied'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let holds: usize = conn
+        .query_row("SELECT count(*) FROM heads WHERE type='hold'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
     (log, holds)
 }
 
@@ -437,80 +463,12 @@ fn idempotent_retry_reused_validate_equals_apply_and_log_line() {
         (2, Some("request_id_reused")),
         "{ans}"
     );
-    // edits.jsonl line equals the action_log row.
-    let mut store = Store::open_schema(&t.store_path()).unwrap();
-    let log = store.action_log().unwrap();
-    let text = std::fs::read_to_string(t.edits()).unwrap();
-    let lines: Vec<Value> = text
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    assert_eq!(lines.len(), log.len());
-    for ((seq, entry), line) in log.iter().zip(lines.iter()) {
-        assert_eq!(
-            *line,
-            serde_json::from_str::<Value>(&log_line(*seq, entry)).unwrap()
-        );
-    }
-    // Mode 0600.
+    // Mode 0600 on the domain database file.
     use std::os::unix::fs::PermissionsExt;
     assert_eq!(
-        std::fs::metadata(t.edits()).unwrap().permissions().mode() & 0o777,
+        std::fs::metadata(t.db()).unwrap().permissions().mode() & 0o777,
         0o600
     );
-}
-
-#[test]
-fn crash_between_commit_and_append_is_repaired_by_next_write() {
-    // spec: specs/ont/action.md#R19
-    let t = setup();
-    let ctx = Context::new(t.store_path(), NOW);
-    let req = ont::action::ApplyActionRequest {
-        op: Some("apply_action".into()),
-        action_type: "record_note".into(),
-        domain: None,
-        parameters: json!({"title":"crashed","task":task_id()}),
-        agent: Some("tester".into()),
-        session: None,
-        expected: None,
-        request_id: Some("crash-1".into()),
-    };
-    __set_fail_after_commit(true);
-    let err = ont::action::apply_action(&ctx, &req);
-    assert!(matches!(err, Err(Failure::Internal(_))), "{err:?}");
-    __set_fail_after_commit(false);
-    let mut store = Store::open_schema(&t.store_path()).unwrap();
-    assert_eq!(store.action_log().unwrap().len(), 1, "commit happened");
-    let text = std::fs::read_to_string(t.edits()).unwrap_or_default();
-    assert_eq!(text.lines().count(), 0, "append did not happen");
-    drop(store);
-    // Retrying the crashed request_id: the caller saw an internal
-    // error, the retry is already_applied and repairs the file.
-    let retried = ont::action::apply_action(&ctx, &req).unwrap();
-    let ont::Answer::Enveloped { result, .. } = retried else {
-        panic!("enveloped")
-    };
-    assert_eq!(result["outcome"], "already_applied");
-    assert_eq!(result["edits_log"], "written");
-    let (code, _) = apply(
-        &t,
-        json!({"op":"apply_action","action_type":"record_note",
-        "parameters":{"title":"next","task":task_id()}}),
-    );
-    assert_eq!(code, 0);
-    let mut store = Store::open_schema(&t.store_path()).unwrap();
-    let log = store.action_log().unwrap();
-    let text = std::fs::read_to_string(t.edits()).unwrap();
-    assert_eq!(text.lines().count(), log.len());
-    let first_line: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
-    assert_eq!(
-        first_line,
-        serde_json::from_str::<Value>(&log_line(log[0].0, &log[0].1)).unwrap()
-    );
-    // Attribution reaches the log.
-    assert_eq!(log[0].1.actor["agent"], "tester");
-    assert_eq!(log[0].1.actor["principal"], format!("uid:{}", kernel_uid()));
-    assert_eq!(log[0].1.actor["client"], "cli");
 }
 
 #[test]
@@ -529,14 +487,13 @@ fn source_owned_rule_refused_by_schema_check_and_old_store_opens() {
         ans.to_string().contains("action_edits_source_owned"),
         "{ans}"
     );
-    // A store written with only the pre-existing APIs opens for actions.
-    let mut store = Store::open_schema(&t.store_path()).unwrap();
+    let mut store = ont_sql::Store::open(&t.store_path()).unwrap();
     store
         .install_schema(
             FIXTURE,
-            ont_store::schema_mode::InstallArgs {
+            &ont_sql::Install {
                 installed_at: 1,
-                ..Default::default()
+                ..ont_sql::Install::default()
             },
         )
         .unwrap();
@@ -548,7 +505,6 @@ fn source_owned_rule_refused_by_schema_check_and_old_store_opens() {
         "parameters":{"title":"old-store","task":task_id()}}),
     );
     assert_eq!(code, 0, "{ans}");
-    // Existing example fixture keeps its pin.
     let t2 = Temp::new();
     let file = t2.file("example.json", EXAMPLE);
     let (code, ans) = run(&["--store", &t2.store(), "schema", "check", &file], b"");
@@ -564,15 +520,13 @@ fn embedding_uses_only_public_library_items() {
     // spec: specs/ont/schema-language.md#R20
     // spec: specs/ont/schema-language.md#R22
     let t = Temp::new();
-    // A domain server opens its own store file and installs its schema
-    // through the store, then uses only `ont` public items.
-    let mut store = Store::open_schema(&t.store_path()).unwrap();
+    let mut store = ont_sql::Store::open(&t.store_path()).unwrap();
     store
         .install_schema(
             FIXTURE,
-            ont_store::schema_mode::InstallArgs {
+            &ont_sql::Install {
                 installed_at: 1,
-                ..Default::default()
+                ..ont_sql::Install::default()
             },
         )
         .unwrap();
@@ -669,23 +623,33 @@ fn embedding_uses_only_public_library_items() {
         panic!("enveloped")
     };
     assert_eq!(result["objects"].as_array().unwrap().len(), 1);
-    let mut store = Store::open_schema(&t.store_path()).unwrap();
-    let log = store.action_log().unwrap();
-    assert_eq!(log[0].1.actor["client"], "embed-test");
-    assert_eq!(log[0].1.actor["session"], "s1");
+    let actors = t.applied_actors();
+    assert_eq!(actors[0]["client"], "embed-test");
+    assert_eq!(actors[0]["session"], "s1");
 }
 
-fn full_counts(t: &Temp) -> (usize, Vec<usize>, Vec<u8>) {
-    let mut store = Store::open_schema(&t.store_path()).unwrap();
-    let log = store.action_log().unwrap().len();
+fn full_counts(t: &Temp) -> (usize, Vec<usize>) {
+    let conn = ont_sql::rusqlite::Connection::open(t.db()).unwrap();
+    let log: usize = conn
+        .query_row(
+            "SELECT count(*) FROM action_log WHERE outcome='applied'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
     let types = ["hold", "note", "tag", "widget", "probe"];
     let heads = types
         .iter()
-        .map(|ty| store.scan_heads(ty, 100, None).unwrap().len())
+        .map(|ty| {
+            conn.query_row("SELECT count(*) FROM heads WHERE type=?1", [ty], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        })
         .collect();
-    (log, heads, std::fs::read(t.edits()).unwrap_or_default())
+    (log, heads)
 }
-fn assert_nothing_written(t: &Temp, before: &(usize, Vec<usize>, Vec<u8>)) {
+fn assert_nothing_written(t: &Temp, before: &(usize, Vec<usize>)) {
     assert_eq!(&full_counts(t), before);
 }
 fn make_note(t: &Temp, title: &str) -> (String, Value) {
@@ -700,147 +664,6 @@ fn make_note(t: &Temp, title: &str) -> (String, Value) {
         .to_string();
     let id = id_json("note", &key);
     (key, id)
-}
-
-#[test]
-fn b1_unwritable_log_is_pending_and_retry_already_applied() {
-    // spec: specs/ont/action.md#R10
-    // spec: specs/ont/action.md#R13
-    // spec: specs/ont/action.md#R19
-    // spec: specs/ont/action.md#R25
-    let t = setup();
-    std::fs::remove_file(t.edits()).ok();
-    std::fs::create_dir(t.edits()).unwrap();
-    let body = json!({"op":"apply_action","action_type":"record_note","request_id":"b1-1","parameters":{"title":"b1","task":task_id()}});
-    let (code, ans) = apply(&t, body.clone());
-    assert_eq!(code, 0, "{ans}");
-    assert_eq!(ans["result"]["outcome"], "applied");
-    assert_eq!(ans["result"]["edits_log"], "pending");
-    assert_eq!(ans["result"]["actor_trust"], "self_reported");
-    let mut store = Store::open_schema(&t.store_path()).unwrap();
-    assert_eq!(store.action_log().unwrap().len(), 1);
-    assert_eq!(
-        store.action_log().unwrap()[0].1.actor["actor_trust"],
-        "self_reported"
-    );
-    drop(store);
-    let (code, ans) = apply(&t, body);
-    assert_eq!(code, 0, "{ans}");
-    assert_eq!(ans["result"]["outcome"], "already_applied");
-}
-
-#[test]
-fn b2_truncated_extra_changed_and_non_utf8_are_repaired() {
-    // spec: specs/ont/action.md#R19
-    // spec: specs/ont/action.md#R21
-    // Truncated mid-line.
-    let t = setup();
-    let (_, _) = make_note(&t, "one");
-    let text = std::fs::read(t.edits()).unwrap();
-    std::fs::write(t.edits(), &text[..text.len() - 8]).unwrap();
-    let (_, _) = make_note(&t, "two");
-    let mut store = Store::open_schema(&t.store_path()).unwrap();
-    let log = store.action_log().unwrap();
-    drop(store);
-    let text = std::fs::read_to_string(t.edits()).unwrap();
-    assert_eq!(text.lines().count(), log.len());
-    for ((seq, e), line) in log.iter().zip(text.lines()) {
-        assert_eq!(line, log_line(*seq, e));
-    }
-    let (_, _) = make_note(&t, "three");
-    assert_eq!(
-        std::fs::read_to_string(t.edits()).unwrap().lines().count(),
-        3
-    );
-    // Extra line -> diverged, rebuilt.
-    let t = setup();
-    let (_, _) = make_note(&t, "one");
-    let mut bytes = std::fs::read(t.edits()).unwrap();
-    bytes.extend_from_slice(b"{\"seq\":999}\n");
-    std::fs::write(t.edits(), &bytes).unwrap();
-    let (code, ans) = apply(
-        &t,
-        json!({"op":"apply_action","action_type":"record_note","parameters":{"title":"two","task":task_id()}}),
-    );
-    assert_eq!(code, 0, "{ans}");
-    assert_eq!(ans["result"]["edits_log"], "rebuilt");
-    assert!(
-        std::fs::read_dir(&t.0)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .any(|e| e
-                .file_name()
-                .to_string_lossy()
-                .starts_with("edits.jsonl.diverged-"))
-    );
-    assert_eq!(
-        std::fs::read_to_string(t.edits()).unwrap().lines().count(),
-        2
-    );
-    // Changed line -> diverged.
-    let t = setup();
-    let (_, _) = make_note(&t, "one");
-    let text = std::fs::read_to_string(t.edits())
-        .unwrap()
-        .replace("one", "eno");
-    std::fs::write(t.edits(), text).unwrap();
-    let (code, ans) = apply(
-        &t,
-        json!({"op":"apply_action","action_type":"record_note","parameters":{"title":"two","task":task_id()}}),
-    );
-    assert_eq!(ans["result"]["edits_log"], "rebuilt", "{ans}");
-    assert_eq!(code, 0);
-    // Non-UTF-8 complete line -> diverged.
-    let t = setup();
-    let (_, _) = make_note(&t, "one");
-    let mut bytes = std::fs::read(t.edits()).unwrap();
-    bytes.extend_from_slice(&[0xff, b'\n']);
-    std::fs::write(t.edits(), &bytes).unwrap();
-    let (code, ans) = apply(
-        &t,
-        json!({"op":"apply_action","action_type":"record_note","parameters":{"title":"two","task":task_id()}}),
-    );
-    assert_eq!(ans["result"]["edits_log"], "rebuilt", "{ans}");
-    assert_eq!(code, 0);
-    assert_eq!(
-        std::fs::read_to_string(t.edits()).unwrap().lines().count(),
-        2
-    );
-    // Wrong mode -> pending.
-    let t = setup();
-    let (_, _) = make_note(&t, "one");
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(t.edits(), std::fs::Permissions::from_mode(0o644)).unwrap();
-    let (code, ans) = apply(
-        &t,
-        json!({"op":"apply_action","action_type":"record_note","parameters":{"title":"two","task":task_id()}}),
-    );
-    assert_eq!(code, 0, "{ans}");
-    assert_eq!(ans["result"]["edits_log"], "pending");
-}
-
-#[test]
-fn b2_concurrent_repair_no_duplicates() {
-    // spec: specs/ont/action.md#R20
-    let t = setup();
-    let (_, _) = make_note(&t, "one");
-    let mut store = Store::open_schema(&t.store_path()).unwrap();
-    let log = store.action_log().unwrap();
-    drop(store);
-    std::fs::write(t.edits(), b"").unwrap();
-    let path = t.store_path();
-    let handles: Vec<_> = (0..2)
-        .map(|_| {
-            let path = path.clone();
-            std::thread::spawn(move || ont::action::sync_edits_file(&path))
-        })
-        .collect();
-    for h in handles {
-        let _ = h.join().unwrap();
-    }
-    let text = std::fs::read_to_string(t.edits()).unwrap();
-    assert_eq!(text.lines().count(), log.len());
-    assert_eq!(text.lines().next().unwrap(), log_line(log[0].0, &log[0].1));
 }
 
 #[test]
@@ -1011,8 +834,7 @@ fn b5_same_request_id_different_agent_is_own_action() {
     assert_eq!(code, 0, "{again}");
     assert_eq!(again["result"]["outcome"], "already_applied");
     assert_eq!(again["result"]["action_id"], a["result"]["action_id"]);
-    let mut store = Store::open_schema(&t.store_path()).unwrap();
-    assert_eq!(store.action_log().unwrap().len(), 2);
+    assert_eq!(t.applied_actors().len(), 2);
 }
 
 #[test]
@@ -1218,205 +1040,41 @@ fn n2_retry_id_length_prefixed_distinguishes_colon_fields() {
     assert_eq!(r_a["outcome"], "applied", "{r_a}");
     assert_eq!(r_b["outcome"], "applied", "{r_b}");
     assert_ne!(r_a["action_id"], r_b["action_id"]);
-    let mut store = Store::open_schema(&t.store_path()).unwrap();
-    assert_eq!(store.action_log().unwrap().len(), 2);
+    assert_eq!(t.applied_actors().len(), 2);
 }
 
-#[test]
-fn n1_interleaved_apply_sync_never_rebuilt() {
-    // spec: specs/ont/action.md#R20
-    // spec: specs/ont/action.md#R24
-    let t = setup();
-    ont::action::__reset_pause_after_commit();
-    let path_a = t.store_path();
-    let handle = std::thread::spawn(move || {
-        ont::action::__set_pause_after_commit(true);
-        let ctx = Context::new(path_a, NOW);
-        lib_apply(
-            &ctx,
-            json!({"action_type":"record_note","parameters":{"title":"a-first","task":task_id()}}),
-        )
-    });
-    for _ in 0..5000 {
-        if ont::action::__pause_after_commit_entered() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
-    assert!(ont::action::__pause_after_commit_entered());
-    let ctx_b = Context::new(t.store_path(), NOW);
-    let r_b = lib_apply(
-        &ctx_b,
-        json!({"action_type":"record_note","parameters":{"title":"b-second","task":task_id()}}),
-    )
-    .unwrap();
-    ont::action::__release_pause_after_commit();
-    let r_a = handle.join().unwrap().unwrap();
-    ont::action::__reset_pause_after_commit();
-    for r in [&r_a, &r_b] {
-        assert_eq!(r["outcome"], "applied", "{r}");
-        assert!(
-            matches!(r["edits_log"].as_str(), Some("written" | "pending")),
-            "{r}"
-        );
-    }
-    let mut store = Store::open_schema(&t.store_path()).unwrap();
-    let log = store.action_log().unwrap();
-    drop(store);
-    assert_eq!(log.len(), 2);
-    let text = std::fs::read_to_string(t.edits()).unwrap();
-    assert_eq!(text.lines().count(), log.len(), "{text}");
-    for ((seq, e), line) in log.iter().zip(text.lines()) {
-        assert_eq!(line, log_line(*seq, e));
-    }
-    assert!(
-        !std::fs::read_dir(&t.0)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .any(|e| e
-                .file_name()
-                .to_string_lossy()
-                .starts_with("edits.jsonl.diverged-")),
-        "no diverged aside expected"
-    );
-}
-
-#[test]
-fn n1b_two_diverged_repairs_leave_two_asides() {
-    // spec: specs/ont/action.md#R21
-    let t = setup();
-    let (_, _) = make_note(&t, "one");
-    for _ in 0..2 {
-        let mut bytes = std::fs::read(t.edits()).unwrap();
-        bytes.extend_from_slice(b"{\"seq\":999}\n");
-        std::fs::write(t.edits(), &bytes).unwrap();
-        let _ = ont::action::sync_edits_file(&t.store_path());
-    }
-    let asides: Vec<_> = std::fs::read_dir(&t.0)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            e.file_name()
-                .to_string_lossy()
-                .starts_with("edits.jsonl.diverged-")
-        })
-        .collect();
-    assert_eq!(asides.len(), 2, "{asides:?}");
-}
-
-#[test]
-fn g2a_earlier_changed_line_is_left_by_a_write_and_found_by_verify() {
-    // spec: specs/ont/action.md#R22
-    let t = setup();
-    for title in ["one", "two", "three"] {
-        make_note(&t, title);
-    }
-    let text = std::fs::read_to_string(t.edits()).unwrap();
-    std::fs::write(t.edits(), text.replacen("one", "eno", 1)).unwrap();
-    let (code, ans) = apply(
-        &t,
-        json!({"op":"apply_action","action_type":"record_note","parameters":{"title":"four","task":task_id()}}),
-    );
-    assert_eq!(code, 0, "{ans}");
-    assert_eq!(ans["result"]["edits_log"], "written");
-    let asides = || {
-        std::fs::read_dir(&t.0)
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with("edits.jsonl.diverged-")
-            })
-            .count()
-    };
-    assert_eq!(asides(), 0);
-    let mut store = Store::open_schema(&t.store_path()).unwrap();
-    let log = store.action_log().unwrap();
-    let text = std::fs::read_to_string(t.edits()).unwrap();
-    assert_eq!(text.lines().count(), 4);
-    assert_ne!(text.lines().next().unwrap(), log_line(log[0].0, &log[0].1));
-    for ((seq, e), line) in log.iter().skip(1).zip(text.lines().skip(1)) {
-        assert_eq!(line, log_line(*seq, e));
-    }
-    assert_eq!(
-        ont::action::verify_edits_file(&t.store_path()),
-        ont::action::EditsLogStatus::Rebuilt
-    );
-    assert_eq!(asides(), 1);
-    let text = std::fs::read_to_string(t.edits()).unwrap();
-    assert_eq!(text.lines().count(), 4);
-    for ((seq, e), line) in log.iter().zip(text.lines()) {
-        assert_eq!(line, log_line(*seq, e));
-    }
-}
-#[test]
-fn g2a_rows_missing_after_the_tail_are_appended() {
-    let t = setup();
-    make_note(&t, "one");
-    make_note(&t, "two");
-    let text = std::fs::read_to_string(t.edits()).unwrap();
-    std::fs::write(t.edits(), format!("{}\n", text.lines().next().unwrap())).unwrap();
-    make_note(&t, "three");
-    let mut store = Store::open_schema(&t.store_path()).unwrap();
-    let log = store.action_log().unwrap();
-    let text = std::fs::read_to_string(t.edits()).unwrap();
-    assert_eq!(text.lines().count(), 3);
-    for ((seq, e), line) in log.iter().zip(text.lines()) {
-        assert_eq!(line, log_line(*seq, e));
+fn task_obs() -> ont_core::Observation {
+    ont_core::Observation {
+        revision: "r1".into(),
+        source_revision: "s1".into(),
+        observed_at: 10,
+        fresh_until: 2000,
+        change: ont_core::Change::Initial,
+        supersedes: None,
+        coverage: ont_core::Coverage::Complete,
+        fields: BTreeMap::from([
+            (
+                "directory".to_string(),
+                ont_core::Knowledge::Value(json!("/tmp/task1")),
+            ),
+            (
+                "state_sha256".to_string(),
+                ont_core::Knowledge::Value(json!("abc")),
+            ),
+            (
+                "checkpoint_line".to_string(),
+                ont_core::Knowledge::Value(json!("line")),
+            ),
+        ]),
+        lineage: ont_core::Lineage {
+            artifact_sha256: "a".repeat(64),
+            pointer: "/0".into(),
+        },
     }
 }
 
-#[test]
-fn backup_verifies_the_export() {
-    // spec: specs/ont/action.md#R23
-    // spec: specs/ont/action.md#R26
-    let t = setup();
-    for title in ["one", "two", "three"] {
-        make_note(&t, title);
-    }
-    let text = std::fs::read_to_string(t.edits()).unwrap();
-    let changed = text.replacen("one", "eno", 1);
-    assert_ne!(changed, text);
-    std::fs::write(t.edits(), changed).unwrap();
-    let asides = || {
-        std::fs::read_dir(&t.0)
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with("edits.jsonl.diverged-")
-            })
-            .count()
-    };
-    for expected in ["rebuilt", "written"] {
-        let (code, ans) = run_store(&t, &["backup"], &json!({"op":"backup"}));
-        assert_eq!(code, 0, "{ans}");
-        assert_eq!(ans["result"]["edits_log"], expected);
-        assert!(std::path::Path::new(ans["result"]["path"].as_str().unwrap()).is_file());
-        assert_eq!(asides(), 1);
-        let mut store = Store::open_schema(&t.store_path()).unwrap();
-        let log = store.action_log().unwrap();
-        let text = std::fs::read_to_string(t.edits()).unwrap();
-        assert_eq!(text.lines().count(), 3);
-        assert_eq!(log.len(), 3);
-        for ((seq, entry), line) in log.iter().zip(text.lines()) {
-            assert_eq!(line, log_line(*seq, entry));
-        }
-    }
-}
-
-// Use the same typed Append/coverage construction as candidates.rs::row and
-// unresolved_stale_partial_and_historical_heads_remain_candidates.
 fn g4_append_hold(t: &Temp, key: &str, task: Value, partial: bool) {
-    let mut store = Store::open_schema(&t.store_path()).unwrap();
-    let mut observation = store
-        .head(&serde_json::from_value(task_id()).unwrap())
-        .unwrap()
-        .unwrap()
-        .head
-        .observation;
+    let mut observation = task_obs();
     observation.coverage = if partial {
         ont_core::Coverage::Partial
     } else {
@@ -1428,34 +1086,36 @@ fn g4_append_hold(t: &Temp, key: &str, task: Value, partial: bool) {
         ("until".into(), ont_core::Knowledge::Value(json!("later"))),
         ("status".into(), ont_core::Knowledge::Value(json!("active"))),
     ]);
+    let mut store = ont_sql::Store::open(&t.store_path()).unwrap();
     store
-        .append_schema(
-            &[ont_store::Append {
-                id: serde_json::from_value(id_json("hold", key)).unwrap(),
+        .write("work", |w| {
+            w.append(&ont_sql::Edit {
+                object_type: "hold".into(),
+                key: key.into(),
                 scope: ont_core::Scope::domain(ns(), "work", BTreeMap::new()).unwrap(),
                 observation,
-            }],
-            NOW,
-        )
+                ingested_at: NOW,
+            })
+            .map(|_| ())
+        })
         .unwrap();
 }
 fn g4_setup() -> Temp {
     let t = setup();
-    let mut store = Store::open_schema(&t.store_path()).unwrap();
-    let head = store
-        .head(&serde_json::from_value(task_id()).unwrap())
-        .unwrap()
-        .unwrap();
+    let mut store = ont_sql::Store::open(&t.store_path()).unwrap();
     store
-        .append_schema(
-            &[ont_store::Append {
-                id: serde_json::from_value(id_json("task", "task2")).unwrap(),
-                scope: head.scope,
-                observation: head.head.observation,
-            }],
-            NOW,
-        )
+        .write("work", |w| {
+            w.append(&ont_sql::Edit {
+                object_type: "task".into(),
+                key: "task2".into(),
+                scope: ont_core::Scope::domain(ns(), "work", BTreeMap::new()).unwrap(),
+                observation: task_obs(),
+                ingested_at: NOW,
+            })
+            .map(|_| ())
+        })
         .unwrap();
+    drop(store);
     for i in 0..40 {
         g4_append_hold(&t, &format!("b{i:02}"), id_json("task", "task2"), false);
     }
@@ -1485,13 +1145,6 @@ fn g4_partial_or_old_pin_head_is_still_counted() {
     // spec: specs/ont/action.md#R29
     let t = g4_setup();
     g4_append_hold(&t, "a-partial", task_id(), true);
-    let connection = rusqlite::Connection::open(t.store_path()).unwrap();
-    let unknown: i64 = connection.query_row(
-        "SELECT count(*) FROM head_candidates WHERE object_type='hold' AND native_key='a-partial' AND property='task' AND value='?'",
-        [], |row| row.get(0),
-    ).unwrap();
-    assert!(unknown > 0);
-    drop(connection);
     let ctx = Context::with_snapshot_bounds(t.store_path(), NOW, 2, 3);
     let err = lib_apply(&ctx, g4_request(task_id())).unwrap_err();
     assert_eq!(refusal_code(&err), "submission_criteria", "{err:?}");
@@ -1545,43 +1198,38 @@ fn g4_link_property_differs_from_target_type() {
     schema["action_types"]["set_hold"]["rules"][0]["set"]["owner_task"] = value;
     install_bytes(&t, &serde_json::to_vec(&schema).unwrap());
     append_task(&t);
-    let mut store = Store::open_schema(&t.store_path()).unwrap();
-    let head = store
-        .head(&serde_json::from_value(task_id()).unwrap())
-        .unwrap()
-        .unwrap();
+    let mut store = ont_sql::Store::open(&t.store_path()).unwrap();
     store
-        .append_schema(
-            &[ont_store::Append {
-                id: serde_json::from_value(id_json("task", "task2")).unwrap(),
-                scope: head.scope.clone(),
-                observation: head.head.observation.clone(),
-            }],
-            NOW,
-        )
-        .unwrap();
-    for i in 0..40 {
-        let mut observation = head.head.observation.clone();
-        observation.fields = BTreeMap::from([
-            (
-                "owner_task".into(),
-                ont_core::Knowledge::Value(id_json("task", "task2")),
-            ),
-            ("effect".into(), ont_core::Knowledge::Value(json!("merge"))),
-            ("until".into(), ont_core::Knowledge::Value(json!("later"))),
-            ("status".into(), ont_core::Knowledge::Value(json!("active"))),
-        ]);
-        store
-            .append_schema(
-                &[ont_store::Append {
-                    id: serde_json::from_value(id_json("hold", &format!("b{i:02}"))).unwrap(),
-                    scope: head.scope.clone(),
+        .write("work", |w| {
+            w.append(&ont_sql::Edit {
+                object_type: "task".into(),
+                key: "task2".into(),
+                scope: ont_core::Scope::domain(ns(), "work", BTreeMap::new()).unwrap(),
+                observation: task_obs(),
+                ingested_at: NOW,
+            })?;
+            for i in 0..40 {
+                let mut observation = task_obs();
+                observation.fields = BTreeMap::from([
+                    (
+                        "owner_task".into(),
+                        ont_core::Knowledge::Value(id_json("task", "task2")),
+                    ),
+                    ("effect".into(), ont_core::Knowledge::Value(json!("merge"))),
+                    ("until".into(), ont_core::Knowledge::Value(json!("later"))),
+                    ("status".into(), ont_core::Knowledge::Value(json!("active"))),
+                ]);
+                w.append(&ont_sql::Edit {
+                    object_type: "hold".into(),
+                    key: format!("b{i:02}"),
+                    scope: ont_core::Scope::domain(ns(), "work", BTreeMap::new()).unwrap(),
                     observation,
-                }],
-                NOW,
-            )
-            .unwrap();
-    }
+                    ingested_at: NOW,
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
     drop(store);
     let ctx = Context::with_snapshot_bounds(t.store_path(), NOW, 2, 3);
     let result = lib_apply(&ctx, g4_request(task_id())).unwrap();
@@ -1593,47 +1241,40 @@ fn g4_link_property_differs_from_target_type() {
 #[test]
 fn g4_page_merge_keeps_the_smallest_ids() {
     let t = setup();
-    let mut store = Store::open_schema(&t.store_path()).unwrap();
-    let head = store
-        .head(&serde_json::from_value(task_id()).unwrap())
-        .unwrap()
-        .unwrap();
+    let mut store = ont_sql::Store::open(&t.store_path()).unwrap();
     store
-        .append_schema(
-            &[ont_store::Append {
-                id: serde_json::from_value(id_json("task", "task2")).unwrap(),
-                scope: head.scope.clone(),
-                observation: head.head.observation.clone(),
-            }],
-            NOW,
-        )
-        .unwrap();
-    // The matching stream supplies a0/a1; merging stale s0 must retain a0/a1
-    // on page one and return s0 on page two, rather than skipping a0.
-    for (key, task, effect, fresh_until) in [
-        ("a0", task_id(), "merge", 2000),
-        ("a1", task_id(), "freeze", 2000),
-        ("s0", id_json("task", "task2"), "merge", NOW - 1),
-    ] {
-        let mut observation = head.head.observation.clone();
-        observation.fresh_until = fresh_until;
-        observation.fields = BTreeMap::from([
-            ("task".into(), ont_core::Knowledge::Value(task)),
-            ("effect".into(), ont_core::Knowledge::Value(json!(effect))),
-            ("until".into(), ont_core::Knowledge::Value(json!("later"))),
-            ("status".into(), ont_core::Knowledge::Value(json!("active"))),
-        ]);
-        store
-            .append_schema(
-                &[ont_store::Append {
-                    id: serde_json::from_value(id_json("hold", key)).unwrap(),
-                    scope: head.scope.clone(),
+        .write("work", |w| {
+            w.append(&ont_sql::Edit {
+                object_type: "task".into(),
+                key: "task2".into(),
+                scope: ont_core::Scope::domain(ns(), "work", BTreeMap::new()).unwrap(),
+                observation: task_obs(),
+                ingested_at: NOW,
+            })?;
+            for (key, task, effect, fresh_until) in [
+                ("a0", task_id(), "merge", 2000),
+                ("a1", task_id(), "freeze", 2000),
+                ("s0", id_json("task", "task2"), "merge", NOW - 1),
+            ] {
+                let mut observation = task_obs();
+                observation.fresh_until = fresh_until;
+                observation.fields = BTreeMap::from([
+                    ("task".into(), ont_core::Knowledge::Value(task)),
+                    ("effect".into(), ont_core::Knowledge::Value(json!(effect))),
+                    ("until".into(), ont_core::Knowledge::Value(json!("later"))),
+                    ("status".into(), ont_core::Knowledge::Value(json!("active"))),
+                ]);
+                w.append(&ont_sql::Edit {
+                    object_type: "hold".into(),
+                    key: key.into(),
+                    scope: ont_core::Scope::domain(ns(), "work", BTreeMap::new()).unwrap(),
                     observation,
-                }],
-                NOW,
-            )
-            .unwrap();
-    }
+                    ingested_at: NOW,
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
     drop(store);
     let ctx = Context::with_snapshot_bounds(t.store_path(), NOW, 2, 100);
     let err = lib_apply(&ctx, g4_request(task_id())).unwrap_err();
@@ -1644,33 +1285,6 @@ fn g4_page_merge_keeps_the_smallest_ids() {
         panic!("enveloped")
     };
     assert_eq!(result["valid"], false, "{result}");
-}
-
-#[test]
-fn g2a_complete_tail_with_unterminated_fragment_is_truncated() {
-    // spec: specs/ont/action.md#R20
-    let t = setup();
-    make_note(&t, "one");
-    let mut bytes = std::fs::read(t.edits()).unwrap();
-    bytes.extend_from_slice(b"{\"seq\":");
-    std::fs::write(t.edits(), bytes).unwrap();
-    let (code, ans) = apply(
-        &t,
-        json!({"op":"apply_action","action_type":"record_note","parameters":{"title":"two","task":task_id()}}),
-    );
-    assert_eq!(code, 0, "{ans}");
-    assert_eq!(ans["result"]["edits_log"], "written");
-    let mut store = Store::open_schema(&t.store_path()).unwrap();
-    let log = store.action_log().unwrap();
-    let expected: String = log
-        .iter()
-        .map(|(seq, row)| format!("{}\n", log_line(*seq, row)))
-        .collect();
-    assert_eq!(
-        std::fs::read_to_string(t.edits()).unwrap(),
-        expected,
-        "fragment must be removed before appending"
-    );
 }
 
 // ---- sec-actor: the engine's identity, the claim, the default store's clock ----
@@ -1709,11 +1323,17 @@ fn expected_actor(
     a
 }
 fn refusal_lines(t: &Temp) -> Vec<Value> {
-    std::fs::read_to_string(t.0.join("refusals.jsonl"))
-        .unwrap_or_default()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect()
+    let conn = ont_sql::rusqlite::Connection::open(t.db()).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT actor FROM action_log WHERE outcome='refused' ORDER BY seq ASC")
+        .unwrap();
+    stmt.query_map([], |r| {
+        let s: String = r.get(0)?;
+        Ok(json!({"actor": serde_json::from_str::<Value>(&s).unwrap()}))
+    })
+    .unwrap()
+    .map(Result::unwrap)
+    .collect()
 }
 
 #[test]
@@ -1757,8 +1377,7 @@ fn engine_writes_principal_and_host_into_the_actor() {
     .unwrap();
     ont::action::apply_action(&ctx, &req).unwrap();
 
-    let mut store = Store::open_schema(&t.store_path()).unwrap();
-    let log = store.action_log().unwrap();
+    let actors = t.applied_actors();
     let expected = [
         expected_actor("cli", None, None, None),
         expected_actor("cli", Some("ag"), None, None),
@@ -1767,14 +1386,10 @@ fn engine_writes_principal_and_host_into_the_actor() {
         expected_actor("lib", Some("lag"), Some("ls"), Some("reviewer")),
         expected_actor("cli", None, None, None),
     ];
-    assert_eq!(log.len(), expected.len());
-    for ((_, entry), want) in log.iter().zip(expected.iter()) {
-        assert_eq!(&entry.actor, want);
+    assert_eq!(actors.len(), expected.len());
+    for (entry, want) in actors.iter().zip(expected.iter()) {
+        assert_eq!(entry, want);
     }
-    let text = std::fs::read_to_string(t.edits()).unwrap();
-    let want: Vec<String> = log.iter().map(|(s, e)| log_line(*s, e)).collect();
-    assert_eq!(text.lines().collect::<Vec<_>>(), want);
-    drop(store);
 
     // A refused apply records the same host, principal and claimed.
     let (code, _) = apply(
@@ -1830,15 +1445,13 @@ fn forged_host_and_account_are_recorded_as_the_true_ones() {
         json!({"action_type":"create_tag","parameters":{"label":"f"},"request_id":"f1"}),
     );
     assert_eq!(code, 0, "{ans}");
-    let mut store = Store::open_schema(&t.store_path()).unwrap();
-    let log = store.action_log().unwrap();
-    assert_eq!(log[0].1.actor["host"], json!(kernel_node()));
+    let actors = t.applied_actors();
+    assert_eq!(actors[0]["host"], json!(kernel_node()));
     assert_eq!(
-        log[0].1.actor["principal"],
+        actors[0]["principal"],
         json!(format!("uid:{}", kernel_uid()))
     );
-    assert_ne!(log[0].1.actor["host"], "forged-host");
-    drop(store);
+    assert_ne!(actors[0]["host"], "forged-host");
     let before = counts(&t);
     for member in ["host", "principal"] {
         let mut body = json!({"action_type":"create_tag","parameters":{"label":"g"}});

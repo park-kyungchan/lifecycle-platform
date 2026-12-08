@@ -53,11 +53,57 @@ impl Temp {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir(&p).unwrap();
+        std::fs::create_dir_all(p.join("sql")).unwrap();
         Self(p)
     }
     fn store(&self) -> PathBuf {
-        self.0.join("store.sqlite")
+        self.0.join("sql")
+    }
+    fn db(&self) -> PathBuf {
+        self.store().join("work.sqlite")
+    }
+    /// Snapshot of applied action_log seqs and all head rows (type, key, fields).
+    fn state(&self) -> (Vec<i64>, Vec<(String, String, String)>) {
+        let conn = ont_sql::rusqlite::Connection::open(self.db()).unwrap();
+        let mut s1 = conn
+            .prepare("SELECT seq FROM action_log WHERE outcome='applied' ORDER BY seq")
+            .unwrap();
+        let applied: Vec<i64> = s1
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let mut s2 = conn
+            .prepare("SELECT type, key, fields FROM heads ORDER BY type, key")
+            .unwrap();
+        let heads: Vec<(String, String, String)> = s2
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        (applied, heads)
+    }
+    fn head_obs(
+        &self,
+        id: &ont_core::Id,
+    ) -> Option<(bool, ont_core::Scope, ont_core::Observation)> {
+        let store = ont_sql::Store::open(&self.store()).unwrap();
+        let snap = store.snapshot("work").unwrap();
+        let head = snap.head(&id.object_type, &id.native_key).unwrap()?;
+        let row = snap.head_row(&head).unwrap();
+        let retracted = matches!(row.change, ont_core::Change::Retraction);
+        let obs = ont_core::Observation {
+            revision: row.revision,
+            source_revision: row.source_revision,
+            observed_at: row.observed_at,
+            fresh_until: row.fresh_until,
+            change: row.change,
+            supersedes: row.supersedes,
+            coverage: row.coverage,
+            fields: head.fields,
+            lineage: row.lineage,
+        };
+        Some((retracted, head.scope, obs))
     }
     fn cli(&self, cmd: &[&str], input: Value, now: u64) -> Value {
         serde_json::from_str(self.cli_line(cmd, input, now).trim()).unwrap()
@@ -151,12 +197,33 @@ impl Temp {
             .unwrap()["fields"]
             .clone()
     }
-    fn logs(&self) -> Vec<(i64, ont_store::schema_mode::ActionLogEntry)> {
-        ont_store::Store::open_schema_existing(&self.store())
-            .unwrap()
-            .action_log()
-            .unwrap()
+    fn logs(&self) -> Vec<(i64, LogRow)> {
+        let conn = ont_sql::rusqlite::Connection::open(self.db()).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT seq, submitted_at, basis, edits FROM action_log WHERE outcome='applied' ORDER BY seq ASC")
+            .unwrap();
+        stmt.query_map([], |r| {
+            let basis: String = r.get(2)?;
+            let edits: String = r.get(3)?;
+            Ok((
+                r.get::<_, i64>(0)?,
+                LogRow {
+                    submitted_at: r.get::<_, u64>(1)?,
+                    basis: serde_json::from_str(&basis).unwrap(),
+                    edits: serde_json::from_str(&edits).unwrap(),
+                },
+            ))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
     }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LogRow {
+    submitted_at: u64,
+    basis: Value,
+    edits: Value,
 }
 impl Drop for Temp {
     fn drop(&mut self) {
@@ -194,25 +261,16 @@ fn reference_properties_now_optional_and_descriptions_cli_and_mcp() {
         assert_eq!(fields["task"]["value"], task());
         assert!(fields.get("label").is_none());
         assert_eq!(fields["applied_at"]["value"], "2026-11-12T00:00:00Z");
-        let log_bytes = std::fs::read(t.0.join("edits.jsonl")).unwrap();
+        let before_state = t.state();
         let retry = t.call(mcp, "apply", apply_request, NOW + 100_000);
         assert_eq!(retry["result"]["outcome"], "already_applied", "{retry}");
         assert_eq!(retry["result"]["edits"], applied["result"]["edits"]);
         assert_eq!(t.fields(&id), fields);
-        assert_eq!(std::fs::read(t.0.join("edits.jsonl")).unwrap(), log_bytes);
+        assert_eq!(t.state(), before_state);
         let logs = t.logs();
         assert_eq!(logs.len(), 2);
         assert_eq!(logs[1].1.submitted_at, NOW);
         assert_eq!(logs[1].1.basis, preview["result"]["basis"]);
-        // The existing action-log keys and storage format are unchanged.
-        let wire: Value = serde_json::from_slice(
-            log_bytes
-                .split(|b| *b == b'\n')
-                .rfind(|l| !l.is_empty())
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(wire.as_object().unwrap().len(), 13);
         let list = t.call(mcp, "list", json!({}), NOW);
         let action = list["result"]["actions"]
             .as_array()
@@ -445,10 +503,9 @@ fn referenced_rule_values_use_original_basis_across_atomic_rules() {
 
 fn put(t: &Temp, id: Value, keys: &[(&str, &str)], fields: Value, until: u64, retract: bool) {
     use ont_core::{Change, Coverage, Knowledge, Lineage, Observation, Scope};
-    let mut store = ont_store::Store::open_schema_existing_writable(&t.store()).unwrap();
     let id: ont_core::Id = serde_json::from_value(id).unwrap();
-    let old = store.head(&id).unwrap();
-    let supersedes = old.as_ref().map(|h| h.head.observation.revision.clone());
+    let old = t.head_obs(&id);
+    let supersedes = old.as_ref().map(|(_, _, o)| o.revision.clone());
     let change = if retract {
         Change::Retraction
     } else if old.is_some() {
@@ -462,9 +519,12 @@ fn put(t: &Temp, id: Value, keys: &[(&str, &str)], fields: Value, until: u64, re
         .iter()
         .map(|(k, v)| (k.clone(), Knowledge::Value(v.clone())))
         .collect();
+    let mut store = ont_sql::Store::open(&t.store()).unwrap();
     store
-        .append_schema(
-            &[ont_store::Append {
+        .write("work", |w| {
+            w.append(&ont_sql::Edit {
+                object_type: id.object_type,
+                key: id.native_key,
                 scope: Scope::domain(
                     id.namespace.clone(),
                     "work",
@@ -473,7 +533,6 @@ fn put(t: &Temp, id: Value, keys: &[(&str, &str)], fields: Value, until: u64, re
                         .collect(),
                 )
                 .unwrap(),
-                id,
                 observation: Observation {
                     revision: format!("synthetic-{until}-{retract}"),
                     source_revision: "synthetic".into(),
@@ -488,9 +547,10 @@ fn put(t: &Temp, id: Value, keys: &[(&str, &str)], fields: Value, until: u64, re
                         pointer: "/0".into(),
                     },
                 },
-            }],
-            NOW,
-        )
+                ingested_at: NOW,
+            })
+            .map(|_| ())
+        })
         .unwrap();
 }
 
@@ -729,13 +789,13 @@ fn absent_rule_inputs_do_not_change_object_revision_or_conflict() {
 
             assert_eq!(t.cli(&["get"], json!({"id":source}), NOW), original);
         }
-        assert!(
-            ont_store::Store::open_schema_existing(&t.store())
-                .unwrap()
-                .scan_heads("tag", 100, None)
-                .unwrap()
-                .is_empty()
-        );
+        let conn = ont_sql::rusqlite::Connection::open(t.db()).unwrap();
+        let tag_count: i64 = conn
+            .query_row("SELECT count(*) FROM heads WHERE type='tag'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(tag_count, 0);
         let other=t.call(mcp,"apply",json!({"action_type":"edit_note","parameters":{"note":source,"title":"another caller"},"expected":[{"id":source,"revision":revision}],"request_id":"other-caller","agent":"another"}),NOW);
         assert_eq!(other["status"], "ok", "{other}");
     }
@@ -1104,9 +1164,7 @@ fn now_criterion_boundary_and_retry_cli_and_mcp() {
                     json!({"eq":["$now","$observed_at"]});
             }
             t.install(s);
-            let before_store = std::fs::read(t.store()).unwrap();
-            let log = t.0.join("edits.jsonl");
-            assert!(!log.exists());
+            let before_state = t.state();
             let future = json!({"action_type":"record_time","parameters":{"observed_at":"2026-11-12T00:00:01Z"},"request_id":"future"});
             let preview = t.call(mcp, "validate", future.clone(), NOW);
             assert_eq!(preview["result"]["valid"], false, "{preview}");
@@ -1119,8 +1177,7 @@ fn now_criterion_boundary_and_retry_cli_and_mcp() {
             let refused = t.call(mcp, "apply", future.clone(), NOW);
             assert_eq!(refused["code"], "submission_criteria", "{refused}");
             assert_eq!(refused["failed"], json!(["future_observation"]));
-            assert_eq!(std::fs::read(t.store()).unwrap(), before_store);
-            assert!(!log.exists());
+            assert_eq!(t.state(), before_state);
             assert!(t.logs().is_empty());
             // Validation did not fix the clock: the same future input now passes.
             assert_eq!(
@@ -1137,13 +1194,11 @@ fn now_criterion_boundary_and_retry_cli_and_mcp() {
                 assert_eq!(applied["result"]["outcome"], "applied", "{applied}");
                 let id = &applied["result"]["edits"][0]["id"];
                 assert_eq!(t.fields(id)["label"]["value"], "2026-11-12T00:00:00Z");
-                let before_store = std::fs::read(t.store()).unwrap();
-                let before_log = std::fs::read(&log).unwrap();
+                let before_state = t.state();
                 let retry = t.call(mcp, "apply", req.clone(), NOW + 1);
                 assert_eq!(retry["result"]["outcome"], "already_applied", "{retry}");
                 assert_eq!(retry["result"]["edits"], applied["result"]["edits"]);
-                assert_eq!(std::fs::read(t.store()).unwrap(), before_store);
-                assert_eq!(std::fs::read(&log).unwrap(), before_log);
+                assert_eq!(t.state(), before_state);
                 if action == "once" {
                     assert_eq!(
                         t.call(mcp, "validate", req.clone(), NOW + 1)["result"]["valid"],
@@ -1439,16 +1494,14 @@ fn now_changed_parameter_retry_refuses_request_id_reused_cli_and_mcp() {
         let mut req = json!({"action_type":"once","parameters":{"observed_at":"2026-11-12T00:00:00Z"},"request_id":"one-shot"});
         let applied = t.call(mcp, "apply", req.clone(), NOW);
         assert_eq!(applied["result"]["outcome"], "applied");
-        let before_store = std::fs::read(t.store()).unwrap();
-        let before_log = std::fs::read(t.0.join("edits.jsonl")).unwrap();
+        let before_state = t.state();
         req["parameters"]["observed_at"] = json!("2026-11-12T00:00:01Z");
         // Changed content is rejected whether its criterion would fail or pass
         // at the retry's clock; it never changes the original application.
         for now in [NOW, NOW + 1] {
             let refused = t.call(mcp, "apply", req.clone(), now);
             assert_eq!(refused["code"], "request_id_reused", "{refused}");
-            assert_eq!(std::fs::read(t.store()).unwrap(), before_store);
-            assert_eq!(std::fs::read(t.0.join("edits.jsonl")).unwrap(), before_log);
+            assert_eq!(t.state(), before_state);
         }
         assert_eq!(t.logs().len(), 1);
     }
@@ -1472,7 +1525,7 @@ fn now_criterion_only_any_none_validation_marker_cli_and_mcp() {
                 .push(json!(arm));
         }
         t.install(s);
-        let before = std::fs::read(t.store()).unwrap();
+        let before = t.state();
         for arm in ["any", "none"] {
             let req =
                 json!({"action_type":arm,"parameters":{"observed_at":"2026-11-12T00:00:00Z"}});
@@ -1485,8 +1538,7 @@ fn now_criterion_only_any_none_validation_marker_cli_and_mcp() {
                 assert_eq!(preview["result"]["edits"], json!([]));
             }
         }
-        assert_eq!(std::fs::read(t.store()).unwrap(), before);
-        assert!(!t.0.join("edits.jsonl").exists());
+        assert_eq!(t.state(), before);
         assert!(t.logs().is_empty());
     }
 }
@@ -1513,7 +1565,7 @@ fn now_string_order_examples_and_full_utc_parameter_pattern_cli_and_mcp() {
         // parameter typing, before the lexical comparison can admit them.
         let typed = Temp::new();
         typed.install(clock_schema());
-        let before = std::fs::read(typed.store()).unwrap();
+        let before = typed.state();
         for (i, value) in counterexamples.iter().enumerate() {
             let req = json!({"action_type":"record_time","parameters":{"observed_at":value},"request_id":format!("typed-{i}")});
             for op in ["validate", "apply"] {
@@ -1523,8 +1575,7 @@ fn now_string_order_examples_and_full_utc_parameter_pattern_cli_and_mcp() {
                 );
             }
         }
-        assert_eq!(std::fs::read(typed.store()).unwrap(), before);
-        assert!(!typed.0.join("edits.jsonl").exists());
+        assert_eq!(typed.state(), before);
         assert!(typed.logs().is_empty());
     }
 }
@@ -1885,13 +1936,9 @@ fn remaining_action_reads_admit_before_values_or_mutation_cli_and_mcp() {
                         }
                         json!({"action_type":action,"parameters":parameters,"request_id":"admission-r1"})
                     };
-                    let before_bytes = std::fs::read(t.store()).unwrap();
+                    let before_state = t.state();
                     let before_log = t.logs();
-                    let before_edits = std::fs::read(t.0.join("edits.jsonl")).ok();
-                    let before_head = ont_store::Store::open_schema_existing(&t.store())
-                        .unwrap()
-                        .head(&id)
-                        .unwrap();
+                    let before_head = t.head_obs(&id);
                     let line = t.action_line(mcp, op, req, NOW);
                     let answer: Value = serde_json::from_str(&line).unwrap();
                     if visibility != "readable" {
@@ -1911,15 +1958,8 @@ fn remaining_action_reads_admit_before_values_or_mutation_cli_and_mcp() {
                             missing = Some(line);
                         }
                         assert_eq!(t.logs(), before_log);
-                        assert_eq!(std::fs::read(t.0.join("edits.jsonl")).ok(), before_edits);
-                        assert_eq!(
-                            ont_store::Store::open_schema_existing(&t.store())
-                                .unwrap()
-                                .head(&id)
-                                .unwrap(),
-                            before_head
-                        );
-                        assert_eq!(std::fs::read(t.store()).unwrap(), before_bytes);
+                        assert_eq!(t.head_obs(&id), before_head);
+                        assert_eq!(t.state(), before_state);
                     } else if action == "expected_mismatch" {
                         assert_eq!(answer["code"], "revision_conflict", "{answer}");
                     } else {
@@ -1928,25 +1968,15 @@ fn remaining_action_reads_admit_before_values_or_mutation_cli_and_mcp() {
                             assert_eq!(answer["result"]["valid"], true, "{answer}");
                         } else {
                             assert_eq!(answer["result"]["outcome"], "applied", "{answer}");
-                            let head = ont_store::Store::open_schema_existing(&t.store())
-                                .unwrap()
-                                .head(&id)
-                                .unwrap()
-                                .unwrap();
+                            let (retracted, _, obs) = t.head_obs(&id).unwrap();
                             if action == "delete_note" {
-                                assert!(head.retracted);
+                                assert!(retracted);
                             }
                             if action == "clear_note_task" {
-                                assert_eq!(
-                                    head.head.observation.fields["task"],
-                                    ont_core::Knowledge::Missing
-                                );
+                                assert_eq!(obs.fields["task"], ont_core::Knowledge::Missing);
                             }
                             if action == "link_note" {
-                                assert_eq!(
-                                    head.head.observation.fields["task"],
-                                    ont_core::Knowledge::Value(task())
-                                );
+                                assert_eq!(obs.fields["task"], ont_core::Knowledge::Value(task()));
                             }
                         }
                     }
@@ -2278,9 +2308,8 @@ fn snapshot_admission_parity_at_default_and_minimal_bounds_cli_and_mcp() {
                         if case == "expected" {
                             req["expected"] = json!([{"id":note,"revision":"mismatch"}]);
                         }
-                        let before_bytes = std::fs::read(t.store()).unwrap();
+                        let before_state = t.state();
                         let before_logs = t.logs();
-                        let before_edits = std::fs::read(t.0.join("edits.jsonl")).ok();
                         let line = if bound == 100_000 {
                             t.action_line(mcp, op, req, NOW)
                         } else {
@@ -2327,26 +2356,21 @@ fn snapshot_admission_parity_at_default_and_minimal_bounds_cli_and_mcp() {
                             missing_line = Some(line);
                         }
                         // All these bounds are the smallest supported bound (1).
-                        // A refusal/invalid preview must preserve all retained bytes.
+                        // A refusal/invalid preview must preserve all retained heads and applied rows.
                         if answer["status"] != "ok"
                             || answer["result"]["valid"] == false
                             || op == "validate"
                         {
-                            assert_eq!(std::fs::read(t.store()).unwrap(), before_bytes, "{case}");
+                            assert_eq!(t.state(), before_state, "{case}");
                             assert_eq!(t.logs(), before_logs);
-                            assert_eq!(std::fs::read(t.0.join("edits.jsonl")).ok(), before_edits);
                         }
                         if case.starts_with("inherit") && op == "apply" && answer["status"] == "ok"
                         {
                             let id =
                                 serde_json::from_value(answer["result"]["edits"][0]["id"].clone())
                                     .unwrap();
-                            let head = ont_store::Store::open_schema_existing(&t.store())
-                                .unwrap()
-                                .head(&id)
-                                .unwrap()
-                                .unwrap();
-                            let ont_core::Scope::Domain { keys, .. } = head.scope else {
+                            let (_, scope, _) = t.head_obs(&id).unwrap();
+                            let ont_core::Scope::Domain { keys, .. } = scope else {
                                 panic!("domain scope");
                             };
                             assert_eq!(keys.get("tenant").map(String::as_str), Some("allowed"));
@@ -2383,7 +2407,7 @@ fn unreadable_creation_occupancy_exception_survives_minimal_bound_cli_and_mcp() 
                             false,
                         );
                     }
-                    let before = std::fs::read(t.store()).unwrap();
+                    let before = t.state();
                     let req = json!({"action_type":"upsert_widget","parameters":{"spec":{"object_type":"widget","namespace":task()["namespace"],"native_key":"occupied"},"title":"created"},"request_id":"occupancy"});
                     let line =
                         ont::__with_snapshot_bounds(1, 1, || t.action_line(mcp, op, req, NOW));
@@ -2398,15 +2422,14 @@ fn unreadable_creation_occupancy_exception_survives_minimal_bound_cli_and_mcp() 
                             },
                             "{answer}"
                         );
-                        assert_eq!(std::fs::read(t.store()).unwrap(), before);
+                        assert_eq!(t.state(), before);
                         assert!(t.logs().is_empty());
-                        assert!(!t.0.join("edits.jsonl").exists());
                     } else if op == "validate" {
                         assert_eq!(answer["result"]["valid"], true, "{answer}");
                     } else {
                         // No readable parameter supplies the required scope keys.
                         assert_eq!(answer["code"], "schema_violation", "{answer}");
-                        assert_eq!(std::fs::read(t.store()).unwrap(), before);
+                        assert_eq!(t.state(), before);
                     }
                 }
             }
@@ -2561,12 +2584,12 @@ fn present_predecessor_self_reference_validate_apply_cli_and_mcp() {
                 params["supersedes"] = predecessor;
             }
             let req = json!({"action_type":"record_memory","parameters":params,"request_id":state});
-            let before = std::fs::read(t.store()).unwrap();
+            let before = t.state();
             let preview = t.call(mcp, "validate", req.clone(), NOW);
             let valid = matches!(state, "omitted" | "another");
             assert_eq!(preview["result"]["valid"], valid, "{state}: {preview}");
             assert_eq!(preview["result"]["criteria"][0]["passed"], valid);
-            assert_eq!(std::fs::read(t.store()).unwrap(), before);
+            assert_eq!(t.state(), before);
             let applied = t.call(mcp, "apply", req, NOW);
             if valid {
                 assert_eq!(applied["result"]["outcome"], "applied", "{applied}");
@@ -2575,7 +2598,7 @@ fn present_predecessor_self_reference_validate_apply_cli_and_mcp() {
             } else {
                 assert_eq!(applied["code"], "submission_criteria", "{applied}");
                 assert_eq!(applied["failed"], json!(["self_predecessor"]));
-                assert_eq!(std::fs::read(t.store()).unwrap(), before);
+                assert_eq!(t.state(), before);
                 assert!(t.logs().is_empty());
             }
         }
@@ -2636,13 +2659,8 @@ fn present_property_value_states_and_ordered_guard_cli_and_mcp() {
                     );
                 }
                 if !matches!(state, "absent" | "retracted") {
-                    let mut store =
-                        ont_store::Store::open_schema_existing_writable(&t.store()).unwrap();
-                    let old = store
-                        .head(&serde_json::from_value(id.clone()).unwrap())
-                        .unwrap()
-                        .unwrap();
-                    let mut observation = old.head.observation;
+                    let parsed_id: ont_core::Id = serde_json::from_value(id.clone()).unwrap();
+                    let (_, scope, mut observation) = t.head_obs(&parsed_id).unwrap();
                     observation.supersedes = Some(observation.revision.clone());
                     observation.revision.push_str("-state");
                     observation.change = Change::Update;
@@ -2658,15 +2676,18 @@ fn present_property_value_states_and_ordered_guard_cli_and_mcp() {
                             _ => unreachable!(),
                         },
                     );
+                    let mut store = ont_sql::Store::open(&t.store()).unwrap();
                     store
-                        .append_schema(
-                            &[ont_store::Append {
-                                id: old.id,
-                                scope: old.scope,
+                        .write("work", |w| {
+                            w.append(&ont_sql::Edit {
+                                object_type: parsed_id.object_type,
+                                key: parsed_id.native_key,
+                                scope,
                                 observation,
-                            }],
-                            NOW,
-                        )
+                                ingested_at: NOW,
+                            })
+                            .map(|_| ())
+                        })
                         .unwrap();
                 }
             }
@@ -2951,27 +2972,15 @@ fn pointer_create_key_schema_refuses_undetermined_parameter() {
 fn replace_installed_schema(t: &Temp, s: &Value) {
     let bytes = serde_json::to_vec(s).unwrap();
     let sha = format!("{:x}", Sha256::digest(&bytes));
-    let db = rusqlite::Connection::open(t.store()).unwrap();
+    let db = rusqlite::Connection::open(t.db()).unwrap();
     assert_eq!(
         db.execute(
-            "UPDATE schema_installs SET bytes=?1,sha256=?2 WHERE domain=?3 AND version=?4",
-            rusqlite::params![
-                bytes,
-                sha,
-                s["domain"].as_str().unwrap(),
-                s["version"].as_u64().unwrap()
-            ],
+            "UPDATE schema_installs SET bytes=?1,sha256=?2 WHERE version=?3",
+            rusqlite::params![bytes, sha, s["version"].as_u64().unwrap()],
         )
         .unwrap(),
         1
     );
-    // Only action declarations changed; object projections are still identical.
-    // A real earlier-engine install would have acknowledged this generation.
-    db.execute(
-        "UPDATE candidate_generation SET projected=mutation,semantics_projected=mutation",
-        [],
-    )
-    .unwrap();
 }
 
 #[test]
@@ -3055,11 +3064,7 @@ fn installed_ambiguous_key_preserves_store_and_allows_repair() {
     for mcp in [false, true] {
         for op in ["validate", "apply"] {
             let heads = t.cli(&["search"], json!({"object_type":"record"}), NOW);
-            let edits = std::fs::read(t.0.join("edits.jsonl")).unwrap();
-            let db = rusqlite::Connection::open(t.store()).unwrap();
-            let count: i64 = db
-                .query_row("SELECT count(*) FROM action_log", [], |r| r.get(0))
-                .unwrap();
+            let before = t.state();
             let answer = t.call(mcp, op, json!({"action_type":"write_record","parameters":{"z_record":id,"a_spec":id},"request_id":"ambiguous"}), NOW);
             assert_eq!(answer["status"], "refused", "{answer}");
             assert_eq!(answer["code"], "ambiguous_create_key", "{answer}");
@@ -3068,13 +3073,7 @@ fn installed_ambiguous_key_preserves_store_and_allows_repair() {
                 t.cli(&["search"], json!({"object_type":"record"}), NOW),
                 heads
             );
-            assert_eq!(std::fs::read(t.0.join("edits.jsonl")).unwrap(), edits);
-            assert_eq!(
-                db.query_row("SELECT count(*) FROM action_log", [], |r| r
-                    .get::<_, i64>(0))
-                    .unwrap(),
-                count
-            );
+            assert_eq!(t.state(), before);
         }
     }
     let p = t.0.join("legacy.json");
@@ -3097,7 +3096,7 @@ fn installed_ambiguous_key_preserves_store_and_allows_repair() {
     replace_installed_schema(&t, &broken);
     let refused = t.cli(&["describe"], json!({}), NOW);
     assert_eq!(
-        refused["violation"]["code"], "unknown_property",
+        refused["violations"][0]["code"], "unknown_property",
         "{refused}"
     );
     replace_installed_schema(&t, &s);

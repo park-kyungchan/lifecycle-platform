@@ -1,18 +1,10 @@
 //! The command line: argument parsing, stdin, and the only place where the
 //! answer line, the exit code and the error text are built.
 use crate::action::{
-    ApplyActionRequest, ApplyBatchRequest, ListActionsRequest, ValidateActionRequest, apply_action,
-    list_actions, validate_action,
+    ApplyActionRequest, ApplyBatchRequest, ListActionsRequest, ValidateActionRequest,
 };
-use crate::backup::{BackupRequest, backup};
-use crate::describe::{DescribeRequest, describe};
-use crate::get::{GetRequest, get};
-use crate::index::{IndexRequest, index};
-use crate::log::{LogRequest, log};
-use crate::schema::{
-    CheckRequest, CommitInstallRequest, InstallRequest, check, install, install_commit,
-};
-use crate::search::{SearchRequest, search};
+use crate::index::IndexRequest;
+use crate::schema::{CommitInstallRequest, InstallRequest};
 use crate::{
     Answer, Context, DEFAULT_STORE, Failure, MAX_REQUEST, READ_ONLY_ENV, Refusal, TRUST_LIMIT,
     check_uid, read_only_refusal,
@@ -77,48 +69,24 @@ struct Cli {
 
 impl Cli {
     /// The `ont-sql` directory this invocation targets:
-    /// - `--sql-store DIR` always targets `DIR`.
-    /// - Without `--store` or `--sql-store`, targets `DEFAULT_STORE`
-    ///   (`/var/lib/ontology-platform/ont/v2`).
-    /// - `--store PATH` where `PATH` is an existing real directory (not a
-    ///   symbolic link) targets `PATH`, except `store convert` (which always
-    ///   reads a legacy single-file store).
-    /// - Explicit non-directory `--store PATH` stays on the legacy `ont-store`
-    ///   core (except `LEGACY_DEFAULT_STORE`, which refuses `store_format_old`).
-    fn effective_sql_dir(&self) -> Option<&Path> {
-        if let Some(dir) = &self.sql_store {
-            return Some(dir.as_path());
-        }
-        if crate::usage::resolve(&self.command)
-            .is_ok_and(|c| c == crate::usage::Command::StoreConvert)
-        {
-            return None;
-        }
-        if !self.store_given {
-            return Some(self.store.as_path());
-        }
-        if std::fs::symlink_metadata(&self.store).is_ok_and(|m| m.is_dir()) {
-            return Some(self.store.as_path());
-        }
-        None
+    /// `--sql-store DIR`, `--store DIR`, or `DEFAULT_STORE`
+    /// (`/var/lib/ontology-platform/ont/v2`).
+    fn sql_dir(&self) -> &Path {
+        self.sql_store.as_deref().unwrap_or(&self.store)
     }
 }
 
 /// Refuse explicit `--store` targeting the legacy default file
-/// `/var/lib/ontology-platform/ont/ontology.sqlite` for every command other
-/// than `store convert` (`specs/ont/cli.md` R15).
-fn check_legacy_default(cli: &Cli, command: crate::usage::Command) -> Result<(), Failure> {
-    if cli.store_given
-        && command != crate::usage::Command::StoreConvert
-        && crate::schema::is_legacy_default_store(&cli.store)
-    {
+/// `/var/lib/ontology-platform/ont/ontology.sqlite` (`specs/ont/cli.md` R15).
+fn check_legacy_default(cli: &Cli) -> Result<(), Failure> {
+    if cli.store_given && crate::schema::is_legacy_default_store(&cli.store) {
         return Err(Refusal::new("store_format_old")
             .with("field", json!("--store"))
             .with("path", json!(cli.store.display().to_string()))
             .with(
                 "hint",
                 json!(
-                    "Convert the legacy store with `ont --store PATH store convert DIR` and use the SQL store directory."
+                    "The legacy single-file store format is no longer supported; use an ont-sql directory store (default /var/lib/ontology-platform/ont/v2)."
                 ),
             )
             .into());
@@ -313,30 +281,9 @@ fn read_request(stdin: impl Read) -> Result<Vec<u8>, Refusal> {
     Ok(bytes)
 }
 
-/// The four operations that take a JSON request, by name: the one place that
-/// maps a request to its typed `parse` and public operation function. The
-/// subcommands and the MCP tools both come through here.
+/// Run an operation that takes a JSON request on the store directory in `ctx.store`.
 pub fn execute(op: Op, request: &[u8], ctx: &Context) -> Result<Answer, Failure> {
-    match op {
-        Op::Describe => describe(ctx, &DescribeRequest::parse(request)?),
-        Op::Get => get(ctx, &GetRequest::parse(request)?),
-        Op::Search => search(ctx, &SearchRequest::parse(request)?),
-        Op::Aggregate => {
-            crate::aggregate::aggregate(ctx, &crate::aggregate::AggregateRequest::parse(request)?)
-        }
-        Op::Around => crate::around::around(ctx, &crate::around::AroundRequest::parse(request)?),
-        Op::SetRead => {
-            let value: Value = parse_request(request)?;
-            match value.get("op").and_then(Value::as_str) {
-                Some("aggregate") => execute(Op::Aggregate, request, ctx),
-                Some("search_around") => execute(Op::Around, request, ctx),
-                _ => execute(Op::Search, request, ctx),
-            }
-        }
-        Op::Index => index(ctx, &IndexRequest::parse(request)?),
-        Op::Log => log(ctx, &LogRequest::parse(request)?),
-        Op::Fn => crate::function::call(ctx, &crate::function::FnRequest::parse(request)?),
-    }
+    execute_sql_served(op, request, ctx, &ctx.store)
 }
 
 /// `get`, `search`, `around`, `aggregate`, `log` and `describe` on the second
@@ -431,10 +378,7 @@ pub enum Op {
 fn writes(cli: &Cli) -> bool {
     use crate::usage::Command::*;
     match crate::usage::resolve(&cli.command) {
-        Ok(
-            SchemaInstall | Backup | StoreConvert | Index | ActionApply | ActionBatch | Scenario
-            | Serve,
-        ) => true,
+        Ok(SchemaInstall | Backup | Index | ActionApply | ActionBatch | Scenario | Serve) => true,
         Ok(Render) => cli.render_options.contains_key("--write"),
         _ => false,
     }
@@ -458,28 +402,8 @@ fn check_options(cli: &Cli, command: crate::usage::Command) -> Result<(), Refusa
 fn dispatch(cli: &Cli, stdin: impl Read, ctx: &Context) -> Result<Answer, Failure> {
     let command = crate::usage::resolve(&cli.command)?;
     check_options(cli, command)?;
-    check_legacy_default(cli, command)?;
-    let sql_dir = cli.effective_sql_dir();
-    // `schema plan`, `--accepted-by` and `--markdown` need the SQL store core
-    // (`specs/ont/schema-plan.md` R16).
-    if sql_dir.is_none() {
-        let needs = if cli.accepted_by.is_some() {
-            Some("--accepted-by")
-        } else if cli.markdown {
-            Some("--markdown")
-        } else if command == crate::usage::Command::SchemaPlan {
-            Some("--sql-store")
-        } else {
-            None
-        };
-        if let Some(option) = needs {
-            return Err(crate::usage::invalid(
-                option,
-                "schema plan, --accepted-by and --markdown take --sql-store DIR",
-            )
-            .into());
-        }
-    }
+    check_legacy_default(cli)?;
+    let dir = cli.sql_dir();
     let is_file_install = command == crate::usage::Command::SchemaInstall && cli.command.len() == 3;
     let is_commit_install =
         command == crate::usage::Command::SchemaInstall && cli.command.len() == 2;
@@ -511,171 +435,89 @@ fn dispatch(cli: &Cli, stdin: impl Read, ctx: &Context) -> Result<Answer, Failur
         .into());
     }
     use crate::usage::Command::*;
-    if let Some(dir) = sql_dir {
-        let op = match command {
-            Get => Op::Get,
-            Search => Op::Search,
-            Around => Op::Around,
-            Aggregate => Op::Aggregate,
-            Log => Op::Log,
-            Describe => Op::Describe,
-            Render => return render_command(cli, stdin, ctx, Some(dir)),
-            Backup => return crate::sql::backup(ctx, dir),
-            SchemaCheck => {
-                let file = Path::new(&cli.command[2]);
-                let answer = crate::schema_sql::check(file, dir)?;
-                crate::render::check_view_names_sql(file, dir)?;
-                return Ok(answer);
-            }
-            SchemaPlan => {
-                let file = cli.command.get(2).ok_or_else(|| invalid_argument("FILE"))?;
-                return crate::schema_sql::plan(Path::new(file), dir);
-            }
-            SchemaInstall => {
-                let form = match cli.command.get(2) {
-                    Some(file) => crate::schema_sql::InstallForm::File(InstallRequest {
-                        file: PathBuf::from(file),
-                        source_repository: cli.source_repository.clone(),
-                        source_commit: cli.source_commit.clone(),
-                    }),
-                    None => crate::schema_sql::InstallForm::Commit(commit_request(cli)?),
-                };
-                return crate::schema_sql::install(ctx, &form, cli.accepted_by.as_deref(), dir);
-            }
-            Index => {
-                return crate::index::index_sql(
-                    ctx,
-                    &IndexRequest::parse(index_request(cli).to_string().as_bytes())?,
-                    dir,
-                );
-            }
-            ActionList => {
-                return crate::action::list_actions_sql(
-                    ctx,
-                    &ListActionsRequest::parse(&read_request(stdin)?)?,
-                    dir,
-                );
-            }
-            ActionValidate => {
-                let (request, ctx) = action_request(stdin, ctx)?;
-                return crate::action::validate_action_sql(
-                    &ctx,
-                    &ValidateActionRequest::parse(&request)?,
-                    dir,
-                );
-            }
-            ActionApply => {
-                let (request, ctx) = action_request(stdin, ctx)?;
-                return crate::action::apply_action_sql(
-                    &ctx,
-                    &ApplyActionRequest::parse(&request)?,
-                    dir,
-                );
-            }
-            ActionBatch => {
-                let (request, ctx) = action_request(stdin, ctx)?;
-                return crate::action::apply_batch_sql(
-                    &ctx,
-                    &ApplyBatchRequest::parse(&request)?,
-                    dir,
-                );
-            }
-            Scenario => {
-                let (request, ctx) = action_request(stdin, ctx)?;
-                return crate::scenario::run_scenario_sql(
-                    &ctx,
-                    &crate::scenario::ScenarioRequest::parse(&request)?,
-                    dir,
-                );
-            }
-            Fn => {
-                return crate::function::call_sql(
-                    ctx,
-                    &crate::function::FnRequest::parse_stdin(
-                        &cli.command[1],
-                        &read_request(stdin)?,
-                    )?,
-                    dir,
-                );
-            }
-            // `check_options` refused every other command above.
-            _ => return Err(invalid_argument("--sql-store").into()),
-        };
-        return execute_sql(op, &read_request(stdin)?, ctx, dir);
-    }
-    match command {
+    let op = match command {
+        Get => Op::Get,
+        Search => Op::Search,
+        Around => Op::Around,
+        Aggregate => Op::Aggregate,
+        Log => Op::Log,
+        Describe => Op::Describe,
+        Render => return render_command(cli, stdin, ctx, dir),
+        Backup => return crate::sql::backup(ctx, dir),
         SchemaCheck => {
-            let file = &cli.command[2];
-            let answer = check(
-                ctx,
-                &CheckRequest {
+            let file = Path::new(&cli.command[2]);
+            let answer = crate::schema_sql::check(file, dir)?;
+            crate::render::check_view_names_sql(file, dir)?;
+            return Ok(answer);
+        }
+        SchemaPlan => {
+            let file = cli.command.get(2).ok_or_else(|| invalid_argument("FILE"))?;
+            return crate::schema_sql::plan(Path::new(file), dir);
+        }
+        SchemaInstall => {
+            let form = match cli.command.get(2) {
+                Some(file) => crate::schema_sql::InstallForm::File(InstallRequest {
                     file: PathBuf::from(file),
-                },
-            )?;
-            crate::render::check_view_names(ctx, std::path::Path::new(file))?;
-            Ok(answer)
-        }
-        SchemaInstall if cli.command.len() == 3 => install(
-            ctx,
-            &InstallRequest {
-                file: PathBuf::from(&cli.command[2]),
-                source_repository: cli.source_repository.clone(),
-                source_commit: cli.source_commit.clone(),
-            },
-        ),
-        SchemaInstall => install_commit(ctx, &commit_request(cli)?),
-        Describe => execute(Op::Describe, &read_request(stdin)?, ctx),
-        Get => execute(Op::Get, &read_request(stdin)?, ctx),
-        Backup => backup(ctx, &BackupRequest::default()),
-        StoreConvert => {
-            if !cli.store_given {
-                return Err(crate::usage::invalid(
-                    "--store",
-                    "store convert requires --store PATH, a copy of the store",
-                )
-                .into());
-            }
-            let Some(target) = cli.command.get(2) else {
-                return Err(invalid_argument("DIR").into());
+                    source_repository: cli.source_repository.clone(),
+                    source_commit: cli.source_commit.clone(),
+                }),
+                None => crate::schema_sql::InstallForm::Commit(commit_request(cli)?),
             };
-            crate::convert::convert(
-                ctx,
-                &crate::convert::ConvertRequest {
-                    target: PathBuf::from(target),
-                },
-            )
+            return crate::schema_sql::install(ctx, &form, cli.accepted_by.as_deref(), dir);
         }
-        Index => execute(Op::Index, index_request(cli).to_string().as_bytes(), ctx),
-        Search => execute(Op::Search, &read_request(stdin)?, ctx),
-        Aggregate => execute(Op::Aggregate, &read_request(stdin)?, ctx),
-        Around => execute(Op::Around, &read_request(stdin)?, ctx),
-        Log => execute(Op::Log, &read_request(stdin)?, ctx),
-        Render => render_command(cli, stdin, ctx, None),
-        ActionList => list_actions(ctx, &ListActionsRequest::parse(&read_request(stdin)?)?),
+        Index => {
+            return crate::index::index_sql(
+                ctx,
+                &IndexRequest::parse(index_request(cli).to_string().as_bytes())?,
+                dir,
+            );
+        }
+        ActionList => {
+            return crate::action::list_actions_sql(
+                ctx,
+                &ListActionsRequest::parse(&read_request(stdin)?)?,
+                dir,
+            );
+        }
         ActionValidate => {
             let (request, ctx) = action_request(stdin, ctx)?;
-            validate_action(&ctx, &ValidateActionRequest::parse(&request)?)
+            return crate::action::validate_action_sql(
+                &ctx,
+                &ValidateActionRequest::parse(&request)?,
+                dir,
+            );
         }
         ActionApply => {
             let (request, ctx) = action_request(stdin, ctx)?;
-            apply_action(&ctx, &ApplyActionRequest::parse(&request)?)
+            return crate::action::apply_action_sql(
+                &ctx,
+                &ApplyActionRequest::parse(&request)?,
+                dir,
+            );
         }
-        // The batch runs on the second core only (`specs/ont/action-sql.md` R13).
         ActionBatch => {
-            Err(crate::usage::invalid("--sql-store", "action batch takes --sql-store DIR").into())
+            let (request, ctx) = action_request(stdin, ctx)?;
+            return crate::action::apply_batch_sql(&ctx, &ApplyBatchRequest::parse(&request)?, dir);
         }
-        // A scenario runs on the second core only (`specs/ont/scenario.md` R1).
         Scenario => {
-            Err(crate::usage::invalid("--sql-store", "scenario takes --sql-store DIR").into())
+            let (request, ctx) = action_request(stdin, ctx)?;
+            return crate::scenario::run_scenario_sql(
+                &ctx,
+                &crate::scenario::ScenarioRequest::parse(&request)?,
+                dir,
+            );
         }
-        Fn => crate::function::call(
-            ctx,
-            &crate::function::FnRequest::parse_stdin(&cli.command[1], &read_request(stdin)?)?,
-        ),
-        // `run` answers these three before `dispatch`; `schema plan` was
-        // refused above without `--sql-store`.
-        SchemaGen | Mcp | Serve | SchemaPlan => Err(invalid_argument("command").into()),
-    }
+        Fn => {
+            return crate::function::call_sql(
+                ctx,
+                &crate::function::FnRequest::parse_stdin(&cli.command[1], &read_request(stdin)?)?,
+                dir,
+            );
+        }
+        // `run` answers these three before `dispatch`.
+        SchemaGen | Mcp | Serve => return Err(invalid_argument("command").into()),
+    };
+    execute_sql(op, &read_request(stdin)?, ctx, dir)
 }
 
 /// The request of `schema install --from CHECKOUT --commit SHA --path PATH`;
@@ -878,54 +720,40 @@ pub fn run(args: &[String], stdin: impl Read, real_uid: u32, effective_uid: u32)
     } else {
         "cli".to_string()
     };
-    let mut ctx = Context::new(cli.store.clone(), now);
+    let mut ctx = Context::new(cli.sql_dir().to_path_buf(), now);
     ctx.read_only = read_only;
     ctx.client = client;
     ctx.agent = std::env::var("ONT_AGENT").ok().filter(|s| !s.is_empty());
     ctx.role = std::env::var("ONT_ROLE").ok().filter(|s| !s.is_empty());
-    // The capture (`specs/ont/log.md` "Capture"): one check of the switch
-    // for a capturable call; while it is off, `dispatch` gets `stdin` itself.
-    let capture = capture_name(&cli, &ctx).and_then(|name| {
-        crate::log::Capture::start(&cli.store, "process", cli.command.join(" "))
-            .map(|capture| (capture, name))
-    });
-    let Some((capture, name)) = capture else {
-        // `schema plan --markdown` on the second store core: the table of
-        // the plan's answer; a refusal stays the JSON line (R12).
-        if cli.markdown
-            && cli.effective_sql_dir().is_some()
-            && crate::usage::resolve(&cli.command)
-                .is_ok_and(|c| c == crate::usage::Command::SchemaPlan)
-        {
-            return match dispatch(&cli, stdin, &ctx) {
-                Ok(Answer::Plain(plan)) => Outcome {
-                    stdout: crate::schema_sql::plan_markdown(&plan),
-                    stderr: String::new(),
-                    code: 0,
-                },
-                other => render(other, now),
-            };
-        }
-        return render(dispatch(&cli, stdin, &ctx), now);
-    };
-    let mut tee = crate::log::CaptureTee::new(stdin);
-    let outcome = render(dispatch(&cli, &mut tee, &ctx), now);
-    capture.finish_outcome(tee.copied(), &outcome, name);
-    outcome
+    // `schema plan --markdown`: the table of the plan's answer; a refusal
+    // stays the JSON line (`specs/ont/schema-plan.md` R12).
+    if cli.markdown
+        && crate::usage::resolve(&cli.command).is_ok_and(|c| c == crate::usage::Command::SchemaPlan)
+    {
+        return match dispatch(&cli, stdin, &ctx) {
+            Ok(Answer::Plain(plan)) => Outcome {
+                stdout: crate::schema_sql::plan_markdown(&plan),
+                stderr: String::new(),
+                code: 0,
+            },
+            other => render(other, now),
+        };
+    }
+    render(dispatch(&cli, stdin, &ctx), now)
 }
 
-/// `ont render` in its three forms, on the present core or, with `sql`, on
-/// the second store core under that directory (`specs/ont/read-sql.md` R24).
+/// `ont render` in its three forms on the SQL store core under `dir`
+/// (`specs/ont/read-sql.md` R24).
 fn render_command(
     cli: &Cli,
     stdin: impl Read,
     ctx: &Context,
-    sql: Option<&Path>,
+    dir: &Path,
 ) -> Result<Answer, Failure> {
     use crate::render::{RenderRequest, write_file_in};
     let opts = &cli.render_options;
     if opts.is_empty() && cli.render_args.is_empty() {
-        return crate::render::render_in(ctx, &RenderRequest::parse(&read_request(stdin)?)?, sql);
+        return crate::render::render_in(ctx, &RenderRequest::parse(&read_request(stdin)?)?, dir);
     }
     if (opts.len() == 1 || (opts.len() == 2 && opts.contains_key("--expect-blocks")))
         && cli.render_args.is_empty()
@@ -939,10 +767,10 @@ fn render_command(
                 })
             })
             .transpose()?;
-        return crate::render::check_file_count_in(ctx, std::path::Path::new(file), expected, sql);
+        return crate::render::check_file_count_in(ctx, std::path::Path::new(file), expected, dir);
     }
     if opts.len() == 3
-        && let (Some(file), Some(view), Some(dir)) = (
+        && let (Some(file), Some(view), Some(preimage_dir)) = (
             opts.get("--write"),
             opts.get("--section"),
             opts.get("--preimage-dir"),
@@ -956,8 +784,8 @@ fn render_command(
                 view: view.clone(),
                 args: cli.render_args.clone(),
             },
-            std::path::Path::new(dir),
-            sql,
+            std::path::Path::new(preimage_dir),
+            dir,
         );
     }
     let missing = if opts.contains_key("--check") {
@@ -970,26 +798,6 @@ fn render_command(
         "--preimage-dir"
     };
     Err(crate::usage::invalid(missing, "use --check FILE [--expect-blocks N] alone, or --write FILE --section VIEW --preimage-dir DIR [--arg NAME=VALUE]...").into())
-}
-
-/// Where the capture finds the name of a capturable call (`specs/ont/log.md`
-/// R28, R29); `None` for a call that is not captured.
-fn capture_name<'a>(cli: &'a Cli, ctx: &Context) -> Option<crate::log::CaptureName<'a>> {
-    use crate::log::CaptureName as Name;
-    use crate::usage::Command::*;
-    // A call on the SQL store core is not captured (R29).
-    if ctx.read_only || cli.effective_sql_dir().is_some() {
-        return None;
-    }
-    match crate::usage::resolve(&cli.command).ok()? {
-        Describe | Search | Aggregate => Some(Name::ObjectType),
-        Get => Some(Name::Id),
-        Around | Log | ActionList => Some(Name::Unnamed),
-        ActionValidate | ActionApply => Some(Name::ActionType),
-        Fn => Some(Name::Function(cli.command.get(1).map(String::as_str))),
-        Render if cli.render_options.is_empty() && cli.render_args.is_empty() => Some(Name::View),
-        _ => None,
-    }
 }
 
 /// `ont schema gen FILE`: the text of `ont_gen::generate` for the bytes of
@@ -1027,7 +835,7 @@ fn run_mcp(cli: &Cli, stdin: impl Read, read_only: bool) -> Outcome {
             0,
         );
     }
-    if let Err(failure) = check_legacy_default(cli, crate::usage::Command::Mcp) {
+    if let Err(failure) = check_legacy_default(cli) {
         return render(Err(failure), 0);
     }
     let client = match cli.client.as_deref() {
@@ -1036,19 +844,15 @@ fn run_mcp(cli: &Cli, stdin: impl Read, read_only: bool) -> Outcome {
         Some(_) => return render(Err(Refusal::input("invalid_request", "--client", "1 to 32 ASCII characters: lowercase letter or digit first; then lowercase letters, digits, or hyphen").into()), 0),
     };
     crate::mcp::install_panic_recorder();
+    let dir = cli.sql_dir();
     let config = crate::mcp::Config {
-        store: cli.store.clone(),
+        store: dir.to_path_buf(),
         now: cli.now,
         client: client.to_string(),
         read_only,
     };
     let mut out = std::io::stdout().lock();
-    let served = match cli.effective_sql_dir() {
-        // The SQL store core (`specs/ont/mcp.md` R21): each tool call
-        // opens DIR itself.
-        Some(dir) => crate::mcp::serve_sql(&config, dir, std::io::BufReader::new(stdin), &mut out),
-        None => crate::mcp::serve(&config, std::io::BufReader::new(stdin), &mut out),
-    };
+    let served = crate::mcp::serve_sql(&config, dir, std::io::BufReader::new(stdin), &mut out);
     match served {
         Ok(_) => Outcome {
             stdout: String::new(),
@@ -1065,7 +869,7 @@ fn run_serve(cli: &Cli) -> Outcome {
     if let Err(r) = check_options(cli, crate::usage::Command::Serve) {
         return render(Err(r.into()), 0);
     }
-    if let Err(failure) = check_legacy_default(cli, crate::usage::Command::Serve) {
+    if let Err(failure) = check_legacy_default(cli) {
         return render(Err(failure), 0);
     }
     let Some(bind_raw) = cli.bind.as_deref() else {
@@ -1119,14 +923,8 @@ fn run_serve(cli: &Cli) -> Outcome {
             );
         }
     };
-    let sql_dir = cli.effective_sql_dir();
-    // The SQL store core (`specs/ont/serve.md` R16): DIR opened as a
-    // read opens it (nothing created) in place of the legacy store.
-    let opened = match sql_dir {
-        Some(dir) => crate::sql::open(dir).map(drop),
-        None => crate::refusal::open_store(&cli.store, false).map(drop),
-    };
-    if let Err(failure) = opened {
+    let dir = cli.sql_dir();
+    if let Err(failure) = crate::sql::open(dir).map(drop) {
         return render(Err(failure), 0);
     }
     let Ok(listener) = std::net::TcpListener::bind(addr) else {
@@ -1137,23 +935,15 @@ fn run_serve(cli: &Cli) -> Outcome {
     };
     crate::mcp::install_panic_recorder();
     let config = crate::serve::Config {
-        store: cli.store.clone(),
+        store: dir.to_path_buf(),
         now: cli.now,
         client: client.to_string(),
     };
     let resolver: std::sync::Arc<dyn crate::serve::PeerIdentityResolver> =
         std::sync::Arc::new(crate::serve::TailscaleWhois::new(PathBuf::from(socket_raw)));
     let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let served = match sql_dir {
-        Some(dir) => crate::serve::serve_listener_sql(
-            listener,
-            config,
-            dir.to_path_buf(),
-            resolver,
-            shutdown,
-        ),
-        None => crate::serve::serve_listener(listener, config, resolver, shutdown),
-    };
+    let served =
+        crate::serve::serve_listener_sql(listener, config, dir.to_path_buf(), resolver, shutdown);
     match served {
         Ok(()) => Outcome {
             stdout: String::new(),

@@ -1,7 +1,6 @@
 //! Synthetic CLI tests through the library layer (uids are passed in, so
 //! the test runner does not need to be root) plus binary spawn checks.
 #![allow(clippy::unwrap_used)]
-use ont_store::Store;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -22,11 +21,14 @@ impl Temp {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("sql")).unwrap();
         Self(dir)
     }
     fn store(&self) -> String {
-        self.0.join("store.sqlite").display().to_string()
+        self.0.join("sql").display().to_string()
+    }
+    fn db(&self) -> PathBuf {
+        self.0.join("sql").join("work.sqlite")
     }
     fn file(&self, name: &str, bytes: &[u8]) -> String {
         let p = self.0.join(name);
@@ -59,12 +61,12 @@ fn append_task(store_path: &str) {
     append_object(store_path, "task", "ontology-operational-base");
 }
 fn append_object(store_path: &str, object_type: &str, key: &str) {
-    use ont_core::{Coverage, Id, Knowledge, Lineage, Namespace, Observation, Scope};
+    use ont_core::{Coverage, Knowledge, Lineage, Namespace, Observation, Scope};
     let ns = Namespace {
         instance: "vps://palantirkc".into(),
         account: "root".into(),
     };
-    let mut store = Store::open_schema(std::path::Path::new(store_path)).unwrap();
+    let mut store = ont_sql::Store::open(std::path::Path::new(store_path)).unwrap();
     let fields: BTreeMap<String, Knowledge> = if object_type == "task" {
         BTreeMap::from([
             (
@@ -86,13 +88,10 @@ fn append_object(store_path: &str, object_type: &str, key: &str) {
         ])
     };
     store
-        .append_schema(
-            &[ont_store::Append {
-                id: Id {
-                    object_type: object_type.into(),
-                    namespace: ns.clone(),
-                    native_key: key.into(),
-                },
+        .write("work", |w| {
+            w.append(&ont_sql::Edit {
+                object_type: object_type.into(),
+                key: key.into(),
                 scope: Scope::domain(ns, "work", BTreeMap::new()).unwrap(),
                 observation: Observation {
                     revision: "r1".into(),
@@ -108,9 +107,10 @@ fn append_object(store_path: &str, object_type: &str, key: &str) {
                         pointer: "/0".into(),
                     },
                 },
-            }],
-            15,
-        )
+                ingested_at: 15,
+            })
+            .map(|_| ())
+        })
         .unwrap();
 }
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -135,10 +135,7 @@ fn check_example_and_two_violations() {
         ans["pin"]["sha256"],
         "1f7c885dc163d8d6ffbaceb573f178bc239d890069effe93c8f1626ee0132ad0"
     );
-    assert!(
-        !std::path::Path::new(&t.store()).exists(),
-        "check must not create a store"
-    );
+    assert!(!t.db().exists(), "check must not create a store");
     // Two violations are both listed, exit 2, still no store.
     let mut bad: Value = serde_json::from_slice(EXAMPLE).unwrap();
     bad["domain"] = json!("Work");
@@ -154,7 +151,7 @@ fn check_example_and_two_violations() {
         .collect();
     assert!(codes.contains(&"invalid_name"), "{codes:?}");
     assert!(codes.contains(&"invalid_version"), "{codes:?}");
-    assert!(!std::path::Path::new(&t.store()).exists());
+    assert!(!t.db().exists());
 }
 
 #[test]
@@ -166,7 +163,7 @@ fn install_describe_get_and_backup_flow() {
     assert_eq!(ans["result"]["changed"], true);
     assert_eq!(ans["result"]["previous_version"], Value::Null);
     assert_eq!(ans["result"]["backup"], Value::Null);
-    assert_eq!(mode_of(std::path::Path::new(&t.store())), 0o600);
+    assert_eq!(mode_of(&t.db()), 0o600);
     // Same bytes again: a no-op.
     let (code, ans) = install_example(&t);
     assert_eq!(code, 0, "{ans}");
@@ -202,12 +199,12 @@ fn install_describe_get_and_backup_flow() {
             "1f7c885dc163d8d6ffbaceb573f178bc239d890069effe93c8f1626ee0132ad0"
         );
     }
-    // Modes: the store file is 0600 and no backup directory exists yet.
-    assert!(!t.0.join("backup").exists());
-    // A second, different install takes a backup; retention keeps the newest
-    // three of the names this command writes and leaves other files alone.
-    let backup_dir = t.0.join("backup");
-    for version in [2u64, 3, 4, 5, 6] {
+    // Modes: the store file is 0600 and no install backup exists yet.
+    let backup_dir = t.0.join("sql").join("backup");
+    assert!(!backup_dir.join("work-install.sqlite").exists());
+    // A second, different install takes an install backup (`work-install.sqlite`);
+    // explicit `ont backup` takes timestamped backups and retains the newest three.
+    for version in [2u64, 3] {
         let mut v: Value = serde_json::from_slice(EXAMPLE).unwrap();
         v["version"] = json!(version);
         let file = t.file(
@@ -231,15 +228,19 @@ fn install_describe_get_and_backup_flow() {
         if version == 2 {
             let backup = ans["result"]["backup"].as_str().unwrap().to_string();
             assert!(std::path::Path::new(&backup).exists());
-            assert!(
-                backup.ends_with("ontology-19700101T001640Z.sqlite"),
-                "{backup}"
-            );
+            assert!(backup.ends_with("work-install.sqlite"), "{backup}");
             assert_eq!(mode_of(&backup_dir), 0o700);
             assert_eq!(mode_of(std::path::Path::new(&backup)), 0o600);
             std::fs::write(backup_dir.join("notes.txt"), b"keep").unwrap();
-            std::fs::write(backup_dir.join("ontology-foo.sqlite"), b"keep").unwrap();
+            std::fs::write(backup_dir.join("work-foo.sqlite"), b"keep").unwrap();
         }
+    }
+    for now in [1000u64, 2000, 3000, 4000, 5000] {
+        let (code, ans) = run(
+            &["--store", &t.store(), "--now", &now.to_string(), "backup"],
+            b"",
+        );
+        assert_eq!(code, 0, "now={now}: {ans}");
     }
     let mut names: Vec<String> = std::fs::read_dir(&backup_dir)
         .unwrap()
@@ -250,10 +251,11 @@ fn install_describe_get_and_backup_flow() {
         names,
         [
             "notes.txt",
-            "ontology-19700101T005000Z.sqlite",
-            "ontology-19700101T010640Z.sqlite",
-            "ontology-19700101T012320Z.sqlite",
-            "ontology-foo.sqlite"
+            "work-19700101T005000Z.sqlite",
+            "work-19700101T010640Z.sqlite",
+            "work-19700101T012320Z.sqlite",
+            "work-foo.sqlite",
+            "work-install.sqlite",
         ],
         "newest three kept, unrelated files untouched"
     );
@@ -262,12 +264,13 @@ fn install_describe_get_and_backup_flow() {
     let (code, ans) = run(&["--store", &t.store(), "schema", "install", &file], b"");
     assert_eq!(code, 2, "{ans}");
     assert_eq!(ans["code"], "schema_version_conflict");
-    // Backup command prints a path and the file's sha256.
+    // Backup command prints per-domain files with path and sha256.
     let (code, ans) = run(&["--store", &t.store(), "backup"], b"");
     assert_eq!(code, 0, "{ans}");
-    let path = ans["result"]["path"].as_str().unwrap();
+    let entry = &ans["result"]["files"][0];
+    let path = entry["path"].as_str().unwrap();
     let bytes = std::fs::read(path).unwrap();
-    assert_eq!(ans["result"]["sha256"], sha256_hex(&bytes));
+    assert_eq!(entry["sha256"], sha256_hex(&bytes));
 }
 
 fn get_req(id: &Value) -> Vec<u8> {
@@ -385,9 +388,13 @@ fn only_install_creates_or_initialises_a_store() {
     // spec: specs/ont/store.md#R29
     let t = Temp::new();
     let file = t.file("example.json", EXAMPLE);
-    let empty = t.0.join("empty.sqlite");
+    let empty_dir = t.0.join("empty-dir");
+    std::fs::create_dir(&empty_dir).unwrap();
+    let empty = empty_dir.join("work.sqlite");
     std::fs::write(&empty, b"").unwrap();
-    let foreign = t.0.join("foreign.sqlite");
+    let foreign_dir = t.0.join("foreign-dir");
+    std::fs::create_dir(&foreign_dir).unwrap();
+    let foreign = foreign_dir.join("work.sqlite");
     std::fs::write(&foreign, b"this is not a database file").unwrap();
     let stdin_for = |c: &str| -> &'static [u8] {
         if c == "get" {
@@ -396,7 +403,7 @@ fn only_install_creates_or_initialises_a_store() {
             b"{}"
         }
     };
-    for store in [&empty, &foreign] {
+    for store in [&empty_dir, &foreign_dir] {
         let s = store.display().to_string();
         for argv in [
             vec!["--store", &s, "schema", "check", &file],
@@ -407,7 +414,11 @@ fn only_install_creates_or_initialises_a_store() {
             let args: Vec<String> = argv.iter().map(|x| x.to_string()).collect();
             let out = ont::run(&args, stdin_for(argv[argv.len() - 1]), 0, 0);
             // A damaged or foreign store is internal: exit 1, located code.
-            assert_eq!(out.code, 1, "{argv:?}");
+            assert_eq!(
+                out.code, 1,
+                "{argv:?} stdout={} stderr={}",
+                out.stdout, out.stderr
+            );
             assert!(out.stdout.is_empty());
             assert!(
                 out.stderr.starts_with("store_failure@crates/ont/src/"),
@@ -421,9 +432,9 @@ fn only_install_creates_or_initialises_a_store() {
         std::fs::read(&foreign).unwrap(),
         b"this is not a database file"
     );
-    assert!(!t.0.join("backup").exists());
+    assert!(!empty_dir.join("backup").exists());
     // A missing store is a refusal for every other command and is not created.
-    let missing = t.0.join("missing.sqlite").display().to_string();
+    let missing = t.0.join("missing-dir").display().to_string();
     for argv in [
         vec!["--store", &missing, "describe"],
         vec!["--store", &missing, "get"],
@@ -435,11 +446,13 @@ fn only_install_creates_or_initialises_a_store() {
         assert!(out.stdout.contains("store_not_found"), "{}", out.stdout);
     }
     assert!(!std::path::Path::new(&missing).exists());
-    // Install may initialise an existing empty file (and keeps its path).
+    // Install initializes an empty store directory.
+    let clean_dir = t.0.join("clean-dir");
+    std::fs::create_dir(&clean_dir).unwrap();
     let (code, ans) = run(
         &[
             "--store",
-            &empty.display().to_string(),
+            &clean_dir.display().to_string(),
             "schema",
             "install",
             &file,
@@ -469,7 +482,8 @@ fn refusal_codes() {
         "must be explicitly supplied when --now is used"
     );
     // Store not found, unreadable schema file, unknown domain.
-    let (code, ans) = run(&["--store", &t.store(), "describe"], b"{}");
+    let missing = t.0.join("absent-store").display().to_string();
+    let (code, ans) = run(&["--store", &missing, "describe"], b"{}");
     assert_eq!((code, ans["code"].as_str()), (2, Some("store_not_found")));
     let (code, ans) = run(
         &[
@@ -513,8 +527,8 @@ fn refusal_codes() {
         b"",
     );
     assert_eq!((code, ans["code"].as_str()), (2, Some("invalid_argument")));
-    // Missing store parent names the directory and creates nothing.
-    let missing_store = t.0.join("missing-dir/store.sqlite");
+    // Missing store directory refuses store_not_found and creates nothing.
+    let missing_store = t.0.join("missing-dir");
     let (code, ans) = run(
         &[
             "--store",
@@ -526,7 +540,7 @@ fn refusal_codes() {
         b"",
     );
     assert_eq!(code, 2, "{ans}");
-    assert_eq!(ans["code"], "store_parent_missing");
+    assert_eq!(ans["code"], "store_not_found");
     assert!(!t.0.join("missing-dir").exists());
 }
 
@@ -565,7 +579,7 @@ fn install_refusals_get_request_forms_and_uid_for_every_command() {
     assert_eq!(code, 2, "{ans}");
     assert_eq!(ans["code"], "schema_violation");
     assert!(ans["violations"].as_array().unwrap().len() >= 2);
-    assert!(!std::path::Path::new(&t.store()).exists());
+    assert!(!t.db().exists());
     // Request forms: op tag accepted when it matches, refused otherwise.
     let (code, _) = install_example(&t);
     assert_eq!(code, 0);
@@ -780,7 +794,6 @@ fn commit_install_refusals_write_nothing() {
     let t = Temp::new();
     let (repo, commit) = setup_git(&t);
     let store = t.store();
-    let store_path = std::path::Path::new(&store);
     // An unmerged commit: HEAD moves past the pinned origin/main.
     let mut v2: Value = serde_json::from_slice(EXAMPLE).unwrap();
     v2["version"] = json!(2);
@@ -828,7 +841,7 @@ fn commit_install_refusals_write_nothing() {
             (2, Some(expected)),
             "{commit_arg} {path}: {ans}"
         );
-        assert!(!store_path.exists(), "refusal wrote a store: {path}");
+        assert!(!t.db().exists(), "refusal wrote a store: {path}");
     }
 }
 
@@ -862,11 +875,11 @@ fn schema_check_against_an_existing_store_reports_what_it_checked() {
     let mut v0: Value = serde_json::from_slice(EXAMPLE).unwrap();
     v0["version"] = json!(1);
     v0["scope_keys"] = json!([]);
-    let before = std::fs::read(t.store()).unwrap();
+    let before = std::fs::read(t.db()).unwrap();
     let (code, _) = run(&["--store", &t.store(), "schema", "check", &file], b"");
     assert_eq!(code, 0);
     assert_eq!(
-        std::fs::read(t.store()).unwrap(),
+        std::fs::read(t.db()).unwrap(),
         before,
         "check wrote nothing"
     );
@@ -879,7 +892,7 @@ fn existing_store_commit_refusals_leave_no_backup_or_rows() {
     assert_eq!(install_example(&t).0, 0);
     let (repo, first) = setup_git(&t);
     let store = t.store();
-    let before = std::fs::read(&store).unwrap();
+    let before = std::fs::read(t.db()).unwrap();
     let path = std::path::Path::new(&repo);
     let mut changed = EXAMPLE.to_vec();
     changed.push(b' ');
@@ -900,11 +913,11 @@ fn existing_store_commit_refusals_leave_no_backup_or_rows() {
         );
         assert_eq!((code, ans["code"].as_str()), (2, Some(expected)), "{ans}");
         assert_eq!(
-            std::fs::read(&store).unwrap(),
+            std::fs::read(t.db()).unwrap(),
             before,
             "refusal changed rows"
         );
-        assert!(!t.0.join("backup").exists());
+        assert!(!t.0.join("sql/backup/work-install.sqlite").exists());
     }
     let file = t.file("conflict.json", &[EXAMPLE, b" "].concat());
     let (code, ans) = run(&["--store", &store, "schema", "install", &file], b"");
@@ -912,16 +925,16 @@ fn existing_store_commit_refusals_leave_no_backup_or_rows() {
         (code, ans["code"].as_str()),
         (2, Some("schema_version_conflict"))
     );
-    assert_eq!(std::fs::read(&store).unwrap(), before);
-    assert!(!t.0.join("backup").exists());
+    assert_eq!(std::fs::read(t.db()).unwrap(), before);
+    assert!(!t.0.join("sql/backup/work-install.sqlite").exists());
     // Invalid checkout/missing remote ref is a Git execution failure, not ancestry status 1.
     let (code, ans) = run(
         &commit_install_args(&store, t.0.to_str().unwrap(), &first, "x"),
         b"",
     );
     assert_eq!((code, ans["code"].as_str()), (2, Some("git_unavailable")));
-    assert_eq!(std::fs::read(&store).unwrap(), before);
-    assert!(!t.0.join("backup").exists());
+    assert_eq!(std::fs::read(t.db()).unwrap(), before);
+    assert!(!t.0.join("sql/backup/work-install.sqlite").exists());
 }
 
 #[test]
@@ -944,7 +957,7 @@ fn commit_oversize_refuses_without_a_store() {
         b"",
     );
     assert_eq!((code, ans["code"].as_str()), (2, Some("invalid_request")));
-    assert!(!std::path::Path::new(&t.store()).exists());
+    assert!(!t.db().exists());
 }
 
 #[test]
@@ -983,11 +996,12 @@ fn file_install_refuses_dangling_and_existing_store_links() {
     // spec: specs/ont/store.md#R6
     let t = Temp::new();
     let file = t.file("example.json", EXAMPLE);
-    let target = t.0.join("target.sqlite");
-    let link = t.0.join("link.sqlite");
+    let target = t.0.join("target-dir");
+    let link = t.0.join("link-dir");
     std::os::unix::fs::symlink(&target, &link).unwrap();
     for existing in [false, true] {
         if existing {
+            std::fs::create_dir_all(&target).unwrap();
             assert_eq!(
                 run(
                     &[
@@ -1003,7 +1017,7 @@ fn file_install_refuses_dangling_and_existing_store_links() {
                 0
             );
         }
-        let before = std::fs::read(&target).ok();
+        let before = std::fs::read(target.join("work.sqlite")).ok();
         let (code, answer) = run(
             &[
                 "--store",
@@ -1016,8 +1030,8 @@ fn file_install_refuses_dangling_and_existing_store_links() {
         );
         assert_eq!(code, 2, "{answer}");
         assert_eq!(answer["code"], "store_path_is_symlink");
-        assert_eq!(answer["field"], "--store");
-        assert_eq!(std::fs::read(&target).ok(), before);
+        assert_eq!(answer["field"], "--sql-store");
+        assert_eq!(std::fs::read(target.join("work.sqlite")).ok(), before);
     }
     assert_eq!(
         run(
@@ -1146,11 +1160,12 @@ fn commit_install_refuses_dangling_and_existing_store_links() {
     // spec: specs/ont/store.md#R6
     let t = Temp::new();
     let (repo, commit) = setup_git(&t);
-    let target = t.0.join("target.sqlite");
-    let link = t.0.join("link.sqlite");
+    let target = t.0.join("target-dir");
+    let link = t.0.join("link-dir");
     std::os::unix::fs::symlink(&target, &link).unwrap();
     for existing in [false, true] {
         if existing {
+            std::fs::create_dir_all(&target).unwrap();
             assert_eq!(
                 run(
                     &commit_install_args(
@@ -1165,7 +1180,7 @@ fn commit_install_refuses_dangling_and_existing_store_links() {
                 0
             );
         }
-        let before = std::fs::read(&target).ok();
+        let before = std::fs::read(target.join("work.sqlite")).ok();
         let (exit, answer) = run(
             &commit_install_args(
                 link.to_str().unwrap(),
@@ -1177,8 +1192,8 @@ fn commit_install_refuses_dangling_and_existing_store_links() {
         );
         assert_eq!(exit, 2, "{answer}");
         assert_eq!(answer["code"], "store_path_is_symlink");
-        assert_eq!(answer["field"], "--store");
-        assert_eq!(std::fs::read(&target).ok(), before);
+        assert_eq!(answer["field"], "--sql-store");
+        assert_eq!(std::fs::read(target.join("work.sqlite")).ok(), before);
     }
     assert_eq!(
         run(
@@ -1227,26 +1242,22 @@ fn store_open_refuses_linked_parents_and_adjacent_files() {
     // spec: specs/ont/store.md#R6
     // spec: specs/ont/action.md#R90
     for existing in [false, true] {
-        for entry in [
-            "parent",
-            "-journal",
-            "-wal",
-            "-shm",
-            "edits.jsonl",
-            "edits.jsonl.lock",
-        ] {
+        for entry in ["dir", "-journal", "-wal", "-shm"] {
             for dangling in [false, true] {
+                if !existing && entry != "dir" {
+                    continue;
+                }
                 let t = Temp::new();
                 let file = t.file("schema.json", EXAMPLE);
                 let real = t.0.join("real");
                 std::fs::create_dir(&real).unwrap();
-                let store = real.join("store.sqlite");
+                let db = real.join("work.sqlite");
                 if existing {
                     assert_eq!(
                         run(
                             &[
                                 "--store",
-                                store.to_str().unwrap(),
+                                real.to_str().unwrap(),
                                 "schema",
                                 "install",
                                 &file
@@ -1261,28 +1272,25 @@ fn store_open_refuses_linked_parents_and_adjacent_files() {
                 if !dangling {
                     std::fs::write(&target, b"must remain untouched").unwrap();
                 }
-                let (request_store, link) = if entry == "parent" {
+                let (request_store, link) = if entry == "dir" {
                     let link = t.0.join("alias");
                     std::os::unix::fs::symlink(&real, &link).unwrap();
-                    (link.join("store.sqlite"), link)
+                    (link.clone(), link)
                 } else {
-                    let link = if entry.starts_with('-') {
-                        real.join(format!("store.sqlite{entry}"))
-                    } else {
-                        real.join(entry)
-                    };
+                    let link = real.join(format!("work.sqlite{entry}"));
+                    let _ = std::fs::remove_file(&link);
                     std::os::unix::fs::symlink(&target, &link).unwrap();
-                    (store.clone(), link)
+                    (real.clone(), link)
                 };
-                let before = std::fs::read(&store).ok();
+                let before = std::fs::read(&db).ok();
                 for command in [vec!["schema", "install", file.as_str()], vec!["describe"]] {
                     let mut args = vec!["--store", request_store.to_str().unwrap()];
                     args.extend(command);
                     let (code, answer) = run(&args, b"");
                     assert_eq!(code, 2, "{entry} {existing} {answer}");
                     assert_eq!(answer["code"], "store_path_is_symlink", "{answer}");
-                    assert_eq!(answer["field"], "--store");
-                    assert_eq!(std::fs::read(&store).ok(), before);
+                    assert_eq!(answer["field"], "--sql-store");
+                    assert_eq!(std::fs::read(&db).ok(), before);
                     assert_eq!(
                         std::fs::read(&target).ok(),
                         if dangling {
@@ -1294,21 +1302,7 @@ fn store_open_refuses_linked_parents_and_adjacent_files() {
                 }
                 // The library boundary must reject before SQLite touches a sidecar.
                 assert_eq!(
-                    Store::open_schema(&request_store).err().unwrap().code,
-                    "store_path_is_symlink"
-                );
-                assert_eq!(
-                    Store::open_schema_existing(&request_store)
-                        .err()
-                        .unwrap()
-                        .code,
-                    "store_path_is_symlink"
-                );
-                assert_eq!(
-                    Store::open_schema_existing_writable(&request_store)
-                        .err()
-                        .unwrap()
-                        .code,
+                    ont_sql::Store::open(&request_store).err().unwrap().code,
                     "store_path_is_symlink"
                 );
                 std::fs::remove_file(link).unwrap();
@@ -1316,7 +1310,7 @@ fn store_open_refuses_linked_parents_and_adjacent_files() {
                     run(
                         &[
                             "--store",
-                            store.to_str().unwrap(),
+                            real.to_str().unwrap(),
                             "schema",
                             "install",
                             &file
@@ -1327,7 +1321,7 @@ fn store_open_refuses_linked_parents_and_adjacent_files() {
                     0
                 );
                 assert_eq!(
-                    run(&["--store", store.to_str().unwrap(), "describe"], b"").0,
+                    run(&["--store", real.to_str().unwrap(), "describe"], b"").0,
                     0
                 );
             }
@@ -1346,13 +1340,13 @@ fn store_parent_guard_checks_two_levels_but_allows_host_alias_above_them() {
             let real = t.0.join("real");
             let directory = real.join("a/b");
             std::fs::create_dir_all(&directory).unwrap();
-            let store = directory.join("store.sqlite");
+            let db = directory.join("work.sqlite");
             if existing {
                 assert_eq!(
                     run(
                         &[
                             "--store",
-                            store.to_str().unwrap(),
+                            directory.to_str().unwrap(),
                             "schema",
                             "install",
                             &file
@@ -1365,13 +1359,17 @@ fn store_parent_guard_checks_two_levels_but_allows_host_alias_above_them() {
             }
             let alias = t.0.join("alias");
             let (target, suffix) = match level {
-                1 => (directory.clone(), "store.sqlite"),
-                2 => (real.join("a"), "b/store.sqlite"),
-                _ => (real.clone(), "a/b/store.sqlite"),
+                1 => (directory.clone(), ""),
+                2 => (real.join("a"), "b"),
+                _ => (real.clone(), "a/b"),
             };
             std::os::unix::fs::symlink(target, &alias).unwrap();
-            let linked_store = alias.join(suffix);
-            let before = std::fs::read(&store).ok();
+            let linked_store = if suffix.is_empty() {
+                alias.clone()
+            } else {
+                alias.join(suffix)
+            };
+            let before = std::fs::read(&db).ok();
             let (code, answer) = run(
                 &[
                     "--store",
@@ -1385,14 +1383,11 @@ fn store_parent_guard_checks_two_levels_but_allows_host_alias_above_them() {
             if level <= 2 {
                 assert_eq!(code, 2, "{answer}");
                 assert_eq!(answer["code"], "store_path_is_symlink");
-                assert_eq!(std::fs::read(&store).ok(), before);
-                for result in [
-                    Store::open_schema(&linked_store),
-                    Store::open_schema_existing(&linked_store),
-                    Store::open_schema_existing_writable(&linked_store),
-                ] {
-                    assert_eq!(result.err().unwrap().code, "store_path_is_symlink");
-                }
+                assert_eq!(std::fs::read(&db).ok(), before);
+                assert_eq!(
+                    ont_sql::Store::open(&linked_store).err().unwrap().code,
+                    "store_path_is_symlink"
+                );
             } else {
                 assert_eq!(code, 0, "{answer}");
                 assert_eq!(
@@ -1403,9 +1398,7 @@ fn store_parent_guard_checks_two_levels_but_allows_host_alias_above_them() {
                     .0,
                     0
                 );
-                assert!(Store::open_schema(&linked_store).is_ok());
-                assert!(Store::open_schema_existing(&linked_store).is_ok());
-                assert!(Store::open_schema_existing_writable(&linked_store).is_ok());
+                assert!(ont_sql::Store::open(&linked_store).is_ok());
             }
         }
     }
