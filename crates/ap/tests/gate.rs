@@ -73,12 +73,14 @@ impl System for Gh {
         if args[0] == "--version" {
             return Ok(Reply {
                 success: true,
+                exit: None,
                 bytes: vec![],
                 stdout: b"gh version 2.102.0\n".to_vec(),
             });
         }
         let ok = |v: Value| Reply {
             success: true,
+            exit: None,
             bytes: vec![],
             stdout: serde_json::to_vec(&v).unwrap(),
         };
@@ -90,6 +92,7 @@ impl System for Gh {
             }
             return Ok(Reply {
                 success: !fails,
+                exit: None,
                 bytes: vec![],
                 stdout: vec![],
             });
@@ -99,6 +102,7 @@ impl System for Gh {
                 Some(v) if !v.is_null() => Ok(ok(v.clone())),
                 _ => Ok(Reply {
                     success: false,
+                    exit: None,
                     bytes: b"not found".to_vec(),
                     stdout: vec![],
                 }),
@@ -144,6 +148,7 @@ impl System for Gh {
             let stderr = r["stderr"].as_str().unwrap().as_bytes().to_vec();
             return Ok(Reply {
                 success: false,
+                exit: None,
                 bytes: if stdout.is_empty() {
                     stderr
                 } else {

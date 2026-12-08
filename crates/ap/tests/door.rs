@@ -438,6 +438,7 @@ impl System for Fake {
         let reply = |success: bool, out: &[u8]| {
             Ok(Reply {
                 success,
+                exit: None,
                 bytes: out.to_vec(),
                 stdout: out.to_vec(),
             })

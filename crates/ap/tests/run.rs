@@ -575,6 +575,7 @@ impl System for Fake {
             }
             return Ok(Reply {
                 success: false,
+                exit: None,
                 bytes: b"not read\n".to_vec(),
                 stdout: b"not read\n".to_vec(),
             });
@@ -606,6 +607,7 @@ impl System for Fake {
             }
             return Ok(Reply {
                 success: false,
+                exit: None,
                 bytes: b"not read\n".to_vec(),
                 stdout: b"not read\n".to_vec(),
             });
@@ -618,6 +620,7 @@ impl System for Fake {
                 return Ok(Reply {
                     success,
                     bytes,
+                    exit: None,
                     stdout: vec![],
                 });
             }
@@ -644,6 +647,7 @@ impl System for Fake {
                     let bytes = serde_json::to_vec(&v).unwrap();
                     Ok(Reply {
                         success,
+                        exit: None,
                         bytes: bytes.clone(),
                         stdout: bytes,
                     })
@@ -660,6 +664,7 @@ impl System for Fake {
             self.events.push("probe".into());
             return Ok(Reply {
                 success: self.bwrap,
+                exit: None,
                 bytes: b"bubblewrap 0.9.0\n".to_vec(),
                 stdout: b"bubblewrap 0.9.0\n".to_vec(),
             });
@@ -713,6 +718,7 @@ impl System for Fake {
         };
         Ok(Reply {
             success,
+            exit: None,
             bytes: stdout.clone(),
             stdout,
         })

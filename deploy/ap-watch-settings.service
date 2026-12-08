@@ -1,0 +1,28 @@
+[Unit]
+Description=ap watch --read-settings: read GitHub settings drift into settings.json
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ap watch --read-settings
+Nice=10
+# The settings check's own CPU: at most 15 per cent of one CPU's time (p07-09).
+CPUQuota=15%
+TimeoutStartSec=600
+# systemctl prints its timestamps in the zone of TZ; the watch reads them as UTC.
+Environment=TZ=UTC
+Environment=HOME=/root
+# sshd is in /usr/sbin.
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=ONT_ROLE=watch
+NoNewPrivileges=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+ProtectSystem=full

@@ -423,12 +423,12 @@ systemctl is-active ap-route.service                  # until it answers inactiv
 - `host`: checks disk free space, `agents.slice` `memory.events` `high` rises, `apt` history and old CLI processes; when the policy names `hosts.pc`, it reads the newest check of the PC of the last 60 minutes in `checks.jsonl` and `door.jsonl` and keeps `pc down` open while that check fell back (`pc_unreachable` or `pc_lost`): the finding asks the user to run `Start-ScheduledTask -TaskName ap-checks-keepalive` on Windows, never restarts it by itself.
 - `records`: checks `/var/lib/agent-platform/backup/last.json` and recent store actions for stale local or remote backups.
 - `accounts`: checks Claude account `.credentials.json` expiry (only the expiry timestamp is kept) and recent `run` usage limits (`>= 0.9`).
-- `checks`: checks GitHub `main` workflow conclusions, open Dependabot alerts and `github/apply --check` settings drift for policy repositories.
+- `checks`: checks GitHub `main` workflow conclusions, open Dependabot alerts, settings drift from `settings.json` (written hourly by `ap watch --read-settings`), and stage-token expiry for policy repositories.
 - `runtimes`: checks `--version` and `--help` flags of `claude` and `agy` against the flags `ap run` invokes.
 - `drift`: compares by SHA-256, without fetching, four sources, the first three at the commit K the installed `ap` names, read from delivery's clone `/var/lib/agent-platform/deliver/lifecycle-platform` (`specs/ap/watch.md` R34): the files listed in `host/deployments/host-artifacts.json`; the unit files of `deploy/`, with `/etc/systemd/system/<name>`; the files of `host/etc/`, `host/etc/x` with the host's `/etc/x` (between the delivery that installs K and the Lead's change of the member `etc`, the operations repository's installer still writes the host's policy, from a source with the same bytes at the import; a merge there in that window is a `drift` finding until the change); and, when the policy names a valid `apcheck@<node>` in `hosts.pc.ssh` and the PC is reachable, the checks account's `ont` binary (read-only digest probe over `tailscale ssh`, `specs/ap/watch.md` R33) against the host's `/usr/local/bin/ont`.
 - `credit`: when the policy has the member `api` (`specs/ap/api.md` R3), reads the runs of role `batch` of the store by the rule `ap api batch` counts with: the month's counted spend at 80 % of a stop (`stop standard`, `stop soak`), a batch run still running more than 26 hours after its start (`unsettled <run>`), and the key file's mode by `stat` alone, never its bytes (`key mode`, urgent, when it is not a regular file of mode 600); without the member it reads nothing and its findings are neither seen nor closed.
 
-`ap-watch.service` (`Type=oneshot`, run of `/usr/local/bin/ap watch`, `Nice=10`, `TZ=UTC` so that `systemctl` prints the times the pass reads in UTC, a `PATH` with `/usr/sbin` for `sshd`, no `Restart=`) is one pass; `ap-watch.timer` starts one at every fifth minute (`OnCalendar=*:0/5`) and makes up no pass missed while the host was down. Each pass is a new process of the installed `ap`: a delivery of `ap` reaches the next pass with no restart. The answer of each pass is one line in the journal.
+`ap-watch.service` (`Type=oneshot`, run of `/usr/local/bin/ap watch`, `Nice=10`, `TZ=UTC` so that `systemctl` prints the times the pass reads in UTC, a `PATH` with `/usr/sbin` for `sshd`, no `Restart=`) is one pass; `ap-watch.timer` starts one at every fifth minute (`OnCalendar=*:0/5`) and makes up no pass missed while the host was down. `ap-watch-settings.service` (`Type=oneshot`, run of `/usr/local/bin/ap watch --read-settings`, `Nice=10`, `CPUQuota=15%`, `TimeoutStartSec=600`, same `Environment=` and hardening lines, no `Restart=`) runs `github/apply --check` hourly under `settings.lock` (never `pass.lock`) and writes `/var/lib/agent-platform/watch/settings.json`; `ap-watch-settings.timer` starts it on `OnCalendar=hourly` (`AccuracySec=1s`, `Persistent=false`). Each pass and settings read is a new process of the installed `ap`: a delivery of `ap` reaches the next run with no restart. The answer of each pass is one line in the journal.
 
 Because `gh` reads the root user's GitHub sign-in under `HOME` and `claude` and `agy` lie outside the service's default `PATH`, add the drop-in `/etc/systemd/system/ap-watch.service.d/path.conf`:
 
@@ -446,23 +446,24 @@ ap watch --record-login --totp-file <absolute path of the TOTP secret file>
 
 After a change of the login path made by the user's procedure, record it again with `--replace`; a recorded reading is never replaced without it.
 
-`ap deliver` installs `ap-watch.service` and `ap-watch.timer` with the `ap` that has the verb and enables the timer (section "The unit files"). The drop-in above and the login record stay by hand.
+`ap deliver` installs `ap-watch.service`, `ap-watch.timer`, `ap-watch-settings.service` and `ap-watch-settings.timer` with the `ap` that has the verb and enables the timers (section "The unit files"). The drop-in above and the login record stay by hand.
 
 Read the state:
 
 ```sh
-systemctl list-timers ap-watch.timer
+systemctl list-timers ap-watch.timer ap-watch-settings.timer
 journalctl -u ap-watch.service -n 5 -o cat            # one answer per pass: detectors, opened, seen, reopened, closed, failed
+journalctl -u ap-watch-settings.service -n 3 -o cat   # one answer per hourly settings read
 ap status                                             # the open findings, act and urgent first
 ```
 
-A finding is triaged by the Lead: `dismiss_finding` with a reason, or a unit. A finding `unreadable` of a detector says which source it could not read; that detector closes nothing until it reads again.
+A finding is triaged by the Lead: `dismiss_finding` with a reason, or a unit. A finding `unreadable` of a detector says which source it could not read; that detector closes nothing until it reads again, and escalates to `urgent` at 12 consecutive `unreadable` passes (`state.json` `unreadable`).
 
-Undo: disable the timer and wait until a pass that is going on has ended; the unit files stay in place. The findings stay in the store; `/var/lib/agent-platform/watch/` may be removed.
+Undo: disable the timers and wait until any run that is going on has ended; the unit files stay in place. The findings stay in the store; `/var/lib/agent-platform/watch/` may be removed.
 
 ```sh
-systemctl disable --now ap-watch.timer
-systemctl is-active ap-watch.service                  # until it answers inactive or failed, not activating
+systemctl disable --now ap-watch.timer ap-watch-settings.timer
+systemctl is-active ap-watch.service ap-watch-settings.service   # until both answer inactive or failed, not activating
 ```
 
 ## The API queue

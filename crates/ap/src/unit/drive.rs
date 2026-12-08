@@ -3869,6 +3869,7 @@ mod tests {
             let answer = json!({"status": "ok", "result": {"basis": {"qualified": true}, "objects": objects}});
             Ok(Reply {
                 success: true,
+                exit: Some(0),
                 bytes: answer.to_string().into_bytes(),
                 stdout: vec![],
             })

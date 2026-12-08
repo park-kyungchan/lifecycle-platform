@@ -84,6 +84,7 @@ impl System for Script {
         assert_eq!(ms, 30_000);
         Ok(Reply {
             success: expected.success,
+            exit: None,
             stdout: expected.bytes.clone(),
             bytes: expected.bytes,
         })
