@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""Read-only storage telemetry and Stage 3 Cloud SQL trigger check (scripts/ap-storage-check).
+
+Inspects ontology SQLite stores (`/var/lib/ontology-platform/ont/v2/*.sqlite`)
+and the semantic search vector store (`/var/lib/agent-platform/corpus-vectors.sqlite`),
+comparing live sizes and row counts against ADR-001 Stage 3 thresholds:
+  - heads >= 50,000
+  - db_size >= 500 MiB
+  - vector_chunks >= 150,000
+
+Outputs structured JSON with `status: "ok" | "warn"` and `stage3_triggers: [...]`.
+"""
+import argparse
+import json
+import os
+import sqlite3
+import sys
+from pathlib import Path
+
+DEFAULT_STORE_DIR = "/var/lib/ontology-platform/ont/v2"
+DEFAULT_VECTORS_DB = "/var/lib/agent-platform/corpus-vectors.sqlite"
+
+DEFAULT_MAX_HEADS = 50_000
+DEFAULT_MAX_DB_MIB = 500.0
+DEFAULT_MAX_VECTOR_CHUNKS = 150_000
+
+MIB = 1024 * 1024
+
+
+def file_size(path: Path) -> int:
+    try:
+        return path.stat().st_size if path.is_file() else 0
+    except OSError:
+        return 0
+
+
+def inspect_domain_db(path: Path) -> dict:
+    size_bytes = file_size(path)
+    wal_bytes = file_size(Path(str(path) + "-wal"))
+    total_bytes = size_bytes + wal_bytes
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+    try:
+        heads = con.execute("SELECT COUNT(*) FROM heads").fetchone()[0]
+        active_heads = con.execute("SELECT COUNT(*) FROM heads WHERE retracted = 0").fetchone()[0]
+        history = con.execute("SELECT COUNT(*) FROM history").fetchone()[0]
+        action_log = con.execute("SELECT COUNT(*) FROM action_log").fetchone()[0]
+        idx_ont = con.execute(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type='index' AND substr(name,1,8)='idx_ont_'"
+        ).fetchone()[0]
+    finally:
+        con.close()
+
+    return {
+        "domain": path.stem,
+        "path": str(path),
+        "size_bytes": size_bytes,
+        "size_mib": round(size_bytes / MIB, 2),
+        "wal_bytes": wal_bytes,
+        "total_bytes": total_bytes,
+        "total_mib": round(total_bytes / MIB, 2),
+        "heads_count": heads,
+        "active_heads_count": active_heads,
+        "history_count": history,
+        "action_log_count": action_log,
+        "idx_ont_count": idx_ont,
+    }
+
+
+def inspect_vectors_db(path: Path) -> dict:
+    if not path.is_file():
+        return {
+            "path": str(path),
+            "present": False,
+            "size_bytes": 0,
+            "size_mib": 0.0,
+            "wal_bytes": 0,
+            "total_bytes": 0,
+            "total_mib": 0.0,
+            "vector_chunks": 0,
+        }
+    size_bytes = file_size(path)
+    wal_bytes = file_size(Path(str(path) + "-wal"))
+    total_bytes = size_bytes + wal_bytes
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+    try:
+        has_chunks = (
+            con.execute(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name='chunks'"
+            ).fetchone()[0]
+            > 0
+        )
+        chunks = con.execute("SELECT COUNT(*) FROM chunks").fetchone()[0] if has_chunks else 0
+    finally:
+        con.close()
+
+    return {
+        "path": str(path),
+        "present": True,
+        "size_bytes": size_bytes,
+        "size_mib": round(size_bytes / MIB, 2),
+        "wal_bytes": wal_bytes,
+        "total_bytes": total_bytes,
+        "total_mib": round(total_bytes / MIB, 2),
+        "vector_chunks": chunks,
+    }
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description="Inspect ont-sql stores and vector corpus against ADR-001 Stage 3 thresholds."
+    )
+    p.add_argument(
+        "--store-dir",
+        default=os.environ.get("AP_ONT_STORE_DIR", DEFAULT_STORE_DIR),
+        help=f"Directory holding domain *.sqlite files (default: {DEFAULT_STORE_DIR})",
+    )
+    p.add_argument(
+        "--vectors-db",
+        default=os.environ.get("AP_CORPUS_VECTORS_DB", DEFAULT_VECTORS_DB),
+        help=f"Path to corpus-vectors.sqlite (default: {DEFAULT_VECTORS_DB})",
+    )
+    p.add_argument(
+        "--max-heads",
+        type=int,
+        default=DEFAULT_MAX_HEADS,
+        help=f"Stage 3 heads threshold (default: {DEFAULT_MAX_HEADS})",
+    )
+    p.add_argument(
+        "--max-db-mib",
+        type=float,
+        default=DEFAULT_MAX_DB_MIB,
+        help=f"Stage 3 single-DB size threshold in MiB (default: {DEFAULT_MAX_DB_MIB})",
+    )
+    p.add_argument(
+        "--max-vector-chunks",
+        type=int,
+        default=DEFAULT_MAX_VECTOR_CHUNKS,
+        help=f"Stage 3 vector chunk threshold (default: {DEFAULT_MAX_VECTOR_CHUNKS})",
+    )
+    p.add_argument(
+        "--fail-on-warn",
+        action="store_true",
+        help="Exit with code 1 when any Stage 3 trigger fires",
+    )
+    return p.parse_args(argv)
+
+
+def main(argv: list[str]) -> int:
+    args = parse_args(argv)
+    store_dir = Path(args.store_dir)
+    vectors_path = Path(args.vectors_db)
+
+    domains: list[dict] = []
+    if store_dir.is_dir():
+        for sqlite_file in sorted(store_dir.glob("*.sqlite")):
+            if sqlite_file.is_file() and not sqlite_file.is_symlink():
+                domains.append(inspect_domain_db(sqlite_file))
+
+    vectors = inspect_vectors_db(vectors_path)
+
+    total_heads = sum(d["heads_count"] for d in domains)
+    total_active_heads = sum(d["active_heads_count"] for d in domains)
+    total_history = sum(d["history_count"] for d in domains)
+    total_action_log = sum(d["action_log_count"] for d in domains)
+    total_idx_ont = sum(d["idx_ont_count"] for d in domains)
+    ont_total_bytes = sum(d["total_bytes"] for d in domains)
+    all_db_mibs = [d["total_mib"] for d in domains] + (
+        [vectors["total_mib"]] if vectors["present"] else []
+    )
+    max_db_mib = max(all_db_mibs) if all_db_mibs else 0.0
+
+    triggers: list[dict] = []
+    if total_heads >= args.max_heads:
+        triggers.append(
+            {
+                "metric": "heads",
+                "target": "all_domains",
+                "value": total_heads,
+                "threshold": args.max_heads,
+            }
+        )
+    for d in domains:
+        if d["total_mib"] >= args.max_db_mib:
+            triggers.append(
+                {
+                    "metric": "db_mib",
+                    "target": d["domain"],
+                    "value": d["total_mib"],
+                    "threshold": args.max_db_mib,
+                }
+            )
+    if vectors["present"] and vectors["total_mib"] >= args.max_db_mib:
+        triggers.append(
+            {
+                "metric": "db_mib",
+                "target": "corpus-vectors",
+                "value": vectors["total_mib"],
+                "threshold": args.max_db_mib,
+            }
+        )
+    if vectors["vector_chunks"] >= args.max_vector_chunks:
+        triggers.append(
+            {
+                "metric": "vector_chunks",
+                "target": "corpus-vectors",
+                "value": vectors["vector_chunks"],
+                "threshold": args.max_vector_chunks,
+            }
+        )
+
+    status = "warn" if triggers else "ok"
+    report = {
+        "status": status,
+        "stage3_triggers": triggers,
+        "thresholds": {
+            "heads": args.max_heads,
+            "db_mib": args.max_db_mib,
+            "vector_chunks": args.max_vector_chunks,
+        },
+        "store_dir": str(store_dir),
+        "domains": domains,
+        "vectors": vectors,
+        "totals": {
+            "heads": total_heads,
+            "active_heads": total_active_heads,
+            "history": total_history,
+            "action_log": total_action_log,
+            "idx_ont": total_idx_ont,
+            "ont_db_mib": round(ont_total_bytes / MIB, 2),
+            "max_db_mib": max_db_mib,
+            "vector_chunks": vectors["vector_chunks"],
+        },
+    }
+    print(json.dumps(report, indent=2, sort_keys=True))
+    if args.fail_on_warn and status == "warn":
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -7,7 +7,7 @@
 use ont::principal::EngineIdentity;
 use ont::serve::{
     Config, MAX_CONCURRENT_CONNECTIONS, MAX_HEADER_BYTES, PeerIdentityResolver, TailscaleWhois,
-    is_tailnet_ip, serve_listener,
+    is_tailnet_ip, serve_listener, serve_listener_sql,
 };
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -317,6 +317,20 @@ impl RunningServer {
         let shutdown = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&shutdown);
         let handle = thread::spawn(move || serve_listener(listener, config, resolver, flag));
+        Self {
+            addr,
+            shutdown,
+            handle: Some(handle),
+        }
+    }
+
+    fn start_sql(config: Config, dir: PathBuf, resolver: Arc<dyn PeerIdentityResolver>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&shutdown);
+        let handle =
+            thread::spawn(move || serve_listener_sql(listener, config, dir, resolver, flag));
         Self {
             addr,
             shutdown,
@@ -1765,5 +1779,105 @@ fn http_framing_header_limit_concurrency_cap_and_panic_containment() {
     }
 
     // Clean shutdown drains and returns Ok(())
+    srv.stop();
+}
+
+#[test]
+fn concurrent_http_writes_serialize_without_store_busy() {
+    let tmp = Temp::new("funnel");
+    let fn_prog = tmp.write_script("echo.sh", "cat > /dev/null; printf '{\"ok\":true}'");
+    tmp.install_schema(&synthetic_schema(&fn_prog));
+    tmp.write_roles(&json!({
+        "principals": {
+            "ts:tag:worker": ["agent"]
+        }
+    }));
+
+    let resolver = MockResolver::ok("ts:tag:worker", "worker-1");
+    let srv = RunningServer::start_sql(
+        Config {
+            store: tmp.store(),
+            now: Some(NOW),
+            client: "remote".into(),
+        },
+        tmp.store(),
+        resolver,
+    );
+
+    const WRITERS: usize = 14;
+    const READERS: usize = 2;
+    let barrier = Arc::new(std::sync::Barrier::new(WRITERS + READERS));
+    let mut writer_handles = Vec::with_capacity(WRITERS);
+    for i in 0..WRITERS {
+        let addr = srv.addr;
+        let b = Arc::clone(&barrier);
+        writer_handles.push(thread::spawn(move || {
+            let body = json!({
+                "action_type": "create_item",
+                "parameters": {
+                    "title": format!("concurrent-item-{i:02}"),
+                    "status": "open"
+                }
+            })
+            .to_string();
+            b.wait();
+            http_req(
+                addr,
+                "POST",
+                "/v1/action/apply",
+                &[("X-Ont-Role", "agent")],
+                body.as_bytes(),
+            )
+        }));
+    }
+
+    let mut reader_handles = Vec::with_capacity(READERS);
+    for _ in 0..READERS {
+        let addr = srv.addr;
+        let b = Arc::clone(&barrier);
+        reader_handles.push(thread::spawn(move || {
+            let body = json!({ "object_type": "item" }).to_string();
+            b.wait();
+            http_req(
+                addr,
+                "POST",
+                "/v1/search",
+                &[("X-Ont-Role", "agent")],
+                body.as_bytes(),
+            )
+        }));
+    }
+
+    let mut store_busy_count = 0usize;
+    for (i, h) in writer_handles.into_iter().enumerate() {
+        let r = h.join().unwrap();
+        if r.body.contains("store_busy") {
+            store_busy_count += 1;
+        }
+        assert_eq!(r.status, 200, "writer {i} failed: {}", r.body);
+        assert_eq!(r.json()["status"], "ok", "writer {i} body: {}", r.body);
+    }
+    assert_eq!(store_busy_count, 0, "expected 0 store_busy errors");
+
+    for (i, h) in reader_handles.into_iter().enumerate() {
+        let r = h.join().unwrap();
+        assert_eq!(r.status, 200, "reader {i} failed: {}", r.body);
+        assert_eq!(r.json()["status"], "ok", "reader {i} body: {}", r.body);
+    }
+
+    let final_search = http_req(
+        srv.addr,
+        "POST",
+        "/v1/search",
+        &[("X-Ont-Role", "agent")],
+        json!({ "object_type": "item" }).to_string().as_bytes(),
+    );
+    assert_eq!(final_search.status, 200, "{}", final_search.body);
+    let objects = final_search.json()["result"]["objects"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(objects, WRITERS);
+
     srv.stop();
 }
