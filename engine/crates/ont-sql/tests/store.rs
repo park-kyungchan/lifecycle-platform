@@ -2000,3 +2000,159 @@ fn snapshot_of_reads_another_domain_at_the_write_pin() {
         .unwrap_err();
     assert_eq!(err.code, "store_busy");
 }
+
+#[test]
+fn install_creates_expression_indexes_used_by_query_plan_and_cleans_stale() {
+    let t = Temp::new();
+    let v1 = json!({
+        "format": "ontology-schema/v1",
+        "domain": "ops",
+        "version": 1,
+        "namespace": {"instance": "test://ops", "account": "root"},
+        "scope_keys": [],
+        "value_types": {
+            "ticket_status": {"base": "string", "enum": ["open", "closed"]},
+            "utc_time": {"base": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"}
+        },
+        "sources": {},
+        "object_types": {
+            "owner": {
+                "owner": "ontology",
+                "primary_key": {"from": "$action_id"},
+                "title": "name",
+                "properties": {
+                    "name": {"type": "string", "required": true}
+                }
+            },
+            "ticket": {
+                "owner": "ontology",
+                "primary_key": {"from": "$action_id"},
+                "title": "summary",
+                "properties": {
+                    "summary": {"type": "string", "required": true},
+                    "status": {"type": {"value_type": "ticket_status"}, "required": true},
+                    "detector": {"type": "string", "required": false},
+                    "urgent": {"type": "boolean", "required": false},
+                    "created_at": {"type": {"value_type": "utc_time"}, "required": false},
+                    "assignee": {"type": {"ref": "owner"}, "required": false},
+                    "tags": {"type": {"array": "string"}, "required": false}
+                }
+            }
+        },
+        "link_types": {},
+        "action_types": {},
+        "grants": []
+    });
+
+    let mut store = Store::open(&t.0).unwrap();
+    store
+        .install_schema(&serde_json::to_vec(&v1).unwrap(), &install())
+        .unwrap();
+
+    // Populate heads rows and verify EXPLAIN QUERY PLAN uses idx_ont_ticket_status.
+    let scope = Scope::Domain {
+        namespace: Namespace {
+            instance: "test://ops".into(),
+            account: "root".into(),
+        },
+        domain: "ops".into(),
+        keys: BTreeMap::new(),
+    };
+    for i in 0..25 {
+        let status = if i == 0 { "open" } else { "closed" };
+        let detector = if i % 5 == 0 { "ci" } else { "manual" };
+        let edit = Edit {
+            object_type: "ticket".into(),
+            key: format!("t-{i}"),
+            scope: scope.clone(),
+            observation: obs(
+                "r1",
+                Change::Initial,
+                None,
+                fields(&[
+                    ("summary", value(json!(format!("ticket {i}")))),
+                    ("status", value(json!(status))),
+                    ("detector", value(json!(detector))),
+                    ("urgent", value(json!(i == 0))),
+                    ("created_at", value(json!("2026-12-08T00:00:00Z"))),
+                ]),
+            ),
+            ingested_at: 100 + i as u64,
+        };
+        store.write("ops", |w| w.append(&edit)).unwrap();
+    }
+
+    let reader = store.reader("ops").unwrap();
+    let indexes = strings(
+        &reader,
+        "SELECT name FROM sqlite_schema WHERE type='index' AND substr(name,1,8)='idx_ont_' ORDER BY name",
+    );
+    assert_eq!(
+        indexes,
+        vec![
+            "idx_ont_ticket_assignee",
+            "idx_ont_ticket_created_at",
+            "idx_ont_ticket_detector",
+            "idx_ont_ticket_status",
+            "idx_ont_ticket_urgent",
+        ]
+    );
+
+    let plan_details = |sql: &str| -> Vec<String> {
+        let mut stmt = reader
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+
+    let status_plan = plan_details("SELECT _key FROM object_ticket WHERE status = 'open'");
+    assert!(
+        status_plan
+            .iter()
+            .any(|line| line.contains("USING INDEX idx_ont_ticket_status")),
+        "expected USING INDEX idx_ont_ticket_status, got: {status_plan:?}"
+    );
+    assert_eq!(
+        strings(
+            &reader,
+            "SELECT _key FROM object_ticket WHERE status = 'open'"
+        ),
+        vec!["t-0"]
+    );
+
+    let detector_plan = plan_details("SELECT _key FROM object_ticket WHERE detector = 'ci'");
+    assert!(
+        detector_plan
+            .iter()
+            .any(|line| line.contains("USING INDEX idx_ont_ticket_detector")),
+        "expected USING INDEX idx_ont_ticket_detector, got: {detector_plan:?}"
+    );
+
+    // Upgrade to v2 removing `detector` and verify stale idx_ont_ticket_detector is cleaned up.
+    let mut v2 = v1.clone();
+    v2["version"] = json!(2);
+    v2["object_types"]["ticket"]["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("detector");
+    store
+        .install_schema(&serde_json::to_vec(&v2).unwrap(), &install())
+        .unwrap();
+
+    let indexes_v2 = strings(
+        &reader,
+        "SELECT name FROM sqlite_schema WHERE type='index' AND substr(name,1,8)='idx_ont_' ORDER BY name",
+    );
+    assert_eq!(
+        indexes_v2,
+        vec![
+            "idx_ont_ticket_assignee",
+            "idx_ont_ticket_created_at",
+            "idx_ont_ticket_status",
+            "idx_ont_ticket_urgent",
+        ]
+    );
+}

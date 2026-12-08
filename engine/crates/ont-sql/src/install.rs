@@ -3,10 +3,45 @@
 use crate::{
     Refusal, SCHEMA, SIDECARS, Store, db, is_link, open_new, other_types, refresh, sidecar, to_i64,
 };
-use ont_core::schema::{Cardinality, CheckedSchema, Schema, SchemaPin, valid_name};
+use ont_core::schema::{
+    Cardinality, CheckedSchema, PropertyType, ScalarType, Schema, SchemaPin, valid_name,
+};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use std::collections::BTreeSet;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+
+/// Property names that are commonly filtered in SQL views and receive an
+/// automatic partial expression index when backed by a scalar or value type.
+const INDEXED_PROPERTY_NAMES: &[&str] = &[
+    "status", "state", "detector", "role", "kind", "provider", "suite",
+];
+
+fn should_index_property(schema: &Schema, property: &str, ty: &PropertyType) -> bool {
+    match ty {
+        PropertyType::Scalar(ScalarType::Boolean | ScalarType::Timestamp | ScalarType::Date) => {
+            true
+        }
+        PropertyType::Ref(_) => true,
+        PropertyType::ValueType(vt_ref) => {
+            if vt_ref.value_type == "utc_time" || INDEXED_PROPERTY_NAMES.contains(&property) {
+                return true;
+            }
+            schema
+                .value_types
+                .get(&vt_ref.value_type)
+                .is_some_and(|vt| {
+                    vt.enum_values.is_some()
+                        || matches!(
+                            vt.base,
+                            ScalarType::Boolean | ScalarType::Timestamp | ScalarType::Date
+                        )
+                })
+        }
+        PropertyType::Scalar(_) => INDEXED_PROPERTY_NAMES.contains(&property),
+        PropertyType::Array(_) | PropertyType::Struct(_) => false,
+    }
+}
 
 /// Who installed a schema and from where; recorded on the install row.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -36,7 +71,8 @@ fn sql_name(name: &str) -> Result<&str, Refusal> {
     }
 }
 
-/// Drop every `object_` and `link_` view and create the schema's views.
+/// Drop every `object_` and `link_` view and stale `idx_ont_` expression
+/// index, then create the schema's views and partial expression indexes.
 pub(crate) fn replace_views(tx: &Connection, schema: &Schema) -> Result<(), Refusal> {
     let mut stmt = db(tx.prepare(
         "SELECT name FROM sqlite_schema WHERE type='view' AND (substr(name,1,7)='object_' OR substr(name,1,5)='link_')",
@@ -50,6 +86,19 @@ pub(crate) fn replace_views(tx: &Connection, schema: &Schema) -> Result<(), Refu
     for name in old {
         db(tx.execute_batch(&format!("DROP VIEW {};", quoted(&name))))?;
     }
+    let mut idx_stmt = db(tx.prepare(
+        "SELECT name FROM sqlite_schema WHERE type='index' AND substr(name,1,8)='idx_ont_'",
+    ))?;
+    let idx_names = db(idx_stmt.query_map([], |r| r.get::<_, String>(0)))?;
+    let mut old_indexes = Vec::new();
+    for name in idx_names {
+        old_indexes.push(db(name)?);
+    }
+    drop(idx_stmt);
+    for name in old_indexes {
+        db(tx.execute_batch(&format!("DROP INDEX {};", quoted(&name))))?;
+    }
+    let mut created_indexes = BTreeSet::new();
     for (name, ty) in &schema.object_types {
         let name = sql_name(name)?;
         let mut columns = vec![
@@ -58,12 +107,27 @@ pub(crate) fn replace_views(tx: &Connection, schema: &Schema) -> Result<(), Refu
             "sequence AS _sequence".to_string(),
             "scope AS _scope".to_string(),
         ];
-        for property in ty.properties.keys() {
+        for (property, def) in &ty.properties {
             let property = sql_name(property)?;
             columns.push(format!(
                 "json_extract(fields,'$.{property}.value') AS {}",
                 quoted(property)
             ));
+            if should_index_property(schema, property, &def.ty) {
+                let idx_name = format!("idx_ont_{name}_{property}");
+                if created_indexes.insert(idx_name.clone()) {
+                    // `heads` is `WITHOUT ROWID` with `PRIMARY KEY(type, key)`, so
+                    // SQLite appends `(type, key)` to the index entry. Scoping the
+                    // partial index to `WHERE type='{name}' AND retracted=0` avoids
+                    // cross-type write amplification and lets SQLite choose the
+                    // expression index on `object_<type>` queries immediately
+                    // without requiring `ANALYZE`.
+                    db(tx.execute_batch(&format!(
+                        "CREATE INDEX IF NOT EXISTS {} ON heads(json_extract(fields,'$.{property}.value')) WHERE type='{name}' AND retracted=0;",
+                        quoted(&idx_name),
+                    )))?;
+                }
+            }
         }
         db(tx.execute_batch(&format!(
             "CREATE VIEW {} AS SELECT {} FROM heads WHERE type='{name}' AND retracted=0;",

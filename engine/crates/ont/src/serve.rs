@@ -460,6 +460,9 @@ fn listen(
     let sql = Arc::new(sql);
     let config = Arc::new(config);
     let in_flight = Arc::new(InFlight::new());
+    // Palantir Object Data Funnel single-writer gate: mutating HTTP/MCP routes
+    // serialize inside `ont serve` while read routes run concurrently under WAL.
+    let write_funnel = Arc::new(Mutex::new(()));
     let timeout = Timespec {
         tv_sec: 0,
         tv_nsec: ACCEPT_POLL_NS,
@@ -495,9 +498,10 @@ fn listen(
                     let cfg = Arc::clone(&config);
                     let res = Arc::clone(&resolver);
                     let dir = Arc::clone(&sql);
+                    let funnel = Arc::clone(&write_funnel);
                     let spawn = std::thread::Builder::new().spawn(move || {
                         let _slot = slot;
-                        handle_connection(stream, &cfg, (*dir).as_deref(), &*res);
+                        handle_connection(stream, &cfg, (*dir).as_deref(), &*res, &funnel);
                     });
                     if spawn.is_err()
                         && let Some(mut s) = fallback
@@ -582,21 +586,46 @@ fn write_response(stream: &mut TcpStream, resp: &HttpResponse) -> std::io::Resul
     Ok(())
 }
 
+fn lock_write_funnel(funnel: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+    match funnel.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn is_mutating_v1(op: V1Op) -> bool {
+    matches!(op, V1Op::ActionApply)
+}
+
+fn is_mutating_mcp(body: &[u8]) -> bool {
+    let Ok(val) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    val.get("method").and_then(Value::as_str) == Some("tools/call")
+        && val
+            .get("params")
+            .and_then(|p| p.get("name"))
+            .and_then(Value::as_str)
+            == Some("ont_action_apply")
+}
+
 fn handle_connection(
     mut stream: TcpStream,
     config: &Config,
     sql: Option<&Path>,
     resolver: &dyn PeerIdentityResolver,
+    write_funnel: &Mutex<()>,
 ) {
     let _ = stream.set_read_timeout(Some(CONNECTION_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CONNECTION_TIMEOUT));
 
-    let response =
-        match mcp::catch_call_panic(|| process_connection(&mut stream, config, sql, resolver)) {
-            Ok(Some(resp)) => resp,
-            Ok(None) => return,
-            Err(loc) => HttpResponse::internal(&format!("panic@{loc}")),
-        };
+    let response = match mcp::catch_call_panic(|| {
+        process_connection(&mut stream, config, sql, resolver, write_funnel)
+    }) {
+        Ok(Some(resp)) => resp,
+        Ok(None) => return,
+        Err(loc) => HttpResponse::internal(&format!("panic@{loc}")),
+    };
     let _ = write_response(&mut stream, &response);
 }
 
@@ -890,6 +919,7 @@ fn process_connection(
     config: &Config,
     sql: Option<&Path>,
     resolver: &dyn PeerIdentityResolver,
+    write_funnel: &Mutex<()>,
 ) -> Option<HttpResponse> {
     let now = config.now.unwrap_or_else(now_seconds);
 
@@ -1040,6 +1070,7 @@ fn process_connection(
             };
             let mut server = mcp::Server::new_remote(mcp_cfg, &execute, remote)
                 .with_sql(sql.map(Path::to_path_buf));
+            let _write_guard = is_mutating_mcp(&body).then(|| lock_write_funnel(write_funnel));
             match server.handle_line(&body) {
                 Some(resp) => Some(HttpResponse::json(200, "OK", resp.to_string())),
                 None => Some(HttpResponse::empty(202, "Accepted")),
@@ -1089,6 +1120,7 @@ fn process_connection(
             ctx.role = attr.role;
             ctx.peer_identity = Some(identity);
 
+            let _write_guard = is_mutating_v1(v1_op).then(|| lock_write_funnel(write_funnel));
             let result =
                 match sql {
                     Some(dir) => serve_v1_sql(v1_op, body, &ctx, dir),
