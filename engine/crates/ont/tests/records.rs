@@ -8,28 +8,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const FRESH: u64 = 100;
 
-/// The store core a test runs on: every test that runs `index` runs on the
-/// present core, then on the second (`specs/ont/index.md` R47).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Core {
-    Present,
     Sql,
 }
 thread_local! {
-    static CORE: std::cell::Cell<Core> = const { std::cell::Cell::new(Core::Present) };
+    static CORE: std::cell::Cell<Core> = const { std::cell::Cell::new(Core::Sql) };
 }
 /// The core of the running test.
 fn core() -> Core {
     CORE.with(std::cell::Cell::get)
 }
-/// Run `body` on the present core, then on the second: [`Env::new`] makes
-/// the test's directory for that core and [`Env::run`] runs on it.
+/// Run `body` on the SQL store core.
 fn on_both_cores(mut body: impl FnMut(Core)) {
-    for core in [Core::Present, Core::Sql] {
-        CORE.with(|c| c.set(core));
-        body(core);
-    }
-    CORE.with(|c| c.set(Core::Present));
+    CORE.with(|c| c.set(Core::Sql));
+    body(Core::Sql);
 }
 
 struct Env(PathBuf);
@@ -46,9 +39,7 @@ impl Env {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(dir.join("data/side")).unwrap();
-        if core() == Core::Sql {
-            std::fs::create_dir_all(dir.join("sql")).unwrap();
-        }
+        std::fs::create_dir_all(dir.join("sql")).unwrap();
         Self(dir)
     }
     fn setup(complete: bool) -> Self {
@@ -57,7 +48,7 @@ impl Env {
         e
     }
     fn store(&self) -> String {
-        self.0.join("store.sqlite").display().to_string()
+        self.0.join("sql").display().to_string()
     }
     /// The second core's directory.
     fn sql(&self) -> PathBuf {
@@ -115,28 +106,19 @@ impl Env {
     }
     fn install(&self, schema: &Value) {
         let file = self.file("schema.json", &serde_json::to_vec(schema).unwrap());
-        if core() == Core::Sql {
-            // The same bytes by `install_schema`: `schema install` takes no
-            // `--sql-store`.
-            ont_sql::Store::open(&self.sql())
-                .unwrap()
-                .install_schema(
-                    &std::fs::read(&file).unwrap(),
-                    &ont_sql::Install {
-                        installed_at: 1,
-                        ..ont_sql::Install::default()
-                    },
-                )
-                .unwrap();
-            return;
-        }
-        let (code, ans) = self.run(0, &["schema", "install", &file], b"");
-        assert_eq!(code, 0, "{ans}");
+        ont_sql::Store::open(&self.sql())
+            .unwrap()
+            .install_schema(
+                &std::fs::read(&file).unwrap(),
+                &ont_sql::Install {
+                    installed_at: 1,
+                    ..ont_sql::Install::default()
+                },
+            )
+            .unwrap();
     }
-    /// `ont` on the running core: `--store` on the present one, `--sql-store`
-    /// on the second, except for `schema check`, which takes no `--sql-store`.
     fn run(&self, now: u64, args: &[&str], stdin: &[u8]) -> (i32, Value) {
-        let (option, path) = if core() == Core::Sql && args.first() != Some(&"schema") {
+        let (option, path) = if args.first() != Some(&"schema") {
             ("--sql-store", self.sql().display().to_string())
         } else {
             ("--store", self.store())
@@ -151,25 +133,12 @@ impl Env {
         self.run(now, &["index"], b"").1
     }
     fn count(&self) -> i64 {
-        if core() == Core::Sql {
-            // The second core's observations are the history rows of the
-            // domain file.
-            let file = self.sql().join("acad.sqlite");
-            let c = rusqlite::Connection::open_with_flags(
-                file,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )
-            .unwrap();
-            return c
-                .query_row("SELECT count(*) FROM history", [], |r| r.get(0))
+        let _ = core();
+        let file = self.sql().join("acad.sqlite");
+        let c =
+            rusqlite::Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .unwrap();
-        }
-        let c = rusqlite::Connection::open_with_flags(
-            self.store(),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .unwrap();
-        c.query_row("SELECT count(*) FROM observations", [], |r| r.get(0))
+        c.query_row("SELECT count(*) FROM history", [], |r| r.get(0))
             .unwrap()
     }
     fn get(&self, now: u64, ty: &str, key: &str) -> (i32, Value) {

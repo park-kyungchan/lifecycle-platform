@@ -3,11 +3,10 @@
 
   ci/question_set/build --ont BIN --schema FILE --out DIR
 
-Makes DIR (mode 0700): installs FILE into a store of the present core, `DIR/source/store`, applies the
+Makes DIR (mode 0700) with a SQL store directory `DIR/store` (mode 0700), installs FILE into it, applies the
 fixture's 41 actions to it (role `lead`, action 24 `dispatch`; request ids qs-01 to qs-41; action n at
-2026-11-02T09:00:00Z plus n minutes), and converts it into the store of the second core, `DIR/store`. Each
-store has a `roles.json` that gives the calling uid every role of FILE's grants. The last line is
-`{"actions":41,"sql_store":"<DIR>/store","status":"ok"}`; a refusal is one line with exit 2, a refused action
+2026-11-02T09:00:00Z plus n minutes). `DIR/store/roles.json` gives the calling uid every role of FILE's grants.
+The last line is `{"actions":41,"sql_store":"<DIR>/store","status":"ok"}`; a refusal is one line with exit 2, a refused action
 `{"status":"failed","code":"action_refused","step":n,...}` with exit 1. Standard library only; `ont` is
 called by its arguments, never through a shell.
 """
@@ -174,22 +173,17 @@ def build(argv):
         raise Stop(2, status="refused", code="schema_unreadable", field="--schema")
     out = Path(out)
     os.mkdir(out, 0o700)
-    source = out / "source"
-    os.mkdir(source, 0o700)
+    store = out / "store"
+    os.mkdir(store, 0o700)
     principals = json.dumps({"principals": {"uid:%d" % os.getuid(): roles}}) + "\n"
-    (source / "roles.json").write_text(principals)
-    (source / "roles.json").chmod(0o644)
-    f = Fixture(binary, str(source / "store"), namespace)
+    (store / "roles.json").write_text(principals)
+    (store / "roles.json").chmod(0o644)
+    f = Fixture(binary, str(store), namespace)
     code, answer = f.call(["schema", "install", schema_path])
     if code != 0 or not isinstance(answer, dict) or answer.get("status") != "ok":
         raise Stop(1, status="failed", code="install_failed", exit=code, refusal=(answer or {}).get("code") if isinstance(answer, dict) else None)
     walk(f)
-    code, answer = f.call(["store", "convert", str(out / "store")])
-    if code != 0 or not isinstance(answer, dict) or answer.get("status") != "ok":
-        raise Stop(1, status="failed", code="convert_failed", exit=code, refusal=answer.get("code") if isinstance(answer, dict) else None)
-    (out / "store" / "roles.json").write_text(principals)
-    (out / "store" / "roles.json").chmod(0o644)
-    say({"actions": f.step, "sql_store": str(out / "store"), "status": "ok"})
+    say({"actions": f.step, "sql_store": str(store), "status": "ok"})
     return 0
 
 

@@ -1,68 +1,27 @@
-//! `log`: the action log read, and the refusal records of `apply`.
-//!
-//! Applied rows come from the store's `action_log` table; refused rows from
-//! `refusals.jsonl` beside the store, which `crate::action::apply_action`
-//! appends to (`specs/ont/action.md` "Refusal records" and `specs/ont/log.md` "Reading the action log").
+//! `log`: the action log read over `ont-sql` (`action_log` table, both
+//! `applied` and `refused` rows) and the `busy.jsonl` overflow append.
 use crate::principal::GrantView;
-use crate::refusal::{io, open_store, st};
+use crate::store_types::ActionLogEntry;
 use crate::{Answer, Context, Failure, Refusal};
 use ont_core::Id;
 use ont_core::schema::{SchemaSet, valid_name};
-use ont_store::schema_mode::{ActionLogEntry, SchemaRead};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::os::unix::fs::FileExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-/// Rows of the table, or lines of the file, examined per call.
+/// Rows of the table examined per call.
 pub const SCAN_LIMIT: usize = 10_000;
 pub const DEFAULT_LIMIT: u64 = 100;
 pub const MAX_LIMIT: u64 = 1_000;
-/// A refusal line longer than this is skipped without being held.
-const MAX_LINE: u64 = 1_048_576;
-const CHUNK: u64 = 65_536;
 const PAGE: usize = 256;
 const CONTINUATION_PREFIX: &str = "l1:";
 
-/// The file `name` beside the store: the store's directory, or the current
-/// directory when the store path has none.
-fn beside(store: &Path, name: &str) -> PathBuf {
-    match store.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.join(name),
-        _ => PathBuf::from(name),
-    }
-}
-
-/// The file of refusal records beside the store.
-pub fn refusals_path(store: &Path) -> PathBuf {
-    beside(store, "refusals.jsonl")
-}
-
-/// Append one line to `refusals.jsonl` under an exclusive lock on
-/// `refusals.jsonl.lock`. Returns whether it was written; a failure is
-/// silent, so the refusal's answer never changes.
-pub(crate) fn append_refusal(store: &Path, line: &str) -> bool {
-    append_line(store, "refusals.jsonl", line)
-}
-
-/// Append one line to the file `name` beside the store under an exclusive
-/// lock on `<name>.lock`: both opened without following a link and created
-/// 0600; nothing is written to a file of another mode or owner. An
-/// incomplete last line gets its newline first. Returns whether it was
-/// written; every failure is silent.
-fn append_line(store: &Path, name: &str, line: &str) -> bool {
-    append_at(
-        &beside(store, name),
-        &beside(store, &format!("{name}.lock")),
-        line,
-    )
-}
-
-/// Append one line to `busy.jsonl` in the second core's directory `dir`
-/// (`specs/ont/action-sql.md` R18), with the rules of `append_line`: the
-/// lock `busy.jsonl.lock`, no link followed, 0600, the caller's uid, a
-/// newline first after an incomplete line. Returns whether it was written.
+/// Append one line to `busy.jsonl` in the SQL store directory `dir`
+/// (`specs/ont/action-sql.md` R18): under an exclusive lock on
+/// `busy.jsonl.lock`, no link followed, mode 0600, caller's uid, a newline
+/// first after an incomplete line. Returns whether it was written.
 pub(crate) fn append_busy(dir: &Path, line: &str) -> bool {
     append_at(&dir.join(BUSY_FILE), &dir.join(BUSY_LOCK), line)
 }
@@ -116,269 +75,6 @@ fn append_at(path: &Path, lock_path: &Path, line: &str) -> bool {
     bytes.extend_from_slice(line.as_bytes());
     bytes.push(b'\n');
     file.write_all(&bytes).is_ok()
-}
-
-/// The capture switch beside the store (`specs/ont/log.md` "Capture").
-const CAPTURE_SWITCH: &str = "capture.on";
-/// The capture file beside the store; its lock is `capture.jsonl.lock`.
-const CAPTURE_FILE: &str = "capture.jsonl";
-/// The bytes of the switch file that are read.
-const CAPTURE_SWITCH_BYTES: u64 = 4_096;
-/// A full capture line longer than this loses its `request` and `answer`.
-const CAPTURE_MAX_LINE: usize = 1_048_576;
-
-/// Where rule (c) of the capture's domain finds the name a request names
-/// (`specs/ont/log.md` R28).
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum CaptureName<'a> {
-    /// `object_type`, among the object types.
-    ObjectType,
-    /// `id.object_type`, among the object types.
-    Id,
-    /// `action_type`, among the action types.
-    ActionType,
-    /// The function's name, given by the command (`fn <name>`) or else the
-    /// request's `name`, among the functions.
-    Function(Option<&'a str>),
-    /// `view`, among the views.
-    View,
-    /// The operation names nothing rule (c) reads.
-    Unnamed,
-}
-
-/// One capturable call while the switch is on (`specs/ont/log.md`
-/// "Capture"): started just before the request is read, finished with the
-/// built answer. Nothing in it can change an answer.
-pub(crate) struct Capture {
-    store: PathBuf,
-    domains: std::collections::BTreeSet<String>,
-    entry: &'static str,
-    operation: String,
-    started: std::time::Instant,
-}
-
-/// The installed schema set, opened at most once per line.
-struct Installed<'a> {
-    store: &'a Path,
-    set: Option<Option<SchemaSet>>,
-}
-impl Installed<'_> {
-    fn get(&mut self) -> Option<&SchemaSet> {
-        let store = self.store;
-        self.set
-            .get_or_insert_with(|| {
-                let mut opened = open_store(store, false).ok()?;
-                opened.schema_set().ok().cloned()
-            })
-            .as_ref()
-    }
-}
-
-/// The domains a switch file names; none when its text cannot be opened,
-/// read or decoded.
-fn switch_domains(path: &Path) -> std::collections::BTreeSet<String> {
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-    let opened = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC).bits() as i32)
-        .open(path);
-    let mut bytes = Vec::new();
-    let read = opened.and_then(|f| f.take(CAPTURE_SWITCH_BYTES).read_to_end(&mut bytes));
-    match (read, String::from_utf8(bytes)) {
-        (Ok(_), Ok(text)) => text
-            .split('\n')
-            .map(|l| l.trim_matches(|c: char| c.is_ascii_whitespace()))
-            .filter(|l| !l.is_empty())
-            .map(str::to_string)
-            .collect(),
-        _ => Default::default(),
-    }
-}
-
-/// Bytes as JSON, or else as a JSON string of their lossy UTF-8 text.
-fn json_or_text(bytes: &[u8]) -> Value {
-    serde_json::from_slice(bytes)
-        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(bytes).into_owned()))
-}
-
-/// The domain of a call, by the first rule that applies (R27).
-fn capture_domain(
-    answer: &Value,
-    request: &Value,
-    name: CaptureName<'_>,
-    installed: &mut Installed<'_>,
-) -> Option<String> {
-    if let Some(Value::Object(schema)) = answer.get("schema")
-        && schema.len() == 1
-        && let Some(domain) = schema.keys().next()
-    {
-        return Some(domain.clone());
-    }
-    if let Some(Value::String(domain)) = request.get("domain") {
-        return Some(domain.clone());
-    }
-    let text = |key: &str| request.get(key).and_then(Value::as_str);
-    let wanted = match name {
-        CaptureName::ObjectType => text("object_type"),
-        CaptureName::Id => request
-            .get("id")
-            .and_then(|id| id.get("object_type"))
-            .and_then(Value::as_str),
-        CaptureName::ActionType => text("action_type"),
-        CaptureName::Function(given) => given.or_else(|| text("name")),
-        CaptureName::View => text("view"),
-        CaptureName::Unnamed => None,
-    }?;
-    let set = installed.get()?;
-    let mut declaring = set
-        .pins()
-        .keys()
-        .filter_map(|domain| set.schema(domain))
-        .filter(|schema| match name {
-            CaptureName::ObjectType | CaptureName::Id => schema.object_types.contains_key(wanted),
-            CaptureName::ActionType => schema.action_types.contains_key(wanted),
-            CaptureName::Function(_) => schema.functions.contains_key(wanted),
-            CaptureName::View => schema.views.get(wanted).is_some(),
-            CaptureName::Unnamed => false,
-        });
-    let first = declaring.next()?;
-    if declaring.next().is_some() {
-        return None;
-    }
-    Some(first.domain.clone())
-}
-
-/// The schema pin of the domain: the answer's envelope entry, else the
-/// installed one, else null (R24).
-fn capture_schema(answer: &Value, domain: &str, installed: &mut Installed<'_>) -> Value {
-    if let Some(entry) = answer.get("schema").and_then(|s| s.get(domain)) {
-        let member = |key: &str| entry.get(key).cloned().unwrap_or(Value::Null);
-        return json!({"sha256":member("sha256"),"version":member("version")});
-    }
-    match installed.get().and_then(|set| set.pin(domain)) {
-        Some(pin) => json!({"sha256":pin.sha256,"version":pin.version}),
-        None => Value::Null,
-    }
-}
-
-/// The text of a full line, or of its stand-in without `request` and
-/// `answer` when it is over the bound (R26).
-fn full_line(mut line: Map<String, Value>) -> Option<String> {
-    let text = serde_json::to_string(&line).ok()?;
-    if text.len() <= CAPTURE_MAX_LINE {
-        return Some(text);
-    }
-    line.insert("request".into(), Value::Null);
-    line.insert("answer".into(), Value::Null);
-    line.insert("omitted_bytes".into(), json!(text.len()));
-    serde_json::to_string(&line).ok()
-}
-
-impl Capture {
-    /// The one `lstat` of the switch: `None` while it is off (not a regular
-    /// file, or not there). Nothing else is done while it is off.
-    pub(crate) fn start(store: &Path, entry: &'static str, operation: String) -> Option<Self> {
-        let switch = beside(store, CAPTURE_SWITCH);
-        let meta = std::fs::symlink_metadata(&switch).ok()?;
-        if !meta.file_type().is_file() {
-            return None;
-        }
-        Some(Self {
-            store: store.to_path_buf(),
-            domains: switch_domains(&switch),
-            entry,
-            operation,
-            started: std::time::Instant::now(),
-        })
-    }
-
-    /// The request bytes an entry received, as the line records them.
-    pub(crate) fn request(bytes: &[u8]) -> Value {
-        if bytes.iter().all(u8::is_ascii_whitespace) {
-            return json!({});
-        }
-        json_or_text(bytes)
-    }
-
-    /// Finish a process call: its answer is its stdout line, or for an
-    /// internal failure the object MCP builds from its stderr.
-    pub(crate) fn finish_outcome(
-        self,
-        stdin: &[u8],
-        outcome: &crate::cli::Outcome,
-        name: CaptureName<'_>,
-    ) {
-        let answer = if outcome.stdout.is_empty() {
-            json!({"status":"internal","code":outcome.stderr.trim()}).to_string()
-        } else {
-            outcome.stdout.trim_end_matches('\n').to_string()
-        };
-        self.finish(Self::request(stdin), &answer, outcome.code, name);
-    }
-
-    /// Append the line of one call; a line that cannot be built or written
-    /// is dropped.
-    pub(crate) fn finish(self, request: Value, answer: &str, exit: i32, name: CaptureName<'_>) {
-        let elapsed_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let answer = json_or_text(answer.as_bytes());
-        let mut installed = Installed {
-            store: &self.store,
-            set: None,
-        };
-        let domain = capture_domain(&answer, &request, name, &mut installed);
-        let listed = domain.as_ref().filter(|d| self.domains.contains(*d));
-        let text = match listed {
-            None => serde_json::to_string(
-                &json!({"domain":domain,"entry":self.entry,"operation":self.operation}),
-            )
-            .ok(),
-            Some(domain) => {
-                let schema = capture_schema(&answer, domain, &mut installed);
-                let mut line = Map::new();
-                line.insert("answer".into(), answer);
-                line.insert("at".into(), json!(crate::cli::now_seconds()));
-                line.insert("domain".into(), json!(domain));
-                line.insert("elapsed_ms".into(), json!(elapsed_ms));
-                line.insert("entry".into(), json!(self.entry));
-                line.insert("exit".into(), json!(exit));
-                line.insert("operation".into(), json!(self.operation));
-                line.insert("request".into(), request);
-                line.insert("schema".into(), schema);
-                full_line(line)
-            }
-        };
-        if let Some(text) = text {
-            append_line(&self.store, CAPTURE_FILE, &text);
-        }
-    }
-}
-
-/// A reader that passes each read through unchanged and keeps a copy of the
-/// bytes read: the process entry's standard input while the switch is on.
-pub(crate) struct CaptureTee<R> {
-    inner: R,
-    bytes: Vec<u8>,
-}
-impl<R> CaptureTee<R> {
-    pub(crate) fn new(inner: R) -> Self {
-        Self {
-            inner,
-            bytes: Vec::new(),
-        }
-    }
-    pub(crate) fn copied(&self) -> &[u8] {
-        &self.bytes
-    }
-}
-impl<R: std::io::Read> std::io::Read for CaptureTee<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        if let Some(read) = buf.get(..n) {
-            self.bytes.extend_from_slice(read);
-        }
-        Ok(n)
-    }
 }
 
 /// The request of `ont log` and `ont_log`.
@@ -576,10 +272,11 @@ fn answer(set: &SchemaSet, revision: u64, page: Page) -> Answer {
     }
 }
 
-/// `ont log`: applied actions from the table or recorded refusals from
-/// `refusals.jsonl`, newest first, admitted row by row.
+/// `ont log`: applied and refused rows from the SQL store directory `ctx.store`.
 pub fn log(ctx: &Context, req: &LogRequest) -> Result<Answer, Failure> {
-    read_log(ctx, req, SCAN_LIMIT)
+    read_log_sql(ctx, req, &LogAdditions::default(), &ctx.store, || {
+        crate::sql::open(&ctx.store)
+    })
 }
 
 /// The request's `limit`, checked as `search` checks it.
@@ -600,49 +297,6 @@ fn limit_of(req: &LogRequest) -> Result<usize, Failure> {
     } as usize)
 }
 
-pub(crate) fn read_log(
-    ctx: &Context,
-    req: &LogRequest,
-    scan_limit: usize,
-) -> Result<Answer, Failure> {
-    let limit = limit_of(req)?;
-    let filter = Filter::from(req)?;
-    let position = req
-        .continuation
-        .as_deref()
-        .map(|t| decode_continuation(t, filter.refused))
-        .transpose()?;
-    let mut store = open_store(&ctx.store, false)?;
-    if filter.refused {
-        let set = st!(store.schema_set()).clone();
-        let principal = crate::principal::Principal::bind(&set)?;
-        let page = read_refused(
-            &refusals_path(&ctx.store),
-            &filter,
-            &set,
-            principal.view(),
-            position,
-            limit,
-            scan_limit,
-        )?;
-        return Ok(answer(&set, principal.revision()?, page));
-    }
-    st!(store.read_schema(|tx| {
-        let set = tx.schema_set();
-        let principal = crate::principal::Principal::bind(set)?;
-        let page = read_applied(
-            tx,
-            &filter,
-            set,
-            principal.view(),
-            position,
-            limit,
-            scan_limit,
-        )?;
-        Ok(answer(set, principal.revision()?, page))
-    }))
-}
-
 fn applied_row(e: &ActionLogEntry, parameters: bool) -> Value {
     let mut row = json!({
         "action_type":e.action_type,"domain":e.domain,"actor":e.actor,
@@ -653,51 +307,6 @@ fn applied_row(e: &ActionLogEntry, parameters: bool) -> Value {
         row["parameters"] = e.parameters.clone();
     }
     row
-}
-
-fn read_applied(
-    tx: &SchemaRead<'_>,
-    filter: &Filter,
-    set: &SchemaSet,
-    view: &GrantView,
-    position: Option<u64>,
-    limit: usize,
-    scan_limit: usize,
-) -> Result<Page, Failure> {
-    let mut page = Page::default();
-    let mut cursor = position.map(|p| p as i64);
-    let mut buffer: VecDeque<(i64, ActionLogEntry)> = VecDeque::new();
-    let mut examined = 0usize;
-    loop {
-        if page.rows.len() == limit || examined == scan_limit {
-            if buffer.is_empty() {
-                buffer.extend(st!(tx.action_log_before(cursor, 1)));
-            }
-            if let (false, Some(seq)) = (buffer.is_empty(), cursor) {
-                page.continuation = Some(encode_continuation(false, seq as u64));
-                page.scan_limited = page.rows.len() < limit;
-            }
-            return Ok(page);
-        }
-        if buffer.is_empty() {
-            let want = PAGE.min(scan_limit - examined);
-            buffer.extend(st!(tx.action_log_before(cursor, want)));
-        }
-        let Some((seq, entry)) = buffer.pop_front() else {
-            return Ok(page);
-        };
-        examined += 1;
-        cursor = Some(seq);
-        if !filter.matches(&entry.action_type, entry.submitted_at, &entry.actor) {
-            continue;
-        }
-        let edits = entry.edits.as_array().map(Vec::as_slice);
-        if !edits.is_some_and(|edits| admits(set, view, &entry.domain, &entry.action_type, edits)) {
-            page.withheld += 1;
-            continue;
-        }
-        page.rows.push(applied_row(&entry, filter.parameters));
-    }
 }
 
 /// What the second core adds to a log request (`specs/ont/read-sql.md` R17).
@@ -728,11 +337,13 @@ fn invalid_continuation() -> Failure {
     .into()
 }
 
-/// `l1:a<S>` or `l1:a<S>:<D>` for applied rows (R19).
-fn decode_sql_continuation(token: &str) -> Result<SqlPosition, Failure> {
+/// `l1:a<S>` / `l1:a<S>:<D>` for applied rows, `l1:r<S>` / `l1:r<S>:<D>` for
+/// refused rows (R19).
+fn decode_sql_continuation(token: &str, refused: bool) -> Result<SqlPosition, Failure> {
+    let tag = if refused { 'r' } else { 'a' };
     let (head, after) = match token
         .strip_prefix(CONTINUATION_PREFIX)
-        .and_then(|t| t.strip_prefix('a'))
+        .and_then(|t| t.strip_prefix(tag))
         .and_then(|t| t.split_once(':'))
     {
         Some((digits, domain)) => {
@@ -740,23 +351,22 @@ fn decode_sql_continuation(token: &str) -> Result<SqlPosition, Failure> {
                 return Err(invalid_continuation());
             }
             (
-                format!("{CONTINUATION_PREFIX}a{digits}"),
+                format!("{CONTINUATION_PREFIX}{tag}{digits}"),
                 Some(domain.to_string()),
             )
         }
         None => (token.to_string(), None),
     };
-    let seq = decode_continuation(&head, false)?;
+    let seq = decode_continuation(&head, refused)?;
     Ok(SqlPosition {
         seq: i64::try_from(seq).map_err(|_| invalid_continuation())?,
         after,
     })
 }
 
-/// `ont --sql-store DIR log` (`specs/ont/read-sql.md` R17 to R22, R33): the
-/// request is checked before `open`; applied rows come from one snapshot of
-/// each domain file, refused rows from `DIR/refusals.jsonl`, or with
-/// `action_id` from the files' refused rows.
+/// `ont [--sql-store DIR] log` (`specs/ont/read-sql.md` R17 to R21, R33): the
+/// request is checked before `open`; applied and refused rows both come from
+/// one snapshot of each domain file's `action_log` table.
 pub(crate) fn read_log_sql(
     ctx: &Context,
     req: &LogRequest,
@@ -764,13 +374,24 @@ pub(crate) fn read_log_sql(
     dir: &Path,
     open: impl FnOnce() -> Result<ont_sql::Store, Failure>,
 ) -> Result<Answer, Failure> {
+    read_log_sql_bounded(ctx, req, additions, dir, open, SCAN_LIMIT)
+}
+
+fn read_log_sql_bounded(
+    ctx: &Context,
+    req: &LogRequest,
+    additions: &LogAdditions,
+    dir: &Path,
+    open: impl FnOnce() -> Result<ont_sql::Store, Failure>,
+    scan_limit: usize,
+) -> Result<Answer, Failure> {
     let limit = limit_of(req)?;
     let mut filter = Filter::from(req)?;
-    let (refused_at, applied_at) = match req.continuation.as_deref() {
-        None => (None, None),
-        Some(t) if filter.refused => (Some(decode_continuation(t, true)?), None),
-        Some(t) => (None, Some(decode_sql_continuation(t)?)),
-    };
+    let position = req
+        .continuation
+        .as_deref()
+        .map(|t| decode_sql_continuation(t, filter.refused))
+        .transpose()?;
     if filter.refused {
         let given = [
             ("/object", additions.object.is_some()),
@@ -782,7 +403,7 @@ pub(crate) fn read_log_sql(
             );
         }
         // The refused rows of one action id are one page (R33).
-        if additions.action_id.is_some() && refused_at.is_some() {
+        if additions.action_id.is_some() && position.is_some() {
             return Err(invalid_continuation());
         }
     }
@@ -817,13 +438,13 @@ pub(crate) fn read_log_sql(
         .into());
     }
     filter.domain = additions.domain.clone();
+    let domains: Vec<&str> = match &additions.domain {
+        Some(d) => vec![d.as_str()],
+        None => store.domains(),
+    };
     if filter.refused
         && let Some(action_id) = &additions.action_id
     {
-        let domains: Vec<&str> = match &additions.domain {
-            Some(d) => vec![d.as_str()],
-            None => store.domains(),
-        };
         let page = read_refused_by_id(
             &store,
             &domains,
@@ -836,21 +457,32 @@ pub(crate) fn read_log_sql(
         return Ok(answer(set, principal.revision()?, page));
     }
     if filter.refused {
-        let page = read_refused(
-            &dir.join("refusals.jsonl"),
+        let mut streams = Vec::with_capacity(domains.len());
+        for domain in domains {
+            let snapshot = store.snapshot(domain).map_err(crate::sql::sql_err)?;
+            let (bound, inclusive) = match &position {
+                None => (i64::MAX, false),
+                Some(p) => (p.seq, p.after.as_deref().is_some_and(|d| domain > d)),
+            };
+            streams.push(RefusedStream {
+                domain,
+                snapshot,
+                bound,
+                inclusive,
+                buffer: VecDeque::new(),
+                done: false,
+            });
+        }
+        let page = read_refused_sql(
+            &mut streams,
             &filter,
             set,
             principal.view(),
-            refused_at,
             limit,
-            SCAN_LIMIT,
+            scan_limit,
         )?;
         return Ok(answer(set, principal.revision()?, page));
     }
-    let domains: Vec<&str> = match &additions.domain {
-        Some(d) => vec![d.as_str()],
-        None => store.domains(),
-    };
     // Every snapshot is taken before the first row is read (R18).
     let mut streams = Vec::with_capacity(domains.len());
     for domain in domains {
@@ -859,7 +491,7 @@ pub(crate) fn read_log_sql(
             set.schema(domain)
                 .is_some_and(|s| s.namespace == id.namespace)
         });
-        let (bound, inclusive) = match &applied_at {
+        let (bound, inclusive) = match &position {
             None => (i64::MAX, false),
             Some(p) => (p.seq, p.after.as_deref().is_some_and(|d| domain > d)),
         };
@@ -878,9 +510,189 @@ pub(crate) fn read_log_sql(
         additions,
         (set, principal.view(), &function_grants),
         limit,
-        SCAN_LIMIT,
+        scan_limit,
     )?;
     Ok(answer(set, principal.revision()?, page))
+}
+
+/// One refused `action_log` row read from an `ont-sql` domain file.
+struct RefusedEntry {
+    action_type: String,
+    domain: String,
+    actor: Value,
+    submitted_at: u64,
+    parameters: Value,
+    code: String,
+    failed: Option<Value>,
+    request_id: Option<String>,
+}
+
+/// The refused rows of one domain file, newest first.
+struct RefusedStream<'a> {
+    domain: &'a str,
+    snapshot: ont_sql::Snapshot,
+    bound: i64,
+    inclusive: bool,
+    buffer: VecDeque<(i64, RefusedEntry)>,
+    done: bool,
+}
+
+impl RefusedStream<'_> {
+    fn fill(&mut self, want: usize) -> Result<(), Failure> {
+        if self.done || !self.buffer.is_empty() {
+            return Ok(());
+        }
+        let sql = format!(
+            "SELECT seq,action_type,domain,actor,submitted_at,parameters,code,failed,request_id \
+             FROM action_log WHERE outcome='refused' AND seq {} ?1 ORDER BY seq DESC LIMIT ?2",
+            if self.inclusive { "<=" } else { "<" }
+        );
+        let limit = i64::try_from(want).unwrap_or(i64::MAX);
+        let connection = self.snapshot.connection();
+        let mut stmt = connection.prepare(&sql).map_err(sql_db)?;
+        let raw = stmt
+            .query_map(ont_sql::rusqlite::params![self.bound, limit], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                ))
+            })
+            .map_err(sql_db)?;
+        let failure = || Failure::Internal(crate::internal!("store_failure"));
+        let json = |text: &str| serde_json::from_str::<Value>(text).map_err(|_| failure());
+        for row in raw {
+            let (seq, action_type, domain, actor, at, parameters, code, failed, request_id) =
+                row.map_err(sql_db)?;
+            let code = code.ok_or_else(failure)?;
+            let failed = failed.as_deref().map(json).transpose()?;
+            self.buffer.push_back((
+                seq,
+                RefusedEntry {
+                    action_type,
+                    domain,
+                    actor: json(&actor)?,
+                    submitted_at: u64::try_from(at).map_err(|_| failure())?,
+                    parameters: json(&parameters)?,
+                    code,
+                    failed,
+                    request_id,
+                },
+            ));
+        }
+        match self.buffer.back() {
+            Some((seq, _)) => {
+                self.bound = *seq;
+                self.inclusive = false;
+            }
+            None => self.done = true,
+        }
+        Ok(())
+    }
+}
+
+fn next_refused_stream(
+    streams: &mut [RefusedStream<'_>],
+    want: usize,
+) -> Result<Option<usize>, Failure> {
+    let mut best: Option<(usize, i64)> = None;
+    for (i, stream) in streams.iter_mut().enumerate() {
+        stream.fill(want)?;
+        if let Some((seq, _)) = stream.buffer.front()
+            && best.is_none_or(|(_, b)| *seq > b)
+        {
+            best = Some((i, *seq));
+        }
+    }
+    Ok(best.map(|(i, _)| i))
+}
+
+fn refused_sql_row(entry: &RefusedEntry, parameters: bool) -> Value {
+    let mut row = Map::new();
+    row.insert("action_type".into(), json!(entry.action_type));
+    row.insert("domain".into(), json!(entry.domain));
+    row.insert("actor".into(), entry.actor.clone());
+    row.insert(
+        "submitted_at".into(),
+        json!(crate::action::utc_string(entry.submitted_at)),
+    );
+    row.insert("outcome".into(), json!("refused"));
+    row.insert("code".into(), json!(entry.code));
+    if let Some(failed) = &entry.failed {
+        row.insert("failed".into(), failed.clone());
+    }
+    if let Some(request_id) = &entry.request_id {
+        row.insert("request_id".into(), json!(request_id));
+    }
+    if parameters {
+        row.insert("parameters".into(), entry.parameters.clone());
+    }
+    Value::Object(row)
+}
+
+fn read_refused_sql(
+    streams: &mut [RefusedStream<'_>],
+    filter: &Filter,
+    set: &SchemaSet,
+    view: &GrantView,
+    limit: usize,
+    scan_limit: usize,
+) -> Result<Page, Failure> {
+    let mut page = Page::default();
+    let mut last: Option<(i64, String)> = None;
+    let mut examined = 0usize;
+    loop {
+        if page.rows.len() == limit || examined == scan_limit {
+            let next = next_refused_stream(streams, 1)?
+                .and_then(|i| streams.get(i))
+                .and_then(|s| s.buffer.front().map(|(seq, _)| *seq));
+            if let (Some(next), Some((seq, domain))) = (next, &last) {
+                let token = encode_continuation(true, *seq as u64);
+                page.continuation = Some(if next < *seq {
+                    token
+                } else {
+                    format!("{token}:{domain}")
+                });
+                page.scan_limited = page.rows.len() < limit;
+            }
+            return Ok(page);
+        }
+        let want = PAGE.min(scan_limit - examined);
+        let Some(i) = next_refused_stream(streams, want)? else {
+            return Ok(page);
+        };
+        let Some(stream) = streams.get_mut(i) else {
+            return Ok(page);
+        };
+        let Some((seq, entry)) = stream.buffer.pop_front() else {
+            return Ok(page);
+        };
+        examined += 1;
+        last = Some((seq, stream.domain.to_string()));
+        if !filter.matches(&entry.action_type, entry.submitted_at, &entry.actor)
+            || filter.domain.as_ref().is_some_and(|d| *d != entry.domain)
+        {
+            continue;
+        }
+        if !admits(set, view, &entry.domain, &entry.action_type, &[]) {
+            page.withheld += 1;
+            continue;
+        }
+        let mut row = refused_sql_row(&entry, filter.parameters);
+        if !defines(set, &entry.domain, &entry.action_type)
+            && let Some(row) = row.as_object_mut()
+        {
+            row.remove("parameters");
+            row.insert("parameters_withheld".into(), json!(true));
+        }
+        page.rows.push(row);
+    }
 }
 
 /// The applied rows of one domain file, newest first.
@@ -1224,34 +1036,6 @@ fn read_refused_by_id(
     Ok(page)
 }
 
-/// Reads `refusals.jsonl` backwards, one complete line at a time.
-struct Backward {
-    file: std::fs::File,
-    buf: Vec<u8>,
-    start: u64,
-}
-impl Backward {
-    /// The position of the last newline before `before`.
-    fn rfind_newline(&mut self, mut before: u64) -> std::io::Result<Option<u64>> {
-        loop {
-            if before == 0 {
-                return Ok(None);
-            }
-            if !(self.start < before && before <= self.start + self.buf.len() as u64) {
-                let s = before.saturating_sub(CHUNK);
-                self.buf.resize((before - s) as usize, 0);
-                self.file.read_exact_at(&mut self.buf, s)?;
-                self.start = s;
-            }
-            let rel = (before - self.start) as usize;
-            if let Some(i) = self.buf[..rel].iter().rposition(|b| *b == b'\n') {
-                return Ok(Some(self.start + i as u64));
-            }
-            before = self.start;
-        }
-    }
-}
-
 fn refused_row(line: &[u8], filter: &Filter) -> Option<(String, String, u64, Value, Value)> {
     let Ok(Value::Object(m)) = serde_json::from_slice::<Value>(line) else {
         return None;
@@ -1285,90 +1069,6 @@ fn refused_row(line: &[u8], filter: &Filter) -> Option<(String, String, u64, Val
         );
     }
     Some((action_type, domain, submitted_at, actor, Value::Object(row)))
-}
-
-fn read_refused(
-    path: &Path,
-    filter: &Filter,
-    set: &SchemaSet,
-    view: &GrantView,
-    position: Option<u64>,
-    limit: usize,
-    scan_limit: usize,
-) -> Result<Page, Failure> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut page = Page::default();
-    let opened = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC).bits() as i32)
-        .open(path);
-    let file = match opened {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(page),
-        Err(_) => {
-            return Err(Failure::Internal(crate::internal!(
-                "refusals_log_unreadable"
-            )));
-        }
-    };
-    let len = io!(file.metadata(), "refusals_log_unreadable").len();
-    let mut reader = Backward {
-        file,
-        buf: Vec::new(),
-        start: 0,
-    };
-    let end = position.map_or(len, |p| p.min(len));
-    // The newline that ends the next line to read; an incomplete last line
-    // (no newline yet) is not read.
-    let mut line_end = io!(reader.rfind_newline(end), "refusals_log_unreadable");
-    let mut examined = 0usize;
-    loop {
-        let Some(nl) = line_end else {
-            return Ok(page);
-        };
-        if page.rows.len() == limit || examined == scan_limit {
-            // The next call reads the lines that end at or before `nl`.
-            page.continuation = Some(encode_continuation(true, nl + 1));
-            page.scan_limited = page.rows.len() < limit;
-            return Ok(page);
-        }
-        let start = io!(reader.rfind_newline(nl), "refusals_log_unreadable").map_or(0, |p| p + 1);
-        examined += 1;
-        line_end = start.checked_sub(1);
-        if nl - start > MAX_LINE {
-            page.skipped += 1;
-            continue;
-        }
-        let mut line = vec![0u8; (nl - start) as usize];
-        io!(
-            reader.file.read_exact_at(&mut line, start),
-            "refusals_log_unreadable"
-        );
-        let Some((action_type, domain, submitted_at, actor, row)) = refused_row(&line, filter)
-        else {
-            page.skipped += 1;
-            continue;
-        };
-        if !filter.matches(&action_type, submitted_at, &actor)
-            || filter.domain.as_ref().is_some_and(|d| *d != domain)
-        {
-            continue;
-        }
-        if !admits(set, view, &domain, &action_type, &[]) {
-            page.withheld += 1;
-            continue;
-        }
-        let mut row = row;
-        // A refused row of a type the schema no longer defines has no edits
-        // to judge its parameters by: they are never returned.
-        if !defines(set, &domain, &action_type)
-            && let Some(row) = row.as_object_mut()
-        {
-            row.remove("parameters");
-            row.insert("parameters_withheld".into(), json!(true));
-        }
-        page.rows.push(row);
-    }
 }
 
 #[cfg(test)]
@@ -1406,8 +1106,8 @@ mod tests {
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!("ont-log-unit-{}-{nonce}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = dir.join("store.sqlite");
+        let store = dir.join("sql");
+        std::fs::create_dir_all(&store).unwrap();
         let schema = dir.join("schema.json");
         std::fs::write(
             &schema,
@@ -1431,8 +1131,15 @@ mod tests {
             );
             assert_eq!(run(&["action", "apply"], &request).code, 0);
         }
-        let ctx = Context::new(store, 1000);
-        let result = |req: &LogRequest| match read_log(&ctx, req, 2) {
+        let ctx = Context::new(store.clone(), 1000);
+        let result = |req: &LogRequest| match read_log_sql_bounded(
+            &ctx,
+            req,
+            &LogAdditions::default(),
+            &store,
+            || crate::sql::open(&store),
+            2,
+        ) {
             Ok(Answer::Enveloped { result, .. }) => result,
             _ => panic!("log failed"),
         };
@@ -1466,63 +1173,6 @@ mod tests {
         assert_eq!(r["scan_limited"], false);
         assert_eq!(r["continuation"], "l1:a4");
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn capture_requests_and_switch_text() {
-        // spec: specs/ont/log.md#R15
-        // spec: specs/ont/log.md#R20
-        assert_eq!(Capture::request(b" \n\t"), json!({}));
-        assert_eq!(Capture::request(b""), json!({}));
-        assert_eq!(Capture::request(br#"{"a":1}"#), json!({"a":1}));
-        assert_eq!(Capture::request(b"{not json"), json!("{not json"));
-        assert_eq!(Capture::request(b"\xff{"), json!("\u{fffd}{"));
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir =
-            std::env::temp_dir().join(format!("ont-capture-unit-{}-{nonce}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let switch = dir.join("capture.on");
-        let domains = |bytes: &[u8]| {
-            let _ = std::fs::write(&switch, bytes);
-            switch_domains(&switch).into_iter().collect::<Vec<_>>()
-        };
-        assert_eq!(domains(b" one \n\n\ttwo\r\n  \n"), ["one", "two"]);
-        assert!(domains(b"one\n\xff\n").is_empty());
-        let mut long = vec![b' '; 4_096];
-        long.extend_from_slice(b"\nbeyond\n");
-        assert!(domains(&long).is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn capture_a_line_over_its_bound_omits_request_and_answer() {
-        // spec: specs/ont/log.md#R26
-        // spec: specs/ont/log.md#R19
-        let line = |size: usize| {
-            let mut line = Map::new();
-            line.insert("answer".into(), json!("a".repeat(size)));
-            line.insert("at".into(), json!(1));
-            line.insert("domain".into(), json!("d"));
-            line.insert("request".into(), json!({"z":1,"b":2}));
-            line
-        };
-        let small = full_line(line(10)).unwrap_or_default();
-        assert_eq!(
-            small,
-            r#"{"answer":"aaaaaaaaaa","at":1,"domain":"d","request":{"b":2,"z":1}}"#
-        );
-        let big = line(CAPTURE_MAX_LINE);
-        let full = serde_json::to_string(&big).unwrap_or_default();
-        let text = full_line(big).unwrap_or_default();
-        let value: Value = serde_json::from_str(&text).unwrap_or_default();
-        assert_eq!(
-            value,
-            json!({"answer":null,"at":1,"domain":"d","request":null,"omitted_bytes":full.len()})
-        );
-        assert!(full.len() > CAPTURE_MAX_LINE);
     }
 
     #[test]

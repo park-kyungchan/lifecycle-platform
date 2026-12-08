@@ -262,7 +262,7 @@ fn pin(answer: &Value) -> &Value {
 #[test]
 fn a_temporary_store_answers_every_call() {
     let t = Temp::new();
-    let store = t.0.join("store.sqlite").display().to_string();
+    let store = t.0.display().to_string();
     let schema =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/example.schema.json");
     let args: Vec<String> = ["--store", &store, "--now", "1000", "schema", "install"]

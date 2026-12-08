@@ -588,42 +588,33 @@ fn reads_without_a_role_answer_as_the_present_core() {
         return same_on_both_cores(&t);
     }
     let t = Temp::new("same");
-    // The present store, its roles file beside it, two items applied by
-    // `lead`, then its copy made by `store convert`.
-    let present = t.store();
-    let roles = present.with_file_name("roles.json");
-    std::fs::write(&roles, roles_text()).unwrap();
-    std::fs::set_permissions(&roles, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let file = t.root.join("shop.json");
-    std::fs::write(&file, shop().to_string()).unwrap();
-    let (code, out) = on(
-        "--store",
-        &present,
-        &["schema", "install", file.to_str().unwrap()],
-        &json!({}),
-    );
-    assert_eq!(code, 0, "{out}");
-    for (name, rid) in [("Pen", "r-pen"), ("Ink", "r-ink")] {
-        let body = json!({"action_type":"create_item","parameters":{"name":name},"role":"lead","request_id":rid});
-        let (code, out) = on("--store", &present, &["action", "apply"], &body);
-        assert_eq!(
-            (code, &out["result"]["outcome"]),
-            (0, &json!("applied")),
-            "{out}"
-        );
-    }
+    // Two SQL store directories with the same schema and actions applied by `lead`.
+    let present = t.root.join("p");
     let copy = t.root.join("q");
-    let (code, out) = ont(
-        &[
-            "--store".to_string(),
-            present.display().to_string(),
-            "store".to_string(),
-            "convert".to_string(),
-            copy.display().to_string(),
-        ],
-        &json!({}),
-    );
-    assert_eq!(code, 0, "{out}");
+    std::fs::create_dir_all(&copy).unwrap();
+    for dir in [&present, &copy] {
+        let roles = dir.join("roles.json");
+        std::fs::write(&roles, roles_text()).unwrap();
+        std::fs::set_permissions(&roles, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let file = t.root.join("shop.json");
+        std::fs::write(&file, shop().to_string()).unwrap();
+        let (code, out) = on(
+            "--store",
+            dir,
+            &["schema", "install", file.to_str().unwrap()],
+            &json!({}),
+        );
+        assert_eq!(code, 0, "{out}");
+        for (name, rid) in [("Pen", "r-pen"), ("Ink", "r-ink")] {
+            let body = json!({"action_type":"create_item","parameters":{"name":name},"role":"lead","request_id":rid});
+            let (code, out) = on("--store", dir, &["action", "apply"], &body);
+            assert_eq!(
+                (code, &out["result"]["outcome"]),
+                (0, &json!("applied")),
+                "{out}"
+            );
+        }
+    }
     t.rerun(
         "reads_without_a_role_answer_as_the_present_core",
         "none",
@@ -632,7 +623,7 @@ fn reads_without_a_role_answer_as_the_present_core() {
 }
 
 fn same_on_both_cores(t: &Temp) {
-    let present = t.store();
+    let present = t.root.join("p");
     let copy = t.root.join("q");
     let both = |args: &[&str], stdin: &Value| -> Value {
         let a = on("--store", &present, args, stdin);

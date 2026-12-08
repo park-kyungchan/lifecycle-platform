@@ -1,6 +1,5 @@
 //! Deterministic Markdown views and atomic replacement of generated blocks.
 use crate::around::AroundSource;
-use crate::refusal::{open_store, st};
 use crate::search::{self, Filter, SearchRequest};
 use crate::{Answer, Context, Failure, Refusal};
 use ont_core::Knowledge;
@@ -300,25 +299,11 @@ pub fn __set_between_pages_hook(hook: impl FnOnce() + 'static) {
 }
 
 pub fn render(ctx: &Context, req: &RenderRequest) -> Result<Answer, Failure> {
-    render_in(ctx, req, None)
+    render_in(ctx, req, &ctx.store)
 }
-/// `render` on the present core, or with `Some(dir)` on the second store
-/// core under `dir` (`specs/ont/read-sql.md` R24).
-pub(crate) fn render_in(
-    ctx: &Context,
-    req: &RenderRequest,
-    sql: Option<&Path>,
-) -> Result<Answer, Failure> {
-    if let Some(dir) = sql {
-        return crate::sql::render(ctx, req, dir);
-    }
-    let mut store = open_store(&ctx.store, false)?;
-    st!(store.read_schema(|tx| read_render(
-        ctx,
-        req,
-        tx,
-        &crate::principal::Principal::bind(tx.schema_set())?
-    )))
+/// `render` on the SQL store core under `dir` (`specs/ont/read-sql.md` R24).
+pub(crate) fn render_in(ctx: &Context, req: &RenderRequest, dir: &Path) -> Result<Answer, Failure> {
+    crate::sql::render(ctx, req, dir)
 }
 /// One selection of a view: a table view is one part without a heading; a
 /// document has one part per document block, in the declared order.
@@ -715,14 +700,14 @@ pub fn check_file_count(
     path: &Path,
     expected: Option<usize>,
 ) -> Result<Answer, Failure> {
-    check_file_count_in(ctx, path, expected, None)
+    check_file_count_in(ctx, path, expected, &ctx.store)
 }
-/// `check_file_count` on the core `sql` names (see [`render_in`]).
+/// `check_file_count` on the SQL store core under `dir` (see [`render_in`]).
 pub(crate) fn check_file_count_in(
     ctx: &Context,
     path: &Path,
     expected: Option<usize>,
-    sql: Option<&Path>,
+    dir: &Path,
 ) -> Result<Answer, Failure> {
     let (text, _) = target(path)?;
     let found = blocks(&text).map_err(|line| {
@@ -745,7 +730,7 @@ pub(crate) fn check_file_count_in(
     for block in &found {
         let mut refusal_code = None;
         let equal = if let (Some(end), Some(req)) = (block.end, &block.request) {
-            match render_in(ctx, req, sql) {
+            match render_in(ctx, req, dir) {
                 Ok(answer) => {
                     plain(answer)?["markdown"].as_str().map(str::as_bytes)
                         == Some(&text[block.start..end])
@@ -832,15 +817,15 @@ pub fn write_file(
     req: &RenderRequest,
     preimage_dir: &Path,
 ) -> Result<Answer, Failure> {
-    write_file_in(ctx, path, req, preimage_dir, None)
+    write_file_in(ctx, path, req, preimage_dir, &ctx.store)
 }
-/// `write_file` on the core `sql` names (see [`render_in`]).
+/// `write_file` on the SQL store core under `dir` (see [`render_in`]).
 pub(crate) fn write_file_in(
     ctx: &Context,
     path: &Path,
     req: &RenderRequest,
     preimage_dir: &Path,
-    sql: Option<&Path>,
+    dir: &Path,
 ) -> Result<Answer, Failure> {
     crate::refuse_read_only(ctx)?;
     let _lock = writer_lock(path)?;
@@ -867,7 +852,7 @@ pub(crate) fn write_file_in(
     if found.iter().any(|b| b.start > block.start && b.start < end) {
         return Err(Refusal::new("render_block_ambiguous").into());
     }
-    let answer = plain(render_in(ctx, req, sql)?)?;
+    let answer = plain(render_in(ctx, req, dir)?)?;
     let markdown = answer["markdown"]
         .as_str()
         .ok_or(crate::internal!("render_answer_invalid"))?;
@@ -978,18 +963,7 @@ fn check_view_names_against(file: &Path, set: &ont_core::schema::SchemaSet) -> R
     Ok(())
 }
 
-/// The schema command's ordinary checks cover one domain; check view names
-/// against installed domains too, without changing the schema operation API.
-pub(crate) fn check_view_names(ctx: &Context, file: &Path) -> Result<(), Failure> {
-    if !ctx.store.exists() {
-        return Ok(());
-    }
-    let mut store = open_store(&ctx.store, false)?;
-    let set = st!(store.schema_set());
-    check_view_names_against(file, set)
-}
-
-/// [`check_view_names`] against an `ont-sql` store directory.
+/// [`check_view_names_against`] against an `ont-sql` store directory.
 pub(crate) fn check_view_names_sql(file: &Path, dir: &Path) -> Result<(), Failure> {
     if !dir.exists() {
         return Ok(());

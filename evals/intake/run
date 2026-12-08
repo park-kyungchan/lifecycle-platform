@@ -44,7 +44,7 @@ def load_routing():
 
 R = load_routing()
 JOBS = 2  # sessions at a time; each has its own store
-STORE_AT = "/var/lib/ontology-platform/ont"  # where the host's store is: the scratch store is bound here
+STORE_AT = "/var/lib/ontology-platform/ont/v2"  # where the host's store is: the scratch store is bound here
 # What the unit hides beyond the routing suite's deny list; each existing path is its own InaccessiblePaths=.
 HIDDEN = ["~/.config/gh", "~/.git-credentials", "~/.netrc", "~/.ssh", "/etc/agent-platform/credentials",
           "/etc/agent-platform/ci", "/run/user", "/run/docker.sock", "/run/containerd/containerd.sock",
@@ -147,7 +147,7 @@ def load_cases(extra):
 
 def ont(store, args, body=None, now=None):
     """The `result` of one engine call on the scratch store, or None. Every call names the store."""
-    cmd = [shutil.which("ont") or "ont", "--store", os.path.join(store, "ontology.sqlite")]
+    cmd = [shutil.which("ont") or "ont", "--store", store]
     cmd += ["--now", str(now)] if now else []
     env = {k: v for k, v in os.environ.items() if not k.startswith("ONT_")}  # the caller's identity is not the seed's
     try:
@@ -161,6 +161,7 @@ def ont(store, args, body=None, now=None):
 
 def build_store(store, seed):
     """The schema of this tree installed into an empty store, and the seed: none, an intent drafted, or confirmed."""
+    os.makedirs(store, mode=0o700, exist_ok=True)
     if ont(store, ["schema", "install", SCHEMA]) is None:
         return False
     # The roles file beside the store (engine action.md R113): this process's uid may act as every role of the grants;

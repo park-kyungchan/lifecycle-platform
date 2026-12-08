@@ -117,7 +117,7 @@ impl T {
         T { root }
     }
     fn store(&self) -> PathBuf {
-        self.root.join("p").join("store.sqlite")
+        self.root.join("p")
     }
     fn dir(&self) -> PathBuf {
         self.root.join("s")
@@ -168,16 +168,19 @@ impl T {
             .unwrap();
     }
     fn task_present(&self) {
-        ont_store::Store::open_schema_existing_writable(&self.store())
+        let id: Id = serde_json::from_value(task_id()).unwrap();
+        ont_sql::Store::open(&self.store())
             .unwrap()
-            .append_schema(
-                &[ont_store::Append {
-                    id: serde_json::from_value(task_id()).unwrap(),
+            .write("work", |w| {
+                w.append(&ont_sql::Edit {
+                    object_type: id.object_type.clone(),
+                    key: id.native_key.clone(),
                     scope: Scope::domain(ns(), "work", BTreeMap::new()).unwrap(),
                     observation: task_observation(),
-                }],
-                15,
-            )
+                    ingested_at: 15,
+                })
+                .map(|_| ())
+            })
             .unwrap();
     }
     fn outcome(&self, sql: bool, args: &[&str], body: &Value) -> ont::Outcome {
@@ -324,14 +327,11 @@ fn action_batch_takes_sql_store_only() {
     assert_eq!(batch["stdin_json"], true);
     let t = setup();
     let body = json!({"request_id":"b-1","actions":[tag("a", "i-1")]});
-    // Without `--sql-store`.
+    // With `--store` pointing at an empty ont-sql dir (schema not installed), refuses unknown_action.
     let out = t.outcome(false, &["action", "batch"], &body);
     let v: Value = serde_json::from_str(out.stdout.trim()).unwrap();
     assert_eq!(out.code, 2, "{v}");
-    assert_eq!(v["code"], "invalid_argument");
-    assert_eq!(v["field"], "--sql-store");
-    assert_eq!(v["rule"], "action batch takes --sql-store DIR");
-    assert!(!t.store().exists());
+    assert_eq!(v["code"], "unknown_action");
     // With `--store` too.
     let args: Vec<String> = [
         "--store",

@@ -1,11 +1,8 @@
-//! Actions: list, validate and apply. Apply is the one write path for
-//! Ontology-owned types: grant check, parameter typing, expected-head
-//! check, criteria, observations and the `action_log` row in ONE
-//! IMMEDIATE transaction, then the `edits.jsonl` append after commit.
+//! Actions: list, validate, apply and batch over `ont-sql`.
 use crate::principal::{
     EngineIdentity, GrantView, Principal, RoleResolver, not_granted, role_checked,
 };
-use crate::refusal::{open_store, st, store_err};
+use crate::store_types::{ActionLogEntry, Append, HeadAccess, SchemaHead};
 use crate::{Answer, Context, Failure, Refusal, internal, sha256_hex};
 use ont_core::schema::{
     ActionRule, ActionType, Condition, Criterion, FunctionCall, FunctionDef, FunctionKind, Owner,
@@ -14,72 +11,12 @@ use ont_core::schema::{
 use ont_core::{
     Change, Coverage, Id, Knowledge, Lineage, Object, Observation, Query, Response, Scope,
 };
-use ont_store::Append;
-use ont_store::schema_mode::{ActionLogEntry, HeadAccess, SchemaHead};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-pub use ont_store::NEVER_STALE as FRESH_UNTIL_MAX;
-
-thread_local! {
-    #[doc(hidden)]
-    pub static FAIL_AFTER_COMMIT_LOCAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-/// Test seam: simulate a crash between the commit and the edits-log
-/// append. This is the one documented test seam for that step.
-#[doc(hidden)]
-pub fn __set_fail_after_commit(v: bool) {
-    FAIL_AFTER_COMMIT_LOCAL.with(|c| c.set(v));
-}
-fn take_fail_after_commit() -> bool {
-    FAIL_AFTER_COMMIT_LOCAL.with(|c| c.replace(false))
-}
-
-thread_local! {
-    #[doc(hidden)]
-    pub static PAUSE_AFTER_COMMIT_LOCAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-#[doc(hidden)]
-pub static PAUSE_AFTER_COMMIT_ENTERED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-#[doc(hidden)]
-pub static PAUSE_AFTER_COMMIT_RELEASE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-/// Test seam: pause between the commit and the edits-log sync of an
-/// apply on this thread, until [`__release_pause_after_commit`] is called.
-#[doc(hidden)]
-pub fn __set_pause_after_commit(v: bool) {
-    PAUSE_AFTER_COMMIT_LOCAL.with(|c| c.set(v));
-}
-#[doc(hidden)]
-pub fn __pause_after_commit_entered() -> bool {
-    PAUSE_AFTER_COMMIT_ENTERED.load(std::sync::atomic::Ordering::SeqCst)
-}
-#[doc(hidden)]
-pub fn __release_pause_after_commit() {
-    PAUSE_AFTER_COMMIT_RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
-}
-#[doc(hidden)]
-pub fn __reset_pause_after_commit() {
-    PAUSE_AFTER_COMMIT_ENTERED.store(false, std::sync::atomic::Ordering::SeqCst);
-    PAUSE_AFTER_COMMIT_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
-}
-fn maybe_pause_after_commit() {
-    let armed = PAUSE_AFTER_COMMIT_LOCAL.with(|c| c.replace(false));
-    if !armed {
-        return;
-    }
-    PAUSE_AFTER_COMMIT_ENTERED.store(true, std::sync::atomic::Ordering::SeqCst);
-    for _ in 0..10_000 {
-        if PAUSE_AFTER_COMMIT_RELEASE.load(std::sync::atomic::Ordering::SeqCst) {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
-}
+pub use crate::store_types::NEVER_STALE as FRESH_UNTIL_MAX;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1929,38 +1866,6 @@ fn revision_conflict(id: &Id) -> Failure {
         .into()
 }
 
-pub fn edits_path(store: &std::path::Path) -> PathBuf {
-    match store.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.join("edits.jsonl"),
-        _ => PathBuf::from("edits.jsonl"),
-    }
-}
-pub fn log_line(seq: i64, e: &ActionLogEntry) -> String {
-    canonical_string(&json!({
-        "seq":seq,"action_id":e.action_id,"action_type":e.action_type,"domain":e.domain,
-        "schema_domain":e.schema_domain,"schema_version":e.schema_version,"actor":e.actor,
-        "submitted_at":e.submitted_at,"parameters":e.parameters,"basis":e.basis,"edits":e.edits,"outcome":e.outcome,"actor_trust":"self_reported"
-    }))
-}
-/// Whether the edits log is in step with the action log table after a
-/// write: `written`, `pending` (the committed action stands; the next
-/// write repairs the file), or `rebuilt` (a diverged file was kept aside
-/// and rewritten from the table, which always wins).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EditsLogStatus {
-    Written,
-    Pending,
-    Rebuilt,
-}
-impl EditsLogStatus {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Written => "written",
-            Self::Pending => "pending",
-            Self::Rebuilt => "rebuilt",
-        }
-    }
-}
 pub(crate) fn application_time(secs: u64) -> Result<String, Failure> {
     if secs > FRESH_UNTIL_MAX {
         return Err(Refusal::new("application_time_out_of_range").into());
@@ -1998,13 +1903,6 @@ fn uses_now(at: &ActionType) -> bool {
             .any(|cs| serde_json::to_value(cs).as_ref().is_ok_and(contains))
     })
 }
-fn utc_stamp_now() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    utc_stamp(secs)
-}
 /// `secs` as `YYYY-MM-DDTHH:MM:SSZ`.
 pub(crate) fn utc_string(secs: u64) -> String {
     let stamp = utc_stamp(secs);
@@ -2037,299 +1935,6 @@ fn utc_stamp(secs: u64) -> String {
         (tod % 3600) / 60,
         tod % 60
     )
-}
-fn fsync_dir(dir: &std::path::Path) {
-    if let Ok(f) = std::fs::File::open(dir) {
-        let _ = f.sync_all();
-    }
-}
-fn rename_aside(path: &std::path::Path, dir: &std::path::Path) -> bool {
-    let stamp = utc_stamp_now();
-    let Ok(dir_file) = std::fs::File::open(dir) else {
-        return false;
-    };
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "edits.jsonl".to_string());
-    for n in 0.. {
-        let aside = format!("edits.jsonl.diverged-{stamp}-{n}");
-        match rustix::fs::renameat_with(
-            &dir_file,
-            &file_name,
-            &dir_file,
-            &aside,
-            rustix::fs::RenameFlags::NOREPLACE,
-        ) {
-            Ok(()) => return true,
-            Err(e) if e == rustix::io::Errno::EXIST => continue,
-            Err(_) => return false,
-        }
-    }
-    false
-}
-pub fn sync_edits_file(store_path: &std::path::Path) -> EditsLogStatus {
-    sync_edits_file_with(store_path, false)
-}
-/// Compare every exported line against the authoritative table, repairing divergence.
-pub fn verify_edits_file(store_path: &std::path::Path) -> EditsLogStatus {
-    sync_edits_file_with(store_path, true)
-}
-fn sync_edits_file_with(store_path: &std::path::Path, verify: bool) -> EditsLogStatus {
-    use std::os::unix::fs::OpenOptionsExt;
-    let path = edits_path(store_path);
-    let dir = path
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."));
-    let lock_path = dir.join("edits.jsonl.lock");
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .mode(0o600)
-        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC).bits() as i32)
-        .open(&lock_path);
-    let Ok(lock) = lock else {
-        return EditsLogStatus::Pending;
-    };
-    if rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).is_err() {
-        return EditsLogStatus::Pending;
-    }
-    if verify {
-        full_sync_locked(store_path, &path, &dir)
-    } else {
-        tail_sync_locked(store_path, &path, &dir)
-    }
-}
-fn full_sync_locked(
-    store_path: &std::path::Path,
-    path: &std::path::Path,
-    dir: &std::path::Path,
-) -> EditsLogStatus {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-    // Read the committed table only after the lock is held, so the
-    // comparison never uses a snapshot taken before another writer's
-    // commit and sync.
-    let log = match ont_store::Store::open_schema_existing(store_path) {
-        Ok(mut s) => match s.action_log() {
-            Ok(l) => l,
-            Err(_) => return EditsLogStatus::Pending,
-        },
-        Err(_) => return EditsLogStatus::Pending,
-    };
-    let expected: Vec<String> = log.iter().map(|(seq, e)| log_line(*seq, e)).collect();
-    let pending = EditsLogStatus::Pending;
-    if path.symlink_metadata().is_err() {
-        let created = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(
-                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC).bits() as i32,
-            )
-            .open(path);
-        let Ok(mut f) = created else { return pending };
-        for line in &expected {
-            if f.write_all(format!("{line}\n").as_bytes()).is_err() {
-                return pending;
-            }
-        }
-        if f.sync_all().is_err() {
-            return pending;
-        }
-        fsync_dir(dir);
-        return EditsLogStatus::Written;
-    }
-    let opened = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC).bits() as i32)
-        .open(path);
-    let Ok(mut file) = opened else { return pending };
-    let Ok(meta) = file.metadata() else {
-        return pending;
-    };
-    let caller_uid = std::fs::metadata("/proc/self")
-        .map(|m| m.uid())
-        .unwrap_or(u32::MAX);
-    if meta.permissions().mode() & 0o777 != 0o600 || meta.uid() != caller_uid {
-        eprintln!(
-            "warning: edits_log_pending@crates/ont/src/action.rs:{} edits.jsonl is not 0600 owned by the caller",
-            line!()
-        );
-        return pending;
-    }
-    let mut bytes = Vec::new();
-    if file.read_to_end(&mut bytes).is_err() {
-        return pending;
-    }
-    let complete_len = if bytes.ends_with(b"\n") || bytes.is_empty() {
-        bytes.len()
-    } else {
-        bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1)
-    };
-    let make_fresh = |expected: &Vec<String>| -> EditsLogStatus {
-        let created = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(
-                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC).bits() as i32,
-            )
-            .open(path);
-        let Ok(mut f) = created else {
-            return EditsLogStatus::Pending;
-        };
-        for line in expected {
-            if f.write_all(format!("{line}\n").as_bytes()).is_err() {
-                return EditsLogStatus::Pending;
-            }
-        }
-        if f.sync_all().is_err() {
-            return EditsLogStatus::Pending;
-        }
-        fsync_dir(dir);
-        EditsLogStatus::Rebuilt
-    };
-    let Ok(complete_text) = std::str::from_utf8(&bytes[..complete_len]) else {
-        if !rename_aside(path, dir) {
-            return pending;
-        }
-        return make_fresh(&expected);
-    };
-    let lines: Vec<&str> = if complete_text.is_empty() {
-        Vec::new()
-    } else {
-        complete_text[..complete_text.len() - 1]
-            .split('\n')
-            .collect()
-    };
-    if lines.len() > expected.len() || lines.iter().enumerate().any(|(i, l)| *l != expected[i]) {
-        if !rename_aside(path, dir) {
-            return pending;
-        }
-        return make_fresh(&expected);
-    }
-    if complete_len < bytes.len() && file.set_len(complete_len as u64).is_err() {
-        return pending;
-    }
-    if file.seek(SeekFrom::End(0)).is_err() {
-        return pending;
-    }
-    for line in &expected[lines.len()..] {
-        if file.write_all(format!("{line}\n").as_bytes()).is_err() {
-            return pending;
-        }
-    }
-    if file.sync_all().is_err() {
-        return pending;
-    }
-    EditsLogStatus::Written
-}
-/// Return the start and bytes (without newline) of the last complete line.
-fn last_complete_line(
-    file: &mut std::fs::File,
-    len: u64,
-) -> std::io::Result<Option<(u64, Vec<u8>)>> {
-    let mut window = 65_536u64;
-    loop {
-        let start = len.saturating_sub(window);
-        file.seek(SeekFrom::Start(start))?;
-        let mut bytes = Vec::new();
-        file.take(len - start).read_to_end(&mut bytes)?;
-        if let Some(end) = bytes.iter().rposition(|b| *b == b'\n') {
-            if let Some(previous) = bytes[..end].iter().rposition(|b| *b == b'\n') {
-                return Ok(Some((
-                    start + previous as u64 + 1,
-                    bytes[previous + 1..end].to_vec(),
-                )));
-            }
-            if start == 0 {
-                return Ok(Some((0, bytes[..end].to_vec())));
-            }
-        } else if start == 0 {
-            return Ok(None);
-        }
-        window = window.saturating_mul(4);
-    }
-}
-fn tail_sync_locked(
-    store_path: &std::path::Path,
-    path: &std::path::Path,
-    dir: &std::path::Path,
-) -> EditsLogStatus {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-    if path.symlink_metadata().is_err() {
-        return full_sync_locked(store_path, path, dir);
-    }
-    let Ok(mut file) = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC).bits() as i32)
-        .open(path)
-    else {
-        return EditsLogStatus::Pending;
-    };
-    let Ok(meta) = file.metadata() else {
-        return EditsLogStatus::Pending;
-    };
-    let caller_uid = std::fs::metadata("/proc/self")
-        .map(|m| m.uid())
-        .unwrap_or(u32::MAX);
-    if meta.permissions().mode() & 0o777 != 0o600 || meta.uid() != caller_uid {
-        eprintln!(
-            "warning: edits_log_pending@crates/ont/src/action.rs:{} edits.jsonl is not 0600 owned by the caller",
-            line!()
-        );
-        return EditsLogStatus::Pending;
-    }
-    if meta.len() == 0 {
-        return full_sync_locked(store_path, path, dir);
-    }
-    let tail = match last_complete_line(&mut file, meta.len()) {
-        Ok(Some(tail)) => tail,
-        Ok(None) => return full_sync_locked(store_path, path, dir),
-        Err(_) => return EditsLogStatus::Pending,
-    };
-    let seq = std::str::from_utf8(&tail.1)
-        .ok()
-        .and_then(|line| serde_json::from_str::<Value>(line).ok())
-        .and_then(|value| value.as_object()?.get("seq")?.as_i64());
-    let Some(seq) = seq else {
-        return full_sync_locked(store_path, path, dir);
-    };
-    // The caller holds the flock before opening the table, including on retries.
-    let log = match ont_store::Store::open_schema_existing(store_path) {
-        Ok(mut store) => match store.action_log_from(seq) {
-            Ok(log) => log,
-            Err(_) => return EditsLogStatus::Pending,
-        },
-        Err(_) => return EditsLogStatus::Pending,
-    };
-    if log.first().is_none_or(|(row_seq, entry)| {
-        *row_seq != seq || log_line(*row_seq, entry).as_bytes() != tail.1
-    }) {
-        return full_sync_locked(store_path, path, dir);
-    }
-    let complete_len = tail.0 + tail.1.len() as u64 + 1;
-    if complete_len < meta.len() && file.set_len(complete_len).is_err() {
-        return EditsLogStatus::Pending;
-    }
-    if file.seek(SeekFrom::End(0)).is_err() {
-        return EditsLogStatus::Pending;
-    }
-    for (seq, entry) in &log[1..] {
-        if file
-            .write_all(format!("{}\n", log_line(*seq, entry)).as_bytes())
-            .is_err()
-        {
-            return EditsLogStatus::Pending;
-        }
-    }
-    if file.sync_all().is_err() {
-        return EditsLogStatus::Pending;
-    }
-    EditsLogStatus::Written
 }
 fn pins_for(set: &SchemaSet, domain: &str) -> BTreeMap<String, ont_core::schema::SchemaPin> {
     set.pin(domain)
@@ -2428,82 +2033,6 @@ pub(crate) trait SnapshotSource {
         limit: usize,
         after: Option<&Id>,
     ) -> Result<Vec<HeadAccess>, Failure>;
-}
-impl SnapshotSource for ont_store::Store {
-    fn fetch_access(&mut self, id: &Id) -> Result<Option<HeadAccess>, Failure> {
-        self.head_access(id).map_err(store_err)
-    }
-    fn fetch_head(&mut self, access: &HeadAccess) -> Result<Option<SchemaHead>, Failure> {
-        self.head_after_access(access).map_err(store_err)
-    }
-    fn fetch_linked(
-        &mut self,
-        ty: &str,
-        via: &str,
-        target: &Id,
-        scopes: &[Scope],
-        now: u64,
-        limit: usize,
-        after: Option<&Id>,
-    ) -> Result<Vec<HeadAccess>, Failure> {
-        let condition = ont_store::schema_mode::CandidateCondition {
-            property: via.into(),
-            values: vec![
-                serde_json::to_value(target).map_err(|_| Refusal::new("invalid_request"))?,
-            ],
-            used: BTreeSet::new(),
-            // linked already answers not linked when the backing field has no value.
-            absent: false,
-        };
-        self.candidate_access(ty, Some(&condition), now, limit, after, scopes)
-            .map_err(store_err)
-    }
-    fn fetch_scan(
-        &mut self,
-        ty: &str,
-        limit: usize,
-        after: Option<&Id>,
-    ) -> Result<Vec<HeadAccess>, Failure> {
-        self.scan_head_access(ty, limit, after).map_err(store_err)
-    }
-}
-impl SnapshotSource for ont_store::schema_mode::SchemaWrite<'_> {
-    fn fetch_access(&mut self, id: &Id) -> Result<Option<HeadAccess>, Failure> {
-        self.head_access(id).map_err(store_err)
-    }
-    fn fetch_head(&mut self, access: &HeadAccess) -> Result<Option<SchemaHead>, Failure> {
-        self.head_after_access(access).map_err(store_err)
-    }
-    fn fetch_linked(
-        &mut self,
-        ty: &str,
-        via: &str,
-        target: &Id,
-        scopes: &[Scope],
-        now: u64,
-        limit: usize,
-        after: Option<&Id>,
-    ) -> Result<Vec<HeadAccess>, Failure> {
-        let condition = ont_store::schema_mode::CandidateCondition {
-            property: via.into(),
-            values: vec![
-                serde_json::to_value(target).map_err(|_| Refusal::new("invalid_request"))?,
-            ],
-            used: BTreeSet::new(),
-            // linked already answers not linked when the backing field has no value.
-            absent: false,
-        };
-        self.candidate_access(ty, Some(&condition), now, limit, after, scopes)
-            .map_err(store_err)
-    }
-    fn fetch_scan(
-        &mut self,
-        ty: &str,
-        limit: usize,
-        after: Option<&Id>,
-    ) -> Result<Vec<HeadAccess>, Failure> {
-        self.scan_head_access(ty, limit, after).map_err(store_err)
-    }
 }
 /// The reads of a validation: the snapshot's sources and the number of
 /// applied actions an action id is allocated from.
@@ -2669,37 +2198,6 @@ pub(crate) trait ActionTx: ActionSource {
         let _ = entries;
     }
     fn log_action(&mut self, entry: &ActionLogEntry) -> Result<(), Failure>;
-}
-impl ActionSource for ont_store::Store {
-    fn action_count(&mut self) -> Result<usize, Failure> {
-        ont_store::Store::action_count(self).map_err(store_err)
-    }
-}
-impl ActionSource for ont_store::schema_mode::SchemaWrite<'_> {
-    fn action_count(&mut self) -> Result<usize, Failure> {
-        ont_store::schema_mode::SchemaWrite::action_count(self).map_err(store_err)
-    }
-}
-impl ActionTx for ont_store::schema_mode::SchemaWrite<'_> {
-    fn schema_set(&self) -> &SchemaSet {
-        ont_store::schema_mode::SchemaWrite::schema_set(self)
-    }
-    fn admit_domain(&self, _domain: &str) -> Result<(), Failure> {
-        Ok(())
-    }
-    fn find_action(&mut self, action_id: &str) -> Result<Option<ActionLogEntry>, Failure> {
-        ont_store::schema_mode::SchemaWrite::find_action(self, action_id)
-            .map(|found| found.map(|(_, entry)| entry))
-            .map_err(store_err)
-    }
-    fn append(&mut self, item: &Append) -> Result<(), Failure> {
-        ont_store::schema_mode::SchemaWrite::append(self, item).map_err(store_err)
-    }
-    fn log_action(&mut self, entry: &ActionLogEntry) -> Result<(), Failure> {
-        ont_store::schema_mode::SchemaWrite::log_action(self, entry)
-            .map(|_| ())
-            .map_err(store_err)
-    }
 }
 // All payload fetches pass here after metadata-only native admission. Filtered
 // heads never enter the snapshot or its bound. Occupancy retains no payload.
@@ -3025,11 +2523,7 @@ fn augment_planner(
     Ok(())
 }
 pub fn list_actions(ctx: &Context, req: &ListActionsRequest) -> Result<Answer, Failure> {
-    let mut store = open_store(&ctx.store, false)?;
-    let set = st!(store.schema_set()).clone();
-    let principal = Principal::bind(&set)?;
-    refuse_unknown_domain(&set, req)?;
-    list_actions_bound(&set, req, &principal)
+    list_actions_sql(ctx, req, &ctx.store)
 }
 
 /// `action list` on the second store core (`specs/ont/read-sql.md` R37),
@@ -3236,19 +2730,7 @@ pub(crate) fn admit_action(
 }
 
 pub fn validate_action(ctx: &Context, req: &ValidateActionRequest) -> Result<Answer, Failure> {
-    // Read once, before any refusal: the one identity this call uses.
-    let identity = ctx.identity()?;
-    let mut store = open_store(&ctx.store, false)?;
-    let set = st!(store.schema_set()).clone();
-    validate_with(
-        ctx,
-        req,
-        &identity,
-        &set,
-        &ctx.store,
-        &mut store,
-        &mut FunctionCalls::default(),
-    )
+    validate_action_sql(ctx, req, &ctx.store)
 }
 
 /// The validation from the resolution of the action type on, over `source`,
@@ -3461,35 +2943,9 @@ fn records_refusal(code: &str) -> bool {
         )
 }
 
-/// Apply one action. A refusal raised after the action type was found also
-/// appends one line to `refusals.jsonl` (`specs/ont/action.md` "Refusal records"); the
-/// answer is the same whether or not the append succeeds.
+/// Apply one action on the SQL store directory `ctx.store`.
 pub fn apply_action(ctx: &Context, req: &ApplyActionRequest) -> Result<Answer, Failure> {
-    // Read once, before any refusal: the one identity this call uses, in the
-    // criteria, the log row, the `edits.jsonl` line and the refusal line.
-    let identity = ctx.identity()?;
-    crate::refuse_read_only(ctx)?;
-    let mut found: Option<(String, u64)> = None;
-    let result = apply_found(ctx, &identity, req, &mut found);
-    if let (Err(Failure::Refused(refusal)), Some((domain, version))) = (&result, found)
-        && records_refusal(refusal.code)
-    {
-        let mut line = json!({
-            "action_type":req.action_type,"actor":actor_json(ctx, &identity, &req.agent, &req.session),
-            "code":refusal.code,"domain":domain,"outcome":"refused",
-            "parameters":canonical(&req.parameters),"schema_version":version,"submitted_at":ctx.now
-        });
-        if let Some(r) = &req.request_id {
-            line["request_id"] = json!(r);
-        }
-        if refusal.code == "submission_criteria"
-            && let Some(failed) = refusal.extra.get("failed")
-        {
-            line["failed"] = failed.clone();
-        }
-        crate::log::append_refusal(&ctx.store, &canonical_string(&line));
-    }
-    result
+    apply_action_sql(ctx, req, &ctx.store)
 }
 
 /// The body of an apply inside its one transaction (`specs/ont/action.md`
@@ -3691,104 +3147,7 @@ pub(crate) fn apply_in_tx(
     })
 }
 
-fn apply_found(
-    ctx: &Context,
-    identity: &EngineIdentity,
-    req: &ApplyActionRequest,
-    found: &mut Option<(String, u64)>,
-) -> Result<Answer, Failure> {
-    if let Some(r) = &req.request_id
-        && !valid_request_id(r)
-    {
-        return Err(Refusal::input(
-            "invalid_request",
-            "/request_id",
-            "1 to 64 ASCII characters: letters, digits, '.', '_', '-'",
-        )
-        .into());
-    }
-    check_actor_bounds(ctx, &req.agent, &req.session)?;
-    check_parameters_size(&req.parameters)?;
-    let mut store = open_store(&ctx.store, true)?;
-    let set = st!(store.schema_set()).clone();
-    let (schema, at) = resolve_action_type(&set, &req.action_type, req.domain.as_deref())?;
-    let (schema, at) = (schema.clone(), at.clone());
-    *found = Some((
-        schema.domain.clone(),
-        set.pin(&schema.domain).map(|p| p.version).unwrap_or(0),
-    ));
-    // The roles file is read at most once in this call, here or in the
-    // transaction's repetition of the check.
-    let roles = RoleResolver::new(&ctx.store, &identity.principal, ctx.role.as_deref());
-    let principal = admit_action(&set, &schema, &req.action_type, &roles)?;
-    refuse_function_values(false, &at)?;
-    let revision = principal.revision()?;
-    check_create_keys(&schema, &at, &req.action_type)?;
-    check_rule_targets(&schema, &at, &req.action_type)?;
-    let params = validate_parameters(&schema, &at, &req.parameters)?;
-    let params_canon = canonical(&Value::Object(
-        params.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-    ));
-    let actor = actor_json(ctx, identity, &req.agent, &req.session);
-    let mut captured: Option<Failure> = None;
-    let mut outcome: Option<ApplyOutcome> = None;
-    let write_result = store.write(ctx.now, |tx| {
-        let tx_set = tx.schema_set().clone();
-        let mut calls = FunctionCalls::default();
-        match apply_in_tx(ctx, req, &roles, &params_canon, &actor, tx, &mut calls) {
-            Ok(o) => {
-                outcome = Some(o);
-                Ok(())
-            }
-            Err(f) => {
-                // The record names the domain and version this transaction read.
-                if let Ok((tschema, _)) =
-                    resolve_action_type(&tx_set, &req.action_type, req.domain.as_deref())
-                {
-                    *found = Some((
-                        tschema.domain.clone(),
-                        tx_set.pin(&tschema.domain).map(|p| p.version).unwrap_or(0),
-                    ));
-                }
-                captured = Some(f);
-                Err(ont_store::schema_mode::StoreRefusal::new("action_refused"))
-            }
-        }
-    });
-    if let Some(f) = captured {
-        return Err(f);
-    }
-    if let Err(e) = write_result {
-        return Err(store_err(e));
-    }
-    match outcome {
-        Some(ApplyOutcome::Already { action_id, edits }) => {
-            let edits_log = sync_edits_file(&ctx.store);
-            Ok(Answer::Enveloped {
-                pins: pins_for(&set, &schema.domain),
-                revision,
-                result: json!({"outcome":"already_applied","action_id":action_id,"edits":edits,"action_type":req.action_type,"edits_log":edits_log.as_str(),"actor_trust":"self_reported"}),
-            })
-        }
-        Some(ApplyOutcome::Applied { action_id, edits }) => {
-            if take_fail_after_commit() {
-                return Err(Failure::Internal(internal!("crash_after_commit")));
-            }
-            maybe_pause_after_commit();
-            // After the commit the action stands whatever happens to
-            // the file: a failed append is reported, never an error.
-            let edits_log = sync_edits_file(&ctx.store);
-            Ok(Answer::Enveloped {
-                pins: pins_for(&set, &schema.domain),
-                revision,
-                result: json!({"outcome":"applied","action_id":action_id,"edits":edits,"action_type":req.action_type,"edits_log":edits_log.as_str(),"actor_trust":"self_reported"}),
-            })
-        }
-        None => Err(Failure::Internal(internal!("authority_failure"))),
-    }
-}
-
-/// `action validate` on the second store core with `--sql-store DIR`
+/// `action validate` on the SQL store core under `dir`
 /// (`specs/ont/action-sql.md` R1 to R3, R17 to R19): the present core's
 /// validation over one snapshot a domain file, the roles file
 /// `DIR/roles.json`; a refusal an apply records is a refused row.
@@ -4329,55 +3688,7 @@ fn batch_found_sql(
 mod tests {
     use super::*;
     use ont_core::schema::{ActionRule, Schema};
-
-    fn check_tail(bytes: &[u8], expected: Option<(u64, Vec<u8>)>) {
-        let path = std::env::temp_dir().join(format!(
-            "ont-tail-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .read(true)
-            .write(true)
-            .open(&path)
-            .unwrap();
-        std::fs::remove_file(path).unwrap();
-        file.write_all(bytes).unwrap();
-        let actual = last_complete_line(&mut file, bytes.len() as u64).unwrap();
-        assert_eq!(
-            actual.as_ref().map(|(offset, line)| (*offset, line.len())),
-            expected
-                .as_ref()
-                .map(|(offset, line)| (*offset, line.len()))
-        );
-        assert_eq!(actual, expected);
-    }
-    #[test]
-    fn last_complete_line_long_line() {
-        let mut bytes = b"first\n".to_vec();
-        bytes.extend(vec![b'x'; 200_000]);
-        bytes.push(b'\n');
-        check_tail(&bytes, Some((6, vec![b'x'; 200_000])));
-    }
-    #[test]
-    fn last_complete_line_no_newline() {
-        check_tail(&vec![b'x'; 200_000], None);
-    }
-    #[test]
-    fn last_complete_line_incomplete_fragment() {
-        check_tail(b"first\nlast\nfragment", Some((6, b"last".to_vec())));
-        let mut bytes = b"first\nlast\n".to_vec();
-        bytes.extend(vec![b'x'; 200_000]);
-        check_tail(&bytes, Some((6, b"last".to_vec())));
-    }
-    #[test]
-    fn last_complete_line_empty() {
-        check_tail(b"", None);
-    }
+    use std::path::PathBuf;
 
     struct CountingSource {
         access: Option<HeadAccess>,

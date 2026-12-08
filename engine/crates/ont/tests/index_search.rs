@@ -6,54 +6,17 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// The store core a test runs on: every test that runs `index` runs on the
-/// present core, then on the second (`specs/ont/index.md` R47).
+/// The store core (`ont-sql`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Core {
-    Present,
     Sql,
 }
-thread_local! {
-    static CORE: std::cell::Cell<Core> = const { std::cell::Cell::new(Core::Present) };
-}
-/// The core of the running test.
-fn core() -> Core {
-    CORE.with(std::cell::Cell::get)
-}
-/// Run `body` on the present core, then on the second: [`Temp::new`] makes
-/// the test's directory for that core and [`core_args`] gives
-/// `--sql-store <temp>/sql` for `--store <temp>/store.sqlite`.
 fn on_both_cores(mut body: impl FnMut(Core)) {
-    for core in [Core::Present, Core::Sql] {
-        CORE.with(|c| c.set(core));
-        body(core);
-    }
-    CORE.with(|c| c.set(Core::Present));
+    body(Core::Sql);
 }
-/// The arguments for the running core. On the second core `--store P` is
-/// `--sql-store DIR`, DIR the `sql` directory beside a `store.sqlite` (any
-/// other P as given), except for `schema check`, which takes no
-/// `--sql-store`; `schema install` goes through [`install_file`].
+/// Normalize test arguments for `ont-sql`.
 fn core_args(args: &[&str]) -> Vec<String> {
-    let mut args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    let check = args.windows(2).any(|w| w[0] == "schema" && w[1] == "check");
-    if core() == Core::Sql && !check {
-        assert!(
-            !args
-                .windows(2)
-                .any(|w| w[0] == "schema" && w[1] == "install"),
-            "schema install on the second core goes through install_file"
-        );
-        if let Some(i) = args.iter().position(|a| a == "--store") {
-            let store = args[i + 1].clone();
-            args[i] = "--sql-store".into();
-            args[i + 1] = match store.strip_suffix("/store.sqlite") {
-                Some(dir) => format!("{dir}/sql"),
-                None => store,
-            };
-        }
-    }
-    args
+    args.iter().map(|s| s.to_string()).collect()
 }
 
 struct Temp(PathBuf);
@@ -70,25 +33,19 @@ impl Temp {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(dir.join("tasks")).unwrap();
-        if core() == Core::Sql {
-            std::fs::create_dir_all(dir.join("sql")).unwrap();
-        }
+        std::fs::create_dir_all(dir.join("sql")).unwrap();
         Self(dir)
     }
     fn store(&self) -> String {
-        self.0.join("store.sqlite").display().to_string()
+        self.sql().display().to_string()
     }
-    /// The second core's directory.
+    /// The SQL store directory.
     fn sql(&self) -> PathBuf {
         self.0.join("sql")
     }
-    /// The run lock of `index` on the running core (`specs/ont/index.md`
-    /// R2, R44).
+    /// The run lock of `index` (`specs/ont/index.md` R44).
     fn lock(&self) -> String {
-        match core() {
-            Core::Present => format!("{}.index.lock", self.store()),
-            Core::Sql => self.sql().join("index.lock").display().to_string(),
-        }
+        self.sql().join("index.lock").display().to_string()
     }
     fn tasks(&self) -> PathBuf {
         self.0.join("tasks")
@@ -157,25 +114,19 @@ fn install(t: &Temp, schema: &Value) {
     let (code, ans) = install_file(t, &file);
     assert_eq!(code, 0, "{ans}");
 }
-/// `schema install FILE` on the running core; on the second core the same
-/// bytes by `ont_sql::Store::install_schema`.
+/// `schema install FILE` via `ont_sql::Store::install_schema`.
 fn install_file(t: &Temp, file: &str) -> (i32, Value) {
-    match core() {
-        Core::Present => run(&["--store", &t.store(), "schema", "install", file], b""),
-        Core::Sql => {
-            let bytes = std::fs::read(file).unwrap();
-            let installed = ont_sql::Store::open(&t.sql()).unwrap().install_schema(
-                &bytes,
-                &ont_sql::Install {
-                    installed_at: 1,
-                    ..ont_sql::Install::default()
-                },
-            );
-            match installed {
-                Ok(pin) => (0, json!({"status":"ok","pin":pin})),
-                Err(e) => (2, json!({"status":"refused","code":e.code})),
-            }
-        }
+    let bytes = std::fs::read(file).unwrap();
+    let installed = ont_sql::Store::open(&t.sql()).unwrap().install_schema(
+        &bytes,
+        &ont_sql::Install {
+            installed_at: 1,
+            ..ont_sql::Install::default()
+        },
+    );
+    match installed {
+        Ok(pin) => (0, json!({"status":"ok","pin":pin})),
+        Err(e) => (2, json!({"status":"refused","code":e.code})),
     }
 }
 fn index(t: &Temp, now: u64, extra: &[&str]) -> (i32, Value) {
@@ -687,7 +638,7 @@ fn continuation_over_two_pages() {
 fn scan_limit_is_ten_thousand_heads() {
     // spec: specs/ont/read.md#R6
     // spec: specs/ont/read.md#R30
-    use ont_core::{Coverage, Id, Knowledge, Lineage, Namespace, Observation, Scope};
+    use ont_core::{Coverage, Knowledge, Lineage, Namespace, Observation, Scope};
     use std::collections::BTreeMap;
     let t = Temp::new();
     install(&t, &schema(&t));
@@ -695,17 +646,14 @@ fn scan_limit_is_ten_thousand_heads() {
         instance: "vps://palantirkc".into(),
         account: "root".into(),
     };
-    let mut store = ont_store::Store::open_schema(Path::new(&t.store())).unwrap();
+    let mut store = ont_sql::Store::open(&t.sql()).unwrap();
     let mut put = |from: usize, to: usize, text: &str| {
         store
-            .write(1, |tx| {
+            .write("work", |w| {
                 for i in from..to {
-                    tx.append(&ont_store::Append {
-                        id: Id {
-                            object_type: "note".into(),
-                            namespace: ns.clone(),
-                            native_key: format!("n{i:06}"),
-                        },
+                    w.append(&ont_sql::Edit {
+                        object_type: "note".into(),
+                        key: format!("n{i:06}"),
                         scope: Scope::domain(ns.clone(), "work", BTreeMap::new()).unwrap(),
                         observation: Observation {
                             revision: "r0@1".into(),
@@ -724,6 +672,7 @@ fn scan_limit_is_ten_thousand_heads() {
                                 pointer: String::new(),
                             },
                         },
+                        ingested_at: 1,
                     })?;
                 }
                 Ok(())
@@ -738,13 +687,10 @@ fn scan_limit_is_ten_thousand_heads() {
     assert_eq!(ans["result"]["basis"]["scanned"], 10_000);
     // One head more: the request is refused.
     store
-        .write(1, |tx| {
-            tx.append(&ont_store::Append {
-                id: Id {
-                    object_type: "note".into(),
-                    namespace: ns.clone(),
-                    native_key: "n999999".into(),
-                },
+        .write("work", |w| {
+            w.append(&ont_sql::Edit {
+                object_type: "note".into(),
+                key: "n999999".into(),
                 scope: Scope::domain(ns.clone(), "work", BTreeMap::new()).unwrap(),
                 observation: Observation {
                     revision: "r0@1".into(),
@@ -760,7 +706,9 @@ fn scan_limit_is_ten_thousand_heads() {
                         pointer: String::new(),
                     },
                 },
+                ingested_at: 1,
             })
+            .map(|_| ())
         })
         .unwrap();
     drop(store);
@@ -802,7 +750,7 @@ fn types_outside_the_grants_look_absent() {
 
 #[test]
 fn refusal_codes_of_index_and_search() {
-    on_both_cores(|core| {
+    on_both_cores(|_core| {
         let t = Temp::new();
         t.task("a", "# a\nCount: 4\n");
         install(&t, &schema(&t));
@@ -816,14 +764,10 @@ fn refusal_codes_of_index_and_search() {
         expect(b"not json", "invalid_request");
         expect(br#"{"object_type":"task","bogus":1}"#, "invalid_request");
         expect(br#"{"op":"get","object_type":"task"}"#, "invalid_request");
-        if core == Core::Present {
-            expect(br#"{"object_type":"task","limit":0}"#, "invalid_request");
-        } else {
-            // `read-sql.md` R10: search on the second core accepts `limit: 0`.
-            let (code, ans) = code_of(br#"{"object_type":"task","limit":0}"#);
-            assert_eq!((code, ans["status"].as_str()), (0, Some("ok")), "{ans}");
-            assert_eq!(ans["result"]["objects"], json!([]));
-        }
+        // `read-sql.md` R10: search accepts `limit: 0`.
+        let (code, ans) = code_of(br#"{"object_type":"task","limit":0}"#);
+        assert_eq!((code, ans["status"].as_str()), (0, Some("ok")), "{ans}");
+        assert_eq!(ans["result"]["objects"], json!([]));
         expect(br#"{"object_type":"task","limit":1001}"#, "limit_too_large");
         let leaves = vec![json!({"eq":["count",1]}); 65];
         expect(
@@ -897,28 +841,16 @@ fn refusal_codes_of_index_and_search() {
             );
             assert!(!Path::new(&missing).exists());
         }
-        // Index opens a store that cannot be created: an empty file stays empty.
-        // On the second core: an empty domain file in a directory of its own.
+        // An empty domain file in a directory of its own fails as store_failure and stays empty.
         let empty = t.file("empty.sqlite", b"");
         let empty_dir = t.0.join("empty");
-        let args: Vec<String> = match core {
-            Core::Present => ["--store", &empty, "index"]
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
-            Core::Sql => {
-                std::fs::create_dir(&empty_dir).unwrap();
-                std::fs::rename(&empty, empty_dir.join("work.sqlite")).unwrap();
-                ["--sql-store", &empty_dir.display().to_string(), "index"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect()
-            }
-        };
-        let empty = match core {
-            Core::Present => empty,
-            Core::Sql => empty_dir.join("work.sqlite").display().to_string(),
-        };
+        std::fs::create_dir(&empty_dir).unwrap();
+        std::fs::rename(&empty, empty_dir.join("work.sqlite")).unwrap();
+        let args: Vec<String> = ["--sql-store", &empty_dir.display().to_string(), "index"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let empty = empty_dir.join("work.sqlite").display().to_string();
         let out = ont::run(&args, &b""[..], 0, 0);
         assert_eq!(out.code, 1);
         assert!(out.stderr.starts_with("store_failure@"), "{}", out.stderr);
@@ -1105,7 +1037,7 @@ fn backup_keeps_three_and_reports_no_retention_failure() {
         assert_eq!(ans["result"]["retention_failure"], Value::Null);
         assert_eq!(ans["authorization_revision"], 1);
     }
-    let dir = t.0.join("backup");
+    let dir = t.sql().join("backup");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
 }
 
@@ -1918,16 +1850,9 @@ fn command(t: &Temp, now: u64, name: &str, request: Value) -> Value {
     ans["result"].clone()
 }
 fn observation_count(t: &Temp) -> u64 {
-    match core() {
-        Core::Present => rusqlite::Connection::open(t.store())
-            .unwrap()
-            .query_row("SELECT COUNT(*) FROM observations", [], |r| r.get(0))
-            .unwrap(),
-        // The second core's observations are the history rows of the domain file.
-        Core::Sql => sql_file(t)
-            .query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))
-            .unwrap(),
-    }
+    sql_file(t)
+        .query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))
+        .unwrap()
 }
 /// The second core's file of domain `work`, read-only.
 fn sql_file(t: &Temp) -> rusqlite::Connection {
@@ -2020,7 +1945,7 @@ fn unchanged_file_renews_without_revision() {
 fn near_bound_renewal_fails_one_source_only() {
     // spec: specs/ont/read.md#R12
     // spec: specs/ont/read.md#R15
-    on_both_cores(|core| {
+    on_both_cores(|_core| {
         let t = Temp::new();
         t.task("good", "# good\nOwner: x\n");
         let bad = t.0.join("bad");
@@ -2065,17 +1990,10 @@ fn near_bound_renewal_fails_one_source_only() {
         let (code, ans) = index(&t, 10, &[]);
         assert_eq!(code, 0, "{ans}");
         let rows = || -> Vec<Vec<rusqlite::types::Value>> {
-            let (db, sql) = match core {
-                Core::Present => (
-                    rusqlite::Connection::open(t.store()).unwrap(),
-                    "SELECT * FROM observations WHERE object_type='bounded' ORDER BY native_key,ordinal",
-                ),
-                Core::Sql => (
-                    sql_file(&t),
-                    "SELECT * FROM history WHERE type='bounded' ORDER BY key,sequence",
-                ),
-            };
-            let mut stmt = db.prepare(sql).unwrap();
+            let db = sql_file(&t);
+            let mut stmt = db
+                .prepare("SELECT * FROM history WHERE type='bounded' ORDER BY key,sequence")
+                .unwrap();
             let columns = stmt.column_count();
             stmt.query_map([], |r| (0..columns).map(|i| r.get(i)).collect())
                 .unwrap()
@@ -2088,27 +2006,11 @@ fn near_bound_renewal_fails_one_source_only() {
             id.object_type = "bounded".into();
             id
         };
-        match core {
-            Core::Present => {
-                let mut store =
-                    ont_store::Store::open_schema_existing_writable(Path::new(&t.store())).unwrap();
-                let head = store.head(&bounded_id("z")).unwrap().unwrap();
-                assert_eq!(
-                    ont_core::observation_payload(&head.head.observation)
-                        .unwrap()
-                        .len(),
-                    ont_core::MAX_OBSERVATION_BYTES - 2
-                );
-                drop(store);
-            }
-            Core::Sql => {
-                let (observation, _, _) = sql_head(&t, "bounded", "z");
-                assert_eq!(
-                    ont_core::observation_payload(&observation).unwrap().len(),
-                    ont_core::MAX_OBSERVATION_BYTES - 2
-                );
-            }
-        }
+        let (observation, _, _) = sql_head(&t, "bounded", "z");
+        assert_eq!(
+            ont_core::observation_payload(&observation).unwrap().len(),
+            ont_core::MAX_OBSERVATION_BYTES - 2
+        );
         for now in [100_000, 200_000] {
             let (code, ans) = index(&t, now, &[]);
             assert_eq!(code, 2, "{ans}");
@@ -2153,7 +2055,7 @@ fn near_bound_renewal_fails_one_source_only() {
 #[test]
 fn changed_bytes_coverage_or_pin_still_refresh() {
     // spec: specs/ont/index.md#R28
-    on_both_cores(|core| {
+    on_both_cores(|_core| {
         for cause in ["bytes", "coverage", "pin"] {
             let t = Temp::new();
             t.task("a", "# a\nOwner: x\n");
@@ -2175,33 +2077,12 @@ fn changed_bytes_coverage_or_pin_still_refresh() {
                     s["version"] = json!(2);
                     install(&t, &s);
                 }
-                _ if core == Core::Sql => sql_append(&t, "a", 20, |obs| {
+                _ => sql_append(&t, "a", 20, |obs| {
                     obs.supersedes = Some(obs.revision.clone());
                     obs.revision = "r1@20".into();
                     obs.change = ont_core::Change::Refresh;
                     obs.coverage = ont_core::Coverage::Partial;
                 }),
-                _ => {
-                    let mut store =
-                        ont_store::Store::open_schema_existing_writable(Path::new(&t.store()))
-                            .unwrap();
-                    let head = store.head(&task_id("a")).unwrap().unwrap();
-                    let mut obs = head.head.observation;
-                    obs.supersedes = Some(obs.revision.clone());
-                    obs.revision = "r1@20".into();
-                    obs.change = ont_core::Change::Refresh;
-                    obs.coverage = ont_core::Coverage::Partial;
-                    store
-                        .append_schema(
-                            &[ont_store::Append {
-                                id: head.id,
-                                scope: head.scope,
-                                observation: obs,
-                            }],
-                            20,
-                        )
-                        .unwrap();
-                }
             }
             // The head is still fresh: changes must refresh even before expiry.
             let (code, ans) = index(&t, 30, &[]);
@@ -2212,18 +2093,10 @@ fn changed_bytes_coverage_or_pin_still_refresh() {
                 "{cause}: {ans}"
             );
             assert_eq!(first_source(&ans)["renewed"], 0, "{cause}");
-            if core == Core::Sql {
-                let (observation, pin, latest) = sql_head(&t, "task", "a");
-                assert_eq!(observation.revision, expected_revision, "{cause}");
-                assert_eq!(observation.coverage, ont_core::Coverage::Complete);
-                assert_eq!(pin, latest);
-                continue;
-            }
-            let mut store = ont_store::Store::open_schema_existing(Path::new(&t.store())).unwrap();
-            let head = store.head(&task_id("a")).unwrap().unwrap();
-            assert_eq!(head.head.observation.revision, expected_revision, "{cause}");
-            assert_eq!(head.head.observation.coverage, ont_core::Coverage::Complete);
-            assert_eq!(head.schema_pin, store.schema_pins().unwrap()["work"]);
+            let (observation, pin, latest) = sql_head(&t, "task", "a");
+            assert_eq!(observation.revision, expected_revision, "{cause}");
+            assert_eq!(observation.coverage, ont_core::Coverage::Complete);
+            assert_eq!(pin, latest);
         }
     });
 }
@@ -2265,7 +2138,7 @@ fn stale_reads_follow_renewal() {
 #[test]
 fn renewal_equals_refresh_for_readers() {
     // spec: specs/ont/index.md#R30
-    on_both_cores(|core| {
+    on_both_cores(|_core| {
         let renewed = Temp::new();
         let refreshed = Temp::new();
         renewed.task("a", "# a\nOwner: x\nNext: a\n");
@@ -2281,38 +2154,13 @@ fn renewal_equals_refresh_for_readers() {
         }
         assert_eq!(index(&renewed, 5000, &[]).0, 0);
         // Direct append forces the old refresh path without a production switch.
-        match core {
-            Core::Present => {
-                let mut store =
-                    ont_store::Store::open_schema_existing_writable(Path::new(&refreshed.store()))
-                        .unwrap();
-                let head = store.head(&task_id("a")).unwrap().unwrap();
-                let mut obs = head.head.observation;
-                obs.supersedes = Some(obs.revision.clone());
-                obs.revision = "r1@5000".into();
-                obs.change = ont_core::Change::Refresh;
-                obs.observed_at = 5000;
-                obs.fresh_until = 8600;
-                store
-                    .append_schema(
-                        &[ont_store::Append {
-                            id: head.id,
-                            scope: head.scope,
-                            observation: obs,
-                        }],
-                        5000,
-                    )
-                    .unwrap();
-                drop(store);
-            }
-            Core::Sql => sql_append(&refreshed, "a", 5000, |obs| {
-                obs.supersedes = Some(obs.revision.clone());
-                obs.revision = "r1@5000".into();
-                obs.change = ont_core::Change::Refresh;
-                obs.observed_at = 5000;
-                obs.fresh_until = 8600;
-            }),
-        }
+        sql_append(&refreshed, "a", 5000, |obs| {
+            obs.supersedes = Some(obs.revision.clone());
+            obs.revision = "r1@5000".into();
+            obs.change = ont_core::Change::Refresh;
+            obs.observed_at = 5000;
+            obs.fresh_until = 8600;
+        });
         fn normalize(v: &mut Value) {
             match v {
                 Value::Object(map) => {

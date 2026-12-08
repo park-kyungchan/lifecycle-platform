@@ -15,13 +15,13 @@ impl Temp {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir(&p).unwrap();
+        std::fs::create_dir_all(p.join("sql")).unwrap();
         Self(p)
     }
     fn call(&self, cmd: &[&str], body: Value) -> Value {
         let mut args = vec![
             "--store".to_string(),
-            self.0.join("store.sqlite").display().to_string(),
+            self.0.join("sql").display().to_string(),
             "--now".into(),
             "1000".into(),
         ];
@@ -39,24 +39,20 @@ impl Temp {
         self.call(&["schema", "check", &self.file(s)], json!({}))
     }
     fn install(&self, s: &Value) {
-        let a = self.call(&["schema", "install", &self.file(s)], json!({}));
+        let a = self.call(
+            &["schema", "install", &self.file(s), "--accepted-by", "req-1"],
+            json!({}),
+        );
         assert_eq!(a["status"], "ok", "{a}");
     }
     fn planted(&self, s: &Value) {
         self.install(&schema());
         let bytes = s.to_string().into_bytes();
         let sha = format!("{:x}", Sha256::digest(&bytes));
-        let db = rusqlite::Connection::open(self.0.join("store.sqlite")).unwrap();
+        let db = rusqlite::Connection::open(self.0.join("sql/keys.sqlite")).unwrap();
         db.execute(
             "UPDATE schema_installs SET bytes=?1,sha256=?2",
             rusqlite::params![bytes, sha],
-        )
-        .unwrap();
-        // These fixture changes affect action declarations / primary-key source,
-        // not properties or existing projections (the fixture is empty).
-        db.execute(
-            "UPDATE candidate_generation SET projected=mutation,semantics_projected=mutation",
-            [],
         )
         .unwrap();
     }

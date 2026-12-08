@@ -178,7 +178,6 @@ dependencies = [
  "ont-core",
  "ont-gen",
  "ont-sql",
- "ont-store",
  "rusqlite",
  "rustix",
  "serde",
@@ -215,16 +214,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
-]
-
-[[package]]
-name = "ont-store"
-version = "0.1.0"
-dependencies = [
- "ont-core",
- "rusqlite",
- "serde",
- "serde_json",
 ]
 
 [[package]]

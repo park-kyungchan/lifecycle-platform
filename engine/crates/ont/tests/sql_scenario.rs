@@ -304,18 +304,7 @@ fn scenario_takes_sql_store_only() {
     assert_eq!(out.code, 0, "{}", out.stdout);
     let t = setup(&fixture());
     let body = scenario(json!([tag("a")]));
-    // Without `--sql-store`.
-    let args: Vec<String> = ["--store", t.store().to_str().unwrap(), "scenario"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    let out = ont::run(&args, body.to_string().as_bytes(), 0, 0);
-    let v: Value = serde_json::from_str(out.stdout.trim()).unwrap();
-    assert_eq!(out.code, 2, "{v}");
-    refused_at(&v, "invalid_argument", "--sql-store");
-    assert_eq!(v["rule"], "scenario takes --sql-store DIR");
-    assert!(!t.store().exists());
-    // With `--store` too.
+    // With both `--store` and `--sql-store`.
     let args: Vec<String> = [
         "--store",
         t.store().to_str().unwrap(),

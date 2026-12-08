@@ -1,24 +1,25 @@
 //! Observe the history count/load boundary in the production get evaluator.
 use super::*;
+use crate::sql::{SqlRead, TestStore as Store};
+use crate::store_types::Append;
 use ont_core::{Change, Coverage, Lineage, Namespace, Observation, Scope};
-use ont_store::{Append, Store};
 use serde_json::json;
 use std::cell::Cell;
 
 struct Probe<'a, 'b> {
-    tx: &'a SchemaRead<'b>,
+    tx: &'a SqlRead<'b>,
     history_reads: Cell<usize>,
 }
 impl GetSource for Probe<'_, '_> {
     fn schema_set(&self) -> &SchemaSet {
-        self.tx.schema_set()
+        GetSource::schema_set(self.tx)
     }
     fn head_access(&self, id: &Id) -> Result<Option<HeadAccess>, StoreRefusal> {
-        self.tx.head_access(id)
+        GetSource::head_access(self.tx, id)
     }
     fn history(&self, id: &Id) -> Result<Option<SchemaHistory>, StoreRefusal> {
         self.history_reads.set(self.history_reads.get() + 1);
-        self.tx.history(id)
+        GetSource::history(self.tx, id)
     }
 }
 fn id(key: &str) -> Id {
@@ -86,7 +87,7 @@ fn hidden_101_history_is_unavailable_without_count_before_admission() {
                 op: None,
                 id: id(key),
             };
-            let principal = crate::principal::Principal::bind(tx.schema_set()).unwrap();
+            let principal = crate::principal::Principal::bind(GetSource::schema_set(tx)).unwrap();
             let render =
                 |key| crate::cli::render(read_get(&ctx, &request(key), &probe, &principal), 10);
             let hidden = render("hidden");

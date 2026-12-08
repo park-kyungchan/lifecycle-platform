@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/ont-core", "crates/ont-store", "crates/ont", "crates/ont-gen", "crates/ont-sql"]
+members = ["crates/ont-core", "crates/ont", "crates/ont-gen", "crates/ont-sql"]
 resolver = "3"
 
 [workspace.package]
@@ -14,7 +14,6 @@ serde_json = "=1.0.154"
 rusqlite = { version = "=0.32.1", features = ["bundled", "functions", "hooks"] }
 sha2 = "=0.10.9"
 ont-core = { path = "crates/ont-core", version = "=0.1.0" }
-ont-store = { path = "crates/ont-store", version = "=0.1.0" }
 ont-sql = { path = "crates/ont-sql", version = "=0.1.0" }
 ont = { path = "crates/ont", version = "=0.1.0" }
 

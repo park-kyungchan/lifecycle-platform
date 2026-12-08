@@ -20,14 +20,9 @@
 //! a located cause (`code@place`); the other sources still run. A busy or
 //! damaged store is not a source failure: it fails the whole command.
 //!
-//! Both store cores run the same code from the listing to the answer: the
-//! present core (`index`) through `ont_store::Store::write`, the second
-//! (`index_sql`, `--sql-store DIR`) through `ont_sql::Store::write` on the
-//! file of the domain that declares the source (`specs/ont/index.md` R44 to
-//! R47); `decide` is the one decision per object, `write_source` the one
-//! transaction body, and `SourceTx` what each core gives it.
+//! Runs every source in one `ont_sql::Store::write` transaction on the file
+//! of the domain that declares the source (`specs/ont/index.md` R44 to R47).
 use crate::principal::fresh_revision;
-use crate::refusal::{open_store, st, store_err};
 use crate::sources::{self, Listing, Record};
 use crate::{Answer, Context, Failure, Refusal};
 use ont_core::schema::{
@@ -36,8 +31,6 @@ use ont_core::schema::{
 };
 use ont_core::{Change, Coverage, Id, Knowledge, Lineage, Observation, Scope};
 use ont_sql::DomainRead;
-use ont_store::Append;
-use ont_store::schema_mode::{SchemaWrite, StoreRefusal};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -113,16 +106,7 @@ struct Mapped {
 }
 
 pub fn index(ctx: &Context, req: &IndexRequest) -> Result<Answer, Failure> {
-    crate::refuse_read_only(ctx)?;
-    check_sources(req)?;
-    let mut store = open_store(&ctx.store, true)?;
-    let mut lock = ctx.store.as_os_str().to_os_string();
-    lock.push(".index.lock");
-    let _run_lock = take_run_lock(Path::new(&lock))?;
-    let set = st!(store.schema_set()).clone();
-    run_plan(req, &set, |schema, name| {
-        run_source(&mut store, schema, name, ctx.now)
-    })
+    index_sql(ctx, req, &ctx.store)
 }
 
 /// `index` on the second store core (`specs/ont/index.md` R44 to R47): the
@@ -633,52 +617,7 @@ fn write_source<T: SourceTx>(
     Ok(counts)
 }
 
-/// The present core's transaction.
-struct PresentTx<'t, 'a> {
-    tx: &'t mut SchemaWrite<'a>,
-    pin: Option<SchemaPin>,
-}
-impl SourceTx for PresentTx<'_, '_> {
-    type Refusal = StoreRefusal;
-    fn head(&mut self, id: &Id) -> Result<Option<HeadState>, StoreRefusal> {
-        Ok(self.tx.head(id)?.map(|h| {
-            let obs = h.head.observation;
-            HeadState {
-                revision: obs.revision,
-                fields: obs.fields,
-                coverage: obs.coverage,
-                artifact_sha256: obs.lineage.artifact_sha256,
-                observed_at: obs.observed_at,
-                fresh_until: obs.fresh_until,
-                pin: h.schema_pin,
-                retracted: h.retracted,
-            }
-        }))
-    }
-    fn append(
-        &mut self,
-        id: &Id,
-        scope: &Scope,
-        observation: Observation,
-    ) -> Result<(), StoreRefusal> {
-        self.tx.append(&Append {
-            id: id.clone(),
-            scope: scope.clone(),
-            observation,
-        })
-    }
-    fn renew(&mut self, id: &Id, observed_at: u64, fresh_until: u64) -> Result<(), StoreRefusal> {
-        self.tx.renew(id, observed_at, fresh_until)
-    }
-    fn store_pin(&self) -> Option<&SchemaPin> {
-        self.pin.as_ref()
-    }
-    fn abort(&self) -> StoreRefusal {
-        StoreRefusal::new("index_aborted")
-    }
-}
-
-/// The second core's transaction (`specs/ont/index.md` R45): a head is its
+/// The SQL store transaction (`specs/ont/index.md` R45): a head is its
 /// `heads` row with the history row of its sequence; an append is one
 /// `Write::append` with the run's time as `ingested_at`, a renewal one
 /// `Write::renew`.
@@ -741,56 +680,11 @@ impl SourceTx for SqlTx<'_, '_> {
     }
 }
 
-/// Run one source on the present core. The outer `Err` is a failure of the
-/// whole command (a busy or damaged store); the inner `Err` is a failed source.
-fn run_source(store: &mut ont_store::Store, schema: &Schema, name: &str, now: u64) -> SourceRun {
-    let p = match prepare(schema, name, now)? {
-        Ok(p) => p,
-        Err(f) => return Ok(Err(f)),
-    };
-    // Retraction candidates: the non-retracted heads of the owned types.
-    let mut existing: Vec<Id> = Vec::new();
-    if p.complete_listing {
-        for type_name in &p.owned {
-            let mut after: Option<Id> = None;
-            loop {
-                let page = store
-                    .scan_heads(type_name, 1_000, after.as_ref())
-                    .map_err(store_err)?;
-                let done = page.len() < 1_000;
-                if let Some(last) = page.last() {
-                    after = Some(last.id.clone());
-                }
-                existing.extend(page.into_iter().map(|h| h.id));
-                if existing.len() > MAX_EXISTING_HEADS {
-                    return Ok(Err(p.fail("existing_heads_too_many", type_name.clone())));
-                }
-                if done {
-                    break;
-                }
-            }
-        }
-    }
-    let mut aborted: Option<(String, String)> = None;
-    let result = store.write(now, |tx| {
-        let pin = tx.schema_set().pin(&schema.domain).cloned();
-        write_source(&mut PresentTx { tx, pin }, &p, &existing, now, &mut aborted)
-    });
-    match result {
-        Ok(counts) => Ok(Ok((p.records, p.skipped_symlinks, counts))),
-        Err(_) if aborted.is_some() => {
-            let (code, at) = aborted.unwrap_or_default();
-            Ok(Err(p.fail(code, at)))
-        }
-        Err(e) if e.code == "store_busy" || e.code == "store_failure" => Err(store_err(e)),
-        Err(e) => Ok(Err(p.refused(e.code, e.violation.as_ref()))),
-    }
-}
-
-/// Run one source on the second core (`specs/ont/index.md` R44 to R46): one
+/// Run one source on the SQL store core (`specs/ont/index.md` R44 to R46): one
 /// `ont_sql::Store::write` on the file of the schema that declares the source;
-/// the retraction candidates are read inside it. Outer and inner `Err` as
-/// [`run_source`].
+/// the retraction candidates are read inside it. The outer `Err` is a failure
+/// of the whole command (a busy or damaged store); the inner `Err` is a failed
+/// source.
 fn run_source_sql(store: &mut ont_sql::Store, schema: &Schema, name: &str, now: u64) -> SourceRun {
     let p = match prepare(schema, name, now)? {
         Ok(p) => p,
@@ -1147,7 +1041,8 @@ mod tests {
     fn scope_keys_unmapped_stops_a_source_at_run_time() {
         let dir = std::env::temp_dir().join(format!("ont-index-unit-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("tasks")).unwrap();
-        let store = dir.join("store.sqlite");
+        let store = dir.join("sql");
+        std::fs::create_dir_all(&store).unwrap();
         let installed = serde_json::json!({
             "format":"ontology-schema/v1","domain":"work","version":1,
             "namespace":{"instance":"vps://x","account":"root"},
@@ -1174,8 +1069,8 @@ mod tests {
             "link_types":{},"action_types":{},"functions":{},"grants":[]
         }))
         .unwrap();
-        let mut handle = open_store(&store, true).unwrap();
-        let failed = match run_source(&mut handle, &schema, "s", 10).unwrap() {
+        let mut handle = crate::sql::open(&store).unwrap();
+        let failed = match run_source_sql(&mut handle, &schema, "s", 10).unwrap() {
             Err(f) => f,
             Ok(_) => panic!("the source ran"),
         };
@@ -1185,7 +1080,11 @@ mod tests {
         );
         // Without scope keys the same schema runs (and indexes nothing).
         schema.scope_keys.clear();
-        assert!(run_source(&mut handle, &schema, "s", 10).unwrap().is_ok());
+        assert!(
+            run_source_sql(&mut handle, &schema, "s", 10)
+                .unwrap()
+                .is_ok()
+        );
         drop(handle);
         let _ = std::fs::remove_dir_all(&dir);
     }

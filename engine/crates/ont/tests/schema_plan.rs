@@ -778,35 +778,15 @@ fn the_backup_before_an_install_is_kept_until_the_next_install() {
 }
 
 #[test]
-fn plan_and_accepted_by_need_the_second_core() {
+fn plan_and_accepted_by_options_and_help() {
     // spec: specs/ont/schema-plan.md#R16
     let t = Temp::new();
-    let store = t.0.join("store.sqlite").display().to_string();
+    let store = t.dir_arg();
     let mut v1 = shelf(1);
     v1["object_types"]["crate"]["status"] = json!("deprecated");
     v1["migrations"] = json!([{"drop":{"object_type":"ghost"}}]);
     let file = t.schema("v1.json", &v1);
     for (args, field) in [
-        (
-            vec!["--store", &store, "schema", "plan", &file],
-            "--sql-store",
-        ),
-        (
-            vec!["--store", &store, "schema", "plan", &file, "--markdown"],
-            "--markdown",
-        ),
-        (
-            vec![
-                "--store",
-                &store,
-                "schema",
-                "install",
-                &file,
-                "--accepted-by",
-                "r1",
-            ],
-            "--accepted-by",
-        ),
         (vec!["--store", &store, "get", "--markdown"], "--markdown"),
         (
             vec![
@@ -830,8 +810,6 @@ fn plan_and_accepted_by_need_the_second_core() {
         assert_eq!(answer["code"], "invalid_argument", "{args:?} {answer}");
         assert_eq!(answer["field"], field, "{args:?} {answer}");
     }
-    assert!(!t.0.join("store.sqlite").exists());
-    // The present core checks and installs a schema with the new members as before.
     let (code, checked) = ont(&["--store", &store, "schema", "check", &file]);
     assert_eq!(
         (code, checked["clean"].clone()),
@@ -841,7 +819,6 @@ fn plan_and_accepted_by_need_the_second_core() {
     let (code, installed) = ont(&["--store", &store, "schema", "install", &file]);
     assert_eq!(code, 0, "{installed}");
     assert_eq!(installed["result"]["version"], 1);
-    assert!(installed["result"].get("plan_sha256").is_none());
     // Help lists the command and the options.
     let (code, help) = ont(&["help", "schema", "plan"]);
     assert_eq!(code, 0);

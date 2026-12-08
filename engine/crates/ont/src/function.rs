@@ -20,7 +20,6 @@ use crate::action::{DeclaredParameter, check_parameter_values};
 use crate::principal::{
     EngineIdentity, GrantView, Principal, RoleResolver, not_granted, role_checked,
 };
-use crate::refusal::{open_store, st};
 use crate::{Answer, Context, Failure, READ_ONLY_ENV, Refusal, internal};
 use ont_core::schema::{FunctionDef, FunctionKind, PropertyType, ScalarType, Schema, SchemaSet};
 use ont_sql::{SelectRefusal, SelectRows, SqlCell};
@@ -32,7 +31,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
@@ -100,24 +99,6 @@ enum Ended {
     },
     TooLarge,
     TimedOut,
-}
-
-/// The function `req` names among the domains `describe` lists for the
-/// caller: `(domain, declaration)`, found once its grant and its parameters
-/// are checked; the parameters as checked.
-fn resolve(ctx: &Context, req: &FnRequest) -> Result<(String, FunctionDef, Value), Failure> {
-    let mut store = open_store(&ctx.store, false)?;
-    let set = st!(store.schema_set()).clone();
-    drop(store);
-    let (domain, def) = find(&set, req)?;
-    let Some(schema) = set.schema(&domain) else {
-        return Err(unknown_function());
-    };
-    if role_checked(schema) {
-        admit_function(ctx, &set, schema, &req.name)?;
-    }
-    let checked = check_parameters(schema, &def, req)?;
-    Ok((domain, def, json!(checked)))
 }
 
 /// The domain and the declaration of the function `req` names among the
@@ -234,38 +215,6 @@ pub(crate) fn select_granted(
         Some(t) => Err(not_granted().with("object_type", json!(t))),
         None => Ok(()),
     }
-}
-
-/// The role and the grant of a function found in a role-checked domain
-/// (`specs/ont/fn.md` R21, R22): the claimed members within their bound,
-/// the role resolved against the roles file for the engine's principal, and
-/// the function listed by a grant that applies. `role_not_admitted` and
-/// `not_granted` carry `function` and `domain` and append one line to
-/// `refusals.jsonl` (not while the call is read only); no program starts.
-fn admit_function(
-    ctx: &Context,
-    set: &SchemaSet,
-    schema: &Schema,
-    name: &str,
-) -> Result<(), Failure> {
-    crate::action::check_actor_bounds(ctx, &None, &None)?;
-    let identity = ctx.identity()?;
-    let Err(refusal) = grant_refusal(ctx, &identity, set, schema, name, &ctx.store)? else {
-        return Ok(());
-    };
-    if !ctx.read_only {
-        let line = json!({
-            "actor":crate::action::actor_json(ctx, &identity, &None, &None),
-            "code":refusal.code,"domain":schema.domain,"function":name,"outcome":"refused",
-            "schema_version":set.pin(&schema.domain).map(|p| p.version).unwrap_or(0),
-            "submitted_at":ctx.now
-        });
-        crate::log::append_refusal(&ctx.store, &crate::action::canonical_string(&line));
-    }
-    Err(refusal
-        .with("function", json!(name))
-        .with("domain", json!(schema.domain))
-        .into())
 }
 
 fn unknown_function() -> Failure {
@@ -510,25 +459,9 @@ fn stderr_error(tail: &[u8]) -> Option<Value> {
     ok.then_some(value)
 }
 
-/// Run the function `req` names and return its answer. A function of kind
-/// sql is answered `function_kind_unsupported` (`specs/ont/fn.md` R27).
+/// Run the function `req` names on the SQL store directory `ctx.store`.
 pub fn call(ctx: &Context, req: &FnRequest) -> Result<Answer, Failure> {
-    let (domain, def, parameters) = resolve(ctx, req)?;
-    if def.kind == FunctionKind::Sql {
-        return Err(Refusal::new("function_kind_unsupported")
-            .with("kind", json!("sql"))
-            .with("function", json!(req.name))
-            .with("domain", json!(domain))
-            .into());
-    }
-    let store: PathBuf = std::path::absolute(&ctx.store).unwrap_or_else(|_| ctx.store.clone());
-    run_program(
-        &req.name,
-        &domain,
-        &def,
-        &parameters,
-        ("ONT_FN_STORE", &store),
-    )
+    call_sql(ctx, req, &ctx.store)
 }
 
 /// Start the program of a function and read its answer within its bounds

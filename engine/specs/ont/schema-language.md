@@ -5,7 +5,7 @@ Purpose: The schema language, schema install and embedding of the engine in othe
 Moved from crates/ont-core/README.md (whole file); crates/ont/README.md ("schema install", "Embedding") at cf328f3c07623d39f300cb3a84599bed30ca258a; requirement ids, "Not included" and "Open" are added when a section's contract changes.
 
 
-Consumers: `ont-store`, the `ont` command and domain crates that pin this repository.
+Consumers: `ont-sql`, the `ont` command and domain crates that pin this repository.
 - R1: Public contract: Id/Namespace/Scope, observation knowledge/lineage, opaque Session, Authority/Admission, Snapshot and restricted Query/Response (`Get`, `Traverse`, `Decide`). No internal-platform dependency, host user mapping, transport or Academy parser.
 - R2: Read and derive grants are independently required.
 - R3: Service keeps Admission alive through serialization; raw Snapshot and Authority construction are trusted APIs.
@@ -16,8 +16,7 @@ Consumers: `ont-store`, the `ont` command and domain crates that pin this reposi
 - R7: Education JSON retains namespace/class_key/student_key order; Program JSON uses namespace/domain/program_key order with `domain: "program"`.
 - R8: Decoding rejects duplicate, mixed, unknown, missing, null or invalid fields.
 - R9: Grants compare the entire enum value and object type.
-This is a Rust source API change requiring consumers to recompile; legacy Education wire bytes remain compatible.
-- R10: Existing schema-v1 stores refuse Program intake; Program storage is a separate change.
+This is a Rust source API change requiring consumers to recompile; legacy Education wire bytes remain compatible. (R10 retired with `ont-store`.)
 ## schema install
 
 - R11: `ont [--store PATH] schema install --from <repository checkout> --commit <40 lowercase hex> --path <path inside the repository>` reads the file with `git show <commit>:<path>` (`/usr/bin/git`, argv only, cleared environment, at most 16 MiB, a 10-second wait).
@@ -26,13 +25,11 @@ This is a Rust source API change requiring consumers to recompile; legacy Educat
 - R14: The caller must run `git fetch origin` before the commit form: `ont schema install --from` does not fetch, and its ancestor check uses the local `refs/remotes/origin/main`.
 - R15: When root reads a checkout owned by another user, Git must trust that exact checkout through `safe.directory` in root's protected Git configuration; otherwise the check refuses with `git_unavailable`.
 - R16: The file form `ont [--store PATH] schema install <file>` stays for temporary stores; on the default store path (`/var/lib/ontology-platform/ont/v2`) and aliases through file symlinks, hard links, symlinked parent directories, `..`, repeated slashes, trailing slashes or relative paths, it is refused with `install_requires_commit`.
-- R17: The installed schema bytes have one home: the `bytes` column of the store table `schema_installs` (with `domain`, `version`, `sha256`, `installed_at`, `source_repository`, `source_commit`, `source_path`). There is no second copy under `/opt/ontology-platform/schema/`.
-- R18: Drift is detected at load: the latest row's bytes are parsed and their sha256 must equal the row's `sha256` (`schema_pin_mismatch` otherwise), and the same bytes are the ones every process reads, so there is no external file that could drift from the record.
+(Legacy `ont-store` `schema_installs` rules R17–R18 were retired with `ont-store`; see `store-sql.md` for `ont-sql` install storage and pin verification.)
 - R19: `describe` and the MCP `ont_describe` show, for each installed domain, `version`, `sha256` and, when recorded, `repository`, `commit` and `path`.
 
 ## Embedding
-- R20: A domain server uses the library without the command: `Context::new(store_path, now)` is the supported constructor (`Context` is `#[non_exhaustive]`; `with_snapshot_bounds` is the documented test constructor) (then set its fields: the store path, a trusted `now`, `client`, `agent`, `session`, `role`), then call the public functions `ont::action::list_actions`, `ont::action::validate_action`, `ont::action::apply_action`, `ont::get::get`, `ont::search::search` and `ont::log::log` with their public request types (`ListActionsRequest`, `ValidateActionRequest`, `ApplyActionRequest`, `GetRequest`, `SearchRequest`, `LogRequest`). Install the server's own schema into its own store file first (for example with `ont_store::Store::install_schema`).
-- R21: A read-only open that needs a format or projection upgrade refuses with `store_upgrade_required`; the owner's first writable open performs the upgrade.
+- R20: A domain server uses the library without the command: `Context::new(store_path, now)` is the supported constructor (`Context` is `#[non_exhaustive]`; `with_snapshot_bounds` is the documented test constructor) (then set its fields: the store path, a trusted `now`, `client`, `agent`, `session`, `role`), then call the public functions `ont::action::list_actions`, `ont::action::validate_action`, `ont::action::apply_action`, `ont::get::get`, `ont::search::search` and `ont::log::log` with their public request types (`ListActionsRequest`, `ValidateActionRequest`, `ApplyActionRequest`, `GetRequest`, `SearchRequest`, `LogRequest`). Install the server's own schema into its own store directory first (for example with `ont_sql::Store::install_schema`). (R21 retired with `ont-store`.)
 - R22: Create a private store and install its schema with `ont::schema::install` and `InstallRequest`: for a non-default store path whose parent exists, it creates the missing file with mode 0600 before SQLite opens it.
 - R23: A consumer pins `ont-core`, `ont-store` and `ont` to one Git `rev` of this repository.
 - R24: The uid rule is the caller's: the command checks real = effective uid 0 before binding principal `agent`; a library caller must do the same check itself (see `ont::check_uid`) before it trusts a `Context`.

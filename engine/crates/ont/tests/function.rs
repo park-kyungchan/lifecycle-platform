@@ -40,15 +40,16 @@ impl Temp {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("sql")).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(dir.join("sql"), std::fs::Permissions::from_mode(0o755)).unwrap();
         Self(dir)
     }
     fn path(&self, name: &str) -> PathBuf {
         self.0.join(name)
     }
     fn store(&self) -> String {
-        self.path("store.sqlite").display().to_string()
+        self.path("sql").display().to_string()
     }
     /// A shell script `name` with mode 0755.
     fn program(&self, name: &str, body: &str) -> String {
@@ -354,7 +355,7 @@ fn a_function_answers_within_its_bounds() {
         r#"params=$(cat)
 names=$(env | sed 's/=.*//' | tr '\n' ' ')
 printf '{"params":%s,"argc":%s,"pwd":"%s","store":"%s","name":"%s","read_only":"%s","env":"%s"}' \
-  "$params" "$#" "$(pwd)" "$ONT_FN_STORE" "$ONT_FN_NAME" "$ONT_FN_READ_ONLY" "$names""#,
+  "$params" "$#" "$(pwd)" "$ONT_FN_SQL_STORE" "$ONT_FN_NAME" "$ONT_FN_READ_ONLY" "$names""#,
     );
     let store = install(
         &t,
@@ -406,7 +407,7 @@ printf '{"params":%s,"argc":%s,"pwd":"%s","store":"%s","name":"%s","read_only":"
             "PATH",
             "HOME",
             "LANG",
-            "ONT_FN_STORE",
+            "ONT_FN_SQL_STORE",
             "ONT_FN_NAME",
             "ONT_FN_READ_ONLY"
         ])
@@ -807,7 +808,7 @@ fn spawn_read_only(value: &str, store: &str, args: &[&str], stdin: &[u8]) -> (i3
 }
 
 fn store_files(t: &Temp) -> Vec<(String, Vec<u8>)> {
-    let mut files: Vec<_> = std::fs::read_dir(&t.0)
+    let mut files: Vec<_> = std::fs::read_dir(t.path("sql"))
         .unwrap()
         .map(|e| e.unwrap().path())
         .filter(|p| p.is_file())
@@ -886,13 +887,13 @@ fn a_write_from_inside_a_program_is_refused() {
         "writer",
         &format!(
             r#"cat >/dev/null
-echo '{{"action_type":"create_note","parameters":{{"label":"x"}},"request_id":"r-1"}}' | '{ONT}' --store "$ONT_FN_STORE" action apply || true"#
+echo '{{"action_type":"create_note","parameters":{{"label":"x"}},"request_id":"r-1"}}' | '{ONT}' --store "$ONT_FN_SQL_STORE" action apply || true"#
         ),
     );
     let reader = t.program(
         "reader",
         &format!(
-            r#"cat >/dev/null; echo '{{}}' | '{ONT}' --store "$ONT_FN_STORE" describe || true"#
+            r#"cat >/dev/null; echo '{{}}' | '{ONT}' --store "$ONT_FN_SQL_STORE" describe || true"#
         ),
     );
     let store = install(
@@ -907,11 +908,10 @@ echo '{{"action_type":"create_note","parameters":{{"label":"x"}},"request_id":"r
     let (code, out) = call(&store, "writer", p.clone());
     assert_eq!(code, 0, "{out}");
     assert_eq!(out["answer"]["code"], "read_only_call", "{out}");
-    let log = ont_store::Store::open_schema_existing(Path::new(&store))
-        .unwrap()
-        .action_log()
-        .unwrap()
-        .len();
+    let conn = ont_sql::rusqlite::Connection::open(Path::new(&store).join("demo.sqlite")).unwrap();
+    let log: i64 = conn
+        .query_row("SELECT count(*) FROM action_log", [], |r| r.get(0))
+        .unwrap();
     assert_eq!(log, 0);
     assert!(!t.path("refusals.jsonl").exists());
     let (code, out) = call(&store, "reader", p);
