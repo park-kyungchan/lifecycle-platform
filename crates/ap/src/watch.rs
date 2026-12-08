@@ -11,6 +11,7 @@ pub mod credit_expiry;
 pub mod detect;
 pub mod drift;
 pub mod login;
+pub mod quota_feed;
 pub mod runtimes;
 
 use crate::host::{Failure, Host, LIMIT, System, digest, fail, id, new_session_id};
@@ -156,7 +157,7 @@ pub fn key(detector: &str, signature: &str) -> String {
     format!("watch-{detector}-{}", &digest(signature.as_bytes())[..16])
 }
 /// The first `max` bytes of `t`, cut back to a character boundary.
-fn cut(t: &str, max: usize) -> String {
+pub(crate) fn cut(t: &str, max: usize) -> String {
     let mut end = t.len().min(max);
     while !t.is_char_boundary(end) {
         end -= 1;
@@ -197,13 +198,17 @@ enum Mode {
     Pass,
     Record { totp: String, replace: bool },
     ReadSettings,
+    FeedQuota,
 }
-/// No argument, `--read-settings` alone, or `--record-login --totp-file <absolute path> [--replace]`
-/// in any order, each once.
+/// No argument, `--read-settings` alone, `--feed-quota` alone, or
+/// `--record-login --totp-file <absolute path> [--replace]` in any order, each once.
 fn arguments(argv: &[OsString]) -> Option<Mode> {
     let words: Vec<&str> = argv.iter().map(|a| a.to_str()).collect::<Option<_>>()?;
     if words == ["--read-settings"] {
         return Some(Mode::ReadSettings);
+    }
+    if words == ["--feed-quota"] {
+        return Some(Mode::FeedQuota);
     }
     let (mut record, mut totp, mut replace) = (false, None, false);
     let mut words = words.into_iter();
@@ -223,7 +228,7 @@ fn arguments(argv: &[OsString]) -> Option<Mode> {
         _ => None,
     }
 }
-fn refusal(code: &str, field: &str, detail: Value, exit: u8) -> (Value, u8) {
+pub(crate) fn refusal(code: &str, field: &str, detail: Value, exit: u8) -> (Value, u8) {
     (
         json!({"error": {"code": code, "field": field, "detail": detail}}),
         exit,
@@ -237,8 +242,8 @@ impl Drop for Held {
         let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
     }
 }
-/// The watch directory made (mode 0700), then `name` (`pass.lock` or `settings.lock`) taken
-/// without waiting: None when another caller holds it (R2).
+/// The watch directory made (mode 0700), then `name` (`pass.lock`, `settings.lock` or `quota.lock`)
+/// taken without waiting: None when another caller holds it (R2).
 fn lock(dir: &Path, name: &str) -> Result<Option<Held>, Failure> {
     let io = |what: &str| fail("io_error", "directory", json!(what));
     let mut dirs = std::fs::DirBuilder::new();
@@ -279,6 +284,7 @@ pub fn execute(s: &mut impl System, dir: &Path, argv: &[OsString]) -> (Value, u8
     };
     let (lock_name, busy_status) = match mode {
         Mode::ReadSettings => ("settings.lock", "settings_busy"),
+        Mode::FeedQuota => ("quota.lock", "quota_busy"),
         Mode::Pass | Mode::Record { .. } => ("pass.lock", "watch_busy"),
     };
     let held = match lock(dir, lock_name) {
@@ -290,6 +296,7 @@ pub fn execute(s: &mut impl System, dir: &Path, argv: &[OsString]) -> (Value, u8
         Mode::Pass => pass(s, dir),
         Mode::Record { totp, replace } => record(s, dir, &totp, replace),
         Mode::ReadSettings => read_settings(s, dir),
+        Mode::FeedQuota => quota_feed::run(s),
     };
     drop(held);
     answer

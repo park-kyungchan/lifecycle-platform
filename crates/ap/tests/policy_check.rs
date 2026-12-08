@@ -1020,7 +1020,7 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         "reviews.models lacks expected models: {models:?}"
     );
     // Multi-provider quota_routing tiers (large + medium), all efforts <= high.
-    assert_eq!(p["quota_routing"]["min_remaining_percent"], json!(12));
+    assert_eq!(p["quota_routing"]["min_remaining_percent"], json!(15));
     for tier_name in ["large", "medium"] {
         let entries = p["quota_routing"]["tiers"][tier_name]
             .as_array()

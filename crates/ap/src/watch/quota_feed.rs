@@ -1,0 +1,356 @@
+//! `ap watch --feed-quota` (`specs/ap/watch.md` R39): read live and observed quota the way
+//! `ap status --quota` does and write `quota-agy`, `quota-codex`, `quota-claude` (plus retirement
+//! of `agy-ultra-5h` when present and not yet retired) in one `ont action batch` claiming `watch`.
+use super::{cut, refusal};
+use crate::host::{System, id, new_session_id};
+use crate::run::stamp;
+use crate::status::quota::{self, AccountSummary, RoutedWindow};
+use crate::store::{self, work::Action};
+use crate::work;
+use serde_json::{Value, json};
+
+const RUNTIMES: [&str; 3] = ["agy", "codex", "claude"];
+const RETIRE_KEY: &str = "agy-ultra-5h";
+const NOTES_MAX: usize = 600;
+
+fn format_notes(windows: &[RoutedWindow]) -> String {
+    let parts: Vec<String> = windows
+        .iter()
+        .map(|w| {
+            let label = match &w.pool {
+                Some(pool) => format!("{pool}/{}", w.window),
+                None => w.window.clone(),
+            };
+            let pct = match w.remaining_percent {
+                Some(p) => (p.floor() as i64).to_string(),
+                None => "-".to_owned(),
+            };
+            let reset = w.resets_at.as_deref().unwrap_or("-");
+            format!("{label} {pct} reset {reset}")
+        })
+        .collect();
+    cut(&parts.join("; "), NOTES_MAX)
+}
+
+pub(crate) fn summarize_runtime(policy: &Value, snapshot: &Value, runtime: &str) -> Option<Value> {
+    let accounts = quota::policy_runtime_accounts(policy, runtime);
+    if accounts.is_empty() {
+        return None;
+    }
+    let mut best: Option<(f64, AccountSummary)> = None;
+    let mut first_reason: Option<String> = None;
+    for account in &accounts {
+        let row = snapshot["accounts"].as_array().and_then(|rows| {
+            rows.iter().find(|r| {
+                r["runtime"].as_str() == Some(runtime)
+                    && r["account"].as_str().map(|a| a.trim_end_matches('/'))
+                        == Some(account.as_str())
+            })
+        });
+        let readable = matches!(
+            row.and_then(|r| r["status"].as_str()),
+            Some("live" | "observed")
+        );
+        if readable {
+            if let Some(summary) = quota::account_summary(snapshot, runtime, account) {
+                if best
+                    .as_ref()
+                    .is_none_or(|(best_pct, _)| summary.min_pct > *best_pct)
+                {
+                    best = Some((summary.min_pct, summary));
+                }
+                continue;
+            }
+            if first_reason.is_none() {
+                first_reason = Some("no_routed_window".to_owned());
+            }
+        } else if first_reason.is_none() {
+            let reason = row
+                .and_then(|r| r["reason"].as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("live_quota_unavailable");
+            first_reason = Some(reason.to_owned());
+        }
+    }
+    let credit_pool = id("credit_pool", &format!("quota-{runtime}"));
+    Some(if let Some((min_pct, summary)) = best {
+        let mut p = json!({
+            "credit_pool": credit_pool,
+            "provider": runtime,
+            "pool_kind": "rolling_5h",
+            "remaining_pct": min_pct.floor() as i64,
+            "priority": 1,
+            "notes": format_notes(&summary.windows),
+        });
+        if let Some(resets_at) = summary.resets_at {
+            p["resets_at"] = json!(resets_at);
+        }
+        p
+    } else {
+        let reason = first_reason.unwrap_or_else(|| "live_quota_unavailable".to_owned());
+        let notes = cut(&format!("unknown: {reason}; resets_at stale"), NOTES_MAX);
+        json!({
+            "credit_pool": credit_pool,
+            "provider": runtime,
+            "pool_kind": "rolling_5h",
+            "remaining_pct": -1,
+            "priority": 99,
+            "notes": notes,
+        })
+    })
+}
+
+pub(crate) fn retire_item(existing: Option<&Value>) -> Option<Value> {
+    let fields = existing?;
+    if fields["remaining_pct"] == -1 && fields["priority"] == 99 {
+        return None;
+    }
+    let provider = fields["provider"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("agy");
+    let pool_kind = fields["pool_kind"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("rolling_5h");
+    Some(json!({
+        "credit_pool": id("credit_pool", RETIRE_KEY),
+        "provider": provider,
+        "pool_kind": pool_kind,
+        "remaining_pct": -1,
+        "priority": 99,
+        "notes": "retired: replaced by quota-agy",
+    }))
+}
+
+pub(crate) struct FeedPlan {
+    pub actions: Vec<Value>,
+    pub pools: Vec<Value>,
+    pub retired: bool,
+}
+
+pub(crate) fn plan_feed(
+    policy: &Value,
+    snapshot: &Value,
+    existing_legacy: Option<&Value>,
+) -> FeedPlan {
+    let mut actions = Vec::new();
+    let mut pools = Vec::new();
+    for runtime in RUNTIMES {
+        let Some(params) = summarize_runtime(policy, snapshot, runtime) else {
+            continue;
+        };
+        let n = actions.len() + 1;
+        pools.push(json!({
+            "credit_pool": format!("quota-{runtime}"),
+            "provider": runtime,
+            "remaining_pct": params["remaining_pct"],
+            "priority": params["priority"],
+            "resets_at": params.get("resets_at").cloned().unwrap_or(Value::Null),
+        }));
+        actions.push(json!({
+            "action_type": store::work::actions::UpsertCreditPool::NAME,
+            "request_id": format!("{n}"),
+            "parameters": params,
+        }));
+    }
+    let retired = if let Some(params) = retire_item(existing_legacy) {
+        let n = actions.len() + 1;
+        actions.push(json!({
+            "action_type": store::work::actions::UpsertCreditPool::NAME,
+            "request_id": format!("{n}"),
+            "parameters": params,
+        }));
+        true
+    } else {
+        false
+    };
+    FeedPlan {
+        actions,
+        pools,
+        retired,
+    }
+}
+
+/// Read live and observed quota and apply `upsert_credit_pool` in one `ont action batch` (R39).
+pub(crate) fn run(s: &mut impl System) -> (Value, u8) {
+    let policy = match work::policy(s) {
+        Ok(Some(p)) => p,
+        Ok(None) => return refusal("policy_absent", "policy", Value::Null, 3),
+        Err(f) => return refusal(f.code, &f.field, f.detail, 3),
+    };
+    let drawn = match new_session_id(s) {
+        Ok(id) => id.replace('-', ""),
+        Err(f) => return refusal(f.code, &f.field, f.detail, 3),
+    };
+    let snapshot = quota::report_with_store(s, &policy, None);
+    let at = stamp(s.wall());
+    let existing_legacy = match store::get(s, None, "credit_pool", RETIRE_KEY) {
+        Ok(v) => v,
+        Err(f) => return refusal(f.code, &f.field, f.detail, 1),
+    };
+    let plan = plan_feed(&policy, &snapshot, existing_legacy.as_ref());
+    if plan.actions.is_empty() {
+        return (
+            json!({
+                "at": at,
+                "outcome": "none",
+                "pools": plan.pools,
+                "retired": false,
+            }),
+            0,
+        );
+    }
+    let batch_id = format!("wf-{}", &drawn[..16]);
+    let body = json!({
+        "agent": "ap-watch",
+        "session": batch_id,
+        "role": "watch",
+        "request_id": batch_id,
+        "actions": plan.actions,
+    });
+    let reply = match store::batch(s, None, &body) {
+        Ok(v) => v,
+        Err(f) => return refusal(f.code, &f.field, f.detail, 1),
+    };
+    let outcome = reply["result"]["outcome"].as_str().unwrap_or("applied");
+    (
+        json!({
+            "at": at,
+            "outcome": outcome,
+            "pools": plan.pools,
+            "retired": plan.retired,
+        }),
+        0,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // spec: specs/ap/watch.md#R39
+    #[test]
+    fn plan_feed_handles_min_window_best_account_observed_unknown_notes_and_retirement() {
+        let policy = json!({
+            "accounts": {
+                "agy": ["/agy-1", "/agy-2"],
+                "codex": ["/codex-1"],
+                "claude/sonnet": ["/claude-1", "/claude-2"]
+            }
+        });
+        let snapshot = json!({"accounts": [
+            {"runtime": "agy", "account": "/agy-1", "status": "live", "reason": null, "windows": [
+                {"pool": "Gemini Models", "window": "5h", "remaining_percent": 99.0, "resets_at": "2026-12-08T20:00:00Z", "disabled": false},
+                {"pool": "Gemini Models", "window": "weekly", "remaining_percent": 20.5, "resets_at": "2026-12-12T00:00:00Z", "disabled": false}
+            ]},
+            {"runtime": "agy", "account": "/agy-2", "status": "live", "reason": null, "windows": [
+                {"pool": "Claude Models", "window": "5h", "remaining_percent": 0.0, "resets_at": "2026-12-08T19:00:00Z", "disabled": false},
+                {"pool": "Gemini Models", "window": "5h", "remaining_percent": 89.79, "resets_at": "2026-12-08T22:00:00Z", "disabled": false},
+                {"pool": "Gemini Models", "window": "weekly", "remaining_percent": 70.10, "resets_at": "2026-12-12T00:00:00Z", "disabled": false}
+            ]},
+            {"runtime": "codex", "account": "/codex-1", "status": "unavailable", "reason": "live_quota_unavailable", "windows": []},
+            {"runtime": "claude", "account": "/claude-1", "status": "unavailable", "reason": "no_recent_observation", "windows": []},
+            {"runtime": "claude", "account": "/claude-2", "status": "observed", "reason": null, "windows": [
+                {"window": "five_hour", "remaining_percent": null, "resets_at": null},
+                {"window": "seven_day", "remaining_percent": 42.9, "resets_at": "2026-12-13T00:00:00Z"},
+                {"window": "seven_day_sonnet", "remaining_percent": 5.0, "resets_at": "2026-12-13T00:00:00Z"}
+            ]}
+        ]});
+        let legacy = json!({
+            "provider": "provider-a",
+            "pool_kind": "rolling_5h",
+            "remaining_pct": 80,
+            "priority": 1
+        });
+        let plan = plan_feed(&policy, &snapshot, Some(&legacy));
+        assert!(plan.retired);
+        assert_eq!(plan.actions.len(), 4);
+
+        let agy_p = &plan.actions[0]["parameters"];
+        assert_eq!(agy_p["credit_pool"]["native_key"], "quota-agy");
+        assert_eq!(agy_p["provider"], "agy");
+        assert_eq!(agy_p["pool_kind"], "rolling_5h");
+        assert_eq!(agy_p["remaining_pct"], 70);
+        assert_eq!(agy_p["priority"], 1);
+        assert_eq!(agy_p["resets_at"], "2026-12-12T00:00:00Z");
+        assert_eq!(
+            agy_p["notes"],
+            "Gemini Models/5h 89 reset 2026-12-08T22:00:00Z; Gemini Models/weekly 70 reset 2026-12-12T00:00:00Z"
+        );
+
+        let codex_p = &plan.actions[1]["parameters"];
+        assert_eq!(codex_p["credit_pool"]["native_key"], "quota-codex");
+        assert_eq!(codex_p["remaining_pct"], -1);
+        assert_eq!(codex_p["priority"], 99);
+        assert!(codex_p.get("resets_at").is_none());
+        assert_eq!(
+            codex_p["notes"],
+            "unknown: live_quota_unavailable; resets_at stale"
+        );
+
+        let claude_p = &plan.actions[2]["parameters"];
+        assert_eq!(claude_p["credit_pool"]["native_key"], "quota-claude");
+        assert_eq!(claude_p["remaining_pct"], 42);
+        assert_eq!(claude_p["priority"], 1);
+        assert_eq!(claude_p["resets_at"], "2026-12-13T00:00:00Z");
+        assert_eq!(
+            claude_p["notes"],
+            "five_hour - reset -; seven_day 42 reset 2026-12-13T00:00:00Z"
+        );
+
+        let retire_p = &plan.actions[3]["parameters"];
+        assert_eq!(retire_p["credit_pool"]["native_key"], "agy-ultra-5h");
+        assert_eq!(retire_p["provider"], "provider-a");
+        assert_eq!(retire_p["pool_kind"], "rolling_5h");
+        assert_eq!(retire_p["remaining_pct"], -1);
+        assert_eq!(retire_p["priority"], 99);
+        assert_eq!(retire_p["notes"], "retired: replaced by quota-agy");
+
+        // Absent or already-retired agy-ultra-5h yields no retirement action.
+        assert!(retire_item(None).is_none());
+        let already = json!({"provider": "agy", "pool_kind": "rolling_5h", "remaining_pct": -1, "priority": 99});
+        assert!(retire_item(Some(&already)).is_none());
+    }
+
+    // spec: specs/ap/watch.md#R39
+    #[test]
+    fn plan_feed_reports_no_routed_window_in_policy_order_cuts_notes_and_skips_empty() {
+        // First account in policy order is readable with no routed window; second is unavailable.
+        let policy = json!({
+            "accounts": {
+                "claude/sonnet": ["/claude-z", "/claude-a"]
+            }
+        });
+        let snapshot = json!({"accounts": [
+            {"runtime": "claude", "account": "/claude-a", "status": "unavailable", "reason": "no_recent_observation", "windows": []},
+            {"runtime": "claude", "account": "/claude-z", "status": "observed", "reason": null, "windows": [
+                {"window": "seven_day_sonnet", "remaining_percent": 90.0, "resets_at": "2026-12-12T00:00:00Z"}
+            ]}
+        ]});
+        let plan = plan_feed(&policy, &snapshot, None);
+        assert!(!plan.retired);
+        assert_eq!(plan.actions.len(), 1);
+        let p = &plan.actions[0]["parameters"];
+        assert_eq!(p["remaining_pct"], -1);
+        assert_eq!(p["priority"], 99);
+        assert_eq!(p["notes"], "unknown: no_routed_window; resets_at stale");
+
+        // Notes longer than 600 bytes are cut cleanly on a UTF-8 character boundary.
+        let long_windows: Vec<RoutedWindow> = (0..10)
+            .map(|i| RoutedWindow {
+                pool: Some("Gemini Models".to_owned()),
+                window: format!("window-é-{i}-{}", "x".repeat(40)),
+                remaining_percent: Some(50.0),
+                resets_at: Some("2026-12-12T00:00:00Z".to_owned()),
+            })
+            .collect();
+        let cut_notes = format_notes(&long_windows);
+        assert!(cut_notes.len() <= NOTES_MAX);
+        assert!(std::str::from_utf8(cut_notes.as_bytes()).is_ok());
+
+        // Empty policy accounts and no unretired legacy row -> 0 actions.
+        let empty = plan_feed(&json!({"accounts": {}}), &json!({"accounts": []}), None);
+        assert!(empty.actions.is_empty());
+    }
+}

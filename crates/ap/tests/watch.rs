@@ -213,6 +213,16 @@ struct F {
     etc: BTreeMap<String, (String, String, Vec<u8>)>,
     /// The `git` calls that fail, each a prefix of `<clone> <words>`.
     git_fails: BTreeSet<String>,
+    /// `credit_pool` objects in the store, keyed by native key.
+    credit_pools: BTreeMap<String, Value>,
+    /// `env ... agy usage --json` answer.
+    agy_quota: Answer,
+    /// `codex app-server` `account/rateLimits/read` `result` object; None closes stdout immediately.
+    codex_quota: Option<Value>,
+    /// Recorded `ont action batch` request bodies.
+    batches: RefCell<Vec<Value>>,
+    /// Kept open so fake `codex` writes on `request` do not EPIPE.
+    codex_stdin: Option<std::fs::File>,
     calls: RefCell<Vec<(String, Vec<String>, Value)>>,
     /// Calls made through `System::call_env`: records `(program, args, env_keys)` — NEVER values.
     env_keys: RefCell<Vec<EnvCall>>,
@@ -283,6 +293,11 @@ impl F {
             deploy: BTreeMap::new(),
             etc: BTreeMap::new(),
             git_fails: BTreeSet::new(),
+            credit_pools: BTreeMap::new(),
+            agy_quota: ok("{}"),
+            codex_quota: None,
+            batches: RefCell::default(),
+            codex_stdin: None,
             calls: RefCell::default(),
             env_keys: RefCell::default(),
             reads: RefCell::default(),
@@ -591,6 +606,24 @@ impl F {
     fn ont(&mut self, args: &[String], input: &Value) -> Answer {
         assert!(!args.contains(&"--store".to_owned()), "the host's store");
         match args[0].as_str() {
+            "get" => {
+                if let Some(code) = self.refuse.get("get") {
+                    return json_reply(false, &json!({"status": "refused", "code": code}));
+                }
+                assert_eq!(input["id"]["object_type"], "credit_pool");
+                let k = input["id"]["native_key"].as_str().unwrap();
+                match self.credit_pools.get(k) {
+                    Some(fields) => json_reply(
+                        true,
+                        &json!({"status": "ok", "now": self.now(), "result": {"objects": [{
+                            "id": input["id"],
+                            "head": "rev-1",
+                            "observations": [{"revision": "rev-1", "fields": wrap(fields)}]
+                        }]}}),
+                    ),
+                    None => json_reply(false, &json!({"status": "refused", "code": "unavailable"})),
+                }
+            }
             "search" => match input["object_type"].as_str() {
                 Some("finding") => {
                     let eq = &input["where"]["all"][0]["eq"];
@@ -621,6 +654,31 @@ impl F {
                                 .as_str()
                                 .and_then(epoch)
                                 .is_some_and(|t| t > after)
+                        })
+                        .map(|(k, f)| json!({
+                            "id": {"object_type": "run", "namespace": {"instance": "vps://palantirkc", "account": "root"}, "native_key": k},
+                            "head": {"fields": wrap(f)}
+                        }))
+                        .collect();
+                    json_reply(
+                        true,
+                        &json!({"status": "ok", "result": {"basis": {"qualified": true},
+                        "objects": objects, "continuation": null}}),
+                    )
+                }
+                Some("run") if input["where"]["all"][0]["eq"] == json!(["runtime", "claude"]) => {
+                    let ge = &input["where"]["all"][1]["ge"];
+                    assert_eq!(ge[0], "started_at");
+                    let since = ge[1].as_str().and_then(epoch).unwrap();
+                    let objects: Vec<Value> = self
+                        .runs
+                        .iter()
+                        .filter(|(_, f)| f["runtime"] == "claude")
+                        .filter(|(_, f)| {
+                            f["started_at"]
+                                .as_str()
+                                .and_then(epoch)
+                                .is_some_and(|t| t >= since)
                         })
                         .map(|(k, f)| json!({
                             "id": {"object_type": "run", "namespace": {"instance": "vps://palantirkc", "account": "root"}, "native_key": k},
@@ -672,9 +730,51 @@ impl F {
                     "scan_limited": false, "continuation": null}}),
                 )
             }
+            "action" if args == ["action", "batch", "--client", "ap"] => self.apply_batch(input),
             "action" => self.apply(input),
             other => panic!("ont {other}"),
         }
+    }
+    fn apply_batch(&mut self, b: &Value) -> Answer {
+        assert_eq!(b["role"], "watch", "{b}");
+        assert_eq!(b["agent"], "ap-watch", "{b}");
+        self.batches.borrow_mut().push(b.clone());
+        if let Some(code) = self.refuse.get("action_batch") {
+            return json_reply(false, &json!({"status": "refused", "code": code}));
+        }
+        let actions = b["actions"].as_array().unwrap();
+        assert!(!actions.is_empty() && actions.len() <= 64);
+        let now = utc(self.now());
+        let mut items = Vec::new();
+        for item in actions {
+            assert_eq!(item["action_type"], "upsert_credit_pool");
+            let p = &item["parameters"];
+            let k = p["credit_pool"]["native_key"].as_str().unwrap().to_owned();
+            let entry = self.credit_pools.entry(k).or_insert_with(|| json!({}));
+            let obj = entry.as_object_mut().unwrap();
+            for field in [
+                "provider",
+                "pool_kind",
+                "remaining_pct",
+                "remaining_units",
+                "resets_at",
+                "expires_at",
+                "priority",
+                "notes",
+            ] {
+                if let Some(v) = p.get(field).filter(|v| !v.is_null()) {
+                    obj.insert(field.to_owned(), v.clone());
+                }
+            }
+            obj.insert("updated_at".to_owned(), json!(now));
+            items.push(
+                json!({"outcome": "applied", "action_type": "upsert_credit_pool", "edits": []}),
+            );
+        }
+        json_reply(
+            true,
+            &json!({"status": "ok", "result": {"outcome": "applied", "request_id": b["request_id"], "items": items}}),
+        )
     }
     fn apply(&mut self, b: &Value) -> Answer {
         let action = b["action_type"].as_str().unwrap().to_owned();
@@ -888,6 +988,10 @@ impl System for F {
                     panic!("unexpected cli {program} {args:?}")
                 }
             }
+            "env" => {
+                assert!(args.iter().any(|a| a == "agy") && args.iter().any(|a| a == "usage"));
+                dup(&self.agy_quota)
+            }
             other => panic!("unexpected program {other} {args:?}"),
         }
     }
@@ -938,13 +1042,13 @@ impl System for F {
     fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
         self.reads.borrow_mut().push(path.into());
         assert_ne!(path, TOTP, "the TOTP file is read");
+        if self.unreadable.contains(path) {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
         if path == "/proc/sys/kernel/random/uuid" {
             let n = self.uuid.get() + 1;
             self.uuid.set(n);
             return Ok(format!("{n:08x}-1111-2222-3333-444455556666\n").into_bytes());
-        }
-        if self.unreadable.contains(path) {
-            return Err(ErrorKind::PermissionDenied.into());
         }
         let record = |v: &Option<Value>, age: u64| -> std::io::Result<Vec<u8>> {
             let mut v = v.clone().ok_or(ErrorKind::NotFound)?;
@@ -1017,6 +1121,17 @@ impl System for F {
             argv[1..].to_vec(),
             json!({"cwd": cwd, "env": env_map}),
         ));
+        if argv[0] == "codex" {
+            let [stdin, mut stdout, stderr] = files;
+            self.codex_stdin = Some(stdin);
+            drop(stderr);
+            if let Some(res) = &self.codex_quota {
+                use std::io::Write as _;
+                let line = format!("{}\n", json!({"id": 2, "result": res}));
+                stdout.write_all(line.as_bytes())?;
+            }
+            return Command::new("true").spawn();
+        }
         assert_eq!(argv[0], "tailscale", "unexpected launch {argv:?}");
         let [stdin, stdout, stderr] = files;
         match &self.pc_ssh {
@@ -1081,7 +1196,7 @@ fn probe(f: &mut F, unit: &str) {
 // spec: specs/ap/watch.md#R1
 #[test]
 fn r1_another_argument_is_invalid_usage_and_nothing_is_done() {
-    let bad: [&[&str]; 13] = [
+    let bad: [&[&str]; 19] = [
         &["--store", "/x"],
         &["pass"],
         &["--record-login"],
@@ -1101,6 +1216,12 @@ fn r1_another_argument_is_invalid_usage_and_nothing_is_done() {
         &["--read-settings", "--record-login", "--totp-file", TOTP],
         &["--record-login", "--totp-file", TOTP, "--read-settings"],
         &["--read-settings", "extra"],
+        &["--feed-quota", "--feed-quota"],
+        &["--feed-quota", "--read-settings"],
+        &["--feed-quota", "--replace"],
+        &["--feed-quota", "--record-login", "--totp-file", TOTP],
+        &["--record-login", "--totp-file", TOTP, "--feed-quota"],
+        &["--feed-quota", "extra"],
     ];
     for words in bad {
         let mut f = F::new();
@@ -1149,6 +1270,30 @@ fn r2_a_held_lock_is_watch_busy_with_nothing_done() {
         "{v}"
     );
     drop(settings_held);
+
+    // `quota.lock` is independent of `pass.lock` and `settings.lock`.
+    let pass_held = std::fs::File::create(f.dir.join("pass.lock")).unwrap();
+    rustix::fs::flock(&pass_held, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    set_policy(&mut f, json!({"accounts": {}}));
+    let (v, exit) = f.run(&["--feed-quota"]);
+    assert_eq!(exit, 0, "{v}");
+    assert_eq!(v["outcome"], "none");
+    drop(pass_held);
+
+    let quota_held = std::fs::File::create(f.dir.join("quota.lock")).unwrap();
+    rustix::fs::flock(&quota_held, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    f.reset();
+    let (v, exit) = f.run(&["--feed-quota"]);
+    assert_eq!((v, exit), (json!({"status": "quota_busy"}), 0));
+    assert!(f.calls.borrow().is_empty() && f.reads.borrow().is_empty());
+    // A pass is never blocked by `quota.lock`: it runs its detectors.
+    let (v, exit) = f.run(&[]);
+    assert_eq!(exit, 0);
+    assert!(
+        v["detectors"].is_object() && v.get("status").is_none(),
+        "{v}"
+    );
+    drop(quota_held);
 
     std::fs::remove_dir_all(&f.dir).unwrap();
     f.pass();
@@ -1982,6 +2127,34 @@ fn r11_ap_watch_settings_is_read_once_installed() {
 
 // spec: specs/ap/watch.md#R11
 #[test]
+fn r11_ap_quota_feed_is_read_once_installed() {
+    // When `ap-quota-feed.timer` has LoadState=not-found (as in F::quiet()), it is skipped.
+    let mut f = F::quiet();
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([]), "{v}");
+
+    // Once installed (`LoadState=loaded`), a missing/stale trigger opens `timer ap-quota-feed`.
+    f.show(
+        "ap-quota-feed.timer",
+        &[("LoadState", "loaded"), ("ActiveState", "active")],
+    );
+    f.at(5);
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([k("services", "timer ap-quota-feed")]));
+    // 60-minute interval (3600s): 3 intervals = 10800s.
+    f.trigger_age.insert("ap-quota-feed.timer".into(), 10_700);
+    f.at(10);
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([]));
+    f.trigger_age.insert("ap-quota-feed.timer".into(), 10_801);
+    f.at(15);
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([]), "a closed finding reopens");
+    assert_eq!(v["reopened"], json!([k("services", "timer ap-quota-feed")]));
+}
+
+// spec: specs/ap/watch.md#R11
+#[test]
 fn r11_a_timestamp_not_in_utc_makes_services_unreadable() {
     let mut f = F::quiet();
     f.trigger_age.remove("ap-deliver.timer");
@@ -2569,6 +2742,52 @@ fn r18_the_unit_files() {
         section.contains("ap-watch-settings.service")
             && section.contains("ap-watch-settings.timer")
     );
+    assert!(section.contains("ap-quota-feed.service") && section.contains("ap-quota-feed.timer"));
+    let feed_service = include_str!("../../../deploy/ap-quota-feed.service");
+    for line in [
+        "Type=oneshot",
+        "ExecStart=/usr/local/bin/ap watch --feed-quota",
+        "Nice=10",
+        "CPUQuota=15%",
+        "TimeoutStartSec=240",
+        "Environment=TZ=UTC",
+        "Environment=HOME=/root",
+        "Environment=ONT_ROLE=watch",
+    ] {
+        assert!(
+            feed_service.lines().any(|l| l == line),
+            "ap-quota-feed.service: {line}"
+        );
+    }
+    let feed_path = feed_service
+        .lines()
+        .find_map(|l| l.strip_prefix("Environment=PATH="))
+        .unwrap();
+    let feed_dirs: Vec<&str> = feed_path.split(':').collect();
+    for required_dir in [
+        "/root/.local/bin",
+        "/root/.codex/packages/standalone/releases/0.174.0-x86_64-unknown-linux-musl/bin",
+        "/usr/local/bin",
+    ] {
+        assert!(
+            feed_dirs.contains(&required_dir),
+            "ap-quota-feed.service PATH missing {required_dir}: {feed_path}"
+        );
+    }
+    assert!(!feed_service.contains("Restart="));
+    let feed_timer = include_str!("../../../deploy/ap-quota-feed.timer");
+    for line in [
+        "[Timer]",
+        "OnCalendar=*:30:00",
+        "AccuracySec=1s",
+        "Persistent=false",
+        "WantedBy=timers.target",
+    ] {
+        assert!(
+            feed_timer.lines().any(|l| l == line),
+            "ap-quota-feed.timer: {line}"
+        );
+    }
     let settings_service = include_str!("../../../deploy/ap-watch-settings.service");
     for line in [
         "Type=oneshot",
@@ -5346,4 +5565,178 @@ fn token_expiry_never_leaks_token_in_evidence_argv_or_env_keys() {
         !serialized.contains(secret) && !serialized.contains("SUPER_SECRET_NEVER_LEAK"),
         "token leaked into recorded output"
     );
+}
+
+// spec: specs/ap/watch.md#R19
+#[test]
+fn r19_feed_quota_writes_no_state_file() {
+    let mut f = F::new();
+    set_policy(&mut f, json!({"accounts": {}}));
+    let (v, exit) = f.run(&["--feed-quota"]);
+    assert_eq!(exit, 0, "{v}");
+    let files: Vec<String> = std::fs::read_dir(&f.dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(files, ["quota.lock"]);
+}
+
+// spec: specs/ap/watch.md#R39
+#[test]
+fn r39_feed_quota_reads_live_and_observed_quota_and_applies_one_batch() {
+    let mut f = F::quiet();
+    let work_root = f.dir.parent().unwrap().to_path_buf();
+    let agy_dir = work_root.join("agy-acct");
+    let agy_token = agy_dir.join(".gemini/antigravity-cli/antigravity-oauth-token");
+    std::fs::create_dir_all(agy_token.parent().unwrap()).unwrap();
+    std::fs::write(&agy_token, "synthetic-agy").unwrap();
+
+    let codex_dir = work_root.join("codex-acct");
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    std::fs::write(codex_dir.join("auth.json"), "{\"auth_mode\":\"chatgpt\"}").unwrap();
+
+    set_policy(
+        &mut f,
+        json!({
+            "accounts": {
+                "agy": [agy_dir.to_string_lossy()],
+                "codex": [codex_dir.to_string_lossy()],
+                "claude/sonnet": ["/invented/claude-obs"]
+            }
+        }),
+    );
+    f.agy_quota = json_reply(
+        true,
+        &json!({
+            "command": {
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {"window": "5h", "remaining_fraction": 0.8979, "reset_time": "2026-11-19T05:00:00Z"},
+                                {"window": "weekly", "remaining_fraction": 0.701, "reset_time": "2026-11-23T00:00:00Z"}
+                            ]
+                        }
+                    ]
+                }
+            }
+        }),
+    );
+    // 1795046400 is BASE (2026-11-19T00:00:00Z); + 10800 = 2026-11-19T03:00:00Z.
+    f.codex_quota = Some(json!({
+        "rateLimitsByLimitId": {
+            "codex": {
+                "primary": {"usedPercent": 0, "windowDurationMins": 300, "resetsAt": BASE + 10_800},
+                "secondary": {"usedPercent": 98, "windowDurationMins": 10080, "resetsAt": BASE + 86_400}
+            }
+        }
+    }));
+    f.runs.insert(
+        "run-claude-1".into(),
+        json!({
+            "runtime": "claude",
+            "account": "claude-obs",
+            "started_at": utc(BASE - 120),
+            "ended_at": utc(BASE - 60),
+            "limit": json!({"windows": {
+                "five_hour": {"utilization": 0.35, "resets_at": BASE + 7_200},
+                "seven_day": {"utilization": 0.10, "resets_at": BASE + 172_800}
+            }}).to_string()
+        }),
+    );
+    f.credit_pools.insert(
+        "agy-ultra-5h".into(),
+        json!({
+            "provider": "provider-a",
+            "pool_kind": "rolling_5h",
+            "remaining_pct": 80,
+            "priority": 1
+        }),
+    );
+
+    let (v, exit) = f.run(&["--feed-quota"]);
+    assert_eq!(exit, 0, "{v}");
+    assert_eq!(v["outcome"], "applied");
+    assert_eq!(v["retired"], true);
+    assert_eq!(f.batches.borrow().len(), 1);
+    assert_eq!(f.credit_pools["quota-agy"]["remaining_pct"], 70);
+    assert_eq!(f.credit_pools["quota-agy"]["priority"], 1);
+    assert_eq!(
+        f.credit_pools["quota-agy"]["resets_at"],
+        "2026-11-23T00:00:00Z"
+    );
+    assert_eq!(f.credit_pools["quota-codex"]["remaining_pct"], 2);
+    assert_eq!(f.credit_pools["quota-codex"]["priority"], 1);
+    assert_eq!(
+        f.credit_pools["quota-codex"]["resets_at"],
+        utc(BASE + 86_400)
+    );
+    assert_eq!(f.credit_pools["quota-claude"]["remaining_pct"], 65);
+    assert_eq!(f.credit_pools["quota-claude"]["priority"], 1);
+    assert_eq!(f.credit_pools["agy-ultra-5h"]["remaining_pct"], -1);
+    assert_eq!(f.credit_pools["agy-ultra-5h"]["priority"], 99);
+    assert_eq!(f.credit_pools["agy-ultra-5h"]["provider"], "provider-a");
+
+    // Second run: agy-ultra-5h is already -1 / 99, so it is not re-included in the batch.
+    f.batches.borrow_mut().clear();
+    let (v, exit) = f.run(&["--feed-quota"]);
+    assert_eq!(exit, 0, "{v}");
+    assert_eq!(v["retired"], false);
+    assert_eq!(
+        f.batches.borrow()[0]["actions"].as_array().unwrap().len(),
+        3
+    );
+}
+
+// spec: specs/ap/watch.md#R39
+#[test]
+fn r39_feed_quota_empty_skips_batch_and_errors_exit_1_or_3() {
+    // Empty policy accounts and absent agy-ultra-5h -> no ont action batch, exit 0.
+    let mut f = F::quiet();
+    set_policy(&mut f, json!({"accounts": {}}));
+    let (v, exit) = f.run(&["--feed-quota"]);
+    assert_eq!(exit, 0, "{v}");
+    assert_eq!(v["outcome"], "none");
+    assert!(f.batches.borrow().is_empty());
+
+    // Store refused on batch -> exit 1.
+    let mut f = F::quiet();
+    set_policy(&mut f, json!({"accounts": {"agy": ["/absent-agy"]}}));
+    f.refuse.insert("action_batch".into(), "store_busy".into());
+    let (v, exit) = f.run(&["--feed-quota"]);
+    assert_eq!(exit, 1, "{v}");
+    assert_eq!(v["error"]["code"], "store_refused");
+
+    // Store refused on ont get -> exit 1.
+    let mut f = F::quiet();
+    set_policy(&mut f, json!({"accounts": {"agy": ["/absent-agy"]}}));
+    f.refuse.insert("get".into(), "store_busy".into());
+    let (v, exit) = f.run(&["--feed-quota"]);
+    assert_eq!(exit, 1, "{v}");
+    assert_eq!(v["error"]["code"], "store_refused");
+
+    // Policy absent -> exit 3.
+    let mut f = F::quiet();
+    f.policy = None;
+    let (v, exit) = f.run(&["--feed-quota"]);
+    assert_eq!(exit, 3, "{v}");
+    assert_eq!(v["error"]["code"], "policy_absent");
+
+    // Policy invalid JSON -> exit 3.
+    let mut f = F::quiet();
+    f.policy = Some(PathBuf::from("/invented/policy.json"));
+    f.files
+        .insert("/invented/policy.json".into(), b"{not-json".to_vec());
+    let (v, exit) = f.run(&["--feed-quota"]);
+    assert_eq!(exit, 3, "{v}");
+    assert_eq!(v["error"]["code"], "policy_invalid");
+
+    // UUID I/O error -> exit 3.
+    let mut f = F::quiet();
+    set_policy(&mut f, json!({"accounts": {}}));
+    f.unreadable.insert("/proc/sys/kernel/random/uuid".into());
+    let (v, exit) = f.run(&["--feed-quota"]);
+    assert_eq!(exit, 3, "{v}");
+    assert_eq!(v["error"]["code"], "io_error");
 }

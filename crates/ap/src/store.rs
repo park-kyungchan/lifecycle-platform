@@ -181,6 +181,14 @@ fn send(s: &mut impl System, store: Option<&str>, body: &Value) -> Result<Applie
     let v = call(s, store, &["action", "apply", "--client", "ap"], body)?;
     applied(&v)
 }
+/// One `ont action batch` request; validates `result.outcome` is `"applied"` or `"already_applied"`.
+pub fn batch(s: &mut impl System, store: Option<&str>, body: &Value) -> Result<Value, Failure> {
+    let v = call(s, store, &["action", "batch", "--client", "ap"], body)?;
+    match v["result"]["outcome"].as_str() {
+        Some("applied" | "already_applied") => Ok(v),
+        _ => Err(error("store_answer_unreadable", "action")),
+    }
+}
 fn applied(v: &Value) -> Result<Applied, Failure> {
     let outcome = v["result"]["outcome"].as_str().unwrap_or_default();
     let edits = v["result"]["edits"].as_array();
