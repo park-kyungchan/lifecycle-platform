@@ -63,4 +63,4 @@ Every finding gets one disposition: decide now, unit, named later point, or keep
 
 ## 6. Implementer tiers
 
-A narrow small unit its checks decide may take the small row's implementer tier of `routing.map`, else the large row's; never `agy`. Large units and verifiers: the large row's. Implementer effort is at most `high` (`routing.implementer_efforts`, else `effort_not_allowed`).
+A narrow small unit its checks decide may take the small row's implementer tier of `routing.map` (`policy.json`), else the large row's. Large units and verifiers: the large row's. Effort is at most `high` (`routing.implementer_efforts`, else `effort_not_allowed`).

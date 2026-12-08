@@ -23,7 +23,7 @@ When a request asks for a later stage while an earlier stage's record is missing
 
 ## 3. Four commands
 
-- `ap status --brief` in task dir first: next step, stops, waits, owed uses, holds (`--term <word>` for terms).
+- `ap status --sql-brief` (fallback `--brief`) in task dir first: next step, stops, waits, owed uses, holds (`--term <word>`).
 - `ap orchestrate status`: durable event-driven orchestrator state, Automate rules, and signals.
 - `ap deliver plan`: Apollo release plan, constraints, spoke connectivity, and health probes.
 - `ont` & `ap request`: store reads/actions (`ont render`, `ont schema plan`, `ont scenario`) and user intake (`specs/ap/request.md`).
@@ -58,7 +58,7 @@ English everywhere except user messages (prompts/notes too). Korean only in user
 ## 8. Where things are
 
 - `/root/workspace/platforms/<repo>/`: repos (`git -C /root/workspace/platforms/<repo> show origin/main:<path>` or worktree).
-- `/root/workspace/work/<scope>-<topic>/`: task dirs (`wt/<repo>/`); read `STATE.md` if present.
-- `/root/workspace/external/`: pinned source; corpus `/root/workspace/external/reference-docs/` (ROUTES.md; `/root/.agents/runtime-references/OFFICIAL-DOCS.md` section 4; `palantir/START.md`).
+- `/root/workspace/work/<scope>-<topic>/`: task dirs (`wt/<repo>/`); `work` store is primary (`STATE.md` scratch/legacy only).
+- `/root/workspace/external/`: pinned source; corpus `/root/workspace/external/reference-docs/` (ROUTES.md; `OFFICIAL-DOCS.md` section 4; `palantir/START.md`).
 - `/root/.agents/`: instructions, `skills/`, `runtime-references/`.
 - Store: `ap status`, `ont`.

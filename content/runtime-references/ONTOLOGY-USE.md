@@ -10,15 +10,17 @@ Read when querying work state or writing as Lead. Default store core is `ont-sql
 | Lead & helpers | `ap request`, `ap intent`, `ap unit`, `ont action apply` (`role: lead`, section 4), `ont schema plan` / `install` |
 | Stages | Read-only |
 
-Roles match `deploy/roles.json` (`specs/ap/roles.md`). Run `ont describe < /dev/null` and `ont action list < /dev/null`.
+Roles match `deploy/roles.json` (`specs/ap/roles.md`). Use `< /dev/null` ONLY for 0-arg `ont describe < /dev/null` and `ont action list < /dev/null` — NEVER on piped stdin JSON commands (`ont fn`, `ont render`, `ont get`, `ont action apply`).
 
 ## 2. Reads and functions
 
 ```sh
 set -o pipefail
-ap status --brief        # open intents in current task dir
-ap status --sql-brief    # fast pre-turn SQL packet (sql_work_brief + sql_route_model)
-ap status --text         # all open work and Lead waits
+ap status --sql-brief # fast pre-turn SQL packet (sql_work_brief + sql_route_model)
+ap status --brief # open intents in current task dir
+ap status --text # all open work and Lead waits
+ONT_ROLE=lead ont fn <name> <<< '{}' # work domain (e.g. sql_work_brief)
+ONT_ROLE=academy ont fn <name> <<< '{}' # academy_memory domain
 printf '%s\n' '{"view":"intents_open"}' | ont render
 ap status --brief "$KEY" # one intent from anywhere
 printf '{"view":"units_of_intent","args":{"intent":"%s"}}\n' "$KEY" | ont render
@@ -70,4 +72,4 @@ Fix `code`, `field`, `rule`, `hint`; never retry refused calls unchanged.
 | `projection_stale` | Repair schema/projection mismatch |
 | `store_busy` | Retry after short wait (`ap` retries) |
 
-Reconnect `ont` MCP after engine installs (`BUILD-AND-DELIVERY.md` section 5). Backups: `/var/lib/ontology-platform/ont/v2/backup/`; only an authorized Lead restores them.
+Reconnect `ont` MCP after engine installs (`BUILD-AND-DELIVERY.md` section 5). Backups: `/var/lib/ontology-platform/ont/v2/backup/` (authorized Lead restores only). Scaling/archival: `ap-store-archive`, `ap-storage-check`, `docs/adr/ADR-001-storage-scaling-osv2-cloudsql.md`.

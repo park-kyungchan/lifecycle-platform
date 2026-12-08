@@ -5,7 +5,7 @@ Read when deciding what context to load for a task, which source is authoritativ
 ## 1. The order of loading
 
 Stop at the first step that answers:
-1. `ap status --brief` in task dir: intents, next action, units, holds (`AGENTS.md` section 3).
+1. `ap status --sql-brief` (fast SQL brief; fallback `ap status --brief`) in task dir: intents, next action, units, holds (`AGENTS.md` section 3).
 2. The unit/packet `Read first:` paths (`path:a-b`): read those before anything else.
 3. The matching skill or reference under `/root/.agents/` (`AGENTS.md` section 8).
 4. Owning area/repo: `CODEBASE-ORIENTATION.md` sections 1–2 -> repo `AGENTS.md` at `origin/main` (`git -C /root/workspace/platforms/<repo> show origin/main:AGENTS.md`) -> table start file.
@@ -15,7 +15,7 @@ Stop at the first step that answers:
 ## 2. How to read without waste
 
 - Read by line range (`sed -n '<a>,<b>p' <file>`); search files >~300 lines with `grep -n` first; list directories, never read whole.
-- Query commands instead of copying files (`ap status --brief`, `ap status --term <word>`, `ONTOLOGY-USE.md` section 2, `ont describe`, `ont action list`, `--help`).
+- Query commands instead of copying files (`ap status --sql-brief`, `ap status --brief`, `ap status --term <word>`, `ONTOLOGY-USE.md` section 2, `ont describe`, `ont action list`, `--help`).
 - Read user words in full, never by key alone; cite primary files, not maps/indexes.
 - Oversized tool output means the read was too wide — narrow by range or filter.
 
@@ -47,7 +47,7 @@ Follow section 1. If >~15 reads were needed before first effect, report the rout
 | Kind | Writer | Read via |
 | --- | --- | --- |
 | Session transcript & CLI private memory | That CLI | Resume exact ID only; never import another agent's transcript |
-| Work state (requests, intents, units, runs, findings, holds, principles) | Lead via `ap request`, `ap intent`, `ap unit`, `ont action apply` (`ONTOLOGY-USE.md`) | `ap status --brief` |
+| Work state (requests, intents, units, runs, findings, holds, principles) | Lead via `ap request`, `ap intent`, `ap unit`, `ont action apply` (`ONTOLOGY-USE.md`) | `ap status --sql-brief` / `--brief` |
 | Contracts (code, specs, schemas, tests) | Implementation owner via review | Current Git revision |
 | Operational facts (deployed state, domain records, actions) | Domain owner | Fresh authorized read |
 | Semantic narrative memory | Off until deployed (section 8) | — |
@@ -58,7 +58,7 @@ Never leave shared decisions only in CLI private memory.
 
 | Question | Authority |
 | --- | --- |
-| Next action / allowed work | Current user words, `/root/.agents/AGENTS.md`, `ap status --brief` |
+| Next action / allowed work | Current user words, `/root/.agents/AGENTS.md`, `ap status --sql-brief` / `--brief` |
 | User decisions & rationale | Dated requests, corrections, principles (`ont render`) |
 | Program behavior | Current Git source, compiler, tests |
 | Lifecycle term meaning | `ap status --term <word>` (`AGENTS.md` section 3) |

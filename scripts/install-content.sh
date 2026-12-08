@@ -18,16 +18,19 @@ REPO=$(cd -- "$(dirname -- "$(realpath "$0")")/.." && pwd -P)
 DST=${AP_CONTENT_DST:-/root/.agents}; DST=${DST%/}
 BK=${AP_CONTENT_BACKUP_DIR:-/var/backups/agent-platform-content}
 # Symmetric CLI skill symlink directories: managed by default for the host's /root/.agents target,
-# or explicitly via AP_CLAUDE_SKILLS_DIR / AP_GEMINI_SKILLS_DIR (empty disables).
+# or explicitly via AP_CLAUDE_SKILLS_DIR / AP_GEMINI_SKILLS_DIR / AP_AGY_ACCOUNTS_DIR (empty disables).
 if [ -z "${AP_CONTENT_DST:-}" ]; then
   CLAUDE_SKILLS=${AP_CLAUDE_SKILLS_DIR-/root/.claude/skills}
   GEMINI_SKILLS=${AP_GEMINI_SKILLS_DIR-/root/.gemini/config/skills}
+  AGY_ACCOUNTS=${AP_AGY_ACCOUNTS_DIR-/root/.agy-accounts}
 else
   CLAUDE_SKILLS=${AP_CLAUDE_SKILLS_DIR-}
   GEMINI_SKILLS=${AP_GEMINI_SKILLS_DIR-}
+  AGY_ACCOUNTS=${AP_AGY_ACCOUNTS_DIR-}
 fi
 CLAUDE_SKILLS=${CLAUDE_SKILLS%/}
 GEMINI_SKILLS=${GEMINI_SKILLS%/}
+AGY_ACCOUNTS=${AGY_ACCOUNTS%/}
 refuse() { echo "refuse: $*" >&2; exit 2; }
 stamp=$(date -u +%Y%m%dT%H%M%SZ)-$$
 moved_old=(); placed=()
@@ -60,8 +63,19 @@ sync_skill_dir() { local link_dir=$1 s name link want entry
     fi
   done; }
 sync_skill_links() {
+  local acct sdir
   sync_skill_dir "$CLAUDE_SKILLS"
   sync_skill_dir "$GEMINI_SKILLS"
+  if [ -n "$AGY_ACCOUNTS" ] && [ -d "$AGY_ACCOUNTS" ]; then
+    for acct in "$AGY_ACCOUNTS"/*; do
+      [ -d "$acct/.gemini/config" ] || continue
+      sdir="$acct/.gemini/config/skills"
+      if [ -L "$sdir" ] && [ -n "$GEMINI_SKILLS" ] && [ "$(readlink -- "$sdir")" = "$GEMINI_SKILLS" ]; then
+        continue
+      fi
+      sync_skill_dir "$sdir"
+    done
+  fi
 }
 # Put back what a failed swap changed: remove what was newly placed, then move back what was moved aside.
 restore_moved() { local p
