@@ -72,6 +72,7 @@ fn reply(success: bool, v: Value) -> Answer {
     let bytes = serde_json::to_vec(&v).unwrap();
     Ok(Reply {
         success,
+        exit: None,
         stdout: bytes.clone(),
         bytes,
     })
@@ -1531,6 +1532,7 @@ fn an_unreadable_store_answer_is_a_refusal_in_the_one_form() {
         fn call(&mut self, _: &str, _: &[String], _: &Value, _: u64) -> Answer {
             Ok(Reply {
                 success: false,
+                exit: None,
                 stdout: vec![],
                 bytes: b"not json".to_vec(),
             })

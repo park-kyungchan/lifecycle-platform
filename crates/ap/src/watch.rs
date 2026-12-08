@@ -196,10 +196,15 @@ pub fn epoch(t: &str) -> Option<u64> {
 enum Mode {
     Pass,
     Record { totp: String, replace: bool },
+    ReadSettings,
 }
-/// No argument, or `--record-login --totp-file <absolute path> [--replace]` in any order, each once.
+/// No argument, `--read-settings` alone, or `--record-login --totp-file <absolute path> [--replace]`
+/// in any order, each once.
 fn arguments(argv: &[OsString]) -> Option<Mode> {
     let words: Vec<&str> = argv.iter().map(|a| a.to_str()).collect::<Option<_>>()?;
+    if words == ["--read-settings"] {
+        return Some(Mode::ReadSettings);
+    }
     let (mut record, mut totp, mut replace) = (false, None, false);
     let mut words = words.into_iter();
     while let Some(w) = words.next() {
@@ -232,9 +237,9 @@ impl Drop for Held {
         let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
     }
 }
-/// The watch directory made (mode 0700), then `pass.lock` taken without waiting: None when another
-/// pass holds it (R1).
-fn lock(dir: &Path) -> Result<Option<Held>, Failure> {
+/// The watch directory made (mode 0700), then `name` (`pass.lock` or `settings.lock`) taken
+/// without waiting: None when another caller holds it (R2).
+fn lock(dir: &Path, name: &str) -> Result<Option<Held>, Failure> {
     let io = |what: &str| fail("io_error", "directory", json!(what));
     let mut dirs = std::fs::DirBuilder::new();
     dirs.recursive(true).mode(0o700);
@@ -243,9 +248,7 @@ fn lock(dir: &Path) -> Result<Option<Held>, Failure> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create(true).mode(0o600);
     options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
-    let file = options
-        .open(dir.join("pass.lock"))
-        .map_err(|_| io("the lock"))?;
+    let file = options.open(dir.join(name)).map_err(|_| io("the lock"))?;
     match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
         Ok(()) => Ok(Some(Held(file))),
         Err(e) if e == rustix::io::Errno::WOULDBLOCK => Ok(None),
@@ -274,14 +277,19 @@ pub fn execute(s: &mut impl System, dir: &Path, argv: &[OsString]) -> (Value, u8
     let Some(mode) = arguments(argv) else {
         return refusal("invalid_usage", "args", Value::Null, 2);
     };
-    let held = match lock(dir) {
+    let (lock_name, busy_status) = match mode {
+        Mode::ReadSettings => ("settings.lock", "settings_busy"),
+        Mode::Pass | Mode::Record { .. } => ("pass.lock", "watch_busy"),
+    };
+    let held = match lock(dir, lock_name) {
         Ok(Some(held)) => held,
-        Ok(None) => return (json!({"status": "watch_busy"}), 0),
+        Ok(None) => return (json!({"status": busy_status}), 0),
         Err(f) => return refusal(f.code, &f.field, f.detail, 3),
     };
     let answer = match mode {
         Mode::Pass => pass(s, dir),
         Mode::Record { totp, replace } => record(s, dir, &totp, replace),
+        Mode::ReadSettings => read_settings(s, dir),
     };
     drop(held);
     answer
@@ -293,6 +301,45 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         None => writeln!(std::io::stdout(), "{value}"),
     };
     ExitCode::from(if written.is_ok() { exit } else { 4 })
+}
+
+/// `--read-settings` (R1, R2, R25): run `github/apply --check` and write `settings.json`.
+fn read_settings(s: &mut impl System, dir: &Path) -> (Value, u8) {
+    let reply = checks::run_settings_check(s);
+    let read_at = stamp(s.wall());
+    let (exit, cause, answer) = match reply {
+        Ok(r) => {
+            let code = r.exit.unwrap_or(if r.success { 0 } else { 1 });
+            if code == 0 || code == 1 {
+                match serde_json::from_slice::<Value>(&r.stdout)
+                    .ok()
+                    .filter(Value::is_object)
+                {
+                    Some(ans) => (json!(code), Value::Null, ans),
+                    None => (json!(code), json!("not_json"), Value::Null),
+                }
+            } else {
+                (json!(code), json!(format!("exit {code}")), Value::Null)
+            }
+        }
+        Err(f) => {
+            let cause = match f.detail["cause"].as_str() {
+                Some("timeout") => "timeout",
+                _ => "spawn",
+            };
+            (Value::Null, json!(cause), Value::Null)
+        }
+    };
+    let v = json!({
+        "read_at": read_at,
+        "exit": exit,
+        "cause": cause,
+        "answer": answer,
+    });
+    match replace_file(dir, "settings.json", format!("{v}\n").as_bytes()) {
+        Ok(()) => (v, 0),
+        Err(_) => refusal("io_error", "settings.json", Value::Null, 1),
+    }
 }
 
 /// `--record-login` (R2): `login.json` from the reading of now and the TOTP file's path.
@@ -373,7 +420,7 @@ impl Pass {
         }
     }
     /// The actions of one detector (R4, R5): per signal by its finding's state, then the closes.
-    fn act(&mut self, s: &mut impl System, d: &str, reading: &Reading) {
+    fn act(&mut self, s: &mut impl System, d: &str, reading: &Reading, unreadable_count: u64) {
         let detector = format!("watch:{d}");
         let kind = match d {
             "login" => "security",
@@ -396,9 +443,14 @@ impl Pass {
             Ok(r) => (&r.signals, Some(&r.unknown)),
             Err(cause) => {
                 let what = format!("ap watch could not read the sources of the detector {d}");
+                let severity = if unreadable_count >= 12 {
+                    "urgent"
+                } else {
+                    "act"
+                };
                 own = vec![Signal::new(
                     "unreadable".into(),
-                    "act",
+                    severity,
                     &what,
                     cause.clone(),
                 )];
@@ -439,11 +491,21 @@ impl Pass {
                     }
                 }
                 Some("closed") => {
-                    let mut p = json!({"finding": finding, "evidence": evidence});
+                    let stored = f.map(|f| f["severity"].clone()).unwrap_or(Value::Null);
+                    let mut p = json!({"finding": finding.clone(), "evidence": evidence.clone()});
                     if let Some(subject) = subject(d, sig) {
                         p["subject"] = subject;
                     }
                     self.apply(s, actions::ReopenFinding::NAME, &key, p, Done::Reopened);
+                    // reopen_finding keeps the stored severity (R38): set the signal's in the same pass.
+                    if stored != sig.severity {
+                        let mut p = json!({"finding": finding, "evidence": evidence,
+                            "severity": sig.severity});
+                        if let Some(subject) = subject(d, sig) {
+                            p["subject"] = subject;
+                        }
+                        self.apply(s, actions::SeeFindingAgain::NAME, &key, p, Done::Seen);
+                    }
                 }
                 Some(_) => {}
             }
@@ -526,12 +588,30 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
             }
             "records" => detect::records(s, now, member(d)),
             "accounts" => accounts::detect(s, now, &policy),
-            "checks" => checks::detect(s, now, &policy),
+            "checks" => checks::detect(s, dir, now, &policy),
             "runtimes" => runtimes::detect(s, member(d)),
             _ => drift::detect(s, &policy),
         };
         readings.push((d, reading));
     }
+    let prior_unreadable = prior
+        .as_ref()
+        .and_then(|p| p.get("unreadable"))
+        .and_then(Value::as_object);
+    let counts: Vec<u64> = readings
+        .iter()
+        .map(|(d, reading)| {
+            let prev = prior_unreadable
+                .and_then(|u| u.get(*d))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if reading.is_err() {
+                prev.saturating_add(1)
+            } else {
+                0
+            }
+        })
+        .collect();
     let mut p = Pass {
         session: format!("ww-{}", &drawn[..16]),
         prefix: format!("ww-{}", &drawn[..16]),
@@ -544,12 +624,13 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
         closed: vec![],
         failed: vec![],
     };
-    for (d, reading) in &readings {
-        p.act(s, d, reading);
+    for ((d, reading), &count) in readings.iter().zip(&counts) {
+        p.act(s, d, reading, count);
     }
     let mut next = Map::new();
+    let mut unreadable = Map::new();
     let mut detectors = Map::new();
-    for (d, reading) in &readings {
+    for ((d, reading), &count) in readings.iter().zip(&counts) {
         let (state, signals, member) = match reading {
             Ok(r) => ("ok", r.signals.len(), r.state.as_ref()),
             Err(_) => ("unreadable", 1, member(d)),
@@ -557,12 +638,16 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
         if let Some(m) = member {
             next.insert((*d).to_owned(), m.clone());
         }
+        if count > 0 {
+            unreadable.insert((*d).to_owned(), json!(count));
+        }
         let entry = match *d {
             "host" => json!({"state": state, "signals": signals, "busy": busy}),
             _ => json!({"state": state, "signals": signals}),
         };
         detectors.insert((*d).to_owned(), entry);
     }
+    next.insert("unreadable".to_owned(), Value::Object(unreadable));
     let bytes = format!("{}\n", Value::Object(next));
     if replace_file(dir, "state.json", bytes.as_bytes()).is_err() {
         p.failed

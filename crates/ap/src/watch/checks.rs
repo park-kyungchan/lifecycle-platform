@@ -2,14 +2,18 @@
 //! workflow conclusions, open Dependabot alerts, settings drift from `github/apply --check`, and
 //! stage-token expiry via `gh api --include /rate_limit`.
 use super::{Read, Reading, Signal, epoch, utc};
-use crate::host::{Reply, System};
+use crate::host::{Failure, Reply, System};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::ErrorKind;
+use std::path::Path;
 
 pub const GITHUB_APPLY: &str = "/root/workspace/platforms/lifecycle-platform/github/apply";
 pub const GITHUB_REPOSITORIES: &str =
     "/root/workspace/platforms/lifecycle-platform/github/repositories.json";
 const GH_MS: u64 = 30_000;
+const READ_SETTINGS_MS: u64 = 300_000;
+const SETTINGS_MAX_AGE: u64 = 2 * 3_600;
 const TOKEN_EXPIRY_WINDOW: u64 = 14 * 86_400;
 const PAT_PREFIX: &str = "github_pat_";
 
@@ -27,10 +31,41 @@ fn github_repositories(s: &impl System) -> String {
         .into_owned()
 }
 
+fn failure_cause(f: &Failure) -> &str {
+    f.detail["cause"].as_str().unwrap_or(f.code)
+}
+
+fn exit_label(r: &Reply) -> String {
+    match r.exit {
+        Some(code) => format!("exit {code}"),
+        None => "non-zero exit".to_owned(),
+    }
+}
+
 fn call_words(s: &mut impl System, program: &str, words: &[&str]) -> Result<Reply, String> {
     let args: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
-    s.call(program, &args, &Value::Null, GH_MS)
-        .map_err(|_| format!("{program} {} could not run", words.join(" ")))
+    s.call(program, &args, &Value::Null, GH_MS).map_err(|f| {
+        format!(
+            "{program} {} could not run ({})",
+            words.join(" "),
+            failure_cause(&f)
+        )
+    })
+}
+
+/// Runs `github/apply --check` through `System::call` with its 300 s bound (R1, R25).
+pub(crate) fn run_settings_check(s: &mut impl System) -> Result<Reply, Failure> {
+    let apply_path = github_apply(s);
+    let repos_path = github_repositories(s);
+    let args = [
+        "-I".to_owned(),
+        "-B".to_owned(),
+        apply_path,
+        "--check".to_owned(),
+        "--file".to_owned(),
+        repos_path,
+    ];
+    s.call("python3", &args, &Value::Null, READ_SETTINGS_MS)
 }
 
 fn vuln_alert_repos(s: &impl System) -> Result<BTreeSet<String>, String> {
@@ -73,7 +108,7 @@ fn collect_main_red(s: &mut impl System, repo: &str, out: &mut Vec<Signal>) -> R
         ],
     )?;
     if !r.success {
-        return Err(format!("gh run list {repo} failed"));
+        return Err(format!("gh run list {repo} failed ({})", exit_label(&r)));
     }
     let runs: Value =
         serde_json::from_slice(&r.stdout).map_err(|_| format!("gh run list {repo}: not JSON"))?;
@@ -180,7 +215,10 @@ fn collect_dependabot(
         if is_dependabot_off(&r) {
             return Ok(());
         }
-        return Err(format!("gh api dependabot {repo} failed"));
+        return Err(format!(
+            "gh api dependabot {repo} failed ({})",
+            exit_label(&r)
+        ));
     }
     let alerts: Value = serde_json::from_slice(&r.stdout)
         .map_err(|_| format!("gh api dependabot {repo}: not JSON"))?;
@@ -219,16 +257,57 @@ fn collect_dependabot(
     Ok(())
 }
 
-fn collect_settings(s: &mut impl System, out: &mut Vec<Signal>) -> Result<(), String> {
-    let apply_path = github_apply(s);
-    let repos_path = github_repositories(s);
-    let r = call_words(
-        s,
-        "python3",
-        &["-I", "-B", &apply_path, "--check", "--file", &repos_path],
-    )?;
-    let v: Value = serde_json::from_slice(&r.stdout)
-        .map_err(|_| "github/apply did not print JSON".to_owned())?;
+fn read_settings(s: &impl System, dir: &Path, now: u64) -> Result<Value, String> {
+    let path = dir.join("settings.json");
+    let path_str = path.to_string_lossy();
+    let bytes = match s.read(&path_str) {
+        Ok(b) => b,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Err("settings.json absent".to_owned()),
+        Err(e) => return Err(format!("settings.json cannot be read: {e}")),
+    };
+    let Some(obj) = serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|v| match v {
+            Value::Object(m) => Some(m),
+            _ => None,
+        })
+    else {
+        return Err("settings.json malformed".to_owned());
+    };
+    let Some(read_at) = obj.get("read_at").and_then(Value::as_str).and_then(epoch) else {
+        return Err("settings.json malformed".to_owned());
+    };
+    let Some(exit_val) = obj.get("exit") else {
+        return Err("settings.json malformed".to_owned());
+    };
+    if !exit_val.is_null() && !(exit_val.is_i64() || exit_val.is_u64()) {
+        return Err("settings.json malformed".to_owned());
+    }
+    let Some(cause_val) = obj.get("cause") else {
+        return Err("settings.json malformed".to_owned());
+    };
+    let cause = match cause_val {
+        Value::Null => None,
+        Value::String(c) if !c.is_empty() => Some(c.as_str()),
+        _ => return Err("settings.json malformed".to_owned()),
+    };
+    let Some(answer) = obj.get("answer") else {
+        return Err("settings.json malformed".to_owned());
+    };
+    if cause.is_none() && !answer.is_object() {
+        return Err("settings.json malformed".to_owned());
+    }
+    let age = now.saturating_sub(read_at);
+    if age > SETTINGS_MAX_AGE {
+        return Err(format!("settings.json stale {} min", age / 60));
+    }
+    if let Some(c) = cause {
+        return Err(format!("settings read {c}"));
+    }
+    Ok(answer.clone())
+}
+
+fn collect_settings(v: &Value, out: &mut Vec<Signal>) -> Result<(), String> {
     let repos = v["repositories"]
         .as_array()
         .filter(|_| v["mode"] == "check")
@@ -457,7 +536,12 @@ fn collect_token_expiry(
         };
         let reply = s
             .call_env("gh", &args, &Value::Null, GH_MS, &[("GH_TOKEN", &token)])
-            .map_err(|_| format!("gh api /rate_limit for {repo} could not run"));
+            .map_err(|f| {
+                format!(
+                    "gh api /rate_limit for {repo} could not run ({})",
+                    failure_cause(&f)
+                )
+            });
         drop(token);
         let reply = reply?;
         if !reply.success {
@@ -470,7 +554,10 @@ fn collect_token_expiry(
                 ));
                 continue;
             }
-            return Err(format!("gh api /rate_limit for {repo} failed"));
+            return Err(format!(
+                "gh api /rate_limit for {repo} failed ({})",
+                exit_label(&reply)
+            ));
         }
         let Some((status, header)) = parse_http_response(&reply.stdout) else {
             return Err(format!(
@@ -525,6 +612,7 @@ fn collect_token_expiry(
 /// and stage-token expiry.
 pub(crate) fn detect(
     s: &mut impl System,
+    dir: &Path,
     now: u64,
     policy: &Result<Option<Value>, String>,
 ) -> Reading {
@@ -557,7 +645,8 @@ pub(crate) fn detect(
                 collect_dependabot(s, repo, &mut r.signals)?;
             }
         }
-        collect_settings(s, &mut r.signals)?;
+        let answer = read_settings(s, dir, now)?;
+        collect_settings(&answer, &mut r.signals)?;
     } else {
         r.unknown
             .extend(["main red".into(), "dependabot".into(), "settings".into()]);

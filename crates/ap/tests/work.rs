@@ -56,6 +56,7 @@ fn reply(success: bool, v: &Value) -> Answer {
     let bytes = serde_json::to_vec(v).unwrap();
     Ok(Reply {
         success,
+        exit: None,
         stdout: bytes.clone(),
         bytes,
     })
@@ -63,6 +64,7 @@ fn reply(success: bool, v: &Value) -> Answer {
 fn text(success: bool, t: &str) -> Answer {
     Ok(Reply {
         success,
+        exit: None,
         stdout: t.as_bytes().to_vec(),
         bytes: t.as_bytes().to_vec(),
     })

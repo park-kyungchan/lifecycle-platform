@@ -21,6 +21,7 @@ fn reply(success: bool, v: Value) -> Answer {
     let bytes = serde_json::to_vec(&v).unwrap();
     Ok(Reply {
         success,
+        exit: None,
         stdout: bytes.clone(),
         bytes,
     })

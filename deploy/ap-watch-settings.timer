@@ -1,0 +1,12 @@
+[Unit]
+Description=ap watch --read-settings every hour
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
+
+[Timer]
+OnCalendar=hourly
+AccuracySec=1s
+# A read missed while the host was down is not made up: the next one comes at the next hour.
+Persistent=false
+
+[Install]
+WantedBy=timers.target

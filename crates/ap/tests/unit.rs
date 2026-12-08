@@ -170,6 +170,7 @@ impl System for U {
                     .push((program.into(), args.to_vec(), input.clone()));
                 Ok(Reply {
                     success: false,
+                    exit: None,
                     bytes: vec![],
                     stdout: vec![],
                 })
@@ -193,6 +194,7 @@ impl System for U {
                 };
                 Ok(Reply {
                     success,
+                    exit: None,
                     bytes: stdout.clone(),
                     stdout,
                 })

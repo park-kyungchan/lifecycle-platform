@@ -639,6 +639,7 @@ impl W {
         let stdout = serde_json::to_vec(&v).unwrap();
         Ok(Reply {
             success: v["status"] == "ok",
+            exit: None,
             bytes: stdout.clone(),
             stdout,
         })
@@ -646,6 +647,7 @@ impl W {
     fn text(success: bool, text: &str) -> Answer {
         Ok(Reply {
             success,
+            exit: None,
             bytes: text.as_bytes().to_vec(),
             stdout: text.as_bytes().to_vec(),
         })
@@ -4529,6 +4531,7 @@ fn real_checkout(a: &[String]) -> Answer {
     .unwrap();
     Ok(Reply {
         success: out.status.success(),
+        exit: None,
         bytes: out.stdout.clone(),
         stdout: out.stdout,
     })

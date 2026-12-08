@@ -64,6 +64,7 @@ fn oid(kind: &str, key: &str) -> Value {
 fn said(text: &str) -> Answer {
     Ok(Reply {
         success: false,
+        exit: None,
         bytes: text.as_bytes().to_vec(),
         stdout: vec![],
     })
@@ -72,6 +73,7 @@ fn reply(success: bool, v: &Value) -> Answer {
     let bytes = serde_json::to_vec(v).unwrap();
     Ok(Reply {
         success,
+        exit: None,
         stdout: bytes.clone(),
         bytes,
     })
@@ -1413,6 +1415,7 @@ impl F {
                     Some(v) => ok(v.clone()),
                     None => Ok(Reply {
                         success: false,
+                        exit: None,
                         bytes: b"not found".to_vec(),
                         stdout: vec![],
                     }),
@@ -1456,6 +1459,7 @@ impl System for F {
                 let says = self.fetch_fails.remove(0).as_bytes().to_vec();
                 Ok(Reply {
                     success: false,
+                    exit: None,
                     bytes: says,
                     stdout: vec![],
                 })
@@ -1464,6 +1468,7 @@ impl System for F {
                 self.dead = true;
                 Ok(Reply {
                     success: false,
+                    exit: None,
                     bytes: vec![],
                     stdout: vec![],
                 })
@@ -1482,6 +1487,7 @@ impl System for F {
                 };
                 Ok(Reply {
                     success: !fails,
+                    exit: None,
                     bytes,
                     stdout,
                 })
@@ -1502,6 +1508,7 @@ impl System for F {
                 };
                 Ok(Reply {
                     success,
+                    exit: None,
                     bytes: stdout.clone(),
                     stdout,
                 })
@@ -1524,6 +1531,7 @@ impl System for F {
                 assert_eq!(args, ["--version"]);
                 Ok(Reply {
                     success: true,
+                    exit: None,
                     bytes: vec![],
                     stdout: b"bubblewrap 0.0.0\n".to_vec(),
                 })
@@ -1539,16 +1547,19 @@ impl System for F {
                 match pc_free {
                     Some(true) => Ok(Reply {
                         success: true,
+                        exit: None,
                         bytes: b"0.10\n".to_vec(),
                         stdout: b"0.10\n".to_vec(),
                     }),
                     Some(false) => Ok(Reply {
                         success: true,
+                        exit: None,
                         bytes: b"2.00\n".to_vec(),
                         stdout: b"2.00\n".to_vec(),
                     }),
                     None => Ok(Reply {
                         success: false,
+                        exit: None,
                         bytes: vec![],
                         stdout: vec![],
                     }),
