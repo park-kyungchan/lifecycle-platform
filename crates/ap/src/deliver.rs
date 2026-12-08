@@ -2998,18 +2998,21 @@ pub fn check_request(r: &Value) -> (Value, u8) {
 }
 pub fn cli(argv: &[OsString]) -> ExitCode {
     let only_check = argv.len() == 1 && argv[0] == "check";
+    let only_plan = argv.len() == 1 && argv[0] == "plan";
     let mut bytes = vec![];
     let read = std::io::stdin()
         .take(LIMIT + 1)
         .read_to_end(&mut bytes)
         .is_ok()
         && bytes.len() as u64 <= LIMIT;
-    let (rec, exit) = if !argv.is_empty() && !only_check {
+    let (rec, exit) = if !argv.is_empty() && !only_check && !only_plan {
         invalid("args")
     } else if !read {
         invalid("stdin")
     } else if only_check {
         check_request(&serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    } else if only_plan {
+        crate::deliver_apollo::plan_request(&bytes)
     } else {
         execute(
             &mut Host,
