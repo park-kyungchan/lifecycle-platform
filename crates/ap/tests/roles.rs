@@ -41,7 +41,7 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
 #[test]
 fn grants_hold_the_roles_of_the_table() {
     let s = schema();
-    assert_eq!(s["version"], 29);
+    assert_eq!(s["version"], 30);
     let grants = s["grants"].as_array().unwrap();
     assert_eq!(grants.len(), 11);
     // The grant without a role: the reads and derivations of all kept OTs, no actions or functions.
@@ -123,18 +123,30 @@ fn grants_hold_the_roles_of_the_table() {
     // The services hold what their programs apply and call.
     assert_eq!(
         held["deliver"]["actions"],
-        json!(["close_install", "start_install"])
+        json!(["close_install", "record_release_plan", "start_install"])
+    );
+    assert_eq!(
+        strings(&held["deliver"]["functions"]),
+        ["sql_check_host", "sql_release_plans"]
     );
     assert_eq!(
         held["watch"]["actions"],
         json!([
             "close_finding",
             "open_finding",
+            "record_disposition",
             "reopen_finding",
             "see_finding_again"
         ])
     );
-    assert_eq!(held["dispatch"]["functions"], json!([]));
+    assert_eq!(
+        strings(&held["watch"]["functions"]),
+        ["sql_check_host", "sql_open_sessions"]
+    );
+    assert_eq!(
+        strings(&held["dispatch"]["functions"]),
+        ["sql_check_host", "sql_open_sessions", "sql_unit_trace"]
+    );
     let dispatch_actions = strings(&held["dispatch"]["actions"]);
     assert!(
         dispatch_actions.contains(&"start_run".into())
@@ -146,10 +158,18 @@ fn grants_hold_the_roles_of_the_table() {
         "amend_unit",
         "start_unit_review",
         "carry_review",
+        "start_agent_session",
+        "transition_agent_session",
+        "record_session_event",
+        "upsert_automation_rule",
+        "record_check_run",
     ] {
         assert!(dispatch_actions.contains(&a.to_owned()), "{a}");
     }
-    assert_eq!(strings(&held["measure"]["functions"]), ["cost", "flow"]);
+    assert_eq!(
+        strings(&held["measure"]["functions"]),
+        ["cost", "flow", "sql_cost_by_role", "sql_unit_trace"]
+    );
     // Every action of a service role is an action type of the schema.
     for role in SERVICES {
         for a in strings(&held[role]["actions"]) {

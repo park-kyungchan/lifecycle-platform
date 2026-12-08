@@ -84,7 +84,7 @@ def fake_ont(directory, describe_exit=0, describe=None):
     """An executable `ont` that logs its argv, answers describe as given and refuses any other verb."""
     log = directory / "calls.log"
     answer = directory / "describe.json"
-    answer.write_text(json.dumps(describe if describe is not None else {"status": "ok", "schema": {"work": {"version": 29, "sha256": "0" * 64}}}))
+    answer.write_text(json.dumps(describe if describe is not None else {"status": "ok", "schema": {"work": {"version": 30, "sha256": "0" * 64}}}))
     script = directory / "ont"
     script.write_text(f"""#!{sys.executable} -I
 import json, sys
@@ -157,7 +157,8 @@ class QuestionSet(unittest.TestCase):
                          [{k: v for k, v in g.items() if k != "functions"} for g in schema["grants"]])
         code, _, p = run("probe", "--schema", SCHEMA, "--version", 40, "--role", "measure")
         self.assertEqual(code, 0)
-        self.assertEqual([g["functions"] for g in json.loads(p.stdout)["grants"] if g.get("role") == "measure"], [["cost", "flow"] + names])
+        self.assertEqual([g["functions"] for g in json.loads(p.stdout)["grants"] if g.get("role") == "measure"],
+                         [["cost", "flow", "sql_cost_by_role", "sql_unit_trace"] + names])
         # A name already declared, and a role no grant has.
         d = scratch()
         (d / "probe.json").write_text(json.dumps(probe))

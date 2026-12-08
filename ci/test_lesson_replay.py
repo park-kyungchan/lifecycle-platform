@@ -85,7 +85,8 @@ class Replay(unittest.TestCase):
         self.assertTrue(ONT, "ONT_BIN names the engine `check` found or built")
         self.tmp = Path(tempfile.mkdtemp(prefix="lesson-replay-test-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.store = self.tmp / "store.sqlite"
+        self.store = self.tmp / "store"
+        self.store.mkdir(mode=0o700)
         self.sessions = self.tmp / "sessions"
         self.sessions.mkdir()
         self.install(SCHEMA)
@@ -250,8 +251,7 @@ class Replay(unittest.TestCase):
         L = Lines()
         self.make(L, 1)
         self.write(L)
-        digest = lambda: sorted((p.name, hashlib.sha256(p.read_bytes()).hexdigest()) for p in self.tmp.glob("store.sqlite*") if p.is_file()) + \
-            [("log", hashlib.sha256((self.tmp / "edits.jsonl").read_bytes()).hexdigest())]
+        digest = lambda: sorted((p.name, hashlib.sha256(p.read_bytes()).hexdigest()) for p in self.store.iterdir() if p.is_file() and not p.name.endswith(("-wal", "-shm")))
         before = digest()
         self.ok()
         self.assertEqual(digest(), before)
@@ -276,7 +276,7 @@ class Replay(unittest.TestCase):
         self.fails(self.run_script(days=()), "bad_arguments")
         self.fails(self.run_script("--no-such-option"), "bad_arguments")
         self.fails(self.run_script("--client", "x"), "bad_arguments")  # the engine refuses the flag on reads: the option is not offered
-        self.fails(self.run_script(store=self.tmp / "absent.sqlite"), "store_unreadable")
+        self.fails(self.run_script(store=self.tmp / "absent-store"), "store_unreadable")
         self.fails(self.run_script(ont=str(self.tmp / "no-such-ont")), "ont_not_found")
         self.fails(self.run_script(ont=self.fake_ont(f"echo {MARK}; echo {MARK} >&2; exit 1")), "ont_failed")
         self.fails(self.run_script(ont=self.fake_ont(f"echo {MARK}")), "ont_failed")
@@ -394,7 +394,8 @@ class Replay(unittest.TestCase):
             if name == "type":
                 s["action_types"]["put"]["rules"][0]["create_object"] = "other"
                 s["grants"][0]["read"] = ["other"]
-            store = self.tmp / f"{name}.sqlite"
+            store = self.tmp / f"{name}-store"
+            store.mkdir(mode=0o700)
             path = self.tmp / f"{name}.json"
             path.write_text(json.dumps(s))
             subprocess.run([ONT, "--store", str(store), "schema", "install", str(path)], capture_output=True, check=True)
