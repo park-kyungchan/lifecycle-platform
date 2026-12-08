@@ -62,8 +62,8 @@ export GIT_AUTHOR_NAME=walk GIT_AUTHOR_EMAIL=walk@example.invalid GIT_COMMITTER_
 export AP_INSTALL_DIR=$W/install AP_BACKUP_DIR=$W/backup AP_INSTALL_LOCK=$W/install.lock
 export AP_CONTENT_DST=$W/agents AP_CONTENT_BACKUP_DIR=$W/content-backup AP_DELIVER_LOCK=$W/deliver.lock
 export ONT_INSTALL_BIN_DIR=$W/ont-bin ONT_INSTALL_STATE_DIR=$W/ont-state AP_UNIT_DIR=$W/units
-STORE=$ONT_INSTALL_STATE_DIR/ont/ontology.sqlite
-mkdir -p "$ONT_INSTALL_BIN_DIR" "$ONT_INSTALL_STATE_DIR/ont"
+STORE=$ONT_INSTALL_STATE_DIR/ont/v2
+mkdir -p "$ONT_INSTALL_BIN_DIR" "$STORE"
 unset INVOCATION_ID CARGO_TARGET_DIR
 export WALK=$W WALK_MV=$MV
 
@@ -113,7 +113,7 @@ printf '# walk\n\nOwner: walk\n' > "$W/work/walk/STATE.md"
 # The roles file the engine reads beside the store (engine action.md R113), mode 0644, this user's uid to every role of
 # the schema's grants; the origin carries the same bytes as deploy/roles.json, so the roles step of every call finds the
 # host's file the same (specs/ap/deliver.md R58).
-python3 -I - "$REPO/ontology/work.schema.json" "$O/ontology/work.schema.json" "$W/work" "$ONT_INSTALL_STATE_DIR/ont/roles.json" "$O/deploy/roles.json" <<'PY'
+python3 -I - "$REPO/ontology/work.schema.json" "$O/ontology/work.schema.json" "$W/work" "$STORE/roles.json" "$O/deploy/roles.json" <<'PY'
 import json, os, sys
 d = json.load(open(sys.argv[1]))
 open(sys.argv[2], 'w').write(json.dumps(d, indent=1) + '\n')

@@ -311,7 +311,7 @@ The settings are the JSON file `/etc/agent-platform/backup.json` (another path: 
 
 | Member | Meaning | Default |
 | --- | --- | --- |
-| `store` | the store's file (an absolute path) | `/var/lib/ontology-platform/ont/ontology.sqlite` |
+| `store` | the store's path (an absolute path) | `/var/lib/ontology-platform/ont/v2` |
 | `state` | a directory (absolute) for the lock and `last.json` | `/var/lib/agent-platform/backup` |
 | `remote` | an `rclone` path `name:dir/sub` (letters, digits, `_`, `.`, `-`, `/`; no `..`); absent or `""` means no remote. The `rclone` configuration of root names `name` | none |
 | `keep` | how many files stay on the remote, 1 to 60 | 14 |

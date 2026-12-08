@@ -143,7 +143,7 @@ This fixes the representation; calendar validity requires tighter ranges too.
 
 ## The clock of the default store
 
-- R104: `--now` is refused `now_at_default_store` (exit 2, `field` `--now`) when `--store` names the default store `/var/lib/ontology-platform/ont/ontology.sqlite` by any spelling: the comparison that refuses a file install there (canonical paths equal, one file by device and inode, or equal after the parent directory is resolved). A spelling through `..` or a link names the default store only where its directory exists. It holds for every command other than help and version, `mcp` included, after `read_only_call`, before the uid check and before a store file is opened. `--now` without `--store` stays `now_requires_store`; `--now` on any other store and the library's injected clock (R60) are unchanged.
+- R104: `--now` is refused `now_at_default_store` (exit 2, `field` `--now`) when `--store` or `--sql-store` names the default store `/var/lib/ontology-platform/ont/v2` by any spelling: the comparison that refuses a file install there (canonical paths equal, one file by device and inode, or equal after the parent directory is resolved). A spelling through `..` or a link names the default store only where its directory exists. It holds for every command other than help and version, `mcp` included, after `read_only_call`, before the uid check and before a store file is opened. `--now` without `--store` or `--sql-store` stays `now_requires_store`; `--now` on any other store and the library's injected clock (R60) are unchanged.
 
 ## One domain per call
 

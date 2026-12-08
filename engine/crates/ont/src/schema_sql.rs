@@ -4,7 +4,8 @@
 //! installer's identity, the accepting request and the backup kept until
 //! the next install.
 use crate::schema::{
-    CommitInstallRequest, InstallRequest, check_provenance, read_schema_file, schema_input_refusal,
+    CommitInstallRequest, InstallRequest, candidate_domain, check_outcome, check_provenance,
+    others_for, read_schema_file, schema_input_refusal,
 };
 use crate::{Answer, Context, Failure, Refusal, pin_json};
 use ont_core::schema::Schema;
@@ -69,6 +70,24 @@ fn plan_answer(plan: &Plan) -> Value {
         map.insert("plan_sha256".into(), json!(plan.sha256()));
     }
     value
+}
+
+/// `schema check FILE` on an `ont-sql` directory: checks against installed
+/// domains when `dir` exists, never creating or writing anything.
+pub(crate) fn check(file: &Path, dir: &Path) -> Result<Answer, Failure> {
+    let bytes = read_schema_file(file)?;
+    let store_exists = dir.exists();
+    let (others, against) = if store_exists {
+        let store = crate::sql::open(dir)?;
+        let set = store.schema_set();
+        (
+            others_for(set, &candidate_domain(&bytes)),
+            set.pins().keys().cloned().collect(),
+        )
+    } else {
+        (std::collections::BTreeSet::new(), Vec::new())
+    };
+    check_outcome(&bytes, &others, against, store_exists)
 }
 
 /// `ont --sql-store DIR schema plan FILE` (R12): reads FILE, opens DIR and
@@ -178,6 +197,14 @@ pub(crate) fn install(
     dir: &Path,
 ) -> Result<Answer, Failure> {
     crate::refuse_read_only(ctx)?;
+    if matches!(form, InstallForm::File(_)) && crate::schema::install_requires_commit(dir) {
+        return Err(Refusal::input(
+            "install_requires_commit",
+            "--store",
+            "default store schema install requires a merged commit",
+        )
+        .into());
+    }
     if let InstallForm::File(req) = form {
         check_provenance(req)?;
     }

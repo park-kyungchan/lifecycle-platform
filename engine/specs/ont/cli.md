@@ -25,6 +25,7 @@ Moved from crates/ont/README.md ("binary install script", "Usage and input diagn
 - R12: Refusals for malformed fields carry `field` (a JSON pointer, or option name) and `rule`, without the rejected value; unknown command/option refusals also carry `hint: "ont help"`.
 
 - R13: A render consumer records the required block count N and always passes `ont render --check FILE --expect-blocks N`; a mismatch refuses with `render_block_count`, `expected`, and `found`, including a balanced fence that hides a real block from the parser.
+- R15: Without `--store` or `--sql-store`, `ont` uses the `ont-sql` core on `/var/lib/ontology-platform/ont/v2` (`DEFAULT_STORE`). `--sql-store DIR` uses `ont-sql` on `DIR`. With `--store PATH`: `store convert` reads a legacy single-file store; an existing real directory routes to `ont-sql`; for every command other than `store convert`, `/var/lib/ontology-platform/ont/ontology.sqlite` (`LEGACY_DEFAULT_STORE`, by exact or aliased path) refuses `store_format_old` at `--store` with a hint naming `ont store convert`; explicit non-directory scratch paths stay on the legacy core until `e1-remove-old`.
 
 The tailnet HTTP server subcommand `ont serve` is specified in `specs/ont/serve.md`.
 

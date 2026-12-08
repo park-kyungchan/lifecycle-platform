@@ -836,15 +836,16 @@ fn commit_install_refusals_write_nothing() {
 fn file_install_on_default_store_path_is_refused_by_the_decision() {
     // spec: specs/ont/store.md#R9
     // spec: specs/ont/schema-language.md#R16
+    assert_eq!(ont::DEFAULT_STORE, "/var/lib/ontology-platform/ont/v2");
     assert_eq!(
-        ont::DEFAULT_STORE,
+        ont::LEGACY_DEFAULT_STORE,
         "/var/lib/ontology-platform/ont/ontology.sqlite"
     );
     assert!(ont::schema::install_requires_commit(std::path::Path::new(
         ont::DEFAULT_STORE
     )));
     assert!(!ont::schema::install_requires_commit(std::path::Path::new(
-        "/tmp/example/ontology.sqlite"
+        "/tmp/example/v2"
     )));
 }
 
