@@ -25,19 +25,19 @@
   },
   "accounts": {
     "agy": [
-      "/root/.agy-template"
+      "/root/.agy-template-c"
     ],
     "agy/implementer": [
-      "/root/.agy-template"
+      "/root/.agy-template-c"
     ],
     "agy/fixer": [
-      "/root/.agy-template"
+      "/root/.agy-template-c"
     ],
     "agy/reviewer": [
-      "/root/.agy-template"
+      "/root/.agy-template-c"
     ],
     "agy/gemini-4-neon-high": [
-      "/root/.agy-template"
+      "/root/.agy-template-c"
     ],
     "codex": [
       "/root/.codex-template"
