@@ -1,7 +1,7 @@
 {
   "format": "ontology-schema/v1",
   "domain": "work",
-  "version": 31,
+  "version": 32,
   "namespace": {
     "instance": "vps://palantirkc",
     "account": "root"
@@ -11688,6 +11688,47 @@
       },
       "sql": "SELECT p._key AS pool_key, p.provider AS provider, p.pool_kind AS pool_kind, coalesce(p.remaining_pct, 100) AS remaining_pct, coalesce(p.remaining_units, '') AS remaining_units, coalesce(p.expires_at, '') AS expires_at, p.priority AS priority, CASE WHEN p.pool_kind = 'rolling_5h' AND coalesce(p.remaining_pct, 100) >= 15 THEN 1 WHEN p.pool_kind = 'monthly_credit' AND coalesce(p.remaining_pct, 100) > 0 THEN 2 WHEN coalesce(p.remaining_pct, 100) >= 15 THEN 3 ELSE 4 END AS tier_rank, CASE lower(coalesce(:risk_tier, 'medium')) WHEN 'low' THEN 'fast_low' WHEN 'high' THEN 'frontier_high' ELSE 'balanced_medium' END AS recommended_tier, CASE WHEN p.pool_kind = 'rolling_5h' AND coalesce(p.remaining_pct, 100) >= 15 THEN 'rolling_5h_preferred' WHEN p.pool_kind = 'monthly_credit' AND coalesce(p.remaining_pct, 100) > 0 THEN 'monthly_credit_expiring_first' WHEN coalesce(p.remaining_pct, 100) >= 15 THEN 'priority_pool' ELSE 'depleted_fallback' END AS route_reason FROM object_credit_pool AS p ORDER BY tier_rank ASC, CASE WHEN p.pool_kind = 'monthly_credit' THEN coalesce(p.expires_at, '9999-12-31T23:59:59Z') ELSE '9999-12-31T23:59:59Z' END ASC, p.priority ASC, coalesce(p.remaining_pct, 100) DESC, p._key ASC",
       "answer_bytes": 65536
+    },
+    "sql_units_owing_use": {
+      "kind": "sql",
+      "description": "List merged units whose use is required (non-empty and not prefixed none:) and whose used_at is still unset.",
+      "parameters": {},
+      "returns": {
+        "array": {
+          "struct": {
+            "unit_key": "string",
+            "intent_key": "string",
+            "class": "string",
+            "use": "string",
+            "merged_commit": "string",
+            "ended_at": "string"
+          }
+        }
+      },
+      "sql": "SELECT u._key AS unit_key, coalesce(json_extract(u.intent, '$.native_key'), '') AS intent_key, u.class AS class, u.use AS use, coalesce(u.merged_commit, '') AS merged_commit, coalesce(u.ended_at, '') AS ended_at FROM object_unit AS u WHERE u.state = 'merged' AND u.use IS NOT NULL AND u.use != '' AND u.use NOT LIKE 'none:%' AND u.used_at IS NULL ORDER BY coalesce(u.ended_at, '') ASC, u._key ASC",
+      "answer_bytes": 65536
+    },
+    "sql_work_brief": {
+      "kind": "sql",
+      "description": "Pre-filtered single-query work overview of open intents (draft, confirmed) with unit counts (merged, draft, owing_use), active holds, open findings, and top credit pool.",
+      "parameters": {},
+      "returns": {
+        "array": {
+          "struct": {
+            "intent_key": "string",
+            "status": "string",
+            "outcome": "string",
+            "units_merged": "integer",
+            "units_draft": "integer",
+            "units_owing_use": "integer",
+            "active_holds": "integer",
+            "open_findings": "integer",
+            "top_credit_pool": "string"
+          }
+        }
+      },
+      "sql": "SELECT i._key AS intent_key, i.status AS status, substr(coalesce(i.outcome, ''), 1, 160) AS outcome, (SELECT count(*) FROM object_unit AS u WHERE json_extract(u.intent, '$.native_key') = i._key AND u.state = 'merged') AS units_merged, (SELECT count(*) FROM object_unit AS u WHERE json_extract(u.intent, '$.native_key') = i._key AND u.state = 'draft') AS units_draft, (SELECT count(*) FROM object_unit AS u WHERE json_extract(u.intent, '$.native_key') = i._key AND u.state = 'merged' AND u.use IS NOT NULL AND u.use != '' AND u.use NOT LIKE 'none:%' AND u.used_at IS NULL) AS units_owing_use, (SELECT count(*) FROM object_hold AS h WHERE h.status = 'active') AS active_holds, (SELECT count(*) FROM object_finding AS f WHERE f.state = 'open') AS open_findings, coalesce((SELECT p._key FROM object_credit_pool AS p ORDER BY CASE WHEN p.pool_kind = 'rolling_5h' AND coalesce(p.remaining_pct, 100) >= 15 THEN 1 WHEN p.pool_kind = 'monthly_credit' AND coalesce(p.remaining_pct, 100) > 0 THEN 2 WHEN coalesce(p.remaining_pct, 100) >= 15 THEN 3 ELSE 4 END ASC, CASE WHEN p.pool_kind = 'monthly_credit' THEN coalesce(p.expires_at, '9999-12-31T23:59:59Z') ELSE '9999-12-31T23:59:59Z' END ASC, p.priority ASC, coalesce(p.remaining_pct, 100) DESC, p._key ASC LIMIT 1), '') AS top_credit_pool FROM object_intent AS i WHERE i.status IN ('draft', 'confirmed') ORDER BY i.amended_at ASC, i._key ASC",
+      "answer_bytes": 65536
     }
   },
   "grants": [
@@ -11859,7 +11900,9 @@
         "sql_release_plans",
         "sql_route_model",
         "sql_stop_disposition",
-        "sql_unit_trace"
+        "sql_unit_trace",
+        "sql_units_owing_use",
+        "sql_work_brief"
       ]
     },
     {
@@ -11919,7 +11962,9 @@
         "sql_open_sessions",
         "sql_route_model",
         "sql_stop_disposition",
-        "sql_unit_trace"
+        "sql_unit_trace",
+        "sql_units_owing_use",
+        "sql_work_brief"
       ]
     },
     {
@@ -11960,7 +12005,9 @@
         "sql_merge_clearance",
         "sql_release_plans",
         "sql_route_model",
-        "sql_stop_disposition"
+        "sql_stop_disposition",
+        "sql_units_owing_use",
+        "sql_work_brief"
       ]
     },
     {
@@ -12004,7 +12051,9 @@
         "sql_merge_clearance",
         "sql_open_sessions",
         "sql_route_model",
-        "sql_stop_disposition"
+        "sql_stop_disposition",
+        "sql_units_owing_use",
+        "sql_work_brief"
       ]
     },
     {
@@ -12053,7 +12102,9 @@
         "sql_merge_clearance",
         "sql_route_model",
         "sql_stop_disposition",
-        "sql_unit_trace"
+        "sql_unit_trace",
+        "sql_units_owing_use",
+        "sql_work_brief"
       ]
     },
     {
@@ -12858,6 +12909,46 @@
         {
           "header": "Priority",
           "property": "priority"
+        }
+      ]
+    },
+    "eval_runs": {
+      "object_type": "eval_run",
+      "args": [],
+      "order": [
+        {
+          "property": "at",
+          "direction": "desc"
+        },
+        {
+          "property": "$key",
+          "direction": "asc"
+        }
+      ],
+      "columns": [
+        {
+          "header": "Suite",
+          "property": "suite"
+        },
+        {
+          "header": "Model",
+          "property": "target_model"
+        },
+        {
+          "header": "Passed",
+          "property": "passed"
+        },
+        {
+          "header": "Failed",
+          "property": "failed"
+        },
+        {
+          "header": "Score bps",
+          "property": "score_bps"
+        },
+        {
+          "header": "At",
+          "property": "at"
         }
       ]
     }

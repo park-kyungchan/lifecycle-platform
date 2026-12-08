@@ -1025,6 +1025,36 @@ pub fn function(
         _ => Err(unreadable()),
     }
 }
+/// Like `function`, supplying `ONT_ROLE=<default_role>` when `ONT_ROLE` is absent or empty.
+pub fn function_with_default_role(
+    s: &mut impl System,
+    store: Option<&str>,
+    name: &str,
+    parameters: &Value,
+    default_role: &str,
+) -> Result<Value, Failure> {
+    if s.environment()
+        .iter()
+        .any(|(k, v)| k == "ONT_ROLE" && !v.is_empty())
+    {
+        return function(s, store, name, parameters);
+    }
+    let unreadable = || error("store_answer_unreadable", "fn");
+    let body = json!({ "parameters": parameters });
+    let mut a = crate::host::args(&["fn", name]);
+    if let Some(store) = store {
+        a.extend(crate::host::args(&["--store", store]));
+    }
+    let reply = s.call_env("ont", &a, &body, FUNCTION_MS, &[("ONT_ROLE", default_role)])?;
+    let v: Value = serde_json::from_slice(&reply.bytes).map_err(|_| unreadable())?;
+    if v["status"] == "refused" && v["code"].is_string() {
+        return Err(fail(REFUSED, "fn", v));
+    }
+    match v.get("answer") {
+        Some(answer) if reply.success && v["function"] == name => Ok(answer.clone()),
+        _ => Err(unreadable()),
+    }
+}
 /// The first cell of a row of a rendered table: `| a | b |` gives `a`; `\|` and `\\` are unescaped.
 fn first_cell(row: &str) -> Option<String> {
     let mut chars = row.strip_prefix("| ")?.chars().peekable();

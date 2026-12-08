@@ -9,23 +9,34 @@ Use when routing workloads across Google Ultra subscription pools, GCP/GenAI clo
 
 ## 1. Value priority order
 
-Consume renewable and expiring pools in this order before spending durable budget or scarce VPS disk:
+Consume renewable and expiring pools in this order before spending durable budget or scarce VPS disk (check live pool rankings with `ont fn sql_route_model`):
 
 1. **Rolling 5-hour refresh pools first**: send interactive coding, review, and reasoning bursts to Antigravity (`agy`) rolling 5-hour subscription pools before touching weekly caps or metered API credits.
-2. **Monthly expiring GCP / GenAI cloud credits**: offload 24/7 VPS background workloads, batch inference, and scheduled pipelines while the local PC is off so monthly credits do not expire unused.
+2. **Monthly expiring GCP / GenAI cloud credits**: route eligible workloads across all 6 multi-purpose axes below so monthly credits never expire unused (no artificial per-use caps; prioritize earliest-expiring pools).
 3. **Colab GPU units**: run GPU-bound training, embedding, or heavy evaluation jobs on Colab GPU runtimes instead of CPU-bound VPS execution.
-4. **Large cloud storage offload**: move cold archives, dataset snapshots, and build/backup artifacts off the VPS root filesystem to GCS or Drive to stay safely above the 10,240 MiB disk floor (`BUILD-AND-DELIVERY.md` section 2).
+4. **Large cloud storage offload (GCS / 30TB Drive)**: move cold archives, dataset snapshots, and build/backup artifacts off the VPS root filesystem to stay safely above the 10,240 MiB disk floor (`BUILD-AND-DELIVERY.md` section 2).
 5. **Creative studio tools**: reserve media/creative studio quotas for user-directed multimedia tasks.
 
-## 2. Avoiding `rclone` shared-quota stalls
+## 2. Six multi-purpose GCP credit axes & multimodal tools
+
+Use monthly GCP/GenAI credits flexibly across six complementary workloads:
+
+1. **Multimodal PDF/OCR & media ingestion**: parse scanned PDFs, diagrams, lecture handouts, and video directly with multimodal Vertex/GenAI endpoints; use `ap-yt-transcribe` for multimodal YouTube transcription and visual frame extraction instead of brittle text-only scrapers.
+2. **Batch Eval & Evolve hillclimbing**: run deterministic evaluation suites and shadow hillclimbing proposals (`ap evolve`) against production snapshots in batch rather than consuming interactive turns.
+3. **GCS & 30TB Drive archival offload**: offload cold archives, corpus snapshots, and large backups via `gcloud storage` (`cp`, `rsync`, `ls`), Google Official Managed Remote MCP (`https://drivemcp.googleapis.com/mcp/v1`), or `rclone` with a user-owned GCP OAuth `client_id`.
+4. **24/7 PC-off VPS offload**: execute overnight batch pipelines, indexing, and scheduled verification on VPS-reachable cloud endpoints while the local PC is powered off.
+5. **Contextual Hybrid embeddings & search**: build and refresh semantic + lexical hybrid indexes (`tools/find.py --hybrid`) over reference corpora and work artifacts using cloud embedding endpoints.
+6. **Media & visual assets**: generate diagrams, visual explainers, and user-directed multimedia artifacts; use NotebookLM Remote MCP (`https://notebook.googleapis.com/mcp`) for grounded notebook synthesis and audio/briefing workflows.
+
+## 3. Avoiding `rclone` shared-quota stalls
 
 Built-in shared `rclone` OAuth clients hit global Google Drive rate limits (`403`/`429` quota stalls). Match the tool to the workload:
 
-- **Interactive CLI-agnostic Drive access**: use the Google Official Managed Remote MCP (`https://drivemcp.googleapis.com/mcp/v1`) configured in the active CLI's MCP settings (`CLI-RUNTIMES.md` sections 1 and 5).
+- **Interactive CLI-agnostic Drive & Notebook access**: use Google Official Managed Remote MCPs (`https://drivemcp.googleapis.com/mcp/v1` and `https://notebook.googleapis.com/mcp`) configured in the active CLI's MCP settings (`CLI-RUNTIMES.md` sections 1 and 5).
 - **Bulk GCS archival and offload**: use `gcloud storage` (`cp`, `rsync`, `ls`) directly against GCS buckets for cold artifacts, snapshots, and large transfers.
 - **Batch `rclone` Drive sync**: when `rclone` is required for scheduled or batch Drive sync, configure a dedicated user-owned GCP OAuth `client_id` in the local `rclone` config—never rely on the shared default client.
 
-## 3. Safety boundaries
+## 4. Safety boundaries
 
 - **Never print, log, or commit credentials**: keep OAuth tokens, client secrets, service-account keys, `rclone` configs, and ADC credential files out of stdout, logs, commits, and store records (`AGENTS.md` section 5).
 - **Protect external shared folders**: never modify, move, or delete external shared Google Drive or GCS folders without explicit user instruction in the current task.

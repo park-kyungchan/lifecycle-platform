@@ -16,7 +16,8 @@
       "gemini-4-carbon-high",
       "sonnet",
       "haiku",
-      "gpt-6.1-terra"
+      "gpt-6.1-terra",
+      "gpt-6-luna"
     ],
     "never": [
       "*-contributor"

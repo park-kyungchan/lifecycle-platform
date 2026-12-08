@@ -17,6 +17,7 @@ Roles match `deploy/roles.json` (`specs/ap/roles.md`). Run `ont describe < /dev/
 ```sh
 set -o pipefail
 ap status --brief        # open intents in current task dir
+ap status --sql-brief    # fast pre-turn SQL packet (sql_work_brief + sql_route_model)
 ap status --text         # all open work and Lead waits
 printf '%s\n' '{"view":"intents_open"}' | ont render
 ap status --brief "$KEY" # one intent from anywhere
@@ -24,9 +25,9 @@ printf '{"view":"units_of_intent","args":{"intent":"%s"}}\n' "$KEY" | ont render
 printf '{"id":{"object_type":"intent","namespace":{"instance":"vps://palantirkc","account":"root"},"native_key":"%s"}}\n' "$KEY" | ont get
 ```
 
-- Zero-arg views: `intents_open`, `units_live`, `runs_running`, `findings_open`, `holds_on_work`, `principles`, `requests_unrouted`, `installs`, `bottlenecks`, `credit_pools`.
+- Zero-arg views: `intents_open`, `units_live`, `runs_running`, `findings_open`, `holds_on_work`, `principles`, `requests_unrouted`, `installs`, `bottlenecks`, `credit_pools`, `eval_runs`.
 - Single-arg views (native key): `units_of_intent` / `criteria_of_intent` (`intent`), `runs_of_unit` / `reviews_of_unit` (`unit`), `requests_by_topic` (`topic`).
-- Store functions (`ont fn <name>` with JSON stdin): `horizon`, `cost`, `flow`, `share`; SQL functions `sql_cost_by_role`, `sql_unit_trace`, `sql_check_host`, `sql_open_sessions`, `sql_release_plans`, `sql_merge_clearance`, `sql_stop_disposition`, `sql_route_model`.
+- Store functions (`ont fn <name>` with JSON stdin): `horizon`, `cost`, `flow`, `share`; SQL functions `sql_cost_by_role`, `sql_unit_trace`, `sql_check_host`, `sql_open_sessions`, `sql_release_plans`, `sql_merge_clearance`, `sql_stop_disposition`, `sql_route_model`, `sql_units_owing_use`, `sql_work_brief`.
 - Schema planning: `ont schema plan <schema-file>` diffs a candidate schema before `ont schema install`.
 - Response: `search`/`around` -> `result.objects[].head.fields.<prop>.value`; `get` -> `observations[]` matching `head`; `render` -> `markdown`, `rows`, `truncated`. Check `result.basis.qualified` and loop `result.continuation` until null.
 

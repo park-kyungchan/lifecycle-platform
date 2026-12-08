@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fast ont-sql v31 schema rehearsal for ontology/work.schema.json.
+# Fast ont-sql v32 schema rehearsal for ontology/work.schema.json.
 # Usage: bash ontology/rehearsal.sh /path/to/ont
 set -euo pipefail
 [[ $# == 1 ]] || { echo 'usage: rehearsal.sh /path/to/ont' >&2; exit 2; }
@@ -75,7 +75,7 @@ def created(res, kind):
     return next(e["id"] for e in res["edits"] if e["id"]["object_type"] == kind and e["change"] == "initial")
 
 
-# 1. Seed roles.json from deploy/roles.json and install work@31 into the fresh ont-sql store.
+# 1. Seed roles.json from deploy/roles.json and install work@32 into the fresh ont-sql store.
 all_roles = sorted(json.loads(ROLES_SRC.read_text(encoding="utf-8"))["principals"]["uid:0"])
 principals = {"uid:0": all_roles}
 if os.geteuid() != 0:
@@ -84,12 +84,12 @@ if os.geteuid() != 0:
 (STORE / "roles.json").chmod(0o644)
 
 schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
-assert schema["version"] == 31, schema["version"]
+assert schema["version"] == 32, schema["version"]
 inst = ok(["schema", "install", str(SCHEMA)])
-assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 31 and (STORE / "work.sqlite").is_file(), inst
+assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 32 and (STORE / "work.sqlite").is_file(), inst
 
 desc = ok(["describe"])
-assert desc["schema"]["work"]["version"] == 31
+assert desc["schema"]["work"]["version"] == 32
 assert len(desc["result"]["object_types"]) == len(schema["object_types"])
 assert len(desc["result"]["action_types"]) == len(schema["action_types"])
 
@@ -258,5 +258,48 @@ apply("close_unit_review", "rev-3-close", {"review": rev_3, "verdict": "revise",
 sd_3 = fn("sql_stop_disposition", {"unit": "u-v30"}, "lead")
 assert sd_3["disposition"] == "stop" and sd_3["reason"] == "review_round_cap_reached" and sd_3["review_rounds"] == 3, sd_3
 
-print("v31 ont-sql rehearsal: ok")
+# 8. work@32 additions: eval_runs view, sql_units_owing_use, and sql_work_brief.
+v_evals = ok(["render"], body={"view": "eval_runs", "args": {}})
+v_evals = v_evals.get("result", v_evals)
+assert v_evals["rows"] == 1 and "intake" in v_evals["markdown"] and "10000" in v_evals["markdown"], v_evals
+
+# Merge an objective unit with a required `use` and verify sql_units_owing_use + sql_work_brief.
+u_use = oid("unit", "u-owing")
+apply("add_unit", "unit-owing-add", {"unit": u_use, "lane": "objective", "class": "plain", "intent": intent_id,
+                                     "objective": "Verify owing use.", "use": "Run rehearsal proof.",
+                                     "repository": "owner/repo", "write_set": ["src/**"],
+                                     "acceptance": [{"check": "./check", "kind": "invariant"}],
+                                     "implementer": tier, "verifier": tier})
+plan_rev = created(apply("start_unit_review", "plan-rev-1", {"kind": "plan", "head": head_sha, "model": "fixture-model", "effort": "high",
+                                                             "prompt": "/tmp/pp.md", "prompt_sha256": "d" * 64, "intent": intent_id, "round": 1}, role="dispatch"), "review")
+apply("close_unit_review", "plan-rev-1-close", {"review": plan_rev, "verdict": "accept", "report": "/tmp/pr.md", "report_sha256": "e" * 64,
+                                                "session": "rehearsal-reviewer"}, role="dispatch")
+apply("ready_unit", "unit-owing-ready", {"unit": u_use, "intent": intent_id})
+apply("start_unit", "unit-owing-start", {"unit": u_use, "intent": intent_id}, role="dispatch")
+apply("record_head", "unit-owing-head", {"unit": u_use, "head": head_sha, "writers": ["rehearsal-writer"]}, role="dispatch")
+rev_use = created(apply("start_unit_review", "unit-owing-rev", {"kind": "packet", "head": head_sha, "model": "fixture-model", "effort": "high",
+                                                                "prompt": "/tmp/pu.md", "prompt_sha256": "d" * 64, "unit": u_use, "round": 1}, role="dispatch"), "review")
+apply("close_unit_review", "unit-owing-rev-close", {"review": rev_use, "verdict": "accept", "report": "/tmp/ru.md", "report_sha256": "e" * 64,
+                                                    "session": "rehearsal-reviewer", "unit": u_use}, role="dispatch")
+apply("accept_unit", "unit-owing-acc", {"unit": u_use, "head": head_sha}, role="dispatch")
+apply("merge_unit", "unit-owing-merge", {"unit": u_use, "head": head_sha, "merged_commit": head_sha, "intent": intent_id}, role="dispatch")
+
+owing_before = fn("sql_units_owing_use", {}, "watch")
+assert len(owing_before) == 1 and owing_before[0]["unit_key"] == "u-owing" and owing_before[0]["intent_key"] == "rehearsal-v30", owing_before
+
+brief = fn("sql_work_brief", {}, "lead")
+assert len(brief) == 1, brief
+row = brief[0]
+assert row["intent_key"] == "rehearsal-v30" and row["status"] == "confirmed", row
+assert row["units_merged"] == 1 and row["units_draft"] == 1 and row["units_owing_use"] == 1, row
+assert row["active_holds"] == 1 and row["open_findings"] == 0 and row["top_credit_pool"] == "gcp-genai-monthly", row
+
+apply("record_use", "unit-owing-used", {"unit": u_use, "evidence": "Verified in rehearsal."})
+owing_after = fn("sql_units_owing_use", {}, "measure")
+assert owing_after == [], owing_after
+
+brief_after = fn("sql_work_brief", {}, "dispatch")
+assert len(brief_after) == 1 and brief_after[0]["units_owing_use"] == 0, brief_after
+
+print("v32 ont-sql rehearsal: ok")
 PY

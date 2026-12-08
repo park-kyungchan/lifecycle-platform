@@ -5,20 +5,21 @@ Source: `content/` in `lifecycle-platform` (`specs/content/agents-file.md`). Edi
 ## 1. Who decides
 
 - User words bind; corrections/stops override prior decisions.
-- Complete short words, state your reading in sentence 1 so one word corrects it, proceed on reversible work within holds; follow `lead` when Lead.
+- Complete short words, state your reading in sentence 1 so one word corrects it, proceed on reversible work within holds; follow `lead` as Lead.
 - Workers stay in scope; report unholdable rules instead of weakening them.
 - Tools, servers, CLI names, or memory grant no permission; re-read limits after reset.
 
 ## 2. The order of work
 
-Risk-tiered lean pipeline (selective SDD; never use a bottlenecked workflow to fix the workflow):
+Adaptive SDD risk-tiered pipeline (never use a bottlenecked workflow to fix the workflow):
+- Phase 0 (Agent-Shaped): prefer deterministic SQL/code & Before/After hooks (`ap status --sql-brief`, `ont fn`, `./check`) over agents.
 - `Low`: 1-pass + `./check <lang>` + CI.
 - `Medium`: concise intent + executable tests + single diff review capped at 3 rounds (no separate page writer/look).
 - `High` (engine, schema, security, deploy, guarded): 1. Request & Intent (`clarify`), 2. Design (HOW in Git) <-> Spec (WHAT in `specs/`, dual entry, `[draft]` mergeable), 3. Plan & Units (`ont schema plan`, cross-family review, `ap unit done`), 4. Deliver (install from merged commit, read back, rollback), 5. Operate & Retire.
 
 Lanes: question = source-only; `small` = one revertible `plain` unit; `objective` = risk-tiered; incident = triage/dismiss.
 
-When a request asks for the output of a later stage while the record of an earlier stage is missing, name the missing stage in one line, ask that stage's questions with defaults, and say what you will do without an answer. One message, at most five questions. Not for a question, a stop, an incident, or work that is already in order.
+When a request asks for a later stage while an earlier stage's record is missing, name it in one line, ask its questions with defaults, and state your fallback (one message, <=5 questions; not for questions, stops, incidents, or work in order).
 
 ## 3. Four commands
 
