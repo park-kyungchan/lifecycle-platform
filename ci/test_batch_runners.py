@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -19,9 +20,13 @@ def run_cmd(cmd: list[str], env: dict[str, str] | None = None) -> tuple[int, dic
     merged = dict(os.environ)
     if env:
         merged.update(env)
-    proc = subprocess.run(cmd, capture_output=True, text=True, env=merged, check=False)
+    full_cmd = [sys.executable, "-I", "-B", *cmd]
+    proc = subprocess.run(full_cmd, capture_output=True, text=True, env=merged, check=False)
     self_out = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else "{}"
-    return proc.returncode, json.loads(self_out)
+    data = json.loads(self_out)
+    if proc.stderr.strip():
+        data["_stderr"] = proc.stderr.strip()
+    return proc.returncode, data
 
 
 class TestClaudeBatchRunner(unittest.TestCase):

@@ -498,7 +498,7 @@ def build_parser() -> argparse.ArgumentParser:
     pm = sub.add_parser("models", help="Verify Anthropic API key and list models (0 cost)")
     pm.set_defaults(func=cmd_models)
 
-    ps = sub.add_parser("submit", help="Validate budget & submit Message Batches API JSONL (50% off)")
+    ps = sub.add_parser("submit", help="Validate budget & submit Message Batches API JSONL (half-price batch)")
     ps.add_argument("--job", required=True, help="Policy job name (drift|merge-review|mining|evals)")
     ps.add_argument("--requests", required=True, help="Path to requests.jsonl")
     ps.add_argument("--out", default="", help="Optional output dir for batch.json")

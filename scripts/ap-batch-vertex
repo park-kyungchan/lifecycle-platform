@@ -347,7 +347,7 @@ def build_parser() -> argparse.ArgumentParser:
     pi = sub.add_parser("init-bucket", help="Ensure private GCS staging bucket (7-day TTL)")
     pi.set_defaults(func=cmd_init_bucket)
 
-    ps = sub.add_parser("submit", help="Upload JSONL to GCS and start 50%-off Vertex Batch Job")
+    ps = sub.add_parser("submit", help="Upload JSONL to GCS and start half-price Vertex Batch Job")
     ps.add_argument("--model", required=True, help="gemini-3-flash-preview | gemini-embedding-001")
     ps.add_argument("--requests", required=True, help="Path to Vertex JSONL requests file")
     ps.add_argument("--display-name", default="")
