@@ -1,8 +1,8 @@
 //! Synthetic snapshot probes and real schema upgrades for count aggregation.
 use super::*;
+use crate::sql::{SqlRead, TestStore as Store};
+use crate::store_types::{Append, CandidateCondition, HeadAccess, SchemaHead, StoreRefusal};
 use ont_core::{Id, Scope};
-use ont_store::schema_mode::{HeadAccess, SchemaHead, SchemaRead, StoreRefusal};
-use ont_store::{Append, Store};
 use std::cell::Cell;
 
 fn schema() -> Value {
@@ -56,37 +56,36 @@ fn answer(store: &mut Store, req: &AggregateRequest) -> Value {
     serde_json::from_str(&text(store, req)).unwrap()
 }
 struct Probe<'a, 'b> {
-    tx: &'a SchemaRead<'b>,
+    tx: &'a SqlRead<'b>,
     metadata: Cell<usize>,
     payload: Cell<usize>,
     poison: bool,
 }
 impl AroundSource for Probe<'_, '_> {
     fn schema_set(&self) -> &ont_core::schema::SchemaSet {
-        self.tx.schema_set()
+        AroundSource::schema_set(self.tx)
     }
     fn head_access(&self, id: &Id) -> Result<Option<HeadAccess>, StoreRefusal> {
-        self.tx.head_access(id)
+        AroundSource::head_access(self.tx, id)
     }
     fn candidate_access(
         &self,
         ty: &str,
-        condition: Option<&ont_store::schema_mode::CandidateCondition>,
+        condition: Option<&CandidateCondition>,
         now: u64,
         limit: usize,
         after: Option<&Id>,
         scopes: &[Scope],
     ) -> Result<Vec<HeadAccess>, StoreRefusal> {
         self.metadata.set(self.metadata.get() + 1);
-        self.tx
-            .candidate_access(ty, condition, now, limit, after, scopes)
+        AroundSource::candidate_access(self.tx, ty, condition, now, limit, after, scopes)
     }
     fn head_after_access(&self, a: &HeadAccess) -> Result<Option<SchemaHead>, StoreRefusal> {
         self.payload.set(self.payload.get() + 1);
         if self.poison && a.id.native_key == "hidden" {
             return Err(StoreRefusal::new("poison_payload"));
         }
-        self.tx.head_after_access(a)
+        AroundSource::head_after_access(self.tx, a)
     }
 }
 #[test]
@@ -293,7 +292,7 @@ fn admitted_scan_and_dynamic_bucket_limits_before_payload_or_growth() {
     // spec: specs/ont/read.md#R85
     let mut store = memory(&schema());
     store
-        .write(10, |tx| {
+        .write("test", 10, |tx| {
             for i in 0..SCAN_LIMIT {
                 tx.append(&row(&format!("{i:05}"), false))?;
             }
@@ -331,7 +330,8 @@ fn filter_membership_equals_search_and_historical_filter_is_excluded() {
     // spec: specs/ont/read.md#R88
     // spec: specs/ont/read.md#R89
     let root = std::env::temp_dir();
-    let path = root.join(format!("r1-filter-{}.sqlite", std::process::id()));
+    let path = root.join(format!("r1-filter-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
     let mut store = Store::open_schema(&path).unwrap();
     let mut s = schema();
     install(&mut store, &s);
@@ -381,7 +381,7 @@ fn filter_membership_equals_search_and_historical_filter_is_excluded() {
         1
     );
     drop(store);
-    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir_all(path).unwrap();
 }
 #[test]
 fn declared_types_and_stored_group_bytes_are_bounded_end_to_end() {

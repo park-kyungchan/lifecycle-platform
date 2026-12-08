@@ -107,7 +107,7 @@ impl T {
         t
     }
     fn store(&self) -> PathBuf {
-        self.0.join("p").join("store.sqlite")
+        self.0.join("p")
     }
     fn dir(&self) -> PathBuf {
         self.0.join("s")
@@ -559,81 +559,6 @@ fn ungranted_function_refuses_validate_apply_and_batch_item() {
     let r = result(&t.validate("note_if_titled", json!({})));
     assert_eq!(r["valid"], false, "{r}");
     assert_eq!(r["functions"][0]["function"], "titles", "{r}");
-}
-
-#[test]
-fn present_core_refuses_a_function_backed_action() {
-    // spec: specs/ont/fn.md#R39
-    let t = T::new();
-    assert_eq!(t.install_present(&desk_act()).0, 0);
-    let present = |op: &str, action_type: &str, parameters: Value| {
-        t.run(
-            false,
-            &["action", op],
-            &json!({"action_type":action_type,"parameters":parameters}),
-        )
-    };
-    let unsupported = |answer: &(i32, Value), function: &str| {
-        let body = refused(answer, "function_kind_unsupported");
-        assert_eq!(body["kind"], "sql", "{body}");
-        assert_eq!(body["function"], function, "{body}");
-    };
-    unsupported(
-        &present("validate", "note_total", json!({})),
-        "total_minutes",
-    );
-    // Before the parameters: missing ones are not reached.
-    unsupported(
-        &present("validate", "bump_and_note", json!({})),
-        "total_minutes",
-    );
-    unsupported(
-        &present("validate", "note_if_none_due", json!({"since":"soon"})),
-        "open_tasks",
-    );
-    let refusals = ont::log::refusals_path(&t.store());
-    assert!(!refusals.exists());
-    unsupported(&present("apply", "note_total", json!({})), "total_minutes");
-    // The apply is recorded as every refusal after the action type was found.
-    let text = std::fs::read_to_string(&refusals).unwrap();
-    let lines: Vec<Value> = text
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    assert_eq!(lines.len(), 1, "{text}");
-    assert_eq!(lines[0]["code"], "function_kind_unsupported");
-    assert_eq!(lines[0]["action_type"], "note_total");
-    assert!(lines[0].get("functions").is_none());
-    // An action type without a function value answers as before.
-    let applied = result(&present(
-        "apply",
-        "create_task",
-        json!({"title":"Alpha","minutes":10,"due":2_000_000}),
-    ));
-    assert_eq!(applied["outcome"], "applied");
-    // MCP answers the same.
-    let mut server = ont::mcp::Server::new(
-        ont::mcp::Config {
-            store: t.store(),
-            now: Some(NOW),
-            client: "test".into(),
-            read_only: false,
-        },
-        &ont::cli::execute,
-    );
-    let response = server
-        .handle_line(
-            json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
-                "params":{"name":"ont_action_validate",
-                    "arguments":{"action_type":"note_total","parameters":{}}}})
-            .to_string()
-            .as_bytes(),
-        )
-        .unwrap();
-    assert_eq!(response["result"]["isError"], true, "{response}");
-    let text: Value =
-        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(text["code"], "function_kind_unsupported", "{text}");
 }
 
 #[test]

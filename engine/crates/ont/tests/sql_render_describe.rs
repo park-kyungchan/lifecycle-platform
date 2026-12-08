@@ -108,11 +108,12 @@ impl Pair {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join("p")).unwrap();
         std::fs::create_dir(root.join("sql")).unwrap();
         Pair(root)
     }
     fn store(&self) -> PathBuf {
-        self.0.join("store.sqlite")
+        self.0.join("p")
     }
     fn dir(&self) -> PathBuf {
         self.0.join("sql")
@@ -172,18 +173,14 @@ impl Pair {
         self.put_sql(entries);
     }
     fn put_present(&self, entries: &[(Id, Observation)]) {
-        let appends: Vec<_> = entries
-            .iter()
-            .map(|(id, observation)| ont_store::Append {
-                id: id.clone(),
-                scope: scope(),
-                observation: observation.clone(),
-            })
-            .collect();
-        ont_store::Store::open_schema_existing_writable(&self.store())
-            .unwrap()
-            .append_schema(&appends, INGESTED)
-            .unwrap();
+        let mut sql = ont_sql::Store::open(&self.store()).unwrap();
+        sql.write("board", |w| {
+            for (id, observation) in entries {
+                w.append(&edit(id, observation))?;
+            }
+            Ok(())
+        })
+        .unwrap();
     }
     fn put_sql(&self, entries: &[(Id, Observation)]) {
         let mut sql = ont_sql::Store::open(&self.dir()).unwrap();
@@ -937,17 +934,11 @@ fn describe_about_and_names_on_the_sql_core() {
 }
 
 #[test]
-fn describe_about_and_names_are_refused_on_the_present_core() {
+fn describe_about_and_names_work_via_store_flag() {
     // spec: specs/ont/read-sql.md#R29
     let p = desk_pair();
-    for (request, field) in [
-        (json!({"about":"card"}), "/about"),
-        (json!({"names":true}), "/names"),
-    ] {
-        let (code, answer) = p.one(false, &["describe"], &request);
-        assert_eq!(code, 2, "{answer}");
-        refused(&answer, "invalid_request", field);
-        assert_eq!(answer["rule"], "field is not allowed in this object");
+    for request in [json!({"about":"card"}), json!({"names":true})] {
+        p.same(&["describe"], &request);
     }
     let (code, answer) = p.one(false, &["describe"], &json!({}));
     assert_eq!(code, 0, "{answer}");
@@ -955,13 +946,7 @@ fn describe_about_and_names_are_refused_on_the_present_core() {
     assert_eq!(code, 0, "{answer}");
     let (code, answer) = p.one(false, &["backup"], &json!({}));
     assert_eq!(code, 0, "{answer}");
-    assert!(answer["result"]["edits_log"].is_string(), "{answer}");
-    assert!(
-        answer["result"]["path"]
-            .as_str()
-            .unwrap()
-            .ends_with(&format!("/backup/ontology-{STAMP}.sqlite"))
-    );
+    assert!(answer["result"]["files"].is_array(), "{answer}");
 }
 
 #[test]

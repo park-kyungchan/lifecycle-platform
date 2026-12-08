@@ -78,13 +78,16 @@ impl Temp {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("sql")).unwrap();
         Self(dir)
+    }
+    fn dir(&self) -> PathBuf {
+        self.0.join("sql")
     }
     fn run(&self, cmd: &[&str], body: &Value) -> (i32, Value) {
         let mut args = vec![
             "--store".to_string(),
-            self.0.join("store.sqlite").display().to_string(),
+            self.dir().display().to_string(),
             "--now".into(),
             "1000".into(),
         ];
@@ -145,16 +148,18 @@ impl Temp {
                 pointer: "/0".into(),
             },
         };
-        ont_store::Store::open_schema_existing_writable(&self.0.join("store.sqlite"))
+        ont_sql::Store::open(&self.dir())
             .unwrap()
-            .append_schema(
-                &[ont_store::Append {
-                    id: serde_json::from_value(id.clone()).unwrap(),
+            .write("work", |w| {
+                w.append(&ont_sql::Edit {
+                    object_type: "task".into(),
+                    key: "task1".into(),
                     scope,
                     observation,
-                }],
-                15,
-            )
+                    ingested_at: 15,
+                })
+                .map(|_| ())
+            })
             .unwrap();
         id
     }
@@ -268,19 +273,14 @@ fn installed_bytes_with_the_order_still_open() {
         ont_core::schema::Schema::check_installed_bytes(&bytes, &BTreeSet::new()).is_ok(),
         "installed bytes keep rule_after_delete"
     );
-    // Planted into a present store as bytes installed before the rule.
+    // Planted into an ont-sql store as bytes installed before the rule.
     let t = Temp::new();
     assert_eq!(t.install(&clean_order())["status"], "ok");
     let sha = format!("{:x}", Sha256::digest(&bytes));
-    let db = rusqlite::Connection::open(t.0.join("store.sqlite")).unwrap();
+    let db = rusqlite::Connection::open(t.dir().join("work.sqlite")).unwrap();
     db.execute(
         "UPDATE schema_installs SET bytes=?1,sha256=?2",
         rusqlite::params![bytes, sha],
-    )
-    .unwrap();
-    db.execute(
-        "UPDATE candidate_generation SET projected=mutation,semantics_projected=mutation",
-        [],
     )
     .unwrap();
     drop(db);

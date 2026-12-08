@@ -19,6 +19,11 @@ use crate::principal::GrantView;
 use crate::refusal::store_err;
 use crate::render::RenderRequest;
 use crate::search::{self, DEFAULT_LIMIT, Filter, MAX_LIMIT, SCAN_LIMIT, SearchRequest};
+use crate::store_types::{
+    ActionLogEntry, Append, CandidateCondition, HeadAccess, InstallProvenance,
+    MAX_HISTORY_OBSERVATIONS, NEVER_STALE, SchemaHead, SchemaHistory, SchemaObservation,
+    StoreRefusal,
+};
 use crate::{Answer, Context, Failure, Internal, Refusal, internal};
 use ont_core::schema::{
     FunctionDef, ObjectType, Schema, SchemaPin, SchemaSet, Violation, codes, valid_name,
@@ -26,11 +31,6 @@ use ont_core::schema::{
 use ont_core::{Coverage, Id, Knowledge, Observation, Scope};
 use ont_sql::rusqlite::{OptionalExtension, params};
 use ont_sql::{DomainRead, Head, Snapshot as SqlSnapshot, Store};
-use ont_store::Append;
-use ont_store::schema_mode::{
-    ActionLogEntry, CandidateCondition, HeadAccess, InstallProvenance, MAX_HISTORY_OBSERVATIONS,
-    SchemaHead, SchemaHistory, SchemaObservation, StoreRefusal,
-};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -367,6 +367,24 @@ fn snapshot<'a>(
     }
 }
 
+/// `get` from a typed [`GetRequest`] on `dir`.
+pub(crate) fn get_req(ctx: &Context, req: &GetRequest, dir: &Path) -> Result<Answer, Failure> {
+    let store = open(dir)?;
+    let set = store.schema_set();
+    let schema = set.schema_of(&req.id.object_type);
+    let principal = read_principal(ctx, dir, set, schema.as_slice())?;
+    let opened = snapshot(&store, schema)?;
+    let source = SqlRead {
+        set,
+        source: opened
+            .as_ref()
+            .map(|(s, schema)| (s as &dyn DomainRead, *schema)),
+        null_rule: false,
+        window: MAX_HISTORY_OBSERVATIONS,
+    };
+    crate::get::read_get(ctx, req, &source, &principal)
+}
+
 /// `get` (R2, R8, R9): the present core's reader over the snapshot.
 pub(crate) fn get(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, Failure> {
     let req = SqlGetRequest::parse(request)?;
@@ -425,6 +443,71 @@ fn select_observations(result: &mut Value, names: &[String]) {
     }
 }
 
+/// `search` from a typed [`SearchRequest`] on `dir`.
+pub(crate) fn search_req(
+    ctx: &Context,
+    req: &SearchRequest,
+    dir: &Path,
+) -> Result<Answer, Failure> {
+    let limit = match req.limit {
+        None => DEFAULT_LIMIT,
+        Some(n) if n > MAX_LIMIT => {
+            return Err(limit_too_large("/limit", "integer from 1 to 1000"));
+        }
+        Some(n) => n,
+    } as usize;
+    let store = open(dir)?;
+    let set = store.schema_set();
+    let schema = set
+        .schema_of(&req.object_type)
+        .or_else(|| set.schema_of_interface(&req.object_type));
+    let principal = read_principal(ctx, dir, set, schema.as_slice())?;
+    let opened = snapshot(&store, schema)?;
+    let source = SqlRead {
+        set,
+        source: opened
+            .as_ref()
+            .map(|(s, schema)| (s as &dyn DomainRead, *schema)),
+        null_rule: true,
+        window: MAX_HISTORY_OBSERVATIONS,
+    };
+    search_with_narrowing(ctx, req, None, limit, set, &source, &principal)
+}
+
+fn search_with_narrowing(
+    ctx: &Context,
+    search: &SearchRequest,
+    select: Option<&[String]>,
+    limit: usize,
+    set: &SchemaSet,
+    source: &SqlRead<'_>,
+    principal: &crate::principal::Principal,
+) -> Result<Answer, Failure> {
+    match search::read_search_selected(ctx, search, select, limit, SCAN_LIMIT, source, principal) {
+        Err(Failure::Refused(r)) if r.code == "result_too_large" => {
+            let ranges = search::range_leaves(search.filter.as_ref());
+            if ranges.is_empty() {
+                return Err(Failure::Refused(r));
+            }
+            let used = search::check_filter(set, &search.object_type, search.filter.as_ref())?;
+            search::read_search_selected(
+                ctx,
+                search,
+                select,
+                limit,
+                SCAN_LIMIT,
+                &Narrowed {
+                    read: source,
+                    ranges,
+                    used,
+                },
+                principal,
+            )
+        }
+        answered => answered,
+    }
+}
+
 /// `search` (R2, R9, R10, R11, R32): the present core's reader, the null
 /// rule on; a scan that ends `result_too_large` with range leaves reachable
 /// through `all` nodes is scanned again over the candidates those leaves
@@ -469,42 +552,23 @@ pub(crate) fn search(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer
         limit: given,
         continuation,
     };
-    match search::read_search_selected(
+    search_with_narrowing(
         ctx,
         &search,
         select.as_deref(),
         limit,
-        SCAN_LIMIT,
+        set,
         &source,
         &principal,
-    ) {
-        Err(Failure::Refused(r)) if r.code == "result_too_large" => {
-            let ranges = search::range_leaves(search.filter.as_ref());
-            if ranges.is_empty() {
-                return Err(Failure::Refused(r));
-            }
-            let used = search::check_filter(set, &search.object_type, search.filter.as_ref())?;
-            search::read_search_selected(
-                ctx,
-                &search,
-                select.as_deref(),
-                limit,
-                SCAN_LIMIT,
-                &Narrowed {
-                    read: &source,
-                    ranges,
-                    used,
-                },
-                &principal,
-            )
-        }
-        answered => answered,
-    }
+    )
 }
 
-/// `around` (R2, R10): the present core's reader, ont-store's candidates.
-pub(crate) fn around(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, Failure> {
-    let req = AroundRequest::parse(request)?;
+/// `around` from a typed [`AroundRequest`] on `dir`.
+pub(crate) fn around_req(
+    ctx: &Context,
+    req: &AroundRequest,
+    dir: &Path,
+) -> Result<Answer, Failure> {
     if req.limit.unwrap_or(DEFAULT_LIMIT) > MAX_LIMIT {
         return Err(limit_too_large("/limit", "integer from 1 to 1000"));
     }
@@ -531,7 +595,13 @@ pub(crate) fn around(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer
         null_rule: false,
         window: MAX_HISTORY_OBSERVATIONS,
     };
-    crate::around::read_around(ctx, &req, &source, &principal)
+    crate::around::read_around(ctx, req, &source, &principal)
+}
+
+/// `around` (R2, R10): the present core's reader.
+pub(crate) fn around(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, Failure> {
+    let req = AroundRequest::parse(request)?;
+    around_req(ctx, &req, dir)
 }
 
 /// The aggregate request of the SQL core (R13): `AggregateRequest`'s
@@ -586,6 +656,41 @@ fn metric(value: &Value) -> Option<Metric> {
         "avg" => Some(Metric::Avg(p)),
         _ => None,
     }
+}
+
+/// `aggregate` from a typed [`crate::aggregate::AggregateRequest`] on `dir`.
+pub(crate) fn aggregate_req(
+    ctx: &Context,
+    req: &crate::aggregate::AggregateRequest,
+    dir: &Path,
+) -> Result<Answer, Failure> {
+    req.check()?;
+    let store = open(dir)?;
+    let set = store.schema_set();
+    let schema = set.schema_of(&req.object_type);
+    let principal = read_principal(ctx, dir, set, schema.as_slice())?;
+    let opened = snapshot(&store, schema)?;
+    let source = SqlRead {
+        set,
+        source: opened
+            .as_ref()
+            .map(|(s, schema)| (s as &dyn DomainRead, *schema)),
+        null_rule: true,
+        window: MAX_HISTORY_OBSERVATIONS,
+    };
+    let plan = Plan {
+        object_type: &req.object_type,
+        filter: req.filter.as_ref(),
+        group_by: req
+            .group_by
+            .iter()
+            .cloned()
+            .map(GroupKey::Property)
+            .collect(),
+        metrics: vec![Metric::Count],
+        sql: true,
+    };
+    crate::aggregate::read_plan(ctx, &plan, &source, &principal)
 }
 
 /// `aggregate` (R13 to R16): the request is checked before the open, then
@@ -782,6 +887,15 @@ fn sqlite_err(e: ont_sql::rusqlite::Error) -> Failure {
 
 /// `describe` (R26 to R28): the request is checked before the open; the
 /// provenance is each domain's latest install, read in its own snapshot.
+/// `describe` from a typed [`DescribeRequest`] on `dir`.
+pub(crate) fn describe_req(
+    ctx: &Context,
+    req: &DescribeRequest,
+    dir: &Path,
+) -> Result<Answer, Failure> {
+    describe_with(ctx, req, None, false, dir)
+}
+
 pub(crate) fn describe(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, Failure> {
     let req: SqlDescribeRequest = crate::cli::parse_request(request)?;
     if req.op.as_deref().is_some_and(|op| op != "describe") {
@@ -797,12 +911,40 @@ pub(crate) fn describe(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answ
         )
         .into());
     }
+    let SqlDescribeRequest {
+        op,
+        domain,
+        object_type,
+        about,
+        names,
+    } = req;
+    let describe = DescribeRequest {
+        op,
+        domain,
+        object_type,
+    };
+    describe_with(
+        ctx,
+        &describe,
+        about.as_deref(),
+        names.unwrap_or(false),
+        dir,
+    )
+}
+
+fn describe_with(
+    ctx: &Context,
+    describe: &DescribeRequest,
+    about: Option<&str>,
+    names: bool,
+    dir: &Path,
+) -> Result<Answer, Failure> {
     let store = open(dir)?;
     let principal = read_principal(
         ctx,
         dir,
         store.schema_set(),
-        &domain_schemas(store.schema_set(), req.domain.as_deref()),
+        &domain_schemas(store.schema_set(), describe.domain.as_deref()),
     )?;
     let mut provenance = BTreeMap::new();
     for domain in store.domains() {
@@ -826,24 +968,12 @@ pub(crate) fn describe(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answ
         };
         provenance.insert(domain.to_string(), row);
     }
-    let SqlDescribeRequest {
-        op,
-        domain,
-        object_type,
-        about,
-        names,
-    } = req;
-    let describe = DescribeRequest {
-        op,
-        domain,
-        object_type,
-    };
     crate::describe::read_describe(
-        &describe,
+        describe,
         store.schema_set(),
         &provenance,
-        about.as_deref(),
-        names.unwrap_or(false),
+        about,
+        names,
         &principal,
     )
 }
@@ -1037,7 +1167,7 @@ impl SqlRead<'_> {
         scopes: &[Scope],
         narrow: Option<(&[&Filter], &BTreeSet<String>)>,
     ) -> Result<Vec<HeadAccess>, StoreRefusal> {
-        if now > ont_store::NEVER_STALE {
+        if now > NEVER_STALE {
             return Err(StoreRefusal::new("clock_out_of_range"));
         }
         let Some((snapshot, schema)) = self.source else {
@@ -1865,6 +1995,147 @@ impl ActionTx for SqlActionTx<'_, '_> {
             functions: std::mem::take(&mut self.functions),
         };
         self.w.log_action(&row).map(|_| ()).map_err(action_err)
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestStore {
+    root: std::path::PathBuf,
+    store: Store,
+    owned: bool,
+}
+#[cfg(test)]
+impl Drop for TestStore {
+    fn drop(&mut self) {
+        if self.owned {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+}
+#[cfg(test)]
+impl TestStore {
+    pub(crate) fn memory_schema() -> Result<Self, ont_sql::Refusal> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "ont-sql-unit-{}-{nonce}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::create_dir_all(&root);
+        let store = Store::open(&root)?;
+        Ok(Self {
+            root,
+            store,
+            owned: true,
+        })
+    }
+    pub(crate) fn open_schema(dir: &Path) -> Result<Self, ont_sql::Refusal> {
+        let _ = std::fs::create_dir_all(dir);
+        let store = Store::open(dir)?;
+        Ok(Self {
+            root: dir.to_path_buf(),
+            store,
+            owned: false,
+        })
+    }
+    pub(crate) fn install_schema(
+        &mut self,
+        bytes: &[u8],
+        install: ont_sql::Install,
+    ) -> Result<(), ont_sql::Refusal> {
+        self.store.install_schema(bytes, &install).map(|_| ())
+    }
+    pub(crate) fn schema_set(&self) -> Result<&SchemaSet, ont_sql::Refusal> {
+        Ok(self.store.schema_set())
+    }
+    pub(crate) fn append_schema(
+        &mut self,
+        rows: &[Append],
+        ingested_at: u64,
+    ) -> Result<(), ont_sql::Refusal> {
+        for item in rows {
+            let domain = self
+                .store
+                .schema_set()
+                .schema_of(&item.id.object_type)
+                .map(|s| s.domain.clone())
+                .ok_or_else(|| ont_sql::Refusal {
+                    code: "unknown_type",
+                    violations: vec![],
+                })?;
+            self.store.write(&domain, |w| {
+                w.append(&ont_sql::Edit {
+                    object_type: item.id.object_type.clone(),
+                    key: item.id.native_key.clone(),
+                    scope: item.scope.clone(),
+                    observation: item.observation.clone(),
+                    ingested_at,
+                })
+                .map(|_| ())
+            })?;
+        }
+        Ok(())
+    }
+    pub(crate) fn write<T>(
+        &mut self,
+        domain: &str,
+        ingested_at: u64,
+        f: impl FnOnce(&mut TestWrite<'_, '_>) -> Result<T, ont_sql::Refusal>,
+    ) -> Result<T, ont_sql::Refusal> {
+        self.store.write(domain, |w| {
+            let mut tw = TestWrite { w, ingested_at };
+            f(&mut tw)
+        })
+    }
+    pub(crate) fn read_schema<T>(
+        &mut self,
+        f: impl FnOnce(&SqlRead<'_>) -> T,
+    ) -> Result<T, ont_sql::Refusal> {
+        let set = self.store.schema_set();
+        let domain = self.store.domains().into_iter().next().map(str::to_string);
+        let opened = match domain.as_deref() {
+            Some(d) => {
+                let s = self.store.snapshot(d)?;
+                let schema = set.schema(d).ok_or_else(|| ont_sql::Refusal {
+                    code: "store_failure",
+                    violations: vec![],
+                })?;
+                Some((s, schema))
+            }
+            None => None,
+        };
+        let read = SqlRead {
+            set,
+            source: opened
+                .as_ref()
+                .map(|(s, schema)| (s as &dyn DomainRead, *schema)),
+            null_rule: false,
+            window: MAX_HISTORY_OBSERVATIONS,
+        };
+        Ok(f(&read))
+    }
+}
+#[cfg(test)]
+pub(crate) struct TestWrite<'a, 'b> {
+    w: &'a mut ont_sql::Write<'b>,
+    ingested_at: u64,
+}
+#[cfg(test)]
+impl TestWrite<'_, '_> {
+    pub(crate) fn append(&mut self, item: &Append) -> Result<(), ont_sql::Refusal> {
+        self.w
+            .append(&ont_sql::Edit {
+                object_type: item.id.object_type.clone(),
+                key: item.id.native_key.clone(),
+                scope: item.scope.clone(),
+                observation: item.observation.clone(),
+                ingested_at: self.ingested_at,
+            })
+            .map(|_| ())
     }
 }
 

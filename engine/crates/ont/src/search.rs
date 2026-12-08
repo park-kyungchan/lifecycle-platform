@@ -15,11 +15,11 @@
 use crate::around::AroundSource;
 use crate::get::OneObject;
 use crate::principal::Principal;
-use crate::refusal::{open_store, st};
+use crate::refusal::st;
+use crate::store_types::{CandidateCondition, SchemaHead};
 use crate::{Answer, Context, Failure, Refusal, internal};
 use ont_core::schema::{InterfaceDef, PropertyType, ScalarType, Schema};
 use ont_core::{Id, Knowledge, Object, Output, Query, Response};
-use ont_store::schema_mode::{CandidateCondition, SchemaHead};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::cmp::Ordering;
@@ -538,29 +538,7 @@ pub(crate) fn read_scopes(principal: &Principal, ty: &str) -> Vec<ont_core::Scop
 }
 
 pub fn search(ctx: &Context, req: &SearchRequest) -> Result<Answer, Failure> {
-    let limit = match req.limit {
-        None => DEFAULT_LIMIT,
-        Some(0) => {
-            return Err(
-                Refusal::input("invalid_request", "/limit", "integer from 1 to 1000").into(),
-            );
-        }
-        Some(n) if n > MAX_LIMIT => {
-            return Err(
-                Refusal::input("limit_too_large", "/limit", "integer from 1 to 1000").into(),
-            );
-        }
-        Some(n) => n,
-    } as usize;
-    let mut store = open_store(&ctx.store, false)?;
-    st!(store.read_schema(|tx| read_search(
-        ctx,
-        req,
-        limit,
-        SCAN_LIMIT,
-        tx,
-        &Principal::bind(tx.schema_set())?
-    )))
+    crate::sql::search_req(ctx, req, &ctx.store)
 }
 
 pub(crate) fn read_search(

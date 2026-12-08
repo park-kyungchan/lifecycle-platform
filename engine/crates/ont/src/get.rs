@@ -2,11 +2,11 @@
 //! object the principal may not read and an object that does not exist give
 //! the same answer (`unavailable`).
 use crate::principal::Principal;
-use crate::refusal::{open_store, st};
+use crate::refusal::st;
+use crate::store_types::{HeadAccess, SchemaHistory, StoreRefusal};
 use crate::{Answer, Context, Failure, Refusal, internal, pin_json};
 use ont_core::schema::{SchemaPin, SchemaSet};
 use ont_core::{Id, Object, Query, Response, Snapshot};
-use ont_store::schema_mode::{HeadAccess, SchemaHistory, SchemaRead, StoreRefusal};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -49,26 +49,14 @@ fn not_found() -> Failure {
 }
 
 pub fn get(ctx: &Context, req: &GetRequest) -> Result<Answer, Failure> {
-    let mut store = open_store(&ctx.store, false)?;
-    st!(store.read_schema(|tx| read_get(ctx, req, tx, &Principal::bind(tx.schema_set())?)))
+    crate::sql::get_req(ctx, req, &ctx.store)
 }
 // Keep admission and the metadata count/load boundary observable in tests;
-// the second store core reads through it too (`crate::sql`).
+// the SQL store core reads through it too (`crate::sql`).
 pub(crate) trait GetSource {
     fn schema_set(&self) -> &SchemaSet;
     fn head_access(&self, id: &Id) -> Result<Option<HeadAccess>, StoreRefusal>;
     fn history(&self, id: &Id) -> Result<Option<SchemaHistory>, StoreRefusal>;
-}
-impl GetSource for SchemaRead<'_> {
-    fn schema_set(&self) -> &SchemaSet {
-        self.schema_set()
-    }
-    fn head_access(&self, id: &Id) -> Result<Option<HeadAccess>, StoreRefusal> {
-        self.head_access(id)
-    }
-    fn history(&self, id: &Id) -> Result<Option<SchemaHistory>, StoreRefusal> {
-        self.history(id)
-    }
 }
 /// The get over `tx`, admitted by `principal`: `Principal::bind` on the
 /// present core, the read's binding on the second (`read-sql.md` R35).

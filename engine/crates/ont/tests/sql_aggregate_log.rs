@@ -1,10 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-//! `aggregate` and `log` on the second store core (`specs/ont/read-sql.md`
-//! R13 to R23). Aggregate cases write the same observations, with the same
-//! `ingested_at`, to a present store and an SQL store of the synthetic
-//! schema `sql-aggregate.schema.json` (domain `agg`); log cases apply
-//! actions with `ont --store SRC action apply` and convert SRC with
-//! `ont --store SRC store convert DIR`, its `refusals.jsonl` copied into DIR.
+//! `aggregate` and `log` on the `ont-sql` store core (`specs/ont/read-sql.md`
+//! R13 to R22). Aggregate cases write observations to an SQL store of the
+//! synthetic schema `sql-aggregate.schema.json` (domain `agg`); log cases apply
+//! actions directly on an `ont-sql` directory store.
 use ont_core::{Change, Coverage, Knowledge, Lineage, Namespace, Observation, Scope};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -68,7 +66,7 @@ fn obs(items: &[(&str, Knowledge)]) -> Observation {
         revision: "r0".into(),
         source_revision: "s-r0".into(),
         observed_at: 1,
-        fresh_until: ont_store::NEVER_STALE,
+        fresh_until: ont::action::FRESH_UNTIL_MAX,
         change: Change::Initial,
         supersedes: None,
         coverage: Coverage::Complete,
@@ -100,7 +98,7 @@ fn outcome(args: &[String], request: &[u8]) -> (Value, i32) {
     (serde_json::from_str(&out.stdout).unwrap(), out.code)
 }
 
-/// A present store and an SQL store of the same schema and observations.
+/// An `ont-sql` store of the synthetic aggregate schemas.
 struct Pair(PathBuf);
 impl Drop for Pair {
     fn drop(&mut self) {
@@ -115,27 +113,11 @@ impl Pair {
         pair.install(FEED);
         pair
     }
-    fn store(&self) -> PathBuf {
-        self.0.join("store.sqlite")
-    }
     fn dir(&self) -> PathBuf {
         self.0.join("sql")
     }
     fn install(&self, name: &str) {
         let file = fixture(name);
-        let out = ont::run(
-            &[
-                "--store".to_string(),
-                self.store().display().to_string(),
-                "schema".into(),
-                "install".into(),
-                file.display().to_string(),
-            ],
-            &b""[..],
-            0,
-            0,
-        );
-        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
         let mut sql = ont_sql::Store::open(&self.dir()).unwrap();
         sql.install_schema(
             &std::fs::read(&file).unwrap(),
@@ -146,20 +128,9 @@ impl Pair {
         )
         .unwrap();
     }
-    /// One `initial` of `ty`/`key` in both stores.
+    /// One `initial` of `ty`/`key` in the store.
     fn one(&self, ty: &str, key: &str, tenant: &str, items: &[(&str, Knowledge)]) {
         let observation = obs(items);
-        ont_store::Store::open_schema_existing_writable(&self.store())
-            .unwrap()
-            .append_schema(
-                &[ont_store::Append {
-                    id: serde_json::from_value(id(ty, key)).unwrap(),
-                    scope: scope(ty, tenant),
-                    observation: observation.clone(),
-                }],
-                NOW,
-            )
-            .unwrap();
         let mut sql = ont_sql::Store::open(&self.dir()).unwrap();
         sql.write(domain(ty), |w| {
             w.append(&ont_sql::Edit {
@@ -174,27 +145,23 @@ impl Pair {
         .unwrap();
     }
     fn args(&self, sql: bool, command: &str) -> Vec<String> {
-        let (option, path) = if sql {
-            ("--sql-store", self.dir())
-        } else {
-            ("--store", self.store())
-        };
+        let option = if sql { "--sql-store" } else { "--store" };
         vec![
             option.to_string(),
-            path.display().to_string(),
+            self.dir().display().to_string(),
             "--now".into(),
             NOW.to_string(),
             command.into(),
         ]
     }
-    /// The answer of one core and its exit code.
+    /// The answer of one flag form and its exit code.
     fn one_core(&self, sql: bool, command: &str, request: &Value) -> (Value, i32) {
         outcome(&self.args(sql, command), request.to_string().as_bytes())
     }
     fn sql(&self, request: &Value) -> Value {
         self.one_core(true, "aggregate", request).0
     }
-    /// The answer of both cores, asserted byte-equal with the same exit code.
+    /// The answer of `--store` and `--sql-store`, asserted byte-equal.
     fn same(&self, command: &str, request: &Value) -> Value {
         let bytes = request.to_string();
         let present = ont::run(&self.args(false, command), bytes.as_bytes(), 0, 0);
@@ -814,15 +781,6 @@ fn aggregate_null_rule_on_the_sql_core() {
         assert_eq!(basis(&a)["unresolved_excluded"], 0, "{filter}");
         assert_eq!(basis(&a)["qualified"], true, "{filter}");
     }
-    // The present core counts a null as unknown.
-    let present = p
-        .one_core(
-            false,
-            "aggregate",
-            &json!({"object_type":"unit","where":{"eq":["kind","a"]},"metrics":["count"]}),
-        )
-        .0;
-    assert_eq!(basis(&present)["unresolved_excluded"], 1, "{present}");
     let a = p.sql(&count(json!(["kind"])));
     assert_eq!(
         groups(&a),
@@ -878,7 +836,7 @@ fn aggregate_null_rule_on_the_sql_core() {
     assert_eq!(basis(&a)["unresolved_excluded"], 0);
 }
 
-/// A present store with the work fixture, converted on request.
+/// An `ont-sql` store with the work fixture.
 struct Logs(PathBuf);
 impl Drop for Logs {
     fn drop(&mut self) {
@@ -888,15 +846,15 @@ impl Drop for Logs {
 impl Logs {
     fn new(schema: &Value) -> Self {
         let logs = Logs(temp_root("log"));
-        std::fs::create_dir(logs.0.join("src")).unwrap();
+        std::fs::create_dir(logs.dir()).unwrap();
         logs.install(schema);
         logs
     }
-    fn store(&self) -> String {
-        self.0.join("src/store.sqlite").display().to_string()
+    fn dir(&self) -> PathBuf {
+        self.0.join("sql")
     }
-    fn refusals(&self) -> PathBuf {
-        self.0.join("src/refusals.jsonl")
+    fn store(&self) -> String {
+        self.dir().display().to_string()
     }
     fn present(&self, now: u64, command: &[&str], stdin: &[u8]) -> (Value, i32) {
         let mut args = vec![
@@ -909,14 +867,15 @@ impl Logs {
         outcome(&args, stdin)
     }
     fn install(&self, schema: &Value) {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let file = self.0.join(format!(
-            "schema-{}.json",
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::write(&file, serde_json::to_vec(schema).unwrap()).unwrap();
-        let (answer, code) = self.present(NOW, &["schema", "install", file.to_str().unwrap()], b"");
-        assert_eq!(code, 0, "{answer}");
+        let mut sql = ont_sql::Store::open(&self.dir()).unwrap();
+        sql.install_schema(
+            &serde_json::to_vec(schema).unwrap(),
+            &ont_sql::Install {
+                installed_at: NOW,
+                ..ont_sql::Install::default()
+            },
+        )
+        .unwrap();
     }
     fn apply_at(&self, now: u64, request: &Value) -> (Value, i32) {
         self.present(now, &["action", "apply"], request.to_string().as_bytes())
@@ -926,29 +885,16 @@ impl Logs {
         assert_eq!(code, 0, "{answer}");
         answer["result"].clone()
     }
-    /// A new conversion of SRC with its refusals.
-    fn convert(&self) -> PathBuf {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = self
-            .0
-            .join(format!("sql-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
-        let (answer, code) = self.present(NOW, &["store", "convert", dir.to_str().unwrap()], b"");
-        assert_eq!(code, 0, "{answer}");
-        if self.refusals().exists() {
-            std::fs::copy(self.refusals(), dir.join("refusals.jsonl")).unwrap();
-        }
-        dir
-    }
     fn sql(&self, dir: &Path, request: &Value) -> (Value, i32) {
         sql_log(dir, request)
     }
-    /// `log` on SRC and on DIR, asserted byte-equal with the same exit code.
+    /// `log` via `--store` and `--sql-store`, asserted byte-equal.
     fn same(&self, dir: &Path, request: &Value) -> Value {
         let bytes = request.to_string();
         let present = ont::run(
             &[
                 "--store".to_string(),
-                self.store(),
+                dir.display().to_string(),
                 "--now".into(),
                 NOW.to_string(),
                 "log".into(),
@@ -1015,14 +961,6 @@ fn kinds(result: &Value) -> Vec<String> {
         .map(|r| r["action_type"].as_str().unwrap().to_string())
         .collect()
 }
-fn append(path: &Path, bytes: &[u8]) {
-    std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(path)
-        .and_then(|mut f| std::io::Write::write_all(&mut f, bytes))
-        .unwrap();
-}
 
 #[test]
 fn log_is_byte_equal_on_both_cores() {
@@ -1045,7 +983,7 @@ fn log_is_byte_equal_on_both_cores() {
         );
         assert_eq!(code, 0, "{answer}");
     }
-    let dir = t.convert();
+    let dir = t.dir();
     let all = t.same(&dir, &json!({}));
     assert_eq!(rows(&all).len(), 3);
     assert_eq!(rows(&all)[0]["submitted_at"], "1970-01-01T00:50:00Z");
@@ -1086,10 +1024,10 @@ fn log_is_byte_equal_on_both_cores() {
         NOW,
         &json!({"action_type":"create_tag","parameters":{"label":6}}),
     );
-    let dir = t.convert();
     let token =
         t.same(&dir, &json!({"outcome":"refused","limit":1}))["result"]["continuation"].clone();
     assert!(token.is_string());
+    assert!(token.as_str().unwrap().starts_with("l1:r"));
     t.same(
         &dir,
         &json!({"outcome":"refused","limit":1,"continuation":token}),
@@ -1112,21 +1050,18 @@ fn log_is_byte_equal_on_both_cores() {
         let answer = t.same(&dir, &request);
         assert_eq!(answer["status"], "refused", "{request}");
     }
-    // Refused rows: a bad line is skipped and counted, an incomplete last
-    // line is not read.
+    // Refused rows from action_log, including parameters.
     let id = t.apply(
         json!({"action_type":"create_probe","parameters":{"kind":"x","note":"n","count":1},"request_id":"probe-1"}),
     )["edits"][0]["id"]
         .clone();
-    append(&t.refusals(), b"not json\n[1,2]\n");
     t.apply_at(
         2000,
         &json!({"action_type":"check_probe_kind","parameters":{"probe":id},"request_id":"k1","role":"lead"}),
     );
-    append(&t.refusals(), br#"{"incomplete":"#);
-    let dir = t.convert();
-    let refused = t.same(&dir, &json!({"outcome":"refused"}));
-    assert_eq!(refused["result"]["skipped"], 2, "{refused}");
+    let refused_ans = t.same(&dir, &json!({"outcome":"refused"}));
+    assert_eq!(rows(&refused_ans).len(), 3, "{refused_ans}");
+    assert_eq!(rows(&refused_ans)[0]["action_type"], "check_probe_kind");
     t.same(&dir, &json!({"outcome":"refused","parameters":true}));
     t.same(&dir, &json!({}));
     // Withheld rows and a removed action type still readable.
@@ -1160,38 +1095,46 @@ fn log_is_byte_equal_on_both_cores() {
         s
     };
     w.install(&version(2, false));
-    let dir = w.convert();
+    let dir = w.dir();
     let applied = w.same(&dir, &json!({}));
     assert_eq!(applied["result"]["withheld"], 2, "{applied}");
-    w.same(&dir, &json!({"outcome":"refused"}));
+    let refused_v2 = w.same(&dir, &json!({"outcome":"refused"}));
+    assert_eq!(refused_v2["result"]["withheld"], 1, "{refused_v2}");
     w.same(&dir, &json!({"action_type":"create_probe"}));
     w.install(&version(3, true));
-    let dir = w.convert();
     let applied = w.same(&dir, &json!({}));
     assert_eq!(kinds(&applied), ["create_tag"]);
     w.same(&dir, &json!({"outcome":"refused"}));
     let removed = w.same(&dir, &json!({"outcome":"refused","parameters":true}));
-    assert_eq!(rows(&removed)[1]["parameters_withheld"], true);
-    // The scan bound of the file.
+    assert_eq!(rows(&removed)[1]["parameters_withheld"], true, "{removed}");
+    // The scan bound of refused rows in action_log.
     let b = Logs::new(&with_lead_tag(work()));
-    let line = r#"{"action_type":"create_tag","actor":{"actor_trust":"self_reported","client":"cli","principal":"agent"},"code":"invalid_parameter","domain":"work","outcome":"refused","parameters":{"label":5},"schema_version":1,"submitted_at":1000}"#;
-    let mut bytes = String::new();
-    for _ in 0..30_000 {
-        bytes.push_str(line);
-        bytes.push('\n');
-    }
-    std::fs::write(b.refusals(), bytes).unwrap();
-    let dir = b.convert();
-    let mut continuation = Value::Null;
-    for call in 0..3 {
-        let page = b.same(
-            &dir,
-            &json!({"outcome":"refused","action_type":"none","continuation":continuation}),
-        );
-        assert_eq!(page["result"]["scan_limited"], call < 2);
-        continuation = page["result"]["continuation"].clone();
-    }
-    assert!(continuation.is_null());
+    let mut store = ont_sql::Store::open(&b.dir()).unwrap();
+    store
+        .write("work", |w| {
+            for _ in 0..10_002 {
+                let mut row = action_row("", "create_tag");
+                row.action_id = None;
+                row.outcome = "refused".into();
+                row.code = Some("invalid_parameter".into());
+                row.parameters = json!({"label": 5});
+                row.submitted_at = 1000;
+                w.log_action(&row)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    let dir = b.dir();
+    let page1 = b.same(&dir, &json!({"outcome":"refused","action_type":"none"}));
+    assert_eq!(page1["result"]["scan_limited"], true, "{page1}");
+    assert_eq!(page1["result"]["continuation"], "l1:r3");
+    let page2 = b.same(
+        &dir,
+        &json!({"outcome":"refused","action_type":"none","continuation":"l1:r3"}),
+    );
+    assert_eq!(page2["result"]["scan_limited"], false, "{page2}");
+    assert!(page2["result"]["continuation"].is_null());
     b.same(&dir, &json!({"outcome":"refused","limit":1000}));
     b.same(&dir, &json!({}));
 }
@@ -1213,7 +1156,7 @@ fn log_reads_a_units_actions_by_object_on_the_sql_core() {
     t.apply(json!({"action_type":"create_tag","parameters":{"label":"x"}}));
     let counted = t.apply(json!({"action_type":"check_probe_count","parameters":{"probe":a_id}}));
     let kinded = t.apply(json!({"action_type":"check_probe_kind","parameters":{"probe":a_id}}));
-    let dir = t.convert();
+    let dir = t.dir();
     let (answer, code) = t.sql(&dir, &json!({"object":a_id}));
     assert_eq!(code, 0, "{answer}");
     assert_eq!(
@@ -1285,12 +1228,19 @@ fn log_action_id_domain_and_basis_on_the_sql_core() {
         NOW,
         &json!({"action_type":"create_tag","parameters":{"label":5}}),
     );
-    append(
-        &t.refusals(),
-        br#"{"action_type":"elsewhere","actor":{"principal":"agent"},"code":"invalid_parameter","domain":"agg","outcome":"refused","submitted_at":1000}
-"#,
-    );
-    let dir = t.convert();
+    let dir = t.dir();
+    let mut store = ont_sql::Store::open(&dir).unwrap();
+    store
+        .write("agg", |w| {
+            let mut row = action_row("", "elsewhere");
+            row.action_id = None;
+            row.outcome = "refused".into();
+            row.code = Some("invalid_parameter".into());
+            row.submitted_at = 1000;
+            w.log_action(&row).map(|_| ())
+        })
+        .unwrap();
+    drop(store);
     let (answer, code) = t.sql(&dir, &json!({"action_id":a["action_id"]}));
     assert_eq!(code, 0, "{answer}");
     assert_eq!(rows(&answer).len(), 1);
@@ -1302,7 +1252,7 @@ fn log_action_id_domain_and_basis_on_the_sql_core() {
     let (answer, _) = t.sql(&dir, &json!({"domain":"agg"}));
     assert_eq!(rows(&answer), Vec::<Value>::new());
     let (answer, _) = t.sql(&dir, &json!({"outcome":"refused"}));
-    assert_eq!(kinds(&answer), ["elsewhere", "create_tag"]);
+    assert_eq!(kinds(&answer), ["create_tag", "elsewhere"]);
     let (answer, _) = t.sql(&dir, &json!({"outcome":"refused","domain":"work"}));
     assert_eq!(kinds(&answer), ["create_tag"]);
     let (answer, _) = t.sql(&dir, &json!({"outcome":"refused","domain":"agg"}));
@@ -1416,11 +1366,20 @@ fn log_merges_files_by_seq_with_ties_by_domain() {
     // spec: specs/ont/read-sql.md#R18
     let root = temp_root("tied");
     let dir = tied(&root, &[("alpha", 3), ("beta", 2)]);
-    // A refused row of the file's action log is read by neither outcome.
+    // A refused row of the file's action log is read by outcome:"refused" only.
     let mut store = ont_sql::Store::open(&dir).unwrap();
     store
         .write("alpha", |w| {
             let mut row = action_row("", "note");
+            row.action_id = None;
+            row.outcome = "refused".into();
+            row.code = Some("invalid_parameter".into());
+            w.log_action(&row).map(|_| ())
+        })
+        .unwrap();
+    store
+        .write("beta", |w| {
+            let mut row = action_row("", "beta_refused");
             row.action_id = None;
             row.outcome = "refused".into();
             row.code = Some("invalid_parameter".into());
@@ -1440,8 +1399,9 @@ fn log_merges_files_by_seq_with_ties_by_domain() {
         ids(&all),
         ["alpha-3", "alpha-2", "beta-2", "alpha-1", "beta-1"]
     );
-    let (refused_rows, _) = sql_log(&dir, &json!({"outcome":"refused"}));
-    assert_eq!(rows(&refused_rows), Vec::<Value>::new());
+    let (refused_rows, code) = sql_log(&dir, &json!({"outcome":"refused"}));
+    assert_eq!(code, 0, "{refused_rows}");
+    assert_eq!(kinds(&refused_rows), ["note", "beta_refused"]);
     let mut continuation = Value::Null;
     let mut walk = Vec::new();
     loop {
@@ -1508,24 +1468,35 @@ fn log_reads_refusals_from_the_sql_store_directory() {
     let root = temp_root("refusals");
     let dir = root.join("sql");
     std::fs::create_dir(&dir).unwrap();
-    ont_sql::Store::open(&dir)
-        .unwrap()
+    let mut store = ont_sql::Store::open(&dir).unwrap();
+    store
         .install_schema(
             &std::fs::read(fixture("sql-reads.schema.json")).unwrap(),
             &ont_sql::Install::default(),
         )
         .unwrap();
-    let line = |action_type: &str| {
-        format!(
-            "{{\"action_type\":\"{action_type}\",\"actor\":{{\"principal\":\"agent\"}},\"code\":\"invalid_parameter\",\"domain\":\"alpha\",\"outcome\":\"refused\",\"submitted_at\":1000}}\n"
-        )
-    };
-    std::fs::write(dir.join("refusals.jsonl"), line("first") + &line("second")).unwrap();
-    // A present store beside other refusals: the SQL core never reads them.
-    let present = root.join("present");
-    std::fs::create_dir(&present).unwrap();
-    std::fs::write(present.join("refusals.jsonl"), line("elsewhere")).unwrap();
-    let ctx = ont::Context::new(present.join("store.sqlite"), NOW);
+    // Without refused rows in action_log, no refused row (even if legacy refusals.jsonl exists).
+    let legacy_line = "{\"action_type\":\"legacy\",\"actor\":{\"principal\":\"agent\"},\"code\":\"invalid_parameter\",\"domain\":\"alpha\",\"outcome\":\"refused\",\"submitted_at\":1000}\n";
+    std::fs::write(dir.join("refusals.jsonl"), legacy_line).unwrap();
+    let (answer, code) = sql_log(&dir, &json!({"outcome":"refused"}));
+    assert_eq!(code, 0, "{answer}");
+    assert_eq!(rows(&answer), Vec::<Value>::new());
+    // Refused rows written to action_log are returned newest-first.
+    store
+        .write("alpha", |w| {
+            for action_type in ["first", "second"] {
+                let mut row = action_row("", action_type);
+                row.action_id = None;
+                row.outcome = "refused".into();
+                row.code = Some("invalid_parameter".into());
+                row.submitted_at = 1000;
+                w.log_action(&row)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    let ctx = ont::Context::new(dir.clone(), NOW);
     let request = br#"{"outcome":"refused"}"#;
     match ont::cli::execute_sql(ont::cli::Op::Log, request, &ctx, &dir) {
         Ok(ont::Answer::Enveloped { result, .. }) => {
@@ -1542,76 +1513,12 @@ fn log_reads_refusals_from_the_sql_store_directory() {
     let (answer, code) = sql_log(&dir, &json!({"outcome":"refused"}));
     assert_eq!(code, 0, "{answer}");
     assert_eq!(kinds(&answer), ["second", "first"]);
-    // Without the file, no refused row.
-    std::fs::remove_file(dir.join("refusals.jsonl")).unwrap();
-    let (answer, _) = sql_log(&dir, &json!({"outcome":"refused"}));
-    assert_eq!(rows(&answer), Vec::<Value>::new());
     let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
-fn aggregate_and_log_additions_are_refused_on_the_present_core() {
-    // spec: specs/ont/read-sql.md#R23
-    // spec: specs/ont/read-sql.md#R12
+fn help_lists_sql_store_for_aggregate_and_log() {
     // spec: specs/ont/read-sql.md#R1
-    let p = Pair::new();
-    p.one(
-        "unit",
-        "u1",
-        "public",
-        &[("owner", val(id("person", "pa"))), ("cost", val(json!(1)))],
-    );
-    let present = |request: Value| p.one_core(false, "aggregate", &request);
-    for metrics in [
-        json!(["count", {"sum":"cost"}]),
-        json!([{"sum":"cost"}]),
-        json!([{"avg":"cost"}]),
-    ] {
-        let (answer, code) = present(json!({"object_type":"unit","metrics":metrics}));
-        assert_eq!(code, 2);
-        refused(&answer, "unsupported_metric", "/metrics");
-        assert_eq!(
-            p.sql(&json!({"object_type":"unit","metrics":metrics}))["status"],
-            "ok"
-        );
-    }
-    let (answer, _) = present(count(json!([{"property":"at","bucket":"day"}])));
-    refused(&answer, "invalid_request", "/group_by/0");
-    let (answer, _) = present(count(json!(["owner"])));
-    refused(&answer, "unsupported_group_property", "/group_by/0");
-    assert_eq!(answer["property"], "owner");
-    assert_eq!(groups(&p.sql(&count(json!(["owner"]))))[0]["count"], 1);
-    // The log additions and the second token form.
-    let t = Logs::new(&work());
-    let tag = t.apply(json!({"action_type":"create_tag","parameters":{"label":"a"}}));
-    for (request, code, field) in [
-        (
-            json!({"object":tag["edits"][0]["id"]}),
-            "invalid_request",
-            "/object",
-        ),
-        (json!({"action_id":"x"}), "invalid_request", "/action_id"),
-        (json!({"domain":"work"}), "invalid_request", "/domain"),
-        (json!({"basis":true}), "invalid_request", "/basis"),
-        (
-            json!({"continuation":"l1:a5:work"}),
-            "invalid_continuation",
-            "/continuation",
-        ),
-    ] {
-        let (answer, exit) = t.present(NOW, &["log"], request.to_string().as_bytes());
-        assert_eq!(exit, 2, "{request}");
-        assert_eq!(answer["code"], code, "{answer}");
-        if code == "invalid_request" {
-            assert_eq!(
-                answer["rule"], "field is not allowed in this object",
-                "{answer}"
-            );
-        } else {
-            assert_eq!(answer["field"], field);
-        }
-    }
-    // The help lists --sql-store for aggregate and log.
     for command in ["aggregate", "log"] {
         let (help, code) = outcome(&[command.to_string(), "--help".to_string()], b"");
         assert_eq!(code, 0);

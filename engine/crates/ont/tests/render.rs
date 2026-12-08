@@ -20,8 +20,11 @@ impl Temp {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("sql")).unwrap();
         Self(dir)
+    }
+    fn store(&self) -> PathBuf {
+        self.0.join("sql")
     }
     fn file(&self, name: &str, bytes: &[u8]) -> String {
         let p = self.0.join(name);
@@ -31,7 +34,7 @@ impl Temp {
     fn run(&self, cmd: &[&str], input: Value) -> (i32, Value) {
         let mut args = vec![
             "--store".into(),
-            self.0.join("store.sqlite").display().to_string(),
+            self.store().display().to_string(),
             "--now".into(),
             "1000".into(),
         ];
@@ -104,11 +107,12 @@ fn append(
     change: Change,
     fresh_until: u64,
 ) {
-    let mut store = ont_store::Store::open_schema(&t.0.join("store.sqlite")).unwrap();
+    let mut store = ont_sql::Store::open(&t.store()).unwrap();
     store
-        .append_schema(
-            &[ont_store::Append {
-                id: id(key),
+        .write("board", |w| {
+            w.append(&ont_sql::Edit {
+                object_type: "item".into(),
+                key: key.into(),
                 scope: Scope::domain(ns(), "board", BTreeMap::new()).unwrap(),
                 observation: Observation {
                     revision: "r1".into(),
@@ -124,9 +128,10 @@ fn append(
                         pointer: "/0".into(),
                     },
                 },
-            }],
-            15,
-        )
+                ingested_at: 15,
+            })
+            .map(|_| ())
+        })
         .unwrap();
 }
 fn fields(title: &str, rank: i64) -> BTreeMap<String, Knowledge> {
@@ -366,7 +371,7 @@ fn a1_refusal_names_argument_and_property_and_holds_no_value() {
     let marker = "REJECTED_VALUE_MARKER";
     let args = vec![
         "--store".into(),
-        t.0.join("store.sqlite").display().to_string(),
+        t.store().display().to_string(),
         "render".into(),
     ];
     let out = ont::run(
@@ -381,7 +386,7 @@ fn a1_refusal_names_argument_and_property_and_holds_no_value() {
     assert!(!out.stderr.contains(marker));
     let answer: Value = serde_json::from_str(&out.stdout).unwrap();
     argument_refusal(out.code, &answer, "when", "day");
-    let ctx = ont::Context::new(t.0.join("store.sqlite"), 1000);
+    let ctx = ont::Context::new(t.store(), 1000);
     let req = ont::render::RenderRequest::parse(
         json!({"view":"day_eq","args":{"when":marker}})
             .to_string()
@@ -836,49 +841,64 @@ fn pagination_uses_one_snapshot_and_concurrent_action_commits_after_read() {
     let mut s = schema();
     s["views"]["items"]["limit"] = json!(2);
     t.install(s);
-    let mut store = ont_store::Store::open_schema(&t.0.join("store.sqlite")).unwrap();
-    let entries: Vec<_> = (0..1002)
-        .map(|i| ont_store::Append {
-            id: id(&format!("k{i:04}")),
-            scope: Scope::domain(ns(), "board", BTreeMap::new()).unwrap(),
-            observation: Observation {
-                revision: "r1".into(),
-                source_revision: "s1".into(),
-                observed_at: 10,
-                fresh_until: 2000,
-                change: Change::Initial,
-                supersedes: None,
-                coverage: Coverage::Complete,
-                fields: fields("page", 1002 - i),
-                lineage: Lineage {
-                    artifact_sha256: "a".repeat(64),
-                    pointer: "/0".into(),
-                },
-            },
+    let mut store = ont_sql::Store::open(&t.store()).unwrap();
+    store
+        .write("board", |w| {
+            for i in 0..1002 {
+                w.append(&ont_sql::Edit {
+                    object_type: "item".into(),
+                    key: format!("k{i:04}"),
+                    scope: Scope::domain(ns(), "board", BTreeMap::new()).unwrap(),
+                    observation: Observation {
+                        revision: "r1".into(),
+                        source_revision: "s1".into(),
+                        observed_at: 10,
+                        fresh_until: 2000,
+                        change: Change::Initial,
+                        supersedes: None,
+                        coverage: Coverage::Complete,
+                        fields: fields("page", 1002 - i),
+                        lineage: Lineage {
+                            artifact_sha256: "a".repeat(64),
+                            pointer: "/0".into(),
+                        },
+                    },
+                    ingested_at: 15,
+                })?;
+            }
+            Ok(())
         })
-        .collect();
-    store.append_schema(&entries, 15).unwrap();
+        .unwrap();
     drop(store);
-    let store_path = t.0.join("store.sqlite");
+    let store_path = t.store();
     let writer = std::sync::Arc::new(std::sync::Mutex::new(None));
     let pending = writer.clone();
     ont::render::__set_between_pages_hook(move || {
         let (ready, receiver) = std::sync::mpsc::channel();
         *pending.lock().unwrap() = Some(std::thread::spawn(move || {
-            let mut store = ont_store::Store::open_schema_existing_writable(&store_path).unwrap();
+            let mut store = ont_sql::Store::open(&store_path).unwrap();
             store
-                .write(1000, |tx| {
-                    let access = tx.head_access(&id("k1001"))?.unwrap();
-                    let head = tx.head_after_access(&access)?.unwrap();
-                    let mut observation = head.head.observation;
-                    observation.supersedes = Some(observation.revision.clone());
-                    observation.revision = "r2".into();
-                    observation.change = Change::Update;
-                    observation.fields = fields("concurrent", 1);
-                    tx.append(&ont_store::Append {
-                        id: head.id,
-                        scope: head.scope,
+                .write("board", |w| {
+                    let observation = Observation {
+                        revision: "r2".into(),
+                        source_revision: "s1".into(),
+                        observed_at: 10,
+                        fresh_until: 2000,
+                        change: Change::Update,
+                        supersedes: Some("r1".into()),
+                        coverage: Coverage::Complete,
+                        fields: fields("concurrent", 1),
+                        lineage: Lineage {
+                            artifact_sha256: "a".repeat(64),
+                            pointer: "/0".into(),
+                        },
+                    };
+                    w.append(&ont_sql::Edit {
+                        object_type: "item".into(),
+                        key: "k1001".into(),
+                        scope: Scope::domain(ns(), "board", BTreeMap::new()).unwrap(),
                         observation,
+                        ingested_at: 1000,
                     })?;
                     ready.send(()).unwrap();
                     Ok(())
@@ -974,6 +994,7 @@ fn check_distinguishes_refusal_from_byte_drift() {
     assert_eq!(answer["drift"][1]["refusal_code"], "unavailable");
     // A missing store is an operational refusal, with its own cause retained.
     let empty = Temp::new();
+    std::fs::remove_dir(empty.store()).unwrap();
     let (_, answer) = empty.run(&["render", "--check", &file], json!({}));
     assert_eq!(answer["drift"][0]["refusal_code"], "store_not_found");
 }
@@ -1456,7 +1477,7 @@ fn describe_discovers_readable_views_and_arguments_on_cli_and_mcp() {
         assert_eq!(code, 0, "{answer}");
         assert_eq!(answer["result"]["views"], expected);
         let config = ont::mcp::Config {
-            store: t.0.join("store.sqlite"),
+            store: t.store(),
             now: Some(1000),
             client: "test".into(),
             read_only: false,
@@ -1517,16 +1538,21 @@ fn observation(fields: BTreeMap<String, Knowledge>, fresh_until: u64) -> Observa
     }
 }
 fn append_all(t: &Temp, entries: Vec<(Id, Observation)>) {
-    let mut store = ont_store::Store::open_schema(&t.0.join("store.sqlite")).unwrap();
-    let entries: Vec<_> = entries
-        .into_iter()
-        .map(|(id, observation)| ont_store::Append {
-            id,
-            scope: Scope::domain(ns(), "board", BTreeMap::new()).unwrap(),
-            observation,
+    let mut store = ont_sql::Store::open(&t.store()).unwrap();
+    store
+        .write("board", |w| {
+            for (id, observation) in entries {
+                w.append(&ont_sql::Edit {
+                    object_type: id.object_type,
+                    key: id.native_key,
+                    scope: Scope::domain(ns(), "board", BTreeMap::new()).unwrap(),
+                    observation,
+                    ingested_at: 15,
+                })?;
+            }
+            Ok(())
         })
-        .collect();
-    store.append_schema(&entries, 15).unwrap();
+        .unwrap();
 }
 fn note(t: &Temp, key: &str, text: Knowledge, fresh_until: u64) {
     append_all(
@@ -2074,22 +2100,24 @@ fn document_blocks_share_one_snapshot() {
             })
             .collect(),
     );
-    let store_path = t.0.join("store.sqlite");
+    let store_path = t.store();
     let writer = std::sync::Arc::new(std::sync::Mutex::new(None));
     let pending = writer.clone();
     ont::render::__set_between_pages_hook(move || {
         let (ready, receiver) = std::sync::mpsc::channel();
         *pending.lock().unwrap() = Some(std::thread::spawn(move || {
-            let mut store = ont_store::Store::open_schema_existing_writable(&store_path).unwrap();
+            let mut store = ont_sql::Store::open(&store_path).unwrap();
             store
-                .write(1000, |tx| {
-                    tx.append(&ont_store::Append {
-                        id: note_id("late"),
+                .write("board", |w| {
+                    w.append(&ont_sql::Edit {
+                        object_type: "note".into(),
+                        key: "late".into(),
                         scope: Scope::domain(ns(), "board", BTreeMap::new()).unwrap(),
                         observation: observation(
                             BTreeMap::from([("text".into(), text("concurrent"))]),
                             2000,
                         ),
+                        ingested_at: 1000,
                     })?;
                     ready.send(()).unwrap();
                     Ok(())
@@ -2226,22 +2254,21 @@ fn document_is_one_generated_block_for_write_and_check() {
         (&json!(false), &Value::Null)
     );
     // A change in the second document block is drift of the one generated block.
-    let mut store =
-        ont_store::Store::open_schema_existing_writable(&t.0.join("store.sqlite")).unwrap();
+    let mut store = ont_sql::Store::open(&t.store()).unwrap();
     store
-        .write(1000, |tx| {
-            let access = tx.head_access(&note_id("n2"))?.unwrap();
-            let head = tx.head_after_access(&access)?.unwrap();
-            let mut observation = head.head.observation;
-            observation.supersedes = Some(observation.revision.clone());
-            observation.revision = "r2".into();
-            observation.change = Change::Update;
-            observation.fields = BTreeMap::from([("text".into(), text("changed"))]);
-            tx.append(&ont_store::Append {
-                id: head.id,
-                scope: head.scope,
-                observation,
+        .write("board", |w| {
+            let mut obs = observation(BTreeMap::from([("text".into(), text("changed"))]), 2000);
+            obs.supersedes = Some("r1".into());
+            obs.revision = "r2".into();
+            obs.change = Change::Update;
+            w.append(&ont_sql::Edit {
+                object_type: "note".into(),
+                key: "n2".into(),
+                scope: Scope::domain(ns(), "board", BTreeMap::new()).unwrap(),
+                observation: obs,
+                ingested_at: 1000,
             })
+            .map(|_| ())
         })
         .unwrap();
     drop(store);

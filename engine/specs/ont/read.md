@@ -27,23 +27,11 @@ Moved from crates/ont/README.md ("search", "Linked object-set reads", "Count agg
 - R14: Indexed ingest rolls back the entire source transaction (reported as `source_failed` with that code); action apply rolls back all edits and the action-log row in its existing IMMEDIATE transaction.
 - R15: Other sources in an index run remain independent.
 
-- R16: Schema-mode loads check SQL `octet_length(payload)` from column metadata before loading the body: `length(TEXT)` counts characters, while a cast to BLOB first materializes the body.
-This check counts UTF-8 bytes without that allocation.
-- R17: A short-circuit SQL guard also checks every array before returning the payload.
-- R18: Legacy over-bound heads are excluded by `search`, `around` and `aggregate`: `basis.oversized_excluded` counts admitted excluded heads, forces `qualified:false`, and each consumes the scan allowance (`around` counts each unique head once).
 - R19: Hidden heads affect no visible count.
-- R20: `render` refuses `observation_too_large` if any page excludes an oversized head, instead of publishing an incomplete block.
 - R21: `get` admits metadata before counting or loading history.
 - R22: Its newest-100 window includes the head; `basis.oversized_excluded` counts over-bound nonhead rows left out of that window, without backfilling from older rows.
-- R23: This count and `basis.older_omitted` are disjoint.
-- R24: An over-bound head still refuses `observation_too_large`; a valid head superseding a bad old row is readable.
-The task Lead or store operator must repair an over-bound head by hand before `get` can read that object.
-- R25: The engine can no longer write an over-bound observation.
-- R26: An identical-schema projection rebuild writes uncertain `?` postings for every property of these unreadable legacy heads, so equality-filtered reads also count their exclusion without loading them; reverse `linked` reads retain their refusal.
-- R27: These bounds change neither schema format nor store format 4.
 
-A binary older than this change does not read `-`: on a projection written by this code its `search`, `aggregate` and `around` over a property without a value (an `eq` or `in` on it, an empty `in`, or a property the filter only uses) load fewer heads, so `scanned` and `unresolved_excluded` are smaller, `qualified` can be true where this code answers false, and a `continuation` can be absent; rows and criteria verdicts are equal; run one binary per store.
-- R28: A store written before this change keeps its earlier `?` postings for fields without a value until its projection is rebuilt (a schema install that changes the schema): until then a reverse link loads those heads as before; heads written afterwards post `-`.
+(Legacy single-file `ont-store` over-bound payload guard and format-4 `?`/`-` posting rules R16–R18, R20, R23–R28 were retired with `ont-store`.)
 
 Candidate selection and search pagination:
 
@@ -53,48 +41,10 @@ Candidate selection and search pagination:
 - R32: Unresolved used properties, historical schema pins, partial coverage and stale heads remain candidates even if the selected equality cannot match, preserving their existing qualification/exclusion effects. `scanned` counts candidates; aggregate `oldest_observed_at` is the minimum timestamp of loadable admitted candidates, not excluded fresh/complete heads. Other basis fields keep their definitions.
 - R33: Filter bounds remain depth 8, 64 leaves, 100 `in` values; request bytes remain bounded as documented above. No payload is loaded before metadata admission.
 
-- R34: The store maintains a format-4 `head_candidates` projection transactionally.
-- R35: `visibility` stores each matching grant's canonical namespace/domain/scope-key predicate; `scope_keys` stores the actual object's key/value map. Omitted grant keys keep native wildcard semantics. The primary key is `(object_type,visibility,property,value,instance,account,native_key)`.
-- R36: Current read admission (type, namespace, domain and scope-key equality) is fully represented by these partitions; Authority/session checks still run before payload loading. No inaccessible head needs a residual per-head work budget.
-
-- R37: Heads whose observation cannot be read at rebuild, or with `fresh_until >= NEVER_STALE` (253402300799) have no expiry postings;
-- R38: candidate clocks above `NEVER_STALE` refuse with `clock_out_of_range`.
-
-- R39: Equality postings (`v<value>`), uncertain postings (`?` for an unposted value or an observation too large to read at rebuild, `-` for no value in a present observation), and 16 hexadecimal expiry prefixes per finite-expiry live head permit at most 240 stale equality streams per readable scope.
-- R40: Every stream uses an indexed keyset seek after the previous object key and returns at most 256 metadata rows.
-- R41: A bounded merge retains only the first 256 unique keys.
-- R42: There is no UNION materialization or SQL sort; work is bounded by stream count times admitted candidates plus fixed seek overhead, independently of hidden heads.
-- R43: With 100,000 fresh superseded and 201 current heads, only current/uncertain/stale postings are read and 201 payloads are loaded.
+- R34: Candidate selection is backed by the store's SQL views (`read-sql.md` R6).
 - R44: Unsupported filter forms also use the visibility-aware admission/lookahead loop: intentionally, hidden tails no longer create continuations or consume the old raw-head allowance.
 
-- R45: A read-only open of format 3 or an older projection refuses with `store_upgrade_required`; the owner must upgrade through a writable open.
-- R46: DDL, backfill and the format-4 marker commit atomically; two openers serialize.
-- R47: Backfill/schema upgrades read live payloads in 256-head pages.
-- R48: Repeated opens do not rewrite the projection.
-- R49: Appends replace that head's postings in the write transaction; backfills do not replace them.
-- R50: A changed candidate semantics version rebuilds the projection once at first open, linear in heads, including existing format-4 stores.
-- R51: An old projection on unwritable storage refuses read-only opens until a writable open upgrades it.
-- R52: Engines with different semantics versions that alternate on one store each rebuild at open, linear in heads.
-
-- R53: Binaries older than format 4 reject it on both read-only and writable opens.
-- R54: A format-4 binary without the semantics marker can still write; its checkpoint makes the present engine rebuild at its next open.
-Before migrating from format 3, quiesce old writers and keep a consistent store copy and its matching binary. Rollback to a pre-format-4 binary requires restoring that pre-migration store copy, with any subsequent edits handled by the operator; that binary cannot open format 4. No db56e16 projection was installed outside disposable tests, so there is one migration path from format 3; disposable predecessor projections rebuild in that same migration. Do not manually lower the format marker.
-
-- R55: Database triggers on every INSERT/UPDATE/DELETE of `objects`, `observations` and `schema_installs` advance a mutation generation, even through an older connection opened before migration.
-These tables contain every candidate input: identity/scope/head, observation values/freshness/pins, and schema bytes including grants. `links` and `action_log` are not inputs to candidate membership.
-- R56: Native projecting writes record `projected` and `semantics_projected` together in their transaction; partial writes refuse if the starting projection is stale.
-- R57: Each candidate page compares generations and semantics versions inside its snapshot and refuses `projection_stale` on mismatch.
-- R58: Searches do not acquire a write lock or start a rebuild.
-
-Repair explicitly with `ont --store STORE schema install FILE`, using the exact installed schema bytes (or its `--from CHECKOUT --commit SHA --path PATH` form).
-- R59: An identical install repairs all domains under IMMEDIATE; `changed:false` still refers to the schema pin.
-- R60: Rebuild and checkpoint commit together; interruption rolls back and leaves the old correct projection or the stale refusal.
-- R61: SQLite's schema cookie invalidates pre-migration prepared statements so their next execution runs the newly installed triggers; the held-connection regression executes and asserts this reprepare.
-- R62: The format barrier remains in place.
-
-- R63: The compatibility guarantee covers every binary of this repository, opened before or after migration.
-- R64: Trigger definitions are checked at open and before candidate reads, cached against SQLite's schema cookie; missing/changed triggers refuse until identical-schema repair recreates them and rebuilds atomically.
-- R65: Arbitrary SQL modification (dropping triggers, disabling them on a connection, or editing tables) is outside what the store can detect; presence checks do not detect a connection-local trigger switch.
+(Legacy format-4 `head_candidates` projection, upgrade and trigger rules R35–R43, R45–R65 were retired with `ont-store`.)
 
 - R105: `object_type` may name an interface (schema-language.md R31): the rows are the heads of the implementing types the principal reads, in byte order of the type names and, within one type, in the order a search of that type gives, each row with its own id (whose `object_type` is its own type) and its own type's title; `where` may name only the properties the interface declares (`undeclared_property` otherwise), each judged by its declared type. `limit`, the scan budget of R30 and every basis field count across the implementing types together, and the envelope pins the interface's domain. `continuation` is `i1:` followed by the interface, the last row's type and its key, each in hexadecimal and joined by `:`, and resumes after that type and key; a token of a search of one object type (`c1:`) stays as it is, and a token that is not one of this interface's search (another prefix, another interface, a type that does not implement it, a malformed part) is `invalid_continuation`. An interface none of whose implementing types the principal reads answers `unavailable`, as a type that does not exist. A search of an object type is unchanged.
 

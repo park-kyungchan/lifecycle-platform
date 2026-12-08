@@ -1082,16 +1082,6 @@ fn process_connection(
             if body.iter().all(u8::is_ascii_whitespace) {
                 body = b"{}".to_vec();
             }
-            // The capture (`specs/ont/log.md` "Capture"): the request as
-            // read, before its role is taken out.
-            // A request on the second store core is not captured (`log.md` R29).
-            let capture = if sql.is_some() {
-                None
-            } else {
-                crate::log::Capture::start(&config.store, "serve", head.path.clone())
-            }
-            .map(|capture| (capture, crate::log::Capture::request(&body)));
-            let name = capture_name(v1_op);
 
             let mut ctx = Context::new(config.store.clone(), now);
             ctx.client = attr.client;
@@ -1148,9 +1138,6 @@ fn process_connection(
                 ),
                 _ => HttpResponse::internal(outcome.stderr.trim_end()),
             };
-            if let Some((capture, request)) = capture {
-                capture.finish(request, &response.body, outcome.code, name);
-            }
             Some(response)
         }
     }
@@ -1189,19 +1176,5 @@ fn serve_v1_sql(op: V1Op, body: Vec<u8>, ctx: &Context, dir: &Path) -> Result<An
             call_ctx.role = body_role.or(call_ctx.role);
             apply_action_sql(&call_ctx, &ApplyActionRequest::parse(&bytes)?, dir)
         }
-    }
-}
-
-/// Where the capture finds the name a `/v1/*` request names
-/// (`specs/ont/log.md` R28).
-fn capture_name(op: V1Op) -> crate::log::CaptureName<'static> {
-    use crate::log::CaptureName as Name;
-    match op {
-        V1Op::Describe | V1Op::Search | V1Op::Aggregate => Name::ObjectType,
-        V1Op::Get => Name::Id,
-        V1Op::Render => Name::View,
-        V1Op::Fn => Name::Function(None),
-        V1Op::ActionValidate | V1Op::ActionApply => Name::ActionType,
-        V1Op::Around | V1Op::Log | V1Op::ActionList => Name::Unnamed,
     }
 }

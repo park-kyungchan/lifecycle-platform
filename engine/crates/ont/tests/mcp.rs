@@ -88,7 +88,9 @@ fn sub(store: &str, args: &[&str], stdin: &[u8]) -> (i32, String, String) {
 
 /// A store at `name` with the schema of `t` installed (not indexed).
 fn install(t: &Temp, name: &str) -> String {
-    let store = t.store(name);
+    let dir = t.0.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = dir.display().to_string();
     let file = t.0.join("schema.json");
     std::fs::write(&file, serde_json::to_vec(&schema(t)).unwrap()).unwrap();
     let (code, out, _) = sub(&store, &["schema", "install", file.to_str().unwrap()], b"");
@@ -628,7 +630,7 @@ fn two_servers_on_one_store_and_the_run_lock() {
     // not blocked, and after the release the index runs.
     let lock = std::fs::OpenOptions::new()
         .write(true)
-        .open(format!("{store}.index.lock"))
+        .open(std::path::Path::new(&store).join("index.lock"))
         .unwrap();
     lock.try_lock().unwrap();
     let (text, is_error) = b.call("ont_index", json!({}));
@@ -861,13 +863,11 @@ fn every_example_in_a_description_is_accepted_by_the_parser() {
     assert!(!is_error && text.contains("\"task\""), "{text}");
     let (text, is_error) = p.call("ont_index", json!({}));
     assert!(!is_error && text.contains("\"appended\""), "{text}");
-    // The limit schema matches the parser: 0 is refused, 1 is accepted.
-    assert_eq!(
-        ont::mcp::tools_list()["tools"][2]["inputSchema"]["properties"]["limit"]["minimum"],
-        1
-    );
+    // `read-sql.md` R10: search accepts `limit: 0` (empty set) and `limit: 1`.
     let (text, is_error) = p.call("ont_search", json!({"object_type":"task","limit":0}));
-    assert!(is_error && text.contains("invalid_request"), "{text}");
+    assert!(!is_error, "{text}");
+    let (text, is_error) = p.call("ont_search", json!({"object_type":"task","limit":1001}));
+    assert!(is_error && text.contains("limit_too_large"), "{text}");
     let (_, is_error) = p.call("ont_search", json!({"object_type":"task","limit":1}));
     assert!(!is_error);
     assert_eq!(p.finish(), (Some(0), String::new()));
@@ -878,7 +878,9 @@ mod action_fixture {
     use super::*;
 
     pub fn install(t: &Temp) -> String {
-        let store = t.store("action.sqlite");
+        let dir = t.0.join("action-store");
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.display().to_string();
         let file = t.0.join("action-schema.json");
         std::fs::write(&file, include_bytes!("fixtures/action-work.json")).unwrap();
         let (code, out, _) = sub(&store, &["schema", "install", file.to_str().unwrap()], b"");
@@ -887,13 +889,38 @@ mod action_fixture {
     }
 
     pub fn counts(store: &str) -> Vec<usize> {
-        let mut store =
-            ont_store::Store::open_schema_existing(std::path::Path::new(store)).unwrap();
-        let mut counts = vec![store.action_log().unwrap().len()];
+        let db = std::path::Path::new(store).join("work.sqlite");
+        let conn = ont_sql::rusqlite::Connection::open(db).unwrap();
+        let applied: usize = conn
+            .query_row(
+                "SELECT count(*) FROM action_log WHERE outcome='applied'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut counts = vec![applied];
         for ty in ["task", "hold", "note", "tag", "widget", "probe"] {
-            counts.push(store.scan_heads(ty, 100, None).unwrap().len());
+            let n: usize = conn
+                .query_row("SELECT count(*) FROM heads WHERE type=?1", [ty], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            counts.push(n);
         }
         counts
+    }
+
+    pub fn last_actor(store: &str) -> Value {
+        let db = std::path::Path::new(store).join("work.sqlite");
+        let conn = ont_sql::rusqlite::Connection::open(db).unwrap();
+        let actor: String = conn
+            .query_row(
+                "SELECT actor FROM action_log WHERE outcome='applied' ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&actor).unwrap()
     }
 }
 
@@ -970,7 +997,6 @@ fn action_validate_apply_passthrough_and_refusals_write_nothing() {
     assert_eq!(action_fixture::counts(&store), vec![1, 0, 0, 0, 1, 0, 0]);
 
     let before = action_fixture::counts(&store);
-    let edits = std::fs::read(t.0.join("edits.jsonl")).unwrap();
     let bad = json!({"action_type":"set_hold","parameters":{"task":{"object_type":"task",
         "namespace":{"instance":"vps://palantirkc","account":"root"},"native_key":"absent"},
         "effect":"merge","until":"later"},"request_id":"hold-1"});
@@ -1002,7 +1028,6 @@ fn action_validate_apply_passthrough_and_refusals_write_nothing() {
     );
     assert_eq!(unknown["code"], "invalid_request");
     assert_eq!(action_fixture::counts(&store), before);
-    assert_eq!(std::fs::read(t.0.join("edits.jsonl")).unwrap(), edits);
 }
 
 #[test]
@@ -1092,13 +1117,10 @@ fn action_actor_uses_initialize_fallback_and_explicit_client() {
             "parameters":{"label":"actor"},"request_id":request_id,"agent":"argument-agent","session":"session-1"}),
         );
         assert_eq!(answer["result"]["outcome"], "applied", "{answer}");
-        let mut db = ont_store::Store::open_schema_existing(std::path::Path::new(&store)).unwrap();
-        let log = db.action_log().unwrap();
-        let actor = &log.last().unwrap().1.actor;
+        let actor = action_fixture::last_actor(&store);
         assert_eq!(actor["client"], expected);
         assert_eq!(actor["agent"], "argument-agent");
         assert_eq!(actor["session"], "session-1");
-        drop(db);
         let answer = action_call(
             &mut server,
             "ont_action_apply",
@@ -1106,16 +1128,10 @@ fn action_actor_uses_initialize_fallback_and_explicit_client() {
             "parameters":{"label":"environment"},"request_id":format!("{request_id}-env")}),
         );
         assert_eq!(answer["result"]["outcome"], "applied", "{answer}");
-        let mut db = ont_store::Store::open_schema_existing(std::path::Path::new(&store)).unwrap();
-        let log = db.action_log().unwrap();
+        let actor = action_fixture::last_actor(&store);
         let expected = std::env::var("ONT_AGENT").ok().filter(|s| !s.is_empty());
         assert_eq!(
-            log.last()
-                .unwrap()
-                .1
-                .actor
-                .get("agent")
-                .and_then(Value::as_str),
+            actor.get("agent").and_then(Value::as_str),
             expected.as_deref()
         );
     }
@@ -1232,11 +1248,7 @@ fn peer_cli_optional_client_uses_initialize_and_explicit_client_wins() {
             "parameters":{"label":"peer"},"request_id":request_id}),
         );
         assert!(!failed, "{text}");
-        let mut db = ont_store::Store::open_schema_existing(std::path::Path::new(&store)).unwrap();
-        assert_eq!(
-            db.action_log().unwrap().last().unwrap().1.actor["client"],
-            expected
-        );
+        assert_eq!(action_fixture::last_actor(&store)["client"], expected);
         assert_eq!(peer.finish(), (Some(0), String::new()));
     }
     // No name is also accepted by the command and the protocol.
@@ -1368,11 +1380,7 @@ fn invalid_absent_empty_and_reserved_client_names_validate_and_apply_as_mcp() {
         assert_eq!(preview["result"]["valid"], true, "{preview}");
         let applied = action_call(&mut server, "ont_action_apply", body);
         assert_eq!(applied["result"]["outcome"], "applied", "{applied}");
-        let mut db = ont_store::Store::open_schema_existing(std::path::Path::new(&store)).unwrap();
-        assert_eq!(
-            db.action_log().unwrap().last().unwrap().1.actor["client"],
-            "mcp"
-        );
+        assert_eq!(action_fixture::last_actor(&store)["client"], "mcp");
     }
     let mut server = ont::mcp::Server::new(action_config(&store, "cli"), &ont::cli::execute);
     let answer = action_call(
@@ -1382,11 +1390,7 @@ fn invalid_absent_empty_and_reserved_client_names_validate_and_apply_as_mcp() {
         "parameters":{"label":"reserved"},"request_id":"reserved-cli","agent":"test-agent"}),
     );
     assert_eq!(answer["result"]["outcome"], "applied", "{answer}");
-    let mut db = ont_store::Store::open_schema_existing(std::path::Path::new(&store)).unwrap();
-    assert_eq!(
-        db.action_log().unwrap().last().unwrap().1.actor["client"],
-        "mcp"
-    );
+    assert_eq!(action_fixture::last_actor(&store)["client"], "mcp");
 }
 
 #[test]
@@ -1431,7 +1435,9 @@ fn action_schemas_match_request_and_actor_bounds_and_validate_expected() {
 fn oversized_committed_apply_retains_action_identity_and_outcome() {
     // spec: specs/ont/mcp.md#R19
     let t = Temp::new();
-    let store = t.store("bulk.sqlite");
+    let dir = t.0.join("bulk-store");
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = dir.display().to_string();
     let mut schema: Value =
         serde_json::from_slice(include_bytes!("fixtures/action-work.json")).unwrap();
     let template = schema["object_types"]["tag"].clone();
@@ -1460,19 +1466,28 @@ fn oversized_committed_apply_retains_action_identity_and_outcome() {
     assert_eq!(retry["code"], "response_too_large");
     assert_eq!(retry["action_id"], first["action_id"]);
     assert_eq!(retry["outcome"], "already_applied");
-    let mut db = ont_store::Store::open_schema_existing(std::path::Path::new(&store)).unwrap();
-    let rows = db.action_log().unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].1.action_id, first["action_id"].as_str().unwrap());
-    assert_eq!(rows[0].1.edits.as_array().unwrap().len(), 1600);
-    assert_eq!(db.scan_heads("bulk_1599", 10, None).unwrap().len(), 1);
-    assert_eq!(
-        std::fs::read_to_string(t.0.join("edits.jsonl"))
-            .unwrap()
-            .lines()
-            .count(),
-        1
-    );
+    let conn =
+        ont_sql::rusqlite::Connection::open(std::path::Path::new(&store).join("work.sqlite"))
+            .unwrap();
+    let (count, action_id, edits_json): (i64, String, String) = conn
+        .query_row(
+            "SELECT (SELECT count(*) FROM action_log WHERE outcome='applied'), action_id, edits FROM action_log WHERE outcome='applied' ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(action_id, first["action_id"].as_str().unwrap());
+    let edits: Value = serde_json::from_str(&edits_json).unwrap();
+    assert_eq!(edits.as_array().unwrap().len(), 1600);
+    let heads: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM heads WHERE type='bulk_1599'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(heads, 1);
 }
 
 #[test]
@@ -1494,7 +1509,9 @@ fn action_tools_offer_domain() {
     }
     // Two domains that share an action name: `domain` reaches the named one.
     let t = Temp::new();
-    let store = t.store("two.sqlite");
+    let dir = t.0.join("two-store");
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = dir.display().to_string();
     for domain in ["north", "south"] {
         let note = format!("{domain}_note");
         let schema = json!({
@@ -1529,86 +1546,4 @@ fn action_tools_offer_domain() {
             "{answer}"
         );
     }
-}
-
-/// The lines of `capture.jsonl` beside the stores of `t` (none when absent).
-fn capture_lines(t: &Temp) -> Vec<Value> {
-    std::fs::read_to_string(t.0.join("capture.jsonl"))
-        .map(|s| {
-            s.lines()
-                .map(|l| serde_json::from_str(l).unwrap())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-fn no_capture_file(t: &Temp) {
-    for name in ["capture.jsonl", "capture.jsonl.lock"] {
-        assert!(
-            std::fs::symlink_metadata(t.0.join(name)).is_err(),
-            "{name} exists"
-        );
-    }
-}
-
-#[test]
-fn capture_a_stdio_tool_call_has_entry_mcp() {
-    // spec: specs/ont/log.md#R30
-    // spec: specs/ont/log.md#R27
-    let t = Temp::new();
-    t.task("a", "Owner: lead\n");
-    let store = install(&t, "capture.sqlite");
-    let (code, out, _) = sub(&store, &["index"], b"");
-    assert_eq!(code, 0, "{out}");
-    let domain = schema(&t)["domain"].clone();
-    std::fs::write(
-        t.0.join("capture.on"),
-        format!("{}\n", domain.as_str().unwrap()),
-    )
-    .unwrap();
-    let mut p = Peer::spawn(&store);
-    let (text, is_error) = p.call("ont_describe", json!({"domain":domain}));
-    assert!(!is_error, "{text}");
-    let (text, is_error) = p.call("ont_search", json!({"object_type":"task"}));
-    assert!(!is_error, "{text}");
-    assert_eq!(p.finish(), (Some(0), String::new()));
-    let lines = capture_lines(&t);
-    assert_eq!(lines.len(), 2, "{lines:?}");
-    for (line, tool) in lines.iter().zip(["ont_describe", "ont_search"]) {
-        assert_eq!(line["entry"], "mcp", "{line}");
-        assert_eq!(line["operation"], tool, "{line}");
-        assert_eq!(line["domain"], domain, "{line}");
-        assert_eq!(line["exit"], 0, "{line}");
-        assert_eq!(line["schema"]["version"], schema(&t)["version"], "{line}");
-    }
-    assert_eq!(lines[0]["request"], json!({"domain":domain}));
-    assert_eq!(lines[1]["answer"]["status"], "ok");
-}
-
-#[test]
-fn capture_initialize_and_tools_list_write_nothing() {
-    // spec: specs/ont/log.md#R30
-    let t = Temp::new();
-    let store = install(&t, "capture.sqlite");
-    let domain = schema(&t)["domain"].clone();
-    std::fs::write(
-        t.0.join("capture.on"),
-        format!("{}\n", domain.as_str().unwrap()),
-    )
-    .unwrap();
-    let mut p = Peer::spawn(&store);
-    p.request(json!(0), "initialize", initialize("2025-11-25"));
-    p.send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
-    p.request(json!(1), "ping", json!({}));
-    p.request(json!(2), "tools/list", json!({}));
-    // An unknown tool is a JSON-RPC error and reaches no tool call.
-    let r = p.request(json!(3), "tools/call", json!({"name":"ont_absent"}));
-    assert_eq!(r["error"]["code"], -32602, "{r}");
-    no_capture_file(&t);
-    let (text, is_error) = p.call("ont_describe", json!({}));
-    assert!(!is_error, "{text}");
-    assert_eq!(p.finish(), (Some(0), String::new()));
-    let lines = capture_lines(&t);
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    assert_eq!(lines[0]["entry"], "mcp");
-    assert_eq!(lines[0]["operation"], "ont_describe");
 }

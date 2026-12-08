@@ -13,7 +13,7 @@ impl Temp {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         )));
-        std::fs::create_dir(&t.0).unwrap();
+        std::fs::create_dir_all(t.0.join("sql")).unwrap();
         std::fs::write(
             t.0.join("schema.json"),
             include_bytes!("fixtures/render-board.json"),
@@ -36,7 +36,7 @@ impl Temp {
     fn cli(&self, command: &[&str], input: Value) -> (i32, Value) {
         let mut args = vec![
             "--store".into(),
-            self.0.join("store.sqlite").display().to_string(),
+            self.0.join("sql").display().to_string(),
             "--now".into(),
             "1000".into(),
         ];
@@ -47,7 +47,7 @@ impl Temp {
     }
     fn mcp(&self, tool: &str, input: Value) -> Value {
         let config = ont::mcp::Config {
-            store: self.0.join("store.sqlite"),
+            store: self.0.join("sql"),
             now: Some(1000),
             client: "test".into(),
             read_only: false,
@@ -242,7 +242,6 @@ fn invalid_argument_options_have_rules_and_unknown_inputs_have_help_hint() {
 fn filter_refusal_codes_have_fields_and_rules_cli_and_mcp() {
     let t = Temp::new();
     for (extra, code, field) in [
-        (json!({"limit":0}), "invalid_request", "/limit"),
         (json!({"limit":1001}), "limit_too_large", "/limit"),
         (
             json!({"continuation":"secret-value"}),
@@ -733,7 +732,16 @@ fn planned_field_origins_are_request_pointers_cli_and_mcp() {
         }
         let path = t.0.join("origins.json");
         std::fs::write(&path, schema.to_string()).unwrap();
-        let (code, answer) = t.cli(&["schema", "install", path.to_str().unwrap()], json!({}));
+        let (code, answer) = t.cli(
+            &[
+                "schema",
+                "install",
+                path.to_str().unwrap(),
+                "--accepted-by",
+                "req-1",
+            ],
+            json!({}),
+        );
         assert_eq!(code, 0, "{answer}");
         let request =
             json!({"action_type":"create_item","parameters":parameters,"request_id":"origin-1"});

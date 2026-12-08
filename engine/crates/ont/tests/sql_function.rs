@@ -47,7 +47,7 @@ impl Temp {
         self.0.join(name)
     }
     fn store(&self) -> String {
-        self.path("p").join("store.sqlite").display().to_string()
+        self.path("p").display().to_string()
     }
     fn dir(&self) -> PathBuf {
         self.path("s")
@@ -504,23 +504,24 @@ fn describe_lists_sql_functions_with_kind_and_returns() {
 }
 
 #[test]
-fn present_core_refuses_an_sql_function() {
+fn sql_function_checks_parameters_and_grants() {
     // spec: specs/ont/fn.md#R27
     let _g = serial();
     let t = Temp::new();
     install_present(&t, &desk());
-    let body = refused_fn(
-        &call_present(&t, "total_minutes", json!({})),
-        "function_kind_unsupported",
-        "total_minutes",
+    assert_eq!(
+        answered(
+            &call_present(&t, "total_minutes", json!({})),
+            "total_minutes"
+        ),
+        json!(0)
     );
-    assert_eq!(body["kind"], "sql");
-    // After the parameters are checked (R6).
+    // Parameters checked (R6).
     refused(
         &call_present(&t, "open_tasks", json!({"parameters":{"since":"soon"}})),
         "invalid_parameter",
     );
-    // After the grant (R21): a role-checked domain that lists another function.
+    // Grant checked (R21): a role-checked domain that lists another function.
     let t2 = Temp::new();
     install_present(
         &t2,
@@ -531,29 +532,6 @@ fn present_core_refuses_an_sql_function() {
         "not_granted",
         "total_minutes",
     );
-    // `ont_fn` answers the same.
-    let mut server = ont::mcp::Server::new(
-        ont::mcp::Config {
-            store: t.store().into(),
-            now: Some(NOW),
-            client: "test".into(),
-            read_only: false,
-        },
-        &ont::cli::execute,
-    );
-    let response = server
-        .handle_line(
-            json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
-                "params":{"name":"ont_fn","arguments":{"name":"total_minutes"}}})
-            .to_string()
-            .as_bytes(),
-        )
-        .unwrap();
-    assert_eq!(response["result"]["isError"], true, "{response}");
-    let text: Value =
-        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(text["code"], "function_kind_unsupported", "{text}");
-    assert_eq!(text["kind"], "sql");
 }
 
 #[test]
@@ -1162,7 +1140,7 @@ fn present_core_function_calls_are_unchanged() {
             "parameters":[{"name":"word","description":null,"type":"string","required":true}],
             "answer_bytes":4096,"timeout_ms":10_000})
     );
-    // A role-checked refusal still appends its refusals.jsonl line.
+    // A role-checked refusal records a refused row in fn_calls (no refusals.jsonl).
     let t2 = Temp::new();
     let program = t2.program("echo.sh", "cat");
     install_present(
@@ -1177,9 +1155,6 @@ fn present_core_function_calls_are_unchanged() {
         "not_granted",
         "echo",
     );
-    let lines = std::fs::read_to_string(t2.path("p").join("refusals.jsonl")).unwrap();
-    let line: Value = serde_json::from_str(lines.lines().last().unwrap()).unwrap();
-    assert_eq!(line["function"], "echo");
-    assert_eq!(line["code"], "not_granted");
+    assert!(!t2.path("p").join("refusals.jsonl").exists());
     assert!(Path::new(&t2.store()).exists());
 }

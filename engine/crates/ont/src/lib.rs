@@ -1,5 +1,6 @@
-//! `ont`: schema check/install, describe, get, backup, index and search over
-//! a format 3 store.
+//! `ont`: schema check/plan/install, describe, get, backup, index, search,
+//! around, aggregate, log, render, actions, scenario, functions, mcp and serve
+//! over an `ont-sql` directory store.
 //!
 //! Layout: [`cli`] parses arguments and builds every answer line, exit code
 //! and the error text (the only place that does); [`schema`], [`describe`],
@@ -8,28 +9,18 @@
 //! [`search`]; [`sources`] holds the file readers of `index`); [`principal`] holds the one
 //! grant view that both admission and `describe` use.
 //!
-//! Opening rule: only `schema install` may create or initialise a store
-//! file (it creates it with mode 0600 before SQLite opens it). Every other
-//! operation opens an existing format 3 file through
-//! `Store::open_schema_existing` (read-only) or, for `index`,
-//! `Store::open_schema_existing_writable`; neither can create or initialise.
-//!
 //! `authorization_revision` is the policy generation of the `Authority`
 //! built for the request ([`principal::Principal::revision`], or
 //! [`principal::fresh_revision`] where no principal is bound), read through
 //! `Authority::generation`.
 //!
-//! Behaviours worth knowing: a backup taken before an install that then
-//! refuses remains; `--now` also sets the install time and the backup name
-//! stamp; `schema check` does not predict `schema_version_conflict`. No
-//! function grant exists yet, so `describe` lists the functions of every
-//! listed domain.
+//! Behaviours worth knowing: `--now` also sets the install time and the backup
+//! name stamp; `schema check` does not predict `schema_version_conflict`.
 pub mod action;
 pub mod aggregate;
 pub mod around;
 pub mod backup;
 pub mod cli;
-pub mod convert;
 pub mod describe;
 pub mod function;
 pub mod get;
@@ -48,6 +39,7 @@ pub mod search;
 pub mod serve;
 pub(crate) mod sources;
 mod sql;
+pub(crate) mod store_types;
 mod usage;
 
 pub use cli::{Outcome, run};
@@ -63,8 +55,8 @@ pub const TRUST_LIMIT: &str = "OS-account principal only; on this host every age
 pub const MAX_REQUEST: usize = 65_536;
 /// The store `ont` uses without `--store` or `--sql-store`: an `ont-sql` directory.
 pub const DEFAULT_STORE: &str = "/var/lib/ontology-platform/ont/v2";
-/// The former default single-file `ont-store` path; refused with `store_format_old`
-/// for commands other than `store convert`.
+/// The former default single-file `ont-store` path; always refused with
+/// `store_format_old`.
 pub const LEGACY_DEFAULT_STORE: &str = "/var/lib/ontology-platform/ont/ontology.sqlite";
 /// The variable a function's program finds set to `1`: `ont` then only reads.
 pub const READ_ONLY_ENV: &str = "ONT_FN_READ_ONLY";
