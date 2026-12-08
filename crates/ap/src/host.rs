@@ -46,6 +46,7 @@ pub(crate) fn error(code: &'static str, field: &str) -> Failure {
 }
 pub struct Reply {
     pub success: bool,
+    pub exit: Option<i32>,
     pub bytes: Vec<u8>,
     pub stdout: Vec<u8>,
 }
@@ -577,8 +578,11 @@ fn run_command(
             err = bytes;
         }
     }
+    use std::os::unix::process::ExitStatusExt;
+    let exit = status.code().or_else(|| status.signal().map(|n| 128 + n));
     Ok(Reply {
         success: status.success(),
+        exit,
         bytes: if out.is_empty() { err } else { out.clone() },
         stdout: out,
     })

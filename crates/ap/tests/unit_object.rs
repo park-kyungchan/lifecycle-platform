@@ -34,6 +34,7 @@ fn reply(success: bool, v: Value) -> Answer {
     let bytes = serde_json::to_vec(&v).unwrap();
     Ok(Reply {
         success,
+        exit: None,
         stdout: bytes.clone(),
         bytes,
     })
@@ -41,6 +42,7 @@ fn reply(success: bool, v: Value) -> Answer {
 fn printed(text: &str) -> Answer {
     Ok(Reply {
         success: true,
+        exit: None,
         stdout: text.as_bytes().to_vec(),
         bytes: text.as_bytes().to_vec(),
     })
@@ -725,6 +727,7 @@ impl System for F {
                 let state = if self.alive { "active\n" } else { "inactive\n" };
                 Ok(Reply {
                     success: !self.alive || args[0] != "is-active",
+                    exit: None,
                     stdout: state.as_bytes().to_vec(),
                     bytes: state.as_bytes().to_vec(),
                 })

@@ -13,7 +13,7 @@ The contract of each kept verb is its specification under `specs/ap/`; its secti
 | `status` | `ap status [<key> [--requests] \| --term <word>]`, `--brief [<intent>] [--directory <path>]`, `--wait`, `--indicators` | `specs/ap/status.md` |
 | `work` | `ap work [--store <path>]` | `specs/ap/work.md` |
 | `policy` | `ap policy check [<file>]` | `specs/ap/policy.md` R12 to R16 |
-| `watch` | `ap watch [--record-login --totp-file <path> [--replace]]` | `specs/ap/watch.md` |
+| `watch` | `ap watch [--read-settings | --record-login --totp-file <path> [--replace]]` | `specs/ap/watch.md` |
 | `check` | `ap check <dir> [--timeout <seconds>] [--reason <text>] [-- <command> [<arg>...]]` | `specs/ap/check.md` |
 | `measure` | `ap measure sessions [--since <YYYY-MM-DD>]` | `specs/ap/measure.md` |
 | `orchestrate` | `ap orchestrate <start\|step\|signal\|emit\|rule\|tick\|status> [--state-dir <dir>]` | `specs/ap/orchestrate.md` |
@@ -222,7 +222,7 @@ What a case record means, for the read-out (`evals/readout.py`) and any other re
 
 ## The watch
 
-`ap watch [--record-login --totp-file <path> [--replace]]`: `specs/ap/watch.md`; the timer, its install, the record of the login reading and the undo are in `deploy/README.md`, "The watch". The `checks` detector also monitors expiry of fine-grained stage tokens configured under `units.github.stage_tokens` (`specs/ap/watch.md` R37), passing `GH_TOKEN` only in the child environment of `gh api --include /rate_limit` and alerting within 14 days without recording token bytes.
+`ap watch [--read-settings | --record-login --totp-file <path> [--replace]]`: `specs/ap/watch.md`; the timers, their install, the record of the login reading and the undo are in `deploy/README.md`, "The watch". The `checks` detector also monitors expiry of fine-grained stage tokens configured under `units.github.stage_tokens` (`specs/ap/watch.md` R37), passing `GH_TOKEN` only in the child environment of `gh api --include /rate_limit` and alerting within 14 days without recording token bytes.
 
 ## Delivery
 

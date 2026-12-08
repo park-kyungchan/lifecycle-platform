@@ -334,6 +334,7 @@ fn reply(v: &Value) -> Answer {
     let bytes = v.to_string().into_bytes();
     Ok(Reply {
         success: v["status"] == "ok",
+        exit: None,
         stdout: bytes.clone(),
         bytes,
     })

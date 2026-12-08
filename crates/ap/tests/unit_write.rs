@@ -51,6 +51,7 @@ fn reply(success: bool, v: &Value) -> Answer {
     let bytes = serde_json::to_vec(v).unwrap();
     Ok(Reply {
         success,
+        exit: None,
         stdout: bytes.clone(),
         bytes,
     })
@@ -632,6 +633,7 @@ impl System for F {
                 };
                 Ok(Reply {
                     success,
+                    exit: None,
                     bytes: stdout.clone(),
                     stdout,
                 })
@@ -644,6 +646,7 @@ impl System for F {
                 {
                     return Ok(Reply {
                         success: false,
+                        exit: None,
                         bytes: text.as_bytes().to_vec(),
                         stdout: vec![],
                     });
@@ -662,6 +665,7 @@ impl System for F {
             }
             BWRAP => Ok(Reply {
                 success: true,
+                exit: None,
                 bytes: vec![],
                 stdout: b"bubblewrap 0.0.0\n".to_vec(),
             }),

@@ -907,6 +907,7 @@ mod tests {
                 self.home = Some(home);
                 Ok(crate::host::Reply {
                     success: true,
+                    exit: Some(0),
                     bytes: vec![],
                     stdout: b"{}".to_vec(),
                 })
@@ -1176,6 +1177,7 @@ mod tests {
             }});
             Ok(crate::host::Reply {
                 success: true,
+                exit: Some(0),
                 bytes: answer.to_string().into_bytes(),
                 stdout: vec![],
             })

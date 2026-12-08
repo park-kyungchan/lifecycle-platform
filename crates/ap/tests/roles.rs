@@ -263,6 +263,7 @@ fn every_service_names_its_role() {
         ("ap-orchestrate", "dispatch"),
         ("ap-deliver", "deliver"),
         ("ap-watch", "watch"),
+        ("ap-watch-settings", "watch"),
         ("ap-measure-sessions", "measure"),
     ]);
     let mut seen = BTreeSet::new();

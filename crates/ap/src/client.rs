@@ -533,11 +533,13 @@ pub fn call_http(
     match status {
         200 => Ok(Reply {
             success: true,
+            exit: Some(0),
             stdout: resp_body.clone(),
             bytes: resp_body,
         }),
         400 | 403 | 404 | 405 | 413 | 431 | 503 => Ok(Reply {
             success: false,
+            exit: Some(1),
             stdout: resp_body.clone(),
             bytes: resp_body,
         }),

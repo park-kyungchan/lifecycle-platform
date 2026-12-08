@@ -42,6 +42,7 @@ const REQUIRES: &str = "/etc/systemd/system/ssh.service.requires";
 fn ok(stdout: &str) -> Answer {
     Ok(Reply {
         success: true,
+        exit: Some(0),
         stdout: stdout.as_bytes().to_vec(),
         bytes: stdout.as_bytes().to_vec(),
     })
@@ -49,14 +50,28 @@ fn ok(stdout: &str) -> Answer {
 fn failed(stderr: &str) -> Answer {
     Ok(Reply {
         success: false,
+        exit: Some(1),
         stdout: vec![],
         bytes: stderr.as_bytes().to_vec(),
+    })
+}
+fn exited(code: i32, stdout: &str, stderr: &str) -> Answer {
+    Ok(Reply {
+        success: code == 0,
+        exit: Some(code),
+        stdout: stdout.as_bytes().to_vec(),
+        bytes: if stdout.is_empty() {
+            stderr.as_bytes().to_vec()
+        } else {
+            stdout.as_bytes().to_vec()
+        },
     })
 }
 fn json_reply(success: bool, v: &Value) -> Answer {
     let bytes = serde_json::to_vec(v).unwrap();
     Ok(Reply {
         success,
+        exit: Some(if success { 0 } else { 1 }),
         stdout: bytes.clone(),
         bytes,
     })
@@ -68,10 +83,25 @@ fn broken(program: &str) -> Answer {
         detail: Value::Null,
     })
 }
+fn timed_out(program: &str) -> Answer {
+    Err(Failure {
+        code: "process_failed",
+        field: program.into(),
+        detail: json!({"cause": "timeout", "ms": 300_000, "bound_ms": 300_000}),
+    })
+}
+fn spawn_failed(program: &str) -> Answer {
+    Err(Failure {
+        code: "process_failed",
+        field: program.into(),
+        detail: json!({"cause": "spawn", "ms": 0, "bound_ms": 30_000}),
+    })
+}
 fn dup(a: &Answer) -> Answer {
     match a {
         Ok(r) => Ok(Reply {
             success: r.success,
+            exit: r.exit,
             bytes: r.bytes.clone(),
             stdout: r.stdout.clone(),
         }),
@@ -156,6 +186,8 @@ struct F {
     gh_rate_limit: BTreeMap<String, Answer>,
     /// `python3 -I -B GITHUB_APPLY --check ...` answer.
     apply_check: Answer,
+    /// `settings.json` returned by `System::read` unless overridden in `files` or written on disk.
+    settings: Option<Value>,
     /// `<cli> --version` answers by runtime name.
     cli_version: BTreeMap<String, Answer>,
     /// `<cli> --help` answers by `(name, "")`.
@@ -232,6 +264,12 @@ impl F {
             gh_alerts: BTreeMap::new(),
             gh_rate_limit: BTreeMap::new(),
             apply_check: json_reply(true, &json!({"mode": "check", "repositories": []})),
+            settings: Some(json!({
+                "read_at": null,
+                "exit": 0,
+                "cause": null,
+                "answer": {"mode": "check", "repositories": []}
+            })),
             cli_version: BTreeMap::new(),
             cli_help: BTreeMap::new(),
             git_show: ok("[]"),
@@ -455,6 +493,7 @@ impl F {
         let bytes = |b: &[u8]| {
             Ok(Reply {
                 success: true,
+                exit: Some(0),
                 stdout: b.to_vec(),
                 bytes: b.to_vec(),
             })
@@ -727,7 +766,11 @@ impl System for F {
         self.calls
             .borrow_mut()
             .push((program.into(), args.to_vec(), input.clone()));
-        assert!(ms <= 30_000);
+        if program == "python3" {
+            assert_eq!(ms, 300_000);
+        } else {
+            assert!(ms <= 30_000);
+        }
         if self.dead.contains(program) {
             return broken(program);
         }
@@ -910,9 +953,24 @@ impl System for F {
             }
             Ok(v.to_string().into_bytes())
         };
+        let settings_path = self.dir.join("settings.json");
+        let settings_str = settings_path.to_string_lossy();
         match path {
             DELIVERY => record(&self.deliver, self.deliver_age),
             BACKUP => record(&self.backup, self.backup_age),
+            p if p == settings_str.as_ref() => {
+                if let Some(bytes) = self.files.get(path) {
+                    return Ok(bytes.clone());
+                }
+                if let Ok(bytes) = std::fs::read(&settings_path) {
+                    return Ok(bytes);
+                }
+                let mut v = self.settings.clone().ok_or(ErrorKind::NotFound)?;
+                if v["read_at"].is_null() {
+                    v["read_at"] = json!(utc(self.now()));
+                }
+                Ok(v.to_string().into_bytes())
+            }
             _ => self
                 .files
                 .get(path)
@@ -1023,7 +1081,7 @@ fn probe(f: &mut F, unit: &str) {
 // spec: specs/ap/watch.md#R1
 #[test]
 fn r1_another_argument_is_invalid_usage_and_nothing_is_done() {
-    let bad: [&[&str]; 8] = [
+    let bad: [&[&str]; 13] = [
         &["--store", "/x"],
         &["pass"],
         &["--record-login"],
@@ -1038,6 +1096,11 @@ fn r1_another_argument_is_invalid_usage_and_nothing_is_done() {
             "--replace",
             "--replace",
         ],
+        &["--read-settings", "--read-settings"],
+        &["--read-settings", "--replace"],
+        &["--read-settings", "--record-login", "--totp-file", TOTP],
+        &["--record-login", "--totp-file", TOTP, "--read-settings"],
+        &["--read-settings", "extra"],
     ];
     for words in bad {
         let mut f = F::new();
@@ -1064,6 +1127,25 @@ fn r2_a_held_lock_is_watch_busy_with_nothing_done() {
     assert!(f.calls.borrow().is_empty() && f.reads.borrow().is_empty());
     assert!(!f.dir.join("state.json").exists() && !f.dir.join("login.json").exists());
     drop(held);
+    // `settings.lock` is independent of `pass.lock`.
+    let pass_held = std::fs::File::create(f.dir.join("pass.lock")).unwrap();
+    rustix::fs::flock(&pass_held, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let (v, exit) = f.run(&["--read-settings"]);
+    assert_eq!(exit, 0, "{v}");
+    assert!(f.dir.join("settings.json").exists());
+    drop(pass_held);
+
+    let settings_held = std::fs::File::create(f.dir.join("settings.lock")).unwrap();
+    rustix::fs::flock(&settings_held, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    f.reset();
+    let (v, exit) = f.run(&["--read-settings"]);
+    assert_eq!((v, exit), (json!({"status": "settings_busy"}), 0));
+    assert!(f.calls.borrow().is_empty() && f.reads.borrow().is_empty());
+    // A pass is never blocked by `settings.lock`.
+    let (_, exit) = f.run(&[]);
+    assert_eq!(exit, 0);
+    drop(settings_held);
+
     std::fs::remove_dir_all(&f.dir).unwrap();
     f.pass();
     let mode = std::fs::metadata(&f.dir).unwrap().permissions().mode();
@@ -1866,6 +1948,36 @@ fn r11_ap_orchestrate_is_read_once_installed() {
 
 // spec: specs/ap/watch.md#R11
 #[test]
+fn r11_ap_watch_settings_is_read_once_installed() {
+    let mut f = F::quiet();
+    f.show(
+        "ap-watch-settings.timer",
+        &[("LoadState", "loaded"), ("ActiveState", "active")],
+    );
+    let v = f.pass();
+    assert_eq!(
+        v["opened"],
+        json!([k("services", "timer ap-watch-settings")])
+    );
+    // 60-minute interval (3600s): 3 intervals = 10800s.
+    f.trigger_age
+        .insert("ap-watch-settings.timer".into(), 10_700);
+    f.at(5);
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([]));
+    f.trigger_age
+        .insert("ap-watch-settings.timer".into(), 10_801);
+    f.at(10);
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([]), "a closed finding reopens");
+    assert_eq!(
+        v["reopened"],
+        json!([k("services", "timer ap-watch-settings")])
+    );
+}
+
+// spec: specs/ap/watch.md#R11
+#[test]
 fn r11_a_timestamp_not_in_utc_makes_services_unreadable() {
     let mut f = F::quiet();
     f.trigger_age.remove("ap-deliver.timer");
@@ -2450,6 +2562,45 @@ fn r18_the_unit_files() {
         .map_or(section, |(head, _)| head);
     assert!(section.contains("ap-watch.service") && section.contains("ap-watch.timer"));
     assert!(
+        section.contains("ap-watch-settings.service")
+            && section.contains("ap-watch-settings.timer")
+    );
+    let settings_service = include_str!("../../../deploy/ap-watch-settings.service");
+    for line in [
+        "Type=oneshot",
+        "ExecStart=/usr/local/bin/ap watch --read-settings",
+        "Nice=10",
+        "CPUQuota=15%",
+        "TimeoutStartSec=600",
+        "Environment=TZ=UTC",
+        "Environment=HOME=/root",
+        "Environment=ONT_ROLE=watch",
+    ] {
+        assert!(
+            settings_service.lines().any(|l| l == line),
+            "ap-watch-settings.service: {line}"
+        );
+    }
+    let settings_path = settings_service
+        .lines()
+        .find_map(|l| l.strip_prefix("Environment=PATH="))
+        .unwrap();
+    assert_eq!(settings_path, path);
+    assert!(!settings_service.contains("Restart="));
+    let settings_timer = include_str!("../../../deploy/ap-watch-settings.timer");
+    for line in [
+        "[Timer]",
+        "OnCalendar=hourly",
+        "AccuracySec=1s",
+        "Persistent=false",
+        "WantedBy=timers.target",
+    ] {
+        assert!(
+            settings_timer.lines().any(|l| l == line),
+            "ap-watch-settings.timer: {line}"
+        );
+    }
+    assert!(
         !section
             .lines()
             .any(|l| l.starts_with("install -m 0644 deploy/"))
@@ -2490,7 +2641,7 @@ fn r19_a_pass_only_reads_and_writes_only_its_directory() {
                 "{a:?}"
             ),
             "gh" => assert!((a[0] == "run" && a[1] == "list") || a[0] == "api", "{a:?}"),
-            "python3" => assert!(a.contains(&"--check".to_owned()), "{a:?}"),
+            "python3" => panic!("a pass must not invoke python3: {a:?}"),
             "git" => assert!(
                 ["rev-parse", "show", "cat-file", "ls-tree", "for-each-ref"]
                     .contains(&a[2].as_str()),
@@ -3252,27 +3403,48 @@ fn r25_checks_settings_exit_1_refused_failed_and_gh_failures() {
     let mut f = F::quiet();
     let repo = "example-owner/alpha";
     set_policy(&mut f, json!({"repositories": {repo: {}}}));
-    // Exit 1 with valid JSON reading: wanted non-null [act], wanted null [info], refused [act].
-    f.apply_check = json_reply(
-        false,
-        &json!({
-            "mode": "check",
-            "repositories": [
-                {
-                    "repository": repo,
-                    "result": "refused",
-                    "code": "classic_protection_present",
-                    "differences": [
-                        {"setting": "settings.delete_branch_on_merge", "present": false, "wanted": true},
-                        {"setting": "ruleset:extra", "present": {"name": "extra"}, "wanted": null}
-                    ],
-                    "undo": null
-                }
-            ]
-        }),
-    );
+    // Exit 1 with valid JSON reading via `--read-settings`: wanted non-null [act], wanted null [info], refused [act].
+    let answer = json!({
+        "mode": "check",
+        "repositories": [
+            {
+                "repository": repo,
+                "result": "refused",
+                "code": "classic_protection_present",
+                "differences": [
+                    {"setting": "settings.delete_branch_on_merge", "present": false, "wanted": true},
+                    {"setting": "ruleset:extra", "present": {"name": "extra"}, "wanted": null}
+                ],
+                "undo": null
+            }
+        ]
+    });
+    f.apply_check = json_reply(false, &answer);
+    let (written, exit) = f.run(&["--read-settings"]);
+    assert_eq!(exit, 0, "{written}");
+    assert_eq!(written["exit"], 1);
+    assert_eq!(written["cause"], Value::Null);
+    assert_eq!(written["answer"], answer);
+    assert_eq!(written["read_at"], utc(BASE));
+    let on_disk: Value =
+        serde_json::from_slice(&std::fs::read(f.dir.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(on_disk, written);
+    let mode = std::fs::metadata(f.dir.join("settings.json"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert!(!f.dir.join(".settings.json.tmp").exists());
+
+    // A pass uses the fresh settings.json and makes no github/apply (python3) call.
+    f.reset();
     let v = f.pass();
     assert_eq!(v["detectors"]["checks"]["state"], "ok");
+    assert!(
+        !f.programs().iter().any(|(p, _)| p == "python3"),
+        "a pass must not invoke github/apply: {:?}",
+        f.programs()
+    );
     let kc = k("checks", &format!("settings {repo} classic protection"));
     let kd = k(
         "checks",
@@ -3282,33 +3454,220 @@ fn r25_checks_settings_exit_1_refused_failed_and_gh_failures() {
     assert_eq!(f.finding(&kc)["severity"], "act");
     assert_eq!(f.finding(&kd)["severity"], "act");
     assert_eq!(f.finding(&ku)["severity"], "info");
+
     // A repository answered `failed` -> checks unreadable.
-    f.apply_check = json_reply(
-        false,
-        &json!({
+    f.settings = Some(json!({
+        "read_at": null,
+        "exit": 1,
+        "cause": null,
+        "answer": {
             "mode": "check",
             "repositories": [{"repository": repo, "result": "failed", "code": "read_failed", "differences": [], "undo": null}]
-        }),
-    );
+        }
+    }));
+    let _ = std::fs::remove_file(f.dir.join("settings.json"));
     f.at(5);
     assert_eq!(f.pass()["detectors"]["checks"]["state"], "unreadable");
-    // Exit 2 (empty stdout) -> checks unreadable.
-    f.apply_check = failed("invalid_file@github/apply: bad\n");
-    f.at(10);
+
+    // `gh` timeout, spawn failure, and exit code keep their causes in unreadable evidence.
+    f.settings = Some(json!({
+        "read_at": null,
+        "exit": 0,
+        "cause": null,
+        "answer": {"mode": "check", "repositories": []}
+    }));
+    let ku_checks = k("checks", "unreadable");
+    f.gh_runs.insert(repo.into(), timed_out("gh"));
+    f.at(65);
     assert_eq!(f.pass()["detectors"]["checks"]["state"], "unreadable");
-    // Exit 1 with non-JSON -> checks unreadable.
-    f.apply_check = Ok(Reply {
-        success: false,
-        stdout: b"traceback".to_vec(),
-        bytes: b"traceback".to_vec(),
-    });
-    f.at(15);
+    assert!(
+        f.finding(&ku_checks)["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("timeout")
+    );
+
+    f.gh_runs.insert(repo.into(), spawn_failed("gh"));
+    f.at(125);
     assert_eq!(f.pass()["detectors"]["checks"]["state"], "unreadable");
-    // `gh` failure -> checks unreadable.
-    f.apply_check = json_reply(true, &json!({"mode": "check", "repositories": []}));
-    f.gh_runs.insert(repo.into(), failed("gh timeout"));
-    f.at(20);
+    assert!(
+        f.finding(&ku_checks)["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("spawn")
+    );
+
+    f.gh_runs.insert(repo.into(), exited(4, "", "gh failed"));
+    f.at(185);
     assert_eq!(f.pass()["detectors"]["checks"]["state"], "unreadable");
+    assert!(
+        f.finding(&ku_checks)["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("exit 4")
+    );
+}
+
+// spec: specs/ap/watch.md#R25
+#[test]
+fn r25_settings_file_absent_malformed_stale_and_read_settings_causes() {
+    let mut f = F::quiet();
+    let repo = "example-owner/alpha";
+    set_policy(&mut f, json!({"repositories": {repo: {}}}));
+    let ku = k("checks", "unreadable");
+
+    // Absent settings.json -> unreadable with `settings.json absent`.
+    f.settings = None;
+    let v = f.pass();
+    assert_eq!(v["detectors"]["checks"]["state"], "unreadable");
+    assert!(
+        f.finding(&ku)["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("settings.json absent")
+    );
+
+    // Malformed (non-JSON and lacking members) -> unreadable with `settings.json malformed`.
+    let settings_path = f.dir.join("settings.json").to_string_lossy().into_owned();
+    f.files.insert(settings_path.clone(), b"{not json".to_vec());
+    f.at(60);
+    assert_eq!(f.pass()["detectors"]["checks"]["state"], "unreadable");
+    assert!(
+        f.finding(&ku)["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("settings.json malformed")
+    );
+    f.files.insert(
+        settings_path.clone(),
+        json!({"read_at": utc(BASE)}).to_string().into_bytes(),
+    );
+    f.at(120);
+    assert_eq!(f.pass()["detectors"]["checks"]["state"], "unreadable");
+    assert!(
+        f.finding(&ku)["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("settings.json malformed")
+    );
+
+    // Older than 2 hours -> unreadable with age in minutes in evidence.
+    f.files.remove(&settings_path);
+    f.at(180);
+    f.settings = Some(json!({
+        "read_at": utc(BASE + (180 - 125) * 60),
+        "exit": 0,
+        "cause": null,
+        "answer": {"mode": "check", "repositories": []}
+    }));
+    assert_eq!(f.pass()["detectors"]["checks"]["state"], "unreadable");
+    let ev = f.finding(&ku)["evidence"].as_str().unwrap().to_owned();
+    assert!(
+        ev.contains("settings.json stale 125 min"),
+        "expected stale age in minutes in evidence: {ev}"
+    );
+
+    // `--read-settings` timeout writes cause `timeout`, and `checks` names `timeout` in evidence.
+    f.at(240);
+    f.apply_check = timed_out("python3");
+    let (written, exit) = f.run(&["--read-settings"]);
+    assert_eq!(exit, 0, "{written}");
+    assert_eq!(written["exit"], Value::Null);
+    assert_eq!(written["cause"], "timeout");
+    assert_eq!(written["answer"], Value::Null);
+    assert_eq!(f.pass()["detectors"]["checks"]["state"], "unreadable");
+    let ev = f.finding(&ku)["evidence"].as_str().unwrap().to_owned();
+    assert!(ev.contains("timeout"), "expected timeout in evidence: {ev}");
+
+    // `--read-settings` spawn, exit 2, not_json, and success exit 0.
+    f.apply_check = spawn_failed("python3");
+    let (written, exit) = f.run(&["--read-settings"]);
+    assert_eq!((exit, written["cause"].as_str()), (0, Some("spawn")));
+
+    f.apply_check = exited(2, "", "invalid_file@github/apply: bad\n");
+    let (written, exit) = f.run(&["--read-settings"]);
+    assert_eq!(exit, 0);
+    assert_eq!(written["exit"], 2);
+    assert_eq!(written["cause"], "exit 2");
+    assert_eq!(written["answer"], Value::Null);
+
+    f.apply_check = exited(1, "traceback", "traceback");
+    let (written, exit) = f.run(&["--read-settings"]);
+    assert_eq!(exit, 0);
+    assert_eq!(written["exit"], 1);
+    assert_eq!(written["cause"], "not_json");
+    assert_eq!(written["answer"], Value::Null);
+
+    let ok_answer = json!({"mode": "check", "repositories": []});
+    f.apply_check = json_reply(true, &ok_answer);
+    let (written, exit) = f.run(&["--read-settings"]);
+    assert_eq!(exit, 0);
+    assert_eq!(written["exit"], 0);
+    assert_eq!(written["cause"], Value::Null);
+    assert_eq!(written["answer"], ok_answer);
+    f.at(300);
+    assert_eq!(f.pass()["detectors"]["checks"]["state"], "ok");
+
+    // Failed write of settings.json exits 1 with `io_error`.
+    std::fs::remove_file(f.dir.join("settings.json")).unwrap();
+    std::fs::create_dir(f.dir.join("settings.json")).unwrap();
+    let (err, exit) = f.run(&["--read-settings"]);
+    assert_eq!(exit, 1);
+    assert_eq!(err["error"]["code"], "io_error");
+}
+
+// spec: specs/ap/watch.md#R8
+// spec: specs/ap/watch.md#R38
+#[test]
+fn r38_unreadable_escalates_to_urgent_on_twelfth_consecutive_pass() {
+    let mut f = F::quiet();
+    let ku = k("checks", "unreadable");
+    set_policy(&mut f, json!({"repositories": {"example-owner/app": {}}}));
+    f.settings = None;
+
+    for pass_num in 1_u64..=11 {
+        f.at(pass_num * 5);
+        let v = f.pass();
+        assert_eq!(v["detectors"]["checks"]["state"], "unreadable");
+        assert_eq!(f.state()["unreadable"]["checks"], json!(pass_num));
+        assert_eq!(
+            f.finding(&ku)["severity"],
+            "act",
+            "pass {pass_num} must stay act"
+        );
+    }
+
+    // 12th consecutive unreadable pass escalates severity to `urgent` and calls `see_finding_again`.
+    f.at(12 * 5);
+    f.reset();
+    let v = f.pass();
+    assert_eq!(v["detectors"]["checks"]["state"], "unreadable");
+    assert_eq!(f.state()["unreadable"]["checks"], json!(12));
+    assert_eq!(f.finding(&ku)["severity"], "urgent");
+    assert_eq!(v["seen"], json!([ku]));
+
+    // 13th consecutive unreadable pass keeps `urgent` without re-sending within 57 min.
+    f.at(13 * 5);
+    f.reset();
+    let v = f.pass();
+    assert_eq!(f.state()["unreadable"]["checks"], json!(13));
+    assert_eq!(f.finding(&ku)["severity"], "urgent");
+    assert_eq!(v["seen"], json!([]));
+
+    // A readable pass closes the finding and clears/resets the count while keeping `unreadable` in state.json.
+    f.settings = Some(json!({
+        "read_at": null,
+        "exit": 0,
+        "cause": null,
+        "answer": {"mode": "check", "repositories": []}
+    }));
+    f.at(14 * 5);
+    let v = f.pass();
+    assert_eq!(v["detectors"]["checks"]["state"], "ok");
+    assert_eq!(v["closed"], json!([ku]));
+    let s = f.state();
+    assert!(s.get("unreadable").is_some_and(Value::is_object));
+    assert_eq!(s["unreadable"].get("checks"), None);
 }
 
 // spec: specs/ap/watch.md#R26
@@ -3456,6 +3815,7 @@ impl System for RunFake {
             "is-active" if self.alive.contains(unit) => ok("active\n"),
             "is-active" => Ok(Reply {
                 success: false,
+                exit: Some(3),
                 stdout: b"inactive\n".to_vec(),
                 bytes: b"inactive\n".to_vec(),
             }),
@@ -3506,6 +3866,7 @@ fn r26_a_help_printed_on_standard_error_is_read() {
     fn on_stderr(text: &str) -> Answer {
         Ok(Reply {
             success: true,
+            exit: Some(0),
             stdout: vec![],
             bytes: text.as_bytes().to_vec(),
         })
@@ -4642,8 +5003,8 @@ fn ap_workspace_root_parametrizes_github_checks_paths() {
             .to_string()
             .into_bytes(),
     );
-    let v = f.pass();
-    assert_eq!(v["detectors"]["checks"]["state"], "ok", "{v}");
+    let (_, exit) = f.run(&["--read-settings"]);
+    assert_eq!(exit, 0);
     let saw_apply = f.calls.borrow().iter().any(|(prog, args, _)| {
         prog == "python3"
             && args.iter().any(|a| a == custom_apply)
@@ -4651,8 +5012,16 @@ fn ap_workspace_root_parametrizes_github_checks_paths() {
     });
     assert!(
         saw_apply,
-        "expected watch checks to use AP_WORKSPACE_ROOT: {:?}",
+        "expected watch --read-settings to use AP_WORKSPACE_ROOT: {:?}",
         f.calls.borrow()
+    );
+    f.reset();
+    let v = f.pass();
+    assert_eq!(v["detectors"]["checks"]["state"], "ok", "{v}");
+    assert!(
+        f.reads.borrow().iter().any(|p| p == custom_repos),
+        "expected watch pass to read custom repos: {:?}",
+        f.reads.borrow()
     );
 }
 
@@ -4810,6 +5179,7 @@ fn token_expiry_expired_and_http_401_emit_act_signal() {
         tok_401.into(),
         Ok(Reply {
             success: false,
+            exit: Some(1),
             stdout: b"HTTP/2.0 401 Unauthorized\r\n\r\n{\"message\":\"Bad credentials\"}\n"
                 .to_vec(),
             bytes: b"HTTP/2.0 401 Unauthorized\r\n\r\n{\"message\":\"Bad credentials\"}\n".to_vec(),
