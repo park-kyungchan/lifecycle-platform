@@ -15,22 +15,22 @@ Amounts are whole USD, as JSON integers.
 | Name | Value | What it bounds |
 | --- | --- | --- |
 | `key_file` | `/etc/agent-platform/credentials/anthropic-api-key` | The path of the key file (owner root, mode 0600). The policy holds the path and never a byte of the key |
-| `stops_usd.standard` | 160 | The month's stop for the standard queue |
-| `stops_usd.soak` | 185 | The month's stop when the soak queue runs too; below the Console workspace's limit of 190 |
-| `day_cap_usd` | 40 | The most a day may spend, all jobs together |
-| `jobs.drift.cap_usd` | 60 | The month's spend of job `drift` |
-| `jobs.drift.models` | `claude-sonnet-5-5`, `claude-opus-5-5` | The Claude API models the job may use |
+| `stops_usd.standard` | 75 | The month's stop for the standard queue (within Claude Max $100/mo non-rollover API credit) |
+| `stops_usd.soak` | 90 | The month's stop during the last 6 UTC days of the month; safely below the $100 monthly credit |
+| `day_cap_usd` | 25 | The most a day may spend, all jobs together |
+| `jobs.drift.cap_usd` | 30 | The month's spend of job `drift` |
+| `jobs.drift.models` | `claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5` | The Claude API models the job may use |
 | `jobs.drift.max_tokens` | 8000 | The output cap of one request |
 | `jobs.drift.max_requests` | 200 | The most requests of one batch |
-| `jobs.merge-review.cap_usd` | 45 | The month's spend of job `merge-review` |
+| `jobs.merge-review.cap_usd` | 20 | The month's spend of job `merge-review` |
 | `jobs.merge-review.models` | `claude-opus-5-5`, `claude-fable-5-2` | The models the job may use |
 | `jobs.merge-review.max_tokens` | 8000 | The output cap of one request |
 | `jobs.merge-review.max_requests` | 100 | The most requests of one batch |
-| `jobs.mining.cap_usd` | 18 | The month's spend of job `mining` |
-| `jobs.mining.models` | `claude-sonnet-5-5`, `claude-fable-5-2` | The models the job may use |
+| `jobs.mining.cap_usd` | 15 | The month's spend of job `mining` |
+| `jobs.mining.models` | `claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-fable-5-2` | The models the job may use |
 | `jobs.mining.max_tokens` | 8000 | The output cap of one request |
 | `jobs.mining.max_requests` | 400 | The most requests of one batch |
-| `jobs.evals.cap_usd` | 39 | The month's spend of job `evals` |
+| `jobs.evals.cap_usd` | 25 | The month's spend of job `evals` |
 | `jobs.evals.models` | `claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`, `claude-fable-5-2` | The models the job may use |
 | `jobs.evals.max_tokens` | 8000 | The output cap of one request |
 | `jobs.evals.max_requests` | 300 | The most requests of one batch |
