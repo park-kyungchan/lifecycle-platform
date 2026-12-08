@@ -1,18 +1,18 @@
 # Using the Ontology work store
 
-Read when reading work state from the store or writing as Lead: requests, intents, criteria, units, runs, reviews, findings, holds, principles, installs, hosts.
+Read when reading work state from the store or writing as Lead: requests, intents, criteria, units, runs, reviews, findings, holds, principles, installs, hosts. Default store core is `ont-sql` (per-domain WAL SQLite under `/var/lib/ontology-platform/ont/v2/`, e.g. `work.sqlite`, `academy_memory.sqlite`).
 
 ## 1. Who may do what
 
 | Who | Allowed |
 | --- | --- |
-| Every agent | `ap status`, `ap request` (`op: list`), `ont` reads (`help`, `describe`, `search`, `around`, `get`, `aggregate`, `render`, `action list`, `action validate`) |
-| Lead & authorized helpers | `ap request`, `ap intent`, `ap unit`, and `ont action apply` (`role: lead`, section 4) |
+| Every agent | `ap status`, `ap request` (`op: list`), `ont` reads (`help`, `describe`, `search`, `around`, `get`, `aggregate`, `render`, `fn`, `action list`, `action validate`) |
+| Lead & authorized helpers | `ap request`, `ap intent`, `ap unit`, `ont action apply` (`role: lead`, section 4), `ont schema plan` / `install` |
 | Stages | Read-only (no writes) |
 
-Roles are checked against the roles file (`specs/ap/roles.md`). Inspect live schema/actions via `ont describe < /dev/null` and `ont action list < /dev/null` (without `< /dev/null` they block on stdin).
+Roles are checked against `deploy/roles.json` (`specs/ap/roles.md`). Inspect live schema/actions via `ont describe < /dev/null` and `ont action list < /dev/null` (without `< /dev/null` they block on stdin).
 
-## 2. Reads
+## 2. Reads and functions
 
 ```sh
 set -o pipefail
@@ -26,8 +26,9 @@ printf '{"id":{"object_type":"intent","namespace":{"instance":"vps://palantirkc"
 
 - Zero-arg views: `intents_open`, `units_live`, `runs_running`, `findings_open`, `holds_on_work`, `principles`, `requests_unrouted`, `installs`, `bottlenecks`.
 - Single-arg views (native key): `units_of_intent` / `criteria_of_intent` (`intent`), `runs_of_unit` / `reviews_of_unit` (`unit`), `requests_by_topic` (`topic`).
-- Response fields: `search`/`around` -> `result.objects[].head.fields.<prop>.value`; `get` -> `observations[]` entry matching `head`; `render` -> `markdown`, `rows`, `truncated`.
-- Check `result.basis.qualified` (`false` = incomplete) and loop on `result.continuation` until null.
+- Store functions (`ont fn <name>` with JSON parameters on stdin): active `work.schema.json` functions `horizon`, `cost`, `flow`, `share`; candidate SQL functions (`ontology/work.v30.candidate.schema.json`, `ont-sql`) `sql_cost_by_role`, `sql_unit_trace`, `sql_check_host`, `sql_open_sessions`, `sql_release_plans`.
+- Schema planning: `ont schema plan <schema-file>` diffs a candidate schema against installed domain bytes and lists every head touched by breaking changes before `ont schema install`.
+- Response fields: `search`/`around` -> `result.objects[].head.fields.<prop>.value`; `get` -> `observations[]` matching `head`; `render` -> `markdown`, `rows`, `truncated`. Check `result.basis.qualified` (`false` = incomplete) and loop on `result.continuation` until null.
 
 ## 3. Ids
 
@@ -66,4 +67,4 @@ Fix what `code`, `field`, `rule`, and `hint` name; never retry a refused call un
 | `projection_stale` | Schema/projection mismatch — repair before reads |
 | `store_busy` | Retry after short wait (`ap` retries automatically) |
 
-Reconnect `ont` MCP after engine installs (`BUILD-AND-DELIVERY.md` section 5). Backups live in `/var/lib/ontology-platform/ont/backup/`; only an authorized Lead restores them.
+Reconnect `ont` MCP after engine installs (`BUILD-AND-DELIVERY.md` section 5). Backups live under `/var/lib/ontology-platform/ont/v2/backup/` (legacy: `/var/lib/ontology-platform/ont/backup/`); only an authorized Lead restores them.
