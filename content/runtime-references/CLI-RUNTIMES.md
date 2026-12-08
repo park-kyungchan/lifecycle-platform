@@ -33,7 +33,7 @@ All pointers resolve to `/root/.agents/AGENTS.md`; repair broken pointers instea
 
 | CLI | Session record | Key limits |
 | --- | --- | --- |
-| Claude Code | `~/.claude/projects/<cwd-dashes>/<session-id>.jsonl` (or `$CLAUDE_CONFIG_DIR/projects/<cwd-dashes>/<session-id>.jsonl`) | Subagents may omit project files; excluding ToolSearch loads all MCP schemas |
+| Claude Code | `~/.claude/projects/<cwd-dashes>/<session-id>.jsonl` (or under `$CLAUDE_CONFIG_DIR`) | Subagents may omit project files; excluding ToolSearch loads all MCP schemas |
 | Antigravity | `~/.gemini/antigravity-cli/conversations/<conversation-id>.db` + `brain/<id>/.system_generated/logs/transcript.jsonl` | Native include is `@[label](path)`; bare `@filename` is a reference only |
 
 Listing, body read, and application of a skill are distinct; child agents inherit no parent-activated skills. Config edits apply to new sessions only.
@@ -42,7 +42,7 @@ Listing, body read, and application of a skill are distinct; child agents inheri
 
 | CLI | Native control |
 | --- | --- |
-| Claude Code | `/autocompact <size>`, `autoCompactWindow` in `~/.claude/settings.json`, or `--autocompact <tokens>` (one launch); `CLAUDE_CODE_AUTO_COMPACT_WINDOW` overrides; `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` lowers only (section 10) |
+| Claude Code | `/autocompact <size>`, `autoCompactWindow` in `~/.claude/settings.json`, or `--autocompact <tokens>` (one launch); environment overrides: section 10 |
 | Antigravity | Automatic checkpoint near limit; `/compact [instructions]` on demand; no window flag in `agy --help` (section 11) |
 
 ## 5. MCP servers
@@ -83,9 +83,10 @@ Private memory is unreviewed and invisible to other agents (`AGENTS.md` section 
 
 ## 9. A stage or a unit of work on this host
 
-- Start one default stage (`implementer`, `fixer`, `verifier`, `reviewer`) on `claude`, `agy` (`runtime: "agy"`), or `codex` (`runtime: "codex"`) via `ap run < request.json` (`crates/ap/README.md`, "One stage"): headless in a transient systemd scope with `timeout_seconds`, `<out>.run.json`, and allow-list `bwrap` confinement (secrets and `private/` hidden).
+- Start one default stage (`implementer`, `fixer`, `verifier`, `reviewer`) on `claude`, `agy` (`runtime: "agy"`), or `codex` (`runtime: "codex"`) via `ap run < request.json` (`crates/ap/README.md`, "One stage"): headless in a transient systemd scope with `timeout_seconds`, `<out>.run.json`, and allow-list `bwrap` confinement (secrets, `private/` hidden).
 - `codex` stages mount derived `auth.json` (refresh token stripped) under `CODEX_HOME=<home>`, cap `effort` to `low`/`medium`/`high`, ignore `compact_window`/`compact_percent` with warning, and cannot resume (`specs/ap/run.md`).
-- Multi-runtime telemetry (`ap measure sessions`) records runs across `claude`, `agy`, and `codex` (`specs/ap/measure.md`).
+- Telemetry of the three runtimes: `ap measure sessions` (`specs/ap/measure.md`).
+- A live process is not progress: read CPU, the last stream event and lock holders first. Guards read a refusal's `code`, never its text. Before stopping timers keep `systemctl is-active`; restart only those. `tailscale status` `-` means no connection: read `--json` `Online`.
 - Full unit pipeline: `ap unit run <key>` (`specs/ap/unit-run.md`). `compact_window` (`100000`–`1000000`) sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW` on Claude; `env` refuses `CLAUDE_*`, `CODEX_*`, and `OPENAI_*` (`env_forbidden`).
 
 ## 10. Claude Code without a terminal UI
@@ -101,11 +102,12 @@ Account dir: `~/.claude` or `CLAUDE_CONFIG_DIR`.
 | Compaction | `--autocompact <tokens>` (launch only); `CLAUDE_CODE_AUTO_COMPACT_WINDOW` overrides; `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` lowers only; `--debug-file` |
 | Events & usage | `session_id` on `init`; `result` (`is_error`, `num_turns`, `permission_denials`, `usage`, `modelUsage`); `tool_use` in `assistant` |
 | Resume | `claude --print --output-format stream-json --verbose --resume <session-id> "<prompt>"` in same cwd |
+| Subagents | async; follow up: `SendMessage`; cost: `subagents/*.jsonl` |
 | Rate limits | `rate_limit_event` (`rate_limit_info.status`, `unifiedWindows.{five_hour,seven_day}`); `"error":"rate_limit"` / `ap run` exit 75 (`cut`) |
 
 ## 11. Antigravity CLI without a terminal UI
 
-Config dir: `~/.gemini` (multi-account profiles `/root/.agy-accounts/<acct>` override `HOME`; prefix `HOME=/root` for `gh`/`gcloud`/`rclone`).
+Config dir: `~/.gemini` (multi-account profiles: section 1).
 
 | Need | Flag / detail |
 | --- | --- |
@@ -119,10 +121,11 @@ Config dir: `~/.gemini` (multi-account profiles `/root/.agy-accounts/<acct>` ove
 ## 12. Claude Code's code mode
 
 In code-mode JS REPL turns:
-- Blocking wait: one `ap status --wait <intent>` with `--timeout` per section 2.
+- Blocking wait: one `ap status --wait <intent>` (section 2).
 - UTF-8 byte count: `unescape(encodeURIComponent(s)).length` (no `Buffer`/`TextEncoder`/`process`).
 - Stdin JSON: write a file and redirect `< file`, never `< /dev/stdin`.
 - Backslashes: store regex in a JS string and interpolate `${re}` (template literals pass `\\` verbatim).
+- A `.then` left after the script ends makes no call: await chains inside.
 - Mid-turn user messages: `queue-operation` (`operation: "enqueue"`) lines in the session record (section 3), matched by text.
 
 ## 13. Grok Build and Codex without a terminal UI
