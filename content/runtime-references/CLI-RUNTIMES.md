@@ -83,9 +83,10 @@ Private memory is unreviewed and invisible to other agents (`AGENTS.md` section 
 
 ## 9. A stage or a unit of work on this host
 
-- Start one default stage (`implementer`, `fixer`, `verifier`, `reviewer`) on `claude`, `agy` (`runtime: "agy"`), or `codex` (`runtime: "codex"`) via `ap run < request.json` (`crates/ap/README.md`, "One stage"): headless in a transient systemd scope with `timeout_seconds`, `<out>.run.json`, and allow-list `bwrap` confinement (secrets and `private/` hidden).
+- Start one default stage (`implementer`, `fixer`, `verifier`, `reviewer`) on `claude`, `agy` (`runtime: "agy"`), or `codex` (`runtime: "codex"`) via `ap run < request.json` (`crates/ap/README.md`, "One stage"): headless in a transient systemd scope with `timeout_seconds`, `<out>.run.json`, and allow-list `bwrap` confinement (secrets, `private/` hidden).
 - `codex` stages mount derived `auth.json` (refresh token stripped) under `CODEX_HOME=<home>`, cap `effort` to `low`/`medium`/`high`, ignore `compact_window`/`compact_percent` with warning, and cannot resume (`specs/ap/run.md`).
-- Multi-runtime telemetry (`ap measure sessions`) records runs across `claude`, `agy`, and `codex` (`specs/ap/measure.md`).
+- Telemetry of the three runtimes: `ap measure sessions` (`specs/ap/measure.md`).
+- A live process is not progress: read CPU, the last stream event and lock holders first. Guards read a refusal's `code`, never its text. Before stopping timers keep `systemctl is-active`; restart only those. `tailscale status` `-` means no connection: read `--json` `Online`.
 - Full unit pipeline: `ap unit run <key>` (`specs/ap/unit-run.md`). `compact_window` (`100000`–`1000000`) sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW` on Claude; `env` refuses `CLAUDE_*`, `CODEX_*`, and `OPENAI_*` (`env_forbidden`).
 
 ## 10. Claude Code without a terminal UI
@@ -101,6 +102,7 @@ Account dir: `~/.claude` or `CLAUDE_CONFIG_DIR`.
 | Compaction | `--autocompact <tokens>` (launch only); `CLAUDE_CODE_AUTO_COMPACT_WINDOW` overrides; `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` lowers only; `--debug-file` |
 | Events & usage | `session_id` on `init`; `result` (`is_error`, `num_turns`, `permission_denials`, `usage`, `modelUsage`); `tool_use` in `assistant` |
 | Resume | `claude --print --output-format stream-json --verbose --resume <session-id> "<prompt>"` in same cwd |
+| Subagents | async; follow up: `SendMessage`; cost: `subagents/*.jsonl` |
 | Rate limits | `rate_limit_event` (`rate_limit_info.status`, `unifiedWindows.{five_hour,seven_day}`); `"error":"rate_limit"` / `ap run` exit 75 (`cut`) |
 
 ## 11. Antigravity CLI without a terminal UI
@@ -123,6 +125,7 @@ In code-mode JS REPL turns:
 - UTF-8 byte count: `unescape(encodeURIComponent(s)).length` (no `Buffer`/`TextEncoder`/`process`).
 - Stdin JSON: write a file and redirect `< file`, never `< /dev/stdin`.
 - Backslashes: store regex in a JS string and interpolate `${re}` (template literals pass `\\` verbatim).
+- A `.then` left after the script ends makes no call: await chains inside.
 - Mid-turn user messages: `queue-operation` (`operation: "enqueue"`) lines in the session record (section 3), matched by text.
 
 ## 13. Grok Build and Codex without a terminal UI
