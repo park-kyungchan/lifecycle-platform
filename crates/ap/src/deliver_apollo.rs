@@ -1,0 +1,486 @@
+//! Apollo-grade unified continuous delivery planner (`ap deliver plan`):
+//! grounded in Palantir Apollo Core (`plans-and-constraints`, `release-channels`,
+//! `recalling-releases/roll-off-strategies`, `detached-mode`).
+//!
+//! Pure constraint evaluation, spoke-mode deferral (`Connected | Intermittent | Detached`),
+//! post-install `HealthGate` + `AutoRecall`, and optional `GoogleCloudHook` metadata —
+//! zero external crate dependencies.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+/// Minimum free disk space required before executing a release plan (10 GiB = 10,240 MiB).
+pub const DISK_FLOOR_MIB: u64 = 10_240;
+
+/// Connectivity posture of a deployment spoke (Apollo Detached / Intermittent / Connected modes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpokeMode {
+    Connected,
+    Intermittent,
+    Detached,
+}
+
+impl SpokeMode {
+    /// Local PC spokes default to `Intermittent`; always-on VPS spokes default to `Connected`.
+    pub fn default_for_spoke(spoke: &str) -> Self {
+        let lower = spoke.to_ascii_lowercase();
+        if lower == "pc" || lower.starts_with("pc-") || lower.starts_with("local-pc") {
+            Self::Intermittent
+        } else {
+            Self::Connected
+        }
+    }
+}
+
+/// Planned action for a release target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanAction {
+    Install,
+    Upgrade,
+    Rollback,
+    NoOp,
+}
+
+/// Resolution status of a computed `ReleasePlan`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanStatus {
+    Planned,
+    Blocked,
+    Deferred,
+}
+
+/// Optional Google Cloud deployment/backup hook metadata (no-op when absent).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct GoogleCloudHook {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gcs_backup_bucket: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_registry: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_build_project: Option<String>,
+}
+
+impl GoogleCloudHook {
+    pub fn is_active(&self) -> bool {
+        self.gcs_backup_bucket.is_some()
+            || self.artifact_registry.is_some()
+            || self.cloud_build_project.is_some()
+    }
+}
+
+/// Named constraint kinds evaluated by `ConstraintCheck`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConstraintKind {
+    DiskFloor,
+    ManualSuppression,
+    AutoSuppression,
+    SchemaCompat,
+    ProductDependency,
+    SpokeReachability,
+}
+
+/// Transparent record of a constraint blocking a `ReleasePlan`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockingConstraint {
+    pub kind: ConstraintKind,
+    pub code: String,
+    pub detail: String,
+    pub bypassable_by_rollback: bool,
+}
+
+/// Upstream product dependency version requirement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProductDependency {
+    pub product: String,
+    pub required_commit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_commit: Option<String>,
+}
+
+/// Input request to `ap deliver plan` and `ConstraintCheck::evaluate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanRequest {
+    pub product: String,
+    #[serde(default = "default_channel")]
+    pub channel: String,
+    pub spoke: String,
+    #[serde(default)]
+    pub spoke_mode: Option<SpokeMode>,
+    #[serde(default = "default_true")]
+    pub spoke_reachable: bool,
+    #[serde(default)]
+    pub from_commit: Option<String>,
+    pub to_commit: String,
+    #[serde(default)]
+    pub rollback: bool,
+    #[serde(default)]
+    pub available_disk_mib: Option<u64>,
+    #[serde(default)]
+    pub manual_suppression: Option<String>,
+    #[serde(default)]
+    pub auto_suppression: Option<String>,
+    #[serde(default)]
+    pub from_schema_version: Option<u64>,
+    #[serde(default)]
+    pub to_schema_version: Option<u64>,
+    #[serde(default)]
+    pub dependencies: Vec<ProductDependency>,
+    #[serde(default)]
+    pub google_cloud_hook: Option<GoogleCloudHook>,
+    #[serde(default)]
+    pub health_probes: Option<Vec<ProbeResult>>,
+}
+
+fn default_channel() -> String {
+    "release".to_owned()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Explicit Apollo release plan produced by `ConstraintCheck::evaluate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleasePlan {
+    pub product: String,
+    pub channel: String,
+    pub spoke: String,
+    pub spoke_mode: SpokeMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_commit: Option<String>,
+    pub to_commit: String,
+    pub action: PlanAction,
+    pub status: PlanStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defer_reason: Option<String>,
+    pub blocking_constraints: Vec<BlockingConstraint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bypassed_constraints: Vec<String>,
+    pub health_commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_cloud_hook: Option<GoogleCloudHook>,
+}
+
+/// Apollo constraint evaluator.
+pub struct ConstraintCheck;
+
+impl ConstraintCheck {
+    /// Evaluate all release constraints and spoke connectivity to build a transparent `ReleasePlan`.
+    pub fn evaluate(req: &PlanRequest) -> ReleasePlan {
+        let spoke_mode = req
+            .spoke_mode
+            .unwrap_or_else(|| SpokeMode::default_for_spoke(&req.spoke));
+
+        let action = if req.rollback {
+            PlanAction::Rollback
+        } else {
+            match req.from_commit.as_deref() {
+                None | Some("") => PlanAction::Install,
+                Some(from) if from == req.to_commit => PlanAction::NoOp,
+                Some(_) => PlanAction::Upgrade,
+            }
+        };
+
+        let health_commands = HealthGate::default_commands_for(&req.product);
+        let google_cloud_hook = req
+            .google_cloud_hook
+            .clone()
+            .filter(GoogleCloudHook::is_active);
+
+        let mut blocking = Vec::new();
+        let mut bypassed = Vec::new();
+
+        // 1. DiskFloor (>= 10240 MiB): applies to any state-mutating plan.
+        if action != PlanAction::NoOp
+            && let Some(avail) = req.available_disk_mib
+            && avail < DISK_FLOOR_MIB
+        {
+            blocking.push(BlockingConstraint {
+                kind: ConstraintKind::DiskFloor,
+                code: "disk_floor_unmet".to_owned(),
+                detail: format!(
+                    "available disk {avail} MiB is below required floor {DISK_FLOOR_MIB} MiB"
+                ),
+                bypassable_by_rollback: false,
+            });
+        }
+
+        // 2. ManualSuppression: NEVER bypassed, not even by rollback!
+        if let Some(reason) = req
+            .manual_suppression
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            blocking.push(BlockingConstraint {
+                kind: ConstraintKind::ManualSuppression,
+                code: "manual_suppression_active".to_owned(),
+                detail: format!("manual suppression active: {reason}"),
+                bypassable_by_rollback: false,
+            });
+        }
+
+        // 3. AutoSuppression: bypassable ONLY by Rollback (Apollo plans-and-constraints.md:86).
+        if let Some(reason) = req
+            .auto_suppression
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            if action == PlanAction::Rollback {
+                bypassed.push(format!("auto_suppression_bypassed_by_rollback:{reason}"));
+            } else {
+                blocking.push(BlockingConstraint {
+                    kind: ConstraintKind::AutoSuppression,
+                    code: "auto_suppression_active".to_owned(),
+                    detail: format!("automatic suppression active: {reason}"),
+                    bypassable_by_rollback: true,
+                });
+            }
+        }
+
+        // 4. SchemaCompat: refuse rollback across a schema version bump.
+        if action == PlanAction::Rollback
+            && let (Some(from_ver), Some(to_ver)) = (req.from_schema_version, req.to_schema_version)
+            && from_ver != to_ver
+        {
+            blocking.push(BlockingConstraint {
+                kind: ConstraintKind::SchemaCompat,
+                code: "schema_rollback_forbidden".to_owned(),
+                detail: format!(
+                    "cannot rollback across schema bump (installed v{from_ver} -> target v{to_ver})"
+                ),
+                bypassable_by_rollback: false,
+            });
+        }
+
+        // 5. ProductDependency: every declared upstream dependency must match its required commit.
+        for dep in &req.dependencies {
+            if dep.installed_commit.as_deref() != Some(dep.required_commit.as_str()) {
+                let got = dep.installed_commit.as_deref().unwrap_or("absent");
+                blocking.push(BlockingConstraint {
+                    kind: ConstraintKind::ProductDependency,
+                    code: "product_dependency_unmet".to_owned(),
+                    detail: format!(
+                        "dependency {} requires {} (installed: {})",
+                        dep.product, dep.required_commit, got
+                    ),
+                    bypassable_by_rollback: false,
+                });
+            }
+        }
+
+        // 6. Spoke reachability & mode posture:
+        //    - Blocking safety constraints (e.g. manual suppression, schema compat) still report Blocked.
+        //    - Otherwise, unreachable Intermittent/Detached spokes cleanly yield Deferred (never fatal!).
+        //    - Unreachable Connected spokes yield Blocked.
+        let (status, defer_reason) = if !blocking.is_empty() {
+            (PlanStatus::Blocked, None)
+        } else if !req.spoke_reachable {
+            match spoke_mode {
+                SpokeMode::Intermittent => (
+                    PlanStatus::Deferred,
+                    Some("spoke_intermittent_offline".to_owned()),
+                ),
+                SpokeMode::Detached => (
+                    PlanStatus::Deferred,
+                    Some("spoke_detached_bundle_pending".to_owned()),
+                ),
+                SpokeMode::Connected => {
+                    blocking.push(BlockingConstraint {
+                        kind: ConstraintKind::SpokeReachability,
+                        code: "spoke_unreachable".to_owned(),
+                        detail: format!("connected spoke {} is unreachable", req.spoke),
+                        bypassable_by_rollback: false,
+                    });
+                    (PlanStatus::Blocked, None)
+                }
+            }
+        } else if spoke_mode == SpokeMode::Detached && action != PlanAction::NoOp {
+            (
+                PlanStatus::Deferred,
+                Some("spoke_detached_airgap_export".to_owned()),
+            )
+        } else {
+            (PlanStatus::Planned, None)
+        };
+
+        ReleasePlan {
+            product: req.product.clone(),
+            channel: req.channel.clone(),
+            spoke: req.spoke.clone(),
+            spoke_mode,
+            from_commit: req.from_commit.clone(),
+            to_commit: req.to_commit.clone(),
+            action,
+            status,
+            defer_reason,
+            blocking_constraints: blocking,
+            bypassed_constraints: bypassed,
+            health_commands,
+            google_cloud_hook,
+        }
+    }
+}
+
+/// Result of one post-install smoke probe command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeResult {
+    pub command: String,
+    pub exit_code: i32,
+    #[serde(default)]
+    pub summary: String,
+}
+
+/// Post-install AutoRecall verdict produced by `HealthGate` / `AutoRecall`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecallDecision {
+    pub product: String,
+    pub recalled: bool,
+    pub action: PlanAction,
+    pub auto_suppress: bool,
+    pub failed_probes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Post-install health gate that evaluates smoke probes per product.
+pub struct HealthGate;
+
+impl HealthGate {
+    /// Default post-install health probe commands for known platform products.
+    pub fn default_commands_for(product: &str) -> Vec<String> {
+        match product {
+            "lifecycle-platform" => vec![
+                "ap policy check".to_owned(),
+                "ont describe".to_owned(),
+                "ap status --brief".to_owned(),
+            ],
+            "academy-platform" => vec!["scripts/deliver-host.sh".to_owned()],
+            "lifecycle-corpus" => vec!["./check".to_owned()],
+            _ => vec!["ap status --brief".to_owned()],
+        }
+    }
+
+    /// Evaluate observed probe outcomes and decide whether to auto-recall the release.
+    pub fn evaluate(product: &str, probes: &[ProbeResult]) -> RecallDecision {
+        AutoRecall::decide(product, probes)
+    }
+}
+
+/// Apollo automatic recall & suppression trigger on failed health gates.
+pub struct AutoRecall;
+
+impl AutoRecall {
+    pub fn decide(product: &str, probes: &[ProbeResult]) -> RecallDecision {
+        if probes.is_empty() {
+            return RecallDecision {
+                product: product.to_owned(),
+                recalled: true,
+                action: PlanAction::Rollback,
+                auto_suppress: true,
+                failed_probes: vec!["<no_probes_executed>".to_owned()],
+                reason: Some("health gate received zero probe results".to_owned()),
+            };
+        }
+        let failed: Vec<String> = probes
+            .iter()
+            .filter(|p| p.exit_code != 0)
+            .map(|p| {
+                if p.summary.trim().is_empty() {
+                    format!("{} (exit {})", p.command, p.exit_code)
+                } else {
+                    format!("{} (exit {}): {}", p.command, p.exit_code, p.summary.trim())
+                }
+            })
+            .collect();
+        if failed.is_empty() {
+            RecallDecision {
+                product: product.to_owned(),
+                recalled: false,
+                action: PlanAction::NoOp,
+                auto_suppress: false,
+                failed_probes: Vec::new(),
+                reason: None,
+            }
+        } else {
+            let reason = format!(
+                "{} of {} post-install health probes failed for {}",
+                failed.len(),
+                probes.len(),
+                product
+            );
+            RecallDecision {
+                product: product.to_owned(),
+                recalled: true,
+                action: PlanAction::Rollback,
+                auto_suppress: true,
+                failed_probes: failed,
+                reason: Some(reason),
+            }
+        }
+    }
+}
+
+/// Validate a `PlanRequest` before evaluation.
+fn validate_request(req: &PlanRequest) -> Result<(), &'static str> {
+    if req.product.trim().is_empty() || req.product.len() > 128 {
+        return Err("product");
+    }
+    if req.channel.trim().is_empty() || req.channel.len() > 64 {
+        return Err("channel");
+    }
+    if req.spoke.trim().is_empty() || req.spoke.len() > 128 {
+        return Err("spoke");
+    }
+    if req.to_commit.trim().is_empty() || req.to_commit.len() > 128 {
+        return Err("to_commit");
+    }
+    Ok(())
+}
+
+/// Execute `ap deliver plan < request.json`: evaluates constraints (and optional post-install
+/// health probes) and returns `(json_record, exit_code)`.
+///
+/// Exit codes:
+/// - `0`: `Planned` or `Deferred` (intermittent/detached offline is NEVER a fatal error)
+/// - `3`: `Blocked` (or `health_gate.recalled == true`)
+/// - `2`: `invalid_input`
+pub fn plan_request(bytes: &[u8]) -> (Value, u8) {
+    let req: PlanRequest = match serde_json::from_slice(bytes) {
+        Ok(r) => r,
+        Err(_) => {
+            return (
+                json!({"end": "refused", "code": "invalid_input", "detail": {"field": "stdin"}}),
+                2,
+            );
+        }
+    };
+    if let Err(field) = validate_request(&req) {
+        return (
+            json!({"end": "refused", "code": "invalid_input", "detail": {"field": field}}),
+            2,
+        );
+    }
+    let plan = ConstraintCheck::evaluate(&req);
+    let recall = req
+        .health_probes
+        .as_deref()
+        .map(|probes| HealthGate::evaluate(&req.product, probes));
+    let exit = if plan.status == PlanStatus::Blocked || recall.as_ref().is_some_and(|r| r.recalled)
+    {
+        3
+    } else {
+        0
+    };
+    let mut out = serde_json::to_value(&plan).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = out.as_object_mut()
+        && let Some(r) = recall
+        && let Ok(rv) = serde_json::to_value(r)
+    {
+        obj.insert("health_gate".to_owned(), rv);
+    }
+    (out, exit)
+}

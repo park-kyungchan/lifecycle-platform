@@ -1,0 +1,24 @@
+[Unit]
+Description=ap orchestrate: drain event inbox, evaluate Automate rules and wake waiting sessions
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/specs/ap/orchestrate.md
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ap orchestrate tick
+TimeoutStartSec=120
+CPUQuota=15%
+Environment=HOME=/root
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
+Environment=ONT_ROLE=dispatch
+NoNewPrivileges=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+ProtectSystem=full
+ReadWritePaths=/var/lib/agent-platform/orchestrator

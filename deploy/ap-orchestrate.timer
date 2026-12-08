@@ -1,0 +1,11 @@
+[Unit]
+Description=ap orchestrate 5-minute sweep fallback
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/specs/ap/orchestrate.md
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=5min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
