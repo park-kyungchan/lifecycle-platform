@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily storage telemetry and Stage 3 trigger check at 03:20 UTC
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
+
+[Timer]
+OnCalendar=*-*-* 03:20:00 UTC
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

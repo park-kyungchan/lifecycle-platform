@@ -28,14 +28,15 @@ const PC_WINDOW: u64 = 3_600;
 /// The units `services` leaves to `delivery` and `records`.
 const COVERED: [&str; 2] = ["ap-deliver.service", "ont-backup.service"];
 /// The timers `services` reads, each with its interval in seconds (R11); `ap-work`,
-/// `ap-orchestrate` and `ap-watch-settings` only once installed.
-pub const TIMERS: [(&str, u64); 6] = [
+/// `ap-orchestrate`, `ap-watch-settings` and `ap-storage-check` only once installed.
+pub const TIMERS: [(&str, u64); 7] = [
     ("ap-deliver", 600),
     ("ont-backup", 3_600),
     ("ap-watch", 300),
     ("ap-work", 300),
     ("ap-orchestrate", 300),
     ("ap-watch-settings", 3_600),
+    ("ap-storage-check", 86_400),
 ];
 /// The command names of the agent CLIs `old cli` lists.
 const CLIS: [&str; 4] = ["claude", "muse", "agy", "codex"];
@@ -318,8 +319,10 @@ pub(crate) fn services(s: &mut impl System, now: u64) -> Reading {
     };
     for ((name, interval), (t, u)) in TIMERS.iter().zip(&names) {
         let (timer, service) = (of(t), of(u));
-        if matches!(*name, "ap-work" | "ap-orchestrate" | "ap-watch-settings")
-            && timer["LoadState"] == "not-found"
+        if matches!(
+            *name,
+            "ap-work" | "ap-orchestrate" | "ap-watch-settings" | "ap-storage-check"
+        ) && timer["LoadState"] == "not-found"
         {
             continue;
         }
