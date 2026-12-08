@@ -9,7 +9,7 @@
 )]
 use ap::host::{Answer, Failure, Reply, System};
 use ap::watch::RUNTIMES;
-use ap::watch::checks::GITHUB_REPOSITORIES;
+use ap::watch::checks::{GITHUB_REPOSITORIES, parse_token_expiry};
 use ap::watch::detect::{
     APT, BACKUP, CGROUP, CHECKS_LOG, DELIVERY, DOOR_LOG, MEMORY_EVENTS, PROC_STAT,
 };
@@ -101,6 +101,9 @@ fn installed() -> String {
     "b".repeat(40)
 }
 
+/// Recorded `(program, args, env_keys)` for `System::call_env` (NEVER values).
+type EnvCall = (String, Vec<String>, Vec<String>);
+
 /// The fake host.
 struct F {
     dir: PathBuf,
@@ -149,6 +152,8 @@ struct F {
     gh_runs: BTreeMap<String, Answer>,
     /// `gh api repos/<repo>/dependabot/alerts...` answers per repository.
     gh_alerts: BTreeMap<String, Answer>,
+    /// `gh api --include /rate_limit` answers keyed by the `GH_TOKEN` value (in-memory only).
+    gh_rate_limit: BTreeMap<String, Answer>,
     /// `python3 -I -B GITHUB_APPLY --check ...` answer.
     apply_check: Answer,
     /// `<cli> --version` answers by runtime name.
@@ -177,6 +182,8 @@ struct F {
     /// The `git` calls that fail, each a prefix of `<clone> <words>`.
     git_fails: BTreeSet<String>,
     calls: RefCell<Vec<(String, Vec<String>, Value)>>,
+    /// Calls made through `System::call_env`: records `(program, args, env_keys)` — NEVER values.
+    env_keys: RefCell<Vec<EnvCall>>,
     reads: RefCell<Vec<String>>,
 }
 impl F {
@@ -223,6 +230,7 @@ impl F {
             runs: BTreeMap::new(),
             gh_runs: BTreeMap::new(),
             gh_alerts: BTreeMap::new(),
+            gh_rate_limit: BTreeMap::new(),
             apply_check: json_reply(true, &json!({"mode": "check", "repositories": []})),
             cli_version: BTreeMap::new(),
             cli_help: BTreeMap::new(),
@@ -238,6 +246,7 @@ impl F {
             etc: BTreeMap::new(),
             git_fails: BTreeSet::new(),
             calls: RefCell::default(),
+            env_keys: RefCell::default(),
             reads: RefCell::default(),
         };
         for spec in &RUNTIMES {
@@ -838,6 +847,47 @@ impl System for F {
             }
             other => panic!("unexpected program {other} {args:?}"),
         }
+    }
+    fn call_env(
+        &mut self,
+        program: &str,
+        args: &[String],
+        input: &Value,
+        ms: u64,
+        env: &[(&str, &str)],
+    ) -> Answer {
+        // Record ONLY env keys, NEVER env values.
+        let keys: Vec<String> = env.iter().map(|(k, _)| (*k).to_owned()).collect();
+        self.env_keys
+            .borrow_mut()
+            .push((program.into(), args.to_vec(), keys));
+        self.calls
+            .borrow_mut()
+            .push((program.into(), args.to_vec(), input.clone()));
+        assert!(ms <= 30_000);
+        if self.dead.contains(program) {
+            return broken(program);
+        }
+        if program == "gh"
+            && args
+                == [
+                    "api".to_owned(),
+                    "--include".to_owned(),
+                    "/rate_limit".to_owned(),
+                ]
+        {
+            let token = env
+                .iter()
+                .rev()
+                .find(|(k, _)| *k == "GH_TOKEN")
+                .map(|(_, v)| *v)
+                .unwrap_or_else(|| panic!("gh api /rate_limit called without GH_TOKEN in env"));
+            return self
+                .gh_rate_limit
+                .get(token)
+                .map_or_else(|| broken("gh"), dup);
+        }
+        panic!("unexpected call_env {program} {args:?}")
     }
     fn policy_file(&self) -> Option<PathBuf> {
         self.policy.clone()
@@ -4577,5 +4627,310 @@ fn ap_workspace_root_parametrizes_github_checks_paths() {
         saw_apply,
         "expected watch checks to use AP_WORKSPACE_ROOT: {:?}",
         f.calls.borrow()
+    );
+}
+
+fn rate_limit_200(header_line: Option<&str>) -> Answer {
+    let mut text = String::from("HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n");
+    if let Some(h) = header_line {
+        text.push_str(h);
+        text.push_str("\r\n");
+    }
+    text.push_str("\r\n{\"resources\":{\"core\":{\"remaining\":4999}}}\n");
+    ok(&text)
+}
+
+fn stage_token_policy(f: &mut F, entries: Value) {
+    set_policy(
+        f,
+        json!({
+            "repositories": {},
+            "units": {
+                "github": {
+                    "stage_tokens": entries
+                }
+            }
+        }),
+    );
+}
+
+// spec: specs/ap/watch.md#R37
+#[test]
+fn token_expiry_healthy_over_14_days_emits_no_signal() {
+    // Direct parser checks for both RFC3339 and GitHub UTC formats.
+    assert_eq!(
+        parse_token_expiry("2026-12-10 00:00:00 UTC"),
+        epoch("2026-12-10T00:00:00Z")
+    );
+    assert_eq!(
+        parse_token_expiry("2026-12-10T00:00:00Z"),
+        epoch("2026-12-10T00:00:00Z")
+    );
+    assert_eq!(
+        parse_token_expiry("2026-12-10T09:00:00+09:00"),
+        epoch("2026-12-10T00:00:00Z")
+    );
+    assert_eq!(
+        parse_token_expiry("2026-12-10 00:00:00 +0000"),
+        epoch("2026-12-10T00:00:00Z")
+    );
+    assert_eq!(parse_token_expiry("2026-02-30 00:00:00 UTC"), None);
+    assert_eq!(parse_token_expiry("not-a-timestamp"), None);
+
+    let mut f = F::quiet();
+    let repo_a = "example-owner/alpha";
+    let repo_b = "example-owner/beta";
+    let path_a = "/invented/creds/stage-token-alpha";
+    let path_b = "/invented/creds/stage-token-beta";
+    let tok_a = "github_pat_HEALTHY_ALPHA_000000000000000001";
+    let tok_b = "github_pat_HEALTHY_BETA_0000000000000000002";
+    stage_token_policy(&mut f, json!({repo_a: path_a, repo_b: path_b}));
+    f.files
+        .insert(path_a.into(), format!("{tok_a}\n").into_bytes());
+    f.files
+        .insert(path_b.into(), format!("{tok_b}\r\n").into_bytes());
+    // BASE is 2026-11-19T00:00:00Z; +14d + 1s is 2026-12-03T00:00:01Z (healthy).
+    let healthy_utc = utc(BASE + 14 * 86_400 + 1);
+    let healthy_gh = format!("{} {} UTC", &healthy_utc[..10], &healthy_utc[11..19]);
+    f.gh_rate_limit.insert(
+        tok_a.into(),
+        rate_limit_200(Some(&format!(
+            "Github-Authentication-Token-Expiration: {healthy_gh}"
+        ))),
+    );
+    f.gh_rate_limit.insert(
+        tok_b.into(),
+        rate_limit_200(Some(&format!(
+            "github-authentication-token-expiration: {healthy_utc}"
+        ))),
+    );
+    let v = f.pass();
+    assert_eq!(v["detectors"]["checks"]["state"], "ok", "{v}");
+    assert_eq!(v["opened"], json!([]), "{v}");
+}
+
+// spec: specs/ap/watch.md#R37
+#[test]
+fn token_expiry_within_14_days_emits_act_signal() {
+    let mut f = F::quiet();
+    let repo = "example-owner/expiring";
+    let path = "/invented/creds/stage-token-expiring";
+    let tok = "github_pat_EXPIRING_SOON_000000000000000003";
+    stage_token_policy(&mut f, json!({repo: path}));
+    f.files.insert(path.into(), format!("{tok}\n").into_bytes());
+    // Exact 14-day boundary: BASE + 14 * 86_400 -> must emit [act].
+    let exp_secs = BASE + 14 * 86_400;
+    let exp_utc = utc(exp_secs);
+    let exp_gh = format!("{} {} UTC", &exp_utc[..10], &exp_utc[11..19]);
+    f.gh_rate_limit.insert(
+        tok.into(),
+        rate_limit_200(Some(&format!(
+            "github-authentication-token-expiration: {exp_gh}"
+        ))),
+    );
+    let v = f.pass();
+    assert_eq!(v["detectors"]["checks"]["state"], "ok", "{v}");
+    let kt = k("checks", &format!("token expiry {repo}"));
+    assert_eq!(v["opened"], json!([kt]), "{v}");
+    assert_eq!(f.finding(&kt)["severity"], "act");
+    assert_eq!(
+        family("checks", f.finding(&kt)["summary"].as_str().unwrap()),
+        Some("token expiry".into())
+    );
+    let ev = f.finding(&kt)["evidence"].as_str().unwrap();
+    assert!(
+        ev.contains(repo) && ev.contains("expiring") && ev.contains(&exp_utc),
+        "{ev}"
+    );
+    // Rotating to a fresh token (>14d) closes the finding.
+    let fresh_tok = "github_pat_ROTATED_FRESH_000000000000000004";
+    f.files
+        .insert(path.into(), format!("{fresh_tok}\n").into_bytes());
+    let fresh_utc = utc(BASE + 30 * 86_400);
+    f.gh_rate_limit.insert(
+        fresh_tok.into(),
+        rate_limit_200(Some(&format!(
+            "github-authentication-token-expiration: {fresh_utc}"
+        ))),
+    );
+    f.at(5);
+    let v = f.pass();
+    assert_eq!(v["closed"], json!([kt]), "{v}");
+}
+
+// spec: specs/ap/watch.md#R37
+#[test]
+fn token_expiry_expired_and_http_401_emit_act_signal() {
+    let mut f = F::quiet();
+    let repo_past = "example-owner/past";
+    let repo_401 = "example-owner/revoked";
+    let path_past = "/invented/creds/stage-token-past";
+    let path_401 = "/invented/creds/stage-token-revoked";
+    let tok_past = "github_pat_PAST_EXPIRED_0000000000000000005";
+    let tok_401 = "github_pat_REVOKED_401_00000000000000000006";
+    stage_token_policy(&mut f, json!({repo_past: path_past, repo_401: path_401}));
+    f.files
+        .insert(path_past.into(), format!("{tok_past}\n").into_bytes());
+    f.files
+        .insert(path_401.into(), format!("{tok_401}\n").into_bytes());
+    let past_utc = utc(BASE - 3_600);
+    f.gh_rate_limit.insert(
+        tok_past.into(),
+        rate_limit_200(Some(&format!(
+            "github-authentication-token-expiration: {past_utc}"
+        ))),
+    );
+    f.gh_rate_limit.insert(
+        tok_401.into(),
+        Ok(Reply {
+            success: false,
+            stdout: b"HTTP/2.0 401 Unauthorized\r\n\r\n{\"message\":\"Bad credentials\"}\n"
+                .to_vec(),
+            bytes: b"HTTP/2.0 401 Unauthorized\r\n\r\n{\"message\":\"Bad credentials\"}\n".to_vec(),
+        }),
+    );
+    let v = f.pass();
+    assert_eq!(v["detectors"]["checks"]["state"], "ok", "{v}");
+    let kp = k("checks", &format!("token expiry {repo_past}"));
+    let k4 = k("checks", &format!("token expiry {repo_401}"));
+    let opened: BTreeSet<String> = v["opened"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(opened, BTreeSet::from([kp.clone(), k4.clone()]));
+    assert_eq!(f.finding(&kp)["severity"], "act");
+    let ev_past = f.finding(&kp)["evidence"].as_str().unwrap();
+    assert!(
+        ev_past.contains(repo_past) && ev_past.contains("expired") && ev_past.contains(&past_utc),
+        "{ev_past}"
+    );
+    assert_eq!(f.finding(&k4)["severity"], "act");
+    let ev_401 = f.finding(&k4)["evidence"].as_str().unwrap();
+    assert!(
+        ev_401.contains(repo_401) && ev_401.contains("unauthorized"),
+        "{ev_401}"
+    );
+}
+
+// spec: specs/ap/watch.md#R37
+#[test]
+fn token_expiry_missing_and_unparsable_header_emit_act_signal() {
+    let mut f = F::quiet();
+    let repo_missing = "example-owner/missing-hdr";
+    let repo_bad = "example-owner/bad-hdr";
+    let path_missing = "/invented/creds/stage-token-missing-hdr";
+    let path_bad = "/invented/creds/stage-token-bad-hdr";
+    let tok_missing = "github_pat_MISSING_HDR_00000000000000000007";
+    let tok_bad = "github_pat_BAD_HEADER_000000000000000000008";
+    stage_token_policy(
+        &mut f,
+        json!({repo_missing: path_missing, repo_bad: path_bad}),
+    );
+    f.files
+        .insert(path_missing.into(), format!("{tok_missing}\n").into_bytes());
+    f.files
+        .insert(path_bad.into(), format!("{tok_bad}\n").into_bytes());
+    f.gh_rate_limit
+        .insert(tok_missing.into(), rate_limit_200(None));
+    f.gh_rate_limit.insert(
+        tok_bad.into(),
+        rate_limit_200(Some(
+            "github-authentication-token-expiration: garbage-date-value",
+        )),
+    );
+    let v = f.pass();
+    assert_eq!(v["detectors"]["checks"]["state"], "ok", "{v}");
+    let km = k("checks", &format!("token expiry {repo_missing}"));
+    let kb = k("checks", &format!("token expiry {repo_bad}"));
+    assert_eq!(f.finding(&km)["severity"], "act");
+    assert!(
+        f.finding(&km)["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("header_absent")
+    );
+    assert_eq!(f.finding(&kb)["severity"], "act");
+    assert!(
+        f.finding(&kb)["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("header_unparsable")
+    );
+}
+
+// spec: specs/ap/watch.md#R37
+#[test]
+fn token_expiry_no_stage_tokens_and_gh_failure_marks_unreadable() {
+    // Without stage_tokens in policy, no token expiry signal is emitted and no /rate_limit call is made.
+    let mut f = F::quiet();
+    set_policy(&mut f, json!({"repositories": {}, "units": {}}));
+    let v = f.pass();
+    assert_eq!(v["detectors"]["checks"]["state"], "ok", "{v}");
+    assert_eq!(v["opened"], json!([]));
+    assert!(f.env_keys.borrow().is_empty());
+
+    // When gh fails or times out, `checks` is marked `unreadable` per R25.
+    let mut f = F::quiet();
+    let repo = "example-owner/timeout";
+    let path = "/invented/creds/stage-token-timeout";
+    let tok = "github_pat_TIMEOUT_TEST_0000000000000000009";
+    stage_token_policy(&mut f, json!({repo: path}));
+    f.files.insert(path.into(), format!("{tok}\n").into_bytes());
+    f.gh_rate_limit.insert(tok.into(), broken("gh"));
+    let v = f.pass();
+    assert_eq!(v["detectors"]["checks"]["state"], "unreadable", "{v}");
+
+    // Non-401 gh error (e.g. HTTP 500) also marks `checks` unreadable.
+    let mut f = F::quiet();
+    stage_token_policy(&mut f, json!({repo: path}));
+    f.files.insert(path.into(), format!("{tok}\n").into_bytes());
+    f.gh_rate_limit
+        .insert(tok.into(), failed("gh: Internal Server Error (HTTP 500)"));
+    let v = f.pass();
+    assert_eq!(v["detectors"]["checks"]["state"], "unreadable", "{v}");
+}
+
+// spec: specs/ap/watch.md#R37
+#[test]
+fn token_expiry_never_leaks_token_in_evidence_argv_or_env_keys() {
+    let mut f = F::quiet();
+    let repo = "example-owner/secret-guard";
+    let path = "/invented/creds/stage-token-secret";
+    let secret = "github_pat_SUPER_SECRET_NEVER_LEAK_99999999";
+    stage_token_policy(&mut f, json!({repo: path}));
+    f.files
+        .insert(path.into(), format!("{secret}\n").into_bytes());
+    let soon_utc = utc(BASE + 3 * 86_400);
+    f.gh_rate_limit.insert(
+        secret.into(),
+        rate_limit_200(Some(&format!(
+            "github-authentication-token-expiration: {soon_utc}"
+        ))),
+    );
+    let v = f.pass();
+    let kt = k("checks", &format!("token expiry {repo}"));
+    assert_eq!(v["opened"], json!([kt]), "{v}");
+
+    // Verify GH_TOKEN was passed via call_env (keys only recorded) and NOT in argv.
+    let env_calls = f.env_keys.borrow();
+    assert_eq!(env_calls.len(), 1, "{env_calls:?}");
+    assert_eq!(env_calls[0].0, "gh");
+    assert_eq!(env_calls[0].1, ["api", "--include", "/rate_limit"]);
+    assert_eq!(env_calls[0].2, ["GH_TOKEN"]);
+
+    // Secret must never appear anywhere in findings, output JSON, state, call argv, or env keys.
+    let serialized = format!(
+        "{}\n{}\n{}\n{:?}\n{:?}",
+        v,
+        f.finding(&kt),
+        f.state(),
+        f.calls.borrow(),
+        env_calls
+    );
+    assert!(
+        !serialized.contains(secret) && !serialized.contains("SUPER_SECRET_NEVER_LEAK"),
+        "token leaked into recorded output"
     );
 }

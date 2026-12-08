@@ -132,7 +132,7 @@ pub fn families(detector: &str) -> Vec<String> {
         ],
         "records" => &["backup stale", "backup copy stale"],
         "accounts" => &["sign-in", "limit"],
-        "checks" => &["main red", "dependabot", "settings"],
+        "checks" => &["main red", "dependabot", "settings", "token expiry"],
         "runtimes" => &["cli"],
         "drift" => &["drift", "inventory"],
         _ => &[],
@@ -525,7 +525,7 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
             }
             "records" => detect::records(s, now, member(d)),
             "accounts" => accounts::detect(s, now, &policy),
-            "checks" => checks::detect(s, &policy),
+            "checks" => checks::detect(s, now, &policy),
             "runtimes" => runtimes::detect(s, member(d)),
             _ => drift::detect(s, &policy),
         };

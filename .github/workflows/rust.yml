@@ -9,6 +9,17 @@ concurrency:
   group: ${{ github.event_name == 'pull_request' && format('rust-pr-{0}', github.ref) || format('rust-push-{0}', github.sha) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  python:
+    name: python
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Python checks and unit tests
+        run: ./check python
   lint:
     name: lint
     runs-on: ubuntu-latest
@@ -239,16 +250,17 @@ jobs:
     name: rust
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    needs: [lint, test, engine]
+    needs: [python, lint, test, engine]
     if: always()
     steps:
-      - name: The three jobs succeeded
+      - name: The four jobs succeeded
         shell: bash
         env:
+          PYTHON_RESULT: ${{ needs.python.result }}
           LINT_RESULT: ${{ needs.lint.result }}
           TEST_RESULT: ${{ needs.test.result }}
           ENGINE_RESULT: ${{ needs.engine.result }}
         run: |
           set -euo pipefail
-          echo "lint: $LINT_RESULT, test: $TEST_RESULT, engine: $ENGINE_RESULT"
-          [ "$LINT_RESULT" = success ] && [ "$TEST_RESULT" = success ] && [ "$ENGINE_RESULT" = success ]
+          echo "python: $PYTHON_RESULT, lint: $LINT_RESULT, test: $TEST_RESULT, engine: $ENGINE_RESULT"
+          [ "$PYTHON_RESULT" = success ] && [ "$LINT_RESULT" = success ] && [ "$TEST_RESULT" = success ] && [ "$ENGINE_RESULT" = success ]

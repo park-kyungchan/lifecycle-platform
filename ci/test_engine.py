@@ -172,13 +172,19 @@ def workflow_jobs(text):
 
 # spec: specs/ap/check.md#R26
 class CiEngineJob(unittest.TestCase):
-    """The engine's steps run in the CI job `engine`, beside `lint` and `test`; the job `rust` requires all three."""
+    """The engine's steps run in the CI job `engine`, beside `python`, `lint` and `test`; the job `rust` requires all four."""
 
     def setUp(self):
         self.jobs = workflow_jobs(WORKFLOW.read_text())
 
     def test_ci_engine_job_check_engine_runs_only_in_job_engine(self):
-        self.assertEqual(list(self.jobs), ["lint", "test", "engine", "rust"])
+        self.assertEqual(list(self.jobs), ["python", "lint", "test", "engine", "rust"])
+        py_holders = [name for name, lines in self.jobs.items() if any(x.strip() == "run: ./check python" for x in lines)]
+        self.assertEqual(py_holders, ["python"])
+        python_job = "\n".join(self.jobs["python"])
+        for word in ("rustup", "cargo", "rust-cache", "engine-tree", "needs:"):
+            with self.subTest(job="python", word=word):
+                self.assertNotIn(word, python_job)
         holders = [name for name, lines in self.jobs.items() if any(x.strip() == "./check engine" for x in lines)]
         self.assertEqual(holders, ["engine"])
         engine = "\n".join(self.jobs["engine"])
@@ -194,13 +200,13 @@ class CiEngineJob(unittest.TestCase):
                 self.assertEqual(sum(1 for x in lines if x.startswith("    timeout-minutes:")), 1)
                 self.assertEqual(lines.count("    timeout-minutes: 20"), 1)
 
-    def test_ci_engine_job_rust_needs_lint_test_and_engine(self):
-        self.assertIn("    needs: [lint, test, engine]", self.jobs["rust"])
+    def test_ci_engine_job_rust_needs_python_lint_test_and_engine(self):
+        self.assertIn("    needs: [python, lint, test, engine]", self.jobs["rust"])
         self.assertIn("    if: always()", self.jobs["rust"])
 
-    def test_ci_engine_job_rust_requires_each_of_the_three_results(self):
+    def test_ci_engine_job_rust_requires_each_of_the_four_results(self):
         rust = "\n".join(self.jobs["rust"])
-        for job in ("lint", "test", "engine"):
+        for job in ("python", "lint", "test", "engine"):
             with self.subTest(job=job):
                 self.assertIn(f"{job.upper()}_RESULT: ${{{{ needs.{job}.result }}}}", rust)
                 self.assertIn(f'[ "${job.upper()}_RESULT" = success ]', rust)

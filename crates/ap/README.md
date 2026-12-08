@@ -221,7 +221,7 @@ What a case record means, for the read-out (`evals/readout.py`) and any other re
 
 ## The watch
 
-`ap watch [--record-login --totp-file <path> [--replace]]`: `specs/ap/watch.md`; the timer, its install, the record of the login reading and the undo are in `deploy/README.md`, "The watch".
+`ap watch [--record-login --totp-file <path> [--replace]]`: `specs/ap/watch.md`; the timer, its install, the record of the login reading and the undo are in `deploy/README.md`, "The watch". The `checks` detector also monitors expiry of fine-grained stage tokens configured under `units.github.stage_tokens` (`specs/ap/watch.md` R37), passing `GH_TOKEN` only in the child environment of `gh api --include /rate_limit` and alerting within 14 days without recording token bytes.
 
 ## Delivery
 

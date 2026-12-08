@@ -891,8 +891,8 @@ fn r12_the_repository_policy_names_the_regrouped_repositories() {
 // spec: specs/ap/policy.md#R21
 // spec: specs/ap/routing.md#R1
 #[test]
-fn r21_the_repository_policy_routes_to_non_claude_tiers() {
-    const REVIEW_MODELS: [&str; 2] = ["gemini-4-neon-high", "gpt-6.2-sol"];
+fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
+    const REVIEW_MODELS: [&str; 2] = ["gpt-6.2-sol", "gemini-4-neon-high"];
     let bytes = include_bytes!("../../../host/etc/agent-platform/policy.json");
     let answer = check(&Fake::with(bytes), None).unwrap();
     assert_eq!(answer["status"], "ok", "{answer}");
@@ -914,44 +914,48 @@ fn r21_the_repository_policy_routes_to_non_claude_tiers() {
         "{answer}"
     );
     let p: Value = serde_json::from_slice(bytes).unwrap();
-    // Non-Claude models only, no *-xhigh, and gpt-6.2-sol is allowed.
+    // Multi-provider allowed models (codex, agy, claude sonnet/haiku), no *-xhigh, no opus/fable.
     let allowed = p["models"]["allowed"]
         .as_array()
         .expect("models.allowed is an array");
-    assert!(
-        allowed.contains(&json!("gpt-6.2-sol")),
-        "models.allowed lacks gpt-6.2-sol: {allowed:?}"
-    );
+    for required in ["gpt-6.2-sol", "gpt-6.1-terra", "sonnet", "haiku"] {
+        assert!(
+            allowed.contains(&json!(required)),
+            "models.allowed lacks {required}: {allowed:?}"
+        );
+    }
     for model in allowed {
         let m = model.as_str().expect("model name is a string");
         assert!(
-            !matches!(m, "fable" | "opus" | "sonnet" | "haiku")
-                && !m.starts_with("claude")
-                && !m.ends_with("-xhigh"),
+            !matches!(m, "fable" | "opus") && !m.starts_with("claude") && !m.ends_with("-xhigh"),
             "models.allowed holds disallowed model {m}"
         );
     }
-    // agy accounts are split between ag-a (implementer/fixer/default) and ag-b (reviewer/neon-high);
-    // no claude* account key remains.
+    // Multi-provider accounts: agy, codex, and claude/sonnet + claude/haiku.
     let accounts = p["accounts"].as_object().expect("accounts is an object");
-    assert!(
-        !accounts.keys().any(|k| k.starts_with("claude")),
-        "accounts holds a claude key: {accounts:?}"
-    );
-    let ag_a_first = json!(["/root/.agy-template", "/root/.agy-template-b"]);
-    let ag_b_first = json!(["/root/.agy-template-b", "/root/.agy-template"]);
-    for key in ["agy", "agy/implementer", "agy/fixer"] {
-        assert_eq!(accounts.get(key), Some(&ag_a_first), "accounts.{key}");
-    }
-    for key in ["agy/reviewer", "agy/gemini-4-neon-high"] {
-        assert_eq!(accounts.get(key), Some(&ag_b_first), "accounts.{key}");
+    let agy_tpl = json!(["/root/.agy-template"]);
+    for key in [
+        "agy",
+        "agy/implementer",
+        "agy/fixer",
+        "agy/reviewer",
+        "agy/gemini-4-neon-high",
+    ] {
+        assert_eq!(accounts.get(key), Some(&agy_tpl), "accounts.{key}");
     }
     assert_eq!(
         accounts.get("codex"),
         Some(&json!(["/root/.codex-template"])),
         "accounts.codex"
     );
-    // Non-Claude routing order and map, with implementer effort at most high.
+    for key in ["claude/sonnet", "claude/haiku"] {
+        assert_eq!(
+            accounts.get(key),
+            Some(&json!(["/root/.claude"])),
+            "accounts.{key}"
+        );
+    }
+    // Routing order and map, with implementer effort at most high.
     assert_eq!(
         p["routing"]["implementer_efforts"],
         json!(["low", "medium", "high"])
@@ -962,6 +966,7 @@ fn r21_the_repository_policy_routes_to_non_claude_tiers() {
             ["agy", "gemini-4-hydrogen-low"],
             ["agy", "gemini-4-hydrogen-medium"],
             ["agy", "gemini-4-hydrogen-high"],
+            ["codex", "gpt-6.1-terra"],
             ["agy", "gemini-4-neon-low"],
             ["agy", "gemini-4-neon-medium"],
             ["agy", "gemini-4-neon-high"],
@@ -991,7 +996,11 @@ fn r21_the_repository_policy_routes_to_non_claude_tiers() {
         }
     }
     assert_eq!(tiers, 4 * map.len(), "tiers visited of {} kinds", map.len());
-    // The review models allow only gemini-4-neon-high and gpt-6.2-sol.
+    // Reviews default to codex/gpt-6.2-sol (effort high) and allow only gpt-6.2-sol and gemini-4-neon-high.
+    assert_eq!(p["reviews"]["runtime"], json!("codex"));
+    assert_eq!(p["reviews"]["model"], json!("gpt-6.2-sol"));
+    assert_eq!(p["reviews"]["effort"], json!("high"));
+    assert_eq!(p["reviews"]["account"], json!("/root/.codex-template"));
     let models = p["reviews"]["models"]
         .as_array()
         .expect("reviews.models is an array");
@@ -1010,6 +1019,21 @@ fn r21_the_repository_policy_routes_to_non_claude_tiers() {
         models.contains(&json!("gemini-4-neon-high")) && models.contains(&json!("gpt-6.2-sol")),
         "reviews.models lacks expected models: {models:?}"
     );
+    // Multi-provider quota_routing tiers (large + medium), all efforts <= high.
+    assert_eq!(p["quota_routing"]["min_remaining_percent"], json!(12));
+    for tier_name in ["large", "medium"] {
+        let entries = p["quota_routing"]["tiers"][tier_name]
+            .as_array()
+            .unwrap_or_else(|| panic!("quota_routing.tiers.{tier_name} is not an array"));
+        assert!(!entries.is_empty(), "quota_routing.tiers.{tier_name} empty");
+        for entry in entries {
+            let effort = entry["effort"].as_str().expect("effort is a string");
+            assert!(
+                matches!(effort, "low" | "medium" | "high"),
+                "quota_routing.tiers.{tier_name} has effort {effort}"
+            );
+        }
+    }
 }
 
 // spec: specs/ap/policy.md#R12
@@ -1021,7 +1045,26 @@ fn r12_the_repository_policy_sets_every_stage_compaction() {
     let answer = check(&Fake::with(bytes), None).unwrap();
     assert_eq!(answer["status"], "ok", "{answer}");
     let p: Value = serde_json::from_slice(bytes).unwrap();
-    assert!(p.get("writer").is_none(), "writer must be absent");
+    assert_eq!(
+        p["writer"],
+        json!({
+            "runtime": "agy",
+            "model": "gemini-4-hydrogen-high",
+            "effort": "high",
+            "permission_mode": "bypassPermissions",
+            "timeout_seconds": 2400,
+            "small": {
+                "runtime": "agy",
+                "model": "gemini-4-hydrogen-high",
+                "effort": "high"
+            },
+            "large": {
+                "runtime": "agy",
+                "model": "gemini-4-neon-high",
+                "effort": "high"
+            }
+        })
+    );
     for member in ["units", "reviews"] {
         assert_eq!(
             (&p[member]["compact_window"], &p[member]["compact_percent"]),
