@@ -27,12 +27,14 @@ pub const DOOR_LOG: &str = "/var/lib/agent-platform/door.jsonl";
 const PC_WINDOW: u64 = 3_600;
 /// The units `services` leaves to `delivery` and `records`.
 const COVERED: [&str; 2] = ["ap-deliver.service", "ont-backup.service"];
-/// The timers `services` reads, each with its interval in seconds (R11); `ap-work` only once installed.
-pub const TIMERS: [(&str, u64); 4] = [
+/// The timers `services` reads, each with its interval in seconds (R11); `ap-work` and
+/// `ap-orchestrate` only once installed.
+pub const TIMERS: [(&str, u64); 5] = [
     ("ap-deliver", 600),
     ("ont-backup", 3_600),
     ("ap-watch", 300),
-    ("ap-work", 60),
+    ("ap-work", 300),
+    ("ap-orchestrate", 300),
 ];
 /// The command names of the agent CLIs `old cli` lists.
 const CLIS: [&str; 4] = ["claude", "muse", "agy", "codex"];
@@ -315,7 +317,7 @@ pub(crate) fn services(s: &mut impl System, now: u64) -> Reading {
     };
     for ((name, interval), (t, u)) in TIMERS.iter().zip(&names) {
         let (timer, service) = (of(t), of(u));
-        if *name == "ap-work" && timer["LoadState"] == "not-found" {
+        if matches!(*name, "ap-work" | "ap-orchestrate") && timer["LoadState"] == "not-found" {
             continue;
         }
         let last = timestamp(timer["LastTriggerUSec"].as_str().unwrap_or_default())?;

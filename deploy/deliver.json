@@ -8,6 +8,11 @@
     "repository": "park-kyungchan/lifecycle-platform",
     "url": "https://github.com/park-kyungchan/lifecycle-platform.git"
   },
+  "checkouts": [
+    "/root/workspace/platforms/lifecycle-platform",
+    "/root/workspace/platforms/academy-platform",
+    "/root/workspace/external/reference-docs"
+  ],
   "pc": {
     "host": "pc",
     "ssh": "apcheck@ap-checks",

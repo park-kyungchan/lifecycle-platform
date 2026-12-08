@@ -43,7 +43,8 @@ const DAY: u64 = 86_400;
 
 /// Whether a walk skips a directory of this name (R3): a name that begins with `edu-` or `academy-`, and, for a
 /// project directory (one directly in a `projects` directory), a name that holds `-edu-`, `-academy-` or
-/// `-education-platform`.
+/// `-education-platform`. Bypassed for local numeric telemetry when `AP_MEASURE_INCLUDE_ACADEMY=1` (no message text
+/// or tool input is ever stored).
 pub fn academy(name: &str, project: bool) -> bool {
     name.starts_with("edu-")
         || name.starts_with("academy-")
@@ -212,8 +213,9 @@ struct Walked {
     files: Vec<(PathBuf, String)>,
     skipped: u64,
 }
-/// Every `*.jsonl` under `dir`, not through a link; a directory the Academy's is skipped and counted.
-fn walk(dir: &Path, project: bool, account: &str, w: &mut Walked) {
+/// Every `*.jsonl` under `dir`, not through a link; unless `include_academy` is set, a directory the Academy's is
+/// skipped and counted.
+fn walk(dir: &Path, project: bool, account: &str, include_academy: bool, w: &mut Walked) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -223,10 +225,10 @@ fn walk(dir: &Path, project: bool, account: &str, w: &mut Walked) {
         let Ok(kind) = e.file_type() else { continue };
         let name = e.file_name().to_string_lossy().into_owned();
         if kind.is_dir() {
-            if academy(&name, project) {
+            if !include_academy && academy(&name, project) {
                 w.skipped += 1;
             } else {
-                walk(&e.path(), false, account, w);
+                walk(&e.path(), false, account, include_academy, w);
             }
         } else if kind.is_file() && name.ends_with(".jsonl") {
             w.files.push((e.path(), account.to_owned()));
@@ -234,14 +236,20 @@ fn walk(dir: &Path, project: bool, account: &str, w: &mut Walked) {
     }
 }
 /// The session files of the accounts: `<account>/projects`, then `<account>/homes/<name>/projects` by name.
-fn session_files(accounts: &[PathBuf]) -> Walked {
+fn session_files(accounts: &[PathBuf], include_academy: bool) -> Walked {
     let mut w = Walked::default();
     for account in accounts {
         let name = account
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        walk(&account.join("projects"), true, &name, &mut w);
+        walk(
+            &account.join("projects"),
+            true,
+            &name,
+            include_academy,
+            &mut w,
+        );
         let mut homes: Vec<_> = std::fs::read_dir(account.join("homes"))
             .into_iter()
             .flatten()
@@ -251,7 +259,7 @@ fn session_files(accounts: &[PathBuf]) -> Walked {
             .collect();
         homes.sort();
         for h in homes {
-            if academy(&h, false) {
+            if !include_academy && academy(&h, false) {
                 w.skipped += 1;
                 continue;
             }
@@ -259,6 +267,7 @@ fn session_files(accounts: &[PathBuf]) -> Walked {
                 &account.join("homes").join(h).join("projects"),
                 true,
                 &name,
+                include_academy,
                 &mut w,
             );
         }
@@ -290,6 +299,7 @@ fn stage_walk(
     dir: &Path,
     depth: usize,
     max: Option<usize>,
+    include_academy: bool,
     out: &mut Vec<PathBuf>,
     skipped: &mut u64,
 ) {
@@ -300,10 +310,10 @@ fn stage_walk(
         let Ok(kind) = e.file_type() else { continue };
         let name = e.file_name().to_string_lossy().into_owned();
         if kind.is_dir() {
-            if academy(&name, false) {
+            if !include_academy && academy(&name, false) {
                 *skipped += 1;
             } else if max.is_none_or(|m| depth < m) {
-                stage_walk(&e.path(), depth + 1, max, out, skipped);
+                stage_walk(&e.path(), depth + 1, max, include_academy, out, skipped);
             }
         } else if kind.is_file() && name.ends_with(".run.json") {
             out.push(e.path());
@@ -313,10 +323,22 @@ fn stage_walk(
 /// The stage records as the read-out's `read_stages` reads them: the work root's `*/**/*.run.json` and each stage
 /// directory's `*.run.json` and `*/*.run.json` (marked as read from a stage directory); a file reached both ways is
 /// read once.
-fn read_stages(work_root: &str, stage_dirs: &[String], skipped: &mut u64) -> Vec<Stage> {
+fn read_stages(
+    work_root: &str,
+    stage_dirs: &[String],
+    include_academy: bool,
+    skipped: &mut u64,
+) -> Vec<Stage> {
     let mut found: BTreeMap<PathBuf, (PathBuf, bool)> = BTreeMap::new();
     let mut work = vec![];
-    stage_walk(Path::new(work_root), 0, None, &mut work, skipped);
+    stage_walk(
+        Path::new(work_root),
+        0,
+        None,
+        include_academy,
+        &mut work,
+        skipped,
+    );
     for f in work {
         // `*/**/*.run.json`: not a file directly in the work root.
         if f.parent() != Some(Path::new(work_root)) {
@@ -328,7 +350,14 @@ fn read_stages(work_root: &str, stage_dirs: &[String], skipped: &mut u64) -> Vec
     }
     for d in stage_dirs {
         let mut files = vec![];
-        stage_walk(Path::new(d), 0, Some(1), &mut files, skipped);
+        stage_walk(
+            Path::new(d),
+            0,
+            Some(1),
+            include_academy,
+            &mut files,
+            skipped,
+        );
         for f in files {
             found.insert(
                 std::fs::canonicalize(&f).unwrap_or_else(|_| f.clone()),
@@ -1376,9 +1405,11 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
     // The reads of the store come before any effect: a failed one ends the pass with nothing applied.
     let found = store::search_bulk_timed(s, st, "run", vec![json!({"in": ["runtime", RUNTIMES]})])?;
     let intents = store::search_every_where(s, st, "intent", None, store::PAGE)?.0;
-    let walked = session_files(&o.accounts);
+    let include_academy = variable(s, "AP_MEASURE_INCLUDE_ACADEMY")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let walked = session_files(&o.accounts, include_academy);
     let mut skipped = walked.skipped;
-    let stages = read_stages(&o.work_root, &o.stage_dirs, &mut skipped);
+    let stages = read_stages(&o.work_root, &o.stage_dirs, include_academy, &mut skipped);
     let cache_file = cache_path(s, &o);
     let read = read_sessions(&walked.files, since_epoch, &o.since, cache_file.as_deref());
     let (files, cached, unreadable) = (read.files, read.cached, read.unreadable);

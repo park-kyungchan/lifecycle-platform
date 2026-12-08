@@ -1,11 +1,11 @@
 [Unit]
-Description=ap work about every minute
+Description=ap work 5-minute fallback dispatch sweep
 Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
 
 [Timer]
 OnBootSec=2min
-# A pass starts sixty seconds after the last one ended.
-OnUnitInactiveSec=60s
+# A fallback sweep starts five minutes after the last one ended (matching ap-orchestrate.timer).
+OnUnitInactiveSec=5min
 AccuracySec=1s
 
 [Install]

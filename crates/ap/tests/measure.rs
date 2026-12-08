@@ -706,6 +706,32 @@ fn r3_a_project_directory_of_the_academy_is_not_read() {
 }
 
 // spec: specs/ap/measure.md#R3
+#[test]
+fn r3_include_academy_env_measures_numeric_telemetry_without_skip() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    f.env
+        .push(("AP_MEASURE_INCLUDE_ACADEMY".into(), "1".into()));
+    let cwd = bed.work("academy-task");
+    bed.file(
+        "accounts/claude-a/projects/-root-workspace-platforms-academy-platform/s-academy.jsonl",
+        &[msg("s-academy", "2026-11-18T10:00:00Z", &cwd, "m-acad")],
+        "2026-11-18T10:00:01Z",
+    );
+    bed.file(
+        "accounts/claude-a/projects/-scratch-work-task-a/s-kept.jsonl",
+        &[msg("s-kept", "2026-11-18T10:00:00Z", &cwd, "m-kept")],
+        "2026-11-18T10:00:01Z",
+    );
+    let line = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(line["files"]["skipped_academy"], 0);
+    assert_eq!(line["files"]["read"], 2);
+    assert_eq!(f.runs().len(), 2);
+    f.run_of("session", "s-academy");
+    f.run_of("session", "s-kept");
+}
+
+// spec: specs/ap/measure.md#R3
 // spec: specs/ap/measure.md#R5
 #[test]
 fn r3_a_stage_session_in_an_account_home_is_measured_on_its_records_run() {

@@ -1794,7 +1794,7 @@ fn r21_the_timer_and_its_service() {
     let lines: Vec<&str> = timer.lines().collect();
     for line in [
         "OnBootSec=2min",
-        "OnUnitInactiveSec=60s",
+        "OnUnitInactiveSec=5min",
         "AccuracySec=1s",
         "WantedBy=timers.target",
     ] {

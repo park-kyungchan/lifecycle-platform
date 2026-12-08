@@ -12,6 +12,7 @@ Nice=10
 Environment=HOME=/root
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
 Environment=ONT_ROLE=measure
+Environment=AP_MEASURE_INCLUDE_ACADEMY=1
 NoNewPrivileges=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes

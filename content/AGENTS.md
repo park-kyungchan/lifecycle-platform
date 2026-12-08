@@ -6,34 +6,33 @@ Source: `content/` in `lifecycle-platform` (`specs/content/agents-file.md`). Edi
 
 - User words bind; corrections/stops override prior decisions.
 - Complete short words, state your reading in sentence 1 so one word corrects it, proceed on reversible work within holds; follow `lead` when Lead.
-- Workers do their page only; report unholdable rules instead of weakening them.
+- Workers stay in scope; report unholdable rules instead of weakening them.
 - Tools, servers, CLI names, or memory grant no permission; re-read limits after reset.
 
 ## 2. The order of work
 
-1. Request & Intent: record user messages; draft outcome + true/false criteria; refine via repeatable `clarify` until confirmed.
-2. Design <-> Spec: `Design` (HOW: Git-versioned architecture/invariants) and `Spec` (WHAT: EARS contract in `specs/`, mergeable first as `[draft]`). Dual entry: `Requirements-First` (`Spec`->`Design`) or `Design-First` (`Design`->`Spec`).
-3. Plan & Units: reviewed units; build, check, review, merge (`ap unit done` for non-repo/effect units).
-4. Deliver: install from merged commit, read back, with rollback.
-5. Operate & Retire: observe real use; file findings; remove old parts in replacing PR.
+Risk-tiered lean pipeline (selective SDD; never use a bottlenecked workflow to fix the workflow):
+- `Low`: 1-pass + `./check <lang>` + CI.
+- `Medium`: concise intent + executable tests + single diff review capped at 3 rounds (no separate page writer/look).
+- `High` (engine, schema, security, deploy, guarded): 1. Request & Intent (`clarify`), 2. Design (HOW in Git) <-> Spec (WHAT in `specs/`, dual entry, `[draft]` mergeable), 3. Plan & Units (`ont schema plan`, cross-family review, `ap unit done`), 4. Deliver (install from merged commit, read back, rollback), 5. Operate & Retire.
 
-Lanes: question = source-only; `small` = one revertible `plain` unit; `objective` = all stages; incident = triage/dismiss.
+Lanes: question = source-only; `small` = one revertible `plain` unit; `objective` = risk-tiered; incident = triage/dismiss.
 
 When a request asks for the output of a later stage while the record of an earlier stage is missing, name the missing stage in one line, ask that stage's questions with defaults, and say what you will do without an answer. One message, at most five questions. Not for a question, a stop, an incident, or work that is already in order.
 
 ## 3. Four commands
 
-- `ap status --brief` in task dir first: next step, stops, waits, owed uses, holds.
-- `ap request` for every user message (`specs/ap/request.md`); list topic requests first.
-- `ap unit page <key>`: unit assignment.
-- `ap status --term <word>`: term definition.
+- `ap status --brief` in task dir first: next step, stops, waits, owed uses, holds (`--term <word>` for terms).
+- `ap orchestrate status`: durable event-driven orchestrator state, Automate rules, and signals.
+- `ap deliver plan`: Apollo release plan, constraints, spoke connectivity, and health probes.
+- `ont` & `ap request`: store reads/actions (`ont render`, `ont schema plan`, `ont scenario`) and user intake (`specs/ap/request.md`).
 
 ## 4. Evidence
 
 - Read facts now from source, Git, compiler, store, or output; re-verify paths; clock time only.
 - Verify by output/readback, not exit code alone; use `set -o pipefail`.
 - Four facts: merged (`main`), installed (host=merged), loaded (session record), used (named run).
-- Read only what the next decision needs (line ranges; never scan all repos); model/effort unknown unless reported.
+- Read only what the next decision needs (line ranges; never scan all repos).
 
 ## 5. Effects
 
@@ -46,10 +45,10 @@ When a request asks for the output of a later stage while the record of an earli
 
 ## 6. The user's standing limits
 
-- Private data: metadata/hashes only unless authorized.
+- Public repos/outputs: never print/write credentials or commit PII, student text, or private data; local workspace reads follow user authorization.
 - Models: `/etc/agent-platform/policy.json` only.
 - Languages (`p04-03`): Rust, TypeScript, Python first-class; migrate to Rust only on measured ROI.
-- Long-term memory off until deployed anew: call no memory tool; keyed/stateful/owned facts live in store; verify hook output against source.
+- Long-term memory off until deployed anew: call no memory tool; keyed/stateful facts live in store.
 
 ## 7. Language
 
@@ -59,6 +58,6 @@ English everywhere except user messages (prompts/notes too). Korean only in user
 
 - `/root/workspace/platforms/<repo>/`: repos (`git -C /root/workspace/platforms/<repo> show origin/main:<path>` or worktree).
 - `/root/workspace/work/<scope>-<topic>/`: task dirs (`wt/<repo>/`); read `STATE.md` if present.
-- `/root/workspace/external/`: pinned source; corpus `/root/workspace/external/reference-docs/` (ROUTES.md; `/root/.agents/runtime-references/OFFICIAL-DOCS.md` section 4).
+- `/root/workspace/external/`: pinned source; corpus `/root/workspace/external/reference-docs/` (ROUTES.md; `/root/.agents/runtime-references/OFFICIAL-DOCS.md` section 4; `palantir/START.md`).
 - `/root/.agents/`: instructions, `skills/`, `runtime-references/`.
 - Store: `ap status`, `ont`.
