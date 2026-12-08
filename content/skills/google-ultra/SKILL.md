@@ -28,6 +28,13 @@ Use monthly GCP/GenAI credits flexibly across six complementary workloads:
 5. **Contextual Hybrid embeddings & search**: build and refresh semantic + lexical hybrid indexes (`tools/find.py --hybrid`) over reference corpora and work artifacts using cloud embedding endpoints.
 6. **Media & visual assets**: generate diagrams, visual explainers, and user-directed multimedia artifacts; use NotebookLM Remote MCP (`https://notebook.googleapis.com/mcp`) for grounded notebook synthesis and audio/briefing workflows.
 
+## 2.5 Dual 50%-off Batch API routing (Vertex AI + Claude Max $100/mo)
+
+For non-urgent async workloads (turnaround <24h, typically <1h), route through the two 50%-off Batch runners instead of burning interactive real-time quotas:
+
+- **Claude Max $100/mo Platform API credit (`ap-batch-claude`)**: monthly non-rollover credit (`credit_pool: claude-max-api-monthly`). Gives 50% off Message Batches API + stackable Prompt Caching (`--cache-system`). Hard-capped in `policy.json` at `$75` standard / `$90` soak (last 6 UTC days of month) and `$25/day`, strictly non-PII (Academy student paths refused). Best for: `evals/batch/drift` spec-to-test semantic audits, Production Snapshot / `ap evolve` shadow hillclimbing LLM-as-judge (`evals`), cross-family PR merge reviews (`merge-review`), and weekly friction mining (`mining`). Never use interactive stage API keys (`anthropic-stage-key` stays on hold; interactive Claude stays on subscription `/root/.claude`).
+- **Vertex AI Batch Prediction (`ap-batch-vertex`)**: uses GCP Free Trial + monthly GDP Premium credit via ADC (`project-7a7ef156-6ea9-43dd-a46`, private GCS staging bucket `ap-vertex-batch-7a7ef156` with 7-day auto-delete TTL). Gives 50% off Vertex AI Batch Prediction (stackable with context caching on supported multimodal/text models, and 50% off bulk embedding models). Best for: bulk corpus semantic re-indexing, multimodal video/PDF batch extraction, and Contextual Retrieval chunk-prefix synthesis.
+
 ## 3. Avoiding `rclone` shared-quota stalls
 
 Built-in shared `rclone` OAuth clients hit global Google Drive rate limits (`403`/`429` quota stalls). Match the tool to the workload:

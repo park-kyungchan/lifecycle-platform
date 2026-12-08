@@ -154,14 +154,15 @@
   "api": {
     "key_file": "/etc/agent-platform/credentials/anthropic-api-key",
     "stops_usd": {
-      "standard": 160,
-      "soak": 185
+      "standard": 75,
+      "soak": 90
     },
-    "day_cap_usd": 40,
+    "day_cap_usd": 25,
     "jobs": {
       "drift": {
-        "cap_usd": 60,
+        "cap_usd": 30,
         "models": [
+          "claude-haiku-5-5",
           "claude-sonnet-5-5",
           "claude-opus-5-5"
         ],
@@ -169,7 +170,7 @@
         "max_requests": 200
       },
       "merge-review": {
-        "cap_usd": 45,
+        "cap_usd": 20,
         "models": [
           "claude-opus-5-5",
           "claude-fable-5-2"
@@ -178,8 +179,9 @@
         "max_requests": 100
       },
       "mining": {
-        "cap_usd": 18,
+        "cap_usd": 15,
         "models": [
+          "claude-haiku-5-5",
           "claude-sonnet-5-5",
           "claude-fable-5-2"
         ],
@@ -187,7 +189,7 @@
         "max_requests": 400
       },
       "evals": {
-        "cap_usd": 39,
+        "cap_usd": 25,
         "models": [
           "claude-haiku-5-5",
           "claude-sonnet-5-5",

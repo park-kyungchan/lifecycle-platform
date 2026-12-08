@@ -1,0 +1,376 @@
+#!/usr/bin/env python3
+"""CLI-agnostic Google Cloud Vertex AI Batch Prediction runner (50% off).
+
+Supports gemini-3-flash-preview (multimodal/text + Gemini 3 context caching stacking)
+and gemini-embedding-001 (bulk corpus semantic embeddings) via gcloud ADC and a
+private GCS staging bucket with 7-day auto-cleanup TTL. Zero API keys stored.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+DEFAULT_PROJECT = os.environ.get("VERTEX_PROJECT", "project-7a7ef156-6ea9-43dd-a46")
+DEFAULT_LOCATION = os.environ.get("VERTEX_BATCH_LOCATION", "us-central1")
+DEFAULT_BUCKET = os.environ.get("VERTEX_BATCH_BUCKET", "ap-vertex-batch-7a7ef156")
+
+SUPPORTED_MODELS = {
+    "gemini-3-flash-preview": "publishers/google/models/gemini-3-flash-preview",
+    "gemini-embedding-001": "publishers/google/models/gemini-embedding-001",
+}
+
+
+def emit(obj: dict[str, Any], exit_code: int = 0) -> None:
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False, sort_keys=True) + "\n")
+    sys.exit(exit_code)
+
+
+def fail(code: str, detail: str = "", exit_code: int = 2) -> None:
+    out: dict[str, Any] = {"status": "refused", "code": code}
+    if detail:
+        out["detail"] = detail
+    emit(out, exit_code)
+
+
+def adc_token() -> str:
+    env = dict(os.environ)
+    if not env.get("GOOGLE_APPLICATION_CREDENTIALS") and Path("/root/.config/gcloud").is_dir():
+        env["HOME"] = "/root"
+    try:
+        tok = subprocess.check_output(
+            ["gcloud", "auth", "application-default", "print-access-token"],
+            env=env,
+            stderr=subprocess.PIPE,
+            timeout=20,
+        )
+        return tok.decode("ascii").strip()
+    except Exception as exc:
+        fail("adc_token_failed", str(exc), exit_code=3)
+    raise AssertionError("unreachable")
+
+
+def http_json(
+    method: str,
+    url: str,
+    token: str,
+    project: str,
+    body: dict[str, Any] | bytes | None = None,
+    content_type: str = "application/json",
+    timeout: int = 120,
+) -> tuple[int, bytes]:
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "x-goog-user-project": project,
+    }
+    data: bytes | None = None
+    if isinstance(body, dict):
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = content_type
+    elif isinstance(body, bytes):
+        data = body
+        headers["Content-Type"] = content_type
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as exc:
+        err = exc.read().decode("utf-8", errors="replace")[:600]
+        return exc.code, err.encode("utf-8")
+    except Exception as exc:
+        fail("network_error", f"{type(exc).__name__}: {exc}", exit_code=3)
+    raise AssertionError("unreachable")
+
+
+def vertex_endpoint(location: str) -> str:
+    if location == "global":
+        return "https://aiplatform.googleapis.com/v1"
+    return f"https://{location}-aiplatform.googleapis.com/v1"
+
+
+def resolve_model_resource(model: str) -> str:
+    if model in SUPPORTED_MODELS:
+        return SUPPORTED_MODELS[model]
+    if model.startswith("publishers/"):
+        return model
+    fail("unsupported_model", f"model={model}; supported={sorted(SUPPORTED_MODELS.keys())}")
+    raise AssertionError("unreachable")
+
+
+def ensure_bucket(token: str, project: str, bucket: str, location: str) -> dict[str, Any]:
+    code, raw = http_json(
+        "GET",
+        f"https://storage.googleapis.com/storage/v1/b/{urllib.parse.quote(bucket)}",
+        token,
+        project,
+    )
+    if code == 200:
+        return {"bucket": bucket, "created": False}
+    if code != 404:
+        fail("gcs_bucket_check_failed", f"HTTP {code}: {raw.decode('utf-8', 'replace')}", exit_code=3)
+
+    create_loc = "US-CENTRAL1" if location == "global" else location.upper()
+    payload = {
+        "name": bucket,
+        "location": create_loc,
+        "storageClass": "STANDARD",
+        "iamConfiguration": {"uniformBucketLevelAccess": {"enabled": True}},
+        "lifecycle": {
+            "rule": [
+                {
+                    "action": {"type": "Delete"},
+                    "condition": {"age": 7},
+                }
+            ]
+        },
+    }
+    code, raw = http_json(
+        "POST",
+        f"https://storage.googleapis.com/storage/v1/b?project={urllib.parse.quote(project)}",
+        token,
+        project,
+        body=payload,
+    )
+    if code not in (200, 201):
+        fail("gcs_bucket_create_failed", f"HTTP {code}: {raw.decode('utf-8', 'replace')}", exit_code=3)
+    return {"bucket": bucket, "created": True, "location": create_loc, "ttl_days": 7}
+
+
+def build_batch_job_payload(
+    display_name: str,
+    model_resource: str,
+    input_gcs_uri: str,
+    output_gcs_prefix: str,
+) -> dict[str, Any]:
+    return {
+        "displayName": display_name,
+        "model": model_resource,
+        "inputConfig": {
+            "instancesFormat": "jsonl",
+            "gcsSource": {"uris": [input_gcs_uri]},
+        },
+        "outputConfig": {
+            "predictionsFormat": "jsonl",
+            "gcsDestination": {"outputUriPrefix": output_gcs_prefix},
+        },
+    }
+
+
+def validate_jsonl(path: Path) -> int:
+    if not path.is_file():
+        fail("requests_not_found", str(path))
+    count = 0
+    for idx, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError as exc:
+            fail("requests_invalid_json", f"line {idx}: {exc}")
+        if not isinstance(obj, dict):
+            fail("requests_invalid_shape", f"line {idx}: expected JSON object")
+        count += 1
+    if count == 0:
+        fail("requests_empty", str(path))
+    return count
+
+
+def cmd_init_bucket(args: argparse.Namespace) -> None:
+    token = adc_token()
+    info = ensure_bucket(token, args.project, args.bucket, args.location)
+    emit({"status": "ok", **info})
+
+
+def cmd_submit(args: argparse.Namespace) -> None:
+    model_res = resolve_model_resource(args.model)
+    req_path = Path(args.requests)
+    count = validate_jsonl(req_path)
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    display = args.display_name or f"ap-batch-{args.model}-{stamp}"
+    input_obj = f"inputs/{stamp}-{req_path.name}"
+    input_uri = f"gs://{args.bucket}/{input_obj}"
+    output_prefix = f"gs://{args.bucket}/outputs/{stamp}/"
+    payload = build_batch_job_payload(display, model_res, input_uri, output_prefix)
+
+    if args.dry_run:
+        emit(
+            {
+                "status": "ok",
+                "dry_run": True,
+                "discount": "50% off Vertex AI Batch Prediction",
+                "project": args.project,
+                "location": args.location,
+                "requests": count,
+                "payload": payload,
+            }
+        )
+
+    token = adc_token()
+    ensure_bucket(token, args.project, args.bucket, args.location)
+
+    upload_url = (
+        f"https://storage.googleapis.com/upload/storage/v1/b/{urllib.parse.quote(args.bucket)}/o"
+        f"?uploadType=media&name={urllib.parse.quote(input_obj, safe='')}"
+    )
+    code, raw = http_json(
+        "POST",
+        upload_url,
+        token,
+        args.project,
+        body=req_path.read_bytes(),
+        content_type="application/jsonl",
+    )
+    if code not in (200, 201):
+        fail("gcs_upload_failed", f"HTTP {code}: {raw.decode('utf-8', 'replace')}", exit_code=3)
+
+    ep = vertex_endpoint(args.location)
+    job_url = f"{ep}/projects/{args.project}/locations/{args.location}/batchPredictionJobs"
+    code, raw = http_json("POST", job_url, token, args.project, body=payload)
+    if code not in (200, 201):
+        fail("vertex_batch_submit_failed", f"HTTP {code}: {raw.decode('utf-8', 'replace')}", exit_code=3)
+    job = json.loads(raw.decode("utf-8"))
+    emit(
+        {
+            "status": "ok",
+            "job_name": job.get("name"),
+            "state": job.get("state"),
+            "requests": count,
+            "input_uri": input_uri,
+            "output_prefix": output_prefix,
+        }
+    )
+
+
+def cmd_status(args: argparse.Namespace) -> None:
+    token = adc_token()
+    ep = vertex_endpoint(args.location)
+    url = f"{ep}/{args.job.lstrip('/')}"
+    code, raw = http_json("GET", url, token, args.project)
+    if code != 200:
+        fail("vertex_batch_status_failed", f"HTTP {code}: {raw.decode('utf-8', 'replace')}", exit_code=3)
+    job = json.loads(raw.decode("utf-8"))
+    emit(
+        {
+            "status": "ok",
+            "job_name": job.get("name"),
+            "state": job.get("state"),
+            "output_info": job.get("outputInfo"),
+            "completion_stats": job.get("completionStats"),
+            "error": job.get("error"),
+        }
+    )
+
+
+def cmd_collect(args: argparse.Namespace) -> None:
+    token = adc_token()
+    ep = vertex_endpoint(args.location)
+    url = f"{ep}/{args.job.lstrip('/')}"
+    while True:
+        code, raw = http_json("GET", url, token, args.project)
+        if code != 200:
+            fail("vertex_batch_status_failed", f"HTTP {code}: {raw.decode('utf-8', 'replace')}", exit_code=3)
+        job = json.loads(raw.decode("utf-8"))
+        state = job.get("state", "")
+        if state == "JOB_STATE_SUCCEEDED":
+            break
+        if state in ("JOB_STATE_FAILED", "JOB_STATE_CANCELLED", "JOB_STATE_EXPIRED"):
+            fail("vertex_batch_failed", json.dumps(job.get("error", state)), exit_code=3)
+        if not args.wait:
+            emit({"status": "pending", "job_name": job.get("name"), "state": state})
+        time.sleep(max(10, args.poll_seconds))
+
+    out_dir_uri = job.get("outputInfo", {}).get("gcsOutputDirectory", "")
+    if not out_dir_uri.startswith("gs://"):
+        fail("output_uri_missing", json.dumps(job.get("outputInfo")), exit_code=3)
+    without_scheme = out_dir_uri[len("gs://") :]
+    bucket, _, prefix = without_scheme.partition("/")
+    list_url = (
+        f"https://storage.googleapis.com/storage/v1/b/{urllib.parse.quote(bucket)}/o"
+        f"?prefix={urllib.parse.quote(prefix)}"
+    )
+    code, raw = http_json("GET", list_url, token, args.project)
+    if code != 200:
+        fail("gcs_list_failed", f"HTTP {code}: {raw.decode('utf-8', 'replace')}", exit_code=3)
+    items = json.loads(raw.decode("utf-8")).get("items", [])
+    pred_objs = [it["name"] for it in items if it["name"].endswith(".jsonl")]
+    if not pred_objs:
+        fail("predictions_not_found", out_dir_uri, exit_code=3)
+
+    chunks: list[bytes] = []
+    for name in sorted(pred_objs):
+        dl_url = (
+            f"https://storage.googleapis.com/storage/v1/b/{urllib.parse.quote(bucket)}/o/"
+            f"{urllib.parse.quote(name, safe='')}?alt=media"
+        )
+        code, raw = http_json("GET", dl_url, token, args.project, timeout=180)
+        if code != 200:
+            fail("gcs_download_failed", f"HTTP {code} for {name}", exit_code=3)
+        chunks.append(raw)
+        if raw and not raw.endswith(b"\n"):
+            chunks.append(b"\n")
+
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_suffix(out_path.suffix + ".tmp")
+    tmp.write_bytes(b"".join(chunks))
+    os.chmod(tmp, 0o600)
+    tmp.replace(out_path)
+    emit(
+        {
+            "status": "ok",
+            "job_name": job.get("name"),
+            "out": str(out_path),
+            "files": len(pred_objs),
+            "bytes": out_path.stat().st_size,
+        }
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="ap-batch-vertex")
+    p.add_argument("--project", default=DEFAULT_PROJECT)
+    p.add_argument("--location", default=DEFAULT_LOCATION)
+    p.add_argument("--bucket", default=DEFAULT_BUCKET)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pi = sub.add_parser("init-bucket", help="Ensure private GCS staging bucket (7-day TTL)")
+    pi.set_defaults(func=cmd_init_bucket)
+
+    ps = sub.add_parser("submit", help="Upload JSONL to GCS and start 50%-off Vertex Batch Job")
+    ps.add_argument("--model", required=True, help="gemini-3-flash-preview | gemini-embedding-001")
+    ps.add_argument("--requests", required=True, help="Path to Vertex JSONL requests file")
+    ps.add_argument("--display-name", default="")
+    ps.add_argument("--dry-run", action="store_true")
+    ps.set_defaults(func=cmd_submit)
+
+    pst = sub.add_parser("status", help="Poll Vertex AI Batch Prediction Job")
+    pst.add_argument("--job", required=True, help="Full job resource name")
+    pst.set_defaults(func=cmd_status)
+
+    pc = sub.add_parser("collect", help="Download predictions.jsonl from GCS output")
+    pc.add_argument("--job", required=True, help="Full job resource name")
+    pc.add_argument("--out", required=True, help="Local predictions.jsonl output path")
+    pc.add_argument("--wait", action="store_true")
+    pc.add_argument("--poll-seconds", type=int, default=20)
+    pc.set_defaults(func=cmd_collect)
+    return p
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
