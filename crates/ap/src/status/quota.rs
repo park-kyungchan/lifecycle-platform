@@ -62,9 +62,6 @@ fn agy_windows(body: &Value) -> Vec<Value> {
                     let window = bucket["window"].as_str()?;
                     let disabled = bucket["disabled"] == true;
                     let remaining = percent(&bucket["remaining_fraction"], 100.0);
-                    if !disabled && remaining.is_none() {
-                        return None;
-                    }
                     let reset = bucket["reset_time"]
                         .as_str()
                         .and_then(epoch)
@@ -145,13 +142,18 @@ fn codex_windows(body: &Value) -> Vec<Value> {
     }
     pools
         .into_iter()
-        .flat_map(|(pool, value)| {
+        .flat_map(|(limit_id, value)| {
             ["primary", "secondary"].into_iter().filter_map(move |key| {
                 let window = &value[key];
-                let remaining = 100.0 - percent(&window["usedPercent"], 1.0)?;
-                Some(json!({"pool":pool, "window":key, "duration_minutes":
+                if !window.is_object() {
+                    return None;
+                }
+                let remaining = percent(&window["usedPercent"], 1.0).map(|used| 100.0 - used);
+                Some(
+                    json!({"pool":"codex", "limit_id":limit_id, "window":key, "duration_minutes":
                     window["windowDurationMins"].as_u64(), "remaining_percent":remaining,
-                    "resets_at":timestamp(&window["resetsAt"])}))
+                    "resets_at":timestamp(&window["resetsAt"])}),
+                )
             })
         })
         .collect()
@@ -1596,5 +1598,103 @@ mod tests {
         // Claude with only seven_day_sonnet + null five_hour has no usable routed window.
         assert_eq!(account_summary(&snapshot, "claude", "/claude-a"), None);
         assert_eq!(account_remaining(&snapshot, "claude", "/claude-a"), None);
+    }
+
+    // spec: specs/ap/status.md#R56
+    // spec: specs/ap/policy.md#R22
+    #[test]
+    fn probe_keeps_missing_or_out_of_range_windows_as_null_and_account_remaining_counts_zero() {
+        let agy_body = json!({"command":{"data":{"groups":[{"name":"Gemini Models","buckets":[
+            {"window":"5h","remaining_fraction":0.99,"reset_time":"2026-12-08T20:00:00Z"},
+            {"window":"weekly","remaining_fraction":1.7,"reset_time":"2026-12-12T00:00:00Z"},
+            {"window":"monthly"}
+        ]}]}}});
+        let agy_w = agy_windows(&agy_body);
+        assert_eq!(agy_w.len(), 3);
+        assert_eq!(agy_w[0]["remaining_percent"], 99.0);
+        assert!(agy_w[1]["remaining_percent"].is_null());
+        assert!(agy_w[2]["remaining_percent"].is_null());
+
+        let codex_body = json!({"rateLimitsByLimitId":{"codex":{
+            "primary":{"usedPercent":1,"windowDurationMins":300,"resetsAt":1796564198},
+            "secondary":{"usedPercent":null,"windowDurationMins":10080,"resetsAt":1796650598}
+        }}});
+        let codex_w = codex_windows(&codex_body);
+        assert_eq!(codex_w.len(), 2);
+        assert_eq!(codex_w[0]["remaining_percent"], 99.0);
+        assert!(codex_w[1]["remaining_percent"].is_null());
+
+        let snapshot = json!({"accounts": [
+            {"runtime": "agy", "account": "/agy-a", "windows": agy_w},
+            {"runtime": "codex", "account": "/codex-a", "windows": codex_w},
+            {"runtime": "claude", "account": "/claude-a", "windows": [
+                {"window": "five_hour", "remaining_percent": 60.0}
+            ]}
+        ]});
+        assert_eq!(account_remaining(&snapshot, "agy", "/agy-a"), Some(0.0));
+        assert_eq!(account_remaining(&snapshot, "codex", "/codex-a"), Some(0.0));
+
+        // Dispatch skips both null-window accounts and picks claude (60% >= 10%).
+        let policy = sample_quota_policy();
+        let cfg = config(&policy).unwrap().unwrap();
+        let requested = SelectedRoute {
+            runtime: "agy".into(),
+            model: "gemini-4-neon-high".into(),
+            effort: "high".into(),
+            accounts: vec!["/agy-a".into()],
+        };
+        let selected = select_route(
+            &policy,
+            &cfg,
+            &snapshot,
+            "implementer",
+            &requested,
+            None,
+            |_| false,
+        );
+        assert_eq!(selected.runtime, "claude");
+        assert_eq!(selected.accounts, vec!["/claude-a"]);
+    }
+
+    // spec: specs/ap/status.md#R56
+    #[test]
+    fn codex_probe_maps_non_codex_limit_id_to_codex_pool_for_routing() {
+        let fallback_body = json!({"rateLimits":{
+            "limitId":"codex_custom",
+            "primary":{"usedPercent":20,"windowDurationMins":300,"resetsAt":1796564198},
+            "secondary":{"usedPercent":30,"windowDurationMins":10080,"resetsAt":1796650598}
+        }});
+        let fallback_w = codex_windows(&fallback_body);
+        assert_eq!(fallback_w.len(), 2);
+        assert_eq!(fallback_w[0]["pool"], "codex");
+        assert_eq!(fallback_w[0]["limit_id"], "codex_custom");
+        assert_eq!(fallback_w[1]["pool"], "codex");
+        assert_eq!(fallback_w[1]["limit_id"], "codex_custom");
+
+        let by_id_body = json!({"rateLimitsByLimitId":{
+            "codex_spark":{
+                "primary":{"usedPercent":10,"windowDurationMins":300},
+                "secondary":{"usedPercent":25,"windowDurationMins":10080}
+            }
+        }});
+        let by_id_w = codex_windows(&by_id_body);
+        assert_eq!(by_id_w[0]["pool"], "codex");
+        assert_eq!(by_id_w[0]["limit_id"], "codex_spark");
+
+        let snapshot = json!({"accounts": [
+            {"runtime": "codex", "account": "/codex-a", "windows": fallback_w},
+            {"runtime": "codex", "account": "/codex-b", "windows": by_id_w}
+        ]});
+        assert_eq!(
+            account_remaining(&snapshot, "codex", "/codex-a"),
+            Some(70.0)
+        );
+        assert_eq!(
+            account_remaining(&snapshot, "codex", "/codex-b"),
+            Some(75.0)
+        );
+
+        // Empty rateLimits produces no windows (status stays unavailable).
+        assert!(codex_windows(&json!({"rateLimits": {}})).is_empty());
     }
 }
