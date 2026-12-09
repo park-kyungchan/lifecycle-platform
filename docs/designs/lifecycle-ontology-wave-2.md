@@ -1,7 +1,7 @@
 # DESIGN: wave 2 of the lifecycle on the Ontology (rows G, W, L)
 
 Design Lead: Opus, session fecd5e16, 2026-12-09, named by request act-rq-cb6311d8 (the user's kickoff word). Intent
-lifecycle-ontology, wave 2, design mode. Entry mode: design_first. Tier: High (schema, security of High acts). Revision 3.
+lifecycle-ontology, wave 2, design mode. Entry mode: design_first. Tier: High (schema, security of High acts). Revision 4.
 This record designs rows G, W and L of section 2.6 of the wave 1 design (`docs/designs/lifecycle-ontology.md`, merged at
 069c0daa); that record stays as merged, and its section 2.2 (system of record, domains, references) holds here unchanged.
 Corpus pinned at lifecycle-corpus 530a5ffb; a citation is `palantir/<path>:a-b`, a docs copy. A statement marked
@@ -11,7 +11,9 @@ and the step lists `suite.json` (synthetic data; the scratch store stays in the 
 `/root/workspace/work/ws-lifecycle-ontology` (`<task>`), outside Git). Revision 1 was attacked once by a reviewer of another model
 family (`<task>/design-review/wave-2/a1.md`, verdict repair: 3 blocking, 5 major, 3 minor); revision 2 answered each
 finding; the same reviewer's round 2 (`a2.md`, verdict repair) judged all eleven repaired or honestly dropped and found one
-blocking and four new findings, which revision 3 answers. Section 8 lists the answers.
+blocking and four new findings, which revision 3 answers. The plan review of revision 3 (round 1, repair) asked the units
+to match section 4, the host `cloud` declared before the ingest, and this record merged first; revision 4 does so. Section
+8 lists the answers.
 
 ## 0. Verified facts (read 2026-12-09 between 11:15Z and 11:43Z; lifecycle-platform 921fdb65, store work@32)
 
@@ -246,12 +248,20 @@ roles keep no grant, since a stage runs in a sandbox with no store (wave 1 secti
 
 ## 4. Units in order
 
+This record and its proof (`docs/designs/lifecycle-ontology-wave-2/`) merge first, through their own pull request with a
+cross-family `ap review` and `ap gate merge`, so that every unit below reads them on `main`.
+
 | Unit | Repository | Class, lane | Write set | Criteria |
 | --- | --- | --- | --- | --- |
-| lo-w2-schema | lifecycle-platform | contract, objective | `ontology/work.schema.json` (version 33 as PROOF.md), `ontology/README.md` (Version 33), `ontology/rehearsal.sh` (the lift with a word, the check with `ended_at`), `specs/ap/roles.md` R2, `specs/ap/request.md` (the refusal `request_grounds_word`), `crates/ap/tests/roles.rs`, `crates/ap/src/unit/drive.rs` and `crates/ap/src/unit/page_review.rs` (the new optional fields of the generated `CloseRun` and `StartUnitReview` left absent), `content/runtime-references/ONTOLOGY-USE.md`, `content/SHA256SUMS` | f9bfeab5, a8d30ae0, f556ff30 |
-| lo-w2-writers | lifecycle-platform | contract, objective, after lo-w2-schema; the Lead declares the host `cloud` before its merge | `crates/ap/src/run.rs`, `crates/ap/src/review.rs`, `crates/ap/src/unit/drive.rs`, `crates/ap/src/unit/page_review.rs`, `crates/ap/src/unit/page_write.rs` (durations, families, the author's run), `crates/ap/src/measure.rs` and `crates/ap/src/measure/**` (end state and seconds of stage records, the checks ingest), `crates/ap/tests/run.rs`, `crates/ap/tests/measure.rs`, `crates/ap/tests/roles.rs`, `crates/ap/tests/review.rs`, `crates/ap/tests/unit_run.rs`, `crates/ap/tests/unit_review.rs`, `crates/ap/tests/unit_write.rs` (`ci/check-spec-trace.py` asks a test for each new requirement), `specs/ap/measure.md`, `specs/ap/run-object.md`, `specs/ap/unit-run.md`, `specs/ap/unit-review.md`, `specs/ap/review.md`, `crates/ap/README.md`, `map.json` | f556ff30 |
+| lo-w2-schema | lifecycle-platform | contract, objective | `ontology/work.schema.json` (version 33: `make_v33.py` of this record's directory over version 32, output sha256 56ea63e4), `ontology/README.md` (Version 33), `ontology/rehearsal.sh` (the lift with a word, the check with `ended_at`), `specs/ap/roles.md` R2, `specs/ap/request.md` (the refusal `request_grounds_word`), `crates/ap/tests/roles.rs`, `crates/ap/src/unit/drive.rs` and `crates/ap/src/unit/page_review.rs` (the new optional fields of the generated `CloseRun` and `StartUnitReview` left absent), `content/runtime-references/ONTOLOGY-USE.md`, `content/SHA256SUMS` | f9bfeab5, a8d30ae0, f556ff30 |
+| lo-w2-declare-cloud | store | effect, objective | one `declare_host` of the host `cloud` (the policy's key), before lo-w2-measure's merge is installed | f556ff30 |
+| lo-w2-writers | lifecycle-platform | contract, objective, after lo-w2-schema | `crates/ap/src/run.rs`, `crates/ap/src/review.rs`, `crates/ap/src/unit/drive.rs`, `crates/ap/src/unit/page_review.rs`, `crates/ap/src/unit/page_write.rs` (durations of `close_run`, families, the author's run), `crates/ap/tests/run.rs`, `crates/ap/tests/review.rs`, `crates/ap/tests/unit_run.rs`, `crates/ap/tests/unit_review.rs`, `crates/ap/tests/unit_write.rs` (`ci/check-spec-trace.py` asks a test for each new requirement), `specs/ap/run-object.md`, `specs/ap/unit-run.md`, `specs/ap/unit-review.md`, `specs/ap/review.md`, `crates/ap/README.md` | f556ff30 |
+| lo-w2-measure | lifecycle-platform | contract, objective, after lo-w2-schema and lo-w2-declare-cloud | `crates/ap/src/measure.rs`, `crates/ap/src/measure/**` (end state and seconds of stage records, the checks ingest), `crates/ap/tests/measure.rs`, `crates/ap/tests/roles.rs`, `specs/ap/measure.md`, `specs/ap/run-object.md`, `crates/ap/README.md`, `map.json` | f556ff30 |
 | lo-w2-skill | lifecycle-platform | contract, objective, after lo-w2-schema | `content/skills/lead/SKILL.md`, `content/skills/lead/references/judging.md` (the owner's word: when, how, the refusal and its way out), `content/SHA256SUMS` | f9bfeab5 |
-| lo-w2-install | host | effect, objective, after the three | install work@33 and `ap` from the merged commits by `ap deliver` with readback; first read of `sql_waste`, `sql_owner_words` and `sql_relevels` | f556ff30 (measure) |
+| lo-w2-install | host | effect, objective, after the four | install work@33 and `ap` from the merged commits by `ap deliver` with readback; first read of `sql_waste`, `sql_owner_words` and `sql_relevels`. The real-use checks (a hold lift under a word, a day of `sql_waste` beside open point 5's reference, `sql_relevels` beside the Git count) are the units' owed uses, not this unit | f556ff30 (measure) |
+
+lo-w2-writers and lo-w2-measure both touch `specs/ap/run-object.md` and `crates/ap/README.md`: the second to merge re-levels
+on the first. lo-w2-skill is disjoint from both.
 
 ## 5. Undo
 
@@ -307,3 +317,12 @@ Round 2 (`a2.md`):
 | 3 abandoned reviews counted; unit-less carried reviews; open point 5 mixes populations | verdict accept or repair only (W4); the unit-less carry stated as an over-count; open point 5 per measure (2.3, 6) |
 | 4 the cursor skips refused lines | the cursor is the earlier of the pass's `--since` and the latest end less one hour; `cloud` declared before the writers' merge (2.3, 4) |
 | 5 a word for a file that is not indexed; section 5; two descriptions | `unknown_artifact` (G7); section 5 names both required parameters; the descriptions corrected in `make_v33.py` |
+
+Plan review, round 1 (review act-rq-b08a7d47, repair):
+
+| Finding | Answer in revision 4 |
+| --- | --- |
+| lo-w2-writers lacked the four test files of section 4 | the unit's write set holds them; the checks ingest moved to its own unit lo-w2-measure |
+| the host `cloud` declared after the writers | unit lo-w2-declare-cloud, a dependency of lo-w2-measure |
+| this record not merged by any unit; the candidate not pinned | merged first through its own pull request (section 4); lo-w2-schema names the output sha256 |
+| real-use checks after install | named as owed uses in lo-w2-install (section 4) |
