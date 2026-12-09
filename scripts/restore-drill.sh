@@ -126,10 +126,12 @@ fi
 
 # 4. Decrypt backup inside /dev/shm.
 if [ -z "$fail_code" ]; then
+  # gpg's own diagnostics (no key material) go to stderr on failure so a failed run names its cause.
   if ! GNUPGHOME="$work_dir/gnupg" gpg --batch --no-tty --quiet --output "$work_dir/work.sqlite" \
-    --decrypt "$work_dir/backup.sqlite.gpg" < /dev/null > /dev/null 2>&1 \
+    --decrypt "$work_dir/backup.sqlite.gpg" < /dev/null > /dev/null 2> "$work_dir/gpg-decrypt.err" \
     || [ ! -s "$work_dir/work.sqlite" ]; then
     fail_code=decrypt_failed
+    tail -n 3 -- "$work_dir/gpg-decrypt.err" | sed 's/^/restore-drill: gpg: /' >&2 || true
   fi
 fi
 
