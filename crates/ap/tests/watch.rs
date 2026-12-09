@@ -1244,10 +1244,20 @@ fn r1_another_argument_is_invalid_usage_and_nothing_is_done() {
 #[test]
 fn r2_a_held_lock_is_watch_busy_with_nothing_done() {
     use std::os::unix::fs::PermissionsExt;
+    struct TestLock(std::fs::File);
+    impl Drop for TestLock {
+        fn drop(&mut self) {
+            let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
+        }
+    }
+    let lock_file = |path: PathBuf| {
+        let f = std::fs::File::create(path).unwrap();
+        rustix::fs::flock(&f, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        TestLock(f)
+    };
     let mut f = F::new();
     std::fs::create_dir_all(&f.dir).unwrap();
-    let held = std::fs::File::create(f.dir.join("pass.lock")).unwrap();
-    rustix::fs::flock(&held, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let held = lock_file(f.dir.join("pass.lock"));
     for words in [&[][..], &["--record-login", "--totp-file", TOTP][..]] {
         let (v, exit) = f.run(words);
         assert_eq!((v, exit), (json!({"status": "watch_busy"}), 0));
@@ -1256,15 +1266,13 @@ fn r2_a_held_lock_is_watch_busy_with_nothing_done() {
     assert!(!f.dir.join("state.json").exists() && !f.dir.join("login.json").exists());
     drop(held);
     // `settings.lock` is independent of `pass.lock`.
-    let pass_held = std::fs::File::create(f.dir.join("pass.lock")).unwrap();
-    rustix::fs::flock(&pass_held, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let pass_held = lock_file(f.dir.join("pass.lock"));
     let (v, exit) = f.run(&["--read-settings"]);
     assert_eq!(exit, 0, "{v}");
     assert!(f.dir.join("settings.json").exists());
     drop(pass_held);
 
-    let settings_held = std::fs::File::create(f.dir.join("settings.lock")).unwrap();
-    rustix::fs::flock(&settings_held, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let settings_held = lock_file(f.dir.join("settings.lock"));
     f.reset();
     let (v, exit) = f.run(&["--read-settings"]);
     assert_eq!((v, exit), (json!({"status": "settings_busy"}), 0));
@@ -1279,16 +1287,14 @@ fn r2_a_held_lock_is_watch_busy_with_nothing_done() {
     drop(settings_held);
 
     // `quota.lock` is independent of `pass.lock` and `settings.lock`.
-    let pass_held = std::fs::File::create(f.dir.join("pass.lock")).unwrap();
-    rustix::fs::flock(&pass_held, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let pass_held = lock_file(f.dir.join("pass.lock"));
     set_policy(&mut f, json!({"accounts": {}}));
     let (v, exit) = f.run(&["--feed-quota"]);
     assert_eq!(exit, 0, "{v}");
     assert_eq!(v["outcome"], "none");
     drop(pass_held);
 
-    let quota_held = std::fs::File::create(f.dir.join("quota.lock")).unwrap();
-    rustix::fs::flock(&quota_held, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let quota_held = lock_file(f.dir.join("quota.lock"));
     f.reset();
     let (v, exit) = f.run(&["--feed-quota"]);
     assert_eq!((v, exit), (json!({"status": "quota_busy"}), 0));
