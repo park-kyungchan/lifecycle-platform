@@ -409,11 +409,15 @@ impl Fake {
             let result = ap::run::execute(&mut f, &r);
             (f, result)
         });
-        let running = Running { t, handle };
         if hold {
-            wait_for("the stage", || running.t.join("bin/door.1").exists());
+            // A stage that ends before its door opens names its answer instead of a bare timeout.
+            wait_for("the stage", || t.join("bin/door.1").exists() || handle.is_finished());
+            if !t.join("bin/door.1").exists() {
+                let (_, result) = handle.join().unwrap();
+                panic!("the stage ended before its door opened: {result:?}");
+            }
         }
-        running
+        Running { t, handle }
     }
     fn run(self, r: Value) -> (Fake, Result<(Value, u8), Failure>) {
         self.start(r, false).finish()
@@ -3699,6 +3703,8 @@ exit 2
     });
     write(&t.join("policy.json"), &policy.to_string(), 0o644);
     write(&t.join("repo/check"), GREEN, 0o755);
+    // Committed, as the other door tests do: an implementer's stage refuses a dirty worktree.
+    base_with(&t, &[]);
     let (door, repo) = (f.door(), f.s("repo"));
     let r = f.request("implementer");
     let running = f.start(r, true);
