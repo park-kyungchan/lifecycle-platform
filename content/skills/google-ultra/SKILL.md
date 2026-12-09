@@ -1,6 +1,6 @@
 ---
 name: google-ultra
-description: Maximize Google Ultra subscription and cloud credits across coding CLIs, Drive MCP, Colab GPUs, and GCS offload while avoiding shared-quota stalls and protecting credentials.
+description: Use Google Ultra and cloud credits (coding CLIs, Drive, Colab GPUs, GCS offload) without shared-quota stalls or credential leaks.
 ---
 
 # Google Ultra
