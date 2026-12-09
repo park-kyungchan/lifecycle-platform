@@ -22,10 +22,18 @@ pub enum SpokeMode {
 }
 
 impl SpokeMode {
-    /// Local PC spokes default to `Intermittent`; always-on VPS spokes default to `Connected`.
+    /// Local PC and on-demand cloud spokes default to `Intermittent`
+    /// (`palantir/docs/apollo/managing-environments/environment-connection-settings.md:37-46`);
+    /// always-on VPS spokes default to `Connected`.
     pub fn default_for_spoke(spoke: &str) -> Self {
         let lower = spoke.to_ascii_lowercase();
-        if lower == "pc" || lower.starts_with("pc-") || lower.starts_with("local-pc") {
+        if lower == "pc"
+            || lower.starts_with("pc-")
+            || lower.starts_with("local-pc")
+            || lower == "cloud"
+            || lower.starts_with("cloud-")
+            || lower.starts_with("gce-")
+        {
             Self::Intermittent
         } else {
             Self::Connected
@@ -483,4 +491,41 @@ pub fn plan_request(bytes: &[u8]) -> (Value, u8) {
         obj.insert("health_gate".to_owned(), rv);
     }
     (out, exit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // spec: specs/ap/deliver.md#R62
+    #[test]
+    fn cloud_spoke_defaults_to_intermittent_and_offline_defers() {
+        assert_eq!(
+            SpokeMode::default_for_spoke("cloud"),
+            SpokeMode::Intermittent
+        );
+        assert_eq!(
+            SpokeMode::default_for_spoke("cloud-gce"),
+            SpokeMode::Intermittent
+        );
+        assert_eq!(
+            SpokeMode::default_for_spoke("gce-checks"),
+            SpokeMode::Intermittent
+        );
+        assert_eq!(SpokeMode::default_for_spoke("vps"), SpokeMode::Connected);
+
+        let body = json!({
+            "product": "ont",
+            "spoke": "cloud",
+            "spoke_reachable": false,
+            "to_commit": "1111111111111111111111111111111111111111"
+        })
+        .to_string();
+        let (out, exit) = plan_request(body.as_bytes());
+        assert_eq!(exit, 0, "{out}");
+        assert_eq!(out["spoke_mode"], "intermittent", "{out}");
+        assert_eq!(out["status"], "deferred", "{out}");
+        assert_eq!(out["defer_reason"], "spoke_intermittent_offline", "{out}");
+        assert_eq!(out["blocking_constraints"], json!([]), "{out}");
+    }
 }

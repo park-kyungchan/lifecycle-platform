@@ -282,6 +282,9 @@ impl World {
             .env("PATH", path)
             .env("AP_POLICY_FILE", self.p("policy.json"))
             .env("AP_CHECKS_LOG", self.p("checks.jsonl"))
+            .env("AP_CLOUD_USAGE_FILE", self.p("cloud-usage.json"))
+            .env("AP_DELIVER_LOCK", self.p("ap-deliver.lock"))
+            .env("AP_ORCHESTRATE_DIR", self.p("orchestrator"))
             .env("HOST_CARGO_LOCK", self.p("build.lock"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", self.p("gitconfig"))
@@ -3176,10 +3179,20 @@ exit 2
     let recs = w.records();
     let cloud_rec = recs.last().unwrap();
     assert_eq!(cloud_rec["host"], "cloud", "{cloud_rec}");
-    assert_eq!(cloud_rec["reason"], Value::Null, "{cloud_rec}");
+    assert_eq!(cloud_rec["reason"], "pc_unreachable", "{cloud_rec}");
     assert_eq!(cloud_rec["pc_cpus"], 12, "{cloud_rec}");
     assert_eq!(cloud_rec["pc_available_mb"], 24576, "{cloud_rec}");
     assert_eq!(cloud_rec["pc_min_wsl_available_mb"], 24576, "{cloud_rec}");
+    // Verify `check_host_switch` orchestrate event was emitted with `{reason, host}`.
+    let orch_state: Value =
+        serde_json::from_str(&fs::read_to_string(w.p("orchestrator/state.json")).unwrap()).unwrap();
+    let ev = &orch_state["inbox"][0];
+    assert_eq!(ev["event_kind"], "check_host_switch", "{orch_state}");
+    assert_eq!(
+        ev["payload"],
+        serde_json::json!({"reason": "pc_unreachable", "host": "cloud"}),
+        "{orch_state}"
+    );
 
     // 3. PC down + light command while build lock is HELD -> heavy! Runs on cloud.
     let holder = hold(&w.p("build.lock"), "30");

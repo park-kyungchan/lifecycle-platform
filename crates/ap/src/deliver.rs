@@ -380,6 +380,11 @@ fn var(env: &[(String, String)], key: &str, default: &str) -> String {
         trimmed.into()
     }
 }
+/// The host deliver lock (`/run/lock/ap-deliver.lock`, or `AP_DELIVER_LOCK`), taken without
+/// waiting; `None` when another caller holds it or it cannot be opened (`specs/ap/deliver.md` R62).
+pub(crate) fn take_deliver_lock(env: &[(String, String)]) -> Option<File> {
+    take(&var(env, "AP_DELIVER_LOCK", "/run/lock/ap-deliver.lock"))
+}
 /// The host lock, taken without waiting; None when another holds it or it cannot be opened.
 fn take(path: &str) -> Option<File> {
     // A child another thread forked while the previous holder's descriptor was open holds that lock's open file

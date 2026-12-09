@@ -5895,3 +5895,120 @@ fn r30_r33_stopped_cloud_is_never_pc_down_or_drift_and_drift_runs_only_when_it_a
     assert_eq!(opened(&v), vec![ka.clone()], "{v}");
     assert_eq!(v["closed"], json!([kc]), "{v}");
 }
+
+// spec: specs/ap/watch.md#R7
+// spec: specs/ap/watch.md#R33
+#[test]
+fn r33_stopped_cloud_vm_preserves_open_drift_cloud_ont_until_fixed() {
+    let cloud_policy = json!({
+        "hosts": {
+            "pc": {"ssh": "apcheck@ap-checks", "work": "/home/apcheck/work/ap-checks", "busy_load": 1.0},
+            "cloud": {
+                "ssh": "apcheck@gce-checks",
+                "work": "/home/apcheck/work/ap-checks",
+                "busy_load": 1.0,
+                "start": {"project": "proj-1", "zone": "asia-northeast3-a", "instance": "gce-checks"}
+            }
+        }
+    });
+    let mut f = F::quiet();
+    set_policy(&mut f, cloud_policy);
+    f.pc_ssh = Ok((255, String::new()));
+
+    // 1. VM runs with stale `ont` -> `drift cloud ont` opens.
+    let bad_sha = sha("stale-cloud-ont\n");
+    f.cloud_ssh = Some(Ok((0, format!("{bad_sha}\n"))));
+    let v = f.pass();
+    let kc = k("drift", "drift cloud ont");
+    assert_eq!(opened(&v), vec![kc.clone()], "{v}");
+    assert_eq!(f.finding(&kc)["state"], "open");
+
+    // 2. VM idle-stops -> `drift cloud` family is unknown, so the open finding survives!
+    f.cloud_ssh = Some(Ok((255, String::new())));
+    f.at(10);
+    let v = f.pass();
+    assert_eq!(drift_state(&v), "ok", "{v}");
+    assert_eq!(
+        v["closed"],
+        json!([]),
+        "stopped VM must not close open drift cloud ont: {v}"
+    );
+    assert_eq!(f.finding(&kc)["state"], "open");
+
+    // 3. VM wakes with matching `ont` digest -> `drift cloud` is known and finding closes.
+    let good_sha = sha("ont-binary\n");
+    f.cloud_ssh = Some(Ok((0, format!("{good_sha}\n"))));
+    f.at(20);
+    let v = f.pass();
+    assert_eq!(v["closed"], json!([kc]), "{v}");
+    assert_eq!(f.finding(&kc)["state"], "closed");
+}
+
+// spec: specs/ap/watch.md#R30
+// spec: specs/ap/door.md#R6
+#[test]
+fn r30_door_cloud_check_never_closes_open_pc_down() {
+    let cloud_policy = json!({
+        "hosts": {
+            "pc": {"ssh": "apcheck@ap-checks", "work": "/home/apcheck/work/ap-checks", "busy_load": 1.0},
+            "cloud": {
+                "ssh": "apcheck@gce-checks",
+                "work": "/home/apcheck/work/ap-checks",
+                "busy_load": 1.0,
+                "start": {"project": "proj-1", "zone": "asia-northeast3-a", "instance": "gce-checks"}
+            }
+        }
+    });
+    let mut f = F::quiet();
+    set_policy(&mut f, cloud_policy);
+    f.pc_ssh = Ok((255, String::new()));
+    f.cloud_ssh = Some(Ok((255, String::new())));
+
+    // 1. Light call fails to reach PC -> `pc down` opens.
+    f.files.insert(
+        "/var/lib/agent-platform/checks.jsonl".into(),
+        format!(
+            "{}\n",
+            json!({"end": utc(BASE - 120), "host": "local", "reason": "pc_unreachable"})
+        )
+        .into_bytes(),
+    );
+    let v = f.pass();
+    let kd = k("host", "pc down");
+    assert_eq!(opened(&v), vec![kd.clone()], "{v}");
+    assert_eq!(f.finding(&kd)["state"], "open");
+
+    // 2. Newer stage whole check runs on cloud via door: door.jsonl has `exit: 0, host: "cloud"`.
+    //    Must NOT count as PC reached and must NOT close `pc down`.
+    f.files.insert(
+        "/var/lib/agent-platform/door.jsonl".into(),
+        format!(
+            "{}\n",
+            json!({"at": utc(BASE - 30), "ms": 5000, "verb": "check", "exit": 0, "reason": null, "host": "cloud"})
+        )
+        .into_bytes(),
+    );
+    f.at(5);
+    let v = f.pass();
+    assert_eq!(
+        v["closed"],
+        json!([]),
+        "door cloud check must not close pc down: {v}"
+    );
+    assert_eq!(f.finding(&kd)["state"], "open");
+
+    // 3. Even when checks.jsonl also has the cloud row with `reason: "pc_unreachable"`, `pc down` stays open.
+    f.files.insert(
+        "/var/lib/agent-platform/checks.jsonl".into(),
+        format!(
+            "{}\n{}\n",
+            json!({"end": utc(BASE - 120), "host": "local", "reason": "pc_unreachable"}),
+            json!({"end": utc(BASE - 25), "host": "cloud", "reason": "pc_unreachable"}),
+        )
+        .into_bytes(),
+    );
+    f.at(10);
+    let v = f.pass();
+    assert_eq!(v["closed"], json!([]), "{v}");
+    assert_eq!(f.finding(&kd)["state"], "open");
+}

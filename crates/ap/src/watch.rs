@@ -136,7 +136,7 @@ pub fn families(detector: &str) -> Vec<String> {
         "accounts" => &["sign-in", "limit"],
         "checks" => &["main red", "dependabot", "settings", "token expiry"],
         "runtimes" => &["cli"],
-        "drift" => &["drift", "inventory"],
+        "drift" => &["drift", "drift cloud", "inventory"],
         _ => &[],
     };
     let mut all: Vec<String> = fixed.iter().map(|f| (*f).to_owned()).collect();

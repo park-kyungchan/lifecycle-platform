@@ -268,6 +268,13 @@ fn hex64(t: &str) -> bool {
 /// R33: read-only SHA-256 drift check of the PC (and optional cloud) checks account's `ont`
 /// binary when the pass's policy reading holds a valid `apcheck@<node>` `ssh` and the host
 /// answers within 15 seconds. Never starts a stopped cloud instance.
+///
+/// The cloud host has its own watch family (`drift cloud`) following Apollo's Intermittent agent
+/// model (`palantir/docs/apollo/managing-environments/environment-connection-settings.md:39-46`):
+/// when the policy is unreadable or the cloud VM does not answer, `drift cloud` is marked unknown
+/// so an open `drift cloud ont` finding persists across stopped-VM gaps rather than flapping with
+/// power state. When `hosts.cloud` is absent from a valid policy, `drift cloud` stays known with
+/// no signal so retired findings close.
 fn pc_ont(
     s: &mut impl System,
     r: &mut Read,
@@ -275,18 +282,37 @@ fn pc_ont(
     k: &str,
 ) -> Result<(), String> {
     let Ok(Some(policy)) = policy else {
+        r.unknown.push("drift cloud".into());
         return Ok(());
     };
-    let Ok(Some(hosts)) = crate::check::all_hosts(policy) else {
-        return Ok(());
+    let hosts = match crate::check::all_hosts(policy) {
+        Ok(Some(h)) => h,
+        Ok(None) => return Ok(()),
+        Err(_) => {
+            r.unknown.push("drift cloud".into());
+            return Ok(());
+        }
     };
-    remote_ont(s, r, k, "pc", "PC", &hosts.pc.ssh, "/pc/bin")?;
+    remote_ont(s, r, k, "pc", "PC", &hosts.pc.ssh, "/pc/bin", None)?;
     if let Some(cloud) = &hosts.cloud {
-        remote_ont(s, r, k, "cloud", "cloud", &cloud.ssh, "/cloud/bin")?;
+        remote_ont(
+            s,
+            r,
+            k,
+            "cloud",
+            "cloud",
+            &cloud.ssh,
+            "/cloud/bin",
+            Some("drift cloud"),
+        )?;
     }
     Ok(())
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "remote_ont parameterizes host label, display, ssh, deliver pointer, and optional unknown family"
+)]
 fn remote_ont(
     s: &mut impl System,
     r: &mut Read,
@@ -295,8 +321,15 @@ fn remote_ont(
     display: &str,
     ssh: &str,
     bin_pointer: &str,
+    unknown_family: Option<&str>,
 ) -> Result<(), String> {
+    let mark_unknown = |r: &mut Read| {
+        if let Some(fam) = unknown_family {
+            r.unknown.push(fam.to_owned());
+        }
+    };
     if !crate::deliver::valid_pc_ssh(ssh) {
+        mark_unknown(r);
         return Ok(());
     }
     let bin = git_bytes(
@@ -332,6 +365,7 @@ fn remote_ont(
             scratch: &scratch,
         },
     ) else {
+        mark_unknown(r);
         return Ok(());
     };
     let answer = out.lines().next().map(str::trim).unwrap_or_default();
@@ -343,6 +377,7 @@ fn remote_ont(
     } else if answer == "NOT_REGULAR" {
         Some("not_regular".to_owned())
     } else {
+        mark_unknown(r);
         return Ok(());
     };
     let local_bytes = s
