@@ -2,7 +2,7 @@
 """The routing suite: given an assignment, does a reader that starts at AGENTS.md of the shared instructions find the
 context the assignment needs? Several samples per case, scored by facts in the answer; no model judges.
 
-  run answers --root DIR --reader R --out DIR [--cases FILE ...] [--samples N] [--jobs N] [--case ID ...] [--deny GLOB ...]
+  run answers --root DIR --reader R --out DIR [--cases FILE ...] [--samples N] [--jobs N] [--case ID ...] [--deny GLOB ...] [--agy-account DIR]
   run score --out DIR [--cases FILE ...] [--record TASK]
   run bars --score SCORE.json [--reader R]
   run gate --baseline SCORE.json --candidate SCORE.json
@@ -33,6 +33,7 @@ SELF = os.path.abspath(__file__)
 REPO_CASES = os.path.join(HERE, "cases.json")
 HOST_DIGESTS = os.path.join(HERE, "host-cases.sha256")
 READER_NAMES = ("claude-sonnet", "claude-haiku", "agy-hydrogen")
+AGY_ACCOUNT = "/root/.agy-template-c"
 TIME_BOUND = 600  # seconds per session: the unit's RuntimeMaxSec
 GRACE = 30  # seconds past the bound after which this program stops waiting for systemd-run
 SLICE = "agents.slice"
@@ -235,22 +236,25 @@ def agy_argv(prompt, root, work, sid):
             "--dangerously-skip-permissions"]
 
 
-def agy_home(home):
-    """A home for one agy run: links to the login token and the instruction pointers, no MCP, hook or skill file."""
-    real = os.path.expanduser("~")
-    os.makedirs(home + "/.gemini/antigravity-cli")
-    os.symlink(real + "/.gemini/antigravity-cli/antigravity-oauth-token", home + "/.gemini/antigravity-cli/antigravity-oauth-token")
+def agy_token(account):
+    return os.path.join(account, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+
+
+def agy_home(home, account=AGY_ACCOUNT):
+    """A home for one agy run: links to the account's login token and the instruction pointers, no MCP, hook or skill file."""
+    os.makedirs(os.path.join(home, ".gemini", "antigravity-cli"))
+    os.symlink(agy_token(account), os.path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"))
     for name in ("AGENTS.md", "GEMINI.md"):
-        os.symlink("/root/.agents/AGENTS.md", home + "/.gemini/" + name)
+        os.symlink("/root/.agents/AGENTS.md", os.path.join(home, ".gemini", name))
 
 
-def claude_state():
+def claude_state(_account=None):
     d = os.environ.get("CLAUDE_CONFIG_DIR")
     return [os.path.abspath(d)] if d else [os.path.expanduser("~/.claude"), os.path.expanduser("~/.claude.json")]
 
 
-def agy_state():
-    return [os.path.expanduser("~/.gemini/antigravity-cli")]
+def agy_state(account=AGY_ACCOUNT):
+    return [os.path.join(account, ".gemini", "antigravity-cli")]
 
 
 # One row per reader: the CLI, its command line, its environment beyond KEEP, the state it writes.
@@ -393,14 +397,14 @@ def started_argv(mark, argv):
 
 
 class Sandbox:
-    def __init__(self, reader, deny_extra):
+    def __init__(self, reader, deny_extra, agy_account=AGY_ACCOUNT):
         self.run = shutil.which("systemd-run")
         self.ctl = shutil.which("systemctl")
         if not self.run or not self.ctl:
             refuse("sandbox_unavailable")
         self.reader = reader
         self.deny_extra = deny_extra
-        self.writable = ["/tmp"] + READERS[reader]["state"]()
+        self.writable = ["/tmp"] + READERS[reader]["state"](agy_account)
 
     def active(self, units):
         """The units of the list that are active now."""
@@ -521,7 +525,7 @@ def run_sample(a, sandbox, case, n, base):
         env["TERM"] = "dumb"
         if row.get("home"):
             home = os.path.join(tmp, "home")
-            row["home"](home)
+            row["home"](home, getattr(a, "agy_account", AGY_ACCOUNT))
             env["HOME"] = home
         prompt = PROMPT.format(situation=case["situation"], root=a.root)
         cli = row["argv"](prompt, a.root, work, sid)
@@ -592,18 +596,25 @@ def cmd_answers(a):
     a.root = os.path.abspath(a.root)
     if not os.path.isfile(os.path.join(a.root, "AGENTS.md")):
         refuse("root_invalid")
+    if not a.agy_account:
+        refuse("usage")
+    a.agy_account = os.path.abspath(os.path.expanduser(a.agy_account))
+    if a.reader == "agy-hydrogen" and not os.path.isfile(agy_token(a.agy_account)):
+        refuse("agy_token_missing")
     cases, digests = load_cases(a.cases)
     if [c for c in a.case if c not in cases]:
         refuse("case_unknown")
     ids = sorted(set(a.case) if a.case else cases)
-    sandbox = Sandbox(a.reader, a.deny)
+    sandbox = Sandbox(a.reader, a.deny, a.agy_account)
     if not shutil.which(READERS[a.reader]["cli"]):
         refuse("cli_missing")
     out = os.path.join(os.path.abspath(a.out), a.reader)
     record = {"samples": a.samples, "cases": ids, "case_files": digests, "suite": sha_file(SELF)}
+    if a.reader == "agy-hydrogen":
+        record["agy_account"] = a.agy_account
     old = read_json(os.path.join(out, "run.json")) if os.path.exists(os.path.join(out, "run.json")) else None
     if os.path.exists(os.path.join(out, "run.json")):
-        if not isinstance(old, dict) or any(old.get(k) != record[k] for k in ("cases", "case_files", "suite")) \
+        if not isinstance(old, dict) or any(old.get(k) != record.get(k) for k in ("cases", "case_files", "suite", "agy_account")) \
                 or not isinstance(old.get("samples"), int) or old["samples"] > a.samples:
             refuse("run_differs")
     todo = [(cases[cid], n) for n in range(1, a.samples + 1) for cid in ids]
@@ -1021,6 +1032,7 @@ def main():
     an.add_argument("--jobs", type=int, default=2)
     an.add_argument("--case", action="append", default=[])
     an.add_argument("--deny", action="append", default=[])
+    an.add_argument("--agy-account", default=AGY_ACCOUNT)
     sc = sub.add_parser("score", allow_abbrev=False)
     sc.add_argument("--out", required=True)
     sc.add_argument("--cases", action="append", default=[])
