@@ -275,33 +275,29 @@ fn extract_prior(
         unit,
     })
 }
-fn find_prior(
+fn pr_packet_reviews(
     s: &mut impl System,
     r: &Value,
     repository: &str,
     number: u64,
-    head: &str,
-) -> Result<PriorReview, Failure> {
-    if let Some(from_id) = r.get("carry_from") {
-        let f = fields(s, r, from_id, "store_review_unreadable", "carry_from")?;
-        return extract_prior(from_id.clone(), &f, repository, number, head);
-    }
-    let eq = |k: &str, v: Value| json!({"eq": [k, v]});
-    let all = vec![eq("kind", json!("packet")), eq("status", json!("closed"))];
+) -> Result<Vec<Value>, Failure> {
+    let all = vec![json!({"eq": ["kind", "packet"]})];
     let (found, _) = objects(s, r, "review", all)?;
-    let best = found
+    Ok(found
         .into_iter()
         .filter(|o| {
-            field(o, "verdict") == "accept"
-                && field(o, "repository")
-                    .as_str()
-                    .is_some_and(|repo| crate::unit::object::same_repository(repo, repository))
+            field(o, "repository")
+                .as_str()
+                .is_some_and(|repo| crate::unit::object::same_repository(repo, repository))
                 && field(o, "pull_request").as_u64() == Some(number)
-                && field(o, "head")
-                    .as_str()
-                    .is_some_and(|h| hex40(h) && h != head)
                 && complete_id(&o["id"])
         })
+        .collect())
+}
+fn newest_closed(reviews: &[Value]) -> Option<&Value> {
+    reviews
+        .iter()
+        .filter(|o| field(o, "status") == "closed")
         .max_by(|a, b| {
             let key = |o: &Value| {
                 (
@@ -310,16 +306,78 @@ fn find_prior(
                 )
             };
             key(a).cmp(&key(b))
-        });
-    let Some(chosen) = best else {
+        })
+}
+fn find_prior(
+    s: &mut impl System,
+    r: &Value,
+    repository: &str,
+    number: u64,
+    head: &str,
+) -> Result<(PriorReview, Vec<Value>), Failure> {
+    if let Some(from_id) = r.get("carry_from") {
+        let f = fields(s, r, from_id, "store_review_unreadable", "carry_from")?;
+        let prior = extract_prior(from_id.clone(), &f, repository, number, head)?;
+        let pr_reviews = pr_packet_reviews(s, r, repository, number)?;
+        let Some(newest) = newest_closed(&pr_reviews) else {
+            return Err(carry_refused(
+                "pull_request",
+                "no_prior_accept",
+                json!({"repository": repository, "pull_request": number}),
+            ));
+        };
+        if field(newest, "verdict") != "accept" {
+            return Err(carry_refused(
+                "pull_request",
+                "latest_review_not_accept",
+                json!({"review": newest["id"], "verdict": field(newest, "verdict")}),
+            ));
+        }
+        return Ok((prior, pr_reviews));
+    }
+    let pr_reviews = pr_packet_reviews(s, r, repository, number)?;
+    let Some(chosen) = newest_closed(&pr_reviews) else {
         return Err(carry_refused(
             "pull_request",
             "no_prior_accept",
             json!({"repository": repository, "pull_request": number}),
         ));
     };
-    let flat = flat_fields(&chosen);
-    extract_prior(chosen["id"].clone(), &flat, repository, number, head)
+    if field(chosen, "verdict") != "accept" {
+        return Err(carry_refused(
+            "pull_request",
+            "latest_review_not_accept",
+            json!({"review": chosen["id"], "verdict": field(chosen, "verdict")}),
+        ));
+    }
+    let flat = flat_fields(chosen);
+    let prior = extract_prior(chosen["id"].clone(), &flat, repository, number, head)?;
+    Ok((prior, pr_reviews))
+}
+fn verify_chain_reviews(pr_reviews: &[Value], chain: &[String]) -> Result<(), Failure> {
+    for o in pr_reviews {
+        let Some(h) = field(o, "head").as_str() else {
+            continue;
+        };
+        if !chain.iter().any(|c| c == h) {
+            continue;
+        }
+        let status = field(o, "status").as_str().unwrap_or("");
+        let verdict = field(o, "verdict").as_str().unwrap_or("");
+        if status == "revoked" || verdict == "repair" {
+            return Err(carry_refused(
+                "head",
+                "chain_review_disqualified",
+                json!({
+                    "review": o["id"],
+                    "head": h,
+                    "status": status,
+                    "verdict": verdict,
+                }),
+            ));
+        }
+    }
+    Ok(())
 }
 fn resolve_base(
     s: &mut impl System,
@@ -375,7 +433,7 @@ fn verify_base_only_merges(
     from_head: &str,
     head: &str,
     base: &str,
-) -> Result<(), Failure> {
+) -> Result<Vec<String>, Failure> {
     if !is_ancestor(s, wt, from_head, head) {
         return Err(carry_refused(
             "head",
@@ -413,6 +471,7 @@ fn verify_base_only_merges(
             json!({"limit": CARRY_MAX_COMMITS}),
         ));
     }
+    let mut chain = Vec::with_capacity(lines.len() + 1);
     let mut expected = head;
     for line in &lines {
         let mut parts = line.split_whitespace();
@@ -430,6 +489,7 @@ fn verify_base_only_merges(
                 json!({"from_head": from_head, "head": head}),
             ));
         }
+        chain.push(commit.to_owned());
         let parents: Vec<&str> = parts.collect();
         if parents.len() < 2 {
             return Err(carry_refused(
@@ -456,7 +516,8 @@ fn verify_base_only_merges(
             json!({"from_head": from_head, "head": head}),
         ));
     }
-    Ok(())
+    chain.push(from_head.to_owned());
+    Ok(chain)
 }
 /// Exact bytes of `git diff --binary --full-index --no-renames <from> <to>` (`specs/ap/unit-run.md` R37).
 fn diff_bytes(s: &mut impl System, wt: &str, from: &str, to: &str) -> Result<Vec<u8>, Failure> {
@@ -553,9 +614,10 @@ fn carry_forward(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
     if p["state"] != "OPEN" || p["headRefOid"] != head {
         return Err(fail("review_head_differs", "head", p["headRefOid"].clone()));
     }
-    let prior = find_prior(s, r, repository, number, head)?;
+    let (prior, pr_reviews) = find_prior(s, r, repository, number, head)?;
     let base_oid = resolve_base(s, &wt, requested_base, p["baseRefName"].as_str())?;
-    verify_base_only_merges(s, &wt, &prior.head, head, &base_oid)?;
+    let chain = verify_base_only_merges(s, &wt, &prior.head, head, &base_oid)?;
+    verify_chain_reviews(&pr_reviews, &chain)?;
     let diff_sha256 = verify_same_diff(s, &wt, &base_oid, &prior.head, head)?;
     let from_key = text(&prior.id, "native_key")?;
     let new_review = if let Some(unit_id) = &prior.unit {

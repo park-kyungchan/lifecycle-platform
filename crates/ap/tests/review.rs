@@ -872,7 +872,7 @@ fn search_reviews(objects: Vec<Value>) -> Step {
         "search",
         json!({
             "object_type": "review",
-            "where": {"all": [{"eq": ["kind", "packet"]}, {"eq": ["status", "closed"]}]},
+            "where": {"all": [{"eq": ["kind", "packet"]}]},
             "limit": 200,
         }),
         json!({
@@ -1548,5 +1548,151 @@ fn carry_forward_refuses_when_origin_base_ref_missing_no_local_fallback() {
     assert_eq!(e.code, "review_carry_refused");
     assert_eq!(e.detail["reason"], "git_failed");
     assert_eq!(e.detail["step"], "resolve_base");
+    s.finish();
+}
+
+// spec: specs/ap/review.md#R1
+#[test]
+fn carry_forward_refuses_newer_repair_verdict() {
+    let repo = TempRepo::new("probe-repair");
+    let prompt_hash = hash(b"Review this head\n");
+    let report_hash = hash(VERDICT);
+
+    repo.git(&["checkout", "--quiet", "-b", "feat/x"]);
+    repo.write("a.txt", "base a\npr change\n");
+    repo.git(&["commit", "--quiet", "-am", "pr change"]);
+    let h1 = repo.rev("HEAD");
+
+    repo.git(&["checkout", "--quiet", "main"]);
+    repo.write("b.txt", "base b\nmain change\n");
+    repo.git(&["commit", "--quiet", "-am", "main moves"]);
+    let b1 = repo.rev("HEAD");
+    repo.set_origin("main", &b1);
+
+    repo.git(&["checkout", "--quiet", "feat/x"]);
+    repo.git(&["merge", "--quiet", "--no-edit", "main"]);
+    let h2 = repo.rev("HEAD");
+
+    let mk = |key: &str, verdict: &str, closed_at: &str| {
+        review_obj(
+            key,
+            json!({
+                "status": "closed",
+                "kind": "packet",
+                "verdict": verdict,
+                "repository": "owner/repo",
+                "pull_request": 12,
+                "head": h1,
+                "model": "reviewer-model",
+                "effort": "high",
+                "prompt": PROMPT,
+                "prompt_sha256": prompt_hash,
+                "report": REPORT,
+                "report_sha256": report_hash,
+                "closed_at": closed_at,
+            }),
+        )
+    };
+    let reviews = vec![
+        mk("rev-h1", "accept", "2026-12-09T08:00:00Z"),
+        mk("rev-h1-again", "repair", "2026-12-09T09:00:00Z"),
+    ];
+    let mut s = Hybrid::new(vec![pr(&h2, "OPEN", "main"), search_reviews(reviews)]);
+    let req = json!({
+        "repository": "owner/repo",
+        "pull_request": 12,
+        "head": h2,
+        "base": b1,
+        "worktree": repo.path_str(),
+        "carry_forward": true,
+    });
+    let e = execute(&mut s, "start", &req).unwrap_err();
+    assert_eq!(e.code, "review_carry_refused");
+    assert_eq!(e.detail["reason"], "latest_review_not_accept");
+    s.finish();
+}
+
+// spec: specs/ap/review.md#R1
+#[test]
+fn carry_forward_refuses_revoked_review_on_chain() {
+    let repo = TempRepo::new("probe-revoked-chain");
+    let prompt_hash = hash(b"Review this head\n");
+    let report_hash = hash(VERDICT);
+
+    repo.git(&["checkout", "--quiet", "-b", "feat/x"]);
+    repo.write("a.txt", "base a\npr change\n");
+    repo.git(&["commit", "--quiet", "-am", "pr change"]);
+    let h1 = repo.rev("HEAD");
+
+    repo.git(&["checkout", "--quiet", "main"]);
+    repo.write("b.txt", "base b\nmain move 1\n");
+    repo.git(&["commit", "--quiet", "-am", "main move 1"]);
+    repo.git(&["checkout", "--quiet", "feat/x"]);
+    repo.git(&["merge", "--quiet", "--no-edit", "main"]);
+    let h2 = repo.rev("HEAD");
+
+    repo.git(&["checkout", "--quiet", "main"]);
+    repo.write("c.txt", "main move 2\n");
+    repo.git(&["add", "c.txt"]);
+    repo.git(&["commit", "--quiet", "-m", "main move 2"]);
+    let b2 = repo.rev("HEAD");
+    repo.set_origin("main", &b2);
+    repo.git(&["checkout", "--quiet", "feat/x"]);
+    repo.git(&["merge", "--quiet", "--no-edit", "main"]);
+    let h3 = repo.rev("HEAD");
+
+    // H1 has an older closed accept; H2's carried review was revoked.
+    // Carrying onto H3 must be refused because H2 on the H1..H3 chain was revoked.
+    let rev_h1 = review_obj(
+        "rev-h1",
+        json!({
+            "status": "closed",
+            "kind": "packet",
+            "verdict": "accept",
+            "repository": "owner/repo",
+            "pull_request": 12,
+            "head": h1,
+            "model": "reviewer-model",
+            "effort": "high",
+            "prompt": PROMPT,
+            "prompt_sha256": prompt_hash,
+            "report": REPORT,
+            "report_sha256": report_hash,
+            "closed_at": "2026-12-09T08:00:00Z",
+        }),
+    );
+    let rev_h2 = review_obj(
+        "rev-h2",
+        json!({
+            "status": "revoked",
+            "kind": "packet",
+            "verdict": "accept",
+            "repository": "owner/repo",
+            "pull_request": 12,
+            "head": h2,
+            "model": "reviewer-model",
+            "effort": "high",
+            "prompt": PROMPT,
+            "prompt_sha256": prompt_hash,
+            "report": REPORT,
+            "report_sha256": report_hash,
+            "closed_at": "2026-12-09T08:30:00Z",
+        }),
+    );
+    let mut s = Hybrid::new(vec![
+        pr(&h3, "OPEN", "main"),
+        search_reviews(vec![rev_h1, rev_h2]),
+    ]);
+    let req = json!({
+        "repository": "owner/repo",
+        "pull_request": 12,
+        "head": h3,
+        "base": b2,
+        "worktree": repo.path_str(),
+        "carry_forward": true,
+    });
+    let e = execute(&mut s, "start", &req).unwrap_err();
+    assert_eq!(e.code, "review_carry_refused");
+    assert_eq!(e.detail["reason"], "chain_review_disqualified");
     s.finish();
 }
