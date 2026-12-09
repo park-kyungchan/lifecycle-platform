@@ -32,6 +32,7 @@ use std::{
 };
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
+static UUID_SEQ: AtomicU32 = AtomicU32::new(1);
 /// 2026-11-19T00:00:00Z.
 const BASE: u64 = 1_795_046_400;
 const TOTP: &str = "/invented/root/.totp-secret";
@@ -145,7 +146,6 @@ type EnvCall = (String, Vec<String>, Vec<String>);
 struct F {
     dir: PathBuf,
     wall: Cell<u64>,
-    uuid: Cell<u32>,
     /// Files `System::read` answers; an absent one is `NotFound`.
     files: BTreeMap<String, Vec<u8>>,
     /// Paths whose read is refused (`PermissionDenied`).
@@ -248,7 +248,6 @@ impl F {
         let mut f = F {
             dir: dir.join("watch"),
             wall: Cell::new(BASE),
-            uuid: Cell::new(0),
             files: BTreeMap::new(),
             unreadable: BTreeSet::new(),
             types: BTreeMap::new(),
@@ -1053,9 +1052,14 @@ impl System for F {
             return Err(ErrorKind::PermissionDenied.into());
         }
         if path == "/proc/sys/kernel/random/uuid" {
-            let n = self.uuid.get() + 1;
-            self.uuid.set(n);
-            return Ok(format!("{n:08x}-1111-2222-3333-444455556666\n").into_bytes());
+            let n = UUID_SEQ.fetch_add(1, Ordering::SeqCst);
+            let pid = std::process::id();
+            return Ok(format!(
+                "{n:08x}-{:04x}-{:04x}-3333-444455556666\n",
+                (pid >> 16) & 0xffff,
+                pid & 0xffff,
+            )
+            .into_bytes());
         }
         let record = |v: &Option<Value>, age: u64| -> std::io::Result<Vec<u8>> {
             let mut v = v.clone().ok_or(ErrorKind::NotFound)?;
@@ -6170,4 +6174,190 @@ fn r39_feed_quota_writes_read_time_on_missing_reset_and_marks_live_null_window_u
         f.credit_pools["quota-codex"]["notes"],
         "unknown: codex/secondary null; resets_at stale"
     );
+}
+
+// spec: specs/ap/watch.md#R25
+// spec: specs/ap/watch.md#R38
+#[test]
+fn r25_r38_gh_read_failure_in_apply_uses_last_good_and_does_not_escalate() {
+    let mut f = F::quiet();
+    let repo = "example-owner/alpha";
+    set_policy(&mut f, json!({"repositories": {repo: {}}}));
+    let drift_answer = json!({
+        "mode": "check",
+        "repositories": [{
+            "repository": repo,
+            "result": "differs",
+            "code": null,
+            "differences": [
+                {"setting": "settings.delete_branch_on_merge", "present": false, "wanted": true}
+            ],
+            "undo": null
+        }]
+    });
+    let gh_failed_answer = json!({
+        "mode": "check",
+        "repositories": [{
+            "repository": repo,
+            "result": "failed",
+            "code": "read_failed",
+            "differences": [],
+            "undo": null
+        }]
+    });
+    let kd = k(
+        "checks",
+        &format!("settings {repo} settings.delete_branch_on_merge"),
+    );
+    let ku = k("checks", "unreadable");
+    let ksr = k("checks", "settings read failed");
+
+    // 1. t=0 min: hourly --read-settings succeeds; settings.json stores `last_good`.
+    f.at(0);
+    f.apply_check = json_reply(false, &drift_answer);
+    let (written, exit) = f.run(&["--read-settings"]);
+    assert_eq!(exit, 0, "{written}");
+    assert_eq!(written["cause"], Value::Null);
+    assert_eq!(written["last_good"]["read_at"], utc(BASE));
+    assert_eq!(written["last_good"]["answer"], drift_answer);
+
+    for m in (5..=55).step_by(5) {
+        f.at(m);
+        let v = f.pass();
+        assert_eq!(v["detectors"]["checks"]["state"], "ok", "at {m} min: {v}");
+    }
+    assert_eq!(f.finding(&kd)["state"], "open");
+
+    // 2. t=60 min: transient gh failure inside github/apply --check -> exit 1 with result "failed".
+    // Must be recorded as cause "failed" and carry forward `last_good` from t=0.
+    f.at(60);
+    f.apply_check = json_reply(false, &gh_failed_answer);
+    let (written, exit) = f.run(&["--read-settings"]);
+    assert_eq!(exit, 0, "{written}");
+    assert_eq!(written["exit"], 1);
+    assert_eq!(written["cause"], "failed");
+    assert_eq!(written["answer"], gh_failed_answer);
+    assert_eq!(written["last_good"]["read_at"], utc(BASE));
+    assert_eq!(written["last_good"]["answer"], drift_answer);
+
+    // All 12 five-minute passes across the hour (t=65..120) stay `ok` with `settings read failed`
+    // at `act` (never incrementing `unreadable.checks` or escalating to `urgent`).
+    for m in (65..=120).step_by(5) {
+        f.at(m);
+        let v = f.pass();
+        assert_eq!(v["detectors"]["checks"]["state"], "ok", "at {m} min: {v}");
+        assert_eq!(f.state()["unreadable"].get("checks"), None);
+        assert_eq!(f.finding(&ksr)["state"], "open");
+        assert_eq!(f.finding(&ksr)["severity"], "act");
+        assert_eq!(f.finding(&kd)["state"], "open");
+        assert!(!f.findings.contains_key(&ku));
+    }
+
+    // 3. t=120 min: next hourly read succeeds -> t=125 closes `settings read failed` and drift.
+    f.at(120);
+    f.apply_check = json_reply(true, &json!({"mode": "check", "repositories": []}));
+    let (written, exit) = f.run(&["--read-settings"]);
+    assert_eq!(exit, 0, "{written}");
+    assert_eq!(written["cause"], Value::Null);
+    assert_eq!(written["last_good"]["read_at"], utc(BASE + 120 * 60));
+
+    f.at(125);
+    let v = f.pass();
+    assert_eq!(v["detectors"]["checks"]["state"], "ok", "{v}");
+    assert_eq!(f.finding(&ksr)["state"], "closed");
+    assert_eq!(f.finding(&kd)["state"], "closed");
+
+    // 4. Two consecutive hourly `result: "failed"` reads age `last_good` past 2h -> unreadable.
+    f.at(180);
+    f.apply_check = json_reply(false, &gh_failed_answer);
+    let (written, exit) = f.run(&["--read-settings"]);
+    assert_eq!(exit, 0, "{written}");
+    assert_eq!(written["cause"], "failed");
+    f.at(185);
+    assert_eq!(f.pass()["detectors"]["checks"]["state"], "ok");
+
+    f.at(240);
+    f.apply_check = json_reply(false, &gh_failed_answer);
+    let (written, exit) = f.run(&["--read-settings"]);
+    assert_eq!(exit, 0, "{written}");
+    assert_eq!(written["cause"], "failed");
+    f.at(245);
+    let v = f.pass();
+    assert_eq!(v["detectors"]["checks"]["state"], "unreadable", "{v}");
+    assert!(
+        f.finding(&ku)["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("settings read failed")
+    );
+}
+
+// spec: specs/ap/watch.md#R39
+#[test]
+fn r39_feed_quota_fixtures_draw_distinct_uuids_for_parallel_probes() {
+    let f1 = F::quiet();
+    let f2 = F::quiet();
+    let u1 = f1.read("/proc/sys/kernel/random/uuid").unwrap();
+    let u2 = f2.read("/proc/sys/kernel/random/uuid").unwrap();
+    assert_ne!(
+        u1, u2,
+        "separate test fixtures must not draw identical UUIDs and collide on /tmp/ap-*-quota-<id>"
+    );
+
+    // Run two full AGY + Codex --feed-quota fixtures concurrently across threads.
+    let run_one = |pct: f64| {
+        let mut f = F::quiet();
+        let work_root = f.dir.parent().unwrap().to_path_buf();
+        let agy_dir = work_root.join("agy-acct");
+        let agy_token = agy_dir.join(".gemini/antigravity-cli/antigravity-oauth-token");
+        std::fs::create_dir_all(agy_token.parent().unwrap()).unwrap();
+        std::fs::write(&agy_token, "synthetic-agy").unwrap();
+
+        let codex_dir = work_root.join("codex-acct");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::write(codex_dir.join("auth.json"), "{\"auth_mode\":\"chatgpt\"}").unwrap();
+
+        set_policy(
+            &mut f,
+            json!({
+                "accounts": {
+                    "agy": [agy_dir.to_string_lossy()],
+                    "codex": [codex_dir.to_string_lossy()]
+                }
+            }),
+        );
+        f.agy_quota = json_reply(
+            true,
+            &json!({
+                "command": {
+                    "data": {
+                        "groups": [{
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {"window": "5h", "remaining_fraction": pct / 100.0, "reset_time": "2026-11-19T05:00:00Z"}
+                            ]
+                        }]
+                    }
+                }
+            }),
+        );
+        f.codex_quota = Some(json!({
+            "rateLimitsByLimitId": {
+                "codex": {
+                    "primary": {"usedPercent": 100.0 - pct, "windowDurationMins": 300, "resetsAt": BASE + 10_800}
+                }
+            }
+        }));
+        let (v, exit) = f.run(&["--feed-quota"]);
+        assert_eq!(exit, 0, "{v}");
+        assert_eq!(f.credit_pools["quota-agy"]["remaining_pct"], pct as i64);
+        assert_eq!(f.credit_pools["quota-codex"]["remaining_pct"], pct as i64);
+    };
+
+    std::thread::scope(|s| {
+        let t1 = s.spawn(|| run_one(70.0));
+        let t2 = s.spawn(|| run_one(80.0));
+        t1.join().unwrap();
+        t2.join().unwrap();
+    });
 }

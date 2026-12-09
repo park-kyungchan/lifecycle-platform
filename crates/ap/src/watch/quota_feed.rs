@@ -13,14 +13,21 @@ const RUNTIMES: [&str; 3] = ["agy", "codex", "claude"];
 const RETIRE_KEY: &str = "agy-ultra-5h";
 const NOTES_MAX: usize = 600;
 
+fn window_label(w: &RoutedWindow) -> String {
+    match (&w.pool, &w.limit_id) {
+        (Some(pool), Some(limit_id)) if limit_id != pool => {
+            format!("{pool}/{limit_id}/{}", w.window)
+        }
+        (Some(pool), _) => format!("{pool}/{}", w.window),
+        (None, _) => w.window.clone(),
+    }
+}
+
 fn format_notes(windows: &[RoutedWindow], reset_unknown: bool) -> String {
     let parts: Vec<String> = windows
         .iter()
         .map(|w| {
-            let label = match &w.pool {
-                Some(pool) => format!("{pool}/{}", w.window),
-                None => w.window.clone(),
-            };
+            let label = window_label(w);
             let pct = match w.remaining_percent {
                 Some(p) => (p.floor() as i64).to_string(),
                 None => "-".to_owned(),
@@ -76,11 +83,7 @@ pub(crate) fn summarize_runtime(
                         .find(|w| w.remaining_percent.is_none())
                 {
                     if first_reason.is_none() {
-                        let label = match &null_win.pool {
-                            Some(pool) => format!("{pool}/{}", null_win.window),
-                            None => null_win.window.clone(),
-                        };
-                        first_reason = Some(format!("{label} null"));
+                        first_reason = Some(format!("{} null", window_label(null_win)));
                     }
                     continue;
                 }
@@ -371,6 +374,7 @@ mod tests {
         let long_windows: Vec<RoutedWindow> = (0..10)
             .map(|i| RoutedWindow {
                 pool: Some("Gemini Models".to_owned()),
+                limit_id: None,
                 window: format!("window-é-{i}-{}", "x".repeat(40)),
                 remaining_percent: Some(50.0),
                 resets_at: Some("2026-12-12T00:00:00Z".to_owned()),
@@ -426,6 +430,7 @@ mod tests {
         let long_windows: Vec<RoutedWindow> = (0..10)
             .map(|i| RoutedWindow {
                 pool: Some("Gemini Models".to_owned()),
+                limit_id: None,
                 window: format!("window-é-{i}-{}", "x".repeat(40)),
                 remaining_percent: Some(50.0),
                 resets_at: None,
@@ -462,6 +467,45 @@ mod tests {
         assert_eq!(
             codex_u["notes"],
             "unknown: codex/secondary null; resets_at stale"
+        );
+    }
+
+    // spec: specs/ap/watch.md#R39
+    #[test]
+    fn plan_feed_includes_distinct_codex_limit_id_in_notes_and_unknown_reason() {
+        let policy = json!({
+            "accounts": {
+                "codex": ["/codex-1"]
+            }
+        });
+        let read_at = "2026-12-08T23:00:00Z";
+        let two_limits = json!({"accounts": [
+            {"runtime": "codex", "account": "/codex-1", "status": "live", "reason": null, "windows": [
+                {"pool": "codex", "limit_id": "codex_a", "window": "primary", "remaining_percent": 90.0, "resets_at": "2026-12-09T00:00:00Z"},
+                {"pool": "codex", "limit_id": "codex_b", "window": "primary", "remaining_percent": 60.0, "resets_at": "2026-12-09T01:00:00Z"}
+            ]}
+        ]});
+        let plan = plan_feed(&policy, &two_limits, None, read_at);
+        let p = &plan.actions[0]["parameters"];
+        assert_eq!(p["remaining_pct"], 60);
+        assert_eq!(
+            p["notes"],
+            "codex/codex_a/primary 90 reset 2026-12-09T00:00:00Z; codex/codex_b/primary 60 reset 2026-12-09T01:00:00Z"
+        );
+
+        let two_limits_null = json!({"accounts": [
+            {"runtime": "codex", "account": "/codex-1", "status": "live", "reason": null, "windows": [
+                {"pool": "codex", "limit_id": "codex_a", "window": "primary", "remaining_percent": 90.0, "resets_at": "2026-12-09T00:00:00Z"},
+                {"pool": "codex", "limit_id": "codex_b", "window": "primary", "remaining_percent": null, "resets_at": null}
+            ]}
+        ]});
+        let plan = plan_feed(&policy, &two_limits_null, None, read_at);
+        let u = &plan.actions[0]["parameters"];
+        assert_eq!(u["remaining_pct"], -1);
+        assert_eq!(u["priority"], 99);
+        assert_eq!(
+            u["notes"],
+            "unknown: codex/codex_b/primary null; resets_at stale"
         );
     }
 }

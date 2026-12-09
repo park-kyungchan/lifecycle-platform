@@ -310,6 +310,12 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
     ExitCode::from(if written.is_ok() { exit } else { 4 })
 }
 
+fn answer_has_failed_repo(ans: &Value) -> bool {
+    ans["repositories"]
+        .as_array()
+        .is_some_and(|repos| repos.iter().any(|entry| entry["result"] == "failed"))
+}
+
 /// Extract the previous good settings answer from an existing `settings.json` (if any).
 fn prior_last_good(bytes: &[u8]) -> Value {
     let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(bytes) else {
@@ -321,7 +327,8 @@ fn prior_last_good(bytes: &[u8]) -> Value {
                 .and_then(Value::as_str)
                 .and_then(epoch)
                 .is_some()
-                && m.get("answer").is_some_and(Value::is_object)
+                && m.get("answer")
+                    .is_some_and(|a| a.is_object() && !answer_has_failed_repo(a))
         })
     };
     if let Some(lg) = obj.get("last_good").filter(|v| valid_good(v)) {
@@ -333,7 +340,9 @@ fn prior_last_good(bytes: &[u8]) -> Value {
             .and_then(Value::as_str)
             .and_then(epoch)
             .is_some()
-        && obj.get("answer").is_some_and(Value::is_object)
+        && obj
+            .get("answer")
+            .is_some_and(|a| a.is_object() && !answer_has_failed_repo(a))
     {
         return json!({
             "read_at": obj["read_at"],
@@ -356,6 +365,9 @@ fn read_settings(s: &mut impl System, dir: &Path) -> (Value, u8) {
                     .ok()
                     .filter(Value::is_object)
                 {
+                    Some(ans) if answer_has_failed_repo(&ans) => {
+                        (json!(code), json!("failed"), ans)
+                    }
                     Some(ans) => (json!(code), Value::Null, ans),
                     None => (json!(code), json!("not_json"), Value::Null),
                 }

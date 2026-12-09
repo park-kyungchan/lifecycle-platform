@@ -140,9 +140,16 @@ fn codex_windows(body: &Value) -> Vec<Value> {
         let pool = &body["rateLimits"];
         pools.push((pool["limitId"].as_str().unwrap_or("codex"), pool));
     }
+    let has_codex_limit = pools.iter().any(|(limit_id, value)| {
+        *limit_id == "codex"
+            && ["primary", "secondary"]
+                .into_iter()
+                .any(|key| value[key].is_object())
+    });
     pools
         .into_iter()
         .flat_map(|(limit_id, value)| {
+            let pool = if has_codex_limit { limit_id } else { "codex" };
             ["primary", "secondary"].into_iter().filter_map(move |key| {
                 let window = &value[key];
                 if !window.is_object() {
@@ -150,7 +157,7 @@ fn codex_windows(body: &Value) -> Vec<Value> {
                 }
                 let remaining = percent(&window["usedPercent"], 1.0).map(|used| 100.0 - used);
                 Some(
-                    json!({"pool":"codex", "limit_id":limit_id, "window":key, "duration_minutes":
+                    json!({"pool":pool, "limit_id":limit_id, "window":key, "duration_minutes":
                     window["windowDurationMins"].as_u64(), "remaining_percent":remaining,
                     "resets_at":timestamp(&window["resetsAt"])}),
                 )
@@ -627,6 +634,7 @@ fn route_accounts(policy: &Value, runtime: &str, model: &str, role: &str) -> Vec
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RoutedWindow {
     pub pool: Option<String>,
+    pub limit_id: Option<String>,
     pub window: String,
     pub remaining_percent: Option<f64>,
     pub resets_at: Option<String>,
@@ -655,7 +663,7 @@ pub(crate) fn account_summary(
     })?;
     let windows = row["windows"].as_array()?;
     let mut routed = Vec::new();
-    let mut best: Option<(f64, Option<String>, String)> = None;
+    let mut best: Option<(f64, Option<String>, Option<String>, String)> = None;
     for w in windows {
         let is_routed = match runtime {
             "agy" => w["pool"].as_str() == Some("Gemini Models"),
@@ -667,6 +675,10 @@ pub(crate) fn account_summary(
             continue;
         }
         let pool = w["pool"].as_str().map(str::to_owned);
+        let limit_id = w["limit_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let window = w["window"].as_str().unwrap_or("-").to_owned();
         let raw_pct = if w["disabled"] == true {
             None
@@ -679,6 +691,7 @@ pub(crate) fn account_summary(
             .map(str::to_owned);
         routed.push(RoutedWindow {
             pool,
+            limit_id: limit_id.clone(),
             window: window.clone(),
             remaining_percent: raw_pct,
             resets_at: resets_at.clone(),
@@ -697,24 +710,31 @@ pub(crate) fn account_summary(
         };
         let beats = match &best {
             None => true,
-            Some((best_pct, best_reset, best_window)) => match pct.total_cmp(best_pct) {
-                std::cmp::Ordering::Less => true,
-                std::cmp::Ordering::Greater => false,
-                std::cmp::Ordering::Equal => {
-                    (resets_at.is_none(), resets_at.as_deref(), window.as_str())
-                        < (
+            Some((best_pct, best_reset, best_limit, best_window)) => {
+                match pct.total_cmp(best_pct) {
+                    std::cmp::Ordering::Less => true,
+                    std::cmp::Ordering::Greater => false,
+                    std::cmp::Ordering::Equal => {
+                        (
+                            resets_at.is_none(),
+                            resets_at.as_deref(),
+                            limit_id.as_deref(),
+                            window.as_str(),
+                        ) < (
                             best_reset.is_none(),
                             best_reset.as_deref(),
+                            best_limit.as_deref(),
                             best_window.as_str(),
                         )
+                    }
                 }
-            },
+            }
         };
         if beats {
-            best = Some((pct, resets_at, window));
+            best = Some((pct, resets_at, limit_id, window));
         }
     }
-    best.map(|(min_pct, resets_at, _)| AccountSummary {
+    best.map(|(min_pct, resets_at, _, _)| AccountSummary {
         min_pct,
         resets_at,
         windows: routed,
@@ -1872,5 +1892,35 @@ mod tests {
 
         // Empty rateLimits produces no windows (status stays unavailable).
         assert!(codex_windows(&json!({"rateLimits": {}})).is_empty());
+    }
+
+    // spec: specs/ap/status.md#R56
+    #[test]
+    fn codex_probe_keeps_other_limit_ids_out_of_codex_pool_when_codex_limit_present() {
+        let body = json!({"rateLimitsByLimitId": {
+            "codex": {
+                "primary": {"usedPercent": 10, "windowDurationMins": 300, "resetsAt": 1796564198}
+            },
+            "codex_other": {
+                "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": 1796564198}
+            }
+        }});
+        let windows = codex_windows(&body);
+        assert_eq!(windows.len(), 2);
+        let codex_w = windows.iter().find(|w| w["limit_id"] == "codex").unwrap();
+        let other_w = windows
+            .iter()
+            .find(|w| w["limit_id"] == "codex_other")
+            .unwrap();
+        assert_eq!(codex_w["pool"], "codex");
+        assert_eq!(other_w["pool"], "codex_other");
+
+        let snapshot = json!({"accounts": [
+            {"runtime": "codex", "account": "/codex-a", "windows": windows}
+        ]});
+        assert_eq!(
+            account_remaining(&snapshot, "codex", "/codex-a"),
+            Some(90.0)
+        );
     }
 }
