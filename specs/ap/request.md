@@ -52,7 +52,7 @@ The answer of `list`: `{"requests":[{"request","topic","kind","said_at","words_v
 
 Codes of `ap` itself: `usage`, `invalid_input`, `input_too_large`, `words_not_found`, `words_ambiguous`, `words_not_utf8`, `words_empty`, `unknown_intent`, `intent_closed`, `route_unknown`, `readback_differs`, `store_answer_unreadable`, `store_answer_unqualified`, `process_failed`.
 
-A refusal of the store passes on the store's code, such as `said_in_the_future`, `request_not_current`, `request_confirms_an_intent`, `intent_closed`, `unknown_subject`, `invalid_parameter`, `request_id_reused` or `store_busy`.
+A refusal of the store passes on the store's code, such as `said_in_the_future`, `request_not_current`, `request_confirms_an_intent`, `request_grounds_word` (when a supersede names a request that grounds a live `owner_word`), `intent_closed`, `unknown_subject`, `invalid_parameter`, `request_id_reused` or `store_busy`.
 
 ## Not included
 

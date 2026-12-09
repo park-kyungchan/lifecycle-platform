@@ -41,7 +41,7 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
 #[test]
 fn grants_hold_the_roles_of_the_table() {
     let s = schema();
-    assert_eq!(s["version"], 32);
+    assert_eq!(s["version"], 33);
     let grants = s["grants"].as_array().unwrap();
     assert_eq!(grants.len(), 11);
     // The grant without a role: the reads and derivations of all kept OTs, no actions or functions.
@@ -103,10 +103,13 @@ fn grants_hold_the_roles_of_the_table() {
     for gate in [
         "approve_unit",
         "complete_unit",
+        "grant_owner_word",
         "record_principle",
+        "revoke_owner_word",
         "name_design",
         "mark_plan_reviewed",
         "mark_design_reviewed",
+        "use_owner_word",
     ] {
         let owners: Vec<&str> = held
             .iter()
@@ -128,6 +131,8 @@ fn grants_hold_the_roles_of_the_table() {
     assert_eq!(
         strings(&held["deliver"]["functions"]),
         [
+            "cost",
+            "share",
             "sql_check_host",
             "sql_merge_clearance",
             "sql_release_plans",
@@ -151,6 +156,8 @@ fn grants_hold_the_roles_of_the_table() {
     assert_eq!(
         strings(&held["watch"]["functions"]),
         [
+            "cost",
+            "share",
             "sql_check_host",
             "sql_merge_clearance",
             "sql_open_sessions",
@@ -163,6 +170,8 @@ fn grants_hold_the_roles_of_the_table() {
     assert_eq!(
         strings(&held["dispatch"]["functions"]),
         [
+            "cost",
+            "share",
             "sql_check_host",
             "sql_merge_clearance",
             "sql_open_sessions",
@@ -193,16 +202,34 @@ fn grants_hold_the_roles_of_the_table() {
         assert!(dispatch_actions.contains(&a.to_owned()), "{a}");
     }
     assert_eq!(
+        held["measure"]["actions"],
+        json!([
+            "close_finding",
+            "extend_session",
+            "measure_run",
+            "open_finding",
+            "record_check_run",
+            "record_eval_run",
+            "record_session",
+            "reopen_finding",
+            "see_finding_again",
+            "upsert_credit_pool"
+        ])
+    );
+    assert_eq!(
         strings(&held["measure"]["functions"]),
         [
             "cost",
             "flow",
+            "share",
             "sql_cost_by_role",
             "sql_merge_clearance",
+            "sql_relevels",
             "sql_route_model",
             "sql_stop_disposition",
             "sql_unit_trace",
             "sql_units_owing_use",
+            "sql_waste",
             "sql_work_brief"
         ]
     );

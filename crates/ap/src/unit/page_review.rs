@@ -1061,12 +1061,15 @@ fn look_at(
     let prompt = prompt.to_string_lossy().into_owned();
     // ONE validate of the start names the review's key before anything is written (R10, R11).
     let action = actions::StartUnitReview {
+        author_family: None,
+        author_run: None,
         // The commit the look judged the page at: the clone's `origin/main` after the fetch of R6, the
         // one the text names and the checks of R23 ran at; none for a plan or a unit without one.
         base: copy
             .as_ref()
             .map(|(_, commit)| values::CommitOrDigest(commit.clone())),
         effort,
+        family: None,
         head: values::CommitOrDigest(head.clone()),
         intent: (!look.page).then(|| Id::new(look.key)),
         kind: look.review_kind(),
@@ -1079,6 +1082,7 @@ fn look_at(
             round,
             <actions::StartUnitReview as work::Action>::NAME,
         )?),
+        runtime: None,
         unit: look.page.then(|| Id::new(look.key)),
     };
     let rid = format!("{}-start", look.rid);
@@ -1555,6 +1559,7 @@ fn close_run(
     let action = actions::CloseRun {
         cache_read_tokens: None,
         cache_write_tokens: None,
+        duration_seconds: None,
         input_tokens: None,
         limit: None,
         output_tokens: None,
