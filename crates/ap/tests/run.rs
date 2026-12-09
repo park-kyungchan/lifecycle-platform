@@ -14405,12 +14405,12 @@ fn agy_not_found_404_resumes_once_and_finishes_ok() {
         "Continue the task from where you stopped; your edits are in the worktree\nOriginal prompt: {}",
         f.p("prompt.md")
     );
-    assert_eq!(
-        f.after_unit(1),
-        f.agy_cli(&want_prompt, "5400s", Some(sid))
-    );
+    assert_eq!(f.after_unit(1), f.agy_cli(&want_prompt, "5400s", Some(sid)));
     assert_eq!(f.text("bin/prompt.2"), want_prompt);
-    assert_eq!(std::fs::read(f.p("ok404.md")).unwrap(), b"finished after resume\n");
+    assert_eq!(
+        std::fs::read(f.p("ok404.md")).unwrap(),
+        b"finished after resume\n"
+    );
     assert_eq!(v["answer"]["path"], f.p("ok404.md"));
     assert_eq!(v["tokens"]["input"], json!(17303));
     assert_eq!(v["tokens"]["output"], json!(162));
