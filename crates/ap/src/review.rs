@@ -327,20 +327,6 @@ fn resolve_base(
     requested: Option<&str>,
     base_ref_name: Option<&str>,
 ) -> Result<String, Failure> {
-    if let Some(base) = requested {
-        let spec = format!("{base}^{{commit}}");
-        let resolved = git(s, wt, &["rev-parse", "--verify", "--quiet", &spec])
-            .map_err(|_| carry_refused("base", "git_failed", json!({"step": "resolve_base"})))?;
-        let oid = resolved.trim();
-        if hex40(oid) {
-            return Ok(oid.to_owned());
-        }
-        return Err(carry_refused(
-            "base",
-            "git_failed",
-            json!({"step": "resolve_base"}),
-        ));
-    }
     let Some(branch) = base_ref_name.filter(|b| !b.is_empty()) else {
         return Err(carry_refused(
             "base",
@@ -348,22 +334,32 @@ fn resolve_base(
             json!({"step": "base_ref_missing"}),
         ));
     };
-    for spec in [
-        format!("refs/remotes/origin/{branch}^{{commit}}"),
-        format!("{branch}^{{commit}}"),
-    ] {
-        if let Ok(resolved) = git(s, wt, &["rev-parse", "--verify", "--quiet", &spec]) {
-            let oid = resolved.trim();
-            if hex40(oid) {
-                return Ok(oid.to_owned());
-            }
-        }
+    let spec = format!("refs/remotes/origin/{branch}^{{commit}}");
+    let resolved = git(s, wt, &["rev-parse", "--verify", "--quiet", &spec]).map_err(|_| {
+        carry_refused(
+            "base",
+            "git_failed",
+            json!({"step": "resolve_base", "branch": branch}),
+        )
+    })?;
+    let oid = resolved.trim();
+    if !hex40(oid) {
+        return Err(carry_refused(
+            "base",
+            "git_failed",
+            json!({"step": "resolve_base", "branch": branch}),
+        ));
     }
-    Err(carry_refused(
-        "base",
-        "git_failed",
-        json!({"step": "resolve_base", "branch": branch}),
-    ))
+    if let Some(base) = requested
+        && base != oid
+    {
+        return Err(carry_refused(
+            "base",
+            "base_mismatch",
+            json!({"requested": base, "origin_base": oid, "branch": branch}),
+        ));
+    }
+    Ok(oid.to_owned())
 }
 fn is_ancestor(s: &mut impl System, wt: &str, ancestor: &str, descendant: &str) -> bool {
     git(
