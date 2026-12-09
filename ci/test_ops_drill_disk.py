@@ -476,7 +476,9 @@ exec "{self.gpg_bin}" "$@"
         sha = sha256_file(db)
         self.encrypt_to_remote(db, f"work-20261209T030000Z-{sha[:12]}.sqlite.gpg")
 
-        shm_base_a = Path(tempfile.mkdtemp(prefix="drlshma.", dir="/dev/shm"))
+        # Same path length as setUp's base ("drlshm."): GnuPG 2.4.8 (CI's ubuntu-latest) answers
+        # "Bad secret key" for some GNUPGHOME path lengths (40-52 and 55 fail; 30-39, 53, 54 pass).
+        shm_base_a = Path(tempfile.mkdtemp(prefix="drlshn.", dir="/dev/shm"))
         os.chmod(shm_base_a, 0o700)
         ready_file = self.tmp / "drill_a_ready.txt"
         release_file = self.tmp / "drill_a_release.txt"
@@ -485,7 +487,7 @@ exec "{self.gpg_bin}" "$@"
             f"""#!/usr/bin/env bash
 if [ -n "${{TEST_DECRYPT_GATE:-}}" ]; then
   for arg in "$@"; do
-    if [ "$arg" = "--import" ]; then
+    if [ "$arg" = "--decrypt" ]; then
       printf '%s\\n' "${{GNUPGHOME:-}}" > "$TEST_DECRYPT_READY"
       for _ in $(seq 1 300); do
         [ -f "$TEST_DECRYPT_RELEASE" ] && break
@@ -530,7 +532,7 @@ exec "{self.gpg_bin}" "$@"
                     self.fail(f"drill A exited early: rc={proc_a.returncode} out={out_a} err={err_a}")
                 time.sleep(0.05)
             else:
-                self.fail("timed out waiting for drill A to reach its key import")
+                self.fail("timed out waiting for drill A to reach decryption stage")
 
             work_a = Path(ready_file.read_text(encoding="utf-8").strip()).parent
             self.assertEqual(work_a.parent, shm_base_a)
