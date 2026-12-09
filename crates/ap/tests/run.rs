@@ -7068,6 +7068,7 @@ fn engine_run_object_r16_run_leaves_what_ap_run_wrote_after_a_measure_pass() {
         .env("PATH", &bin)
         .env("HOME", f.p("measure-home"))
         .env("AP_DOOR_LOG", f.p("measure-door.jsonl"))
+        .env("AP_CHECKS_LOG", f.p("measure-checks.jsonl"))
         .output()
         .unwrap();
     let line: Value = serde_json::from_slice(&out.stdout)

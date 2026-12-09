@@ -92,7 +92,7 @@ const LEVELS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 /// The unit's own bound runs this long past the request's: `ap run` stops the unit first, and the
 /// bound still ends it when `ap run` is gone.
 const GRACE: u64 = 10;
-const MAX_TIMEOUT: u64 = 86_400;
+pub(crate) const MAX_TIMEOUT: u64 = 86_400;
 /// The Bash tool's default and maximum time limit, in milliseconds: a check of 40 minutes runs in
 /// the foreground of one call.
 const BASH_MS: &str = "2700000";
