@@ -3,7 +3,7 @@
 //! `engineering` is matched to the store's runs, recorded when it has none, extended when it grew, and measured by
 //! UTC day. Nothing is written but the three actions; no path, cwd, text or input leaves this file but a run's
 //! `record`.
-use super::count::{Counts, of_tool, refusals};
+use super::count::{Counts, DomainClis, of_tool_with, policy_domain_clis, refusals};
 use crate::host::{Failure, System, error, id};
 use crate::store::{self, Actor};
 use crate::watch::{epoch, utc};
@@ -22,7 +22,7 @@ use std::{
 /// The default mtime+size cache of parsed session JSONL summaries (used when `--store` is unset or
 /// `AP_SESSIONS_CACHE` names a path). Holds only numeric/metadata aggregates, never message text or tool inputs.
 const DEFAULT_CACHE: &str = "/var/lib/agent-platform/measure/sessions-cache.json";
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 
 /// The prices `ap` was built with (R2).
 const PRICES: &str = include_str!("../../../../evals/prices.tsv");
@@ -509,6 +509,8 @@ struct CachedFile {
     #[serde(default)]
     since: String,
     #[serde(default)]
+    domain_clis_sha256: String,
+    #[serde(default)]
     starts: BTreeMap<String, String>,
     #[serde(default)]
     first_cwds: BTreeMap<String, (String, String)>,
@@ -550,7 +552,14 @@ fn text_of(content: &Value) -> String {
     }
 }
 impl Read {
-    fn line(&mut self, o: &serde_json::Map<String, Value>, account: &str, old: bool, since: &str) {
+    fn line(
+        &mut self,
+        o: &serde_json::Map<String, Value>,
+        account: &str,
+        old: bool,
+        since: &str,
+        domain_clis: &DomainClis,
+    ) {
         let sid = o
             .get("sessionId")
             .and_then(Value::as_str)
@@ -647,7 +656,7 @@ impl Read {
                         continue;
                     }
                     let counts = if day_ok {
-                        of_tool(name, &b["input"])
+                        of_tool_with(name, &b["input"], domain_clis)
                     } else {
                         Counts::default()
                     };
@@ -770,6 +779,7 @@ impl Read {
         size: u64,
         full: bool,
         since: &str,
+        domain_clis_sha256: &str,
     ) -> CachedFile {
         CachedFile {
             mtime_sec,
@@ -781,6 +791,7 @@ impl Read {
             } else {
                 String::new()
             },
+            domain_clis_sha256: domain_clis_sha256.to_owned(),
             starts: self.start.clone(),
             first_cwds: self.first_cwd.clone(),
             accounts: self.account.clone(),
@@ -862,6 +873,8 @@ fn read_sessions(
     since_epoch: u64,
     since: &str,
     cache_file: Option<&Path>,
+    domain_clis: &DomainClis,
+    domain_clis_sha256: &str,
 ) -> Read {
     let mut r = Read::default();
     let prev = load_cache(cache_file);
@@ -886,6 +899,7 @@ fn read_sessions(
             && hit.mtime_sec == mtime_sec
             && hit.mtime_nsec == mtime_nsec
             && hit.size == size
+            && hit.domain_clis_sha256 == domain_clis_sha256
             && (old || (hit.full && hit.since == since))
         {
             r.merge_cached(hit, !old);
@@ -914,12 +928,12 @@ fn read_sessions(
         } else {
             for raw in String::from_utf8_lossy(&bytes).lines() {
                 match serde_json::from_str::<Value>(raw) {
-                    Ok(Value::Object(o)) => one.line(&o, account, false, since),
+                    Ok(Value::Object(o)) => one.line(&o, account, false, since, domain_clis),
                     _ => one.unreadable += 1,
                 }
             }
         }
-        let entry = one.to_cached(mtime_sec, mtime_nsec, size, !old, since);
+        let entry = one.to_cached(mtime_sec, mtime_nsec, size, !old, since, domain_clis_sha256);
         r.merge_cached(&entry, !old);
         r.files += 1;
         if cache_file.is_some() {
@@ -1033,6 +1047,7 @@ fn micros(model: Option<&str>, tok: &[u64; KINDS], rates: &Rates) -> i64 {
 
 struct Pass<'a> {
     o: &'a Options,
+    include_academy: bool,
     read: Read,
     stages: Vec<Stage>,
     by_session: BTreeMap<String, Vec<usize>>,
@@ -1047,15 +1062,16 @@ impl Pass<'_> {
             .get(session)
             .map_or_else(|| fallback.to_owned(), |(_, c)| c.clone())
     }
-    /// The key of the run of a line of `session` at `ts` when it is of route `engineering` (R5), its run made
-    /// when absent; a run of another route is noted in `skipped_route` and has none.
+    /// The key of the run of a line of `session` at `ts` when its route is recorded (`engineering`,
+    /// or `lesson` with `AP_MEASURE_INCLUDE_ACADEMY=1`, R5), its run made when absent; a run of
+    /// another route is noted in `skipped_route` and has none.
     fn key_of(&mut self, session: &str, ts: &str, fallback_cwd: &str) -> Option<Key> {
         let cwd = self.cwd(session, fallback_cwd);
         let stage = self.by_session.get(session).map(|ss| {
             let at = ss.partition_point(|i| self.stages[*i].start.as_str() <= ts);
             ss[at.saturating_sub(1)]
         });
-        let (key, role, route) = match stage {
+        let (key, mut role, route) = match stage {
             Some(i) => {
                 let st = &self.stages[i];
                 (
@@ -1070,9 +1086,13 @@ impl Pass<'_> {
                 route_of(&cwd, self.o, None),
             ),
         };
-        if route != "engineering" {
+        let accepted = route == "engineering" || (self.include_academy && route == "lesson");
+        if !accepted {
             self.skipped_route.insert(key);
             return None;
+        }
+        if route == "lesson" {
+            role = "lesson".to_owned();
         }
         let account = self.read.account.get(session).cloned().unwrap_or_default();
         self.runs.entry(key.clone()).or_insert_with(|| Run {
@@ -1101,7 +1121,7 @@ impl Pass<'_> {
 
 /// Assigns messages, calls and refusals to their runs, plus direct `.run.json` stage summaries for
 /// `agy`, `codex`, and any completed `claude` stage run without a local JSONL transcript.
-fn assemble(o: &Options, read: Read, stages: Vec<Stage>) -> Pass<'_> {
+fn assemble(o: &Options, include_academy: bool, read: Read, stages: Vec<Stage>) -> Pass<'_> {
     let mut by_session: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut order: Vec<usize> = (0..stages.len()).collect();
     order.sort_by(|a, b| stages[*a].start.cmp(&stages[*b].start));
@@ -1127,6 +1147,7 @@ fn assemble(o: &Options, read: Read, stages: Vec<Stage>) -> Pass<'_> {
     }
     let mut p = Pass {
         o,
+        include_academy,
         read,
         stages,
         by_session,
@@ -1231,10 +1252,16 @@ fn assemble(o: &Options, read: Read, stages: Vec<Stage>) -> Pass<'_> {
             continue;
         }
         let route = route_of(&st.cwd, o, Some(st));
-        if route != "engineering" {
+        let accepted = route == "engineering" || (include_academy && route == "lesson");
+        if !accepted {
             p.skipped_route.insert(key);
             continue;
         }
+        let role = if route == "lesson" {
+            "lesson".to_owned()
+        } else {
+            st.role.clone()
+        };
         let ts = if st.end.len() >= 10 {
             st.end.as_str()
         } else if st.start.len() >= 10 {
@@ -1277,7 +1304,7 @@ fn assemble(o: &Options, read: Read, stages: Vec<Stage>) -> Pass<'_> {
         let run = p.runs.entry(key).or_insert_with(|| Run {
             runtime: st.runtime.clone(),
             session: session.clone(),
-            role: st.role.clone(),
+            role: role.clone(),
             cwd: st.cwd.clone(),
             account: st.account.clone(),
             stage_read: true,
@@ -1285,7 +1312,7 @@ fn assemble(o: &Options, read: Read, stages: Vec<Stage>) -> Pass<'_> {
         });
         run.runtime = st.runtime.clone();
         run.session = session;
-        run.role = st.role.clone();
+        run.role = role;
         if run.cwd.is_empty() {
             run.cwd = st.cwd.clone();
         }
@@ -1393,6 +1420,36 @@ struct Tally {
     failed: BTreeMap<String, u64>,
 }
 
+/// Reads `measure.domain_clis` once through the existing policy reader. On an unreadable policy
+/// file or a malformed member, logs one line to stderr and returns empty rules with the digest of
+/// the empty string so the pass continues.
+fn load_domain_clis(s: &impl System) -> (DomainClis, String) {
+    let empty_digest = || crate::host::digest(b"");
+    let root = match crate::work::policy(s) {
+        Ok(Some(v)) => v,
+        Ok(None) => return (DomainClis::new(), empty_digest()),
+        Err(f) => {
+            let detail = f.detail.as_str().unwrap_or(f.code);
+            let _ = writeln!(std::io::stderr(), "measure: policy_invalid: {detail}");
+            return (DomainClis::new(), empty_digest());
+        }
+    };
+    match policy_domain_clis(&root) {
+        Ok(clis) => {
+            let digest = match root.get("measure").and_then(|m| m.get("domain_clis")) {
+                Some(v) => crate::host::digest(v.to_string().as_bytes()),
+                None => empty_digest(),
+            };
+            (clis, digest)
+        }
+        Err(f) => {
+            let detail = f.detail.as_str().unwrap_or(f.code);
+            let _ = writeln!(std::io::stderr(), "measure: policy_invalid: {detail}");
+            (DomainClis::new(), empty_digest())
+        }
+    }
+}
+
 /// The pass (R2 to R8): the answer line and its exit status.
 pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8), Failure> {
     let o = options(s, argv)?;
@@ -1407,14 +1464,22 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
     let intents = store::search_every_where(s, st, "intent", None, store::PAGE)?.0;
     let include_academy = variable(s, "AP_MEASURE_INCLUDE_ACADEMY")
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let (domain_clis, domain_clis_sha256) = load_domain_clis(s);
     let walked = session_files(&o.accounts, include_academy);
     let mut skipped = walked.skipped;
     let stages = read_stages(&o.work_root, &o.stage_dirs, include_academy, &mut skipped);
     let cache_file = cache_path(s, &o);
-    let read = read_sessions(&walked.files, since_epoch, &o.since, cache_file.as_deref());
+    let read = read_sessions(
+        &walked.files,
+        since_epoch,
+        &o.since,
+        cache_file.as_deref(),
+        &domain_clis,
+        &domain_clis_sha256,
+    );
     let (files, cached, unreadable) = (read.files, read.cached, read.unreadable);
     let stage_paths: BTreeSet<String> = stages.iter().map(|s| s.path.clone()).collect();
-    let mut p = assemble(&o, read, stages);
+    let mut p = assemble(&o, include_academy, read, stages);
     let doors = door_lines(s, &o.since);
     // The store's runs by the key of the pass: `record` first, then the session of a run of state `session`.
     let mut by_key: BTreeMap<Key, (String, Value)> = BTreeMap::new();

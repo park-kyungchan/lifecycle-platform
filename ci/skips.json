@@ -15,5 +15,6 @@
   {"id": "run-systemd", "file": "crates/ap/tests/run.rs", "covers": ["crates/ap/src/run.rs", "crates/ap/src/policy.rs"], "runs_on": "vps", "how": "cargo test --locked -p ap --test run policy_the_built_binary_reads_the_file_the_variable_names"},
   {"id": "help-dev-full", "file": "crates/ap/tests/help.rs", "covers": ["crates/ap/src/main.rs"], "runs_on": "vps", "how": "cargo test --locked -p ap --test help verbs_r5_an_answer_that_cannot_be_written_exits_4"},
   {"id": "door-pc", "file": "crates/ap/tests/door.rs", "covers": ["crates/ap/src/door.rs", "crates/ap/tests/door.rs"], "runs_on": "vps", "how": "cargo test --locked -p ap --test door"},
-  {"id": "work-systemd", "file": "crates/ap/tests/work.rs", "covers": ["crates/ap/src/work.rs", "crates/ap/tests/work.rs"], "runs_on": "vps", "how": "cargo test --locked -p ap --test work -- --exact r19_the_only_effects_and_no_call_of_a_test_reaches_the_real_service_manager"}
+  {"id": "work-systemd", "file": "crates/ap/tests/work.rs", "covers": ["crates/ap/src/work.rs", "crates/ap/tests/work.rs"], "runs_on": "vps", "how": "cargo test --locked -p ap --test work -- --exact r19_the_only_effects_and_no_call_of_a_test_reaches_the_real_service_manager"},
+  {"id": "citations-corpus", "file": "ci/check-citations.py", "covers": ["docs/designs/**", "specs/**", "ci/check-citations.py", "ci/corpus-pin.txt"], "runs_on": "vps", "how": "python3 -I -B ci/check-citations.py"}
 ]}
