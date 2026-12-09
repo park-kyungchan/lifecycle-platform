@@ -13,14 +13,21 @@ const RUNTIMES: [&str; 3] = ["agy", "codex", "claude"];
 const RETIRE_KEY: &str = "agy-ultra-5h";
 const NOTES_MAX: usize = 600;
 
-fn format_notes(windows: &[RoutedWindow]) -> String {
+fn window_label(w: &RoutedWindow) -> String {
+    match (&w.pool, &w.limit_id) {
+        (Some(pool), Some(limit_id)) if limit_id != pool => {
+            format!("{pool}/{limit_id}/{}", w.window)
+        }
+        (Some(pool), _) => format!("{pool}/{}", w.window),
+        (None, _) => w.window.clone(),
+    }
+}
+
+fn format_notes(windows: &[RoutedWindow], reset_unknown: bool) -> String {
     let parts: Vec<String> = windows
         .iter()
         .map(|w| {
-            let label = match &w.pool {
-                Some(pool) => format!("{pool}/{}", w.window),
-                None => w.window.clone(),
-            };
+            let label = window_label(w);
             let pct = match w.remaining_percent {
                 Some(p) => (p.floor() as i64).to_string(),
                 None => "-".to_owned(),
@@ -29,10 +36,26 @@ fn format_notes(windows: &[RoutedWindow]) -> String {
             format!("{label} {pct} reset {reset}")
         })
         .collect();
-    cut(&parts.join("; "), NOTES_MAX)
+    let text = parts.join("; ");
+    if reset_unknown {
+        const SUFFIX: &str = "; reset unknown";
+        let prefix = cut(&text, NOTES_MAX - SUFFIX.len());
+        if prefix.is_empty() {
+            "reset unknown".to_owned()
+        } else {
+            format!("{prefix}{SUFFIX}")
+        }
+    } else {
+        cut(&text, NOTES_MAX)
+    }
 }
 
-pub(crate) fn summarize_runtime(policy: &Value, snapshot: &Value, runtime: &str) -> Option<Value> {
+pub(crate) fn summarize_runtime(
+    policy: &Value,
+    snapshot: &Value,
+    runtime: &str,
+    read_at: &str,
+) -> Option<Value> {
     let accounts = quota::policy_runtime_accounts(policy, runtime);
     if accounts.is_empty() {
         return None;
@@ -53,6 +76,17 @@ pub(crate) fn summarize_runtime(policy: &Value, snapshot: &Value, runtime: &str)
         );
         if readable {
             if let Some(summary) = quota::account_summary(snapshot, runtime, account) {
+                if row.and_then(|r| r["status"].as_str()) == Some("live")
+                    && let Some(null_win) = summary
+                        .windows
+                        .iter()
+                        .find(|w| w.remaining_percent.is_none())
+                {
+                    if first_reason.is_none() {
+                        first_reason = Some(format!("{} null", window_label(null_win)));
+                    }
+                    continue;
+                }
                 if best
                     .as_ref()
                     .is_none_or(|(best_pct, _)| summary.min_pct > *best_pct)
@@ -74,18 +108,17 @@ pub(crate) fn summarize_runtime(policy: &Value, snapshot: &Value, runtime: &str)
     }
     let credit_pool = id("credit_pool", &format!("quota-{runtime}"));
     Some(if let Some((min_pct, summary)) = best {
-        let mut p = json!({
+        let reset_unknown = summary.resets_at.is_none();
+        let resets_at = summary.resets_at.as_deref().unwrap_or(read_at);
+        json!({
             "credit_pool": credit_pool,
             "provider": runtime,
             "pool_kind": "rolling_5h",
             "remaining_pct": min_pct.floor() as i64,
             "priority": 1,
-            "notes": format_notes(&summary.windows),
-        });
-        if let Some(resets_at) = summary.resets_at {
-            p["resets_at"] = json!(resets_at);
-        }
-        p
+            "resets_at": resets_at,
+            "notes": format_notes(&summary.windows, reset_unknown),
+        })
     } else {
         let reason = first_reason.unwrap_or_else(|| "live_quota_unavailable".to_owned());
         let notes = cut(&format!("unknown: {reason}; resets_at stale"), NOTES_MAX);
@@ -133,11 +166,12 @@ pub(crate) fn plan_feed(
     policy: &Value,
     snapshot: &Value,
     existing_legacy: Option<&Value>,
+    read_at: &str,
 ) -> FeedPlan {
     let mut actions = Vec::new();
     let mut pools = Vec::new();
     for runtime in RUNTIMES {
-        let Some(params) = summarize_runtime(policy, snapshot, runtime) else {
+        let Some(params) = summarize_runtime(policy, snapshot, runtime, read_at) else {
             continue;
         };
         let n = actions.len() + 1;
@@ -189,7 +223,7 @@ pub(crate) fn run(s: &mut impl System) -> (Value, u8) {
         Ok(v) => v,
         Err(f) => return refusal(f.code, &f.field, f.detail, 1),
     };
-    let plan = plan_feed(&policy, &snapshot, existing_legacy.as_ref());
+    let plan = plan_feed(&policy, &snapshot, existing_legacy.as_ref(), &at);
     if plan.actions.is_empty() {
         return (
             json!({
@@ -263,7 +297,7 @@ mod tests {
             "remaining_pct": 80,
             "priority": 1
         });
-        let plan = plan_feed(&policy, &snapshot, Some(&legacy));
+        let plan = plan_feed(&policy, &snapshot, Some(&legacy), "2026-12-08T18:00:00Z");
         assert!(plan.retired);
         assert_eq!(plan.actions.len(), 4);
 
@@ -328,7 +362,7 @@ mod tests {
                 {"window": "seven_day_sonnet", "remaining_percent": 90.0, "resets_at": "2026-12-12T00:00:00Z"}
             ]}
         ]});
-        let plan = plan_feed(&policy, &snapshot, None);
+        let plan = plan_feed(&policy, &snapshot, None, "2026-12-08T18:00:00Z");
         assert!(!plan.retired);
         assert_eq!(plan.actions.len(), 1);
         let p = &plan.actions[0]["parameters"];
@@ -340,17 +374,138 @@ mod tests {
         let long_windows: Vec<RoutedWindow> = (0..10)
             .map(|i| RoutedWindow {
                 pool: Some("Gemini Models".to_owned()),
+                limit_id: None,
                 window: format!("window-é-{i}-{}", "x".repeat(40)),
                 remaining_percent: Some(50.0),
                 resets_at: Some("2026-12-12T00:00:00Z".to_owned()),
             })
             .collect();
-        let cut_notes = format_notes(&long_windows);
+        let cut_notes = format_notes(&long_windows, false);
         assert!(cut_notes.len() <= NOTES_MAX);
         assert!(std::str::from_utf8(cut_notes.as_bytes()).is_ok());
 
         // Empty policy accounts and no unretired legacy row -> 0 actions.
-        let empty = plan_feed(&json!({"accounts": {}}), &json!({"accounts": []}), None);
+        let empty = plan_feed(
+            &json!({"accounts": {}}),
+            &json!({"accounts": []}),
+            None,
+            "2026-12-08T18:00:00Z",
+        );
         assert!(empty.actions.is_empty());
+    }
+
+    // spec: specs/ap/watch.md#R39
+    #[test]
+    fn plan_feed_writes_read_time_for_missing_reset_and_rejects_live_null_windows() {
+        let policy = json!({
+            "accounts": {
+                "agy": ["/agy-1"],
+                "codex": ["/codex-1"]
+            }
+        });
+        // Known percentage with missing reset writes read_at and "reset unknown" in notes.
+        let missing_reset = json!({"accounts": [
+            {"runtime": "agy", "account": "/agy-1", "status": "live", "reason": null, "windows": [
+                {"pool": "Gemini Models", "window": "5h", "remaining_percent": 100.0, "resets_at": null, "disabled": false}
+            ]},
+            {"runtime": "codex", "account": "/codex-1", "status": "live", "reason": null, "windows": [
+                {"pool": "codex", "window": "primary", "remaining_percent": 50.0, "resets_at": null}
+            ]}
+        ]});
+        let read_at = "2026-12-08T23:00:00Z";
+        let plan = plan_feed(&policy, &missing_reset, None, read_at);
+        let agy_p = &plan.actions[0]["parameters"];
+        assert_eq!(agy_p["remaining_pct"], 100);
+        assert_eq!(agy_p["resets_at"], read_at);
+        assert_eq!(
+            agy_p["notes"],
+            "Gemini Models/5h 100 reset -; reset unknown"
+        );
+        let codex_p = &plan.actions[1]["parameters"];
+        assert_eq!(codex_p["remaining_pct"], 50);
+        assert_eq!(codex_p["resets_at"], read_at);
+        assert_eq!(codex_p["notes"], "codex/primary 50 reset -; reset unknown");
+
+        // Long notes with missing reset keep "reset unknown" within the 600-byte bound.
+        let long_windows: Vec<RoutedWindow> = (0..10)
+            .map(|i| RoutedWindow {
+                pool: Some("Gemini Models".to_owned()),
+                limit_id: None,
+                window: format!("window-é-{i}-{}", "x".repeat(40)),
+                remaining_percent: Some(50.0),
+                resets_at: None,
+            })
+            .collect();
+        let long_notes = format_notes(&long_windows, true);
+        assert!(long_notes.len() <= NOTES_MAX);
+        assert!(long_notes.ends_with("; reset unknown"));
+
+        // Live account with any routed window null is written unknown (-1, priority 99).
+        let live_null = json!({"accounts": [
+            {"runtime": "agy", "account": "/agy-1", "status": "live", "reason": null, "windows": [
+                {"pool": "Gemini Models", "window": "5h", "remaining_percent": null, "resets_at": null, "disabled": false}
+            ]},
+            {"runtime": "codex", "account": "/codex-1", "status": "live", "reason": null, "windows": [
+                {"pool": "codex", "window": "primary", "remaining_percent": 99.0, "resets_at": "2026-12-08T23:00:00Z"},
+                {"pool": "codex", "window": "secondary", "remaining_percent": null, "resets_at": null}
+            ]}
+        ]});
+        let plan = plan_feed(&policy, &live_null, None, read_at);
+        let agy_u = &plan.actions[0]["parameters"];
+        assert_eq!(agy_u["remaining_pct"], -1);
+        assert_eq!(agy_u["priority"], 99);
+        assert!(agy_u.get("resets_at").is_none());
+        assert_eq!(
+            agy_u["notes"],
+            "unknown: Gemini Models/5h null; resets_at stale"
+        );
+
+        let codex_u = &plan.actions[1]["parameters"];
+        assert_eq!(codex_u["remaining_pct"], -1);
+        assert_eq!(codex_u["priority"], 99);
+        assert!(codex_u.get("resets_at").is_none());
+        assert_eq!(
+            codex_u["notes"],
+            "unknown: codex/secondary null; resets_at stale"
+        );
+    }
+
+    // spec: specs/ap/watch.md#R39
+    #[test]
+    fn plan_feed_includes_distinct_codex_limit_id_in_notes_and_unknown_reason() {
+        let policy = json!({
+            "accounts": {
+                "codex": ["/codex-1"]
+            }
+        });
+        let read_at = "2026-12-08T23:00:00Z";
+        let two_limits = json!({"accounts": [
+            {"runtime": "codex", "account": "/codex-1", "status": "live", "reason": null, "windows": [
+                {"pool": "codex", "limit_id": "codex_a", "window": "primary", "remaining_percent": 90.0, "resets_at": "2026-12-09T00:00:00Z"},
+                {"pool": "codex", "limit_id": "codex_b", "window": "primary", "remaining_percent": 60.0, "resets_at": "2026-12-09T01:00:00Z"}
+            ]}
+        ]});
+        let plan = plan_feed(&policy, &two_limits, None, read_at);
+        let p = &plan.actions[0]["parameters"];
+        assert_eq!(p["remaining_pct"], 60);
+        assert_eq!(
+            p["notes"],
+            "codex/codex_a/primary 90 reset 2026-12-09T00:00:00Z; codex/codex_b/primary 60 reset 2026-12-09T01:00:00Z"
+        );
+
+        let two_limits_null = json!({"accounts": [
+            {"runtime": "codex", "account": "/codex-1", "status": "live", "reason": null, "windows": [
+                {"pool": "codex", "limit_id": "codex_a", "window": "primary", "remaining_percent": 90.0, "resets_at": "2026-12-09T00:00:00Z"},
+                {"pool": "codex", "limit_id": "codex_b", "window": "primary", "remaining_percent": null, "resets_at": null}
+            ]}
+        ]});
+        let plan = plan_feed(&policy, &two_limits_null, None, read_at);
+        let u = &plan.actions[0]["parameters"];
+        assert_eq!(u["remaining_pct"], -1);
+        assert_eq!(u["priority"], 99);
+        assert_eq!(
+            u["notes"],
+            "unknown: codex/codex_b/primary null; resets_at stale"
+        );
     }
 }
