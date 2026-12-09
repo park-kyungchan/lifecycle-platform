@@ -7616,11 +7616,30 @@ fn r69_engine_tree_the_pc_push_depends_only_on_the_local_installed_attempt() {
         std::fs::write(w.p("ont-bin/ont"), fake_ont_script(&etree())).unwrap();
         w
     };
-    // No local installed attempt at the tree id: not_accepted, and no rev-list of an engine clone.
+    // No local installed attempt at the tree id: not_accepted with no_local_installed_attempt,
+    // and no rev-list of an engine clone.
     let mut w = setup();
     let (v, exit) = w.run();
     assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
     assert_eq!(v["pc"]["result"], "not_accepted", "{v}");
+    assert_eq!(v["pc"]["code"], "no_local_installed_attempt", "{v}");
+    assert!(w.applies("start_install").is_empty());
+    assert!(!w.engine_clone_touched());
+    assert_eq!(w.git_words("rev-list"), 0);
+    // A hand-recorded closed installed local attempt at the tree id without head/review:
+    // not_accepted with local_attempt_missing_review so the missing constraint is explicit.
+    let mut w = setup();
+    w.installs.push(
+        json!({"id": oid("install", "act-local-manual"), "target": etarget(),
+        "host": oid("host", "local"), "kind": "forward", "repository": "o/r", "commit": etree(),
+        "attempt": 1, "from": ec(0), "from_sha256": sha(&engine_binary(&ec(0))), "by": "lead",
+        "status": "closed", "outcome": "installed", "to": etree(),
+        "started_at": "2026-11-14T08:00:00Z", "closed_at": "2026-11-14T08:01:00Z"}),
+    );
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(v["pc"]["result"], "not_accepted", "{v}");
+    assert_eq!(v["pc"]["code"], "local_attempt_missing_review", "{v}");
     assert!(w.applies("start_install").is_empty());
     assert!(!w.engine_clone_touched());
     assert_eq!(w.git_words("rev-list"), 0);

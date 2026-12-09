@@ -121,7 +121,7 @@ pub(crate) type Reading = Result<Read, String>;
 /// `unreadable`.
 pub fn families(detector: &str) -> Vec<String> {
     let fixed: &[&str] = match detector {
-        "delivery" => &["stale", "end", "checkout"],
+        "delivery" => &["stale", "end", "checkout", "pc"],
         "login" => &["no baseline"],
         "services" => &["failed", "timer"],
         "host" => &[
@@ -136,7 +136,7 @@ pub fn families(detector: &str) -> Vec<String> {
         "accounts" => &["sign-in", "limit"],
         "checks" => &["main red", "dependabot", "settings", "token expiry"],
         "runtimes" => &["cli"],
-        "drift" => &["drift", "inventory"],
+        "drift" => &["drift", "drift pc ont", "inventory"],
         _ => &[],
     };
     let mut all: Vec<String> = fixed.iter().map(|f| (*f).to_owned()).collect();
