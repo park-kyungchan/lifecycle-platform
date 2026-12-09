@@ -21,5 +21,6 @@ RestrictRealtime=yes
 RestrictSUIDSGID=yes
 SystemCallArchitectures=native
 ProtectSystem=full
+UMask=0077
 StateDirectory=agent-platform/orchestrator
 ReadWritePaths=/var/lib/agent-platform/orchestrator
