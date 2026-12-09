@@ -2440,11 +2440,40 @@ fn start_remote(
     Ok(edit["id"].clone())
 }
 
+/// Returns true when the newest ended `install` attempt on a remote host left that host at `pin`,
+/// so no new engine push (Plan) is needed after waking it (`palantir/docs/apollo/core/plans-and-constraints.md:170-173`).
+fn ended_attempt_left_host_at(attempt: &Value, pin: &str) -> bool {
+    if pin.bytes().all(|b| b == b'0') {
+        return false;
+    }
+    let outcome = prop(attempt, "outcome");
+    let to = prop(attempt, "to");
+    match outcome.as_str() {
+        "installed" => {
+            if !to.is_empty() {
+                to == pin
+            } else {
+                prop(attempt, "commit") == pin
+            }
+        }
+        "failed_restored" => {
+            if !to.is_empty() {
+                to == pin
+            } else {
+                prop(attempt, "from") == pin
+            }
+        }
+        _ => false,
+    }
+}
+
 /// Returns the timer limit refusal code when automatic pushes of `pin` to remote `host` are
 /// currently suppressed over all `host` install attempts (`limits_over(&on_host, Some(pin))`,
-/// covering `suppressed`, `held_by_rollback`, `attempts_exhausted`, and `attempt_exists` when the
-/// newest ended attempt on `host` is not already `installed` at `pin`), so waking a stopped cloud
-/// VM would only fail suppressed (`specs/ap/check.md` R4, R19; `specs/ap/deliver.md` R41).
+/// covering `suppressed`, `held_by_rollback`, `attempts_exhausted`, and `attempt_exists`), ONLY
+/// when a push would actually be needed — returning `None` when the newest ended attempt on `host`
+/// left the host at `pin` (whether `installed` at `pin` or `failed_restored` back to `pin`), so a
+/// stopped cloud VM that already holds `pin` still wakes (`specs/ap/check.md` R4, R19;
+/// `specs/ap/deliver.md` R41).
 pub(crate) fn remote_pin_suppressed(
     s: &mut impl System,
     store_req: &Value,
@@ -2457,24 +2486,16 @@ pub(crate) fn remote_pin_suppressed(
     };
     let mut on_host: Vec<Value> = all.into_iter().filter(|a| is_host(a, host)).collect();
     on_host.sort_by_key(|a| std::cmp::Reverse((prop(a, "started_at"), prop(a, "closed_at"))));
+    let ended = ["installed", "failed_restored", "failed"];
+    if on_host
+        .iter()
+        .find(|a| ended.contains(&prop(a, "outcome").as_str()))
+        .is_some_and(|newest| ended_attempt_left_host_at(newest, pin))
+    {
+        return None;
+    }
     match limits_over(&on_host, Some(pin)) {
         Ok(()) => None,
-        Err(No("attempt_exists", _)) => {
-            let ended = ["installed", "failed_restored", "failed"];
-            let already_on_pin = on_host
-                .iter()
-                .find(|a| ended.contains(&prop(a, "outcome").as_str()))
-                .is_some_and(|newest| {
-                    prop(newest, "kind") == "forward"
-                        && prop(newest, "outcome") == "installed"
-                        && prop(newest, "commit") == pin
-                });
-            if already_on_pin {
-                None
-            } else {
-                Some("attempt_exists")
-            }
-        }
         Err(No(code, _)) => Some(code),
     }
 }
