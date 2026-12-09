@@ -52,92 +52,128 @@ print('plan v33 -> v34: breaking', p.get('breaking'), 'uncovered', len(p.get('un
 open(os.path.join(D, 'plan-v34.md'), 'w').write(subprocess.run(['ont', '--sql-store', S, 'schema', 'plan', os.path.join(D, 'v34.json'), '--markdown'], capture_output=True, text=True).stdout)
 r = subprocess.run(['ont', '--sql-store', S, 'schema', 'install', os.path.join(D, 'v34.json')], capture_output=True, text=True); print('install v34:', (json.loads(r.stdout or r.stderr).get('status')))
 
-# seeds (synthetic): a request, an intent, three accepting packet reviews of three heads, one of another head
+# seeds (synthetic): a request, an intent, accepting packet reviews, each of its own pull request and head
 REPO = 'synthetic/repo'; TR = ref('trunk', REPO + ':main'); tip0 = c40('tip0')
 a = apply('lead', 'record_request', {"words": "synthetic: proof of the merge train", "words_verified": True, "reading": "synthetic", "kind": "order", "topic": "proof-cml", "said_at": "2026-12-09T08:00:00Z", "record": "/synthetic/session.jsonl#1"}, T0, False)
 RQ = created(a, 'request')
-a = apply('lead', 'draft_intent', {"intent": ref('intent', 'proof-cml'), "outcome": "synthetic", "first_user": "synthetic", "origin": RQ}, T0, False)
-a = apply('lead', 'assume_intent', {"intent": ref('intent', 'proof-cml'), "reason": "synthetic proof"}, T0, False)
-def review(head, t):
-    a = apply('lead', 'start_unit_review', {"kind": "packet", "repository": REPO, "pull_request": 1, "head": head, "model": "synthetic", "effort": "high", "prompt": "/synthetic/prompt.md", "prompt_sha256": sha('p' + head), "intent": ref('intent', 'proof-cml')}, t, False)
+INT = ref('intent', 'proof-cml')
+apply('lead', 'draft_intent', {"intent": INT, "outcome": "synthetic", "first_user": "synthetic", "origin": RQ}, T0, False)
+apply('lead', 'assume_intent', {"intent": INT, "reason": "synthetic proof"}, T0, False)
+k = [0]
+def review(repo, pr, head, t, **kw):
+    k[0] += 1
+    a = apply('lead', 'start_unit_review', {"kind": "packet", "repository": repo, "pull_request": pr, "head": head, "model": "synthetic", "effort": "high", "prompt": "/synthetic/prompt-%d.md" % k[0], "prompt_sha256": sha('p%d' % k[0]), "intent": INT, **kw}, t, False)
     rv = created(a, 'review')
-    b = apply('lead', 'close_unit_review', {"review": rv, "verdict": "accept", "report": "/synthetic/report.md", "report_sha256": sha('r' + head), "account": "synthetic", "session": "synthetic-reviewer"}, t + 1, False)
+    b = apply('lead', 'close_unit_review', {"review": rv, "verdict": "accept", "report": "/synthetic/report-%d.md" % k[0], "report_sha256": sha('r%d' % k[0]), "account": "synthetic", "session": "synthetic-reviewer"}, t + 1, False)
     if b.get('status') == 'refused': print('    seed review refused', json.dumps(b)[:300])
     return rv
-hA, hB, hC = c40('headA'), c40('headB'), c40('headC'); rA, rB, rC = review(hA, T0 + 10), review(hB, T0 + 20), review(hC, T0 + 30)
-def req(pr, head, rv, t, by='lead', role='lead', **kw):
-    return apply(role, 'request_merge', {"trunk": TR, "repository": REPO, "pull_request": pr, "head": head, "review": rv, "requested_by": by, **kw}, t)
-def start(m, base, t, role='train', mode='machine_merge', guarded=False, files=0, rid=None, show=True):
-    return apply(role, 'start_merge', {"merge": m, "trunk": TR, "mode": mode, "base": base, "candidate_tree": c40('tree' + m['native_key'] + base), "overlap_files": files, "overlap_guarded": guarded, "queued_seconds": 60}, t, show, rid)
+hA, hB, hC, hD = c40('headA'), c40('headB'), c40('headC'), c40('headD')
+rA, rB, rC, rD = review(REPO, 1, hA, T0 + 10), review(REPO, 2, hB, T0 + 20), review(REPO, 3, hC, T0 + 30), review(REPO, 4, hD, T0 + 40)
+rS = review(REPO, 5, c40('headS'), T0 + 50, family='google', author_family='google')
+def req(pr, head, rv, t, by='lead-session', role='lead', trunk=None, repo=REPO, show=True, **kw):
+    return apply(role, 'request_merge', {"trunk": trunk or TR, "repository": repo, "pull_request": pr, "head": head, "review": rv, "requested_by": by, **kw}, t, show)
+def start(m, base, t, role='train', mode='machine_merge', guarded=False, files=0, rid=None, show=True, trunk=None):
+    return apply(role, 'start_merge', {"merge": m, "trunk": trunk or TR, "mode": mode, "base": base, "candidate": c40('cand' + m['native_key'] + base), "candidate_tree": c40('tree' + m['native_key'] + base),
+                                       "overlap_files": files, "overlap_guarded": guarded, "relevels": 0, "queued_seconds": 60}, t, show, rid)
+def permit(m, rv, t, role='train', **kw):
+    return apply(role, 'permit_landing', {"merge": m, "trunk": TR, "review": rv, **kw}, t)
 def close(m, outcome, t, commit=None, role='train'):
     p = {"merge": m, "trunk": TR, "outcome": outcome, "landing_seconds": 420}
     if commit: p.update(merged_commit=commit, check_conclusion='success', check_seconds=400)
     return apply(role, 'close_merge', p, t)
 
-print('\nM1 the trunk, the queue and its refusals (roles lead and train)\n')
-apply('lead', 'request_merge', {"trunk": TR, "repository": REPO, "pull_request": 1, "head": hA, "review": rA, "requested_by": "lead"}, T0 + 100)
+print('\nM1 the trunk, the queue and the refusals of a request (roles lead, dispatch)\n')
+req(1, hA, rA, T0 + 100)                                  # no trunk yet
 apply('lead', 'declare_trunk', {"trunk": TR, "repository": REPO, "branch": "main", "tip": tip0}, T0 + 110)
+apply('lead', 'declare_trunk', {"trunk": TR, "repository": REPO, "branch": "main", "tip": c40('zero')}, T0 + 111)   # a second declare
 mA = created(req(1, hA, rA, T0 + 120), 'merge')
-req(1, hA, rA, T0 + 121)                       # the same pull request again
-req(2, hB, rA, T0 + 122)                       # a review of another head
-mB = created(req(2, hB, rB, T0 + 130), 'merge')
+req(1, hA, rA, T0 + 121)                                  # the same pull request again
+req(2, hB, rA, T0 + 122)                                  # a review of another head and pull request
+req(9, hB, rB, T0 + 123)                                  # the review of pull request 2 for pull request 9
+req(5, c40('headS'), rS, T0 + 124)                        # reviewed by the author's family
+req(2, hB, rB, T0 + 125, role='dispatch', by='stage', approved_by='spoofed', approval_reason='none')   # a stage approves its own overlap
+mB = created(req(2, hB, rB, T0 + 130, role='dispatch', by='stage'), 'merge')
 mC = created(req(3, hC, rC, T0 + 140), 'merge')
-print('    fn sql_merge_queue:', json.dumps(fn('sql_merge_queue', {})))
+print('    fn sql_merge_queue:', json.dumps([(r['pull_request'], r['status']) for r in fn('sql_merge_queue', {})]))
 
-print('\nM2 one merge holds the trunk; the order of the requests; only the train starts (the stale-base merge of pull request 544 as a refusal)\n')
-start(mB, tip0, T0 + 200)                      # not the oldest
-start(mA, tip0, T0 + 201, role='lead')         # not the train
-start(mA, c40('stale'), T0 + 202)              # a candidate built on another tip
+print('\nM2 one merge holds the trunk; the order of the requests; only the train starts; the stale base of pull request 544 as a refusal\n')
+start(mB, tip0, T0 + 200)                                 # not the oldest
+start(mA, tip0, T0 + 201, role='lead')                    # the Lead is granted every action; the criterion refuses it
+start(mA, c40('stale'), T0 + 202)                         # a candidate built on another tip
 start(mA, tip0, T0 + 203)
-start(mB, tip0, T0 + 204)                      # the trunk is taken
+print('    trunk.active_merge is merge A:', (get(TR).get('active_merge') or {}).get('native_key') == mA['native_key'])
+start(mB, tip0, T0 + 204)                                 # the trunk is taken
 apply('train', 'sync_trunk', {"trunk": TR, "tip": c40('outside')}, T0 + 205)
-close(mA, 'landed', T0 + 206)                  # landed without its commit
-cA = c40('mergeA'); close(mA, 'landed', T0 + 620, cA)
-print('    trunk.tip is the merged commit:', get(TR).get('tip') == cA)
-start(mB, tip0, T0 + 630)                      # built before A landed: the write skew, refused
+cA = c40('mergeA')
+close(mA, 'landed', T0 + 206, cA)                         # landed without permit_landing
+close(mA, 'withdrawn', T0 + 207)                          # not an outcome of a close
+permit(mA, rB, T0 + 208)                                  # another merge's review
+permit(mA, rA, T0 + 209)
+close(mA, 'landed', T0 + 210)                             # landed without its commit
+close(mA, 'landed', T0 + 620, cA)
+print('    trunk.tip is the merged commit, active_merge cleared:', get(TR).get('tip') == cA, get(TR).get('active_merge') is None)
+start(mB, tip0, T0 + 630)                                 # built before A landed: the write skew, refused
 start(mB, cA, T0 + 640)
 close(mB, 'check_failed', T0 + 1000)
 print('    trunk.tip unchanged after a failed check:', get(TR).get('tip') == cA, '; merge B:', {k: get(mB).get(k) for k in ('status', 'outcome')})
 
-print('\nM3 an overlap on a guarded path waits for a Lead and does not block the queue\n')
+print('\nM3 an overlap on a guarded path waits for the Lead and does not block the queue\n')
 start(mC, cA, T0 + 1010, guarded=True, files=2)
 apply('train', 'refuse_merge', {"merge": mC, "outcome": "landed"}, T0 + 1011)
-apply('train', 'refuse_merge', {"merge": mC, "outcome": "needs_approval"}, T0 + 1012)
-mC2 = created(req(3, hC, rC, T0 + 1100, approved_by='lead-session'), 'merge')
+apply('train', 'refuse_merge', {"merge": mC, "outcome": "needs_approval", "overlap_files": 2, "overlap_guarded": True}, T0 + 1012)
+req(3, hC, rC, T0 + 1099, approved_by='lead-session')     # an approval without its reason
+mC2 = created(req(3, hC, rC, T0 + 1100, approved_by='lead-session', approval_reason='synthetic: read the two files; the edits do not meet'), 'merge')
 start(mC2, cA, T0 + 1110, guarded=True, files=2)
-cC = c40('mergeC'); close(mC2, 'landed', T0 + 1500, cC)
 
-print('\nM4 a hold on the trunk (the setting "Do not merge"), a withdrawal, a sync after a merge outside the train\n')
-h = apply('lead', 'set_hold', {"subject": TR, "effect": "merges on synthetic/repo:main", "until": "synthetic condition"}, T0 + 1600)
-mB2 = req(2, hB, rB, T0 + 1610)
-print('    (hold kept; a second trunk shows the rest)')
+print('\nM4 between the start and the landing: a revoked review, a hold; the trunk is freed, nothing lands\n')
+apply('lead', 'revoke_review', {"review": rC, "reason": "synthetic: revoked while the check ran"}, T0 + 1200)
+permit(mC2, rC, T0 + 1210)
+close(mC2, 'review_missing', T0 + 1220)
+mD = created(req(4, hD, rD, T0 + 1300), 'merge')
+start(mD, cA, T0 + 1310)
+apply('lead', 'set_hold', {"subject": TR, "effect": "merges on synthetic/repo:main", "until": "synthetic condition"}, T0 + 1320)
+permit(mD, rD, T0 + 1330)
+close(mD, 'held', T0 + 1340)
+req(4, hD, rD, T0 + 1350)                                 # a request under the hold
+apply('lead', 'set_hold', {"subject": INT, "effect": "work of proof-cml", "until": "synthetic condition"}, T0 + 1360)
+print('    trunk free and tip unchanged:', get(TR).get('active_merge') is None, get(TR).get('tip') == cA)
+
+print('\nM5 a second trunk: a hold on the intent, a withdrawal, a sync after a merge outside the train\n')
 TR2 = ref('trunk', 'synthetic/other:main'); apply('lead', 'declare_trunk', {"trunk": TR2, "repository": 'synthetic/other', "branch": "main", "tip": tip0}, T0 + 1700)
-a = apply('lead', 'start_unit_review', {"kind": "packet", "repository": 'synthetic/other', "pull_request": 9, "head": hB, "model": "synthetic", "effort": "high", "prompt": "/synthetic/prompt2.md", "prompt_sha256": sha('p2'), "intent": ref('intent', 'proof-cml')}, T0 + 1701, False)
-r9 = created(a, 'review'); apply('lead', 'close_unit_review', {"review": r9, "verdict": "accept", "report": "/synthetic/report2.md", "report_sha256": sha('r2'), "account": "synthetic", "session": "synthetic-reviewer"}, T0 + 1702, False)
-m9 = created(apply('dispatch', 'request_merge', {"trunk": TR2, "repository": 'synthetic/other', "pull_request": 9, "head": hB, "review": r9, "requested_by": "stage"}, T0 + 1710), 'merge')
+r9 = review('synthetic/other', 9, hB, T0 + 1701)
+req(9, hB, r9, T0 + 1705, trunk=TR2, repo='synthetic/other', intent=INT)      # the intent is held
+m9 = created(req(9, hB, r9, T0 + 1710, role='dispatch', by='stage', trunk=TR2, repo='synthetic/other'), 'merge')
 apply('dispatch', 'withdraw_merge', {"merge": m9}, T0 + 1720)
 apply('train', 'sync_trunk', {"trunk": TR2, "tip": c40('outside')}, T0 + 1730)
 print('    trunk 2 tip is the synced commit:', get(TR2).get('tip') == c40('outside'))
 
-print('\nM5 two trains at once: exactly one start is applied\n')
+print('\nM6 two trains at once: exactly one start is applied\n')
 TR3 = ref('trunk', 'synthetic/race:main'); apply('lead', 'declare_trunk', {"trunk": TR3, "repository": 'synthetic/race', "branch": "main", "tip": tip0}, T0 + 1800, False)
 ms = []
 for i in range(2):
-    a = apply('lead', 'start_unit_review', {"kind": "packet", "repository": 'synthetic/race', "pull_request": 20 + i, "head": c40('race%d' % i), "model": "synthetic", "effort": "high", "prompt": "/synthetic/prompt-r%d.md" % i, "prompt_sha256": sha('pr%d' % i), "intent": ref('intent', 'proof-cml')}, T0 + 1801 + i * 5, False)
-    rr = created(a, 'review'); apply('lead', 'close_unit_review', {"review": rr, "verdict": "accept", "report": "/synthetic/report-r.md", "report_sha256": sha('rr%d' % i), "account": "synthetic", "session": "synthetic-reviewer"}, T0 + 1802 + i * 5, False)
-    ms.append(created(apply('lead', 'request_merge', {"trunk": TR3, "repository": 'synthetic/race', "pull_request": 20 + i, "head": c40('race%d' % i), "review": rr, "requested_by": "lead"}, T0 + 1810, False), 'merge'))
-def race(i):
-    return apply('train', 'start_merge', {"merge": ms[i], "trunk": TR3, "mode": "machine_merge", "base": tip0, "candidate_tree": c40('t%d' % i), "overlap_files": 0, "overlap_guarded": False, "queued_seconds": 1}, T0 + 1820, False, 'race-%d' % i)
+    rr = review('synthetic/race', 20 + i, c40('race%d' % i), T0 + 1801 + i * 5)
+    ms.append(created(req(20 + i, c40('race%d' % i), rr, T0 + 1810, trunk=TR3, repo='synthetic/race', show=False), 'merge'))
+def race(i): return start(ms[i], tip0, T0 + 1820, rid='race-%d' % i, show=False, trunk=TR3)
 with cf.ThreadPoolExecutor(2) as ex: res = list(ex.map(race, range(2)))
 outs = sorted(((a.get('result') or {}).get('outcome') or a.get('status')) + ('' if a.get('status') != 'refused' else ' ' + str(a.get('code')) + ' ' + json.dumps(a.get('failed') or '')) for a in res)
 print('    two start_merge of two merges queued in the same second, applied at once:', outs)
 
-print('\nM7 a check of the hosting service as a check_run on the host github (role measure)\n')
+print('\nM7 checks of the hosting service as check_run on the host github (role measure); a run and its job; a superseded head\n')
 apply('lead', 'declare_host', {"host": ref('host', 'github'), "node": "github-actions", "machine": "github"}, T0 + 1900)
-apply('measure', 'record_check_run', {"host": ref('host', 'github'), "command": "rust/test", "exit_code": 0, "duration_seconds": 416, "started_at": "2026-12-09T12:31:00Z", "ended_at": "2026-12-09T12:37:56Z", "repository": REPO, "head": hA, "event": "pull_request", "external_id": "run-1/job-test", "conclusion": "success", "queued_seconds": 2, "superseded": True}, T0 + 1910)
+def run(cmd, head, kind, secs, ext, event='pull_request'):
+    return apply('measure', 'record_check_run', {"host": ref('host', 'github'), "command": cmd, "exit_code": 0, "duration_seconds": secs, "started_at": "2026-12-09T12:31:00Z", "ended_at": "2026-12-09T12:38:00Z",
+        "repository": REPO, "head": head, "event": event, "external_id": ext, "conclusion": "success", "queued_seconds": 2, "pull_request": 1, "run_kind": kind}, T0 + 1910)
+run('rust', hA, 'run', 430, 'run-1'); run('rust/test', hA, 'job', 416, 'run-1/job-test'); run('rust', c40('olderHeadOfA'), 'run', 425, 'run-0')
 apply('measure', 'record_check_run', {"command": "./check", "exit_code": 0, "duration_seconds": 456, "started_at": "2026-12-09T12:31:00Z", "ended_at": "2026-12-09T12:38:36Z"}, T0 + 1911)
 
-print('\nM6 the flow as a function (role lead)\n')
+print('\nM8 the flow as functions\n')
+W = {"since": "2026-12-09T00:00:00Z", "until": "2026-12-10T00:00:00Z"}
 print('    fn sql_merge_queue:', json.dumps(fn('sql_merge_queue', {})))
-print('    fn sql_merge_flow:', json.dumps(fn('sql_merge_flow', {"since": "2026-12-09T00:00:00Z", "until": "2026-12-10T00:00:00Z"})))
-print('    fn sql_merge_flow (role dispatch):', json.dumps(fn('sql_merge_flow', {"since": "2026-12-09T00:00:00Z", "until": "2026-12-10T00:00:00Z"}, 'dispatch'))[:160])
+print('    fn sql_merge_flow:', json.dumps(fn('sql_merge_flow', W)))
+print('    fn sql_merge_flow (repository synthetic/other):', json.dumps(fn('sql_merge_flow', {**W, "repository": "synthetic/other"})))
+print('    fn sql_ci_flow:', json.dumps(fn('sql_ci_flow', W)))
+print('    fn sql_merge_flow (role dispatch):', json.dumps(fn('sql_merge_flow', W, 'dispatch')))
+
+print('\nM9 write sets of open units of two intents that meet\n')
+apply('lead', 'record_request', {"words": "synthetic: second intent", "words_verified": True, "reading": "synthetic", "kind": "order", "topic": "proof-cml", "said_at": "2026-12-09T08:01:00Z", "record": "/synthetic/session.jsonl#2"}, T0 + 2000, False)
+print('    fn sql_write_set_overlap (no open unit):', json.dumps(fn('sql_write_set_overlap', {})))
