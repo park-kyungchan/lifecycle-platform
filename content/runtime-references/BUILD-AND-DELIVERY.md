@@ -19,13 +19,13 @@ Read when building/testing on this host, pushing a branch, managing a PR, mergin
 
 Every stage and session runs checks and Cargo commands via `ap check <worktree>` (`specs/ap/check.md`), never bare `./check` or direct `cargo` on the 2-vCPU host:
 
-- Whole check: `ap check <worktree> --timeout 2700` (defaults to `./check`). Routes to the PC check host when `hosts.pc` is configured, synced, and free; else queues on `/var/lib/agent-platform/build.lock` with the standard Cargo profile env.
-- Scoped modes / Cargo: pass after `--`, e.g. `ap check <worktree> -- ./check <mode>` or `ap check <worktree> -- cargo test --locked -p ap --test <suite>`:
-  - `lifecycle-platform`: `./check`, `content` (Python + shell, no Rust), `python`, `lint` (shell + `rustfmt` + `clippy`), `test`, `engine`.
-  - `academy-platform`: `./check`, `python` (no lock), `typescript` (`bun` + `tsc`, no lock), `rust` (`fmt`, `clippy`, `i6`, Cargo tests).
-- Bare `./check` is only for repos without a GitHub `origin` (or inside `ap check`): it takes `build.lock`, caps jobs/threads, and stops below 10,240 MiB free (`disk_floor@check`). Never wrap `ap check`, `./check`, `install-ap.sh`, or `install-ont.sh` in `flock` (self-deadlock).
-- Non-GitHub standalone Cargo fallback: `flock /var/lib/agent-platform/build.lock env CARGO_TARGET_DIR="<target>" CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 cargo <args>`.
-- Use the unit/task `CARGO_TARGET_DIR` (never a main checkout's `target/`); never delete the lock, target root, or Cargo cache; keep pinned `rust-toolchain.toml`.
+- Whole check: `ap check <worktree> --timeout 2700` (defaults to `./check`). Routes to the PC check host when configured, synced, and free; else queues on `/var/lib/agent-platform/build.lock` with standard Cargo profile env.
+- Scoped modes / Cargo: `ap check <worktree> -- ./check <mode>` or `ap check <worktree> -- cargo test --locked -p ap --test <suite>`:
+  - `lifecycle-platform`: `./check`, `content` (no Rust), `python`, `lint`, `test`, `engine`.
+  - `academy-platform`: `./check`, `python`, `typescript`, `rust`.
+- Bare `./check` is only for non-GitHub repos (or inside `ap check`): acquires `build.lock`, caps jobs/threads, stops below 10,240 MiB free (`disk_floor@check`). Never wrap `ap check`, `./check`, `install-ap.sh`, or `install-ont.sh` in `flock` (self-deadlock).
+- Non-GitHub Cargo fallback: `flock /var/lib/agent-platform/build.lock env CARGO_TARGET_DIR="<target>" CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 cargo <args>`.
+- Use the unit/task `CARGO_TARGET_DIR` (never main checkout `target/`); never delete lock, target root, or Cargo cache; keep `rust-toolchain.toml`.
 
 ## 3. What CI runs
 
