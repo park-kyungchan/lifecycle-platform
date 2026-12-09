@@ -2244,6 +2244,81 @@ fn r11_ap_storage_check_is_read_once_installed() {
 
 // spec: specs/ap/watch.md#R11
 #[test]
+fn r11_ap_disk_series_is_read_once_installed() {
+    let mut f = F::quiet();
+    f.files
+        .insert("/proc/uptime".into(), b"260000.00 190000.00\n".to_vec());
+    f.show(
+        "ap-disk-series.timer",
+        &[("LoadState", "loaded"), ("ActiveState", "active")],
+    );
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([k("services", "timer ap-disk-series")]));
+    // 24-hour interval (86400s): 3 intervals = 259200s.
+    f.trigger_age.insert("ap-disk-series.timer".into(), 259_100);
+    f.at(5);
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([]));
+    f.trigger_age.insert("ap-disk-series.timer".into(), 259_201);
+    f.at(10);
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([]), "a closed finding reopens");
+    assert_eq!(
+        v["reopened"],
+        json!([k("services", "timer ap-disk-series")])
+    );
+    // A failed ap-disk-series.service is surfaced directly by `services` (not in COVERED).
+    probe(&mut f, "ap-disk-series.service");
+    f.at(15);
+    let v = f.pass();
+    assert_eq!(
+        v["opened"],
+        json!([k("services", "failed ap-disk-series.service")])
+    );
+}
+
+// spec: specs/ap/watch.md#R11
+#[test]
+fn r11_ap_restore_drill_is_read_once_installed() {
+    let mut f = F::quiet();
+    f.files
+        .insert("/proc/uptime".into(), b"8035205.00 190000.00\n".to_vec());
+    f.show(
+        "ap-restore-drill.timer",
+        &[("LoadState", "loaded"), ("ActiveState", "active")],
+    );
+    let v = f.pass();
+    assert_eq!(
+        v["opened"],
+        json!([k("services", "timer ap-restore-drill")])
+    );
+    // 31-day interval (2678400s): 3 intervals = 8035200s.
+    f.trigger_age
+        .insert("ap-restore-drill.timer".into(), 8_035_100);
+    f.at(5);
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([]));
+    f.trigger_age
+        .insert("ap-restore-drill.timer".into(), 8_035_201);
+    f.at(10);
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([]), "a closed finding reopens");
+    assert_eq!(
+        v["reopened"],
+        json!([k("services", "timer ap-restore-drill")])
+    );
+    // A failed ap-restore-drill.service is surfaced directly by `services` (not in COVERED).
+    probe(&mut f, "ap-restore-drill.service");
+    f.at(15);
+    let v = f.pass();
+    assert_eq!(
+        v["opened"],
+        json!([k("services", "failed ap-restore-drill.service")])
+    );
+}
+
+// spec: specs/ap/watch.md#R11
+#[test]
 fn r11_a_timestamp_not_in_utc_makes_services_unreadable() {
     let mut f = F::quiet();
     f.trigger_age.remove("ap-deliver.timer");

@@ -1,0 +1,30 @@
+[Unit]
+Description=Monthly restore drill for encrypted Ontology store backups
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /root/workspace/platforms/lifecycle-platform/scripts/restore-drill.sh
+ExecStopPost=/bin/sh -c 'rm -rf /dev/shm/ap-restore-drill.*'
+Slice=agents.slice
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=900
+UMask=0077
+Environment=TZ=UTC
+Environment=HOME=/root
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=ONT_ROLE=measure
+NoNewPrivileges=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+ProtectSystem=full

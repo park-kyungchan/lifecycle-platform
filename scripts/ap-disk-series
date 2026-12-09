@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""Daily disk usage series recorder (scripts/ap-disk-series, B7(4) of meta-opt-loop).
+
+Appends one compact JSON line to /var/lib/agent-platform/measure/disk.jsonl with:
+  - `at`: UTC RFC 3339 timestamp to the second
+  - `fs`: `/` filesystem `size_bytes`, `used_bytes`, `free_bytes` via `df -B1`
+  - `top_dirs`: the five largest immediate subdirectories across:
+      /root/workspace, /root/.claude, /var/lib/agent-platform,
+      /var/lib/ontology-platform, /tmp/claude-0
+    measured with `du -x -B1 --max-depth=1` bounded by `timeout`, `nice`, and `ionice`
+  - `roots`: per-root status (`ok` | `partial` | `absent` | `timeout` | `error`), total bytes,
+    and per-root `top_dirs` (the five largest immediate subdirectories under that root)
+  - `measurement_failed`: list of failed/timed-out measurements (empty when healthy)
+
+Exits 1 when `measurement_failed` is non-empty so `ap watch`'s `services` detector surfaces a
+broken measurement as `failed ap-disk-series.service`
+(palantir/docs/foundry/health-checks/checks-reference.md:52-53).
+"""
+import argparse
+import datetime as dt
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+DEFAULT_OUTPUT = "/var/lib/agent-platform/measure/disk.jsonl"
+DEFAULT_FS = "/"
+DEFAULT_ROOTS = (
+    "/root/workspace",
+    "/root/.claude",
+    "/var/lib/agent-platform",
+    "/var/lib/ontology-platform",
+    "/tmp/claude-0",
+)
+DEFAULT_TOP = 5
+DEFAULT_DU_TIMEOUT = 60
+DEFAULT_DF_TIMEOUT = 15
+
+
+def utc_now() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def measure_fs(fs_path: str, timeout_seconds: int) -> tuple[dict, str | None]:
+    """Read size_bytes, used_bytes, free_bytes for fs_path via bounded df -B1."""
+    timeout_bin = shutil.which("timeout")
+    df_bin = shutil.which("df")
+    if not df_bin:
+        return (
+            {"mount": fs_path, "size_bytes": None, "used_bytes": None, "free_bytes": None},
+            "df_missing",
+        )
+    cmd = []
+    if timeout_bin:
+        cmd += [timeout_bin, str(timeout_seconds)]
+    cmd += [df_bin, "-B1", "--output=size,used,avail", "--", fs_path]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds + 5,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return (
+            {"mount": fs_path, "size_bytes": None, "used_bytes": None, "free_bytes": None},
+            "timeout",
+        )
+    except OSError as exc:
+        return (
+            {"mount": fs_path, "size_bytes": None, "used_bytes": None, "free_bytes": None},
+            f"spawn: {exc}",
+        )
+    if proc.returncode == 124:
+        return (
+            {"mount": fs_path, "size_bytes": None, "used_bytes": None, "free_bytes": None},
+            "timeout",
+        )
+    if proc.returncode != 0:
+        return (
+            {"mount": fs_path, "size_bytes": None, "used_bytes": None, "free_bytes": None},
+            f"exit {proc.returncode}",
+        )
+    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    if len(lines) < 2:
+        return (
+            {"mount": fs_path, "size_bytes": None, "used_bytes": None, "free_bytes": None},
+            "unparsable",
+        )
+    parts = lines[-1].split()
+    if len(parts) != 3:
+        return (
+            {"mount": fs_path, "size_bytes": None, "used_bytes": None, "free_bytes": None},
+            "unparsable",
+        )
+    try:
+        size_b, used_b, free_b = int(parts[0]), int(parts[1]), int(parts[2])
+    except ValueError:
+        return (
+            {"mount": fs_path, "size_bytes": None, "used_bytes": None, "free_bytes": None},
+            "unparsable",
+        )
+    return (
+        {
+            "mount": fs_path,
+            "size_bytes": size_b,
+            "used_bytes": used_b,
+            "free_bytes": free_b,
+        },
+        None,
+    )
+
+
+def build_du_command(root: str, timeout_seconds: int) -> list[str]:
+    """Construct bounded nice/ionice/timeout/du -x command."""
+    cmd: list[str] = []
+    nice_bin = shutil.which("nice")
+    if nice_bin:
+        cmd += [nice_bin, "-n", "19"]
+    ionice_bin = shutil.which("ionice")
+    if ionice_bin:
+        cmd += [ionice_bin, "-c", "3"]
+    timeout_bin = shutil.which("timeout")
+    if timeout_bin:
+        cmd += [timeout_bin, str(timeout_seconds)]
+    du_bin = shutil.which("du")
+    if not du_bin:
+        raise FileNotFoundError("du")
+    cmd += [du_bin, "-x", "-B1", "--max-depth=1", "--", root]
+    return cmd
+
+
+def measure_root(root: str, timeout_seconds: int) -> tuple[dict, list[tuple[str, int]], str | None]:
+    """Measure one root directory and its immediate children with bounded du -x."""
+    if not os.path.isdir(root):
+        return {"status": "absent", "bytes": 0}, [], None
+
+    try:
+        cmd = build_du_command(root, timeout_seconds)
+    except FileNotFoundError:
+        return {"status": "error", "bytes": None}, [], "du_missing"
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds + 10,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {"status": "timeout", "bytes": None}, [], "timeout"
+    except OSError as exc:
+        return {"status": "error", "bytes": None}, [], f"spawn: {exc}"
+
+    if proc.returncode == 124:
+        return {"status": "timeout", "bytes": None}, [], "timeout"
+
+    norm_root = os.path.normpath(root)
+    root_bytes: int | None = None
+    children: list[tuple[str, int]] = []
+    for raw_line in proc.stdout.splitlines():
+        if "\t" not in raw_line:
+            continue
+        size_s, path_s = raw_line.split("\t", 1)
+        try:
+            size_b = int(size_s.strip())
+        except ValueError:
+            continue
+        norm_p = os.path.normpath(path_s)
+        if norm_p == norm_root:
+            root_bytes = size_b
+        else:
+            children.append((norm_p, size_b))
+
+    if root_bytes is None:
+        cause = f"exit {proc.returncode}" if proc.returncode != 0 else "empty_output"
+        return {"status": "error", "bytes": None}, [], cause
+
+    # `du` exits 1 when a transient temp file vanishes mid-scan while still emitting valid totals.
+    status = "ok" if proc.returncode == 0 else "partial"
+    return {"status": status, "bytes": root_bytes}, children, None
+
+
+def append_jsonl(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    created = not path.exists()
+    line = json.dumps(payload, separators=(",", ":")) + "\n"
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(line)
+        handle.flush()
+        os.fsync(handle.fileno())
+    if created:
+        os.chmod(path, 0o644)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Append one daily disk usage series JSONL record."
+    )
+    parser.add_argument(
+        "--output",
+        default=DEFAULT_OUTPUT,
+        help=f"JSONL file to append to (default: {DEFAULT_OUTPUT})",
+    )
+    parser.add_argument(
+        "--fs",
+        default=DEFAULT_FS,
+        help=f"Filesystem path for df -B1 (default: {DEFAULT_FS})",
+    )
+    parser.add_argument(
+        "--root",
+        action="append",
+        dest="roots",
+        help="Directory root to scan with du -x (repeatable; defaults to the five platform roots).",
+    )
+    parser.add_argument(
+        "--top",
+        type=int,
+        default=DEFAULT_TOP,
+        help=f"Number of largest subdirectories to keep (default: {DEFAULT_TOP})",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=DEFAULT_DU_TIMEOUT,
+        help=f"Per-root du timeout in seconds (default: {DEFAULT_DU_TIMEOUT})",
+    )
+    parser.add_argument(
+        "--df-timeout",
+        type=int,
+        default=DEFAULT_DF_TIMEOUT,
+        help=f"df timeout in seconds (default: {DEFAULT_DF_TIMEOUT})",
+    )
+    parser.add_argument(
+        "--stdout-only",
+        action="store_true",
+        help="Print the JSON record to stdout without appending to --output.",
+    )
+    args = parser.parse_args(argv)
+
+    if args.top < 1 or args.timeout < 1 or args.df_timeout < 1:
+        print("refuse: --top, --timeout, and --df-timeout must be >= 1", file=sys.stderr)
+        return 2
+
+    roots = args.roots if args.roots else list(DEFAULT_ROOTS)
+    measurement_failed: list[dict] = []
+
+    fs_info, fs_err = measure_fs(args.fs, args.df_timeout)
+    if fs_err is not None:
+        measurement_failed.append({"target": args.fs, "cause": fs_err})
+
+    root_summaries: dict[str, dict] = {}
+    all_children: list[tuple[str, int]] = []
+    for root in roots:
+        summary, children, err = measure_root(root, args.timeout)
+        children.sort(key=lambda item: (-item[1], item[0]))
+        summary["top_dirs"] = [{"path": p, "bytes": b} for p, b in children[: args.top]]
+        root_summaries[root] = summary
+        if err is not None:
+            measurement_failed.append({"target": root, "cause": err})
+        else:
+            all_children.extend(children)
+
+    all_children.sort(key=lambda item: (-item[1], item[0]))
+    top_dirs = [{"path": p, "bytes": b} for p, b in all_children[: args.top]]
+
+    record = {
+        "at": utc_now(),
+        "fs": fs_info,
+        "top_dirs": top_dirs,
+        "roots": root_summaries,
+        "measurement_failed": measurement_failed,
+    }
+
+    if not args.stdout_only:
+        try:
+            append_jsonl(Path(args.output), record)
+        except OSError as exc:
+            print(f"error: failed to write {args.output}: {exc}", file=sys.stderr)
+            return 1
+
+    print(json.dumps(record, separators=(",", ":")))
+    return 1 if measurement_failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

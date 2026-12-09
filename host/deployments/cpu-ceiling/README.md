@@ -21,7 +21,8 @@ both (the policy's `quota.busy_limit` 90, i.e. 180 % of one CPU):
 - `agents.slice` 120 % + `system.slice` 40 % = 160 %, which leaves 20 % of the 180 % for `user.slice` and
   `init.scope`.
 - In `agents.slice` (`Slice=agents.slice` in `deploy/`): `ap-deliver.service`, `ont-backup.service`,
-  `ap-measure-sessions.service`, and every run `ap work` starts (a transient unit of the policy's `work.slice`).
+  `ap-measure-sessions.service`, `ap-storage-check.service`, `ap-restore-drill.service`,
+  `ap-disk-series.service`, and every run `ap work` starts (a transient unit of the policy's `work.slice`).
 - In `system.slice`, under its 40 %: `ap-work.service`, `ap-watch.service` (`deploy/ap-work.service:11`,
   `deploy/ap-watch.service:11`: no `Slice=`) and `ont-serve.service` (no `Slice=`).
 - `ap work` starts a `ready` unit only while the busy share of all CPUs is at or under `busy_limit` and
