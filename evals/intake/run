@@ -2,7 +2,7 @@
 """The intake suite: does an agent the user speaks to record the request, choose the lane, and ask only what is
 missing? Several samples per case, scored by five facts read from a scratch store and from the answer; no model judges.
 
-  run answers --reader R --out DIR [--root DIR] [--cases FILE ...] [--samples N] [--case ID ...]
+  run answers --reader R --out DIR [--root DIR] [--cases FILE ...] [--samples N] [--case ID ...] [--agy-account DIR]
   run score --out DIR [--cases FILE ...] [--record TASK]
   run gate --baseline SCORE.json --candidate SCORE.json
 
@@ -293,11 +293,18 @@ def cmd_answers(a):
     a.root, a.deny = os.path.abspath(a.root), []
     if not os.path.isfile(os.path.join(a.root, "AGENTS.md")):
         R.refuse("root_invalid")
+    if not a.agy_account:
+        R.refuse("usage")
+    a.agy_account = os.path.abspath(os.path.expanduser(a.agy_account))
+    if a.reader == "agy-hydrogen":
+        err = R.agy_token_error(a.agy_account)
+        if err:
+            R.refuse(err)
     cases, digests = load_cases(a.cases)
     if [c for c in a.case if c not in cases]:
         R.refuse("case_unknown")
     ids = sorted(set(a.case) if a.case else cases)
-    sandbox = R.Sandbox(a.reader, [])
+    sandbox = R.Sandbox(a.reader, [], a.agy_account)
     if not shutil.which(R.READERS[a.reader]["cli"]):
         R.refuse("cli_missing")
     if not shutil.which("ont"):
@@ -305,9 +312,11 @@ def cmd_answers(a):
     out = os.path.join(os.path.abspath(a.out), a.reader)
     suite = hashlib.sha256((R.sha_file(SELF) + R.sha_file(R.SELF)).encode()).hexdigest()
     record = {"samples": a.samples, "cases": ids, "case_files": digests, "suite": suite}
+    if a.reader == "agy-hydrogen":
+        record["agy_account"] = a.agy_account
     path = os.path.join(out, "run.json")
     old = R.read_json(path) if os.path.exists(path) else None
-    if os.path.exists(path) and (not isinstance(old, dict) or any(old.get(k) != record[k] for k in ("cases", "case_files", "suite"))
+    if os.path.exists(path) and (not isinstance(old, dict) or any(old.get(k) != record.get(k) for k in ("cases", "case_files", "suite", "agy_account"))
                                  or not isinstance(old.get("samples"), int) or old["samples"] > a.samples):
         R.refuse("run_differs")
     key = lambda c, n: "%s__s%d" % (c, n)
@@ -435,6 +444,7 @@ def main():
     an.add_argument("--cases", action="append", default=[])
     an.add_argument("--samples", type=int, default=3)
     an.add_argument("--case", action="append", default=[])
+    an.add_argument("--agy-account", default=R.AGY_ACCOUNT)
     sc = sub.add_parser("score", allow_abbrev=False)
     sc.add_argument("--out", required=True)
     sc.add_argument("--cases", action="append", default=[])
