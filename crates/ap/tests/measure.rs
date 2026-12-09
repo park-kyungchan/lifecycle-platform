@@ -4547,14 +4547,18 @@ fn engine_waste_ingest_and_sql_waste() {
     assert_eq!(installed["status"], "ok", "{installed}");
     roles_file::put(&store_dir, &schema);
 
-    for (host, kind) in [("local", "vps"), ("pc", "pc"), ("cloud", "cloud")] {
+    for host in ["local", "pc", "cloud"] {
         let v = ont_call(
             &["action", "apply"],
             &json!({
                 "action_type": "declare_host",
                 "request_id": format!("decl-{host}"),
                 "role": "lead",
-                "parameters": {"host": oid("host", host), "kind": kind}
+                "parameters": {
+                    "host": oid("host", host),
+                    "node": format!("node-{host}"),
+                    "machine": format!("machine-{host}")
+                }
             })
             .to_string(),
         );
