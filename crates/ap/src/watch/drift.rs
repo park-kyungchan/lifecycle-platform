@@ -315,6 +315,7 @@ fn pc_ont(
             scratch: &scratch,
         },
     ) else {
+        r.unknown.push("drift pc ont".to_owned());
         return Ok(());
     };
     let answer = out.lines().next().map(str::trim).unwrap_or_default();
@@ -326,6 +327,7 @@ fn pc_ont(
     } else if answer == "NOT_REGULAR" {
         Some("not_regular".to_owned())
     } else {
+        r.unknown.push("drift pc ont".to_owned());
         return Ok(());
     };
     let local_bytes = s
