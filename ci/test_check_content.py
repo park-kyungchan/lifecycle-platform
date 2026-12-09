@@ -166,7 +166,7 @@ class ModelNamesAndLimits(Scratch, unittest.TestCase):
         self.assertIn(f"broken_relative_link@content/{self.MODEL_FILE}", out)
 
     def test_a_model_name_in_any_other_owned_file_fails(self):
-        for name in ("skills/lead/SKILL.md", "skills/lead/references/judging.md", "skills/report/SKILL.md", TARGET, "AGENTS.md"):
+        for name in ("skills/lead/SKILL.md", "skills/lead/references/judging.md", "skills/lead/references/owner-word.md", "skills/report/SKILL.md", TARGET, "AGENTS.md"):
             with self.subTest(name=name):
                 root = self.fixture()
                 self.append_to(root, name, "Run the verifier on Opus.")
@@ -179,6 +179,7 @@ class ModelNamesAndLimits(Scratch, unittest.TestCase):
         for name, limit in (("skills/lead/SKILL.md", 5600), ("skills/report/SKILL.md", 6000), ("skills/lead/references/interview.md", 8000),
                             ("skills/lead/references/unit-page.md", 7000), ("skills/lead/references/judging.md", 7200),
                             ("skills/lead/references/page-looks.md", 3800),
+                            ("skills/lead/references/owner-word.md", 6000),
                             ("skills/ontology-engineering/SKILL.md", 4500), ("skills/ontology-engineering/references/engine-map.md", 8000),
                             ("skills/ontology-engineering/references/proposal-form.md", 6000)):
             with self.subTest(name=name):
