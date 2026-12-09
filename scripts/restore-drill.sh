@@ -2,10 +2,11 @@
 # Monthly restore drill for encrypted Ontology store backups (deploy/README.md, "Monthly restore drill").
 #
 # Takes the newest work-*.sqlite.gpg from the rclone remote named in AP_BACKUP_CONFIG
-# (default /etc/agent-platform/backup.json), sweeps any stale /dev/shm/ap-restore-drill.*
-# directories left by a prior killed run, fetches the decryption key from Google Secret Manager
-# (default secret vps-store-backup-key-2026-12 in project project-7a7ef156-6ea9-43dd-a46) into an
-# ephemeral 0700 directory under /dev/shm (removed on every exit and by ExecStopPost), decrypts and verifies:
+# (default /etc/agent-platform/backup.json), sweeps any stale ap-restore-drill.* directories
+# under AP_DRILL_SHM_BASE (default /dev/shm) left by a prior killed run, fetches the decryption key
+# from Google Secret Manager (default secret vps-store-backup-key-2026-12 in project
+# project-7a7ef156-6ea9-43dd-a46) into an ephemeral 0700 directory under AP_DRILL_SHM_BASE (removed
+# on every exit and by ExecStopPost for the unit), decrypts and verifies:
 #   1. SHA-256 12-hex prefix matches the remote backup filename,
 #   2. PRAGMA integrity_check returns exactly "ok",
 #   3. row counts of heads, history, and action_log are readable,
@@ -23,12 +24,14 @@ umask 077
 cfg=${AP_BACKUP_CONFIG-/etc/agent-platform/backup.json}
 secret=${AP_DRILL_SECRET:-vps-store-backup-key-2026-12}
 project=${AP_DRILL_PROJECT:-project-7a7ef156-6ea9-43dd-a46}
+shm_base=${AP_DRILL_SHM_BASE-/dev/shm}
+while [ "${shm_base%/}" != "$shm_base" ]; do shm_base=${shm_base%/}; done
 ont_bin=${ONT_BIN:-ont}
 ont_role=${ONT_ROLE:-measure}
 
 [ -n "$cfg" ] || { echo "refuse: AP_BACKUP_CONFIG is empty" >&2; exit 2; }
 [ -n "$secret" ] && [ -n "$project" ] || { echo "refuse: secret or project is empty" >&2; exit 2; }
-[ -d /dev/shm ] || { echo "refuse: /dev/shm is not a directory" >&2; exit 2; }
+[ -n "$shm_base" ] && [[ "$shm_base" = /* ]] && [ -d "$shm_base" ] || { echo "refuse: AP_DRILL_SHM_BASE is invalid" >&2; exit 2; }
 
 # Validate backup.json (same contract as scripts/backup-store.sh); remote is required for a drill.
 mapfile -t cfgv < <(python3 -I -c '
@@ -68,9 +71,9 @@ sha_prefix=""
 integrity=""
 inspect_json=""
 
-# Sweep any stale /dev/shm/ap-restore-drill.* directories left by a prior SIGKILL or OOM run.
-# ap-restore-drill.service is Type=oneshot, so runs never overlap.
-for stale_dir in /dev/shm/ap-restore-drill.*; do
+# Sweep any stale ap-restore-drill.* directories under shm_base left by a prior SIGKILL or OOM run.
+# ap-restore-drill.service is Type=oneshot on /dev/shm; tests and concurrent callers isolate via AP_DRILL_SHM_BASE.
+for stale_dir in "$shm_base"/ap-restore-drill.*; do
   [ -e "$stale_dir" ] || [ -L "$stale_dir" ] || continue
   if [ ! -L "$stale_dir" ] && [ -d "$stale_dir/gnupg" ]; then
     GNUPGHOME="$stale_dir/gnupg" gpgconf --kill gpg-agent > /dev/null 2>&1 || true
@@ -79,8 +82,8 @@ for stale_dir in /dev/shm/ap-restore-drill.*; do
   rm -rf -- "$stale_dir"
 done
 
-# Ephemeral 0700 directory strictly under /dev/shm; never touches root's ~/.gnupg or persistent disk.
-if ! work_dir=$(mktemp -d /dev/shm/ap-restore-drill.XXXXXX 2> /dev/null); then
+# Ephemeral 0700 directory strictly under shm_base (default /dev/shm); never touches root's ~/.gnupg or persistent disk.
+if ! work_dir=$(mktemp -d "$shm_base/ap-restore-drill.XXXXXX" 2> /dev/null); then
   fail_code=shm_unavailable
 else
   chmod 0700 -- "$work_dir"

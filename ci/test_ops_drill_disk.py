@@ -107,6 +107,8 @@ class TestRestoreDrill(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="test-restore-drill-"))
+        self.shm_base = Path(tempfile.mkdtemp(prefix="drlshm.", dir="/dev/shm"))
+        os.chmod(self.shm_base, 0o700)
         self.fake_bin = self.tmp / "bin"
         self.fake_bin.mkdir()
         self.remote_dir = self.tmp / "remote" / "r" / "enc"
@@ -179,6 +181,7 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         )
 
     def tearDown(self) -> None:
+        shutil.rmtree(self.shm_base, ignore_errors=True)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def encrypt_to_remote(self, plain: Path, remote_name: str) -> Path:
@@ -209,6 +212,7 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         env = dict(os.environ)
         env["PATH"] = f"{self.fake_bin}:{env.get('PATH', '')}"
         env["AP_BACKUP_CONFIG"] = str(self.cfg_path)
+        env["AP_DRILL_SHM_BASE"] = str(self.shm_base)
         env["ONT_ROLE"] = "measure"
         env["TEST_TMP"] = str(self.tmp)
         env["TEST_CALLS_LOG"] = str(self.calls_log)
@@ -226,8 +230,9 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
             check=False,
         )
 
-    def shm_drill_dirs(self) -> set[str]:
-        return {p.name for p in Path("/dev/shm").glob("ap-restore-drill.*")}
+    def shm_drill_dirs(self, base: Path | None = None) -> set[str]:
+        target = base if base is not None else self.shm_base
+        return {p.name for p in target.glob("ap-restore-drill.*")}
 
     def test_happy_path_with_matching_local_backup(self) -> None:
         old_db = self.tmp / "old.sqlite"
@@ -377,7 +382,7 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         sha = sha256_file(db)
         self.encrypt_to_remote(db, f"work-20261209T030000Z-{sha[:12]}.sqlite.gpg")
 
-        stale_dir = Path(tempfile.mkdtemp(prefix="ap-restore-drill.", dir="/dev/shm"))
+        stale_dir = Path(tempfile.mkdtemp(prefix="ap-restore-drill.", dir=str(self.shm_base)))
         os.chmod(stale_dir, 0o700)
         key_dir = stale_dir / "gnupg" / "private-keys-v1.d"
         key_dir.mkdir(parents=True)
@@ -385,7 +390,7 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         try:
             proc = self.run_drill()
             self.assertEqual(proc.returncode, 0, msg=f"out={proc.stdout} err={proc.stderr}")
-            self.assertFalse(stale_dir.exists(), "stale /dev/shm/ap-restore-drill.* dir must be swept at startup")
+            self.assertFalse(stale_dir.exists(), "stale ap-restore-drill.* dir under shm base must be swept at startup")
             self.assertEqual(self.shm_drill_dirs(), set())
         finally:
             shutil.rmtree(stale_dir, ignore_errors=True)
@@ -413,6 +418,7 @@ exec "{self.gpg_bin}" "$@"
         env = dict(os.environ)
         env["PATH"] = f"{self.fake_bin}:{env.get('PATH', '')}"
         env["AP_BACKUP_CONFIG"] = str(self.cfg_path)
+        env["AP_DRILL_SHM_BASE"] = str(self.shm_base)
         env["ONT_ROLE"] = "measure"
         env["TEST_TMP"] = str(self.tmp)
         env["TEST_CALLS_LOG"] = str(self.calls_log)
@@ -445,14 +451,14 @@ exec "{self.gpg_bin}" "$@"
 
             gnupg_path = Path(ready_file.read_text(encoding="utf-8").strip())
             work_path = gnupg_path.parent
-            self.assertEqual(work_path.parent, Path("/dev/shm"))
+            self.assertEqual(work_path.parent, self.shm_base)
             self.assertTrue(work_path.name.startswith("ap-restore-drill."))
             self.assertTrue(gnupg_path.is_dir(), "ephemeral GNUPGHOME should exist while decrypting")
 
             os.killpg(proc.pid, signal.SIGTERM)
             proc.communicate(timeout=10)
             self.assertNotEqual(proc.returncode, 0)
-            self.assertFalse(work_path.exists(), "ephemeral /dev/shm dir must be removed on SIGTERM")
+            self.assertFalse(work_path.exists(), "ephemeral shm dir must be removed on SIGTERM")
             self.assertEqual(self.shm_drill_dirs() - before_shm, set())
         finally:
             if proc.poll() is None:
@@ -463,6 +469,101 @@ exec "{self.gpg_bin}" "$@"
                 proc.wait(timeout=5)
             if gnupg_path is not None:
                 shutil.rmtree(gnupg_path.parent, ignore_errors=True)
+
+    def test_concurrent_drill_in_separate_shm_base_does_not_delete_live_run(self) -> None:
+        db = self.tmp / "ok.sqlite"
+        make_work_db(db)
+        sha = sha256_file(db)
+        self.encrypt_to_remote(db, f"work-20261209T030000Z-{sha[:12]}.sqlite.gpg")
+
+        shm_base_a = Path(tempfile.mkdtemp(prefix="drlshma.", dir="/dev/shm"))
+        os.chmod(shm_base_a, 0o700)
+        ready_file = self.tmp / "drill_a_ready.txt"
+        release_file = self.tmp / "drill_a_release.txt"
+        write_exec(
+            self.fake_bin / "gpg",
+            f"""#!/usr/bin/env bash
+if [ -n "${{TEST_DECRYPT_GATE:-}}" ]; then
+  for arg in "$@"; do
+    if [ "$arg" = "--decrypt" ]; then
+      printf '%s\\n' "${{GNUPGHOME:-}}" > "$TEST_DECRYPT_READY"
+      for _ in $(seq 1 300); do
+        [ -f "$TEST_DECRYPT_RELEASE" ] && break
+        sleep 0.05
+      done
+    fi
+  done
+fi
+exec "{self.gpg_bin}" "$@"
+""",
+        )
+
+        env_a = dict(os.environ)
+        env_a["PATH"] = f"{self.fake_bin}:{env_a.get('PATH', '')}"
+        env_a["AP_BACKUP_CONFIG"] = str(self.cfg_path)
+        env_a["AP_DRILL_SHM_BASE"] = str(shm_base_a)
+        env_a["ONT_ROLE"] = "measure"
+        env_a["TEST_TMP"] = str(self.tmp)
+        env_a["TEST_CALLS_LOG"] = str(self.calls_log)
+        env_a["TEST_SECRET_KEY_FILE"] = str(self.sec_asc)
+        env_a["TEST_ONT_BODY_LOG"] = str(self.ont_body_log)
+        env_a["TEST_ONT_ENV_LOG"] = str(self.ont_env_log)
+        env_a["TEST_DECRYPT_GATE"] = "1"
+        env_a["TEST_DECRYPT_READY"] = str(ready_file)
+        env_a["TEST_DECRYPT_RELEASE"] = str(release_file)
+
+        proc_a = subprocess.Popen(
+            ["bash", str(DRILL_SCRIPT)],
+            env=env_a,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                if ready_file.is_file() and ready_file.read_text(encoding="utf-8").strip():
+                    break
+                if proc_a.poll() is not None:
+                    out_a, err_a = proc_a.communicate(timeout=5)
+                    self.fail(f"drill A exited early: rc={proc_a.returncode} out={out_a} err={err_a}")
+                time.sleep(0.05)
+            else:
+                self.fail("timed out waiting for drill A to reach decryption stage")
+
+            work_a = Path(ready_file.read_text(encoding="utf-8").strip()).parent
+            self.assertEqual(work_a.parent, shm_base_a)
+            self.assertTrue(work_a.is_dir())
+
+            # Drill B runs concurrently in its own private shm base (self.shm_base).
+            proc_b = self.run_drill()
+            self.assertEqual(proc_b.returncode, 0, msg=f"drill B failed: out={proc_b.stdout} err={proc_b.stderr}")
+            self.assertEqual(json.loads(proc_b.stdout.strip())["status"], "ok")
+            self.assertTrue(work_a.is_dir(), "drill B's sweep must not remove drill A's live work directory")
+
+            # Release drill A so it finishes decrypting and completes cleanly.
+            release_file.write_text("go\n", encoding="utf-8")
+            out_a, err_a = proc_a.communicate(timeout=30)
+            self.assertEqual(proc_a.returncode, 0, msg=f"drill A failed: out={out_a} err={err_a}")
+            summary_a = json.loads(out_a.strip())
+            self.assertEqual(summary_a["status"], "ok")
+            self.assertEqual(self.shm_drill_dirs(shm_base_a), set())
+            self.assertEqual(self.shm_drill_dirs(self.shm_base), set())
+        finally:
+            release_file.write_text("go\n", encoding="utf-8")
+            if proc_a.poll() is None:
+                try:
+                    os.killpg(proc_a.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc_a.wait(timeout=5)
+            shutil.rmtree(shm_base_a, ignore_errors=True)
+
+    def test_invalid_shm_base_refuses_exit_2(self) -> None:
+        for bad_base in ("", "/", "///", "relative/shm", str(self.tmp / "does-not-exist")):
+            proc = self.run_drill({"AP_DRILL_SHM_BASE": bad_base})
+            self.assertEqual(proc.returncode, 2, msg=f"expected rc 2 for AP_DRILL_SHM_BASE={bad_base!r}")
 
 
 class TestDiskSeries(unittest.TestCase):
@@ -711,6 +812,7 @@ class TestDeployUnitsAndDocs(unittest.TestCase):
     def test_restore_drill_units_contract(self) -> None:
         svc = (DEPLOY_DIR / "ap-restore-drill.service").read_text(encoding="utf-8")
         tmr = (DEPLOY_DIR / "ap-restore-drill.timer").read_text(encoding="utf-8")
+        script = DRILL_SCRIPT.read_text(encoding="utf-8")
         self.assertIn("ExecStart=/bin/bash /root/workspace/platforms/lifecycle-platform/scripts/restore-drill.sh", svc)
         self.assertIn("ExecStopPost=/bin/sh -c 'rm -rf /dev/shm/ap-restore-drill.*'", svc)
         self.assertIn("Environment=ONT_ROLE=measure", svc)
@@ -719,6 +821,7 @@ class TestDeployUnitsAndDocs(unittest.TestCase):
         self.assertIn("Persistent=true", tmr)
         self.assertRegex(tmr, r"(?m)^RandomizedDelaySec=.+$")
         self.assertIn("OnCalendar=*-*-01 04:00:00 UTC", tmr)
+        self.assertIn("shm_base=${AP_DRILL_SHM_BASE-/dev/shm}", script)
 
     def test_disk_series_units_contract(self) -> None:
         svc = (DEPLOY_DIR / "ap-disk-series.service").read_text(encoding="utf-8")
@@ -730,6 +833,16 @@ class TestDeployUnitsAndDocs(unittest.TestCase):
         self.assertNotIn("Environment=ONT_ROLE=", svc)
         self.assertIn("Persistent=true", tmr)
         self.assertIn("OnCalendar=*-*-* 03:30:00 UTC", tmr)
+
+    def _extract_manual_restore_block(self) -> str:
+        text = DEPLOY_README.read_text(encoding="utf-8")
+        m = re.search(
+            r"restores the \*\*`work` domain\*\*.*?```sh\n(.*?)\n```",
+            text,
+            flags=re.S,
+        )
+        self.assertIsNotNone(m, "manual work-domain restore code block missing in deploy/README.md")
+        return m.group(1)
 
     def test_deploy_readme_documents_backup_key_and_manual_work_restore(self) -> None:
         text = DEPLOY_README.read_text(encoding="utf-8")
@@ -745,25 +858,135 @@ class TestDeployUnitsAndDocs(unittest.TestCase):
         self.assertIn("authorized Lead restores only", text)
         self.assertIn("content/runtime-references/ONTOLOGY-USE.md:75", text)
         self.assertIn("restores the **`work` domain**", text)
-        # Verify the manual restore block performs a live work-domain restore end-to-end.
-        m = re.search(
-            r"restores the \*\*`work` domain\*\*.*?```sh\n(.*?)\n```",
-            text,
-            flags=re.S,
-        )
-        self.assertIsNotNone(m, "manual work-domain restore code block missing in deploy/README.md")
-        block = m.group(1)
+
+        # Verify the manual restore block stops/waits/restarts ont-serve.service and EVERY deploy/*.timer
+        # and moves -wal/-shm sidecars with work.sqlite rather than deleting them.
+        block = self._extract_manual_restore_block()
+        all_timers = sorted(p.name for p in DEPLOY_DIR.glob("*.timer"))
+        all_timer_services = [t.removesuffix(".timer") + ".service" for t in all_timers]
+        self.assertIn("ap-watch.timer", all_timers)
+        self.assertIn("ap-quota-feed.timer", all_timers)
+        self.assertIn("ap-measure-sessions.timer", all_timers)
+        self.assertIn("ap-restore-drill.timer", all_timers)
+
+        expected_stop = "systemctl stop ont-serve.service " + " ".join(all_timers)
+        expected_is_active = "systemctl is-active ont-serve.service " + " ".join(all_timer_services)
+        expected_start = "systemctl start ont-serve.service " + " ".join(all_timers)
+
         for required in (
             "S=/var/lib/ontology-platform/ont/v2",
-            "systemctl stop ont-serve.service ap-work.timer ap-orchestrate.timer ont-backup.timer ap-deliver.timer",
+            expected_stop,
+            expected_is_active,
             'mv -- "$S/work.sqlite" "$S/work.sqlite.pre-restore.$TS"',
-            'rm -f -- "$S/work.sqlite-wal" "$S/work.sqlite-shm"',
+            'for ext in -wal -shm; do if [ -e "$S/work.sqlite$ext" ]; then mv -- "$S/work.sqlite$ext" "$S/work.sqlite.pre-restore.$TS$ext"; fi; done',
             'install -m 0600 -o root -g root "$W/work.sqlite" "$S/work.sqlite"',
             'ont --store "$S" describe',
-            "systemctl start ont-serve.service ap-work.timer ap-orchestrate.timer ont-backup.timer ap-deliver.timer",
+            expected_start,
             'rm -rf -- "$W"',
         ):
             self.assertIn(required, block)
+        self.assertNotIn('rm -f -- "$S/work.sqlite-wal"', block)
+
+    def test_manual_restore_readme_preserves_uncheckpointed_wal_in_kept_aside_copy(self) -> None:
+        block = self._extract_manual_restore_block()
+        swap_lines = [
+            line
+            for line in block.splitlines()
+            if line.startswith("TS=") or line.startswith("for ext in -wal -shm;")
+        ]
+        self.assertEqual(len(swap_lines), 2, f"expected 2 swap lines in README block, got {swap_lines!r}")
+        swap_snippet = "\n".join(swap_lines)
+
+        with tempfile.TemporaryDirectory(prefix="test-readme-wal-") as td:
+            store = Path(td) / "store"
+            store.mkdir()
+            db_path = store / "work.sqlite"
+
+            # Crash a WAL-mode writer with wal_autocheckpoint=0 after committing one row so the row
+            # lives only in work.sqlite-wal (the exact state after SIGKILL/OOM).
+            writer = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    (
+                        "import os, sqlite3, sys; "
+                        "c = sqlite3.connect(sys.argv[1]); "
+                        "c.execute('PRAGMA journal_mode=WAL'); "
+                        "c.execute('PRAGMA wal_autocheckpoint=0'); "
+                        "c.execute('CREATE TABLE t (v TEXT)'); "
+                        "c.execute('INSERT INTO t VALUES (?)', ('committed-in-wal',)); "
+                        "c.commit(); "
+                        "os._exit(0)"
+                    ),
+                    str(db_path),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(writer.returncode, 0, msg=writer.stderr)
+            self.assertTrue(db_path.is_file())
+            self.assertTrue((store / "work.sqlite-wal").is_file())
+            self.assertGreater((store / "work.sqlite-wal").stat().st_size, 0)
+            self.assertTrue((store / "work.sqlite-shm").is_file())
+
+            proc = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", f'S="$1"\n{swap_snippet}\n', "_", str(store)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"out={proc.stdout} err={proc.stderr}")
+            self.assertFalse((store / "work.sqlite").exists())
+            self.assertFalse((store / "work.sqlite-wal").exists())
+            self.assertFalse((store / "work.sqlite-shm").exists())
+
+            kept = [p for p in store.iterdir() if re.fullmatch(r"work\.sqlite\.pre-restore\.\d{8}T\d{6}Z", p.name)]
+            self.assertEqual(len(kept), 1, msg=f"entries={list(store.iterdir())}")
+            kept_db = kept[0]
+            self.assertTrue((store / f"{kept_db.name}-wal").is_file())
+            self.assertTrue((store / f"{kept_db.name}-shm").is_file())
+
+            con = sqlite3.connect(str(kept_db))
+            try:
+                rows = con.execute("SELECT v FROM t").fetchall()
+            finally:
+                con.close()
+            self.assertEqual(rows, [("committed-in-wal",)], "kept-aside copy must preserve committed WAL rows")
+
+            # Installing a separate restored database at $S/work.sqlite sees only restored rows (no WAL replay).
+            restored = Path(td) / "restored.sqlite"
+            rcon = sqlite3.connect(str(restored))
+            try:
+                rcon.execute("CREATE TABLE t (v TEXT)")
+                rcon.execute("INSERT INTO t VALUES ('from-backup')")
+                rcon.commit()
+            finally:
+                rcon.close()
+            shutil.copy2(restored, db_path)
+            check_con = sqlite3.connect(str(db_path))
+            try:
+                self.assertEqual(check_con.execute("SELECT v FROM t").fetchall(), [("from-backup",)])
+            finally:
+                check_con.close()
+
+            # Clean-shutdown case (no -wal or -shm files present) must also succeed under set -euo pipefail.
+            clean_store = Path(td) / "clean_store"
+            clean_store.mkdir()
+            shutil.copy2(restored, clean_store / "work.sqlite")
+            proc_clean = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", f'S="$1"\n{swap_snippet}\n', "_", str(clean_store)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_clean.returncode, 0, msg=f"out={proc_clean.stdout} err={proc_clean.stderr}")
+            self.assertFalse((clean_store / "work.sqlite").exists())
+            clean_kept = [
+                p for p in clean_store.iterdir() if re.fullmatch(r"work\.sqlite\.pre-restore\.\d{8}T\d{6}Z", p.name)
+            ]
+            self.assertEqual(len(clean_kept), 1)
 
 
 if __name__ == "__main__":
