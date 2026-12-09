@@ -73,4 +73,4 @@ Fix `code`, `field`, `rule`, `hint`; never retry refused calls unchanged.
 | `projection_stale` | Repair schema/projection mismatch |
 | `store_busy` | Retry after short wait (`ap` retries) |
 
-Reconnect `ont` MCP after engine installs (`BUILD-AND-DELIVERY.md` section 5). Backups: `/var/lib/ontology-platform/ont/v2/backup/`. Archival: `ap-store-archive`, `ap-storage-check`, `docs/adr/ADR-001-storage-scaling-osv2-cloudsql.md`.
+Reconnect `ont` MCP after engine installs (`BUILD-AND-DELIVERY.md` section 5). Backups: `/var/lib/ontology-platform/ont/v2/backup/` (authorized Lead restores only). Archival: `ap-store-archive`, `ap-storage-check`, `docs/adr/ADR-001-storage-scaling-osv2-cloudsql.md`.
