@@ -624,7 +624,10 @@ class Session(unittest.TestCase):
         code, out, r = self.w.answers("--agy-account", custom, "--samples", "1", "--case", "one", reader="agy-hydrogen")
         self.assertEqual((code, r.stderr), (0, ""), out)
         agy, = self.w.units()
-        self.assertEqual(props(agy, "ReadWritePaths"), ["-/tmp", "-%s/.gemini/antigravity-cli" % custom])
+        real_dir = os.path.realpath(str(real))
+        rw = props(agy, "ReadWritePaths")
+        self.assertEqual(rw, ["-/tmp", "-%s" % real_dir])
+        self.assertNotIn("-%s/.gemini/antigravity-cli" % custom, rw)
         self.assertEqual(self.w.lines("cli.jsonl")[-1]["agy_token_link"],
                          "%s/.gemini/antigravity-cli/antigravity-oauth-token" % custom)
         self.assertEqual(json.loads((self.w.out / "agy-hydrogen" / "run.json").read_text())["agy_account"], str(custom))
@@ -635,6 +638,8 @@ class Session(unittest.TestCase):
                                    "--samples", "1", "--case", "one")
         if os.path.isfile("/root/.agy-template-c/.gemini/antigravity-cli/antigravity-oauth-token"):
             self.assertEqual((code, r.stderr), (0, ""), out)
+            expected_dir = os.path.dirname(os.path.realpath("/root/.agy-template-c/.gemini/antigravity-cli/antigravity-oauth-token"))
+            self.assertEqual(props(self.w.units()[-1], "ReadWritePaths"), ["-/tmp", "-%s" % expected_dir])
             self.assertEqual(json.loads((out2 / "agy-hydrogen" / "run.json").read_text())["agy_account"],
                              "/root/.agy-template-c")
             self.assertEqual(self.w.lines("cli.jsonl")[-1]["agy_token_link"],
@@ -681,6 +686,19 @@ class Refusals(unittest.TestCase):
             self.assertEqual(self.status("answers", "--reader", "agy-hydrogen", "--root", self.w.root, "--out", self.w.out,
                                          "--agy-account", bad),
                              {"status": "agy_token_missing"}, bad)
+        unreadable = self.w.t / "unreadable-agy"
+        (unreadable / ".gemini" / "antigravity-cli").mkdir(parents=True)
+        tok = unreadable / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+        tok.write_text("synthetic")
+        tok.chmod(0o000)
+        self.addCleanup(lambda p=tok: p.chmod(0o600) if p.exists() else None)
+        linked = self.w.t / "unreadable-linked-agy"
+        (linked / ".gemini" / "antigravity-cli").mkdir(parents=True)
+        os.symlink(tok, linked / ".gemini" / "antigravity-cli" / "antigravity-oauth-token")
+        for bad in (unreadable, linked):
+            self.assertEqual(self.status("answers", "--reader", "agy-hydrogen", "--root", self.w.root, "--out", self.w.out,
+                                         "--agy-account", bad),
+                             {"status": "agy_token_unreadable"}, bad)
         self.assertEqual(self.w.lines("systemd-run.jsonl"), [])
         self.assertEqual(self.w.lines("cli.jsonl"), [])
         self.assertFalse((self.w.out / "agy-hydrogen" / "run.json").exists())

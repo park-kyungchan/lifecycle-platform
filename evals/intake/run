@@ -296,8 +296,10 @@ def cmd_answers(a):
     if not a.agy_account:
         R.refuse("usage")
     a.agy_account = os.path.abspath(os.path.expanduser(a.agy_account))
-    if a.reader == "agy-hydrogen" and not os.path.isfile(R.agy_token(a.agy_account)):
-        R.refuse("agy_token_missing")
+    if a.reader == "agy-hydrogen":
+        err = R.agy_token_error(a.agy_account)
+        if err:
+            R.refuse(err)
     cases, digests = load_cases(a.cases)
     if [c for c in a.case if c not in cases]:
         R.refuse("case_unknown")
