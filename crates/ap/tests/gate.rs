@@ -1070,6 +1070,8 @@ mod merge_loop {
         posted_statuses: Vec<(String, String)>,
         lead_reviews: std::collections::BTreeMap<String, String>,
         cross_repo: bool,
+        /// The status read fails (HTTP 502) this many times before it answers.
+        status_read_failures: usize,
         merge_calls: Vec<Vec<String>>,
         base: Instant,
         clock: Duration,
@@ -1114,6 +1116,7 @@ mod merge_loop {
                     "success".to_owned(),
                 )]),
                 cross_repo: false,
+                status_read_failures: 0,
                 merge_calls: vec![],
                 base: Instant::now(),
                 clock: Duration::ZERO,
@@ -1142,6 +1145,14 @@ mod merge_loop {
                 exit: Some(0),
                 stdout: bytes.clone(),
                 bytes,
+            }
+        }
+        fn failed_reply() -> Reply {
+            Reply {
+                success: false,
+                exit: Some(1),
+                stdout: vec![],
+                bytes: b"HTTP 502".to_vec(),
             }
         }
     }
@@ -1280,6 +1291,10 @@ mod merge_loop {
                     && argv[1].contains("/commits/")
                     && argv[1].ends_with("/status")
                 {
+                    if self.status_read_failures > 0 {
+                        self.status_read_failures -= 1;
+                        return Ok(Self::failed_reply());
+                    }
                     let head = argv[1]
                         .split("/commits/")
                         .nth(1)
@@ -1677,7 +1692,7 @@ mod merge_loop {
 
     // spec: specs/ap/gate.md#R4
     #[test]
-    fn merge_level_head_without_github_lead_review_stops_review_missing() {
+    fn merge_level_head_without_github_lead_review_posts_success_and_merges() {
         let fx = BareFixture::new("probe-no-gh-status");
         let h1 = fx.commit_on("feat/pr", "a.txt", "base a\nchange\n", "change");
         let mut fake = MergeFake::new(
@@ -1696,13 +1711,112 @@ mod merge_loop {
             "scratch_dir": fx.scratch_str(),
         });
         let (ans, code) = execute_merge(&mut fake, &req).unwrap();
+        assert_eq!((ans["end"].as_str(), code), (Some("merged"), 0), "{ans}");
+        assert_eq!(ans["rounds"][0]["posted_lead_review"], true, "{ans}");
+        assert_eq!(fake.posted_statuses.len(), 1, "{ans}");
+        assert!(fake.posted_statuses[0].0.ends_with(&h1), "{ans}");
+        assert_eq!(fake.posted_statuses[0].1, "state=success", "{ans}");
+        assert_eq!(fake.merge_calls.len(), 1, "{ans}");
+    }
+
+    // spec: specs/ap/gate.md#R4
+    #[test]
+    fn merge_level_head_with_failed_github_lead_review_stops_review_missing() {
+        let fx = BareFixture::new("probe-failed-gh-status");
+        let h1 = fx.commit_on("feat/pr", "a.txt", "base a\nchange\n", "change");
+        let mut fake = MergeFake::new(
+            &fx,
+            "feat/pr",
+            &h1,
+            vec!["SUCCESS"],
+            vec![MergeAction::Succeed],
+        );
+        fake.lead_reviews.insert(h1.clone(), "failure".into());
+        let req = json!({
+            "repository": "o/r",
+            "pull_request": 7,
+            "head": h1,
+            "remote": fx.remote_str(),
+            "scratch_dir": fx.scratch_str(),
+        });
+        let (ans, code) = execute_merge(&mut fake, &req).unwrap();
         assert_eq!(
             (ans["end"].as_str(), code),
             (Some("review_missing"), 11),
             "{ans}"
         );
         assert_eq!(ans["review_missing"]["reason"], "lead_review_not_success");
+        assert!(fake.posted_statuses.is_empty(), "{ans}");
         assert!(fake.merge_calls.is_empty(), "{ans}");
+    }
+
+    // spec: specs/ap/gate.md#R4
+    #[test]
+    fn merge_with_unreadable_lead_review_never_posts_over_failure() {
+        let fx = BareFixture::new("probe-unreadable-gh-status");
+        let h1 = fx.commit_on("feat/pr", "a.txt", "base a\nchange\n", "change");
+        let mut fake = MergeFake::new(
+            &fx,
+            "feat/pr",
+            &h1,
+            vec!["SUCCESS"],
+            vec![MergeAction::Succeed],
+        );
+        fake.lead_reviews.insert(h1.clone(), "failure".into());
+        fake.status_read_failures = 1;
+        let req = json!({
+            "repository": "o/r",
+            "pull_request": 7,
+            "head": h1,
+            "remote": fx.remote_str(),
+            "scratch_dir": fx.scratch_str(),
+        });
+        let (ans, code) = execute_merge(&mut fake, &req).unwrap();
+        assert_eq!(
+            (ans["end"].as_str(), code),
+            (Some("review_missing"), 11),
+            "{ans}"
+        );
+        assert!(fake.posted_statuses.is_empty(), "{ans}");
+        assert!(fake.merge_calls.is_empty(), "{ans}");
+        assert_eq!(fake.lead_reviews[&h1], "failure");
+    }
+
+    // spec: specs/ap/gate.md#R4
+    #[test]
+    fn merge_posts_over_a_pending_lead_review_but_not_another_state() {
+        for (state, merged) in [("pending", true), ("queued", false)] {
+            let fx = BareFixture::new(&format!("probe-{state}-gh-status"));
+            let h1 = fx.commit_on("feat/pr", "a.txt", "base a\nchange\n", "change");
+            let mut fake = MergeFake::new(
+                &fx,
+                "feat/pr",
+                &h1,
+                vec!["SUCCESS"],
+                vec![MergeAction::Succeed],
+            );
+            fake.lead_reviews.insert(h1.clone(), state.into());
+            let req = json!({
+                "repository": "o/r",
+                "pull_request": 7,
+                "head": h1,
+                "remote": fx.remote_str(),
+                "scratch_dir": fx.scratch_str(),
+            });
+            let (ans, _) = execute_merge(&mut fake, &req).unwrap();
+            let want = if merged { "merged" } else { "review_missing" };
+            assert_eq!(ans["end"], want, "{state}: {ans}");
+            assert_eq!(
+                fake.posted_statuses.len(),
+                usize::from(merged),
+                "{state}: {ans}"
+            );
+            assert_eq!(
+                fake.merge_calls.len(),
+                usize::from(merged),
+                "{state}: {ans}"
+            );
+        }
     }
 
     // spec: specs/ap/gate.md#R2
