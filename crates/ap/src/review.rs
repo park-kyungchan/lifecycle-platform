@@ -158,9 +158,6 @@ pub(crate) fn pr(s: &mut impl System, repository: &str, number: &Value) -> Resul
     }
     parse(reply, "review_head_differs")
 }
-/// Fixed bash pipeline that streams `git diff` into `git patch-id --stable` with `-o pipefail`
-/// so large diffs never exceed the subprocess stdout buffer and a failed diff never passes as empty.
-const PATCH_ID_SCRIPT: &str = r#"git --no-replace-objects -C "$1" -c core.hooksPath=/dev/null -c core.fsmonitor=false diff --no-ext-diff --no-textconv --no-color --no-renames --binary "$2" "$3" | git patch-id --stable"#;
 /// Maximum number of first-parent commits walked between an accepted head and a re-leveled head.
 const CARRY_MAX_COMMITS: usize = 100;
 
@@ -465,40 +462,33 @@ fn verify_base_only_merges(
     }
     Ok(())
 }
-fn patch_id(
-    s: &mut impl System,
-    wt: &str,
-    mb: &str,
-    head: &str,
-) -> Result<Option<String>, Failure> {
-    let argv = args(&[
-        "-o",
-        "pipefail",
-        "-c",
-        PATCH_ID_SCRIPT,
-        "bash",
+/// Exact bytes of `git diff --binary --full-index --no-renames <from> <to>` (`specs/ap/unit-run.md` R37).
+fn diff_bytes(s: &mut impl System, wt: &str, from: &str, to: &str) -> Result<Vec<u8>, Failure> {
+    let words = [
+        "--no-replace-objects",
+        "-C",
         wt,
-        mb,
-        head,
-    ]);
-    let reply = s.call("bash", &argv, &Value::Null, 30_000)?;
+        GIT_SAFE[0],
+        GIT_SAFE[1],
+        GIT_SAFE[2],
+        GIT_SAFE[3],
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--no-renames",
+        "--binary",
+        "--full-index",
+        from,
+        to,
+    ];
+    let reply = s.call("git", &args(&words), &Value::Null, 120_000)?;
     if !reply.success {
-        return Err(carry_refused(
-            "head",
-            "git_failed",
-            json!({"step": "patch_id"}),
-        ));
+        return Err(carry_refused("head", "git_failed", json!({"step": "diff"})));
     }
-    let out = String::from_utf8(reply.stdout)
-        .map_err(|_| carry_refused("head", "git_failed", json!({"step": "patch_id"})))?;
-    let token = out.split_whitespace().next().unwrap_or("");
-    if hex40(token) {
-        Ok(Some(token.to_owned()))
-    } else {
-        Ok(None)
-    }
+    Ok(reply.stdout)
 }
-fn verify_same_patch_id(
+fn verify_same_diff(
     s: &mut impl System,
     wt: &str,
     base: &str,
@@ -525,16 +515,19 @@ fn verify_same_patch_id(
             json!({"step": "merge_base_head"}),
         ));
     }
-    let pid1 = patch_id(s, wt, mb1, from_head)?;
-    let pid2 = patch_id(s, wt, mb2, head)?;
-    match (pid1, pid2) {
-        (Some(a), Some(b)) if a == b => Ok(a),
-        (a, b) => Err(carry_refused(
+    let diff1 = diff_bytes(s, wt, mb1, from_head)?;
+    let diff2 = diff_bytes(s, wt, mb2, head)?;
+    if diff1.is_empty() || diff1 != diff2 {
+        return Err(carry_refused(
             "head",
             "patch_differs",
-            json!({"from_patch_id": a, "head_patch_id": b}),
-        )),
+            json!({
+                "from_diff_sha256": digest(&diff1),
+                "head_diff_sha256": digest(&diff2),
+            }),
+        ));
     }
+    Ok(digest(&diff1))
 }
 fn carry_forward(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
     if let Some(kind) = r.get("kind") {
@@ -567,7 +560,7 @@ fn carry_forward(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
     let prior = find_prior(s, r, repository, number, head)?;
     let base_oid = resolve_base(s, &wt, requested_base, p["baseRefName"].as_str())?;
     verify_base_only_merges(s, &wt, &prior.head, head, &base_oid)?;
-    let pid = verify_same_patch_id(s, &wt, &base_oid, &prior.head, head)?;
+    let diff_sha256 = verify_same_diff(s, &wt, &base_oid, &prior.head, head)?;
     let from_key = text(&prior.id, "native_key")?;
     let new_review = if let Some(unit_id) = &prior.unit {
         let req_id = format!(
@@ -651,7 +644,7 @@ fn carry_forward(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
         "report": prior.report,
         "report_sha256": prior.report_sha256,
         "prompt_sha256": prior.prompt_sha256,
-        "patch_id": pid,
+        "diff_sha256": diff_sha256,
         "lead_review": "success",
     }))
 }

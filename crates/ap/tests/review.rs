@@ -1029,7 +1029,7 @@ fn carry_forward_accepted_on_base_only_merge_with_same_patch_id() {
     assert_eq!(ans["report"], REPORT);
     assert_eq!(ans["report_sha256"], report_hash);
     assert_eq!(ans["lead_review"], "success");
-    assert_eq!(ans["patch_id"].as_str().unwrap().len(), 40);
+    assert_eq!(ans["diff_sha256"].as_str().unwrap().len(), 64);
     s.finish();
 }
 
@@ -1369,5 +1369,62 @@ fn carry_forward_refuses_different_pull_request() {
     let e = execute(&mut s, "start", &req).unwrap_err();
     assert_eq!(e.code, "review_carry_refused");
     assert_eq!(e.detail["reason"], "no_prior_accept");
+    s.finish();
+}
+
+// spec: specs/ap/review.md#R3
+#[test]
+fn carry_forward_refuses_evil_merge_whitespace_only_edit() {
+    let repo = TempRepo::new("probe-ws");
+    let prompt_hash = hash(b"Review this head\n");
+    let report_hash = hash(VERDICT);
+
+    repo.git(&["checkout", "--quiet", "-b", "feat/x"]);
+    repo.write("a.txt", "base a\nrm -rf $DIR/build\n");
+    repo.git(&["commit", "--quiet", "-am", "pr change"]);
+    let h1 = repo.rev("HEAD");
+
+    repo.git(&["checkout", "--quiet", "main"]);
+    repo.write("b.txt", "base b\nmain change\n");
+    repo.git(&["commit", "--quiet", "-am", "main moves"]);
+    let b1 = repo.rev("HEAD");
+
+    repo.git(&["checkout", "--quiet", "feat/x"]);
+    repo.git(&["merge", "--quiet", "--no-edit", "main"]);
+    // Evil merge: the merge commit also edits the PR's own line (whitespace only, new meaning).
+    repo.write("a.txt", "base a\nrm -rf $DIR /build\n");
+    repo.git(&["commit", "--quiet", "--amend", "--no-edit", "-a"]);
+    let h2 = repo.rev("HEAD");
+
+    let prior = review_obj(
+        "rev-h1",
+        json!({
+            "status": "closed",
+            "kind": "packet",
+            "verdict": "accept",
+            "repository": "owner/repo",
+            "pull_request": 12,
+            "head": h1,
+            "model": "reviewer-model",
+            "effort": "high",
+            "prompt": PROMPT,
+            "prompt_sha256": prompt_hash,
+            "report": REPORT,
+            "report_sha256": report_hash,
+            "closed_at": "2026-12-09T08:00:00Z",
+        }),
+    );
+    let mut s = Hybrid::new(vec![pr(&h2, "OPEN", "main"), search_reviews(vec![prior])]);
+    let req = json!({
+        "repository": "owner/repo",
+        "pull_request": 12,
+        "head": h2,
+        "base": b1,
+        "worktree": repo.path_str(),
+        "carry_forward": true,
+    });
+    let e = execute(&mut s, "start", &req).unwrap_err();
+    assert_eq!(e.code, "review_carry_refused");
+    assert_eq!(e.detail["reason"], "patch_differs");
     s.finish();
 }
