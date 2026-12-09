@@ -16,7 +16,7 @@ The contract of each kept verb is its specification under `specs/ap/`; its secti
 | `watch` | `ap watch [--read-settings \| --record-login --totp-file <path> [--replace]]` | `specs/ap/watch.md` |
 | `check` | `ap check <dir> [--timeout <seconds>] [--reason <text>] [-- <command> [<arg>...]]` | `specs/ap/check.md` |
 | `measure` | `ap measure sessions [--since <YYYY-MM-DD>]` | `specs/ap/measure.md` |
-| `orchestrate` | `ap orchestrate <start\|step\|signal\|emit\|rule\|tick\|status> [--state-dir <dir>]` | `specs/ap/orchestrate.md` |
+| `orchestrate` | `ap orchestrate <start\|step\|signal\|emit\|rule\|tick\|status> [--state-dir <dir>] [--store <dir>]` | `specs/ap/orchestrate.md` |
 | `routing` | `ap routing [--store <path>] [--text]` | `specs/ap/routing.md` |
 | `door` | `ap door <socket>` | `specs/ap/door.md` |
 | `gate` | `ap gate < request.json` | section "The gate" |
@@ -274,7 +274,7 @@ Every apply of `ap` names its role, and the work schema's grants give each role 
 
 ## Orchestrator
 
-`ap orchestrate <start|step|signal|emit|rule|tick|status> [--state-dir <dir>]`: `specs/ap/orchestrate.md`. Durable WAL-backed event orchestrator implementing Palantir Agent Stack sessions, DevCon 6 idempotent `step_run` replay deduplication and zero-compute `signal_wait`/`signal_recv` suspend/rehydrate, immutable L3 session-boundary affinity, Palantir Automate declarative rules (condition, cooldown, fallback), and Anthropic Always-On event inbox sweeps (`deploy/ap-orchestrate.service` and `deploy/ap-orchestrate.timer`).
+`ap orchestrate <start|step|signal|emit|rule|tick|status> [--state-dir <dir>] [--store <dir>]`: `specs/ap/orchestrate.md`. Durable WAL-backed event orchestrator implementing Palantir Agent Stack sessions, DevCon 6 idempotent `step_run` replay deduplication and zero-compute `signal_wait`/`signal_recv` suspend/rehydrate, immutable L3 session-boundary affinity, closed-effect Palantir Automate rules (`notify:local` using a transactional outbox staged in `outbox_pending` with all-or-nothing per-event 500-slot admission, mode `0600` state files, directory fsync after `state.json` rename, `outbox_seq` raised above `outbox.jsonl` ids, and `(id, rule, event)` tail-window dedup, cooldown, `evaluation_failed` on condition-read failures, bounded `1..=5` retries before `fallback_action` stages once, transition-only failure logging, and `rule_runs` capped at 500), read-only store polling for `finding_urgent` and ISO-weekly `weekly_digest` events (`ont --sql-store` under role `dispatch`), and `status` visibility (`rule_runs`, `outbox_recent`) (`deploy/ap-orchestrate.service` with `UMask=0077` and `deploy/ap-orchestrate.timer`).
 
 ## Evolve
 
