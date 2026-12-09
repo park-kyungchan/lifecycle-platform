@@ -2981,6 +2981,7 @@ impl Run {
             "--no-ext-diff",
             "--no-textconv",
             "--no-color",
+            "--ignore-submodules=none",
             "--binary",
             "--full-index",
             from,

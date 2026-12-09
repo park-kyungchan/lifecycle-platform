@@ -590,6 +590,7 @@ fn diff_bytes(s: &mut impl System, wt: &str, from: &str, to: &str) -> Result<Vec
         "--no-textconv",
         "--no-color",
         "--no-renames",
+        "--ignore-submodules=none",
         "--binary",
         "--full-index",
         from,
