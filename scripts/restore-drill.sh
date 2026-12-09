@@ -125,25 +125,21 @@ if [ -z "$fail_code" ]; then
 fi
 
 # 4. Decrypt backup inside /dev/shm.
-# One retry after restarting this drill's own agent: on CI's GnuPG 2.4.8 the first decrypt of a run
-# that waited beside another drill answered "Bad secret key" with the key imported (cause unknown).
-decrypt_once() {
-  GNUPGHOME="$work_dir/gnupg" gpg --batch --no-tty --quiet --yes --output "$work_dir/work.sqlite" \
-    --decrypt "$work_dir/backup.sqlite.gpg" < /dev/null > /dev/null 2> "$work_dir/gpg-decrypt.err" \
-    && [ -s "$work_dir/work.sqlite" ]
-}
 if [ -z "$fail_code" ]; then
-  if ! decrypt_once; then
-    # gpg's own diagnostics (no key material) go to stderr so a failed attempt names its cause.
+  # gpg's own diagnostics (no key material) go to stderr on failure so a failed run names its cause.
+  if ! GNUPGHOME="$work_dir/gnupg" gpg --batch --no-tty --quiet --output "$work_dir/work.sqlite" \
+    --decrypt "$work_dir/backup.sqlite.gpg" < /dev/null > /dev/null 2> "$work_dir/gpg-decrypt.err" \
+    || [ ! -s "$work_dir/work.sqlite" ]; then
+    fail_code=decrypt_failed
     tail -n 3 -- "$work_dir/gpg-decrypt.err" | sed 's/^/restore-drill: gpg: /' >&2 || true
-    printf 'restore-drill: secret keys %s, key files %s; restarting the agent and retrying once\n' \
-      "$(GNUPGHOME="$work_dir/gnupg" gpg --batch --list-secret-keys --with-colons 2> /dev/null | grep -c '^sec' || true)" \
-      "$(find "$work_dir/gnupg/private-keys-v1.d" -type f 2> /dev/null | wc -l)" >&2 || true
-    GNUPGHOME="$work_dir/gnupg" gpgconf --kill gpg-agent > /dev/null 2>&1 || true
-    if ! decrypt_once; then
-      fail_code=decrypt_failed
-      tail -n 3 -- "$work_dir/gpg-decrypt.err" | sed 's/^/restore-drill: gpg retry: /' >&2 || true
-    fi
+    # Key state only (counts, socket path, agent pid): no key material.
+    {
+      printf 'restore-drill: secret keys %s, key files %s, agent socket %s\n' \
+        "$(GNUPGHOME="$work_dir/gnupg" gpg --batch --list-secret-keys --with-colons 2> /dev/null | grep -c '^sec' || true)" \
+        "$(find "$work_dir/gnupg/private-keys-v1.d" -type f 2> /dev/null | wc -l)" \
+        "$(GNUPGHOME="$work_dir/gnupg" gpgconf --list-dirs agent-socket 2> /dev/null)"
+      printf 'restore-drill: gpg %s\n' "$(gpg --version 2> /dev/null | head -n 1)"
+    } >&2 || true
   fi
 fi
 

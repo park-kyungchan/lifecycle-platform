@@ -485,7 +485,7 @@ exec "{self.gpg_bin}" "$@"
             f"""#!/usr/bin/env bash
 if [ -n "${{TEST_DECRYPT_GATE:-}}" ]; then
   for arg in "$@"; do
-    if [ "$arg" = "--decrypt" ]; then
+    if [ "$arg" = "--import" ]; then
       printf '%s\\n' "${{GNUPGHOME:-}}" > "$TEST_DECRYPT_READY"
       for _ in $(seq 1 300); do
         [ -f "$TEST_DECRYPT_RELEASE" ] && break
@@ -530,7 +530,7 @@ exec "{self.gpg_bin}" "$@"
                     self.fail(f"drill A exited early: rc={proc_a.returncode} out={out_a} err={err_a}")
                 time.sleep(0.05)
             else:
-                self.fail("timed out waiting for drill A to reach decryption stage")
+                self.fail("timed out waiting for drill A to reach its key import")
 
             work_a = Path(ready_file.read_text(encoding="utf-8").strip()).parent
             self.assertEqual(work_a.parent, shm_base_a)
