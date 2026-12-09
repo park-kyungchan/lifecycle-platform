@@ -2890,11 +2890,13 @@ mod tests {
         }
     }
 
+    type LaunchCall = (Vec<String>, Vec<(String, String)>);
+
     struct FakeCloudSys {
         clock: Instant,
         env: Vec<(String, String)>,
         calls: Vec<(String, Vec<String>)>,
-        launches: Vec<(Vec<String>, Vec<(String, String)>)>,
+        launches: Vec<LaunchCall>,
         gcloud_describe: Result<String, ()>,
         gcloud_start_ok: bool,
         pc_ping_ok: bool,
