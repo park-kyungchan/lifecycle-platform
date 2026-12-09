@@ -257,7 +257,17 @@ fn collect_dependabot(
     Ok(())
 }
 
-fn read_settings(s: &impl System, dir: &Path, now: u64) -> Result<Value, String> {
+struct FailedSettingsRead {
+    cause: String,
+    read_at: String,
+    last_good_read_at: String,
+}
+
+fn read_settings(
+    s: &impl System,
+    dir: &Path,
+    now: u64,
+) -> Result<(Value, Option<FailedSettingsRead>), String> {
     let path = dir.join("settings.json");
     let path_str = path.to_string_lossy();
     let bytes = match s.read(&path_str) {
@@ -274,7 +284,10 @@ fn read_settings(s: &impl System, dir: &Path, now: u64) -> Result<Value, String>
     else {
         return Err("settings.json malformed".to_owned());
     };
-    let Some(read_at) = obj.get("read_at").and_then(Value::as_str).and_then(epoch) else {
+    let Some(read_at_str) = obj.get("read_at").and_then(Value::as_str) else {
+        return Err("settings.json malformed".to_owned());
+    };
+    let Some(read_at) = epoch(read_at_str) else {
         return Err("settings.json malformed".to_owned());
     };
     let Some(exit_val) = obj.get("exit") else {
@@ -297,14 +310,42 @@ fn read_settings(s: &impl System, dir: &Path, now: u64) -> Result<Value, String>
     if cause.is_none() && !answer.is_object() {
         return Err("settings.json malformed".to_owned());
     }
+    let last_good = match obj.get("last_good") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(lg)) => {
+            let Some(lg_read_at_str) = lg.get("read_at").and_then(Value::as_str) else {
+                return Err("settings.json malformed".to_owned());
+            };
+            let Some(lg_read_at) = epoch(lg_read_at_str) else {
+                return Err("settings.json malformed".to_owned());
+            };
+            let Some(lg_answer) = lg.get("answer").filter(|v| v.is_object()) else {
+                return Err("settings.json malformed".to_owned());
+            };
+            Some((lg_read_at, lg_read_at_str, lg_answer))
+        }
+        Some(_) => return Err("settings.json malformed".to_owned()),
+    };
     let age = now.saturating_sub(read_at);
     if age > SETTINGS_MAX_AGE {
         return Err(format!("settings.json stale {} min", age / 60));
     }
     if let Some(c) = cause {
+        if let Some((lg_read_at, lg_read_at_str, lg_answer)) = last_good
+            && now.saturating_sub(lg_read_at) <= SETTINGS_MAX_AGE
+        {
+            return Ok((
+                lg_answer.clone(),
+                Some(FailedSettingsRead {
+                    cause: c.to_owned(),
+                    read_at: read_at_str.to_owned(),
+                    last_good_read_at: lg_read_at_str.to_owned(),
+                }),
+            ));
+        }
         return Err(format!("settings read {c}"));
     }
-    Ok(answer.clone())
+    Ok((answer.clone(), None))
 }
 
 fn collect_settings(v: &Value, out: &mut Vec<Signal>) -> Result<(), String> {
@@ -645,7 +686,21 @@ pub(crate) fn detect(
                 collect_dependabot(s, repo, &mut r.signals)?;
             }
         }
-        let answer = read_settings(s, dir, now)?;
+        let (answer, failed_read) = read_settings(s, dir, now)?;
+        if let Some(failed) = failed_read {
+            r.signals.push(Signal::new(
+                format!("settings read {}", failed.cause),
+                "act",
+                &format!(
+                    "settings read failed ({}); using last good answer from {}",
+                    failed.cause, failed.last_good_read_at
+                ),
+                format!(
+                    "read_at {}, cause {}, last_good {}",
+                    failed.read_at, failed.cause, failed.last_good_read_at
+                ),
+            ));
+        }
         collect_settings(&answer, &mut r.signals)?;
     } else {
         r.unknown

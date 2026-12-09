@@ -217,9 +217,74 @@ pub(crate) fn delivery(s: &mut impl System, now: u64, prior: Option<&Value>) -> 
             }
         }
     }
+    let prior_pc_blocked = prior
+        .and_then(|p| p.get("pc_blocked"))
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or(Value::Null);
+    let mut pc_blocked = Value::Null;
+    match last["pc"].as_object() {
+        None => {
+            r.unknown.push("pc".into());
+            pc_blocked = prior_pc_blocked;
+        }
+        Some(pc) => {
+            let host = word(&pc.get("host").cloned().unwrap_or(Value::Null));
+            let result = word(&pc.get("result").cloned().unwrap_or(Value::Null));
+            let pc_code = word(&pc.get("code").cloned().unwrap_or(Value::Null));
+            match result.as_str() {
+                "same" | "installed" => {}
+                "unreachable" => {
+                    // Intermittent spoke offline: preserve prior blocked state and findings without
+                    // falsely closing them; reachability is covered by `pc down` (R30).
+                    r.unknown.push("pc".into());
+                    pc_blocked = prior_pc_blocked;
+                }
+                _ => {
+                    let same = prior_pc_blocked.as_object().filter(|p| {
+                        p.get("host").and_then(Value::as_str) == Some(host.as_str())
+                            && p.get("result").and_then(Value::as_str) == Some(result.as_str())
+                            && p.get("code").and_then(Value::as_str) == Some(pc_code.as_str())
+                    });
+                    let since = same
+                        .and_then(|p| p.get("since"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(now);
+                    pc_blocked = json!({
+                        "host": host,
+                        "result": result,
+                        "code": pc_code,
+                        "since": since,
+                    });
+                    let severity = if now.saturating_sub(since) > 60 * 60 {
+                        "urgent"
+                    } else {
+                        "act"
+                    };
+                    let what =
+                        format!("delivery PC engine sync for {host} ended {result} ({pc_code})");
+                    let evidence = format!(
+                        "last.json at {at}: pc {host} target {} from {} to {} result {result} code {pc_code}",
+                        word(&pc.get("target").cloned().unwrap_or(Value::Null)),
+                        word(&pc.get("from").cloned().unwrap_or(Value::Null)),
+                        word(&pc.get("to").cloned().unwrap_or(Value::Null)),
+                    );
+                    r.signals.push(Signal::new(
+                        format!("pc {host} {result} {pc_code}"),
+                        severity,
+                        &what,
+                        evidence,
+                    ));
+                }
+            }
+        }
+    }
     let mut state = json!({"refusal": refusal});
     if let Some(kept) = known {
         state["failed"] = json!(kept);
+    }
+    if !pc_blocked.is_null() {
+        state["pc_blocked"] = pc_blocked;
     }
     r.state = Some(state);
     Ok(r)

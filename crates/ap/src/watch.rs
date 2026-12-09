@@ -121,7 +121,7 @@ pub(crate) type Reading = Result<Read, String>;
 /// `unreadable`.
 pub fn families(detector: &str) -> Vec<String> {
     let fixed: &[&str] = match detector {
-        "delivery" => &["stale", "end", "checkout"],
+        "delivery" => &["stale", "end", "checkout", "pc"],
         "login" => &["no baseline"],
         "services" => &["failed", "timer"],
         "host" => &[
@@ -136,7 +136,7 @@ pub fn families(detector: &str) -> Vec<String> {
         "accounts" => &["sign-in", "limit"],
         "checks" => &["main red", "dependabot", "settings", "token expiry"],
         "runtimes" => &["cli"],
-        "drift" => &["drift", "drift cloud", "inventory"],
+        "drift" => &["drift", "drift pc ont", "drift cloud", "inventory"],
         _ => &[],
     };
     let mut all: Vec<String> = fixed.iter().map(|f| (*f).to_owned()).collect();
@@ -310,8 +310,51 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
     ExitCode::from(if written.is_ok() { exit } else { 4 })
 }
 
+fn answer_has_failed_repo(ans: &Value) -> bool {
+    ans["repositories"]
+        .as_array()
+        .is_some_and(|repos| repos.iter().any(|entry| entry["result"] == "failed"))
+}
+
+/// Extract the previous good settings answer from an existing `settings.json` (if any).
+fn prior_last_good(bytes: &[u8]) -> Value {
+    let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(bytes) else {
+        return Value::Null;
+    };
+    let valid_good = |v: &Value| {
+        v.as_object().is_some_and(|m| {
+            m.get("read_at")
+                .and_then(Value::as_str)
+                .and_then(epoch)
+                .is_some()
+                && m.get("answer")
+                    .is_some_and(|a| a.is_object() && !answer_has_failed_repo(a))
+        })
+    };
+    if let Some(lg) = obj.get("last_good").filter(|v| valid_good(v)) {
+        return lg.clone();
+    }
+    if obj.get("cause").is_some_and(Value::is_null)
+        && obj
+            .get("read_at")
+            .and_then(Value::as_str)
+            .and_then(epoch)
+            .is_some()
+        && obj
+            .get("answer")
+            .is_some_and(|a| a.is_object() && !answer_has_failed_repo(a))
+    {
+        return json!({
+            "read_at": obj["read_at"],
+            "answer": obj["answer"],
+        });
+    }
+    Value::Null
+}
+
 /// `--read-settings` (R1, R2, R25): run `github/apply --check` and write `settings.json`.
 fn read_settings(s: &mut impl System, dir: &Path) -> (Value, u8) {
+    let prior_bytes = s.read(&dir.join("settings.json").to_string_lossy()).ok();
     let reply = checks::run_settings_check(s);
     let read_at = stamp(s.wall());
     let (exit, cause, answer) = match reply {
@@ -322,6 +365,9 @@ fn read_settings(s: &mut impl System, dir: &Path) -> (Value, u8) {
                     .ok()
                     .filter(Value::is_object)
                 {
+                    Some(ans) if answer_has_failed_repo(&ans) => {
+                        (json!(code), json!("failed"), ans)
+                    }
                     Some(ans) => (json!(code), Value::Null, ans),
                     None => (json!(code), json!("not_json"), Value::Null),
                 }
@@ -330,18 +376,29 @@ fn read_settings(s: &mut impl System, dir: &Path) -> (Value, u8) {
             }
         }
         Err(f) => {
-            let cause = match f.detail["cause"].as_str() {
-                Some("timeout") => "timeout",
-                _ => "spawn",
-            };
+            let cause = f.detail["cause"]
+                .as_str()
+                .filter(|c| {
+                    matches!(
+                        *c,
+                        "timeout" | "spawn" | "output_too_large" | "output_read" | "stdin"
+                    )
+                })
+                .unwrap_or("spawn");
             (Value::Null, json!(cause), Value::Null)
         }
+    };
+    let last_good = if cause.is_null() {
+        json!({"read_at": read_at, "answer": answer})
+    } else {
+        prior_bytes.as_deref().map_or(Value::Null, prior_last_good)
     };
     let v = json!({
         "read_at": read_at,
         "exit": exit,
         "cause": cause,
         "answer": answer,
+        "last_good": last_good,
     });
     match replace_file(dir, "settings.json", format!("{v}\n").as_bytes()) {
         Ok(()) => (v, 0),
@@ -406,7 +463,14 @@ fn subject(detector: &str, sig: &Signal) -> Option<Value> {
     store::subject_of("host", host).map(|s| s.to_value())
 }
 impl Pass {
-    fn apply(&mut self, s: &mut impl System, action: &str, key: &str, p: Value, done: Done) {
+    fn apply(
+        &mut self,
+        s: &mut impl System,
+        action: &str,
+        key: &str,
+        p: Value,
+        done: Option<Done>,
+    ) -> bool {
         self.count += 1;
         let rid = format!("{}-{}", self.prefix, self.count);
         let actor = Actor {
@@ -415,15 +479,22 @@ impl Pass {
             role: "watch",
         };
         match store::unit_action(s, None, &actor, action, rid, p) {
-            Ok(_) => match done {
-                Done::Opened => self.opened.push(key.to_owned()),
-                Done::Seen => self.seen.push(key.to_owned()),
-                Done::Reopened => self.reopened.push(key.to_owned()),
-                Done::Closed => self.closed.push(key.to_owned()),
-            },
-            Err(f) => self
-                .failed
-                .push(json!({"key": key, "code": store::code(&f)})),
+            Ok(_) => {
+                if let Some(d) = done {
+                    match d {
+                        Done::Opened => self.opened.push(key.to_owned()),
+                        Done::Seen => self.seen.push(key.to_owned()),
+                        Done::Reopened => self.reopened.push(key.to_owned()),
+                        Done::Closed => self.closed.push(key.to_owned()),
+                    }
+                }
+                true
+            }
+            Err(f) => {
+                self.failed
+                    .push(json!({"key": key, "code": store::code(&f)}));
+                false
+            }
         }
     }
     /// The actions of one detector (R4, R5): per signal by its finding's state, then the closes.
@@ -479,7 +550,7 @@ impl Pass {
                     if let Some(subject) = subject(d, sig) {
                         p["subject"] = subject;
                     }
-                    self.apply(s, actions::OpenFinding::NAME, &key, p, Done::Opened);
+                    self.apply(s, actions::OpenFinding::NAME, &key, p, Some(Done::Opened));
                 }
                 Some("open" | "planned") => {
                     let f = f.unwrap_or(&Value::Null);
@@ -494,7 +565,7 @@ impl Pass {
                         if let Some(subject) = subject(d, sig) {
                             p["subject"] = subject;
                         }
-                        self.apply(s, actions::SeeFindingAgain::NAME, &key, p, Done::Seen);
+                        self.apply(s, actions::SeeFindingAgain::NAME, &key, p, Some(Done::Seen));
                     }
                 }
                 Some("closed") => {
@@ -503,15 +574,22 @@ impl Pass {
                     if let Some(subject) = subject(d, sig) {
                         p["subject"] = subject;
                     }
-                    self.apply(s, actions::ReopenFinding::NAME, &key, p, Done::Reopened);
-                    // reopen_finding keeps the stored severity (R38): set the signal's in the same pass.
-                    if stored != sig.severity {
+                    if self.apply(
+                        s,
+                        actions::ReopenFinding::NAME,
+                        &key,
+                        p,
+                        Some(Done::Reopened),
+                    ) && stored != sig.severity
+                    {
+                        // reopen_finding keeps the stored severity (R38): set the signal's in the same pass,
+                        // keeping the key once in `reopened` (not in `seen`).
                         let mut p = json!({"finding": finding, "evidence": evidence,
                             "severity": sig.severity});
                         if let Some(subject) = subject(d, sig) {
                             p["subject"] = subject;
                         }
-                        self.apply(s, actions::SeeFindingAgain::NAME, &key, p, Done::Seen);
+                        self.apply(s, actions::SeeFindingAgain::NAME, &key, p, None);
                     }
                 }
                 Some(_) => {}
@@ -527,7 +605,7 @@ impl Pass {
             if live && known && !yielded.contains(key) {
                 let reason = format!("not seen by ap watch {d} at {}", self.at);
                 let p = json!({"finding": id("finding", key), "reason": reason});
-                self.apply(s, "close_finding", key, p, Done::Closed);
+                self.apply(s, "close_finding", key, p, Some(Done::Closed));
             }
         }
     }

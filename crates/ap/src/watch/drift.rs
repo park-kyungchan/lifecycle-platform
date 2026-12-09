@@ -269,12 +269,15 @@ fn hex64(t: &str) -> bool {
 /// binary when the pass's policy reading holds a valid `apcheck@<node>` `ssh` and the host
 /// answers within 15 seconds. Never starts a stopped cloud instance.
 ///
-/// The cloud host has its own watch family (`drift cloud`) following Apollo's Intermittent agent
-/// model (`palantir/docs/apollo/managing-environments/environment-connection-settings.md:39-46`):
-/// when the policy is unreadable or the cloud VM does not answer, `drift cloud` is marked unknown
-/// so an open `drift cloud ont` finding persists across stopped-VM gaps rather than flapping with
-/// power state. When `hosts.cloud` is absent from a valid policy, `drift cloud` stays known with
-/// no signal so retired findings close.
+/// The PC and cloud hosts each have their own watch family (`drift pc ont` and `drift cloud`)
+/// following Apollo's Intermittent agent model
+/// (`palantir/docs/apollo/managing-environments/environment-connection-settings.md:39-46`): when
+/// `tailscale ssh` to the PC fails, times out, or returns an unrecognized answer, `drift pc ont`
+/// is marked unknown so an already-open `drift pc ont` finding persists until the PC answers
+/// again; when the policy is unreadable or the cloud VM does not answer, `drift cloud` is marked
+/// unknown so an open `drift cloud ont` finding persists across stopped-VM gaps rather than
+/// flapping with power state. When `hosts.cloud` is absent from a valid policy, `drift cloud`
+/// stays known with no signal so retired findings close.
 fn pc_ont(
     s: &mut impl System,
     r: &mut Read,
@@ -293,7 +296,16 @@ fn pc_ont(
             return Ok(());
         }
     };
-    remote_ont(s, r, k, "pc", "PC", &hosts.pc.ssh, "/pc/bin", None)?;
+    remote_ont(
+        s,
+        r,
+        k,
+        "pc",
+        "PC",
+        &hosts.pc.ssh,
+        "/pc/bin",
+        "drift pc ont",
+    )?;
     if let Some(cloud) = &hosts.cloud {
         remote_ont(
             s,
@@ -303,7 +315,7 @@ fn pc_ont(
             "cloud",
             &cloud.ssh,
             "/cloud/bin",
-            Some("drift cloud"),
+            "drift cloud",
         )?;
     }
     Ok(())
@@ -311,7 +323,7 @@ fn pc_ont(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "remote_ont parameterizes host label, display, ssh, deliver pointer, and optional unknown family"
+    reason = "remote_ont parameterizes host label, display, ssh, deliver pointer, and unknown family"
 )]
 fn remote_ont(
     s: &mut impl System,
@@ -321,15 +333,12 @@ fn remote_ont(
     display: &str,
     ssh: &str,
     bin_pointer: &str,
-    unknown_family: Option<&str>,
+    unknown_family: &str,
 ) -> Result<(), String> {
-    let mark_unknown = |r: &mut Read| {
-        if let Some(fam) = unknown_family {
-            r.unknown.push(fam.to_owned());
-        }
-    };
     if !crate::deliver::valid_pc_ssh(ssh) {
-        mark_unknown(r);
+        if label == "cloud" {
+            r.unknown.push(unknown_family.to_owned());
+        }
         return Ok(());
     }
     let bin = git_bytes(
@@ -365,7 +374,7 @@ fn remote_ont(
             scratch: &scratch,
         },
     ) else {
-        mark_unknown(r);
+        r.unknown.push(unknown_family.to_owned());
         return Ok(());
     };
     let answer = out.lines().next().map(str::trim).unwrap_or_default();
@@ -377,7 +386,7 @@ fn remote_ont(
     } else if answer == "NOT_REGULAR" {
         Some("not_regular".to_owned())
     } else {
-        mark_unknown(r);
+        r.unknown.push(unknown_family.to_owned());
         return Ok(());
     };
     let local_bytes = s

@@ -2388,28 +2388,35 @@ fn pc_dead(s: &mut impl System, c: &mut Call) -> Step<()> {
 
 /// Resolves the closed accepting packet review for the engine's id `pin` (R63, R69): the newest closed
 /// `installed` attempt of `/usr/local/bin/ont` on host `local` at `pin` gives its `head`, `review` and
-/// `reviews`; without one, none (no rev-list of any clone).
-fn pc_accepted(same_commit: &[Value]) -> Option<Accepted> {
+/// `reviews`. Without one, returns the exact blocking constraint code (`no_local_installed_attempt` or
+/// `local_attempt_missing_review`) and makes no rev-list of any clone.
+fn pc_accepted(same_commit: &[Value]) -> Result<Accepted, &'static str> {
     let mut local_installed: Vec<&Value> = same_commit
         .iter()
         .filter(|a| {
             is_local_host(a) && prop(a, "status") == "closed" && prop(a, "outcome") == "installed"
         })
         .collect();
+    if local_installed.is_empty() {
+        return Err("no_local_installed_attempt");
+    }
     local_installed
         .sort_by_key(|a| std::cmp::Reverse((prop(a, "started_at"), prop(a, "closed_at"))));
-    local_installed.into_iter().find_map(|a| {
-        let head = prop(a, "head");
-        let review = field(a, "review");
-        (hex40(&head) && complete_id(review)).then(|| {
-            let reviews: Vec<Value> = field(a, "reviews")
-                .as_array()
-                .filter(|v| !v.is_empty())
-                .cloned()
-                .unwrap_or_else(|| vec![review.clone()]);
-            (head, review.clone(), reviews, prop(a, "repository"))
+    local_installed
+        .into_iter()
+        .find_map(|a| {
+            let head = prop(a, "head");
+            let review = field(a, "review");
+            (hex40(&head) && complete_id(review)).then(|| {
+                let reviews: Vec<Value> = field(a, "reviews")
+                    .as_array()
+                    .filter(|v| !v.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| vec![review.clone()]);
+                (head, review.clone(), reviews, prop(a, "repository"))
+            })
         })
-    })
+        .ok_or("local_attempt_missing_review")
 }
 
 /// Starts a remote `install` attempt (non-local `host`), returning its created `install` id.
@@ -2580,15 +2587,18 @@ pub(crate) fn push_remote_engine(s: &mut impl System, req: &RemotePush<'_>) -> V
             );
         }
     };
-    let Some((head, review, reviews, named)) = pc_accepted(&same_commit) else {
-        return make(
-            json!(remote_commit),
-            json!(remote_commit),
-            json!(remote_sha),
-            Value::Null,
-            "not_accepted",
-            json!("not_accepted"),
-        );
+    let (head, review, reviews, named) = match pc_accepted(&same_commit) {
+        Ok(accepted) => accepted,
+        Err(code) => {
+            return make(
+                json!(remote_commit),
+                json!(remote_commit),
+                json!(remote_sha),
+                Value::Null,
+                "not_accepted",
+                json!(code),
+            );
+        }
     };
     let attempt = same_commit
         .iter()
