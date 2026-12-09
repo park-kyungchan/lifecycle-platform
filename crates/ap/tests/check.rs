@@ -282,6 +282,9 @@ impl World {
             .env("PATH", path)
             .env("AP_POLICY_FILE", self.p("policy.json"))
             .env("AP_CHECKS_LOG", self.p("checks.jsonl"))
+            .env("AP_CLOUD_USAGE_FILE", self.p("cloud-usage.json"))
+            .env("AP_DELIVER_LOCK", self.p("ap-deliver.lock"))
+            .env("AP_ORCHESTRATE_DIR", self.p("orchestrator"))
             .env("HOST_CARGO_LOCK", self.p("build.lock"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", self.p("gitconfig"))
@@ -3042,4 +3045,178 @@ fn r27_an_owed_closing_of_another_form_is_no_door() {
         assert!(!Path::new(&m).exists(), "{closing}");
         assert_eq!(lines.lock().unwrap().len(), 1, "{closing}");
     }
+}
+
+// spec: specs/ap/check.md#R4
+// spec: specs/ap/check.md#R11
+// spec: specs/ap/check.md#R15
+// spec: specs/ap/check.md#R16
+#[test]
+fn r4_cloud_fallback_runs_heavy_calls_on_cloud_and_keeps_light_calls_here() {
+    let w = World::new();
+    // Replace tailscale with a dual-host fake: `ap-checks` is down while `gce-checks` answers once
+    // started by fake `gcloud`.
+    let ts = format!(
+        r#"#!/bin/sh
+pc={pc}
+cloud={cloud}
+run_host() {{
+  h=$1; shift
+  env -i HOME="$h/home" PATH="$h/bin:/usr/bin:/bin" sh -c "$cmd"
+}}
+case $1 in
+ping)
+  host=$7
+  echo "ping $host" >> "$pc/calls"
+  if [ "$host" = "ap-checks" ]; then
+    [ -e "$pc/down" ] && exit 1
+    exit 0
+  fi
+  if [ "$host" = "gce-checks" ]; then
+    [ -e "$cloud/running" ] && exit 0
+    exit 1
+  fi
+  exit 1 ;;
+ssh)
+  shift; dest=$1; shift; cmd=$*
+  echo "ssh $dest" >> "$pc/calls"
+  case $dest in
+  *@gce-checks) h=$cloud ;;
+  *) h=$pc ;;
+  esac
+  case $cmd in
+  *ap-check-probe*)
+    cmd=$(printf '%s' "$cmd" | sed "s#/proc/loadavg#$h/loadavg#; s#/proc/meminfo#$h/meminfo#; s#/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe#$h/no-ps#; s#(nproc)#(echo 12)#")
+    run_host "$h" < /dev/null; exit ;;
+  esac
+  cmd=$(printf '%s' "$cmd" | sed "s#/proc/meminfo#$h/meminfo#g")
+  cat > "$h/payload.tar"
+  [ ! -e "$h/lose" ] || exit 255
+  run_host "$h" < "$h/payload.tar"; exit ;;
+esac
+exit 2
+"#,
+        pc = w.s("pc"),
+        cloud = w.s("cloud"),
+    );
+    write(&w.p("bin/tailscale"), &ts, 0o755);
+    write(
+        &w.p("cloud/bin/bwrap"),
+        &BWRAP.replace("@PC@", &w.s("cloud")),
+        0o755,
+    );
+    write(&w.p("cloud/loadavg"), "0.25 0.25 0.25 1/100 1\n", 0o644);
+    write(
+        &w.p("cloud/meminfo"),
+        "MemTotal:       32000000 kB\nMemAvailable:   25165824 kB\n",
+        0o644,
+    );
+    fs::create_dir_all(w.p("cloud/home")).unwrap();
+    let gcloud = format!(
+        r#"#!/bin/sh
+cloud={cloud}
+echo "$*" >> "$cloud/gcloud-calls"
+case $3 in
+describe)
+  if [ -e "$cloud/running" ]; then echo '{{"status":"RUNNING"}}'; else echo '{{"status":"TERMINATED"}}'; fi
+  exit 0 ;;
+start)
+  [ ! -e "$cloud/start-fails" ] || exit 1
+  : > "$cloud/running"
+  exit 0 ;;
+esac
+exit 2
+"#,
+        cloud = w.s("cloud"),
+    );
+    write(&w.p("bin/gcloud"), &gcloud, 0o755);
+    w.policy(&format!(
+        r#"{{
+  "hosts": {{
+    "pc": {{"ssh": "apcheck@ap-checks", "work": "{}", "busy_load": 1.0}},
+    "cloud": {{
+      "ssh": "apcheck@gce-checks",
+      "work": "{}",
+      "busy_load": 1.0,
+      "min_available_mb": 2048,
+      "start": {{"project": "proj-1", "zone": "asia-northeast3-a", "instance": "gce-checks"}},
+      "wait_seconds": 30
+    }}
+  }}
+}}"#,
+        w.s("pc/work"),
+        w.s("cloud/work"),
+    ));
+    write(&w.p("pc/down"), "", 0o644);
+    let d = w.dir();
+
+    // 1. PC down + light command with free build lock -> runs here (`pc_unreachable`), no gcloud.
+    let out = w.ap(&[&d, "--", "sh", "-c", "echo light-here"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        lines(&out.stderr)[0],
+        "check: on this host (pc_unreachable)"
+    );
+    assert!(!w.p("cloud/gcloud-calls").exists());
+
+    // 2. PC down + whole check (`./check`, no command given) + VM stopped -> starts VM and runs on cloud.
+    let out = w.ap(&[&d]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let err = lines(&out.stderr);
+    assert_eq!(
+        err[0],
+        "check: on cloud (12 CPUs, load 0.25, 24576 MB available)"
+    );
+    let gcalls = fs::read_to_string(w.p("cloud/gcloud-calls")).unwrap();
+    assert!(
+        gcalls.contains("compute instances describe gce-checks"),
+        "{gcalls}"
+    );
+    assert!(
+        gcalls.contains("compute instances start gce-checks"),
+        "{gcalls}"
+    );
+    let recs = w.records();
+    let cloud_rec = recs.last().unwrap();
+    assert_eq!(cloud_rec["host"], "cloud", "{cloud_rec}");
+    assert_eq!(cloud_rec["reason"], "pc_unreachable", "{cloud_rec}");
+    assert_eq!(cloud_rec["pc_cpus"], 12, "{cloud_rec}");
+    assert_eq!(cloud_rec["pc_available_mb"], 24576, "{cloud_rec}");
+    assert_eq!(cloud_rec["pc_min_wsl_available_mb"], 24576, "{cloud_rec}");
+    // Verify `check_host_switch` orchestrate event was emitted with `{reason, host}`.
+    let orch_state: Value =
+        serde_json::from_str(&fs::read_to_string(w.p("orchestrator/state.json")).unwrap()).unwrap();
+    let ev = &orch_state["inbox"][0];
+    assert_eq!(ev["event_kind"], "check_host_switch", "{orch_state}");
+    assert_eq!(
+        ev["payload"],
+        serde_json::json!({"reason": "pc_unreachable", "host": "cloud"}),
+        "{orch_state}"
+    );
+
+    // 3. PC down + light command while build lock is HELD -> heavy! Runs on cloud.
+    let holder = hold(&w.p("build.lock"), "30");
+    let out = w.ap(&[&d, "--", "sh", "-c", "echo held-on-cloud"]);
+    release(holder);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        lines(&out.stderr)[0].starts_with("check: on cloud ("),
+        "{:?}",
+        lines(&out.stderr)
+    );
+    assert_eq!(w.records().last().unwrap()["host"], "cloud");
+
+    // 4. Cloud lost mid-check -> runs here once with `cloud_lost`.
+    write(&w.p("cloud/lose"), "", 0o644);
+    let out = w.ap(&[&d]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let err = lines(&out.stderr);
+    assert!(
+        err.iter().any(|l| l == "check: on this host (cloud_lost)"),
+        "{err:?}"
+    );
+    let lost_rec = w.records().last().unwrap().clone();
+    assert_eq!(lost_rec["host"], "local", "{lost_rec}");
+    assert_eq!(lost_rec["reason"], "cloud_lost", "{lost_rec}");
+    assert_eq!(lost_rec["pc_cpus"], 12, "{lost_rec}");
 }

@@ -268,6 +268,9 @@ impl Fake {
             ("XDG_CONFIG_HOME".into(), s("xdg")),
             ("AP_DOOR_LOG".into(), s("door.jsonl")),
             ("AP_CHECKS_LOG".into(), s("checks.jsonl")),
+            ("AP_CLOUD_USAGE_FILE".into(), s("cloud-usage.json")),
+            ("AP_DELIVER_LOCK".into(), s("ap-deliver.lock")),
+            ("AP_ORCHESTRATE_DIR".into(), s("orchestrator")),
             // Neither reaches the engine: the stage's role is its own.
             ("ONT_ROLE".into(), "lead".into()),
             ("X_SECRET".into(), "secret".into()),
@@ -406,11 +409,17 @@ impl Fake {
             let result = ap::run::execute(&mut f, &r);
             (f, result)
         });
-        let running = Running { t, handle };
         if hold {
-            wait_for("the stage", || running.t.join("bin/door.1").exists());
+            // A stage that ends before its door opens names its answer instead of a bare timeout.
+            wait_for("the stage", || {
+                t.join("bin/door.1").exists() || handle.is_finished()
+            });
+            if !t.join("bin/door.1").exists() {
+                let (_, result) = handle.join().unwrap();
+                panic!("the stage ended before its door opened: {result:?}");
+            }
         }
-        running
+        Running { t, handle }
     }
     fn run(self, r: Value) -> (Fake, Result<(Value, u8), Failure>) {
         self.start(r, false).finish()
@@ -580,8 +589,8 @@ fn split(closing: Option<Value>) -> (Option<Value>, Option<String>) {
     });
     (Some(v), call)
 }
-/// Each line of the door's record has exactly its eight members, and a line of `check` or
-/// `checked` the ninth, `why`.
+/// Each line of the door's record has exactly its eight members, plus `why` on `check`/`checked`
+/// and `host` (`pc`, `cloud`, or null) on `check`.
 fn eight(line: &Value) {
     let keys: BTreeSet<&str> = line
         .as_object()
@@ -594,6 +603,13 @@ fn eight(line: &Value) {
     if line["verb"] == "check" || line["verb"] == "checked" {
         want.insert("why");
         assert!(line["why"].is_null() || line["why"].is_string(), "{line}");
+    }
+    if line["verb"] == "check" {
+        want.insert("host");
+        assert!(
+            line["host"].is_null() || matches!(line["host"].as_str(), Some("pc" | "cloud")),
+            "{line}"
+        );
     }
     assert_eq!(keys, want, "{line}");
     let at = line["at"].as_str().unwrap();
@@ -3595,6 +3611,145 @@ fn r27_owed_hows_run_here_once_each_and_leave_their_rows() {
         "seconds": 0.5, "lock_wait_seconds": null});
     assert_eq!(ask(&door, &checked).2, Some(json!({"exit": 0})));
     assert_eq!(ask(&door, &checked).2, refused("not_admitted", "call"));
+    let (_, result) = running.finish();
+    assert_eq!(result.unwrap().1, 0);
+}
+
+// spec: specs/ap/door.md#R4
+// spec: specs/ap/check.md#R4
+// spec: specs/ap/check.md#R15
+#[test]
+fn r4_door_places_heavy_check_on_cloud_when_pc_unreachable_and_falls_back_on_start_failure() {
+    if on_pc() {
+        return;
+    }
+    let f = Fake::new().with_policy();
+    let t = f.t.clone();
+    // Dual-host fake tailscale + fake gcloud on the door's PATH (`bin/`).
+    let ts = format!(
+        r#"#!/bin/sh
+pc={pc}
+cloud={cloud}
+run_host() {{
+  h=$1
+  env -i HOME="$h/home" PATH="$h/bin:/usr/bin:/bin" sh -c "$cmd"
+}}
+case $1 in
+ping)
+  host=$7
+  if [ "$host" = "ap-checks" ]; then exit 1; fi
+  if [ "$host" = "gce-checks" ] && [ -e "$cloud/running" ]; then exit 0; fi
+  exit 1 ;;
+ssh)
+  shift; dest=$1; shift; cmd=$*
+  h=$cloud
+  case $cmd in
+  *ap-check-probe*)
+    cmd=$(printf '%s' "$cmd" | sed "s#/proc/loadavg#$h/loadavg#; s#/proc/meminfo#$h/meminfo#; s#/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe#$h/no-ps#; s#(nproc)#(echo 12)#")
+    run_host "$h" < /dev/null; exit ;;
+  esac
+  cmd=$(printf '%s' "$cmd" | sed "s#/proc/meminfo#$h/meminfo#g")
+  cat > "$h/payload.tar"
+  run_host "$h" < "$h/payload.tar"; exit ;;
+esac
+exit 2
+"#,
+        pc = f.s("pc"),
+        cloud = f.s("cloud"),
+    );
+    write(&t.join("fakes/tailscale"), &ts, 0o755);
+    write(
+        &t.join("cloud/bin/bwrap"),
+        &PC_BWRAP.replace("@PC@", &f.s("cloud")),
+        0o755,
+    );
+    write(&t.join("cloud/loadavg"), "0.20 0.20 0.20 1/100 1\n", 0o644);
+    write(
+        &t.join("cloud/meminfo"),
+        "MemTotal:       32000000 kB\nMemAvailable:   25165824 kB\n",
+        0o644,
+    );
+    fs::create_dir_all(t.join("cloud/home")).unwrap();
+    let gcloud = format!(
+        r#"#!/bin/sh
+cloud={cloud}
+case $3 in
+describe)
+  [ ! -e "$cloud/start-fails" ] || exit 1
+  if [ -e "$cloud/running" ]; then echo '{{"status":"RUNNING"}}'; else echo '{{"status":"TERMINATED"}}'; fi
+  exit 0 ;;
+start)
+  [ ! -e "$cloud/start-fails" ] || exit 1
+  : > "$cloud/running"
+  exit 0 ;;
+esac
+exit 2
+"#,
+        cloud = f.s("cloud"),
+    );
+    write(&t.join("fakes/gcloud"), &gcloud, 0o755);
+    let policy = json!({
+        "models": {"allowed": ["sonnet"], "never": []},
+        "accounts": {"claude": [f.s("a1")]},
+        "hosts": {
+            "pc": {"ssh": "apcheck@ap-checks", "work": f.s("pc/work"), "busy_load": 1.0},
+            "cloud": {
+                "ssh": "apcheck@gce-checks",
+                "work": f.s("cloud/work"),
+                "busy_load": 1.0,
+                "min_available_mb": 2048,
+                "start": {"project": "proj-1", "zone": "asia-northeast3-a", "instance": "gce-checks"},
+                "wait_seconds": 30
+            }
+        }
+    });
+    write(&t.join("policy.json"), &policy.to_string(), 0o644);
+    write(&t.join("repo/check"), GREEN, 0o755);
+    // Committed, as the other door tests do: an implementer's stage refuses a dirty worktree.
+    base_with(&t, &[]);
+    let (door, repo) = (f.door(), f.s("repo"));
+    let r = f.request("implementer");
+    let running = f.start(r, true);
+
+    // 1. Whole check via door with timeout >= wait_seconds + 750 while PC is down and cloud VM is
+    //    stopped -> starts VM and runs on cloud, recording `host: "cloud"` in door.jsonl and
+    //    keeping `reason: "pc_unreachable"` in checks.jsonl.
+    let mut cloud_req = check_request(&repo, &["./check"]);
+    cloud_req["timeout"] = json!(900);
+    let (_, err, closing) = ask(&door, &cloud_req);
+    let err = text(&err);
+    assert_eq!(closing, Some(json!({"exit": 0})));
+    assert!(
+        err.starts_with("check: on cloud (12 CPUs, load 0.20, 24576 MB available)\n"),
+        "{err}"
+    );
+    let rows = rows_of(&t);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["host"], "cloud", "{}", rows[0]);
+    assert_eq!(rows[0]["reason"], "pc_unreachable", "{}", rows[0]);
+    assert_eq!(rows[0]["pc_cpus"], 12, "{}", rows[0]);
+    let door_lines: Vec<Value> = fs::read_to_string(t.join("door.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(door_lines[0]["verb"], "check", "{}", door_lines[0]);
+    assert_eq!(door_lines[0]["host"], "cloud", "{}", door_lines[0]);
+    assert_eq!(door_lines[0]["exit"], 0, "{}", door_lines[0]);
+
+    // 2. Cloud start failure -> closes `here` with `cloud_start_failed` and a call id.
+    fs::remove_file(t.join("cloud/running")).unwrap();
+    write(&t.join("cloud/start-fails"), "", 0o644);
+    let (_, _, closing) = ask(&door, &cloud_req);
+    let c = closing.unwrap();
+    assert_eq!(c["here"], "cloud_start_failed", "{c}");
+    assert!(c["call"].as_str().is_some_and(|s| s.len() == 32), "{c}");
+
+    // 3. Short timeout (< wait_seconds + 750) -> does not wake cloud, returns `here` `pc_unreachable`.
+    let (_, _, closing) = ask(&door, &check_request(&repo, &["./check"]));
+    let c = closing.unwrap();
+    assert_eq!(c["here"], "pc_unreachable", "{c}");
+
     let (_, result) = running.finish();
     assert_eq!(result.unwrap().1, 0);
 }
