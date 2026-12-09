@@ -7,7 +7,7 @@ Read when building/testing on this host, pushing a branch, managing a PR, mergin
 | Stage | Where | Evidence |
 | --- | --- | --- |
 | Edit | Task worktree `work/<scope>-<topic>/wt/<repo>/` on branch from `origin/main` (`NAMING.md` section 2) | `git status`, diff vs base |
-| Host check | Repo `./check` (or scoped `./check <mode>`) under build lock (section 2) | Observed check output |
+| Host check | `ap check <worktree>` (or `ap check <worktree> -- ./check <mode>`, section 2) | Observed check output |
 | Push | GitHub branch; one PR per unit (draft until host check passes) | `gh pr view <pr> --json headRefOid,isDraft` |
 | CI check | Job `rust` on pushed head (section 3) | `gh pr checks <pr> --required` |
 | Review | Fresh reviewer/verifier on CI-green head (`lead/references/judging.md`) | Findings naming that head |
@@ -15,24 +15,17 @@ Read when building/testing on this host, pushing a branch, managing a PR, mergin
 | Install | Host | Readback (section 5) |
 | Load | New session after install | Session record (`CLI-RUNTIMES.md` section 3) |
 
-## 2. Building on the host
+## 2. Building and checking a worktree
 
-One Cargo build/test runs at a time under `/var/lib/agent-platform/build.lock`.
+Every stage and session runs checks and Cargo commands via `ap check <worktree>` (`specs/ap/check.md`), never bare `./check` or direct `cargo` on the 2-vCPU host:
 
-- Run `./check` bare from the worktree root: it acquires the lock, caps jobs/threads, and stops below 10,240 MiB free (`disk_floor@check`). Never wrap `./check`, `scripts/install-ap.sh`, or `scripts/install-ont.sh` in `flock` (self-deadlock).
-- Scoped modes:
-  - `lifecycle-platform`: `./check`, `./check content` (Python + shell, no Rust), `./check python` (Python checks & unit tests), `./check lint` (shell + `rustfmt` + `clippy`), `./check test` (Cargo tests + rehearsal + engine-backed suites), `./check engine` (`engine/` workspace + trace + installer test).
-  - `academy-platform`: `./check`, `./check python` (offline harness/evals, no lock), `./check typescript` (`bun install --frozen-lockfile --ignore-scripts`, `tsc --noEmit`, `bun test`, no lock), `./check rust` (`fmt`, `clippy`, `i6`, `deliver-host` test, Cargo tests).
-- Standalone Cargo commands take the lock:
-
-```sh
-flock /var/lib/agent-platform/build.lock env \
-  CARGO_TARGET_DIR="<target root>" CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 \
-  CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
-  cargo <arguments>
-```
-
-- Use the unit/task `CARGO_TARGET_DIR` (never a main checkout's `target/`); check `df -BM --output=avail /` under the lock; never delete the lock, target root, or Cargo cache. Keep pinned `rust-toolchain.toml`.
+- Whole check: `ap check <worktree> --timeout 2700` (defaults to `./check`). Routes to the PC check host when `hosts.pc` is configured, synced, and free; else queues on `/var/lib/agent-platform/build.lock` with the standard Cargo profile env.
+- Scoped modes / Cargo: pass after `--`, e.g. `ap check <worktree> -- ./check <mode>` or `ap check <worktree> -- cargo test --locked -p ap --test <suite>`:
+  - `lifecycle-platform`: `./check`, `content` (Python + shell, no Rust), `python`, `lint` (shell + `rustfmt` + `clippy`), `test`, `engine`.
+  - `academy-platform`: `./check`, `python` (no lock), `typescript` (`bun` + `tsc`, no lock), `rust` (`fmt`, `clippy`, `i6`, Cargo tests).
+- Bare `./check` is only for repos without a GitHub `origin` (or inside `ap check`): it takes `build.lock`, caps jobs/threads, and stops below 10,240 MiB free (`disk_floor@check`). Never wrap `ap check`, `./check`, `install-ap.sh`, or `install-ont.sh` in `flock` (self-deadlock).
+- Non-GitHub standalone Cargo fallback: `flock /var/lib/agent-platform/build.lock env CARGO_TARGET_DIR="<target>" CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 cargo <args>`.
+- Use the unit/task `CARGO_TARGET_DIR` (never a main checkout's `target/`); never delete the lock, target root, or Cargo cache; keep pinned `rust-toolchain.toml`.
 
 ## 3. What CI runs
 
@@ -65,5 +58,5 @@ Running sessions keep prior instructions and reconnect `ont` MCP after engine up
 1. Edit source in `lifecycle-platform` `content/` (skill sources: `CLI-RUNTIMES.md` section 7); never edit only `/root/.agents/`.
 2. One home per fact (`lead` skill section 4); no changing values in always-loaded text (`specs/content/agents-file.md`).
 3. Regenerate `content/SHA256SUMS` (sorted relative paths) for every added, removed, or modified owned file.
-4. Run `python3 -I -B ci/check-content.py` and `./check content`.
+4. Run `python3 -I -B ci/check-content.py` and `ap check <worktree> -- ./check content`.
 5. Deliver via sections 3–5 with a fresh reviewer at >= writer tier; changes shaping Lead behavior are gated by `evals/README.md`.

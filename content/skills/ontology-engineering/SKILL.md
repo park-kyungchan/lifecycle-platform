@@ -27,7 +27,7 @@ Reference classes: documentation decides; writing explains; talks show direction
 ## 3. Before a schema change is done
 
 - **Palantir Task-Based Validation** (`palantir/docs/foundry/ontology/ontology-design-validation.md:15-118`): structural correctness does not prove usability. Test real operational business questions with both people and AI agents without application crutches, and answer `method.validation`, `method.validation-loop`, `method.validation-questions`.
-- **Checks**: `ont schema check <file>` and the schema repository's `./check` pass.
+- **Checks**: `ont schema check <file>` and `ap check <worktree>` pass.
 - **SQL core & native logic** (`git -C /root/workspace/platforms/lifecycle-platform show origin/main:engine/specs/ont/<file>`):
   - `engine/specs/ont/store-sql.md`: `ont-sql`-only per-domain WAL SQLite core, `object_<type>` / `link_<link>` views, `fn_calls` audit log, read-only SQL authorizer (`ont_minutes`, `ont_day`), step/row bounds, ADR-001 Portable SQL Subset & expression indexes.
   - `engine/specs/ont/fn.md`: prefer native `"kind": "sql"` functions evaluated in-engine on read snapshots over external programs.
