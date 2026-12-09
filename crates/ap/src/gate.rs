@@ -576,7 +576,8 @@ fn merge_status(end: &str) -> u8 {
         | "check_not_started"
         | "check_timeout"
         | "max_rounds_exceeded"
-        | "carry_refused" => 11,
+        | "carry_refused"
+        | "review_missing" => 11,
         _ => 12,
     }
 }
@@ -995,6 +996,39 @@ pub fn execute_merge(s: &mut impl System, r: &Value) -> Result<(Value, u8), Fail
                     _ => "github_unreadable",
                 };
             }
+
+            let review_id = match review::verify_head_accepted(
+                s,
+                q.store.as_deref(),
+                &q.repository,
+                q.number,
+                &current_head,
+            ) {
+                Ok(id) => id,
+                Err(why) => {
+                    let detail = json!({"reason": why, "head": current_head});
+                    round_obj["outcome"] = json!("review_missing");
+                    round_obj["review_missing"] = detail.clone();
+                    rounds.push(round_obj);
+                    answer["review_missing"] = detail;
+                    break 'rounds "review_missing";
+                }
+            };
+            let lead_state = review::lead_review(s, &q.repository, &current_head);
+            if lead_state.as_deref() != Some("success") {
+                let detail = json!({
+                    "reason": "lead_review_not_success",
+                    "head": current_head,
+                    "review": review_id,
+                    "lead_review": lead_state,
+                });
+                round_obj["outcome"] = json!("review_missing");
+                round_obj["review_missing"] = detail.clone();
+                rounds.push(round_obj);
+                answer["review_missing"] = detail;
+                break 'rounds "review_missing";
+            }
+            round_obj["verified_review"] = review_id;
 
             let merge_call = s.call(
                 "gh",

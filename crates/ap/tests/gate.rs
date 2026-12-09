@@ -1068,6 +1068,7 @@ mod merge_loop {
         reviews: Vec<Value>,
         next_review_seq: u64,
         posted_statuses: Vec<(String, String)>,
+        lead_reviews: std::collections::BTreeMap<String, String>,
         merge_calls: Vec<Vec<String>>,
         base: Instant,
         clock: Duration,
@@ -1107,6 +1108,10 @@ mod merge_loop {
                 reviews: vec![seed_review],
                 next_review_seq: 1,
                 posted_statuses: vec![],
+                lead_reviews: std::collections::BTreeMap::from([(
+                    initial_head.to_owned(),
+                    "success".to_owned(),
+                )]),
                 merge_calls: vec![],
                 base: Instant::now(),
                 clock: Duration::ZERO,
@@ -1259,8 +1264,30 @@ mod merge_loop {
                 {
                     let endpoint = argv[3].clone();
                     let state = argv[5].clone();
+                    if let (Some(h), Some(st)) = (
+                        endpoint.rsplit('/').next(),
+                        state.strip_prefix("state="),
+                    ) {
+                        self.lead_reviews.insert(h.to_owned(), st.to_owned());
+                    }
                     self.posted_statuses.push((endpoint, state));
                     return Ok(Self::ok_json(json!({"state": "success"})));
+                }
+                if argv.len() == 2
+                    && argv[0] == "api"
+                    && argv[1].contains("/commits/")
+                    && argv[1].ends_with("/status")
+                {
+                    let head = argv[1]
+                        .split("/commits/")
+                        .nth(1)
+                        .and_then(|rest| rest.strip_suffix("/status"))
+                        .unwrap_or("");
+                    let statuses = match self.lead_reviews.get(head) {
+                        Some(st) => vec![json!({"context": "lead-review", "state": st})],
+                        None => vec![],
+                    };
+                    return Ok(Self::ok_json(json!({"statuses": statuses})));
                 }
                 if argv.len() == 2 && argv[0] == "api" && argv[1].contains("/actions/runs/") {
                     return Ok(Self::ok_json(json!({
@@ -1525,5 +1552,125 @@ mod merge_loop {
         assert_eq!(rounds.len(), 1);
         assert_eq!(rounds[0]["releveled"], false);
         assert_eq!(rounds[0]["outcome"], "merge_failed");
+    }
+
+    // spec: specs/ap/gate.md#R4
+    #[test]
+    fn merge_level_head_without_any_review_stops_review_missing() {
+        let fx = BareFixture::new("probe-unreviewed");
+        let h1 = fx.commit_on("feat/pr", "a.txt", "base a\nunreviewed change\n", "unreviewed");
+        let mut fake = MergeFake::new(&fx, "feat/pr", &h1, vec!["SUCCESS"], vec![MergeAction::Succeed]);
+        fake.reviews.clear();
+        let req = json!({
+            "repository": "o/r",
+            "pull_request": 7,
+            "head": h1,
+            "remote": fx.remote_str(),
+            "scratch_dir": fx.scratch_str(),
+        });
+        let (ans, code) = execute_merge(&mut fake, &req).unwrap();
+        assert_eq!(
+            (ans["end"].as_str(), code),
+            (Some("review_missing"), 11),
+            "{ans}"
+        );
+        assert!(
+            fake.merge_calls.is_empty(),
+            "gh pr merge --admin called on an unreviewed head: {ans}"
+        );
+    }
+
+    // spec: specs/ap/gate.md#R4
+    #[test]
+    fn merge_level_head_with_newer_repair_or_revoked_stops_review_missing() {
+        let fx = BareFixture::new("probe-repair-revoked");
+        let h1 = fx.commit_on("feat/pr", "a.txt", "base a\nchange\n", "change");
+
+        // 1. Newer repair verdict on h1.
+        let mut fake = MergeFake::new(&fx, "feat/pr", &h1, vec!["SUCCESS"], vec![MergeAction::Succeed]);
+        fake.reviews.push(MergeFake::make_review_obj(
+            "rev-repair",
+            json!({
+                "status": "closed",
+                "kind": "packet",
+                "verdict": "repair",
+                "repository": "o/r",
+                "pull_request": 7,
+                "head": h1,
+                "model": "reviewer-model",
+                "effort": "high",
+                "prompt": "/root/workspace/work/ex/prompt.md",
+                "prompt_sha256": "1".repeat(64),
+                "report": "/root/workspace/work/ex/report.md",
+                "report_sha256": "2".repeat(64),
+                "closed_at": "2026-12-09T09:00:00Z",
+            }),
+        ));
+        let req = json!({
+            "repository": "o/r",
+            "pull_request": 7,
+            "head": h1,
+            "remote": fx.remote_str(),
+            "scratch_dir": fx.scratch_str(),
+        });
+        let (ans, code) = execute_merge(&mut fake, &req).unwrap();
+        assert_eq!(
+            (ans["end"].as_str(), code),
+            (Some("review_missing"), 11),
+            "{ans}"
+        );
+        assert!(fake.merge_calls.is_empty(), "{ans}");
+
+        // 2. Revoked review on h1.
+        let mut fake = MergeFake::new(&fx, "feat/pr", &h1, vec!["SUCCESS"], vec![MergeAction::Succeed]);
+        fake.reviews.push(MergeFake::make_review_obj(
+            "rev-revoked",
+            json!({
+                "status": "revoked",
+                "kind": "packet",
+                "verdict": "accept",
+                "repository": "o/r",
+                "pull_request": 7,
+                "head": h1,
+                "model": "reviewer-model",
+                "effort": "high",
+                "prompt": "/root/workspace/work/ex/prompt.md",
+                "prompt_sha256": "1".repeat(64),
+                "report": "/root/workspace/work/ex/report.md",
+                "report_sha256": "2".repeat(64),
+                "closed_at": "2026-12-09T09:00:00Z",
+            }),
+        ));
+        let (ans, code) = execute_merge(&mut fake, &req).unwrap();
+        assert_eq!(
+            (ans["end"].as_str(), code),
+            (Some("review_missing"), 11),
+            "{ans}"
+        );
+        assert!(fake.merge_calls.is_empty(), "{ans}");
+    }
+
+    // spec: specs/ap/gate.md#R4
+    #[test]
+    fn merge_level_head_without_github_lead_review_stops_review_missing() {
+        let fx = BareFixture::new("probe-no-gh-status");
+        let h1 = fx.commit_on("feat/pr", "a.txt", "base a\nchange\n", "change");
+        let mut fake = MergeFake::new(&fx, "feat/pr", &h1, vec!["SUCCESS"], vec![MergeAction::Succeed]);
+        fake.lead_reviews.clear();
+        let req = json!({
+            "repository": "o/r",
+            "pull_request": 7,
+            "head": h1,
+            "remote": fx.remote_str(),
+            "scratch_dir": fx.scratch_str(),
+        });
+        let (ans, code) = execute_merge(&mut fake, &req).unwrap();
+        assert_eq!(
+            (ans["end"].as_str(), code),
+            (Some("review_missing"), 11),
+            "{ans}"
+        );
+        assert_eq!(ans["review_missing"]["reason"], "lead_review_not_success");
+        assert!(fake.merge_calls.is_empty(), "{ans}");
     }
 }
