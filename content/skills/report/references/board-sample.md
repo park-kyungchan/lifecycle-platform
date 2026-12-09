@@ -1,6 +1,6 @@
 # Report sample (invented values)
 
-Every part of the form of the report skill, as a terminal shows it: Hangul takes two columns, box-drawing, arrows and marks one, so every line of the box has the same display width and no line passes 80 columns.
+Every part of the form of the report skill, as a terminal shows it: Hangul takes two columns, box-drawing, arrows and marks one, so every line of the box has the same display width and no line inside the text block passes 80 columns.
 
 ```text
 pull request 하나와 review 하나에 대한 보고입니다.
