@@ -1552,7 +1552,7 @@ impl Run {
         let action = actions::CloseRun {
             cache_read_tokens: None,
             cache_write_tokens: None,
-            duration_seconds: None,
+            duration_seconds: crate::run::duration_seconds(rec, Some(s.wall())),
             input_tokens: None,
             limit: None,
             output_tokens: None,
@@ -2730,22 +2730,40 @@ impl Run {
         let name = actions::StartUnitReview::NAME;
         let word = |k: &str| tier[k].as_str().map(str::to_owned);
         let word = |k: &str| word(k).ok_or_else(|| error("store_answer_unreadable", name));
+        let model = word("model")?;
+        let runtime = runtime_of(&tier).map(str::to_owned);
+        let family = crate::review::family_of(&model).and_then(values::ModelFamily::parse);
+        let (author_run, author_family) = self
+            .authors()
+            .into_iter()
+            .rev()
+            .find_map(|a| {
+                let key = a.rec["run_object"]["key"]
+                    .as_str()
+                    .filter(|k| !k.is_empty())?;
+                let family = a.rec["model"]
+                    .as_str()
+                    .and_then(crate::review::family_of)
+                    .and_then(values::ModelFamily::parse);
+                Some((Some(Id::new(key)), family))
+            })
+            .unwrap_or((None, None));
         let action = actions::StartUnitReview {
-            author_family: None,
-            author_run: None,
+            author_family,
+            author_run,
             base: Some(values::CommitOrDigest(self.base.clone())),
             effort: word("effort")?,
-            family: None,
+            family,
             head: values::CommitOrDigest(head.to_owned()),
             intent: None,
             kind: values::ReviewKind::Packet,
-            model: word("model")?,
+            model,
             prompt: values::FilePath(prompt.clone()),
             prompt_sha256: values::Sha256Hex(digest(text.as_bytes())),
             pull_request: Some(store::integer(number, name)?),
             repository: Some(self.repo.clone()),
             round: Some(store::integer(v.rounds() + 1, name)?),
-            runtime: None,
+            runtime,
             unit: Some(Id::new(&self.key)),
         };
         let rid = self.rid();

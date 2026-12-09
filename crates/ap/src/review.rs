@@ -174,6 +174,20 @@ fn carry_refused(field: &str, reason: &str, mut detail: Value) -> Failure {
     }
     fail("review_carry_refused", field, detail)
 }
+/// The model family of `model` for `review.family` and `review.author_family` (work@33):
+/// `opus`, `sonnet`, `haiku`, `fable` and `claude-*` -> `"anthropic"`;
+/// `gemini-*` -> `"google"`; `gpt-*` -> `"openai"`; any other value -> `None`.
+pub fn family_of(model: &str) -> Option<&'static str> {
+    if matches!(model, "opus" | "sonnet" | "haiku" | "fable") || model.starts_with("claude-") {
+        Some("anthropic")
+    } else if model.starts_with("gemini-") {
+        Some("google")
+    } else if model.starts_with("gpt-") {
+        Some("openai")
+    } else {
+        None
+    }
+}
 struct PriorReview {
     id: Value,
     head: String,
@@ -186,6 +200,8 @@ struct PriorReview {
     report_sha256: String,
     account: Option<String>,
     session: Option<String>,
+    runtime: Option<String>,
+    family: Option<String>,
     unit: Option<Value>,
 }
 fn flat_fields(o: &Value) -> Value {
@@ -275,6 +291,8 @@ fn extract_prior(
         report_sha256,
         account: opt_str("account"),
         session: opt_str("session"),
+        runtime: opt_str("runtime"),
+        family: opt_str("family"),
         unit,
     })
 }
@@ -705,7 +723,7 @@ fn carry_forward(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
             "rv-carry-start-{}",
             &digest(format!("{from_key}\n{head}").as_bytes())[..40]
         );
-        let start_params = json!({
+        let mut start_params = json!({
             "kind": "packet",
             "head": head,
             "base": base_oid,
@@ -716,6 +734,12 @@ fn carry_forward(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
             "prompt": prior.prompt,
             "prompt_sha256": prior.prompt_sha256,
         });
+        if let Some(runtime) = &prior.runtime {
+            start_params["runtime"] = json!(runtime);
+        }
+        if let Some(family) = &prior.family {
+            start_params["family"] = json!(family);
+        }
         let v = apply(s, r, "start_unit_review", start_req, start_params)?;
         let edits = v["result"]["edits"]
             .as_array()
@@ -806,7 +830,11 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
     let prompt_sha256 = digest(&file(s, prompt, "prompt", "review_prompt_unreadable")?);
     let kind = text(r, "kind")?;
     let head = text(r, "head")?;
-    let mut parameters = json!({"kind":kind,"head":head,"model":text(r,"model")?,"effort":text(r,"effort")?,"prompt":prompt,"prompt_sha256":prompt_sha256});
+    let model = text(r, "model")?;
+    let mut parameters = json!({"kind":kind,"head":head,"model":model,"effort":text(r,"effort")?,"prompt":prompt,"prompt_sha256":prompt_sha256});
+    if let Some(family) = family_of(model) {
+        parameters["family"] = json!(family);
+    }
     for key in [
         "base",
         "repository",

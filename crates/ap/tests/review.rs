@@ -1765,3 +1765,189 @@ fn carry_forward_refuses_changed_base_branch() {
     assert_eq!(e.detail["reason"], "base_changed");
     s.finish();
 }
+
+// spec: specs/ap/review.md#R5
+#[test]
+fn family_of_maps_known_models_and_omits_unknown() {
+    use ap::review::family_of;
+    for model in [
+        "opus",
+        "sonnet",
+        "haiku",
+        "fable",
+        "claude-opus",
+        "claude-sonnet-4-5",
+    ] {
+        assert_eq!(family_of(model), Some("anthropic"), "{model}");
+    }
+    for model in ["gemini-4-neon-high", "gemini-2.5-pro"] {
+        assert_eq!(family_of(model), Some("google"), "{model}");
+    }
+    for model in ["gpt-6.2-sol", "gpt-5"] {
+        assert_eq!(family_of(model), Some("openai"), "{model}");
+    }
+    for model in [
+        "",
+        "model",
+        "verifier-swarm",
+        "claude",
+        "gemini",
+        "gpt",
+        "Opus",
+        "opus-4",
+    ] {
+        assert_eq!(family_of(model), None, "{model}");
+    }
+}
+
+// spec: specs/ap/review.md#R5
+#[test]
+fn start_writes_family_without_runtime_and_unitless_carry_copies_both() {
+    let prompt_hash = hash(b"Review this head\n");
+    let report_hash = hash(VERDICT);
+    // 1. Normal `ap review start` maps `model` -> `family` and never sets `runtime`.
+    for (model, expected_family) in [
+        ("opus", Some("anthropic")),
+        ("claude-opus", Some("anthropic")),
+        ("gemini-4-neon-high", Some("google")),
+        ("gpt-6.2-sol", Some("openai")),
+        ("verifier-swarm", None),
+    ] {
+        let mut expected_params = json!({
+            "kind": "packet",
+            "head": HEAD,
+            "base": BASE,
+            "repository": "owner/repo",
+            "pull_request": 12,
+            "model": model,
+            "effort": "high",
+            "prompt": PROMPT,
+            "prompt_sha256": prompt_hash,
+        });
+        if let Some(fam) = expected_family {
+            expected_params["family"] = json!(fam);
+        }
+        let apply_step = apply(
+            "start_unit_review",
+            format!(
+                "rv-start-{}",
+                &hash(format!("example\npacket\n{HEAD}\n{prompt_hash}").as_bytes())[..40]
+            ),
+            expected_params,
+        );
+        let mut s = Script::new(vec![pr(HEAD, "OPEN", "main"), apply_step]);
+        let mut req = start_request();
+        req["model"] = json!(model);
+        let (v, code) = execute(&mut s, "start", &req).unwrap();
+        assert_eq!(code, 0, "{model}: {v}");
+        assert!(
+            s.calls[1].2["parameters"].get("runtime").is_none(),
+            "{model}: runtime must stay absent"
+        );
+        s.finish();
+    }
+
+    // 2. Unit-less carry-forward copies `runtime` and `family` from the carried review.
+    let repo = TempRepo::new("carry-family");
+    repo.git(&["checkout", "--quiet", "-b", "feat/cf"]);
+    repo.write("a.txt", "base a\npr change\n");
+    repo.git(&["add", "a.txt"]);
+    repo.git(&["commit", "--quiet", "-m", "pr change"]);
+    let h1 = repo.rev("HEAD");
+
+    repo.git(&["checkout", "--quiet", "main"]);
+    repo.write("b.txt", "base b\nmain move\n");
+    repo.git(&["add", "b.txt"]);
+    repo.git(&["commit", "--quiet", "-m", "main move"]);
+    let b1 = repo.rev("HEAD");
+    repo.set_origin("main", &b1);
+
+    repo.git(&["checkout", "--quiet", "feat/cf"]);
+    repo.git(&["merge", "--quiet", "--no-edit", "main"]);
+    let h2 = repo.rev("HEAD");
+
+    let prior = review_obj(
+        "rev-h1",
+        json!({
+            "status": "closed",
+            "kind": "packet",
+            "verdict": "accept",
+            "repository": "owner/repo",
+            "pull_request": 12,
+            "head": h1,
+            "model": "gemini-4-neon-high",
+            "effort": "high",
+            "runtime": "agy",
+            "family": "google",
+            "prompt": PROMPT,
+            "prompt_sha256": prompt_hash,
+            "report": REPORT,
+            "report_sha256": report_hash,
+            "closed_at": "2026-12-09T08:00:00Z",
+        }),
+    );
+    let new_id = json!({
+        "object_type": "review",
+        "namespace": {"instance": "vps://palantirkc", "account": "root"},
+        "native_key": "rev-h2",
+    });
+    let start_req = format!(
+        "rv-carry-start-{}",
+        &hash(format!("rev-h1\n{h2}").as_bytes())[..40]
+    );
+    let close_req = format!(
+        "rv-carry-close-{}",
+        &hash(format!("rev-h2\n{report_hash}").as_bytes())[..40]
+    );
+    let mut start_step = apply(
+        "start_unit_review",
+        start_req,
+        json!({
+            "kind": "packet",
+            "head": h2,
+            "base": b1,
+            "repository": "owner/repo",
+            "pull_request": 12,
+            "model": "gemini-4-neon-high",
+            "effort": "high",
+            "runtime": "agy",
+            "family": "google",
+            "prompt": PROMPT,
+            "prompt_sha256": prompt_hash,
+        }),
+    );
+    start_step.bytes = serde_json::to_vec(&json!({
+        "status": "ok",
+        "result": {"outcome": "applied", "edits": [{"change": "initial", "id": new_id}]},
+    }))
+    .unwrap();
+    let close_step = apply(
+        "close_unit_review",
+        close_req,
+        json!({
+            "review": new_id,
+            "verdict": "accept",
+            "report": REPORT,
+            "report_sha256": report_hash,
+        }),
+    );
+    let mut s = Hybrid::new(vec![
+        pr(&h2, "OPEN", "main"),
+        search_reviews(vec![prior]),
+        start_step,
+        close_step,
+        status_on(&h2, "success", "review rev-h2 accept"),
+    ]);
+    let req = json!({
+        "repository": "owner/repo",
+        "pull_request": 12,
+        "head": h2,
+        "base": b1,
+        "worktree": repo.path_str(),
+        "carry_forward": true,
+    });
+    let (ans, code) = execute(&mut s, "start", &req).unwrap();
+    assert_eq!(code, 0, "{ans}");
+    assert_eq!(ans["outcome"], "carried");
+    s.finish();
+}

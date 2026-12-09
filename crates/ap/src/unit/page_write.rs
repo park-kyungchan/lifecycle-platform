@@ -528,6 +528,9 @@ fn leftovers(s: &mut impl System, store: Option<&str>, home: &Path) -> Result<()
         if let Some(t) = rec["session"].as_str().filter(|t| !t.is_empty()) {
             p["session"] = json!(t);
         }
+        if let Some(d) = crate::run::duration_seconds(&rec, Some(s.wall())) {
+            p["duration_seconds"] = json!(d);
+        }
         let out = path.strip_suffix(".run.json").unwrap_or(&path);
         let rid = format!("run-{}-close", &digest(out.as_bytes())[..32]);
         // The stage's own request id; the store's answer is the run's.

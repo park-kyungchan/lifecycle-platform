@@ -447,6 +447,46 @@ fn writer_runtimes(policy: &Value, look: &Look) -> Vec<String> {
     }
     list
 }
+/// The last writer stage of `look`'s unit whose run record
+/// (`<writer.directory>/<unit>/<n>.amend.json.run.json`, sorted numerically by `<n>`) holds a
+/// nonempty `run_object.key`, and its model family (R35); `None` for a plan look or when no such
+/// record exists.
+fn writer_author(
+    policy: &Value,
+    look: &Look,
+) -> Option<(Id<objects::Run>, Option<values::ModelFamily>)> {
+    if !look.page {
+        return None;
+    }
+    let dir = policy["writer"]["directory"]
+        .as_str()
+        .unwrap_or("/var/lib/agent-platform/pages");
+    let home = Path::new(dir).join(look.key);
+    let mut records: Vec<(u64, Value)> = vec![];
+    for e in std::fs::read_dir(&home).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(n) = name.strip_suffix(".amend.json.run.json").and_then(|n| {
+            (!n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+                .then(|| n.parse::<u64>().ok())?
+        }) else {
+            continue;
+        };
+        if let Some(rec) = json_file(&e.path().to_string_lossy()) {
+            records.push((n, rec));
+        }
+    }
+    records.sort_by_key(|(n, _)| *n);
+    records.into_iter().rev().find_map(|(_, rec)| {
+        let key = rec["run_object"]["key"]
+            .as_str()
+            .filter(|k| !k.is_empty())?;
+        let family = rec["model"]
+            .as_str()
+            .and_then(crate::review::family_of)
+            .and_then(values::ModelFamily::parse);
+        Some((Id::new(key), family))
+    })
+}
 
 /// Reflect a changed quota route in the stage. A move to AGY or Codex needs its permission mode; a move to Claude
 /// runs in `auto` (`--dangerously-skip-permissions` is refused as root).
@@ -947,8 +987,15 @@ fn look_at(
             &avoid,
         )?,
     };
+    let runtime = stage
+        .get("runtime")
+        .map_or(Some("claude"), Value::as_str)
+        .map(str::to_owned);
     let model = stage["model"].as_str().unwrap_or_default().to_owned();
     let effort = stage["effort"].as_str().unwrap_or_default().to_owned();
+    let family = crate::review::family_of(&model).and_then(values::ModelFamily::parse);
+    let (author_run, author_family) =
+        writer_author(&policy, look).map_or((None, None), |(run, fam)| (Some(run), fam));
     if allowed_models.is_some_and(|models| !models.iter().any(|m| m == model.as_str())) {
         return Err(error("reviewer_model_not_allowed", "reviewer.model"));
     }
@@ -1061,15 +1108,15 @@ fn look_at(
     let prompt = prompt.to_string_lossy().into_owned();
     // ONE validate of the start names the review's key before anything is written (R10, R11).
     let action = actions::StartUnitReview {
-        author_family: None,
-        author_run: None,
+        author_family,
+        author_run,
         // The commit the look judged the page at: the clone's `origin/main` after the fetch of R6, the
         // one the text names and the checks of R23 ran at; none for a plan or a unit without one.
         base: copy
             .as_ref()
             .map(|(_, commit)| values::CommitOrDigest(commit.clone())),
         effort,
-        family: None,
+        family,
         head: values::CommitOrDigest(head.clone()),
         intent: (!look.page).then(|| Id::new(look.key)),
         kind: look.review_kind(),
@@ -1082,7 +1129,7 @@ fn look_at(
             round,
             <actions::StartUnitReview as work::Action>::NAME,
         )?),
-        runtime: None,
+        runtime,
         unit: look.page.then(|| Id::new(look.key)),
     };
     let rid = format!("{}-start", look.rid);
@@ -1559,7 +1606,7 @@ fn close_run(
     let action = actions::CloseRun {
         cache_read_tokens: None,
         cache_write_tokens: None,
-        duration_seconds: None,
+        duration_seconds: crate::run::duration_seconds(rec, Some(s.wall())),
         input_tokens: None,
         limit: None,
         output_tokens: None,
