@@ -4,7 +4,7 @@ Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/dep
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-storage-check --record /var/lib/agent-platform/storage-check.jsonl --fail-on-warn
+ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-storage-check --record /var/lib/agent-platform/storage-check.jsonl --fail-on-measurement-failure
 Nice=10
 CPUQuota=15%
 TimeoutStartSec=120

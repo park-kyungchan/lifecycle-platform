@@ -149,6 +149,41 @@ def create_vectors_db(db_path: Path, n_chunks: int) -> None:
 
 
 class StorageScalingTests(unittest.TestCase):
+    def setUp(self):
+        self._poison_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._poison_tmp.cleanup)
+        poison_root = Path(self._poison_tmp.name)
+        poison_bin = poison_root / "poison-bin"
+        poison_bin.mkdir()
+        self.poison_marker = poison_root / "host-ont-invoked"
+        poison_ont = poison_bin / "ont"
+        poison_ont.write_text(
+            "#!/usr/bin/env python3\n"
+            "from pathlib import Path\n"
+            f"Path({str(self.poison_marker)!r}).write_text('called')\n"
+            "raise SystemExit(99)\n",
+            encoding="utf-8",
+        )
+        poison_ont.chmod(0o755)
+        self._orig_path = os.environ.get("PATH")
+        poisoned_path = f"{poison_bin}{os.pathsep}{self._orig_path or ''}"
+        os.environ["PATH"] = poisoned_path
+        self.addCleanup(self._restore_path)
+        self.addCleanup(self._assert_no_poison_ont)
+        self.isolated_env = dict(os.environ)
+
+    def _restore_path(self):
+        if self._orig_path is None:
+            os.environ.pop("PATH", None)
+        else:
+            os.environ["PATH"] = self._orig_path
+
+    def _assert_no_poison_ont(self):
+        self.assertFalse(
+            self.poison_marker.exists(),
+            "host/poison PATH ont was invoked instead of explicit --ont",
+        )
+
     def test_archive_export_checksum_and_prune_preserves_heads(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -291,18 +326,6 @@ class StorageScalingTests(unittest.TestCase):
             )
             fake_ont.chmod(0o755)
 
-            poison_bin = root / "poison-bin"
-            poison_bin.mkdir()
-            poison_marker = root / "host-ont-invoked"
-            poison_ont = poison_bin / "ont"
-            poison_ont.write_text(
-                f"#!/usr/bin/env python3\nfrom pathlib import Path\nPath({str(poison_marker)!r}).write_text('called')\nraise SystemExit(99)\n",
-                encoding="utf-8",
-            )
-            poison_ont.chmod(0o755)
-            isolated_env = dict(os.environ)
-            isolated_env["PATH"] = f"{poison_bin}{os.pathsep}{isolated_env.get('PATH', '')}"
-
             # 1. Well below default Stage 3 thresholds -> status == "ok"
             ok_proc = subprocess.run(
                 [
@@ -317,7 +340,7 @@ class StorageScalingTests(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
-                env=isolated_env,
+                env=self.isolated_env,
                 check=False,
             )
             self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
@@ -353,7 +376,7 @@ class StorageScalingTests(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
-                env=isolated_env,
+                env=self.isolated_env,
                 check=False,
             )
             self.assertEqual(warn_proc.returncode, 1, warn_proc.stdout + warn_proc.stderr)
@@ -363,8 +386,49 @@ class StorageScalingTests(unittest.TestCase):
             metrics = {t["metric"] for t in warn_data["stage3_triggers"]}
             self.assertEqual(metrics, {"heads", "db_mib", "vector_chunks"})
 
+            # 2b. Stage 3 trigger only under --fail-on-measurement-failure -> exit 0,
+            #     status stays "warn" in stdout and the --record line.
+            trigger_record = root / "trigger-only.jsonl"
+            trigger_unit_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(CHECK_BIN),
+                    "--store-dir",
+                    str(store_dir),
+                    "--vectors-db",
+                    str(vectors_db),
+                    "--ont",
+                    str(fake_ont),
+                    "--max-heads",
+                    "2",
+                    "--record",
+                    str(trigger_record),
+                    "--fail-on-measurement-failure",
+                ],
+                capture_output=True,
+                text=True,
+                env=self.isolated_env,
+                check=False,
+            )
+            self.assertEqual(
+                trigger_unit_proc.returncode,
+                0,
+                trigger_unit_proc.stdout + trigger_unit_proc.stderr,
+            )
+            trigger_unit_data = json.loads(trigger_unit_proc.stdout)
+            self.assertEqual(trigger_unit_data["status"], "warn")
+            self.assertEqual(trigger_unit_data["measurement_failed"], [])
+            self.assertEqual(
+                [t["metric"] for t in trigger_unit_data["stage3_triggers"]],
+                ["heads"],
+            )
+            rec_lines = trigger_record.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(rec_lines), 1)
+            self.assertEqual(json.loads(rec_lines[0])["status"], "warn")
+            self.assertEqual(json.loads(rec_lines[0]), trigger_unit_data)
+
             # 3. Missing vectors DB is handled cleanly via env overrides.
-            env = dict(isolated_env)
+            env = dict(self.isolated_env)
             env["AP_ONT_STORE_DIR"] = str(store_dir)
             env["AP_CORPUS_VECTORS_DB"] = str(root / "missing-vectors.sqlite")
             missing_proc = subprocess.run(
@@ -385,7 +449,6 @@ class StorageScalingTests(unittest.TestCase):
             self.assertEqual(mdata["measurement_failed"], [])
             self.assertFalse(mdata["vectors"]["present"])
             self.assertEqual(mdata["totals"]["vector_chunks"], 0)
-            self.assertFalse(poison_marker.exists())
 
     def test_storage_check_describe_bytes_and_record(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -428,6 +491,7 @@ class StorageScalingTests(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
+                env=self.isolated_env,
                 check=False,
             )
             self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
@@ -461,6 +525,7 @@ class StorageScalingTests(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
+                env=self.isolated_env,
                 check=False,
             )
             self.assertEqual(warn_proc.returncode, 1, warn_proc.stdout + warn_proc.stderr)
@@ -484,11 +549,23 @@ class StorageScalingTests(unittest.TestCase):
             self.assertEqual(len(lines1), 1)
             self.assertEqual(json.loads(lines1[0]), warn_data)
 
-            # 3. Failing ont -> status is "warn" with measurement_failed (not a Stage 3 trigger),
-            #    --fail-on-warn exits 1, and --record appends 2nd line keeping 1st.
+            # 3. Real ont refusal (JSON on stdout, empty stderr, exit 2) -> status is "warn"
+            #    with measurement_failed taking only "code" (never path or trust_limit),
+            #    --fail-on-measurement-failure exits 1, and --record appends 2nd line keeping 1st.
+            refusal_json = json.dumps(
+                {
+                    "code": "store_not_found",
+                    "path": "/tmp/secret-store-path-never-copy",
+                    "status": "refused",
+                    "trust_limit": "OS-account principal only",
+                }
+            )
             failing_ont = root / "fail-ont"
             failing_ont.write_text(
-                "#!/bin/sh\necho 'role_not_admitted' >&2\nexit 2\n",
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                f"sys.stdout.write({(refusal_json + chr(10))!r})\n"
+                "raise SystemExit(2)\n",
                 encoding="utf-8",
             )
             failing_ont.chmod(0o755)
@@ -506,13 +583,16 @@ class StorageScalingTests(unittest.TestCase):
                     "100",
                     "--record",
                     str(record_file),
-                    "--fail-on-warn",
+                    "--fail-on-measurement-failure",
                 ],
                 capture_output=True,
                 text=True,
+                env=self.isolated_env,
                 check=False,
             )
             self.assertEqual(fail_proc.returncode, 1, fail_proc.stdout + fail_proc.stderr)
+            self.assertNotIn("secret-store-path-never-copy", fail_proc.stdout)
+            self.assertNotIn("OS-account principal only", fail_proc.stdout)
             fail_data = json.loads(fail_proc.stdout)
             self.assertEqual(fail_data["status"], "warn")
             self.assertEqual(fail_data["stage3_triggers"], [])
@@ -522,20 +602,58 @@ class StorageScalingTests(unittest.TestCase):
                     {
                         "metric": "describe_bytes",
                         "target": "all_domains",
-                        "cause": "exit 2: role_not_admitted",
+                        "cause": "exit 2: store_not_found",
                     }
                 ],
             )
             self.assertIsNone(fail_data["totals"]["describe_bytes"])
             self.assertIsNone(fail_data["describe"]["describe_bytes"])
-            self.assertEqual(fail_data["describe"]["cause"], "exit 2: role_not_admitted")
+            self.assertEqual(fail_data["describe"]["cause"], "exit 2: store_not_found")
 
             lines2 = record_file.read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(lines2), 2)
             self.assertEqual(lines2[0], lines1[0])
             self.assertEqual(json.loads(lines2[1]), fail_data)
 
-            # Without --fail-on-warn, failed measurement still reports status == "warn" and exits 0.
+            # 3b. Non-empty stderr case still populates cause from stderr first.
+            stderr_ont = root / "stderr-ont"
+            stderr_ont.write_text(
+                "#!/bin/sh\necho 'role_not_admitted' >&2\nexit 3\n",
+                encoding="utf-8",
+            )
+            stderr_ont.chmod(0o755)
+            stderr_fail_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(CHECK_BIN),
+                    "--store-dir",
+                    str(store_dir),
+                    "--vectors-db",
+                    str(vectors_db),
+                    "--ont",
+                    str(stderr_ont),
+                    "--fail-on-measurement-failure",
+                ],
+                capture_output=True,
+                text=True,
+                env=self.isolated_env,
+                check=False,
+            )
+            self.assertEqual(stderr_fail_proc.returncode, 1, stderr_fail_proc.stdout + stderr_fail_proc.stderr)
+            stderr_fail_data = json.loads(stderr_fail_proc.stdout)
+            self.assertEqual(stderr_fail_data["status"], "warn")
+            self.assertEqual(
+                stderr_fail_data["measurement_failed"],
+                [
+                    {
+                        "metric": "describe_bytes",
+                        "target": "all_domains",
+                        "cause": "exit 3: role_not_admitted",
+                    }
+                ],
+            )
+
+            # Without --fail-on-warn or --fail-on-measurement-failure, failed measurement still reports status == "warn" and exits 0.
             fail_no_exit_proc = subprocess.run(
                 [
                     sys.executable,
@@ -549,6 +667,7 @@ class StorageScalingTests(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
+                env=self.isolated_env,
                 check=False,
             )
             self.assertEqual(fail_no_exit_proc.returncode, 0, fail_no_exit_proc.stdout + fail_no_exit_proc.stderr)
@@ -577,6 +696,7 @@ class StorageScalingTests(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
+                env=self.isolated_env,
                 check=False,
             )
             self.assertEqual(timeout_proc.returncode, 1, timeout_proc.stdout + timeout_proc.stderr)
@@ -602,6 +722,7 @@ class StorageScalingTests(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
+                env=self.isolated_env,
                 check=False,
             )
             self.assertEqual(missing_ont_proc.returncode, 1, missing_ont_proc.stdout + missing_ont_proc.stderr)
@@ -617,7 +738,8 @@ class StorageScalingTests(unittest.TestCase):
         exec_lines = [l for l in service_text.splitlines() if l.startswith("ExecStart=")]
         self.assertEqual(len(exec_lines), 1)
         self.assertIn("--record /var/lib/agent-platform/storage-check.jsonl", exec_lines[0])
-        self.assertIn("--fail-on-warn", exec_lines[0])
+        self.assertIn("--fail-on-measurement-failure", exec_lines[0])
+        self.assertNotIn("--fail-on-warn", exec_lines[0])
         self.assertIn("Environment=ONT_ROLE=verifier", service_text.splitlines())
 
         tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
@@ -654,7 +776,7 @@ class StorageScalingTests(unittest.TestCase):
                 has_ont_flag,
                 f"CHECK_BIN call at line {node.lineno} must pass --ont with an explicit fake ont",
             )
-        self.assertGreaterEqual(check_calls, 8)
+        self.assertEqual(check_calls, 11)
 
 
 if __name__ == "__main__":

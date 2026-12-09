@@ -15,6 +15,8 @@ and `measurement_failed: [...]` (populated when a measurement such as
 `describe_bytes` fails, setting `status: "warn"` without firing a Stage 3
 trigger). With `--record <path>`, appends the JSON answer as one line to
 `<path>` (mode 0644); without `--record`, nothing is written. With
+`--fail-on-measurement-failure`, exits 1 only when `measurement_failed` is
+non-empty (Stage 3 triggers keep `status: "warn"` and exit 0); with
 `--fail-on-warn`, exits 1 whenever `status == "warn"`.
 """
 import argparse
@@ -139,6 +141,17 @@ def measure_describe_bytes(
     if proc.returncode != 0:
         err_lines = proc.stderr.decode("utf-8", "replace").strip().splitlines()
         detail = err_lines[0][:160] if err_lines else ""
+        if not detail and proc.stdout:
+            try:
+                payload = json.loads(proc.stdout.decode("utf-8", "replace"))
+            except (json.JSONDecodeError, ValueError):
+                payload = None
+            if isinstance(payload, dict):
+                code = payload.get("code")
+                if isinstance(code, str):
+                    code_lines = code.strip().splitlines()
+                    if code_lines:
+                        detail = code_lines[0][:160]
         cause = f"exit {proc.returncode}: {detail}" if detail else f"exit {proc.returncode}"
         return None, cause
     return len(proc.stdout), None
@@ -215,6 +228,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--record",
         default=None,
         help="Append the JSON answer as one line to this JSONL file (created 0644); omitted stays read-only",
+    )
+    p.add_argument(
+        "--fail-on-measurement-failure",
+        action="store_true",
+        help="Exit with code 1 only when measurement_failed is non-empty (Stage 3 triggers still exit 0)",
     )
     p.add_argument(
         "--fail-on-warn",
@@ -344,6 +362,8 @@ def main(argv: list[str]) -> int:
         append_record(Path(args.record), report)
     print(json.dumps(report, indent=2, sort_keys=True))
     if args.fail_on_warn and status == "warn":
+        return 1
+    if args.fail_on_measurement_failure and measurement_failed:
         return 1
     return 0
 
