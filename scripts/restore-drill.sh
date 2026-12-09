@@ -2,9 +2,10 @@
 # Monthly restore drill for encrypted Ontology store backups (deploy/README.md, "Monthly restore drill").
 #
 # Takes the newest work-*.sqlite.gpg from the rclone remote named in AP_BACKUP_CONFIG
-# (default /etc/agent-platform/backup.json), fetches the decryption key from Google Secret Manager
+# (default /etc/agent-platform/backup.json), sweeps any stale /dev/shm/ap-restore-drill.*
+# directories left by a prior killed run, fetches the decryption key from Google Secret Manager
 # (default secret vps-store-backup-key-2026-12 in project project-7a7ef156-6ea9-43dd-a46) into an
-# ephemeral 0700 directory under /dev/shm (removed on every exit), decrypts and verifies:
+# ephemeral 0700 directory under /dev/shm (removed on every exit and by ExecStopPost), decrypts and verifies:
 #   1. SHA-256 12-hex prefix matches the remote backup filename,
 #   2. PRAGMA integrity_check returns exactly "ok",
 #   3. row counts of heads, history, and action_log are readable,
@@ -66,6 +67,17 @@ remote_file=""
 sha_prefix=""
 integrity=""
 inspect_json=""
+
+# Sweep any stale /dev/shm/ap-restore-drill.* directories left by a prior SIGKILL or OOM run.
+# ap-restore-drill.service is Type=oneshot, so runs never overlap.
+for stale_dir in /dev/shm/ap-restore-drill.*; do
+  [ -e "$stale_dir" ] || [ -L "$stale_dir" ] || continue
+  if [ ! -L "$stale_dir" ] && [ -d "$stale_dir/gnupg" ]; then
+    GNUPGHOME="$stale_dir/gnupg" gpgconf --kill gpg-agent > /dev/null 2>&1 || true
+    GNUPGHOME="$stale_dir/gnupg" gpgconf --kill all > /dev/null 2>&1 || true
+  fi
+  rm -rf -- "$stale_dir"
+done
 
 # Ephemeral 0700 directory strictly under /dev/shm; never touches root's ~/.gnupg or persistent disk.
 if ! work_dir=$(mktemp -d /dev/shm/ap-restore-drill.XXXXXX 2> /dev/null); then

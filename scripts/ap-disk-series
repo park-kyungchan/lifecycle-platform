@@ -8,7 +8,8 @@ Appends one compact JSON line to /var/lib/agent-platform/measure/disk.jsonl with
       /root/workspace, /root/.claude, /var/lib/agent-platform,
       /var/lib/ontology-platform, /tmp/claude-0
     measured with `du -x -B1 --max-depth=1` bounded by `timeout`, `nice`, and `ionice`
-  - `roots`: per-root status (`ok` | `partial` | `absent` | `timeout` | `error`) and total bytes
+  - `roots`: per-root status (`ok` | `partial` | `absent` | `timeout` | `error`), total bytes,
+    and per-root `top_dirs` (the five largest immediate subdirectories under that root)
   - `measurement_failed`: list of failed/timed-out measurements (empty when healthy)
 
 Exits 1 when `measurement_failed` is non-empty so `ap watch`'s `services` detector surfaces a
@@ -256,6 +257,8 @@ def main(argv: list[str] | None = None) -> int:
     all_children: list[tuple[str, int]] = []
     for root in roots:
         summary, children, err = measure_root(root, args.timeout)
+        children.sort(key=lambda item: (-item[1], item[0]))
+        summary["top_dirs"] = [{"path": p, "bytes": b} for p, b in children[: args.top]]
         root_summaries[root] = summary
         if err is not None:
             measurement_failed.append({"target": root, "cause": err})

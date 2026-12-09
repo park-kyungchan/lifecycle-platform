@@ -10,11 +10,13 @@ import json
 import os
 import re
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -369,6 +371,99 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         proc = self.run_drill()
         self.assertEqual(proc.returncode, 2)
 
+    def test_stale_shm_dirs_swept_at_startup(self) -> None:
+        db = self.tmp / "ok.sqlite"
+        make_work_db(db)
+        sha = sha256_file(db)
+        self.encrypt_to_remote(db, f"work-20261209T030000Z-{sha[:12]}.sqlite.gpg")
+
+        stale_dir = Path(tempfile.mkdtemp(prefix="ap-restore-drill.", dir="/dev/shm"))
+        os.chmod(stale_dir, 0o700)
+        key_dir = stale_dir / "gnupg" / "private-keys-v1.d"
+        key_dir.mkdir(parents=True)
+        (key_dir / "stale.key").write_text("stale-key-material\n", encoding="utf-8")
+        try:
+            proc = self.run_drill()
+            self.assertEqual(proc.returncode, 0, msg=f"out={proc.stdout} err={proc.stderr}")
+            self.assertFalse(stale_dir.exists(), "stale /dev/shm/ap-restore-drill.* dir must be swept at startup")
+            self.assertEqual(self.shm_drill_dirs(), set())
+        finally:
+            shutil.rmtree(stale_dir, ignore_errors=True)
+
+    def test_sigterm_during_decryption_cleans_shm(self) -> None:
+        db = self.tmp / "ok.sqlite"
+        make_work_db(db)
+        sha = sha256_file(db)
+        self.encrypt_to_remote(db, f"work-20261209T030000Z-{sha[:12]}.sqlite.gpg")
+
+        ready_file = self.tmp / "decrypt_ready.txt"
+        write_exec(
+            self.fake_bin / "gpg",
+            f"""#!/usr/bin/env bash
+for arg in "$@"; do
+  if [ "$arg" = "--decrypt" ]; then
+    printf '%s\\n' "${{GNUPGHOME:-}}" > "$TEST_DECRYPT_READY"
+    exec sleep 30
+  fi
+done
+exec "{self.gpg_bin}" "$@"
+""",
+        )
+
+        env = dict(os.environ)
+        env["PATH"] = f"{self.fake_bin}:{env.get('PATH', '')}"
+        env["AP_BACKUP_CONFIG"] = str(self.cfg_path)
+        env["ONT_ROLE"] = "measure"
+        env["TEST_TMP"] = str(self.tmp)
+        env["TEST_CALLS_LOG"] = str(self.calls_log)
+        env["TEST_SECRET_KEY_FILE"] = str(self.sec_asc)
+        env["TEST_ONT_BODY_LOG"] = str(self.ont_body_log)
+        env["TEST_ONT_ENV_LOG"] = str(self.ont_env_log)
+        env["TEST_DECRYPT_READY"] = str(ready_file)
+
+        before_shm = self.shm_drill_dirs()
+        proc = subprocess.Popen(
+            ["bash", str(DRILL_SCRIPT)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        gnupg_path: Path | None = None
+        try:
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                if ready_file.is_file() and ready_file.read_text(encoding="utf-8").strip():
+                    break
+                if proc.poll() is not None:
+                    out, err = proc.communicate(timeout=5)
+                    self.fail(f"drill exited before decryption stage: rc={proc.returncode} out={out} err={err}")
+                time.sleep(0.05)
+            else:
+                self.fail("timed out waiting for fake gpg --decrypt stage")
+
+            gnupg_path = Path(ready_file.read_text(encoding="utf-8").strip())
+            work_path = gnupg_path.parent
+            self.assertEqual(work_path.parent, Path("/dev/shm"))
+            self.assertTrue(work_path.name.startswith("ap-restore-drill."))
+            self.assertTrue(gnupg_path.is_dir(), "ephemeral GNUPGHOME should exist while decrypting")
+
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.communicate(timeout=10)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertFalse(work_path.exists(), "ephemeral /dev/shm dir must be removed on SIGTERM")
+            self.assertEqual(self.shm_drill_dirs() - before_shm, set())
+        finally:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait(timeout=5)
+            if gnupg_path is not None:
+                shutil.rmtree(gnupg_path.parent, ignore_errors=True)
+
 
 class TestDiskSeries(unittest.TestCase):
     def setUp(self) -> None:
@@ -432,14 +527,28 @@ class TestDiskSeries(unittest.TestCase):
         self.assertGreaterEqual(rec["fs"]["used_bytes"], 0)
         self.assertGreaterEqual(rec["fs"]["free_bytes"], 0)
         self.assertEqual(rec["measurement_failed"], [])
-        self.assertEqual(rec["roots"][absent_root], {"status": "absent", "bytes": 0})
+        self.assertEqual(rec["roots"][absent_root], {"status": "absent", "bytes": 0, "top_dirs": []})
         self.assertEqual(len(rec["top_dirs"]), 5)
 
-        # Verify descending byte order and that the 5 largest subdirectories won.
+        # Verify descending byte order and that the 5 largest subdirectories won globally.
         top_bytes = [d["bytes"] for d in rec["top_dirs"]]
         self.assertEqual(top_bytes, sorted(top_bytes, reverse=True))
         top_names = [Path(d["path"]).name for d in rec["top_dirs"]]
         self.assertEqual(top_names, ["gamma", "zeta", "alpha", "delta", "eta"])
+
+        # Verify per-root top_dirs include subdirectories that did not make the global top-5.
+        self.assertEqual(
+            [Path(d["path"]).name for d in rec["roots"][str(self.tmp / "r1")]["top_dirs"]],
+            ["alpha", "beta"],
+        )
+        self.assertEqual(
+            [Path(d["path"]).name for d in rec["roots"][str(self.tmp / "r2")]["top_dirs"]],
+            ["gamma", "delta", "epsilon"],
+        )
+        self.assertEqual(
+            [Path(d["path"]).name for d in rec["roots"][str(self.tmp / "r3")]["top_dirs"]],
+            ["zeta", "eta"],
+        )
 
         # Second run appends a second line without altering the first.
         p2 = subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -447,6 +556,54 @@ class TestDiskSeries(unittest.TestCase):
         lines2 = out_path.read_text(encoding="utf-8").splitlines()
         self.assertEqual(len(lines2), 2)
         self.assertEqual(lines2[0], lines[0])
+
+    def test_per_root_top_five_preserves_smaller_roots_and_truncates_per_root(self) -> None:
+        big_root = self.tmp / "big_root"
+        small_root = self.tmp / "small_root"
+        big_root.mkdir()
+        small_root.mkdir()
+        for idx in range(1, 8):
+            sub = big_root / f"b{idx}"
+            sub.mkdir()
+            (sub / "blob.bin").write_bytes(b"x" * (4096 * idx * 10))
+        for idx in range(1, 4):
+            sub = small_root / f"s{idx}"
+            sub.mkdir()
+            (sub / "blob.bin").write_bytes(b"y" * (4096 * idx))
+
+        out_path = self.tmp / "disk-per-root.jsonl"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(DISK_SCRIPT),
+                "--output",
+                str(out_path),
+                "--fs",
+                str(self.tmp),
+                "--root",
+                str(big_root),
+                "--root",
+                str(small_root),
+                "--top",
+                "5",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"out={proc.stdout} err={proc.stderr}")
+        rec = json.loads(out_path.read_text(encoding="utf-8").strip())
+        self.assertEqual([Path(d["path"]).name for d in rec["top_dirs"]], ["b7", "b6", "b5", "b4", "b3"])
+        self.assertEqual(
+            [Path(d["path"]).name for d in rec["roots"][str(big_root)]["top_dirs"]],
+            ["b7", "b6", "b5", "b4", "b3"],
+        )
+        self.assertEqual(
+            [Path(d["path"]).name for d in rec["roots"][str(small_root)]["top_dirs"]],
+            ["s3", "s2", "s1"],
+        )
 
     def test_du_invokes_bounded_nice_ionice_timeout_and_du_x(self) -> None:
         fake_bin = self.tmp / "bin"
@@ -546,7 +703,7 @@ exec "{real_timeout}" "$@"
         )
         self.assertEqual(proc.returncode, 1)
         rec = json.loads(out_path.read_text(encoding="utf-8").strip())
-        self.assertEqual(rec["roots"][str(target_root)], {"status": "timeout", "bytes": None})
+        self.assertEqual(rec["roots"][str(target_root)], {"status": "timeout", "bytes": None, "top_dirs": []})
         self.assertEqual(rec["measurement_failed"], [{"target": str(target_root), "cause": "timeout"}])
 
 
@@ -555,6 +712,7 @@ class TestDeployUnitsAndDocs(unittest.TestCase):
         svc = (DEPLOY_DIR / "ap-restore-drill.service").read_text(encoding="utf-8")
         tmr = (DEPLOY_DIR / "ap-restore-drill.timer").read_text(encoding="utf-8")
         self.assertIn("ExecStart=/bin/bash /root/workspace/platforms/lifecycle-platform/scripts/restore-drill.sh", svc)
+        self.assertIn("ExecStopPost=/bin/sh -c 'rm -rf /dev/shm/ap-restore-drill.*'", svc)
         self.assertIn("Environment=ONT_ROLE=measure", svc)
         self.assertIn("UMask=0077", svc)
         self.assertNotIn("SuccessExitStatus=", svc)
@@ -573,7 +731,7 @@ class TestDeployUnitsAndDocs(unittest.TestCase):
         self.assertIn("Persistent=true", tmr)
         self.assertIn("OnCalendar=*-*-* 03:30:00 UTC", tmr)
 
-    def test_deploy_readme_documents_backup_key_and_five_line_restore(self) -> None:
+    def test_deploy_readme_documents_backup_key_and_manual_work_restore(self) -> None:
         text = DEPLOY_README.read_text(encoding="utf-8")
         self.assertIn(SECRET_NAME, text)
         self.assertIn(PROJECT_ID, text)
@@ -584,11 +742,28 @@ class TestDeployUnitsAndDocs(unittest.TestCase):
         self.assertIn("ap-disk-series.service", text)
         self.assertIn("ap-disk-series.timer", text)
         self.assertIn("/var/lib/agent-platform/measure/disk.jsonl", text)
-        # Verify the five-line manual restore block has exactly 5 lines.
-        m = re.search(r"by hand in five lines.*?```sh\n(.*?)\n```", text, flags=re.S)
-        self.assertIsNotNone(m, "manual five-line restore code block missing in deploy/README.md")
-        restore_lines = [line for line in m.group(1).splitlines() if line.strip()]
-        self.assertEqual(len(restore_lines), 5, f"expected 5 lines, got {len(restore_lines)}: {restore_lines}")
+        self.assertIn("authorized Lead restores only", text)
+        self.assertIn("content/runtime-references/ONTOLOGY-USE.md:75", text)
+        self.assertIn("restores the **`work` domain**", text)
+        # Verify the manual restore block performs a live work-domain restore end-to-end.
+        m = re.search(
+            r"restores the \*\*`work` domain\*\*.*?```sh\n(.*?)\n```",
+            text,
+            flags=re.S,
+        )
+        self.assertIsNotNone(m, "manual work-domain restore code block missing in deploy/README.md")
+        block = m.group(1)
+        for required in (
+            "S=/var/lib/ontology-platform/ont/v2",
+            "systemctl stop ont-serve.service ap-work.timer ap-orchestrate.timer ont-backup.timer ap-deliver.timer",
+            'mv -- "$S/work.sqlite" "$S/work.sqlite.pre-restore.$TS"',
+            'rm -f -- "$S/work.sqlite-wal" "$S/work.sqlite-shm"',
+            'install -m 0600 -o root -g root "$W/work.sqlite" "$S/work.sqlite"',
+            'ont --store "$S" describe',
+            "systemctl start ont-serve.service ap-work.timer ap-orchestrate.timer ont-backup.timer ap-deliver.timer",
+            'rm -rf -- "$W"',
+        ):
+            self.assertIn(required, block)
 
 
 if __name__ == "__main__":
