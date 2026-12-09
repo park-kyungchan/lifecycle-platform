@@ -1063,16 +1063,28 @@ pub(crate) fn post(
 /// The state of the status `lead-review` on `head` as GitHub reads it now (the newest of that
 /// context in the combined status), or `None` when the read fails or names none.
 pub(crate) fn lead_review(s: &mut impl System, repository: &str, head: &str) -> Option<String> {
+    lead_review_read(s, repository, head).ok().flatten()
+}
+/// The same read, telling a read that failed (`Err`: the call, its exit, its JSON or its shape)
+/// from a read that names no `lead-review` status (`Ok(None)`).
+pub(crate) fn lead_review_read(
+    s: &mut impl System,
+    repository: &str,
+    head: &str,
+) -> Result<Option<String>, ()> {
     let path = format!("repos/{repository}/commits/{head}/status");
     let reply = s
         .call("gh", &args(&["api", &path]), &Value::Null, 30_000)
-        .ok()?;
+        .map_err(|_| ())?;
     let v: Value = serde_json::from_slice(&reply.stdout)
         .ok()
-        .filter(|_| reply.success)?;
-    let mut all = v["statuses"].as_array()?.iter();
-    let lead = all.find(|st| st["context"] == "lead-review")?;
-    lead["state"].as_str().map(str::to_owned)
+        .filter(|_| reply.success)
+        .ok_or(())?;
+    let all = v["statuses"].as_array().ok_or(())?;
+    match all.iter().find(|st| st["context"] == "lead-review") {
+        None => Ok(None),
+        Some(lead) => lead["state"].as_str().map(|t| Some(t.to_owned())).ok_or(()),
+    }
 }
 /// The two forms of a write-set pattern, as the refusals of `specs/ap/unit.md` R11, R38 and R39 name them.
 pub(crate) const WRITE_SET_FORMS: [&str; 2] = ["<path>", "<dir>/**"];
