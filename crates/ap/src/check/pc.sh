@@ -10,6 +10,10 @@ shift 4
 start=$(date +%s)
 # The PC user's own login environment (the toolchain's PATH), quietly.
 if [ -r "$HOME/.profile" ]; then . "$HOME/.profile" >/dev/null 2>&1 </dev/null; fi
+cargo_bin=${CARGO_HOME:-$HOME/.cargo}/bin
+if [ -d "$cargo_bin" ]; then
+  case ":${PATH:-}:" in ":$cargo_bin:"*) ;; *) PATH="$cargo_bin${PATH:+:$PATH}"; export PATH ;; esac
+fi
 set -u
 say() { printf 'check: pc: %s\n' "$1" >&2; }
 case $key in ????????????????) ;; *) say "bad key"; exit 3 ;; esac

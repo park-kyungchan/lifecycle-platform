@@ -165,7 +165,7 @@
         "zone": "asia-northeast3-a",
         "instance": "gce-checks"
       },
-      "wait_seconds": 240,
+      "wait_seconds": 300,
       "monthly_hours": 100
     }
   },
