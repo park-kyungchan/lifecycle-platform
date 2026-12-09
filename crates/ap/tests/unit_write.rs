@@ -2315,6 +2315,7 @@ fn r10_a_check_comparing_the_commits_goes_back_to_the_writer() {
 fn leftover_close_run_writes_duration_and_page_look_names_writer_author_run() {
     let mut f = F::new();
     let home = f.home();
+    std::fs::create_dir_all(&home).unwrap();
     let path = home.join("1.amend.json.run.json");
     let path_text = path.to_string_lossy().into_owned();
     std::fs::write(
