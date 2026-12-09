@@ -32,6 +32,7 @@ use std::{
 };
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
+static UUID_SEQ: AtomicU32 = AtomicU32::new(1);
 /// 2026-11-19T00:00:00Z.
 const BASE: u64 = 1_795_046_400;
 const TOTP: &str = "/invented/root/.totp-secret";
@@ -97,6 +98,13 @@ fn spawn_failed(program: &str) -> Answer {
         detail: json!({"cause": "spawn", "ms": 0, "bound_ms": 30_000}),
     })
 }
+fn failed_cause(program: &str, cause: &str) -> Answer {
+    Err(Failure {
+        code: "process_failed",
+        field: program.into(),
+        detail: json!({"cause": cause, "ms": 12, "bound_ms": 300_000}),
+    })
+}
 fn dup(a: &Answer) -> Answer {
     match a {
         Ok(r) => Ok(Reply {
@@ -138,7 +146,6 @@ type EnvCall = (String, Vec<String>, Vec<String>);
 struct F {
     dir: PathBuf,
     wall: Cell<u64>,
-    uuid: Cell<u32>,
     /// Files `System::read` answers; an absent one is `NotFound`.
     files: BTreeMap<String, Vec<u8>>,
     /// Paths whose read is refused (`PermissionDenied`).
@@ -241,7 +248,6 @@ impl F {
         let mut f = F {
             dir: dir.join("watch"),
             wall: Cell::new(BASE),
-            uuid: Cell::new(0),
             files: BTreeMap::new(),
             unreadable: BTreeSet::new(),
             types: BTreeMap::new(),
@@ -1046,9 +1052,14 @@ impl System for F {
             return Err(ErrorKind::PermissionDenied.into());
         }
         if path == "/proc/sys/kernel/random/uuid" {
-            let n = self.uuid.get() + 1;
-            self.uuid.set(n);
-            return Ok(format!("{n:08x}-1111-2222-3333-444455556666\n").into_bytes());
+            let n = UUID_SEQ.fetch_add(1, Ordering::SeqCst);
+            let pid = std::process::id();
+            return Ok(format!(
+                "{n:08x}-{:04x}-{:04x}-3333-444455556666\n",
+                (pid >> 16) & 0xffff,
+                pid & 0xffff,
+            )
+            .into_bytes());
         }
         let record = |v: &Option<Value>, age: u64| -> std::io::Result<Vec<u8>> {
             let mut v = v.clone().ok_or(ErrorKind::NotFound)?;
@@ -1237,10 +1248,20 @@ fn r1_another_argument_is_invalid_usage_and_nothing_is_done() {
 #[test]
 fn r2_a_held_lock_is_watch_busy_with_nothing_done() {
     use std::os::unix::fs::PermissionsExt;
+    struct TestLock(std::fs::File);
+    impl Drop for TestLock {
+        fn drop(&mut self) {
+            let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
+        }
+    }
+    let lock_file = |path: PathBuf| {
+        let f = std::fs::File::create(path).unwrap();
+        rustix::fs::flock(&f, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        TestLock(f)
+    };
     let mut f = F::new();
     std::fs::create_dir_all(&f.dir).unwrap();
-    let held = std::fs::File::create(f.dir.join("pass.lock")).unwrap();
-    rustix::fs::flock(&held, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let held = lock_file(f.dir.join("pass.lock"));
     for words in [&[][..], &["--record-login", "--totp-file", TOTP][..]] {
         let (v, exit) = f.run(words);
         assert_eq!((v, exit), (json!({"status": "watch_busy"}), 0));
@@ -1249,15 +1270,13 @@ fn r2_a_held_lock_is_watch_busy_with_nothing_done() {
     assert!(!f.dir.join("state.json").exists() && !f.dir.join("login.json").exists());
     drop(held);
     // `settings.lock` is independent of `pass.lock`.
-    let pass_held = std::fs::File::create(f.dir.join("pass.lock")).unwrap();
-    rustix::fs::flock(&pass_held, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let pass_held = lock_file(f.dir.join("pass.lock"));
     let (v, exit) = f.run(&["--read-settings"]);
     assert_eq!(exit, 0, "{v}");
     assert!(f.dir.join("settings.json").exists());
     drop(pass_held);
 
-    let settings_held = std::fs::File::create(f.dir.join("settings.lock")).unwrap();
-    rustix::fs::flock(&settings_held, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let settings_held = lock_file(f.dir.join("settings.lock"));
     f.reset();
     let (v, exit) = f.run(&["--read-settings"]);
     assert_eq!((v, exit), (json!({"status": "settings_busy"}), 0));
@@ -1272,16 +1291,14 @@ fn r2_a_held_lock_is_watch_busy_with_nothing_done() {
     drop(settings_held);
 
     // `quota.lock` is independent of `pass.lock` and `settings.lock`.
-    let pass_held = std::fs::File::create(f.dir.join("pass.lock")).unwrap();
-    rustix::fs::flock(&pass_held, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let pass_held = lock_file(f.dir.join("pass.lock"));
     set_policy(&mut f, json!({"accounts": {}}));
     let (v, exit) = f.run(&["--feed-quota"]);
     assert_eq!(exit, 0, "{v}");
     assert_eq!(v["outcome"], "none");
     drop(pass_held);
 
-    let quota_held = std::fs::File::create(f.dir.join("quota.lock")).unwrap();
-    rustix::fs::flock(&quota_held, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let quota_held = lock_file(f.dir.join("quota.lock"));
     f.reset();
     let (v, exit) = f.run(&["--feed-quota"]);
     assert_eq!((v, exit), (json!({"status": "quota_busy"}), 0));
@@ -5908,4 +5925,547 @@ fn r39_feed_quota_empty_skips_batch_and_errors_exit_1_or_3() {
     let (v, exit) = f.run(&["--feed-quota"]);
     assert_eq!(exit, 3, "{v}");
     assert_eq!(v["error"]["code"], "io_error");
+}
+
+// spec: specs/ap/watch.md#R25
+// spec: specs/ap/watch.md#R38
+#[test]
+fn r25_r38_one_failed_hourly_settings_read_uses_last_good_and_does_not_escalate() {
+    let mut f = F::quiet();
+    let repo = "example-owner/alpha";
+    set_policy(&mut f, json!({"repositories": {repo: {}}}));
+    let drift_answer = json!({
+        "mode": "check",
+        "repositories": [{
+            "repository": repo,
+            "result": "differs",
+            "code": null,
+            "differences": [
+                {"setting": "settings.delete_branch_on_merge", "present": false, "wanted": true}
+            ],
+            "undo": null
+        }]
+    });
+    let kd = k(
+        "checks",
+        &format!("settings {repo} settings.delete_branch_on_merge"),
+    );
+    let ku = k("checks", "unreadable");
+    let ksr = k("checks", "settings read timeout");
+
+    // 1. t=0 min: hourly --read-settings succeeds; settings.json stores `last_good`.
+    f.at(0);
+    f.apply_check = json_reply(false, &drift_answer);
+    let (written, exit) = f.run(&["--read-settings"]);
+    assert_eq!(exit, 0, "{written}");
+    assert_eq!(written["cause"], Value::Null);
+    assert_eq!(written["last_good"]["read_at"], utc(BASE));
+    assert_eq!(written["last_good"]["answer"], drift_answer);
+
+    // 11 passes every 5 min (t=5..55): `checks` is ok and opens the drift finding.
+    for m in (5..=55).step_by(5) {
+        f.at(m);
+        let v = f.pass();
+        assert_eq!(v["detectors"]["checks"]["state"], "ok", "at {m} min: {v}");
+        assert_eq!(f.state()["unreadable"].get("checks"), None);
+    }
+    assert_eq!(f.finding(&kd)["state"], "open");
+
+    // 2. t=60 min: hourly --read-settings fails (`timeout`), preserving `last_good` from t=0.
+    f.at(60);
+    f.apply_check = timed_out("python3");
+    let (written, exit) = f.run(&["--read-settings"]);
+    assert_eq!(exit, 0, "{written}");
+    assert_eq!(written["cause"], "timeout");
+    assert_eq!(written["answer"], Value::Null);
+    assert_eq!(written["last_good"]["read_at"], utc(BASE));
+    assert_eq!(written["last_good"]["answer"], drift_answer);
+
+    // Passes every 5 min for the entire hour (t=65..120):
+    // `checks` remains ok (not unreadable), emits `settings read timeout` at `act` (never `urgent`),
+    // and continues evaluating `last_good.answer` so the drift finding stays open.
+    for m in (65..=120).step_by(5) {
+        f.at(m);
+        let v = f.pass();
+        assert_eq!(v["detectors"]["checks"]["state"], "ok", "at {m} min: {v}");
+        assert_eq!(f.state()["unreadable"].get("checks"), None);
+        assert_eq!(f.finding(&ksr)["state"], "open");
+        assert_eq!(f.finding(&ksr)["severity"], "act");
+        assert_eq!(f.finding(&kd)["state"], "open");
+        assert!(!f.findings.contains_key(&ku));
+    }
+
+    // 3. t=120 min: next hourly --read-settings succeeds cleanly; t=125 closes both signals.
+    f.at(120);
+    f.apply_check = json_reply(true, &json!({"mode": "check", "repositories": []}));
+    let (written, exit) = f.run(&["--read-settings"]);
+    assert_eq!(exit, 0, "{written}");
+    assert_eq!(written["cause"], Value::Null);
+    assert_eq!(written["last_good"]["read_at"], utc(BASE + 120 * 60));
+
+    f.at(125);
+    let v = f.pass();
+    assert_eq!(v["detectors"]["checks"]["state"], "ok", "{v}");
+    assert_eq!(f.finding(&ksr)["state"], "closed");
+    assert_eq!(f.finding(&kd)["state"], "closed");
+
+    // 4. Two consecutive failed hourly reads (t=180 and t=240) age `last_good` past 2h -> unreadable.
+    f.at(180);
+    f.apply_check = timed_out("python3");
+    let (_, exit) = f.run(&["--read-settings"]);
+    assert_eq!(exit, 0);
+    f.at(185);
+    assert_eq!(f.pass()["detectors"]["checks"]["state"], "ok");
+
+    f.at(240);
+    f.apply_check = timed_out("python3");
+    let (_, exit) = f.run(&["--read-settings"]);
+    assert_eq!(exit, 0);
+    f.at(245);
+    let v = f.pass();
+    assert_eq!(v["detectors"]["checks"]["state"], "unreadable", "{v}");
+    assert_eq!(f.state()["unreadable"]["checks"], json!(1));
+    assert_eq!(f.finding(&ku)["severity"], "act");
+    assert!(
+        f.finding(&ku)["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("settings read timeout")
+    );
+
+    // 5. Malformed `last_good` -> settings.json malformed.
+    let settings_path = f.dir.join("settings.json").to_string_lossy().into_owned();
+    f.files.insert(
+        settings_path,
+        json!({
+            "read_at": utc(BASE + 245 * 60),
+            "exit": null,
+            "cause": "timeout",
+            "answer": null,
+            "last_good": {"read_at": "bad", "answer": {}}
+        })
+        .to_string()
+        .into_bytes(),
+    );
+    f.at(305);
+    assert_eq!(f.pass()["detectors"]["checks"]["state"], "unreadable");
+    assert!(
+        f.finding(&ku)["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("settings.json malformed")
+    );
+}
+
+// spec: specs/ap/watch.md#R17
+// spec: specs/ap/watch.md#R38
+#[test]
+fn r17_r38_closed_reopen_failure_skips_see_again_and_success_lists_key_once() {
+    let mut f = F::quiet();
+    let ku = k("checks", "unreadable");
+    set_policy(&mut f, json!({"repositories": {"example-owner/app": {}}}));
+
+    // Seed a closed finding stored at `urgent` (different from the `act` signal on pass 1).
+    f.findings.insert(
+        ku.clone(),
+        json!({
+            "kind": "incident",
+            "detector": "watch:checks",
+            "summary": "unreadable: ap watch could not read the sources of the detector checks",
+            "evidence": "prior",
+            "severity": "urgent",
+            "state": "closed",
+            "last_seen_at": utc(BASE - 3600),
+        }),
+    );
+
+    // 1. When `reopen_finding` is refused, `see_finding_again` must NOT be sent -> single `failed` entry.
+    f.settings = None;
+    f.refuse
+        .insert("reopen_finding".into(), "invalid_state".into());
+    f.at(5);
+    f.reset();
+    let (v, exit) = f.run(&[]);
+    assert_eq!(exit, 1, "{v}");
+    assert_eq!(v["reopened"], json!([]));
+    assert_eq!(v["seen"], json!([]));
+    assert_eq!(v["failed"], json!([{"key": ku, "code": "invalid_state"}]));
+    assert_eq!(
+        f.actions(),
+        vec![("reopen_finding".to_owned(), ku.clone())],
+        "see_finding_again must not run when reopen_finding failed"
+    );
+
+    // 2. When `reopen_finding` succeeds and stored severity differs, `see_finding_again` updates
+    // severity in the same pass, and the key appears once in `reopened` (not in `seen`).
+    f.refuse.clear();
+    f.at(10);
+    f.reset();
+    let (v, exit) = f.run(&[]);
+    assert_eq!(exit, 0, "{v}");
+    assert_eq!(v["reopened"], json!([ku]));
+    assert_eq!(v["seen"], json!([]));
+    assert_eq!(v["failed"], json!([]));
+    assert_eq!(f.finding(&ku)["state"], "open");
+    assert_eq!(f.finding(&ku)["severity"], "act");
+    assert_eq!(
+        f.actions(),
+        vec![
+            ("reopen_finding".to_owned(), ku.clone()),
+            ("see_finding_again".to_owned(), ku),
+        ]
+    );
+}
+
+// spec: specs/ap/watch.md#R25
+#[test]
+fn r25_settings_cause_maps_all_system_call_failures() {
+    let mut f = F::quiet();
+    f.settings = None;
+    set_policy(&mut f, json!({"repositories": {"example-owner/app": {}}}));
+    let ku = k("checks", "unreadable");
+
+    for (idx, cause) in [
+        "timeout",
+        "spawn",
+        "output_too_large",
+        "output_read",
+        "stdin",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        f.at((idx as u64 + 1) * 60);
+        f.apply_check = failed_cause("python3", cause);
+        let (written, exit) = f.run(&["--read-settings"]);
+        assert_eq!(exit, 0, "{cause}: {written}");
+        assert_eq!(written["exit"], Value::Null);
+        assert_eq!(written["cause"], cause);
+        assert_eq!(written["answer"], Value::Null);
+        assert_eq!(written["last_good"], Value::Null);
+
+        let v = f.pass();
+        assert_eq!(
+            v["detectors"]["checks"]["state"], "unreadable",
+            "{cause}: {v}"
+        );
+        let ev = f.finding(&ku)["evidence"].as_str().unwrap();
+        assert!(
+            ev.contains(&format!("settings read {cause}")),
+            "expected settings read {cause} in evidence: {ev}"
+        );
+    }
+}
+
+// spec: specs/ap/watch.md#R39
+#[test]
+fn r39_feed_quota_writes_read_time_on_missing_reset_and_marks_live_null_window_unknown() {
+    let mut f = F::quiet();
+    let work_root = f.dir.parent().unwrap().to_path_buf();
+
+    let agy_dir = work_root.join("agy-acct");
+    let agy_token = agy_dir.join(".gemini/antigravity-cli/antigravity-oauth-token");
+    std::fs::create_dir_all(agy_token.parent().unwrap()).unwrap();
+    std::fs::write(&agy_token, "synthetic-agy").unwrap();
+
+    let codex_dir = work_root.join("codex-acct");
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    std::fs::write(codex_dir.join("auth.json"), "{\"auth_mode\":\"chatgpt\"}").unwrap();
+
+    set_policy(
+        &mut f,
+        json!({
+            "accounts": {
+                "agy": [agy_dir.to_string_lossy()],
+                "codex": [codex_dir.to_string_lossy()]
+            }
+        }),
+    );
+
+    // 1. Existing stale resets_at on quota-agy must be overwritten by read time when winning
+    // window has no reset, with "reset unknown" in notes.
+    f.credit_pools.insert(
+        "quota-agy".into(),
+        json!({
+            "provider": "agy",
+            "pool_kind": "rolling_5h",
+            "remaining_pct": 40,
+            "priority": 1,
+            "resets_at": "2026-11-18T00:00:00Z",
+        }),
+    );
+    f.agy_quota = json_reply(
+        true,
+        &json!({
+            "command": {
+                "data": {
+                    "groups": [{
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"window": "5h", "remaining_fraction": 1.0, "reset_time": null}
+                        ]
+                    }]
+                }
+            }
+        }),
+    );
+    f.codex_quota = Some(json!({
+        "rateLimits": {
+            "limitId": "codex_custom",
+            "primary": {"usedPercent": 20, "windowDurationMins": 300, "resetsAt": null},
+            "secondary": {"usedPercent": 10, "windowDurationMins": 10080, "resetsAt": null}
+        }
+    }));
+
+    let (v, exit) = f.run(&["--feed-quota"]);
+    assert_eq!(exit, 0, "{v}");
+    assert_eq!(f.credit_pools["quota-agy"]["remaining_pct"], 100);
+    assert_eq!(f.credit_pools["quota-agy"]["priority"], 1);
+    assert_eq!(f.credit_pools["quota-agy"]["resets_at"], utc(BASE));
+    assert!(
+        f.credit_pools["quota-agy"]["notes"]
+            .as_str()
+            .unwrap()
+            .contains("reset unknown"),
+        "{}",
+        f.credit_pools["quota-agy"]
+    );
+    // Non-"codex" limitId still routes through pool "codex" and writes read time when reset absent.
+    assert_eq!(f.credit_pools["quota-codex"]["remaining_pct"], 80);
+    assert_eq!(f.credit_pools["quota-codex"]["priority"], 1);
+    assert_eq!(f.credit_pools["quota-codex"]["resets_at"], utc(BASE));
+    assert!(
+        f.credit_pools["quota-codex"]["notes"]
+            .as_str()
+            .unwrap()
+            .contains("reset unknown")
+    );
+
+    // 2. Live account with any routed window null (missing/out-of-range/disabled) is written unknown.
+    f.at(60);
+    f.agy_quota = json_reply(
+        true,
+        &json!({
+            "command": {
+                "data": {
+                    "groups": [{
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"window": "5h", "remaining_fraction": 0.99, "reset_time": "2026-11-19T05:00:00Z"},
+                            {"window": "weekly", "remaining_fraction": 1.7, "reset_time": "2026-11-23T00:00:00Z"}
+                        ]
+                    }]
+                }
+            }
+        }),
+    );
+    f.codex_quota = Some(json!({
+        "rateLimitsByLimitId": {
+            "codex": {
+                "primary": {"usedPercent": 1, "windowDurationMins": 300, "resetsAt": BASE + 10_800},
+                "secondary": {"usedPercent": null, "windowDurationMins": 10080, "resetsAt": BASE + 86_400}
+            }
+        }
+    }));
+
+    let (v, exit) = f.run(&["--feed-quota"]);
+    assert_eq!(exit, 0, "{v}");
+    assert_eq!(f.credit_pools["quota-agy"]["remaining_pct"], -1);
+    assert_eq!(f.credit_pools["quota-agy"]["priority"], 99);
+    assert_eq!(
+        f.credit_pools["quota-agy"]["notes"],
+        "unknown: Gemini Models/weekly null; resets_at stale"
+    );
+    assert_eq!(f.credit_pools["quota-codex"]["remaining_pct"], -1);
+    assert_eq!(f.credit_pools["quota-codex"]["priority"], 99);
+    assert_eq!(
+        f.credit_pools["quota-codex"]["notes"],
+        "unknown: codex/secondary null; resets_at stale"
+    );
+}
+
+// spec: specs/ap/watch.md#R25
+// spec: specs/ap/watch.md#R38
+#[test]
+fn r25_r38_gh_read_failure_in_apply_uses_last_good_and_does_not_escalate() {
+    let mut f = F::quiet();
+    let repo = "example-owner/alpha";
+    set_policy(&mut f, json!({"repositories": {repo: {}}}));
+    let drift_answer = json!({
+        "mode": "check",
+        "repositories": [{
+            "repository": repo,
+            "result": "differs",
+            "code": null,
+            "differences": [
+                {"setting": "settings.delete_branch_on_merge", "present": false, "wanted": true}
+            ],
+            "undo": null
+        }]
+    });
+    let gh_failed_answer = json!({
+        "mode": "check",
+        "repositories": [{
+            "repository": repo,
+            "result": "failed",
+            "code": "read_failed",
+            "differences": [],
+            "undo": null
+        }]
+    });
+    let kd = k(
+        "checks",
+        &format!("settings {repo} settings.delete_branch_on_merge"),
+    );
+    let ku = k("checks", "unreadable");
+    let ksr = k("checks", "settings read failed");
+
+    // 1. t=0 min: hourly --read-settings succeeds; settings.json stores `last_good`.
+    f.at(0);
+    f.apply_check = json_reply(false, &drift_answer);
+    let (written, exit) = f.run(&["--read-settings"]);
+    assert_eq!(exit, 0, "{written}");
+    assert_eq!(written["cause"], Value::Null);
+    assert_eq!(written["last_good"]["read_at"], utc(BASE));
+    assert_eq!(written["last_good"]["answer"], drift_answer);
+
+    for m in (5..=55).step_by(5) {
+        f.at(m);
+        let v = f.pass();
+        assert_eq!(v["detectors"]["checks"]["state"], "ok", "at {m} min: {v}");
+    }
+    assert_eq!(f.finding(&kd)["state"], "open");
+
+    // 2. t=60 min: transient gh failure inside github/apply --check -> exit 1 with result "failed".
+    // Must be recorded as cause "failed" and carry forward `last_good` from t=0.
+    f.at(60);
+    f.apply_check = json_reply(false, &gh_failed_answer);
+    let (written, exit) = f.run(&["--read-settings"]);
+    assert_eq!(exit, 0, "{written}");
+    assert_eq!(written["exit"], 1);
+    assert_eq!(written["cause"], "failed");
+    assert_eq!(written["answer"], gh_failed_answer);
+    assert_eq!(written["last_good"]["read_at"], utc(BASE));
+    assert_eq!(written["last_good"]["answer"], drift_answer);
+
+    // All 12 five-minute passes across the hour (t=65..120) stay `ok` with `settings read failed`
+    // at `act` (never incrementing `unreadable.checks` or escalating to `urgent`).
+    for m in (65..=120).step_by(5) {
+        f.at(m);
+        let v = f.pass();
+        assert_eq!(v["detectors"]["checks"]["state"], "ok", "at {m} min: {v}");
+        assert_eq!(f.state()["unreadable"].get("checks"), None);
+        assert_eq!(f.finding(&ksr)["state"], "open");
+        assert_eq!(f.finding(&ksr)["severity"], "act");
+        assert_eq!(f.finding(&kd)["state"], "open");
+        assert!(!f.findings.contains_key(&ku));
+    }
+
+    // 3. t=120 min: next hourly read succeeds -> t=125 closes `settings read failed` and drift.
+    f.at(120);
+    f.apply_check = json_reply(true, &json!({"mode": "check", "repositories": []}));
+    let (written, exit) = f.run(&["--read-settings"]);
+    assert_eq!(exit, 0, "{written}");
+    assert_eq!(written["cause"], Value::Null);
+    assert_eq!(written["last_good"]["read_at"], utc(BASE + 120 * 60));
+
+    f.at(125);
+    let v = f.pass();
+    assert_eq!(v["detectors"]["checks"]["state"], "ok", "{v}");
+    assert_eq!(f.finding(&ksr)["state"], "closed");
+    assert_eq!(f.finding(&kd)["state"], "closed");
+
+    // 4. Two consecutive hourly `result: "failed"` reads age `last_good` past 2h -> unreadable.
+    f.at(180);
+    f.apply_check = json_reply(false, &gh_failed_answer);
+    let (written, exit) = f.run(&["--read-settings"]);
+    assert_eq!(exit, 0, "{written}");
+    assert_eq!(written["cause"], "failed");
+    f.at(185);
+    assert_eq!(f.pass()["detectors"]["checks"]["state"], "ok");
+
+    f.at(240);
+    f.apply_check = json_reply(false, &gh_failed_answer);
+    let (written, exit) = f.run(&["--read-settings"]);
+    assert_eq!(exit, 0, "{written}");
+    assert_eq!(written["cause"], "failed");
+    f.at(245);
+    let v = f.pass();
+    assert_eq!(v["detectors"]["checks"]["state"], "unreadable", "{v}");
+    assert!(
+        f.finding(&ku)["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("settings read failed")
+    );
+}
+
+// spec: specs/ap/watch.md#R39
+#[test]
+fn r39_feed_quota_fixtures_draw_distinct_uuids_for_parallel_probes() {
+    let f1 = F::quiet();
+    let f2 = F::quiet();
+    let u1 = f1.read("/proc/sys/kernel/random/uuid").unwrap();
+    let u2 = f2.read("/proc/sys/kernel/random/uuid").unwrap();
+    assert_ne!(
+        u1, u2,
+        "separate test fixtures must not draw identical UUIDs and collide on /tmp/ap-*-quota-<id>"
+    );
+
+    // Run two full AGY + Codex --feed-quota fixtures concurrently across threads.
+    let run_one = |pct: f64| {
+        let mut f = F::quiet();
+        let work_root = f.dir.parent().unwrap().to_path_buf();
+        let agy_dir = work_root.join("agy-acct");
+        let agy_token = agy_dir.join(".gemini/antigravity-cli/antigravity-oauth-token");
+        std::fs::create_dir_all(agy_token.parent().unwrap()).unwrap();
+        std::fs::write(&agy_token, "synthetic-agy").unwrap();
+
+        let codex_dir = work_root.join("codex-acct");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::write(codex_dir.join("auth.json"), "{\"auth_mode\":\"chatgpt\"}").unwrap();
+
+        set_policy(
+            &mut f,
+            json!({
+                "accounts": {
+                    "agy": [agy_dir.to_string_lossy()],
+                    "codex": [codex_dir.to_string_lossy()]
+                }
+            }),
+        );
+        f.agy_quota = json_reply(
+            true,
+            &json!({
+                "command": {
+                    "data": {
+                        "groups": [{
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {"window": "5h", "remaining_fraction": pct / 100.0, "reset_time": "2026-11-19T05:00:00Z"}
+                            ]
+                        }]
+                    }
+                }
+            }),
+        );
+        f.codex_quota = Some(json!({
+            "rateLimitsByLimitId": {
+                "codex": {
+                    "primary": {"usedPercent": 100.0 - pct, "windowDurationMins": 300, "resetsAt": BASE + 10_800}
+                }
+            }
+        }));
+        let (v, exit) = f.run(&["--feed-quota"]);
+        assert_eq!(exit, 0, "{v}");
+        assert_eq!(f.credit_pools["quota-agy"]["remaining_pct"], pct as i64);
+        assert_eq!(f.credit_pools["quota-codex"]["remaining_pct"], pct as i64);
+    };
+
+    std::thread::scope(|s| {
+        let t1 = s.spawn(|| run_one(70.0));
+        let t2 = s.spawn(|| run_one(80.0));
+        t1.join().unwrap();
+        t2.join().unwrap();
+    });
 }
