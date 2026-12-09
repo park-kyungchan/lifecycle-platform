@@ -83,15 +83,24 @@ pub(super) fn share(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<
             roles.entry(role).or_default().add(&mine);
         }
     }
-    let (mut stages, mut sessions) = (Tally::default(), Tally::default());
+    let (mut stages, mut sessions, mut lesson) =
+        (Tally::default(), Tally::default(), Tally::default());
     for (role, t) in &roles {
         match (STAGES.contains(&role.as_str()), role.as_str()) {
             (true, _) => stages.add(t),
             (false, "batch") => {}
+            (false, "lesson") => {
+                sessions.add(t);
+                lesson.add(t);
+            }
             (false, _) => sessions.add(t),
         }
     }
     Ok(json!({"since": since, "until": until, "intent": intent,
-        "roles": roles.iter().map(|(r, t)| t.value(("role", r))).collect::<Vec<_>>(),
-        "groups": [stages.value(("group", "stages")), sessions.value(("group", "sessions"))]}))
+    "roles": roles.iter().map(|(r, t)| t.value(("role", r))).collect::<Vec<_>>(),
+    "groups": [
+        stages.value(("group", "stages")),
+        sessions.value(("group", "sessions")),
+        lesson.value(("group", "lesson")),
+    ]}))
 }

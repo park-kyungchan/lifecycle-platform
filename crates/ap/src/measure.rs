@@ -19,11 +19,14 @@ use std::{
     process::ExitCode,
 };
 
-pub use count::{Counts, of_bash, of_tool, refusals};
+pub(crate) use count::policy_domain_clis;
+pub use count::{
+    Counts, DomainCli, DomainClis, of_bash, of_bash_with, of_tool, of_tool_with, refusals,
+};
 pub use sessions::{STAGE_DIRS, academy};
 
 /// The usage of every pass (R1).
-pub const HELP: &str = "Usage: ap measure sessions [--since <YYYY-MM-DD>] [--accounts <dir>]... [--work-root <dir>] [--platforms-root <dir>] [--stage-dir <dir>]... [--prices <file>] [--store <path>]\nOne pass: reads the Claude Code session records of each account (projects/**/*.jsonl and homes/*/projects/**/*.jsonl), the stage records and the door's record, and makes every session of route engineering a run of the store (record_session, extend_session) with its list-price spend, refusals, reads and writes by UTC day (measure_run); one JSON line. Default --since: two days before today (UTC).\nUsage: ap measure routing [--day <YYYY-MM-DD>] [--store <path>]\nOne pass, with the policy's member routing: over the bar's window before --day (default: today, UTC), each tier's stop-and-repair rate on each kind of work from the function flow by tier over the confirmed intents, and the findings of the detector ap-routing that bar a tier above the rate (open_finding, see_finding_again, reopen_finding, close_finding); one JSON line. ap with no argument and ONT_FN_NAME=cost, flow or share answers that function of the store.\n";
+pub const HELP: &str = "Usage: ap measure sessions [--since <YYYY-MM-DD>] [--accounts <dir>]... [--work-root <dir>] [--platforms-root <dir>] [--stage-dir <dir>]... [--prices <file>] [--store <path>]\nOne pass: reads the Claude Code session records of each account (projects/**/*.jsonl and homes/*/projects/**/*.jsonl), the stage records and the door's record, and makes every session of route engineering (and of route lesson with role lesson, counts only, when AP_MEASURE_INCLUDE_ACADEMY=1) a run of the store (record_session, extend_session) with its list-price spend, refusals, reads and writes by UTC day (measure_run), counting ont (including --sql-store) and domain CLIs listed in the host policy's measure.domain_clis; one JSON line. Default --since: two days before today (UTC).\nUsage: ap measure routing [--day <YYYY-MM-DD>] [--store <path>]\nOne pass, with the policy's member routing: over the bar's window before --day (default: today, UTC), each tier's stop-and-repair rate on each kind of work from the function flow by tier over the confirmed intents, and the findings of the detector ap-routing that bar a tier above the rate (open_finding, see_finding_again, reopen_finding, close_finding); one JSON line. ap with no argument and ONT_FN_NAME=cost, flow or share answers that function of the store.\n";
 
 /// The exit status of a refusal or a failure: 2 for what the caller asked wrongly, 3 for the store (R2, R9).
 pub fn exit_of(f: &Failure) -> u8 {

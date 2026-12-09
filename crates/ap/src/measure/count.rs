@@ -1,7 +1,123 @@
 //! The counts of R7 (`specs/ap/measure.md`): what one tool call reads and writes, and the refusals one tool result
 //! shows. Only counts leave this file: no command, input or text.
+use crate::host::{Failure, fail};
 use serde_json::Value;
 use std::collections::BTreeMap;
+
+/// The store read and write verbs of one domain CLI configured under `measure.domain_clis`
+/// (`specs/ap/measure.md` R7, `specs/ap/policy.md` R12).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DomainCli {
+    pub reads: Vec<String>,
+    pub writes: Vec<String>,
+}
+
+/// Configured domain CLIs by command basename (`measure.domain_clis`).
+pub type DomainClis = BTreeMap<String, DomainCli>;
+
+const VALUE_OPTIONS: [&str; 4] = ["--store", "--sql-store", "--now", "--client"];
+
+fn policy_invalid(detail: impl Into<String>) -> Failure {
+    fail("policy_invalid", "policy", Value::String(detail.into()))
+}
+
+fn valid_command_name(cmd: &str) -> bool {
+    !cmd.is_empty()
+        && cmd.len() <= 128
+        && !cmd.contains('/')
+        && cmd.bytes().all(|b| (b'!'..=b'~').contains(&b))
+}
+
+fn valid_verb(v: &str) -> bool {
+    let words: Vec<&str> = v.split_whitespace().collect();
+    (1..=2).contains(&words.len())
+        && words.join(" ") == v
+        && words.iter().all(|w| {
+            !w.is_empty()
+                && w.len() <= 80
+                && !w.starts_with('-')
+                && w.bytes().all(|b| (b'!'..=b'~').contains(&b))
+        })
+}
+
+fn parse_verb_list(
+    spec: &serde_json::Map<String, Value>,
+    cmd: &str,
+    field: &str,
+) -> Result<Vec<String>, Failure> {
+    let Some(arr) = spec.get(field).and_then(Value::as_array) else {
+        return Err(policy_invalid(format!(
+            "measure.domain_clis.{cmd}.{field} is not an array of verbs"
+        )));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(s) = item.as_str() else {
+            return Err(policy_invalid(format!(
+                "measure.domain_clis.{cmd}.{field} holds a non-string verb"
+            )));
+        };
+        if !valid_verb(s) {
+            return Err(policy_invalid(format!(
+                "measure.domain_clis.{cmd}.{field} holds an invalid verb"
+            )));
+        }
+        out.push(s.to_owned());
+    }
+    Ok(out)
+}
+
+/// Validates and extracts `measure.domain_clis` from a parsed policy object (`specs/ap/policy.md` R12).
+/// An absent `measure` or `measure.domain_clis` member passes and returns an empty map.
+pub(crate) fn policy_domain_clis(root: &Value) -> Result<DomainClis, Failure> {
+    let Some(measure) = root.get("measure") else {
+        return Ok(DomainClis::new());
+    };
+    let Some(obj) = measure.as_object() else {
+        return Err(policy_invalid("measure is not an object"));
+    };
+    if let Some(k) = obj.keys().find(|k| k.as_str() != "domain_clis") {
+        return Err(policy_invalid(format!(
+            "measure.{k} is not a member of measure"
+        )));
+    }
+    let Some(raw) = obj.get("domain_clis") else {
+        return Ok(DomainClis::new());
+    };
+    let Some(clis) = raw.as_object() else {
+        return Err(policy_invalid("measure.domain_clis is not an object"));
+    };
+    let mut out = DomainClis::new();
+    for (cmd, spec) in clis {
+        if !valid_command_name(cmd) {
+            return Err(policy_invalid(format!(
+                "measure.domain_clis.{cmd} is not a valid command name"
+            )));
+        }
+        let Some(spec_obj) = spec.as_object() else {
+            return Err(policy_invalid(format!(
+                "measure.domain_clis.{cmd} is not an object"
+            )));
+        };
+        if let Some(k) = spec_obj
+            .keys()
+            .find(|k| !matches!(k.as_str(), "reads" | "writes"))
+        {
+            return Err(policy_invalid(format!(
+                "measure.domain_clis.{cmd}.{k} is not a member"
+            )));
+        }
+        let reads = parse_verb_list(spec_obj, cmd, "reads")?;
+        let writes = parse_verb_list(spec_obj, cmd, "writes")?;
+        if reads.iter().any(|r| writes.contains(r)) {
+            return Err(policy_invalid(format!(
+                "measure.domain_clis.{cmd} lists a verb in both reads and writes"
+            )));
+        }
+        out.insert(cmd.clone(), DomainCli { reads, writes });
+    }
+    Ok(out)
+}
 
 /// The reads and writes of one call or one day.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -33,11 +149,18 @@ const STORE_READS: [&str; 7] = [
 /// What one `tool_use` block of the tool `name` with the input `input` counts. `REPL` and `Poll`, the carriers of a
 /// code-mode script, count nothing: the calls of the script are lines of their own.
 pub fn of_tool(name: &str, input: &Value) -> Counts {
+    of_tool_with(name, input, &DomainClis::new())
+}
+
+/// Like [`of_tool`], additionally counting configured `measure.domain_clis` calls in `Bash` commands.
+pub fn of_tool_with(name: &str, input: &Value, domain_clis: &DomainClis) -> Counts {
     let mut c = Counts::default();
     match name {
         "Read" | "Grep" | "Glob" => c.file_reads = 1,
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => c.file_writes = 1,
-        "Bash" => return of_bash(input["command"].as_str().unwrap_or_default()),
+        "Bash" => {
+            return of_bash_with(input["command"].as_str().unwrap_or_default(), domain_clis);
+        }
         _ => match name.strip_prefix("mcp__ont__") {
             Some("ont_action_apply") => c.store_writes = 1,
             Some(tool) if STORE_READS.contains(&tool) => c.store_reads = 1,
@@ -165,6 +288,30 @@ fn verb_after<'a>(rest: &[&'a str], with_value: &[&str]) -> (Option<&'a str>, Op
     (rest.get(i).copied(), rest.get(i + 1).copied())
 }
 
+/// First non-option argument (and the argument after it) for a domain CLI: skips value options
+/// (`--store`, `--sql-store`, `--now`, `--client`, with space or `=`) and flag options.
+fn domain_verb_after<'a>(
+    rest: &[&'a str],
+    with_value: &[&str],
+) -> (Option<&'a str>, Option<&'a str>) {
+    let mut i = 0;
+    while let Some(w) = rest.get(i) {
+        if with_value.contains(w) {
+            i += 2;
+        } else if with_value.iter().any(|o| w.starts_with(&format!("{o}="))) {
+            i += 1;
+        } else if *w == "--" {
+            i += 1;
+            break;
+        } else if w.starts_with('-') && *w != "-" {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    (rest.get(i).copied(), rest.get(i + 1).copied())
+}
+
 const AP_WRITES: [&str; 7] = [
     "request", "intent", "deliver", "run", "api", "resource", "measure",
 ];
@@ -217,6 +364,11 @@ const READERS: [&str; 15] = [
 /// What one `Bash` command counts (R7): each part once by its first words, and one file write more for a part that
 /// is not `ap` or `ont` and redirects to a path.
 pub fn of_bash(command: &str) -> Counts {
+    of_bash_with(command, &DomainClis::new())
+}
+
+/// Like [`of_bash`], additionally counting configured `measure.domain_clis` calls by verb.
+pub fn of_bash_with(command: &str, domain_clis: &DomainClis) -> Counts {
     let mut c = Counts::default();
     for part in parts(command) {
         let words = command_words(&part);
@@ -236,28 +388,50 @@ pub fn of_bash(command: &str) -> Counts {
                     _ => {}
                 }
             }
-            "ont" => match verb_after(rest, &["--store", "--now", "--client"]).0 {
+            "ont" => match verb_after(rest, &VALUE_OPTIONS).0 {
                 Some("action") => c.store_writes += 1,
                 Some(v) if ONT_READS.contains(&v) => c.store_reads += 1,
                 _ => {}
             },
             _ => {
-                match program {
-                    "git" => match verb_after(rest, &["-C", "-c"]).0 {
-                        Some(v) if GIT_WRITES.contains(&v) => c.file_writes += 1,
-                        Some(v) if GIT_READS.contains(&v) => c.file_reads += 1,
-                        _ => {}
-                    },
-                    "sed"
-                        if rest
-                            .iter()
-                            .any(|w| w.starts_with("-i") || w.starts_with("--in-place")) =>
-                    {
-                        c.file_writes += 1;
+                if let Some(cli) = domain_clis.get(program) {
+                    let (v1, v2) = domain_verb_after(rest, &VALUE_OPTIONS);
+                    let mut matched = false;
+                    if let (Some(a), Some(b)) = (v1, v2) {
+                        let two = format!("{a} {b}");
+                        if cli.writes.iter().any(|x| x == &two) {
+                            c.store_writes += 1;
+                            matched = true;
+                        } else if cli.reads.iter().any(|x| x == &two) {
+                            c.store_reads += 1;
+                            matched = true;
+                        }
                     }
-                    p if WRITERS.contains(&p) => c.file_writes += 1,
-                    p if READERS.contains(&p) => c.file_reads += 1,
-                    _ => {}
+                    if !matched && let Some(a) = v1 {
+                        if cli.writes.iter().any(|x| x == a) {
+                            c.store_writes += 1;
+                        } else if cli.reads.iter().any(|x| x == a) {
+                            c.store_reads += 1;
+                        }
+                    }
+                } else {
+                    match program {
+                        "git" => match verb_after(rest, &["-C", "-c"]).0 {
+                            Some(v) if GIT_WRITES.contains(&v) => c.file_writes += 1,
+                            Some(v) if GIT_READS.contains(&v) => c.file_reads += 1,
+                            _ => {}
+                        },
+                        "sed"
+                            if rest
+                                .iter()
+                                .any(|w| w.starts_with("-i") || w.starts_with("--in-place")) =>
+                        {
+                            c.file_writes += 1;
+                        }
+                        p if WRITERS.contains(&p) => c.file_writes += 1,
+                        p if READERS.contains(&p) => c.file_reads += 1,
+                        _ => {}
+                    }
                 }
                 if redirects(&part) {
                     c.file_writes += 1;
@@ -325,4 +499,61 @@ pub fn refusals(text: &str) -> BTreeMap<(String, String), u64> {
         }
     }
     plain
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // spec: specs/ap/measure.md#R7
+    #[test]
+    fn sql_store_option_is_skipped_before_the_verb() {
+        let c = of_bash(
+            "ont --sql-store /var/lib/ont/v2/academy search --type student; \
+             ont --sql-store=/var/lib/ont/v2/academy action apply < x.json; \
+             ont --now 2026-12-09T00:00:00Z --sql-store /s fn share",
+        );
+        assert_eq!(c.store_reads, 2);
+        assert_eq!(c.store_writes, 1);
+    }
+
+    // spec: specs/ap/measure.md#R7
+    #[test]
+    fn domain_cli_verbs_count_as_store_calls() {
+        let mut clis = DomainClis::new();
+        clis.insert(
+            "edu-academy-memory".into(),
+            DomainCli {
+                reads: vec![
+                    "brief".into(),
+                    "inquiry list".into(),
+                    "inquiry".into(),
+                    "show".into(),
+                ],
+                writes: vec![
+                    "note".into(),
+                    "remind open".into(),
+                    "inquiry log".into(),
+                    "day-close".into(),
+                ],
+            },
+        );
+        let c = of_bash_with(
+            "/usr/local/bin/edu-academy-memory --store /var/lib/ont/v2/academy brief s1 && \
+             edu-academy-memory --sql-store /s inquiry log --student s1 && \
+             edu-academy-memory --now 2026-12-09T00:00:00Z inquiry list && \
+             edu-academy-memory --json remind open s1 && \
+             edu-academy-memory unknown-verb",
+            &clis,
+        );
+        // brief (read), inquiry log (write, two-word beats one-word "inquiry"), inquiry list (read),
+        // remind open (write), unknown-verb (none).
+        assert_eq!(c.store_reads, 2);
+        assert_eq!(c.store_writes, 2);
+        assert_eq!(c.file_reads, 0);
+        assert_eq!(c.file_writes, 0);
+        // Without configured domain_clis, nothing is counted.
+        let empty = of_bash("edu-academy-memory --store /s brief s1 && edu-academy-memory note s1");
+        assert_eq!(empty, Counts::default());
+    }
 }

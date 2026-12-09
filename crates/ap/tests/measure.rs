@@ -84,6 +84,8 @@ struct Fake {
     unqualified: Vec<(&'static str, bool)>,
     /// The time bound of each call, in the order of `calls`.
     bounds: Vec<u64>,
+    /// Optional policy file path returned by `System::policy_file`.
+    policy: Option<PathBuf>,
 }
 /// The limits of a read from 1,000 halved down to 1.
 const HALVED: [u64; 10] = [1000, 500, 250, 125, 62, 31, 15, 7, 3, 1];
@@ -107,6 +109,7 @@ impl Fake {
             fail: vec![],
             unqualified: vec![],
             bounds: vec![],
+            policy: None,
         }
     }
     /// The searches of `kind`, with a filter or not, fail down to the limit 3: over ap's answer bound, at 3 on the
@@ -392,6 +395,9 @@ impl System for Fake {
     }
     fn wall(&self) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(self.wall)
+    }
+    fn policy_file(&self) -> Option<PathBuf> {
+        self.policy.clone()
     }
 }
 
@@ -2531,6 +2537,7 @@ fn r12_share_by_role_and_by_group_with_the_null_shares() {
         "groups": [
             group("stages", 3, [5, 4, 7, 5], json!(44.4), json!(41.7)),
             group("sessions", 2, [16, 12, 3, 1], json!(42.9), json!(25.0)),
+            group("lesson", 0, [0, 0, 0, 0], Value::Null, Value::Null),
         ]})
     );
     // Of one intent: the runs of its own and of its units (the session of no intent and the batch run are out).
@@ -2547,6 +2554,10 @@ fn r12_share_by_role_and_by_group_with_the_null_shares() {
         g["groups"][1],
         group("sessions", 1, [6, 2, 3, 1], json!(25.0), json!(25.0))
     );
+    assert_eq!(
+        g["groups"][2],
+        group("lesson", 0, [0, 0, 0, 0], Value::Null, Value::Null)
+    );
     // A window without a run: no role, every share null.
     let none = share(
         &mut f,
@@ -2560,6 +2571,10 @@ fn r12_share_by_role_and_by_group_with_the_null_shares() {
     assert_eq!(
         none["groups"][1],
         group("sessions", 0, [0, 0, 0, 0], Value::Null, Value::Null)
+    );
+    assert_eq!(
+        none["groups"][2],
+        group("lesson", 0, [0, 0, 0, 0], Value::Null, Value::Null)
     );
     let e = measure::answer(
         &mut f,
@@ -3578,4 +3593,302 @@ fn multi_runtime_and_pages_run_json_are_measured_directly() {
     assert_eq!(status, 0);
     assert_eq!(second["runs"]["recorded"], 0);
     assert_eq!(second["runs"]["measured"], 0);
+}
+
+// spec: specs/ap/measure.md#R3
+// spec: specs/ap/measure.md#R5
+// spec: specs/ap/measure.md#R7
+// spec: specs/ap/measure.md#R8
+// spec: specs/ap/measure.md#R10
+// spec: specs/ap/measure.md#R12
+#[test]
+fn a_lesson_run_is_measured_when_the_academy_is_included() {
+    let bed = Bed::new();
+    let policy_path = bed.dir.at("policy.json");
+    std::fs::write(
+        &policy_path,
+        json!({
+            "measure": {
+                "domain_clis": {
+                    "edu-academy-memory": {
+                        "reads": ["brief", "inquiry list"],
+                        "writes": ["inquiry log", "day-close"]
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let lesson_cwd = bed.work("edu-lessons");
+    let eng_cwd = bed.work("task-a");
+    let secret = "PRIVATE_LESSON_MESSAGE_SENTINEL";
+    let bash_lesson = json!({
+        "type": "assistant",
+        "sessionId": "s-lesson",
+        "timestamp": "2026-11-18T10:00:00Z",
+        "cwd": lesson_cwd,
+        "message": {
+            "id": "m-lesson-1",
+            "model": OPUS,
+            "usage": {"input_tokens": 10_000, "output_tokens": 1_000},
+            "content": [
+                {"type": "text", "text": secret},
+                {"type": "tool_use", "id": "u-1", "name": "Bash", "input": {
+                    "command": "edu-academy-memory --store /var/lib/ont/v2/academy brief s1 && edu-academy-memory inquiry log && ont --sql-store /var/lib/ont/v2/academy search"
+                }},
+                {"type": "tool_use", "id": "u-2", "name": "Read", "input": {"file_path": "/tmp/PRIVATE_LESSON_FILE"}}
+            ]
+        }
+    });
+    // Lesson session with a stage record (stored under work/edu-lessons): role must still be `lesson`.
+    let lesson_stage_rec = bed.stage(
+        "work/edu-lessons/lesson.run.json",
+        "lead",
+        "s-lesson-stage",
+        "2026-11-18T11:00:00Z",
+    );
+    let stage_msg = json!({
+        "type": "assistant",
+        "sessionId": "s-lesson-stage",
+        "timestamp": "2026-11-18T11:01:00Z",
+        "cwd": lesson_cwd,
+        "message": {
+            "id": "m-lesson-2",
+            "model": OPUS,
+            "usage": {"input_tokens": 5_000, "output_tokens": 500},
+            "content": [
+                {"type": "tool_use", "id": "u-3", "name": "Bash", "input": {
+                    "command": "edu-academy-memory day-close"
+                }}
+            ]
+        }
+    });
+    bed.file(
+        "accounts/claude-a/projects/p-lesson/s-lesson.jsonl",
+        &[bash_lesson],
+        "2026-11-18T10:00:01Z",
+    );
+    bed.file(
+        "accounts/claude-a/projects/p-lesson/s-lesson-stage.jsonl",
+        &[stage_msg],
+        "2026-11-18T11:01:01Z",
+    );
+    bed.file(
+        "accounts/claude-a/projects/p-eng/s-eng.jsonl",
+        &[msg("s-eng", "2026-11-18T12:00:00Z", &eng_cwd, "m-eng")],
+        "2026-11-18T12:00:01Z",
+    );
+
+    // Without AP_MEASURE_INCLUDE_ACADEMY=1: lesson sessions stay in skipped_route and are not recorded.
+    let mut f_off = Fake::new(&bed.dir);
+    f_off.policy = Some(policy_path.clone());
+    let line_off = bed.pass(&mut f_off, "2026-11-18");
+    assert_eq!(line_off["skipped_route"], 2);
+    assert_eq!(f_off.runs().len(), 1);
+    f_off.run_of("session", "s-eng");
+
+    // With AP_MEASURE_INCLUDE_ACADEMY=1: both lesson runs are recorded with role `lesson`, counts only.
+    let mut f = Fake::new(&bed.dir);
+    f.policy = Some(policy_path);
+    f.env
+        .push(("AP_MEASURE_INCLUDE_ACADEMY".into(), "1".into()));
+    let line = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(line["skipped_route"], 0);
+    assert_eq!(f.runs().len(), 3);
+
+    let r1 = f.run_of("session", "s-lesson");
+    assert_eq!(r1["role"], "lesson");
+    let d1 = day(&r1, "2026-11-18");
+    // brief (store_read) + inquiry log (store_write) + ont --sql-store search (store_read) + Read (file_read)
+    assert_eq!(d1["store_reads"], 2);
+    assert_eq!(d1["store_writes"], 1);
+    assert_eq!(d1["file_reads"], 1);
+    assert_eq!(d1["file_writes"], 0);
+
+    let r2 = f.run_of("record", &lesson_stage_rec);
+    assert_eq!(r2["role"], "lesson");
+    let d2 = day(&r2, "2026-11-18");
+    assert_eq!(d2["store_writes"], 1);
+
+    // No message text or tool input is stored or emitted.
+    let serialized = json!({"line": line, "runs": f.runs()}).to_string();
+    assert!(!serialized.contains(secret));
+    assert!(!serialized.contains("PRIVATE_LESSON_FILE"));
+
+    // `share` lists `lesson` in roles, includes it in `sessions`, and reports the third group `lesson`.
+    let sh = share(
+        &mut f,
+        json!({"since": "2026-11-18", "until": "2026-11-18"}),
+    );
+    let lesson_role = sh["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["role"] == "lesson")
+        .expect("lesson role listed");
+    assert_eq!(lesson_role["runs"], 2);
+    assert_eq!(lesson_role["store_reads"], 2);
+    assert_eq!(lesson_role["store_writes"], 2);
+    assert_eq!(lesson_role["file_reads"], 1);
+    assert_eq!(sh["groups"][1]["group"], "sessions");
+    assert_eq!(sh["groups"][1]["runs"], 3); // 2 lesson + 1 eng lead
+    assert_eq!(sh["groups"][1]["store_writes"], 2);
+    assert_eq!(sh["groups"][2]["group"], "lesson");
+    assert_eq!(sh["groups"][2]["runs"], 2);
+    assert_eq!(sh["groups"][2]["store_reads"], 2);
+    assert_eq!(sh["groups"][2]["store_writes"], 2);
+    assert_eq!(sh["groups"][2]["file_reads"], 1);
+
+    // `cost` includes `lesson` as its own role group.
+    let co = cost(
+        &mut f,
+        json!({"since": "2026-11-18", "until": "2026-11-18", "by": "role"}),
+    );
+    let lesson_cost = co["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["key"] == "lesson")
+        .expect("lesson group in cost");
+    assert_eq!(lesson_cost["runs"], 2);
+}
+
+// spec: specs/ap/measure.md#R7
+#[test]
+fn sessions_cache_invalidates_when_domain_clis_change() {
+    let bed = Bed::new();
+    let cache = bed.dir.at("cache/sessions-cache.json");
+    let policy_path = bed.dir.at("policy.json");
+    std::fs::write(&policy_path, json!({}).to_string()).unwrap();
+
+    let cwd = bed.work("task-a");
+    let line_json = json!({
+        "type": "assistant",
+        "sessionId": "s-cache",
+        "timestamp": "2026-11-18T10:00:00Z",
+        "cwd": cwd,
+        "message": {
+            "id": "m-cache-1",
+            "model": OPUS,
+            "usage": {"input_tokens": 1000, "output_tokens": 100},
+            "content": [
+                {"type": "tool_use", "id": "u-c1", "name": "Bash", "input": {
+                    "command": "edu-academy-memory brief s1"
+                }}
+            ]
+        }
+    });
+    bed.file(
+        "accounts/claude-a/projects/p/s-cache.jsonl",
+        &[line_json],
+        "2026-11-18T10:00:01Z",
+    );
+
+    let mut f = Fake::new(&bed.dir);
+    f.policy = Some(policy_path.clone());
+    f.env.push((
+        "AP_SESSIONS_CACHE".into(),
+        cache.to_string_lossy().into_owned(),
+    ));
+
+    // Pass 1: no domain_clis -> 0 store_reads, populates cache.
+    let p1 = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(p1["files"]["cached"], 0);
+    assert_eq!(
+        day(&f.run_of("session", "s-cache"), "2026-11-18")["store_reads"],
+        0
+    );
+
+    // Pass 2: unchanged policy -> cache hit.
+    let p2 = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(p2["files"]["cached"], 1);
+
+    // Pass 3: add domain_clis to policy without touching the JSONL file -> cache miss and recount!
+    std::fs::write(
+        &policy_path,
+        json!({
+            "measure": {
+                "domain_clis": {
+                    "edu-academy-memory": {"reads": ["brief"], "writes": []}
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let p3 = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(
+        p3["files"]["cached"], 0,
+        "policy change must invalidate cache"
+    );
+    assert_eq!(
+        day(&f.run_of("session", "s-cache"), "2026-11-18")["store_reads"],
+        1
+    );
+}
+
+// spec: specs/ap/measure.md#R8
+#[test]
+fn a_malformed_measure_policy_warns_on_stderr_and_continues() {
+    let bed = Bed::new();
+    let bad_policy = bed.dir.at("bad-policy.json");
+    std::fs::write(
+        &bad_policy,
+        json!({"measure": {"domain_clis": "not-an-object"}}).to_string(),
+    )
+    .unwrap();
+
+    // Fake `ont` script on PATH that returns empty search results so `ap measure sessions` completes.
+    let bin = bed.dir.at("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let ont = bin.join("ont");
+    std::fs::write(
+        &ont,
+        "#!/bin/sh\ncat >/dev/null\nprintf '{\"status\":\"ok\",\"result\":{\"basis\":{\"qualified\":true},\"objects\":[],\"continuation\":null}}\\n'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&ont, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path_env = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_ap"))
+        .args([
+            "measure",
+            "sessions",
+            "--since",
+            "2026-11-18",
+            "--accounts",
+            &bed.dir.path("accounts/claude-a"),
+            "--work-root",
+            &bed.dir.path("work"),
+            "--platforms-root",
+            &bed.dir.path("platforms"),
+            "--stage-dir",
+            &bed.dir.path("units"),
+        ])
+        .env("PATH", path_env)
+        .env("AP_POLICY_FILE", &bad_policy)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr
+            .lines()
+            .any(|l| l.starts_with("measure: policy_invalid: measure.domain_clis")),
+        "expected stderr warning, got: {stderr:?}"
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["failed"], json!({}));
 }
