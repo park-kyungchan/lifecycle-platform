@@ -1,6 +1,6 @@
 # ap
 
-The contract of each kept verb is its specification under `specs/ap/`; its section below is one line that routes there, and the parts of "One stage" and "Delivery" name the requirement ids that hold them. The verbs `gate` and `review` ("The older verbs" says what they are kept for) and the case call of `ap unit` are documented in their sections here and have no specification.
+The contract of each kept verb is its specification under `specs/ap/`; its section below is one line that routes there, and the parts of "One stage" and "Delivery" name the requirement ids that hold them. The case call of `ap unit` is documented in its section here and has no specification.
 
 | Verb | Form | Contract |
 | --- | --- | --- |
@@ -19,8 +19,8 @@ The contract of each kept verb is its specification under `specs/ap/`; its secti
 | `orchestrate` | `ap orchestrate <start\|step\|signal\|emit\|rule\|tick\|status> [--state-dir <dir>] [--store <dir>]` | `specs/ap/orchestrate.md` |
 | `routing` | `ap routing [--store <path>] [--text]` | `specs/ap/routing.md` |
 | `door` | `ap door <socket>` | `specs/ap/door.md` |
-| `gate` | `ap gate < request.json` | section "The gate" |
-| `review` | `ap review <start\|close\|revoke> < request.json` | section "One review" |
+| `gate` | `ap gate [merge] < request.json` | `specs/ap/gate.md`, section "The gate" |
+| `review` | `ap review <start\|close\|revoke> < request.json` | `specs/ap/review.md`, section "One review" |
 | `unit` (a request on standard input) | `ap unit < request.json` | sections "One unit", "One case" |
 
 `ap --version` (and `ap version`) prints one line `ap <Cargo package version> <40-hex commit>[-dirty]`, or `unknown` for the commit when Git was unavailable at build time (`specs/ap/verbs.md` R3).
@@ -31,7 +31,7 @@ For `install`, `origin/main` means the local ref, so run `git fetch` first; the 
 
 `ap --help` and `-h`, `ap <verb> --help`, `ap version` and `--version`, and the refusal of an argument list that reaches no verb (the earlier installer's `install`, `doctor` and `render` among them): `specs/ap/verbs.md` R1 to R5.
 
-`ap gate` and `ap review` are kept for one use: a pull request merged by hand in an incident, outside `ap unit run`, whose head still needs a recorded review before `ap deliver` installs it. `ap gate` waits on that pull request's required checks ("The gate"), and `ap review start` and `close` record the review of its head ("One review"). `ap unit run` uses their code for its own gate, reviews and status. They have no specification.
+`ap gate` and `ap review` are kept for a pull request handled outside `ap unit run` (and its re-level merge loop): `ap gate` waits on required checks ("The gate"), `ap gate merge` runs the bounded re-level/carry/wait/merge loop (`specs/ap/gate.md`), and `ap review start` (including carry-forward, `specs/ap/review.md`), `close` and `revoke` record or revoke the review ("One review"). `ap unit run` uses their code for its own gate, reviews and status.
 
 ## One stage
 
@@ -78,6 +78,8 @@ It reads every 30 seconds. The head it waits on is the one GitHub reports at the
 
 The answer: `end`, `repository`, `pull_request`, `head`, `marked_ready`, `checks` (`[{name, state, run}]`: the judged entries, then the status `lead-review` with its state and `judged: false` when the head has one, required or not), `autoreview` (`login`, `state`: `completed`, `timeout`, `waiting` when the gate ended before it, or `off`; `commit`, `has_unresolved_findings` as the marker says, `toggled`, `threads_on_head`: the number of review threads, resolved or not, whose first comment is the automatic reviewer's and was made on the head commit (the comment's `originalCommit`); `null` when the threads could not be read or no reviewer is named), `threads` (every unresolved review thread: `id`, `path`, `line`, `author`, `answered`: its last comment is not the automatic reviewer's, `comments`: its number of comments; `null` when it could not be read), and `failed_check`, `expected`, `head_now`, `left_draft` (a toggle whose ready mark failed three times) or `unreadable` with their ends. `answered` is true for every thread when no reviewer is named. `passed` with exit 0 also covers a review that reached its time limit and a review with unresolved findings: the caller reads `autoreview.state`, `has_unresolved_findings`, `threads_on_head` and `threads`: the marker's flag does not change when a person answers and resolves a thread, the threads do. `ap gate` decides nothing of this and writes nothing more. Exit by end: 0 `passed`; 10 `merged`, `closed`, `head_differs`, `head_moved`; 11 `check_failed`, `check_not_started`, `check_timeout`; 12 `ready_failed`, `github_unreadable` (`unreadable` names the cause: `not_found`, `no_login` or `gh_not_started` end at the first reading; `no_answer` when a reading still failed at the bound of the phase).
 
+`ap gate merge < request.json` (`specs/ap/gate.md` R1 to R3) runs a bounded deterministic re-level and merge loop for an accepted pull request head: given `repository`, `pull_request` and 40-hex `head` (optional `max_rounds` 1 to 10 default 3, `check_minutes`, `autoreview`, `autoreview_minutes`, `store`, `clone`, `remote`, `scratch_dir`), each round checks if `origin/<base>` moved ahead of the head, merges `origin/<base>` in an owned scratch clone (stopping `conflict` on any conflict without resolving), pushes, carries the accepting review forward (`ap review start` carry-forward), runs the `ap gate` required-check wait on the head, and runs `gh pr merge --merge --admin --match-head-commit <head>`. If `gh pr merge` fails because `main` moved again, it repeats up to `max_rounds`, returning one JSON answer with `rounds`. Exit: 0 `merged`; 10 `already_merged`, `closed`, `head_differs`, `head_moved`; 11 `conflict`, `check_failed`, `check_not_started`, `check_timeout`, `max_rounds_exceeded`, `carry_refused`; 12 `push_failed`, `merge_failed`, `git_failed`, `ready_failed`, `github_unreadable`.
+
 ## One review
 
 `ap review start|close|revoke` reads one JSON object on stdin and writes
@@ -95,7 +97,15 @@ and `prompt_sha256`. Optional integer `attempt` (2 to 99) appends a newline and
 that number to the digest input; omit it for the first attempt. A repeated request
 reads the review and returns `outcome: already_applied` only while it is running.
 A closed review is refused with `review_already_closed`; retry with a new `attempt`.
-It does not launch a reviewer. Example stdin for `ap review start`:
+It does not launch a reviewer. When `carry_forward: true` or `carry_from` is supplied
+with `repository`, `pull_request`, `head` and optional `worktree` and `base` (`specs/ap/review.md`
+R1 to R4), `start` verifies that the pull request has a closed `accept` review at an earlier head `H1`,
+that every commit on the first-parent chain `H1..head` is a merge whose non-first parents are ancestors
+of the base, and that `git patch-id --stable` of `git diff merge-base(base, H)..H` matches at `H1` and
+`head`; it then records the closed accepting review for `head` in the store, posts `lead-review` `success`
+via `review::post`, and returns `status: closed`, `outcome: carried`, `review`, `carried_from`, `from_head`,
+`head`, `report`, `report_sha256`, `prompt_sha256`, `patch_id` and `lead_review: success` (any violation
+refuses `review_carry_refused`). Example stdin for `ap review start`:
 
 ```json
 {"task_dir":"/root/workspace/work/example","kind":"packet","head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","base":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","repository":"owner/repo","pull_request":12,"runs":[{"object_type":"worker_run","namespace":{"instance":"vps://palantirkc","account":"root"},"native_key":"run-key"}],"model":"reviewer-model","effort":"high","prompt":"/root/workspace/work/example/prompt.md"}

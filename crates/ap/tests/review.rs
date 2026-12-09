@@ -761,3 +761,613 @@ fn r1_review_accept_is_no_verb() {
     );
     assert_eq!((code, stdout, stderr), answer("no-such-verb"));
 }
+
+// ---- review carry-forward (specs/ap/review.md) -------------------------------------------------
+
+struct Hybrid {
+    steps: VecDeque<Step>,
+    calls: Vec<(String, Vec<String>, Value)>,
+}
+impl Hybrid {
+    fn new(steps: Vec<Step>) -> Self {
+        Self {
+            steps: steps.into(),
+            calls: vec![],
+        }
+    }
+    fn finish(&self) {
+        assert!(self.steps.is_empty(), "expected call omitted");
+    }
+}
+impl System for Hybrid {
+    fn call(&mut self, program: &str, argv: &[String], body: &Value, ms: u64) -> Answer {
+        if matches!(program, "git" | "bash") {
+            return ap::host::Host.call(program, argv, body, ms);
+        }
+        self.calls
+            .push((program.into(), argv.to_vec(), body.clone()));
+        let expected = self.steps.pop_front().expect("unexpected gh/ont call");
+        assert_eq!(
+            (program, argv, body),
+            (expected.program, expected.argv.as_slice(), &expected.body),
+            "call sequence/arguments/body"
+        );
+        Ok(Reply {
+            success: expected.success,
+            exit: None,
+            stdout: expected.bytes.clone(),
+            bytes: expected.bytes,
+        })
+    }
+}
+
+struct TempRepo {
+    dir: PathBuf,
+}
+impl TempRepo {
+    fn new(tag: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::var_os("AP_S03_TEST_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = root.join(format!("review-carry-{tag}-{}-{}", std::process::id(), seq));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = Self { dir };
+        repo.git(&["init", "--quiet", "-b", "main"]);
+        repo.write("a.txt", "base a\n");
+        repo.write("b.txt", "base b\n");
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "--quiet", "-m", "initial"]);
+        repo
+    }
+    fn path_str(&self) -> String {
+        self.dir.to_string_lossy().into_owned()
+    }
+    fn write(&self, rel: &str, text: &str) {
+        let p = self.dir.join(rel);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(p, text).unwrap();
+    }
+    fn git(&self, argv: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&self.dir)
+            .args(argv)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {argv:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+    }
+    fn rev(&self, spec: &str) -> String {
+        self.git(&["rev-parse", spec])
+    }
+}
+impl Drop for TempRepo {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn search_reviews(objects: Vec<Value>) -> Step {
+    step(
+        "ont",
+        "search",
+        json!({
+            "object_type": "review",
+            "where": {"all": [{"eq": ["kind", "packet"]}, {"eq": ["status", "closed"]}]},
+            "limit": 200,
+        }),
+        json!({
+            "status": "ok",
+            "result": {
+                "basis": {"qualified": true},
+                "objects": objects,
+                "continuation": null,
+            }
+        }),
+    )
+}
+fn review_obj(key: &str, fields: Value) -> Value {
+    let wrapped: serde_json::Map<String, Value> = fields
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| (k.clone(), json!({"kind": "value", "value": v})))
+        .collect();
+    json!({
+        "id": {
+            "object_type": "review",
+            "namespace": {"instance": "vps://palantirkc", "account": "root"},
+            "native_key": key,
+        },
+        "head": {"fields": wrapped},
+    })
+}
+fn status_on(head: &str, state: &str, description: &str) -> Step {
+    let mut s = step(
+        "gh",
+        &format!(
+            "api --method POST repos/owner/repo/statuses/{head} -f state={state} -f context=lead-review -f placeholder"
+        ),
+        Value::Null,
+        json!({"state": state}),
+    );
+    *s.argv.last_mut().unwrap() = format!("description={description}");
+    s
+}
+
+// spec: specs/ap/review.md#R1
+// spec: specs/ap/review.md#R2
+// spec: specs/ap/review.md#R3
+// spec: specs/ap/review.md#R4
+#[test]
+fn carry_forward_accepted_on_base_only_merge_with_same_patch_id() {
+    let repo = TempRepo::new("ok");
+    let prompt_hash = hash(b"Review this head\n");
+    let report_hash = hash(VERDICT);
+
+    // Create PR branch off initial base (H1 changes a.txt).
+    repo.git(&["checkout", "--quiet", "-b", "feat/x"]);
+    repo.write("a.txt", "base a\npr change\n");
+    repo.git(&["add", "a.txt"]);
+    repo.git(&["commit", "--quiet", "-m", "pr change"]);
+    let h1 = repo.rev("HEAD");
+
+    // Advance main on an unrelated file (b.txt).
+    repo.git(&["checkout", "--quiet", "main"]);
+    repo.write("b.txt", "base b\nmain change\n");
+    repo.git(&["add", "b.txt"]);
+    repo.git(&["commit", "--quiet", "-m", "main moves"]);
+    let b1 = repo.rev("HEAD");
+
+    // Re-level feat/x by merging main -> H2.
+    repo.git(&["checkout", "--quiet", "feat/x"]);
+    repo.git(&["merge", "--quiet", "--no-edit", "main"]);
+    let h2 = repo.rev("HEAD");
+
+    let prior = review_obj(
+        "rev-h1",
+        json!({
+            "status": "closed",
+            "kind": "packet",
+            "verdict": "accept",
+            "repository": "owner/repo",
+            "pull_request": 12,
+            "head": h1,
+            "model": "reviewer-model",
+            "effort": "high",
+            "prompt": PROMPT,
+            "prompt_sha256": prompt_hash,
+            "report": REPORT,
+            "report_sha256": report_hash,
+            "closed_at": "2026-12-09T08:00:00Z",
+        }),
+    );
+    let new_id = json!({
+        "object_type": "review",
+        "namespace": {"instance": "vps://palantirkc", "account": "root"},
+        "native_key": "rev-h2",
+    });
+    let start_req = format!(
+        "rv-carry-start-{}",
+        &hash(format!("rev-h1\n{h2}").as_bytes())[..40]
+    );
+    let close_req = format!(
+        "rv-carry-close-{}",
+        &hash(format!("rev-h2\n{report_hash}").as_bytes())[..40]
+    );
+    let mut start_step = apply(
+        "start_unit_review",
+        start_req,
+        json!({
+            "kind": "packet",
+            "head": h2,
+            "base": b1,
+            "repository": "owner/repo",
+            "pull_request": 12,
+            "model": "reviewer-model",
+            "effort": "high",
+            "prompt": PROMPT,
+            "prompt_sha256": prompt_hash,
+        }),
+    );
+    start_step.bytes = serde_json::to_vec(&json!({
+        "status": "ok",
+        "result": {"outcome": "applied", "edits": [{"change": "initial", "id": new_id}]},
+    }))
+    .unwrap();
+    let close_step = apply(
+        "close_unit_review",
+        close_req,
+        json!({
+            "review": new_id,
+            "verdict": "accept",
+            "report": REPORT,
+            "report_sha256": report_hash,
+        }),
+    );
+
+    let mut s = Hybrid::new(vec![
+        pr(&h2, "OPEN", "main"),
+        search_reviews(vec![prior.clone()]),
+        start_step,
+        close_step,
+        status_on(&h2, "success", "review rev-h2 accept"),
+    ]);
+    let req = json!({
+        "repository": "owner/repo",
+        "pull_request": 12,
+        "head": h2,
+        "base": b1,
+        "worktree": repo.path_str(),
+        "carry_forward": true,
+    });
+    let (ans, code) = execute(&mut s, "start", &req).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(ans["status"], "closed");
+    assert_eq!(ans["outcome"], "carried");
+    assert_eq!(ans["verdict"], "accept");
+    assert_eq!(ans["review"], new_id);
+    assert_eq!(ans["carried_from"], prior["id"]);
+    assert_eq!(ans["from_head"], h1);
+    assert_eq!(ans["head"], h2);
+    assert_eq!(ans["report"], REPORT);
+    assert_eq!(ans["report_sha256"], report_hash);
+    assert_eq!(ans["lead_review"], "success");
+    assert_eq!(ans["patch_id"].as_str().unwrap().len(), 40);
+    s.finish();
+}
+
+// spec: specs/ap/review.md#R4
+#[test]
+fn carry_forward_uses_carry_review_action_when_prior_review_names_a_unit() {
+    let repo = TempRepo::new("unit");
+    let prompt_hash = hash(b"Review this head\n");
+    let report_hash = hash(VERDICT);
+
+    repo.git(&["checkout", "--quiet", "-b", "feat/u"]);
+    repo.write("a.txt", "base a\nunit pr\n");
+    repo.git(&["add", "a.txt"]);
+    repo.git(&["commit", "--quiet", "-m", "unit change"]);
+    let h1 = repo.rev("HEAD");
+
+    repo.git(&["checkout", "--quiet", "main"]);
+    repo.write("b.txt", "base b\nother\n");
+    repo.git(&["add", "b.txt"]);
+    repo.git(&["commit", "--quiet", "-m", "main move"]);
+    let b1 = repo.rev("HEAD");
+
+    repo.git(&["checkout", "--quiet", "feat/u"]);
+    repo.git(&["merge", "--quiet", "--no-edit", "main"]);
+    let h2 = repo.rev("HEAD");
+
+    let unit_id = id("unit");
+    let prior = review_obj(
+        "rev-u1",
+        json!({
+            "status": "closed",
+            "kind": "packet",
+            "verdict": "accept",
+            "repository": "owner/repo",
+            "pull_request": 12,
+            "head": h1,
+            "model": "reviewer-model",
+            "effort": "high",
+            "prompt": PROMPT,
+            "prompt_sha256": prompt_hash,
+            "report": REPORT,
+            "report_sha256": report_hash,
+            "unit": unit_id,
+            "closed_at": "2026-12-09T08:00:00Z",
+        }),
+    );
+    let new_id = json!({
+        "object_type": "review",
+        "namespace": {"instance": "vps://palantirkc", "account": "root"},
+        "native_key": "rev-u2",
+    });
+    let carry_req = format!(
+        "rv-carry-{}",
+        &hash(format!("rev-u1\n{h2}").as_bytes())[..40]
+    );
+    let mut carry_step = apply(
+        "carry_review",
+        carry_req,
+        json!({"review": prior["id"], "unit": unit_id, "head": h2}),
+    );
+    carry_step.bytes = serde_json::to_vec(&json!({
+        "status": "ok",
+        "result": {"outcome": "applied", "edits": [{"change": "initial", "id": new_id}]},
+    }))
+    .unwrap();
+
+    let mut s = Hybrid::new(vec![
+        pr(&h2, "OPEN", "main"),
+        search_reviews(vec![prior.clone()]),
+        carry_step,
+        status_on(&h2, "success", "review rev-u2 accept"),
+    ]);
+    let req = json!({
+        "repository": "owner/repo",
+        "pull_request": 12,
+        "head": h2,
+        "base": b1,
+        "worktree": repo.path_str(),
+        "carry_forward": true,
+    });
+    let (ans, code) = execute(&mut s, "start", &req).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(ans["outcome"], "carried");
+    assert_eq!(ans["review"], new_id);
+    assert_eq!(ans["carried_from"], prior["id"]);
+    s.finish();
+}
+
+// spec: specs/ap/review.md#R2
+#[test]
+fn carry_forward_refuses_extra_non_merge_commit() {
+    let repo = TempRepo::new("non-merge");
+    let prompt_hash = hash(b"Review this head\n");
+    let report_hash = hash(VERDICT);
+
+    repo.git(&["checkout", "--quiet", "-b", "feat/nm"]);
+    repo.write("a.txt", "base a\npr change\n");
+    repo.git(&["add", "a.txt"]);
+    repo.git(&["commit", "--quiet", "-m", "pr change"]);
+    let h1 = repo.rev("HEAD");
+
+    repo.git(&["checkout", "--quiet", "main"]);
+    repo.write("b.txt", "base b\nmain change\n");
+    repo.git(&["add", "b.txt"]);
+    repo.git(&["commit", "--quiet", "-m", "main move"]);
+    let b1 = repo.rev("HEAD");
+
+    // Merge main, then add an extra non-merge commit on the PR branch.
+    repo.git(&["checkout", "--quiet", "feat/nm"]);
+    repo.git(&["merge", "--quiet", "--no-edit", "main"]);
+    repo.write("extra.txt", "extra commit\n");
+    repo.git(&["add", "extra.txt"]);
+    repo.git(&["commit", "--quiet", "-m", "extra non-merge commit"]);
+    let h2 = repo.rev("HEAD");
+
+    let prior = review_obj(
+        "rev-h1",
+        json!({
+            "status": "closed",
+            "kind": "packet",
+            "verdict": "accept",
+            "repository": "owner/repo",
+            "pull_request": 12,
+            "head": h1,
+            "model": "reviewer-model",
+            "effort": "high",
+            "prompt": PROMPT,
+            "prompt_sha256": prompt_hash,
+            "report": REPORT,
+            "report_sha256": report_hash,
+            "closed_at": "2026-12-09T08:00:00Z",
+        }),
+    );
+    let mut s = Hybrid::new(vec![pr(&h2, "OPEN", "main"), search_reviews(vec![prior])]);
+    let req = json!({
+        "repository": "owner/repo",
+        "pull_request": 12,
+        "head": h2,
+        "base": b1,
+        "worktree": repo.path_str(),
+        "carry_forward": true,
+    });
+    let e = execute(&mut s, "start", &req).unwrap_err();
+    assert_eq!(e.code, "review_carry_refused");
+    assert_eq!(e.detail["reason"], "non_merge_commit");
+    s.finish();
+}
+
+// spec: specs/ap/review.md#R3
+#[test]
+fn carry_forward_refuses_merge_that_changes_pr_files_differently() {
+    let repo = TempRepo::new("evil-merge");
+    let prompt_hash = hash(b"Review this head\n");
+    let report_hash = hash(VERDICT);
+
+    repo.git(&["checkout", "--quiet", "-b", "feat/evil"]);
+    repo.write("a.txt", "base a\npr change\n");
+    repo.git(&["add", "a.txt"]);
+    repo.git(&["commit", "--quiet", "-m", "pr change"]);
+    let h1 = repo.rev("HEAD");
+
+    repo.git(&["checkout", "--quiet", "main"]);
+    repo.write("b.txt", "base b\nmain change\n");
+    repo.git(&["add", "b.txt"]);
+    repo.git(&["commit", "--quiet", "-m", "main move"]);
+    let b1 = repo.rev("HEAD");
+
+    // Merge main --no-commit, then alter PR's own file a.txt before committing the merge.
+    repo.git(&["checkout", "--quiet", "feat/evil"]);
+    repo.git(&["merge", "--quiet", "--no-commit", "--no-ff", "main"]);
+    repo.write("a.txt", "base a\npr change\nsneaky extra line\n");
+    repo.git(&["add", "a.txt"]);
+    repo.git(&["commit", "--quiet", "-m", "evil merge"]);
+    let h2 = repo.rev("HEAD");
+
+    let prior = review_obj(
+        "rev-h1",
+        json!({
+            "status": "closed",
+            "kind": "packet",
+            "verdict": "accept",
+            "repository": "owner/repo",
+            "pull_request": 12,
+            "head": h1,
+            "model": "reviewer-model",
+            "effort": "high",
+            "prompt": PROMPT,
+            "prompt_sha256": prompt_hash,
+            "report": REPORT,
+            "report_sha256": report_hash,
+            "closed_at": "2026-12-09T08:00:00Z",
+        }),
+    );
+    let mut s = Hybrid::new(vec![pr(&h2, "OPEN", "main"), search_reviews(vec![prior])]);
+    let req = json!({
+        "repository": "owner/repo",
+        "pull_request": 12,
+        "head": h2,
+        "base": b1,
+        "worktree": repo.path_str(),
+        "carry_forward": true,
+    });
+    let e = execute(&mut s, "start", &req).unwrap_err();
+    assert_eq!(e.code, "review_carry_refused");
+    assert_eq!(e.detail["reason"], "patch_differs");
+    s.finish();
+}
+
+// spec: specs/ap/review.md#R2
+#[test]
+fn carry_forward_refuses_merge_from_non_base_branch() {
+    let repo = TempRepo::new("non-base-merge");
+    let prompt_hash = hash(b"Review this head\n");
+    let report_hash = hash(VERDICT);
+
+    repo.git(&["checkout", "--quiet", "-b", "feat/nb"]);
+    repo.write("a.txt", "base a\npr change\n");
+    repo.git(&["add", "a.txt"]);
+    repo.git(&["commit", "--quiet", "-m", "pr change"]);
+    let h1 = repo.rev("HEAD");
+
+    // Side branch not on main.
+    repo.git(&["checkout", "--quiet", "main"]);
+    let b0 = repo.rev("HEAD");
+    repo.git(&["checkout", "--quiet", "-b", "side"]);
+    repo.write("b.txt", "base b\nside change\n");
+    repo.git(&["add", "b.txt"]);
+    repo.git(&["commit", "--quiet", "-m", "side commit"]);
+
+    // Merge side (not on main!) into feat/nb.
+    repo.git(&["checkout", "--quiet", "feat/nb"]);
+    repo.git(&["merge", "--quiet", "--no-edit", "side"]);
+    let h2 = repo.rev("HEAD");
+
+    let prior = review_obj(
+        "rev-h1",
+        json!({
+            "status": "closed",
+            "kind": "packet",
+            "verdict": "accept",
+            "repository": "owner/repo",
+            "pull_request": 12,
+            "head": h1,
+            "model": "reviewer-model",
+            "effort": "high",
+            "prompt": PROMPT,
+            "prompt_sha256": prompt_hash,
+            "report": REPORT,
+            "report_sha256": report_hash,
+            "closed_at": "2026-12-09T08:00:00Z",
+        }),
+    );
+    let mut s = Hybrid::new(vec![pr(&h2, "OPEN", "main"), search_reviews(vec![prior])]);
+    let req = json!({
+        "repository": "owner/repo",
+        "pull_request": 12,
+        "head": h2,
+        "base": b0,
+        "worktree": repo.path_str(),
+        "carry_forward": true,
+    });
+    let e = execute(&mut s, "start", &req).unwrap_err();
+    assert_eq!(e.code, "review_carry_refused");
+    assert_eq!(e.detail["reason"], "non_base_merge");
+    s.finish();
+}
+
+// spec: specs/ap/review.md#R1
+#[test]
+fn carry_forward_refuses_different_pull_request() {
+    let repo = TempRepo::new("diff-pr");
+    let prompt_hash = hash(b"Review this head\n");
+    let report_hash = hash(VERDICT);
+
+    repo.git(&["checkout", "--quiet", "-b", "feat/dp"]);
+    repo.write("a.txt", "base a\npr change\n");
+    repo.git(&["add", "a.txt"]);
+    repo.git(&["commit", "--quiet", "-m", "pr change"]);
+    let h1 = repo.rev("HEAD");
+
+    repo.git(&["checkout", "--quiet", "main"]);
+    repo.write("b.txt", "base b\nmain move\n");
+    repo.git(&["add", "b.txt"]);
+    repo.git(&["commit", "--quiet", "-m", "main move"]);
+    let b1 = repo.rev("HEAD");
+
+    repo.git(&["checkout", "--quiet", "feat/dp"]);
+    repo.git(&["merge", "--quiet", "--no-edit", "main"]);
+    let h2 = repo.rev("HEAD");
+
+    // 1. Explicit carry_from pointing to a review of PR #99 (not #12) -> different_pull_request.
+    let other_pr_fields = json!({
+        "status": "closed",
+        "kind": "packet",
+        "verdict": "accept",
+        "repository": "owner/repo",
+        "pull_request": 99,
+        "head": h1,
+        "model": "reviewer-model",
+        "effort": "high",
+        "prompt": PROMPT,
+        "prompt_sha256": prompt_hash,
+        "report": REPORT,
+        "report_sha256": report_hash,
+    });
+    let mut s = Hybrid::new(vec![
+        pr(&h2, "OPEN", "main"),
+        get("review", other_pr_fields.clone()),
+    ]);
+    let req = json!({
+        "repository": "owner/repo",
+        "pull_request": 12,
+        "head": h2,
+        "base": b1,
+        "worktree": repo.path_str(),
+        "carry_from": id("review"),
+    });
+    let e = execute(&mut s, "start", &req).unwrap_err();
+    assert_eq!(e.code, "review_carry_refused");
+    assert_eq!(e.detail["reason"], "different_pull_request");
+    s.finish();
+
+    // 2. Auto-discovery when store only holds PR #99's accept review -> no_prior_accept.
+    let other_obj = review_obj("rev-99", other_pr_fields);
+    let mut s = Hybrid::new(vec![
+        pr(&h2, "OPEN", "main"),
+        search_reviews(vec![other_obj]),
+    ]);
+    let req = json!({
+        "repository": "owner/repo",
+        "pull_request": 12,
+        "head": h2,
+        "base": b1,
+        "worktree": repo.path_str(),
+        "carry_forward": true,
+    });
+    let e = execute(&mut s, "start", &req).unwrap_err();
+    assert_eq!(e.code, "review_carry_refused");
+    assert_eq!(e.detail["reason"], "no_prior_accept");
+    s.finish();
+}

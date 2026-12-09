@@ -953,3 +953,577 @@ fn failed_workflow_job_with_zero_steps_ends_check_not_started() {
     assert_eq!((v["end"].as_str(), code), (Some("check_failed"), 11), "{v}");
     assert!(v.get("run_id").is_none(), "{v}");
 }
+
+// ---- ap gate merge (specs/ap/gate.md) ----------------------------------------------------------
+
+mod merge_loop {
+    use super::*;
+    use ap::gate::execute_merge;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct BareFixture {
+        root: PathBuf,
+        bare: PathBuf,
+        work: PathBuf,
+    }
+    impl BareFixture {
+        fn new(tag: &str) -> Self {
+            let base = std::env::var_os("AP_S03_TEST_ROOT")
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let root = base.join(format!("gate-merge-{tag}-{}-{}", std::process::id(), seq));
+            let _ = std::fs::remove_dir_all(&root);
+            let bare = root.join("remote.git");
+            let work = root.join("seed");
+            std::fs::create_dir_all(&bare).unwrap();
+            std::fs::create_dir_all(&work).unwrap();
+            Self::run_git(&bare, &["init", "--quiet", "--bare", "-b", "main"]);
+            Self::run_git(&work, &["init", "--quiet", "-b", "main"]);
+            Self::run_git(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
+            std::fs::write(work.join("a.txt"), "base a\n").unwrap();
+            std::fs::write(work.join("b.txt"), "base b\n").unwrap();
+            Self::run_git(&work, &["add", "."]);
+            Self::run_git(&work, &["commit", "--quiet", "-m", "initial"]);
+            Self::run_git(&work, &["push", "--quiet", "origin", "main"]);
+            Self { root, bare, work }
+        }
+        fn run_git(dir: &PathBuf, argv: &[&str]) -> String {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(argv)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "Fixture")
+                .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Fixture")
+                .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {argv:?} in {dir:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+        }
+        fn commit_on(&self, branch: &str, file: &str, content: &str, msg: &str) -> String {
+            let exists = Command::new("git")
+                .arg("-C")
+                .arg(&self.work)
+                .args(["rev-parse", "--verify", "--quiet", branch])
+                .output()
+                .unwrap()
+                .status
+                .success();
+            if exists {
+                Self::run_git(&self.work, &["checkout", "--quiet", branch]);
+            } else {
+                Self::run_git(&self.work, &["checkout", "--quiet", "-b", branch]);
+            }
+            std::fs::write(self.work.join(file), content).unwrap();
+            Self::run_git(&self.work, &["add", file]);
+            Self::run_git(&self.work, &["commit", "--quiet", "-m", msg]);
+            Self::run_git(&self.work, &["push", "--quiet", "origin", branch]);
+            Self::run_git(&self.work, &["rev-parse", "HEAD"])
+        }
+        fn remote_head(&self, branch: &str) -> String {
+            Self::run_git(&self.bare, &["rev-parse", &format!("refs/heads/{branch}")])
+        }
+        fn remote_str(&self) -> String {
+            self.bare.to_string_lossy().into_owned()
+        }
+        fn scratch_str(&self) -> String {
+            self.root.to_string_lossy().into_owned()
+        }
+    }
+    impl Drop for BareFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    enum MergeAction {
+        Succeed,
+        FailAndAdvanceMain {
+            file: &'static str,
+            content: &'static str,
+            msg: &'static str,
+        },
+        FailWithoutMainMove,
+    }
+
+    struct MergeFake<'a> {
+        fixture: &'a BareFixture,
+        head_branch: &'static str,
+        /// Per-round check conclusion (`SUCCESS` or `FAILURE`).
+        check_conclusions: Vec<&'static str>,
+        check_index: usize,
+        merge_actions: std::collections::VecDeque<MergeAction>,
+        reviews: Vec<Value>,
+        next_review_seq: u64,
+        posted_statuses: Vec<(String, String)>,
+        merge_calls: Vec<Vec<String>>,
+        base: Instant,
+        clock: Duration,
+    }
+    impl<'a> MergeFake<'a> {
+        fn new(
+            fixture: &'a BareFixture,
+            head_branch: &'static str,
+            initial_head: &str,
+            check_conclusions: Vec<&'static str>,
+            merge_actions: Vec<MergeAction>,
+        ) -> Self {
+            let seed_review = Self::make_review_obj(
+                "rev-seed",
+                json!({
+                    "status": "closed",
+                    "kind": "packet",
+                    "verdict": "accept",
+                    "repository": "o/r",
+                    "pull_request": 7,
+                    "head": initial_head,
+                    "model": "reviewer-model",
+                    "effort": "high",
+                    "prompt": "/root/workspace/work/ex/prompt.md",
+                    "prompt_sha256": "1".repeat(64),
+                    "report": "/root/workspace/work/ex/report.md",
+                    "report_sha256": "2".repeat(64),
+                    "closed_at": "2026-12-09T08:00:00Z",
+                }),
+            );
+            Self {
+                fixture,
+                head_branch,
+                check_conclusions,
+                check_index: 0,
+                merge_actions: merge_actions.into(),
+                reviews: vec![seed_review],
+                next_review_seq: 1,
+                posted_statuses: vec![],
+                merge_calls: vec![],
+                base: Instant::now(),
+                clock: Duration::ZERO,
+            }
+        }
+        fn make_review_obj(key: &str, fields: Value) -> Value {
+            let wrapped: serde_json::Map<String, Value> = fields
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), json!({"kind": "value", "value": v})))
+                .collect();
+            json!({
+                "id": {
+                    "object_type": "review",
+                    "namespace": {"instance": "vps://palantirkc", "account": "root"},
+                    "native_key": key,
+                },
+                "head": {"fields": wrapped},
+            })
+        }
+        fn ok_json(v: Value) -> Reply {
+            let bytes = serde_json::to_vec(&v).unwrap();
+            Reply {
+                success: true,
+                exit: Some(0),
+                stdout: bytes.clone(),
+                bytes,
+            }
+        }
+    }
+    impl System for MergeFake<'_> {
+        fn call(&mut self, program: &str, argv: &[String], input: &Value, ms: u64) -> Answer {
+            if matches!(program, "git" | "bash") {
+                return ap::host::Host.call(program, argv, input, ms);
+            }
+            if program == "ont" {
+                if argv.first().map(String::as_str) == Some("search") {
+                    return Ok(Self::ok_json(json!({
+                        "status": "ok",
+                        "result": {
+                            "basis": {"qualified": true},
+                            "objects": self.reviews,
+                            "continuation": null,
+                        }
+                    })));
+                }
+                if argv.starts_with(&["action".into(), "apply".into()]) {
+                    let action = input["action_type"].as_str().unwrap();
+                    let params = &input["parameters"];
+                    if action == "start_unit_review" {
+                        let key = format!("rev-carried-{}", self.next_review_seq);
+                        self.next_review_seq += 1;
+                        let obj = Self::make_review_obj(
+                            &key,
+                            json!({
+                                "status": "running",
+                                "kind": params["kind"],
+                                "repository": params["repository"],
+                                "pull_request": params["pull_request"],
+                                "head": params["head"],
+                                "model": params["model"],
+                                "effort": params["effort"],
+                                "prompt": params["prompt"],
+                                "prompt_sha256": params["prompt_sha256"],
+                            }),
+                        );
+                        let id = obj["id"].clone();
+                        self.reviews.push(obj);
+                        return Ok(Self::ok_json(json!({
+                            "status": "ok",
+                            "result": {"outcome": "applied", "edits": [{"change": "initial", "id": id}]},
+                        })));
+                    }
+                    if action == "close_unit_review" {
+                        let target_id = &params["review"];
+                        let rev = self
+                            .reviews
+                            .iter_mut()
+                            .find(|r| r["id"] == *target_id)
+                            .expect("review to close");
+                        let fields = rev["head"]["fields"].as_object_mut().unwrap();
+                        fields.insert("status".into(), json!({"kind": "value", "value": "closed"}));
+                        fields.insert(
+                            "verdict".into(),
+                            json!({"kind": "value", "value": params["verdict"]}),
+                        );
+                        fields.insert(
+                            "report".into(),
+                            json!({"kind": "value", "value": params["report"]}),
+                        );
+                        fields.insert(
+                            "report_sha256".into(),
+                            json!({"kind": "value", "value": params["report_sha256"]}),
+                        );
+                        fields.insert(
+                            "closed_at".into(),
+                            json!({"kind": "value", "value": format!("2026-12-09T09:{:02}:00Z", self.next_review_seq)}),
+                        );
+                        return Ok(Self::ok_json(json!({
+                            "status": "ok",
+                            "result": {"outcome": "applied", "edits": [{"change": "update", "id": target_id}]},
+                        })));
+                    }
+                }
+                panic!("unexpected ont call: {argv:?} {input}");
+            }
+            if program == "gh" {
+                if argv.starts_with(&["pr".into(), "view".into()]) {
+                    let head_oid = self.fixture.remote_head(self.head_branch);
+                    return Ok(Self::ok_json(json!({
+                        "state": "OPEN",
+                        "baseRefName": "main",
+                        "headRefName": self.head_branch,
+                        "headRefOid": head_oid,
+                    })));
+                }
+                if argv.starts_with(&["pr".into(), "merge".into()]) {
+                    self.merge_calls.push(argv.to_vec());
+                    let action = self
+                        .merge_actions
+                        .pop_front()
+                        .unwrap_or(MergeAction::Succeed);
+                    return match action {
+                        MergeAction::Succeed => Ok(Reply {
+                            success: true,
+                            exit: Some(0),
+                            stdout: b"merged\n".to_vec(),
+                            bytes: b"merged\n".to_vec(),
+                        }),
+                        MergeAction::FailAndAdvanceMain { file, content, msg } => {
+                            self.fixture.commit_on("main", file, content, msg);
+                            Ok(Reply {
+                                success: false,
+                                exit: Some(1),
+                                stdout: vec![],
+                                bytes: b"Pull request is not up to date with main".to_vec(),
+                            })
+                        }
+                        MergeAction::FailWithoutMainMove => Ok(Reply {
+                            success: false,
+                            exit: Some(1),
+                            stdout: vec![],
+                            bytes: b"branch protection rejected merge".to_vec(),
+                        }),
+                    };
+                }
+                if argv.first().map(String::as_str) == Some("api")
+                    && argv.get(1).map(String::as_str) == Some("--method")
+                {
+                    let endpoint = argv[3].clone();
+                    let state = argv[5].clone();
+                    self.posted_statuses.push((endpoint, state));
+                    return Ok(Self::ok_json(json!({"state": "success"})));
+                }
+                if argv.len() == 2 && argv[0] == "api" && argv[1].contains("/actions/runs/") {
+                    return Ok(Self::ok_json(json!({
+                        "jobs": [{"name": "rust", "conclusion": "failure", "steps": [{"name": "Run"}]}]
+                    })));
+                }
+                if argv.starts_with(&["api".into(), "graphql".into()]) {
+                    let query = argv.last().unwrap();
+                    if query.contains("reviewThreads") {
+                        return Ok(Self::ok_json(json!({
+                            "data": {"repository": {"pullRequest": {"reviewThreads": {
+                                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                                "nodes": [],
+                            }}}}
+                        })));
+                    }
+                    let head_oid = self.fixture.remote_head(self.head_branch);
+                    let conclusion = self
+                        .check_conclusions
+                        .get(self.check_index)
+                        .copied()
+                        .unwrap_or("SUCCESS");
+                    self.check_index += 1;
+                    let c = check("rust", "COMPLETED", Some(conclusion), true);
+                    return Ok(Self::ok_json(view(
+                        "OPEN",
+                        false,
+                        &head_oid,
+                        vec![c],
+                        vec![],
+                    )));
+                }
+            }
+            panic!("unexpected call: {program} {argv:?}");
+        }
+        fn now(&self) -> Instant {
+            self.base + self.clock
+        }
+        fn pause(&mut self, d: Duration) {
+            self.clock += d;
+        }
+    }
+
+    // spec: specs/ap/gate.md#R1
+    #[test]
+    fn merge_invalid_input_refused_before_any_call() {
+        let mut gh = Gh::new(vec![]);
+        for (req, field) in [
+            (json!({"repository": "o/r", "pull_request": 7}), "head"),
+            (
+                json!({"repository": "o/r", "pull_request": 7, "head": H, "max_rounds": 0}),
+                "max_rounds",
+            ),
+            (
+                json!({"repository": "o/r", "pull_request": 7, "head": H, "max_rounds": 11}),
+                "max_rounds",
+            ),
+            (
+                json!({"repository": "o/r", "pull_request": 7, "head": H, "bogus": true}),
+                "bogus",
+            ),
+        ] {
+            let e = execute_merge(&mut gh, &req).unwrap_err();
+            assert_eq!((e.code, e.field.as_str()), ("invalid_input", field));
+        }
+        assert!(gh.calls.is_empty());
+    }
+
+    // spec: specs/ap/gate.md#R2
+    // spec: specs/ap/gate.md#R3
+    #[test]
+    fn merge_main_moved_again_relevels_carries_and_lands_on_round_2() {
+        let fx = BareFixture::new("main-moved-again");
+        // PR branch changes a.txt -> H1.
+        let h1 = fx.commit_on("feat/pr", "a.txt", "base a\npr change\n", "pr change");
+        // Main advances on b.txt before round 1.
+        fx.commit_on("main", "b.txt", "base b\nmain move 1\n", "main move 1");
+
+        let mut fake = MergeFake::new(
+            &fx,
+            "feat/pr",
+            &h1,
+            vec!["SUCCESS", "SUCCESS"],
+            vec![
+                // Round 1 merge fails because main moved AGAIN during CI!
+                MergeAction::FailAndAdvanceMain {
+                    file: "c.txt",
+                    content: "main move 2\n",
+                    msg: "main move 2",
+                },
+                // Round 2 merge succeeds!
+                MergeAction::Succeed,
+            ],
+        );
+        let req = json!({
+            "repository": "o/r",
+            "pull_request": 7,
+            "head": h1,
+            "remote": fx.remote_str(),
+            "scratch_dir": fx.scratch_str(),
+        });
+        let (ans, code) = execute_merge(&mut fake, &req).unwrap();
+        assert_eq!((ans["end"].as_str(), code), (Some("merged"), 0), "{ans}");
+        let rounds = ans["rounds"].as_array().unwrap();
+        assert_eq!(rounds.len(), 2, "{ans}");
+        assert_eq!(rounds[0]["round"], 1);
+        assert_eq!(rounds[0]["releveled"], true);
+        assert_eq!(rounds[0]["outcome"], "main_moved");
+        assert_eq!(rounds[0]["carried_review"]["outcome"], "carried");
+        assert_eq!(rounds[1]["round"], 2);
+        assert_eq!(rounds[1]["releveled"], true);
+        assert_eq!(rounds[1]["outcome"], "merged");
+        assert_eq!(rounds[1]["carried_review"]["outcome"], "carried");
+        let h2 = rounds[0]["head_after"].as_str().unwrap();
+        let h3 = rounds[1]["head_after"].as_str().unwrap();
+        assert_ne!(h1, h2);
+        assert_ne!(h2, h3);
+        assert_eq!(ans["head"], h3);
+        assert_eq!(fake.posted_statuses.len(), 2);
+        assert_eq!(fake.merge_calls.len(), 2);
+        assert!(fake.merge_calls[1].ends_with(&["--match-head-commit".into(), h3.into()]));
+    }
+
+    // spec: specs/ap/gate.md#R2
+    // spec: specs/ap/gate.md#R3
+    #[test]
+    fn merge_round_counting_stops_at_max_rounds_exceeded() {
+        let fx = BareFixture::new("round-limit");
+        let h1 = fx.commit_on("feat/pr", "a.txt", "base a\npr change\n", "pr change");
+        fx.commit_on("main", "b.txt", "base b\nmain move 1\n", "main move 1");
+
+        let mut fake = MergeFake::new(
+            &fx,
+            "feat/pr",
+            &h1,
+            vec!["SUCCESS", "SUCCESS"],
+            vec![
+                MergeAction::FailAndAdvanceMain {
+                    file: "c.txt",
+                    content: "move 2\n",
+                    msg: "main move 2",
+                },
+                MergeAction::FailAndAdvanceMain {
+                    file: "d.txt",
+                    content: "move 3\n",
+                    msg: "main move 3",
+                },
+            ],
+        );
+        let req = json!({
+            "repository": "o/r",
+            "pull_request": 7,
+            "head": h1,
+            "max_rounds": 2,
+            "remote": fx.remote_str(),
+            "scratch_dir": fx.scratch_str(),
+        });
+        let (ans, code) = execute_merge(&mut fake, &req).unwrap();
+        assert_eq!(
+            (ans["end"].as_str(), code),
+            (Some("max_rounds_exceeded"), 11),
+            "{ans}"
+        );
+        let rounds = ans["rounds"].as_array().unwrap();
+        assert_eq!(rounds.len(), 2);
+        assert_eq!(rounds[0]["round"], 1);
+        assert_eq!(rounds[0]["outcome"], "main_moved");
+        assert_eq!(rounds[1]["round"], 2);
+        assert_eq!(rounds[1]["outcome"], "main_moved");
+        assert_eq!(fake.merge_calls.len(), 2);
+    }
+
+    // spec: specs/ap/gate.md#R3
+    #[test]
+    fn merge_conflict_stops_reports_files_and_never_pushes_or_merges() {
+        let fx = BareFixture::new("conflict");
+        // Both PR and main edit a.txt incompatibly.
+        let h1 = fx.commit_on("feat/pr", "a.txt", "pr version of a\n", "pr edits a");
+        fx.commit_on("main", "a.txt", "main version of a\n", "main edits a");
+
+        let mut fake = MergeFake::new(&fx, "feat/pr", &h1, vec![], vec![]);
+        let req = json!({
+            "repository": "o/r",
+            "pull_request": 7,
+            "head": h1,
+            "remote": fx.remote_str(),
+            "scratch_dir": fx.scratch_str(),
+        });
+        let (ans, code) = execute_merge(&mut fake, &req).unwrap();
+        assert_eq!((ans["end"].as_str(), code), (Some("conflict"), 11), "{ans}");
+        assert_eq!(ans["conflicts"], json!(["a.txt"]));
+        assert_eq!(ans["head"], h1);
+        assert_eq!(fx.remote_head("feat/pr"), h1, "must never push on conflict");
+        assert!(fake.merge_calls.is_empty(), "must never call gh pr merge");
+        assert!(fake.posted_statuses.is_empty());
+        let rounds = ans["rounds"].as_array().unwrap();
+        assert_eq!(rounds.len(), 1);
+        assert_eq!(rounds[0]["outcome"], "conflict");
+        assert_eq!(rounds[0]["conflicts"], json!(["a.txt"]));
+    }
+
+    // spec: specs/ap/gate.md#R3
+    #[test]
+    fn merge_check_failure_stops_without_calling_gh_pr_merge() {
+        let fx = BareFixture::new("check-fail");
+        let h1 = fx.commit_on("feat/pr", "a.txt", "base a\npr change\n", "pr change");
+        fx.commit_on("main", "b.txt", "base b\nmain move\n", "main move");
+
+        let mut fake = MergeFake::new(&fx, "feat/pr", &h1, vec!["FAILURE"], vec![]);
+        let req = json!({
+            "repository": "o/r",
+            "pull_request": 7,
+            "head": h1,
+            "remote": fx.remote_str(),
+            "scratch_dir": fx.scratch_str(),
+        });
+        let (ans, code) = execute_merge(&mut fake, &req).unwrap();
+        assert_eq!(
+            (ans["end"].as_str(), code),
+            (Some("check_failed"), 11),
+            "{ans}"
+        );
+        assert_eq!(ans["failed_check"]["name"], "rust");
+        assert!(
+            fake.merge_calls.is_empty(),
+            "must never merge when checks fail"
+        );
+        let rounds = ans["rounds"].as_array().unwrap();
+        assert_eq!(rounds.len(), 1);
+        assert_eq!(rounds[0]["releveled"], true);
+        assert_eq!(rounds[0]["outcome"], "check_failed");
+        assert_eq!(rounds[0]["carried_review"]["outcome"], "carried");
+    }
+
+    // spec: specs/ap/gate.md#R3
+    #[test]
+    fn merge_failure_without_main_move_stops_merge_failed() {
+        let fx = BareFixture::new("merge-fail");
+        let h1 = fx.commit_on("feat/pr", "a.txt", "base a\npr change\n", "pr change");
+
+        let mut fake = MergeFake::new(
+            &fx,
+            "feat/pr",
+            &h1,
+            vec!["SUCCESS"],
+            vec![MergeAction::FailWithoutMainMove],
+        );
+        let req = json!({
+            "repository": "o/r",
+            "pull_request": 7,
+            "head": h1,
+            "remote": fx.remote_str(),
+            "scratch_dir": fx.scratch_str(),
+        });
+        let (ans, code) = execute_merge(&mut fake, &req).unwrap();
+        assert_eq!(
+            (ans["end"].as_str(), code),
+            (Some("merge_failed"), 12),
+            "{ans}"
+        );
+        let rounds = ans["rounds"].as_array().unwrap();
+        assert_eq!(rounds.len(), 1);
+        assert_eq!(rounds[0]["releveled"], false);
+        assert_eq!(rounds[0]["outcome"], "merge_failed");
+    }
+}

@@ -30,7 +30,7 @@ Purpose: an agent of any CLI learns from `ap` itself which verbs it has, the req
 | `fn` | `specs/ap/door.md` |
 | `hook` | `specs/ap/door.md` |
 | `measure` (and `ap` with no argument as the functions `cost`, `flow` and `share`) | `specs/ap/measure.md` |
-| `gate`, `review` | their sections of `crates/ap/README.md`, kept for a pull request merged by hand, whose review is recorded before delivery installs it (no specification) |
+| `gate`, `review` | `specs/ap/gate.md`, `specs/ap/review.md`, and their sections of `crates/ap/README.md` |
 
 Each verb's own refusals and exits are in its contract; this file holds only the argument lists above that reach no verb.
 

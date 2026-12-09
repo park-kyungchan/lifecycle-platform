@@ -158,7 +158,516 @@ pub(crate) fn pr(s: &mut impl System, repository: &str, number: &Value) -> Resul
     }
     parse(reply, "review_head_differs")
 }
+/// Fixed bash pipeline that streams `git diff` into `git patch-id --stable` with `-o pipefail`
+/// so large diffs never exceed the subprocess stdout buffer and a failed diff never passes as empty.
+const PATCH_ID_SCRIPT: &str = r#"git --no-replace-objects -C "$1" -c core.hooksPath=/dev/null -c core.fsmonitor=false diff --no-ext-diff --no-textconv --no-color --no-renames --binary "$2" "$3" | git patch-id --stable"#;
+/// Maximum number of first-parent commits walked between an accepted head and a re-leveled head.
+const CARRY_MAX_COMMITS: usize = 100;
+
+fn hex40(s: &str) -> bool {
+    s.len() == 40
+        && s.bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+fn carry_refused(field: &str, reason: &str, mut detail: Value) -> Failure {
+    if let Some(obj) = detail.as_object_mut() {
+        obj.insert("reason".into(), json!(reason));
+    } else {
+        detail = json!({"reason": reason});
+    }
+    fail("review_carry_refused", field, detail)
+}
+struct PriorReview {
+    id: Value,
+    head: String,
+    model: String,
+    effort: String,
+    prompt: String,
+    prompt_sha256: String,
+    report: String,
+    report_sha256: String,
+    account: Option<String>,
+    session: Option<String>,
+    unit: Option<Value>,
+}
+fn flat_fields(o: &Value) -> Value {
+    let Some(map) = o["head"]["fields"].as_object() else {
+        return json!({});
+    };
+    Value::Object(
+        map.iter()
+            .map(|(k, v)| (k.clone(), v["value"].clone()))
+            .collect(),
+    )
+}
+fn extract_prior(
+    id: Value,
+    f: &Value,
+    repository: &str,
+    number: u64,
+    head: &str,
+) -> Result<PriorReview, Failure> {
+    if f["status"] != "closed" || f["kind"] != "packet" || f["verdict"] != "accept" {
+        return Err(carry_refused(
+            "carry_from",
+            "review_not_accepting",
+            json!({"review": id}),
+        ));
+    }
+    let same_repo = f["repository"]
+        .as_str()
+        .is_some_and(|repo| crate::unit::object::same_repository(repo, repository));
+    let same_pr = f["pull_request"].as_u64() == Some(number);
+    if !same_repo || !same_pr {
+        return Err(carry_refused(
+            "pull_request",
+            "different_pull_request",
+            json!({
+                "review": id,
+                "review_repository": f["repository"],
+                "review_pull_request": f["pull_request"],
+            }),
+        ));
+    }
+    let Some(prior_head) = f["head"].as_str().filter(|h| hex40(h)) else {
+        return Err(carry_refused(
+            "carry_from",
+            "review_incomplete",
+            json!({"review": id, "missing": "head"}),
+        ));
+    };
+    if prior_head == head {
+        return Err(carry_refused(
+            "head",
+            "same_head",
+            json!({"review": id, "head": head}),
+        ));
+    }
+    let req_str = |k: &str| -> Result<String, Failure> {
+        f[k].as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                carry_refused(
+                    "carry_from",
+                    "review_incomplete",
+                    json!({"review": id, "missing": k}),
+                )
+            })
+    };
+    let model = req_str("model")?;
+    let effort = req_str("effort")?;
+    let prompt = req_str("prompt")?;
+    let prompt_sha256 = req_str("prompt_sha256")?;
+    let report = req_str("report")?;
+    let report_sha256 = req_str("report_sha256")?;
+    let opt_str =
+        |k: &str| -> Option<String> { f[k].as_str().filter(|s| !s.is_empty()).map(str::to_owned) };
+    let unit = Some(f["unit"].clone()).filter(|u| complete_id(u) && u["object_type"] == "unit");
+    Ok(PriorReview {
+        id,
+        head: prior_head.to_owned(),
+        model,
+        effort,
+        prompt,
+        prompt_sha256,
+        report,
+        report_sha256,
+        account: opt_str("account"),
+        session: opt_str("session"),
+        unit,
+    })
+}
+fn find_prior(
+    s: &mut impl System,
+    r: &Value,
+    repository: &str,
+    number: u64,
+    head: &str,
+) -> Result<PriorReview, Failure> {
+    if let Some(from_id) = r.get("carry_from") {
+        let f = fields(s, r, from_id, "store_review_unreadable", "carry_from")?;
+        return extract_prior(from_id.clone(), &f, repository, number, head);
+    }
+    let eq = |k: &str, v: Value| json!({"eq": [k, v]});
+    let all = vec![eq("kind", json!("packet")), eq("status", json!("closed"))];
+    let (found, _) = objects(s, r, "review", all)?;
+    let best = found
+        .into_iter()
+        .filter(|o| {
+            field(o, "verdict") == "accept"
+                && field(o, "repository")
+                    .as_str()
+                    .is_some_and(|repo| crate::unit::object::same_repository(repo, repository))
+                && field(o, "pull_request").as_u64() == Some(number)
+                && field(o, "head")
+                    .as_str()
+                    .is_some_and(|h| hex40(h) && h != head)
+                && complete_id(&o["id"])
+        })
+        .max_by(|a, b| {
+            let key = |o: &Value| {
+                (
+                    field(o, "closed_at").as_str().unwrap_or("").to_owned(),
+                    o["id"]["native_key"].as_str().unwrap_or("").to_owned(),
+                )
+            };
+            key(a).cmp(&key(b))
+        });
+    let Some(chosen) = best else {
+        return Err(carry_refused(
+            "pull_request",
+            "no_prior_accept",
+            json!({"repository": repository, "pull_request": number}),
+        ));
+    };
+    let flat = flat_fields(&chosen);
+    extract_prior(chosen["id"].clone(), &flat, repository, number, head)
+}
+fn resolve_base(
+    s: &mut impl System,
+    wt: &str,
+    requested: Option<&str>,
+    base_ref_name: Option<&str>,
+) -> Result<String, Failure> {
+    if let Some(base) = requested {
+        let spec = format!("{base}^{{commit}}");
+        let resolved = git(s, wt, &["rev-parse", "--verify", "--quiet", &spec])
+            .map_err(|_| carry_refused("base", "git_failed", json!({"step": "resolve_base"})))?;
+        let oid = resolved.trim();
+        if hex40(oid) {
+            return Ok(oid.to_owned());
+        }
+        return Err(carry_refused(
+            "base",
+            "git_failed",
+            json!({"step": "resolve_base"}),
+        ));
+    }
+    let Some(branch) = base_ref_name.filter(|b| !b.is_empty()) else {
+        return Err(carry_refused(
+            "base",
+            "git_failed",
+            json!({"step": "base_ref_missing"}),
+        ));
+    };
+    for spec in [
+        format!("refs/remotes/origin/{branch}^{{commit}}"),
+        format!("{branch}^{{commit}}"),
+    ] {
+        if let Ok(resolved) = git(s, wt, &["rev-parse", "--verify", "--quiet", &spec]) {
+            let oid = resolved.trim();
+            if hex40(oid) {
+                return Ok(oid.to_owned());
+            }
+        }
+    }
+    Err(carry_refused(
+        "base",
+        "git_failed",
+        json!({"step": "resolve_base", "branch": branch}),
+    ))
+}
+fn is_ancestor(s: &mut impl System, wt: &str, ancestor: &str, descendant: &str) -> bool {
+    git(
+        s,
+        wt,
+        &["merge-base", "--is-ancestor", ancestor, descendant],
+    )
+    .is_ok()
+}
+fn verify_base_only_merges(
+    s: &mut impl System,
+    wt: &str,
+    from_head: &str,
+    head: &str,
+    base: &str,
+) -> Result<(), Failure> {
+    if !is_ancestor(s, wt, from_head, head) {
+        return Err(carry_refused(
+            "head",
+            "not_ancestor",
+            json!({"from_head": from_head, "head": head}),
+        ));
+    }
+    let range = format!("{from_head}..{head}");
+    let limit = (CARRY_MAX_COMMITS + 1).to_string();
+    let list = git(
+        s,
+        wt,
+        &[
+            "rev-list",
+            "--first-parent",
+            "--parents",
+            "-n",
+            &limit,
+            &range,
+        ],
+    )
+    .map_err(|_| carry_refused("head", "git_failed", json!({"step": "rev_list"})))?;
+    let lines: Vec<&str> = list.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.is_empty() {
+        return Err(carry_refused(
+            "head",
+            "same_head",
+            json!({"from_head": from_head, "head": head}),
+        ));
+    }
+    if lines.len() > CARRY_MAX_COMMITS {
+        return Err(carry_refused(
+            "head",
+            "too_many_commits",
+            json!({"limit": CARRY_MAX_COMMITS}),
+        ));
+    }
+    let mut expected = head;
+    for line in &lines {
+        let mut parts = line.split_whitespace();
+        let Some(commit) = parts.next() else {
+            return Err(carry_refused(
+                "head",
+                "git_failed",
+                json!({"step": "rev_list"}),
+            ));
+        };
+        if commit != expected {
+            return Err(carry_refused(
+                "head",
+                "non_first_parent_history",
+                json!({"from_head": from_head, "head": head}),
+            ));
+        }
+        let parents: Vec<&str> = parts.collect();
+        if parents.len() < 2 {
+            return Err(carry_refused(
+                "head",
+                "non_merge_commit",
+                json!({"commit": commit}),
+            ));
+        }
+        for other_parent in &parents[1..] {
+            if !is_ancestor(s, wt, other_parent, base) {
+                return Err(carry_refused(
+                    "head",
+                    "non_base_merge",
+                    json!({"commit": commit, "parent": other_parent, "base": base}),
+                ));
+            }
+        }
+        expected = parents[0];
+    }
+    if expected != from_head {
+        return Err(carry_refused(
+            "head",
+            "non_first_parent_history",
+            json!({"from_head": from_head, "head": head}),
+        ));
+    }
+    Ok(())
+}
+fn patch_id(
+    s: &mut impl System,
+    wt: &str,
+    mb: &str,
+    head: &str,
+) -> Result<Option<String>, Failure> {
+    let argv = args(&[
+        "-o",
+        "pipefail",
+        "-c",
+        PATCH_ID_SCRIPT,
+        "bash",
+        wt,
+        mb,
+        head,
+    ]);
+    let reply = s.call("bash", &argv, &Value::Null, 30_000)?;
+    if !reply.success {
+        return Err(carry_refused(
+            "head",
+            "git_failed",
+            json!({"step": "patch_id"}),
+        ));
+    }
+    let out = String::from_utf8(reply.stdout)
+        .map_err(|_| carry_refused("head", "git_failed", json!({"step": "patch_id"})))?;
+    let token = out.split_whitespace().next().unwrap_or("");
+    if hex40(token) {
+        Ok(Some(token.to_owned()))
+    } else {
+        Ok(None)
+    }
+}
+fn verify_same_patch_id(
+    s: &mut impl System,
+    wt: &str,
+    base: &str,
+    from_head: &str,
+    head: &str,
+) -> Result<String, Failure> {
+    let mb1 = git(s, wt, &["merge-base", base, from_head])
+        .map_err(|_| carry_refused("head", "git_failed", json!({"step": "merge_base_from"})))?;
+    let mb1 = mb1.trim();
+    if !hex40(mb1) {
+        return Err(carry_refused(
+            "head",
+            "git_failed",
+            json!({"step": "merge_base_from"}),
+        ));
+    }
+    let mb2 = git(s, wt, &["merge-base", base, head])
+        .map_err(|_| carry_refused("head", "git_failed", json!({"step": "merge_base_head"})))?;
+    let mb2 = mb2.trim();
+    if !hex40(mb2) {
+        return Err(carry_refused(
+            "head",
+            "git_failed",
+            json!({"step": "merge_base_head"}),
+        ));
+    }
+    let pid1 = patch_id(s, wt, mb1, from_head)?;
+    let pid2 = patch_id(s, wt, mb2, head)?;
+    match (pid1, pid2) {
+        (Some(a), Some(b)) if a == b => Ok(a),
+        (a, b) => Err(carry_refused(
+            "head",
+            "patch_differs",
+            json!({"from_patch_id": a, "head_patch_id": b}),
+        )),
+    }
+}
+fn carry_forward(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
+    if let Some(kind) = r.get("kind") {
+        require!(kind.as_str() == Some("packet") => "invalid_input", "kind");
+    }
+    let repository = text(r, "repository")?;
+    let number = r
+        .get("pull_request")
+        .and_then(Value::as_u64)
+        .filter(|n| *n > 0)
+        .ok_or_else(|| error("invalid_input", "pull_request"))?;
+    let head = text(r, "head")?;
+    require!(hex40(head) => "invalid_input", "head");
+    let requested_base = match r.get("base") {
+        None => None,
+        Some(_) => {
+            let b = text(r, "base")?;
+            require!(hex40(b) => "invalid_input", "base");
+            Some(b)
+        }
+    };
+    let wt = match r.get("worktree") {
+        Some(_) => text(r, "worktree")?.to_owned(),
+        None => crate::unit::object::clone_of(s, repository)?,
+    };
+    let p = pr(s, repository, &json!(number))?;
+    if p["state"] != "OPEN" || p["headRefOid"] != head {
+        return Err(fail("review_head_differs", "head", p["headRefOid"].clone()));
+    }
+    let prior = find_prior(s, r, repository, number, head)?;
+    let base_oid = resolve_base(s, &wt, requested_base, p["baseRefName"].as_str())?;
+    verify_base_only_merges(s, &wt, &prior.head, head, &base_oid)?;
+    let pid = verify_same_patch_id(s, &wt, &base_oid, &prior.head, head)?;
+    let from_key = text(&prior.id, "native_key")?;
+    let new_review = if let Some(unit_id) = &prior.unit {
+        let req_id = format!(
+            "rv-carry-{}",
+            &digest(format!("{from_key}\n{head}").as_bytes())[..40]
+        );
+        let params = json!({"review": prior.id, "unit": unit_id, "head": head});
+        let v = apply(s, r, "carry_review", req_id, params)?;
+        let edits = v["result"]["edits"]
+            .as_array()
+            .ok_or_else(|| error("store_answer_unreadable", "apply"))?;
+        require!(edits.len() == 1 && edits[0]["change"] == "initial" && complete_id(&edits[0]["id"]) && edits[0]["id"]["object_type"] == "review" => "store_answer_unreadable", "apply");
+        edits[0]["id"].clone()
+    } else {
+        let start_req = format!(
+            "rv-carry-start-{}",
+            &digest(format!("{from_key}\n{head}").as_bytes())[..40]
+        );
+        let start_params = json!({
+            "kind": "packet",
+            "head": head,
+            "base": base_oid,
+            "repository": repository,
+            "pull_request": number,
+            "model": prior.model,
+            "effort": prior.effort,
+            "prompt": prior.prompt,
+            "prompt_sha256": prior.prompt_sha256,
+        });
+        let v = apply(s, r, "start_unit_review", start_req, start_params)?;
+        let edits = v["result"]["edits"]
+            .as_array()
+            .ok_or_else(|| error("store_answer_unreadable", "apply"))?;
+        require!(edits.len() == 1 && edits[0]["change"] == "initial" && complete_id(&edits[0]["id"]) && edits[0]["id"]["object_type"] == "review" => "store_answer_unreadable", "apply");
+        let review_id = edits[0]["id"].clone();
+        let mut already_closed = false;
+        if v["result"]["outcome"] != "applied" {
+            let f = fields(s, r, &review_id, "store_review_unreadable", "review")?;
+            if f["status"] == "closed"
+                && f["verdict"] == "accept"
+                && f["report_sha256"].as_str() == Some(prior.report_sha256.as_str())
+            {
+                already_closed = true;
+            } else if f["status"] != "running" {
+                return Err(fail("review_already_closed", "review", review_id));
+            }
+        }
+        if !already_closed {
+            let mut close_params = json!({
+                "review": review_id,
+                "verdict": "accept",
+                "report": prior.report,
+                "report_sha256": prior.report_sha256,
+            });
+            if let Some(account) = &prior.account {
+                close_params["account"] = json!(account);
+            }
+            if let Some(session) = &prior.session {
+                close_params["session"] = json!(session);
+            }
+            let new_key = text(&review_id, "native_key")?;
+            let close_req = format!(
+                "rv-carry-close-{}",
+                &digest(format!("{new_key}\n{}", prior.report_sha256).as_bytes())[..40]
+            );
+            apply(s, r, "close_unit_review", close_req, close_params)?;
+        }
+        review_id
+    };
+    let new_key = text(&new_review, "native_key")?;
+    let target = json!({"repository": repository, "head": head});
+    post(s, &target, "success", &format!("review {new_key} accept"))?;
+    Ok(json!({
+        "status": "closed",
+        "outcome": "carried",
+        "verdict": "accept",
+        "review": new_review,
+        "carried_from": prior.id,
+        "from_head": prior.head,
+        "head": head,
+        "report": prior.report,
+        "report_sha256": prior.report_sha256,
+        "prompt_sha256": prior.prompt_sha256,
+        "patch_id": pid,
+        "lead_review": "success",
+    }))
+}
 pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
+    let carry_flag = match r.get("carry_forward") {
+        None => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err(error("invalid_input", "carry_forward")),
+    };
+    if let Some(from) = r.get("carry_from") {
+        require!(complete_id(from) && from["object_type"] == "review" => "invalid_input", "carry_from");
+        require!(carry_flag != Some(false) => "invalid_input", "carry_forward");
+    }
+    if carry_flag == Some(true) || r.get("carry_from").is_some() {
+        return carry_forward(s, r);
+    }
     let attempt = r
         .get("attempt")
         .map(|v| {
@@ -523,7 +1032,7 @@ fn revoke(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
 /// Execute one request with every subprocess supplied by the caller.
 pub fn execute(s: &mut impl System, verb: &str, r: &Value) -> Result<(Value, u8), Failure> {
     require!(r.is_object() => "invalid_input", "stdin");
-    for key in ["task_dir", "prompt", "report", "store"] {
+    for key in ["task_dir", "prompt", "report", "store", "worktree"] {
         if let Some(v) = r.get(key) {
             require!(v.as_str().is_some_and(|p| Path::new(p).is_absolute()) => "invalid_input", key);
         }
