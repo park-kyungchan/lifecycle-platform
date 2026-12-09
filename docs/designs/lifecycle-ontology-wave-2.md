@@ -1,7 +1,7 @@
 # DESIGN: wave 2 of the lifecycle on the Ontology (rows G, W, L)
 
 Design Lead: Opus, session fecd5e16, 2026-12-09, named by request act-rq-cb6311d8 (the user's kickoff word). Intent
-lifecycle-ontology, wave 2, design mode. Entry mode: design_first. Tier: High (schema, security of High acts). Revision 4.
+lifecycle-ontology, wave 2, design mode. Entry mode: design_first. Tier: High (schema, security of High acts). Revision 5.
 This record designs rows G, W and L of section 2.6 of the wave 1 design (`docs/designs/lifecycle-ontology.md`, merged at
 069c0daa); that record stays as merged, and its section 2.2 (system of record, domains, references) holds here unchanged.
 Corpus pinned at lifecycle-corpus 530a5ffb; a citation is `palantir/<path>:a-b`, a docs copy. A statement marked
@@ -256,12 +256,12 @@ cross-family `ap review` and `ap gate merge`, so that every unit below reads the
 | lo-w2-schema | lifecycle-platform | contract, objective | `ontology/work.schema.json` (version 33: `make_v33.py` of this record's directory over version 32, output sha256 56ea63e4), `ontology/README.md` (Version 33), `ontology/rehearsal.sh` (the lift with a word, the check with `ended_at`), `specs/ap/roles.md` R2, `specs/ap/request.md` (the refusal `request_grounds_word`), `crates/ap/tests/roles.rs`, `crates/ap/src/unit/drive.rs` and `crates/ap/src/unit/page_review.rs` (the new optional fields of the generated `CloseRun` and `StartUnitReview` left absent), `content/runtime-references/ONTOLOGY-USE.md`, `content/SHA256SUMS` | f9bfeab5, a8d30ae0, f556ff30 |
 | lo-w2-declare-cloud | store | effect, objective | one `declare_host` of the host `cloud` (the policy's key), before lo-w2-measure's merge is installed | f556ff30 |
 | lo-w2-writers | lifecycle-platform | contract, objective, after lo-w2-schema | `crates/ap/src/run.rs`, `crates/ap/src/review.rs`, `crates/ap/src/unit/drive.rs`, `crates/ap/src/unit/page_review.rs`, `crates/ap/src/unit/page_write.rs` (durations of `close_run`, families, the author's run), `crates/ap/tests/run.rs`, `crates/ap/tests/review.rs`, `crates/ap/tests/unit_run.rs`, `crates/ap/tests/unit_review.rs`, `crates/ap/tests/unit_write.rs` (`ci/check-spec-trace.py` asks a test for each new requirement), `specs/ap/run-object.md`, `specs/ap/unit-run.md`, `specs/ap/unit-review.md`, `specs/ap/review.md`, `crates/ap/README.md` | f556ff30 |
-| lo-w2-measure | lifecycle-platform | contract, objective, after lo-w2-schema and lo-w2-declare-cloud | `crates/ap/src/measure.rs`, `crates/ap/src/measure/**` (end state and seconds of stage records, the checks ingest), `crates/ap/tests/measure.rs`, `crates/ap/tests/roles.rs`, `specs/ap/measure.md`, `specs/ap/run-object.md`, `crates/ap/README.md`, `map.json` | f556ff30 |
+| lo-w2-measure | lifecycle-platform | contract, objective, after lo-w2-schema and lo-w2-declare-cloud | `crates/ap/src/measure.rs`, `crates/ap/src/measure/**` (end state and seconds of stage records, the checks ingest), `crates/ap/tests/measure.rs`, `crates/ap/tests/run.rs` (the test of `specs/ap/run-object.md` R16 runs the pass: it sets `AP_CHECKS_LOG` to its own file), `crates/ap/tests/roles.rs`, `specs/ap/measure.md`, `specs/ap/run-object.md`, `crates/ap/README.md`, `map.json` | f556ff30 |
 | lo-w2-skill | lifecycle-platform | contract, objective, after lo-w2-schema | `content/skills/lead/SKILL.md`, `content/skills/lead/references/judging.md` (the owner's word: when, how, the refusal and its way out), `content/SHA256SUMS` | f9bfeab5 |
 | lo-w2-install | host | effect, objective, after the four | install work@33 and `ap` from the merged commits by `ap deliver` with readback; first read of `sql_waste`, `sql_owner_words` and `sql_relevels`. The real-use checks (a hold lift under a word, a day of `sql_waste` beside open point 5's reference, `sql_relevels` beside the Git count) are the units' owed uses, not this unit | f556ff30 (measure) |
 
-lo-w2-writers and lo-w2-measure both touch `specs/ap/run-object.md` and `crates/ap/README.md`: the second to merge re-levels
-on the first. lo-w2-skill is disjoint from both.
+lo-w2-writers and lo-w2-measure both touch `specs/ap/run-object.md`, `crates/ap/tests/run.rs` and `crates/ap/README.md`:
+`ap work` runs them one after the other (`specs/ap/work.md` R11), the second re-levelled on the first. lo-w2-skill is disjoint from both.
 
 ## 5. Undo
 
@@ -326,3 +326,7 @@ Plan review, round 1 (review act-rq-b08a7d47, repair):
 | the host `cloud` declared after the writers | unit lo-w2-declare-cloud, a dependency of lo-w2-measure |
 | this record not merged by any unit; the candidate not pinned | merged first through its own pull request (section 4); lo-w2-schema names the output sha256 |
 | real-use checks after install | named as owed uses in lo-w2-install (section 4) |
+
+Plan review, round 2 (review act-rq-2fc9b14a, repair): `crates/ap/tests/run.rs` runs `ap measure sessions` in the test of
+`specs/ap/run-object.md` R16 and would read the host's `checks.jsonl`. Revision 5 puts it in lo-w2-measure's write set; the
+ingest reads `AP_CHECKS_LOG` when set, and every test of the pass sets it.
