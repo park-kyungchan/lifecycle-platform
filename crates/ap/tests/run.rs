@@ -87,6 +87,7 @@ else
   printf '{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"stage ok"}}\n'
   printf '{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":50}}\n'
 fi
+[ -f "$here/codex-err" ] && cat "$here/codex-err" >&2
 exit "$(cat "$here/codex-exit" 2>/dev/null || echo 0)"
 "#;
 const BWRAP: &str = "/usr/bin/bwrap";
@@ -14312,4 +14313,255 @@ fn limits_r10_dot_codex_is_on_the_hidden_list() {
     r2["limits"]["scratch"] = json!(f.p("s-bad"));
     assert_eq!(code(f.run(&r2)), "invalid_input@limits");
     assert!(!Path::new(&f.p("bad-acc.md.run.json")).exists());
+}
+
+const AGY_404_STDERR: &str = concat!(
+    "error: NOT_FOUND (code 404): Requested entity was not found.\n",
+    "AGY_ERROR: {\"short_error\":\"NOT_FOUND (code 404): Requested entity was not found.\",",
+    "\"status\":\"NOT_FOUND\",\"error_code\":404,\"code_kind\":\"http\",\"retryable\":false,",
+    "\"error_id\":\"788a17fa-0d9f-4f83-9370-940a2382e6cb-90\"}\n",
+);
+
+fn write_agy_attempt(
+    f: &Fake,
+    call: usize,
+    lines: &[Value],
+    stderr: Option<&str>,
+    hang: bool,
+    exit: i32,
+) {
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    std::fs::write(f.t.join(format!("bin/lines-g1.{call}")), text).unwrap();
+    if let Some(err) = stderr {
+        std::fs::write(f.t.join(format!("bin/err-g1.{call}")), err).unwrap();
+    }
+    if hang {
+        std::fs::write(f.t.join(format!("bin/hang-g1.{call}")), "").unwrap();
+    }
+    std::fs::write(f.t.join(format!("bin/exit-g1.{call}")), exit.to_string()).unwrap();
+}
+
+// spec: specs/ap/run.md#R70
+// spec: specs/ap/run.md#R71
+#[test]
+fn agy_not_found_404_resumes_once_and_finishes_ok() {
+    let mut f = Fake::new();
+    let fail_lines = vec![
+        g_init(),
+        g_step(0, "user_input", "DONE"),
+        g_step(89, "tool", "DONE"),
+        g_failure(
+            "ERROR",
+            json!("NOT_FOUND (code 404): Requested entity was not found."),
+        ),
+    ];
+    let ok_lines = vec![
+        g_init(),
+        g_step(90, "user_input", "DONE"),
+        g_step(91, "tool", "DONE"),
+        g_result(
+            "SUCCESS",
+            json!("finished after resume\n"),
+            g_usage(17303, 162, 104, 21646),
+            json!(2),
+        ),
+    ];
+    write_agy_attempt(&f, 1, &fail_lines, Some(AGY_404_STDERR), false, 1);
+    write_agy_attempt(&f, 2, &ok_lines, None, false, 0);
+
+    let mut r = f.agy("ok404.md");
+    r["role"] = json!("implementer");
+    let (v, status) = f.run(&r).unwrap();
+
+    assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
+    assert_eq!(f.launches.len(), 2, "{v}");
+    let attempts = v["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2, "{v}");
+    assert_eq!(
+        (
+            attempts[0]["state"].as_str(),
+            attempts[0]["worked"].as_bool(),
+            attempts[0]["continued"].as_bool(),
+            attempts[0]["asked"].as_bool(),
+        ),
+        (Some("failed"), Some(true), Some(false), Some(false))
+    );
+    assert_eq!(
+        (
+            attempts[1]["state"].as_str(),
+            attempts[1]["worked"].as_bool(),
+            attempts[1]["continued"].as_bool(),
+            attempts[1]["asked"].as_bool(),
+        ),
+        (Some("ok"), Some(true), Some(false), Some(false))
+    );
+    let sid = v["session"].as_str().unwrap();
+    assert!(!sid.is_empty());
+    assert_eq!(attempts[0]["session"].as_str(), Some(sid));
+    assert_eq!(attempts[1]["session"].as_str(), Some(sid));
+    assert_eq!(attempts[0]["account"], v["account"]);
+    assert_eq!(attempts[1]["account"], v["account"]);
+    let want_prompt = format!(
+        "Continue the task from where you stopped; your edits are in the worktree\nOriginal prompt: {}",
+        f.p("prompt.md")
+    );
+    assert_eq!(
+        f.after_unit(1),
+        f.agy_cli(&want_prompt, "5400s", Some(sid))
+    );
+    assert_eq!(f.text("bin/prompt.2"), want_prompt);
+    assert_eq!(std::fs::read(f.p("ok404.md")).unwrap(), b"finished after resume\n");
+    assert_eq!(v["answer"]["path"], f.p("ok404.md"));
+    assert_eq!(v["tokens"]["input"], json!(17303));
+    assert_eq!(v["tokens"]["output"], json!(162));
+    assert_eq!(v["tokens"]["cache_read"], json!(21646));
+    assert_eq!(v["turns"], json!(2));
+    // Second attempt had empty stderr, so `.err` is removed.
+    assert!(!Path::new(&f.p("ok404.md.err")).exists());
+    // Both calls ran in the same stage home.
+    let home = v["home"].as_str().unwrap();
+    let calls = f.text("bin/calls.log");
+    let homes: Vec<&str> = calls
+        .lines()
+        .map(|l| l.split('|').next().unwrap())
+        .collect();
+    assert_eq!(homes, vec![home, home]);
+}
+
+// spec: specs/ap/run.md#R70
+// spec: specs/ap/run.md#R71
+// spec: specs/ap/run.md#R72
+#[test]
+fn agy_not_found_404_twice_ends_failed_with_one_resume_only() {
+    let mut f = Fake::new();
+    let fail_lines = vec![
+        g_init(),
+        g_step(1, "tool", "DONE"),
+        g_failure(
+            "ERROR",
+            json!("NOT_FOUND (code 404): Requested entity was not found."),
+        ),
+    ];
+    write_agy_attempt(&f, 1, &fail_lines, Some(AGY_404_STDERR), false, 1);
+    write_agy_attempt(&f, 2, &fail_lines, Some(AGY_404_STDERR), false, 1);
+    // A 3rd attempt would succeed if wrongly launched.
+    write_agy_attempt(&f, 3, &g_run("must not run"), None, false, 0);
+
+    let (v, status) = f.run(&f.agy("twice404.md")).unwrap();
+
+    assert_eq!((status, v["state"].as_str()), (3, Some("failed")), "{v}");
+    assert_eq!(f.launches.len(), 2, "must resume at most once: {v}");
+    let attempts = v["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2, "{v}");
+    assert_eq!(attempts[0]["state"], "failed");
+    assert_eq!(attempts[1]["state"], "failed");
+    assert_eq!(attempts[0]["session"], attempts[1]["session"]);
+    assert!(!Path::new(&f.p("twice404.md")).exists());
+    assert!(Path::new(&f.p("twice404.md.err")).exists());
+}
+
+// spec: specs/ap/run.md#R72
+#[test]
+fn agy_other_errors_and_failed_r10_checks_do_not_resume() {
+    let err_500 = "AGY_ERROR: {\"status\":\"INTERNAL\",\"error_code\":500,\"retryable\":true}\n";
+    let err_wrong_code = "AGY_ERROR: {\"status\":\"NOT_FOUND\",\"error_code\":500}\n";
+    let err_wrong_status = "AGY_ERROR: {\"status\":\"INVALID_ARGUMENT\",\"error_code\":404}\n";
+    let err_plain = "error: NOT_FOUND (code 404): Requested entity was not found.\n";
+
+    for (name, stderr, with_init) in [
+        ("err500", err_500, true),
+        ("wrong_code", err_wrong_code, true),
+        ("wrong_status", err_wrong_status, true),
+        ("plain_404_no_agy_error", err_plain, true),
+        ("no_session", AGY_404_STDERR, false),
+    ] {
+        let mut f = Fake::new();
+        let mut lines = vec![];
+        if with_init {
+            lines.push(g_init());
+        }
+        lines.push(g_failure("ERROR", json!("failed")));
+        write_agy_attempt(&f, 1, &lines, Some(stderr), false, 1);
+        write_agy_attempt(&f, 2, &g_run("must not run"), None, false, 0);
+
+        let (v, status) = f.run(&f.agy(&format!("{name}.md"))).unwrap();
+        assert_eq!(
+            (status, v["state"].as_str(), f.launches.len()),
+            (3, Some("failed"), 1),
+            "{name}: {v}"
+        );
+        assert_eq!(v["attempts"].as_array().unwrap().len(), 1, "{name}: {v}");
+    }
+
+    // R10 `run_still_active` check: when stop was not confirmed (`unmet: stop`), no resume.
+    let mut f = Fake::new();
+    f.stop_fails = true;
+    let lines = vec![
+        g_init(),
+        g_failure(
+            "ERROR",
+            json!("NOT_FOUND (code 404): Requested entity was not found."),
+        ),
+    ];
+    write_agy_attempt(&f, 1, &lines, Some(AGY_404_STDERR), false, 1);
+    write_agy_attempt(&f, 2, &g_run("must not run"), None, false, 0);
+    let (v, status) = f.run(&f.agy("stopfail.md")).unwrap();
+    assert_eq!(
+        (
+            status,
+            v["state"].as_str(),
+            v["unmet"].as_str(),
+            f.launches.len()
+        ),
+        (3, Some("failed"), Some("stop"), 1),
+        "{v}"
+    );
+}
+
+// spec: specs/ap/run.md#R72
+#[test]
+fn agy_timeout_does_not_resume_even_with_404_on_stderr() {
+    let mut f = Fake::new();
+    // Emits init and AGY_ERROR 404 on stderr, then hangs past timeout_seconds.
+    write_agy_attempt(&f, 1, &[g_init()], Some(AGY_404_STDERR), true, 1);
+    write_agy_attempt(&f, 2, &g_run("must not run"), None, false, 0);
+
+    let mut r = f.agy("timeout404.md");
+    r["timeout_seconds"] = json!(1);
+    let (v, status) = f.run(&r).unwrap();
+
+    assert_eq!((status, v["state"].as_str()), (3, Some("timeout")), "{v}");
+    assert_eq!(f.launches.len(), 1, "{v}");
+    assert_eq!(v["attempts"].as_array().unwrap().len(), 1, "{v}");
+}
+
+// spec: specs/ap/run.md#R72
+#[test]
+fn claude_and_codex_do_not_resume_on_agy_error_404() {
+    // Claude: mode `noout` fails with exit 1 and AGY_ERROR 404 on stderr -> 1 launch only.
+    let mut f = Fake::new();
+    std::fs::write(f.t.join("bin/mode-a1"), "noout").unwrap();
+    std::fs::write(f.t.join("bin/err-a1"), AGY_404_STDERR).unwrap();
+    let (v, status) = f.run(&f.request("claude404.md")).unwrap();
+    assert_eq!(
+        (status, v["state"].as_str(), f.launches.len()),
+        (3, Some("failed"), 1),
+        "{v}"
+    );
+
+    // Codex: turn.failed with AGY_ERROR 404 on stderr -> 1 launch only.
+    let mut f = Fake::new();
+    std::fs::write(
+        f.t.join("bin/codex-lines"),
+        "{\"type\":\"thread.started\",\"thread_id\":\"@TID@\"}\n{\"type\":\"turn.failed\",\"error\":{\"message\":\"NOT_FOUND (code 404)\"}}\n",
+    )
+    .unwrap();
+    std::fs::write(f.t.join("bin/codex-err"), AGY_404_STDERR).unwrap();
+    std::fs::write(f.t.join("bin/codex-exit"), "1").unwrap();
+    let (v, status) = f.run(&f.codex("codex404.md")).unwrap();
+    assert_eq!(
+        (status, v["state"].as_str(), f.launches.len()),
+        (3, Some("failed"), 1),
+        "{v}"
+    );
 }

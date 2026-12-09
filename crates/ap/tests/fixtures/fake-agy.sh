@@ -72,14 +72,23 @@ case "$mode" in
     emit "${fresh[0]}" "${fresh[1]}" "${fresh[3]}" "${fresh[4]}"
     python3 -I -c 'import json,sys; d=json.loads(sys.argv[1].replace("@CID@",sys.argv[3])); d["result"]["response"]=sys.argv[2]; print(json.dumps(d,separators=(",",":")))' "${fresh[7]}" "$(bash "$here/script-$base.sh")" "$cid" ;;
   *)
-    if [ -f "$here/lines-$base" ]; then
+    lines_file="$here/lines-$base"
+    [ -f "$here/lines-$base.$n" ] && lines_file="$here/lines-$base.$n"
+    err_file="$here/err-$base"
+    [ -f "$here/err-$base.$n" ] && err_file="$here/err-$base.$n"
+    hang_file="$here/hang-$base"
+    [ -f "$here/hang-$base.$n" ] && hang_file="$here/hang-$base.$n"
+    exit_file="$here/exit-$base"
+    [ -f "$here/exit-$base.$n" ] && exit_file="$here/exit-$base.$n"
+    if [ -f "$lines_file" ]; then
       while IFS= read -r l; do
         printf '%s\n' "${l//@CID@/$cid}"
         # `watch-late` names a file copied to `seen-late.json` once, a second after the first line.
         if [ -f "$here/watch-late" ]; then sleep 1; cp "$(cat "$here/watch-late")" "$here/seen-late.json"; rm "$here/watch-late"; fi
-      done < "$here/lines-$base"
+      done < "$lines_file"
     elif [ "$again" = 1 ]; then emit "${resumed[@]}"
     else emit "${fresh[@]}"; fi
-    [ -f "$here/hang-$base" ] && sleep 600
-    exit "$(cat "$here/exit-$base" 2>/dev/null || echo 0)" ;;
+    [ -f "$err_file" ] && cat "$err_file" >&2
+    [ -f "$hang_file" ] && sleep 600
+    exit "$(cat "$exit_file" 2>/dev/null || echo 0)" ;;
 esac

@@ -5042,4 +5042,33 @@ mod tests {
         assert!(!Runtime::Codex.effort_ok("gpt-6.2-sol", "xhigh"));
         assert!(!Runtime::Codex.typed_answer());
     }
+
+    // spec: specs/ap/run.md#R70
+    // spec: specs/ap/run.md#R72
+    #[test]
+    fn agy_not_found_text_matches_only_status_not_found_and_code_404() {
+        let observed = concat!(
+            "error: NOT_FOUND (code 404): Requested entity was not found.\n",
+            "AGY_ERROR: {\"short_error\":\"NOT_FOUND (code 404): Requested entity was not found.\",",
+            "\"status\":\"NOT_FOUND\",\"error_code\":404,\"code_kind\":\"http\",",
+            "\"retryable\":false,\"error_id\":\"788a17fa-0d9f-4f83-9370-940a2382e6cb-90\"}\n",
+        );
+        assert!(agy_not_found_text(observed));
+        assert!(agy_not_found_text(
+            "AGY_ERROR {\"status\":\"NOT_FOUND\",\"error_code\":404,\"retryable\":false}\n"
+        ));
+        // Other statuses, other codes, missing AGY_ERROR prefix, or non-integer code must not match.
+        for bad in [
+            "",
+            "error: NOT_FOUND (code 404): Requested entity was not found.\n",
+            "AGY_ERROR: {\"status\":\"INTERNAL\",\"error_code\":500,\"retryable\":true}\n",
+            "AGY_ERROR: {\"status\":\"NOT_FOUND\",\"error_code\":500}\n",
+            "AGY_ERROR: {\"status\":\"INVALID_ARGUMENT\",\"error_code\":404}\n",
+            "AGY_ERROR: {\"status\":\"NOT_FOUND\",\"error_code\":\"404\"}\n",
+            "AGY_ERROR_EXTRA: {\"status\":\"NOT_FOUND\",\"error_code\":404}\n",
+            "AGY_ERROR: not-json\n",
+        ] {
+            assert!(!agy_not_found_text(bad), "{bad:?}");
+        }
+    }
 }
