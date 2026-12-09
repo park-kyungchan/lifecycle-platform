@@ -159,7 +159,9 @@ pub(super) fn ingest(
             continue;
         };
         let (Some(start_epoch), Some(end_epoch)) = (
-            o.get("start").and_then(Value::as_str).and_then(parse_rfc3339),
+            o.get("start")
+                .and_then(Value::as_str)
+                .and_then(parse_rfc3339),
             o.get("end").and_then(Value::as_str).and_then(parse_rfc3339),
         ) else {
             tally.unparsed += 1;

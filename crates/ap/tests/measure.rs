@@ -4071,7 +4071,12 @@ fn r5_r6_running_stage_held_back_until_end_or_max_timeout_bound() {
     );
     bed.file(
         "accounts/claude-a/projects/p/s-stored.jsonl",
-        &[msg("s-stored", "2026-11-19T10:02:00Z", &elsewhere, "m-st-1")],
+        &[msg(
+            "s-stored",
+            "2026-11-19T10:02:00Z",
+            &elsewhere,
+            "m-st-1",
+        )],
         "2026-11-19T10:02:01Z",
     );
 
