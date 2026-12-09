@@ -15,6 +15,7 @@
 | added | /functions/sql_ci_flow | no | 0 | none |
 | added | /functions/sql_merge_flow | no | 0 | none |
 | added | /functions/sql_merge_queue | no | 0 | none |
+| changed | /functions/sql_waste | no | 0 | none |
 | added | /functions/sql_write_set_overlap | no | 0 | none |
 | changed | /grants | no | 0 | none |
 | added | /link_types/merge_for_unit | no | 0 | none |
@@ -39,4 +40,4 @@
 
 breaking: no
 uncovered: 0
-plan_sha256: e117553be2d8abf2a2448686714432ef256f288fc2eaeb564d42e250b7167eb0
+plan_sha256: 18283f22ba1212f55745a1f0ec4bd75f13746e4d5858ee18a1f92375a21f2926

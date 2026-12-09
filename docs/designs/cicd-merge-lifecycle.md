@@ -2,7 +2,7 @@
 
 Design Lead: Fable, session 3e9a40cc, 2026-12-09, named by request act-rq-eb9e37a8 (the user's kickoff word). Intent
 `cicd-merge-lifecycle`, confirmed by request act-rq-d6b61eee (2026-12-09T16:55Z). Entry mode: design_first. Tier: High
-(schema, deploy, guarded paths, GitHub settings). Revision 2. Execution is a later wave of an Opus Lead in a session of
+(schema, deploy, guarded paths, GitHub settings). Revision 3. Execution is a later wave of an Opus Lead in a session of
 its own. Corpus pinned at lifecycle-corpus 530a5ffb for `palantir/` (the cited files are byte-equal at 5368af2);
 `github/` is read at 5368af2. Weight, the user's standing rule (principle corpus-weight-palantir-ontology, requests
 act-rq-1a5b7e3d and act-rq-eb9e37a8): Palantir's Ontology decides; GitHub's documentation gives product facts; a talk
@@ -10,8 +10,10 @@ says what a team did and decides nothing. A statement marked (inferred) is the d
 number not yet measured. Every schema claim was run on a scratch store: `docs/designs/cicd-merge-lifecycle/PROOF.md`
 with its generator `make_v34.py`, the runner `run_proof.py` and the measuring scripts. Revision 1 was attacked once by a
 reviewer of another model family (`<task>/design-review/a1.md` in the task directory
-`/root/workspace/work/ws-cicd-merge-lifecycle`, verdict repair: 7 blocking, 5 major, 1 minor); revision 2 answers each
-finding (section 8).
+`/root/workspace/work/ws-cicd-merge-lifecycle`, verdict repair: 7 blocking, 5 major, 1 minor); revision 2 answered
+each finding. The same reviewer's round 2 (`a2.md`, verdict repair) judged 8 of the 13 repaired or dropped and 5 open
+in part, and found 7 blocking and 4 other new findings in the worker's order, the acceptance rule and the checks;
+revision 3 answers each (section 8).
 
 ## 0. Verified facts (read 2026-12-09 between 16:24Z and 17:10Z; lifecycle-platform 41c8d019, store work@33)
 
@@ -111,7 +113,7 @@ answer 8 named "an Automate rule" for the Lead's waiting: the queued worker of 2
 ## 1. Use
 
 First users: the Opus execution Lead and the Lead sessions merging beside it. The first real run is the wave that builds
-this design: from unit 7 on its own units merge through the train. The proof runs are (1) that wave's merges measured
+this design: from unit 6 on its own pull requests merge through the train. The proof runs are (1) that wave's merges measured
 by `sql_merge_flow` and `sql_ci_flow` beside `measure.py` within 5%, and (2) one drill of 5 pull requests ready
 at once (criterion 9, unit 16). The same mechanism then serves academy-platform and lifecycle-corpus (wave 3).
 
@@ -178,13 +180,13 @@ One table; each row is a decision with its four parts. Proven on the engine (PRO
 
 | Decision | Data | Logic | Action | Security |
 | --- | --- | --- | --- | --- |
-| A head may land | `merge` (queued): trunk, pull request, head, review, unit, requester | criteria: the closed accepting packet review of exactly this head and pull request, by another family than the author's where both are known; no open merge of the pull request; no hold on the trunk, the unit or the intent; an approval only by the Lead with its reason | `request_merge` | roles lead and dispatch |
-| It is this merge's turn | `trunk`: repository, branch, tip, `active_merge` | criteria: the trunk has no active merge; the trunk's tip is the candidate's base; no older queued merge; a guarded overlap is approved. The start writes the trunk | `start_merge` | role train (a criterion; the Lead holds every grant by `specs/ap/roles.md` R2) |
+| A head may land | `merge` (queued): trunk, pull request, head, review, unit, requester | criteria: the closed accepting packet review of exactly this head and pull request, by another family than the author's, families both recorded; this head not landed before; no open merge of the pull request; no hold on the trunk, the unit or the intent; a unit accepted, approved where its class asks, reviewed after its last amendment; an approval only by the Lead with its reason | `request_merge` | roles lead and dispatch |
+| It is this merge's turn | `trunk`: repository, branch, tip, `active_merge` | criteria: the trunk has no active merge; the trunk's tip is the candidate's base; no older queued merge; the review is still the accept; no hold; the unit is accepted at this head; a guarded overlap is approved. The start writes the trunk | `start_merge` | role train (a criterion; the Lead holds every grant by `specs/ap/roles.md` R2) |
 | It may still land | merge: `permitted_at` | criteria, read again right before the landing: the review is still the closed accept; no hold; the unit is accepted at this head | `permit_landing` | train |
-| It landed, or not | merge: outcome, merged commit, check, seconds; trunk: tip, active merge cleared | landed follows a permit and names its commit; a close is landed, check_failed, base_moved, review_missing, held or failed | `close_merge`, `refuse_merge`, `withdraw_merge` | train; the requester withdraws |
+| It landed, or not | merge: outcome, merged commit, check, seconds; trunk: tip, active merge cleared | landed follows a permit, names its commit and a passed check, and for a machine merge is the recorded candidate; a close is landed, check_failed, base_moved, review_missing, held or failed | `close_merge`, `refuse_merge`, `withdraw_merge` | train; the requester or the Lead withdraws |
 | Main moved outside | trunk: tip | no merge holds the trunk | `sync_trunk` | train |
 | Stop merging here | `hold` on the trunk (the trunk is a subject) | an active hold refuses request and start | `set_hold`, `lift_hold` (unchanged) | lead; the lift needs the owner's word |
-| It is installed (not proven: needs an indexed install) | merge: install, install seconds | a landed merge without an install; a closed install that installed | `mark_merge_installed` | role deliver |
+| It is installed | merge: installed at, install seconds, the install when `ap deliver` made one | a landed merge not yet marked; an install, when named, closed and installed | `mark_merge_installed` | role deliver |
 | A check ran | `check_run` with host `github`: repository, pull request, head, event, conclusion, queued seconds, run or job | none | `record_check_run` (more optional parameters) | role measure |
 | How the flow is | `sql_merge_queue`; `sql_merge_flow` (a repository or all: by outcome and mode; seconds queued, checking, landing, to install; installs over 15 and 30 minutes; overlaps; re-levels); `sql_ci_flow` (seconds by event and conclusion, by job, and of pull-request runs whose head is not the landed head); `sql_write_set_overlap` (open units of two intents whose write sets meet; its form is proven, its rows are not) | native SQL | none | read by lead, measure, train |
 
@@ -217,16 +219,19 @@ branch rules of GitHub are the second, independent control (2.6).
 started by the request and by a one-minute timer; one instance by a lock file). For the oldest queued merge of a trunk:
 
 1. Read the real branch and pull request (`git ls-remote`, `gh pr view`). A tip that differs from the trunk's with
-   no merge started: `sync_trunk`. A moved head, a closed pull request or a lost review: `refuse_merge`.
+   no merge started: `sync_trunk`. A moved head, a closed pull request, a lost review, or a head the tip
+   already holds: `refuse_merge`.
 2. Build the candidate in a scratch clone: tree = `git merge-tree --write-tree <tip> <head>` under the fixed
    configuration of 2.4. A conflict: `refuse_merge conflict`; the branch's owner resolves it on the branch, which is
    a new head and a new review, as today. Mode `up_to_date` when the tip is an ancestor of the head (the tree is the
    head's), else `machine_merge`. The candidate commit has the parents tip and head, that tree, the subject
-   `Merge pull request #N from <owner>/<branch>` (F3), a fixed identity and the head's committer date, so the same tip
-   and head give the same commit after a restart. Count the files changed on both sides since the merge base; when one
+   `Merge pull request #N from <owner>/<branch>` (F3), a trailer that names the merge, a fixed identity, the
+   head's committer date and no signature (the branch name is recorded at the request): a restart builds the same commit
+   and compares it with the recorded one, and another merge of the same head gets another commit and its own check. Count the files changed on both sides since the merge base; when one
    matches a guarded pattern of the policy and the merge carries no approval: `refuse_merge needs_approval`, and the
    Lead reads the overlap and approves (B4: a protected resource changed on both sides).
-3. `start_merge` with mode, base, candidate and candidate tree. Refused `trunk_busy` or `base_moved`: back to 1.
+3. `start_merge` with mode, base, candidate and candidate tree; it reads the review, the holds and the unit, so a
+   merge that could not land does not take the trunk for a check. Refused `trunk_busy` or `base_moved`: back to 1.
 4. The required check for the candidate tree. Mode `up_to_date`: the head's own passed check stands for the same tree
    and is reused. Mode `machine_merge`: push the candidate to `refs/heads/train/<merge>` (when the branch already
    holds it, after a restart, nothing is pushed); the workflow checks that commit. The pull request's branch is not
@@ -237,10 +242,14 @@ started by the request and by a one-minute timer; one instance by a lock file). 
    its side. `machine_merge`: post `lead-review` on the candidate (the App vouches: the review of the head plus a
    reproduced machine merge that passed the check), then `git push origin <candidate>:main`, a fast-forward that
    GitHub refuses when main moved.
-6. Read the branch back; `close_merge landed` with the merged commit; then, for a unit, `merge_unit` as an action
-   of its own: a refusal there (a state that changed in the last second) opens a finding and stops the unit, and the
-   trunk is already free. Start `ap-deliver.service`; delete the train branch. A failed check or a refused permit:
-   `close_merge` with `check_failed`, `review_missing` or `held`; the trunk is free and nothing landed.
+6. Read the branch back and look for the landing on the first-parent line from the recorded base to the tip: the
+   candidate itself (mode `machine_merge`), or the two-parent commit of base and head with the head's tree (mode
+   `up_to_date`). Found: `close_merge landed` with that commit (the store refuses another commit for a machine
+   merge, and a landing without a passed check); when the tip is beyond it, `sync_trunk`. Then, for a unit,
+   `merge_unit` as an action of its own: a refusal there opens a finding and stops the unit, and the trunk is already
+   free. Start `ap-deliver.service`; delete the train branch. A failed check or a refused permit: `close_merge`
+   with `check_failed`, `review_missing` or `held`, and `lead-review` `failure` on a commit that got the
+   status from this merge; the trunk is free and nothing landed.
 
 One landing mechanism a mode, and none that changes a pull request's branch. Revision 1's first strategy (push the
 candidate to the pull request's branch and carry the review) is dropped: it fails on the carry rule for 8 of 30 clean
@@ -248,11 +257,12 @@ re-levels, on the parent order the carry needs, and on the head the unit and Git
 
 Crash walk: after 3 and before the push of 4 the trunk is held and nothing is pushed; a restarted worker finds the
 started merge, builds the same candidate commit and goes on. After the push of 4 it finds the train branch at the
-recorded candidate and waits for its check. After the landing and before 6 main holds the candidate (in mode
-`up_to_date`, a two-parent commit of base and head with the head's tree); it reads that and closes `landed`. A
-started merge older than the policy's limit with the base as tip closes `failed`. A merge by hand in between shows
-as a tip that is neither the base nor a landing of this merge: `close_merge base_moved`, then `sync_trunk` and a
-finding. Two requests of the same second have no order between them; the trunk still admits one.
+recorded candidate and waits for its check. After a permit, it looks for the landing as step 6 does and closes
+`landed` when it is there. A started merge that was never permitted and finds the trunk moved, even to a commit of
+its own head (the pull request merged outside the train), closes `base_moved`, then `sync_trunk` and a finding:
+the store never closes landed what the train did not permit. A started merge older than the policy's limit with the
+base as tip closes `failed`. Two requests of the same second have no order between them; the trunk still admits
+one.
 
 Capacity (estimate): one merge holds the trunk for one check. At 8 merges an hour a 7.2-minute check uses 96% of the
 line and a 4-minute check 53% (mean wait about 2 minutes); so the faster check of 2.5 is part of the scale target, and
@@ -260,43 +270,50 @@ batching or speculation is not built. It is named in section 5 as the next step 
 
 ### 2.4 Acceptance and install
 
-One rule, evaluated twice by one function: a first-parent commit of main is accepted when it has two parents, its tree
-equals the merge-tree of its first and second parent, and the second parent has a closed accepting packet review; and,
-when the first parent is not an ancestor of the second (a machine merge), the store holds a merge closed landed with
-this commit as its merged commit and a passed check, which is the record that the required check passed on that exact
-commit (the user's answer 6). Where the first parent is an ancestor of the second this is today's R25. The merge-tree
-runs in `ap`'s own clone with every setting that changes its answer pinned on the command line (renames, rename
-limits, directory renames, renormalize, autocrlf, the diff algorithm, no replace objects) and no global or system
-configuration. All 63 merges of M3 have the tree the rule asks for; the 3 machine merges among them (#503, #516, #544)
-carry no checked merge of the train and stay refused, as R25 refuses them today. The train evaluates the function
-before it lands, `ap deliver` after; the two call sites of `deliver.rs` call it, and `install-etc.sh` asks it
-through `ap deliver accepts <commit>` (R10 gains that form). A tree no machine reproduces (a hand-resolved merge, an
-edit in the merge commit) stays refused `tree_differs`.
+The tree test is one function: a first-parent commit of main has two parents and its tree equals the merge-tree of its
+first and second parent, run in the caller's clone with every setting that changes the answer pinned on the command
+line (renames, rename limits, directory renames, renormalize, autocrlf, the diff algorithm, no replace objects) and no
+global or system configuration. It answers one of three: the second parent's tree (today's R25), a machine merge, or
+differs. The train calls it before a landing and when it reads the branch back; `ap deliver`'s two call sites call
+it; `install-etc.sh` asks it through `ap deliver accepts --clone <dir> <commit>` (R10 gains that form) and keeps
+its own tests of the subject and of the review. A tree no machine reproduces (a hand-resolved merge, an edit in the
+merge commit) stays refused `tree_differs`.
+
+Acceptance for an install is R25 with that tree test, and one more test for a machine merge only, made by `ap deliver`
+and by `install-etc.sh` after the landing: the store holds a merge closed landed with this commit and a passed check
+(`no_checked_merge` otherwise). That is the record that the required check passed on that exact commit (the user's
+answer 6); the store refuses to write it for another commit or without the check (2.2). An up-to-date merge asks the
+store nothing new. All 63 merges of M3 have the tree the rule asks for; the 3 machine merges among them (#503, #516,
+#544) carry no checked merge and stay refused, as R25 refuses them today. A break-glass merge of a moved base is such a
+commit too: as today's `tree_differs`, it is passed with `past` under the owner's word once a later accepted merge
+is the tip, never as the tip itself.
 
 No head-of-line stop by construction: what the train lands, deliver accepts. What can still stop installs is a merge
-outside the train; `past` under the owner's word stays the way out, and section 2.6 closes the door on GitHub's side.
-After a landing the train starts the deliver service, so the lag is the build, not the timer (B7: the latest state that
-passes the constraints). `ap deliver` applies `mark_merge_installed` for the landed merges of the chain it walked,
-and for the merges of the other repositories whose checkouts it moved forward, with the seconds since their close.
+outside the train, and section 2.6 closes that door on GitHub's side. After a landing the train starts the deliver
+service, so the lag is the build, not the timer (B7: the latest state that passes the constraints). `ap deliver`
+applies `mark_merge_installed` at the end of every run, installed or current, for each landed merge not yet marked
+whose commit the installed chain or one of its checkouts holds, with the seconds since the merge's close.
 
 ### 2.5 The checks: once for a tree, the test job only when a test input changed, in parallel
 
 - C1. A push to main whose tree already passed is not checked again: the first step of each job ends the job with
   success when the commit itself has a passed `rust` check of GitHub Actions (a landed candidate), or is a two-parent
   merge whose tree equals its second parent's and that parent has one. It runs in full all the same when the push
-  changed `Cargo.lock`, `rust-toolchain.toml` or `engine/`, and once a week by schedule, because only runs of main
-  save the caches every pull request restores. W0: 341.8 minutes, less those runs.
+  changed `Cargo.lock`, `rust-toolchain.toml` or `engine/`, and every fifth day by schedule, because only runs of
+  main save the caches every pull request restores (each shard under its own cache key). W0: 341.8 minutes, less
+  those runs.
 - C2. The job `test` runs as shards: `./check test --shard <name>` reads `ci/test-shards.json` (three sets of
   test binaries, and the tail with the unit tests, the installer test, the rehearsal, the engine-backed tests and
   suites and the guards of mode test); `./check test` without a shard stays whole, on a host and in CI. A check fails
   when a test binary is in no shard or in two. From 416 s to about 170 s for the longest shard (estimate).
 - C3. The job `test` is skipped only when every changed path lies in a named set that no step of `./check test`
-  reads: `docs/`, `content/`, `specs/` but `specs/ap/roles.md`, and README files. Everything else, a path
-  nobody classified included, runs it. A test fails when a Rust source or a step of mode test reads a path of that set.
-  W0: at most 7 of 45 merges by file class. The jobs `python` and `lint` always run (they hold the checks of
+  reads: `docs/`, `content/`, `specs/` but `specs/ap/roles.md` and `specs/evals/questions.md`, and the
+  root `README.md`. Everything else, a path nobody classified and every other README included, runs it, and so does a
+  run without a base to compare (the schedule). A test fails when a Rust source or a step of mode test reads a path of
+  that set (round 2 found four such reads in revision 2's wider set). W0: at most 7 of 45 merges by file class. The jobs `python` and `lint` always run (they hold the checks of
   content and specs).
 - C4. A draft pull request runs no job and gets no `rust` check at all (the aggregate job does not run for a draft);
-  marking it ready runs the jobs. A unit's stage opens its pull request as a draft and the unit path marks it ready
+  marking it ready always runs the jobs. A unit's stage opens its pull request as a draft and the unit path marks it ready
   when the verifier accepts. This aims at the 201.5 minutes of M4 that the train does not touch; its effect is
   unmeasured (section 7).
 - C5. Every Actions run and job of the three repositories becomes a `check_run` of host `github` in the hourly
@@ -313,7 +330,7 @@ split in two. Ruleset A (no bypass actor): no deletion, no force-push, the requi
 `lead-review` by their sources. Ruleset B: the pull-request rule, with the bypass the drill shows the direct push
 needs, or none. Until unit 11 applies them, a landing by push may pass through the Admin bypass of the pull-request
 rule; the train has then itself verified the check and the review, and the merge object records it. The Admin bypass
-ends with unit 11, which answers the user's review of 2026-12-22; `--admin` stays in no tool, and a break-glass merge
+ends with unit 11 (from then on `ap gate merge`, which needs `--admin`, is no fallback), which answers the user's review of 2026-12-22; `--admin` stays in no tool, and a break-glass merge
 is a Lead's act under an owner's word of class `bypass_merge`, followed by `sync_trunk` and, for the install,
 `past`. GitHub then holds, without the store: the exact commit on main passed `rust` and carries `lead-review`
 from the App. The store holds: who asked, which review, which base, which outcome. Honest limit: the App's key and the
@@ -355,14 +372,15 @@ record, they do not isolate agents from each other.
   Rust function with both callers; a test over a fixture chain with an up-to-date merge, a machine merge with and
   without its checked merge object, a hand-edited merge (refused), a conflict-resolved merge (refused), and a clone
   whose local configuration sets a rename limit (same answer); `mt.py` over the real chain (63 of 63 trees).
-- I4. Nothing lands without `permit_landing`, and the close of a merge follows a read of the branch. Check: PROOF M2
+- I4. Nothing lands without `permit_landing`, the store closes landed only a permitted merge with a passed
+  check, and a machine merge only as its candidate; the close follows a read of the branch. Check: PROOF M2
   and M4; the crash-walk tests of 2.3 (killed after the start, after the candidate's push, after the landing).
 - I5. A trunk is never left held: every started merge is closed by the worker that started it or by the next one, and
   `close_merge` depends on no other action. Check: the worker's tests with `merge_unit` refused after a landing,
   with a revoked review and with a hold set during the check.
 - I6. A queued merge that cannot start does not block the ones behind it. Check: PROOF M3; the worker's test with a
   conflicting first merge.
-- I7. No tool calls `gh pr merge --admin`. Check: a grep test over `crates/` and `content/` after unit 17.
+- I7. No tool calls `gh pr merge --admin`. Check: a grep test over `crates/` and `content/` after unit 16.
 - I8. The shard list covers every test binary once; no step of mode test reads a path of the no-test set; a draft
   pull request has no `rust` check. Check: the tests of C2 and C3; the workflow's condition on the aggregate job.
 - I9. A store measure and its Git count agree within 5%. Check: `sql_merge_flow` and `sql_ci_flow` beside
@@ -371,48 +389,55 @@ record, they do not isolate agents from each other.
 ## 4. Units in order
 
 This record and the draft requirements merge first, by their own pull request with a cross-family review. Sizes are
-changed non-test lines (estimate). All units are in lane objective on lifecycle-platform. A unit that changes a
-workflow, GitHub settings or the host needs the owner's word for that act (section 6).
+changed non-test lines (estimate). Units 1 to 17 are in lane objective on lifecycle-platform. A unit that changes a
+workflow, GitHub settings or the host needs the owner's word for that act (section 6). The unit pages hold each write
+set; the files a unit must change outside its own module are named here because rounds 1 and 2 found them missing.
 
 Wave 1 (the store, the drill, the train, the checks):
 
 | # | Unit | Class, kind | Makes usable | Lines |
 | --- | --- | --- | --- | --- |
-| 1 | `cml-schema` | contract, schema | work@34 as `make_v34.py` proves it (with `sql_write_set_overlap` and `sql_ci_flow`: one version, not two); the migrate step; role train in `deploy/roles.json` | 500 |
-| 2 | `cml-accept` | contract, rust | the one acceptance function; `ap deliver accepts` (R10); `install-etc.sh` and its test call it | 350 |
-| 3 | `cml-drill` | effect, config | on a scratch branch with a copy of the rules and a check posted by hand: does a checked candidate push through as a fast-forward, by which identity and with which bypass; is the pull request shown merged | 80 |
+| 1 | `cml-schema` | contract, schema | work@34 as `make_v34.py` proves it (one version, with `sql_write_set_overlap` and `sql_ci_flow`); also `ontology/migrate`, `ontology/rehearsal.sh`, `ontology/README.md`, `specs/ap/roles.md`, `crates/ap/tests/roles.rs` and `status.rs` (the version), `deploy/roles.json` (role train), `content/runtime-references/ONTOLOGY-USE.md` with `content/SHA256SUMS` (every new action and view named, for the schema-use check), `map.json` | 500 |
+| 2 | `cml-accept` | contract, rust | the tree test and the checked-merge test; `ap deliver accepts` (R10 and its tests); `install-etc.sh` with `test-install-etc.sh` | 350 |
+| 3 | `cml-drill` | effect, config | on a scratch branch with a copy of the rules and checks posted by hand: does a checked candidate push through as a fast-forward, by which identity and with which bypass; is the pull request shown merged | 80 |
 | 4 | `cml-ci-once` | contract, config | C1 and C6 | 180 |
-| 5 | `cml-merge` | contract, rust | `ap merge` request, run, status, withdraw, approve; both modes; the crash walk; the policy member `merge` read with defaults | 600 |
-| 6 | `cml-unit-land` | contract, rust | the unit path requests a merge and waits for its close | 250 |
-| 7 | `cml-train-service` | effect, config | the worker's service and timer installed; the trunks declared; first real merge | 150 |
+| 5 | `cml-merge` | contract, rust | `ap merge` request, run, status, withdraw, approve; both modes; the crash walk; the deliver start after a landing; `crates/ap/src/policy.rs` reads the member `merge` with a default (the policy file itself changes in no unit of wave 1); `ap review start` records the author's family for a pull request without a unit | 600 |
+| 6 | `cml-train-service` | effect, config | the worker's service and timer installed (`deploy/` with the confinement lines of R52, `deploy/deliver.json`, the service test of `crates/ap/tests/roles.rs`); the three trunks declared; first real merge by `ap merge request` | 150 |
+| 7 | `cml-unit-land` | contract, rust | the unit path requests a merge and waits for its close (after the train runs on the host) | 250 |
 | 8 | `cml-ci-shards` | contract, config | C2 | 250 |
 | 9 | `cml-ci-inputs` | contract, config | C3 and C4 | 250 |
-| 10 | `cml-measure` | contract, rust | C5; `mark_merge_installed` for the three repositories; the deliver start after a landing; I9 read back | 400 |
+| 10 | `cml-measure` | contract, rust | C5; `mark_merge_installed` at every deliver run; I9 read back | 400 |
 
 Wave 2 (the branch rules, the Lead's side, the proofs):
 
 | # | Unit | Class, kind | Makes usable | Lines |
 | --- | --- | --- | --- | --- |
-| 11 | `cml-rules` | effect, config | rulesets A and B applied; the Admin bypass removed | 60 |
+| 11 | `cml-rules` | effect, config | rulesets A and B applied on the three repositories; the Admin bypass removed | 60 |
 | 12 | `cml-wait` | contract, rust | `ap status --wait` ends on a closed or installed merge; the Lead skill names `ap merge` | 200 |
 | 13 | `cml-overlap` | contract, rust | the brief lists write sets that meet | 100 |
 | 14 | `cml-review-rounds` | contract, rust | the round cap and the difference-only round for packet reviews | 250 |
-| 15 | `cml-rollback` | effect, config | one rehearsed rollback of `ap` (criterion 11) | 0 |
-| 16 | `cml-scale-drill` | effect, config | 5 pull requests ready at once, all installed within 30 minutes (criterion 9) | 0 |
-| 17 | `cml-gate-retire` | contract, removal | `ap gate merge` removed after 20 train merges; I7 | 150 |
+| 15 | `cml-scale-drill` | effect, config | 5 pull requests ready at once, all installed within 30 minutes (criterion 9) | 0 |
+| 16 | `cml-gate-retire` | contract, removal | `ap gate merge` removed after 20 train merges; I7 | 150 |
+| 17 | `cml-rollback` | effect, config | one rehearsed rollback of `ap` from the wave's last install (criterion 11) | 0 |
 
-Wave 3: academy-platform and lifecycle-corpus take the train and C1; a corpus import gets its packet review by the
-policy's `import` row before the merge (M5: 0 of 6 today). Planned after wave 1's read-back.
+Wave 3 (the other two repositories; pages written after wave 1's read-back):
 
-Criteria and units: 1 and 3 by units 5 to 7 and 9; 2 and 4 by 2, 5, 7 and 10; 5 by the criteria of unit 1's
-`request_merge`; 6 by 1, 7 and 10; 7 by 8; 8 by 4 and 9; 9 by 16; 10 by 12; 11 by 15; 12 by 11 and 17.
+| # | Unit | Class, kind | Makes usable | Lines |
+| --- | --- | --- | --- | --- |
+| 18 | `cml-academy` | contract, config | academy-platform: C1 and C6 in its workflow; its merges requested through the train | 120 |
+| 19 | `cml-corpus` | contract, config | lifecycle-corpus: C1 and C6 in its workflow; an import gets its packet review by the policy's `import` row before the merge (M5: 0 of 6 today) | 120 |
+
+Criteria and units: 1 and 3 by units 5 to 7 and 9; 2 and 4 by 2, 5, 6 and 10; 5 by the criteria of unit 1's
+`request_merge`, for the other two repositories with units 11, 18 and 19; 6 by 1, 6 and 10, for the other two
+repositories with 18 and 19; 7 by 8; 8 by 4 and 9; 9 by 15; 10 by 12; 11 by 17; 12 by 11 and 16.
 
 ## 5. Undo
 
-Every unit is one pull request and is undone by its revert, with these notes. work@34 is additive (plan: 34 changes,
+Every unit is one pull request and is undone by its revert, with these notes. work@34 is additive (plan: 35 changes,
 breaking none); the engine installs no lower version, so its undo is the tools not using it. The train service stops
-with `systemctl disable --now`; while it is stopped the paths of F1 merge as before (kept until unit 17). A workflow
-change is undone by its revert; the rulesets by the saved file of `github/apply --undo-dir`. Past unit 17 the old
+with `systemctl disable --now`; while it is stopped the paths of F1 merge as before (the gate's loop until
+unit 11 removes the bypass it needs, the unit path's own merge until unit 7). A workflow
+change is undone by its revert; the rulesets by the saved file of `github/apply --undo-dir`. Past unit 16 the old
 loop returns only by reverting it. If the drill shows that no identity the owner accepts can push a checked candidate,
 unit 5 lands mode `up_to_date` only, a moved base keeps today's re-level through `ap gate merge`, and the design
 returns to its owner with the drill's record. If queued seconds grow past the check's time at the target rate, the
@@ -423,8 +448,8 @@ next step is two candidates checked at once (the second built on the first), not
 1. The typed acceptance of the schema proposal (work@34) before unit 1's pull request is made ready, in the form of
    the skill ontology-engineering; the proposal is in the Lead's closing report.
 2. The owner's word for each High act of the execution wave, asked by the execution Lead at the act: the drill's
-   scratch ruleset (unit 3), the workflow changes (4, 8, 9), the train service on the host (7), the rulesets (11), the
-   rollback rehearsal (15). The schema install is `ap deliver`'s and needs none.
+   scratch ruleset (unit 3), the workflow changes (4, 8, 9), the train service on the host (6), the rulesets (11), the
+   rollback rehearsal (17). The schema install is `ap deliver`'s and needs none.
 3. The review of the Admin bypass on 2026-12-22: this design's answer is to remove it with unit 11.
 4. Whether the Lead's App gets `contents: write` (and `workflows: write` for a pull request that changes a
    workflow), a change in the App's settings in the browser: only if the drill shows the push must be the App's.
@@ -446,8 +471,10 @@ next step is two candidates checked at once (the second built on the first), not
 5. The moment between `permit_landing` and the landing is not zero: a hold set in those milliseconds lands.
 6. The shard estimate of C2, whether four compiles cost more runner minutes than they save wall time, and whether
    the weekly run and the exemptions of C1 keep the caches warm.
-7. Unit 6 touches `crates/ap/src/unit/drive.rs`, the most guarded file of the pipeline that builds this design: the
-   wave uses the old path for its own units until unit 7 has merged one of them.
+7. Unit 7 touches `crates/ap/src/unit/drive.rs`, the most guarded file of the pipeline that builds this design: the
+   wave's units merge by the old path until unit 6 has landed a real merge through the train.
+8. The worker's order was attacked twice and repaired twice; its tests (I4 to I6) are where a third fault would show.
+   The page of unit 5 names each event order of section 8 as a test.
 
 ## 8. The attack of revision 1 and its answers
 
@@ -469,3 +496,20 @@ revision 2 does:
 | 11 | Criteria 6, 9 and 10 reached by no unit; runs and jobs summed twice; superseded could not change (major) | `sql_merge_flow` by repository with re-levels, `sql_ci_flow` with run or job and the superseded head by a join, installs of the three repositories, unit 16, unit 12 on installed (2.2, 2.4, 2.7) |
 | 12 | Units missed files, a second schema version, an App permission; small guardrails (major) | Section 4 and the unit pages; one schema version; section 6 point 4; the trunk is declared once, a close takes its own outcomes, the queue orders by key within a second |
 | 13 | Facts: the push runs, 28 test binaries, the branch prefixes; text types; the review of another pull request (minor) | Section 0 corrected; required texts are nonempty; the review's pull request is a criterion; the proposal form goes to the user (section 6 point 1) |
+
+Round 2, the same reviewer, `<task>/design-review/a2.md`; verdict repair. Of round 1's findings it judged 1 dropped,
+2, 3, 5, 7, 8, 9, 10 and 13 repaired, and 4, 6, 11 and 12 open in part. Its new findings and what revision 3 does:
+
+| # | Finding (tag) | Answer |
+| --- | --- | --- |
+| 1 | A merge of the head outside the train before the permit left the trunk held; the store closed landed any commit, with any check; a landing was lost when another commit followed; a head could land twice (blocking) | A never-permitted merge closes base_moved; landed needs a passed check and, for a machine merge, the candidate; the landing is looked for on the line from base to tip; a landed head is refused again, and a head the tip holds is refused (2.2, 2.3; PROOF M2) |
+| 2 | The one acceptance function asked the train for a checked merge that cannot exist yet; `ap deliver accepts` did not fit `install-etc.sh`; a break-glass machine merge at the tip could not install (blocking) | The tree test is the one function; the checked merge is asked only after the landing, by deliver and the script; the command takes a clone; a break-glass tip waits for the next merge, as a differing tree does today (2.4) |
+| 3 | Four files of the no-test set are read by tests (blocking) | The set is narrowed to what round 2 verified; every other README runs the job (C3) |
+| 4 | Marking a draft ready twice contradicted the aggregate's rule (blocking) | Ready always runs the jobs (C4) |
+| 5 | The unit path was switched before the train ran on the host (blocking) | Units 6 and 7 swapped |
+| 6 | Merges of the other two repositories were never marked installed; no unit for them; a review without recorded families passed (blocking) | Marking at every run, with or without an install object; units 18 and 19; both families required, and `ap review start` records the author's (2.2, 2.4, section 4) |
+| 7 | The train's functions unsorted; `sql_waste` counted a run and its jobs; unit 1's files (blocking) | Sorted; a run of the hosting service counts once (PROOF M7b); section 4 names the files |
+| 8 | Two merges could share a candidate; a restart could build another (major) | The trailer, the recorded branch name, no signature, the comparison at a restart (2.3) |
+| 9 | The weekly run met the caches' seven days; one cache key for four shards; a run without a base (major) | Every fifth day; a key a shard; no base runs the job (C1, C3) |
+| 10 | The start did not read review and unit; the request missed two of `merge_unit`'s criteria; `lead-review` stayed green after a refusal (major) | Both read at the start; the two criteria mirrored; failure posted on a close that did not land (2.2, 2.3) |
+| 11 | The rollback before the last install; the deliver start too late; the fallback after unit 11; who withdraws (minor) | Unit order; the start in unit 5; section 5; the requester or the Lead (PROOF M5) |

@@ -1,20 +1,24 @@
-# Proof of the candidate work@34 on the engine (2026-12-09, synthetic data only), revision 2
+# Proof of the candidate work@34 on the engine (2026-12-09, synthetic data only), revision 3
 
 Revision 2 answers the attack `design-review/a1.md` (verdict repair): the trunk's `active_merge` written by the start,
 `permit_landing` before a landing, a close that stands alone, the Lead's grants with a criterion for the train, an
 approval only from the Lead, the review's pull request and family, the trunk declared once. Its counterexamples are
 cases below: a stage that approves its own overlap, a review of another pull request, a review revoked and a hold set
-while the check runs, a close with an outcome that is no close, a second declare.
+while the check runs, a close with an outcome that is no close, a second declare. Revision 3 answers round 2
+(`a2.md`): a merge keeps the outcome pending until it closes; landed needs a passed check and, for a machine merge, the
+recorded candidate; a landed head is refused again; the start reads the review and the unit; both review families are
+required; the requester or the Lead withdraws; an install is marked with or without an install object; `sql_waste`
+counts a run of the hosting service once.
 
 Candidate: `make_v34.py v33.json v34.json merge_queue.sql merge_flow.sql ci_flow.sql write_set_overlap.sql` (v33 =
-lifecycle-platform 41c8d019 `ontology/work.schema.json`, sha256 56ea63e4). v34 sha256 9ef5b952.
+lifecycle-platform 41c8d019 `ontology/work.schema.json`, sha256 56ea63e4). v34 sha256 1cf33fbf.
 - `ont schema check v34.json`: clean, checked against academy_memory, academy_read, work; pin version 34.
-- `ont --sql-store store schema plan v34.json`: breaking no, uncovered 0, 34 changes, plan_sha256 e117553b (`plan-v34.md`).
+- `ont --sql-store store schema plan v34.json`: breaking no, uncovered 0, 35 changes, plan_sha256 18283f22 (`plan-v34.md`).
 - `run_proof.py` builds a scratch store from nothing (v33 installed by file, then v34 through its plan; `roles.json` admits
   lead, measure, deliver, dispatch and train for uid:0), seeds a synthetic request, intent and accepting packet reviews,
   and applies each case with `ont --sql-store store --now <t> action apply` under the role that would apply it. The store
   is a directory of the task directory, outside Git; nothing here reads or writes the host's store.
-- Not proven here: `mark_merge_installed` (it needs an install of an indexed installed file), the rows of
+- Not proven here: `mark_merge_installed` with an install object (it needs an indexed installed file), the rows of
   `sql_write_set_overlap` (no open unit is seeded; its form passed the engine at check and at run) and the worker of
   `ap merge` (code of unit 5).
 
@@ -30,6 +34,7 @@ M1 the trunk, the queue and the refusals of a request (roles lead, dispatch)
     request_merge (lead): REFUSED submission_criteria ["merge_open"]
     request_merge (lead): REFUSED submission_criteria ["review_not_accepting"]
     request_merge (lead): REFUSED submission_criteria ["review_not_accepting"]
+    request_merge (lead): REFUSED submission_criteria ["review_same_family"]
     request_merge (lead): REFUSED submission_criteria ["review_same_family"]
     request_merge (dispatch): REFUSED submission_criteria ["approval_not_the_leads"]
     request_merge (dispatch): applied
@@ -49,8 +54,11 @@ M2 one merge holds the trunk; the order of the requests; only the train starts; 
     close_merge (train): REFUSED submission_criteria ["outcome_not_a_close"]
     permit_landing (train): REFUSED submission_criteria ["parameters_differ"]
     permit_landing (train): applied
-    close_merge (train): REFUSED submission_criteria ["landed_needs_commit"]
+    close_merge (train): REFUSED submission_criteria ["landed_needs_check", "landed_not_the_candidate", "landed_needs_commit"]
+    close_merge (train): REFUSED submission_criteria ["landed_not_the_candidate"]
+    close_merge (train): REFUSED submission_criteria ["landed_needs_check"]
     close_merge (train): applied
+    request_merge (lead): REFUSED submission_criteria ["already_landed"]
     trunk.tip is the merged commit, active_merge cleared: True True
     start_merge (train): REFUSED submission_criteria ["base_moved"]
     start_merge (train): applied
@@ -85,6 +93,7 @@ M5 a second trunk: a hold on the intent, a withdrawal, a sync after a merge outs
     declare_trunk (lead): applied
     request_merge (lead): REFUSED submission_criteria ["unit_held"]
     request_merge (dispatch): applied
+    withdraw_merge (dispatch): REFUSED submission_criteria ["not_the_requester"]
     withdraw_merge (dispatch): applied
     sync_trunk (train): applied
     trunk 2 tip is the synced commit: True
@@ -101,10 +110,17 @@ M7 checks of the hosting service as check_run on the host github (role measure);
     record_check_run (measure): applied
     record_check_run (measure): applied
 
+M7b a landed merge is marked installed, with and without an install object (role deliver)
+
+    mark_merge_installed (deliver): REFUSED submission_criteria ["merge_not_landed"]
+    mark_merge_installed (deliver): applied
+    mark_merge_installed (deliver): REFUSED submission_criteria ["merge_not_landed"]
+    fn sql_waste checks_by_host (a run of the hosting service once, its job not added): [{"count": 2, "key": "github", "measure": "checks_by_host", "seconds": 855}, {"count": 1, "key": "unknown", "measure": "checks_by_host", "seconds": 456}]
+
 M8 the flow as functions
 
-    fn sql_merge_queue: [{"merge": "act-rq-c81211706e0379114dbaf07f075d726b", "mode": "machine_merge", "pull_request": 21, "queued_at": "2026-12-09T12:30:10Z", "status": "started", "trunk": "synthetic/race:main"}, {"merge": "act-rq-5e1e021ea23880857ccc5497bc3595ad", "mode": "", "pull_request": 20, "queued_at": "2026-12-09T12:30:10Z", "status": "queued", "trunk": "synthetic/race:main"}]
-    fn sql_merge_flow: [{"count": 1, "key": "success", "measure": "check_seconds", "seconds": 400}, {"count": 1, "key": "not_installed", "measure": "install_seconds", "seconds": 0}, {"count": 1, "key": "check_failed/machine_merge", "measure": "merges", "seconds": 420}, {"count": 1, "key": "held/machine_merge", "measure": "merges", "seconds": 420}, {"count": 1, "key": "landed/machine_merge", "measure": "merges", "seconds": 420}, {"count": 1, "key": "needs_approval/none", "measure": "merges", "seconds": 0}, {"count": 1, "key": "review_missing/machine_merge", "measure": "merges", "seconds": 420}, {"count": 1, "key": "withdrawn/none", "measure": "merges", "seconds": 0}, {"count": 1, "key": "none", "measure": "overlap", "seconds": 0}, {"count": 1, "key": "landed", "measure": "queued_seconds", "seconds": 60}, {"count": 1, "key": "landed", "measure": "relevels", "seconds": 0}]
+    fn sql_merge_queue: [{"merge": "act-rq-d5c990a963765b9485379dd5e4436c07", "mode": "machine_merge", "pull_request": 20, "queued_at": "2026-12-09T12:30:10Z", "status": "started", "trunk": "synthetic/race:main"}, {"merge": "act-rq-a3f1a30791f40e5f900b9e39bbfb91ba", "mode": "", "pull_request": 21, "queued_at": "2026-12-09T12:30:10Z", "status": "queued", "trunk": "synthetic/race:main"}]
+    fn sql_merge_flow: [{"count": 1, "key": "success", "measure": "check_seconds", "seconds": 400}, {"count": 1, "key": "within_15_min", "measure": "install_seconds", "seconds": 120}, {"count": 1, "key": "check_failed/machine_merge", "measure": "merges", "seconds": 420}, {"count": 1, "key": "held/machine_merge", "measure": "merges", "seconds": 420}, {"count": 1, "key": "landed/machine_merge", "measure": "merges", "seconds": 420}, {"count": 1, "key": "needs_approval/none", "measure": "merges", "seconds": 0}, {"count": 1, "key": "review_missing/machine_merge", "measure": "merges", "seconds": 420}, {"count": 1, "key": "withdrawn/none", "measure": "merges", "seconds": 0}, {"count": 1, "key": "none", "measure": "overlap", "seconds": 0}, {"count": 1, "key": "landed", "measure": "queued_seconds", "seconds": 60}, {"count": 1, "key": "landed", "measure": "relevels", "seconds": 0}]
     fn sql_merge_flow (repository synthetic/other): [{"count": 1, "key": "withdrawn/none", "measure": "merges", "seconds": 0}, {"count": 0, "key": "landed", "measure": "queued_seconds", "seconds": 0}, {"count": 0, "key": "landed", "measure": "relevels", "seconds": 0}]
     fn sql_ci_flow: [{"count": 2, "key": "pull_request/success", "measure": "check_seconds", "seconds": 855}, {"count": 1, "key": "rust/test", "measure": "job_seconds", "seconds": 416}, {"count": 1, "key": "landed_head", "measure": "pull_request_seconds", "seconds": 430}, {"count": 1, "key": "superseded", "measure": "pull_request_seconds", "seconds": 425}]
     fn sql_merge_flow (role dispatch): "REFUSED not_granted"
