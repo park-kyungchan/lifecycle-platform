@@ -717,6 +717,9 @@ fn is_ancestor(s: &mut impl System, wt: &str, ancestor: &str, descendant: &str) 
     )
     .is_ok_and(|r| r.success)
 }
+/// How often and how far apart the merge loop reads a pushed head back before it carries (R2).
+const HEAD_SEEN_TRIES: u32 = 20;
+const HEAD_SEEN_PAUSE: Duration = Duration::from_secs(3);
 /// Deterministic re-level + carry-forward + required-check gate + merge loop (`specs/ap/gate.md`).
 pub fn execute_merge(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
     let q = merge_request(r)?;
@@ -938,6 +941,21 @@ pub fn execute_merge(s: &mut impl System, r: &Value) -> Result<(Value, u8), Fail
                 answer["head"] = json!(current_head);
                 round_obj["head_after"] = json!(current_head);
                 round_obj["releveled"] = json!(true);
+                // GitHub names a pushed head some seconds after the push; the carry reads the pull
+                // request's head and refuses `review_head_differs` before then (R2).
+                let mut reads = 0;
+                loop {
+                    reads += 1;
+                    let seen = read_pr(s, &q.repository, q.number)
+                        .is_ok_and(|p| p["headRefOid"].as_str() == Some(current_head.as_str()));
+                    if seen || reads > HEAD_SEEN_TRIES {
+                        break;
+                    }
+                    s.pause(HEAD_SEEN_PAUSE);
+                }
+                if reads > 1 {
+                    round_obj["head_reads"] = json!(reads);
+                }
 
                 let mut carry_req = json!({
                     "kind": "packet",

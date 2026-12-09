@@ -1072,6 +1072,10 @@ mod merge_loop {
         cross_repo: bool,
         /// The status read fails (HTTP 502) this many times before it answers.
         status_read_failures: usize,
+        /// After a push, `gh pr view` names the head before it this many more times.
+        head_lag: usize,
+        lag_left: Option<usize>,
+        seen_head: String,
         merge_calls: Vec<Vec<String>>,
         base: Instant,
         clock: Duration,
@@ -1117,6 +1121,9 @@ mod merge_loop {
                 )]),
                 cross_repo: false,
                 status_read_failures: 0,
+                head_lag: 0,
+                lag_left: None,
+                seen_head: initial_head.to_owned(),
                 merge_calls: vec![],
                 base: Instant::now(),
                 clock: Duration::ZERO,
@@ -1234,7 +1241,17 @@ mod merge_loop {
             }
             if program == "gh" {
                 if argv.starts_with(&["pr".into(), "view".into()]) {
-                    let head_oid = self.fixture.remote_head(self.head_branch);
+                    let mut head_oid = self.fixture.remote_head(self.head_branch);
+                    if head_oid != self.seen_head {
+                        let left = self.lag_left.get_or_insert(self.head_lag);
+                        if *left > 0 {
+                            *left -= 1;
+                            head_oid = self.seen_head.clone();
+                        } else {
+                            self.seen_head = head_oid.clone();
+                            self.lag_left = None;
+                        }
+                    }
                     return Ok(Self::ok_json(json!({
                         "state": "OPEN",
                         "baseRefName": "main",
@@ -1569,6 +1586,37 @@ mod merge_loop {
         assert_eq!(rounds.len(), 1);
         assert_eq!(rounds[0]["releveled"], false);
         assert_eq!(rounds[0]["outcome"], "merge_failed");
+    }
+
+    // spec: specs/ap/gate.md#R2
+    #[test]
+    fn merge_waits_for_github_to_name_the_pushed_head_before_it_carries() {
+        let fx = BareFixture::new("head-lag");
+        let h1 = fx.commit_on("feat/pr", "a.txt", "base a\npr change\n", "pr change");
+        fx.commit_on("main", "b.txt", "base b\nmain move\n", "main move");
+        let mut fake = MergeFake::new(
+            &fx,
+            "feat/pr",
+            &h1,
+            vec!["SUCCESS"],
+            vec![MergeAction::Succeed],
+        );
+        // GitHub still names H1 for two reads after the re-level push (seen live on PR #542).
+        fake.head_lag = 2;
+        let req = json!({
+            "repository": "o/r",
+            "pull_request": 7,
+            "head": h1,
+            "remote": fx.remote_str(),
+            "scratch_dir": fx.scratch_str(),
+        });
+        let (ans, code) = execute_merge(&mut fake, &req).unwrap();
+        assert_eq!((ans["end"].as_str(), code), (Some("merged"), 0), "{ans}");
+        let round = &ans["rounds"][0];
+        assert_eq!(round["releveled"], true, "{ans}");
+        assert_eq!(round["head_reads"], 3, "{ans}");
+        assert_eq!(round["carried_review"]["outcome"], "carried", "{ans}");
+        assert!(fake.clock >= Duration::from_secs(6), "{ans}");
     }
 
     // spec: specs/ap/gate.md#R4
