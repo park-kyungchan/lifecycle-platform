@@ -3429,3 +3429,353 @@ fn orchestrator_files_and_service_enforce_0600_mode() {
     let svc = fs::read_to_string(repo_root.join("deploy/ap-orchestrate.service")).unwrap();
     assert!(svc.contains("UMask=0077"));
 }
+
+// spec: specs/ap/orchestrate.md#R6
+// spec: specs/ap/orchestrate.md#R8
+#[test]
+fn outbox_utf8_mid_character_eof_fragment_tolerated_by_status_and_tick() {
+    let dir = TempDir::new("eof-utf8-reappend");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(store_rule("urgent-notify", "finding_urgent", None))
+        .unwrap();
+    let baseline_state = fs::read(dir.path().join("state.json")).unwrap();
+
+    // Seed state.json with n1 pending for f-1 containing multi-byte UTF-8 Korean text,
+    // and outbox.jsonl with that line cut 1 byte into '디' (no trailing newline).
+    let summary_ko = "디스크 가득 참";
+    let pending_n1 = OutboxEntry {
+        id: "n1".to_owned(),
+        at: "2026-12-08T10:00:00Z".to_owned(),
+        rule: "urgent-notify".to_owned(),
+        event: "finding-urgent:f-1".to_owned(),
+        text: format!("[urgent] f-1 (incident/watch:host): {summary_ko}"),
+    };
+    let mut st: DurableState =
+        serde_json::from_slice(&fs::read(dir.path().join("state.json")).unwrap()).unwrap();
+    st.outbox_seq = 1;
+    st.outbox_pending = vec![pending_n1.clone()];
+    st.notified.insert(
+        "f-1".to_owned(),
+        BTreeMap::from([("urgent-notify".to_owned(), "urgent".to_owned())]),
+    );
+    fs::write(
+        dir.path().join("state.json"),
+        serde_json::to_vec_pretty(&st).unwrap(),
+    )
+    .unwrap();
+
+    let full_bytes = serde_json::to_vec(&pending_n1).unwrap();
+    let ko_first = "디".as_bytes();
+    let cut_pos = full_bytes
+        .windows(ko_first.len())
+        .position(|w| w == ko_first)
+        .unwrap();
+    let fragment = &full_bytes[..cut_pos + 1];
+    assert!(
+        std::str::from_utf8(fragment).is_err(),
+        "fragment must end mid-UTF-8 character"
+    );
+    let outbox_path = dir.path().join("outbox.jsonl");
+    fs::write(&outbox_path, fragment).unwrap();
+
+    // status_at before re-append must tolerate the mid-UTF-8 EOF fragment.
+    let pre_status = orch.status_at(utc_secs(2026, 12, 8, 10)).unwrap();
+    assert!(pre_status.outbox_recent.is_empty());
+
+    // Tick 2 re-appends n1 after a `\n`, leaving the mid-UTF-8 crash fragment on line 1.
+    let mut fake = FakeOnt::default();
+    fake.push_ok(json!({
+        "status": "ok",
+        "result": {
+            "basis": {"qualified": true},
+            "objects": [finding_obj("f-1", "urgent", "incident", "watch:host", summary_ko, "2026-12-08T09:55:00Z")],
+            "continuation": null
+        }
+    }));
+    let r2 = orch
+        .tick_with(&mut fake, utc_secs(2026, 12, 8, 10))
+        .unwrap();
+    assert!(!r2.idle);
+    assert!(
+        !r2.executions.iter().any(|e| e.status == "effect_failed"),
+        "unexpected effect_failed: {:?}",
+        r2.executions
+    );
+
+    // status_at succeeds with the non-last mid-UTF-8 crash fragment present and returns n1.
+    let status = orch.status_at(utc_secs(2026, 12, 8, 11)).unwrap();
+    assert_eq!(status.outbox_recent.len(), 1);
+    assert_eq!(status.outbox_recent[0].id, "n1");
+    assert!(status.outbox_recent[0].text.contains(summary_ko));
+
+    // Next tick with a new urgent finding f-2 delivers n2 cleanly without outbox_corrupt.
+    fake.push_ok(json!({
+        "status": "ok",
+        "result": {
+            "basis": {"qualified": true},
+            "objects": [
+                finding_obj("f-1", "urgent", "incident", "watch:host", summary_ko, "2026-12-08T09:55:00Z"),
+                finding_obj("f-2", "urgent", "incident", "watch:host", "oom", "2026-12-08T10:05:00Z")
+            ],
+            "continuation": null
+        }
+    }));
+    let r3 = orch
+        .tick_with(&mut fake, utc_secs(2026, 12, 8, 11))
+        .unwrap();
+    assert_eq!(r3.rules_fired, 1);
+    assert!(
+        !r3.executions.iter().any(|e| e.status == "effect_failed"),
+        "unexpected effect_failed on tick 3: {:?}",
+        r3.executions
+    );
+    let st3: DurableState =
+        serde_json::from_slice(&fs::read(dir.path().join("state.json")).unwrap()).unwrap();
+    assert!(st3.outbox_pending.is_empty());
+
+    let status_after = orch.status_at(utc_secs(2026, 12, 8, 12)).unwrap();
+    assert_eq!(status_after.outbox_recent.len(), 2);
+    assert_eq!(status_after.outbox_recent[0].id, "n2");
+    assert_eq!(status_after.outbox_recent[1].id, "n1");
+
+    // Rolled-back state.json still scans max_outbox_seq_in_file across the mid-UTF-8 fragment
+    // and raises outbox_seq above n2 -> n3.
+    fs::write(dir.path().join("state.json"), baseline_state).unwrap();
+    fake.push_ok(json!({
+        "status": "ok",
+        "result": {
+            "basis": {"qualified": true},
+            "objects": [finding_obj("f-3", "urgent", "incident", "watch:host", "cpu", "2026-12-08T12:05:00Z")],
+            "continuation": null
+        }
+    }));
+    let r4 = orch
+        .tick_with(&mut fake, utc_secs(2026, 12, 8, 13))
+        .unwrap();
+    assert_eq!(r4.rules_fired, 1);
+    let st4: DurableState =
+        serde_json::from_slice(&fs::read(dir.path().join("state.json")).unwrap()).unwrap();
+    assert_eq!(st4.outbox_seq, 3);
+    let status_rollback = orch.status_at(utc_secs(2026, 12, 8, 14)).unwrap();
+    assert_eq!(status_rollback.outbox_recent.len(), 3);
+    assert_eq!(status_rollback.outbox_recent[0].id, "n3");
+
+    // Non-EOF invalid UTF-8 inside a terminated JSON line still fails as outbox_corrupt.
+    let mut corrupt_line =
+        b"{\"id\":\"n9\",\"at\":\"2026-12-08T10:00:00Z\",\"rule\":\"r\",\"event\":\"e\",\"text\":\""
+            .to_vec();
+    corrupt_line.push(ko_first[0]);
+    corrupt_line.extend_from_slice(b"\"}\n");
+    fs::write(&outbox_path, corrupt_line).unwrap();
+    let err = orch.status_at(utc_secs(2026, 12, 8, 14)).unwrap_err();
+    assert_eq!(err.code, "outbox_corrupt");
+}
+
+// spec: specs/ap/orchestrate.md#R6
+// spec: specs/ap/orchestrate.md#R8
+// spec: specs/ap/orchestrate.md#R10
+#[test]
+fn cooldown_skipped_recorded_once_and_status_counts_survive_rule_runs_cap() {
+    // Part A: Cooldown rule fires once on f-1, then 300 ticks with f-2 and f-3 open inside
+    // cooldown -> cooldown_skipped recorded once per (rule, event), state.json not rewritten on
+    // idle cooldown ticks, and status shows fired >= 1 with last_fired_at set.
+    let dir = TempDir::new("cooldown-300-ticks");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    let mut cd_rule = store_rule("urgent-notify", "finding_urgent", None);
+    cd_rule.cooldown_seconds = 86_400;
+    orch.upsert_rule(cd_rule).unwrap();
+
+    let t0 = utc_secs(2026, 12, 8, 0);
+    let mut fake = FakeOnt::default();
+    fake.push_ok(json!({
+        "status": "ok",
+        "result": {
+            "basis": {"qualified": true},
+            "objects": [finding_obj("f-1", "urgent", "incident", "watch:host", "first", "2026-12-08T00:00:00Z")],
+            "continuation": null
+        }
+    }));
+    let r0 = orch.tick_with(&mut fake, t0).unwrap();
+    assert_eq!(r0.rules_fired, 1);
+
+    let open_three = json!({
+        "status": "ok",
+        "result": {
+            "basis": {"qualified": true},
+            "objects": [
+                finding_obj("f-1", "urgent", "incident", "watch:host", "first", "2026-12-08T00:00:00Z"),
+                finding_obj("f-2", "urgent", "incident", "watch:host", "second", "2026-12-08T00:01:00Z"),
+                finding_obj("f-3", "urgent", "incident", "watch:host", "third", "2026-12-08T00:02:00Z")
+            ],
+            "continuation": null
+        }
+    });
+    fake.push_ok(open_three.clone());
+    let r1 = orch
+        .tick_with(&mut fake, t0 + Duration::from_secs(60))
+        .unwrap();
+    assert_eq!(r1.cooldown_skipped, 2);
+    assert_eq!(r1.executions.len(), 2);
+    let state_after_first_skip = fs::read(dir.path().join("state.json")).unwrap();
+
+    for i in 2..=301 {
+        fake.push_ok(open_three.clone());
+        let ri = orch
+            .tick_with(&mut fake, t0 + Duration::from_secs(60 * i))
+            .unwrap();
+        assert!(ri.idle, "cooldown repeat tick {i} must be idle");
+        assert_eq!(ri.cooldown_skipped, 0);
+        assert!(ri.executions.is_empty());
+        assert_eq!(
+            fs::read(dir.path().join("state.json")).unwrap(),
+            state_after_first_skip,
+            "state.json must not be rewritten on idle cooldown tick {i}"
+        );
+    }
+
+    let st_after_300 = orch.status_at(t0 + Duration::from_secs(60 * 301)).unwrap();
+    assert!(st_after_300.rule_runs["urgent-notify"].fired >= 1);
+    assert_eq!(st_after_300.rule_runs["urgent-notify"].fired, 1);
+    assert_eq!(
+        st_after_300.rule_runs["urgent-notify"]
+            .last_fired_at
+            .as_deref(),
+        Some("2026-12-08T00:00:00Z")
+    );
+
+    // Part B: Evicting urgent-notify's "fired" record from the 500-entry rule_runs cap must not
+    // erase fired or last_fired_at in status.
+    orch.upsert_rule(store_rule("noise-rule", "noise_ev", None))
+        .unwrap();
+    for batch in 0..2 {
+        for i in 1..=255 {
+            let n = batch * 255 + i;
+            orch.emit_event(
+                &EmitRequest {
+                    id: Some(format!("noise-{n:03}")),
+                    event_kind: "noise_ev".to_owned(),
+                    session: None,
+                    signal_kind: None,
+                    payload: json!({"text": format!("noise-{n:03}")}),
+                },
+                t0 + Duration::from_secs(20_000 + u64::try_from(n).unwrap()),
+            )
+            .unwrap();
+        }
+        fake.push_ok(open_three.clone());
+        orch.tick_with(
+            &mut fake,
+            t0 + Duration::from_secs(21_000 + u64::try_from(batch).unwrap()),
+        )
+        .unwrap();
+    }
+    let state_evicted: DurableState =
+        serde_json::from_slice(&fs::read(dir.path().join("state.json")).unwrap()).unwrap();
+    assert_eq!(state_evicted.rule_runs.len(), 500);
+    assert!(
+        !state_evicted
+            .rule_runs
+            .iter()
+            .any(|e| e.rule == "urgent-notify" && e.status == "fired"),
+        "test precondition: urgent-notify fired record must be evicted from rule_runs"
+    );
+    let st_evicted = orch.status_at(t0 + Duration::from_secs(22_000)).unwrap();
+    assert_eq!(st_evicted.rule_runs["urgent-notify"].fired, 1);
+    assert_eq!(
+        st_evicted.rule_runs["urgent-notify"]
+            .last_fired_at
+            .as_deref(),
+        Some("2026-12-08T00:00:00Z")
+    );
+
+    // Part C: Legacy not_executed-once check must not depend on the capped rule_runs log either.
+    let dir_leg = TempDir::new("legacy-not-exec-evict");
+    let orch_leg = Orchestrator::with_store(dir_leg.path(), "/fake/sql-store");
+    let mut leg_state = DurableState::default();
+    leg_state.rules.insert(
+        "legacy-urgent".to_owned(),
+        AutomationRule {
+            name: "legacy-urgent".to_owned(),
+            event_kind: "finding_urgent".to_owned(),
+            condition: RuleCondition {
+                always: true,
+                ..Default::default()
+            },
+            effect_action: "legacy_page".to_owned(),
+            fallback_action: None,
+            enabled: true,
+            cooldown_seconds: 0,
+            last_fired_at: None,
+            max_retries: None,
+        },
+    );
+    leg_state.rules.insert(
+        "noise-rule".to_owned(),
+        store_rule("noise-rule", "noise_ev", None),
+    );
+    fs::write(
+        dir_leg.path().join("state.json"),
+        serde_json::to_vec_pretty(&leg_state).unwrap(),
+    )
+    .unwrap();
+
+    let one_urgent = json!({
+        "status": "ok",
+        "result": {
+            "basis": {"qualified": true},
+            "objects": [finding_obj("f-1", "urgent", "note", "d", "legacy", "2026-12-08T00:00:00Z")],
+            "continuation": null
+        }
+    });
+    let mut fake_leg = FakeOnt::default();
+    fake_leg.push_ok(one_urgent.clone());
+    let rl1 = orch_leg.tick_with(&mut fake_leg, t0).unwrap();
+    assert_eq!(rl1.executions.len(), 1);
+    assert_eq!(rl1.executions[0].status, "not_executed");
+
+    for batch in 0..2 {
+        for i in 1..=255 {
+            let n = batch * 255 + i;
+            orch_leg
+                .emit_event(
+                    &EmitRequest {
+                        id: Some(format!("leg-noise-{n:03}")),
+                        event_kind: "noise_ev".to_owned(),
+                        session: None,
+                        signal_kind: None,
+                        payload: json!({"text": format!("msg-{n:03}")}),
+                    },
+                    t0 + Duration::from_secs(100 + u64::try_from(n).unwrap()),
+                )
+                .unwrap();
+        }
+        fake_leg.push_ok(one_urgent.clone());
+        orch_leg
+            .tick_with(
+                &mut fake_leg,
+                t0 + Duration::from_secs(1_000 + u64::try_from(batch).unwrap()),
+            )
+            .unwrap();
+    }
+    let state_leg_bytes = fs::read(dir_leg.path().join("state.json")).unwrap();
+    let state_leg: DurableState = serde_json::from_slice(&state_leg_bytes).unwrap();
+    assert_eq!(state_leg.rule_runs.len(), 500);
+    assert!(
+        !state_leg
+            .rule_runs
+            .iter()
+            .any(|e| e.rule == "legacy-urgent"),
+        "test precondition: legacy-urgent not_executed record must be evicted from rule_runs"
+    );
+
+    fake_leg.push_ok(one_urgent);
+    let rl_after = orch_leg
+        .tick_with(&mut fake_leg, t0 + Duration::from_secs(2_000))
+        .unwrap();
+    assert!(rl_after.idle);
+    assert!(rl_after.executions.is_empty());
+    assert_eq!(
+        fs::read(dir_leg.path().join("state.json")).unwrap(),
+        state_leg_bytes
+    );
+}

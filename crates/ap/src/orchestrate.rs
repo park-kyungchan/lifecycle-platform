@@ -312,6 +312,18 @@ pub struct DurableState {
     /// Per-event set of rule names already resolved while sibling rules are still retrying.
     #[serde(default)]
     pub event_rule_done: BTreeMap<String, BTreeSet<String>>,
+    /// Cumulative per-rule firing counters (`fired` count and ISO-8601 `last_fired_at`), kept
+    /// independently of the capped `rule_runs` log (`specs/ap/orchestrate.md` R8).
+    #[serde(default)]
+    pub rule_stats: BTreeMap<String, RuleRunSummary>,
+    /// `(event_id -> set of rule names)` for which `cooldown_skipped` has already been recorded
+    /// in the rule's current cooldown window (`specs/ap/orchestrate.md` R6).
+    #[serde(default)]
+    pub cooldown_skipped_events: BTreeMap<String, BTreeSet<String>>,
+    /// `(event_id -> set of rule names)` for which legacy `not_executed` has already been
+    /// recorded (`specs/ap/orchestrate.md` R6).
+    #[serde(default)]
+    pub not_executed_events: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Default for DurableState {
@@ -333,6 +345,9 @@ impl Default for DurableState {
             outbox_delivery_failed: false,
             effect_retries: BTreeMap::new(),
             event_rule_done: BTreeMap::new(),
+            rule_stats: BTreeMap::new(),
+            cooldown_skipped_events: BTreeMap::new(),
+            not_executed_events: BTreeMap::new(),
         }
     }
 }
@@ -1291,23 +1306,24 @@ impl Orchestrator {
         if !path.exists() {
             return Ok(Vec::new());
         }
-        let text = fs::read_to_string(&path)
+        let bytes = fs::read(&path)
             .map_err(|_| OrchestrateError::new("io_error", "outbox", "cannot read outbox.jsonl"))?;
-        parse_outbox_text(&text)
+        parse_outbox_bytes(&bytes)
     }
 
     fn max_outbox_seq_in_file(&self) -> u64 {
         let path = self.outbox_path();
-        let Ok(text) = fs::read_to_string(&path) else {
+        let Ok(bytes) = fs::read(&path) else {
             return 0;
         };
-        text.lines()
+        bytes
+            .split(|&b| b == b'\n')
             .filter_map(|line| {
-                let trimmed = line.trim();
+                let trimmed = line.trim_ascii();
                 if trimmed.is_empty() {
                     return None;
                 }
-                let entry = serde_json::from_str::<OutboxEntry>(trimmed).ok()?;
+                let entry = serde_json::from_slice::<OutboxEntry>(trimmed).ok()?;
                 parse_outbox_seq_id(&entry.id)
             })
             .max()
@@ -1573,6 +1589,18 @@ impl Orchestrator {
                     if state.notified.len() != before_len {
                         state_dirty = true;
                     }
+                    if retain_open_urgent_event_markers(
+                        &mut state.cooldown_skipped_events,
+                        &open_urgent_keys,
+                    ) {
+                        state_dirty = true;
+                    }
+                    if retain_open_urgent_event_markers(
+                        &mut state.not_executed_events,
+                        &open_urgent_keys,
+                    ) {
+                        state_dirty = true;
+                    }
                     for f in findings {
                         let ev = InboxEvent {
                             id: format!("finding-urgent:{}", f.key),
@@ -1609,6 +1637,12 @@ impl Orchestrator {
 
         // 2. Poll weekly digest counts & oldest open act keys once per ISO week.
         if needs_weekly_digest {
+            if retain_current_digest_markers(&mut state.cooldown_skipped_events, &current_week) {
+                state_dirty = true;
+            }
+            if retain_current_digest_markers(&mut state.not_executed_events, &current_week) {
+                state_dirty = true;
+            }
             match fetch_weekly_digest(sys, &self.store_dir) {
                 Ok((counts, oldest_act)) => {
                     if state.failing_conditions.remove("weekly_digest").is_some() {
@@ -1738,6 +1772,8 @@ impl Orchestrator {
                 state.inbox[idx].processed = true;
                 state.effect_retries.remove(&event.id);
                 state.event_rule_done.remove(&event.id);
+                state.cooldown_skipped_events.remove(&event.id);
+                state.not_executed_events.remove(&event.id);
             }
             state_dirty = true;
         }
@@ -1854,28 +1890,27 @@ impl Orchestrator {
 
         let mut rule_runs: BTreeMap<String, RuleRunSummary> = state
             .rules
-            .keys()
-            .map(|name| {
+            .iter()
+            .map(|(name, rule)| {
+                let stats = state.rule_stats.get(name);
+                let fired = stats.map_or(0, |s| s.fired);
+                let last_fired_at = stats.and_then(|s| s.last_fired_at.clone()).or_else(|| {
+                    rule.last_fired_at
+                        .map(|ep| stamp(UNIX_EPOCH + Duration::from_secs(ep)))
+                });
                 (
                     name.clone(),
                     RuleRunSummary {
-                        fired: 0,
-                        last_fired_at: None,
+                        fired,
+                        last_fired_at,
                     },
                 )
             })
             .collect();
-        for exec in &state.rule_runs {
-            if exec.status == "fired" {
-                let summary = rule_runs
-                    .entry(exec.rule.clone())
-                    .or_insert(RuleRunSummary {
-                        fired: 0,
-                        last_fired_at: None,
-                    });
-                summary.fired += 1;
-                summary.last_fired_at = Some(exec.at.clone());
-            }
+        for (name, stats) in &state.rule_stats {
+            rule_runs
+                .entry(name.clone())
+                .or_insert_with(|| stats.clone());
         }
 
         let cutoff = now_epoch(now).saturating_sub(86_400);
@@ -2086,35 +2121,52 @@ fn evaluate_rules_for_event(
             && rule.cooldown_seconds > 0
             && epoch < last.saturating_add(rule.cooldown_seconds)
         {
-            let exec = RuleExecution {
-                event_id: event.id.clone(),
-                rule: rule.name.clone(),
-                status: "cooldown_skipped".to_owned(),
-                action: rule.effect_action.clone(),
-                at: ts.to_owned(),
-            };
-            counters.cooldown_skipped += 1;
-            push_rule_run(state, exec.clone());
-            counters.executions.push(exec);
-            any_recorded = true;
-            state_mutated = true;
-            if syn_kind.is_none() {
+            let already_recorded = state
+                .cooldown_skipped_events
+                .get(&event.id)
+                .is_some_and(|rules| rules.contains(&rule.name));
+            if !already_recorded {
                 state
-                    .event_rule_done
+                    .cooldown_skipped_events
                     .entry(event.id.clone())
                     .or_default()
                     .insert(rule.name.clone());
+                let exec = RuleExecution {
+                    event_id: event.id.clone(),
+                    rule: rule.name.clone(),
+                    status: "cooldown_skipped".to_owned(),
+                    action: rule.effect_action.clone(),
+                    at: ts.to_owned(),
+                };
+                counters.cooldown_skipped += 1;
+                push_rule_run(state, exec.clone());
+                counters.executions.push(exec);
+                any_recorded = true;
+                state_mutated = true;
+                if syn_kind.is_none() {
+                    state
+                        .event_rule_done
+                        .entry(event.id.clone())
+                        .or_default()
+                        .insert(rule.name.clone());
+                }
             }
             continue;
         }
 
         // Legacy free-string effects stay readable in `state.json` but never execute;
-        // record once per `(rule, event)` so synthetic events do not grow `rule_runs` forever.
+        // record once per `(rule, event)` independently of the capped `rule_runs` log.
         if rule.effect_action != "notify:local" {
-            let already_recorded = state.rule_runs.iter().any(|e| {
-                e.rule == rule.name && e.event_id == event.id && e.status == "not_executed"
-            });
+            let already_recorded = state
+                .not_executed_events
+                .get(&event.id)
+                .is_some_and(|rules| rules.contains(&rule.name));
             if !already_recorded {
+                state
+                    .not_executed_events
+                    .entry(event.id.clone())
+                    .or_default()
+                    .insert(rule.name.clone());
                 let exec = RuleExecution {
                     event_id: event.id.clone(),
                     rule: rule.name.clone(),
@@ -2126,13 +2178,13 @@ fn evaluate_rules_for_event(
                 counters.executions.push(exec);
                 any_recorded = true;
                 state_mutated = true;
-            }
-            if syn_kind.is_none() {
-                state
-                    .event_rule_done
-                    .entry(event.id.clone())
-                    .or_default()
-                    .insert(rule.name.clone());
+                if syn_kind.is_none() {
+                    state
+                        .event_rule_done
+                        .entry(event.id.clone())
+                        .or_default()
+                        .insert(rule.name.clone());
+                }
             }
             continue;
         }
@@ -2275,6 +2327,16 @@ fn evaluate_rules_for_event(
         if let Some(r_mut) = state.rules.get_mut(&rule_name) {
             r_mut.last_fired_at = Some(epoch);
         }
+        let stats = state
+            .rule_stats
+            .entry(rule.name.clone())
+            .or_insert(RuleRunSummary {
+                fired: 0,
+                last_fired_at: None,
+            });
+        stats.fired += 1;
+        stats.last_fired_at = Some(ts.to_owned());
+        prune_rule_from_event_map(&mut state.cooldown_skipped_events, &rule.name);
         match syn_kind {
             Some(SyntheticKind::FindingUrgent(key)) => {
                 state
@@ -2344,21 +2406,94 @@ fn prune_notified_rules(state: &mut DurableState) -> bool {
         }
         !rules_set.is_empty()
     });
+    if retain_active_event_rule_markers(&mut state.cooldown_skipped_events, &state.rules, false) {
+        changed = true;
+    }
+    if retain_active_event_rule_markers(&mut state.not_executed_events, &state.rules, true) {
+        changed = true;
+    }
     changed
 }
 
-fn parse_outbox_text(text: &str) -> Result<Vec<OutboxEntry>, OrchestrateError> {
+fn prune_rule_from_event_map(map: &mut BTreeMap<String, BTreeSet<String>>, rule_name: &str) {
+    map.retain(|_, rules_set| {
+        rules_set.remove(rule_name);
+        !rules_set.is_empty()
+    });
+}
+
+fn retain_open_urgent_event_markers(
+    map: &mut BTreeMap<String, BTreeSet<String>>,
+    open_keys: &BTreeSet<String>,
+) -> bool {
+    let before = map.len();
+    map.retain(
+        |event_id, _| match event_id.strip_prefix("finding-urgent:") {
+            Some(key) => open_keys.contains(key),
+            None => true,
+        },
+    );
+    map.len() != before
+}
+
+fn retain_current_digest_markers(
+    map: &mut BTreeMap<String, BTreeSet<String>>,
+    current_week: &str,
+) -> bool {
+    let before = map.len();
+    map.retain(|event_id, _| match event_id.strip_prefix("digest:") {
+        Some(week) => week == current_week,
+        None => true,
+    });
+    map.len() != before
+}
+
+fn retain_active_event_rule_markers(
+    map: &mut BTreeMap<String, BTreeSet<String>>,
+    rules: &BTreeMap<String, AutomationRule>,
+    require_legacy: bool,
+) -> bool {
+    let mut changed = false;
+    map.retain(|event_id, rules_set| {
+        let before = rules_set.len();
+        rules_set.retain(|rule_name| {
+            let Some(rule) = rules.get(rule_name) else {
+                return false;
+            };
+            if !rule.enabled {
+                return false;
+            }
+            if require_legacy && rule.effect_action == "notify:local" {
+                return false;
+            }
+            if event_id.starts_with("finding-urgent:") {
+                rule.event_kind == "finding_urgent"
+            } else if event_id.starts_with("digest:") {
+                rule.event_kind == "weekly_digest"
+            } else {
+                true
+            }
+        });
+        if rules_set.len() != before {
+            changed = true;
+        }
+        !rules_set.is_empty()
+    });
+    changed
+}
+
+fn parse_outbox_bytes(bytes: &[u8]) -> Result<Vec<OutboxEntry>, OrchestrateError> {
     let mut entries = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
+    for line in bytes.split(|&b| b == b'\n') {
+        let trimmed = line.trim_ascii();
         if trimmed.is_empty() {
             continue;
         }
-        match serde_json::from_str::<OutboxEntry>(trimmed) {
+        match serde_json::from_slice::<OutboxEntry>(trimmed) {
             Ok(entry) => entries.push(entry),
-            // Any EOF-truncated line is a crash fragment wherever it sits (including a non-last
-            // fragment after a subsequent append adds `\n`); every other parse error stays
-            // `outbox_corrupt`.
+            // Any EOF-truncated line (including one cut inside a multi-byte UTF-8 character)
+            // is a crash fragment wherever it sits (including a non-last fragment after a
+            // subsequent append adds `\n`); every other parse error stays `outbox_corrupt`.
             Err(err) if err.is_eof() => {}
             Err(_) => {
                 return Err(OrchestrateError::new(
