@@ -1,6 +1,6 @@
 ---
 name: egress-tunnel
-description: Use when the user wants the browser on their own PC to leave the internet through this host's public address (해외 IP, 프록시, SOCKS, 터널): choose the direction, open one loopback SOCKS tunnel over the tailnet, prove the exit address from the PC, give the browser flags, and close it.
+description: PC browser exiting via this host's public IP (해외 IP, 프록시, SOCKS, 터널): one loopback SOCKS tunnel over the tailnet, exit check from the PC, browser flags, close.
 ---
 
 # Egress tunnel

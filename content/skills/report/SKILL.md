@@ -1,49 +1,33 @@
 ---
 name: report
-description: The form of every message to the user in any CLI: a board, cards, decisions and footnotes, in Korean prose that keeps every term, name, command and value in English, with concrete definitions and no metaphor.
+description: The form of messages to the user: Korean prose keeping English terms; board, cards, decisions and footnotes for status, approvals and design reports; short answers stay short.
 ---
 
 # Report
 
-Apply this to every message addressed to the user, in any CLI and any role. Everything that is not a message to the user is in English only (`/root/.agents/AGENTS.md` section 7).
+Apply this to messages addressed to the user, in any CLI and any role: the full form of section 2 to status updates, approvals and design reports; every other message, a short answer above all, follows section 4, with sections 1 and 3 still applying; a format the user or the Lead asks for comes first. Everything that is not a message to the user is in English only (`/root/.agents/AGENTS.md` section 7).
 
 ## 1. Language
 
 - Korean prose. Every term, name, command, path and value keeps its original English form (`worktree`, `ruleset`, `concurrency group`) and is never translated. No Chinese or Japanese characters.
 - A term new to the user is defined concretely at its first use, in a footnote (section 2): what it is, what it consists of, what it does, and an example from this host (a path, a command or a value). The user is learning: recognizing a term is not understanding it. A term already defined in this conversation is not defined again.
-- No metaphor and no analogy.
+- Concrete, not figurative: explain with this host's paths, commands and values instead of a metaphor or an analogy.
 
 ## 2. The form
 
 The first sentence names the exact thing the message is about (the file, repository, command or value you took the user's words to mean), so that one word of the user can correct it; an answer to a question starts with the answer. The next sentence names the read or measurement you start now, with its source: reversible work never waits for an answer, and a question decides only what follows it. Then the parts, in this order; a part with nothing in it is left out:
 
-1. **Board**: one box, one line per item the user asked for or must know: a state mark, the item in a few words, its result or state in one line. Marks: `✔` done, `▶` running (time so far / limit), `?` waiting for the user (`← 결정`), `✖` failed or stopped, `◐` partly done. A measure, when there is one, is a line of the board with its value, source and time.
-2. **Cards**: one per question of the user, in the user's order. `Q` the question in one line, in the user's terms; `A` the answer first, in one or two lines; then `→ 근거` (path:line, command or record, with its time) and `→ 다음` (what happens next). A diagram or a table goes inside the card it serves.
-3. **Decisions**: one line each: `?` the question, `권장:` the recommendation with its reason in a few words, `대안:` the other choices.
-4. **Footnotes**: a term new to the user gets a mark (`¹`) at its first use and a line below a rule (`───`) with the definition of section 1. No definition inside the text.
+1. **Board**: one box, one line per item the user asked for or must know: a state mark, the item in a few words, its result or state in one line. Marks: `✔` done, `▶` running (time so far / limit), `?` waiting for the user (`← 결정`), `✖` failed or stopped, `◐` partly done, `·` not started. A measure, when there is one, is a line of the board with its value, source and time.
+2. **Chain**: when items wait on each other (intent → unit → review → merge → deploy, or a pull request on another), a tree below the board, one line per item: its mark, the item, `← <item>` naming what it waits on. The first unfinished item shows where the work stands.
+3. **Cards**: one per question of the user, in the user's order. `Q` the question in one line, in the user's terms; `A` the answer first, in one or two lines; then `→ 근거` (path:line, command or record, with its time) and `→ 다음` (what happens next). A diagram or a table goes inside the card it serves.
+4. **Decisions**: one line each: `?` the question, `권장:` the recommendation with its reason in a few words, `대안:` the other choices.
+5. **Footnotes**: a term new to the user gets a mark (`¹`) at its first use and a line below a rule (`───`) with the definition of section 1. No definition inside the text.
 
 A progress message's board shows what changed, what is not done or not verified, and what you decided and why, each with its evidence in a card or a line.
 
-Sample (invented values):
+The reader sees a monospace terminal: keep a line within 80 columns; a Hangul character takes two columns, so align by display width, not by character count; inside a box use box-drawing and the marks, never a Markdown table; one blank line between parts.
 
-```text
-pull request 하나와 review 하나에 대한 보고입니다.
-┌─ 상황판 ──────────────────────────────── 10:30Z ─┐
-│ ✔ 설치 확인      installed = merged (checksum 3개)   │
-│ ▶ unit review    실행 12분째 / 90                    │
-│ ? host 밖 사본    방식 선택 대기 ← 결정               │
-└───────────────────────────────────────────────────┘
-
-Q  빠진 평가 대상이 있나?
-A  있음: blocking¹ 5건. 모두 intent의 criteria에 넣음.
-   → 근거  ap status <intent key> (10:15Z)
-   → 다음  reviewer가 각 건을 유지·변경·제거로 판정
-
-결정
- ? host 밖 사본    권장: private GitHub repo (기존 방식과 같음)   대안: 다른 저장소 복사
-───
-¹ blocking: 고치지 않으면 다음 단계로 갈 수 없는 지적
-```
+A sample of every part (invented values): [references/board-sample.md](references/board-sample.md); read it before the first full report of a session.
 
 ## 3. Values and evidence
 
