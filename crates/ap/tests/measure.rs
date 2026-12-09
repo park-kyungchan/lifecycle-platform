@@ -97,6 +97,7 @@ impl Fake {
             env: vec![
                 ("HOME".into(), dir.path("home")),
                 ("AP_DOOR_LOG".into(), dir.path("door.jsonl")),
+                ("AP_CHECKS_LOG".into(), dir.path("checks.jsonl")),
             ],
             objects: BTreeMap::new(),
             requests: BTreeMap::new(),
@@ -154,6 +155,13 @@ impl Fake {
         self.objects
             .iter()
             .filter(|((k, _), _)| k == "run")
+            .map(|((_, key), f)| (key.clone(), f.clone()))
+            .collect()
+    }
+    fn check_runs(&self) -> Vec<(String, Value)> {
+        self.objects
+            .iter()
+            .filter(|((k, _), _)| k == "check_run")
             .map(|((_, key), f)| (key.clone(), f.clone()))
             .collect()
     }
@@ -269,6 +277,13 @@ impl Fake {
         let key = match action.as_str() {
             "record_session" => {
                 assert!(p["started_at"].as_str() <= p["ended_at"].as_str());
+                if let Some(es) = p.get("end_state") {
+                    let s = es.as_str().expect("end_state string");
+                    assert!(s.len() <= 40, "end_state max_bytes: {s}");
+                }
+                if let Some(ds) = p.get("duration_seconds") {
+                    assert!(ds.as_i64().is_some(), "duration_seconds int: {ds}");
+                }
                 self.made += 1;
                 let key = format!("act-made-{}", self.made);
                 let mut f = p.clone();
@@ -276,6 +291,43 @@ impl Fake {
                 f["state"] = json!("session");
                 f["measured_at"] = json!(now);
                 self.put("run", &key, f);
+                key
+            }
+            "record_check_run" => {
+                let cmd = p["command"].as_str().expect("command string");
+                assert!(
+                    !cmd.is_empty() && cmd.len() <= 400,
+                    "command nonempty <=400: {cmd:?}"
+                );
+                assert!(p["duration_seconds"].as_i64().is_some(), "{p}");
+                assert!(p["started_at"].as_str().is_some(), "{p}");
+                assert!(p["ended_at"].as_str().is_some(), "{p}");
+                if let Some(ec) = p.get("exit_code") {
+                    assert!(ec.as_i64().is_some(), "exit_code int: {ec}");
+                }
+                if let Some(lw) = p.get("lock_wait_seconds") {
+                    assert!(lw.as_i64().is_some(), "lock_wait_seconds int: {lw}");
+                }
+                if let Some(r) = p.get("reason") {
+                    let s = r.as_str().expect("reason string");
+                    assert!(s.len() <= 100, "reason max_bytes: {s}");
+                }
+                if let Some(rb) = p.get("reported_by") {
+                    let s = rb.as_str().expect("reported_by string");
+                    assert!(s.len() <= 40, "reported_by max_bytes: {s}");
+                }
+                if let Some(h) = p.get("host").and_then(|v| v["native_key"].as_str())
+                    && !self.objects.contains_key(&("host".into(), h.to_owned()))
+                {
+                    return reply(&json!({
+                        "status": "refused",
+                        "code": "submission_criteria",
+                        "failed": ["unknown_host"]
+                    }));
+                }
+                self.made += 1;
+                let key = format!("act-check-{}", self.made);
+                self.put("check_run", &key, p.clone());
                 key
             }
             "extend_session" | "measure_run" => {
@@ -323,12 +375,12 @@ impl Fake {
             }
             other => panic!("action {other}"),
         };
-        let kind = if action == "record_measurement" {
-            "measurement"
-        } else {
-            "run"
+        let kind = match action.as_str() {
+            "record_measurement" => "measurement",
+            "record_check_run" => "check_run",
+            _ => "run",
         };
-        let edits = json!([{"change": if action == "record_session" || kind == "measurement" { "initial" } else { "update" }, "id": oid(kind, &key)}]);
+        let edits = json!([{"change": if matches!(action.as_str(), "record_session" | "record_measurement" | "record_check_run") { "initial" } else { "update" }, "id": oid(kind, &key)}]);
         self.requests.insert(rid, (p, edits.clone()));
         self.ok(json!({"outcome": "applied", "edits": edits}))
     }
@@ -2833,6 +2885,7 @@ fn engine_a_pass_measures_a_stage_run_and_cost_answers_from_it() {
             .env("PATH", &path)
             .env("HOME", bed.dir.path("home"))
             .env("AP_DOOR_LOG", bed.dir.path("door.jsonl"))
+            .env("AP_CHECKS_LOG", bed.dir.path("checks.jsonl"))
             .output()
             .unwrap();
         (
@@ -3047,6 +3100,7 @@ fn engine_the_kpi_pass_records_once_a_day_and_flow_and_share_answer() {
             .env("PATH", &path)
             .env("HOME", bed.dir.path("home"))
             .env("AP_DOOR_LOG", bed.dir.path("door.jsonl"))
+            .env("AP_CHECKS_LOG", bed.dir.path("checks.jsonl"))
             .output()
             .unwrap();
         (
@@ -3526,13 +3580,14 @@ fn multi_runtime_and_pages_run_json_are_measured_directly() {
         }),
     );
 
-    // 5. Still-running stage and academy dir under pages/ -> neither measured nor recorded.
+    // 5. Still-running stage (within MAX_TIMEOUT of f.wall = 2026-11-20T12:00:00Z) and academy dir
+    //    under pages/ -> neither measured nor recorded.
     write_stage(
         "pages/u-live/1.amend.json.run.json",
         json!({
             "role": "writer", "runtime": "agy", "model": "gemini-4-neon-high",
             "session": "agy-running", "cwd": elsewhere,
-            "start": "2026-11-18T12:30:00Z", "end": null, "state": "running",
+            "start": "2026-11-20T11:30:00Z", "end": null, "state": "running",
             "tokens": {"input": 1000, "output": 100, "cache_read": 0, "cache_creation": 0}
         }),
     );
@@ -3575,6 +3630,8 @@ fn multi_runtime_and_pages_run_json_are_measured_directly() {
     assert_eq!(writer["uses"], oid("account", "b"));
     assert_eq!(writer["input_tokens"], 80_000);
     assert_eq!(writer["output_tokens"], 4_000);
+    assert_eq!(writer["end_state"], "ok");
+    assert_eq!(writer["duration_seconds"], 300);
     assert_eq!(day(&writer, "2026-11-18")["messages"], 3);
     assert_eq!(day(&writer, "2026-11-18")["usd_micros"], 140_000);
 
@@ -3873,6 +3930,8 @@ fn a_malformed_measure_policy_warns_on_stderr_and_continues() {
         ])
         .env("PATH", path_env)
         .env("AP_POLICY_FILE", &bad_policy)
+        .env("AP_DOOR_LOG", bed.dir.path("door.jsonl"))
+        .env("AP_CHECKS_LOG", bed.dir.path("checks.jsonl"))
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -3891,4 +3950,692 @@ fn a_malformed_measure_policy_warns_on_stderr_and_continues() {
     );
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["failed"], json!({}));
+}
+
+// spec: specs/ap/measure.md#R5
+// spec: specs/ap/measure.md#R6
+#[test]
+fn r5_r6_stage_record_sets_end_state_and_duration_seconds() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    let elsewhere = bed.dir.path("elsewhere");
+    let work = bed.work("task-a");
+    let write_stage = |rel: &str, body: Value| -> String {
+        let path = bed.dir.at(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, body.to_string()).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+
+    // Completed stage with start and end -> end_state and duration_seconds both set.
+    let timed_out = write_stage(
+        "units/u-to/1.implementer.md.run.json",
+        json!({
+            "role": "implementer", "runtime": "claude", "model": OPUS,
+            "session": "s-to", "cwd": elsewhere,
+            "start": "2026-11-18T10:00:00Z", "end": "2026-11-18T10:15:30Z",
+            "state": "timeout", "tokens": {}
+        }),
+    );
+    bed.file(
+        "accounts/claude-a/projects/p/s-to.jsonl",
+        &[msg("s-to", "2026-11-18T10:05:00Z", &elsewhere, "m-to-1")],
+        "2026-11-18T10:15:31Z",
+    );
+
+    // Completed stage with no `end` -> end_state set, duration_seconds absent.
+    let no_end = write_stage(
+        "units/u-noend/1.fixer.md.run.json",
+        json!({
+            "role": "fixer", "runtime": "claude", "model": OPUS,
+            "session": "s-noend", "cwd": elsewhere,
+            "start": "2026-11-18T11:00:00Z", "end": null,
+            "state": "killed", "tokens": {}
+        }),
+    );
+    bed.file(
+        "accounts/claude-a/projects/p/s-noend.jsonl",
+        &[msg("s-noend", "2026-11-18T11:02:00Z", &elsewhere, "m-ne-1")],
+        "2026-11-18T11:05:00Z",
+    );
+
+    // Plain session without a stage record -> neither end_state nor duration_seconds.
+    bed.file(
+        "accounts/claude-a/projects/p/s-plain.jsonl",
+        &[msg("s-plain", "2026-11-18T12:00:00Z", &work, "m-pl-1")],
+        "2026-11-18T12:00:01Z",
+    );
+
+    let line = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(line["runs"]["recorded"], 3);
+
+    let r_to = f.run_of("record", &timed_out);
+    assert_eq!(r_to["end_state"], "timeout");
+    assert_eq!(r_to["duration_seconds"], 930);
+
+    let r_ne = f.run_of("record", &no_end);
+    assert_eq!(r_ne["end_state"], "killed");
+    assert!(
+        r_ne.get("duration_seconds").is_none(),
+        "no end -> no duration_seconds: {r_ne}"
+    );
+
+    let r_pl = f.run_of("session", "s-plain");
+    assert!(
+        r_pl.get("end_state").is_none() && r_pl.get("duration_seconds").is_none(),
+        "session without stage record gets neither: {r_pl}"
+    );
+}
+
+// spec: specs/ap/measure.md#R3
+// spec: specs/ap/measure.md#R5
+// spec: specs/ap/measure.md#R6
+#[test]
+fn r5_r6_running_stage_held_back_until_end_or_max_timeout_bound() {
+    let bed = Bed::new();
+    let elsewhere = bed.dir.path("elsewhere");
+    let write_stage = |rel: &str, body: Value| -> String {
+        let path = bed.dir.at(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, body.to_string()).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+
+    // Part A: Running Claude stage with no store run, and messages both BEFORE and AFTER its start.
+    // Neither message may be recorded or reassigned while running before MAX_TIMEOUT.
+    let live_rec = write_stage(
+        "units/u-live/1.implementer.md.run.json",
+        json!({
+            "role": "implementer", "runtime": "claude", "model": OPUS,
+            "session": "s-live", "cwd": elsewhere,
+            "start": "2026-11-19T10:00:00Z", "end": null, "state": "running", "tokens": {}
+        }),
+    );
+    bed.file(
+        "accounts/claude-a/projects/p/s-live.jsonl",
+        &[
+            msg("s-live", "2026-11-19T09:55:00Z", &elsewhere, "m-before"),
+            msg("s-live", "2026-11-19T10:05:00Z", &elsewhere, "m-after"),
+        ],
+        "2026-11-19T10:05:01Z",
+    );
+
+    // Part B: Existing store run found by its record while still running -> measured as before.
+    let stored_rec = write_stage(
+        "units/u-stored/1.implementer.md.run.json",
+        json!({
+            "role": "implementer", "runtime": "claude", "model": OPUS,
+            "session": "s-stored", "cwd": elsewhere,
+            "start": "2026-11-19T10:00:00Z", "end": null, "state": "running", "tokens": {}
+        }),
+    );
+    bed.file(
+        "accounts/claude-a/projects/p/s-stored.jsonl",
+        &[msg("s-stored", "2026-11-19T10:02:00Z", &elsewhere, "m-st-1")],
+        "2026-11-19T10:02:01Z",
+    );
+
+    // Part C: Completed stage + running stage on the same session: message before running stage's
+    // start goes to completed stage; message after running stage's start is held back (never
+    // reassigned to completed stage or Key::Session).
+    let prev_rec = write_stage(
+        "units/u-pair/1.implementer.md.run.json",
+        json!({
+            "role": "implementer", "runtime": "claude", "model": OPUS,
+            "session": "s-pair", "cwd": elsewhere,
+            "start": "2026-11-19T08:00:00Z", "end": "2026-11-19T08:30:00Z",
+            "state": "ok", "tokens": {}
+        }),
+    );
+    let next_rec = write_stage(
+        "units/u-pair/2.fixer.md.run.json",
+        json!({
+            "role": "fixer", "runtime": "claude", "model": OPUS,
+            "session": "s-pair", "cwd": elsewhere,
+            "start": "2026-11-19T10:00:00Z", "end": null,
+            "state": "running", "tokens": {}
+        }),
+    );
+    bed.file(
+        "accounts/claude-a/projects/p/s-pair.jsonl",
+        &[
+            msg("s-pair", "2026-11-19T08:15:00Z", &elsewhere, "m-p1"),
+            msg("s-pair", "2026-11-19T10:15:00Z", &elsewhere, "m-p2"),
+        ],
+        "2026-11-19T10:15:01Z",
+    );
+
+    // Part D: Running stages of all runtimes (agy, codex, transcript-less claude) started at
+    // 2026-11-19T10:00:00Z to test the 86,400 s (MAX_TIMEOUT) orphan bound.
+    let agy_orphan = write_stage(
+        "units/u-agy-orph/1.implementer.md.run.json",
+        json!({
+            "role": "implementer", "runtime": "agy", "model": "gemini-4-neon-high",
+            "account": "/root/.agy-accounts/a", "session": "s-agy-orph", "cwd": elsewhere,
+            "start": "2026-11-19T10:00:00Z", "end": null, "state": "running", "turns": 2,
+            "tokens": {"input": 10_000, "output": 1_000, "cache_read": 0, "cache_creation": 0}
+        }),
+    );
+    let codex_orphan = write_stage(
+        "units/u-codex-orph/1.verifier.md.run.json",
+        json!({
+            "role": "verifier", "runtime": "codex", "model": "gpt-6.2-sol",
+            "account": "/root/.codex-accounts/a", "session": "s-codex-orph", "cwd": elsewhere,
+            "start": "2026-11-19T10:00:00Z", "end": null, "state": "running", "turns": 1,
+            "tokens": {"input": 10_000, "output": 1_000, "cache_read": 0, "cache_creation": 0}
+        }),
+    );
+    let claude_no_jsonl_orphan = write_stage(
+        "units/u-cl-orph/1.writer.md.run.json",
+        json!({
+            "role": "writer", "runtime": "claude", "model": OPUS,
+            "account": "/root/.claude-a", "session": "s-cl-orph", "cwd": elsewhere,
+            "start": "2026-11-19T10:00:00Z", "end": null, "state": "running", "turns": 1,
+            "tokens": {"input": 10_000, "output": 1_000, "cache_read": 0, "cache_creation": 0}
+        }),
+    );
+
+    let mut f = Fake::new(&bed.dir);
+    f.put(
+        "run",
+        "run-stored-live",
+        json!({
+            "role": "implementer", "runtime": "claude", "model": OPUS,
+            "status": "running", "started_at": "2026-11-19T10:00:00Z",
+            "record": stored_rec, "session": "s-stored"
+        }),
+    );
+
+    // 1 second before MAX_TIMEOUT (86,399 s after 2026-11-19T10:00:00Z): running stages without
+    // a store run stay held back; the existing store run is measured; the completed stage is recorded.
+    f.wall = epoch("2026-11-20T09:59:59Z");
+    let p1 = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(p1["runs"]["recorded"], 1, "only prev_rec recorded: {p1}");
+    assert_eq!(p1["runs"]["measured"], 2, "prev_rec + stored_rec: {p1}");
+    assert!(
+        f.runs()
+            .iter()
+            .all(|(_, r)| r["session"] != "s-live" && r["record"] != live_rec),
+        "running stage held back, never reassigned"
+    );
+    assert!(f.runs().iter().all(|(_, r)| r["record"] != next_rec));
+    assert!(f.runs().iter().all(|(_, r)| r["record"] != agy_orphan));
+    assert!(f.runs().iter().all(|(_, r)| r["record"] != codex_orphan));
+    assert!(
+        f.runs()
+            .iter()
+            .all(|(_, r)| r["record"] != claude_no_jsonl_orphan)
+    );
+    let r_stored = f.run_of("record", &stored_rec);
+    assert_eq!(days(&r_stored), [("2026-11-19".to_owned(), 1)]);
+    let r_prev = f.run_of("record", &prev_rec);
+    assert_eq!(days(&r_prev), [("2026-11-19".to_owned(), 1)]);
+    assert_eq!(r_prev["end_state"], "ok");
+    assert_eq!(r_prev["duration_seconds"], 1800);
+
+    // Now live_rec finishes before the bound -> next pass records it with end_state and
+    // duration_seconds and both its messages (before and after start).
+    write_stage(
+        "units/u-live/1.implementer.md.run.json",
+        json!({
+            "role": "implementer", "runtime": "claude", "model": OPUS,
+            "session": "s-live", "cwd": elsewhere,
+            "start": "2026-11-19T10:00:00Z", "end": "2026-11-19T10:20:00Z",
+            "state": "timeout", "tokens": {}
+        }),
+    );
+    let p2 = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(p2["runs"]["recorded"], 1, "live_rec now recorded: {p2}");
+    let r_live = f.run_of("record", &live_rec);
+    assert_eq!(r_live["end_state"], "timeout");
+    assert_eq!(r_live["duration_seconds"], 1200);
+    assert_eq!(days(&r_live), [("2026-11-19".to_owned(), 2)]);
+
+    // At exactly MAX_TIMEOUT (86,400 s after 2026-11-19T10:00:00Z): all four remaining running
+    // stages (next_rec Claude JSONL, agy, codex, transcript-less claude) are recorded as they
+    // stand, with NO end_state and NO duration_seconds, so their spend reaches cost.
+    f.wall = epoch("2026-11-20T10:00:00Z");
+    let p3 = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(
+        p3["runs"]["recorded"], 4,
+        "all four orphaned running stages recorded at bound: {p3}"
+    );
+    for rec in [
+        &next_rec,
+        &agy_orphan,
+        &codex_orphan,
+        &claude_no_jsonl_orphan,
+    ] {
+        let r = f.run_of("record", rec);
+        assert!(
+            r.get("end_state").is_none() && r.get("duration_seconds").is_none(),
+            "orphan at bound has no end_state or duration_seconds: {r}"
+        );
+        assert!(
+            !days(&r).is_empty(),
+            "orphan spend reached days for cost: {r}"
+        );
+    }
+}
+
+// spec: specs/ap/measure.md#R8
+// spec: specs/ap/measure.md#R20
+#[test]
+fn r20_checks_ingest_records_rounds_truncates_and_counts_refusals() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    for h in ["local", "pc", "cloud"] {
+        f.put("host", h, json!({"name": h}));
+    }
+
+    // 1. Absent checks log -> zero lines, no failure, exit 0.
+    let empty_line = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(
+        empty_line["checks"],
+        json!({"read": 0, "recorded": 0, "already_applied": 0, "unparsed": 0, "failed": 0})
+    );
+    assert_eq!(empty_line["failed"], json!({}));
+
+    // 2. Unreadable checks log (directory path fails std::fs::read even as root) -> zero lines, exit 0.
+    let dir_as_log = bed.dir.at("checks-is-dir");
+    std::fs::create_dir_all(&dir_as_log).unwrap();
+    f.env.retain(|(k, _)| k != "AP_CHECKS_LOG");
+    f.env.push((
+        "AP_CHECKS_LOG".into(),
+        dir_as_log.to_str().unwrap().to_owned(),
+    ));
+    let unreadable_line = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(
+        unreadable_line["checks"],
+        json!({"read": 0, "recorded": 0, "already_applied": 0, "unparsed": 0, "failed": 0})
+    );
+
+    // 3. Populated checks log covering all parsing, rounding, truncation, null/empty command, and refusal rules.
+    let checks_path = bed.dir.at("checks.jsonl");
+    f.env.retain(|(k, _)| k != "AP_CHECKS_LOG");
+    f.env.push((
+        "AP_CHECKS_LOG".into(),
+        checks_path.to_str().unwrap().to_owned(),
+    ));
+
+    // A >400-byte command with a 3-byte UTF-8 character straddling byte 400.
+    let multi = format!("{}{}", "a".repeat(395), "한".repeat(10));
+    let lines = [
+        // Before --since -> ignored (read, not applied, not unparsed).
+        json!({
+            "start": "2026-11-17T23:50:00Z", "end": "2026-11-17T23:59:59Z",
+            "seconds": 599.0, "host": "pc", "reason": null, "command": ["./check"],
+            "exit": 0, "lock_wait_seconds": null
+        })
+        .to_string(),
+        // Valid pc line: fractional seconds rounded (12.6 -> 13), null lock_wait/reason omitted.
+        json!({
+            "start": "2026-11-18T10:00:00Z", "end": "2026-11-18T10:00:13Z",
+            "seconds": 12.6, "host": "pc", "reason": null, "command": ["./check", "test"],
+            "exit": 0, "lock_wait_seconds": null, "dir": "/secret/path/should/not/appear"
+        })
+        .to_string(),
+        // Valid local line from stage: exit null omitted, lock_wait 4.5 -> 5, reason + reported_by kept.
+        json!({
+            "start": "2026-11-18T11:00:00Z", "end": "2026-11-18T11:00:30Z",
+            "seconds": 30.4, "host": "local", "reason": "door_refused",
+            "command": ["cargo", "test", "--locked"], "exit": null,
+            "lock_wait_seconds": 4.5, "reported_by": "stage"
+        })
+        .to_string(),
+        // Valid cloud line with >400-byte multi-byte UTF-8 command -> cut on char boundary.
+        json!({
+            "start": "2026-11-18T12:00:00Z", "end": "2026-11-18T12:01:00Z",
+            "seconds": 60.0, "host": "cloud", "reason": "pc_unreachable",
+            "command": ["./check", multi], "exit": 124, "lock_wait_seconds": 0.0
+        })
+        .to_string(),
+        // Unparseable JSON.
+        "not json at all".to_owned(),
+        // Missing `end`.
+        json!({"start": "2026-11-18T13:00:00Z", "seconds": 1.0, "host": "pc", "command": ["./check"]})
+            .to_string(),
+        // Missing `start`.
+        json!({"end": "2026-11-18T13:00:00Z", "seconds": 1.0, "host": "pc", "command": ["./check"]})
+            .to_string(),
+        // Null command -> unparsed (record_check_run requires nonempty_text), never fails pass.
+        json!({
+            "start": "2026-11-18T13:01:00Z", "end": "2026-11-18T13:01:05Z",
+            "seconds": 5.0, "host": "pc", "command": null, "exit": 0
+        })
+        .to_string(),
+        // Empty command array -> unparsed, never fails pass.
+        json!({
+            "start": "2026-11-18T13:02:00Z", "end": "2026-11-18T13:02:05Z",
+            "seconds": 5.0, "host": "pc", "command": [], "exit": 0
+        })
+        .to_string(),
+        // Undeclared host -> store refuses unknown_host; counted in checks.failed and failed.record_check_run (exit 3).
+        json!({
+            "start": "2026-11-18T14:00:00Z", "end": "2026-11-18T14:00:10Z",
+            "seconds": 10.0, "host": "mars", "reason": "pc_unreachable",
+            "command": ["./check", "lint"], "exit": 0
+        })
+        .to_string(),
+    ];
+    std::fs::write(&checks_path, format!("{}\n", lines.join("\n"))).unwrap();
+
+    let (line, status) = measure::run(&mut f, &bed.args("2026-11-18")).unwrap();
+    assert_eq!(status, 3, "refused check_run exits 3: {line}");
+    assert_eq!(
+        line["checks"],
+        json!({"read": 10, "recorded": 3, "already_applied": 0, "unparsed": 5, "failed": 1})
+    );
+    assert_eq!(line["failed"], json!({"record_check_run": 1}));
+    assert!(!line.to_string().contains("/secret/path"));
+    assert!(!line.to_string().contains("cargo test"));
+
+    let checks = f.check_runs();
+    assert_eq!(checks.len(), 3);
+    let by_host = |h: &str| -> Value {
+        checks
+            .iter()
+            .find(|(_, v)| v["host"] == oid("host", h))
+            .unwrap()
+            .1
+            .clone()
+    };
+    let pc = by_host("pc");
+    assert_eq!(pc["command"], "./check test");
+    assert_eq!(pc["duration_seconds"], 13);
+    assert_eq!(pc["exit_code"], 0);
+    assert_eq!(pc["started_at"], "2026-11-18T10:00:00Z");
+    assert_eq!(pc["ended_at"], "2026-11-18T10:00:13Z");
+    assert!(pc.get("lock_wait_seconds").is_none());
+    assert!(pc.get("reason").is_none());
+    assert!(pc.get("reported_by").is_none());
+
+    let local = by_host("local");
+    assert_eq!(local["command"], "cargo test --locked");
+    assert_eq!(local["duration_seconds"], 30);
+    assert_eq!(local["lock_wait_seconds"], 5);
+    assert!(local.get("exit_code").is_none(), "null exit -> absent");
+    assert_eq!(local["reason"], "door_refused");
+    assert_eq!(local["reported_by"], "stage");
+
+    let cloud = by_host("cloud");
+    let cmd = cloud["command"].as_str().unwrap();
+    assert!(cmd.len() <= 400 && cmd.len() >= 398, "len={}", cmd.len());
+    assert!(cmd.starts_with("./check aaaaa"));
+    assert_eq!(cloud["duration_seconds"], 60);
+    assert_eq!(cloud["lock_wait_seconds"], 0);
+    assert_eq!(cloud["exit_code"], 124);
+    assert_eq!(cloud["reason"], "pc_unreachable");
+
+    // Verify request_id is deterministic digest of the raw line.
+    let expected_rid = format!("measure-check-{}", &hex(&lines[1])[..32]);
+    assert!(
+        f.applies()
+            .iter()
+            .any(|(a, r)| a == "record_check_run" && r == &expected_rid)
+    );
+
+    // Once host `mars` is declared, a second pass retries the refused line and succeeds while
+    // already-applied lines answer `already_applied` (exit 0).
+    f.put("host", "mars", json!({"name": "mars"}));
+    let second = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(
+        second["checks"],
+        json!({"read": 10, "recorded": 1, "already_applied": 3, "unparsed": 5, "failed": 0})
+    );
+    assert_eq!(second["failed"], json!({}));
+
+    // Third pass is fully idempotent.
+    let third = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(
+        third["checks"],
+        json!({"read": 10, "recorded": 0, "already_applied": 4, "unparsed": 5, "failed": 0})
+    );
+}
+
+// spec: specs/ap/measure.md#R8
+// spec: specs/ap/measure.md#R20
+#[test]
+fn r20_checks_cursor_and_pre_effect_search_failure() {
+    let bed = Bed::new();
+    let checks_path = bed.dir.at("checks.jsonl");
+    let lines = [
+        // 08:59:59Z -> strictly before latest(10:00:00Z) - 1h (09:00:00Z): skipped.
+        json!({
+            "start": "2026-11-16T08:59:00Z", "end": "2026-11-16T08:59:59Z",
+            "seconds": 59.0, "host": "pc", "command": ["./check", "too-old"], "exit": 0
+        })
+        .to_string(),
+        // 09:00:00Z -> exact boundary of latest(10:00:00Z) - 1h: included when latest < since!
+        json!({
+            "start": "2026-11-16T08:59:30Z", "end": "2026-11-16T09:00:00Z",
+            "seconds": 30.0, "host": "pc", "command": ["./check", "at-cursor"], "exit": 0
+        })
+        .to_string(),
+        // 2026-11-18T01:00:00Z -> after --since (2026-11-18) even when latest is 2026-11-20T11:00:00Z.
+        json!({
+            "start": "2026-11-18T00:59:00Z", "end": "2026-11-18T01:00:00Z",
+            "seconds": 60.0, "host": "pc", "command": ["./check", "in-since"], "exit": 0
+        })
+        .to_string(),
+    ];
+    std::fs::write(&checks_path, format!("{}\n", lines.join("\n"))).unwrap();
+
+    // Case 1: latest check_run.ended_at (2026-11-16T10:00:00Z) - 1h < --since (2026-11-18).
+    let mut f1 = Fake::new(&bed.dir);
+    f1.put("host", "pc", json!({"name": "pc"}));
+    f1.put(
+        "check_run",
+        "chk-old",
+        json!({
+            "host": oid("host", "pc"), "command": "./check",
+            "duration_seconds": 10, "started_at": "2026-11-16T09:59:50Z",
+            "ended_at": "2026-11-16T10:00:00Z"
+        }),
+    );
+    let out1 = bed.pass(&mut f1, "2026-11-18");
+    assert_eq!(out1["checks"]["recorded"], 2, "09:00 and 11-18: {out1}");
+    let cmds1: Vec<String> = f1
+        .check_runs()
+        .into_iter()
+        .filter(|(k, _)| k != "chk-old")
+        .map(|(_, v)| v["command"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(cmds1, ["./check at-cursor", "./check in-since"]);
+
+    // Case 2: latest check_run.ended_at (2026-11-20T11:00:00Z) - 1h > --since (2026-11-18) ->
+    // cursor is --since, so only lines >= 2026-11-18T00:00:00Z are ingested.
+    let mut f2 = Fake::new(&bed.dir);
+    f2.put("host", "pc", json!({"name": "pc"}));
+    f2.put(
+        "check_run",
+        "chk-new",
+        json!({
+            "host": oid("host", "pc"), "command": "./check",
+            "duration_seconds": 10, "started_at": "2026-11-20T10:59:50Z",
+            "ended_at": "2026-11-20T11:00:00Z"
+        }),
+    );
+    let out2 = bed.pass(&mut f2, "2026-11-18");
+    assert_eq!(out2["checks"]["recorded"], 1, "only 11-18: {out2}");
+    let cmds2: Vec<String> = f2
+        .check_runs()
+        .into_iter()
+        .filter(|(k, _)| k != "chk-new")
+        .map(|(_, v)| v["command"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(cmds2, ["./check in-since"]);
+
+    // Case 3: check_run search fails before any effect -> exit 3, zero applies (even with a session ready).
+    let cwd = bed.work("task-a");
+    bed.file(
+        "accounts/claude-a/projects/p/s-pre.jsonl",
+        &[msg("s-pre", "2026-11-18T10:00:00Z", &cwd, "m-pre-1")],
+        "2026-11-18T10:00:01Z",
+    );
+    let mut f3 = Fake::new(&bed.dir);
+    f3.put("host", "pc", json!({"name": "pc"}));
+    f3.fail.push(("check_run", false, 1000, "spawn"));
+    let err = measure::run(&mut f3, &bed.args("2026-11-18")).unwrap_err();
+    assert_eq!(measure::exit_of(&err), 3);
+    assert!(
+        f3.applies().is_empty(),
+        "check_run read failure must precede every effect: {:?}",
+        f3.applies()
+    );
+}
+
+// Real-engine proof of work@33 waste ingest: stage record `end_state` + `duration_seconds` on
+// `record_session` and `checks.jsonl` ingest via `record_check_run`, read back through `ont fn sql_waste`.
+// spec: specs/ap/measure.md#R6
+// spec: specs/ap/measure.md#R8
+// spec: specs/ap/measure.md#R20
+#[test]
+#[ignore = "needs the engine in ONT_BIN as uid 0; ./check runs it"]
+fn engine_waste_ingest_and_sql_waste() {
+    let ont = PathBuf::from(std::env::var("ONT_BIN").expect("ONT_BIN names the engine"));
+    let bed = Bed::new();
+    let root = &bed.dir.0;
+    let ap = root.join("ap");
+    std::fs::copy(env!("CARGO_BIN_EXE_ap"), &ap).unwrap();
+    std::fs::set_permissions(&ap, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let schema: Value =
+        serde_json::from_str(include_str!("../../../ontology/work.schema.json")).unwrap();
+    std::fs::write(root.join("schema.json"), schema.to_string()).unwrap();
+    let store_dir = root.join("store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let store = store_dir.to_str().unwrap().to_owned();
+    let path = format!(
+        "{}:{}",
+        ont.parent().unwrap().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let ont_call = |args: &[&str], input: &str| -> Value {
+        let mut c = Command::new(&ont)
+            .arg("--store")
+            .arg(&store)
+            .args(args)
+            .env("PATH", &path)
+            .env_remove("ONT_ROLE")
+            .envs(roles_file::fn_role(args))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            c.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        }
+        let out = c.wait_with_output().unwrap();
+        serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)))
+    };
+    let installed = ont_call(
+        &[
+            "schema",
+            "install",
+            root.join("schema.json").to_str().unwrap(),
+        ],
+        "",
+    );
+    assert_eq!(installed["status"], "ok", "{installed}");
+    roles_file::put(&store_dir, &schema);
+
+    for (host, kind) in [("local", "vps"), ("pc", "pc"), ("cloud", "cloud")] {
+        let v = ont_call(
+            &["action", "apply"],
+            &json!({
+                "action_type": "declare_host",
+                "request_id": format!("decl-{host}"),
+                "role": "lead",
+                "parameters": {"host": oid("host", host), "kind": kind}
+            })
+            .to_string(),
+        );
+        assert_eq!(v["status"], "ok", "{host}: {v}");
+    }
+
+    // Completed timeout stage record without a store run (e.g. ad-hoc `ap run`).
+    let elsewhere = bed.dir.path("elsewhere");
+    let rec_path = bed.dir.at("units/u-waste/1.implementer.md.run.json");
+    std::fs::create_dir_all(rec_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &rec_path,
+        json!({
+            "role": "implementer", "runtime": "claude", "model": OPUS,
+            "session": "s-waste-to", "cwd": elsewhere,
+            "start": "2026-11-10T09:00:00Z", "end": "2026-11-10T09:15:00Z",
+            "state": "timeout", "tokens": {}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    bed.file(
+        "accounts/claude-a/projects/p/s-waste-to.jsonl",
+        &[msg("s-waste-to", "2026-11-10T09:05:00Z", &elsewhere, "mw1")],
+        "2026-11-10T09:15:01Z",
+    );
+
+    // Checks log with pc, local fallback (null exit), and cloud fallback.
+    let checks_path = bed.dir.at("checks.jsonl");
+    let check_lines = [
+        json!({
+            "start": "2026-11-10T10:00:00Z", "end": "2026-11-10T10:00:30Z",
+            "seconds": 30.2, "host": "pc", "reason": null, "command": ["./check"],
+            "exit": 0, "lock_wait_seconds": null
+        })
+        .to_string(),
+        json!({
+            "start": "2026-11-10T11:00:00Z", "end": "2026-11-10T11:01:00Z",
+            "seconds": 60.4, "host": "local", "reason": "door_refused",
+            "command": ["./check", "test"], "exit": null,
+            "lock_wait_seconds": 1.6, "reported_by": "stage"
+        })
+        .to_string(),
+        json!({
+            "start": "2026-11-10T12:00:00Z", "end": "2026-11-10T12:00:45Z",
+            "seconds": 44.7, "host": "cloud", "reason": "pc_unreachable",
+            "command": ["./check"], "exit": 0, "lock_wait_seconds": null
+        })
+        .to_string(),
+    ];
+    std::fs::write(&checks_path, format!("{}\n", check_lines.join("\n"))).unwrap();
+
+    let mut args = bed.args("2026-11-10");
+    args.extend(["--store", &store].iter().map(OsString::from));
+    let out = Command::new(&ap)
+        .arg("measure")
+        .args(&args)
+        .env_clear()
+        .env("PATH", &path)
+        .env("HOME", bed.dir.path("home"))
+        .env("AP_DOOR_LOG", bed.dir.path("door.jsonl"))
+        .env("AP_CHECKS_LOG", &checks_path)
+        .output()
+        .unwrap();
+    let line: Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+    assert_eq!(out.status.code(), Some(0), "{line}");
+    assert_eq!(line["runs"]["recorded"], 1, "{line}");
+    assert_eq!(line["checks"]["recorded"], 3, "{line}");
+    assert_eq!(line["failed"], json!({}), "{line}");
+
+    // Read back via `ont fn sql_waste` (role lead, matching the unit's Use).
+    let waste = ont_call(
+        &["fn", "sql_waste"],
+        r#"{"parameters": {"since": "2026-11-10T00:00:00Z", "until": "2026-11-11T00:00:00Z"}}"#,
+    );
+    assert_eq!(waste["function"], "sql_waste", "{waste}");
+    let rows = waste["answer"].as_array().unwrap();
+    assert_eq!(
+        rows,
+        &vec![
+            json!({"measure": "checks_by_host", "key": "cloud/pc_unreachable", "count": 1, "seconds": 45}),
+            json!({"measure": "checks_by_host", "key": "local/door_refused", "count": 1, "seconds": 60}),
+            json!({"measure": "checks_by_host", "key": "pc", "count": 1, "seconds": 30}),
+            json!({"measure": "run_minutes", "key": "timeout", "count": 1, "seconds": 900}),
+        ],
+        "{waste}"
+    );
 }

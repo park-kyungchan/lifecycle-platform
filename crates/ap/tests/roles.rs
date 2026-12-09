@@ -436,7 +436,7 @@ fn every_apply_of_ap_claims_its_role() {
     // (`work.rs`), `ap unit` (`unit_object.rs`, `unit_review.rs`, `unit_run.rs`, `unit_write.rs`), `ap run` (`run.rs`),
     // and `ap deliver` (`deliver.rs`). Every other verb of the table, by the role its source names where it builds the request: the verbs of the Lead,
     // of the drivers (`dispatch`), of delivery, the watch and the pass of the measures.
-    let table: [(&str, &[&str]); 10] = [
+    let table: [(&str, &[&str]); 11] = [
         ("request.rs", &["lead", "lead", "lead"]),
         ("intent.rs", &["lead"]),
         ("review.rs", &["lead"]),
@@ -444,6 +444,7 @@ fn every_apply_of_ap_claims_its_role() {
         ("watch/quota_feed.rs", &["watch"]),
         ("work.rs", &["dispatch", "dispatch"]),
         ("deliver.rs", &["deliver"]),
+        ("measure/checks.rs", &["measure"]),
         ("measure/sessions.rs", &["measure"]),
         ("unit/object.rs", &["lead"]),
         (

@@ -1,10 +1,13 @@
-//! The pass `ap measure sessions` (`specs/ap/measure.md` R2 to R8): the session records of each account, the stage
-//! records and the door's record are read as the read-out `evals/readout.py` reads them; each run of route
-//! `engineering` is matched to the store's runs, recorded when it has none, extended when it grew, and measured by
-//! UTC day. Nothing is written but the three actions; no path, cwd, text or input leaves this file but a run's
-//! `record`.
+//! The pass `ap measure sessions` (`specs/ap/measure.md` R2 to R8, R20): the session records of each account, the
+//! stage records, the door's record and the checks log are read as the read-out `evals/readout.py` reads them; each
+//! run of route `engineering` is matched to the store's runs, recorded when it has none (carrying stage `end_state`
+//! and `duration_seconds`), extended when it grew, and measured by UTC day, and `checks.jsonl` is ingested via
+//! `record_check_run`. Nothing is written but the four actions; no path, cwd, text or input leaves this file but a
+//! run's `record` and `check_run.command`.
+use super::checks;
 use super::count::{Counts, DomainClis, of_tool_with, policy_domain_clis, refusals};
 use crate::host::{Failure, System, error, id};
+use crate::run::{MAX_TIMEOUT, parse_rfc3339};
 use crate::store::{self, Actor};
 use crate::watch::{epoch, utc};
 use serde_json::{Value, json};
@@ -182,7 +185,7 @@ fn options(s: &impl System, argv: &[OsString]) -> Result<Options, Failure> {
     })
 }
 
-fn variable(s: &impl System, name: &str) -> Option<String> {
+pub(super) fn variable(s: &impl System, name: &str) -> Option<String> {
     s.environment()
         .into_iter()
         .find(|(k, v)| k == name && !v.is_empty())
@@ -1119,9 +1122,25 @@ impl Pass<'_> {
     }
 }
 
+/// Whether a stage record still in state `running` has reached the `MAX_TIMEOUT` wait bound
+/// (`now >= start + MAX_TIMEOUT`) so an orphaned stage's spend still reaches cost (`specs/ap/measure.md` R5, R6).
+fn running_past_bound(st: &Stage, now: u64) -> bool {
+    st.state == "running"
+        && parse_rfc3339(&st.start)
+            .and_then(|start| start.checked_add(MAX_TIMEOUT))
+            .is_some_and(|bound| now >= bound)
+}
+
 /// Assigns messages, calls and refusals to their runs, plus direct `.run.json` stage summaries for
-/// `agy`, `codex`, and any completed `claude` stage run without a local JSONL transcript.
-fn assemble(o: &Options, include_academy: bool, read: Read, stages: Vec<Stage>) -> Pass<'_> {
+/// `agy`, `codex`, and any `claude` stage run without a local JSONL transcript (completed, or
+/// running at/past `MAX_TIMEOUT`).
+fn assemble(
+    o: &Options,
+    include_academy: bool,
+    read: Read,
+    stages: Vec<Stage>,
+    now: u64,
+) -> Pass<'_> {
     let mut by_session: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut order: Vec<usize> = (0..stages.len()).collect();
     order.sort_by(|a, b| stages[*a].start.cmp(&stages[*b].start));
@@ -1241,10 +1260,12 @@ fn assemble(o: &Options, include_academy: bool, read: Read, stages: Vec<Stage>) 
                 .refusals += direct.max(carried);
         }
     }
-    // Direct `.run.json` measurement for `agy`, `codex`, and any completed `claude` stage run
-    // without a local JSONL transcript (R3, R5, R6).
+    // Direct `.run.json` measurement for `agy`, `codex`, and any `claude` stage run without a
+    // local JSONL transcript: completed records, or running records at/past `MAX_TIMEOUT` (R3, R5, R6).
     for st in &p.stages {
-        if !RUNTIMES.contains(&st.runtime.as_str()) || st.state == "running" {
+        if !RUNTIMES.contains(&st.runtime.as_str())
+            || (st.state == "running" && !running_past_bound(st, now))
+        {
             continue;
         }
         let key = Key::Record(st.path.clone());
@@ -1375,7 +1396,7 @@ fn file_path(p: &str) -> bool {
         && p.starts_with('/')
         && p.bytes().all(|b| (b'!'..=b'~').contains(&b))
 }
-fn cut(t: &str, max: usize) -> String {
+pub(super) fn cut(t: &str, max: usize) -> String {
     let mut end = t.len().min(max);
     while !t.is_char_boundary(end) {
         end -= 1;
@@ -1462,6 +1483,7 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
     // The reads of the store come before any effect: a failed one ends the pass with nothing applied.
     let found = store::search_bulk_timed(s, st, "run", vec![json!({"in": ["runtime", RUNTIMES]})])?;
     let intents = store::search_every_where(s, st, "intent", None, store::PAGE)?.0;
+    let latest_check_end = checks::latest_ended_at(s, st)?;
     let include_academy = variable(s, "AP_MEASURE_INCLUDE_ACADEMY")
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let (domain_clis, domain_clis_sha256) = load_domain_clis(s);
@@ -1478,8 +1500,13 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
         &domain_clis_sha256,
     );
     let (files, cached, unreadable) = (read.files, read.cached, read.unreadable);
-    let stage_paths: BTreeSet<String> = stages.iter().map(|s| s.path.clone()).collect();
-    let mut p = assemble(&o, include_academy, read, stages);
+    let mut p = assemble(&o, include_academy, read, stages, now);
+    let stage_by_path: BTreeMap<String, usize> = p
+        .stages
+        .iter()
+        .enumerate()
+        .map(|(i, st)| (st.path.clone(), i))
+        .collect();
     let doors = door_lines(s, &o.since);
     // The store's runs by the key of the pass: `record` first, then the session of a run of state `session`.
     let mut by_key: BTreeMap<Key, (String, Value)> = BTreeMap::new();
@@ -1535,12 +1562,16 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
             days.entry(day.clone()).or_default().counts.store_reads += n;
         }
         let holds = mine.as_ref().is_some_and(|r| !r.messages.is_empty()) || !days.is_empty();
+        let stage = match &key {
+            Key::Record(r) => stage_by_path.get(r).map(|&i| &p.stages[i]),
+            Key::Session(_) => None,
+        };
         let target: Value = match existing {
             Some((k, f)) => {
                 let started = f["started_at"].as_str().unwrap_or_default();
                 let fresh = f["measured_at"].is_null()
                     && started.get(..10).is_some_and(|d| d >= o.since.as_str())
-                    && stage_paths.contains(&record);
+                    && stage_by_path.contains_key(&record);
                 if !holds && !fresh {
                     continue;
                 }
@@ -1579,6 +1610,14 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
                 id("run", k)
             }
             None => {
+                // A running stage record with no run in the store is held back until it ends or
+                // reaches `MAX_TIMEOUT` after its start (R5, R6).
+                if let Some(st) = stage
+                    && st.state == "running"
+                    && !running_past_bound(st, now)
+                {
+                    continue;
+                }
                 let Some(run) = mine.as_ref().filter(|r| !r.messages.is_empty()) else {
                     continue;
                 };
@@ -1625,6 +1664,20 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
                 }
                 if file_path(&record) && run.stage_read {
                     x["record"] = json!(record);
+                }
+                if let Some(st) = stage
+                    && run.stage_read
+                    && st.state != "running"
+                {
+                    if !st.state.is_empty() {
+                        x["end_state"] = json!(cut(&st.state, 40));
+                    }
+                    if let (Some(start), Some(end)) =
+                        (parse_rfc3339(&st.start), parse_rfc3339(&st.end))
+                        && let Ok(secs) = i64::try_from(end.saturating_sub(start))
+                    {
+                        x["duration_seconds"] = json!(secs);
+                    }
                 }
                 if let Some(i) = intent_of(&intents, &run.cwd, &run.session) {
                     x["intent"] = id("intent", &i);
@@ -1680,11 +1733,20 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
             Err(_) => *t.failed.entry("measure_run".into()).or_default() += 1,
         }
     }
+    let checks_tally = checks::ingest(
+        s,
+        st,
+        &actor_session,
+        since_epoch,
+        latest_check_end,
+        &mut t.failed,
+    );
     let unchanged = found.iter().filter(|(k, _)| !changed.contains(k)).count();
     let line = json!({"at": utc(now), "since": o.since,
         "files": {"read": files, "cached": cached, "skipped_academy": skipped, "unreadable_lines": unreadable},
         "skipped_route": p.skipped_route.len(),
         "runs": {"recorded": t.recorded, "extended": t.extended, "measured": t.measured, "unchanged": unchanged},
+        "checks": {"read": checks_tally.read, "recorded": checks_tally.recorded, "already_applied": checks_tally.already_applied, "unparsed": checks_tally.unparsed, "failed": checks_tally.failed},
         "failed": t.failed});
     let status = if t.failed.is_empty() { 0 } else { 3 };
     Ok((line, status))
