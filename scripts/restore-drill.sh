@@ -132,6 +132,14 @@ if [ -z "$fail_code" ]; then
     || [ ! -s "$work_dir/work.sqlite" ]; then
     fail_code=decrypt_failed
     tail -n 3 -- "$work_dir/gpg-decrypt.err" | sed 's/^/restore-drill: gpg: /' >&2 || true
+    # Key state only (counts, socket path, agent pid): no key material.
+    {
+      printf 'restore-drill: secret keys %s, key files %s, agent socket %s\n' \
+        "$(GNUPGHOME="$work_dir/gnupg" gpg --batch --list-secret-keys --with-colons 2> /dev/null | grep -c '^sec' || true)" \
+        "$(find "$work_dir/gnupg/private-keys-v1.d" -type f 2> /dev/null | wc -l)" \
+        "$(GNUPGHOME="$work_dir/gnupg" gpgconf --list-dirs agent-socket 2> /dev/null)"
+      printf 'restore-drill: gpg %s\n' "$(gpg --version 2> /dev/null | head -n 1)"
+    } >&2 || true
   fi
 fi
 
