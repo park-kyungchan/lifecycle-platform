@@ -577,7 +577,8 @@ fn merge_status(end: &str) -> u8 {
         | "check_timeout"
         | "max_rounds_exceeded"
         | "carry_refused"
-        | "review_missing" => 11,
+        | "review_missing"
+        | "cross_repository" => 11,
         _ => 12,
     }
 }
@@ -630,7 +631,7 @@ fn read_pr(s: &mut impl System, repository: &str, number: u64) -> Result<Value, 
                 "--repo",
                 repository,
                 "--json",
-                "state,baseRefName,headRefName,headRefOid",
+                "state,baseRefName,headRefName,headRefOid,isCrossRepository",
             ]),
             &Value::Null,
             30_000,
@@ -762,6 +763,14 @@ pub fn execute_merge(s: &mut impl System, r: &Value) -> Result<(Value, u8), Fail
                 } else {
                     "head_moved"
                 };
+            }
+            if pr["isCrossRepository"] == true {
+                answer["cross_repository"] = json!(true);
+                break 'rounds "cross_repository";
+            }
+            if pr["isCrossRepository"] != false {
+                answer["unreadable"] = json!("missing_cross_repository");
+                break 'rounds "github_unreadable";
             }
             let base_branch = match pr["baseRefName"].as_str().filter(|b| !b.is_empty()) {
                 Some(b) => b.to_owned(),

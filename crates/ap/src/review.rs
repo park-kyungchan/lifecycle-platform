@@ -177,6 +177,7 @@ fn carry_refused(field: &str, reason: &str, mut detail: Value) -> Failure {
 struct PriorReview {
     id: Value,
     head: String,
+    base: Option<String>,
     model: String,
     effort: String,
     prompt: String,
@@ -260,10 +261,12 @@ fn extract_prior(
     let report_sha256 = req_str("report_sha256")?;
     let opt_str =
         |k: &str| -> Option<String> { f[k].as_str().filter(|s| !s.is_empty()).map(str::to_owned) };
+    let base = f["base"].as_str().filter(|b| hex40(b)).map(str::to_owned);
     let unit = Some(f["unit"].clone()).filter(|u| complete_id(u) && u["object_type"] == "unit");
     Ok(PriorReview {
         id,
         head: prior_head.to_owned(),
+        base,
         model,
         effort,
         prompt,
@@ -601,11 +604,12 @@ fn diff_bytes(s: &mut impl System, wt: &str, from: &str, to: &str) -> Result<Vec
 fn verify_same_diff(
     s: &mut impl System,
     wt: &str,
+    from_base: &str,
     base: &str,
     from_head: &str,
     head: &str,
 ) -> Result<String, Failure> {
-    let mb1 = git(s, wt, &["merge-base", base, from_head])
+    let mb1 = git(s, wt, &["merge-base", from_base, from_head])
         .map_err(|_| carry_refused("head", "git_failed", json!({"step": "merge_base_from"})))?;
     let mb1 = mb1.trim();
     if !hex40(mb1) {
@@ -669,9 +673,19 @@ fn carry_forward(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
     }
     let (prior, pr_reviews) = find_prior(s, r, repository, number, head)?;
     let base_oid = resolve_base(s, &wt, requested_base, p["baseRefName"].as_str())?;
+    if let Some(prior_base) = &prior.base
+        && !is_ancestor(s, &wt, prior_base, &base_oid)
+    {
+        return Err(carry_refused(
+            "base",
+            "base_changed",
+            json!({"prior_base": prior_base, "base": base_oid}),
+        ));
+    }
     let chain = verify_base_only_merges(s, &wt, &prior.head, head, &base_oid)?;
     verify_chain_reviews(&pr_reviews, &chain)?;
-    let diff_sha256 = verify_same_diff(s, &wt, &base_oid, &prior.head, head)?;
+    let from_base = prior.base.as_deref().unwrap_or(&base_oid);
+    let diff_sha256 = verify_same_diff(s, &wt, from_base, &base_oid, &prior.head, head)?;
     let from_key = text(&prior.id, "native_key")?;
     let new_review = if let Some(unit_id) = &prior.unit {
         let req_id = format!(

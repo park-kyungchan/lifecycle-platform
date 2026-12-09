@@ -1696,3 +1696,72 @@ fn carry_forward_refuses_revoked_review_on_chain() {
     assert_eq!(e.detail["reason"], "chain_review_disqualified");
     s.finish();
 }
+
+// spec: specs/ap/review.md#R2
+#[test]
+fn carry_forward_refuses_changed_base_branch() {
+    let repo = TempRepo::new("changed-base");
+    let prompt_hash = hash(b"Review this head\n");
+    let report_hash = hash(VERDICT);
+    let root_commit = repo.rev("HEAD");
+
+    // Advance main to b1 and create PR branch off b1.
+    repo.write("m.txt", "main commit\n");
+    repo.git(&["add", "m.txt"]);
+    repo.git(&["commit", "--quiet", "-m", "main b1"]);
+    let b1 = repo.rev("HEAD");
+
+    repo.git(&["checkout", "--quiet", "-b", "feat/x"]);
+    repo.write("a.txt", "base a\npr change\n");
+    repo.git(&["commit", "--quiet", "-am", "pr change"]);
+    let h1 = repo.rev("HEAD");
+
+    // Create a divergent release branch off root_commit (does NOT contain b1).
+    repo.git(&["checkout", "--quiet", "-b", "release", &root_commit]);
+    repo.write("rel.txt", "release line\n");
+    repo.git(&["add", "rel.txt"]);
+    repo.git(&["commit", "--quiet", "-m", "release r1"]);
+    let r1 = repo.rev("HEAD");
+    repo.set_origin("release", &r1);
+
+    repo.git(&["checkout", "--quiet", "feat/x"]);
+    repo.git(&["merge", "--quiet", "--no-edit", "release"]);
+    let h2 = repo.rev("HEAD");
+
+    // Prior review recorded base = b1 (from main), while PR's baseRefName is now release (r1).
+    let prior = review_obj(
+        "rev-h1",
+        json!({
+            "status": "closed",
+            "kind": "packet",
+            "verdict": "accept",
+            "repository": "owner/repo",
+            "pull_request": 12,
+            "head": h1,
+            "base": b1,
+            "model": "reviewer-model",
+            "effort": "high",
+            "prompt": PROMPT,
+            "prompt_sha256": prompt_hash,
+            "report": REPORT,
+            "report_sha256": report_hash,
+            "closed_at": "2026-12-09T08:00:00Z",
+        }),
+    );
+    let mut s = Hybrid::new(vec![
+        pr(&h2, "OPEN", "release"),
+        search_reviews(vec![prior]),
+    ]);
+    let req = json!({
+        "repository": "owner/repo",
+        "pull_request": 12,
+        "head": h2,
+        "base": r1,
+        "worktree": repo.path_str(),
+        "carry_forward": true,
+    });
+    let e = execute(&mut s, "start", &req).unwrap_err();
+    assert_eq!(e.code, "review_carry_refused");
+    assert_eq!(e.detail["reason"], "base_changed");
+    s.finish();
+}

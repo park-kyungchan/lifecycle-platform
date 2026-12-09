@@ -1069,6 +1069,7 @@ mod merge_loop {
         next_review_seq: u64,
         posted_statuses: Vec<(String, String)>,
         lead_reviews: std::collections::BTreeMap<String, String>,
+        cross_repo: bool,
         merge_calls: Vec<Vec<String>>,
         base: Instant,
         clock: Duration,
@@ -1112,6 +1113,7 @@ mod merge_loop {
                     initial_head.to_owned(),
                     "success".to_owned(),
                 )]),
+                cross_repo: false,
                 merge_calls: vec![],
                 base: Instant::now(),
                 clock: Duration::ZERO,
@@ -1227,6 +1229,7 @@ mod merge_loop {
                         "baseRefName": "main",
                         "headRefName": self.head_branch,
                         "headRefOid": head_oid,
+                        "isCrossRepository": self.cross_repo,
                     })));
                 }
                 if argv.starts_with(&["pr".into(), "merge".into()]) {
@@ -1264,10 +1267,9 @@ mod merge_loop {
                 {
                     let endpoint = argv[3].clone();
                     let state = argv[5].clone();
-                    if let (Some(h), Some(st)) = (
-                        endpoint.rsplit('/').next(),
-                        state.strip_prefix("state="),
-                    ) {
+                    if let (Some(h), Some(st)) =
+                        (endpoint.rsplit('/').next(), state.strip_prefix("state="))
+                    {
                         self.lead_reviews.insert(h.to_owned(), st.to_owned());
                     }
                     self.posted_statuses.push((endpoint, state));
@@ -1558,8 +1560,19 @@ mod merge_loop {
     #[test]
     fn merge_level_head_without_any_review_stops_review_missing() {
         let fx = BareFixture::new("probe-unreviewed");
-        let h1 = fx.commit_on("feat/pr", "a.txt", "base a\nunreviewed change\n", "unreviewed");
-        let mut fake = MergeFake::new(&fx, "feat/pr", &h1, vec!["SUCCESS"], vec![MergeAction::Succeed]);
+        let h1 = fx.commit_on(
+            "feat/pr",
+            "a.txt",
+            "base a\nunreviewed change\n",
+            "unreviewed",
+        );
+        let mut fake = MergeFake::new(
+            &fx,
+            "feat/pr",
+            &h1,
+            vec!["SUCCESS"],
+            vec![MergeAction::Succeed],
+        );
         fake.reviews.clear();
         let req = json!({
             "repository": "o/r",
@@ -1587,7 +1600,13 @@ mod merge_loop {
         let h1 = fx.commit_on("feat/pr", "a.txt", "base a\nchange\n", "change");
 
         // 1. Newer repair verdict on h1.
-        let mut fake = MergeFake::new(&fx, "feat/pr", &h1, vec!["SUCCESS"], vec![MergeAction::Succeed]);
+        let mut fake = MergeFake::new(
+            &fx,
+            "feat/pr",
+            &h1,
+            vec!["SUCCESS"],
+            vec![MergeAction::Succeed],
+        );
         fake.reviews.push(MergeFake::make_review_obj(
             "rev-repair",
             json!({
@@ -1622,7 +1641,13 @@ mod merge_loop {
         assert!(fake.merge_calls.is_empty(), "{ans}");
 
         // 2. Revoked review on h1.
-        let mut fake = MergeFake::new(&fx, "feat/pr", &h1, vec!["SUCCESS"], vec![MergeAction::Succeed]);
+        let mut fake = MergeFake::new(
+            &fx,
+            "feat/pr",
+            &h1,
+            vec!["SUCCESS"],
+            vec![MergeAction::Succeed],
+        );
         fake.reviews.push(MergeFake::make_review_obj(
             "rev-revoked",
             json!({
@@ -1655,7 +1680,13 @@ mod merge_loop {
     fn merge_level_head_without_github_lead_review_stops_review_missing() {
         let fx = BareFixture::new("probe-no-gh-status");
         let h1 = fx.commit_on("feat/pr", "a.txt", "base a\nchange\n", "change");
-        let mut fake = MergeFake::new(&fx, "feat/pr", &h1, vec!["SUCCESS"], vec![MergeAction::Succeed]);
+        let mut fake = MergeFake::new(
+            &fx,
+            "feat/pr",
+            &h1,
+            vec!["SUCCESS"],
+            vec![MergeAction::Succeed],
+        );
         fake.lead_reviews.clear();
         let req = json!({
             "repository": "o/r",
@@ -1671,6 +1702,29 @@ mod merge_loop {
             "{ans}"
         );
         assert_eq!(ans["review_missing"]["reason"], "lead_review_not_success");
+        assert!(fake.merge_calls.is_empty(), "{ans}");
+    }
+
+    // spec: specs/ap/gate.md#R2
+    #[test]
+    fn merge_refuses_cross_repository_fork_pr() {
+        let fx = BareFixture::new("fork-pr");
+        let h1 = fx.commit_on("feat/pr", "a.txt", "base a\nfork change\n", "fork change");
+        let mut fake = MergeFake::new(&fx, "feat/pr", &h1, vec![], vec![]);
+        fake.cross_repo = true;
+        let req = json!({
+            "repository": "o/r",
+            "pull_request": 7,
+            "head": h1,
+            "remote": fx.remote_str(),
+            "scratch_dir": fx.scratch_str(),
+        });
+        let (ans, code) = execute_merge(&mut fake, &req).unwrap();
+        assert_eq!(
+            (ans["end"].as_str(), code),
+            (Some("cross_repository"), 11),
+            "{ans}"
+        );
         assert!(fake.merge_calls.is_empty(), "{ans}");
     }
 }
