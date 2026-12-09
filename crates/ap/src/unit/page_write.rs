@@ -806,7 +806,7 @@ fn call(
         effort: w.effort.clone(),
         accounts: static_accounts,
     };
-    let selected = select_live_route(s, &policy, store, "writer", &requested, None, None)?;
+    let selected = select_live_route(s, &policy, store, "writer", &requested, None, None, &[])?;
     w.runtime = selected.runtime;
     w.model = selected.model;
     w.effort = selected.effort;

@@ -1111,7 +1111,7 @@ impl Pass {
         let Some(r) = self.routing.clone() else {
             return Ok(None);
         };
-        if let Err(e) = routing::effort(&r, f) {
+        if let Err(e) = routing::effort(&r, f).and_then(|()| routing::family(&r, f)) {
             return Ok(Some(routing::wait_text(&e)));
         }
         if !routing::checked(f) {
