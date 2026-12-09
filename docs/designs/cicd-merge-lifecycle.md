@@ -115,7 +115,7 @@ answer 8 named "an Automate rule" for the Lead's waiting: the queued worker of 2
 First users: the Opus execution Lead and the Lead sessions merging beside it. The first real run is the wave that builds
 this design: from unit 6 on its own pull requests merge through the train. The proof runs are (1) that wave's merges measured
 by `sql_merge_flow` and `sql_ci_flow` beside `measure.py` within 5%, and (2) one drill of 5 pull requests ready
-at once (criterion 9, unit 16). The same mechanism then serves academy-platform and lifecycle-corpus (wave 3).
+at once (criterion 9, unit 15). The same mechanism then serves academy-platform and lifecycle-corpus (wave 3).
 
 ## 2. Decision
 
@@ -346,7 +346,7 @@ record, they do not isolate agents from each other.
   collision before they build (B2: run edits of the same object one at a time; M3: the overlaps sit in a few files).
 - A packet review after the first reads the difference since the reviewed head with the earlier report; a fourth round
   stops the unit for redesign (B9). Who reviews does not change.
-- One drill of 5 pull requests ready at once closes criterion 9 (unit 16).
+- One drill of 5 pull requests ready at once closes criterion 9 (unit 15).
 
 ### 2.8 Rejected
 
@@ -470,7 +470,7 @@ next step is two candidates checked at once (the second built on the first), not
    and guarded paths add a Lead's read. A semantic clash outside guarded paths that tests miss would land.
 5. The moment between `permit_landing` and the landing is not zero: a hold set in those milliseconds lands.
 6. The shard estimate of C2, whether four compiles cost more runner minutes than they save wall time, and whether
-   the weekly run and the exemptions of C1 keep the caches warm.
+   the run every fifth day and the exemptions of C1 keep the caches warm.
 7. Unit 7 touches `crates/ap/src/unit/drive.rs`, the most guarded file of the pipeline that builds this design: the
    wave's units merge by the old path until unit 6 has landed a real merge through the train.
 8. The worker's order was attacked twice and repaired twice; its tests (I4 to I6) are where a third fault would show.
@@ -491,9 +491,9 @@ revision 2 does:
 | 6 | The candidate schema broke `specs/ap/roles.md` R2, the schema-use check, the migrate step and three version assertions (blocking) | The Lead holds every grant and a criterion keeps the train's actions to the train; train stands with the service roles; unit 1's write set names every file (section 4) |
 | 7 | The merge-tree could be changed by local configuration; a machine merge under `--admin` passed without a check; `ap deliver accepts` contradicted R10 (blocking) | Every setting pinned on the command line in `ap`'s own clone; a machine merge needs the store's checked merge; R10 gains the form (2.4, `specs/ap/deliver.md` R75) |
 | 8 | `start_merge` wrote the merge, not the trunk, against B2 (major) | It writes `trunk.active_merge` (2.2) |
-| 9 | Skipping every push run on main starves the caches (major) | C1's exemptions and the weekly run |
+| 9 | Skipping every push run on main starves the caches (major) | C1's exemptions and a run by schedule (every fifth day since round 2) |
 | 10 | The shards duplicated `./check test` in the workflow (major) | `./check test --shard`, one implementation (C2) |
-| 11 | Criteria 6, 9 and 10 reached by no unit; runs and jobs summed twice; superseded could not change (major) | `sql_merge_flow` by repository with re-levels, `sql_ci_flow` with run or job and the superseded head by a join, installs of the three repositories, unit 16, unit 12 on installed (2.2, 2.4, 2.7) |
+| 11 | Criteria 6, 9 and 10 reached by no unit; runs and jobs summed twice; superseded could not change (major) | `sql_merge_flow` by repository with re-levels, `sql_ci_flow` with run or job and the superseded head by a join, installs of the three repositories, the scale drill (unit 15), unit 12 on installed (2.2, 2.4, 2.7) |
 | 12 | Units missed files, a second schema version, an App permission; small guardrails (major) | Section 4 and the unit pages; one schema version; section 6 point 4; the trunk is declared once, a close takes its own outcomes, the queue orders by key within a second |
 | 13 | Facts: the push runs, 28 test binaries, the branch prefixes; text types; the review of another pull request (minor) | Section 0 corrected; required texts are nonempty; the review's pull request is a criterion; the proposal form goes to the user (section 6 point 1) |
 

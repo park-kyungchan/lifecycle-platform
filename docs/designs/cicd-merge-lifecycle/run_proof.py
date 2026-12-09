@@ -5,9 +5,10 @@ import json, os, shutil, subprocess, sys, hashlib, concurrent.futures as cf
 D = os.path.dirname(os.path.abspath(__file__)); S = os.path.join(D, 'store')
 NS = {"instance": "vps://palantirkc", "account": "root"}
 def ref(t, k): return {"object_type": t, "namespace": NS, "native_key": k}
-def ont(args, body=None, now=None):
+def ont(args, body=None, now=None, role=None):
     cmd = ['ont', '--sql-store', S] + (['--now', str(now)] if now else []) + args
-    r = subprocess.run(cmd, input=json.dumps(body) if body is not None else None, capture_output=True, text=True)
+    env = {**os.environ, 'ONT_ROLE': role} if role else None
+    r = subprocess.run(cmd, input=json.dumps(body) if body is not None else None, capture_output=True, text=True, env=env)
     out = r.stdout.strip() or r.stderr.strip()
     try: return json.loads(out)
     except Exception: return {'raw': out[:400], 'exit': r.returncode}
@@ -30,7 +31,7 @@ def created(a, t):
         if i.get('object_type') == t: return i
     return ref(t, r.get('action_id'))
 def get(i):
-    a = ont(['search'], {"object_type": i['object_type'], "limit": 1000})
+    a = ont(['search'], {"object_type": i['object_type'], "limit": 1000}, role='lead')
     for o in (a.get('result') or {}).get('objects') or []:
         if o['id']['native_key'] == i['native_key']:
             return {k: v.get('value') for k, v in o['head']['fields'].items() if v.get('kind') == 'value'}
