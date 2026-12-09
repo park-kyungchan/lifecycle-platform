@@ -1064,6 +1064,8 @@ mod merge_loop {
         /// Per-round check conclusion (`SUCCESS` or `FAILURE`).
         check_conclusions: Vec<&'static str>,
         check_index: usize,
+        /// `main` gets a commit while the checks of this read (0-based) are read.
+        move_main_at_check: Option<usize>,
         merge_actions: std::collections::VecDeque<MergeAction>,
         reviews: Vec<Value>,
         next_review_seq: u64,
@@ -1111,6 +1113,7 @@ mod merge_loop {
                 head_branch,
                 check_conclusions,
                 check_index: 0,
+                move_main_at_check: None,
                 merge_actions: merge_actions.into(),
                 reviews: vec![seed_review],
                 next_review_seq: 1,
@@ -1344,6 +1347,14 @@ mod merge_loop {
                         .get(self.check_index)
                         .copied()
                         .unwrap_or("SUCCESS");
+                    if self.move_main_at_check == Some(self.check_index) {
+                        self.fixture.commit_on(
+                            "main",
+                            "m.txt",
+                            "moved during checks\n",
+                            "main moves",
+                        );
+                    }
                     self.check_index += 1;
                     let c = check("rust", "COMPLETED", Some(conclusion), true);
                     return Ok(Self::ok_json(view(
@@ -1586,6 +1597,42 @@ mod merge_loop {
         assert_eq!(rounds.len(), 1);
         assert_eq!(rounds[0]["releveled"], false);
         assert_eq!(rounds[0]["outcome"], "merge_failed");
+    }
+
+    // spec: specs/ap/gate.md#R2
+    #[test]
+    fn merge_rechecks_the_base_after_the_checks_and_relevels_instead_of_merging() {
+        let fx = BareFixture::new("main-moves-during-checks");
+        let h1 = fx.commit_on("feat/pr", "a.txt", "base a\npr change\n", "pr change");
+        let mut fake = MergeFake::new(
+            &fx,
+            "feat/pr",
+            &h1,
+            vec!["SUCCESS", "SUCCESS"],
+            vec![MergeAction::Succeed],
+        );
+        // Another pull request lands while round 1 waits on its checks (PR #545 under #544).
+        fake.move_main_at_check = Some(0);
+        let req = json!({
+            "repository": "o/r",
+            "pull_request": 7,
+            "head": h1,
+            "remote": fx.remote_str(),
+            "scratch_dir": fx.scratch_str(),
+        });
+        let (ans, code) = execute_merge(&mut fake, &req).unwrap();
+        assert_eq!((ans["end"].as_str(), code), (Some("merged"), 0), "{ans}");
+        let rounds = ans["rounds"].as_array().unwrap();
+        assert_eq!(rounds.len(), 2, "{ans}");
+        assert_eq!(rounds[0]["releveled"], false, "{ans}");
+        assert_eq!(rounds[0]["outcome"], "main_moved", "{ans}");
+        assert_eq!(rounds[1]["releveled"], true, "{ans}");
+        assert_eq!(rounds[1]["carried_review"]["outcome"], "carried", "{ans}");
+        assert_eq!(rounds[1]["outcome"], "merged", "{ans}");
+        // Only the re-levelled head was merged: its tree is the merge's tree.
+        assert_eq!(fake.merge_calls.len(), 1, "{ans}");
+        let merged = rounds[1]["head_after"].as_str().unwrap();
+        assert!(fake.merge_calls[0].iter().any(|a| a == merged), "{ans}");
     }
 
     // spec: specs/ap/gate.md#R2

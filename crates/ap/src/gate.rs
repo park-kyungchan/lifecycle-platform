@@ -1075,6 +1075,29 @@ pub fn execute_merge(s: &mut impl System, r: &Value) -> Result<(Value, u8), Fail
             }
             round_obj["verified_review"] = review_id;
 
+            // The checks may take an hour and `main` may move meanwhile: `gh pr merge --admin` would
+            // then make a merge whose tree is not the reviewed head's (PR #544 over #545, finding
+            // lo-gate-merge-stale-base; `specs/ap/deliver.md` R25 refuses it). Read the base again.
+            match fetch_refs(s, &wt, &base_branch, None) {
+                Ok(latest) if is_ancestor(s, &wt, &latest, &current_head) => {}
+                Ok(latest) => {
+                    round_obj["outcome"] = json!("main_moved");
+                    round_obj["base_now"] = json!(latest);
+                    rounds.push(round_obj);
+                    if round < q.max_rounds {
+                        continue;
+                    }
+                    break 'rounds "max_rounds_exceeded";
+                }
+                Err(why) => {
+                    round_obj["outcome"] = json!("git_failed");
+                    round_obj["git_error"] = json!(why);
+                    rounds.push(round_obj);
+                    answer["git_error"] = json!(why);
+                    break 'rounds "git_failed";
+                }
+            }
+
             let merge_call = s.call(
                 "gh",
                 &args(&[
