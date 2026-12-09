@@ -461,7 +461,9 @@ class Unit(unittest.TestCase):
             self.assertEqual(json.loads((self.w.out / "agy-hydrogen" / "run.json").read_text())["agy_account"],
                              "/root/.agy-template-c")
         else:
-            self.assertEqual((code, out), (2, {"status": "agy_token_missing"}))
+            # Absent here, or behind an unreadable /root (a CI runner that is not root): refused either way.
+            self.assertEqual(code, 2)
+            self.assertIn(out, ({"status": "agy_token_missing"}, {"status": "agy_token_unreadable"}))
             self.assertEqual(self.w.cli_runs(), [])
 
     def test_agy_account_given_directory_and_symlink_token(self):
