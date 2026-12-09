@@ -265,8 +265,9 @@ fn hex64(t: &str) -> bool {
     t.len() == 64 && t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// R33: read-only SHA-256 drift check of the checks account's `ont` binary when the pass's policy
-/// reading holds a valid `apcheck@<node>` `hosts.pc.ssh` and the PC answers within 15 seconds.
+/// R33: read-only SHA-256 drift check of the PC (and optional cloud) checks account's `ont`
+/// binary when the pass's policy reading holds a valid `apcheck@<node>` `ssh` and the host
+/// answers within 15 seconds. Never starts a stopped cloud instance.
 fn pc_ont(
     s: &mut impl System,
     r: &mut Read,
@@ -276,10 +277,26 @@ fn pc_ont(
     let Ok(Some(policy)) = policy else {
         return Ok(());
     };
-    let Ok(Some(pc)) = crate::check::hosts(policy) else {
+    let Ok(Some(hosts)) = crate::check::all_hosts(policy) else {
         return Ok(());
     };
-    if !crate::deliver::valid_pc_ssh(&pc.ssh) {
+    remote_ont(s, r, k, "pc", "PC", &hosts.pc.ssh, "/pc/bin")?;
+    if let Some(cloud) = &hosts.cloud {
+        remote_ont(s, r, k, "cloud", "cloud", &cloud.ssh, "/cloud/bin")?;
+    }
+    Ok(())
+}
+
+fn remote_ont(
+    s: &mut impl System,
+    r: &mut Read,
+    k: &str,
+    label: &str,
+    display: &str,
+    ssh: &str,
+    bin_pointer: &str,
+) -> Result<(), String> {
+    if !crate::deliver::valid_pc_ssh(ssh) {
         return Ok(());
     }
     let bin = git_bytes(
@@ -290,7 +307,7 @@ fn pc_ont(
     .ok()
     .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
     .and_then(|v| {
-        v.pointer("/pc/bin")
+        v.pointer(bin_pointer)
             .and_then(Value::as_str)
             .map(str::to_owned)
     })
@@ -308,7 +325,7 @@ fn pc_ont(
         &crate::deliver::SshCall {
             env: &env,
             cwd: "/",
-            ssh: &pc.ssh,
+            ssh,
             cmd: &cmd,
             stdin: None,
             ms: PC_PROBE_MS,
@@ -345,18 +362,18 @@ fn pc_ont(
     };
     if absent {
         r.signals.push(Signal::new(
-            "drift pc ont absent".to_owned(),
+            format!("drift {label} ont absent"),
             "act",
-            &format!("PC checks binary {bin} is absent"),
+            &format!("{display} checks binary {bin} is absent"),
             format!("expected {expected}, absent, commit {commit}"),
         ));
     } else if let Some(actual) = actual
         && actual != expected
     {
         r.signals.push(Signal::new(
-            "drift pc ont".to_owned(),
+            format!("drift {label} ont"),
             "act",
-            &format!("PC checks binary {bin} differs from {commit}"),
+            &format!("{display} checks binary {bin} differs from {commit}"),
             format!("expected {expected}, actual {actual}, commit {commit}"),
         ));
     }

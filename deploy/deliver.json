@@ -17,5 +17,10 @@
     "host": "pc",
     "ssh": "apcheck@ap-checks",
     "bin": "/home/apcheck/.cargo/bin/ont"
+  },
+  "cloud": {
+    "host": "cloud",
+    "ssh": "apcheck@gce-checks",
+    "bin": "/home/apcheck/.cargo/bin/ont"
   }
 }

@@ -22,7 +22,7 @@ use std::{
     time::SystemTime,
 };
 
-const MEMBERS: &str = "repository url state build_lock build_wait_seconds by reason past rollback engine etc checkouts pc";
+const MEMBERS: &str = "repository url state build_lock build_wait_seconds by reason past rollback engine etc checkouts pc cloud";
 const TARGET: &str = "/usr/local/bin/ap";
 const ENGINE: &str = "/usr/local/bin/ont";
 const MARKER: &str = "migrate.pending";
@@ -108,12 +108,31 @@ fi
 printf 'RESULT failed readback_failed\n'
 exit 1"#;
 
-/// The optional `pc` member of a delivery request (`specs/ap/deliver.md` R60).
-#[derive(Clone)]
-struct Pc {
-    host: String,
-    ssh: String,
-    bin: String,
+/// The optional `pc` or `cloud` member of a delivery request (`specs/ap/deliver.md` R60).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RemoteTarget {
+    pub(crate) host: String,
+    pub(crate) ssh: String,
+    pub(crate) bin: String,
+}
+
+/// Parameters for one gated remote engine push (`specs/ap/deliver.md` R62, R63, R69).
+pub(crate) struct RemotePush<'a> {
+    pub(crate) target: &'a RemoteTarget,
+    /// `"pc"` or `"cloud"` — selects the unreachable/push_failed code prefix.
+    pub(crate) label: &'a str,
+    /// Store selector object (`{"store": ...}` or `{}`).
+    pub(crate) store_req: &'a Value,
+    pub(crate) env: &'a [(String, String)],
+    pub(crate) scratch: &'a Path,
+    pub(crate) by: &'a Value,
+    pub(crate) reason: &'a Value,
+    pub(crate) default_repo: &'a str,
+    pub(crate) enforce_timer_limits: bool,
+    /// When `Some(pin)`, refuse without pushing if local `ont` does not name `pin`.
+    pub(crate) expected_pin: Option<&'a str>,
+    /// When true, close any dead running attempts for `target.host` before pushing.
+    pub(crate) close_dead_first: bool,
 }
 
 /// Parameters for one bounded `tailscale ssh` call through `System::launch` (R62, `watch.md` R33).
@@ -163,7 +182,9 @@ struct Call<'a> {
     /// `etc` names the delivered repository itself (R71).
     etc_same: bool,
     /// With `pc`: the PC checks account target (R60).
-    pc: Option<Pc>,
+    pc: Option<RemoteTarget>,
+    /// With `cloud`: the cloud checks account target (R60).
+    cloud: Option<RemoteTarget>,
     /// What the first installer that failed in the current attempt wrote, its last `KEPT_BYTES`
     /// bytes, standard output then standard error (R65).
     failed: Option<Vec<u8>>,
@@ -207,14 +228,14 @@ pub(crate) fn valid_pc_bin(s: &str) -> bool {
         && s.bytes().all(|b| (0x21..=0x7e).contains(&b))
         && !Path::new(s).components().any(|c| c == Component::ParentDir)
 }
-fn check_pc(v: Option<&Value>) -> Result<(), String> {
+fn check_remote(v: Option<&Value>, member: &str) -> Result<(), String> {
     let Some(v) = v else {
         return Ok(());
     };
-    let o = v.as_object().ok_or_else(|| "pc".to_owned())?;
+    let o = v.as_object().ok_or_else(|| member.to_owned())?;
     for k in o.keys() {
         if !["host", "ssh", "bin"].contains(&k.as_str()) {
-            return Err(format!("pc.{k}"));
+            return Err(format!("{member}.{k}"));
         }
     }
     if !o
@@ -222,21 +243,21 @@ fn check_pc(v: Option<&Value>) -> Result<(), String> {
         .and_then(Value::as_str)
         .is_some_and(valid_pc_host)
     {
-        return Err("pc.host".to_owned());
+        return Err(format!("{member}.host"));
     }
     if !o
         .get("ssh")
         .and_then(Value::as_str)
         .is_some_and(valid_pc_ssh)
     {
-        return Err("pc.ssh".to_owned());
+        return Err(format!("{member}.ssh"));
     }
     if !o
         .get("bin")
         .and_then(Value::as_str)
         .is_some_and(valid_pc_bin)
     {
-        return Err("pc.bin".to_owned());
+        return Err(format!("{member}.bin"));
     }
     Ok(())
 }
@@ -331,7 +352,18 @@ fn check(r: &Value) -> Result<(), String> {
     ];
     match checks.iter().find(|(_, ok)| !ok) {
         Some((k, _)) => Err((*k).to_owned()),
-        None => check_pc(r.get("pc")),
+        None => {
+            check_remote(r.get("pc"), "pc")?;
+            check_remote(r.get("cloud"), "cloud")?;
+            if let (Some(pc_host), Some(cloud_host)) = (
+                r.pointer("/pc/host").and_then(Value::as_str),
+                r.pointer("/cloud/host").and_then(Value::as_str),
+            ) && pc_host == cloud_host
+            {
+                return Err("cloud.host".to_owned());
+            }
+            Ok(())
+        }
     }
 }
 /// A variable of the installers, as they read it: unset or empty takes the default.
@@ -537,9 +569,15 @@ fn store_code(v: &Value) -> Value {
     }
 }
 /// One action of the client and agent `ap-deliver`; only the answer `applied` is Ok.
-fn apply(s: &mut impl System, c: &Call, action: &str, request: String, p: Value) -> Step<Value> {
+fn apply_req(
+    s: &mut impl System,
+    r: &Value,
+    action: &str,
+    request: String,
+    p: Value,
+) -> Step<Value> {
     let body = json!({"action_type": action, "request_id": request, "agent": "ap-deliver", "role": "deliver", "parameters": p});
-    let answer = ont(s, c.r, &CLIENT, &body).ok();
+    let answer = ont(s, r, &CLIENT, &body).ok();
     let v: Value = answer
         .and_then(|reply| serde_json::from_slice(&reply.bytes).ok())
         .ok_or_else(|| store_unreadable(Value::Null))?;
@@ -551,14 +589,25 @@ fn apply(s: &mut impl System, c: &Call, action: &str, request: String, p: Value)
         false => Err(store_unreadable(store_code(&v))),
     }
 }
+fn apply(s: &mut impl System, c: &Call, action: &str, request: String, p: Value) -> Step<Value> {
+    apply_req(s, c.r, action, request, p)
+}
+fn search_req(
+    s: &mut impl System,
+    r: &Value,
+    kind: &str,
+    filter: &[(&str, Value)],
+) -> Step<(Vec<Value>, Value)> {
+    let all = filter.iter().map(|(k, v)| json!({"eq": [k, v]})).collect();
+    objects(s, r, kind, all).map_err(|_| store_unreadable(Value::Null))
+}
 fn search(
     s: &mut impl System,
     c: &Call,
     kind: &str,
     filter: &[(&str, Value)],
 ) -> Step<(Vec<Value>, Value)> {
-    let all = filter.iter().map(|(k, v)| json!({"eq": [k, v]})).collect();
-    objects(s, c.r, kind, all).map_err(|_| store_unreadable(Value::Null))
+    search_req(s, c.r, kind, filter)
 }
 /// `ok` or `failed`: the index run of the installed files.
 fn index(s: &mut impl System, c: &Call) -> &'static str {
@@ -2086,52 +2135,61 @@ fn scratch_file(dir: &Path) -> Option<File> {
     None
 }
 
-/// Runs `tailscale ssh <ssh> <cmd>` via `System::launch` with only `TAILSCALE_ENV` and a hard
-/// deadline (`specs/ap/deliver.md` R62, `specs/ap/watch.md` R33). Returns `Some((success, stdout,
-/// stderr))`, or `None` when spawn failed or the deadline elapsed.
-pub(crate) fn tailscale_ssh(
+/// Runs `tailscale <tailscale_args...>` via `System::launch` with only `TAILSCALE_ENV` and a hard
+/// deadline (`specs/ap/deliver.md` R62, `specs/ap/check.md` R4/R7, `specs/ap/watch.md` R33).
+/// Returns `Some((success, stdout, stderr))`, or `None` when spawn failed or the deadline elapsed.
+pub(crate) fn tailscale_run(
     s: &mut impl System,
-    call: &SshCall<'_>,
+    env: &[(String, String)],
+    cwd: &str,
+    tailscale_args: &[&str],
+    stdin: Option<&[u8]>,
+    ms: u64,
+    scratch: &Path,
 ) -> Option<(bool, String, String)> {
-    let stdin_file = match call.stdin {
+    let stdin_file = match stdin {
         Some(bytes) => {
-            let mut f = scratch_file(call.scratch)?;
+            let mut f = scratch_file(scratch)?;
             f.write_all(bytes).ok()?;
             f.rewind().ok()?;
             f
         }
         None => File::open("/dev/null").ok()?,
     };
-    let out = scratch_file(call.scratch)?;
-    let err = scratch_file(call.scratch)?;
+    let out = scratch_file(scratch)?;
+    let err = scratch_file(scratch)?;
     let files = [stdin_file, out.try_clone().ok()?, err.try_clone().ok()?];
-    let ts_env: Vec<(String, String)> = call
-        .env
+    let ts_env: Vec<(String, String)> = env
         .iter()
         .filter(|(k, _)| crate::check::TAILSCALE_ENV.contains(&k.as_str()))
         .cloned()
         .collect();
-    let argv = args(&["tailscale", "ssh", call.ssh, call.cmd]);
+    let mut argv = Vec::with_capacity(tailscale_args.len() + 1);
+    argv.push("tailscale".to_owned());
+    argv.extend(tailscale_args.iter().map(|a| (*a).to_owned()));
     let launched = {
         // Every launch of a System runs under the process-wide launch lock (see `host::LAUNCH`).
         let _launching = crate::host::LAUNCH
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        s.launch(&argv, &ts_env, call.cwd, files)
+        s.launch(&argv, &ts_env, cwd, files)
     };
     let mut child = launched.ok()?;
-    let deadline = s.now() + std::time::Duration::from_millis(call.ms);
+    let pid = child.id();
+    let deadline = s.now() + std::time::Duration::from_millis(ms);
     let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break status,
+            Ok(Some(status)) => break Some(status),
             Ok(None) if s.now() < deadline => s.pause(std::time::Duration::from_millis(10)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                break None;
             }
         }
     };
+    s.launched_finished(pid);
+    let status = status?;
     let read_capped = |mut f: File| -> String {
         let mut b = vec![];
         let _ = f.rewind().and_then(|()| f.take(LIMIT).read_to_end(&mut b));
@@ -2140,13 +2198,34 @@ pub(crate) fn tailscale_ssh(
     Some((status.success(), read_capped(out), read_capped(err)))
 }
 
+/// Runs `tailscale ssh <ssh> <cmd>` via `System::launch` with only `TAILSCALE_ENV` and a hard
+/// deadline (`specs/ap/deliver.md` R62, `specs/ap/watch.md` R33). Returns `Some((success, stdout,
+/// stderr))`, or `None` when spawn failed or the deadline elapsed.
+pub(crate) fn tailscale_ssh(
+    s: &mut impl System,
+    call: &SshCall<'_>,
+) -> Option<(bool, String, String)> {
+    tailscale_run(
+        s,
+        call.env,
+        call.cwd,
+        &["ssh", call.ssh, call.cmd],
+        call.stdin,
+        call.ms,
+        call.scratch,
+    )
+}
+
 fn ont_version_commit(out: &str) -> Option<String> {
     let words: Vec<&str> = out.lines().next()?.split_whitespace().collect();
     (words.len() == 3 && words[0] == "ont" && hex40(words[2])).then(|| words[2].to_owned())
 }
 
-fn ont_local(s: &mut impl System, c: &Call) -> Option<(Vec<u8>, String, String)> {
-    let dir = var(&c.env, "ONT_INSTALL_BIN_DIR", "/usr/local/bin");
+fn ont_local_env(
+    s: &mut impl System,
+    env: &[(String, String)],
+) -> Option<(Vec<u8>, String, String)> {
+    let dir = var(env, "ONT_INSTALL_BIN_DIR", "/usr/local/bin");
     let path = format!("{dir}/ont");
     let bytes = s.read(&path).ok()?;
     let sha = digest(&bytes);
@@ -2164,22 +2243,28 @@ enum RemoteOnt {
     },
 }
 
-fn pc_probe(s: &mut impl System, c: &Call, pc: &Pc) -> Option<RemoteOnt> {
+fn pc_probe_with(
+    s: &mut impl System,
+    env: &[(String, String)],
+    scratch: &Path,
+    target: &RemoteTarget,
+) -> Option<RemoteOnt> {
     let cmd = format!(
         "sh -c {} ap-deliver-pc-probe {}",
         crate::check::quote(PC_PROBE_SCRIPT),
-        crate::check::quote(&pc.bin)
+        crate::check::quote(&target.bin)
     );
+    let cwd = scratch.to_str().unwrap_or("/");
     let (ok, out, _) = tailscale_ssh(
         s,
         &SshCall {
-            env: &c.env,
-            cwd: &c.state,
-            ssh: &pc.ssh,
+            env,
+            cwd,
+            ssh: &target.ssh,
             cmd: &cmd,
             stdin: None,
             ms: PC_PROBE_MS,
-            scratch: Path::new(&c.state),
+            scratch,
         },
     )?;
     if !ok {
@@ -2207,41 +2292,51 @@ fn pc_probe(s: &mut impl System, c: &Call, pc: &Pc) -> Option<RemoteOnt> {
     })
 }
 
-/// Step 2 for PC install attempts (R61): closes every running `install` attempt of
-/// `/usr/local/bin/ont` whose `host` is neither `local` nor absent, so `install_running` never
-/// deadlocks local VPS delivery or a new PC push.
-fn pc_dead(s: &mut impl System, c: &mut Call) -> Step<()> {
+/// Closes running `install` attempts of `/usr/local/bin/ont` whose `host` is neither `local` nor
+/// absent (R61). When `only_host` is `Some(h)`, closes only running attempts of host `h`.
+fn reconcile_dead_remote(
+    s: &mut impl System,
+    store_req: &Value,
+    env: &[(String, String)],
+    scratch: &Path,
+    targets: &[&RemoteTarget],
+    only_host: Option<&str>,
+) -> Step<()> {
     let target = id("installed_artifact", ENGINE);
     let filter = [("target", target), ("status", json!("running"))];
-    let (running, _) = search(s, c, "install", &filter)?;
+    let (running, _) = search_req(s, store_req, "install", &filter)?;
     let dead_pc: Vec<Value> = running
         .into_iter()
-        .filter(|a| host_key(a).is_some_and(|h| h != "local"))
+        .filter(|a| {
+            host_key(a).is_some_and(|h| h != "local" && only_host.is_none_or(|want| h == want))
+        })
         .collect();
     if dead_pc.is_empty() {
         return Ok(());
     }
     let zeros = "0".repeat(40);
-    let mut probed: Option<Option<RemoteOnt>> = None;
+    let mut probed: HashMap<String, Option<RemoteOnt>> = HashMap::new();
     let mut local_ont: Option<Option<(String, String)>> = None;
     for a in &dead_pc {
         let Some(host) = host_key(a) else { continue };
         let (commit, from, from_sha) = (prop(a, "commit"), prop(a, "from"), prop(a, "from_sha256"));
         let request = format!("pc.{host}.{commit}.{}", field(a, "attempt"));
         let mut p = json!({"install": a["id"]});
-        let matches_req = c.pc.as_ref().filter(|pc| pc.host == host).cloned();
-        if let Some(pc) = matches_req {
-            let probe = &*probed.get_or_insert_with(|| pc_probe(s, c, &pc));
-            let local =
-                &*local_ont.get_or_insert_with(|| ont_local(s, c).map(|(_, sha, ver)| (sha, ver)));
+        let matches_req = targets.iter().copied().find(|t| t.host == host);
+        if let Some(remote) = matches_req {
+            let probe = probed
+                .entry(host.to_owned())
+                .or_insert_with(|| pc_probe_with(s, env, scratch, remote));
+            let local = &*local_ont
+                .get_or_insert_with(|| ont_local_env(s, env).map(|(_, sha, ver)| (sha, ver)));
             let at_commit = matches!(
-                (probe, local),
+                (&*probe, local),
                 (
                     Some(RemoteOnt::Present { sha256, commit: Some(rc) }),
                     Some((lsha, lcommit)),
                 ) if *rc == commit && *lcommit == commit && sha256 == lsha
             );
-            let at_from = match probe {
+            let at_from = match &*probe {
                 Some(RemoteOnt::Absent) => from == zeros && from_sha.is_empty(),
                 Some(RemoteOnt::Present { sha256, commit: rc }) => {
                     if from == zeros {
@@ -2266,10 +2361,24 @@ fn pc_dead(s: &mut impl System, c: &mut Call) -> Step<()> {
             (p["outcome"], p["code"], p["to"]) =
                 (json!("failed"), json!("dead_call"), json!("neither"));
         }
-        apply(s, c, "close_install", format!("{request}.close"), p)
+        apply_req(s, store_req, "close_install", format!("{request}.close"), p)
             .map_err(|_| No("attempt_running", json!({"install": a["id"]})))?;
     }
     Ok(())
+}
+
+/// Step 2 for remote (`pc`/`cloud`) install attempts (R61): closes every running `install` attempt
+/// of `/usr/local/bin/ont` whose `host` is neither `local` nor absent, so `install_running` never
+/// deadlocks local VPS delivery or a new remote push.
+fn pc_dead(s: &mut impl System, c: &mut Call) -> Step<()> {
+    let mut targets: Vec<&RemoteTarget> = Vec::new();
+    if let Some(pc) = c.pc.as_ref() {
+        targets.push(pc);
+    }
+    if let Some(cloud) = c.cloud.as_ref() {
+        targets.push(cloud);
+    }
+    reconcile_dead_remote(s, c.r, &c.env, Path::new(&c.state), &targets, None)
 }
 
 /// Resolves the closed accepting packet review for the engine's id `pin` (R63, R69): the newest closed
@@ -2298,17 +2407,47 @@ fn pc_accepted(same_commit: &[Value]) -> Option<Accepted> {
     })
 }
 
-/// Pushes the local VPS `ont` binary to the PC checks account (`specs/ap/deliver.md` R62, R63).
-/// Returns the record's `pc` object; never changes VPS `end`, `code` or exit.
-fn pc_push(s: &mut impl System, c: &mut Call) -> Value {
-    let Some(pc) = c.pc.clone() else {
-        return Value::Null;
+/// Starts a remote `install` attempt (non-local `host`), returning its created `install` id.
+fn start_remote(
+    s: &mut impl System,
+    store_req: &Value,
+    host: Value,
+    request: String,
+    mut p: Value,
+) -> Step<Value> {
+    p["host"] = host;
+    drop_nulls(&mut p);
+    let v = apply_req(s, store_req, "start_install", request, p)?;
+    let edit = &v["result"]["edits"][0];
+    let created = edit["change"] == "initial"
+        && complete_id(&edit["id"])
+        && edit["id"]["object_type"] == "install";
+    if !created {
+        return Err(store_unreadable(Value::Null));
+    }
+    Ok(edit["id"].clone())
+}
+
+/// Shared reviewed-attempt gated remote engine push (`specs/ap/deliver.md` R62, R63, R69),
+/// used by `ap deliver` (for `pc` and `cloud`) and by `ap check` when waking `cloud` whose
+/// engine differs (`specs/ap/check.md` R19). Never starts a stopped instance.
+pub(crate) fn push_remote_engine(s: &mut impl System, req: &RemotePush<'_>) -> Value {
+    let target_host = req.target;
+    let unreach_code = if req.label == "cloud" {
+        "cloud_unreachable"
+    } else {
+        "pc_unreachable"
+    };
+    let push_fail_code = if req.label == "cloud" {
+        "cloud_push_failed"
+    } else {
+        "pc_push_failed"
     };
     let make =
         |from: Value, to: Value, sha256: Value, install: Value, result: &str, code: Value| {
             json!({
-                "host": pc.host,
-                "target": pc.bin,
+                "host": target_host.host,
+                "target": target_host.bin,
                 "from": from,
                 "to": to,
                 "sha256": sha256,
@@ -2317,7 +2456,7 @@ fn pc_push(s: &mut impl System, c: &mut Call) -> Value {
                 "code": code,
             })
         };
-    let Some((ont_bytes, local_sha, pin)) = ont_local(s, c) else {
+    let Some((ont_bytes, local_sha, pin)) = ont_local_env(s, req.env) else {
         return make(
             Value::Null,
             Value::Null,
@@ -2327,14 +2466,46 @@ fn pc_push(s: &mut impl System, c: &mut Call) -> Value {
             json!("engine_unreadable"),
         );
     };
-    let Some(remote) = pc_probe(s, c, &pc) else {
+    if let Some(want) = req.expected_pin
+        && want != pin
+    {
+        return make(
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            "failed",
+            json!("engine_differs"),
+        );
+    }
+    if req.close_dead_first
+        && reconcile_dead_remote(
+            s,
+            req.store_req,
+            req.env,
+            req.scratch,
+            &[target_host],
+            Some(&target_host.host),
+        )
+        .is_err()
+    {
+        return make(
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            "store_unreadable",
+            json!("store_unreadable"),
+        );
+    }
+    let Some(remote) = pc_probe_with(s, req.env, req.scratch, target_host) else {
         return make(
             Value::Null,
             Value::Null,
             Value::Null,
             Value::Null,
             "unreachable",
-            json!("pc_unreachable"),
+            json!(unreach_code),
         );
     };
     let (remote_sha, remote_commit) = match remote {
@@ -2354,9 +2525,16 @@ fn pc_push(s: &mut impl System, c: &mut Call) -> Value {
         );
     }
     let target = id("installed_artifact", ENGINE);
-    if c.r.get("by").is_none() {
-        let all = match attempts_for(s, c, &target, Some(&pc.host)) {
-            Ok(all) => all,
+    if req.enforce_timer_limits {
+        let all = match search_req(s, req.store_req, "install", &[("target", target.clone())]) {
+            Ok((all, _)) => {
+                let mut filtered: Vec<Value> = all
+                    .into_iter()
+                    .filter(|a| is_host(a, &target_host.host))
+                    .collect();
+                filtered.sort_by_key(|a| std::cmp::Reverse(prop(a, "started_at")));
+                filtered
+            }
             Err(_) => {
                 return make(
                     json!(remote_commit),
@@ -2379,9 +2557,9 @@ fn pc_push(s: &mut impl System, c: &mut Call) -> Value {
             );
         }
     }
-    let same_commit = match search(
+    let same_commit = match search_req(
         s,
-        c,
+        req.store_req,
         "install",
         &[("target", target.clone()), ("commit", json!(pin))],
     ) {
@@ -2407,13 +2585,20 @@ fn pc_push(s: &mut impl System, c: &mut Call) -> Value {
             json!("not_accepted"),
         );
     };
-    let attempt = same_commit.iter().filter(|a| is_host(a, &pc.host)).count() + 1;
-    // The PC attempt names the repository of the local attempt whose review it carries, else the
-    // request's (R69).
-    let own = c.r["repository"].as_str().unwrap_or_default();
-    let repository = if named.is_empty() { own } else { &named };
+    let attempt = same_commit
+        .iter()
+        .filter(|a| is_host(a, &target_host.host))
+        .count()
+        + 1;
+    // The remote attempt names the repository of the local attempt whose review it carries, else
+    // the caller's default (R69).
+    let repository = if named.is_empty() {
+        req.default_repo
+    } else {
+        &named
+    };
     let from_param = remote_commit.clone().unwrap_or_else(|| "0".repeat(40));
-    let request = format!("pc.{}.{pin}.{attempt}", pc.host);
+    let request = format!("pc.{}.{pin}.{attempt}", target_host.host);
     let p = json!({
         "target": target,
         "kind": "forward",
@@ -2422,13 +2607,19 @@ fn pc_push(s: &mut impl System, c: &mut Call) -> Value {
         "attempt": attempt,
         "from": from_param,
         "from_sha256": remote_sha,
-        "by": c.by,
-        "reason": c.r["reason"],
+        "by": req.by,
+        "reason": req.reason,
         "head": head,
         "review": review,
         "reviews": reviews,
     });
-    let install_id = match start(s, c, id("host", &pc.host), request.clone(), p, attempt) {
+    let install_id = match start_remote(
+        s,
+        req.store_req,
+        id("host", &target_host.host),
+        request.clone(),
+        p,
+    ) {
         Ok(id) => id,
         Err(No("store_unreadable", _)) => {
             return make(
@@ -2454,20 +2645,21 @@ fn pc_push(s: &mut impl System, c: &mut Call) -> Value {
     let install_cmd = format!(
         "sh -c {} ap-deliver-pc {} {} {}",
         crate::check::quote(PC_INSTALL_SCRIPT),
-        crate::check::quote(&pc.bin),
+        crate::check::quote(&target_host.bin),
         crate::check::quote(&local_sha),
         crate::check::quote(&pin),
     );
+    let cwd = req.scratch.to_str().unwrap_or("/");
     let pushed = tailscale_ssh(
         s,
         &SshCall {
-            env: &c.env,
-            cwd: &c.state,
-            ssh: &pc.ssh,
+            env: req.env,
+            cwd,
+            ssh: &target_host.ssh,
             cmd: &install_cmd,
             stdin: Some(&ont_bytes),
             ms: PC_PUSH_MS,
-            scratch: Path::new(&c.state),
+            scratch: req.scratch,
         },
     );
     let parsed = pushed.and_then(|(ok, out, _)| {
@@ -2510,7 +2702,7 @@ fn pc_push(s: &mut impl System, c: &mut Call) -> Value {
             "failed",
             "neither".to_owned(),
             json!("neither"),
-            json!("pc_push_failed"),
+            json!(push_fail_code),
             None,
             Value::Null,
         ),
@@ -2523,7 +2715,14 @@ fn pc_push(s: &mut impl System, c: &mut Call) -> Value {
         "rollback_binary": backup,
     });
     drop_nulls(&mut close_p);
-    let closed = apply(s, c, "close_install", format!("{request}.close"), close_p).is_ok();
+    let closed = apply_req(
+        s,
+        req.store_req,
+        "close_install",
+        format!("{request}.close"),
+        close_p,
+    )
+    .is_ok();
     if closed {
         make(
             json!(remote_commit),
@@ -2543,6 +2742,28 @@ fn pc_push(s: &mut impl System, c: &mut Call) -> Value {
             json!("store_unreadable"),
         )
     }
+}
+
+/// Pushes the local VPS `ont` binary to a remote checks account (`specs/ap/deliver.md` R62, R63).
+/// Returns the record's `pc` or `cloud` object; never changes VPS `end`, `code` or exit.
+fn pc_push(s: &mut impl System, c: &mut Call, target: &RemoteTarget, label: &str) -> Value {
+    let default_repo = c.r["repository"].as_str().unwrap_or_default();
+    push_remote_engine(
+        s,
+        &RemotePush {
+            target,
+            label,
+            store_req: c.r,
+            env: &c.env,
+            scratch: Path::new(&c.state),
+            by: &c.by,
+            reason: &c.r["reason"],
+            default_repo,
+            enforce_timer_limits: c.r.get("by").is_none(),
+            expected_pin: None,
+            close_dead_first: false,
+        },
+    )
 }
 /// A host entry under `AP_UNIT_DIR`: none, a regular file and its bytes, or anything else (a link, a
 /// directory, a file that cannot be read).
@@ -2916,6 +3137,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
         etc: None,
         etc_same: false,
         pc: None,
+        cloud: None,
         failed: None,
         env,
     };
@@ -2929,12 +3151,20 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
         c.rec["checkouts"] = Value::Null;
     }
     if let Some(p) = r.get("pc") {
-        c.pc = Some(Pc {
+        c.pc = Some(RemoteTarget {
             host: p["host"].as_str().unwrap_or_default().to_owned(),
             ssh: p["ssh"].as_str().unwrap_or_default().to_owned(),
             bin: p["bin"].as_str().unwrap_or_default().to_owned(),
         });
         c.rec["pc"] = Value::Null;
+    }
+    if let Some(cl) = r.get("cloud") {
+        c.cloud = Some(RemoteTarget {
+            host: cl["host"].as_str().unwrap_or_default().to_owned(),
+            ssh: cl["ssh"].as_str().unwrap_or_default().to_owned(),
+            bin: cl["bin"].as_str().unwrap_or_default().to_owned(),
+        });
+        c.rec["cloud"] = Value::Null;
     }
     (c.rec["by"], c.rec["repository"]) = (c.by.clone(), r["repository"].clone());
     let made = std::fs::create_dir_all(&c.state).is_ok();
@@ -2983,8 +3213,17 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
             .collect();
         c.rec["checkouts"] = json!(rows);
     }
-    if ended && r.get("rollback").is_none() && c.pc.is_some() {
-        c.rec["pc"] = pc_push(s, &mut c);
+    if ended
+        && r.get("rollback").is_none()
+        && let Some(pc) = c.pc.clone()
+    {
+        c.rec["pc"] = pc_push(s, &mut c, &pc, "pc");
+    }
+    if ended
+        && r.get("rollback").is_none()
+        && let Some(cloud) = c.cloud.clone()
+    {
+        c.rec["cloud"] = pc_push(s, &mut c, &cloud, "cloud");
     }
     if made && !ended {
         c.rec["output"] = keep_output(&c);

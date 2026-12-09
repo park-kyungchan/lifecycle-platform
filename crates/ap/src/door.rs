@@ -984,6 +984,7 @@ fn call_check(
         (&shared.stage.run, head),
         &served,
         by_skips,
+        shared.stage.store.as_deref(),
     );
     let closing = match ended {
         Ended::Exit(n) => Closing::Exit(n),

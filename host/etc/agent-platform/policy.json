@@ -154,6 +154,18 @@
         "ssh": "apstage@ap-stages",
         "work": "/home/apstage/work/ap-stages"
       }
+    },
+    "cloud": {
+      "ssh": "apcheck@gce-checks",
+      "work": "/home/apcheck/work/ap-checks",
+      "busy_load": 1.0,
+      "min_available_mb": 2560,
+      "start": {
+        "project": "project-7a7ef156-6ea9-43dd-a46",
+        "zone": "asia-northeast3-a",
+        "instance": "gce-checks"
+      },
+      "wait_seconds": 240
     }
   },
   "api": {

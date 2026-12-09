@@ -7860,3 +7860,109 @@ fn old_name_review_accepts() {
         json!({"commit": c(1), "why": "no_accepting_review"})
     );
 }
+
+// spec: specs/ap/deliver.md#R60
+// spec: specs/ap/deliver.md#R61
+// spec: specs/ap/deliver.md#R62
+// spec: specs/ap/deliver.md#R63
+// spec: specs/ap/deliver.md#R69
+#[test]
+fn r60_r63_cloud_engine_push_validates_pushes_when_up_and_never_starts_when_stopped() {
+    // 1. deploy/deliver.json carries both `pc` and `cloud` and passes `check_request`.
+    let live: Value = serde_json::from_str(include_str!("../../../deploy/deliver.json")).unwrap();
+    assert_eq!(check_request(&live), (json!({"status": "ok"}), 0));
+    assert_eq!(
+        live["cloud"],
+        json!({
+            "host": "cloud",
+            "ssh": "apcheck@gce-checks",
+            "bin": "/home/apcheck/.cargo/bin/ont"
+        })
+    );
+
+    // 2. Request validation for `cloud` (bad member, duplicate host with `pc`).
+    let w = W::new();
+    let mut bad = w.request();
+    bad["cloud"] = json!({"host": "cloud", "ssh": "root@gce-checks", "bin": "/a/b"});
+    let (v, exit) = check_request(&bad);
+    assert_eq!(
+        (exit, &v["code"], &v["detail"]["field"]),
+        (2, &json!("invalid_input"), &json!("cloud.ssh"))
+    );
+    assert!(v.get("cloud").is_none());
+
+    let mut dup = w.request();
+    dup["pc"] = json!({"host": "pc", "ssh": "apcheck@ap-checks", "bin": "/a/b"});
+    dup["cloud"] = json!({"host": "pc", "ssh": "apcheck@gce-checks", "bin": "/a/b"});
+    let (v, exit) = check_request(&dup);
+    assert_eq!(
+        (exit, &v["code"], &v["detail"]["field"]),
+        (2, &json!("invalid_input"), &json!("cloud.host"))
+    );
+
+    // 3. Stopped cloud VM -> `unreachable` / `cloud_unreachable`, zero gcloud calls, VPS exit 0.
+    let mut w = W::at_pin();
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    let v2 = fake_ont_script(&ec(2));
+    std::fs::write(w.p("ont-bin/ont"), &v2).unwrap();
+    plant_local_ont_installed(&mut w, &ec(2), 2);
+    w.pc_ssh = PcSsh::Script(std::collections::VecDeque::from([(255, String::new())]));
+    let mut req = w.request();
+    req["cloud"] =
+        json!({"host": "cloud", "ssh": "apcheck@gce-checks", "bin": w.p("cloud-bin/ont")});
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((exit, end(&v)), (0, ("current", "")), "{v}");
+    assert_eq!(v["cloud"]["host"], "cloud", "{v}");
+    assert_eq!(v["cloud"]["result"], "unreachable", "{v}");
+    assert_eq!(v["cloud"]["code"], "cloud_unreachable", "{v}");
+    assert!(
+        !w.calls.iter().any(|(p, _, _)| p == "gcloud"),
+        "deliver must never start a stopped cloud instance"
+    );
+
+    // 4. Running cloud VM -> gated push installs binary and records host `cloud`.
+    let mut w = W::at_pin();
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    let v2 = fake_ont_script(&ec(2));
+    let expected_sha = sha(&v2);
+    std::fs::write(w.p("ont-bin/ont"), &v2).unwrap();
+    plant_local_ont_installed(&mut w, &ec(2), 2);
+    w.pc_ssh = PcSsh::Local;
+    let mut req = w.request();
+    req["cloud"] =
+        json!({"host": "cloud", "ssh": "apcheck@gce-checks", "bin": w.p("cloud-bin/ont")});
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((exit, end(&v)), (0, ("current", "")), "{v}");
+    assert_eq!(v["cloud"]["host"], "cloud", "{v}");
+    assert_eq!(v["cloud"]["result"], "installed", "{v}");
+    assert_eq!(v["cloud"]["to"], ec(2), "{v}");
+    assert_eq!(v["cloud"]["sha256"], expected_sha, "{v}");
+    let starts = w.applies("start_install");
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0]["parameters"]["host"], oid("host", "cloud"));
+    assert_eq!(starts[0]["request_id"], format!("pc.cloud.{}.1", ec(2)));
+
+    // 5. Dead running `cloud` install attempt reconciled in step 2 (R61).
+    let mut w = W::at_pin();
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    let v2 = fake_ont_script(&ec(2));
+    std::fs::write(w.p("ont-bin/ont"), &v2).unwrap();
+    plant_local_ont_installed(&mut w, &ec(2), 2);
+    let dead_id = plant_pc_install(&mut w, "cloud", &ec(2), &"0".repeat(40), None, None, 1);
+    w.pc_ssh = PcSsh::Script(std::collections::VecDeque::from([
+        (255, String::new()), // dead check probe -> unreachable -> closed failed/dead_call
+        (255, String::new()), // cloud push probe -> unreachable
+    ]));
+    let mut req = w.request();
+    req["cloud"] =
+        json!({"host": "cloud", "ssh": "apcheck@gce-checks", "bin": w.p("cloud-bin/ont")});
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((exit, end(&v)), (0, ("current", "")), "{v}");
+    let closes = w.applies("close_install");
+    assert!(
+        closes.iter().any(
+            |c| c["parameters"]["install"] == dead_id && c["parameters"]["code"] == "dead_call"
+        ),
+        "{closes:?}"
+    );
+}

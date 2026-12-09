@@ -202,6 +202,7 @@ struct F {
     ont_version: Answer,
     /// `tailscale ssh` response for R33 (`Ok((exit, stdout))` or `Err(())` to hang/timeout).
     pc_ssh: Result<(i32, String), ()>,
+    cloud_ssh: Option<Result<(i32, String), ()>>,
     /// Extra environment variables visible via `System::environment()`.
     extra_env: Vec<(String, String)>,
     /// Virtual clock offset for fast timeout tests.
@@ -287,6 +288,7 @@ impl F {
             ap_version: ok(&format!("ap 0.1.0 {}\n", installed())),
             ont_version: ok(&format!("ont 0.1.0 {}\n", installed())),
             pc_ssh: Ok((0, format!("{}\n", sha("ont-binary\n")))),
+            cloud_ssh: None,
             extra_env: vec![],
             clock_offset: Cell::new(Duration::ZERO),
             advance_on_pause: Duration::ZERO,
@@ -1134,7 +1136,12 @@ impl System for F {
         }
         assert_eq!(argv[0], "tailscale", "unexpected launch {argv:?}");
         let [stdin, stdout, stderr] = files;
-        match &self.pc_ssh {
+        let reply = if argv.get(2).map(String::as_str) == Some("apcheck@gce-checks") {
+            self.cloud_ssh.as_ref().unwrap_or(&self.pc_ssh)
+        } else {
+            &self.pc_ssh
+        };
+        match reply {
             Ok((exit, out)) => Command::new("sh")
                 .args([
                     "-c",
@@ -5800,4 +5807,91 @@ fn r39_feed_quota_empty_skips_batch_and_errors_exit_1_or_3() {
     let (v, exit) = f.run(&["--feed-quota"]);
     assert_eq!(exit, 3, "{v}");
     assert_eq!(v["error"]["code"], "io_error");
+}
+
+// spec: specs/ap/watch.md#R30
+// spec: specs/ap/watch.md#R33
+#[test]
+fn r30_r33_stopped_cloud_is_never_pc_down_or_drift_and_drift_runs_only_when_it_answers() {
+    let cloud_policy = json!({
+        "hosts": {
+            "pc": {"ssh": "apcheck@ap-checks", "work": "/invented/work", "busy_load": 1.0},
+            "cloud": {
+                "ssh": "apcheck@gce-checks",
+                "work": "/invented/work",
+                "busy_load": 1.0,
+                "start": {"project": "proj-1", "zone": "asia-northeast3-a", "instance": "gce-checks"},
+                "wait_seconds": 240
+            }
+        }
+    });
+
+    // 1. Cloud rows and `cloud_*` reasons in checks.jsonl and door.jsonl never open `pc down`.
+    let mut f = F::quiet();
+    set_policy(&mut f, cloud_policy.clone());
+    f.pc_ssh = Ok((0, format!("{}\n", sha("ont-binary\n"))));
+    f.cloud_ssh = Some(Ok((255, String::new()))); // cloud stopped
+    let checks_rows = [
+        json!({"end": utc(BASE - 120), "host": "cloud", "reason": null}),
+        json!({"end": utc(BASE - 90), "host": "local", "reason": "cloud_start_failed"}),
+        json!({"end": utc(BASE - 60), "host": "local", "reason": "cloud_unreachable"}),
+        json!({"end": utc(BASE - 30), "host": "local", "reason": "cloud_engine_differs"}),
+        json!({"end": utc(BASE - 20), "host": "local", "reason": "cloud_busy"}),
+        json!({"end": utc(BASE - 15), "host": "local", "reason": "cloud_memory_low"}),
+        json!({"end": utc(BASE - 10), "host": "local", "reason": "cloud_lost"}),
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    let door_rows = [
+        json!({"at": utc(BASE - 50), "ms": 1000, "verb": "check", "exit": null, "reason": "cloud_start_failed"}),
+        json!({"at": utc(BASE - 40), "ms": 1000, "verb": "check", "exit": null, "reason": "cloud_unreachable"}),
+        json!({"at": utc(BASE - 30), "ms": 1000, "verb": "check", "exit": null, "reason": "cloud_lost"}),
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    f.files.insert(
+        "/var/lib/agent-platform/checks.jsonl".into(),
+        format!("{checks_rows}\n").into_bytes(),
+    );
+    f.files.insert(
+        "/var/lib/agent-platform/door.jsonl".into(),
+        format!("{door_rows}\n").into_bytes(),
+    );
+    let v = f.pass();
+    assert_eq!(v["detectors"]["host"]["state"], "ok", "{v}");
+    assert_eq!(drift_state(&v), "ok", "{v}");
+    assert_eq!(opened(&v), Vec::<String>::new(), "{v}");
+    assert!(
+        !f.programs().iter().any(|(p, _)| p == "gcloud"),
+        "watch must never invoke gcloud"
+    );
+
+    // 2. When cloud answers with tampered digest -> emits `drift cloud ont`; when stopped again -> no signal.
+    let bad_sha = sha("tampered-cloud-ont\n");
+    f.cloud_ssh = Some(Ok((0, format!("{bad_sha}\n"))));
+    f.at(5);
+    let v = f.pass();
+    let kc = k("drift", "drift cloud ont");
+    assert_eq!(opened(&v), vec![kc.clone()], "{v}");
+    assert_eq!(
+        f.finding(&kc)["evidence"],
+        format!(
+            "expected {}, actual {}, commit {}",
+            sha("ont-binary\n"),
+            bad_sha,
+            installed()
+        )
+    );
+
+    // 3. When cloud answers `ABSENT` -> emits `drift cloud ont absent` and closes `drift cloud ont`.
+    f.cloud_ssh = Some(Ok((0, "ABSENT\n".into())));
+    f.at(10);
+    let v = f.pass();
+    let ka = k("drift", "drift cloud ont absent");
+    assert_eq!(opened(&v), vec![ka.clone()], "{v}");
+    assert_eq!(v["closed"], json!([kc]), "{v}");
 }

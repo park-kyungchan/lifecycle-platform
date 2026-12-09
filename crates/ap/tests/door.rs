@@ -3599,6 +3599,125 @@ fn r27_owed_hows_run_here_once_each_and_leave_their_rows() {
     assert_eq!(result.unwrap().1, 0);
 }
 
+// spec: specs/ap/door.md#R4
+// spec: specs/ap/check.md#R4
+// spec: specs/ap/check.md#R15
+#[test]
+fn r4_door_places_heavy_check_on_cloud_when_pc_unreachable_and_falls_back_on_start_failure() {
+    if on_pc() {
+        return;
+    }
+    let f = Fake::new().with_policy();
+    let t = f.t.clone();
+    // Dual-host fake tailscale + fake gcloud on the door's PATH (`bin/`).
+    let ts = format!(
+        r#"#!/bin/sh
+pc={pc}
+cloud={cloud}
+run_host() {{
+  h=$1
+  env -i HOME="$h/home" PATH="$h/bin:/usr/bin:/bin" sh -c "$cmd"
+}}
+case $1 in
+ping)
+  host=$7
+  if [ "$host" = "ap-checks" ]; then exit 1; fi
+  if [ "$host" = "gce-checks" ] && [ -e "$cloud/running" ]; then exit 0; fi
+  exit 1 ;;
+ssh)
+  shift; dest=$1; shift; cmd=$*
+  h=$cloud
+  case $cmd in
+  *ap-check-probe*)
+    cmd=$(printf '%s' "$cmd" | sed "s#/proc/loadavg#$h/loadavg#; s#/proc/meminfo#$h/meminfo#; s#/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe#$h/no-ps#; s#(nproc)#(echo 12)#")
+    run_host "$h" < /dev/null; exit ;;
+  esac
+  cmd=$(printf '%s' "$cmd" | sed "s#/proc/meminfo#$h/meminfo#g")
+  cat > "$h/payload.tar"
+  run_host "$h" < "$h/payload.tar"; exit ;;
+esac
+exit 2
+"#,
+        pc = f.s("pc"),
+        cloud = f.s("cloud"),
+    );
+    write(&t.join("fakes/tailscale"), &ts, 0o755);
+    write(
+        &t.join("cloud/bin/bwrap"),
+        &PC_BWRAP.replace("@PC@", &f.s("cloud")),
+        0o755,
+    );
+    write(&t.join("cloud/loadavg"), "0.20 0.20 0.20 1/100 1\n", 0o644);
+    write(
+        &t.join("cloud/meminfo"),
+        "MemTotal:       32000000 kB\nMemAvailable:   25165824 kB\n",
+        0o644,
+    );
+    fs::create_dir_all(t.join("cloud/home")).unwrap();
+    let gcloud = format!(
+        r#"#!/bin/sh
+cloud={cloud}
+case $3 in
+describe)
+  [ ! -e "$cloud/start-fails" ] || exit 1
+  if [ -e "$cloud/running" ]; then echo RUNNING; else echo TERMINATED; fi
+  exit 0 ;;
+start)
+  [ ! -e "$cloud/start-fails" ] || exit 1
+  : > "$cloud/running"
+  exit 0 ;;
+esac
+exit 2
+"#,
+        cloud = f.s("cloud"),
+    );
+    write(&t.join("fakes/gcloud"), &gcloud, 0o755);
+    let policy = json!({
+        "models": {"allowed": ["sonnet"], "never": []},
+        "accounts": {"claude": [f.s("a1")]},
+        "hosts": {
+            "pc": {"ssh": "apcheck@ap-checks", "work": f.s("pc/work"), "busy_load": 1.0},
+            "cloud": {
+                "ssh": "apcheck@gce-checks",
+                "work": f.s("cloud/work"),
+                "busy_load": 1.0,
+                "min_available_mb": 2048,
+                "start": {"project": "proj-1", "zone": "asia-northeast3-a", "instance": "gce-checks"},
+                "wait_seconds": 30
+            }
+        }
+    });
+    write(&t.join("policy.json"), &policy.to_string(), 0o644);
+    write(&t.join("repo/check"), GREEN, 0o755);
+    let (door, repo) = (f.door(), f.s("repo"));
+    let r = f.request("implementer");
+    let running = f.start(r, true);
+
+    // 1. Whole check via door while PC is down and cloud VM is stopped -> starts VM and runs on cloud.
+    let (_, err, closing) = ask(&door, &check_request(&repo, &["./check"]));
+    let err = text(&err);
+    assert_eq!(closing, Some(json!({"exit": 0})));
+    assert!(
+        err.starts_with("check: on cloud (12 CPUs, load 0.20, 24576 MB available)\n"),
+        "{err}"
+    );
+    let rows = rows_of(&t);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["host"], "cloud", "{}", rows[0]);
+    assert_eq!(rows[0]["pc_cpus"], 12, "{}", rows[0]);
+
+    // 2. Cloud start failure -> closes `here` with `cloud_start_failed` and a call id.
+    fs::remove_file(t.join("cloud/running")).unwrap();
+    write(&t.join("cloud/start-fails"), "", 0o644);
+    let (_, _, closing) = ask(&door, &check_request(&repo, &["./check"]));
+    let c = closing.unwrap();
+    assert_eq!(c["here"], "cloud_start_failed", "{c}");
+    assert!(c["call"].as_str().is_some_and(|s| s.len() == 32), "{c}");
+
+    let (_, result) = running.finish();
+    assert_eq!(result.unwrap().1, 0);
+}
+
 // spec: specs/ap/check.md#R27
 // spec: specs/ap/door.md#R4
 #[test]
