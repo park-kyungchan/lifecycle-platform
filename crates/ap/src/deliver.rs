@@ -2440,6 +2440,43 @@ fn start_remote(
     Ok(edit["id"].clone())
 }
 
+/// Returns true when automatic timer pushes of `pin` to remote `host` are currently suppressed
+/// because the newest ended forward `install` attempt for `(ENGINE, host, commit=pin)` ended
+/// `failed_restored` or `failed`, or `pin` already has 3+ `not_started` forward attempts with no
+/// `installed` attempt (so waking a stopped cloud VM to push `pin` would only fail suppressed).
+pub(crate) fn remote_pin_suppressed(
+    s: &mut impl System,
+    store_req: &Value,
+    host: &str,
+    pin: &str,
+) -> bool {
+    let target = id("installed_artifact", ENGINE);
+    let Ok((all, _)) = search_req(s, store_req, "install", &[("target", target)]) else {
+        return false;
+    };
+    let mut on_host: Vec<Value> = all.into_iter().filter(|a| is_host(a, host)).collect();
+    on_host.sort_by_key(|a| std::cmp::Reverse((prop(a, "started_at"), prop(a, "closed_at"))));
+    let on_pin: Vec<&Value> = on_host
+        .iter()
+        .filter(|a| prop(a, "kind") == "forward" && prop(a, "commit") == pin)
+        .collect();
+    let ended = ["installed", "failed_restored", "failed"];
+    if let Some(newest) = on_pin
+        .iter()
+        .find(|a| ended.contains(&prop(a, "outcome").as_str()))
+    {
+        return matches!(
+            prop(newest, "outcome").as_str(),
+            "failed_restored" | "failed"
+        );
+    }
+    let not_started = on_pin
+        .iter()
+        .filter(|a| prop(a, "outcome") == "not_started")
+        .count();
+    not_started >= 3
+}
+
 /// Shared reviewed-attempt gated remote engine push (`specs/ap/deliver.md` R62, R63, R69),
 /// used by `ap deliver` (for `pc` and `cloud`) and by `ap check` when waking `cloud` whose
 /// engine differs (`specs/ap/check.md` R19). Never starts a stopped instance.

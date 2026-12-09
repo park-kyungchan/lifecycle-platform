@@ -3118,7 +3118,7 @@ cloud={cloud}
 echo "$*" >> "$cloud/gcloud-calls"
 case $3 in
 describe)
-  if [ -e "$cloud/running" ]; then echo RUNNING; else echo TERMINATED; fi
+  if [ -e "$cloud/running" ]; then echo '{{"status":"RUNNING"}}'; else echo '{{"status":"TERMINATED"}}'; fi
   exit 0 ;;
 start)
   [ ! -e "$cloud/start-fails" ] || exit 1

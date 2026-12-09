@@ -3670,7 +3670,7 @@ cloud={cloud}
 case $3 in
 describe)
   [ ! -e "$cloud/start-fails" ] || exit 1
-  if [ -e "$cloud/running" ]; then echo RUNNING; else echo TERMINATED; fi
+  if [ -e "$cloud/running" ]; then echo '{{"status":"RUNNING"}}'; else echo '{{"status":"TERMINATED"}}'; fi
   exit 0 ;;
 start)
   [ ! -e "$cloud/start-fails" ] || exit 1
@@ -3703,7 +3703,7 @@ exit 2
     let r = f.request("implementer");
     let running = f.start(r, true);
 
-    // 1. Whole check via door with timeout >= wait_seconds + 600 while PC is down and cloud VM is
+    // 1. Whole check via door with timeout >= wait_seconds + 750 while PC is down and cloud VM is
     //    stopped -> starts VM and runs on cloud, recording `host: "cloud"` in door.jsonl and
     //    keeping `reason: "pc_unreachable"` in checks.jsonl.
     let mut cloud_req = check_request(&repo, &["./check"]);
@@ -3737,7 +3737,7 @@ exit 2
     assert_eq!(c["here"], "cloud_start_failed", "{c}");
     assert!(c["call"].as_str().is_some_and(|s| s.len() == 32), "{c}");
 
-    // 3. Short timeout (< wait_seconds + 600) -> does not wake cloud, returns `here` `pc_unreachable`.
+    // 3. Short timeout (< wait_seconds + 750) -> does not wake cloud, returns `here` `pc_unreachable`.
     let (_, _, closing) = ask(&door, &check_request(&repo, &["./check"]));
     let c = closing.unwrap();
     assert_eq!(c["here"], "pc_unreachable", "{c}");
