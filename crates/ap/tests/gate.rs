@@ -1677,7 +1677,7 @@ mod merge_loop {
 
     // spec: specs/ap/gate.md#R4
     #[test]
-    fn merge_level_head_without_github_lead_review_stops_review_missing() {
+    fn merge_level_head_without_github_lead_review_posts_success_and_merges() {
         let fx = BareFixture::new("probe-no-gh-status");
         let h1 = fx.commit_on("feat/pr", "a.txt", "base a\nchange\n", "change");
         let mut fake = MergeFake::new(
@@ -1696,12 +1696,42 @@ mod merge_loop {
             "scratch_dir": fx.scratch_str(),
         });
         let (ans, code) = execute_merge(&mut fake, &req).unwrap();
+        assert_eq!((ans["end"].as_str(), code), (Some("merged"), 0), "{ans}");
+        assert_eq!(ans["rounds"][0]["posted_lead_review"], true, "{ans}");
+        assert_eq!(fake.posted_statuses.len(), 1, "{ans}");
+        assert!(fake.posted_statuses[0].0.ends_with(&h1), "{ans}");
+        assert_eq!(fake.posted_statuses[0].1, "state=success", "{ans}");
+        assert_eq!(fake.merge_calls.len(), 1, "{ans}");
+    }
+
+    // spec: specs/ap/gate.md#R4
+    #[test]
+    fn merge_level_head_with_failed_github_lead_review_stops_review_missing() {
+        let fx = BareFixture::new("probe-failed-gh-status");
+        let h1 = fx.commit_on("feat/pr", "a.txt", "base a\nchange\n", "change");
+        let mut fake = MergeFake::new(
+            &fx,
+            "feat/pr",
+            &h1,
+            vec!["SUCCESS"],
+            vec![MergeAction::Succeed],
+        );
+        fake.lead_reviews.insert(h1.clone(), "failure".into());
+        let req = json!({
+            "repository": "o/r",
+            "pull_request": 7,
+            "head": h1,
+            "remote": fx.remote_str(),
+            "scratch_dir": fx.scratch_str(),
+        });
+        let (ans, code) = execute_merge(&mut fake, &req).unwrap();
         assert_eq!(
             (ans["end"].as_str(), code),
             (Some("review_missing"), 11),
             "{ans}"
         );
         assert_eq!(ans["review_missing"]["reason"], "lead_review_not_success");
+        assert!(fake.posted_statuses.is_empty(), "{ans}");
         assert!(fake.merge_calls.is_empty(), "{ans}");
     }
 

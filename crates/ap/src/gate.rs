@@ -3,6 +3,8 @@
 //! No reviewer is waited for unless named: the review of a unit is its own `verifier` stage. It decides nothing a person decides: it
 //! resolves no thread, posts no status, merges nothing and calls no store. Its only writes are the
 //! ready mark of a draft and the one toggle of draft and ready that asks for a review of the head.
+//! `ap gate merge` (`specs/ap/gate.md` R1-R4) is the exception: it re-levels, carries a review,
+//! posts `lead-review` `success` for a store-verified accept and merges.
 use crate::host::{Failure, System, args, error, fail, require, text};
 use crate::review::{self, GIT_SAFE};
 use serde_json::{Value, json};
@@ -1023,7 +1025,18 @@ pub fn execute_merge(s: &mut impl System, r: &Value) -> Result<(Value, u8), Fail
                     break 'rounds "review_missing";
                 }
             };
-            let lead_state = review::lead_review(s, &q.repository, &current_head);
+            let mut lead_state = review::lead_review(s, &q.repository, &current_head);
+            // A Lead's packet review closed by `ap review close` posts no status; the store has
+            // just verified it, so the gate posts `success` as the unit merge does (unit-run R31).
+            // A `failure` or `error` (a revoke, a rejection, a failed merge) is never overwritten.
+            if !matches!(lead_state.as_deref(), Some("success" | "failure" | "error")) {
+                let key = review_id["native_key"].as_str().unwrap_or("");
+                let target = json!({"repository": q.repository, "head": current_head});
+                if review::post(s, &target, "success", &format!("review {key} accept")).is_ok() {
+                    round_obj["posted_lead_review"] = json!(true);
+                    lead_state = review::lead_review(s, &q.repository, &current_head);
+                }
+            }
             if lead_state.as_deref() != Some("success") {
                 let detail = json!({
                     "reason": "lead_review_not_success",
