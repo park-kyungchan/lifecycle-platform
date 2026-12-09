@@ -1,0 +1,1994 @@
+{
+ "seeds": [
+  {
+   "role": "lead",
+   "action_type": "declare_host",
+   "parameters": {
+    "host": {
+     "object_type": "host",
+     "namespace": {
+      "instance": "vps://palantirkc",
+      "account": "root"
+     },
+     "native_key": "local"
+    },
+    "node": "scratch-vps",
+    "machine": "vps"
+   },
+   "now": "2026-12-09T08:00:00Z"
+  },
+  {
+   "role": "lead",
+   "action_type": "declare_host",
+   "parameters": {
+    "host": {
+     "object_type": "host",
+     "namespace": {
+      "instance": "vps://palantirkc",
+      "account": "root"
+     },
+     "native_key": "pc"
+    },
+    "node": "scratch-pc",
+    "machine": "pc"
+   },
+   "now": "2026-12-09T08:00:00Z"
+  },
+  {
+   "role": "lead",
+   "action_type": "set_hold",
+   "parameters": {
+    "subject": {
+     "object_type": "host",
+     "namespace": {
+      "instance": "vps://palantirkc",
+      "account": "root"
+     },
+     "native_key": "local"
+    },
+    "effect": "synthetic effect one",
+    "until": "synthetic condition"
+   },
+   "now": "2026-12-09T09:00:00Z"
+  },
+  {
+   "role": "lead",
+   "action_type": "set_hold",
+   "parameters": {
+    "subject": {
+     "object_type": "host",
+     "namespace": {
+      "instance": "vps://palantirkc",
+      "account": "root"
+     },
+     "native_key": "pc"
+    },
+    "effect": "synthetic effect two",
+    "until": "synthetic condition"
+   },
+   "now": "2026-12-09T09:00:00Z"
+  },
+  {
+   "role": "lead",
+   "action_type": "record_request",
+   "parameters": {
+    "words": "synthetic: lift hold one",
+    "words_verified": true,
+    "reading": "synthetic",
+    "kind": "decision",
+    "topic": "proof-w2",
+    "said_at": "2026-12-09T10:00:00Z",
+    "record": "/synthetic/session.jsonl#1"
+   },
+   "now": "2026-12-09T10:30:00Z"
+  },
+  {
+   "role": "lead",
+   "action_type": "record_request",
+   "parameters": {
+    "words": "synthetic: unverified",
+    "words_verified": false,
+    "reading": "synthetic",
+    "kind": "order",
+    "topic": "proof-w2",
+    "said_at": "2026-12-09T10:05:00Z",
+    "record": "/synthetic/session.jsonl#2"
+   },
+   "now": "2026-12-09T10:30:00Z"
+  },
+  {
+   "role": "lead",
+   "action_type": "record_request",
+   "parameters": {
+    "words": "synthetic: said before the hold",
+    "words_verified": true,
+    "reading": "synthetic",
+    "kind": "decision",
+    "topic": "proof-w2",
+    "said_at": "2026-12-09T08:00:00Z",
+    "record": "/synthetic/session.jsonl#3"
+   },
+   "now": "2026-12-09T10:30:00Z"
+  },
+  {
+   "role": "lead",
+   "action_type": "record_request",
+   "parameters": {
+    "words": "synthetic: a preference",
+    "words_verified": true,
+    "reading": "synthetic",
+    "kind": "preference",
+    "topic": "proof-w2",
+    "said_at": "2026-12-09T10:10:00Z",
+    "record": "/synthetic/session.jsonl#4"
+   },
+   "now": "2026-12-09T10:30:00Z"
+  },
+  {
+   "role": "lead",
+   "action_type": "record_request",
+   "parameters": {
+    "words": "synthetic: remove secret S",
+    "words_verified": true,
+    "reading": "synthetic",
+    "kind": "decision",
+    "topic": "proof-w2",
+    "said_at": "2026-12-09T10:15:00Z",
+    "record": "/synthetic/session.jsonl#5"
+   },
+   "now": "2026-12-09T10:30:00Z"
+  },
+  {
+   "role": "lead",
+   "action_type": "record_request",
+   "parameters": {
+    "words": "synthetic: install ont by hand",
+    "words_verified": true,
+    "reading": "synthetic",
+    "kind": "order",
+    "topic": "proof-w2",
+    "said_at": "2026-12-09T10:20:00Z",
+    "record": "/synthetic/session.jsonl#6"
+   },
+   "now": "2026-12-09T10:30:00Z"
+  },
+  {
+   "role": "lead",
+   "action_type": "record_request",
+   "parameters": {
+    "words": "synthetic: lift hold two",
+    "words_verified": true,
+    "reading": "synthetic",
+    "kind": "decision",
+    "topic": "proof-w2",
+    "said_at": "2026-12-09T10:25:00Z",
+    "record": "/synthetic/session.jsonl#7"
+   },
+   "now": "2026-12-09T10:30:00Z"
+  },
+  {
+   "role": "lead",
+   "action_type": "record_request",
+   "parameters": {
+    "words": "synthetic: delete path P",
+    "words_verified": true,
+    "reading": "synthetic",
+    "kind": "decision",
+    "topic": "proof-w2",
+    "said_at": "2026-12-09T10:26:00Z",
+    "record": "/synthetic/session.jsonl#8"
+   },
+   "now": "2026-12-09T10:30:00Z"
+  },
+  {
+   "role": "lead",
+   "action_type": "record_request",
+   "parameters": {
+    "words": "synthetic: move key K custody",
+    "words_verified": true,
+    "reading": "synthetic",
+    "kind": "decision",
+    "topic": "proof-w2",
+    "said_at": "2026-12-09T10:27:00Z",
+    "record": "/synthetic/session.jsonl#9"
+   },
+   "now": "2026-12-09T10:30:00Z"
+  },
+  {
+   "role": "lead",
+   "action_type": "record_request",
+   "parameters": {
+    "words": "synthetic: merge PR N by bypass",
+    "words_verified": true,
+    "reading": "synthetic",
+    "kind": "decision",
+    "topic": "proof-w2",
+    "said_at": "2026-12-09T10:28:00Z",
+    "record": "/synthetic/session.jsonl#10"
+   },
+   "now": "2026-12-09T10:30:00Z"
+  },
+  {
+   "role": "lead",
+   "action_type": "record_request",
+   "parameters": {
+    "words": "synthetic: verified flag but no record",
+    "words_verified": true,
+    "reading": "synthetic",
+    "kind": "decision",
+    "topic": "proof-w2",
+    "said_at": "2026-12-09T10:29:00Z"
+   },
+   "now": "2026-12-09T10:30:00Z"
+  },
+  {
+   "role": "lead",
+   "action_type": "start_run",
+   "parameters": {
+    "role": "implementer",
+    "runtime": "claude",
+    "model": "opus"
+   },
+   "now": "2026-12-09T09:00:00Z"
+  },
+  {
+   "role": "lead",
+   "action_type": "close_run",
+   "parameters": {
+    "run": {
+     "namespace": {
+      "account": "root",
+      "instance": "vps://palantirkc"
+     },
+     "native_key": "act-rq-9a504c1b164ab7f01bbe60daf189e51b",
+     "object_type": "run"
+    },
+    "state": "timeout"
+   },
+   "now": "2026-12-09T09:47:00Z"
+  },
+  {
+   "role": "lead",
+   "action_type": "start_run",
+   "parameters": {
+    "role": "implementer",
+    "runtime": "claude",
+    "model": "opus"
+   },
+   "now": "2026-12-09T09:10:00Z"
+  },
+  {
+   "role": "lead",
+   "action_type": "close_run",
+   "parameters": {
+    "run": {
+     "namespace": {
+      "account": "root",
+      "instance": "vps://palantirkc"
+     },
+     "native_key": "act-rq-4b2dc97d2024786141249768571f2a02",
+     "object_type": "run"
+    },
+    "state": "cut"
+   },
+   "now": "2026-12-09T09:22:00Z"
+  },
+  {
+   "role": "lead",
+   "action_type": "start_run",
+   "parameters": {
+    "role": "implementer",
+    "runtime": "claude",
+    "model": "opus"
+   },
+   "now": "2026-12-09T09:20:00Z"
+  },
+  {
+   "role": "lead",
+   "action_type": "close_run",
+   "parameters": {
+    "run": {
+     "namespace": {
+      "account": "root",
+      "instance": "vps://palantirkc"
+     },
+     "native_key": "act-rq-0aba2892976192a0dd07ebc647578816",
+     "object_type": "run"
+    },
+    "state": "killed"
+   },
+   "now": "2026-12-09T09:25:00Z"
+  },
+  {
+   "role": "lead",
+   "action_type": "start_run",
+   "parameters": {
+    "role": "implementer",
+    "runtime": "claude",
+    "model": "opus"
+   },
+   "now": "2026-12-09T09:30:00Z"
+  },
+  {
+   "role": "lead",
+   "action_type": "close_run",
+   "parameters": {
+    "run": {
+     "namespace": {
+      "account": "root",
+      "instance": "vps://palantirkc"
+     },
+     "native_key": "act-rq-4563941ece3ed2ea5cd2b4cd96c9282a",
+     "object_type": "run"
+    },
+    "state": "ok"
+   },
+   "now": "2026-12-09T09:40:00Z"
+  }
+ ],
+ "words": {
+  "W1": {
+   "object_type": "owner_word",
+   "namespace": {
+    "instance": "vps://palantirkc",
+    "account": "root"
+   },
+   "native_key": "act-rq-a29be83da10b12338150e3e761c007cb"
+  },
+  "W7": {
+   "object_type": "owner_word",
+   "namespace": {
+    "instance": "vps://palantirkc",
+    "account": "root"
+   },
+   "native_key": "act-rq-f70b2181542f1cd0bc960a1607137be2"
+  },
+  "W7b": {
+   "object_type": "owner_word",
+   "namespace": {
+    "instance": "vps://palantirkc",
+    "account": "root"
+   },
+   "native_key": "act-rq-5135ed0031db5320e8f9c7e71fb4dab8"
+  },
+  "W5": {
+   "object_type": "owner_word",
+   "namespace": {
+    "instance": "vps://palantirkc",
+    "account": "root"
+   },
+   "native_key": "act-rq-8e6bafbf5500d283578b5a39b883e3f5"
+  },
+  "W8": {
+   "object_type": "owner_word",
+   "namespace": {
+    "instance": "vps://palantirkc",
+    "account": "root"
+   },
+   "native_key": "act-rq-cb71a2d37c660db44e046975991f2bd3"
+  },
+  "W9": {
+   "object_type": "owner_word",
+   "namespace": {
+    "instance": "vps://palantirkc",
+    "account": "root"
+   },
+   "native_key": "act-rq-d5a00d628f2ff32de2c79aab699d2568"
+  },
+  "W10": {
+   "object_type": "owner_word",
+   "namespace": {
+    "instance": "vps://palantirkc",
+    "account": "root"
+   },
+   "native_key": "act-rq-d00eee8004d6feb97e0040029e385d80"
+  },
+  "W6": {
+   "object_type": "owner_word",
+   "namespace": {
+    "instance": "vps://palantirkc",
+    "account": "root"
+   },
+   "native_key": "act-rq-e5322a201b165d36018af7b7ec38c5b8"
+  },
+  "W6t": {
+   "object_type": "owner_word",
+   "namespace": {
+    "instance": "vps://palantirkc",
+    "account": "root"
+   },
+   "native_key": "act-rq-c937e37269a5ca282d27a594bee782b3"
+  }
+ },
+ "suite": [
+  {
+   "name": "G1 hold lift (role lead): refusal, the criteria of grant, way out, reuse, other hold, revoke and grant again",
+   "role": "lead",
+   "steps": [
+    {
+     "action_type": "lift_hold",
+     "parameters": {
+      "hold": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-896d5102ae24b9878b927e72bdca8e01",
+       "object_type": "hold"
+      },
+      "reason": "synthetic"
+     },
+     "request_id": "h-1"
+    },
+    {
+     "action_type": "grant_owner_word",
+     "parameters": {
+      "request": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-29ea4d62ac8bd940532deb52ef5d0390",
+       "object_type": "request"
+      },
+      "act_class": "hold_lift",
+      "hold": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-896d5102ae24b9878b927e72bdca8e01",
+       "object_type": "hold"
+      }
+     },
+     "request_id": "g-r2"
+    },
+    {
+     "action_type": "grant_owner_word",
+     "parameters": {
+      "request": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-4f012049be12d83e1ec630010f03b789",
+       "object_type": "request"
+      },
+      "act_class": "hold_lift",
+      "hold": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-896d5102ae24b9878b927e72bdca8e01",
+       "object_type": "hold"
+      }
+     },
+     "request_id": "g-r11"
+    },
+    {
+     "action_type": "grant_owner_word",
+     "parameters": {
+      "request": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-510f877a0ba689dff89ba1d7c3ca8c41",
+       "object_type": "request"
+      },
+      "act_class": "hold_lift",
+      "hold": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-896d5102ae24b9878b927e72bdca8e01",
+       "object_type": "hold"
+      }
+     },
+     "request_id": "g-r3"
+    },
+    {
+     "action_type": "grant_owner_word",
+     "parameters": {
+      "request": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-5292013d302b7a50becf27cf1a2127a3",
+       "object_type": "request"
+      },
+      "act_class": "hold_lift",
+      "hold": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-896d5102ae24b9878b927e72bdca8e01",
+       "object_type": "hold"
+      }
+     },
+     "request_id": "g-r4"
+    },
+    {
+     "action_type": "grant_owner_word",
+     "parameters": {
+      "request": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-fef9e8817fdab1b85217fb38e0710e6f",
+       "object_type": "request"
+      },
+      "act_class": "hold_lift"
+     },
+     "request_id": "g-r1a"
+    },
+    {
+     "action_type": "grant_owner_word",
+     "parameters": {
+      "request": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-fef9e8817fdab1b85217fb38e0710e6f",
+       "object_type": "request"
+      },
+      "act_class": "hold_lift",
+      "hold": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-896d5102ae24b9878b927e72bdca8e01",
+       "object_type": "hold"
+      },
+      "target": "x"
+     },
+     "request_id": "g-r1b"
+    },
+    {
+     "action_type": "grant_owner_word",
+     "parameters": {
+      "request": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-fef9e8817fdab1b85217fb38e0710e6f",
+       "object_type": "request"
+      },
+      "act_class": "hold_lift",
+      "hold": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-896d5102ae24b9878b927e72bdca8e01",
+       "object_type": "hold"
+      }
+     },
+     "request_id": "w1"
+    },
+    {
+     "action_type": "grant_owner_word",
+     "parameters": {
+      "request": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-fef9e8817fdab1b85217fb38e0710e6f",
+       "object_type": "request"
+      },
+      "act_class": "hold_lift",
+      "hold": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-645ada1467f55ed1a5929d2540a28033",
+       "object_type": "hold"
+      }
+     },
+     "request_id": "g-r1c"
+    },
+    {
+     "action_type": "lift_hold",
+     "parameters": {
+      "hold": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-645ada1467f55ed1a5929d2540a28033",
+       "object_type": "hold"
+      },
+      "reason": "synthetic",
+      "owner_word": {
+       "object_type": "owner_word",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "act-rq-a29be83da10b12338150e3e761c007cb"
+      }
+     },
+     "request_id": "h-4"
+    },
+    {
+     "action_type": "lift_hold",
+     "parameters": {
+      "hold": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-896d5102ae24b9878b927e72bdca8e01",
+       "object_type": "hold"
+      },
+      "reason": "synthetic",
+      "owner_word": {
+       "object_type": "owner_word",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "act-rq-a29be83da10b12338150e3e761c007cb"
+      }
+     },
+     "request_id": "h-5"
+    },
+    {
+     "action_type": "lift_hold",
+     "parameters": {
+      "hold": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-896d5102ae24b9878b927e72bdca8e01",
+       "object_type": "hold"
+      },
+      "reason": "synthetic",
+      "owner_word": {
+       "object_type": "owner_word",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "act-rq-a29be83da10b12338150e3e761c007cb"
+      }
+     },
+     "request_id": "h-6"
+    },
+    {
+     "action_type": "grant_owner_word",
+     "parameters": {
+      "request": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-290e9e54b331c4cee6158a6a67a83344",
+       "object_type": "request"
+      },
+      "act_class": "hold_lift",
+      "hold": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-645ada1467f55ed1a5929d2540a28033",
+       "object_type": "hold"
+      }
+     },
+     "request_id": "w7"
+    },
+    {
+     "action_type": "revoke_owner_word",
+     "parameters": {
+      "owner_word": {
+       "object_type": "owner_word",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "act-rq-f70b2181542f1cd0bc960a1607137be2"
+      },
+      "reason": "synthetic"
+     },
+     "request_id": "h-8"
+    },
+    {
+     "action_type": "lift_hold",
+     "parameters": {
+      "hold": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-645ada1467f55ed1a5929d2540a28033",
+       "object_type": "hold"
+      },
+      "reason": "synthetic",
+      "owner_word": {
+       "object_type": "owner_word",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "act-rq-f70b2181542f1cd0bc960a1607137be2"
+      }
+     },
+     "request_id": "h-9"
+    },
+    {
+     "action_type": "grant_owner_word",
+     "parameters": {
+      "request": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-290e9e54b331c4cee6158a6a67a83344",
+       "object_type": "request"
+      },
+      "act_class": "hold_lift",
+      "hold": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-645ada1467f55ed1a5929d2540a28033",
+       "object_type": "hold"
+      }
+     },
+     "request_id": "w7b"
+    },
+    {
+     "action_type": "lift_hold",
+     "parameters": {
+      "hold": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-645ada1467f55ed1a5929d2540a28033",
+       "object_type": "hold"
+      },
+      "reason": "synthetic",
+      "owner_word": {
+       "object_type": "owner_word",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "act-rq-5135ed0031db5320e8f9c7e71fb4dab8"
+      }
+     },
+     "request_id": "h-11"
+    },
+    {
+     "fn": "sql_owner_words",
+     "args": {
+      "since": "2026-12-09T00:00:00Z",
+      "until": "2026-12-10T00:00:00Z"
+     }
+    }
+   ]
+  },
+  {
+   "name": "G2 grant by a role other than lead (role dispatch)",
+   "role": "dispatch",
+   "steps": [
+    {
+     "action_type": "grant_owner_word",
+     "parameters": {
+      "request": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-fef9e8817fdab1b85217fb38e0710e6f",
+       "object_type": "request"
+      },
+      "act_class": "hold_lift",
+      "hold": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-896d5102ae24b9878b927e72bdca8e01",
+       "object_type": "hold"
+      }
+     },
+     "request_id": "d-1"
+    }
+   ]
+  },
+  {
+   "name": "G3 a request that grounds a word is not superseded (role lead)",
+   "role": "lead",
+   "steps": [
+    {
+     "action_type": "grant_owner_word",
+     "parameters": {
+      "request": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-fef9e8817fdab1b85217fb38e0710e6f",
+       "object_type": "request"
+      },
+      "act_class": "hold_lift",
+      "hold": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-896d5102ae24b9878b927e72bdca8e01",
+       "object_type": "hold"
+      }
+     },
+     "request_id": "w1"
+    },
+    {
+     "action_type": "supersede_request",
+     "parameters": {
+      "request": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-fef9e8817fdab1b85217fb38e0710e6f",
+       "object_type": "request"
+      },
+      "words": "synthetic: lift hold one",
+      "words_verified": true,
+      "record": "/synthetic/session.jsonl#1",
+      "reading": "synthetic",
+      "kind": "decision",
+      "topic": "proof-w2",
+      "said_at": "2026-12-09T10:00:00Z"
+     },
+     "request_id": "s-2"
+    },
+    {
+     "action_type": "supersede_request",
+     "parameters": {
+      "request": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-5292013d302b7a50becf27cf1a2127a3",
+       "object_type": "request"
+      },
+      "words": "synthetic: a preference",
+      "words_verified": true,
+      "record": "/synthetic/session.jsonl#4",
+      "reading": "synthetic",
+      "kind": "preference",
+      "topic": "proof-w2",
+      "said_at": "2026-12-09T10:10:00Z"
+     },
+     "request_id": "s-3"
+    }
+   ]
+  },
+  {
+   "name": "G4 off-store acts (role lead): secret removal, deletion, key custody, bypass merge, a policy file installed by hand; a hold word used off-store",
+   "role": "lead",
+   "steps": [
+    {
+     "action_type": "use_owner_word",
+     "parameters": {
+      "owner_word": {
+       "object_type": "owner_word",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "no-such-word"
+      },
+      "act_class": "secret_removal",
+      "target": "repo-x secret S"
+     },
+     "request_id": "o-1"
+    },
+    {
+     "action_type": "grant_owner_word",
+     "parameters": {
+      "request": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-48fcfb051e4e1acef1b044e20cdf887d",
+       "object_type": "request"
+      },
+      "act_class": "secret_removal"
+     },
+     "request_id": "g-5a"
+    },
+    {
+     "action_type": "grant_owner_word",
+     "parameters": {
+      "request": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-48fcfb051e4e1acef1b044e20cdf887d",
+       "object_type": "request"
+      },
+      "act_class": "secret_removal",
+      "target": "repo-x secret S"
+     },
+     "request_id": "w5"
+    },
+    {
+     "action_type": "use_owner_word",
+     "parameters": {
+      "owner_word": {
+       "object_type": "owner_word",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "act-rq-8e6bafbf5500d283578b5a39b883e3f5"
+      },
+      "act_class": "deletion",
+      "target": "repo-x secret S"
+     },
+     "request_id": "o-4"
+    },
+    {
+     "action_type": "use_owner_word",
+     "parameters": {
+      "owner_word": {
+       "object_type": "owner_word",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "act-rq-8e6bafbf5500d283578b5a39b883e3f5"
+      },
+      "act_class": "secret_removal",
+      "target": "repo-x secret T"
+     },
+     "request_id": "o-5"
+    },
+    {
+     "action_type": "use_owner_word",
+     "parameters": {
+      "owner_word": {
+       "object_type": "owner_word",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "act-rq-8e6bafbf5500d283578b5a39b883e3f5"
+      },
+      "act_class": "secret_removal",
+      "target": "repo-x secret S"
+     },
+     "request_id": "o-6"
+    },
+    {
+     "action_type": "use_owner_word",
+     "parameters": {
+      "owner_word": {
+       "object_type": "owner_word",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "act-rq-8e6bafbf5500d283578b5a39b883e3f5"
+      },
+      "act_class": "secret_removal",
+      "target": "repo-x secret S"
+     },
+     "request_id": "o-7"
+    },
+    {
+     "action_type": "use_owner_word",
+     "parameters": {
+      "owner_word": {
+       "object_type": "owner_word",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "no-such-word"
+      },
+      "act_class": "deletion",
+      "target": "path P"
+     },
+     "request_id": "o-8"
+    },
+    {
+     "action_type": "grant_owner_word",
+     "parameters": {
+      "request": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-5805971b578216c1403af4ddd1e6c103",
+       "object_type": "request"
+      },
+      "act_class": "deletion",
+      "target": "path P"
+     },
+     "request_id": "w8"
+    },
+    {
+     "action_type": "use_owner_word",
+     "parameters": {
+      "owner_word": {
+       "object_type": "owner_word",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "act-rq-cb71a2d37c660db44e046975991f2bd3"
+      },
+      "act_class": "deletion",
+      "target": "path P"
+     },
+     "request_id": "o-10"
+    },
+    {
+     "action_type": "use_owner_word",
+     "parameters": {
+      "owner_word": {
+       "object_type": "owner_word",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "no-such-word"
+      },
+      "act_class": "key_custody",
+      "target": "key K"
+     },
+     "request_id": "o-11"
+    },
+    {
+     "action_type": "grant_owner_word",
+     "parameters": {
+      "request": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-1084fc9178b7e5cbc72627c0f962f12a",
+       "object_type": "request"
+      },
+      "act_class": "key_custody",
+      "target": "key K"
+     },
+     "request_id": "w9"
+    },
+    {
+     "action_type": "use_owner_word",
+     "parameters": {
+      "owner_word": {
+       "object_type": "owner_word",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "act-rq-d5a00d628f2ff32de2c79aab699d2568"
+      },
+      "act_class": "key_custody",
+      "target": "key K"
+     },
+     "request_id": "o-13"
+    },
+    {
+     "action_type": "use_owner_word",
+     "parameters": {
+      "owner_word": {
+       "object_type": "owner_word",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "no-such-word"
+      },
+      "act_class": "bypass_merge",
+      "target": "repo-x pull 9"
+     },
+     "request_id": "o-14"
+    },
+    {
+     "action_type": "grant_owner_word",
+     "parameters": {
+      "request": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-dbb077b199c55fdb657f9b76437ed951",
+       "object_type": "request"
+      },
+      "act_class": "bypass_merge",
+      "target": "repo-x pull 9"
+     },
+     "request_id": "w10"
+    },
+    {
+     "action_type": "use_owner_word",
+     "parameters": {
+      "owner_word": {
+       "object_type": "owner_word",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "act-rq-d00eee8004d6feb97e0040029e385d80"
+      },
+      "act_class": "bypass_merge",
+      "target": "repo-x pull 9"
+     },
+     "request_id": "o-16"
+    },
+    {
+     "action_type": "grant_owner_word",
+     "parameters": {
+      "request": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-f1b85d1c10c7d6f7ade5d31ea4c6b587",
+       "object_type": "request"
+      },
+      "act_class": "host_install",
+      "target": "/etc/agent-platform/policy.json on local"
+     },
+     "request_id": "w6t"
+    },
+    {
+     "action_type": "use_owner_word",
+     "parameters": {
+      "owner_word": {
+       "object_type": "owner_word",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "act-rq-c937e37269a5ca282d27a594bee782b3"
+      },
+      "act_class": "host_install",
+      "target": "/etc/agent-platform/policy.json on local"
+     },
+     "request_id": "o-18"
+    },
+    {
+     "action_type": "grant_owner_word",
+     "parameters": {
+      "request": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-fef9e8817fdab1b85217fb38e0710e6f",
+       "object_type": "request"
+      },
+      "act_class": "hold_lift",
+      "hold": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-896d5102ae24b9878b927e72bdca8e01",
+       "object_type": "hold"
+      }
+     },
+     "request_id": "w1"
+    },
+    {
+     "action_type": "use_owner_word",
+     "parameters": {
+      "owner_word": {
+       "object_type": "owner_word",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "act-rq-a29be83da10b12338150e3e761c007cb"
+      },
+      "act_class": "hold_lift",
+      "target": "x"
+     },
+     "request_id": "o-20"
+    },
+    {
+     "fn": "sql_owner_words",
+     "args": {
+      "since": "2026-12-09T00:00:00Z",
+      "until": "2026-12-10T00:00:00Z"
+     }
+    }
+   ]
+  },
+  {
+   "name": "G5 host install by a Lead (role lead): refusal, a word for another file, the way out, reuse, use off-store and revoke after the install",
+   "role": "lead",
+   "steps": [
+    {
+     "action_type": "start_install",
+     "parameters": {
+      "target": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "/usr/local/bin/ap",
+       "object_type": "installed_artifact"
+      },
+      "kind": "rollback",
+      "repository": "synthetic/repo",
+      "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "attempt": 1,
+      "from": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "by": "proof"
+     },
+     "request_id": "i-1"
+    },
+    {
+     "action_type": "grant_owner_word",
+     "parameters": {
+      "request": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-f1b85d1c10c7d6f7ade5d31ea4c6b587",
+       "object_type": "request"
+      },
+      "act_class": "host_install",
+      "artifact": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "/usr/local/bin/ont",
+       "object_type": "installed_artifact"
+      },
+      "target": "x"
+     },
+     "request_id": "g-6a"
+    },
+    {
+     "action_type": "grant_owner_word",
+     "parameters": {
+      "request": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-f1b85d1c10c7d6f7ade5d31ea4c6b587",
+       "object_type": "request"
+      },
+      "act_class": "host_install",
+      "artifact": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "/usr/local/bin/ont",
+       "object_type": "installed_artifact"
+      }
+     },
+     "request_id": "w6"
+    },
+    {
+     "action_type": "start_install",
+     "parameters": {
+      "target": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "/usr/local/bin/ap",
+       "object_type": "installed_artifact"
+      },
+      "kind": "rollback",
+      "repository": "synthetic/repo",
+      "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "attempt": 1,
+      "from": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "by": "proof",
+      "owner_word": {
+       "object_type": "owner_word",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "act-rq-e5322a201b165d36018af7b7ec38c5b8"
+      }
+     },
+     "request_id": "i-4"
+    },
+    {
+     "action_type": "start_install",
+     "parameters": {
+      "target": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "/usr/local/bin/ont",
+       "object_type": "installed_artifact"
+      },
+      "kind": "rollback",
+      "repository": "synthetic/repo",
+      "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "attempt": 1,
+      "from": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "by": "proof",
+      "owner_word": {
+       "object_type": "owner_word",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "act-rq-e5322a201b165d36018af7b7ec38c5b8"
+      }
+     },
+     "request_id": "i-5"
+    },
+    {
+     "action_type": "start_install",
+     "parameters": {
+      "target": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "/usr/local/bin/ont",
+       "object_type": "installed_artifact"
+      },
+      "kind": "rollback",
+      "repository": "synthetic/repo",
+      "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "attempt": 1,
+      "from": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "by": "proof",
+      "owner_word": {
+       "object_type": "owner_word",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "act-rq-e5322a201b165d36018af7b7ec38c5b8"
+      }
+     },
+     "request_id": "i-6"
+    },
+    {
+     "action_type": "use_owner_word",
+     "parameters": {
+      "owner_word": {
+       "object_type": "owner_word",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "act-rq-e5322a201b165d36018af7b7ec38c5b8"
+      },
+      "act_class": "host_install",
+      "target": "/usr/local/bin/ont"
+     },
+     "request_id": "i-7"
+    },
+    {
+     "action_type": "revoke_owner_word",
+     "parameters": {
+      "owner_word": {
+       "object_type": "owner_word",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "act-rq-e5322a201b165d36018af7b7ec38c5b8"
+      },
+      "reason": "synthetic"
+     },
+     "request_id": "i-8"
+    },
+    {
+     "fn": "sql_owner_words",
+     "args": {
+      "since": "2026-12-09T00:00:00Z",
+      "until": "2026-12-10T00:00:00Z"
+     }
+    }
+   ]
+  },
+  {
+   "name": "G6 host install by ap deliver (role deliver): no word needed",
+   "role": "deliver",
+   "steps": [
+    {
+     "action_type": "start_install",
+     "parameters": {
+      "target": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "/usr/local/bin/ap",
+       "object_type": "installed_artifact"
+      },
+      "kind": "rollback",
+      "repository": "synthetic/repo",
+      "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "attempt": 1,
+      "from": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "by": "proof"
+     },
+     "request_id": "i-9"
+    }
+   ]
+  },
+  {
+   "name": "G7 a host-install word for a file that is not indexed (role lead)",
+   "role": "lead",
+   "steps": [
+    {
+     "action_type": "grant_owner_word",
+     "parameters": {
+      "request": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-f1b85d1c10c7d6f7ade5d31ea4c6b587",
+       "object_type": "request"
+      },
+      "act_class": "host_install",
+      "artifact": {
+       "object_type": "installed_artifact",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "/usr/local/bin/does-not-exist"
+      }
+     },
+     "request_id": "g-art"
+    }
+   ]
+  },
+  {
+   "name": "W1 check_run ingest and measured stage records (role measure): absent exit code, fallback reason, one line twice, an undeclared host, a stage record with its end state",
+   "role": "measure",
+   "steps": [
+    {
+     "action_type": "record_check_run",
+     "parameters": {
+      "host": {
+       "object_type": "host",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "local"
+      },
+      "command": "cargo test --locked -p synthetic",
+      "duration_seconds": 31,
+      "started_at": "2026-12-09T10:00:00Z",
+      "ended_at": "2026-12-09T10:00:31Z",
+      "reported_by": "stage",
+      "reason": "door_refused"
+     },
+     "request_id": "c-1"
+    },
+    {
+     "action_type": "record_check_run",
+     "parameters": {
+      "host": {
+       "object_type": "host",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "local"
+      },
+      "command": "cargo test --locked -p synthetic",
+      "duration_seconds": 95,
+      "started_at": "2026-12-09T10:01:00Z",
+      "ended_at": "2026-12-09T10:02:35Z",
+      "reported_by": "stage",
+      "exit_code": 0,
+      "reason": "no_pc_in_policy"
+     },
+     "request_id": "c-2"
+    },
+    {
+     "action_type": "record_check_run",
+     "parameters": {
+      "host": {
+       "object_type": "host",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "pc"
+      },
+      "command": "cargo test --locked -p synthetic",
+      "duration_seconds": 30,
+      "started_at": "2026-12-09T10:03:00Z",
+      "ended_at": "2026-12-09T10:03:30Z",
+      "reported_by": "stage",
+      "exit_code": 101
+     },
+     "request_id": "c-3"
+    },
+    {
+     "action_type": "record_check_run",
+     "parameters": {
+      "host": {
+       "object_type": "host",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "pc"
+      },
+      "command": "cargo test --locked -p synthetic",
+      "duration_seconds": 30,
+      "started_at": "2026-12-09T10:03:00Z",
+      "ended_at": "2026-12-09T10:03:30Z",
+      "reported_by": "stage",
+      "exit_code": 101
+     },
+     "request_id": "c-3"
+    },
+    {
+     "action_type": "record_check_run",
+     "parameters": {
+      "host": {
+       "object_type": "host",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "cloud"
+      },
+      "command": "cargo test --locked -p synthetic",
+      "duration_seconds": 40,
+      "started_at": "2026-12-09T10:04:00Z",
+      "ended_at": "2026-12-09T10:04:40Z",
+      "reported_by": "stage",
+      "exit_code": 0,
+      "reason": "cloud_engine_differs"
+     },
+     "request_id": "c-5"
+    },
+    {
+     "action_type": "record_session",
+     "parameters": {
+      "session": "synthetic-stage-1",
+      "role": "reviewer",
+      "runtime": "agy",
+      "model": "gemini-4-neon-high",
+      "started_at": "2026-12-09T10:10:00Z",
+      "ended_at": "2026-12-09T10:50:00Z",
+      "end_state": "timeout",
+      "duration_seconds": 2400
+     },
+     "request_id": "m-6"
+    },
+    {
+     "fn": "sql_waste",
+     "args": {
+      "since": "2026-12-09T00:00:00Z",
+      "until": "2026-12-10T00:00:00Z"
+     }
+    }
+   ]
+  },
+  {
+   "name": "W2 the same ingest on v32 (no candidate)",
+   "role": "measure",
+   "v32": true,
+   "steps": [
+    {
+     "action_type": "record_check_run",
+     "parameters": {
+      "host": {
+       "object_type": "host",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "local"
+      },
+      "command": "cargo test --locked -p synthetic",
+      "duration_seconds": 31,
+      "started_at": "2026-12-09T10:00:00Z",
+      "ended_at": "2026-12-09T10:00:31Z",
+      "reported_by": "stage",
+      "exit_code": 0
+     },
+     "request_id": "c-9"
+    }
+   ]
+  },
+  {
+   "name": "W3 timeout seconds, review families (closed, running not counted), an unknown family refused, an intent filter, row L (role lead)",
+   "role": "lead",
+   "steps": [
+    {
+     "action_type": "start_run",
+     "parameters": {
+      "role": "implementer",
+      "runtime": "claude",
+      "model": "opus"
+     },
+     "request_id": "r-1"
+    },
+    {
+     "action_type": "close_run",
+     "parameters": {
+      "run": {
+       "object_type": "run",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "act-rq-805a25df65be7a1b360102a11107c922"
+      },
+      "state": "timeout",
+      "duration_seconds": 2820
+     },
+     "request_id": "r-2"
+    },
+    {
+     "action_type": "start_unit_review",
+     "parameters": {
+      "kind": "packet",
+      "head": "cccccccccccccccccccccccccccccccccccccccc",
+      "model": "gemini-4-neon-high",
+      "effort": "high",
+      "prompt": "/tmp/synthetic-prompt.md",
+      "prompt_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "runtime": "agy",
+      "family": "google",
+      "author_run": {
+       "object_type": "run",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "act-rq-805a25df65be7a1b360102a11107c922"
+      },
+      "author_family": "anthropic"
+     },
+     "request_id": "v-1"
+    },
+    {
+     "action_type": "start_unit_review",
+     "parameters": {
+      "kind": "packet",
+      "head": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "model": "opus",
+      "effort": "high",
+      "prompt": "/tmp/synthetic-prompt.md",
+      "prompt_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "runtime": "claude",
+      "family": "anthropic",
+      "author_family": "anthropic"
+     },
+     "request_id": "v-2"
+    },
+    {
+     "action_type": "start_unit_review",
+     "parameters": {
+      "kind": "packet",
+      "head": "ffffffffffffffffffffffffffffffffffffffff",
+      "model": "opus",
+      "effort": "high",
+      "prompt": "/tmp/synthetic-prompt.md",
+      "prompt_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "family": "mistral"
+     },
+     "request_id": "v-4"
+    },
+    {
+     "action_type": "close_unit_review",
+     "parameters": {
+      "review": {
+       "object_type": "review",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "act-rq-0899bf3fc5435564b9629ace17c185bd"
+      },
+      "verdict": "accept",
+      "report": "/tmp/synthetic-report.md",
+      "report_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+     },
+     "request_id": "v-5"
+    },
+    {
+     "action_type": "close_unit_review",
+     "parameters": {
+      "review": {
+       "object_type": "review",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "act-rq-d3f20f542c279708aa0003c630c39bb3"
+      },
+      "verdict": "accept",
+      "report": "/tmp/synthetic-report.md",
+      "report_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+     },
+     "request_id": "v-6"
+    },
+    {
+     "fn": "sql_waste",
+     "args": {
+      "since": "2026-12-09T00:00:00Z",
+      "until": "2026-12-10T00:00:00Z"
+     }
+    },
+    {
+     "fn": "sql_waste",
+     "args": {
+      "since": "2026-12-09T00:00:00Z",
+      "until": "2026-12-10T00:00:00Z",
+      "intent": "no-such-intent"
+     }
+    },
+    {
+     "fn": "sql_relevels",
+     "args": {
+      "since": "2026-12-09T00:00:00Z",
+      "until": "2026-12-10T00:00:00Z"
+     }
+    }
+   ]
+  },
+  {
+   "name": "W4 the intent filter over a unit of the intent; an abandoned review not counted (role lead)",
+   "role": "lead",
+   "steps": [
+    {
+     "action_type": "draft_intent",
+     "parameters": {
+      "intent": {
+       "object_type": "intent",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "synthetic-intent"
+      },
+      "outcome": "synthetic outcome",
+      "first_user": "synthetic",
+      "origin": {
+       "namespace": {
+        "account": "root",
+        "instance": "vps://palantirkc"
+       },
+       "native_key": "act-rq-fef9e8817fdab1b85217fb38e0710e6f",
+       "object_type": "request"
+      }
+     },
+     "request_id": "si-1"
+    },
+    {
+     "action_type": "assume_intent",
+     "parameters": {
+      "intent": {
+       "object_type": "intent",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "synthetic-intent"
+      },
+      "reason": "synthetic"
+     },
+     "request_id": "si-2"
+    },
+    {
+     "action_type": "add_unit",
+     "parameters": {
+      "unit": {
+       "object_type": "unit",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "synthetic-unit"
+      },
+      "lane": "objective",
+      "class": "plain",
+      "intent": {
+       "object_type": "intent",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "synthetic-intent"
+      },
+      "objective": "synthetic"
+     },
+     "request_id": "si-3"
+    },
+    {
+     "action_type": "start_run",
+     "parameters": {
+      "unit": {
+       "object_type": "unit",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "synthetic-unit"
+      },
+      "role": "implementer",
+      "runtime": "claude",
+      "model": "opus"
+     },
+     "request_id": "ru-1"
+    },
+    {
+     "action_type": "close_run",
+     "parameters": {
+      "run": {
+       "object_type": "run",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "act-rq-ec8468b25c5e8456b81b56f97554c437"
+      },
+      "state": "timeout",
+      "duration_seconds": 600
+     },
+     "request_id": "ru-2"
+    },
+    {
+     "action_type": "start_unit_review",
+     "parameters": {
+      "kind": "packet",
+      "unit": {
+       "object_type": "unit",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "synthetic-unit"
+      },
+      "head": "1111111111111111111111111111111111111111",
+      "model": "gemini-4-neon-high",
+      "effort": "high",
+      "prompt": "/tmp/synthetic-prompt.md",
+      "prompt_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "runtime": "agy",
+      "family": "google",
+      "author_run": {
+       "object_type": "run",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "act-rq-ec8468b25c5e8456b81b56f97554c437"
+      },
+      "author_family": "anthropic"
+     },
+     "request_id": "ru-3"
+    },
+    {
+     "action_type": "close_unit_review",
+     "parameters": {
+      "review": {
+       "object_type": "review",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "act-rq-0eb5c87c95083a945162662472c19efa"
+      },
+      "verdict": "accept",
+      "report": "/tmp/synthetic-report.md",
+      "report_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "unit": {
+       "object_type": "unit",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "synthetic-unit"
+      },
+      "session": "synthetic-review-session"
+     },
+     "request_id": "ru-4"
+    },
+    {
+     "action_type": "start_unit_review",
+     "parameters": {
+      "kind": "packet",
+      "unit": {
+       "object_type": "unit",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "synthetic-unit"
+      },
+      "head": "2222222222222222222222222222222222222222",
+      "model": "opus",
+      "effort": "high",
+      "prompt": "/tmp/synthetic-prompt.md",
+      "prompt_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "runtime": "claude",
+      "family": "anthropic",
+      "author_family": "anthropic"
+     },
+     "request_id": "ru-5"
+    },
+    {
+     "action_type": "close_unit_review",
+     "parameters": {
+      "review": {
+       "object_type": "review",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "act-rq-5111b948a66be7e149ab3b8ee14efdcb"
+      },
+      "verdict": "abandoned",
+      "report": "/tmp/synthetic-report.md",
+      "report_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "unit": {
+       "object_type": "unit",
+       "namespace": {
+        "instance": "vps://palantirkc",
+        "account": "root"
+       },
+       "native_key": "synthetic-unit"
+      },
+      "session": "synthetic-review-session"
+     },
+     "request_id": "ru-6"
+    },
+    {
+     "fn": "sql_waste",
+     "args": {
+      "since": "2026-12-09T00:00:00Z",
+      "until": "2026-12-10T00:00:00Z",
+      "intent": "synthetic-intent"
+     }
+    },
+    {
+     "fn": "sql_waste",
+     "args": {
+      "since": "2026-12-09T00:00:00Z",
+      "until": "2026-12-10T00:00:00Z",
+      "intent": "other-intent"
+     }
+    }
+   ]
+  }
+ ]
+}

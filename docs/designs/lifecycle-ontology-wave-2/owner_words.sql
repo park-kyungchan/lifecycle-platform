@@ -1,0 +1,4 @@
+SELECT 'words' AS measure, w.act_class || '/' || iif(w.status = 'granted' AND EXISTS (SELECT 1 FROM object_install AS i WHERE json_extract(i.owner_word, '$.native_key') = w._key), 'used', w.status) AS key, count(*) AS count FROM object_owner_word AS w WHERE w.granted_at >= :since AND w.granted_at < :until GROUP BY key
+UNION ALL SELECT 'holds_lifted' AS measure, iif(h.lift_word IS NULL, 'without_word', 'with_word') AS key, count(*) AS count FROM object_hold AS h WHERE h.status = 'lifted' AND coalesce(h.lifted_at, h.set_at) >= :since AND coalesce(h.lifted_at, h.set_at) < :until GROUP BY key
+UNION ALL SELECT 'installs_by_word' AS measure, iif(i.owner_word IS NULL, 'without_word', 'with_word') AS key, count(*) AS count FROM object_install AS i WHERE i.started_at >= :since AND i.started_at < :until GROUP BY key
+ORDER BY measure ASC, key ASC

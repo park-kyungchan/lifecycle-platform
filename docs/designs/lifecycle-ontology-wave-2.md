@@ -1,15 +1,17 @@
 # DESIGN: wave 2 of the lifecycle on the Ontology (rows G, W, L)
 
 Design Lead: Opus, session fecd5e16, 2026-12-09, named by request act-rq-cb6311d8 (the user's kickoff word). Intent
-lifecycle-ontology, wave 2, design mode. Entry mode: design_first. Tier: High (schema, security of High acts). Revision 2.
+lifecycle-ontology, wave 2, design mode. Entry mode: design_first. Tier: High (schema, security of High acts). Revision 3.
 This record designs rows G, W and L of section 2.6 of the wave 1 design (`docs/designs/lifecycle-ontology.md`, merged at
 069c0daa); that record stays as merged, and its section 2.2 (system of record, domains, references) holds here unchanged.
 Corpus pinned at lifecycle-corpus 530a5ffb; a citation is `palantir/<path>:a-b`, a docs copy. A statement marked
 (inferred) is the design Lead's reasoning outside the corpus. Every schema claim was run on a scratch store before review:
-`<task>/proof/wave-2/PROOF.md` and its step lists `suite.json` (synthetic data; `<task>` is
-`/root/workspace/work/ws-lifecycle-ontology`, outside Git). Revision 1 was attacked once by a reviewer of another model
-family (`<task>/design-review/wave-2/a1.md`, verdict repair: 3 blocking, 5 major, 3 minor); revision 2 answers each
-finding in the text below and in the suite, and section 8 lists the answers.
+`docs/designs/lifecycle-ontology-wave-2/PROOF.md` beside this record, with its generator `make_v33.py`, the three SQL files
+and the step lists `suite.json` (synthetic data; the scratch store stays in the task directory
+`/root/workspace/work/ws-lifecycle-ontology` (`<task>`), outside Git). Revision 1 was attacked once by a reviewer of another model
+family (`<task>/design-review/wave-2/a1.md`, verdict repair: 3 blocking, 5 major, 3 minor); revision 2 answered each
+finding; the same reviewer's round 2 (`a2.md`, verdict repair) judged all eleven repaired or honestly dropped and found one
+blocking and four new findings, which revision 3 answers. Section 8 lists the answers.
 
 ## 0. Verified facts (read 2026-12-09 between 11:15Z and 11:43Z; lifecycle-platform 921fdb65, store work@32)
 
@@ -118,7 +120,8 @@ named act (analogue of an approval task and a checkpoint record, `palantir/docs/
 - `grant_owner_word(request, act_class, hold?, target?, artifact?)`, role lead, creates a word `granted` when: the request
   exists, `words_verified` is true and it names its `record`, it is current, its kind is order, decision or answer; the
   request grounds no other granted or used word (one message, one act: a blanket "as recommended" grounds at most one; a
-  revoked word frees its request for one new grant); the act is named once and only once (a hold for `hold_lift`; an
+  revoked word frees its request for one new grant); an installed file it names is indexed (`unknown_artifact`, G7); the act
+  is named once and only once (a hold for `hold_lift`; an
   installed file or a target for `host_install`; a target, in words and never a value, for key custody, deletion, secret
   removal and bypass merge); a named hold is active and the words were said after it was set (UTC texts of one form
   compare in time, `engine/specs/ont/action.md` R62).
@@ -169,28 +172,35 @@ Rule (wave 1, section 2.5): the tool that causes an event writes it as an object
 | Measure | Event and its writer after wave 2 | Object (version 33) | Function |
 | --- | --- | --- | --- |
 | Timeout minutes | `close_run` gets the whole seconds from the run record's start to its end, or to the close of an orphan (an upper bound, E5); `ap measure sessions` gives `record_session` the stage record's end state and seconds (E9) | `run.duration_seconds`, `run.end_state` | `sql_waste` `run_minutes` by `coalesce(end_state, state)`: timeout, cut, killed apart |
-| Same-family reviews | `ap unit run` and `ap unit review` write the reviewer's runtime and family and the author's run and family; `ap review` without a unit the reviewer's only | `review.runtime`, `family`, `author_run`, `author_family` | `reviews_by_family` over closed reviews not carried, keyed author>reviewer, unknown where not known |
+| Same-family reviews | `ap unit run` and `ap unit review` write the reviewer's runtime and family and the author's run and family; `ap review` without a unit the reviewer's only | `review.runtime`, `family`, `author_run`, `author_family` | `reviews_by_family` over reviews closed accept or repair and not carried, keyed author>reviewer, unknown where not known |
 | Checks fallen back to the VPS | one ingest of `checks.jsonl` inside the hourly `ap measure sessions` pass (role measure), one `record_check_run` per line, request id the digest of the line (E4) | `check_run` with `exit_code` optional, `ended_at` from the line, `reason`, `reported_by`; an undeclared host refused | `checks_by_host`, keyed host/reason; every key but pc is off the pc |
 | Deliver failed steps | none in wave 2: refusals and pushes write no object (wave 1, F9) | none | not covered; owner wave 3 (V) |
 
-- `sql_waste(since, until, intent?)`: with an intent it counts the runs and reviews of that intent and no checks (a check
-  belongs to no intent); without, the whole host.
+- `sql_waste(since, until, intent?)`: with an intent it counts the runs and reviews of that intent, directly or through
+  their unit (a unit's run and review name the unit, not the intent: `specs/ap/run-object.md` R1; W4), and no checks (a
+  check belongs to no intent); without, the whole host.
 - Family: a value type (anthropic, google, openai). The writer maps the model it ran: opus, sonnet, haiku, fable and every
   `claude-*` to anthropic; every `gemini-*` to google; every `gpt-*` to openai; any other value (E9) leaves the family
-  absent, never guessed. A review written before version 33, a carried review (it ran no reviewer) and a running review are
-  not counted as a family pair: before version 33 is "not covered", the others are excluded by the function.
+  absent, never guessed. A review written before version 33, a carried review (it ran no reviewer), a running review and
+  an abandoned one are not counted as a family pair: before version 33 is "not covered", the others are excluded by the
+  function. A review that `ap review` carries forward on a pull request without a unit has no `carried_from`
+  (`crates/ap/src/review.rs` lines 704 to 756) and is counted: a stated over-count until `ap review` marks it.
 - The ingest of `checks.jsonl` (E7): `duration_seconds` and `lock_wait_seconds` rounded to whole seconds (at most half a
   second a check, under 2% at the median check of about 30 s, inferred bound); the command joined with spaces and cut at
   400 bytes on a character boundary (the line's digest keeps it findable); host `local`, `pc` or `cloud`, each a declared
-  host (the cloud VM is declared by the Lead after install, an effect); `exit` null leaves `exit_code` absent. The pass reads
-  the lines whose end is at or after the latest `check_run.ended_at` less one hour, so a pass repeats at most one hour of
-  lines and each repeat answers `already_applied`. `specs/ap/measure.md` R8 gains `record_check_run` among the pass's effects.
+  host (the Lead declares the cloud VM before the writers' merge is installed, an effect); `exit` null leaves `exit_code`
+  absent. The pass reads the lines whose end is at or after the earlier of the pass's own `--since` (two days by default)
+  and the latest `check_run.ended_at` less one hour, so a line refused once (a host not yet declared, a busy store) is
+  tried again for two days, and each repeat of an applied line answers `already_applied`. `specs/ap/measure.md` R8 gains
+  `record_check_run` among the pass's effects.
 - Runs and checks before version 33 have no duration and no object: a window that starts before the install is "not
   covered" for that measure, as the criterion asks.
 - The reference for the 5% agreement of criterion act-rq-f556ff30: `waste-report.py` reads only the run files of its own task
   directory and counts every reviewer run on agy as same-family (M2; wave 1, F12), so it measures another population and a
-  wrong family rule. Its check needs the user's word (open point 5): read `sql_waste` against the same script run over the
-  same files (stage records of the window, host-wide or of one intent) with the family of 2.3.
+  wrong family rule. Its check needs the user's word (open point 5), measure by measure: `run_minutes` against the stage
+  records of the window, `checks_by_host` against `checks.jsonl`, and `reviews_by_family` against the reviews `ap unit run`,
+  `ap unit review` and `ap review` record (a stage started by hand with `ap run` as a reviewer writes no review object, so
+  it is not a review of this measure), each with the family rule of this section.
 - Failures are counted as events of their own (analogue: action metrics count failures the action log does not,
   `palantir/docs/foundry/action-types/action-metrics.md:26`).
 
@@ -239,14 +249,14 @@ roles keep no grant, since a stage runs in a sandbox with no store (wave 1 secti
 | Unit | Repository | Class, lane | Write set | Criteria |
 | --- | --- | --- | --- | --- |
 | lo-w2-schema | lifecycle-platform | contract, objective | `ontology/work.schema.json` (version 33 as PROOF.md), `ontology/README.md` (Version 33), `ontology/rehearsal.sh` (the lift with a word, the check with `ended_at`), `specs/ap/roles.md` R2, `specs/ap/request.md` (the refusal `request_grounds_word`), `crates/ap/tests/roles.rs`, `crates/ap/src/unit/drive.rs` and `crates/ap/src/unit/page_review.rs` (the new optional fields of the generated `CloseRun` and `StartUnitReview` left absent), `content/runtime-references/ONTOLOGY-USE.md`, `content/SHA256SUMS` | f9bfeab5, a8d30ae0, f556ff30 |
-| lo-w2-writers | lifecycle-platform | contract, objective, after lo-w2-schema | `crates/ap/src/run.rs`, `crates/ap/src/review.rs`, `crates/ap/src/unit/drive.rs`, `crates/ap/src/unit/page_review.rs`, `crates/ap/src/unit/page_write.rs` (durations, families, the author's run), `crates/ap/src/measure.rs` and `crates/ap/src/measure/**` (end state and seconds of stage records, the checks ingest), `crates/ap/tests/run.rs`, `crates/ap/tests/measure.rs`, `crates/ap/tests/roles.rs`, `specs/ap/measure.md`, `specs/ap/run-object.md`, `specs/ap/unit-run.md`, `specs/ap/unit-review.md`, `specs/ap/review.md`, `crates/ap/README.md`, `map.json` | f556ff30 |
+| lo-w2-writers | lifecycle-platform | contract, objective, after lo-w2-schema; the Lead declares the host `cloud` before its merge | `crates/ap/src/run.rs`, `crates/ap/src/review.rs`, `crates/ap/src/unit/drive.rs`, `crates/ap/src/unit/page_review.rs`, `crates/ap/src/unit/page_write.rs` (durations, families, the author's run), `crates/ap/src/measure.rs` and `crates/ap/src/measure/**` (end state and seconds of stage records, the checks ingest), `crates/ap/tests/run.rs`, `crates/ap/tests/measure.rs`, `crates/ap/tests/roles.rs`, `crates/ap/tests/review.rs`, `crates/ap/tests/unit_run.rs`, `crates/ap/tests/unit_review.rs`, `crates/ap/tests/unit_write.rs` (`ci/check-spec-trace.py` asks a test for each new requirement), `specs/ap/measure.md`, `specs/ap/run-object.md`, `specs/ap/unit-run.md`, `specs/ap/unit-review.md`, `specs/ap/review.md`, `crates/ap/README.md`, `map.json` | f556ff30 |
 | lo-w2-skill | lifecycle-platform | contract, objective, after lo-w2-schema | `content/skills/lead/SKILL.md`, `content/skills/lead/references/judging.md` (the owner's word: when, how, the refusal and its way out), `content/SHA256SUMS` | f9bfeab5 |
-| lo-w2-install | host | effect, objective, after the three | install work@33 and `ap` from the merged commits by `ap deliver` with readback; `declare_host` of the cloud VM; first read of `sql_waste`, `sql_owner_words` and `sql_relevels` | f556ff30 (measure) |
+| lo-w2-install | host | effect, objective, after the three | install work@33 and `ap` from the merged commits by `ap deliver` with readback; first read of `sql_waste`, `sql_owner_words` and `sql_relevels` | f556ff30 (measure) |
 
 ## 5. Undo
 
-Version 33 adds types, properties, links, functions, grants and criteria, and one required parameter (`lift_hold`
-`owner_word`); it carries no migration. Undo is a version 34 that removes the gates (the engine never installs a lower
+Version 33 adds types, properties, links, functions, grants and criteria, and two required parameters (`lift_hold`
+`owner_word`, `record_check_run` `ended_at`); it carries no migration. Undo is a version 34 that removes the gates (the engine never installs a lower
 version, `engine/specs/ont/schema-plan.md` R3), and `ap` back to the previous merged commit by `ap deliver` rollback. Words
 and check runs already written stay as history.
 
@@ -258,9 +268,10 @@ and check runs already written stay as history.
    stay audited only by wave 1's attestation (default), or the hook is turned on in lesson days for the owner's words only.
 3. One message, one act (default), or one message may name several acts, each named in the grant.
 4. The typed acceptance of work@33 in the proposal form of the skill ontology-engineering.
-5. The reference of criterion act-rq-f556ff30: reword its check to "agrees within 5% with `waste-report.py` run over the
-   same stage records and checks, with the family rule of this record" (default), or keep the script as it is and accept
-   that the families row cannot agree.
+5. The reference of criterion act-rq-f556ff30: reword its check to "each measure agrees within 5% with `waste-report.py`
+   run over the same population (timeouts: the stage records of the window; checks: `checks.jsonl`; families: the reviews
+   ap records), with the family rule of this record" (default), or keep the script as it is and accept that the families
+   row cannot agree.
 
 ## 7. Least sure of
 
@@ -286,3 +297,13 @@ and check runs already written stay as history.
 | 9 four citations | corrected in 2.1 and 2.2 |
 | 10 the one writer of `check_run`; undeclared hosts | the ingest is the one operational writer; dispatch and lead keep their grants for `rehearsal.sh` and hand fixes; `unknown_host` (W1) |
 | 11 run label, `hold` with `target` | labels follow PROOF.md revision 2; `act_unnamed` refuses an act named twice (G1) |
+
+Round 2 (`a2.md`):
+
+| Finding (a2) | Answer in revision 3 |
+| --- | --- |
+| 1 the intent filter drops a unit's runs and reviews | `sql_waste` joins the unit and filters by its intent (2.3; W4) |
+| 2 `lo-w2-writers` misses the test suites of the specs it changes | `crates/ap/tests/review.rs`, `unit_run.rs`, `unit_review.rs`, `unit_write.rs` added (section 4) |
+| 3 abandoned reviews counted; unit-less carried reviews; open point 5 mixes populations | verdict accept or repair only (W4); the unit-less carry stated as an over-count; open point 5 per measure (2.3, 6) |
+| 4 the cursor skips refused lines | the cursor is the earlier of the pass's `--since` and the latest end less one hour; `cloud` declared before the writers' merge (2.3, 4) |
+| 5 a word for a file that is not indexed; section 5; two descriptions | `unknown_artifact` (G7); section 5 names both required parameters; the descriptions corrected in `make_v33.py` |
