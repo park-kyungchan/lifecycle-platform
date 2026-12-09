@@ -41,7 +41,7 @@ Purpose: one pass starts every unit of the store that may start now (a `ready` u
 
 Codes of `ap` itself: `usage`, `role_in_environment`, `invalid_input`, `policy_invalid` (exit 2); `reading_failed`, `io_error`, `store_answer_unreadable`, `store_answer_unqualified`, `store_refused`, `process_failed` (exit 3).
 
-The texts of `waits_on`: `no repository`, `run refused: <code>`, the store's codes joined by `, `, `dependency dropped: <key>`, `not delivered: <key>` (R26), `tier over bar: <key>`, `tier below map`, `tier not in order` (R27), `write set overlaps <key>`, `slots <n>/<slots>`, `cpu over <busy_limit>%`, `cpu outside`, `start failed`; of a writer's (never stored): `pages <n>/<pages>`, `start failed`.
+The texts of `waits_on`: `no repository`, `run refused: <code>`, the store's codes joined by `, `, `dependency dropped: <key>`, `not delivered: <key>` (R26), `tier over bar: <key>`, `tier below map`, `tier not in order`, `effort not allowed`, `verifier same family` (R27, `specs/ap/routing.md` R8), `write set overlaps <key>`, `slots <n>/<slots>`, `cpu over <busy_limit>%`, `cpu outside`, `start failed`; of a writer's (never stored): `pages <n>/<pages>`, `start failed`.
 
 The timer, its install, the switch and the undo: `deploy/README.md`, "The dispatch pass".
 
