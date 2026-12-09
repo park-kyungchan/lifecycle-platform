@@ -251,7 +251,10 @@ for g in s["grants"]:
         g["actions"] = sorted(set(g["actions"]) | {"mark_merge_installed"})
     if r == "measure":
         g["functions"] = sorted(set(g["functions"]) | {"sql_merge_queue", "sql_merge_flow", "sql_ci_flow"})
-    if r == "watch": train = json.loads(json.dumps(g))
+    if r == "watch":
+        train = json.loads(json.dumps(g))
+        # the brief (ap status --sql-brief) reads with the role watch by default: it reads the overlaps and the queue
+        g["functions"] = sorted(set(g["functions"]) | {"sql_merge_queue", "sql_write_set_overlap"})
 train["role"] = "train"
 train["actions"] = ["close_merge", "merge_unit", "open_finding", "permit_landing", "refuse_merge", "start_merge", "sync_trunk"]
 train["functions"] = ["sql_merge_flow", "sql_merge_queue"]

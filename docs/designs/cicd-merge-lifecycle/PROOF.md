@@ -1,4 +1,4 @@
-# Proof of the candidate work@34 on the engine (2026-12-09, synthetic data only), revision 3
+# Proof of the candidate work@34 on the engine (2026-12-09, synthetic data only), revision 4
 
 Revision 2 answers the attack `design-review/a1.md` (verdict repair): the trunk's `active_merge` written by the start,
 `permit_landing` before a landing, a close that stands alone, the Lead's grants with a criterion for the train, an
@@ -8,12 +8,13 @@ while the check runs, a close with an outcome that is no close, a second declare
 (`a2.md`): a merge keeps the outcome pending until it closes; landed needs a passed check and, for a machine merge, the
 recorded candidate; a landed head is refused again; the start reads the review and the unit; both review families are
 required; the requester or the Lead withdraws; an install is marked with or without an install object; `sql_waste`
-counts a run of the hosting service once.
+counts a run of the hosting service once. Revision 4 answers the plan review: the role watch, with which the brief
+reads, is granted `sql_write_set_overlap` and `sql_merge_queue` (M9).
 
 Candidate: `make_v34.py v33.json v34.json merge_queue.sql merge_flow.sql ci_flow.sql write_set_overlap.sql` (v33 =
-lifecycle-platform 41c8d019 `ontology/work.schema.json`, sha256 56ea63e4). v34 sha256 1cf33fbf.
+lifecycle-platform 41c8d019 `ontology/work.schema.json`, sha256 56ea63e4). v34 sha256 323c8371.
 - `ont schema check v34.json`: clean, checked against academy_memory, academy_read, work; pin version 34.
-- `ont --sql-store store schema plan v34.json`: breaking no, uncovered 0, 35 changes, plan_sha256 18283f22 (`plan-v34.md`).
+- `ont --sql-store store schema plan v34.json`: breaking no, uncovered 0, 35 changes, plan_sha256 768bb240 (`plan-v34.md`).
 - `run_proof.py` builds a scratch store from nothing (v33 installed by file, then v34 through its plan; `roles.json` admits
   lead, measure, deliver, dispatch and train for uid:0), seeds a synthetic request, intent and accepting packet reviews,
   and applies each case with `ont --sql-store store --now <t> action apply` under the role that would apply it. The store
@@ -119,7 +120,7 @@ M7b a landed merge is marked installed, with and without an install object (role
 
 M8 the flow as functions
 
-    fn sql_merge_queue: [{"merge": "act-rq-d5c990a963765b9485379dd5e4436c07", "mode": "machine_merge", "pull_request": 20, "queued_at": "2026-12-09T12:30:10Z", "status": "started", "trunk": "synthetic/race:main"}, {"merge": "act-rq-a3f1a30791f40e5f900b9e39bbfb91ba", "mode": "", "pull_request": 21, "queued_at": "2026-12-09T12:30:10Z", "status": "queued", "trunk": "synthetic/race:main"}]
+    fn sql_merge_queue: [{"merge": "act-rq-a3f1a30791f40e5f900b9e39bbfb91ba", "mode": "machine_merge", "pull_request": 21, "queued_at": "2026-12-09T12:30:10Z", "status": "started", "trunk": "synthetic/race:main"}, {"merge": "act-rq-d5c990a963765b9485379dd5e4436c07", "mode": "", "pull_request": 20, "queued_at": "2026-12-09T12:30:10Z", "status": "queued", "trunk": "synthetic/race:main"}]
     fn sql_merge_flow: [{"count": 1, "key": "success", "measure": "check_seconds", "seconds": 400}, {"count": 1, "key": "within_15_min", "measure": "install_seconds", "seconds": 120}, {"count": 1, "key": "check_failed/machine_merge", "measure": "merges", "seconds": 420}, {"count": 1, "key": "held/machine_merge", "measure": "merges", "seconds": 420}, {"count": 1, "key": "landed/machine_merge", "measure": "merges", "seconds": 420}, {"count": 1, "key": "needs_approval/none", "measure": "merges", "seconds": 0}, {"count": 1, "key": "review_missing/machine_merge", "measure": "merges", "seconds": 420}, {"count": 1, "key": "withdrawn/none", "measure": "merges", "seconds": 0}, {"count": 1, "key": "none", "measure": "overlap", "seconds": 0}, {"count": 1, "key": "landed", "measure": "queued_seconds", "seconds": 60}, {"count": 1, "key": "landed", "measure": "relevels", "seconds": 0}]
     fn sql_merge_flow (repository synthetic/other): [{"count": 1, "key": "withdrawn/none", "measure": "merges", "seconds": 0}, {"count": 0, "key": "landed", "measure": "queued_seconds", "seconds": 0}, {"count": 0, "key": "landed", "measure": "relevels", "seconds": 0}]
     fn sql_ci_flow: [{"count": 2, "key": "pull_request/success", "measure": "check_seconds", "seconds": 855}, {"count": 1, "key": "rust/test", "measure": "job_seconds", "seconds": 416}, {"count": 1, "key": "landed_head", "measure": "pull_request_seconds", "seconds": 430}, {"count": 1, "key": "superseded", "measure": "pull_request_seconds", "seconds": 425}]
@@ -128,6 +129,9 @@ M8 the flow as functions
 M9 write sets of open units of two intents that meet
 
     fn sql_write_set_overlap (no open unit): []
+    fn sql_write_set_overlap (role watch, the default role of the brief): []
+    fn sql_merge_queue (role watch): rows 2
+    fn sql_merge_flow (role watch): "REFUSED not_granted"
 
 Measures of W0 (2026-12-07T14:30Z to 2026-12-09T14:30Z), re-runnable from this directory:
 - `measure.py <since> <until> [--live]`: merges, re-levels, pull-request and push runs, superseded minutes, checks by

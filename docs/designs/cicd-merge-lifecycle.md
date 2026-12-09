@@ -2,7 +2,7 @@
 
 Design Lead: Fable, session 3e9a40cc, 2026-12-09, named by request act-rq-eb9e37a8 (the user's kickoff word). Intent
 `cicd-merge-lifecycle`, confirmed by request act-rq-d6b61eee (2026-12-09T16:55Z). Entry mode: design_first. Tier: High
-(schema, deploy, guarded paths, GitHub settings). Revision 3. Execution is a later wave of an Opus Lead in a session of
+(schema, deploy, guarded paths, GitHub settings). Revision 4. Execution is a later wave of an Opus Lead in a session of
 its own. Corpus pinned at lifecycle-corpus 530a5ffb for `palantir/` (the cited files are byte-equal at 5368af2);
 `github/` is read at 5368af2. Weight, the user's standing rule (principle corpus-weight-palantir-ontology, requests
 act-rq-1a5b7e3d and act-rq-eb9e37a8): Palantir's Ontology decides; GitHub's documentation gives product facts; a talk
@@ -13,7 +13,8 @@ reviewer of another model family (`<task>/design-review/a1.md` in the task direc
 `/root/workspace/work/ws-cicd-merge-lifecycle`, verdict repair: 7 blocking, 5 major, 1 minor); revision 2 answered
 each finding. The same reviewer's round 2 (`a2.md`, verdict repair) judged 8 of the 13 repaired or dropped and 5 open
 in part, and found 7 blocking and 4 other new findings in the worker's order, the acceptance rule and the checks;
-revision 3 answers each (section 8).
+revision 3 answers each. The plan review of the units (round 1, verdict repair) found 7 blocking findings in the
+order and the reach of the units; revision 4 answers each (section 8).
 
 ## 0. Verified facts (read 2026-12-09 between 16:24Z and 17:10Z; lifecycle-platform 41c8d019, store work@33)
 
@@ -313,8 +314,11 @@ whose commit the installed chain or one of its checkouts holds, with the seconds
   that set (round 2 found four such reads in revision 2's wider set). W0: at most 7 of 45 merges by file class. The jobs `python` and `lint` always run (they hold the checks of
   content and specs).
 - C4. A draft pull request runs no job and gets no `rust` check at all (the aggregate job does not run for a draft);
-  marking it ready always runs the jobs. A unit's stage opens its pull request as a draft and the unit path marks it ready
-  when the verifier accepts. This aims at the 201.5 minutes of M4 that the train does not touch; its effect is
+  marking it ready always runs the jobs. A unit's stage opens its pull request as a draft; the verifier's round starts on a passed
+  `ap check` of the head (its record names the repository, the head and the exit; academy-platform's workflow already
+  rests on that evidence for drafts) instead of the hosting service's check; the unit path marks the pull request ready
+  when the verifier accepts, and the gate then waits for `rust` on that head before the merge is requested. A merged
+  head still has the hosting service's check and the review, both on the same head. This aims at the 201.5 minutes of M4 that the train does not touch; its effect is
   unmeasured (section 7).
 - C5. Every Actions run and job of the three repositories becomes a `check_run` of host `github` in the hourly
   measure pass, keyed by the run's id; criteria 3, 7 and 8 are then `sql_ci_flow`.
@@ -342,10 +346,11 @@ record, they do not isolate agents from each other.
 - `ap status --wait` reads the store as it does today and also ends when a merge of the intent closes or is marked
   installed; a Lead asks for a merge and waits in the one blocking call the skill already names. Nothing goes through
   `ap orchestrate` (F5). The loop of `ap gate merge` is removed after 20 merges by the train.
-- Open units of all intents whose write sets meet are listed in the brief (`sql_write_set_overlap`): two Leads see a
-  collision before they build (B2: run edits of the same object one at a time; M3: the overlaps sit in a few files).
-- A packet review after the first reads the difference since the reviewed head with the earlier report; a fourth round
-  stops the unit for redesign (B9). Who reviews does not change.
+- Open units of all intents whose write sets meet are listed in the brief (`sql_write_set_overlap`): the brief reads with
+  the role watch, which is granted that read and the queue's; two Leads see a collision before they build (B2: run edits of the same object one at a time; M3: the overlaps sit in a few files).
+- The round cap and the difference-only round exist in the unit path today (`specs/ap/unit-run.md#R21` stops at the
+  third repair; a second look reads the difference with the earlier report): the plan review found revision 3's unit for
+  them a repeat, and it is dropped. What the reviewers cost (section 0) stays an open point of section 6.
 - One drill of 5 pull requests ready at once closes criterion 9 (unit 15).
 
 ### 2.8 Rejected
@@ -389,7 +394,8 @@ record, they do not isolate agents from each other.
 ## 4. Units in order
 
 This record and the draft requirements merge first, by their own pull request with a cross-family review. Sizes are
-changed non-test lines (estimate). Units 1 to 17 are in lane objective on lifecycle-platform. A unit that changes a
+changed non-test lines (estimate). Units 1 to 17 are in lane objective on lifecycle-platform, 18 on academy-platform and 19
+on lifecycle-corpus. The numbers are names; the order is the dependencies of the pages, given below the tables. A unit that changes a
 workflow, GitHub settings or the host needs the owner's word for that act (section 6). The unit pages hold each write
 set; the files a unit must change outside its own module are named here because rounds 1 and 2 found them missing.
 
@@ -405,7 +411,7 @@ Wave 1 (the store, the drill, the train, the checks):
 | 6 | `cml-train-service` | effect, config | the worker's service and timer installed (`deploy/` with the confinement lines of R52, `deploy/deliver.json`, the service test of `crates/ap/tests/roles.rs`); the three trunks declared; first real merge by `ap merge request` | 150 |
 | 7 | `cml-unit-land` | contract, rust | the unit path requests a merge and waits for its close (after the train runs on the host) | 250 |
 | 8 | `cml-ci-shards` | contract, config | C2 | 250 |
-| 9 | `cml-ci-inputs` | contract, config | C3 and C4 | 250 |
+| 9 | `cml-ci-inputs` | contract, config | C3 and C4's rule in the workflow | 200 |
 | 10 | `cml-measure` | contract, rust | C5; `mark_merge_installed` at every deliver run; I9 read back | 400 |
 
 Wave 2 (the branch rules, the Lead's side, the proofs):
@@ -415,12 +421,12 @@ Wave 2 (the branch rules, the Lead's side, the proofs):
 | 11 | `cml-rules` | effect, config | rulesets A and B applied on the three repositories; the Admin bypass removed | 60 |
 | 12 | `cml-wait` | contract, rust | `ap status --wait` ends on a closed or installed merge; the Lead skill names `ap merge` | 200 |
 | 13 | `cml-overlap` | contract, rust | the brief lists write sets that meet | 100 |
-| 14 | `cml-review-rounds` | contract, rust | the round cap and the difference-only round for packet reviews | 250 |
+| 14 | `cml-unit-draft` | contract, rust | C4 in the unit path: the implementer's draft, the verifier after a passed `ap check` of the head, ready after the accept, then the gate (`crates/ap/src/unit/drive.rs`, `gate.rs`, the frames of the implementer and the verifier) | 250 |
 | 15 | `cml-scale-drill` | effect, config | 5 pull requests ready at once, all installed within 30 minutes (criterion 9) | 0 |
 | 16 | `cml-gate-retire` | contract, removal | `ap gate merge` removed after 20 train merges; I7 | 150 |
 | 17 | `cml-rollback` | effect, config | one rehearsed rollback of `ap` from the wave's last install (criterion 11) | 0 |
 
-Wave 3 (the other two repositories; pages written after wave 1's read-back):
+Wave 3 in name, before unit 11 in order (the other two repositories, each a unit of its own repository):
 
 | # | Unit | Class, kind | Makes usable | Lines |
 | --- | --- | --- | --- | --- |
@@ -429,7 +435,13 @@ Wave 3 (the other two repositories; pages written after wave 1's read-back):
 
 Criteria and units: 1 and 3 by units 5 to 7 and 9; 2 and 4 by 2, 5, 6 and 10; 5 by the criteria of unit 1's
 `request_merge`, for the other two repositories with units 11, 18 and 19; 6 by 1, 6 and 10, for the other two
-repositories with 18 and 19; 7 by 8; 8 by 4 and 9; 9 by 15; 10 by 12; 11 by 17; 12 by 11 and 16.
+repositories with 18 and 19; 7 by 8; 8 by 4, 9 and 14; 9 by 15; 10 by 12; 11 by 17; 12 by 11 and 16.
+
+Order (a unit comes after the units named; two units with no path between them share no file of their write sets): 1
+and 3 first; 2 and 4 after 1; 5 after 2, 3 and 4; 6 after 5; 7 after 6; 8 after 4 and 6; 9 after 8; 10 after 7; 14 after
+7, 9, 10 and 13; 18 and 19 after 6; 11 after 3, 6, 18 and 19, so that no repository loses the Admin bypass before its own
+workflow serves the train and its merges have a review path; 13 after 10; 12 after 5 and 13; 15 after 8, 9, 11 and 12; 16
+after 7, 11, 12, 14 and 15, and after 20 merges closed landed by the train; 17 last, after every other unit.
 
 ## 5. Undo
 
@@ -513,3 +525,15 @@ Round 2, the same reviewer, `<task>/design-review/a2.md`; verdict repair. Of rou
 | 9 | The weekly run met the caches' seven days; one cache key for four shards; a run without a base (major) | Every fifth day; a key a shard; no base runs the job (C1, C3) |
 | 10 | The start did not read review and unit; the request missed two of `merge_unit`'s criteria; `lead-review` stayed green after a refusal (major) | Both read at the start; the two criteria mirrored; failure posted on a close that did not land (2.2, 2.3) |
 | 11 | The rollback before the last install; the deliver start too late; the fallback after unit 11; who withdraws (minor) | Unit order; the start in unit 5; section 5; the requester or the Lead (PROOF M5) |
+
+The plan review, round 1 (another model family, the units as pages of the store against revision 3); verdict repair:
+
+| # | Finding (kind) | Answer |
+| --- | --- | --- |
+| 1 | No unit for the other two repositories, so two criteria of the intent are unreached there (unreached_criterion) | Units 18 and 19 have pages |
+| 2 | The rulesets of unit 11 reach repositories whose workflow does not serve the train (unguarded_effect) | 11 comes after 18 and 19 |
+| 3 | The draft of C4 contradicts the gate before the verifier, and its unit could not change the frames (conflict) | C4 says what the verifier starts on; unit 14 builds the unit path; unit 9 keeps the workflow |
+| 4 | The brief reads as watch, which had no grant for the overlaps (conflict) | watch is granted the two reads (PROOF M9) |
+| 5 | Units with no order between them shared files (dependency) | The order above; write sets completed |
+| 6 | The scale drill did not wait for the faster checks (dependency) | 15 after 8 and 9 |
+| 7 | The rollback could run before the wave's last install (dependency) | 17 after every other unit |
