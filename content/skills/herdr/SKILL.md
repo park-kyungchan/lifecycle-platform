@@ -1,6 +1,6 @@
 ---
 name: herdr
-description: Use for explicitly requested Herdr pane or agent control from a genuine Herdr caller: the caller check, the safety rules and the five common calls; delegation requires task authority.
+description: Herdr pane and agent control from a genuine Herdr caller (HERDR_ENV=1): the caller check, the safety rules and the five common calls; delegation needs task authority.
 ---
 
 # Herdr

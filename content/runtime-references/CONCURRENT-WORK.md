@@ -21,6 +21,8 @@ Give a worker a compact packet, never a transcript:
 
 Require the worker's first output to list the files it read. Default to a fresh worker; resume only within the same scope/files when room remains (record why in `ap unit amend`). Reviews ALWAYS run in a fresh context with raw evidence and no suggested verdict. `ap run` disables hooks and auto-memory unless requested; file `open_finding` if irrelevant memory misled a worker.
 
+- Phase change in one session (research to build, eval to write-up): write a handoff file (goal, verified decisions, `path:a-b`), then start or fork a fresh session; do not compact mid-task.
+
 ## 3. When you receive work
 
 1. Read named `Read first:` files and list them in your first output.
@@ -47,5 +49,4 @@ Use Herdr only when `HERDR_ENV=1` and pane control is authorized (syntax/safety:
 - Address panes by returned ID (`wN`, `wN:tN`, `wN:pN`), never by title/position. Open one `--no-focus` tab per worker in its assigned cwd.
 - Prefer `ap unit` / `ap run` for standard stages; use Herdr for user-watched/interactive sessions (`herdr agent start <name> --kind <kind> --pane <pane-id> -- <args>`, then `herdr agent prompt <name> "<text>" --wait --timeout <ms>`) or `herdr pane run` only where interactive cannot work.
 - Pane states: `idle`/`done` = ready for input; `blocked` = read dialog first (Lead may trust own worker workspace or approve packet-allowed effects; logins/payments stay with user); none proves work finished.
-- Read the pane before retrying after timeout/uncertain input. Write long outputs to a file and return the path.
-- Rename via positional args (`herdr tab|pane rename <id> <label>`). Close only your own tabs/panes; never stop the Herdr server. Pass consistent `--machine` for remote hosts.
+- Rename via positional args (`herdr tab|pane rename <id> <label>`). Pass consistent `--machine` for remote hosts.
