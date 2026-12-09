@@ -102,9 +102,11 @@ def chain():
         found.append([pid, int(rest[19])])
         pid = int(rest[1])
     return found
+tok = os.path.join(os.environ.get("HOME", ""), ".gemini", "antigravity-cli", "antigravity-oauth-token")
 with open(os.path.join(state, "cli.jsonl"), "a") as f:
     f.write(json.dumps({"cli": name, "case": cid, "try": n, "argv": args, "cwd": os.getcwd(),
-                        "env": dict(os.environ), "chain": chain()}) + "\n")
+                        "env": dict(os.environ), "chain": chain(),
+                        "agy_token_link": os.readlink(tok) if os.path.islink(tok) else None}) + "\n")
 beh = plan.get("cli", {}).get(cid, [{}])
 beh = beh[min(n, len(beh) - 1)]
 mode = beh.get("mode", "ok")
@@ -248,6 +250,9 @@ class World:
         self.home = t / "home"
         self.acct = t / "acct"
         self.acct.mkdir()
+        self.agy_acct = t / "agy-acct"
+        (self.agy_acct / ".gemini" / "antigravity-cli").mkdir(parents=True)
+        (self.agy_acct / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").write_text("not a token")
         (self.home / ".claude-x" / "projects" / "-w-edu-lessons").mkdir(parents=True)
         (self.home / ".claude-x" / "projects" / "-w-other").mkdir(parents=True)
         self.secret = t / "secret-dir"
@@ -288,8 +293,13 @@ class World:
         out = json.loads(r.stdout) if r.stdout.strip() else None
         return r.returncode, out, r
 
-    def answers(self, *args, reader="claude-haiku", out=None, env=None):
-        return self.call("answers", "--root", self.root, "--reader", reader, "--out", out or self.out, *args, env=env)
+    def answers(self, *args, reader="claude-haiku", out=None, env=None, agy_account="DEFAULT"):
+        extra = ()
+        if reader == "agy-hydrogen" and agy_account == "DEFAULT" and "--agy-account" not in map(str, args):
+            extra = ("--agy-account", self.agy_acct)
+        elif agy_account not in ("DEFAULT", None):
+            extra = ("--agy-account", agy_account)
+        return self.call("answers", "--root", self.root, "--reader", reader, "--out", out or self.out, *extra, *args, env=env)
 
     def lines(self, name):
         p = self.t / name
@@ -421,13 +431,72 @@ class Unit(unittest.TestCase):
         w = self.w
         self.assertEqual(w.answers("--case", "c1", "--samples", "1", reader="agy-hydrogen")[0], 0)
         agy, = w.unit_calls()
-        h = str(w.home)
-        self.assertEqual(props(agy, "ReadWritePaths"), ["-/tmp", "-%s/.gemini/antigravity-cli" % h])
+        acct = str(w.agy_acct)
+        self.assertEqual(props(agy, "ReadWritePaths"), ["-/tmp", "-%s/.gemini/antigravity-cli" % acct])
         acli, = [r["argv"] for r in w.cli_runs()]
         self.assertIn("--dangerously-skip-permissions", acli)
-        self.assertNotEqual(w.cli_runs()[0]["env"]["HOME"], h, "agy runs with a new HOME")
+        self.assertNotEqual(w.cli_runs()[0]["env"]["HOME"], str(w.home), "agy runs with a new HOME")
+        self.assertEqual(w.cli_runs()[0]["agy_token_link"], "%s/.gemini/antigravity-cli/antigravity-oauth-token" % acct)
+        rec = json.loads((w.out / "agy-hydrogen" / "run.json").read_text())
+        self.assertEqual(rec["agy_account"], acct)
         ag = json.loads(w.sample("c1", 1, "agy-hydrogen").with_suffix(".json").read_text())
         self.assertEqual((ag["input_tokens"], ag["output_tokens"], ag["session"]), (33, 9, "agy-session-1"))
+
+    def test_agy_account_default_is_account_c(self):
+        m = load_module()
+        self.assertEqual(m.AGY_ACCOUNT, "/root/.agy-template-c")
+        self.assertEqual(m.agy_state(), ["/root/.agy-template-c/.gemini/antigravity-cli"])
+        fake_home = self.w.t / "default-home"
+        m.agy_home(str(fake_home))
+        self.assertEqual(os.readlink(fake_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"),
+                         "/root/.agy-template-c/.gemini/antigravity-cli/antigravity-oauth-token")
+        code, out, r = self.w.answers("--case", "c1", "--samples", "1", reader="agy-hydrogen", agy_account=None)
+        if os.path.isfile("/root/.agy-template-c/.gemini/antigravity-cli/antigravity-oauth-token"):
+            self.assertEqual(code, 0, r.stdout + r.stderr)
+            agy, = self.w.unit_calls()
+            self.assertEqual(props(agy, "ReadWritePaths"), ["-/tmp", "-/root/.agy-template-c/.gemini/antigravity-cli"])
+            self.assertEqual(self.w.cli_runs()[0]["agy_token_link"],
+                             "/root/.agy-template-c/.gemini/antigravity-cli/antigravity-oauth-token")
+            self.assertEqual(json.loads((self.w.out / "agy-hydrogen" / "run.json").read_text())["agy_account"],
+                             "/root/.agy-template-c")
+        else:
+            self.assertEqual((code, out), (2, {"status": "agy_token_missing"}))
+            self.assertEqual(self.w.cli_runs(), [])
+
+    def test_agy_account_given_directory_and_symlink_token(self):
+        w = self.w
+        real = w.t / "real-agy-c" / ".gemini" / "antigravity-cli"
+        real.mkdir(parents=True)
+        (real / "antigravity-oauth-token").write_text("synthetic")
+        custom = w.t / "custom-agy"
+        (custom / ".gemini" / "antigravity-cli").mkdir(parents=True)
+        os.symlink(real / "antigravity-oauth-token", custom / ".gemini" / "antigravity-cli" / "antigravity-oauth-token")
+        code, _, r = w.answers("--agy-account", custom, "--case", "c1", "--samples", "1", reader="agy-hydrogen")
+        self.assertEqual(code, 0, r.stdout + r.stderr)
+        agy, = w.unit_calls()
+        self.assertEqual(props(agy, "ReadWritePaths"), ["-/tmp", "-%s/.gemini/antigravity-cli" % custom])
+        self.assertEqual(w.cli_runs()[0]["agy_token_link"],
+                         "%s/.gemini/antigravity-cli/antigravity-oauth-token" % custom)
+        self.assertEqual(json.loads((w.out / "agy-hydrogen" / "run.json").read_text())["agy_account"], str(custom))
+        code, out, _ = w.answers("--agy-account", w.agy_acct, "--case", "c1", "--samples", "2", reader="agy-hydrogen")
+        self.assertEqual((code, out), (2, {"status": "run_differs"}))
+
+    def test_agy_account_missing_token_refuses_before_any_sample(self):
+        w = self.w
+        empty = w.t / "empty-agy"
+        empty.mkdir()
+        dangling = w.t / "dangling-agy"
+        (dangling / ".gemini" / "antigravity-cli").mkdir(parents=True)
+        os.symlink(w.t / "no-such-token", dangling / ".gemini" / "antigravity-cli" / "antigravity-oauth-token")
+        for bad in (w.t / "no-such-dir", empty, dangling):
+            code, out, _ = w.answers("--agy-account", bad, "--case", "c1", "--samples", "1", reader="agy-hydrogen")
+            self.assertEqual((code, out), (2, {"status": "agy_token_missing"}), bad)
+        self.assertEqual(w.lines("systemd-run.jsonl"), [])
+        self.assertEqual(w.cli_runs(), [])
+        self.assertFalse((w.out / "agy-hydrogen" / "run.json").exists())
+        # Claude readers do not require an AGY token.
+        code, _, _ = w.answers("--agy-account", w.t / "no-such-dir", "--case", "c1", "--samples", "1", reader="claude-haiku")
+        self.assertEqual(code, 0)
 
     def test_no_systemd_run_no_session(self):
         w = self.w
@@ -696,12 +765,11 @@ class WorkDirs(unittest.TestCase):
 
     def test_a_killed_call_of_the_agy_reader_leaves_its_home_until_the_next_call_sweeps_it(self):
         w = self.w
-        token = w.home / ".gemini" / "antigravity-cli"
-        token.mkdir(parents=True)
-        (token / "antigravity-oauth-token").write_text("not a token")
+        token = w.agy_acct / ".gemini" / "antigravity-cli"
         w.plan({"cli": {"c1": [{"mode": "sleep", "seconds": 60, "answer": GOOD}], "c2": [{"answer": GOOD}]}})
         p = subprocess.Popen([PY, "-I", "-B", str(w.run_path), "answers", "--root", str(w.root), "--reader",
-                              "agy-hydrogen", "--out", str(w.out), "--samples", "1", "--jobs", "1", "--case", "c1"],
+                              "agy-hydrogen", "--out", str(w.out), "--agy-account", str(w.agy_acct),
+                              "--samples", "1", "--jobs", "1", "--case", "c1"],
                              env=w.env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         deadline = time.time() + 60
         while not w.cli_runs() and time.time() < deadline:
