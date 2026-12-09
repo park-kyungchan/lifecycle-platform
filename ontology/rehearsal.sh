@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fast ont-sql v32 schema rehearsal for ontology/work.schema.json.
+# Fast ont-sql v33 schema rehearsal for ontology/work.schema.json.
 # Usage: bash ontology/rehearsal.sh /path/to/ont
 set -euo pipefail
 [[ $# == 1 ]] || { echo 'usage: rehearsal.sh /path/to/ont' >&2; exit 2; }
@@ -75,7 +75,7 @@ def created(res, kind):
     return next(e["id"] for e in res["edits"] if e["id"]["object_type"] == kind and e["change"] == "initial")
 
 
-# 1. Seed roles.json from deploy/roles.json and install work@32 into the fresh ont-sql store.
+# 1. Seed roles.json from deploy/roles.json and install work@33 into the fresh ont-sql store.
 all_roles = sorted(json.loads(ROLES_SRC.read_text(encoding="utf-8"))["principals"]["uid:0"])
 principals = {"uid:0": all_roles}
 if os.geteuid() != 0:
@@ -84,12 +84,12 @@ if os.geteuid() != 0:
 (STORE / "roles.json").chmod(0o644)
 
 schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
-assert schema["version"] == 32, schema["version"]
+assert schema["version"] == 33, schema["version"]
 inst = ok(["schema", "install", str(SCHEMA)])
-assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 32 and (STORE / "work.sqlite").is_file(), inst
+assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 33 and (STORE / "work.sqlite").is_file(), inst
 
 desc = ok(["describe"])
-assert desc["schema"]["work"]["version"] == 32
+assert desc["schema"]["work"]["version"] == 33
 assert len(desc["result"]["object_types"]) == len(schema["object_types"])
 assert len(desc["result"]["action_types"]) == len(schema["action_types"])
 
@@ -147,7 +147,8 @@ apply("upsert_automation_rule", "rule-1", {"automation_rule": oid("automation_ru
                                            "condition": "state == waiting_signal", "effect_action": "resume_session", "enabled": True, "cooldown_seconds": 60}, role="dispatch")
 apply("record_disposition", "disp-1", {"subject": unit_id, "verdict": "allow", "reason": "Rehearsal gate passed.", "by": "rehearsal"}, role="watch")
 apply("record_check_run", "chk-1", {"unit": unit_id, "host": host_id, "command": "./check", "exit_code": 0,
-                                    "duration_seconds": 8, "lock_wait_seconds": 1, "started_at": "2026-11-29T00:00:00Z"}, role="dispatch")
+                                    "duration_seconds": 8, "lock_wait_seconds": 1, "started_at": "2026-11-29T00:00:00Z",
+                                    "ended_at": "2026-11-29T00:00:08Z"}, role="dispatch")
 apply("record_release_plan", "rel-1", {"product": "ap", "channel": "stable", "spoke": "vps", "spoke_mode": "connected",
                                        "to_commit": "b" * 40, "action": "upgrade", "status": "planned", "recalled": False}, role="deliver")
 apply("record_eval_run", "eval-1", {"suite": "intake", "target_model": "fixture-model", "effort": "high",
@@ -240,7 +241,9 @@ assert mc_clear["clearance"] == "clear" and mc_clear["reason"] == "all_gates_cle
 hold_u = created(apply("set_hold", "hold-u", {"subject": unit_id, "effect": "merge", "until": "rehearsal"}), "hold")
 mc_held = fn("sql_merge_clearance", {"unit": "u-v30"}, "watch")
 assert mc_held["clearance"] == "blocked" and mc_held["reason"] == "active_hold" and mc_held["active_holds"] == 1, mc_held
-apply("lift_hold", "lift-u", {"hold": hold_u, "reason": "done"})
+lift_req = created(apply("record_request", "req-lift-u", dict(req_p, words="Lift the rehearsal hold.", record="/tmp/rehearsal.jsonl", said_at=utc(NOW + 5))), "request")
+word_u = created(apply("grant_owner_word", "word-u", {"request": lift_req, "act_class": "hold_lift", "hold": hold_u}), "owner_word")
+apply("lift_hold", "lift-u", {"hold": hold_u, "reason": "done", "owner_word": word_u})
 
 # sql_stop_disposition: 1 review -> continue; 2 reviews -> escalate; 3 reviews -> stop.
 sd_1 = fn("sql_stop_disposition", {"unit": "u-v30"}, "dispatch")
@@ -301,5 +304,17 @@ assert owing_after == [], owing_after
 brief_after = fn("sql_work_brief", {}, "dispatch")
 assert len(brief_after) == 1 and brief_after[0]["units_owing_use"] == 0, brief_after
 
-print("v32 ont-sql rehearsal: ok")
+# 9. work@33 additions: sql_owner_words, sql_waste, sql_relevels, and measure record_check_run.
+apply("record_check_run", "chk-2", {"host": host_id, "command": "./check", "duration_seconds": 12, "lock_wait_seconds": 0,
+                                    "started_at": "2026-11-29T00:01:00Z", "ended_at": "2026-11-29T00:01:12Z",
+                                    "reason": "door_refused", "reported_by": "rehearsal"}, role="measure")
+words_fn = fn("sql_owner_words", {"since": "2026-01-01T00:00:00Z", "until": "2027-01-01T00:00:00Z"}, "lead")
+assert {"count": 1, "key": "with_word", "measure": "holds_lifted"} in words_fn, words_fn
+assert {"count": 1, "key": "hold_lift/used", "measure": "words"} in words_fn, words_fn
+waste_fn = fn("sql_waste", {"since": "2026-11-29T00:00:00Z", "until": "2026-11-29T01:00:00Z"}, "measure")
+assert {"count": 1, "key": "pc/door_refused", "measure": "checks_by_host", "seconds": 12} in waste_fn, waste_fn
+relevels_fn = fn("sql_relevels", {"since": "2026-01-01T00:00:00Z", "until": "2027-01-01T00:00:00Z"}, "measure")
+assert relevels_fn == {"carried_reviews": 0, "merged_units": 1, "packet_reviews": 1}, relevels_fn
+
+print("v33 ont-sql rehearsal: ok")
 PY

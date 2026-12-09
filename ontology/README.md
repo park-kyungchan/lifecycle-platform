@@ -2489,3 +2489,76 @@ under 180,000 bytes, >80 KB headroom under the 262,144-byte MCP limit) and adds 
 
 `ontology/migrate` knows version 29 (`HIGHEST = 29`; its step is empty; `29 30` exits 2). The last line of standard output
 of the rehearsal is `v29 atomic slim: ok`.
+
+## Version 33: owner words, waste measures and relevels
+Version 32 remains pinned at
+`60529f423d4d2ed16a210e3981ee15a48f64ad86:ontology/work.schema.json`,
+sha256 `eb3bb8a8a0fb2c62479355147fff0b97f9775a7989aa48f20417f8de1ca56770`.
+Version 33 implements wave 2 of the lifecycle Ontology (`docs/designs/lifecycle-ontology-wave-2.md`, rows G, W and L):
+owner words gating High and irreversible acts, object properties and SQL functions for waste and relevel measures, and
+broadened read-function grants. Every value type, object type, link type, action type, view, source, function and grant
+not named below reads as on version 32 in canonical JSON.
+
+1. **Value types**: `act_class` (`key_custody`, `deletion`, `hold_lift`, `secret_removal`, `bypass_merge`,
+   `host_install`), `owner_word_status` (`granted`, `used`, `revoked`) and `model_family` (`anthropic`, `google`,
+   `openai`).
+2. **Object type `owner_word`** (primary key from `$action_id`, owner `ontology`, title `act_class`): ties one verified,
+   current `request` to one named act (`act_class`, optional `hold`, `target`, `artifact`, required `status`,
+   `granted_at`, optional `used_at`, `revoke_reason`).
+3. **Added and updated properties**: `hold.lifted_at` (`utc_time`, optional) and `hold.lift_word` (`ref: owner_word`,
+   optional); `install.owner_word` (`ref: owner_word`, optional); `run.duration_seconds` (`integer`, optional) and
+   `run.end_state` (`string`, 40 bytes, optional); `unit.merged_at` (`utc_time`, optional); `review.runtime` (`string`,
+   40 bytes, optional), `review.family` (`model_family`, optional), `review.author_run` (`ref: run`, optional) and
+   `review.author_family` (`model_family`, optional); `check_run.exit_code` becomes optional (`required: false`), and
+   `check_run` gains optional `reason` (100 bytes) and `reported_by` (40 bytes).
+4. **Link types**: `owner_word_request` (`request_owner_words`), `owner_word_hold` (`hold_owner_words`),
+   `owner_word_artifact` (`artifact_owner_words`), `hold_lift_word` (`word_lifted_holds`), `install_owner_word`
+   (`word_installs`) and `review_author_run` (`run_reviews`).
+5. **Action types**:
+   - `grant_owner_word(request, act_class, hold?, target?, artifact?)` (Lead-only): creates a `granted` `owner_word`
+     after criteria `not_the_lead`, `request_unknown`, `unknown_artifact`, `words_unverified` (`words_verified` true and
+     `record` present), `request_not_current`, `request_kind` (`order`, `decision`, `answer`), `word_given_already` (no
+     non-revoked word linked to the request), `act_unnamed` (exactly one target form matching `act_class`),
+     `hold_not_active` and `word_before_hold` (`said_at >= set_at`).
+   - `revoke_owner_word(owner_word, reason)` (Lead-only): sets a granted word with no linked install to `revoked`
+     (`not_the_lead`, `word_not_granted`).
+   - `use_owner_word(owner_word, act_class, target)` (Lead-only): marks a granted off-store word `used` (`not_the_lead`,
+     `word_not_granted`, `word_other_act`, `in_store_act`, `word_other_target`).
+   - `lift_hold`: adds required parameter `owner_word`, criteria `word_not_granted`, `word_other_act`, `word_other_hold`,
+     sets `hold.lift_word` and `hold.lifted_at`, and marks the word `used` with `used_at`.
+   - `start_install`: adds optional parameter `owner_word`, criterion `install_needs_word` (role `deliver` passes without
+     a word; any other role needs a granted `host_install` word for `$target` not yet linked by `word_installs`), and
+     sets `install.owner_word`.
+   - `supersede_request`: adds criterion `request_grounds_word` (refuses superseding a request linked to a non-revoked
+     `owner_word`).
+   - `record_session`: adds optional `end_state` and `duration_seconds`; `close_run` adds optional `duration_seconds`;
+     `merge_unit` sets `unit.merged_at` to `$now`; `start_unit_review` adds optional `runtime`, `family`, `author_run`,
+     `author_family`; `record_check_run` makes `exit_code` optional, requires `ended_at`, adds optional `reason` and
+     `reported_by`, and adds criterion `unknown_host`.
+6. **SQL functions**: `sql_waste(since, until, intent?)` (`run_minutes`, `reviews_by_family`, `checks_by_host`),
+   `sql_owner_words(since, until)` (`words`, `holds_lifted`, `installs_by_word`) and `sql_relevels(since, until)`
+   (`merged_units`, `packet_reviews`, `carried_reviews`).
+7. **Grants**: `owner_word` is added to `read` and `derive` wherever `check_run` appears; `lead` gains
+   `grant_owner_word`, `revoke_owner_word`, `use_owner_word` and the three new SQL functions; `dispatch`, `deliver`,
+   `watch` and `measure` gain `share` and `cost`; `measure` gains `record_check_run`, `sql_waste` and `sql_relevels`
+   (`specs/ap/roles.md` R2).
+
+### What the store does not check
+- `request.words_verified`, `request.record` and the claimed role are caller claims: the store does not re-read the
+  session record line or prevent recording one line twice, and an agent claiming role `deliver` bypasses
+  `install_needs_word`. Re-reading each word's record line is audited outside this version.
+- Off-store acts (`key_custody`, `deletion`, `secret_removal`, `bypass_merge`, hand installs of unindexed files):
+  `use_owner_word` checks the word, not the off-store act itself; an act performed without `use_owner_word` leaves no
+  store object.
+- That `duration_seconds` or `end_state` matches a stage record, or that `family` and `author_family` match a model name
+  beyond the `model_family` enum.
+- Objects written before version 33 carry no `lift_word`, `lifted_at`, `duration_seconds`, `end_state`, `family`,
+  `author_family` or `merged_at`; `sql_owner_words` falls back to `hold.set_at` and `sql_relevels` falls back to
+  `unit.ended_at`.
+
+### The migration and the rehearsal
+Migration: none. `ontology/migrate` knows version 33 with an empty step (`HIGHEST = 33`, `33: empty_step`), so delivery
+migrating from 32 to 33 answers ok with zero carried rows and `33 34` exits 2 (`unknown_pair`).
+`ontology/rehearsal.sh` installs `work@33`, records its check run with `ended_at`, lifts its hold through
+`grant_owner_word` on a verified request with `record` and `said_at` after `set_at`, and checks `sql_owner_words`,
+`sql_waste` and `sql_relevels`. The last line of standard output of the rehearsal is `v33 ont-sql rehearsal: ok`.

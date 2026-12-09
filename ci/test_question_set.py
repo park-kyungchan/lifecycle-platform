@@ -158,7 +158,7 @@ class QuestionSet(unittest.TestCase):
         code, _, p = run("probe", "--schema", SCHEMA, "--version", 40, "--role", "measure")
         self.assertEqual(code, 0)
         self.assertEqual([g["functions"] for g in json.loads(p.stdout)["grants"] if g.get("role") == "measure"],
-                         [["cost", "flow", "sql_cost_by_role", "sql_merge_clearance", "sql_route_model", "sql_stop_disposition", "sql_unit_trace", "sql_units_owing_use", "sql_work_brief"] + names])
+                         [["cost", "flow", "share", "sql_cost_by_role", "sql_merge_clearance", "sql_relevels", "sql_route_model", "sql_stop_disposition", "sql_unit_trace", "sql_units_owing_use", "sql_waste", "sql_work_brief"] + names])
         # A name already declared, and a role no grant has.
         d = scratch()
         (d / "probe.json").write_text(json.dumps(probe))

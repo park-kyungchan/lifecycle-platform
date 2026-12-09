@@ -1,6 +1,6 @@
 # Using the Ontology work store
 
-Read when querying work state or writing as Lead. Default store core is `ont-sql` (per-domain WAL SQLite under `/var/lib/ontology-platform/ont/v2/`: `work.sqlite`, `academy_memory.sqlite`).
+Read when querying work state or writing as Lead. Store core: `ont-sql` (WAL SQLite under `/var/lib/ontology-platform/ont/v2/`: `work.sqlite`, `academy_memory.sqlite`).
 
 ## 1. Who may do what
 
@@ -10,7 +10,7 @@ Read when querying work state or writing as Lead. Default store core is `ont-sql
 | Lead & helpers | `ap request`, `ap intent`, `ap unit`, `ont action apply` (`role: lead`, section 4), `ont schema plan` / `install` |
 | Stages | Read-only |
 
-Roles match `deploy/roles.json` (`specs/ap/roles.md`). Use `< /dev/null` ONLY for 0-arg `ont describe < /dev/null` and `ont action list < /dev/null` — NEVER on piped stdin JSON commands (`ont fn`, `ont render`, `ont get`, `ont action apply`).
+Roles match `deploy/roles.json` (`specs/ap/roles.md`). Use `< /dev/null` only for 0-arg `ont describe` / `ont action list`, never on piped JSON (`ont fn`, `render`, `get`, `action apply`).
 
 ## 2. Reads and functions
 
@@ -19,8 +19,8 @@ set -o pipefail
 ap status --sql-brief # fast pre-turn SQL packet (sql_work_brief + sql_route_model)
 ap status --brief # open intents in current task dir
 ap status --text # all open work and Lead waits
-ONT_ROLE=lead ont fn <name> <<< '{}' # work domain (e.g. sql_work_brief)
-ONT_ROLE=academy ont fn <name> <<< '{}' # academy_memory domain
+ONT_ROLE=lead ont fn <name> <<< '{}' # work domain
+ONT_ROLE=academy ont fn <name> <<< '{}' # academy_memory
 printf '%s\n' '{"view":"intents_open"}' | ont render
 ap status --brief "$KEY" # one intent from anywhere
 printf '{"view":"units_of_intent","args":{"intent":"%s"}}\n' "$KEY" | ont render
@@ -29,7 +29,7 @@ printf '{"id":{"object_type":"intent","namespace":{"instance":"vps://palantirkc"
 
 - Zero-arg views: `intents_open`, `units_live`, `runs_running`, `findings_open`, `holds_on_work`, `principles`, `requests_unrouted`, `installs`, `bottlenecks`, `credit_pools`, `eval_runs`.
 - Single-arg views (native key): `units_of_intent` / `criteria_of_intent` (`intent`), `runs_of_unit` / `reviews_of_unit` (`unit`), `requests_by_topic` (`topic`).
-- Store functions (`ont fn <name>` with JSON stdin): `horizon`, `cost`, `flow`, `share`; SQL functions `sql_cost_by_role`, `sql_unit_trace`, `sql_check_host`, `sql_open_sessions`, `sql_release_plans`, `sql_merge_clearance`, `sql_stop_disposition`, `sql_route_model`, `sql_units_owing_use`, `sql_work_brief`.
+- Store functions (`ont fn <name>` with JSON stdin): `horizon`, `cost`, `flow`, `share`; SQL functions `sql_cost_by_role`, `sql_unit_trace`, `sql_check_host`, `sql_open_sessions`, `sql_release_plans`, `sql_merge_clearance`, `sql_stop_disposition`, `sql_route_model`, `sql_units_owing_use`, `sql_work_brief`, `sql_waste`, `sql_owner_words`, `sql_relevels`.
 - Schema planning: `ont schema plan <schema-file>` diffs a candidate schema before `ont schema install`.
 - Response: `search`/`around` -> `result.objects[].head.fields.<prop>.value`; `get` -> `observations[]` matching `head`; `render` -> `markdown`, `rows`, `truncated`. Check `result.basis.qualified` and loop `result.continuation` until null.
 
@@ -48,7 +48,8 @@ Full Id: `{"object_type","namespace":{"instance":"vps://palantirkc","account":"r
 | --- | --- |
 | `open_finding`, `see_finding_again`, `close_finding`, `reopen_finding`, `dismiss_finding` | Finding/lesson lifecycle |
 | `plan_finding_as_intent`, `plan_finding_as_unit` | Link finding to intent/unit |
-| `set_hold`, `lift_hold` | Block/unblock effect (one active/effect) |
+| `set_hold`, `lift_hold` | Block/unblock effect (`lift_hold` needs a granted `hold_lift` word) |
+| `grant_owner_word`, `use_owner_word`, `revoke_owner_word` | Owner word for High/irreversible acts |
 | `record_principle`, `amend_principle`, `retire_principle`, `set_intent_principles` | Standing user wants & bindings |
 | `declare_host` | Register worker node (`host`, `node`, `machine`) |
 | `start_agent_session`, `transition_agent_session`, `record_session_event`, `upsert_automation_rule` | Orchestrator sessions, events, rules |

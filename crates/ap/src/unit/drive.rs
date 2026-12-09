@@ -1552,6 +1552,7 @@ impl Run {
         let action = actions::CloseRun {
             cache_read_tokens: None,
             cache_write_tokens: None,
+            duration_seconds: None,
             input_tokens: None,
             limit: None,
             output_tokens: None,
@@ -2730,8 +2731,11 @@ impl Run {
         let word = |k: &str| tier[k].as_str().map(str::to_owned);
         let word = |k: &str| word(k).ok_or_else(|| error("store_answer_unreadable", name));
         let action = actions::StartUnitReview {
+            author_family: None,
+            author_run: None,
             base: Some(values::CommitOrDigest(self.base.clone())),
             effort: word("effort")?,
+            family: None,
             head: values::CommitOrDigest(head.to_owned()),
             intent: None,
             kind: values::ReviewKind::Packet,
@@ -2741,6 +2745,7 @@ impl Run {
             pull_request: Some(store::integer(number, name)?),
             repository: Some(self.repo.clone()),
             round: Some(store::integer(v.rounds() + 1, name)?),
+            runtime: None,
             unit: Some(Id::new(&self.key)),
         };
         let rid = self.rid();
