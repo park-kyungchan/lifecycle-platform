@@ -411,7 +411,9 @@ impl Fake {
         });
         if hold {
             // A stage that ends before its door opens names its answer instead of a bare timeout.
-            wait_for("the stage", || t.join("bin/door.1").exists() || handle.is_finished());
+            wait_for("the stage", || {
+                t.join("bin/door.1").exists() || handle.is_finished()
+            });
             if !t.join("bin/door.1").exists() {
                 let (_, result) = handle.join().unwrap();
                 panic!("the stage ended before its door opened: {result:?}");
