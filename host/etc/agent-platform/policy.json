@@ -536,5 +536,39 @@
         }
       ]
     }
+  },
+  "measure": {
+    "domain_clis": {
+      "edu-academy-memory": {
+        "reads": [
+          "brief",
+          "show",
+          "roster",
+          "due",
+          "inquiry list",
+          "scan"
+        ],
+        "writes": [
+          "student",
+          "surface",
+          "bind",
+          "unbind",
+          "observed",
+          "note",
+          "remind open",
+          "remind close",
+          "counsel prepare",
+          "counsel result",
+          "counsel close",
+          "day-close",
+          "import",
+          "inquiry log",
+          "inquiry approval-request",
+          "inquiry approve",
+          "inquiry decide",
+          "inquiry done"
+        ]
+      }
+    }
   }
 }

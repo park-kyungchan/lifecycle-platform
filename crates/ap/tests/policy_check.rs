@@ -139,7 +139,7 @@ fn r12_the_host_shape_passes_every_reader_after_one_read() {
     assert_eq!(
         answer,
         json!({"status": "ok", "path": PATH, "sha256": digest,
-            "readers": ["models", "quota", "units", "reviews", "repositories", "work", "check", "writer", "client", "routing", "quota_routing"]})
+            "readers": ["models", "quota", "units", "reviews", "repositories", "work", "check", "writer", "client", "routing", "quota_routing", "measure"]})
     );
     assert_eq!(fake.reads.get(), 1);
     assert!(fake.calls.is_empty());
@@ -909,7 +909,8 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
             "writer",
             "client",
             "routing",
-            "quota_routing"
+            "quota_routing",
+            "measure"
         ]),
         "{answer}"
     );
@@ -1156,4 +1157,108 @@ fn r12_hosts_cloud_passes_and_invalid_cloud_refuses_in_check_reader() {
     );
     let detail = failure.detail.as_str().unwrap();
     assert!(detail.starts_with("hosts.cloud.monthly_hours "), "{detail}");
+}
+
+// spec: specs/ap/policy.md#R12
+// spec: specs/ap/policy.md#R13
+// spec: specs/ap/measure.md#R7
+#[test]
+fn r12_measure_domain_clis_is_validated_by_the_reader_measure_last() {
+    // The repository policy lists `edu-academy-memory` under `measure.domain_clis` and passes.
+    let bytes = include_bytes!("../../../host/etc/agent-platform/policy.json");
+    let answer = check(&Fake::with(bytes), None).unwrap();
+    assert_eq!(answer["status"], "ok", "{answer}");
+    let readers = answer["readers"].as_array().unwrap();
+    assert_eq!(readers.last(), Some(&json!("measure")));
+    let p: Value = serde_json::from_slice(bytes).unwrap();
+    let edu = &p["measure"]["domain_clis"]["edu-academy-memory"];
+    assert_eq!(
+        edu["reads"],
+        json!(["brief", "show", "roster", "due", "inquiry list", "scan"])
+    );
+    assert_eq!(
+        edu["writes"],
+        json!([
+            "student",
+            "surface",
+            "bind",
+            "unbind",
+            "observed",
+            "note",
+            "remind open",
+            "remind close",
+            "counsel prepare",
+            "counsel result",
+            "counsel close",
+            "day-close",
+            "import",
+            "inquiry log",
+            "inquiry approval-request",
+            "inquiry approve",
+            "inquiry decide",
+            "inquiry done"
+        ])
+    );
+
+    // Absent `measure`, empty `measure`, and empty `domain_clis` all pass.
+    for valid in [json!({}), json!({"domain_clis": {}})] {
+        let mut h = host();
+        h["measure"] = valid;
+        assert_eq!(check(&Fake::json(&h), None).unwrap()["status"], "ok");
+    }
+
+    // Malformed shapes are refused by the `measure` reader with `policy_invalid`.
+    for (bad, prefix) in [
+        (json!([]), "measure "),
+        (json!({"extra": 1}), "measure.extra "),
+        (json!({"domain_clis": []}), "measure.domain_clis "),
+        (
+            json!({"domain_clis": {"/usr/bin/foo": {"reads": [], "writes": []}}}),
+            "measure.domain_clis./usr/bin/foo ",
+        ),
+        (
+            json!({"domain_clis": {"foo": "bad"}}),
+            "measure.domain_clis.foo ",
+        ),
+        (
+            json!({"domain_clis": {"foo": {"reads": [], "writes": [], "extra": []}}}),
+            "measure.domain_clis.foo.extra ",
+        ),
+        (
+            json!({"domain_clis": {"foo": {"reads": ["brief"]}}}),
+            "measure.domain_clis.foo.writes ",
+        ),
+        (
+            json!({"domain_clis": {"foo": {"reads": [1], "writes": []}}}),
+            "measure.domain_clis.foo.reads ",
+        ),
+        (
+            json!({"domain_clis": {"foo": {"reads": ["a b c"], "writes": []}}}),
+            "measure.domain_clis.foo.reads ",
+        ),
+        (
+            json!({"domain_clis": {"foo": {"reads": ["--flag"], "writes": []}}}),
+            "measure.domain_clis.foo.reads ",
+        ),
+        (
+            json!({"domain_clis": {"foo": {"reads": ["brief"], "writes": ["brief"]}}}),
+            "measure.domain_clis.foo ",
+        ),
+    ] {
+        let (reader, code, field, detail) = refused("measure", bad.clone());
+        assert_eq!(
+            (reader, code.as_str(), field.as_str()),
+            (Some("measure"), "policy_invalid", "policy"),
+            "{bad}"
+        );
+        let msg = detail.as_str().unwrap();
+        assert!(msg.starts_with(prefix), "{bad}: {msg}");
+    }
+
+    // `measure` runs last, after `quota_routing`: a fault in both is refused by `quota_routing`.
+    let mut both = host();
+    both["quota_routing"] = json!("bad");
+    both["measure"] = json!("bad");
+    let Refusal { reader, .. } = check(&Fake::json(&both), None).unwrap_err();
+    assert_eq!(reader, Some("quota_routing"));
 }
