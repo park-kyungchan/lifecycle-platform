@@ -14341,19 +14341,23 @@ fn write_agy_attempt(
     std::fs::write(f.t.join(format!("bin/exit-g1.{call}")), exit.to_string()).unwrap();
 }
 
+// spec: specs/ap/run.md#R28
 // spec: specs/ap/run.md#R70
 // spec: specs/ap/run.md#R71
 #[test]
 fn agy_not_found_404_resumes_once_and_finishes_ok() {
     let mut f = Fake::new();
+    let mut fail_result = g_failure(
+        "ERROR",
+        json!("NOT_FOUND (code 404): Requested entity was not found."),
+    );
+    fail_result["result"]["usage"] = g_usage(222219, 32011, 0, 4337193);
+    fail_result["result"]["num_turns"] = json!(1);
     let fail_lines = vec![
         g_init(),
         g_step(0, "user_input", "DONE"),
         g_step(89, "tool", "DONE"),
-        g_failure(
-            "ERROR",
-            json!("NOT_FOUND (code 404): Requested entity was not found."),
-        ),
+        fail_result,
     ];
     let ok_lines = vec![
         g_init(),
@@ -14383,8 +14387,15 @@ fn agy_not_found_404_resumes_once_and_finishes_ok() {
             attempts[0]["worked"].as_bool(),
             attempts[0]["continued"].as_bool(),
             attempts[0]["asked"].as_bool(),
+            attempts[0]["resumed_after"].as_str(),
         ),
-        (Some("failed"), Some(true), Some(false), Some(false))
+        (
+            Some("failed"),
+            Some(true),
+            Some(false),
+            Some(false),
+            Some("NOT_FOUND/404"),
+        )
     );
     assert_eq!(
         (
@@ -14392,8 +14403,9 @@ fn agy_not_found_404_resumes_once_and_finishes_ok() {
             attempts[1]["worked"].as_bool(),
             attempts[1]["continued"].as_bool(),
             attempts[1]["asked"].as_bool(),
+            attempts[1].get("resumed_after"),
         ),
-        (Some("ok"), Some(true), Some(false), Some(false))
+        (Some("ok"), Some(true), Some(false), Some(false), None)
     );
     let sid = v["session"].as_str().unwrap();
     assert!(!sid.is_empty());
@@ -14412,10 +14424,19 @@ fn agy_not_found_404_resumes_once_and_finishes_ok() {
         b"finished after resume\n"
     );
     assert_eq!(v["answer"]["path"], f.p("ok404.md"));
-    assert_eq!(v["tokens"]["input"], json!(17303));
-    assert_eq!(v["tokens"]["output"], json!(162));
-    assert_eq!(v["tokens"]["cache_read"], json!(21646));
-    assert_eq!(v["turns"], json!(2));
+    assert_eq!(v["tokens"]["input"], json!(222219 + 17303));
+    assert_eq!(v["tokens"]["output"], json!(32011 + 162));
+    assert_eq!(v["tokens"]["cache_read"], json!(4337193 + 21646));
+    assert_eq!(v["tokens"]["cache_creation"], json!(0));
+    assert_eq!(v["turns"], json!(3));
+    let on_disk: Value =
+        serde_json::from_slice(&std::fs::read(f.p("ok404.md.run.json")).unwrap()).unwrap();
+    assert_eq!(on_disk["tokens"], v["tokens"]);
+    assert_eq!(on_disk["turns"], v["turns"]);
+    assert_eq!(
+        on_disk["attempts"][0]["resumed_after"],
+        json!("NOT_FOUND/404")
+    );
     // Second attempt had empty stderr, so `.err` is removed.
     assert!(!Path::new(&f.p("ok404.md.err")).exists());
     // Both calls ran in the same stage home.
@@ -14434,16 +14455,34 @@ fn agy_not_found_404_resumes_once_and_finishes_ok() {
 #[test]
 fn agy_not_found_404_twice_ends_failed_with_one_resume_only() {
     let mut f = Fake::new();
-    let fail_lines = vec![
-        g_init(),
-        g_step(1, "tool", "DONE"),
-        g_failure(
-            "ERROR",
-            json!("NOT_FOUND (code 404): Requested entity was not found."),
-        ),
-    ];
-    write_agy_attempt(&f, 1, &fail_lines, Some(AGY_404_STDERR), false, 1);
-    write_agy_attempt(&f, 2, &fail_lines, Some(AGY_404_STDERR), false, 1);
+    let mut fail1 = g_failure(
+        "ERROR",
+        json!("NOT_FOUND (code 404): Requested entity was not found."),
+    );
+    fail1["result"]["usage"] = g_usage(1000, 200, 0, 3000);
+    fail1["result"]["num_turns"] = json!(1);
+    let mut fail2 = g_failure(
+        "ERROR",
+        json!("NOT_FOUND (code 404): Requested entity was not found."),
+    );
+    fail2["result"]["usage"] = g_usage(500, 100, 0, 1500);
+    fail2["result"]["num_turns"] = json!(1);
+    write_agy_attempt(
+        &f,
+        1,
+        &[g_init(), g_step(1, "tool", "DONE"), fail1],
+        Some(AGY_404_STDERR),
+        false,
+        1,
+    );
+    write_agy_attempt(
+        &f,
+        2,
+        &[g_init(), g_step(2, "tool", "DONE"), fail2],
+        Some(AGY_404_STDERR),
+        false,
+        1,
+    );
     // A 3rd attempt would succeed if wrongly launched.
     write_agy_attempt(&f, 3, &g_run("must not run"), None, false, 0);
 
@@ -14454,8 +14493,14 @@ fn agy_not_found_404_twice_ends_failed_with_one_resume_only() {
     let attempts = v["attempts"].as_array().unwrap();
     assert_eq!(attempts.len(), 2, "{v}");
     assert_eq!(attempts[0]["state"], "failed");
+    assert_eq!(attempts[0]["resumed_after"], "NOT_FOUND/404");
     assert_eq!(attempts[1]["state"], "failed");
+    assert_eq!(attempts[1].get("resumed_after"), None);
     assert_eq!(attempts[0]["session"], attempts[1]["session"]);
+    assert_eq!(v["tokens"]["input"], json!(1500));
+    assert_eq!(v["tokens"]["output"], json!(300));
+    assert_eq!(v["tokens"]["cache_read"], json!(4500));
+    assert_eq!(v["turns"], json!(2));
     assert!(!Path::new(&f.p("twice404.md")).exists());
     assert!(Path::new(&f.p("twice404.md.err")).exists());
 }
@@ -14467,12 +14512,14 @@ fn agy_other_errors_and_failed_r10_checks_do_not_resume() {
     let err_wrong_code = "AGY_ERROR: {\"status\":\"NOT_FOUND\",\"error_code\":500}\n";
     let err_wrong_status = "AGY_ERROR: {\"status\":\"INVALID_ARGUMENT\",\"error_code\":404}\n";
     let err_plain = "error: NOT_FOUND (code 404): Requested entity was not found.\n";
+    let err_404_then_500 = format!("{AGY_404_STDERR}{err_500}");
 
     for (name, stderr, with_init) in [
         ("err500", err_500, true),
         ("wrong_code", err_wrong_code, true),
         ("wrong_status", err_wrong_status, true),
         ("plain_404_no_agy_error", err_plain, true),
+        ("404_then_500", err_404_then_500.as_str(), true),
         ("no_session", AGY_404_STDERR, false),
     ] {
         let mut f = Fake::new();

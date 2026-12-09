@@ -4117,18 +4117,23 @@ fn limit_text_of(limit: &Value) -> Option<String> {
         fits(one.to_string())
     })
 }
-/// The record after an ask (R28): `turns` and `tokens` are the sums of the asked launch and its ask
-/// (a member null in both stays null, else a null counts 0), and an ask that wrote no answer keeps
-/// the asked launch's `answer`, which is what `out` still holds.
-fn asked_after(record: &mut Value, asked: &Value) {
+/// Adds an earlier launch's `turns` and `tokens` into `record` (a member null in both stays null,
+/// else a null counts 0) (`specs/ap/run.md` R28, R71).
+fn add_usage(record: &mut Value, earlier: &Value) {
     let add = |a: &Value, b: &Value| match (a.as_u64(), b.as_u64()) {
         (None, None) => Value::Null,
         (a, b) => json!(a.unwrap_or(0) + b.unwrap_or(0)),
     };
-    record["turns"] = add(&record["turns"], &asked["turns"]);
+    record["turns"] = add(&record["turns"], &earlier["turns"]);
     for k in TOKENS {
-        record["tokens"][k] = add(&record["tokens"][k], &asked["tokens"][k]);
+        record["tokens"][k] = add(&record["tokens"][k], &earlier["tokens"][k]);
     }
+}
+/// The record after an ask (R28): `turns` and `tokens` are the sums of the asked launch and its ask
+/// (a member null in both stays null, else a null counts 0), and an ask that wrote no answer keeps
+/// the asked launch's `answer`, which is what `out` still holds.
+fn asked_after(record: &mut Value, asked: &Value) {
+    add_usage(record, asked);
     if record["answer"].is_null() {
         record["answer"] = asked["answer"].clone();
     }
@@ -4272,9 +4277,10 @@ fn asked(q: &Request, last: &Value, spent: Duration) -> (Option<&'static str>, D
 fn agy_not_found_prompt(original_prompt_path: &str) -> String {
     format!("{AGY_NOT_FOUND_PROMPT}\nOriginal prompt: {original_prompt_path}")
 }
-/// Whether `text` (standard error of an `agy` launch) holds an `AGY_ERROR` JSON line with
+/// Whether the last `AGY_ERROR` JSON line in `text` (standard error of an `agy` launch) holds
 /// `status == "NOT_FOUND"` and `error_code == 404` (`specs/ap/run.md` R70).
 fn agy_not_found_text(text: &str) -> bool {
+    let mut last_is_404 = false;
     for line in text.lines() {
         let trimmed = line.trim();
         let Some(after) = trimmed.strip_prefix("AGY_ERROR") else {
@@ -4287,14 +4293,11 @@ fn agy_not_found_text(text: &str) -> bool {
         } else {
             continue;
         };
-        if let Ok(v) = serde_json::from_str::<Value>(payload)
-            && v["status"] == "NOT_FOUND"
-            && v["error_code"].as_u64() == Some(404)
-        {
-            return true;
+        if let Ok(v) = serde_json::from_str::<Value>(payload) {
+            last_is_404 = v["status"] == "NOT_FOUND" && v["error_code"].as_u64() == Some(404);
         }
     }
-    false
+    last_is_404
 }
 /// Reads up to 4 MiB of the tail of `errs` (leaving the handle's offset unchanged) and reports
 /// whether it holds the mid-turn `AGY_ERROR` 404 line (`specs/ap/run.md` R70).
@@ -4349,9 +4352,8 @@ fn agy_not_found_resume(
     if last["cwd"] != q.cwd || last["role"] != q.role {
         return None;
     }
-    if let Some(unit) = last["unit"].as_str()
-        && !ended(s, unit)
-    {
+    let unit = last["unit"].as_str().filter(|u| !u.is_empty())?;
+    if !ended(s, unit) {
         return None;
     }
     let home = resumed_home(last, account)?;
@@ -4542,7 +4544,10 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 && let Some((session, account, home, prompt, left)) =
                     agy_not_found_resume(s, &q, &last, &files.1, s.now().duration_since(began))
             {
-                let earlier = last["attempts"].as_array().cloned().unwrap_or_default();
+                let mut earlier = last["attempts"].as_array().cloned().unwrap_or_default();
+                if let Some(prev) = earlier.last_mut() {
+                    prev["resumed_after"] = json!("NOT_FOUND/404");
+                }
                 let launch = Launch {
                     earlier: &earlier,
                     lead: None,
@@ -4556,9 +4561,10 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     reason,
                     agy_resume: Some((&home, &prompt)),
                 };
-                let (record, _, saved) =
+                let (mut record, _, saved) =
                     attempt(s, &q, &account, &files, &launch, &object, &mut renewed);
-                clean &= saved;
+                add_usage(&mut record, &last);
+                clean &= saved && persist(&q.out, &record);
                 last = record;
             }
             // A Claude stage whose answer's first line missed `expect.first_line`, or whose second
@@ -5057,7 +5063,10 @@ mod tests {
         assert!(agy_not_found_text(
             "AGY_ERROR {\"status\":\"NOT_FOUND\",\"error_code\":404,\"retryable\":false}\n"
         ));
-        // Other statuses, other codes, missing AGY_ERROR prefix, or non-integer code must not match.
+        assert!(agy_not_found_text(
+            "AGY_ERROR: {\"status\":\"INTERNAL\",\"error_code\":500}\nAGY_ERROR: {\"status\":\"NOT_FOUND\",\"error_code\":404}\n"
+        ));
+        // Other statuses, other codes, a different final AGY_ERROR, missing prefix, or non-integer code must not match.
         for bad in [
             "",
             "error: NOT_FOUND (code 404): Requested entity was not found.\n",
@@ -5065,6 +5074,7 @@ mod tests {
             "AGY_ERROR: {\"status\":\"NOT_FOUND\",\"error_code\":500}\n",
             "AGY_ERROR: {\"status\":\"INVALID_ARGUMENT\",\"error_code\":404}\n",
             "AGY_ERROR: {\"status\":\"NOT_FOUND\",\"error_code\":\"404\"}\n",
+            "AGY_ERROR: {\"status\":\"NOT_FOUND\",\"error_code\":404}\nAGY_ERROR: {\"status\":\"INTERNAL\",\"error_code\":500}\n",
             "AGY_ERROR_EXTRA: {\"status\":\"NOT_FOUND\",\"error_code\":404}\n",
             "AGY_ERROR: not-json\n",
         ] {
