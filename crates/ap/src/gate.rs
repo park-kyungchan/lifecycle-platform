@@ -1025,11 +1025,16 @@ pub fn execute_merge(s: &mut impl System, r: &Value) -> Result<(Value, u8), Fail
                     break 'rounds "review_missing";
                 }
             };
-            let mut lead_state = review::lead_review(s, &q.repository, &current_head);
+            let read = review::lead_review_read(s, &q.repository, &current_head);
+            let mut lead_state = read.clone().ok().flatten();
             // A Lead's packet review closed by `ap review close` posts no status; the store has
-            // just verified it, so the gate posts `success` as the unit merge does (unit-run R31).
-            // A `failure` or `error` (a revoke, a rejection, a failed merge) is never overwritten.
-            if !matches!(lead_state.as_deref(), Some("success" | "failure" | "error")) {
+            // just verified it, so the gate posts `success` as the unit merge does (unit-run R31),
+            // only over a read that succeeded and named no status or a `pending` one. An unreadable
+            // status, `failure` or `error` (a rejection, a failed merge) is never written over.
+            if matches!(
+                read.as_ref().map(Option::as_deref),
+                Ok(None | Some("pending"))
+            ) {
                 let key = review_id["native_key"].as_str().unwrap_or("");
                 let target = json!({"repository": q.repository, "head": current_head});
                 if review::post(s, &target, "success", &format!("review {key} accept")).is_ok() {
