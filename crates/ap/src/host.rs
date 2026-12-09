@@ -257,6 +257,8 @@ pub trait System {
             .stderr(stderr)
             .spawn()
     }
+    /// Notification that a child process returned by `launch` has been waited for.
+    fn launched_finished(&self, _pid: u32) {}
     /// Whether systemd is this host's init (sd_booted: `/run/systemd/system` is a directory).
     fn units(&self) -> bool {
         Path::new("/run/systemd/system").is_dir()

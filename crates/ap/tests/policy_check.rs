@@ -1124,3 +1124,36 @@ fn r12_accounts_of_runtime_codex_pass_the_reader_models() {
     let detail = failure.detail.as_str().unwrap();
     assert!(detail.starts_with("accounts.muse "), "{detail}");
 }
+
+// spec: specs/ap/policy.md#R12
+// spec: specs/ap/check.md#R16
+#[test]
+fn r12_hosts_cloud_passes_and_invalid_cloud_refuses_in_check_reader() {
+    let bytes = include_bytes!("../../../host/etc/agent-platform/policy.json");
+    let answer = check(&Fake::with(bytes), None).unwrap();
+    assert_eq!(answer["status"], "ok", "{answer}");
+    let p: Value = serde_json::from_slice(bytes).unwrap();
+    assert_eq!(p["hosts"]["cloud"]["ssh"], "apcheck@gce-checks");
+    assert_eq!(p["hosts"]["cloud"]["start"]["instance"], "gce-checks");
+    assert_eq!(p["hosts"]["cloud"]["monthly_hours"], 100);
+
+    let mut bad_wait = p.clone();
+    bad_wait["hosts"]["cloud"]["wait_seconds"] = json!(10);
+    let Refusal { reader, failure } = check(&Fake::json(&bad_wait), None).unwrap_err();
+    assert_eq!(
+        (reader, failure.code, failure.field.as_str()),
+        (Some("check"), "policy_invalid", "policy")
+    );
+    let detail = failure.detail.as_str().unwrap();
+    assert!(detail.starts_with("hosts.cloud.wait_seconds "), "{detail}");
+
+    let mut bad_hours = p;
+    bad_hours["hosts"]["cloud"]["monthly_hours"] = json!(0);
+    let Refusal { reader, failure } = check(&Fake::json(&bad_hours), None).unwrap_err();
+    assert_eq!(
+        (reader, failure.code, failure.field.as_str()),
+        (Some("check"), "policy_invalid", "policy")
+    );
+    let detail = failure.detail.as_str().unwrap();
+    assert!(detail.starts_with("hosts.cloud.monthly_hours "), "{detail}");
+}

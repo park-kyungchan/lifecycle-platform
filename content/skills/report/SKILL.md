@@ -20,7 +20,7 @@ The first sentence names the exact thing the message is about (the file, reposit
 1. **Board**: one box, one line per item the user asked for or must know: a state mark, the item in a few words, its result or state in one line. Marks: `✔` done, `▶` running (time so far / limit), `?` waiting for the user (`← 결정`), `✖` failed or stopped, `◐` partly done, `·` not started. A measure, when there is one, is a line of the board with its value, source and time.
 2. **Chain**: when items wait on each other (intent → unit → review → merge → deploy, or a pull request on another), a tree below the board, one line per item: its mark, the item, `← <item>` naming what it waits on. The first unfinished item shows where the work stands.
 3. **Cards**: one per question of the user, in the user's order. `Q` the question in one line, in the user's terms; `A` the answer first, in one or two lines; then `→ 근거` (path:line, command or record, with its time) and `→ 다음` (what happens next). A diagram or a table goes inside the card it serves.
-4. **Decisions**: one line each: `?` the question, `권장:` the recommendation with its reason in a few words, `대안:` the other choices.
+4. **Decisions**: one entry each: `?` the question, `권장:` the recommendation with its reason in a few words, `대안:` the other choices, on an indented next line when one line would pass 80 columns.
 5. **Footnotes**: a term new to the user gets a mark (`¹`) at its first use and a line below a rule (`───`) with the definition of section 1. No definition inside the text.
 
 A progress message's board shows what changed, what is not done or not verified, and what you decided and why, each with its evidence in a card or a line.

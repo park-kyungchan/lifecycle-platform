@@ -8,7 +8,7 @@ use crate::unit::drive::{SKIPS, SkipRow, skip_rows};
 use crate::{door, work};
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, BTreeSet, HashSet},
     ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -20,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, ExitCode, ExitStatus, Stdio},
     sync::{Arc, mpsc},
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// The PC's side, run as `bash -c` (R6 to R12).
@@ -43,9 +43,27 @@ const MAX_TIMEOUT: u64 = 14_400;
 const GRACE: Duration = Duration::from_secs(30);
 const DEFAULT_LOCK: &str = "/var/lib/agent-platform/build.lock";
 const DEFAULT_LOG: &str = "/var/lib/agent-platform/checks.jsonl";
-/// `hosts.pc.min_available_mb` when the policy does not give it (R16).
+/// Monthly VM-hour state file for `hosts.cloud` (R4).
+const DEFAULT_CLOUD_USAGE_FILE: &str = "/var/lib/agent-platform/cloud-usage.json";
+/// `hosts.pc.min_available_mb` and `hosts.cloud.min_available_mb` when omitted (R16).
 const DEFAULT_MIN_AVAILABLE_MB: u64 = 2_048;
 const MAX_MIN_AVAILABLE_MB: u64 = 1_048_576;
+/// `hosts.cloud.wait_seconds` bounds and default (R16).
+const DEFAULT_CLOUD_WAIT_SECONDS: u64 = 240;
+const MIN_CLOUD_WAIT_SECONDS: u64 = 30;
+const MAX_CLOUD_WAIT_SECONDS: u64 = 600;
+/// `hosts.cloud.monthly_hours` bounds and default (R16).
+const DEFAULT_CLOUD_MONTHLY_HOURS: u64 = 100;
+const MIN_CLOUD_MONTHLY_HOURS: u64 = 1;
+const MAX_CLOUD_MONTHLY_HOURS: u64 = 744;
+/// Post-wake setup reserve (probe 30 s + push probe 15 s + push 60 s + re-probe 30 s + 15 s
+/// local store overhead) so at least `CLOUD_RUN_RESERVE_SECONDS` remains for the run or local
+/// fallback (R4).
+const CLOUD_POST_WAKE_RESERVE_SECONDS: u64 = 150;
+/// Minimum seconds left after wake and post-wake setup required to wake `hosts.cloud` (R4).
+const CLOUD_RUN_RESERVE_SECONDS: u64 = 600;
+/// The `ont` binary path on the cloud checks host (same as the PC).
+const DEFAULT_CLOUD_ONT: &str = "/home/apcheck/.cargo/bin/ont";
 /// The settings every `git` of a call gets before its command word, as the driver's own Git calls
 /// do (`specs/ap/unit-run.md` R39): no hook and no file-system monitor of the worktree runs.
 const GIT_SETTINGS: [&str; 4] = [
@@ -210,9 +228,47 @@ pub struct Stages {
     pub ssh: String,
     pub work: String,
 }
+/// GCE instance coordinates for `hosts.cloud.start` (R16).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CloudStart {
+    pub project: String,
+    pub zone: String,
+    pub instance: String,
+}
+/// The policy's optional member `hosts.cloud` (R16).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cloud {
+    pub ssh: String,
+    pub work: String,
+    pub busy_load: f64,
+    pub min_available_mb: u64,
+    pub start: CloudStart,
+    pub wait_seconds: u64,
+    pub monthly_hours: u64,
+}
+/// The policy's `hosts` object (R16): `pc` and optional `cloud`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hosts {
+    pub pc: Pc,
+    pub cloud: Option<Cloud>,
+}
 impl Pc {
     fn host(&self) -> &str {
         self.ssh.split_once('@').map_or("", |(_, h)| h)
+    }
+}
+impl Cloud {
+    fn host(&self) -> &str {
+        self.ssh.split_once('@').map_or("", |(_, h)| h)
+    }
+    fn as_pc(&self) -> Pc {
+        Pc {
+            ssh: self.ssh.clone(),
+            work: self.work.clone(),
+            busy_load: self.busy_load,
+            min_available_mb: self.min_available_mb,
+            stages: None,
+        }
     }
 }
 
@@ -242,16 +298,25 @@ fn work_ok(s: &str) -> bool {
         && s.strip_prefix('/')
             .is_some_and(|r| r.split('/').all(|c| !c.is_empty() && c != "." && c != ".."))
 }
+/// A validated plain token for GCE project, zone, or instance names (R16): 1..=63 ASCII
+/// lowercase letters, digits and `-`, starting with a lowercase letter or digit.
+fn token_ok(s: &str) -> bool {
+    (1..=63).contains(&s.len())
+        && matches!(s.as_bytes()[0], b'a'..=b'z' | b'0'..=b'9')
+        && s.bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+}
 
-/// The reader of the policy's `hosts` (R16): None without the member, else its one key `pc`.
-pub fn hosts(policy: &Value) -> Result<Option<Pc>, Failure> {
+/// The reader of the policy's `hosts` (R16): None without the member, else `pc` and optional `cloud`.
+pub fn all_hosts(policy: &Value) -> Result<Option<Hosts>, Failure> {
     let Some(hosts) = policy.get("hosts") else {
         return Ok(None);
     };
-    let pc = match hosts.as_object() {
-        Some(h) if h.len() == 1 && h.contains_key("pc") => &h["pc"],
-        _ => return Err(invalid("hosts", "is not an object whose one key is pc")),
-    };
+    let obj = hosts
+        .as_object()
+        .filter(|h| h.contains_key("pc") && h.keys().all(|k| ["pc", "cloud"].contains(&k.as_str())))
+        .ok_or_else(|| invalid("hosts", "is not an object with pc and optionally cloud"))?;
+    let pc = &obj["pc"];
     let m = pc
         .as_object()
         .filter(|m| {
@@ -319,13 +384,137 @@ pub fn hosts(policy: &Value) -> Result<Option<Pc>, Failure> {
             })
         }
     };
-    Ok(Some(Pc {
+    let pc = Pc {
         ssh: ssh.to_owned(),
         work: work.to_owned(),
         busy_load,
         min_available_mb,
         stages,
-    }))
+    };
+    let cloud = match obj.get("cloud") {
+        None => None,
+        Some(v) => {
+            let cm = v
+                .as_object()
+                .filter(|m| {
+                    ["ssh", "work", "busy_load", "start"]
+                        .iter()
+                        .all(|k| m.contains_key(*k))
+                        && m.keys().all(|k| {
+                            [
+                                "ssh",
+                                "work",
+                                "busy_load",
+                                "min_available_mb",
+                                "start",
+                                "wait_seconds",
+                                "monthly_hours",
+                            ]
+                            .contains(&k.as_str())
+                        })
+                })
+                .ok_or_else(|| {
+                    invalid(
+                        "hosts.cloud",
+                        "is not an object with ssh, work, busy_load and start, and at most min_available_mb, wait_seconds and monthly_hours besides",
+                    )
+                })?;
+            let ssh = (cm["ssh"].as_str())
+                .filter(|s| crate::deliver::valid_pc_ssh(s))
+                .ok_or_else(|| invalid("hosts.cloud.ssh", "is not apcheck@host"))?;
+            let work = (cm["work"].as_str())
+                .filter(|s| work_ok(s))
+                .ok_or_else(|| {
+                    invalid(
+                        "hosts.cloud.work",
+                        "is not an absolute path of letters, digits and ._-/",
+                    )
+                })?;
+            let busy_load = (cm["busy_load"].as_f64())
+                .filter(|b| (0.1..=1.0).contains(b))
+                .ok_or_else(|| {
+                    invalid("hosts.cloud.busy_load", "is not a number from 0.1 to 1.0")
+                })?;
+            let min_available_mb = match cm.get("min_available_mb") {
+                None => DEFAULT_MIN_AVAILABLE_MB,
+                Some(v) => v
+                    .as_u64()
+                    .filter(|n| *n <= MAX_MIN_AVAILABLE_MB)
+                    .ok_or_else(|| {
+                        invalid(
+                            "hosts.cloud.min_available_mb",
+                            "is not a whole number from 0 to 1048576",
+                        )
+                    })?,
+            };
+            let st = cm["start"]
+                .as_object()
+                .filter(|s| {
+                    s.len() == 3
+                        && s.contains_key("project")
+                        && s.contains_key("zone")
+                        && s.contains_key("instance")
+                })
+                .ok_or_else(|| {
+                    invalid(
+                        "hosts.cloud.start",
+                        "is not an object with exactly project, zone and instance",
+                    )
+                })?;
+            let project = (st["project"].as_str())
+                .filter(|s| token_ok(s))
+                .ok_or_else(|| invalid("hosts.cloud.start.project", "is not a plain token"))?;
+            let zone = (st["zone"].as_str())
+                .filter(|s| token_ok(s))
+                .ok_or_else(|| invalid("hosts.cloud.start.zone", "is not a plain token"))?;
+            let instance = (st["instance"].as_str())
+                .filter(|s| token_ok(s))
+                .ok_or_else(|| invalid("hosts.cloud.start.instance", "is not a plain token"))?;
+            let wait_seconds = match cm.get("wait_seconds") {
+                None => DEFAULT_CLOUD_WAIT_SECONDS,
+                Some(v) => v
+                    .as_u64()
+                    .filter(|n| (MIN_CLOUD_WAIT_SECONDS..=MAX_CLOUD_WAIT_SECONDS).contains(n))
+                    .ok_or_else(|| {
+                        invalid(
+                            "hosts.cloud.wait_seconds",
+                            "is not a whole number from 30 to 600",
+                        )
+                    })?,
+            };
+            let monthly_hours = match cm.get("monthly_hours") {
+                None => DEFAULT_CLOUD_MONTHLY_HOURS,
+                Some(v) => v
+                    .as_u64()
+                    .filter(|n| (MIN_CLOUD_MONTHLY_HOURS..=MAX_CLOUD_MONTHLY_HOURS).contains(n))
+                    .ok_or_else(|| {
+                        invalid(
+                            "hosts.cloud.monthly_hours",
+                            "is not a whole number from 1 to 744",
+                        )
+                    })?,
+            };
+            Some(Cloud {
+                ssh: ssh.to_owned(),
+                work: work.to_owned(),
+                busy_load,
+                min_available_mb,
+                start: CloudStart {
+                    project: project.to_owned(),
+                    zone: zone.to_owned(),
+                    instance: instance.to_owned(),
+                },
+                wait_seconds,
+                monthly_hours,
+            })
+        }
+    };
+    Ok(Some(Hosts { pc, cloud }))
+}
+
+/// The reader of the policy's `hosts` (R16): validates both `pc` and optional `cloud`, returning `pc`.
+pub fn hosts(policy: &Value) -> Result<Option<Pc>, Failure> {
+    all_hosts(policy).map(|h| h.map(|h| h.pc))
 }
 
 /// One call's arguments (R1).
@@ -492,14 +681,14 @@ pub(crate) fn worktree(ctx: &Ctx, dir: &str) -> Result<Tree, Failure> {
 }
 
 /// Every refusal comes before any effect (R1 to R3): the arguments, the worktree, the policy.
-pub fn prepare(s: &impl System, argv: &[OsString]) -> Result<(Call, Tree, Option<Pc>), Failure> {
+pub fn prepare(s: &impl System, argv: &[OsString]) -> Result<(Call, Tree, Option<Hosts>), Failure> {
     let call = arguments(argv)?;
     let tree = worktree(&Ctx::own(), &call.dir)?;
-    let pc = match work::policy(s)? {
-        Some(v) => hosts(&v)?,
+    let configured = match work::policy(s)? {
+        Some(v) => all_hosts(&v)?,
         None => None,
     };
-    Ok((call, tree, pc))
+    Ok((call, tree, configured))
 }
 /// The policy file at a path the door read of its port, as a port that knows only that path.
 struct PolicyAt(Option<PathBuf>);
@@ -698,9 +887,142 @@ pub fn probe_answer(text: &str) -> Option<Answer> {
     })
 }
 /// Where the call runs (R4), with what the probe read where it answered.
-enum Place {
-    Pc { probe: Probe, head: Option<String> },
+#[derive(Debug, Clone, PartialEq)]
+pub enum Place {
+    Pc {
+        probe: Probe,
+        head: Option<String>,
+    },
+    Cloud {
+        probe: Probe,
+        head: Option<String>,
+        reason: &'static str,
+    },
     Here(&'static str, Option<Probe>),
+}
+/// Parameters for `place_hosts`: worktree key, optional engine pin, lazy heavy-call predicate
+/// (evaluated only when the PC is unreachable and `hosts.cloud` is configured), repository,
+/// store selector, overall deadline, and scratch directory for `tailscale` temp files.
+pub struct Placement<'a> {
+    pub key: &'a str,
+    pub pin: Option<&'a str>,
+    pub heavy: &'a dyn Fn() -> bool,
+    pub repository: &'a str,
+    pub store_req: &'a Value,
+    pub deadline: Instant,
+    pub scratch: &'a Path,
+}
+/// Adapts `Ctx` to `System` so placement, GCE start, and gated engine push share the exact
+/// `System`-based implementation used in tests and by `ap deliver`, while preserving the door's
+/// environment isolation and process-group tracking (`specs/ap/door.md` R1, R7).
+struct CtxSystem<'a> {
+    ctx: &'a Ctx,
+}
+impl System for CtxSystem<'_> {
+    fn call(&mut self, program: &str, argv: &[String], input: &Value, ms: u64) -> Reply {
+        let out_limit = if Path::new(program).file_name() == Some(OsStr::new("ont")) {
+            crate::host::ANSWER_LIMIT
+        } else {
+            crate::host::LIMIT
+        };
+        self.call_limit(program, argv, input, ms, out_limit)
+    }
+    fn call_limit(
+        &mut self,
+        program: &str,
+        argv: &[String],
+        input: &Value,
+        ms: u64,
+        limit: u64,
+    ) -> Reply {
+        let mut c = self.ctx.command(program);
+        c.args(argv)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0);
+        let body = (!input.is_null()).then(|| {
+            let mut b = input.to_string().into_bytes();
+            b.push(b'\n');
+            b
+        });
+        c.stdin(if body.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+        let mut child = self
+            .ctx
+            .spawn(&mut c)
+            .map_err(|_| fail("process_failed", program, Value::Null))?;
+        if let (Some(bytes), Some(mut stdin)) = (body, child.stdin.take()) {
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&bytes);
+            });
+        }
+        let read_pipe = |pipe: Box<dyn Read + Send>, cap: u64| {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let mut buf = vec![];
+                let _ = pipe.take(cap).read_to_end(&mut buf);
+                let _ = tx.send(buf);
+            });
+            rx
+        };
+        let out_rx = child.stdout.take().map(|p| read_pipe(Box::new(p), limit));
+        let err_rx = child
+            .stderr
+            .take()
+            .map(|p| read_pipe(Box::new(p), crate::host::LIMIT));
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        let status = wait_until(self.ctx, &mut child, deadline)
+            .ok_or_else(|| fail("process_timed_out", program, Value::Null))?;
+        let stdout = out_rx
+            .and_then(|rx| rx.recv_timeout(Duration::from_secs(2)).ok())
+            .unwrap_or_default();
+        let stderr = err_rx
+            .and_then(|rx| rx.recv_timeout(Duration::from_secs(2)).ok())
+            .unwrap_or_default();
+        let bytes = if stdout.is_empty() {
+            stderr
+        } else {
+            stdout.clone()
+        };
+        Ok(crate::host::Reply {
+            success: status.success(),
+            exit: status.code(),
+            bytes,
+            stdout,
+        })
+    }
+    fn launch(
+        &mut self,
+        argv: &[String],
+        env: &[(String, String)],
+        cwd: &str,
+        files: [File; 3],
+    ) -> std::io::Result<Child> {
+        let (program, rest) = argv.split_first().ok_or(std::io::ErrorKind::InvalidInput)?;
+        let [stdin, stdout, stderr] = files;
+        let mut c = Command::new(program);
+        c.args(rest)
+            .env_clear()
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .current_dir(cwd)
+            .stdin(stdin)
+            .stdout(stdout)
+            .stderr(stderr)
+            .process_group(0);
+        self.ctx.spawn(&mut c)
+    }
+    fn launched_finished(&self, pid: u32) {
+        self.ctx.io.finished(pid);
+    }
+    fn environment(&self) -> Vec<(String, String)> {
+        match &self.ctx.vars {
+            Some(vars) => (**vars).clone(),
+            None => Host.environment(),
+        }
+    }
 }
 /// `tailscale` with `words`, in an environment of `TAILSCALE_ENV` alone.
 fn tailscale(ctx: &Ctx, words: &[&str]) -> Command {
@@ -734,49 +1056,857 @@ fn answer(ctx: &Ctx, mut c: Command, limit: Duration) -> Option<Vec<u8>> {
     let bytes = rx.recv_timeout(Duration::from_secs(2)).ok()?;
     status.success().then_some(bytes)
 }
-/// The ping of R4: whether `tailscale ping` reaches the PC's host within 10 seconds (`ap check` and
-/// `ap resource`, `specs/ap/resource.md` R4).
-pub(crate) fn ping(ctx: &Ctx, pc: &Pc) -> bool {
-    let ping = [
-        "ping",
-        "--c",
-        "1",
-        "--timeout",
-        "10s",
-        "--until-direct=false",
-        pc.host(),
-    ];
-    answer(ctx, tailscale(ctx, &ping), Duration::from_secs(12)).is_some()
+/// Whether this host's build lock file exists and is currently held by another process (R4).
+fn build_lock_held(ctx: &Ctx) -> bool {
+    use rustix::fs::{FlockOperation, flock};
+    let lock = ctx
+        .var("HOST_CARGO_LOCK")
+        .unwrap_or_else(|| DEFAULT_LOCK.to_owned());
+    let Ok(file) = File::open(&lock) else {
+        return false;
+    };
+    matches!(
+        flock(&file, FlockOperation::NonBlockingLockExclusive),
+        Err(rustix::io::Errno::WOULDBLOCK)
+    )
 }
-/// One `tailscale ssh <ssh> <text>` with the environment of R7, bounded by `limit`: its standard
-/// output when it succeeded (`ap check` and `ap resource`).
-pub(crate) fn ssh(ctx: &Ctx, pc: &Pc, text: &str, limit: Duration) -> Option<Vec<u8>> {
-    answer(ctx, tailscale(ctx, &["ssh", &pc.ssh, text]), limit)
+/// Whether a call is heavy enough to wake `hosts.cloud` when the PC is unreachable (R4):
+/// a whole check (`./check`, `./check all`, `./check test`) or this host's build lock is held.
+fn is_heavy(ctx: &Ctx, call: &Call) -> bool {
+    whole(&call.command) || build_lock_held(ctx)
 }
-fn place(ctx: &Ctx, pc: &Pc, key: &str, pin: Option<&str>) -> Place {
-    if !ping(ctx, pc) {
-        return Place::Here("pc_unreachable", None);
-    }
+fn ping_sys(
+    s: &mut impl System,
+    env: &[(String, String)],
+    host: &str,
+    ms: u64,
+    scratch: &Path,
+) -> bool {
+    let cwd = scratch.to_str().unwrap_or("/");
+    crate::deliver::tailscale_run(
+        s,
+        env,
+        cwd,
+        &[
+            "ping",
+            "--c",
+            "1",
+            "--timeout",
+            "10s",
+            "--until-direct=false",
+            host,
+        ],
+        None,
+        ms,
+        scratch,
+    )
+    .is_some_and(|(ok, _, _)| ok)
+}
+fn probe_sys(
+    s: &mut impl System,
+    env: &[(String, String)],
+    pc: &Pc,
+    key: &str,
+    ms: u64,
+    scratch: &Path,
+) -> Option<Answer> {
     let repo = format!("{}/repos/{key}", pc.work);
     let probe = format!("bash -c {} ap-check-probe {}", quote(PROBE), quote(&repo));
-    let Some(stdout) = ssh(ctx, pc, &probe, Duration::from_secs(30)) else {
-        return Place::Here("pc_unreachable", None);
+    let cwd = scratch.to_str().unwrap_or("/");
+    let (ok, out, _) = crate::deliver::tailscale_ssh(
+        s,
+        &crate::deliver::SshCall {
+            env,
+            cwd,
+            ssh: &pc.ssh,
+            cmd: &probe,
+            stdin: None,
+            ms,
+            scratch,
+        },
+    )?;
+    ok.then(|| probe_answer(&out)).flatten()
+}
+/// Placement over `hosts.pc` and optional `hosts.cloud` (R4, R19), using `System` so tests can
+/// drive every start, wait, probe, budget cap, switch event, and gated engine-push branch without
+/// network or `gcloud`.
+pub fn place_hosts(s: &mut impl System, hosts: &Hosts, p: &Placement<'_>) -> Place {
+    let env = s.environment();
+    let pc_place = if !ping_sys(s, &env, hosts.pc.host(), 12_000, p.scratch) {
+        Place::Here("pc_unreachable", None)
+    } else {
+        match probe_sys(s, &env, &hosts.pc, p.key, 30_000, p.scratch) {
+            None => Place::Here("pc_unreachable", None),
+            Some(Answer {
+                probe,
+                engine,
+                head,
+            }) => {
+                // The engine before the load and the memory (R19).
+                if engine_differs(p.pin, engine.as_deref()) {
+                    Place::Here("pc_engine_differs", Some(probe))
+                } else {
+                    match placement(&hosts.pc, &probe) {
+                        Some(reason) => Place::Here(reason, Some(probe)),
+                        None => Place::Pc { probe, head },
+                    }
+                }
+            }
+        }
     };
-    let Some(Answer {
-        probe,
-        engine,
-        head,
-    }) = probe_answer(&String::from_utf8_lossy(&stdout))
-    else {
-        return Place::Here("pc_unreachable", None);
+    let Place::Here(pc_reason, None) = pc_place else {
+        return pc_place;
     };
-    // The engine before the load and the memory (R19).
-    if engine_differs(pin, engine.as_deref()) {
-        return Place::Here("pc_engine_differs", Some(probe));
+    if pc_reason != "pc_unreachable" {
+        return pc_place;
     }
-    match placement(pc, &probe) {
-        Some(reason) => Place::Here(reason, Some(probe)),
-        None => Place::Pc { probe, head },
+    let Some(cloud) = &hosts.cloud else {
+        return pc_place;
+    };
+    if !(p.heavy)() {
+        return pc_place;
+    }
+    place_cloud(s, &env, cloud, p, pc_reason)
+}
+
+fn env_val<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    env.iter()
+        .rev()
+        .find(|(k, v)| k == key && !v.is_empty())
+        .map(|(_, v)| v.as_str())
+}
+
+fn cloud_usage_path(env: &[(String, String)]) -> &str {
+    env_val(env, "AP_CLOUD_USAGE_FILE").unwrap_or(DEFAULT_CLOUD_USAGE_FILE)
+}
+
+fn utc_month(wall: SystemTime) -> String {
+    let ts = stamp(wall);
+    ts.get(..7).unwrap_or("1970-01").to_owned()
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Parses an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|[+-]HH:MM)`) as UTC seconds
+/// since the Unix epoch.
+fn parse_rfc3339_utc_secs(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    let b = s.as_bytes();
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let digits = |a: usize, z: usize| -> Option<i64> {
+        let slice = s.get(a..z)?;
+        slice
+            .bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| slice.parse::<i64>().ok())?
+    };
+    let (y, mo, d) = (digits(0, 4)?, digits(5, 7)?, digits(8, 10)?);
+    let (h, mi, sec) = (digits(11, 13)?, digits(14, 16)?, digits(17, 19)?);
+    if !(1..=12).contains(&mo)
+        || !(1..=days_in_month(y, mo)).contains(&d)
+        || !(0..=23).contains(&h)
+        || !(0..=59).contains(&mi)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+    let mut rest = s.get(19..)?;
+    let mut frac = 0.0_f64;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let n_digits = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        if n_digits == 0 {
+            return None;
+        }
+        let mut scale = 100_000_000_u64;
+        let mut nanos = 0_u64;
+        for c in after_dot.bytes().take(n_digits.min(9)) {
+            nanos += u64::from(c - b'0') * scale;
+            scale /= 10;
+        }
+        frac = (nanos as f64) / 1_000_000_000.0;
+        rest = &after_dot[n_digits..];
+    }
+    let offset_secs = match rest {
+        "Z" | "z" => 0_i64,
+        _ => {
+            let rb = rest.as_bytes();
+            if rb.len() != 6 || !matches!(rb[0], b'+' | b'-') || rb[3] != b':' {
+                return None;
+            }
+            let rdigits = |a: usize, z: usize| -> Option<i64> {
+                let slice = rest.get(a..z)?;
+                slice
+                    .bytes()
+                    .all(|c| c.is_ascii_digit())
+                    .then(|| slice.parse::<i64>().ok())?
+            };
+            let (oh, om) = (rdigits(1, 3)?, rdigits(4, 6)?);
+            if !(0..=23).contains(&oh) || !(0..=59).contains(&om) {
+                return None;
+            }
+            let sign = if rb[0] == b'+' { 1_i64 } else { -1_i64 };
+            sign * (oh * 3600 + om * 60)
+        }
+    };
+    let days = days_from_civil(y, mo, d);
+    let base = days * 86_400 + h * 3600 + mi * 60 + sec - offset_secs;
+    Some((base as f64) + frac)
+}
+
+/// `[start, end)` UTC Unix seconds for a `"YYYY-MM"` calendar month.
+fn utc_month_bounds(month: &str) -> Option<(f64, f64)> {
+    let b = month.as_bytes();
+    if b.len() != 7 || b[4] != b'-' {
+        return None;
+    }
+    let y: i64 = month[..4]
+        .bytes()
+        .all(|c| c.is_ascii_digit())
+        .then(|| month[..4].parse().ok())??;
+    let m: i64 = month[5..7]
+        .bytes()
+        .all(|c| c.is_ascii_digit())
+        .then(|| month[5..7].parse().ok())??;
+    if !(1..=12).contains(&m) {
+        return None;
+    }
+    let start = days_from_civil(y, m, 1) * 86_400;
+    let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+    let end = days_from_civil(ny, nm, 1) * 86_400;
+    Some((start as f64, end as f64))
+}
+
+/// Seconds of `[start, end]` falling inside the UTC month `[month_start, month_end)`.
+fn span_overlap_in_month(start: f64, end: f64, month_start: f64, month_end: f64) -> f64 {
+    if !start.is_finite() || !end.is_finite() || end <= start {
+        return 0.0;
+    }
+    let a = start.max(month_start);
+    let b = end.min(month_end);
+    if b > a { b - a } else { 0.0 }
+}
+
+/// Fields parsed from `gcloud compute instances describe --format=json(status,lastStartTimestamp,lastStopTimestamp)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InstanceDescribe {
+    status: String,
+    last_start: Option<String>,
+    last_stop: Option<String>,
+}
+
+fn parse_instance_describe(stdout: &str) -> Option<InstanceDescribe> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let v: Value = serde_json::from_str(trimmed).ok()?;
+    let status = v["status"].as_str()?.trim();
+    if status.is_empty() {
+        return None;
+    }
+    let field = |k: &str| {
+        v[k].as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    Some(InstanceDescribe {
+        status: status.to_owned(),
+        last_start: field("lastStartTimestamp"),
+        last_stop: field("lastStopTimestamp"),
+    })
+}
+
+/// Per-UTC-calendar-month VM uptime persisted in `DEFAULT_CLOUD_USAGE_FILE` (R4).
+///
+/// Closed run spans `[lastStartTimestamp, lastStopTimestamp]` are keyed by `lastStartTimestamp`
+/// so each run is counted once. While the VM is running, the open span `[lastStartTimestamp, now]`
+/// is added on top, and every span is split at UTC calendar month boundaries.
+#[derive(Default)]
+struct CloudUsage {
+    spans: BTreeMap<String, String>,
+    open_start: Option<String>,
+    finding_opened_months: BTreeSet<String>,
+}
+
+impl CloudUsage {
+    fn insert_closed_span(&mut self, start_key: &str, stop_val: &str) {
+        let (Some(start_sec), Some(stop_sec)) = (
+            parse_rfc3339_utc_secs(start_key),
+            parse_rfc3339_utc_secs(stop_val),
+        ) else {
+            return;
+        };
+        if stop_sec <= start_sec {
+            return;
+        }
+        if let Some(existing) = self.spans.get(start_key)
+            && parse_rfc3339_utc_secs(existing).is_some_and(|e| e >= stop_sec)
+        {
+            return;
+        }
+        self.spans.insert(start_key.to_owned(), stop_val.to_owned());
+    }
+
+    fn month_closed_seconds(&self, month: &str) -> f64 {
+        let Some((ms, me)) = utc_month_bounds(month) else {
+            return 0.0;
+        };
+        let mut sum = 0.0;
+        for (start_s, stop_s) in &self.spans {
+            if let (Some(a), Some(b)) = (
+                parse_rfc3339_utc_secs(start_s),
+                parse_rfc3339_utc_secs(stop_s),
+            ) {
+                sum += span_overlap_in_month(a, b, ms, me);
+            }
+        }
+        sum
+    }
+
+    fn month_open_seconds(month: &str, open_span: Option<(f64, f64)>) -> f64 {
+        let Some((ms, me)) = utc_month_bounds(month) else {
+            return 0.0;
+        };
+        let Some((a, b)) = open_span else {
+            return 0.0;
+        };
+        span_overlap_in_month(a, b, ms, me)
+    }
+}
+
+struct CloudBudgetSnapshot {
+    closed_seconds: f64,
+    open_seconds: f64,
+    finding_opened: bool,
+}
+
+impl CloudBudgetSnapshot {
+    fn total_seconds(&self) -> f64 {
+        self.closed_seconds + self.open_seconds
+    }
+}
+
+fn cloud_usage_lock_path(path: &str) -> PathBuf {
+    let mut os = OsString::from(path);
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+/// Acquires an exclusive `flock` on `<usage_path>.lock` so concurrent `ap check` callers
+/// serialize read-modify-write updates of `cloud-usage.json` across atomic renames.
+fn lock_cloud_usage(path: &str) -> Option<File> {
+    use rustix::fs::{FlockOperation, flock};
+    let target = Path::new(path);
+    if let Some(parent) = target.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let lock_path = cloud_usage_lock_path(path);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .ok()?;
+    loop {
+        match flock(&file, FlockOperation::LockExclusive) {
+            Ok(()) => return Some(file),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(_) => return None,
+        }
+    }
+}
+
+fn load_cloud_usage_file(path: &str) -> CloudUsage {
+    let Ok(bytes) = fs::read(path) else {
+        return CloudUsage::default();
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+        return CloudUsage::default();
+    };
+    let mut u = CloudUsage::default();
+    if let Some(obj) = v["spans"].as_object() {
+        for (k, val) in obj {
+            if let Some(stop) = val.as_str() {
+                u.insert_closed_span(k, stop);
+            }
+        }
+    }
+    u.open_start = v["open_start"]
+        .as_str()
+        .filter(|s| parse_rfc3339_utc_secs(s).is_some())
+        .map(str::to_owned);
+    if let Some(arr) = v["finding_opened_months"].as_array() {
+        for item in arr {
+            if let Some(m) = item.as_str()
+                && utc_month_bounds(m).is_some()
+            {
+                u.finding_opened_months.insert(m.to_owned());
+            }
+        }
+    }
+    // Preserve prior-format `finding_opened` flag if upgrading an existing file.
+    if v["finding_opened"].as_bool() == Some(true)
+        && let Some(m) = v["month"].as_str()
+        && utc_month_bounds(m).is_some()
+    {
+        u.finding_opened_months.insert(m.to_owned());
+    }
+    u
+}
+
+fn save_cloud_usage_file(
+    path: &str,
+    u: &CloudUsage,
+    month: &str,
+    closed_seconds: f64,
+    open_seconds: f64,
+) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let target = Path::new(path);
+    let Some(parent) = target.parent() else {
+        return;
+    };
+    let _ = fs::create_dir_all(parent);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".cloud-usage.{}.{seq}.tmp", std::process::id()));
+    let total_seconds = closed_seconds + open_seconds;
+    let body = json!({
+        "month": month,
+        "spans": u.spans,
+        "open_start": u.open_start,
+        "closed_seconds": closed_seconds,
+        "open_seconds": open_seconds,
+        "month_seconds": total_seconds,
+        "total_hours": total_seconds / 3600.0,
+        "finding_opened_months": u.finding_opened_months,
+    });
+    let written = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(format!("{body}\n").as_bytes()))
+        .and_then(|()| fs::rename(&tmp, target));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+fn read_cloud_budget_closed(usage_path: &str, month: &str) -> CloudBudgetSnapshot {
+    let _lock = lock_cloud_usage(usage_path);
+    let u = load_cloud_usage_file(usage_path);
+    CloudBudgetSnapshot {
+        closed_seconds: u.month_closed_seconds(month),
+        open_seconds: 0.0,
+        finding_opened: u.finding_opened_months.contains(month),
+    }
+}
+
+fn record_cloud_describe(
+    usage_path: &str,
+    wall: SystemTime,
+    desc: &InstanceDescribe,
+) -> CloudBudgetSnapshot {
+    let month = utc_month(wall);
+    let now_secs = wall
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64();
+    let _lock = lock_cloud_usage(usage_path);
+    let mut u = load_cloud_usage_file(usage_path);
+    let start_ts = desc
+        .last_start
+        .as_deref()
+        .and_then(|t| parse_rfc3339_utc_secs(t).map(|sec| (t, sec)));
+    let stop_ts = desc
+        .last_stop
+        .as_deref()
+        .and_then(|t| parse_rfc3339_utc_secs(t).map(|sec| (t, sec)));
+    let is_active = matches!(
+        desc.status.as_str(),
+        "RUNNING" | "PROVISIONING" | "STAGING" | "STOPPING"
+    );
+    // If a previously observed open run stopped before a newer run started, close it too.
+    if let (Some(prev_open), Some((stop_str, stop_sec))) = (u.open_start.clone(), stop_ts)
+        && parse_rfc3339_utc_secs(&prev_open).is_some_and(|ps| stop_sec > ps)
+        && start_ts.is_none_or(|(s, _)| s != prev_open)
+    {
+        u.insert_closed_span(&prev_open, stop_str);
+    }
+    let open_span = if is_active {
+        if let Some((start_str, start_sec)) = start_ts {
+            u.open_start = Some(start_str.to_owned());
+            if now_secs > start_sec && !u.spans.contains_key(start_str) {
+                Some((start_sec, now_secs))
+            } else {
+                None
+            }
+        } else {
+            u.open_start = None;
+            None
+        }
+    } else {
+        if let (Some((start_str, _)), Some((stop_str, _))) = (start_ts, stop_ts) {
+            u.insert_closed_span(start_str, stop_str);
+        }
+        u.open_start = None;
+        None
+    };
+    let closed_seconds = u.month_closed_seconds(&month);
+    let open_seconds = CloudUsage::month_open_seconds(&month, open_span);
+    save_cloud_usage_file(usage_path, &u, &month, closed_seconds, open_seconds);
+    CloudBudgetSnapshot {
+        closed_seconds,
+        open_seconds,
+        finding_opened: u.finding_opened_months.contains(&month),
+    }
+}
+
+fn mark_cloud_budget_finding_opened(usage_path: &str, month: &str, open_seconds: f64) {
+    let _lock = lock_cloud_usage(usage_path);
+    let mut u = load_cloud_usage_file(usage_path);
+    u.finding_opened_months.insert(month.to_owned());
+    let closed_seconds = u.month_closed_seconds(month);
+    save_cloud_usage_file(usage_path, &u, month, closed_seconds, open_seconds);
+}
+
+/// Opens one `act` finding per UTC calendar month when `hosts.cloud` reaches `monthly_hours` (R4).
+fn open_cloud_budget_finding(
+    s: &mut impl System,
+    store_req: &Value,
+    month: &str,
+    closed_seconds: f64,
+    open_seconds: f64,
+    cap_hours: u64,
+) -> bool {
+    let key = format!("cloud-budget-{month}");
+    let session = new_session_id(s).unwrap_or_else(|_| format!("chk-{month}"));
+    let actor = crate::store::Actor {
+        agent: "ap-check",
+        session: &session,
+        role: "watch",
+    };
+    let used_hours = (closed_seconds + open_seconds) / 3600.0;
+    let closed_hours = closed_seconds / 3600.0;
+    let open_hours = open_seconds / 3600.0;
+    let summary = format!(
+        "cloud budget {month}: {used_hours:.2} VM-hours reached monthly cap of {cap_hours} hours; heavy checks run on this host until next UTC month"
+    );
+    let evidence = format!(
+        "month {month}, used {used_hours:.2} h (closed {closed_hours:.2} h + open {open_hours:.2} h), cap {cap_hours} h"
+    );
+    let params = json!({
+        "finding": crate::host::id("finding", &key),
+        "kind": "incident",
+        "detector": "ap-check",
+        "summary": summary,
+        "evidence": evidence,
+        "severity": "act",
+    });
+    let store = store_req["store"].as_str();
+    match crate::store::unit_action(s, store, &actor, "open_finding", key, params) {
+        Ok(applied) => applied.outcome == "applied" || applied.outcome == "already_applied",
+        Err(f) => {
+            let code = crate::store::code_of(&f);
+            code == "revision_conflict" || code == "already_applied"
+        }
+    }
+}
+
+fn finish_cloud_budget(
+    s: &mut impl System,
+    store_req: &Value,
+    usage_path: &str,
+    month: &str,
+    snap: &CloudBudgetSnapshot,
+    cap_hours: u64,
+) -> Place {
+    if !snap.finding_opened
+        && open_cloud_budget_finding(
+            s,
+            store_req,
+            month,
+            snap.closed_seconds,
+            snap.open_seconds,
+            cap_hours,
+        )
+    {
+        mark_cloud_budget_finding_opened(usage_path, month, snap.open_seconds);
+    }
+    Place::Here("cloud_budget", None)
+}
+
+/// Emits one `check_host_switch` orchestrate event on cloud placement (R4); failure never fails
+/// the check.
+fn emit_host_switch(env: &[(String, String)], wall: SystemTime, reason: &str, host: &str) {
+    let dir = env_val(env, "AP_ORCHESTRATE_DIR").unwrap_or(crate::orchestrate::DEFAULT_STATE_DIR);
+    let orch = crate::orchestrate::Orchestrator::new(dir);
+    let req = crate::orchestrate::EmitRequest {
+        id: None,
+        event_kind: "check_host_switch".to_owned(),
+        session: None,
+        signal_kind: None,
+        payload: json!({"reason": reason, "host": host}),
+    };
+    let _ = orch.emit_event(&req, wall);
+}
+
+fn place_cloud<S: System>(
+    s: &mut S,
+    env: &[(String, String)],
+    cloud: &Cloud,
+    p: &Placement<'_>,
+    pc_reason: &'static str,
+) -> Place {
+    // Blocking budget constraint before calling gcloud (`plans-and-constraints.md:115-119`, R4):
+    // if already-closed VM uptime spans in the current UTC month reach the cap, stop here.
+    let month = utc_month(s.wall());
+    let usage_path = cloud_usage_path(env);
+    let cap_seconds = (cloud.monthly_hours as f64) * 3600.0;
+    let pre = read_cloud_budget_closed(usage_path, &month);
+    if pre.total_seconds() >= cap_seconds {
+        return finish_cloud_budget(
+            s,
+            p.store_req,
+            usage_path,
+            &month,
+            &pre,
+            cloud.monthly_hours,
+        );
+    }
+    // Wake only when the timeout leaves at least `wait_seconds + 150 + 600` s so probe, gated
+    // engine push and re-probe still leave >= 600 s for the run or local fallback (R4).
+    let min_needed = Duration::from_secs(
+        cloud
+            .wait_seconds
+            .saturating_add(CLOUD_POST_WAKE_RESERVE_SECONDS)
+            .saturating_add(CLOUD_RUN_RESERVE_SECONDS),
+    );
+    if p.deadline.saturating_duration_since(s.now()) < min_needed {
+        return Place::Here(pc_reason, None);
+    }
+    let wake_start = s.now();
+    let wait_end = wake_start + Duration::from_secs(cloud.wait_seconds);
+    let rem_ms = |sys: &S, cap: u64| -> u64 {
+        u64::try_from(wait_end.saturating_duration_since(sys.now()).as_millis())
+            .unwrap_or(cap)
+            .min(cap)
+    };
+    let describe = |sys: &mut S| -> Option<InstanceDescribe> {
+        let ms = rem_ms(sys, 30_000);
+        if ms == 0 {
+            return None;
+        }
+        let desc_args = crate::host::args(&[
+            "compute",
+            "instances",
+            "describe",
+            &cloud.start.instance,
+            "--zone",
+            &cloud.start.zone,
+            "--project",
+            &cloud.start.project,
+            "--format=json(status,lastStartTimestamp,lastStopTimestamp)",
+        ]);
+        match sys.call("gcloud", &desc_args, &Value::Null, ms) {
+            Ok(r) if r.success => parse_instance_describe(&String::from_utf8_lossy(&r.stdout)),
+            _ => None,
+        }
+    };
+    let Some(mut desc) = describe(s) else {
+        return Place::Here("cloud_start_failed", None);
+    };
+    let snap = record_cloud_describe(usage_path, s.wall(), &desc);
+    if snap.total_seconds() >= cap_seconds {
+        let now_month = utc_month(s.wall());
+        return finish_cloud_budget(
+            s,
+            p.store_req,
+            usage_path,
+            &now_month,
+            &snap,
+            cloud.monthly_hours,
+        );
+    }
+    let already_up = |st: &str| matches!(st, "RUNNING" | "PROVISIONING" | "STAGING");
+    // Do not wake a stopped/stopping VM when the newest cloud install attempt at the pin is
+    // already suppressed (R4, R19): an automatic push would fail suppressed.
+    if !already_up(&desc.status)
+        && let Some(pin) = p.pin
+        && crate::deliver::remote_pin_suppressed(s, p.store_req, "cloud", pin)
+    {
+        return Place::Here("cloud_engine_differs", None);
+    }
+    while desc.status == "STOPPING" {
+        let now = s.now();
+        if now >= wait_end {
+            return Place::Here("cloud_start_failed", None);
+        }
+        let step = Duration::from_secs(2).min(wait_end.saturating_duration_since(now));
+        if step.is_zero() {
+            return Place::Here("cloud_start_failed", None);
+        }
+        s.pause(step);
+        let Some(next) = describe(s) else {
+            return Place::Here("cloud_start_failed", None);
+        };
+        let snap = record_cloud_describe(usage_path, s.wall(), &next);
+        if snap.total_seconds() >= cap_seconds {
+            let now_month = utc_month(s.wall());
+            return finish_cloud_budget(
+                s,
+                p.store_req,
+                usage_path,
+                &now_month,
+                &snap,
+                cloud.monthly_hours,
+            );
+        }
+        desc = next;
+    }
+    if !already_up(&desc.status) {
+        let verb = if desc.status == "SUSPENDED" {
+            "resume"
+        } else {
+            "start"
+        };
+        let start_args = crate::host::args(&[
+            "compute",
+            "instances",
+            verb,
+            &cloud.start.instance,
+            "--zone",
+            &cloud.start.zone,
+            "--project",
+            &cloud.start.project,
+            "--quiet",
+        ]);
+        let ms = rem_ms(s, 120_000);
+        if ms == 0 {
+            return Place::Here("cloud_start_failed", None);
+        }
+        match s.call("gcloud", &start_args, &Value::Null, ms) {
+            Ok(r) if r.success => {}
+            _ => return Place::Here("cloud_start_failed", None),
+        }
+    }
+    loop {
+        let now = s.now();
+        if now >= wait_end {
+            return Place::Here("cloud_unreachable", None);
+        }
+        let rem = wait_end.saturating_duration_since(now);
+        let ping_ms = u64::try_from(rem.min(Duration::from_secs(12)).as_millis())
+            .unwrap_or(12_000)
+            .max(1);
+        if ping_sys(s, env, cloud.host(), ping_ms, p.scratch) {
+            break;
+        }
+        let after = s.now();
+        if after >= wait_end {
+            return Place::Here("cloud_unreachable", None);
+        }
+        let step = Duration::from_secs(2).min(wait_end.saturating_duration_since(after));
+        if step.is_zero() {
+            return Place::Here("cloud_unreachable", None);
+        }
+        s.pause(step);
+    }
+    let cloud_pc = cloud.as_pc();
+    let Some(mut ans) = probe_sys(s, env, &cloud_pc, p.key, 30_000, p.scratch) else {
+        return Place::Here("cloud_unreachable", None);
+    };
+    // The engine before the load and the memory (R19): on mismatch, take the deliver lock
+    // (non-blocking; busy -> `cloud_engine_differs`) and run the reviewed-attempt gated push
+    // once for host `cloud` under timer limits (no Lead `by`, `specs/ap/deliver.md` R41, R62,
+    // R63, R69), then re-probe once.
+    if engine_differs(p.pin, ans.engine.as_deref()) {
+        let Some(_deliver_lock) = crate::deliver::take_deliver_lock(env) else {
+            return Place::Here("cloud_engine_differs", Some(ans.probe));
+        };
+        let target = crate::deliver::RemoteTarget {
+            host: "cloud".to_owned(),
+            ssh: cloud.ssh.clone(),
+            bin: DEFAULT_CLOUD_ONT.to_owned(),
+        };
+        let by = json!("timer:ap-check");
+        let reason = Value::Null;
+        let pushed = crate::deliver::push_remote_engine(
+            s,
+            &crate::deliver::RemotePush {
+                target: &target,
+                label: "cloud",
+                store_req: p.store_req,
+                env,
+                scratch: p.scratch,
+                by: &by,
+                reason: &reason,
+                default_repo: p.repository,
+                enforce_timer_limits: true,
+                expected_pin: p.pin,
+                close_dead_first: true,
+            },
+        );
+        drop(_deliver_lock);
+        match pushed["result"].as_str() {
+            Some("installed" | "same") => {}
+            Some("unreachable") => return Place::Here("cloud_unreachable", None),
+            _ => return Place::Here("cloud_engine_differs", Some(ans.probe)),
+        }
+        let Some(reprobe) = probe_sys(s, env, &cloud_pc, p.key, 30_000, p.scratch) else {
+            return Place::Here("cloud_unreachable", None);
+        };
+        if engine_differs(p.pin, reprobe.engine.as_deref()) {
+            return Place::Here("cloud_engine_differs", Some(reprobe.probe));
+        }
+        ans = reprobe;
+    }
+    if ans.probe.load_value() >= cloud.busy_load * ans.probe.cpus as f64 {
+        Place::Here("cloud_busy", Some(ans.probe))
+    } else if ans.probe.available_mb() < cloud.min_available_mb {
+        Place::Here("cloud_memory_low", Some(ans.probe))
+    } else {
+        emit_host_switch(env, s.wall(), pc_reason, "cloud");
+        Place::Cloud {
+            probe: ans.probe,
+            head: ans.head,
+            reason: pc_reason,
+        }
     }
 }
 /// None when the PC takes the call: its load below `busy_load` times its CPUs and its available
@@ -1430,8 +2560,8 @@ fn append(ctx: &Ctx, line: &Value) {
 /// this is its exit status; or the PC's whole check exited 0 and these met `vps` rows are owed, their
 /// `how` lines the stage's to run here (R27); or the call is the stage's to run here, for this reason.
 pub(crate) enum Ended {
-    Exit(i32),
-    Owed(Vec<Owed>),
+    Exit(&'static str, i32),
+    Owed(&'static str, Vec<Owed>),
     Here(&'static str),
 }
 /// What the reading of R27 found: nothing to owe (no reading, or no met `vps` row), a table not of
@@ -1457,6 +2587,10 @@ pub(crate) struct Owed {
 /// run here; met rows, after an exit 0 on the PC, are owed, their `how` lines the stage's to run here.
 /// Beside the end it returns what the probe of R4 read for this request, which the row of a call the
 /// stage then runs here keeps (R15): None where the request was not probed or the probe did not answer.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "for_door carries the door's context, policy, timing, run identity, skip flag, and optional store"
+)]
 pub(crate) fn for_door(
     ctx: &Ctx,
     call: &Call,
@@ -1465,16 +2599,18 @@ pub(crate) fn for_door(
     door: (&str, Option<&str>),
     served: &dyn Fn() -> bool,
     by_skips: bool,
+    store: Option<&str>,
 ) -> (Ended, Option<Probe>) {
     let tree = match worktree(ctx, &call.dir) {
         Ok(t) => t,
         Err(f) => return (Ended::Here(f.code), None),
     };
-    let pc = match work::policy(&PolicyAt(policy)).and_then(|v| v.map_or(Ok(None), |v| hosts(&v))) {
-        Ok(Some(pc)) => pc,
-        Ok(None) => return (Ended::Here("no_pc_in_policy"), None),
-        Err(f) => return (Ended::Here(f.code), None),
-    };
+    let configured =
+        match work::policy(&PolicyAt(policy)).and_then(|v| v.map_or(Ok(None), |v| all_hosts(&v))) {
+            Ok(Some(h)) => h,
+            Ok(None) => return (Ended::Here("no_pc_in_policy"), None),
+            Err(f) => return (Ended::Here(f.code), None),
+        };
     // R27: `whole` first, so a command that is not a whole check starts no git for this.
     let owed = if by_skips && whole(&call.command) {
         skip_reading(ctx, &tree.dir)
@@ -1486,11 +2622,40 @@ pub(crate) fn for_door(
     }
     let deadline = arrival + Duration::from_secs(call.timeout);
     let key = digest(tree.dir.as_bytes())[..16].to_owned();
-    match place(ctx, &pc, &key, worktree_engine(ctx, &tree.dir).as_deref()) {
+    let pin = worktree_engine(ctx, &tree.dir);
+    let store_req = match store {
+        Some(s) => json!({"store": s}),
+        None => json!({}),
+    };
+    let scratch = ctx.temp_dir();
+    let mut sys = CtxSystem { ctx };
+    let heavy = || is_heavy(ctx, call);
+    let placed = place_hosts(
+        &mut sys,
+        &configured,
+        &Placement {
+            key: &key,
+            pin: pin.as_deref(),
+            heavy: &heavy,
+            repository: &tree.repository,
+            store_req: &store_req,
+            deadline,
+            scratch: &scratch,
+        },
+    );
+    match placed {
         Place::Here(reason, probe) => (Ended::Here(reason), probe),
         Place::Pc { probe, head } => {
-            ctx.say(&on_pc_line(&probe));
-            let ended = match on_pc(ctx, &pc, call, &tree, &key, head.as_deref(), deadline) {
+            ctx.say(&on_host_line("pc", &probe));
+            let ended = match on_pc(
+                ctx,
+                &configured.pc,
+                call,
+                &tree,
+                &key,
+                head.as_deref(),
+                deadline,
+            ) {
                 Ok((exit, low)) => {
                     if served() {
                         let seconds = (arrival.elapsed().as_millis() as f64) / 1000.0;
@@ -1513,11 +2678,49 @@ pub(crate) fn for_door(
                     }
                     // A green whole check that skipped a met `vps` row owes its `how` (R27).
                     match owed {
-                        Skips::Owed(rows) if exit == 0 => Ended::Owed(rows),
-                        _ => Ended::Exit(exit),
+                        Skips::Owed(rows) if exit == 0 => Ended::Owed("pc", rows),
+                        _ => Ended::Exit("pc", exit),
                     }
                 }
                 Err(()) => Ended::Here("pc_lost"),
+            };
+            (ended, Some(probe))
+        }
+        Place::Cloud {
+            probe,
+            head,
+            reason: pc_reason,
+        } => {
+            let Some(cloud) = &configured.cloud else {
+                return (Ended::Here("cloud_unreachable"), Some(probe));
+            };
+            let cloud_pc = cloud.as_pc();
+            ctx.say(&on_host_line("cloud", &probe));
+            let ended = match on_pc(ctx, &cloud_pc, call, &tree, &key, head.as_deref(), deadline) {
+                Ok((exit, low)) => {
+                    if served() {
+                        let seconds = (arrival.elapsed().as_millis() as f64) / 1000.0;
+                        record(
+                            ctx,
+                            start,
+                            seconds,
+                            "cloud",
+                            Some(pc_reason),
+                            &tree,
+                            call,
+                            exit,
+                            Some(&probe),
+                            low,
+                            None,
+                            Some(door),
+                        );
+                    }
+                    match owed {
+                        Skips::Owed(rows) if exit == 0 => Ended::Owed("cloud", rows),
+                        _ => Ended::Exit("cloud", exit),
+                    }
+                }
+                Err(()) => Ended::Here("cloud_lost"),
             };
             (ended, Some(probe))
         }
@@ -1695,7 +2898,7 @@ fn worktree_skip_rows(dir: &Path) -> Option<Vec<(SkipRow, String)>> {
 pub fn cli(argv: &[OsString]) -> ExitCode {
     let start = SystemTime::now();
     let started = Instant::now();
-    let (call, tree, pc) = match prepare(&Host, argv) {
+    let (call, tree, configured) = match prepare(&Host, argv) {
         Ok(p) => p,
         Err(e) => {
             let v = json!({"error": {"code": e.code, "field": e.field, "detail": e.detail}});
@@ -1720,18 +2923,71 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         let ran = local(reason);
         ("local", Some(reason), ran.exit, ran.lock_wait)
     };
-    let (probe, low, (host, reason, exit, lock_wait)) = match &pc {
+    let (probe, low, (host, reason, exit, lock_wait)) = match &configured {
         None => (None, None, local("no_pc_in_policy")),
-        Some(pc) => match place(&ctx, pc, &key, worktree_engine(&ctx, &tree.dir).as_deref()) {
-            Place::Here(reason, probe) => (probe, None, local(reason)),
-            Place::Pc { probe, head } => {
-                say(&on_pc_line(&probe));
-                match on_pc(&ctx, pc, &call, &tree, &key, head.as_deref(), deadline) {
-                    Ok((exit, low)) => (Some(probe), low, ("pc", None, exit, None)),
-                    Err(()) => (Some(probe), None, local("pc_lost")),
+        Some(configured) => {
+            let pin = worktree_engine(&ctx, &tree.dir);
+            let store_req = json!({});
+            let scratch = ctx.temp_dir();
+            let mut sys = CtxSystem { ctx: &ctx };
+            let heavy = || is_heavy(&ctx, &call);
+            match place_hosts(
+                &mut sys,
+                configured,
+                &Placement {
+                    key: &key,
+                    pin: pin.as_deref(),
+                    heavy: &heavy,
+                    repository: &tree.repository,
+                    store_req: &store_req,
+                    deadline,
+                    scratch: &scratch,
+                },
+            ) {
+                Place::Here(reason, probe) => (probe, None, local(reason)),
+                Place::Pc { probe, head } => {
+                    say(&on_host_line("pc", &probe));
+                    match on_pc(
+                        &ctx,
+                        &configured.pc,
+                        &call,
+                        &tree,
+                        &key,
+                        head.as_deref(),
+                        deadline,
+                    ) {
+                        Ok((exit, low)) => (Some(probe), low, ("pc", None, exit, None)),
+                        Err(()) => (Some(probe), None, local("pc_lost")),
+                    }
+                }
+                Place::Cloud {
+                    probe,
+                    head,
+                    reason: pc_reason,
+                } => {
+                    if let Some(cloud) = &configured.cloud {
+                        let cloud_pc = cloud.as_pc();
+                        say(&on_host_line("cloud", &probe));
+                        match on_pc(
+                            &ctx,
+                            &cloud_pc,
+                            &call,
+                            &tree,
+                            &key,
+                            head.as_deref(),
+                            deadline,
+                        ) {
+                            Ok((exit, low)) => {
+                                (Some(probe), low, ("cloud", Some(pc_reason), exit, None))
+                            }
+                            Err(()) => (Some(probe), None, local("cloud_lost")),
+                        }
+                    } else {
+                        (Some(probe), None, local("cloud_unreachable"))
+                    }
                 }
             }
-        },
+        }
     };
     let seconds = (started.elapsed().as_millis() as f64) / 1000.0;
     record(
@@ -1837,9 +3093,9 @@ fn report(at: &Path, id: &str, ran: &Ran, seconds: f64, tree: &Tree) {
         say("check: the door took no report of this call");
     }
 }
-fn on_pc_line(probe: &Probe) -> String {
+fn on_host_line(host: &str, probe: &Probe) -> String {
     format!(
-        "check: on pc ({} CPUs, load {}, {} MB available)",
+        "check: on {host} ({} CPUs, load {}, {} MB available)",
         probe.cpus,
         probe.load,
         probe.available_mb()
@@ -2187,5 +3443,1760 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(out.stdout, word.as_bytes());
+    }
+
+    // spec: specs/ap/check.md#R16
+    #[test]
+    fn r16_hosts_cloud_is_validated_and_absent_cloud_behaves_unchanged() {
+        let pc = json!({"ssh": "apcheck@ap-checks", "work": "/home/apcheck/work/ap-checks", "busy_load": 1.0});
+        let start = json!({
+            "project": "project-7a7ef156-6ea9-43dd-a46",
+            "zone": "asia-northeast3-a",
+            "instance": "gce-checks",
+        });
+        let cloud = json!({
+            "ssh": "apcheck@gce-checks",
+            "work": "/home/apcheck/work/ap-checks",
+            "busy_load": 1.0,
+            "start": start,
+        });
+        // Without `cloud`, `all_hosts` returns `cloud: None`.
+        let without = all_hosts(&json!({"hosts": {"pc": pc}})).unwrap().unwrap();
+        assert_eq!(without.cloud, None);
+        // With `cloud` defaults (`min_available_mb = 2048`, `wait_seconds = 240`).
+        let with = all_hosts(&json!({"hosts": {"pc": pc, "cloud": cloud}}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            with.cloud,
+            Some(Cloud {
+                ssh: "apcheck@gce-checks".into(),
+                work: "/home/apcheck/work/ap-checks".into(),
+                busy_load: 1.0,
+                min_available_mb: 2048,
+                start: CloudStart {
+                    project: "project-7a7ef156-6ea9-43dd-a46".into(),
+                    zone: "asia-northeast3-a".into(),
+                    instance: "gce-checks".into(),
+                },
+                wait_seconds: 240,
+                monthly_hours: 100,
+            })
+        );
+        // Explicit `min_available_mb` and `wait_seconds` bounds (30 and 600).
+        for (mb, wait) in [(0, 30), (4096, 600)] {
+            let mut c = cloud.clone();
+            c["min_available_mb"] = json!(mb);
+            c["wait_seconds"] = json!(wait);
+            let h = all_hosts(&json!({"hosts": {"pc": pc, "cloud": c}}))
+                .unwrap()
+                .unwrap();
+            let cl = h.cloud.unwrap();
+            assert_eq!((cl.min_available_mb, cl.wait_seconds), (mb, wait));
+        }
+        let starts = |v: Value, member: &str| {
+            let d = all_hosts(&json!({"hosts": v})).unwrap_err().detail;
+            assert!(
+                d.as_str().unwrap().starts_with(&format!("{member} ")),
+                "expected {member}, got {d}"
+            );
+        };
+        // `cloud` without `pc`, or unknown host key.
+        starts(json!({"cloud": cloud}), "hosts");
+        starts(json!({"pc": pc, "cloud": cloud, "extra": pc}), "hosts");
+        // Malformed `hosts.cloud`.
+        starts(json!({"pc": pc, "cloud": []}), "hosts.cloud");
+        starts(
+            json!({"pc": pc, "cloud": {"ssh": "apcheck@gce-checks", "work": "/w", "busy_load": 1.0}}),
+            "hosts.cloud",
+        );
+        let with_cloud = |k: &str, v: Value| {
+            let mut c = cloud.clone();
+            c[k] = v;
+            json!({"pc": pc, "cloud": c})
+        };
+        starts(with_cloud("extra", json!(1)), "hosts.cloud");
+        for bad in [
+            "root@gce-checks",
+            "user@gce-checks",
+            "apcheck@",
+            "apcheck@-bad",
+            "apcheck@a b",
+        ] {
+            starts(with_cloud("ssh", json!(bad)), "hosts.cloud.ssh");
+        }
+        for bad in ["rel", "/", "/a/../b", "/a b"] {
+            starts(with_cloud("work", json!(bad)), "hosts.cloud.work");
+        }
+        for bad in [json!(0.05), json!(1.1), json!("1.0")] {
+            starts(with_cloud("busy_load", bad), "hosts.cloud.busy_load");
+        }
+        for bad in [json!(-1), json!(1_048_577), json!("2048")] {
+            starts(
+                with_cloud("min_available_mb", bad),
+                "hosts.cloud.min_available_mb",
+            );
+        }
+        for bad in [json!(29), json!(601), json!(120.5), json!("240")] {
+            starts(with_cloud("wait_seconds", bad), "hosts.cloud.wait_seconds");
+        }
+        for bad in [json!(0), json!(745), json!(100.5), json!("100")] {
+            starts(
+                with_cloud("monthly_hours", bad),
+                "hosts.cloud.monthly_hours",
+            );
+        }
+        let ok_hours = all_hosts(&json!({"hosts": with_cloud("monthly_hours", json!(744))}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok_hours.cloud.unwrap().monthly_hours, 744);
+        let default_hours = all_hosts(&json!({"hosts": with_cloud("wait_seconds", json!(240))}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(default_hours.cloud.unwrap().monthly_hours, 100);
+        starts(with_cloud("start", json!({})), "hosts.cloud.start");
+        starts(
+            with_cloud(
+                "start",
+                json!({"project": "p", "zone": "z", "instance": "i", "extra": "x"}),
+            ),
+            "hosts.cloud.start",
+        );
+        for field in ["project", "zone", "instance"] {
+            for bad in ["", "-flag", "UPPER", "has space", "a/b", "a_b"] {
+                let mut st = start.clone();
+                st[field] = json!(bad);
+                starts(
+                    with_cloud("start", st),
+                    &format!("hosts.cloud.start.{field}"),
+                );
+            }
+        }
+    }
+
+    type LaunchCall = (Vec<String>, Vec<(String, String)>);
+
+    struct FakeCloudSys {
+        root: PathBuf,
+        clock: Instant,
+        wall: SystemTime,
+        env: Vec<(String, String)>,
+        calls: Vec<(String, Vec<String>)>,
+        launches: Vec<LaunchCall>,
+        gcloud_describe: Result<String, ()>,
+        gcloud_describe_seq: std::collections::VecDeque<Result<String, ()>>,
+        gcloud_start_ok: bool,
+        gcloud_resume_ok: bool,
+        pc_ping_ok: bool,
+        cloud_ping_fail_count: usize,
+        cloud_pings_seen: usize,
+        ssh_replies: std::collections::VecDeque<(i32, String)>,
+        local_ont_bytes: Vec<u8>,
+        local_ont_pin: String,
+        accepted_review: bool,
+        prior_cloud_attempts: Vec<Value>,
+        start_install_hosts: Vec<String>,
+        start_install_params: Vec<Value>,
+        close_install_outcomes: Vec<String>,
+        open_finding_params: Vec<Value>,
+    }
+    impl Drop for FakeCloudSys {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+    impl FakeCloudSys {
+        fn new(pin: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir()
+                .join(format!("ap-check-cloud-unit-{}-{id}", std::process::id()));
+            let _ = fs::create_dir_all(&root);
+            let checks_log = root.join("checks.jsonl").to_string_lossy().into_owned();
+            let usage_file = root.join("cloud-usage.json").to_string_lossy().into_owned();
+            let deliver_lock = root.join("ap-deliver.lock").to_string_lossy().into_owned();
+            let orch_dir = root.join("orchestrator").to_string_lossy().into_owned();
+            // Default wall clock: 2026-12-09T04:00:00Z
+            let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_788_800);
+            Self {
+                root,
+                clock: Instant::now(),
+                wall,
+                env: vec![
+                    ("PATH".into(), "/usr/bin:/bin".into()),
+                    ("HOME".into(), "/root".into()),
+                    ("USER".into(), "root".into()),
+                    ("LOGNAME".into(), "root".into()),
+                    ("SECRET_TOKEN".into(), "must-not-reach-tailscale".into()),
+                    ("AP_CHECKS_LOG".into(), checks_log),
+                    ("AP_CLOUD_USAGE_FILE".into(), usage_file),
+                    ("AP_DELIVER_LOCK".into(), deliver_lock),
+                    ("AP_ORCHESTRATE_DIR".into(), orch_dir),
+                ],
+                calls: vec![],
+                launches: vec![],
+                gcloud_describe: Ok(r#"{"status":"TERMINATED"}"#.into()),
+                gcloud_describe_seq: std::collections::VecDeque::new(),
+                gcloud_start_ok: true,
+                gcloud_resume_ok: true,
+                pc_ping_ok: false,
+                cloud_ping_fail_count: 0,
+                cloud_pings_seen: 0,
+                ssh_replies: std::collections::VecDeque::new(),
+                local_ont_bytes: b"fake-ont-binary".to_vec(),
+                local_ont_pin: pin.to_owned(),
+                accepted_review: true,
+                prior_cloud_attempts: vec![],
+                start_install_hosts: vec![],
+                start_install_params: vec![],
+                close_install_outcomes: vec![],
+                open_finding_params: vec![],
+            }
+        }
+        fn set_env(&mut self, key: &str, val: &str) {
+            self.env.retain(|(k, _)| k != key);
+            self.env.push((key.to_owned(), val.to_owned()));
+        }
+        fn hosts_with_cloud(wait_seconds: u64) -> Hosts {
+            Hosts {
+                pc: Pc {
+                    ssh: "apcheck@ap-checks".into(),
+                    work: "/home/apcheck/work/ap-checks".into(),
+                    busy_load: 1.0,
+                    min_available_mb: 2048,
+                    stages: None,
+                },
+                cloud: Some(Cloud {
+                    ssh: "apcheck@gce-checks".into(),
+                    work: "/home/apcheck/work/ap-checks".into(),
+                    busy_load: 1.0,
+                    min_available_mb: 2048,
+                    start: CloudStart {
+                        project: "project-7a7ef156-6ea9-43dd-a46".into(),
+                        zone: "asia-northeast3-a".into(),
+                        instance: "gce-checks".into(),
+                    },
+                    wait_seconds,
+                    monthly_hours: DEFAULT_CLOUD_MONTHLY_HOURS,
+                }),
+            }
+        }
+    }
+    impl System for FakeCloudSys {
+        fn call(&mut self, program: &str, argv: &[String], input: &Value, _ms: u64) -> Reply {
+            self.calls.push((program.to_owned(), argv.to_vec()));
+            if program == "gcloud" {
+                if argv.get(2).map(String::as_str) == Some("describe") {
+                    let next = self
+                        .gcloud_describe_seq
+                        .pop_front()
+                        .unwrap_or_else(|| self.gcloud_describe.clone());
+                    return match next {
+                        Ok(out) => Ok(crate::host::Reply {
+                            success: true,
+                            exit: Some(0),
+                            bytes: out.as_bytes().to_vec(),
+                            stdout: out.as_bytes().to_vec(),
+                        }),
+                        Err(()) => Ok(crate::host::Reply {
+                            success: false,
+                            exit: Some(1),
+                            bytes: b"describe failed".to_vec(),
+                            stdout: vec![],
+                        }),
+                    };
+                }
+                if argv.get(2).map(String::as_str) == Some("start") {
+                    return Ok(crate::host::Reply {
+                        success: self.gcloud_start_ok,
+                        exit: Some(if self.gcloud_start_ok { 0 } else { 1 }),
+                        bytes: vec![],
+                        stdout: vec![],
+                    });
+                }
+                if argv.get(2).map(String::as_str) == Some("resume") {
+                    return Ok(crate::host::Reply {
+                        success: self.gcloud_resume_ok,
+                        exit: Some(if self.gcloud_resume_ok { 0 } else { 1 }),
+                        bytes: vec![],
+                        stdout: vec![],
+                    });
+                }
+            }
+            if program.ends_with("/ont") && argv == ["--version"] {
+                let line = format!("ont 0.1.0 {}\n", self.local_ont_pin);
+                return Ok(crate::host::Reply {
+                    success: true,
+                    exit: Some(0),
+                    bytes: line.as_bytes().to_vec(),
+                    stdout: line.as_bytes().to_vec(),
+                });
+            }
+            if program == "ont" {
+                if argv.first().map(String::as_str) == Some("search") {
+                    let clauses = input.pointer("/where/all").and_then(Value::as_array);
+                    let is_running = clauses.is_some_and(|a| {
+                        a.iter().any(|c| c == &json!({"eq": ["status", "running"]}))
+                    });
+                    let has_commit = clauses.is_some_and(|a| {
+                        a.iter()
+                            .any(|c| c.pointer("/eq/0").and_then(Value::as_str) == Some("commit"))
+                    });
+                    let mut objects = vec![];
+                    if !is_running {
+                        if !has_commit {
+                            // Timer-limit search over all attempts of target `/usr/local/bin/ont`.
+                            objects.extend(self.prior_cloud_attempts.clone());
+                        } else if self.accepted_review {
+                            objects.push(json!({
+                                "id": crate::host::id("install", "local-1"),
+                                "head": {
+                                    "fields": {
+                                        "host": {"value": crate::host::id("host", "local")},
+                                        "status": {"value": "closed"},
+                                        "outcome": {"value": "installed"},
+                                        "started_at": {"value": "2026-12-09T01:00:00Z"},
+                                        "closed_at": {"value": "2026-12-09T01:01:00Z"},
+                                        "head": {"value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+                                        "review": {"value": crate::host::id("review", "rev-1")},
+                                        "reviews": {"value": [crate::host::id("review", "rev-1")]},
+                                        "repository": {"value": "park-kyungchan/lifecycle-platform"},
+                                    }
+                                }
+                            }));
+                        }
+                    }
+                    let body = json!({
+                        "status": "ok",
+                        "result": {
+                            "basis": {"qualified": true},
+                            "objects": objects,
+                            "continuation": null
+                        }
+                    })
+                    .to_string()
+                    .into_bytes();
+                    return Ok(crate::host::Reply {
+                        success: true,
+                        exit: Some(0),
+                        bytes: body.clone(),
+                        stdout: body,
+                    });
+                }
+                if argv.first().map(String::as_str) == Some("action") {
+                    let action_type = input["action_type"].as_str().unwrap_or_default();
+                    if action_type == "start_install" {
+                        if let Some(h) = input
+                            .pointer("/parameters/host/native_key")
+                            .and_then(Value::as_str)
+                        {
+                            self.start_install_hosts.push(h.to_owned());
+                        }
+                        self.start_install_params.push(input["parameters"].clone());
+                        let body = json!({
+                            "status": "ok",
+                            "result": {
+                                "outcome": "applied",
+                                "edits": [{
+                                    "change": "initial",
+                                    "id": crate::host::id("install", "cloud-inst-1")
+                                }]
+                            }
+                        })
+                        .to_string()
+                        .into_bytes();
+                        return Ok(crate::host::Reply {
+                            success: true,
+                            exit: Some(0),
+                            bytes: body.clone(),
+                            stdout: body,
+                        });
+                    }
+                    if action_type == "close_install" {
+                        if let Some(o) =
+                            input.pointer("/parameters/outcome").and_then(Value::as_str)
+                        {
+                            self.close_install_outcomes.push(o.to_owned());
+                        }
+                        let body =
+                            json!({"status": "ok", "result": {"outcome": "applied", "edits": []}})
+                                .to_string()
+                                .into_bytes();
+                        return Ok(crate::host::Reply {
+                            success: true,
+                            exit: Some(0),
+                            bytes: body.clone(),
+                            stdout: body,
+                        });
+                    }
+                    if action_type == "open_finding" {
+                        self.open_finding_params.push(input["parameters"].clone());
+                        let body = json!({
+                            "status": "ok",
+                            "result": {
+                                "outcome": "applied",
+                                "edits": [{
+                                    "change": "initial",
+                                    "id": input["parameters"]["finding"].clone()
+                                }]
+                            }
+                        })
+                        .to_string()
+                        .into_bytes();
+                        return Ok(crate::host::Reply {
+                            success: true,
+                            exit: Some(0),
+                            bytes: body.clone(),
+                            stdout: body,
+                        });
+                    }
+                }
+            }
+            Err(fail("process_failed", program, Value::Null))
+        }
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            if path == "/usr/local/bin/ont" {
+                return Ok(self.local_ont_bytes.clone());
+            }
+            if Path::new(path).starts_with(&self.root) {
+                return fs::read(path);
+            }
+            Err(std::io::ErrorKind::NotFound.into())
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.env.clone()
+        }
+        fn now(&self) -> Instant {
+            self.clock
+        }
+        fn wall(&self) -> SystemTime {
+            self.wall
+        }
+        fn pause(&mut self, duration: Duration) {
+            if duration >= Duration::from_secs(1) {
+                self.clock += duration;
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        fn launch(
+            &mut self,
+            argv: &[String],
+            env: &[(String, String)],
+            _cwd: &str,
+            files: [File; 3],
+        ) -> std::io::Result<Child> {
+            // Verify TAILSCALE_ENV filter strips secrets before every tailscale call (R7).
+            assert!(
+                !env.iter().any(|(k, _)| k == "SECRET_TOKEN"),
+                "secret leaked to tailscale env: {env:?}"
+            );
+            self.launches.push((argv.to_vec(), env.to_vec()));
+            let [stdin, stdout, stderr] = files;
+            let (exit, out) = if argv.get(1).map(String::as_str) == Some("ping") {
+                let target = argv.last().map(String::as_str).unwrap_or("");
+                if target == "ap-checks" {
+                    (if self.pc_ping_ok { 0 } else { 1 }, String::new())
+                } else {
+                    self.cloud_pings_seen += 1;
+                    let ok = self.cloud_pings_seen > self.cloud_ping_fail_count;
+                    (if ok { 0 } else { 1 }, String::new())
+                }
+            } else {
+                self.ssh_replies.pop_front().unwrap_or((1, String::new()))
+            };
+            Command::new("sh")
+                .args([
+                    "-c",
+                    "printf '%s' \"$1\"; exit \"$2\"",
+                    "sh",
+                    &out,
+                    &exit.to_string(),
+                ])
+                .env_clear()
+                .stdin(stdin)
+                .stdout(stdout)
+                .stderr(stderr)
+                .spawn()
+        }
+    }
+
+    // spec: specs/ap/check.md#R4
+    #[test]
+    fn cloud_no_cloud_key_and_light_calls_keep_pc_unreachable_without_gcloud() {
+        let scratch = std::env::temp_dir();
+        let store_req = json!({});
+        let pin = "1111111111111111111111111111111111111111";
+        // 1. Policy without `cloud` -> unchanged `pc_unreachable`, zero `gcloud` calls.
+        let mut sys = FakeCloudSys::new(pin);
+        let mut hosts = FakeCloudSys::hosts_with_cloud(240);
+        hosts.cloud = None;
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let p = place_hosts(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: None,
+                heavy: &|| true,
+                repository: "o/r",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+        );
+        assert_eq!(p, Place::Here("pc_unreachable", None));
+        assert!(sys.calls.iter().all(|(prog, _)| prog != "gcloud"));
+
+        // 2. Policy with `cloud`, PC down, light call (`heavy: false`) -> `pc_unreachable`, zero `gcloud` calls.
+        let mut sys = FakeCloudSys::new(pin);
+        let hosts = FakeCloudSys::hosts_with_cloud(240);
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let p = place_hosts(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: None,
+                heavy: &|| false,
+                repository: "o/r",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+        );
+        assert_eq!(p, Place::Here("pc_unreachable", None));
+        assert!(sys.calls.iter().all(|(prog, _)| prog != "gcloud"));
+    }
+
+    // spec: specs/ap/check.md#R4
+    #[test]
+    fn cloud_pc_down_heavy_vm_stopped_starts_waits_and_places_on_cloud() {
+        let scratch = std::env::temp_dir();
+        let store_req = json!({});
+        let pin = "1111111111111111111111111111111111111111";
+        let head = "2222222222222222222222222222222222222222";
+        let mut sys = FakeCloudSys::new(pin);
+        sys.cloud_ping_fail_count = 2; // Fails twice while booting, then succeeds on 3rd ping.
+        sys.ssh_replies
+            .push_back((0, format!("12 0.25 25165824 \nont 0.1.0 {pin}\n{head}\n")));
+        let hosts = FakeCloudSys::hosts_with_cloud(240);
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let p = place_hosts(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: Some(pin),
+                heavy: &|| true,
+                repository: "park-kyungchan/lifecycle-platform",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+        );
+        assert_eq!(
+            p,
+            Place::Cloud {
+                probe: Probe {
+                    cpus: 12,
+                    load: "0.25".into(),
+                    wsl_mb: 24576,
+                    windows_mb: None,
+                },
+                head: Some(head.into()),
+                reason: "pc_unreachable",
+            }
+        );
+        assert_eq!(sys.cloud_pings_seen, 3);
+        let gcloud_calls: Vec<&[String]> = sys
+            .calls
+            .iter()
+            .filter(|(p, _)| p == "gcloud")
+            .map(|(_, a)| a.as_slice())
+            .collect();
+        assert_eq!(gcloud_calls.len(), 2);
+        assert_eq!(
+            gcloud_calls[0],
+            &[
+                "compute",
+                "instances",
+                "describe",
+                "gce-checks",
+                "--zone",
+                "asia-northeast3-a",
+                "--project",
+                "project-7a7ef156-6ea9-43dd-a46",
+                "--format=json(status,lastStartTimestamp,lastStopTimestamp)",
+            ]
+        );
+        assert_eq!(
+            gcloud_calls[1],
+            &[
+                "compute",
+                "instances",
+                "start",
+                "gce-checks",
+                "--zone",
+                "asia-northeast3-a",
+                "--project",
+                "project-7a7ef156-6ea9-43dd-a46",
+                "--quiet",
+            ]
+        );
+    }
+
+    // spec: specs/ap/check.md#R4
+    #[test]
+    fn cloud_already_running_skips_start_and_failures_return_reason_words() {
+        let scratch = std::env::temp_dir();
+        let store_req = json!({});
+        let pin = "1111111111111111111111111111111111111111";
+        let hosts = FakeCloudSys::hosts_with_cloud(30);
+
+        // Already RUNNING -> describe only, no start.
+        let mut sys = FakeCloudSys::new(pin);
+        sys.gcloud_describe = Ok(r#"{"status":"RUNNING"}"#.into());
+        sys.ssh_replies
+            .push_back((0, format!("12 0.10 25165824 \nont 0.1.0 {pin}\n")));
+        let deadline = sys.now() + Duration::from_secs(2700);
+        assert!(matches!(
+            place_hosts(
+                &mut sys,
+                &hosts,
+                &Placement {
+                    key: "0123456789abcdef",
+                    pin: Some(pin),
+                    heavy: &|| true,
+                    repository: "o/r",
+                    store_req: &store_req,
+                    deadline,
+                    scratch: &scratch,
+                }
+            ),
+            Place::Cloud { .. }
+        ));
+        assert_eq!(
+            sys.calls.iter().filter(|(p, _)| p == "gcloud").count(),
+            1,
+            "RUNNING VM must not call gcloud start"
+        );
+
+        // Start failure -> cloud_start_failed.
+        let mut sys = FakeCloudSys::new(pin);
+        sys.gcloud_start_ok = false;
+        let deadline = sys.now() + Duration::from_secs(2700);
+        assert_eq!(
+            place_hosts(
+                &mut sys,
+                &hosts,
+                &Placement {
+                    key: "0123456789abcdef",
+                    pin: None,
+                    heavy: &|| true,
+                    repository: "o/r",
+                    store_req: &store_req,
+                    deadline,
+                    scratch: &scratch,
+                }
+            ),
+            Place::Here("cloud_start_failed", None)
+        );
+
+        // Wait timeout -> cloud_unreachable (virtual clock advances instantly).
+        let mut sys = FakeCloudSys::new(pin);
+        sys.cloud_ping_fail_count = usize::MAX;
+        let deadline = sys.now() + Duration::from_secs(2700);
+        assert_eq!(
+            place_hosts(
+                &mut sys,
+                &hosts,
+                &Placement {
+                    key: "0123456789abcdef",
+                    pin: None,
+                    heavy: &|| true,
+                    repository: "o/r",
+                    store_req: &store_req,
+                    deadline,
+                    scratch: &scratch,
+                }
+            ),
+            Place::Here("cloud_unreachable", None)
+        );
+
+        // Busy cloud -> cloud_busy with probe readings kept.
+        let mut sys = FakeCloudSys::new(pin);
+        sys.gcloud_describe = Ok(r#"{"status":"RUNNING"}"#.into());
+        sys.ssh_replies
+            .push_back((0, "12 12.00 25165824 \n\n".into()));
+        let deadline = sys.now() + Duration::from_secs(2700);
+        assert_eq!(
+            place_hosts(
+                &mut sys,
+                &hosts,
+                &Placement {
+                    key: "0123456789abcdef",
+                    pin: None,
+                    heavy: &|| true,
+                    repository: "o/r",
+                    store_req: &store_req,
+                    deadline,
+                    scratch: &scratch,
+                }
+            ),
+            Place::Here(
+                "cloud_busy",
+                Some(Probe {
+                    cpus: 12,
+                    load: "12.00".into(),
+                    wsl_mb: 24576,
+                    windows_mb: None,
+                })
+            )
+        );
+
+        // Low memory cloud -> cloud_memory_low with probe readings kept.
+        let mut sys = FakeCloudSys::new(pin);
+        sys.gcloud_describe = Ok(r#"{"status":"RUNNING"}"#.into());
+        sys.ssh_replies
+            .push_back((0, "12 0.10 1048576 \n\n".into()));
+        let deadline = sys.now() + Duration::from_secs(2700);
+        assert_eq!(
+            place_hosts(
+                &mut sys,
+                &hosts,
+                &Placement {
+                    key: "0123456789abcdef",
+                    pin: None,
+                    heavy: &|| true,
+                    repository: "o/r",
+                    store_req: &store_req,
+                    deadline,
+                    scratch: &scratch,
+                }
+            ),
+            Place::Here(
+                "cloud_memory_low",
+                Some(Probe {
+                    cpus: 12,
+                    load: "0.10".into(),
+                    wsl_mb: 1024,
+                    windows_mb: None,
+                })
+            )
+        );
+    }
+
+    // spec: specs/ap/check.md#R19
+    // spec: specs/ap/deliver.md#R63
+    // spec: specs/ap/deliver.md#R69
+    #[test]
+    fn cloud_engine_differs_runs_gated_push_then_places_or_falls_back_when_unaccepted() {
+        let scratch = std::env::temp_dir();
+        let store_req = json!({});
+        let old_pin = "0000000000000000000000000000000000000001";
+        let new_pin = "1111111111111111111111111111111111111111";
+        let head = "2222222222222222222222222222222222222222";
+        let hosts = FakeCloudSys::hosts_with_cloud(240);
+
+        // 1. Accepted local install -> gated push succeeds (host "cloud") -> re-probe matches -> Place::Cloud.
+        let mut sys = FakeCloudSys::new(new_pin);
+        // Probe 1: old engine on cloud.
+        sys.ssh_replies.push_back((
+            0,
+            format!("12 0.20 25165824 \nont 0.1.0 {old_pin}\n{head}\n"),
+        ));
+        // deliver::pc_probe_with: reports old binary.
+        sys.ssh_replies.push_back((
+            0,
+            format!("SHA256 {}\nVERSION ont 0.1.0 {old_pin}\n", "a".repeat(64)),
+        ));
+        // deliver::PC_INSTALL_SCRIPT: reports installed.
+        sys.ssh_replies.push_back((
+            0,
+            "RESULT installed ok /home/apcheck/.cargo/bin/ont.before-aaaaaaaaaaaa\n".into(),
+        ));
+        // Re-probe: now reports new_pin!
+        sys.ssh_replies.push_back((
+            0,
+            format!("12 0.20 25165824 \nont 0.1.0 {new_pin}\n{head}\n"),
+        ));
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let placed = place_hosts(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: Some(new_pin),
+                heavy: &|| true,
+                repository: "park-kyungchan/lifecycle-platform",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+        );
+        assert_eq!(
+            placed,
+            Place::Cloud {
+                probe: Probe {
+                    cpus: 12,
+                    load: "0.20".into(),
+                    wsl_mb: 24576,
+                    windows_mb: None,
+                },
+                head: Some(head.into()),
+                reason: "pc_unreachable",
+            }
+        );
+        assert_eq!(sys.start_install_hosts, vec!["cloud"]);
+        assert_eq!(sys.close_install_outcomes, vec!["installed"]);
+
+        // 2. No accepted local install -> review gate refuses push -> cloud_engine_differs with probe kept.
+        let mut sys = FakeCloudSys::new(new_pin);
+        sys.accepted_review = false;
+        sys.ssh_replies.push_back((
+            0,
+            format!("12 0.20 25165824 \nont 0.1.0 {old_pin}\n{head}\n"),
+        ));
+        sys.ssh_replies.push_back((
+            0,
+            format!("SHA256 {}\nVERSION ont 0.1.0 {old_pin}\n", "a".repeat(64)),
+        ));
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let placed = place_hosts(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: Some(new_pin),
+                heavy: &|| true,
+                repository: "park-kyungchan/lifecycle-platform",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+        );
+        assert_eq!(
+            placed,
+            Place::Here(
+                "cloud_engine_differs",
+                Some(Probe {
+                    cpus: 12,
+                    load: "0.20".into(),
+                    wsl_mb: 24576,
+                    windows_mb: None,
+                })
+            )
+        );
+        assert!(sys.start_install_hosts.is_empty());
+    }
+
+    fn describe_json(status: &str, start: Option<&str>, stop: Option<&str>) -> String {
+        let mut obj = serde_json::Map::new();
+        obj.insert("status".into(), json!(status));
+        if let Some(s) = start {
+            obj.insert("lastStartTimestamp".into(), json!(s));
+        }
+        if let Some(e) = stop {
+            obj.insert("lastStopTimestamp".into(), json!(e));
+        }
+        Value::Object(obj).to_string()
+    }
+
+    // spec: specs/ap/check.md#R4
+    #[test]
+    fn cloud_rfc3339_and_month_boundary_splitting() {
+        let z = parse_rfc3339_utc_secs("2026-12-31T20:00:00Z").unwrap();
+        let pst = parse_rfc3339_utc_secs("2026-12-31T12:00:00.000-08:00").unwrap();
+        let kst = parse_rfc3339_utc_secs("2027-01-01T05:00:00+09:00").unwrap();
+        assert!((z - pst).abs() < 1e-6);
+        assert!((z - kst).abs() < 1e-6);
+        let frac = parse_rfc3339_utc_secs("2026-12-31T20:00:00.250Z").unwrap();
+        assert!(((frac - z) - 0.25).abs() < 1e-6);
+        assert!(parse_rfc3339_utc_secs("2024-02-29T12:00:00Z").is_some());
+        assert!(parse_rfc3339_utc_secs("2025-02-29T12:00:00Z").is_none());
+        assert!(parse_rfc3339_utc_secs("not-a-timestamp").is_none());
+
+        // Span crossing 2026-12 -> 2027-01: 4 h in Dec, 6 h in Jan.
+        let start = parse_rfc3339_utc_secs("2026-12-31T20:00:00Z").unwrap();
+        let stop = parse_rfc3339_utc_secs("2027-01-01T06:00:00Z").unwrap();
+        let (dec_s, dec_e) = utc_month_bounds("2026-12").unwrap();
+        let (jan_s, jan_e) = utc_month_bounds("2027-01").unwrap();
+        assert!((span_overlap_in_month(start, stop, dec_s, dec_e) - 14_400.0).abs() < 1e-6);
+        assert!((span_overlap_in_month(start, stop, jan_s, jan_e) - 21_600.0).abs() < 1e-6);
+    }
+
+    // spec: specs/ap/check.md#R4
+    // spec: specs/ap/check.md#R16
+    #[test]
+    fn cloud_budget_meters_closed_spans_dedups_splits_months_and_resets() {
+        let scratch = std::env::temp_dir();
+        let store_req = json!({});
+        let pin = "1111111111111111111111111111111111111111";
+        let hosts = FakeCloudSys::hosts_with_cloud(240);
+        let mut sys = FakeCloudSys::new(pin);
+
+        // Pre-seed cloud-usage.json with a Nov->Dec cross-month span (2 h in Dec) plus 32 closed
+        // 3 h spans in Dec (= 98 h total in 2026-12).
+        let mut spans = serde_json::Map::new();
+        spans.insert(
+            "2026-11-30T20:00:00Z".into(),
+            json!("2026-12-01T02:00:00Z"), // 4 h Nov (ignored) + 2 h Dec
+        );
+        let base_dec = 1_796_083_200_u64; // 2026-12-01T00:00:00Z
+        for i in 0..32_u64 {
+            let s = stamp(UNIX_EPOCH + Duration::from_secs(base_dec + 86_400 + i * 14_400));
+            let e =
+                stamp(UNIX_EPOCH + Duration::from_secs(base_dec + 86_400 + i * 14_400 + 10_800));
+            spans.insert(s, json!(e));
+        }
+        let usage_path = sys.root.join("cloud-usage.json");
+        fs::write(&usage_path, json!({ "spans": spans }).to_string()).unwrap();
+
+        // Next describe reports a new closed 3 h span (98 + 3 = 101 h >= 100 h cap):
+        // must stop BEFORE calling `gcloud start` and open ONE act finding.
+        let s33 = "2026-12-09T00:00:00-00:00";
+        let e33 = "2026-12-09T03:00:00Z";
+        sys.gcloud_describe = Ok(describe_json("TERMINATED", Some(s33), Some(e33)));
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let p = place_hosts(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: Some(pin),
+                heavy: &|| true,
+                repository: "o/r",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+        );
+        assert_eq!(p, Place::Here("cloud_budget", None));
+        let gcloud_verbs: Vec<&str> = sys
+            .calls
+            .iter()
+            .filter(|(prog, _)| prog == "gcloud")
+            .filter_map(|(_, a)| a.get(2).map(String::as_str))
+            .collect();
+        assert_eq!(gcloud_verbs, vec!["describe"], "must not start VM past cap");
+        assert_eq!(sys.open_finding_params.len(), 1);
+        assert_eq!(
+            sys.open_finding_params[0]["finding"]["native_key"],
+            "cloud-budget-2026-12"
+        );
+        assert_eq!(sys.open_finding_params[0]["severity"], "act");
+        assert_eq!(sys.open_finding_params[0]["kind"], "incident");
+
+        // Second heavy call in the same month: pre-describe closed sum already >= 100 h ->
+        // cloud_budget with ZERO additional gcloud calls and no second finding.
+        let before_calls = sys.calls.len();
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let p2 = place_hosts(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: Some(pin),
+                heavy: &|| true,
+                repository: "o/r",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+        );
+        assert_eq!(p2, Place::Here("cloud_budget", None));
+        assert!(
+            sys.calls[before_calls..]
+                .iter()
+                .all(|(prog, _)| prog != "gcloud"),
+            "already-exceeded closed spans must skip gcloud"
+        );
+        assert_eq!(sys.open_finding_params.len(), 1);
+
+        // Next UTC calendar month (2027-01): a span crossing Dec 31 -> Jan 1 counts only its Jan
+        // portion (2 h), so budget resets and cloud wakes normally; repeated describe with the
+        // same lastStartTimestamp never double-counts the span.
+        sys.wall = UNIX_EPOCH + Duration::from_secs(1_798_761_600 + 10_800); // 2027-01-01T03:00:00Z
+        sys.gcloud_describe = Ok(describe_json(
+            "TERMINATED",
+            Some("2026-12-31T20:00:00Z"),
+            Some("2027-01-01T02:00:00Z"),
+        ));
+        sys.ssh_replies
+            .push_back((0, format!("12 0.15 25165824 \nont 0.1.0 {pin}\n")));
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let p3 = place_hosts(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: Some(pin),
+                heavy: &|| true,
+                repository: "o/r",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+        );
+        assert!(matches!(p3, Place::Cloud { .. }), "{p3:?}");
+        // Same describe a second time -> still exactly 2.0 h in 2027-01 (deduplicated by lastStartTimestamp).
+        sys.ssh_replies
+            .push_back((0, format!("12 0.15 25165824 \nont 0.1.0 {pin}\n")));
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let p4 = place_hosts(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: Some(pin),
+                heavy: &|| true,
+                repository: "o/r",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+        );
+        assert!(matches!(p4, Place::Cloud { .. }), "{p4:?}");
+        let usage: Value = serde_json::from_slice(&fs::read(&usage_path).unwrap()).unwrap();
+        assert_eq!(usage["month"], "2027-01");
+        assert!(
+            (usage["total_hours"].as_f64().unwrap() - 2.0).abs() < 1e-6,
+            "{usage}"
+        );
+    }
+
+    // spec: specs/ap/check.md#R4
+    // Review N1 failing input A: PC off for a week, heavy check every 15 min (~8 min each) so the
+    // VM never hits its 10-minute idle stop and stays RUNNING continuously. The cap must fire at
+    // 100.0 real VM-hours (call 400), not after ~187 VM-hours on day 8.
+    #[test]
+    fn cloud_budget_failing_input_a_continuous_running_vm_caps_at_100_real_hours() {
+        let scratch = std::env::temp_dir();
+        let store_req = json!({});
+        let pin = "1111111111111111111111111111111111111111";
+        let hosts = FakeCloudSys::hosts_with_cloud(240);
+        let mut sys = FakeCloudSys::new(pin);
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_796_083_200); // 2026-12-01T00:00:00Z
+        let t0_stamp = stamp(t0);
+        sys.wall = t0;
+        sys.gcloud_describe = Ok(describe_json("TERMINATED", None, None));
+
+        let mut on_cloud = 0usize;
+        let mut first_budget_call = None;
+        for i in 0..420usize {
+            if i == 1 {
+                // VM started on call 0 and stays RUNNING continuously across 15-minute intervals.
+                sys.gcloud_describe = Ok(describe_json("RUNNING", Some(&t0_stamp), None));
+            }
+            if i == 402 {
+                // After cap stops routing to cloud, VM idle-stops 10 minutes after last check.
+                let stop_stamp = stamp(t0 + Duration::from_secs(100 * 3600 + 600));
+                sys.gcloud_describe = Ok(describe_json(
+                    "TERMINATED",
+                    Some(&t0_stamp),
+                    Some(&stop_stamp),
+                ));
+            }
+            sys.ssh_replies
+                .push_back((0, format!("12 0.15 25165824 \nont 0.1.0 {pin}\n")));
+            let deadline = sys.now() + Duration::from_secs(2700);
+            let p = place_hosts(
+                &mut sys,
+                &hosts,
+                &Placement {
+                    key: "0123456789abcdef",
+                    pin: Some(pin),
+                    heavy: &|| true,
+                    repository: "o/r",
+                    store_req: &store_req,
+                    deadline,
+                    scratch: &scratch,
+                },
+            );
+            match p {
+                Place::Cloud { .. } => on_cloud += 1,
+                Place::Here("cloud_budget", None) => {
+                    sys.ssh_replies.clear();
+                    first_budget_call.get_or_insert(i);
+                }
+                other => panic!("call {i}: unexpected {other:?}"),
+            }
+            sys.clock += Duration::from_secs(900);
+            sys.wall += Duration::from_secs(900);
+        }
+        // Calls 0..=399 span 0h00m..=99h45m (< 100h); call 400 is at exactly 100h00m -> cloud_budget!
+        assert_eq!(on_cloud, 400);
+        assert_eq!(first_budget_call, Some(400));
+        assert_eq!(sys.open_finding_params.len(), 1);
+        let usage: Value =
+            serde_json::from_slice(&fs::read(sys.root.join("cloud-usage.json")).unwrap()).unwrap();
+        assert!(
+            usage["total_hours"].as_f64().unwrap() >= 100.0,
+            "closed span must persist >= 100 h: {usage}"
+        );
+        // Once the closed span (>= 100 h) is recorded at call 402, calls 403..420 do zero gcloud calls.
+        let before = sys.calls.len();
+        let deadline = sys.now() + Duration::from_secs(2700);
+        assert_eq!(
+            place_hosts(
+                &mut sys,
+                &hosts,
+                &Placement {
+                    key: "0123456789abcdef",
+                    pin: Some(pin),
+                    heavy: &|| true,
+                    repository: "o/r",
+                    store_req: &store_req,
+                    deadline,
+                    scratch: &scratch,
+                },
+            ),
+            Place::Here("cloud_budget", None)
+        );
+        assert!(sys.calls[before..].iter().all(|(p, _)| p != "gcloud"));
+    }
+
+    // spec: specs/ap/check.md#R4
+    #[test]
+    fn cloud_usage_flock_prevents_lost_updates_under_concurrency() {
+        let dir = std::env::temp_dir().join(format!("ap-check-usage-flock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let usage_path = dir.join("cloud-usage.json").to_string_lossy().into_owned();
+        let base = 1_796_083_200_u64; // 2026-12-01T00:00:00Z
+        let wall = UNIX_EPOCH + Duration::from_secs(base + 10 * 86_400);
+
+        let mut handles = Vec::new();
+        for t in 0..8_u64 {
+            let path = usage_path.clone();
+            handles.push(std::thread::spawn(move || {
+                for j in 0..5_u64 {
+                    let idx = t * 10 + j;
+                    let start = stamp(UNIX_EPOCH + Duration::from_secs(base + idx * 7200));
+                    let stop = stamp(UNIX_EPOCH + Duration::from_secs(base + idx * 7200 + 3600));
+                    let desc = InstanceDescribe {
+                        status: "TERMINATED".into(),
+                        last_start: Some(start),
+                        last_stop: Some(stop),
+                    };
+                    let _ = record_cloud_describe(&path, wall, &desc);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let u = load_cloud_usage_file(&usage_path);
+        assert_eq!(
+            u.spans.len(),
+            40,
+            "all 40 concurrent spans must be preserved"
+        );
+        assert!((u.month_closed_seconds("2026-12") - 40.0 * 3600.0).abs() < 1e-6);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // spec: specs/ap/check.md#R4
+    // spec: specs/ap/check.md#R19
+    // Review N1 failing input B (reused from /tmp/gce-r2-repro.patch): after a cloud push at
+    // `new_pin` ends `failed_restored`, repeated heavy calls with the PC off and VM stopped must
+    // NOT wake the VM (zero `gcloud start`/`resume` calls) and return `cloud_engine_differs`.
+    #[test]
+    fn cloud_suppressed_pin_never_wakes_stopped_vm_failing_input_b() {
+        let scratch = std::env::temp_dir();
+        let store_req = json!({});
+        let old_pin = "0000000000000000000000000000000000000001";
+        let new_pin = "1111111111111111111111111111111111111111";
+        let hosts = FakeCloudSys::hosts_with_cloud(240);
+        let mut sys = FakeCloudSys::new(new_pin);
+        sys.gcloud_describe = Ok(describe_json("TERMINATED", None, None));
+        sys.prior_cloud_attempts.push(json!({
+            "id": crate::host::id("install", "cloud-prev-fail"),
+            "head": {"fields": {
+                "host": {"value": crate::host::id("host", "cloud")},
+                "kind": {"value": "forward"},
+                "commit": {"value": new_pin},
+                "status": {"value": "closed"},
+                "outcome": {"value": "failed_restored"},
+                "started_at": {"value": "2026-12-09T02:00:00Z"},
+            }}
+        }));
+        let mut starts = 0usize;
+        for _ in 0..48 {
+            let before = sys.calls.len();
+            let deadline = sys.now() + Duration::from_secs(2700);
+            let p = place_hosts(
+                &mut sys,
+                &hosts,
+                &Placement {
+                    key: "0123456789abcdef",
+                    pin: Some(new_pin),
+                    heavy: &|| true,
+                    repository: "park-kyungchan/lifecycle-platform",
+                    store_req: &store_req,
+                    deadline,
+                    scratch: &scratch,
+                },
+            );
+            assert_eq!(p, Place::Here("cloud_engine_differs", None));
+            starts += sys.calls[before..]
+                .iter()
+                .filter(|(prog, a)| {
+                    prog == "gcloud"
+                        && matches!(a.get(2).map(String::as_str), Some("start" | "resume"))
+                })
+                .count();
+            sys.clock += Duration::from_secs(900);
+            sys.wall += Duration::from_secs(900);
+        }
+        assert_eq!(starts, 0, "suppressed pin must never wake the stopped VM");
+
+        // Also holds when SUSPENDED (no gcloud resume).
+        sys.gcloud_describe = Ok(describe_json("SUSPENDED", None, None));
+        let before = sys.calls.len();
+        let deadline = sys.now() + Duration::from_secs(2700);
+        assert_eq!(
+            place_hosts(
+                &mut sys,
+                &hosts,
+                &Placement {
+                    key: "0123456789abcdef",
+                    pin: Some(new_pin),
+                    heavy: &|| true,
+                    repository: "park-kyungchan/lifecycle-platform",
+                    store_req: &store_req,
+                    deadline,
+                    scratch: &scratch,
+                },
+            ),
+            Place::Here("cloud_engine_differs", None)
+        );
+        assert!(
+            sys.calls[before..].iter().all(|(prog, a)| {
+                prog != "gcloud"
+                    || !matches!(a.get(2).map(String::as_str), Some("start" | "resume"))
+            }),
+            "suppressed pin must not resume a SUSPENDED VM"
+        );
+
+        // A worktree on `old_pin` (not suppressed) still wakes the VM normally.
+        sys.gcloud_describe = Ok(describe_json("TERMINATED", None, None));
+        sys.ssh_replies
+            .push_back((0, format!("12 0.15 25165824 \nont 0.1.0 {old_pin}\n")));
+        let deadline = sys.now() + Duration::from_secs(2700);
+        assert!(matches!(
+            place_hosts(
+                &mut sys,
+                &hosts,
+                &Placement {
+                    key: "0123456789abcdef",
+                    pin: Some(old_pin),
+                    heavy: &|| true,
+                    repository: "park-kyungchan/lifecycle-platform",
+                    store_req: &store_req,
+                    deadline,
+                    scratch: &scratch,
+                },
+            ),
+            Place::Cloud { .. }
+        ));
+
+        // Once a newer `installed` attempt for `new_pin` clears suppression, `new_pin` wakes again.
+        sys.prior_cloud_attempts.push(json!({
+            "id": crate::host::id("install", "cloud-lead-ok"),
+            "head": {"fields": {
+                "host": {"value": crate::host::id("host", "cloud")},
+                "kind": {"value": "forward"},
+                "commit": {"value": new_pin},
+                "status": {"value": "closed"},
+                "outcome": {"value": "installed"},
+                "started_at": {"value": "2026-12-09T03:00:00Z"},
+            }}
+        }));
+        sys.ssh_replies
+            .push_back((0, format!("12 0.15 25165824 \nont 0.1.0 {new_pin}\n")));
+        let deadline = sys.now() + Duration::from_secs(2700);
+        assert!(matches!(
+            place_hosts(
+                &mut sys,
+                &hosts,
+                &Placement {
+                    key: "0123456789abcdef",
+                    pin: Some(new_pin),
+                    heavy: &|| true,
+                    repository: "park-kyungchan/lifecycle-platform",
+                    store_req: &store_req,
+                    deadline,
+                    scratch: &scratch,
+                },
+            ),
+            Place::Cloud { .. }
+        ));
+    }
+
+    // spec: specs/ap/check.md#R4
+    // spec: specs/ap/check.md#R15
+    #[test]
+    fn cloud_placement_emits_check_host_switch_event_and_default_rule_notifies_local() {
+        let scratch = std::env::temp_dir();
+        let store_req = json!({});
+        let pin = "1111111111111111111111111111111111111111";
+        let hosts = FakeCloudSys::hosts_with_cloud(240);
+        let mut sys = FakeCloudSys::new(pin);
+        sys.gcloud_describe = Ok(r#"{"status":"RUNNING"}"#.into());
+        sys.ssh_replies
+            .push_back((0, format!("12 0.10 25165824 \nont 0.1.0 {pin}\n")));
+        let orch_dir = sys.root.join("orchestrator");
+        let orch = crate::orchestrate::Orchestrator::new(&orch_dir);
+        let rule = crate::orchestrate::default_check_host_switch_rule();
+        assert_eq!(rule.name, "check-host-switch-notify");
+        assert_eq!(rule.event_kind, "check_host_switch");
+        assert_eq!(rule.effect_action, "notify:local");
+        orch.upsert_rule(rule).unwrap();
+
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let p = place_hosts(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: Some(pin),
+                heavy: &|| true,
+                repository: "o/r",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+        );
+        assert!(matches!(
+            p,
+            Place::Cloud {
+                reason: "pc_unreachable",
+                ..
+            }
+        ));
+
+        let tick = orch.tick(sys.wall).unwrap();
+        assert_eq!(tick.events_processed, 1);
+        assert_eq!(tick.rules_fired, 1);
+        let outbox = fs::read_to_string(orch_dir.join("outbox.jsonl")).unwrap();
+        let entry: Value = serde_json::from_str(outbox.lines().next().unwrap()).unwrap();
+        assert_eq!(entry["rule"], "check-host-switch-notify");
+        let text = entry["text"].as_str().unwrap();
+        assert!(
+            text.contains("host=cloud") && text.contains("reason=pc_unreachable"),
+            "{text}"
+        );
+
+        // A failed orchestrate emit (e.g. state dir is a regular file) never fails placement.
+        let bad_orch = sys.root.join("not-a-dir");
+        fs::write(&bad_orch, "block").unwrap();
+        sys.set_env("AP_ORCHESTRATE_DIR", &bad_orch.to_string_lossy());
+        sys.ssh_replies
+            .push_back((0, format!("12 0.10 25165824 \nont 0.1.0 {pin}\n")));
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let p2 = place_hosts(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: Some(pin),
+                heavy: &|| true,
+                repository: "o/r",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+        );
+        assert!(matches!(p2, Place::Cloud { .. }), "{p2:?}");
+    }
+
+    // spec: specs/ap/deliver.md#R62
+    // spec: specs/ap/check.md#R19
+    #[test]
+    fn cloud_engine_push_respects_deliver_lock_and_skips_when_busy() {
+        let scratch = std::env::temp_dir();
+        let store_req = json!({});
+        let old_pin = "0000000000000000000000000000000000000001";
+        let new_pin = "1111111111111111111111111111111111111111";
+        let hosts = FakeCloudSys::hosts_with_cloud(240);
+        let mut sys = FakeCloudSys::new(new_pin);
+        sys.gcloud_describe = Ok(r#"{"status":"RUNNING"}"#.into());
+        sys.ssh_replies
+            .push_back((0, format!("12 0.20 25165824 \nont 0.1.0 {old_pin}\n")));
+
+        // Hold the deliver lock exclusively so ap check cannot push or reconcile running attempts.
+        let lock_path = sys.root.join("ap-deliver.lock");
+        let held = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        rustix::fs::flock(&held, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let placed = place_hosts(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: Some(new_pin),
+                heavy: &|| true,
+                repository: "park-kyungchan/lifecycle-platform",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+        );
+        assert!(matches!(
+            placed,
+            Place::Here("cloud_engine_differs", Some(_))
+        ));
+        assert!(
+            sys.calls.iter().all(|(p, _)| p != "ont"),
+            "busy deliver lock must skip all store/reconcile/push calls: {:?}",
+            sys.calls
+        );
+        drop(held);
+    }
+
+    // spec: specs/ap/deliver.md#R41
+    // spec: specs/ap/deliver.md#R62
+    // spec: specs/ap/check.md#R19
+    #[test]
+    fn cloud_engine_push_enforces_timer_limits_and_uses_timer_by() {
+        let scratch = std::env::temp_dir();
+        let store_req = json!({});
+        let old_pin = "0000000000000000000000000000000000000001";
+        let new_pin = "1111111111111111111111111111111111111111";
+        let hosts = FakeCloudSys::hosts_with_cloud(240);
+
+        // 1. A prior cloud `failed_restored` attempt suppresses automatic ap check pushes.
+        let mut sys = FakeCloudSys::new(new_pin);
+        sys.gcloud_describe = Ok(r#"{"status":"RUNNING"}"#.into());
+        sys.prior_cloud_attempts.push(json!({
+            "id": crate::host::id("install", "cloud-prev-fail"),
+            "head": {
+                "fields": {
+                    "host": {"value": crate::host::id("host", "cloud")},
+                    "kind": {"value": "forward"},
+                    "commit": {"value": new_pin},
+                    "status": {"value": "closed"},
+                    "outcome": {"value": "failed_restored"},
+                    "started_at": {"value": "2026-12-09T02:00:00Z"},
+                }
+            }
+        }));
+        sys.ssh_replies
+            .push_back((0, format!("12 0.20 25165824 \nont 0.1.0 {old_pin}\n")));
+        sys.ssh_replies.push_back((
+            0,
+            format!("SHA256 {}\nVERSION ont 0.1.0 {old_pin}\n", "a".repeat(64)),
+        ));
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let placed = place_hosts(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: Some(new_pin),
+                heavy: &|| true,
+                repository: "park-kyungchan/lifecycle-platform",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+        );
+        assert!(matches!(
+            placed,
+            Place::Here("cloud_engine_differs", Some(_))
+        ));
+        assert!(
+            sys.start_install_hosts.is_empty(),
+            "suppressed push must not start a new install attempt"
+        );
+
+        // 2. When not suppressed, start_install uses automatic `timer:ap-check` `by` (no Lead override).
+        let mut sys = FakeCloudSys::new(new_pin);
+        sys.gcloud_describe = Ok(r#"{"status":"RUNNING"}"#.into());
+        sys.ssh_replies
+            .push_back((0, format!("12 0.20 25165824 \nont 0.1.0 {old_pin}\n")));
+        sys.ssh_replies.push_back((
+            0,
+            format!("SHA256 {}\nVERSION ont 0.1.0 {old_pin}\n", "a".repeat(64)),
+        ));
+        sys.ssh_replies.push_back((
+            0,
+            "RESULT installed ok /home/apcheck/.cargo/bin/ont.before-aaaaaaaaaaaa\n".into(),
+        ));
+        sys.ssh_replies
+            .push_back((0, format!("12 0.20 25165824 \nont 0.1.0 {new_pin}\n")));
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let placed = place_hosts(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: Some(new_pin),
+                heavy: &|| true,
+                repository: "park-kyungchan/lifecycle-platform",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+        );
+        assert!(matches!(placed, Place::Cloud { .. }), "{placed:?}");
+        assert_eq!(sys.start_install_params.len(), 1);
+        assert_eq!(sys.start_install_params[0]["by"], "timer:ap-check");
+        assert!(sys.start_install_params[0].get("reason").is_none());
+    }
+
+    // spec: specs/ap/check.md#R4
+    #[test]
+    fn cloud_wake_requires_wait_seconds_plus_post_wake_and_run_reserve() {
+        let scratch = std::env::temp_dir();
+        let store_req = json!({});
+        let pin = "1111111111111111111111111111111111111111";
+        let hosts = FakeCloudSys::hosts_with_cloud(240);
+
+        // Timeout < wait_seconds + 150 + 600 (= 990 s) -> does not wake VM, runs here with pc_unreachable.
+        for secs in [200_u64, 840, 989] {
+            let mut sys = FakeCloudSys::new(pin);
+            let deadline = sys.now() + Duration::from_secs(secs);
+            let p = place_hosts(
+                &mut sys,
+                &hosts,
+                &Placement {
+                    key: "0123456789abcdef",
+                    pin: Some(pin),
+                    heavy: &|| true,
+                    repository: "o/r",
+                    store_req: &store_req,
+                    deadline,
+                    scratch: &scratch,
+                },
+            );
+            assert_eq!(p, Place::Here("pc_unreachable", None), "timeout={secs}");
+            assert!(
+                sys.calls.iter().all(|(prog, _)| prog != "gcloud"),
+                "short timeout {secs} must not call gcloud"
+            );
+        }
+
+        // Timeout 990 s (== wait_seconds + 750) -> wakes VM and places on cloud, and even if boot
+        // uses the full 240 s + worst-case probe/push/re-probe (135 s), >= 600 s remain.
+        let mut sys = FakeCloudSys::new(pin);
+        sys.gcloud_describe = Ok(r#"{"status":"RUNNING"}"#.into());
+        sys.ssh_replies
+            .push_back((0, format!("12 0.10 25165824 \nont 0.1.0 {pin}\n")));
+        let t0 = sys.now();
+        let deadline = t0 + Duration::from_secs(990);
+        let p = place_hosts(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: Some(pin),
+                heavy: &|| true,
+                repository: "o/r",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+        );
+        assert!(matches!(p, Place::Cloud { .. }), "{p:?}");
+
+        // Slow boot that exhausts all 240 s of wait_seconds leaves >= 750 s (>= 600 s + 150 s setup).
+        let mut sys = FakeCloudSys::new(pin);
+        sys.cloud_ping_fail_count = usize::MAX;
+        let t0 = sys.now();
+        let deadline = t0 + Duration::from_secs(990);
+        let p = place_hosts(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: Some(pin),
+                heavy: &|| true,
+                repository: "o/r",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+        );
+        assert_eq!(p, Place::Here("cloud_unreachable", None));
+        let left = deadline.saturating_duration_since(sys.now());
+        assert!(
+            left >= Duration::from_secs(
+                CLOUD_POST_WAKE_RESERVE_SECONDS + CLOUD_RUN_RESERVE_SECONDS
+            ),
+            "left {left:?}"
+        );
+    }
+
+    // spec: specs/ap/check.md#R4
+    #[test]
+    fn cloud_heavy_predicate_is_not_evaluated_without_cloud_or_when_pc_answers() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let scratch = std::env::temp_dir();
+        let store_req = json!({});
+        let pin = "1111111111111111111111111111111111111111";
+
+        // 1. Without hosts.cloud -> heavy closure is never evaluated.
+        let mut sys = FakeCloudSys::new(pin);
+        let mut hosts = FakeCloudSys::hosts_with_cloud(240);
+        hosts.cloud = None;
+        let probed = AtomicBool::new(false);
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let p = place_hosts(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: None,
+                heavy: &|| {
+                    probed.store(true, Ordering::SeqCst);
+                    true
+                },
+                repository: "o/r",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+        );
+        assert_eq!(p, Place::Here("pc_unreachable", None));
+        assert!(!probed.load(Ordering::SeqCst));
+
+        // 2. When PC answers -> heavy closure is never evaluated even with hosts.cloud set.
+        let mut sys = FakeCloudSys::new(pin);
+        sys.pc_ping_ok = true;
+        sys.ssh_replies
+            .push_back((0, "22 0.50 16777216 \n\n".into()));
+        let hosts = FakeCloudSys::hosts_with_cloud(240);
+        let probed = AtomicBool::new(false);
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let p = place_hosts(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: None,
+                heavy: &|| {
+                    probed.store(true, Ordering::SeqCst);
+                    true
+                },
+                repository: "o/r",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+        );
+        assert!(matches!(p, Place::Pc { .. }), "{p:?}");
+        assert!(!probed.load(Ordering::SeqCst));
+    }
+
+    // spec: specs/ap/check.md#R4
+    #[test]
+    fn cloud_handles_stopping_by_waiting_and_suspended_by_resuming() {
+        let scratch = std::env::temp_dir();
+        let store_req = json!({});
+        let pin = "1111111111111111111111111111111111111111";
+        let hosts = FakeCloudSys::hosts_with_cloud(240);
+
+        // 1. STOPPING -> STOPPING -> TERMINATED: waits out STOPPING, then calls `start`.
+        let mut sys = FakeCloudSys::new(pin);
+        sys.gcloud_describe_seq
+            .push_back(Ok(r#"{"status":"STOPPING"}"#.into()));
+        sys.gcloud_describe_seq
+            .push_back(Ok(r#"{"status":"STOPPING"}"#.into()));
+        sys.gcloud_describe_seq
+            .push_back(Ok(r#"{"status":"TERMINATED"}"#.into()));
+        sys.ssh_replies
+            .push_back((0, format!("12 0.10 25165824 \nont 0.1.0 {pin}\n")));
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let p = place_hosts(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: Some(pin),
+                heavy: &|| true,
+                repository: "o/r",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+        );
+        assert!(matches!(p, Place::Cloud { .. }), "{p:?}");
+        let verbs: Vec<&str> = sys
+            .calls
+            .iter()
+            .filter(|(prog, _)| prog == "gcloud")
+            .filter_map(|(_, a)| a.get(2).map(String::as_str))
+            .collect();
+        assert_eq!(verbs, vec!["describe", "describe", "describe", "start"]);
+
+        // 2. SUSPENDED -> calls `resume` (not `start`).
+        let mut sys = FakeCloudSys::new(pin);
+        sys.gcloud_describe = Ok(r#"{"status":"SUSPENDED"}"#.into());
+        sys.ssh_replies
+            .push_back((0, format!("12 0.10 25165824 \nont 0.1.0 {pin}\n")));
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let p = place_hosts(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: Some(pin),
+                heavy: &|| true,
+                repository: "o/r",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+        );
+        assert!(matches!(p, Place::Cloud { .. }), "{p:?}");
+        let verbs: Vec<&str> = sys
+            .calls
+            .iter()
+            .filter(|(prog, _)| prog == "gcloud")
+            .filter_map(|(_, a)| a.get(2).map(String::as_str))
+            .collect();
+        assert_eq!(verbs, vec!["describe", "resume"]);
+    }
+
+    // spec: specs/ap/check.md#R19
+    #[test]
+    fn cloud_engine_push_unreachable_reports_cloud_unreachable() {
+        let scratch = std::env::temp_dir();
+        let store_req = json!({});
+        let old_pin = "0000000000000000000000000000000000000001";
+        let new_pin = "1111111111111111111111111111111111111111";
+        let hosts = FakeCloudSys::hosts_with_cloud(240);
+        let mut sys = FakeCloudSys::new(new_pin);
+        sys.gcloud_describe = Ok(r#"{"status":"RUNNING"}"#.into());
+        // First probe reports old engine; push's probe SSH fails (exit 255 -> unreachable).
+        sys.ssh_replies
+            .push_back((0, format!("12 0.20 25165824 \nont 0.1.0 {old_pin}\n")));
+        sys.ssh_replies.push_back((255, String::new()));
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let placed = place_hosts(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: Some(new_pin),
+                heavy: &|| true,
+                repository: "park-kyungchan/lifecycle-platform",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+        );
+        assert_eq!(placed, Place::Here("cloud_unreachable", None));
     }
 }

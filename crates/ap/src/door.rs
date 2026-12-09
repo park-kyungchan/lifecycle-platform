@@ -234,6 +234,8 @@ struct Line {
     name: Option<String>,
     /// The reason of a `check` request, or of the call a `checked` request reports (R6).
     why: Option<String>,
+    /// The remote host (`pc` or `cloud`) that ran a `check` request (R6).
+    host: Option<&'static str>,
 }
 /// A call the door closed here or refused, which the stage may then run here (R4): what the door
 /// read of its `check` request, kept until one `checked` request reports it (R3).
@@ -499,6 +501,7 @@ fn accept(listener: &UnixListener, shared: &Arc<Shared>) {
                 verb: None,
                 name: None,
                 why: None,
+                host: None,
             }),
             logged: AtomicBool::new(false),
             answered: AtomicBool::new(false),
@@ -984,18 +987,25 @@ fn call_check(
         (&shared.stage.run, head),
         &served,
         by_skips,
+        shared.stage.store.as_deref(),
     );
     let closing = match ended {
-        Ended::Exit(n) => Closing::Exit(n),
-        Ended::Owed(rows) => Closing::Owed(
-            (rows.into_iter())
-                .map(|r| OwedCall {
-                    ids: r.ids,
-                    how: r.how,
-                    call: String::new(),
-                })
-                .collect(),
-        ),
+        Ended::Exit(host, n) => {
+            lock(&req.line).host = Some(host);
+            Closing::Exit(n)
+        }
+        Ended::Owed(host, rows) => {
+            lock(&req.line).host = Some(host);
+            Closing::Owed(
+                (rows.into_iter())
+                    .map(|r| OwedCall {
+                        ids: r.ids,
+                        how: r.how,
+                        call: String::new(),
+                    })
+                    .collect(),
+            )
+        }
         Ended::Here(reason) => Closing::Here(reason.into()),
     };
     (closing, read)
@@ -1421,6 +1431,10 @@ fn log(shared: &Shared, req: &Req, closing: &Closing) {
     // A line of `check` or `checked` holds the request's reason, under its own name (R6).
     if matches!(l.verb, Some("check" | "checked")) {
         line["why"] = json!(l.why);
+    }
+    // A line of `check` records which remote host (`pc` or `cloud`) ran the call, else null (R6).
+    if matches!(l.verb, Some("check")) {
+        line["host"] = json!(l.host);
     }
     let path = shared
         .var("AP_DOOR_LOG")

@@ -224,6 +224,25 @@ impl AutomationRule {
     }
 }
 
+/// Default Automate rule for `check_host_switch` events emitted by `ap check` when placing a heavy
+/// call on `hosts.cloud` (`specs/ap/check.md` R4). Register via `ap orchestrate rule`.
+pub fn default_check_host_switch_rule() -> AutomationRule {
+    AutomationRule {
+        name: "check-host-switch-notify".to_owned(),
+        event_kind: "check_host_switch".to_owned(),
+        condition: RuleCondition {
+            always: true,
+            ..RuleCondition::default()
+        },
+        effect_action: "notify:local".to_owned(),
+        fallback_action: None,
+        enabled: true,
+        cooldown_seconds: 0,
+        last_fired_at: None,
+        max_retries: None,
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -2676,6 +2695,19 @@ fn format_outbox_text(event: &InboxEvent) -> String {
                 "weekly digest {week}: urgent={urgent} act={act} info={info}; oldest_act=[{}]",
                 oldest.join(", ")
             )
+        }
+        "check_host_switch" => {
+            let host = event
+                .payload
+                .get("host")
+                .and_then(Value::as_str)
+                .unwrap_or("cloud");
+            let reason = event
+                .payload
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            format!("check_host_switch: host={host} reason={reason}")
         }
         _ => {
             if let Some(t) = event

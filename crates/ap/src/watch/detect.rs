@@ -744,7 +744,9 @@ fn pc_line(file: &'static str, line: &str) -> Option<PcReading> {
         }
         let start = epoch(v["at"].as_str()?)?;
         let at = start.saturating_add(v["ms"].as_u64()? / 1_000);
-        (at, v["exit"].is_i64() || v["exit"].is_u64())
+        // A door check that ran on `cloud` never proves the PC was reached (R30).
+        let on_cloud = v["host"].as_str() == Some("cloud");
+        (at, !on_cloud && (v["exit"].is_i64() || v["exit"].is_u64()))
     } else {
         // A row the door appended from a stage's report is the call its door line already reads:
         // one call, one reading.
@@ -762,6 +764,7 @@ fn pc_line(file: &'static str, line: &str) -> Option<PcReading> {
     let host = match v["host"].as_str() {
         Some("pc") if !door => "pc",
         Some("local") if !door => "local",
+        Some("cloud") if !door => "cloud",
         _ => "-",
     };
     Some(PcReading {
