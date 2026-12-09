@@ -249,7 +249,7 @@ class CheckSkips(unittest.TestCase):
             "for i in ('second', 'first', 'second'):\n"
             "    with open(os.environ.get('CHECK_SKIPS') or os.devnull, 'a') as f: f.write(i + '\\n')\n"
             "print('skipped here: ' + os.environ.get('CHECK_SKIPS', 'unset'))\n")
-        for name in ("check-map.py", "check-spec-trace.py", "check-schema-use.py", "skips.py", "check-host.py"):
+        for name in ("check-map.py", "check-spec-trace.py", "check-citations.py", "check-schema-use.py", "skips.py", "check-host.py"):
             (repo / "ci" / name).write_text("")
         for name in ("test-install-content.sh", "test-pc-pull.sh", "test-backup-store.sh"):
             (repo / "scripts" / name).write_text("exit 0\n")
