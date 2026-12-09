@@ -39,6 +39,7 @@ Criteria count real domain use, not paperwork/merges; else mark unmeasured. Keep
 
 - Own user-word reading, measurement, criteria, options, order, and judgment.
 - Only the user supplies off-host facts, person-bound actions (login, payment), and acceptance of intent/irreversible risk (cutover, external writes, registrations, erasure); proceed on reversible work.
+- High or irreversible acts need the owner's own word (`grant_owner_word`): `references/owner-word.md`.
 - Separate user words from decisions; questions/suggestions are not decisions.
 - On stops/limits: halt effects, set hold, stop/redirect workers, confirm stop. Answer from source first, then note plan impact.
 - Never reorder work for account usage limits: report immediately, keep plan order.
