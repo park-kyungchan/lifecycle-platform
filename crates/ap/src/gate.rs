@@ -4,8 +4,18 @@
 //! resolves no thread, posts no status, merges nothing and calls no store. Its only writes are the
 //! ready mark of a draft and the one toggle of draft and ready that asks for a review of the head.
 use crate::host::{Failure, System, args, error, fail, require, text};
+use crate::review::{self, GIT_SAFE};
 use serde_json::{Value, json};
-use std::{ffi::OsString, io::Read, io::Write, process::ExitCode, time::Duration};
+use std::{
+    ffi::OsString,
+    io::Read,
+    io::Write,
+    os::unix::fs::DirBuilderExt,
+    path::{Component, Path, PathBuf},
+    process::ExitCode,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 const LEAD_REVIEW: &str = "lead-review";
 const MARKER: &str = "codex-review-state:v1";
@@ -437,9 +447,659 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
     };
     Ok((a, status(end)))
 }
+const MERGE_MEMBERS: [&str; 11] = [
+    "repository",
+    "pull_request",
+    "head",
+    "max_rounds",
+    "check_minutes",
+    "autoreview",
+    "autoreview_minutes",
+    "store",
+    "clone",
+    "remote",
+    "scratch_dir",
+];
+static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct MergeRequest {
+    repository: String,
+    number: u64,
+    head: String,
+    max_rounds: u64,
+    check_minutes: u64,
+    login: Option<String>,
+    autoreview_minutes: u64,
+    store: Option<String>,
+    clone: Option<String>,
+    remote: String,
+    scratch_dir: Option<String>,
+}
+struct ScratchDir(PathBuf);
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+fn abs_clean_path(r: &Value, key: &str) -> Result<Option<String>, Failure> {
+    let Some(_) = r.get(key) else {
+        return Ok(None);
+    };
+    let s = text(r, key)?;
+    let p = Path::new(s);
+    require!(
+        p.is_absolute() && !p.components().any(|c| matches!(c, Component::ParentDir)) => "invalid_input",
+        key
+    );
+    Ok(Some(s.to_owned()))
+}
+fn hex40(h: &str) -> bool {
+    h.len() == 40
+        && h.bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+fn merge_request(r: &Value) -> Result<MergeRequest, Failure> {
+    let o = r
+        .as_object()
+        .ok_or_else(|| error("invalid_input", "stdin"))?;
+    if let Some(k) = o.keys().find(|k| !MERGE_MEMBERS.contains(&k.as_str())) {
+        return Err(error("invalid_input", k));
+    }
+    let repository = text(r, "repository")?;
+    let part = |p: &str| {
+        !p.is_empty()
+            && !p.starts_with(['-', '@', '.'])
+            && p.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+    };
+    let parts: Vec<&str> = repository.split('/').collect();
+    require!(parts.len() == 2 && parts.iter().all(|p| part(p)) => "invalid_input", "repository");
+    let number = r["pull_request"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| error("invalid_input", "pull_request"))?;
+    let head = text(r, "head")?;
+    require!(hex40(head) => "invalid_input", "head");
+    let max_rounds = match r.get("max_rounds") {
+        None => 3,
+        Some(v) => v
+            .as_u64()
+            .filter(|n| (1..=10).contains(n))
+            .ok_or_else(|| error("invalid_input", "max_rounds"))?,
+    };
+    let check_minutes = match r.get("check_minutes") {
+        None => 90,
+        Some(v) => v
+            .as_u64()
+            .filter(|m| (1..=1440).contains(m))
+            .ok_or_else(|| error("invalid_input", "check_minutes"))?,
+    };
+    let autoreview_minutes = match r.get("autoreview_minutes") {
+        None => 40,
+        Some(v) => v
+            .as_u64()
+            .filter(|m| (1..=1440).contains(m))
+            .ok_or_else(|| error("invalid_input", "autoreview_minutes"))?,
+    };
+    let login = match r.get("autoreview") {
+        None | Some(Value::Bool(false)) => None,
+        Some(Value::String(l)) if !l.is_empty() && l.len() <= 100 => Some(l.clone()),
+        Some(_) => return Err(error("invalid_input", "autoreview")),
+    };
+    let store = abs_clean_path(r, "store")?;
+    let clone = abs_clean_path(r, "clone")?;
+    let scratch_dir = abs_clean_path(r, "scratch_dir")?;
+    let remote = match r.get("remote") {
+        None => format!("https://github.com/{repository}.git"),
+        Some(_) => text(r, "remote")?.to_owned(),
+    };
+    Ok(MergeRequest {
+        repository: repository.to_owned(),
+        number,
+        head: head.to_owned(),
+        max_rounds,
+        check_minutes,
+        login,
+        autoreview_minutes,
+        store,
+        clone,
+        remote,
+        scratch_dir,
+    })
+}
+fn merge_status(end: &str) -> u8 {
+    match end {
+        "merged" => 0,
+        "already_merged" | "closed" | "head_differs" | "head_moved" => 10,
+        "conflict"
+        | "check_failed"
+        | "check_not_started"
+        | "check_timeout"
+        | "max_rounds_exceeded"
+        | "carry_refused"
+        | "review_missing"
+        | "cross_repository" => 11,
+        _ => 12,
+    }
+}
+fn git_call(
+    s: &mut impl System,
+    wt: Option<&str>,
+    extra_config: &[&str],
+    command: &[&str],
+    ms: u64,
+) -> Result<crate::host::Reply, Failure> {
+    let mut argv = args(&["--no-replace-objects"]);
+    if let Some(dir) = wt {
+        argv.extend(args(&["-C", dir]));
+    }
+    argv.extend(args(&GIT_SAFE));
+    argv.extend(args(extra_config));
+    argv.extend(args(command));
+    s.call("git", &argv, &Value::Null, ms)
+}
+fn create_scratch(base_opt: Option<&str>, number: u64) -> Result<ScratchDir, String> {
+    let base = match base_opt {
+        Some(p) => PathBuf::from(p),
+        None => std::env::temp_dir(),
+    };
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    for _ in 0..8 {
+        let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!("ap-gate-merge-{pid}-{number}-{nanos}-{seq}"));
+        let mut b = std::fs::DirBuilder::new();
+        b.mode(0o700);
+        match b.create(&dir) {
+            Ok(()) => return Ok(ScratchDir(dir)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err("scratch_dir_unwritable".into()),
+        }
+    }
+    Err("scratch_dir_unwritable".into())
+}
+fn read_pr(s: &mut impl System, repository: &str, number: u64) -> Result<Value, String> {
+    let reply = s
+        .call(
+            "gh",
+            &args(&[
+                "pr",
+                "view",
+                &number.to_string(),
+                "--repo",
+                repository,
+                "--json",
+                "state,baseRefName,headRefName,headRefOid,isCrossRepository",
+            ]),
+            &Value::Null,
+            30_000,
+        )
+        .map_err(|_| "gh_not_started".to_owned())?;
+    if !reply.success {
+        return Err(crate::unit::redact(&reply.bytes));
+    }
+    serde_json::from_slice(&reply.stdout).map_err(|_| "invalid_json".to_owned())
+}
+fn ensure_clone(
+    s: &mut impl System,
+    q: &MergeRequest,
+    scratch: &mut Option<ScratchDir>,
+    wt_path: &mut Option<String>,
+) -> Result<String, String> {
+    if let Some(wt) = wt_path.as_ref() {
+        return Ok(wt.clone());
+    }
+    let dir = create_scratch(q.scratch_dir.as_deref(), q.number)?;
+    let wt = dir.0.join("wt");
+    let wt_str = wt.to_string_lossy().into_owned();
+    let reference = q
+        .clone
+        .clone()
+        .or_else(|| crate::unit::object::clone_of(s, &q.repository).ok());
+    let mut cmd: Vec<&str> = vec!["clone", "--quiet"];
+    if let Some(ref_path) = reference.as_deref() {
+        cmd.extend(["--reference-if-able", ref_path]);
+    }
+    cmd.extend(["--", &q.remote, &wt_str]);
+    let reply = git_call(s, None, &[], &cmd, 120_000).map_err(|_| "clone_failed".to_owned())?;
+    if !reply.success {
+        return Err(crate::unit::redact(&reply.bytes));
+    }
+    *scratch = Some(dir);
+    *wt_path = Some(wt_str.clone());
+    Ok(wt_str)
+}
+fn fetch_refs(
+    s: &mut impl System,
+    wt: &str,
+    base_branch: &str,
+    head_branch: Option<&str>,
+) -> Result<String, String> {
+    let base_ref = format!("+refs/heads/{base_branch}:refs/remotes/origin/{base_branch}");
+    let head_ref = head_branch.map(|h| format!("+refs/heads/{h}:refs/remotes/origin/{h}"));
+    let mut cmd = vec!["fetch", "--quiet", "origin", base_ref.as_str()];
+    if let Some(hr) = head_ref.as_deref() {
+        cmd.push(hr);
+    }
+    let reply = git_call(s, Some(wt), &[], &cmd, 120_000).map_err(|_| "fetch_failed".to_owned())?;
+    if !reply.success {
+        return Err(crate::unit::redact(&reply.bytes));
+    }
+    let spec = format!("refs/remotes/origin/{base_branch}^{{commit}}");
+    let rev = git_call(
+        s,
+        Some(wt),
+        &[],
+        &["rev-parse", "--verify", "--quiet", &spec],
+        30_000,
+    )
+    .map_err(|_| "rev_parse_failed".to_owned())?;
+    if !rev.success {
+        return Err(crate::unit::redact(&rev.bytes));
+    }
+    let oid = String::from_utf8_lossy(&rev.stdout).trim().to_owned();
+    if !hex40(&oid) {
+        return Err("invalid_base_oid".into());
+    }
+    Ok(oid)
+}
+fn is_ancestor(s: &mut impl System, wt: &str, ancestor: &str, descendant: &str) -> bool {
+    git_call(
+        s,
+        Some(wt),
+        &[],
+        &["merge-base", "--is-ancestor", ancestor, descendant],
+        30_000,
+    )
+    .is_ok_and(|r| r.success)
+}
+/// Deterministic re-level + carry-forward + required-check gate + merge loop (`specs/ap/gate.md`).
+pub fn execute_merge(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
+    let q = merge_request(r)?;
+    let mut answer = json!({
+        "end": null,
+        "repository": q.repository,
+        "pull_request": q.number,
+        "initial_head": q.head,
+        "head": q.head,
+        "max_rounds": q.max_rounds,
+        "rounds": [],
+    });
+    let mut rounds: Vec<Value> = vec![];
+    let mut current_head = q.head.clone();
+    let mut scratch: Option<ScratchDir> = None;
+    let mut wt_path: Option<String> = None;
+
+    let end = 'rounds: {
+        for round in 1..=q.max_rounds {
+            let pr = match read_pr(s, &q.repository, q.number) {
+                Ok(v) => v,
+                Err(why) => {
+                    answer["unreadable"] = json!(why);
+                    break 'rounds "github_unreadable";
+                }
+            };
+            let state = pr["state"].as_str().unwrap_or("");
+            if state == "MERGED" {
+                break 'rounds "already_merged";
+            }
+            if state == "CLOSED" {
+                break 'rounds "closed";
+            }
+            let pr_head = match pr["headRefOid"].as_str().filter(|h| hex40(h)) {
+                Some(h) => h.to_owned(),
+                None => {
+                    answer["unreadable"] = json!("missing_head");
+                    break 'rounds "github_unreadable";
+                }
+            };
+            if pr_head != current_head {
+                answer["expected"] = json!(current_head);
+                answer["head_now"] = json!(pr_head);
+                break 'rounds if round == 1 {
+                    "head_differs"
+                } else {
+                    "head_moved"
+                };
+            }
+            if pr["isCrossRepository"] == true {
+                answer["cross_repository"] = json!(true);
+                break 'rounds "cross_repository";
+            }
+            if pr["isCrossRepository"] != false {
+                answer["unreadable"] = json!("missing_cross_repository");
+                break 'rounds "github_unreadable";
+            }
+            let base_branch = match pr["baseRefName"].as_str().filter(|b| !b.is_empty()) {
+                Some(b) => b.to_owned(),
+                None => {
+                    answer["unreadable"] = json!("missing_base_ref");
+                    break 'rounds "github_unreadable";
+                }
+            };
+            let head_branch = match pr["headRefName"].as_str().filter(|b| !b.is_empty()) {
+                Some(b) => b.to_owned(),
+                None => {
+                    answer["unreadable"] = json!("missing_head_ref");
+                    break 'rounds "github_unreadable";
+                }
+            };
+            let wt = match ensure_clone(s, &q, &mut scratch, &mut wt_path) {
+                Ok(w) => w,
+                Err(why) => {
+                    rounds.push(json!({"round": round, "head_before": current_head, "head_after": current_head, "releveled": false, "outcome": "git_failed", "git_error": why}));
+                    answer["git_error"] = json!(why);
+                    break 'rounds "git_failed";
+                }
+            };
+            let base_oid = match fetch_refs(s, &wt, &base_branch, Some(&head_branch)) {
+                Ok(oid) => oid,
+                Err(why) => {
+                    rounds.push(json!({"round": round, "head_before": current_head, "head_after": current_head, "releveled": false, "outcome": "git_failed", "git_error": why}));
+                    answer["git_error"] = json!(why);
+                    break 'rounds "git_failed";
+                }
+            };
+            let head_before = current_head.clone();
+            let mut round_obj = json!({
+                "round": round,
+                "head_before": head_before,
+                "head_after": current_head,
+                "base": base_oid,
+                "releveled": false,
+            });
+            if !is_ancestor(s, &wt, &base_oid, &current_head) {
+                let checkout = git_call(
+                    s,
+                    Some(&wt),
+                    &[],
+                    &["checkout", "--quiet", "--force", "--detach", &current_head],
+                    30_000,
+                );
+                if !checkout.as_ref().is_ok_and(|r| r.success) {
+                    let why = checkout.ok().map_or_else(
+                        || "checkout_failed".into(),
+                        |r| crate::unit::redact(&r.bytes),
+                    );
+                    round_obj["outcome"] = json!("git_failed");
+                    round_obj["git_error"] = json!(why);
+                    rounds.push(round_obj);
+                    answer["git_error"] = json!(why);
+                    break 'rounds "git_failed";
+                }
+                let msg = format!("Merge origin/{base_branch} into {head_branch}");
+                let merged = git_call(
+                    s,
+                    Some(&wt),
+                    &[
+                        "-c",
+                        "user.name=ap gate merge",
+                        "-c",
+                        "user.email=ap-gate@agents.invalid",
+                    ],
+                    &["merge", "--no-edit", "--no-ff", "-m", &msg, &base_oid],
+                    60_000,
+                );
+                let merge_reply = match merged {
+                    Ok(reply) => reply,
+                    Err(_) => {
+                        round_obj["outcome"] = json!("git_failed");
+                        round_obj["git_error"] = json!("merge_exec_failed");
+                        rounds.push(round_obj);
+                        answer["git_error"] = json!("merge_exec_failed");
+                        break 'rounds "git_failed";
+                    }
+                };
+                if !merge_reply.success {
+                    let diff_u = git_call(
+                        s,
+                        Some(&wt),
+                        &[],
+                        &[
+                            "diff",
+                            "--name-only",
+                            "--diff-filter=U",
+                            "--ignore-submodules=all",
+                        ],
+                        30_000,
+                    );
+                    let mut conflicts: Vec<String> = diff_u
+                        .ok()
+                        .filter(|r| r.success)
+                        .map(|r| {
+                            String::from_utf8_lossy(&r.stdout)
+                                .lines()
+                                .filter(|l| !l.is_empty())
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    conflicts.sort();
+                    let _ = git_call(s, Some(&wt), &[], &["merge", "--abort"], 30_000);
+                    let is_conflict = !conflicts.is_empty()
+                        || String::from_utf8_lossy(&merge_reply.bytes).contains("CONFLICT");
+                    if is_conflict {
+                        round_obj["outcome"] = json!("conflict");
+                        round_obj["conflicts"] = json!(conflicts);
+                        rounds.push(round_obj);
+                        answer["conflicts"] = json!(conflicts);
+                        break 'rounds "conflict";
+                    }
+                    let why = crate::unit::redact(&merge_reply.bytes);
+                    round_obj["outcome"] = json!("git_failed");
+                    round_obj["git_error"] = json!(why);
+                    rounds.push(round_obj);
+                    answer["git_error"] = json!(why);
+                    break 'rounds "git_failed";
+                }
+                let rev = git_call(
+                    s,
+                    Some(&wt),
+                    &[],
+                    &["rev-parse", "--verify", "HEAD"],
+                    30_000,
+                );
+                let new_head = match rev {
+                    Ok(r) if r.success => String::from_utf8_lossy(&r.stdout).trim().to_owned(),
+                    _ => {
+                        round_obj["outcome"] = json!("git_failed");
+                        round_obj["git_error"] = json!("rev_parse_head_failed");
+                        rounds.push(round_obj);
+                        answer["git_error"] = json!("rev_parse_head_failed");
+                        break 'rounds "git_failed";
+                    }
+                };
+                if !hex40(&new_head) {
+                    round_obj["outcome"] = json!("git_failed");
+                    round_obj["git_error"] = json!("invalid_head_oid");
+                    rounds.push(round_obj);
+                    answer["git_error"] = json!("invalid_head_oid");
+                    break 'rounds "git_failed";
+                }
+                let refspec = format!("HEAD:refs/heads/{head_branch}");
+                let pushed = git_call(s, Some(&wt), &[], &["push", "origin", &refspec], 120_000);
+                if !pushed.as_ref().is_ok_and(|r| r.success) {
+                    let why = pushed.ok().map_or_else(
+                        || "push_exec_failed".into(),
+                        |r| crate::unit::redact(&r.bytes),
+                    );
+                    round_obj["head_after"] = json!(new_head);
+                    round_obj["outcome"] = json!("push_failed");
+                    round_obj["push_error"] = json!(why);
+                    rounds.push(round_obj);
+                    answer["push_error"] = json!(why);
+                    break 'rounds "push_failed";
+                }
+                current_head = new_head.clone();
+                answer["head"] = json!(current_head);
+                round_obj["head_after"] = json!(current_head);
+                round_obj["releveled"] = json!(true);
+
+                let mut carry_req = json!({
+                    "kind": "packet",
+                    "repository": q.repository,
+                    "pull_request": q.number,
+                    "head": current_head,
+                    "base": base_oid,
+                    "worktree": wt,
+                    "carry_forward": true,
+                });
+                if let Some(store) = &q.store {
+                    carry_req["store"] = json!(store);
+                }
+                match review::execute(s, "start", &carry_req) {
+                    Ok((carried, _)) => {
+                        round_obj["carried_review"] = carried;
+                    }
+                    Err(e) => {
+                        let ce = json!({"code": e.code, "field": e.field, "detail": e.detail});
+                        round_obj["outcome"] = json!("carry_refused");
+                        round_obj["carry_error"] = ce.clone();
+                        rounds.push(round_obj);
+                        answer["carry_error"] = ce;
+                        break 'rounds "carry_refused";
+                    }
+                }
+            }
+
+            let mut gate_req = json!({
+                "repository": q.repository,
+                "pull_request": q.number,
+                "head": current_head,
+                "check_minutes": q.check_minutes,
+                "autoreview_minutes": q.autoreview_minutes,
+            });
+            match &q.login {
+                Some(l) => gate_req["autoreview"] = json!(l),
+                None => gate_req["autoreview"] = json!(false),
+            }
+            let (gate_ans, _) = execute(s, &gate_req)?;
+            let gate_end = gate_ans["end"].as_str().unwrap_or("github_unreadable");
+            round_obj["gate"] = gate_ans.clone();
+            if gate_end != "passed" {
+                round_obj["outcome"] = json!(gate_end);
+                rounds.push(round_obj);
+                for k in [
+                    "failed_check",
+                    "run_id",
+                    "expected",
+                    "head_now",
+                    "unreadable",
+                    "left_draft",
+                ] {
+                    if let Some(v) = gate_ans.get(k) {
+                        answer[k] = v.clone();
+                    }
+                }
+                break 'rounds match gate_end {
+                    "merged" => "already_merged",
+                    "closed" => "closed",
+                    "head_differs" => "head_differs",
+                    "head_moved" => "head_moved",
+                    "check_failed" => "check_failed",
+                    "check_not_started" => "check_not_started",
+                    "check_timeout" => "check_timeout",
+                    "ready_failed" => "ready_failed",
+                    _ => "github_unreadable",
+                };
+            }
+
+            let review_id = match review::verify_head_accepted(
+                s,
+                q.store.as_deref(),
+                &q.repository,
+                q.number,
+                &current_head,
+            ) {
+                Ok(id) => id,
+                Err(why) => {
+                    let detail = json!({"reason": why, "head": current_head});
+                    round_obj["outcome"] = json!("review_missing");
+                    round_obj["review_missing"] = detail.clone();
+                    rounds.push(round_obj);
+                    answer["review_missing"] = detail;
+                    break 'rounds "review_missing";
+                }
+            };
+            let lead_state = review::lead_review(s, &q.repository, &current_head);
+            if lead_state.as_deref() != Some("success") {
+                let detail = json!({
+                    "reason": "lead_review_not_success",
+                    "head": current_head,
+                    "review": review_id,
+                    "lead_review": lead_state,
+                });
+                round_obj["outcome"] = json!("review_missing");
+                round_obj["review_missing"] = detail.clone();
+                rounds.push(round_obj);
+                answer["review_missing"] = detail;
+                break 'rounds "review_missing";
+            }
+            round_obj["verified_review"] = review_id;
+
+            let merge_call = s.call(
+                "gh",
+                &args(&[
+                    "pr",
+                    "merge",
+                    &q.number.to_string(),
+                    "--repo",
+                    &q.repository,
+                    "--merge",
+                    "--admin",
+                    "--match-head-commit",
+                    &current_head,
+                ]),
+                &Value::Null,
+                60_000,
+            );
+            match merge_call {
+                Ok(reply) if reply.success => {
+                    round_obj["outcome"] = json!("merged");
+                    rounds.push(round_obj);
+                    break 'rounds "merged";
+                }
+                other => {
+                    let said = match other {
+                        Ok(reply) => crate::unit::redact(&reply.bytes),
+                        Err(_) => "gh_merge_exec_failed".into(),
+                    };
+                    round_obj["merge_error"] = json!(said);
+                    if let Ok(latest_base) = fetch_refs(s, &wt, &base_branch, None)
+                        && !is_ancestor(s, &wt, &latest_base, &current_head)
+                    {
+                        round_obj["outcome"] = json!("main_moved");
+                        round_obj["base_now"] = json!(latest_base);
+                        rounds.push(round_obj);
+                        if round < q.max_rounds {
+                            continue;
+                        }
+                        break 'rounds "max_rounds_exceeded";
+                    }
+                    round_obj["outcome"] = json!("merge_failed");
+                    rounds.push(round_obj);
+                    answer["merge_error"] = json!(said);
+                    break 'rounds "merge_failed";
+                }
+            }
+        }
+        "max_rounds_exceeded"
+    };
+
+    answer["end"] = json!(end);
+    answer["head"] = json!(current_head);
+    answer["rounds"] = json!(rounds);
+    Ok((answer, merge_status(end)))
+}
 pub fn cli(argv: &[OsString]) -> ExitCode {
     let result = (|| {
-        require!(argv.is_empty() => "usage", "args");
+        let mode_merge = match argv {
+            [] => false,
+            [one] if one == "merge" => true,
+            _ => return Err(error("usage", "args")),
+        };
         let mut bytes = vec![];
         std::io::stdin()
             .take(crate::host::LIMIT + 1)
@@ -448,7 +1108,11 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         require!(bytes.len() as u64 <= crate::host::LIMIT => "input_too_large", "stdin");
         let r: Value =
             serde_json::from_slice(&bytes).map_err(|_| error("invalid_input", "stdin"))?;
-        execute(&mut crate::host::Host, &r)
+        if mode_merge {
+            execute_merge(&mut crate::host::Host, &r)
+        } else {
+            execute(&mut crate::host::Host, &r)
+        }
     })();
     let (line, code, out) = match result {
         Ok((v, status)) => (v, status, true),
