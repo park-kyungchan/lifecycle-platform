@@ -13,7 +13,7 @@ Sections: 1 files; 2 start/resume; 3 session records; 4 compaction; 5 MCP; 6 hoo
 | Grok Build | `~/.grok/AGENTS.md` (symlink) | `~/.grok/config.toml` / `[mcp_servers.<name>]` | `/root/.agents/skills/`, native |
 | Codex | `~/.codex/AGENTS.md` (symlink -> `/root/.agents/AGENTS.md`) | `~/.codex/config.toml` / `[mcp_servers.<name>]` | `/root/.agents/skills/`, native |
 
-All pointers resolve to `/root/.agents/AGENTS.md`; repair broken pointers instead of pasting instructions. Antigravity multi-account profiles (`/root/.agy-accounts/<acct>`) override `HOME`: prefix `HOME=/root` when calling `gh`, `gcloud`, or `rclone` so they read `/root/.config/` credentials. Grok Build and Codex exist only where `command -v grok|codex` answers; Grok also reads Claude Code's files, so a fact can load twice.
+All pointers resolve to `/root/.agents/AGENTS.md`; repair broken pointers instead of pasting instructions. Antigravity multi-account profiles (`/root/.agy-accounts/<acct>`) override `HOME`; agents use only `agy-c` (account C), never `agy` (A) or `agy-b` (B): prefix `HOME=/root` when calling `gh`, `gcloud`, or `rclone` so they read `/root/.config/` credentials. Grok Build and Codex exist only where `command -v grok|codex` answers; Grok also reads Claude Code's files, so a fact can load twice.
 
 ## 2. Start, run without a terminal UI, resume
 
