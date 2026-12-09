@@ -2258,12 +2258,11 @@ const AGY_PAST_END: &str = "2000-01-01T00:00:00Z";
 /// The bound of the call `agy --print /usage` that renews the copy, in milliseconds
 /// (`specs/ap/run-limits.md` R21 (d)).
 const AGY_RENEW_MS: u64 = 60_000;
-/// The end of an `agy` token (`specs/ap/run-limits.md` R21 (a)): the whole seconds since 1970 of a
-/// string `YYYY-MM-DDTHH:MM:SS`, optionally `.` and 1 to 9 digits, then `Z` or `+HH:MM`/`-HH:MM`
-/// (hours to 23, minutes to 59), the fraction dropped and the offset applied; None for any other
-/// value.
-fn agy_end(v: &Value) -> Option<u64> {
-    let t = v.as_str()?;
+/// Parses an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS`, optional `.` and 1 to 9 digits, then `Z`
+/// or `+HH:MM`/`-HH:MM` with hours to 23 and minutes to 59) into whole seconds since the Unix
+/// epoch (`1970-01-01T00:00:00Z`), dropping any fraction and applying the offset; `None` for any
+/// other text.
+pub fn parse_rfc3339(t: &str) -> Option<u64> {
     if t.len() < 20 || !t.is_char_boundary(19) {
         return None;
     }
@@ -2292,6 +2291,25 @@ fn agy_end(v: &Value) -> Option<u64> {
     };
     let local = crate::watch::epoch(&format!("{head}Z"))?;
     u64::try_from(i64::try_from(local).ok()? - offset).ok()
+}
+/// Whole seconds from a run record's RFC 3339 `start` to its `end`, or to `close_at` (for an
+/// orphan close whose record has no `end`, an upper bound), clamped to 0 if `end` precedes
+/// `start`; `None` when `start` is absent or malformed, `end` is non-null and malformed, or
+/// neither `end` nor `close_at` is available (`specs/ap/run-object.md` R9, R14).
+pub(crate) fn duration_seconds(rec: &Value, close_at: Option<SystemTime>) -> Option<i64> {
+    let start = rec["start"].as_str().and_then(parse_rfc3339)?;
+    let end = match rec.get("end") {
+        None | Some(Value::Null) => close_at?.duration_since(UNIX_EPOCH).ok()?.as_secs(),
+        Some(v) => v.as_str().and_then(parse_rfc3339)?,
+    };
+    i64::try_from(end.saturating_sub(start)).ok()
+}
+/// The end of an `agy` token (`specs/ap/run-limits.md` R21 (a)): the whole seconds since 1970 of a
+/// string `YYYY-MM-DDTHH:MM:SS`, optionally `.` and 1 to 9 digits, then `Z` or `+HH:MM`/`-HH:MM`
+/// (hours to 23, minutes to 59), the fraction dropped and the offset applied; None for any other
+/// value.
+fn agy_end(v: &Value) -> Option<u64> {
+    v.as_str().and_then(parse_rfc3339)
 }
 /// Where the end of an `agy` token object is (`specs/ap/run-limits.md` R21 (a)): `token.expiry`
 /// when `token` is an object that holds `expiry`, else the top-level `expiry`.
@@ -4081,7 +4099,8 @@ impl Object {
             |k: &str, max: usize| last[k].as_str().filter(|v| !v.is_empty() && v.len() <= max);
         let mut p = json!({"run": crate::host::id("run", key), "state": last["state"],
             "session": text("session", 200), "served_by": text("served_by", 80),
-            "limit": limit_text_of(&last["limit"])});
+            "limit": limit_text_of(&last["limit"]),
+            "duration_seconds": duration_seconds(last, None)});
         for (to, from) in [
             ("input_tokens", "input"),
             ("cache_read_tokens", "cache_read"),
@@ -4732,6 +4751,9 @@ pub fn close(s: &mut impl System, r: &Value) -> Result<Value, Refused> {
     {
         p["session"] = json!(t);
     }
+    if let Some(d) = duration_seconds(&rec, Some(s.wall())) {
+        p["duration_seconds"] = json!(d);
+    }
     let out = record.strip_suffix(".run.json").unwrap_or(record);
     // The stage's own request id: the close its `ap run` would have applied (unit-run R7).
     let rid = format!("run-{}-close", &digest(out.as_bytes())[..32]);
@@ -4804,8 +4826,8 @@ fn answered(
 mod tests {
     use super::{
         AGY_PAST_END, BWRAP, MOVED, MOVED_WORK, SIGN_IN_MAX, agy_end, agy_not_found_text,
-        agy_renewal_copy, agy_token_end, check_view, cpu_stat, cpu_sum, derive_agy, glob,
-        limit_text, lossy, stamp, usage_seconds,
+        agy_renewal_copy, agy_token_end, check_view, cpu_stat, cpu_sum, derive_agy,
+        duration_seconds, glob, limit_text, lossy, parse_rfc3339, stamp, usage_seconds,
     };
     use serde_json::{Value, json};
     use std::time::{Duration, UNIX_EPOCH};
@@ -4845,6 +4867,67 @@ mod tests {
         assert_eq!(stamp(t), "2026-11-14T09:30:00Z");
         let leap = UNIX_EPOCH + Duration::from_secs(951_782_400);
         assert_eq!(stamp(leap), "2000-02-29T00:00:00Z");
+    }
+    // spec: specs/ap/run-object.md#R9
+    // spec: specs/ap/run-object.md#R14
+    #[test]
+    fn rfc3339_parser_and_duration_seconds() {
+        for secs in [0_u64, 951_782_400, 1_794_648_600, 1_796_205_600] {
+            let s = stamp(UNIX_EPOCH + Duration::from_secs(secs));
+            assert_eq!(parse_rfc3339(&s), Some(secs), "{s}");
+        }
+        assert_eq!(
+            parse_rfc3339("2026-12-09T10:00:00.500Z"),
+            parse_rfc3339("2026-12-09T10:00:00Z")
+        );
+        assert_eq!(
+            parse_rfc3339("2026-12-09T19:00:00+09:00"),
+            parse_rfc3339("2026-12-09T10:00:00Z")
+        );
+        for bad in [
+            "",
+            "2026-12-09T10:00:00",
+            "2026-02-29T00:00:00Z",
+            "2026-12-09T24:00:00Z",
+            "2026-12-09T10:60:00Z",
+            "1969-12-31T23:59:59Z",
+            "not-a-stamp",
+        ] {
+            assert_eq!(parse_rfc3339(bad), None, "{bad:?}");
+        }
+        // Record with start and end: end - start.
+        let rec = json!({"start": "2026-12-09T10:00:00Z", "end": "2026-12-09T10:02:15Z"});
+        assert_eq!(duration_seconds(&rec, None), Some(135));
+        // End before start clamps to 0.
+        let reversed = json!({"start": "2026-12-09T10:02:15Z", "end": "2026-12-09T10:00:00Z"});
+        assert_eq!(duration_seconds(&reversed, None), Some(0));
+        // Orphan with null end uses close_at; without close_at returns None.
+        let orphan = json!({"start": "2026-12-09T10:00:00Z", "end": null});
+        let close_at =
+            UNIX_EPOCH + Duration::from_secs(parse_rfc3339("2026-12-09T10:05:00Z").unwrap());
+        assert_eq!(duration_seconds(&orphan, None), None);
+        assert_eq!(duration_seconds(&orphan, Some(close_at)), Some(300));
+        // Orphan with end already set prefers record's end over close_at.
+        assert_eq!(duration_seconds(&rec, Some(close_at)), Some(135));
+        // Missing or malformed start/end leaves duration_seconds absent.
+        assert_eq!(
+            duration_seconds(&json!({"end": "2026-12-09T10:05:00Z"}), Some(close_at)),
+            None
+        );
+        assert_eq!(
+            duration_seconds(
+                &json!({"start": "bad", "end": "2026-12-09T10:05:00Z"}),
+                Some(close_at)
+            ),
+            None
+        );
+        assert_eq!(
+            duration_seconds(
+                &json!({"start": "2026-12-09T10:00:00Z", "end": "bad"}),
+                Some(close_at)
+            ),
+            None
+        );
     }
     #[test]
     fn first_line_patterns() {

@@ -8595,3 +8595,95 @@ fn r54_the_stop_detail_lists_the_entries_and_ends_with_their_count_when_cut() {
     let a = f.stopped("cited_requirement_changed");
     assert_eq!(a["stop_detail"], entries.join(", "), "{a}");
 }
+
+// spec: specs/ap/unit-run.md#R55
+#[test]
+fn r55_start_unit_review_and_leftover_close_run_write_waste_fields() {
+    // 1. Implementer -> repair -> fixer -> accept: round 1 names implementer's run/family,
+    //    round 2 names fixer's run/family (last author stage with a run_object.key).
+    let mut f = F::new();
+    f.set_unit(json!({
+        "implementer": {"runtime": "claude", "model": "sonnet", "effort": "high"},
+        "verifier": {"runtime": "claude", "model": "opus", "effort": "high"}
+    }));
+    f.steps(&["implement", "repair", "fix", "accept"]);
+    let (a, _) = f.ok();
+    assert_eq!(a["state"], "merged", "{a}");
+    let impl_rec: Value =
+        serde_json::from_slice(&std::fs::read(f.home().join("1.implementer.md.run.json")).unwrap())
+            .unwrap();
+    let fixer_rec: Value =
+        serde_json::from_slice(&std::fs::read(f.home().join("3.fixer.md.run.json")).unwrap())
+            .unwrap();
+    let starts = f.bodies("start_unit_review");
+    assert_eq!(starts.len(), 2);
+    let p1 = &starts[0]["parameters"];
+    assert_eq!(p1["runtime"], "claude");
+    assert_eq!(p1["family"], "anthropic");
+    assert_eq!(p1["author_run"]["object_type"], "run");
+    assert_eq!(
+        p1["author_run"]["native_key"],
+        impl_rec["run_object"]["key"]
+    );
+    assert_eq!(p1["author_family"], "anthropic");
+    let p2 = &starts[1]["parameters"];
+    assert_eq!(p2["runtime"], "claude");
+    assert_eq!(p2["family"], "anthropic");
+    assert_eq!(p2["author_run"]["object_type"], "run");
+    assert_eq!(
+        p2["author_run"]["native_key"],
+        fixer_rec["run_object"]["key"]
+    );
+    assert_eq!(p2["author_family"], "anthropic");
+
+    // 2. No author record with a `run_object.key` -> `author_run` and `author_family` absent.
+    //    Also test R7 leftover `close_run` writes `duration_seconds` computed from the record.
+    let mut f = F::new();
+    f.steps(&["implement", "accept", "accept"]);
+    f.die_at_launch = Some(2);
+    assert_eq!(f.refusal().status, 3);
+    let (key, _) = f.packets()[0].clone();
+    let record_path = f.t.join(format!("reviews/{key}.md.run.json"));
+    f.cut(&record_path);
+    // Give the cut verifier record a deterministic start 180s before f.wall.
+    let mut cut_rec: Value = serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+    cut_rec["start"] = json!("2026-12-09T10:00:00Z");
+    cut_rec["end"] = Value::Null;
+    std::fs::write(&record_path, cut_rec.to_string()).unwrap();
+    let close_wall_secs = ap::run::parse_rfc3339("2026-12-09T10:03:00Z").unwrap();
+    f.wall = Some(UNIX_EPOCH + Duration::from_secs(close_wall_secs));
+    // Clear `run_object.key` on the implementer record so the next verifier round has no author run.
+    let impl_path = f.home().join("1.implementer.md.run.json");
+    let mut impl_rec: Value = serde_json::from_slice(&std::fs::read(&impl_path).unwrap()).unwrap();
+    impl_rec["run_object"]["key"] = Value::Null;
+    std::fs::write(&impl_path, impl_rec.to_string()).unwrap();
+    let (a, _) = f.ok();
+    assert_eq!(a["state"], "merged", "{a}");
+    // Verify leftover `close_run` wrote duration_seconds computed from the cut record read back.
+    let read_back: Value = serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+    let expected_dur = close_wall_secs
+        .saturating_sub(ap::run::parse_rfc3339(read_back["start"].as_str().unwrap()).unwrap());
+    let close_for_run2 = f
+        .bodies("close_run")
+        .into_iter()
+        .rev()
+        .find(|b| b["parameters"]["run"]["native_key"] == "run-2")
+        .expect("close_run for run-2");
+    assert_eq!(close_for_run2["parameters"]["state"], "killed");
+    assert_eq!(
+        close_for_run2["parameters"]["duration_seconds"],
+        json!(expected_dur)
+    );
+    // Verify second verifier round omitted `author_run` and `author_family`.
+    let last_start = f.bodies("start_unit_review").pop().unwrap();
+    assert!(
+        last_start["parameters"].get("author_run").is_none(),
+        "{last_start}"
+    );
+    assert!(
+        last_start["parameters"].get("author_family").is_none(),
+        "{last_start}"
+    );
+    assert_eq!(last_start["parameters"]["runtime"], "claude");
+    assert_eq!(last_start["parameters"]["family"], "anthropic");
+}

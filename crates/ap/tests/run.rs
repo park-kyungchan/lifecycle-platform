@@ -6563,10 +6563,15 @@ fn run_object_r9_the_close_takes_the_end_state_the_tokens_and_the_last_session()
         ),
         (Some("close_run"), Some("ap-run"), Some("dispatch"))
     );
+    let rec = f.record("a.md");
+    let expected_duration = ap::run::parse_rfc3339(rec["end"].as_str().unwrap())
+        .unwrap()
+        .saturating_sub(ap::run::parse_rfc3339(rec["start"].as_str().unwrap()).unwrap());
     assert_eq!(
         close.1["parameters"],
         json!({"run": object_id("run", "run-1"), "state": "ok", "session": v["session"],
-            "input_tokens": 2, "cache_read_tokens": 9064, "cache_write_tokens": 14047, "output_tokens": 4})
+            "input_tokens": 2, "cache_read_tokens": 9064, "cache_write_tokens": 14047, "output_tokens": 4,
+            "duration_seconds": expected_duration})
     );
     // A stage that moved is one object and the close holds the last account's session.
     let mut f = Fake::new();
@@ -7940,6 +7945,77 @@ fn run_object_r14_an_orphan_is_closed_with_its_record_state() {
     let v = f.close(&json!({"close": "run-a", "store": store})).unwrap();
     assert_eq!(v, json!({"run": "run-a", "closed": false}));
     assert!(f.store().bodies("close_run").is_empty() && f.pauses.is_empty());
+}
+
+// spec: specs/ap/run-object.md#R14
+#[test]
+fn run_object_r14_orphan_close_writes_duration_seconds() {
+    // 1. Orphan with `start` and `end: null` uses close wall-clock time minus start (upper bound).
+    let mut f = Fake::new();
+    let store = f.orphan("o.md", "running");
+    let start_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        - 120;
+    let start_stamp = {
+        // Build a valid UTC RFC 3339 stamp 120s in the past via SystemTime::now() - 120s.
+        let mut g = Fake::new();
+        let (v, _) = g.run(&g.request("stamp.md")).unwrap();
+        let now_secs = ap::run::parse_rfc3339(v["start"].as_str().unwrap()).unwrap();
+        // Use a fixed earlier stamp so wall > start is guaranteed by a wide margin.
+        assert!(now_secs > start_secs || now_secs + 5 >= start_secs);
+        "2026-01-01T00:00:00Z".to_owned()
+    };
+    f.rewrite(|r| {
+        r["start"] = json!(start_stamp);
+        r["end"] = Value::Null;
+    });
+    let rec_read: Value =
+        serde_json::from_slice(&std::fs::read(f.p("o.md.run.json")).unwrap()).unwrap();
+    let before_wall = f
+        .wall()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let v = f.close(&json!({"close": "run-a", "store": store})).unwrap();
+    let after_wall = f
+        .wall()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert_eq!(
+        v,
+        json!({"run": "run-a", "closed": true, "reason": "orphan"})
+    );
+    let rec_start = ap::run::parse_rfc3339(rec_read["start"].as_str().unwrap()).unwrap();
+    let sent = f.store().bodies("close_run")[0]["parameters"]["duration_seconds"]
+        .as_u64()
+        .expect("duration_seconds integer");
+    assert!(
+        sent >= before_wall.saturating_sub(rec_start)
+            && sent <= after_wall.saturating_sub(rec_start),
+        "duration_seconds {sent} not in [{}..={}]",
+        before_wall.saturating_sub(rec_start),
+        after_wall.saturating_sub(rec_start)
+    );
+    // 2. Orphan whose record already holds `start` and `end` uses end minus start.
+    let mut f = Fake::new();
+    let store = f.orphan("o.md", "ok");
+    f.rewrite(|r| {
+        r["start"] = json!("2026-12-09T10:00:00Z");
+        r["end"] = json!("2026-12-09T10:03:45Z");
+    });
+    let rec_read: Value =
+        serde_json::from_slice(&std::fs::read(f.p("o.md.run.json")).unwrap()).unwrap();
+    let expected = ap::run::parse_rfc3339(rec_read["end"].as_str().unwrap())
+        .unwrap()
+        .saturating_sub(ap::run::parse_rfc3339(rec_read["start"].as_str().unwrap()).unwrap());
+    f.close(&json!({"close": "run-a", "store": store})).unwrap();
+    assert_eq!(
+        f.store().bodies("close_run")[0]["parameters"]["duration_seconds"],
+        json!(expected)
+    );
 }
 
 // spec: specs/ap/run-object.md#R14

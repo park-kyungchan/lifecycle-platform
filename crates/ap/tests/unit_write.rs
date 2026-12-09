@@ -2308,3 +2308,71 @@ fn r10_a_check_comparing_the_commits_goes_back_to_the_writer() {
         "{line}"
     );
 }
+
+// spec: specs/ap/run-object.md#R14
+// spec: specs/ap/unit-review.md#R35
+#[test]
+fn leftover_close_run_writes_duration_and_page_look_names_writer_author_run() {
+    let mut f = F::new();
+    let home = f.home();
+    let path = home.join("1.amend.json.run.json");
+    let path_text = path.to_string_lossy().into_owned();
+    std::fs::write(
+        &path,
+        json!({
+            "state": "running",
+            "unit": SCOPE,
+            "session": "s-old",
+            "start": "2026-01-01T00:00:00Z",
+            "end": null,
+            "run_object": {"key": "run-9", "start": "applied", "close": null}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    f.put(
+        "run",
+        "run-9",
+        json!({"status": "running", "record": path_text, "role": "writer"}),
+    );
+    f.alive.insert(SCOPE.into());
+    f.says(&[F::good()]);
+    let before_wall = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (v, _) = f.ok();
+    let after_wall = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert_eq!(v["end"], "accept", "{v}");
+    // 1. Leftover `close_run` carries `duration_seconds` computed from record's `start` to close wall time.
+    let leftover_rec: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let start_secs = ap::run::parse_rfc3339(leftover_rec["start"].as_str().unwrap()).unwrap();
+    let close_run9 = f
+        .bodies("close_run")
+        .into_iter()
+        .find(|b| b["parameters"]["run"]["native_key"] == "run-9")
+        .expect("close_run for run-9");
+    let dur = close_run9["parameters"]["duration_seconds"]
+        .as_u64()
+        .expect("duration_seconds integer");
+    assert!(
+        dur >= before_wall.saturating_sub(start_secs)
+            && dur <= after_wall.saturating_sub(start_secs),
+        "duration_seconds {dur} out of expected range"
+    );
+    // 2. `ap unit write`'s look writes `runtime`, `family`, `author_run` and `author_family`
+    //    from the writer stage's run record (`2.amend.json.run.json`).
+    let writer_rec: Value =
+        serde_json::from_slice(&std::fs::read(home.join("2.amend.json.run.json")).unwrap())
+            .unwrap();
+    let writer_run_key = writer_rec["run_object"]["key"].as_str().unwrap();
+    let writer_family = ap::review::family_of(writer_rec["model"].as_str().unwrap()).unwrap();
+    let start_review = &f.bodies("start_unit_review")[0]["parameters"];
+    assert_eq!(start_review["runtime"], "claude");
+    assert_eq!(start_review["family"], "anthropic");
+    assert_eq!(start_review["author_run"], oid("run", writer_run_key));
+    assert_eq!(start_review["author_family"], writer_family);
+}

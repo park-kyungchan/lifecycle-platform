@@ -1894,7 +1894,9 @@ fn r11_the_start_names_the_page_it_read_and_makes_no_pause() {
             "unit",
             "round",
             "repository",
-            "base"
+            "base",
+            "runtime",
+            "family"
         ])
     );
     let base = git(&f.t.join("clone"), &["rev-parse", "origin/main"]);
@@ -4964,4 +4966,83 @@ fn r34_hard_three_round_review_cap_for_pages_and_plans_with_again_override() {
     assert_eq!(p4["kind"], "plan");
     assert_eq!(p4["verdict"], "accept");
     assert!(prompt_of(&pf, &p4).contains("## Again\n\nDesign updated after feedback\n"));
+}
+
+// spec: specs/ap/unit-review.md#R35
+#[test]
+fn r35_start_writes_runtime_family_and_writer_author_and_close_run_writes_duration() {
+    // 1. Page look without writer records: settled runtime "claude" (absent in policy),
+    //    family "anthropic", author_run/author_family absent.
+    let mut f = F::new();
+    f.ok(&f.req("unit", "u1"));
+    let p = &f.bodies("apply", "start_unit_review")[0]["parameters"];
+    assert_eq!(p["runtime"], "claude");
+    assert_eq!(p["family"], "anthropic");
+    assert!(p.get("author_run").is_none(), "{p}");
+    assert!(p.get("author_family").is_none(), "{p}");
+
+    // 2. Page look with writer records under `writer.directory`: picks last numeric launch with a
+    //    `run_object.key` (skipping a newer record whose `run_object.key` is null).
+    let mut f = F::new();
+    let pages = f.t.join("pages");
+    let u_pages = pages.join("u1");
+    std::fs::create_dir_all(&u_pages).unwrap();
+    let mut pol: Value =
+        serde_json::from_slice(&std::fs::read(f.t.join("policy.json")).unwrap()).unwrap();
+    pol["writer"] = json!({"directory": pages});
+    std::fs::write(f.t.join("policy.json"), pol.to_string()).unwrap();
+    std::fs::write(
+        u_pages.join("1.amend.json.run.json"),
+        json!({"model": "opus", "run_object": {"key": "run-w1"}}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        u_pages.join("2.amend.json.run.json"),
+        json!({"model": "gpt-6.2-sol", "run_object": {"key": "run-w2"}}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        u_pages.join("10.amend.json.run.json"),
+        json!({"model": "gemini-4-neon-high", "run_object": {"key": null}}).to_string(),
+    )
+    .unwrap();
+    f.ok(&f.req("unit", "u1"));
+    let p = &f.bodies("apply", "start_unit_review")[0]["parameters"];
+    assert_eq!(p["runtime"], "claude");
+    assert_eq!(p["family"], "anthropic");
+    assert_eq!(p["author_run"], oid("run", "run-w2"));
+    assert_eq!(p["author_family"], "openai");
+
+    // 3. Plan look carries runtime and family, never author_run/author_family.
+    let mut pf = F::new();
+    plan_fixture(&mut pf);
+    pf.ok(&pf.req("intent", "widgets"));
+    let p = &pf.bodies("apply", "start_unit_review")[0]["parameters"];
+    assert_eq!(p["runtime"], "claude");
+    assert_eq!(p["family"], "anthropic");
+    assert!(p.get("author_run").is_none(), "{p}");
+    assert!(p.get("author_family").is_none(), "{p}");
+
+    // 4. R17 `close_run` writes `duration_seconds` from record start/end (or wall clock if end is null).
+    let mut f = F::new();
+    f.die_after = Some("start_run");
+    let _ = f.refusal(&f.req("unit", "u1"));
+    (f.dead, f.die_after) = (false, None);
+    let key = f.reviews_of("unit", "u1").pop().unwrap().0;
+    let rec_path = f.dir().join(format!("{key}.md.run.json"));
+    let mut rec: Value = serde_json::from_slice(&std::fs::read(&rec_path).unwrap()).unwrap();
+    // F::wall() is EPOCH (2026-11-18T00:00:00Z) + f.clock; advance clock and set start before it.
+    f.tick(240);
+    rec["start"] = json!("2026-11-18T00:01:00Z");
+    rec["end"] = Value::Null;
+    rec["state"] = json!("running");
+    std::fs::write(&rec_path, rec.to_string()).unwrap();
+    let rec_read: Value = serde_json::from_slice(&std::fs::read(&rec_path).unwrap()).unwrap();
+    let wall_secs = EPOCH + f.clock;
+    let expected = wall_secs
+        .saturating_sub(ap::run::parse_rfc3339(rec_read["start"].as_str().unwrap()).unwrap());
+    let (v, _) = f.ok(&ending(&f, "abandon", &key));
+    assert_eq!(v["run_closed"], "applied");
+    let close = f.bodies("apply", "close_run").pop().unwrap();
+    assert_eq!(close["parameters"]["duration_seconds"], json!(expected));
 }
