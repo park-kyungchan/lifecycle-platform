@@ -4,15 +4,15 @@ Start at `map.json` (components, entries, specs, tests) and `README.md`. This re
 
 ## The check
 
-Run from worktree root before pushing; `./check` takes `/var/lib/agent-platform/build.lock` itself (never wrap in `flock`) and builds into worktree `target/`:
+Run through `ap check <worktree>` before pushing (`specs/ap/check.md`); it routes `./check` (or any Cargo command after `--`) to the PC check host when configured and free, else queues on `/var/lib/agent-platform/build.lock` on this host (never run bare `./check` when `ap check` is available, and never wrap `ap check` or `./check` in `flock`):
 
-- `./check python` (~2m): Python checks and `ci/test_*.py` tests (CI job `python`).
-- `./check content`: Python and shell steps, no Rust build (`check: ok (content)`); enough for `content/` or doc edits.
-- `./check lint`: shell steps, `rustfmt`, `clippy` (CI job `lint`).
-- `./check engine`: `engine/` spec trace, `rustfmt`, `clippy`, workspace tests, `test-install-ont.sh` (CI job `engine` on `engine/` edits, or inside `./check` when `engine/` had to be built).
-- `./check test`: Rust tests, rehearsal, engine-backed `run`/`measure`/eval suites, `test-deliver.sh` (CI job `test`).
-- `./check`: full suite (`check: ok`); CI `rust` requires `python`, `lint`, `test`, `engine`.
-- `ap check <worktree> [-- <command>]`: runs `./check` (or one cargo command) on local PC when policy names it and free, else here (`specs/ap/check.md`).
+- `ap check <worktree> --timeout 2700`: full suite (`check: ok`); CI `rust` requires `python`, `lint`, `test`, `engine`.
+- `ap check <worktree> -- ./check content`: Python and shell steps, no Rust build (`check: ok (content)`); enough for `content/` or doc edits.
+- `ap check <worktree> -- ./check python`: Python checks and `ci/test_*.py` tests (CI job `python`).
+- `ap check <worktree> -- ./check lint`: shell steps, `rustfmt`, `clippy` (CI job `lint`).
+- `ap check <worktree> -- ./check engine`: `engine/` spec trace, `rustfmt`, `clippy`, workspace tests, `test-install-ont.sh` (CI job `engine` on `engine/` edits, or inside `./check` when `engine/` had to be built).
+- `ap check <worktree> -- ./check test`: Rust tests, rehearsal, engine-backed `run`/`measure`/eval suites, `test-deliver.sh` (CI job `test`).
+- `ap check <worktree> -- cargo test --locked -p ap --test <suite>`: targeted Cargo check under the same placement and profile.
 
 ## The command `ap`
 

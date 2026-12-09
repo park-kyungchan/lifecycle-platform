@@ -5279,6 +5279,114 @@ fn r33_pc_ont_drift_detects_absent_and_altered_and_skips_offline_or_unconfigured
     f.at(5);
     let v = f.pass();
     assert_eq!((drift_state(&v), opened(&v)), ("ok", vec![]), "{v}");
+
+    // 7. An already-open `drift pc ont` finding is preserved (not falsely closed) when the PC goes
+    //    offline, and closes only when the PC reconnects with a matching digest.
+    let mut f = F::quiet();
+    apcheck_policy(&mut f);
+    f.pc_ssh = Ok((0, format!("{bad_sha}\n")));
+    f.at(5);
+    let v = f.pass();
+    assert_eq!(opened(&v), vec![kd.clone()], "{v}");
+    f.pc_ssh = Ok((255, String::new()));
+    f.at(10);
+    let v = f.pass();
+    assert_eq!(
+        v["closed"],
+        json!([]),
+        "offline PC must not close drift pc ont: {v}"
+    );
+    assert_eq!(f.finding(&kd)["state"], "open");
+    f.pc_ssh = Ok((0, format!("{}\n", sha("ont-binary\n"))));
+    f.at(15);
+    let v = f.pass();
+    assert_eq!(v["closed"], json!([kd]), "{v}");
+}
+
+// spec: specs/ap/watch.md#R7
+// spec: specs/ap/watch.md#R10
+#[test]
+fn r10_delivery_pc_sync_blocked_opens_escalates_preserves_on_unreachable_and_closes() {
+    let mut f = F::quiet();
+
+    // 1. Blocked PC sync (`not_accepted` / `local_attempt_missing_review`) opens an `act` finding.
+    f.deliver.as_mut().unwrap()["pc"] = json!({
+        "host": "pc",
+        "target": "/home/apcheck/.cargo/bin/ont",
+        "from": "1111111111111111111111111111111111111111",
+        "to": "1111111111111111111111111111111111111111",
+        "sha256": null,
+        "install": null,
+        "result": "not_accepted",
+        "code": "local_attempt_missing_review",
+    });
+    f.at(5);
+    let v = f.pass();
+    let kp = k(
+        "delivery",
+        "pc pc not_accepted local_attempt_missing_review",
+    );
+    assert_eq!(opened(&v), vec![kp.clone()], "{v}");
+    let found = f.finding(&kp);
+    assert_eq!(found["severity"], "act");
+    assert!(
+        found["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("code local_attempt_missing_review"),
+        "{found}"
+    );
+
+    // 2. Transient PC offline (`unreachable`) preserves the open finding and does not close it.
+    f.deliver.as_mut().unwrap()["pc"] = json!({
+        "host": "pc",
+        "target": "/home/apcheck/.cargo/bin/ont",
+        "from": null,
+        "to": null,
+        "sha256": null,
+        "install": null,
+        "result": "unreachable",
+        "code": "pc_unreachable",
+    });
+    f.at(35);
+    let v = f.pass();
+    assert_eq!(
+        v["closed"],
+        json!([]),
+        "unreachable must keep pc finding open: {v}"
+    );
+    assert_eq!(f.finding(&kp)["state"], "open");
+
+    // 3. Same blocked PC sync persisting > 60 min escalates to `urgent`.
+    f.deliver.as_mut().unwrap()["pc"] = json!({
+        "host": "pc",
+        "target": "/home/apcheck/.cargo/bin/ont",
+        "from": "1111111111111111111111111111111111111111",
+        "to": "1111111111111111111111111111111111111111",
+        "sha256": null,
+        "install": null,
+        "result": "not_accepted",
+        "code": "local_attempt_missing_review",
+    });
+    f.at(70);
+    let v = f.pass();
+    assert_eq!(v["seen"], json!([kp]), "{v}");
+    assert_eq!(f.finding(&kp)["severity"], "urgent");
+
+    // 4. Sync succeeds (`installed`) -> closes the finding automatically.
+    f.deliver.as_mut().unwrap()["pc"] = json!({
+        "host": "pc",
+        "target": "/home/apcheck/.cargo/bin/ont",
+        "from": "1111111111111111111111111111111111111111",
+        "to": "2222222222222222222222222222222222222222",
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "install": null,
+        "result": "installed",
+        "code": null,
+    });
+    f.at(75);
+    let v = f.pass();
+    assert_eq!(v["closed"], json!([kp]), "{v}");
 }
 
 // spec: specs/ap/watch.md#R25
