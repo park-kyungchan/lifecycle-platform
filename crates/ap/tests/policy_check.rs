@@ -1018,6 +1018,16 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
     assert_eq!(p["reviews"]["model"], json!("opus"));
     assert_eq!(p["reviews"]["effort"], json!("high"));
     assert_eq!(p["reviews"]["account"], json!("/root/.claude"));
+    // A Claude look runs as root in `auto`: `bypassPermissions` is refused there.
+    assert_eq!(p["reviews"]["permission_mode"], json!("auto"));
+    // Verifiers and looks stay cross-family, and opus is a large-tier candidate.
+    assert_eq!(p["routing"]["cross_family"], json!(true));
+    assert!(
+        p["quota_routing"]["tiers"]["large"].as_array().is_some_and(
+            |l| l.contains(&json!({"runtime": "claude", "model": "opus", "effort": "high"}))
+        ),
+        "quota_routing.tiers.large lacks claude/opus"
+    );
     let models = p["reviews"]["models"]
         .as_array()
         .expect("reviews.models is an array");

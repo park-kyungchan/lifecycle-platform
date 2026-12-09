@@ -69,7 +69,7 @@
     "model": "opus",
     "effort": "high",
     "account": "/root/.claude",
-    "permission_mode": "bypassPermissions",
+    "permission_mode": "auto",
     "compact_window": 500000,
     "compact_percent": 90,
     "models": [

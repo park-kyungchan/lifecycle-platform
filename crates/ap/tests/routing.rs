@@ -442,9 +442,20 @@ fn cross_family_refuses_a_verifier_on_its_implementers_runtime() {
     other["verifier"] = json!({"runtime": "agy", "model": "gemini-4-neon-high", "effort": "high"});
     let a = op(&mut f, &["add"], other).unwrap();
     assert_eq!(a["state"], "draft");
-    // A tier below the row is still reported first.
+    // The family test runs right after the effort test, before the map's tests and on a unit without a kind.
     let e = op(&mut f, &["add"], unit("u-low", "schema", HAIKU, HAIKU)).unwrap_err();
-    assert_eq!(e.code, "tier_below_map");
+    assert_eq!(e.code, "verifier_same_family");
+    let e = op(&mut f, &["add"], unit("u-kindless", "", OPUS, OPUS)).unwrap_err();
+    assert_eq!(e.code, "verifier_same_family");
+    // The dispatch pass waits on it by name (R8).
+    let parsed = ap::unit::routing::routing(&json!({"routing": routing.clone()}))
+        .unwrap()
+        .unwrap();
+    let refused = ap::unit::routing::family(&parsed, &unit("u-wait", "", OPUS, OPUS)).unwrap_err();
+    assert_eq!(
+        ap::unit::routing::wait_text(&refused),
+        "verifier same family"
+    );
     // The member is a boolean.
     routing["cross_family"] = json!("yes");
     f.policy(routing);

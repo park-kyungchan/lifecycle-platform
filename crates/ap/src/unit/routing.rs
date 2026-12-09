@@ -285,6 +285,7 @@ pub fn effort(r: &Routing, u: &Value) -> Result<(), Failure> {
 /// bars.
 pub fn judge(r: &Routing, live: &BTreeSet<String>, u: &Value) -> Result<(), Failure> {
     effort(r, u)?;
+    family(r, u)?;
     if !checked(u) {
         return Ok(());
     }
@@ -332,16 +333,21 @@ pub fn judge(r: &Routing, live: &BTreeSet<String>, u: &Value) -> Result<(), Fail
             }
         }
     }
-    // With `cross_family`, the verifier judges another family's work: never the implementer's runtime (R5).
-    let runtime = |field: &str| u[field]["runtime"].as_str().unwrap_or_default().to_owned();
-    if r.cross_family && runtime("verifier") == runtime("implementer") {
-        return Err(fail(
+    Ok(())
+}
+
+/// The family test of R5, right after the effort test and for every unit with both runtimes, a kind or none: with
+/// `cross_family`, a verifier whose runtime is its implementer's is `verifier_same_family`.
+pub fn family(r: &Routing, u: &Value) -> Result<(), Failure> {
+    let runtime = |field: &str| u[field]["runtime"].as_str();
+    match (runtime("implementer"), runtime("verifier")) {
+        (Some(i), Some(v)) if r.cross_family && i == v => Err(fail(
             "verifier_same_family",
             "verifier",
-            json!({"implementer": runtime("implementer")}),
-        ));
+            json!({"implementer": i}),
+        )),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// Whether the policy's `routing.cross_family` is `true` (R1): a look then never runs on the runtime of the work
@@ -375,6 +381,7 @@ pub fn check_unit(s: &mut impl System, store: Option<&str>, u: &Value) -> Result
         return Ok(());
     };
     effort(&r, u)?;
+    family(&r, u)?;
     if !checked(u) {
         return Ok(());
     }

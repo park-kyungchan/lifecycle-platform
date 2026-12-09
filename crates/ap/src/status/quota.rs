@@ -784,10 +784,14 @@ fn select_route(
                 })
                 .collect();
             ok.sort_by(|a, b| b.1.total_cmp(&a.1));
+            // Then the unmeasured accounts, the short ones last.
             let mut accounts: Vec<String> = ok.into_iter().map(|(a, _)| a).collect();
-            for (a, _) in measured {
-                if !accounts.contains(&a) {
-                    accounts.push(a);
+            for (a, _) in measured.iter().filter(|(_, r)| r.is_none()) {
+                accounts.push(a.clone());
+            }
+            for (a, _) in &measured {
+                if !accounts.contains(a) {
+                    accounts.push(a.clone());
                 }
             }
             return SelectedRoute {
@@ -858,8 +862,8 @@ fn select_route(
 
 /// Validate quota routing before reading live bars or probing quota. `implementer_kind` is set only
 /// for a unit's implementer. Its active bars come from the same findings as the dispatch pass.
-/// `avoid` is the runtime of the work a look judges (a unit's implementer, a page's writer): no
-/// candidate of that runtime is selected, so a look stays cross-family (`specs/ap/policy.md` R22).
+/// `avoid` are the runtimes of the work a look judges (a unit's implementers and fixers as they ran, a page's
+/// writers): no candidate of those runtimes is selected, so a look stays cross-family (`specs/ap/policy.md` R22).
 #[allow(
     clippy::too_many_arguments,
     reason = "a route's inputs: the host, the policy, the store, the role, the request and three filters"
@@ -872,7 +876,7 @@ pub(crate) fn select_live_route(
     requested: &SelectedRoute,
     implementer_kind: Option<&str>,
     allowed_models: Option<&[Value]>,
-    avoid: Option<&str>,
+    avoid: &[String],
 ) -> Result<SelectedRoute, Failure> {
     let Some(cfg) = config(policy)? else {
         return Ok(requested.clone());
@@ -898,7 +902,7 @@ pub(crate) fn select_live_route(
         requested,
         allowed_models,
         |candidate| {
-            avoid == Some(candidate.runtime.as_str())
+            avoid.contains(&candidate.runtime)
                 || bars.as_ref().is_some_and(|(kind, keys)| {
                     keys.contains(&routing::bar_key(
                         &candidate.runtime,
@@ -1348,12 +1352,37 @@ mod tests {
         let store = Some("/test/store");
         // Free to choose, the observed Claude account comes first.
         let free = select_live_route(
-            &mut host, &policy, store, "reviewer", &requested, None, None, None,
+            &mut host,
+            &policy,
+            store,
+            "reviewer",
+            &requested,
+            None,
+            None,
+            &[],
         )
         .unwrap();
         assert_eq!(free.accounts, ["/claude-observed", "/claude-static"]);
         // Judging Claude's work, no Claude candidate is selected: with no other above the minimum, the static
         // route stays (and `ap unit` refuses a same-family pair before a run, `specs/ap/routing.md` R5).
+        // A short account goes after an unmeasured one: /claude-static has no measurement.
+        let mut short_policy = policy.clone();
+        short_policy["quota_routing"]["min_remaining_percent"] = json!(90);
+        let kept = select_live_route(
+            &mut host,
+            &short_policy,
+            store,
+            "reviewer",
+            &SelectedRoute {
+                accounts: vec!["/claude-observed".into(), "/claude-static".into()],
+                ..requested.clone()
+            },
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(kept.accounts, ["/claude-static", "/claude-observed"]);
         let avoided = select_live_route(
             &mut host,
             &policy,
@@ -1362,7 +1391,7 @@ mod tests {
             &requested,
             None,
             None,
-            Some("claude"),
+            &["claude".to_owned()],
         )
         .unwrap();
         assert_eq!(avoided, requested);
@@ -1389,14 +1418,28 @@ mod tests {
         let mut invalid = policy.clone();
         invalid["quota_routing"]["min_remaining_percent"] = json!(101);
         let err = select_live_route(
-            &mut host, &invalid, store, "writer", &requested, None, None, None,
+            &mut host,
+            &invalid,
+            store,
+            "writer",
+            &requested,
+            None,
+            None,
+            &[],
         )
         .unwrap_err();
         assert_eq!((err.code, err.field.as_str()), ("policy_invalid", "policy"));
         assert_eq!(host.reads, 0);
 
         let selected = select_live_route(
-            &mut host, &policy, store, "writer", &requested, None, None, None,
+            &mut host,
+            &policy,
+            store,
+            "writer",
+            &requested,
+            None,
+            None,
+            &[],
         )
         .unwrap();
         assert_eq!(selected.accounts, ["/claude-observed", "/claude-static"]);
@@ -1405,7 +1448,14 @@ mod tests {
         host.available = false;
         host.reads = 0;
         let selected = select_live_route(
-            &mut host, &policy, store, "writer", &requested, None, None, None,
+            &mut host,
+            &policy,
+            store,
+            "writer",
+            &requested,
+            None,
+            None,
+            &[],
         )
         .unwrap();
         assert_eq!(selected, requested);
@@ -1413,7 +1463,14 @@ mod tests {
 
         policy.as_object_mut().unwrap().remove("quota_routing");
         let selected = select_live_route(
-            &mut host, &policy, store, "writer", &requested, None, None, None,
+            &mut host,
+            &policy,
+            store,
+            "writer",
+            &requested,
+            None,
+            None,
+            &[],
         )
         .unwrap();
         assert_eq!(selected, requested);

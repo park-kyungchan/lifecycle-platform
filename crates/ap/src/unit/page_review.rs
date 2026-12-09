@@ -412,7 +412,44 @@ fn mapped(policy: &Value, runtime: &str, model: &str) -> Result<Option<Vec<Strin
     Ok(Some(paths))
 }
 
-/// Reflect a changed quota route in the stage. A move to AGY or Codex needs its permission mode.
+/// The runtimes a page look must not run on, with `routing.cross_family` (`specs/ap/policy.md` R22): the policy's
+/// writer tiers and every writer stage of the page as it ran (`<writer.directory>/<unit>/<n>.amend.json.run.json`,
+/// a quota route may have moved it). None for a plan look or without the member.
+fn writer_runtimes(policy: &Value, look: &Look) -> Vec<String> {
+    let mut list: Vec<String> = vec![];
+    if !look.page || !crate::unit::routing::cross_family(policy) {
+        return list;
+    }
+    let mut add = |r: Option<&str>| {
+        if let Some(r) = r
+            && !list.iter().any(|x| x == r)
+        {
+            list.push(r.to_owned());
+        }
+    };
+    let w = &policy["writer"];
+    add(Some(w["runtime"].as_str().unwrap_or("claude")));
+    add(w.pointer("/small/runtime").and_then(Value::as_str));
+    add(w.pointer("/large/runtime").and_then(Value::as_str));
+    let dir = w["directory"]
+        .as_str()
+        .unwrap_or("/var/lib/agent-platform/pages");
+    let home = Path::new(dir).join(look.key);
+    for e in std::fs::read_dir(&home).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name
+            .strip_suffix(".amend.json.run.json")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+        {
+            let rec = json_file(&e.path().to_string_lossy());
+            add(rec.as_ref().and_then(|r| r["runtime"].as_str()));
+        }
+    }
+    list
+}
+
+/// Reflect a changed quota route in the stage. A move to AGY or Codex needs its permission mode; a move to Claude
+/// runs in `auto` (`--dangerously-skip-permissions` is refused as root).
 fn apply_route(
     stage: &mut Map<String, Value>,
     requested: &SelectedRoute,
@@ -425,9 +462,13 @@ fn apply_route(
     stage.insert("model".into(), json!(selected.model));
     stage.insert("effort".into(), json!(selected.effort));
     stage.insert("account".into(), json!(selected.accounts[0]));
-    if selected.runtime != requested.runtime && matches!(selected.runtime.as_str(), "agy" | "codex")
-    {
-        stage.insert("permission_mode".into(), json!("bypassPermissions"));
+    if selected.runtime != requested.runtime {
+        let mode = if selected.runtime == "claude" {
+            "auto"
+        } else {
+            "bypassPermissions"
+        };
+        stage.insert("permission_mode".into(), json!(mode));
     }
     if selected.runtime == "claude" && selected.accounts.len() > 1 {
         stage.insert("next_accounts".into(), json!(&selected.accounts[1..]));
@@ -632,6 +673,10 @@ fn inherit_route(stage: &mut Map<String, Value>, record: &Value) {
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a look's route: the host, the store, the policy, its defaults, the request, a resume and two filters"
+)]
 fn reviewer_stage(
     s: &mut impl System,
     store: Option<&str>,
@@ -640,6 +685,7 @@ fn reviewer_stage(
     reviewer: &Map<String, Value>,
     resumed_rec: Option<&Value>,
     allowed_models: Option<&[Value]>,
+    avoid: &[String],
 ) -> Result<Map<String, Value>, Failure> {
     // The look's runtime is settled before any default is read (R4, R8): the resumed record's, else
     // the request's, else the policy's, else Claude. A default bound to a runtime (the model, the
@@ -735,13 +781,7 @@ fn reviewer_stage(
             &requested,
             None,
             allowed_models,
-            // With `routing.cross_family`, a look never lands on the writer's runtime (`specs/ap/policy.md` R22).
-            crate::unit::routing::cross_family(policy).then(|| {
-                policy
-                    .pointer("/writer/runtime")
-                    .and_then(Value::as_str)
-                    .unwrap_or("claude")
-            }),
+            avoid,
         )?;
         apply_route(&mut stage, &requested, &selected);
     }
@@ -812,6 +852,7 @@ fn look_at(
         .map(Vec::as_slice);
     let found = |k: &str| list.iter().find(|(key, _)| key == k).map(|(_, v)| v);
     let text_of = |v: &Value, k: &str| v[k].as_str().filter(|t| !t.is_empty()).map(str::to_owned);
+    let avoid = writer_runtimes(&policy, look);
     let mut fresh_stage = None;
     let chosen;
     let (resume, earlier_keys) = match new.history {
@@ -832,6 +873,7 @@ fn look_at(
                 &new.reviewer,
                 None,
                 allowed_models,
+                &avoid,
             )?;
             let can_resume = stage["runtime"] != "codex"
                 && found(key)
@@ -902,6 +944,7 @@ fn look_at(
             &new.reviewer,
             resumed_rec.as_ref(),
             allowed_models,
+            &avoid,
         )?,
     };
     let model = stage["model"].as_str().unwrap_or_default().to_owned();
@@ -1731,6 +1774,46 @@ fn plan(
 
 #[cfg(test)]
 mod tests {
+    // spec: specs/ap/policy.md#R22
+    #[test]
+    fn a_page_look_avoids_every_writer_runtime_as_it_ran() {
+        let dir = std::env::temp_dir().join(format!("ap-writer-runtimes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("u1")).unwrap();
+        std::fs::write(
+            dir.join("u1/1.amend.json.run.json"),
+            r#"{"runtime":"codex"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("u1/x.amend.json.run.json"),
+            r#"{"runtime":"other"}"#,
+        )
+        .unwrap();
+        let mut policy = serde_json::json!({"routing": {"cross_family": true},
+            "writer": {"runtime": "agy", "large": {"runtime": "agy"}, "directory": dir.to_string_lossy()}});
+        let look = |page| super::Look {
+            store: None,
+            rid: "r",
+            actor: crate::store::Actor {
+                agent: "a",
+                session: "s",
+                role: "lead",
+            },
+            page,
+            key: "u1",
+            dir: dir.clone(),
+        };
+        assert_eq!(
+            super::writer_runtimes(&policy, &look(true)),
+            ["agy", "codex"]
+        );
+        // A plan look, or no cross_family: nothing avoided.
+        assert!(super::writer_runtimes(&policy, &look(false)).is_empty());
+        policy["routing"]["cross_family"] = serde_json::json!(false);
+        assert!(super::writer_runtimes(&policy, &look(true)).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use super::*;
 
     // spec: specs/ap/unit-review.md#R4
