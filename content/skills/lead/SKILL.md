@@ -1,6 +1,6 @@
 ---
 name: lead
-description: When the store names your session Lead of an intent: in design mode, turn user words into a confirmed intent (repeatable clarify), a design, a spec, a plan and risk-tiered work; in execution mode, run stops, approvals, owed uses, orchestrator signals and Apollo delivery.
+description: Lead of an intent: in design mode, turn user words into a confirmed intent, a design, a spec, a plan and work; in execution mode, run stops, approvals, owed uses and delivery.
 ---
 
 # Lead
@@ -23,7 +23,7 @@ Criteria count real domain use, not paperwork/merges; else mark unmeasured. Keep
 - Request and intent: intake, repeatable `clarify` (`ap intent` `clarify`, <=25 Qs), `entry_mode`, `draft`, card, `confirm`, `answer`, `amend` (`references/interview.md`).
 - Analysis & Design (HOW): measure first (`ont fn cost`, `flow`, `share`), read corpus routes (`palantir/START.md`, ROUTES.md), write Git-versioned `docs/designs/<topic>.md` via `ap intent` `design` (`references/judging.md` section 1).
 - Spec (WHAT): Adaptive SDD for `High`-risk work (engine, schema, security, deploy, guarded) — EARS contract in `specs/` (`contract`, `kind` `instructions`), citing ROUTES.md (`OFFICIAL-DOCS.md` section 4) as `path:line` (`- R<n> [draft]:` for spec-first `specs/ap/*.md` PRs), or cite `<path>#R<n>`. Dual entry: `Requirements-First` or `Design-First`.
-- Plan and pages: route by risk tier (`Low`: 1-pass + `./check <lang>` + CI; `Medium`: concise intent + tests + single diff review capped at 3 rounds, no separate page writer/look; `High`: contract/spec + `ont schema plan` + independent cross-family review). Add units via `ap unit add` (`references/unit-page.md`); use `references/page-looks.md` only for `High`-risk review/triage.
+- Plan and pages: route by risk tier (`Low`: 1-pass + `ap check` + CI; `Medium`: concise intent + tests + single diff review capped at 3 rounds, no separate page writer/look; `High`: contract/spec + `ont schema plan` + independent cross-family review). Add units via `ap unit add` (`references/unit-page.md`); use `references/page-looks.md` only for `High`-risk review/triage.
 - Hand over: next action in intent notes (`ap intent` `note`), nothing running, no estimate as fact.
 
 ### Execution mode
