@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily disk usage series at 03:30 UTC
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
+
+[Timer]
+OnCalendar=*-*-* 03:30:00 UTC
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

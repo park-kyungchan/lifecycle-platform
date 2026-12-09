@@ -1,0 +1,595 @@
+#!/usr/bin/env python3
+"""Offline unit tests for:
+- scripts/restore-drill.sh (monthly backup restore drill with fake rclone, fake gcloud, fake ont,
+  and a real throwaway gpg key; no network)
+- scripts/ap-disk-series (daily disk usage series with bounded du -x and df -B1)
+- deploy/ap-restore-drill.{service,timer}, deploy/ap-disk-series.{service,timer}, and deploy/README.md
+"""
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DRILL_SCRIPT = REPO_ROOT / "scripts" / "restore-drill.sh"
+DISK_SCRIPT = REPO_ROOT / "scripts" / "ap-disk-series"
+DEPLOY_DIR = REPO_ROOT / "deploy"
+DEPLOY_README = DEPLOY_DIR / "README.md"
+
+KEY_FINGERPRINT = "D65227C97FD4CD808899A871F4D5746C67C55FDA"
+SECRET_NAME = "vps-store-backup-key-2026-12"
+PROJECT_ID = "project-7a7ef156-6ea9-43dd-a46"
+
+
+def write_exec(path: Path, content: str) -> None:
+    path.write_text(content, encoding="utf-8")
+    os.chmod(path, 0o755)
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def make_work_db(path: Path, heads: int = 3, history: int = 5, action_log: int = 4) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(path))
+    try:
+        con.execute("CREATE TABLE heads (id INTEGER PRIMARY KEY, val TEXT)")
+        con.execute("CREATE TABLE history (id INTEGER PRIMARY KEY, val TEXT)")
+        con.execute("CREATE TABLE action_log (id INTEGER PRIMARY KEY, val TEXT)")
+        con.executemany("INSERT INTO heads(val) VALUES (?)", [(f"h{i}",) for i in range(heads)])
+        con.executemany("INSERT INTO history(val) VALUES (?)", [(f"r{i}",) for i in range(history)])
+        con.executemany("INSERT INTO action_log(val) VALUES (?)", [(f"a{i}",) for i in range(action_log)])
+        con.commit()
+    finally:
+        con.close()
+
+
+class TestRestoreDrill(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.gpg_bin = shutil.which("gpg")
+        if not cls.gpg_bin:
+            raise unittest.SkipTest("gpg not available on PATH")
+        # Short path under /tmp so gpg-agent's Unix socket stays well within sun_path (108 bytes).
+        cls.gpg_home = Path(tempfile.mkdtemp(prefix="drlgpg.", dir="/tmp"))
+        os.chmod(cls.gpg_home, 0o700)
+        base_cmd = [
+            cls.gpg_bin,
+            "--homedir",
+            str(cls.gpg_home),
+            "--batch",
+            "--no-tty",
+            "--pinentry-mode",
+            "loopback",
+            "--passphrase",
+            "",
+        ]
+        gen = subprocess.run(
+            base_cmd + ["--quick-generate-key", "drill-test@example.invalid", "default", "default", "never"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if gen.returncode != 0:
+            raise RuntimeError(f"failed to generate throwaway gpg key: {gen.stderr}")
+        pub = subprocess.run(base_cmd + ["--armor", "--export"], capture_output=True, check=True)
+        sec = subprocess.run(base_cmd + ["--armor", "--export-secret-keys"], capture_output=True, check=True)
+        cls.pub_asc = cls.gpg_home / "recipient.asc"
+        cls.sec_asc = cls.gpg_home / "secret.asc"
+        cls.pub_asc.write_bytes(pub.stdout)
+        cls.sec_asc.write_bytes(sec.stdout)
+        os.chmod(cls.sec_asc, 0o600)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if getattr(cls, "gpg_home", None) and cls.gpg_home.exists():
+            subprocess.run(
+                ["gpgconf", "--homedir", str(cls.gpg_home), "--kill", "all"],
+                capture_output=True,
+                check=False,
+            )
+            shutil.rmtree(cls.gpg_home, ignore_errors=True)
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="test-restore-drill-"))
+        self.fake_bin = self.tmp / "bin"
+        self.fake_bin.mkdir()
+        self.remote_dir = self.tmp / "remote" / "r" / "enc"
+        self.remote_dir.mkdir(parents=True)
+        self.store_dir = self.tmp / "store"
+        self.store_dir.mkdir()
+        self.calls_log = self.tmp / "calls.log"
+        self.ont_body_log = self.tmp / "ont_body.json"
+        self.ont_env_log = self.tmp / "ont_env.txt"
+        self.cfg_path = self.tmp / "backup.json"
+        self.cfg_path.write_text(
+            json.dumps({"store": str(self.store_dir), "remote": "r:enc"}),
+            encoding="utf-8",
+        )
+
+        # Fake rclone serving r:enc from self.remote_dir and printing decoy secrets to test suppression.
+        write_exec(
+            self.fake_bin / "rclone",
+            """#!/usr/bin/env bash
+set -euo pipefail
+verb=$1
+echo "rclone $*" >> "$TEST_CALLS_LOG"
+dir() { printf '%s/remote/%s' "$TEST_TMP" "${1/:/\\/}"; }
+case "$verb" in
+  lsf)
+    [ -z "${FAKE_RCLONE_FAIL_LSF:-}" ] || { echo "DECOY_RCLONE_SECRET" >&2; exit 1; }
+    ls -1 "$(dir "$2")"
+    ;;
+  copyto)
+    echo "DECOY_RCLONE_SECRET"
+    echo "DECOY_RCLONE_SECRET" >&2
+    [ -z "${FAKE_RCLONE_FAIL_COPY:-}" ] || exit 1
+    src=$(dir "${2%/*}")/${2##*/}
+    cp "$src" "$3"
+    ;;
+  *)
+    exit 9
+    ;;
+esac
+""",
+        )
+
+        # Fake gcloud returning the throwaway armored secret key from self.sec_asc.
+        write_exec(
+            self.fake_bin / "gcloud",
+            """#!/usr/bin/env bash
+set -euo pipefail
+echo "gcloud $*" >> "$TEST_CALLS_LOG"
+echo "DECOY_GCLOUD_TOKEN" >&2
+[ -z "${FAKE_GCLOUD_FAIL:-}" ] || exit 1
+[ "$1" = "secrets" ] && [ "$2" = "versions" ] && [ "$3" = "access" ] && [ "$4" = "latest" ] || exit 9
+cat "$TEST_SECRET_KEY_FILE"
+""",
+        )
+
+        # Fake ont recording stdin JSON and env vars.
+        write_exec(
+            self.fake_bin / "ont",
+            """#!/usr/bin/env bash
+set -euo pipefail
+echo "ont $*" >> "$TEST_CALLS_LOG"
+printf 'ONT_ROLE=%s\nONT_AGENT=%s\n' "${ONT_ROLE:-}" "${ONT_AGENT:-}" > "$TEST_ONT_ENV_LOG"
+cat > "$TEST_ONT_BODY_LOG"
+if [ -n "${FAKE_ONT_FAIL:-}" ]; then
+  echo '{"status":"refused","code":"not_granted"}'
+  exit 1
+fi
+echo '{"status":"ok","result":{"outcome":"applied"}}'
+""",
+        )
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def encrypt_to_remote(self, plain: Path, remote_name: str) -> Path:
+        dst = self.remote_dir / remote_name
+        env = dict(os.environ)
+        env["GNUPGHOME"] = str(self.gpg_home)
+        subprocess.run(
+            [
+                self.gpg_bin,
+                "--batch",
+                "--no-tty",
+                "--quiet",
+                "--encrypt",
+                "--recipient-file",
+                str(self.pub_asc),
+                "--output",
+                str(dst),
+                "--",
+                str(plain),
+            ],
+            env=env,
+            check=True,
+            capture_output=True,
+        )
+        return dst
+
+    def run_drill(self, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+        env = dict(os.environ)
+        env["PATH"] = f"{self.fake_bin}:{env.get('PATH', '')}"
+        env["AP_BACKUP_CONFIG"] = str(self.cfg_path)
+        env["ONT_ROLE"] = "measure"
+        env["TEST_TMP"] = str(self.tmp)
+        env["TEST_CALLS_LOG"] = str(self.calls_log)
+        env["TEST_SECRET_KEY_FILE"] = str(self.sec_asc)
+        env["TEST_ONT_BODY_LOG"] = str(self.ont_body_log)
+        env["TEST_ONT_ENV_LOG"] = str(self.ont_env_log)
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            ["bash", str(DRILL_SCRIPT)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+
+    def shm_drill_dirs(self) -> set[str]:
+        return {p.name for p in Path("/dev/shm").glob("ap-restore-drill.*")}
+
+    def test_happy_path_with_matching_local_backup(self) -> None:
+        old_db = self.tmp / "old.sqlite"
+        make_work_db(old_db, heads=1, history=1, action_log=1)
+        old_sha = sha256_file(old_db)
+        self.encrypt_to_remote(old_db, f"work-20261208T010000Z-{old_sha[:12]}.sqlite.gpg")
+        (self.remote_dir / "notes.txt").write_text("ignore me\n", encoding="utf-8")
+
+        new_db = self.tmp / "new.sqlite"
+        make_work_db(new_db, heads=3, history=5, action_log=4)
+        new_sha = sha256_file(new_db)
+        newest_name = f"work-20261209T020000Z-{new_sha[:12]}.sqlite.gpg"
+        self.encrypt_to_remote(new_db, newest_name)
+
+        local_backup = self.store_dir / "backup" / "work-20261209T020000Z.sqlite"
+        local_backup.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(new_db, local_backup)
+
+        before_shm = self.shm_drill_dirs()
+        proc = self.run_drill()
+        after_shm = self.shm_drill_dirs()
+
+        self.assertEqual(proc.returncode, 0, msg=f"out={proc.stdout} err={proc.stderr}")
+        self.assertEqual(after_shm - before_shm, set(), "ephemeral /dev/shm dir must be removed on exit")
+        self.assertNotIn("DECOY_RCLONE_SECRET", proc.stdout + proc.stderr)
+        self.assertNotIn("DECOY_GCLOUD_TOKEN", proc.stdout + proc.stderr)
+        self.assertNotIn("BEGIN PGP PRIVATE KEY BLOCK", proc.stdout + proc.stderr)
+
+        summary = json.loads(proc.stdout.strip())
+        self.assertEqual(summary["status"], "ok")
+        self.assertIsNone(summary["code"])
+        self.assertEqual(summary["remote_file"], newest_name)
+        self.assertEqual(summary["sha256_prefix"], new_sha[:12])
+        self.assertEqual(summary["integrity"], "ok")
+        self.assertEqual(summary["counts"], {"heads": 3, "history": 5, "action_log": 4})
+        self.assertEqual(summary["local_backup"], "work-20261209T020000Z.sqlite")
+        self.assertTrue(summary["local_sha_match"])
+        self.assertEqual(summary["local_counts"], {"heads": 3, "history": 5, "action_log": 4})
+        self.assertTrue(summary["eval_run_recorded"])
+
+        ont_body = json.loads(self.ont_body_log.read_text(encoding="utf-8"))
+        self.assertEqual(ont_body["action_type"], "record_eval_run")
+        self.assertEqual(ont_body["role"], "measure")
+        self.assertEqual(ont_body["parameters"]["suite"], "backup-restore-drill")
+        self.assertEqual(ont_body["parameters"]["effort"], "deterministic")
+        self.assertEqual(ont_body["parameters"]["passed"], 1)
+        self.assertEqual(ont_body["parameters"]["failed"], 0)
+        self.assertEqual(ont_body["parameters"]["stopped"], 0)
+        self.assertEqual(ont_body["parameters"]["score_bps"], 10000)
+        self.assertEqual(ont_body["parameters"]["cost_usd_micros"], 0)
+        # ONT_ROLE and ONT_AGENT are stripped from ont subprocess env so body role governs.
+        self.assertEqual(self.ont_env_log.read_text(encoding="utf-8"), "ONT_ROLE=\nONT_AGENT=\n")
+        calls = self.calls_log.read_text(encoding="utf-8")
+        self.assertIn(f"--secret {SECRET_NAME} --project {PROJECT_ID}", calls)
+
+    def test_happy_path_without_local_backup(self) -> None:
+        db = self.tmp / "only-remote.sqlite"
+        make_work_db(db, heads=2, history=2, action_log=2)
+        sha = sha256_file(db)
+        self.encrypt_to_remote(db, f"work-20261209T030000Z-{sha[:12]}.sqlite.gpg")
+
+        proc = self.run_drill()
+        self.assertEqual(proc.returncode, 0, msg=f"out={proc.stdout} err={proc.stderr}")
+        summary = json.loads(proc.stdout.strip())
+        self.assertEqual(summary["status"], "ok")
+        self.assertIsNone(summary["local_backup"])
+        self.assertIsNone(summary["local_sha_match"])
+        self.assertEqual(summary["counts"], {"heads": 2, "history": 2, "action_log": 2})
+        self.assertTrue(summary["eval_run_recorded"])
+
+    def test_sha_prefix_mismatch_fails_records_and_cleans_shm(self) -> None:
+        db = self.tmp / "bad-prefix.sqlite"
+        make_work_db(db)
+        self.encrypt_to_remote(db, "work-20261209T030000Z-000000000000.sqlite.gpg")
+
+        before_shm = self.shm_drill_dirs()
+        proc = self.run_drill()
+        after_shm = self.shm_drill_dirs()
+
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(after_shm - before_shm, set())
+        summary = json.loads(proc.stdout.strip())
+        self.assertEqual(summary["status"], "failed")
+        self.assertEqual(summary["code"], "sha_prefix_mismatch")
+        self.assertTrue(summary["eval_run_recorded"])
+
+        ont_body = json.loads(self.ont_body_log.read_text(encoding="utf-8"))
+        self.assertEqual(ont_body["parameters"]["passed"], 0)
+        self.assertEqual(ont_body["parameters"]["failed"], 1)
+        self.assertEqual(ont_body["parameters"]["score_bps"], 0)
+
+    def test_corrupt_sqlite_fails_and_cleans_shm(self) -> None:
+        bad = self.tmp / "corrupt.sqlite"
+        bad.write_bytes(b"not a valid sqlite database at all")
+        sha = sha256_file(bad)
+        self.encrypt_to_remote(bad, f"work-20261209T030000Z-{sha[:12]}.sqlite.gpg")
+
+        before_shm = self.shm_drill_dirs()
+        proc = self.run_drill()
+        after_shm = self.shm_drill_dirs()
+
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(after_shm - before_shm, set())
+        summary = json.loads(proc.stdout.strip())
+        self.assertEqual(summary["status"], "failed")
+        self.assertIn(summary["code"], ("sqlite_inspect_failed", "integrity_failed"))
+        self.assertTrue(summary["eval_run_recorded"])
+
+    def test_gcloud_failure_exits_nonzero_and_cleans_shm(self) -> None:
+        db = self.tmp / "ok.sqlite"
+        make_work_db(db)
+        sha = sha256_file(db)
+        self.encrypt_to_remote(db, f"work-20261209T030000Z-{sha[:12]}.sqlite.gpg")
+
+        before_shm = self.shm_drill_dirs()
+        proc = self.run_drill({"FAKE_GCLOUD_FAIL": "1"})
+        after_shm = self.shm_drill_dirs()
+
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(after_shm - before_shm, set())
+        summary = json.loads(proc.stdout.strip())
+        self.assertEqual(summary["status"], "failed")
+        self.assertEqual(summary["code"], "key_import_failed")
+        self.assertTrue(summary["eval_run_recorded"])
+
+    def test_ont_record_failure_exits_nonzero(self) -> None:
+        db = self.tmp / "ok.sqlite"
+        make_work_db(db)
+        sha = sha256_file(db)
+        self.encrypt_to_remote(db, f"work-20261209T030000Z-{sha[:12]}.sqlite.gpg")
+
+        proc = self.run_drill({"FAKE_ONT_FAIL": "1"})
+        self.assertNotEqual(proc.returncode, 0)
+        summary = json.loads(proc.stdout.strip())
+        self.assertEqual(summary["status"], "failed")
+        self.assertEqual(summary["code"], "record_eval_failed")
+        self.assertFalse(summary["eval_run_recorded"])
+
+    def test_missing_remote_in_config_refuses_exit_2(self) -> None:
+        self.cfg_path.write_text(json.dumps({"store": str(self.store_dir)}), encoding="utf-8")
+        proc = self.run_drill()
+        self.assertEqual(proc.returncode, 2)
+
+
+class TestDiskSeries(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="test-disk-series-"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_appends_jsonl_with_fs_and_top_five_dirs(self) -> None:
+        roots = []
+        # Create 3 roots holding 7 subdirectories of distinct sizes, plus 1 absent root.
+        sizes = {
+            ("r1", "alpha"): 4096 * 12,
+            ("r1", "beta"): 4096 * 3,
+            ("r2", "gamma"): 4096 * 20,
+            ("r2", "delta"): 4096 * 8,
+            ("r2", "epsilon"): 4096 * 1,
+            ("r3", "zeta"): 4096 * 15,
+            ("r3", "eta"): 4096 * 6,
+        }
+        for rname in ("r1", "r2", "r3"):
+            rdir = self.tmp / rname
+            rdir.mkdir()
+            roots.append(str(rdir))
+        for (rname, sub), nbytes in sizes.items():
+            sub_dir = self.tmp / rname / sub
+            sub_dir.mkdir(parents=True)
+            (sub_dir / "blob.bin").write_bytes(b"x" * nbytes)
+        absent_root = str(self.tmp / "does-not-exist")
+        roots.append(absent_root)
+
+        out_path = self.tmp / "measure" / "disk.jsonl"
+        cmd = [
+            sys.executable,
+            "-I",
+            "-B",
+            str(DISK_SCRIPT),
+            "--output",
+            str(out_path),
+            "--fs",
+            str(self.tmp),
+            "--top",
+            "5",
+            "--timeout",
+            "30",
+        ]
+        for r in roots:
+            cmd += ["--root", r]
+
+        p1 = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        self.assertEqual(p1.returncode, 0, msg=f"out={p1.stdout} err={p1.stderr}")
+        self.assertTrue(out_path.is_file())
+        self.assertEqual(stat.S_IMODE(out_path.stat().st_mode), 0o644)
+
+        lines = out_path.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 1)
+        rec = json.loads(lines[0])
+        self.assertRegex(rec["at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+        self.assertEqual(rec["fs"]["mount"], str(self.tmp))
+        self.assertGreater(rec["fs"]["size_bytes"], 0)
+        self.assertGreaterEqual(rec["fs"]["used_bytes"], 0)
+        self.assertGreaterEqual(rec["fs"]["free_bytes"], 0)
+        self.assertEqual(rec["measurement_failed"], [])
+        self.assertEqual(rec["roots"][absent_root], {"status": "absent", "bytes": 0})
+        self.assertEqual(len(rec["top_dirs"]), 5)
+
+        # Verify descending byte order and that the 5 largest subdirectories won.
+        top_bytes = [d["bytes"] for d in rec["top_dirs"]]
+        self.assertEqual(top_bytes, sorted(top_bytes, reverse=True))
+        top_names = [Path(d["path"]).name for d in rec["top_dirs"]]
+        self.assertEqual(top_names, ["gamma", "zeta", "alpha", "delta", "eta"])
+
+        # Second run appends a second line without altering the first.
+        p2 = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        self.assertEqual(p2.returncode, 0)
+        lines2 = out_path.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines2), 2)
+        self.assertEqual(lines2[0], lines[0])
+
+    def test_du_invokes_bounded_nice_ionice_timeout_and_du_x(self) -> None:
+        fake_bin = self.tmp / "bin"
+        fake_bin.mkdir()
+        log_path = self.tmp / "cmd.log"
+        target_root = self.tmp / "root_a"
+        (target_root / "sub1").mkdir(parents=True)
+
+        # Wrapper scripts for nice, ionice, timeout, du, df that log invocation and pass through.
+        for tool in ("nice", "ionice", "timeout"):
+            real = shutil.which(tool)
+            if not real:
+                continue
+            write_exec(
+                fake_bin / tool,
+                f"""#!/usr/bin/env bash
+echo "{tool} $*" >> "$TEST_CMD_LOG"
+exec "{real}" "$@"
+""",
+            )
+        real_du = shutil.which("du")
+        write_exec(
+            fake_bin / "du",
+            f"""#!/usr/bin/env bash
+echo "du $*" >> "$TEST_CMD_LOG"
+exec "{real_du}" "$@"
+""",
+        )
+
+        env = dict(os.environ)
+        env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+        env["TEST_CMD_LOG"] = str(log_path)
+        out_path = self.tmp / "disk.jsonl"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(DISK_SCRIPT),
+                "--output",
+                str(out_path),
+                "--fs",
+                str(self.tmp),
+                "--root",
+                str(target_root),
+                "--timeout",
+                "12",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"out={proc.stdout} err={proc.stderr}")
+        logged = log_path.read_text(encoding="utf-8")
+        self.assertIn("nice -n 19", logged)
+        self.assertIn("ionice -c 3", logged)
+        self.assertIn("timeout 12", logged)
+        self.assertIn("du -x -B1 --max-depth=1", logged)
+
+    def test_du_timeout_records_measurement_failure_and_exits_1(self) -> None:
+        fake_bin = self.tmp / "bin"
+        fake_bin.mkdir()
+        target_root = self.tmp / "slow_root"
+        target_root.mkdir()
+        # Fake timeout returns 124 for du, passes through for df.
+        real_timeout = shutil.which("timeout")
+        write_exec(
+            fake_bin / "timeout",
+            f"""#!/usr/bin/env bash
+for a in "$@"; do
+  case "$a" in */du|du) exit 124 ;; esac
+done
+exec "{real_timeout}" "$@"
+""",
+        )
+        env = dict(os.environ)
+        env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+        out_path = self.tmp / "disk.jsonl"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(DISK_SCRIPT),
+                "--output",
+                str(out_path),
+                "--fs",
+                str(self.tmp),
+                "--root",
+                str(target_root),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 1)
+        rec = json.loads(out_path.read_text(encoding="utf-8").strip())
+        self.assertEqual(rec["roots"][str(target_root)], {"status": "timeout", "bytes": None})
+        self.assertEqual(rec["measurement_failed"], [{"target": str(target_root), "cause": "timeout"}])
+
+
+class TestDeployUnitsAndDocs(unittest.TestCase):
+    def test_restore_drill_units_contract(self) -> None:
+        svc = (DEPLOY_DIR / "ap-restore-drill.service").read_text(encoding="utf-8")
+        tmr = (DEPLOY_DIR / "ap-restore-drill.timer").read_text(encoding="utf-8")
+        self.assertIn("ExecStart=/bin/bash /root/workspace/platforms/lifecycle-platform/scripts/restore-drill.sh", svc)
+        self.assertIn("Environment=ONT_ROLE=measure", svc)
+        self.assertIn("UMask=0077", svc)
+        self.assertNotIn("SuccessExitStatus=", svc)
+        self.assertIn("Persistent=true", tmr)
+        self.assertRegex(tmr, r"(?m)^RandomizedDelaySec=.+$")
+        self.assertIn("OnCalendar=*-*-01 04:00:00 UTC", tmr)
+
+    def test_disk_series_units_contract(self) -> None:
+        svc = (DEPLOY_DIR / "ap-disk-series.service").read_text(encoding="utf-8")
+        tmr = (DEPLOY_DIR / "ap-disk-series.timer").read_text(encoding="utf-8")
+        self.assertIn(
+            "ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-disk-series --output /var/lib/agent-platform/measure/disk.jsonl",
+            svc,
+        )
+        self.assertNotIn("Environment=ONT_ROLE=", svc)
+        self.assertIn("Persistent=true", tmr)
+        self.assertIn("OnCalendar=*-*-* 03:30:00 UTC", tmr)
+
+    def test_deploy_readme_documents_backup_key_and_five_line_restore(self) -> None:
+        text = DEPLOY_README.read_text(encoding="utf-8")
+        self.assertIn(SECRET_NAME, text)
+        self.assertIn(PROJECT_ID, text)
+        self.assertIn("/etc/agent-platform/backup-recipient.asc", text)
+        self.assertIn(KEY_FINGERPRINT, text)
+        self.assertIn("ap-restore-drill.service", text)
+        self.assertIn("ap-restore-drill.timer", text)
+        self.assertIn("ap-disk-series.service", text)
+        self.assertIn("ap-disk-series.timer", text)
+        self.assertIn("/var/lib/agent-platform/measure/disk.jsonl", text)
+        # Verify the five-line manual restore block has exactly 5 lines.
+        m = re.search(r"by hand in five lines.*?```sh\n(.*?)\n```", text, flags=re.S)
+        self.assertIsNotNone(m, "manual five-line restore code block missing in deploy/README.md")
+        restore_lines = [line for line in m.group(1).splitlines() if line.strip()]
+        self.assertEqual(len(restore_lines), 5, f"expected 5 lines, got {len(restore_lines)}: {restore_lines}")
+
+
+if __name__ == "__main__":
+    unittest.main()

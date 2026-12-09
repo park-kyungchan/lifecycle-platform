@@ -1,0 +1,12 @@
+[Unit]
+Description=Monthly restore drill for encrypted Ontology store backups
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
+
+[Timer]
+OnCalendar=*-*-01 04:00:00 UTC
+RandomizedDelaySec=1h
+AccuracySec=1m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

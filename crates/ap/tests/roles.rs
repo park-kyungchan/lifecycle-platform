@@ -266,6 +266,7 @@ fn every_service_names_its_role() {
         ("ap-watch-settings", "watch"),
         ("ap-quota-feed", "watch"),
         ("ap-measure-sessions", "measure"),
+        ("ap-restore-drill", "measure"),
         ("ap-storage-check", "verifier"),
     ]);
     let mut seen = BTreeSet::new();
@@ -279,7 +280,7 @@ fn every_service_names_its_role() {
             .lines()
             .filter(|l| l.starts_with("Environment=ONT_ROLE="))
             .collect();
-        if matches!(service, "ont-backup" | "ont-serve") {
+        if matches!(service, "ont-backup" | "ont-serve" | "ap-disk-series") {
             assert!(lines.is_empty(), "{service}");
             continue;
         }
