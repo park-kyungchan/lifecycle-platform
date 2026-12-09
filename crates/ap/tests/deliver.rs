@@ -289,6 +289,8 @@ struct W {
     engine_ls_fails: bool,
     /// The name of the delivered repository, which names its clone `state/<name>`.
     name: &'static str,
+    /// Optional host policy file path returned by `System::policy_file` (for R60/R62 tests).
+    policy: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -417,6 +419,7 @@ impl W {
             neither: false,
             engine_ls_fails: false,
             name: "r",
+            policy: None,
         };
         w.lock = w.p("deliver.lock");
         for n in 1..=k {
@@ -1190,6 +1193,9 @@ impl System for W {
         } else {
             self.clock_offset += self.advance_on_pause;
         }
+    }
+    fn policy_file(&self) -> Option<PathBuf> {
+        self.policy.clone()
     }
     fn environment(&self) -> Vec<(String, String)> {
         vec![
@@ -7984,4 +7990,94 @@ fn r60_r63_cloud_engine_push_validates_pushes_when_up_and_never_starts_when_stop
         ),
         "{closes:?}"
     );
+}
+
+// spec: specs/ap/deliver.md#R60
+// spec: specs/ap/deliver.md#R62
+#[test]
+fn r60_r62_timer_request_without_cloud_inherits_hosts_cloud_from_policy() {
+    let policy_json = json!({
+        "hosts": {
+            "pc": {
+                "ssh": "apcheck@ap-checks",
+                "work": "/home/apcheck/work/ap-checks",
+                "busy_load": 1.0
+            },
+            "cloud": {
+                "ssh": "apcheck@gce-checks",
+                "work": "/home/apcheck/work/ap-checks",
+                "busy_load": 1.0,
+                "start": {
+                    "project": "p-1",
+                    "zone": "asia-northeast3-a",
+                    "instance": "gce-checks"
+                }
+            }
+        }
+    });
+
+    // 1. Timer request without `cloud` member + policy with `hosts.cloud`: stopped VM ->
+    // `rec.cloud` records `unreachable`/`cloud_unreachable`, zero `gcloud` calls, VPS exit 0.
+    let mut w = W::at_pin();
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    let policy_path = w.t.join("policy.json");
+    std::fs::write(&policy_path, policy_json.to_string()).unwrap();
+    w.policy = Some(policy_path);
+    let v2 = fake_ont_script(&ec(2));
+    std::fs::write(w.p("ont-bin/ont"), &v2).unwrap();
+    plant_local_ont_installed(&mut w, &ec(2), 2);
+    w.pc_ssh = PcSsh::Script(std::collections::VecDeque::from([(255, String::new())]));
+    let req = w.timer();
+    assert!(req.get("cloud").is_none());
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((exit, end(&v)), (0, ("current", "")), "{v}");
+    assert_eq!(v["cloud"]["host"], "cloud", "{v}");
+    assert_eq!(v["cloud"]["target"], "/home/apcheck/.cargo/bin/ont", "{v}");
+    assert_eq!(v["cloud"]["result"], "unreachable", "{v}");
+    assert_eq!(v["cloud"]["code"], "cloud_unreachable", "{v}");
+    assert!(!w.calls.iter().any(|(p, _, _)| p == "gcloud"));
+
+    // 2. Same timer request when cloud VM is running -> pushes to `apcheck@gce-checks` and
+    // records `host: cloud` `installed` attempt (scripted remote install).
+    let mut w = W::at_pin();
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    let policy_path = w.t.join("policy.json");
+    std::fs::write(&policy_path, policy_json.to_string()).unwrap();
+    w.policy = Some(policy_path);
+    let v2 = fake_ont_script(&ec(2));
+    let expected_sha = sha(&v2);
+    std::fs::write(w.p("ont-bin/ont"), &v2).unwrap();
+    plant_local_ont_installed(&mut w, &ec(2), 2);
+    w.pc_ssh = PcSsh::Script(std::collections::VecDeque::from([
+        (0, "ABSENT\n".into()),
+        (0, "RESULT installed ok\n".into()),
+    ]));
+    let req = w.timer();
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((exit, end(&v)), (0, ("current", "")), "{v}");
+    assert_eq!(v["cloud"]["host"], "cloud", "{v}");
+    assert_eq!(v["cloud"]["result"], "installed", "{v}");
+    assert_eq!(v["cloud"]["to"], ec(2), "{v}");
+    assert_eq!(v["cloud"]["sha256"], expected_sha, "{v}");
+    let ssh_targets: Vec<&str> = w
+        .calls
+        .iter()
+        .filter(|(p, _, _)| p == "tailscale")
+        .filter_map(|(_, a, _)| a.get(1).map(String::as_str))
+        .collect();
+    assert_eq!(
+        ssh_targets,
+        vec!["apcheck@gce-checks", "apcheck@gce-checks"]
+    );
+
+    // 3. Lead request without `cloud` member does NOT implicitly add `cloud` from policy.
+    let mut w = W::at_pin();
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    let policy_path = w.t.join("policy.json");
+    std::fs::write(&policy_path, policy_json.to_string()).unwrap();
+    w.policy = Some(policy_path);
+    let req = w.request();
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((exit, end(&v)), (0, ("current", "")), "{v}");
+    assert!(v.get("cloud").is_none(), "{v}");
 }

@@ -2440,41 +2440,43 @@ fn start_remote(
     Ok(edit["id"].clone())
 }
 
-/// Returns true when automatic timer pushes of `pin` to remote `host` are currently suppressed
-/// because the newest ended forward `install` attempt for `(ENGINE, host, commit=pin)` ended
-/// `failed_restored` or `failed`, or `pin` already has 3+ `not_started` forward attempts with no
-/// `installed` attempt (so waking a stopped cloud VM to push `pin` would only fail suppressed).
+/// Returns the timer limit refusal code when automatic pushes of `pin` to remote `host` are
+/// currently suppressed over all `host` install attempts (`limits_over(&on_host, Some(pin))`,
+/// covering `suppressed`, `held_by_rollback`, `attempts_exhausted`, and `attempt_exists` when the
+/// newest ended attempt on `host` is not already `installed` at `pin`), so waking a stopped cloud
+/// VM would only fail suppressed (`specs/ap/check.md` R4, R19; `specs/ap/deliver.md` R41).
 pub(crate) fn remote_pin_suppressed(
     s: &mut impl System,
     store_req: &Value,
     host: &str,
     pin: &str,
-) -> bool {
+) -> Option<&'static str> {
     let target = id("installed_artifact", ENGINE);
     let Ok((all, _)) = search_req(s, store_req, "install", &[("target", target)]) else {
-        return false;
+        return None;
     };
     let mut on_host: Vec<Value> = all.into_iter().filter(|a| is_host(a, host)).collect();
     on_host.sort_by_key(|a| std::cmp::Reverse((prop(a, "started_at"), prop(a, "closed_at"))));
-    let on_pin: Vec<&Value> = on_host
-        .iter()
-        .filter(|a| prop(a, "kind") == "forward" && prop(a, "commit") == pin)
-        .collect();
-    let ended = ["installed", "failed_restored", "failed"];
-    if let Some(newest) = on_pin
-        .iter()
-        .find(|a| ended.contains(&prop(a, "outcome").as_str()))
-    {
-        return matches!(
-            prop(newest, "outcome").as_str(),
-            "failed_restored" | "failed"
-        );
+    match limits_over(&on_host, Some(pin)) {
+        Ok(()) => None,
+        Err(No("attempt_exists", _)) => {
+            let ended = ["installed", "failed_restored", "failed"];
+            let already_on_pin = on_host
+                .iter()
+                .find(|a| ended.contains(&prop(a, "outcome").as_str()))
+                .is_some_and(|newest| {
+                    prop(newest, "kind") == "forward"
+                        && prop(newest, "outcome") == "installed"
+                        && prop(newest, "commit") == pin
+                });
+            if already_on_pin {
+                None
+            } else {
+                Some("attempt_exists")
+            }
+        }
+        Err(No(code, _)) => Some(code),
     }
-    let not_started = on_pin
-        .iter()
-        .filter(|a| prop(a, "outcome") == "not_started")
-        .count();
-    not_started >= 3
 }
 
 /// Shared reviewed-attempt gated remote engine push (`specs/ap/deliver.md` R62, R63, R69),
@@ -2581,7 +2583,9 @@ pub(crate) fn push_remote_engine(s: &mut impl System, req: &RemotePush<'_>) -> V
                     .into_iter()
                     .filter(|a| is_host(a, &target_host.host))
                     .collect();
-                filtered.sort_by_key(|a| std::cmp::Reverse(prop(a, "started_at")));
+                filtered.sort_by_key(|a| {
+                    std::cmp::Reverse((prop(a, "started_at"), prop(a, "closed_at")))
+                });
                 filtered
             }
             Err(_) => {
@@ -3215,6 +3219,20 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
             host: cl["host"].as_str().unwrap_or_default().to_owned(),
             ssh: cl["ssh"].as_str().unwrap_or_default().to_owned(),
             bin: cl["bin"].as_str().unwrap_or_default().to_owned(),
+        });
+        c.rec["cloud"] = Value::Null;
+    } else if r.get("by").is_none()
+        && c.pc.as_ref().is_none_or(|p| p.host != "cloud")
+        && let Ok(Some(policy)) = crate::work::policy(s)
+        && let Ok(Some(hosts)) = crate::check::all_hosts(&policy)
+        && let Some(cloud) = hosts.cloud
+    {
+        // Timer requests without an explicit `cloud` member inherit `hosts.cloud` from host policy
+        // when configured (`specs/ap/deliver.md` R60, R62); delivery still never starts a stopped VM.
+        c.cloud = Some(RemoteTarget {
+            host: "cloud".to_owned(),
+            ssh: cloud.ssh,
+            bin: crate::check::DEFAULT_CLOUD_ONT.to_owned(),
         });
         c.rec["cloud"] = Value::Null;
     }

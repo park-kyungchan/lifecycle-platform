@@ -33,7 +33,7 @@ const PC_SCRIPT: &str = include_str!("check/pc.sh");
 /// HEAD of the worktree's repository there, if any (R4): the file read as text, no git run on what a
 /// command might have left. One bounded PowerShell call, which only reads; its text holds no `"`,
 /// since interop rebuilds a Windows command line from the arguments.
-const PROBE: &str = r#"w=$(timeout 10 /mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -NonInteractive -Command '(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory' </dev/null 2>/dev/null) || w=; e=$(if [ -r "$HOME/.profile" ]; then . "$HOME/.profile" >/dev/null 2>&1 </dev/null; fi; timeout 10 ont --version </dev/null 2>/dev/null) || e=; printf '%s %s %s %s\n%s\n' "$(nproc)" "$(cut -d ' ' -f 1 /proc/loadavg)" "$(sed -n 's/^MemAvailable: *\([0-9][0-9]*\) kB$/\1/p' /proc/meminfo 2>/dev/null)" "${w//[[:space:]]/ }" "${e%%$'\n'*}"; [ -L "$1/HEAD" ] || head -c 80 -- "$1/HEAD" 2>/dev/null; exit 0"#;
+const PROBE: &str = r#"w=$(timeout 10 /mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -NonInteractive -Command '(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory' </dev/null 2>/dev/null) || w=; e=$(if [ -r "$HOME/.profile" ]; then . "$HOME/.profile" >/dev/null 2>&1 </dev/null; fi; cb=${CARGO_HOME:-$HOME/.cargo}/bin; [ -d "$cb" ] && case ":${PATH:-}:" in *":$cb:"*) ;; *) PATH="${PATH:+$PATH:}$cb"; export PATH ;; esac; timeout 10 ont --version </dev/null 2>/dev/null) || e=; printf '%s %s %s %s\n%s\n' "$(nproc)" "$(cut -d ' ' -f 1 /proc/loadavg)" "$(sed -n 's/^MemAvailable: *\([0-9][0-9]*\) kB$/\1/p' /proc/meminfo 2>/dev/null)" "${w//[[:space:]]/ }" "${e%%$'\n'*}"; [ -L "$1/HEAD" ] || head -c 80 -- "$1/HEAD" 2>/dev/null; exit 0"#;
 /// The only variables of this process that a `tailscale` child gets (R7): not `LANG` or `LC_*`, which
 /// the ssh client's default `SendEnv` would send to the PC, nor an agent socket.
 pub(crate) const TAILSCALE_ENV: [&str; 4] = ["PATH", "HOME", "USER", "LOGNAME"];
@@ -63,7 +63,7 @@ const CLOUD_POST_WAKE_RESERVE_SECONDS: u64 = 150;
 /// Minimum seconds left after wake and post-wake setup required to wake `hosts.cloud` (R4).
 const CLOUD_RUN_RESERVE_SECONDS: u64 = 600;
 /// The `ont` binary path on the cloud checks host (same as the PC).
-const DEFAULT_CLOUD_ONT: &str = "/home/apcheck/.cargo/bin/ont";
+pub(crate) const DEFAULT_CLOUD_ONT: &str = "/home/apcheck/.cargo/bin/ont";
 /// The settings every `git` of a call gets before its command word, as the driver's own Git calls
 /// do (`specs/ap/unit-run.md` R39): no hook and no file-system monitor of the worktree runs.
 const GIT_SETTINGS: [&str; 4] = [
@@ -1131,6 +1131,17 @@ fn probe_sys(
 /// drive every start, wait, probe, budget cap, switch event, and gated engine-push branch without
 /// network or `gcloud`.
 pub fn place_hosts(s: &mut impl System, hosts: &Hosts, p: &Placement<'_>) -> Place {
+    place_hosts_noted(s, hosts, p, &mut |_| {})
+}
+
+/// Same as `place_hosts`, also emitting one-line diagnostic notes (e.g. cloud engine sync refusal
+/// reasons) through `note` so callers can surface them on standard error.
+pub fn place_hosts_noted(
+    s: &mut impl System,
+    hosts: &Hosts,
+    p: &Placement<'_>,
+    note: &mut dyn FnMut(&str),
+) -> Place {
     let env = s.environment();
     let pc_place = if !ping_sys(s, &env, hosts.pc.host(), 12_000, p.scratch) {
         Place::Here("pc_unreachable", None)
@@ -1166,7 +1177,7 @@ pub fn place_hosts(s: &mut impl System, hosts: &Hosts, p: &Placement<'_>) -> Pla
     if !(p.heavy)() {
         return pc_place;
     }
-    place_cloud(s, &env, cloud, p, pc_reason)
+    place_cloud(s, &env, cloud, p, pc_reason, note)
 }
 
 fn env_val<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
@@ -1316,12 +1327,35 @@ fn span_overlap_in_month(start: f64, end: f64, month_start: f64, month_end: f64)
     if b > a { b - a } else { 0.0 }
 }
 
-/// Fields parsed from `gcloud compute instances describe --format=json(status,lastStartTimestamp,lastStopTimestamp)`.
+/// Fields parsed from
+/// `gcloud compute instances describe --format=json(status,lastStartTimestamp,lastStopTimestamp,lastSuspendedTimestamp)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct InstanceDescribe {
     status: String,
     last_start: Option<String>,
     last_stop: Option<String>,
+    last_suspended: Option<String>,
+}
+
+impl InstanceDescribe {
+    /// Returns the later of `lastStopTimestamp` and `lastSuspendedTimestamp` so both stopped and
+    /// suspended runs are metered (R4).
+    fn effective_end(&self) -> Option<(&str, f64)> {
+        let stop = self
+            .last_stop
+            .as_deref()
+            .and_then(|t| parse_rfc3339_utc_secs(t).map(|sec| (t, sec)));
+        let susp = self
+            .last_suspended
+            .as_deref()
+            .and_then(|t| parse_rfc3339_utc_secs(t).map(|sec| (t, sec)));
+        match (stop, susp) {
+            (Some(a), Some(b)) => Some(if b.1 > a.1 { b } else { a }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
 }
 
 fn parse_instance_describe(stdout: &str) -> Option<InstanceDescribe> {
@@ -1344,6 +1378,7 @@ fn parse_instance_describe(stdout: &str) -> Option<InstanceDescribe> {
         status: status.to_owned(),
         last_start: field("lastStartTimestamp"),
         last_stop: field("lastStopTimestamp"),
+        last_suspended: field("lastSuspendedTimestamp"),
     })
 }
 
@@ -1537,6 +1572,15 @@ fn read_cloud_budget_closed(usage_path: &str, month: &str) -> CloudBudgetSnapsho
     }
 }
 
+fn record_cloud_started(usage_path: &str, wall: SystemTime) {
+    let month = utc_month(wall);
+    let _lock = lock_cloud_usage(usage_path);
+    let mut u = load_cloud_usage_file(usage_path);
+    u.open_start = Some(stamp(wall));
+    let closed_seconds = u.month_closed_seconds(&month);
+    save_cloud_usage_file(usage_path, &u, &month, closed_seconds, 0.0);
+}
+
 fn record_cloud_describe(
     usage_path: &str,
     wall: SystemTime,
@@ -1553,20 +1597,33 @@ fn record_cloud_describe(
         .last_start
         .as_deref()
         .and_then(|t| parse_rfc3339_utc_secs(t).map(|sec| (t, sec)));
-    let stop_ts = desc
-        .last_stop
-        .as_deref()
-        .and_then(|t| parse_rfc3339_utc_secs(t).map(|sec| (t, sec)));
+    let end_ts = desc.effective_end();
     let is_active = matches!(
         desc.status.as_str(),
         "RUNNING" | "PROVISIONING" | "STAGING" | "STOPPING"
     );
-    // If a previously observed open run stopped before a newer run started, close it too.
-    if let (Some(prev_open), Some((stop_str, stop_sec))) = (u.open_start.clone(), stop_ts)
-        && parse_rfc3339_utc_secs(&prev_open).is_some_and(|ps| stop_sec > ps)
-        && start_ts.is_none_or(|(s, _)| s != prev_open)
+    // Close any previously recorded open run that ended before a newer start (or whose describe
+    // now shows an inactive state), so an un-re-described wake followed by an idle stop and later
+    // start never loses its span.
+    if let Some(prev_open) = u.open_start.clone()
+        && let Some(prev_sec) = parse_rfc3339_utc_secs(&prev_open)
     {
-        u.insert_closed_span(&prev_open, stop_str);
+        if let Some((new_start_str, new_start_sec)) =
+            start_ts.filter(|(s, sec)| *s != prev_open && *sec > prev_sec)
+        {
+            let close_at = match end_ts {
+                Some((end_str, end_sec)) if end_sec > prev_sec && end_sec <= new_start_sec => {
+                    end_str
+                }
+                _ => new_start_str,
+            };
+            u.insert_closed_span(&prev_open, close_at);
+        } else if !is_active
+            && let Some((end_str, end_sec)) = end_ts
+            && end_sec > prev_sec
+        {
+            u.insert_closed_span(&prev_open, end_str);
+        }
     }
     let open_span = if is_active {
         if let Some((start_str, start_sec)) = start_ts {
@@ -1577,12 +1634,15 @@ fn record_cloud_describe(
                 None
             }
         } else {
-            u.open_start = None;
-            None
+            let fallback = u.open_start.clone().unwrap_or_else(|| stamp(wall));
+            u.open_start = Some(fallback.clone());
+            parse_rfc3339_utc_secs(&fallback)
+                .filter(|s| now_secs > *s && !u.spans.contains_key(&fallback))
+                .map(|s| (s, now_secs))
         }
     } else {
-        if let (Some((start_str, _)), Some((stop_str, _))) = (start_ts, stop_ts) {
-            u.insert_closed_span(start_str, stop_str);
+        if let (Some((start_str, _)), Some((end_str, _))) = (start_ts, end_ts) {
+            u.insert_closed_span(start_str, end_str);
         }
         u.open_start = None;
         None
@@ -1692,6 +1752,7 @@ fn place_cloud<S: System>(
     cloud: &Cloud,
     p: &Placement<'_>,
     pc_reason: &'static str,
+    note: &mut dyn FnMut(&str),
 ) -> Place {
     // Blocking budget constraint before calling gcloud (`plans-and-constraints.md:115-119`, R4):
     // if already-closed VM uptime spans in the current UTC month reach the cap, stop here.
@@ -1710,7 +1771,8 @@ fn place_cloud<S: System>(
         );
     }
     // Wake only when the timeout leaves at least `wait_seconds + 150 + 600` s so probe, gated
-    // engine push and re-probe still leave >= 600 s for the run or local fallback (R4).
+    // engine push and re-probe (when store calls answer promptly) still leave >= 600 s for the run
+    // or local fallback (R4).
     let min_needed = Duration::from_secs(
         cloud
             .wait_seconds
@@ -1741,7 +1803,7 @@ fn place_cloud<S: System>(
             &cloud.start.zone,
             "--project",
             &cloud.start.project,
-            "--format=json(status,lastStartTimestamp,lastStopTimestamp)",
+            "--format=json(status,lastStartTimestamp,lastStopTimestamp,lastSuspendedTimestamp)",
         ]);
         match sys.call("gcloud", &desc_args, &Value::Null, ms) {
             Ok(r) if r.success => parse_instance_describe(&String::from_utf8_lossy(&r.stdout)),
@@ -1764,12 +1826,16 @@ fn place_cloud<S: System>(
         );
     }
     let already_up = |st: &str| matches!(st, "RUNNING" | "PROVISIONING" | "STAGING");
-    // Do not wake a stopped/stopping VM when the newest cloud install attempt at the pin is
-    // already suppressed (R4, R19): an automatic push would fail suppressed.
+    // Do not wake a stopped/stopping VM when timer limits over all `cloud` host attempts suppress
+    // an automatic push (R4, R19): waking it would only fail suppressed.
     if !already_up(&desc.status)
         && let Some(pin) = p.pin
-        && crate::deliver::remote_pin_suppressed(s, p.store_req, "cloud", pin)
+        && let Some(limit_code) =
+            crate::deliver::remote_pin_suppressed(s, p.store_req, "cloud", pin)
     {
+        note(&format!(
+            "check: cloud engine sync refused (pre_wake: {limit_code})"
+        ));
         return Place::Here("cloud_engine_differs", None);
     }
     while desc.status == "STOPPING" {
@@ -1824,6 +1890,30 @@ fn place_cloud<S: System>(
             Ok(r) if r.success => {}
             _ => return Place::Here("cloud_start_failed", None),
         }
+        // Re-describe right after start/resume so `open_start` is recorded immediately and no VM
+        // run is lost if the wait falls back and the VM later idle-stops before another describe.
+        if let Some(post) = describe(s) {
+            let snap = record_cloud_describe(usage_path, s.wall(), &post);
+            if snap.total_seconds() >= cap_seconds {
+                let now_month = utc_month(s.wall());
+                return finish_cloud_budget(
+                    s,
+                    p.store_req,
+                    usage_path,
+                    &now_month,
+                    &snap,
+                    cloud.monthly_hours,
+                );
+            }
+            if !matches!(
+                post.status.as_str(),
+                "RUNNING" | "PROVISIONING" | "STAGING" | "STOPPING"
+            ) {
+                record_cloud_started(usage_path, s.wall());
+            }
+        } else {
+            record_cloud_started(usage_path, s.wall());
+        }
     }
     loop {
         let now = s.now();
@@ -1848,8 +1938,40 @@ fn place_cloud<S: System>(
         s.pause(step);
     }
     let cloud_pc = cloud.as_pc();
-    let Some(mut ans) = probe_sys(s, env, &cloud_pc, p.key, 30_000, p.scratch) else {
-        return Place::Here("cloud_unreachable", None);
+    // Retry the SSH probe within `wait_end` as well: during cold boot, `tailscale ping` can answer
+    // before `tailscale ssh` accepts logins, so a single failed probe must not abort early. The
+    // first attempt always gets 30 s (covered by the 150 s post-wake reserve).
+    let mut first_probe = true;
+    let mut ans = loop {
+        let now = s.now();
+        let probe_ms = if first_probe {
+            first_probe = false;
+            30_000
+        } else {
+            if now >= wait_end {
+                return Place::Here("cloud_unreachable", None);
+            }
+            u64::try_from(
+                wait_end
+                    .saturating_duration_since(now)
+                    .min(Duration::from_secs(30))
+                    .as_millis(),
+            )
+            .unwrap_or(30_000)
+            .max(1)
+        };
+        if let Some(a) = probe_sys(s, env, &cloud_pc, p.key, probe_ms, p.scratch) {
+            break a;
+        }
+        let after = s.now();
+        if after >= wait_end {
+            return Place::Here("cloud_unreachable", None);
+        }
+        let step = Duration::from_secs(2).min(wait_end.saturating_duration_since(after));
+        if step.is_zero() {
+            return Place::Here("cloud_unreachable", None);
+        }
+        s.pause(step);
     };
     // The engine before the load and the memory (R19): on mismatch, take the deliver lock
     // (non-blocking; busy -> `cloud_engine_differs`) and run the reviewed-attempt gated push
@@ -1857,6 +1979,7 @@ fn place_cloud<S: System>(
     // R63, R69), then re-probe once.
     if engine_differs(p.pin, ans.engine.as_deref()) {
         let Some(_deliver_lock) = crate::deliver::take_deliver_lock(env) else {
+            note("check: cloud engine sync refused (deliver_lock_busy)");
             return Place::Here("cloud_engine_differs", Some(ans.probe));
         };
         let target = crate::deliver::RemoteTarget {
@@ -1886,12 +2009,25 @@ fn place_cloud<S: System>(
         match pushed["result"].as_str() {
             Some("installed" | "same") => {}
             Some("unreachable") => return Place::Here("cloud_unreachable", None),
-            _ => return Place::Here("cloud_engine_differs", Some(ans.probe)),
+            other => {
+                let res = other.unwrap_or("unknown");
+                let detail = match pushed["code"].as_str() {
+                    Some(c) if !c.is_empty() && c != res => format!("{res}: {c}"),
+                    _ => res.to_owned(),
+                };
+                note(&format!("check: cloud engine sync refused ({detail})"));
+                return Place::Here("cloud_engine_differs", Some(ans.probe));
+            }
         }
         let Some(reprobe) = probe_sys(s, env, &cloud_pc, p.key, 30_000, p.scratch) else {
             return Place::Here("cloud_unreachable", None);
         };
         if engine_differs(p.pin, reprobe.engine.as_deref()) {
+            let expected = p.pin.unwrap_or("none");
+            let got = reprobe.engine.as_deref().unwrap_or("none");
+            note(&format!(
+                "check: cloud engine sync refused (reprobe_mismatch: expected {expected}, got {got})"
+            ));
             return Place::Here("cloud_engine_differs", Some(reprobe.probe));
         }
         ans = reprobe;
@@ -2630,7 +2766,7 @@ pub(crate) fn for_door(
     let scratch = ctx.temp_dir();
     let mut sys = CtxSystem { ctx };
     let heavy = || is_heavy(ctx, call);
-    let placed = place_hosts(
+    let placed = place_hosts_noted(
         &mut sys,
         &configured,
         &Placement {
@@ -2642,6 +2778,7 @@ pub(crate) fn for_door(
             deadline,
             scratch: &scratch,
         },
+        &mut |line| ctx.say(line),
     );
     match placed {
         Place::Here(reason, probe) => (Ended::Here(reason), probe),
@@ -2931,7 +3068,7 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
             let scratch = ctx.temp_dir();
             let mut sys = CtxSystem { ctx: &ctx };
             let heavy = || is_heavy(&ctx, &call);
-            match place_hosts(
+            match place_hosts_noted(
                 &mut sys,
                 configured,
                 &Placement {
@@ -2943,6 +3080,7 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
                     deadline,
                     scratch: &scratch,
                 },
+                &mut |line| ctx.say(line),
             ) {
                 Place::Here(reason, probe) => (probe, None, local(reason)),
                 Place::Pc { probe, head } => {
@@ -4016,7 +4154,7 @@ mod tests {
             .filter(|(p, _)| p == "gcloud")
             .map(|(_, a)| a.as_slice())
             .collect();
-        assert_eq!(gcloud_calls.len(), 2);
+        assert_eq!(gcloud_calls.len(), 3);
         assert_eq!(
             gcloud_calls[0],
             &[
@@ -4028,7 +4166,7 @@ mod tests {
                 "asia-northeast3-a",
                 "--project",
                 "project-7a7ef156-6ea9-43dd-a46",
-                "--format=json(status,lastStartTimestamp,lastStopTimestamp)",
+                "--format=json(status,lastStartTimestamp,lastStopTimestamp,lastSuspendedTimestamp)",
             ]
         );
         assert_eq!(
@@ -4045,6 +4183,7 @@ mod tests {
                 "--quiet",
             ]
         );
+        assert_eq!(gcloud_calls[2], gcloud_calls[0]);
     }
 
     // spec: specs/ap/check.md#R4
@@ -4580,6 +4719,7 @@ mod tests {
                         status: "TERMINATED".into(),
                         last_start: Some(start),
                         last_stop: Some(stop),
+                        last_suspended: None,
                     };
                     let _ = record_cloud_describe(&path, wall, &desc);
                 }
@@ -4681,13 +4821,15 @@ mod tests {
             "suppressed pin must not resume a SUSPENDED VM"
         );
 
-        // A worktree on `old_pin` (not suppressed) still wakes the VM normally.
+        // Moving the worktree to a different pin (`old_pin`) while the newest ended cloud attempt
+        // failed (`failed_restored`) must ALSO skip waking the stopped VM (timer limits over all
+        // host attempts, R4/R19).
         sys.gcloud_describe = Ok(describe_json("TERMINATED", None, None));
-        sys.ssh_replies
-            .push_back((0, format!("12 0.15 25165824 \nont 0.1.0 {old_pin}\n")));
+        let before = sys.calls.len();
+        let mut notes = vec![];
         let deadline = sys.now() + Duration::from_secs(2700);
-        assert!(matches!(
-            place_hosts(
+        assert_eq!(
+            place_hosts_noted(
                 &mut sys,
                 &hosts,
                 &Placement {
@@ -4699,11 +4841,68 @@ mod tests {
                     deadline,
                     scratch: &scratch,
                 },
+                &mut |line| notes.push(line.to_owned()),
             ),
-            Place::Cloud { .. }
-        ));
+            Place::Here("cloud_engine_differs", None)
+        );
+        assert!(
+            sys.calls[before..].iter().all(|(prog, a)| {
+                prog != "gcloud"
+                    || !matches!(a.get(2).map(String::as_str), Some("start" | "resume"))
+            }),
+            "moved pin must not wake stopped VM while host is suppressed"
+        );
+        assert_eq!(
+            notes,
+            vec!["check: cloud engine sync refused (pre_wake: suppressed)"]
+        );
 
-        // Once a newer `installed` attempt for `new_pin` clears suppression, `new_pin` wakes again.
+        // `held_by_rollback` on the host also skips waking a stopped VM without starting it.
+        sys.prior_cloud_attempts.push(json!({
+            "id": crate::host::id("install", "cloud-rollback"),
+            "head": {"fields": {
+                "host": {"value": crate::host::id("host", "cloud")},
+                "kind": {"value": "rollback"},
+                "commit": {"value": old_pin},
+                "status": {"value": "closed"},
+                "outcome": {"value": "installed"},
+                "started_at": {"value": "2026-12-09T02:30:00Z"},
+            }}
+        }));
+        let before = sys.calls.len();
+        let mut notes = vec![];
+        let deadline = sys.now() + Duration::from_secs(2700);
+        assert_eq!(
+            place_hosts_noted(
+                &mut sys,
+                &hosts,
+                &Placement {
+                    key: "0123456789abcdef",
+                    pin: Some(new_pin),
+                    heavy: &|| true,
+                    repository: "park-kyungchan/lifecycle-platform",
+                    store_req: &store_req,
+                    deadline,
+                    scratch: &scratch,
+                },
+                &mut |line| notes.push(line.to_owned()),
+            ),
+            Place::Here("cloud_engine_differs", None)
+        );
+        assert!(
+            sys.calls[before..].iter().all(|(prog, a)| {
+                prog != "gcloud"
+                    || !matches!(a.get(2).map(String::as_str), Some("start" | "resume"))
+            }),
+            "held_by_rollback must not wake stopped VM"
+        );
+        assert_eq!(
+            notes,
+            vec!["check: cloud engine sync refused (pre_wake: held_by_rollback)"]
+        );
+
+        // Once a newer `installed` attempt for `new_pin` clears suppression, `new_pin` wakes again
+        // (because the VM is already at `new_pin`) and a brand-new pin wakes normally too.
         sys.prior_cloud_attempts.push(json!({
             "id": crate::host::id("install", "cloud-lead-ok"),
             "head": {"fields": {
@@ -4725,6 +4924,26 @@ mod tests {
                 &Placement {
                     key: "0123456789abcdef",
                     pin: Some(new_pin),
+                    heavy: &|| true,
+                    repository: "park-kyungchan/lifecycle-platform",
+                    store_req: &store_req,
+                    deadline,
+                    scratch: &scratch,
+                },
+            ),
+            Place::Cloud { .. }
+        ));
+        let next_pin = "2222222222222222222222222222222222222222";
+        sys.ssh_replies
+            .push_back((0, format!("12 0.15 25165824 \nont 0.1.0 {next_pin}\n")));
+        let deadline = sys.now() + Duration::from_secs(2700);
+        assert!(matches!(
+            place_hosts(
+                &mut sys,
+                &hosts,
+                &Placement {
+                    key: "0123456789abcdef",
+                    pin: Some(next_pin),
                     heavy: &|| true,
                     repository: "park-kyungchan/lifecycle-platform",
                     store_req: &store_req,
@@ -5138,9 +5357,12 @@ mod tests {
             .filter(|(prog, _)| prog == "gcloud")
             .filter_map(|(_, a)| a.get(2).map(String::as_str))
             .collect();
-        assert_eq!(verbs, vec!["describe", "describe", "describe", "start"]);
+        assert_eq!(
+            verbs,
+            vec!["describe", "describe", "describe", "start", "describe"]
+        );
 
-        // 2. SUSPENDED -> calls `resume` (not `start`).
+        // 2. SUSPENDED -> calls `resume` (not `start`) and re-describes.
         let mut sys = FakeCloudSys::new(pin);
         sys.gcloud_describe = Ok(r#"{"status":"SUSPENDED"}"#.into());
         sys.ssh_replies
@@ -5166,7 +5388,7 @@ mod tests {
             .filter(|(prog, _)| prog == "gcloud")
             .filter_map(|(_, a)| a.get(2).map(String::as_str))
             .collect();
-        assert_eq!(verbs, vec!["describe", "resume"]);
+        assert_eq!(verbs, vec!["describe", "resume", "describe"]);
     }
 
     // spec: specs/ap/check.md#R19
@@ -5198,5 +5420,413 @@ mod tests {
             },
         );
         assert_eq!(placed, Place::Here("cloud_unreachable", None));
+    }
+
+    // spec: specs/ap/check.md#R4
+    #[test]
+    fn cloud_probe_retries_within_wait_seconds_after_early_ping() {
+        let scratch = std::env::temp_dir();
+        let store_req = json!({});
+        let pin = "1111111111111111111111111111111111111111";
+        let hosts = FakeCloudSys::hosts_with_cloud(60);
+
+        // 1. Ping succeeds immediately, first two SSH probes fail while SSH finishes booting,
+        // third succeeds within `wait_seconds` -> Place::Cloud.
+        let mut sys = FakeCloudSys::new(pin);
+        sys.gcloud_describe_seq
+            .push_back(Ok(describe_json("TERMINATED", None, None)));
+        sys.gcloud_describe_seq.push_back(Ok(describe_json(
+            "RUNNING",
+            Some("2026-12-09T05:46:25Z"),
+            None,
+        )));
+        sys.ssh_replies.push_back((255, String::new()));
+        sys.ssh_replies.push_back((255, String::new()));
+        sys.ssh_replies
+            .push_back((0, format!("12 0.10 25165824 \nont 0.1.0 {pin}\n")));
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let placed = place_hosts(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: Some(pin),
+                heavy: &|| true,
+                repository: "o/r",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+        );
+        assert!(matches!(placed, Place::Cloud { .. }), "{placed:?}");
+        let ssh_calls = sys
+            .launches
+            .iter()
+            .filter(|(a, _)| a.get(1).map(String::as_str) == Some("ssh"))
+            .count();
+        assert_eq!(ssh_calls, 3, "probe must retry after early ping");
+
+        // 2. If SSH probe keeps failing until `wait_seconds` expires -> cloud_unreachable.
+        let mut sys = FakeCloudSys::new(pin);
+        sys.gcloud_describe = Ok(describe_json("RUNNING", Some("2026-12-09T05:46:25Z"), None));
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let placed = place_hosts(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: Some(pin),
+                heavy: &|| true,
+                repository: "o/r",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+        );
+        assert_eq!(placed, Place::Here("cloud_unreachable", None));
+    }
+
+    // spec: specs/ap/check.md#R19
+    #[test]
+    fn cloud_engine_sync_refusal_reasons_are_emitted_as_one_line_notes() {
+        let scratch = std::env::temp_dir();
+        let store_req = json!({});
+        let old_pin = "0000000000000000000000000000000000000001";
+        let new_pin = "1111111111111111111111111111111111111111";
+        let hosts = FakeCloudSys::hosts_with_cloud(60);
+
+        // 1. Review gate refusal -> `not_accepted: no_local_installed_attempt`.
+        let mut sys = FakeCloudSys::new(new_pin);
+        sys.gcloud_describe = Ok(describe_json("RUNNING", None, None));
+        sys.accepted_review = false;
+        sys.ssh_replies
+            .push_back((0, format!("12 0.10 25165824 \nont 0.1.0 {old_pin}\n")));
+        sys.ssh_replies.push_back((0, "ABSENT\n".into()));
+        let mut notes = vec![];
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let placed = place_hosts_noted(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: Some(new_pin),
+                heavy: &|| true,
+                repository: "park-kyungchan/lifecycle-platform",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+            &mut |line| notes.push(line.to_owned()),
+        );
+        assert!(matches!(
+            placed,
+            Place::Here("cloud_engine_differs", Some(_))
+        ));
+        assert_eq!(
+            notes,
+            vec!["check: cloud engine sync refused (not_accepted: no_local_installed_attempt)"]
+        );
+
+        // 2. Deliver lock busy -> `deliver_lock_busy`.
+        let mut sys = FakeCloudSys::new(new_pin);
+        sys.gcloud_describe = Ok(describe_json("RUNNING", None, None));
+        sys.ssh_replies
+            .push_back((0, format!("12 0.10 25165824 \nont 0.1.0 {old_pin}\n")));
+        let held = crate::deliver::take_deliver_lock(&sys.env).expect("lock held");
+        let mut notes = vec![];
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let placed = place_hosts_noted(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: Some(new_pin),
+                heavy: &|| true,
+                repository: "park-kyungchan/lifecycle-platform",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+            &mut |line| notes.push(line.to_owned()),
+        );
+        drop(held);
+        assert!(matches!(
+            placed,
+            Place::Here("cloud_engine_differs", Some(_))
+        ));
+        assert_eq!(
+            notes,
+            vec!["check: cloud engine sync refused (deliver_lock_busy)"]
+        );
+
+        // 3. Push installed, but re-probe still sees no `ont` -> `reprobe_mismatch`.
+        let mut sys = FakeCloudSys::new(new_pin);
+        sys.gcloud_describe = Ok(describe_json("RUNNING", None, None));
+        sys.accepted_review = true;
+        sys.ssh_replies
+            .push_back((0, "12 0.10 25165824 \n\n".into())); // initial probe: no ont
+        sys.ssh_replies.push_back((0, "ABSENT\n".into())); // push probe
+        sys.ssh_replies
+            .push_back((0, "RESULT installed ok\n".into())); // push install ok
+        sys.ssh_replies
+            .push_back((0, "12 0.10 25165824 \n\n".into())); // reprobe: still none
+        let mut notes = vec![];
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let placed = place_hosts_noted(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: Some(new_pin),
+                heavy: &|| true,
+                repository: "park-kyungchan/lifecycle-platform",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+            &mut |line| notes.push(line.to_owned()),
+        );
+        assert!(matches!(
+            placed,
+            Place::Here("cloud_engine_differs", Some(_))
+        ));
+        assert_eq!(
+            notes,
+            vec![format!(
+                "check: cloud engine sync refused (reprobe_mismatch: expected {new_pin}, got none)"
+            )]
+        );
+    }
+
+    // spec: specs/ap/check.md#R4
+    #[test]
+    fn cloud_usage_records_open_start_after_wake_and_closes_across_idle_stop_and_manual_start() {
+        let scratch = std::env::temp_dir();
+        let store_req = json!({});
+        let pin = "1111111111111111111111111111111111111111";
+        let hosts = FakeCloudSys::hosts_with_cloud(60);
+        let mut sys = FakeCloudSys::new(pin);
+        let usage_path = sys.root.join("cloud-usage.json");
+        let usage_str = usage_path.to_string_lossy().into_owned();
+
+        // Seed the earlier 03:03-03:18 closed span.
+        fs::write(
+            &usage_path,
+            json!({
+                "spans": {
+                    "2026-12-09T03:03:55Z": "2026-12-09T03:18:53Z"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 1. At 05:46:20Z, ap check wakes the stopped VM, re-describes RUNNING with
+        // lastStartTimestamp 05:46:25Z, then ping times out -> cloud_unreachable fallback.
+        sys.wall = UNIX_EPOCH
+            + Duration::from_secs(parse_rfc3339_utc_secs("2026-12-09T05:46:25Z").unwrap() as u64);
+        sys.gcloud_describe_seq.push_back(Ok(describe_json(
+            "TERMINATED",
+            Some("2026-12-09T03:03:55Z"),
+            Some("2026-12-09T03:18:53Z"),
+        )));
+        sys.gcloud_describe_seq.push_back(Ok(describe_json(
+            "RUNNING",
+            Some("2026-12-09T05:46:25Z"),
+            Some("2026-12-09T03:18:53Z"),
+        )));
+        sys.cloud_ping_fail_count = usize::MAX;
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let p = place_hosts(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: Some(pin),
+                heavy: &|| true,
+                repository: "o/r",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+        );
+        assert_eq!(p, Place::Here("cloud_unreachable", None));
+        let u1 = load_cloud_usage_file(&usage_str);
+        assert_eq!(
+            u1.open_start.as_deref(),
+            Some("2026-12-09T05:46:25Z"),
+            "open_start must be persisted right after wake even on cloud_unreachable fallback"
+        );
+
+        // 2. VM idle-stops at 06:10:52Z (never described), then is started manually at 06:18:09Z.
+        // At 06:20:49Z, next describe sees RUNNING with lastStart 06:18:09Z and lastStop 06:10:52Z.
+        sys.wall = UNIX_EPOCH
+            + Duration::from_secs(parse_rfc3339_utc_secs("2026-12-09T06:20:49Z").unwrap() as u64);
+        sys.cloud_ping_fail_count = 0;
+        sys.gcloud_describe = Ok(describe_json(
+            "RUNNING",
+            Some("2026-12-09T06:18:09Z"),
+            Some("2026-12-09T06:10:52Z"),
+        ));
+        sys.ssh_replies
+            .push_back((0, format!("12 0.10 25165824 \nont 0.1.0 {pin}\n")));
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let p2 = place_hosts(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: Some(pin),
+                heavy: &|| true,
+                repository: "o/r",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+        );
+        assert!(matches!(p2, Place::Cloud { .. }), "{p2:?}");
+        let u2 = load_cloud_usage_file(&usage_str);
+        assert_eq!(
+            u2.spans.get("2026-12-09T05:46:25Z").map(String::as_str),
+            Some("2026-12-09T06:10:52Z"),
+            "05:46:25Z-06:10:52Z run must be closed and preserved: {:?}",
+            u2.spans
+        );
+        assert_eq!(u2.open_start.as_deref(), Some("2026-12-09T06:18:09Z"));
+
+        // 3. When a newer start arrives without a usable stop timestamp after open_start, close
+        // the prior open_start at the new start so the run is still counted.
+        let desc_no_stop = InstanceDescribe {
+            status: "RUNNING".into(),
+            last_start: Some("2026-12-09T07:00:00Z".into()),
+            last_stop: Some("2026-12-09T06:10:52Z".into()),
+            last_suspended: None,
+        };
+        let wall3 = UNIX_EPOCH
+            + Duration::from_secs(parse_rfc3339_utc_secs("2026-12-09T07:05:00Z").unwrap() as u64);
+        let _ = record_cloud_describe(&usage_str, wall3, &desc_no_stop);
+        let u3 = load_cloud_usage_file(&usage_str);
+        assert_eq!(
+            u3.spans.get("2026-12-09T06:18:09Z").map(String::as_str),
+            Some("2026-12-09T07:00:00Z")
+        );
+
+        // 4. When a newer run has already TERMINATED before the next describe, close the old
+        // open_start at the new start (avoiding overlap) AND close the newer run at its stop.
+        let desc_newer_stopped = InstanceDescribe {
+            status: "TERMINATED".into(),
+            last_start: Some("2026-12-09T08:00:00Z".into()),
+            last_stop: Some("2026-12-09T08:20:00Z".into()),
+            last_suspended: None,
+        };
+        let wall4 = UNIX_EPOCH
+            + Duration::from_secs(parse_rfc3339_utc_secs("2026-12-09T08:25:00Z").unwrap() as u64);
+        let _ = record_cloud_describe(&usage_str, wall4, &desc_newer_stopped);
+        let u4 = load_cloud_usage_file(&usage_str);
+        assert_eq!(
+            u4.spans.get("2026-12-09T07:00:00Z").map(String::as_str),
+            Some("2026-12-09T08:00:00Z")
+        );
+        assert_eq!(
+            u4.spans.get("2026-12-09T08:00:00Z").map(String::as_str),
+            Some("2026-12-09T08:20:00Z")
+        );
+        assert_eq!(u4.open_start, None);
+    }
+
+    // spec: specs/ap/check.md#R4
+    #[test]
+    fn cloud_usage_counts_suspended_runs_via_last_suspended_timestamp() {
+        let dir = std::env::temp_dir().join(format!("ap-check-suspend-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let usage_path = dir.join("cloud-usage.json").to_string_lossy().into_owned();
+
+        // 1. VM running since 10:00:00Z.
+        let running = parse_instance_describe(
+            r#"{"status":"RUNNING","lastStartTimestamp":"2026-12-09T10:00:00Z","lastStopTimestamp":"2026-12-09T08:00:00Z"}"#,
+        )
+        .unwrap();
+        let w1 = UNIX_EPOCH
+            + Duration::from_secs(parse_rfc3339_utc_secs("2026-12-09T11:00:00Z").unwrap() as u64);
+        let s1 = record_cloud_describe(&usage_path, w1, &running);
+        assert!((s1.open_seconds - 3600.0).abs() < 1e-6);
+
+        // 2. VM is suspended at 12:30:00Z: lastStopTimestamp is still 08:00:00Z (< start), while
+        // lastSuspendedTimestamp is 12:30:00Z -> must record the 2.5 h span.
+        let suspended = parse_instance_describe(
+            r#"{"status":"SUSPENDED","lastStartTimestamp":"2026-12-09T10:00:00Z","lastStopTimestamp":"2026-12-09T08:00:00Z","lastSuspendedTimestamp":"2026-12-09T12:30:00Z"}"#,
+        )
+        .unwrap();
+        let w2 = UNIX_EPOCH
+            + Duration::from_secs(parse_rfc3339_utc_secs("2026-12-09T13:00:00Z").unwrap() as u64);
+        let s2 = record_cloud_describe(&usage_path, w2, &suspended);
+        assert!(
+            (s2.closed_seconds - 9000.0).abs() < 1e-6,
+            "got {}",
+            s2.closed_seconds
+        );
+        assert_eq!(s2.open_seconds, 0.0);
+        let u = load_cloud_usage_file(&usage_path);
+        assert_eq!(
+            u.spans.get("2026-12-09T10:00:00Z").map(String::as_str),
+            Some("2026-12-09T12:30:00Z")
+        );
+        assert_eq!(u.open_start, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // spec: specs/ap/check.md#R8
+    // spec: specs/ap/check.md#R19
+    #[test]
+    fn r8_r19_probe_and_pc_script_find_cargo_bin_without_profile_path() {
+        let dir = std::env::temp_dir().join(format!("ap-check-path-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cargo_bin = dir.join(".cargo/bin");
+        fs::create_dir_all(&cargo_bin).unwrap();
+        let pin = "e3c39c05a016b340f1a0834e06173bc07aac494c";
+        let ont_path = cargo_bin.join("ont");
+        fs::write(&ont_path, format!("#!/bin/sh\necho 'ont 0.1.0 {pin}'\n")).unwrap();
+        fs::set_permissions(&ont_path, fs::Permissions::from_mode(0o755)).unwrap();
+        let cargo_path = cargo_bin.join("cargo");
+        fs::write(&cargo_path, "#!/bin/sh\necho fake-cargo\n").unwrap();
+        fs::set_permissions(&cargo_path, fs::Permissions::from_mode(0o755)).unwrap();
+        // Write a .profile that intentionally does NOT add ~/.cargo/bin to PATH.
+        fs::write(dir.join(".profile"), "# no cargo path\n").unwrap();
+
+        // 1. PROBE must still find `ont` in `$HOME/.cargo/bin`.
+        let out = Command::new("bash")
+            .args(["-c", PROBE, "ap-check-probe", "/nonexistent-repo"])
+            .env_clear()
+            .env("HOME", &dir)
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let ans = probe_answer(&String::from_utf8_lossy(&out.stdout)).expect("probe answer");
+        assert_eq!(ans.engine.as_deref(), Some(pin));
+
+        // 2. pc.sh preamble must append `$HOME/.cargo/bin` so `cargo` is found without shadowing
+        // earlier PATH entries.
+        let preamble: String = PC_SCRIPT
+            .lines()
+            .skip_while(|l| !l.contains("$HOME/.profile"))
+            .take(5)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let check_script = format!("{preamble}\ncommand -v cargo\n");
+        let out2 = Command::new("bash")
+            .args(["-c", &check_script])
+            .env_clear()
+            .env("HOME", &dir)
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        assert!(out2.status.success(), "{out2:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out2.stdout).trim(),
+            cargo_path.to_string_lossy()
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
