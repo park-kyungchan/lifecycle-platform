@@ -1,0 +1,1 @@
+SELECT json_extract(m.trunk, '$.native_key') AS trunk, m._key AS merge, m.pull_request AS pull_request, m.status AS status, m.queued_at AS queued_at, coalesce(m.mode, '') AS mode FROM object_merge AS m WHERE m.status IN ('queued', 'started') ORDER BY 1 ASC, m.status DESC, m.queued_at ASC, m._key ASC LIMIT 200
