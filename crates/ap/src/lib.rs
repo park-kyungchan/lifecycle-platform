@@ -14,6 +14,8 @@ pub mod deliver;
 
 pub mod accept;
 
+pub mod merge;
+
 pub mod deliver_apollo;
 
 pub mod orchestrate;

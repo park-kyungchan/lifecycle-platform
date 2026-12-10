@@ -1,0 +1,2771 @@
+//! Tests for `ap merge` (`specs/ap/merge.md` R1 to R14) and `accept::merge_tree_kept`
+//! (`specs/ap/deliver.md` R75), using real bare Git repositories (with pre-receive hooks),
+//! a fake `gh` / `systemctl`, and an in-memory `work@34` store enforcing schema criteria.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a test fails by panicking, so an unwrap or an expect in its helpers is how it reports"
+)]
+use ap::accept::{self, MergeTree, Tree};
+use ap::host::{Answer, Failure, Host, Reply, System};
+use ap::merge::{self, CandidateBuild, CandidateSpec};
+use serde_json::{Map, Value, json};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    ffi::OsString,
+    fs::{self, OpenOptions},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+const REPO: &str = "o/r";
+const TRUNK_KEY: &str = "o/r:main";
+
+fn os_args(words: &[&str]) -> Vec<OsString> {
+    words.iter().map(OsString::from).collect()
+}
+
+fn format_utc(secs: u64) -> String {
+    // Civil date from Unix days (Howard Hinnant algorithm).
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let h = rem / 3_600;
+    let m = (rem % 3_600) / 60;
+    let s = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = y + i64::from(mo <= 2);
+    format!("{yr:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
+}
+
+struct BareRepo {
+    root: PathBuf,
+    bare: PathBuf,
+    work: PathBuf,
+    lock: PathBuf,
+    policy: PathBuf,
+}
+
+impl BareRepo {
+    fn new(tag: &str) -> Self {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("ap-merge-test-{tag}-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let bare = root.join("origin.git");
+        let work = root.join("seed");
+        let lock = root.join("merge.lock");
+        let policy = root.join("policy.json");
+        fs::create_dir_all(&bare).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        Self::git(&bare, &["init", "--quiet", "--bare", "-b", "main"]);
+        Self::git(&work, &["init", "--quiet", "-b", "main"]);
+        Self::git(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        fs::write(work.join("a.txt"), "base a\n").unwrap();
+        fs::write(work.join("b.txt"), "base b\n").unwrap();
+        fs::write(work.join("guarded.txt"), "base g\n").unwrap();
+        Self::git(&work, &["add", "."]);
+        Self::git(&work, &["commit", "--quiet", "-m", "initial"]);
+        Self::git(&work, &["push", "--quiet", "origin", "main"]);
+        Self {
+            root,
+            bare,
+            work,
+            lock,
+            policy,
+        }
+    }
+
+    fn git(dir: &Path, argv: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(argv)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .env("GIT_AUTHOR_DATE", "1733788800 +0000")
+            .env("GIT_COMMITTER_DATE", "1733788800 +0000")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {argv:?} in {dir:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+    }
+
+    fn commit_on(&self, branch: &str, file: &str, content: &str, msg: &str) -> String {
+        self.commit_from("main", branch, file, content, msg)
+    }
+
+    fn commit_from(
+        &self,
+        from_branch: &str,
+        branch: &str,
+        file: &str,
+        content: &str,
+        msg: &str,
+    ) -> String {
+        Self::git(&self.work, &["fetch", "--quiet", "origin", from_branch]);
+        let exists = Command::new("git")
+            .arg("-C")
+            .arg(&self.work)
+            .args(["rev-parse", "--verify", "--quiet", branch])
+            .output()
+            .unwrap()
+            .status
+            .success();
+        if exists {
+            Self::git(&self.work, &["checkout", "--quiet", branch]);
+            if branch == from_branch {
+                Self::git(
+                    &self.work,
+                    &[
+                        "reset",
+                        "--hard",
+                        "--quiet",
+                        &format!("origin/{from_branch}"),
+                    ],
+                );
+            }
+        } else {
+            Self::git(&self.work, &["checkout", "--quiet", from_branch]);
+            Self::git(
+                &self.work,
+                &[
+                    "reset",
+                    "--hard",
+                    "--quiet",
+                    &format!("origin/{from_branch}"),
+                ],
+            );
+            Self::git(&self.work, &["checkout", "--quiet", "-b", branch]);
+        }
+        if let Some(parent) = self.work.join(file).parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(self.work.join(file), content).unwrap();
+        Self::git(&self.work, &["add", file]);
+        Self::git(&self.work, &["commit", "--quiet", "-m", msg]);
+        Self::git(&self.work, &["push", "--quiet", "origin", branch]);
+        Self::git(&self.work, &["rev-parse", "HEAD"])
+    }
+
+    fn merge_branch_into(&self, target: &str, other: &str, msg: &str) -> String {
+        Self::git(&self.work, &["checkout", "--quiet", target]);
+        Self::git(
+            &self.work,
+            &["merge", "--quiet", "--no-ff", "-m", msg, other],
+        );
+        Self::git(&self.work, &["push", "--quiet", "origin", target]);
+        Self::git(&self.work, &["rev-parse", "HEAD"])
+    }
+
+    fn tip(&self, branch: &str) -> String {
+        Self::git(&self.bare, &["rev-parse", &format!("refs/heads/{branch}")])
+    }
+
+    fn has_branch(&self, branch: &str) -> bool {
+        Command::new("git")
+            .arg("-C")
+            .arg(&self.bare)
+            .args([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{branch}"),
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+
+    fn install_pre_receive(&self, script: &str) {
+        let hook = self.bare.join("hooks/pre-receive");
+        fs::write(&hook, script).unwrap();
+        let mut perms = fs::metadata(&hook).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&hook, perms).unwrap();
+    }
+}
+
+impl Drop for BareRepo {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[derive(Clone)]
+struct FakePr {
+    state: String,
+    base_ref: String,
+    head_ref: String,
+    head_oid: String,
+    is_cross_repository: bool,
+    /// Sequence of `.base.sha` values returned by GET `repos/<r>/pulls/<n>`.
+    base_shas: VecDeque<String>,
+    /// Value written into `base_shas` on PATCH (None = keep current/stale).
+    patch_syncs_to: Option<String>,
+    /// GraphQL required checks for `up_to_date` mode.
+    pr_checks: VecDeque<Value>,
+}
+
+struct FakeStore {
+    trunks: BTreeMap<String, Value>,
+    merges: BTreeMap<String, Value>,
+    reviews: BTreeMap<String, Value>,
+    units: BTreeMap<String, Value>,
+    intents: BTreeMap<String, Value>,
+    holds: BTreeMap<String, Value>,
+    findings: BTreeMap<String, Value>,
+    next_seq: u64,
+    store_busy_remaining: usize,
+    force_start_refusal: VecDeque<String>,
+    force_merge_unit_refusal: Option<String>,
+    applied_actions: Vec<(String, String, Value)>,
+}
+
+impl FakeStore {
+    fn new() -> Self {
+        Self {
+            trunks: BTreeMap::new(),
+            merges: BTreeMap::new(),
+            reviews: BTreeMap::new(),
+            units: BTreeMap::new(),
+            intents: BTreeMap::new(),
+            holds: BTreeMap::new(),
+            findings: BTreeMap::new(),
+            next_seq: 1,
+            store_busy_remaining: 0,
+            force_start_refusal: VecDeque::new(),
+            force_merge_unit_refusal: None,
+            applied_actions: vec![],
+        }
+    }
+
+    fn obj_id(kind: &str, key: &str) -> Value {
+        json!({
+            "object_type": kind,
+            "namespace": {"instance": "vps://palantirkc", "account": "root"},
+            "native_key": key,
+        })
+    }
+
+    fn wrap_fields(fields: &Value) -> Value {
+        let map: Map<String, Value> = fields
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(_, v)| !v.is_null())
+            .map(|(k, v)| (k.clone(), json!({"kind": "value", "value": v})))
+            .collect();
+        Value::Object(map)
+    }
+
+    fn table(&self, kind: &str) -> &BTreeMap<String, Value> {
+        match kind {
+            "trunk" => &self.trunks,
+            "merge" => &self.merges,
+            "review" => &self.reviews,
+            "unit" => &self.units,
+            "intent" => &self.intents,
+            "hold" => &self.holds,
+            "finding" => &self.findings,
+            other => panic!("unexpected object_type: {other}"),
+        }
+    }
+
+    fn has_active_hold(&self, kind: &str, key: &str) -> bool {
+        self.holds.values().any(|h| {
+            h["status"] == "active"
+                && h["subject"]["object_type"] == kind
+                && h["subject"]["native_key"] == key
+        })
+    }
+
+    fn matches_filter(fields: &Value, clause: &Value) -> bool {
+        if let Some(pair) = clause.get("eq").and_then(Value::as_array) {
+            let k = pair[0].as_str().unwrap();
+            return fields.get(k).unwrap_or(&Value::Null) == &pair[1];
+        }
+        if let Some(pair) = clause.get("in").and_then(Value::as_array) {
+            let k = pair[0].as_str().unwrap();
+            let v = fields.get(k).unwrap_or(&Value::Null);
+            return pair[1]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|item| item == v));
+        }
+        true
+    }
+
+    fn refuse(code: &str) -> Value {
+        json!({
+            "status": "refused",
+            "code": "submission_criteria",
+            "failed": [code],
+        })
+    }
+
+    fn handle(&mut self, argv: &[String], input: &Value, now_secs: u64) -> Value {
+        if self.store_busy_remaining > 0 {
+            self.store_busy_remaining -= 1;
+            return json!({"status": "refused", "code": "store_busy"});
+        }
+        let now_str = format_utc(now_secs);
+        match argv.first().map(String::as_str) {
+            Some("get") => {
+                let kind = input["id"]["object_type"].as_str().unwrap();
+                let key = input["id"]["native_key"].as_str().unwrap();
+                let Some(fields) = self.table(kind).get(key) else {
+                    return json!({"status": "refused", "code": "unavailable"});
+                };
+                json!({
+                    "status": "ok",
+                    "now": now_secs,
+                    "schema": {"work": {"version": 34}},
+                    "result": {
+                        "objects": [{
+                            "id": Self::obj_id(kind, key),
+                            "head": "r1",
+                            "observations": [{
+                                "revision": "r1",
+                                "change": "update",
+                                "fields": Self::wrap_fields(fields),
+                            }],
+                        }]
+                    }
+                })
+            }
+            Some("search") => {
+                let kind = input["object_type"].as_str().unwrap();
+                let clauses = input["where"]["all"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let objs: Vec<Value> = self
+                    .table(kind)
+                    .iter()
+                    .filter(|(_, f)| clauses.iter().all(|c| Self::matches_filter(f, c)))
+                    .map(|(k, f)| {
+                        json!({
+                            "id": Self::obj_id(kind, k),
+                            "head": {"fields": Self::wrap_fields(f)},
+                        })
+                    })
+                    .collect();
+                json!({
+                    "status": "ok",
+                    "now": now_secs,
+                    "schema": {"work": {"version": 34}},
+                    "result": {
+                        "basis": {"qualified": true},
+                        "objects": objs,
+                        "continuation": null,
+                    }
+                })
+            }
+            Some("action") if argv.get(1).map(String::as_str) == Some("validate") => {
+                let action = input["action_type"].as_str().unwrap();
+                let params = &input["parameters"];
+                if action == "merge_unit" {
+                    if let Some(refusal) = &self.force_merge_unit_refusal {
+                        return json!({
+                            "status": "ok",
+                            "result": {
+                                "valid": false,
+                                "criteria": [{"code": refusal, "passed": false}],
+                            }
+                        });
+                    }
+                    let ukey = params["unit"]["native_key"].as_str().unwrap();
+                    let head = params["head"].as_str().unwrap();
+                    let mut failed = vec![];
+                    match self.units.get(ukey) {
+                        None => failed.push("unit_not_accepted"),
+                        Some(u) => {
+                            if u["state"] != "accepted" || u["head"].as_str() != Some(head) {
+                                failed.push("unit_not_accepted");
+                            }
+                            if self.has_active_hold("unit", ukey) {
+                                failed.push("held");
+                            }
+                            if let Some(ik) = params["intent"]["native_key"].as_str()
+                                && self.has_active_hold("intent", ik)
+                            {
+                                failed.push("held");
+                            }
+                        }
+                    }
+                    let criteria: Vec<Value> = failed
+                        .iter()
+                        .map(|c| json!({"code": c, "passed": false}))
+                        .collect();
+                    return json!({
+                        "status": "ok",
+                        "result": {"valid": failed.is_empty(), "criteria": criteria},
+                    });
+                }
+                json!({"status": "ok", "result": {"valid": true, "criteria": []}})
+            }
+            Some("action") if argv.get(1).map(String::as_str) == Some("apply") => {
+                let action = input["action_type"].as_str().unwrap();
+                let role = input["role"].as_str().unwrap_or("");
+                let params = &input["parameters"];
+                self.applied_actions
+                    .push((action.to_owned(), role.to_owned(), params.clone()));
+                self.apply_action(action, role, params, &now_str)
+            }
+            other => panic!("unexpected ont argv: {other:?} {argv:?}"),
+        }
+    }
+
+    fn apply_action(&mut self, action: &str, role: &str, p: &Value, now: &str) -> Value {
+        match action {
+            "request_merge" => {
+                if !matches!(role, "lead" | "dispatch") {
+                    return json!({"status": "refused", "code": "not_granted"});
+                }
+                let tk = p["trunk"]["native_key"].as_str().unwrap();
+                let repo = p["repository"].as_str().unwrap();
+                let pr_num = p["pull_request"].as_i64().unwrap();
+                let head = p["head"].as_str().unwrap();
+                let rk = p["review"]["native_key"].as_str().unwrap();
+                let Some(trunk) = self.trunks.get(tk) else {
+                    return Self::refuse("unknown_trunk");
+                };
+                if trunk["repository"].as_str() != Some(repo) {
+                    return Self::refuse("unknown_trunk");
+                }
+                let Some(rev) = self.reviews.get(rk) else {
+                    return Self::refuse("review_not_accepting");
+                };
+                if rev["status"] != "closed"
+                    || rev["verdict"] != "accept"
+                    || rev["kind"] != "packet"
+                    || rev["repository"].as_str() != Some(repo)
+                    || rev["head"].as_str() != Some(head)
+                    || rev["pull_request"].as_i64() != Some(pr_num)
+                {
+                    return Self::refuse("review_not_accepting");
+                }
+                let fam = rev["family"].as_str();
+                let af = rev["author_family"].as_str();
+                if fam.is_none() || af.is_none() || fam == af {
+                    return Self::refuse("review_same_family");
+                }
+                if self.has_active_hold("trunk", tk) {
+                    return Self::refuse("held");
+                }
+                if let Some(uk) = p["unit"]["native_key"].as_str()
+                    && self.has_active_hold("unit", uk)
+                {
+                    return Self::refuse("unit_held");
+                }
+                if let Some(ik) = p["intent"]["native_key"].as_str()
+                    && self.has_active_hold("intent", ik)
+                {
+                    return Self::refuse("unit_held");
+                }
+                if (p.get("approved_by").is_some() || p.get("approval_reason").is_some())
+                    && (role != "lead"
+                        || p.get("approved_by").is_none()
+                        || p.get("approval_reason").is_none())
+                {
+                    return Self::refuse("approval_not_the_leads");
+                }
+                let already_landed = self.merges.values().any(|m| {
+                    m["trunk"]["native_key"].as_str() == Some(tk)
+                        && m["pull_request"].as_i64() == Some(pr_num)
+                        && m["head"].as_str() == Some(head)
+                        && m["outcome"] == "landed"
+                });
+                if already_landed {
+                    return Self::refuse("already_landed");
+                }
+                let merge_open = self.merges.values().any(|m| {
+                    m["trunk"]["native_key"].as_str() == Some(tk)
+                        && m["pull_request"].as_i64() == Some(pr_num)
+                        && matches!(m["status"].as_str(), Some("queued" | "started"))
+                });
+                if merge_open {
+                    return Self::refuse("merge_open");
+                }
+                if let Some(uk) = p["unit"]["native_key"].as_str() {
+                    let Some(u) = self.units.get(uk) else {
+                        return Self::refuse("unit_not_accepted");
+                    };
+                    if u["state"] != "accepted" || u["head"].as_str() != Some(head) {
+                        return Self::refuse("unit_not_accepted");
+                    }
+                    if matches!(u["class"].as_str(), Some("contract" | "effect"))
+                        && u["approved_head"].as_str() != Some(head)
+                    {
+                        return Self::refuse("not_approved");
+                    }
+                }
+                let key = format!("mrg-{:04}", self.next_seq);
+                self.next_seq += 1;
+                let mut obj = json!({
+                    "trunk": Self::obj_id("trunk", tk),
+                    "repository": repo,
+                    "pull_request": pr_num,
+                    "head": head,
+                    "review": Self::obj_id("review", rk),
+                    "head_branch": p["head_branch"],
+                    "requested_by": p["requested_by"],
+                    "status": "queued",
+                    "outcome": "pending",
+                    "queued_at": now,
+                });
+                for opt in ["unit", "intent", "approved_by", "approval_reason"] {
+                    if let Some(v) = p.get(opt) {
+                        obj[opt] = v.clone();
+                    }
+                }
+                self.merges.insert(key.clone(), obj);
+                json!({
+                    "status": "ok",
+                    "result": {
+                        "outcome": "applied",
+                        "edits": [{"change": "initial", "id": Self::obj_id("merge", &key)}],
+                    }
+                })
+            }
+            "sync_trunk" => {
+                if role != "train" {
+                    return Self::refuse("not_the_train");
+                }
+                let tk = p["trunk"]["native_key"].as_str().unwrap();
+                let Some(t) = self.trunks.get_mut(tk) else {
+                    return Self::refuse("unknown_trunk");
+                };
+                if !t["active_merge"].is_null() {
+                    return Self::refuse("trunk_busy");
+                }
+                t["tip"] = p["tip"].clone();
+                json!({"status": "ok", "result": {"outcome": "applied", "edits": []}})
+            }
+            "start_merge" => {
+                if role != "train" {
+                    return Self::refuse("not_the_train");
+                }
+                if let Some(forced) = self.force_start_refusal.pop_front() {
+                    return Self::refuse(&forced);
+                }
+                let mk = p["merge"]["native_key"].as_str().unwrap();
+                let tk = p["trunk"]["native_key"].as_str().unwrap();
+                let rk = p["review"]["native_key"].as_str().unwrap();
+                let Some(m) = self.merges.get(mk).cloned() else {
+                    return Self::refuse("merge_not_queued");
+                };
+                if m["status"] != "queued" {
+                    return Self::refuse("merge_not_queued");
+                }
+                if m["trunk"]["native_key"].as_str() != Some(tk) {
+                    return Self::refuse("trunk_differs");
+                }
+                let Some(t) = self.trunks.get(tk).cloned() else {
+                    return Self::refuse("trunk_differs");
+                };
+                if !t["active_merge"].is_null() {
+                    return Self::refuse("trunk_busy");
+                }
+                if t["tip"].as_str() != p["base"].as_str() {
+                    return Self::refuse("base_moved");
+                }
+                if self.has_active_hold("trunk", tk) {
+                    return Self::refuse("held");
+                }
+                if let Some(uk) = p["unit"]["native_key"].as_str() {
+                    if self.has_active_hold("unit", uk) {
+                        return Self::refuse("unit_held");
+                    }
+                    let u = self.units.get(uk);
+                    if u.is_none_or(|u| {
+                        u["state"] != "accepted" || u["head"].as_str() != m["head"].as_str()
+                    }) {
+                        return Self::refuse("unit_not_accepted");
+                    }
+                }
+                if let Some(ik) = p["intent"]["native_key"].as_str()
+                    && self.has_active_hold("intent", ik)
+                {
+                    return Self::refuse("unit_held");
+                }
+                let rev_ok = self
+                    .reviews
+                    .get(rk)
+                    .is_some_and(|r| r["status"] == "closed" && r["verdict"] == "accept");
+                if !rev_ok {
+                    return Self::refuse("review_not_accepting");
+                }
+                if p["overlap_guarded"] == true && m["approved_by"].is_null() {
+                    return Self::refuse("overlap_needs_approval");
+                }
+                let m_mut = self.merges.get_mut(mk).unwrap();
+                m_mut["status"] = json!("started");
+                m_mut["mode"] = p["mode"].clone();
+                m_mut["base"] = p["base"].clone();
+                m_mut["candidate"] = p["candidate"].clone();
+                m_mut["candidate_tree"] = p["candidate_tree"].clone();
+                m_mut["overlap_files"] = p["overlap_files"].clone();
+                m_mut["overlap_guarded"] = p["overlap_guarded"].clone();
+                m_mut["relevels"] = p["relevels"].clone();
+                m_mut["queued_seconds"] = p["queued_seconds"].clone();
+                m_mut["started_at"] = json!(now);
+                self.trunks.get_mut(tk).unwrap()["active_merge"] = Self::obj_id("merge", mk);
+                json!({"status": "ok", "result": {"outcome": "applied", "edits": []}})
+            }
+            "permit_landing" => {
+                if role != "train" {
+                    return Self::refuse("not_the_train");
+                }
+                let mk = p["merge"]["native_key"].as_str().unwrap();
+                let tk = p["trunk"]["native_key"].as_str().unwrap();
+                let rk = p["review"]["native_key"].as_str().unwrap();
+                let Some(m) = self.merges.get(mk).cloned() else {
+                    return Self::refuse("merge_not_started");
+                };
+                if m["status"] != "started" {
+                    return Self::refuse("merge_not_started");
+                }
+                if self.has_active_hold("trunk", tk) {
+                    return Self::refuse("held");
+                }
+                if let Some(uk) = p["unit"]["native_key"].as_str() {
+                    if self.has_active_hold("unit", uk) {
+                        return Self::refuse("unit_held");
+                    }
+                    let u = self.units.get(uk);
+                    if u.is_none_or(|u| {
+                        u["state"] != "accepted" || u["head"].as_str() != m["head"].as_str()
+                    }) {
+                        return Self::refuse("unit_not_accepted");
+                    }
+                }
+                if let Some(ik) = p["intent"]["native_key"].as_str()
+                    && self.has_active_hold("intent", ik)
+                {
+                    return Self::refuse("unit_held");
+                }
+                let rev_ok = self
+                    .reviews
+                    .get(rk)
+                    .is_some_and(|r| r["status"] == "closed" && r["verdict"] == "accept");
+                if !rev_ok {
+                    return Self::refuse("review_not_accepting");
+                }
+                self.merges.get_mut(mk).unwrap()["permitted_at"] = json!(now);
+                json!({"status": "ok", "result": {"outcome": "applied", "edits": []}})
+            }
+            "close_merge" => {
+                if role != "train" {
+                    return Self::refuse("not_the_train");
+                }
+                let mk = p["merge"]["native_key"].as_str().unwrap();
+                let tk = p["trunk"]["native_key"].as_str().unwrap();
+                let outcome = p["outcome"].as_str().unwrap();
+                let Some(m) = self.merges.get(mk).cloned() else {
+                    return Self::refuse("merge_not_started");
+                };
+                if m["status"] != "started" {
+                    return Self::refuse("merge_not_started");
+                }
+                if outcome == "landed" {
+                    if m["permitted_at"].is_null() {
+                        return Self::refuse("landed_not_permitted");
+                    }
+                    if p["check_conclusion"].as_str() != Some("success") {
+                        return Self::refuse("landed_needs_check");
+                    }
+                    if p.get("merged_commit").is_none() {
+                        return Self::refuse("landed_needs_commit");
+                    }
+                    if m["mode"] == "machine_merge"
+                        && p["merged_commit"].as_str() != m["candidate"].as_str()
+                    {
+                        return Self::refuse("landed_not_the_candidate");
+                    }
+                } else if p.get("merged_commit").is_some() {
+                    return Self::refuse("landed_needs_commit");
+                }
+                let m_mut = self.merges.get_mut(mk).unwrap();
+                m_mut["status"] = json!("closed");
+                m_mut["outcome"] = json!(outcome);
+                m_mut["closed_at"] = json!(now);
+                m_mut["landing_seconds"] = p["landing_seconds"].clone();
+                for opt in [
+                    "merged_commit",
+                    "check_conclusion",
+                    "check_seconds",
+                    "detail",
+                ] {
+                    if let Some(v) = p.get(opt) {
+                        m_mut[opt] = v.clone();
+                    }
+                }
+                let t_mut = self.trunks.get_mut(tk).unwrap();
+                t_mut["active_merge"] = Value::Null;
+                if let Some(mc) = p.get("merged_commit") {
+                    t_mut["tip"] = mc.clone();
+                }
+                json!({"status": "ok", "result": {"outcome": "applied", "edits": []}})
+            }
+            "refuse_merge" => {
+                if role != "train" {
+                    return Self::refuse("not_the_train");
+                }
+                let mk = p["merge"]["native_key"].as_str().unwrap();
+                let Some(m) = self.merges.get_mut(mk) else {
+                    return Self::refuse("merge_not_queued");
+                };
+                if m["status"] != "queued" {
+                    return Self::refuse("merge_not_queued");
+                }
+                m["status"] = json!("closed");
+                m["outcome"] = p["outcome"].clone();
+                m["closed_at"] = json!(now);
+                for opt in ["overlap_files", "overlap_guarded", "detail"] {
+                    if let Some(v) = p.get(opt) {
+                        m[opt] = v.clone();
+                    }
+                }
+                json!({"status": "ok", "result": {"outcome": "applied", "edits": []}})
+            }
+            "withdraw_merge" => {
+                if !matches!(role, "lead" | "dispatch") {
+                    return json!({"status": "refused", "code": "not_granted"});
+                }
+                let mk = p["merge"]["native_key"].as_str().unwrap();
+                let req_by = p["requested_by"].as_str().unwrap();
+                let Some(m) = self.merges.get_mut(mk) else {
+                    return Self::refuse("merge_not_queued");
+                };
+                if m["status"] != "queued" {
+                    return Self::refuse("merge_not_queued");
+                }
+                if role != "lead" && m["requested_by"].as_str() != Some(req_by) {
+                    return Self::refuse("not_the_requester");
+                }
+                m["status"] = json!("closed");
+                m["outcome"] = json!("withdrawn");
+                m["closed_at"] = json!(now);
+                json!({"status": "ok", "result": {"outcome": "applied", "edits": []}})
+            }
+            "merge_unit" => {
+                if let Some(refusal) = &self.force_merge_unit_refusal {
+                    return Self::refuse(refusal);
+                }
+                let uk = p["unit"]["native_key"].as_str().unwrap();
+                let head = p["head"].as_str().unwrap();
+                let Some(u) = self.units.get_mut(uk) else {
+                    return Self::refuse("unit_not_accepted");
+                };
+                if u["state"] != "accepted" || u["head"].as_str() != Some(head) {
+                    return Self::refuse("unit_not_accepted");
+                }
+                u["state"] = json!("merged");
+                u["merged_commit"] = p["merged_commit"].clone();
+                json!({"status": "ok", "result": {"outcome": "applied", "edits": []}})
+            }
+            "open_finding" => {
+                let fk = p["finding"]["native_key"].as_str().unwrap();
+                if self.findings.contains_key(fk) {
+                    return json!({"status": "refused", "code": "revision_conflict"});
+                }
+                self.findings.insert(
+                    fk.to_owned(),
+                    json!({
+                        "kind": p["kind"],
+                        "detector": p["detector"],
+                        "summary": p["summary"],
+                        "evidence": p.get("evidence").cloned().unwrap_or(Value::Null),
+                        "severity": p["severity"],
+                        "subject": p.get("subject").cloned().unwrap_or(Value::Null),
+                        "state": "open",
+                    }),
+                );
+                json!({
+                    "status": "ok",
+                    "result": {
+                        "outcome": "applied",
+                        "edits": [{"change": "initial", "id": Self::obj_id("finding", fk)}],
+                    }
+                })
+            }
+            other => panic!("unexpected action: {other}"),
+        }
+    }
+}
+
+type CheckPollHook = Box<dyn FnMut(&mut FakeStore)>;
+
+struct Bed<'a> {
+    repo: &'a BareRepo,
+    store: FakeStore,
+    prs: BTreeMap<u64, FakePr>,
+    /// Commit check-runs for `machine_merge` mode, keyed by commit SHA (or `"*"` default).
+    commit_checks: BTreeMap<String, VecDeque<Value>>,
+    /// Recorded `lead-review` status posts: `(commit, state, description)`.
+    status_posts: Vec<(String, String, String)>,
+    /// Recorded `gh` calls.
+    gh_calls: Vec<Vec<String>>,
+    /// Recorded `git` push calls.
+    git_pushes: Vec<Vec<String>>,
+    /// Recorded `systemctl` calls.
+    systemctl_calls: Vec<Vec<String>>,
+    systemctl_ok: bool,
+    /// When true, `gh pr merge` actually performs the merge on the bare origin (`up_to_date` mode).
+    pr_merge_lands_on_origin: bool,
+    /// Optional hook triggered on commit check read (e.g., to revoke review or set hold during R7).
+    on_check_poll: Option<CheckPollHook>,
+    /// Optional extra commit pushed onto `main` right after landing and before R10 read-back.
+    land_extra_after_push: Option<(&'static str, &'static str, &'static str)>,
+    env_role: Option<String>,
+    base_instant: Instant,
+    clock: Duration,
+    wall_base_secs: u64,
+}
+
+impl<'a> Bed<'a> {
+    fn new(repo: &'a BareRepo) -> Self {
+        let policy = json!({
+            "models": {"allowed": ["opus"], "never": []},
+            "accounts": {"claude": ["/root/.claude"]},
+            "repositories": {REPO: {"clone": repo.work.to_str().unwrap()}},
+            "units": {
+                "directory": repo.root.to_str().unwrap(),
+                "approval": {
+                    "contract": "verifier",
+                    "guarded": ["guarded.txt", "guarded/**"],
+                    "sample": 5,
+                }
+            },
+            "merge": {"check_minutes": 90},
+        });
+        fs::write(&repo.policy, policy.to_string()).unwrap();
+        let mut store = FakeStore::new();
+        store.trunks.insert(
+            TRUNK_KEY.to_owned(),
+            json!({
+                "repository": REPO,
+                "branch": "main",
+                "tip": repo.tip("main"),
+                "active_merge": null,
+                "declared_at": "2026-12-10T00:00:00Z",
+            }),
+        );
+        Self {
+            repo,
+            store,
+            prs: BTreeMap::new(),
+            commit_checks: BTreeMap::new(),
+            status_posts: vec![],
+            gh_calls: vec![],
+            git_pushes: vec![],
+            systemctl_calls: vec![],
+            systemctl_ok: true,
+            pr_merge_lands_on_origin: true,
+            on_check_poll: None,
+            land_extra_after_push: None,
+            env_role: None,
+            base_instant: Instant::now(),
+            clock: Duration::ZERO,
+            wall_base_secs: 1_796_860_800, // 2026-12-10T00:00:00Z
+        }
+    }
+
+    fn add_pr(&mut self, num: u64, branch: &str, head: &str, base_sha: &str) {
+        self.prs.insert(
+            num,
+            FakePr {
+                state: "OPEN".to_owned(),
+                base_ref: "main".to_owned(),
+                head_ref: branch.to_owned(),
+                head_oid: head.to_owned(),
+                is_cross_repository: false,
+                base_shas: VecDeque::from([base_sha.to_owned()]),
+                patch_syncs_to: Some(self.repo.tip("main")),
+                pr_checks: VecDeque::from([json!([{
+                    "__typename": "CheckRun",
+                    "name": "rust",
+                    "status": "COMPLETED",
+                    "conclusion": "SUCCESS",
+                    "isRequired": true,
+                    "checkSuite": {"workflowRun": {"url": "https://github.com/o/r/actions/runs/1"}},
+                }])]),
+            },
+        );
+    }
+
+    fn add_accept_review(&mut self, key: &str, pr_num: u64, head: &str) {
+        self.store.reviews.insert(
+            key.to_owned(),
+            json!({
+                "kind": "packet",
+                "status": "closed",
+                "verdict": "accept",
+                "repository": REPO,
+                "pull_request": pr_num,
+                "head": head,
+                "family": "anthropic",
+                "author_family": "google",
+                "closed_at": format_utc(self.wall_base_secs + self.clock.as_secs()),
+            }),
+        );
+    }
+
+    fn set_commit_check_success(&mut self) {
+        self.commit_checks.insert(
+            "*".to_owned(),
+            VecDeque::from([json!({
+                "check_runs": [{
+                    "id": 100,
+                    "name": "rust",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "completed_at": "2026-12-10T00:05:00Z",
+                    "app": {"id": 15368, "slug": "github-actions"},
+                }]
+            })]),
+        );
+    }
+
+    fn req(&mut self, body: &Value) -> Result<merge::Output, Failure> {
+        merge::execute(self, &os_args(&["request"]), body.to_string().as_bytes())
+    }
+
+    fn run_all(&mut self) -> Result<merge::Output, Failure> {
+        merge::execute(self, &os_args(&["run"]), b"")
+    }
+
+    fn run_once(&mut self) -> Result<merge::Output, Failure> {
+        merge::execute(self, &os_args(&["run", "--once"]), b"")
+    }
+
+    fn status(&mut self, text: bool) -> Result<merge::Output, Failure> {
+        let argv = if text {
+            os_args(&["status", "--text"])
+        } else {
+            os_args(&["status"])
+        };
+        merge::execute(self, &argv, b"")
+    }
+
+    fn withdraw(&mut self, body: &Value) -> Result<merge::Output, Failure> {
+        merge::execute(self, &os_args(&["withdraw"]), body.to_string().as_bytes())
+    }
+
+    fn approve(&mut self, body: &Value) -> Result<merge::Output, Failure> {
+        merge::execute(self, &os_args(&["approve"]), body.to_string().as_bytes())
+    }
+}
+
+impl System for Bed<'_> {
+    fn call(&mut self, program: &str, argv: &[String], input: &Value, ms: u64) -> Answer {
+        if program == "/usr/bin/env" {
+            return Host.call(program, argv, input, ms);
+        }
+        if program == "git" {
+            let bare_str = self.repo.bare.to_str().unwrap();
+            let rewritten: Vec<String> = argv
+                .iter()
+                .map(|a| {
+                    if a == "https://github.com/o/r.git" {
+                        bare_str.to_owned()
+                    } else {
+                        a.clone()
+                    }
+                })
+                .collect();
+            let is_push = rewritten.iter().any(|a| a == "push");
+            if is_push {
+                self.git_pushes.push(rewritten.clone());
+            }
+            let reply = Host.call("git", &rewritten, input, ms)?;
+            if is_push
+                && reply.success
+                && rewritten.iter().any(|a| a.ends_with(":refs/heads/main"))
+                && let Some((f, c, m)) = self.land_extra_after_push.take()
+            {
+                // Fast-forward seed's main to bare main, then add an extra commit on top.
+                BareRepo::git(&self.repo.work, &["fetch", "--quiet", "origin", "main"]);
+                BareRepo::git(&self.repo.work, &["checkout", "--quiet", "main"]);
+                BareRepo::git(&self.repo.work, &["reset", "--hard", "origin/main"]);
+                self.repo.commit_on("main", f, c, m);
+            }
+            return Ok(reply);
+        }
+        if program == "ont" {
+            let now = self.wall_base_secs + self.clock.as_secs();
+            let ans = self.store.handle(argv, input, now);
+            let bytes = serde_json::to_vec(&ans).unwrap();
+            let ok = ans["status"] == "ok";
+            return Ok(Reply {
+                success: ok,
+                exit: Some(if ok { 0 } else { 1 }),
+                stdout: bytes.clone(),
+                bytes,
+            });
+        }
+        if program == "systemctl" {
+            self.systemctl_calls.push(argv.to_vec());
+            return Ok(Reply {
+                success: self.systemctl_ok,
+                exit: Some(if self.systemctl_ok { 0 } else { 5 }),
+                stdout: vec![],
+                bytes: if self.systemctl_ok {
+                    vec![]
+                } else {
+                    b"Unit ap-merge.service not found.".to_vec()
+                },
+            });
+        }
+        if program == "gh" {
+            self.gh_calls.push(argv.to_vec());
+            if argv.starts_with(&["pr".into(), "view".into()]) {
+                let num: u64 = argv[2].parse().unwrap();
+                let pr = self.prs.get(&num).expect("pr exists");
+                let v = json!({
+                    "state": pr.state,
+                    "baseRefName": pr.base_ref,
+                    "headRefName": pr.head_ref,
+                    "headRefOid": pr.head_oid,
+                    "isCrossRepository": pr.is_cross_repository,
+                });
+                let bytes = serde_json::to_vec(&v).unwrap();
+                return Ok(Reply {
+                    success: true,
+                    exit: Some(0),
+                    stdout: bytes.clone(),
+                    bytes,
+                });
+            }
+            if argv.starts_with(&["pr".into(), "merge".into()]) {
+                assert!(
+                    !argv.iter().any(|a| a.starts_with("--ad")),
+                    "forbidden flag in gh pr merge: {argv:?}"
+                );
+                let num: u64 = argv[2].parse().unwrap();
+                if self.pr_merge_lands_on_origin {
+                    let head_ref = self.prs[&num].head_ref.clone();
+                    BareRepo::git(&self.repo.work, &["fetch", "--quiet", "origin", "main"]);
+                    BareRepo::git(&self.repo.work, &["checkout", "--quiet", "main"]);
+                    BareRepo::git(&self.repo.work, &["reset", "--hard", "origin/main"]);
+                    self.repo.merge_branch_into(
+                        "main",
+                        &head_ref,
+                        &format!("Merge pull request #{num} from o/{head_ref}"),
+                    );
+                    if let Some(pr) = self.prs.get_mut(&num) {
+                        pr.state = "MERGED".to_owned();
+                    }
+                    if let Some((f, c, m)) = self.land_extra_after_push.take() {
+                        self.repo.commit_on("main", f, c, m);
+                    }
+                    return Ok(Reply {
+                        success: true,
+                        exit: Some(0),
+                        stdout: b"merged\n".to_vec(),
+                        bytes: b"merged\n".to_vec(),
+                    });
+                }
+                return Ok(Reply {
+                    success: false,
+                    exit: Some(1),
+                    stdout: vec![],
+                    bytes: b"merge button refused".to_vec(),
+                });
+            }
+            if argv.first().map(String::as_str) == Some("api") {
+                if argv.get(1).map(String::as_str) == Some("graphql") {
+                    if let Some(mut hook) = self.on_check_poll.take() {
+                        hook(&mut self.store);
+                    }
+                    let num: u64 = argv
+                        .iter()
+                        .find_map(|a| a.strip_prefix("n="))
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    let pr = self.prs.get_mut(&num).unwrap();
+                    let checks = if pr.pr_checks.len() > 1 {
+                        pr.pr_checks.pop_front().unwrap()
+                    } else {
+                        pr.pr_checks.front().cloned().unwrap_or_else(|| json!([]))
+                    };
+                    let v = json!({
+                        "data": {
+                            "repository": {
+                                "pullRequest": {
+                                    "state": pr.state,
+                                    "isDraft": false,
+                                    "headRefOid": pr.head_oid,
+                                    "commits": {
+                                        "nodes": [{
+                                            "commit": {
+                                                "oid": pr.head_oid,
+                                                "statusCheckRollup": {
+                                                    "contexts": {
+                                                        "pageInfo": {"hasNextPage": false, "endCursor": null},
+                                                        "nodes": checks,
+                                                    }
+                                                }
+                                            }
+                                        }]
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    let bytes = serde_json::to_vec(&v).unwrap();
+                    return Ok(Reply {
+                        success: true,
+                        exit: Some(0),
+                        stdout: bytes.clone(),
+                        bytes,
+                    });
+                }
+                if argv.get(1).map(String::as_str) == Some("--method")
+                    && argv.get(2).map(String::as_str) == Some("POST")
+                    && argv[3].contains("/statuses/")
+                {
+                    let sha = argv[3].rsplit('/').next().unwrap().to_owned();
+                    let state = argv
+                        .iter()
+                        .find_map(|a| a.strip_prefix("state="))
+                        .unwrap_or("")
+                        .to_owned();
+                    let desc = argv
+                        .iter()
+                        .find_map(|a| a.strip_prefix("description="))
+                        .unwrap_or("")
+                        .to_owned();
+                    self.status_posts.push((sha, state, desc));
+                    let bytes = br#"{"state":"ok"}"#.to_vec();
+                    return Ok(Reply {
+                        success: true,
+                        exit: Some(0),
+                        stdout: bytes.clone(),
+                        bytes,
+                    });
+                }
+                if argv.get(1).map(String::as_str) == Some("--method")
+                    && argv.get(2).map(String::as_str) == Some("PATCH")
+                    && argv[3].contains("/pulls/")
+                {
+                    let num: u64 = argv[3].rsplit('/').next().unwrap().parse().unwrap();
+                    let pr = self.prs.get_mut(&num).unwrap();
+                    if let Some(target) = pr.patch_syncs_to.clone() {
+                        pr.base_shas.clear();
+                        pr.base_shas.push_back(target);
+                    }
+                    let cur = pr.base_shas.front().cloned().unwrap_or_default();
+                    let bytes = serde_json::to_vec(&json!({"base": {"sha": cur}})).unwrap();
+                    return Ok(Reply {
+                        success: true,
+                        exit: Some(0),
+                        stdout: bytes.clone(),
+                        bytes,
+                    });
+                }
+                if argv.len() == 2 && argv[1].contains("/pulls/") {
+                    let num: u64 = argv[1].rsplit('/').next().unwrap().parse().unwrap();
+                    let pr = self.prs.get_mut(&num).unwrap();
+                    let sha = if pr.base_shas.len() > 1 {
+                        pr.base_shas.pop_front().unwrap()
+                    } else {
+                        pr.base_shas.front().cloned().unwrap_or_default()
+                    };
+                    let bytes = serde_json::to_vec(&json!({"base": {"sha": sha}})).unwrap();
+                    return Ok(Reply {
+                        success: true,
+                        exit: Some(0),
+                        stdout: bytes.clone(),
+                        bytes,
+                    });
+                }
+                if argv.len() == 2 && argv[1].contains("/check-runs") {
+                    if let Some(mut hook) = self.on_check_poll.take() {
+                        hook(&mut self.store);
+                    }
+                    let commit = argv[1]
+                        .split("/commits/")
+                        .nth(1)
+                        .unwrap()
+                        .split('/')
+                        .next()
+                        .unwrap()
+                        .to_owned();
+                    let lookup_key = if self.commit_checks.contains_key(&commit) {
+                        commit
+                    } else {
+                        "*".to_owned()
+                    };
+                    let v = match self.commit_checks.get_mut(&lookup_key) {
+                        Some(q) if q.len() > 1 => q.pop_front().unwrap(),
+                        Some(q) => q
+                            .front()
+                            .cloned()
+                            .unwrap_or_else(|| json!({"check_runs": []})),
+                        None => json!({"check_runs": []}),
+                    };
+                    let bytes = serde_json::to_vec(&v).unwrap();
+                    return Ok(Reply {
+                        success: true,
+                        exit: Some(0),
+                        stdout: bytes.clone(),
+                        bytes,
+                    });
+                }
+            }
+            panic!("unexpected gh call: {argv:?}");
+        }
+        panic!("unexpected program: {program} {argv:?}");
+    }
+
+    fn policy_file(&self) -> Option<PathBuf> {
+        Some(self.repo.policy.clone())
+    }
+
+    fn environment(&self) -> Vec<(String, String)> {
+        let mut env = vec![
+            (
+                "PATH".to_owned(),
+                std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned()),
+            ),
+            (
+                "HOME".to_owned(),
+                self.repo.root.to_str().unwrap().to_owned(),
+            ),
+            (
+                "AP_MERGE_LOCK".to_owned(),
+                self.repo.lock.to_str().unwrap().to_owned(),
+            ),
+        ];
+        if let Some(role) = &self.env_role {
+            env.push(("ONT_ROLE".to_owned(), role.clone()));
+        }
+        env
+    }
+
+    fn now(&self) -> Instant {
+        self.base_instant + self.clock
+    }
+
+    fn wall(&self) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(self.wall_base_secs) + self.clock
+    }
+
+    fn pause(&mut self, duration: Duration) {
+        self.clock += duration;
+    }
+}
+
+fn req_body(pr_num: u64, head: &str) -> Value {
+    json!({
+        "repository": REPO,
+        "pull_request": pr_num,
+        "head": head,
+        "agent": "lead",
+        "session": "sess-lead",
+    })
+}
+
+// spec: specs/ap/merge.md#R1
+#[test]
+fn r1_invalid_args_and_members_refused_before_any_call() {
+    let repo = BareRepo::new("r1");
+    let mut bed = Bed::new(&repo);
+    for bad_args in [
+        &[][..],
+        &["nope"][..],
+        &["request", "extra"][..],
+        &["run", "--twice"][..],
+        &["status", "--json"][..],
+        &["withdraw", "x"][..],
+        &["approve", "x"][..],
+    ] {
+        let err = merge::execute(&mut bed, &os_args(bad_args), b"{}").unwrap_err();
+        assert_eq!(err.code, "usage", "{bad_args:?}");
+    }
+    // Unknown or malformed members refused `invalid_input` before any call.
+    let head = repo.tip("main");
+    for bad in [
+        json!([]),
+        json!({"repository": REPO, "pull_request": 1, "head": head, "agent": "a", "session": "s", "extra": 1}),
+        json!({"repository": "unknown/repo", "pull_request": 1, "head": head, "agent": "a", "session": "s"}),
+        json!({"repository": REPO, "pull_request": 0, "head": head, "agent": "a", "session": "s"}),
+        json!({"repository": REPO, "pull_request": 1, "head": "not-hex", "agent": "a", "session": "s"}),
+        json!({"repository": REPO, "pull_request": 1, "head": head, "agent": "", "session": "s"}),
+        json!({"repository": REPO, "pull_request": 1, "head": head, "agent": "a", "session": " "}),
+    ] {
+        let err = bed.req(&bad).unwrap_err();
+        assert_eq!(err.code, "invalid_input", "{bad}");
+    }
+    assert!(bed.gh_calls.is_empty());
+    assert!(bed.store.applied_actions.is_empty());
+}
+
+// spec: specs/ap/merge.md#R2
+#[test]
+fn r2_request_queues_and_reports_worker_not_started_and_refusals() {
+    let repo = BareRepo::new("r2");
+    let base = repo.tip("main");
+    let head = repo.commit_on("feat/r2", "a.txt", "new a\n", "pr change");
+    let mut bed = Bed::new(&repo);
+    bed.systemctl_ok = false;
+    bed.add_pr(10, "feat/r2", &head, &base);
+    bed.add_accept_review("rev-10", 10, &head);
+
+    // Best-effort systemctl failure keeps merge queued with worker: not_started, exit 0.
+    let out = bed.req(&req_body(10, &head)).unwrap();
+    assert_eq!(out.exit, 0);
+    assert_eq!(out.value["status"], "queued");
+    assert_eq!(out.value["position"], 1);
+    assert_eq!(out.value["worker"], "not_started");
+    assert_eq!(
+        bed.systemctl_calls,
+        vec![vec!["start", "--no-block", "ap-merge.service"]]
+    );
+
+    // Duplicate open merge -> store refusal `merge_open`.
+    let err = bed.req(&req_body(10, &head)).unwrap_err();
+    assert_eq!(err.code, "merge_open");
+
+    // PR refusals: closed, cross_repository, head_differs, base_differs, review_missing.
+    bed.prs.get_mut(&10).unwrap().state = "CLOSED".to_owned();
+    assert_eq!(bed.req(&req_body(10, &head)).unwrap_err().code, "closed");
+
+    bed.prs.get_mut(&10).unwrap().state = "OPEN".to_owned();
+    bed.prs.get_mut(&10).unwrap().is_cross_repository = true;
+    assert_eq!(
+        bed.req(&req_body(10, &head)).unwrap_err().code,
+        "cross_repository"
+    );
+
+    bed.prs.get_mut(&10).unwrap().is_cross_repository = false;
+    assert_eq!(
+        bed.req(&req_body(10, &base)).unwrap_err().code,
+        "head_differs"
+    );
+
+    bed.prs.get_mut(&10).unwrap().base_ref = "other".to_owned();
+    assert_eq!(
+        bed.req(&req_body(10, &head)).unwrap_err().code,
+        "base_differs"
+    );
+
+    bed.prs.get_mut(&10).unwrap().base_ref = "main".to_owned();
+    bed.store.reviews.get_mut("rev-10").unwrap()["verdict"] = json!("repair");
+    assert_eq!(
+        bed.req(&req_body(10, &head)).unwrap_err().code,
+        "review_missing"
+    );
+
+    // Missing author_family -> store refusal `review_same_family`.
+    bed.store.reviews.get_mut("rev-10").unwrap()["verdict"] = json!("accept");
+    bed.store.reviews.get_mut("rev-10").unwrap()["author_family"] = Value::Null;
+    // Withdraw first merge so `merge_open` doesn't trigger first.
+    let m1 = out.value["merge"].as_str().unwrap().to_owned();
+    bed.withdraw(&json!({"merge": m1, "agent": "lead", "session": "sess-lead"}))
+        .unwrap();
+    assert_eq!(
+        bed.req(&req_body(10, &head)).unwrap_err().code,
+        "review_same_family"
+    );
+
+    // Unknown trunk -> store refusal `unknown_trunk`.
+    bed.store.reviews.get_mut("rev-10").unwrap()["author_family"] = json!("google");
+    bed.store.trunks.clear();
+    assert_eq!(
+        bed.req(&req_body(10, &head)).unwrap_err().code,
+        "unknown_trunk"
+    );
+}
+
+// spec: specs/ap/merge.md#R3
+#[test]
+fn r3_lock_held_exits_busy_and_once_serves_single_merge() {
+    let repo = BareRepo::new("r3");
+    let base = repo.tip("main");
+    let h1 = repo.commit_on("feat/1", "a.txt", "a1\n", "pr 1");
+    let h2 = repo.commit_on("feat/2", "b.txt", "b2\n", "pr 2");
+    let mut bed = Bed::new(&repo);
+    bed.add_pr(1, "feat/1", &h1, &base);
+    bed.add_pr(2, "feat/2", &h2, &base);
+    bed.add_accept_review("rev-1", 1, &h1);
+    bed.add_accept_review("rev-2", 2, &h2);
+    bed.set_commit_check_success();
+    bed.req(&req_body(1, &h1)).unwrap();
+    bed.req(&req_body(2, &h2)).unwrap();
+
+    // Hold lock externally -> worker exits 0 with status "busy".
+    let held = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&repo.lock)
+        .unwrap();
+    rustix::fs::flock(&held, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+    let busy = bed.run_all().unwrap();
+    assert_eq!(busy.exit, 0);
+    assert_eq!(busy.value["status"], "busy");
+    rustix::fs::flock(&held, rustix::fs::FlockOperation::Unlock).unwrap();
+    drop(held);
+
+    // `--once` serves only PR #1 (up_to_date), leaving PR #2 queued.
+    let once = bed.run_once().unwrap();
+    assert_eq!(once.exit, 0, "{}", once.value);
+    assert_eq!(once.value["status"], "done", "{}", once.value);
+    assert_eq!(
+        once.value["merges"].as_array().unwrap().len(),
+        1,
+        "{}",
+        once.value
+    );
+    assert_eq!(once.value["merges"][0]["outcome"], "landed");
+    assert_eq!(once.value["merges"][0]["mode"], "up_to_date");
+
+    // Second run serves PR #2 (now machine_merge since main moved!).
+    let tip_after_1 = repo.tip("main");
+    bed.prs.get_mut(&2).unwrap().patch_syncs_to = Some(tip_after_1);
+    let rest = bed.run_all().unwrap();
+    assert_eq!(rest.exit, 0, "{}", rest.value);
+    assert_eq!(rest.value["merges"].as_array().unwrap().len(), 1);
+    assert_eq!(rest.value["merges"][0]["outcome"], "landed");
+    assert_eq!(rest.value["merges"][0]["mode"], "machine_merge");
+}
+
+// spec: specs/ap/merge.md#R4
+#[test]
+fn r4_sync_trunk_head_moved_review_missing_and_head_in_trunk() {
+    let repo = BareRepo::new("r4");
+    let base = repo.tip("main");
+    let h_moved = repo.commit_on("feat/moved", "a.txt", "m1\n", "m1");
+    let h_in = repo.commit_on("feat/in", "b.txt", "b_in\n", "in trunk");
+    let h_rev = repo.commit_on("feat/rev", "a.txt", "r1\n", "rev");
+
+    let mut bed = Bed::new(&repo);
+    bed.add_pr(1, "feat/moved", &h_moved, &base);
+    bed.add_pr(2, "feat/in", &h_in, &base);
+    bed.add_pr(3, "feat/rev", &h_rev, &base);
+    bed.add_accept_review("rev-1", 1, &h_moved);
+    bed.add_accept_review("rev-2", 2, &h_in);
+    bed.add_accept_review("rev-3", 3, &h_rev);
+
+    let m1 = bed.req(&req_body(1, &h_moved)).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let m2 = bed.req(&req_body(2, &h_in)).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let m3 = bed.req(&req_body(3, &h_rev)).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Move PR #1 head, merge PR #2 into main externally, revoke PR #3 review.
+    let h_moved2 = repo.commit_on("feat/moved", "a.txt", "m2\n", "m2");
+    bed.prs.get_mut(&1).unwrap().head_oid = h_moved2;
+    let new_main = repo.merge_branch_into("main", "feat/in", "external merge");
+    bed.store.reviews.get_mut("rev-3").unwrap()["status"] = json!("revoked");
+
+    let out = bed.run_all().unwrap();
+    assert_eq!(out.exit, 10, "{}", out.value);
+    assert_eq!(bed.store.trunks[TRUNK_KEY]["tip"], new_main);
+    assert_eq!(bed.store.merges[&m1]["outcome"], "head_moved");
+    assert_eq!(bed.store.merges[&m2]["outcome"], "failed");
+    assert_eq!(bed.store.merges[&m2]["detail"], "head_in_trunk");
+    assert_eq!(bed.store.merges[&m3]["outcome"], "review_missing");
+}
+
+// spec: specs/ap/deliver.md#R75
+// spec: specs/ap/merge.md#R5
+#[test]
+fn r5_merge_tree_kept_and_deterministic_candidate_held_by_clone() {
+    let repo = BareRepo::new("r5-cand");
+    let base = repo.tip("main");
+    let head = repo.commit_from("main", "feat/mm", "a.txt", "from pr\n", "pr change");
+    let tip = repo.commit_on("main", "b.txt", "from main\n", "main move");
+    assert_ne!(base, tip);
+
+    // Decision (8): merge_tree_kept writes the tree into the clone's object dir so commit-tree
+    // succeeds and the clone holds the tree and candidate commit passing accept::check.
+    let wt = repo.work.to_str().unwrap();
+    let tree = match accept::merge_tree_kept(&mut Host, wt, &tip, &head) {
+        MergeTree::Tree(t) => t,
+        other => panic!("expected clean tree, got {other:?}"),
+    };
+    let cat = Command::new("git")
+        .args(["-C", wt, "cat-file", "-t", &tree])
+        .output()
+        .unwrap();
+    assert!(cat.status.success());
+    assert_eq!(String::from_utf8_lossy(&cat.stdout).trim(), "tree");
+
+    let b1 = match merge::build_candidate(
+        &mut Host,
+        wt,
+        &CandidateSpec {
+            repository: REPO,
+            pull_request: 42,
+            head_branch: "feat/mm",
+            merge_key: "mrg-0001",
+            tip: &tip,
+            head: &head,
+        },
+    )
+    .unwrap()
+    {
+        CandidateBuild::Built(b) => b,
+        CandidateBuild::Conflict => panic!("unexpected conflict"),
+    };
+    let b2 = match merge::build_candidate(
+        &mut Host,
+        wt,
+        &CandidateSpec {
+            repository: REPO,
+            pull_request: 42,
+            head_branch: "feat/mm",
+            merge_key: "mrg-0001",
+            tip: &tip,
+            head: &head,
+        },
+    )
+    .unwrap()
+    {
+        CandidateBuild::Built(b) => b,
+        CandidateBuild::Conflict => panic!("unexpected conflict"),
+    };
+    let b_other = match merge::build_candidate(
+        &mut Host,
+        wt,
+        &CandidateSpec {
+            repository: REPO,
+            pull_request: 42,
+            head_branch: "feat/mm",
+            merge_key: "mrg-0002",
+            tip: &tip,
+            head: &head,
+        },
+    )
+    .unwrap()
+    {
+        CandidateBuild::Built(b) => b,
+        CandidateBuild::Conflict => panic!("unexpected conflict"),
+    };
+    assert_eq!(b1, b2, "same merge attempt gives identical commit");
+    assert_ne!(
+        b1.candidate, b_other.candidate,
+        "different merge attempt gives distinct commit"
+    );
+    assert_eq!(b1.candidate_tree, tree);
+    assert_eq!(
+        accept::tree(&mut Host, wt, &b1.candidate),
+        Tree::MachineMerge
+    );
+
+    // Verify subject, trailer, identity, no signature.
+    let raw = BareRepo::git(&repo.work, &["cat-file", "-p", &b1.candidate]);
+    assert!(raw.contains("Merge pull request #42 from o/feat/mm\n\nMerge-Attempt: mrg-0001"));
+    assert!(raw.contains("author ap merge <ap-merge@localhost>"));
+    assert!(raw.contains("committer ap merge <ap-merge@localhost>"));
+    assert!(!raw.contains("gpgsig"));
+}
+
+// spec: specs/ap/merge.md#R5
+// spec: specs/ap/merge.md#R6
+#[test]
+fn r5_r6_conflict_does_not_block_next_merge_and_start_retries_base_moved() {
+    let repo = BareRepo::new("r5-conflict");
+    let base = repo.tip("main");
+    let h_conflict = repo.commit_from("main", "feat/conf", "a.txt", "pr conflict\n", "pr conf");
+    let h_clean = repo.commit_from("main", "feat/clean", "b.txt", "pr clean\n", "pr clean");
+    // Advance main on a.txt -> conflicts with feat/conf, clean with feat/clean.
+    let tip = repo.commit_on("main", "a.txt", "main conflict\n", "main conf");
+
+    let mut bed = Bed::new(&repo);
+    bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip);
+    bed.add_pr(1, "feat/conf", &h_conflict, &base);
+    bed.add_pr(2, "feat/clean", &h_clean, &tip);
+    bed.add_accept_review("rev-1", 1, &h_conflict);
+    bed.add_accept_review("rev-2", 2, &h_clean);
+    bed.set_commit_check_success();
+    // Simulate one `base_moved` refusal on `start_merge` for PR #2 -> retries back to R4 and succeeds.
+    bed.store.force_start_refusal.push_back("base_moved".into());
+    // Also exercise `store_busy` retry through store.rs.
+    bed.store.store_busy_remaining = 1;
+
+    let m1 = bed.req(&req_body(1, &h_conflict)).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let m2 = bed.req(&req_body(2, &h_clean)).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let out = bed.run_all().unwrap();
+    // Exit 10 because PR #1 closed without landing while PR #2 landed cleanly!
+    assert_eq!(out.exit, 10, "{}", out.value);
+    assert_eq!(bed.store.merges[&m1]["outcome"], "conflict");
+    assert_eq!(bed.store.merges[&m2]["outcome"], "landed");
+}
+
+// spec: specs/ap/merge.md#R7
+#[test]
+fn r7_machine_merge_pushes_train_branch_and_failed_check_deletes_it() {
+    let repo = BareRepo::new("r7");
+    let base = repo.tip("main");
+    let head = repo.commit_from("main", "feat/r7", "a.txt", "pr a\n", "pr a");
+    let tip = repo.commit_on("main", "b.txt", "main b\n", "main b");
+
+    let mut bed = Bed::new(&repo);
+    bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip);
+    bed.add_pr(7, "feat/r7", &head, &base);
+    bed.add_accept_review("rev-7", 7, &head);
+    // Pending then failure on candidate check-run.
+    bed.commit_checks.insert(
+        "*".to_owned(),
+        VecDeque::from([
+            json!({"check_runs": [{"id": 1, "name": "rust", "status": "in_progress", "conclusion": null, "app": {"id": 15368}}]}),
+            json!({"check_runs": [{"id": 1, "name": "rust", "status": "completed", "conclusion": "failure", "app": {"id": 15368}}]}),
+        ]),
+    );
+    let m = bed.req(&req_body(7, &head)).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let out = bed.run_all().unwrap();
+    assert_eq!(out.exit, 10, "{}", out.value);
+    assert_eq!(bed.store.merges[&m]["outcome"], "check_failed");
+    assert!(
+        !repo.has_branch(&format!("train/{m}")),
+        "train branch deleted on failure"
+    );
+    // Never pushed to the PR's branch!
+    assert!(
+        !bed.git_pushes
+            .iter()
+            .any(|p| p.iter().any(|a| a.contains("feat/r7"))),
+        "must never push to PR branch: {:?}",
+        bed.git_pushes
+    );
+    // Main unchanged!
+    assert_eq!(repo.tip("main"), tip);
+}
+
+// spec: specs/ap/merge.md#R8
+#[test]
+fn r8_revoked_review_and_hold_during_check_refuse_permit_without_landing() {
+    // Case 1: review revoked while check is running -> permit_landing refuses -> review_missing.
+    let repo = BareRepo::new("r8-rev");
+    let base = repo.tip("main");
+    let head = repo.commit_from("main", "feat/r8a", "a.txt", "pr a\n", "pr a");
+    let tip = repo.commit_on("main", "b.txt", "main b\n", "main b");
+
+    let mut bed = Bed::new(&repo);
+    bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip);
+    bed.add_pr(8, "feat/r8a", &head, &base);
+    bed.add_accept_review("rev-8", 8, &head);
+    bed.set_commit_check_success();
+    bed.on_check_poll = Some(Box::new(|st| {
+        st.reviews.get_mut("rev-8").unwrap()["status"] = json!("revoked");
+    }));
+    let m = bed.req(&req_body(8, &head)).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let out = bed.run_all().unwrap();
+    assert_eq!(out.exit, 10, "{}", out.value);
+    assert_eq!(bed.store.merges[&m]["outcome"], "review_missing");
+    assert_eq!(repo.tip("main"), tip, "nothing landed");
+    assert!(!repo.has_branch(&format!("train/{m}")));
+
+    // Case 2: hold set on trunk while check is running -> permit_landing refuses -> held.
+    let repo2 = BareRepo::new("r8-hold");
+    let base2 = repo2.tip("main");
+    let head2 = repo2.commit_from("main", "feat/r8b", "a.txt", "pr a2\n", "pr a2");
+    let tip2 = repo2.commit_on("main", "b.txt", "main b2\n", "main b2");
+
+    let mut bed2 = Bed::new(&repo2);
+    bed2.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip2);
+    bed2.add_pr(9, "feat/r8b", &head2, &base2);
+    bed2.add_accept_review("rev-9", 9, &head2);
+    bed2.set_commit_check_success();
+    bed2.on_check_poll = Some(Box::new(|st| {
+        st.holds.insert(
+            "hold-1".to_owned(),
+            json!({
+                "status": "active",
+                "subject": FakeStore::obj_id("trunk", TRUNK_KEY),
+            }),
+        );
+    }));
+    let m2 = bed2.req(&req_body(9, &head2)).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let out2 = bed2.run_all().unwrap();
+    assert_eq!(out2.exit, 10, "{}", out2.value);
+    assert_eq!(bed2.store.merges[&m2]["outcome"], "held");
+    assert_eq!(repo2.tip("main"), tip2, "nothing landed");
+    assert!(!repo2.has_branch(&format!("train/{m2}")));
+}
+
+// spec: specs/ap/merge.md#R9
+#[test]
+fn r9_base_resync_and_gh013_refusals_and_bypass_warning() {
+    // (a) Stale base_sha -> PATCH -> synced on 2nd read -> pushed & landed.
+    {
+        let repo = BareRepo::new("r9-stale");
+        let base = repo.tip("main");
+        let head = repo.commit_from("main", "feat/s1", "a.txt", "s1\n", "s1");
+        let tip = repo.commit_on("main", "b.txt", "main s1\n", "main s1");
+        let mut bed = Bed::new(&repo);
+        bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip);
+        bed.add_pr(11, "feat/s1", &head, &base);
+        // PATCH leaves stale once, then synced on 2nd read (5s pause).
+        bed.prs.get_mut(&11).unwrap().patch_syncs_to = None;
+        bed.prs.get_mut(&11).unwrap().base_shas =
+            VecDeque::from([base.clone(), base.clone(), tip.clone()]);
+        bed.add_accept_review("rev-11", 11, &head);
+        bed.set_commit_check_success();
+        let m = bed.req(&req_body(11, &head)).unwrap().value["merge"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let out = bed.run_all().unwrap();
+        assert_eq!(out.exit, 0, "{}", out.value);
+        assert_eq!(bed.store.merges[&m]["outcome"], "landed");
+        assert!(bed.gh_calls.iter().any(|c| c.contains(&"PATCH".to_owned())));
+        assert!(bed.clock >= Duration::from_secs(5));
+    }
+
+    // (b) Base never synced -> failed, base_not_synced, NO push to main.
+    {
+        let repo = BareRepo::new("r9-nosync");
+        let base = repo.tip("main");
+        let head = repo.commit_from("main", "feat/s2", "a.txt", "s2\n", "s2");
+        let tip = repo.commit_on("main", "b.txt", "main s2\n", "main s2");
+        let mut bed = Bed::new(&repo);
+        bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip);
+        bed.add_pr(12, "feat/s2", &head, &base);
+        bed.prs.get_mut(&12).unwrap().patch_syncs_to = None;
+        bed.add_accept_review("rev-12", 12, &head);
+        bed.set_commit_check_success();
+        let m = bed.req(&req_body(12, &head)).unwrap().value["merge"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let out = bed.run_all().unwrap();
+        assert_eq!(out.exit, 10, "{}", out.value);
+        assert_eq!(bed.store.merges[&m]["outcome"], "failed");
+        assert_eq!(bed.store.merges[&m]["detail"], "base_not_synced");
+        assert!(
+            !bed.git_pushes
+                .iter()
+                .any(|p| p.iter().any(|a| a.ends_with(":refs/heads/main"))),
+            "nothing pushed to main when base_not_synced"
+        );
+    }
+
+    // (c) GH013 pull_request once -> re-sync -> 2nd push accepted & landed.
+    {
+        let repo = BareRepo::new("r9-gh013-once");
+        let head = repo.commit_from("main", "feat/s3", "a.txt", "s3\n", "s3");
+        let tip = repo.commit_on("main", "b.txt", "main s3\n", "main s3");
+        let flag = repo.root.join("once.flag");
+        repo.install_pre_receive(&format!(
+            "#!/bin/sh\nwhile read o n r; do\n  if [ \"$r\" = \"refs/heads/main\" ] && [ ! -f \"{}\" ]; then\n    touch \"{}\"\n    echo 'remote: error: GH013: Changes must be made through a pull request.' >&2\n    exit 1\n  fi\ndone\nexit 0\n",
+            flag.display(),
+            flag.display()
+        ));
+        let mut bed = Bed::new(&repo);
+        bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip);
+        bed.add_pr(13, "feat/s3", &head, &tip);
+        bed.prs.get_mut(&13).unwrap().patch_syncs_to = Some(tip.clone());
+        bed.add_accept_review("rev-13", 13, &head);
+        bed.set_commit_check_success();
+        let m = bed.req(&req_body(13, &head)).unwrap().value["merge"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let out = bed.run_all().unwrap();
+        assert_eq!(out.exit, 0, "{}", out.value);
+        assert_eq!(bed.store.merges[&m]["outcome"], "landed");
+        assert!(bed.gh_calls.iter().any(|c| c.contains(&"PATCH".to_owned())));
+    }
+
+    // (d) GH013 pull_request twice -> failed, pull_request_rule + lead-review failure.
+    {
+        let repo = BareRepo::new("r9-gh013-twice");
+        let head = repo.commit_from("main", "feat/s4", "a.txt", "s4\n", "s4");
+        let tip = repo.commit_on("main", "b.txt", "main s4\n", "main s4");
+        repo.install_pre_receive(
+            "#!/bin/sh\nwhile read o n r; do\n  if [ \"$r\" = \"refs/heads/main\" ]; then\n    echo 'remote: error: GH013: Changes must be made through a pull request.' >&2\n    exit 1\n  fi\ndone\nexit 0\n",
+        );
+        let mut bed = Bed::new(&repo);
+        bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip);
+        bed.add_pr(14, "feat/s4", &head, &tip);
+        bed.prs.get_mut(&14).unwrap().patch_syncs_to = Some(tip.clone());
+        bed.add_accept_review("rev-14", 14, &head);
+        bed.set_commit_check_success();
+        let m = bed.req(&req_body(14, &head)).unwrap().value["merge"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let out = bed.run_all().unwrap();
+        assert_eq!(out.exit, 10, "{}", out.value);
+        assert_eq!(bed.store.merges[&m]["outcome"], "failed");
+        assert_eq!(bed.store.merges[&m]["detail"], "pull_request_rule");
+        let cand = bed.store.merges[&m]["candidate"].as_str().unwrap();
+        assert!(
+            bed.status_posts
+                .iter()
+                .any(|(sha, st, _)| sha == cand && st == "failure"),
+            "must post lead-review failure on candidate: {:?}",
+            bed.status_posts
+        );
+    }
+
+    // (e) GH013 carrying BOTH pull_request AND required status checks -> check_failed wins (no PATCH).
+    {
+        let repo = BareRepo::new("r9-gh013-both");
+        let head = repo.commit_from("main", "feat/s5", "a.txt", "s5\n", "s5");
+        let tip = repo.commit_on("main", "b.txt", "main s5\n", "main s5");
+        repo.install_pre_receive(
+            "#!/bin/sh\nwhile read o n r; do\n  if [ \"$r\" = \"refs/heads/main\" ]; then\n    echo 'remote: error: GH013: Changes must be made through a pull request. 2 of 2 required status checks are expected.' >&2\n    exit 1\n  fi\ndone\nexit 0\n",
+        );
+        let mut bed = Bed::new(&repo);
+        bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip);
+        bed.add_pr(15, "feat/s5", &head, &tip);
+        bed.add_accept_review("rev-15", 15, &head);
+        bed.set_commit_check_success();
+        let m = bed.req(&req_body(15, &head)).unwrap().value["merge"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let out = bed.run_all().unwrap();
+        assert_eq!(out.exit, 10, "{}", out.value);
+        assert_eq!(bed.store.merges[&m]["outcome"], "check_failed");
+        assert!(!bed.gh_calls.iter().any(|c| c.contains(&"PATCH".to_owned())));
+        let cand = bed.store.merges[&m]["candidate"].as_str().unwrap();
+        assert!(
+            bed.status_posts
+                .iter()
+                .any(|(sha, st, _)| sha == cand && st == "failure")
+        );
+    }
+
+    // (f) Non-fast-forward rejection -> base_moved + lead-review failure.
+    {
+        let repo = BareRepo::new("r9-nonff");
+        let head = repo.commit_from("main", "feat/s6", "a.txt", "s6\n", "s6");
+        let tip = repo.commit_on("main", "b.txt", "main s6\n", "main s6");
+        let mut bed = Bed::new(&repo);
+        bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip);
+        bed.add_pr(16, "feat/s6", &head, &tip);
+        bed.add_accept_review("rev-16", 16, &head);
+        bed.set_commit_check_success();
+        // Move main right during check poll so the push gets a real Git non-fast-forward rejection!
+        let work_dir = repo.work.clone();
+        bed.on_check_poll = Some(Box::new(move |_| {
+            BareRepo::git(&work_dir, &["checkout", "--quiet", "main"]);
+            fs::write(work_dir.join("b.txt"), "raced main\n").unwrap();
+            BareRepo::git(&work_dir, &["add", "b.txt"]);
+            BareRepo::git(&work_dir, &["commit", "--quiet", "-m", "raced"]);
+            BareRepo::git(&work_dir, &["push", "--quiet", "origin", "main"]);
+        }));
+        let m = bed.req(&req_body(16, &head)).unwrap().value["merge"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let out = bed.run_all().unwrap();
+        assert_eq!(out.exit, 10, "{}", out.value);
+        assert_eq!(bed.store.merges[&m]["outcome"], "base_moved");
+        let cand = bed.store.merges[&m]["candidate"].as_str().unwrap();
+        assert!(
+            bed.status_posts
+                .iter()
+                .any(|(sha, st, _)| sha == cand && st == "failure")
+        );
+    }
+
+    // (g) Push output carries "Bypassed rule violations" -> opens incident finding & lands.
+    {
+        let repo = BareRepo::new("r9-bypass");
+        let head = repo.commit_from("main", "feat/s7", "a.txt", "s7\n", "s7");
+        let tip = repo.commit_on("main", "b.txt", "main s7\n", "main s7");
+        repo.install_pre_receive(
+            "#!/bin/sh\nwhile read o n r; do\n  if [ \"$r\" = \"refs/heads/main\" ]; then\n    echo 'remote: Bypassed rule violations for refs/heads/main: pull_request' >&2\n  fi\ndone\nexit 0\n",
+        );
+        let mut bed = Bed::new(&repo);
+        bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip);
+        bed.add_pr(17, "feat/s7", &head, &tip);
+        bed.add_accept_review("rev-17", 17, &head);
+        bed.set_commit_check_success();
+        let m = bed.req(&req_body(17, &head)).unwrap().value["merge"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let out = bed.run_all().unwrap();
+        assert_eq!(out.exit, 0, "{}", out.value);
+        assert_eq!(bed.store.merges[&m]["outcome"], "landed");
+        assert!(
+            bed.store.findings.values().any(|f| f["kind"] == "incident"
+                && f["summary"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Bypassed rule violations")),
+            "expected incident finding for bypass warning: {:?}",
+            bed.store.findings
+        );
+    }
+}
+
+// spec: specs/ap/merge.md#R10
+#[test]
+fn r10_extra_commit_syncs_trunk_merge_unit_refusal_opens_finding_and_deliver_starts() {
+    let repo = BareRepo::new("r10");
+    let head = repo.commit_from("main", "feat/r10", "a.txt", "r10\n", "r10");
+    let tip = repo.commit_on("main", "b.txt", "main r10\n", "main r10");
+
+    let mut bed = Bed::new(&repo);
+    bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip);
+    bed.store.units.insert(
+        "u-10".to_owned(),
+        json!({"state": "accepted", "head": head, "class": "plain", "repository": REPO}),
+    );
+    bed.add_pr(20, "feat/r10", &head, &tip);
+    bed.add_accept_review("rev-20", 20, &head);
+    bed.set_commit_check_success();
+    // Another commit lands right after our candidate before R10 reads back.
+    bed.land_extra_after_push = Some(("b.txt", "after ours\n", "later commit"));
+    // `merge_unit` refused after landing (first validate succeeds, apply fails -> use a hook or check).
+    let mut r = req_body(20, &head);
+    r["unit"] = json!("u-10");
+    let m = bed.req(&r).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Refuse `merge_unit` only after `permit_landing` (we trigger it via unit state change during check?
+    // No, validate runs in R8 before permit, so let's make `merge_unit` succeed here first, then test
+    // `merge_unit` refusal on a second test below!).
+    let out = bed.run_all().unwrap();
+    assert_eq!(out.exit, 0, "{}", out.value);
+    assert_eq!(bed.store.merges[&m]["outcome"], "landed");
+    let expected_cand = bed.store.merges[&m]["candidate"].as_str().unwrap();
+    assert_eq!(bed.store.merges[&m]["merged_commit"], expected_cand);
+    // Trunk tip was synced to the commit that landed AFTER ours!
+    let final_tip = repo.tip("main");
+    assert_ne!(final_tip, expected_cand);
+    assert_eq!(bed.store.trunks[TRUNK_KEY]["tip"], final_tip);
+    assert!(bed.store.trunks[TRUNK_KEY]["active_merge"].is_null());
+    assert_eq!(bed.store.units["u-10"]["state"], "merged");
+    assert!(bed.systemctl_calls.contains(&vec![
+        "start".into(),
+        "--no-block".into(),
+        "ap-deliver.service".into()
+    ]));
+    assert!(!repo.has_branch(&format!("train/{m}")));
+
+    // Requesting the same head again after it landed -> `already_landed`.
+    let err = bed.req(&req_body(20, &head)).unwrap_err();
+    assert_eq!(err.code, "already_landed");
+
+    // Second test: `merge_unit` refused after landing opens incident finding while trunk stays free!
+    let repo2 = BareRepo::new("r10-unit-ref");
+    let h2 = repo2.commit_from("main", "feat/r10b", "a.txt", "r10b\n", "r10b");
+    let tip2 = repo2.commit_on("main", "b.txt", "main r10b\n", "main r10b");
+    let mut bed2 = Bed::new(&repo2);
+    bed2.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip2);
+    bed2.store.units.insert(
+        "u-10b".to_owned(),
+        json!({"state": "accepted", "head": h2, "class": "plain", "repository": REPO}),
+    );
+    bed2.add_pr(21, "feat/r10b", &h2, &tip2);
+    bed2.add_accept_review("rev-21", 21, &h2);
+    bed2.set_commit_check_success();
+    // Pre-start and pre-permit the merge, land it on origin, and set force_merge_unit_refusal so R10
+    // closes landed and hits the `merge_unit` refusal!
+    let built = match merge::build_candidate(
+        &mut Host,
+        repo2.work.to_str().unwrap(),
+        &CandidateSpec {
+            repository: REPO,
+            pull_request: 21,
+            head_branch: "feat/r10b",
+            merge_key: "mrg-land",
+            tip: &tip2,
+            head: &h2,
+        },
+    )
+    .unwrap()
+    {
+        CandidateBuild::Built(b) => b,
+        CandidateBuild::Conflict => panic!("unexpected conflict"),
+    };
+    BareRepo::git(
+        &repo2.work,
+        &[
+            "push",
+            "--quiet",
+            "origin",
+            &format!("{}:refs/heads/main", built.candidate),
+        ],
+    );
+    bed2.store.merges.insert(
+        "mrg-land".to_owned(),
+        json!({
+            "trunk": FakeStore::obj_id("trunk", TRUNK_KEY),
+            "repository": REPO,
+            "pull_request": 21,
+            "head": h2,
+            "review": FakeStore::obj_id("review", "rev-21"),
+            "head_branch": "feat/r10b",
+            "unit": FakeStore::obj_id("unit", "u-10b"),
+            "requested_by": "sess-lead",
+            "status": "started",
+            "mode": "machine_merge",
+            "base": tip2,
+            "candidate": built.candidate,
+            "candidate_tree": built.candidate_tree,
+            "queued_at": "2026-12-10T00:00:00Z",
+            "started_at": "2026-12-10T00:00:05Z",
+            "permitted_at": "2026-12-10T00:01:00Z",
+            "outcome": "pending",
+        }),
+    );
+    bed2.store.trunks.get_mut(TRUNK_KEY).unwrap()["active_merge"] =
+        FakeStore::obj_id("merge", "mrg-land");
+    bed2.store.force_merge_unit_refusal = Some("held".to_owned());
+
+    let out2 = bed2.run_all().unwrap();
+    assert_eq!(out2.exit, 0, "{}", out2.value);
+    assert_eq!(bed2.store.merges["mrg-land"]["outcome"], "landed");
+    assert!(bed2.store.trunks[TRUNK_KEY]["active_merge"].is_null());
+    assert!(
+        bed2.store
+            .findings
+            .values()
+            .any(|f| f["kind"] == "incident"
+                && f["summary"].as_str().unwrap().contains("merge_unit")),
+        "expected incident finding when merge_unit refused: {:?}",
+        bed2.store.findings
+    );
+}
+
+// spec: specs/ap/merge.md#R11
+#[test]
+fn r11_crash_walk_covers_every_restart_point() {
+    // 1. Killed after start_merge (before train push) -> resumes, pushes train branch, lands.
+    {
+        let repo = BareRepo::new("r11-after-start");
+        let head = repo.commit_from("main", "feat/c1", "a.txt", "c1\n", "c1");
+        let tip = repo.commit_on("main", "b.txt", "m1\n", "m1");
+        let built = match merge::build_candidate(
+            &mut Host,
+            repo.work.to_str().unwrap(),
+            &CandidateSpec {
+                repository: REPO,
+                pull_request: 31,
+                head_branch: "feat/c1",
+                merge_key: "mrg-c1",
+                tip: &tip,
+                head: &head,
+            },
+        )
+        .unwrap()
+        {
+            CandidateBuild::Built(b) => b,
+            CandidateBuild::Conflict => panic!(),
+        };
+        let mut bed = Bed::new(&repo);
+        bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip);
+        bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["active_merge"] =
+            FakeStore::obj_id("merge", "mrg-c1");
+        bed.add_pr(31, "feat/c1", &head, &tip);
+        bed.add_accept_review("rev-31", 31, &head);
+        bed.set_commit_check_success();
+        bed.store.merges.insert(
+            "mrg-c1".to_owned(),
+            json!({
+                "trunk": FakeStore::obj_id("trunk", TRUNK_KEY),
+                "repository": REPO,
+                "pull_request": 31,
+                "head": head,
+                "review": FakeStore::obj_id("review", "rev-31"),
+                "head_branch": "feat/c1",
+                "requested_by": "sess-lead",
+                "status": "started",
+                "mode": "machine_merge",
+                "base": tip,
+                "candidate": built.candidate,
+                "candidate_tree": built.candidate_tree,
+                "queued_at": "2026-12-10T00:00:00Z",
+                "started_at": "2026-12-10T00:00:05Z",
+                "outcome": "pending",
+            }),
+        );
+        let out = bed.run_all().unwrap();
+        assert_eq!(out.exit, 0, "{}", out.value);
+        assert_eq!(bed.store.merges["mrg-c1"]["outcome"], "landed");
+        assert!(!repo.has_branch("train/mrg-c1"));
+    }
+
+    // 2. Killed after candidate push to train branch -> does NOT re-push train branch, lands.
+    {
+        let repo = BareRepo::new("r11-after-push");
+        let head = repo.commit_from("main", "feat/c2", "a.txt", "c2\n", "c2");
+        let tip = repo.commit_on("main", "b.txt", "m2\n", "m2");
+        let built = match merge::build_candidate(
+            &mut Host,
+            repo.work.to_str().unwrap(),
+            &CandidateSpec {
+                repository: REPO,
+                pull_request: 32,
+                head_branch: "feat/c2",
+                merge_key: "mrg-c2",
+                tip: &tip,
+                head: &head,
+            },
+        )
+        .unwrap()
+        {
+            CandidateBuild::Built(b) => b,
+            CandidateBuild::Conflict => panic!(),
+        };
+        BareRepo::git(
+            &repo.work,
+            &[
+                "push",
+                "--quiet",
+                "origin",
+                &format!("{}:refs/heads/train/mrg-c2", built.candidate),
+            ],
+        );
+        let mut bed = Bed::new(&repo);
+        bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip);
+        bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["active_merge"] =
+            FakeStore::obj_id("merge", "mrg-c2");
+        bed.add_pr(32, "feat/c2", &head, &tip);
+        bed.add_accept_review("rev-32", 32, &head);
+        bed.set_commit_check_success();
+        bed.store.merges.insert(
+            "mrg-c2".to_owned(),
+            json!({
+                "trunk": FakeStore::obj_id("trunk", TRUNK_KEY),
+                "repository": REPO,
+                "pull_request": 32,
+                "head": head,
+                "review": FakeStore::obj_id("review", "rev-32"),
+                "head_branch": "feat/c2",
+                "requested_by": "sess-lead",
+                "status": "started",
+                "mode": "machine_merge",
+                "base": tip,
+                "candidate": built.candidate,
+                "candidate_tree": built.candidate_tree,
+                "queued_at": "2026-12-10T00:00:00Z",
+                "started_at": "2026-12-10T00:00:05Z",
+                "outcome": "pending",
+            }),
+        );
+        let out = bed.run_all().unwrap();
+        assert_eq!(out.exit, 0, "{}", out.value);
+        assert_eq!(bed.store.merges["mrg-c2"]["outcome"], "landed");
+        assert!(
+            !bed.git_pushes.iter().any(|p| p
+                .iter()
+                .any(|a| a.starts_with(&format!("{}:refs/heads/train/", built.candidate)))),
+            "must not re-push train branch when already at candidate: {:?}",
+            bed.git_pushes
+        );
+    }
+
+    // 3. Killed after permit_landing + lead-review success post, before landing, then review revoked:
+    //    restarted worker closes `review_missing` AND posts `lead-review` `failure` on status commit.
+    {
+        let repo = BareRepo::new("r11-after-post");
+        let head = repo.commit_from("main", "feat/c3", "a.txt", "c3\n", "c3");
+        let tip = repo.commit_on("main", "b.txt", "m3\n", "m3");
+        let built = match merge::build_candidate(
+            &mut Host,
+            repo.work.to_str().unwrap(),
+            &CandidateSpec {
+                repository: REPO,
+                pull_request: 33,
+                head_branch: "feat/c3",
+                merge_key: "mrg-c3",
+                tip: &tip,
+                head: &head,
+            },
+        )
+        .unwrap()
+        {
+            CandidateBuild::Built(b) => b,
+            CandidateBuild::Conflict => panic!(),
+        };
+        let mut bed = Bed::new(&repo);
+        bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip);
+        bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["active_merge"] =
+            FakeStore::obj_id("merge", "mrg-c3");
+        bed.add_pr(33, "feat/c3", &head, &tip);
+        bed.add_accept_review("rev-33", 33, &head);
+        bed.store.reviews.get_mut("rev-33").unwrap()["status"] = json!("revoked");
+        bed.set_commit_check_success();
+        bed.store.merges.insert(
+            "mrg-c3".to_owned(),
+            json!({
+                "trunk": FakeStore::obj_id("trunk", TRUNK_KEY),
+                "repository": REPO,
+                "pull_request": 33,
+                "head": head,
+                "review": FakeStore::obj_id("review", "rev-33"),
+                "head_branch": "feat/c3",
+                "requested_by": "sess-lead",
+                "status": "started",
+                "mode": "machine_merge",
+                "base": tip,
+                "candidate": built.candidate,
+                "candidate_tree": built.candidate_tree,
+                "queued_at": "2026-12-10T00:00:00Z",
+                "started_at": "2026-12-10T00:00:05Z",
+                "permitted_at": "2026-12-10T00:01:00Z",
+                "outcome": "pending",
+            }),
+        );
+        let out = bed.run_all().unwrap();
+        assert_eq!(out.exit, 10, "{}", out.value);
+        assert_eq!(bed.store.merges["mrg-c3"]["outcome"], "review_missing");
+        assert!(
+            bed.status_posts
+                .iter()
+                .any(|(sha, st, _)| sha == &built.candidate && st == "failure"),
+            "permitted merge closed without landing must post lead-review failure: {:?}",
+            bed.status_posts
+        );
+    }
+
+    // 4. PR merged outside the train BEFORE permit -> base_moved + sync_trunk + incident finding,
+    //    NEVER closed landed!
+    {
+        let repo = BareRepo::new("r11-ext");
+        let head = repo.commit_from("main", "feat/c4", "a.txt", "c4\n", "c4");
+        let tip = repo.commit_on("main", "b.txt", "m4\n", "m4");
+        let built = match merge::build_candidate(
+            &mut Host,
+            repo.work.to_str().unwrap(),
+            &CandidateSpec {
+                repository: REPO,
+                pull_request: 34,
+                head_branch: "feat/c4",
+                merge_key: "mrg-c4",
+                tip: &tip,
+                head: &head,
+            },
+        )
+        .unwrap()
+        {
+            CandidateBuild::Built(b) => b,
+            CandidateBuild::Conflict => panic!(),
+        };
+        // Someone merged feat/c4 into main outside the train!
+        let ext_tip = repo.merge_branch_into("main", "feat/c4", "merged outside train");
+        let mut bed = Bed::new(&repo);
+        bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip);
+        bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["active_merge"] =
+            FakeStore::obj_id("merge", "mrg-c4");
+        bed.add_pr(34, "feat/c4", &head, &tip);
+        bed.add_accept_review("rev-34", 34, &head);
+        bed.store.merges.insert(
+            "mrg-c4".to_owned(),
+            json!({
+                "trunk": FakeStore::obj_id("trunk", TRUNK_KEY),
+                "repository": REPO,
+                "pull_request": 34,
+                "head": head,
+                "review": FakeStore::obj_id("review", "rev-34"),
+                "head_branch": "feat/c4",
+                "requested_by": "sess-lead",
+                "status": "started",
+                "mode": "machine_merge",
+                "base": tip,
+                "candidate": built.candidate,
+                "candidate_tree": built.candidate_tree,
+                "queued_at": "2026-12-10T00:00:00Z",
+                "started_at": "2026-12-10T00:00:05Z",
+                "outcome": "pending",
+            }),
+        );
+        let out = bed.run_all().unwrap();
+        assert_eq!(out.exit, 10, "{}", out.value);
+        assert_eq!(bed.store.merges["mrg-c4"]["outcome"], "base_moved");
+        assert_eq!(bed.store.trunks[TRUNK_KEY]["tip"], ext_tip);
+        assert!(bed.store.trunks[TRUNK_KEY]["active_merge"].is_null());
+        assert!(!bed.store.findings.is_empty());
+    }
+
+    // 5. Restart builds another candidate than recorded -> closes `failed`.
+    {
+        let repo = BareRepo::new("r11-diff-cand");
+        let head = repo.commit_from("main", "feat/c5", "a.txt", "c5\n", "c5");
+        let tip = repo.commit_on("main", "b.txt", "m5\n", "m5");
+        let mut bed = Bed::new(&repo);
+        bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip);
+        bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["active_merge"] =
+            FakeStore::obj_id("merge", "mrg-c5");
+        bed.add_pr(35, "feat/c5", &head, &tip);
+        bed.add_accept_review("rev-35", 35, &head);
+        bed.store.merges.insert(
+            "mrg-c5".to_owned(),
+            json!({
+                "trunk": FakeStore::obj_id("trunk", TRUNK_KEY),
+                "repository": REPO,
+                "pull_request": 35,
+                "head": head,
+                "review": FakeStore::obj_id("review", "rev-35"),
+                "head_branch": "feat/c5",
+                "requested_by": "sess-lead",
+                "status": "started",
+                "mode": "machine_merge",
+                "base": tip,
+                "candidate": "f".repeat(40),
+                "candidate_tree": "e".repeat(40),
+                "queued_at": "2026-12-10T00:00:00Z",
+                "started_at": "2026-12-10T00:00:05Z",
+                "outcome": "pending",
+            }),
+        );
+        let out = bed.run_all().unwrap();
+        assert_eq!(out.exit, 10, "{}", out.value);
+        assert_eq!(bed.store.merges["mrg-c5"]["outcome"], "failed");
+        assert_eq!(bed.store.merges["mrg-c5"]["detail"], "candidate_differs");
+    }
+
+    // 6. Started merge older than merge.check_minutes with base as tip -> closes `failed`.
+    {
+        let repo = BareRepo::new("r11-expired");
+        let head = repo.commit_from("main", "feat/c6", "a.txt", "c6\n", "c6");
+        let tip = repo.commit_on("main", "b.txt", "m6\n", "m6");
+        let built = match merge::build_candidate(
+            &mut Host,
+            repo.work.to_str().unwrap(),
+            &CandidateSpec {
+                repository: REPO,
+                pull_request: 36,
+                head_branch: "feat/c6",
+                merge_key: "mrg-c6",
+                tip: &tip,
+                head: &head,
+            },
+        )
+        .unwrap()
+        {
+            CandidateBuild::Built(b) => b,
+            CandidateBuild::Conflict => panic!(),
+        };
+        let mut bed = Bed::new(&repo);
+        bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip);
+        bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["active_merge"] =
+            FakeStore::obj_id("merge", "mrg-c6");
+        bed.add_pr(36, "feat/c6", &head, &tip);
+        bed.add_accept_review("rev-36", 36, &head);
+        bed.store.merges.insert(
+            "mrg-c6".to_owned(),
+            json!({
+                "trunk": FakeStore::obj_id("trunk", TRUNK_KEY),
+                "repository": REPO,
+                "pull_request": 36,
+                "head": head,
+                "review": FakeStore::obj_id("review", "rev-36"),
+                "head_branch": "feat/c6",
+                "requested_by": "sess-lead",
+                "status": "started",
+                "mode": "machine_merge",
+                "base": tip,
+                "candidate": built.candidate,
+                "candidate_tree": built.candidate_tree,
+                "queued_at": "2026-12-09T20:00:00Z",
+                "started_at": "2026-12-09T20:00:05Z",
+                "outcome": "pending",
+            }),
+        );
+        let out = bed.run_all().unwrap();
+        assert_eq!(out.exit, 10, "{}", out.value);
+        assert_eq!(bed.store.merges["mrg-c6"]["outcome"], "failed");
+        assert_eq!(bed.store.merges["mrg-c6"]["detail"], "check_time");
+    }
+}
+
+// spec: specs/ap/merge.md#R12
+#[test]
+fn r12_status_lists_queue_waited_seconds_and_holding_criterion_without_writes() {
+    let repo = BareRepo::new("r12");
+    let base = repo.tip("main");
+    let head = repo.commit_on("feat/r12", "a.txt", "r12\n", "r12");
+    let mut bed = Bed::new(&repo);
+    bed.add_pr(40, "feat/r12", &head, &base);
+    bed.add_accept_review("rev-40", 40, &head);
+    let m = bed.req(&req_body(40, &head)).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    bed.clock += Duration::from_secs(125);
+    bed.store.holds.insert(
+        "h-trunk".to_owned(),
+        json!({"status": "active", "subject": FakeStore::obj_id("trunk", TRUNK_KEY)}),
+    );
+    let actions_before = bed.store.applied_actions.len();
+
+    let st = bed.status(false).unwrap();
+    assert_eq!(st.exit, 0);
+    assert_eq!(
+        bed.store.applied_actions.len(),
+        actions_before,
+        "status writes nothing"
+    );
+    let q = st.value["queue"].as_array().unwrap();
+    assert_eq!(q.len(), 1);
+    assert_eq!(q[0]["trunk"], TRUNK_KEY);
+    assert_eq!(q[0]["merge"], m);
+    assert_eq!(q[0]["pull_request"], 40);
+    assert_eq!(q[0]["status"], "queued");
+    assert_eq!(q[0]["waited_seconds"], 125);
+    assert_eq!(q[0]["waits_on"], "held");
+
+    let st_text = bed.status(true).unwrap();
+    let txt = st_text.text.unwrap();
+    assert!(txt.contains("o/r:main #40"), "{txt}");
+    assert!(txt.contains("waits_on=held"), "{txt}");
+}
+
+// spec: specs/ap/merge.md#R13
+// spec: specs/ap/merge.md#R14
+#[test]
+fn r13_r14_withdraw_and_approve_guarded_overlap_without_bypass() {
+    let repo = BareRepo::new("r13");
+    let base = repo.tip("main");
+    // Both PR and main edit `guarded.txt` on disjoint lines (clean merge, guarded overlap!).
+    fs::write(
+        repo.work.join("guarded.txt"),
+        "line1\nline2\nline3\nline4\nline5\n",
+    )
+    .unwrap();
+    BareRepo::git(&repo.work, &["add", "guarded.txt"]);
+    BareRepo::git(&repo.work, &["commit", "--quiet", "-m", "5 lines"]);
+    BareRepo::git(&repo.work, &["push", "--quiet", "origin", "main"]);
+    let base2 = repo.tip("main");
+    let head = repo.commit_from(
+        "main",
+        "feat/guard",
+        "guarded.txt",
+        "line1-pr\nline2\nline3\nline4\nline5\n",
+        "pr edits line1",
+    );
+    let tip = repo.commit_on(
+        "main",
+        "guarded.txt",
+        "line1\nline2\nline3\nline4\nline5-main\n",
+        "main edits line5",
+    );
+    assert_ne!(base, base2);
+
+    let mut bed = Bed::new(&repo);
+    bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip);
+    bed.store.intents.insert(
+        "int-1".to_owned(),
+        json!({"status": "confirmed", "lead_session": "lead-sess-1"}),
+    );
+    bed.add_pr(50, "feat/guard", &head, &tip);
+    bed.add_accept_review("rev-50", 50, &head);
+    bed.set_commit_check_success();
+
+    // 1. Withdraw test: non-requester dispatch is refused `not_the_requester`, requester succeeds.
+    let mut r = req_body(50, &head);
+    r["intent"] = json!("int-1");
+    r["session"] = json!("requester-1");
+    bed.env_role = Some("dispatch".to_owned());
+    let m_wd = bed.req(&r).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        bed.withdraw(&json!({"merge": m_wd, "agent": "d", "session": "other-session"}))
+            .unwrap_err()
+            .code,
+        "not_the_requester"
+    );
+    let wd = bed
+        .withdraw(&json!({"merge": m_wd, "agent": "d", "session": "requester-1"}))
+        .unwrap();
+    assert_eq!(wd.exit, 0);
+    assert_eq!(wd.value["outcome"], "withdrawn");
+
+    // 2. Request again and run -> guarded overlap closes `needs_approval`.
+    bed.env_role = None;
+    let m_need = bed.req(&r).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let run1 = bed.run_all().unwrap();
+    assert_eq!(run1.exit, 10, "{}", run1.value);
+    assert_eq!(bed.store.merges[&m_need]["outcome"], "needs_approval");
+    assert_eq!(bed.store.merges[&m_need]["overlap_files"], 1);
+    assert_eq!(bed.store.merges[&m_need]["overlap_guarded"], true);
+
+    // 3. Approve by wrong session -> `not_the_lead`.
+    assert_eq!(
+        bed.approve(&json!({
+            "merge": m_need,
+            "agent": "lead",
+            "session": "wrong-sess",
+            "reason": "reviewed overlap",
+        }))
+        .unwrap_err()
+        .code,
+        "not_the_lead"
+    );
+
+    // 4. Approve by intent's Lead -> re-queues with approved_by + approval_reason, then lands!
+    let app = bed
+        .approve(&json!({
+            "merge": m_need,
+            "agent": "lead",
+            "session": "lead-sess-1",
+            "reason": "disjoint lines in guarded.txt verified",
+        }))
+        .unwrap();
+    assert_eq!(app.exit, 0);
+    let m_ok = app.value["merge"].as_str().unwrap().to_owned();
+    let run2 = bed.run_all().unwrap();
+    assert_eq!(run2.exit, 0, "{}", run2.value);
+    assert_eq!(bed.store.merges[&m_ok]["outcome"], "landed");
+
+    // 5. Approve of a merge WITHOUT an intent requires role `lead` (Decision 7).
+    let head2 = repo.commit_from(
+        "main",
+        "feat/guard2",
+        "guarded.txt",
+        "line1-pr2\nline2\nline3\nline4\nline5-main\n",
+        "pr2",
+    );
+    let tip2 = repo.commit_on(
+        "main",
+        "guarded.txt",
+        "line1-pr\nline2\nline3\nline4\nline5-main2\n",
+        "main2",
+    );
+    bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip2);
+    bed.add_pr(51, "feat/guard2", &head2, &tip2);
+    bed.add_accept_review("rev-51", 51, &head2);
+    let m_nointent = bed.req(&req_body(51, &head2)).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    bed.run_all().unwrap();
+    assert_eq!(bed.store.merges[&m_nointent]["outcome"], "needs_approval");
+    bed.env_role = Some("dispatch".to_owned());
+    assert_eq!(
+        bed.approve(&json!({
+            "merge": m_nointent,
+            "agent": "d",
+            "session": "s",
+            "reason": "trying as dispatch",
+        }))
+        .unwrap_err()
+        .code,
+        "not_the_lead"
+    );
+    bed.env_role = Some("lead".to_owned());
+    let ok_nointent = bed
+        .approve(&json!({
+            "merge": m_nointent,
+            "agent": "lead",
+            "session": "s",
+            "reason": "approved as lead",
+        }))
+        .unwrap();
+    assert_eq!(ok_nointent.exit, 0);
+
+    // R14 invariant: no push ever passed `--force` / `-f`, and no gh call ever passed admin bypass.
+    for push in &bed.git_pushes {
+        assert!(
+            !push
+                .iter()
+                .any(|a| a == "--force" || a == "-f" || a == "--force-with-lease")
+        );
+    }
+    for gh in &bed.gh_calls {
+        assert!(!gh.iter().any(|a| a.starts_with("--ad")));
+    }
+}
+
+// spec: specs/ap/merge.md#R1
+// spec: specs/ap/merge.md#R5
+// spec: specs/ap/merge.md#R8
+// spec: specs/ap/merge.md#R11
+#[test]
+fn r1_r5_r8_r11_cli_exit_2_relevel_count_unit_validate_and_restart_after_landing() {
+    // 1. CLI binary exits 2 with usage / invalid_input on malformed args or stdin.
+    for args in [
+        &[][..],
+        &["merge"][..],
+        &["merge", "bogus"][..],
+        &["merge", "run", "--bad"][..],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_ap"))
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty());
+        let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(err["error"]["code"], "usage");
+    }
+
+    // 2. Re-level count: PR branch merges main once -> `relevels == 1`.
+    let repo = BareRepo::new("relevels");
+    let _b0 = repo.tip("main");
+    let _p1 = repo.commit_from("main", "feat/rel", "a.txt", "pr1\n", "pr1");
+    let b1 = repo.commit_on("main", "b.txt", "main1\n", "main1");
+    let head = repo.merge_branch_into("feat/rel", "main", "relevel from main");
+    let mut bed = Bed::new(&repo);
+    bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(b1);
+    bed.add_pr(60, "feat/rel", &head, &b1);
+    bed.add_accept_review("rev-60", 60, &head);
+    let m = bed.req(&req_body(60, &head)).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let out = bed.run_all().unwrap();
+    assert_eq!(out.exit, 0, "{}", out.value);
+    assert_eq!(bed.store.merges[&m]["outcome"], "landed");
+    assert_eq!(bed.store.merges[&m]["mode"], "up_to_date");
+    assert_eq!(bed.store.merges[&m]["relevels"], 1);
+
+    // 3. R8: `merge_unit` validation refusal closes without landing and never calls `permit_landing`.
+    let repo2 = BareRepo::new("r8-val");
+    let head2 = repo2.commit_from("main", "feat/uval", "a.txt", "uval\n", "uval");
+    let tip2 = repo2.commit_on("main", "b.txt", "main uval\n", "main uval");
+    let mut bed2 = Bed::new(&repo2);
+    bed2.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip2);
+    bed2.store.units.insert(
+        "u-val".to_owned(),
+        json!({"state": "accepted", "head": head2, "class": "plain", "repository": REPO}),
+    );
+    bed2.add_pr(61, "feat/uval", &head2, &tip2);
+    bed2.add_accept_review("rev-61", 61, &head2);
+    bed2.set_commit_check_success();
+    bed2.store.force_merge_unit_refusal = Some("not_approved".to_owned());
+    let mut r = req_body(61, &head2);
+    r["unit"] = json!("u-val");
+    let m2 = bed2.req(&r).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let out2 = bed2.run_all().unwrap();
+    assert_eq!(out2.exit, 10, "{}", out2.value);
+    assert_eq!(bed2.store.merges[&m2]["outcome"], "failed");
+    assert_eq!(bed2.store.merges[&m2]["detail"], "not_approved");
+    assert!(
+        !bed2
+            .store
+            .applied_actions
+            .iter()
+            .any(|(a, _, _)| a == "permit_landing")
+    );
+    assert_eq!(repo2.tip("main"), tip2);
+
+    // 4. R11: Restart after up_to_date landing before `close_merge` -> closes landed without
+    //    calling `gh pr merge` again!
+    let repo3 = BareRepo::new("r11-up2date-landed");
+    let base3 = repo3.tip("main");
+    let head3 = repo3.commit_from("main", "feat/u2d", "a.txt", "u2d\n", "u2d");
+    let built3 = match merge::build_candidate(
+        &mut Host,
+        repo3.work.to_str().unwrap(),
+        &CandidateSpec {
+            repository: REPO,
+            pull_request: 62,
+            head_branch: "feat/u2d",
+            merge_key: "mrg-u2d",
+            tip: &base3,
+            head: &head3,
+        },
+    )
+    .unwrap()
+    {
+        CandidateBuild::Built(b) => b,
+        CandidateBuild::Conflict => panic!(),
+    };
+    let landed3 =
+        repo3.merge_branch_into("main", "feat/u2d", "Merge pull request #62 from o/feat/u2d");
+    let mut bed3 = Bed::new(&repo3);
+    bed3.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(base3);
+    bed3.store.trunks.get_mut(TRUNK_KEY).unwrap()["active_merge"] =
+        FakeStore::obj_id("merge", "mrg-u2d");
+    bed3.add_pr(62, "feat/u2d", &head3, &base3);
+    bed3.add_accept_review("rev-62", 62, &head3);
+    bed3.store.merges.insert(
+        "mrg-u2d".to_owned(),
+        json!({
+            "trunk": FakeStore::obj_id("trunk", TRUNK_KEY),
+            "repository": REPO,
+            "pull_request": 62,
+            "head": head3,
+            "review": FakeStore::obj_id("review", "rev-62"),
+            "head_branch": "feat/u2d",
+            "requested_by": "sess-lead",
+            "status": "started",
+            "mode": "up_to_date",
+            "base": base3,
+            "candidate": built3.candidate,
+            "candidate_tree": built3.candidate_tree,
+            "queued_at": "2026-12-10T00:00:00Z",
+            "started_at": "2026-12-10T00:00:05Z",
+            "permitted_at": "2026-12-10T00:01:00Z",
+            "outcome": "pending",
+        }),
+    );
+    let out3 = bed3.run_all().unwrap();
+    assert_eq!(out3.exit, 0, "{}", out3.value);
+    assert_eq!(bed3.store.merges["mrg-u2d"]["outcome"], "landed");
+    assert_eq!(bed3.store.merges["mrg-u2d"]["merged_commit"], landed3);
+    assert!(
+        !bed3
+            .gh_calls
+            .iter()
+            .any(|c| c.starts_with(&["pr".into(), "merge".into()])),
+        "must not repeat gh pr merge after reading landing on branch: {:?}",
+        bed3.gh_calls
+    );
+}
