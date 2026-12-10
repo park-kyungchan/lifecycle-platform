@@ -7,7 +7,7 @@ The contract of each kept verb is its specification under `specs/ap/`; its secti
 | `version` | `ap version`, `ap --version`; `ap --help`, `ap <verb> --help` | `specs/ap/verbs.md` |
 | `run` | `ap run < request.json` | `specs/ap/run.md`, `specs/ap/run-limits.md`, `specs/ap/run-object.md`, `specs/ap/policy.md` |
 | `unit` | `ap unit add`, `amend`, `ready`, `drop`, `done`, `defer`, `undefer`, `used`, `page`, `review`, `write`, `run`, `approve`, `reject` | `specs/ap/unit.md`, `specs/ap/unit-review.md`, `specs/ap/unit-run.md` |
-| `deliver` | `ap deliver [check\|plan] < request.json` | `specs/ap/deliver.md` |
+| `deliver` | `ap deliver [check\|plan] < request.json`, `ap deliver accepts --clone <dir> <commit>` | `specs/ap/deliver.md` |
 | `request` | `ap request [--store <path>] [--text] < request.json` | `specs/ap/request.md` |
 | `intent` | `ap intent [--store <path>] [--text] < request.json` | `specs/ap/intent.md` |
 | `status` | `ap status [<key> [--requests] \| --term <word>]`, `--brief [<intent>] [--directory <path>]`, `--wait`, `--indicators` | `specs/ap/status.md` |
@@ -238,7 +238,7 @@ What a case record means, for the read-out (`evals/readout.py`) and any other re
 
 ## Delivery
 
-`ap deliver [check|plan] < request.json`: `specs/ap/deliver.md`. With `plan`, evaluates Apollo-grade release constraints (`DiskFloor`, `ManualSuppression`, `AutoSuppression`, `SchemaCompat`, `ProductDependency`), spoke connectivity (`Connected`, `Intermittent`, `Detached`), optional `GoogleCloudHook` config, and post-install `HealthGate` / `AutoRecall` probes (`crates/ap/src/deliver_apollo.rs`). "What a Lead does after each end" is the part of that title in `specs/ap/deliver.md`, and steps 1 to 12 of a call are its ids R20 to R31 (step 1 R20, step 2 R21, step 3 R22, step 4 R23, step 5 R24, step 6 R25 with the timer's limits R32, step 7 R26, step 8 R27, step 9 R28, step 10 R29, step 11 R30, step 12 R31); a Lead's rollback is R33.
+`ap deliver [check|plan] < request.json` and `ap deliver accepts --clone <dir> <commit>`: `specs/ap/deliver.md`. With `accepts`, runs the pinned merge-tree test (R10, R75; `crates/ap/src/accept.rs`) for one commit of `<dir>` and prints `{"commit","tree"}` without reading stdin, the store, or any lock. With `plan`, evaluates Apollo-grade release constraints (`DiskFloor`, `ManualSuppression`, `AutoSuppression`, `SchemaCompat`, `ProductDependency`), spoke connectivity (`Connected`, `Intermittent`, `Detached`), optional `GoogleCloudHook` config, and post-install `HealthGate` / `AutoRecall` probes (`crates/ap/src/deliver_apollo.rs`). "What a Lead does after each end" is the part of that title in `specs/ap/deliver.md`, and steps 1 to 12 of a call are its ids R20 to R31 (step 1 R20, step 2 R21, step 3 R22, step 4 R23, step 5 R24, step 6 R25 with R75 and the timer's limits R32, step 7 R26, step 8 R27, step 9 R28, step 10 R29, step 11 R30, step 12 R31); a Lead's rollback is R33.
 
 ### The engine and the schema
 
