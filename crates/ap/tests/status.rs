@@ -2381,6 +2381,26 @@ fn wu(f: &mut F, key: &str, state: &str, more: Value) {
     }
     unit(f, key, state, o);
 }
+/// A merge of the intent `walk` with the given status, outcome and extra members.
+fn wm(f: &mut F, key: &str, status: &str, outcome: &str, more: Value) {
+    let mut o = json!({
+        "trunk": oid("trunk", "org/repo:main"),
+        "repository": "org/repo",
+        "pull_request": 1,
+        "head": "0123456789abcdef0123456789abcdef01234567",
+        "review": oid("review", "rv-1"),
+        "head_branch": "feat",
+        "requested_by": "s1",
+        "intent": oid("intent", "walk"),
+        "status": status,
+        "outcome": outcome,
+        "queued_at": "2026-11-17T11:00:00Z",
+    });
+    for (k, v) in more.as_object().unwrap() {
+        o[k] = v.clone();
+    }
+    f.put("merge", key, o);
+}
 /// Every file under `dir` with its bytes.
 fn tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut all = BTreeMap::new();
@@ -2783,6 +2803,270 @@ fn r29_an_intent_whose_units_all_ended_or_that_has_none_ends_the_wait_at_once() 
     assert_eq!(w.pauses, 1);
 }
 
+// spec: specs/ap/status.md#R59
+#[test]
+fn r59_a_merge_that_closes_ends_the_wait_with_merge_and_outcome() {
+    let mut w = Wt::new();
+    wu(&mut w.f, "u-1", "accepted", json!({"repository": null}));
+    // Already-closed merges at the first reading and merges of other intents never wake.
+    wm(
+        &mut w.f,
+        "m-old-installed",
+        "closed",
+        "landed",
+        json!({"closed_at": "2026-11-17T11:30:00Z", "installed_at": "2026-11-17T11:35:00Z"}),
+    );
+    wm(
+        &mut w.f,
+        "m-old-conflict",
+        "closed",
+        "conflict",
+        json!({"closed_at": "2026-11-17T11:40:00Z"}),
+    );
+    wm(
+        &mut w.f,
+        "m-old-uninstalled",
+        "closed",
+        "landed",
+        json!({"closed_at": "2026-11-17T11:45:00Z"}),
+    );
+    wm(
+        &mut w.f,
+        "m-1",
+        "queued",
+        "pending",
+        json!({"unit": oid("unit", "u-1")}),
+    );
+    wm(
+        &mut w.f,
+        "m-other",
+        "queued",
+        "pending",
+        json!({"intent": oid("intent", "elsewhere")}),
+    );
+    w.then(|w| {
+        wm(
+            &mut w.f,
+            "m-other",
+            "closed",
+            "landed",
+            json!({"intent": oid("intent", "elsewhere"), "closed_at": "2026-11-17T12:00:30Z"}),
+        );
+    });
+    w.then(|w| {
+        wm(
+            &mut w.f,
+            "m-1",
+            "closed",
+            "needs_approval",
+            json!({"unit": oid("unit", "u-1"), "closed_at": "2026-11-17T12:01:00Z"}),
+        );
+    });
+    let v = w.answer(600);
+    assert_eq!(
+        v,
+        json!({
+            "reason": "merge_closed",
+            "unit": "u-1",
+            "finding": null,
+            "merge": "m-1",
+            "outcome": "needs_approval",
+            "at": w.at(2),
+        })
+    );
+    assert_eq!(w.pauses, 2);
+
+    // An intent-level merge without a unit closes with unit: null.
+    let mut w = Wt::new();
+    wm(&mut w.f, "m-2", "started", "pending", json!({}));
+    w.then(|w| {
+        wm(
+            &mut w.f,
+            "m-2",
+            "closed",
+            "landed",
+            json!({"closed_at": "2026-11-17T12:00:30Z"}),
+        );
+    });
+    assert_eq!(
+        w.answer(600),
+        json!({
+            "reason": "merge_closed",
+            "unit": null,
+            "finding": null,
+            "merge": "m-2",
+            "outcome": "landed",
+            "at": w.at(1),
+        })
+    );
+
+    // A merge whose intent is null still matches through a unit of the intent.
+    let mut w = Wt::new();
+    wu(&mut w.f, "u-1", "accepted", json!({"repository": null}));
+    wm(
+        &mut w.f,
+        "m-3",
+        "queued",
+        "pending",
+        json!({"intent": null, "unit": oid("unit", "u-1")}),
+    );
+    w.then(|w| {
+        wm(
+            &mut w.f,
+            "m-3",
+            "closed",
+            "conflict",
+            json!({
+                "intent": null,
+                "unit": oid("unit", "u-1"),
+                "closed_at": "2026-11-17T12:00:30Z",
+            }),
+        );
+    });
+    assert_eq!(
+        w.answer(600),
+        json!({
+            "reason": "merge_closed",
+            "unit": "u-1",
+            "finding": null,
+            "merge": "m-3",
+            "outcome": "conflict",
+            "at": w.at(1),
+        })
+    );
+}
+
+// spec: specs/ap/status.md#R59
+#[test]
+fn r59_a_merge_marked_installed_ends_the_wait_with_merge_installed() {
+    let mut w = Wt::new();
+    wu(&mut w.f, "u-1", "merged", json!({}));
+    // Already-installed merge at the first reading does not fire; an uninstalled landed merge waits.
+    wm(
+        &mut w.f,
+        "m-old",
+        "closed",
+        "landed",
+        json!({"closed_at": "2026-11-17T11:30:00Z", "installed_at": "2026-11-17T11:35:00Z"}),
+    );
+    wm(
+        &mut w.f,
+        "m-1",
+        "closed",
+        "landed",
+        json!({"unit": oid("unit", "u-1"), "closed_at": "2026-11-17T11:55:00Z"}),
+    );
+    w.then(|_| {});
+    w.then(|w| {
+        wm(
+            &mut w.f,
+            "m-1",
+            "closed",
+            "landed",
+            json!({
+                "unit": oid("unit", "u-1"),
+                "closed_at": "2026-11-17T11:55:00Z",
+                "installed_at": "2026-11-17T12:01:00Z",
+            }),
+        );
+    });
+    let v = w.answer(600);
+    assert_eq!(
+        v,
+        json!({
+            "reason": "merge_installed",
+            "unit": "u-1",
+            "finding": null,
+            "merge": "m-1",
+            "outcome": "landed",
+            "at": w.at(2),
+        })
+    );
+    assert_eq!(w.pauses, 2);
+
+    // A merge that both lands and is marked installed within one poll interval ends merge_installed.
+    let mut w = Wt::new();
+    wm(&mut w.f, "m-2", "queued", "pending", json!({}));
+    w.then(|w| {
+        wm(
+            &mut w.f,
+            "m-2",
+            "closed",
+            "landed",
+            json!({
+                "closed_at": "2026-11-17T12:00:10Z",
+                "installed_at": "2026-11-17T12:00:25Z",
+            }),
+        );
+    });
+    assert_eq!(
+        w.answer(600),
+        json!({
+            "reason": "merge_installed",
+            "unit": null,
+            "finding": null,
+            "merge": "m-2",
+            "outcome": "landed",
+            "at": w.at(1),
+        })
+    );
+}
+
+// spec: specs/ap/status.md#R29
+#[test]
+fn r29_all_ended_waits_for_open_and_uninstalled_landed_merges_of_the_intent() {
+    // Open or uninstalled merges of OTHER intents do not block all_ended.
+    let mut w = Wt::new();
+    wu(&mut w.f, "m", "merged", json!({}));
+    wm(
+        &mut w.f,
+        "m-other-q",
+        "queued",
+        "pending",
+        json!({"intent": oid("intent", "elsewhere")}),
+    );
+    wm(
+        &mut w.f,
+        "m-other-u",
+        "closed",
+        "landed",
+        json!({"intent": oid("intent", "elsewhere"), "closed_at": "2026-11-17T11:50:00Z"}),
+    );
+    assert_eq!(w.answer(600)["reason"], "all_ended");
+    assert_eq!(w.pauses, 0);
+
+    // Queued, started, and closed-landed-without-installed_at merges of the intent block all_ended.
+    for (status, outcome, more) in [
+        ("queued", "pending", json!({})),
+        ("started", "pending", json!({})),
+        (
+            "closed",
+            "landed",
+            json!({"closed_at": "2026-11-17T11:50:00Z"}),
+        ),
+    ] {
+        let mut w = Wt::new();
+        wu(&mut w.f, "m", "merged", json!({}));
+        wm(&mut w.f, "m-open", status, outcome, more);
+        assert_eq!(w.answer(30)["reason"], "timeout", "{status}/{outcome}");
+    }
+
+    // Closed non-landed merges and installed landed merges allow all_ended.
+    for (outcome, more) in [
+        ("conflict", json!({"closed_at": "2026-11-17T11:50:00Z"})),
+        (
+            "landed",
+            json!({"closed_at": "2026-11-17T11:50:00Z", "installed_at": "2026-11-17T11:55:00Z"}),
+        ),
+    ] {
+        let mut w = Wt::new();
+        wu(&mut w.f, "m", "merged", json!({}));
+        wm(&mut w.f, "m-done", "closed", outcome, more);
+        assert_eq!(w.answer(600)["reason"], "all_ended", "{outcome}");
+        assert_eq!(w.pauses, 0);
+    }
+}
+
 /// A policy and a units directory where a cut run is read: the unit `cut` runs with no run alive.
 fn idle_fixture() -> Wt {
     let mut w = Wt::new();
@@ -3028,6 +3312,108 @@ fn r32_of_two_reasons_at_one_reading_the_first_in_the_order_is_given_and_the_sma
         w.answer(30)["reason"],
         "unit_idle",
         "the timeout falls in the reading of the second idle"
+    );
+}
+
+// spec: specs/ap/status.md#R32
+#[test]
+fn r32_merge_reasons_follow_finding_precede_all_ended_and_pick_smallest_key() {
+    // Finding beats merge_installed and merge_closed, and keeps R25's 4-field shape.
+    let mut w = Wt::new();
+    wm(
+        &mut w.f,
+        "m-1",
+        "closed",
+        "landed",
+        json!({"closed_at": "2026-11-17T11:50:00Z"}),
+    );
+    wm(&mut w.f, "m-2", "queued", "pending", json!({}));
+    w.then(|w| {
+        wm(
+            &mut w.f,
+            "m-1",
+            "closed",
+            "landed",
+            json!({"closed_at": "2026-11-17T11:50:00Z", "installed_at": "2026-11-17T12:00:30Z"}),
+        );
+        wm(
+            &mut w.f,
+            "m-2",
+            "closed",
+            "conflict",
+            json!({"closed_at": "2026-11-17T12:00:30Z"}),
+        );
+        finding(
+            &mut w.f,
+            "f-new",
+            "act",
+            "open",
+            "2026-11-17T12:00:30Z",
+            json!({}),
+        );
+    });
+    let v = w.answer(600);
+    assert_eq!(
+        v,
+        json!({"reason": "finding", "unit": null, "finding": "f-new", "at": w.at(1)})
+    );
+
+    // merge_installed beats merge_closed, and merge_closed beats all_ended and unit_idle.
+    let mut w = idle_fixture();
+    wm(
+        &mut w.f,
+        "m-1",
+        "closed",
+        "landed",
+        json!({"closed_at": "2026-11-17T11:50:00Z"}),
+    );
+    wm(&mut w.f, "m-2", "queued", "pending", json!({}));
+    w.then(|w| {
+        wm(
+            &mut w.f,
+            "m-1",
+            "closed",
+            "landed",
+            json!({"closed_at": "2026-11-17T11:50:00Z", "installed_at": "2026-11-17T12:00:30Z"}),
+        );
+        wm(
+            &mut w.f,
+            "m-2",
+            "closed",
+            "conflict",
+            json!({"closed_at": "2026-11-17T12:00:30Z"}),
+        );
+    });
+    assert_eq!(w.answer(600)["reason"], "merge_installed");
+
+    // merge_closed beats unit_idle and picks the smallest merge key when two close together.
+    let mut w = idle_fixture();
+    wm(&mut w.f, "m-b", "queued", "pending", json!({}));
+    wm(&mut w.f, "m-a", "queued", "pending", json!({}));
+    w.then(|w| {
+        wm(
+            &mut w.f,
+            "m-b",
+            "closed",
+            "conflict",
+            json!({"closed_at": "2026-11-17T12:00:30Z"}),
+        );
+        wm(
+            &mut w.f,
+            "m-a",
+            "closed",
+            "check_failed",
+            json!({"closed_at": "2026-11-17T12:00:30Z"}),
+        );
+    });
+    let v = w.answer(600);
+    assert_eq!(
+        (
+            v["reason"].as_str(),
+            v["merge"].as_str(),
+            v["outcome"].as_str()
+        ),
+        (Some("merge_closed"), Some("m-a"), Some("check_failed"))
     );
 }
 
