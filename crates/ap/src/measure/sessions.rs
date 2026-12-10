@@ -1483,7 +1483,7 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
     // The reads of the store come before any effect: a failed one ends the pass with nothing applied.
     let found = store::search_bulk_timed(s, st, "run", vec![json!({"in": ["runtime", RUNTIMES]})])?;
     let intents = store::search_every_where(s, st, "intent", None, store::PAGE)?.0;
-    let latest_check_end = checks::latest_ended_at(s, st)?;
+    let mut checks_store = checks::read_store(s, st)?;
     let include_academy = variable(s, "AP_MEASURE_INCLUDE_ACADEMY")
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let (domain_clis, domain_clis_sha256) = load_domain_clis(s);
@@ -1737,8 +1737,9 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
         s,
         st,
         &actor_session,
+        &o.since,
         since_epoch,
-        latest_check_end,
+        &mut checks_store,
         &mut t.failed,
     );
     let unchanged = found.iter().filter(|(k, _)| !changed.contains(k)).count();
