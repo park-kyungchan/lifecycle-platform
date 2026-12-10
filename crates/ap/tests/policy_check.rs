@@ -139,7 +139,7 @@ fn r12_the_host_shape_passes_every_reader_after_one_read() {
     assert_eq!(
         answer,
         json!({"status": "ok", "path": PATH, "sha256": digest,
-            "readers": ["models", "quota", "units", "reviews", "repositories", "work", "check", "writer", "client", "routing", "quota_routing", "measure"]})
+            "readers": ["models", "quota", "units", "reviews", "repositories", "work", "check", "writer", "client", "routing", "quota_routing", "measure", "merge"]})
     );
     assert_eq!(fake.reads.get(), 1);
     assert!(fake.calls.is_empty());
@@ -910,7 +910,8 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
             "client",
             "routing",
             "quota_routing",
-            "measure"
+            "measure",
+            "merge"
         ]),
         "{answer}"
     );
@@ -1169,7 +1170,10 @@ fn r12_measure_domain_clis_is_validated_by_the_reader_measure_last() {
     let answer = check(&Fake::with(bytes), None).unwrap();
     assert_eq!(answer["status"], "ok", "{answer}");
     let readers = answer["readers"].as_array().unwrap();
-    assert_eq!(readers.last(), Some(&json!("measure")));
+    let measure_idx = readers.iter().position(|r| r == "measure").unwrap();
+    let merge_idx = readers.iter().position(|r| r == "merge").unwrap();
+    assert_eq!(merge_idx, measure_idx + 1);
+    assert_eq!(readers.last(), Some(&json!("merge")));
     let p: Value = serde_json::from_slice(bytes).unwrap();
     let edu = &p["measure"]["domain_clis"]["edu-academy-memory"];
     assert_eq!(
@@ -1255,10 +1259,60 @@ fn r12_measure_domain_clis_is_validated_by_the_reader_measure_last() {
         assert!(msg.starts_with(prefix), "{bad}: {msg}");
     }
 
-    // `measure` runs last, after `quota_routing`: a fault in both is refused by `quota_routing`.
+    // `measure` runs after `quota_routing`: a fault in both is refused by `quota_routing`.
     let mut both = host();
     both["quota_routing"] = json!("bad");
     both["measure"] = json!("bad");
     let Refusal { reader, .. } = check(&Fake::json(&both), None).unwrap_err();
     assert_eq!(reader, Some("quota_routing"));
+}
+
+// spec: specs/ap/policy.md#R12
+// spec: specs/ap/policy.md#R13
+// spec: specs/ap/merge.md#R7
+#[test]
+fn r12_merge_member_is_validated_by_the_reader_merge_last() {
+    // Absent `merge`, empty `merge`, and valid `check_minutes` in 1..=1440 all pass.
+    assert_eq!(ap::policy::merge(&json!({})).unwrap().check_minutes, 90);
+    assert_eq!(
+        ap::policy::merge(&json!({"merge": {}}))
+            .unwrap()
+            .check_minutes,
+        90
+    );
+    for m in [1u64, 90, 1440] {
+        let mut h = host();
+        h["merge"] = json!({"check_minutes": m});
+        assert_eq!(check(&Fake::json(&h), None).unwrap()["status"], "ok");
+        assert_eq!(ap::policy::merge(&h).unwrap().check_minutes, m);
+    }
+
+    // Invalid shapes are refused by the `merge` reader with `policy_invalid`.
+    for (bad, prefix) in [
+        (json!([]), "merge "),
+        (json!("90"), "merge "),
+        (json!({"extra": 1}), "merge.extra "),
+        (json!({"check_minutes": 0}), "merge.check_minutes "),
+        (json!({"check_minutes": 1441}), "merge.check_minutes "),
+        (json!({"check_minutes": -5}), "merge.check_minutes "),
+        (json!({"check_minutes": "90"}), "merge.check_minutes "),
+    ] {
+        let (reader, code, field, detail) = refused("merge", bad.clone());
+        assert_eq!(
+            (reader, code.as_str(), field.as_str()),
+            (Some("merge"), "policy_invalid", "policy"),
+            "{bad}"
+        );
+        assert!(
+            detail.as_str().unwrap().starts_with(prefix),
+            "{bad}: {detail}"
+        );
+    }
+
+    // `merge` runs after `measure`: a fault in both is refused by `measure`.
+    let mut both = host();
+    both["measure"] = json!("bad");
+    both["merge"] = json!("bad");
+    let Refusal { reader, .. } = check(&Fake::json(&both), None).unwrap_err();
+    assert_eq!(reader, Some("measure"));
 }

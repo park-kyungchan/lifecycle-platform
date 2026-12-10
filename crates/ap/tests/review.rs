@@ -1951,3 +1951,163 @@ fn start_writes_family_without_runtime_and_unitless_carry_copies_both() {
     assert_eq!(ans["outcome"], "carried");
     s.finish();
 }
+
+// spec: specs/ap/review.md#R5
+// spec: specs/ap/merge.md#R2
+#[test]
+fn start_records_author_family_and_unitless_carry_copies_it() {
+    let prompt_hash = hash(b"Review this head\n");
+    let report_hash = hash(VERDICT);
+
+    // 1. Valid `author_family` values are recorded on `start_unit_review`.
+    for af in ["anthropic", "google", "openai"] {
+        let expected_params = json!({
+            "kind": "packet",
+            "head": HEAD,
+            "base": BASE,
+            "repository": "owner/repo",
+            "pull_request": 12,
+            "model": "opus",
+            "family": "anthropic",
+            "author_family": af,
+            "effort": "high",
+            "prompt": PROMPT,
+            "prompt_sha256": prompt_hash,
+        });
+        let apply_step = apply(
+            "start_unit_review",
+            format!(
+                "rv-start-{}",
+                &hash(format!("example\npacket\n{HEAD}\n{prompt_hash}").as_bytes())[..40]
+            ),
+            expected_params,
+        );
+        let mut s = Script::new(vec![pr(HEAD, "OPEN", "main"), apply_step]);
+        let mut req = start_request();
+        req["model"] = json!("opus");
+        req["author_family"] = json!(af);
+        let (v, code) = execute(&mut s, "start", &req).unwrap();
+        assert_eq!(code, 0, "{af}: {v}");
+        s.finish();
+    }
+
+    // 2. Malformed `author_family` is refused `invalid_input` before any call.
+    for bad in [
+        json!(""),
+        json!("claude"),
+        json!("meta"),
+        json!(42),
+        json!(null),
+    ] {
+        let mut s = Script::new(vec![]);
+        let mut req = start_request();
+        req["author_family"] = bad.clone();
+        refusal(&mut s, "start", &req, "invalid_input", "author_family");
+    }
+
+    // 3. Unit-less carry-forward copies `author_family` alongside `runtime` and `family`.
+    let repo = TempRepo::new("carry-author-family");
+    repo.git(&["checkout", "--quiet", "-b", "feat/af"]);
+    repo.write("a.txt", "base a\npr change\n");
+    repo.git(&["add", "a.txt"]);
+    repo.git(&["commit", "--quiet", "-m", "pr change"]);
+    let h1 = repo.rev("HEAD");
+
+    repo.git(&["checkout", "--quiet", "main"]);
+    repo.write("b.txt", "base b\nmain move\n");
+    repo.git(&["add", "b.txt"]);
+    repo.git(&["commit", "--quiet", "-m", "main move"]);
+    let b1 = repo.rev("HEAD");
+    repo.set_origin("main", &b1);
+
+    repo.git(&["checkout", "--quiet", "feat/af"]);
+    repo.git(&["merge", "--quiet", "--no-edit", "main"]);
+    let h2 = repo.rev("HEAD");
+
+    let prior = review_obj(
+        "rev-af1",
+        json!({
+            "status": "closed",
+            "kind": "packet",
+            "verdict": "accept",
+            "repository": "owner/repo",
+            "pull_request": 12,
+            "head": h1,
+            "model": "opus",
+            "effort": "high",
+            "runtime": "claude",
+            "family": "anthropic",
+            "author_family": "google",
+            "prompt": PROMPT,
+            "prompt_sha256": prompt_hash,
+            "report": REPORT,
+            "report_sha256": report_hash,
+            "closed_at": "2026-12-09T08:00:00Z",
+        }),
+    );
+    let new_id = json!({
+        "object_type": "review",
+        "namespace": {"instance": "vps://palantirkc", "account": "root"},
+        "native_key": "rev-af2",
+    });
+    let start_req = format!(
+        "rv-carry-start-{}",
+        &hash(format!("rev-af1\n{h2}").as_bytes())[..40]
+    );
+    let close_req = format!(
+        "rv-carry-close-{}",
+        &hash(format!("rev-af2\n{report_hash}").as_bytes())[..40]
+    );
+    let mut start_step = apply(
+        "start_unit_review",
+        start_req,
+        json!({
+            "kind": "packet",
+            "head": h2,
+            "base": b1,
+            "repository": "owner/repo",
+            "pull_request": 12,
+            "model": "opus",
+            "effort": "high",
+            "runtime": "claude",
+            "family": "anthropic",
+            "author_family": "google",
+            "prompt": PROMPT,
+            "prompt_sha256": prompt_hash,
+        }),
+    );
+    start_step.bytes = serde_json::to_vec(&json!({
+        "status": "ok",
+        "result": {"outcome": "applied", "edits": [{"change": "initial", "id": new_id}]},
+    }))
+    .unwrap();
+    let close_step = apply(
+        "close_unit_review",
+        close_req,
+        json!({
+            "review": new_id,
+            "verdict": "accept",
+            "report": REPORT,
+            "report_sha256": report_hash,
+        }),
+    );
+    let mut s = Hybrid::new(vec![
+        pr(&h2, "OPEN", "main"),
+        search_reviews(vec![prior]),
+        start_step,
+        close_step,
+        status_on(&h2, "success", "review rev-af2 accept"),
+    ]);
+    let req = json!({
+        "repository": "owner/repo",
+        "pull_request": 12,
+        "head": h2,
+        "base": b1,
+        "worktree": repo.path_str(),
+        "carry_forward": true,
+    });
+    let (ans, code) = execute(&mut s, "start", &req).unwrap();
+    assert_eq!(code, 0, "{ans}");
+    assert_eq!(ans["outcome"], "carried");
+    s.finish();
+}

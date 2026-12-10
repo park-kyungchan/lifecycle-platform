@@ -1,0 +1,484 @@
+//! GitHub calls of `ap merge` (`specs/ap/merge.md` R2, R4, R7, R9): pull-request views,
+//! required-check polling (both PR GraphQL rollup in `up_to_date` mode and commit check-runs
+//! in `machine_merge` mode), base SHA re-sync (DRILL.md), and the merge button without bypass.
+use crate::host::{Failure, System, args, fail};
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+
+const LEAD_REVIEW: &str = "lead-review";
+const POLL: Duration = Duration::from_secs(30);
+const BASE_SYNC_PAUSE: Duration = Duration::from_secs(5);
+const BASE_SYNC_TRIES: usize = 3;
+const GITHUB_ACTIONS_APP_ID: u64 = 15368;
+const REQUIRED_CHECK_NAME: &str = "rust";
+
+const PR_CHECKS_QUERY: &str = "query($owner:String!,$name:String!,$n:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$n){state isDraft headRefOid
+commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{__typename
+... on CheckRun{name status conclusion isRequired(pullRequestNumber:$n) checkSuite{workflowRun{url}}}
+... on StatusContext{context state targetUrl isRequired(pullRequestNumber:$n)}}}}}}}}}}";
+
+/// Pull-request fields read via `gh pr view`.
+#[derive(Clone, Debug)]
+pub(super) struct PullRequest {
+    pub state: String,
+    pub base_ref: String,
+    pub head_ref: String,
+    pub head_oid: String,
+    pub is_cross_repository: bool,
+}
+
+/// Outcome of waiting for required checks (R7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum CheckOutcome {
+    Passed,
+    Failed {
+        conclusion: String,
+        detail: Option<String>,
+    },
+    TimedOut,
+    /// In `up_to_date` mode, the PR merged while waiting (before permit).
+    PrMerged,
+    /// In `up_to_date` mode, the PR closed or its head moved while waiting.
+    PrChanged(&'static str),
+}
+
+fn gh_error(detail: &str) -> Failure {
+    fail("process_failed", "gh", json!(detail))
+}
+
+/// Reads the pull request via `gh pr view`.
+pub(super) fn read_pr(
+    s: &mut impl System,
+    repository: &str,
+    number: u64,
+) -> Result<PullRequest, Failure> {
+    let num = number.to_string();
+    let reply = s.call(
+        "gh",
+        &args(&[
+            "pr",
+            "view",
+            &num,
+            "--repo",
+            repository,
+            "--json",
+            "state,baseRefName,headRefName,headRefOid,isCrossRepository",
+        ]),
+        &Value::Null,
+        30_000,
+    )?;
+    if !reply.success {
+        return Err(gh_error(&crate::unit::redact(&reply.bytes)));
+    }
+    let v: Value =
+        serde_json::from_slice(&reply.stdout).map_err(|_| gh_error("invalid_pr_json"))?;
+    let state = v["state"]
+        .as_str()
+        .ok_or_else(|| gh_error("missing_pr_state"))?
+        .to_owned();
+    let base_ref = v["baseRefName"]
+        .as_str()
+        .ok_or_else(|| gh_error("missing_pr_base"))?
+        .to_owned();
+    let head_ref = v["headRefName"]
+        .as_str()
+        .ok_or_else(|| gh_error("missing_pr_head_ref"))?
+        .to_owned();
+    let head_oid = v["headRefOid"]
+        .as_str()
+        .ok_or_else(|| gh_error("missing_pr_head_oid"))?
+        .to_owned();
+    let is_cross_repository = v["isCrossRepository"].as_bool().unwrap_or(false);
+    Ok(PullRequest {
+        state,
+        base_ref,
+        head_ref,
+        head_oid,
+        is_cross_repository,
+    })
+}
+
+/// Reads REST `repos/<r>/pulls/<n>` `.base.sha` (DRILL.md, R9).
+pub(super) fn read_pr_base_sha(
+    s: &mut impl System,
+    repository: &str,
+    number: u64,
+) -> Result<String, Failure> {
+    let path = format!("repos/{repository}/pulls/{number}");
+    let reply = s.call("gh", &args(&["api", &path]), &Value::Null, 30_000)?;
+    if !reply.success {
+        return Err(gh_error(&crate::unit::redact(&reply.bytes)));
+    }
+    let v: Value =
+        serde_json::from_slice(&reply.stdout).map_err(|_| gh_error("invalid_pull_json"))?;
+    let sha = v
+        .pointer("/base/sha")
+        .and_then(Value::as_str)
+        .ok_or_else(|| gh_error("missing_base_sha"))?;
+    Ok(sha.to_owned())
+}
+
+/// Sends `gh api --method PATCH repos/<r>/pulls/<n> -f base=<branch>` to re-sync GitHub's
+/// recorded base SHA of the pull request (DRILL.md, R9).
+pub(super) fn patch_pr_base(
+    s: &mut impl System,
+    repository: &str,
+    number: u64,
+    trunk_branch: &str,
+) -> Result<(), Failure> {
+    let path = format!("repos/{repository}/pulls/{number}");
+    let base_arg = format!("base={trunk_branch}");
+    let reply = s.call(
+        "gh",
+        &args(&["api", "--method", "PATCH", &path, "-f", &base_arg]),
+        &Value::Null,
+        30_000,
+    )?;
+    if !reply.success {
+        return Err(gh_error(&crate::unit::redact(&reply.bytes)));
+    }
+    Ok(())
+}
+
+/// Ensures GitHub's recorded `.base.sha` for pull request `number` equals `expected_base`
+/// (DRILL.md, R9 steps (1) and (2)):
+/// - When `force_patch` is false, reads `.base.sha` first and returns `Ok(true)` if already equal.
+/// - Otherwise (or when `force_patch` is true after a GH013 refusal), PATCHes the pull request
+///   with its own trunk branch and reads `.base.sha` up to 3 times, 5 seconds apart.
+/// - Returns `Ok(true)` once synced, `Ok(false)` if still not equal after 3 reads.
+pub(super) fn sync_pr_base(
+    s: &mut impl System,
+    repository: &str,
+    number: u64,
+    trunk_branch: &str,
+    expected_base: &str,
+    force_patch: bool,
+) -> Result<bool, Failure> {
+    if !force_patch {
+        let sha = read_pr_base_sha(s, repository, number)?;
+        if sha == expected_base {
+            return Ok(true);
+        }
+    }
+    patch_pr_base(s, repository, number, trunk_branch)?;
+    for attempt in 0..BASE_SYNC_TRIES {
+        if attempt > 0 {
+            s.pause(BASE_SYNC_PAUSE);
+        }
+        let sha = read_pr_base_sha(s, repository, number)?;
+        if sha == expected_base {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Calls `gh pr merge <n> --repo <repository> --merge --match-head-commit <head>` without any
+/// bypass flag (R9, R14). Returns whether the command exited 0 and its redacted reply text.
+pub(super) fn pr_merge(
+    s: &mut impl System,
+    repository: &str,
+    number: u64,
+    head: &str,
+) -> Result<(bool, String), Failure> {
+    let num = number.to_string();
+    let reply = s.call(
+        "gh",
+        &args(&[
+            "pr",
+            "merge",
+            &num,
+            "--repo",
+            repository,
+            "--merge",
+            "--match-head-commit",
+            head,
+        ]),
+        &Value::Null,
+        60_000,
+    )?;
+    Ok((reply.success, crate::unit::redact(&reply.bytes)))
+}
+
+fn workflow_run_id(url: &str) -> Option<&str> {
+    let rest = url.split_once("/actions/runs/")?.1;
+    let id = rest.split(['/', '?', '#']).next()?;
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
+}
+
+fn job_not_started(s: &mut impl System, repository: &str, check: &Value) -> bool {
+    if check["state"] != "FAILURE" {
+        return false;
+    }
+    let Some(name) = check["name"].as_str() else {
+        return false;
+    };
+    let Some(run_id) = check["run"].as_str().and_then(workflow_run_id) else {
+        return false;
+    };
+    let path = format!("repos/{repository}/actions/runs/{run_id}/jobs?per_page=100");
+    let Ok(reply) = s.call("gh", &args(&["api", &path]), &Value::Null, 30_000) else {
+        return false;
+    };
+    if !reply.success {
+        return false;
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(&reply.stdout) else {
+        return false;
+    };
+    let Some(jobs) = v["jobs"].as_array() else {
+        return false;
+    };
+    let Some(job) = jobs.iter().rev().find(|j| j["name"].as_str() == Some(name)) else {
+        return false;
+    };
+    job["steps"].as_array().is_some_and(Vec::is_empty)
+}
+
+fn graphql_pr(
+    s: &mut impl System,
+    repository: &str,
+    number: u64,
+    after: Option<&str>,
+) -> Result<Option<Value>, Failure> {
+    let (owner, name) = repository
+        .split_once('/')
+        .ok_or_else(|| gh_error("invalid_repository"))?;
+    let owner_arg = format!("owner={owner}");
+    let name_arg = format!("name={name}");
+    let n_arg = format!("n={number}");
+    let mut a = args(&[
+        "api", "graphql", "-f", &owner_arg, "-f", &name_arg, "-F", &n_arg,
+    ]);
+    if let Some(c) = after {
+        a.extend(args(&["-f", &format!("after={c}")]));
+    }
+    a.extend(args(&["-f", &format!("query={PR_CHECKS_QUERY}")]));
+    let reply = s.call("gh", &a, &Value::Null, 60_000)?;
+    let v: Value = serde_json::from_slice(&reply.stdout).unwrap_or(Value::Null);
+    if !reply.success {
+        if v["errors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|e| e["type"] == "NOT_FOUND")
+        {
+            return Err(gh_error("not_found"));
+        }
+        if String::from_utf8_lossy(&reply.bytes).contains("gh auth login") {
+            return Err(gh_error("no_login"));
+        }
+        return Ok(None);
+    }
+    Ok(v.pointer("/data/repository/pullRequest")
+        .filter(|pr| pr.is_object())
+        .cloned())
+}
+
+struct PrChecksView {
+    state: String,
+    head: String,
+    checks: Vec<Value>,
+}
+
+fn read_pr_checks(
+    s: &mut impl System,
+    repository: &str,
+    number: u64,
+) -> Result<Option<PrChecksView>, Failure> {
+    let Some(pr) = graphql_pr(s, repository, number, None)? else {
+        return Ok(None);
+    };
+    let Some(state) = pr["state"].as_str() else {
+        return Ok(None);
+    };
+    let Some(head) = pr["headRefOid"].as_str() else {
+        return Ok(None);
+    };
+    let mut commit = pr["commits"]["nodes"][0]["commit"].clone();
+    let mut checks = vec![];
+    let mut pages = 0usize;
+    while commit["oid"] == head {
+        let contexts = &commit["statusCheckRollup"]["contexts"];
+        for c in contexts["nodes"].as_array().into_iter().flatten() {
+            let is_lead_status = c["__typename"] == "StatusContext" && c["context"] == LEAD_REVIEW;
+            if c["isRequired"] != true || is_lead_status {
+                continue;
+            }
+            let st = match (c["status"].as_str(), c["state"].as_str()) {
+                (Some("COMPLETED"), _) => c["conclusion"].clone(),
+                (Some(_), _) | (None, Some("PENDING" | "EXPECTED")) => json!("PENDING"),
+                (None, _) => c["state"].clone(),
+            };
+            let name = c.get("name").unwrap_or(&c["context"]);
+            let run = c["checkSuite"]["workflowRun"]["url"].clone();
+            let run = if run.is_null() {
+                c["targetUrl"].clone()
+            } else {
+                run
+            };
+            checks.push(json!({"name": name, "state": st, "run": run}));
+        }
+        if contexts["pageInfo"]["hasNextPage"] != true {
+            break;
+        }
+        let Some(cursor) = contexts["pageInfo"]["endCursor"].as_str() else {
+            return Ok(None);
+        };
+        pages += 1;
+        if pages == 50 {
+            return Ok(None);
+        }
+        let Some(next) = graphql_pr(s, repository, number, Some(cursor))? else {
+            return Ok(None);
+        };
+        commit = next["commits"]["nodes"][0]["commit"].clone();
+        if commit["oid"] != head {
+            return Ok(None);
+        }
+    }
+    Ok(Some(PrChecksView {
+        state: state.to_owned(),
+        head: head.to_owned(),
+        checks,
+    }))
+}
+
+/// Waits for required checks on pull request `number` at commit `head` (`up_to_date` mode, R7).
+pub(super) fn wait_pr_checks(
+    s: &mut impl System,
+    repository: &str,
+    number: u64,
+    head: &str,
+    deadline: Instant,
+) -> Result<CheckOutcome, Failure> {
+    loop {
+        let view = match read_pr_checks(s, repository, number)? {
+            Some(v) => v,
+            None => {
+                if s.now() >= deadline {
+                    return Err(gh_error("no_answer"));
+                }
+                s.pause(POLL);
+                continue;
+            }
+        };
+        match view.state.as_str() {
+            "MERGED" => return Ok(CheckOutcome::PrMerged),
+            "CLOSED" => return Ok(CheckOutcome::PrChanged("pr_closed")),
+            _ if view.head != head => return Ok(CheckOutcome::PrChanged("head_moved")),
+            _ => {}
+        }
+        if let Some(bad) = view
+            .checks
+            .iter()
+            .find(|c| c["state"] != "SUCCESS" && c["state"] != "PENDING")
+        {
+            let conclusion = bad["state"]
+                .as_str()
+                .unwrap_or("failure")
+                .to_ascii_lowercase();
+            let detail = if job_not_started(s, repository, bad) {
+                Some("check_not_started".to_owned())
+            } else {
+                None
+            };
+            return Ok(CheckOutcome::Failed { conclusion, detail });
+        }
+        if !view.checks.is_empty() && view.checks.iter().all(|c| c["state"] == "SUCCESS") {
+            return Ok(CheckOutcome::Passed);
+        }
+        if s.now() >= deadline {
+            return Ok(CheckOutcome::TimedOut);
+        }
+        s.pause(POLL);
+    }
+}
+
+fn is_github_actions_app(run: &Value) -> bool {
+    let Some(app) = run.get("app").and_then(Value::as_object) else {
+        return false;
+    };
+    if let Some(id) = app.get("id").and_then(Value::as_u64) {
+        id == GITHUB_ACTIONS_APP_ID
+    } else {
+        app.get("slug").and_then(Value::as_str) == Some("github-actions")
+    }
+}
+
+/// Reads the latest GitHub Actions `rust` check run on `commit` via REST API.
+fn read_commit_check_run(
+    s: &mut impl System,
+    repository: &str,
+    commit: &str,
+) -> Result<Option<Value>, Failure> {
+    let path = format!("repos/{repository}/commits/{commit}/check-runs?per_page=100");
+    let reply = s.call("gh", &args(&["api", &path]), &Value::Null, 30_000)?;
+    if !reply.success {
+        if String::from_utf8_lossy(&reply.bytes).contains("gh auth login") {
+            return Err(gh_error("no_login"));
+        }
+        return Ok(None);
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(&reply.stdout) else {
+        return Ok(None);
+    };
+    let Some(runs) = v["check_runs"].as_array() else {
+        return Ok(None);
+    };
+    let latest = runs
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r["name"] == REQUIRED_CHECK_NAME && is_github_actions_app(r))
+        .max_by(|(i1, r1), (i2, r2)| {
+            fn key(i: usize, r: &Value) -> (&str, &str, u64, usize) {
+                (
+                    r["completed_at"].as_str().unwrap_or(""),
+                    r["started_at"].as_str().unwrap_or(""),
+                    r["id"].as_u64().unwrap_or(0),
+                    i,
+                )
+            }
+            key(*i1, r1).cmp(&key(*i2, r2))
+        })
+        .map(|(_, r)| r.clone());
+    Ok(Some(latest.unwrap_or(Value::Null)))
+}
+
+/// Waits for the required GitHub Actions check (`rust`) on `candidate` (`machine_merge` mode, R7).
+pub(super) fn wait_commit_checks(
+    s: &mut impl System,
+    repository: &str,
+    candidate: &str,
+    deadline: Instant,
+) -> Result<CheckOutcome, Failure> {
+    loop {
+        let run = match read_commit_check_run(s, repository, candidate)? {
+            Some(v) => v,
+            None => {
+                if s.now() >= deadline {
+                    return Err(gh_error("no_answer"));
+                }
+                s.pause(POLL);
+                continue;
+            }
+        };
+        if run.is_object() && run["status"] == "completed" {
+            let conclusion = run["conclusion"]
+                .as_str()
+                .unwrap_or("failure")
+                .to_ascii_lowercase();
+            if conclusion == "success" {
+                return Ok(CheckOutcome::Passed);
+            }
+            return Ok(CheckOutcome::Failed {
+                conclusion,
+                detail: None,
+            });
+        }
+        if s.now() >= deadline {
+            return Ok(CheckOutcome::TimedOut);
+        }
+        s.pause(POLL);
+    }
+}
