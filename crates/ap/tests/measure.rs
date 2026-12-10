@@ -5245,7 +5245,7 @@ fi
         "train",
         json!({
             "merge": mg_id, "trunk": oid("trunk", "o/r:main"), "outcome": "landed",
-            "merged_commit": merged_sha, "check_conclusion": "reused",
+            "merged_commit": merged_sha, "check_conclusion": "success",
             "check_seconds": 180, "landing_seconds": 10
         }),
     );
