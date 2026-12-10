@@ -1,0 +1,24 @@
+{
+  "UserPromptSubmit": [
+    {
+      "hooks": [
+        {
+          "type": "command",
+          "command": "/usr/local/bin/ap request || exit 1",
+          "timeout": 30
+        }
+      ]
+    }
+  ],
+  "Stop": [
+    {
+      "hooks": [
+        {
+          "type": "command",
+          "command": "/usr/local/bin/ap request || exit 1",
+          "timeout": 30
+        }
+      ]
+    }
+  ]
+}

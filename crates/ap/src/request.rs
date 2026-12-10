@@ -617,6 +617,14 @@ pub fn text(v: &Value) -> String {
     }
     out
 }
+/// The actor of a hook apply: `agent` `hook`, `session`, claiming `lead`.
+fn hook_actor(session: &str) -> Actor<'_> {
+    Actor {
+        agent: "hook",
+        session,
+        role: "lead",
+    }
+}
 /// The reading the hook stores: no agent has read the message yet.
 const HOOK_READING: &str =
     "Recorded by the hook of the CLI; kind and reading are not yet an agent's.";
@@ -654,9 +662,9 @@ pub fn hook(s: &mut impl System, store: Option<&str>, r: &Value) -> Option<Strin
         return match (event, remote) {
             ("UserPromptSubmit", Some(ep)) => {
                 let mut transport = crate::client::Transport::new(s, ep);
-                Some(prompt_hook(&mut transport, store, r))
+                prompt_hook(&mut transport, store, r)
             }
-            ("UserPromptSubmit", None) => Some(prompt_hook(s, store, r)),
+            ("UserPromptSubmit", None) => prompt_hook(s, store, r),
             ("Stop", Some(ep)) => {
                 let mut transport = crate::client::Transport::new(s, ep);
                 stop_hook(&mut transport, store, r)
@@ -854,8 +862,10 @@ fn agy_hook_topic(s: &impl System, r: &Value) -> String {
     }
     "hook".to_owned()
 }
-/// Antigravity `Stop` (R30): emits `{"decision":"continue","reason":...}` once when unrouted
-/// requests exist for `conversationId`; `{}` when `continuationActive` is true, none exist, or on error.
+/// Antigravity `Stop` (R30): upgrades current unverified hook records of `conversationId` when
+/// their `USER_INPUT` line is now in `transcriptPath`, then advises with
+/// `{"decision":"allow","reason":...}` when unrouted requests exist; `{}` when `continuationActive`
+/// is true, none exist, or on error.
 fn agy_stop_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> String {
     if r["continuationActive"] == true {
         return "{}".to_owned();
@@ -863,6 +873,11 @@ fn agy_stop_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> String 
     let Some(session) = r["conversationId"].as_str().filter(|id| !id.is_empty()) else {
         return "{}".to_owned();
     };
+    if upgrade_unverified_hook_records(s, store, session, r["transcriptPath"].as_str(), false)
+        .is_err()
+    {
+        return "{}".to_owned();
+    }
     let eq = |k: &str, v: &str| json!({"eq": [k, v]});
     let all = vec![eq("route", "unrouted"), eq("status", "current")];
     let Ok(mut found) = store::search(s, store, "request", all) else {
@@ -880,35 +895,36 @@ fn agy_stop_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> String 
     });
     let keys: Vec<&str> = found.iter().take(5).map(|o| o.0.as_str()).collect();
     let reason = format!(
-        "ap request: {} unrouted request(s) of this session: {}. Route each (op route) or set it aside, \
-         then end the turn.",
+        "ap request: {} unrouted request(s) of this session: {}. Route each (op route) or set it aside.",
         found.len(),
         keys.join(", ")
     );
-    json!({"decision": "continue", "reason": reason}).to_string()
+    json!({"decision": "allow", "reason": reason}).to_string()
 }
-/// `UserPromptSubmit` (R27): the prompt recorded, verified or not, or why it is not.
-fn prompt_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> String {
+/// `UserPromptSubmit` (R27): the prompt recorded, verified or not, nothing for an envelope prompt,
+/// or why it is not recorded.
+fn prompt_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> Option<String> {
     let path = r["transcript_path"].as_str().filter(|p| admitted(s, p));
     match prompt_recorded(s, store, r, path) {
-        Ok((key, Some(at))) => {
+        Ok(None) => None,
+        Ok(Some((key, Some(at)))) => {
             let path = serde_json::to_string(path.unwrap_or_default()).unwrap_or_default();
-            format!(
+            Some(format!(
                 "ap request: recorded {key} (verified, unrouted) by the hook. Do not record this message again: \
                  route it (op route, request {key}), or supersede it with your kind and reading and \
                  \"words_from\":{{\"record\":{path},\"at\":\"{at}\"}}."
-            )
+            ))
         }
-        Ok((key, None)) => format!(
+        Ok(Some((key, None))) => Some(format!(
             "ap request: recorded {key} (unverified, unrouted) by the hook. Do not record this message again: \
              route it (op route, request {key}), or supersede it with your kind and reading."
-        ),
+        )),
         Err(code) => {
             let record = path.map_or(String::new(), |p| format!("; its session record is {p}"));
-            format!(
+            Some(format!(
                 "ap request: not recorded by the hook ({code}). If this message is the user's, record it \
                  with ap request{record}."
-            )
+            ))
         }
     }
 }
@@ -926,14 +942,14 @@ fn slash_command(prompt: &str) -> bool {
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || b"_:-".contains(b))
 }
-/// The request's key, and the second of its line when verified (None: recorded unverified at the port's
-/// wall second), or the code of the end `not recorded`.
+/// `Ok(None)` for a silent envelope skip, `Ok(Some((key, verified_at)))` when recorded (None:
+/// unverified at the port's wall second), or `Err(code)` for `not recorded`.
 fn prompt_recorded(
     s: &mut impl System,
     store: Option<&str>,
     r: &Value,
     path: Option<&str>,
-) -> Result<(String, Option<String>), String> {
+) -> Result<Option<(String, Option<String>)>, String> {
     let invalid = || "invalid_input".to_owned();
     let session = shaped(r, "session_id", 64, "._:-").map_err(|_| invalid())?;
     let path = path.ok_or_else(invalid)?;
@@ -943,8 +959,10 @@ fn prompt_recorded(
         .ok_or_else(invalid)?;
     let not_found = || "words_not_found".to_owned();
     // The skip rules come before any file read or call to the store.
-    if r.get("agent_id").is_some_and(|a| !a.is_null()) || envelope(prompt) || slash_command(prompt)
-    {
+    if envelope(prompt) {
+        return Ok(None);
+    }
+    if r.get("agent_id").is_some_and(|a| !a.is_null()) || slash_command(prompt) {
         return Err(not_found());
     }
     let line = match s.read(path) {
@@ -982,11 +1000,7 @@ fn prompt_recorded(
         "hook-{}",
         &digest(format!("{session}\n{at}").as_bytes())[..40]
     );
-    let actor = Actor {
-        agent: "hook",
-        session,
-        role: "lead",
-    };
+    let actor = hook_actor(session);
     let failed = |f: Failure| store::code(&f);
     let applied =
         store::record_request(s, store, &actor, format!("{rid}-record"), p).map_err(failed)?;
@@ -1003,7 +1017,7 @@ fn prompt_recorded(
     if back["words"].as_str() != Some(w.text.as_str()) {
         return Err("readback_differs".to_owned());
     }
-    Ok((key, verified.then_some(at)))
+    Ok(Some((key, verified.then_some(at))))
 }
 /// The second (`YYYY-MM-DDTHH:MM:SS`) of the prompt's line: the last line of a typed prompt (`origin.kind`
 /// `human`) whose string is `prompt`, when no answer of the main thread follows it.
@@ -1061,12 +1075,218 @@ fn hook_topic(s: &impl System, r: &Value) -> String {
         topic
     }
 }
-/// `Stop` (R28): the current unrouted requests of the session, said once; nothing on any failure.
+/// Extracts the route of an existing request head so a Stop upgrade can carry it over.
+/// Returns `Err(())` for an unknown or malformed route so the caller skips superseding it.
+fn route_from_fields(old: &Value) -> Result<Option<Route>, ()> {
+    let text = |k: &str| {
+        old[k]
+            .as_str()
+            .or(old[k]["native_key"].as_str())
+            .map(str::to_owned)
+    };
+    match old["route"].as_str() {
+        Some("unrouted") => Ok(None),
+        Some("intent") => text("intent")
+            .map(|key| {
+                Some(Route::To {
+                    kind: "intent",
+                    key,
+                })
+            })
+            .ok_or(()),
+        Some("aside") => text("route_reason")
+            .map(|why| Some(Route::Aside(why)))
+            .ok_or(()),
+        Some("unit") => text("unit")
+            .map(|key| Some(Route::To { kind: "unit", key }))
+            .ok_or(()),
+        Some("finding") => text("finding")
+            .map(|key| {
+                Some(Route::To {
+                    kind: "finding",
+                    key,
+                })
+            })
+            .ok_or(()),
+        Some("subject") => {
+            let kind = old["subject"]["object_type"].as_str().unwrap_or_default();
+            let key = old["subject"]["native_key"].as_str().unwrap_or_default();
+            let kind = ["intent", "unit", "finding", "host"]
+                .into_iter()
+                .find(|k| *k == kind)
+                .ok_or(())?;
+            if key.is_empty() {
+                return Err(());
+            }
+            Ok(Some(Route::To {
+                kind,
+                key: key.to_owned(),
+            }))
+        }
+        _ => Err(()),
+    }
+}
+/// Returns true when the session record `bytes` holds a user line matching `(words, truncated)`
+/// after `bound()`: R7(a)-(c) for Claude Code (`claude == true`), R7(d) for Antigravity (`claude == false`).
+fn record_has_user_words(bytes: &[u8], claude: bool, words: &str, truncated: bool) -> bool {
+    for line in bytes.split(|b| *b == b'\n') {
+        let Ok(v) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        if ["isMeta", "isCompactSummary", "isSidechain"]
+            .iter()
+            .any(|k| v[*k] == true)
+        {
+            continue;
+        }
+        let (time, said, by_user) = if claude {
+            match v["type"].as_str() {
+                Some("user") => {
+                    let human = match &v["origin"] {
+                        Value::Null => true,
+                        o => o["kind"] == "human",
+                    };
+                    let row = v["rowSource"].as_str();
+                    if !human || matches!(row, Some("harness" | "local" | "hook")) {
+                        continue;
+                    }
+                    (&v["timestamp"], &v["message"]["content"], true)
+                }
+                Some("queue-operation") if v["operation"] == "enqueue" => {
+                    (&v["timestamp"], &v["content"], false)
+                }
+                Some("attachment")
+                    if v["attachment"]["type"] == "queued_command"
+                        && v["attachment"]["origin"]["kind"] == "human" =>
+                {
+                    (&v["timestamp"], &v["attachment"]["prompt"], false)
+                }
+                _ => continue,
+            }
+        } else {
+            match v["type"].as_str() {
+                Some("USER_INPUT") if v["source"].is_null() || v["source"] == "USER_EXPLICIT" => {
+                    (&v["created_at"], &v["content"], true)
+                }
+                _ => continue,
+            }
+        };
+        let (Some(time), Some(w)) = (time.as_str(), said.as_str()) else {
+            continue;
+        };
+        if !by_user && envelope(w) {
+            continue;
+        }
+        let Some(at) = time
+            .as_bytes()
+            .get(..19)
+            .and_then(|b| std::str::from_utf8(b).ok())
+        else {
+            continue;
+        };
+        if !utc(at, false) {
+            continue;
+        }
+        let (bounded, is_trunc) = bound(w.to_owned());
+        if bounded == words && is_trunc == truncated {
+            return true;
+        }
+    }
+    false
+}
+/// Re-reads the admitted session record at Stop and supersedes each current unverified hook record
+/// of `session` whose user line is now present in the record with a verified one (same words, same
+/// `said_at`, carrying over any existing route). Returns `Err(())` only when the store search fails.
+fn upgrade_unverified_hook_records(
+    s: &mut impl System,
+    store: Option<&str>,
+    session: &str,
+    path: Option<&str>,
+    claude: bool,
+) -> Result<(), ()> {
+    let Some(path) = path.filter(|p| admitted(s, p)) else {
+        return Ok(());
+    };
+    let all = vec![
+        json!({"eq": ["status", "current"]}),
+        json!({"eq": ["words_verified", false]}),
+    ];
+    let mut unverified = store::search(s, store, "request", all).map_err(|_| ())?;
+    unverified.retain(|(_, f)| f["session"] == session && f["reading"] == HOOK_READING);
+    if unverified.is_empty() {
+        return Ok(());
+    }
+    let Ok(bytes) = s.read(path) else {
+        return Ok(());
+    };
+    unverified.sort_by_key(|o| {
+        (
+            o.1["said_at"].as_str().unwrap_or_default().to_owned(),
+            o.0.clone(),
+        )
+    });
+    let actor = hook_actor(session);
+    for (old_key, f) in unverified {
+        let (Some(words), Some(said_at), Some(topic), Some(kind)) = (
+            f["words"].as_str().filter(|w| !w.is_empty()),
+            f["said_at"].as_str().filter(|t| utc(t, true)),
+            f["topic"].as_str().filter(|t| !t.is_empty()),
+            f["kind"].as_str().filter(|k| KINDS.contains(k)),
+        ) else {
+            continue;
+        };
+        let truncated = f["truncated"] == true;
+        let Ok(route) = route_from_fields(&f) else {
+            continue;
+        };
+        if !record_has_user_words(&bytes, claude, words, truncated) {
+            continue;
+        }
+        let w = Words {
+            text: words.to_owned(),
+            verified: true,
+            truncated,
+            record: Some(path.to_owned()),
+            said_at: said_at.to_owned(),
+        };
+        let runtime = f["runtime"].as_str();
+        let mut p = params(&w, (HOOK_READING, kind, topic), session, runtime);
+        p["request"] = id("request", &old_key);
+        let rid_base = format!(
+            "hook-v-{}",
+            &digest(format!("{session}\n{old_key}").as_bytes())[..32]
+        );
+        let Ok(applied) = store::supersede_request(s, store, &actor, format!("{rid_base}-sup"), p)
+        else {
+            continue;
+        };
+        let Some(new_key) = applied
+            .created()
+            .and_then(|i| i["native_key"].as_str())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let Ok(back) = read_back(s, store, (topic, said_at), &new_key) else {
+            continue;
+        };
+        if back["words"].as_str() != Some(words) {
+            continue;
+        }
+        if let Some(route) = route {
+            let _ = apply_route(s, store, &actor, &rid_base, &new_key, &route);
+        }
+    }
+    Ok(())
+}
+/// `Stop` (R28): upgrades current unverified hook records of the session when their line is now in
+/// `transcript_path`, then advises without blocking on any current unrouted requests; nothing on failure.
 fn stop_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> Option<String> {
     if r["stop_hook_active"] == true {
         return None;
     }
     let session = r["session_id"].as_str()?;
+    upgrade_unverified_hook_records(s, store, session, r["transcript_path"].as_str(), true).ok()?;
     let eq = |k: &str, v: &str| json!({"eq": [k, v]});
     let all = vec![eq("route", "unrouted"), eq("status", "current")];
     let mut found: Vec<Found> = store::search(s, store, "request", all).ok()?;
@@ -1081,13 +1301,12 @@ fn stop_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> Option<Stri
         )
     });
     let keys: Vec<&str> = found.iter().take(5).map(|o| o.0.as_str()).collect();
-    let reason = format!(
-        "ap request: {} unrouted request(s) of this session: {}. Route each (op route) or set it aside, \
-         then end the turn.",
+    let message = format!(
+        "ap request: {} unrouted request(s) of this session: {}. Route each (op route) or set it aside.",
         found.len(),
         keys.join(", ")
     );
-    Some(json!({"decision": "block", "reason": reason}).to_string())
+    Some(json!({"systemMessage": message}).to_string())
 }
 fn run(
     s: &mut impl System,

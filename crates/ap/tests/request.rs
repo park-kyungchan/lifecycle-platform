@@ -2299,12 +2299,28 @@ fn r27_pre_flush_human_prompt_records_at_wall_and_non_human_inputs_skip() {
         );
         assert_eq!(f.requests().len(), 1, "{name}");
     }
-    // A subagent's prompt, a slash command and the harness and channel envelopes: no read, no call.
-    let skipped = [
+    // A subagent's prompt and a slash command: not recorded (words_not_found), no read, no call.
+    let not_recorded_skipped = [
         ("agent_id", "hello"),
         ("/compact", "/compact"),
         ("/plugin:cmd arg", "/plugin:cmd arg"),
         ("/etc", "/etc"),
+    ];
+    for (name, prompt) in not_recorded_skipped {
+        let mut f = holding(&[typed(T, prompt)]);
+        let mut q = submitted(prompt);
+        if name == "agent_id" {
+            q["agent_id"] = json!("agent-1");
+        }
+        assert_eq!(
+            hook(&mut f, None, &q),
+            Some(not_recorded("words_not_found", Some(&hooked()))),
+            "{name}"
+        );
+        assert_eq!((f.reads.get(), f.calls.len()), (0, 0), "{name}");
+    }
+    // Harness and channel envelopes (notifications): print nothing (None), no read, no call.
+    let silent_envelopes = [
         (
             "task-notification",
             "<task-notification>done</task-notification>",
@@ -2317,17 +2333,10 @@ fn r27_pre_flush_human_prompt_records_at_wall_and_non_human_inputs_skip() {
             "<local-command-stdout>x</local-command-stdout>",
         ),
     ];
-    for (name, prompt) in skipped {
+    for (name, prompt) in silent_envelopes {
         let mut f = holding(&[typed(T, prompt)]);
-        let mut q = submitted(prompt);
-        if name == "agent_id" {
-            q["agent_id"] = json!("agent-1");
-        }
-        assert_eq!(
-            hook(&mut f, None, &q),
-            Some(not_recorded("words_not_found", Some(&hooked()))),
-            "{name}"
-        );
+        let q = submitted(prompt);
+        assert_eq!(hook(&mut f, None, &q), None, "{name}");
         assert_eq!((f.reads.get(), f.calls.len()), (0, 0), "{name}");
     }
     // A null `agent_id` is no subagent's.
@@ -2516,14 +2525,14 @@ fn said(f: &mut F, id: &str, session: &str, at: &str) -> String {
         "kind": "order", "reading": "r", "words": format!("w {id}"), "said_at": at});
     run(f, &q)["request"].as_str().unwrap().to_owned()
 }
-fn reason(n: usize, keys: &[&str]) -> String {
-    json!({"decision": "block", "reason": format!(
-        "ap request: {n} unrouted request(s) of this session: {}. Route each (op route) or set it aside, then end the turn.",
+fn advisory(n: usize, keys: &[&str]) -> String {
+    json!({"systemMessage": format!(
+        "ap request: {n} unrouted request(s) of this session: {}. Route each (op route) or set it aside.",
         keys.join(", "))}).to_string()
 }
 // spec: specs/ap/request.md#R28
 #[test]
-fn r28_stop_says_once_that_requests_of_the_session_are_unrouted() {
+fn r28_stop_advises_without_blocking_when_requests_of_the_session_are_unrouted() {
     // Already continued by this hook: nothing, and no call.
     let mut f = F::new();
     said(&mut f, "a", "sess-1", "2026-11-16T01:00:00Z");
@@ -2537,12 +2546,16 @@ fn r28_stop_says_once_that_requests_of_the_session_are_unrouted() {
         None
     );
     assert!(f.calls.is_empty());
-    // No row.
+    // No row: runs upgrade search (status=current, words_verified=false) then unrouted search.
     let mut f = F::new();
     assert_eq!(hook(&mut f, None, &stopped("sess-1")), None);
-    assert_eq!(f.names(), ["search request"]);
+    assert_eq!(f.names(), ["search request", "search request"]);
     assert_eq!(
         f.calls[0].1["where"]["all"],
+        json!([{"eq": ["status", "current"]}, {"eq": ["words_verified", false]}])
+    );
+    assert_eq!(
+        f.calls[1].1["where"]["all"],
         json!([{"eq": ["route", "unrouted"]}, {"eq": ["status", "current"]}])
     );
     // Rows of this and of another session, one routed: this session's unrouted ones, oldest first.
@@ -2557,9 +2570,10 @@ fn r28_stop_says_once_that_requests_of_the_session_are_unrouted() {
     );
     f.calls.clear();
     let line = hook(&mut f, None, &stopped("sess-1")).unwrap();
-    assert_eq!(line, reason(2, &[&early, &late]));
+    assert_eq!(line, advisory(2, &[&early, &late]));
     let v: Value = serde_json::from_str(&line).unwrap();
-    assert_eq!(v.as_object().unwrap().len(), 2);
+    assert_eq!(v.as_object().unwrap().len(), 1);
+    assert!(v.get("decision").is_none(), "Stop must advise, never block");
     assert_eq!(f.writes(), 0);
     assert_eq!(f.reads.get(), 0);
     assert_eq!(hook(&mut f, None, &stopped("sess-3")), None);
@@ -2579,7 +2593,7 @@ fn r28_stop_says_once_that_requests_of_the_session_are_unrouted() {
     oldest.truncate(5);
     assert_eq!(
         hook(&mut f, None, &stopped("sess-1")),
-        Some(reason(7, &oldest))
+        Some(advisory(7, &oldest))
     );
     // Every page is read.
     let mut f = F::new();
@@ -2609,6 +2623,156 @@ fn r28_stop_says_once_that_requests_of_the_session_are_unrouted() {
         }
     }
     assert_eq!(hook(&mut Cut, None, &stopped("sess-1")), None);
+}
+// spec: specs/ap/request.md#R28
+// spec: specs/ap/request.md#R23
+#[test]
+fn r28_stop_upgrades_unverified_hook_records_preserving_words_said_at_and_route() {
+    // 1. Pre-flush UserPromptSubmit records two prompts unverified (one stays unrouted, one routed to intent).
+    let mut f = F::new();
+    let out1 = hook(&mut f, None, &submitted("first prompt")).unwrap();
+    assert_eq!(out1, unverified("rq3"));
+    let said_at_1 = f.request("rq3")["said_at"].as_str().unwrap().to_owned();
+    // Advance wall clock by 1s for the second prompt so its hook request_id is distinct.
+    f.wall -= std::time::Duration::from_secs(2);
+    let out2 = hook(&mut f, None, &submitted("second routed prompt")).unwrap();
+    assert_eq!(out2, unverified("rq4"));
+    let said_at_2 = f.request("rq4")["said_at"].as_str().unwrap().to_owned();
+    // Route rq4 to intent `open` during the turn (leaves reading == HOOK_READING and words_verified == false).
+    run(
+        &mut f,
+        &json!({"op": "route", "request_id": "rt-4", "agent": "lead", "session": "sess-1", "request": "rq4", "intent": "open"}),
+    );
+    // Also record a third unverified hook record whose line is NOT in the transcript (must remain unverified),
+    // and an agent-written unverified record (must not be touched by Stop upgrade).
+    f.wall -= std::time::Duration::from_secs(2);
+    let out3 = hook(&mut f, None, &submitted("not flushed yet")).unwrap();
+    assert_eq!(out3, unverified("rq5"));
+    let agent_key = said(&mut f, "ag1", "sess-1", "2026-11-16T01:00:00Z");
+
+    // 2. Transcript flushes the two human prompts (with assistant replies following them!).
+    f.files.insert(
+        hooked(),
+        lines(&[
+            typed("2026-11-17T11:59:58.100Z", "second routed prompt"),
+            answer("2026-11-17T11:59:59.000Z"),
+            typed("2026-11-17T12:00:00.250Z", "first prompt"),
+            answer("2026-11-17T12:00:01.000Z"),
+            typed("2026-11-16T01:00:00.100Z", "w ag1"),
+        ]),
+    );
+
+    // 3. Stop runs: upgrades rq3 and rq4 to verified (same words, same said_at, preserving rq4's route),
+    // leaves rq5 and agent_key untouched, and advises (non-blocking) on the unrouted current requests.
+    let stop_out = hook(&mut f, None, &stopped("sess-1")).unwrap();
+    let sj: Value = serde_json::from_str(&stop_out).unwrap();
+    assert!(sj.get("decision").is_none(), "Stop must not block: {sj}");
+    let msg = sj["systemMessage"].as_str().unwrap();
+
+    // Old rq3 and rq4 are now superseded; new verified requests exist with same words & said_at.
+    assert_eq!(f.request("rq3")["status"], "superseded");
+    assert_eq!(f.request("rq4")["status"], "superseded");
+    assert_eq!(f.request("rq5")["status"], "current");
+    assert_eq!(f.request("rq5")["words_verified"], false);
+    assert_eq!(f.request(&agent_key)["status"], "current");
+    assert_eq!(f.request(&agent_key)["words_verified"], false);
+
+    let verified_first = f
+        .requests()
+        .into_iter()
+        .find(|(_, o)| o["status"] == "current" && o["words"] == "first prompt")
+        .unwrap();
+    assert_eq!(verified_first.1["words_verified"], true);
+    assert_eq!(verified_first.1["record"], hooked());
+    assert_eq!(verified_first.1["said_at"], said_at_1);
+    assert_eq!(verified_first.1["route"], "unrouted");
+    assert_eq!(verified_first.1["supersedes"]["native_key"], "rq3");
+    let vf_key = verified_first.0.clone();
+
+    let verified_second = f
+        .requests()
+        .into_iter()
+        .find(|(_, o)| o["status"] == "current" && o["words"] == "second routed prompt")
+        .unwrap();
+    assert_eq!(verified_second.1["words_verified"], true);
+    assert_eq!(verified_second.1["record"], hooked());
+    assert_eq!(verified_second.1["said_at"], said_at_2);
+    assert_eq!(verified_second.1["route"], "subject");
+    assert_eq!(verified_second.1["subject"]["object_type"], "intent");
+    assert_eq!(verified_second.1["subject"]["native_key"], "open");
+    assert_eq!(verified_second.1["supersedes"]["native_key"], "rq4");
+    let vs_key = verified_second.0.clone();
+
+    // Advisory mentions agent_key, rq5, and the upgraded unrouted vf_key — NOT the routed vs_key or superseded keys!
+    assert!(msg.contains(&agent_key), "{msg}");
+    assert!(msg.contains("rq5"), "{msg}");
+    assert!(msg.contains(&vf_key), "{msg}");
+    assert!(!msg.contains(&vs_key), "{msg}");
+    assert!(!msg.contains("rq3"), "{msg}");
+    assert!(!msg.contains("rq4"), "{msg}");
+
+    // 4. Second Stop call is idempotent (no duplicate supersedes).
+    let req_count_before = f.requests().len();
+    let writes_before = f.writes();
+    let stop_out_2 = hook(&mut f, None, &stopped("sess-1")).unwrap();
+    assert_eq!(stop_out_2, stop_out);
+    assert_eq!(f.requests().len(), req_count_before);
+    assert_eq!(f.writes(), writes_before);
+
+    // 5. Unadmitted transcript_path skips upgrade without reading the file.
+    let mut f2 = F::new();
+    f2.files
+        .insert("/tmp/evil.jsonl".into(), lines(&[typed(T, "hello")]));
+    assert_eq!(
+        hook(&mut f2, None, &submitted("hello")),
+        Some(unverified("rq3"))
+    );
+    let reads_before = f2.reads.get();
+    let stop_bad = with(
+        stopped("sess-1"),
+        "transcript_path",
+        json!("/tmp/evil.jsonl"),
+    );
+    let _ = hook(&mut f2, None, &stop_bad);
+    assert_eq!(f2.reads.get(), reads_before);
+    assert_eq!(f2.request("rq3")["words_verified"], false);
+
+    // 6. Truncated (>24 KiB) unverified hook record routed `aside` upgrades preserving `truncated` and `aside` reason.
+    let mut f3 = F::new();
+    let long_prompt = format!("{}가", "z".repeat(3_999)) + &"q".repeat(30_000);
+    assert_eq!(
+        hook(&mut f3, None, &submitted(&long_prompt)),
+        Some(unverified("rq3"))
+    );
+    let long_said_at = f3.request("rq3")["said_at"].as_str().unwrap().to_owned();
+    assert_eq!(f3.request("rq3")["truncated"], true);
+    run(
+        &mut f3,
+        &json!({
+            "op": "route",
+            "request_id": "rt-aside",
+            "agent": "lead",
+            "session": "sess-1",
+            "request": "rq3",
+            "aside": "question answered"
+        }),
+    );
+    f3.files
+        .insert(hooked(), lines(&[typed(T, &long_prompt), answer(T)]));
+    assert_eq!(hook(&mut f3, None, &stopped("sess-1")), None);
+    assert_eq!(f3.request("rq3")["status"], "superseded");
+    let upgraded_long = f3
+        .requests()
+        .into_iter()
+        .find(|(_, o)| o["status"] == "current")
+        .unwrap();
+    assert_eq!(upgraded_long.1["words"], "z".repeat(3_999));
+    assert_eq!(upgraded_long.1["truncated"], true);
+    assert_eq!(upgraded_long.1["words_verified"], true);
+    assert_eq!(upgraded_long.1["record"], hooked());
+    assert_eq!(upgraded_long.1["said_at"], long_said_at);
+    assert_eq!(upgraded_long.1["route"], "aside");
+    assert_eq!(upgraded_long.1["route_reason"], "question answered");
 }
 // spec: specs/ap/request.md#R29
 #[test]
@@ -2641,7 +2805,7 @@ fn r29_the_hook_form_never_refuses_and_prints_at_most_one_line() {
                     "{line}"
                 );
                 assert!(
-                    line.starts_with("ap request: ") || line.starts_with("{\"decision\":\"block\""),
+                    line.starts_with("ap request: ") || line.starts_with("{\"systemMessage\":"),
                     "{line}"
                 );
             }
@@ -2845,21 +3009,63 @@ fn r30_antigravity_transcript_verified_and_dual_hooks_with_dedup() {
         "skipped inputs must not call store"
     );
 
-    // 3. R30(b): Antigravity Stop hook emits `{"decision":"continue","reason":...}` when unrouted requests exist,
-    // and `{}` when continuationActive is true or no unrouted requests exist.
+    // 3. R30(b): Antigravity Stop hook upgrades unverified hook records when transcriptPath now holds
+    // the USER_INPUT line, then advises with `{"decision":"allow","reason":...}` (never blocking) when
+    // unrouted requests exist, and `{}` when continuationActive is true or no unrouted requests exist.
+    let agy_record_2 = format!(
+        "{home}/.gemini/antigravity-cli/brain/conv-2/.system_generated/logs/transcript.jsonl"
+    );
+    let transcript_2 = concat!(
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-17T12:00:00Z","content":"brand new unverified prompt"}"#,
+        "\n",
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-17T12:00:01Z"}"#,
+        "\n"
+    );
+    f.files
+        .insert(agy_record_2.clone(), transcript_2.as_bytes().to_vec());
+    let unv_key_before = f
+        .requests()
+        .into_iter()
+        .find(|(_, o)| o["session"] == "conv-2" && o["status"] == "current")
+        .unwrap()
+        .0
+        .clone();
+    let unv_said_at_before = f.request(&unv_key_before)["said_at"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let stop_unrouted = json!({
         "hookEventName": "Stop",
         "conversationId": "conv-2",
+        "transcriptPath": agy_record_2,
         "continuationActive": false
     });
     let sout = ap::request::hook(&mut f, None, &stop_unrouted).unwrap();
     let sj: Value = serde_json::from_str(&sout).unwrap();
-    assert_eq!(sj["decision"], "continue", "{sj}");
+    assert_eq!(sj["decision"], "allow", "{sj}");
     assert!(
         sj["reason"]
             .as_str()
             .unwrap()
             .contains("1 unrouted request(s) of this session"),
+        "{sj}"
+    );
+    // The unverified hook record was superseded with a verified one (same words, same said_at).
+    assert_eq!(f.request(&unv_key_before)["status"], "superseded");
+    let upgraded_agy = f
+        .requests()
+        .into_iter()
+        .find(|(_, o)| o["session"] == "conv-2" && o["status"] == "current")
+        .unwrap();
+    assert_eq!(upgraded_agy.1["words"], "brand new unverified prompt");
+    assert_eq!(upgraded_agy.1["words_verified"], true);
+    assert_eq!(upgraded_agy.1["record"], agy_record_2);
+    assert_eq!(upgraded_agy.1["said_at"], unv_said_at_before);
+    assert!(
+        sj["reason"]
+            .as_str()
+            .unwrap()
+            .contains(upgraded_agy.0.as_str()),
         "{sj}"
     );
 
