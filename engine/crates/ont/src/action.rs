@@ -2536,7 +2536,7 @@ pub fn list_actions_sql(
     req: &ListActionsRequest,
     dir: &Path,
 ) -> Result<Answer, Failure> {
-    let store = crate::sql::open(dir)?;
+    let store = crate::sql::open_read_only(dir)?;
     let set = store.schema_set();
     refuse_unknown_domain(set, req)?;
     let principal = crate::sql::read_principal(
@@ -3158,9 +3158,9 @@ pub fn validate_action_sql(
 ) -> Result<Answer, Failure> {
     // Read once, before any refusal: the one identity this call uses.
     let identity = ctx.identity()?;
-    let mut store = crate::sql::open(dir)?;
+    let store = crate::sql::open_read_only(dir)?;
     if !ctx.read_only {
-        crate::sql::import_busy(&mut store);
+        crate::sql::import_busy_read_only(&store);
     }
     let set = store.schema_set().clone();
     let mut calls = FunctionCalls::default();
@@ -3198,7 +3198,7 @@ pub fn validate_action_sql(
         if refusal.code == "store_busy" {
             append_busy_line(ctx, &store, &call, "store_busy", None);
         } else if records_refusal(refusal.code) {
-            write_refused(ctx, &mut store, &call, refusal);
+            write_refused_read_only(ctx, &store, &call, refusal);
         }
     }
     result
@@ -3287,6 +3287,24 @@ fn write_refused(ctx: &Context, store: &mut ont_sql::Store, call: &RefusedCall, 
     let failed = refused_failed(refusal);
     let row = call.row(ctx.now, refusal.code, failed.clone());
     if let Err(e) = store.write(&call.domain, |w| w.log_action(&row).map(|_| ()))
+        && e.code == "store_busy"
+    {
+        append_busy_line(ctx, store, call, refusal.code, failed);
+    }
+}
+
+/// The refused row of `action validate` (R17, R28): opens only the target
+/// domain file read-write for the append, skipping silently on EROFS/EACCES
+/// while still falling back to `busy.jsonl` on `store_busy`.
+fn write_refused_read_only(
+    ctx: &Context,
+    store: &ont_sql::Store,
+    call: &RefusedCall,
+    refusal: &Refusal,
+) {
+    let failed = refused_failed(refusal);
+    let row = call.row(ctx.now, refusal.code, failed.clone());
+    if let Err(e) = store.write_domain(&call.domain, |w| w.log_action(&row).map(|_| ()))
         && e.code == "store_busy"
     {
         append_busy_line(ctx, store, call, refusal.code, failed);

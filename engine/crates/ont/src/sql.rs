@@ -201,9 +201,42 @@ fn busy_row(line: &[u8]) -> Option<(String, ont_sql::ActionRow)> {
 /// every byte after the last complete line read. Nothing here changes the
 /// call's answer; no file is created when there is none.
 pub(crate) fn import_busy(store: &mut ont_sql::Store) {
+    let dir = store.dir().to_path_buf();
+    let domains: Vec<String> = store.domains().iter().map(|d| d.to_string()).collect();
+    import_busy_with(&dir, &domains, |domain, rows| {
+        store.write(domain, |w| {
+            for (_, row) in rows {
+                w.log_action(row)?;
+            }
+            Ok(())
+        })
+    });
+}
+
+/// Import `busy.jsonl` for a read-only opened store (`action validate`,
+/// `specs/ont/action-sql.md` R19, R28): opens each affected domain file
+/// read-write only when `busy.jsonl` exists and holds rows for it; on a
+/// read-only directory the lock/file open fails silently.
+pub(crate) fn import_busy_read_only(store: &ont_sql::Store) {
+    let dir = store.dir().to_path_buf();
+    let domains: Vec<String> = store.domains().iter().map(|d| d.to_string()).collect();
+    import_busy_with(&dir, &domains, |domain, rows| {
+        store.write_domain(domain, |w| {
+            for (_, row) in rows {
+                w.log_action(row)?;
+            }
+            Ok(())
+        })
+    });
+}
+
+fn import_busy_with(
+    dir: &Path,
+    domains: &[String],
+    mut write_rows: impl FnMut(&str, &[(usize, ont_sql::ActionRow)]) -> Result<(), ont_sql::Refusal>,
+) {
     use std::io::Read;
     use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-    let dir = store.dir().to_path_buf();
     let path = dir.join(crate::log::BUSY_FILE);
     if std::fs::symlink_metadata(&path).is_err() {
         return;
@@ -248,23 +281,16 @@ pub(crate) fn import_busy(store: &mut ont_sql::Store) {
     }
     let lines: Vec<&[u8]> = complete.split(|b| *b == b'\n').collect();
     let mut by_domain: BTreeMap<String, Vec<(usize, ont_sql::ActionRow)>> = BTreeMap::new();
-    let domains: Vec<String> = store.domains().iter().map(|d| d.to_string()).collect();
     for (i, line) in lines.iter().enumerate() {
         if let Some((domain, row)) = busy_row(line)
-            && domains.contains(&domain)
+            && domains.iter().any(|d| d == &domain)
         {
             by_domain.entry(domain).or_default().push((i, row));
         }
     }
     let mut kept: Vec<usize> = Vec::new();
     for (domain, rows) in &by_domain {
-        let written = store.write(domain, |w| {
-            for (_, row) in rows {
-                w.log_action(row)?;
-            }
-            Ok(())
-        });
-        if written.is_err() {
+        if write_rows(domain, rows).is_err() {
             kept.extend(rows.iter().map(|(i, _)| *i));
         }
     }
@@ -282,10 +308,9 @@ pub(crate) fn import_busy(store: &mut ont_sql::Store) {
     }
 }
 
-/// Open the directory (R3).
 #[track_caller]
-pub(crate) fn open(dir: &Path) -> Result<Store, Failure> {
-    match Store::open(dir) {
+fn map_open(result: Result<Store, ont_sql::Refusal>, dir: &Path) -> Result<Store, Failure> {
+    match result {
         Ok(store) => Ok(store),
         Err(e) if e.code == "store_not_found" => Err(Refusal::new("store_not_found")
             .with("path", json!(dir.display().to_string()))
@@ -297,6 +322,43 @@ pub(crate) fn open(dir: &Path) -> Result<Store, Failure> {
         )
         .into()),
         Err(e) => Err(sql_err(e)),
+    }
+}
+
+/// Open the directory read-write (R3).
+#[track_caller]
+pub(crate) fn open(dir: &Path) -> Result<Store, Failure> {
+    map_open(Store::open(dir), dir)
+}
+
+/// Open the directory read-only (`specs/ont/read-sql.md` R39).
+#[track_caller]
+pub(crate) fn open_read_only(dir: &Path) -> Result<Store, Failure> {
+    map_open(Store::open_read_only(dir), dir)
+}
+
+/// Domains opened with `immutable=1` during this call, sorted in name order.
+fn immutable_list(store: &Store, opened: Option<&(SqlSnapshot, &Schema)>) -> Vec<String> {
+    let mut domains: BTreeSet<String> = store.immutable_domains().clone();
+    if let Some((snap, schema)) = opened
+        && snap.is_immutable()
+    {
+        domains.insert(schema.domain.clone());
+    }
+    domains.into_iter().collect()
+}
+
+/// Attach `basis.immutable` when one or more domains were opened with
+/// `immutable=1` (`specs/ont/read-sql.md` R39); leaves `basis` unchanged
+/// otherwise.
+fn attach_immutable(answer: &mut Answer, domains: &[String]) {
+    if domains.is_empty() {
+        return;
+    }
+    if let Answer::Enveloped { result, .. } = answer
+        && let Some(Value::Object(basis)) = result.get_mut("basis")
+    {
+        basis.insert("immutable".into(), json!(domains));
     }
 }
 
@@ -369,11 +431,12 @@ fn snapshot<'a>(
 
 /// `get` from a typed [`GetRequest`] on `dir`.
 pub(crate) fn get_req(ctx: &Context, req: &GetRequest, dir: &Path) -> Result<Answer, Failure> {
-    let store = open(dir)?;
+    let store = open_read_only(dir)?;
     let set = store.schema_set();
     let schema = set.schema_of(&req.id.object_type);
     let principal = read_principal(ctx, dir, set, schema.as_slice())?;
     let opened = snapshot(&store, schema)?;
+    let immutable = immutable_list(&store, opened.as_ref());
     let source = SqlRead {
         set,
         source: opened
@@ -382,7 +445,9 @@ pub(crate) fn get_req(ctx: &Context, req: &GetRequest, dir: &Path) -> Result<Ans
         null_rule: false,
         window: MAX_HISTORY_OBSERVATIONS,
     };
-    crate::get::read_get(ctx, req, &source, &principal)
+    let mut answer = crate::get::read_get(ctx, req, &source, &principal)?;
+    attach_immutable(&mut answer, &immutable);
+    Ok(answer)
 }
 
 /// `get` (R2, R8, R9): the present core's reader over the snapshot.
@@ -396,11 +461,12 @@ pub(crate) fn get(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, F
         Some(n) => n,
     };
     check_select_form(req.select.as_deref())?;
-    let store = open(dir)?;
+    let store = open_read_only(dir)?;
     let set = store.schema_set();
     let schema = set.schema_of(&req.id.object_type);
     let principal = read_principal(ctx, dir, set, schema.as_slice())?;
     let opened = snapshot(&store, schema)?;
+    let immutable = immutable_list(&store, opened.as_ref());
     let source = SqlRead {
         set,
         source: opened
@@ -423,6 +489,7 @@ pub(crate) fn get(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, F
             select_observations(result, names);
         }
     }
+    attach_immutable(&mut answer, &immutable);
     Ok(answer)
 }
 
@@ -456,13 +523,14 @@ pub(crate) fn search_req(
         }
         Some(n) => n,
     } as usize;
-    let store = open(dir)?;
+    let store = open_read_only(dir)?;
     let set = store.schema_set();
     let schema = set
         .schema_of(&req.object_type)
         .or_else(|| set.schema_of_interface(&req.object_type));
     let principal = read_principal(ctx, dir, set, schema.as_slice())?;
     let opened = snapshot(&store, schema)?;
+    let immutable = immutable_list(&store, opened.as_ref());
     let source = SqlRead {
         set,
         source: opened
@@ -471,7 +539,9 @@ pub(crate) fn search_req(
         null_rule: true,
         window: MAX_HISTORY_OBSERVATIONS,
     };
-    search_with_narrowing(ctx, req, None, limit, set, &source, &principal)
+    let mut answer = search_with_narrowing(ctx, req, None, limit, set, &source, &principal)?;
+    attach_immutable(&mut answer, &immutable);
+    Ok(answer)
 }
 
 fn search_with_narrowing(
@@ -522,13 +592,14 @@ pub(crate) fn search(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer
         Some(n) => n,
     } as usize;
     check_select_form(req.select.as_deref())?;
-    let store = open(dir)?;
+    let store = open_read_only(dir)?;
     let set = store.schema_set();
     let schema = set
         .schema_of(&req.object_type)
         .or_else(|| set.schema_of_interface(&req.object_type));
     let principal = read_principal(ctx, dir, set, schema.as_slice())?;
     let opened = snapshot(&store, schema)?;
+    let immutable = immutable_list(&store, opened.as_ref());
     let source = SqlRead {
         set,
         source: opened
@@ -552,7 +623,7 @@ pub(crate) fn search(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer
         limit: given,
         continuation,
     };
-    search_with_narrowing(
+    let mut answer = search_with_narrowing(
         ctx,
         &search,
         select.as_deref(),
@@ -560,7 +631,9 @@ pub(crate) fn search(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer
         set,
         &source,
         &principal,
-    )
+    )?;
+    attach_immutable(&mut answer, &immutable);
+    Ok(answer)
 }
 
 /// `around` from a typed [`AroundRequest`] on `dir`.
@@ -580,13 +653,14 @@ pub(crate) fn around_req(
         )
         .into());
     }
-    let store = open(dir)?;
+    let store = open_read_only(dir)?;
     let set = store.schema_set();
     let schema = set
         .schema_of(&req.from.object_type)
         .or_else(|| set.schema_of_interface(&req.from.object_type));
     let principal = read_principal(ctx, dir, set, schema.as_slice())?;
     let opened = snapshot(&store, schema)?;
+    let immutable = immutable_list(&store, opened.as_ref());
     let source = SqlRead {
         set,
         source: opened
@@ -595,7 +669,9 @@ pub(crate) fn around_req(
         null_rule: false,
         window: MAX_HISTORY_OBSERVATIONS,
     };
-    crate::around::read_around(ctx, req, &source, &principal)
+    let mut answer = crate::around::read_around(ctx, req, &source, &principal)?;
+    attach_immutable(&mut answer, &immutable);
+    Ok(answer)
 }
 
 /// `around` (R2, R10): the present core's reader.
@@ -665,11 +741,12 @@ pub(crate) fn aggregate_req(
     dir: &Path,
 ) -> Result<Answer, Failure> {
     req.check()?;
-    let store = open(dir)?;
+    let store = open_read_only(dir)?;
     let set = store.schema_set();
     let schema = set.schema_of(&req.object_type);
     let principal = read_principal(ctx, dir, set, schema.as_slice())?;
     let opened = snapshot(&store, schema)?;
+    let immutable = immutable_list(&store, opened.as_ref());
     let source = SqlRead {
         set,
         source: opened
@@ -690,7 +767,9 @@ pub(crate) fn aggregate_req(
         metrics: vec![Metric::Count],
         sql: true,
     };
-    crate::aggregate::read_plan(ctx, &plan, &source, &principal)
+    let mut answer = crate::aggregate::read_plan(ctx, &plan, &source, &principal)?;
+    attach_immutable(&mut answer, &immutable);
+    Ok(answer)
 }
 
 /// `aggregate` (R13 to R16): the request is checked before the open, then
@@ -737,11 +816,12 @@ pub(crate) fn aggregate(ctx: &Context, request: &[u8], dir: &Path) -> Result<Ans
             Refusal::input("unsupported_metric", &format!("/metrics/{i}"), METRICS_RULE)
         })?);
     }
-    let store = open(dir)?;
+    let store = open_read_only(dir)?;
     let set = store.schema_set();
     let schema = set.schema_of(&req.object_type);
     let principal = read_principal(ctx, dir, set, schema.as_slice())?;
     let opened = snapshot(&store, schema)?;
+    let immutable = immutable_list(&store, opened.as_ref());
     let source = SqlRead {
         set,
         source: opened
@@ -757,7 +837,9 @@ pub(crate) fn aggregate(ctx: &Context, request: &[u8], dir: &Path) -> Result<Ans
         metrics,
         sql: true,
     };
-    crate::aggregate::read_plan(ctx, &plan, &source, &principal)
+    let mut answer = crate::aggregate::read_plan(ctx, &plan, &source, &principal)?;
+    attach_immutable(&mut answer, &immutable);
+    Ok(answer)
 }
 
 /// The log request of the SQL core (R17): `LogRequest`'s members and
@@ -825,14 +907,14 @@ pub(crate) fn log(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, F
         domain,
         basis: basis.unwrap_or(false),
     };
-    crate::log::read_log_sql(ctx, &log, &additions, dir, || open(dir))
+    crate::log::read_log_sql(ctx, &log, &additions, dir, || open_read_only(dir))
 }
 
 /// `render` (R24): the view's schema is the first, in pin order, whose
 /// `views` holds the view; the present core's reader runs over one snapshot
 /// of that schema's domain, with no null rule in the view's filter.
 pub(crate) fn render(ctx: &Context, req: &RenderRequest, dir: &Path) -> Result<Answer, Failure> {
-    let store = open(dir)?;
+    let store = open_read_only(dir)?;
     let set = store.schema_set();
     let schema = set
         .pins()
@@ -939,7 +1021,7 @@ fn describe_with(
     names: bool,
     dir: &Path,
 ) -> Result<Answer, Failure> {
-    let store = open(dir)?;
+    let store = open_read_only(dir)?;
     let principal = read_principal(
         ctx,
         dir,

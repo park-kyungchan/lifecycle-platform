@@ -2156,3 +2156,142 @@ fn install_creates_expression_indexes_used_by_query_plan_and_cleans_stale() {
         ]
     );
 }
+
+#[test]
+fn open_read_only_and_write_domain_hold_contract() {
+    // spec: specs/ont/store-sql.md#R41
+    let src = Temp::new();
+    let mut rw = store_with(&src.0, &["alpha.schema.json"]);
+    let edit = Edit {
+        object_type: "item".into(),
+        key: "k1".into(),
+        scope: scope(),
+        observation: Observation {
+            revision: "r1".into(),
+            source_revision: "s1".into(),
+            observed_at: 10,
+            fresh_until: 2000,
+            change: Change::Initial,
+            supersedes: None,
+            coverage: Coverage::Complete,
+            fields: fields(&[("name", value(json!("alpha-item")))]),
+            lineage: Lineage {
+                artifact_sha256: "a".repeat(64),
+                pointer: "/0".into(),
+            },
+        },
+        ingested_at: 10,
+    };
+    rw.write("alpha", |w| w.append(&edit)).unwrap();
+    drop(rw);
+
+    // Writable directory: open_read_only succeeds without immutable=1, refuses writes,
+    // and write_domain opens only the named domain read-write.
+    let mut ro_writable = Store::open_read_only(&src.0).unwrap();
+    assert!(ro_writable.immutable_domains().is_empty());
+    let snap = ro_writable.snapshot("alpha").unwrap();
+    assert!(!snap.is_immutable());
+    assert_eq!(snap.head("item", "k1").unwrap().unwrap().revision, "r1");
+    drop(snap);
+    assert_eq!(
+        ro_writable.write("alpha", |_| Ok(())).unwrap_err().code,
+        "store_failure"
+    );
+    assert_eq!(
+        ro_writable.trial("alpha", |_| Ok(())).unwrap_err().code,
+        "store_failure"
+    );
+    let backup = src.0.join("copy.sqlite");
+    assert_eq!(
+        ro_writable.backup_to("alpha", &backup).unwrap_err().code,
+        "store_failure"
+    );
+    let edit2 = Edit {
+        object_type: "item".into(),
+        key: "k2".into(),
+        scope: scope(),
+        observation: Observation {
+            revision: "r1".into(),
+            source_revision: "s2".into(),
+            observed_at: 11,
+            fresh_until: 2000,
+            change: Change::Initial,
+            supersedes: None,
+            coverage: Coverage::Complete,
+            fields: fields(&[("name", value(json!("second")))]),
+            lineage: Lineage {
+                artifact_sha256: "b".repeat(64),
+                pointer: "/1".into(),
+            },
+        },
+        ingested_at: 11,
+    };
+    ro_writable
+        .write_domain("alpha", |w| w.append(&edit2))
+        .unwrap();
+    assert_eq!(
+        ro_writable
+            .head("alpha", "item", "k2")
+            .unwrap()
+            .unwrap()
+            .revision,
+        "r1"
+    );
+    drop(ro_writable);
+
+    // Copy alpha.sqlite alone (no -wal, no -shm) into a read-only directory.
+    let ro_dir = Temp::new();
+    let dst = ro_dir.0.join("alpha.sqlite");
+    std::fs::copy(src.0.join("alpha.sqlite"), &dst).unwrap();
+    assert!(!ro_dir.0.join("alpha.sqlite-wal").exists());
+    assert!(!ro_dir.0.join("alpha.sqlite-shm").exists());
+    std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o444)).unwrap();
+    std::fs::set_permissions(&ro_dir.0, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let probe = ro_dir.0.join(".probe");
+    let dir_enforced_ro = match std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            false
+        }
+        Err(_) => true,
+    };
+    if dir_enforced_ro {
+        let store = Store::open_read_only(&ro_dir.0).unwrap();
+        assert_eq!(
+            store
+                .immutable_domains()
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec!["alpha".to_string()]
+        );
+        let snap = store.snapshot("alpha").unwrap();
+        assert!(snap.is_immutable());
+        assert_eq!(snap.head("item", "k1").unwrap().unwrap().revision, "r1");
+        assert_eq!(
+            store.write_domain("alpha", |_| Ok(())).unwrap_err().code,
+            "store_failure"
+        );
+        assert!(!ro_dir.0.join("alpha.sqlite-wal").exists());
+        assert!(!ro_dir.0.join("alpha.sqlite-shm").exists());
+    }
+    // Restore permissions before Temp drops.
+    let _ = std::fs::set_permissions(&ro_dir.0, std::fs::Permissions::from_mode(0o755));
+    let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o644));
+
+    // Non-WAL database is refused by open_read_only.
+    let non_wal = Temp::new();
+    let plain_db = non_wal.0.join("alpha.sqlite");
+    let conn = Connection::open(&plain_db).unwrap();
+    conn.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA application_id=1330533459; PRAGMA user_version=2; CREATE TABLE t (x INT);")
+        .unwrap();
+    drop(conn);
+    assert_eq!(
+        Store::open_read_only(&non_wal.0).err().unwrap().code,
+        "store_failure"
+    );
+}

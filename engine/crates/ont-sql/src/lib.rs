@@ -110,6 +110,8 @@ pub struct Store {
     dir: PathBuf,
     files: BTreeMap<String, Connection>,
     set: SchemaSet,
+    immutable: BTreeSet<String>,
+    read_only: bool,
 }
 
 impl Store {
@@ -129,7 +131,50 @@ impl Store {
             files.insert(domain, connection);
         }
         let set = load_set(&installs)?;
-        Ok(Store { dir, files, set })
+        Ok(Store {
+            dir,
+            files,
+            set,
+            immutable: BTreeSet::new(),
+            read_only: false,
+        })
+    }
+
+    /// Open every domain file under an existing directory read-only
+    /// (`specs/ont/store-sql.md` R41); never creates a directory or writes to
+    /// a file, and opens a WAL-mode file whose `-wal` or `-shm` is missing in
+    /// a non-writable directory with `immutable=1` for this call only.
+    pub fn open_read_only(dir: &Path) -> Result<Store, Refusal> {
+        let dir = check_dir(dir)?;
+        let paths = domain_paths(&dir)?;
+        for path in paths.values() {
+            check_file(path)?;
+        }
+        let mut files = BTreeMap::new();
+        let mut installs = BTreeMap::new();
+        let mut immutable = BTreeSet::new();
+        for (domain, path) in paths {
+            let (connection, is_immutable) = open_existing_read_only(&dir, &path)?;
+            let latest = latest_install(&connection)?.ok_or_else(Refusal::store_failure)?;
+            installs.insert(domain.clone(), latest);
+            if is_immutable {
+                immutable.insert(domain.clone());
+            }
+            files.insert(domain, connection);
+        }
+        let set = load_set(&installs)?;
+        Ok(Store {
+            dir,
+            files,
+            set,
+            immutable,
+            read_only: true,
+        })
+    }
+
+    /// The domains whose files were opened with `immutable=1` (`specs/ont/store-sql.md` R41).
+    pub fn immutable_domains(&self) -> &BTreeSet<String> {
+        &self.immutable
     }
 
     /// The schema set of the latest installs this store has read.
@@ -149,7 +194,12 @@ impl Store {
         domain: &str,
         f: impl FnOnce(&mut Write<'_>) -> Result<T, Refusal>,
     ) -> Result<T, Refusal> {
-        let Store { dir, files, set } = self;
+        if self.read_only {
+            return Err(Refusal::store_failure());
+        }
+        let Store {
+            dir, files, set, ..
+        } = self;
         let connection = files
             .get_mut(domain)
             .ok_or_else(|| Refusal::new("unknown_domain"))?;
@@ -168,6 +218,30 @@ impl Store {
         Ok(out)
     }
 
+    /// Open only `domain`'s file read-write for one IMMEDIATE transaction and
+    /// close it afterwards (`specs/ont/store-sql.md` R41). Used by read
+    /// commands that open the store read-only and open a single domain file
+    /// read-write only for an optional side-effect append.
+    pub fn write_domain<T>(
+        &self,
+        domain: &str,
+        f: impl FnOnce(&mut Write<'_>) -> Result<T, Refusal>,
+    ) -> Result<T, Refusal> {
+        if !self.files.contains_key(domain) {
+            return Err(Refusal::new("unknown_domain"));
+        }
+        let path = self.domain_path(domain);
+        check_file(&path)?;
+        let mut connection = open_existing(&path)?;
+        let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
+        let refreshed = refresh(&tx, domain, &self.set)?;
+        let current = refreshed.as_ref().unwrap_or(&self.set);
+        let mut w = Write::new(tx, domain, current, &self.dir)?;
+        let out = f(&mut w)?;
+        w.commit()?;
+        Ok(out)
+    }
+
     /// One IMMEDIATE transaction on the domain's file over the set
     /// [`Store::write`] would check against, rolled back whatever `f`
     /// answers (`specs/ont/store-sql.md` R39): the answer is `f`'s and the
@@ -177,7 +251,12 @@ impl Store {
         domain: &str,
         f: impl FnOnce(&mut Write<'_>) -> Result<T, Refusal>,
     ) -> Result<T, Refusal> {
-        let Store { dir, files, set } = self;
+        if self.read_only {
+            return Err(Refusal::store_failure());
+        }
+        let Store {
+            dir, files, set, ..
+        } = self;
         let connection = files
             .get_mut(domain)
             .ok_or_else(|| Refusal::new("unknown_domain"))?;
@@ -204,8 +283,11 @@ impl Store {
     /// DEFERRED transaction whose first read is the file's latest install; an
     /// install other than the one this store read is `store_busy`.
     pub fn snapshot(&self, domain: &str) -> Result<Snapshot, Refusal> {
-        let connection = self.reader(domain)?;
-        Snapshot::begin(connection, domain, self.set.pin(domain))
+        if !self.files.contains_key(domain) {
+            return Err(Refusal::new("unknown_domain"));
+        }
+        let (connection, immutable) = open_reader_mode(&self.dir, domain)?;
+        Snapshot::begin(connection, domain, self.set.pin(domain), immutable)
     }
 
     /// The canonical directory the open checked (R1).
@@ -220,6 +302,9 @@ impl Store {
     /// sidecar that exists (`backup_target_exists`) and a target that is not
     /// UTF-8 (`store_failure`).
     pub fn backup_to(&self, domain: &str, target: &Path) -> Result<(), Refusal> {
+        if self.read_only {
+            return Err(Refusal::store_failure());
+        }
         let connection = self.connection(domain)?;
         refuse_linked(target)?;
         let exists = |p: &Path| std::fs::symlink_metadata(p).is_ok();
@@ -311,17 +396,143 @@ fn domain_paths(dir: &Path) -> Result<BTreeMap<String, PathBuf>, Refusal> {
 }
 
 /// The read-only connection of [`Store::reader`] to `<dir>/<domain>.sqlite`
-/// (`specs/ont/store-sql.md` R20).
+/// (`specs/ont/store-sql.md` R20, R41).
 pub(crate) fn open_reader(dir: &Path, domain: &str) -> Result<Connection, Refusal> {
-    let connection = db(Connection::open_with_flags(
-        dir.join(format!("{domain}.sqlite")),
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    ))?;
-    db(connection.busy_timeout(BUSY_TIMEOUT))?;
-    db(connection.execute_batch("PRAGMA query_only=1;"))?;
-    Ok(connection)
+    open_reader_mode(dir, domain).map(|(c, _)| c)
+}
+
+/// Open `<dir>/<domain>.sqlite` read-only, falling back to `immutable=1` when
+/// the file is in WAL mode, `-wal` or `-shm` is missing, and `dir` is not
+/// writable (`specs/ont/store-sql.md` R41).
+pub(crate) fn open_reader_mode(dir: &Path, domain: &str) -> Result<(Connection, bool), Refusal> {
+    open_read_only_file(dir, &dir.join(format!("{domain}.sqlite")))
+}
+
+/// Whether `path` holds a SQLite 3 database header whose read and write format
+/// versions are both WAL (2).
+fn is_wal_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 20];
+    file.read_exact(&mut header).is_ok()
+        && &header[..16] == b"SQLite format 3\0"
+        && header[18] == 2
+        && header[19] == 2
+}
+
+/// Whether creating a file inside `dir` fails with `EACCES` or `EROFS`.
+/// Called only after a normal read-only open already failed on a WAL file
+/// missing `-wal` or `-shm`.
+fn dir_not_writable(dir: &Path) -> bool {
+    use std::io::ErrorKind;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let probe = dir.join(format!(
+        ".ont-ro-probe-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    match std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            false
+        }
+        Err(err) => matches!(
+            err.kind(),
+            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+        ),
+    }
+}
+
+/// SQLite `file:` URI for `path` with `immutable=1`, percent-encoding every
+/// byte outside unreserved ASCII path characters.
+fn immutable_uri(path: &Path) -> String {
+    use std::fmt::Write;
+    use std::os::unix::ffi::OsStrExt;
+    let mut uri = String::from("file:");
+    for &b in path.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+            uri.push(b as char);
+        } else {
+            let _ = write!(uri, "%{b:02X}");
+        }
+    }
+    uri.push_str("?immutable=1");
+    uri
+}
+
+/// Open `path` read-only (`SQLITE_OPEN_READ_ONLY`, `query_only=1`); when
+/// normal open fails because `dir` is not writable and `-wal` or `-shm` is
+/// missing on a WAL-mode file, open with URI `immutable=1` for this call only.
+fn open_read_only_file(dir: &Path, path: &Path) -> Result<(Connection, bool), Refusal> {
+    let sidecar_missing = std::fs::symlink_metadata(sidecar(path, "-wal")).is_err()
+        || std::fs::symlink_metadata(sidecar(path, "-shm")).is_err();
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let normal = (|| -> rusqlite::Result<Connection> {
+        let connection = Connection::open_with_flags(path, flags)?;
+        connection.busy_timeout(BUSY_TIMEOUT)?;
+        connection.execute_batch("PRAGMA query_only=1;")?;
+        // Trigger WAL/SHM initialization now so a read-only directory without
+        // sidecars surfaces immediately.
+        let _: i64 = connection.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+        Ok(connection)
+    })();
+    match normal {
+        Ok(connection) => Ok((connection, false)),
+        Err(err) => {
+            let use_immutable = match &err {
+                rusqlite::Error::SqliteFailure(f, _) => {
+                    let is_ro_dir = f.extended_code == rusqlite::ffi::SQLITE_READONLY_DIRECTORY;
+                    let is_ro_or_cantopen = matches!(
+                        f.code,
+                        rusqlite::ErrorCode::ReadOnly | rusqlite::ErrorCode::CannotOpen
+                    );
+                    sidecar_missing
+                        && is_wal_file(path)
+                        && (is_ro_dir || (is_ro_or_cantopen && dir_not_writable(dir)))
+                }
+                _ => false,
+            };
+            if !use_immutable {
+                return db(Err(err));
+            }
+            let uri = immutable_uri(path);
+            let imm_flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+            let connection = db(Connection::open_with_flags(&uri, imm_flags))?;
+            db(connection.busy_timeout(BUSY_TIMEOUT))?;
+            db(connection.execute_batch("PRAGMA query_only=1;"))?;
+            Ok((connection, true))
+        }
+    }
+}
+
+/// Open an existing domain file read-only and verify its identity, version
+/// (1 or 2, without upgrading) and WAL mode (`specs/ont/store-sql.md` R41).
+fn open_existing_read_only(dir: &Path, path: &Path) -> Result<(Connection, bool), Refusal> {
+    let (connection, immutable) = open_read_only_file(dir, path)?;
+    let app: i64 = db(connection.query_row("PRAGMA application_id", [], |r| r.get(0)))?;
+    let version: i64 = db(connection.query_row("PRAGMA user_version", [], |r| r.get(0)))?;
+    if app != APPLICATION_ID || (version != USER_VERSION && version != UPGRADABLE_VERSION) {
+        return Err(Refusal::store_failure());
+    }
+    if !immutable {
+        let mode: String = db(connection.query_row("PRAGMA journal_mode", [], |r| r.get(0)))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(Refusal::store_failure());
+        }
+    }
+    Ok((connection, immutable))
 }
 
 /// Make a copy of [`Store::backup_to`] a domain file of this core and read
