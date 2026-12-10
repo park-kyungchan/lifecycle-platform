@@ -992,6 +992,15 @@ class WorkflowDraftAndScopeTest(unittest.TestCase):
                     self.assertIn("run_rust=true", gh)
                     c_root_readme = c_next
 
+            # Moving a file from outside no_test into no_test deletes an outside path and must run test.
+            c_before_mv = commit("crates/ap/src/moved.rs", "pub fn moved_helper() -> usize { 42 }\n")
+            git("mv", "crates/ap/src/moved.rs", "docs/moved.rs")
+            git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "move crates to docs")
+            c_after_mv = git("rev-parse", "HEAD")
+            out, gh = run_scope(c_before_mv, c_after_mv)
+            self.assertEqual(out, "")
+            self.assertIn("run_rust=true", gh)
+
             # Schedule, missing/zero/unknown base, and failed diff all run test.
             for label, args in [
                 ("schedule", (base, c_doc, "schedule", "refs/heads/main")),
