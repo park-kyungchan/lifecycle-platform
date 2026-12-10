@@ -13,10 +13,7 @@ use std::{
     ffi::OsString,
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{FileExt, MetadataExt},
-    },
+    os::unix::fs::{FileExt, MetadataExt},
     path::{Component, Path, PathBuf},
     process::{Child, ExitCode},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -332,14 +329,9 @@ const SHOWN: &str = "~/.config/gh";
 impl Limits {
     /// The paths of the hidden list that exist now and are equal to, inside or hold the target of
     /// a bind of the launch (`targets`), but the one `show` names (R10).
-    fn hidden(
-        &self,
-        work_root: &Path,
-        workspace_root: &Path,
-        targets: &[String],
-    ) -> Vec<(String, bool)> {
+    fn hidden(&self, workspace_root: &Path, targets: &[String]) -> Vec<(String, bool)> {
         let shown = Path::new(&self.home).join(&SHOWN[2..]);
-        let mut hidden = hidden_now(&self.home, work_root, workspace_root);
+        let mut hidden = hidden_now(&self.home, workspace_root);
         hidden.retain(|(p, _)| !self.show || Path::new(p) != shown);
         hidden.retain(|(p, _)| targets.iter().any(|t| related(p, t)));
         hidden
@@ -419,9 +411,7 @@ const HIDDEN_HOST: [&str; 8] = [
     "/run/systemd/private",
     "/run/dbus/system_bus_socket",
 ];
-/// The hidden list's last entry is every name under the work root that begins with this (`edu-*`).
-const HIDDEN_PREFIX: &[u8] = b"edu-";
-/// The private directory under the workspace root (`<workspace_root>/private`), hidden alongside `edu-*`.
+/// The private directory under the workspace root (`<workspace_root>/private`), hidden by R10.
 const PRIVATE_DIR: &str = "private";
 /// Effective workspace root for `s`: respects `System::work_root()` overrides in tests whose
 /// `work_root` ends in `/work` without overriding `workspace_root`.
@@ -468,27 +458,12 @@ fn hidden_fixed(home: &str) -> Vec<String> {
         .collect()
 }
 /// Whether `p` is equal to or inside a path of the hidden list, checked both as written and after
-/// resolving symlinks through `resolve_for_check`: a fixed path, `<workspace_root>/private`, or a
-/// name under the work root that `edu-*` matches (R1, R10).
-fn in_hidden(p: &str, home: &str, work_root: &Path, workspace_root: &Path) -> bool {
+/// resolving symlinks through `resolve_for_check`: a fixed path or `<workspace_root>/private`
+/// (R1, R10).
+fn in_hidden(p: &str, home: &str, workspace_root: &Path) -> bool {
     let raw_p = Path::new(p);
     let real_p = resolve_for_check(raw_p);
     let candidates = [raw_p, real_p.as_path()];
-
-    let real_work = resolve_for_check(work_root);
-    let work_roots = [work_root, real_work.as_path()];
-    let is_edu = candidates.iter().any(|cand| {
-        work_roots.iter().any(|wr| {
-            let first = cand
-                .strip_prefix(wr)
-                .ok()
-                .and_then(|r| r.components().next());
-            matches!(first, Some(Component::Normal(n)) if n.as_bytes().starts_with(HIDDEN_PREFIX))
-        })
-    });
-    if is_edu {
-        return true;
-    }
 
     let priv_raw = workspace_root.join(PRIVATE_DIR);
     let priv_real = resolve_for_check(&priv_raw);
@@ -525,23 +500,13 @@ fn in_hidden_extra_home(p: &str, home: &str) -> bool {
     })
 }
 /// The paths of the hidden list that exist now, each with whether it is a directory (a link
-/// followed): the fixed paths in the list's order, then `<workspace_root>/private` when present,
-/// then the names under the work root that begin with `edu-`, by name (R10).
-fn hidden_now(home: &str, work_root: &Path, workspace_root: &Path) -> Vec<(String, bool)> {
-    let mut edu: Vec<PathBuf> = std::fs::read_dir(work_root)
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .filter(|e| e.file_name().as_bytes().starts_with(HIDDEN_PREFIX))
-        .map(|e| e.path())
-        .collect();
-    edu.sort();
-    let edu = edu.iter().map(|p| p.to_string_lossy().into_owned());
+/// followed): the fixed paths in the list's order, then `<workspace_root>/private` when present
+/// (R10).
+fn hidden_now(home: &str, workspace_root: &Path) -> Vec<(String, bool)> {
     let private = std::iter::once(lossy(&workspace_root.join(PRIVATE_DIR)));
     hidden_fixed(home)
         .into_iter()
         .chain(private)
-        .chain(edu)
         .filter_map(|p| {
             let dir = std::fs::metadata(&p).ok()?.is_dir();
             Some((p, dir))
@@ -553,11 +518,10 @@ fn hidden_now(home: &str, work_root: &Path, workspace_root: &Path) -> Vec<(Strin
 /// with explicit read-only binds (`/usr`, `VIEW_TOP`, `VIEW_ETC`, `VIEW_HOME`, `BUILD_LOCK`,
 /// corpus, bun cache, linked Git dirs), binds `dir` read-write with `dir/.git` read-only, overlays
 /// any related hidden path (including `.claude*`, `.gemini`, `.ssh`, `.gnupg`,
-/// `.google_authenticator`, `/etc/agent-platform/credentials`, `private/`, `edu-*`), remounts `/`
+/// `.google_authenticator`, `/etc/agent-platform/credentials`, `private/`), remounts `/`
 /// read-only, and drops all capabilities. None without a passwd entry for this user (R10).
 pub(crate) fn check_view(s: &impl System, dir: &str) -> Option<Vec<String>> {
     let home = s.home()?.to_string_lossy().into_owned();
-    let work_root = s.work_root();
     let workspace_root = effective_workspace_root(s);
     let env = s.environment();
     let mut v = View::default();
@@ -577,10 +541,10 @@ pub(crate) fn check_view(s: &impl System, dir: &str) -> Option<Vec<String>> {
         v.bind_present(&at_home(rel));
     }
     v.bind_present(BUILD_LOCK);
-    if let Some(corpus) = corpus_shown(&workspace_root, &home, &work_root) {
+    if let Some(corpus) = corpus_shown(&workspace_root, &home) {
         v.bind(&corpus, &corpus);
     }
-    if let Some(cache) = bun_cache_shown(&env, &home, &work_root, &workspace_root) {
+    if let Some(cache) = bun_cache_shown(&env, &home, &workspace_root) {
         v.bind(&cache, &cache);
     }
     let real_dir = std::fs::canonicalize(dir).ok();
@@ -593,7 +557,7 @@ pub(crate) fn check_view(s: &impl System, dir: &str) -> Option<Vec<String>> {
 
     let mut targets = v.targets.clone();
     targets.push(dir.to_owned());
-    let mut hidden = hidden_now(&home, &work_root, &workspace_root);
+    let mut hidden = hidden_now(&home, &workspace_root);
     for rel in HIDDEN_EXTRA_HOME {
         let p = at_home(rel);
         if let Ok(m) = std::fs::metadata(&p) {
@@ -737,7 +701,7 @@ fn variable<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
 }
 /// The reference corpus directory under the workspace root (`<workspace_root>/external/reference-docs`),
 /// bound read-only when present (`lead-stage-limits-hide-skills`).
-fn corpus_shown(workspace_root: &Path, home: &str, work_root: &Path) -> Option<String> {
+fn corpus_shown(workspace_root: &Path, home: &str) -> Option<String> {
     let path = workspace_root.join("external/reference-docs");
     if !std::fs::metadata(&path).ok()?.is_dir() {
         return None;
@@ -746,7 +710,7 @@ fn corpus_shown(workspace_root: &Path, home: &str, work_root: &Path) -> Option<S
     let p_str = lossy(&path);
     let r_str = lossy(&resolved);
     let barred = |s: &str, p: &Path| {
-        in_hidden(s, home, work_root, workspace_root)
+        in_hidden(s, home, workspace_root)
             || in_hidden_extra_home(s, home)
             || p.starts_with(STORE_DIR)
             || p.starts_with("/etc")
@@ -755,12 +719,7 @@ fn corpus_shown(workspace_root: &Path, home: &str, work_root: &Path) -> Option<S
 }
 /// The offline Bun cache directory (`AP_BUN_CACHE` when set and non-empty, else `BUN_CACHE_DEFAULT`),
 /// bound read-only when it is an existing directory and not in a barred location (`p04-03`).
-fn bun_cache_shown(
-    env: &[(String, String)],
-    home: &str,
-    work_root: &Path,
-    workspace_root: &Path,
-) -> Option<String> {
+fn bun_cache_shown(env: &[(String, String)], home: &str, workspace_root: &Path) -> Option<String> {
     let p = variable(env, "AP_BUN_CACHE")
         .filter(|p| !p.is_empty())
         .unwrap_or(BUN_CACHE_DEFAULT);
@@ -771,7 +730,7 @@ fn bun_cache_shown(
     let resolved = std::fs::canonicalize(path).ok()?;
     let r_str = lossy(&resolved);
     let barred = |s: &str, x: &Path| {
-        in_hidden(s, home, work_root, workspace_root)
+        in_hidden(s, home, workspace_root)
             || in_hidden_extra_home(s, home)
             || x.starts_with(STORE_DIR)
             || x.starts_with("/etc")
@@ -783,13 +742,7 @@ fn bun_cache_shown(
 /// skills of the home, the CLI's program, the build lock, the working directory with its Git
 /// directories, the door, the policy file, the state of `gh` when `show` names it, the reference
 /// corpus and offline bun cache when present.
-fn view(
-    q: &Request,
-    l: &Limits,
-    work_root: &Path,
-    workspace_root: &Path,
-    hooks: Option<&Path>,
-) -> View {
+fn view(q: &Request, l: &Limits, workspace_root: &Path, hooks: Option<&Path>) -> View {
     let mut v = View::default();
     v.words.extend(args(&["--tmpfs", "/tmp"]));
     v.bind_present("/usr");
@@ -830,7 +783,7 @@ fn view(
         v.bind(&p, &p);
     }
     v.bind_present(&crate::door::path_of(&l.scratch));
-    if let Some(p) = policy_shown(&q.base_env, &l.home, work_root, workspace_root) {
+    if let Some(p) = policy_shown(&q.base_env, &l.home, workspace_root) {
         v.bind(&p, &p);
     }
     if l.show {
@@ -842,11 +795,11 @@ fn view(
         v.bind(&lossy(&script), &lossy(&hooks.join("pre-commit")));
     }
     // (l): reference corpus (`<workspace_root>/external/reference-docs`) read-only when present.
-    if let Some(corpus) = corpus_shown(workspace_root, &l.home, work_root) {
+    if let Some(corpus) = corpus_shown(workspace_root, &l.home) {
         v.bind(&corpus, &corpus);
     }
     // (m): offline Bun cache read-only when present (`p04-03`).
-    if let Some(cache) = bun_cache_shown(&q.base_env, &l.home, work_root, workspace_root) {
+    if let Some(cache) = bun_cache_shown(&q.base_env, &l.home, workspace_root) {
         v.bind(&cache, &cache);
         v.bun_cache = Some(cache);
     }
@@ -941,12 +894,7 @@ fn gitdir(dot: &Path, cwd: &str) -> Option<PathBuf> {
 /// when set and not empty, else the default), when it is a regular file and neither the path as
 /// written nor the file it resolves to is a hidden path or inside one, inside the store's
 /// directory, or under `/etc` but the default (R16 (i)).
-fn policy_shown(
-    env: &[(String, String)],
-    home: &str,
-    work_root: &Path,
-    workspace_root: &Path,
-) -> Option<String> {
+fn policy_shown(env: &[(String, String)], home: &str, workspace_root: &Path) -> Option<String> {
     let p = variable(env, "AP_POLICY_FILE")
         .filter(|p| !p.is_empty())
         .unwrap_or(POLICY_DEFAULT);
@@ -957,7 +905,7 @@ fn policy_shown(
     let resolved = std::fs::canonicalize(path).ok()?;
     let barred = |x: &Path| {
         let xs = lossy(x);
-        in_hidden(&xs, home, work_root, workspace_root)
+        in_hidden(&xs, home, workspace_root)
             || in_hidden_extra_home(&xs, home)
             || x.starts_with(STORE_DIR)
             || (x.starts_with("/etc") && x != Path::new(POLICY_DEFAULT))
@@ -1177,13 +1125,12 @@ fn scratch(
     // The hidden list's `~`: without a passwd entry for this user there is no list to hide (R10).
     let home = s.home().map(|h| h.to_string_lossy().into_owned());
     let home = home.ok_or_else(|| error("limits_unavailable", "limits"))?;
-    let root = s.work_root();
     let workspace_root = effective_workspace_root(s);
     let hidden = (accounts.iter().map(String::as_str))
         .chain([cwd, p.as_str()])
         .chain(writes.iter().copied())
         .chain(paired.iter().map(String::as_str))
-        .any(|a| in_hidden(a, &home, &root, &workspace_root))
+        .any(|a| in_hidden(a, &home, &workspace_root))
         || [cwd, p.as_str()]
             .into_iter()
             .chain(writes.iter().copied())
@@ -3562,13 +3509,12 @@ fn attempt(
     }
     // The stage's view of the host (R16), and the hidden paths of this launch as they exist when
     // it is prepared: those a bind of the launch holds or lies in, but the one shown (R7, R10).
-    let work_root = s.work_root();
     let workspace_root = effective_workspace_root(s);
     let view = q
         .limits
         .as_ref()
         .filter(|_| pc.is_none())
-        .map(|l| view(q, l, &work_root, &workspace_root, hooks))
+        .map(|l| view(q, l, &workspace_root, hooks))
         .unwrap_or_default();
     let hidden = match (&q.limits, &stage_home) {
         (Some(l), Some(home)) => {
@@ -3576,7 +3522,7 @@ fn attempt(
             targets.push(account.to_owned());
             targets.extend(l.targets());
             targets.push(lossy(home));
-            l.hidden(&work_root, &workspace_root, &targets)
+            l.hidden(&workspace_root, &targets)
         }
         _ => vec![],
     };
