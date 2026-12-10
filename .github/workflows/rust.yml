@@ -156,6 +156,11 @@ jobs:
     name: test
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      # The matrix entries must match ci/test-shards.json (verified by ci/test_ci_lists.py).
+      matrix:
+        shard: [run, unit-run, check, tail]
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_BUILD_JOBS: '2'
@@ -258,11 +263,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         if: steps.tree-checked.outputs.skip != 'true' && steps.scope.outputs.run_rust == 'true'
         with:
-          shared-key: test
+          shared-key: test-${{ matrix.shard }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test
         if: steps.tree-checked.outputs.skip != 'true' && steps.scope.outputs.run_rust == 'true'
-        run: ./check test
+        run: ./check test --shard ${{ matrix.shard }}
   engine:
     name: engine
     runs-on: ubuntu-latest
