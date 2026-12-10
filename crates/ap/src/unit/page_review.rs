@@ -1194,6 +1194,9 @@ fn look_at(
     }
     if let Some((record, ..)) = &resumed {
         req["resume"] = json!({"record": record});
+    } else if copy.is_some() && super::pc::free(s, &req, &read_only) {
+        req["host"] = json!("pc");
+        req["ont_role"] = json!("verifier");
     }
     // The reviewer writes only its launch home and scratch directory. The working directory, a
     // plan's clones and earlier reports are read-only (R13, `specs/ap/run-limits.md` R14).
@@ -1228,7 +1231,17 @@ fn look_at(
     // The working directory, the stage, the directory removed whatever the end (R12, R13).
     let made = match &copy {
         Some((clone, commit)) => {
-            let copied = object::copy(s, clone, &wd.to_string_lossy(), commit);
+            let dir = wd.to_string_lossy().into_owned();
+            let copied = object::copy(s, clone, &dir, commit).and_then(|()| {
+                let repo = repository.as_deref().unwrap_or_default();
+                let url = format!("https://github.com/{}.git", object::current_name(repo));
+                let words = crate::host::args(&["-C", &dir, "remote", "add", "origin", &url]);
+                s.call("git", &words, &Value::Null, 60_000)
+                    .ok()
+                    .filter(|r| r.success)
+                    .map(|_| ())
+                    .ok_or_else(|| fail("git_failed", "clone", json!("remote")))
+            });
             let mode = std::fs::Permissions::from_mode(0o700);
             copied.map(|_| std::fs::set_permissions(&wd, mode).unwrap_or_default())
         }
@@ -1244,7 +1257,14 @@ fn look_at(
     remove_tree(&wd);
     let mut ending = judge(rec.as_ref(), &out, &head, look.actor.session);
     close(s, look, &review, &mut ending, "close", trace)?;
-    let mut a = answer(s, look, (&review, &head, json!(round)), &ending, trace)?;
+    let mut a = answer(
+        s,
+        look,
+        (&review, &head, json!(round)),
+        &ending,
+        rec.as_ref(),
+        trace,
+    )?;
     if !look.page && ending.verdict == "accept" {
         let record = design.as_ref().map(|(_, r)| digest(r.as_bytes()));
         a.0["marks"] = marks(s, look, &review, &blocks, record);
@@ -1442,6 +1462,7 @@ fn answer(
     look: &Look,
     (review, head, round): (&str, &str, Value),
     e: &Ending,
+    rec: Option<&Value>,
     trace: &mut Trace,
 ) -> Result<(Value, u8), Failure> {
     let list = reviews_of(s, look, trace)?;
@@ -1450,6 +1471,13 @@ fn answer(
         "reviews": listing(&list)});
     if let Some(cause) = &e.cause {
         a["cause"] = json!(cause);
+    }
+    if let Some(host) = rec.and_then(|r| r.get("host")).filter(|v| !v.is_null()) {
+        a["host"] = host.clone();
+        a["host_reason"] = rec
+            .and_then(|r| r.get("host_reason"))
+            .cloned()
+            .unwrap_or(Value::Null);
     }
     if look.page {
         // The page read again after the stage has another digest than the one reviewed (R21).
@@ -1573,7 +1601,14 @@ fn ended(
         "abandon"
     };
     close(s, look, key, &mut ending, suffix, trace)?;
-    let (mut a, status) = answer(s, look, (key, head, v["round"].clone()), &ending, trace)?;
+    let (mut a, status) = answer(
+        s,
+        look,
+        (key, head, v["round"].clone()),
+        &ending,
+        rec,
+        trace,
+    )?;
     (a["run_closed"], a["unit_not_stopped"]) = (run_closed, not_stopped);
     Ok((a, status))
 }
