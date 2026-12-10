@@ -14,7 +14,7 @@ const REQUIRED_CHECK_NAME: &str = "rust";
 
 const PR_CHECKS_QUERY: &str = "query($owner:String!,$name:String!,$n:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$n){state isDraft headRefOid
 commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{__typename
-... on CheckRun{name status conclusion isRequired(pullRequestNumber:$n) checkSuite{workflowRun{url}}}
+... on CheckRun{name status conclusion startedAt isRequired(pullRequestNumber:$n) checkSuite{workflowRun{url}}}
 ... on StatusContext{context state targetUrl isRequired(pullRequestNumber:$n)}}}}}}}}}}";
 
 /// Pull-request fields read via `gh pr view`.
@@ -317,7 +317,14 @@ fn read_pr_checks(
             } else {
                 run
             };
-            checks.push(json!({"name": name, "state": st, "run": run}));
+            let mut entry = json!({"name": name, "state": st, "run": run});
+            if c["__typename"] == "CheckRun" {
+                entry["check_run"] = json!(true);
+                if let Some(started) = c["startedAt"].as_str() {
+                    entry["started"] = json!(started);
+                }
+            }
+            checks.push(entry);
         }
         if contexts["pageInfo"]["hasNextPage"] != true {
             break;
@@ -340,7 +347,7 @@ fn read_pr_checks(
     Ok(Some(PrChecksView {
         state: state.to_owned(),
         head: head.to_owned(),
-        checks,
+        checks: crate::gate::latest_per_name(checks),
     }))
 }
 
