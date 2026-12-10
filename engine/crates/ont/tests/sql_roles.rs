@@ -669,6 +669,11 @@ fn function_by_role(t: &Temp, step: &str) {
             assert_eq!(body["function"], "note_count", "{body}");
             assert_eq!(body["domain"], "desk", "{body}");
             assert_eq!(body["object_type"], "desk_note", "{body}");
+            let hint = body["hint"].as_str().unwrap();
+            assert!(
+                hint.contains("lead") && hint.contains("ONT_ROLE=lead"),
+                "{body}"
+            );
             assert_eq!(
                 fn_calls(t, "desk").last().unwrap(),
                 &("note_count".to_string(), Some("not_granted".to_string()))
@@ -684,6 +689,11 @@ fn function_by_role(t: &Temp, step: &str) {
             assert_eq!(body["domain"], "vault", "{body}");
             assert_eq!(body["function"], "memo_count", "{body}");
             assert!(body.get("object_type").is_none(), "{body}");
+            let hint = body["hint"].as_str().unwrap();
+            assert!(
+                hint.contains("keeper") && hint.contains("ONT_ROLE=keeper"),
+                "{body}"
+            );
         }
         other => panic!("unknown step {other}"),
     }
@@ -713,6 +723,11 @@ fn an_sql_function_in_an_action_reads_with_the_actions_role() {
     let refusal = refused(&answer, "not_granted");
     assert_eq!(refusal["function"], "note_count", "{refusal}");
     assert_eq!(refusal["object_type"], "desk_note", "{refusal}");
+    let hint = refusal["hint"].as_str().unwrap();
+    assert!(
+        hint.contains("lead") && hint.contains("ONT_ROLE=lead"),
+        "{refusal}"
+    );
     assert_eq!(
         action_rows(&t, "desk"),
         [(
