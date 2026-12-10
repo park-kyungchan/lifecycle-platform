@@ -2562,3 +2562,87 @@ migrating from 32 to 33 answers ok with zero carried rows and `33 34` exits 2 (`
 `ontology/rehearsal.sh` installs `work@33`, records its check run with `ended_at`, lifts its hold through
 `grant_owner_word` on a verified request with `record` and `said_at` after `set_at`, and checks `sql_owner_words`,
 `sql_waste` and `sql_relevels`. The last line of standard output of the rehearsal is `v33 ont-sql rehearsal: ok`.
+
+## Version 34: the merge train and CI/CD life cycle
+Version 33 remains pinned at
+`787ee802371994eab18d34aca2f1185cdb0e541e:ontology/work.schema.json`,
+sha256 `56ea63e4214ab26084f312a7875d8555e375c751ca668a3a2d836f589b51e872`.
+Version 34 implements the merge and CI/CD life cycle (`docs/designs/cicd-merge-lifecycle.md`, candidate
+`docs/designs/cicd-merge-lifecycle/make_v34.py`): a shared `trunk` object per protected branch, `merge` attempts that
+record requests, starts, landing permits, closes, refusals, withdrawals and installs, hosting-service check properties
+on `check_run`, SQL flow and overlap functions, the `merge_queue` view, and the `train` role. Every value type, object
+type, link type, action type, view, source, function and grant not named below reads as on version 33 in canonical JSON.
+
+1. **Value types**: `merge_status` (`queued`, `started`, `closed`), `merge_mode` (`up_to_date`, `machine_merge`) and
+   `merge_outcome` (`pending`, `landed`, `conflict`, `check_failed`, `head_moved`, `review_missing`, `base_moved`,
+   `needs_approval`, `held`, `withdrawn`, `failed`).
+2. **Object types**:
+   - `trunk` (primary key from `/native_key`, owner `ontology`, implements `subject`, title `repository`): the protected
+     branch of one repository (`repository`, `branch`, `tip`, optional `active_merge`, `declared_at`).
+   - `merge` (primary key from `$action_id`, owner `ontology`, title `repository`): one attempt to land one reviewed
+     head of a pull request (`trunk`, `repository`, `pull_request`, `head`, `review`, `head_branch`, optional `detail`,
+     `unit`, `intent`, `requested_by`, optional `approved_by`, `approval_reason`, `status`, `queued_at`, optional
+     `mode`, `base`, `candidate`, `candidate_tree`, `relevels`, `permitted_at`, `overlap_files`, `overlap_guarded`,
+     `queued_seconds`, `started_at`, `check_conclusion`, `check_seconds`, `outcome` starting `pending`, optional
+     `merged_commit`, `landing_seconds`, `closed_at`, `install`, `install_seconds`, `installed_at`).
+3. **Added properties on `check_run`**: optional `repository`, `head`, `event`, `external_id`, `conclusion`,
+   `queued_seconds`, `pull_request` and `run_kind` (`run` or `job`).
+4. **Link types**: `merge_trunk` (`trunk_merges`), `trunk_active_merge` (`active_on_trunks`), `merge_review`
+   (`review_merges`), `merge_for_unit` (`unit_merge_requests`) and `merge_install` (`install_merges`).
+5. **Action types**:
+   - `declare_trunk(trunk, repository, branch, tip)` (Lead-only): declares a trunk once (`trunk_exists`).
+   - `request_merge(trunk, repository, pull_request, head, review, unit?, intent?, head_branch, requested_by, approved_by?, approval_reason?)`:
+     creates a `queued` `merge` with `outcome` `pending` after criteria `unknown_trunk`, `review_not_accepting`,
+     `review_same_family`, `held`, `unit_held`, `approval_not_the_leads`, `already_landed`, `not_approved`,
+     `head_not_reviewed`, `unit_intent_required`, `merge_open` and `unit_not_accepted`.
+   - `start_merge(merge, trunk, review, unit?, intent?, mode, base, candidate, candidate_tree, overlap_files, overlap_guarded, relevels, queued_seconds)`:
+     starts the oldest queued merge and writes `trunk.active_merge` (`not_the_train`, `trunk_differs`,
+     `merge_not_queued`, `parameters_differ`, `review_not_accepting`, `unit_held`, `unit_not_accepted`, `trunk_busy`,
+     `base_moved`, `not_first`, `overlap_needs_approval`, `held`).
+   - `permit_landing(merge, trunk, review, unit?, intent?)`: records `permitted_at` immediately before landing
+     (`not_the_train`, `trunk_differs`, `merge_not_started`, `parameters_differ`, `review_not_accepting`, `held`,
+     `unit_held`, `unit_not_accepted`).
+   - `close_merge(merge, trunk, outcome, merged_commit?, check_conclusion?, check_seconds?, landing_seconds, detail?)`:
+     closes a started merge, clears `trunk.active_merge` and updates `trunk.tip` on `landed` (`not_the_train`,
+     `trunk_differs`, `merge_not_started`, `outcome_not_a_close`, `landed_not_permitted`, `landed_needs_check`,
+     `landed_not_the_candidate`, `landed_needs_commit`).
+   - `refuse_merge(merge, outcome, overlap_files?, overlap_guarded?, detail?)`: closes a queued merge the train cannot
+     start (`not_the_train`, `merge_not_queued`, `outcome_not_a_refusal`).
+   - `withdraw_merge(merge, requested_by)`: closes a queued merge as `withdrawn` (`merge_not_queued`,
+     `not_the_requester`).
+   - `sync_trunk(trunk, tip)`: records a branch tip moved outside the train while no merge holds the trunk
+     (`not_the_train`, `unknown_trunk`, `trunk_busy`).
+   - `mark_merge_installed(merge, install?, install_seconds)`: marks a landed merge installed (`merge_not_landed`,
+     `install_not_closed`).
+   - `record_check_run`: gains the eight optional hosting-service parameters (`repository`, `head`, `event`,
+     `external_id`, `conclusion`, `queued_seconds`, `pull_request`, `run_kind`).
+6. **SQL functions and views**:
+   - Functions: `sql_merge_queue()`, `sql_merge_flow(since, until, repository?)`, `sql_ci_flow(since, until, repository?)`
+     and `sql_write_set_overlap()`.
+   - Updated `sql_waste`: filters `coalesce(c.run_kind, 'run') = 'run'` so a hosting-service workflow run is counted once
+     and its `job` rows are not double-counted.
+   - View: `merge_queue` (queued and started merges ordered by `queued_at` ascending).
+7. **Grants**: `merge` and `trunk` are added to `read` and `derive` wherever `install` appears; `lead` keeps every
+   action and function; `dispatch` gains `request_merge`, `withdraw_merge`, `sql_merge_queue` and
+   `sql_write_set_overlap`; `deliver` gains `mark_merge_installed`; `watch` gains `sql_merge_queue` and
+   `sql_write_set_overlap`; `measure` gains `sql_ci_flow`, `sql_merge_flow` and `sql_merge_queue`; new role `train`
+   (after `measure`, before stage roles, also admitted for `uid:0` in `deploy/roles.json`) holds actions `close_merge`,
+   `merge_unit`, `open_finding`, `permit_landing`, `refuse_merge`, `start_merge`, `sync_trunk` and functions
+   `sql_merge_flow`, `sql_merge_queue` (`specs/ap/roles.md` R2).
+
+### What the store does not check
+- That `tip`, `candidate`, `candidate_tree`, `merged_commit` or `check_conclusion` match the hosting service: the merge
+  train reads the real branch and builds deterministic candidates (`specs/ap/merge.md`), and GitHub branch rulesets
+  enforce the required checks independently.
+- Role isolation among root callers: `train` is a claimed role against `deploy/roles.json`, guarding against mistakes
+  rather than isolating root processes.
+- `mark_merge_installed` without an `install` object (used for repositories `ap deliver` only checks out) trusts the
+  caller's `install_seconds`.
+
+### The migration and the rehearsal
+Migration: none (`ont schema plan` from version 33 is non-breaking with 0 uncovered changes). `ontology/migrate` knows
+version 34 with an empty step (`HIGHEST = 34`, `34: empty_step`), so delivery migrating from 33 to 34 answers ok with
+zero carried rows and `34 35` exits 2 (`unknown_pair`).
+`ontology/rehearsal.sh` installs `work@34`, declares a trunk, requests, starts, permits, closes (`landed`) and marks
+installed one merge, checks `merge_queue`, `sql_merge_queue`, `sql_merge_flow`, `sql_ci_flow`, `sql_write_set_overlap`
+and `sql_waste` with `run_kind`. The last line of standard output of the rehearsal is `v34 ont-sql rehearsal: ok`.
