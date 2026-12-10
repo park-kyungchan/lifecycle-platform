@@ -223,17 +223,26 @@ fn request_id_colon_and_parameter_refusals_name_the_field_without_value_cli_and_
 fn invalid_argument_options_have_rules_and_unknown_inputs_have_help_hint() {
     // spec: specs/ont/cli.md#R12
     let t = Temp::new();
-    for (args, field) in [
-        (vec!["--now", "secret-value", "get"], "--now"),
-        (vec!["--source"], "--source"),
-        (vec!["--unknown=secret-value"], "--unknown"),
-        (vec!["secret-value"], "command"),
-        (vec!["schema", "install", "--from", "/repo"], "--commit"),
+    for (args, field, exact_ont_help) in [
+        (vec!["--now", "secret-value", "get"], "--now", true),
+        (vec!["--source"], "--source", true),
+        (vec!["--unknown=secret-value"], "--unknown", true),
+        (vec!["secret-value"], "command", true),
+        (
+            vec!["schema", "install", "--from", "/repo"],
+            "--commit",
+            false,
+        ),
     ] {
         let (code, answer) = t.cli(&args, json!({}));
         assert_eq!(code, 2);
         diagnostic(&answer, "invalid_argument", field);
-        assert_eq!(answer["hint"], "ont help");
+        if exact_ont_help {
+            assert_eq!(answer["hint"], "ont help", "{args:?}: {answer}");
+        } else {
+            let hint = answer["hint"].as_str().unwrap();
+            assert!(hint.contains("schema install FILE"), "{args:?}: {answer}");
+        }
         assert!(!answer.to_string().contains("secret-value"));
     }
 }
@@ -801,7 +810,9 @@ fn string_reference_filter_hint_preserves_refusal_and_full_id_admission() {
         &["search"],
         json!({"object_type":"item","where":{"eq":["rank","secret-native-key"]}}),
     );
-    assert!(answer.get("hint").is_none());
+    let hint = answer["hint"].as_str().unwrap();
+    assert!(!hint.is_empty() && !hint.contains("full Id"), "{answer}");
+    assert!(!answer.to_string().contains("secret-native-key"));
 }
 
 #[test]
@@ -942,5 +953,263 @@ fn action_tool_descriptions_keep_call_guidance() {
     assert_eq!(
         tool("ont_action_apply")["inputSchema"]["properties"]["request_id"]["pattern"],
         "^[A-Za-z0-9._-]{1,64}$"
+    );
+}
+
+#[test]
+fn refusals_carry_actionable_hints_for_roles_properties_fields_parameters_and_help() {
+    // spec: specs/ont/cli.md#R11
+    // spec: specs/ont/cli.md#R12
+    // spec: specs/ont/action.md#R4
+    // spec: specs/ont/action.md#R114
+    // spec: specs/ont/fn.md#R21
+    // spec: specs/ont/fn.md#R32
+    // spec: specs/ont/fn.md#R40
+    let t = Temp::new();
+    let help = ont::run(&["help".into()], &b""[..], 0, 0);
+    let help_json: Value = serde_json::from_str(&help.stdout).unwrap();
+    let fields_of = |cmd: &str| -> String {
+        help_json["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["command"] == cmd)
+            .unwrap()["fields"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    // 1. invalid_request and invalid_argument name the command's fields line from ont help.
+    let (code, ans) = t.cli(&["get"], json!({}));
+    assert_eq!(code, 2);
+    assert_eq!(ans["code"], "invalid_request");
+    assert!(
+        ans["hint"].as_str().unwrap().contains(&fields_of("get")),
+        "{ans}"
+    );
+    let (code, ans) = t.cli(&["search", "--source", "x"], json!({}));
+    assert_eq!(code, 2);
+    assert_eq!(ans["code"], "invalid_argument");
+    assert!(
+        ans["hint"].as_str().unwrap().contains(&fields_of("search")),
+        "{ans}"
+    );
+
+    // 2. undeclared_property lists the declared properties of the object type (both where and select).
+    let (code, ans) = t.cli(
+        &["search"],
+        json!({"object_type":"item","where":{"eq":["bogus","x"]}}),
+    );
+    assert_eq!(code, 2);
+    assert_eq!(ans["code"], "undeclared_property");
+    let hint = ans["hint"].as_str().unwrap();
+    assert!(
+        hint.contains("title") && hint.contains("rank"),
+        "expected declared properties in hint: {ans}"
+    );
+    let (code, ans) = t.cli(
+        &["search"],
+        json!({"object_type":"item","select":["bogus"]}),
+    );
+    assert_eq!(code, 2);
+    assert_eq!(ans["code"], "undeclared_property");
+    let hint = ans["hint"].as_str().unwrap();
+    assert!(
+        hint.contains("title") && hint.contains("rank"),
+        "expected declared properties in select hint: {ans}"
+    );
+
+    // 3. invalid_parameter names the parameter and its declared type (wrong type, missing, undeclared).
+    let (code, ans) = t.cli(
+        &["action", "validate"],
+        json!({"action_type":"create_item","parameters":{"title":123,"rank":1}}),
+    );
+    assert_eq!(code, 2);
+    assert_eq!(ans["code"], "invalid_parameter");
+    let hint = ans["hint"].as_str().unwrap();
+    assert!(hint.contains("title") && hint.contains("string"), "{ans}");
+
+    let (code, ans) = t.cli(
+        &["action", "validate"],
+        json!({"action_type":"create_item","parameters":{"title":"ok"}}),
+    );
+    assert_eq!(code, 2);
+    assert_eq!(ans["code"], "invalid_parameter");
+    let hint = ans["hint"].as_str().unwrap();
+    assert!(hint.contains("rank") && hint.contains("integer"), "{ans}");
+
+    let (code, ans) = t.cli(
+        &["action", "validate"],
+        json!({"action_type":"create_item","parameters":{"title":"ok","rank":1,"extra":1}}),
+    );
+    assert_eq!(code, 2);
+    assert_eq!(ans["code"], "invalid_parameter");
+    let hint = ans["hint"].as_str().unwrap();
+    assert!(
+        hint.contains("title") && hint.contains("rank"),
+        "expected declared parameters in hint: {ans}"
+    );
+
+    // 4. ont <command> --help (including fn NAME --help and schema check FILE --help) answers that command's entry.
+    for (args, expected_cmd) in [
+        (vec!["fn", "demo", "--help"], "fn"),
+        (
+            vec!["schema", "check", "foo.json", "--help"],
+            "schema check",
+        ),
+        (vec!["search", "-h"], "search"),
+    ] {
+        let out = ont::run(
+            &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            &b""[..],
+            1000,
+            1000,
+        );
+        assert_eq!(out.code, 0, "{args:?}: {}", out.stdout);
+        let body: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(body["commands"][0]["command"], expected_cmd, "{body}");
+    }
+
+    // 5. not_granted names the roles holding the item and ONT_ROLE=<role> for actions, functions, and SQL views.
+    let role_dir = t.0.join("role_sql");
+    std::fs::create_dir_all(&role_dir).unwrap();
+    let role_schema = json!({
+        "format": "ontology-schema/v1",
+        "domain": "ops",
+        "version": 1,
+        "namespace": {"instance": "test", "account": "root"},
+        "scope_keys": [],
+        "object_types": {
+            "secret_item": {
+                "description": "Item",
+                "owner": "ontology",
+                "primary_key": {"from": "$action_id"},
+                "title": "name",
+                "properties": {"name": {"type": "string", "required": true}}
+            }
+        },
+        "action_types": {
+            "create_secret": {
+                "description": "Create item",
+                "parameters": {"name": {"type": "string", "required": true}},
+                "submission_criteria": [],
+                "rules": [{"create_object": "secret_item", "set": {"name": "$name"}}]
+            }
+        },
+        "functions": {
+            "count_secrets": {
+                "kind": "sql",
+                "description": "Count items",
+                "parameters": {},
+                "returns": "integer",
+                "sql": "SELECT COUNT(*) FROM object_secret_item",
+                "answer_bytes": 1024
+            }
+        },
+        "grants": [
+            {"principal": "agent", "scope": {}, "read": [], "derive": [], "actions": [], "functions": []},
+            {"principal": "agent", "role": "lead", "scope": {}, "read": ["secret_item"], "derive": ["secret_item"], "actions": ["create_secret"], "functions": ["count_secrets"]},
+            {"principal": "agent", "role": "auditor", "scope": {}, "read": ["secret_item"], "derive": [], "actions": [], "functions": ["count_secrets"]}
+        ]
+    });
+    let schema_file = t.0.join("ops.schema.json");
+    std::fs::write(&schema_file, role_schema.to_string()).unwrap();
+    let role_store = role_dir.display().to_string();
+    let install = ont::run(
+        &[
+            "--store".into(),
+            role_store.clone(),
+            "--now".into(),
+            "1000".into(),
+            "schema".into(),
+            "install".into(),
+            schema_file.display().to_string(),
+        ],
+        &b""[..],
+        0,
+        0,
+    );
+    assert_eq!(install.code, 0, "{}", install.stdout);
+
+    // Action not_granted -> names lead and ONT_ROLE=lead.
+    let out = ont::run(
+        &[
+            "--store".into(),
+            role_store.clone(),
+            "--now".into(),
+            "1000".into(),
+            "action".into(),
+            "validate".into(),
+        ],
+        &br#"{"action_type":"create_secret","parameters":{"name":"a"}}"#[..],
+        0,
+        0,
+    );
+    assert_eq!(out.code, 2, "{}", out.stdout);
+    let ans: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(ans["code"], "not_granted", "{ans}");
+    let hint = ans["hint"].as_str().unwrap();
+    assert!(
+        hint.contains("lead") && hint.contains("ONT_ROLE=lead"),
+        "{ans}"
+    );
+
+    // Function not_granted -> names auditor and lead and ONT_ROLE=.
+    let out = ont::run(
+        &[
+            "--store".into(),
+            role_store.clone(),
+            "--now".into(),
+            "1000".into(),
+            "fn".into(),
+            "count_secrets".into(),
+        ],
+        &b"{}"[..],
+        0,
+        0,
+    );
+    assert_eq!(out.code, 2, "{}", out.stdout);
+    let ans: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(ans["code"], "not_granted", "{ans}");
+    let hint = ans["hint"].as_str().unwrap();
+    assert!(
+        hint.contains("auditor") && hint.contains("lead") && hint.contains("ONT_ROLE="),
+        "{ans}"
+    );
+    // fn_calls row stays unchanged (records code=not_granted, no hint column).
+    let conn = ont_sql::rusqlite::Connection::open(role_dir.join("ops.sqlite")).unwrap();
+    let (outcome, fn_code): (String, Option<String>) = conn
+        .query_row(
+            "SELECT outcome, code FROM fn_calls ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (outcome.as_str(), fn_code.as_deref()),
+        ("refused", Some("not_granted"))
+    );
+
+    // 6. Other refusals (e.g. unavailable, unknown_action) also carry non-empty hint.
+    let (code, ans) = t.cli(&["search"], json!({"object_type":"missing_type"}));
+    assert_eq!(code, 2);
+    assert_eq!(ans["code"], "unavailable");
+    assert!(ans["hint"].as_str().is_some_and(|h| !h.is_empty()), "{ans}");
+
+    // 7. undeclared_property on get select also lists declared properties.
+    let (code, created) = t.cli(
+        &["action", "apply"],
+        json!({"action_type":"create_item","parameters":{"title":"ok","rank":1},"request_id":"item-sel-1"}),
+    );
+    assert_eq!(code, 0, "{created}");
+    let item_id = created["result"]["edits"][0]["id"].clone();
+    let (code, ans) = t.cli(&["get"], json!({"id":item_id,"select":["bogus"]}));
+    assert_eq!(code, 2, "{ans}");
+    assert_eq!(ans["code"], "undeclared_property", "{ans}");
+    let hint = ans["hint"].as_str().unwrap();
+    assert!(
+        hint.contains("title") && hint.contains("rank"),
+        "expected declared properties in get select hint: {ans}"
     );
 }

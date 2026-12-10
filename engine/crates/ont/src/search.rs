@@ -110,6 +110,32 @@ impl Tri {
     }
 }
 
+/// The sorted declared property names of `object_type` (or `interface`, when
+/// an interface is searched).
+pub(crate) fn declared_properties(
+    set: &ont_core::schema::SchemaSet,
+    object_type: &str,
+    interface: Option<&InterfaceDef>,
+) -> Vec<String> {
+    match interface {
+        Some(interface) => interface.properties.keys().cloned().collect(),
+        None => set
+            .properties(object_type)
+            .map(|props| props.keys().cloned().collect())
+            .unwrap_or_default(),
+    }
+}
+
+/// Hint naming the declared properties of a type or interface for
+/// `undeclared_property` refusals.
+pub(crate) fn declared_properties_hint(props: &[String]) -> String {
+    if props.is_empty() {
+        "This type declares no properties; check ont describe.".to_string()
+    } else {
+        format!("Declared properties: {}", props.join(", "))
+    }
+}
+
 fn refuse_property(code: &'static str, _property: &str) -> Failure {
     Refusal::input(
         code,
@@ -218,7 +244,16 @@ impl Checker<'_> {
                 .and_then(|props| props.get(property))
                 .map(|p| &p.ty),
         };
-        ty.ok_or_else(|| refuse_property("undeclared_property", property))
+        ty.ok_or_else(|| {
+            let props = declared_properties(self.set, self.object_type, self.interface);
+            Refusal::input(
+                "undeclared_property",
+                "/where",
+                "filter property must be declared on the requested object type",
+            )
+            .with("hint", json!(declared_properties_hint(&props)))
+            .into()
+        })
     }
     fn comparison(&mut self, property: &str, values: &[Value], op: Op) -> Result<(), Failure> {
         let def_ty = self.declared(property)?;
@@ -392,19 +427,17 @@ pub(crate) fn null_properties(
 
 /// Refuse a `select` name the type (or interface) does not declare
 /// (`specs/ont/read-sql.md` R9), at the first such index.
-pub(crate) fn check_select(
-    select: Option<&[String]>,
-    declared: impl Fn(&str) -> bool,
-) -> Result<(), Failure> {
+pub(crate) fn check_select(select: Option<&[String]>, declared: &[String]) -> Result<(), Failure> {
     let Some(names) = select else {
         return Ok(());
     };
-    match names.iter().position(|n| !declared(n)) {
+    match names.iter().position(|n| !declared.iter().any(|d| d == n)) {
         Some(i) => Err(Refusal::input(
             "undeclared_property",
             &format!("/select/{i}"),
             "select names properties the requested object type or interface declares",
         )
+        .with("hint", json!(declared_properties_hint(declared)))
         .into()),
         None => Ok(()),
     }
@@ -595,10 +628,8 @@ pub(crate) fn read_search_selected(
         checker.walk(f, 0)?;
     }
     let used = checker.used;
-    check_select(select, |name| {
-        set.properties(&req.object_type)
-            .is_some_and(|props| props.contains_key(name))
-    })?;
+    let declared = declared_properties(set, &req.object_type, None);
+    check_select(select, &declared)?;
     let after = match &req.continuation {
         None => None,
         Some(token) => {
@@ -915,12 +946,12 @@ fn read_interface_search(
         checker.walk(f, 0)?;
     }
     let used = checker.used;
-    check_select(select, |name| {
-        schema
-            .interfaces
-            .get(&req.object_type)
-            .is_some_and(|i| i.properties.contains_key(name))
-    })?;
+    let declared = declared_properties(
+        set,
+        &req.object_type,
+        schema.interfaces.get(&req.object_type),
+    );
+    check_select(select, &declared)?;
     let resume = match &req.continuation {
         None => None,
         Some(token) => Some(

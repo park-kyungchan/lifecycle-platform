@@ -683,7 +683,7 @@ fn refused_validate_writes_a_refused_row() {
         json!({
             "seq": 1, "action_id": null, "action_type": "record_note", "actor": cli_actor(),
             "submitted_at": NOW, "parameters": {"task": task_id(), "title": 42},
-            "basis": {"op":"validate_action"}, "edits": [], "outcome": "refused",
+            "basis": {"op":"validate_action","field":"/parameters/title","parameter":"title"}, "edits": [], "outcome": "refused",
             "code": "invalid_parameter", "failed": null, "request_id": "v-1"
         })
     );
@@ -883,6 +883,18 @@ fn refusal_is_read_back_from_log_by_action_id() {
     let (code, ans) = t.log(json!({"action_id":derived("b-2/i-3")}));
     assert_eq!(code, 0, "{ans}");
     assert_eq!(ans["result"]["rows"], json!([]));
+    // A refused row with field and parameter in basis surfaces them via action_id lookup too.
+    let (code, ans) = t.apply(json!({
+        "action_type": "create_tag",
+        "parameters": {"label": 5},
+        "request_id": "bad-param-1"
+    }));
+    assert_eq!((code, ans["code"].as_str()), (2, Some("invalid_parameter")));
+    let (code, ans) = t.log(json!({"outcome":"refused","action_id":derived("bad-param-1")}));
+    assert_eq!(code, 0, "{ans}");
+    assert_eq!(ans["result"]["rows"][0]["code"], "invalid_parameter");
+    assert_eq!(ans["result"]["rows"][0]["field"], "/parameters/label");
+    assert_eq!(ans["result"]["rows"][0]["parameter"], "label");
 }
 
 #[test]

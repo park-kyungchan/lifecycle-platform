@@ -444,15 +444,49 @@ fn read_roles_file(path: &Path) -> Result<BTreeMap<String, Vec<String>>, RoleAdm
 /// The refusal of a claimed role the roles file does not admit; the claimed
 /// value is not in it.
 pub(crate) fn role_not_admitted(detail: &'static str) -> Refusal {
+    let hint = match detail {
+        "roles_file_absent" => {
+            "Create roles.json in the store directory mapping principals to allowed roles."
+        }
+        "roles_file_unusable" => {
+            "Fix roles.json in the store directory (regular file, owned by root/caller, no group/other write bits, valid JSON)."
+        }
+        "not_server_role" => "Omit per-call role or match the MCP server's ONT_ROLE / X-Ont-Role.",
+        _ => "Use a role admitted for your principal in roles.json via ONT_ROLE=<role>.",
+    };
     Refusal::new("role_not_admitted")
         .with("field", json!("/role"))
         .with("detail", json!(detail))
+        .with("hint", json!(hint))
 }
 
-/// The refusal of an action or a function outside the grants that apply in
-/// a role-checked domain.
-pub(crate) fn not_granted() -> Refusal {
-    Refusal::new("not_granted")
+/// The sorted distinct role names whose grant of [`PRINCIPAL`] in `schema`
+/// satisfies `pred`.
+pub(crate) fn holding_roles(schema: &Schema, pred: impl Fn(&SchemaGrant) -> bool) -> Vec<&str> {
+    schema
+        .grants
+        .iter()
+        .filter(|g| g.principal == PRINCIPAL && pred(g))
+        .filter_map(|g| g.role.as_deref())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// The refusal of an action, function, or view read outside the grants that
+/// apply in a role-checked domain, naming the roles that hold the item and
+/// the `ONT_ROLE` form in `hint`.
+pub(crate) fn not_granted(roles: &[&str]) -> Refusal {
+    let hint = match roles {
+        [] => "No role in this domain's schema holds this grant; check grants with ont describe or ont action list.".to_string(),
+        [only] => format!("Granted to role: {only}. Retry with ONT_ROLE={only}."),
+        many => format!(
+            "Granted to roles: {}. Retry with ONT_ROLE=<role> (e.g. ONT_ROLE={}).",
+            many.join(", "),
+            many[0]
+        ),
+    };
+    Refusal::new("not_granted").with("hint", json!(hint))
 }
 
 /// The role of one call (`specs/ont/action.md` R112): the claimed role,

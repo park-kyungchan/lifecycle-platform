@@ -1118,6 +1118,7 @@ fn present_core_function_calls_are_unchanged() {
             "detail",
             "function",
             "domain",
+            "hint",
             "trust_limit"
         ])
     );

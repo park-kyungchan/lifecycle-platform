@@ -1611,6 +1611,10 @@ fn refusal_rows_are_written_in_the_domain_file() {
         (&last["code"], &last["failed"], &last["request_id"]),
         (&json!("invalid_parameter"), &Value::Null, &Value::Null)
     );
+    assert_eq!(
+        last["basis"],
+        json!({"field":"/parameters/title","parameter":"title"})
+    );
     // The codes of action.md R94, a replay and validate write none.
     let before = t.rows("work").len();
     let none = [
@@ -1639,7 +1643,11 @@ fn refusal_rows_are_written_in_the_domain_file() {
     let logged = log_refused();
     assert_eq!(logged["rows"].as_array().unwrap().len(), 2, "{logged}");
     assert_eq!(logged["rows"][0]["code"], "invalid_parameter");
+    assert_eq!(logged["rows"][0]["field"], "/parameters/title");
+    assert_eq!(logged["rows"][0]["parameter"], "title");
     assert_eq!(logged["rows"][1]["code"], "submission_criteria");
+    assert!(logged["rows"][1].get("field").is_none());
+    assert!(logged["rows"][1].get("parameter").is_none());
     assert!(!t.dir().join("refusals.jsonl").exists());
 }
 
