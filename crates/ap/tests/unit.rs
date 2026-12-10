@@ -353,6 +353,8 @@ fn ap(args: &[&str], input: &[u8]) -> (Option<i32>, Vec<u8>, Vec<u8>) {
     (out.status.code(), out.stdout, out.stderr)
 }
 const UNKNOWN: &[u8] = b"{\"error\":{\"code\":\"usage\",\"field\":\"args\"}}\n";
+const MAIN_USAGE: &[u8] =
+    b"{\"error\":{\"code\":\"usage\",\"field\":\"args\",\"hint\":\"Usage: ap <verb> [< request.json]\"}}\n";
 
 // spec: specs/ap/unit.md#R1
 // spec: specs/ap/verbs.md#R4
@@ -392,6 +394,14 @@ fn r4_the_removed_verbs_and_the_page_forms_of_unit_reach_no_verb() {
         &["unit", "--compose-only", page][..],
         &["unit", "--compose-only"][..],
         &["unit", "no-such-word"][..],
+    ] {
+        assert_eq!(
+            ap(args, br#"{"case":"/x.json"}"#),
+            (Some(2), vec![], UNKNOWN.to_vec()),
+            "ap {args:?}"
+        );
+    }
+    for args in [
         &["accept", page][..],
         &["accept", "--help"][..],
         &["backlog", "task"][..],
@@ -403,7 +413,7 @@ fn r4_the_removed_verbs_and_the_page_forms_of_unit_reach_no_verb() {
     ] {
         assert_eq!(
             ap(args, br#"{"case":"/x.json"}"#),
-            (Some(2), vec![], UNKNOWN.to_vec()),
+            (Some(2), vec![], MAIN_USAGE.to_vec()),
             "ap {args:?}"
         );
     }

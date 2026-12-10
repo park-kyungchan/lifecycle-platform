@@ -8,7 +8,7 @@
 )]
 use ap::{
     host::{Answer, Failure, Reply, System},
-    request::{Refusal, execute, hook, is_hook, text},
+    request::{HELP, Refusal, execute, execute_status, hook, is_hook, refusal_json, text},
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -445,7 +445,7 @@ fn r1_arguments_are_store_and_text_for_list_else_usage() {
         assert!(out.is_empty());
         assert_eq!(
             e,
-            json!({"error": {"code": "usage", "field": "args", "detail": null, "after": null, "request": null}}),
+            json!({"error": {"code": "usage", "field": "args", "detail": null, "after": null, "request": null, "hint": "Usage: ap request [--store <path>] [--text] < request.json"}}),
             "{args:?}"
         );
     }
@@ -615,7 +615,10 @@ fn r4_a_refusal_says_whether_the_call_recorded_and_which_request() {
     assert_eq!(status, Some(2));
     let mut keys: Vec<_> = e["error"].as_object().unwrap().keys().cloned().collect();
     keys.sort();
-    assert_eq!(keys, ["after", "code", "detail", "field", "request"]);
+    assert_eq!(
+        keys,
+        ["after", "code", "detail", "field", "hint", "request"]
+    );
     // Refused before the record.
     let mut f = F::new();
     let e = refusal(&mut f, &with(rec(), "route", json!({"intent": "gone"})));
@@ -2969,4 +2972,294 @@ fn r31_ap_request_skip_silently_exits_zero_in_hook_mode_only() {
             "{p}"
         );
     }
+}
+
+// spec: specs/ap/request.md#R4
+#[test]
+fn r4_refusal_hint_is_set_for_usage_and_invalid_input_and_absent_otherwise() {
+    // `usage` hint matches the `Usage:` line of `HELP`, never the description.
+    let usage_line = HELP.lines().next().unwrap();
+    let (_, _, e) = ap(&["--bogus"], b"{}");
+    assert_eq!(e["error"]["code"], "usage");
+    assert_eq!(e["error"]["detail"], Value::Null);
+    assert_eq!(e["error"]["hint"], usage_line);
+    assert!(!e["error"]["hint"].as_str().unwrap().contains('\n'));
+
+    // `invalid_input` hint names every accepted op form with its members, and preserves `detail`.
+    let (_, _, e) = ap(&[], b"not json");
+    assert_eq!(
+        (
+            &e["error"]["code"],
+            &e["error"]["field"],
+            &e["error"]["detail"]
+        ),
+        (&json!("invalid_input"), &json!("stdin"), &Value::Null)
+    );
+    let hint = e["error"]["hint"].as_str().unwrap();
+    for expected in [
+        "record",
+        "supersede",
+        "route",
+        "list",
+        "aside",
+        "route: {intent|aside|unit|finding}",
+        "intent|aside|unit|finding",
+        "requests",
+        "reason",
+    ] {
+        assert!(hint.contains(expected), "{expected} missing from {hint}");
+    }
+
+    let (_, _, e_long) = ap(
+        &[],
+        &with(rec(), "reading", json!("r".repeat(1001)))
+            .to_string()
+            .into_bytes(),
+    );
+    assert_eq!(e_long["error"]["code"], "invalid_input");
+    assert_eq!(
+        e_long["error"]["detail"],
+        json!({"bytes": 1001, "limit": 1000})
+    );
+    assert_eq!(e_long["error"]["hint"], hint);
+
+    // Every other code omits `hint` completely.
+    let (_, _, e_large) = ap(&[], &vec![b' '; 1_048_577]);
+    assert_eq!(e_large["error"]["code"], "input_too_large");
+    assert!(e_large["error"].get("hint").is_none(), "{e_large}");
+
+    for (q, expected_code) in [
+        (with(rec(), "words", json!("")), "words_empty"),
+        (
+            with(rec(), "route", json!({"intent": "none-such"})),
+            "unknown_intent",
+        ),
+        (
+            with(rec(), "route", json!({"intent": "met"})),
+            "intent_closed",
+        ),
+        (
+            with(rec(), "said_at", json!("2030-01-01T00:00:00Z")),
+            "said_in_the_future",
+        ),
+    ] {
+        let mut f = F::new();
+        let err = execute(&mut f, None, &q).unwrap_err();
+        assert_eq!(err.code, expected_code);
+        let serialized = refusal_json(&err);
+        assert!(
+            serialized["error"].get("hint").is_none(),
+            "{expected_code}: {serialized}"
+        );
+    }
+}
+
+// spec: specs/ap/request.md#R2
+// spec: specs/ap/request.md#R4
+// spec: specs/ap/request.md#R6
+#[test]
+fn r2_r4_r6_bulk_aside_sets_up_to_200_requests_and_continues_on_refusal() {
+    let valid_aside = |requests: Value| {
+        json!({
+            "op": "aside",
+            "request_id": "bulk-1",
+            "agent": "lead",
+            "session": "s1",
+            "requests": requests,
+            "reason": "triaged together"
+        })
+    };
+
+    // Validation errors fail `invalid_input` before any call to the store.
+    let too_many: Vec<Value> = (1..=201).map(|i| json!(format!("rq-{i}"))).collect();
+    let bad_cases = [
+        (
+            without(&valid_aside(json!(["rq3"])), "requests"),
+            "requests",
+        ),
+        (valid_aside(json!("rq3")), "requests"),
+        (valid_aside(json!([])), "requests"),
+        (valid_aside(json!(too_many)), "requests"),
+        (valid_aside(json!(["rq3", ""])), "requests.1"),
+        (valid_aside(json!(["rq3", 5])), "requests.1"),
+        (valid_aside(json!(["rq3", "x".repeat(513)])), "requests.1"),
+        (without(&valid_aside(json!(["rq3"])), "reason"), "reason"),
+        (
+            with(valid_aside(json!(["rq3"])), "reason", json!("")),
+            "reason",
+        ),
+        (
+            with(
+                valid_aside(json!(["rq3"])),
+                "reason",
+                json!("r".repeat(601)),
+            ),
+            "reason",
+        ),
+        (
+            without(&valid_aside(json!(["rq3"])), "request_id"),
+            "request_id",
+        ),
+        (without(&valid_aside(json!(["rq3"])), "agent"), "agent"),
+        (without(&valid_aside(json!(["rq3"])), "session"), "session"),
+        (
+            with(valid_aside(json!(["rq3"])), "extra", json!(1)),
+            "extra",
+        ),
+    ];
+    fn without(v: &Value, k: &str) -> Value {
+        let mut out = v.clone();
+        out.as_object_mut().unwrap().remove(k);
+        out
+    }
+    for (q, field) in bad_cases {
+        let mut f = F::new();
+        let e = execute(&mut f, None, &q).unwrap_err();
+        assert_eq!(
+            (e.code.as_str(), e.field.as_str(), e.after),
+            ("invalid_input", field, None),
+            "{q}"
+        );
+        assert!(f.calls.is_empty(), "{q}");
+    }
+
+    // `--text` with `op: "aside"` is refused `usage` with the usage hint.
+    let (status, out, e) = ap(
+        &["--text"],
+        valid_aside(json!(["rq3"])).to_string().as_bytes(),
+    );
+    assert_eq!(status, Some(2));
+    assert!(out.is_empty());
+    assert_eq!(e["error"]["code"], "usage");
+    assert_eq!(
+        e["error"]["hint"],
+        "Usage: ap request [--store <path>] [--text] < request.json"
+    );
+
+    // 200 requests succeed with `<request_id>-1`..`<request_id>-200`, exit 0, and repeat `already_applied`.
+    let mut f = F::new();
+    many(&mut f, 200, "bulk");
+    let keys: Vec<Value> = f.requests().into_iter().map(|(k, _)| json!(k)).collect();
+    assert_eq!(keys.len(), 200);
+    f.calls.clear();
+
+    let bulk = valid_aside(json!(keys));
+    let (v, status) = execute_status(&mut f, None, &bulk).ok().unwrap();
+    assert_eq!(status, 0);
+    let results = v["results"].as_array().unwrap();
+    assert_eq!(results.len(), 200);
+    for (i, row) in results.iter().enumerate() {
+        assert_eq!(row["request"], keys[i]);
+        assert_eq!(row["outcome"], "applied");
+        assert_eq!(
+            f.calls[i].1["request_id"],
+            json!(format!("bulk-1-{}", i + 1))
+        );
+        assert_eq!(f.calls[i].1["action_type"], "set_request_aside");
+        assert_eq!(f.calls[i].1["parameters"]["reason"], "triaged together");
+        let stored = f.request(keys[i].as_str().unwrap());
+        assert_eq!(stored["route"], "aside");
+        assert_eq!(stored["route_reason"], "triaged together");
+    }
+
+    // Repeat with the same `request_id`: every key answers `already_applied` and exits 0.
+    let (again, status) = execute_status(&mut f, None, &bulk).ok().unwrap();
+    assert_eq!(status, 0);
+    for (i, row) in again["results"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(
+            row,
+            &json!({"request": keys[i], "outcome": "already_applied"})
+        );
+    }
+
+    // Partial refusal: one missing/superseded key does not stop the others, all keys are listed, and exit is 2.
+    let mut f = F::new();
+    let k1 = run(&mut f, &with(rec(), "request_id", json!("k1")))["request"].clone();
+    let k2 = run(&mut f, &with(rec(), "request_id", json!("k2")))["request"].clone();
+    // Supersede k2 so setting it aside is refused `request_not_current`.
+    run(&mut f, &supersede(&k2, rec()));
+    let k3 = run(&mut f, &with(rec(), "request_id", json!("k3")))["request"].clone();
+    f.calls.clear();
+
+    let mixed = valid_aside(json!([k1.clone(), k2.clone(), k3.clone()]));
+    let (v, status) = execute_status(&mut f, None, &mixed).ok().unwrap();
+    assert_eq!(status, 2);
+    assert_eq!(
+        v,
+        json!({
+            "results": [
+                {"request": k1, "outcome": "applied"},
+                {"request": k2, "outcome": "refused"},
+                {"request": k3, "outcome": "applied"}
+            ]
+        })
+    );
+    assert_eq!(f.calls.len(), 3);
+    assert_eq!(f.request(k1.as_str().unwrap())["route"], "aside");
+    assert_eq!(f.request(k3.as_str().unwrap())["route"], "aside");
+
+    // Real CLI binary exits 0 when all succeed and 2 when any key is refused, writing `results` on stdout.
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("ap-request-aside-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let fake_ont = dir.join("ont");
+    std::fs::write(
+        &fake_ont,
+        r#"#!/bin/sh
+body=$(cat)
+case "$body" in
+  *'"native_key":"rq-bad"'*)
+    printf '{"status":"refused","code":"submission_criteria","failed":["request_not_current"]}\n'
+    exit 1
+    ;;
+  *)
+    printf '{"status":"ok","result":{"outcome":"applied","edits":[]}}\n'
+    exit 0
+    ;;
+esac
+"#,
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&fake_ont).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_ont, perms).unwrap();
+
+    let path_env = format!("{}:/usr/bin:/bin", dir.display());
+    let run_bin = |reqs: Value| {
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ap"))
+            .args(["request", "--store", "/s/store"])
+            .env("PATH", &path_env)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(valid_aside(reqs).to_string().as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let ok_out = run_bin(json!(["rq-1", "rq-2"]));
+    assert_eq!(ok_out.status.code(), Some(0));
+    assert!(ok_out.stderr.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&ok_out.stdout).unwrap(),
+        json!({"results": [{"request": "rq-1", "outcome": "applied"}, {"request": "rq-2", "outcome": "applied"}]})
+    );
+
+    let mixed_out = run_bin(json!(["rq-1", "rq-bad", "rq-3"]));
+    assert_eq!(mixed_out.status.code(), Some(2));
+    assert!(mixed_out.stderr.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&mixed_out.stdout).unwrap(),
+        json!({"results": [{"request": "rq-1", "outcome": "applied"}, {"request": "rq-bad", "outcome": "refused"}, {"request": "rq-3", "outcome": "applied"}]})
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

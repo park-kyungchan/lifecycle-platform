@@ -82,6 +82,6 @@ fn no_arguments_keeps_usage_error() {
     assert!(output.stdout.is_empty(), "stdout: {:?}", output.stdout);
     assert_eq!(
         output.stderr,
-        b"{\"error\":{\"code\":\"usage\",\"field\":\"args\"}}\n"
+        b"{\"error\":{\"code\":\"usage\",\"field\":\"args\",\"hint\":\"Usage: ap <verb> [< request.json]\"}}\n"
     );
 }

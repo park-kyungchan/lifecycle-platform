@@ -132,7 +132,8 @@ fn r43_the_help_of_status_names_the_brief_and_requests_forms() {
 // spec: specs/ap/verbs.md#R4
 #[test]
 fn verbs_r4_an_argument_list_that_reaches_no_verb_is_refused_usage() {
-    let refusal = b"{\"error\":{\"code\":\"usage\",\"field\":\"args\"}}\n";
+    let refusal =
+        b"{\"error\":{\"code\":\"usage\",\"field\":\"args\",\"hint\":\"Usage: ap <verb> [< request.json]\"}}\n";
     for args in [
         &[][..],
         &["install"][..],
@@ -141,14 +142,57 @@ fn verbs_r4_an_argument_list_that_reaches_no_verb_is_refused_usage() {
         &["no-such-verb"][..],
         &["--help", "run"][..],
         &["-h", "x"][..],
+        &["help", "run"][..],
+        &["help", "--help"][..],
         &["--version", "x"][..],
         &["version", "x"][..],
+        &["version", "help"][..],
     ] {
         let answer = ap(args);
         assert_eq!(answer.status.code(), Some(2), "ap {args:?}");
         assert!(answer.stdout.is_empty(), "ap {args:?}");
         assert_eq!(answer.stderr, refusal, "ap {args:?}");
     }
+}
+
+// spec: specs/ap/verbs.md#R1
+// spec: specs/ap/verbs.md#R2
+#[test]
+fn r1_ap_help_and_ap_request_help_match_dash_dash_help() {
+    let help = ap(&["--help"]);
+    let ap_help = ap(&["help"]);
+    assert_eq!(ap_help.status.code(), Some(0));
+    assert!(ap_help.stderr.is_empty());
+    assert_eq!(
+        ap_help.stdout, help.stdout,
+        "ap help differs from ap --help"
+    );
+
+    let req_dash = ap(&["request", "--help"]);
+    let req_help = ap(&["request", "help"]);
+    assert_eq!(req_dash.status.code(), Some(0));
+    assert_eq!(req_help.status.code(), Some(0));
+    assert!(req_help.stderr.is_empty());
+    assert_eq!(
+        req_help.stdout, req_dash.stdout,
+        "ap request help differs from ap request --help"
+    );
+    assert!(
+        String::from_utf8(req_dash.stdout)
+            .unwrap()
+            .starts_with("Usage: ap request [--store <path>] [--text] < request.json\n")
+    );
+
+    // Other verbs keep their own meaning for `help` (e.g., `ap status help` looks up key `help`).
+    let status_help = Command::new(env!("CARGO_BIN_EXE_ap"))
+        .args(["status", "help"])
+        .env("PATH", "/nonexistent")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let status_usage = ap(&["status", "--help"]);
+    assert_ne!(status_help.status.code(), Some(0));
+    assert_ne!(status_help.stdout, status_usage.stdout);
 }
 
 // spec: specs/ap/verbs.md#R1
@@ -179,7 +223,9 @@ fn verbs_r5_an_answer_that_cannot_be_written_exits_4() {
     for args in [
         &["--version"][..],
         &["--help"][..],
+        &["help"][..],
         &["version", "--help"][..],
+        &["request", "help"][..],
     ] {
         let answer = Command::new(env!("CARGO_BIN_EXE_ap"))
             .args(args)

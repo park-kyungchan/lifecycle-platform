@@ -4,15 +4,15 @@ Purpose: an agent of any CLI learns from `ap` itself which verbs it has, the req
 
 ## Requirements
 
-- R1: `ap --help` and `ap -h`, each the one argument, print the same text on standard output and exit 0: the line `Usage: ap <verb> [< request.json]`, the line `Verbs; the section is of crates/ap/README.md:`, then one line per verb the command dispatches, `  <verb>: ap <form> (README "<heading>")`, where `<form>` is the verb's request form and `<heading>` the `##` heading of `crates/ap/README.md` whose section routes to the verb's contract. Every verb the dispatch knows is listed once, and every heading named is a `##` heading of that README.
-- R2: `ap <verb> --help`, exactly these two arguments, prints that verb's own usage on standard output and exits 0, for every listed verb; `version`, which has no usage of its own, answers with its line of R1's list.
+- R1: `ap --help`, `ap -h` and `ap help`, each the one argument, print the same text on standard output and exit 0: the line `Usage: ap <verb> [< request.json]`, the line `Verbs; the section is of crates/ap/README.md:`, then one line per verb the command dispatches, `  <verb>: ap <form> (README "<heading>")`, where `<form>` is the verb's request form and `<heading>` the `##` heading of `crates/ap/README.md` whose section routes to the verb's contract. Every verb the dispatch knows is listed once, and every heading named is a `##` heading of that README.
+- R2: `ap <verb> --help`, exactly these two arguments, prints that verb's own usage on standard output and exits 0, for every listed verb; `version`, which has no usage of its own, answers with its line of R1's list. `ap request help` answers as `ap request --help` does; the arguments of every other verb keep their meaning (`ap status help` stays a lookup of the key `help`).
 - R3: `ap version` and `ap --version`, each the one argument, print one line `ap <Cargo package version> <40-hex commit>[-dirty]` and exit 0, with nothing on standard error; the commit is `unknown` when Git was unavailable at build time, and it is the commit of the tree the binary was built from (with `-dirty` when that tree had changes).
-- R4: Any other argument list is refused before any effect: no argument, unless `ONT_FN_NAME` names a function `ap` answers (`specs/ap/work.md`, `specs/ap/measure.md`), an argument `ap` dispatches no verb for (including retired verbs `install`, `doctor`, `render`, `quota`, `route`, `clause`, `resource`, `api`), `--help`, `-h` or `--version` with a further argument, and `version` with a further argument other than the one `--help` of R2 (a listed verb with other arguments is that verb's to refuse). The refusal prints `{"error":{"code":"usage","field":"args"}}` and a newline on standard error, nothing on standard output, and exits 2.
+- R4: Any other argument list is refused before any effect: no argument, unless `ONT_FN_NAME` names a function `ap` answers (`specs/ap/work.md`, `specs/ap/measure.md`), an argument `ap` dispatches no verb for (including retired verbs `install`, `doctor`, `render`, `quota`, `route`, `clause`, `resource`, `api`), `--help`, `-h`, `help` or `--version` with a further argument, and `version` with a further argument other than the one `--help` of R2 (a listed verb with other arguments is that verb's to refuse). The refusal prints `{"error":{"code":"usage","field":"args","hint":"Usage: ap <verb> [< request.json]"}}` and a newline on standard error, nothing on standard output, and exits 2.
 - R5: A failed write of the answer of R1 to R3 to standard output exits 4 with `{"error":{"code":"io_error","field":"stdout"}}` on standard error.
 
 ## Interface
 
-`ap --help`, `ap -h`, `ap <verb> --help`, `ap version`, `ap --version`. The verbs and their contracts:
+`ap --help`, `ap -h`, `ap help`, `ap <verb> --help`, `ap request help`, `ap version`, `ap --version`. The verbs and their contracts:
 
 | Verb | Contract |
 | --- | --- |
