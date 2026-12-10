@@ -380,12 +380,17 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
             continue;
         }
         // The checks are judged at every reading, also while the gate waits for the review: a
-        // rerun that is pending is waited for (until the bound of the phase).
+        // rerun that is pending is waited for (until the bound of the phase). Once this call has
+        // marked a draft pull request ready, a `SKIPPED` check from the draft run (`ci.md` R4) is
+        // waited for as `PENDING` too so only the run after the ready mark decides.
         a["checks"] = json!(v.checks);
         let judged: Vec<_> = v.checks.iter().filter(|c| c["judged"] != false).collect();
+        let wait_skipped = a["marked_ready"] == true;
+        let is_pending =
+            |c: &Value| c["state"] == "PENDING" || (wait_skipped && c["state"] == "SKIPPED");
         let bad = judged
             .iter()
-            .find(|c| c["state"] != "SUCCESS" && c["state"] != "PENDING");
+            .find(|c| c["state"] != "SUCCESS" && !is_pending(c));
         if let Some(c) = bad {
             a["failed_check"] = (*c).clone();
             if let Some(run_id) = job_not_started(s, &q, c) {
@@ -394,7 +399,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
             }
             break "check_failed";
         }
-        if judged.is_empty() || judged.iter().any(|c| c["state"] == "PENDING") {
+        if judged.is_empty() || judged.iter().any(|c| is_pending(c)) {
             if s.now() >= deadline {
                 break "check_timeout";
             }

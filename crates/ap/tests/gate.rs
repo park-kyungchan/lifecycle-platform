@@ -979,6 +979,61 @@ fn failed_workflow_job_with_zero_steps_ends_check_not_started() {
     assert!(v.get("run_id").is_none(), "{v}");
 }
 
+// spec: specs/ap/gate.md#R5
+/// After the gate marks a draft pull request ready, a `SKIPPED` required check from the draft run
+/// (`specs/ap/ci.md#R4`) is waited for as `PENDING` until the phase bound (`check_timeout`); other
+/// states still fail, and a `SKIPPED` check on a pull request that was never a draft still fails.
+#[test]
+fn gate_waits_for_the_check_after_its_ready_mark() {
+    let skipped = vec![check("rust", "COMPLETED", Some("SKIPPED"), true)];
+    let passed = vec![check("rust", "COMPLETED", Some("SUCCESS"), true)];
+    let failed = vec![check("rust", "COMPLETED", Some("FAILURE"), true)];
+
+    // Draft with SKIPPED -> marked ready -> post-mark reading still SKIPPED -> SUCCESS => passed.
+    let mut gh = Gh::new(vec![
+        view("OPEN", true, H, skipped.clone(), vec![]),
+        view("OPEN", false, H, skipped.clone(), vec![]),
+        view("OPEN", false, H, passed, vec![]),
+    ]);
+    let (v, code) = gate(&mut gh, json!({"autoreview": false}));
+    assert_eq!((v["end"].as_str(), code), (Some("passed"), 0), "{v}");
+    assert_eq!(v["marked_ready"], true, "{v}");
+    assert_eq!(gh.readies(), ["o/r"]);
+    assert_eq!(gh.clock, Duration::from_secs(30));
+
+    // Draft whose check stays SKIPPED after the mark times out at check_minutes.
+    let mut gh = Gh::new(vec![
+        view("OPEN", true, H, skipped.clone(), vec![]),
+        view("OPEN", false, H, skipped.clone(), vec![]),
+    ]);
+    let (v, code) = gate(&mut gh, json!({"autoreview": false, "check_minutes": 2}));
+    assert_eq!(
+        (v["end"].as_str(), code),
+        (Some("check_timeout"), 11),
+        "{v}"
+    );
+    assert_eq!(v["marked_ready"], true, "{v}");
+    assert_eq!(gh.clock, Duration::from_secs(120));
+
+    // After the mark, a real FAILURE still ends check_failed immediately.
+    let mut gh = Gh::new(vec![
+        view("OPEN", true, H, skipped.clone(), vec![]),
+        view("OPEN", false, H, failed, vec![]),
+    ]);
+    let (v, code) = gate(&mut gh, json!({"autoreview": false}));
+    assert_eq!((v["end"].as_str(), code), (Some("check_failed"), 11), "{v}");
+    assert_eq!(v["marked_ready"], true, "{v}");
+    assert_eq!(v["failed_check"]["state"], "FAILURE");
+
+    // Non-draft view with rust SKIPPED still ends check_failed immediately.
+    let mut gh = Gh::new(vec![view("OPEN", false, H, skipped, vec![])]);
+    let (v, code) = gate(&mut gh, json!({"autoreview": false}));
+    assert_eq!((v["end"].as_str(), code), (Some("check_failed"), 11), "{v}");
+    assert_eq!(v["marked_ready"], false, "{v}");
+    assert_eq!(v["failed_check"]["state"], "SKIPPED");
+    assert!(gh.readies().is_empty() && gh.clock.is_zero());
+}
+
 // ---- ap gate merge (specs/ap/gate.md) ----------------------------------------------------------
 
 mod merge_loop {
