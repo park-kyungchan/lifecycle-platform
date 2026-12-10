@@ -194,14 +194,12 @@ pub(crate) fn skip_hits<'p>(
             .collect(),
     )
 }
-/// `gh pr merge` with `words`: `Err` with the redacted reply when it failed (no reply: empty).
-fn merge_call(s: &mut impl System, words: &str) -> Result<(), String> {
-    match s.call("gh", &args(&w(words)), &Value::Null, 120_000) {
-        Ok(r) if r.success => Ok(()),
-        Ok(r) => Err(crate::unit::redact(&r.bytes)),
-        Err(_) => Err(String::new()),
-    }
-}
+/// The polling interval while waiting on a merge object or its unit landing (R31).
+const MERGE_POLL: Duration = Duration::from_secs(30);
+/// Minutes added to `merge.check_minutes` for the overall merge wait bound (R31).
+const MERGE_EXTRA_MINUTES: u64 = 30;
+/// Maximum time after a merge closes `landed` to wait for the train's `merge_unit` (R31).
+const MERGE_LANDED_WAIT: Duration = Duration::from_secs(5 * 60);
 /// Whether Git's message says a ref was locked by another process: two fetches into one clone at
 /// once (two units of one repository), the one cause of a failed fetch that a second try removes.
 pub(crate) fn racing(message: &[u8]) -> bool {
@@ -813,6 +811,8 @@ struct Run {
     token_file: Option<String>,
     /// `units.approval` of the policy (R46 to R48).
     approval: Option<Approval>,
+    /// `merge.check_minutes` of the policy (default 90, R31).
+    merge_check_minutes: u64,
     base: String,
     applied: bool,
     /// True when this call resumed a unit stopped with `check_not_started`.
@@ -1159,6 +1159,7 @@ pub(crate) struct Checked {
     policy: Value,
     github: Github,
     approval: Option<Approval>,
+    merge_check_minutes: u64,
 }
 /// The checks `ap unit run` makes on the unit `u` of the key `key` before any action (R2 to R4): the
 /// key, the repository, the branch, the policy's entries and the tiers. The dispatch pass
@@ -1184,12 +1185,14 @@ pub(crate) fn checked(s: &mut impl System, key: &str, u: &Value) -> Result<Check
     let compaction = compaction(&policy);
     let github = github(&policy)?;
     let approval = approval(&policy)?;
+    let merge_check_minutes = crate::policy::merge(&policy)?.check_minutes;
     let implementer = tier(u, "implementer", "implementer", &policy)?;
     quota::config(&policy)?;
     let verifier = tier(u, "verifier", "reviewer", &policy)?;
     Ok(Checked {
         github,
         approval,
+        merge_check_minutes,
         repo: repo.to_owned(),
         branch,
         clone,
@@ -1240,6 +1243,7 @@ fn prepare(s: &mut impl System, store: Option<&str>, key: &str) -> Result<(Run, 
         compaction: c.compaction,
         token_file,
         approval: c.approval,
+        merge_check_minutes: c.merge_check_minutes,
         u,
         base: String::new(),
         applied: false,
@@ -3277,11 +3281,10 @@ impl Run {
         stop("merge_conflict", json!({"base": self.base, "paths": paths}))
     }
 
-    /// An accepted unit: the pull request read against a new base, then the merge, the reopen or the
-    /// wait for the Lead's approval (R30). `None` when the unit runs again: reopened here, or by a
-    /// merge refused because `main` moved past the head (R31).
+    /// An accepted unit: the pull request read, then the merge through the train, the reopen on a
+    /// moved head or conflict, or the wait for the Lead's approval (R30). `None` when the unit runs
+    /// again (reopened `head_moved` or `merge_conflict`).
     fn land(&mut self, s: &mut impl System) -> Step<Option<Outcome>> {
-        self.take_base(s)?;
         let head = self.u["head"].as_str().unwrap_or_default().to_owned();
         let Some(n) = self.u["pull_request"].as_u64() else {
             return stop("pull_request_not_open", json!({"pull_request": null}));
@@ -3295,6 +3298,22 @@ impl Run {
         }
         match state {
             "MERGED" if *now == *head => {
+                let merges = self.unit_merges(s, &head)?;
+                if let Some((key, _)) = merges
+                    .iter()
+                    .find(|(_, m)| matches!(m["status"].as_str(), Some("queued" | "started")))
+                {
+                    return self.wait_merge(s, key, &head);
+                }
+                // Decision (7): a `landed` merge in the store while the unit is still not `merged`
+                // means the train's `merge_unit` was refused; apply nothing.
+                if merges
+                    .iter()
+                    .any(|(_, m)| m["status"] == "closed" && m["outcome"] == "landed")
+                {
+                    return stop("merge_unconfirmed", json!({"head": head}));
+                }
+                // External merge outside the train: apply `merge_unit` with GitHub's merge commit.
                 let commit = p["mergeCommit"]["oid"].as_str().filter(|c| hex40(c));
                 let Some(commit) = commit else {
                     return stop("github_unreadable", "mergeCommit");
@@ -3304,7 +3323,6 @@ impl Run {
                 self.record_merge(s, rid, action).map(Some)
             }
             "OPEN" if *now != *head => self.reopen(s, "head_moved").map(|()| None),
-            "OPEN" if !self.contains_base(s, &head) => self.reopen(s, "main_moved").map(|()| None),
             "OPEN" if self.u["class"] == "plain" || self.u["approved_head"] == *head => {
                 self.merged(s, n, &head)
             }
@@ -3350,7 +3368,7 @@ impl Run {
         }
     }
     /// The merge of R31, then, for a unit the policy approved, the sample of R48. `None` when the
-    /// merge was refused because `main` moved past the head and the unit was reopened (R31).
+    /// train closed `conflict` and the unit was reopened (R31).
     fn merged(&mut self, s: &mut impl System, n: u64, head: &str) -> Step<Option<Outcome>> {
         let out = self.merge(s, n, head)?;
         let landed = out.as_ref().is_some_and(|o| o.cleanup.is_some());
@@ -3414,80 +3432,234 @@ impl Run {
             unit: Id::new(&self.key),
         })
     }
-    /// The merge: `merge_unit` validated, the status `lead-review`, the merge with the head pinned,
-    /// read back, then `merge_unit` applied with the merge commit (R31). A failed merge on an open
-    /// head that does not contain a freshly fetched `main` posts nothing more: the unit is reopened
-    /// `main_moved` and `None` sends it through the update and the carry (R30, R26, R37).
+    /// Every merge object of this unit at `head` read from the store (R30, R31).
+    fn unit_merges(&self, s: &mut impl System, head: &str) -> Step<Vec<store::Found>> {
+        let all = vec![json!({"eq": ["head", head]})];
+        let found = at(
+            store::search_of::<objects::Merge>(s, self.store(), all),
+            "merges",
+        )?;
+        Ok(found
+            .into_iter()
+            .filter(|(_, m)| m["unit"]["native_key"].as_str() == Some(self.key.as_str()))
+            .collect())
+    }
+    /// The newest merge of this unit at `head`, preferring an open merge over closed ones, then
+    /// ordering by `(queued_at, closed_at, key)`.
+    fn newest_merge(merges: Vec<store::Found>) -> Option<store::Found> {
+        fn rank<'a>(k: &'a str, m: &'a Value) -> (bool, &'a str, &'a str, &'a str) {
+            let open = matches!(m["status"].as_str(), Some("queued" | "started"));
+            (
+                open,
+                m["queued_at"].as_str().unwrap_or(""),
+                m["closed_at"].as_str().unwrap_or(""),
+                k,
+            )
+        }
+        merges
+            .into_iter()
+            .max_by(|(k1, m1), (k2, m2)| rank(k1, m1).cmp(&rank(k2, m2)))
+    }
+    /// The merge through the train (`specs/ap/merge.md` R2, R15; `specs/ap/unit-run.md` R31):
+    /// reads any existing merge of this unit at `head` first (waiting on an open one, refusing
+    /// without re-requesting a closed terminal outcome, retrying once after `base_moved`), else
+    /// requests a new merge via `crate::merge::request` as `dispatch` and waits for it to close.
     fn merge(&mut self, s: &mut impl System, n: u64, head: &str) -> Step<Option<Outcome>> {
-        let rid = self.rid();
-        let action = self.merge_action(head, &"0".repeat(40))?;
-        let actor = Actor {
-            agent: "ap-unit",
-            session: &self.session,
-            role: "dispatch",
-        };
-        let call = actor.call(rid.clone());
-        let validated = store::validate_action(s, self.store(), &call, &action);
-        let checked = at(validated, actions::MergeUnit::NAME)?;
-        if let Some(detail) = not_valid(&checked) {
-            let code = detail["failed"][0]
-                .as_str()
-                .unwrap_or(store::REFUSED)
-                .to_owned();
-            return stop(&code, detail);
-        }
-        let v = self.verdicts(s)?;
-        let review = v.of(head).map(|(k, _)| k.clone()).unwrap_or_default();
-        let target = json!({"repository": self.repo, "head": head});
-        let posted = review::post(s, &target, "success", &format!("review {review} accept"));
-        if let Err(f) = posted {
-            let reply = f.detail.as_str().unwrap_or_default().to_owned();
-            return said("status_failed", json!({"head": head}), reply);
-        }
-        let words = format!(
-            "pr merge {n} --repo {} --merge --match-head-commit {head}",
-            self.repo
-        );
-        let mut called = merge_call(s, &words);
-        // The read decides, also after a call that failed: it may have merged.
-        let mut read = self.pull(s, n).ok();
-        // A merge refused on a head that `main` moved past since the base was taken: Git's ancestry
-        // against `main` fetched again decides, never GitHub's reply; no `failure`, no second merge
-        // call, the update of R30 in this call (R31).
-        let at_head = read
-            .as_ref()
-            .is_some_and(|p| p["state"] == "OPEN" && p["headRefOid"] == head);
-        if called.is_err() && at_head {
-            self.take_base(s)?;
-            if !self.contains_base(s, head) {
-                self.reopen(s, "main_moved")?;
-                return Ok(None);
+        let merges = self.unit_merges(s, head)?;
+        let base_moved_count = merges
+            .iter()
+            .filter(|(_, m)| {
+                m["status"] == "closed"
+                    && matches!(m["outcome"].as_str(), Some("base_moved" | "head_moved"))
+            })
+            .count();
+        if let Some((merge_key, m)) = Self::newest_merge(merges) {
+            match m["status"].as_str() {
+                Some("queued" | "started") => {
+                    return self.wait_merge(s, &merge_key, head);
+                }
+                Some("closed") => match m["outcome"].as_str() {
+                    Some("landed") => return self.wait_landed(s, &merge_key, head),
+                    Some("conflict") => return self.reopen(s, "merge_conflict").map(|()| None),
+                    Some("base_moved" | "head_moved") if base_moved_count < 2 => {
+                        // Single retry on the next call after the first `base_moved` / `head_moved`.
+                    }
+                    other => return self.closed_refusal(&merge_key, head, other),
+                },
+                _ => {
+                    return stop(
+                        "merge_unconfirmed",
+                        json!({"head": head, "merge": merge_key}),
+                    );
+                }
             }
         }
-        // A merge refused for a status GitHub had not yet taken: once more, when the head's
-        // `lead-review` reads `success`, after a pause (R31).
-        let open = read.as_ref().is_some_and(|p| p["state"] != "MERGED");
-        if called.is_err()
-            && open
-            && review::lead_review(s, &self.repo, head).as_deref() == Some("success")
-        {
-            s.pause(Duration::from_secs(5));
-            called = merge_call(s, &words);
-            read = self.pull(s, n).ok();
+        // Invariant: a held unit or intent requests no merge.
+        if let Err(f) = self.held(s) {
+            if f.code == "held" {
+                return stop("held", f.detail);
+            }
+            return Err(f.into());
         }
-        let merged = read.filter(|p| {
-            p["state"] == "MERGED" && p["headRefOid"] == head && p["baseRefName"] == "main"
+        let mut req = json!({
+            "repository": self.repo,
+            "pull_request": n,
+            "head": head,
+            "agent": "ap-unit",
+            "session": self.session,
+            "unit": self.key,
         });
-        let commit = merged.and_then(|p| p["mergeCommit"]["oid"].as_str().map(str::to_owned));
-        let Some(commit) = commit.filter(|c| hex40(c)) else {
-            let Err(reply) = called else {
-                return stop("merge_unconfirmed", json!({"head": head}));
-            };
-            let _ = review::post(s, &target, "failure", "merge failed");
-            return said("merge_failed", json!({"head": head}), reply);
+        if self.u["lane"] == "objective"
+            && let Some(intent) = self.u["intent"]["native_key"].as_str()
+        {
+            req["intent"] = json!(intent);
+        }
+        let rid = self.rid();
+        let ans = match crate::merge::request(s, self.store(), &req, "dispatch", Some(rid)) {
+            Ok((ans, _)) => {
+                self.applied = true;
+                ans
+            }
+            Err(f) => return self.request_error(s, head, f),
         };
-        let action = self.merge_action(head, &commit)?;
-        self.record_merge(s, rid, action).map(Some)
+        let Some(merge_key) = ans["merge"].as_str() else {
+            return Err(error("store_answer_unreadable", "request_merge").into());
+        };
+        self.wait_merge(s, merge_key, head)
+    }
+    /// Maps a refusal or failure from `crate::merge::request` into R31's answer.
+    fn request_error(
+        &mut self,
+        s: &mut impl System,
+        head: &str,
+        f: Failure,
+    ) -> Step<Option<Outcome>> {
+        match f.code {
+            "merge_open" => {
+                let merges = self.unit_merges(s, head)?;
+                if let Some((key, _)) = merges
+                    .iter()
+                    .find(|(_, m)| matches!(m["status"].as_str(), Some("queued" | "started")))
+                {
+                    return self.wait_merge(s, key, head);
+                }
+                stop("merge_open", f.detail)
+            }
+            "head_differs" => self.reopen(s, "head_moved").map(|()| None),
+            "closed" | "cross_repository" | "base_differs" => {
+                stop("pull_request_not_open", f.detail)
+            }
+            "review_missing" => stop("merge_review_missing", f.detail),
+            "process_failed" if f.field == "gh" => {
+                let reply = f.detail.as_str().unwrap_or_default().to_owned();
+                said("github_unreadable", json!({"call": "pr view"}), reply)
+            }
+            "held"
+            | "unit_held"
+            | "not_approved"
+            | "head_not_reviewed"
+            | "unit_not_accepted"
+            | "already_landed"
+            | "unit_intent_required"
+            | "review_same_family"
+            | "review_not_accepting"
+            | "unknown_trunk" => stop(f.code, f.detail),
+            c if c == store::REFUSED => stop(&store::code(&f), f.detail),
+            _ => Err(Halt::Fail(f)),
+        }
+    }
+    /// Polls the merge object every 30 s up to `merge.check_minutes + 30` minutes (R31).
+    fn wait_merge(
+        &mut self,
+        s: &mut impl System,
+        merge_key: &str,
+        head: &str,
+    ) -> Step<Option<Outcome>> {
+        let bound = Duration::from_secs((self.merge_check_minutes + MERGE_EXTRA_MINUTES) * 60);
+        let deadline = s.now() + bound;
+        loop {
+            let m = at(
+                store::get_of::<objects::Merge>(s, self.store(), merge_key),
+                "merge",
+            )?;
+            let Some(m) = m else {
+                return stop(
+                    "merge_unconfirmed",
+                    json!({"head": head, "merge": merge_key}),
+                );
+            };
+            match m["status"].as_str() {
+                Some("closed") => {
+                    return match m["outcome"].as_str() {
+                        Some("landed") => self.wait_landed(s, merge_key, head),
+                        Some("conflict") => self.reopen(s, "merge_conflict").map(|()| None),
+                        other => self.closed_refusal(merge_key, head, other),
+                    };
+                }
+                Some("queued" | "started") => {
+                    if s.now() >= deadline {
+                        return stop(
+                            "merge_unconfirmed",
+                            json!({"head": head, "merge": merge_key}),
+                        );
+                    }
+                    s.pause(MERGE_POLL);
+                }
+                _ => {
+                    return stop(
+                        "merge_unconfirmed",
+                        json!({"head": head, "merge": merge_key}),
+                    );
+                }
+            }
+        }
+    }
+    /// After a merge closes `landed`, waits up to 5 minutes for the train's `merge_unit` to move
+    /// the unit to `merged`, then runs cleanup (R31, R32). Never applies `merge_unit` itself.
+    fn wait_landed(
+        &mut self,
+        s: &mut impl System,
+        merge_key: &str,
+        head: &str,
+    ) -> Step<Option<Outcome>> {
+        let deadline = s.now() + MERGE_LANDED_WAIT;
+        loop {
+            self.reread(s)?;
+            if self.u["state"] == "merged" {
+                return Ok(Some(Outcome {
+                    cleanup: Some(self.cleanup(s)),
+                    ..Outcome::default()
+                }));
+            }
+            if self.u["state"] != "accepted" || s.now() >= deadline {
+                return stop(
+                    "merge_unconfirmed",
+                    json!({"head": head, "merge": merge_key}),
+                );
+            }
+            s.pause(MERGE_POLL);
+        }
+    }
+    /// Maps a non-landed, non-conflict closed merge outcome to its `refused` code (R31).
+    fn closed_refusal(
+        &self,
+        merge_key: &str,
+        head: &str,
+        outcome: Option<&str>,
+    ) -> Step<Option<Outcome>> {
+        let code = match outcome {
+            Some("check_failed") => "merge_check_failed",
+            Some("needs_approval") => "merge_needs_approval",
+            Some("review_missing") => "merge_review_missing",
+            Some("held") => "merge_held",
+            Some("base_moved" | "head_moved") => "merge_base_moved",
+            // `failed`, `withdrawn`, or any unexpected closed outcome.
+            _ => "merge_failed",
+        };
+        stop(
+            code,
+            json!({"head": head, "merge": merge_key, "outcome": outcome}),
+        )
     }
     /// `merge_unit` applied, then the cleanup; the store's refusal leaves the unit as it reads (R30,
     /// R31, R35).

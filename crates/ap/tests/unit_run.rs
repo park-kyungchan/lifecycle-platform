@@ -173,11 +173,26 @@ struct F {
     engine: Option<String>,
     /// The merge of the pull request on the hosting service: its head and its merge commit.
     merged: Option<(String, String)>,
-    /// What `gh pr merge` does: `ok`, `fail` (nothing merged, the call fails), `unconfirmed` (the call
-    /// succeeds, nothing merged), `cut` (merged, then the store dies), `main_moves` (once: a commit
-    /// outside `src/**` pushed to `main` from another clone, so the head is behind and the call
-    /// fails; then `ok`).
+    /// What the fake merge train does for each new `request_merge`: `ok` (lands + applies
+    /// `merge_unit`), `stay_open` (stays queued forever), or any closed merge outcome (`conflict`,
+    /// `check_failed`, `needs_approval`, `review_missing`, `held`, `base_moved`, `head_moved`,
+    /// `failed`, `withdrawn`).
     merge_mode: &'static str,
+    /// Per-request sequence of outcomes for the fake merge train (pops front before `merge_mode`).
+    train_queue: Vec<&'static str>,
+    /// Number of `get("merge", ...)` polls before the fake train closes a merge.
+    train_polls: usize,
+    /// Delay (in `get("unit", KEY)` reads after `landed`) before the fake train applies `merge_unit`;
+    /// `Some(usize::MAX)` simulates a refused `merge_unit` that never marks the unit `merged`.
+    train_unit_delay: Option<usize>,
+    /// Whether `systemctl start --no-block ap-merge.service` fails (`worker: not_started`).
+    worker_not_started: bool,
+    /// Pending simulated train transitions: `merge_key -> (polls_remaining, outcome)`.
+    pending_train: BTreeMap<String, (usize, &'static str)>,
+    /// Pending simulated `merge_unit` after `landed`: `(unit_gets_remaining, commit)`.
+    pending_unit_merge: Option<(usize, String)>,
+    /// Monotonic counter so multiple merges in one test get distinct `queued_at` / `closed_at`.
+    merge_seq: u64,
     /// Every status posted: the head, the state, the description.
     statuses: Vec<(String, String, String)>,
     /// The head branch the pull request names.
@@ -186,7 +201,7 @@ struct F {
     base_ref: String,
     /// At the run's push, the store dies and the push fails.
     die_at_push: bool,
-    /// After the validate of `merge_unit`, the unit is dropped by another call.
+    /// After `landed` (or external `merge_unit`), the unit is dropped by another call.
     drop_after_validate: bool,
     /// The next fetches of `main` fail, each with the next message of Git.
     fetch_fails: Vec<&'static str>,
@@ -289,6 +304,13 @@ impl F {
             engine: None,
             merged: None,
             merge_mode: "ok",
+            train_queue: vec![],
+            train_polls: 0,
+            train_unit_delay: None,
+            worker_not_started: false,
+            pending_train: BTreeMap::new(),
+            pending_unit_merge: None,
+            merge_seq: 0,
             statuses: vec![],
             head_ref: format!("unit/{KEY}"),
             base_ref: "main".into(),
@@ -321,6 +343,12 @@ impl F {
             "implementer": {"runtime": "claude", "model": "opus", "effort": "high"},
             "verifier": {"runtime": "claude", "model": "opus", "effort": "xhigh"},
             "state": "ready", "writers": [], "rounds": 0, "added_at": earlier, "amended_at": earlier}));
+        let main_sha = git(&f.t.join("origin.git"), &["rev-parse", "refs/heads/main"]);
+        f.put(
+            "trunk",
+            "invented/widgets:main",
+            json!({"repository": "invented/widgets", "branch": "main", "tip": main_sha}),
+        );
         f
     }
     fn p(&self, rel: &str) -> String {
@@ -532,7 +560,9 @@ impl F {
             false => "refs/remotes/origin/main".to_owned(),
         };
         git(&other, &["checkout", "--quiet", "-B", "work", &from]);
-        std::fs::create_dir_all(other.join("src")).unwrap();
+        if let Some(parent) = other.join(file).parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
         std::fs::write(other.join(file), format!("{file} from elsewhere\n")).unwrap();
         git(&other, &["add", "-A"]);
         git(&other, &["commit", "--quiet", "-m", "from elsewhere"]);
@@ -597,6 +627,98 @@ impl F {
             .iter()
             .filter(|c| c.0 == "env" && c.1.iter().any(|a| a == "merge"));
         (gh.count(), own.count())
+    }
+    /// The number of `request_merge` actions applied.
+    fn merge_requests(&self) -> usize {
+        self.bodies("request_merge").len()
+    }
+    /// Simulates the train closing `merge_key` with `outcome` (and landing in `origin.git` +
+    /// applying `merge_unit` for `"ok"`).
+    fn finish_fake_train(&mut self, merge_key: &str, outcome: &str) {
+        let Some(m) = self.objects.get(&k("merge", merge_key)).cloned() else {
+            return;
+        };
+        if m["status"] == "closed" {
+            return;
+        }
+        self.merge_seq += 1;
+        let closed_at = stamp(SystemTime::now() + Duration::from_secs(self.merge_seq));
+        let head = m["head"].as_str().unwrap_or_default().to_owned();
+        if outcome == "ok" {
+            let origin = self.t.join("origin.git");
+            let main = git(&origin, &["rev-parse", "refs/heads/main"]);
+            let ancestor = forks::forking(|| {
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&origin)
+                    .args(["merge-base", "--is-ancestor", &main, &head])
+                    .status()
+            })
+            .unwrap()
+            .success();
+            let tree = if ancestor {
+                format!("{head}^{{tree}}")
+            } else {
+                let mt = forks::forking(|| {
+                    Command::new("git")
+                        .arg("-C")
+                        .arg(&origin)
+                        .args(["merge-tree", "--write-tree", &main, &head])
+                        .output()
+                })
+                .unwrap();
+                if !mt.status.success() {
+                    self.modify(
+                        "merge",
+                        merge_key,
+                        json!({"status": "closed", "outcome": "conflict", "closed_at": closed_at}),
+                    );
+                    return;
+                }
+                String::from_utf8(mt.stdout)
+                    .unwrap()
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .trim()
+                    .to_owned()
+            };
+            let commit = git(
+                &origin,
+                &[
+                    "commit-tree",
+                    &tree,
+                    "-p",
+                    &main,
+                    "-p",
+                    &head,
+                    "-m",
+                    "Merge pull request #7 from invented/unit/widgets-list",
+                ],
+            );
+            git(&origin, &["update-ref", "refs/heads/main", &commit]);
+            self.merged = Some((head, commit.clone()));
+            self.modify(
+                "merge",
+                merge_key,
+                json!({"status": "closed", "outcome": "landed", "merged_commit": commit, "closed_at": closed_at}),
+            );
+            if self.drop_after_validate {
+                self.set_unit(json!({"state": "dropped", "drop_reason": "an invented drop"}));
+            } else if let Some(delay) = self.train_unit_delay {
+                self.pending_unit_merge = Some((delay, commit));
+            } else {
+                self.set_unit(
+                    json!({"state": "merged", "merged_commit": commit, "ended_at": closed_at}),
+                );
+            }
+        } else {
+            self.modify(
+                "merge",
+                merge_key,
+                json!({"status": "closed", "outcome": outcome, "closed_at": closed_at}),
+            );
+        }
     }
     fn origin(&self, words: &[&str]) -> String {
         git(&self.t.join("origin.git"), words)
@@ -745,10 +867,38 @@ impl F {
             }
             "get" => {
                 let id = &input["id"];
-                let key = k(
-                    id["object_type"].as_str().unwrap(),
-                    id["native_key"].as_str().unwrap(),
-                );
+                let kind = id["object_type"].as_str().unwrap();
+                let native = id["native_key"].as_str().unwrap();
+                if kind == "merge"
+                    && let Some((rem, outcome)) = self.pending_train.get(native).copied()
+                {
+                    if rem == 0 {
+                        if outcome != "stay_open" {
+                            self.pending_train.remove(native);
+                            self.finish_fake_train(native, outcome);
+                        }
+                    } else {
+                        self.pending_train
+                            .insert(native.to_owned(), (rem - 1, outcome));
+                        if rem == 1 {
+                            self.modify("merge", native, json!({"status": "started"}));
+                        }
+                    }
+                }
+                if kind == "unit"
+                    && native == KEY
+                    && let Some((rem, commit)) = self.pending_unit_merge.clone()
+                {
+                    if rem == 0 {
+                        self.pending_unit_merge = None;
+                        self.set_unit(
+                            json!({"state": "merged", "merged_commit": commit, "ended_at": now()}),
+                        );
+                    } else if rem < usize::MAX {
+                        self.pending_unit_merge = Some((rem - 1, commit));
+                    }
+                }
+                let key = k(kind, native);
                 let Some(o) = self.objects.get(&key) else {
                     return reply(false, &json!({"status": "refused", "code": "unavailable"}));
                 };
@@ -794,21 +944,49 @@ impl F {
                     &json!({"status": "ok", "now": epoch, "result": {"basis": {"qualified": true}, "objects": found, "continuation": null}}),
                 )
             }
-            "search" if matches!(input["object_type"].as_str(), Some("run" | "finding")) => {
+            "search"
+                if matches!(
+                    input["object_type"].as_str(),
+                    Some("run" | "finding" | "trunk" | "review" | "merge")
+                ) =>
+            {
                 let kind = input["object_type"].as_str().unwrap();
-                let all = input["where"]["all"].as_array().unwrap();
-                let found: Vec<Value> = self.objects.iter().filter(|((t, _), v)| {
-                    t == kind && all.iter().all(|c| {
-                        if let Some(eq) = c.get("eq") {
-                            v[eq[0].as_str().unwrap()] == eq[1]
-                        } else {
-                            let ge = &c["ge"];
-                            v[ge[0].as_str().unwrap()].as_str() >= ge[1].as_str()
-                        }
+                let all = input["where"]["all"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let same = |a: &Value, b: &Value| {
+                    if a == b {
+                        return true;
+                    }
+                    // Compare object references by (object_type, native_key) across namespaces.
+                    a["object_type"].is_string()
+                        && a["object_type"] == b["object_type"]
+                        && a["native_key"] == b["native_key"]
+                };
+                let found: Vec<Value> = self
+                    .objects
+                    .iter()
+                    .filter(|((t, _), v)| {
+                        t == kind
+                            && all.iter().all(|c| {
+                                if let Some(eq) = c.get("eq") {
+                                    same(&v[eq[0].as_str().unwrap()], &eq[1])
+                                } else if let Some(inc) = c.get("in") {
+                                    let field = &v[inc[0].as_str().unwrap()];
+                                    inc[1]
+                                        .as_array()
+                                        .is_some_and(|arr| arr.iter().any(|x| same(field, x)))
+                                } else {
+                                    let ge = &c["ge"];
+                                    v[ge[0].as_str().unwrap()].as_str() >= ge[1].as_str()
+                                }
+                            })
                     })
-                }).map(|((_, key), v)| {
-                    json!({"id": oid(kind, key), "head": {"fields": Self::wrap(v)}})
-                }).collect();
+                    .map(|((_, key), v)| {
+                        json!({"id": oid(kind, key), "head": {"fields": Self::wrap(v)}})
+                    })
+                    .collect();
                 reply(
                     true,
                     &json!({"status": "ok", "now": epoch, "result": {"basis": {"qualified": true}, "objects": found, "continuation": null}}),
@@ -1128,7 +1306,9 @@ impl F {
                     failed.push("writer_cannot_review");
                 }
                 if failed.is_empty() {
-                    let mut set = json!({"status": "closed", "closed_at": now});
+                    self.merge_seq += 1;
+                    let closed = stamp(SystemTime::now() + Duration::from_secs(self.merge_seq));
+                    let mut set = json!({"status": "closed", "closed_at": closed});
                     for m in ["verdict", "report", "report_sha256", "account", "session"] {
                         set[m] = p.get(m).cloned().unwrap_or(Value::Null);
                     }
@@ -1191,6 +1371,95 @@ impl F {
                     (json!("running"), json!(now), p["role"].clone());
                 self.put("run", &key, r);
                 json!([{"change": "initial", "id": oid("run", &key)}])
+            }
+            "request_merge" => {
+                let tk = p["trunk"]["native_key"].as_str().unwrap_or_default();
+                let trunk = self.objects.get(&k("trunk", tk));
+                if trunk.is_none_or(|t| t["repository"] != p["repository"]) {
+                    failed.push("unknown_trunk");
+                }
+                let rk = p["review"]["native_key"].as_str().unwrap_or_default();
+                let rev = self.objects.get(&k("review", rk));
+                if rev.is_none_or(|r| {
+                    r["status"] != "closed"
+                        || r["verdict"] != "accept"
+                        || r["kind"] != "packet"
+                        || r["repository"] != p["repository"]
+                        || r["head"] != p["head"]
+                        || r["pull_request"] != p["pull_request"]
+                }) {
+                    failed.push("review_not_accepting");
+                }
+                let trunk_held = self.objects.iter().any(|((t, _), h)| {
+                    t == "hold"
+                        && h["status"] == "active"
+                        && h["subject"]["object_type"] == "trunk"
+                        && h["subject"]["native_key"] == tk
+                });
+                if trunk_held {
+                    failed.push("held");
+                }
+                if !p["unit"].is_null() && self.held(&u) {
+                    failed.push("unit_held");
+                }
+                let already_landed = self.objects.iter().any(|((t, _), m)| {
+                    t == "merge"
+                        && m["trunk"]["native_key"] == tk
+                        && m["pull_request"] == p["pull_request"]
+                        && m["head"] == p["head"]
+                        && m["outcome"] == "landed"
+                });
+                if already_landed {
+                    failed.push("already_landed");
+                }
+                if !p["unit"].is_null() {
+                    if (u["class"] == "contract" || u["class"] == "effect")
+                        && u["approved_head"] != p["head"]
+                    {
+                        failed.push("not_approved");
+                    }
+                    if rev.is_some_and(|r| r["started_at"].as_str() <= u["amended_at"].as_str()) {
+                        failed.push("head_not_reviewed");
+                    }
+                    if u["lane"] == "objective"
+                        && p["intent"]["native_key"] != u["intent"]["native_key"]
+                    {
+                        failed.push("unit_intent_required");
+                    }
+                    if u["state"] != "accepted" || u["head"] != p["head"] {
+                        failed.push("unit_not_accepted");
+                    }
+                }
+                let merge_open = self.objects.iter().any(|((t, _), m)| {
+                    t == "merge"
+                        && m["trunk"]["native_key"] == tk
+                        && m["pull_request"] == p["pull_request"]
+                        && matches!(m["status"].as_str(), Some("queued" | "started"))
+                });
+                if merge_open {
+                    failed.push("merge_open");
+                }
+                let key = Self::made_key(
+                    body["agent"].as_str().unwrap(),
+                    body["request_id"].as_str().unwrap(),
+                );
+                if failed.is_empty() {
+                    self.merge_seq += 1;
+                    let queued_at = stamp(SystemTime::now() + Duration::from_secs(self.merge_seq));
+                    let mut m = p.clone();
+                    m["status"] = json!("queued");
+                    m["outcome"] = json!("pending");
+                    m["queued_at"] = json!(queued_at);
+                    self.put("merge", &key, m);
+                    let mode = if self.train_queue.is_empty() {
+                        self.merge_mode
+                    } else {
+                        self.train_queue.remove(0)
+                    };
+                    self.pending_train
+                        .insert(key.clone(), (self.train_polls, mode));
+                }
+                json!([{"change": "initial", "id": oid("merge", &key)}])
             }
             "close_run" => {
                 let key = p["run"]["native_key"].as_str().unwrap().to_owned();
@@ -1495,6 +1764,7 @@ impl System for F {
             "systemctl" => {
                 let unit = args.last().unwrap();
                 let (success, stdout) = match args[0].as_str() {
+                    "start" => (!self.worker_not_started, vec![]),
                     "stop" => {
                         if let Some(pgid) = self.groups.get(unit) {
                             kill_group(*pgid);
@@ -3184,7 +3454,8 @@ fn r15_a_head_behind_main_is_updated_by_the_runs_own_merge() {
     );
     // The new head has no verdict: a round in a new session.
     assert!(f.launch(2).0.contains("--session-id"));
-    assert_eq!(f.merges(), (1, 1));
+    assert_eq!(f.merges(), (0, 1));
+    assert_eq!(f.merge_requests(), 1);
 }
 
 // spec: specs/ap/unit-run.md#R26
@@ -3207,8 +3478,9 @@ fn r26_a_conflict_with_main_stops_and_the_updates_are_bounded() {
     f.set_unit(json!({"state": "stopped"}));
     f.stopped("merge_conflict");
     assert_eq!(f.launches, 1);
-    // `main` moved under each look: five updates in one call, then `update_limit`.
+    // `main` moved under each look and the train closed `conflict`: five updates, then `update_limit`.
     let mut f = F::new();
+    f.merge_mode = "conflict";
     let mut steps = vec!["implement"];
     steps.extend(["acceptmain"; 6]);
     f.steps(&steps);
@@ -3219,7 +3491,7 @@ fn r26_a_conflict_with_main_stops_and_the_updates_are_bounded() {
         .iter()
         .map(|b| b["parameters"]["cause"].clone())
         .collect();
-    assert_eq!(causes, vec![json!("main_moved"); 6]);
+    assert_eq!(causes, vec![json!("merge_conflict"); 6]);
     // Each look after an update is the same verifier's, the round naming the merge.
     for n in 3..=7 {
         let (line, prompt) = f.launch(n);
@@ -3255,7 +3527,8 @@ fn r27_a_call_cut_between_its_merge_and_its_push_is_continued() {
     );
     // The merge the cut call left is pushed, not made again.
     assert_eq!(a["head"], left);
-    assert_eq!(f.merges(), (1, 1));
+    assert_eq!(f.merges(), (0, 1));
+    assert_eq!(f.merge_requests(), 1);
     // A merge commit of another message (one made by hand) is its author's to settle.
     let mut f = F::new();
     f.steps(&["implement", "repair", "nothing", "settle", "accept"]);
@@ -3285,7 +3558,8 @@ fn r27_a_call_cut_between_its_merge_and_its_push_is_continued() {
         line.contains("--resume") && prompt.ends_with(CONTINUE),
         "{line}"
     );
-    assert_eq!(f.merges(), (1, 0));
+    assert_eq!(f.merges(), (0, 0));
+    assert_eq!(f.merge_requests(), 1);
 }
 
 // spec: specs/ap/unit-run.md#R29
@@ -3874,39 +4148,39 @@ fn r30_a_plain_unit_is_merged_in_the_call_that_accepts_it() {
     );
     let report = std::fs::read(r["report"].as_str().unwrap()).unwrap();
     assert_eq!(r["report_sha256"], format!("{:x}", Sha256::digest(&report)));
-    // R31: validated, then the status on the head, then the merge pinned to the head, then applied.
-    let validate = f
-        .first(|c| c.0 == "ont" && c.1[1] == "validate" && c.2["action_type"] == "merge_unit")
+    // R31: `request_merge` applied as `dispatch`, `ap-merge.service` started, no `gh pr merge`,
+    // no `lead-review` status posted, and `ap unit run` never applies `merge_unit` itself.
+    let req_idx = f
+        .first(|c| c.0 == "ont" && c.1[1] == "apply" && c.2["action_type"] == "request_merge")
         .unwrap();
-    let posted = f.first(|c| c.0 == "gh" && c.1[1] == "--method").unwrap();
-    let merge = f.first(|c| c.0 == "gh" && c.1[1] == "merge").unwrap();
-    let applied = f
-        .first(|c| c.0 == "ont" && c.1[1] == "apply" && c.2["action_type"] == "merge_unit")
+    let start_svc = f
+        .first(|c| c.0 == "systemctl" && c.1 == ["start", "--no-block", "ap-merge.service"])
         .unwrap();
-    assert!(validate < posted && posted < merge && merge < applied);
+    assert!(req_idx < start_svc);
+    let req_body = &f.calls[req_idx].2;
     assert_eq!(
-        f.calls[validate].2["parameters"]["merged_commit"],
-        "0".repeat(40)
+        (
+            &req_body["agent"],
+            &req_body["session"],
+            &req_body["role"],
+            &req_body["parameters"]["unit"]["native_key"],
+            &req_body["parameters"]["intent"]["native_key"],
+            &req_body["parameters"]["head"],
+            &req_body["parameters"]["review"]["native_key"],
+        ),
+        (
+            &json!("ap-unit"),
+            &json!(format!("u-{KEY}")),
+            &json!("dispatch"),
+            &json!(KEY),
+            &json!("widgets"),
+            &json!(head),
+            &json!(key),
+        )
     );
-    assert_eq!(
-        f.calls[validate].2["request_id"],
-        f.calls[applied].2["request_id"]
-    );
-    assert_eq!(
-        f.calls[applied].2["parameters"]["intent"],
-        oid("intent", "widgets")
-    );
-    assert!(
-        f.calls[merge]
-            .1
-            .ends_with(&["--match-head-commit".into(), head.to_owned()])
-    );
-    let want = (
-        head.to_owned(),
-        "success".into(),
-        format!("review {key} accept"),
-    );
-    assert_eq!(f.statuses, [want]);
+    assert_eq!(f.merges(), (0, 0));
+    assert!(f.statuses.is_empty());
+    assert!(!f.actions().contains(&"merge_unit".to_owned()));
     // R32: the one worktree and the one branch.
     assert_eq!(
         a["cleanup"],
@@ -3954,26 +4228,49 @@ fn r30_a_contract_unit_waits_for_the_approval_of_the_lead() {
         (&json!("lead"), &json!("ap-1-approve"), &json!("lead-1"))
     );
     assert_eq!(body["expected"][0]["id"]["native_key"], "widgets");
-    // The merge by the next call.
+    // The merge by the next call, through the train.
     let (a, status) = f.ok();
     assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
-    assert_eq!(f.merges(), (1, 0));
+    assert_eq!(f.merges(), (0, 0));
+    assert_eq!(f.merge_requests(), 1);
 }
 
 // spec: specs/ap/unit-run.md#R30
 #[test]
 fn r30_a_call_cut_between_the_merge_and_merge_unit_merges_once() {
+    // External merge outside the train (no `landed` merge object in the store): `ap unit run`
+    // applies `merge_unit` with GitHub's merge commit and runs cleanup (Decision 7).
     let mut f = F::new();
-    f.merge_mode = "cut";
+    f.set_unit(json!({"class": "contract"}));
     f.steps(&["implement", "accept"]);
-    assert_eq!(f.refusal().status, 3);
-    (f.dead, f.merge_mode) = (false, "ok");
-    assert_eq!(f.unit()["state"], "accepted");
-    let (a, status) = f.ok();
-    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
-    assert_eq!(a["merged_commit"], json!(f.merged.as_ref().unwrap().1));
-    assert_eq!(a["cleanup"]["worktree"], "removed");
-    assert_eq!(f.merges(), (1, 0));
+    let (a, _) = f.ok();
+    let head = a["head"].as_str().unwrap().to_owned();
+    let r = json!({"request_id": "ap-ext", "head": head, "reason": "Read."});
+    f.decide("approve", "lead-1", r).unwrap();
+    let origin = f.t.join("origin.git");
+    let main = git(&origin, &["rev-parse", "refs/heads/main"]);
+    let ext_commit = git(
+        &origin,
+        &[
+            "commit-tree",
+            &format!("{head}^{{tree}}"),
+            "-p",
+            &main,
+            "-p",
+            &head,
+            "-m",
+            "External merge #7",
+        ],
+    );
+    git(&origin, &["update-ref", "refs/heads/main", &ext_commit]);
+    f.merged = Some((head.clone(), ext_commit.clone()));
+    let (b, status) = f.ok();
+    assert_eq!((b["state"].as_str(), status), (Some("merged"), 0), "{b}");
+    assert_eq!(b["merged_commit"], ext_commit);
+    assert_eq!(b["cleanup"]["worktree"], "removed");
+    assert_eq!(f.merge_requests(), 0);
+    assert_eq!(f.merges(), (0, 0));
+
     // Merged by hand on another head, or closed: nothing applied, the unit stays accepted.
     let mut f = F::new();
     f.set_unit(json!({"class": "contract"}));
@@ -3996,6 +4293,41 @@ fn r30_a_call_cut_between_the_merge_and_merge_unit_merges_once() {
     );
     assert_eq!(f.actions()[calls..], ["merge_unit"]);
     assert!(f.statuses.is_empty() && f.wt().exists());
+
+    // Decision (7): store holds a `landed` merge at `head` while the unit is still `accepted`
+    // (the train's `merge_unit` was refused): answers `refused merge_unconfirmed` and applies nothing.
+    let mut f = F::new();
+    f.set_unit(json!({"class": "contract"}));
+    f.steps(&["implement", "accept"]);
+    let (a, _) = f.ok();
+    let head = a["head"].as_str().unwrap().to_owned();
+    let commit = "e".repeat(40);
+    f.merged = Some((head.clone(), commit.clone()));
+    f.put(
+        "merge",
+        "m-landed-unmerged",
+        json!({
+            "trunk": oid("trunk", "invented/widgets:main"),
+            "repository": "invented/widgets",
+            "pull_request": 7,
+            "head": head,
+            "unit": oid("unit", KEY),
+            "status": "closed",
+            "outcome": "landed",
+            "merged_commit": commit,
+            "queued_at": now(),
+            "closed_at": now(),
+        }),
+    );
+    let calls = f.actions().len();
+    let (b, status) = f.ok();
+    assert_eq!(
+        (b["state"].as_str(), b["refused"].as_str(), status),
+        (Some("accepted"), Some("merge_unconfirmed"), 3),
+        "{b}"
+    );
+    assert_eq!(f.actions().len(), calls);
+    assert!(b.get("cleanup").is_none() && f.wt().exists());
 }
 
 // spec: specs/ap/unit-run.md#R30
@@ -4017,14 +4349,14 @@ fn r30_a_pull_request_moved_off_main_is_neither_merged_nor_recorded_merged() {
         (Some("accepted"), Some("pull_request_not_open"), 3),
         "{b}"
     );
-    assert!(f.statuses.is_empty() && f.merges() == (0, 0));
+    assert!(f.statuses.is_empty() && f.merges() == (0, 0) && f.merge_requests() == 0);
     assert_eq!(f.actions().len(), calls);
-    // A call cut after a merge the read shows made into another branch: nothing is recorded.
+    // A merge the read shows made into another branch: nothing is recorded.
     let mut f = F::new();
-    f.merge_mode = "cut";
+    f.set_unit(json!({"class": "contract"}));
     f.steps(&["implement", "accept"]);
-    assert_eq!(f.refusal().status, 3);
-    (f.dead, f.merge_mode) = (false, "ok");
+    let (a, _) = f.ok();
+    f.merged = Some((a["head"].as_str().unwrap().into(), "d".repeat(40)));
     f.base_ref = "release".into();
     let calls = f.actions().len();
     let (b, status) = f.ok();
@@ -4038,6 +4370,7 @@ fn r30_a_pull_request_moved_off_main_is_neither_merged_nor_recorded_merged() {
 }
 
 // spec: specs/ap/unit-run.md#R30
+// spec: specs/ap/unit-run.md#R31
 // spec: specs/ap/unit-run.md#R19
 #[test]
 fn r30_a_head_or_main_moved_under_an_accepted_unit() {
@@ -4062,12 +4395,38 @@ fn r30_a_head_or_main_moved_under_an_accepted_unit() {
         "head_moved"
     );
     assert!(f.launch(3).0.contains("--session-id"));
-    // `main` moved: reopened `main_moved`, updated, and the same verifier looks again.
+
+    // `main` moved under an accepted unit (no conflict): NO reopen and NO re-level; the train
+    // lands the machine merge directly (Objective, R30).
+    let mut f = F::new();
+    f.set_unit(json!({"class": "contract"}));
+    f.steps(&["implement", "accept"]);
+    let (a, _) = f.ok();
+    let head = a["head"].as_str().unwrap().to_owned();
+    let r = json!({"request_id": "ap-main", "head": head, "reason": "Read."});
+    f.decide("approve", "lead-1", r).unwrap();
+    f.push_from_elsewhere("main", "docs/other-main.md");
+    let (b, status) = f.ok();
+    assert_eq!(
+        (b["state"].as_str(), b["updates"].as_u64(), status),
+        (Some("merged"), Some(0), 0),
+        "{b}"
+    );
+    assert!(f.bodies("reopen_unit").is_empty());
+    assert_eq!(f.merge_requests(), 1);
+    assert_eq!(f.merges(), (0, 0));
+
+    // When the train closes `conflict`, the unit IS reopened and updated; if a hold is active,
+    // `reopen_unit` is refused `held` and the unit stays accepted.
     let mut f = F::new();
     f.set_unit(json!({"class": "contract"}));
     f.steps(&["implement", "accept", "accept"]);
     let (a, _) = f.ok();
+    let head = a["head"].as_str().unwrap().to_owned();
+    let r = json!({"request_id": "ap-conf", "head": head, "reason": "Read."});
+    f.decide("approve", "lead-1", r).unwrap();
     f.push_from_elsewhere("main", "src/main-moved.rs");
+    f.merge_mode = "conflict";
     let (b, _) = f.ok();
     assert_eq!(
         (b["state"].as_str(), b["updates"].as_u64()),
@@ -4076,20 +4435,35 @@ fn r30_a_head_or_main_moved_under_an_accepted_unit() {
     );
     assert_eq!(
         f.bodies("reopen_unit")[0]["parameters"]["cause"],
-        "main_moved"
+        "merge_conflict"
     );
     let (line, prompt) = f.launch(3);
     assert!(
         line.contains(&format!("--resume {}", f.session_of(2))),
         "{line}"
     );
-    let round = format!(
-        "Head judged before: {}\nWhat moved it: a merge of origin/main\n",
-        a["head"].as_str().unwrap()
-    );
+    let round = format!("Head judged before: {head}\nWhat moved it: a merge of origin/main\n");
     assert!(prompt.contains(&round), "{prompt}");
-    // `main` moved again and a hold on the unit: the reopen is refused, the unit stays accepted.
-    f.push_from_elsewhere("main", "src/main-moved-again.rs");
+
+    // A conflict on a held unit: `reopen_unit` is refused `held`, unit stays accepted.
+    let head2 = b["head"].as_str().unwrap().to_owned();
+    let r2 = json!({"request_id": "ap-conf-2", "head": head2, "reason": "Read."});
+    f.decide("approve", "lead-1", r2).unwrap();
+    f.put(
+        "merge",
+        "m-conflict-held",
+        json!({
+            "trunk": oid("trunk", "invented/widgets:main"),
+            "repository": "invented/widgets",
+            "pull_request": 7,
+            "head": head2,
+            "unit": oid("unit", KEY),
+            "status": "closed",
+            "outcome": "conflict",
+            "queued_at": now(),
+            "closed_at": now(),
+        }),
+    );
     f.put(
         "hold",
         "h1",
@@ -4104,51 +4478,119 @@ fn r30_a_head_or_main_moved_under_an_accepted_unit() {
 
 // spec: specs/ap/unit-run.md#R31
 // spec: specs/ap/unit-run.md#R22
+// spec: specs/ap/merge.md#R15
 #[test]
 fn r31_a_merge_refused_at_the_validate_or_not_made() {
-    // A hold set after the approval: refused at the validate, nothing posted or merged.
+    // A hold on the intent (or unit) set after approval: no `request_merge` called, unit stays accepted.
+    for subject in [oid("intent", "widgets"), oid("unit", KEY)] {
+        let mut f = F::new();
+        f.set_unit(json!({"class": "contract"}));
+        f.steps(&["implement", "accept"]);
+        let (a, _) = f.ok();
+        let r = json!({"request_id": "ap-2", "head": a["head"], "reason": "Read."});
+        f.decide("approve", "lead-1", r).unwrap();
+        f.put(
+            "hold",
+            "h1",
+            json!({"status": "active", "effect": "no merge", "subject": subject}),
+        );
+        let (b, status) = f.ok();
+        assert_eq!(
+            (b["state"].as_str(), b["refused"].as_str(), status),
+            (Some("accepted"), Some("held"), 3),
+            "{b}"
+        );
+        assert!(f.statuses.is_empty() && f.merges() == (0, 0) && f.merge_requests() == 0);
+        assert!(!f.actions().contains(&"merge_unit".to_owned()));
+    }
+
+    // A hold on the trunk: `request_merge` refused `held`, unit stays accepted.
     let mut f = F::new();
-    f.set_unit(json!({"class": "contract"}));
-    f.steps(&["implement", "accept"]);
-    let (a, _) = f.ok();
-    let r = json!({"request_id": "ap-2", "head": a["head"], "reason": "Read."});
-    f.decide("approve", "lead-1", r).unwrap();
     f.put(
         "hold",
-        "h1",
-        json!({"status": "active", "effect": "no merge", "subject": oid("intent", "widgets")}),
+        "h-trunk",
+        json!({"status": "active", "effect": "no merge", "subject": oid("trunk", "invented/widgets:main")}),
     );
-    let (b, status) = f.ok();
-    assert_eq!(
-        (b["state"].as_str(), b["refused"].as_str(), status),
-        (Some("accepted"), Some("held"), 3)
-    );
-    assert!(f.statuses.is_empty() && f.merges() == (0, 0));
-    assert!(!f.actions().contains(&"merge_unit".to_owned()));
-    // A merge that failed: `lead-review` posted again as `failure`; the next call merges.
-    let mut f = F::new();
-    f.merge_mode = "fail";
     f.steps(&["implement", "accept"]);
     let (a, status) = f.ok();
     assert_eq!(
         (a["state"].as_str(), a["refused"].as_str(), status),
-        (Some("accepted"), Some("merge_failed"), 3)
+        (Some("accepted"), Some("held"), 3),
+        "{a}"
     );
-    let states: Vec<&str> = f.statuses.iter().map(|s| s.1.as_str()).collect();
-    assert_eq!(states, ["success", "failure"]);
-    assert!(f.statuses.iter().all(|s| json!(s.0) == a["head"]));
-    f.merge_mode = "ok";
-    assert_eq!(f.ok().0["state"], "merged");
-    // A merge not confirmed: the unit stays accepted, no failure posted.
-    let mut f = F::new();
-    f.merge_mode = "unconfirmed";
-    f.steps(&["implement", "accept"]);
-    let (a, status) = f.ok();
-    assert_eq!(
-        (a["refused"].as_str(), status),
-        (Some("merge_unconfirmed"), 3)
-    );
-    assert_eq!(f.statuses.len(), 1);
+    assert!(f.statuses.is_empty() && f.merges() == (0, 0));
+
+    // Non-landed closed outcomes leave the unit accepted with `refused merge_<outcome>`
+    // (`merge_failed` for `failed` and `withdrawn`), and a repeat call requests nothing (Decision 1, 2, 6).
+    for (outcome, expected) in [
+        ("check_failed", "merge_check_failed"),
+        ("needs_approval", "merge_needs_approval"),
+        ("review_missing", "merge_review_missing"),
+        ("held", "merge_held"),
+        ("failed", "merge_failed"),
+        ("withdrawn", "merge_failed"),
+    ] {
+        let mut f = F::new();
+        f.merge_mode = outcome;
+        f.steps(&["implement", "accept"]);
+        let (a, status) = f.ok();
+        assert_eq!(
+            (a["state"].as_str(), a["refused"].as_str(), status),
+            (Some("accepted"), Some(expected), 3),
+            "{outcome}: {a}"
+        );
+        assert_eq!(f.merge_requests(), 1, "{outcome}");
+        assert!(f.statuses.is_empty() && f.merges() == (0, 0), "{outcome}");
+        assert!(a.get("detail").is_none(), "{outcome}: {a}");
+
+        // Repeat call (as `ap work` runs every pass): same refusal, ZERO new `request_merge`.
+        let (b, status) = f.ok();
+        assert_eq!(
+            (b["state"].as_str(), b["refused"].as_str(), status),
+            (Some("accepted"), Some(expected), 3),
+            "{outcome} repeat: {b}"
+        );
+        assert_eq!(
+            f.merge_requests(),
+            1,
+            "{outcome} repeat must not re-request"
+        );
+
+        // Recovery via `ap merge approve` (for `needs_approval`) or Lead's `ap merge request`
+        // (for `check_failed`): a new queued merge at the same head is waited on and lands.
+        if matches!(outcome, "needs_approval" | "check_failed") {
+            let head = a["head"].as_str().unwrap().to_owned();
+            f.merge_seq += 1;
+            let q = stamp(SystemTime::now() + Duration::from_secs(f.merge_seq));
+            let key = format!("m-lead-{outcome}");
+            f.put(
+                "merge",
+                &key,
+                json!({
+                    "trunk": oid("trunk", "invented/widgets:main"),
+                    "repository": "invented/widgets",
+                    "pull_request": 7,
+                    "head": head,
+                    "unit": oid("unit", KEY),
+                    "status": "queued",
+                    "outcome": "pending",
+                    "queued_at": q,
+                }),
+            );
+            f.pending_train.insert(key, (1, "ok"));
+            let (c, status) = f.ok();
+            assert_eq!(
+                (c["state"].as_str(), status),
+                (Some("merged"), 0),
+                "{outcome} recovery: {c}"
+            );
+            assert_eq!(
+                f.merge_requests(),
+                1,
+                "{outcome} recovery waited without re-requesting"
+            );
+        }
+    }
 }
 
 // spec: specs/ap/unit-run.md#R35
@@ -4161,10 +4603,9 @@ fn r35_a_drop_between_the_validate_and_merge_unit() {
     let (a, status) = f.ok();
     assert_eq!(
         (a["state"].as_str(), a["refused"].as_str(), status),
-        (Some("dropped"), Some("unit_not_accepted"), 3),
+        (Some("dropped"), Some("merge_unconfirmed"), 3),
         "{a}"
     );
-    assert_eq!(a["merged_commit"], json!(f.merged.as_ref().unwrap().1));
     assert!(a.get("cleanup").is_none() && f.wt().exists());
     // The next call does the cleanup of the dropped unit: its branch is in `main`.
     f.drop_after_validate = false;
@@ -4853,127 +5294,163 @@ fn r22_a_failed_gh_call_of_a_running_unit_keeps_its_reply_redacted_in_the_stop()
 }
 
 // spec: specs/ap/unit-run.md#R31
-// spec: specs/ap/unit-run.md#R30
+// spec: specs/ap/merge.md#R15
 #[test]
-fn r31_a_merge_refused_because_main_moved_is_reopened_main_moved() {
-    let gh = |f: &F| -> Vec<String> {
-        let calls = f.calls.iter().filter(|c| c.0 == "gh");
-        calls.map(|c| c.1[..2].join(" ")).collect()
-    };
-    let states = |f: &F| -> Vec<String> { f.statuses.iter().map(|s| s.1.clone()).collect() };
-    let causes = |f: &F| -> Vec<Value> {
-        let bodies = f.bodies("reopen_unit");
-        bodies
-            .iter()
-            .map(|b| b["parameters"]["cause"].clone())
-            .collect()
-    };
-    // `main` moves between the base and the merge: reopened `main_moved`, updated, the accept
-    // carried, merged in the same call; no `failure`, no read of the head's statuses.
+fn r31_base_moved_retries_once_on_next_call_then_refuses_without_requesting() {
+    // First `base_moved`: Call 1 refuses `merge_base_moved`; Call 2 makes one new request and lands.
     let mut f = F::new();
-    f.merge_mode = "main_moves";
-    f.steps(&["implement", "accept"]);
-    let (a, status) = f.ok();
-    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
-    assert_eq!(
-        (a["updates"].as_u64(), a["rounds"].as_u64()),
-        (Some(1), Some(1)),
-        "{a}"
-    );
-    assert_eq!(a["carried"]["from"], a["reviews"][0]["key"], "{a}");
-    assert_eq!(causes(&f), [json!("main_moved")]);
-    assert_eq!(states(&f), ["success", "success"]);
-    assert_eq!(f.merges(), (2, 1));
-    assert!(
-        !gh(&f).iter().any(|c| c.ends_with("/status")),
-        "{:?}",
-        gh(&f)
-    );
-    // A contract unit the Lead approved: updated, then it waits for `approve` on its new head.
-    let mut f = F::new();
-    f.set_unit(json!({"class": "contract"}));
-    f.steps(&["implement", "accept"]);
-    let (a, _) = f.ok();
-    assert_eq!(a["waits_for"], "approve", "{a}");
-    let r = json!({"request_id": "ap-1", "head": a["head"], "reason": "Read the diff."});
-    f.decide("approve", "lead-1", r).unwrap();
-    f.merge_mode = "main_moves";
-    let merges = f.merges().0;
-    let (b, status) = f.ok();
-    assert_eq!(
-        (b["state"].as_str(), b["waits_for"].as_str(), status),
-        (Some("accepted"), Some("approve"), 0),
-        "{b}"
-    );
-    assert_eq!(b["updates"].as_u64(), Some(1), "{b}");
-    assert!(b.get("refused").is_none(), "{b}");
-    assert_ne!(b["head"], a["head"], "{b}");
-    assert!(!states(&f).iter().any(|s| s == "failure"));
-    assert_eq!(f.merges().0 - merges, 1);
-    assert_eq!(causes(&f), [json!("main_moved")]);
-}
-
-// spec: specs/ap/unit-run.md#R31
-#[test]
-fn r31_a_merge_refused_for_a_status_not_yet_taken_is_tried_once_more() {
-    let gh = |f: &F| -> Vec<String> {
-        let calls = f.calls.iter().filter(|c| c.0 == "gh");
-        calls.map(|c| c.1[..2].join(" ")).collect()
-    };
-    // The first merge fails, the head's `lead-review` reads `success`: once more, and it merges.
-    let mut f = F::new();
-    f.merge_mode = "fail_once";
-    f.steps(&["implement", "accept"]);
-    let (a, status) = f.ok();
-    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
-    assert_eq!(f.merges().0, 2);
-    let states: Vec<&str> = f.statuses.iter().map(|s| s.1.as_str()).collect();
-    assert_eq!(states, ["success"]);
-    let calls = gh(&f);
-    let first = calls.iter().position(|c| c == "pr merge").unwrap();
-    let read = calls.iter().position(|c| c.ends_with("/status")).unwrap();
-    assert_eq!(
-        calls[first..=first + 4]
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>(),
-        ["pr merge", "pr view", &calls[read], "pr merge", "pr view"]
-    );
-    assert!(calls[read].ends_with(&format!("{}/status", a["head"].as_str().unwrap())));
-    // Both fail: the reply, redacted, beside `refused`, and `failure` posted after the second.
-    let mut f = F::new();
-    f.merge_mode = "fail";
-    f.gh_says = LEAKY;
+    f.train_queue = vec!["base_moved", "ok"];
     f.steps(&["implement", "accept"]);
     let (a, status) = f.ok();
     assert_eq!(
         (a["state"].as_str(), a["refused"].as_str(), status),
-        (Some("accepted"), Some("merge_failed"), 3)
+        (Some("accepted"), Some("merge_base_moved"), 3),
+        "{a}"
     );
-    redacted(a["detail"].as_str().unwrap());
-    assert_eq!(f.merges().0, 2);
-    let states: Vec<&str> = f.statuses.iter().map(|s| s.1.as_str()).collect();
-    assert_eq!(states, ["success", "failure"]);
-    let calls = gh(&f);
-    let last_merge = calls.iter().rposition(|c| c == "pr merge").unwrap();
-    let failure = calls.iter().rposition(|c| c == "api --method").unwrap();
-    assert!(last_merge < failure);
-    // A head whose `lead-review` does not read `success`: no second merge.
+    assert_eq!(f.merge_requests(), 1);
+    let (b, status) = f.ok();
+    assert_eq!((b["state"].as_str(), status), (Some("merged"), 0), "{b}");
+    assert_eq!(f.merge_requests(), 2);
+
+    // Second `base_moved` at the same head: Call 2 retries once and gets `merge_base_moved`;
+    // Call 3 counts two `base_moved` merges in the store and refuses without requesting (Decision 2, 6).
+    for outcome in ["base_moved", "head_moved"] {
+        let mut f = F::new();
+        f.train_queue = vec![outcome, outcome, "ok"];
+        f.steps(&["implement", "accept"]);
+        let (a, status) = f.ok();
+        assert_eq!(
+            (a["state"].as_str(), a["refused"].as_str(), status),
+            (Some("accepted"), Some("merge_base_moved"), 3),
+            "{outcome} call 1: {a}"
+        );
+        assert_eq!(f.merge_requests(), 1);
+        let (b, status) = f.ok();
+        assert_eq!(
+            (b["state"].as_str(), b["refused"].as_str(), status),
+            (Some("accepted"), Some("merge_base_moved"), 3),
+            "{outcome} call 2: {b}"
+        );
+        assert_eq!(f.merge_requests(), 2);
+        let (c, status) = f.ok();
+        assert_eq!(
+            (c["state"].as_str(), c["refused"].as_str(), status),
+            (Some("accepted"), Some("merge_base_moved"), 3),
+            "{outcome} call 3: {c}"
+        );
+        assert_eq!(
+            f.merge_requests(),
+            2,
+            "{outcome} call 3 must not request a third time"
+        );
+    }
+}
+
+// spec: specs/ap/unit-run.md#R31
+// spec: specs/ap/merge.md#R15
+#[test]
+fn r31_wait_polls_open_merge_respects_timeout_worker_not_started_and_landed_wait() {
+    let thirty = Duration::from_secs(30);
+
+    // `worker: not_started` is waited on like any other, polling every 30 s until `landed`.
     let mut f = F::new();
-    f.merge_mode = "fail";
-    f.lead_review = Some("pending");
+    f.worker_not_started = true;
+    f.train_polls = 2;
     f.steps(&["implement", "accept"]);
-    let (a, _) = f.ok();
-    assert_eq!(a["refused"], "merge_failed", "{a}");
-    assert_eq!(f.merges().0, 1);
-    assert!(a["detail"].is_string());
-    // A refusal that no `gh` reply caused has no `detail`.
+    let (a, status) = f.ok();
+    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
+    assert_eq!(f.merge_requests(), 1);
+    let poll_count = f.pauses.iter().filter(|d| **d == thirty).count();
+    assert_eq!(poll_count, 2, "{:?}", f.pauses);
+
+    // A later call that finds an already-`queued` or `started` merge waits on it and requests nothing.
+    for open_status in ["queued", "started"] {
+        let mut f = F::new();
+        f.set_unit(json!({"class": "contract"}));
+        f.steps(&["implement", "accept"]);
+        let (a, _) = f.ok();
+        let head = a["head"].as_str().unwrap().to_owned();
+        let r = json!({"request_id": "ap-open", "head": head, "reason": "Read."});
+        f.decide("approve", "lead-1", r).unwrap();
+        let key = format!("m-already-{open_status}");
+        f.put(
+            "merge",
+            &key,
+            json!({
+                "trunk": oid("trunk", "invented/widgets:main"),
+                "repository": "invented/widgets",
+                "pull_request": 7,
+                "head": head,
+                "unit": oid("unit", KEY),
+                "status": open_status,
+                "outcome": "pending",
+                "queued_at": now(),
+            }),
+        );
+        f.pending_train.insert(key, (1, "ok"));
+        let (b, status) = f.ok();
+        assert_eq!(
+            (b["state"].as_str(), status),
+            (Some("merged"), 0),
+            "{open_status}: {b}"
+        );
+        assert_eq!(
+            f.merge_requests(),
+            0,
+            "{open_status} must not call request_merge"
+        );
+    }
+
+    // Overall wait bound: `merge.check_minutes` + 30 minutes, polling every 30 s; at the bound
+    // `refused merge_unconfirmed` and R5's lock is released.
     let mut f = F::new();
-    f.merge_mode = "unconfirmed";
+    f.policy(json!({"merge": {"check_minutes": 1}}));
+    f.merge_mode = "stay_open";
     f.steps(&["implement", "accept"]);
-    let (a, _) = f.ok();
-    assert_eq!(a["refused"], "merge_unconfirmed", "{a}");
-    assert!(a.get("detail").is_none(), "{a}");
+    let (a, status) = f.ok();
+    assert_eq!(
+        (a["state"].as_str(), a["refused"].as_str(), status),
+        (Some("accepted"), Some("merge_unconfirmed"), 3),
+        "{a}"
+    );
+    let waited: Duration = f.pauses.iter().filter(|d| **d == thirty).copied().sum();
+    assert_eq!(waited, Duration::from_secs(31 * 60));
+    // Lock released: a later call takes the lock and sees the open merge without re-requesting.
+    let m_key = f
+        .objects
+        .keys()
+        .find(|(t, _)| t == "merge")
+        .unwrap()
+        .1
+        .clone();
+    f.pending_train.insert(m_key, (0, "ok"));
+    let (b, status) = f.ok();
+    assert_eq!((b["state"].as_str(), status), (Some("merged"), 0), "{b}");
+    assert_eq!(f.merge_requests(), 1);
+
+    // `landed` wait: train applies `merge_unit` after 2 polls (within 5 min) -> `merged`.
+    let mut f = F::new();
+    f.train_unit_delay = Some(2);
+    f.steps(&["implement", "accept"]);
+    let (a, status) = f.ok();
+    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
+    assert_eq!(f.pauses.iter().filter(|d| **d == thirty).count(), 2);
+    assert!(!f.actions().contains(&"merge_unit".to_owned()));
+
+    // `landed` wait: train's `merge_unit` never arrives within 5 min -> `refused merge_unconfirmed`,
+    // unit stays `accepted`, `ap unit run` never applies `merge_unit`.
+    let mut f = F::new();
+    f.train_unit_delay = Some(usize::MAX);
+    f.steps(&["implement", "accept"]);
+    let (a, status) = f.ok();
+    assert_eq!(
+        (a["state"].as_str(), a["refused"].as_str(), status),
+        (Some("accepted"), Some("merge_unconfirmed"), 3),
+        "{a}"
+    );
+    let waited: Duration = f.pauses.iter().filter(|d| **d == thirty).copied().sum();
+    assert_eq!(waited, Duration::from_secs(5 * 60));
+    assert!(!f.actions().contains(&"merge_unit".to_owned()));
 }
 
 // spec: specs/ap/unit-run.md#R8
@@ -5020,10 +5497,14 @@ impl F {
 // spec: specs/ap/unit-run.md#R25
 #[test]
 fn an_update_outside_the_write_set_keeps_the_accept() {
-    // `main` moves outside the write set while the verifier looks: the update's head is checked and
-    // the accept carried to it, with no second verifier stage.
+    // `main` moves outside the write set while the verifier looks, and the unit is reopened for an
+    // update: the update's head is checked and the accept carried to it, with no second verifier stage.
     let mut f = F::new();
+    f.set_unit(json!({"class": "contract"}));
     f.steps(&["implement", "acceptoutside"]);
+    let (first_ans, _) = f.ok();
+    assert_eq!(first_ans["waits_for"], "approve", "{first_ans}");
+    f.set_unit(json!({"state": "running"}));
     let (a, status) = f.ok();
     assert_eq!(
         (
@@ -5032,7 +5513,7 @@ fn an_update_outside_the_write_set_keeps_the_accept() {
             a["rounds"].as_u64(),
             status
         ),
-        (Some("merged"), Some(1), Some(1), 0),
+        (Some("accepted"), Some(1), Some(1), 0),
         "{a}"
     );
     assert_eq!(f.launches, 2, "no verifier stage after the update");
@@ -5084,11 +5565,12 @@ fn an_update_outside_the_write_set_keeps_the_accept() {
     ] {
         assert!(text.contains(part), "{part}: {text}");
     }
-    assert_eq!(f.merges(), (1, 1));
+    assert_eq!(f.merges(), (0, 1));
 
     // A carry the store refuses stops nothing: the head goes to a verifier round instead.
     let mut f = F::new();
     f.refuse = Some(("carry_review", "head_unchanged"));
+    f.train_queue = vec!["conflict", "ok"];
     f.steps(&["implement", "acceptoutside", "accept"]);
     let (a, _) = f.ok();
     assert_eq!(
@@ -5112,6 +5594,7 @@ fn an_update_outside_the_write_set_keeps_the_accept() {
     f.steps(&["implement", "acceptoutside", "accept"]);
     let (a, _) = f.ok();
     assert_eq!(a["waits_for"], "approve", "{a}");
+    f.set_unit(json!({"state": "running"}));
     let (b, _) = f.ok();
     assert_eq!(
         (
@@ -5124,6 +5607,7 @@ fn an_update_outside_the_write_set_keeps_the_accept() {
     );
     assert_eq!(b["carried"]["from"], a["reviews"][0]["key"], "{b}");
     f.push_from_elsewhere("main", "notes-main.md");
+    f.set_unit(json!({"state": "running"}));
     let (c, _) = f.ok();
     assert_eq!(
         (
@@ -5159,6 +5643,7 @@ fn an_update_inside_the_write_set_goes_to_the_verifier() {
     f.set_unit(json!({"class": "contract"}));
     f.steps(&["implement", "acceptmain", "accept"]);
     f.ok();
+    f.set_unit(json!({"state": "running"}));
     let (b, _) = f.ok();
     assert_eq!(
         (
@@ -5180,6 +5665,7 @@ fn an_update_inside_the_write_set_goes_to_the_verifier() {
     // The path is matched against the unit's own write set, not a fixed tree.
     let mut f = F::new();
     f.set_unit(json!({"write_set": ["src/**", "docs/**"]}));
+    f.train_queue = vec!["conflict", "ok"];
     f.steps(&["implement", "acceptoutside", "accept"]);
     let (a, _) = f.ok();
     assert_eq!(
@@ -6024,7 +6510,7 @@ fn link_to(link: &Path, to: &Path) {
     let _ = std::fs::remove_file(link);
     std::os::unix::fs::symlink(to, link).unwrap();
 }
-/// A contract unit accepted, its worktree in place and `main` moved: the next call updates the branch.
+/// A contract unit accepted, its worktree in place, `main` moved and reopened: the next call updates the branch.
 fn accepted_and_moved() -> F {
     let mut f = F::new();
     f.set_unit(json!({"class": "contract"}));
@@ -6032,6 +6518,7 @@ fn accepted_and_moved() -> F {
     let (a, _) = f.ok();
     assert_eq!(a["waits_for"], "approve", "{a}");
     f.push_from_elsewhere("main", "src/main-moved.rs");
+    f.set_unit(json!({"state": "running"}));
     f
 }
 /// The calls of `git` and `env` made after the `from`-th whose words hold `word` exactly.
@@ -6513,15 +7000,9 @@ fn r41_an_author_of_a_repository_without_a_stage_token_keeps_the_hosts_login() {
             let show = author.then(|| json!(["~/.config/gh"]));
             assert_eq!(records[i]["limits"].get("show").cloned(), show, "{n}");
         }
-        // R42: the base's one call, word for word, and no signature.
-        let (key, _) = by_round(&f).pop().unwrap();
-        let head = a["head"].as_str().unwrap();
-        let description = format!("review {key} accept");
-        assert_eq!(
-            status_calls(&f),
-            [status_words(head, "success", &description)]
-        );
-        assert_eq!(f.status_headers, [None]);
+        // Decision (4): `ap unit run` posts no `lead-review` status (the train posts it).
+        assert!(status_calls(&f).is_empty());
+        assert!(f.status_headers.is_empty());
         assert!(!f.calls.iter().any(|c| c.0 == "sh" && c.1[1] == SIGN));
     }
 }
@@ -6622,20 +7103,40 @@ fn r41_a_stage_token_that_cannot_be_read_or_has_another_form_stops_before_any_la
 }
 
 // spec: specs/ap/unit-run.md#R42
+// spec: specs/ap/unit-run.md#R42
 // spec: specs/ap/unit-run.md#R31
 #[test]
 fn r42_the_status_is_posted_as_the_leads_app_with_a_fresh_installation_token() {
+    // Decision (4): `ap unit run` itself posts NO `lead-review` status (the merge train posts it).
     let mut f = F::new();
     let token = "github_pat_InventedStageToken04";
     f.token(token);
-    let wall = SystemTime::now();
-    f.wall = Some(wall);
     f.steps(&["implement", "accept"]);
     let (a, _) = f.ok();
     assert_eq!(a["state"], "merged", "{a}");
+    assert!(f.statuses.is_empty());
+    assert!(
+        !f.calls
+            .iter()
+            .any(|c| c.0 == "sh" && c.1.get(1).map(String::as_str) == Some(SIGN))
+    );
+
+    // `review::post` (used by `ap unit reject` here and by the merge train) signs as the Lead's
+    // App with a fresh installation token.
+    let mut f = F::new();
+    f.token(token);
+    f.set_unit(json!({"class": "contract"}));
+    f.steps(&["implement", "accept"]);
+    let (a, _) = f.ok();
+    let head = a["head"].as_str().unwrap().to_owned();
+    let wall = SystemTime::now();
+    f.wall = Some(wall);
+    let r = json!({"request_id": "rj-app-steps", "reason": "Read the diff."});
+    let rej = f.decide("reject", "lead-1", r).unwrap();
+    assert_eq!(rej["lead_review"], "failure", "{rej}");
     let w = wall.duration_since(UNIX_EPOCH).unwrap().as_secs();
     let at = f.first(|c| c.0 == "sh" && c.1[1] == SIGN).unwrap();
-    let calls = &f.calls[at..at + 5];
+    let calls = &f.calls[at..at + 4];
     // (b) The signature: the fixed script, the input and the key's path as arguments, no input.
     let b = &calls[0];
     assert_eq!(b.1.len(), 5, "{b:?}");
@@ -6683,16 +7184,12 @@ fn r42_the_status_is_posted_as_the_leads_app_with_a_fresh_installation_token() {
         json!({"repositories": ["widgets"], "permissions": {"statuses": "write"}})
     );
     // (e) The status call of before, with the installation token's header after `api`.
-    let (key, _) = f.packets().pop().unwrap();
-    let head = a["head"].as_str().unwrap();
-    let mut words = status_words(head, "success", &format!("review {key} accept"));
+    let mut words = status_words(&head, "failure", "rejected by the Lead");
     let header = format!("Authorization: Bearer {INSTALLATION_TOKEN}");
     words.splice(1..1, ["-H".to_owned(), header.clone()]);
     assert_eq!((calls[3].0.as_str(), &calls[3].1), ("gh", &words));
     assert_eq!(f.status_headers, [Some(header)]);
     assert!(!calls[3].1.iter().any(|w| w.contains(jwt)));
-    // Then the merge pinned to the head.
-    assert_eq!(calls[4].1[..2], ["pr", "merge"].map(str::to_owned));
     // The JWT and the installation token are words of (c) to (e) alone, and nowhere else.
     let with = |t: &str| {
         let calls = f.calls.iter();
@@ -6702,39 +7199,29 @@ fn r42_the_status_is_posted_as_the_leads_app_with_a_fresh_installation_token() {
     };
     assert_eq!((with(jwt), with(INSTALLATION_TOKEN)), (2, 1));
     for secret in [jwt, INSTALLATION_TOKEN, token, signature] {
-        nowhere(&f, &a, secret);
+        nowhere(&f, &rej, secret);
     }
-    // A failure at each step: `status_failed`, nothing called or merged after it.
+    // A failure at each step: `not_posted`, nothing called after it.
     let steps = [
-        ("openssl", "sh", Some("invented: unable to load key")),
-        ("openssl-missing", "sh", Some("")),
-        ("installation", "/installation", None),
-        (
-            "installation-missing",
-            "/installation",
-            Some("installation"),
-        ),
-        ("access_tokens", "/access_tokens", None),
-        (
-            "access_tokens-missing",
-            "/access_tokens",
-            Some("access_tokens"),
-        ),
-        ("status", "/statuses/", None),
+        ("openssl", "sh"),
+        ("openssl-missing", "sh"),
+        ("installation", "/installation"),
+        ("installation-missing", "/installation"),
+        ("access_tokens", "/access_tokens"),
+        ("access_tokens-missing", "/access_tokens"),
+        ("status", "/statuses/"),
     ];
-    for (step, call, detail) in steps {
+    for (step, call) in steps {
         let mut f = F::new();
         f.token(token);
+        f.set_unit(json!({"class": "contract"}));
+        f.steps(&["implement", "accept"]);
+        let _ = f.ok();
         f.gh_says = LEAKY;
         f.app_fails = Some(step);
-        f.steps(&["implement", "accept"]);
-        let (a, status) = f.ok();
-        assert_eq!(
-            (a["state"].as_str(), a["refused"].as_str(), status),
-            (Some("accepted"), Some("status_failed"), 3),
-            "{step}: {a}"
-        );
-        assert_eq!(f.merges(), (0, 0), "{step}");
+        let r = json!({"request_id": format!("rj-{step}"), "reason": "Read."});
+        let rej = f.decide("reject", "lead-1", r).unwrap();
+        assert_eq!(rej["lead_review"], "not_posted", "{step}: {rej}");
         assert!(f.statuses.is_empty(), "{step}");
         let failed = f.calls.iter().rposition(|c| match call {
             "sh" => c.0 == "sh" && c.1[1] == SIGN,
@@ -6747,12 +7234,7 @@ fn r42_the_status_is_posted_as_the_leads_app_with_a_fresh_installation_token() {
             "{step}: {:?}",
             later.collect::<Vec<_>>()
         );
-        let said = a["detail"].as_str().unwrap();
-        match detail {
-            Some(d) => assert_eq!(said, d, "{step}"),
-            None => redacted(said),
-        }
-        nowhere(&f, &a, token);
+        nowhere(&f, &rej, token);
     }
 }
 
@@ -6896,6 +7378,7 @@ fn r19_each_verifier_round_reads_the_description_the_run_copied_before_it() {
     f.set_unit(json!({"class": "contract"}));
     f.steps(&["implement", "acceptmain", "accept"]);
     f.ok();
+    f.set_unit(json!({"state": "running"}));
     f.ok();
     let (_, prompt) = f.launch(3);
     assert!(prompt.contains("## The round"), "{prompt}");
@@ -6974,7 +7457,10 @@ fn r43_the_report_of_each_closed_round_is_posted_as_one_comment() {
     assert!(f.comments.is_empty());
     // A carried accept: the one verifier round's comment alone.
     let mut f = F::new();
+    f.set_unit(json!({"class": "contract"}));
     f.steps(&["implement", "acceptoutside"]);
+    f.ok();
+    f.set_unit(json!({"state": "running"}));
     let (a, _) = f.ok();
     assert!(a["carried"].is_object(), "{a}");
     let judged: Vec<String> = (f.packets().into_iter())
@@ -7149,6 +7635,7 @@ fn r45_a_second_look_after_one_on_the_pc_starts_a_fresh_session() {
                 }
             }
         }
+        f.set_unit(json!({"state": "running"}));
         f.ok();
     };
     // Baseline: the earlier look ran here, so the second look resumes its session.
@@ -7266,13 +7753,14 @@ fn r47_policy_approval_merges_an_unguarded_contract_unit_in_the_call_that_accept
     assert!(!actions.contains(&"approve_unit".to_owned()), "{actions:?}");
     let at = |name: &str| actions.iter().position(|a| a == name).unwrap();
     assert!(at("accept_unit") < at("approve_unit_by_policy"));
-    assert!(at("approve_unit_by_policy") < at("merge_unit"));
+    assert!(at("approve_unit_by_policy") < at("request_merge"));
     let body = f.bodies("approve_unit_by_policy")[0].clone();
     assert_eq!(
         (&body["role"], &body["agent"], &body["parameters"]["head"]),
         (&json!("dispatch"), &json!("ap-unit"), &a["head"])
     );
-    assert_eq!(f.merges(), (1, 0));
+    assert_eq!(f.merges(), (0, 0));
+    assert_eq!(f.merge_requests(), 1);
 }
 
 // spec: specs/ap/unit-run.md#R47
@@ -7381,7 +7869,7 @@ fn r48_policy_sample_opens_a_finding_on_every_sampleth_merge_the_policy_approved
         let n = a["pull_request"].as_u64().unwrap();
         let actions = f.actions();
         let at = |name: &str| actions.iter().rposition(|a| a == name);
-        assert!(at("merge_unit") < at("open_finding"), "{actions:?}");
+        assert!(at("request_merge") < at("open_finding"), "{actions:?}");
         let opened = f
             .calls
             .iter()
