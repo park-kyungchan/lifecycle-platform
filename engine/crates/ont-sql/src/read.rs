@@ -268,6 +268,7 @@ pub(crate) fn read_history(
 pub struct Snapshot {
     connection: Connection,
     domain: String,
+    immutable: bool,
 }
 impl Drop for Snapshot {
     fn drop(&mut self) {
@@ -281,11 +282,13 @@ impl Snapshot {
         connection: Connection,
         domain: &str,
         pin: Option<&SchemaPin>,
+        immutable: bool,
     ) -> Result<Self, Refusal> {
         db(connection.execute_batch("BEGIN DEFERRED"))?;
         let snapshot = Snapshot {
             connection,
             domain: domain.to_string(),
+            immutable,
         };
         let latest: Option<(i64, String)> = db(snapshot
             .connection
@@ -305,6 +308,12 @@ impl Snapshot {
             return Err(Refusal::new("store_busy"));
         }
         Ok(snapshot)
+    }
+
+    /// Whether this snapshot's connection was opened with `immutable=1`
+    /// (`specs/ont/store-sql.md` R41).
+    pub fn is_immutable(&self) -> bool {
+        self.immutable
     }
 
     /// An object's head, a retracted one too (`retracted: true`).

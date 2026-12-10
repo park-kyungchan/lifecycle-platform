@@ -1271,3 +1271,464 @@ fn range_search_past_the_scan_budget_on_both_cores() {
     assert_eq!(i["result"]["continuation"], Value::Null, "{i}");
     assert_eq!(i["result"]["basis"], basis(9997, 3, 0, 0, 0), "{i}");
 }
+
+#[test]
+fn read_only_directory_store_answers() {
+    // spec: specs/ont/read-sql.md#R39
+    // spec: specs/ont/fn.md#R42
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    const ONT: &str = env!("CARGO_BIN_EXE_ont");
+
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let ro = self.0.join("ro");
+            let _ = std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755));
+            if let Ok(entries) = std::fs::read_dir(&ro) {
+                for entry in entries.flatten() {
+                    let _ = std::fs::set_permissions(
+                        entry.path(),
+                        std::fs::Permissions::from_mode(0o644),
+                    );
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "ont-ro-dir-{}-{nonce}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let src = root.join("src");
+    let ro = root.join("ro");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&ro).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _guard = Guard(root.clone());
+
+    // Build a schema with object types, a link, a view, an action type, and an SQL function.
+    let mut schema: Value = serde_json::from_slice(&std::fs::read(fixture(V1)).unwrap()).unwrap();
+    schema["scope_keys"] = json!([]);
+    schema["grants"][0]["scope"] = json!({});
+    schema["grants"][0]["derive"] = json!(["item"]);
+    schema["grants"][0]["actions"] = json!(["create_item"]);
+    schema["grants"][0]["functions"] = json!(["count_items"]);
+    schema["views"] = json!({
+        "item_list": {
+            "object_type": "item",
+            "columns": [
+                {"header": "Code", "property": "code"},
+                {"header": "Name", "property": "name"}
+            ],
+            "order": [{"property": "code", "direction": "asc"}]
+        }
+    });
+    schema["action_types"] = json!({
+        "create_item": {
+            "description": "Create an item.",
+            "parameters": {
+                "code": {"type": "string", "required": true},
+                "name": {"type": "string", "required": false}
+            },
+            "submission_criteria": [],
+            "rules": [{
+                "create_object": "item",
+                "set": {
+                    "code": "$code",
+                    "name": "$name"
+                }
+            }]
+        }
+    });
+    schema["functions"] = json!({
+        "count_items": {
+            "kind": "sql",
+            "description": "Count items.",
+            "parameters": {},
+            "returns": "integer",
+            "sql": "SELECT count(*) FROM object_item",
+            "answer_bytes": 1024
+        }
+    });
+    let schema_bytes = serde_json::to_vec(&schema).unwrap();
+
+    // Populate a writable WAL-mode store and close all connections.
+    {
+        let mut sql = ont_sql::Store::open(&src).unwrap();
+        sql.install_schema(
+            &schema_bytes,
+            &ont_sql::Install {
+                installed_at: 1,
+                ..ont_sql::Install::default()
+            },
+        )
+        .unwrap();
+        let alpha_scope = Scope::Domain {
+            namespace: Namespace {
+                instance: "test".into(),
+                account: "alpha".into(),
+            },
+            domain: "alpha".into(),
+            keys: BTreeMap::new(),
+        };
+        sql.write("alpha", |w| {
+            w.append(&ont_sql::Edit {
+                object_type: "part".into(),
+                key: "p1".into(),
+                scope: alpha_scope.clone(),
+                observation: obs(
+                    "r0",
+                    Change::Initial,
+                    None,
+                    fields(&[("name", val(json!("bolt")))]),
+                ),
+                ingested_at: NOW,
+            })?;
+            w.append(&ont_sql::Edit {
+                object_type: "item".into(),
+                key: "k1".into(),
+                scope: alpha_scope.clone(),
+                observation: obs(
+                    "r0",
+                    Change::Initial,
+                    None,
+                    fields(&[
+                        ("code", val(json!("C1"))),
+                        ("name", val(json!("widget"))),
+                        ("count", val(json!(7))),
+                        ("main", val(id("part", "p1"))),
+                    ]),
+                ),
+                ingested_at: NOW,
+            })
+        })
+        .unwrap();
+    }
+
+    // Confirm on the writable store that basis has no `immutable` member,
+    // using an explicit role-free Context so caller env vars (e.g. ONT_ROLE)
+    // do not affect the test.
+    let writable_ctx = ont::Context::new(src.clone(), NOW);
+    let writable_answer = ont::cli::execute_sql(
+        ont::cli::Op::Search,
+        br#"{"object_type":"item"}"#,
+        &writable_ctx,
+        &src,
+    )
+    .unwrap();
+    match writable_answer {
+        ont::Answer::Enveloped { result, .. } => {
+            assert!(result["basis"].get("immutable").is_none(), "{result}");
+        }
+        other => panic!("unexpected answer: {other:?}"),
+    }
+
+    // Copy only the WAL-mode .sqlite file (no -wal and no -shm) into `ro`.
+    let dst = ro.join("alpha.sqlite");
+    std::fs::copy(src.join("alpha.sqlite"), &dst).unwrap();
+    assert!(!ro.join("alpha.sqlite-wal").exists());
+    assert!(!ro.join("alpha.sqlite-shm").exists());
+    std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o444)).unwrap();
+    std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    // Determine how this host enforces a genuinely read-only directory for `ont`.
+    enum Mode {
+        DirectBin,
+        UnshareMount { user_ns: bool, via_sudo: bool },
+        InProcess,
+    }
+
+    let kernel_uid = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("Uid:"))
+                .and_then(|r| r.split_whitespace().next())
+                .and_then(|u| u.parse::<u32>().ok())
+        })
+        .unwrap_or(u32::MAX);
+
+    let chmod_enforced = match std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(ro.join(".probe"))
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(ro.join(".probe"));
+            false
+        }
+        Err(_) => true,
+    };
+
+    let probe_bind = |user_ns: bool, via_sudo: bool| -> bool {
+        let mut cmd = if via_sudo {
+            let mut c = Command::new("sudo");
+            c.args(["-n", "unshare", "-m"]);
+            c
+        } else {
+            let mut c = Command::new("unshare");
+            if user_ns {
+                c.arg("-r");
+            }
+            c.arg("-m");
+            c
+        };
+        let status = cmd
+            .args([
+                "sh",
+                "-c",
+                "mount --bind \"$1\" \"$1\" && mount -o remount,ro,bind \"$1\" && ! touch \"$1/.probe\" 2>/dev/null",
+                "--",
+                ro.to_str().unwrap(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        status.is_ok_and(|s| s.success())
+    };
+
+    let mode = if chmod_enforced && kernel_uid == 0 {
+        Mode::DirectBin
+    } else if kernel_uid == 0 && probe_bind(false, false) {
+        Mode::UnshareMount {
+            user_ns: false,
+            via_sudo: false,
+        }
+    } else if kernel_uid != 0 && probe_bind(true, false) {
+        Mode::UnshareMount {
+            user_ns: true,
+            via_sudo: false,
+        }
+    } else if kernel_uid != 0 && probe_bind(false, true) {
+        Mode::UnshareMount {
+            user_ns: false,
+            via_sudo: true,
+        }
+    } else if chmod_enforced {
+        Mode::InProcess
+    } else {
+        panic!("cannot enforce a read-only directory on this host (uid={kernel_uid})");
+    };
+
+    let run_ro = |sub_args: &[&str], stdin_json: &Value| -> (i32, Value, String) {
+        let input = stdin_json.to_string();
+        let ro_str = ro.to_str().unwrap();
+        let now_str = NOW.to_string();
+        let mut ont_args = vec!["--store", ro_str, "--now", &now_str];
+        ont_args.extend_from_slice(sub_args);
+        match &mode {
+            Mode::DirectBin => {
+                let mut child = Command::new(ONT)
+                    .args(&ont_args)
+                    .env_remove("ONT_FN_READ_ONLY")
+                    .env_remove("ONT_ROLE")
+                    .env_remove("ONT_AGENT")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(input.as_bytes())
+                    .unwrap();
+                let out = child.wait_with_output().unwrap();
+                let stdout = String::from_utf8(out.stdout).unwrap();
+                let stderr = String::from_utf8(out.stderr).unwrap();
+                let body: Value = serde_json::from_str(stdout.trim()).unwrap_or(Value::Null);
+                (out.status.code().unwrap_or(-1), body, stderr)
+            }
+            Mode::UnshareMount { user_ns, via_sudo } => {
+                let mut cmd = if *via_sudo {
+                    let mut c = Command::new("sudo");
+                    c.args(["-n", "unshare", "-m"]);
+                    c
+                } else {
+                    let mut c = Command::new("unshare");
+                    if *user_ns {
+                        c.arg("-r");
+                    }
+                    c.arg("-m");
+                    c
+                };
+                let mut sh_args: Vec<&str> = vec![
+                    "sh",
+                    "-c",
+                    "ro=\"$1\"; bin=\"$2\"; shift 2; mount --bind \"$ro\" \"$ro\" && mount -o remount,ro,bind \"$ro\" && exec \"$bin\" \"$@\"",
+                    "--",
+                    ro_str,
+                    ONT,
+                ];
+                sh_args.extend_from_slice(&ont_args);
+                let mut child = cmd
+                    .args(&sh_args)
+                    .env_remove("ONT_FN_READ_ONLY")
+                    .env_remove("ONT_ROLE")
+                    .env_remove("ONT_AGENT")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(input.as_bytes())
+                    .unwrap();
+                let out = child.wait_with_output().unwrap();
+                let stdout = String::from_utf8(out.stdout).unwrap();
+                let stderr = String::from_utf8(out.stderr).unwrap();
+                let body: Value = serde_json::from_str(stdout.trim()).unwrap_or(Value::Null);
+                (out.status.code().unwrap_or(-1), body, stderr)
+            }
+            Mode::InProcess => {
+                // Dispatch with an explicit role-free Context so caller env vars
+                // (e.g. ONT_ROLE, ONT_AGENT, ONT_FN_READ_ONLY) are ignored.
+                let ctx = ont::Context::new(ro.clone(), NOW);
+                let bytes = input.as_bytes();
+                let res = match sub_args {
+                    ["search"] => ont::cli::execute_sql(ont::cli::Op::Search, bytes, &ctx, &ro),
+                    ["get"] => ont::cli::execute_sql(ont::cli::Op::Get, bytes, &ctx, &ro),
+                    ["around"] => ont::cli::execute_sql(ont::cli::Op::Around, bytes, &ctx, &ro),
+                    ["aggregate"] => {
+                        ont::cli::execute_sql(ont::cli::Op::Aggregate, bytes, &ctx, &ro)
+                    }
+                    ["describe"] => ont::cli::execute_sql(ont::cli::Op::Describe, bytes, &ctx, &ro),
+                    ["log"] => ont::cli::execute_sql(ont::cli::Op::Log, bytes, &ctx, &ro),
+                    ["render"] => ont::render::render(
+                        &ctx,
+                        &ont::render::RenderRequest::parse(bytes).unwrap(),
+                    ),
+                    ["fn", name] => ont::function::call_sql(
+                        &ctx,
+                        &ont::function::FnRequest::parse_stdin(name, bytes).unwrap(),
+                        &ro,
+                    ),
+                    ["action", "list"] => ont::action::list_actions_sql(
+                        &ctx,
+                        &ont::action::ListActionsRequest::parse(bytes).unwrap(),
+                        &ro,
+                    ),
+                    ["action", "validate"] => ont::action::validate_action_sql(
+                        &ctx,
+                        &ont::action::ValidateActionRequest::parse(bytes).unwrap(),
+                        &ro,
+                    ),
+                    other => panic!("unexpected sub_args in InProcess mode: {other:?}"),
+                };
+                match res {
+                    Ok(ont::Answer::Plain(v)) => (0, v, String::new()),
+                    Ok(ont::Answer::Enveloped { result, .. }) => {
+                        (0, json!({"status": "ok", "result": result}), String::new())
+                    }
+                    Ok(ont::Answer::Failed { result, .. }) => (
+                        2,
+                        json!({"status": "source_failed", "result": result}),
+                        String::new(),
+                    ),
+                    Err(ont::Failure::Refused(r)) => (
+                        2,
+                        json!({"status": "refused", "code": r.code}),
+                        String::new(),
+                    ),
+                    Err(ont::Failure::Internal(i)) => {
+                        (1, Value::Null, format!("{}@{}:{}", i.code, i.file, i.line))
+                    }
+                }
+            }
+        }
+    };
+
+    // 1. search answers and reports basis.immutable.
+    let (code, search_ans, err) = run_ro(&["search"], &json!({"object_type":"item"}));
+    assert_eq!(code, 0, "{err} {search_ans}");
+    assert_eq!(keys(&search_ans), ["k1"], "{search_ans}");
+    assert_eq!(search_ans["result"]["basis"]["immutable"], json!(["alpha"]));
+
+    // 2. get answers and reports basis.immutable.
+    let (code, get_ans, err) = run_ro(&["get"], &json!({"id": id("item", "k1")}));
+    assert_eq!(code, 0, "{err} {get_ans}");
+    assert_eq!(
+        get_ans["result"]["objects"][0]["id"]["native_key"], "k1",
+        "{get_ans}"
+    );
+    assert_eq!(get_ans["result"]["basis"]["immutable"], json!(["alpha"]));
+
+    // 3. around answers and reports basis.immutable.
+    let (code, around_ans, err) = run_ro(
+        &["around"],
+        &json!({"from": {"object_type":"item","where":{"eq":["code","C1"]}}, "path": ["main"]}),
+    );
+    assert_eq!(code, 0, "{err} {around_ans}");
+    assert_eq!(keys(&around_ans), ["p1"], "{around_ans}");
+    assert_eq!(around_ans["result"]["basis"]["immutable"], json!(["alpha"]));
+
+    // 4. aggregate answers and reports basis.immutable.
+    let (code, agg_ans, err) = run_ro(
+        &["aggregate"],
+        &json!({"object_type":"item","metrics":["count"]}),
+    );
+    assert_eq!(code, 0, "{err} {agg_ans}");
+    assert_eq!(agg_ans["result"]["groups"][0]["count"], 1, "{agg_ans}");
+    assert_eq!(agg_ans["result"]["basis"]["immutable"], json!(["alpha"]));
+
+    // 5. fn answers (skipping fn_calls append silently) and reports no immutable.
+    let (code, fn_ans, err) = run_ro(&["fn", "count_items"], &json!({}));
+    assert_eq!(code, 0, "{err} {fn_ans}");
+    assert_eq!(fn_ans["answer"], 1, "{fn_ans}");
+    assert!(fn_ans.get("immutable").is_none(), "{fn_ans}");
+
+    // 6. render, describe, log, action list, action validate answer and report no immutable.
+    let (code, render_ans, err) = run_ro(&["render"], &json!({"view":"item_list"}));
+    assert_eq!(code, 0, "{err} {render_ans}");
+    assert!(
+        render_ans["result"].get("immutable").is_none(),
+        "{render_ans}"
+    );
+
+    let (code, desc_ans, err) = run_ro(&["describe"], &json!({}));
+    assert_eq!(code, 0, "{err} {desc_ans}");
+    assert!(desc_ans["result"].get("immutable").is_none(), "{desc_ans}");
+
+    let (code, log_ans, err) = run_ro(&["log"], &json!({}));
+    assert_eq!(code, 0, "{err} {log_ans}");
+    assert!(log_ans["result"].get("immutable").is_none(), "{log_ans}");
+
+    let (code, list_ans, err) = run_ro(&["action", "list"], &json!({}));
+    assert_eq!(code, 0, "{err} {list_ans}");
+    assert!(list_ans["result"].get("immutable").is_none(), "{list_ans}");
+
+    let (code, val_ok, err) = run_ro(
+        &["action", "validate"],
+        &json!({"action_type":"create_item","parameters":{"code":"C2"}}),
+    );
+    assert_eq!(code, 0, "{err} {val_ok}");
+    assert_eq!(val_ok["result"]["valid"], true, "{val_ok}");
+
+    let (code, val_refused, err) = run_ro(
+        &["action", "validate"],
+        &json!({"action_type":"create_item","parameters":{}}),
+    );
+    assert_eq!(code, 2, "{err} {val_refused}");
+    assert_eq!(val_refused["code"], "invalid_parameter", "{val_refused}");
+
+    // No sidecars or busy.jsonl were created in the read-only directory.
+    assert!(!ro.join("alpha.sqlite-wal").exists());
+    assert!(!ro.join("alpha.sqlite-shm").exists());
+    assert!(!ro.join("busy.jsonl").exists());
+}

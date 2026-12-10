@@ -1935,3 +1935,32 @@ fn work_schema_action_types_validate_alike_on_both_cores() {
     }
     assert!(applies >= 1, "no action type applied");
 }
+
+#[test]
+fn validate_opens_read_only_and_records_refusal_when_writable() {
+    // spec: specs/ont/action-sql.md#R28
+    let t = Pair::new();
+    t.install(FIXTURE);
+    // Outside a read-only sandbox, a refused action validate still records its
+    // refused row in the domain's action_log by opening only that domain RW.
+    let (code, ans) = t.validate(json!({
+        "action_type": "create_tag",
+        "parameters": {},
+        "request_id": "val-ro-1"
+    }));
+    assert_eq!(code, 2, "{ans}");
+    assert_eq!(ans["code"], "invalid_parameter", "{ans}");
+    let conn = Connection::open_with_flags(
+        t.dir().join("work.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM action_log WHERE outcome='refused' AND request_id='val-ro-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+}
