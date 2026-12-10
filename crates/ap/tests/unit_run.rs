@@ -1714,11 +1714,7 @@ impl F {
                 if self.ready_fails {
                     return said("ready failed");
                 }
-                if a.iter().any(|w| w == "--undo") {
-                    self.pr_draft = true;
-                } else {
-                    self.pr_draft = false;
-                }
+                self.pr_draft = a.iter().any(|w| w == "--undo");
                 ok(json!({}))
             }
             ("api", "graphql") => {
