@@ -7,7 +7,8 @@ script. The files are the wanted state; GitHub is compared with them and changed
 
 | File | What it is |
 | --- | --- |
-| `ruleset-main.json` | The ruleset of the branch `main`: no deletion, no force-push, a pull request merged by merge commit only, and the required checks `rust` and `lead-review`, each from one creator by its `integration_id`: `rust` from GitHub Actions (15368) and `lead-review` from the Lead's App (5863852). The same name from another creator (a stage's or a workflow's token, the owner's login) leaves a pull request blocked. |
+| `ruleset-main-checks.json` | Ruleset A of the branch `main`: keeps the live name `Protected main with exact native review`, no deletion, no force-push, the required checks `rust` (GitHub Actions, 15368) and `lead-review` (the Lead's App, 5863852) with the strict policy, and no bypass actor (`bypass_actors: []`). Updated in place by `github/apply` so no repository loses its required checks between writes. |
+| `ruleset-main-pull-request.json` | Ruleset B of the branch `main`: `Require pull request on main`, requiring a pull request merged by merge commit only (and no bypass actor, as `cml-drill` established for checked merge candidates with a synced base). |
 | `ruleset-tags.json` | The ruleset of every tag: no deletion, no force-push. |
 | `repositories.json` | The list of the ruleset files every listed repository gets (`rulesets`) and one entry per repository (`repositories`): the merge buttons (`settings`), the Actions policy (`actions`), Dependabot alerts (`vulnerability_alerts`), Dependabot security pull requests (`automated_security_fixes`) secret scanning and its push protection (`secret_scanning`, `secret_scanning_push_protection`) and the names of the wanted Actions secrets (`actions_secrets`, "Actions secrets" below). An entry holds `secret_scanning` and `secret_scanning_push_protection` only for a repository whose `repos/<r>` answer holds `security_and_analysis`. An entry may hold `repository` alone, which gets the rulesets and nothing else. |
 | `apply` | The script that compares and applies, through `gh api` with the caller's own login. |
@@ -32,11 +33,16 @@ workflows use (lifecycle-platform `Swatinem/rust-cache@*`; academy-platform `Swa
 secret scanning and its push protection `enabled` (the form of GitHub's `security_and_analysis` answer of a
 public repository); and no Actions secret (`actions_secrets` empty), since no workflow of the three reads one.
 
-The ruleset of `main` names one bypass actor: the repository role Admin (`RepositoryRole` 5, `always`). The
-user switched it on so that a merge can skip a bottlenecked review harness (decision D4 of the intent
-`meta-opt-loop`, 2026-12-08); it is declared here so that the watch no longer reports a decided state. A merge
-through it still needs the required check `rust` green, and the Lead names it with its commit. The user reviews
-the bypass on 2026-12-22; removing it is one edit of `bypass_actors` here and one apply.
+The protection of `main` is split into `ruleset-main-checks.json` (checks, deletion, non-fast-forward) and
+`ruleset-main-pull-request.json` (the pull-request rule), both with no bypass actors (`bypass_actors: []`).
+The Admin bypass (`RepositoryRole` 5, `always`) switched on in 2026-12-08 (decision D4 of `meta-opt-loop`)
+was removed in answer to the user's review of 2026-12-22 (`docs/designs/cicd-merge-lifecycle.md` section 2.6):
+`cml-drill` established that a checked merge candidate with a synced pull-request base pushes fast-forward
+through the pull-request rule with the host's login and no bypass actor. Keeping the live ruleset name
+`Protected main with exact native review` on `ruleset-main-checks.json` lets `github/apply` update the
+existing ruleset in place via `PUT` (keeping the required checks active throughout) and create
+`ruleset-main-pull-request.json` via `POST`, while `--undo-dir` records the `DELETE` of the new ruleset
+followed by `PUT` of the previous combined ruleset.
 
 The archived repositories have no entry, and nothing here compares or writes their settings:
 `ontology-platform` (the engine's former repository, now `engine/`), `agent-vps-operations` (the former
@@ -135,7 +141,7 @@ makes, copies or prints one.
 
 (ii) The App. `kc-ap-lead`, id 5863852, holds the repository permission `Commit statuses: read and write`
 and no other. It is installed on lifecycle-platform (it was installed on the former operations repository
-too), on each before the Lead applies `ruleset-main.json` there. Its one private key, from the App's page, is in the
+too), on each before the Lead applies `ruleset-main-checks.json` and `ruleset-main-pull-request.json` there. Its one private key, from the App's page, is in the
 file `units.github.lead_app.key` names. `ap` names the key by its path to `openssl` and never opens it;
 each status gets a fresh installation token, which reaches the statuses of that one repository.
 

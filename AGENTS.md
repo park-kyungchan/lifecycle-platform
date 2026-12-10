@@ -25,7 +25,7 @@ Active verbs (`ap --help`): `version`, `run`, `gate`, `review`, `unit`, `deliver
 | `ontology/work.schema.json` | `ontology/README.md` (`nonempty_text` vs `<parameter>_empty`), `ont schema check`, `ont schema plan`, `ontology/rehearsal.sh`, `specs/ap/roles.md` R2 grants | `ap`, store readers |
 | `engine/` Git tree id | `specs/ap/deliver.md` R66; `engine/` changes need passing `ontology/rehearsal.sh` and PR answer shapes | `ap`, `ontology/rehearsal.sh` |
 | `content/` + `content/SHA256SUMS` | Sorted SHA-256 of every owned file under `content/`; `ci/check-content.py` | Every CLI loading `/root/.agents/` |
-| `github/` rulesets & settings | `github/repositories.json`, `ruleset-main.json`, `ruleset-tags.json`; `github/apply` | Named repos, `./check` |
+| `github/` rulesets & settings | `github/repositories.json`, `ruleset-main-checks.json`, `ruleset-main-pull-request.json`, `ruleset-tags.json`; `github/apply` | Named repos, `./check` |
 | `map.json` component map | `ci/check-map.py` across all coverage roots (`crates/`, `ci/`, `content/`, `deploy/`, `engine/`, `evals/`, `github/`, `host/`, `ontology/`, `scripts/`, `specs/`, `.github/`, root files) | `ap unit page`, `./check` |
 | `host/` host configuration | `host/README.md`, `host/etc/agent-platform/policy.json`, recorded copies, system Git config (`specs/ap/deliver.md` R71–R74) | `ap run`, `ap policy check`, `ap watch` |
 

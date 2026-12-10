@@ -1,5 +1,5 @@
 {
-  "rulesets": ["ruleset-main.json", "ruleset-tags.json"],
+  "rulesets": ["ruleset-main-checks.json", "ruleset-main-pull-request.json", "ruleset-tags.json"],
   "repositories": [
     {
       "repository": "park-kyungchan/lifecycle-platform",

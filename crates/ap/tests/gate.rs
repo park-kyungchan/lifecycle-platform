@@ -386,6 +386,31 @@ fn a_draft() {
     gh.ready_fails = 9;
     let (v, code) = gate(&mut gh, json!({}));
     assert_eq!((v["end"].as_str(), code), (Some("ready_failed"), 12));
+    // A draft with no checks yet (C4: workflows skip draft PRs) and no automatic reviewer is marked
+    // ready once, waits through eventual consistency and pending checks, and passes.
+    let mut gh = Gh::new(vec![
+        view("OPEN", true, H, vec![], vec![]),
+        view("OPEN", true, H, vec![], vec![]),
+        view("OPEN", false, H, vec![], vec![]),
+        view(
+            "OPEN",
+            false,
+            H,
+            vec![check("rust", "IN_PROGRESS", None, true)],
+            vec![],
+        ),
+        view(
+            "OPEN",
+            false,
+            H,
+            vec![check("rust", "COMPLETED", Some("SUCCESS"), true)],
+            vec![],
+        ),
+    ]);
+    let (v, code) = gate(&mut gh, json!({"autoreview": false}));
+    assert_eq!((v["end"].as_str(), code), (Some("passed"), 0), "{v}");
+    assert_eq!(v["marked_ready"], true);
+    assert_eq!(gh.readies(), ["o/r"], "ready mark made once");
 }
 
 /// deliver.sh "head_moved_or_not_open" (not open): merged while waiting, and closed.
