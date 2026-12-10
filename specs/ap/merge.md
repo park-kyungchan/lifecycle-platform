@@ -42,4 +42,4 @@ Codes of `ap` itself: `usage`, `invalid_input`, `closed`, `cross_repository`, `h
 - No batch of several merges in one candidate and no speculative candidate: one merge holds a trunk for one check.
 - No resolution of a conflict, no change of a pull request's branch and no carried review.
 - No change of a ruleset: `github/apply` stays the one writer of the branch rules.
-- No event of `ap orchestrate`: a waiting Lead reads the store (`specs/ap/status.md`).
+- No event of `ap orchestrate`: a waiting Lead reads the store; `ap status --wait <intent>` answers `merge_closed` and `merge_installed` (`specs/ap/status.md` R59).
