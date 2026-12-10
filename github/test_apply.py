@@ -397,6 +397,89 @@ class Apply(Base):
         self.assertIn(("DELETE", f"{base}/rulesets/9001"), [(self.method(c), self.endpoint(c)) for c in self.calls()])
         self.assert_reads_equal(state["repositories"])
 
+    def test_split_main_ruleset_updates_in_place_posts_b_and_undoes_cleanly(self):
+        # Simulate live repos matching wanted settings except for a single combined main ruleset with Admin bypass.
+        state = wanted_state(self.initial)
+        combined = {
+            "name": "Fixture main",
+            "target": "branch",
+            "enforcement": "active",
+            "conditions": {"ref_name": {"exclude": [], "include": ["refs/heads/main"]}},
+            "rules": [
+                {"type": "deletion"},
+                {"type": "non_fast_forward"},
+                {"type": "pull_request", "parameters": {"required_approving_review_count": 0, "allowed_merge_methods": ["merge"]}},
+                {"type": "required_status_checks", "parameters": {"strict_required_status_checks_policy": True, "required_status_checks": [{"context": "fixture-check"}]}},
+            ],
+            "bypass_actors": [{"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always"}],
+        }
+        for repo_id, name in ((101, ALPHA), (201, BETA), (301, GAMMA)):
+            state["repositories"][name]["rulesets"] = [
+                dict(combined, id=repo_id),
+                next(r for r in state["repositories"][name]["rulesets"] if r["target"] == "tag"),
+            ]
+        self.set_state(state)
+
+        ruleset_a = {
+            "name": "Fixture main",
+            "target": "branch",
+            "enforcement": "active",
+            "conditions": {"ref_name": {"exclude": [], "include": ["refs/heads/main"]}},
+            "rules": [
+                {"type": "deletion"},
+                {"type": "non_fast_forward"},
+                {"type": "required_status_checks", "parameters": {"strict_required_status_checks_policy": True, "required_status_checks": [{"context": "fixture-check"}]}},
+            ],
+            "bypass_actors": [],
+        }
+        ruleset_b = {
+            "name": "Fixture main pull request",
+            "target": "branch",
+            "enforcement": "active",
+            "conditions": {"ref_name": {"exclude": [], "include": ["refs/heads/main"]}},
+            "rules": [
+                {"type": "pull_request", "parameters": {"required_approving_review_count": 0, "allowed_merge_methods": ["merge"]}},
+            ],
+            "bypass_actors": [],
+        }
+        (self.files / "ruleset-main-checks.json").write_text(json.dumps(ruleset_a))
+        (self.files / "ruleset-main-pull-request.json").write_text(json.dumps(ruleset_b))
+        (self.files / "ruleset-main.json").unlink()
+        settings = json.loads(self.settings.read_text())
+        settings["rulesets"] = ["ruleset-main-checks.json", "ruleset-main-pull-request.json", "ruleset-tags.json"]
+        self.settings.write_text(json.dumps(settings))
+
+        proc, output, directory = self.apply()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        results = self.results(output)
+        self.assertEqual([results[r]["result"] for r in REPOS], ["applied"] * 3)
+        writes = self.writes()
+        self.assertEqual([(self.method(c), self.endpoint(c)) for c in writes], [
+            ("PUT", f"repos/{ALPHA}/rulesets/101"), ("POST", f"repos/{ALPHA}/rulesets"),
+            ("PUT", f"repos/{BETA}/rulesets/201"), ("POST", f"repos/{BETA}/rulesets"),
+            ("PUT", f"repos/{GAMMA}/rulesets/301"), ("POST", f"repos/{GAMMA}/rulesets"),
+        ])
+        for repo_id, new_id, name in ((101, 9001, ALPHA), (201, 9002, BETA), (301, 9003, GAMMA)):
+            live = {r["id"]: r for r in self.repos_state()[name]["rulesets"]}
+            self.assertEqual({k: v for k, v in live[repo_id].items() if k != "id"}, ruleset_a)
+            self.assertEqual({k: v for k, v in live[new_id].items() if k != "id"}, ruleset_b)
+
+        self.log.write_text("")
+        proc, check_after = self.check()
+        self.assertEqual(proc.returncode, 0, check_after)
+        self.assertEqual([r["result"] for r in check_after["repositories"]], ["same"] * 3)
+        self.assert_only_gets(self.calls())
+
+        for repo_id, new_id, name in ((101, 9001, ALPHA), (201, 9002, BETA), (301, 9003, GAMMA)):
+            self.log.write_text("")
+            undo = self.run_undo(results[name]["undo"])
+            self.assertEqual(undo.returncode, 0, undo.stdout)
+            self.assertEqual([(self.method(c), self.endpoint(c)) for c in self.calls()], [
+                ("DELETE", f"repos/{name}/rulesets/{new_id}"),
+                ("PUT", f"repos/{name}/rulesets/{repo_id}"),
+            ])
+        self.assert_reads_equal(state["repositories"])
+
     def test_read_back_that_differs_stops_the_later_repositories(self):
         self.set_faults(ignore_write=[f"{ALPHA}/automated-security-fixes"])
         proc, output, directory = self.apply()
@@ -781,9 +864,20 @@ class Files(unittest.TestCase):
         for old in ("agent-platform", "education-platform", "ontology-platform", "agent-vps-operations",
                     "education-dc-gang-a", "education-problem-edit"):
             self.assertNotIn("park-kyungchan/" + old + '"', text)
-        self.assertEqual(json.loads((HERE / "repositories.json").read_text())["rulesets"], ["ruleset-main.json", "ruleset-tags.json"])
-        self.assertEqual([(r["name"], r["target"]) for r in rulesets],
-                         [("Protected main with exact native review", "branch"), ("Preserve immutable tags", "tag")])
+        self.assertEqual(json.loads((HERE / "repositories.json").read_text())["rulesets"],
+                         ["ruleset-main-checks.json", "ruleset-main-pull-request.json", "ruleset-tags.json"])
+        self.assertEqual([(r["name"], r["target"]) for r in rulesets], [
+            ("Protected main with exact native review", "branch"),
+            ("Require pull request on main", "branch"),
+            ("Preserve immutable tags", "tag"),
+        ])
+        self.assertFalse((HERE / "ruleset-main.json").exists())
+        checks_rs, pr_rs, tags_rs = rulesets
+        self.assertEqual(checks_rs["bypass_actors"], [])
+        self.assertEqual([r["type"] for r in checks_rs["rules"]], ["deletion", "non_fast_forward", "required_status_checks"])
+        self.assertEqual(pr_rs["bypass_actors"], [])
+        self.assertEqual([r["type"] for r in pr_rs["rules"]], ["pull_request"])
+        self.assertEqual(tags_rs["bypass_actors"], [])
 
     def test_canon_tells_true_from_one(self):
         module = load_module()
