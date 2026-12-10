@@ -2769,3 +2769,62 @@ fn r1_r5_r8_r11_cli_exit_2_relevel_count_unit_validate_and_restart_after_landing
         bed3.gh_calls
     );
 }
+
+// spec: specs/ap/merge.md#R3
+// spec: specs/ap/deliver.md#R52
+#[test]
+fn r3_the_timer_and_its_service() {
+    let service = include_str!("../../../deploy/ap-merge.service");
+    let lines: Vec<&str> = service.lines().collect();
+    for line in [
+        "Type=oneshot",
+        "ExecStart=/usr/local/bin/ap merge run",
+        "SuccessExitStatus=10",
+        "Environment=HOME=/root",
+        "Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin",
+        "Environment=ONT_ROLE=train",
+        "NoNewPrivileges=yes",
+        "ProtectKernelModules=yes",
+        "ProtectKernelLogs=yes",
+        "ProtectKernelTunables=yes",
+        "ProtectControlGroups=yes",
+        "ProtectHostname=yes",
+        "LockPersonality=yes",
+        "RestrictRealtime=yes",
+        "RestrictSUIDSGID=yes",
+        "SystemCallArchitectures=native",
+        "ProtectSystem=full",
+    ] {
+        assert_eq!(
+            lines.iter().filter(|l| **l == line).count(),
+            1,
+            "ap-merge.service: {line}"
+        );
+    }
+    assert!(
+        !lines.iter().any(|l| l.starts_with("TimeoutStartSec=")),
+        "ap-merge.service must omit TimeoutStartSec"
+    );
+
+    let timer = include_str!("../../../deploy/ap-merge.timer");
+    let tlines: Vec<&str> = timer.lines().collect();
+    for line in [
+        "OnBootSec=1min",
+        "OnUnitInactiveSec=1min",
+        "WantedBy=timers.target",
+    ] {
+        assert!(tlines.contains(&line), "ap-merge.timer: {line}");
+    }
+
+    let readme = include_str!("../../../deploy/README.md");
+    for needle in [
+        "declare_trunk",
+        "set_hold",
+        "lift_hold",
+        "systemctl disable --now ap-merge.timer",
+        "systemctl stop ap-merge.service",
+        "ap merge request",
+    ] {
+        assert!(readme.contains(needle), "deploy/README.md missing {needle}");
+    }
+}

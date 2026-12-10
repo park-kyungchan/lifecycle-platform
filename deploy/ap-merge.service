@@ -1,0 +1,30 @@
+[Unit]
+Description=ap merge: run the merge train over declared trunks
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ap merge run
+StandardOutput=journal
+Slice=agents.slice
+Nice=10
+# Exit 10 (a merge closed without landing) is routine; exit 12 still fails the unit.
+SuccessExitStatus=10
+# Unlimited start time: a run may wait merge.check_minutes for each merge.
+# gh reads /root/.config/gh; git, gh and openssl are on PATH.
+Environment=HOME=/root
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
+Environment=ONT_ROLE=train
+NoNewPrivileges=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+ProtectSystem=full
