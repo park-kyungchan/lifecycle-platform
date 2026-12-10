@@ -32,6 +32,19 @@ use std::{
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
 const FAKE: &str = include_str!("fixtures/fake-claude.sh");
+const FAKE_TAILSCALE: &str = r#"#!/bin/bash
+here=$(dirname "$(readlink -f "$0")")
+eval "set -- $3"
+sid= prev=
+for a; do
+  case $prev in --session-id) sid=$a ;; esac
+  prev=$a
+done
+digest=$(tr -d '\0' | grep -a '^Digest: ' | tail -n 1 | sed 's/^Digest: //')
+verdict=$(cat "$here/verdict" 2>/dev/null || echo accept)
+printf '{"type":"system","subtype":"init","session_id":"%s","mcp_servers":[]}\n' "$sid"
+printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"Verdict: %s\\nDigest: %s","session_id":"%s","usage":{"input_tokens":2,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":5},"permission_denials":[],"api_error_status":null}\n' "$verdict" "$digest" "$sid"
+"#;
 const SCRIPT: &str = include_str!("fixtures/unit_review/script.sh");
 const FAKE_AGY: &str = include_str!("fixtures/fake-agy.sh");
 const PLAN_PART: &str = include_str!("fixtures/unit_review/plan-part.md");
@@ -186,6 +199,14 @@ struct F {
     ready_fails: Vec<&'static str>,
     /// The store refuses a validate of `ready_unit` with this code, not by a criterion.
     ready_refused: Option<&'static str>,
+    /// Fake PC state for `pc::place` and launch recording.
+    pc_ping_refused: bool,
+    pc_probe_refused: bool,
+    pc_load: String,
+    pc_mem_kb: String,
+    tailscale_calls: Vec<Vec<String>>,
+    launch_envs: Vec<Vec<(String, String)>>,
+    cwd_git: Vec<(String, String, String, String)>,
 }
 impl F {
     fn new() -> Self {
@@ -202,6 +223,9 @@ impl F {
         let fake = t.join("bin/claude");
         std::fs::write(&fake, FAKE).unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fake_ts = t.join("bin/tailscale");
+        std::fs::write(&fake_ts, FAKE_TAILSCALE).unwrap();
+        std::fs::set_permissions(&fake_ts, std::fs::Permissions::from_mode(0o755)).unwrap();
         for account in ["a1", "a2"] {
             std::fs::write(t.join(format!("bin/mode-{account}")), "script").unwrap();
             std::fs::write(t.join(format!("bin/script-{account}.sh")), SCRIPT).unwrap();
@@ -252,6 +276,13 @@ impl F {
             mark_fails: None,
             ready_fails: vec![],
             ready_refused: None,
+            pc_ping_refused: false,
+            pc_probe_refused: false,
+            pc_load: "0.10".into(),
+            pc_mem_kb: "16000000".into(),
+            tailscale_calls: vec![],
+            launch_envs: vec![],
+            cwd_git: vec![],
         };
         f.write_policy(json!({}));
         f.put("task", "invented-task", json!({"status": "open"}));
@@ -711,8 +742,13 @@ impl F {
             "start_run" => {
                 // The run claims `dispatch`; its `role` parameter is the stage's (roles.md R3).
                 assert_eq!(
-                    (&body["agent"], &body["role"], &p["role"]),
-                    (&json!("ap-run"), &json!("dispatch"), &json!("reviewer"))
+                    (&body["agent"], &body["role"]),
+                    (&json!("ap-run"), &json!("dispatch"))
+                );
+                assert!(
+                    p["role"] == "reviewer" || p["role"] == "verifier",
+                    "unexpected start_run role: {}",
+                    p["role"]
                 );
                 let key = format!(
                     "run-{}",
@@ -879,6 +915,52 @@ impl System for F {
                     stdout: b"bubblewrap 0.0.0\n".to_vec(),
                 })
             }
+            "/usr/bin/env" if args.iter().any(|a| a == "tailscale") => {
+                let pos = args.iter().position(|a| a == "tailscale").unwrap();
+                let ts = args[pos + 1..].to_vec();
+                self.tailscale_calls.push(ts.clone());
+                let ok = |stdout: Vec<u8>| {
+                    Ok(Reply {
+                        success: true,
+                        exit: Some(0),
+                        bytes: stdout.clone(),
+                        stdout,
+                    })
+                };
+                let nope = || {
+                    Ok(Reply {
+                        success: false,
+                        exit: Some(1),
+                        bytes: vec![],
+                        stdout: vec![],
+                    })
+                };
+                match ts.first().map(String::as_str) {
+                    Some("ping") => {
+                        if self.pc_ping_refused {
+                            nope()
+                        } else {
+                            ok(vec![])
+                        }
+                    }
+                    Some("ssh") if ts.last().is_some_and(|a| a.contains("ap-stage-probe")) => {
+                        if self.pc_probe_refused {
+                            nope()
+                        } else {
+                            let expires = (EPOCH + self.clock + 3600) * 1000;
+                            let out = format!(
+                                "4 {} {}\nprograms yes yes yes\negress ap-egress ready 3.12.0\nconfig /invented/pc/.claude\nexpires {expires}\nhead \n",
+                                self.pc_load, self.pc_mem_kb
+                            );
+                            ok(out.into_bytes())
+                        }
+                    }
+                    Some("ssh") if ts.last().is_some_and(|a| a.contains("ap-stage-fetch")) => {
+                        ok(vec![])
+                    }
+                    _ => nope(),
+                }
+            }
             _ => Host.call(program, args, input, ms),
         }
     }
@@ -913,6 +995,22 @@ impl System for F {
                     "estimate_lines": 77, "amended_at": now}),
             );
         }
+        if Path::new(cwd).join(".git").exists() {
+            let git_at = |s: &mut F, args: &[&str]| -> String {
+                let words: Vec<String> = ["-C", cwd]
+                    .into_iter()
+                    .chain(args.iter().copied())
+                    .map(str::to_owned)
+                    .collect();
+                s.call("git", &words, &Value::Null, 60_000)
+                    .map(|r| String::from_utf8_lossy(&r.stdout).trim().to_owned())
+                    .unwrap_or_default()
+            };
+            let top = git_at(self, &["rev-parse", "--show-toplevel"]);
+            let head = git_at(self, &["rev-parse", "-q", "--verify", "HEAD^{commit}"]);
+            let origin = git_at(self, &["remote", "get-url", "origin"]);
+            self.cwd_git.push((cwd.to_owned(), top, head, origin));
+        }
         self.launches += 1;
         let at = argv.iter().position(|a| a == "--").unwrap();
         assert_eq!(
@@ -924,6 +1022,23 @@ impl System for F {
             .find_map(|a| a.strip_prefix("--unit="))
             .unwrap()
             .to_owned();
+        self.launch_envs.push(env.to_vec());
+        if argv[at + 1] == "tailscale" {
+            self.wraps.push(vec![]);
+            let child = Command::new(self.t.join("bin/tailscale"))
+                .args(&argv[at + 2..])
+                .env_clear()
+                .envs(env.iter().map(|(k, v)| (k, v)))
+                .current_dir(cwd)
+                .stdin(files[0].try_clone()?)
+                .stdout(files[1].try_clone()?)
+                .stderr(files[2].try_clone()?)
+                .process_group(0)
+                .spawn()?;
+            self.groups.insert(unit.clone(), child.id());
+            self.alive.insert(unit);
+            return Ok(child);
+        }
         // `bwrap … --` in front of the CLI is kept for the tests and dropped here.
         let mut at = at;
         let mut wrap = vec![];
@@ -5045,4 +5160,291 @@ fn r35_start_writes_runtime_family_and_writer_author_and_close_run_writes_durati
     assert_eq!(v["run_closed"], "applied");
     let close = f.bodies("apply", "close_run").pop().unwrap();
     assert_eq!(close["parameters"]["duration_seconds"], json!(expected));
+}
+
+fn enable_pc(f: &F, stages: bool) {
+    let path = f.t.join("policy.json");
+    let mut pol: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut pc = json!({"ssh": "u@pc-1", "work": f.p("pccheck"), "busy_load": 1.0});
+    if stages {
+        pc["stages"] = json!({"ssh": "stage@pc-1", "work": f.p("pcwork")});
+    }
+    pol["hosts"] = json!({"pc": pc});
+    std::fs::write(path, pol.to_string()).unwrap();
+}
+
+// spec: specs/ap/unit-review.md#R36
+#[test]
+fn pc_fresh_claude_page_look_with_repo_asks_for_pc_with_verifier_and_keeps_origin() {
+    let mut f = F::new();
+    enable_pc(&f, true);
+    let (v, status) = f.ok(&f.req("unit", "u1"));
+    assert_eq!(
+        (status, &v["verdict"], &v["host"], &v["host_reason"]),
+        (0, &json!("accept"), &json!("pc"), &Value::Null),
+        "{v}"
+    );
+    let key = v["review"].as_str().unwrap();
+    let rec = record(v["report"].as_str().unwrap());
+    assert_eq!(
+        (&rec["host"], &rec["host_reason"], &rec["account"]),
+        (&json!("pc"), &Value::Null, &json!("pc-stage"))
+    );
+    // The store's review object keeps no host / host_reason; start_run gets verifier and host pc.
+    let review = f.get("review", key);
+    assert!(review.get("host").is_none() && review.get("host_reason").is_none());
+    let start_run = &f.bodies("apply", "start_run")[0]["parameters"];
+    assert_eq!(
+        (&start_run["role"], &start_run["host"], &start_run["uses"]),
+        (
+            &json!("verifier"),
+            &oid("host", "pc"),
+            &oid("account", "pc-stage")
+        )
+    );
+    // The copy stays a top-level worktree with a commit and its GitHub origin before remove_tree.
+    assert_eq!(f.cwd_git.len(), 1);
+    let (cwd, top, head, origin) = &f.cwd_git[0];
+    assert_eq!(cwd, top);
+    assert!(!head.is_empty());
+    assert_eq!(
+        ap::check::github(origin),
+        Some("invented/widgets".to_owned()),
+        "{origin}"
+    );
+    assert!(
+        f.git.iter().any(|a| a.ends_with(&[
+            "remote".to_owned(),
+            "add".to_owned(),
+            "origin".to_owned(),
+            "https://github.com/invented/widgets.git".to_owned()
+        ])),
+        "{:?}",
+        f.git
+    );
+    assert!(!f.dir().join("work").join(key).exists());
+}
+
+// spec: specs/ap/unit-review.md#R36
+#[test]
+fn pc_resumed_plan_and_no_repo_looks_do_not_ask_for_pc() {
+    // 1. Resumed look stays local and does not ask for PC.
+    let mut f = F::new();
+    f.answer("verdict", Some("repair"));
+    let first = f.ok(&f.req("unit", "u1")).0;
+    f.answer("verdict", None);
+    f.tick(5);
+    f.amend("u1");
+    enable_pc(&f, true);
+    let (res, status) = f.ok(&resume(&f, &first["review"]));
+    assert_eq!(status, 0);
+    assert!(res.get("host").is_none() && res.get("host_reason").is_none());
+    assert!(f.tailscale_calls.is_empty());
+    let rec = record(res["report"].as_str().unwrap());
+    assert!(rec.get("host").is_none());
+    let last_run = f.bodies("apply", "start_run").pop().unwrap();
+    assert_eq!(last_run["parameters"]["role"], "reviewer");
+
+    // 2. Plan look (directory in read_only, and also plan without repos) does not ask for PC.
+    let mut pf = F::new();
+    plan_fixture(&mut pf);
+    enable_pc(&pf, true);
+    let (plan_v, status) = pf.ok(&pf.req("intent", "widgets"));
+    assert_eq!(status, 0);
+    assert!(plan_v.get("host").is_none() && pf.tailscale_calls.is_empty());
+    assert!(
+        record(plan_v["report"].as_str().unwrap())
+            .get("host")
+            .is_none()
+    );
+    assert_eq!(
+        f_last_run_role(&pf),
+        "reviewer",
+        "plan look stays under reviewer"
+    );
+
+    // 3. Page look of a unit without a repository (cwd an empty directory) stays local.
+    let mut nf = F::new();
+    nf.page_unit("u2", "contract", false);
+    enable_pc(&nf, true);
+    let (no_repo, status) = nf.ok(&nf.req("unit", "u2"));
+    assert_eq!(status, 0);
+    assert!(no_repo.get("host").is_none() && nf.tailscale_calls.is_empty());
+    assert!(
+        record(no_repo["report"].as_str().unwrap())
+            .get("host")
+            .is_none()
+    );
+    assert_eq!(f_last_run_role(&nf), "reviewer");
+}
+
+fn f_last_run_role(f: &F) -> String {
+    f.bodies("apply", "start_run").pop().unwrap()["parameters"]["role"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+// spec: specs/ap/unit-review.md#R36
+#[test]
+fn pc_placement_fallbacks_keep_verifier_and_host_reason_in_record_and_answer() {
+    for (label, setup, expected_reason) in [
+        (
+            "ping_refused",
+            Box::new(|f: &mut F| f.pc_ping_refused = true) as Box<dyn FnOnce(&mut F)>,
+            "pc_unreachable",
+        ),
+        (
+            "busy_load",
+            Box::new(|f: &mut F| f.pc_load = "9.50".into()),
+            "pc_busy",
+        ),
+        (
+            "memory_low",
+            Box::new(|f: &mut F| f.pc_mem_kb = "1024".into()),
+            "pc_memory_low",
+        ),
+    ] {
+        let mut f = F::new();
+        enable_pc(&f, true);
+        setup(&mut f);
+        let (v, status) = f.ok(&f.req("unit", "u1"));
+        assert_eq!(
+            (status, &v["verdict"], &v["host"], &v["host_reason"]),
+            (
+                0,
+                &json!("accept"),
+                &json!("local"),
+                &json!(expected_reason)
+            ),
+            "{label}: {v}"
+        );
+        let rec = record(v["report"].as_str().unwrap());
+        assert_eq!(
+            (&rec["host"], &rec["host_reason"]),
+            (&json!("local"), &json!(expected_reason)),
+            "{label}"
+        );
+        // R62 / fallback launch runs locally under ONT_ROLE=verifier.
+        assert_eq!(f_last_run_role(&f), "verifier", "{label}");
+        assert!(
+            f.launch_envs
+                .last()
+                .unwrap()
+                .iter()
+                .any(|(k, v)| k == "ONT_ROLE" && v == "verifier"),
+            "{label}: {:?}",
+            f.launch_envs
+        );
+    }
+}
+
+// spec: specs/ap/unit-review.md#R36
+#[test]
+fn pc_free_gates_runtime_read_only_size_and_unreadable_policy_without_refusal() {
+    // 1. Direct pc::free checks.
+    let mut f = F::new();
+    let small_file = f.t.join("small.md");
+    let big_file = f.t.join("big.md");
+    std::fs::write(&small_file, "ok").unwrap();
+    std::fs::write(&big_file, vec![b'x'; (1 << 20) + 1]).unwrap();
+    let small = vec![small_file.to_string_lossy().into_owned()];
+    let big = vec![big_file.to_string_lossy().into_owned()];
+    let dir = vec![f.t.to_string_lossy().into_owned()];
+
+    // No hosts in policy -> false.
+    assert!(!ap::unit::pc::free(&f, &json!({}), &small));
+    // hosts.pc without stages -> false.
+    enable_pc(&f, false);
+    assert!(!ap::unit::pc::free(&f, &json!({}), &small));
+    // hosts.pc.stages present: claude / null with regular <= 1 MiB file -> true.
+    enable_pc(&f, true);
+    assert!(ap::unit::pc::free(&f, &json!({}), &small));
+    assert!(ap::unit::pc::free(
+        &f,
+        &json!({"runtime": "claude"}),
+        &small
+    ));
+    assert!(!ap::unit::pc::free(&f, &json!({"runtime": "agy"}), &small));
+    assert!(!ap::unit::pc::free(
+        &f,
+        &json!({"resume": {"record": "/x"}}),
+        &small
+    ));
+    assert!(!ap::unit::pc::free(&f, &json!({}), &big));
+    assert!(!ap::unit::pc::free(&f, &json!({}), &dir));
+
+    // 2. Malformed hosts in policy -> do not ask, never refuse the look.
+    let path = f.t.join("policy.json");
+    let mut pol: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    pol["hosts"] = json!({"pc": "malformed"});
+    std::fs::write(&path, pol.to_string()).unwrap();
+    assert!(!ap::unit::pc::free(&f, &json!({}), &small));
+    let (v, status) = f.ok(&f.req("unit", "u1"));
+    assert_eq!(status, 0);
+    assert!(v.get("host").is_none() && f.tailscale_calls.is_empty());
+    assert_eq!(f_last_run_role(&f), "reviewer");
+}
+
+// spec: specs/ap/unit-review.md#R36
+#[test]
+fn pc_earlier_report_size_and_cut_finish_and_agy_page_look() {
+    // 1. Fresh Claude page look with a small earlier report asks for PC; one over 1 MiB stays local.
+    let mut f = F::new();
+    let first = first_look(&mut f, "repair");
+    let first_key = first["review"].as_str().unwrap().to_owned();
+    let report = first["report"].as_str().unwrap().to_owned();
+    f.tick(5);
+    f.amend("u1");
+    enable_pc(&f, true);
+
+    let mut r = f.req("unit", "u1");
+    r["earlier"] = json!([first_key]);
+    let (with_small, status) = f.ok(&r);
+    assert_eq!(
+        (status, &with_small["host"], &with_small["host_reason"]),
+        (0, &json!("pc"), &Value::Null),
+        "{with_small}"
+    );
+
+    f.tick(5);
+    f.amend("u1");
+    std::fs::write(&report, vec![b'x'; (1 << 20) + 1]).unwrap();
+    let ts_before = f.tailscale_calls.len();
+    let mut r = f.req("unit", "u1");
+    r["earlier"] = json!([first_key]);
+    let (with_big, status) = f.ok(&r);
+    assert_eq!(status, 0);
+    assert!(with_big.get("host").is_none());
+    assert_eq!(f.tailscale_calls.len(), ts_before);
+
+    // 2. A cut PC look completed with `finish` keeps `host` and `host_reason` in its answer.
+    let mut cf = F::new();
+    enable_pc(&cf, true);
+    cf.die_after = Some("close_run");
+    let _ = cf.refusal(&cf.req("unit", "u1"));
+    (cf.dead, cf.die_after) = (false, None);
+    let running = cf
+        .reviews_of("unit", "u1")
+        .into_iter()
+        .find(|(_, r)| r["status"] == "running")
+        .unwrap()
+        .0;
+    let (fin, status) = cf.ok(&ending(&cf, "finish", &running));
+    assert_eq!(
+        (status, &fin["verdict"], &fin["host"], &fin["host_reason"]),
+        (0, &json!("accept"), &json!("pc"), &Value::Null),
+        "{fin}"
+    );
+
+    // 3. A fresh agy page look of a unit with a repository stays local and does not ask for PC.
+    let mut af = F::new();
+    af.agy_policy(json!({}));
+    enable_pc(&af, true);
+    let mut r = af.req("unit", "u1");
+    r["reviewer"] = json!({"runtime": "agy", "model": "gemini-4-neon-high", "effort": "high"});
+    let (agy_v, status) = af.ok(&r);
+    assert_eq!(status, 0, "{agy_v}");
+    assert!(agy_v.get("host").is_none() && af.tailscale_calls.is_empty());
+    assert_eq!(f_last_run_role(&af), "reviewer");
 }
