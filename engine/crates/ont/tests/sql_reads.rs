@@ -1416,25 +1416,23 @@ fn read_only_directory_store_answers() {
         .unwrap();
     }
 
-    // Confirm on the writable store that basis has no `immutable` member.
-    let writable_search = ont::run(
-        &[
-            "--sql-store".into(),
-            src.display().to_string(),
-            "--now".into(),
-            NOW.to_string(),
-            "search".into(),
-        ],
-        br#"{"object_type":"item"}"#.as_slice(),
-        0,
-        0,
-    );
-    assert_eq!(writable_search.code, 0, "{}", writable_search.stderr);
-    let writable_body: Value = serde_json::from_str(&writable_search.stdout).unwrap();
-    assert!(
-        writable_body["result"]["basis"].get("immutable").is_none(),
-        "{writable_body}"
-    );
+    // Confirm on the writable store that basis has no `immutable` member,
+    // using an explicit role-free Context so caller env vars (e.g. ONT_ROLE)
+    // do not affect the test.
+    let writable_ctx = ont::Context::new(src.clone(), NOW);
+    let writable_answer = ont::cli::execute_sql(
+        ont::cli::Op::Search,
+        br#"{"object_type":"item"}"#,
+        &writable_ctx,
+        &src,
+    )
+    .unwrap();
+    match writable_answer {
+        ont::Answer::Enveloped { result, .. } => {
+            assert!(result["basis"].get("immutable").is_none(), "{result}");
+        }
+        other => panic!("unexpected answer: {other:?}"),
+    }
 
     // Copy only the WAL-mode .sqlite file (no -wal and no -shm) into `ro`.
     let dst = ro.join("alpha.sqlite");
@@ -1536,6 +1534,7 @@ fn read_only_directory_store_answers() {
                     .args(&ont_args)
                     .env_remove("ONT_FN_READ_ONLY")
                     .env_remove("ONT_ROLE")
+                    .env_remove("ONT_AGENT")
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
@@ -1579,6 +1578,7 @@ fn read_only_directory_store_answers() {
                     .args(&sh_args)
                     .env_remove("ONT_FN_READ_ONLY")
                     .env_remove("ONT_ROLE")
+                    .env_remove("ONT_AGENT")
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
@@ -1597,10 +1597,59 @@ fn read_only_directory_store_answers() {
                 (out.status.code().unwrap_or(-1), body, stderr)
             }
             Mode::InProcess => {
-                let owned: Vec<String> = ont_args.iter().map(|s| s.to_string()).collect();
-                let out = ont::run(&owned, input.as_bytes(), 0, 0);
-                let body: Value = serde_json::from_str(out.stdout.trim()).unwrap_or(Value::Null);
-                (out.code, body, out.stderr)
+                // Dispatch with an explicit role-free Context so caller env vars
+                // (e.g. ONT_ROLE, ONT_AGENT, ONT_FN_READ_ONLY) are ignored.
+                let ctx = ont::Context::new(ro.clone(), NOW);
+                let bytes = input.as_bytes();
+                let res = match sub_args {
+                    ["search"] => ont::cli::execute_sql(ont::cli::Op::Search, bytes, &ctx, &ro),
+                    ["get"] => ont::cli::execute_sql(ont::cli::Op::Get, bytes, &ctx, &ro),
+                    ["around"] => ont::cli::execute_sql(ont::cli::Op::Around, bytes, &ctx, &ro),
+                    ["aggregate"] => {
+                        ont::cli::execute_sql(ont::cli::Op::Aggregate, bytes, &ctx, &ro)
+                    }
+                    ["describe"] => ont::cli::execute_sql(ont::cli::Op::Describe, bytes, &ctx, &ro),
+                    ["log"] => ont::cli::execute_sql(ont::cli::Op::Log, bytes, &ctx, &ro),
+                    ["render"] => ont::render::render(
+                        &ctx,
+                        &ont::render::RenderRequest::parse(bytes).unwrap(),
+                    ),
+                    ["fn", name] => ont::function::call_sql(
+                        &ctx,
+                        &ont::function::FnRequest::parse_stdin(name, bytes).unwrap(),
+                        &ro,
+                    ),
+                    ["action", "list"] => ont::action::list_actions_sql(
+                        &ctx,
+                        &ont::action::ListActionsRequest::parse(bytes).unwrap(),
+                        &ro,
+                    ),
+                    ["action", "validate"] => ont::action::validate_action_sql(
+                        &ctx,
+                        &ont::action::ValidateActionRequest::parse(bytes).unwrap(),
+                        &ro,
+                    ),
+                    other => panic!("unexpected sub_args in InProcess mode: {other:?}"),
+                };
+                match res {
+                    Ok(ont::Answer::Plain(v)) => (0, v, String::new()),
+                    Ok(ont::Answer::Enveloped { result, .. }) => {
+                        (0, json!({"status": "ok", "result": result}), String::new())
+                    }
+                    Ok(ont::Answer::Failed { result, .. }) => (
+                        2,
+                        json!({"status": "source_failed", "result": result}),
+                        String::new(),
+                    ),
+                    Err(ont::Failure::Refused(r)) => (
+                        2,
+                        json!({"status": "refused", "code": r.code}),
+                        String::new(),
+                    ),
+                    Err(ont::Failure::Internal(i)) => {
+                        (1, Value::Null, format!("{}@{}:{}", i.code, i.file, i.line))
+                    }
+                }
             }
         }
     };
