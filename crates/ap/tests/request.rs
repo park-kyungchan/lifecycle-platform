@@ -2736,6 +2736,43 @@ fn r28_stop_upgrades_unverified_hook_records_preserving_words_said_at_and_route(
     let _ = hook(&mut f2, None, &stop_bad);
     assert_eq!(f2.reads.get(), reads_before);
     assert_eq!(f2.request("rq3")["words_verified"], false);
+
+    // 6. Truncated (>24 KiB) unverified hook record routed `aside` upgrades preserving `truncated` and `aside` reason.
+    let mut f3 = F::new();
+    let long_prompt = format!("{}가", "z".repeat(3_999)) + &"q".repeat(30_000);
+    assert_eq!(
+        hook(&mut f3, None, &submitted(&long_prompt)),
+        Some(unverified("rq3"))
+    );
+    let long_said_at = f3.request("rq3")["said_at"].as_str().unwrap().to_owned();
+    assert_eq!(f3.request("rq3")["truncated"], true);
+    run(
+        &mut f3,
+        &json!({
+            "op": "route",
+            "request_id": "rt-aside",
+            "agent": "lead",
+            "session": "sess-1",
+            "request": "rq3",
+            "aside": "question answered"
+        }),
+    );
+    f3.files
+        .insert(hooked(), lines(&[typed(T, &long_prompt), answer(T)]));
+    assert_eq!(hook(&mut f3, None, &stopped("sess-1")), None);
+    assert_eq!(f3.request("rq3")["status"], "superseded");
+    let upgraded_long = f3
+        .requests()
+        .into_iter()
+        .find(|(_, o)| o["status"] == "current")
+        .unwrap();
+    assert_eq!(upgraded_long.1["words"], "z".repeat(3_999));
+    assert_eq!(upgraded_long.1["truncated"], true);
+    assert_eq!(upgraded_long.1["words_verified"], true);
+    assert_eq!(upgraded_long.1["record"], hooked());
+    assert_eq!(upgraded_long.1["said_at"], long_said_at);
+    assert_eq!(upgraded_long.1["route"], "aside");
+    assert_eq!(upgraded_long.1["route_reason"], "question answered");
 }
 // spec: specs/ap/request.md#R29
 #[test]
