@@ -290,19 +290,40 @@ pub fn execute(op: Op, request: &[u8], ctx: &Context) -> Result<Answer, Failure>
 /// store core under `dir` (`specs/ont/read-sql.md` R2); any other operation
 /// is `invalid_argument` at `--sql-store`.
 pub fn execute_sql(op: Op, request: &[u8], ctx: &Context, dir: &Path) -> Result<Answer, Failure> {
-    match op {
-        Op::Get => crate::sql::get(ctx, request, dir),
-        Op::Search => crate::sql::search(ctx, request, dir),
-        Op::Around => crate::sql::around(ctx, request, dir),
-        Op::Aggregate => crate::sql::aggregate(ctx, request, dir),
-        Op::Log => crate::sql::log(ctx, request, dir),
-        Op::Describe => crate::sql::describe(ctx, request, dir),
-        _ => Err(crate::usage::invalid(
-            "--sql-store",
-            "option must be used with its command listed by ont help",
-        )
-        .into()),
-    }
+    let (cmd, result) = match op {
+        Op::Get => (
+            crate::usage::Command::Get,
+            crate::sql::get(ctx, request, dir),
+        ),
+        Op::Search => (
+            crate::usage::Command::Search,
+            crate::sql::search(ctx, request, dir),
+        ),
+        Op::Around => (
+            crate::usage::Command::Around,
+            crate::sql::around(ctx, request, dir),
+        ),
+        Op::Aggregate => (
+            crate::usage::Command::Aggregate,
+            crate::sql::aggregate(ctx, request, dir),
+        ),
+        Op::Log => (
+            crate::usage::Command::Log,
+            crate::sql::log(ctx, request, dir),
+        ),
+        Op::Describe => (
+            crate::usage::Command::Describe,
+            crate::sql::describe(ctx, request, dir),
+        ),
+        _ => {
+            return Err(crate::usage::invalid(
+                "--sql-store",
+                "option must be used with its command listed by ont help",
+            )
+            .into());
+        }
+    };
+    result.map_err(|f| crate::usage::attach_command_hint(cmd, f))
 }
 
 /// The operations of MCP's tools and of `ont serve`'s `/v1` reads and
@@ -320,15 +341,33 @@ pub(crate) fn execute_sql_served(
 ) -> Result<Answer, Failure> {
     match op {
         Op::SetRead => {
-            let value: Value = parse_request(request)?;
-            match value.get("op").and_then(Value::as_str) {
-                Some("aggregate") => crate::sql::aggregate(ctx, request, dir),
-                Some("search_around") => crate::sql::around(ctx, request, dir),
-                _ => crate::sql::search(ctx, request, dir),
-            }
+            let value: Value = parse_request(request).map_err(|r| {
+                crate::usage::attach_command_hint_refusal(crate::usage::Command::Search, r)
+            })?;
+            let (cmd, result) = match value.get("op").and_then(Value::as_str) {
+                Some("aggregate") => (
+                    crate::usage::Command::Aggregate,
+                    crate::sql::aggregate(ctx, request, dir),
+                ),
+                Some("search_around") => (
+                    crate::usage::Command::Around,
+                    crate::sql::around(ctx, request, dir),
+                ),
+                _ => (
+                    crate::usage::Command::Search,
+                    crate::sql::search(ctx, request, dir),
+                ),
+            };
+            result.map_err(|f| crate::usage::attach_command_hint(cmd, f))
         }
-        Op::Index => crate::index::index_sql(ctx, &IndexRequest::parse(request)?, dir),
-        Op::Fn => crate::function::call_sql(ctx, &crate::function::FnRequest::parse(request)?, dir),
+        Op::Index => IndexRequest::parse(request)
+            .map_err(Failure::from)
+            .and_then(|req| crate::index::index_sql(ctx, &req, dir))
+            .map_err(|f| crate::usage::attach_command_hint(crate::usage::Command::Index, f)),
+        Op::Fn => crate::function::FnRequest::parse(request)
+            .map_err(Failure::from)
+            .and_then(|req| crate::function::call_sql(ctx, &req, dir))
+            .map_err(|f| crate::usage::attach_command_hint(crate::usage::Command::Fn, f)),
         _ => execute_sql(op, request, ctx, dir),
     }
 }
@@ -401,6 +440,16 @@ fn check_options(cli: &Cli, command: crate::usage::Command) -> Result<(), Refusa
 
 fn dispatch(cli: &Cli, stdin: impl Read, ctx: &Context) -> Result<Answer, Failure> {
     let command = crate::usage::resolve(&cli.command)?;
+    dispatch_command(cli, command, stdin, ctx)
+        .map_err(|f| crate::usage::attach_command_hint(command, f))
+}
+
+fn dispatch_command(
+    cli: &Cli,
+    command: crate::usage::Command,
+    stdin: impl Read,
+    ctx: &Context,
+) -> Result<Answer, Failure> {
     check_options(cli, command)?;
     check_legacy_default(cli)?;
     let dir = cli.sql_dir();
@@ -595,6 +644,7 @@ pub(crate) fn render(result: Result<Answer, Failure>, now: u64) -> Outcome {
             result,
         }) => envelope(&pins, revision, result, now, "source_failed", 2),
         Err(Failure::Refused(refusal)) => {
+            let refusal = crate::refusal::ensure_hint(refusal);
             let mut body = Map::new();
             body.insert("status".into(), json!("refused"));
             body.insert("code".into(), json!(refusal.code));
@@ -648,14 +698,14 @@ pub fn run(args: &[String], stdin: impl Read, real_uid: u32, effective_uid: u32)
         return render(Err(read_only_refusal().into()), 0);
     }
     if cli.store_given && cli.sql_store.is_some() {
-        return render(
-            Err(crate::usage::invalid(
-                "--sql-store",
-                "use --store PATH or --sql-store DIR, not both",
-            )
-            .into()),
-            0,
+        let mut r = crate::usage::invalid(
+            "--sql-store",
+            "use --store PATH or --sql-store DIR, not both",
         );
+        if let Ok(cmd) = crate::usage::resolve(&cli.command) {
+            r = crate::usage::attach_command_hint_refusal(cmd, r);
+        }
+        return render(Err(r.into()), 0);
     }
     if cli.now.is_some() && !cli.store_given && cli.sql_store.is_none() {
         return render(
@@ -701,7 +751,8 @@ pub fn run(args: &[String], stdin: impl Read, real_uid: u32, effective_uid: u32)
         return run_serve(&cli);
     }
     let now = cli.now.unwrap_or_else(now_seconds);
-    let is_action_cmd = crate::usage::resolve(&cli.command).is_ok_and(|c| {
+    let resolved_cmd = crate::usage::resolve(&cli.command).ok();
+    let is_action_cmd = resolved_cmd.is_some_and(|c| {
         matches!(
             c,
             crate::usage::Command::ActionList
@@ -715,7 +766,17 @@ pub fn run(args: &[String], stdin: impl Read, real_uid: u32, effective_uid: u32)
         match cli.client.as_deref() {
             None => "cli".to_string(),
             Some(c) if crate::mcp::valid_client(c) => c.to_string(),
-            Some(_) => return render(Err(Refusal::input("invalid_request", "--client", "1 to 32 ASCII characters: lowercase letter or digit first; then lowercase letters, digits, or hyphen").into()), now),
+            Some(_) => {
+                let mut r = Refusal::input(
+                    "invalid_request",
+                    "--client",
+                    "1 to 32 ASCII characters: lowercase letter or digit first; then lowercase letters, digits, or hyphen",
+                );
+                if let Some(cmd) = resolved_cmd {
+                    r = crate::usage::attach_command_hint_refusal(cmd, r);
+                }
+                return render(Err(r.into()), now);
+            }
         }
     } else {
         "cli".to_string()
@@ -805,7 +866,8 @@ fn render_command(
 fn run_gen(cli: &Cli) -> Outcome {
     let result = check_options(cli, crate::usage::Command::SchemaGen)
         .map_err(Failure::from)
-        .and_then(|()| crate::schema::generate_module(std::path::Path::new(&cli.command[2])));
+        .and_then(|()| crate::schema::generate_module(std::path::Path::new(&cli.command[2])))
+        .map_err(|f| crate::usage::attach_command_hint(crate::usage::Command::SchemaGen, f));
     match result {
         Ok(text) => Outcome {
             stdout: text,
@@ -821,19 +883,21 @@ fn run_gen(cli: &Cli) -> Outcome {
 /// runs). An explicit client name is checked before anything is read; absent
 /// --client leaves attribution to initialize clientInfo.name.
 fn run_mcp(cli: &Cli, stdin: impl Read, read_only: bool) -> Outcome {
+    let mcp_err = |r: Refusal| {
+        render(
+            Err(crate::usage::attach_command_hint_refusal(crate::usage::Command::Mcp, r).into()),
+            0,
+        )
+    };
     if let Some(option) = cli
         .given_options
         .iter()
         .find(|option| !crate::usage::allows(crate::usage::Command::Mcp, option))
     {
-        return render(
-            Err(crate::usage::invalid(
-                option,
-                "option is not allowed with mcp; use ont mcp --help",
-            )
-            .into()),
-            0,
-        );
+        return mcp_err(crate::usage::invalid(
+            option,
+            "option is not allowed with mcp; use ont mcp --help",
+        ));
     }
     if let Err(failure) = check_legacy_default(cli) {
         return render(Err(failure), 0);
@@ -841,7 +905,13 @@ fn run_mcp(cli: &Cli, stdin: impl Read, read_only: bool) -> Outcome {
     let client = match cli.client.as_deref() {
         None => "",
         Some(client) if crate::mcp::valid_client(client) => client,
-        Some(_) => return render(Err(Refusal::input("invalid_request", "--client", "1 to 32 ASCII characters: lowercase letter or digit first; then lowercase letters, digits, or hyphen").into()), 0),
+        Some(_) => {
+            return mcp_err(Refusal::input(
+                "invalid_request",
+                "--client",
+                "1 to 32 ASCII characters: lowercase letter or digit first; then lowercase letters, digits, or hyphen",
+            ));
+        }
     };
     crate::mcp::install_panic_recorder();
     let dir = cli.sql_dir();
@@ -866,23 +936,26 @@ fn run_mcp(cli: &Cli, stdin: impl Read, read_only: bool) -> Outcome {
 /// `ont serve --bind ADDR:PORT [--tailscale-socket PATH] [--client NAME]`:
 /// HTTP/1.1 tailnet server authenticated by Tailscale LocalAPI whois.
 fn run_serve(cli: &Cli) -> Outcome {
+    let serve_err = |r: Refusal| {
+        render(
+            Err(crate::usage::attach_command_hint_refusal(crate::usage::Command::Serve, r).into()),
+            0,
+        )
+    };
     if let Err(r) = check_options(cli, crate::usage::Command::Serve) {
-        return render(Err(r.into()), 0);
+        return serve_err(r);
     }
     if let Err(failure) = check_legacy_default(cli) {
         return render(Err(failure), 0);
     }
     let Some(bind_raw) = cli.bind.as_deref() else {
-        return render(
-            Err(crate::usage::invalid("--bind", "required ADDR:PORT on a Tailscale IP").into()),
-            0,
-        );
+        return serve_err(crate::usage::invalid(
+            "--bind",
+            "required ADDR:PORT on a Tailscale IP",
+        ));
     };
     let Ok(addr) = bind_raw.parse::<std::net::SocketAddr>() else {
-        return render(
-            Err(crate::usage::invalid("--bind", "ADDR:PORT socket address").into()),
-            0,
-        );
+        return serve_err(crate::usage::invalid("--bind", "ADDR:PORT socket address"));
     };
     if !crate::serve::is_tailnet_ip(addr.ip()) {
         return render(
@@ -903,24 +976,20 @@ fn run_serve(cli: &Cli) -> Outcome {
         || socket_raw.as_bytes().contains(&0)
         || !std::path::Path::new(socket_raw).is_absolute()
     {
-        return render(
-            Err(crate::usage::invalid("--tailscale-socket", "an absolute path without NUL").into()),
-            0,
-        );
+        return serve_err(crate::usage::invalid(
+            "--tailscale-socket",
+            "an absolute path without NUL",
+        ));
     }
     let client = match cli.client.as_deref() {
         None => "",
         Some(client) if crate::mcp::valid_client(client) => client,
         Some(_) => {
-            return render(
-                Err(Refusal::input(
-                    "invalid_request",
-                    "--client",
-                    "1 to 32 ASCII characters: lowercase letter or digit first; then lowercase letters, digits, or hyphen",
-                )
-                .into()),
-                0,
-            );
+            return serve_err(Refusal::input(
+                "invalid_request",
+                "--client",
+                "1 to 32 ASCII characters: lowercase letter or digit first; then lowercase letters, digits, or hyphen",
+            ));
         }
     };
     let dir = cli.sql_dir();

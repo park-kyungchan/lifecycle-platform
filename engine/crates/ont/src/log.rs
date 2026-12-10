@@ -524,6 +524,8 @@ struct RefusedEntry {
     parameters: Value,
     code: String,
     failed: Option<Value>,
+    field: Option<String>,
+    parameter: Option<String>,
     request_id: Option<String>,
 }
 
@@ -543,7 +545,7 @@ impl RefusedStream<'_> {
             return Ok(());
         }
         let sql = format!(
-            "SELECT seq,action_type,domain,actor,submitted_at,parameters,code,failed,request_id \
+            "SELECT seq,action_type,domain,actor,submitted_at,parameters,basis,code,failed,request_id \
              FROM action_log WHERE outcome='refused' AND seq {} ?1 ORDER BY seq DESC LIMIT ?2",
             if self.inclusive { "<=" } else { "<" }
         );
@@ -559,19 +561,29 @@ impl RefusedStream<'_> {
                     r.get::<_, String>(3)?,
                     r.get::<_, i64>(4)?,
                     r.get::<_, String>(5)?,
-                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, String>(6)?,
                     r.get::<_, Option<String>>(7)?,
                     r.get::<_, Option<String>>(8)?,
+                    r.get::<_, Option<String>>(9)?,
                 ))
             })
             .map_err(sql_db)?;
         let failure = || Failure::Internal(crate::internal!("store_failure"));
         let json = |text: &str| serde_json::from_str::<Value>(text).map_err(|_| failure());
         for row in raw {
-            let (seq, action_type, domain, actor, at, parameters, code, failed, request_id) =
+            let (seq, action_type, domain, actor, at, parameters, basis, code, failed, request_id) =
                 row.map_err(sql_db)?;
             let code = code.ok_or_else(failure)?;
             let failed = failed.as_deref().map(json).transpose()?;
+            let basis = json(&basis)?;
+            let field = basis
+                .get("field")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let parameter = basis
+                .get("parameter")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             self.buffer.push_back((
                 seq,
                 RefusedEntry {
@@ -582,6 +594,8 @@ impl RefusedStream<'_> {
                     parameters: json(&parameters)?,
                     code,
                     failed,
+                    field,
+                    parameter,
                     request_id,
                 },
             ));
@@ -626,6 +640,12 @@ fn refused_sql_row(entry: &RefusedEntry, parameters: bool) -> Value {
     row.insert("code".into(), json!(entry.code));
     if let Some(failed) = &entry.failed {
         row.insert("failed".into(), failed.clone());
+    }
+    if let Some(field) = &entry.field {
+        row.insert("field".into(), json!(field));
+    }
+    if let Some(parameter) = &entry.parameter {
+        row.insert("parameter".into(), json!(parameter));
     }
     if let Some(request_id) = &entry.request_id {
         row.insert("request_id".into(), json!(request_id));
@@ -947,7 +967,7 @@ fn read_refused_by_id(
         let mut stmt = snapshot
             .connection()
             .prepare(
-                "SELECT seq,action_type,actor,submitted_at,parameters,code,failed,request_id,schema_version \
+                "SELECT seq,action_type,actor,submitted_at,parameters,basis,code,failed,request_id,schema_version \
                  FROM action_log WHERE outcome='refused' AND request_id IS NOT NULL ORDER BY seq DESC LIMIT ?1",
             )
             .map_err(sql_db)?;
@@ -959,16 +979,17 @@ fn read_refused_by_id(
                     r.get::<_, String>(2)?,
                     r.get::<_, i64>(3)?,
                     r.get::<_, String>(4)?,
-                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, String>(5)?,
                     r.get::<_, Option<String>>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, i64>(8)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, i64>(9)?,
                 ))
             })
             .map_err(sql_db)?;
         let mut read = 0usize;
         for row in raw {
-            let (seq, action_type, actor, at, parameters, code, failed, request_id, version) =
+            let (seq, action_type, actor, at, parameters, basis, code, failed, request_id, version) =
                 row.map_err(sql_db)?;
             read += 1;
             let actor: Value = serde_json::from_str(&actor).map_err(|_| failure())?;
@@ -979,7 +1000,8 @@ fn read_refused_by_id(
             if crate::action::request_action_id(client, agent, &request_id) != action_id {
                 continue;
             }
-            // The row as the refusal line of `action.md` R93.
+            // The row as the refusal line of `action.md` R93, plus `field` and
+            // `parameter` kept in `action_log.basis` (`read-sql.md` R33).
             let mut line = Map::new();
             line.insert("action_type".into(), json!(action_type));
             line.insert("actor".into(), actor);
@@ -990,6 +1012,13 @@ fn read_refused_by_id(
             if let Some(failed) = failed {
                 let failed: Value = serde_json::from_str(&failed).map_err(|_| failure())?;
                 line.insert("failed".into(), failed);
+            }
+            let basis: Value = serde_json::from_str(&basis).map_err(|_| failure())?;
+            if let Some(field) = basis.get("field").and_then(Value::as_str) {
+                line.insert("field".into(), json!(field));
+            }
+            if let Some(parameter) = basis.get("parameter").and_then(Value::as_str) {
+                line.insert("parameter".into(), json!(parameter));
             }
             line.insert("outcome".into(), json!("refused"));
             let parameters: Value = serde_json::from_str(&parameters).map_err(|_| failure())?;
@@ -1057,7 +1086,7 @@ fn refused_row(line: &[u8], filter: &Filter) -> Option<(String, String, u64, Val
     );
     row.insert("outcome".into(), json!("refused"));
     row.insert("code".into(), json!(code));
-    for key in ["failed", "request_id"] {
+    for key in ["failed", "field", "parameter", "request_id"] {
         if let Some(v) = m.get(key) {
             row.insert(key.into(), v.clone());
         }

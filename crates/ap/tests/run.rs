@@ -4501,8 +4501,6 @@ fn g1_refusals_name_their_field_and_come_before_any_effect() {
     f.agy_lines(&g_run("stage ok"));
     let bare = f.t.join("g0");
     std::fs::create_dir_all(&bare).unwrap();
-    let configured = f.agy_home("g3");
-    std::fs::create_dir_all(f.t.join("g3/.gemini/config")).unwrap();
     let dangling = f.t.join("g4/.gemini/antigravity-cli");
     std::fs::create_dir_all(&dangling).unwrap();
     std::os::unix::fs::symlink(f.p("nowhere"), dangling.join("antigravity-oauth-token")).unwrap();
@@ -4594,11 +4592,6 @@ fn g1_refusals_name_their_field_and_come_before_any_effect() {
         (
             "account",
             Box::new(set("account", json!(bare.to_str().unwrap()))),
-            "invalid_input@account",
-        ),
-        (
-            "account",
-            Box::new(set("account", json!(configured))),
             "invalid_input@account",
         ),
         (
@@ -15104,4 +15097,103 @@ fn r73_token_expired_gates_block_resume_when_conditions_fail() {
         (3, Some("failed"), 1),
         "{v}"
     );
+}
+
+// spec: specs/ap/run.md#R47
+// spec: specs/ap/run.md#R50
+#[test]
+fn r47_agy_account_with_gemini_config_is_admitted_and_never_linked() {
+    let mut f = Fake::new();
+    f.agy_lines(&g_run("stage ok"));
+
+    // Host skills exist so the limited launch exercises the skills RO mountpoint under `.gemini/config/skills`.
+    let host_skills = f.t.join("home/.agents/skills/sample");
+    std::fs::create_dir_all(&host_skills).unwrap();
+    std::fs::write(host_skills.join("SKILL.md"), "# Sample\n").unwrap();
+
+    // Template account holds `.gemini/config/mcp_config.json` (e.g. after direct `agy` CLI use).
+    f.agy_home("g1");
+    let account = f.t.join("g1");
+    std::fs::write(account.join(".gemini/AGENTS.md"), "instructions").unwrap();
+    std::fs::write(account.join(".gemini/GEMINI.md"), "instructions").unwrap();
+    let tpl_cfg = account.join(".gemini/config");
+    std::fs::create_dir_all(&tpl_cfg).unwrap();
+    let tpl_mcp = tpl_cfg.join("mcp_config.json");
+    std::fs::write(&tpl_mcp, r#"{"mcpServers":{"template":{}}}"#).unwrap();
+    let token = account.join(".gemini/antigravity-cli/antigravity-oauth-token");
+
+    // 1. Without `limits`: admitted, and the stage home holds only the three links and no `.gemini/config`.
+    let (v_plain, status) = f.run(&f.agy("r47-plain.md")).unwrap();
+    assert_eq!(
+        (status, v_plain["state"].as_str()),
+        (0, Some("ok")),
+        "{v_plain}"
+    );
+    let seen_plain = std::fs::read_to_string(f.t.join("bin/home.1")).unwrap();
+    let mut got_plain: Vec<&str> = seen_plain.lines().collect();
+    got_plain.sort();
+    let want_plain_str = format!(
+        ". d \n./.gemini d \n./.gemini/AGENTS.md l {a}/.gemini/AGENTS.md\n./.gemini/GEMINI.md l {a}/.gemini/GEMINI.md\n./.gemini/antigravity-cli d \n./.gemini/antigravity-cli/antigravity-oauth-token l {t}\n",
+        a = account.display(),
+        t = token.display()
+    );
+    let mut want_plain: Vec<&str> = want_plain_str.lines().collect();
+    want_plain.sort();
+    assert_eq!(got_plain, want_plain, "{seen_plain}");
+    assert!(!seen_plain.contains(".gemini/config"), "{seen_plain}");
+    assert!(!seen_plain.contains("mcp_config.json"), "{seen_plain}");
+
+    // 2. With `limits`: admitted, stage home holds only `prepare_agy_limited_home`'s `.gemini/config`
+    //    dir (no `mcp_config.json`, no link into `<account>/.gemini/config`), and `bwrap` binds only
+    //    host skills at `<home>/.gemini/config/skills`.
+    let (v_lim, status) = f.run(&f.agy_limited("r47-lim.md")).unwrap();
+    assert_eq!(
+        (status, v_lim["state"].as_str()),
+        (0, Some("ok")),
+        "{v_lim}"
+    );
+    let lim_home = f.agy_home_of(&v_lim);
+    let seen_lim = std::fs::read_to_string(f.t.join("bin/home.2")).unwrap();
+    let mut got_lim: Vec<&str> = seen_lim.lines().collect();
+    got_lim.sort();
+    let want_lim_str = format!(
+        ". d \n./.gemini d \n./.gemini/AGENTS.md l {a}/.gemini/AGENTS.md\n./.gemini/GEMINI.md l {a}/.gemini/GEMINI.md\n./.gemini/antigravity-cli d \n./.gemini/antigravity-cli/antigravity-oauth-token f \n./.gemini/config d \n",
+        a = account.display(),
+    );
+    let mut want_lim: Vec<&str> = want_lim_str.lines().collect();
+    want_lim.sort();
+    assert_eq!(got_lim, want_lim, "{seen_lim}");
+    assert!(!seen_lim.contains("mcp_config.json"), "{seen_lim}");
+    assert!(
+        !seen_lim.contains(&tpl_cfg.display().to_string()),
+        "stage home must not link into template .gemini/config: {seen_lim}"
+    );
+
+    let after = f.after_unit(1);
+    let skills_dst = format!("{}/.gemini/config/skills", lim_home.display());
+    assert!(
+        after.windows(3).any(|w| {
+            w == [
+                "--ro-bind",
+                f.p("home/.agents/skills").as_str(),
+                skills_dst.as_str(),
+            ]
+        }),
+        "limited agy stage must bind host skills RO at .gemini/config/skills: {after:?}"
+    );
+    assert!(
+        !after.iter().any(|w| {
+            w.contains("mcp_config.json") || w.contains(&tpl_cfg.display().to_string())
+        }),
+        "bwrap args must never bind template .gemini/config: {after:?}"
+    );
+    assert!(
+        !after.windows(3).any(|w| {
+            (w[0] == "--bind" || w[0] == "--ro-bind")
+                && w[2].contains(".gemini/config")
+                && w[2] != skills_dst
+        }),
+        "bwrap args must bind nothing under .gemini/config except skills: {after:?}"
+    );
+    assert!(tpl_mcp.is_file(), "template mcp_config.json stays intact");
 }

@@ -540,10 +540,29 @@ impl<'a> Server<'a> {
         };
         let arguments = &arguments;
         let request = arguments.to_string();
+        let cmd = match op {
+            ToolOp::Read(Op::Describe) => crate::usage::Command::Describe,
+            ToolOp::Read(Op::Get) => crate::usage::Command::Get,
+            ToolOp::Read(Op::Search) => crate::usage::Command::Search,
+            ToolOp::Read(Op::Around) => crate::usage::Command::Around,
+            ToolOp::Read(Op::Aggregate) => crate::usage::Command::Aggregate,
+            ToolOp::Read(Op::SetRead) => match arguments.get("op").and_then(Value::as_str) {
+                Some("aggregate") => crate::usage::Command::Aggregate,
+                Some("search_around") => crate::usage::Command::Around,
+                _ => crate::usage::Command::Search,
+            },
+            ToolOp::Read(Op::Index) => crate::usage::Command::Index,
+            ToolOp::Read(Op::Log) => crate::usage::Command::Log,
+            ToolOp::Read(Op::Fn) => crate::usage::Command::Fn,
+            ToolOp::ListActions => crate::usage::Command::ActionList,
+            ToolOp::Validate => crate::usage::Command::ActionValidate,
+            ToolOp::Apply => crate::usage::Command::ActionApply,
+        };
         let ran = catch_call_panic(|| {
             if let Some(dir) = &self.sql {
                 return render(
-                    self.run_sql(op, dir, (arguments, &request), &ctx, &check_role),
+                    self.run_sql(op, dir, (arguments, &request), &ctx, &check_role)
+                        .map_err(|f| crate::usage::attach_command_hint(cmd, f)),
                     now,
                 );
             }
@@ -575,7 +594,10 @@ impl<'a> Server<'a> {
                             })
                     }),
             };
-            render(result, now)
+            render(
+                result.map_err(|f| crate::usage::attach_command_hint(cmd, f)),
+                now,
+            )
         });
         let outcome = match ran {
             Ok(o) => o,

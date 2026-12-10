@@ -18,7 +18,7 @@
 //! find appends one `fn_calls` row; the present core refuses it.
 use crate::action::{DeclaredParameter, check_parameter_values};
 use crate::principal::{
-    EngineIdentity, GrantView, Principal, RoleResolver, not_granted, role_checked,
+    EngineIdentity, GrantView, Principal, RoleResolver, holding_roles, not_granted, role_checked,
 };
 use crate::{Answer, Context, Failure, READ_ONLY_ENV, Refusal, internal};
 use ont_core::schema::{FunctionDef, FunctionKind, PropertyType, ScalarType, Schema, SchemaSet};
@@ -182,7 +182,8 @@ pub(crate) fn grant_refusal(
             if principal.view().functions(&schema.domain).contains(name) {
                 return Ok(Ok(role.map(str::to_string)));
             }
-            Ok(Err(not_granted()))
+            let roles = holding_roles(schema, |g| g.functions.iter().any(|f| f == name));
+            Ok(Err(not_granted(&roles)))
         }
     }
 }
@@ -212,7 +213,10 @@ pub(crate) fn select_granted(
         .flat_map(|e| e.read.iter())
         .collect();
     match types.iter().find(|t| !readable.contains(t)) {
-        Some(t) => Err(not_granted().with("object_type", json!(t))),
+        Some(t) => {
+            let roles = holding_roles(schema, |g| g.scope.is_empty() && g.read.contains(t));
+            Err(not_granted(&roles).with("object_type", json!(t)))
+        }
         None => Ok(()),
     }
 }
@@ -596,7 +600,7 @@ pub fn call_sql(ctx: &Context, req: &FnRequest, dir: &Path) -> Result<Answer, Fa
         // domain's file read-write for the append, skipping silently on EROFS/EACCES.
         let _ = store.write_domain(&domain, |w| w.log_fn_call(&call));
     }
-    result
+    result.map_err(|f| crate::usage::attach_command_hint(crate::usage::Command::Fn, f))
 }
 
 /// The call after the find: R21, R6, then the body of its kind.

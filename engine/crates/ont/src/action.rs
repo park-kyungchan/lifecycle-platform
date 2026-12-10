@@ -1,6 +1,6 @@
 //! Actions: list, validate, apply and batch over `ont-sql`.
 use crate::principal::{
-    EngineIdentity, GrantView, Principal, RoleResolver, not_granted, role_checked,
+    EngineIdentity, GrantView, Principal, RoleResolver, holding_roles, not_granted, role_checked,
 };
 use crate::store_types::{ActionLogEntry, Append, HeadAccess, SchemaHead};
 use crate::{Answer, Context, Failure, Refusal, internal, sha256_hex};
@@ -196,6 +196,56 @@ fn parameter_refusal(field: &str, rule: &str) -> Refusal {
 }
 fn invalid_parameter(field: &str, rule: &str) -> Failure {
     parameter_refusal(field, rule).into()
+}
+fn invalid_parameter_with_hint(field: &str, rule: &str, hint: String) -> Failure {
+    parameter_refusal(field, rule)
+        .with("hint", json!(hint))
+        .into()
+}
+fn scalar_type_name(s: ScalarType) -> &'static str {
+    match s {
+        ScalarType::String => "string",
+        ScalarType::Integer => "integer",
+        ScalarType::Boolean => "boolean",
+        ScalarType::Decimal => "decimal",
+        ScalarType::Timestamp => "timestamp",
+        ScalarType::Date => "date",
+    }
+}
+fn describe_parameter_type(schema: &Schema, ty: &PropertyType) -> String {
+    match ty {
+        PropertyType::Scalar(s) => scalar_type_name(*s).to_string(),
+        PropertyType::Ref(r) => format!(
+            "{{\"ref\":\"{}\"}} (Id object {{object_type, namespace, native_key}})",
+            r.target
+        ),
+        PropertyType::ValueType(vt) => {
+            let base = serde_json::to_value(ty).unwrap_or(Value::Null).to_string();
+            match schema.value_types.get(&vt.value_type) {
+                Some(def) if def.enum_values.as_ref().is_some_and(|v| !v.is_empty()) => {
+                    let allowed: Vec<String> = def
+                        .enum_values
+                        .as_ref()
+                        .into_iter()
+                        .flatten()
+                        .map(Value::to_string)
+                        .collect();
+                    format!("{base} (allowed: {})", allowed.join(", "))
+                }
+                Some(def) => format!("{base} (base: {})", scalar_type_name(def.base)),
+                None => base,
+            }
+        }
+        PropertyType::Array(_) | PropertyType::Struct(_) => {
+            serde_json::to_value(ty).unwrap_or(Value::Null).to_string()
+        }
+    }
+}
+fn short_parameter_type(ty: &PropertyType) -> String {
+    match ty {
+        PropertyType::Scalar(s) => scalar_type_name(*s).to_string(),
+        _ => serde_json::to_value(ty).unwrap_or(Value::Null).to_string(),
+    }
 }
 /// A rule expression identifies an input only when exactly one supplied
 /// parameter feeds it. A referenced object's property is not in the request:
@@ -520,9 +570,22 @@ pub(crate) fn check_parameter_values(
     };
     for key in obj.keys() {
         if !declared.iter().any(|d| d.name == key) {
-            return Err(invalid_parameter(
+            let hint = if declared.is_empty() {
+                "This operation takes no parameters.".to_string()
+            } else {
+                let list: Vec<String> = declared
+                    .iter()
+                    .map(|d| {
+                        let req = if d.required { " (required)" } else { "" };
+                        format!("{}: {}{}", d.name, short_parameter_type(d.ty), req)
+                    })
+                    .collect();
+                format!("Declared parameters: {}", list.join(", "))
+            };
+            return Err(invalid_parameter_with_hint(
                 &parameter_field(key),
                 &format!("parameter must be declared by {declared_by}"),
+                hint,
             ));
         }
     }
@@ -532,29 +595,41 @@ pub(crate) fn check_parameter_values(
         match obj.get(name) {
             None => {
                 if def.required {
-                    return Err(invalid_parameter(
+                    return Err(invalid_parameter_with_hint(
                         &parameter_field(name),
                         "required parameter",
+                        format!(
+                            "Pass required parameter '{name}' of type {}.",
+                            describe_parameter_type(schema, def.ty)
+                        ),
                     ));
                 }
             }
             Some(Value::Null) if !def.required => {}
             Some(v) => {
                 if !value_matches(schema, def.ty, v) {
-                    return Err(invalid_parameter(
+                    return Err(invalid_parameter_with_hint(
                         &parameter_field(name),
                         &format!(
                             "must satisfy declared type {} and its value-type constraints",
                             serde_json::to_value(def.ty).unwrap_or(Value::Null)
+                        ),
+                        format!(
+                            "Parameter '{name}' requires type {}.",
+                            describe_parameter_type(schema, def.ty)
                         ),
                     ));
                 }
                 if let (Some(limit), Value::String(s)) = (def.max_bytes, v)
                     && s.len() as u64 > limit
                 {
-                    return Err(invalid_parameter(
+                    return Err(invalid_parameter_with_hint(
                         &parameter_field(name),
                         &format!("string at most {limit} UTF-8 bytes"),
+                        format!(
+                            "Parameter '{name}' (type {}) must be at most {limit} UTF-8 bytes.",
+                            describe_parameter_type(schema, def.ty)
+                        ),
                     ));
                 }
                 out.insert(name.to_string(), v.clone());
@@ -595,9 +670,18 @@ pub(crate) fn validate_parameters(
             && let Some(id) = out.get(name).and_then(id_from_value)
             && id.namespace != schema.namespace
         {
-            return Err(invalid_parameter(
+            return Err(invalid_parameter_with_hint(
                 &format!("{}/namespace", parameter_field(name)),
                 "key reference namespace must equal the action domain namespace",
+                format!(
+                    "Parameter '{name}' (type {}) must use namespace {{\"instance\":\"{}\",\"account\":\"{}\"}}.",
+                    at.parameters
+                        .get(name)
+                        .map(|d| describe_parameter_type(schema, &d.ty))
+                        .unwrap_or_else(|| "ref".to_string()),
+                    schema.namespace.instance,
+                    schema.namespace.account
+                ),
             ));
         }
     }
@@ -1411,12 +1495,35 @@ impl<'a> Planner<'a> {
         object_type: &str,
         what: &str,
     ) -> Failure {
-        let field = match (&rule.target, at.rule_target_parameter(rule, object_type)) {
-            (Some(_), Ok(Some(name))) => parameter_field(name),
-            (None, Ok(Some(name))) if self.params.contains_key(name) => parameter_field(name),
-            _ => "/parameters".to_string(),
+        let (field, hint) = match (&rule.target, at.rule_target_parameter(rule, object_type)) {
+            (Some(_), Ok(Some(name))) => (
+                parameter_field(name),
+                format!(
+                    "Pass parameter '{name}' of type {}.",
+                    at.parameters
+                        .get(name)
+                        .map(|d| describe_parameter_type(self.schema, &d.ty))
+                        .unwrap_or_else(|| format!("{{\"ref\":\"{object_type}\"}}"))
+                ),
+            ),
+            (None, Ok(Some(name))) if self.params.contains_key(name) => (
+                parameter_field(name),
+                format!(
+                    "Parameter '{name}' requires type {}.",
+                    at.parameters
+                        .get(name)
+                        .map(|d| describe_parameter_type(self.schema, &d.ty))
+                        .unwrap_or_else(|| format!("{{\"ref\":\"{object_type}\"}}"))
+                ),
+            ),
+            _ => (
+                "/parameters".to_string(),
+                format!(
+                    "Pass a reference parameter of type {{\"ref\":\"{object_type}\"}} (see ont action list)."
+                ),
+            ),
         };
-        invalid_parameter(&field, what)
+        invalid_parameter_with_hint(&field, what, hint)
     }
     fn required_target(
         &self,
@@ -2536,6 +2643,15 @@ pub fn list_actions_sql(
     req: &ListActionsRequest,
     dir: &Path,
 ) -> Result<Answer, Failure> {
+    list_actions_sql_inner(ctx, req, dir)
+        .map_err(|f| crate::usage::attach_command_hint(crate::usage::Command::ActionList, f))
+}
+
+fn list_actions_sql_inner(
+    ctx: &Context,
+    req: &ListActionsRequest,
+    dir: &Path,
+) -> Result<Answer, Failure> {
     let store = crate::sql::open_read_only(dir)?;
     let set = store.schema_set();
     refuse_unknown_domain(set, req)?;
@@ -2709,7 +2825,8 @@ pub(crate) fn admit_action(
     let principal = Principal::bind_role(set, role)?;
     if !principal.view().action_types(&schema.domain).contains(name) {
         if role_checked(schema) {
-            return Err(not_granted().into());
+            let roles = holding_roles(schema, |g| g.actions.iter().any(|a| a == name));
+            return Err(not_granted(&roles).into());
         }
         return Err(Refusal::new("action_forbidden").into());
     }
@@ -2723,7 +2840,8 @@ pub(crate) fn admit_action(
             .into_iter()
             .find(|f| !granted.contains(*f))
         {
-            return Err(not_granted().with("function", json!(function)).into());
+            let roles = holding_roles(schema, |g| g.functions.iter().any(|f| f == function));
+            return Err(not_granted(&roles).with("function", json!(function)).into());
         }
     }
     Ok(principal)
@@ -3191,7 +3309,7 @@ pub fn validate_action_sql(
             action_type: req.action_type.clone(),
             actor: actor_json(ctx, &identity, &req.agent, &req.session),
             parameters: canonical(&req.parameters),
-            basis: json!({"op":"validate_action"}),
+            basis: refused_basis(json!({"op":"validate_action"}), refusal),
             request_id: req.request_id.clone(),
             functions: calls.entries().to_vec(),
         };
@@ -3201,7 +3319,29 @@ pub fn validate_action_sql(
             write_refused_read_only(ctx, &store, &call, refusal);
         }
     }
-    result
+    result.map_err(|f| crate::usage::attach_command_hint(crate::usage::Command::ActionValidate, f))
+}
+
+/// Embed `field` and `parameter` (when present as strings on `refusal`) into
+/// the JSON `basis` column of a refused `action_log` row without changing the
+/// store format (`specs/ont/action-sql.md` R10, R17, R18).
+fn refused_basis(base: Value, refusal: &Refusal) -> Value {
+    let field = refusal.extra.get("field").and_then(Value::as_str);
+    let parameter = refusal.extra.get("parameter").and_then(Value::as_str);
+    if field.is_none() && parameter.is_none() {
+        return base;
+    }
+    let mut map = match base {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    };
+    if let Some(f) = field {
+        map.insert("field".into(), json!(f));
+    }
+    if let Some(p) = parameter {
+        map.insert("parameter".into(), json!(p));
+    }
+    Value::Object(map)
 }
 
 /// What a refused row of the second core holds but its code and `failed`
@@ -3322,6 +3462,15 @@ pub fn apply_action_sql(
     req: &ApplyActionRequest,
     dir: &Path,
 ) -> Result<Answer, Failure> {
+    apply_action_sql_inner(ctx, req, dir)
+        .map_err(|f| crate::usage::attach_command_hint(crate::usage::Command::ActionApply, f))
+}
+
+fn apply_action_sql_inner(
+    ctx: &Context,
+    req: &ApplyActionRequest,
+    dir: &Path,
+) -> Result<Answer, Failure> {
     // Read once, before any refusal: the one identity this call uses.
     let identity = ctx.identity()?;
     crate::refuse_read_only(ctx)?;
@@ -3350,7 +3499,7 @@ pub fn apply_action_sql(
             action_type: req.action_type.clone(),
             actor: actor_json(ctx, &identity, &req.agent, &req.session),
             parameters: canonical(&req.parameters),
-            basis: json!([]),
+            basis: refused_basis(json!([]), refusal),
             request_id: req.request_id.clone(),
             functions: calls.entries().to_vec(),
         };
@@ -3485,6 +3634,15 @@ pub fn apply_batch_sql(
     req: &ApplyBatchRequest,
     dir: &Path,
 ) -> Result<Answer, Failure> {
+    apply_batch_sql_inner(ctx, req, dir)
+        .map_err(|f| crate::usage::attach_command_hint(crate::usage::Command::ActionBatch, f))
+}
+
+fn apply_batch_sql_inner(
+    ctx: &Context,
+    req: &ApplyBatchRequest,
+    dir: &Path,
+) -> Result<Answer, Failure> {
     // Read once, before any refusal: the one identity this call uses.
     let identity = ctx.identity()?;
     crate::refuse_read_only(ctx)?;
@@ -3542,7 +3700,10 @@ pub fn apply_batch_sql(
             && records_refusal(refusal.code)
             && let Some(k) = item
             && k < found.resolved
-            && let Some(call) = call_of(k, json!({"op":"apply_batch","item":k}))
+            && let Some(call) = call_of(
+                k,
+                refused_basis(json!({"op":"apply_batch","item":k}), refusal),
+            )
         {
             write_refused(ctx, &mut store, &call, refusal);
         }
