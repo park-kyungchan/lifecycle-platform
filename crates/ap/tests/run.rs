@@ -14689,3 +14689,419 @@ fn claude_and_codex_do_not_resume_on_agy_error_404() {
         "{v}"
     );
 }
+
+const AGY_TOKEN_EXPIRED_STDERR: &str = concat!(
+    "error: Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent\": oauth2: token expired and refresh token is not set\n",
+    "AGY_ERROR: {\"short_error\":\"oauth2: token expired and refresh token is not set\",",
+    "\"status\":\"UNAUTHENTICATED\",\"error_code\":401,\"code_kind\":\"http\",\"retryable\":false,",
+    "\"error_id\":\"synthetic-expired-1\"}\n",
+);
+
+// spec: specs/ap/run.md#R28
+// spec: specs/ap/run.md#R71
+// spec: specs/ap/run.md#R73
+#[test]
+fn r73_token_expired_resumes_once_and_finishes_ok() {
+    let mut f = Fake::new();
+    let mut fail_result = g_failure(
+        "ERROR",
+        json!("oauth2: token expired and refresh token is not set"),
+    );
+    fail_result["result"]["usage"] = g_usage(120000, 15000, 0, 900000);
+    fail_result["result"]["num_turns"] = json!(1);
+    let fail_lines = vec![
+        g_init(),
+        g_step(0, "user_input", "DONE"),
+        g_step(42, "tool", "DONE"),
+        fail_result,
+    ];
+    let ok_lines = vec![
+        g_init(),
+        g_step(43, "user_input", "DONE"),
+        g_step(44, "tool", "DONE"),
+        g_result(
+            "SUCCESS",
+            json!("finished after token_expired resume\n"),
+            g_usage(15000, 300, 100, 40000),
+            json!(2),
+        ),
+    ];
+    write_agy_attempt(&f, 1, &fail_lines, Some(AGY_TOKEN_EXPIRED_STDERR), false, 1);
+    write_agy_attempt(&f, 2, &ok_lines, None, false, 0);
+
+    let mut r = f.agy("ok-expired.md");
+    r["role"] = json!("implementer");
+    let (v, status) = f.run(&r).unwrap();
+
+    assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
+    assert_eq!(f.launches.len(), 2, "{v}");
+    let attempts = v["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2, "{v}");
+    assert_eq!(
+        (
+            attempts[0]["state"].as_str(),
+            attempts[0]["worked"].as_bool(),
+            attempts[0]["continued"].as_bool(),
+            attempts[0]["asked"].as_bool(),
+            attempts[0]["resumed_after"].as_str(),
+        ),
+        (
+            Some("failed"),
+            Some(true),
+            Some(false),
+            Some(false),
+            Some("token_expired"),
+        )
+    );
+    assert_eq!(
+        (
+            attempts[1]["state"].as_str(),
+            attempts[1]["worked"].as_bool(),
+            attempts[1]["continued"].as_bool(),
+            attempts[1]["asked"].as_bool(),
+            attempts[1].get("resumed_after"),
+        ),
+        (Some("ok"), Some(true), Some(false), Some(false), None)
+    );
+    let sid = v["session"].as_str().unwrap();
+    assert!(!sid.is_empty());
+    assert_eq!(attempts[0]["session"].as_str(), Some(sid));
+    assert_eq!(attempts[1]["session"].as_str(), Some(sid));
+    assert_eq!(attempts[0]["account"], v["account"]);
+    assert_eq!(attempts[1]["account"], v["account"]);
+    let want_prompt = format!(
+        "Continue the task from where you stopped; your edits are in the worktree\nOriginal prompt: {}",
+        f.p("prompt.md")
+    );
+    assert_eq!(f.after_unit(1), f.agy_cli(&want_prompt, "5400s", Some(sid)));
+    assert_eq!(f.text("bin/prompt.2"), want_prompt);
+    assert_eq!(
+        std::fs::read(f.p("ok-expired.md")).unwrap(),
+        b"finished after token_expired resume\n"
+    );
+    assert_eq!(v["answer"]["path"], f.p("ok-expired.md"));
+    assert_eq!(v["tokens"]["input"], json!(120000 + 15000));
+    assert_eq!(v["tokens"]["output"], json!(15000 + 300));
+    assert_eq!(v["tokens"]["cache_read"], json!(900000 + 40000));
+    assert_eq!(v["tokens"]["cache_creation"], json!(0));
+    assert_eq!(v["turns"], json!(3));
+    let on_disk: Value =
+        serde_json::from_slice(&std::fs::read(f.p("ok-expired.md.run.json")).unwrap()).unwrap();
+    assert_eq!(on_disk["tokens"], v["tokens"]);
+    assert_eq!(on_disk["turns"], v["turns"]);
+    assert_eq!(
+        on_disk["attempts"][0]["resumed_after"],
+        json!("token_expired")
+    );
+    assert!(!Path::new(&f.p("ok-expired.md.err")).exists());
+    let home = v["home"].as_str().unwrap();
+    let calls = f.text("bin/calls.log");
+    let homes: Vec<&str> = calls
+        .lines()
+        .map(|l| l.split('|').next().unwrap())
+        .collect();
+    assert_eq!(homes, vec![home, home]);
+}
+
+// spec: specs/ap/run-limits.md#R21
+// spec: specs/ap/run.md#R73
+#[test]
+fn r73_token_expired_under_limits_renews_via_r21_and_resumes_once() {
+    let mut f = Fake::new();
+    let account = agy_token("a", &agy_stamp(600));
+    let mut r = f.agy_limited("lim-expired.md");
+    r["role"] = json!("implementer");
+    r["timeout_seconds"] = json!(5_400);
+    r["limits"]["scratch"] = json!(f.p("scratch-lim-expired"));
+    std::fs::write(f.t.join("token"), &account).unwrap();
+    f.agy_renew = Some(agy_token("b", &agy_stamp(3_600)));
+
+    let fail_lines = vec![
+        g_init(),
+        g_step(0, "user_input", "DONE"),
+        g_step(1, "tool", "DONE"),
+        g_failure(
+            "ERROR",
+            json!("oauth2: token expired and refresh token is not set"),
+        ),
+    ];
+    write_agy_attempt(&f, 1, &fail_lines, Some(AGY_TOKEN_EXPIRED_STDERR), false, 1);
+    write_agy_attempt(&f, 2, &g_run("ok after r21 renewal\n"), None, false, 0);
+
+    let (v, status) = f.run(&r).unwrap();
+
+    assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
+    assert_eq!(f.launches.len(), 2, "{v}");
+    let attempts = v["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2, "{v}");
+    assert_eq!(attempts[0]["resumed_after"], json!("token_expired"));
+    assert_eq!(attempts[1].get("resumed_after"), None);
+    // R21 renewal ran once before launch 1 and once before the R73 resume launch, without writing the account file.
+    assert_eq!(f.renewals.len(), 2);
+    let order: Vec<&String> = f
+        .events
+        .iter()
+        .filter(|e| *e == "agy-renew" || *e == "launch")
+        .collect();
+    assert_eq!(order, ["agy-renew", "launch", "agy-renew", "launch"]);
+    let home = v["home"].as_str().unwrap();
+    assert!(f.renew_homes().is_empty());
+    assert!(!Path::new(&format!("{home}.agy-token")).exists());
+    assert_eq!(f.text("token"), account);
+    f.no_token(
+        &v,
+        "lim-expired.md",
+        &[
+            "synthetic-access-a",
+            "synthetic-refresh-a",
+            "synthetic-access-b",
+            "synthetic-refresh-b",
+        ],
+    );
+}
+
+// spec: specs/ap/run.md#R72
+// spec: specs/ap/run.md#R73
+#[test]
+fn r73_token_expired_second_failure_does_not_resume_again() {
+    let mut f = Fake::new();
+    let mut fail1 = g_failure(
+        "ERROR",
+        json!("oauth2: token expired and refresh token is not set"),
+    );
+    fail1["result"]["usage"] = g_usage(1000, 200, 0, 3000);
+    fail1["result"]["num_turns"] = json!(1);
+    let mut fail2 = g_failure(
+        "ERROR",
+        json!("oauth2: token expired and refresh token is not set"),
+    );
+    fail2["result"]["usage"] = g_usage(500, 100, 0, 1500);
+    fail2["result"]["num_turns"] = json!(1);
+    write_agy_attempt(
+        &f,
+        1,
+        &[g_init(), g_step(1, "tool", "DONE"), fail1],
+        Some(AGY_TOKEN_EXPIRED_STDERR),
+        false,
+        1,
+    );
+    write_agy_attempt(
+        &f,
+        2,
+        &[g_init(), g_step(2, "tool", "DONE"), fail2],
+        Some(AGY_TOKEN_EXPIRED_STDERR),
+        false,
+        1,
+    );
+    write_agy_attempt(&f, 3, &g_run("must not run"), None, false, 0);
+
+    let (v, status) = f.run(&f.agy("twice-expired.md")).unwrap();
+
+    assert_eq!((status, v["state"].as_str()), (3, Some("failed")), "{v}");
+    assert_eq!(f.launches.len(), 2, "must resume at most once: {v}");
+    let attempts = v["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2, "{v}");
+    assert_eq!(attempts[0]["state"], "failed");
+    assert_eq!(attempts[0]["resumed_after"], "token_expired");
+    assert_eq!(attempts[1]["state"], "failed");
+    assert_eq!(attempts[1].get("resumed_after"), None);
+    assert_eq!(attempts[0]["session"], attempts[1]["session"]);
+    assert_eq!(v["tokens"]["input"], json!(1500));
+    assert_eq!(v["tokens"]["output"], json!(300));
+    assert_eq!(v["tokens"]["cache_read"], json!(4500));
+    assert_eq!(v["turns"], json!(2));
+    assert!(!Path::new(&f.p("twice-expired.md")).exists());
+    assert!(Path::new(&f.p("twice-expired.md.err")).exists());
+
+    // A token_expired resume followed by NOT_FOUND/404 also makes no second resume.
+    let mut f = Fake::new();
+    write_agy_attempt(
+        &f,
+        1,
+        &[
+            g_init(),
+            g_failure(
+                "ERROR",
+                json!("oauth2: token expired and refresh token is not set"),
+            ),
+        ],
+        Some(AGY_TOKEN_EXPIRED_STDERR),
+        false,
+        1,
+    );
+    write_agy_attempt(
+        &f,
+        2,
+        &[
+            g_init(),
+            g_failure(
+                "ERROR",
+                json!("NOT_FOUND (code 404): Requested entity was not found."),
+            ),
+        ],
+        Some(AGY_404_STDERR),
+        false,
+        1,
+    );
+    write_agy_attempt(&f, 3, &g_run("must not run"), None, false, 0);
+
+    let (v, status) = f.run(&f.agy("expired-then-404.md")).unwrap();
+    assert_eq!((status, v["state"].as_str()), (3, Some("failed")), "{v}");
+    assert_eq!(f.launches.len(), 2, "{v}");
+    let attempts = v["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2, "{v}");
+    assert_eq!(attempts[0]["resumed_after"], "token_expired");
+    assert_eq!(attempts[1].get("resumed_after"), None);
+}
+
+// spec: specs/ap/run.md#R70
+// spec: specs/ap/run.md#R72
+// spec: specs/ap/run.md#R73
+#[test]
+fn r73_not_found_resume_followed_by_token_expired_does_not_resume_again() {
+    let mut f = Fake::new();
+    let mut fail1 = g_failure(
+        "ERROR",
+        json!("NOT_FOUND (code 404): Requested entity was not found."),
+    );
+    fail1["result"]["usage"] = g_usage(2000, 400, 0, 5000);
+    fail1["result"]["num_turns"] = json!(1);
+    let mut fail2 = g_failure(
+        "ERROR",
+        json!("oauth2: token expired and refresh token is not set"),
+    );
+    fail2["result"]["usage"] = g_usage(800, 150, 0, 2000);
+    fail2["result"]["num_turns"] = json!(1);
+    write_agy_attempt(
+        &f,
+        1,
+        &[g_init(), g_step(1, "tool", "DONE"), fail1],
+        Some(AGY_404_STDERR),
+        false,
+        1,
+    );
+    write_agy_attempt(
+        &f,
+        2,
+        &[g_init(), g_step(2, "tool", "DONE"), fail2],
+        Some(AGY_TOKEN_EXPIRED_STDERR),
+        false,
+        1,
+    );
+    write_agy_attempt(&f, 3, &g_run("must not run"), None, false, 0);
+
+    let (v, status) = f.run(&f.agy("404-then-expired.md")).unwrap();
+
+    assert_eq!((status, v["state"].as_str()), (3, Some("failed")), "{v}");
+    assert_eq!(
+        f.launches.len(),
+        2,
+        "must resume at most once across kinds: {v}"
+    );
+    let attempts = v["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2, "{v}");
+    assert_eq!(attempts[0]["state"], "failed");
+    assert_eq!(attempts[0]["resumed_after"], "NOT_FOUND/404");
+    assert_eq!(attempts[1]["state"], "failed");
+    assert_eq!(attempts[1].get("resumed_after"), None);
+    assert_eq!(attempts[0]["session"], attempts[1]["session"]);
+    assert_eq!(v["tokens"]["input"], json!(2800));
+    assert_eq!(v["tokens"]["output"], json!(550));
+    assert_eq!(v["tokens"]["cache_read"], json!(7000));
+    assert_eq!(v["turns"], json!(2));
+}
+
+// spec: specs/ap/run.md#R72
+// spec: specs/ap/run.md#R73
+#[test]
+fn r73_token_expired_gates_block_resume_when_conditions_fail() {
+    let err_500 = "AGY_ERROR: {\"status\":\"INTERNAL\",\"error_code\":500,\"retryable\":true}\n";
+    let err_plain = "error: oauth2: token expired and refresh token is not set\n";
+    let err_expired_then_500 = format!("{AGY_TOKEN_EXPIRED_STDERR}{err_500}");
+
+    for (name, stderr, with_init) in [
+        ("plain_no_agy_error", err_plain, true),
+        ("expired_then_500", err_expired_then_500.as_str(), true),
+        ("no_session", AGY_TOKEN_EXPIRED_STDERR, false),
+    ] {
+        let mut f = Fake::new();
+        let mut lines = vec![];
+        if with_init {
+            lines.push(g_init());
+        }
+        lines.push(g_failure("ERROR", json!("failed")));
+        write_agy_attempt(&f, 1, &lines, Some(stderr), false, 1);
+        write_agy_attempt(&f, 2, &g_run("must not run"), None, false, 0);
+
+        let (v, status) = f.run(&f.agy(&format!("r73-{name}.md"))).unwrap();
+        assert_eq!(
+            (status, v["state"].as_str(), f.launches.len()),
+            (3, Some("failed"), 1),
+            "{name}: {v}"
+        );
+        assert_eq!(v["attempts"].as_array().unwrap().len(), 1, "{name}: {v}");
+    }
+
+    // `unmet: stop` blocks resume.
+    let mut f = Fake::new();
+    f.stop_fails = true;
+    write_agy_attempt(
+        &f,
+        1,
+        &[g_init(), g_failure("ERROR", json!("oauth2: token expired"))],
+        Some(AGY_TOKEN_EXPIRED_STDERR),
+        false,
+        1,
+    );
+    write_agy_attempt(&f, 2, &g_run("must not run"), None, false, 0);
+    let (v, status) = f.run(&f.agy("r73-stopfail.md")).unwrap();
+    assert_eq!(
+        (
+            status,
+            v["state"].as_str(),
+            v["unmet"].as_str(),
+            f.launches.len()
+        ),
+        (3, Some("failed"), Some("stop"), 1),
+        "{v}"
+    );
+
+    // `timeout` blocks resume even with token_expired on stderr.
+    let mut f = Fake::new();
+    write_agy_attempt(&f, 1, &[g_init()], Some(AGY_TOKEN_EXPIRED_STDERR), true, 1);
+    write_agy_attempt(&f, 2, &g_run("must not run"), None, false, 0);
+    let mut r = f.agy("r73-timeout.md");
+    r["timeout_seconds"] = json!(1);
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!(
+        (status, v["state"].as_str(), f.launches.len()),
+        (3, Some("timeout"), 1),
+        "{v}"
+    );
+
+    // Non-agy runtimes (claude, codex) never resume on AGY_ERROR token_expired.
+    let mut f = Fake::new();
+    std::fs::write(f.t.join("bin/mode-a1"), "noout").unwrap();
+    std::fs::write(f.t.join("bin/err-a1"), AGY_TOKEN_EXPIRED_STDERR).unwrap();
+    let (v, status) = f.run(&f.request("r73-claude.md")).unwrap();
+    assert_eq!(
+        (status, v["state"].as_str(), f.launches.len()),
+        (3, Some("failed"), 1),
+        "{v}"
+    );
+
+    let mut f = Fake::new();
+    std::fs::write(
+        f.t.join("bin/codex-lines"),
+        "{\"type\":\"thread.started\",\"thread_id\":\"@TID@\"}\n{\"type\":\"turn.failed\",\"error\":{\"message\":\"oauth2: token expired\"}}\n",
+    )
+    .unwrap();
+    std::fs::write(f.t.join("bin/codex-err"), AGY_TOKEN_EXPIRED_STDERR).unwrap();
+    std::fs::write(f.t.join("bin/codex-exit"), "1").unwrap();
+    let (v, status) = f.run(&f.codex("r73-codex.md")).unwrap();
+    assert_eq!(
+        (status, v["state"].as_str(), f.launches.len()),
+        (3, Some("failed"), 1),
+        "{v}"
+    );
+}

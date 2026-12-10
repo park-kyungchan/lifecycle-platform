@@ -114,7 +114,7 @@ const ASK: &str = "Your last answer did not begin with the line your task asks i
 /// missed `expect.second_line` (R20). One sentence, one newline.
 const ASK_SECOND: &str = "Your last answer did not have as its second line the line your task asks for: give the whole answer again with the same first line, that line as its second line and nothing before them, and post, push, send or change nothing a second time.\n";
 /// What an `agy` session reads when automatically resumed once after a mid-turn `NOT_FOUND` (404)
-/// (`specs/ap/run.md` R70).
+/// or an expired oauth2 token (`specs/ap/run.md` R70, R73).
 const AGY_NOT_FOUND_PROMPT: &str =
     "Continue the task from where you stopped; your edits are in the worktree";
 /// The exit of a run whose stage may have run but whose answer or record could not be written.
@@ -4291,15 +4291,16 @@ fn asked(q: &Request, last: &Value, spent: Duration) -> (Option<&'static str>, D
     let lead = lead.filter(|_| q.runtime == Runtime::Claude && last["state"] == "no_result");
     (lead, left)
 }
-/// The fixed prompt passed to an `agy` automatic resume after a mid-turn `NOT_FOUND` (404)
-/// (`specs/ap/run.md` R70).
+/// The fixed prompt passed to an `agy` automatic resume (`specs/ap/run.md` R70, R73).
 fn agy_not_found_prompt(original_prompt_path: &str) -> String {
     format!("{AGY_NOT_FOUND_PROMPT}\nOriginal prompt: {original_prompt_path}")
 }
-/// Whether the last `AGY_ERROR` JSON line in `text` (standard error of an `agy` launch) holds
-/// `status == "NOT_FOUND"` and `error_code == 404` (`specs/ap/run.md` R70).
-fn agy_not_found_text(text: &str) -> bool {
-    let mut last_is_404 = false;
+/// The automatic-resume reason read from the last `AGY_ERROR` JSON line in `text` (standard error
+/// of an `agy` launch) (`specs/ap/run.md` R70, R73): `"NOT_FOUND/404"` when `status == "NOT_FOUND"`
+/// and `error_code == 404`, `"token_expired"` when `short_error` is a string containing
+/// `"oauth2: token expired"`, else `None`.
+fn agy_resume_reason_text(text: &str) -> Option<&'static str> {
+    let mut last: Option<Value> = None;
     for line in text.lines() {
         let trimmed = line.trim();
         let Some(after) = trimmed.strip_prefix("AGY_ERROR") else {
@@ -4313,14 +4314,24 @@ fn agy_not_found_text(text: &str) -> bool {
             continue;
         };
         if let Ok(v) = serde_json::from_str::<Value>(payload) {
-            last_is_404 = v["status"] == "NOT_FOUND" && v["error_code"].as_u64() == Some(404);
+            last = Some(v);
         }
     }
-    last_is_404
+    let v = last?;
+    if v["status"] == "NOT_FOUND" && v["error_code"].as_u64() == Some(404) {
+        Some("NOT_FOUND/404")
+    } else if v["short_error"]
+        .as_str()
+        .is_some_and(|s| s.contains("oauth2: token expired"))
+    {
+        Some("token_expired")
+    } else {
+        None
+    }
 }
 /// Reads up to 4 MiB of the tail of `errs` (leaving the handle's offset unchanged) and reports
-/// whether it holds the mid-turn `AGY_ERROR` 404 line (`specs/ap/run.md` R70).
-fn agy_not_found_err(errs: &File) -> bool {
+/// the automatic-resume reason from its last `AGY_ERROR` JSON line (`specs/ap/run.md` R70, R73).
+fn agy_resume_reason_err(errs: &File) -> Option<&'static str> {
     const MAX_ERR_SCAN: usize = 4 * 1024 * 1024;
     let len = errs.metadata().map_or(0, |m| m.len());
     let mut offset = len.saturating_sub(MAX_ERR_SCAN as u64);
@@ -4337,18 +4348,27 @@ fn agy_not_found_err(errs: &File) -> bool {
         buf.extend_from_slice(&chunk[..n]);
         offset += n as u64;
     }
-    agy_not_found_text(&String::from_utf8_lossy(&buf))
+    agy_resume_reason_text(&String::from_utf8_lossy(&buf))
 }
-/// The target of an `agy` automatic single resume after a mid-turn `NOT_FOUND` (404)
-/// (`specs/ap/run.md` R70, R72): `(session, account, home, prompt, remaining_bound)` when all
-/// R70, R10 and R50 checks hold, else `None`.
-fn agy_not_found_resume(
+/// The target of an `agy` automatic single resume (`specs/ap/run.md` R70, R72, R73).
+struct AgyAutoResume {
+    session: String,
+    account: String,
+    home: String,
+    prompt: String,
+    left: Duration,
+    reason: &'static str,
+}
+/// Computes the target of an `agy` automatic single resume after a mid-turn `NOT_FOUND` (404) or
+/// expired oauth2 token (`specs/ap/run.md` R70, R72, R73) when all R70/R73, R10 and R50 checks
+/// hold, else `None`.
+fn agy_auto_resume(
     s: &mut impl System,
     q: &Request,
     last: &Value,
     errs: &File,
     spent: Duration,
-) -> Option<(String, String, String, String, Duration)> {
+) -> Option<AgyAutoResume> {
     if q.runtime != Runtime::Agy || last["state"] != "failed" {
         return None;
     }
@@ -4356,9 +4376,10 @@ fn agy_not_found_resume(
         return None;
     }
     let left = Duration::from_secs(q.timeout).saturating_sub(spent);
-    if left.is_zero() || !agy_not_found_err(errs) {
+    if left.is_zero() {
         return None;
     }
+    let reason = agy_resume_reason_err(errs)?;
     if Runtime::of(last.get("runtime")) != Some(Runtime::Agy) {
         return None;
     }
@@ -4376,13 +4397,14 @@ fn agy_not_found_resume(
         return None;
     }
     let home = resumed_home(last, account)?;
-    Some((
-        session.to_owned(),
-        account.to_owned(),
+    Some(AgyAutoResume {
+        session: session.to_owned(),
+        account: account.to_owned(),
         home,
-        agy_not_found_prompt(&q.prompt),
+        prompt: agy_not_found_prompt(&q.prompt),
         left,
-    ))
+        reason,
+    })
 }
 /// One `ap run` request. A refusal (exit 2) comes before any effect and writes no file.
 pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
@@ -4556,32 +4578,39 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     break;
                 }
             }
-            // An `agy` launch that failed mid-turn with `AGY_ERROR` NOT_FOUND (404) is resumed
-            // once in its own session and home within what remains of `timeout_seconds`
-            // (`specs/ap/run.md` R70, R71, R72).
+            // An `agy` launch that failed mid-turn with `AGY_ERROR` NOT_FOUND (404) or an expired
+            // oauth2 token is resumed once in its own session and home within what remains of
+            // `timeout_seconds` (`specs/ap/run.md` R70, R71, R72, R73).
             if clean
-                && let Some((session, account, home, prompt, left)) =
-                    agy_not_found_resume(s, &q, &last, &files.1, s.now().duration_since(began))
+                && let Some(target) =
+                    agy_auto_resume(s, &q, &last, &files.1, s.now().duration_since(began))
             {
                 let mut earlier = last["attempts"].as_array().cloned().unwrap_or_default();
                 if let Some(prev) = earlier.last_mut() {
-                    prev["resumed_after"] = json!("NOT_FOUND/404");
+                    prev["resumed_after"] = json!(target.reason);
                 }
                 let launch = Launch {
                     earlier: &earlier,
                     lead: None,
-                    resume: Some(&session),
+                    resume: Some(&target.session),
                     ask: false,
                     ready,
                     proxy: here.proxy.as_ref(),
                     hooks: hooks.as_deref(),
-                    bound: left,
+                    bound: target.left,
                     pc: None,
                     reason,
-                    agy_resume: Some((&home, &prompt)),
+                    agy_resume: Some((&target.home, &target.prompt)),
                 };
-                let (mut record, _, saved) =
-                    attempt(s, &q, &account, &files, &launch, &object, &mut renewed);
+                let (mut record, _, saved) = attempt(
+                    s,
+                    &q,
+                    &target.account,
+                    &files,
+                    &launch,
+                    &object,
+                    &mut renewed,
+                );
                 add_usage(&mut record, &last);
                 clean &= saved && persist(&q.out, &record);
                 last = record;
@@ -4825,8 +4854,8 @@ fn answered(
 #[cfg(test)]
 mod tests {
     use super::{
-        AGY_PAST_END, BWRAP, MOVED, MOVED_WORK, SIGN_IN_MAX, agy_end, agy_not_found_text,
-        agy_renewal_copy, agy_token_end, check_view, cpu_stat, cpu_sum, derive_agy,
+        AGY_PAST_END, BWRAP, MOVED, MOVED_WORK, SIGN_IN_MAX, agy_end, agy_renewal_copy,
+        agy_resume_reason_text, agy_token_end, check_view, cpu_stat, cpu_sum, derive_agy,
         duration_seconds, glob, limit_text, lossy, parse_rfc3339, stamp, usage_seconds,
     };
     use serde_json::{Value, json};
@@ -5134,34 +5163,71 @@ mod tests {
 
     // spec: specs/ap/run.md#R70
     // spec: specs/ap/run.md#R72
+    // spec: specs/ap/run.md#R73
     #[test]
-    fn agy_not_found_text_matches_only_status_not_found_and_code_404() {
+    fn agy_resume_reason_text_matches_not_found_404_and_token_expired_only() {
         let observed = concat!(
             "error: NOT_FOUND (code 404): Requested entity was not found.\n",
             "AGY_ERROR: {\"short_error\":\"NOT_FOUND (code 404): Requested entity was not found.\",",
             "\"status\":\"NOT_FOUND\",\"error_code\":404,\"code_kind\":\"http\",",
             "\"retryable\":false,\"error_id\":\"788a17fa-0d9f-4f83-9370-940a2382e6cb-90\"}\n",
         );
-        assert!(agy_not_found_text(observed));
-        assert!(agy_not_found_text(
-            "AGY_ERROR {\"status\":\"NOT_FOUND\",\"error_code\":404,\"retryable\":false}\n"
-        ));
-        assert!(agy_not_found_text(
-            "AGY_ERROR: {\"status\":\"INTERNAL\",\"error_code\":500}\nAGY_ERROR: {\"status\":\"NOT_FOUND\",\"error_code\":404}\n"
-        ));
-        // Other statuses, other codes, a different final AGY_ERROR, missing prefix, or non-integer code must not match.
+        assert_eq!(agy_resume_reason_text(observed), Some("NOT_FOUND/404"));
+        assert_eq!(
+            agy_resume_reason_text(
+                "AGY_ERROR {\"status\":\"NOT_FOUND\",\"error_code\":404,\"retryable\":false}\n"
+            ),
+            Some("NOT_FOUND/404")
+        );
+        assert_eq!(
+            agy_resume_reason_text(
+                "AGY_ERROR: {\"status\":\"INTERNAL\",\"error_code\":500}\nAGY_ERROR: {\"status\":\"NOT_FOUND\",\"error_code\":404}\n"
+            ),
+            Some("NOT_FOUND/404")
+        );
+        let expired = concat!(
+            "error: oauth2: token expired and refresh token is not set\n",
+            "AGY_ERROR: {\"short_error\":\"oauth2: token expired and refresh token is not set\",",
+            "\"status\":\"UNAUTHENTICATED\",\"error_code\":401,\"code_kind\":\"http\",",
+            "\"retryable\":false}\n",
+        );
+        assert_eq!(agy_resume_reason_text(expired), Some("token_expired"));
+        assert_eq!(
+            agy_resume_reason_text(
+                "AGY_ERROR {\"short_error\":\"rpc failed: oauth2: token expired\"}\n"
+            ),
+            Some("token_expired")
+        );
+        assert_eq!(
+            agy_resume_reason_text(
+                "AGY_ERROR: {\"status\":\"NOT_FOUND\",\"error_code\":404}\nAGY_ERROR: {\"short_error\":\"oauth2: token expired and refresh token is not set\"}\n"
+            ),
+            Some("token_expired")
+        );
+        assert_eq!(
+            agy_resume_reason_text(
+                "AGY_ERROR: {\"short_error\":\"oauth2: token expired\"}\nAGY_ERROR: {\"status\":\"NOT_FOUND\",\"error_code\":404}\n"
+            ),
+            Some("NOT_FOUND/404")
+        );
+        // Other statuses, other codes, a different final AGY_ERROR, missing prefix, or non-string short_error must not match.
         for bad in [
             "",
             "error: NOT_FOUND (code 404): Requested entity was not found.\n",
+            "error: oauth2: token expired and refresh token is not set\n",
             "AGY_ERROR: {\"status\":\"INTERNAL\",\"error_code\":500,\"retryable\":true}\n",
             "AGY_ERROR: {\"status\":\"NOT_FOUND\",\"error_code\":500}\n",
             "AGY_ERROR: {\"status\":\"INVALID_ARGUMENT\",\"error_code\":404}\n",
             "AGY_ERROR: {\"status\":\"NOT_FOUND\",\"error_code\":\"404\"}\n",
             "AGY_ERROR: {\"status\":\"NOT_FOUND\",\"error_code\":404}\nAGY_ERROR: {\"status\":\"INTERNAL\",\"error_code\":500}\n",
+            "AGY_ERROR: {\"short_error\":\"oauth2: token expired and refresh token is not set\"}\nAGY_ERROR: {\"status\":\"INTERNAL\",\"error_code\":500}\n",
+            "AGY_ERROR: {\"short_error\":\"oauth2: invalid_grant\"}\n",
+            "AGY_ERROR: {\"short_error\":123}\n",
             "AGY_ERROR_EXTRA: {\"status\":\"NOT_FOUND\",\"error_code\":404}\n",
+            "AGY_ERROR_EXTRA: {\"short_error\":\"oauth2: token expired\"}\n",
             "AGY_ERROR: not-json\n",
         ] {
-            assert!(!agy_not_found_text(bad), "{bad:?}");
+            assert_eq!(agy_resume_reason_text(bad), None, "{bad:?}");
         }
     }
 }
