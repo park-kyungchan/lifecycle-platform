@@ -7,7 +7,7 @@ use crate::store;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-const BY: [&str; 4] = ["role", "intent", "unit", "day"];
+const BY: [&str; 6] = ["role", "intent", "unit", "day", "runtime", "account"];
 const STAGES: [&str; 4] = ["implementer", "fixer", "verifier", "reviewer"];
 const LEAD: [&str; 2] = ["lead", "writer"];
 pub(super) const DAY: u64 = 86_400;
@@ -160,6 +160,8 @@ pub(super) fn cost(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
                 "role" => Some(role.to_owned()),
                 "intent" => intent_in(f),
                 "unit" => key_of(&f["unit"]),
+                "runtime" => f["runtime"].as_str().map(str::to_owned),
+                "account" => f["account"].as_str().map(str::to_owned),
                 _ => Some(day.to_owned()),
             };
             let g = groups.entry(key).or_default();

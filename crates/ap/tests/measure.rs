@@ -2006,6 +2006,140 @@ fn r10_cost_of_an_intent_counts_the_run_of_its_lead_session() {
     );
 }
 
+// spec: specs/ap/measure.md#R10
+#[test]
+fn r10_cost_by_runtime_and_account() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    let day_entry = |day: &str, messages: u64, micros: i64| {
+        json!({"day": day, "messages": messages, "usd_micros": micros, "refusals": 0,
+            "file_reads": 0, "file_writes": 0, "store_reads": 0, "store_writes": 0})
+    };
+    f.put(
+        "run",
+        "r-c1",
+        json!({
+            "role": "implementer",
+            "runtime": "claude",
+            "account": ".claude-a",
+            "model": OPUS,
+            "status": "closed",
+            "started_at": "2026-11-16T10:00:00Z",
+            "measured_at": "2026-11-20T00:00:00Z",
+            "days": [
+                day_entry("2026-11-16", 2, 2_500_000),
+                day_entry("2026-11-17", 3, 1_500_000),
+                day_entry("2026-11-25", 5, 9_000_000)
+            ]
+        }),
+    );
+    f.put(
+        "run",
+        "r-c2",
+        json!({
+            "role": "lead",
+            "runtime": "claude",
+            "account": ".claude-a",
+            "model": OPUS,
+            "status": "closed",
+            "started_at": "2026-11-17T10:00:00Z",
+            "measured_at": "2026-11-20T00:00:00Z",
+            "days": [day_entry("2026-11-17", 1, 1_000_000)]
+        }),
+    );
+    f.put(
+        "run",
+        "r-agy-1",
+        json!({
+            "role": "implementer",
+            "runtime": "agy",
+            "account": ".agy-b",
+            "model": OPUS,
+            "status": "closed",
+            "started_at": "2026-11-18T10:00:00Z",
+            "measured_at": "2026-11-20T00:00:00Z",
+            "days": [day_entry("2026-11-18", 4, 2_250_000)]
+        }),
+    );
+    f.put(
+        "run",
+        "r-agy-no-acct",
+        json!({
+            "role": "verifier",
+            "runtime": "agy",
+            "model": OPUS,
+            "status": "closed",
+            "started_at": "2026-11-19T10:00:00Z",
+            "measured_at": "2026-11-20T00:00:00Z",
+            "days": [day_entry("2026-11-19", 2, 750_000)]
+        }),
+    );
+    f.put(
+        "run",
+        "r-non-str",
+        json!({
+            "role": "reviewer",
+            "account": 42,
+            "model": OPUS,
+            "status": "closed",
+            "started_at": "2026-11-19T11:00:00Z",
+            "measured_at": "2026-11-20T00:00:00Z",
+            "days": [day_entry("2026-11-19", 1, 500_000)]
+        }),
+    );
+    let rows = |v: &Value| -> Vec<(Value, Value, Value, Value)> {
+        v["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| {
+                (
+                    g["key"].clone(),
+                    g["usd"].clone(),
+                    g["messages"].clone(),
+                    g["runs"].clone(),
+                )
+            })
+            .collect()
+    };
+    let by_runtime = cost(
+        &mut f,
+        json!({"since": "2026-11-16", "until": "2026-11-22", "by": "runtime"}),
+    );
+    assert_eq!(by_runtime["by"], "runtime");
+    assert_eq!(by_runtime["total_usd"], 8.5);
+    assert_eq!(
+        rows(&by_runtime),
+        [
+            (json!("agy"), json!(3.0), json!(6), json!(2)),
+            (json!("claude"), json!(5.0), json!(6), json!(2)),
+            (Value::Null, json!(0.5), json!(1), json!(1)),
+        ]
+    );
+    let by_account = cost(
+        &mut f,
+        json!({"since": "2026-11-16", "until": "2026-11-22", "by": "account"}),
+    );
+    assert_eq!(by_account["by"], "account");
+    assert_eq!(by_account["total_usd"], 8.5);
+    assert_eq!(
+        rows(&by_account),
+        [
+            (json!(".agy-b"), json!(2.25), json!(4), json!(1)),
+            (json!(".claude-a"), json!(5.0), json!(6), json!(2)),
+            (Value::Null, json!(1.25), json!(3), json!(2)),
+        ]
+    );
+    let err = measure::answer(
+        &mut f,
+        "cost",
+        "/scratch/store.sqlite",
+        &json!({"since": "2026-11-16", "until": "2026-11-22", "by": "host"}),
+    )
+    .unwrap_err();
+    assert_eq!((err.code, err.field.as_str()), ("invalid_input", "by"));
+}
+
 // The functions `flow` and `share` and the pass `kpis`: one store of an intent with merged units, their reviews, runs
 // of every role with counts, and the KPIs of the table.
 fn d(day: &str, usd: i64, refusals: u64, [fr, sr, fw, sw]: [u64; 4]) -> Value {
