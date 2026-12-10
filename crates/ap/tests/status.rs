@@ -4718,7 +4718,7 @@ fn a_carried_review_is_not_a_round() {
 
 // spec: specs/ap/status.md#R58
 #[test]
-fn r58_sql_brief_runs_two_sql_functions_and_formats_json_and_text() {
+fn r58_sql_brief_runs_sql_functions_and_formats_json_and_text() {
     let args = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
     // Valid argument forms.
     assert!(matches!(
@@ -4786,21 +4786,72 @@ fn r58_sql_brief_runs_two_sql_functions_and_formats_json_and_text() {
             }
         ]),
     );
+    f.fns.insert(
+        "sql_write_set_overlap".into(),
+        json!([
+            {
+                "unit": "u-a",
+                "other_unit": "u-b",
+                "intent": "i-1",
+                "other_intent": "i-2",
+                "pattern": "crates/ap/src/**"
+            },
+            {
+                "unit": "u-a",
+                "other_unit": "u-b",
+                "intent": "i-1",
+                "other_intent": "i-2",
+                "pattern": "specs/ap/status.md"
+            },
+            {
+                "unit": "u-c",
+                "other_unit": "u-d",
+                "intent": "i-2",
+                "other_intent": "i-3",
+                "pattern": "docs/foo.md\nbar"
+            }
+        ]),
+    );
 
     let v = execute(&mut f, Some("/tmp/store"), &Call::SqlBrief).unwrap();
-    assert_eq!(f.calls.len(), 2, "must execute exactly 2 SQL functions");
+    assert_eq!(f.calls.len(), 3, "must execute 3 SQL functions");
     assert_eq!(f.calls[0].0, vec!["fn", "sql_work_brief"]);
     assert_eq!(f.calls[0].1, json!({"parameters": {}}));
     assert_eq!(f.calls[1].0, vec!["fn", "sql_route_model"]);
     assert_eq!(f.calls[1].1, json!({"parameters": {"risk_tier": "high"}}));
+    assert_eq!(f.calls[2].0, vec!["fn", "sql_write_set_overlap"]);
+    assert_eq!(f.calls[2].1, json!({"parameters": {}}));
     assert_eq!(
         f.stores,
-        vec![Some("/tmp/store".into()), Some("/tmp/store".into())]
+        vec![
+            Some("/tmp/store".into()),
+            Some("/tmp/store".into()),
+            Some("/tmp/store".into()),
+        ]
     );
     assert_eq!(v["active_holds"], 1);
     assert_eq!(v["open_findings"], 3);
     assert_eq!(v["top_pool"]["pool_key"], "agy-ultra-5h");
     assert_eq!(v["intents"][0]["intent_key"], "psul-v32");
+    assert_eq!(
+        v["write_set_overlaps"],
+        json!([
+            {
+                "unit": "u-a",
+                "other_unit": "u-b",
+                "intent": "i-1",
+                "other_intent": "i-2",
+                "pattern": "crates/ap/src/**"
+            },
+            {
+                "unit": "u-c",
+                "other_unit": "u-d",
+                "intent": "i-2",
+                "other_intent": "i-3",
+                "pattern": "docs/foo.md\nbar"
+            }
+        ])
+    );
 
     let rendered = text_of(&Call::SqlBrief, &v);
     assert!(rendered.contains("sql-brief intents=1 active_holds=1 open_findings=3 top_pool=agy-ultra-5h (frontier_high, 85%)\n"), "{rendered}");
@@ -4811,6 +4862,39 @@ fn r58_sql_brief_runs_two_sql_functions_and_formats_json_and_text() {
         ),
         "{rendered}"
     );
+    assert!(
+        rendered.contains("overlap u-a [i-1] <-> u-b [i-2]: crates/ap/src/**\n"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("overlap u-c [i-2] <-> u-d [i-3]: docs/foo.md bar\n"),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains("specs/ap/status.md"),
+        "only first shared pattern should be kept: {rendered}"
+    );
+
+    // Empty overlaps produces [] and no overlap lines; >50 pairs caps at 50.
+    f.fns.insert("sql_write_set_overlap".into(), json!([]));
+    let empty = run(&mut f, &Call::SqlBrief);
+    assert_eq!(empty["write_set_overlaps"], json!([]));
+    assert!(!text_of(&Call::SqlBrief, &empty).contains("overlap "));
+
+    let many: Vec<Value> = (0..55)
+        .map(|i| {
+            json!({
+                "unit": format!("u-{i:02}"),
+                "other_unit": format!("v-{i:02}"),
+                "intent": "i-1",
+                "other_intent": "i-2",
+                "pattern": format!("src/f{i:02}.rs")
+            })
+        })
+        .collect();
+    f.fns.insert("sql_write_set_overlap".into(), json!(many));
+    let capped = run(&mut f, &Call::SqlBrief);
+    assert_eq!(capped["write_set_overlaps"].as_array().unwrap().len(), 50);
 
     // Refusal from `ont fn` propagates cleanly.
     let mut f_err = F::empty();
