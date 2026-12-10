@@ -1,5 +1,5 @@
 //! The command/option admission table is also the JSON usage source.
-use crate::Refusal;
+use crate::{Failure, Refusal};
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -329,12 +329,56 @@ pub(crate) fn invalid(field: &str, rule: &str) -> Refusal {
         .with("argument", json!(field))
         .with("hint", json!("ont help"))
 }
+/// The `fields` (or `form`, when the command takes no stdin JSON) hint of
+/// `command` from the `ont help` table.
+pub(crate) fn fields_hint(command: Command) -> String {
+    let Some(spec) = SPECS.iter().find(|s| s.command == command) else {
+        return "ont help".to_string();
+    };
+    let name = spec.words.join(" ");
+    if spec.fields.is_empty() {
+        format!("ont {name} --help | form: {}", spec.form)
+    } else {
+        format!("ont {name} --help | fields: {}", spec.fields)
+    }
+}
+/// Attach `fields_hint(command)` to an `invalid_argument` or
+/// `invalid_request` refusal when it does not already carry a more specific
+/// hint.
+pub(crate) fn attach_command_hint_refusal(command: Command, mut refusal: Refusal) -> Refusal {
+    if matches!(refusal.code, "invalid_argument" | "invalid_request")
+        && matches!(
+            refusal.extra.get("hint").and_then(Value::as_str),
+            None | Some("ont help")
+        )
+    {
+        refusal
+            .extra
+            .insert("hint".into(), json!(fields_hint(command)));
+    }
+    refusal
+}
+pub(crate) fn attach_command_hint(command: Command, failure: Failure) -> Failure {
+    match failure {
+        Failure::Refused(r) => Failure::Refused(attach_command_hint_refusal(command, r)),
+        other => other,
+    }
+}
 pub(crate) fn help(words: &[String]) -> Result<Value, Refusal> {
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
-    let specs: Vec<_> = SPECS
+    let mut specs: Vec<_> = SPECS
         .iter()
         .filter(|s| s.words.starts_with(&words))
         .collect();
+    if specs.is_empty() {
+        specs = SPECS
+            .iter()
+            .filter(|s| {
+                words.starts_with(s.words)
+                    && s.files.contains(&words.len().saturating_sub(s.words.len()))
+            })
+            .collect();
+    }
     if specs.is_empty() {
         return Err(invalid("command", "a command listed by ont help"));
     }

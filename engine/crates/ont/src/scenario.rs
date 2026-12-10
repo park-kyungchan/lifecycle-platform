@@ -179,6 +179,15 @@ pub fn run_scenario_sql(
     req: &ScenarioRequest,
     dir: &Path,
 ) -> Result<Answer, Failure> {
+    run_scenario_sql_inner(ctx, req, dir)
+        .map_err(|f| crate::usage::attach_command_hint(crate::usage::Command::Scenario, f))
+}
+
+fn run_scenario_sql_inner(
+    ctx: &Context,
+    req: &ScenarioRequest,
+    dir: &Path,
+) -> Result<Answer, Failure> {
     // Read once, before any refusal: the one identity this call uses.
     let identity = ctx.identity()?;
     crate::refuse_read_only(ctx)?;
@@ -337,6 +346,7 @@ fn run_steps(
 
 /// The object a refusal prints, less `status` and `trust_limit` (R7).
 fn refusal_body(refusal: Refusal) -> Value {
+    let refusal = crate::refusal::ensure_hint(refusal);
     let mut body = Map::new();
     body.insert("code".into(), json!(refusal.code));
     body.extend(refusal.extra);
