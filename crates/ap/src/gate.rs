@@ -160,30 +160,37 @@ fn login(author: &Value) -> Value {
         _ => Value::Null,
     }
 }
-/// The entries of a required check as GitHub judges them: of the entries of one name on the head,
-/// only the newest run decides (`specs/ap/merge.md` R7). A pull request opened as a draft has the
-/// draft run's `SKIPPED` entry beside the entry of the run after its ready mark; that older entry
-/// is not judged. A run not yet started (no `startedAt`) is newer than every started one; when
-/// no entry of a name has `startedAt` every entry is kept, as before. Order of first appearance
-/// is kept and the member `started` is removed.
+/// The entries of a required check as GitHub judges them: of the check runs of one name on the
+/// head, only the newest decides (`specs/ap/merge.md` R7). A pull request opened as a draft has the
+/// draft run's `SKIPPED` check run beside the one of the run after its ready mark; that older entry
+/// is not judged. Only check runs are grouped (a status context is kept as it is). A pending run
+/// without `startedAt` (queued) is newer than every started one; when a completed run of a name
+/// has no `startedAt` the runs of that name cannot be ordered and every entry is judged, as
+/// before; runs tied at the newest start are all judged. Order of first appearance is kept and the
+/// members `started` and `check_run` are removed.
 pub(crate) fn latest_per_name(entries: Vec<Value>) -> Vec<Value> {
+    let run = |e: &Value| e["check_run"] == true;
     let name = |e: &Value| e["name"].as_str().unwrap_or_default().to_owned();
     let started = |e: &Value| e["started"].as_str().map(str::to_owned);
     let mut keep = vec![true; entries.len()];
     for (i, e) in entries.iter().enumerate() {
-        let same: Vec<usize> = (0..entries.len())
-            .filter(|&j| name(&entries[j]) == name(e))
-            .collect();
-        if same.len() < 2 || same.iter().all(|&j| started(&entries[j]).is_none()) {
+        if !run(e) {
             continue;
         }
-        keep[i] = if same.iter().any(|&j| started(&entries[j]).is_none()) {
-            // A run not yet started is newer than every started one of its name.
+        let same: Vec<&Value> = entries
+            .iter()
+            .filter(|o| run(o) && name(o) == name(e))
+            .collect();
+        let unordered = same
+            .iter()
+            .any(|o| started(o).is_none() && o["state"] != "PENDING");
+        if same.len() < 2 || unordered {
+            continue;
+        }
+        keep[i] = if same.iter().any(|o| started(o).is_none()) {
             started(e).is_none()
         } else {
-            // The newest start decides; of equal starts, the first listed.
-            let newest = same.iter().filter_map(|&j| started(&entries[j])).max();
-            same.iter().find(|&&j| started(&entries[j]) == newest) == Some(&i)
+            started(e) == same.iter().filter_map(|o| started(o)).max()
         };
     }
     entries
@@ -193,6 +200,7 @@ pub(crate) fn latest_per_name(entries: Vec<Value>) -> Vec<Value> {
         .map(|(mut e, _)| {
             if let Some(o) = e.as_object_mut() {
                 o.remove("started");
+                o.remove("check_run");
             }
             e
         })
@@ -229,8 +237,11 @@ fn view(s: &mut impl System, q: &Request) -> Result<View, Unread> {
                 run
             };
             let mut entry = json!({"name": name, "state": state, "run": run});
-            if let Some(started) = c["startedAt"].as_str() {
-                entry["started"] = json!(started);
+            if c["__typename"] == "CheckRun" {
+                entry["check_run"] = json!(true);
+                if let Some(started) = c["startedAt"].as_str() {
+                    entry["started"] = json!(started);
+                }
             }
             if status {
                 entry["judged"] = json!(false);

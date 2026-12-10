@@ -318,8 +318,11 @@ fn read_pr_checks(
                 run
             };
             let mut entry = json!({"name": name, "state": st, "run": run});
-            if let Some(started) = c["startedAt"].as_str() {
-                entry["started"] = json!(started);
+            if c["__typename"] == "CheckRun" {
+                entry["check_run"] = json!(true);
+                if let Some(started) = c["startedAt"].as_str() {
+                    entry["started"] = json!(started);
+                }
             }
             checks.push(entry);
         }
