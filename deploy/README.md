@@ -13,6 +13,8 @@ The files of this directory make `ap deliver` run with no session in the path. T
 | `ap-disk-series.timer` | Starts `ap-disk-series.service` daily at 03:30 UTC (`OnCalendar=*-*-* 03:30:00 UTC`, `Persistent=true`) | `/etc/systemd/system/ap-disk-series.timer` |
 | `ap-restore-drill.service` | Monthly run of `scripts/restore-drill.sh` (`Type=oneshot`, `Slice=agents.slice`, `Nice=10`, `IOSchedulingClass=idle`, `UMask=0077`, `Environment=ONT_ROLE=measure`, R52 confinement lines; sweeps stale `/dev/shm/ap-restore-drill.*` dirs, decrypts newest remote `work-*.sqlite.gpg` in an ephemeral `0700` `/dev/shm` directory using the Secret Manager key, checks SHA-256 prefix, `PRAGMA integrity_check` and row counts, cleans up via `trap` and `ExecStopPost`, and records one `eval_run`; exits non-zero on failure so `ap watch` opens `failed ap-restore-drill.service`) | `/etc/systemd/system/ap-restore-drill.service` |
 | `ap-restore-drill.timer` | Starts `ap-restore-drill.service` monthly on day 1 at 04:00 UTC (`OnCalendar=*-*-01 04:00:00 UTC`, `RandomizedDelaySec=1h`, `Persistent=true`) | `/etc/systemd/system/ap-restore-drill.timer` |
+| `ap-merge.service` | One run of `/usr/local/bin/ap merge run` (`Type=oneshot`, `Slice=agents.slice`, `Nice=10`, `Environment=ONT_ROLE=train`, `Environment=HOME=/root`, `PATH` of `ap-work.service`, R52 confinement lines, `SuccessExitStatus=10`, no `TimeoutStartSec` so a run can wait `merge.check_minutes` per merge) | `/etc/systemd/system/ap-merge.service` |
+| `ap-merge.timer` | Fallback sweep starting `ap-merge.service` one minute after boot and one minute after each run ended | `/etc/systemd/system/ap-merge.timer` |
 
 The build lock is one file for every repository of the host, `/var/lib/agent-platform/build.lock`: the `check` of each repository and the installers that build (`scripts/install-ap.sh` and `engine/scripts/install-ont.sh` here) take it. The `check` of `academy-platform` also makes its fixture directory beside the lock, so a directory `edu-check.*` under `/var/lib/agent-platform` belongs to a running check of that repository and is removed when it ends.
 
@@ -86,7 +88,7 @@ Undo: an installed engine goes back with its own rollback, with the timer stoppe
 
 ## Roles
 
-Each service that applies to the store or reads it with a role has one line `Environment=ONT_ROLE=<role>` (`specs/ap/roles.md` R4): `ap-work` `dispatch`; `ap-orchestrate` `dispatch`; `ap-deliver` `deliver`; `ap-watch`, `ap-watch-settings` and `ap-quota-feed` `watch`; `ap-measure-sessions` `measure`; `ap-restore-drill` `measure` (records `eval_run` via `record_eval_run`); `ap-storage-check` `verifier` (read-only `ont describe`); `ont-backup.service`, `ont-serve.service` and `ap-disk-series.service` have none (`ont serve` authenticates remote peers over Tailscale and never inherits server `ONT_ROLE`; `ap-disk-series.service` does not invoke `ont`). It is the role of the service's function calls and of a program it runs that is not `ap`; `ap` names its own role in each apply (R3). The roles of the grants, and `academy` (the role of the Academy's domain, for `uid:0` alone), are those of `deploy/roles.json`, `{"principals":{"ts:park-kyungchan@github":["lead"],"uid:0":[...]}}`, the file the engine reads beside the store (`/var/lib/ontology-platform/ont/roles.json`, mode 0644): without it every claimed role is refused `role_not_admitted` (`roles_file_absent`) and every apply with no role `not_granted`.
+Each service that applies to the store or reads it with a role has one line `Environment=ONT_ROLE=<role>` (`specs/ap/roles.md` R4): `ap-work` `dispatch`; `ap-orchestrate` `dispatch`; `ap-deliver` `deliver`; `ap-watch`, `ap-watch-settings` and `ap-quota-feed` `watch`; `ap-measure-sessions` `measure`; `ap-restore-drill` `measure` (records `eval_run` via `record_eval_run`); `ap-storage-check` `verifier` (read-only `ont describe`); `ap-merge` `train` (`specs/ap/merge.md` R3); `ont-backup.service`, `ont-serve.service` and `ap-disk-series.service` have none (`ont serve` authenticates remote peers over Tailscale and never inherits server `ONT_ROLE`; `ap-disk-series.service` does not invoke `ont`). It is the role of the service's function calls and of a program it runs that is not `ap`; `ap` names its own role in each apply (R3). The roles of the grants, and `academy` (the role of the Academy's domain, for `uid:0` alone), are those of `deploy/roles.json`, `{"principals":{"ts:park-kyungchan@github":["lead"],"uid:0":[...]}}`, the file the engine reads beside the store (`/var/lib/ontology-platform/ont/roles.json`, mode 0644): without it every claimed role is refused `role_not_admitted` (`roles_file_absent`) and every apply with no role `not_granted`.
 
 A call of `ap deliver` installs a moving engine before running the roles step (`specs/ap/deliver.md` R42, R67, R58), so forward-only `roles.json` forms (such as `ts:` principals) wait until the new engine is installed and never brick an older engine; in that engine-move call the record's `roles` is `null` (R59). When the engine already names the tree id of `engine/` of the tip, `ap deliver` compares the blob `deploy/roles.json` of the tip with the host's file after the marker and before the schema and the pair (R58): equal bytes are `same`, a differing regular file is kept beside it as `roles.json.before-<12 hex>` and the tip's bytes are written (`written`), no blob at the tip is `absent`, and an entry that is not a regular file, or any failure, ends the call `roles_install_failed` (exit 4, `detail` `{"path"}`) with neither schema nor pair installed. The record's member `roles` is `{"before", "after", "result"}`. A change of the host's roles file by hand is put back only by the next merge's delivery (deliver.md R39, R58): the call that ends `current` does not look at it. No rollback of it is built: from the kept copy by hand (`install -m 0644 roles.json.before-<12 hex> roles.json` in that directory, read back by `sha256sum`).
 
@@ -341,14 +343,14 @@ F=$(rclone lsf gdrive-lifecycle:vps-store-backup-enc --include 'work-*.sqlite.gp
 gcloud secrets versions access latest --secret vps-store-backup-key-2026-12 --project project-7a7ef156-6ea9-43dd-a46 | GNUPGHOME="$W/g" gpg --batch --no-tty --quiet --import && GNUPGHOME="$W/g" gpg --batch --no-tty --quiet --output "$W/work.sqlite" --decrypt "$W/f.gpg"
 sha256sum "$W/work.sqlite" && python3 -I -c "import sqlite3,sys; c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True); print(c.execute('pragma integrity_check').fetchall(), [(t,c.execute(f'select count(*) from {t}').fetchone()[0]) for t in ('heads','history','action_log')])" "$W/work.sqlite"
 # Confirm the SHA-256 prefix matches $F and integrity_check is [('ok',)] before replacing the live work domain:
-systemctl stop ont-serve.service ap-deliver.timer ap-disk-series.timer ap-measure-sessions.timer ap-orchestrate.timer ap-quota-feed.timer ap-restore-drill.timer ap-storage-check.timer ap-watch-settings.timer ap-watch.timer ap-work.timer ont-backup.timer
-systemctl is-active ont-serve.service ap-deliver.service ap-disk-series.service ap-measure-sessions.service ap-orchestrate.service ap-quota-feed.service ap-restore-drill.service ap-storage-check.service ap-watch-settings.service ap-watch.service ap-work.service ont-backup.service   # wait until none is active/activating
+systemctl stop ont-serve.service ap-deliver.timer ap-disk-series.timer ap-measure-sessions.timer ap-merge.timer ap-orchestrate.timer ap-quota-feed.timer ap-restore-drill.timer ap-storage-check.timer ap-watch-settings.timer ap-watch.timer ap-work.timer ont-backup.timer
+systemctl is-active ont-serve.service ap-deliver.service ap-disk-series.service ap-measure-sessions.service ap-merge.service ap-orchestrate.service ap-quota-feed.service ap-restore-drill.service ap-storage-check.service ap-watch-settings.service ap-watch.service ap-work.service ont-backup.service   # wait until none is active/activating
 TS=$(date -u +%Y%m%dT%H%M%SZ) && mv -- "$S/work.sqlite" "$S/work.sqlite.pre-restore.$TS"
 for ext in -wal -shm; do if [ -e "$S/work.sqlite$ext" ]; then mv -- "$S/work.sqlite$ext" "$S/work.sqlite.pre-restore.$TS$ext"; fi; done
 install -m 0600 -o root -g root "$W/work.sqlite" "$S/work.sqlite"
 GNUPGHOME="$W/g" gpgconf --kill gpg-agent 2>/dev/null || true; rm -rf -- "$W"
 printf '{}' | ont --store "$S" describe
-systemctl start ont-serve.service ap-deliver.timer ap-disk-series.timer ap-measure-sessions.timer ap-orchestrate.timer ap-quota-feed.timer ap-restore-drill.timer ap-storage-check.timer ap-watch-settings.timer ap-watch.timer ap-work.timer ont-backup.timer
+systemctl start ont-serve.service ap-deliver.timer ap-disk-series.timer ap-measure-sessions.timer ap-merge.timer ap-orchestrate.timer ap-quota-feed.timer ap-restore-drill.timer ap-storage-check.timer ap-watch-settings.timer ap-watch.timer ap-work.timer ont-backup.timer
 ```
 
 Before swapping the live file, confirm that the SHA-256 of `$W/work.sqlite` begins with the 12 hex digits of `$F`, `PRAGMA integrity_check` answers `[('ok',)]`, and no `deploy/` timer service, transient `ap-unit-*` run, or interactive `ap`/`ont` session is active. Moving `$S/work.sqlite` together with any `$S/work.sqlite-wal` and `$S/work.sqlite-shm` sidecars to `$S/work.sqlite.pre-restore.$TS{,-wal,-shm}` preserves committed WAL transactions in the kept-aside copy while clearing the live WAL path so leftover frames cannot replay onto the restored `0600` `root:root` database; read back with `ont --store "$S" describe` before restarting `ont-serve.service` and the `deploy/` timers. What is not offered: the encryption keeps what the remote holds from being read, but the credential that writes the remote can also delete its files, so a root process of the host can delete the copies; a remote with a credential that writes without delete, or a retention rule of its own, is a choice the user makes separately.
@@ -447,6 +449,72 @@ Undo: disable the timer and wait until a pass that is going on has ended; the un
 ```sh
 systemctl disable --now ap-work.timer
 systemctl is-active ap-work.service                   # until it answers inactive or failed, not activating
+```
+
+## The merge train
+
+`ap merge run` (`specs/ap/merge.md`) takes the train lock `/var/lib/agent-platform/merge.lock` without blocking, serves each declared trunk's queue one merge at a time, builds deterministic candidates, waits for required checks (`merge.check_minutes`, default 90), lands without bypass or force push, reads the real branch back before closing, and starts `ap-deliver.service` after a landing. `ap-merge.service` (`Type=oneshot`, `Slice=agents.slice`, `Nice=10`, `Environment=ONT_ROLE=train`, `Environment=HOME=/root`, `PATH` matching `ap-work.service` so `git`, `gh` and `openssl` are on the path and `gh` reads `/root/.config/gh`, the R52 confinement lines, `SuccessExitStatus=10`, and no `TimeoutStartSec` so a run can wait `merge.check_minutes` per merge) holds no credential of its own: it uses the host's `gh` login and the Lead's App as `ap unit run` does. `SuccessExitStatus=10` treats a merge closed without landing as routine; exit 12 (a failure of `git`, `gh`, or the store) still fails the unit. `ap-merge.timer` (`OnBootSec=1min`, `OnUnitInactiveSec=1min`) provides the one-minute fallback sweep; `ap deliver` installs both and enables the timer (`specs/ap/deliver.md` R48 to R50).
+
+Declare each repository's trunk once with `declare_trunk` (read `ap merge status` or `ont search` for `object_type: "trunk"` first, since `declare_trunk` refuses `trunk_exists`):
+
+```sh
+printf '{"object_type":"trunk","limit":50}\n' | ont search
+TIP=$(git ls-remote "https://github.com/<owner>/<name>.git" refs/heads/main | awk '{print $1}')
+cat <<JSON | ont action apply --client ap-merge
+{
+  "action_type": "declare_trunk",
+  "request_id": "declare-trunk-<name>-1",
+  "agent": "lead",
+  "session": "<session id>",
+  "role": "lead",
+  "parameters": {
+    "trunk": {
+      "object_type": "trunk",
+      "namespace": {"instance": "vps://palantirkc", "account": "root"},
+      "native_key": "<owner>/<name>:main"
+    },
+    "repository": "<owner>/<name>",
+    "branch": "main",
+    "tip": "$TIP"
+  }
+}
+JSON
+```
+
+Read the state:
+
+```sh
+systemctl list-timers ap-merge.timer
+systemctl is-failed ap-merge.service
+journalctl -u ap-merge.service -n 10 -o cat
+ap merge status
+printf '{"object_type":"merge","limit":20}\n' | ont search
+```
+
+Undo (how to stop the train): disabling the timer alone does NOT stop the train, because each `ap merge request` starts `ap-merge.service` (`specs/ap/merge.md` R2). Put an active hold on the trunk first with `set_hold` (an active hold refuses both `request_merge` and `start_merge` with `held`, so neither `ap merge request` nor a started worker lands anything), then disable the timer and stop the service. `specs/ap/merge.md` R11's restart read recovers a run stopped midway (rebuilding the candidate and reading the branch before closing `landed`, `base_moved`, or `failed`, or resuming at R7). Lifting the hold (`lift_hold`) requires the owner's word (`grant_owner_word` with `act_class: "hold_lift"`), so restarting a stopped train is not a Lead-only act.
+
+```sh
+cat <<'JSON' | ont action apply --client ap-merge
+{
+  "action_type": "set_hold",
+  "request_id": "hold-trunk-<name>-1",
+  "agent": "lead",
+  "session": "<session id>",
+  "role": "lead",
+  "parameters": {
+    "subject": {
+      "object_type": "trunk",
+      "namespace": {"instance": "vps://palantirkc", "account": "root"},
+      "native_key": "<owner>/<name>:main"
+    },
+    "effect": "merges on <owner>/<name>:main",
+    "until": "<condition to lift the hold>"
+  }
+}
+JSON
+systemctl disable --now ap-merge.timer
+systemctl stop ap-merge.service
+systemctl is-active ap-merge.service                   # until it answers inactive or failed, not activating
 ```
 
 ## Routes
