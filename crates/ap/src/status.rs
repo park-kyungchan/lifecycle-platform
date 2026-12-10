@@ -55,7 +55,7 @@ pub enum Call {
     /// `--brief` without an intent, with `--directory <path>` or without: the block of each open intent of
     /// that directory, or of the working directory.
     Open(Option<String>),
-    /// `--sql-brief`: deterministic pre-turn context packet from `sql_work_brief` + `sql_route_model`.
+    /// `--sql-brief`: deterministic pre-turn context packet from `sql_work_brief`, `sql_route_model`, and `sql_write_set_overlap`.
     SqlBrief,
 }
 pub struct Args {
@@ -1111,7 +1111,29 @@ fn dispatch(
     }
 }
 
-/// Deterministic fast pre-turn context packet (R58): two SQL function calls, zero writes.
+/// Maximum number of overlapping unit pairs reported by `--sql-brief`.
+const OVERLAP_LIMIT: usize = 50;
+
+/// Keep the first row for each `(unit, other_unit)` pair (the first shared pattern in SQL order),
+/// capped at `OVERLAP_LIMIT` pairs.
+fn first_overlaps(raw: Value) -> Value {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for row in raw.as_array().into_iter().flatten() {
+        let (Some(unit), Some(other)) = (row["unit"].as_str(), row["other_unit"].as_str()) else {
+            continue;
+        };
+        if seen.insert((unit.to_owned(), other.to_owned())) {
+            out.push(row.clone());
+            if out.len() == OVERLAP_LIMIT {
+                break;
+            }
+        }
+    }
+    Value::Array(out)
+}
+
+/// Deterministic fast pre-turn context packet (R58): three SQL function calls, zero writes.
 fn sql_brief(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure> {
     let intents =
         store::function_with_default_role(s, store, "sql_work_brief", &json!({}), "watch")?;
@@ -1122,6 +1144,8 @@ fn sql_brief(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure>
         &json!({"risk_tier": "high"}),
         "watch",
     )?;
+    let overlaps =
+        store::function_with_default_role(s, store, "sql_write_set_overlap", &json!({}), "watch")?;
     let first_intent = intents.as_array().and_then(|rows| rows.first());
     let active_holds = first_intent
         .and_then(|row| row["active_holds"].as_u64())
@@ -1134,12 +1158,14 @@ fn sql_brief(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure>
         .and_then(|rows| rows.first())
         .cloned()
         .unwrap_or(Value::Null);
+    let write_set_overlaps = first_overlaps(overlaps);
     Ok(json!({
         "intents": intents,
         "active_holds": active_holds,
         "open_findings": open_findings,
         "top_pool": top_pool,
         "routes": routes,
+        "write_set_overlaps": write_set_overlaps,
     }))
 }
 
@@ -1852,6 +1878,9 @@ fn indicators_text(v: &Value) -> String {
 fn sql_brief_text(v: &Value) -> String {
     let intents = v["intents"].as_array().map_or(&[][..], Vec::as_slice);
     let routes = v["routes"].as_array().map_or(&[][..], Vec::as_slice);
+    let overlaps = v["write_set_overlaps"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
     let top_pool = if v["top_pool"].is_object() {
         format!(
             "{} ({}, {}%)",
@@ -1887,6 +1916,16 @@ fn sql_brief_text(v: &Value) -> String {
             one(text(&route["recommended_tier"])),
             cell(&route["remaining_pct"]),
             one(text(&route["route_reason"])),
+        ));
+    }
+    for overlap in overlaps {
+        out.push_str(&format!(
+            "overlap {} [{}] <-> {} [{}]: {}\n",
+            one(text(&overlap["unit"])),
+            one(text(&overlap["intent"])),
+            one(text(&overlap["other_unit"])),
+            one(text(&overlap["other_intent"])),
+            one(text(&overlap["pattern"])),
         ));
     }
     out

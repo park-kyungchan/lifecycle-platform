@@ -10,7 +10,7 @@ The contract of each kept verb is its specification under `specs/ap/`; its secti
 | `deliver` | `ap deliver [check\|plan] < request.json`, `ap deliver accepts --clone <dir> <commit>` | `specs/ap/deliver.md` |
 | `request` | `ap request [--store <path>] [--text] < request.json` | `specs/ap/request.md` |
 | `intent` | `ap intent [--store <path>] [--text] < request.json` | `specs/ap/intent.md` |
-| `status` | `ap status [<key> [--requests] \| --term <word>]`, `--brief [<intent>] [--directory <path>]`, `--wait`, `--indicators` | `specs/ap/status.md` |
+| `status` | `ap status [<key> [--requests] \| --term <word>]`, `--brief [<intent>] [--directory <path>]`, `--sql-brief`, `--wait`, `--indicators` | `specs/ap/status.md` |
 | `work` | `ap work [--store <path>]` | `specs/ap/work.md` |
 | `policy` | `ap policy check [<file>]` | `specs/ap/policy.md` R12 to R16 |
 | `watch` | `ap watch [--read-settings \| --record-login --totp-file <path> [--replace]]` | `specs/ap/watch.md` |
@@ -222,6 +222,8 @@ What a case record means, for the read-out (`evals/readout.py`) and any other re
 ## The status
 
 `ap status [<key> [--requests] | --term <word>] [--text] [--store <path>]`, `ap status --brief [<intent>] [--directory <absolute path>] [--store <path>]` (one block of at most 40 lines for the intent, or for each open intent of the directory, the working directory without `--directory`), `ap status --wait <intent> [--timeout <seconds>] [--store <path>]` and `ap status --indicators [<intent>] [--text] [--store <path>]` and `ap status --page [--store <path>]` (the status page the service `ap-status-page.service` writes: the lines of `ap status --text`, each open intent's brief, flow and week's cost by role, the flow, cost and month's API spend of all, and the capacity of the hosts, machines and accounts; plain lines, a section that cannot be read as one line with its code): `specs/ap/status.md`.
+
+`ap status --sql-brief [--text] [--store <path>]`: calls `sql_work_brief`, `sql_route_model` (`risk_tier: "high"`), and `sql_write_set_overlap` under role `watch` for a deterministic pre-turn context packet (`write_set_overlaps` keeps the first shared pattern per overlapping pair of open units across different intents, at most 50).
 
 `ap status --quota`: reads configured AGY and Codex accounts through their CLIs and reports recent Claude stage observations with their timestamps. Each account row shows its configured routes, available percentage and reset windows, and the source of the data.
 
