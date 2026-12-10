@@ -1,0 +1,38 @@
+{
+  "run": [
+    "run",
+    "version",
+    "host",
+    "help",
+    "evolve",
+    "deliver_apollo",
+    "unit_scan",
+    "roles",
+    "policy_check",
+    "intent",
+    "review",
+    "client"
+  ],
+  "unit-run": [
+    "unit_run",
+    "unit_object",
+    "unit_review",
+    "unit_write",
+    "unit",
+    "routing",
+    "gate",
+    "deliver",
+    "status"
+  ],
+  "check": [
+    "check",
+    "watch",
+    "door",
+    "orchestrate",
+    "work",
+    "merge",
+    "measure",
+    "request"
+  ],
+  "tail": []
+}
