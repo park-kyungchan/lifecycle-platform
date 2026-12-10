@@ -372,7 +372,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
             _ => (),
         }
         if v.draft && a["marked_ready"] == false {
-            // A stage that ended with its DONE line left nothing a draft protects.
+            // Mark a draft pull request ready once so the hosting service runs the required check.
             if !ready(s, &q, false) {
                 break "ready_failed";
             }

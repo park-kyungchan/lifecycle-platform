@@ -51,6 +51,12 @@ const TIMEOUTS: [(&str, u64); 3] = [
 const DETAIL: usize = 1000;
 /// The most updates of a branch in one call (R26).
 const UPDATES: u32 = 5;
+/// The default record of `ap check` (`specs/ap/check.md` R15, `specs/ap/ci.md` R7).
+const CHECKS_LOG: &str = "/var/lib/agent-platform/checks.jsonl";
+/// Wrapper that sends `ap check`'s streams to a file so `Host::call`'s pipe bound never cuts it (R17).
+const LOCAL_CHECK: &str = r#"o=$1; shift; exec "$@" >"$o" 2>&1"#;
+/// Subprocess bound for `ap check <wt>`: 60 seconds beyond `ap check`'s default 2,700-second timeout.
+const LOCAL_CHECK_MS: u64 = 2_760_000;
 /// The author and committer of the update's merge (R26).
 const MERGER: [&str; 4] = [
     "GIT_AUTHOR_NAME=ap unit run",
@@ -59,6 +65,60 @@ const MERGER: [&str; 4] = [
     "GIT_COMMITTER_EMAIL=ap-unit@agents.invalid",
 ];
 
+/// What `gate` answers on an accepted head (R17): either the required check passed with no
+/// unresolved review threads, or a required check failed and goes to repair (R21).
+enum GateEnd {
+    Passed,
+    CheckFailed(Value),
+}
+/// Whether a recorded `ap check` command is a whole `./check` run (`specs/ap/ci.md` R7).
+fn is_whole_local_check(command: &[Value]) -> bool {
+    match command {
+        [first] => first.as_str() == Some("./check"),
+        [first, second] => first.as_str() == Some("./check") && second.as_str() == Some("all"),
+        _ => false,
+    }
+}
+/// The path of `ap check`'s record: `AP_CHECKS_LOG` when set and not empty, else the default
+/// (`specs/ap/check.md` R15).
+fn checks_log_path(s: &impl System) -> String {
+    s.environment()
+        .into_iter()
+        .rev()
+        .find(|(k, v)| k == "AP_CHECKS_LOG" && !v.is_empty())
+        .map(|(_, v)| v)
+        .unwrap_or_else(|| CHECKS_LOG.to_owned())
+}
+/// Whether `ap check`'s record holds a passed `./check` (exit 0) for `repo` and `head`
+/// (`specs/ap/ci.md` R7, `specs/ap/unit-run.md` R17).
+fn has_passed_local_check(s: &impl System, repo: &str, head: &str) -> bool {
+    let path = checks_log_path(s);
+    let Ok(bytes) = s.read(&path) else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    text.lines().any(|line| {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            return false;
+        };
+        v["repository"]
+            .as_str()
+            .is_some_and(|r| r.eq_ignore_ascii_case(repo))
+            && v["head"].as_str() == Some(head)
+            && v["exit"].as_i64() == Some(0)
+            && v["command"]
+                .as_array()
+                .is_some_and(|c| is_whole_local_check(c))
+    })
+}
+/// The last `max` bytes of `bytes`, advancing past any leading UTF-8 continuation bytes.
+fn tail_bytes(bytes: &[u8], max: usize) -> String {
+    let mut from = bytes.len().saturating_sub(max);
+    while from < bytes.len() && (bytes[from] & 0xC0) == 0x80 {
+        from += 1;
+    }
+    String::from_utf8_lossy(&bytes[from..]).into_owned()
+}
 /// A refusal (R25): exit 2 before the run applied anything, else 3.
 #[derive(Debug)]
 pub struct Refusal {
@@ -768,6 +828,7 @@ struct Done {
     moved: bool,
     own: Option<Own>,
     checks: u32,
+    local_checks: u32,
     updates: u32,
     /// The last accept this call carried to an updated head: `{review, from, file}` (R25, R37).
     carried: Option<Value>,
@@ -2337,13 +2398,23 @@ impl Run {
         let authors = self.authors();
         let v = self.verdicts(s)?;
         let newest = authors.last();
-        if let (Some((k, r)), Some(a)) = (v.newest(), newest)
-            && r["verdict"] == "repair"
+        if let Some(a) = newest
             && a.role == "fixer"
             && a.rec["state"] != "ok"
         {
-            let judged = r["head"].as_str().unwrap_or_default();
-            return self.repair(s, k, judged, &v);
+            if let Some((k, r)) = v.newest()
+                && r["verdict"] == "repair"
+            {
+                let judged = r["head"].as_str().unwrap_or_default();
+                return self.repair(s, k, judged, &v);
+            }
+            if let Some((judged, report)) = self.check_repairs().into_iter().last() {
+                let repairs = self.total_repairs(&v);
+                if repairs >= 3 {
+                    return stop("repair_limit", json!({"repairs": repairs}));
+                }
+                return self.run_fixer(s, &judged, "Check report", &report);
+            }
         }
         match newest.filter(|a| session(&a.rec).is_some()) {
             Some(a) => self.turn(s, a),
@@ -2488,11 +2559,7 @@ impl Run {
                 Some(_) => "acceptance_failed",
             };
             let bytes = std::fs::read(&output).unwrap_or_default();
-            let mut from = bytes.len().saturating_sub(600);
-            while from < bytes.len() && (bytes[from] & 0xC0) == 0x80 {
-                from += 1;
-            }
-            let tail = String::from_utf8_lossy(&bytes[from..]);
+            let tail = tail_bytes(&bytes, 600);
             return stop(cause, json!({"index": i, "status": status, "output": tail}));
         }
         self.clean_at(s, head)?;
@@ -2512,9 +2579,45 @@ impl Run {
         let shown = review::git(s, clone, &["show", &format!("{commit}:{SKIPS}")]);
         Ok(shown.ok().and_then(|text| skip_rows(&text)))
     }
-    /// The required check on the hosting service, without the automatic reviewer (R17).
+    /// The local check before a verifier round (`specs/ap/ci.md` R7, `specs/ap/unit-run.md` R17):
+    /// accepts a passed `./check` (exit 0) for `self.repo` and `head` in `ap check`'s record, else
+    /// runs `ap check <wt>` itself (never a bare `./check`), stopping `check_failed` on failure.
+    fn local_check(&mut self, s: &mut impl System, head: &str) -> Step {
+        if has_passed_local_check(s, &self.repo, head) {
+            return Ok(());
+        }
+        self.done.local_checks += 1;
+        let name = format!("{}-local-{}.check.out", self.prefix, self.done.local_checks);
+        let output = self.home.join(&name).to_string_lossy().into_owned();
+        let argv = args(&["-c", LOCAL_CHECK, "sh", &output, "ap", "check", &self.wt]);
+        let res = s.call("sh", &argv, &Value::Null, LOCAL_CHECK_MS);
+        if res.as_ref().is_ok_and(|r| r.success) {
+            self.clean_at(s, head)?;
+            return Ok(());
+        }
+        let exit = match &res {
+            Ok(r) => r.exit.map(Value::from).unwrap_or(Value::Null),
+            Err(_) => Value::Null,
+        };
+        let bytes = std::fs::read(&output).unwrap_or_default();
+        let tail = if !bytes.is_empty() {
+            tail_bytes(&bytes, 600)
+        } else {
+            match &res {
+                Ok(r) => tail_bytes(&r.bytes, 600),
+                Err(f) => f.code.to_owned(),
+            }
+        };
+        stop(
+            "check_failed",
+            json!({"head": head, "local": true, "exit": exit, "output": tail}),
+        )
+    }
+    /// The required check on the hosting service, without the automatic reviewer, run after an
+    /// accept (R17, `specs/ap/ci.md` R7). Marks a draft pull request ready once; a failed required
+    /// check returns `GateEnd::CheckFailed` so the caller sends the unit back to its implementer.
     /// On a resume after `check_not_started`, allows one automatic `gh run rerun <id> --failed` before stopping.
-    fn gate(&mut self, s: &mut impl System, number: u64, head: &str) -> Step {
+    fn gate(&mut self, s: &mut impl System, number: u64, head: &str) -> Step<GateEnd> {
         let req = json!({"repository": self.repo, "pull_request": number, "head": head});
         loop {
             let gated = crate::gate::execute(s, &req);
@@ -2534,6 +2637,9 @@ impl Run {
                     continue;
                 }
             }
+            if end == "check_failed" {
+                return Ok(GateEnd::CheckFailed(a["failed_check"].clone()));
+            }
             if end != "passed" {
                 let mut detail = json!({"head": a["head"], "failed_check": a["failed_check"]});
                 if !a["run_id"].is_null() {
@@ -2546,7 +2652,7 @@ impl Run {
                 let ids: Vec<&Value> = threads.into_iter().flatten().map(|t| &t["id"]).collect();
                 return stop("unresolved_threads", json!({"threads": ids}));
             }
-            return Ok(());
+            return Ok(GateEnd::Passed);
         }
     }
 
@@ -2862,20 +2968,97 @@ impl Run {
         self.done.own = None;
         Ok((verdict.to_owned(), review))
     }
-    /// The repair step (R21).
-    fn repair(&mut self, s: &mut impl System, review: &str, judged: &str, v: &Verdicts) -> Step {
-        if v.repairs() >= 3 {
-            return stop("repair_limit", json!({"repairs": v.repairs()}));
+    /// Required-check failures recorded after `amended_at` (`<n>.check-repair.md`), one per distinct
+    /// head in `<n>` order: `(head, report_path)` (R17, R18, R21, `specs/ap/ci.md` R7).
+    fn check_repairs(&self) -> Vec<(String, String)> {
+        let amended = self.u["amended_at"].as_str().unwrap_or_default();
+        let mut entries: Vec<(u64, String, String)> = vec![];
+        for e in std::fs::read_dir(&self.home)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Some((n, rest)) = name.split_once('.') else {
+                continue;
+            };
+            if rest != "check-repair.md" {
+                continue;
+            }
+            let Ok(n) = n.parse::<u64>() else {
+                continue;
+            };
+            let path = self.home.join(&name);
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let head = text
+                .lines()
+                .find_map(|l| l.strip_prefix("Head: "))
+                .filter(|h| hex40(h));
+            let at = text.lines().find_map(|l| l.strip_prefix("Recorded at: "));
+            if let (Some(h), Some(ts)) = (head, at)
+                && ts > amended
+            {
+                entries.push((n, h.to_owned(), path.to_string_lossy().into_owned()));
+            }
         }
-        let report = self.report(review).unwrap_or_default();
+        entries.sort_by_key(|(n, _, _)| *n);
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = vec![];
+        for (_, h, p) in entries {
+            if seen.insert(h.clone()) {
+                out.push((h, p));
+            }
+        }
+        out
+    }
+    /// All repairs counted since `amended_at`: verifier `repair` verdicts plus distinct heads whose
+    /// required check failed after accept (R18, R21, `specs/ap/ci.md` R7).
+    fn total_repairs(&self, v: &Verdicts) -> usize {
+        v.repairs() + self.check_repairs().len()
+    }
+    /// Ensures `<n>.check-repair.md` exists for `head` after `amended_at`, writing it once per head
+    /// (R17, R21).
+    fn ensure_check_repair_report(
+        &mut self,
+        s: &mut impl System,
+        head: &str,
+        failed_check: &Value,
+    ) -> Step<String> {
+        if let Some((_, existing)) = self.check_repairs().into_iter().find(|(h, _)| h == head) {
+            return Ok(existing);
+        }
+        let amended = self.u["amended_at"].as_str().unwrap_or_default().to_owned();
+        let mut recorded_at = crate::run::stamp(s.wall());
+        if recorded_at.as_str() <= amended.as_str() {
+            s.pause(Duration::from_secs(1));
+            recorded_at = crate::run::stamp(s.wall());
+        }
+        let name = failed_check["name"].as_str().unwrap_or("unknown");
+        let state = failed_check["state"].as_str().unwrap_or("FAILURE");
+        let run = failed_check["run"].as_str().unwrap_or("none");
+        let text = format!(
+            "# Required check failed\n\nHead: {head}\nRecorded at: {recorded_at}\nCheck: {name}\nState: {state}\nRun: {run}\n\nThe verifier accepted this head, the pull request was marked ready, and the hosting service's required check failed on this head. Fix the cause of the failure, commit and push a new head.\n"
+        );
+        self.prompt(&format!("{}.check-repair.md", self.next()), &text)
+    }
+    /// Launches the fixer stage for `judged` with `report` mounted read-only under `label` (R21).
+    fn run_fixer(&mut self, s: &mut impl System, judged: &str, label: &str, report: &str) -> Step {
         let authors = self.authors();
         let Some(from) = authors.last().filter(|a| session(&a.rec).is_some()) else {
             return stop("stage_refused", json!({"code": "no_author_session"}));
         };
         let page = self.page(s, Role::Implementer)?;
-        let round = format!("Head judged: {judged}\nVerifier report: {report}\n");
+        let round = format!("Head judged: {judged}\n{label}: {report}\n");
         let frame = format!("{FIXER}\n## The round\n\n{round}");
-        let (rec, out) = self.author(s, "fixer", Some(from), (&page, &frame), &[report])?;
+        let (rec, out) = self.author(
+            s,
+            "fixer",
+            Some(from),
+            (&page, &frame),
+            &[report.to_owned()],
+        )?;
         let now = self.git(s, &self.wt, &["rev-parse", "HEAD"])?;
         if now == judged {
             return stop("repair_refused", Self::answered(&out, &rec));
@@ -2883,11 +3066,42 @@ impl Run {
         self.moved(judged, &now, true);
         self.wait(s)
     }
+    /// The repair step after a verifier `repair` verdict (R21).
+    fn repair(&mut self, s: &mut impl System, review: &str, judged: &str, v: &Verdicts) -> Step {
+        let repairs = self.total_repairs(v);
+        if repairs >= 3 {
+            return stop("repair_limit", json!({"repairs": repairs}));
+        }
+        let report = self.report(review).unwrap_or_default();
+        self.run_fixer(s, judged, "Verifier report", &report)
+    }
+    /// The repair step after the hosting service's required check failed on an accepted head (R17,
+    /// R21, `specs/ap/ci.md` R7).
+    fn check_repair(
+        &mut self,
+        s: &mut impl System,
+        head: &str,
+        failed_check: &Value,
+        v: &Verdicts,
+    ) -> Step {
+        let report = self.ensure_check_repair_report(s, head, failed_check)?;
+        let repairs = self.total_repairs(v);
+        if repairs >= 3 {
+            return stop("repair_limit", json!({"repairs": repairs}));
+        }
+        self.run_fixer(s, head, "Check report", &report)
+    }
 
     /// The accept of the head the run's own updates moved from, carried to `head` without a verifier
-    /// (R37): the review `carry_review` made, or `None` when a condition fails or the store refuses the
+    /// (R37): `(review, from, update_text)` when carried (the caller writes `<n>.update.md` after
+    /// R17's gate passes on `head`), or `None` when a condition fails or the store refuses the
     /// carry, and the head goes to a verifier round (R19).
-    fn carry(&mut self, s: &mut impl System, head: &str, v: &Verdicts) -> Step<Option<String>> {
+    fn carry(
+        &mut self,
+        s: &mut impl System,
+        head: &str,
+        v: &Verdicts,
+    ) -> Step<Option<(String, String, String)>> {
         // (a) The newest verdict is `accept`, by a review that started after the amendment.
         let Some((from, r)) = v.newest().filter(|(_, r)| r["verdict"] == "accept") else {
             return Ok(None);
@@ -2964,9 +3178,7 @@ impl Run {
         text.push_str(&format!(
             "\nNone of these paths meets the unit's write set.\nEvery update merged without a conflict.\nThe unit's patch is unchanged: git diff {before} {judged} and git diff {base} {head} are byte for byte the same.\nR16 on {head}: passed (the write set, the protected paths, the acceptance checks, the worktree clean).\nR17 on {head}: passed (the required check, no unresolved review thread).\n"
         ));
-        let file = self.prompt(&format!("{}.update.md", self.next()), &text)?;
-        self.done.carried = Some(json!({"review": review, "from": from, "file": file}));
-        Ok(Some(review))
+        Ok(Some((review, from, text)))
     }
     /// The bases the run's own merges took on the first-parent chain from `head` back to `judged`,
     /// oldest first: each a merge with the message of R26, the previous head as its first parent and as
@@ -3160,19 +3372,39 @@ impl Run {
                 self.record_head(s, number, &head, None, Some(guarded))?;
                 self.done.guarded = Some((head.clone(), guarded));
             }
-            self.gate(s, number, &head)?;
             let v = self.verdicts(s)?;
+            let mut carried_note: Option<(String, String, String)> = None;
             let (verdict, review) = match v.of(&head) {
                 Some((k, r)) => (
                     r["verdict"].as_str().unwrap_or_default().to_owned(),
                     k.clone(),
                 ),
                 None => match self.carry(s, &head, &v)? {
-                    Some(review) => ("accept".to_owned(), review),
-                    None => self.verify(s, number, &head, &v)?,
+                    Some((review, from, text)) => {
+                        carried_note = Some((review.clone(), from, text));
+                        ("accept".to_owned(), review)
+                    }
+                    None => {
+                        self.local_check(s, &head)?;
+                        self.verify(s, number, &head, &v)?
+                    }
                 },
             };
             if verdict == "accept" {
+                // R17: after accept (and before `accept_unit`, approval, and merge request), mark
+                // a draft pull request ready once and wait for the hosting service's required check.
+                match self.gate(s, number, &head)? {
+                    GateEnd::Passed => {}
+                    GateEnd::CheckFailed(failed_check) => {
+                        let v = self.verdicts(s)?;
+                        self.check_repair(s, &head, &failed_check, &v)?;
+                        continue;
+                    }
+                }
+                if let Some((review, from, text)) = carried_note {
+                    let file = self.prompt(&format!("{}.update.md", self.next()), &text)?;
+                    self.done.carried = Some(json!({"review": review, "from": from, "file": file}));
+                }
                 let accepted = actions::AcceptUnit {
                     head: values::CommitOrDigest(head.to_string()),
                     unit: Id::new(&self.key),
@@ -3813,7 +4045,7 @@ impl Run {
             .as_ref()
             .map_or(u["merged_commit"].clone(), |c| json!(c));
         let mut a = json!({"unit": self.key, "state": u["state"], "head": u["head"],
-            "pull_request": u["pull_request"], "rounds": v.rounds(), "repairs": v.repairs(),
+            "pull_request": u["pull_request"], "rounds": v.rounds(), "repairs": self.total_repairs(&v),
             "reviews": v.list.iter().map(one).collect::<Vec<_>>(), "updates": self.done.updates,
             "merged_commit": merged});
         if let Some(c) = &self.done.carried {

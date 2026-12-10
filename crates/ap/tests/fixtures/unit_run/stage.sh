@@ -31,6 +31,18 @@ mainmove() {
 }
 case "$act" in
   implement) commit "widget $n" src/widgets.rs; push; touch "$here/pr-open"; echo "Implemented." ;;
+  implementchecked)
+    commit "widget $n" src/widgets.rs; push; touch "$here/pr-open"
+    printf '{"repository":"invented/widgets","head":"%s","command":["./check"],"exit":0}\n' "$(git rev-parse HEAD)" >> "$here/../checks.jsonl"
+    echo "Implemented." ;;
+  implementpartial)
+    commit "widget $n" src/widgets.rs; push; touch "$here/pr-open"
+    h=$(git rev-parse HEAD)
+    printf '{"repository":"invented/widgets","head":"%s","command":["./check","lint"],"exit":0}\n' "$h" >> "$here/../checks.jsonl"
+    printf '{"repository":"invented/widgets","head":"%s","command":["./check","test"],"exit":0}\n' "$h" >> "$here/../checks.jsonl"
+    printf '{"repository":"invented/widgets","head":"%s","command":["./check"],"exit":1}\n' "$h" >> "$here/../checks.jsonl"
+    printf '{"repository":"other/repo","head":"%s","command":["./check"],"exit":0}\n' "$h" >> "$here/../checks.jsonl"
+    echo "Implemented." ;;
   edit)      sh "$here/edit.sh"; git add -A; git -c user.name=Invented -c user.email=invented@example.invalid commit -qm "edit $n"; push; touch "$here/pr-open"; echo "Implemented." ;;
   outside)   commit "outside $n" notes.md; push; touch "$here/pr-open"; echo "Implemented." ;;
   implementmain)  commit "widget $n" src/widgets.rs; push; mainmove src/other.rs "other $n"; touch "$here/pr-open"; echo "Implemented." ;;
