@@ -202,6 +202,7 @@ struct PriorReview {
     session: Option<String>,
     runtime: Option<String>,
     family: Option<String>,
+    author_family: Option<String>,
     unit: Option<Value>,
 }
 fn flat_fields(o: &Value) -> Value {
@@ -293,6 +294,7 @@ fn extract_prior(
         session: opt_str("session"),
         runtime: opt_str("runtime"),
         family: opt_str("family"),
+        author_family: opt_str("author_family"),
         unit,
     })
 }
@@ -740,6 +742,9 @@ fn carry_forward(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
         if let Some(family) = &prior.family {
             start_params["family"] = json!(family);
         }
+        if let Some(author_family) = &prior.author_family {
+            start_params["author_family"] = json!(author_family);
+        }
         let v = apply(s, r, "start_unit_review", start_req, start_params)?;
         let edits = v["result"]["edits"]
             .as_array()
@@ -834,6 +839,13 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
     let mut parameters = json!({"kind":kind,"head":head,"model":model,"effort":text(r,"effort")?,"prompt":prompt,"prompt_sha256":prompt_sha256});
     if let Some(family) = family_of(model) {
         parameters["family"] = json!(family);
+    }
+    if let Some(v) = r.get("author_family") {
+        let af = v
+            .as_str()
+            .filter(|s| matches!(*s, "anthropic" | "google" | "openai"))
+            .ok_or_else(|| error("invalid_input", "author_family"))?;
+        parameters["author_family"] = json!(af);
     }
     for key in [
         "base",

@@ -1,6 +1,6 @@
 //! `ap policy check`: the host's policy file run through every reader `ap` has of it, without an
 //! effect (`specs/ap/policy.md` R12 to R16).
-use crate::host::{Answer, Failure, Host, System, error};
+use crate::host::{Answer, Failure, Host, System, error, fail};
 use crate::unit::{drive, object, page_review, page_write, routing};
 use crate::{run, work};
 use serde_json::{Value, json};
@@ -12,7 +12,7 @@ use std::{
 };
 
 /// The readers, in the order the check runs them (R12).
-const READERS: [&str; 12] = [
+const READERS: [&str; 13] = [
     "models",
     "quota",
     "units",
@@ -25,7 +25,51 @@ const READERS: [&str; 12] = [
     "routing",
     "quota_routing",
     "measure",
+    "merge",
 ];
+
+/// Default required-check wait timeout in minutes for `ap merge` (`specs/ap/merge.md` R7).
+pub const DEFAULT_MERGE_CHECK_MINUTES: u64 = 90;
+
+/// The optional top-level `merge` member of the host's policy file (`specs/ap/merge.md`,
+/// `specs/ap/policy.md` R12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MergePolicy {
+    pub check_minutes: u64,
+}
+
+impl Default for MergePolicy {
+    fn default() -> Self {
+        Self {
+            check_minutes: DEFAULT_MERGE_CHECK_MINUTES,
+        }
+    }
+}
+
+/// Reads the optional top-level `merge` member of a policy JSON object (`check_minutes` in
+/// `1..=1440`, default 90 when absent).
+pub fn merge(policy: &Value) -> Result<MergePolicy, Failure> {
+    let invalid = |detail: String| fail("policy_invalid", "policy", json!(detail));
+    let Some(m) = policy.get("merge") else {
+        return Ok(MergePolicy::default());
+    };
+    let m = m
+        .as_object()
+        .ok_or_else(|| invalid("merge is not an object".to_owned()))?;
+    if let Some(k) = m.keys().find(|k| k.as_str() != "check_minutes") {
+        return Err(invalid(format!("merge.{k} is not a member of merge")));
+    }
+    let check_minutes = match m.get("check_minutes") {
+        None => DEFAULT_MERGE_CHECK_MINUTES,
+        Some(v) => v
+            .as_u64()
+            .filter(|n| (1..=1440).contains(n))
+            .ok_or_else(|| {
+                invalid("merge.check_minutes is not an integer from 1 to 1440".to_owned())
+            })?,
+    };
+    Ok(MergePolicy { check_minutes })
+}
 
 /// The file as read once: every reader meets this answer for the path, never the file system.
 struct Once {
@@ -117,6 +161,7 @@ pub fn check(s: &impl System, file: Option<&Path>) -> Result<Value, Refusal> {
         "measure",
         crate::measure::policy_domain_clis(&value).map(drop),
     )?;
+    at("merge", merge(&value).map(drop))?;
     let path = w.file.to_str().unwrap_or_default();
     Ok(json!({"status": "ok", "path": path, "sha256": sha256, "readers": READERS}))
 }
