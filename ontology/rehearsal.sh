@@ -387,8 +387,9 @@ assert rc_brief == 0 and out_brief.get("function") == "sql_work_brief", (rc_brie
 brief_roleless = out_brief["answer"]
 assert len(brief_roleless) == 1 and brief_roleless[0]["intent_key"] == "rehearsal-v30" and brief_roleless[0]["units_owing_use"] == 0, brief_roleless
 
-cost_roleless = fn("cost", {}, None)
-assert isinstance(cost_roleless, dict), cost_roleless
+cost_roleless = fn("sql_cost_by_role", {}, None)
+assert cost_roleless == [{"role": "implementer", "runs": 1, "usd": "2.500000", "messages": 0}], cost_roleless
+refused(["fn", "cost"], "invalid_parameter", body={}, role_env=None)
 brief_stage = fn("sql_work_brief", {}, "implementer")
 assert brief_stage == brief_roleless, brief_stage
 
