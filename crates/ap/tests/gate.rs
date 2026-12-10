@@ -985,15 +985,16 @@ fn failed_workflow_job_with_zero_steps_ends_check_not_started() {
 /// states still fail, and a `SKIPPED` check on a pull request that was never a draft still fails.
 #[test]
 fn gate_waits_for_the_check_after_its_ready_mark() {
-    let skipped = vec![check("rust", "COMPLETED", Some("SKIPPED"), true)];
-    let passed = vec![check("rust", "COMPLETED", Some("SUCCESS"), true)];
-    let failed = vec![check("rust", "COMPLETED", Some("FAILURE"), true)];
+    let skipped = check("rust", "COMPLETED", Some("SKIPPED"), true);
+    let pending = check("rust", "IN_PROGRESS", None, true);
+    let passed = check("rust", "COMPLETED", Some("SUCCESS"), true);
+    let failed = check("rust", "COMPLETED", Some("FAILURE"), true);
 
     // Draft with SKIPPED -> marked ready -> post-mark reading still SKIPPED -> SUCCESS => passed.
     let mut gh = Gh::new(vec![
-        view("OPEN", true, H, skipped.clone(), vec![]),
-        view("OPEN", false, H, skipped.clone(), vec![]),
-        view("OPEN", false, H, passed, vec![]),
+        view("OPEN", true, H, vec![skipped.clone()], vec![]),
+        view("OPEN", false, H, vec![skipped.clone()], vec![]),
+        view("OPEN", false, H, vec![passed.clone()], vec![]),
     ]);
     let (v, code) = gate(&mut gh, json!({"autoreview": false}));
     assert_eq!((v["end"].as_str(), code), (Some("passed"), 0), "{v}");
@@ -1001,10 +1002,25 @@ fn gate_waits_for_the_check_after_its_ready_mark() {
     assert_eq!(gh.readies(), ["o/r"]);
     assert_eq!(gh.clock, Duration::from_secs(30));
 
+    // Real GitHub rollup keeps the draft run's SKIPPED entry alongside the ready_for_review run's
+    // IN_PROGRESS and SUCCESS entries: once the ready run supersedes SKIPPED and passes, gate ends
+    // passed instead of hanging on the stale SKIPPED entry until check_timeout.
+    let mut gh = Gh::new(vec![
+        view("OPEN", true, H, vec![skipped.clone()], vec![]),
+        view("OPEN", false, H, vec![skipped.clone()], vec![]),
+        view("OPEN", false, H, vec![skipped.clone(), pending], vec![]),
+        view("OPEN", false, H, vec![skipped.clone(), passed], vec![]),
+    ]);
+    let (v, code) = gate(&mut gh, json!({"autoreview": false}));
+    assert_eq!((v["end"].as_str(), code), (Some("passed"), 0), "{v}");
+    assert_eq!(v["marked_ready"], true, "{v}");
+    assert_eq!(gh.readies(), ["o/r"]);
+    assert_eq!(gh.clock, Duration::from_secs(60));
+
     // Draft whose check stays SKIPPED after the mark times out at check_minutes.
     let mut gh = Gh::new(vec![
-        view("OPEN", true, H, skipped.clone(), vec![]),
-        view("OPEN", false, H, skipped.clone(), vec![]),
+        view("OPEN", true, H, vec![skipped.clone()], vec![]),
+        view("OPEN", false, H, vec![skipped.clone()], vec![]),
     ]);
     let (v, code) = gate(&mut gh, json!({"autoreview": false, "check_minutes": 2}));
     assert_eq!(
@@ -1015,10 +1031,10 @@ fn gate_waits_for_the_check_after_its_ready_mark() {
     assert_eq!(v["marked_ready"], true, "{v}");
     assert_eq!(gh.clock, Duration::from_secs(120));
 
-    // After the mark, a real FAILURE still ends check_failed immediately.
+    // After the mark, a real FAILURE still ends check_failed immediately (even alongside draft SKIPPED).
     let mut gh = Gh::new(vec![
-        view("OPEN", true, H, skipped.clone(), vec![]),
-        view("OPEN", false, H, failed, vec![]),
+        view("OPEN", true, H, vec![skipped.clone()], vec![]),
+        view("OPEN", false, H, vec![skipped.clone(), failed], vec![]),
     ]);
     let (v, code) = gate(&mut gh, json!({"autoreview": false}));
     assert_eq!((v["end"].as_str(), code), (Some("check_failed"), 11), "{v}");
@@ -1026,7 +1042,7 @@ fn gate_waits_for_the_check_after_its_ready_mark() {
     assert_eq!(v["failed_check"]["state"], "FAILURE");
 
     // Non-draft view with rust SKIPPED still ends check_failed immediately.
-    let mut gh = Gh::new(vec![view("OPEN", false, H, skipped, vec![])]);
+    let mut gh = Gh::new(vec![view("OPEN", false, H, vec![skipped], vec![])]);
     let (v, code) = gate(&mut gh, json!({"autoreview": false}));
     assert_eq!((v["end"].as_str(), code), (Some("check_failed"), 11), "{v}");
     assert_eq!(v["marked_ready"], false, "{v}");

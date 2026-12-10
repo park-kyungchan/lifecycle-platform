@@ -382,15 +382,26 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
         // The checks are judged at every reading, also while the gate waits for the review: a
         // rerun that is pending is waited for (until the bound of the phase). Once this call has
         // marked a draft pull request ready, a `SKIPPED` check from the draft run (`ci.md` R4) is
-        // waited for as `PENDING` too so only the run after the ready mark decides.
+        // superseded once another judged entry of the same name has a non-`SKIPPED` state (GitHub's
+        // rollup keeps both runs' check runs on the commit), and otherwise waited for as `PENDING`
+        // so only the run after the ready mark decides.
         a["checks"] = json!(v.checks);
         let judged: Vec<_> = v.checks.iter().filter(|c| c["judged"] != false).collect();
         let wait_skipped = a["marked_ready"] == true;
-        let is_pending =
-            |c: &Value| c["state"] == "PENDING" || (wait_skipped && c["state"] == "SKIPPED");
+        let superseded = |c: &Value| {
+            wait_skipped
+                && c["state"] == "SKIPPED"
+                && c["name"].is_string()
+                && judged
+                    .iter()
+                    .any(|o| o["name"] == c["name"] && o["state"] != "SKIPPED")
+        };
+        let is_pending = |c: &Value| {
+            c["state"] == "PENDING" || (wait_skipped && c["state"] == "SKIPPED" && !superseded(c))
+        };
         let bad = judged
             .iter()
-            .find(|c| c["state"] != "SUCCESS" && !is_pending(c));
+            .find(|c| !superseded(c) && c["state"] != "SUCCESS" && !is_pending(c));
         if let Some(c) = bad {
             a["failed_check"] = (*c).clone();
             if let Some(run_id) = job_not_started(s, &q, c) {
