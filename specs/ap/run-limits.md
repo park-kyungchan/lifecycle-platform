@@ -49,7 +49,7 @@ Under the limits the stage sees only the view of R16, its account's home of the 
 - A uid of the stage's own: the stage's uid is the host's root in its namespace's map (R5); another uid needs the worktree, the Git directory, the homes and the build files owned by it.
 - A home for a stage without `limits` or on another runtime.
 - A stage whose access token the CLI outside `limits` voids by a refresh before `ap run` renews the stage's file: it gets an answer 401, reads its file again, and ends as a stage that failed.
-- A renewal of an `agy` stage's token while the launch runs: `<home>.agy-token` is not read again or rewritten during the stage, so an `agy` stage whose bound outlasts the renewed token's life (about one hour) fails as today when that token ends (R21).
+- A renewal of an `agy` stage's token while the launch runs: `<home>.agy-token` is not read again or rewritten during the stage; a stage longer than the token's life (about one hour) resumes once by `specs/ap/run.md` R73, whose launch renews the copy as R21 says.
 - A sign-in service that rotates the refresh token on a refresh: `ap run` writes no refresh token back to the account, and the renewed copy goes with its renewal home (R21).
 - The renewal home `<home>.renew` that a killed `ap run` leaves; only the next renewal for the same home replaces it (R21).
 - Limits as the default (`ap unit review` gives them to every look on Claude and `agy`, `specs/ap/unit-review.md` R13, and `ap unit run` to every stage, `specs/ap/unit-run.md` R38).
