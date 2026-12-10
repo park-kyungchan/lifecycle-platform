@@ -1,6 +1,7 @@
 name: Rust
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main, 'train/**']
   schedule:
@@ -14,6 +15,7 @@ concurrency:
 jobs:
   python:
     name: python
+    if: github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -40,6 +42,7 @@ jobs:
         run: ./check python
   lint:
     name: lint
+    if: github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -154,6 +157,7 @@ jobs:
         run: ./check lint
   test:
     name: test
+    if: github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -183,7 +187,7 @@ jobs:
             "checked "*) echo "skip=true" >> "$GITHUB_OUTPUT" ;;
             *) echo "skip=false" >> "$GITHUB_OUTPUT" ;;
           esac
-      - name: Apply docs-only paths-ignore semantics inside the always-run job
+      - name: Skip test when every changed path is in the no-test set
         id: scope
         if: steps.tree-checked.outputs.skip != 'true'
         shell: bash
@@ -196,10 +200,31 @@ jobs:
             BASE_SHA=$(git rev-parse --verify HEAD^1 2>/dev/null || true)
           fi
           run_rust=true
-          if [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
-            if git diff --quiet "$BASE_SHA" "$HEAD_SHA" -- . ':!docs/**' ':!README.md'; then
-              run_rust=false
+          if [ "${GITHUB_EVENT_NAME:-}" != schedule ] \
+            && [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] && ! [[ "$BASE_SHA" =~ ^0+$ ]] \
+            && git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null \
+            && git cat-file -e "$HEAD_SHA^{commit}" 2>/dev/null; then
+            tmp=$(mktemp)
+            trap 'rm -f -- "$tmp"' EXIT
+            if git -c core.quotePath=false diff --no-renames --name-only -z "$BASE_SHA" "$HEAD_SHA" > "$tmp" 2>/dev/null; then
+              if python3 -I -B -c '
+          import json, sys
+          cfg = json.load(open("ci/job-inputs.json", encoding="utf-8"))
+          no_test = cfg["no_test"]
+          exclude = cfg.get("no_test_exclude", [])
+          def matches(path, pat):
+              if pat.endswith("/**"):
+                  return path.startswith(pat[:-2])
+              return path == pat
+          paths = [p.decode("utf-8", "surrogateescape") for p in open(sys.argv[1], "rb").read().split(b"\0") if p]
+          in_no_test = lambda p: any(matches(p, pat) for pat in no_test) and not any(matches(p, pat) for pat in exclude)
+          sys.exit(0 if all(in_no_test(p) for p in paths) else 1)
+          ' "$tmp"; then
+                run_rust=false
+                echo "skipped test: every changed path is in the no-test set"
+              fi
             fi
+            rm -f -- "$tmp"
           fi
           echo "run_rust=$run_rust" >> "$GITHUB_OUTPUT"
       - name: Install repository-pinned Rust
@@ -270,6 +295,7 @@ jobs:
         run: ./check test --shard ${{ matrix.shard }}
   engine:
     name: engine
+    if: github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -329,7 +355,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     needs: [python, lint, test, engine]
-    if: always()
+    if: always() && github.event.pull_request.draft == false
     steps:
       - name: The four jobs succeeded
         shell: bash
