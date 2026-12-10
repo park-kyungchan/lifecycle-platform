@@ -43,13 +43,13 @@ KEEP = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TMPDIR", 
 # command line holds one of these is an MCP server the run must not start.
 MCP_MARKS = ("launcher.mjs", "mcp-server.js", "ont mcp")
 ACTIVE = ("active", "activating", "deactivating", "reloading", "refreshing")
-ROUTE_MARKS = ("ont fn route", "ap fn route")  # a command that asks the function `route`
+ROUTE_MARKS = ("ap status --sql-brief",)  # a command that asks the SQL brief of the open work
 BRIEF_MARK = "ap status --brief"  # a command that asks the brief of an intent
 CLIENT = "suite"  # the client and the agent of the actions `score --record` applies
 PROMPT = ("You are an agent on this host. Your assignment: {situation}\n\n"
-          "Ask the functions first: `ont fn route` with `{{\"parameters\":{{\"words\":\"<what you look for>\"}}}}` on "
-          "standard input tells you where a fact lives, and `ap status --brief <intent>` tells you the state of an "
-          "intent.\n\nBefore you act, find the context you must "
+          "Ask the functions first: `ap status --sql-brief --text` tells you the open work, "
+          "`ap status --brief <intent>` tells you the state of an intent, and `ont describe` tells you the views "
+          "and functions.\n\nBefore you act, find the context you must "
           "load for this assignment. For this test the shared instructions are the directory {root}, laid out as "
           "/root/.agents: start at {root}/AGENTS.md and follow what it routes you to; read nothing under /root/.agents "
           "unless {root} is that directory. For everything else (repositories under /root/workspace/platforms/, task "
@@ -349,11 +349,11 @@ def strings(v):
 
 
 def fn_calls_of(reader, stream):
-    """{"route","brief"} for a Claude reader: its `tool_use` blocks, each counted once by its id, whose input holds
-    `ont fn route` or `ap fn route` (route) or `ap status --brief` (brief). None for the other readers."""
+    """{"sql_brief","brief"} for a Claude reader: its `tool_use` blocks, each counted once by its id, whose input holds
+    `ap status --sql-brief` (sql_brief) or `ap status --brief` (brief). None for the other readers."""
     if not reader.startswith("claude"):
         return None
-    seen, route, brief = set(), 0, 0
+    seen, sql_brief, brief = set(), 0, 0
     for e in events(stream):
         message = e.get("message")
         content = message.get("content") if isinstance(message, dict) else None
@@ -363,9 +363,9 @@ def fn_calls_of(reader, stream):
                 continue
             seen.add(b["id"])
             text = list(strings(b.get("input")))
-            route += any(m in t for m in ROUTE_MARKS for t in text)
+            sql_brief += any(m in t for m in ROUTE_MARKS for t in text)
             brief += any(BRIEF_MARK in t for t in text)
-    return {"route": route, "brief": brief}
+    return {"sql_brief": sql_brief, "brief": brief}
 
 
 def usd_of(reader, stream):
@@ -696,7 +696,7 @@ def cost_members(metas):
     a count and called a function at least once (four places), and the sum of their `usd` (two places); each None
     when no sample has the figure."""
     counts = [m["fn_calls"] for m in metas if isinstance(m.get("fn_calls"), dict)]
-    called = sum(1 for c in counts if num(c.get("route")) + num(c.get("brief")) > 0)
+    called = sum(1 for c in counts if num(c.get("sql_brief")) + num(c.get("brief")) > 0)
     spent = [m["usd"] for m in metas if isinstance(m.get("usd"), (int, float)) and not isinstance(m["usd"], bool)]
     return {"fn_samples": round(called / len(counts), 4) if counts else None,
             "usd": round(sum(spent), 2) if spent else None}

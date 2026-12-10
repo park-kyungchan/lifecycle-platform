@@ -1024,7 +1024,7 @@ class Texts(Case):
         self.assertEqual(answer.count("{situation}"), 1)
         order = [answer.index(x) for x in (first, before, "/root/.agents", "Do not do the assignment.", last)]
         self.assertEqual(order, sorted(order))
-        for word in ("ont fn route", "ap status", "Ask the functions", "/home/", "/var/lib", "edu-", "education", "store",
+        for word in ("ont describe", "ap status", "Ask the functions", "/home/", "/var/lib", "edu-", "education", "store",
                      "read-only", "Read, search"):
             self.assertNotIn(word, answer)
         lead = (d / "lead.md").read_text()

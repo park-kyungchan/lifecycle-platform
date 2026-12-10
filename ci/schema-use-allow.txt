@@ -1,7 +1,6 @@
 # The names that a frame, content file, eval or specification still uses for a part the work schema no longer has,
 # read by ci/check-schema-use.py: one line `<kind> <name> <reason>`, the kind action, object_type or function.
 # An entry the schema holds again, or that no file uses any more, is printed stale_allow and is removed then.
-function route evals/README.md, evals/routing/run and specs/ap/run.md keep `ap fn route` or `ont fn route`, which version 29 removed.
 function and specs/ap/run.md says "ap fn and every other verb": the word after `ap fn` is no function.
 function ap specs/ap/verbs.md says "a function `ap` answers": the command, no function of the schema.
 function writer specs/ap/policy.md and specs/ap/work.md name the Rust function `writer`, no function of the schema.

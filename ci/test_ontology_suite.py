@@ -192,7 +192,7 @@ class World:
             base.with_suffix(".md").write_text(answer)
             (d / ("%s__s%d.jsonl" % (cid, n))).write_text(stream)
             (d / ("%s__s%d.json" % (cid, n))).write_text(json.dumps(
-                {"answered": True, "input_tokens": 100, "fn_calls": {"route": 0, "brief": 0}, "usd": 0.25}))
+                {"answered": True, "input_tokens": 100, "fn_calls": {"sql_brief": 0, "brief": 0}, "usd": 0.25}))
 
 
 class Answers(unittest.TestCase):
