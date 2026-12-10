@@ -10,11 +10,13 @@ route table ROUTES.md (or, where the corpus is present, that file is not at its 
 its own, (7) a file names a retired name
 (RETIRED_NAMES), (8) a file names the legacy memory service (RETIRED_MEMORY, without case), or (9) AGENTS.md
 breaks its form (specs/content/agents-file.md): over 4,200 bytes, its eight section headings not in
-order, a line over 400 characters or a table row, or, on the host, an absolute path that does not exist, or (10) the
-Lead skill's execution mode lacks the words of one of its rules (specs/content/lead-skill.md R4).
+order, a line over 400 characters or a table row, or, on the host, an absolute path that does not exist, (10) the
+Lead skill's execution mode lacks the words of one of its rules (specs/content/lead-skill.md R4), or (11)
+ONTOLOGY-USE.md section 2's view and function lists differ from ontology/work.schema.json.
 Reads the repository, and the corpus and the host's paths when they are present. Run: python3 -I -B ci/check-content.py
 """
 import hashlib
+import json
 import os
 import re
 import sys
@@ -266,6 +268,47 @@ if CORPUS.is_dir() and len(section) == 2:
 if not CORPUS.is_dir():
     print(f"corpus routes: skipped, {CORPUS} is absent")
     with open(os.environ.get("CHECK_SKIPS") or os.devnull, "a", encoding="utf-8") as skips: skips.write("content-corpus-routes\n")
+
+
+def ontology_use_schema_lines(schema):
+    views = schema.get("views", {})
+    zero = [f"`{name}`" for name, view in views.items() if not view.get("args")]
+    with_args = [
+        f"`{name}` ({', '.join(f'`{arg}`' for arg in view['args'])})"
+        for name, view in views.items()
+        if view.get("args")
+    ]
+    functions = schema.get("functions", {})
+    prog = [f"`{name}`" for name, fn in functions.items() if fn.get("kind") != "sql"]
+    sql = [f"`{name}`" for name, fn in functions.items() if fn.get("kind") == "sql"]
+    fn_parts = []
+    if prog:
+        fn_parts.append(", ".join(prog))
+    if sql:
+        fn_parts.append("SQL " + ", ".join(sql))
+    return [
+        f"- Zero-arg views: {', '.join(zero)}.",
+        f"- Views with args: {', '.join(with_args)}.",
+        f"- Functions (`ont fn <name>`): {'; '.join(fn_parts)}.",
+    ]
+
+
+ONTOLOGY_USE = "runtime-references/ONTOLOGY-USE.md"
+SCHEMA_PATH = ROOT.parent / "ontology/work.schema.json"
+schema_data = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+expected_ou_lines = ontology_use_schema_lines(schema_data)
+ou_sec2 = texts.get(ONTOLOGY_USE, "").split("\n## 2. ", 1)
+ou_body = ou_sec2[1].split("\n## ", 1)[0] if len(ou_sec2) == 2 else ""
+ou_actual = [
+    line for line in ou_body.splitlines()
+    if line.startswith(("- Zero-arg views:", "- Views with args:", "- Functions (`ont fn <name>`):"))
+]
+if ou_actual != expected_ou_lines:
+    fail(
+        "ontology_use_schema_mismatch",
+        ONTOLOGY_USE,
+        "section 2 view/function lists differ from ontology/work.schema.json",
+    )
 
 for e in errors:
     print(e)

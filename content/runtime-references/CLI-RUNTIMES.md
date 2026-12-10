@@ -1,8 +1,8 @@
 # The coding CLIs on this host: files, commands and what a session loads
 
-Read when starting, running headless, resuming, or configuring Claude Code (`claude`), Antigravity (`agy`), Grok Build (`grok`) or Codex (`codex`), registering MCP servers, or verifying what a session loaded. Commands show mechanisms, not permission (which comes from task authority).
+Read when starting, running headless, resuming, or configuring Claude Code (`claude`), Antigravity (`agy`), Grok Build (`grok`) or Codex (`codex`), MCPs, or session load checks. Commands show mechanisms; permission comes from task authority.
 
-Sections: 1 files; 2 start/resume; 3 session records; 4 compaction; 5 MCP; 6 hooks; 7 skills; 8 private memory; 9 stages; 10 Claude headless; 11 Antigravity headless; 12 Claude code mode; 13 Grok & Codex headless.
+Sections: 1 files; 2 start/resume; 3 records; 4 compaction; 5 MCP; 6 hooks; 7 skills; 8 memory; 9 stages; 10 Claude; 11 Antigravity; 12 Claude code mode; 13 Grok & Codex.
 
 ## 1. Files per CLI
 
@@ -11,9 +11,9 @@ Sections: 1 files; 2 start/resume; 3 session records; 4 compaction; 5 MCP; 6 hoo
 | Claude Code | `~/.claude/CLAUDE.md` (`@` import) | `~/.claude.json` / `mcpServers` | `~/.claude/skills/` (symlinks to `/root/.agents/skills/*`) |
 | Antigravity | `~/.gemini/AGENTS.md`, `~/.gemini/GEMINI.md` (symlinks) | `~/.gemini/config/mcp_config.json` / `mcpServers` | `~/.gemini/config/skills/` (symlinks to `/root/.agents/skills/*`) |
 | Grok Build | `~/.grok/AGENTS.md` (symlink) | `~/.grok/config.toml` / `[mcp_servers.<name>]` | `/root/.agents/skills/`, native |
-| Codex | `~/.codex/AGENTS.md` (symlink -> `/root/.agents/AGENTS.md`) | `~/.codex/config.toml` / `[mcp_servers.<name>]` | `/root/.agents/skills/`, native |
+| Codex | `~/.codex/AGENTS.md` (symlink) | `~/.codex/config.toml` / `[mcp_servers.<name>]` | `/root/.agents/skills/`, native |
 
-All pointers resolve to `/root/.agents/AGENTS.md`; repair broken pointers instead of pasting instructions. Antigravity multi-account profiles (`/root/.agy-accounts/<acct>`) override `HOME`: prefix `HOME=/root` when calling `gh`, `gcloud`, or `rclone` so they read `/root/.config/` credentials. Agents start Antigravity only as `agy-c`, never `agy` or `agy-b`. Grok Build and Codex exist only where `command -v grok|codex` answers; Grok also reads Claude Code's files, so a fact can load twice.
+All pointers resolve to `/root/.agents/AGENTS.md`; repair broken ones instead of pasting. Antigravity multi-account profiles (`/root/.agy-accounts/<acct>`) override `HOME`: prefix `HOME=/root` for `gh`, `gcloud`, or `rclone` so they read `/root/.config/`. Agents start Antigravity only as `agy-c`, never `agy` or `agy-b`. Grok Build and Codex exist where `command -v grok|codex` answers; Grok also reads Claude's files, so facts can load twice.
 
 ## 2. Start, run without a terminal UI, resume
 
@@ -26,8 +26,8 @@ All pointers resolve to `/root/.agents/AGENTS.md`; repair broken pointers instea
 
 - Resume by exact session/conversation ID, never `--last`; re-read task limits after resuming.
 - Neutral session env precedence for `ap`: `--session` > `AP_SESSION_ID` > `CLAUDE_CODE_SESSION_ID` / `AGY_CONVERSATION_ID` (Grok: pass `--session`).
-- Pass `--timeout` below the CLI foreground command limit (e.g., `BASH_MAX_TIMEOUT_MS`) to `ap status --wait <intent>`.
-- Check `<cli> --help` on unknown flags; update only with native updater and task authority; inspecting config never lifts a store hold (`ap status --text`).
+- Pass `--timeout` below the CLI command limit (e.g. `BASH_MAX_TIMEOUT_MS`) to `ap status --wait <intent>`.
+- Check `<cli> --help` on unknown flags; update via native updater with task authority only; inspecting config never lifts a hold (`ap status --text`).
 
 ## 3. What a session loads, and how to check it
 
@@ -36,7 +36,7 @@ All pointers resolve to `/root/.agents/AGENTS.md`; repair broken pointers instea
 | Claude Code | `~/.claude/projects/<cwd-dashes>/<session-id>.jsonl` (or under `$CLAUDE_CONFIG_DIR`) | Subagents may omit project files; excluding ToolSearch loads all MCP schemas |
 | Antigravity | `~/.gemini/antigravity-cli/conversations/<conversation-id>.db` + `brain/<id>/.system_generated/logs/transcript.jsonl` | Native include is `@[label](path)`; bare `@filename` is a reference only |
 
-Listing, body read, and application of a skill are distinct; child agents inherit no parent-activated skills. Config edits apply to new sessions only.
+Listing, body read, and skill use are distinct; child agents inherit no parent skills. Config edits affect new sessions only.
 
 ## 4. Context compaction
 
@@ -47,20 +47,20 @@ Listing, body read, and application of a skill are distinct; child agents inheri
 
 ## 5. MCP servers
 
-- Shared custom servers: `academy_operations` (registered in each CLI's section 1 file); `ont` (`ont mcp`) where configured, else `ont` CLI (`ONTOLOGY-USE.md`).
-- Remote MCPs (Google Drive `https://drivemcp.googleapis.com/mcp/v1`, NotebookLM) are optional/unregistered unless configured in section 1 MCP settings; use `scripts/ap-drive` / `google-ultra` otherwise.
-- Never copy another CLI's cache into custom MCP configs. Registered, enabled, handshake OK, tool visible, and effect allowed are five separate facts.
+- Shared custom servers: `academy_operations` (registered in section 1 files); `ont` (`ont mcp`) where configured, else `ont` CLI (`ONTOLOGY-USE.md`).
+- Remote MCPs (Drive `https://drivemcp.googleapis.com/mcp/v1`, NotebookLM) are optional unless configured in section 1; else use `scripts/ap-drive` / `google-ultra`.
+- Never copy another CLI's cache into custom MCP configs. Registered, enabled, handshake OK, tool visible, effect allowed are five separate facts.
 - `academy_operations` uses one lock/account: only the current lesson owner acts; never bypass via direct HTTP/browser/shell or swap unaccepted binaries. Never print credential values.
 
 ## 6. Hooks
 
-Claude (`~/.claude/settings.json`: `UserPromptSubmit`, `Stop`) and Antigravity (`~/.gemini/config/hooks.json`, `/root/.agy-accounts/<acct>/.gemini/config/hooks.json`: `PreInvocation`, `Stop`) run `/usr/local/bin/ap request || exit 1` (`timeout: 30`); entries live in `deploy/hooks/` and are merged by `scripts/install-content.sh`. Hookless `ap request` remains first-class (`specs/ap/request.md`).
+Claude (`~/.claude/settings.json` + policy `claude` accounts: `UserPromptSubmit`, `Stop`) and Antigravity (`~/.gemini/config/hooks.json`, `/root/.agy-accounts/<acct>/.gemini/config/hooks.json`: `ap-request` `PreInvocation`, `Stop`) run `/usr/local/bin/ap request || exit 1` (`timeout: 30`); `scripts/install-content.sh` merges `deploy/hooks/`. Hookless `ap request` remains first-class (`specs/ap/request.md`).
 
 - Claude `UserPromptSubmit`: silent on envelope prompts (R27); verified (`words_from`) if flushed, else unverified at UTC second.
 - Antigravity `PreInvocation`: reads `conversationId`, `lastUserInput`, `transcriptPath`, `cwd`; deduplicates per `(conversationId, lastUserInput)`.
-- `Stop` (both CLIs): re-reads session record to upgrade unverified hook records to verified (keeping route), then advises without blocking if unrouted.
-- Handling: `recorded <key>` -> route/supersede without re-recording; `not recorded` -> record if human; mid-turn queue (section 12) -> record via `ap request`, set aside hook duplicates.
-- Skip (`specs/ap/request.md` R31): `AP_REQUEST_SKIP=1` in hook mode exits 0 with no reads. Grok/Codex lack hooks; record via `ap request`. Never export global hook-disable vars; use per-run flags (sections 9–11, 13).
+- `Stop` (both): re-reads record to upgrade unverified hook records (keeping route), then advises non-blockingly if unrouted.
+- Handling: `recorded <key>` -> route/supersede; `not recorded` -> record if human; mid-turn queue (section 12) -> `ap request`, set aside duplicates.
+- Skip (`specs/ap/request.md` R31): `AP_REQUEST_SKIP=1` in hook mode exits 0 unread. Grok/Codex lack hooks; call `ap request`. Never export global hook-disable vars; use per-run flags (sections 9–11, 13).
 
 ## 7. Skills
 
@@ -70,7 +70,7 @@ Claude (`~/.claude/settings.json`: `UserPromptSubmit`, `Stop`) and Antigravity (
 | `academy-lesson-day`, `academy-dailyrecord-authoring`, `academy-prestudy-review`, `academy-counseling` | `academy-platform` `content/skills/` |
 | Built-in / marketplace / synced | Vendor CLI only |
 
-Installed at `/root/.agents/skills/<skill>/SKILL.md`, symlinked into `~/.claude/skills/` and `~/.gemini/config/skills/` by `scripts/install-content.sh`; Grok and Codex read `/root/.agents/skills/` natively. Edit source repos only (`BUILD-AND-DELIVERY.md` section 6). Only `name` and `description` frontmatter fields are portable.
+Installed at `/root/.agents/skills/<skill>/SKILL.md`, linked into `~/.claude/skills/` and `~/.gemini/config/skills/` by `scripts/install-content.sh` (Grok/Codex read natively). Edit source repos only (`BUILD-AND-DELIVERY.md` section 6). Only `name` and `description` frontmatter are portable.
 
 ## 8. Private memory of each CLI
 
@@ -84,11 +84,11 @@ Private memory is unreviewed and invisible to other agents (`AGENTS.md` section 
 
 ## 9. A stage or a unit of work on this host
 
-- Start one default stage (`implementer`, `fixer`, `verifier`, `reviewer`) on `claude`, `agy` (`runtime: "agy"`), or `codex` (`runtime: "codex"`) via `ap run < request.json` (`crates/ap/README.md`, "One stage"): headless in a transient systemd scope with `timeout_seconds`, `<out>.run.json`, and allow-list `bwrap` confinement (secrets, `private/` hidden).
-- `codex` stages mount derived `auth.json` (refresh token stripped) under `CODEX_HOME=<home>`, cap `effort` to `low`/`medium`/`high`, ignore `compact_window`/`compact_percent` with warning, and cannot resume (`specs/ap/run.md`).
+- Start a stage (`implementer`, `fixer`, `verifier`, `reviewer`) on `claude`, `agy`, or `codex` via `ap run < request.json` (`crates/ap/README.md`, "One stage"): transient systemd scope, `timeout_seconds`, `<out>.run.json`, allow-list `bwrap` (secrets/`private/` hidden). Cross-family reviews run via `ap run` (or `ap review`), never direct CLI on a stage account/template (`HOME=/root/.agy-template-*` writes `.gemini/config/`, stopping `agy` stages).
+- `codex` stages mount stripped `auth.json` under `CODEX_HOME=<home>`, cap `effort` (`low`/`medium`/`high`), ignore `compact_window`/`compact_percent`, cannot resume (`specs/ap/run.md`).
 - Telemetry of the three runtimes: `ap measure sessions` (`specs/ap/measure.md`).
-- A live process is not progress: read CPU, the last stream event and lock holders first. Guards read a refusal's `code`, never its text. Before stopping timers keep `systemctl is-active`; restart only those. `tailscale status` `-` means no connection: read `--json` `Online`.
-- Full unit pipeline: `ap unit run <key>` (`specs/ap/unit-run.md`). `compact_window` (`100000`–`1000000`) sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW` on Claude; `env` refuses `CLAUDE_*`, `CODEX_*`, and `OPENAI_*` (`env_forbidden`).
+- Live process != progress: check CPU, last stream event, lock holders first. Guards read refusal `code`, never text. Before stopping timers keep `systemctl is-active`; restart only those. `tailscale status` `-` means offline: read `--json` `Online`.
+- Unit pipeline: `ap unit run <key>` (`specs/ap/unit-run.md`). `compact_window` (`100000`–`1000000`) sets `CLAUDE_CODE_AUTO_COMPACT_WINDOW` on Claude; `env` refuses `CLAUDE_*`, `CODEX_*`, `OPENAI_*` (`env_forbidden`).
 
 ## 10. Claude Code without a terminal UI
 
@@ -114,9 +114,9 @@ Config dir: `~/.gemini` (multi-account profiles: section 1).
 | --- | --- |
 | Run | `agy --print "<prompt>" --output-format stream-json --model <slug> --effort <effort>` (`--add-dir <dir>`; `agy models` lists slugs; stdin JSON: `--input-format stream-json` + `--output-format stream-json`, no `--print`) |
 | Auto-update / bound | `AGY_CLI_DISABLE_AUTO_UPDATE=true`; `--print-timeout <duration>` (e.g. `15m`; read result before retrying) |
-| Permissions | `--dangerously-skip-permissions`; `--mode auto\|accept-edits\|plan` (`auto` needs terminal sandbox, else `default` soft-denies exit 0); `permissions.allow` in settings; wrap headless runs in `bwrap` |
-| Isolation | Disposable `HOME=<dir>` symlinking only `.gemini/antigravity-cli/antigravity-oauth-token` (and pointers) without `.gemini/config/` (never edit `mcp_config.json` or `agy mcp disable/remove`); `--disable-slash-commands`, `--settings '<json>'` |
-| Compaction & events | Auto-checkpoint near limit; `/compact`; `/context` in TUI. `conversation_id` on `init`/`step_update`/`result`; `result.{response,status,error,usage}` |
+| Permissions | `--dangerously-skip-permissions`; `--mode auto\|accept-edits\|plan` (`auto` needs terminal sandbox, else `default` soft-denies exit 0); `permissions.allow`; wrap headless runs in `bwrap` |
+| Isolation | Disposable `HOME=<dir>` linking only `.gemini/antigravity-cli/antigravity-oauth-token` + pointers, no `.gemini/config/` (never edit `mcp_config.json`, `agy mcp disable/remove`, or `HOME=/root/.agy-template-*`); `--disable-slash-commands`, `--settings '<json>'` |
+| Compaction & events | Auto-checkpoint near limit; `/compact`; `/context` (TUI). `conversation_id` on `init`/`step_update`/`result`; `result.{response,status,error,usage}` |
 | Resume & quota | `--conversation <conversation_id>` in same cwd & `HOME` (`--continue` latest). `agy usage` (`--json`) or `agy --print /usage` |
 
 ## 12. Claude Code's code mode
@@ -125,16 +125,16 @@ In code-mode JS REPL turns:
 - Blocking wait: one `ap status --wait <intent>` (section 2).
 - UTF-8 byte count: `unescape(encodeURIComponent(s)).length` (no `Buffer`/`TextEncoder`/`process`).
 - Stdin JSON: write a file and redirect `< file`, never `< /dev/stdin`.
-- Backslashes: store regex in a JS string and interpolate `${re}` (template literals pass `\\` verbatim).
-- A `.then` left after the script ends makes no call: await chains inside.
-- Mid-turn user messages: `queue-operation` (`operation: "enqueue"`) lines in the session record (section 3), matched by text.
+- Backslashes: store regex in a JS string, interpolate `${re}` (templates pass `\\` verbatim).
+- Unawaited `.then` after script end makes no call: await inside.
+- Mid-turn messages: `queue-operation` (`"enqueue"`) in session record (section 3), matched by text.
 
 ## 13. Grok Build and Codex without a terminal UI
 
-Config dirs: `~/.grok` and `$CODEX_HOME` (`~/.codex`). Sign-in: `grok login --device-auth`, `codex login` (`codex login status`); `XAI_API_KEY` in scripts. Wrap headless runs in `bwrap` (section 11); `grok --always-approve`, `codex --sandbox danger-full-access`, and `codex --dangerously-bypass-approvals-and-sandbox` require task authority.
+Config dirs: `~/.grok`, `$CODEX_HOME` (`~/.codex`). Sign-in: `grok login --device-auth`, `codex login` (`codex login status`); `XAI_API_KEY` in scripts. Wrap headless runs in `bwrap` (section 11); `grok --always-approve`, `codex --sandbox danger-full-access`, `codex --dangerously-bypass-approvals-and-sandbox` need task authority.
 
 | Need | Grok Build | Codex |
 | --- | --- | --- |
 | Run | `grok --no-auto-update -p "<prompt>" --output-format streaming-json --model <model> --effort <effort> --cwd <dir>` (`plain`, `json`, `streaming-json`; `grok agent stdio` ACP) | `codex exec "<prompt>" --json --sandbox workspace-write --cd <dir> --model <model>` (`-o <file>` final message) |
-| Isolation | `--max-turns <n>`; `--no-memory`, `--no-subagents`; `--allow`, `--deny`, `--sandbox <profile>` | `--ignore-user-config`, `--ignore-rules`; project config/MCP load only for trusted projects (never `--trust`) |
+| Isolation | `--max-turns <n>`; `--no-memory`, `--no-subagents`; `--allow`, `--deny`, `--sandbox <profile>` | `--ignore-user-config`, `--ignore-rules`; project config/MCP only if trusted (never `--trust`) |
 | Session | `--session-id <uuid>`; `.sessionId` in JSON; `grok sessions list`; `--resume <session-id>` in same cwd | Rollouts under `$CODEX_HOME/sessions/` unless `--ephemeral`; `thread.started` -> `thread_id`; `codex exec resume <session-id>` |

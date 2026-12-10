@@ -10,7 +10,7 @@ Read when querying work state or writing as Lead. Core: `ont-sql` (`/var/lib/ont
 | Lead & helpers | `ap request`, `ap intent`, `ap unit`, `ont action apply` (`role: lead`, section 4), `ont schema plan`/`install` |
 | Stages | Read-only |
 
-Roles match `deploy/roles.json` (`specs/ap/roles.md`). Use `< /dev/null` only for 0-arg `ont describe`/`action list`, never on piped JSON.
+Roles: `deploy/roles.json` (`specs/ap/roles.md`). Work functions (`ont fn`) need no role; Academy functions need `ONT_ROLE=academy`. A `not_granted` on a work function means the installed work schema is older than the version of `aoo-fn-roleless` (`ap deliver` has not installed it yet), not an engine to rebuild. `< /dev/null` only for 0-arg `ont describe`/`action list`, not piped JSON.
 
 ## 2. Reads and functions
 
@@ -27,9 +27,9 @@ printf '{"view":"units_of_intent","args":{"intent":"%s"}}\n' "$KEY" | ont render
 printf '{"id":{"object_type":"intent","namespace":{"instance":"vps://palantirkc","account":"root"},"native_key":"%s"}}\n' "$KEY" | ont get
 ```
 
-- Zero-arg views: `intents_open`, `units_live`, `runs_running`, `findings_open`, `holds_on_work`, `principles`, `requests_unrouted`, `installs`, `bottlenecks`, `credit_pools`, `eval_runs`, `merge_queue`.
-- Single-arg views: `units_of_intent`/`criteria_of_intent` (`intent`), `runs_of_unit`/`reviews_of_unit` (`unit`), `requests_by_topic` (`topic`).
-- Functions (`ont fn <name>`): `horizon`, `cost`, `flow`, `share`; SQL `sql_cost_by_role`, `sql_unit_trace`, `sql_check_host`, `sql_open_sessions`, `sql_release_plans`, `sql_merge_clearance`, `sql_stop_disposition`, `sql_route_model`, `sql_units_owing_use`, `sql_work_brief`, `sql_waste`, `sql_owner_words`, `sql_relevels`.
+- Zero-arg views: `installs`, `requests_unrouted`, `intents_open`, `units_live`, `runs_running`, `findings_open`, `holds_on_work`, `principles`, `bottlenecks`, `credit_pools`, `eval_runs`, `merge_queue`.
+- Views with args: `requests_by_topic` (`topic`), `criteria_of_intent` (`intent`), `units_of_intent` (`intent`), `reviews_of_unit` (`unit`), `runs_of_unit` (`unit`).
+- Functions (`ont fn <name>`): `horizon`, `cost`, `flow`, `share`; SQL `sql_cost_by_role`, `sql_unit_trace`, `sql_check_host`, `sql_open_sessions`, `sql_release_plans`, `sql_merge_clearance`, `sql_stop_disposition`, `sql_route_model`, `sql_units_owing_use`, `sql_work_brief`, `sql_waste`, `sql_owner_words`, `sql_relevels`, `sql_merge_queue`, `sql_merge_flow`, `sql_ci_flow`, `sql_write_set_overlap`.
 - Schema plan: `ont schema plan <file>` diffs before `ont schema install`.
 - Response: `search`/`around` -> `result.objects[].head.fields.<p>.value`; `get` -> `observations[]`; `render` -> `markdown`, `rows`, `truncated`. Check `basis.qualified`; loop `continuation` until null.
 
@@ -65,7 +65,7 @@ Fix `code`, `field`, `rule`, `hint`; never retry refused calls unchanged.
 | Uncertain end / `after` | Retry exact body + `request_id` |
 | `request_id_reused` | New body needs new `request_id` |
 | `not_granted`, `role_not_admitted` | Missing/unlisted `role` |
-| `role_in_environment` | Unset `ONT_ROLE` before `ap` writes (work `ont fn` needs none; only non-work e.g. `academy` does) |
+| `role_in_environment` | Unset `ONT_ROLE` before `ap` writes (work `ont fn` needs none; `academy` does) |
 | `not_the_lead` | Session != `lead_session` |
 | `invalid_parameter` / `submission_criteria` | Fix invalid field or `failed` criterion |
 | `revision_conflict` | Key exists/concurrent update — re-read or pick new key |

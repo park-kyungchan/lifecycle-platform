@@ -22,7 +22,7 @@ Read before lifting a hold, doing a Lead host install, or running an off-store H
 | `secret_removal` | `target` (string, <= 300 B) | `use_owner_word` | Name secret/repo in words; never put secret values in `target`. |
 | `bypass_merge` | `target` (string, <= 300 B) | `use_owner_word` | Name pull request/branch in words. |
 
-Read counts via `ONT_ROLE=lead ont fn sql_owner_words` (never `ap fn`, which is stage-only). See `ONTOLOGY-USE.md` sections 4 and 5 for `ont action apply`.
+Read counts via `ont fn sql_owner_words` (never `ap fn`, which is stage-only). See `ONTOLOGY-USE.md` sections 4 and 5 for `ont action apply`.
 
 ## 3. Blanket approvals and store boundaries
 

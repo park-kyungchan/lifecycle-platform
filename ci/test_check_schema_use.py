@@ -346,6 +346,25 @@ class CheckSchemaUseTest(unittest.TestCase):
         done = run(root)
         self.assertEqual((done.returncode, done.stdout), (1, "stale_allow function nowhere\n"))
 
+    def test_content_line_with_unknown_ont_fn_fails(self):
+        schema = {"version": 1, "action_types": {}, "views": {}, "functions": {"cost": {}}}
+        root = self.consumers(
+            schema,
+            {
+                "content/runtime-references/ONTOLOGY-USE.md": "Use `ont fn cost` or `ont fn no_such_fn`.\n",
+                "content/skills/lead/SKILL.md": "Measure via `ont fn missing_fn`.\n",
+            },
+        )
+        done = run(root)
+        self.assertEqual(
+            (done.returncode, done.stdout),
+            (
+                1,
+                "missing function content/runtime-references/ONTOLOGY-USE.md:1 no_such_fn\n"
+                "missing function content/skills/lead/SKILL.md:1 missing_fn\n",
+            ),
+        )
+
     def test_the_repository_passes(self):
         done = run(REPO)
         self.assertEqual((done.returncode, done.stdout), (0, ""))
