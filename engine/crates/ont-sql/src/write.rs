@@ -3,7 +3,7 @@ use crate::read::{
     DomainRead, Head, HistoryRow, LoggedAction, Snapshot, count_applied, decode_word, read_head,
     read_head_row, read_history, read_logged, word,
 };
-use crate::{Refusal, db, esc, open_reader, to_i64};
+use crate::{Refusal, db, esc, open_reader_mode, to_i64};
 use ont_core::schema::{PropertyType, Schema, SchemaPin, SchemaSet, codes};
 use ont_core::{Change, Id, Knowledge, Observation, Scope};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -471,7 +471,8 @@ impl<'a> Write<'a> {
         let Some(pin) = self.set.pin(domain).filter(|_| domain != self.domain) else {
             return Err(Refusal::new("unknown_domain"));
         };
-        Snapshot::begin(open_reader(self.dir, domain)?, domain, Some(pin))
+        let (connection, immutable) = open_reader_mode(self.dir, domain)?;
+        Snapshot::begin(connection, domain, Some(pin), immutable)
     }
 
     /// Log one call of a function the latest install declares

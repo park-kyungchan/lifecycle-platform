@@ -968,6 +968,6 @@ pub(crate) fn check_view_names_sql(file: &Path, dir: &Path) -> Result<(), Failur
     if !dir.exists() {
         return Ok(());
     }
-    let store = crate::sql::open(dir)?;
+    let store = crate::sql::open_read_only(dir)?;
     check_view_names_against(file, store.schema_set())
 }

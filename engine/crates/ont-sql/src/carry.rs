@@ -64,6 +64,9 @@ impl Store {
         installs: &[CarriedInstall],
         f: impl FnOnce(&mut Carry<'_>) -> Result<T, Refusal>,
     ) -> Result<T, Refusal> {
+        if self.read_only {
+            return Err(Refusal::store_failure());
+        }
         let _lock = self.lock_for_install(domain)?;
         if self.files.contains_key(domain) {
             return Err(Refusal::new("domain_exists"));

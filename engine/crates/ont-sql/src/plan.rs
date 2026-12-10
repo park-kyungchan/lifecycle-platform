@@ -875,6 +875,9 @@ impl Store {
         install: &Install,
         backup: Option<&Path>,
     ) -> Result<Planned, Refusal> {
+        if self.read_only {
+            return Err(Refusal::store_failure());
+        }
         let candidate = Schema::parse(bytes).map(|s| s.domain).unwrap_or_default();
         let _lock = self.lock_for_install(&candidate)?;
         let (checked, next) = self.check_candidate(bytes)?;
@@ -903,7 +906,7 @@ impl Store {
             .pin(&domain)
             .cloned()
             .ok_or_else(Refusal::store_failure)?;
-        let snapshot = Snapshot::begin(reader, &domain, Some(&read))?;
+        let snapshot = Snapshot::begin(reader, &domain, Some(&read), false)?;
         let (plan, proceed) = gate(snapshot.connection(), &domain, &checked, install)?;
         drop(snapshot);
         if !proceed {

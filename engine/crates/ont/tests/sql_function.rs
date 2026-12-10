@@ -1158,3 +1158,27 @@ fn present_core_function_calls_are_unchanged() {
     assert!(!t2.path("p").join("refusals.jsonl").exists());
     assert!(Path::new(&t2.store()).exists());
 }
+
+#[test]
+fn fn_opens_read_only_and_still_records_fn_calls_when_writable() {
+    // spec: specs/ont/fn.md#R42
+    let _g = serial();
+    let t = Temp::new();
+    install_sql(
+        &t,
+        &desk_with(json!({"open_tasks": open_tasks()}), grant(None)),
+    );
+    let (code, body) = call_sql(&t, "open_tasks", json!({"parameters": {"since": 0}}));
+    assert_eq!(code, 0, "{body}");
+    assert_eq!(body["answer"], json!([]), "{body}");
+    assert!(body.get("immutable").is_none(), "{body}");
+    let conn = Connection::open_with_flags(t.file(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM fn_calls WHERE function='open_tasks' AND outcome='answered'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+}

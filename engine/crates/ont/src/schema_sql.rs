@@ -78,7 +78,7 @@ pub(crate) fn check(file: &Path, dir: &Path) -> Result<Answer, Failure> {
     let bytes = read_schema_file(file)?;
     let store_exists = dir.exists();
     let (others, against) = if store_exists {
-        let store = crate::sql::open(dir)?;
+        let store = crate::sql::open_read_only(dir)?;
         let set = store.schema_set();
         (
             others_for(set, &candidate_domain(&bytes)),
@@ -94,7 +94,7 @@ pub(crate) fn check(file: &Path, dir: &Path) -> Result<Answer, Failure> {
 /// answers the plan; writes nothing.
 pub(crate) fn plan(file: &Path, dir: &Path) -> Result<Answer, Failure> {
     let bytes = read_schema_file(file)?;
-    let store = crate::sql::open(dir)?;
+    let store = crate::sql::open_read_only(dir)?;
     let plan = store.plan_schema(&bytes).map_err(|e| refused(&bytes, e))?;
     Ok(Answer::Plain(plan_answer(&plan)))
 }

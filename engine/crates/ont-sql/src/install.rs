@@ -215,6 +215,9 @@ impl Store {
         bytes: &[u8],
         install: &Install,
     ) -> Result<SchemaPin, Refusal> {
+        if self.read_only {
+            return Err(Refusal::store_failure());
+        }
         let candidate = Schema::parse(bytes).map(|s| s.domain).unwrap_or_default();
         let _lock = self.lock_for_install(&candidate)?;
         let checked = Schema::check_bytes(bytes, &other_types(&self.set, &candidate))

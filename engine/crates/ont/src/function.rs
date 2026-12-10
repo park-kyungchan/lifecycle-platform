@@ -551,7 +551,7 @@ fn run_program(
 /// `fn_calls` row, unless the call is read only; a failed append leaves the
 /// answer as it is.
 pub fn call_sql(ctx: &Context, req: &FnRequest, dir: &Path) -> Result<Answer, Failure> {
-    let mut store = crate::sql::open(dir)?;
+    let store = crate::sql::open_read_only(dir)?;
     let set = store.schema_set().clone();
     let (domain, def) = find(&set, req)?;
     let found = Instant::now();
@@ -592,8 +592,9 @@ pub fn call_sql(ctx: &Context, req: &FnRequest, dir: &Path) -> Result<Answer, Fa
             elapsed_ms: found.elapsed().as_millis() as u64,
             action_seq,
         };
-        // The answer never depends on the append (R32).
-        let _ = store.write(&domain, |w| w.log_fn_call(&call));
+        // The answer never depends on the append (R32, R42); open only this
+        // domain's file read-write for the append, skipping silently on EROFS/EACCES.
+        let _ = store.write_domain(&domain, |w| w.log_fn_call(&call));
     }
     result
 }

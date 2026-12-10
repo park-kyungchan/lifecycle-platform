@@ -818,6 +818,24 @@ fn store_files(t: &Temp) -> Vec<(String, Vec<u8>)> {
     files
 }
 
+/// After read-only opens on a writable directory, SQLite may leave an empty
+/// `-wal` and `-shm` sidecar (`read-sql.md` R4) because read-only connections
+/// do not unlink them on close; the domain files themselves and any other
+/// files must remain byte-for-byte identical, and any `-wal` must be empty.
+fn assert_store_unchanged_after_reads(t: &Temp, before: &[(String, Vec<u8>)]) {
+    let mut non_sidecar = Vec::new();
+    for (path, bytes) in store_files(t) {
+        if path.ends_with(".sqlite-wal") {
+            assert!(bytes.is_empty(), "read wrote WAL frames to {path}");
+        } else if path.ends_with(".sqlite-shm") {
+            continue;
+        } else {
+            non_sidecar.push((path, bytes));
+        }
+    }
+    assert_eq!(non_sidecar, *before);
+}
+
 #[test]
 fn inside_a_program_writing_subcommands_are_refused_before_the_uid_check() {
     // spec: specs/ont/fn.md#R15
@@ -1008,7 +1026,7 @@ fn read_only_library_operations_refuse_before_writing_and_reads_work() {
         &ctx,
         &ont::function::FnRequest::parse(br#"{"name":"echo","parameters":{"word":"w"}}"#).unwrap(),
     ));
-    assert_eq!(store_files(&t), before);
+    assert_store_unchanged_after_reads(&t, &before);
 }
 
 fn tool(server: &mut ont::mcp::Server<'_>, name: &str, arguments: Value) -> (bool, String) {
@@ -1080,7 +1098,7 @@ fn a_read_only_server_refuses_the_writing_tools_before_it_opens_a_store() {
         json!({"name":"echo","parameters":{"word":"w"}}),
     );
     assert!(!is_error, "{text}");
-    assert_eq!(store_files(&t), before);
+    assert_store_unchanged_after_reads(&t, &before);
     // The binary keeps its uid check at the start of `ont mcp`.
     let mut child = Command::new(ONT)
         .env("ONT_FN_READ_ONLY", "1")
@@ -1106,7 +1124,7 @@ fn a_read_only_server_refuses_the_writing_tools_before_it_opens_a_store() {
     } else {
         assert!(text.contains("principal_not_trusted"), "{text}");
     }
-    assert_eq!(store_files(&t), before);
+    assert_store_unchanged_after_reads(&t, &before);
 }
 
 #[test]

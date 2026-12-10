@@ -275,7 +275,7 @@ fn answer(set: &SchemaSet, revision: u64, page: Page) -> Answer {
 /// `ont log`: applied and refused rows from the SQL store directory `ctx.store`.
 pub fn log(ctx: &Context, req: &LogRequest) -> Result<Answer, Failure> {
     read_log_sql(ctx, req, &LogAdditions::default(), &ctx.store, || {
-        crate::sql::open(&ctx.store)
+        crate::sql::open_read_only(&ctx.store)
     })
 }
 
