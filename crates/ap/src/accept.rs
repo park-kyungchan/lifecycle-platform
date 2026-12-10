@@ -140,7 +140,13 @@ fn hex40(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn env_git(s: &mut impl System, git_dir: Option<&str>, cwd: &str, words: &[&str]) -> Answer {
+fn env_git(
+    s: &mut impl System,
+    git_dir: Option<&str>,
+    object_dir: Option<&str>,
+    cwd: &str,
+    words: &[&str],
+) -> Answer {
     let env = s.environment();
     let path = env
         .iter()
@@ -152,12 +158,15 @@ fn env_git(s: &mut impl System, git_dir: Option<&str>, cwd: &str, words: &[&str]
         .rev()
         .find(|(k, v)| k == "HOME" && !v.is_empty())
         .map_or(DEFAULT_HOME, |(_, v)| v.as_str());
-    let mut argv = Vec::with_capacity(words.len() + 12);
+    let mut argv = Vec::with_capacity(words.len() + 13);
     argv.push("-i".to_owned());
     argv.push(format!("PATH={path}"));
     argv.push(format!("HOME={home}"));
     if let Some(dir) = git_dir {
         argv.push(format!("GIT_DIR={dir}"));
+    }
+    if let Some(dir) = object_dir {
+        argv.push(format!("GIT_OBJECT_DIRECTORY={dir}"));
     }
     argv.push("GIT_CONFIG_GLOBAL=/dev/null".to_owned());
     argv.push("GIT_CONFIG_SYSTEM=/dev/null".to_owned());
@@ -172,11 +181,11 @@ fn env_git(s: &mut impl System, git_dir: Option<&str>, cwd: &str, words: &[&str]
 }
 
 fn git_clone(s: &mut impl System, clone: &str, words: &[&str]) -> Answer {
-    env_git(s, None, clone, words)
+    env_git(s, None, None, clone, words)
 }
 
-fn git_temp(s: &mut impl System, temp: &str, words: &[&str]) -> Answer {
-    env_git(s, Some(temp), temp, words)
+fn git_temp(s: &mut impl System, temp: &str, object_dir: Option<&str>, words: &[&str]) -> Answer {
+    env_git(s, Some(temp), object_dir, temp, words)
 }
 
 fn objects_dir(s: &mut impl System, clone: &str) -> Option<String> {
@@ -211,7 +220,7 @@ fn objects_dir(s: &mut impl System, clone: &str) -> Option<String> {
 }
 
 fn merge_base(s: &mut impl System, temp: &str, first: &str, second: &str) -> Base {
-    let Ok(reply) = git_temp(s, temp, &["merge-base", first, second]) else {
+    let Ok(reply) = git_temp(s, temp, None, &["merge-base", first, second]) else {
         return Base::Unreadable;
     };
     if reply.success {
@@ -231,11 +240,17 @@ fn merge_base(s: &mut impl System, temp: &str, first: &str, second: &str) -> Bas
     }
 }
 
-fn pinned_merge_tree(s: &mut impl System, temp: &str, first: &str, second: &str) -> MergeTree {
+fn pinned_merge_tree(
+    s: &mut impl System,
+    temp: &str,
+    object_dir: Option<&str>,
+    first: &str,
+    second: &str,
+) -> MergeTree {
     let mut words: Vec<&str> = Vec::with_capacity(PINNED_CONFIG.len() + 4);
     words.extend_from_slice(&PINNED_CONFIG);
     words.extend_from_slice(&["merge-tree", "--write-tree", first, second]);
-    let Ok(reply) = git_temp(s, temp, &words) else {
+    let Ok(reply) = git_temp(s, temp, object_dir, &words) else {
         return MergeTree::Unreadable;
     };
     if reply.success {
@@ -255,11 +270,13 @@ fn pinned_merge_tree(s: &mut impl System, temp: &str, first: &str, second: &str)
     }
 }
 
-/// Computes the pinned `git merge-tree --write-tree` tree id of `first` and `second` over the
-/// objects of `clone` (`specs/ap/deliver.md` R75, `specs/ap/merge.md` R5). Checks `git merge-base`
-/// first in a temporary bare repository so unrelated histories answer `MergeTree::Conflict`
-/// instead of failing with exit 128.
-pub fn merge_tree(s: &mut impl System, clone: &str, first: &str, second: &str) -> MergeTree {
+fn merge_tree_inner(
+    s: &mut impl System,
+    clone: &str,
+    first: &str,
+    second: &str,
+    keep_in_clone: bool,
+) -> MergeTree {
     if clone.is_empty() || !hex40(first) || !hex40(second) {
         return MergeTree::Unreadable;
     }
@@ -272,11 +289,28 @@ pub fn merge_tree(s: &mut impl System, clone: &str, first: &str, second: &str) -
     let Some(temp_path) = temp.path() else {
         return MergeTree::Unreadable;
     };
+    let object_dir = keep_in_clone.then_some(objects.as_str());
     match merge_base(s, temp_path, first, second) {
-        Base::Ancestor(_) => pinned_merge_tree(s, temp_path, first, second),
+        Base::Ancestor(_) => pinned_merge_tree(s, temp_path, object_dir, first, second),
         Base::None => MergeTree::Conflict,
         Base::Unreadable => MergeTree::Unreadable,
     }
+}
+
+/// Computes the pinned `git merge-tree --write-tree` tree id of `first` and `second` over the
+/// objects of `clone` (`specs/ap/deliver.md` R75, `specs/ap/merge.md` R5). Checks `git merge-base`
+/// first in a temporary bare repository so unrelated histories answer `MergeTree::Conflict`
+/// instead of failing with exit 128.
+pub fn merge_tree(s: &mut impl System, clone: &str, first: &str, second: &str) -> MergeTree {
+    merge_tree_inner(s, clone, first, second, false)
+}
+
+/// Like [`merge_tree`], with `GIT_OBJECT_DIRECTORY` set to `clone`'s own absolute object directory
+/// so the written tree and blobs stay in `clone` for `git commit-tree` while configuration and
+/// attributes are still read only from the temporary bare repository (`specs/ap/deliver.md` R75,
+/// `specs/ap/merge.md` R5). Called by the merge train only.
+pub fn merge_tree_kept(s: &mut impl System, clone: &str, first: &str, second: &str) -> MergeTree {
+    merge_tree_inner(s, clone, first, second, true)
 }
 
 /// Runs the pinned tree test for `commit` in `clone` (`specs/ap/deliver.md` R75), returning both
@@ -362,7 +396,7 @@ pub fn check(s: &mut impl System, clone: &str, commit: &str) -> (Option<String>,
                 Tree::Differs
             }
         }
-        Base::Ancestor(_) => match pinned_merge_tree(s, temp_path, first, second) {
+        Base::Ancestor(_) => match pinned_merge_tree(s, temp_path, None, first, second) {
             MergeTree::Tree(merged) if merged == commit_tree => Tree::MachineMerge,
             MergeTree::Tree(_) | MergeTree::Conflict => Tree::Differs,
             MergeTree::Unreadable => Tree::Unreadable,

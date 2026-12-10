@@ -228,3 +228,29 @@ fn r50_the_help_names_defer_undefer_and_used_in_the_line_of_unit() {
         "{unit}"
     );
 }
+
+// spec: specs/ap/merge.md#R1
+// spec: specs/ap/verbs.md#R1
+// spec: specs/ap/verbs.md#R2
+#[test]
+fn merge_r1_the_help_names_merge_and_its_forms() {
+    let all = String::from_utf8(ap(&["--help"]).stdout).unwrap();
+    let line = all
+        .lines()
+        .find(|l| l.trim_start().starts_with("merge: "))
+        .unwrap();
+    assert!(
+        line.contains("merge request|run|status|withdraw|approve"),
+        "{line}"
+    );
+    let merge = String::from_utf8(ap(&["merge", "--help"]).stdout).unwrap();
+    for form in [
+        "ap merge request < request.json",
+        "ap merge run [--once]",
+        "ap merge status [--text]",
+        "ap merge withdraw < request.json",
+        "ap merge approve < request.json",
+    ] {
+        assert!(merge.contains(form), "{form} missing from:\n{merge}");
+    }
+}
