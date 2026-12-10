@@ -816,6 +816,8 @@ impl FakeStore {
     }
 }
 
+type CheckPollHook = Box<dyn FnMut(&mut FakeStore)>;
+
 struct Bed<'a> {
     repo: &'a BareRepo,
     store: FakeStore,
@@ -834,7 +836,7 @@ struct Bed<'a> {
     /// When true, `gh pr merge` actually performs the merge on the bare origin (`up_to_date` mode).
     pr_merge_lands_on_origin: bool,
     /// Optional hook triggered on commit check read (e.g., to revoke review or set hold during R7).
-    on_check_poll: Option<Box<dyn FnMut(&mut FakeStore)>>,
+    on_check_poll: Option<CheckPollHook>,
     /// Optional extra commit pushed onto `main` right after landing and before R10 read-back.
     land_extra_after_push: Option<(&'static str, &'static str, &'static str)>,
     env_role: Option<String>,
