@@ -10,7 +10,7 @@ The contract of each kept verb is its specification under `specs/ap/`; its secti
 | `deliver` | `ap deliver [check\|plan] < request.json`, `ap deliver accepts --clone <dir> <commit>` | `specs/ap/deliver.md` |
 | `request` | `ap request [--store <path>] [--text] < request.json` | `specs/ap/request.md` |
 | `intent` | `ap intent [--store <path>] [--text] < request.json` | `specs/ap/intent.md` |
-| `status` | `ap status [<key> [--requests] \| --term <word>]`, `--brief [<intent>] [--directory <path>]`, `--sql-brief`, `--wait`, `--indicators` | `specs/ap/status.md` |
+| `status` | `ap status [<key> [--requests] \| --term <word>]`, `--brief [<intent>] [--directory <path>]`, `--sql-brief`, `--wait <intent>` (units, findings and merges), `--indicators` | `specs/ap/status.md` |
 | `work` | `ap work [--store <path>]` | `specs/ap/work.md` |
 | `policy` | `ap policy check [<file>]` | `specs/ap/policy.md` R12 to R16 |
 | `watch` | `ap watch [--read-settings \| --record-login --totp-file <path> [--replace]]` | `specs/ap/watch.md` |
