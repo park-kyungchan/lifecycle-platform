@@ -49,6 +49,8 @@ const SAFE: [&str; 4] = [
 const KEY: &str = "widgets-list";
 /// The fixed script of the App's signature (R42).
 const SIGN: &str = r#"printf %s "$1" | openssl dgst -sha256 -sign "$2" -binary"#;
+/// Wrapper `drive.rs` uses to run `ap check <wt>` with output redirected to a file (R17).
+const LOCAL_CHECK: &str = r#"o=$1; shift; exec "$@" >"$o" 2>&1"#;
 /// What the fake `openssl` signs with, the installation the fake service names and the installation
 /// token it makes: all invented.
 const SIGNATURE: &[u8] = b"invented-signature-bytes";
@@ -155,9 +157,27 @@ struct F {
     /// The store refuses this action with this code.
     refuse: Option<(&'static str, &'static str)>,
     pr_state: &'static str,
+    /// Whether the pull request is currently a draft (starts true; `gh pr ready` clears it).
+    pr_draft: bool,
+    /// Every `gh pr ready` call's argument list.
+    readies: Vec<Vec<String>>,
+    /// When true, `gh pr ready` fails.
+    ready_fails: bool,
+    /// Count of GraphQL statusCheckRollup polls made by `ap gate`.
+    gate_polls: usize,
     /// Further pull requests the list reports: a fork's of the same branch, or a second one.
     extra_prs: Vec<Value>,
     check: &'static str,
+    /// Optional per-head sequence of check conclusions popped once per distinct head when ready.
+    check_queue: Vec<&'static str>,
+    /// Settled check conclusion per head (cleared on `gh run rerun`).
+    check_for_head: BTreeMap<String, &'static str>,
+    /// Exit status returned by the fake `ap check <wt>` call (default 0).
+    local_check_exit: i32,
+    /// Output written when the fake `ap check <wt>` fails.
+    local_check_output: &'static str,
+    /// Heads for which `ap unit run` ran its own `ap check <wt>`.
+    local_checks: Vec<String>,
     /// Optional workflow run URL for the required check (defaults to `https://example.invalid/1`).
     check_run_url: Option<String>,
     /// Optional REST jobs reply for `repos/.../actions/runs/<id>/jobs?per_page=100`.
@@ -269,6 +289,7 @@ impl F {
             &["push", "--quiet", origin.to_str().unwrap(), "main"],
         );
         git(&t, &["clone", "--quiet", origin.to_str().unwrap(), "clone"]);
+        let checks_log = t.join("checks.jsonl").to_string_lossy().into_owned();
         let mut f = Self {
             t,
             objects: BTreeMap::new(),
@@ -281,6 +302,7 @@ impl F {
                 ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
                 ("HOME".into(), "/root".into()),
                 ("LANG".into(), "C.UTF-8".into()),
+                ("AP_CHECKS_LOG".into(), checks_log),
             ],
             capacity: None,
             capacity_calls: 0,
@@ -293,8 +315,17 @@ impl F {
             dead: false,
             refuse: None,
             pr_state: "OPEN",
+            pr_draft: true,
+            readies: vec![],
+            ready_fails: false,
+            gate_polls: 0,
             extra_prs: vec![],
             check: "SUCCESS",
+            check_queue: vec![],
+            check_for_head: BTreeMap::new(),
+            local_check_exit: 0,
+            local_check_output: "invented local check failure\n",
+            local_checks: vec![],
             check_run_url: None,
             check_jobs: None,
             check_after_rerun: None,
@@ -1678,6 +1709,14 @@ impl F {
                 self.status_headers.push(header);
                 ok(json!({}))
             }
+            ("pr", "ready") => {
+                self.readies.push(a.to_vec());
+                if self.ready_fails {
+                    return said("ready failed");
+                }
+                self.pr_draft = a.iter().any(|w| w == "--undo");
+                ok(json!({}))
+            }
             ("api", "graphql") => {
                 let query = a.last().unwrap();
                 if query.contains("reviewThreads") {
@@ -1686,16 +1725,38 @@ impl F {
                         "pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":self.threads}}}}}),
                     );
                 }
-                let url = self
-                    .check_run_url
-                    .as_deref()
-                    .unwrap_or("https://example.invalid/1");
-                let check = json!({"__typename":"CheckRun","name":"rust","status":"COMPLETED",
-                    "conclusion":self.check,"isRequired":true,"checkSuite":{"workflowRun":{"url":url}}});
+                self.gate_polls += 1;
+                let nodes = if self.pr_draft {
+                    vec![]
+                } else {
+                    let conclusion = if let Some(h) = head.as_deref() {
+                        if let Some(&c) = self.check_for_head.get(h) {
+                            c
+                        } else {
+                            let c = if self.check_queue.is_empty() {
+                                self.check
+                            } else {
+                                self.check_queue.remove(0)
+                            };
+                            self.check_for_head.insert(h.to_owned(), c);
+                            c
+                        }
+                    } else {
+                        self.check
+                    };
+                    let url = self
+                        .check_run_url
+                        .as_deref()
+                        .unwrap_or("https://example.invalid/1");
+                    vec![
+                        json!({"__typename":"CheckRun","name":"rust","status":"COMPLETED",
+                        "conclusion":conclusion,"isRequired":true,"checkSuite":{"workflowRun":{"url":url}}}),
+                    ]
+                };
                 ok(
-                    json!({"data":{"repository":{"pullRequest":{"state":self.pr_state,"isDraft":false,
+                    json!({"data":{"repository":{"pullRequest":{"state":self.pr_state,"isDraft":self.pr_draft,
                     "headRefOid":head,"commits":{"nodes":[{"commit":{"oid":head,
-                    "statusCheckRollup":{"contexts":{"nodes":[check]}}}}]},"comments":{"nodes":[]}}}}}),
+                    "statusCheckRollup":{"contexts":{"nodes":nodes}}}}]},"comments":{"nodes":[]}}}}}),
                 )
             }
             ("api", path) if path.contains("/actions/runs/") && path.contains("/jobs") => {
@@ -1713,6 +1774,7 @@ impl F {
                 self.reruns.push(a.to_vec());
                 if let Some(next) = self.check_after_rerun {
                     self.check = next;
+                    self.check_for_head.clear();
                 }
                 ok(json!({}))
             }
@@ -1758,6 +1820,45 @@ impl System for F {
                     success: false,
                     exit: None,
                     bytes: vec![],
+                    stdout: vec![],
+                })
+            }
+            // `ap unit run`'s own local check through `ap check <wt>` (R17, `specs/ap/ci.md` R7).
+            "sh" if args.get(1).map(String::as_str) == Some(LOCAL_CHECK) => {
+                assert_eq!(
+                    &args[4..6],
+                    ["ap", "check"],
+                    "local check must run through ap check: {args:?}"
+                );
+                let wt = &args[6];
+                let head = git(Path::new(wt), &["rev-parse", "HEAD"]);
+                self.local_checks.push(head.clone());
+                let output_path = &args[3];
+                let exit = self.local_check_exit;
+                if exit != 0 {
+                    let _ = std::fs::write(output_path, self.local_check_output);
+                }
+                let line = json!({
+                    "repository": "invented/widgets",
+                    "head": head,
+                    "command": ["./check"],
+                    "exit": exit,
+                });
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(self.t.join("checks.jsonl"))
+                {
+                    let _ = std::io::Write::write_all(&mut file, format!("{line}\n").as_bytes());
+                }
+                Ok(Reply {
+                    success: exit == 0,
+                    exit: Some(exit),
+                    bytes: if exit == 0 {
+                        vec![]
+                    } else {
+                        self.local_check_output.as_bytes().to_vec()
+                    },
                     stdout: vec![],
                 })
             }
@@ -2268,16 +2369,14 @@ fn r19_a_verifier_runs_the_whole_check_only_for_a_doubt_of_the_gate() {
     let verifier = include_str!("../src/unit/frames/verifier.md");
     let item = verifier
         .lines()
-        .find(|l| {
-            l.starts_with("- The repository's required check passed on this head at the gate")
-        })
+        .find(|l| l.starts_with("- The repository's local check (`ap check`) passed on this head"))
         .unwrap();
     for words in [
         "`ap check <worktree> -- <command>`",
         "a command without a shell",
         "in the foreground",
         "Never call the build tool directly",
-        "Run the whole `ap check <worktree>` only when you have a reason to doubt the gate's result on this head, and name that reason in the report.",
+        "Run the whole `ap check <worktree>` only when you have a reason to doubt that check's result on this head, and name that reason in the report.",
         "A whole check passes that doubt as `--reason <text>` (`ap check <worktree> --reason '<the doubt>'`), without which the stage's door refuses it.",
     ] {
         assert!(item.contains(words), "{words}: {item}");
@@ -2292,7 +2391,7 @@ fn r19_a_verifier_runs_the_whole_check_only_for_a_doubt_of_the_gate() {
     let (_, second) = f.launch(4);
     assert!(
         second.contains(item)
-            && SECOND_LOOK.contains("on the gate holds for this look too")
+            && SECOND_LOOK.contains("on the local check holds for this look too")
             && second.contains(SECOND_LOOK),
         "{second}"
     );
@@ -3819,24 +3918,45 @@ fn r16_a_stored_text_outside_the_grammar_is_read_as_on_the_base() {
 }
 
 // spec: specs/ap/unit-run.md#R17
+// spec: specs/ap/ci.md#R7
 #[test]
 fn r17_the_required_check_and_the_review_threads() {
+    // A local check failure stops `check_failed` before any verifier round or gate call.
     let mut f = F::new();
-    f.check = "FAILURE";
+    f.local_check_exit = 1;
     f.steps(&["implement"]);
-    f.stopped("check_failed");
+    let a = f.stopped("check_failed");
+    assert!(
+        a["stop_detail"]
+            .as_str()
+            .unwrap()
+            .contains("invented local check failure"),
+        "{a}"
+    );
+    assert!(
+        f.packets().is_empty(),
+        "no verifier round after local check failure"
+    );
+    assert_eq!(f.launches, 1, "only implementer launched");
+    assert_eq!(f.local_checks.len(), 1);
+    assert!(f.readies.is_empty(), "draft not marked ready");
+    assert_eq!(f.gate_polls, 0, "gate never waited before verifier");
+
+    // Unresolved review threads stop `unresolved_threads` at the gate after the verifier accepts,
+    // before `accept_unit` is applied.
     let mut f = F::new();
     f.threads.push(json!({"id": "T1", "isResolved": false, "path": "src/widgets.rs", "line": 1,
         "first": {"totalCount": 1, "nodes": [{"author": {"login": "someone"}, "originalCommit": {"oid": "x"}}]},
         "last": {"nodes": [{"author": {"login": "someone"}}]}}));
-    f.steps(&["implement"]);
+    f.steps(&["implement", "accept"]);
     assert!(
         f.stopped("unresolved_threads")["stop_detail"]
             .as_str()
             .unwrap()
             .contains("T1")
     );
-    assert!(f.packets().is_empty());
+    assert_eq!(f.packets().len(), 1);
+    assert!(f.bodies("accept_unit").is_empty());
 }
 
 /// Replay of `gate-check-not-started-is-check-failed`: a 0-step workflow job stops the unit with
@@ -3845,7 +3965,8 @@ fn r17_the_required_check_and_the_review_threads() {
 #[test]
 fn gate_check_not_started_stops_then_reruns_once_on_resume() {
     let repo = "invented/widgets";
-    // 1. First stop classifies `check_not_started` with `run_id`, then resume reruns once and merges.
+    // 1. First stop classifies `check_not_started` with `run_id`, then resume reruns once and merges
+    //    without starting a second verifier round.
     let mut f = F::new();
     f.check = "FAILURE";
     f.check_run_url = Some(format!("https://github.com/{repo}/actions/runs/555123"));
@@ -3857,11 +3978,15 @@ fn gate_check_not_started_stops_then_reruns_once_on_resume() {
         "{stopped}"
     );
     assert!(f.reruns.is_empty(), "first stop does not rerun");
+    assert_eq!(f.launches, 2, "implementer + verifier ran");
 
-    // Resume: rerun switches check to SUCCESS, so the resumed run passes the gate, verifies and merges.
+    // Resume: rerun switches check to SUCCESS, so the resumed run passes the gate and merges
+    // without launching another verifier round or calling `gh pr ready` again.
     f.check_after_rerun = Some("SUCCESS");
     let (a, status) = f.ok();
     assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
+    assert_eq!(f.launches, 2, "no second verifier round on resume");
+    assert_eq!(f.readies.len(), 1, "ready mark made once");
     assert_eq!(
         f.reruns,
         vec![vec!["run", "rerun", "555123", "--failed", "--repo", repo]]
@@ -3872,7 +3997,7 @@ fn gate_check_not_started_stops_then_reruns_once_on_resume() {
     f.check = "FAILURE";
     f.check_run_url = Some(format!("https://github.com/{repo}/actions/runs/555124"));
     f.check_jobs = Some(json!({"jobs": [{"name": "rust", "conclusion": "failure", "steps": []}]}));
-    f.steps(&["implement"]);
+    f.steps(&["implement", "accept"]);
     f.stopped("check_not_started");
     assert!(f.reruns.is_empty());
     let again = f.stopped("check_not_started");
@@ -9280,4 +9405,230 @@ fn r37_carry_copies_merge_fields() {
         assert!(f.update_files().is_empty(), "{missing}");
         assert_eq!(f.bodies("start_unit_review").len(), 2, "{missing}");
     }
+}
+
+// spec: specs/ap/ci.md#R7
+// spec: specs/ap/unit-run.md#R17
+// spec: specs/ap/unit-run.md#R19
+#[test]
+fn r17_passed_local_check_record_starts_verifier_without_rerunning_ap_check() {
+    // 1. A head with a passed `./check` record in `AP_CHECKS_LOG` starts the verifier directly
+    //    without `ap unit run` running `ap check` again.
+    let mut f = F::new();
+    f.steps(&["implementchecked", "accept"]);
+    let (a, status) = f.ok();
+    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
+    assert!(
+        f.local_checks.is_empty(),
+        "ap check must not run again when checks.jsonl has a passed ./check: {:?}",
+        f.local_checks
+    );
+    assert_eq!(
+        f.readies.len(),
+        1,
+        "draft PR marked ready once after accept"
+    );
+    assert!(!f.pr_draft);
+
+    // 2. Partial checks (`./check lint`, `./check test`), non-zero exits, and other repos do NOT
+    //    satisfy the local check requirement: `ap unit run` runs `ap check` itself.
+    let mut f = F::new();
+    f.steps(&["implementpartial", "accept"]);
+    let (a, status) = f.ok();
+    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
+    assert_eq!(
+        f.local_checks.len(),
+        1,
+        "partial/failing/other-repo records must trigger ap check: {:?}",
+        f.local_checks
+    );
+}
+
+// spec: specs/ap/ci.md#R7
+// spec: specs/ap/unit-run.md#R17
+// spec: specs/ap/unit-run.md#R18
+// spec: specs/ap/unit-run.md#R21
+#[test]
+fn r17_accept_then_required_check_fails_goes_to_repair() {
+    // 1. Verifier accepts draft head H1 -> gate marks PR ready once -> required check fails ->
+    //    unit goes back to implementer (fixer) counted as repair #1 -> fixer pushes H2 ->
+    //    verifier second look accepts H2 -> required check passes -> merges H2 without a second
+    //    `gh pr ready`.
+    let mut f = F::new();
+    f.check_queue = vec!["FAILURE", "SUCCESS"];
+    f.steps(&["implement", "accept", "fix", "accept"]);
+    let (a, status) = f.ok();
+    assert_eq!(
+        (
+            a["state"].as_str(),
+            status,
+            a["rounds"].as_u64(),
+            a["repairs"].as_u64()
+        ),
+        (Some("merged"), 0, Some(2), Some(1)),
+        "{a}"
+    );
+    assert_eq!(f.launches, 4, "implementer, verifier 1, fixer, verifier 2");
+    assert_eq!(
+        f.readies.len(),
+        1,
+        "ready mark made once across the whole unit: {:?}",
+        f.readies
+    );
+    // Fixer resumed the implementer's session and received the required-check report read-only.
+    let (fixer_line, fixer_prompt) = f.launch(3);
+    assert!(
+        fixer_line.contains(&format!("--resume {}", f.session_of(1))),
+        "{fixer_line}"
+    );
+    assert!(fixer_prompt.contains("Check report: "), "{fixer_prompt}");
+    let report_path = fixer_prompt
+        .lines()
+        .find_map(|l| l.strip_prefix("Check report: "))
+        .unwrap();
+    let report_text = std::fs::read_to_string(report_path).unwrap();
+    assert!(report_text.contains("Check: rust"), "{report_text}");
+    assert!(report_text.contains("State: FAILURE"), "{report_text}");
+    assert!(
+        f.wraps[2]
+            .windows(3)
+            .any(|w| w[0] == "--ro-bind" && w[1] == report_path && w[2] == report_path),
+        "check report must be mounted read-only in fixer view: {:?}",
+        f.wraps[2]
+    );
+    // Verifier round 2 resumed as a second look after the repair.
+    let (second_line, second_prompt) = f.launch(4);
+    assert!(
+        second_line.contains(&format!("--resume {}", f.session_of(2))),
+        "{second_line}"
+    );
+    assert!(
+        second_prompt.contains("What moved it: the author's repair\n"),
+        "{second_prompt}"
+    );
+    // Only H2 (accepted AND check passed) was accepted and requested for merge.
+    let accepted = f.bodies("accept_unit");
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(accepted[0]["parameters"]["head"], a["head"]);
+    assert_eq!(f.merge_requests(), 1);
+
+    // 2. Third-repair limit (R21): 2 verifier repairs + 1 failed required check after accept = 3
+    //    repairs -> stops `repair_limit` with `repairs: 3` and launches no 3rd fixer.
+    let mut f = F::new();
+    f.check = "FAILURE";
+    f.steps(&[
+        "implement",
+        "repair",
+        "fix",
+        "repair",
+        "fix",
+        "accept",
+        "fix",
+    ]);
+    let a = f.stopped("repair_limit");
+    assert_eq!(
+        (a["repairs"].as_u64(), a["rounds"].as_u64(), f.launches),
+        (Some(3), Some(3), 6),
+        "{a}"
+    );
+    assert!(f.bodies("accept_unit").is_empty());
+
+    // 3. Mixed order: 1 check repair + 2 verifier repairs = 3 repairs -> stops `repair_limit`.
+    let mut f = F::new();
+    f.check_queue = vec!["FAILURE", "SUCCESS"];
+    f.steps(&[
+        "implement",
+        "accept",
+        "fix",
+        "repair",
+        "fix",
+        "repair",
+        "fix",
+    ]);
+    let a = f.stopped("repair_limit");
+    assert_eq!(
+        (a["repairs"].as_u64(), a["rounds"].as_u64(), f.launches),
+        (Some(3), Some(3), 6),
+        "{a}"
+    );
+
+    // 4. Guarded contract unit: a failed required check sends to repair BEFORE `accept_unit` /
+    //    Lead approval; once the repaired head passes both verifier and gate, it waits for approval.
+    let mut f = F::new();
+    f.set_unit(json!({"class": "contract"}));
+    f.approval(json!({"contract": "verifier", "guarded": ["src/**"], "sample": 2}));
+    f.check_queue = vec!["FAILURE", "SUCCESS"];
+    f.steps(&["implement", "accept", "fix", "accept"]);
+    let (a, status) = f.ok();
+    assert_eq!(
+        (
+            a["state"].as_str(),
+            a["waits_for"].as_str(),
+            a["repairs"].as_u64(),
+            status
+        ),
+        (Some("accepted"), Some("approve"), Some(1), 0),
+        "{a}"
+    );
+    assert_eq!(f.bodies("accept_unit").len(), 1);
+    assert_eq!(f.bodies("accept_unit")[0]["parameters"]["head"], a["head"]);
+    assert_eq!(f.readies.len(), 1);
+}
+
+// spec: specs/ap/ci.md#R7
+// spec: specs/ap/unit-run.md#R17
+#[test]
+fn r17_fixer_push_keeps_pr_draft_and_ready_mark_runs_once_after_accept() {
+    // 1. Verifier returns `repair` on H1 -> fixer pushes H2 -> PR stays a draft until verifier
+    //    accepts H2, and only then does the gate mark the PR ready once.
+    let mut f = F::new();
+    f.steps(&["implement", "repair", "nothing"]);
+    f.stopped("repair_refused");
+    assert!(
+        f.pr_draft,
+        "PR must remain a draft during verifier repair and fixer round"
+    );
+    assert!(
+        f.readies.is_empty(),
+        "no gh pr ready before accept: {:?}",
+        f.readies
+    );
+    assert_eq!(f.gate_polls, 0, "no gate poll before accept");
+
+    // 2. Full repair round: implement -> verifier repair -> fixer push (still draft!) ->
+    //    verifier accept -> gate marks ready ONCE -> merged.
+    let mut f = F::new();
+    f.steps(&["implement", "repair", "fix", "accept"]);
+    let (a, status) = f.ok();
+    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
+    assert_eq!(
+        f.readies.len(),
+        1,
+        "gh pr ready called once: {:?}",
+        f.readies
+    );
+    // The ready call occurred AFTER the accepting review closed, never before the fixer.
+    let closed_accept = f
+        .calls
+        .iter()
+        .rposition(|c| {
+            c.0 == "ont"
+                && c.1[..2] == ["action", "apply"]
+                && c.2["action_type"] == "close_unit_review"
+                && c.2["parameters"]["verdict"] == "accept"
+        })
+        .unwrap();
+    let ready_call = f
+        .first(|c| c.0 == "gh" && c.1[..2] == ["pr", "ready"])
+        .unwrap();
+    let accepted_call = f
+        .first(|c| {
+            c.0 == "ont" && c.1[..2] == ["action", "apply"] && c.2["action_type"] == "accept_unit"
+        })
+        .unwrap();
+    assert!(
+        closed_accept < ready_call && ready_call < accepted_call,
+        "ready must run after verifier accept and before accept_unit ({closed_accept} < {ready_call} < {accepted_call})"
+    );
+    assert!(!f.pr_draft);
 }
