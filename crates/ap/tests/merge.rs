@@ -2828,3 +2828,36 @@ fn r3_the_timer_and_its_service() {
         assert!(readme.contains(needle), "deploy/README.md missing {needle}");
     }
 }
+
+// spec: specs/ap/merge.md#R7
+/// `up_to_date` reads the pull request's rollup as `ap gate` does: the draft run's SKIPPED `rust`
+/// beside the ready run's SUCCESS `rust` (PR 588's shape) lands; a newer FAILURE does not.
+#[test]
+fn r7_up_to_date_judges_the_newest_run_of_the_required_check() {
+    let run = |conclusion: &str, at: &str, n: u32| {
+        json!({"__typename":"CheckRun","name":"rust","status":"COMPLETED","conclusion":conclusion,
+            "startedAt":at,"isRequired":true,
+            "checkSuite":{"workflowRun":{"url":format!("https://example.invalid/runs/{n}")}}})
+    };
+    for (newest, landed) in [("SUCCESS", true), ("FAILURE", false)] {
+        let repo = BareRepo::new(&format!("r7-newest-{newest}"));
+        let base = repo.tip("main");
+        let head = repo.commit_on("feat/newest", "a.txt", "n\n", "newest");
+        let mut bed = Bed::new(&repo);
+        bed.add_pr(70, "feat/newest", &head, &base);
+        bed.prs.get_mut(&70).unwrap().pr_checks = VecDeque::from([json!([
+            run("SKIPPED", "2026-12-10T14:09:38Z", 1),
+            run(newest, "2026-12-10T14:14:26Z", 2),
+        ])]);
+        bed.add_accept_review("rev-70", 70, &head);
+        bed.set_commit_check_success();
+        let m = bed.req(&req_body(70, &head)).unwrap().value["merge"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let out = bed.run_all().unwrap();
+        assert_eq!(bed.store.merges[&m]["mode"], "up_to_date", "{}", out.value);
+        let outcome = &bed.store.merges[&m]["outcome"];
+        assert_eq!(outcome == "landed", landed, "{newest}: {}", out.value);
+    }
+}

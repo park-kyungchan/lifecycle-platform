@@ -32,7 +32,7 @@ const MEMBERS: [&str; 6] = [
 ];
 const VIEW: &str = "query($owner:String!,$name:String!,$n:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$n){state isDraft headRefOid
 commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{__typename
-... on CheckRun{name status conclusion isRequired(pullRequestNumber:$n) checkSuite{workflowRun{url}}}
+... on CheckRun{name status conclusion startedAt isRequired(pullRequestNumber:$n) checkSuite{workflowRun{url}}}
 ... on StatusContext{context state targetUrl isRequired(pullRequestNumber:$n)}}}}}}}
 comments(last:100){nodes{author{__typename login} body}}}}}";
 const THREADS: &str = "query($owner:String!,$name:String!,$n:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$n){
@@ -160,6 +160,52 @@ fn login(author: &Value) -> Value {
         _ => Value::Null,
     }
 }
+/// The entries of a required check as GitHub judges them: of the check runs of one name on the
+/// head, only the newest decides (`specs/ap/merge.md` R7). A pull request opened as a draft has the
+/// draft run's `SKIPPED` check run beside the one of the run after its ready mark; that older entry
+/// is not judged. Only check runs are grouped (a status context is kept as it is). A pending run
+/// without `startedAt` (queued) is newer than every started one; when a completed run of a name
+/// has no `startedAt` the runs of that name cannot be ordered and every entry is judged, as
+/// before; runs tied at the newest start are all judged. Order of first appearance is kept and the
+/// members `started` and `check_run` are removed.
+pub(crate) fn latest_per_name(entries: Vec<Value>) -> Vec<Value> {
+    let run = |e: &Value| e["check_run"] == true;
+    let name = |e: &Value| e["name"].as_str().unwrap_or_default().to_owned();
+    let started = |e: &Value| e["started"].as_str().map(str::to_owned);
+    let mut keep = vec![true; entries.len()];
+    for (i, e) in entries.iter().enumerate() {
+        if !run(e) {
+            continue;
+        }
+        let same: Vec<&Value> = entries
+            .iter()
+            .filter(|o| run(o) && name(o) == name(e))
+            .collect();
+        let unordered = same
+            .iter()
+            .any(|o| started(o).is_none() && o["state"] != "PENDING");
+        if same.len() < 2 || unordered {
+            continue;
+        }
+        keep[i] = if same.iter().any(|o| started(o).is_none()) {
+            started(e).is_none()
+        } else {
+            started(e) == same.iter().filter_map(|o| started(o)).max()
+        };
+    }
+    entries
+        .into_iter()
+        .zip(keep)
+        .filter(|(_, k)| *k)
+        .map(|(mut e, _)| {
+            if let Some(o) = e.as_object_mut() {
+                o.remove("started");
+                o.remove("check_run");
+            }
+            e
+        })
+        .collect()
+}
 fn view(s: &mut impl System, q: &Request) -> Result<View, Unread> {
     let pr = graphql(s, q, VIEW, None)?;
     let head = pr["headRefOid"].as_str().ok_or(None)?.to_owned();
@@ -191,6 +237,12 @@ fn view(s: &mut impl System, q: &Request) -> Result<View, Unread> {
                 run
             };
             let mut entry = json!({"name": name, "state": state, "run": run});
+            if c["__typename"] == "CheckRun" {
+                entry["check_run"] = json!(true);
+                if let Some(started) = c["startedAt"].as_str() {
+                    entry["started"] = json!(started);
+                }
+            }
             if status {
                 entry["judged"] = json!(false);
             }
@@ -210,6 +262,7 @@ fn view(s: &mut impl System, q: &Request) -> Result<View, Unread> {
             return Err(None);
         }
     }
+    let checks = latest_per_name(checks);
     let mut marker = Value::Null;
     for c in pr["comments"]["nodes"].as_array().into_iter().flatten() {
         let body = c["body"].as_str().unwrap_or("");
@@ -382,10 +435,13 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
         // The checks are judged at every reading, also while the gate waits for the review: a
         // rerun that is pending is waited for (until the bound of the phase).
         a["checks"] = json!(v.checks);
+        // After this gate's ready mark, a check whose only entry is the draft run's SKIPPED one
+        // waits for the run the mark starts (`specs/ap/merge.md` R7).
+        let waits = |c: &Value| {
+            c["state"] == "PENDING" || (a["marked_ready"] == true && c["state"] == "SKIPPED")
+        };
         let judged: Vec<_> = v.checks.iter().filter(|c| c["judged"] != false).collect();
-        let bad = judged
-            .iter()
-            .find(|c| c["state"] != "SUCCESS" && c["state"] != "PENDING");
+        let bad = judged.iter().find(|c| c["state"] != "SUCCESS" && !waits(c));
         if let Some(c) = bad {
             a["failed_check"] = (*c).clone();
             if let Some(run_id) = job_not_started(s, &q, c) {
@@ -394,7 +450,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
             }
             break "check_failed";
         }
-        if judged.is_empty() || judged.iter().any(|c| c["state"] == "PENDING") {
+        if judged.is_empty() || judged.iter().any(|c| waits(c)) {
             if s.now() >= deadline {
                 break "check_timeout";
             }
