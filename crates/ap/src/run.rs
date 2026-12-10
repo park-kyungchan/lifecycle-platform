@@ -221,21 +221,18 @@ impl Runtime {
             Self::Agy => true,
         }
     }
-    /// An `agy` account is the template of the stage's homes: it holds the login token and no
-    /// `.gemini/config`. A `codex` account holds `auth.json` (regular file, link followed) and no
+    /// An `agy` account is the template of the stage's homes: it holds the login token (regular
+    /// file, link followed); any `.gemini/config` in the template is never linked into a stage's
+    /// home. A `codex` account holds `auth.json` (regular file, link followed) and no
     /// `config.toml` (R47, R65).
     fn account_named(self, account: &str) -> bool {
         match self {
             Self::Claude => true,
-            Self::Agy => {
-                let (home, token) = (
-                    Path::new(account).join(".gemini"),
-                    "antigravity-cli/antigravity-oauth-token",
-                );
-                let config = std::fs::symlink_metadata(home.join("config"));
-                home.join(token).metadata().is_ok_and(|m| m.is_file())
-                    && config.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-            }
+            Self::Agy => Path::new(account)
+                .join(".gemini")
+                .join(AGY_TOKEN)
+                .metadata()
+                .is_ok_and(|m| m.is_file()),
             Self::Codex => {
                 let dir = Path::new(account);
                 let config = std::fs::symlink_metadata(dir.join("config.toml"));

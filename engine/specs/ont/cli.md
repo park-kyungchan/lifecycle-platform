@@ -21,8 +21,8 @@ Moved from crates/ont/README.md ("binary install script", "Usage and input diagn
 
 ## Usage and input diagnostics
 
-- R11: `ont help`, `ont --help`, `ont -h`, and `ont COMMAND --help` return JSON usage with the command forms, options, stdin fields and examples.
-- R12: Refusals for malformed fields carry `field` (a JSON pointer, or option name) and `rule`, without the rejected value; unknown command/option refusals also carry `hint: "ont help"`.
+- R11: `ont help`, `ont --help`, `ont -h`, and `ont COMMAND --help` (including commands with positional arguments such as `ont fn NAME --help`) return JSON usage with the command forms, options, stdin fields and examples.
+- R12: Refusals for malformed fields carry `field` (a JSON pointer, or option name) and `rule`, without the rejected value. Every refusal carries a non-empty `hint` member: unknown command/option refusals carry `hint: "ont help"`; `invalid_argument` and `invalid_request` for a resolved command name the command's `fields` line (or `form` when `fields` is empty) from `ont help`; `not_granted` names the roles holding the item and the `ONT_ROLE` form; `undeclared_property` lists the declared properties of the object type or interface; `invalid_parameter` names the parameter and its declared type.
 
 - R13: A render consumer records the required block count N and always passes `ont render --check FILE --expect-blocks N`; a mismatch refuses with `render_block_count`, `expected`, and `found`, including a balanced fence that hides a real block from the parser.
 - R15: Without `--store` or `--sql-store`, `ont` uses the `ont-sql` core on `/var/lib/ontology-platform/ont/v2` (`DEFAULT_STORE`). `--sql-store DIR` uses `ont-sql` on `DIR`. With `--store PATH`: `store convert` reads a legacy single-file store; an existing real directory routes to `ont-sql`; for every command other than `store convert`, `/var/lib/ontology-platform/ont/ontology.sqlite` (`LEGACY_DEFAULT_STORE`, by exact or aliased path) refuses `store_format_old` at `--store` with a hint naming `ont store convert`; explicit non-directory scratch paths stay on the legacy core until `e1-remove-old`.

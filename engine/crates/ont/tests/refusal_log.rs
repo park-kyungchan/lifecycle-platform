@@ -603,7 +603,8 @@ fn log_reads_refusals_from_action_log() {
         rows[1],
         json!({"action_type":"create_tag","domain":"work",
             "actor":actor(Some("a1"), None, None),
-            "submitted_at":"1970-01-01T00:16:40Z","outcome":"refused","code":"invalid_parameter"})
+            "submitted_at":"1970-01-01T00:16:40Z","outcome":"refused","code":"invalid_parameter",
+            "field":"/parameters/label","parameter":"label"})
     );
     let with = log(&t, json!({"outcome":"refused","parameters":true}));
     assert_eq!(with["rows"][1]["parameters"], json!({"label":5}));
@@ -906,12 +907,19 @@ fn the_role_has_the_bounds_of_agent() {
                 &json!({"action_type":"create_tag","parameters":{"label":"a"},"request_id":"r1","role":role}),
             );
             assert_eq!(code, 2, "{role}");
+            assert_eq!(answer["status"], "refused", "{verb} {role}: {answer}");
+            assert_eq!(answer["code"], "invalid_request", "{verb} {role}: {answer}");
+            assert_eq!(answer["field"], "/role", "{verb} {role}: {answer}");
             assert_eq!(
-                answer,
-                json!({"status":"refused","code":"invalid_request","field":"/role",
-                    "rule":"1 to 64 ASCII characters: letters, digits, '.', '_', ':', '-'",
-                    "trust_limit":ont::TRUST_LIMIT}),
-                "{verb} {role}"
+                answer["rule"], "1 to 64 ASCII characters: letters, digits, '.', '_', ':', '-'",
+                "{verb} {role}: {answer}"
+            );
+            assert_eq!(answer["trust_limit"], ont::TRUST_LIMIT);
+            assert!(
+                answer["hint"]
+                    .as_str()
+                    .is_some_and(|h| h.contains("action_type: string")),
+                "{verb} {role}: {answer}"
             );
         }
     }

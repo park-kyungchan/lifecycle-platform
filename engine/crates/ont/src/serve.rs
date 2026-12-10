@@ -1158,7 +1158,23 @@ fn process_connection(
                         }
                     }
                 };
-            let outcome = render(result, now);
+            let cmd = match v1_op {
+                V1Op::Describe => crate::usage::Command::Describe,
+                V1Op::Get => crate::usage::Command::Get,
+                V1Op::Search => crate::usage::Command::Search,
+                V1Op::Around => crate::usage::Command::Around,
+                V1Op::Aggregate => crate::usage::Command::Aggregate,
+                V1Op::Log => crate::usage::Command::Log,
+                V1Op::Render => crate::usage::Command::Render,
+                V1Op::Fn => crate::usage::Command::Fn,
+                V1Op::ActionList => crate::usage::Command::ActionList,
+                V1Op::ActionValidate => crate::usage::Command::ActionValidate,
+                V1Op::ActionApply => crate::usage::Command::ActionApply,
+            };
+            let outcome = render(
+                result.map_err(|f| crate::usage::attach_command_hint(cmd, f)),
+                now,
+            );
             let response = match outcome.code {
                 0 => {
                     HttpResponse::json(200, "OK", outcome.stdout.trim_end_matches('\n').to_string())

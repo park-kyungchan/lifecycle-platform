@@ -481,10 +481,8 @@ pub(crate) fn get(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, F
     };
     let mut answer = crate::get::read_get(ctx, &get, &source, &principal)?;
     if let Some(names) = req.select.as_deref() {
-        search::check_select(Some(names), |name| {
-            set.properties(&req.id.object_type)
-                .is_some_and(|props| props.contains_key(name))
-        })?;
+        let declared = search::declared_properties(set, &req.id.object_type, None);
+        search::check_select(Some(names), &declared)?;
         if let Answer::Enveloped { result, .. } = &mut answer {
             select_observations(result, names);
         }
