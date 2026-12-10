@@ -2080,6 +2080,10 @@ fn gate_ends_at_the_bound_when_no_run_follows_its_ready_mark() {
         view("OPEN", false, H, vec![skipped], vec![]),
     ]);
     let (v, code) = gate(&mut gh, json!({"check_minutes": 1}));
-    assert_eq!((v["end"].as_str(), code), (Some("check_timeout"), 11), "{v}");
+    assert_eq!(
+        (v["end"].as_str(), code),
+        (Some("check_timeout"), 11),
+        "{v}"
+    );
     assert_eq!(v["marked_ready"], true);
 }
