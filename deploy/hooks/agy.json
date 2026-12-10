@@ -1,0 +1,18 @@
+{
+  "ap-request": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "/usr/local/bin/ap request || exit 1",
+        "timeout": 30
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "/usr/local/bin/ap request || exit 1",
+        "timeout": 30
+      }
+    ]
+  }
+}

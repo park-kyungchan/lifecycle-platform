@@ -54,12 +54,13 @@ Listing, body read, and application of a skill are distinct; child agents inheri
 
 ## 6. Hooks
 
-Claude Code (`~/.claude/settings.json`: `UserPromptSubmit`, `Stop`) and Antigravity (`~/.gemini/config/hooks.json`: `PreInvocation`, `Stop`) run `/usr/local/bin/ap request || exit 1` (`timeout: 30`, synchronous) to record human messages (`specs/ap/request.md`); hookless `ap request` remains first-class.
+Claude (`~/.claude/settings.json`: `UserPromptSubmit`, `Stop`) and Antigravity (`~/.gemini/config/hooks.json`, `/root/.agy-accounts/<acct>/.gemini/config/hooks.json`: `PreInvocation`, `Stop`) run `/usr/local/bin/ap request || exit 1` (`timeout: 30`); entries live in `deploy/hooks/` and are merged by `scripts/install-content.sh`. Hookless `ap request` remains first-class (`specs/ap/request.md`).
 
-- Claude `UserPromptSubmit`: records verified (`words_from`) if transcript already holds the line, else unverified at UTC second.
-- Antigravity `PreInvocation`: reads `conversationId`, `lastUserInput`, `transcriptPath`, `cwd`; deduplicates per `(conversationId, lastUserInput)`; `words_from.record` reads Antigravity `transcript.jsonl` and `.claude/projects/`.
-- Handling: `recorded <key> (...)` -> route or supersede without re-recording; `not recorded by the hook` -> record only if human message; `Stop` -> route/set aside hook-recorded requests before turn end; queued mid-turn messages (section 12) -> record with `ap request` and set aside later hook duplicates.
-- Hook skip (`specs/ap/request.md` R31): `AP_REQUEST_SKIP=1` in hook mode (never explicit `op` calls) makes `ap request` exit 0 with zero file/store reads. Grok/Codex lack hook envelopes; record via `ap request`. Never export global hook-disable vars or strip MCP configs; use per-run flags (sections 9–11, 13).
+- Claude `UserPromptSubmit`: silent on envelope prompts (R27); verified (`words_from`) if flushed, else unverified at UTC second.
+- Antigravity `PreInvocation`: reads `conversationId`, `lastUserInput`, `transcriptPath`, `cwd`; deduplicates per `(conversationId, lastUserInput)`.
+- `Stop` (both CLIs): re-reads session record to upgrade unverified hook records to verified (keeping route), then advises without blocking if unrouted.
+- Handling: `recorded <key>` -> route/supersede without re-recording; `not recorded` -> record if human; mid-turn queue (section 12) -> record via `ap request`, set aside hook duplicates.
+- Skip (`specs/ap/request.md` R31): `AP_REQUEST_SKIP=1` in hook mode exits 0 with no reads. Grok/Codex lack hooks; record via `ap request`. Never export global hook-disable vars; use per-run flags (sections 9–11, 13).
 
 ## 7. Skills
 

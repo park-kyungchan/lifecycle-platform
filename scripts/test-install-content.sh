@@ -155,4 +155,187 @@ AP_CONTENT_DST=$t/dst6 AP_CLAUDE_SKILLS_DIR=$t/claude-skills AP_GEMINI_SKILLS_DI
   && [ "$(readlink "$t/agy-accts/linked/.gemini/config/skills")" = "$t/gemini-skills" ]; } \
   && ok "multi-account AGY skill sync links own dirs and preserves symlinked accounts" \
   || bad "multi-account AGY skill sync rc=$rc $(cat "$t/err")"
+
+# CLI hook installation, merge preserving herdr entries byte-identical, secret-safe Claude kept copy (0600),
+# idempotent second install (`hooks=same`), rollback-check, byte-identical rollback, and drift detection (`check`).
+repo_src=$(cd "$(dirname "$script")/.." && pwd -P)
+mkdir -p "$r/deploy"
+cp -a "$repo_src/deploy/hooks" "$r/deploy/hooks"
+c9=$(commit nine)
+rm -rf "$t/dst7" "$t/bk7" "$t/hooks-root"
+mkdir -p "$t/hooks-root/gemini/config" \
+  "$t/hooks-root/agy-accts/acct-a/.gemini/config" \
+  "$t/hooks-root/agy-accts/acct-b/.gemini/config" \
+  "$t/hooks-root/agy-accts/acct-linked/.gemini/config" \
+  "$t/hooks-root/claude-a" "$t/hooks-root/claude-b"
+
+g_hooks="$t/hooks-root/gemini/config/hooks.json"
+a_hooks="$t/hooks-root/agy-accts/acct-a/.gemini/config/hooks.json"
+b_hooks="$t/hooks-root/agy-accts/acct-b/.gemini/config/hooks.json"
+l_hooks="$t/hooks-root/agy-accts/acct-linked/.gemini/config/hooks.json"
+c_set_a="$t/hooks-root/claude-a/settings.json"
+c_set_b="$t/hooks-root/claude-b/settings.json"
+secret_env="SECRET_HOOK_TEST_TOKEN_9f8e7d6c"
+
+cat > "$g_hooks" <<'JSON'
+{
+  "herdr": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "/usr/local/bin/herdr hook stop"
+      }
+    ]
+  }
+}
+JSON
+cat > "$a_hooks" <<'JSON'
+{"herdr":{"Stop":[{"type":"command","command":"/usr/local/bin/herdr-acct-a"}]}}
+JSON
+# acct-b has no hooks.json yet (created on install, removed on rollback).
+# acct-linked symlinks hooks.json to primary g_hooks (must stay a symlink).
+ln -s "$g_hooks" "$l_hooks"
+cat > "$c_set_a" <<JSON
+{
+  "env": {
+    "TEST_CREDENTIAL": "$secret_env"
+  },
+  "hooks": {
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/local/bin/herdr hook notification"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/local/bin/herdr hook stop"
+          }
+        ]
+      }
+    ]
+  }
+}
+JSON
+# claude-b has env only and NO hooks key yet.
+cat > "$c_set_b" <<JSON
+{
+  "env": {
+    "OTHER_SECRET": "$secret_env"
+  }
+}
+JSON
+chmod 0600 "$c_set_a" "$c_set_b"
+
+cp -p "$g_hooks" "$t/orig-g.json"
+cp -p "$a_hooks" "$t/orig-a.json"
+cp -p "$c_set_a" "$t/orig-ca.json"
+cp -p "$c_set_b" "$t/orig-cb.json"
+
+hinst() {
+  AP_CONTENT_DST=$t/dst7 \
+  AP_CONTENT_BACKUP_DIR=$t/bk7 \
+  AP_GEMINI_HOOKS_FILE=$g_hooks \
+  AP_AGY_ACCOUNTS_DIR=$t/hooks-root/agy-accts \
+  AP_CLAUDE_SETTINGS_FILES="$c_set_a:$c_set_b" \
+    inst "$@"
+}
+
+# 1. First install merges ap request into every target, preserves herdr entries byte-identical,
+#    writes 0600 kept copies under 0700 backup dir, and leaks no env secret to output or backup.
+hinst install "$c9"; rc=$?
+tar_h1=$(sed -n 's/.*backup=//p' "$t/out")
+bk_mode=$(stat -c '%a' "$t/bk7")
+hk_mode=$(stat -c '%a' "$tar_h1.hooks" 2>/dev/null || echo missing)
+hk_sha_mode=$(stat -c '%a' "$tar_h1.hooks.sha256" 2>/dev/null || echo missing)
+{ [ "$rc" -eq 0 ] \
+  && grep -q 'hooks=written' "$t/out" \
+  && [ "$bk_mode" = 700 ] && [ "$hk_mode" = 600 ] && [ "$hk_sha_mode" = 600 ] \
+  && grep -q '/usr/local/bin/ap request' "$g_hooks" \
+  && grep -q '/usr/local/bin/ap request' "$a_hooks" \
+  && grep -q '/usr/local/bin/ap request' "$b_hooks" \
+  && [ -L "$l_hooks" ] && [ "$(readlink "$l_hooks")" = "$g_hooks" ] \
+  && grep -q '/usr/local/bin/ap request' "$c_set_a" \
+  && grep -q '/usr/local/bin/ap request' "$c_set_b" \
+  && grep -Fq '"herdr":{"Stop":[{"type":"command","command":"/usr/local/bin/herdr-acct-a"}]}' "$a_hooks" \
+  && grep -Fq '/usr/local/bin/herdr hook stop' "$g_hooks" \
+  && grep -Fq '/usr/local/bin/herdr hook notification' "$c_set_a" \
+  && grep -Fq '/usr/local/bin/herdr hook stop' "$c_set_a" \
+  && grep -Fq "$secret_env" "$c_set_a" \
+  && grep -Fq "$secret_env" "$c_set_b" \
+  && ! grep -Fq "$secret_env" "$t/out" \
+  && ! grep -Fq "$secret_env" "$t/err" \
+  && ! grep -rFq "$secret_env" "$t/bk7"; } \
+  && ok "hooks install merges all targets, preserves herdr entries, keeps 0600 backups without env secrets" \
+  || bad "hooks install rc=$rc out=$(cat "$t/out") err=$(cat "$t/err")"
+
+# 2. Second install answers hooks=same and leaves all hook files byte-identical.
+h_before=$(sha256sum "$g_hooks" "$a_hooks" "$b_hooks" "$c_set_a" "$c_set_b")
+hinst install "$c9"; rc=$?
+tar_h2=$(sed -n 's/.*backup=//p' "$t/out")
+h_after=$(sha256sum "$g_hooks" "$a_hooks" "$b_hooks" "$c_set_a" "$c_set_b")
+{ [ "$rc" -eq 0 ] && grep -q 'hooks=same' "$t/out" && [ "$h_before" = "$h_after" ] && ! grep -rFq "$secret_env" "$t/bk7"; } \
+  && ok "second hooks install answers hooks=same and writes nothing" \
+  || bad "second hooks install rc=$rc out=$(cat "$t/out") err=$(cat "$t/err")"
+
+# 3. Read-back check reports same; simulated CLI overwrite drift is reported and restored by next install.
+hinst check; rc=$?
+{ [ "$rc" -eq 0 ] && [ "$(cat "$t/out")" = same ]; } \
+  && ok "install-content.sh check passes when content and hooks match" \
+  || bad "check same rc=$rc out=$(cat "$t/out") err=$(cat "$t/err")"
+printf '{"herdr":{"Stop":[{"type":"command","command":"/usr/local/bin/herdr-acct-a"}]}}\n' > "$a_hooks"
+hinst check; rc=$?
+{ [ "$rc" -eq 1 ] && grep -Fq "differs $a_hooks hooks_drift" "$t/out" && ! grep -Fq "$secret_env" "$t/out" "$t/err"; } \
+  && ok "install-content.sh check detects drifted hook file without leaking secrets" \
+  || bad "check drift rc=$rc out=$(cat "$t/out") err=$(cat "$t/err")"
+hinst install "$c9"; rc=$?
+tar_h3=$(sed -n 's/.*backup=//p' "$t/out")
+{ [ "$rc" -eq 0 ] && grep -q 'hooks=written' "$t/out" && grep -q '/usr/local/bin/ap request' "$a_hooks"; } \
+  && ok "next install restores drifted hook file" \
+  || bad "restore drifted hook rc=$rc out=$(cat "$t/out") err=$(cat "$t/err")"
+
+# 4. rollback-check accepts valid hooks kept copy and refuses tampered .hooks identically to rollback.
+hinst rollback-check "$tar_h1"; rc=$?
+{ [ "$rc" -eq 0 ] && [ ! -s "$t/err" ]; } \
+  && ok "rollback-check accepts kept copy with hooks sidecar" \
+  || bad "rollback-check hooks rc=$rc $(cat "$t/err")"
+cp "$tar_h1" "$t/badh.tar"; cp "$tar_h1.paths" "$t/badh.tar.paths"
+(cd "$t" && sha256sum badh.tar > badh.tar.sha256)
+cp "$tar_h1.hooks" "$t/badh.tar.hooks"
+(cd "$t" && sha256sum badh.tar.hooks > badh.tar.hooks.sha256)
+echo ' ' >> "$t/badh.tar.hooks"
+AP_CONTENT_DST=$absent inst rollback-check "$t/badh.tar"; rc1=$?; e1=$(cat "$t/err")
+hinst rollback "$t/badh.tar"; rc2=$?; e2=$(cat "$t/err")
+{ [ "$rc1" -eq 2 ] && [ "$rc2" -eq 2 ] && [ "$e1" = "$e2" ] && [[ "$e1" == *"hooks kept copy does not match its checksum"* ]]; } \
+  && ok "rollback-check refuses tampered hooks kept copy identically to rollback" \
+  || bad "tampered hooks kept copy rc=$rc1/$rc2 [$e1] [$e2]"
+
+# 5. Rollback to tar_h1 restores every hook file byte-identical (herdr entries & env intact, newly created acct-b gone).
+hinst rollback "$tar_h1"; rc=$?
+{ [ "$rc" -eq 0 ] \
+  && cmp -s "$g_hooks" "$t/orig-g.json" \
+  && cmp -s "$a_hooks" "$t/orig-a.json" \
+  && [ ! -e "$b_hooks" ] \
+  && [ -L "$l_hooks" ] && [ "$(readlink "$l_hooks")" = "$g_hooks" ] \
+  && cmp -s "$c_set_a" "$t/orig-ca.json" \
+  && cmp -s "$c_set_b" "$t/orig-cb.json" \
+  && [ "$(stat -c '%a' "$c_set_a")" = 600 ] \
+  && [ "$(stat -c '%a' "$c_set_b")" = 600 ]; } \
+  && ok "rollback restores all hook files byte-identical including herdr entries and env" \
+  || bad "hooks rollback rc=$rc $(cat "$t/err")"
+
+# 6. Empty target set (AP_CONTENT_DST set with no hook target vars) skips hook step without refusing.
+rm -rf "$t/dst8"
+AP_CONTENT_DST=$t/dst8 AP_CONTENT_BACKUP_DIR=$t/bk7 inst install "$c9"; rc=$?
+{ [ "$rc" -eq 0 ] && ! grep -q 'hooks=' "$t/out"; } \
+  && ok "empty hook target set skips hook step without refusing" \
+  || bad "empty hook targets rc=$rc out=$(cat "$t/out") err=$(cat "$t/err")"
+
 [ "$fails" -eq 0 ] && echo "test-install-content: PASS" || { echo "test-install-content: $fails FAILED"; exit 1; }
