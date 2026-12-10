@@ -370,6 +370,19 @@ fn execute_request(
     store: Option<&str>,
     r: &Value,
 ) -> Result<(Value, u8), Failure> {
+    let role = caller_role(s);
+    request(s, store, r, &role, None)
+}
+
+/// Core of `ap merge request` (`specs/ap/merge.md` R2, R15), callable in-process with an explicit
+/// store role and optional request id (used by `ap unit run` with role `dispatch`).
+pub(crate) fn request(
+    s: &mut impl System,
+    store: Option<&str>,
+    r: &Value,
+    role: &str,
+    rid: Option<String>,
+) -> Result<(Value, u8), Failure> {
     let obj = r
         .as_object()
         .ok_or_else(|| error("invalid_input", "stdin"))?;
@@ -437,11 +450,10 @@ fn execute_request(
         ));
     }
 
-    let role = caller_role(s);
     let actor = Actor {
         agent: &agent,
         session: &session,
-        role: &role,
+        role,
     };
     let action = actions::RequestMerge {
         trunk: Id::new(&trunk_key),
@@ -456,7 +468,7 @@ fn execute_request(
         approved_by: None,
         approval_reason: None,
     };
-    let rid = new_rid(s, "mreq");
+    let rid = rid.unwrap_or_else(|| new_rid(s, "mreq"));
     let applied =
         store::apply_action(s, store, &actor.call(rid), &action).map_err(store_refusal)?;
     let merge_key = applied
