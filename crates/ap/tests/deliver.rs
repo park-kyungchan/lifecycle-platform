@@ -8664,8 +8664,9 @@ fn r75_local_git_config_and_replace_objects_cannot_change_merge_tree() {
     r75_git_ok(&repo, &["replace", &merge_commit, &base]);
 
     // Recording wrapper over Host to assert GIT_CONFIG_GLOBAL and GIT_CONFIG_SYSTEM on every call.
+    type EnvCall = (Vec<String>, Vec<(String, String)>);
     struct EnvCheck {
-        seen_envs: Vec<(Vec<String>, Vec<(String, String)>)>,
+        seen_envs: Vec<EnvCall>,
     }
     impl System for EnvCheck {
         fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
