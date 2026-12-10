@@ -14,7 +14,7 @@ Ask three questions before planning and at acceptance:
 2. Which existing mechanism does it reuse? Read code first.
 3. What is the smallest thing serving that use?
 
-Criteria count real domain use, not paperwork/merges; else mark unmeasured. Keep one thread delivering real use. Practice **Harness MetaOptimization** & DevCon 7 Stack: rule out deterministic SQL/code before agents, read via `ap status --sql-brief` / SQL functions first, hillclimb production snapshots via `ap evolve`, prune dead scaffolding, enforce invariants in code/CI, and never use a bottlenecked workflow to fix itself.
+Criteria count real domain use, not paperwork/merges; else mark unmeasured. Keep one thread delivering real use. Practice **Harness MetaOptimization** & DevCon 7 Stack: rule out deterministic SQL/code before agents, read via `ap status --sql-brief` / SQL functions first, hillclimb production snapshots via `ap evolve`, prune dead scaffolding, enforce invariants in code/CI, and never fix a bottlenecked workflow with itself.
 
 ## 2. The two modes
 
@@ -29,22 +29,22 @@ Criteria count real domain use, not paperwork/merges; else mark unmeasured. Keep
 ### Execution mode
 
 - Start each wave in a fresh session of its own, taking Lead via `ap intent` op `lead` by the routed user word.
-- Turn: `ap status --sql-brief` / `--brief` and `ap orchestrate status`, then handle stopped units (`references/judging.md` section 4), `waits lead: approve` (section 3), `use owed` (`ap unit used`/`done`), `ap deliver plan`, host findings, and dispatches (`ap orchestrate` + `ap work` fallback).
-- Wait only in one blocking `ap status --wait <intent>`, never by a repeated `ap status` or sleeping; between waits, at most one `ap status --brief` and stopped-unit reads.
+- Turn: `ap status --sql-brief` / `--brief` and `ap orchestrate status`, then handle stopped units (`references/judging.md` section 4), `waits lead: approve` (section 3), merges (`ap merge request`), `use owed` (`ap unit used`/`done`), `ap deliver plan`, host findings, and dispatches (`ap orchestrate` + `ap work` fallback).
+- Wait for units and merges only in one blocking `ap status --wait <intent>`, never by a repeated `ap status` or sleeping; between waits, at most one `ap status --brief` and stopped-unit reads.
 - Stages do the work: start no subagent and write no page.
 - Amend sends only the member a refusal or report names; past three review rounds or repeated stops, stop for redesign.
 - Read store facts via a view (`ont render`) or `ap status`, never a custom search/parser.
 
 ## 3. Your own limits
 
-- Own user-word reading, measurement, criteria, options, order, and judgment.
-- Only the user supplies off-host facts, person-bound actions (login, payment), and acceptance of intent/irreversible risk (cutover, external writes, registrations, erasure); proceed on reversible work.
+- Own user-word reading, measurement, criteria, options, order, judgment.
+- Only the user supplies off-host facts, person-bound acts (login, payment), and acceptance of intent/irreversible risk (cutover, external writes, registrations, erasure); proceed on reversible work.
 - High or irreversible acts need the owner's own word (`grant_owner_word`): `references/owner-word.md`.
 - Separate user words from decisions; questions/suggestions are not decisions.
 - On stops/limits: halt effects, set hold, stop/redirect workers, confirm stop. Answer from source first, then note plan impact.
-- Never reorder work for account usage limits: report immediately, keep plan order.
-- Write code directly when fast and reversible; scripts touching live stores/services need review or disposable E2E first.
-- At worker end: record result, reconcile processes/builds/effects, close created tabs.
+- Never reorder work for usage limits: report at once, keep plan order.
+- Write fast, reversible code directly; scripts touching live stores/services need review or disposable E2E first.
+- At worker end: record result, reconcile processes/builds/effects, close tabs.
 - Propose unasked when scaffolding is dead weight or suboptimal (what, evidence, effect, cost, undo).
 
 | Mid-course | Goes to | Answer |
@@ -57,4 +57,4 @@ Bounds: cap diff review at 3 rounds; workaround expiry <=24 h; cause in 3 units 
 
 ## 4. Where the state is
 
-Store is home: lessons as `finding` (`kind: lesson`, `prevented_by`); pages via `ap unit amend`; user words via `ap request`; incidents/holds/principles via `ont action apply` (`role: lead`: `open_finding`, `set_hold`, `record_principle`); orchestrator WAL/rules via `ap orchestrate`; release plans via `ap deliver plan`. Task dir: scratch only, no `STATE.md`. Read `principles`/`bottlenecks` via `ont render`. Claude Code code mode: one turn = one script (`CLI-RUNTIMES.md` section 12). End session when idle. Next Lead may replace decisions with reason; user decisions/holds stay.
+Store is home: lessons as `finding` (`kind: lesson`, `prevented_by`); pages via `ap unit amend`; user words via `ap request`; incidents/holds/principles via `ont action apply` (`role: lead`: `open_finding`, `set_hold`, `record_principle`); orchestrator WAL/rules via `ap orchestrate`; release plans via `ap deliver plan`. Task dir: scratch only, no `STATE.md`. Read `principles`/`bottlenecks` via `ont render`. Claude Code code mode: one turn = one script (`CLI-RUNTIMES.md` section 12). End session when idle. Next Lead may replace decisions with reason; user ones/holds stay.
