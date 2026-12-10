@@ -3655,14 +3655,12 @@ fn r13_an_agy_look_runs_under_limits_on_the_policys_account_and_resumes_in_its_h
     );
     let wrap = f.wraps.last().unwrap();
     assert_eq!(wrap[0], BWRAP, "{wrap:?}");
-    let words = [
-        "--tmpfs",
-        &f.p("ag"),
-        "--ro-bind",
-        &format!("{}/.gemini", f.p("ag")),
-    ]
-    .map(str::to_owned);
-    assert!(wrap.windows(4).any(|w| w == words), "{wrap:?}");
+    let words = ["--tmpfs", &f.p("ag"), "--bind", &home, &home].map(str::to_owned);
+    assert!(wrap.windows(5).any(|w| w == words), "{wrap:?}");
+    assert!(
+        !wrap.iter().any(|w| w == &format!("{}/.gemini", f.p("ag"))),
+        "{wrap:?}"
+    );
     assert!(
         !f.dir()
             .join("scratch")

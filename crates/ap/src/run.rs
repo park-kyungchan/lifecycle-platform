@@ -2102,16 +2102,24 @@ fn home_words(
     words
 }
 /// The `bwrap` words of the home of an `agy` launch (`specs/ap/run-limits.md` R5, R14): the account
-/// an empty directory, then its `.gemini` read-only (never binding any raw host `/root/.gemini`
-/// symlink target!), the launch's home writable (so no sibling home under `<account>/homes` is
-/// seen), the derived scoped token (without `refresh_token`) bound read-only over
-/// `<home>/.gemini/antigravity-cli/antigravity-oauth-token`, the host's `<passwd_home>/.agents/skills`
-/// bound read-only at `<home>/.gemini/config/skills` when present, and the account read-only.
+/// an empty directory, then `<account>/.gemini/AGENTS.md` and `<account>/.gemini/GEMINI.md`
+/// read-only when each is a regular file (a link followed; never binding `<account>/.gemini` as a
+/// whole or any raw host `/root/.gemini` symlink target), the launch's home writable (so no
+/// sibling home under `<account>/homes` is seen), the derived scoped token (without
+/// `refresh_token`) bound read-only over `<home>/.gemini/antigravity-cli/antigravity-oauth-token`,
+/// the host's `<passwd_home>/.agents/skills` bound read-only at `<home>/.gemini/config/skills`
+/// when present, and the account read-only.
 fn agy_home_words(account: &str, home: &Path, passwd_home: &str, derived: &str) -> Vec<String> {
     let gemini = Path::new(account).join(".gemini");
-    let (gemini_text, home_text) = (lossy(&gemini), lossy(home));
+    let home_text = lossy(home);
     let mut words = args(&["--tmpfs", account]);
-    words.extend(args(&["--ro-bind", &gemini_text, &gemini_text]));
+    for name in ["AGENTS.md", "GEMINI.md"] {
+        let md = gemini.join(name);
+        if std::fs::metadata(&md).is_ok_and(|m| m.is_file()) {
+            let md_text = lossy(&md);
+            words.extend(args(&["--ro-bind", &md_text, &md_text]));
+        }
+    }
     words.extend(args(&["--bind", &home_text, &home_text]));
     let token_dst = lossy(&home.join(".gemini").join(AGY_TOKEN));
     words.extend(args(&["--ro-bind", derived, &token_dst]));
@@ -3775,8 +3783,9 @@ fn attempt(
         bwrap.extend(args(&["--dev", "/dev", "--proc", "/proc"]));
         bwrap.extend(args(&["--ro-bind", "/proc/sys", "/proc/sys"]));
         match (&stage_home, q.runtime) {
-            // An `agy` stage sees of its account its `.gemini`, its own home, its derived token
-            // (no raw `/root/.gemini`, no `refresh_token`), and RO skills (R5, R14).
+            // An `agy` stage sees of its account's `.gemini` only `AGENTS.md` and `GEMINI.md`
+            // (when regular files), plus its own home, its derived token (no raw `/root/.gemini`,
+            // no `refresh_token`), and RO skills (R5, R14).
             (Some(home), Runtime::Agy) => {
                 if let Some(derived) = agy_sign.as_ref() {
                     bwrap.extend(agy_home_words(account, home, &limits.home, &derived.path));
