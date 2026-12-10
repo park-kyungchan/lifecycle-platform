@@ -2678,3 +2678,38 @@ zero carried rows and `35 36` exits 2 (`unknown_pair`).
 `ontology/rehearsal.sh` installs `work@35`, verifies `printf '{}' | ont fn sql_work_brief` and other `work` functions
 answer without `ONT_ROLE` (and under a stage role), and confirms `action apply` without a role is still refused
 `not_granted`. The last line of standard output of the rehearsal is `v35 ont-sql rehearsal: ok`.
+
+## Version 36: `carry_review` copies merge fields
+Version 35 remains pinned at
+`d08487c87080750432ff966c8b30237b05a2d45d:ontology/work.schema.json`,
+sha256 `7c59fb8de5f3aa9bb7ee8dadabf0a61a42c04e000ec86ea2df956cfe6431c342`.
+Version 36 changes one rule (`carry_review.rules[0].set`) and the version number (`36`); every value type, object type,
+link type, view, source, function, grant, and every other action type (as well as `carry_review`'s parameters and
+`submission_criteria`) reads as on version 35 in canonical JSON.
+
+1. **`carry_review`**: `rules[0].set` adds plain copies of five optional properties from `$review` alongside `model`,
+   `effort`, `prompt`, `prompt_sha256`, `repository`, `unit`, `report` and `report_sha256`:
+   `pull_request` (`$review.pull_request`), `family` (`$review.family`), `author_family` (`$review.author_family`),
+   `runtime` (`$review.runtime`) and `author_run` (`$review.author_run`).
+2. **Merge train compatibility and refusal behavior**: because the carried review now carries `pull_request`, `family`
+   and `author_family`, `ap merge request` finds it as the head's closed accepting packet review of the pull request,
+   and `request_merge`'s `review_not_accepting` and `review_same_family` criteria hold as they do for the review carried
+   (`specs/ap/merge.md` R2). When `$review` lacks any of the five copied properties, the engine refuses `carry_review`
+   with `rule_value_unavailable` (naming `parameter: "review"` and the missing `property`): `ap unit run` falls back to
+   a verifier round (`specs/ap/unit-run.md` R37), and `ap review start` returns `store_refused` (`specs/ap/review.md` R4).
+
+### What the store does not check
+- That `$review.family` and `$review.author_family` differ during `carry_review`: `carry_review` copies them verbatim,
+  and `request_merge`'s `review_same_family` enforces cross-family separation when a merge is requested.
+- That the unit's patch between the carried review's head and the new head is unchanged (`ap unit run` and
+  `ap review start` enforce patch byte-equivalence before applying `carry_review`).
+
+### The migration and the rehearsal
+Migration: none (`ont schema plan` from version 35 is non-breaking with 0 uncovered changes). `ontology/migrate` knows
+version 36 with an empty step (`HIGHEST = 36`, `36: empty_step`), so delivery migrating from 35 to 36 answers ok with
+zero carried rows and `36 37` exits 2 (`unknown_pair`).
+`ontology/rehearsal.sh` installs `work@36`, carries a complete accepting unit review via `carry_review`, verifies all
+five copied fields on `ont get`, confirms `request_merge` succeeds with the carried review (passing
+`review_not_accepting` and `review_same_family`), and verifies that omitting any one of the five fields on the source
+review refuses `carry_review` with `rule_value_unavailable`. The last line of standard output of the rehearsal is
+`v36 ont-sql rehearsal: ok`.

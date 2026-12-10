@@ -1,7 +1,7 @@
 {
  "format": "ontology-schema/v1",
  "domain": "work",
- "version": 35,
+ "version": 36,
  "namespace": {
   "instance": "vps://palantirkc",
   "account": "root"
@@ -9835,6 +9835,11 @@
       "unit": "$review.unit",
       "report": "$review.report",
       "report_sha256": "$review.report_sha256",
+      "pull_request": "$review.pull_request",
+      "family": "$review.family",
+      "author_family": "$review.author_family",
+      "runtime": "$review.runtime",
+      "author_run": "$review.author_run",
       "kind": "packet",
       "head": "$head",
       "status": "closed",

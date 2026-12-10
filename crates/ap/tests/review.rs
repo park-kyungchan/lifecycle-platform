@@ -1123,6 +1123,94 @@ fn carry_forward_uses_carry_review_action_when_prior_review_names_a_unit() {
     s.finish();
 }
 
+// spec: specs/ap/review.md#R4
+#[test]
+fn carry_forward_returns_store_refused_on_rule_value_unavailable() {
+    let repo = TempRepo::new("unit-refused");
+    let prompt_hash = hash(b"Review this head\n");
+    let report_hash = hash(VERDICT);
+
+    repo.git(&["checkout", "--quiet", "-b", "feat/u-refused"]);
+    repo.write("a.txt", "base a\nunit pr\n");
+    repo.git(&["add", "a.txt"]);
+    repo.git(&["commit", "--quiet", "-m", "unit change"]);
+    let h1 = repo.rev("HEAD");
+
+    repo.git(&["checkout", "--quiet", "main"]);
+    repo.write("b.txt", "base b\nother\n");
+    repo.git(&["add", "b.txt"]);
+    repo.git(&["commit", "--quiet", "-m", "main move"]);
+    let b1 = repo.rev("HEAD");
+    repo.set_origin("main", &b1);
+
+    repo.git(&["checkout", "--quiet", "feat/u-refused"]);
+    repo.git(&["merge", "--quiet", "--no-edit", "main"]);
+    let h2 = repo.rev("HEAD");
+
+    let unit_id = id("unit");
+    let prior = review_obj(
+        "rev-u-miss",
+        json!({
+            "status": "closed",
+            "kind": "packet",
+            "verdict": "accept",
+            "repository": "owner/repo",
+            "pull_request": 12,
+            "head": h1,
+            "model": "reviewer-model",
+            "effort": "high",
+            "prompt": PROMPT,
+            "prompt_sha256": prompt_hash,
+            "report": REPORT,
+            "report_sha256": report_hash,
+            "unit": unit_id,
+            "closed_at": "2026-12-09T08:00:00Z",
+        }),
+    );
+    let carry_req = format!(
+        "rv-carry-{}",
+        &hash(format!("rev-u-miss\n{h2}").as_bytes())[..40]
+    );
+    let mut carry_step = apply(
+        "carry_review",
+        carry_req,
+        json!({"review": prior["id"], "unit": unit_id, "head": h2}),
+    );
+    carry_step.success = false;
+    carry_step.bytes = serde_json::to_vec(&json!({
+        "status": "refused",
+        "code": "rule_value_unavailable",
+        "parameter": "review",
+        "property": "author_family",
+    }))
+    .unwrap();
+
+    // No `status_on` step: a refused `carry_review` posts no `lead-review` status.
+    let mut s = Hybrid::new(vec![
+        pr(&h2, "OPEN", "main"),
+        search_reviews(vec![prior]),
+        carry_step,
+    ]);
+    let req = json!({
+        "repository": "owner/repo",
+        "pull_request": 12,
+        "head": h2,
+        "base": b1,
+        "worktree": repo.path_str(),
+        "carry_forward": true,
+    });
+    let e = execute(&mut s, "start", &req).unwrap_err();
+    assert_eq!(
+        (e.code, e.field.as_str(), e.detail),
+        (
+            "store_refused",
+            "apply",
+            json!({"codes": ["rule_value_unavailable"]})
+        )
+    );
+    s.finish();
+}
+
 // spec: specs/ap/review.md#R2
 #[test]
 fn carry_forward_refuses_extra_non_merge_commit() {
