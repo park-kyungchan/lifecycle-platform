@@ -12852,9 +12852,6 @@ fn limits_r5_an_agy_stage_sees_its_home_and_the_logins_directory_of_its_account_
     let words = [
         "--tmpfs",
         &account,
-        "--ro-bind",
-        &gemini,
-        &gemini,
         "--bind",
         &home,
         &home,
@@ -12872,6 +12869,10 @@ fn limits_r5_an_agy_stage_sees_its_home_and_the_logins_directory_of_its_account_
         .windows(words.len())
         .position(|w| w == words)
         .expect("the home's words");
+    assert!(
+        !after.iter().any(|w| w == &gemini),
+        "whole account .gemini must not be bound: {after:?}"
+    );
     // Right after the words of `/dev`, `/proc` and `/proc/sys`; no bind of the account itself,
     // and NEVER binding the raw symlink target token path outside `<account>/.gemini`!
     assert_eq!(after[at - 3..at], ["--ro-bind", "/proc/sys", "/proc/sys"]);
@@ -12911,7 +12912,7 @@ fn limits_r5_an_agy_stage_sees_its_home_and_the_logins_directory_of_its_account_
     assert_eq!(var(&env, "HOME"), Some(home.as_str()));
     assert!(!Path::new(&format!("{home}.sign-in")).exists());
     assert!(f.auth.is_empty());
-    // A token whose link stays in `.gemini` adds no further bind.
+    // A token whose link stays in `.gemini` gets no `.gemini` bind and no bind of `/real`.
     let inside = f.t.join("g5/.gemini/antigravity-cli");
     std::fs::create_dir_all(&inside).unwrap();
     std::fs::write(f.t.join("g5/.gemini/real"), "x").unwrap();
@@ -12921,17 +12922,112 @@ fn limits_r5_an_agy_stage_sees_its_home_and_the_logins_directory_of_its_account_
     f.run(&r).unwrap();
     let after = f.after_unit(1);
     let g5 = f.p("g5");
-    let words = [
-        "--ro-bind",
-        &format!("{g5}/.gemini"),
-        &format!("{g5}/.gemini"),
-    ]
-    .map(str::to_owned);
-    assert!(after.windows(3).any(|w| w == words), "{after:?}");
+    let g5_gemini = format!("{g5}/.gemini");
+    assert!(
+        !after.iter().any(|w| w == &g5_gemini),
+        "g5/.gemini must not be bound: {after:?}"
+    );
+    assert!(
+        !after
+            .windows(3)
+            .any(|w| w[0] == "--ro-bind" && w[1].starts_with(&g5_gemini)),
+        "g5 has no AGENTS.md/GEMINI.md so nothing under g5/.gemini is bound: {after:?}"
+    );
     assert_eq!(
         after.iter().filter(|w| w.ends_with("/real")).count(),
         0,
         "{after:?}"
+    );
+}
+
+// spec: specs/ap/run-limits.md#R5
+#[test]
+fn r5_agy_limited_binds_only_agents_and_gemini_md_not_whole_gemini() {
+    let mut f = Fake::new();
+    f.agy_lines(&g_run("stage ok"));
+    let account = f.agy_home("g1");
+    let gemini_dir = f.t.join("g1/.gemini");
+    std::fs::write(gemini_dir.join("AGENTS.md"), "agents").unwrap();
+    std::fs::write(gemini_dir.join("GEMINI.md"), "gemini").unwrap();
+    std::fs::create_dir_all(gemini_dir.join("config")).unwrap();
+    std::fs::write(
+        gemini_dir.join("config/mcp_config.json"),
+        r#"{"mcpServers":{"secret":{"env":{"TOKEN":"x"}}}}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(gemini_dir.join("antigravity-cli/conversations")).unwrap();
+    std::fs::write(gemini_dir.join("antigravity-cli/conversations/x"), "other").unwrap();
+
+    let (v, status) = f.run(&f.agy_limited("r5-agy-1.md")).unwrap();
+    assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
+    let home = v["home"].as_str().unwrap().to_owned();
+    let scratch = f.p("scratch");
+    let agents_md = format!("{account}/.gemini/AGENTS.md");
+    let gemini_md = format!("{account}/.gemini/GEMINI.md");
+    let derived = format!("{home}.agy-token");
+    let token_dst = format!("{home}/.gemini/antigravity-cli/antigravity-oauth-token");
+    let after = f.after_unit(0);
+    let words = [
+        "--tmpfs",
+        &account,
+        "--ro-bind",
+        &agents_md,
+        &agents_md,
+        "--ro-bind",
+        &gemini_md,
+        &gemini_md,
+        "--bind",
+        &home,
+        &home,
+        "--ro-bind",
+        &derived,
+        &token_dst,
+        "--remount-ro",
+        &account,
+        "--bind",
+        &scratch,
+        &scratch,
+    ]
+    .map(str::to_owned);
+    assert!(
+        after.windows(words.len()).any(|w| w == words),
+        "expected AGENTS.md and GEMINI.md binds in agy home words: {after:?}"
+    );
+    let account_gemini = format!("{account}/.gemini");
+    let account_config = format!("{account}/.gemini/config");
+    let account_cli = format!("{account}/.gemini/antigravity-cli");
+    assert!(
+        !after.iter().any(|w| w == &account_gemini),
+        "whole <account>/.gemini must not appear: {after:?}"
+    );
+    assert!(
+        !after
+            .iter()
+            .any(|w| w.starts_with(&account_config) || w.starts_with(&account_cli)),
+        "account .gemini/config or .gemini/antigravity-cli must not appear: {after:?}"
+    );
+
+    // Regular file (link followed) check: symlink to regular file is bound; directory is skipped.
+    std::fs::remove_file(gemini_dir.join("AGENTS.md")).unwrap();
+    let target = f.t.join("linked-agents.md");
+    std::fs::write(&target, "linked").unwrap();
+    std::os::unix::fs::symlink(&target, gemini_dir.join("AGENTS.md")).unwrap();
+    std::fs::remove_file(gemini_dir.join("GEMINI.md")).unwrap();
+    std::fs::create_dir(gemini_dir.join("GEMINI.md")).unwrap();
+    let mut r2 = f.agy_limited("r5-agy-2.md");
+    r2["limits"]["scratch"] = json!(f.p("scratch2"));
+    let (v2, status2) = f.run(&r2).unwrap();
+    assert_eq!((status2, v2["state"].as_str()), (0, Some("ok")), "{v2}");
+    let after2 = f.after_unit(1);
+    assert!(
+        after2
+            .windows(3)
+            .any(|w| w == ["--ro-bind", &agents_md, &agents_md]),
+        "symlink to regular AGENTS.md must be bound: {after2:?}"
+    );
+    assert!(
+        !after2.iter().any(|w| w == &gemini_md),
+        "directory GEMINI.md must not be bound: {after2:?}"
     );
 }
 

@@ -1,7 +1,7 @@
 {
  "format": "ontology-schema/v1",
  "domain": "work",
- "version": 34,
+ "version": 36,
  "namespace": {
   "instance": "vps://palantirkc",
   "account": "root"
@@ -9835,6 +9835,11 @@
       "unit": "$review.unit",
       "report": "$review.report",
       "report_sha256": "$review.report_sha256",
+      "pull_request": "$review.pull_request",
+      "family": "$review.family",
+      "author_family": "$review.author_family",
+      "runtime": "$review.runtime",
+      "author_run": "$review.author_run",
       "kind": "packet",
       "head": "$head",
       "status": "closed",
@@ -15176,7 +15181,29 @@
     "unit"
    ],
    "actions": [],
-   "functions": []
+   "functions": [
+    "cost",
+    "flow",
+    "horizon",
+    "share",
+    "sql_check_host",
+    "sql_ci_flow",
+    "sql_cost_by_role",
+    "sql_merge_clearance",
+    "sql_merge_flow",
+    "sql_merge_queue",
+    "sql_open_sessions",
+    "sql_owner_words",
+    "sql_release_plans",
+    "sql_relevels",
+    "sql_route_model",
+    "sql_stop_disposition",
+    "sql_unit_trace",
+    "sql_units_owing_use",
+    "sql_waste",
+    "sql_work_brief",
+    "sql_write_set_overlap"
+   ]
   },
   {
    "principal": "agent",

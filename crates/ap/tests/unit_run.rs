@@ -1342,9 +1342,7 @@ impl F {
                     body["request_id"].as_str().unwrap(),
                 );
                 if failed.is_empty() {
-                    let mut c = json!({"kind": "packet", "head": p["head"], "status": "closed",
-                        "verdict": "accept", "started_at": now, "closed_at": now, "carried_from": p["review"]});
-                    for m in [
+                    let copied = [
                         "model",
                         "effort",
                         "prompt",
@@ -1353,7 +1351,28 @@ impl F {
                         "unit",
                         "report",
                         "report_sha256",
-                    ] {
+                        "pull_request",
+                        "family",
+                        "author_family",
+                        "runtime",
+                        "author_run",
+                    ];
+                    for m in copied {
+                        if r[m].is_null() {
+                            return reply(
+                                false,
+                                &json!({
+                                    "status": "refused",
+                                    "code": "rule_value_unavailable",
+                                    "parameter": "review",
+                                    "property": m,
+                                }),
+                            );
+                        }
+                    }
+                    let mut c = json!({"kind": "packet", "head": p["head"], "status": "closed",
+                        "verdict": "accept", "started_at": now, "closed_at": now, "carried_from": p["review"]});
+                    for m in copied {
                         c[m] = r[m].clone();
                     }
                     self.put("review", &key, c);
@@ -9174,4 +9193,91 @@ fn r55_start_unit_review_and_leftover_close_run_write_waste_fields() {
     );
     assert_eq!(last_start["parameters"]["runtime"], "claude");
     assert_eq!(last_start["parameters"]["family"], "anthropic");
+}
+
+// spec: specs/ap/unit-run.md#R37
+// spec: specs/ap/merge.md#R2
+#[test]
+fn r37_carry_copies_merge_fields() {
+    // 1. A carried accept copies pull_request, family, author_family, runtime and author_run from
+    //    the source review so `ap merge request` finds the carried review for the PR and lands the
+    //    unit through the merge train without a second verifier round.
+    let mut f = F::new();
+    f.policy(json!({"models": {"allowed": ["opus", "gpt-5"], "never": []}}));
+    f.set_unit(json!({
+        "implementer": {"runtime": "claude", "model": "opus", "effort": "high"},
+        "verifier": {"runtime": "claude", "model": "gpt-5", "effort": "xhigh"}
+    }));
+    f.train_queue = vec!["conflict", "ok"];
+    f.steps(&["implement", "acceptoutside"]);
+    let (a, status) = f.ok();
+    assert_eq!(
+        (
+            a["state"].as_str(),
+            a["rounds"].as_u64(),
+            a["updates"].as_u64(),
+            status
+        ),
+        (Some("merged"), Some(1), Some(1), 0),
+        "{a}"
+    );
+    assert_eq!(f.launches, 2, "no second verifier stage after carry");
+    assert_eq!(f.bodies("carry_review").len(), 1);
+    let packets = f.packets();
+    assert_eq!(packets.len(), 2);
+    let (orig_key, orig) = &packets[0];
+    let (carried_key, carried) = &packets[1];
+    assert_eq!(carried["carried_from"]["native_key"], *orig_key);
+    assert_eq!(carried["pull_request"], orig["pull_request"]);
+    assert_eq!(carried["pull_request"], 7);
+    assert_eq!(carried["family"], "openai");
+    assert_eq!(carried["author_family"], "anthropic");
+    assert_ne!(carried["family"], carried["author_family"]);
+    assert_eq!(carried["runtime"], "claude");
+    assert_eq!(carried["author_run"], orig["author_run"]);
+    assert_eq!(carried["author_run"]["object_type"], "run");
+    let mreqs = f.bodies("request_merge");
+    assert_eq!(mreqs.len(), 2, "{mreqs:?}");
+    assert_eq!(mreqs[1]["parameters"]["review"]["native_key"], *carried_key);
+    assert_eq!(mreqs[1]["parameters"]["pull_request"], 7);
+    assert_eq!(mreqs[1]["parameters"]["head"], a["head"]);
+
+    // 2. A source review lacking any of the five copied fields causes the store to refuse
+    //    `carry_review` with `rule_value_unavailable`, and the head goes to a verifier round.
+    for missing in [
+        "pull_request",
+        "family",
+        "author_family",
+        "runtime",
+        "author_run",
+    ] {
+        let mut f = F::new();
+        f.set_unit(json!({"class": "contract"}));
+        f.steps(&["implement", "acceptoutside", "accept"]);
+        let (first_ans, _) = f.ok();
+        assert_eq!(first_ans["waits_for"], "approve", "{missing}: {first_ans}");
+        let orig_key = f.packets()[0].0.clone();
+        f.objects
+            .get_mut(&k("review", &orig_key))
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove(missing);
+        f.set_unit(json!({"state": "running"}));
+        let (b, status) = f.ok();
+        assert_eq!(
+            (
+                b["state"].as_str(),
+                b["rounds"].as_u64(),
+                f.launches,
+                status
+            ),
+            (Some("accepted"), Some(2), 3, 0),
+            "{missing}: {b}"
+        );
+        assert_eq!(f.bodies("carry_review").len(), 1, "{missing}");
+        assert!(b.get("carried").is_none(), "{missing}: {b}");
+        assert!(f.update_files().is_empty(), "{missing}");
+        assert_eq!(f.bodies("start_unit_review").len(), 2, "{missing}");
+    }
 }
