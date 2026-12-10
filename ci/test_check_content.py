@@ -7,6 +7,7 @@ Each test copies what the check reads into a scratch directory, changes one file
 Run: python3 -I -B -m unittest discover -s ci -p 'test_check_content.py'
 """
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -21,6 +22,7 @@ READ_BY_THE_CHECK = (
     "crates/ap/README.md",
     "crates/ap/src/main.rs",
     "ci/check-content.py",
+    "ontology/work.schema.json",
 )
 TARGET = "runtime-references/NAMING.md"
 
@@ -489,6 +491,48 @@ class AgentsFile(Scratch, unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertNotIn("agents_path_missing@", out)
         self.assertEqual(out.count("agents paths: skipped"), 1, out)
+
+
+class OntologyUseSchemaLists(Scratch, unittest.TestCase):
+    """ONTOLOGY-USE.md section 2's view and function lists match ontology/work.schema.json."""
+
+    DOC = "runtime-references/ONTOLOGY-USE.md"
+
+    def write_doc(self, root, text):
+        path = root / "content" / self.DOC
+        path.write_text(text, encoding="utf-8")
+        sums = root / "content/SHA256SUMS"
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        sums.write_text("".join(f"{digest}  {self.DOC}\n" if l.endswith("  " + self.DOC) else l + "\n" for l in sums.read_text().splitlines()))
+
+    def test_a_function_or_view_added_to_the_schema_fails(self):
+        root = self.fixture()
+        schema_path = root / "ontology/work.schema.json"
+        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        schema["functions"]["sql_extra_fn"] = {"kind": "sql"}
+        schema_path.write_text(json.dumps(schema), encoding="utf-8")
+        code, out = run_check(root)
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"ontology_use_schema_mismatch@content/{self.DOC}:", out)
+
+    def test_a_view_removed_from_the_schema_fails(self):
+        root = self.fixture()
+        schema_path = root / "ontology/work.schema.json"
+        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        schema["views"].pop("merge_queue")
+        schema_path.write_text(json.dumps(schema), encoding="utf-8")
+        code, out = run_check(root)
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"ontology_use_schema_mismatch@content/{self.DOC}:", out)
+
+    def test_an_out_of_sync_list_in_ontology_use_fails(self):
+        root = self.fixture()
+        path = root / "content" / self.DOC
+        text = path.read_text(encoding="utf-8").replace(", `sql_write_set_overlap`.", ".", 1)
+        self.write_doc(root, text)
+        code, out = run_check(root)
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"ontology_use_schema_mismatch@content/{self.DOC}:", out)
 
 
 if __name__ == "__main__":
