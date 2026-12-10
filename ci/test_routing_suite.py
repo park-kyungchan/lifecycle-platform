@@ -972,7 +972,7 @@ def tool_use(tid, command):
     return {"type": "tool_use", "id": tid, "name": "Bash", "input": {"command": command, "description": "d"}}
 
 
-ROUTE_CMD = """echo '{"parameters":{"words":"where"}}' | ont fn route"""
+SQL_BRIEF_CMD = "ap status --sql-brief --text"
 
 
 class SampleRecord(unittest.TestCase):
@@ -985,17 +985,17 @@ class SampleRecord(unittest.TestCase):
 
     def test_fn_calls_count_each_tool_use_once_by_its_id_and_are_null_for_the_other_readers(self):
         w = self.w
-        stream = [[tool_use("t1", ROUTE_CMD)],
-                  [tool_use("t1", ROUTE_CMD), tool_use("t2", "ap status --brief nightly-backup")],  # t1 again
-                  [tool_use("t3", "ls /tmp"), {"type": "text", "text": "ont fn route"}],
-                  [tool_use("t4", "cd / && ap fn route < /dev/null"), tool_use("t5", "ap status --brief x | head")],
-                  [{"type": "tool_use", "name": "Bash", "input": {"command": ROUTE_CMD}}]]  # no id: not counted
+        stream = [[tool_use("t1", SQL_BRIEF_CMD)],
+                  [tool_use("t1", SQL_BRIEF_CMD), tool_use("t2", "ap status --brief nightly-backup")],  # t1 again
+                  [tool_use("t3", "ls /tmp"), {"type": "text", "text": "ap status --sql-brief"}],
+                  [tool_use("t4", "cd / && ap status --sql-brief < /dev/null"), tool_use("t5", "ap status --brief x | head")],
+                  [{"type": "tool_use", "name": "Bash", "input": {"command": SQL_BRIEF_CMD}}]]  # no id: not counted
         w.plan({"cli": {"c1": [{"answer": GOOD, "tool_use": stream}], "c2": [{"answer": GOOD}]}})
         for reader in ("claude-haiku", "claude-sonnet", "agy-hydrogen"):
             self.assertEqual(w.answers("--samples", "1", reader=reader)[0], 0, reader)
-        self.assertEqual(self.usage("c1")["fn_calls"], {"route": 2, "brief": 2})
-        self.assertEqual(self.usage("c1", reader="claude-sonnet")["fn_calls"], {"route": 2, "brief": 2})
-        self.assertEqual(self.usage("c2")["fn_calls"], {"route": 0, "brief": 0}, "a Claude reader that called none")
+        self.assertEqual(self.usage("c1")["fn_calls"], {"sql_brief": 2, "brief": 2})
+        self.assertEqual(self.usage("c1", reader="claude-sonnet")["fn_calls"], {"sql_brief": 2, "brief": 2})
+        self.assertEqual(self.usage("c2")["fn_calls"], {"sql_brief": 0, "brief": 0}, "a Claude reader that called none")
         for reader in ("agy-hydrogen",):
             for cid in ("c1", "c2"):
                 self.assertIsNone(self.usage(cid, reader=reader)["fn_calls"], reader)
@@ -1003,11 +1003,11 @@ class SampleRecord(unittest.TestCase):
     def test_fn_calls_read_the_stream_by_the_function(self):
         m = load_module()
         stream = "\n".join(json.dumps(e) for e in [
-            {"type": "assistant", "message": {"content": [tool_use("a", ROUTE_CMD)]}},
-            {"type": "assistant", "message": {"content": [tool_use("a", ROUTE_CMD)]}},
-            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "a", "content": "ont fn route"}]}},
+            {"type": "assistant", "message": {"content": [tool_use("a", SQL_BRIEF_CMD)]}},
+            {"type": "assistant", "message": {"content": [tool_use("a", SQL_BRIEF_CMD)]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "a", "content": "ap status --sql-brief"}]}},
             {"type": "assistant", "message": {"content": "ap status --brief"}}]) + "\nnot json\n"
-        self.assertEqual(m.fn_calls_of("claude-haiku", stream), {"route": 1, "brief": 0})
+        self.assertEqual(m.fn_calls_of("claude-haiku", stream), {"sql_brief": 1, "brief": 0})
         self.assertIsNone(m.fn_calls_of("agy-hydrogen", stream))
 
     def test_started_at_and_ended_at_are_utc_seconds_of_the_unit_that_started(self):
@@ -1057,8 +1057,9 @@ class SampleRecord(unittest.TestCase):
         prompt = w.cli_runs()[0]["argv"][-1]
         first, second, third = prompt.split("\n\n", 2)
         self.assertEqual(first, "You are an agent on this host. Your assignment: CASEID c1 SITUATION-SECRET-ONE")
-        for word in ("ont fn route", '{"parameters":{"words":"<what you look for>"}}', "ap status --brief <intent>"):
+        for word in ("ap status --sql-brief --text", "ap status --brief <intent>", "ont describe"):
             self.assertIn(word, second)
+        self.assertNotIn("ont fn route", prompt)
         self.assertTrue(third.startswith("Before you act, find the context"), third)
         self.assertEqual(second.count(". "), 0, "one sentence")
 
@@ -1074,16 +1075,16 @@ class ScoreMembers(unittest.TestCase):
         extra = {}
         for cid in table:
             for i in (1, 2, 3):
-                extra[(cid, i)] = {"fn_calls": {"route": 1 if i == 1 else 0, "brief": 0}, "usd": 0.25}
+                extra[(cid, i)] = {"fn_calls": {"sql_brief": 1 if i == 1 else 0, "brief": 0}, "usd": 0.25}
         extra[("c1", 3)] = {"fn_calls": None, "usd": None}  # no count, no cost: not in either figure
-        extra[("c2", 3)] = {"fn_calls": {"route": 0, "brief": 2}, "usd": 0.1}
+        extra[("c2", 3)] = {"fn_calls": {"sql_brief": 0, "brief": 2}, "usd": 0.1}
         fake_reader(w.out / "claude-sonnet", 3, table, extra=extra)
         fake_reader(w.out / "agy-hydrogen", 3, table)
         fake_reader(w.out / "claude-haiku", 3, {"c1": [GOOD, None, GOOD], "c2": [GOOD] * 3, "h1": [GOOD] * 3},
-                    extra={("c1", 1): {"fn_calls": {"route": 0, "brief": 0}, "usd": 1.234}})
+                    extra={("c1", 1): {"fn_calls": {"sql_brief": 0, "brief": 0}, "usd": 1.234}})
         # a sample that is not answered holds no figure of the score, whatever its record says
         (w.out / "claude-haiku" / "c1__s2.json").write_text(json.dumps(
-            {"answered": False, "usd": 50.0, "fn_calls": {"route": 3, "brief": 3}}))
+            {"answered": False, "usd": 50.0, "fn_calls": {"sql_brief": 3, "brief": 3}}))
         case_files(w, w.out)
         code, s, r = w.call("score", "--out", w.out, "--cases", w.host)
         self.assertEqual(code, 0, r.stdout)
@@ -1102,7 +1103,7 @@ class ScoreMembers(unittest.TestCase):
         w = self.w
         fake_reader(w.out / "claude-haiku", 3, {"c1": [GOOD] * 3, "c2": [GOOD] * 3, "h1": ["x"] * 3},
                     extra={(c, 1): {"started_at": "2026-11-20T10:00:00Z", "ended_at": "2026-11-20T10:01:00Z",
-                                    "usd": 0.5, "fn_calls": {"route": 1, "brief": 0}} for c in ("c1", "c2", "h1")})
+                                    "usd": 0.5, "fn_calls": {"sql_brief": 1, "brief": 0}} for c in ("c1", "c2", "h1")})
         case_files(w, w.out)
         self.assertEqual(w.call("score", "--out", w.out, "--cases", w.host)[0], 0)
         first = (w.out / "score.json").read_bytes()
@@ -1132,7 +1133,7 @@ class ScoreRecord(unittest.TestCase):
         self.w = w = World(self)
         w.ont_state({"tasks": [KEY, "other-task"]})
         ends = {(c, i): "2026-11-20T10:00:0%dZ" % i for c in ("c1", "c2", "h1") for i in (1, 2, 3)}
-        sonnet = {k: {"ended_at": e, "usd": 0.25, "fn_calls": {"route": 1, "brief": 0}} for k, e in ends.items()}
+        sonnet = {k: {"ended_at": e, "usd": 0.25, "fn_calls": {"sql_brief": 1, "brief": 0}} for k, e in ends.items()}
         fake_reader(w.out / "claude-sonnet", 3, {"c1": [GOOD, GOOD, "FACT-ALPHA one only"], "c2": [GOOD] * 3,
                                                   "h1": ["FACT-HOST", "x", "x"]}, extra=sonnet)
         fake_reader(w.out / "claude-haiku", 3, {"c1": [GOOD] * 3, "c2": [GOOD] * 3, "h1": ["x"] * 3},
