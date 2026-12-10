@@ -1832,11 +1832,11 @@ fn r19_a_word_matches_names_exact_first_and_at_most_twelve() {
         ),
         (Some("action"), Some("accept_unit"))
     );
-    // Schema 26 removed `close_unit`: the criterion of `accept_unit` and of `merge_unit` is left.
+    // Schema 34 added `head_not_reviewed` on `request_merge` beside `accept_unit` and `merge_unit`.
     let v = run(&mut f, &term("head_not_reviewed"));
     let m = v["matches"].as_array().unwrap();
     assert!(
-        m.len() == 2
+        m.len() == 3
             && m.iter()
                 .all(|x| x["kind"] == "criterion" && x["name"] == "head_not_reviewed")
     );
