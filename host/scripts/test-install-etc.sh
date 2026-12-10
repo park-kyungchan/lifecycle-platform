@@ -109,10 +109,11 @@ if [[ $# -eq 5 && $1 == deliver && $2 == accepts && $3 == --clone ]]; then
     exit 1
   fi
   rc=0
-  mt=$(GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null git -C "$dir" --no-replace-objects \
+  mt=$(GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 git -C "$dir" --no-replace-objects \
     -c merge.renames=true -c merge.renameLimit=0 -c diff.renameLimit=0 \
     -c merge.directoryRenames=false -c merge.renormalize=false \
     -c core.autocrlf=false -c diff.algorithm=myers \
+    -c merge.default=text -c core.attributesFile=/dev/null \
     merge-tree --write-tree "${p[1]}" "${p[2]}" 2>/dev/null) || rc=$?
   if [[ $rc -eq 0 ]]; then
     merged=${mt%%$'\n'*}

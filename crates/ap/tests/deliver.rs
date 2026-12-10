@@ -292,10 +292,19 @@ struct W {
     name: &'static str,
     /// Optional host policy file path returned by `System::policy_file` (for R60/R62 tests).
     policy: Option<PathBuf>,
-    /// Optional real Git directory whose `--no-replace-objects` calls run real `git` (R75 tests).
+    /// Optional real Git directory whose accept calls run real `git` (R75 tests).
     real_accept: BTreeMap<String, String>,
     /// Optional simulated unreadable commit for `accept::tree` (R75 decision 4 test).
     unreadable_accept: Option<String>,
+    /// Maps each temporary bare repo created by `accept.rs` to the clone (`state/r` or `state/ops`)
+    /// whose alternates it pointed to, so `xcalls()` can attribute calls after the temp dir drops.
+    temp_owner: BTreeMap<String, String>,
+    /// Optional scripted `(exit, stdout)` answers for `merge-base <first> <second>` in fake git
+    /// (R75 decision 4 tests).
+    merge_base_reply: BTreeMap<(String, String), (i32, String)>,
+    /// Optional scripted `(exit, stdout)` answers for `merge-tree --write-tree <first> <second>`
+    /// in fake git (R75 decision 4 tests).
+    merge_tree_reply: BTreeMap<(String, String), (i32, String)>,
 }
 
 #[derive(Clone)]
@@ -428,6 +437,9 @@ impl W {
             policy: None,
             real_accept: BTreeMap::new(),
             unreadable_accept: None,
+            temp_owner: BTreeMap::new(),
+            merge_base_reply: BTreeMap::new(),
+            merge_tree_reply: BTreeMap::new(),
         };
         w.lock = w.p("deliver.lock");
         for n in 1..=k {
@@ -699,6 +711,109 @@ impl W {
             sha(&content(commit, "skills/a/SKILL.md"))
         )
     }
+    fn reply(exit: i32, text: &str) -> Answer {
+        Ok(Reply {
+            success: exit == 0,
+            exit: Some(exit),
+            bytes: text.as_bytes().to_vec(),
+            stdout: text.as_bytes().to_vec(),
+        })
+    }
+    fn env_git(&mut self, a: &[String], body: &Value, ms: u64) -> Answer {
+        assert_eq!(a.first().map(String::as_str), Some("-i"), "{a:?}");
+        let git_pos = a
+            .iter()
+            .position(|x| x == "git")
+            .unwrap_or_else(|| panic!("expected git in env call: {a:?}"));
+        let mut git_dir: Option<String> = None;
+        let mut saw_path = false;
+        let mut saw_home = false;
+        let mut saw_global = false;
+        let mut saw_system = false;
+        let mut saw_nosystem = false;
+        let mut saw_attr_nosystem = false;
+        for kv in &a[1..git_pos] {
+            let (k, v) = kv
+                .split_once('=')
+                .unwrap_or_else(|| panic!("expected KEY=VAL in env call: {a:?}"));
+            match k {
+                "PATH" => saw_path = !v.is_empty(),
+                "HOME" => saw_home = !v.is_empty(),
+                "GIT_DIR" => git_dir = Some(v.to_owned()),
+                "GIT_CONFIG_GLOBAL" => saw_global = v == "/dev/null",
+                "GIT_CONFIG_SYSTEM" => saw_system = v == "/dev/null",
+                "GIT_CONFIG_NOSYSTEM" => saw_nosystem = v == "1",
+                "GIT_ATTR_NOSYSTEM" => saw_attr_nosystem = v == "1",
+                other => panic!("unexpected env var {other} in env call: {a:?}"),
+            }
+        }
+        assert!(
+            saw_path && saw_home && saw_global && saw_system && saw_nosystem && saw_attr_nosystem,
+            "missing required env isolation in {a:?}"
+        );
+        let git_args = &a[git_pos + 1..];
+        assert!(
+            git_args.len() >= 3 && git_args[0] == "-C" && git_args[2] == "--no-replace-objects",
+            "expected git -C <dir> --no-replace-objects in {a:?}"
+        );
+        let dir = &git_args[1];
+        if let Some(temp_dir) = git_dir {
+            assert_eq!(
+                dir, &temp_dir,
+                "R75 temp bare call must pass -C <temp>: {a:?}"
+            );
+            let temp = std::path::Path::new(&temp_dir);
+            assert!(temp.join("HEAD").is_file(), "missing HEAD in {temp_dir}");
+            assert!(temp.join("refs").is_dir(), "missing refs/ in {temp_dir}");
+            let cfg = std::fs::read_to_string(temp.join("config"))
+                .unwrap_or_else(|e| panic!("missing config in {temp_dir}: {e}"));
+            assert!(
+                cfg.contains("[core]")
+                    && cfg.contains("repositoryformatversion = 0")
+                    && cfg.contains("bare = true"),
+                "unexpected temp bare config: {cfg:?}"
+            );
+            let alt = std::fs::read_to_string(temp.join("objects/info/alternates"))
+                .unwrap_or_else(|e| panic!("missing alternates in {temp_dir}: {e}"))
+                .trim()
+                .to_owned();
+            assert!(
+                std::path::Path::new(&alt).is_absolute(),
+                "alternates must be absolute: {alt:?}"
+            );
+            let alt_canon = std::fs::canonicalize(&alt).unwrap_or_else(|_| PathBuf::from(&alt));
+            for (fake_clone, real_dir) in &self.real_accept {
+                let real_obj = PathBuf::from(real_dir).join(".git/objects");
+                let real_canon = std::fs::canonicalize(&real_obj).unwrap_or(real_obj);
+                if alt_canon == real_canon {
+                    self.temp_owner.insert(temp_dir, fake_clone.clone());
+                    return Host.call("/usr/bin/env", a, body, ms);
+                }
+            }
+            let clone = self.p(&format!("state/{}", self.name));
+            let xclone = self.p("state/ops");
+            let owner = if alt == format!("{xclone}/.git/objects") {
+                xclone
+            } else if alt == format!("{clone}/.git/objects") {
+                clone
+            } else {
+                panic!("unexpected alternates {alt:?} in {a:?}");
+            };
+            self.temp_owner.insert(temp_dir, owner.clone());
+            let mut rewritten = git_args.to_vec();
+            rewritten[1] = owner;
+            return self.git(&rewritten, ms);
+        }
+        if let Some(real_dir) = self.real_accept.get(dir).cloned() {
+            if git_args[3..] == ["rev-parse", "--git-path", "objects"] {
+                return Self::text(true, &format!("{real_dir}/.git/objects\n"));
+            }
+            let mut rewritten = a.to_vec();
+            rewritten[git_pos + 2] = real_dir;
+            return Host.call("/usr/bin/env", &rewritten, body, ms);
+        }
+        self.git(git_args, ms)
+    }
     fn git(&mut self, a: &[String], ms: u64) -> Answer {
         if a[0] == "--no-optional-locks" {
             return self.checkout(a, ms);
@@ -709,24 +824,6 @@ impl W {
             assert_eq!(a.len(), 3);
             assert_eq!(a[1], "--quiet");
             return Self::text(real_git(a), "");
-        }
-        if a.len() >= 3
-            && a[0] == "-C"
-            && a[2] == "--no-replace-objects"
-            && let Some(real_dir) = self.real_accept.get(&a[1]).cloned()
-        {
-            let mut real_args = a.to_vec();
-            real_args[1] = real_dir;
-            return Host.call_env(
-                "git",
-                &real_args,
-                &Value::Null,
-                ms,
-                &[
-                    ("GIT_CONFIG_GLOBAL", "/dev/null"),
-                    ("GIT_CONFIG_SYSTEM", "/dev/null"),
-                ],
-            );
         }
         if a[..2] == ["-C", xclone.as_str()] {
             return self.xgit(a);
@@ -870,6 +967,13 @@ impl W {
                     None => Self::text(false, ""),
                 }
             }
+            ["--no-replace-objects", "rev-parse", "--git-path", "objects"] => {
+                if self.lost {
+                    Self::text(false, "")
+                } else {
+                    Self::text(true, &format!("{clone}/.git/objects\n"))
+                }
+            }
             ["--no-replace-objects", "rev-parse", own, second] => {
                 let commit = own.strip_suffix("^{tree}").unwrap();
                 let c = self.chain.iter().find(|c| c.id == commit).unwrap();
@@ -879,8 +983,44 @@ impl W {
                     None => Self::text(false, ""),
                 }
             }
-            ["--no-replace-objects", "merge-base", first, _second] => {
-                Self::text(true, &format!("{first}\n"))
+            ["--no-replace-objects", "merge-base", first, second] => {
+                if let Some((exit, out)) = self
+                    .merge_base_reply
+                    .get(&((*first).to_owned(), (*second).to_owned()))
+                {
+                    Self::reply(*exit, out)
+                } else {
+                    Self::text(true, &format!("{first}\n"))
+                }
+            }
+            ["--no-replace-objects", ..] if rest.contains(&"merge-tree") => {
+                for setting in [
+                    "merge.renames=true",
+                    "merge.renameLimit=0",
+                    "diff.renameLimit=0",
+                    "merge.directoryRenames=false",
+                    "merge.renormalize=false",
+                    "core.autocrlf=false",
+                    "diff.algorithm=myers",
+                    "merge.default=text",
+                    "core.attributesFile=/dev/null",
+                ] {
+                    assert!(
+                        rest.windows(2).any(|w| w[0] == "-c" && w[1] == setting),
+                        "missing -c {setting} in {rest:?}"
+                    );
+                }
+                let mt = rest.iter().position(|w| *w == "merge-tree").unwrap();
+                assert_eq!(rest.get(mt + 1), Some(&"--write-tree"), "{rest:?}");
+                let (first, second) = (rest[mt + 2], rest[mt + 3]);
+                if let Some((exit, out)) = self
+                    .merge_tree_reply
+                    .get(&(first.to_owned(), second.to_owned()))
+                {
+                    Self::reply(*exit, out)
+                } else {
+                    panic!("unexpected merge-tree call without scripted reply: {a:?}");
+                }
             }
             ["rev-parse", own, second] => {
                 let commit = own.strip_suffix("^{tree}").unwrap();
@@ -1108,6 +1248,7 @@ impl System for W {
             };
         }
         match program {
+            "/usr/bin/env" => self.env_git(a, body, ms),
             "git" => self.git(a, ms),
             "ont" => self.store(a, body),
             "df" => {
@@ -3448,6 +3589,50 @@ fn d10_exact_calls_of_an_install() {
         a.extend(args(words));
         ("git".to_owned(), a, Value::Null)
     };
+    let path_env = w
+        .environment()
+        .into_iter()
+        .rev()
+        .find(|(k, v)| k == "PATH" && !v.is_empty())
+        .map_or_else(
+            || "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_owned(),
+            |(_, v)| v,
+        );
+    let env_clone = |words: &[&str]| {
+        let mut a = vec![
+            "-i".to_owned(),
+            format!("PATH={path_env}"),
+            "HOME=/nonexistent".to_owned(),
+            "GIT_CONFIG_GLOBAL=/dev/null".to_owned(),
+            "GIT_CONFIG_SYSTEM=/dev/null".to_owned(),
+            "GIT_CONFIG_NOSYSTEM=1".to_owned(),
+            "GIT_ATTR_NOSYSTEM=1".to_owned(),
+            "git".to_owned(),
+            "-C".to_owned(),
+            clone.clone(),
+            "--no-replace-objects".to_owned(),
+        ];
+        a.extend(args(words));
+        ("/usr/bin/env".to_owned(), a, Value::Null)
+    };
+    let env_temp = |words: &[&str]| {
+        let mut a = vec![
+            "-i".to_owned(),
+            format!("PATH={path_env}"),
+            "HOME=/nonexistent".to_owned(),
+            "GIT_DIR=<temp>".to_owned(),
+            "GIT_CONFIG_GLOBAL=/dev/null".to_owned(),
+            "GIT_CONFIG_SYSTEM=/dev/null".to_owned(),
+            "GIT_CONFIG_NOSYSTEM=1".to_owned(),
+            "GIT_ATTR_NOSYSTEM=1".to_owned(),
+            "git".to_owned(),
+            "-C".to_owned(),
+            "<temp>".to_owned(),
+            "--no-replace-objects".to_owned(),
+        ];
+        a.extend(args(words));
+        ("/usr/bin/env".to_owned(), a, Value::Null)
+    };
     let eq = |k: &str, v: Value| json!({"eq": [k, v]});
     let search = |kind: &str, all: Vec<Value>| {
         (
@@ -3532,37 +3717,35 @@ fn d10_exact_calls_of_an_install() {
             "--parents",
             &format!("{from}..{tip}"),
         ]),
-        git(&[
-            "--no-replace-objects",
+        env_clone(&[
             "rev-list",
             "--parents",
             "-n",
             "1",
             &format!("{}^{{commit}}", c(1)),
         ]),
-        git(&[
-            "--no-replace-objects",
+        env_clone(&[
             "rev-parse",
             &format!("{}^{{tree}}", c(1)),
             &format!("{}^{{tree}}", h(1)),
         ]),
-        git(&["--no-replace-objects", "merge-base", &c(0), &h(1)]),
+        env_clone(&["rev-parse", "--git-path", "objects"]),
+        env_temp(&["merge-base", &c(0), &h(1)]),
         review(1),
-        git(&[
-            "--no-replace-objects",
+        env_clone(&[
             "rev-list",
             "--parents",
             "-n",
             "1",
             &format!("{tip}^{{commit}}"),
         ]),
-        git(&[
-            "--no-replace-objects",
+        env_clone(&[
             "rev-parse",
             &format!("{tip}^{{tree}}"),
             &format!("{}^{{tree}}", h(2)),
         ]),
-        git(&["--no-replace-objects", "merge-base", &c(1), &h(2)]),
+        env_clone(&["rev-parse", "--git-path", "objects"]),
+        env_temp(&["merge-base", &c(1), &h(2)]),
         review(2),
         (
             "df".to_owned(),
@@ -3604,8 +3787,38 @@ fn d10_exact_calls_of_an_install() {
         ),
         index,
     ];
-    assert_eq!(w.calls.len(), want.len(), "{:#?}", w.calls);
-    for (n, (got, want)) in w.calls.iter().zip(&want).enumerate() {
+    let got_calls: Vec<(String, Vec<String>, Value)> = w
+        .calls
+        .iter()
+        .map(|(p, a, b)| {
+            if p == "/usr/bin/env"
+                && let Some(temp) = a
+                    .iter()
+                    .find_map(|x| x.strip_prefix("GIT_DIR="))
+                    .map(str::to_owned)
+            {
+                let norm = a
+                    .iter()
+                    .map(|x| {
+                        if let Some(d) = x.strip_prefix("GIT_DIR=")
+                            && d == temp
+                        {
+                            "GIT_DIR=<temp>".to_owned()
+                        } else if x == &temp {
+                            "<temp>".to_owned()
+                        } else {
+                            x.clone()
+                        }
+                    })
+                    .collect();
+                (p.clone(), norm, b.clone())
+            } else {
+                (p.clone(), a.clone(), b.clone())
+            }
+        })
+        .collect();
+    assert_eq!(got_calls.len(), want.len(), "{got_calls:#?}");
+    for (n, (got, want)) in got_calls.iter().zip(&want).enumerate() {
         assert_eq!(got, want, "call {n}");
     }
 }
@@ -6110,6 +6323,15 @@ impl W {
         self.calls
             .iter()
             .filter_map(|(p, a, _)| {
+                if p == "/usr/bin/env"
+                    && let Some(git_pos) = a.iter().position(|x| x == "git")
+                    && a.get(git_pos + 1).map(String::as_str) == Some("-C")
+                    && let Some(dir) = a.get(git_pos + 2)
+                    && (dir == &xclone
+                        || self.temp_owner.get(dir).map(String::as_str) == Some(xclone.as_str()))
+                {
+                    return Some(a[git_pos + 3..].join(" "));
+                }
                 if p == "git" && a.first().is_some_and(|x| x == "init") && a[2] == xclone {
                     return Some("init".to_owned());
                 }
@@ -6178,6 +6400,9 @@ impl W {
                     }
                     None => Self::text(false, ""),
                 }
+            }
+            ["--no-replace-objects", "rev-parse", "--git-path", "objects"] => {
+                Self::text(true, &format!("{}/.git/objects\n", self.xclone()))
             }
             ["--no-replace-objects", "rev-parse", own, _] => {
                 let commit = own.strip_suffix("^{tree}").unwrap();
@@ -6413,12 +6638,14 @@ fn x_a_moved_tip_that_is_accepted_is_installed() {
                 xc(1),
                 xh(1)
             ),
+            "--no-replace-objects rev-parse --git-path objects".into(),
             format!("--no-replace-objects merge-base {} {}", xc(0), xh(1)),
             format!("--no-replace-objects rev-list --parents -n 1 {tip}^{{commit}}"),
             format!(
                 "--no-replace-objects rev-parse {tip}^{{tree}} {}^{{tree}}",
                 xh(2)
             ),
+            "--no-replace-objects rev-parse --git-path objects".into(),
             format!("--no-replace-objects merge-base {} {}", xc(1), xh(2)),
             format!("checkout --quiet --force --detach {tip}"),
             format!("etc-check {tip}"),
@@ -6488,6 +6715,7 @@ fn x_a_new_clone_judges_the_tip_alone() {
                 "--no-replace-objects rev-parse {tip}^{{tree}} {}^{{tree}}",
                 xh(2)
             ),
+            "--no-replace-objects rev-parse --git-path objects".into(),
             format!("--no-replace-objects merge-base {} {}", xc(1), xh(2)),
         ]
     );
@@ -8615,23 +8843,24 @@ fn r75_local_git_config_and_replace_objects_cannot_change_merge_tree() {
     r75_git_ok(&repo, &["commit", "-q", "-am", "edit f0 on main"]);
     let main_tip = r75_git_ok(&repo, &["rev-parse", "HEAD"]);
 
-    // Build the clean machine merge with the pinned merge-tree before poisoning local config.
-    let pinned_tree = match ap::accept::merge_tree(&mut Host, &repo, &main_tip, &pr) {
-        ap::accept::MergeTree::Tree(t) => t,
-        other => panic!("expected clean merge_tree, got {other:?}"),
-    };
-    let merge_commit = r75_git_ok(
+    // Build the clean machine merge in the clone before poisoning local config; verify
+    // `accept::merge_tree` computes the same tree id without writing into the clone's objects.
+    r75_git_ok(
         &repo,
         &[
-            "commit-tree",
-            &pinned_tree,
-            "-p",
-            &main_tip,
-            "-p",
-            &pr,
+            "merge",
+            "-q",
+            "--no-ff",
             "-m",
             "Merge pull request #1 from o/rename-pr",
+            "rename-pr",
         ],
+    );
+    let merge_commit = r75_git_ok(&repo, &["rev-parse", "HEAD"]);
+    let merge_tree_id = r75_git_ok(&repo, &["rev-parse", &format!("{merge_commit}^{{tree}}")]);
+    assert_eq!(
+        ap::accept::merge_tree(&mut Host, &repo, &main_tip, &pr),
+        ap::accept::MergeTree::Tree(merge_tree_id)
     );
 
     // Poison local clone configuration with every conflicting setting.
@@ -8650,59 +8879,79 @@ fn r75_local_git_config_and_replace_objects_cannot_change_merge_tree() {
     // Add a replace ref for `merge_commit` pointing at `base` to prove `--no-replace-objects`.
     r75_git_ok(&repo, &["replace", &merge_commit, &base]);
 
-    // Recording wrapper over Host to assert GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM,
-    // `--no-replace-objects`, and all 7 pinned `-c` flags on `merge-tree`.
-    type EnvCall = (Vec<String>, Vec<(String, String)>);
+    // Recording wrapper over Host to assert `/usr/bin/env -i`, `GIT_DIR=<temp>`, `-C <temp>`,
+    // `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_SYSTEM=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`,
+    // `GIT_ATTR_NOSYSTEM=1`, `--no-replace-objects`, all 9 pinned `-c` flags on `merge-tree`,
+    // and cleanup of the temporary bare repository on return.
     struct EnvCheck {
-        seen_envs: Vec<EnvCall>,
+        seen_calls: Vec<(String, Vec<String>)>,
+        temp_dirs: Vec<String>,
     }
     impl System for EnvCheck {
         fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+            self.seen_calls.push((program.to_owned(), args.to_vec()));
+            if let Some(dir) = args.iter().find_map(|a| a.strip_prefix("GIT_DIR="))
+                && !self.temp_dirs.iter().any(|d| d == dir)
+            {
+                self.temp_dirs.push(dir.to_owned());
+            }
             Host.call(program, args, input, ms)
         }
-        fn call_env(
-            &mut self,
-            program: &str,
-            args: &[String],
-            input: &Value,
-            ms: u64,
-            env: &[(&str, &str)],
-        ) -> Answer {
-            self.seen_envs.push((
-                args.to_vec(),
-                env.iter()
-                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-                    .collect(),
-            ));
-            Host.call_env(program, args, input, ms, env)
-        }
     }
-    let mut env_check = EnvCheck { seen_envs: vec![] };
+    let mut env_check = EnvCheck {
+        seen_calls: vec![],
+        temp_dirs: vec![],
+    };
     assert_eq!(
         ap::accept::tree(&mut env_check, &repo, &merge_commit),
         ap::accept::Tree::MachineMerge
     );
-    assert!(env_check.seen_envs.len() >= 4, "{:?}", env_check.seen_envs);
-    for (argv, env) in &env_check.seen_envs {
+    assert!(
+        env_check.seen_calls.len() >= 5,
+        "{:?}",
+        env_check.seen_calls
+    );
+    assert_eq!(env_check.temp_dirs.len(), 1, "{:?}", env_check.temp_dirs);
+    for dir in &env_check.temp_dirs {
+        assert!(
+            !std::path::Path::new(dir).exists(),
+            "temporary bare repo was not removed: {dir}"
+        );
+    }
+    for (program, argv) in &env_check.seen_calls {
+        assert_eq!(program, "/usr/bin/env", "{argv:?}");
+        assert_eq!(argv.first().map(String::as_str), Some("-i"), "{argv:?}");
         assert!(
             argv.iter().any(|a| a == "--no-replace-objects"),
             "missing --no-replace-objects in {argv:?}"
         );
-        assert!(
-            env.contains(&("GIT_CONFIG_GLOBAL".into(), "/dev/null".into())),
-            "missing GIT_CONFIG_GLOBAL in {env:?}"
-        );
-        assert!(
-            env.contains(&("GIT_CONFIG_SYSTEM".into(), "/dev/null".into())),
-            "missing GIT_CONFIG_SYSTEM in {env:?}"
-        );
+        for required in [
+            "GIT_CONFIG_GLOBAL=/dev/null",
+            "GIT_CONFIG_SYSTEM=/dev/null",
+            "GIT_CONFIG_NOSYSTEM=1",
+            "GIT_ATTR_NOSYSTEM=1",
+        ] {
+            assert!(
+                argv.iter().any(|a| a == required),
+                "missing {required} in {argv:?}"
+            );
+        }
     }
     let mt_argv = env_check
-        .seen_envs
+        .seen_calls
         .iter()
-        .find(|(argv, _)| argv.iter().any(|a| a == "merge-tree"))
-        .map(|(argv, _)| argv)
+        .find(|(_, argv)| argv.iter().any(|a| a == "merge-tree"))
+        .map(|(_, argv)| argv)
         .expect("expected a merge-tree call");
+    let temp = &env_check.temp_dirs[0];
+    assert!(
+        mt_argv.iter().any(|a| a == &format!("GIT_DIR={temp}")),
+        "missing GIT_DIR=<temp> in {mt_argv:?}"
+    );
+    assert!(
+        mt_argv.windows(2).any(|w| w[0] == "-C" && w[1] == *temp),
+        "missing -C <temp> in {mt_argv:?}"
+    );
     for setting in [
         "merge.renames=true",
         "merge.renameLimit=0",
@@ -8711,11 +8960,294 @@ fn r75_local_git_config_and_replace_objects_cannot_change_merge_tree() {
         "merge.renormalize=false",
         "core.autocrlf=false",
         "diff.algorithm=myers",
+        "merge.default=text",
+        "core.attributesFile=/dev/null",
     ] {
         assert!(
             mt_argv.windows(2).any(|w| w[0] == "-c" && w[1] == setting),
             "missing -c {setting} in {mt_argv:?}"
         );
+    }
+}
+
+/// Recursively lists every path under `<repo>/.git/objects` (relative, sorted), to prove
+/// `accept::tree` never writes into the caller clone's object directory.
+fn r75_list_objects(repo: &str) -> Vec<String> {
+    fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            out.push(rel);
+            if path.is_dir() {
+                walk(root, &path, out);
+            }
+        }
+    }
+    let root = PathBuf::from(repo).join(".git/objects");
+    let mut out = vec![];
+    walk(&root, &root, &mut out);
+    out.sort();
+    out
+}
+
+// spec: specs/ap/deliver.md#R75
+#[test]
+fn r75_decision7_isolation_temp_bare_repo_and_positive_control() {
+    // Repository of look 2: base `seq 1 30`; main edits lines 1 and 30; side edits line 15;
+    // side2 edits line 30; M1 = `git merge --no-ff side` (clean machine merge); M2 = conflicting
+    // merge of side2 resolved by hand to the union result (line 30 -> `X\nB`).
+    let w = W::new();
+    let repo = w.p("r75-look2");
+    std::fs::create_dir_all(&repo).unwrap();
+    r75_git_ok(&repo, &["init", "-q", "-b", "main"]);
+    let base_lines: Vec<String> = (1..=30).map(|i| i.to_string()).collect();
+    let write_lines = |lines: &[String]| {
+        let mut s = lines.join("\n");
+        s.push('\n');
+        std::fs::write(format!("{repo}/f.txt"), s).unwrap();
+    };
+    write_lines(&base_lines);
+    r75_git_ok(&repo, &["add", "-A"]);
+    r75_git_ok(&repo, &["commit", "-q", "-m", "base"]);
+    let base = r75_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+    // `side`: edits line 15.
+    r75_git_ok(&repo, &["checkout", "-q", "-b", "side", &base]);
+    let mut side_lines = base_lines.clone();
+    side_lines[14] = "SIDE".into();
+    write_lines(&side_lines);
+    r75_git_ok(&repo, &["commit", "-q", "-am", "side"]);
+
+    // `side2`: edits line 30 to B.
+    r75_git_ok(&repo, &["checkout", "-q", "-b", "side2", &base]);
+    let mut side2_lines = base_lines.clone();
+    side2_lines[29] = "B".into();
+    write_lines(&side2_lines);
+    r75_git_ok(&repo, &["commit", "-q", "-am", "side2"]);
+    let side2 = r75_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+    // `main`: edits lines 1 (A) and 30 (X), then M1 = clean merge of `side`.
+    r75_git_ok(&repo, &["checkout", "-q", "main"]);
+    let mut main_lines = base_lines.clone();
+    main_lines[0] = "A".into();
+    main_lines[29] = "X".into();
+    write_lines(&main_lines);
+    r75_git_ok(&repo, &["commit", "-q", "-am", "main"]);
+    r75_git_ok(&repo, &["merge", "-q", "--no-ff", "-m", "M1", "side"]);
+    let m1 = r75_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+    // M2: conflicting merge of `side2` onto `M1`, resolved by hand to the union result (`X\nB`).
+    let conflict_out = r75_git(&repo, &["merge", "-q", "--no-ff", "side2"]);
+    assert!(!conflict_out.status.success(), "expected conflict on M2");
+    let mut m2_lines = base_lines.clone();
+    m2_lines[0] = "A".into();
+    m2_lines[14] = "SIDE".into();
+    m2_lines[29] = "X\nB".into();
+    write_lines(&m2_lines);
+    r75_git_ok(&repo, &["add", "f.txt"]);
+    r75_git_ok(&repo, &["commit", "-q", "-m", "M2 resolved by hand"]);
+    let m2 = r75_git_ok(&repo, &["rev-parse", "HEAD"]);
+    let m2_tree = r75_git_ok(&repo, &["rev-parse", &format!("{m2}^{{tree}}")]);
+
+    let union_attrs = w.p("union.attrs");
+    std::fs::write(&union_attrs, "* merge=union\n").unwrap();
+
+    // Positive control: outside `accept.rs`, passing `* merge=union` via `core.attributesFile`
+    // (or `merge.default=union`) makes `git merge-tree --write-tree` exit 0 with M2's exact tree,
+    // proving the setup leaks when not isolated.
+    for extra in [
+        vec![
+            "-c".to_owned(),
+            format!("core.attributesFile={union_attrs}"),
+        ],
+        vec!["-c".to_owned(), "merge.default=union".to_owned()],
+    ] {
+        let mut cmd = marked("git");
+        cmd.arg("-C")
+            .arg(&repo)
+            .args(&extra)
+            .args(["merge-tree", "--write-tree", &m1, &side2]);
+        let out = output_locked(&mut cmd).unwrap();
+        assert!(
+            out.status.success(),
+            "positive control {extra:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let got_tree = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+        assert_eq!(
+            got_tree, m2_tree,
+            "positive control {extra:?} should reproduce M2's union tree"
+        );
+    }
+
+    // Wrapper recording every temp bare repo created by `accept::tree` to verify cleanup.
+    struct TempRecorder {
+        temps: Vec<String>,
+    }
+    impl System for TempRecorder {
+        fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+            if let Some(dir) = args.iter().find_map(|a| a.strip_prefix("GIT_DIR="))
+                && !self.temps.iter().any(|d| d == dir)
+            {
+                self.temps.push(dir.to_owned());
+            }
+            Host.call(program, args, input, ms)
+        }
+    }
+    let assert_m1_m2 = |label: &str| {
+        let before = r75_list_objects(&repo);
+        let mut rec = TempRecorder { temps: vec![] };
+        assert_eq!(
+            ap::accept::tree(&mut rec, &repo, &m1),
+            ap::accept::Tree::MachineMerge,
+            "{label}: M1"
+        );
+        assert_eq!(
+            ap::accept::tree(&mut rec, &repo, &m2),
+            ap::accept::Tree::Differs,
+            "{label}: M2"
+        );
+        assert_eq!(rec.temps.len(), 2, "{label}: expected 2 temp repos");
+        for dir in &rec.temps {
+            assert!(
+                !std::path::Path::new(dir).exists(),
+                "{label}: temp bare repo leaked: {dir}"
+            );
+        }
+        assert_eq!(
+            r75_list_objects(&repo),
+            before,
+            "{label}: clone object directory changed"
+        );
+    };
+
+    // 1. Clean clone.
+    assert_m1_m2("clean");
+
+    // 2. Local config: merge.default=union (plus merge.text.driver=true).
+    r75_git_ok(&repo, &["config", "merge.default", "union"]);
+    r75_git_ok(&repo, &["config", "merge.text.driver", "true"]);
+    assert_m1_m2("local merge.default=union + merge.text.driver=true");
+    r75_git_ok(&repo, &["config", "--unset", "merge.text.driver"]);
+
+    // 3. Local config: merge.default=binary.
+    r75_git_ok(&repo, &["config", "merge.default", "binary"]);
+    assert_m1_m2("local merge.default=binary");
+    r75_git_ok(&repo, &["config", "--unset", "merge.default"]);
+
+    // 4. Local config: core.attributesFile -> `* merge=union`.
+    r75_git_ok(&repo, &["config", "core.attributesFile", &union_attrs]);
+    assert_m1_m2("local core.attributesFile=* merge=union");
+    r75_git_ok(&repo, &["config", "--unset", "core.attributesFile"]);
+
+    // 5. `.git/info/attributes` holding `* merge=binary`, then `* merge=union`.
+    let info_attrs = format!("{repo}/.git/info/attributes");
+    std::fs::write(&info_attrs, "* merge=binary\n").unwrap();
+    assert_m1_m2("info/attributes=* merge=binary");
+    std::fs::write(&info_attrs, "* merge=union\n").unwrap();
+    assert_m1_m2("info/attributes=* merge=union");
+    std::fs::remove_file(&info_attrs).unwrap();
+
+    // 6. Call made from INSIDE the clone's working tree holding `.gitattributes` of
+    // `* merge=union`, with poisoned caller `GIT_*` environment variables.
+    std::fs::write(format!("{repo}/.gitattributes"), "* merge=union\n").unwrap();
+    let before = r75_list_objects(&repo);
+    for (commit, want_tree, want_exit) in [(&m2, "differs", 1), (&m1, "machine_merge", 0)] {
+        let mut cmd = marked(env!("CARGO_BIN_EXE_ap"));
+        cmd.current_dir(&repo)
+            .args(["deliver", "accepts", "--clone", &repo, commit])
+            .env("GIT_DIR", "/nonexistent/poison-git-dir")
+            .env("GIT_WORK_TREE", &repo)
+            .env("GIT_CONFIG_PARAMETERS", "'merge.default=union'")
+            .env("GIT_CONFIG_GLOBAL", &union_attrs)
+            .env("GIT_ATTR_NOSYSTEM", "0");
+        let out = output_locked(&mut cmd).unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(want_exit),
+            "cwd-inside-repo {commit}: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v, json!({"commit": commit, "tree": want_tree}));
+    }
+    assert_eq!(
+        r75_list_objects(&repo),
+        before,
+        "cwd-inside-repo: clone object directory changed"
+    );
+}
+
+// spec: specs/ap/deliver.md#R75
+#[test]
+fn r75_fake_git_decision4_exits_1_and_128() {
+    // 1. `merge-base` exit 1 (no output: unrelated histories) -> Differs (accepts exit 1,
+    //    `ap deliver` records `tree_differs`).
+    let mut w = W::new();
+    let clone = w.p("state/r");
+    w.merge_base_reply.insert((c(0), h(1)), (1, String::new()));
+    assert_eq!(
+        ap::accept::tree(&mut w, &clone, &c(1)),
+        ap::accept::Tree::Differs
+    );
+    assert_eq!(
+        accepts_request(&mut w, &clone, &c(1)),
+        (json!({"commit": c(1), "tree": "differs"}), 1)
+    );
+    not_accepted(&mut w, &c(1), "tree_differs");
+
+    // 2. `merge-base` exit 128 (missing object) -> Unreadable (accepts exit 2,
+    //    `ap deliver` records `tree_differs`).
+    let mut w = W::new();
+    let clone = w.p("state/r");
+    w.merge_base_reply
+        .insert((c(0), h(1)), (128, String::new()));
+    assert_eq!(
+        ap::accept::tree(&mut w, &clone, &c(1)),
+        ap::accept::Tree::Unreadable
+    );
+    assert_eq!(
+        accepts_request(&mut w, &clone, &c(1)),
+        (json!({"commit": c(1), "tree": "unreadable"}), 2)
+    );
+    not_accepted(&mut w, &c(1), "tree_differs");
+
+    // 3. `merge-base` returns an older base commit -> `merge-tree` runs:
+    //    - exit 1 (conflict) -> Differs (exit 1, deliver `tree_differs`)
+    //    - exit 128 (missing object) -> Unreadable (exit 2, deliver `tree_differs`)
+    //    - exit 0 matching `c(1)`'s tree -> MachineMerge (exit 0)
+    let older_base = other();
+    for (mt_exit, mt_out, want_tree, want_accepts_exit) in [
+        (1, String::new(), ap::accept::Tree::Differs, 1u8),
+        (128, String::new(), ap::accept::Tree::Unreadable, 2u8),
+        (
+            0,
+            format!("{}\n", tree(1)),
+            ap::accept::Tree::MachineMerge,
+            0u8,
+        ),
+    ] {
+        let mut w = W::new();
+        let clone = w.p("state/r");
+        w.merge_base_reply
+            .insert((c(0), h(1)), (0, format!("{older_base}\n")));
+        w.merge_tree_reply.insert((c(0), h(1)), (mt_exit, mt_out));
+        assert_eq!(ap::accept::tree(&mut w, &clone, &c(1)), want_tree);
+        assert_eq!(
+            accepts_request(&mut w, &clone, &c(1)),
+            (
+                json!({"commit": c(1), "tree": want_tree.as_str()}),
+                want_accepts_exit
+            )
+        );
+        if want_tree != ap::accept::Tree::MachineMerge {
+            not_accepted(&mut w, &c(1), "tree_differs");
+        }
     }
 }
 
