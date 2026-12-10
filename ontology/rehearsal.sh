@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fast ont-sql v35 schema rehearsal for ontology/work.schema.json.
+# Fast ont-sql v36 schema rehearsal for ontology/work.schema.json.
 # Usage: bash ontology/rehearsal.sh /path/to/ont
 set -euo pipefail
 [[ $# == 1 ]] || { echo 'usage: rehearsal.sh /path/to/ont' >&2; exit 2; }
@@ -75,7 +75,7 @@ def created(res, kind):
     return next(e["id"] for e in res["edits"] if e["id"]["object_type"] == kind and e["change"] == "initial")
 
 
-# 1. Seed roles.json from deploy/roles.json and install work@35 into the fresh ont-sql store.
+# 1. Seed roles.json from deploy/roles.json and install work@36 into the fresh ont-sql store.
 all_roles = sorted(json.loads(ROLES_SRC.read_text(encoding="utf-8"))["principals"]["uid:0"])
 principals = {"uid:0": all_roles}
 if os.geteuid() != 0:
@@ -84,12 +84,12 @@ if os.geteuid() != 0:
 (STORE / "roles.json").chmod(0o644)
 
 schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
-assert schema["version"] == 35, schema["version"]
+assert schema["version"] == 36, schema["version"]
 inst = ok(["schema", "install", str(SCHEMA)])
-assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 35 and (STORE / "work.sqlite").is_file(), inst
+assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 36 and (STORE / "work.sqlite").is_file(), inst
 
 desc = ok(["describe"])
-assert desc["schema"]["work"]["version"] == 35
+assert desc["schema"]["work"]["version"] == 36
 assert len(desc["result"]["object_types"]) == len(schema["object_types"])
 assert len(desc["result"]["action_types"]) == len(schema["action_types"])
 
@@ -397,5 +397,81 @@ if os.geteuid() == 0:
     refused(["action", "apply", "--client", "rehearsal"], "not_granted", now=tick(),
             body={"action_type": "record_request", "request_id": "req-roleless", "agent": "rehearsal", "session": "rehearsal-x", "parameters": req_p})
 
-print("v35 ont-sql rehearsal: ok")
+# 12. work@36 additions: carry_review copies pull_request, family, author_family, runtime and author_run,
+#     passes request_merge, and refuses rule_value_unavailable when any of the five fields is absent.
+carry_req = created(apply("record_request", "req-carry", dict(req_p, words="Carry fields unit.")), "request")
+u_carry = oid("unit", "u-carry")
+apply("add_unit", "unit-carry-add", {"unit": u_carry, "lane": "small", "class": "plain", "origin": carry_req,
+                                     "objective": "Verify carry_review copies merge fields.",
+                                     "repository": "owner/repo", "write_set": ["src/**"],
+                                     "acceptance": [{"check": "./check", "kind": "invariant"}],
+                                     "implementer": tier, "verifier": tier})
+apply("ready_unit", "unit-carry-ready", {"unit": u_carry})
+apply("start_unit", "unit-carry-start", {"unit": u_carry}, role="dispatch")
+carry_author_run = created(apply("start_run", "carry-author-run-start",
+                                 {"unit": u_carry, "role": "implementer", "runtime": "claude",
+                                  "model": "fixture-model", "effort": "high"}, role="dispatch"), "run")
+apply("close_run", "carry-author-run-close", {"run": carry_author_run, "state": "ok"}, role="dispatch")
+carry_h1, carry_h2 = "5" * 40, "6" * 40
+apply("record_head", "carry-head-1", {"unit": u_carry, "head": carry_h1, "pull_request": 77,
+                                      "writers": ["rehearsal-writer"]}, role="dispatch")
+carry_rev_full = created(apply("start_unit_review", "carry-rev-full", {
+    "kind": "packet", "repository": "owner/repo", "pull_request": 77, "head": carry_h1,
+    "model": "fixture-model", "effort": "high", "prompt": "/tmp/pc.md", "prompt_sha256": "d" * 64,
+    "unit": u_carry, "round": 1, "runtime": "codex", "family": "openai",
+    "author_run": carry_author_run, "author_family": "anthropic",
+}, role="dispatch"), "review")
+apply("close_unit_review", "carry-rev-full-close", {
+    "review": carry_rev_full, "verdict": "accept", "report": "/tmp/rc.md", "report_sha256": "e" * 64,
+    "session": "rehearsal-reviewer", "unit": u_carry,
+}, role="dispatch")
+carried_rev = created(apply("carry_review", "carry-apply-full", {
+    "review": carry_rev_full, "unit": u_carry, "head": carry_h2,
+}, role="dispatch"), "review")
+carried_obs = ok(["get"], body={"id": carried_rev})["result"]["objects"][0]["observations"][-1]["fields"]
+carried_vals = {k: v.get("value") for k, v in carried_obs.items()}
+assert carried_vals["pull_request"] == 77, carried_vals
+assert carried_vals["family"] == "openai", carried_vals
+assert carried_vals["author_family"] == "anthropic", carried_vals
+assert carried_vals["runtime"] == "codex", carried_vals
+assert carried_vals["author_run"] == carry_author_run, carried_vals
+assert carried_vals["carried_from"] == carry_rev_full, carried_vals
+assert carried_vals["head"] == carry_h2 and carried_vals["verdict"] == "accept", carried_vals
+
+# The carried review passes request_merge (review_not_accepting and review_same_family).
+apply("record_head", "carry-head-2", {"unit": u_carry, "head": carry_h2, "pull_request": 77,
+                                      "writers": ["rehearsal-writer"]}, role="dispatch")
+apply("accept_unit", "carry-accept-2", {"unit": u_carry, "head": carry_h2}, role="dispatch")
+carry_merge = created(apply("request_merge", "carry-mreq", {
+    "trunk": trunk_id, "repository": "owner/repo", "pull_request": 77, "head": carry_h2,
+    "review": carried_rev, "unit": u_carry, "head_branch": "feat/carry",
+    "requested_by": "rehearsal-dispatch",
+}, role="dispatch"), "merge")
+assert carry_merge["object_type"] == "merge", carry_merge
+
+# Omitting any one of the five copied fields causes the engine to refuse carry_review with rule_value_unavailable.
+for idx, missing in enumerate(["pull_request", "family", "author_family", "runtime", "author_run"]):
+    start_p = {
+        "kind": "packet", "repository": "owner/repo", "pull_request": 77, "head": carry_h1,
+        "model": "fixture-model", "effort": "high", "prompt": f"/tmp/pm-{idx}.md", "prompt_sha256": "d" * 64,
+        "unit": u_carry, "round": idx + 2, "runtime": "codex", "family": "openai",
+        "author_run": carry_author_run, "author_family": "anthropic",
+    }
+    del start_p[missing]
+    rev_missing = created(apply("start_unit_review", f"carry-rev-miss-{idx}", start_p, role="dispatch"), "review")
+    apply("close_unit_review", f"carry-rev-miss-close-{idx}", {
+        "review": rev_missing, "verdict": "accept", "report": f"/tmp/rm-{idx}.md", "report_sha256": "e" * 64,
+        "session": "rehearsal-reviewer", "unit": u_carry,
+    }, role="dispatch")
+    rc_miss, out_miss = ont_raw(["action", "apply", "--client", "rehearsal"], now=tick(), body={
+        "action_type": "carry_review", "request_id": f"carry-miss-{idx}", "agent": "rehearsal",
+        "session": "rehearsal-dispatch", "role": "dispatch",
+        "parameters": {"review": rev_missing, "unit": u_carry, "head": carry_h2},
+    })
+    assert rc_miss == 2 and out_miss.get("status") == "refused", (missing, rc_miss, out_miss)
+    got_code = out_miss.get("code") or (out_miss.get("result") or {}).get("code")
+    got_prop = out_miss.get("property") or (out_miss.get("result") or {}).get("property")
+    assert got_code == "rule_value_unavailable" and got_prop == missing, (missing, out_miss)
+
+print("v36 ont-sql rehearsal: ok")
 PY
