@@ -1,0 +1,12 @@
+{
+  "no_test": [
+    "docs/**",
+    "content/**",
+    "specs/**",
+    "README.md"
+  ],
+  "no_test_exclude": [
+    "specs/ap/roles.md",
+    "specs/evals/questions.md"
+  ]
+}
