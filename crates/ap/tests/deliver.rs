@@ -8647,23 +8647,11 @@ fn r75_local_git_config_and_replace_objects_cannot_change_merge_tree() {
         r75_git_ok(&repo, &["config", k, v]);
     }
 
-    // Confirm unpinned `git merge-tree --write-tree` fails under this local config (proving our
-    // pinned flags actually override local config).
-    let unpinned = r75_git(&repo, &["merge-tree", "--write-tree", &main_tip, &pr]);
-    assert!(
-        !unpinned.status.success()
-            || String::from_utf8_lossy(&unpinned.stdout)
-                .lines()
-                .next()
-                .map(str::trim)
-                != Some(pinned_tree.as_str()),
-        "local config did not perturb unpinned merge-tree"
-    );
-
     // Add a replace ref for `merge_commit` pointing at `base` to prove `--no-replace-objects`.
     r75_git_ok(&repo, &["replace", &merge_commit, &base]);
 
-    // Recording wrapper over Host to assert GIT_CONFIG_GLOBAL and GIT_CONFIG_SYSTEM on every call.
+    // Recording wrapper over Host to assert GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM,
+    // `--no-replace-objects`, and all 7 pinned `-c` flags on `merge-tree`.
     type EnvCall = (Vec<String>, Vec<(String, String)>);
     struct EnvCheck {
         seen_envs: Vec<EnvCall>,
@@ -8707,6 +8695,26 @@ fn r75_local_git_config_and_replace_objects_cannot_change_merge_tree() {
         assert!(
             env.contains(&("GIT_CONFIG_SYSTEM".into(), "/dev/null".into())),
             "missing GIT_CONFIG_SYSTEM in {env:?}"
+        );
+    }
+    let mt_argv = env_check
+        .seen_envs
+        .iter()
+        .find(|(argv, _)| argv.iter().any(|a| a == "merge-tree"))
+        .map(|(argv, _)| argv)
+        .expect("expected a merge-tree call");
+    for setting in [
+        "merge.renames=true",
+        "merge.renameLimit=0",
+        "diff.renameLimit=0",
+        "merge.directoryRenames=false",
+        "merge.renormalize=false",
+        "core.autocrlf=false",
+        "diff.algorithm=myers",
+    ] {
+        assert!(
+            mt_argv.windows(2).any(|w| w[0] == "-c" && w[1] == setting),
+            "missing -c {setting} in {mt_argv:?}"
         );
     }
 }
