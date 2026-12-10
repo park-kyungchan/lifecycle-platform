@@ -617,6 +617,14 @@ pub fn text(v: &Value) -> String {
     }
     out
 }
+/// The actor of a hook apply: `agent` `hook`, `session`, claiming `lead`.
+fn hook_actor(session: &str) -> Actor<'_> {
+    Actor {
+        agent: "hook",
+        session,
+        role: "lead",
+    }
+}
 /// The reading the hook stores: no agent has read the message yet.
 const HOOK_READING: &str =
     "Recorded by the hook of the CLI; kind and reading are not yet an agent's.";
@@ -992,11 +1000,7 @@ fn prompt_recorded(
         "hook-{}",
         &digest(format!("{session}\n{at}").as_bytes())[..40]
     );
-    let actor = Actor {
-        agent: "hook",
-        session,
-        role: "lead",
-    };
+    let actor = hook_actor(session);
     let failed = |f: Failure| store::code(&f);
     let applied =
         store::record_request(s, store, &actor, format!("{rid}-record"), p).map_err(failed)?;
@@ -1221,11 +1225,7 @@ fn upgrade_unverified_hook_records(
             o.0.clone(),
         )
     });
-    let actor = Actor {
-        agent: "hook",
-        session,
-        role: "lead",
-    };
+    let actor = hook_actor(session);
     for (old_key, f) in unverified {
         let (Some(words), Some(said_at), Some(topic), Some(kind)) = (
             f["words"].as_str().filter(|w| !w.is_empty()),
