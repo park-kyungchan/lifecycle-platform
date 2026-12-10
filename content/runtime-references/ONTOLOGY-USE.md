@@ -19,7 +19,7 @@ set -o pipefail
 ap status --sql-brief # pre-turn SQL packet
 ap status --brief # open intents here
 ap status --text # all open work/waits
-ONT_ROLE=lead ont fn <name> <<< '{}' # work domain
+ont fn <name> <<< '{}' # work domain (role-less)
 ONT_ROLE=academy ont fn <name> <<< '{}' # academy_memory
 printf '%s\n' '{"view":"intents_open"}' | ont render
 ap status --brief "$KEY" # one intent
@@ -65,7 +65,7 @@ Fix `code`, `field`, `rule`, `hint`; never retry refused calls unchanged.
 | Uncertain end / `after` | Retry exact body + `request_id` |
 | `request_id_reused` | New body needs new `request_id` |
 | `not_granted`, `role_not_admitted` | Missing/unlisted `role` |
-| `role_in_environment` | Unset `ONT_ROLE=lead` before `ap` writes (`ONT_ROLE` is for `ont fn`) |
+| `role_in_environment` | Unset `ONT_ROLE` before `ap` writes (work `ont fn` needs none; only non-work e.g. `academy` does) |
 | `not_the_lead` | Session != `lead_session` |
 | `invalid_parameter` / `submission_criteria` | Fix invalid field or `failed` criterion |
 | `revision_conflict` | Key exists/concurrent update — re-read or pick new key |

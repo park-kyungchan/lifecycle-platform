@@ -41,16 +41,24 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
 #[test]
 fn grants_hold_the_roles_of_the_table() {
     let s = schema();
-    assert_eq!(s["version"], 34);
+    assert_eq!(s["version"], 35);
     let grants = s["grants"].as_array().unwrap();
     assert_eq!(grants.len(), 12);
-    // The grant without a role: the reads and derivations of all kept OTs, no actions or functions.
+    // The grant without a role: the reads and derivations of all kept OTs, no actions, and every work function.
+    let functions = sorted(
+        s["functions"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect(),
+    );
     let base = &grants[0];
     assert!(base.get("role").is_none());
     assert_eq!(base["principal"], "agent");
     assert_eq!(base["scope"], json!({}));
     assert_eq!(base["actions"], json!([]));
-    assert_eq!(base["functions"], json!([]));
+    assert_eq!(strings(&base["functions"]), functions);
     let read = base["read"].clone();
     assert!(!strings(&read).is_empty() && !strings(&base["derive"]).is_empty());
     let table: Vec<&str> = ["lead", "dispatch", "deliver", "watch", "measure", "train"]
@@ -90,16 +98,9 @@ fn grants_hold_the_roles_of_the_table() {
             .cloned()
             .collect(),
     );
-    let functions = sorted(
-        s["functions"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect(),
-    );
     assert_eq!(strings(&held["lead"]["actions"]), types);
     assert_eq!(strings(&held["lead"]["functions"]), functions);
+    assert_eq!(base["functions"], held["lead"]["functions"]);
     for gate in [
         "approve_unit",
         "complete_unit",

@@ -2646,3 +2646,35 @@ zero carried rows and `34 35` exits 2 (`unknown_pair`).
 `ontology/rehearsal.sh` installs `work@34`, declares a trunk, requests, starts, permits, closes (`landed`) and marks
 installed one merge, checks `merge_queue`, `sql_merge_queue`, `sql_merge_flow`, `sql_ci_flow`, `sql_write_set_overlap`
 and `sql_waste` with `run_kind`. The last line of standard output of the rehearsal is `v34 ont-sql rehearsal: ok`.
+
+## Version 35: role-less work functions
+Version 34 remains pinned at
+`118f7e09c7d0d04b1cc7c3f487f643bfcd67f978:ontology/work.schema.json`,
+sha256 `323c8371ee4e88023131766ab8fda79b689f17360d0d80ecc78281839d6bf070`.
+Version 35 grants every function of the `work` domain that `lead` holds on the role-less grant `grants[0]` so callers
+can invoke `work`-domain functions without setting `ONT_ROLE`. Every value type, object type, link type, action type,
+view, source, function and role-named grant reads as on version 34 in canonical JSON; only `version` (`35`) and
+`grants[0].functions` change.
+
+1. **Grants**: `grants[0]` (principal `agent`, no `role`, `scope` `{}`, `actions` `[]`) gains all 21 sorted functions
+   of the `work` domain (`cost`, `flow`, `horizon`, `share`, `sql_check_host`, `sql_ci_flow`, `sql_cost_by_role`,
+   `sql_merge_clearance`, `sql_merge_flow`, `sql_merge_queue`, `sql_open_sessions`, `sql_owner_words`,
+   `sql_release_plans`, `sql_relevels`, `sql_route_model`, `sql_stop_disposition`, `sql_unit_trace`,
+   `sql_units_owing_use`, `sql_waste`, `sql_work_brief`, `sql_write_set_overlap`, `specs/ap/roles.md` R1).
+2. **Scope and boundaries**: SQL functions continue checking their view reads against the applying grants (engine
+   `fn.md` R40), and `grants[0]` already holds `read` on every `work` object type, so no new data becomes readable.
+   Because a grant without `role` applies to every call (`action.md` R114, `schema-language.md` R29), stage roles
+   inherit these read-only function grants too (intended; stages still apply no actions and remain isolated by their
+   view and door). The `academy_memory` domain is unchanged and stays role-checked (`ONT_ROLE=academy`).
+
+### What the store does not check
+- Role isolation among root callers: `grants[0]` covers read-only `work` functions only; actions remain role-checked
+  against `deploy/roles.json`, and `academy_memory` keeps its own schema grants.
+
+### The migration and the rehearsal
+Migration: none (`ont schema plan` from version 34 is non-breaking with 0 uncovered changes). `ontology/migrate` knows
+version 35 with an empty step (`HIGHEST = 35`, `35: empty_step`), so delivery migrating from 34 to 35 answers ok with
+zero carried rows and `35 36` exits 2 (`unknown_pair`).
+`ontology/rehearsal.sh` installs `work@35`, verifies `printf '{}' | ont fn sql_work_brief` and other `work` functions
+answer without `ONT_ROLE` (and under a stage role), and confirms `action apply` without a role is still refused
+`not_granted`. The last line of standard output of the rehearsal is `v35 ont-sql rehearsal: ok`.

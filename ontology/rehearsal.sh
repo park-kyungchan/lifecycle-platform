@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fast ont-sql v34 schema rehearsal for ontology/work.schema.json.
+# Fast ont-sql v35 schema rehearsal for ontology/work.schema.json.
 # Usage: bash ontology/rehearsal.sh /path/to/ont
 set -euo pipefail
 [[ $# == 1 ]] || { echo 'usage: rehearsal.sh /path/to/ont' >&2; exit 2; }
@@ -75,7 +75,7 @@ def created(res, kind):
     return next(e["id"] for e in res["edits"] if e["id"]["object_type"] == kind and e["change"] == "initial")
 
 
-# 1. Seed roles.json from deploy/roles.json and install work@34 into the fresh ont-sql store.
+# 1. Seed roles.json from deploy/roles.json and install work@35 into the fresh ont-sql store.
 all_roles = sorted(json.loads(ROLES_SRC.read_text(encoding="utf-8"))["principals"]["uid:0"])
 principals = {"uid:0": all_roles}
 if os.geteuid() != 0:
@@ -84,12 +84,12 @@ if os.geteuid() != 0:
 (STORE / "roles.json").chmod(0o644)
 
 schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
-assert schema["version"] == 34, schema["version"]
+assert schema["version"] == 35, schema["version"]
 inst = ok(["schema", "install", str(SCHEMA)])
-assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 34 and (STORE / "work.sqlite").is_file(), inst
+assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 35 and (STORE / "work.sqlite").is_file(), inst
 
 desc = ok(["describe"])
-assert desc["schema"]["work"]["version"] == 34
+assert desc["schema"]["work"]["version"] == 35
 assert len(desc["result"]["object_types"]) == len(schema["object_types"])
 assert len(desc["result"]["action_types"]) == len(schema["action_types"])
 
@@ -381,5 +381,21 @@ assert {"count": 1, "key": "github", "measure": "checks_by_host", "seconds": 100
 overlap_fn = fn("sql_write_set_overlap", {}, "watch")
 assert overlap_fn == [], overlap_fn
 
-print("v34 ont-sql rehearsal: ok")
+# 11. work@35 additions: role-less work functions via grants[0], actions still require a role.
+rc_brief, out_brief = ont_raw(["fn", "sql_work_brief"], body={}, role_env=None)
+assert rc_brief == 0 and out_brief.get("function") == "sql_work_brief", (rc_brief, out_brief)
+brief_roleless = out_brief["answer"]
+assert len(brief_roleless) == 1 and brief_roleless[0]["intent_key"] == "rehearsal-v30" and brief_roleless[0]["units_owing_use"] == 0, brief_roleless
+
+cost_roleless = fn("sql_cost_by_role", {}, None)
+assert cost_roleless == [{"role": "implementer", "runs": 1, "usd": "2.500000", "messages": 0}], cost_roleless
+refused(["fn", "cost"], "invalid_parameter", body={}, role_env=None)
+brief_stage = fn("sql_work_brief", {}, "implementer")
+assert brief_stage == brief_roleless, brief_stage
+
+if os.geteuid() == 0:
+    refused(["action", "apply", "--client", "rehearsal"], "not_granted", now=tick(),
+            body={"action_type": "record_request", "request_id": "req-roleless", "agent": "rehearsal", "session": "rehearsal-x", "parameters": req_p})
+
+print("v35 ont-sql rehearsal: ok")
 PY
