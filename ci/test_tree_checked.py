@@ -381,7 +381,7 @@ class WorkflowTextTest(unittest.TestCase):
         rust_text = "\n".join(rust)
         self.assertIn("    name: rust", rust)
         self.assertIn("    needs: [python, lint, test, engine]", rust)
-        self.assertIn("    if: always()", rust)
+        self.assertIn("    if: always() && github.event.pull_request.draft == false", rust)
         for job in ("python", "lint", "test", "engine"):
             self.assertIn(f"{job.upper()}_RESULT: ${{{{ needs.{job}.result }}}}", rust_text)
             self.assertIn(f'[ "${job.upper()}_RESULT" = success ]', rust_text)

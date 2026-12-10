@@ -196,13 +196,18 @@ class CiEngineJob(unittest.TestCase):
         for name, lines in self.jobs.items():
             with self.subTest(job=name):
                 ifs = [x for x in lines if x.startswith("    if:")]
-                self.assertEqual([x for x in ifs if x != "    if: always()"], [])
+                expected_if = (
+                    "    if: always() && github.event.pull_request.draft == false"
+                    if name == "rust"
+                    else "    if: github.event.pull_request.draft == false"
+                )
+                self.assertEqual(ifs, [expected_if])
                 self.assertEqual(sum(1 for x in lines if x.startswith("    timeout-minutes:")), 1)
                 self.assertEqual(lines.count("    timeout-minutes: 20"), 1)
 
     def test_ci_engine_job_rust_needs_python_lint_test_and_engine(self):
         self.assertIn("    needs: [python, lint, test, engine]", self.jobs["rust"])
-        self.assertIn("    if: always()", self.jobs["rust"])
+        self.assertIn("    if: always() && github.event.pull_request.draft == false", self.jobs["rust"])
 
     def test_ci_engine_job_rust_requires_each_of_the_four_results(self):
         rust = "\n".join(self.jobs["rust"])
