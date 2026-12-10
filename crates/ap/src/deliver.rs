@@ -886,11 +886,13 @@ fn accepted(s: &mut impl System, c: &Call, w: &Chain, from: &str, tip: &str) -> 
         if l.len() != 3 {
             return Err(no(commit, "not_a_merge"));
         }
-        let trees = [format!("{commit}^{{tree}}"), format!("{commit}^2^{{tree}}")];
-        let trees = git_at(s, w.clone, &["rev-parse", &trees[0], &trees[1]]).unwrap_or_default();
-        let trees: Vec<&str> = trees.split_whitespace().collect();
-        if trees.len() != 2 || trees[0] != trees[1] {
-            return Err(no(commit, "tree_differs"));
+        let kind = crate::accept::tree(s, w.clone, commit);
+        match kind {
+            crate::accept::Tree::SecondParent | crate::accept::Tree::MachineMerge => {}
+            crate::accept::Tree::NotAMerge => return Err(no(commit, "not_a_merge")),
+            crate::accept::Tree::Differs | crate::accept::Tree::Unreadable => {
+                return Err(no(commit, "tree_differs"));
+            }
         }
         let found =
             accepting(s, c.r, repository, l[2], None).map_err(|_| store_unreadable(Value::Null))?;
@@ -908,11 +910,38 @@ fn accepted(s: &mut impl System, c: &Call, w: &Chain, from: &str, tip: &str) -> 
                 return Err(no(commit, "report_differs"));
             }
         }
+        if kind == crate::accept::Tree::MachineMerge && !checked_merge(s, c, repository, commit)? {
+            return Err(no(commit, "no_checked_merge"));
+        }
         reviews.push(review["id"].clone());
         let named = field(review, "repository").as_str().unwrap_or(repository);
         last = (l[2].to_owned(), review["id"].clone(), named.to_owned());
     }
     Ok((last.0, last.1, reviews, last.2))
+}
+/// Whether the store holds a `merge` closed `landed` with `merged_commit == commit`,
+/// `check_conclusion == "success"`, and `repository` naming the same repository (`specs/ap/deliver.md` R75).
+fn checked_merge(s: &mut impl System, c: &Call, repository: &str, commit: &str) -> Step<bool> {
+    let (found, _) = search(
+        s,
+        c,
+        "merge",
+        &[
+            ("outcome", json!("landed")),
+            ("merged_commit", json!(commit)),
+            ("check_conclusion", json!("success")),
+        ],
+    )?;
+    Ok(found.iter().any(|o| {
+        field(o, "status") == "closed"
+            && field(o, "outcome") == "landed"
+            && field(o, "merged_commit") == commit
+            && field(o, "check_conclusion") == "success"
+            && field(o, "repository")
+                .as_str()
+                .is_some_and(|r| crate::unit::object::same_repository(r, repository))
+            && complete_id(&o["id"])
+    }))
 }
 /// One installer from the clone, with the command's environment (and so its lock) and the build
 /// directory; its stdout and stderr go to unlinked files of `<state>`.
@@ -3336,7 +3365,34 @@ pub fn check_request(r: &Value) -> (Value, u8) {
         Err(field) => invalid(&field),
     }
 }
+/// `ap deliver accepts --clone <dir> <commit>`: the pinned tree test for one commit of `clone`,
+/// with no stdin, no store read, no network call, no lock and no install (`specs/ap/deliver.md` R10, R75).
+pub fn accepts_request(s: &mut impl System, clone: &str, commit: &str) -> (Value, u8) {
+    let (resolved, verdict) = crate::accept::check(s, clone, commit);
+    let shown = resolved.as_deref().unwrap_or(commit);
+    let exit = match verdict {
+        crate::accept::Tree::SecondParent | crate::accept::Tree::MachineMerge => 0,
+        crate::accept::Tree::Differs | crate::accept::Tree::NotAMerge => 1,
+        crate::accept::Tree::Unreadable => 2,
+    };
+    (json!({"commit": shown, "tree": verdict.as_str()}), exit)
+}
 pub fn cli(argv: &[OsString]) -> ExitCode {
+    if argv.first().is_some_and(|a| a == "accepts") {
+        let (rec, exit) = match argv {
+            [_, flag, clone, commit] if flag == "--clone" => {
+                match (clone.to_str(), commit.to_str()) {
+                    (Some(clone), Some(commit)) if !clone.is_empty() && !commit.is_empty() => {
+                        accepts_request(&mut Host, clone, commit)
+                    }
+                    _ => invalid("args"),
+                }
+            }
+            _ => invalid("args"),
+        };
+        let _ = writeln!(std::io::stdout(), "{rec}");
+        return ExitCode::from(exit);
+    }
     let only_check = argv.len() == 1 && argv[0] == "check";
     let only_plan = argv.len() == 1 && argv[0] == "plan";
     let mut bytes = vec![];

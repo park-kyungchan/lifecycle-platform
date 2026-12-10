@@ -246,26 +246,122 @@ sys.exit(2)
 PY
 )
 
+MERGE_PY=$(
+  cat <<'PY'
+import json, subprocess, sys
+
+repo, commit = sys.argv[1], sys.argv[2]
+RENAMED = {
+    "park-kyungchan/agent-platform": "park-kyungchan/lifecycle-platform",
+    "park-kyungchan/education-platform": "park-kyungchan/academy-platform",
+}
+
+
+def same(r):
+    """True when r names this repository, by its name or an old name of it."""
+    return isinstance(r, str) and RENAMED.get(r, r) == RENAMED.get(repo, repo)
+
+
+def field(o, k):
+    return (((o.get("head") or {}).get("fields") or {}).get(k) or {}).get("value")
+
+
+def complete(i):
+    if not isinstance(i, dict) or not isinstance(i.get("namespace"), dict):
+        return False
+    names = [i.get("object_type"), i.get("native_key")]
+    names += [i["namespace"].get("instance"), i["namespace"].get("account")]
+    return all(isinstance(n, str) and n for n in names)
+
+
+query = {
+    "object_type": "merge",
+    "where": {
+        "all": [
+            {"eq": ["outcome", "landed"]},
+            {"eq": ["merged_commit", commit]},
+            {"eq": ["check_conclusion", "success"]},
+        ]
+    },
+    "limit": 200,
+}
+for _ in range(20):
+    try:
+        p = subprocess.run(["ont", "search"], input=json.dumps(query).encode(), capture_output=True, timeout=60)
+        v = json.loads(p.stdout)
+        result = v["result"]
+        objects = result["objects"]
+        ok = p.returncode == 0 and v["status"] == "ok" and result["basis"]["qualified"] is True
+        ok = ok and isinstance(objects, list)
+    except Exception:
+        sys.exit(2)
+    if not ok:
+        sys.exit(2)
+    for o in objects:
+        if (
+            field(o, "status") == "closed"
+            and field(o, "outcome") == "landed"
+            and field(o, "merged_commit") == commit
+            and field(o, "check_conclusion") == "success"
+            and same(field(o, "repository"))
+            and complete(o.get("id"))
+        ):
+            sys.exit(0)
+    cont = result.get("continuation")
+    if cont is None:
+        sys.exit(1)
+    query["continuation"] = cont
+sys.exit(2)
+PY
+)
+
 SUBJECT_RE='^Merge pull request #([1-9][0-9]*) from '
-accepted_one() { # <commit>: a merge, same tree as its second parent, a closed accepting review
-  local commit=$1 parents trees subject pr rc=0
+accepted_one() { # <commit>: pinned tree test via ap deliver accepts, subject, closed accepting review, and checked merge for machine_merge
+  local commit=$1 accept_out tree parents subject pr rc=0
+  accept_out=$(timeout 60 ap deliver accepts --clone "$REPO" "$commit" 2>/dev/null) || rc=$?
+  tree=$(python3 -I -c 'import json, sys
+try:
+    d = json.loads(sys.argv[1])
+    print(d["tree"] if isinstance(d, dict) and isinstance(d.get("tree"), str) else "")
+except Exception:
+    print("")' "$accept_out")
+  case $rc in
+    0)
+      [[ $tree == second_parent || $tree == machine_merge ]] || refuse "not_accepted $commit"
+      ;;
+    1)
+      if [[ $tree == differs ]]; then
+        refuse "tree_differs $commit"
+      fi
+      refuse "not_accepted $commit"
+      ;;
+    *)
+      refuse "not_accepted $commit"
+      ;;
+  esac
   parents=$(g rev-list --parents -n 1 "$commit") || refuse "not_accepted $commit"
   # shellcheck disable=SC2206
   parents=($parents)
   [[ ${#parents[@]} -eq 3 ]] || refuse "not_accepted $commit"
-  trees=$(g rev-parse "$commit^{tree}" "$commit^2^{tree}") || refuse "not_accepted $commit"
-  # shellcheck disable=SC2206
-  trees=($trees)
-  [[ ${#trees[@]} -eq 2 && ${trees[0]} == "${trees[1]}" ]] || refuse "tree_differs $commit"
   subject=$(g log -n 1 --format=%s "$commit") || refuse "not_accepted $commit"
   [[ $subject =~ $SUBJECT_RE ]] || refuse "not_accepted $commit"
   pr=${BASH_REMATCH[1]}
+  rc=0
   python3 -I -c "$REVIEW_PY" "$REPOSITORY" "${parents[2]}" "$pr" || rc=$?
   case $rc in
     0) ;;
     1) refuse "not_accepted $commit" ;;
     *) refuse "store_unreadable $commit" ;;
   esac
+  if [[ $tree == machine_merge ]]; then
+    rc=0
+    python3 -I -c "$MERGE_PY" "$REPOSITORY" "$commit" || rc=$?
+    case $rc in
+      0) ;;
+      1) refuse "not_accepted $commit" ;;
+      *) refuse "store_unreadable $commit" ;;
+    esac
+  fi
 }
 
 PAST_COMMITS=()

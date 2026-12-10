@@ -11,8 +11,8 @@
     clippy::expect_used,
     reason = "a test fails by panicking, so an unwrap or an expect in its helpers is how it reports"
 )]
-use ap::deliver::{check_request, execute};
-use ap::host::{Answer, Failure, Reply, System};
+use ap::deliver::{accepts_request, check_request, execute};
+use ap::host::{Answer, Failure, Host, Reply, System};
 use serde_json::{Value, json};
 use sha2::Digest;
 use std::{
@@ -178,6 +178,7 @@ struct W {
     tree: Option<String>,
     bytes: Vec<u8>,
     reviews: Vec<Value>,
+    merges: Vec<Value>,
     installs: Vec<Value>,
     schema: u64,
     tip_schema: u64,
@@ -291,6 +292,10 @@ struct W {
     name: &'static str,
     /// Optional host policy file path returned by `System::policy_file` (for R60/R62 tests).
     policy: Option<PathBuf>,
+    /// Optional real Git directory whose `--no-replace-objects` calls run real `git` (R75 tests).
+    real_accept: BTreeMap<String, String>,
+    /// Optional simulated unreadable commit for `accept::tree` (R75 decision 4 test).
+    unreadable_accept: Option<String>,
 }
 
 #[derive(Clone)]
@@ -350,6 +355,7 @@ impl W {
             tree: Some(installed.clone()),
             bytes: binary(&installed),
             reviews: vec![],
+            merges: vec![],
             installs: vec![],
             schema: 8,
             tip_schema: 8,
@@ -420,6 +426,8 @@ impl W {
             engine_ls_fails: false,
             name: "r",
             policy: None,
+            real_accept: BTreeMap::new(),
+            unreadable_accept: None,
         };
         w.lock = w.p("deliver.lock");
         for n in 1..=k {
@@ -650,10 +658,30 @@ impl W {
     fn text(success: bool, text: &str) -> Answer {
         Ok(Reply {
             success,
-            exit: None,
+            exit: Some(if success { 0 } else { 1 }),
             bytes: text.as_bytes().to_vec(),
             stdout: text.as_bytes().to_vec(),
         })
+    }
+    fn merge_row(
+        &mut self,
+        status: &str,
+        outcome: &str,
+        merged_commit: &str,
+        check_conclusion: &str,
+        repository: &str,
+    ) -> Value {
+        let key = format!("mg-{}", self.merges.len() + 1);
+        let id = oid("merge", &key);
+        self.merges.push(json!({
+            "id": id,
+            "status": status,
+            "outcome": outcome,
+            "merged_commit": merged_commit,
+            "check_conclusion": check_conclusion,
+            "repository": repository,
+        }));
+        id
     }
     /// The commit whose files `content/` of `commit` holds.
     fn label(&self, commit: &str) -> String {
@@ -681,6 +709,24 @@ impl W {
             assert_eq!(a.len(), 3);
             assert_eq!(a[1], "--quiet");
             return Self::text(real_git(a), "");
+        }
+        if a.len() >= 3
+            && a[0] == "-C"
+            && a[2] == "--no-replace-objects"
+            && let Some(real_dir) = self.real_accept.get(&a[1]).cloned()
+        {
+            let mut real_args = a.to_vec();
+            real_args[1] = real_dir;
+            return Host.call_env(
+                "git",
+                &real_args,
+                &Value::Null,
+                ms,
+                &[
+                    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                    ("GIT_CONFIG_SYSTEM", "/dev/null"),
+                ],
+            );
         }
         if a[..2] == ["-C", xclone.as_str()] {
             return self.xgit(a);
@@ -798,6 +844,44 @@ impl W {
                 }
                 Self::text(true, &format!("{}\n", lines.join("\n")))
             }
+            [
+                "--no-replace-objects",
+                "rev-list",
+                "--parents",
+                "-n",
+                "1",
+                spec,
+            ] => {
+                let commit = spec.strip_suffix("^{commit}").unwrap();
+                if self.unreadable_accept.as_deref() == Some(commit) {
+                    return Ok(Reply {
+                        success: false,
+                        exit: Some(128),
+                        bytes: vec![],
+                        stdout: vec![],
+                    });
+                }
+                match self.chain.iter().find(|c| c.id == commit) {
+                    Some(c) => {
+                        let mut words = vec![c.id.clone()];
+                        words.extend(c.parents.iter().cloned());
+                        Self::text(true, &format!("{}\n", words.join(" ")))
+                    }
+                    None => Self::text(false, ""),
+                }
+            }
+            ["--no-replace-objects", "rev-parse", own, second] => {
+                let commit = own.strip_suffix("^{tree}").unwrap();
+                let c = self.chain.iter().find(|c| c.id == commit).unwrap();
+                assert_eq!(*second, format!("{}^{{tree}}", c.parents[1]));
+                match c.parents.get(1).and_then(|p| self.heads.get(p)) {
+                    Some(t) => Self::text(true, &format!("{}\n{t}\n", c.tree)),
+                    None => Self::text(false, ""),
+                }
+            }
+            ["--no-replace-objects", "merge-base", first, _second] => {
+                Self::text(true, &format!("{first}\n"))
+            }
             ["rev-parse", own, second] => {
                 let commit = own.strip_suffix("^{tree}").unwrap();
                 assert_eq!(*second, format!("{commit}^2^{{tree}}"));
@@ -866,6 +950,10 @@ impl W {
                 let (rows, allowed): (&Vec<Value>, &[&str]) = match kind {
                     "review" => (&self.reviews, &["kind", "head", "status"]),
                     "install" => (&self.installs, &["target", "status", "commit", "kind"]),
+                    "merge" => (
+                        &self.merges,
+                        &["outcome", "merged_commit", "check_conclusion"],
+                    ),
                     _ => panic!("unexpected search {body}"),
                 };
                 let all = body["where"]["all"].as_array().unwrap();
@@ -3445,16 +3533,36 @@ fn d10_exact_calls_of_an_install() {
             &format!("{from}..{tip}"),
         ]),
         git(&[
+            "--no-replace-objects",
+            "rev-list",
+            "--parents",
+            "-n",
+            "1",
+            &format!("{}^{{commit}}", c(1)),
+        ]),
+        git(&[
+            "--no-replace-objects",
             "rev-parse",
             &format!("{}^{{tree}}", c(1)),
-            &format!("{}^2^{{tree}}", c(1)),
+            &format!("{}^{{tree}}", h(1)),
         ]),
+        git(&["--no-replace-objects", "merge-base", &c(0), &h(1)]),
         review(1),
         git(&[
+            "--no-replace-objects",
+            "rev-list",
+            "--parents",
+            "-n",
+            "1",
+            &format!("{tip}^{{commit}}"),
+        ]),
+        git(&[
+            "--no-replace-objects",
             "rev-parse",
             &format!("{tip}^{{tree}}"),
-            &format!("{tip}^2^{{tree}}"),
+            &format!("{}^{{tree}}", h(2)),
         ]),
+        git(&["--no-replace-objects", "merge-base", &c(1), &h(2)]),
         review(2),
         (
             "df".to_owned(),
@@ -6053,6 +6161,35 @@ impl W {
                 }
                 Self::text(true, &format!("{}\n", lines.join("\n")))
             }
+            [
+                "--no-replace-objects",
+                "rev-list",
+                "--parents",
+                "-n",
+                "1",
+                spec,
+            ] => {
+                let commit = spec.strip_suffix("^{commit}").unwrap();
+                match self.xchain.iter().find(|c| c.id == commit) {
+                    Some(c) => {
+                        let mut words = vec![c.id.clone()];
+                        words.extend(c.parents.iter().cloned());
+                        Self::text(true, &format!("{}\n", words.join(" ")))
+                    }
+                    None => Self::text(false, ""),
+                }
+            }
+            ["--no-replace-objects", "rev-parse", own, _] => {
+                let commit = own.strip_suffix("^{tree}").unwrap();
+                let c = self.xchain.iter().find(|c| c.id == commit).unwrap();
+                match c.parents.get(1).and_then(|p| self.xheads.get(p)) {
+                    Some(t) => Self::text(true, &format!("{}\n{t}\n", c.tree)),
+                    None => Self::text(false, ""),
+                }
+            }
+            ["--no-replace-objects", "merge-base", first, _second] => {
+                Self::text(true, &format!("{first}\n"))
+            }
             ["rev-parse", own, _] => {
                 let commit = own.strip_suffix("^{tree}").unwrap();
                 let c = self.xchain.iter().find(|c| c.id == commit).unwrap();
@@ -6267,8 +6404,22 @@ fn x_a_moved_tip_that_is_accepted_is_installed() {
             format!("fetch --quiet --no-tags origin {MAIN}"),
             "rev-parse --verify refs/remotes/origin/main^{commit}".into(),
             format!("rev-list --first-parent --parents {}..{tip}", xc(0)),
-            format!("rev-parse {}^{{tree}} {}^2^{{tree}}", xc(1), xc(1)),
-            format!("rev-parse {tip}^{{tree}} {tip}^2^{{tree}}"),
+            format!(
+                "--no-replace-objects rev-list --parents -n 1 {}^{{commit}}",
+                xc(1)
+            ),
+            format!(
+                "--no-replace-objects rev-parse {}^{{tree}} {}^{{tree}}",
+                xc(1),
+                xh(1)
+            ),
+            format!("--no-replace-objects merge-base {} {}", xc(0), xh(1)),
+            format!("--no-replace-objects rev-list --parents -n 1 {tip}^{{commit}}"),
+            format!(
+                "--no-replace-objects rev-parse {tip}^{{tree}} {}^{{tree}}",
+                xh(2)
+            ),
+            format!("--no-replace-objects merge-base {} {}", xc(1), xh(2)),
             format!("checkout --quiet --force --detach {tip}"),
             format!("etc-check {tip}"),
             format!("etc {tip}"),
@@ -6323,7 +6474,7 @@ fn x_a_new_clone_judges_the_tip_alone() {
     let judged: Vec<String> = w
         .xcalls()
         .into_iter()
-        .filter(|c| c.starts_with("rev-"))
+        .filter(|c| c.starts_with("rev-") || c.starts_with("--no-replace-objects "))
         .collect();
     assert_eq!(
         judged,
@@ -6332,7 +6483,12 @@ fn x_a_new_clone_judges_the_tip_alone() {
             "rev-parse --verify refs/remotes/origin/main^{commit}".into(),
             format!("rev-list --parents -n 1 {tip}"),
             format!("rev-list --first-parent --parents {}..{tip}", xc(1)),
-            format!("rev-parse {tip}^{{tree}} {tip}^2^{{tree}}"),
+            format!("--no-replace-objects rev-list --parents -n 1 {tip}^{{commit}}"),
+            format!(
+                "--no-replace-objects rev-parse {tip}^{{tree}} {}^{{tree}}",
+                xh(2)
+            ),
+            format!("--no-replace-objects merge-base {} {}", xc(1), xh(2)),
         ]
     );
     // A tip that is no merge is refused without a program.
@@ -7459,7 +7615,7 @@ fn r67_engine_tree_the_engine_of_t_is_built_from_its_engine_and_the_call_ends() 
     assert!(checkout.unwrap() < w.at("start_install").unwrap());
     // No engine clone, no fetch of another repository, no ancestor test of a pin.
     assert!(!w.engine_clone_touched(), "{:?}", w.calls);
-    assert_eq!(w.git_words("merge-base"), 0);
+    assert_eq!(w.git_words("--is-ancestor"), 0);
     assert_eq!(w.git_words("fetch"), 1);
     // The next call finds the engine at the tree id and installs the pair from the same commit.
     w.settle();
@@ -8080,4 +8236,740 @@ fn r60_r62_timer_request_without_cloud_inherits_hosts_cloud_from_policy() {
     let (v, exit) = w.run_with(&req);
     assert_eq!((exit, end(&v)), (0, ("current", "")), "{v}");
     assert!(v.get("cloud").is_none(), "{v}");
+}
+
+// ---- R75: the pinned tree test, `ap deliver accepts`, and the checked merge ---------------------
+
+fn r75_git(dir: &str, args: &[&str]) -> Output {
+    let mut cmd = marked("git");
+    cmd.arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid");
+    output_locked(&mut cmd).unwrap()
+}
+
+fn r75_git_ok(dir: &str, args: &[&str]) -> String {
+    let out = r75_git(dir, args);
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+/// Runs `ap deliver <extra...>` with an open stdin pipe that is NEVER closed until the child
+/// exits, proving `ap deliver accepts` reads no standard input (decision 3) and takes no lock.
+fn r75_ap_deliver_no_stdin(extra: &[&str], lock: &str) -> (Value, i32) {
+    let mut cmd = marked(env!("CARGO_BIN_EXE_ap"));
+    cmd.arg("deliver")
+        .args(extra)
+        .env("AP_DELIVER_LOCK", lock)
+        .env("AP_POLICY_FILE", "/nonexistent/policy.json")
+        .env_remove("AP_STORE_URL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = spawn_locked(&mut cmd).unwrap();
+    // Hold the write end of stdin open while waiting for the child to exit; if the child tried to
+    // read stdin it would block forever.
+    let _open_stdin = child.stdin.take().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "ap deliver {extra:?} blocked waiting on stdin"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    drop(_open_stdin);
+    let mut stdout = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut stdout).unwrap();
+    let v: Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|e| panic!("non-JSON stdout for {extra:?}: {stdout:?} ({e})"));
+    (v, status.code().unwrap())
+}
+
+// spec: specs/ap/deliver.md#R10
+// spec: specs/ap/deliver.md#R75
+#[test]
+fn r75_tree_function_and_accepts_cli_on_real_scratch_repo() {
+    let w = W::new();
+    let repo = w.p("r75-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    r75_git_ok(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(format!("{repo}/base.txt"), "base\n").unwrap();
+    r75_git_ok(&repo, &["add", "-A"]);
+    r75_git_ok(&repo, &["commit", "-q", "-m", "root"]);
+    let root = r75_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+    // 1. Regular 1-parent commit -> not_a_merge.
+    std::fs::write(format!("{repo}/base.txt"), "base1\n").unwrap();
+    r75_git_ok(&repo, &["commit", "-q", "-am", "one-parent"]);
+    let one_parent = r75_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+    // 2. Up-to-date merge (first parent is ancestor of second, tree == second's) -> second_parent.
+    r75_git_ok(&repo, &["checkout", "-q", "-b", "up-to-date", "main"]);
+    std::fs::write(format!("{repo}/feature.txt"), "f1\n").unwrap();
+    r75_git_ok(&repo, &["add", "-A"]);
+    r75_git_ok(&repo, &["commit", "-q", "-m", "feature"]);
+    r75_git_ok(&repo, &["checkout", "-q", "main"]);
+    r75_git_ok(
+        &repo,
+        &[
+            "merge",
+            "-q",
+            "--no-ff",
+            "-m",
+            "merge up-to-date",
+            "up-to-date",
+        ],
+    );
+    let m_up_to_date = r75_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+    // 3. Hand-edited up-to-date merge -> differs.
+    r75_git_ok(&repo, &["checkout", "-q", "-b", "hand-edit", "main"]);
+    std::fs::write(format!("{repo}/feature.txt"), "f2\n").unwrap();
+    r75_git_ok(&repo, &["commit", "-q", "-am", "feature2"]);
+    r75_git_ok(&repo, &["checkout", "-q", "main"]);
+    r75_git_ok(
+        &repo,
+        &["merge", "-q", "--no-ff", "--no-commit", "hand-edit"],
+    );
+    std::fs::write(format!("{repo}/sneaky.txt"), "extra\n").unwrap();
+    r75_git_ok(&repo, &["add", "-A"]);
+    r75_git_ok(&repo, &["commit", "-q", "-m", "merge hand-edit"]);
+    let m_hand_edit = r75_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+    // 4. Machine merge of a moved base -> machine_merge.
+    r75_git_ok(&repo, &["checkout", "-q", "-b", "moved-pr", &m_up_to_date]);
+    std::fs::write(format!("{repo}/moved-pr.txt"), "pr-side\n").unwrap();
+    r75_git_ok(&repo, &["add", "-A"]);
+    r75_git_ok(&repo, &["commit", "-q", "-m", "moved pr"]);
+    r75_git_ok(&repo, &["checkout", "-q", "main"]);
+    r75_git_ok(
+        &repo,
+        &["merge", "-q", "--no-ff", "-m", "machine merge", "moved-pr"],
+    );
+    let m_machine = r75_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+    // 5. Commit whose tree equals its second parent's while first parent is NOT an ancestor of
+    // second (decision 2):
+    // 5a. Both sides make the exact same edit -> merge-tree gives that tree -> machine_merge.
+    let before_same = r75_git_ok(&repo, &["rev-parse", "HEAD"]);
+    r75_git_ok(
+        &repo,
+        &["checkout", "-q", "-b", "same-edit-pr", &before_same],
+    );
+    std::fs::write(format!("{repo}/same.txt"), "identical\n").unwrap();
+    r75_git_ok(&repo, &["add", "-A"]);
+    r75_git_ok(&repo, &["commit", "-q", "-m", "same edit pr"]);
+    let same_pr = r75_git_ok(&repo, &["rev-parse", "HEAD"]);
+    r75_git_ok(&repo, &["checkout", "-q", "main"]);
+    std::fs::write(format!("{repo}/same.txt"), "identical\n").unwrap();
+    r75_git_ok(&repo, &["add", "-A"]);
+    r75_git_ok(&repo, &["commit", "-q", "-m", "same edit main"]);
+    r75_git_ok(
+        &repo,
+        &[
+            "merge",
+            "-q",
+            "--no-ff",
+            "-m",
+            "merge same edit",
+            "same-edit-pr",
+        ],
+    );
+    let m_same_tree_clean = r75_git_ok(&repo, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        r75_git_ok(
+            &repo,
+            &["rev-parse", &format!("{m_same_tree_clean}^{{tree}}")]
+        ),
+        r75_git_ok(&repo, &["rev-parse", &format!("{same_pr}^{{tree}}")])
+    );
+
+    // 5b. Tree equals second parent's by dropping main's change (`-s theirs` simulated via
+    // commit-tree) while first parent is NOT an ancestor of second -> differs.
+    let before_theirs = r75_git_ok(&repo, &["rev-parse", "HEAD"]);
+    r75_git_ok(
+        &repo,
+        &["checkout", "-q", "-b", "theirs-pr", &before_theirs],
+    );
+    std::fs::write(format!("{repo}/theirs.txt"), "theirs\n").unwrap();
+    r75_git_ok(&repo, &["add", "-A"]);
+    r75_git_ok(&repo, &["commit", "-q", "-m", "theirs pr"]);
+    let theirs_pr = r75_git_ok(&repo, &["rev-parse", "HEAD"]);
+    let theirs_tree = r75_git_ok(&repo, &["rev-parse", &format!("{theirs_pr}^{{tree}}")]);
+    r75_git_ok(&repo, &["checkout", "-q", "main"]);
+    std::fs::write(format!("{repo}/main-only.txt"), "must-keep\n").unwrap();
+    r75_git_ok(&repo, &["add", "-A"]);
+    r75_git_ok(&repo, &["commit", "-q", "-m", "main only"]);
+    let main_only = r75_git_ok(&repo, &["rev-parse", "HEAD"]);
+    let m_theirs_dropped = r75_git_ok(
+        &repo,
+        &[
+            "commit-tree",
+            &theirs_tree,
+            "-p",
+            &main_only,
+            "-p",
+            &theirs_pr,
+            "-m",
+            "dropped first parent",
+        ],
+    );
+
+    // 6. Conflict resolved by hand -> differs.
+    let before_conflict = r75_git_ok(&repo, &["rev-parse", "HEAD"]);
+    r75_git_ok(
+        &repo,
+        &["checkout", "-q", "-b", "conflict-pr", &before_conflict],
+    );
+    std::fs::write(format!("{repo}/conflict.txt"), "branch\n").unwrap();
+    r75_git_ok(&repo, &["add", "-A"]);
+    r75_git_ok(&repo, &["commit", "-q", "-m", "conflict branch"]);
+    r75_git_ok(&repo, &["checkout", "-q", "main"]);
+    std::fs::write(format!("{repo}/conflict.txt"), "main\n").unwrap();
+    r75_git_ok(&repo, &["add", "-A"]);
+    r75_git_ok(&repo, &["commit", "-q", "-m", "conflict main"]);
+    let _ = r75_git(&repo, &["merge", "-q", "--no-ff", "conflict-pr"]);
+    std::fs::write(format!("{repo}/conflict.txt"), "resolved\n").unwrap();
+    r75_git_ok(&repo, &["add", "-A"]);
+    r75_git_ok(&repo, &["commit", "-q", "-m", "conflict resolved by hand"]);
+    let m_conflict = r75_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+    // 7. Merge of unrelated histories (no merge base -> decision 4) -> differs.
+    r75_git_ok(&repo, &["checkout", "-q", "--orphan", "unrelated"]);
+    r75_git_ok(&repo, &["rm", "-rf", "-q", "."]);
+    std::fs::write(format!("{repo}/orphan.txt"), "orphan\n").unwrap();
+    r75_git_ok(&repo, &["add", "-A"]);
+    r75_git_ok(&repo, &["commit", "-q", "-m", "orphan commit"]);
+    let orphan = r75_git_ok(&repo, &["rev-parse", "HEAD"]);
+    r75_git_ok(&repo, &["checkout", "-q", "main"]);
+    r75_git_ok(
+        &repo,
+        &[
+            "merge",
+            "-q",
+            "--no-ff",
+            "--allow-unrelated-histories",
+            "-m",
+            "merge unrelated",
+            &orphan,
+        ],
+    );
+    let m_unrelated = r75_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+    // 8. Octopus merge (3 parents) -> not_a_merge.
+    let base_oct = r75_git_ok(&repo, &["rev-parse", "HEAD"]);
+    r75_git_ok(&repo, &["checkout", "-q", "-b", "oct-a", &base_oct]);
+    std::fs::write(format!("{repo}/oct-a.txt"), "a\n").unwrap();
+    r75_git_ok(&repo, &["add", "-A"]);
+    r75_git_ok(&repo, &["commit", "-q", "-m", "oct a"]);
+    r75_git_ok(&repo, &["checkout", "-q", "-b", "oct-b", &base_oct]);
+    std::fs::write(format!("{repo}/oct-b.txt"), "b\n").unwrap();
+    r75_git_ok(&repo, &["add", "-A"]);
+    r75_git_ok(&repo, &["commit", "-q", "-m", "oct b"]);
+    r75_git_ok(&repo, &["checkout", "-q", "main"]);
+    r75_git_ok(
+        &repo,
+        &["merge", "-q", "--no-ff", "-m", "octopus", "oct-a", "oct-b"],
+    );
+    let m_octopus = r75_git_ok(&repo, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        r75_git_ok(&repo, &["rev-list", "--parents", "-n", "1", &m_octopus])
+            .split_whitespace()
+            .count(),
+        4
+    );
+
+    let blob_id = r75_git_ok(&repo, &["rev-parse", "HEAD:base.txt"]);
+    let tree_id = r75_git_ok(&repo, &["rev-parse", "HEAD^{tree}"]);
+    let missing = "0".repeat(40);
+
+    // Hold the deliver lock exclusively while testing the CLI: `accepts` takes no lock.
+    let lock = w.p("accepts.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock)
+        .unwrap();
+    rustix::fs::flock(&lock_file, rustix::fs::FlockOperation::LockExclusive).unwrap();
+
+    let cases: &[(&str, &str, ap::accept::Tree, i32)] = &[
+        (&repo, &m_up_to_date, ap::accept::Tree::SecondParent, 0),
+        (&repo, &m_machine, ap::accept::Tree::MachineMerge, 0),
+        (&repo, &m_same_tree_clean, ap::accept::Tree::MachineMerge, 0),
+        (&repo, &m_theirs_dropped, ap::accept::Tree::Differs, 1),
+        (&repo, &m_hand_edit, ap::accept::Tree::Differs, 1),
+        (&repo, &m_conflict, ap::accept::Tree::Differs, 1),
+        (&repo, &m_unrelated, ap::accept::Tree::Differs, 1),
+        (&repo, &root, ap::accept::Tree::NotAMerge, 1),
+        (&repo, &one_parent, ap::accept::Tree::NotAMerge, 1),
+        (&repo, &m_octopus, ap::accept::Tree::NotAMerge, 1),
+        (&repo, &missing, ap::accept::Tree::Unreadable, 2),
+        (&repo, &blob_id, ap::accept::Tree::Unreadable, 2),
+        (&repo, &tree_id, ap::accept::Tree::Unreadable, 2),
+        (
+            "/no/such/clone/r75",
+            &m_up_to_date,
+            ap::accept::Tree::Unreadable,
+            2,
+        ),
+    ];
+    for &(dir, commit, want_tree, want_exit) in cases {
+        assert_eq!(
+            ap::accept::tree(&mut Host, dir, commit),
+            want_tree,
+            "accept::tree({dir}, {commit})"
+        );
+        let (v, exit) = accepts_request(&mut Host, dir, commit);
+        assert_eq!(
+            (v, exit),
+            (
+                json!({"commit": commit, "tree": want_tree.as_str()}),
+                want_exit as u8
+            ),
+            "accepts_request({dir}, {commit})"
+        );
+        let (cli_v, cli_exit) =
+            r75_ap_deliver_no_stdin(&["accepts", "--clone", dir, commit], &lock);
+        assert_eq!(
+            (cli_v, cli_exit),
+            (
+                json!({"commit": commit, "tree": want_tree.as_str()}),
+                want_exit
+            ),
+            "CLI ap deliver accepts({dir}, {commit})"
+        );
+    }
+
+    // Ref resolution (`HEAD` is m_octopus -> resolved 40-hex commit, not_a_merge, exit 1).
+    let (v, exit) = r75_ap_deliver_no_stdin(&["accepts", "--clone", &repo, "HEAD"], &lock);
+    assert_eq!(
+        (v, exit),
+        (json!({"commit": m_octopus, "tree": "not_a_merge"}), 1)
+    );
+
+    // Malformed `accepts` CLI arguments: exit 2, invalid_input field `args`, no stdin read.
+    for bad in [
+        &["accepts"][..],
+        &["accepts", "--clone", &repo][..],
+        &["accepts", "--clone", &repo, &m_up_to_date, "extra"][..],
+        &["accepts", "--dir", &repo, &m_up_to_date][..],
+    ] {
+        let (v, exit) = r75_ap_deliver_no_stdin(bad, &lock);
+        assert_eq!(exit, 2, "{bad:?}");
+        assert_eq!(v["code"], "invalid_input", "{bad:?}: {v}");
+        assert_eq!(v["detail"], json!({"field": "args"}), "{bad:?}: {v}");
+    }
+    drop(lock_file);
+}
+
+// spec: specs/ap/deliver.md#R75
+#[test]
+fn r75_local_git_config_and_replace_objects_cannot_change_merge_tree() {
+    let w = W::new();
+    let repo = w.p("r75-config");
+    std::fs::create_dir_all(&repo).unwrap();
+    r75_git_ok(&repo, &["init", "-q", "-b", "main"]);
+    // Several files with enough lines for Git rename detection so merge.renames=false or
+    // merge.renameLimit=1 changes an unpinned merge-tree outcome.
+    for i in 0..4 {
+        let mut body = String::new();
+        for line in 0..20 {
+            body.push_str(&format!("file {i} line {line} content\n"));
+        }
+        std::fs::write(format!("{repo}/f{i}.txt"), body).unwrap();
+    }
+    r75_git_ok(&repo, &["add", "-A"]);
+    r75_git_ok(&repo, &["commit", "-q", "-m", "base"]);
+    let base = r75_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+    // Branch renames all 4 files (exceeding renameLimit=1).
+    r75_git_ok(&repo, &["checkout", "-q", "-b", "rename-pr", &base]);
+    for i in 0..4 {
+        r75_git_ok(&repo, &["mv", &format!("f{i}.txt"), &format!("g{i}.txt")]);
+    }
+    r75_git_ok(&repo, &["commit", "-q", "-m", "rename files"]);
+    let pr = r75_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+    // Main edits f0.txt and f3.txt.
+    r75_git_ok(&repo, &["checkout", "-q", "main"]);
+    let mut edited = std::fs::read_to_string(format!("{repo}/f0.txt")).unwrap();
+    edited.push_str("added on main\n");
+    std::fs::write(format!("{repo}/f0.txt"), edited).unwrap();
+    r75_git_ok(&repo, &["commit", "-q", "-am", "edit f0 on main"]);
+    let main_tip = r75_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+    // Build the clean machine merge with the pinned merge-tree before poisoning local config.
+    let pinned_tree = match ap::accept::merge_tree(&mut Host, &repo, &main_tip, &pr) {
+        ap::accept::MergeTree::Tree(t) => t,
+        other => panic!("expected clean merge_tree, got {other:?}"),
+    };
+    let merge_commit = r75_git_ok(
+        &repo,
+        &[
+            "commit-tree",
+            &pinned_tree,
+            "-p",
+            &main_tip,
+            "-p",
+            &pr,
+            "-m",
+            "Merge pull request #1 from o/rename-pr",
+        ],
+    );
+
+    // Poison local clone configuration with every conflicting setting.
+    for (k, v) in [
+        ("merge.renames", "false"),
+        ("merge.renameLimit", "1"),
+        ("diff.renameLimit", "1"),
+        ("merge.directoryRenames", "true"),
+        ("merge.renormalize", "true"),
+        ("core.autocrlf", "true"),
+        ("diff.algorithm", "patience"),
+    ] {
+        r75_git_ok(&repo, &["config", k, v]);
+    }
+
+    // Confirm unpinned `git merge-tree --write-tree` fails under this local config (proving our
+    // pinned flags actually override local config).
+    let unpinned = r75_git(&repo, &["merge-tree", "--write-tree", &main_tip, &pr]);
+    assert!(
+        !unpinned.status.success()
+            || String::from_utf8_lossy(&unpinned.stdout)
+                .lines()
+                .next()
+                .map(str::trim)
+                != Some(pinned_tree.as_str()),
+        "local config did not perturb unpinned merge-tree"
+    );
+
+    // Add a replace ref for `merge_commit` pointing at `base` to prove `--no-replace-objects`.
+    r75_git_ok(&repo, &["replace", &merge_commit, &base]);
+
+    // Recording wrapper over Host to assert GIT_CONFIG_GLOBAL and GIT_CONFIG_SYSTEM on every call.
+    struct EnvCheck {
+        seen_envs: Vec<(Vec<String>, Vec<(String, String)>)>,
+    }
+    impl System for EnvCheck {
+        fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+            Host.call(program, args, input, ms)
+        }
+        fn call_env(
+            &mut self,
+            program: &str,
+            args: &[String],
+            input: &Value,
+            ms: u64,
+            env: &[(&str, &str)],
+        ) -> Answer {
+            self.seen_envs.push((
+                args.to_vec(),
+                env.iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+            ));
+            Host.call_env(program, args, input, ms, env)
+        }
+    }
+    let mut env_check = EnvCheck { seen_envs: vec![] };
+    assert_eq!(
+        ap::accept::tree(&mut env_check, &repo, &merge_commit),
+        ap::accept::Tree::MachineMerge
+    );
+    assert!(env_check.seen_envs.len() >= 4, "{:?}", env_check.seen_envs);
+    for (argv, env) in &env_check.seen_envs {
+        assert!(
+            argv.iter().any(|a| a == "--no-replace-objects"),
+            "missing --no-replace-objects in {argv:?}"
+        );
+        assert!(
+            env.contains(&("GIT_CONFIG_GLOBAL".into(), "/dev/null".into())),
+            "missing GIT_CONFIG_GLOBAL in {env:?}"
+        );
+        assert!(
+            env.contains(&("GIT_CONFIG_SYSTEM".into(), "/dev/null".into())),
+            "missing GIT_CONFIG_SYSTEM in {env:?}"
+        );
+    }
+}
+
+// spec: specs/ap/deliver.md#R25
+// spec: specs/ap/deliver.md#R75
+#[test]
+fn r75_deliver_accepts_machine_merge_only_with_checked_merge_and_review() {
+    // Build a real scratch repository with:
+    //   c0 (base) -> m1 (up-to-date merge) -> m2 (machine merge of moved base) -> m3 (up-to-date merge)
+    // and separate branches for a hand-edited merge and a conflict-resolved merge.
+    let scratch = W::new();
+    let repo = scratch.p("real-deliver-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    r75_git_ok(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(format!("{repo}/a.txt"), "base\n").unwrap();
+    r75_git_ok(&repo, &["add", "-A"]);
+    r75_git_ok(&repo, &["commit", "-q", "-m", "c0"]);
+    let c0 = r75_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+    // Branch pr2 from c0 before main moves.
+    r75_git_ok(&repo, &["checkout", "-q", "-b", "pr2", &c0]);
+    std::fs::write(format!("{repo}/pr2.txt"), "pr2\n").unwrap();
+    r75_git_ok(&repo, &["add", "-A"]);
+    r75_git_ok(&repo, &["commit", "-q", "-m", "pr2"]);
+    let h2 = r75_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+    // Main advances with m1 (up-to-date merge).
+    r75_git_ok(&repo, &["checkout", "-q", "main"]);
+    r75_git_ok(&repo, &["checkout", "-q", "-b", "pr1", "main"]);
+    std::fs::write(format!("{repo}/pr1.txt"), "pr1\n").unwrap();
+    r75_git_ok(&repo, &["add", "-A"]);
+    r75_git_ok(&repo, &["commit", "-q", "-m", "pr1"]);
+    let h1 = r75_git_ok(&repo, &["rev-parse", "HEAD"]);
+    r75_git_ok(&repo, &["checkout", "-q", "main"]);
+    r75_git_ok(&repo, &["merge", "-q", "--no-ff", "-m", "merge pr1", "pr1"]);
+    let m1 = r75_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+    // Machine merge m2 of pr2 onto moved main m1.
+    r75_git_ok(&repo, &["merge", "-q", "--no-ff", "-m", "merge pr2", "pr2"]);
+    let m2 = r75_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+    // Later accepted up-to-date merge m3 on top of m2.
+    r75_git_ok(&repo, &["checkout", "-q", "-b", "pr3", "main"]);
+    std::fs::write(format!("{repo}/pr3.txt"), "pr3\n").unwrap();
+    r75_git_ok(&repo, &["add", "-A"]);
+    r75_git_ok(&repo, &["commit", "-q", "-m", "pr3"]);
+    let h3 = r75_git_ok(&repo, &["rev-parse", "HEAD"]);
+    r75_git_ok(&repo, &["checkout", "-q", "main"]);
+    r75_git_ok(&repo, &["merge", "-q", "--no-ff", "-m", "merge pr3", "pr3"]);
+    let m3 = r75_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+    // Helper: construct a W wired to the real scratch repo up to `chain_commits`.
+    let make_world = |commits: &[(&str, Vec<&str>)], heads_list: &[(&str, &str)]| -> W {
+        let mut w = W::new();
+        w.chain = commits
+            .iter()
+            .map(|(id, ps)| Commit {
+                id: (*id).to_owned(),
+                parents: ps.iter().map(|p| (*p).to_owned()).collect(),
+                tree: r75_git_ok(&repo, &["rev-parse", &format!("{id}^{{tree}}")]),
+            })
+            .collect();
+        w.heads.clear();
+        for (hid, _) in heads_list {
+            w.heads.insert(
+                (*hid).to_owned(),
+                r75_git_ok(&repo, &["rev-parse", &format!("{hid}^{{tree}}")]),
+            );
+        }
+        let installed = commits[0].0.to_owned();
+        let tip = commits.last().unwrap().0.to_owned();
+        w.file = Some(installed.clone());
+        w.tree = Some(installed.clone());
+        w.bytes = binary(&installed);
+        w.reviews.clear();
+        for (idx, (hid, repo_name)) in heads_list.iter().enumerate() {
+            let key = format!("rv-r75-{idx}");
+            let report = w.p(&format!("reports/{key}.md"));
+            let bytes = format!("Verdict: accept\n{hid}\n");
+            std::fs::write(&report, &bytes).unwrap();
+            w.reviews.push(json!({
+                "id": oid("review", &key),
+                "kind": "packet",
+                "head": hid,
+                "status": "closed",
+                "verdict": "accept",
+                "repository": repo_name,
+                "report": report,
+                "report_sha256": sha(bytes.as_bytes()),
+                "closed_at": format!("2026-11-13T00:00:{idx:02}Z"),
+            }));
+        }
+        let tarball = w.tarball();
+        w.inst = BTreeMap::from([
+            ("ap", installer(Some(&tip), None, 0, "", "")),
+            (
+                "content",
+                installer(
+                    None,
+                    Some(&tip),
+                    0,
+                    &format!("installed {tip} files=2 paths=2 backup={tarball}\n"),
+                    "",
+                ),
+            ),
+        ]);
+        let clone_path = w.p("state/r");
+        w.real_accept.insert(clone_path, repo.clone());
+        w
+    };
+
+    // 1. Up-to-date merge m1 alone: accepted WITHOUT searching `merge` objects in the store.
+    let mut w = make_world(&[(&c0, vec![]), (&m1, vec![&c0, &h1])], &[(&h1, "o/r")]);
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert!(
+        w.searches().iter().all(|q| q["object_type"] != "merge"),
+        "up-to-date merge must not query merge objects: {:?}",
+        w.searches()
+    );
+
+    // 2. Machine merge m2 WITHOUT checked merge object -> refused `no_checked_merge`.
+    let mut w = make_world(
+        &[(&c0, vec![]), (&m1, vec![&c0, &h1]), (&m2, vec![&m1, &h2])],
+        &[(&h1, "o/r"), (&h2, "o/r")],
+    );
+    let (v, exit) = w.run();
+    refused(&w, &v, exit, "not_accepted");
+    assert_eq!(
+        v["detail"],
+        json!({"commit": m2, "why": "no_checked_merge"})
+    );
+
+    // 3. Machine merge m2 WITH non-qualifying merge objects -> still `no_checked_merge`.
+    w.merge_row("started", "landed", &m2, "success", "o/r");
+    w.merge_row("closed", "landed", &m2, "failure", "o/r");
+    w.merge_row("closed", "check_failed", &m2, "success", "o/r");
+    w.merge_row("closed", "landed", &m2, "success", "other/repo");
+    let (v, exit) = w.run();
+    refused(&w, &v, exit, "not_accepted");
+    assert_eq!(
+        v["detail"],
+        json!({"commit": m2, "why": "no_checked_merge"})
+    );
+
+    // 4. Break-glass machine merge m2 at the tip is NEVER exempted by `past` (R25, R75).
+    let mut req = w.request();
+    req["past"] = json!([m2]);
+    let (v, exit) = w.run_with(&req);
+    refused(&w, &v, exit, "not_accepted");
+    assert_eq!(
+        v["detail"],
+        json!({"commit": m2, "why": "no_checked_merge"})
+    );
+
+    // 5. Machine merge m2 WITHOUT accepting review (even with checked merge object) ->
+    // `no_accepting_review`.
+    let mut w = make_world(
+        &[(&c0, vec![]), (&m1, vec![&c0, &h1]), (&m2, vec![&m1, &h2])],
+        &[(&h1, "o/r")],
+    );
+    w.merge_row("closed", "landed", &m2, "success", "o/r");
+    let (v, exit) = w.run();
+    refused(&w, &v, exit, "not_accepted");
+    assert_eq!(
+        v["detail"],
+        json!({"commit": m2, "why": "no_accepting_review"})
+    );
+
+    // 6. Machine merge m2 WITH review AND valid checked merge object -> installed!
+    let mut w = make_world(
+        &[(&c0, vec![]), (&m1, vec![&c0, &h1]), (&m2, vec![&m1, &h2])],
+        &[(&h1, "o/r"), (&h2, "o/r")],
+    );
+    w.merge_row("closed", "landed", &m2, "success", "o/r");
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+
+    // 7. Once a later accepted merge m3 is the tip, `past` steps over an un-checked machine merge
+    // m2 (design record 2.4).
+    let mut w = make_world(
+        &[
+            (&c0, vec![]),
+            (&m1, vec![&c0, &h1]),
+            (&m2, vec![&m1, &h2]),
+            (&m3, vec![&m2, &h3]),
+        ],
+        &[(&h1, "o/r"), (&h2, "o/r"), (&h3, "o/r")],
+    );
+    let mut req = w.request();
+    req["past"] = json!([m2]);
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+
+    // 8. Unreadable tree in `ap deliver` records `tree_differs` (decision 4).
+    let mut w = W::new();
+    w.unreadable_accept = Some(c(1));
+    not_accepted(&mut w, &c(1), "tree_differs");
+
+    // 9. Second call site (`etc` operations repository): machine merge checked via the same
+    // function, refused `no_checked_merge` without its merge object, installed with it.
+    let mut w = W::ops();
+    w.xchain = vec![
+        Commit {
+            id: c0.clone(),
+            parents: vec![],
+            tree: r75_git_ok(&repo, &["rev-parse", &format!("{c0}^{{tree}}")]),
+        },
+        Commit {
+            id: m1.clone(),
+            parents: vec![c0.clone(), h1.clone()],
+            tree: r75_git_ok(&repo, &["rev-parse", &format!("{m1}^{{tree}}")]),
+        },
+        Commit {
+            id: m2.clone(),
+            parents: vec![m1.clone(), h2.clone()],
+            tree: r75_git_ok(&repo, &["rev-parse", &format!("{m2}^{{tree}}")]),
+        },
+    ];
+    w.xheads.clear();
+    w.xheads.insert(
+        h1.clone(),
+        r75_git_ok(&repo, &["rev-parse", &format!("{h1}^{{tree}}")]),
+    );
+    w.xheads.insert(
+        h2.clone(),
+        r75_git_ok(&repo, &["rev-parse", &format!("{h2}^{{tree}}")]),
+    );
+    w.xhead = Some(c0.clone());
+    for (idx, hid) in [h1.as_str(), h2.as_str()].into_iter().enumerate() {
+        let key = format!("xrv-r75-{idx}");
+        let report = w.p(&format!("reports/{key}.md"));
+        let bytes = format!("Verdict: accept\n{hid}\n");
+        std::fs::write(&report, &bytes).unwrap();
+        w.reviews.push(json!({
+            "id": oid("review", &key),
+            "kind": "packet",
+            "head": hid,
+            "status": "closed",
+            "verdict": "accept",
+            "repository": "o/ops",
+            "report": report,
+            "report_sha256": sha(bytes.as_bytes()),
+            "closed_at": format!("2026-11-13T00:02:{idx:02}Z"),
+        }));
+    }
+    let xclone = w.xclone();
+    w.real_accept.insert(xclone, repo.clone());
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+
+    // Without checked merge object for ops repo -> etc not_accepted / no_checked_merge.
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(v["etc"]["result"], "not_accepted", "{v}");
+    assert_eq!(
+        v["etc"]["detail"],
+        json!({"commit": m2, "why": "no_checked_merge"}),
+        "{v}"
+    );
+
+    // With checked merge object for ops repo -> etc installed.
+    w.merge_row("closed", "landed", &m2, "success", "o/ops");
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(v["etc"]["result"], "installed", "{v}");
 }

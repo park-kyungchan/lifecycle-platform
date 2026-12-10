@@ -50,15 +50,86 @@ export FAKE_ONT_DB=$scratch/reviews.jsonl
 : >"$FAKE_ONT_DB"
 export FAKE_ONT_GETS=$scratch/gets.log
 : >"$FAKE_ONT_GETS"
+export FAKE_ONT_MERGE_SEARCHES=$scratch/merge-searches.log
+: >"$FAKE_ONT_MERGE_SEARCHES"
 
 cat >"$scratch/bin/ap" <<'EOF'
 #!/usr/bin/env bash
-[[ $# -eq 3 && $1 == policy && $2 == check ]] || exit 2
-if grep -q INVALID -- "$3"; then
-  echo '{"error":{"code":"policy_invalid"}}' >&2
+set -euo pipefail
+if [[ $# -eq 3 && $1 == policy && $2 == check ]]; then
+  if grep -q INVALID -- "$3"; then
+    echo '{"error":{"code":"policy_invalid"}}' >&2
+    exit 2
+  fi
+  echo '{"status":"ok"}'
+  exit 0
+fi
+if [[ $# -eq 5 && $1 == deliver && $2 == accepts && $3 == --clone ]]; then
+  dir=$4
+  commit=$5
+  if [[ -n ${FAKE_AP_ACCEPTS_EXIT2:-} ]]; then
+    printf '{"commit":"%s","tree":"unreadable"}\n' "$commit"
+    exit 2
+  fi
+  parents=$(GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null git -C "$dir" --no-replace-objects rev-list --parents -n 1 "${commit}^{commit}" 2>/dev/null) || {
+    printf '{"commit":"%s","tree":"unreadable"}\n' "$commit"
+    exit 2
+  }
+  # shellcheck disable=SC2206
+  p=($parents)
+  if [[ ${#p[@]} -ne 3 ]]; then
+    printf '{"commit":"%s","tree":"not_a_merge"}\n' "$commit"
+    exit 1
+  fi
+  trees=$(GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null git -C "$dir" --no-replace-objects rev-parse "${commit}^{tree}" "${p[2]}^{tree}" 2>/dev/null) || {
+    printf '{"commit":"%s","tree":"unreadable"}\n' "$commit"
+    exit 2
+  }
+  # shellcheck disable=SC2206
+  t=($trees)
+  [[ ${#t[@]} -eq 2 ]] || {
+    printf '{"commit":"%s","tree":"unreadable"}\n' "$commit"
+    exit 2
+  }
+  rc=0
+  base=$(GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null git -C "$dir" --no-replace-objects merge-base "${p[1]}" "${p[2]}" 2>/dev/null) || rc=$?
+  if [[ $rc -eq 1 && -z $base ]]; then
+    printf '{"commit":"%s","tree":"differs"}\n' "$commit"
+    exit 1
+  elif [[ $rc -ne 0 ]]; then
+    printf '{"commit":"%s","tree":"unreadable"}\n' "$commit"
+    exit 2
+  fi
+  if [[ $base == "${p[1]}" ]]; then
+    if [[ ${t[0]} == "${t[1]}" ]]; then
+      printf '{"commit":"%s","tree":"second_parent"}\n' "$commit"
+      exit 0
+    fi
+    printf '{"commit":"%s","tree":"differs"}\n' "$commit"
+    exit 1
+  fi
+  rc=0
+  mt=$(GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null git -C "$dir" --no-replace-objects \
+    -c merge.renames=true -c merge.renameLimit=0 -c diff.renameLimit=0 \
+    -c merge.directoryRenames=false -c merge.renormalize=false \
+    -c core.autocrlf=false -c diff.algorithm=myers \
+    merge-tree --write-tree "${p[1]}" "${p[2]}" 2>/dev/null) || rc=$?
+  if [[ $rc -eq 0 ]]; then
+    merged=${mt%%$'\n'*}
+    if [[ $merged == "${t[0]}" ]]; then
+      printf '{"commit":"%s","tree":"machine_merge"}\n' "$commit"
+      exit 0
+    fi
+    printf '{"commit":"%s","tree":"differs"}\n' "$commit"
+    exit 1
+  elif [[ $rc -eq 1 ]]; then
+    printf '{"commit":"%s","tree":"differs"}\n' "$commit"
+    exit 1
+  fi
+  printf '{"commit":"%s","tree":"unreadable"}\n' "$commit"
   exit 2
 fi
-echo '{"status":"ok"}'
+exit 2
 EOF
 cat >"$scratch/bin/cmp" <<'EOF'
 #!/usr/bin/env bash
@@ -84,39 +155,54 @@ q = json.load(sys.stdin)
 rows = [json.loads(line) for line in open(os.environ["FAKE_ONT_DB"]) if line.strip()]
 
 
-def ident(key):
-    return {"object_type": "review", "namespace": {"instance": "local", "account": "root"}, "native_key": key}
+def ident(kind, key):
+    return {"object_type": kind, "namespace": {"instance": "local", "account": "root"}, "native_key": key}
 
 
 def fields_of(r):
     out = {}
     for k, v in r.items():
-        if k != "key":
-            out[k] = {"kind": "value", "value": ident(v) if k == "carried_from" else v}
+        if k not in ("key", "object_type"):
+            out[k] = {"kind": "value", "value": ident("review", v) if k == "carried_from" else v}
     return out
 
 
 if verb == ["get"]:
     with open(os.environ["FAKE_ONT_GETS"], "a") as log:
         log.write(q["id"]["native_key"] + "\n")
-    assert sorted(q) == ["id"] and q["id"] == ident(q["id"]["native_key"]), q
+    assert sorted(q) == ["id"] and q["id"] == ident("review", q["id"]["native_key"]), q
     stale = {"fields": {"kind": {"kind": "value", "value": "stale"}}}
     objects = [
         {"id": q["id"], "observations": [stale, {"fields": fields_of(r)}]}
         for r in rows
-        if r["key"] == q["id"]["native_key"]
+        if r.get("object_type", "review") == "review" and r["key"] == q["id"]["native_key"]
     ]
     print(json.dumps({"status": "ok", "result": {"objects": objects}}))
     sys.exit(0)
-assert q["object_type"] == "review"
+kind = q["object_type"]
 conds = q["where"]["all"]
-assert sorted(c["eq"][0] for c in conds) == ["head", "kind", "status"], conds
-chosen = [r for r in rows if all(r.get(c["eq"][0]) == c["eq"][1] for c in conds)]
+if kind == "review":
+    assert sorted(c["eq"][0] for c in conds) == ["head", "kind", "status"], conds
+elif kind == "merge":
+    assert sorted(c["eq"][0] for c in conds) == ["check_conclusion", "merged_commit", "outcome"], conds
+    if os.environ.get("FAKE_ONT_MERGE_SEARCHES"):
+        with open(os.environ["FAKE_ONT_MERGE_SEARCHES"], "a") as log:
+            log.write(json.dumps(conds) + "\n")
+    if os.environ.get("FAKE_ONT_MERGE_FAIL"):
+        print("{}")
+        sys.exit(1)
+else:
+    raise AssertionError(f"unexpected object_type: {kind}")
+chosen = [
+    r for r in rows
+    if r.get("object_type", "review") == kind
+    and all(r.get(c["eq"][0]) == c["eq"][1] for c in conds)
+]
 page = int(os.environ.get("FAKE_ONT_PAGE", "0")) or 1000
 start = int(q.get("continuation") or 0)
 chunk = chosen[start:start + page]
 more = str(start + page) if start + page < len(chosen) else None
-objects = [{"id": ident(r["key"]), "head": {"fields": fields_of(r)}} for r in chunk]
+objects = [{"id": ident(kind, r["key"]), "head": {"fields": fields_of(r)}} for r in chunk]
 print(json.dumps({"status": "ok", "result": {"basis": {"qualified": True}, "objects": objects, "continuation": more}}))
 EOF
 chmod 0755 "$scratch/bin/ap" "$scratch/bin/cmp" "$scratch/bin/date" "$scratch/bin/ont"
@@ -687,6 +773,101 @@ before=$(sig)
 inst install "${M[28]}"
 ok "a recorded commit the repository holds but that is no ancestor is not_forward" contains "$ERR" not_forward
 ok "not_forward of an unrelated record writes nothing" equals "$(sig)" "$before"
+
+# spec: specs/ap/deliver.md#R75
+# ---- machine merge (moved base) with and without its checked merge object --------------------------------------------
+add_merge() { # <key> <status> <outcome> <merged_commit> <check_conclusion> <repository>
+  printf '{"object_type":"merge","key":"%s","status":"%s","outcome":"%s","merged_commit":"%s","check_conclusion":"%s","repository":"%s"}\n' \
+    "$@" >>"$FAKE_ONT_DB"
+}
+# Up-to-date merges above never queried `merge` in the store.
+ok "up-to-date merges never searched merge objects" equals "$(<"$FAKE_ONT_MERGE_SEARCHES")" ""
+
+# Branch feature-29 from M[28], advance main with an unrelated file (M[29a]), then merge feature-29 cleanly (M[29]).
+git -C "$work" checkout -q -b feature-29 "${M[28]}"
+policy_text 29 >"$work/host/etc/agent-platform/policy.json"
+git -C "$work" add -A
+git -C "$work" commit -q -m "change 29"
+H[29]=$(git -C "$work" rev-parse HEAD)
+git -C "$work" checkout -q main
+git -C "$work" checkout -q -b feature-29a main
+echo moved >"$work/moved-base.txt"
+git -C "$work" add -A
+git -C "$work" commit -q -m "move base"
+H[29a]=$(git -C "$work" rev-parse HEAD)
+git -C "$work" checkout -q main
+git -C "$work" merge -q --no-ff -m "Merge pull request #290 from owner/feature-29a" feature-29a
+M[29a]=$(git -C "$work" rev-parse HEAD)
+git -C "$work" merge -q --no-ff -m "Merge pull request #29 from owner/feature-29" feature-29
+M[29]=$(git -C "$work" rev-parse HEAD)
+# Conflict resolved by hand on a moved base (M[30]): both sides edit conflict.txt.
+git -C "$work" checkout -q -b feature-30 "${M[29]}"
+echo theirs >"$work/conflict.txt"
+git -C "$work" add -A
+git -C "$work" commit -q -m "conflict branch"
+H[30]=$(git -C "$work" rev-parse HEAD)
+git -C "$work" checkout -q main
+git -C "$work" checkout -q -b feature-30a main
+echo ours >"$work/conflict.txt"
+git -C "$work" add -A
+git -C "$work" commit -q -m "conflict main"
+H[30a]=$(git -C "$work" rev-parse HEAD)
+git -C "$work" checkout -q main
+git -C "$work" merge -q --no-ff -m "Merge pull request #300 from owner/feature-30a" feature-30a
+M[30a]=$(git -C "$work" rev-parse HEAD)
+git -C "$work" merge -q --no-ff feature-30 >/dev/null 2>&1 || true
+echo resolved >"$work/conflict.txt"
+policy_text 30 >"$work/host/etc/agent-platform/policy.json"
+git -C "$work" add -A
+git -C "$work" commit -q -m "Merge pull request #30 from owner/feature-30"
+M[30]=$(git -C "$work" rev-parse HEAD)
+refresh
+add_review r29a packet "${H[29a]}" closed accept "$repo" 290
+add_review r29 packet "${H[29]}" closed accept "$repo" 29
+add_review r30a packet "${H[30a]}" closed accept "$repo" 300
+add_review r30 packet "${H[30]}" closed accept "$repo" 30
+
+# Machine merge without its merge object is refused not_accepted.
+set_state "${M[29a]}" 28
+before=$(sig)
+inst install "${M[29]}"
+ok "machine merge without merge object exits 2" rc_is 2
+ok "machine merge without merge object is not_accepted" equals "$ERR" "not_accepted ${M[29]}"
+ok "machine merge without merge object writes nothing" equals "$(sig)" "$before"
+
+# Non-qualifying merge objects (not closed, wrong conclusion, wrong outcome, wrong repo) stay refused.
+add_merge m29_open started landed "${M[29]}" success "$repo"
+add_merge m29_fail closed landed "${M[29]}" failure "$repo"
+add_merge m29_out closed check_failed "${M[29]}" success "$repo"
+add_merge m29_repo closed landed "${M[29]}" success other/repository
+inst install "${M[29]}"
+ok "machine merge with non-qualifying merge objects is not_accepted" equals "$ERR" "not_accepted ${M[29]}"
+ok "non-qualifying merge objects write nothing" equals "$(sig)" "$before"
+
+# Exit 2 from ap deliver accepts is not_accepted (not store_unreadable).
+FAKE_AP_ACCEPTS_EXIT2=1 inst install "${M[29]}"
+ok "exit 2 from accepts exits 2" rc_is 2
+ok "exit 2 from accepts is not_accepted (not store_unreadable)" equals "$ERR" "not_accepted ${M[29]}"
+
+# Store failure during the merge search is store_unreadable.
+FAKE_ONT_MERGE_FAIL=1 inst install "${M[29]}"
+ok "store failure on merge search exits 2" rc_is 2
+ok "store failure on merge search is store_unreadable" equals "$ERR" "store_unreadable ${M[29]}"
+
+# Machine merge with its closed landed success merge object installs.
+add_merge m29_ok closed landed "${M[29]}" success "$old_repo"
+FAKE_DATE=20261105T000029Z inst install "${M[29]}"
+ok "machine merge with checked merge object installs" rc_is 0
+ok "machine merge installed policy 29" target_is 29
+
+# Conflict resolved by hand is refused tree_differs even with a merge object.
+add_merge m30_ok closed landed "${M[30]}" success "$repo"
+set_state "${M[30a]}" 29
+before=$(sig)
+inst install "${M[30]}"
+ok "conflict-resolved merge exits 2" rc_is 2
+ok "conflict-resolved merge is tree_differs" equals "$ERR" "tree_differs ${M[30]}"
+ok "conflict-resolved merge writes nothing" equals "$(sig)" "$before"
 
 if [[ $failures -ne 0 ]]; then
   printf 'test-install-etc: failed (%d of %d)\n' "$failures" "$checks" >&2

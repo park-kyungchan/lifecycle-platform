@@ -195,6 +195,21 @@ fn verbs_r5_an_answer_that_cannot_be_written_exits_4() {
     }
 }
 
+// spec: specs/ap/deliver.md#R10
+// spec: specs/ap/deliver.md#R75
+#[test]
+fn r10_r75_the_help_names_deliver_accepts() {
+    let form = "deliver accepts --clone <dir> <commit>";
+    let all = String::from_utf8(ap(&["--help"]).stdout).unwrap();
+    let line = all
+        .lines()
+        .find(|l| l.trim_start().starts_with("deliver: "))
+        .unwrap();
+    assert!(line.contains(form), "{line}");
+    let deliver = String::from_utf8(ap(&["deliver", "--help"]).stdout).unwrap();
+    assert!(deliver.contains(&format!("ap {form}")), "{deliver}");
+}
+
 // spec: specs/ap/unit.md#R50
 #[test]
 fn r50_the_help_names_defer_undefer_and_used_in_the_line_of_unit() {
