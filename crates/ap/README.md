@@ -30,7 +30,7 @@ For `install`, `origin/main` means the local ref, so run `git fetch` first; the 
 
 ## The older verbs
 
-`ap --help` and `-h`, `ap <verb> --help`, `ap version` and `--version`, and the refusal of an argument list that reaches no verb (the earlier installer's `install`, `doctor` and `render` among them): `specs/ap/verbs.md` R1 to R5.
+`ap --help`, `-h` and `ap help`, `ap <verb> --help` (and `ap request help`), `ap version` and `--version`, and the refusal of an argument list that reaches no verb (the earlier installer's `install`, `doctor` and `render` among them): `specs/ap/verbs.md` R1 to R5.
 
 `ap gate` and `ap review` are kept for a pull request handled outside `ap unit run` (and its re-level merge loop): `ap gate` waits on required checks ("The gate"), `ap gate merge` runs the bounded re-level/carry/wait/merge loop (`specs/ap/gate.md`), and `ap review start` (including carry-forward, `specs/ap/review.md`), `close` and `revoke` record or revoke the review ("One review"). `ap unit run` uses their code for its own gate, reviews and status.
 

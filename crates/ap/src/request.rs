@@ -5,6 +5,37 @@ use crate::store::{self, Actor, Applied, Found, at, bad, only, shaped, sized};
 use serde_json::{Value, json};
 use std::{ffi::OsString, io::Write, process::ExitCode};
 
+/// The usage text of `ap request` (`ap request --help` and `ap request help` print it).
+pub const HELP: &str = "Usage: ap request [--store <path>] [--text] < request.json\nRecords a message of the user as a request of the store with its words, routes it, sets requests aside, or lists the current requests of a topic; one JSON answer.\n";
+const INVALID_INPUT_HINT: &str = "Accepted ops: record {request_id, agent, session, [runtime], topic, kind (order|decision|preference|correction|stop|answer|delegation), reading, (words|words_file)+said_at | words_from {record, at}, [route: {intent|aside|unit|finding}]}; supersede {request, ...record}; route {request_id, agent, session, request, intent|aside|unit|finding}; list {[topic]}; aside {requests (1..200), reason, agent, session, request_id}";
+
+fn usage_line() -> &'static str {
+    HELP.split_once('\n').map_or(HELP, |(first, _)| first)
+}
+
+fn refusal_hint(code: &str) -> Option<&'static str> {
+    match code {
+        "usage" => Some(usage_line()),
+        "invalid_input" => Some(INVALID_INPUT_HINT),
+        _ => None,
+    }
+}
+
+/// The serialized error JSON of a refusal (`specs/ap/request.md` R4).
+pub fn refusal_json(e: &Refusal) -> Value {
+    let mut err = json!({
+        "code": e.code,
+        "field": e.field,
+        "detail": e.detail,
+        "after": e.after,
+        "request": e.request,
+    });
+    if let Some(hint) = refusal_hint(&e.code) {
+        err["hint"] = json!(hint);
+    }
+    json!({"error": err})
+}
+
 /// A refusal of the call: `after` is `record` once this call recorded the request, `request` its key.
 pub struct Refusal {
     pub code: String,
@@ -475,6 +506,47 @@ fn route(s: &mut impl System, store: Option<&str>, r: &Value) -> Result<Value, F
     check(s, store, &route, "intent")?;
     let applied = apply_route(s, store, &actor, rid, key, &route)?;
     Ok(json!({"request": key, "route": applied.outcome}))
+}
+/// `aside`: set 1 to 200 current requests aside with one reason, continuing on per-key refusals.
+fn bulk_aside(s: &mut impl System, store: Option<&str>, r: &Value) -> Result<(Value, u8), Failure> {
+    only(r, "op request_id agent session requests reason", "")?;
+    let rid = shaped(r, "request_id", 50, "._-")?;
+    let actor = actor(r)?;
+    let reason = sized(&r["reason"], "reason", 600)?;
+    let raw = r["requests"].as_array().ok_or_else(|| bad("requests"))?;
+    if raw.is_empty() {
+        return Err(bad("requests"));
+    }
+    if raw.len() > 200 {
+        return Err(fail(
+            "invalid_input",
+            "requests",
+            json!({"count": raw.len(), "limit": 200}),
+        ));
+    }
+    let mut keys = Vec::with_capacity(raw.len());
+    for (i, item) in raw.iter().enumerate() {
+        keys.push(sized(item, &format!("requests.{i}"), 512)?);
+    }
+    let mut results = Vec::with_capacity(keys.len());
+    let mut status = 0u8;
+    for (i, key) in keys.into_iter().enumerate() {
+        let item_rid = format!("{rid}-{}", i + 1);
+        let outcome = match store::set_request_aside(s, store, &actor, item_rid, (key, reason)) {
+            Ok(applied) => {
+                if applied.outcome != "applied" && applied.outcome != "already_applied" {
+                    status = 2;
+                }
+                applied.outcome
+            }
+            Err(_) => {
+                status = 2;
+                "refused".to_owned()
+            }
+        };
+        results.push(json!({"request": key, "outcome": outcome}));
+    }
+    Ok((json!({"results": results}), status))
 }
 /// `list`: the current requests of a topic, newest first, or the unrouted ones, oldest first.
 fn list(s: &mut impl System, store: Option<&str>, r: &Value) -> Result<Value, Failure> {
@@ -1022,14 +1094,15 @@ fn run(
     store: Option<&str>,
     r: &Value,
     done: &mut Option<String>,
-) -> Result<Value, Failure> {
+) -> Result<(Value, u8), Failure> {
     if !r.is_object() {
         return Err(bad("stdin"));
     }
     match r["op"].as_str() {
-        Some("record" | "supersede") => record(s, store, r, done),
-        Some("route") => route(s, store, r),
-        Some("list") => list(s, store, r),
+        Some("record" | "supersede") => record(s, store, r, done).map(|v| (v, 0)),
+        Some("route") => route(s, store, r).map(|v| (v, 0)),
+        Some("list") => list(s, store, r).map(|v| (v, 0)),
+        Some("aside") => bulk_aside(s, store, r),
         _ => Err(bad("op")),
     }
 }
@@ -1047,8 +1120,12 @@ fn refusal(f: Failure, done: Option<String>) -> Refusal {
         request: done,
     }
 }
-/// The call: the answer, or the refusal with how far the call went.
-pub fn execute(s: &mut impl System, store: Option<&str>, r: &Value) -> Result<Value, Refusal> {
+/// The call: the answer with its exit status, or the refusal with how far the call went.
+pub fn execute_status(
+    s: &mut impl System,
+    store: Option<&str>,
+    r: &Value,
+) -> Result<(Value, u8), Refusal> {
     let mut done = None;
     let result = match crate::client::resolve(s, store) {
         Ok(Some(endpoint)) => {
@@ -1059,6 +1136,10 @@ pub fn execute(s: &mut impl System, store: Option<&str>, r: &Value) -> Result<Va
         Err(f) => Err(f),
     };
     result.map_err(|f| refusal(f, done))
+}
+/// The call: the answer, or the refusal with how far the call went.
+pub fn execute(s: &mut impl System, store: Option<&str>, r: &Value) -> Result<Value, Refusal> {
+    execute_status(s, store, r).map(|(v, _)| v)
 }
 pub fn cli(argv: &[OsString]) -> ExitCode {
     let called = store::input(argv, "list").map_err(|f| refusal(f, None));
@@ -1071,17 +1152,18 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         return ExitCode::from(if written.is_ok() { 0 } else { 4 });
     }
     let result = called.and_then(|(store, text, r)| {
-        let v = execute(&mut Host, store.as_deref(), &r)?;
-        Ok(if text {
+        let (v, status) = execute_status(&mut Host, store.as_deref(), &r)?;
+        let out = if text {
             self::text(&v)
         } else {
             format!("{v}\n")
-        })
+        };
+        Ok((out, status))
     });
     let (written, status) = match result {
-        Ok(out) => (std::io::stdout().write_all(out.as_bytes()), 0),
+        Ok((out, status)) => (std::io::stdout().write_all(out.as_bytes()), status),
         Err(e) => {
-            let v = json!({"error": {"code": e.code, "field": e.field, "detail": e.detail, "after": e.after, "request": e.request}});
+            let v = refusal_json(&e);
             (writeln!(std::io::stderr(), "{v}"), 2)
         }
     };

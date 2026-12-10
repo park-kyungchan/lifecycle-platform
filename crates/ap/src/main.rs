@@ -82,7 +82,6 @@ const RUN_HELP: &str = "Usage: ap run < request.json\nOne headless Claude Code s
 const GATE_HELP: &str = "Usage: ap gate < request.json\n       ap gate merge < request.json\nWaits on a pull request's head for its required checks, and for an automatic review when the request names its reviewer; with merge, runs the bounded re-level, review carry-forward, check wait and merge loop; one JSON answer.\n";
 const UNIT_HELP: &str = "Usage: ap unit < request.json\n       ap unit add|amend|ready|drop|done [--store <path>] < request.json\n       ap unit defer|undefer|used [--store <path>] < request.json\n       ap unit ready <key> [--store <path>] [--session <id>] [--agent <name>]\n       ap unit done <key> --evidence <text> [--store <path>] [--session <id>] [--agent <name>]\n       ap unit used <key> --evidence <text> [--store <path>] [--session <id>] [--agent <name>]\n       ap unit page <key> [--for implementer|verifier|reviewer] [--digest] [--store <path>]\n       ap unit review [--store <path>] < request.json\n       ap unit review <key>|--intent <intent> [--store <path>] [--session <id>] [--agent <name>] [--again <reason>]\n       ap unit run <key> [--store <path>]\n       ap unit write <key> [--store <path>]\n       ap unit approve|reject [--store <path>] < request.json\n       ap unit approve <key> --head <hex> --reason <text> [--store <path>] [--session <id>] [--agent <name>]\nWith a request on standard input that has the member case, one case call: a past unit run again in a copy of its base and judged by its accepted tests; one record <out>.unit.json (README \"One case\").\nadd, amend, ready, drop and done write the unit's page or state as an object of the store (done closes a non-repository or host effect unit with evidence; ready runs its acceptance checks on the base); defer and undefer record the user's deferral of a unit and its end, used the first real use of a merged or done unit's result; page prints the rendered page, or with --digest its SHA-256; review has the page of a unit or the plan of an intent reviewed by a fresh session and records the review; run drives one unit of the store to stopped, accepted or merged, its repairs and updates inside, and removes the worktree of an ended unit; approve and reject record the Lead's word on an accepted unit; write has a fresh session write the page of a draft unit inside its write set, applies it as amend does and has it reviewed. The forms with a key read no standard input: the session is --session, else AP_SESSION_ID, else CLAUDE_CODE_SESSION_ID, else AGY_CONVERSATION_ID; the agent --agent, else lead; the request id is drawn anew; review chooses itself whether a look resumes the newest closed review's session or a new session gets the earlier reports; approve takes 7 to 40 hex digits of the head (README \"The unit object\", \"The page writer\").\n";
 const DELIVER_HELP: &str = "Usage: ap deliver [check|plan] < request.json\n       ap deliver accepts --clone <dir> <commit>\nInstalls the accepted tip of main (ap and content) and records the attempt in the store; one JSON record. With check it only checks the request and prints {\"status\":\"ok\"} or the refusal record; it writes nothing. With plan it evaluates Apollo release constraints, spoke connectivity and optional post-install health probes and prints one ReleasePlan JSON record. With accepts it runs the pinned merge-tree test for one commit of <dir> and prints {\"commit\",\"tree\"} without reading standard input or the store.\n";
-const REQUEST_HELP: &str = "Usage: ap request [--store <path>] [--text] < request.json\nRecords a message of the user as a request of the store with its words, routes it, or lists the current requests of a topic; one JSON answer.\n";
 const INTENT_HELP: &str = "Usage: ap intent [--store <path>] [--text] < request.json\nDrafts, amends, clarifies, leads, confirms and closes the intent of an objective with its success criteria, names its design record, or shows it; one JSON answer.\n";
 const STATUS_HELP: &str = "Usage: ap status [<key> [--requests] | --term <word>] [--text] [--store <path>]\n       ap status --brief [<intent>] [--directory <absolute path>] [--store <path>]\n       ap status --sql-brief [--text] [--store <path>]\n       ap status --wait <intent> [--timeout <seconds>] [--store <path>]\n       ap status --indicators [<intent>] [--text] [--store <path>]\n       ap status --quota\nPrints what is asked, planned, running, waiting and broken from the store alone, one intent or unit in full (an intent with its count of requests and the newest five, or all of them with --requests), or what a word of the life cycle means; reads only. With --brief it prints, for the intent named, or for each open intent whose directory is --directory or, without it, the working directory, one block of at most 40 short lines: its status and Lead, the next action, criteria, units (stopped, waiting for the Lead, owing a use, running, ready), its open findings, holds and the last delivery. With --sql-brief it calls sql_work_brief and sql_route_model (risk_tier=high) for a deterministic sub-100ms pre-turn context packet (JSON or --text). With --wait it returns, in one JSON answer, when a unit of the intent needs the Lead (unit_accepted, unit_stopped, unit_idle), a finding of severity act or urgent opens, every unit has ended, or the timeout (30 to 86400 seconds, default 14400) passes. With --indicators it prints, for each merged unit, its minutes from the first start to the merge, review rounds, repairs, first verdict, stop causes and tokens by role, and their medians. With --quota it reads the configured accounts, using live AGY and Codex quota and recent Claude stage observations.\n";
 const WORK_HELP: &str = "Usage: ap work [--store <path>]\nOne dispatch pass: starts each unit of the store that may start now as a run of ap unit run in a transient unit of the service manager, and notes on every ready unit that does not start what it waits on; one JSON answer.\n";
@@ -106,11 +105,14 @@ struct Failure<'a> {
 struct Detail<'a> {
     code: &'a str,
     field: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<&'a str>,
 }
 
 fn fail(code: &str, field: &str, status: u8) -> ExitCode {
+    let hint = (code == "usage").then(|| HELP.trim_end_matches('\n'));
     let value = Failure {
-        error: Detail { code, field },
+        error: Detail { code, field, hint },
     };
     // All diagnostics are fixed codes/selectors. Never echo input or an I/O/parser error.
     if serde_json::to_writer(io::stderr().lock(), &value).is_err()
@@ -189,8 +191,8 @@ fn main() -> ExitCode {
         return ap::unit::cli(&args[1..]);
     }
     if args.first().is_some_and(|arg| arg == "request") {
-        if args.len() == 2 && args[1] == "--help" {
-            return match io::stdout().lock().write_all(REQUEST_HELP.as_bytes()) {
+        if args.len() == 2 && (args[1] == "--help" || args[1] == "help") {
+            return match io::stdout().lock().write_all(ap::request::HELP.as_bytes()) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(_) => fail("io_error", "stdout", 4),
             };
@@ -324,7 +326,7 @@ fn main() -> ExitCode {
     {
         return ap::measure::function(name);
     }
-    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+    if matches!(args.as_slice(), [first] if first == "--help" || first == "-h" || first == "help") {
         let mut text = format!("{HELP}Verbs; the section is of crates/ap/README.md:\n");
         for (verb, form, heading) in VERBS {
             text.push_str(&verb_line(verb, form, heading));
