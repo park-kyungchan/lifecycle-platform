@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fast ont-sql v33 schema rehearsal for ontology/work.schema.json.
+# Fast ont-sql v34 schema rehearsal for ontology/work.schema.json.
 # Usage: bash ontology/rehearsal.sh /path/to/ont
 set -euo pipefail
 [[ $# == 1 ]] || { echo 'usage: rehearsal.sh /path/to/ont' >&2; exit 2; }
@@ -75,7 +75,7 @@ def created(res, kind):
     return next(e["id"] for e in res["edits"] if e["id"]["object_type"] == kind and e["change"] == "initial")
 
 
-# 1. Seed roles.json from deploy/roles.json and install work@33 into the fresh ont-sql store.
+# 1. Seed roles.json from deploy/roles.json and install work@34 into the fresh ont-sql store.
 all_roles = sorted(json.loads(ROLES_SRC.read_text(encoding="utf-8"))["principals"]["uid:0"])
 principals = {"uid:0": all_roles}
 if os.geteuid() != 0:
@@ -84,12 +84,12 @@ if os.geteuid() != 0:
 (STORE / "roles.json").chmod(0o644)
 
 schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
-assert schema["version"] == 33, schema["version"]
+assert schema["version"] == 34, schema["version"]
 inst = ok(["schema", "install", str(SCHEMA)])
-assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 33 and (STORE / "work.sqlite").is_file(), inst
+assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 34 and (STORE / "work.sqlite").is_file(), inst
 
 desc = ok(["describe"])
-assert desc["schema"]["work"]["version"] == 33
+assert desc["schema"]["work"]["version"] == 34
 assert len(desc["result"]["object_types"]) == len(schema["object_types"])
 assert len(desc["result"]["action_types"]) == len(schema["action_types"])
 
@@ -316,5 +316,70 @@ assert {"count": 1, "key": "pc/door_refused", "measure": "checks_by_host", "seco
 relevels_fn = fn("sql_relevels", {"since": "2026-01-01T00:00:00Z", "until": "2027-01-01T00:00:00Z"}, "measure")
 assert relevels_fn == {"carried_reviews": 0, "merged_units": 1, "packet_reviews": 1}, relevels_fn
 
-print("v33 ont-sql rehearsal: ok")
+# 10. work@34 additions: trunk, merge lifecycle, merge_queue view, GitHub check_run, and merge/CI SQL functions.
+trunk_id = oid("trunk", "owner/repo:main")
+base_sha, pr_head_sha, cand_sha, tree_sha = "1" * 40, "2" * 40, "3" * 40, "4" * 40
+apply("declare_trunk", "trunk-1", {"trunk": trunk_id, "repository": "owner/repo", "branch": "main", "tip": base_sha})
+merge_rev = created(apply("start_unit_review", "mrev-1", {
+    "kind": "packet", "repository": "owner/repo", "pull_request": 42, "head": pr_head_sha,
+    "model": "fixture-model", "effort": "high", "prompt": "/tmp/pm.md", "prompt_sha256": "d" * 64,
+    "round": 1, "family": "openai", "author_family": "anthropic",
+}, role="dispatch"), "review")
+apply("close_unit_review", "mrev-1-close", {
+    "review": merge_rev, "verdict": "accept", "report": "/tmp/rm.md", "report_sha256": "e" * 64,
+    "session": "rehearsal-reviewer",
+}, role="dispatch")
+merge_id = created(apply("request_merge", "mreq-1", {
+    "trunk": trunk_id, "repository": "owner/repo", "pull_request": 42, "head": pr_head_sha,
+    "review": merge_rev, "head_branch": "feat/rehearsal", "requested_by": "rehearsal-lead",
+}), "merge")
+
+v_queue = ok(["render"], body={"view": "merge_queue", "args": {}})
+v_queue = v_queue.get("result", v_queue)
+assert v_queue["rows"] == 1 and "owner/repo" in v_queue["markdown"], v_queue
+fn_queue = fn("sql_merge_queue", {}, "watch")
+assert len(fn_queue) == 1 and fn_queue[0]["pull_request"] == 42 and fn_queue[0]["status"] == "queued", fn_queue
+
+apply("start_merge", "mstart-1", {
+    "merge": merge_id, "trunk": trunk_id, "review": merge_rev, "mode": "machine_merge",
+    "base": base_sha, "candidate": cand_sha, "candidate_tree": tree_sha,
+    "overlap_files": 0, "overlap_guarded": False, "relevels": 0, "queued_seconds": 10,
+}, role="train")
+apply("permit_landing", "mperm-1", {"merge": merge_id, "trunk": trunk_id, "review": merge_rev}, role="train")
+apply("close_merge", "mclose-1", {
+    "merge": merge_id, "trunk": trunk_id, "outcome": "landed", "merged_commit": cand_sha,
+    "check_conclusion": "success", "check_seconds": 20, "landing_seconds": 30,
+}, role="train")
+apply("mark_merge_installed", "minst-1", {"merge": merge_id, "install_seconds": 40}, role="deliver")
+
+gh_host = oid("host", "github")
+apply("declare_host", "host-gh", {"host": gh_host, "node": "github-actions", "machine": "hosted"})
+apply("record_check_run", "chk-gh-run", {
+    "host": gh_host, "command": "rust", "duration_seconds": 100, "lock_wait_seconds": 0,
+    "started_at": "2026-11-29T00:02:00Z", "ended_at": "2026-11-29T00:03:40Z",
+    "repository": "owner/repo", "pull_request": 42, "head": pr_head_sha,
+    "event": "pull_request", "external_id": "gh-run-1", "conclusion": "success",
+    "queued_seconds": 5, "run_kind": "run",
+}, role="measure")
+apply("record_check_run", "chk-gh-job", {
+    "host": gh_host, "command": "rust/test", "duration_seconds": 80, "lock_wait_seconds": 0,
+    "started_at": "2026-11-29T00:02:00Z", "ended_at": "2026-11-29T00:03:20Z",
+    "repository": "owner/repo", "pull_request": 42, "head": pr_head_sha,
+    "event": "pull_request", "external_id": "gh-job-1", "conclusion": "success",
+    "queued_seconds": 2, "run_kind": "job",
+}, role="measure")
+
+merge_flow = fn("sql_merge_flow", {"since": "2026-01-01T00:00:00Z", "until": "2027-01-01T00:00:00Z"}, "train")
+assert {"count": 1, "key": "landed/machine_merge", "measure": "merges", "seconds": 30} in merge_flow, merge_flow
+assert {"count": 1, "key": "within_15_min", "measure": "install_seconds", "seconds": 40} in merge_flow, merge_flow
+ci_flow = fn("sql_ci_flow", {"since": "2026-11-29T00:00:00Z", "until": "2026-11-29T01:00:00Z"}, "measure")
+assert {"count": 1, "key": "pull_request/success", "measure": "check_seconds", "seconds": 100} in ci_flow, ci_flow
+assert {"count": 1, "key": "rust/test", "measure": "job_seconds", "seconds": 80} in ci_flow, ci_flow
+assert {"count": 1, "key": "landed_head", "measure": "pull_request_seconds", "seconds": 100} in ci_flow, ci_flow
+waste_v34 = fn("sql_waste", {"since": "2026-11-29T00:00:00Z", "until": "2026-11-29T01:00:00Z"}, "measure")
+assert {"count": 1, "key": "github", "measure": "checks_by_host", "seconds": 100} in waste_v34, waste_v34
+overlap_fn = fn("sql_write_set_overlap", {}, "watch")
+assert overlap_fn == [], overlap_fn
+
+print("v34 ont-sql rehearsal: ok")
 PY

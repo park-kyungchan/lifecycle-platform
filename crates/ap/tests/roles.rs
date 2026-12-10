@@ -16,7 +16,7 @@ use std::{
 
 const SCHEMA: &str = include_str!("../../../ontology/work.schema.json");
 const STAGES: [&str; 5] = ["implementer", "fixer", "verifier", "reviewer", "writer"];
-const SERVICES: [&str; 4] = ["dispatch", "deliver", "watch", "measure"];
+const SERVICES: [&str; 5] = ["dispatch", "deliver", "watch", "measure", "train"];
 
 fn repo(path: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -41,9 +41,9 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
 #[test]
 fn grants_hold_the_roles_of_the_table() {
     let s = schema();
-    assert_eq!(s["version"], 33);
+    assert_eq!(s["version"], 34);
     let grants = s["grants"].as_array().unwrap();
-    assert_eq!(grants.len(), 11);
+    assert_eq!(grants.len(), 12);
     // The grant without a role: the reads and derivations of all kept OTs, no actions or functions.
     let base = &grants[0];
     assert!(base.get("role").is_none());
@@ -53,7 +53,7 @@ fn grants_hold_the_roles_of_the_table() {
     assert_eq!(base["functions"], json!([]));
     let read = base["read"].clone();
     assert!(!strings(&read).is_empty() && !strings(&base["derive"]).is_empty());
-    let table: Vec<&str> = ["lead", "dispatch", "deliver", "watch", "measure"]
+    let table: Vec<&str> = ["lead", "dispatch", "deliver", "watch", "measure", "train"]
         .into_iter()
         .chain(STAGES)
         .collect();
@@ -103,6 +103,7 @@ fn grants_hold_the_roles_of_the_table() {
     for gate in [
         "approve_unit",
         "complete_unit",
+        "declare_trunk",
         "grant_owner_word",
         "record_principle",
         "revoke_owner_word",
@@ -126,7 +127,12 @@ fn grants_hold_the_roles_of_the_table() {
     // The services hold what their programs apply and call.
     assert_eq!(
         held["deliver"]["actions"],
-        json!(["close_install", "record_release_plan", "start_install"])
+        json!([
+            "close_install",
+            "mark_merge_installed",
+            "record_release_plan",
+            "start_install"
+        ])
     );
     assert_eq!(
         strings(&held["deliver"]["functions"]),
@@ -160,11 +166,13 @@ fn grants_hold_the_roles_of_the_table() {
             "share",
             "sql_check_host",
             "sql_merge_clearance",
+            "sql_merge_queue",
             "sql_open_sessions",
             "sql_route_model",
             "sql_stop_disposition",
             "sql_units_owing_use",
-            "sql_work_brief"
+            "sql_work_brief",
+            "sql_write_set_overlap"
         ]
     );
     assert_eq!(
@@ -174,12 +182,14 @@ fn grants_hold_the_roles_of_the_table() {
             "share",
             "sql_check_host",
             "sql_merge_clearance",
+            "sql_merge_queue",
             "sql_open_sessions",
             "sql_route_model",
             "sql_stop_disposition",
             "sql_unit_trace",
             "sql_units_owing_use",
-            "sql_work_brief"
+            "sql_work_brief",
+            "sql_write_set_overlap"
         ]
     );
     let dispatch_actions = strings(&held["dispatch"]["actions"]);
@@ -198,6 +208,8 @@ fn grants_hold_the_roles_of_the_table() {
         "record_session_event",
         "upsert_automation_rule",
         "record_check_run",
+        "request_merge",
+        "withdraw_merge",
     ] {
         assert!(dispatch_actions.contains(&a.to_owned()), "{a}");
     }
@@ -222,8 +234,11 @@ fn grants_hold_the_roles_of_the_table() {
             "cost",
             "flow",
             "share",
+            "sql_ci_flow",
             "sql_cost_by_role",
             "sql_merge_clearance",
+            "sql_merge_flow",
+            "sql_merge_queue",
             "sql_relevels",
             "sql_route_model",
             "sql_stop_disposition",
@@ -232,6 +247,22 @@ fn grants_hold_the_roles_of_the_table() {
             "sql_waste",
             "sql_work_brief"
         ]
+    );
+    assert_eq!(
+        held["train"]["actions"],
+        json!([
+            "close_merge",
+            "merge_unit",
+            "open_finding",
+            "permit_landing",
+            "refuse_merge",
+            "start_merge",
+            "sync_trunk"
+        ])
+    );
+    assert_eq!(
+        strings(&held["train"]["functions"]),
+        ["sql_merge_flow", "sql_merge_queue"]
     );
     // Every action of a service role is an action type of the schema.
     for role in SERVICES {
