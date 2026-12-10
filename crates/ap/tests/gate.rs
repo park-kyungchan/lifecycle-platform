@@ -1962,3 +1962,62 @@ mod merge_loop {
         assert!(fake.merge_calls.is_empty(), "{ans}");
     }
 }
+
+fn started(name: &str, conclusion: &str, at: &str) -> Value {
+    let mut c = check(name, "COMPLETED", Some(conclusion), true);
+    c["startedAt"] = json!(at);
+    c
+}
+
+// spec: specs/ap/merge.md#R7
+/// The rollup of PR 588 (2026-12-10): the draft run's `rust` SKIPPED (14:09:38Z) beside the ready
+/// run's `rust` SUCCESS (14:14:26Z) on one head. Only the newest run decides: the gate passes.
+#[test]
+fn gate_judges_the_newest_run_of_a_check() {
+    let checks = vec![
+        started("rust", "SKIPPED", "2026-12-10T14:09:38Z"),
+        started("rust", "SUCCESS", "2026-12-10T14:14:26Z"),
+    ];
+    let mut gh = Gh::new(vec![view("OPEN", false, H, checks, vec![bot(H, "completed")])]);
+    let (v, code) = gate(&mut gh, json!({}));
+    assert_eq!((v["end"].as_str(), code), (Some("passed"), 0), "{v}");
+    assert_eq!(
+        v["checks"],
+        json!([{"name":"rust","state":"SUCCESS","run":"https://github.com/o/r/actions/runs/rust"}])
+    );
+    // The newer run failing still fails, whatever an older run said.
+    let checks = vec![
+        started("rust", "SUCCESS", "2026-12-10T14:09:38Z"),
+        started("rust", "FAILURE", "2026-12-10T14:14:26Z"),
+    ];
+    let mut gh = Gh::new(vec![view("OPEN", false, H, checks, vec![])]);
+    let (v, code) = gate(&mut gh, json!({}));
+    assert_eq!((v["end"].as_str(), code), (Some("check_failed"), 11), "{v}");
+    // A ready pull request whose only entry is SKIPPED still fails.
+    let checks = vec![started("rust", "SKIPPED", "2026-12-10T14:09:38Z")];
+    let mut gh = Gh::new(vec![view("OPEN", false, H, checks, vec![])]);
+    let (v, code) = gate(&mut gh, json!({}));
+    assert_eq!((v["end"].as_str(), code), (Some("check_failed"), 11), "{v}");
+}
+
+// spec: specs/ap/merge.md#R7
+/// After the gate's own ready mark, a check whose only entry is the draft run's SKIPPED one is
+/// waited for, and the run the mark starts decides.
+#[test]
+fn gate_waits_for_the_check_after_its_ready_mark() {
+    let skipped = started("rust", "SKIPPED", "2026-12-10T14:09:38Z");
+    let mut gh = Gh::new(vec![
+        view("OPEN", true, H, vec![skipped.clone()], vec![]),
+        view("OPEN", false, H, vec![skipped.clone()], vec![]),
+        view(
+            "OPEN",
+            false,
+            H,
+            vec![skipped, started("rust", "SUCCESS", "2026-12-10T14:14:26Z")],
+            vec![bot(H, "completed")],
+        ),
+    ]);
+    let (v, code) = gate(&mut gh, json!({}));
+    assert_eq!((v["end"].as_str(), code), (Some("passed"), 0), "{v}");
+    assert_eq!(v["marked_ready"], true);
+}
