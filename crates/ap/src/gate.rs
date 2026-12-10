@@ -430,9 +430,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
             c["state"] == "PENDING" || (a["marked_ready"] == true && c["state"] == "SKIPPED")
         };
         let judged: Vec<_> = v.checks.iter().filter(|c| c["judged"] != false).collect();
-        let bad = judged
-            .iter()
-            .find(|c| c["state"] != "SUCCESS" && !waits(c));
+        let bad = judged.iter().find(|c| c["state"] != "SUCCESS" && !waits(c));
         if let Some(c) = bad {
             a["failed_check"] = (*c).clone();
             if let Some(run_id) = job_not_started(s, &q, c) {

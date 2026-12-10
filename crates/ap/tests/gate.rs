@@ -1978,7 +1978,13 @@ fn gate_judges_the_newest_run_of_a_check() {
         started("rust", "SKIPPED", "2026-12-10T14:09:38Z"),
         started("rust", "SUCCESS", "2026-12-10T14:14:26Z"),
     ];
-    let mut gh = Gh::new(vec![view("OPEN", false, H, checks, vec![bot(H, "completed")])]);
+    let mut gh = Gh::new(vec![view(
+        "OPEN",
+        false,
+        H,
+        checks,
+        vec![bot(H, "completed")],
+    )]);
     let (v, code) = gate(&mut gh, json!({}));
     assert_eq!((v["end"].as_str(), code), (Some("passed"), 0), "{v}");
     assert_eq!(
