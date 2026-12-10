@@ -305,6 +305,10 @@ struct W {
     /// Optional scripted `(exit, stdout)` answers for `merge-tree --write-tree <first> <second>`
     /// in fake git (R75 decision 4 tests).
     merge_tree_reply: BTreeMap<(String, String), (i32, String)>,
+    /// Optional override for `System::wall()` (R76 tests).
+    wall_override: Option<std::time::SystemTime>,
+    /// Optional scripted reply for the next `mark_merge_installed` action (R76 tests).
+    mark_merge_reply: Option<Value>,
 }
 
 #[derive(Clone)]
@@ -440,6 +444,8 @@ impl W {
             temp_owner: BTreeMap::new(),
             merge_base_reply: BTreeMap::new(),
             merge_tree_reply: BTreeMap::new(),
+            wall_override: None,
+            mark_merge_reply: None,
         };
         w.lock = w.p("deliver.lock");
         for n in 1..=k {
@@ -929,9 +935,16 @@ impl W {
             }
             ["rev-list", "--first-parent", "--parents", range] => {
                 let (from, to) = range.split_once("..").unwrap();
-                assert_eq!(to, self.tip());
+                let Some(to_idx) = self.chain.iter().position(|c| c.id == to) else {
+                    return Self::text(false, "");
+                };
+                if let Some(from_idx) = self.chain.iter().position(|c| c.id == from)
+                    && from_idx >= to_idx
+                {
+                    return Self::text(true, "");
+                }
                 let mut lines = vec![];
-                for commit in self.chain.iter().rev() {
+                for commit in self.chain[..=to_idx].iter().rev() {
                     if commit.id == from {
                         break;
                     }
@@ -1166,6 +1179,49 @@ impl W {
                     return Self::ok(
                         json!({"status": "ok", "result": {"outcome": "applied", "edits": [{"change": "initial", "id": id}]}, "schema": schema}),
                     );
+                }
+                if body["action_type"] == "mark_merge_installed" {
+                    if let Some(reply) = self.mark_merge_reply.take() {
+                        return Self::ok(reply);
+                    }
+                    if let Some(inst) = p.get("install") {
+                        let ok_inst = self.installs.iter().any(|i| {
+                            &i["id"] == inst
+                                && i["status"] == "closed"
+                                && i["outcome"] == "installed"
+                        });
+                        if !ok_inst {
+                            return Self::ok(json!({
+                                "status": "refused",
+                                "code": "submission_criteria",
+                                "failed": ["install_not_closed"]
+                            }));
+                        }
+                    }
+                    let Some(row) = self.merges.iter_mut().find(|m| m["id"] == p["merge"]) else {
+                        return Self::ok(json!({
+                            "status": "refused",
+                            "code": "submission_criteria",
+                            "failed": ["merge_not_landed"]
+                        }));
+                    };
+                    if row["outcome"] != "landed" || !row["installed_at"].is_null() {
+                        return Self::ok(json!({
+                            "status": "refused",
+                            "code": "submission_criteria",
+                            "failed": ["merge_not_landed"]
+                        }));
+                    }
+                    row["installed_at"] = json!("2026-11-14T12:00:00Z");
+                    row["install_seconds"] = p["install_seconds"].clone();
+                    if let Some(inst) = p.get("install") {
+                        row["install"] = inst.clone();
+                    }
+                    return Self::ok(json!({
+                        "status": "ok",
+                        "result": {"outcome": "applied", "edits": [{"change": "update", "id": p["merge"]}]},
+                        "schema": schema
+                    }));
                 }
                 assert_eq!(body["action_type"], "close_install");
                 if self.close_fails {
@@ -1415,6 +1471,10 @@ impl System for W {
     }
     fn now(&self) -> std::time::Instant {
         std::time::Instant::now() + self.clock_offset
+    }
+    fn wall(&self) -> std::time::SystemTime {
+        self.wall_override
+            .unwrap_or_else(|| std::time::SystemTime::now() + self.clock_offset)
     }
     fn pause(&mut self, duration: std::time::Duration) {
         if self.advance_on_pause.is_zero() {
@@ -1971,6 +2031,7 @@ fn d4_search_names_required_properties_only() {
         let allowed: &[&str] = match s["object_type"].as_str().unwrap() {
             "review" => &["kind", "head", "status"],
             "install" => &["target", "status", "commit", "kind"],
+            "merge" => &["outcome", "status"],
             other => panic!("search of {other}"),
         };
         for f in s["where"]["all"].as_array().unwrap() {
@@ -3307,7 +3368,7 @@ fn d2_exit_codes_of_the_limits() {
 
 // ---- D7 the record -----------------------------------------------------------------------------
 
-const MEMBERS: [&str; 22] = [
+const MEMBERS: [&str; 23] = [
     "at",
     "by",
     "repository",
@@ -3330,6 +3391,7 @@ const MEMBERS: [&str; 22] = [
     "output",
     "schema",
     "roles",
+    "merges",
 ];
 fn members(v: &Value) -> Vec<String> {
     let mut keys: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
@@ -3786,6 +3848,8 @@ fn d10_exact_calls_of_an_install() {
                 "rollback_binary": kept, "rollback_content": w.tarball()}}),
         ),
         index,
+        // R76: search landed merges at the end of every installed/current run.
+        search("merge", vec![eq("outcome", json!("landed"))]),
     ];
     let got_calls: Vec<(String, Vec<String>, Value)> = w
         .calls
@@ -9359,13 +9423,19 @@ fn r75_deliver_accepts_machine_merge_only_with_checked_merge_and_review() {
         w
     };
 
-    // 1. Up-to-date merge m1 alone: accepted WITHOUT searching `merge` objects in the store.
+    // 1. Up-to-date merge m1 alone: accepted WITHOUT querying `merge` objects in step 6 (R75);
+    // only R76's post-install landed-merge scan queries `merge`.
     let mut w = make_world(&[(&c0, vec![]), (&m1, vec![&c0, &h1])], &[(&h1, "o/r")]);
     let (v, exit) = w.run();
     assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
     assert!(
-        w.searches().iter().all(|q| q["object_type"] != "merge"),
-        "up-to-date merge must not query merge objects: {:?}",
+        w.searches().iter().all(|q| q["object_type"] != "merge"
+            || !q["where"]["all"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["eq"][0] == "merged_commit")),
+        "up-to-date merge must not query checked_merge in step 6: {:?}",
         w.searches()
     );
 
@@ -9513,4 +9583,175 @@ fn r75_deliver_accepts_machine_merge_only_with_checked_merge_and_review() {
     let (v, exit) = w.run();
     assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
     assert_eq!(v["etc"]["result"], "installed", "{v}");
+}
+
+// spec: specs/ap/deliver.md#R35
+// spec: specs/ap/deliver.md#R76
+#[test]
+fn r76_marks_landed_merges_on_installed_and_current_and_counts_unrecorded() {
+    let wall = std::time::UNIX_EPOCH
+        + std::time::Duration::from_secs(ap::run::parse_rfc3339("2026-11-14T12:10:00Z").unwrap());
+
+    // 1. Pair install c(0) -> c(3): c(1) has no merge object (unrecorded), c(2) and c(3) are
+    // unmarked landed merges, and another landed merge at other() is not on the chain.
+    let mut w = W::with(3);
+    w.wall_override = Some(wall);
+    let m2 = w.merge_row("closed", "landed", &c(2), "reused", "o/r");
+    w.merges.last_mut().unwrap()["closed_at"] = json!("2026-11-14T12:05:00Z"); // 300s ago
+    let m3 = w.merge_row("closed", "landed", &c(3), "success", "o/r");
+    w.merges.last_mut().unwrap()["closed_at"] = json!("2026-11-14T12:08:00Z"); // 120s ago
+    let m_other = w.merge_row("closed", "landed", &other(), "reused", "o/r");
+    w.merges.last_mut().unwrap()["closed_at"] = json!("2026-11-14T12:09:00Z");
+
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(
+        v["merges"],
+        json!({"marked": 2, "already": 0, "unrecorded": 1, "failed": 0, "error": null})
+    );
+    let marks = w.applies("mark_merge_installed");
+    assert_eq!(marks.len(), 2, "{marks:?}");
+    let inst_id = oid("install", &format!("act-ap.{}.1", c(3)));
+    // Marked oldest-first (m2 then m3), both naming the closed pair install object.
+    assert_eq!(marks[0]["parameters"]["merge"], m2);
+    assert_eq!(marks[0]["parameters"]["install"], inst_id);
+    assert_eq!(marks[0]["parameters"]["install_seconds"], 300);
+    assert_eq!(marks[1]["parameters"]["merge"], m3);
+    assert_eq!(marks[1]["parameters"]["install"], inst_id);
+    assert_eq!(marks[1]["parameters"]["install_seconds"], 120);
+    // Uninstalled merge at other() was NOT marked.
+    let other_row = w.merges.iter().find(|m| m["id"] == m_other).unwrap();
+    assert!(other_row["installed_at"].is_null());
+
+    // 2. `current` run at c(3) with an unmarked older merge at c(1), c(2) unrecorded (no merge object),
+    // and c(3) already marked: walks ONLY from oldest unmarked merge c(1) to c(3), marks c(1) WITHOUT
+    // an install object, and counts c(2) as unrecorded (1).
+    let mut w = W::with(3);
+    w.wall_override = Some(wall);
+    (w.file, w.tree, w.bytes) = (Some(c(3)), Some(c(3)), binary(&c(3)));
+    let m1 = w.merge_row("closed", "landed", &c(1), "reused", "o/r");
+    w.merges.last_mut().unwrap()["closed_at"] = json!("2026-11-14T12:00:00Z"); // 600s ago
+    let _m3_done = w.merge_row("closed", "landed", &c(3), "success", "o/r");
+    w.merges.last_mut().unwrap()["closed_at"] = json!("2026-11-14T12:08:00Z");
+    w.merges.last_mut().unwrap()["installed_at"] = json!("2026-11-14T12:09:00Z");
+
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(
+        v["merges"],
+        json!({"marked": 1, "already": 0, "unrecorded": 1, "failed": 0, "error": null})
+    );
+    let marks = w.applies("mark_merge_installed");
+    assert_eq!(marks.len(), 1);
+    assert_eq!(marks[0]["parameters"]["merge"], m1);
+    assert!(marks[0]["parameters"].get("install").is_none());
+    assert_eq!(marks[0]["parameters"]["install_seconds"], 600);
+
+    // 3. `merge_not_landed` refusal (marked meanwhile) counts in `already`, NOT `failed`.
+    let mut w = W::with(2);
+    w.wall_override = Some(wall);
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    w.merge_row("closed", "landed", &c(2), "reused", "o/r");
+    w.merges.last_mut().unwrap()["closed_at"] = json!("2026-11-14T12:09:00Z");
+    w.mark_merge_reply = Some(json!({
+        "status": "refused",
+        "code": "submission_criteria",
+        "failed": ["merge_not_landed"]
+    }));
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(
+        v["merges"],
+        json!({"marked": 0, "already": 1, "unrecorded": 0, "failed": 0, "error": null})
+    );
+
+    // 4. Other refusal/failure reports in `merges.failed` + `merges.error` and changes NO end/code/exit.
+    let mut w = W::with(2);
+    w.wall_override = Some(wall);
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    w.merge_row("closed", "landed", &c(2), "reused", "o/r");
+    w.merges.last_mut().unwrap()["closed_at"] = json!("2026-11-14T12:09:00Z");
+    w.mark_merge_reply = Some(json!({
+        "status": "refused",
+        "code": "submission_criteria",
+        "failed": ["install_not_closed"]
+    }));
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(
+        v["merges"],
+        json!({"marked": 0, "already": 0, "unrecorded": 0, "failed": 1, "error": "install_not_closed"})
+    );
+
+    // 5. Refused run leaves `merges` null and calls no `mark_merge_installed`.
+    let mut w = W::new();
+    w.build_busy = true;
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("refused", "build_busy"), 2));
+    assert!(v["merges"].is_null());
+    assert!(w.applies("mark_merge_installed").is_empty());
+}
+
+// spec: specs/ap/deliver.md#R76
+#[test]
+fn r76_marks_checkout_repository_merges_without_install_object() {
+    let wall = std::time::UNIX_EPOCH
+        + std::time::Duration::from_secs(ap::run::parse_rfc3339("2026-11-14T12:10:00Z").unwrap());
+    let mut w = W::new();
+    w.wall_override = Some(wall);
+    w.real_git = true;
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+
+    // Build a real bare remote + checkout for `o/other` with 3 commits: b0 -> b1 (unrecorded) -> b2 (landed merge),
+    // with checkout starting at b0 so `ap deliver` fast-forwards it to b2.
+    let remote = w.p("remotes/o/other.git");
+    std::fs::create_dir_all(&remote).unwrap();
+    r75_git_ok(&remote, &["init", "-q", "--bare", "-b", "main"]);
+    let work = w.p("work-other");
+    std::fs::create_dir_all(&work).unwrap();
+    r75_git_ok(&work, &["init", "-q", "-b", "main"]);
+    r75_git_ok(&work, &["remote", "add", "origin", &remote]);
+    std::fs::write(format!("{work}/f.txt"), "0\n").unwrap();
+    r75_git_ok(&work, &["add", "-A"]);
+    r75_git_ok(&work, &["commit", "-q", "-m", "b0"]);
+    let b0 = r75_git_ok(&work, &["rev-parse", "HEAD"]);
+    r75_git_ok(&work, &["push", "-q", "origin", "main"]);
+
+    // Checkout cloned at b0.
+    let co_dir = w.p("checkouts/other");
+    r75_git_ok(&w.p(""), &["clone", "-q", &remote, &co_dir]);
+    assert_eq!(r75_git_ok(&co_dir, &["rev-parse", "HEAD"]), b0);
+
+    // Advance remote with b1 (unrecorded) and b2 (landed merge).
+    std::fs::write(format!("{work}/f.txt"), "1\n").unwrap();
+    r75_git_ok(&work, &["add", "-A"]);
+    r75_git_ok(&work, &["commit", "-q", "-m", "b1"]);
+    std::fs::write(format!("{work}/f.txt"), "2\n").unwrap();
+    r75_git_ok(&work, &["add", "-A"]);
+    r75_git_ok(&work, &["commit", "-q", "-m", "b2"]);
+    let b2 = r75_git_ok(&work, &["rev-parse", "HEAD"]);
+    r75_git_ok(&work, &["push", "-q", "origin", "main"]);
+
+    // Register unmarked landed merge for `o/other` at b2.
+    let m_other = w.merge_row("closed", "landed", &b2, "success", "o/other");
+    w.merges.last_mut().unwrap()["closed_at"] = json!("2026-11-14T12:07:00Z"); // 180s ago
+
+    let mut req = w.request();
+    req["checkouts"] = json!([co_dir]);
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(v["checkouts"][0]["result"], "forwarded", "{v}");
+    assert_eq!(
+        v["merges"],
+        json!({"marked": 1, "already": 0, "unrecorded": 1, "failed": 0, "error": null}),
+        "{v}"
+    );
+    let marks = w.applies("mark_merge_installed");
+    assert_eq!(marks.len(), 1);
+    assert_eq!(marks[0]["parameters"]["merge"], m_other);
+    assert!(
+        marks[0]["parameters"].get("install").is_none(),
+        "checkout repo marks without install object"
+    );
+    assert_eq!(marks[0]["parameters"]["install_seconds"], 180);
 }

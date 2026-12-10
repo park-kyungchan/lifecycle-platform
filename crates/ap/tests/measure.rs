@@ -86,6 +86,10 @@ struct Fake {
     bounds: Vec<u64>,
     /// Optional policy file path returned by `System::policy_file`.
     policy: Option<PathBuf>,
+    /// Recorded `gh` argument lists (R21).
+    gh_calls: Vec<Vec<String>>,
+    /// Scripted `(substring_of_joined_args, Answer)` replies for `gh` calls, checked in order (R21).
+    gh_replies: Vec<(String, Answer)>,
 }
 /// The limits of a read from 1,000 halved down to 1.
 const HALVED: [u64; 10] = [1000, 500, 250, 125, 62, 31, 15, 7, 3, 1];
@@ -111,6 +115,8 @@ impl Fake {
             unqualified: vec![],
             bounds: vec![],
             policy: None,
+            gh_calls: vec![],
+            gh_replies: vec![],
         }
     }
     /// The searches of `kind`, with a filter or not, fail down to the limit 3: over ap's answer bound, at 3 on the
@@ -316,6 +322,40 @@ impl Fake {
                     let s = rb.as_str().expect("reported_by string");
                     assert!(s.len() <= 40, "reported_by max_bytes: {s}");
                 }
+                if let Some(repo) = p.get("repository") {
+                    let s = repo.as_str().expect("repository string");
+                    assert!(s.len() <= 200, "repository max_bytes: {s}");
+                }
+                if let Some(head) = p.get("head") {
+                    let s = head.as_str().expect("head string");
+                    assert!(
+                        (s.len() == 40 || s.len() == 64)
+                            && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                        "head commit_or_digest: {s}"
+                    );
+                }
+                if let Some(ev) = p.get("event") {
+                    let s = ev.as_str().expect("event string");
+                    assert!(s.len() <= 40, "event max_bytes: {s}");
+                }
+                if let Some(ext) = p.get("external_id") {
+                    let s = ext.as_str().expect("external_id string");
+                    assert!(s.len() <= 100, "external_id max_bytes: {s}");
+                }
+                if let Some(c) = p.get("conclusion") {
+                    let s = c.as_str().expect("conclusion string");
+                    assert!(s.len() <= 40, "conclusion max_bytes: {s}");
+                }
+                if let Some(q) = p.get("queued_seconds") {
+                    assert!(q.as_i64().is_some(), "queued_seconds int: {q}");
+                }
+                if let Some(pr) = p.get("pull_request") {
+                    assert!(pr.as_i64().is_some(), "pull_request int: {pr}");
+                }
+                if let Some(rk) = p.get("run_kind") {
+                    let s = rk.as_str().expect("run_kind string");
+                    assert!(s.len() <= 10, "run_kind max_bytes: {s}");
+                }
                 if let Some(h) = p.get("host").and_then(|v| v["native_key"].as_str())
                     && !self.objects.contains_key(&("host".into(), h.to_owned()))
                 {
@@ -396,6 +436,32 @@ fn reply(v: &Value) -> Answer {
 }
 impl System for Fake {
     fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+        if program == "gh" {
+            self.gh_calls.push(args.to_vec());
+            let joined = args.join(" ");
+            for (needle, ans) in &self.gh_replies {
+                if joined.contains(needle) {
+                    return match ans {
+                        Ok(r) => Ok(Reply {
+                            success: r.success,
+                            exit: r.exit,
+                            stdout: r.stdout.clone(),
+                            bytes: r.bytes.clone(),
+                        }),
+                        Err(e) => Err(ap::host::Failure {
+                            code: e.code,
+                            field: e.field.clone(),
+                            detail: e.detail.clone(),
+                        }),
+                    };
+                }
+            }
+            return Err(ap::host::Failure {
+                code: "process_failed",
+                field: "gh".into(),
+                detail: json!({"cause": "spawn", "ms": 1, "bound_ms": ms}),
+            });
+        }
         assert_eq!(program, "ont");
         self.calls.push((args.to_vec(), input.clone()));
         self.bounds.push(ms);
@@ -4646,5 +4712,576 @@ fn engine_waste_ingest_and_sql_waste() {
             json!({"measure": "run_minutes", "key": "timeout", "count": 1, "seconds": 900}),
         ],
         "{waste}"
+    );
+}
+
+fn gh_ok(text: &str) -> Answer {
+    let bytes = text.as_bytes().to_vec();
+    Ok(Reply {
+        success: true,
+        exit: Some(0),
+        stdout: bytes.clone(),
+        bytes,
+    })
+}
+
+fn gh_fail(exit: i32) -> Answer {
+    Ok(Reply {
+        success: false,
+        exit: Some(exit),
+        stdout: vec![],
+        bytes: b"gh error\n".to_vec(),
+    })
+}
+
+// spec: specs/ap/measure.md#R8
+// spec: specs/ap/measure.md#R21
+#[test]
+fn r21_github_actions_ingest_records_jobs_before_runs_is_idempotent_and_handles_reused() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    f.put("host", "github", json!({"name": "github"}));
+    f.put(
+        "trunk",
+        "o/r:main",
+        json!({
+            "repository": "o/r",
+            "branch": "main",
+            "tip": "a".repeat(40),
+            "declared_at": "2026-11-18T00:00:00Z"
+        }),
+    );
+
+    let sha1 = "1".repeat(40);
+    let sha2 = "2".repeat(40);
+    let sha3 = "3".repeat(40);
+    let runs_jsonl = [
+        // 1. Completed PR run with pull_requests array populated (attempt 1 -> queued_seconds = 10).
+        json!({
+            "id": 1001,
+            "name": "rust",
+            "event": "pull_request",
+            "conclusion": "success",
+            "status": "completed",
+            "head_branch": "feat/a",
+            "head_sha": sha1,
+            "run_attempt": 1,
+            "created_at": "2026-11-18T10:00:00Z",
+            "run_started_at": "2026-11-18T10:00:10Z",
+            "updated_at": "2026-11-18T10:05:10Z",
+            "pull_requests": [{"number": 42}]
+        })
+        .to_string(),
+        // 2. Completed PR run with empty pull_requests -> resolved via `gh pr list` (head_branch + head_sha).
+        // Attempt 2 -> queued_seconds omitted.
+        json!({
+            "id": 1002,
+            "name": "rust",
+            "event": "pull_request",
+            "conclusion": "failure",
+            "status": "completed",
+            "head_branch": "feat/b",
+            "head_sha": sha2,
+            "run_attempt": 2,
+            "created_at": "2026-11-18T09:00:00Z",
+            "run_started_at": "2026-11-18T11:00:00Z",
+            "updated_at": "2026-11-18T11:03:00Z",
+            "pull_requests": []
+        })
+        .to_string(),
+        // 3. In-progress run -> skipped completely (no jobs call, not recorded, not unparsed).
+        json!({
+            "id": 1003,
+            "name": "rust",
+            "event": "push",
+            "conclusion": null,
+            "status": "in_progress",
+            "head_branch": "main",
+            "head_sha": sha3,
+            "run_attempt": 1,
+            "created_at": "2026-11-18T12:00:00Z",
+            "run_started_at": "2026-11-18T12:00:05Z",
+            "updated_at": "2026-11-18T12:01:00Z",
+            "pull_requests": []
+        })
+        .to_string(),
+        // 4. Completed push run whose jobs read fails on pass 1 -> run MUST NOT be recorded until jobs succeed.
+        json!({
+            "id": 1004,
+            "name": "rust",
+            "event": "push",
+            "conclusion": "success",
+            "status": "completed",
+            "head_branch": "main",
+            "head_sha": sha3,
+            "run_attempt": 1,
+            "created_at": "2026-11-18T12:10:00Z",
+            "run_started_at": "2026-11-18T12:10:02Z",
+            "updated_at": "2026-11-18T12:12:02Z",
+            "pull_requests": []
+        })
+        .to_string(),
+    ]
+    .join("\n");
+
+    let jobs_1001 = [
+        json!({
+            "id": 2001, "name": "test", "status": "completed", "conclusion": "success",
+            "head_sha": sha1, "created_at": "2026-11-18T10:00:10Z",
+            "started_at": "2026-11-18T10:00:15Z", "completed_at": "2026-11-18T10:04:15Z"
+        })
+        .to_string(),
+        json!({
+            "id": 2002, "name": "lint", "status": "completed", "conclusion": "success",
+            "head_sha": sha1, "created_at": "2026-11-18T10:00:10Z",
+            "started_at": "2026-11-18T10:00:12Z", "completed_at": "2026-11-18T10:01:12Z"
+        })
+        .to_string(),
+    ]
+    .join("\n");
+
+    let jobs_1002 = json!({
+        "id": 2003, "name": "test", "status": "completed", "conclusion": "failure",
+        "head_sha": sha2, "created_at": "2026-11-18T11:00:00Z",
+        "started_at": "2026-11-18T11:00:05Z", "completed_at": "2026-11-18T11:02:55Z"
+    })
+    .to_string();
+
+    let prs_json = json!([
+        {"number": 99, "headRefName": "feat/b", "headRefOid": sha2},
+        {"number": 100, "headRefName": "feat/b", "headRefOid": "9".repeat(40)}
+    ])
+    .to_string();
+
+    f.gh_replies = vec![
+        (
+            "actions/runs/1001/attempts/1/jobs".into(),
+            gh_ok(&jobs_1001),
+        ),
+        (
+            "actions/runs/1002/attempts/2/jobs".into(),
+            gh_ok(&jobs_1002),
+        ),
+        ("actions/runs/1004/attempts/1/jobs".into(), gh_fail(1)),
+        (
+            "actions/runs?created=>=2026-11-18".into(),
+            gh_ok(&runs_jsonl),
+        ),
+        ("pr list -R o/r".into(), gh_ok(&prs_json)),
+    ];
+
+    let line1 = bed.pass(&mut f, "2026-11-18");
+    // 2 jobs + 1 run for 1001, 1 job + 1 run for 1002 = 5 rows; 1003 skipped; 1004 skipped (jobs read failed, no pass error).
+    assert_eq!(
+        line1["checks"],
+        json!({"read": 5, "recorded": 5, "already_applied": 0, "unparsed": 0, "failed": 0})
+    );
+    assert_eq!(line1["failed"], json!({}));
+
+    // Verify jobs were applied BEFORE their parent run, with `measure-gh-<digest>` request ids.
+    let applies: Vec<String> = f
+        .applies()
+        .into_iter()
+        .filter(|(a, _)| a == "record_check_run")
+        .map(|(_, rid)| rid)
+        .collect();
+    let rid = |ext: &str| format!("measure-gh-{}", &hex(ext)[..32]);
+    assert_eq!(
+        applies,
+        vec![
+            rid("job:2001"),
+            rid("job:2002"),
+            rid("run:1001/1"),
+            rid("job:2003"),
+            rid("run:1002/2"),
+        ]
+    );
+
+    // Verify stored check_run properties.
+    let by_ext = |ext: &str| -> Value {
+        f.check_runs()
+            .into_iter()
+            .find(|(_, v)| v["external_id"] == ext)
+            .unwrap_or_else(|| panic!("missing {ext}"))
+            .1
+    };
+    let r1 = by_ext("run:1001/1");
+    assert_eq!(r1["host"], oid("host", "github"));
+    assert_eq!(r1["repository"], "o/r");
+    assert_eq!(r1["command"], "rust");
+    assert_eq!(r1["run_kind"], "run");
+    assert_eq!(r1["event"], "pull_request");
+    assert_eq!(r1["conclusion"], "success");
+    assert_eq!(r1["head"], sha1);
+    assert_eq!(r1["pull_request"], 42);
+    assert_eq!(r1["duration_seconds"], 300);
+    assert_eq!(r1["queued_seconds"], 10);
+    assert_eq!(r1["started_at"], "2026-11-18T10:00:10Z");
+    assert_eq!(r1["ended_at"], "2026-11-18T10:05:10Z");
+
+    let j1 = by_ext("job:2001");
+    assert_eq!(j1["host"], oid("host", "github"));
+    assert_eq!(j1["command"], "test");
+    assert_eq!(j1["run_kind"], "job");
+    assert_eq!(j1["pull_request"], 42);
+    assert_eq!(j1["duration_seconds"], 240);
+    assert_eq!(j1["queued_seconds"], 5);
+
+    let r2 = by_ext("run:1002/2");
+    assert_eq!(r2["pull_request"], 99);
+    assert_eq!(r2["conclusion"], "failure");
+    assert_eq!(r2["duration_seconds"], 180);
+    assert!(
+        r2.get("queued_seconds").is_none(),
+        "rerun omits queued_seconds"
+    );
+
+    let j3 = by_ext("job:2003");
+    assert_eq!(j3["pull_request"], 99);
+    assert_eq!(j3["duration_seconds"], 170);
+
+    // Run 1004 was NOT recorded because its jobs read failed.
+    assert!(
+        f.check_runs()
+            .iter()
+            .all(|(_, v)| v["external_id"] != "run:1004/1"),
+        "run 1004 must not be held without its jobs"
+    );
+
+    // Pass 2: run 1004's jobs now succeed; runs 1001/1 and 1002/2 are already held so their jobs
+    // MUST NOT be fetched again; simulate updated_at drift on 1001/1 to prove `request_id_reused`
+    // for an already-held `external_id` counts as `already_applied`, NOT `failed`!
+    f.gh_calls.clear();
+    let runs_pass2 = runs_jsonl.replace("2026-11-18T10:05:10Z", "2026-11-18T10:05:12Z");
+    let jobs_1004 = json!({
+        "id": 2004, "name": "python", "status": "completed", "conclusion": "success",
+        "head_sha": sha3, "created_at": "2026-11-18T12:10:02Z",
+        "started_at": "2026-11-18T12:10:05Z", "completed_at": "2026-11-18T12:11:05Z"
+    })
+    .to_string();
+    f.gh_replies = vec![
+        (
+            "actions/runs/1004/attempts/1/jobs".into(),
+            gh_ok(&jobs_1004),
+        ),
+        (
+            "actions/runs?created=>=2026-11-18".into(),
+            gh_ok(&runs_pass2),
+        ),
+        ("pr list -R o/r".into(), gh_ok(&prs_json)),
+    ];
+
+    let line2 = bed.pass(&mut f, "2026-11-18");
+    // 1001/1 (request_id_reused -> already_applied), 1002/2 (already_applied), 2004 + 1004/1 (recorded).
+    assert_eq!(
+        line2["checks"],
+        json!({"read": 4, "recorded": 2, "already_applied": 2, "unparsed": 0, "failed": 0})
+    );
+    assert_eq!(line2["failed"], json!({}));
+
+    // Verify ZERO jobs API calls were made for already-held runs 1001 and 1002!
+    let job_calls: Vec<String> = f
+        .gh_calls
+        .iter()
+        .map(|a| a.join(" "))
+        .filter(|s| s.contains("/jobs"))
+        .collect();
+    assert_eq!(
+        job_calls.len(),
+        1,
+        "only unheld run 1004 fetches jobs: {job_calls:?}"
+    );
+    assert!(job_calls[0].contains("actions/runs/1004/attempts/1/jobs"));
+}
+
+// spec: specs/ap/measure.md#R8
+// spec: specs/ap/measure.md#R21
+#[test]
+fn r21_missing_github_host_and_failed_gh_read_isolate_failures() {
+    let bed = Bed::new();
+    let cwd = bed.work("task-r21");
+    bed.file(
+        "accounts/claude-a/projects/p/s-r21.jsonl",
+        &[msg("s-r21", "2026-11-18T10:00:00Z", &cwd, "m-r21-1")],
+        "2026-11-18T10:00:01Z",
+    );
+
+    // Case 1: `host/github` NOT declared -> `unknown_host` counted in `checks.failed` and
+    // `failed.record_check_run` (exit 3), while session ingest still succeeds and no `declare_host` is applied.
+    let mut f = Fake::new(&bed.dir);
+    f.put("host", "local", json!({"name": "local"}));
+    f.put(
+        "trunk",
+        "o/r:main",
+        json!({"repository": "o/r", "branch": "main", "tip": "a".repeat(40), "declared_at": "2026-11-18T00:00:00Z"}),
+    );
+    let run_one = json!({
+        "id": 5001, "name": "rust", "event": "push", "conclusion": "success", "status": "completed",
+        "head_branch": "main", "head_sha": "a".repeat(40), "run_attempt": 1,
+        "created_at": "2026-11-18T10:00:00Z", "run_started_at": "2026-11-18T10:00:05Z",
+        "updated_at": "2026-11-18T10:01:05Z", "pull_requests": []
+    })
+    .to_string();
+    let job_one = json!({
+        "id": 6001, "name": "lint", "status": "completed", "conclusion": "success",
+        "head_sha": "a".repeat(40), "created_at": "2026-11-18T10:00:05Z",
+        "started_at": "2026-11-18T10:00:06Z", "completed_at": "2026-11-18T10:00:36Z"
+    })
+    .to_string();
+    f.gh_replies = vec![
+        ("actions/runs/5001/attempts/1/jobs".into(), gh_ok(&job_one)),
+        ("actions/runs?created=>=2026-11-18".into(), gh_ok(&run_one)),
+    ];
+    let (line, status) = measure::run(&mut f, &bed.args("2026-11-18")).unwrap();
+    assert_eq!(status, 3, "{line}");
+    assert_eq!(
+        line["runs"]["recorded"], 1,
+        "session still recorded: {line}"
+    );
+    assert_eq!(
+        line["checks"]["failed"], 1,
+        "job unknown_host failed and blocked run: {line}"
+    );
+    assert_eq!(line["failed"], json!({"record_check_run": 1}));
+    assert!(
+        f.applies().iter().all(|(a, _)| a != "declare_host"),
+        "pass never calls declare_host"
+    );
+
+    // Case 2: Failed `gh api` read for repo `o/bad` does not fail `o/good`, sessions, or pass exit (exit 0).
+    let mut f2 = Fake::new(&bed.dir);
+    f2.put("host", "local", json!({"name": "local"}));
+    f2.put("host", "github", json!({"name": "github"}));
+    f2.put(
+        "trunk",
+        "o/bad:main",
+        json!({"repository": "o/bad", "branch": "main", "tip": "b".repeat(40), "declared_at": "2026-11-18T00:00:00Z"}),
+    );
+    f2.put(
+        "trunk",
+        "o/good:main",
+        json!({"repository": "o/good", "branch": "main", "tip": "a".repeat(40), "declared_at": "2026-11-18T00:00:00Z"}),
+    );
+    f2.gh_replies = vec![
+        ("repos/o/bad/".into(), gh_fail(1)),
+        (
+            "repos/o/good/actions/runs/5001/attempts/1/jobs".into(),
+            gh_ok(&job_one),
+        ),
+        (
+            "repos/o/good/actions/runs?created=>=2026-11-18".into(),
+            gh_ok(&run_one),
+        ),
+    ];
+    let (line2, status2) = measure::run(&mut f2, &bed.args("2026-11-18")).unwrap();
+    assert_eq!(status2, 0, "failed gh read must not fail pass: {line2}");
+    assert_eq!(line2["runs"]["recorded"], 1);
+    assert_eq!(
+        line2["checks"]["recorded"], 2,
+        "good repo job + run recorded: {line2}"
+    );
+    assert_eq!(line2["checks"]["failed"], 0);
+    assert_eq!(line2["failed"], json!({}));
+}
+
+// Real-engine proof of work@34 CI ingest: GitHub Actions runs + jobs ingested via `ap measure sessions`
+// and read back through `ont fn sql_ci_flow` (verifying superseded vs landed_head and job_seconds).
+// spec: specs/ap/measure.md#R8
+// spec: specs/ap/measure.md#R21
+#[test]
+#[ignore = "needs the engine in ONT_BIN as uid 0; ./check runs it"]
+fn engine_r21_ci_flow_matches_ingested_actions() {
+    let ont = PathBuf::from(std::env::var("ONT_BIN").expect("ONT_BIN names the engine"));
+    let bed = Bed::new();
+    let root = &bed.dir.0;
+    let ap = root.join("ap");
+    std::fs::copy(env!("CARGO_BIN_EXE_ap"), &ap).unwrap();
+    std::fs::set_permissions(&ap, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let schema: Value =
+        serde_json::from_str(include_str!("../../../ontology/work.schema.json")).unwrap();
+    std::fs::write(root.join("schema.json"), schema.to_string()).unwrap();
+    let store_dir = root.join("store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let store = store_dir.to_str().unwrap().to_owned();
+
+    // Fake `gh` script in scratch bin dir returning two PR runs (one superseded, one landed) + jobs.
+    let bin_dir = root.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let head_old = "1".repeat(40);
+    let head_landed = "2".repeat(40);
+    let merged_sha = "3".repeat(40);
+    let base_sha = "0".repeat(40);
+    let fake_gh = bin_dir.join("gh");
+    let gh_script = format!(
+        r#"#!/usr/bin/env bash
+set -eu
+args="$*"
+if [[ "$args" == *"actions/runs/7001/attempts/1/jobs"* ]]; then
+  printf '%s\n' '{{"id":8001,"name":"test","status":"completed","conclusion":"success","head_sha":"{head_old}","created_at":"2026-11-10T10:00:00Z","started_at":"2026-11-10T10:00:10Z","completed_at":"2026-11-10T10:02:10Z"}}'
+elif [[ "$args" == *"actions/runs/7002/attempts/1/jobs"* ]]; then
+  printf '%s\n' '{{"id":8002,"name":"test","status":"completed","conclusion":"success","head_sha":"{head_landed}","created_at":"2026-11-10T10:10:00Z","started_at":"2026-11-10T10:10:05Z","completed_at":"2026-11-10T10:13:05Z"}}'
+  printf '%s\n' '{{"id":8003,"name":"lint","status":"completed","conclusion":"success","head_sha":"{head_landed}","created_at":"2026-11-10T10:10:00Z","started_at":"2026-11-10T10:10:05Z","completed_at":"2026-11-10T10:11:05Z"}}'
+elif [[ "$args" == *"actions/runs?created=>="* ]]; then
+  printf '%s\n' '{{"id":7001,"name":"rust","event":"pull_request","conclusion":"success","status":"completed","head_branch":"feat/x","head_sha":"{head_old}","run_attempt":1,"created_at":"2026-11-10T10:00:00Z","run_started_at":"2026-11-10T10:00:10Z","updated_at":"2026-11-10T10:02:10Z","pull_requests":[{{"number":77}}]}}'
+  printf '%s\n' '{{"id":7002,"name":"rust","event":"pull_request","conclusion":"success","status":"completed","head_branch":"feat/x","head_sha":"{head_landed}","run_attempt":1,"created_at":"2026-11-10T10:10:00Z","run_started_at":"2026-11-10T10:10:05Z","updated_at":"2026-11-10T10:13:05Z","pull_requests":[{{"number":77}}]}}'
+else
+  exit 1
+fi
+"#
+    );
+    std::fs::write(&fake_gh, gh_script).unwrap();
+    std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path = format!(
+        "{}:{}:{}",
+        bin_dir.display(),
+        ont.parent().unwrap().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let ont_call = |args: &[&str], input: &str| -> Value {
+        let mut c = Command::new(&ont)
+            .arg("--store")
+            .arg(&store)
+            .args(args)
+            .env("PATH", &path)
+            .env_remove("ONT_ROLE")
+            .envs(roles_file::fn_role(args))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            c.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        }
+        let out = c.wait_with_output().unwrap();
+        serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)))
+    };
+    let installed = ont_call(
+        &[
+            "schema",
+            "install",
+            root.join("schema.json").to_str().unwrap(),
+        ],
+        "",
+    );
+    assert_eq!(installed["status"], "ok", "{installed}");
+    roles_file::put(&store_dir, &schema);
+
+    // Lead hand step: declare host `github` + trunk `o/r:main` + a landed merge for PR #77 at `head_landed`.
+    let apply = |action: &str, rid: &str, role: &str, params: Value| -> Value {
+        let v = ont_call(
+            &["action", "apply"],
+            &json!({"action_type": action, "request_id": rid, "role": role, "parameters": params})
+                .to_string(),
+        );
+        assert_eq!(v["status"], "ok", "{action}: {v}");
+        v
+    };
+    apply(
+        "declare_host",
+        "decl-gh",
+        "lead",
+        json!({"host": oid("host", "github"), "node": "github", "machine": "github"}),
+    );
+    apply(
+        "declare_trunk",
+        "decl-tr",
+        "lead",
+        json!({"trunk": oid("trunk", "o/r:main"), "repository": "o/r", "branch": "main", "tip": base_sha}),
+    );
+    let rv_started = apply(
+        "start_unit_review",
+        "rv-s-1",
+        "dispatch",
+        json!({
+            "kind": "packet", "head": head_landed, "repository": "o/r",
+            "pull_request": 77, "model": "claude-opus-4-6", "effort": "high",
+            "prompt": "/root/workspace/work/t/p.md", "prompt_sha256": "a".repeat(64),
+            "round": 1, "family": "anthropic", "author_family": "google"
+        }),
+    );
+    let rv_id = rv_started["result"]["edits"][0]["id"].clone();
+    apply(
+        "close_unit_review",
+        "rv-c-1",
+        "dispatch",
+        json!({
+            "review": rv_id, "verdict": "accept", "report": "/root/workspace/work/t/r.md",
+            "report_sha256": "b".repeat(64), "session": "reviewer-1"
+        }),
+    );
+    let mg_req = apply(
+        "request_merge",
+        "mg-req-1",
+        "lead",
+        json!({
+            "trunk": oid("trunk", "o/r:main"), "repository": "o/r", "pull_request": 77,
+            "head": head_landed, "review": rv_id, "head_branch": "feat/x", "requested_by": "lead-1"
+        }),
+    );
+    let mg_id = mg_req["result"]["edits"][0]["id"].clone();
+    apply(
+        "start_merge",
+        "mg-st-1",
+        "train",
+        json!({
+            "merge": mg_id, "trunk": oid("trunk", "o/r:main"), "review": rv_id, "mode": "up_to_date",
+            "base": base_sha, "candidate": merged_sha, "candidate_tree": "4".repeat(40),
+            "relevels": 0, "overlap_files": 0, "overlap_guarded": false, "queued_seconds": 5
+        }),
+    );
+    apply(
+        "permit_landing",
+        "mg-pm-1",
+        "train",
+        json!({"merge": mg_id, "trunk": oid("trunk", "o/r:main"), "review": rv_id}),
+    );
+    apply(
+        "close_merge",
+        "mg-cl-1",
+        "train",
+        json!({
+            "merge": mg_id, "trunk": oid("trunk", "o/r:main"), "outcome": "landed",
+            "merged_commit": merged_sha, "check_conclusion": "reused",
+            "check_seconds": 180, "landing_seconds": 10
+        }),
+    );
+
+    let mut args = bed.args("2026-11-10");
+    args.extend(["--store", &store].iter().map(OsString::from));
+    let out = Command::new(&ap)
+        .arg("measure")
+        .args(&args)
+        .env_clear()
+        .env("PATH", &path)
+        .env("HOME", bed.dir.path("home"))
+        .env("AP_DOOR_LOG", bed.dir.path("door.jsonl"))
+        .env("AP_CHECKS_LOG", bed.dir.path("checks.jsonl"))
+        .output()
+        .unwrap();
+    let line: Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+    assert_eq!(out.status.code(), Some(0), "{line}");
+    assert_eq!(line["checks"]["recorded"], 5, "3 jobs + 2 runs: {line}");
+    assert_eq!(line["failed"], json!({}));
+
+    let ci = ont_call(
+        &["fn", "sql_ci_flow"],
+        r#"{"parameters": {"since": "2026-11-10T00:00:00Z", "until": "2026-11-11T00:00:00Z", "repository": "o/r"}}"#,
+    );
+    assert_eq!(ci["function"], "sql_ci_flow", "{ci}");
+    assert_eq!(
+        ci["answer"],
+        json!([
+            {"measure": "check_seconds", "key": "pull_request/success", "count": 2, "seconds": 300},
+            {"measure": "job_seconds", "key": "lint", "count": 1, "seconds": 60},
+            {"measure": "job_seconds", "key": "test", "count": 2, "seconds": 300},
+            {"measure": "pull_request_seconds", "key": "landed_head", "count": 1, "seconds": 180},
+            {"measure": "pull_request_seconds", "key": "superseded", "count": 1, "seconds": 120},
+        ]),
+        "{ci}"
     );
 }

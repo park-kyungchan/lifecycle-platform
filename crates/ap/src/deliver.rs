@@ -188,6 +188,10 @@ struct Call<'a> {
     /// What the first installer that failed in the current attempt wrote, its last `KEPT_BYTES`
     /// bytes, standard output then standard error (R65).
     failed: Option<Vec<u8>>,
+    /// The pair's installed commit and the `from` commit this run moved from, once step 4 ran (R76).
+    pair_installed: Option<(String, Option<String>)>,
+    /// The first-parent commits of `from..tip` walked in step 6 for the delivered repository (R76).
+    step6_commits: Vec<String>,
 }
 /// What one installer did: its exit (128 plus the signal for a signal), its code, and for the
 /// content installer the tarball it printed.
@@ -857,7 +861,14 @@ struct Chain<'a> {
 type Accepted = (String, Value, Vec<Value>, String);
 /// Step 6: the head of the tip, its accepting review, and the accepting reviews oldest first. A review
 /// stored under an old name of the regroup accepts a commit of the new one (`specs/ap/unit.md` R55).
-fn accepted(s: &mut impl System, c: &Call, w: &Chain, from: &str, tip: &str) -> Step<Accepted> {
+fn accepted(
+    s: &mut impl System,
+    c: &Call,
+    w: &Chain,
+    from: &str,
+    tip: &str,
+    walked: Option<&mut Vec<String>>,
+) -> Step<Accepted> {
     let (past, repository) = (&w.past, w.repository);
     let range = format!("{from}..{tip}");
     let lines = git_at(
@@ -876,6 +887,10 @@ fn accepted(s: &mut impl System, c: &Call, w: &Chain, from: &str, tip: &str) -> 
     }
     if let Some(p) = past.iter().find(|p| !chain.iter().any(|l| l[0] == **p)) {
         return Err(No("past_not_on_chain", json!({ "commit": p })));
+    }
+    if let Some(out) = walked {
+        out.clear();
+        out.extend(chain.iter().map(|l| l[0].to_owned()));
     }
     let (mut reviews, mut last) = (vec![], (String::new(), Value::Null, String::new()));
     for l in &chain {
@@ -1149,6 +1164,7 @@ fn deliver(s: &mut impl System, c: &mut Call) -> Step<()> {
                 judged(s, c, &tip)?;
                 marker(s, c, &tip)?;
             }
+            c.pair_installed = Some((tip, None));
             c.rec["end"] = json!("current");
             return Ok(());
         }
@@ -1195,7 +1211,9 @@ fn deliver(s: &mut impl System, c: &mut Call) -> Step<()> {
         past: strs(&c.r["past"]),
         code: "not_accepted",
     };
-    let accepted = accepted(s, c, &own, &from, &tip)?;
+    let mut step6_commits = vec![];
+    let accepted = accepted(s, c, &own, &from, &tip, Some(&mut step6_commits))?;
+    c.step6_commits = step6_commits;
     let pin = pin.unwrap_or_default();
     if c.r.get("by").is_none() {
         limits(s, c, &target, Some(&tip))?;
@@ -1209,7 +1227,9 @@ fn deliver(s: &mut impl System, c: &mut Call) -> Step<()> {
     judged(s, c, &tip)?;
     marker(s, c, &tip)?;
     if engine_moves {
-        // The review that accepts T accepts its engine (R67).
+        // The review that accepts T accepts its engine (R67); the pair stays at `from` until the next call.
+        c.pair_installed = Some((from, None));
+        c.step6_commits.clear();
         return engine_install(s, c, &pin, &engine.unwrap_or_default(), accepted);
     }
     roles_step(s, c, &tip)?;
@@ -1360,6 +1380,7 @@ fn deliver_pair(
     // read; 12. the index again.
     let mut code = first_code(&ran[..ran.len().min(2)]);
     if outcome == "installed" {
+        c.pair_installed = Some((tip.clone(), Some(from.clone())));
         let units = units(s, c, &from, &tip, false);
         if code.is_null() {
             code = units;
@@ -2061,7 +2082,7 @@ fn configuration(s: &mut impl System, c: &mut Call) -> Value {
             past: vec![],
             code: "not_accepted",
         };
-        match base.and_then(|b| accepted(s, c, &chain, &b, &tip)) {
+        match base.and_then(|b| accepted(s, c, &chain, &b, &tip, None)) {
             Ok(_) => {}
             Err(No("store_unreadable", _)) => {
                 (out["result"], out["code"]) = (json!("failed"), json!("store_unreadable"));
@@ -3136,11 +3157,274 @@ fn units(s: &mut impl System, c: &mut Call, base: &str, to: &str, _rollback: boo
         Value::Null
     }
 }
+/// Parses `owner/name` from a Git remote URL (HTTPS, SSH, or scp-like) or local path ending in
+/// `owner/name[.git]`.
+fn repo_from_url(url: &str) -> Option<String> {
+    let trimmed = url.trim().trim_end_matches('/');
+    let trimmed = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    let path = if let Some((_, rest)) = trimmed.split_once("://") {
+        rest.split_once('/')?.1
+    } else if let Some((_, rest)) = trimmed.split_once(':') {
+        rest.trim_start_matches('/')
+    } else {
+        trimmed
+    };
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let owner = parts[parts.len() - 2];
+    let name = parts[parts.len() - 1];
+    let valid = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    if valid(owner) && valid(name) {
+        Some(format!("{owner}/{name}"))
+    } else {
+        None
+    }
+}
+/// Returns the first-parent commits in `(from, to]` when `from` lies strictly behind `to` on
+/// `to`'s first-parent line; `None` if `from` is missing, ahead, or not on the first-parent line.
+fn first_parent_chain(
+    s: &mut impl System,
+    dir: &str,
+    checkout_mode: bool,
+    from: &str,
+    to: &str,
+) -> Option<Vec<String>> {
+    let range = format!("{from}..{to}");
+    let words = ["rev-list", "--first-parent", "--parents", &range];
+    let raw = if checkout_mode {
+        at(s, dir, &words, 30_000)?
+    } else {
+        git_at(s, dir, &words)?
+    };
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.last()?.split(' ').nth(1) != Some(from) {
+        return None;
+    }
+    Some(
+        lines
+            .iter()
+            .filter_map(|l| l.split(' ').next().filter(|h| hex40(h)).map(str::to_owned))
+            .collect(),
+    )
+}
+/// Marks landed merges held by the installed chain or a checkout's present commit (`specs/ap/deliver.md` R76).
+/// Uses the module's existing `apply` path and never changes `end`, `outcome`, `code`, `detail`, or exit.
+fn mark_merges(s: &mut impl System, c: &Call) -> Value {
+    let (found, _) = match search(s, c, "merge", &[("outcome", json!("landed"))]) {
+        Ok(v) => v,
+        Err(No(code, _)) => {
+            return json!({"marked": 0, "already": 0, "unrecorded": 0, "failed": 1, "error": code});
+        }
+    };
+    let landed: Vec<&Value> = found
+        .iter()
+        .filter(|m| {
+            field(m, "status") == "closed"
+                && field(m, "outcome") == "landed"
+                && field(m, "merged_commit").as_str().is_some_and(hex40)
+                && field(m, "repository")
+                    .as_str()
+                    .is_some_and(|r| !r.is_empty())
+                && complete_id(&m["id"])
+        })
+        .collect();
+    let now = s
+        .wall()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let (mut marked, mut already, mut unrecorded, mut failed) = (0u64, 0u64, 0u64, 0u64);
+    let mut error: Option<String> = None;
+    let mut seen_repos: Vec<String> = vec![];
+
+    let mut process_repo = |s: &mut _,
+                            repo: &str,
+                            dir: &str,
+                            checkout_mode: bool,
+                            installed: &str,
+                            run_from: Option<&str>,
+                            prewalked: &[String],
+                            install_id: Option<&Value>| {
+        let mut all_commits: HashSet<&str> = HashSet::new();
+        let mut unmarked: Vec<&Value> = vec![];
+        for m in &landed {
+            if field(m, "repository")
+                .as_str()
+                .is_some_and(|r| crate::unit::object::same_repository(r, repo))
+            {
+                if let Some(h) = field(m, "merged_commit").as_str() {
+                    all_commits.insert(h);
+                }
+                if field(m, "installed_at").is_null() {
+                    unmarked.push(*m);
+                }
+            }
+        }
+        let mut walked: HashSet<String> = HashSet::new();
+        if !prewalked.is_empty() {
+            walked.extend(prewalked.iter().cloned());
+        } else if let Some(from) = run_from
+            && from != installed
+            && let Some(chain) = first_parent_chain(s, dir, checkout_mode, from, installed)
+        {
+            walked.extend(chain);
+        }
+        let mut to_mark: Vec<&Value> = vec![];
+        for m in unmarked {
+            let h = field(m, "merged_commit").as_str().unwrap_or_default();
+            if h == installed {
+                walked.insert(h.to_owned());
+                to_mark.push(m);
+            } else if let Some(chain) = first_parent_chain(s, dir, checkout_mode, h, installed) {
+                walked.extend(chain);
+                walked.insert(h.to_owned());
+                to_mark.push(m);
+            }
+        }
+        for commit in &walked {
+            if !all_commits.contains(commit.as_str()) {
+                unrecorded += 1;
+            }
+        }
+        to_mark.sort_by(|a, b| {
+            let ka = (
+                prop(a, "closed_at"),
+                a["id"]["native_key"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            );
+            let kb = (
+                prop(b, "closed_at"),
+                b["id"]["native_key"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            );
+            ka.cmp(&kb)
+        });
+        for m in to_mark {
+            let closed_epoch = field(m, "closed_at")
+                .as_str()
+                .and_then(crate::run::parse_rfc3339);
+            let secs = closed_epoch.map_or(0, |t| now.saturating_sub(t));
+            let install_seconds = i64::try_from(secs).unwrap_or(i64::MAX);
+            let key = m["id"]["native_key"].as_str().unwrap_or_default();
+            let rid = format!(
+                "deliver.merge.{}",
+                &digest(format!("{key}:{now}").as_bytes())[..32]
+            );
+            let mut p = json!({
+                "merge": m["id"],
+                "install_seconds": install_seconds,
+            });
+            if let Some(inst) = install_id {
+                p["install"] = inst.clone();
+            }
+            match apply(s, c, "mark_merge_installed", rid, p) {
+                Ok(_) => marked += 1,
+                Err(No("store_refused", detail))
+                    if matches!(
+                        detail["store"].as_str(),
+                        Some("already_applied" | "merge_not_landed")
+                    ) =>
+                {
+                    already += 1;
+                }
+                Err(No(code, detail)) => {
+                    failed += 1;
+                    if error.is_none() {
+                        error = Some(detail["store"].as_str().unwrap_or(code).to_owned());
+                    }
+                }
+            }
+        }
+    };
+
+    let delivered_repo = c.r["repository"].as_str().unwrap_or_default();
+    if let Some((installed, run_from)) = &c.pair_installed {
+        let install_id = (c.rec["end"] == "installed"
+            && c.rec["target"] == TARGET
+            && complete_id(&c.rec["install"]))
+        .then(|| c.rec["install"].clone());
+        seen_repos.push(delivered_repo.to_owned());
+        process_repo(
+            s,
+            delivered_repo,
+            &c.clone,
+            false,
+            installed,
+            run_from.as_deref(),
+            &c.step6_commits,
+            install_id.as_ref(),
+        );
+    }
+
+    let has_other_repo = landed.iter().any(|m| {
+        field(m, "repository")
+            .as_str()
+            .is_some_and(|r| !crate::unit::object::same_repository(r, delivered_repo))
+    });
+    if has_other_repo && let Some(rows) = c.rec["checkouts"].as_array() {
+        for row in rows {
+            let Some(path) = row["path"].as_str() else {
+                continue;
+            };
+            let present = row["to"]
+                .as_str()
+                .filter(|h| hex40(h))
+                .or_else(|| row["from"].as_str().filter(|h| hex40(h)));
+            let Some(present) = present else {
+                continue;
+            };
+            let Some(url) = at(s, path, &["config", "--get", "remote.origin.url"], 30_000) else {
+                continue;
+            };
+            let Some(co_repo) = repo_from_url(&url) else {
+                continue;
+            };
+            if seen_repos
+                .iter()
+                .any(|r| crate::unit::object::same_repository(r, &co_repo))
+            {
+                continue;
+            }
+            if !landed.iter().any(|m| {
+                field(m, "repository")
+                    .as_str()
+                    .is_some_and(|r| crate::unit::object::same_repository(r, &co_repo))
+            }) {
+                continue;
+            }
+            seen_repos.push(co_repo.clone());
+            let co_from = (row["result"] == "forwarded")
+                .then(|| row["from"].as_str().filter(|h| hex40(h)))
+                .flatten();
+            process_repo(s, &co_repo, path, true, present, co_from, &[], None);
+        }
+    }
+
+    json!({
+        "marked": marked,
+        "already": already,
+        "unrecorded": unrecorded,
+        "failed": failed,
+        "error": error,
+    })
+}
 fn record() -> Value {
     json!({"at": stamp(SystemTime::now()), "by": null, "repository": null, "target": TARGET, "tip": null,
         "from": null, "end": "refused", "outcome": null, "code": null, "detail": null, "install": null,
         "attempt": null, "installers": [], "to": null, "rollback_binary": null, "rollback_content": null,
-        "index": null, "closed": null, "units": null, "output": null, "schema": null, "roles": null})
+        "index": null, "closed": null, "units": null, "output": null, "schema": null, "roles": null,
+        "merges": null})
 }
 fn invalid(field: &str) -> (Value, u8) {
     let mut rec = record();
@@ -3245,6 +3529,8 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
         pc: None,
         cloud: None,
         failed: None,
+        pair_installed: None,
+        step6_commits: vec![],
         env,
     };
     if let Some(e) = r.get("etc") {
@@ -3332,6 +3618,9 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
             .map(|p| forward(s, p))
             .collect();
         c.rec["checkouts"] = json!(rows);
+    }
+    if ended && r.get("rollback").is_none() {
+        c.rec["merges"] = mark_merges(s, &c);
     }
     if ended
         && r.get("rollback").is_none()
