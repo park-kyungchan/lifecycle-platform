@@ -7215,7 +7215,8 @@ fn home_of(rec: &Value, n: usize) -> String {
 impl Fake {
     /// A reviewer request on `out` whose `limits` name the scratch directory `<t>/scratch`.
     fn limited(&self, out: &str) -> Value {
-        // What `limits` hides under the home and the work root: a directory and a file of each.
+        // What `limits` hides under the home (a directory and a file), plus work-root `edu-*`
+        // paths that are no longer hidden.
         for d in ["home/.ssh", "work/edu-a", "work/other"] {
             std::fs::create_dir_all(self.t.join(d)).unwrap();
         }
@@ -7402,7 +7403,6 @@ impl Fake {
         [(self.p("home/.netrc"), false), (self.p("home/.ssh"), true)]
             .into_iter()
             .chain(host)
-            .chain([(self.p("work/edu-a"), true), (self.p("work/edu-b"), false)])
             .collect()
     }
     /// The paths of the hidden list that get arguments at a launch of the fake's `limited`
@@ -8317,7 +8317,8 @@ fn run_r2_r8_the_bound_the_pattern_and_the_out_file_are_refused_before_any_effec
 #[test]
 fn limits_r10_the_hidden_paths_come_after_the_binds_each_by_its_kind() {
     let mut f = Fake::new();
-    // A `read_only` home and work root: each hidden path inside them gets its arguments.
+    // A `read_only` home and work root: each hidden path inside them gets its arguments, while
+    // `edu-*` names under the work root are not hidden.
     let mut r = f.limited("x.md");
     r["limits"]["read_only"] = json!([f.p("home"), f.p("work")]);
     let (v, _) = f.run(&r).unwrap();
@@ -8333,14 +8334,16 @@ fn limits_r10_the_hidden_paths_come_after_the_binds_each_by_its_kind() {
     for hidden in [
         words(&["--tmpfs", &ssh, "--remount-ro", &ssh]),
         words(&["--ro-bind", "/dev/null", &netrc]),
-        words(&["--tmpfs", &a, "--remount-ro", &a]),
-        words(&["--ro-bind", "/dev/null", &b]),
     ] {
         let n = at(&hidden).unwrap_or_else(|| panic!("{hidden:?} in {after:?}"));
         assert!(binds < n && n < drop, "{hidden:?}");
     }
-    // A name the pattern does not match, and the caller's `HOME`, are not hidden.
-    assert!(!after.iter().any(|w| w.ends_with("/work/other")));
+    // `edu-*` names under the work root, other work names, and the caller's `HOME` are not hidden.
+    assert!(
+        !after
+            .iter()
+            .any(|w| w == &a || w == &b || w.ends_with("/work/other"))
+    );
     let hidden: Vec<String> = v["limits"]["hidden"]
         .as_array()
         .unwrap()
@@ -8352,23 +8355,25 @@ fn limits_r10_the_hidden_paths_come_after_the_binds_each_by_its_kind() {
         "{hidden:?}"
     );
     // The host's paths of the list lie in no bind of the launch: none of them is hidden.
-    assert_eq!(hidden, [netrc.clone(), ssh.clone(), a.clone(), b.clone()]);
+    assert_eq!(hidden, [netrc.clone(), ssh.clone()]);
     // What exists at the launch: a path made since, a link followed to its kind, a dangling link
-    // left out.
+    // left out, and a symlink under `work/edu-*` still not hidden.
     std::fs::write(f.t.join("home/.git-credentials"), "").unwrap();
+    std::os::unix::fs::symlink(f.p("work/other"), f.p("home/.gnupg")).unwrap();
+    std::os::unix::fs::symlink(f.p("nowhere"), f.p("home/.codex")).unwrap();
     std::os::unix::fs::symlink(f.p("work/other"), f.p("work/edu-c")).unwrap();
-    std::os::unix::fs::symlink(f.p("nowhere"), f.p("work/edu-d")).unwrap();
     let mut r = f.limited("y.md");
     r["limits"]["read_only"] = json!([f.p("home"), f.p("work")]);
     let (v, _) = f.run(&r).unwrap();
-    let c = f.p("work/edu-c");
+    let gnupg = f.p("home/.gnupg");
     let names = v["limits"]["hidden"].as_array().unwrap();
     assert_eq!(names[0], json!(f.p("home/.git-credentials")), "{v}");
-    assert_eq!(names[names.len() - 1], json!(c), "{v}");
-    assert!(!names.contains(&json!(f.p("work/edu-d"))));
+    assert_eq!(names[names.len() - 1], json!(gnupg), "{v}");
+    assert!(!names.contains(&json!(f.p("home/.codex"))));
+    assert!(!names.contains(&json!(f.p("work/edu-c"))));
     let after = f.after_unit(1);
-    let c_words = words(&["--tmpfs", &c, "--remount-ro", &c]);
-    assert!(after.windows(4).any(|x| x == c_words), "{after:?}");
+    let gnupg_words = words(&["--tmpfs", &gnupg, "--remount-ro", &gnupg]);
+    assert!(after.windows(4).any(|x| x == gnupg_words), "{after:?}");
     // Without a passwd entry for the user there is no list: refused before the probe.
     f.home = None;
     let probes = f.probes.len();
@@ -8450,20 +8455,12 @@ fn limits_r1_a_path_equal_to_or_inside_a_hidden_path_is_refused() {
             Box::new(|r| at(r, "cwd", p("home/.ssh/x"))),
         ),
         (
-            "cwd an edu- name",
-            Box::new(|r| at(r, "cwd", p("work/edu-a"))),
-        ),
-        (
             "account ~/.config/gh",
             Box::new(|r| at(r, "account", p("home/.config/gh"))),
         ),
         (
             "next_accounts in /run/user",
             Box::new(|r| r["next_accounts"] = json!(["/run/user/0/claude"])),
-        ),
-        (
-            "scratch in an edu- name that does not exist",
-            Box::new(|r| r["limits"]["scratch"] = json!(p("work/edu-z/s"))),
         ),
         (
             "scratch is a hidden path",
@@ -8481,11 +8478,56 @@ fn limits_r1_a_path_equal_to_or_inside_a_hidden_path_is_refused() {
     }
     assert!(f.probes.is_empty() && f.launches.is_empty());
     f.untouched("x.md");
-    // A name the pattern does not match is no hidden path.
-    let mut r = f.limited("x.md");
-    r["limits"]["scratch"] = json!(f.p("work/other/edu-s"));
-    let (v, _) = f.run(&r).unwrap();
-    assert_eq!(v["state"], "ok", "{v}");
+    // An `edu-*` cwd, scratch, prompt and out under the work root are admitted and not hidden.
+    std::fs::create_dir_all(f.t.join("work/edu-a")).unwrap();
+    std::fs::write(f.t.join("work/edu-a/prompt.md"), "review this\n").unwrap();
+    let mut r = f.limited("work/edu-a/x.md");
+    r["cwd"] = json!(f.p("work/edu-a"));
+    r["prompt"] = json!(f.p("work/edu-a/prompt.md"));
+    r["limits"]["scratch"] = json!(f.p("work/edu-s"));
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!((status, &v["state"]), (0, &json!("ok")), "{v}");
+    let hidden = v["limits"]["hidden"].as_array().unwrap();
+    assert!(
+        !hidden
+            .iter()
+            .any(|p| p.as_str().is_some_and(|s| s.contains("/work/edu-"))),
+        "{v}"
+    );
+}
+
+// spec: specs/ap/run-limits.md#R1
+// spec: specs/ap/run-limits.md#R10
+#[test]
+fn r10_edu_cwd_admitted_and_private_refused() {
+    let mut f = Fake::new();
+    std::fs::create_dir_all(f.t.join("work/edu-x")).unwrap();
+    std::fs::write(f.t.join("work/edu-x/prompt.md"), "review this\n").unwrap();
+    std::fs::create_dir_all(f.t.join("private")).unwrap();
+
+    // A limits request whose cwd, scratch, prompt and out lie under `<work_root>/edu-*` is
+    // admitted and no `edu-*` path appears in `limits.hidden`.
+    let mut r = f.limited("work/edu-x/out.md");
+    r["cwd"] = json!(f.p("work/edu-x"));
+    r["prompt"] = json!(f.p("work/edu-x/prompt.md"));
+    r["limits"]["scratch"] = json!(f.p("work/edu-x-scratch"));
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!((status, &v["state"]), (0, &json!("ok")), "{v}");
+    let hidden = v["limits"]["hidden"].as_array().unwrap();
+    assert!(
+        !hidden
+            .iter()
+            .any(|p| p.as_str().is_some_and(|s| s.contains("/work/edu-"))),
+        "{v}"
+    );
+
+    // A limits request whose cwd lies under `<workspace_root>/private` is still refused.
+    let mut priv_r = f.limited("priv.md");
+    priv_r["cwd"] = json!(f.p("private"));
+    priv_r["limits"]["scratch"] = json!(f.p("scratch-priv"));
+    assert_eq!(code(f.run(&priv_r)), "invalid_input@limits");
+    assert_eq!(f.launches.len(), 1);
+    assert!(!Path::new(&f.p("priv.md.run.json")).exists());
 }
 
 // ---- A stage with limits: the roles, the paths a request names, the view of a check ------------
@@ -8612,10 +8654,6 @@ fn limits_r1_an_implementer_and_a_fixer_with_the_four_members() {
             Box::new(|r| set(r, "read_only", json!([[p("home/.ssh"), p("dst")]]))),
         ),
         (
-            "read_only pair target an edu- name",
-            Box::new(|r| set(r, "read_only", json!([[p("src"), p("work/edu-a")]]))),
-        ),
-        (
             "read_only pair source in the account",
             Box::new(|r| set(r, "read_only", json!([[p("a1/x"), p("dst")]]))),
         ),
@@ -8634,10 +8672,6 @@ fn limits_r1_an_implementer_and_a_fixer_with_the_four_members() {
         (
             "write in ~/.ssh",
             Box::new(|r| set(r, "write", json!([p("home/.ssh/x")]))),
-        ),
-        (
-            "write an edu- name",
-            Box::new(|r| set(r, "write", json!([p("work/edu-a")]))),
         ),
         (
             "over source in /run/user",
@@ -8700,6 +8734,29 @@ fn limits_r1_an_implementer_and_a_fixer_with_the_four_members() {
     // Every refusal came before the probe and made nothing.
     assert_eq!((f.probes.len(), f.launches.len()), (probes, 3));
     assert!(!Path::new(&f.p("y.md.run.json")).exists() && !Path::new(&f.p("scratch")).exists());
+    // `edu-*` paths under the work root are admitted in `write` and `read_only` pairs and are not
+    // in `limits.hidden`.
+    let mut r_edu_w = f.named_request("edu-w.md", "implementer");
+    r_edu_w["limits"]["write"] = json!([f.p("work/edu-a")]);
+    let (vw, status) = f.run(&r_edu_w).unwrap();
+    assert_eq!((status, &vw["state"]), (0, &json!("ok")), "{vw}");
+    assert!(
+        !vw["limits"]["hidden"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(f.p("work/edu-a")))
+    );
+    f.clear("a1");
+    let mut r_edu_ro = f.named_request("edu-ro.md", "implementer");
+    r_edu_ro["limits"]["read_only"] = json!([[f.p("src"), f.p("work/edu-a")]]);
+    let (vro, status) = f.run(&r_edu_ro).unwrap();
+    assert_eq!((status, &vro["state"]), (0, &json!("ok")), "{vro}");
+    assert!(
+        !vro["limits"]["hidden"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(f.p("work/edu-a")))
+    );
 }
 
 // spec: specs/ap/run-limits.md#R11
@@ -12961,7 +13018,7 @@ fn v4_bwrap_hardening_ro_skills_corpus_bun_cache_agy_token_and_real_isolation() 
     let mut f = Fake::new();
     f.agy_lines(&g_run("stage ok"));
 
-    // Create host-like skills, corpus, bun-cache, private/, edu-*, and secret home dirs inside fake temp root.
+    // Create host-like skills, corpus, bun-cache, private/, edu-lessons, and secret home dirs inside fake temp root.
     let skills = f.t.join("home/.agents/skills/ontology-engineering");
     std::fs::create_dir_all(&skills).unwrap();
     std::fs::write(skills.join("SKILL.md"), "# OE Skill\n").unwrap();
@@ -12977,11 +13034,12 @@ fn v4_bwrap_hardening_ro_skills_corpus_bun_cache_agy_token_and_real_isolation() 
         "home/.gemini/antigravity-cli",
         "home/.gnupg",
         "private",
-        "work/edu-lessons",
     ] {
         std::fs::create_dir_all(f.t.join(secret_dir)).unwrap();
         std::fs::write(f.t.join(secret_dir).join("secret.txt"), "top-secret\n").unwrap();
     }
+    std::fs::create_dir_all(f.t.join("work/edu-lessons")).unwrap();
+    std::fs::write(f.t.join("work/edu-lessons/note.txt"), "lesson\n").unwrap();
     std::fs::write(f.t.join("home/.google_authenticator"), "TOTP\n").unwrap();
 
     // Put a realistic OAuth JSON token with `refresh_token` under fake home/.gemini and symlink agy account to it.
@@ -13008,7 +13066,7 @@ fn v4_bwrap_hardening_ro_skills_corpus_bun_cache_agy_token_and_real_isolation() 
         .unwrap();
 
     // 1. Canonicalized `in_hidden()` blocks `private/`, `.gnupg`, `.google_authenticator`, `.gemini`,
-    // `.claude` (for non-account paths), and symlink bridges pointing to `edu-lessons` or `private/`.
+    // `.claude` (for non-account paths), and symlink bridges pointing to `private/`.
     let bridge = f.t.join("bridge");
     std::os::unix::fs::symlink(&f.t, &bridge).unwrap();
     for (label, bad_path) in [
@@ -13016,13 +13074,6 @@ fn v4_bwrap_hardening_ro_skills_corpus_bun_cache_agy_token_and_real_isolation() 
         (
             "private-via-symlink",
             bridge.join("private").to_string_lossy().into_owned(),
-        ),
-        (
-            "edu-via-symlink",
-            bridge
-                .join("work/edu-lessons")
-                .to_string_lossy()
-                .into_owned(),
         ),
         ("gnupg", f.p("home/.gnupg")),
         ("totp", f.p("home/.google_authenticator")),
@@ -13130,7 +13181,7 @@ fn v4_bwrap_hardening_ro_skills_corpus_bun_cache_agy_token_and_real_isolation() 
 
     // 4. Real kernel `bwrap` security probe (executes live on this VPS when userns is available):
     // Proves raw /root/.ssh, /root/.claude, /root/.gemini, /root/.gnupg, /root/.google_authenticator,
-    // /etc/agent-platform/credentials, private/, and edu-* are ALL unreachable inside bwrap,
+    // /etc/agent-platform/credentials, and private/ are ALL unreachable inside bwrap,
     // while skills, corpus, and bun-cache ARE readable RO!
     let probe = std::process::Command::new(BWRAP)
         .args([
@@ -13178,14 +13229,13 @@ fn v4_bwrap_hardening_ro_skills_corpus_bun_cache_agy_token_and_real_isolation() 
             concat!(
                 "for p in /root/.ssh /root/.claude /root/.gemini /root/.gnupg ",
                 "/root/.google_authenticator /etc/agent-platform/credentials ",
-                "'{priv}' '{edu}' '{fssh}' '{fgem}' '{fgnu}' '{ftotp}' '{fcl}'; do ",
+                "'{priv}' '{fssh}' '{fgem}' '{fgnu}' '{ftotp}' '{fcl}'; do ",
                 "if [ -e \"$p\" ]; then echo \"LEAK:$p\"; exit 1; fi; done; ",
                 "test -r '{skill}' && test -r '{idx}' && test -r '{bun}' || {{ echo 'RO_MISSING'; exit 2; }}; ",
                 "if touch '{idx}.w' 2>/dev/null; then echo 'CORPUS_RW'; exit 3; fi; ",
                 "echo 'BWRAP_ISOLATION_OK'"
             ),
             priv = f.p("private/secret.txt"),
-            edu = f.p("work/edu-lessons/secret.txt"),
             fssh = f.p("home/.ssh/secret.txt"),
             fgem = f.p("home/.gemini/antigravity-cli/antigravity-oauth-token"),
             fgnu = f.p("home/.gnupg/secret.txt"),
@@ -13208,6 +13258,19 @@ fn v4_bwrap_hardening_ro_skills_corpus_bun_cache_agy_token_and_real_isolation() 
             out.status
         );
     }
+
+    // 5. `work/edu-lessons` is admitted under limits and not listed in `limits.hidden`.
+    let mut r_edu = f.limited("edu-ok.md");
+    r_edu["limits"]["scratch"] = json!(f.p("scratch-edu"));
+    r_edu["limits"]["write"] = json!([f.p("work/edu-lessons")]);
+    let (ve, status) = f.run(&r_edu).unwrap();
+    assert_eq!((status, &ve["state"]), (0, &json!("ok")), "{ve}");
+    assert!(
+        !ve["limits"]["hidden"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(f.p("work/edu-lessons")))
+    );
 }
 
 // ---- The renewal of an `agy` launch's token (specs/ap/run-limits.md R21) ----------------------
