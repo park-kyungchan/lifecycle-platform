@@ -143,7 +143,7 @@ if beh.get("exit"):
 answer = beh.get("answer", "")
 if name == "claude":
     events = [{"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Bash",
-                                                              "input": {"command": "ont fn route < /dev/null"}}]}},
+                                                              "input": {"command": "ap status --sql-brief --text"}}]}},
               {"type": "result", "result": answer, "total_cost_usd": 0.0123, "usage": {"input_tokens": 10, "output_tokens": 7}}]
 else:
     events = [{"event": "result", "result": {"response": answer, "usage": {"input_tokens": 3, "output_tokens": 9}}}]
