@@ -22,6 +22,7 @@ const DAY: u64 = 86_400;
 const UNITS: [&str; 8] = [
     "stopped", "accepted", "running", "ready", "draft", "merged", "done", "dropped",
 ];
+const MERGE_STATUSES: [&str; 3] = ["queued", "started", "closed"];
 const SEVERITY: [&str; 3] = ["urgent", "act", "info"];
 const KINDS: [&str; 8] = [
     "type",
@@ -328,6 +329,15 @@ fn active_holds(s: &mut impl System, store: Option<&str>) -> Result<Vec<Found>, 
 }
 fn all_units(s: &mut impl System, store: Option<&str>) -> Result<Vec<Found>, Failure> {
     list(s, store, "unit", "units", vec![any("state", &UNITS)])
+}
+fn all_merges(s: &mut impl System, store: Option<&str>) -> Result<Vec<Found>, Failure> {
+    list(
+        s,
+        store,
+        "merge",
+        "merges",
+        vec![any("status", &MERGE_STATUSES)],
+    )
 }
 fn open_findings(s: &mut impl System, store: Option<&str>) -> Result<Vec<Found>, Failure> {
     let all = vec![any("state", &["open", "planned"])];
@@ -1416,12 +1426,13 @@ fn summarize(rows: &[&Value]) -> Value {
         "first_accept_share": share})
 }
 
-/// `urgent` findings and the units that look idle.
+/// `urgent` findings, merges of the intent, and the units that look idle.
 #[derive(Clone)]
 struct Reading {
     at: u64,
     units: Vec<Found>,
     findings: BTreeSet<String>,
+    merges: Vec<Found>,
     idle: BTreeSet<String>,
 }
 /// The units directory and run-unit prefix where `unit_idle` may be given, from the policy as `ap work`
@@ -1500,40 +1511,71 @@ fn reading(
     let mut units = all_units(s, store)?;
     units.retain(|(_, u)| u["intent"]["native_key"] == intent);
     units.sort_by_key(|(k, _)| k.clone());
+    let unit_keys: BTreeSet<&str> = units.iter().map(|(k, _)| k.as_str()).collect();
     let severe = |f: &Found| f.1["state"] == "open" && f.1["severity"] != "info";
     let findings = open_findings(s, store)?
         .into_iter()
         .filter(severe)
         .map(|f| f.0)
         .collect();
+    let mut merges = all_merges(s, store)?;
+    merges.retain(|(_, m)| {
+        m["intent"]["native_key"] == intent
+            || (m["intent"].is_null()
+                && m["unit"]["native_key"]
+                    .as_str()
+                    .is_some_and(|uk| unit_keys.contains(uk)))
+    });
+    merges.sort_by_key(|(k, _)| k.clone());
     let idle = idle(s, store, intent, &units, remote)?;
     Ok(Reading {
         at,
         units,
         findings,
+        merges,
         idle,
     })
 }
 fn answer(reason: &str, unit: Option<&String>, finding: Option<&String>, at: u64) -> Value {
     json!({"reason": reason, "unit": unit, "finding": finding, "at": utc(at)})
 }
+fn merge_answer(reason: &str, unit: Value, merge: &str, outcome: &Value, at: u64) -> Value {
+    json!({
+        "reason": reason,
+        "unit": unit,
+        "finding": Value::Null,
+        "merge": merge,
+        "outcome": outcome,
+        "at": utc(at),
+    })
+}
 /// The first reason that holds at `r` (the order of the specification) against the first reading `b`.
 fn reason(r: &Reading, b: &Reading, before: &BTreeSet<String>) -> Option<Value> {
     let was = |k: &String, state: &str, m: &str| {
         (b.units.iter().find(|u| u.0 == *k && u.1["state"] == state)).map(|u| u.1[m].clone())
     };
+    let was_merge = |k: &str| b.merges.iter().find(|m| m.0 == k).map(|m| &m.1);
     let waits = |f: &Value| {
         ["contract", "effect"].iter().any(|c| f["class"] == *c) && f["approved_head"] != f["head"]
     };
     let unit = |state: &str, new: &dyn Fn(&Found) -> bool| {
         (r.units.iter().find(|u| u.1["state"] == state && new(u))).map(|u| &u.0)
     };
+    let merge = |new: &dyn Fn(&Found) -> bool| r.merges.iter().find(|m| new(m));
     let say =
         |why, unit: Option<&String>, finding: Option<&String>| answer(why, unit, finding, r.at);
+    let say_merge =
+        |why, (k, f): &Found| merge_answer(why, key_of(&f["unit"]), k, &f["outcome"], r.at);
     let ended = |u: &Found| {
         ["merged", "done", "dropped"]
             .iter()
             .any(|e| u.1["state"] == *e)
+    };
+    let merge_pending = |m: &Found| {
+        matches!(m.1["status"].as_str(), Some("queued" | "started"))
+            || (m.1["status"] == "closed"
+                && m.1["outcome"] == "landed"
+                && m.1["installed_at"].is_null())
     };
     [
         unit("accepted", &|(k, f)| {
@@ -1545,9 +1587,23 @@ fn reason(r: &Reading, b: &Reading, before: &BTreeSet<String>) -> Option<Value> 
         })
         .map(|k| say("unit_stopped", Some(k), None)),
         (r.findings.difference(&b.findings).next()).map(|f| say("finding", None, Some(f))),
-        r.units
-            .iter()
-            .all(ended)
+        merge(&|(k, f)| {
+            f["status"] == "closed"
+                && !f["installed_at"].is_null()
+                && was_merge(k)
+                    .and_then(|bm| (!bm["installed_at"].is_null()).then_some(&bm["installed_at"]))
+                    != Some(&f["installed_at"])
+        })
+        .map(|m| say_merge("merge_installed", m)),
+        merge(&|(k, f)| {
+            f["status"] == "closed"
+                && was_merge(k)
+                    .filter(|bm| bm["status"] == "closed")
+                    .map(|bm| &bm["closed_at"])
+                    != Some(&f["closed_at"])
+        })
+        .map(|m| say_merge("merge_closed", m)),
+        (r.units.iter().all(ended) && !r.merges.iter().any(merge_pending))
             .then(|| say("all_ended", None, None)),
         (r.idle.intersection(before).next()).map(|k| say("unit_idle", Some(k), None)),
     ]

@@ -815,6 +815,7 @@ fn r10_r11_status_request_and_intent_run_over_http_and_skip_local_vps_files() {
         ServerAction::Json(200, intent_get),
         ServerAction::Json(200, empty_search()), // units
         ServerAction::Json(200, empty_search()), // findings
+        ServerAction::Json(200, empty_search()), // merges
     ]);
     let mut h_wait = FakeHost::remote(TAILNET_V4, &s_wait);
     h_wait.policy_file = Some(PathBuf::from("/etc/agent-platform/policy.json"));
