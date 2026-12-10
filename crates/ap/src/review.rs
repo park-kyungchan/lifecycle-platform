@@ -402,59 +402,6 @@ fn verify_chain_reviews(pr_reviews: &[Value], chain: &[String]) -> Result<(), Fa
     }
     Ok(())
 }
-/// Verifies that the store holds a closed `packet` `accept` review for `head` on `(repository,
-/// number)` as the newest closed review of both `head` and the pull request, and that no review of
-/// `head` is `revoked` or `repair` (`specs/ap/gate.md` R4).
-pub(crate) fn verify_head_accepted(
-    s: &mut impl System,
-    store: Option<&str>,
-    repository: &str,
-    number: u64,
-    head: &str,
-) -> Result<Value, String> {
-    let mut r = json!({});
-    if let Some(p) = store {
-        r["store"] = json!(p);
-    }
-    let pr_reviews = pr_packet_reviews(s, &r, repository, number)
-        .map_err(|e| format!("store_unreadable:{}", e.code))?;
-    let on_head: Vec<&Value> = pr_reviews
-        .iter()
-        .filter(|o| field(o, "head").as_str() == Some(head))
-        .collect();
-    if on_head
-        .iter()
-        .any(|o| field(o, "status") == "revoked" || field(o, "verdict") == "repair")
-    {
-        return Err("head_review_disqualified".into());
-    }
-    let newest_on_head = on_head
-        .iter()
-        .copied()
-        .filter(|o| field(o, "status") == "closed")
-        .max_by(|a, b| {
-            let key = |o: &Value| {
-                (
-                    field(o, "closed_at").as_str().unwrap_or("").to_owned(),
-                    o["id"]["native_key"].as_str().unwrap_or("").to_owned(),
-                )
-            };
-            key(a).cmp(&key(b))
-        });
-    let Some(chosen) = newest_on_head else {
-        return Err("no_closed_review_for_head".into());
-    };
-    if field(chosen, "verdict") != "accept" {
-        return Err("head_review_not_accept".into());
-    }
-    let Some(newest_pr) = newest_closed(&pr_reviews) else {
-        return Err("no_closed_review_for_pr".into());
-    };
-    if field(newest_pr, "verdict") != "accept" {
-        return Err("latest_pr_review_not_accept".into());
-    }
-    Ok(chosen["id"].clone())
-}
 fn resolve_base(
     s: &mut impl System,
     wt: &str,
@@ -1098,32 +1045,6 @@ pub(crate) fn post(
             "gh",
             json!(crate::unit::redact(&reply.bytes)),
         )),
-    }
-}
-/// The state of the status `lead-review` on `head` as GitHub reads it now (the newest of that
-/// context in the combined status), or `None` when the read fails or names none.
-pub(crate) fn lead_review(s: &mut impl System, repository: &str, head: &str) -> Option<String> {
-    lead_review_read(s, repository, head).ok().flatten()
-}
-/// The same read, telling a read that failed (`Err`: the call, its exit, its JSON or its shape)
-/// from a read that names no `lead-review` status (`Ok(None)`).
-pub(crate) fn lead_review_read(
-    s: &mut impl System,
-    repository: &str,
-    head: &str,
-) -> Result<Option<String>, ()> {
-    let path = format!("repos/{repository}/commits/{head}/status");
-    let reply = s
-        .call("gh", &args(&["api", &path]), &Value::Null, 30_000)
-        .map_err(|_| ())?;
-    let v: Value = serde_json::from_slice(&reply.stdout)
-        .ok()
-        .filter(|_| reply.success)
-        .ok_or(())?;
-    let all = v["statuses"].as_array().ok_or(())?;
-    match all.iter().find(|st| st["context"] == "lead-review") {
-        None => Ok(None),
-        Some(lead) => lead["state"].as_str().map(|t| Some(t.to_owned())).ok_or(()),
     }
 }
 /// The two forms of a write-set pattern, as the refusals of `specs/ap/unit.md` R11, R38 and R39 name them.

@@ -300,3 +300,19 @@ fn merge_r1_the_help_names_merge_and_its_forms() {
         assert!(merge.contains(form), "{form} missing from:\n{merge}");
     }
 }
+
+// spec: specs/ap/merge.md#R16
+#[test]
+fn merge_r16_gate_help_omits_merge() {
+    let all = String::from_utf8(ap(&["--help"]).stdout).unwrap();
+    let line = all
+        .lines()
+        .find(|l| l.trim_start().starts_with("gate: "))
+        .unwrap();
+    assert!(line.contains("ap gate < request.json"), "{line}");
+    assert!(!line.contains("merge"), "{line}");
+
+    let gate = String::from_utf8(ap(&["gate", "--help"]).stdout).unwrap();
+    assert!(gate.contains("Usage: ap gate < request.json"), "{gate}");
+    assert!(!gate.contains("ap gate merge"), "{gate}");
+}

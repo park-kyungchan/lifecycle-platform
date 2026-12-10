@@ -2861,3 +2861,60 @@ fn r7_up_to_date_judges_the_newest_run_of_the_required_check() {
         assert_eq!(outcome == "landed", landed, "{newest}: {}", out.value);
     }
 }
+
+// spec: specs/ap/merge.md#R14
+// spec: specs/ap/merge.md#R16
+#[test]
+fn r14_no_admin() {
+    let needle = concat!("--", "admin");
+    let ap_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let crates_dir = ap_dir.parent().expect("crates dir");
+    let mut stack = vec![crates_dir.to_path_buf()];
+    let mut hits = Vec::new();
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_name() == "target" || entry.file_name() == ".git" {
+                continue;
+            }
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.is_file() {
+                let bytes = fs::read(&path).unwrap();
+                if String::from_utf8_lossy(&bytes).contains(needle) {
+                    hits.push(path);
+                }
+            }
+        }
+    }
+    assert!(hits.is_empty(), "found forbidden {needle} in {hits:?}");
+
+    // R16: `ap gate merge` is removed and answered `usage` (exit 2), while `ap gate` stays.
+    let gate_merge = Command::new(env!("CARGO_BIN_EXE_ap"))
+        .args(["gate", "merge"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(gate_merge.status.code(), Some(2));
+    assert!(gate_merge.stdout.is_empty());
+    let err: Value = serde_json::from_slice(&gate_merge.stderr).unwrap();
+    assert_eq!(err["error"]["code"], "usage");
+    assert_eq!(err["error"]["field"], "args");
+
+    // `ap gate` without `merge` still reads stdin and validates the gate request.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ap"))
+        .args(["gate"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(child.stdin.as_mut().unwrap(), b"{}").unwrap();
+    let gate_empty = child.wait_with_output().unwrap();
+    assert_eq!(gate_empty.status.code(), Some(2));
+    assert!(gate_empty.stdout.is_empty());
+    let gate_err: Value = serde_json::from_slice(&gate_empty.stderr).unwrap();
+    assert_eq!(gate_err["error"]["code"], "invalid_input");
+    assert_eq!(gate_err["error"]["field"], "repository");
+}
