@@ -334,19 +334,21 @@ the path of its object (`specs/ap/archive.md` R31) and its `remote_id`.
   `gdrive-ultra:<area>`: every area remote goes through the one dedicated client of `gdrive-ultra`, and no token or
   client secret is copied into a second section. A host step of the Lead writes them with `rclone config create`.
   Undo: `rclone config delete <name>`.
-- 10.3 Writers. (a) Store backups, the drill and `ap-archive` read the remote of `backup.json`: a unit makes that
-  file tracked (`host/etc/agent-platform/backup.json`, `remote` `gdrive-00-system:vps-store-backup-enc`) and
-  installed by `install-etc.sh` as a second target with the same check and backup of the file it replaces.
-  (b) An archive whose object moved is still read: `check-restore` and `restore` read the object by its
-  `remote_id` when its path lists nothing, and say so in their line. (c) The Academy uploader stays as it is
-  (edu-ops-reliability). (d) The old account's remote is only read.
-- 10.4 Order. Host step A (folders and remotes, no move); unit `duc-areas-archive` (10.3 b) merged and delivered;
-  unit `duc-areas-etc` (10.3 a) merged; in the minutes after that merge the Lead moves the folders of 10.1, and the
-  next delivery installs `backup.json`; a backup written in between to the old path is moved after it.
-  Readback: `rclone lsd gdrive-ultra:` lists the four areas (and `05-교회` until its copy ends); one backup run and
-  one drill pass on the new remote; `check-restore` of the first archive passes by its id.
+- 10.3 Writers, as applied 2026-12-11T16:35Z to 17:02Z. The writer remote `gdrive-lifecycle` (scope `drive.file`,
+  its own client) gets `root_folder_id` of `00-system`, a folder that client made: `backup.json` keeps
+  `gdrive-lifecycle:vps-store-backup-enc`, every archive record keeps its path, and no unit changes a writer.
+  `drive.file` lets that remote reach only what its client made, so it cannot delete the other areas (9.10
+  narrowed for the writers). The Academy uploader keeps its folder id, which a move does not change. The old
+  account's remote is only read.
+- 10.4 Order, as run. Folders of the areas, then `00-system` made again by the writer's client, the four system
+  folders moved into it, `root_folder_id` set (`rclone config update` of a drive remote starts a browser
+  sign-in and waits: the value was written before the wait, and the Lead ended the waiting process), then the
+  other folders. Readback: file counts equal before and after each move (78, 3, 5, 40; 513, 63, 4, 65); the
+  17:00Z backup written to the new place; the restore drill passed on it at 17:02Z; the root lists the four
+  areas and `05-교회`, which waits for its copy.
 - 10.5 The policy. `docs/storage-policy.md` (unit `duc-areas-policy`): the decision table (Drive, GCS, the VPS,
   nowhere), the areas, the remote of each, and the retention of each class; Leads read it before a new writer.
-- 10.6 Risk. A remote of scope `drive` can delete any object of the Drive; the trash keeps a deleted object 30
+- 10.6 Risk. `gdrive-ultra` and its area aliases (scope `drive`) can delete any object of the Drive; they are
+  used by the Lead for moves and reads, by no timer; the trash keeps a deleted object 30
   days. 9.10 stays open: a remote that cannot delete is not possible with Drive scopes; the protection is the
   encrypted copy count (the store backups keep 24 and 30 daily) and the restore drill.
