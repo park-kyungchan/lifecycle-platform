@@ -6,6 +6,8 @@
 - deploy/ap-restore-drill.{service,timer}, deploy/ap-disk-series.{service,timer}, and deploy/README.md
 """
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
@@ -809,6 +811,132 @@ exec "{real_timeout}" "$@"
         self.assertEqual(rec["roots"][str(target_root)], {"status": "timeout", "bytes": None, "top_dirs": []})
         self.assertEqual(rec["measurement_failed"], [{"target": str(target_root), "cause": "timeout"}])
 
+    def _run_disk(self, extra: list[str], env: dict | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, "-I", "-B", str(DISK_SCRIPT), "--fs", str(self.tmp), *extra],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_default_roots_hold_tmp_and_no_root_inside_another(self) -> None:
+        loader = importlib.machinery.SourceFileLoader("ap_disk_series_under_test", str(DISK_SCRIPT))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        roots = list(module.DEFAULT_ROOTS)
+        self.assertEqual(
+            set(roots),
+            {
+                "/root/workspace",
+                "/root/.claude",
+                "/var/lib/agent-platform",
+                "/var/lib/ontology-platform",
+                "/tmp",
+                "/root/.cache",
+                "/root/.local",
+                "/root/.agy-accounts",
+                "/root/.bun",
+                "/opt",
+                "/var/log",
+                "/var/cache",
+            },
+        )
+        self.assertEqual(len(roots), len(set(roots)))
+        self.assertNotIn("/tmp/claude-0", roots)
+        for outer in roots:
+            for inner in roots:
+                if outer != inner:
+                    self.assertFalse(
+                        inner.startswith(outer.rstrip("/") + "/"),
+                        msg=f"{inner} lies inside {outer}",
+                    )
+        self.assertEqual(module.DEFAULT_DU_TIMEOUT, 900)
+        self.assertEqual(module.DEFAULT_TOTAL_TIMEOUT, 3000)
+        svc = (DEPLOY_DIR / "ap-disk-series.service").read_text(encoding="utf-8")
+        start = int(re.search(r"(?m)^TimeoutStartSec=(\d+)$", svc).group(1))
+        self.assertGreater(start, module.DEFAULT_TOTAL_TIMEOUT + module.DEFAULT_DF_TIMEOUT)
+
+    def test_total_timeout_bounds_each_root_and_still_writes_the_line(self) -> None:
+        fake_bin = self.tmp / "bin"
+        fake_bin.mkdir()
+        log_path = self.tmp / "cmd.log"
+        roots = []
+        for name in ("a", "b"):
+            (self.tmp / name).mkdir()
+            roots.append(str(self.tmp / name))
+        absent_root = str(self.tmp / "gone")
+        real_timeout = shutil.which("timeout")
+        real_du = shutil.which("du")
+        write_exec(
+            fake_bin / "timeout",
+            f"""#!/usr/bin/env bash
+echo "timeout $1" >> "$TEST_CMD_LOG"
+exec "{real_timeout}" "$@"
+""",
+        )
+        # A du that runs longer than the total, so the first root ends by its bound.
+        write_exec(
+            fake_bin / "du",
+            f"""#!/usr/bin/env bash
+echo "du $*" >> "$TEST_CMD_LOG"
+exec sleep 5
+""",
+        )
+        env = dict(os.environ)
+        env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+        env["TEST_CMD_LOG"] = str(log_path)
+        out_path = self.tmp / "disk.jsonl"
+        proc = self._run_disk(
+            [
+                "--output", str(out_path),
+                "--timeout", "900",
+                "--total-timeout", "2",
+                "--root", roots[0],
+                "--root", roots[1],
+                "--root", absent_root,
+            ],
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 1, msg=f"out={proc.stdout} err={proc.stderr}")
+        rec = json.loads(out_path.read_text(encoding="utf-8").strip())
+        self.assertEqual(set(rec), {"at", "fs", "top_dirs", "roots", "measurement_failed"})
+        self.assertEqual(rec["roots"][roots[0]], {"status": "timeout", "bytes": None, "top_dirs": []})
+        self.assertEqual(rec["roots"][roots[1]], {"status": "timeout", "bytes": None, "top_dirs": []})
+        self.assertEqual(rec["roots"][absent_root], {"status": "absent", "bytes": 0, "top_dirs": []})
+        self.assertEqual(
+            rec["measurement_failed"],
+            [
+                {"target": roots[0], "cause": "timeout"},
+                {"target": roots[1], "cause": "timeout"},
+            ],
+        )
+        logged = log_path.read_text(encoding="utf-8").splitlines()
+        # df is bounded too; the one du that ran got the whole seconds left of the total, as an integer.
+        self.assertIn("timeout 1", logged)
+        self.assertEqual(len([line for line in logged if line.startswith("du ")]), 1)
+        self.assertFalse([line for line in logged if re.search(r"\d\.\d", line)])
+
+    def test_total_timeout_must_be_at_least_one(self) -> None:
+        proc = self._run_disk(["--stdout-only", "--total-timeout", "0", "--root", str(self.tmp)])
+        self.assertEqual(proc.returncode, 2)
+
+    def test_an_absent_root_is_no_failure(self) -> None:
+        present = self.tmp / "present"
+        present.mkdir()
+        (present / "blob.bin").write_bytes(b"x" * 4096)
+        absent_root = str(self.tmp / "gone")
+        out_path = self.tmp / "disk.jsonl"
+        proc = self._run_disk(
+            ["--output", str(out_path), "--root", absent_root, "--root", str(present)]
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"out={proc.stdout} err={proc.stderr}")
+        rec = json.loads(out_path.read_text(encoding="utf-8").strip())
+        self.assertEqual(rec["roots"][absent_root], {"status": "absent", "bytes": 0, "top_dirs": []})
+        self.assertEqual(rec["roots"][str(present)]["status"], "ok")
+        self.assertEqual(rec["measurement_failed"], [])
+
 
 class TestDeployUnitsAndDocs(unittest.TestCase):
     def test_restore_drill_units_contract(self) -> None:
@@ -833,6 +961,8 @@ class TestDeployUnitsAndDocs(unittest.TestCase):
             svc,
         )
         self.assertNotIn("Environment=ONT_ROLE=", svc)
+        self.assertIn("TimeoutStartSec=3600", svc)
+        self.assertIn("CPUQuota=15%", svc)
         self.assertIn("Persistent=true", tmr)
         self.assertIn("OnCalendar=*-*-* 03:30:00 UTC", tmr)
 
