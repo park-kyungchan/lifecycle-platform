@@ -2547,9 +2547,9 @@ fn r24_lean_pipeline_auto_launches_page_writer_only_for_high_risk_drafts() {
     // Medium-risk standard code contract draft -> skipped.
     w.draft("med-rust", "i1", 3, &[], &["crates/ap/src/work.rs"]);
     w.set("med-rust", json!({"kind": "rust", "estimate_lines": 250}));
-    // High-risk by kind ("security") -> launched.
+    // High-risk by kind ("schema") -> launched.
     w.draft("high-kind", "i1", 4, &[], &["crates/ap/src/auth.rs"]);
-    w.set("high-kind", json!({"kind": "security"}));
+    w.set("high-kind", json!({"kind": "schema"}));
     // High-risk by class ("effect") -> launched.
     w.draft("high-effect", "i1", 5, &[], &["scripts/run.sh"]);
     w.set("high-effect", json!({"class": "effect", "kind": "script"}));

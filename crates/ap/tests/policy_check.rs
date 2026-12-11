@@ -619,7 +619,7 @@ fn r20_approval_member_of_units_is_read_by_its_form() {
         assert_eq!(check(&fake, None).unwrap()["status"], "ok");
         assert!(fake.calls.is_empty());
     }
-    let many: Vec<String> = (0..61).map(|i| format!("p{i}")).collect();
+    let many: Vec<String> = (0..101).map(|i| format!("p{i}")).collect();
     let cases = [
         (json!("verifier"), "units.approval is not an object"),
         (
@@ -636,23 +636,23 @@ fn r20_approval_member_of_units_is_read_by_its_form() {
         ),
         (
             json!({"contract": "lead", "sample": 2}),
-            "units.approval.guarded is not 1 to 60 patterns of the write set",
+            "units.approval.guarded is not 1 to 100 patterns of the write set",
         ),
         (
             json!({"contract": "lead", "guarded": [], "sample": 2}),
-            "units.approval.guarded is not 1 to 60 patterns of the write set",
+            "units.approval.guarded is not 1 to 100 patterns of the write set",
         ),
         (
             json!({"contract": "lead", "guarded": many, "sample": 2}),
-            "units.approval.guarded is not 1 to 60 patterns of the write set",
+            "units.approval.guarded is not 1 to 100 patterns of the write set",
         ),
         (
             json!({"contract": "lead", "guarded": ["crates/ap/src/*"], "sample": 2}),
-            "units.approval.guarded is not 1 to 60 patterns of the write set",
+            "units.approval.guarded is not 1 to 100 patterns of the write set",
         ),
         (
             json!({"contract": "lead", "guarded": ["a", 1], "sample": 2}),
-            "units.approval.guarded is not 1 to 60 patterns of the write set",
+            "units.approval.guarded is not 1 to 100 patterns of the write set",
         ),
         (
             json!({"contract": "lead", "guarded": ["a"]}),
@@ -680,6 +680,25 @@ fn r20_approval_member_of_units_is_read_by_its_form() {
             "{approval}"
         );
     }
+}
+
+// spec: specs/ap/policy.md#R20
+#[test]
+fn guarded_list_of_100_passes_and_101_is_policy_invalid() {
+    let list = |n: usize| -> Vec<String> { (0..n).map(|i| format!("p{i}")).collect() };
+    let mut p = host();
+    p["units"]["approval"] = json!({"contract": "verifier", "guarded": list(100), "sample": 2});
+    let fake = Fake::json(&p);
+    assert_eq!(check(&fake, None).unwrap()["status"], "ok");
+    let mut units = host()["units"].clone();
+    units["approval"] = json!({"contract": "verifier", "guarded": list(101), "sample": 2});
+    assert_eq!(
+        refused("units", units),
+        policy_invalid(
+            "units",
+            "units.approval.guarded is not 1 to 100 patterns of the write set"
+        )
+    );
 }
 
 // spec: specs/ap/policy.md#R12
