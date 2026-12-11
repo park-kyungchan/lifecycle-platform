@@ -133,8 +133,8 @@ ontology-engineering. The decision "archive a class" has its data (the sessions 
 prune is gated by an owner word whose use the store records).
 
 2.7 Room. `session-records` frees at most 6.85 GiB, and less by sessions than by files: with 16.59 GiB free at
-12:19Z and a disk that lost 3.67 GiB the day before, it alone does not hold the floor. The second class of wave 1
-is `task-dirs`: a directory of `/root/workspace/work` with no open intent, untouched for over 7 days, not on the
+12:19Z and a disk that lost 3.67 GiB the day before, it alone does not hold the floor. The second class,
+after wave 1 (unit `duc-task-dirs`, section 9.5), is `task-dirs`: a directory of `/root/workspace/work` with no open intent, untouched for over 7 days, not on the
 exclusion list (12.89 GiB in 41 directories before exclusions). The user decided the list on 2026-12-11T12:33Z
 (section 6). The class
 selects a directory whole or not at all. It never selects: `edu-lessons`; the directory an open intent names
