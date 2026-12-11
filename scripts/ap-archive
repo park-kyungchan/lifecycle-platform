@@ -6,17 +6,22 @@ Usage:
   ap-archive upload <class>
   ap-archive upload --verify <id>
   ap-archive check-restore <id> --key-file <path>
-
-The verbs restore, prune and close are not built yet: their forms answer `usage`.
+  ap-archive restore <id> --into <dir> --key-file <path>
+  ap-archive prune <id> --owner-word <key> --client <name> --agent <name> --session <id>
+  ap-archive close <id> --client <name> --agent <name> --session <id>
 
 Settings: AP_BACKUP_CONFIG (default /etc/agent-platform/backup.json; `recipient`, `remote`), AP_ARCHIVE_STATE (default
 /var/lib/agent-platform/archive: lock, log.jsonl, <id>.manifest.gz), AP_ARCHIVE_ROOTS (directories joined by `:`,
-replacing the default roots of R8), and for tests only AP_ARCHIVE_NOW (an RFC 3339 UTC time taken as now).
+replacing the default roots of R8), and for tests only AP_ARCHIVE_NOW (an RFC 3339 UTC time taken as now, never later
+than the clock) and AP_ARCHIVE_PROC (the directory read in place of /proc for the open-file test of prune).
 
 Exits: 0 done; 2 refused before any effect (one line {"error":{"code":...}} on standard error, nothing on standard
 output); 3 a step failed after an effect began (the error line on standard error, the record, when there is one, on
 standard output). The output of gpg, zstd and rclone is read and discarded, never passed on. Every process is started
-from an argument list. This tool deletes no file, on the host or on the remote, and applies no store action.
+from an argument list. The tool deletes nothing on the remote. Only `prune` deletes local files: those of the manifest
+of a `restorable` record, unchanged and held open by no process, under a granted owner word of class deletion for the
+exact target; its one store action is `use_owner_word`, which `close` applies again for a prune that was cut after it
+wrote `pruned` (the store answers it already applied when it went through).
 """
 import datetime
 import errno
@@ -69,7 +74,10 @@ def dumps(obj):
 
 def parse_args(argv):
     """The verb, its one positional word (or None) and its options; None for any other argument list."""
-    known = {"plan": (), "upload": ("--verify",), "check-restore": ("--key-file",)}
+    known = {"plan": (), "upload": ("--verify",), "check-restore": ("--key-file",),
+             "restore": ("--into", "--key-file"),
+             "prune": ("--owner-word", "--client", "--agent", "--session"),
+             "close": ("--client", "--agent", "--session")}
     if not argv or argv[0] not in known:
         return None
     verb, words, opts, i = argv[0], [], {}, 1
@@ -89,6 +97,9 @@ def parse_args(argv):
         return verb, (words[0] if words else None), opts
     if verb == "check-restore" and len(words) == 1 and "--key-file" in opts:
         return verb, words[0], opts
+    if verb in ("restore", "prune", "close") and len(words) == 1 and set(opts) == set(known[verb]) \
+            and all(opts.values()):
+        return verb, words[0], opts
     return None
 
 
@@ -103,6 +114,8 @@ def now_utc():
             t = datetime.datetime.fromisoformat(f"{m.group(1)}T{m.group(2)}+00:00")
         except ValueError:
             return None
+        if t > datetime.datetime.now(datetime.timezone.utc):
+            return None  # the variable only moves the cutoff back (a later time is `usage`)
     else:
         t = datetime.datetime.now(datetime.timezone.utc)
     return t.replace(microsecond=0)
@@ -653,25 +666,27 @@ def compare_stream(fileobj, rows, sha):
     return not first and got == want
 
 
-def do_check_restore(rid, key_file):
-    state = State()
-    state.lock()
-    _, remote = settings()
-    if remote is None:
-        raise refuse("remote_missing")
-    rec = state.records().get(rid)
-    if rec is None:
-        raise refuse("unknown_record")
-    if rec.get("state") != "verified" or rec.get("class") not in CLASSES:
-        raise refuse("record_not_verified")
-    manifest = state.read_manifest(rid)
+def manifest_rows(state, rec):
+    """The rows of the manifest of a record, or None when its file cannot be read or its SHA-256 is not the record's."""
+    manifest = state.read_manifest(rec["id"])
     if manifest is None or hashlib.sha256(manifest).hexdigest() != rec.get("sha256"):
-        raise fail("restore_mismatch", rec)
+        return None
     try:
         rows = [json.loads(line) for line in manifest.decode().splitlines()]
     except ValueError:
-        raise fail("restore_mismatch", rec)
-    obj = f"{remote}:{CLASSES[rec['class']]['dir']}/{object_name(rid)}"
+        return None
+    def whole(v):
+        return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+    ok = all(isinstance(r, dict) and isinstance(r.get("path"), str) and r["path"] and whole(r.get("size"))
+             and whole(r.get("mtime_ns")) and isinstance(r.get("sha256"), str) for r in rows)
+    return rows if ok else None
+
+
+def read_back(rec, remote, key_file, consume):
+    """rclone cat | gpg --decrypt | zstd -d in a GnuPG home of the run (R21), the plain tar stream given to `consume`,
+    whose answer is returned once every process ended 0; the rest of the stream is read and discarded, so that a
+    failed process is told apart from what `consume` found."""
+    obj = f"{remote}:{CLASSES[rec['class']]['dir']}/{object_name(rec['id'])}"
     home, procs = None, []
     try:
         try:
@@ -693,11 +708,15 @@ def do_check_restore(rid, key_file):
             gp.stdout.close()
         except OSError:
             kill(procs)
+            for p in procs:
+                p.wait()
             raise fail("stream_failed", rec)
         try:
-            equal = compare_stream(zs.stdout, rows, rec.get("sha256"))
-        except (tarfile.TarError, OSError, EOFError, ValueError):
-            equal = False
+            found = consume(zs.stdout)
+        except (tarfile.TarError, EOFError, ValueError):
+            found = "restore_mismatch"
+        except OSError:
+            found = "stream_failed"
         try:
             while zs.stdout.read(CHUNK):
                 pass
@@ -711,11 +730,450 @@ def do_check_restore(rid, key_file):
         raise fail("remote_failed", rec)
     if rcs[1] != 0 or rcs[2] != 0:
         raise fail("stream_failed", rec)
-    if not equal:
+    return found
+
+
+def readable_record(rid, states):
+    """The lock, the remote and the record of a verb that reads the object back; refused `record_not_verified` unless
+    the record's state is one of `states`."""
+    state = State()
+    state.lock()
+    _, remote = settings()
+    if remote is None:
+        raise refuse("remote_missing")
+    rec = state.records().get(rid)
+    if rec is None:
+        raise refuse("unknown_record")
+    if rec.get("state") not in states or rec.get("class") not in CLASSES:
+        raise refuse("record_not_verified")
+    return state, remote, rec
+
+
+def do_check_restore(rid, key_file):
+    state, remote, rec = readable_record(rid, ("verified",))
+    rows = manifest_rows(state, rec)
+    if rows is None:
+        raise fail("restore_mismatch", rec)
+    equal = read_back(rec, remote, key_file, lambda f: compare_stream(f, rows, rec.get("sha256")))
+    if equal is not True:
         raise fail("restore_mismatch", rec)
     new = dict(rec, state="restorable")
     state.append(new)
     return new
+
+
+# ---- restore (R22, R23) ----
+
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def unsafe_name(name):
+    """R23: an absolute path, or a component `..` (or empty, or `.`, which no manifest path holds)."""
+    parts = name.split("/")
+    return name.startswith("/") or any(c in ("", ".", "..") for c in parts)
+
+
+def make_dirs(top_fd, parts):
+    """The directory `parts` below the directory `top_fd`, made (mode 0700) as needed, each component opened without
+    following a link: its descriptor."""
+    fd = os.dup(top_fd)
+    try:
+        for c in parts:
+            try:
+                os.mkdir(c, 0o700, dir_fd=fd)
+            except FileExistsError:
+                pass
+            nfd = os.open(c, DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def extract_stream(fileobj, rows, sha, into_fd, written):
+    """R22, R23: the manifest member compared with the record's SHA-256 and not written, then each file member written
+    below `into_fd` at its path and compared with the manifest's row. True when all are equal, else the code; nothing
+    is written after an unsafe or differing member."""
+    first, i = True, 0
+    with tarfile.open(fileobj=fileobj, mode="r|") as tf:
+        for m in tf:
+            if first:
+                if not m.isreg() or m.name != MANIFEST_MEMBER:
+                    return "restore_mismatch"
+                h, f = hashlib.sha256(), tf.extractfile(m)
+                for b in iter(lambda: f.read(CHUNK), b""):
+                    h.update(b)
+                if h.hexdigest() != sha:
+                    return "restore_mismatch"
+                first = False
+                continue
+            name = m.name
+            if unsafe_name(name) or m.issym() or m.islnk() or not (m.isreg() or m.isdir()):
+                return "member_unsafe"
+            parts = name.split("/")
+            if m.isdir():
+                os.close(make_dirs(into_fd, parts))
+                continue
+            if i >= len(rows) or rows[i]["path"] != name or rows[i]["size"] != m.size:
+                return "restore_mismatch"
+            row = rows[i]
+            i += 1
+            pfd = make_dirs(into_fd, parts[:-1])
+            try:
+                fd = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                             dir_fd=pfd)
+            finally:
+                os.close(pfd)
+            h, f = hashlib.sha256(), tf.extractfile(m)
+            try:
+                for b in iter(lambda: f.read(CHUNK), b""):
+                    h.update(b)
+                    view = memoryview(b)
+                    while view:
+                        view = view[os.write(fd, view):]
+                os.utime(fd, ns=(row["mtime_ns"], row["mtime_ns"]))
+            finally:
+                os.close(fd)
+            written.append(row["size"])
+            if h.hexdigest() != row["sha256"]:
+                return "restore_mismatch"
+    if first or i != len(rows):
+        return "restore_mismatch"
+    return True
+
+
+def do_restore(rid, into, key_file):
+    state, remote, rec = readable_record(rid, ("verified", "restorable", "pruned", "closed"))
+    into = os.path.abspath(into)
+    try:
+        into_fd = os.open(into, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        raise refuse("into_not_empty")
+    try:
+        if os.listdir(into_fd):
+            raise refuse("into_not_empty")
+        rows = manifest_rows(state, rec)
+        if rows is None:
+            raise fail("restore_mismatch", rec)
+        written = []
+        found = read_back(rec, remote, key_file,
+                          lambda f: extract_stream(f, rows, rec.get("sha256"), into_fd, written))
+    finally:
+        os.close(into_fd)
+    if found is not True:
+        raise fail(found or "restore_mismatch", rec)
+    # The record is unchanged: no line of the log is written (R22).
+    return {"id": rid, "state": rec["state"], "into": into, "files": len(written), "bytes": sum(written)}
+
+
+# ---- the store (R25, R28, R36, R37) ----
+
+def ont(args, body):
+    """One call of `ont` with the request on standard input, `ONT_ROLE` removed from its environment: ("ok", answer),
+    ("refused", the store's code) or ("unreadable", None). Its output is read and never passed on."""
+    env = {k: v for k, v in os.environ.items() if k != "ONT_ROLE"}
+    try:
+        done = subprocess.run(["ont"] + args, input=dumps(body).encode(), stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, env=env, timeout=120)
+        v = json.loads(done.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return "unreadable", None
+    if not isinstance(v, dict):
+        return "unreadable", None
+    if v.get("status") == "refused" and isinstance(v.get("code"), str):
+        return "refused", v["code"]
+    if v.get("status") != "ok" or not isinstance(v.get("result"), dict):
+        return "unreadable", None
+    return "ok", v["result"]
+
+
+def ont_read(args, body):
+    """A read of the store before any effect: its result, else the refusal of its code (`store_unreadable` for an
+    answer that cannot be read)."""
+    kind, got = ont(args, body)
+    if kind == "ok":
+        return got
+    raise refuse(got if kind == "refused" else "store_unreadable")
+
+
+def find_word(key):
+    """The owner word of the native key `key`: every page of `ont search` of `owner_word` (limit 1000), each row's
+    `id.native_key` compared with the key, then one `ont get` of that id. (id as the store answered it, its fields)."""
+    q, ids = {"object_type": "owner_word", "limit": 1000}, []
+    while True:
+        r = ont_read(["search"], q)
+        objs = r.get("objects")
+        if not isinstance(objs, list):
+            raise refuse("store_unreadable")
+        for o in objs:
+            oid = o.get("id") if isinstance(o, dict) else None
+            if isinstance(oid, dict) and oid.get("native_key") == key:
+                ids.append(oid)
+        c = r.get("continuation")
+        if c is None:
+            break
+        if not isinstance(c, str) or c == q.get("continuation"):
+            raise refuse("store_unreadable")
+        q = dict(q, continuation=c)
+    if len(ids) != 1:
+        raise refuse("word_missing")
+    kind, got = ont(["get"], {"id": ids[0]})
+    if kind == "refused" and got == "unavailable":
+        raise refuse("word_missing")
+    if kind != "ok":
+        raise refuse(got if kind == "refused" else "store_unreadable")
+    objs = got.get("objects")
+    if not isinstance(objs, list) or len(objs) != 1 or not isinstance(objs[0], dict) or objs[0].get("id") != ids[0]:
+        raise refuse("store_unreadable")
+    head = objs[0].get("head")
+    obs = [ob for ob in objs[0].get("observations") or [] if isinstance(ob, dict) and ob.get("revision") == head]
+    if not obs or not isinstance(obs[0].get("fields"), dict):
+        raise refuse("store_unreadable")
+    fields = {k: (v.get("value") if isinstance(v, dict) and v.get("kind") == "value" else None)
+              for k, v in obs[0]["fields"].items()}
+    return objs[0]["id"], fields
+
+
+def target_of(rec):
+    return f"ap-archive:{rec['class']}:{rec['id']}"
+
+
+def use_body(rec, word_id, agent, session):
+    """The request of R28: one use of the owner word, claimed `lead`, request id `<id>-use-word`."""
+    return {"action_type": "use_owner_word", "request_id": f"{rec['id']}-use-word", "agent": agent,
+            "session": session, "role": "lead",
+            "parameters": {"owner_word": word_id, "act_class": "deletion", "target": target_of(rec)}}
+
+
+def first_failed(result):
+    """The code of a validate that is not valid: the first of `failed`, else the first criterion or precondition whose
+    `passed` is false."""
+    failed = result.get("failed")
+    if isinstance(failed, list) and failed and isinstance(failed[0], str):
+        return failed[0]
+    for c in (result.get("criteria") or []) + (result.get("preconditions") or []):
+        if isinstance(c, dict) and c.get("passed") is False and isinstance(c.get("code"), str):
+            return c["code"]
+    return "store_unreadable"
+
+
+def use_word(state, rec, session):
+    """R28: the one apply of `use_owner_word`; `closed` when it is applied or already applied."""
+    word_id = rec.get("owner_word")
+    if not isinstance(word_id, dict):
+        raise fail("word_use_refused", rec)
+    kind, got = ont(["action", "apply", "--client", rec["client"]], use_body(rec, word_id, rec["agent"], session))
+    if kind != "ok" or got.get("outcome") not in ("applied", "already_applied"):
+        raise fail("word_use_refused", rec)
+    new = dict(rec, state="closed")
+    state.append(new)
+    return new
+
+
+# ---- prune (R25 to R28) ----
+
+def open_inodes():
+    """The (device, inode) of every file some process holds open, read from /proc (AP_ARCHIVE_PROC in tests) as
+    `<pid>/fd/<n>`; None when it cannot be told (a directory that cannot be read): then every file counts open."""
+    base = os.environ.get("AP_ARCHIVE_PROC") or "/proc"
+    try:
+        pids = [n for n in os.listdir(base) if n.isdigit()]
+    except OSError:
+        return None
+    held = set()
+    for pid in pids:
+        try:
+            with os.scandir(os.path.join(base, pid, "fd")) as it:
+                fds = list(it)
+        except FileNotFoundError:
+            continue  # the process ended
+        except OSError:
+            return None
+        for e in fds:
+            try:
+                st = os.stat(e.path)
+            except FileNotFoundError:
+                continue  # the descriptor was closed
+            except OSError:
+                return None
+            held.add((st.st_dev, st.st_ino))
+    return held
+
+
+def walk_parent(path):
+    """The directory of a manifest path, walked from / by descriptors without following a link at any component:
+    (descriptor, name), "absent" when a component does not exist, "changed" when one is no directory or a link."""
+    parts = path.split("/")
+    if unsafe_name(path):
+        return "changed"
+    fd = os.open("/", DIR_FLAGS)
+    for c in parts[:-1]:
+        try:
+            nfd = os.open(c, DIR_FLAGS, dir_fd=fd)
+        except FileNotFoundError:
+            os.close(fd)
+            return "absent"
+        except OSError:
+            os.close(fd)
+            return "changed"
+        os.close(fd)
+        fd = nfd
+    return fd, parts[-1]
+
+
+def probe(row, held, delete=False):
+    """The state of one manifest file now: "absent", "changed", "open" or "same"; with `delete`, a file found "same"
+    is deleted through the same descriptor of its directory, and "deleted" is answered."""
+    got = walk_parent(row["path"])
+    if isinstance(got, str):
+        return got
+    fd, name = got
+    try:
+        try:
+            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return "absent"
+        if not stat.S_ISREG(st.st_mode) or st.st_size != row["size"] or st.st_mtime_ns != row["mtime_ns"]:
+            return "changed"
+        if held is None or (st.st_dev, st.st_ino) in held:
+            return "open"
+        if not delete:
+            return "same"
+        try:
+            os.unlink(name, dir_fd=fd)
+        except FileNotFoundError:
+            return "absent"
+        except OSError:
+            raise fail("delete_failed")
+        return "deleted"
+    finally:
+        os.close(fd)
+
+
+def sessions_of(rows):
+    """The sessions of a manifest: the row `P.jsonl` and every row under `P/`, a `.jsonl` inside a session directory
+    belonging to the session that encloses it; each session's rows in the order of their deletes, the `.jsonl` last."""
+    keys = {r["path"][: -len(".jsonl")] for r in rows if r["path"].endswith(".jsonl") and len(r["path"]) > 6}
+    groups, order = {}, []
+    for r in rows:
+        parts, key = r["path"].split("/"), None
+        for i in range(1, len(parts)):
+            if "/".join(parts[:i]) in keys:
+                key = "/".join(parts[:i])
+                break
+        if key is None:
+            key = r["path"][: -len(".jsonl")] if r["path"][: -len(".jsonl")] in keys else r["path"]
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(r)
+    out = []
+    for key in order:
+        rs = sorted(groups[key], key=lambda r: (r["path"] == key + ".jsonl", r["path"]))
+        out.append((key, rs))
+    return out
+
+
+def remove_dirs(key, rows):
+    """After every file of a session was deleted: its emptied directories below and with `P/`, deepest first; a
+    directory that is not empty, or no longer a directory, is left."""
+    dirs = set()
+    for r in rows:
+        parts = r["path"].split("/")
+        kparts = key.split("/")
+        if parts[: len(kparts)] != kparts or len(parts) <= len(kparts):
+            continue
+        for n in range(len(kparts), len(parts)):
+            dirs.add("/".join(parts[:n]))
+    for d in sorted(dirs, key=lambda d: (-d.count("/"), d)):
+        got = walk_parent(d)
+        if isinstance(got, str):
+            continue
+        fd, name = got
+        try:
+            os.rmdir(name, dir_fd=fd)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+
+def prune_session(key, rows, counts):
+    """R26: a session pruned whole or not at all. Read whole first; when any file differs or is held open, none is
+    deleted. Then each file is tested again directly before its delete; a failed test stops the session."""
+    held = open_inodes()
+    seen = [(r, probe(r, held)) for r in rows]
+    if any(s in ("changed", "open") for _, s in seen):
+        for _, s in seen:
+            counts[{"absent": "already_absent", "changed": "kept_changed", "open": "kept_open",
+                    "same": "kept_with_session"}[s]] += 1
+        return
+    todo = []
+    for r, s in seen:
+        if s == "absent":
+            counts["already_absent"] += 1
+        else:
+            todo.append(r)
+    for n, r in enumerate(todo):
+        s = probe(r, open_inodes(), delete=True)
+        if s == "absent":
+            counts["already_absent"] += 1
+        elif s == "deleted":
+            counts["deleted"] += 1
+            counts["bytes_freed"] += r["size"]
+        else:
+            counts["kept_changed" if s == "changed" else "kept_open"] += 1
+            counts["kept_with_session"] += len(todo) - n - 1
+            return
+    remove_dirs(key, rows)
+
+
+def do_prune(rid, opts):
+    state = State()
+    state.lock()
+    rec = state.records().get(rid)
+    if rec is None:
+        raise refuse("unknown_record")
+    if rec.get("state") != "restorable" or rec.get("class") not in CLASSES:
+        raise refuse("record_not_restorable")
+    rows = manifest_rows(state, rec)
+    if rows is None:
+        raise refuse("record_not_restorable")
+    word_id, fields = find_word(opts["--owner-word"])
+    if fields.get("status") != "granted":
+        raise refuse("word_not_granted")
+    if fields.get("act_class") != "deletion":
+        raise refuse("word_other_act")
+    if fields.get("target") != target_of(rec):
+        raise refuse("word_other_target")
+    result = ont_read(["action", "validate", "--client", opts["--client"]],
+                      use_body(rec, word_id, opts["--agent"], opts["--session"]))
+    if result.get("valid") is not True:
+        raise refuse(first_failed(result))
+    counts = {"deleted": 0, "kept_changed": 0, "kept_open": 0, "kept_with_session": 0, "already_absent": 0,
+              "bytes_freed": 0}
+    for key, rs in sessions_of(rows):
+        prune_session(key, rs, counts)
+    new = dict(rec, state="pruned", **counts, client=opts["--client"], agent=opts["--agent"], owner_word=word_id)
+    state.append(new)
+    return use_word(state, new, opts["--session"])
+
+
+def do_close(rid, opts):
+    state = State()
+    state.lock()
+    rec = state.records().get(rid)
+    if rec is None:
+        raise refuse("unknown_record")
+    if rec.get("state") not in ("pruned", "closed"):
+        raise refuse("record_not_pruned")
+    if rec.get("client") != opts["--client"] or rec.get("agent") != opts["--agent"]:
+        raise refuse("close_other_actor")
+    if rec["state"] == "closed":
+        return rec
+    return use_word(state, rec, opts["--session"])
 
 
 # ---- plan (R10) ----
@@ -746,8 +1204,14 @@ def main(argv):
             line = do_verify(opts["--verify"])
         elif verb == "upload":
             line = do_upload(word, now)
-        else:
+        elif verb == "check-restore":
             line = do_check_restore(word, opts["--key-file"])
+        elif verb == "restore":
+            line = do_restore(word, opts["--into"], opts["--key-file"])
+        elif verb == "prune":
+            line = do_prune(word, opts)
+        else:
+            line = do_close(word, opts)
         raise Stop(0, None, line)
     except OSError:
         # A step of the host that failed with no code of its own (the state directory, the log): exit 3.
