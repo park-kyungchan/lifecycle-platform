@@ -758,6 +758,61 @@ fn carry_forward(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
         "lead_review": "success",
     }))
 }
+/// The host's policy file as one JSON object, or null when it is absent or unreadable (as `ap unit run` reads it).
+fn policy_of(s: &impl System) -> Value {
+    let file = s
+        .policy_file()
+        .and_then(|p| s.read(&p.to_string_lossy()).ok());
+    file.and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+/// The admission of a start of a pull request without a unit (`specs/ap/review.md` R6): whether the review records
+/// `same_family_admitted` `true`. With `routing.cross_family` true a look on the author's family is admitted while
+/// every other family is short (`routing::admitted`, one quota snapshot), else refused `review_same_family`; with it
+/// false a look on the author's family is admitted; an absent policy or member admits nothing. It reads `model`, the
+/// policy and the snapshot only, before the prompt file and any write.
+fn start_admission(s: &mut impl System, r: &Value) -> Result<bool, Failure> {
+    if r.get("pull_request").is_none() || r.get("unit").is_some() {
+        return Ok(false);
+    }
+    let policy = policy_of(s);
+    let Some(cross) = policy
+        .pointer("/routing/cross_family")
+        .and_then(Value::as_bool)
+    else {
+        return Ok(false);
+    };
+    let author = match r.get("author_family") {
+        None if cross => return Err(error("invalid_input", "author_family")),
+        // A value that is not a family is refused `invalid_input` where the members are read.
+        None => return Ok(false),
+        Some(v) => match v
+            .as_str()
+            .filter(|f| matches!(*f, "anthropic" | "google" | "openai"))
+        {
+            Some(f) => f,
+            None => return Ok(false),
+        },
+    };
+    let Some(model) = r.get("model").and_then(Value::as_str) else {
+        return Ok(false);
+    };
+    if family_of(model) != Some(author) {
+        return Ok(false);
+    }
+    if !cross {
+        return Ok(true);
+    }
+    let store = r.get("store").and_then(Value::as_str);
+    if crate::unit::routing::admitted(s, &policy, store, author) {
+        return Ok(true);
+    }
+    Err(fail(
+        "review_same_family",
+        "model",
+        json!({"family": author, "author_family": author}),
+    ))
+}
 pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
     let carry_flag = match r.get("carry_forward") {
         None => None,
@@ -786,6 +841,7 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
             .ok_or_else(|| error("invalid_input", "task_dir"))?,
         None => r["repository"].as_str().unwrap_or("review"),
     };
+    let admitted = start_admission(s, r)?;
     let prompt = text(r, "prompt")?;
     let prompt_sha256 = digest(&file(s, prompt, "prompt", "review_prompt_unreadable")?);
     let kind = text(r, "kind")?;
@@ -801,6 +857,9 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
             .filter(|s| matches!(*s, "anthropic" | "google" | "openai"))
             .ok_or_else(|| error("invalid_input", "author_family"))?;
         parameters["author_family"] = json!(af);
+    }
+    if admitted {
+        parameters["same_family_admitted"] = json!(true);
     }
     for key in [
         "base",

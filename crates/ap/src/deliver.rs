@@ -2,7 +2,7 @@
 //! of `main` and leaves its record in the store (README "Delivery"). Every program it starts goes
 //! through `System`; the lock is the only file it holds, `<state>` the only directory it writes,
 //! except that a request with `checkouts` may fast-forward those checkouts and an install writes the
-//! unit files of `deploy/` under `AP_UNIT_DIR` (`specs/ap/deliver.md` R48 to R51). With the member `etc`
+//! unit files of `deploy/` under `AP_UNIT_DIR` (`specs/ap/deliver.md` R48 to R51) and the two batch runners of `scripts/` under `AP_INSTALL_DIR` (R77 to R79). With the member `etc`
 //! it also runs the installer of the operations repository's clone at its accepted tip (R53 to R57),
 //! which alone writes the host's configuration files; an `etc` that names the delivered repository
 //! itself runs `host/scripts/install-etc.sh` of its clone at the tip T (R71 to R74).
@@ -192,6 +192,11 @@ struct Call<'a> {
     pair_installed: Option<(String, Option<String>)>,
     /// The first-parent commits of `from..tip` walked in step 6 for the delivered repository (R76).
     step6_commits: Vec<String>,
+    /// `base` and `to` of the scripts step (R77), set where the read found the pair at `to` after an
+    /// install or a rollback, or at T on `current`.
+    scripts_at: Option<(String, String)>,
+    /// `AP_INSTALL_LOCK`, the lock of `scripts/install-ap.sh` (R77).
+    install_lock: String,
 }
 /// What one installer did: its exit (128 plus the signal for a signal), its code, and for the
 /// content installer the tarball it printed.
@@ -413,6 +418,13 @@ fn run(s: &mut impl System, program: &str, argv: Vec<String>, ms: u64) -> Option
         .ok()
         .filter(|r| r.success)?;
     String::from_utf8(reply.stdout).ok()
+}
+/// `git -C <clone>` for a file's bytes: the stdout of a call that exited 0, as it is.
+fn git_bytes(s: &mut impl System, c: &Call, words: &[&str]) -> Option<Vec<u8>> {
+    let mut argv = args(&["-C", &c.clone]);
+    argv.extend(args(words));
+    let reply = s.call("git", &argv, &Value::Null, 60_000).ok()?;
+    reply.success.then_some(reply.stdout)
 }
 /// `git -C <clone>`; a fetch may take ten minutes, anything else one.
 fn git(s: &mut impl System, c: &Call, words: &[&str]) -> Option<String> {
@@ -1164,6 +1176,7 @@ fn deliver(s: &mut impl System, c: &mut Call) -> Step<()> {
                 judged(s, c, &tip)?;
                 marker(s, c, &tip)?;
             }
+            c.scripts_at = Some((tip.clone(), tip.clone()));
             c.pair_installed = Some((tip, None));
             c.rec["end"] = json!("current");
             return Ok(());
@@ -1381,6 +1394,7 @@ fn deliver_pair(
     let mut code = first_code(&ran[..ran.len().min(2)]);
     if outcome == "installed" {
         c.pair_installed = Some((tip.clone(), Some(from.clone())));
+        c.scripts_at = Some((from.clone(), tip.clone()));
         let units = units(s, c, &from, &tip, false);
         if code.is_null() {
             code = units;
@@ -1581,6 +1595,7 @@ fn rollback(s: &mut impl System, c: &mut Call, target: &Value) -> Step<()> {
     };
     let mut code = first_code(&ran);
     if outcome == "installed" {
+        c.scripts_at = Some((here.clone(), back.clone()));
         let units = units(s, c, &here, &back, true);
         if code.is_null() {
             code = units;
@@ -1853,11 +1868,11 @@ fn roles_result(s: &mut impl System, c: &Call, tip: &str, dir: &str) -> &'static
             return "same";
         }
         let kept = format!("roles.json.before-{}", &digest(old)[..12]);
-        if !put(dir, &kept, old) {
+        if !put(dir, &kept, old, 0o644) {
             return "failed";
         }
     }
-    if put(dir, "roles.json", &bytes)
+    if put(dir, "roles.json", &bytes, 0o644)
         && matches!(entry(&path), Entry::File(b) if digest(&b) == digest(&bytes))
     {
         "written"
@@ -2945,12 +2960,15 @@ pub(crate) fn unit_entries(out: &str) -> Vec<String> {
 /// Whether `bytes` are those `deploy/<name>` has at `base` or had at a commit of the first-parent
 /// chain of `base` (R49), from the clone's objects; None when the clone cannot answer.
 fn had(s: &mut impl System, c: &Call, base: &str, name: &str, bytes: &[u8]) -> Option<bool> {
-    let path = format!("deploy/{name}");
+    had_path(s, c, base, &format!("deploy/{name}"), bytes)
+}
+/// `had` for the file `path` of the clone (R49, R77).
+fn had_path(s: &mut impl System, c: &Call, base: &str, path: &str, bytes: &[u8]) -> Option<bool> {
     // Every version the chain held is the file at one of the commits that changed it.
-    let changed = git(s, c, &["rev-list", "--first-parent", base, "--", &path])?;
+    let changed = git(s, c, &["rev-list", "--first-parent", base, "--", path])?;
     let mut seen = HashSet::new();
     for commit in changed.lines().filter(|l| !l.is_empty()) {
-        let listed = git(s, c, &["ls-tree", commit, &path])?;
+        let listed = git(s, c, &["ls-tree", commit, path])?;
         let blob = listed.lines().next().and_then(|l| {
             let meta: Vec<&str> = l.split_once('\t')?.0.split(' ').collect();
             (meta.len() == 3 && meta[1] == "blob").then(|| meta[2].to_owned())
@@ -2960,8 +2978,8 @@ fn had(s: &mut impl System, c: &Call, base: &str, name: &str, bytes: &[u8]) -> O
         if !seen.insert(blob) {
             continue;
         }
-        let old = git(s, c, &["show", &format!("{commit}:{path}")])?;
-        if old.as_bytes() == bytes {
+        let old = git_bytes(s, c, &["show", &format!("{commit}:{path}")])?;
+        if old == bytes {
             return Some(true);
         }
     }
@@ -2972,9 +2990,9 @@ fn had(s: &mut impl System, c: &Call, base: &str, name: &str, bytes: &[u8]) -> O
 fn systemctl(s: &mut impl System, words: &[&str]) -> Option<String> {
     run(s, "systemctl", args(words), 120_000)
 }
-/// The bytes under a temporary name of `dir`, mode 0644, renamed over `<name>`; a write that fails
+/// The bytes under a temporary name of `dir`, mode `mode`, renamed over `<name>`; a write that fails
 /// leaves the previous file.
-fn put(dir: &str, name: &str, bytes: &[u8]) -> bool {
+fn put(dir: &str, name: &str, bytes: &[u8], mode: u32) -> bool {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let tmp = format!("{dir}/.{name}.ap-deliver-{}.tmp", std::process::id());
     let _ = std::fs::remove_file(&tmp);
@@ -2982,10 +3000,10 @@ fn put(dir: &str, name: &str, bytes: &[u8]) -> bool {
         let mut f = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o644)
+            .mode(mode)
             .open(&tmp)?;
         f.write_all(bytes)?;
-        f.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+        f.set_permissions(std::fs::Permissions::from_mode(mode))?;
         f.sync_all()?;
         std::fs::rename(&tmp, format!("{dir}/{name}"))
     })();
@@ -3093,7 +3111,7 @@ fn units(s: &mut impl System, c: &mut Call, base: &str, to: &str, _rollback: boo
     let mut changed = false;
     for r in &mut rows {
         let done = match (r.result, &r.bytes) {
-            ("written", Some(b)) => put(&dir, &r.name, b),
+            ("written", Some(b)) => put(&dir, &r.name, b, 0o644),
             ("removed", _) => std::fs::remove_file(format!("{dir}/{}", r.name)).is_ok(),
             _ => continue,
         };
@@ -3156,6 +3174,98 @@ fn units(s: &mut impl System, c: &mut Call, base: &str, to: &str, _rollback: boo
     } else {
         Value::Null
     }
+}
+/// The scripts of the delivered commit that are installed beside `ap` (R77), by name.
+const SCRIPTS: [&str; 2] = ["ap-batch-claude", "ap-batch-vertex"];
+/// Whether the file at `path` is a regular file of mode 0755.
+fn mode_755(path: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.permissions().mode() & 0o7777 == 0o755)
+}
+/// The runners `scripts/ap-batch-claude` and `scripts/ap-batch-vertex` of `to` on the host, from
+/// `base` (R77, R78): the record's `scripts`. It sets no code and changes neither the outcome nor the
+/// end. Nothing is written when the lock `AP_INSTALL_LOCK` is busy (every row `busy`).
+fn scripts(s: &mut impl System, c: &mut Call, base: &str, to: &str) {
+    let dir = c.dir.clone();
+    let path = |n: &str| format!("{dir}/{n}");
+    let lock = take(&c.install_lock);
+    let listed = match lock {
+        Some(_) => git(
+            s,
+            c,
+            &[
+                "ls-tree",
+                to,
+                "--",
+                "scripts/ap-batch-claude",
+                "scripts/ap-batch-vertex",
+            ],
+        ),
+        None => None,
+    };
+    // One row per name: `failed` when the clone cannot answer, `busy` without the lock.
+    let mut rows: Vec<(&str, Value, &'static str, Option<Vec<u8>>)> = vec![];
+    for name in SCRIPTS {
+        let before = file_digest(&path(name));
+        let wanted = format!("scripts/{name}");
+        let mut bytes = None;
+        let result = match (&lock, &listed) {
+            (None, _) => "busy",
+            (Some(_), None) => "failed",
+            (Some(_), Some(l)) => {
+                let blob = l.lines().any(|x| {
+                    x.split_once('\t').is_some_and(|(meta, p)| {
+                        p == wanted && meta.split(' ').take(2).eq(["100755", "blob"])
+                    })
+                });
+                if !blob {
+                    "absent"
+                } else if let Some(w) = git_bytes(s, c, &["show", &format!("{to}:{wanted}")]) {
+                    let host = entry(&path(name));
+                    let result = match host {
+                        Entry::Absent => "written",
+                        Entry::File(b) if b == w => {
+                            if mode_755(&path(name)) {
+                                "same"
+                            } else {
+                                "written"
+                            }
+                        }
+                        Entry::File(b) => match had_path(s, c, base, &wanted, &b) {
+                            Some(true) => "written",
+                            Some(false) => "host_differs",
+                            None => "failed",
+                        },
+                        Entry::Other => "host_differs",
+                    };
+                    if result == "written" {
+                        bytes = Some(w);
+                    }
+                    result
+                } else {
+                    "failed"
+                }
+            }
+        };
+        rows.push((name, before, result, bytes));
+    }
+    let mut out = vec![];
+    for (name, before, mut result, bytes) in rows {
+        if let Some(b) = &bytes
+            && !put(&dir, name, b, 0o755)
+        {
+            result = "failed";
+        }
+        let after = file_digest(&path(name));
+        if result == "written"
+            && (bytes.as_deref().map(|b| json!(digest(b))) != Some(after.clone())
+                || !mode_755(&path(name)))
+        {
+            result = "failed";
+        }
+        out.push(json!({"name": name, "before": before, "after": after, "result": result}));
+    }
+    c.rec["scripts"] = json!(out);
 }
 /// Parses `owner/name` from a Git remote URL (HTTPS, SSH, or scp-like) or local path ending in
 /// `owner/name[.git]`.
@@ -3424,7 +3534,7 @@ fn record() -> Value {
         "from": null, "end": "refused", "outcome": null, "code": null, "detail": null, "install": null,
         "attempt": null, "installers": [], "to": null, "rollback_binary": null, "rollback_content": null,
         "index": null, "closed": null, "units": null, "output": null, "schema": null, "roles": null,
-        "merges": null})
+        "merges": null, "scripts": null})
 }
 fn invalid(field: &str) -> (Value, u8) {
     let mut rec = record();
@@ -3531,6 +3641,8 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
         failed: None,
         pair_installed: None,
         step6_commits: vec![],
+        scripts_at: None,
+        install_lock: var(&env, "AP_INSTALL_LOCK", "/run/lock/ap-install.lock"),
         env,
     };
     if let Some(e) = r.get("etc") {
@@ -3610,6 +3722,9 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
     let ended = matches!(c.rec["end"].as_str(), Some("installed" | "current"));
     if ended && r.get("rollback").is_none() && c.etc.is_some() {
         c.rec["etc"] = configuration(s, &mut c);
+    }
+    if ended && let Some((base, to)) = c.scripts_at.clone() {
+        scripts(s, &mut c, &base, &to);
     }
     if let (true, None, Some(list)) = (ended, r.get("rollback"), r["checkouts"].as_array()) {
         let rows: Vec<Value> = list

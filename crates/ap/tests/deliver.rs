@@ -246,6 +246,10 @@ struct W {
     real_git: bool,
     /// `deploy/` of each commit (none named: an empty directory): name, mode, object type, bytes.
     deploy: BTreeMap<String, BTreeMap<String, Unit>>,
+    /// `scripts/` of each commit (none named: none): name, mode, object type, bytes.
+    scripts: BTreeMap<String, BTreeMap<String, Unit>>,
+    /// `git ls-tree <commit> -- scripts/...` fails.
+    scripts_fail: bool,
     /// `git ls-tree <commit> deploy/` fails; a checkout fails.
     units_fail: bool,
     checkout_fails: bool,
@@ -411,6 +415,8 @@ impl W {
             cos: vec![],
             real_git: false,
             deploy: BTreeMap::new(),
+            scripts: BTreeMap::new(),
+            scripts_fail: false,
             units_fail: false,
             checkout_fails: false,
             lost_units: vec![],
@@ -502,7 +508,26 @@ impl W {
     }
     /// The entry `deploy/<name>` of `commit`: its mode, object type and bytes.
     fn unit_at(&self, commit: &str, name: &str) -> Option<Unit> {
-        self.deploy.get(commit)?.get(name).cloned()
+        match name.strip_prefix("scripts/") {
+            Some(n) => self.scripts.get(commit)?.get(n).cloned(),
+            None => self.deploy.get(commit)?.get(name).cloned(),
+        }
+    }
+    /// `scripts/<name>` with `bytes` and `mode` at each commit c(n) of `ns`.
+    fn script(
+        &mut self,
+        ns: impl IntoIterator<Item = u32>,
+        name: &str,
+        mode: &'static str,
+        bytes: &str,
+    ) {
+        for n in ns {
+            let entry = (mode, "blob", bytes.as_bytes().to_vec());
+            self.scripts
+                .entry(c(n))
+                .or_default()
+                .insert(name.into(), entry);
+        }
     }
     /// `deploy/<name>` with `bytes` at each commit c(n) of `ns`.
     fn unit(&mut self, ns: impl IntoIterator<Item = u32>, name: &str, bytes: &str) {
@@ -870,16 +895,26 @@ impl W {
                     .collect();
                 Self::text(!self.units_fail, &lines)
             }
-            ["ls-tree", k, path] if path.starts_with("deploy/") => {
+            ["ls-tree", k, "--", paths @ ..] if paths.iter().all(|p| p.starts_with("scripts/")) => {
+                let lines: String = paths
+                    .iter()
+                    .filter_map(|p| {
+                        let (mode, kind, b) = self.unit_at(k, p)?;
+                        Some(format!("{mode} {kind} {}\t{p}\n", &sha(&b)[..40]))
+                    })
+                    .collect();
+                Self::text(!self.scripts_fail, &lines)
+            }
+            ["ls-tree", k, path] if path.starts_with("deploy/") || path.starts_with("scripts/") => {
                 let line = self
-                    .unit_at(k, &path["deploy/".len()..])
+                    .unit_at(k, path.strip_prefix("deploy/").unwrap_or(path))
                     .map_or(String::new(), |(mode, kind, b)| {
                         format!("{mode} {kind} {}\t{path}\n", &sha(&b)[..40])
                     });
                 Self::text(true, &line)
             }
             ["rev-list", "--first-parent", base, "--", path] => {
-                let name = path.strip_prefix("deploy/").unwrap();
+                let name = path.strip_prefix("deploy/").unwrap_or(path);
                 let mut at = self.chain.iter().find(|x| x.id == *base);
                 let mut lines = String::new();
                 while let Some(x) = at {
@@ -925,6 +960,10 @@ impl W {
                         true,
                         &json!({"format": 1, "version": self.tip_schema}).to_string(),
                     ),
+                    p if p.starts_with("scripts/") => match self.unit_at(commit, p) {
+                        Some((_, "blob", b)) => Self::text(true, &String::from_utf8(b).unwrap()),
+                        _ => Self::text(false, ""),
+                    },
                     p if p.starts_with("deploy/") => match self.unit_at(commit, &p[7..]) {
                         _ if self.lost_units.iter().any(|n| p[7..] == **n) => Self::text(false, ""),
                         Some((_, "blob", b)) => Self::text(true, &String::from_utf8(b).unwrap()),
@@ -1495,6 +1534,7 @@ impl System for W {
             ("AP_CONTENT_BACKUP_DIR".into(), self.p("content-backup")),
             ("AP_DELIVER_LOCK".into(), self.lock.clone()),
             ("AP_UNIT_DIR".into(), self.p("units")),
+            ("AP_INSTALL_LOCK".into(), self.p("install.lock")),
             ("ONT_INSTALL_BIN_DIR".into(), self.p("ont-bin")),
             ("ONT_INSTALL_STATE_DIR".into(), self.p("ont-state")),
         ]
@@ -2845,6 +2885,14 @@ fn d12_rollback_exact_calls() {
             "parameters": {"install": id, "outcome": "installed", "to": back}}),
         ),
         index,
+        // The runners of A's `from` (R77).
+        git(&[
+            "ls-tree",
+            &back,
+            "--",
+            "scripts/ap-batch-claude",
+            "scripts/ap-batch-vertex",
+        ]),
     ];
     assert_eq!(w.calls.len(), want.len(), "{:#?}", w.calls);
     for (n, (got, want)) in w.calls.iter().zip(&want).enumerate() {
@@ -3368,7 +3416,7 @@ fn d2_exit_codes_of_the_limits() {
 
 // ---- D7 the record -----------------------------------------------------------------------------
 
-const MEMBERS: [&str; 23] = [
+const MEMBERS: [&str; 24] = [
     "at",
     "by",
     "repository",
@@ -3392,6 +3440,7 @@ const MEMBERS: [&str; 23] = [
     "schema",
     "roles",
     "merges",
+    "scripts",
 ];
 fn members(v: &Value) -> Vec<String> {
     let mut keys: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
@@ -3848,6 +3897,14 @@ fn d10_exact_calls_of_an_install() {
                 "rollback_binary": kept, "rollback_content": w.tarball()}}),
         ),
         index,
+        // The runners of T (R77), after the close and before the merges of R76.
+        git(&[
+            "ls-tree",
+            &tip,
+            "--",
+            "scripts/ap-batch-claude",
+            "scripts/ap-batch-vertex",
+        ]),
         // R76: search landed merges at the end of every installed/current run.
         search("merge", vec![eq("outcome", json!("landed"))]),
     ];
@@ -9754,4 +9811,295 @@ fn r76_marks_checkout_repository_merges_without_install_object() {
         "checkout repo marks without install object"
     );
     assert_eq!(marks[0]["parameters"]["install_seconds"], 180);
+}
+
+/// The host's copy of a runner, under `AP_INSTALL_DIR`.
+fn runner(w: &W, name: &str) -> String {
+    w.p(&format!("bin/{name}"))
+}
+/// A host copy of a runner with `bytes` and `mode`.
+fn host_runner(w: &W, name: &str, bytes: &str, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(w.p("bin")).unwrap();
+    std::fs::write(runner(w, name), bytes).unwrap();
+    std::fs::set_permissions(runner(w, name), std::fs::Permissions::from_mode(mode)).unwrap();
+}
+/// The mode of a host copy.
+fn runner_mode(w: &W, name: &str) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(runner(w, name))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777
+}
+/// The record's rows of `scripts`: (name, result), each of exactly the four members.
+fn script_rows(v: &Value) -> Vec<(String, String)> {
+    v["scripts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let keys: Vec<&String> = r.as_object().unwrap().keys().collect();
+            assert_eq!(keys, ["after", "before", "name", "result"], "{r}");
+            (
+                r["name"].as_str().unwrap().to_owned(),
+                r["result"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+fn srow(name: &str, result: &str) -> (String, String) {
+    (name.into(), result.into())
+}
+/// Both runners at c(0) to c(1) with their old bytes and at c(2) with new ones.
+fn runners(w: &mut W) {
+    w.script(0..=1, "ap-batch-claude", "100755", "claude old\n");
+    w.script(0..=1, "ap-batch-vertex", "100755", "vertex old\n");
+    w.script([2], "ap-batch-claude", "100755", "claude new\n");
+    w.script([2], "ap-batch-vertex", "100755", "vertex new\n");
+}
+
+// spec: specs/ap/deliver.md#R77
+// spec: specs/ap/deliver.md#R78
+// spec: specs/ap/deliver.md#R35
+// spec: specs/ap/deliver.md#R79
+#[test]
+fn scripts_are_installed_from_the_delivered_commit() {
+    // A forward install: a copy of a past blob and an absent one are written, with mode 0755, and
+    // the rows read back; the step sets no code.
+    let mut w = W::new();
+    runners(&mut w);
+    host_runner(&w, "ap-batch-claude", "claude old\n", 0o755);
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(
+        script_rows(&v),
+        [
+            srow("ap-batch-claude", "written"),
+            srow("ap-batch-vertex", "written")
+        ]
+    );
+    let digest = |s: &str| json!(sha(s.as_bytes()));
+    let rows = v["scripts"].as_array().unwrap();
+    assert_eq!(
+        (&rows[0]["before"], &rows[0]["after"]),
+        (&digest("claude old\n"), &digest("claude new\n"))
+    );
+    assert_eq!(
+        (&rows[1]["before"], &rows[1]["after"]),
+        (&Value::Null, &digest("vertex new\n"))
+    );
+    for (name, bytes) in [
+        ("ap-batch-claude", "claude new\n"),
+        ("ap-batch-vertex", "vertex new\n"),
+    ] {
+        assert_eq!(std::fs::read_to_string(runner(&w, name)).unwrap(), bytes);
+        assert_eq!(runner_mode(&w, name), 0o755);
+    }
+    assert_eq!(
+        w.applies("close_install")[0]["parameters"].get("code"),
+        None
+    );
+    // The step comes after the close, before the merges, and leaves no temporary name.
+    let names: Vec<String> = std::fs::read_dir(w.p("bin"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with("ap-batch") || n.contains("tmp"))
+        .collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert_eq!(w.last().as_ref(), Some(&v));
+    // A second call that ends `current` reads them as `same`, and `scripts` is not null.
+    let mut w = W::new();
+    runners(&mut w);
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    host_runner(&w, "ap-batch-claude", "claude new\n", 0o755);
+    host_runner(&w, "ap-batch-vertex", "vertex new\n", 0o755);
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(
+        script_rows(&v),
+        [
+            srow("ap-batch-claude", "same"),
+            srow("ap-batch-vertex", "same")
+        ]
+    );
+    // The copies of the day the delivery was first made (blobs of the history of T) are written on
+    // `current` (`base` is T), and a copy with the bytes of T and another mode is rewritten.
+    let mut w = W::new();
+    runners(&mut w);
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    host_runner(&w, "ap-batch-claude", "claude old\n", 0o755);
+    host_runner(&w, "ap-batch-vertex", "vertex new\n", 0o644);
+    let (v, _) = w.run();
+    assert_eq!(
+        script_rows(&v),
+        [
+            srow("ap-batch-claude", "written"),
+            srow("ap-batch-vertex", "written")
+        ]
+    );
+    assert_eq!(runner_mode(&w, "ap-batch-vertex"), 0o755);
+    assert_eq!(
+        std::fs::read_to_string(runner(&w, "ap-batch-claude")).unwrap(),
+        "claude new\n"
+    );
+    // A rollback installs the runners of A's `from` by the same rule: the host has those of C.
+    let mut w = W::new();
+    runners(&mut w);
+    installed_by_a(&mut w);
+    host_runner(&w, "ap-batch-claude", "claude new\n", 0o755);
+    host_runner(&w, "ap-batch-vertex", "vertex new\n", 0o755);
+    let (v, exit) = rolls(&mut w);
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(
+        script_rows(&v),
+        [
+            srow("ap-batch-claude", "written"),
+            srow("ap-batch-vertex", "written")
+        ]
+    );
+    assert_eq!(
+        std::fs::read_to_string(runner(&w, "ap-batch-vertex")).unwrap(),
+        "vertex old\n"
+    );
+    // No other end runs it: a refusal, a failed install, an engine attempt.
+    let mut w = W::new();
+    runners(&mut w);
+    w.free = 1;
+    let (v, _) = w.run();
+    assert_eq!(v["end"], "refused", "{v}");
+    assert_eq!(v["scripts"], Value::Null);
+    let mut w = W::new();
+    runners(&mut w);
+    w.inst.get_mut("content").unwrap().tree = None;
+    let (v, _) = w.run();
+    assert_ne!(v["end"], "installed", "{v}");
+    assert_eq!(v["scripts"], Value::Null);
+    assert!(!std::path::Path::new(&runner(&w, "ap-batch-vertex")).exists());
+}
+
+// spec: specs/ap/deliver.md#R77
+// spec: specs/ap/deliver.md#R78
+#[test]
+fn scripts_host_differs_is_not_touched() {
+    let mut w = W::new();
+    runners(&mut w);
+    host_runner(&w, "ap-batch-claude", "by hand\n", 0o755);
+    std::os::unix::fs::symlink(w.p("elsewhere"), runner(&w, "ap-batch-vertex")).unwrap();
+    let (v, exit) = w.run();
+    // The result shows only in its rows: no code, the end is the install's.
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(
+        script_rows(&v),
+        [
+            srow("ap-batch-claude", "host_differs"),
+            srow("ap-batch-vertex", "host_differs")
+        ]
+    );
+    assert_eq!(
+        std::fs::read_to_string(runner(&w, "ap-batch-claude")).unwrap(),
+        "by hand\n"
+    );
+    assert!(
+        std::fs::symlink_metadata(runner(&w, "ap-batch-vertex"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    let rows = v["scripts"].as_array().unwrap();
+    assert_eq!(rows[0]["before"], rows[0]["after"]);
+    assert_eq!(rows[1]["before"], Value::Null);
+    // A script that is no 100755 blob of the delivered commit is `absent`, nothing is written.
+    let mut w = W::new();
+    w.script(0..=1, "ap-batch-claude", "100755", "claude old\n");
+    w.script([2], "ap-batch-claude", "100644", "claude new\n");
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(
+        script_rows(&v),
+        [
+            srow("ap-batch-claude", "absent"),
+            srow("ap-batch-vertex", "absent")
+        ]
+    );
+    assert!(!std::path::Path::new(&runner(&w, "ap-batch-claude")).exists());
+    // The clone cannot answer: `failed`, nothing written, the install stands.
+    let mut w = W::new();
+    runners(&mut w);
+    w.scripts_fail = true;
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(
+        script_rows(&v),
+        [
+            srow("ap-batch-claude", "failed"),
+            srow("ap-batch-vertex", "failed")
+        ]
+    );
+    // A script that is no blob (a tree) is `absent`, and the host's copy stays.
+    let mut w = W::new();
+    runners(&mut w);
+    host_runner(&w, "ap-batch-claude", "claude old\n", 0o755);
+    w.scripts
+        .get_mut(&c(2))
+        .unwrap()
+        .get_mut("ap-batch-claude")
+        .unwrap()
+        .1 = "tree";
+    let (v, _) = w.run();
+    assert_eq!(
+        script_rows(&v),
+        [
+            srow("ap-batch-claude", "absent"),
+            srow("ap-batch-vertex", "written")
+        ]
+    );
+    assert_eq!(
+        std::fs::read_to_string(runner(&w, "ap-batch-claude")).unwrap(),
+        "claude old\n"
+    );
+}
+
+// spec: specs/ap/deliver.md#R77
+#[test]
+fn scripts_busy_lock_writes_nothing_and_sets_no_code() {
+    let mut w = W::new();
+    runners(&mut w);
+    host_runner(&w, "ap-batch-claude", "claude old\n", 0o755);
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(w.p("install.lock"))
+        .unwrap();
+    rustix::fs::flock(&held, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(
+        script_rows(&v),
+        [
+            srow("ap-batch-claude", "busy"),
+            srow("ap-batch-vertex", "busy")
+        ]
+    );
+    assert_eq!(
+        std::fs::read_to_string(runner(&w, "ap-batch-claude")).unwrap(),
+        "claude old\n"
+    );
+    assert!(!std::path::Path::new(&runner(&w, "ap-batch-vertex")).exists());
+    // The next call retries once the lock is free.
+    drop(held);
+    let mut w2 = W::new();
+    runners(&mut w2);
+    (w2.file, w2.tree, w2.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    let (v, _) = w2.run();
+    assert_eq!(
+        script_rows(&v),
+        [
+            srow("ap-batch-claude", "written"),
+            srow("ap-batch-vertex", "written")
+        ]
+    );
 }
