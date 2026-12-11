@@ -243,6 +243,25 @@ pub fn default_check_host_switch_rule() -> AutomationRule {
     }
 }
 
+/// Default Automate rule for `quota_weekly_low` events emitted by `ap watch --feed-quota` when an account's
+/// weekly window reads under 20 percent (`specs/ap/watch.md` R40). Register via `ap orchestrate rule`.
+pub fn default_quota_weekly_low_rule() -> AutomationRule {
+    AutomationRule {
+        name: "quota-weekly-low-notify".to_owned(),
+        event_kind: "quota_weekly_low".to_owned(),
+        condition: RuleCondition {
+            always: true,
+            ..RuleCondition::default()
+        },
+        effect_action: "notify:local".to_owned(),
+        fallback_action: None,
+        enabled: true,
+        cooldown_seconds: 0,
+        last_fired_at: None,
+        max_retries: None,
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -2708,6 +2727,30 @@ fn format_outbox_text(event: &InboxEvent) -> String {
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
             format!("check_host_switch: host={host} reason={reason}")
+        }
+        "quota_weekly_low" => {
+            let text = |key: &str| {
+                event
+                    .payload
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+            };
+            let pct = event
+                .payload
+                .get("remaining_pct")
+                .and_then(Value::as_i64)
+                .map_or_else(|| "unknown".to_owned(), |p| p.to_string());
+            format!(
+                "quota_weekly_low: {} {} {pct}% left, resets {}",
+                text("runtime"),
+                text("account"),
+                event
+                    .payload
+                    .get("resets_at")
+                    .and_then(Value::as_str)
+                    .unwrap_or("at an unknown time")
+            )
         }
         _ => {
             if let Some(t) = event

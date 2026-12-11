@@ -3,15 +3,23 @@
 //! of `agy-ultra-5h` when present and not yet retired) in one `ont action batch` claiming `watch`.
 use super::{cut, refusal};
 use crate::host::{System, id, new_session_id};
+use crate::orchestrate::{EmitRequest, Orchestrator, iso_week_year};
 use crate::run::stamp;
 use crate::status::quota::{self, AccountSummary, RoutedWindow};
 use crate::store::{self, work::Action};
 use crate::work;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 
 const RUNTIMES: [&str; 3] = ["agy", "codex", "claude"];
 const RETIRE_KEY: &str = "agy-ultra-5h";
 const NOTES_MAX: usize = 600;
+/// A weekly window with less than this percentage left raises `quota_weekly_low` (`specs/ap/watch.md` R40).
+pub(crate) const WEEKLY_LOW_PERCENT: f64 = 20.0;
+/// The length of Codex's weekly window, in minutes.
+const WEEK_MINUTES: u64 = 7 * 24 * 60;
+/// The environment variable naming the orchestrator's directory; the feed has no default.
+const ORCHESTRATE_DIR_VAR: &str = "AP_ORCHESTRATE_DIR";
 
 fn window_label(w: &RoutedWindow) -> String {
     match (&w.pool, &w.limit_id) {
@@ -206,6 +214,133 @@ pub(crate) fn plan_feed(
     }
 }
 
+/// The window of `windows` that is the account's weekly one: AGY's `weekly`, Claude's `seven_day`, and for
+/// Codex the window of seven days (`duration_minutes`). Among several, the lowest known reading; a window
+/// without a reading is never chosen.
+fn weekly_window<'a>(runtime: &str, windows: &'a [RoutedWindow]) -> Option<&'a RoutedWindow> {
+    windows
+        .iter()
+        .filter(|w| match runtime {
+            "agy" => w.window == "weekly",
+            "claude" => w.window == "seven_day",
+            "codex" => w.duration_minutes == Some(WEEK_MINUTES),
+            _ => false,
+        })
+        .filter(|w| w.remaining_percent.is_some())
+        .min_by(|a, b| {
+            let (pa, pb) = (
+                a.remaining_percent.unwrap_or(0.0),
+                b.remaining_percent.unwrap_or(0.0),
+            );
+            pa.total_cmp(&pb).then_with(|| {
+                (a.resets_at.is_none(), &a.resets_at).cmp(&(b.resets_at.is_none(), &b.resets_at))
+            })
+        })
+}
+
+/// The label of an account path for an event: its last component without a leading dot and without
+/// the template prefix (`/root/.agy-template-c` gives `c`), cut to identifier characters; never a path.
+fn account_label(account: &str) -> String {
+    let last = account
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .trim_start_matches('.');
+    let name = last.rsplit_once("template-").map_or(last, |(_, rest)| rest);
+    let label: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if label.is_empty() {
+        "account".to_owned()
+    } else {
+        label
+    }
+}
+
+/// One `quota_weekly_low` event for each routed account of a readable row (`live` or `observed`) whose
+/// weekly window reads under [`WEEKLY_LOW_PERCENT`] (`specs/ap/watch.md` R40). The id holds the runtime, the
+/// account's label and the window's reset time, or the ISO week of `now` when the window has none.
+pub(crate) fn weekly_low_events(
+    policy: &Value,
+    snapshot: &Value,
+    now: SystemTime,
+) -> Vec<EmitRequest> {
+    let mut out = Vec::new();
+    for runtime in RUNTIMES {
+        for account in quota::policy_runtime_accounts(policy, runtime) {
+            let readable = snapshot["accounts"].as_array().is_some_and(|rows| {
+                rows.iter().any(|r| {
+                    r["runtime"].as_str() == Some(runtime)
+                        && r["account"].as_str().map(|a| a.trim_end_matches('/'))
+                            == Some(account.as_str())
+                        && matches!(r["status"].as_str(), Some("live" | "observed"))
+                })
+            });
+            if !readable {
+                continue;
+            }
+            let Some(summary) = quota::account_summary(snapshot, runtime, &account) else {
+                continue;
+            };
+            let Some(window) = weekly_window(runtime, &summary.windows) else {
+                continue;
+            };
+            let Some(pct) = window.remaining_percent.filter(|p| *p < WEEKLY_LOW_PERCENT) else {
+                continue;
+            };
+            let label = account_label(&account);
+            let when = window
+                .resets_at
+                .clone()
+                .unwrap_or_else(|| iso_week_year(now));
+            out.push(EmitRequest {
+                id: Some(format!("quota-weekly-low-{runtime}-{label}-{when}")),
+                event_kind: "quota_weekly_low".to_owned(),
+                session: None,
+                signal_kind: None,
+                payload: json!({
+                    "runtime": runtime,
+                    "account": label,
+                    "remaining_pct": pct.floor() as i64,
+                    "resets_at": window.resets_at,
+                }),
+            });
+        }
+    }
+    out
+}
+
+/// Emit the weekly-low events into the orchestrator named by `AP_ORCHESTRATE_DIR`; nothing when the variable is
+/// absent, empty or not an absolute path. A failing emit is ignored: it never changes the feed's answer.
+fn emit_weekly_low(s: &impl System, policy: &Value, snapshot: &Value) {
+    let Some(dir) = s
+        .environment()
+        .into_iter()
+        .find(|(k, _)| k == ORCHESTRATE_DIR_VAR)
+        .map(|(_, v)| v)
+        .filter(|v| v.starts_with('/'))
+    else {
+        return;
+    };
+    let now = s.wall();
+    let events = weekly_low_events(policy, snapshot, now);
+    if events.is_empty() {
+        return;
+    }
+    let orch = Orchestrator::new(dir);
+    for event in &events {
+        let _ = orch.emit_event(event, now);
+    }
+}
+
 /// Read live and observed quota and apply `upsert_credit_pool` in one `ont action batch` (R39).
 pub(crate) fn run(s: &mut impl System) -> (Value, u8) {
     let policy = match work::policy(s) {
@@ -224,6 +359,7 @@ pub(crate) fn run(s: &mut impl System) -> (Value, u8) {
         Err(f) => return refusal(f.code, &f.field, f.detail, 1),
     };
     let plan = plan_feed(&policy, &snapshot, existing_legacy.as_ref(), &at);
+    emit_weekly_low(s, &policy, &snapshot);
     if plan.actions.is_empty() {
         return (
             json!({
@@ -262,6 +398,7 @@ pub(crate) fn run(s: &mut impl System) -> (Value, u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::UNIX_EPOCH;
 
     // spec: specs/ap/watch.md#R39
     #[test]
@@ -378,6 +515,7 @@ mod tests {
                 window: format!("window-é-{i}-{}", "x".repeat(40)),
                 remaining_percent: Some(50.0),
                 resets_at: Some("2026-12-12T00:00:00Z".to_owned()),
+                duration_minutes: None,
             })
             .collect();
         let cut_notes = format_notes(&long_windows, false);
@@ -434,6 +572,7 @@ mod tests {
                 window: format!("window-é-{i}-{}", "x".repeat(40)),
                 remaining_percent: Some(50.0),
                 resets_at: None,
+                duration_minutes: None,
             })
             .collect();
         let long_notes = format_notes(&long_windows, true);
@@ -507,5 +646,77 @@ mod tests {
             u["notes"],
             "unknown: codex/codex_b/primary null; resets_at stale"
         );
+    }
+
+    fn weekly_snapshot(windows: Value) -> (Value, Value) {
+        (
+            json!({"accounts": {"agy": ["/root/.agy-template-c"], "codex": ["/root/.codex-template"], "claude": ["/root/.claude"]}}),
+            json!({"accounts": windows}),
+        )
+    }
+
+    // spec: specs/ap/watch.md#R40
+    #[test]
+    fn quota_weekly_low_events_follow_the_bound_the_window_names_and_the_id() {
+        let now = UNIX_EPOCH + std::time::Duration::from_secs(1_795_046_400); // 2026-11-19, ISO week 47
+        let (policy, snapshot) = weekly_snapshot(json!([
+            {"runtime": "agy", "account": "/root/.agy-template-c", "status": "live", "windows": [
+                {"pool": "Gemini Models", "window": "5h", "remaining_percent": 1.0, "resets_at": "2026-11-19T05:00:00Z", "disabled": false},
+                {"pool": "Gemini Models", "window": "weekly", "remaining_percent": 19.9, "resets_at": null, "disabled": false}
+            ]},
+            {"runtime": "codex", "account": "/root/.codex-template", "status": "live", "windows": [
+                {"pool": "codex", "limit_id": "codex", "window": "primary", "duration_minutes": 300, "remaining_percent": 3.0, "resets_at": "2026-11-19T05:00:00Z"},
+                {"pool": "codex", "limit_id": "codex", "window": "secondary", "duration_minutes": 10080, "remaining_percent": 20.0, "resets_at": "2026-11-22T00:00:00Z"}
+            ]},
+            {"runtime": "claude", "account": "/root/.claude", "status": "observed", "windows": [
+                {"window": "five_hour", "remaining_percent": null, "resets_at": "2026-11-19T05:00:00Z"},
+                {"window": "seven_day", "remaining_percent": 7.5, "resets_at": "2026-11-22T00:00:00Z"}
+            ]}
+        ]));
+        let events = weekly_low_events(&policy, &snapshot, now);
+        let ids: Vec<_> = events.iter().filter_map(|e| e.id.as_deref()).collect();
+        // Codex at exactly 20 is not under it; AGY without a reset time takes the ISO week; the 5h windows are not read.
+        assert_eq!(
+            ids,
+            [
+                "quota-weekly-low-agy-c-2026-W47",
+                "quota-weekly-low-claude-claude-2026-11-22T00:00:00Z"
+            ]
+        );
+        assert_eq!(
+            events[0].payload,
+            json!({"runtime": "agy", "account": "c", "remaining_pct": 19, "resets_at": null})
+        );
+        assert_eq!(events[1].payload["remaining_pct"], 7);
+        assert!(events.iter().all(|e| e.event_kind == "quota_weekly_low"));
+    }
+
+    // spec: specs/ap/watch.md#R40
+    #[test]
+    fn quota_weekly_low_events_skip_unknown_disabled_unreadable_and_unlabelled_windows() {
+        let now = UNIX_EPOCH;
+        let (policy, snapshot) = weekly_snapshot(json!([
+            {"runtime": "agy", "account": "/root/.agy-template-c", "status": "live", "windows": [
+                {"pool": "Gemini Models", "window": "weekly", "remaining_percent": null, "resets_at": "2026-11-22T00:00:00Z", "disabled": true}
+            ]},
+            {"runtime": "codex", "account": "/root/.codex-template", "status": "unavailable", "windows": [
+                {"pool": "codex", "limit_id": "codex", "window": "secondary", "duration_minutes": 10080, "remaining_percent": 1.0, "resets_at": "2026-11-22T00:00:00Z"}
+            ]},
+            {"runtime": "claude", "account": "/root/.claude", "status": "observed", "windows": [
+                {"window": "seven_day_sonnet", "remaining_percent": 1.0, "resets_at": "2026-11-22T00:00:00Z"},
+                {"window": "five_hour", "remaining_percent": 1.0, "resets_at": "2026-11-19T05:00:00Z"}
+            ]}
+        ]));
+        assert!(weekly_low_events(&policy, &snapshot, now).is_empty());
+        // Codex without a window of 10080 minutes has no weekly window.
+        let (policy, snapshot) = weekly_snapshot(json!([
+            {"runtime": "codex", "account": "/root/.codex-template", "status": "live", "windows": [
+                {"pool": "codex", "limit_id": "codex", "window": "secondary", "duration_minutes": null, "remaining_percent": 1.0, "resets_at": "2026-11-22T00:00:00Z"}
+            ]}
+        ]));
+        assert!(weekly_low_events(&policy, &snapshot, now).is_empty());
+        assert_eq!(account_label("/root/.agy-template-c/"), "c");
+        assert_eq!(account_label("/root/.claude"), "claude");
+        assert_eq!(account_label("/"), "account");
     }
 }

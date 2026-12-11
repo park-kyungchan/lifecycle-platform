@@ -638,6 +638,8 @@ pub(crate) struct RoutedWindow {
     pub window: String,
     pub remaining_percent: Option<f64>,
     pub resets_at: Option<String>,
+    /// The window's length in minutes when the probe states it (Codex); `None` otherwise.
+    pub duration_minutes: Option<u64>,
 }
 
 /// Minimum remaining percentage across an account's routed windows, its reset time, and the windows.
@@ -751,6 +753,7 @@ pub(crate) fn account_summary(
             window: window.clone(),
             remaining_percent: raw_pct,
             resets_at: resets_at.clone(),
+            duration_minutes: w["duration_minutes"].as_u64(),
         });
         let candidate_pct = match runtime {
             "agy" | "codex" => Some(if w["disabled"] == true {

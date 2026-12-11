@@ -14,6 +14,8 @@ Environment=HOME=/root
 # agy and codex directories on this host, plus system paths for ont.
 Environment=PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=ONT_ROLE=watch
+# The orchestrator's directory (DEFAULT_STATE_DIR of `ap orchestrate`): the feed's one write outside its store (R40).
+Environment=AP_ORCHESTRATE_DIR=/var/lib/agent-platform/orchestrator
 NoNewPrivileges=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
