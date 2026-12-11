@@ -1,5 +1,5 @@
 """Tests of ci/check-content.py: the verbs of `ap` and the sections of crates/ap/README.md that content/ names,
-the model names and byte limits, the words of the Lead skill's execution mode, the paths and design routes, and the form
+the model names and byte limits, the volatile operational values (specs/content/volatile-facts.md), the words of the Lead skill's execution mode, the paths and design routes, and the form
 of AGENTS.md.
 
 Each test copies what the check reads into a scratch directory, changes one file of content/ there
@@ -22,6 +22,7 @@ READ_BY_THE_CHECK = (
     "crates/ap/README.md",
     "crates/ap/src/main.rs",
     "ci/check-content.py",
+    "ci/volatile-facts-waivers.json",
     "ontology/work.schema.json",
 )
 TARGET = "runtime-references/NAMING.md"
@@ -52,7 +53,19 @@ class Scratch:
                 shutil.copytree(source, target)
             else:
                 shutil.copy2(source, target)
+        # The repository's limit of bytes is the base's total, which any test that appends text would pass: the copy has
+        # room, and the tests of the limit set their own.
+        waivers = scratch / "ci/volatile-facts-waivers.json"
+        data = json.loads(waivers.read_text(encoding="utf-8"))
+        data["content_bytes_limit"] = 10**9
+        waivers.write_text(json.dumps(data), encoding="utf-8")
         return scratch
+
+    def commit(self, root, when="2026-12-11T12:00:00+00:00"):
+        """Make the scratch copy a Git repository whose HEAD has the commit date `when`: the one clock of the volatile-value rules."""
+        env = dict(os.environ, GIT_AUTHOR_DATE=when, GIT_COMMITTER_DATE=when, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null")
+        for args in (["init", "-q"], ["add", "-A"], ["-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-q", "-m", "fixture"]):
+            subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, env=env)
 
     def append(self, root, line):
         """Append one line to a file of content/ and return its line number there."""
@@ -138,6 +151,299 @@ class RetiredNames(Scratch, unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertNotIn("retired_name@", out)
         self.assertNotIn("retired_memory_named@", out)
+
+
+class VolatileFacts(Scratch, unittest.TestCase):
+    """specs/content/volatile-facts.md: prose states no cloud location, amount or price; a value is held once; the bytes of content/ do not rise."""
+
+    OTHER = "runtime-references/CONCURRENT-WORK.md"
+    WAIVERS = "ci/volatile-facts-waivers.json"
+
+    def append_to(self, root, name, line):
+        path = root / "content" / name
+        text = path.read_text(encoding="utf-8")
+        path.write_text(text + ("" if text.endswith("\n") else "\n") + line + "\n", encoding="utf-8")
+        sums = root / "content/SHA256SUMS"
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        sums.write_text("".join(f"{digest}  {name}\n" if l.endswith("  " + name) else l + "\n" for l in sums.read_text().splitlines()))
+        return text.count("\n") + 1
+
+    def set_waivers(self, root, waivers=None, limit=None):
+        path = root / self.WAIVERS
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if waivers is not None:
+            data["waivers"] = waivers
+        if limit is not None:
+            data["content_bytes_limit"] = limit
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+    def waiver(self, token, until="2027-01-31", file=TARGET):
+        return {"file": file, "token": token, "reason": "a fixture", "until": until}
+
+    def test_the_waiver_file_of_the_repository_holds_at_most_five_waivers(self):
+        """specs/content/volatile-facts.md R5."""
+        data = json.loads((REPO / self.WAIVERS).read_text(encoding="utf-8"))
+        self.assertEqual(sorted(data), ["content_bytes_limit", "waivers"])
+        self.assertLessEqual(len(data["waivers"]), 5)
+
+    def test_a_location_in_a_sentence_fails_with_its_file_and_line(self):
+        """specs/content/volatile-facts.md R1."""
+        root = self.fixture()
+        line = self.append(root, "The batch runner works in us-east1 for now.")
+        code, out = run_check(root)
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"volatile_value_in_content@content/{TARGET}:{line}: location 'us-east1'", out)
+
+    def test_each_class_fails_on_its_value(self):
+        """specs/content/volatile-facts.md R1: the classes location, amount and price."""
+        cases = [("location", "europe-west4-b", "The model runs in europe-west4-b today."),
+                 ("location", "global location", "Use the global location for it."),
+                 ("location", "location is global", "The location is global in this setup."),
+                 ("amount", "2 TB", "The Drive holds 2 TB."), ("amount", "1.5 GiB", "A pool has 1.5 GiB."),
+                 ("amount", "$20", "The credit is $20."), ("amount", "5,000 KRW", "It cost 5,000 KRW."), ("amount", "USD 30", "A grant of USD 30 stays."),
+                 ("amount", "40% remaining", "About 40% remaining in the pool."), ("amount", "left 12%", "What is left 12% of the quota."),
+                 ("price", "15 per", "The seat is 15 per user."), ("price", "20/mo", "The plan is 20/mo."), ("price", "12 a month", "It is 12 a month."),
+                 ("price", "9 per", "A call is 9 per request.")]
+        for cls, token, sentence in cases:
+            with self.subTest(sentence=sentence):
+                root = self.fixture()
+                line = self.append(root, sentence)
+                code, out = run_check(root)
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"volatile_value_in_content@content/{TARGET}:{line}: {cls} '{token}'", out)
+
+    def test_a_count_a_percent_of_a_rule_and_a_byte_limit_are_no_amounts(self):
+        """specs/content/volatile-facts.md R1: the exclusions."""
+        root = self.fixture()
+        for sentence in ("Cap the review at 3 rounds and wait 24 h or 4 hours.", "A suite scores 90% of the upper tier's score.",
+                         "Notify at 100% budget.", "Stop below 10,240 MiB free.", "AGENTS.md has at most 4,200 bytes.",
+                         "The global config and the global prefix stay; the location of the file is stated."):
+            self.append(root, sentence)
+        code, out = run_check(root)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("volatile_value", out)
+
+    def test_a_value_in_a_fenced_block_is_no_prose(self):
+        """specs/content/volatile-facts.md R1."""
+        root = self.fixture()
+        self.append(root, "```\ngcloud run --region us-east1 --limit 2 TB\n```")
+        code, out = run_check(root)
+        self.assertEqual(code, 0, out)
+        line = self.append(root, "After the block, us-east1 is prose again.")
+        code, out = run_check(root)
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"volatile_value_in_content@content/{TARGET}:{line}: location 'us-east1'", out)
+
+    def test_the_same_token_in_inline_code_that_begins_with_a_command_name_is_admitted(self):
+        """specs/content/volatile-facts.md R3."""
+        root = self.fixture()
+        self.append(root, "Read it with `gcloud storage ls --location us-east1` and `/usr/local/bin/tool --size 2 TB` and `./run.sh --price 5 USD`.")
+        code, out = run_check(root)
+        self.assertEqual(code, 0, out)
+
+    def test_inline_code_that_is_only_the_value_or_does_not_begin_with_a_command_is_a_hit(self):
+        """specs/content/volatile-facts.md R3."""
+        for sentence in ("The region is `us-east1`.", "The region is `us-east1 and more`.", "The region is `--location us-east1`.", "A call to `us-east1 describe` fails."):
+            with self.subTest(sentence=sentence):
+                root = self.fixture()
+                line = self.append(root, sentence)
+                code, out = run_check(root)
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"volatile_value_in_content@content/{TARGET}:{line}: location 'us-east1'", out)
+
+    def test_a_dated_source_on_the_line_or_the_line_before_admits_the_hit(self):
+        """specs/content/volatile-facts.md R2."""
+        root = self.fixture()
+        self.commit(root)
+        self.append(root, "The runner works in us-east1 (source: view credit_pools, 2026-12-01).")
+        self.append(root, "source: the runner's describe, 2026-12-05")
+        self.append(root, "It holds 2 TB.")
+        code, out = run_check(root)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("volatile_source_stale", out)
+
+    def test_a_source_without_a_date_does_not_admit_the_hit(self):
+        """specs/content/volatile-facts.md R2."""
+        root = self.fixture()
+        self.commit(root)
+        line = self.append(root, "The runner works in us-east1 (source: its describe).")
+        code, out = run_check(root)
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"volatile_value_in_content@content/{TARGET}:{line}: location 'us-east1'", out)
+
+    def test_a_source_older_than_30_days_before_head_is_listed_and_does_not_fail(self):
+        """specs/content/volatile-facts.md R2: 31 days is stale, 30 days is not."""
+        root = self.fixture()
+        self.commit(root)
+        stale = self.append(root, "It holds 2 TB (source: 2026-11-10).")
+        self.append(root, "It holds 3 TB (source: 2026-11-11).")
+        code, out = run_check(root)
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"volatile_source_stale@content/{TARGET}:{stale}: amount '2 TB', source 2026-11-10 is 31 days before", out)
+        self.assertEqual(out.count("volatile_source_stale@"), 1, out)
+
+    def test_the_commit_date_of_head_is_the_clock(self):
+        """specs/content/volatile-facts.md R6: the same text is stale on a later head and fresh on an earlier one."""
+        for when, listed in (("2026-12-11T12:00:00+00:00", True), ("2026-11-20T12:00:00+00:00", False)):
+            with self.subTest(when=when):
+                root = self.fixture()
+                self.commit(root, when)
+                self.append(root, "It holds 2 TB (source: 2026-11-01).")
+                code, out = run_check(root)
+                self.assertEqual((code, "volatile_source_stale@" in out), (0, listed), out)
+
+    def test_a_dated_source_with_no_readable_commit_date_fails(self):
+        """specs/content/volatile-facts.md R6."""
+        root = self.fixture()
+        line = self.append(root, "It holds 2 TB (source: 2026-12-01).")
+        code, out = run_check(root)
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"volatile_value_in_content@content/{TARGET}:{line}: amount '2 TB' has a dated source, and the commit date of HEAD is unreadable", out)
+
+    def test_a_value_in_two_files_fails_in_each(self):
+        """specs/content/volatile-facts.md R4."""
+        root = self.fixture()
+        self.commit(root)
+        first = self.append(root, "It holds 2 TB (source: 2026-12-01).")
+        second = self.append_to(root, self.OTHER, "A pool of 2 TB (source: 2026-12-02).")
+        code, out = run_check(root)
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"volatile_value_twice@content/{TARGET}:{first}: amount '2 TB' also stands in content/{self.OTHER}:{second}", out)
+        self.assertIn(f"volatile_value_twice@content/{self.OTHER}:{second}: amount '2 TB' also stands in content/{TARGET}:{first}", out)
+
+    def test_a_value_in_two_files_fails_however_it_is_spaced_or_cased(self):
+        """specs/content/volatile-facts.md R4."""
+        root = self.fixture()
+        self.append(root, "The runner works in us-east1.")
+        self.append_to(root, self.OTHER, "The runner works in US-EAST1.")
+        code, out = run_check(root)
+        self.assertEqual(code, 1, out)
+        self.assertEqual(out.count("volatile_value_twice@"), 2, out)
+
+    def test_a_value_repeated_in_one_file_or_in_a_command_of_another_is_not_twice(self):
+        """specs/content/volatile-facts.md R4."""
+        root = self.fixture()
+        self.commit(root)
+        self.append(root, "It holds 2 TB (source: 2026-12-01).")
+        self.append(root, "It holds 2 TB (source: 2026-12-01).")
+        self.append_to(root, self.OTHER, "Ask with `gcloud storage du --size 2 TB`.")
+        code, out = run_check(root)
+        self.assertEqual(code, 0, out)
+
+    def test_two_different_values_in_two_files_pass(self):
+        """specs/content/volatile-facts.md R4."""
+        root = self.fixture()
+        self.commit(root)
+        self.append(root, "It holds 2 TB (source: 2026-12-01).")
+        self.append_to(root, self.OTHER, "It holds 3 TB (source: 2026-12-01).")
+        code, out = run_check(root)
+        self.assertEqual(code, 0, out)
+
+    def test_a_waiver_admits_its_token_in_its_file_for_both_rules(self):
+        """specs/content/volatile-facts.md R5: a waived value fails neither R1 nor R4; the same token elsewhere still fails."""
+        root = self.fixture()
+        self.commit(root)
+        self.append(root, "The runner works in us-east1.")
+        self.append_to(root, self.OTHER, "The runner works in us-east1.")
+        self.set_waivers(root, [self.waiver("us-east1")])
+        code, out = run_check(root)
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"volatile_value_in_content@content/{self.OTHER}", out)
+        self.assertNotIn(f"@content/{TARGET}", out)
+        self.assertNotIn("volatile_value_twice", out)
+        self.set_waivers(root, [self.waiver("us-east1"), self.waiver("us-east1", file=self.OTHER)])
+        code, out = run_check(root)
+        self.assertEqual(code, 0, out)
+
+    def test_a_waiver_after_the_commit_date_passes_on_its_last_day_and_fails_the_day_after(self):
+        """specs/content/volatile-facts.md R5 and R6: `until` is compared with the commit date of HEAD."""
+        for until, ok in (("2026-12-11", True), ("2026-12-10", False)):
+            with self.subTest(until=until):
+                root = self.fixture()
+                self.commit(root)
+                line = self.append(root, "The runner works in us-east1.")
+                self.set_waivers(root, [self.waiver("us-east1", until=until)])
+                code, out = run_check(root)
+                self.assertEqual(code, 0 if ok else 1, out)
+                if not ok:
+                    self.assertIn(f"volatile_waiver_invalid@{self.WAIVERS}: the waiver of 'us-east1' in {TARGET} ended {until}", out)
+                    self.assertIn(f"volatile_value_in_content@content/{TARGET}:{line}", out)
+
+    def test_more_than_five_waivers_fail(self):
+        """specs/content/volatile-facts.md R5."""
+        root = self.fixture()
+        self.commit(root)
+        tokens = [f"us-east{n}" for n in range(1, 7)]
+        for token in tokens:
+            self.append(root, f"It works in {token}.")
+        self.set_waivers(root, [self.waiver(t) for t in tokens[:5]])
+        code, out = run_check(root)
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("volatile_waiver_invalid", out)
+        self.assertIn("volatile_value_in_content", out)
+        self.set_waivers(root, [self.waiver(t) for t in tokens])
+        code, out = run_check(root)
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"volatile_waiver_invalid@{self.WAIVERS}: 6 waivers, at most 5", out)
+
+    def test_a_waiver_that_matches_no_hit_fails(self):
+        """specs/content/volatile-facts.md R5."""
+        root = self.fixture()
+        self.commit(root)
+        self.set_waivers(root, [self.waiver("us-east1")])
+        code, out = run_check(root)
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"volatile_waiver_invalid@{self.WAIVERS}: the waiver of 'us-east1' in {TARGET} matches no value there", out)
+
+    def test_a_malformed_waiver_file_fails(self):
+        """specs/content/volatile-facts.md R5."""
+        bad = ['not json', '[]', '{"content_bytes_limit": 1}', '{"content_bytes_limit": "1", "waivers": []}',
+               '{"content_bytes_limit": 5000000, "waivers": [{"file": "a", "token": "b", "until": "2027-01-01"}]}',
+               '{"content_bytes_limit": 5000000, "waivers": [{"file": "a", "token": "b", "reason": "", "until": "2027-01-01"}]}']
+        for text in bad:
+            with self.subTest(text=text):
+                root = self.fixture()
+                self.commit(root)
+                (root / self.WAIVERS).write_text(text, encoding="utf-8")
+                code, out = run_check(root)
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"volatile_waiver_invalid@{self.WAIVERS}: ", out)
+        root = self.fixture()
+        (root / self.WAIVERS).unlink()
+        code, out = run_check(root)
+        self.assertEqual(code, 1, out)
+        self.assertIn("volatile_waiver_invalid@", out)
+
+    def test_a_waiver_with_no_readable_commit_date_fails(self):
+        """specs/content/volatile-facts.md R6."""
+        root = self.fixture()
+        self.append(root, "The runner works in us-east1.")
+        self.set_waivers(root, [self.waiver("us-east1")])
+        code, out = run_check(root)
+        self.assertEqual(code, 1, out)
+        self.assertIn("volatile_waiver_invalid@", out)
+        self.assertIn("the commit date of HEAD is unreadable", out)
+
+    def test_the_bytes_of_content_may_stay_and_may_not_rise(self):
+        """specs/content/volatile-facts.md R7: the limit is the base's total; one byte more fails."""
+        root = self.fixture()
+        total = sum(p.stat().st_size for p in (root / "content").rglob("*") if p.is_file())
+        self.set_waivers(root, limit=total)
+        code, out = run_check(root)
+        self.assertEqual(code, 0, out)
+        self.append_to(root, "skills/herdr/references/native-control.md", "x")
+        code, out = run_check(root)
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"content_bytes_over_limit@content/: {total + 2} bytes, limit {total}", out)
+        self.set_waivers(root, limit=total + 2)
+        code, out = run_check(root)
+        self.assertEqual(code, 0, out)
+
+    def test_the_total_of_the_repository_is_within_its_limit(self):
+        """specs/content/volatile-facts.md R7."""
+        code, out = run_check(REPO)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("content_bytes_over_limit", out)
 
 
 class ModelNamesAndLimits(Scratch, unittest.TestCase):

@@ -12,14 +12,19 @@ its own, (7) a file names a retired name
 breaks its form (specs/content/agents-file.md): over 4,200 bytes, its eight section headings not in
 order, a line over 400 characters or a table row, or, on the host, an absolute path that does not exist, (10) the
 Lead skill's execution mode lacks the words of one of its rules (specs/content/lead-skill.md R4), or (11)
-ONTOLOGY-USE.md section 2's view and function lists differ from ontology/work.schema.json.
+ONTOLOGY-USE.md section 2's view and function lists differ from ontology/work.schema.json, (12) prose states a
+volatile operational value (a cloud location, an amount, a price) with no dated source and no waiver, one such value
+stands in two files, or the total bytes of content/ pass the limit of ci/volatile-facts-waivers.json
+(specs/content/volatile-facts.md).
 Reads the repository, and the corpus and the host's paths when they are present. Run: python3 -I -B ci/check-content.py
 """
 import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent / "content"
@@ -42,8 +47,8 @@ RETIRED_MEMORY = re.compile("hindsight", re.I)
 errors = []
 
 
-def fail(code, path, detail):
-    errors.append(f"{code}@content/{path}: {detail}")
+def fail(code, path, detail, where="content/"):
+    errors.append(f"{code}@{where}{path}: {detail}")
 
 
 listed = {}
@@ -309,6 +314,132 @@ if ou_actual != expected_ou_lines:
         ONTOLOGY_USE,
         "section 2 view/function lists differ from ontology/work.schema.json",
     )
+
+# Volatile operational values (specs/content/volatile-facts.md): a value that changes in the world is held once, in the
+# store, and instruction text points to the call that reads it. Prose outside fenced code states none of these classes.
+WAIVER_FILE = "ci/volatile-facts-waivers.json"
+WAIVER_LIMIT, SOURCE_STALE_DAYS = 5, 30
+_NUM = r"\d[\d,]*(?:\.\d+)?"
+VOLATILE = {
+    # A cloud region (or its zone), or the word global beside the word location.
+    "location": re.compile(r"\b(?:us|europe|asia|australia|northamerica|southamerica|me|africa)-(?:north|south|east|west|central)(?:east|west)?\d+(?:-[a-z])?\b"
+                           r"|\bglobal\b\W+(?:\w+\W+){0,2}?location\b|\blocation\b\W+(?:\w+\W+){0,2}?global\b", re.I),
+    # A storage size, a sum of money, or a percent beside remaining, left or free. A count of units or hours is none.
+    "amount": re.compile(rf"(?<![\w.]){_NUM}\s?(?:TB|TiB|GB|GiB)\b|\$\s?{_NUM}|(?<![\w.]){_NUM}\s?(?:USD|KRW)\b|\b(?:USD|KRW)\s?{_NUM}"
+                         rf"|(?<![\w.]){_NUM}\s?%(?:\s+\w+){{0,2}}\s+(?:remaining|left|free)\b|\b(?:remaining|left|free)(?:\s+\w+){{0,2}}\s+{_NUM}\s?%", re.I),
+    # A number beside per, /mo or a month.
+    "price": re.compile(rf"(?<![\w.]){_NUM}\s?(?:/\s?mo(?:nth)?\b|per\b|(?:a|each|every) month\b)", re.I),
+}
+SOURCE_DATE = re.compile(r"source:[^\n]*?\b(\d{4}-\d{2}-\d{2})\b")
+INLINE_CODE = re.compile(r"`([^`\n]+)`")
+COMMAND_NAME = re.compile(r"(?:[a-z][\w.+-]*|\.{0,2}/[\w./+-]+)(?=\s|$)")
+
+
+def waiver_fail(detail):
+    fail("volatile_waiver_invalid", WAIVER_FILE, detail, where="")
+
+
+def volatile_hits(text):
+    """(line number, class, token, start, end, line, previous line, inside a command's inline code) of every hit outside fenced code."""
+    fenced, previous = False, ""
+    for number, line in enumerate(text.splitlines(), 1):
+        if line.lstrip().startswith(("```", "~~~")):
+            fenced = not fenced
+        elif not fenced:
+            found, last_end = [], 0
+            for cls, rx in VOLATILE.items():
+                found += [(m.start(), m.end(), cls, m.group(0)) for m in rx.finditer(line)]
+            for start, end, cls, token in sorted(found, key=lambda f: (f[0], -f[1])):
+                if start < last_end:  # one stretch of text is one hit, not one per class
+                    continue
+                last_end = end
+                in_command = False
+                for span in INLINE_CODE.finditer(line):
+                    first = COMMAND_NAME.match(span.group(1))
+                    if first and span.start(1) + first.end() <= start and end <= span.end(1) and not any(rx.search(first.group(0)) for rx in VOLATILE.values()):
+                        in_command = True
+                yield number, cls, token, start, end, line, previous, in_command
+        previous = line
+
+
+head_date_cache = []
+
+
+def head_commit_date():
+    """The commit date of HEAD (UTC), or None when git cannot say: the one clock of this check."""
+    if not head_date_cache:
+        try:
+            out = subprocess.run(["git", "-C", str(ROOT.parent), "log", "-1", "--format=%cI", "HEAD"], capture_output=True, text=True, check=True, timeout=60).stdout.strip()
+            head_date_cache.append(datetime.fromisoformat(out).astimezone(timezone.utc).date())
+        except (OSError, ValueError, subprocess.SubprocessError):
+            head_date_cache.append(None)
+    return head_date_cache[0]
+
+
+limit_total = None
+waivers = []
+try:
+    waiver_data = json.loads((ROOT.parent / WAIVER_FILE).read_text(encoding="utf-8"))
+    if not isinstance(waiver_data, dict) or set(waiver_data) != {"content_bytes_limit", "waivers"}:
+        raise ValueError("it is one object of the members content_bytes_limit and waivers")
+    limit_total, waivers = waiver_data["content_bytes_limit"], waiver_data["waivers"]
+    if isinstance(limit_total, bool) or not isinstance(limit_total, int) or limit_total <= 0:
+        raise ValueError("content_bytes_limit is a positive integer")
+    if not isinstance(waivers, list) or not all(isinstance(w, dict) and set(w) == {"file", "token", "reason", "until"} and all(isinstance(v, str) and v for v in w.values()) for w in waivers):
+        raise ValueError("waivers is a list of {file, token, reason, until}, each a non-empty string")
+except (OSError, ValueError) as error:
+    waiver_fail(f"unreadable or malformed ({error})")
+    limit_total, waivers = None, []
+if len(waivers) > WAIVER_LIMIT:
+    waiver_fail(f"{len(waivers)} waivers, at most {WAIVER_LIMIT}: correct a value instead of waiving it")
+live_waivers = {}
+for w in waivers:
+    try:
+        until = date.fromisoformat(w["until"])
+    except ValueError:
+        waiver_fail(f"the waiver of '{w['token']}' in {w['file']} has until '{w['until']}', not YYYY-MM-DD")
+        continue
+    today = head_commit_date()
+    if today is None:
+        waiver_fail("a waiver is held and the commit date of HEAD is unreadable (git log -1 HEAD)")
+        break
+    if until < today:
+        waiver_fail(f"the waiver of '{w['token']}' in {w['file']} ended {w['until']}, before the commit date of HEAD ({today}): correct the value or renew the waiver with a reason")
+    else:
+        live_waivers[(w["file"], w["token"])] = False
+
+stands_in = {}  # (class, value) -> {file: (line, token)}: what is stated outside a command's inline code and not waived
+volatile_files = dict(texts)  # the owned files and README.md, which a reader loads too
+volatile_files["README.md"] = (ROOT / "README.md").read_text(encoding="utf-8") if (ROOT / "README.md").is_file() else ""
+for name in sorted(volatile_files):
+    for number, cls, token, start, end, line, previous, in_command in volatile_hits(volatile_files[name]):
+        if in_command:
+            continue
+        if (name, token) in live_waivers:
+            live_waivers[(name, token)] = True
+            continue
+        stands_in.setdefault((cls, re.sub(r"[\s,]", "", token).lower()), {}).setdefault(name, (number, token))
+        sourced = SOURCE_DATE.search(line) or SOURCE_DATE.search(previous)
+        if not sourced:
+            fail("volatile_value_in_content", f"{name}:{number}", f"{cls} '{token}': hold it once in the store and point to the call that reads it, or add 'source: YYYY-MM-DD' on this line or the line before")
+            continue
+        today = head_commit_date()
+        if today is None:
+            fail("volatile_value_in_content", f"{name}:{number}", f"{cls} '{token}' has a dated source, and the commit date of HEAD is unreadable (git log -1 HEAD)")
+        elif (today - date.fromisoformat(sourced.group(1))).days > SOURCE_STALE_DAYS:
+            print(f"volatile_source_stale@content/{name}:{number}: {cls} '{token}', source {sourced.group(1)} is {(today - date.fromisoformat(sourced.group(1))).days} days before the commit date of HEAD ({today}); read it again")
+for (file, token), used in live_waivers.items():
+    if not used:
+        waiver_fail(f"the waiver of '{token}' in {file} matches no value there: remove it")
+for (cls, value), files in sorted(stands_in.items()):
+    if len(files) > 1:
+        for name, (number, token) in sorted(files.items()):
+            others = ", ".join(f"content/{o}:{files[o][0]}" for o in sorted(files) if o != name)
+            fail("volatile_value_twice", f"{name}:{number}", f"{cls} '{token}' also stands in {others}: hold it once in the store")
+
+content_total = sum(p.stat().st_size for p in ROOT.rglob("*") if p.is_file())
+if limit_total is not None and content_total > limit_total:
+    fail("content_bytes_over_limit", "", f"{content_total} bytes, limit {limit_total} (content_bytes_limit of {WAIVER_FILE}): cut text before adding; the limit moves only with a reviewed change of that file")
 
 for e in errors:
     print(e)
