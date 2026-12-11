@@ -263,17 +263,49 @@ def api_request(
     raise AssertionError("unreachable")
 
 
+def job_limits(job_cfg: dict[str, Any]) -> dict[str, Any]:
+    """The limits of one policy job, with the defaults the preflight applies."""
+    return {
+        "models": list(job_cfg.get("models", [])),
+        "cap_usd": float(job_cfg.get("cap_usd", 25)),
+        "max_tokens": int(job_cfg.get("max_tokens", 8000)),
+        "max_requests": int(job_cfg.get("max_requests", 100)),
+    }
+
+
+def stop_limits(api: dict[str, Any]) -> tuple[float, float, float]:
+    """(standard stop, soak stop, day cap) in USD, with the defaults the preflight applies."""
+    stops = api.get("stops_usd", {})
+    return float(stops.get("standard", 75)), float(stops.get("soak", 90)), float(api.get("day_cap_usd", 25))
+
+
+def cmd_describe(_args: argparse.Namespace) -> None:
+    # Offline: reads the policy file only; never the key file, and prints no key_file value (rules: R5).
+    api = load_api_policy()
+    standard, soak, day_cap = stop_limits(api)
+    jobs = api.get("jobs", {})
+    emit(
+        {
+            "runner": "ap-batch-claude",
+            "source": "tool",
+            "read_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "jobs": {name: job_limits(cfg) for name, cfg in sorted(jobs.items())},
+            "stops_usd": {"standard": standard, "soak": soak},
+            "day_cap_usd": day_cap,
+            "ledger": {"path": str(ledger_path())},
+            "auth": "key-file",
+        }
+    )
+
+
 def cmd_budget(args: argparse.Namespace) -> None:
     api = load_api_policy()
     now = utc_now()
     month = args.month or now.strftime("%Y-%m")
     today = now.strftime("%Y-%m-%d")
     queue = resolve_queue("auto", now)
-    stops = api.get("stops_usd", {})
     summary = summarize_spend(load_ledger(ledger_path()), month, today)
-    std_stop = float(stops.get("standard", 75))
-    soak_stop = float(stops.get("soak", 90))
-    day_cap = float(api.get("day_cap_usd", 25))
+    std_stop, soak_stop, day_cap = stop_limits(api)
     active_stop = soak_stop if queue == "soak" else std_stop
     emit(
         {
@@ -305,11 +337,11 @@ def cmd_submit(args: argparse.Namespace) -> None:
     jobs = api.get("jobs", {})
     if args.job not in jobs:
         fail("unknown_job", f"job={args.job}; allowed={sorted(jobs.keys())}")
-    job_cfg = jobs[args.job]
-    allowed_models = set(job_cfg.get("models", []))
-    max_req = int(job_cfg.get("max_requests", 100))
-    max_tok_cap = int(job_cfg.get("max_tokens", 8000))
-    job_cap = float(job_cfg.get("cap_usd", 25))
+    limits = job_limits(jobs[args.job])
+    allowed_models = set(limits["models"])
+    max_req = limits["max_requests"]
+    max_tok_cap = limits["max_tokens"]
+    job_cap = limits["cap_usd"]
 
     req_path = Path(args.requests)
     if not req_path.is_file():
@@ -349,9 +381,8 @@ def cmd_submit(args: argparse.Namespace) -> None:
     month = now.strftime("%Y-%m")
     today = now.strftime("%Y-%m-%d")
     queue = resolve_queue(args.queue, now)
-    stops = api.get("stops_usd", {})
-    stop_usd = float(stops.get(queue, 75))
-    day_cap_usd = float(api.get("day_cap_usd", 25))
+    stop_usd = float(api.get("stops_usd", {}).get(queue, 75))
+    day_cap_usd = stop_limits(api)[2]
     spend = summarize_spend(load_ledger(ledger_path()), month, today)
     job_spent = float(spend["by_job_usd"].get(args.job, 0.0))
 
@@ -490,6 +521,9 @@ def cmd_collect(args: argparse.Namespace) -> None:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ap-batch-claude")
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    pd = sub.add_parser("describe", help="Print what this runner accepts as one JSON object (offline, no key read)")
+    pd.set_defaults(func=cmd_describe)
 
     pb = sub.add_parser("budget", help="Show monthly/daily Claude Batch credit budget (0 API calls)")
     pb.add_argument("--month", default="", help="YYYY-MM (default current UTC month)")
