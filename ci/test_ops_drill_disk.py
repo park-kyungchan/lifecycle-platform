@@ -868,7 +868,6 @@ exec "{real_timeout}" "$@"
             roots.append(str(self.tmp / name))
         absent_root = str(self.tmp / "gone")
         real_timeout = shutil.which("timeout")
-        real_du = shutil.which("du")
         write_exec(
             fake_bin / "timeout",
             f"""#!/usr/bin/env bash
