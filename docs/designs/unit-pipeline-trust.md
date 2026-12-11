@@ -2,7 +2,8 @@
 
 Design Lead: Fable, session 6c6bcf42, 2026-12-11, named by request act-rq-64be95bd. Intent `unit-pipeline-trust`,
 drafted on 2026-12-11 and confirmed by request act-rq-c249cf7c (11:37Z). Entry mode: design_first. Tier: High (guarded
-paths of `ap`, the schema, policy). Revision 2, after one adversarial evaluation by a reviewer of another model family
+paths of `ap`, the schema, policy). Revision 3: the user's decisions of the interview rounds 7 to 9 (12:33Z to 13:03Z)
+are in sections 2.9 to 2.12 and 6. Revision 2 followed one adversarial evaluation by a reviewer of another model family
 (gemini-4-carbon-high, verdict unsound: 6 blocking, 1 major and 1 minor finding on this intent; section 8 answers
 each, and every finding acted on was first verified in the code). Execution is a later wave of an Opus Lead in
 a session of its own (request act-rq-e9457fa6). Corpus pinned by `ci/corpus-pin.txt`. Palantir's documentation decides
@@ -188,6 +189,45 @@ Non-goals: where author stages run (pc-first-placement); rules that wake a Lead 
 Ontology: "stop a unit" gains data (the scope) and uses an action the run's role already has. "Make a unit ready"
 gains logic in later units (the budget, the preflight). Schema changes: the function text of 2.5, and none in wave 1.
 
+2.9 The Lead's brake (decided in round 9). `ap unit reject` is refused on a unit whose approved head equals its
+head (`specs/ap/unit-run.md` R34), so after an approval by the policy (R47) the only brake is a hold, and the lift
+of a hold needs the owner's word: 8 holds in 14 days, one unit still waiting on 2026-12-11. Decision: `reject`
+clears an approval whose `approved_by` is `policy` while no merge of that head is queued or landed; an approval the
+Lead gave stays as R34 says. A hold on a unit stops its landing only: the run reads a moved head under the hold,
+runs its verifier round, and the accepted head waits for the lift. Palantir's method is the same shape: a protected
+resource changes only through an approval whose policy its project sets
+(palantir/docs/foundry/global-branching/resource-protection-and-approval-policies.md:34); that a reviewer can
+withdraw before the merge is the design Lead's reading (inferred).
+
+2.10 Private values (decided in round 9). Facts: a unit page's part `For` gives the intent's outcome and first user
+to the implementer and the verifier; the run posts the whole report of a closed round as one comment on the pull
+request (`specs/ap/unit-run.md` R43); real values reached a public repository three times. Decision, four parts
+in this order. (a) Schema: an intent can be marked private and holds a list of private values, each with a label;
+the values are read by the roles `lead` and `dispatch` only and are in no view, proposed in the form of the skill
+ontology-engineering. A marking is a mandatory control on who reads the data
+(palantir/docs/foundry/object-link-types/mandatory-control-properties.md:62). (b) `ap unit page` prints the texts
+of a marked intent with each value replaced by its label, for every role. (c) The unit run scans the diff of a
+head, after its secret scan, for the values and stops with a cause of its own whose detail names the label and the
+line, never the value; it scans a report before it posts it; on a public repository the comment is the verdict,
+the count of blocking lines by kind and the report's place on the host, never its body. (d) A unit of a marked
+intent in a public repository is never approved by the policy. The values are never in Git, in a finding, in a log
+line or in a stop's detail.
+
+2.11 Academy fixes (decided in round 9). Fact: of 40 pull requests merged into academy-platform from 2026-12-08, 34
+belong to no unit, and none of that repository's 100 units is of the lane `small`: that work is outside the looks,
+the approvals, the cost a merged unit and the scan of 2.10. Decision: the instructions say that a revertible fix
+there is a unit of the lane `small`; a direct pull request is for an urgent fix during a lesson only, and the Lead
+opens an incident finding that names it afterwards. One store function matches merged pull requests against
+`unit.branch` and `unit.pull_request` and is the check of the criterion. Rejected: a required status that refuses
+a pull request without a unit, because it would block the urgent path.
+
+2.12 Execution while other families are short (decided in round 8: `routing.cross_family` stays true). The policy
+admits a same-family verifier while every other family reads under `quota_routing.min_remaining_percent`
+(`crates/ap/src/unit/routing.rs:371-379`, `specs/ap/review.md` R6): 31 packet reviews were admitted so on
+2026-12-11, and all 72 page and plan looks of that day ran on Anthropic models. When another family has quota
+again, a unit whose implementer and verifier are both `claude` waits `verifier same family` until the Lead amends
+its verifier tier, which is outside the page's digest.
+
 ## 3. Invariants, each with its check
 
 - I1. Every stop of a unit run holds exactly one `scope` of the five. Check: a test a cause of the table, and a
@@ -223,7 +263,10 @@ Then, objectives only, added by the execution Lead with their pages, each after 
 they share a file: `upt-stop-scope` (the typed `page_cannot_hold`, the table, the scope in
 `ap status --indicators`; the measure of criterion 1), `upt-again-cap` (2.2), `upt-page-budget` (2.3),
 `upt-bookkeeping` (2.4), `upt-ready-preflight` and `upt-overlap-open-intents` (2.5), `upt-skip-proof` (2.6),
-`upt-tier-repair` (2.7; its page is written, section 6 point 2), and the train's units of 2.8.
+`upt-tier-repair` (2.7; its page is written, section 6 point 2), the train's units of 2.8,
+`upt-reject-policy-approval` and `upt-hold-lands-only` (2.9), `upt-private-schema`, `upt-private-mask`,
+`upt-private-scan` and `upt-approval-private` (2.10, in that order), `upt-small-lane-academy` and
+`upt-pull-request-unit-measure` (2.11).
 
 ## 5. Undo
 
@@ -248,7 +291,14 @@ request reverts alone. A finding opened by a quarantine is dismissed by the Lead
    is not in `upt-tier-repair`: the run cannot tell today that an intent holds private data, and how an intent
    marks it is a question of the interview on B14. Its unit follows that answer.
 
+4. Round 9 (13:03Z), all defaults taken: the Lead's brake and the hold that stops the landing only (2.9); the
+   private marking, the masked page, the scan and the digest (2.10); Academy fixes through the lane `small` (2.11).
+   Round 8 (12:58Z): `routing.cross_family` stays true (2.12).
+
 ## 7. Least sure of
+
+- 2.9: what a hold of each effect stops today is read by the page of `upt-hold-lands-only` before it changes it.
+- 2.10: the scan matches exact values; a paraphrase or a reformatted number passes it.
 
 - Whether a rerun that passes means a flaky test: a failure caused by the diff that depends on load is let through
   once. The finding names the tests, the verifier is told, and the second time stops the unit; that is a bound, not

@@ -2,7 +2,9 @@
 
 Design Lead: Fable, session 6c6bcf42, 2026-12-11, named by request act-rq-d2464b0e. Intent
 `drive-ultra-consolidation`, amended on 2026-12-11 and confirmed by request act-rq-bc947e5f (11:37Z). Entry mode:
-design_first. Tier: High (deploy, deletion of host data). Revision 2, after one adversarial evaluation by a reviewer of
+design_first. Tier: High (deploy, deletion of host data). Revision 3: the user's decision of 12:33Z on the class
+`task-dirs` (2.7, 6) and the measured rebuildable directories (2.7.1). Revision 2 followed one adversarial evaluation
+by a reviewer of
 another model family (gemini-4-carbon-high, verdict unsound: 5 blocking, 1 major and 1 minor finding on this intent;
 section 8 answers each, and every finding acted on was first verified in the code). Execution is a later wave of an
 Opus Lead in a session of its own (request act-rq-e9457fa6). Corpus pinned by `ci/corpus-pin.txt`. Palantir's
