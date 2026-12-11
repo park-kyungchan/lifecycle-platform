@@ -223,7 +223,7 @@ Then, objectives only, added by the execution Lead with their pages, each after 
 they share a file: `upt-stop-scope` (the typed `page_cannot_hold`, the table, the scope in
 `ap status --indicators`; the measure of criterion 1), `upt-again-cap` (2.2), `upt-page-budget` (2.3),
 `upt-bookkeeping` (2.4), `upt-ready-preflight` and `upt-overlap-open-intents` (2.5), `upt-skip-proof` (2.6),
-`upt-tier-repair` (2.7), and the train's units of 2.8.
+`upt-tier-repair` (2.7; its page is written, section 6 point 2), and the train's units of 2.8.
 
 ## 5. Undo
 
@@ -232,7 +232,8 @@ request reverts alone. A finding opened by a quarantine is dismissed by the Lead
 
 ## 6. Points the user decided on 2026-12-11T12:33Z (recommended defaults taken), and what stays open
 
-1. Criterion 2's target (decided: the default). The measured levers (2.2, 2.3, 2.4) are estimated to bring document looks from 3.91 to
+1. Criterion 2's target (decided: the default). The measured levers (2.2, 2.3, 2.4) are estimated to bring document
+   looks from 3.91 to
    about 2.4 a merged unit, not to 1.5, and most blocking lines of a look are contradictions of meaning that no
    check of form removes (M7). Default: keep 1.5 as the target, judge the first wave against 2.4, and decide after
    it whether pages should carry fewer decisions (a change of how pages are written).
