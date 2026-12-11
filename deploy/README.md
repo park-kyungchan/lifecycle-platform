@@ -396,12 +396,14 @@ Undo: `systemctl disable --now ap-disk-series.timer`; the unit files and `/var/l
 
 ## The archive of session records
 
-`scripts/ap-archive` (contract `specs/ap/archive.md`, test `scripts/test-ap-archive.sh`) moves whole old session records off this host as one encrypted archive on the remote. It is run by hand from a clean checkout of the merged commit, as root; there is no timer, no service and no install step. Built: `plan <class>`, `upload <class>`, `upload --verify <id>` and `check-restore <id> --key-file <path>`; the forms of `restore`, `prune` and `close` answer `usage` until they are built, and nothing of this tool deletes a file, on the host or on the remote. The one class is `session-records`: a session (`<id>.jsonl` under `projects/<project>` of a root, and its directory `<id>` when there is one) whose every file is older than 14 days, selected whole or not at all; the roots are `/root/.claude` and each `/root/.claude/homes/<home>`, or the directories of `AP_ARCHIVE_ROOTS` (joined by `:`).
+`scripts/ap-archive` (contract `specs/ap/archive.md`, test `scripts/test-ap-archive.sh`) moves whole old session records off this host as one encrypted archive on the remote. It is run by hand from a clean checkout of the merged commit, as root; there is no timer, no service and no install step. Verbs: `plan <class>`, `upload <class>`, `upload --verify <id>`, `check-restore <id> --key-file <path>`, `restore <id> --into <dir> --key-file <path>`, `prune <id> --owner-word <key> --client <name> --agent <name> --session <id>` and `close <id> --client <name> --agent <name> --session <id>`. Only `prune` deletes, and only local files; nothing of this tool deletes on the remote. The one class is `session-records`: a session (`<id>.jsonl` under `projects/<project>` of a root, and its directory `<id>` when there is one) whose every file is older than 14 days, selected whole or not at all; the roots are `/root/.claude` and each `/root/.claude/homes/<home>`, or the directories of `AP_ARCHIVE_ROOTS` (joined by `:`).
 
 - Settings: `recipient` and the name of `remote` (the text before its first colon) of `/etc/agent-platform/backup.json` (`AP_BACKUP_CONFIG`), the same public key as the store's backup; the archives go to `<remote name>:vps-session-records-enc/<id>.tar.zst.gpg`. A remote directory that does not exist yet lists as empty (rclone's exit 3), and the first `rclone rcat` makes it.
 - State: `/var/lib/agent-platform/archive` (`AP_ARCHIVE_STATE`, mode 0700) holds `lock`, `log.jsonl` (one line a change of state; the last line of an id is its record) and `<id>.manifest.gz`. The GnuPG home of a run is a 0700 directory under `/dev/shm`, removed when the run ends.
 - `plan` reads the roots alone and prints `class`, `cutoff`, `sessions`, `files`, `bytes`, `links_skipped`. `upload` lists the remote, marks `abandoned` a record an earlier run left `uploading`, reads every selected file once into the manifest, streams `tar | zstd | gpg --encrypt | rclone rcat` (nothing staged on the host) and ends `verified` when the listing holds exactly one object of the name with the MD5 and byte count it sent. `check-restore` reads the object back through `gpg --decrypt` with the key file given and ends `restorable` when every member's name, size and SHA-256 equals the manifest.
-- Exits: 0 done; 2 refused before any effect (`usage`, `unknown_class`, `busy`, `recipient_missing`, `remote_missing`, `unknown_record`, `record_not_uploaded`, `record_not_verified`); 3 a step failed after an effect (`remote_failed`, `stream_failed`, `readback_mismatch`, `restore_mismatch`). The error is one line `{"error":{"code":"<code>"}}` on standard error.
+- `restore` reads the object of a record (`verified` or later) back into an existing empty directory, every file at its path with its SHA-256 compared, and changes no state; a member with an absolute path, a `..` component, a link or a special file is `member_unsafe`.
+- `prune` takes a `restorable` record and the owner's word (`ont search` then `ont get` of `owner_word`: granted, act class `deletion`, target exactly `ap-archive:session-records:<id>`), validates the word's use once in the store, then deletes the manifest's files, a session whole or not at all: a session any file of which changed in size or mtime or is held open by a process (`/proc/*/fd`) keeps every file (`kept_changed`, `kept_open`, `kept_with_session`), and each file is tested again directly before its delete. It writes `pruned` with the counts and `bytes_freed`, applies `use_owner_word` once (claim `role` `lead`, the `--agent` and `--session` given, request id `<id>-use-word`, without `ONT_ROLE`) and ends `closed`. A prune cut after `pruned` is finished by `close` with the same `--client` and `--agent`.
+- Exits: 0 done; 2 refused before any effect (`usage`, `unknown_class`, `busy`, `recipient_missing`, `remote_missing`, `unknown_record`, `record_not_uploaded`, `record_not_verified`, `into_not_empty`, `record_not_restorable`, `word_missing`, `word_not_granted`, `word_other_act`, `word_other_target`, a code the store answers such as `not_granted`, `store_unreadable`, `record_not_pruned`, `close_other_actor`); 3 a step failed after an effect (`remote_failed`, `stream_failed`, `readback_mismatch`, `restore_mismatch`, `member_unsafe`, `delete_failed`, `word_use_refused`). The error is one line `{"error":{"code":"<code>"}}` on standard error.
 
 The first use (a trial root first, then the class's default roots); the key file is the store backup's decryption key, fetched into a 0700 directory under `/dev/shm` as in "The store's backup" and removed after:
 
@@ -412,7 +414,17 @@ python3 -I scripts/ap-archive check-restore <id> --key-file "$W/key.asc"        
 tail -n 1 /var/lib/agent-platform/archive/log.jsonl | python3 -m json.tool
 ```
 
-A record left `uploaded` (a listing that did not yet show the object) is verified again by `upload --verify <id>`. Undo: none is needed; the tool deletes nothing, and an object on the remote stays until the Lead names it.
+A record left `uploaded` (a listing that did not yet show the object) is verified again by `upload --verify <id>`. Undo: none is needed for these steps; they delete nothing, and an object on the remote stays until the Lead names it.
+
+The prune of a `restorable` record, after the owner's word naming `ap-archive:session-records:<id>` (act class `deletion`) is granted in the store; the Lead reads the free space before and after:
+
+```sh
+df -B1 /
+python3 -I scripts/ap-archive prune <id> --owner-word <word key> --client ap-archive --agent <agent> --session <session>   # ends "state":"closed"
+df -B1 /
+```
+
+The line names `deleted`, `kept_changed`, `kept_open`, `kept_with_session`, `already_absent` and `bytes_freed`, and the owner word reads `used`. A run that ended `pruned` (exit 3 `word_use_refused`, or a cut run) is finished by `close <id>` with the same `--client` and `--agent`. Undo: the files come back by `restore <id> --into <empty dir> --key-file <path>` and a copy from there to their paths; the deletion itself is not undone.
 
 ## Storage telemetry
 
