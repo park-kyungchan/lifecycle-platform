@@ -137,6 +137,7 @@ ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 HEX = re.compile(r"[0-9a-fA-F]{7,}")
 DIGITS = re.compile(r"[0-9]+")
+HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 
@@ -232,7 +233,7 @@ def norm_path(path, cwd, tree):
         return "/tmp/#"
     if under(a, "/etc") or under(a, "/usr") or under(a, CORPUS):
         return hashes(a)
-    return "/" + "/".join(a.split("/")[1:3]) + "/#" if a != "/" else "/#"
+    return "/" + hashes("/".join(a.split("/")[1:3])) + "/#" if a != "/" else "/#"
 
 
 def instruction_path(rel):
@@ -324,12 +325,58 @@ def parts_of(command):
     return out
 
 
-def words_of(part):
+def form_parts(command):
+    """The parts that decide the form of a call: as `parts_of`, but a line break inside a quoted string does not end a part
+    (so no word of a multi-line argument becomes a command) and the body of a here-document is dropped."""
+    out, cur, single, double, i = [], [], False, False, 0
+    while i < len(command):
+        ch = command[i]
+        nxt = command[i + 1] if i + 1 < len(command) else ""
+        if ch == "\\" and not single:
+            cur.append(ch + nxt)
+            i += 2
+            continue
+        if ch == "'" and not double:
+            single = not single
+        elif ch == '"' and not single:
+            double = not double
+        elif ch == "\n" and not single and not double:
+            part = "".join(cur)
+            out.append(part)
+            cur = []
+            i += 1
+            for _, delim in HEREDOC.findall(part):
+                while i < len(command):
+                    j = command.find("\n", i)
+                    j = len(command) if j < 0 else j
+                    line, i = command[i:j], j + 1
+                    if line.strip() == delim:
+                        break
+            continue
+        elif ch in ";|" and not single and not double:
+            i += 2 if ch == "|" and nxt == "|" else 1
+            out.append("".join(cur))
+            cur = []
+            continue
+        elif ch == "&" and nxt == "&" and not single and not double:
+            i += 2
+            out.append("".join(cur))
+            cur = []
+            continue
+        cur.append(ch)
+        i += 1
+    out.append("".join(cur))
+    return out
+
+
+def words_of(part, strict=False):
     """The words of a part after its leading `cd <dir>`, `set ...`, `export`, `time`, `sudo`, `env`, `timeout N`, shell keywords
     and assignments; empty when the part holds no command."""
     try:
-        w = shlex.split(part, comments=False, posix=True)
+        w = shlex.split(part, comments=strict, posix=True)
     except ValueError:
+        if strict:
+            return ["#"]  # a part that cannot be read is no form: its words are argument values
         w = part.split()
     i = 0
     while i < len(w):
@@ -485,9 +532,21 @@ def shell_form(words, command, ctx, cwd):
 
 
 def data_part(words):
-    """A part that only produces data: `echo`, `printf`, or `cat` with no file argument (a here-document)."""
+    """A part that only produces data: `echo`, `printf`, or `cat` with no file argument (a here-document, a redirect)."""
     prog = words[0].rsplit("/", 1)[-1]
-    return prog in ("echo", "printf") or (prog == "cat" and not [w for w in words[1:] if not w.startswith("-")])
+    if prog in ("echo", "printf"):
+        return True
+    if prog != "cat":
+        return False
+    files, skip = [], False
+    for w in words[1:]:
+        if skip:
+            skip = False
+        elif w[:1] in ("<", ">") or w[:2] in ("1>", "2>", "&>"):
+            skip = w in ("<", ">", ">>", "1>", "2>", "&>")
+        elif not w.startswith("-"):
+            files.append(w)
+    return not files
 
 
 def describe(tool, inp, cwd, ctx):
@@ -501,10 +560,11 @@ def describe(tool, inp, cwd, ctx):
         words_list = [w for w in all_words if w]
         if any(part_effect(w) for w in words_list):
             return "effect", None, None
-        if not words_list:
+        forms = [w for w in (words_of(p, True) for p in form_parts(command)) if w]
+        if not forms:
             return "read", "other", "#"
         # a part that only feeds data to the next one (`echo '{...}' | ont search`) is not the form of the call
-        lead = next((w for w in words_list if not data_part(w)), words_list[0])
+        lead = next((w for w in forms if not data_part(w)), forms[0])
         target, kind = shell_form(lead, command, ctx, cwd)
         return "read", kind, target
     if tool.startswith("mcp__ont__"):

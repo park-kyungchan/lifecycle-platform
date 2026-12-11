@@ -445,6 +445,7 @@ class TestForms(unittest.TestCase):
             "/etc/agent-platform/policy.json": "/etc/agent-platform/policy.json",
             "/usr/local/bin/ap": "/usr/local/bin/ap",
             "/root/workspace/external/reference-docs/palantir/doc12.md": "/root/workspace/external/reference-docs/palantir/doc#.md",
+            "/srv/98765432/file": "/srv/#/#", "/home/zq12345mark/x/y": "/home/zq#mark/#",
             "/home/user/x/y": "/home/user/#", "/root/.claude/projects/z": "/root/.claude/#", "/x": "/x/#",
             "~/x/y": "/root/x/#",
         }
@@ -499,6 +500,13 @@ class TestForms(unittest.TestCase):
             "sed -i s/a/b/ f": ("read", "other", "sed"),
             "": ("read", "other", "#"),
             "for f in a; do ap status; done": ("read", "store", "ap status"),
+            # no word of a multi-line argument, of a here-document body or of a comment is the form of the call
+            'echo "header\nzqmarkone tail"': ("read", "other", "echo"),
+            'BODY="first line\nzqmarktwo words"\ngh pr view 1': ("read", "git_state", "gh pr"),
+            "cat <<'EOF' > f\nzqmarkthree words\nEOF\nap status": ("read", "store", "ap status"),
+            "# zqmarkfour comment\nap status": ("read", "store", "ap status"),
+            'echo "abc\nzqmarkfive': ("read", "other", "#"),
+            "git commit -m \"a\nap status\"": ("effect", None, None),
         }
         for cmd, want in table.items():
             self.assertEqual(d(cmd), want, cmd)
