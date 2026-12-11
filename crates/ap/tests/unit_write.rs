@@ -993,7 +993,9 @@ fn a_writer_moved_to_claude_runs_in_auto() {
         assert_eq!(f.roles[0], "writer");
         assert_eq!(mode_of(&f.argvs[0]), Some(expected), "{configured}");
         assert!(
-            !f.argvs[0].iter().any(|a| a == "--dangerously-skip-permissions"),
+            !f.argvs[0]
+                .iter()
+                .any(|a| a == "--dangerously-skip-permissions"),
             "{configured}"
         );
     }
@@ -1038,7 +1040,9 @@ PYTHON
     assert_eq!(record["runtime"], "agy");
     // AGY's bypass is its own flag; no Claude mode word is given.
     assert!(
-        f.argvs[0].iter().any(|a| a == "--dangerously-skip-permissions"),
+        f.argvs[0]
+            .iter()
+            .any(|a| a == "--dangerously-skip-permissions"),
         "{:?}",
         f.argvs[0]
     );
