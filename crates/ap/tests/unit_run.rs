@@ -51,6 +51,8 @@ const KEY: &str = "widgets-list";
 const SIGN: &str = r#"printf %s "$1" | openssl dgst -sha256 -sign "$2" -binary"#;
 /// Wrapper `drive.rs` uses to run `ap check <wt>` with output redirected to a file (R17).
 const LOCAL_CHECK: &str = r#"o=$1; shift; exec "$@" >"$o" 2>&1"#;
+/// The rerun's and the base check's `ap check <dir>`, its two streams in two files (R56, R57).
+const SPLIT_CHECK: &str = r#"o=$1 e=$2; shift 2; exec "$@" >"$o" 2>"$e""#;
 /// What the fake `openssl` signs with, the installation the fake service names and the installation
 /// token it makes: all invented.
 const SIGNATURE: &[u8] = b"invented-signature-bytes";
@@ -178,6 +180,11 @@ struct F {
     local_check_output: &'static str,
     /// Heads for which `ap unit run` ran its own `ap check <wt>`.
     local_checks: Vec<String>,
+    /// The ends of the next `ap check` calls of the rerun and the base check (R56, R57), in order:
+    /// the exit, the standard output, the standard error; without one the call passes.
+    split_checks: Vec<(i32, String, String)>,
+    /// The directory of each `ap check` of the rerun and the base check, in order.
+    split_dirs: Vec<String>,
     /// Optional workflow run URL for the required check (defaults to `https://example.invalid/1`).
     check_run_url: Option<String>,
     /// Optional REST jobs reply for `repos/.../actions/runs/<id>/jobs?per_page=100`.
@@ -326,6 +333,8 @@ impl F {
             local_check_exit: 0,
             local_check_output: "invented local check failure\n",
             local_checks: vec![],
+            split_checks: vec![],
+            split_dirs: vec![],
             check_run_url: None,
             check_jobs: None,
             check_after_rerun: None,
@@ -1828,6 +1837,33 @@ impl System for F {
                     exit: None,
                     bytes: vec![],
                     stdout: vec![],
+                })
+            }
+            // The rerun and the base check through `ap check <dir>` (R56, R57).
+            "sh" if args.get(1).map(String::as_str) == Some(SPLIT_CHECK) => {
+                assert_eq!(&args[5..7], ["ap", "check"], "{args:?}");
+                let dir = args[7].clone();
+                let head = git(Path::new(&dir), &["rev-parse", "HEAD"]);
+                self.split_dirs.push(dir);
+                let (exit, stdout, stderr) = match self.split_checks.is_empty() {
+                    true => (0, "check: ok\n".to_owned(), String::new()),
+                    false => self.split_checks.remove(0),
+                };
+                std::fs::write(&args[3], &stdout).unwrap();
+                std::fs::write(&args[4], &stderr).unwrap();
+                let line = json!({"repository": "invented/widgets", "head": head,
+                    "command": ["./check"], "exit": exit});
+                let mut file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(self.t.join("checks.jsonl"))
+                    .unwrap();
+                std::io::Write::write_all(&mut file, format!("{line}\n").as_bytes()).unwrap();
+                Ok(Reply {
+                    success: exit == 0,
+                    exit: Some(exit),
+                    bytes: stderr.into_bytes(),
+                    stdout: stdout.into_bytes(),
                 })
             }
             // `ap unit run`'s own local check through `ap check <wt>` (R17, `specs/ap/ci.md` R7).
@@ -9774,4 +9810,344 @@ fn r37_a_carry_passes_the_admission_exactly_when_the_carried_review_holds_it() {
             .get("same_family_admitted")
             .is_none()
     );
+}
+
+/// A first output of `ap check` with failed-test lines: Cargo's twice for one test, unittest's with a
+/// scratch path and a duration (R56).
+const FLAKY_FIRST: &str = "running 2 tests\ntest widgets::lists_once ... FAILED\ntest widgets::sorted ... ok\nFAIL: test_render (tests.test_page.Page) in /tmp/ap-x1/page.py 0.25s\ntest widgets::lists_once ... FAILED\n";
+/// The failed-test lines of `FLAKY_FIRST` as the key's hash reads them: replaced, then sorted.
+const FLAKY_LINES: &str = "FAIL: test_render (tests.test_page.Page) in X X\ntest widgets::lists_once ... FAILED\ntest widgets::lists_once ... FAILED";
+const FLAKY_SUMMARY: &str = "flaky check: test_render (tests.test_page.Page) in /tmp/ap-x1/page.py 0.25s, widgets::lists_once failed once and passed on the rerun, unit widgets-list";
+/// `ap check`'s refusal before any effect (`specs/ap/check.md` R3): exit 2, nothing on standard
+/// output, one JSON line on standard error.
+const CHECK_REFUSAL: &str =
+    "{\"error\":{\"code\":\"origin_not_github\",\"field\":\"origin\",\"detail\":null}}\n";
+fn hex12(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text.as_bytes()))[..12].to_owned()
+}
+impl F {
+    /// The policy's `units` with `check_rerun` (`specs/ap/policy.md` R23).
+    fn rerun_policy(&self, n: Value) {
+        let units =
+            json!({"directory": self.p("units"), "github": self.github(None), "check_rerun": n});
+        self.policy(json!({"units": units}));
+    }
+    /// The kept base copy of `invented/widgets` (R57).
+    fn base_copy(&self) -> PathBuf {
+        self.t.join("units/_base/invented-widgets")
+    }
+    fn main_commit(&self) -> String {
+        git(
+            &self.t.join("origin.git"),
+            &["rev-parse", "refs/heads/main"],
+        )
+    }
+    fn wt_text(&self) -> String {
+        self.wt().to_string_lossy().into_owned()
+    }
+    /// A unit whose first local check fails with `first`, and the ends of the rerun and the base.
+    fn failing(first: &'static str, then: &[(i32, &str, &str)]) -> Self {
+        let f = F::new();
+        f.rerun_policy(json!(1));
+        let mut f = f;
+        f.local_check_exit = 1;
+        f.local_check_output = first;
+        f.split_checks = (then.iter())
+            .map(|(e, o, r)| (*e, (*o).to_owned(), (*r).to_owned()))
+            .collect();
+        f
+    }
+}
+
+// spec: specs/ap/unit-run.md#R56
+// spec: specs/ap/policy.md#R23
+#[test]
+fn r17_rerun_that_passes_goes_on_and_opens_the_flaky_finding() {
+    let mut f = F::failing(FLAKY_FIRST, &[(0, "check: ok\n", "")]);
+    // An open flaky finding of the unit from an earlier pass; one of another unit, a closed one and
+    // one of another kind name no line.
+    let earlier = "flaky-check-000000000000-widgets-list";
+    let earlier_summary =
+        "flaky check: widgets::earlier failed once and passed on the rerun, unit widgets-list";
+    let finding = |state: &str, kind: &str, unit: &str, summary: &str| {
+        json!({"state": state, "kind": kind, "subject": oid("unit", unit), "summary": summary,
+            "detector": "ap-unit", "severity": "act"})
+    };
+    f.put(
+        "finding",
+        earlier,
+        finding("open", "incident", KEY, earlier_summary),
+    );
+    let other = finding("open", "incident", "other-unit", "flaky check: other");
+    f.put("finding", "flaky-check-ffffffffffff-other-unit", other);
+    let closed = finding("closed", "incident", KEY, "flaky check: closed");
+    f.put("finding", "flaky-check-111111111111-widgets-list", closed);
+    let note = finding("open", "note", KEY, "sample: read");
+    f.put("finding", "flaky-check-222222222222-widgets-list", note);
+    f.steps(&["implement", "accept"]);
+    let (a, status) = f.ok();
+    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
+    // One first check, one rerun on the worktree, no base check.
+    assert_eq!(f.local_checks.len(), 1);
+    assert_eq!(f.split_dirs, [f.wt_text()]);
+    assert!(!f.t.join("units/_base").exists());
+    let key = format!(
+        "flaky-check-{}-{KEY}",
+        hex12(&format!("invented/widgets\n{FLAKY_LINES}"))
+    );
+    let opened = f.bodies("open_finding");
+    assert_eq!(opened.len(), 1, "{opened:?}");
+    let p = &opened[0]["parameters"];
+    assert_eq!(p["finding"]["native_key"], key);
+    assert_eq!(
+        (&p["kind"], &p["detector"], &p["severity"]),
+        (&json!("incident"), &json!("ap-unit"), &json!("act"))
+    );
+    assert_eq!(
+        (&p["subject"]["object_type"], &p["subject"]["native_key"]),
+        (&json!("unit"), &json!(KEY))
+    );
+    assert_eq!(p["summary"], FLAKY_SUMMARY);
+    assert_eq!(opened[0]["role"], "dispatch");
+    let actions = f.actions();
+    let at = |name: &str| actions.iter().position(|a| a == name);
+    assert!(at("open_finding") < at("start_unit_review"), "{actions:?}");
+    // The run applies no finding action but `open_finding`.
+    assert!(
+        !actions
+            .iter()
+            .any(|a| a.ends_with("_finding") && a != "open_finding"),
+        "{actions:?}"
+    );
+    // The verifier's prompt ends with one line per open flaky finding of the unit, in key order.
+    let started = f.bodies("start_unit_review");
+    let prompt = started[0]["parameters"]["prompt"].as_str().unwrap();
+    let prompt = std::fs::read_to_string(prompt).unwrap();
+    let tail = format!(
+        "(its body as the run read it before this round; a CLAIM to check, not a fact)\n{earlier_summary}\n{FLAKY_SUMMARY}\n"
+    );
+    assert!(prompt.ends_with(&tail), "{prompt}");
+}
+
+// spec: specs/ap/unit-run.md#R56
+#[test]
+fn r17_second_flake_of_the_same_tests_stops_the_unit() {
+    let mut f = F::failing(FLAKY_FIRST, &[(0, "check: ok\n", "")]);
+    f.refuse = Some(("open_finding", "revision_conflict"));
+    f.steps(&["implement"]);
+    let a = f.stopped("check_failed");
+    let d = detail(&a);
+    let key = format!(
+        "flaky-check-{}-{KEY}",
+        hex12(&format!("invented/widgets\n{FLAKY_LINES}"))
+    );
+    assert_eq!(
+        d,
+        json!({"head": f.unit()["head"], "local": true, "exit": 1, "output": FLAKY_FIRST,
+            "scope": "flaky", "key": key})
+    );
+    assert_eq!(f.launches, 1, "no verifier");
+    assert_eq!(f.split_dirs, [f.wt_text()], "no base check");
+    assert!(f.bodies("start_unit_review").is_empty());
+
+    // Any other refusal of that apply ends the call as R22 says.
+    let mut f = F::failing(FLAKY_FIRST, &[(0, "check: ok\n", "")]);
+    f.refuse = Some(("open_finding", "not_granted"));
+    f.steps(&["implement"]);
+    let e = f.refusal();
+    assert_eq!((e.code.as_str(), e.status), ("store_refused", 3), "{e:?}");
+    assert_eq!(f.launches, 1);
+}
+
+// spec: specs/ap/unit-run.md#R57
+#[test]
+fn r17_rerun_and_base_fail_stops_base_check_failed() {
+    for held in [false, true] {
+        let failed = "test widgets::lists_once ... FAILED\n";
+        let mut f = F::failing(FLAKY_FIRST, &[(1, failed, ""), (1, "base failed\n", "")]);
+        if held {
+            // The second failure of the same base: the key the store holds changes nothing.
+            f.refuse = Some(("open_finding", "revision_conflict"));
+        }
+        let main = f.main_commit();
+        f.steps(&["implement"]);
+        let a = f.stopped("base_check_failed");
+        assert_eq!(
+            detail(&a),
+            json!({"base": main, "exit": 1, "output": "base failed\n", "scope": "base"})
+        );
+        let copy = f.base_copy();
+        assert_eq!(f.split_dirs, [f.wt_text(), text(&copy)]);
+        let opened = f.bodies("open_finding");
+        assert_eq!(opened.len(), 1, "{opened:?}");
+        let p = &opened[0]["parameters"];
+        let key = format!(
+            "base-check-failed-{}",
+            hex12(&format!("invented/widgets\n{main}"))
+        );
+        assert_eq!(p["finding"]["native_key"], key);
+        assert_eq!(
+            p["summary"],
+            format!("base check failed: invented/widgets at {main}")
+        );
+        assert_eq!(
+            (&p["kind"], &p["detector"], &p["severity"]),
+            (&json!("incident"), &json!("ap-unit"), &json!("act"))
+        );
+        assert_eq!(p["subject"]["native_key"], KEY);
+        // The kept base copy: outside the unit's directory, its `origin` the GitHub address, a
+        // detached checkout of the base, beside its lock; the base directory has mode 0700.
+        assert!(!copy.starts_with(f.home()));
+        assert_eq!(
+            git(&copy, &["remote", "get-url", "origin"]),
+            "https://github.com/invented/widgets"
+        );
+        assert_eq!(git(&copy, &["rev-parse", "HEAD"]), main);
+        assert!(f.t.join("units/_base/invented-widgets.lock").is_file());
+        assert_eq!(mode(&f.t.join("units/_base")) & 0o777, 0o700);
+        // The unit's worktree and clone gain no remote, branch or worktree.
+        let clone = f.t.join("clone");
+        assert_eq!(git(&clone, &["remote"]), "origin");
+        assert_eq!(git(&f.wt(), &["remote"]), "origin");
+        let worktrees = git(&clone, &["worktree", "list", "--porcelain"]);
+        assert_eq!(worktrees.matches("worktree ").count(), 2, "{worktrees}");
+        let refs = git(&clone, &["for-each-ref", "--format=%(refname)"]);
+        assert!(!refs.contains("_base"), "{refs}");
+        assert_eq!(git(&f.wt(), &["status", "--porcelain"]), "");
+        assert_eq!(f.launches, 1, "no verifier");
+    }
+}
+
+// spec: specs/ap/unit-run.md#R57
+// spec: specs/ap/policy.md#R23
+#[test]
+fn r17_rerun_fails_and_base_passes_stops_check_failed_scope_diff() {
+    // With the member 0, a failed local check stops as R17 says: no rerun, no base check.
+    let mut f = F::failing(FLAKY_FIRST, &[]);
+    f.rerun_policy(json!(0));
+    f.steps(&["implement"]);
+    let d = detail(&f.stopped("check_failed"));
+    assert_eq!(
+        d,
+        json!({"head": f.unit()["head"], "local": true, "exit": 1, "output": FLAKY_FIRST})
+    );
+    assert!(f.split_dirs.is_empty());
+
+    // The rerun fails, the base passes: the cause lies in the diff. `output` is cut first, so that
+    // the detail holds within 1,000 bytes with `rerun` and `base` whole.
+    let long = format!("{}rerun tail\n", "\"".repeat(3000));
+    let long: &'static str = Box::leak(long.into_boxed_str());
+    let mut f = F::failing(
+        FLAKY_FIRST,
+        &[(1, long, "\"quoted\"\n"), (0, "check: ok\n", "")],
+    );
+    let main = f.main_commit();
+    f.steps(&["implement"]);
+    let a = f.stopped("check_failed");
+    let raw = a["stop_detail"].as_str().unwrap();
+    assert!(raw.len() <= 1000, "{}", raw.len());
+    let d = detail(&a);
+    assert_eq!(
+        (&d["scope"], &d["exit"], &d["rerun"], &d["base"]),
+        (
+            &json!("diff"),
+            &json!(1),
+            &json!({"exit": 1}),
+            &json!({"commit": main, "exit": 0})
+        ),
+        "{d}"
+    );
+    assert_eq!((&d["head"], &d["local"]), (&f.unit()["head"], &json!(true)));
+    assert!(
+        d["output"]
+            .as_str()
+            .unwrap()
+            .ends_with("rerun tail\n\"quoted\"\n"),
+        "{d}"
+    );
+    assert!(f.bodies("open_finding").is_empty());
+    assert_eq!(f.split_dirs, [f.wt_text(), text(&f.base_copy())]);
+
+    // A first output without a failed-test line is never quarantined: a rerun that passes goes to
+    // the base, and a base that passes stops with scope `diff`, the rerun's output and exit 0.
+    let mut f = F::failing(
+        "invented local check failure\n",
+        &[(0, "rerun passed\n", ""), (0, "check: ok\n", "")],
+    );
+    let main = f.main_commit();
+    f.steps(&["implement"]);
+    let d = detail(&f.stopped("check_failed"));
+    assert_eq!(
+        d,
+        json!({"head": f.unit()["head"], "local": true, "exit": 1, "output": "rerun passed\n",
+            "scope": "diff", "rerun": {"exit": 0}, "base": {"commit": main, "exit": 0}})
+    );
+    assert!(f.bodies("open_finding").is_empty());
+    assert_eq!(f.launches, 1, "no verifier");
+}
+
+// spec: specs/ap/unit-run.md#R56
+// spec: specs/ap/unit-run.md#R57
+#[test]
+fn r17_exit_that_is_no_test_result_stops_scope_platform() {
+    let platform = |f: &mut F, exit: i32, output: &str| {
+        let d = detail(&f.stopped("check_failed"));
+        assert_eq!(
+            d,
+            json!({"head": f.unit()["head"], "local": true, "exit": exit, "output": output,
+                "scope": "platform"})
+        );
+        assert!(f.bodies("open_finding").is_empty());
+        assert_eq!(f.launches, 1, "no verifier");
+    };
+    // The rerun is refused by `ap check` before any effect: no base check.
+    let mut f = F::failing(FLAKY_FIRST, &[(2, "", CHECK_REFUSAL)]);
+    f.steps(&["implement"]);
+    platform(&mut f, 2, CHECK_REFUSAL);
+    assert_eq!(f.split_dirs, [f.wt_text()]);
+
+    // The rerun's engine could not be built.
+    let missing = "engine_missing@ci/engine.sh: cargo build failed\n";
+    let mut f = F::failing(FLAKY_FIRST, &[(3, "step: engine\n", missing)]);
+    f.steps(&["implement"]);
+    platform(&mut f, 3, &format!("step: engine\n{missing}"));
+    assert_eq!(f.split_dirs, [f.wt_text()]);
+
+    // The rerun failed a step, the base check is refused: no `base_check_failed`, no finding.
+    let failed = "test widgets::lists_once ... FAILED\n";
+    let mut f = F::failing(FLAKY_FIRST, &[(1, failed, ""), (2, "", CHECK_REFUSAL)]);
+    f.steps(&["implement"]);
+    platform(&mut f, 2, CHECK_REFUSAL);
+    assert_eq!(f.split_dirs.len(), 2);
+
+    // A tree without `engine/` (exit 2 without a JSON line) is a failed step: the base is checked.
+    let no_engine = "engine_missing@check: no engine/\n";
+    let mut f = F::failing(FLAKY_FIRST, &[(2, "", no_engine), (0, "check: ok\n", "")]);
+    f.steps(&["implement"]);
+    let d = detail(&f.stopped("check_failed"));
+    assert_eq!(
+        (&d["scope"], &d["rerun"]),
+        (&json!("diff"), &json!({"exit": 2}))
+    );
+    assert_eq!(d["output"], no_engine);
+
+    // Another run holds the base copy's lock past the wait: the rerun's exit and output, reason
+    // `base_busy`, no base check.
+    let mut f = F::failing(FLAKY_FIRST, &[(1, failed, "")]);
+    let base = f.t.join("units/_base");
+    std::fs::create_dir_all(&base).unwrap();
+    let held = std::fs::File::create(base.join("invented-widgets.lock")).unwrap();
+    held.lock().unwrap();
+    f.steps(&["implement"]);
+    let d = detail(&f.stopped("check_failed"));
+    assert_eq!(
+        d,
+        json!({"head": f.unit()["head"], "local": true, "exit": 1, "output": failed,
+            "scope": "platform", "reason": "base_busy"})
+    );
+    assert_eq!(f.split_dirs, [f.wt_text()]);
+    let waited: Duration = f.pauses.iter().sum();
+    assert!(waited >= Duration::from_secs(2_760), "{waited:?}");
+    assert!(!f.base_copy().exists());
+    drop(held);
 }

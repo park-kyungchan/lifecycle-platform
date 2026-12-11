@@ -1867,6 +1867,93 @@ pub(super) fn copy(s: &mut impl System, clone: &str, dir: &str, base: &str) -> R
     let checkout = ["-C", dir, "checkout", "--quiet", "--detach", base];
     git_step(s, &checkout, "checkout").map(|_| ())
 }
+/// One Git step of the kept base copy (`specs/ap/unit-run.md` R57), no hook and no fsmonitor run; a
+/// step that fails is `git_failed` (field `clone`, `detail` the step).
+fn base_step(s: &mut impl System, words: &[&str], step: &str) -> Result<(), Failure> {
+    let mut a = vec!["--no-replace-objects"];
+    a.extend(crate::review::GIT_SAFE);
+    a.extend(words);
+    let a: Vec<String> = a.iter().map(|w| (*w).to_owned()).collect();
+    let reply = s.call("git", &a, &Value::Null, FETCH_MS);
+    match reply.is_ok_and(|r| r.success) {
+        true => Ok(()),
+        false => Err(fail("git_failed", "clone", json!(step))),
+    }
+}
+/// The kept copy at `dir` pointed at `commit`: its `origin` the repository's GitHub address, a
+/// detached checkout of `commit`, no change to a tracked file and no untracked file that Git does
+/// not ignore (what is ignored, the build's caches, stays).
+fn base_point(
+    s: &mut impl System,
+    dir: &str,
+    repository: &str,
+    commit: &str,
+) -> Result<(), Failure> {
+    let top = [
+        "-C",
+        dir,
+        "rev-parse",
+        "--path-format=absolute",
+        "--show-toplevel",
+    ];
+    let a: Vec<String> = top.iter().map(|w| (*w).to_owned()).collect();
+    let shown = s
+        .call("git", &a, &Value::Null, 60_000)
+        .ok()
+        .filter(|r| r.success);
+    let shown = shown.map(|r| String::from_utf8_lossy(&r.stdout).trim().to_owned());
+    let real = std::fs::canonicalize(dir).ok();
+    if shown.is_none() || shown.map(PathBuf::from) != real {
+        return Err(fail("git_failed", "clone", json!("rev-parse")));
+    }
+    let url = format!("https://github.com/{repository}");
+    base_step(
+        s,
+        &["-C", dir, "remote", "set-url", "origin", &url],
+        "remote",
+    )?;
+    let named = format!("{commit}^{{commit}}");
+    base_step(s, &["-C", dir, "cat-file", "-e", &named], "cat-file")?;
+    let checkout = [
+        "-C", dir, "checkout", "--quiet", "--force", "--detach", commit,
+    ];
+    base_step(s, &checkout, "checkout")?;
+    base_step(s, &["-C", dir, "clean", "--quiet", "-f", "-d"], "clean")
+}
+/// The base copy of `specs/ap/unit-run.md` R57 at `dir`, kept between runs: made as R23 makes a
+/// copy (`git clone --shared --no-checkout <clone> <dir>`) but with its remote `origin` set to
+/// `https://github.com/<repository>`, which `ap check` reads, and a detached checkout of `commit`.
+/// A kept copy is reused; when `commit` is not reachable in it or it is broken, it is removed and
+/// made again once, and a second failure is `git_failed` (field `clone`, `detail` the step). Nothing
+/// is added to the clone, and nothing is pushed from the copy.
+pub fn base_copy(
+    s: &mut impl System,
+    clone: &str,
+    dir: &str,
+    repository: &str,
+    commit: &str,
+) -> Result<(), Failure> {
+    let make = |s: &mut _| -> Result<(), Failure> {
+        let copy = ["clone", "--quiet", "--shared", "--no-checkout", clone, dir];
+        base_step(s, &copy, "clone")?;
+        base_point(s, dir, repository, commit)
+    };
+    let kept = Path::new(dir).symlink_metadata();
+    let first = match &kept {
+        Ok(m) if m.is_dir() => base_point(s, dir, repository, commit),
+        Ok(_) => Err(fail("git_failed", "clone", json!("clone"))),
+        Err(_) => make(s),
+    };
+    if first.is_ok() {
+        return first;
+    }
+    match Path::new(dir).symlink_metadata() {
+        Ok(m) if m.is_dir() => drop(std::fs::remove_dir_all(dir)),
+        Ok(_) => drop(std::fs::remove_file(dir)),
+        Err(_) => {}
+    }
+    make(s)
+}
 /// The acceptance checks of `u` on the base, in a throwaway copy (R23 to R27): the base and the checks.
 /// Before the copy, the citations on the base (R46) and the cited requirements of R63, which only
 /// `ready` compares here: a look judges R46 itself and never compares them.
