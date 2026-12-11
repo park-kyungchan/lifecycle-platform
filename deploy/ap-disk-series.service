@@ -1,5 +1,5 @@
 [Unit]
-Description=Daily disk usage series for / and top platform directories
+Description=Daily disk usage series for / and the roots that hold this host's growth
 Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
 
 [Service]
@@ -9,7 +9,7 @@ Slice=agents.slice
 Nice=19
 IOSchedulingClass=idle
 CPUQuota=15%
-TimeoutStartSec=360
+TimeoutStartSec=3600
 Environment=TZ=UTC
 Environment=HOME=/root
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
