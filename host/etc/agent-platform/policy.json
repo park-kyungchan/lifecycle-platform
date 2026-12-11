@@ -173,7 +173,8 @@
         "specs/ap/client.md"
       ],
       "sample": 5
-    }
+    },
+    "check_rerun": 1
   },
   "quota": {
     "slice": "agents.slice",
