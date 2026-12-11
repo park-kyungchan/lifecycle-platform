@@ -315,3 +315,37 @@ Not taken, with the reason: that criteria were lost when intents were retired (t
 cicd-merge-lifecycle it names had passed and that intent is not retired; lead-event-driven-ops and verified-ops-facts
 received their criteria in round 6; the Academy moves are in the retire reasons); that the host step omitted
 `check-restore` (the packet held a stale copy; the finding in the store had it).
+
+## 10. Revision 5: the areas and their remotes (execution Lead, 2026-12-11)
+
+Written after the user's sign-in of the dedicated OAuth client (request act-rq-0fd8cff0, 16:29Z). Facts read 16:22Z
+to 16:33Z: the remote `gdrive-ultra` (scope `drive`) lists the Ultra root with nine folders and no area; the store
+backups and the archive write through `gdrive-lifecycle` (scope `drive.file`), named by the member `remote` of
+`/etc/agent-platform/backup.json`, a host file no unit installs (`host/scripts/install-etc.sh` installs
+`policy.json` alone); the Academy uploader writes through `gdrive-academy` by a folder id; an archive record holds
+the path of its object (`specs/ap/archive.md` R31) and its `remote_id`.
+
+- 10.1 Folders. The Ultra root holds four areas: `00-system`, `10-academy`, `20-engineering`, `30-personal`.
+  `00-backups` and the three `vps-*` folders go to `00-system`; `01-학원` to `10-academy`; `02-온톨로지` to
+  `20-engineering`; `03-기타` and `06-가족` to `30-personal`; `05-교회` moves only after its paused copy has
+  ended and been checked (finding duc-reminder-05-copy-paused). A move is a server-side directory move of one
+  remote: ids stay, so the uploader's folder id keeps working. Undo: the move back.
+- 10.2 Remotes. One remote an area, `gdrive-<area>` (`gdrive-00-system`, ...), of the dedicated client of
+  `gdrive-ultra`, scope `drive`, `root_folder_id` the area's folder id. A host step of the Lead writes them with
+  `rclone config create`, the client fields read from `gdrive-ultra` inside one process and never printed.
+- 10.3 Writers. (a) Store backups, the drill and `ap-archive` read the remote of `backup.json`: a unit makes that
+  file tracked (`host/etc/agent-platform/backup.json`, `remote` `gdrive-00-system:vps-store-backup-enc`) and
+  installed by `install-etc.sh` as a second target with the same check and backup of the file it replaces.
+  (b) An archive whose object moved is still read: `check-restore` and `restore` read the object by its
+  `remote_id` when its path lists nothing, and say so in their line. (c) The Academy uploader stays as it is
+  (edu-ops-reliability). (d) The old account's remote is only read.
+- 10.4 Order. Host step A (folders and remotes, no move); unit `duc-areas-archive` (10.3 b) merged and delivered;
+  unit `duc-areas-etc` (10.3 a) merged; in the minutes after that merge the Lead moves the folders of 10.1, and the
+  next delivery installs `backup.json`; a backup written in between to the old path is moved after it.
+  Readback: `rclone lsd gdrive-ultra:` lists the four areas (and `05-교회` until its copy ends); one backup run and
+  one drill pass on the new remote; `check-restore` of the first archive passes by its id.
+- 10.5 The policy. `docs/storage-policy.md` (unit `duc-areas-policy`): the decision table (Drive, GCS, the VPS,
+  nowhere), the areas, the remote of each, and the retention of each class; Leads read it before a new writer.
+- 10.6 Risk. A remote of scope `drive` can delete any object of the Drive; the trash keeps a deleted object 30
+  days. 9.10 stays open: a remote that cannot delete is not possible with Drive scopes; the protection is the
+  encrypted copy count (the store backups keep 24 and 30 daily) and the restore drill.
