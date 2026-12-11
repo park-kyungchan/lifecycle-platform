@@ -815,6 +815,10 @@ fn call(
     w.effort = selected.effort;
     if w.runtime != "claude" {
         w.permission_mode = "bypassPermissions".to_owned();
+    } else if w.permission_mode == "bypassPermissions" {
+        // As a page look does (`page_review.rs` `apply_route`): Claude's `--dangerously-skip-permissions` is
+        // refused as root, so a Claude writer runs in `auto`.
+        w.permission_mode = "auto".to_owned();
     }
     let accounts = selected.accounts;
     let bound: Vec<String> = work.unit["write_set"]
