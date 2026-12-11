@@ -224,6 +224,10 @@ struct F {
     git_fails: BTreeSet<String>,
     /// `credit_pool` objects in the store, keyed by native key.
     credit_pools: BTreeMap<String, Value>,
+    /// `trunk` objects (repository by native key); None: every repository of the policy has one.
+    trunks: Option<BTreeMap<String, String>>,
+    /// Whether the search of `trunk` fails.
+    trunk_search_fails: bool,
     /// `env ... agy usage --json` answer.
     agy_quota: Answer,
     /// `codex app-server` `account/rateLimits/read` `result` object; None closes stdout immediately.
@@ -303,6 +307,8 @@ impl F {
             etc: BTreeMap::new(),
             git_fails: BTreeSet::new(),
             credit_pools: BTreeMap::new(),
+            trunks: None,
+            trunk_search_fails: false,
             agy_quota: ok("{}"),
             codex_quota: None,
             batches: RefCell::default(),
@@ -642,6 +648,34 @@ impl F {
                         .iter()
                         .filter(|(_, f)| f["detector"] == eq[1])
                         .map(|(k, f)| json!({"id": fid(k), "head": {"fields": wrap(f)}}))
+                        .collect();
+                    json_reply(
+                        true,
+                        &json!({"status": "ok", "result": {"basis": {"qualified": true},
+                        "objects": objects, "continuation": null}}),
+                    )
+                }
+                Some("trunk") => {
+                    if self.trunk_search_fails {
+                        return json_reply(false, &json!({"status": "refused", "code": "busy"}));
+                    }
+                    let repos: Vec<(String, String)> = match &self.trunks {
+                        Some(t) => t.iter().map(|(k, r)| (k.clone(), r.clone())).collect(),
+                        None => self
+                            .policy
+                            .as_ref()
+                            .and_then(|p| self.files.get(p.to_str().unwrap()))
+                            .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+                            .and_then(|v| v["repositories"].as_object().cloned())
+                            .map(|m| m.keys().map(|r| (format!("{r}:main"), r.clone())).collect())
+                            .unwrap_or_default(),
+                    };
+                    let objects: Vec<Value> = repos
+                        .iter()
+                        .map(|(k, r)| json!({
+                            "id": {"object_type": "trunk", "namespace": {"instance": "vps://palantirkc", "account": "root"}, "native_key": k},
+                            "head": {"fields": wrap(&json!({"repository": r, "branch": "main"}))}
+                        }))
                         .collect();
                     json_reply(
                         true,
@@ -3711,6 +3745,61 @@ fn r23_checks_main_red_newest_completed_workflow() {
     f.at(5);
     let v = f.pass();
     assert_eq!(v["closed"], json!([kr]));
+}
+
+// spec: specs/ap/watch.md#R49
+#[test]
+fn trunk_missing_signal_for_a_policy_repository_without_trunk() {
+    let mut f = F::quiet();
+    let (a, b) = ("example-owner/alpha", "example-owner/beta");
+    set_policy(
+        &mut f,
+        json!({"repositories": {a: {"clone": "/invented/a"}, b: {"clone": "/invented/b"}}}),
+    );
+    f.trunks = Some(BTreeMap::from([(format!("{a}:main"), a.to_owned())]));
+    let v = f.pass();
+    let kb = k("checks", &format!("trunk missing {b}"));
+    assert_eq!(v["opened"], json!([kb]), "{v}");
+    assert_eq!(f.finding(&kb)["severity"], "act");
+    assert_eq!(f.finding(&kb)["kind"], "incident");
+    let ev = f.finding(&kb)["evidence"].as_str().unwrap();
+    assert_eq!(ev, format!("repository {b}, policy_key {b}"));
+    // One search of `trunk` per pass, and the pass writes only finding actions.
+    let calls = f.calls.borrow();
+    let searches = calls
+        .iter()
+        .filter(|c| c.1[0] == "search" && c.2["object_type"] == "trunk")
+        .count();
+    assert_eq!(searches, 1);
+    drop(calls);
+    assert!(f.actions().iter().all(|(a, _)| a == "open_finding"));
+    // No policy file: unknown, nothing opened; an unreadable search makes `checks` unreadable.
+    f.trunk_search_fails = true;
+    f.at(5);
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([k("checks", "unreadable")]), "{v}");
+    assert_eq!(v["closed"], json!([]), "{v}");
+    assert!(f.finding(&kb)["state"] == "open");
+}
+
+// spec: specs/ap/watch.md#R49
+#[test]
+fn trunk_missing_closes_when_declared() {
+    let mut f = F::quiet();
+    let repo = "example-owner/alpha";
+    set_policy(
+        &mut f,
+        json!({"repositories": {repo: {"clone": "/invented/a"}}}),
+    );
+    f.trunks = Some(BTreeMap::new());
+    let v = f.pass();
+    let kt = k("checks", &format!("trunk missing {repo}"));
+    assert_eq!(v["opened"], json!([kt]), "{v}");
+    f.trunks = Some(BTreeMap::from([(format!("{repo}:main"), repo.to_owned())]));
+    f.at(5);
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([]), "{v}");
+    assert_eq!(v["closed"], json!([kt]), "{v}");
 }
 
 // spec: specs/ap/watch.md#R24

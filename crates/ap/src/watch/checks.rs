@@ -3,6 +3,7 @@
 //! stage-token expiry via `gh api --include /rate_limit`.
 use super::{Read, Reading, Signal, epoch, utc};
 use crate::host::{Failure, Reply, System};
+use crate::store;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
@@ -649,8 +650,34 @@ fn collect_token_expiry(
     Ok(())
 }
 
-/// `checks` (R20, R23 to R25, R37): GitHub main workflow runs, open Dependabot alerts, settings
-/// and stage-token expiry.
+/// `trunk missing <repository>` (R49): one `ont search` of `trunk` (every page), compared by
+/// `repository` with each key of the policy's `repositories`. Reads only; declares nothing.
+fn collect_trunk_missing<'a>(
+    s: &mut impl System,
+    policy_keys: impl Iterator<Item = &'a String>,
+    out: &mut Vec<Signal>,
+) -> Result<(), String> {
+    let trunks = store::search_bulk(s, None, "trunk", vec![])
+        .map_err(|f| format!("ont search trunk failed: {}", store::code(&f)))?;
+    let declared: BTreeSet<&str> = trunks
+        .iter()
+        .filter_map(|(_, fields)| fields["repository"].as_str())
+        .collect();
+    for key in policy_keys {
+        if !declared.contains(key.as_str()) {
+            out.push(Signal::new(
+                format!("trunk missing {key}"),
+                "act",
+                &format!("{key} is in the policy's repositories and has no trunk object"),
+                format!("repository {key}, policy_key {key}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `checks` (R20, R23 to R25, R37, R49): GitHub main workflow runs, open Dependabot alerts,
+/// settings, stage-token expiry and the trunks of the policy's repositories.
 pub(crate) fn detect(
     s: &mut impl System,
     dir: &Path,
@@ -667,6 +694,7 @@ pub(crate) fn detect(
                     "dependabot".into(),
                     "settings".into(),
                     "token expiry".into(),
+                    "trunk missing".into(),
                 ],
                 state: None,
             });
@@ -702,9 +730,14 @@ pub(crate) fn detect(
             ));
         }
         collect_settings(&answer, &mut r.signals)?;
+        collect_trunk_missing(s, repos_map.keys(), &mut r.signals)?;
     } else {
-        r.unknown
-            .extend(["main red".into(), "dependabot".into(), "settings".into()]);
+        r.unknown.extend([
+            "main red".into(),
+            "dependabot".into(),
+            "settings".into(),
+            "trunk missing".into(),
+        ]);
     }
     collect_token_expiry(s, now, policy, &mut r.signals)?;
     Ok(r)
