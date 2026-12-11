@@ -4,13 +4,19 @@
 Appends one compact JSON line to /var/lib/agent-platform/measure/disk.jsonl with:
   - `at`: UTC RFC 3339 timestamp to the second
   - `fs`: `/` filesystem `size_bytes`, `used_bytes`, `free_bytes` via `df -B1`
-  - `top_dirs`: the five largest immediate subdirectories across:
-      /root/workspace, /root/.claude, /var/lib/agent-platform,
-      /var/lib/ontology-platform, /tmp/claude-0
+  - `top_dirs`: the five largest immediate subdirectories across the default roots:
+      /root/workspace, /root/.claude, /var/lib/agent-platform, /var/lib/ontology-platform,
+      /tmp, /root/.cache, /root/.local, /root/.agy-accounts, /root/.bun, /opt, /var/log,
+      /var/cache (no root lies inside another, so no byte is counted twice)
     measured with `du -x -B1 --max-depth=1` bounded by `timeout`, `nice`, and `ionice`
   - `roots`: per-root status (`ok` | `partial` | `absent` | `timeout` | `error`), total bytes,
     and per-root `top_dirs` (the five largest immediate subdirectories under that root)
   - `measurement_failed`: list of failed/timed-out measurements (empty when healthy)
+
+A root that does not exist is `absent` with total 0 and is no failure. One root's `du` is bound by
+the smaller of `--timeout` and what is left of `--total-timeout` (whole seconds, rounded down);
+when less than one second is left, every existing root not yet measured gets `timeout` without a
+`du`. The line is written before the script exits.
 
 Exits 1 when `measurement_failed` is non-empty so `ap watch`'s `services` detector surfaces a
 broken measurement as `failed ap-disk-series.service`
@@ -19,10 +25,12 @@ broken measurement as `failed ap-disk-series.service`
 import argparse
 import datetime as dt
 import json
+import math
 import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 DEFAULT_OUTPUT = "/var/lib/agent-platform/measure/disk.jsonl"
@@ -32,10 +40,18 @@ DEFAULT_ROOTS = (
     "/root/.claude",
     "/var/lib/agent-platform",
     "/var/lib/ontology-platform",
-    "/tmp/claude-0",
+    "/tmp",
+    "/root/.cache",
+    "/root/.local",
+    "/root/.agy-accounts",
+    "/root/.bun",
+    "/opt",
+    "/var/log",
+    "/var/cache",
 )
 DEFAULT_TOP = 5
-DEFAULT_DU_TIMEOUT = 60
+DEFAULT_DU_TIMEOUT = 900
+DEFAULT_TOTAL_TIMEOUT = 3000
 DEFAULT_DF_TIMEOUT = 15
 
 
@@ -138,6 +154,10 @@ def measure_root(root: str, timeout_seconds: int) -> tuple[dict, list[tuple[str,
     if not os.path.isdir(root):
         return {"status": "absent", "bytes": 0}, [], None
 
+    if timeout_seconds < 1:
+        # Nothing is left of the total bound; GNU `timeout 0` would disable the bound, so no du runs.
+        return {"status": "timeout", "bytes": None}, [], "timeout"
+
     try:
         cmd = build_du_command(root, timeout_seconds)
     except FileNotFoundError:
@@ -215,7 +235,7 @@ def main(argv: list[str] | None = None) -> int:
         "--root",
         action="append",
         dest="roots",
-        help="Directory root to scan with du -x (repeatable; defaults to the five platform roots).",
+        help="Directory root to scan with du -x (repeatable; defaults to the platform roots).",
     )
     parser.add_argument(
         "--top",
@@ -230,6 +250,12 @@ def main(argv: list[str] | None = None) -> int:
         help=f"Per-root du timeout in seconds (default: {DEFAULT_DU_TIMEOUT})",
     )
     parser.add_argument(
+        "--total-timeout",
+        type=int,
+        default=DEFAULT_TOTAL_TIMEOUT,
+        help=f"Total du timeout in seconds over all roots (default: {DEFAULT_TOTAL_TIMEOUT})",
+    )
+    parser.add_argument(
         "--df-timeout",
         type=int,
         default=DEFAULT_DF_TIMEOUT,
@@ -242,8 +268,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    if args.top < 1 or args.timeout < 1 or args.df_timeout < 1:
-        print("refuse: --top, --timeout, and --df-timeout must be >= 1", file=sys.stderr)
+    if args.top < 1 or args.timeout < 1 or args.total_timeout < 1 or args.df_timeout < 1:
+        print(
+            "refuse: --top, --timeout, --total-timeout, and --df-timeout must be >= 1",
+            file=sys.stderr,
+        )
         return 2
 
     roots = args.roots if args.roots else list(DEFAULT_ROOTS)
@@ -255,8 +284,10 @@ def main(argv: list[str] | None = None) -> int:
 
     root_summaries: dict[str, dict] = {}
     all_children: list[tuple[str, int]] = []
+    deadline = time.monotonic() + args.total_timeout
     for root in roots:
-        summary, children, err = measure_root(root, args.timeout)
+        left = math.floor(deadline - time.monotonic())
+        summary, children, err = measure_root(root, min(args.timeout, left))
         children.sort(key=lambda item: (-item[1], item[0]))
         summary["top_dirs"] = [{"path": p, "bytes": b} for p, b in children[: args.top]]
         root_summaries[root] = summary
