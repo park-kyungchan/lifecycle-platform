@@ -73,6 +73,11 @@ def is_embedding_model(model_resource: str) -> bool:
     return "embedding" in model_resource
 
 
+def default_location(model_resource: str) -> str:
+    """The location a model answers on when neither a flag nor the environment names one."""
+    return EMBEDDING_LOCATION if is_embedding_model(model_resource) else GENERATIVE_LOCATION
+
+
 def resolve_submit_location(flag: str | None, model_resource: str) -> str:
     """--location, else VERTEX_BATCH_LOCATION, else by the kind of model."""
     if flag:
@@ -80,7 +85,7 @@ def resolve_submit_location(flag: str | None, model_resource: str) -> str:
     env = env_location()
     if env:
         return env
-    return EMBEDDING_LOCATION if is_embedding_model(model_resource) else GENERATIVE_LOCATION
+    return default_location(model_resource)
 
 
 def job_location_candidates(flag: str | None, job: str) -> list[str]:
@@ -403,6 +408,31 @@ def cmd_collect(args: argparse.Namespace) -> None:
     )
 
 
+def describe_runner() -> dict[str, Any]:
+    """What the runner accepts, from SUPPORTED_MODELS and the location rule `submit` applies.
+    Offline: no token, no network, and no project, bucket or account (rules: R5)."""
+    return {
+        "runner": "ap-batch-vertex",
+        "source": "tool",
+        "read_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "models": [
+            {"name": name, "resource": resource, "default_location": default_location(resource)}
+            for name, resource in SUPPORTED_MODELS.items()
+        ],
+        "location_rule": (
+            "--location, else VERTEX_BATCH_LOCATION, else "
+            f"{GENERATIVE_LOCATION} for a generative model and {EMBEDDING_LOCATION} for an embedding model"
+        ),
+        "auth": "gcloud-adc",
+        "ledger": None,
+        "caps": None,
+    }
+
+
+def cmd_describe(_args: argparse.Namespace) -> None:
+    emit(describe_runner())
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="ap-batch-vertex",
@@ -417,6 +447,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--bucket", default=DEFAULT_BUCKET)
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    pd = sub.add_parser("describe", help="Print what this runner accepts as one JSON object (offline)")
+    pd.set_defaults(func=cmd_describe)
 
     pi = sub.add_parser("init-bucket", help="Ensure private GCS staging bucket (7-day TTL)")
     pi.set_defaults(func=cmd_init_bucket)
