@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """CLI-agnostic Google Cloud Vertex AI Batch Prediction runner (50% off).
 
-Supports gemini-3-flash-preview (multimodal/text + Gemini 3 context caching stacking)
-and gemini-embedding-001 (bulk corpus semantic embeddings) via gcloud ADC and a
-private GCS staging bucket with 7-day auto-cleanup TTL. Zero API keys stored.
+Supports the Gemini generative models (gemini-3-flash-preview, gemini-4-neon,
+gemini-4-carbon) and gemini-embedding-001 (bulk corpus semantic embeddings) via
+gcloud ADC and a private GCS staging bucket with 7-day auto-cleanup TTL. Zero API
+keys stored. Rules: specs/ap/batch-runners.md.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -22,13 +24,20 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_PROJECT = os.environ.get("VERTEX_PROJECT", "project-7a7ef156-6ea9-43dd-a46")
-DEFAULT_LOCATION = os.environ.get("VERTEX_BATCH_LOCATION", "us-central1")
+GENERATIVE_LOCATION = "global"
+EMBEDDING_LOCATION = "us-central1"
+JOB_NAME_RE = re.compile(r"^/?projects/[^/]+/locations/([^/]+)/batchPredictionJobs/[^/]+$")
 DEFAULT_BUCKET = os.environ.get("VERTEX_BATCH_BUCKET", "ap-vertex-batch-7a7ef156")
 
 SUPPORTED_MODELS = {
     "gemini-3-flash-preview": "publishers/google/models/gemini-3-flash-preview",
     "gemini-embedding-001": "publishers/google/models/gemini-embedding-001",
+    "gemini-4-neon": "publishers/google/models/gemini-4-neon",
+    "gemini-4-carbon": "publishers/google/models/gemini-4-carbon",
 }
+
+ACADEMY_PREFIXES = ("edu-", "education-", "academy-")
+PII_PATH_PARTS = ("consultations", "students", "student-records")
 
 
 def emit(obj: dict[str, Any], exit_code: int = 0) -> None:
@@ -41,6 +50,51 @@ def fail(code: str, detail: str = "", exit_code: int = 2) -> None:
     if detail:
         out["detail"] = detail
     emit(out, exit_code)
+
+
+def is_academy_or_pii_path(raw_path: str) -> bool:
+    for candidate in (Path(raw_path), Path(raw_path).resolve()):
+        parts = [p.lower() for p in candidate.parts]
+        for idx, part in enumerate(parts):
+            if part.startswith(ACADEMY_PREFIXES):
+                return True
+            if part in PII_PATH_PARTS:
+                return True
+            if part == "evals" and idx + 1 < len(parts) and parts[idx + 1] == "lesson":
+                return True
+    return False
+
+
+def env_location() -> str:
+    return os.environ.get("VERTEX_BATCH_LOCATION", "").strip()
+
+
+def is_embedding_model(model_resource: str) -> bool:
+    return "embedding" in model_resource
+
+
+def resolve_submit_location(flag: str | None, model_resource: str) -> str:
+    """--location, else VERTEX_BATCH_LOCATION, else by the kind of model."""
+    if flag:
+        return flag
+    env = env_location()
+    if env:
+        return env
+    return EMBEDDING_LOCATION if is_embedding_model(model_resource) else GENERATIVE_LOCATION
+
+
+def job_location_candidates(flag: str | None, job: str) -> list[str]:
+    """Locations to read a job on: its own name's, else --location, else the environment's,
+    else global and then us-central1 (an embedding job lives there)."""
+    named = JOB_NAME_RE.match(job)
+    if named:
+        return [named.group(1)]
+    if flag:
+        return [flag]
+    env = env_location()
+    if env:
+        return [env]
+    return [GENERATIVE_LOCATION, EMBEDDING_LOCATION]
 
 
 def adc_token() -> str:
@@ -187,13 +241,17 @@ def validate_jsonl(path: Path) -> int:
 
 
 def cmd_init_bucket(args: argparse.Namespace) -> None:
+    location = args.location or env_location() or EMBEDDING_LOCATION
     token = adc_token()
-    info = ensure_bucket(token, args.project, args.bucket, args.location)
+    info = ensure_bucket(token, args.project, args.bucket, location)
     emit({"status": "ok", **info})
 
 
 def cmd_submit(args: argparse.Namespace) -> None:
+    if is_academy_or_pii_path(args.requests):
+        fail("academy_path", "refusing Academy/PII path for Vertex batch")
     model_res = resolve_model_resource(args.model)
+    location = resolve_submit_location(args.location, model_res)
     req_path = Path(args.requests)
     count = validate_jsonl(req_path)
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -210,14 +268,14 @@ def cmd_submit(args: argparse.Namespace) -> None:
                 "dry_run": True,
                 "discount": "50% off Vertex AI Batch Prediction",
                 "project": args.project,
-                "location": args.location,
+                "location": location,
                 "requests": count,
                 "payload": payload,
             }
         )
 
     token = adc_token()
-    ensure_bucket(token, args.project, args.bucket, args.location)
+    ensure_bucket(token, args.project, args.bucket, location)
 
     upload_url = (
         f"https://storage.googleapis.com/upload/storage/v1/b/{urllib.parse.quote(args.bucket)}/o"
@@ -234,8 +292,8 @@ def cmd_submit(args: argparse.Namespace) -> None:
     if code not in (200, 201):
         fail("gcs_upload_failed", f"HTTP {code}: {raw.decode('utf-8', 'replace')}", exit_code=3)
 
-    ep = vertex_endpoint(args.location)
-    job_url = f"{ep}/projects/{args.project}/locations/{args.location}/batchPredictionJobs"
+    ep = vertex_endpoint(location)
+    job_url = f"{ep}/projects/{args.project}/locations/{location}/batchPredictionJobs"
     code, raw = http_json("POST", job_url, token, args.project, body=payload)
     if code not in (200, 201):
         fail("vertex_batch_submit_failed", f"HTTP {code}: {raw.decode('utf-8', 'replace')}", exit_code=3)
@@ -252,11 +310,20 @@ def cmd_submit(args: argparse.Namespace) -> None:
     )
 
 
+def locate_job(args: argparse.Namespace, token: str) -> tuple[str, int, bytes]:
+    """Read the job on the first candidate location that knows it (HTTP 404 moves on)."""
+    code, raw, url = 0, b"", ""
+    for location in job_location_candidates(args.location, args.job):
+        url = f"{vertex_endpoint(location)}/{args.job.lstrip('/')}"
+        code, raw = http_json("GET", url, token, args.project)
+        if code != 404:
+            break
+    return url, code, raw
+
+
 def cmd_status(args: argparse.Namespace) -> None:
     token = adc_token()
-    ep = vertex_endpoint(args.location)
-    url = f"{ep}/{args.job.lstrip('/')}"
-    code, raw = http_json("GET", url, token, args.project)
+    _, code, raw = locate_job(args, token)
     if code != 200:
         fail("vertex_batch_status_failed", f"HTTP {code}: {raw.decode('utf-8', 'replace')}", exit_code=3)
     job = json.loads(raw.decode("utf-8"))
@@ -274,10 +341,8 @@ def cmd_status(args: argparse.Namespace) -> None:
 
 def cmd_collect(args: argparse.Namespace) -> None:
     token = adc_token()
-    ep = vertex_endpoint(args.location)
-    url = f"{ep}/{args.job.lstrip('/')}"
+    url, code, raw = locate_job(args, token)
     while True:
-        code, raw = http_json("GET", url, token, args.project)
         if code != 200:
             fail("vertex_batch_status_failed", f"HTTP {code}: {raw.decode('utf-8', 'replace')}", exit_code=3)
         job = json.loads(raw.decode("utf-8"))
@@ -289,6 +354,7 @@ def cmd_collect(args: argparse.Namespace) -> None:
         if not args.wait:
             emit({"status": "pending", "job_name": job.get("name"), "state": state})
         time.sleep(max(10, args.poll_seconds))
+        code, raw = http_json("GET", url, token, args.project)
 
     out_dir_uri = job.get("outputInfo", {}).get("gcsOutputDirectory", "")
     if not out_dir_uri.startswith("gs://"):
@@ -338,9 +404,17 @@ def cmd_collect(args: argparse.Namespace) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="ap-batch-vertex")
+    p = argparse.ArgumentParser(
+        prog="ap-batch-vertex",
+        epilog="short model names: " + ", ".join(SUPPORTED_MODELS),
+    )
     p.add_argument("--project", default=DEFAULT_PROJECT)
-    p.add_argument("--location", default=DEFAULT_LOCATION)
+    p.add_argument(
+        "--location",
+        default=None,
+        help="Vertex location; default: VERTEX_BATCH_LOCATION, else global for a generative model "
+        "and us-central1 for an embedding model",
+    )
     p.add_argument("--bucket", default=DEFAULT_BUCKET)
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -348,7 +422,7 @@ def build_parser() -> argparse.ArgumentParser:
     pi.set_defaults(func=cmd_init_bucket)
 
     ps = sub.add_parser("submit", help="Upload JSONL to GCS and start half-price Vertex Batch Job")
-    ps.add_argument("--model", required=True, help="gemini-3-flash-preview | gemini-embedding-001")
+    ps.add_argument("--model", required=True, help=" | ".join(SUPPORTED_MODELS) + " | publishers/<...>")
     ps.add_argument("--requests", required=True, help="Path to Vertex JSONL requests file")
     ps.add_argument("--display-name", default="")
     ps.add_argument("--dry-run", action="store_true")
