@@ -675,8 +675,10 @@ def manifest_rows(state, rec):
         rows = [json.loads(line) for line in manifest.decode().splitlines()]
     except ValueError:
         return None
-    ok = all(isinstance(r, dict) and isinstance(r.get("path"), str) and r["path"] and isinstance(r.get("size"), int)
-             and isinstance(r.get("mtime_ns"), int) and isinstance(r.get("sha256"), str) for r in rows)
+    def whole(v):
+        return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+    ok = all(isinstance(r, dict) and isinstance(r.get("path"), str) and r["path"] and whole(r.get("size"))
+             and whole(r.get("mtime_ns")) and isinstance(r.get("sha256"), str) for r in rows)
     return rows if ok else None
 
 

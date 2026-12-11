@@ -712,7 +712,7 @@ open(out, "wb").write(b"\x85FAKEPGP " + digest.encode() + b"\n" + plain.translat
   cp -- "$t/rest.obj" "$obj"
   { [ "$got" = " dotdot:3:member_unsafe:0 absolute:3:member_unsafe:0 link:3:member_unsafe:0 fifo:3:member_unsafe:0 differ:3:restore_mismatch:1" ] \
     && [ ! -e "$t/escape.txt" ] && [ ! -e "$t/p/escape.txt" ] && [ ! -e "$obj.abs" ] && [ "$(lines)" = "$lines_before" ] && homes_gone; } \
-    && ok "restore: a member with ..,  an absolute path, a link or a FIFO is member_unsafe (exit 3, not written, nothing after it); a SHA-256 that differs restore_mismatch; the record unchanged" || bad "unsafe:$got"
+    && ok "restore: a member with .., an absolute path, a link or a FIFO is member_unsafe (exit 3, not written, nothing after it); a SHA-256 that differs restore_mismatch; the record unchanged" || bad "unsafe:$got"
 }
 
 # spec: specs/ap/archive.md#R21
