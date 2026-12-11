@@ -2,7 +2,9 @@
 
 Design Lead: Fable, session 6c6bcf42, 2026-12-11, named by request act-rq-64be95bd. Intent `unit-pipeline-trust`,
 drafted on 2026-12-11 and confirmed by request act-rq-c249cf7c (11:37Z). Entry mode: design_first. Tier: High (guarded
-paths of `ap`, one schema function, policy). Revision 1: not yet attacked. Execution is a later wave of an Opus Lead in
+paths of `ap`, the schema, policy). Revision 2, after one adversarial evaluation by a reviewer of another model family
+(gemini-4-carbon-high, verdict unsound: 6 blocking, 1 major and 1 minor finding on this intent; section 8 answers
+each, and every finding acted on was first verified in the code). Execution is a later wave of an Opus Lead in
 a session of its own (request act-rq-e9457fa6). Corpus pinned by `ci/corpus-pin.txt`. Palantir's documentation decides
 method; a talk says what a team did and decides nothing. (inferred) marks the design Lead's reasoning, (estimate) a
 number not yet measured. The second wave of the merge train is not designed again here: it follows
@@ -58,10 +60,33 @@ Preflight and checks:
   run (`drive.rs` line 1111) and `unknown_trunk` at the merge (`crates/ap/src/merge.rs` line 108).
 - M12. `sql_write_set_overlap` compares units by state only; it does not read the status of their intents
   (`ontology/work.schema.json`). At 11:02Z all 5 of its rows named a unit of a retired intent.
-- M13. A check that cannot run is a declared skip (`specs/ap/check.md` R22, R32). On this host the citation check
+- M13. A check that cannot run is a declared skip, and a head that changes a path a skip row covers is guarded, so
+  the Lead runs what it owes before the approval (`specs/ap/unit-run.md` R49; `specs/ap/check.md` R22, R32). On this
+  host the citation check
   runs: 135 citations in 43 files at 11:46Z, the corpus is a Git checkout that holds the pin. It skips where the
   corpus is absent, with the row `citations-corpus` owed to this host. Whether the owed row ran for a given head is
   not shown on the unit: unmeasured.
+
+What the evaluation found in the code (each verified on 2026-12-11 at 12:18Z):
+
+- M15. The store itself asks the page look: the action `ready_unit` of `ontology/work.schema.json` carries the
+  criterion `page_not_reviewed` for every unit of class contract or effect. A change of `ap` alone cannot lift it.
+- M16. `ap check` refuses a directory whose remote `origin` is no GitHub address (`crates/ap/src/check.rs` line
+  678, `origin_not_github`), and the throwaway copy `ready` makes removes `origin`
+  (`crates/ap/src/unit/object.rs` lines 1863 to 1869).
+- M17. A unit run acts with the role `dispatch` (`specs/ap/unit-run.md` R1), which the schema grants
+  `open_finding` and neither `see_finding_again` nor `reopen_finding`.
+- M18. The risk tier is not safe to lean on. Three of its four High kinds (`engine`, `security`, `deploy`) are no
+  value of `unit_kind`; a change of at most 300 lines under `specs/` is Low; the classifier itself, the secret scan,
+  `ready`, the review, the merge, the gate and the policy reader are not in the policy's guarded patterns, and the
+  policy lets the verifier approve an unguarded contract unit. Reach of a look asked of High units only, over the
+  239 merged units with a look: with today's patterns 67 units and 183 of 664 looks are not High; with the patterns
+  widened by `specs/**`, `crates/ap/src/unit/**` and the five control files, 12 units and 36 looks (5.4%).
+- M19. `specs/ap/unit-run.md` R3 lists the members of the policy's `units` as a closed set: a new member is
+  `policy_invalid` until R3 names it.
+- M20. Where looks could fall, estimated from the window: 149 of the 664 page looks are a fourth or later look of
+  their unit (0.62 a unit); the largest quarter of pages would save 0.18 a unit at the second quarter's rate; six
+  intents account for 189 of 340 plan looks, one of them for 73.
 
 The merge train's first wave (2026-12-10, 21 merges, from the criteria of cicd-merge-lifecycle):
 
@@ -81,7 +106,8 @@ User decisions:
   (act-rq-c249cf7c). U5. Design and first pages by the Fable Lead, an adversarial evaluation by another model
   family, execution by an Opus Lead (act-rq-e9457fa6).
 
-Departures: criterion 3 was written with the baseline "the citation check passes unchecked on this host"; M13
+Departures: design, plan and first pages are the Fable Lead's and the first real runs are the execution Lead's
+(U5). Criterion 3 was written with the baseline "the citation check passes unchecked on this host"; M13
 corrects it for this host. Criterion 1 speaks of the unit's own diff; M2 shows a third place a cause can lie, the
 page, and section 2.1 counts it apart.
 
@@ -89,7 +115,7 @@ page, and section 2.1 counts it apart.
 
 First user: the Lead of the next execution wave on lifecycle-platform. The real run that proves use: that wave's
 `ap status --indicators` and `ont fn flow`, read against M1 and M5, after the units of wave 1 are installed and
-the policy's switch of 2.2 is on. The Academy Leads follow when academy-platform merges through the train.
+`units.check_rerun` is 1. The Academy Leads follow when academy-platform merges through the train.
 
 ## 2. Decision
 
@@ -97,116 +123,154 @@ Trust in a unit comes from what can be verified about it, and what is determinis
 hands: the talk on the Agent Stack names trust as the bottleneck and puts logic that must happen before the agent
 runs into configuration, not into the prompt (palantir/talks/devcon7/devcon7-02-ZZEv9ZwtVXw.md:67 and :99-103, a
 talk). The documentation says the same of the record: typed context items and a session's event history are what
-make an agent's work inspectable (palantir/docs/foundry/aip/agent-stack.md:19-21). Here that means three moves.
+make an agent's work inspectable (palantir/docs/foundry/aip/agent-stack.md:19-21). A static check does not replace
+a review of meaning; this design removes no review (section 2.7).
 
 2.1 Every stop says where its cause lies. A stop gets a member `scope` in its detail: `diff`, `page`, `base`,
-`flaky` or `platform`, set by the run from evidence, never by an agent's judgement.
+`flaky` or `platform`, set by the run from evidence, never by an agent's judgement. Criterion 1 counts every scope
+but `diff`: a page that cannot hold wakes the Lead as a flaky test does, so `page` is in the count and is also
+shown apart.
 
-- A failed local check is run once more on the same head. It passes: the scope is `flaky`, a finding
-  `flaky-check` for that repository and those failing test names is opened or seen again, and the unit goes on
-  (U2). It fails again: the check is run on the base. It fails there too: the unit stops `base_check_failed`, scope
-  `base`, with a finding on the trunk, and no repair is counted. It passes there: `check_failed`, scope `diff`.
+- A failed local check is run once more on the same head. When the first output holds lines that end `FAILED` and
+  the rerun passes, the scope is `flaky`: the run opens the finding `flaky-check-<12 hex>-<unit>` (the hash of the
+  repository's name and those lines, sorted, with temporary paths and numbers of time removed) and the unit goes on
+  (U2); the verifier's text names the tests that failed once. The key holds the unit, so the run needs
+  `open_finding` alone (M17): a key that exists already is the second quarantine of the same tests on the same
+  unit, and stops it `check_failed`, scope `flaky`. A first output without such lines is never quarantined.
+- When the rerun fails, the check is run on the base, in a throwaway copy made as `ready` makes one but with
+  `origin` kept at the repository's address (M16); nothing is fetched or pushed from it. It fails there: the unit
+  stops `base_check_failed`, scope `base`, no repair is counted, and the finding
+  `base-check-failed-<12 hex of the repository and the base commit>` is opened once (a key that exists is left).
+  It passes there: `check_failed`, scope `diff`.
 - An implementer that cannot hold a rule of its page ends with a first line `Stop: page_cannot_hold: <point>`; the
-  run stops the unit `page_cannot_hold`, scope `page`, with that point, instead of `no_pull_request`.
-- The other causes get their scope from a fixed table (for example `cited_requirement_changed`, `stage_refused`,
+  run stops the unit `page_cannot_hold`, scope `page`, instead of `no_pull_request`.
+- The other causes take their scope from a fixed table (`cited_requirement_changed`, `stage_refused`,
   `head_not_seen`, `fetch_failed`, `push_failed`: `platform`; `acceptance_failed`, `secret_in_diff`: `diff`).
 
-Criterion 1 is then read as the stops of scope `base`, `flaky` and `platform` over merged units, and the stops
-of scope `page` are shown beside it.
-
-2.2 A document look is asked where it adds trust. `ready` asks an accepting page look only of a unit whose risk
-tier is High by `risk::classify`; a Medium or Low unit of class `contract` goes to its run without one and keeps
-its packet review, its acceptance checks and the policy's sample. The switch is a member of the policy,
-`units.looks`: `all` (today's rule, the default) or `high`. A unit of a repository the policy lists as public is
-High whatever its paths (section 6, point 1).
+2.2 The cap of looks holds, for pages and for plans. A fourth look of one subject needs, beside `again`, a plan
+digest that changed since the third look or the key of a user's request routed to the unit's intent; else
+`review_round_cap`. By M20 this is the largest measured lever: 0.62 page looks a unit and more than half of the plan
+looks lie past the third round. A subject stopped by the cap goes back to design, as the Lead's instructions say.
 
 2.3 A page that is too large is split before it is reviewed. `add` and `amend` refuse `page_over_budget` when the
-contract fields pass 6,000 bytes, the acceptance checks pass 6 or the estimate passes 600 lines; the refusal names
-the member. The numbers are M6's second boundary and the size rule the Lead's instructions already state.
+contract fields pass 6,000 bytes, the acceptance checks pass 6 or the estimate passes 600 lines.
 
-2.4 The cap holds. A fourth look of one subject needs, beside `again`, either a plan digest that changed since the
-third look or the key of a user's request routed to the unit's intent; else `review_round_cap`.
-
-2.5 Bookkeeping does not ask for a look (U2). An amendment that changes only `depends_on` keeps the stored plan
+2.4 Bookkeeping does not ask for a look (U2). An amendment that changes only `depends_on` keeps the stored plan
 digest; a requirement's wording is compared without its `Tests:` sentence.
 
-2.6 `ready` refuses what the run would refuse: a tier whose runtime and model the policy's `accounts` do not
+2.5 `ready` refuses what the run would refuse: a tier whose runtime and model the policy's `accounts` do not
 map (`account_not_mapped`), a repository without a declared trunk (`unknown_trunk`), and a write set that meets
 that of an open unit of another open intent (`write_set_overlap`, passed only with a member that names the reason).
 `sql_write_set_overlap` reads open intents only: a change of the schema's function text, proposed in the form of the
 skill ontology-engineering.
 
-2.7 The eight criteria carried from cicd-merge-lifecycle keep their design. Its units not yet built are added by
+2.6 A check that cannot check (criterion 3). The declared skip and the guarded head of M13 are the mechanism, and
+they exist. What is missing is the proof on the unit: one later unit makes `ap status <unit>` show the skip rows a
+head owed and where each ran, and adds the test that a head owing the row `citations-corpus` is not approved before
+that row ran on its host.
+
+2.7 Not built: a look asked of High units only. Revision 1 proposed it; the evaluation showed that the store asks
+the look itself (M15), that the tier misses the paths that decide trust (M18), and that once those paths are
+guarded the rule frees 5.4% of the looks. The repair of the tier stays a unit of its own, because the page writer's
+dispatch reads it: valid kinds only, and the control paths of M18 guarded in the tracked policy
+(`host/etc/agent-platform/policy.json`), which also puts those units under the Lead's approval.
+
+2.8 The eight criteria carried from cicd-merge-lifecycle keep their design. Its units not yet built are added by
 the execution Lead from that record: the other two repositories on the train, re-levels made by the train and not
 by the unit's branch, one wait a merge, the install bound, hosted checks cancelled on a superseded head, no bypass.
 
-Rejected: no page look for any unit (174 guarded units changed `ap`'s own run, deliver and check paths); a model
-that lints pages (a bottlenecked workflow is not repaired with itself); more slots (U1); counting `no_pull_request`
-as outside the diff (M2).
+Rejected: no page look for any unit; a look by tier (2.7); a model that lints pages (a bottlenecked workflow is not
+repaired with itself); more slots (U1); leaving `page_cannot_hold` out of criterion 1's count; quarantining a
+failure whose failing tests cannot be named.
 
-Non-goals: where author stages run (pc-first-placement); rules that wake a Lead (lead-event-driven-ops); policy
-approval of contract units (section 6).
+Non-goals: where author stages run (pc-first-placement); rules that wake a Lead (lead-event-driven-ops).
 
-Ontology: two decisions change. "Make a unit ready": its logic gains the tier, the budget and the preflight; its
-data and security stay. "Stop a unit": its data gains the scope. One schema change, the function of 2.6.
+Ontology: "stop a unit" gains data (the scope) and uses an action the run's role already has. "Make a unit ready"
+gains logic in later units (the budget, the preflight). Schema changes: the function text of 2.5, and none in wave 1.
 
 ## 3. Invariants, each with its check
 
 - I1. Every stop of a unit run holds exactly one `scope` of the five. Check: a test a cause of the table, and a
   test that an unknown cause is `platform`.
-- I2. A unit is never stopped `check_failed` with scope `diff` unless the same check passed on its base. Check:
-  three tests of the fake system: rerun passes; rerun and base fail; rerun fails and base passes.
-- I3. With `units.looks` `all`, or absent, `ready` behaves as today, byte for byte in its answers. Check: the
-  existing tests of `page_not_reviewed` pass unchanged.
-- I4. With `units.looks` `high`, a High unit without an accepting look is still refused `page_not_reviewed`.
-  Check: one test a High rule (kind, class effect, guarded pattern, public repository).
-- I5. Packet review is never skipped by any rule of this design. Check: the run's tests of the verifier round and of
-  the merge clearance pass unchanged.
-- I6. A quarantine is visible: each `flaky` scope has its finding. Check: the test of the rerun reads the applied
-  action.
+- I2. A unit is never stopped `check_failed` with scope `diff` unless the same check passed on its base, and never
+  `base_check_failed` unless `ap check` ran on the base copy and failed there. Check: three tests of the fake
+  system, and one test that calls the real `check::worktree` on a copy made by the new function (it must find the
+  repository, M16).
+- I3. With `units.check_rerun` absent or 0, a failed local check stops as today. Check: the existing tests of R17
+  pass unchanged.
+- I4. A quarantine is visible and bounded: one finding a unit and a set of tests; the second stops the unit; an
+  output without named tests is never quarantined. Check: one test each, reading the applied action.
+- I5. No rule of this design skips a review: page looks, plan looks, packet reviews and the Lead's approval of a
+  guarded head stay where they are. Check: the tests of `ready`, of the verifier round and of the merge clearance
+  pass unchanged.
+- I6. The run applies no action its role lacks. Check: the tests run against the roles of the tracked schema, and a
+  test fails if the run applies `see_finding_again`.
 
-Crash walk of 2.1. Killed during the rerun: the run's resume finds no passed check for the head and runs the local
-check again (the same code path as today). Killed after the finding and before the unit goes on: the finding is
-opened by its key, so a second apply is `see_finding_again`. Killed during the base check: the resume repeats it.
+Crash walk of 2.1. Killed during the rerun: the resume finds no passed check for the head and runs the local check
+again. Killed after the finding and before the unit goes on: the resume's rerun passes or fails anew; if it fails
+with the same tests the key exists and the unit stops `flaky`, which the Lead reads as one flake and one crash.
+Killed during the base check: the resume repeats it and removes the earlier copy by its name.
 
 ## 4. Pull requests in order
 
-Wave 1 (pages written; lifecycle-platform):
+Wave 1 (pages written; lifecycle-platform), in this order, one after the other:
 
-1. `upt-rules-spec`: draft requirements for 2.1 (check rerun, base check, scope), 2.2 and 2.3 in
-   `specs/ap/unit-run.md`, `specs/ap/unit.md` and `specs/ap/policy.md`; about 60 lines. Makes the rules citable.
-2. `upt-tier-looks`: 2.2 in `ready`, with the policy member and its reader; about 200 lines.
-3. `upt-check-rerun`: 2.1 for the local check in the unit run; about 350 lines (guarded path: the Lead approves).
+1. `upt-rules-spec`: draft requirements for 2.1's check rerun, base check and scope, the policy member
+   `units.check_rerun` as a requirement of its own, and R3's list of members; about 60 lines.
+2. `upt-check-rerun`: 2.1 for the local check in the unit run; about 380 lines (guarded path: the Lead approves).
 
-Then, objectives only, added by the execution Lead with their pages: `upt-stop-scope` (the typed
-`page_cannot_hold`, the table, the scope in `ap status --indicators`), `upt-page-budget` (2.3),
-`upt-again-cap` (2.4), `upt-bookkeeping` (2.5), `upt-ready-preflight` and `upt-overlap-open-intents` (2.6), and the
-train's units of 2.7. Order: the measure (`upt-stop-scope`) before the next wave is judged against criterion 1.
+Then, objectives only, added by the execution Lead with their pages, each after the one before it has merged where
+they share a file: `upt-stop-scope` (the typed `page_cannot_hold`, the table, the scope in
+`ap status --indicators`; the measure of criterion 1), `upt-again-cap` (2.2), `upt-page-budget` (2.3),
+`upt-bookkeeping` (2.4), `upt-ready-preflight` and `upt-overlap-open-intents` (2.5), `upt-skip-proof` (2.6),
+`upt-tier-repair` (2.7), and the train's units of 2.8.
 
 ## 5. Undo
 
-`units.looks` back to `all` restores today's looks without a deploy. The rerun has a policy member too
-(`units.check_rerun`, 1 or 0). Each pull request reverts alone. The schema function of 2.6 is undone by the next
-schema version with the old text; no object changes with it.
+The rerun has a policy member (`units.check_rerun`, 1 or 0); 0 restores today's stop without a deploy. Each pull
+request reverts alone. A finding opened by a quarantine is dismissed by the Lead.
 
 ## 6. Open points only the user can decide
 
-1. Units of a public repository, or of an intent that carries private data: High whatever their paths, so that they
-   keep their page look and wait for the Lead's approval? Default: yes (the question of SEED B14, with the measure
-   that 38 of 55 policy-approved contract units of the window were in a public repository).
-2. The day `units.looks` turns to `high`. Default: after `upt-stop-scope` shows one wave's baseline of scopes.
-3. The budget's numbers (6,000 bytes, 6 checks, 600 lines). Default: as written.
+1. Criterion 2's target. The measured levers (2.2, 2.3, 2.4) are estimated to bring document looks from 3.91 to
+   about 2.4 a merged unit, not to 1.5, and most blocking lines of a look are contradictions of meaning that no
+   check of form removes (M7). Default: keep 1.5 as the target, judge the first wave against 2.4, and decide after
+   it whether pages should carry fewer decisions (a change of how pages are written).
+2. The control paths of M18 into the guarded patterns of the tracked policy. It puts every unit that changes the
+   rules of review under a page look and the Lead's approval. Default: yes, as unit `upt-tier-repair`.
+3. Units of a public repository whose intent carries private data: the Lead's approval instead of the policy's
+   (SEED B14; 38 of 55 policy-approved contract units of the window were in a public repository). Default: yes.
 
 ## 7. Least sure of
 
-- Whether fewer looks move defects into the run: the guardrail is the first packet verdict (0.883 accept today) and
-  the stops of scope `diff` and `page`; if either worsens over a wave, the switch goes back.
+- Whether a rerun that passes means a flaky test: a failure caused by the diff that depends on load is let through
+  once. The finding names the tests, the verifier is told, and the second time stops the unit; that is a bound, not
+  a proof.
+- `ap check` on a copy with shared objects, on the PC: the copy is pushed to the check host as a worktree is, and
+  that path is tried only by the real run. The first base check of the wave is read by the Lead.
 - The cost of the rerun and the base check: a full check takes 441 s at the median on the PC, so a real failure
   costs up to two more checks before it stops (estimate: 31 local failures in 14 days, at most 7.6 more hours).
-- Whether a rerun that passes always means a flaky test: a failure that depends on load and is caused by the diff
-  would be quarantined. The finding names the tests, and a second quarantine of the same tests on the same unit
-  stops it.
-- The reach of 2.2: by M8 only 55 of 229 contract units were not guarded, so 2.2 alone removes about 0.6 looks a
-  merged unit (estimate); the target of 1.5 needs 2.3, 2.4 and 2.5 as well, and their effect is unmeasured.
 - Whether implementers of every runtime keep the first-line form of 2.1; a stage that does not is counted
   `no_pull_request`, scope `platform`, as today.
+- Whether the cap (2.2) lowers work or moves it: a subject that stops at three looks costs a redesign.
+
+## 8. The evaluation of revision 1 and what changed
+
+Reviewer: gemini-4-carbon-high through `ap run`, 2026-12-11, with a rubric it derived from the corpus; verdict
+unsound. Its report is kept with the host's review reports as `fable-e2e-carbon-20261211.md`.
+
+- Blocking, the store asks the page look (M15): verified. The look by tier is withdrawn (2.7).
+- Blocking, the base copy has no `origin` (M16): verified. The copy keeps `origin`; I2 gains a test on the real
+  code.
+- Blocking, the run's role cannot see a finding again (M17): verified. The key holds the unit; `open_finding` alone.
+- Blocking, the tier is unsafe and a rule for public repositories would make it empty (M18): verified by the reach
+  measured here. Withdrawn with 2.7; the tier's repair is its own unit and an open point.
+- Blocking, the two code units of wave 1 shared five files and one draft requirement (M19): verified. One code
+  unit remains in wave 1 and the order is serial.
+- Blocking, the quarantine: partly taken. Named tests only, a normalised key, the verifier told, the second time
+  stops. The rule that a passing rerun lets the unit go on is the user's (U2) and stays.
+- Major, criterion 1 counted without `page`, and criterion 3 without a unit: taken (2.1, 2.6). The targets of
+  criterion 2: an open point (section 6).
+- Minor, line ranges of the pages: corrected on the pages.
+- Not taken: four "wrong facts" the report quoted from this record do not stand in it (timers of a README, counts of
+  schema types, files of `host/`, a line range of the review code); they were checked against revision 1's text.

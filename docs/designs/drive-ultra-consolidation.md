@@ -2,7 +2,9 @@
 
 Design Lead: Fable, session 6c6bcf42, 2026-12-11, named by request act-rq-d2464b0e. Intent
 `drive-ultra-consolidation`, amended on 2026-12-11 and confirmed by request act-rq-bc947e5f (11:37Z). Entry mode:
-design_first. Tier: High (deploy, deletion of host data). Revision 1: not yet attacked. Execution is a later wave of an
+design_first. Tier: High (deploy, deletion of host data). Revision 2, after one adversarial evaluation by a reviewer of
+another model family (gemini-4-carbon-high, verdict unsound: 5 blocking, 1 major and 1 minor finding on this intent;
+section 8 answers each, and every finding acted on was first verified in the code). Execution is a later wave of an
 Opus Lead in a session of its own (request act-rq-e9457fa6). Corpus pinned by `ci/corpus-pin.txt`. Palantir's
 documentation decides method; a talk says what a team did and decides nothing. A statement marked (inferred) is the
 design Lead's reasoning; (estimate) is a number not yet measured. This record names no person, account or private
@@ -18,9 +20,10 @@ Measures:
   finds 5.13 GiB of files written in the last 24 hours; the largest part is the store directory with its hourly
   backups (1.26 GiB).
 - F2. Local bytes by class (walk at 11:33Z, GiB): task directories under `/root/workspace/work` with no open intent
-  21.70 in 68 directories, of which 12.89 in 41 directories untouched for over 7 days; session records older than 14
-  days 6.85 (`/root/.claude/projects` 4.55 in 9,334 files, `/root/.claude/homes` 2.30 in 96,599 files of 1,388 stage
-  homes); unit directories of ended units 1.42; evals older than 14 days 1.02; reviews older than 14 days 0.29;
+  21.70 in 68 directories, of which 12.89 in 41 directories untouched for over 7 days; files older than 14 days
+  under the session trees 6.85 by apparent size (`/root/.claude/projects` 4.55 in 9,334 files, `/root/.claude/homes`
+  2.30 in 96,599 files of 1,388 stage homes; 7.07 by allocated blocks, the figure of the intent's note); unit
+  directories of ended units 1.42; evals older than 14 days 1.02; reviews older than 14 days 0.29;
   install binaries older than 7 days 0.42; `/tmp` older than 7 days 1.85.
 - F3. The Drive (`rclone about gdrive-lifecycle:`, 11:30Z): 24.5 GiB used of 20 TiB. It holds
   `vps-store-backup-enc` (78 files, 1.03 GB) and `vps-session-records-enc` (one archive of 2026-12-09, records older
@@ -36,8 +39,10 @@ Mechanisms that exist:
   `/dev/shm`, decrypts the newest store backup, checks it and records one `eval_run` of suite
   `backup-restore-drill`. One run passed on 2026-12-09T02:26:42Z (started by hand). Its timer
   (`OnCalendar=*-*-01 04:00:00 UTC`) has not fired yet.
-- F6. `scripts/ap-disk-series` exits 1 when one `du` passes its bound (`DEFAULT_DU_TIMEOUT` 60 seconds, line 36;
-  the exit, line 287). It ended failed on 2026-12-10 and 2026-12-11 after writing its line; the finding
+- F6. `scripts/ap-disk-series` exits 1 when one `du` passes its bound (`--timeout`, default `DEFAULT_DU_TIMEOUT` 60
+  seconds, line 38; the exit, line 287). Its five roots hold `/tmp/claude-0`, not `/tmp`. Its unit file sets
+  `CPUQuota=15%` and `TimeoutStartSec=360`. It ended failed on 2026-12-10 and 2026-12-11 after writing its line; the
+  finding
   `watch-services-8b21118d661360b3` is open.
 - F7. The unit files of `deploy/` run these scripts from the workspace checkout
   (`/root/workspace/platforms/lifecycle-platform/scripts/...`), not from an installed copy. `ap deliver` installs
@@ -48,6 +53,11 @@ Mechanisms that exist:
   (11:42Z, three small files, output discarded; nothing was uploaded).
 - F10. No code removes a stage home: `rg homes crates/ap/src/run.rs crates/ap/src/run/` finds no remove, prune or
   clean (11:46Z).
+- F11. `ci/test_skips.py` copies `check` into a scratch repository and stands in for three named scripts of
+  `scripts/` (lines 254 to 255): a script test added to `check` must be added there too.
+- F12. A stage home holds more than records: per home the directories `backups`, `cache`, `plugins`, `projects`,
+  `session-env`, `sessions` and `shell-snapshots` (listing of 11:42Z), and a resumed look needs its session's home
+  (`specs/ap/unit-review.md` R8).
 
 User decisions:
 
@@ -62,7 +72,11 @@ User decisions:
 - U7. Design, plan and first pages by the Fable Lead; an adversarial evaluation by another model family; execution
   by an Opus Lead (act-rq-e9457fa6).
 
-Departures: U4 replaces two answers of 2026-12-10 ("machine bulk goes to GCS", "nothing is moved there to fill
+Departures: the first upload and the first prune are host steps of the execution Lead, recorded as findings, and
+not a unit's page as U6 and U7 put it: a unit without a repository whose effect is on the host cannot pass `ready`
+(finding lo-effect-unit-store-check). Wave 1 writes into the existing flat directory `vps-session-records-enc`; the
+four areas of U3 come with the area unit of wave 2, which moves it. U4 replaces two answers of 2026-12-10 ("machine
+bulk goes to GCS", "nothing is moved there to fill
 space"). Criterion "active use" asks that each archive is recorded in the store; wave 1 records it in a host log and
 the store object follows in wave 2 (section 2.5). Criterion "restore points and a drill" was written with the
 baseline "no drill record": F5 corrects it, one drill passed on 2026-12-09.
@@ -76,120 +90,158 @@ least 23 GiB free with the next line of the disk series explaining the day's cha
 
 ## 2. Decision
 
-2.1 One tool, `scripts/ap-archive` (Python 3, standard library only), with three verbs. `plan <class>` reads only and
-prints the files, the bytes and the cutoff. `upload <class>` makes one archive. `prune <id> --owner-word <key>`
-deletes the local files of one verified archive. The classes are a table in the script, one row a class: name,
-roots, the age in days, exclusions and the remote directory. Wave 1 has one row, `session-records` (roots
-`/root/.claude/projects` and `/root/.claude/homes`, 14 days). A new class is a reviewed change of that table.
+2.1 One tool, `scripts/ap-archive` (Python 3, standard library only). Its verbs: `plan <class>` reads the host only
+and prints the sessions, the bytes and the cutoff; `upload <class>` makes one archive; `check-restore <id>` proves
+it can be read back; `prune <id> --owner-word <key>` deletes the local files of one archive; `close <id>` finishes
+a prune that was cut. Every verb but `plan` holds one lock file of the state directory for its whole run, as
+`backup-store.sh` holds its own.
 
-2.2 An upload streams and stages nothing: `tar` of the selected files, `zstd`, `gpg --encrypt --recipient-file` to
-the recipient of `backup.json` in a GnuPG home of the run, `rclone rcat` to
-`<remote>/<class>-older-<days>d-<UTC stamp>-<12 hex>.tar.zst.gpg`. The selection is by one absolute cutoff time,
-written into the record; links are not followed; a file modified after the cutoff is never selected. The manifest
-(path, size, mtime in nanoseconds of every file) is the first member of the archive and is kept beside the log,
-compressed.
+2.2 The class of wave 1, `session-records`, selects whole sessions, never single files (F12). A session is a record
+file `<id>.jsonl` with the directory `<id>` beside it, under a project directory of `/root/.claude/projects` or of
+`/root/.claude/homes/<home>/projects`. It is selected only when every file of it is older than one absolute cutoff
+(now minus 14 days), written into the record. Nothing else of a stage home is read: no sign-in, setting, cache or
+plugin file. Links are not followed. Whole stage homes are a later class, after the rule of F12 is read against the
+store's running and resumable reviews.
 
-2.3 Verified means: the MD5 and the byte count of the encrypted stream, computed on this host while it is sent,
-equal what the remote reports for the object. The record is one JSON line appended to
-`/var/lib/agent-platform/archive/log.jsonl`: id, class, cutoff, files, bytes, remote name, md5, sha256, the
-recipient's digest and the state (`uploaded`, `verified`, `pruned`). A mismatch leaves `uploaded`, exit 3, and
-nothing can be pruned from it.
+2.3 An upload streams and stages nothing: `tar` of the selection with the manifest as first member, `zstd`,
+`gpg --encrypt --recipient-file` to the recipient of `backup.json` in a GnuPG home of the run, `rclone rcat` to
+`<remote>:<directory>/<class>-older-<days>d-<UTC stamp>-<12 hex>.tar.zst.gpg`. A line of state `uploading` is
+written before the stream starts. The state becomes `uploaded` only when every process of the stream ended 0,
+`tar` included: a file that changed while it was read fails the upload. It becomes `verified` only when the remote
+directory lists exactly one object of that name and its MD5 and byte count equal those computed on this host while
+the stream was sent; the object's remote id is written into the record. Two objects of one name, or a mismatch,
+leave `uploaded` and exit 3.
 
-2.4 A prune is refused unless the record is `verified` and the owner word of `--owner-word`, read with `ont get`,
-is `granted`, of class `deletion`, with the target `ap-archive:<class>:<id>`. It deletes a file only when its size
-and mtime still equal the manifest's; a changed or newer file stays and is counted. It writes the state `pruned`
-with the counts and the bytes freed. The Lead then applies `use_owner_word`. The tool never writes the store.
+2.4 `check-restore <id> --key-file <path>` reads the remote object back through `gpg --decrypt` with a key file
+the Lead placed under `/dev/shm` as `restore-drill.sh` does, lists the archive's members and compares every name
+and size with the manifest. It writes nothing to disk but the state `restorable`. The tool never fetches a key.
 
-2.5 The index. Wave 1: the log file is the record, and the Lead reads it. Wave 2: an object type `archive` whose
-source is that log, proposed in the form of the skill ontology-engineering (a schema change). The decision "archive
-a class" has its data (the class's files and the record), its logic (selection and verification), its action (the
-upload) and its security (only ciphertext leaves; the prune is gated by an owner word).
+2.5 A prune is refused unless the record is `restorable` and the owner word of `--owner-word`, read with
+`ont get`, is `granted`, of class `deletion`, with a target equal, byte for byte, to `ap-archive:<class>:<id>`.
+It deletes a file only when, read again directly before the delete, its size and mtime equal the manifest's; a
+changed or newer file stays and is counted. After the last delete it writes `pruned` with its counts and applies
+`use_owner_word` itself, with the role the Lead runs it under, and then writes `closed`. Cut between the two, the
+record says `pruned` and `close <id>` applies the use: the store's action log holds the deletion with its target.
 
-2.6 Retention as a standing rule is not built now. A scheduled delete would need a word a batch (F8). The method
+2.6 The record. One JSON line a state change in `/var/lib/agent-platform/archive/log.jsonl` and the manifest beside
+it. Wave 2 makes it an object type `archive` whose source is that log, proposed in the form of the skill
+ontology-engineering. The decision "archive a class" has its data (the sessions and the record), its logic
+(selection, verification, restore check), its action (upload, prune) and its security (only ciphertext leaves; the
+prune is gated by an owner word whose use the store records).
+
+2.7 Room. `session-records` frees at most 6.85 GiB, and less by sessions than by files: with 16.59 GiB free at
+12:19Z and a disk that lost 3.67 GiB the day before, it alone does not hold the floor. The second class of wave 1
+is `task-dirs`: a directory of `/root/workspace/work` with no open intent, untouched for over 7 days, not on the
+exclusion list (12.89 GiB in 41 directories before exclusions). The list is the user's to decide (section 6); the
+class is added to the table by the unit that follows that decision.
+
+2.8 Retention as a standing rule is not built now. A scheduled delete would need a word a batch (F8). The method
 Palantir documents for a recurring effect is an automation whose purpose, data scope, execution identity and
 recovery path are stated (palantir/docs/foundry/automate/overview.md:30), that runs as its owner
 (palantir/docs/foundry/automate/security.md:21-23) and that expires
 (palantir/docs/foundry/automate/muting-pausing-expiration.md:35). That needs rule effects that apply actions, which
 lead-event-driven-ops builds; until then every prune takes one word.
 
-2.7 The disk series is repaired first, because criterion "23 GiB with a series that explains growth" is read from
-it: a bound a root that fits its size, the roots widened to what F1's walk found, and a line that is written and
-exits 0 when every root was measured.
-
-2.8 Unchanged from the accepted policy and left to later waves: the four areas with one remote each, the remaining
-copy of one personal area, the writers that still target the old account.
+2.9 The disk series is repaired first, because criterion 1 is read from it: `/tmp` in place of `/tmp/claude-0`,
+the roots widened to what F1's walk found without one root inside another, a default bound a root and a start
+bound of the unit file that hold on this host under its CPU quota, and the existing option `--timeout` kept.
+Criterion 1's check reads the roots' totals; its stored wording names `top_dirs` and is reworded at the next
+amendment of the intent.
 
 Rejected: a mount of the Drive as working storage (U5); GCS as the archive home (U4); staging the archive on this
-disk before the copy (the disk is the scarce resource, and the intent's constraint forbids staging); deleting by
-cutoff without a manifest (a file restored later with an old mtime would be deleted unarchived); growing
-`backup-store.sh` (it is the store's backup; only its encryption and remote conventions are reused).
+disk; selecting single files by age (it guts a session that is still resumable); deleting by cutoff without a
+manifest; calling an archive verified from its ciphertext alone; growing `backup-store.sh`.
 
-Non-goals: any change of the store's backup; any delete without a word; the task-directory class before its
-exclusion list is decided (the lesson workspace and the directories under a hold lie in it).
+Non-goals: any change of the store's backup; any delete without a word; whole stage homes in wave 1.
 
 ## 3. Invariants, each with its check
 
 - I1. Only ciphertext leaves the host. Check: with a fake `rclone` that keeps its standard input, the first byte
-  is an OpenPGP packet tag; with a `gpg` that fails, `rclone` is never called.
-- I2. Nothing is staged. Check: after an upload the state directory holds the log and one manifest, and the
-  temporary directory of the run is gone.
-- I3. A prune deletes only manifest files whose size and mtime are unchanged. Check: a test edits one archived file
-  and adds one file with an old mtime; both stay.
-- I4. A prune needs a verified record and a granted word with the exact target. Check: one test a refusal (state
-  `uploaded`, a word of another class, another target, a used word).
-- I5. A mismatch of MD5 or size never becomes `verified`. Check: a fake remote that answers another digest.
-- I6. A killed upload changes no local file. Check: the fake `rclone` exits non-zero mid-stream; the selected files
-  are unchanged and the log holds no `verified` line.
+  is an OpenPGP packet tag; with a `gpg` that fails, the record never reaches `uploaded`.
+- I2. Nothing is staged. Check: after an upload the state directory holds the lock, the log and one manifest.
+- I3. A session is selected whole or not at all, and no file outside a session is read. Check: a tree with one new
+  file inside an old session, and a home with a sign-in file: neither is in the manifest.
+- I4. A prune needs a restorable record and a granted word with the exact target, and deletes only manifest files
+  unchanged at the moment of the delete. Check: one test a refusal, and a test that edits one file and adds one
+  with an old mtime.
+- I5. `verified` needs every process of the stream ended 0, one remote object of the name, and equal MD5 and size.
+  Check: a `tar` that exits 1, a remote that lists two objects, a remote that answers another digest.
+- I6. Two runs never write the log at once. Check: a second verb started while the lock is held exits 2, `busy`.
+- I7. A prune that was cut is finished by `close` and uses the word once. Check: kill after `pruned`; `close`
+  applies `use_owner_word` once; a second `close` changes nothing.
 
-Crash walk. Killed during the upload: no local change, the remote may hold a partial object whose name the next
-`plan` prints. Between `uploaded` and `verified`: `upload --verify <id>` reads the remote again. Between
-`verified` and the prune: nothing is lost. During the prune: a second `prune` with the same word continues, counting
-files already absent. Between the prune and `use_owner_word`: the log says `pruned`; the Lead applies the use.
+Crash walk. Killed during the upload: the log says `uploading`, no local change; the remote may hold a partial
+object, which the next `upload` of the class lists and names before it starts and which makes `verified`
+impossible for that name. Between `uploaded` and `verified`: `upload --verify <id>` reads the remote again.
+Between `verified` and `restorable`, and between `restorable` and the prune: nothing is lost. During the prune: a
+second `prune` with the same word continues, counting files already absent. Between `pruned` and `closed`: I7.
 
 ## 4. Pull requests in order
 
 Wave 1 (pages written; lifecycle-platform):
 
-1. `duc-archive-spec`: `specs/ap/archive.md` with draft requirements for sections 2.1 to 2.4 and the invariants;
-   about 120 lines. Makes the contract citable.
-2. `duc-disk-series-roots`: section 2.7; about 80 lines. Makes criterion 1 measurable.
-3. `duc-archive-script`: `scripts/ap-archive` and `scripts/test-ap-archive.sh` with fake `rclone` and `gpg`;
-   about 450 lines. Makes the first archive possible.
+1. `duc-archive-spec`: `specs/ap/archive.md` with draft requirements for sections 2.1 to 2.6 and the invariants;
+   about 160 lines.
+2. `duc-disk-series-roots`: section 2.9; about 100 lines. Makes criterion 1 measurable.
+3. `duc-archive-script`: `scripts/ap-archive` and `scripts/test-ap-archive.sh` with fake `rclone`, `gpg` and
+   `ont`; about 480 lines.
 
 Host steps of the Lead after the merge of 3 (findings of kind note name command, readback and undo):
-`duc-host-first-archive` (plan, upload, verify, a restore listing of the archive, the owner's word, prune, `df`)
-and `duc-host-restore-drill` (start the drill once more, read its `eval_run`, read the oldest backup's date).
+`duc-host-first-archive` (a trial against the real remote with a small root, then plan, upload, verify,
+check-restore, the owner's word, prune, `df`) and `duc-host-restore-drill`.
 
-Wave 2 (objectives only; the execution Lead adds the units): `ap deliver` installs `ap-archive` beside `ap` and a
-timer runs `upload` only; the classes unit directories, evals, reviews and install binaries; the object type
-`archive`; the four areas and their remotes; the task-directory class after its exclusion list; the writers of
-the old account. Wave 3: the standing retention rule of 2.6.
+Then, objectives only, added by the execution Lead: the class `task-dirs` after the user's list (2.7);
+`ap deliver` installs `ap-archive` beside `ap` and a timer runs `upload` only; the classes stage homes, unit
+directories, evals, reviews and install binaries; the object type `archive`; the four areas and their remotes,
+which move `vps-session-records-enc`; the writers of the old account. Last: the standing rule of 2.8.
 
 ## 5. Undo
 
 An upload is undone by deleting its remote object. A merged script is undone by reverting its pull request. A
-prune is undone only by a restore from the archive, which needs the key of the secret manager as the drill uses it:
-after the first prune, undo is a restore. For that reason the host step lists the archive's members through a
-decrypting stream before the owner is asked for the word.
+prune is undone only by a restore from the archive, with the key of the secret manager; `check-restore` proves
+that path for every archive before its prune can run.
 
 ## 6. Open points only the user can decide
 
-1. The word for the first prune, after the verification and the restore listing are shown.
-2. After the prune, `ap measure sessions --since` cannot re-read days older than 14 days; the run objects keep
+1. The exclusion list of the class `task-dirs`. Default: the lesson workspace, every directory under an active
+   hold, every directory of an open intent, and the directory of a session that is running.
+2. The word for each prune, after its record shows `restorable`.
+3. After a prune, `ap measure sessions --since` cannot re-read days older than 14 days; the run objects keep
    their measured days. Default: accepted.
-3. The exclusion list of the task-directory class. Default: the lesson workspace, every directory under an active
-   hold, every directory of an open intent.
-4. The ages of the other classes. Default: 14 days after a unit ended; 30 days for evals and reviews; install
+4. The ages of the later classes. Default: 14 days after a unit ended; 30 days for evals and reviews; install
    binaries older than the rollback window of `ap deliver`.
 
 ## 7. Least sure of
 
 - What `rclone rcat` leaves on the Drive when it is killed, and whether the remote reports an MD5 for every object
-  made by `rcat`: the script must be tried against the real remote with a small class before the first real run.
-- Whether a stage home older than 14 days is still read by a `resume` of `ap run`: F10 shows no clean-up, not
-  that nothing reads them.
-- The load of `zstd` and `gpg` on 2 CPUs while a lesson session runs: the upload runs with `nice` and one
-  compression thread, and its seconds are unmeasured.
+  made by `rcat`: the host step tries the tool against the real remote with a small root first.
+- The share of the 6.85 GiB that lies in whole old sessions: unmeasured until `plan` runs.
+- The load of `zstd` and `gpg` on 2 CPUs while a lesson session runs: one thread, `nice`; its seconds are
+  unmeasured.
+- The time between this record and the first prune: the disk loses room each day, and the units of wave 1 take
+  a review and a delivery each. If free space nears 10 GiB first, the Lead asks the user for a word on one
+  named deletion by hand.
 - Failures stop the automation they belong to rather than repeat: Apollo suppresses further work on an entity whose
-  plan failed (palantir/docs/apollo/core/plans-and-constraints.md:83); whether a failed upload should block the next
-  scheduled one is decided with the timer in wave 2.
+  plan failed (palantir/docs/apollo/core/plans-and-constraints.md:83); whether a failed upload blocks the next
+  scheduled one is decided with the timer.
+
+## 8. The evaluation of revision 1 and what changed
+
+Reviewer: gemini-4-carbon-high through `ap run`, 2026-12-11, with a rubric it derived from the corpus; verdict
+unsound. Its report is kept with the host's review reports as `fable-e2e-carbon-20261211.md`.
+
+- Blocking, the script test would break `ci/test_skips.py` (F11): verified. The file joins the write set.
+- Blocking, a prune without proof of restore, a stream that can end short, two remote objects of one name, a
+  `plan` said to read the remote: taken (2.3, 2.4, I5; the crash walk).
+- Blocking, single files by age gut resumable sessions and sweep other files of a home (F12): verified. Whole
+  sessions, records only (2.2, I3).
+- Blocking, no lock, a gap before the delete, the word's use outside the tool: taken (2.1, 2.5, I6, I7). The
+  report's claim that the target was matched as a substring does not stand in revision 1: it was an exact target.
+- Blocking, the disk-series page (F6): verified for `/tmp/claude-0`, the existing `--timeout` and the start bound;
+  its claim that `deploy/README.md` was missing from the write set does not stand.
+- Major, the first prune leaves about half a GiB over the floor: verified by arithmetic. The class `task-dirs`
+  joins wave 1 after the user's list (2.7).
+- Departures it named (host steps, the flat directory): now named in section 0.
+- Not taken: three "wrong facts" the report quoted from this record do not stand in it (timers of a README, counts
+  of schema types, files of `host/`). The record in the store from wave 1: the use of the owner word is in the
+  store's log from the first prune (2.5); the object type stays in wave 2.
