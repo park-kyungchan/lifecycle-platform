@@ -2,7 +2,7 @@
 
 ## What this is
 
-`ap-stages` is a WSL distribution on the PC that exists for the stages of units alone (the stages unit `pc-stage` starts them there from the VPS). It sits beside `ap-checks`, the distribution of the checks (`deployments/pc-account/README.md`, "What this is"), and beside the user's own distribution. Its account holds the Claude Code sign-in that the user places there by hand, and nothing else of the user's.
+`ap-stages` is a WSL distribution on the PC that exists for the stages of units alone (the stages unit `pc-stage` starts them there from the VPS). It sits beside `ap-checks`, the distribution of the checks (`deployments/pc-account/README.md`, "What this is"), and beside the user's own distribution. Its account holds three sign-ins that the user places there by hand, the Claude Code sign-in (U1), the agy sign-in (U2) and the codex sign-in (U3), and nothing else of the user's.
 
 | Name | What it is |
 | --- | --- |
@@ -11,7 +11,7 @@
 | `ap-stages` | the distribution's own tailnet node, tagged `tag:ap-stages` |
 | `apstage@ap-stages` | the value of `hosts.pc.stages.ssh` in `etc/agent-platform/policy.json` |
 | `/home/apstage/work/ap-stages` | the value of `hosts.pc.stages.work`; no step of this README makes or fills it |
-| `/home/apstage/.claude` | the one directory of the Claude Code sign-in |
+| `/home/apstage/.claude`, `/home/apstage/.gemini/antigravity-cli`, `/home/apstage/.codex` | the three directories of the sign-ins: Claude Code (U1), agy (U2) and codex (U3) |
 
 `hosts.pc.ssh` (`apcheck@ap-checks`) and `hosts.pc.work` are unchanged by this README.
 
@@ -65,9 +65,11 @@ The user prepares it, and reads every row again at step 1 of "The order". One ro
 | the engine, read through `~/.profile` | `wsl -d ap-stages --exec sh -c '. ~/.profile; command -v ont; ont --version'` | `/home/apstage/.cargo/bin/ont`, then `ont 0.1.0 <pin>`. The pin is lifecycle-platform's `ontology/ENGINE-PIN` at main, which the VPS's `/usr/local/bin/ont` equals. Step 1 of "The order" places this file |
 | glibc for the VPS's dynamically linked `ont` | `wsl -d ap-stages --exec ldd --version` | first line ends with `2.39` or a later version. Where `ont` does not start, the user stops and tells the Lead |
 | Claude Code installed for `apstage` with Anthropic's own installer | `wsl -d ap-stages --exec sh -c '. ~/.profile; command -v claude; claude --version'` | a path under `/home/apstage`, then a version line |
+| agy installed for `apstage` | `wsl -d ap-stages --exec sh -c '. ~/.profile; command -v agy; agy --version'` | a path under `/home/apstage`, then a version line (`1.5.28` was read there signed in on 2026-12-10) |
+| codex installed for `apstage` | `wsl -d ap-stages --exec sh -c '. ~/.profile; command -v codex; codex --version'` | a path under `/home/apstage`, then a version line (`0.175.0` was read there signed in on 2026-12-10) |
 | no Windows program starts | the user copies a Windows program (for example `whoami.exe`) into `\\wsl.localhost\ap-stages\home\apstage\`, runs `wsl -d ap-stages --exec /home/apstage/whoami.exe`, then removes the copy | an error and a non-zero `$LASTEXITCODE`; nothing of Windows prints |
 
-Where a stage of `pc-stage`'s real run fails for a missing program, its output names it, the user installs it, and the run is repeated. No credential is ever put into the account to install anything.
+Where a stage of `pc-stage`'s real run fails for a missing program, its output names it, the user installs it, and the run is repeated. No credential is ever put into the account to install anything. Both rows above are installed as `apstage` with the CLI's own installer, before U2 and U3, and without a credential.
 
 ## The sign-in
 
@@ -85,6 +87,32 @@ No command of this README prints, copies or reads the content of `.credentials.j
 After U1 the PC's side keeps the sign-in usable with no user step: the probe of `specs/ap/run.md` R58 before each look and the look's own side (R59) during it run `apstage`'s `claude auth status` when the access token nears its end, which refreshes it, and nothing keeps what that call prints, on either host. The look itself sees only a derived copy without the refresh token. A new sign-in (U1 again) is needed only when the refresh token itself ends or is revoked, which shows as `host_reason` `pc_signed_out` in a look's record.
 
 Undo: `wsl -d ap-stages --exec sh -c '. ~/.profile; CLAUDE_CONFIG_DIR=/home/apstage/.claude claude auth logout'`, read back by the `claude auth status --json` above showing `loggedIn` false.
+
+## The sign-in U2 (agy)
+
+The user's step U2, after U1 and under the same condition: rows S1 to S5 of "The tailnet's rule" pass first. It is the `agy` CLI's own sign-in as `apstage`; nothing is copied from the user's own `~/.gemini`. The token file is the one that `specs/ap/run-limits.md` R21 reads on the VPS for its account (`.gemini/antigravity-cli/antigravity-oauth-token`), here in the stage account's home.
+
+1. **The directories first** (the user), as U1's directory: `wsl -d ap-stages --exec install -d -m 0700 /home/apstage/.gemini /home/apstage/.gemini/antigravity-cli`. Readback: `wsl -d ap-stages --exec stat -c '%U %a' /home/apstage/.gemini /home/apstage/.gemini/antigravity-cli` prints `apstage 700` twice. Undo: `rmdir` of the two, innermost first (they go only while empty).
+2. **The login** (the user). `wsl -d ap-stages --exec sh -c '. ~/.profile; agy login'` prints a sign-in link. The user opens it in their own browser and signs in with the account they choose. No code, token or link goes into a chat, a message or a file of a repository.
+3. **The readback** (the user). The file it creates is `/home/apstage/.gemini/antigravity-cli/antigravity-oauth-token`, owned by `apstage`, mode 0600: `wsl -d ap-stages --exec stat -c '%U %a' /home/apstage/.gemini/antigravity-cli/antigravity-oauth-token` prints `apstage 600`. This `stat` is the only read of that file: no command of this README prints, copies or opens its content, and the readback prints no secret. Where it prints another mode or owner, the user stops and tells the Lead.
+
+A stage on the PC never sees this file: its view holds a copy derived for the run without the refresh token (`specs/ap/run-limits.md` R22, a draft). Nothing renews the token on the PC (`specs/ap/run-limits.md` R21, last sentence); where it has ended, U2 is done again.
+
+Undo: `wsl -d ap-stages --exec rm /home/apstage/.gemini/antigravity-cli/antigravity-oauth-token`, read back by the same `stat` answering `cannot stat`.
+
+## The sign-in U3 (codex)
+
+The user's step U3, after U2 and under the same condition. It is the `codex` CLI's own sign-in as `apstage`; nothing is copied from the user's own `~/.codex` (no configuration, rules or session). The file it creates is `auth.json` in `CODEX_HOME`, here `/home/apstage/.codex`, which `specs/ap/run.md` R67 reads for its account.
+
+1. **The directory first** (the user): `wsl -d ap-stages --exec install -d -m 0700 /home/apstage/.codex`. Readback: `wsl -d ap-stages --exec stat -c '%U %a' /home/apstage/.codex` prints `apstage 700`. Undo: `rmdir` of it (only while empty).
+2. **The login** (the user). `wsl -d ap-stages --exec sh -c '. ~/.profile; codex login'` (`content/runtime-references/CLI-RUNTIMES.md`, section 13). The user follows what it prints in their own browser. No code, token or link goes into a chat, a message or a file of a repository.
+3. **The readbacks** (the user):
+   - `wsl -d ap-stages --exec sh -c '. ~/.profile; codex login status'` exits 0 and prints a line that says the account is signed in. The user reads it on the PC and sends no e-mail it may name into a message.
+   - `wsl -d ap-stages --exec stat -c '%U %a' /home/apstage/.codex/auth.json` prints `apstage 600`. This `stat` and `codex login status` are the only reads: no command of this README prints, copies or opens the content of `auth.json`.
+
+A stage on the PC never sees this file: its view holds a copy derived for the run without the refresh token (`specs/ap/run.md` R80, a draft, beside R67).
+
+Undo: `wsl -d ap-stages --exec sh -c '. ~/.profile; codex logout'`, read back by `codex login status` exiting non-zero.
 
 ## What the three distributions share
 
@@ -178,6 +206,13 @@ Each step names who acts, its readback and its undo.
 3. **The node** (the user; "The node"). The package, the daemon's mode, the join, and their readbacks. The undo is each sub-step's own.
 4. **T2 and the table** (the Lead and the user). T2 (Lead), then S1 to S5 each by whoever the table names. Then the node stays up: with every window of `ap-stages` closed for ten minutes, and again after a restart of Windows, `wsl -l --running` (the user) lists `ap-stages`, and `tailscale ping ap-stages` on the VPS (Lead, M3) answers. Systemd services do not keep a WSL instance alive, and an idle distribution is shut down after `instanceIdleTimeout` (`https://learn.microsoft.com/en-us/windows/wsl/wsl-config`, `https://learn.microsoft.com/en-us/windows/wsl/systemd`). What keeps `ap-stages` running is the user's choice, as "The order" step 3 of `deployments/pc-account/README.md` shows for `ap-checks`; no agent sets it, registers it or changes it. Undo: whatever the user set, as the user decides. Undo of T2: its kept copy written back.
 5. **The sign-in, U1** (the user; "The sign-in"), only after S1 to S5 pass. Readbacks and undo are those of that section.
+
+5a. **The sign-in, U2** (the user; "The sign-in U2 (agy)"), after U1. Its readback and undo are those of that section.
+
+5b. **The sign-in, U3** (the user; "The sign-in U3 (codex)"), after U2. Its readback and undo are those of that section.
+
+U2 and U3 are not conditions of step 6: a stage of runtime `agy` or `codex` is placed on the PC only after the unit `pc-agy-codex-stages` merges and the matching sign-in is read back.
+
 6. **The merge and the delivery** (the Lead, M1). The Lead approves this unit, and so merges it, only after steps 1 to 5 are read back and after `ap policy check` of the pull request's policy file exits 0 with the installed `ap`. That `ap` must be one that reads `hosts.pc.stages` (`ap` `fb233b8`, unit `pc-stage`, does): where the installed `ap` does not, the check refuses the file and `scripts/install-etc.sh install` refuses `verify_failed` for it, for every later policy file too, because `ap deliver` runs it after each merge (`README.md`, "Who uses it"). Delivery installs the file. Readbacks: `ap policy check /etc/agent-platform/policy.json` prints `"status":"ok"` and `scripts/install-etc.sh check` prints `same`. Undo: at once `scripts/install-etc.sh rollback <kept file>`, and a pull request that removes `hosts.pc.stages`. The whole account is undone by the undo of "The sign-in", the undo of "The node", T2's and T1's kept copies written back, and `wsl --unregister ap-stages` by the user.
 
 ## The real run
