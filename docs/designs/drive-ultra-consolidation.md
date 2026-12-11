@@ -132,8 +132,22 @@ prune is gated by an owner word whose use the store records).
 2.7 Room. `session-records` frees at most 6.85 GiB, and less by sessions than by files: with 16.59 GiB free at
 12:19Z and a disk that lost 3.67 GiB the day before, it alone does not hold the floor. The second class of wave 1
 is `task-dirs`: a directory of `/root/workspace/work` with no open intent, untouched for over 7 days, not on the
-exclusion list (12.89 GiB in 41 directories before exclusions). The list is the user's to decide (section 6); the
-class is added to the table by the unit that follows that decision.
+exclusion list (12.89 GiB in 41 directories before exclusions). The user decided the list on 2026-12-11T12:33Z (section 6). The class
+selects a directory whole or not at all. It never selects: `edu-lessons`; the directory an open intent names
+(`ont search intent`, every status but met and retired); the directory of the intent of a unit under an active
+hold; a directory with a file newer than the cutoff; a directory that holds the working directory of a running
+process (`/proc/*/cwd`). A store answer that is not qualified refuses the class. Directories named `target`,
+`node_modules` and `.venv` are never uploaded: the manifest lists each as one row `rebuildable` with its bytes,
+and the prune removes it without a comparison. A worktree's commits live in its repository, not in the directory:
+the archive holds the files and the uncommitted changes, and after a prune the Lead runs `git worktree prune` in
+the repositories the manifest names. The class is added by a unit after `duc-archive-script` has merged; its page
+is written then, against that code.
+
+2.7.1 Rebuildable directories now. Measured 2026-12-11T12:41Z: `target`, `node_modules` and `.venv` hold 7.40 GiB
+in 44 directories of `/root/workspace/work` outside `edu-lessons`, none with a file newer than 3 days (`target`
+alone 6.72 GiB with the platforms' checkouts). Removing them needs no archive and is undone by a build; with
+16.59 GiB free it reaches the floor by itself. It is a deletion in other sessions' worktrees: it waits for the
+user's word naming it, and is asked as a question of the interview.
 
 2.8 Retention as a standing rule is not built now. A scheduled delete would need a word a batch (F8). The method
 Palantir documents for a recurring effect is an automation whose purpose, data scope, execution identity and
@@ -203,8 +217,9 @@ that path for every archive before its prune can run.
 
 ## 6. Open points only the user can decide
 
-1. The exclusion list of the class `task-dirs`. Default: the lesson workspace, every directory under an active
-   hold, every directory of an open intent, and the directory of a session that is running.
+1. The exclusion list of the class `task-dirs`: decided 2026-12-11T12:33Z, the default (the lesson workspace,
+   every directory under an active hold, every directory of an open intent, the directory of a running session);
+   section 2.7 states how each is read.
 2. The word for each prune, after its record shows `restorable`.
 3. After a prune, `ap measure sessions --since` cannot re-read days older than 14 days; the run objects keep
    their measured days. Default: accepted.

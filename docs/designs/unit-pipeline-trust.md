@@ -230,16 +230,22 @@ they share a file: `upt-stop-scope` (the typed `page_cannot_hold`, the table, th
 The rerun has a policy member (`units.check_rerun`, 1 or 0); 0 restores today's stop without a deploy. Each pull
 request reverts alone. A finding opened by a quarantine is dismissed by the Lead.
 
-## 6. Open points only the user can decide
+## 6. Points the user decided on 2026-12-11T12:33Z (recommended defaults taken), and what stays open
 
-1. Criterion 2's target. The measured levers (2.2, 2.3, 2.4) are estimated to bring document looks from 3.91 to
+1. Criterion 2's target (decided: the default). The measured levers (2.2, 2.3, 2.4) are estimated to bring document looks from 3.91 to
    about 2.4 a merged unit, not to 1.5, and most blocking lines of a look are contradictions of meaning that no
    check of form removes (M7). Default: keep 1.5 as the target, judge the first wave against 2.4, and decide after
    it whether pages should carry fewer decisions (a change of how pages are written).
-2. The control paths of M18 into the guarded patterns of the tracked policy. It puts every unit that changes the
-   rules of review under a page look and the Lead's approval. Default: yes, as unit `upt-tier-repair`.
+2. The control paths of M18 into the guarded patterns of the tracked policy (decided: yes, unit `upt-tier-repair`).
+   Read narrowly, by measurement after the decision: the code that decides readiness, review, approval, merge and
+   policy, and the twelve specs that state those rules, not `specs/**` as a whole. Over the 257 units merged from
+   2026-11-27, 170 meet a guarded pattern today, 192 with the narrow set and 225 with `specs/**`; of the 55 the
+   policy approved, the narrow set moves 14 to the Lead's approval and `specs/**` would move 41. Lead attention is
+   the loss the user ranked first, so the narrow set is built and `specs/**` is not.
 3. Units of a public repository whose intent carries private data: the Lead's approval instead of the policy's
-   (SEED B14; 38 of 55 policy-approved contract units of the window were in a public repository). Default: yes.
+   (SEED B14; 38 of 55 policy-approved contract units of the window were in a public repository). Decided: yes. It
+   is not in `upt-tier-repair`: the run cannot tell today that an intent holds private data, and how an intent
+   marks it is a question of the interview on B14. Its unit follows that answer.
 
 ## 7. Least sure of
 
