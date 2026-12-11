@@ -3,17 +3,27 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from importlib import machinery, util
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CLAUDE_BIN = ROOT / "scripts" / "ap-batch-claude"
 VERTEX_BIN = ROOT / "scripts" / "ap-batch-vertex"
+
+
+def load_vertex():
+    loader = machinery.SourceFileLoader("ap_batch_vertex", str(VERTEX_BIN))
+    spec = util.spec_from_loader("ap_batch_vertex", loader)
+    mod = util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
 
 
 def run_cmd(cmd: list[str], env: dict[str, str] | None = None) -> tuple[int, dict]:
@@ -194,14 +204,138 @@ class TestVertexBatchRunner(unittest.TestCase):
             self.assertEqual(out["payload"]["model"], f"publishers/google/models/{model}")
             self.assertEqual(out["requests"], 1)
 
+    def request_file(self, name: str = "vreq.jsonl", directory: Path | None = None) -> Path:
+        req = (directory or self.base) / name
+        req.parent.mkdir(parents=True, exist_ok=True)
+        req.write_text(
+            json.dumps({"request": {"contents": [{"role": "user", "parts": [{"text": "Hi"}]}]}}) + "\n",
+            encoding="utf-8",
+        )
+        return req
+
+    def dry_run(self, *args: str, env: dict[str, str] | None = None) -> tuple[int, dict]:
+        # An empty VERTEX_BATCH_LOCATION is unset, whatever the host's environment holds.
+        merged = {"VERTEX_BATCH_LOCATION": ""}
+        merged.update(env or {})
+        return run_cmd([str(VERTEX_BIN), *args], env=merged)
+
+    # spec: specs/ap/batch-runners.md#R1
+    def test_vertex_generative_models_default_to_global(self) -> None:
+        req = self.request_file()
+        for model in ("gemini-4-neon", "gemini-3-flash-preview"):
+            rc, out = self.dry_run("submit", "--model", model, "--requests", str(req), "--dry-run")
+            self.assertEqual(rc, 0)
+            self.assertEqual(out["location"], "global")
+            self.assertEqual(out["payload"]["model"], f"publishers/google/models/{model}")
+        rc, out = self.dry_run(
+            "submit", "--model", "publishers/google/models/gemini-9-x", "--requests", str(req), "--dry-run"
+        )
+        self.assertEqual((rc, out["location"]), (0, "global"))
+
+    # spec: specs/ap/batch-runners.md#R1
+    def test_vertex_embedding_models_default_to_us_central1(self) -> None:
+        req = self.request_file()
+        for model in ("gemini-embedding-001", "publishers/google/models/text-embedding-9"):
+            rc, out = self.dry_run("submit", "--model", model, "--requests", str(req), "--dry-run")
+            self.assertEqual(rc, 0)
+            self.assertEqual(out["location"], "us-central1")
+
+    # spec: specs/ap/batch-runners.md#R1
+    def test_vertex_location_flag_and_environment_win(self) -> None:
+        req = self.request_file()
+        base = ["submit", "--model", "gemini-4-neon", "--requests", str(req), "--dry-run"]
+        rc, out = self.dry_run(*base, env={"VERTEX_BATCH_LOCATION": "europe-west4"})
+        self.assertEqual((rc, out["location"]), (0, "europe-west4"))
+        rc, out = self.dry_run("--location", "us-east5", *base, env={"VERTEX_BATCH_LOCATION": "europe-west4"})
+        self.assertEqual((rc, out["location"]), (0, "us-east5"))
+        rc, out = self.dry_run("--location", "global", "submit", "--model", "gemini-embedding-001",
+                               "--requests", str(req), "--dry-run")
+        self.assertEqual((rc, out["location"]), (0, "global"))
+        rc, out = self.dry_run(
+            "submit", "--model", "gemini-embedding-001", "--requests", str(req), "--dry-run",
+            env={"VERTEX_BATCH_LOCATION": "global"},
+        )
+        self.assertEqual((rc, out["location"]), (0, "global"))
+
+    # spec: specs/ap/batch-runners.md#R2
+    def test_vertex_status_and_collect_find_the_job_location(self) -> None:
+        vx = load_vertex()
+        name = "projects/p/locations/us-central1/batchPredictionJobs/42"
+        old_env = os.environ.pop("VERTEX_BATCH_LOCATION", None)
+        self.addCleanup(lambda: old_env is None or os.environ.__setitem__("VERTEX_BATCH_LOCATION", old_env))
+        self.assertEqual(vx.job_location_candidates(None, name), ["us-central1"])
+        self.assertEqual(vx.job_location_candidates("global", name), ["us-central1"])
+        self.assertEqual(vx.job_location_candidates("europe-west4", "locations/x/jobs/1"), ["europe-west4"])
+        self.assertEqual(vx.job_location_candidates(None, "jobs/1"), ["global", "us-central1"])
+        os.environ["VERTEX_BATCH_LOCATION"] = "global"
+        self.assertEqual(vx.job_location_candidates(None, "jobs/1"), ["global"])
+        del os.environ["VERTEX_BATCH_LOCATION"]
+
+        calls: list[str] = []
+
+        def fake_http(method, url, token, project, **kwargs):
+            calls.append(url)
+            if url.startswith("https://aiplatform.googleapis.com/"):
+                return 404, b"not found"
+            return 200, json.dumps({"name": "n", "state": "JOB_STATE_RUNNING"}).encode()
+
+        vx.http_json = fake_http
+        args = argparse.Namespace(location=None, project="p", job="batchPredictionJobs/1")
+        url, code, _ = vx.locate_job(args, "tok")
+        self.assertEqual(code, 200)
+        self.assertEqual(
+            calls,
+            ["https://aiplatform.googleapis.com/v1/batchPredictionJobs/1",
+             "https://us-central1-aiplatform.googleapis.com/v1/batchPredictionJobs/1"],
+        )
+        self.assertTrue(url.startswith("https://us-central1-"))
+
+    # spec: specs/ap/batch-runners.md#R3
+    def test_vertex_short_names_and_help(self) -> None:
+        req = self.request_file()
+        for model in ("gemini-4-neon", "gemini-4-carbon", "gemini-3-flash-preview", "gemini-embedding-001"):
+            rc, out = self.dry_run("submit", "--model", model, "--requests", str(req), "--dry-run")
+            self.assertEqual(rc, 0)
+            self.assertEqual(out["payload"]["model"], f"publishers/google/models/{model}")
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", str(VERTEX_BIN), "submit", "--help"],
+            capture_output=True, text=True, check=False,
+        )
+        flat = " ".join(proc.stdout.split())
+        for model in ("gemini-3-flash-preview", "gemini-embedding-001", "gemini-4-neon", "gemini-4-carbon"):
+            self.assertIn(model, flat)
+
+    # spec: specs/ap/batch-runners.md#R3
     def test_vertex_refuses_unsupported_model(self) -> None:
         req = self.base / "vreq.jsonl"
         req.write_text("{}\n", encoding="utf-8")
-        rc, out = run_cmd(
-            [str(VERTEX_BIN), "submit", "--model", "gemini-1.0-old", "--requests", str(req), "--dry-run"]
-        )
+        rc, out = self.dry_run("submit", "--model", "gemini-1.0-old", "--requests", str(req), "--dry-run")
         self.assertEqual(rc, 2)
         self.assertEqual(out["code"], "unsupported_model")
+
+    # spec: specs/ap/batch-runners.md#R4
+    def test_vertex_refuses_academy_pii_paths(self) -> None:
+        dirs = [
+            "edu-x", "education-notes", "academy-q", "consultations", "students", "student-records",
+            "evals/lesson", "work/EDU-Y/data",
+        ]
+        # No gcloud on PATH: a refusal comes before any token is read.
+        empty = self.base / "empty-bin"
+        empty.mkdir()
+        for sub in dirs:
+            req = self.request_file(directory=self.base / sub)
+            for extra in (["--dry-run"], []):
+                rc, out = self.dry_run(
+                    "submit", "--model", "gemini-4-neon", "--requests", str(req), *extra,
+                    env={"PATH": str(empty)},
+                )
+                self.assertEqual((rc, out["code"]), (2, "academy_path"), sub)
+        link = self.base / "plain.jsonl"
+        link.symlink_to(self.request_file(directory=self.base / "edu-x"))
+        rc, out = self.dry_run(
+            "submit", "--model", "gemini-4-neon", "--requests", str(link), "--dry-run", env={"PATH": str(empty)}
+        )
+        self.assertEqual((rc, out["code"]), (2, "academy_path"))
 
 
 if __name__ == "__main__":
