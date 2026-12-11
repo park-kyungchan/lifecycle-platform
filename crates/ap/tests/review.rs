@@ -1040,7 +1040,22 @@ fn carry_forward_accepted_on_base_only_merge_with_same_patch_id() {
 // spec: specs/ap/review.md#R4
 #[test]
 fn carry_forward_uses_carry_review_action_when_prior_review_names_a_unit() {
-    let repo = TempRepo::new("unit");
+    unit_carry("unit", None);
+}
+
+// spec: specs/ap/review.md#R4
+// spec: specs/ap/unit-run.md#R37
+// spec: specs/ap/merge.md#R2
+#[test]
+fn a_unit_carry_passes_the_admission_exactly_when_the_prior_review_holds_it() {
+    unit_carry("admitted", Some(true));
+    unit_carry("not-admitted", Some(false));
+}
+
+/// A carry of a unit's review through `carry_review`, the prior review holding `same_family_admitted` as given:
+/// the parameter is passed true only when it holds true.
+fn unit_carry(name: &str, admitted: Option<bool>) {
+    let repo = TempRepo::new(name);
     let prompt_hash = hash(b"Review this head\n");
     let report_hash = hash(VERDICT);
 
@@ -1081,6 +1096,11 @@ fn carry_forward_uses_carry_review_action_when_prior_review_names_a_unit() {
             "closed_at": "2026-12-09T08:00:00Z",
         }),
     );
+    let mut prior = prior;
+    if let Some(admitted) = admitted {
+        prior["head"]["fields"]["same_family_admitted"] =
+            json!({"kind": "value", "value": admitted});
+    }
     let new_id = json!({
         "object_type": "review",
         "namespace": {"instance": "vps://palantirkc", "account": "root"},
@@ -1090,11 +1110,11 @@ fn carry_forward_uses_carry_review_action_when_prior_review_names_a_unit() {
         "rv-carry-{}",
         &hash(format!("rev-u1\n{h2}").as_bytes())[..40]
     );
-    let mut carry_step = apply(
-        "carry_review",
-        carry_req,
-        json!({"review": prior["id"], "unit": unit_id, "head": h2}),
-    );
+    let mut parameters = json!({"review": prior["id"], "unit": unit_id, "head": h2});
+    if admitted == Some(true) {
+        parameters["same_family_admitted"] = json!(true);
+    }
+    let mut carry_step = apply("carry_review", carry_req, parameters);
     carry_step.bytes = serde_json::to_vec(&json!({
         "status": "ok",
         "result": {"outcome": "applied", "edits": [{"change": "initial", "id": new_id}]},
