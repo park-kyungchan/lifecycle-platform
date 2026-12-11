@@ -2315,7 +2315,12 @@ fn start_admits_same_family_when_others_short() {
         ),
     ])
     .with_policy(&policy);
-    let (v, code) = execute(&mut s, "start", &admission_request("opus", Some("anthropic"))).unwrap();
+    let (v, code) = execute(
+        &mut s,
+        "start",
+        &admission_request("opus", Some("anthropic")),
+    )
+    .unwrap();
     assert_eq!((code, v["outcome"].as_str()), (0, Some("applied")), "{v}");
     s.finish();
     // The same for the look on the openai family while Claude's own account reads short.
