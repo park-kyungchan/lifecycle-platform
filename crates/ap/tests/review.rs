@@ -20,6 +20,9 @@ const REPORT: &str = "/root/workspace/work/example/report.md";
 const WT: &str = "/root/workspace/work/example/wt/repo";
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const BASE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const POLICY: &str = "/etc/agent-platform/policy.json";
+/// The scripted wall clock, 2026-11-14T09:30:00Z.
+const NOW: u64 = 1_794_648_600;
 const VERDICT: &[u8] = b"Verdict: accept\nEvidence\n";
 fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -51,6 +54,7 @@ struct Script {
     files: BTreeMap<String, Vec<u8>>,
     cwd: PathBuf,
     calls: Vec<(String, Vec<String>, Value)>,
+    policy: bool,
 }
 impl Script {
     fn new(steps: Vec<Step>) -> Self {
@@ -62,7 +66,15 @@ impl Script {
             ]),
             cwd: TASK.into(),
             calls: vec![],
+            policy: false,
         }
+    }
+    /// The host's policy file holds `policy` (none without this call).
+    fn with_policy(mut self, policy: &Value) -> Self {
+        self.files
+            .insert(POLICY.into(), serde_json::to_vec(policy).unwrap());
+        self.policy = true;
+        self
     }
     fn finish(&self) {
         assert!(self.steps.is_empty(), "expected call omitted");
@@ -97,6 +109,12 @@ impl System for Script {
     }
     fn cwd(&self) -> std::io::Result<PathBuf> {
         Ok(self.cwd.clone())
+    }
+    fn policy_file(&self) -> Option<PathBuf> {
+        self.policy.then(|| POLICY.into())
+    }
+    fn wall(&self) -> std::time::SystemTime {
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(NOW)
     }
 }
 fn get(kind: &str, fields: Value) -> Step {
@@ -2218,4 +2236,212 @@ fn start_records_author_family_and_unitless_carry_copies_it() {
     assert_eq!(code, 0, "{ans}");
     assert_eq!(ans["outcome"], "carried");
     s.finish();
+}
+
+/// A policy with `routing.cross_family` `cross` (absent when `None`) and a `quota_routing` of two tiers: Claude's own
+/// model (account `/scratch/a`) and one of the openai family read through account `/scratch/o`.
+fn admission_policy(cross: Option<bool>) -> Value {
+    let mut p = json!({"models": {"allowed": ["opus", "gpt-6.2-sol"], "never": []},
+        "accounts": {"claude": ["/scratch/a"], "claude/gpt-6.2-sol": ["/scratch/o"]},
+        "routing": {},
+        "quota_routing": {"min_remaining_percent": 15, "tiers": {"large": [
+            {"runtime": "claude", "model": "opus", "effort": "high"},
+            {"runtime": "claude", "model": "gpt-6.2-sol", "effort": "high"}]}}});
+    if let Some(cross) = cross {
+        p["routing"]["cross_family"] = json!(cross);
+    }
+    p
+}
+/// The one `ont search` of `run` of the quota snapshot: the other family's account `o` has used `used` (a fraction).
+fn quota_search(used: Option<f64>) -> Step {
+    let objects: Vec<Value> = used
+        .map(|used| {
+            let at = "2026-11-14T09:00:00Z";
+            let limit = json!({"window": "five_hour", "utilization": used}).to_string();
+            let field = |v: &str| json!({"kind": "value", "value": v});
+            json!({"id": id("run"), "head": {"fields": {
+                "account": field("o"), "ended_at": field(at), "limit": field(&limit)}}})
+        })
+        .into_iter()
+        .collect();
+    step(
+        "ont",
+        "search",
+        json!({"object_type": "run", "where": {"all": [
+            {"eq": ["runtime", "claude"]}, {"ge": ["started_at", "2026-11-14T03:30:00Z"]}]},
+            "limit": 15}),
+        json!({"status": "ok", "result": {"basis": {"qualified": true}, "objects": objects,
+            "continuation": null}}),
+    )
+}
+/// The `start_unit_review` apply of `start_request` with `model`, its `family` and the `extra` members.
+fn admission_apply(model: &str, family: &str, extra: Value) -> Step {
+    let prompt_hash = hash(b"Review this head\n");
+    let mut parameters = json!({"kind":"packet","head":HEAD,"base":BASE,"repository":"owner/repo","pull_request":12,"model":model,"family":family,"effort":"high","prompt":PROMPT,"prompt_sha256":prompt_hash});
+    for (k, v) in extra.as_object().unwrap() {
+        parameters[k] = v.clone();
+    }
+    apply(
+        "start_unit_review",
+        format!(
+            "rv-start-{}",
+            &hash(format!("example\npacket\n{HEAD}\n{prompt_hash}").as_bytes())[..40]
+        ),
+        parameters,
+    )
+}
+fn admission_request(model: &str, author_family: Option<&str>) -> Value {
+    let mut r = start_request();
+    r["model"] = json!(model);
+    if let Some(f) = author_family {
+        r["author_family"] = json!(f);
+    }
+    r
+}
+
+// spec: specs/ap/review.md#R6
+#[test]
+fn start_admits_same_family_when_others_short() {
+    // The look on the author's family while the other family reads 5 per cent under the minimum of 15: admitted,
+    // after one read of the quota's runs and before the pull request and the apply.
+    let policy = admission_policy(Some(true));
+    let mut s = Script::new(vec![
+        quota_search(Some(0.95)),
+        pr(HEAD, "OPEN", "main"),
+        admission_apply(
+            "opus",
+            "anthropic",
+            json!({"author_family": "anthropic", "same_family_admitted": true}),
+        ),
+    ])
+    .with_policy(&policy);
+    let (v, code) = execute(&mut s, "start", &admission_request("opus", Some("anthropic"))).unwrap();
+    assert_eq!((code, v["outcome"].as_str()), (0, Some("applied")), "{v}");
+    s.finish();
+    // The same for the look on the openai family while Claude's own account reads short.
+    let mut s = Script::new(vec![
+        step(
+            "ont",
+            "search",
+            json!({"object_type": "run", "where": {"all": [
+                {"eq": ["runtime", "claude"]}, {"ge": ["started_at", "2026-11-14T03:30:00Z"]}]},
+                "limit": 15}),
+            json!({"status": "ok", "result": {"basis": {"qualified": true}, "objects": [
+                {"id": id("run"), "head": {"fields": {
+                    "account": {"kind": "value", "value": "a"},
+                    "ended_at": {"kind": "value", "value": "2026-11-14T09:00:00Z"},
+                    "limit": {"kind": "value", "value": json!({"window": "five_hour", "utilization": 0.9}).to_string()}}}}],
+                "continuation": null}}),
+        ),
+        pr(HEAD, "OPEN", "main"),
+        admission_apply(
+            "gpt-6.2-sol",
+            "openai",
+            json!({"author_family": "openai", "same_family_admitted": true}),
+        ),
+    ])
+    .with_policy(&policy);
+    let req = admission_request("gpt-6.2-sol", Some("openai"));
+    assert_eq!(execute(&mut s, "start", &req).unwrap().1, 0);
+    s.finish();
+    // A review of another family than the author's records no admission and reads no quota.
+    let mut s = Script::new(vec![
+        pr(HEAD, "OPEN", "main"),
+        admission_apply("opus", "anthropic", json!({"author_family": "openai"})),
+    ])
+    .with_policy(&policy);
+    assert_eq!(
+        execute(&mut s, "start", &admission_request("opus", Some("openai")))
+            .unwrap()
+            .1,
+        0
+    );
+    s.finish();
+    // With `cross_family` false and equal families the admission is recorded without a quota read.
+    let mut s = Script::new(vec![
+        pr(HEAD, "OPEN", "main"),
+        admission_apply(
+            "opus",
+            "anthropic",
+            json!({"author_family": "anthropic", "same_family_admitted": true}),
+        ),
+    ])
+    .with_policy(&admission_policy(Some(false)));
+    let req = admission_request("opus", Some("anthropic"));
+    assert_eq!(execute(&mut s, "start", &req).unwrap().1, 0);
+    s.finish();
+    // Without the member, and without a policy, nothing is recorded.
+    for policy in [Some(admission_policy(None)), None] {
+        let mut s = Script::new(vec![
+            pr(HEAD, "OPEN", "main"),
+            admission_apply("opus", "anthropic", json!({"author_family": "anthropic"})),
+        ]);
+        if let Some(policy) = &policy {
+            s = s.with_policy(policy);
+        }
+        let req = admission_request("opus", Some("anthropic"));
+        assert_eq!(execute(&mut s, "start", &req).unwrap().1, 0);
+        s.finish();
+    }
+    // A review with a unit starts as on the base: no author family needed, no admission, no quota read.
+    let mut s = Script::new(vec![
+        pr(HEAD, "OPEN", "main"),
+        admission_apply("opus", "anthropic", json!({"unit": "u-1"})),
+    ])
+    .with_policy(&policy);
+    let mut req = admission_request("opus", None);
+    req["unit"] = json!("u-1");
+    assert_eq!(execute(&mut s, "start", &req).unwrap().1, 0);
+    s.finish();
+}
+
+// spec: specs/ap/review.md#R6
+#[test]
+fn start_refuses_same_family_when_others_not_short() {
+    let policy = admission_policy(Some(true));
+    let want = json!({"family": "anthropic", "author_family": "anthropic"});
+    // The other family at 50 per cent used (50 remaining, over the minimum), unmeasured, or the policy without
+    // `quota_routing`: refused after the one read of the runs (none without `quota_routing`), before the pull
+    // request, the apply and the prompt file (removed here).
+    let no_quota = {
+        let mut p = admission_policy(Some(true));
+        p.as_object_mut().unwrap().remove("quota_routing");
+        p
+    };
+    for (policy, steps) in [
+        (&policy, vec![quota_search(Some(0.5))]),
+        (&policy, vec![quota_search(None)]),
+        (&no_quota, vec![]),
+    ] {
+        let mut s = Script::new(steps).with_policy(policy);
+        s.files.remove(PROMPT);
+        let req = admission_request("opus", Some("anthropic"));
+        let detail = refusal(&mut s, "start", &req, "review_same_family", "model");
+        assert_eq!(detail, want);
+    }
+}
+
+// spec: specs/ap/review.md#R6
+#[test]
+fn start_requires_author_family_without_unit() {
+    // `cross_family` true, a pull request, no unit and no `author_family`: `invalid_input` before any call.
+    let mut s = Script::new(vec![]).with_policy(&admission_policy(Some(true)));
+    let req = admission_request("opus", None);
+    refusal(&mut s, "start", &req, "invalid_input", "author_family");
+    assert!(s.calls.is_empty(), "{:?}", s.calls);
+    // Not for `cross_family` false or absent (the base starts it).
+    for cross in [Some(false), None] {
+        let mut s = Script::new(vec![
+            pr(HEAD, "OPEN", "main"),
+            admission_apply("opus", "anthropic", json!({})),
+        ])
+        .with_policy(&admission_policy(cross));
+        assert_eq!(
+            execute(&mut s, "start", &admission_request("opus", None))
+                .unwrap()
+                .1,
+            0
+        );
+        s.finish();
+    }
 }
