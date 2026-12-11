@@ -330,9 +330,10 @@ the path of its object (`specs/ap/archive.md` R31) and its `remote_id`.
   `20-engineering`; `03-기타` and `06-가족` to `30-personal`; `05-교회` moves only after its paused copy has
   ended and been checked (finding duc-reminder-05-copy-paused). A move is a server-side directory move of one
   remote: ids stay, so the uploader's folder id keeps working. Undo: the move back.
-- 10.2 Remotes. One remote an area, `gdrive-<area>` (`gdrive-00-system`, ...), of the dedicated client of
-  `gdrive-ultra`, scope `drive`, `root_folder_id` the area's folder id. A host step of the Lead writes them with
-  `rclone config create`, the client fields read from `gdrive-ultra` inside one process and never printed.
+- 10.2 Remotes. One remote an area, `gdrive-<area>` (`gdrive-00-system`, ...), of type `alias` whose `remote` is
+  `gdrive-ultra:<area>`: every area remote goes through the one dedicated client of `gdrive-ultra`, and no token or
+  client secret is copied into a second section. A host step of the Lead writes them with `rclone config create`.
+  Undo: `rclone config delete <name>`.
 - 10.3 Writers. (a) Store backups, the drill and `ap-archive` read the remote of `backup.json`: a unit makes that
   file tracked (`host/etc/agent-platform/backup.json`, `remote` `gdrive-00-system:vps-store-backup-enc`) and
   installed by `install-etc.sh` as a second target with the same check and backup of the file it replaces.
