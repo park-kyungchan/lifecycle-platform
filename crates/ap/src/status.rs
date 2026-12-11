@@ -1125,7 +1125,8 @@ fn dispatch(
 const OVERLAP_LIMIT: usize = 50;
 
 /// Keep the first row for each `(unit, other_unit)` pair (the first shared pattern in SQL order),
-/// capped at `OVERLAP_LIMIT` pairs.
+/// whole (so `state` and `other_state` stay), capped at `OVERLAP_LIMIT` pairs. The function itself
+/// returns at most 50 rows before this keeps one per pair, so rows past 50 are not listed.
 fn first_overlaps(raw: Value) -> Value {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
@@ -1975,12 +1976,18 @@ fn sql_brief_text(v: &Value) -> String {
         ));
     }
     for overlap in overlaps {
+        let state = |key: &str| match overlap[key].as_str() {
+            Some(s) if !s.is_empty() => format!(" ({})", one(s)),
+            _ => String::new(),
+        };
         out.push_str(&format!(
-            "overlap {} [{}] <-> {} [{}]: {}\n",
+            "overlap {} [{}]{} <-> {} [{}]{}: {}\n",
             one(text(&overlap["unit"])),
             one(text(&overlap["intent"])),
+            state("state"),
             one(text(&overlap["other_unit"])),
             one(text(&overlap["other_intent"])),
+            state("other_state"),
             one(text(&overlap["pattern"])),
         ));
     }

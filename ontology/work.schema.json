@@ -1,7 +1,7 @@
 {
  "format": "ontology-schema/v1",
  "domain": "work",
- "version": 37,
+ "version": 38,
  "namespace": {
   "instance": "vps://palantirkc",
   "account": "root"
@@ -15176,7 +15176,7 @@
   },
   "sql_write_set_overlap": {
    "kind": "sql",
-   "description": "Pairs of open units of different intents whose write sets hold the same pattern or one's pattern is a directory of the other's path (version 34).",
+   "description": "Pairs of units of different intents in the states draft, ready, running, accepted and stopped, each with a non-empty write set, that hold the same pattern or one's pattern is a directory of the other's path; each row names the two units' states; at most 50 rows (version 38).",
    "parameters": {},
    "returns": {
     "array": {
@@ -15185,12 +15185,14 @@
       "other_unit": "string",
       "intent": "string",
       "other_intent": "string",
+      "state": "string",
+      "other_state": "string",
       "pattern": "string"
      }
     }
    },
    "answer_bytes": 65536,
-   "sql": "SELECT a._key AS unit, b._key AS other_unit, coalesce(json_extract(a.intent, '$.native_key'), '') AS intent, coalesce(json_extract(b.intent, '$.native_key'), '') AS other_intent, x.value AS pattern FROM object_unit AS a JOIN json_each(a.write_set) AS x JOIN object_unit AS b ON a._key < b._key JOIN json_each(b.write_set) AS y WHERE a.state IN ('ready', 'running', 'accepted', 'stopped') AND b.state IN ('ready', 'running', 'accepted', 'stopped') AND coalesce(a.repository, '') = coalesce(b.repository, '') AND coalesce(json_extract(a.intent, '$.native_key'), '') <> coalesce(json_extract(b.intent, '$.native_key'), '') AND (x.value = y.value OR (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) OR (y.value LIKE '%/**' AND substr(x.value, 1, length(y.value) - 2) = substr(y.value, 1, length(y.value) - 2))) ORDER BY 1, 2, 5 LIMIT 50"
+   "sql": "SELECT a._key AS unit, b._key AS other_unit, coalesce(json_extract(a.intent, '$.native_key'), '') AS intent, coalesce(json_extract(b.intent, '$.native_key'), '') AS other_intent, a.state AS state, b.state AS other_state, x.value AS pattern FROM object_unit AS a JOIN json_each(a.write_set) AS x JOIN object_unit AS b ON a._key < b._key JOIN json_each(b.write_set) AS y WHERE a.state IN ('draft', 'ready', 'running', 'accepted', 'stopped') AND b.state IN ('draft', 'ready', 'running', 'accepted', 'stopped') AND coalesce(a.repository, '') = coalesce(b.repository, '') AND coalesce(json_extract(a.intent, '$.native_key'), '') <> coalesce(json_extract(b.intent, '$.native_key'), '') AND (x.value = y.value OR (x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)) OR (y.value LIKE '%/**' AND substr(x.value, 1, length(y.value) - 2) = substr(y.value, 1, length(y.value) - 2))) ORDER BY 1, 2, 5 LIMIT 50"
   }
  },
  "grants": [

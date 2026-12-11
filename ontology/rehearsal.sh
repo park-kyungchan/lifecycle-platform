@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fast ont-sql v37 schema rehearsal for ontology/work.schema.json.
+# Fast ont-sql v38 schema rehearsal for ontology/work.schema.json.
 # Usage: bash ontology/rehearsal.sh /path/to/ont
 set -euo pipefail
 [[ $# == 1 ]] || { echo 'usage: rehearsal.sh /path/to/ont' >&2; exit 2; }
@@ -75,7 +75,7 @@ def created(res, kind):
     return next(e["id"] for e in res["edits"] if e["id"]["object_type"] == kind and e["change"] == "initial")
 
 
-# 1. Seed roles.json from deploy/roles.json and install work@37 into the fresh ont-sql store.
+# 1. Seed roles.json from deploy/roles.json and install work@38 into the fresh ont-sql store.
 all_roles = sorted(json.loads(ROLES_SRC.read_text(encoding="utf-8"))["principals"]["uid:0"])
 principals = {"uid:0": all_roles}
 if os.geteuid() != 0:
@@ -84,12 +84,12 @@ if os.geteuid() != 0:
 (STORE / "roles.json").chmod(0o644)
 
 schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
-assert schema["version"] == 37, schema["version"]
+assert schema["version"] == 38, schema["version"]
 inst = ok(["schema", "install", str(SCHEMA)])
-assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 37 and (STORE / "work.sqlite").is_file(), inst
+assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 38 and (STORE / "work.sqlite").is_file(), inst
 
 desc = ok(["describe"])
-assert desc["schema"]["work"]["version"] == 37
+assert desc["schema"]["work"]["version"] == 38
 assert len(desc["result"]["object_types"]) == len(schema["object_types"])
 assert len(desc["result"]["action_types"]) == len(schema["action_types"])
 
@@ -582,5 +582,37 @@ admit_merge = created(apply("request_merge", "admit-mreq", {
 }, role="dispatch"), "merge")
 assert admit_merge["object_type"] == "merge", admit_merge
 
-print("v37 ont-sql rehearsal: ok")
+# 14. work@38: sql_write_set_overlap reads drafts beside ready, running, accepted and stopped units and names both states;
+#     a pair within one intent and a draft with an empty write set stay out.
+ov_before = fn("sql_write_set_overlap", {}, "watch")
+intent_b = oid("intent", "rehearsal-v38-b")
+apply("draft_intent", "ov-intent-b", {"intent": intent_b, "origin": req_id, "outcome": "Second intent for the overlap rehearsal.", "first_user": "Rehearsal."})
+apply("add_criterion", "ov-crit-b", {"intent": intent_b, "statement": "The overlap rows name both states.", "check": "bash ontology/rehearsal.sh /usr/local/bin/ont"})
+ov_yes = created(apply("record_request", "req-ov-yes", dict(req_p, kind="answer", words="Confirmed.", said_at=utc(NOW + 5))), "request")
+apply("route_request", "route-ov-yes", {"request": ov_yes, "subject": intent_b})
+apply("confirm_intent", "ov-confirm-b", {"intent": intent_b, "by": ov_yes})
+ov_unit = lambda key, intent, objective, pattern: apply("add_unit", "ov-add-" + key, {
+    "unit": oid("unit", "ov-" + key), "lane": "objective", "class": "plain", "intent": intent, "objective": objective,
+    "repository": "owner/repo", "write_set": [pattern],
+    "acceptance": [{"check": "./check", "kind": "invariant"}], "implementer": tier, "verifier": tier})
+ov_unit("a", intent_id, "Draft of the first intent.", "rehearsal-overlap/**")
+ov_unit("b", intent_b, "Draft of the second intent.", "rehearsal-overlap/page.md")
+ov_unit("c", intent_id, "Second draft of the first intent.", "rehearsal-overlap/page.md")
+ov_rows = [r for r in fn("sql_write_set_overlap", {}, "watch") if r["pattern"].startswith("rehearsal-overlap/")]
+assert len(ov_rows) == 2 and all(r["state"] == "draft" and r["other_state"] == "draft" for r in ov_rows), ov_rows
+assert all(r["intent"] != r["other_intent"] for r in ov_rows), ov_rows  # the pair within one intent stays out
+assert {r["intent"] for r in ov_rows} | {r["other_intent"] for r in ov_rows} == {"rehearsal-v30", "rehearsal-v38-b"}, ov_rows
+
+# One of the pair becomes ready: its row names that state.
+ov_plan = created(apply("start_unit_review", "ov-plan-rev", {"kind": "plan", "head": head_sha, "model": "fixture-model", "effort": "high",
+                                                             "prompt": "/tmp/pp.md", "prompt_sha256": "d" * 64, "intent": intent_b, "round": 1}, role="dispatch"), "review")
+apply("close_unit_review", "ov-plan-rev-close", {"review": ov_plan, "verdict": "accept", "report": "/tmp/pr.md", "report_sha256": "e" * 64,
+                                                 "session": "rehearsal-reviewer"}, role="dispatch")
+apply("ready_unit", "ov-ready-b", {"unit": oid("unit", "ov-b"), "intent": intent_b})
+ov_rows = [r for r in fn("sql_write_set_overlap", {}, "watch") if r["pattern"].startswith("rehearsal-overlap/")]
+ov_states = sorted(tuple(sorted((r["state"], r["other_state"]))) for r in ov_rows)
+assert ov_states == [("draft", "ready"), ("draft", "ready")], ov_rows
+assert len(fn("sql_write_set_overlap", {}, "watch")) == len(ov_before) + 2, ov_rows
+
+print("v38 ont-sql rehearsal: ok")
 PY

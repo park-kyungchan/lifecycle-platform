@@ -5180,6 +5180,8 @@ fn r58_sql_brief_runs_sql_functions_and_formats_json_and_text() {
                 "other_unit": "u-b",
                 "intent": "i-1",
                 "other_intent": "i-2",
+                "state": "draft",
+                "other_state": "running",
                 "pattern": "crates/ap/src/**"
             },
             {
@@ -5187,6 +5189,8 @@ fn r58_sql_brief_runs_sql_functions_and_formats_json_and_text() {
                 "other_unit": "u-b",
                 "intent": "i-1",
                 "other_intent": "i-2",
+                "state": "draft",
+                "other_state": "running",
                 "pattern": "specs/ap/status.md"
             },
             {
@@ -5194,6 +5198,8 @@ fn r58_sql_brief_runs_sql_functions_and_formats_json_and_text() {
                 "other_unit": "u-d",
                 "intent": "i-2",
                 "other_intent": "i-3",
+                "state": "ready",
+                "other_state": "draft",
                 "pattern": "docs/foo.md\nbar"
             }
         ]),
@@ -5227,6 +5233,8 @@ fn r58_sql_brief_runs_sql_functions_and_formats_json_and_text() {
                 "other_unit": "u-b",
                 "intent": "i-1",
                 "other_intent": "i-2",
+                "state": "draft",
+                "other_state": "running",
                 "pattern": "crates/ap/src/**"
             },
             {
@@ -5234,6 +5242,8 @@ fn r58_sql_brief_runs_sql_functions_and_formats_json_and_text() {
                 "other_unit": "u-d",
                 "intent": "i-2",
                 "other_intent": "i-3",
+                "state": "ready",
+                "other_state": "draft",
                 "pattern": "docs/foo.md\nbar"
             }
         ])
@@ -5249,11 +5259,11 @@ fn r58_sql_brief_runs_sql_functions_and_formats_json_and_text() {
         "{rendered}"
     );
     assert!(
-        rendered.contains("overlap u-a [i-1] <-> u-b [i-2]: crates/ap/src/**\n"),
+        rendered.contains("overlap u-a [i-1] (draft) <-> u-b [i-2] (running): crates/ap/src/**\n"),
         "{rendered}"
     );
     assert!(
-        rendered.contains("overlap u-c [i-2] <-> u-d [i-3]: docs/foo.md bar\n"),
+        rendered.contains("overlap u-c [i-2] (ready) <-> u-d [i-3] (draft): docs/foo.md bar\n"),
         "{rendered}"
     );
     assert!(
