@@ -614,5 +614,15 @@ ov_states = sorted(tuple(sorted((r["state"], r["other_state"]))) for r in ov_row
 assert ov_states == [("draft", "ready"), ("draft", "ready")], ov_rows
 assert len(fn("sql_write_set_overlap", {}, "watch")) == len(ov_before) + 2, ov_rows
 
+# Rows of one pair come in the order of the pattern, whatever order the write sets list them in.
+for key, intent in (("d", intent_id), ("e", intent_b)):
+    apply("add_unit", "ov-add-" + key, {
+        "unit": oid("unit", "ov-" + key), "lane": "objective", "class": "plain", "intent": intent,
+        "objective": "Two patterns, listed out of order.", "repository": "owner/repo",
+        "write_set": ["rehearsal-order/b.md", "rehearsal-order/a.md"],
+        "acceptance": [{"check": "./check", "kind": "invariant"}], "implementer": tier, "verifier": tier})
+ov_order = [r["pattern"] for r in fn("sql_write_set_overlap", {}, "watch") if r["pattern"].startswith("rehearsal-order/")]
+assert ov_order == ["rehearsal-order/a.md", "rehearsal-order/b.md"], ov_order
+
 print("v38 ont-sql rehearsal: ok")
 PY
