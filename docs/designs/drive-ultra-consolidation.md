@@ -352,3 +352,15 @@ the path of its object (`specs/ap/archive.md` R31) and its `remote_id`.
   used by the Lead for moves and reads, by no timer; the trash keeps a deleted object 30
   days. 9.10 stays open: a remote that cannot delete is not possible with Drive scopes; the protection is the
   encrypted copy count (the store backups keep 24 and 30 daily) and the restore drill.
+- 10.7 Departures, named. (a) The intent's constraint asked that the move of `vps-store-backup-enc` come with a pull
+  request changing `backup.json`; the folders moved by a host step and `root_folder_id` of `gdrive-lifecycle` lives
+  only in the host's rclone configuration: a host rebuilt from the repository writes `vps-*-enc` at the Drive root
+  until that setting is made again. `docs/storage-policy.md` and `deploy/README.md` (section on the store's backup)
+  state it. (b) The policy criterion asks that every writer target its own area remote; the writers keep
+  `gdrive-lifecycle`, whose root is `00-system`, because its scope `drive.file` cannot delete the other areas.
+- 10.8 The removal of rebuildable directories is no longer by hand after duc-task-dirs: its verb
+  `prune-rebuildable` plans a manifest with an id, takes a word whose target is `ap-archive:rebuildable:<id>`
+  (the 300 bytes of a target cannot name the directories), refuses a path outside that manifest, holds the build
+  lock and re-checks each directory; R41 loses `[draft]` saying so. The removal of 2026-12-11T15:12Z was the last by
+  a script of the Lead (finding duc-rebuildable-removed-20261211).
+
