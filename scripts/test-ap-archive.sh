@@ -3,8 +3,10 @@
 # real `zstd` (a fake of it on a check host that has none), every path under one temporary directory but the GnuPG homes of the runs under /dev/shm (R21): the
 # forms that answer `usage`, the selection of whole old sessions in a scratch tree, plan, the upload as ciphertext,
 # its verification against the fake remote, check-restore to `restorable` with every SHA-256 equal, each refusal and
-# each failed step, the lock, a run killed during the upload and the abandonment that follows. No network, no real
-# remote, no host record. Run by ./check.
+# each failed step, the lock, a run killed during the upload and the abandonment that follows; then restore (every
+# SHA-256 compared, unsafe members), prune (the owner word, a session whole or not at all, changed and open files under a
+# scratch /proc) and close, each on its own scratch tree and state. No network, no real remote, no host record or store.
+# Run by ./check.
 set -uo pipefail
 tool=${1:-$(cd "$(dirname "$0")" && pwd -P)/ap-archive}
 [ -d /dev/shm ] || { echo "FAIL /dev/shm is absent: the GnuPG home of a run lives there"; exit 1; }
@@ -86,7 +88,81 @@ case "$mode" in
 esac
 FAKE
 printf '#!/usr/bin/env bash\necho "gpgconf $*" >> "$FAKE_LOG"\n' > "$fake/gpgconf"
-printf '#!/usr/bin/env bash\necho "ont $*" >> "$FAKE_LOG"\nexit 9\n' > "$fake/ont"
+# fake ont: the owner words are $FAKE_DIR/words.json (rows key, status, act_class, target), the applied requests
+# $FAKE_DIR/applied.json. Each call is logged `ont <args>` and `ont-env ONT_ROLE=<value|unset>`, its request in
+# ont-bodies.log; it prints a secret on standard error. search: FAKE_PAGE rows a page (default 2) with a continuation,
+# FAKE_DUP_KEY=<key> that word twice. get: `unavailable` for a key it does not hold. action validate|apply --client <c>
+# of use_owner_word: the criteria of the schema (role lead, word granted, act class, target); FAKE_VALIDATE_FAIL=<code>
+# fails that criterion, FAKE_VALIDATE_REFUSE=<code> refuses the validate with that code; apply: `already_applied` for a
+# (client, agent, request id) it applied, else the word becomes used; FAKE_APPLY=refuse (submission_criteria),
+# kill-before (kills its parent before it applies), kill-after (kills its parent after it applied).
+cat > "$fake/ont" <<'FAKE'
+#!/usr/bin/env -S python3 -I
+import json, os, sys
+d, log = os.environ["FAKE_DIR"], os.environ["FAKE_LOG"]
+args, env = sys.argv[1:], os.environ.get
+with open(log, "a") as f:
+    f.write("ont " + " ".join(args) + "\n" + "ont-env ONT_ROLE=" + env("ONT_ROLE", "unset") + "\n")
+raw = sys.stdin.read()
+with open(os.path.join(d, "ont-bodies.log"), "a") as f:
+    f.write(" ".join(args) + " " + raw.strip() + "\n")
+print("SECRET_TOKEN", file=sys.stderr)
+body = json.loads(raw)
+NS = {"instance": "vps://palantirkc", "account": "root"}
+wp, ap = os.path.join(d, "words.json"), os.path.join(d, "applied.json")
+words = json.load(open(wp)) if os.path.exists(wp) else []
+def ident(k):
+    return {"object_type": "owner_word", "namespace": NS, "native_key": k}
+def fields(w):
+    v = lambda x: {"kind": "value", "value": x} if x is not None else {"kind": "absent"}
+    return {"status": v(w["status"]), "act_class": v(w["act_class"]), "target": v(w.get("target")), "request": v(None)}
+def answer(result):
+    print(json.dumps({"status": "ok", "result": result})); sys.exit(0)
+def refused(code, **kw):
+    print(json.dumps(dict(status="refused", code=code, hint="h", **kw))); sys.exit(2)
+if args == ["search"]:
+    rows = words + [w for w in words if w["key"] == env("FAKE_DUP_KEY")]
+    page, start = int(env("FAKE_PAGE", "2")), int(body.get("continuation", "c1:0").split(":")[1])
+    cont = f"c1:{start + page}" if start + page < len(rows) else None
+    answer({"objects": [{"id": ident(w["key"]), "title": w["act_class"], "head": {"revision": "r1", "fields": fields(w)}}
+                        for w in rows[start:start + page]], "basis": {"qualified": True}, "continuation": cont})
+if args == ["get"]:
+    found = [w for w in words if body["id"] == ident(w["key"])]
+    if not found:
+        refused("unavailable")
+    answer({"objects": [{"id": body["id"], "head": "r1", "observations": [{"revision": "r1", "fields": fields(found[0])}]}]})
+if args[:2] in (["action", "validate"], ["action", "apply"]) and len(args) == 4 and args[2] == "--client":
+    apply = args[1] == "apply"
+    if apply and env("FAKE_APPLY") == "kill-before":
+        os.kill(os.getppid(), 9); sys.exit(1)
+    if not apply and env("FAKE_VALIDATE_REFUSE"):
+        refused(env("FAKE_VALIDATE_REFUSE"))
+    if body.get("action_type") != "use_owner_word":
+        refused("unknown_action")
+    applied = json.load(open(ap)) if os.path.exists(ap) else {}
+    rk = f'{args[3]}|{body.get("agent")}|{body.get("request_id")}'
+    if apply and rk in applied:
+        answer({"outcome": "already_applied", "action_id": applied[rk], "edits": []})
+    p = body["parameters"]
+    w = next((w for w in words if p["owner_word"] == ident(w["key"])), None)
+    crit = [("not_the_lead", body.get("role") == "lead"),
+            ("word_not_granted", w is not None and w["status"] == "granted" and env("FAKE_VALIDATE_FAIL") != "word_not_granted"
+             and not (apply and env("FAKE_APPLY") == "refuse")),
+            ("word_other_act", w is not None and w["act_class"] == p["act_class"]),
+            ("in_store_act", p["act_class"] != "hold_lift"),
+            ("word_other_target", w is not None and w.get("target") is not None and w["target"] == p["target"])]
+    failed = [c for c, ok in crit if not ok]
+    if not apply:
+        answer({"valid": not failed, "criteria": [{"code": c, "passed": ok} for c, ok in crit], "basis": [], "edits": []})
+    if failed:
+        refused("submission_criteria", failed=failed)
+    w["status"] = "used"; json.dump(words, open(wp, "w"))
+    applied[rk] = f"act-{len(applied)}"; json.dump(applied, open(ap, "w"))
+    if env("FAKE_APPLY") == "kill-after":
+        os.kill(os.getppid(), 9); sys.exit(1)
+    answer({"outcome": "applied", "action_id": applied[rk], "edits": []})
+refused("invalid_request")
+FAKE
 chmod +x "$fake/rclone" "$fake/gpg" "$fake/gpgconf" "$fake/ont"
 # zstd: the real one when the host has it; else (or with TEST_FAKE_ZSTD=1) a fake that takes exactly the two argument
 # lists of the tool, `-q -c` (a line FAKEZSTD, then its input) and `-d -q -c` (the input without that line, else exit 1).
@@ -154,10 +230,15 @@ homes_gone() { ! sed -n 's|^home ||p' "$FAKE_LOG" | sort -u | while read -r h; d
 # spec: specs/ap/archive.md#R1
 # spec: specs/ap/archive.md#R3
 # spec: specs/ap/archive.md#R2
-# The forms this unit does not build, and every other list, answer `usage`: exit 2, one line on standard error, none on standard output.
+# The malformed forms of every verb, and every other list, answer `usage`: exit 2, one line on standard error, none on standard output.
 allusage=1
-for args in "" "frobnicate" "restore x --into $t/i --key-file $key" "prune x --owner-word k --client c --agent a --session s" \
-  "close x --client c --agent a --session s" "plan" "plan session-records extra" "plan session-records --x y" "upload" \
+for args in "" "frobnicate" "restore x --key-file $key" "restore x --into $t/i --into $t/i --key-file $key" "restore x --into $t/i" \
+  "restore x y --into $t/i --key-file $key" "restore --into $t/i --key-file $key" "restore x --into --key-file $key" \
+  "prune x --owner-word k --client c --agent a" "prune x --owner-word k --client c --agent a --session s --session s" \
+  "prune --owner-word k --client c --agent a --session s" "prune x --owner-word k --client c --agent a --session s --into d" \
+  "prune x --owner-word --client c --agent a --session s" "close x --owner-word k --client c --agent a --session s" \
+  "close x --client c --agent a" "close x y --client c --agent a --session s" "close --client c --agent a --session s" \
+  "plan" "plan session-records extra" "plan session-records --x y" "upload" \
   "upload --verify" "upload session-records --verify x" "upload --verify a --verify b" "check-restore x" \
   "check-restore x --key-file" "check-restore x --key-file $key --key-file $key" "check-restore x y --key-file $key" \
   "check-restore x --other v --key-file $key" "check-restore --key-file=$key x"; do
@@ -166,7 +247,9 @@ for args in "" "frobnicate" "restore x --into $t/i --key-file $key" "prune x --o
   { [ "$rc" -eq 2 ] && err_is usage && [ ! -s "$t/out" ]; } || { allusage=0; echo "  usage form: [$args] rc=$rc $(cat "$t/err")"; }
 done
 AP_ARCHIVE_NOW=yesterday run plan session-records; { [ "$rc" -eq 2 ] && err_is usage; } || allusage=0
-{ [ "$allusage" = 1 ] && [ ! -e "$state" ] && [ ! -s "$FAKE_LOG" ]; } && ok "usage: restore, prune, close and every other list exit 2 with {\"error\":{\"code\":\"usage\"}}, nothing made, no process" || bad "usage"
+# An AP_ARCHIVE_NOW later than the clock: usage, so the variable can only move the cutoff back.
+AP_ARCHIVE_NOW=2099-01-01T00:00:00Z run plan session-records; { [ "$rc" -eq 2 ] && err_is usage && [ ! -s "$t/out" ]; } || { allusage=0; echo "  a later AP_ARCHIVE_NOW rc=$rc"; }
+{ [ "$allusage" = 1 ] && [ ! -e "$state" ] && [ ! -s "$FAKE_LOG" ]; } && ok "usage: a malformed form of restore, prune or close, an AP_ARCHIVE_NOW later than the clock, and every other list exit 2 with {\"error\":{\"code\":\"usage\"}}, nothing made, no process" || bad "usage"
 run check-restore x --key-file "$key"; [ "$rc" -eq 2 ] && err_is unknown_record && ok "the options of a verb come in any order (check-restore <id> --key-file)" || bad "order rc=$rc"
 run check-restore --key-file "$key" x; [ "$rc" -eq 2 ] && err_is unknown_record && ok "the options of a verb come in any order (check-restore --key-file <path> <id>)" || bad "order2 rc=$rc"
 
@@ -352,9 +435,320 @@ run check-restore "$nid" --key-file "$key"; [ "$rc" -eq 0 ] && [ "$(js "$(out)" 
 lines_before=$(lines); reset; AP_ARCHIVE_NOW=2026-12-11T14:11:00Z run upload session-records
 { [ "$rc" -eq 3 ] && err_is stream_failed && [ "$(calls 'rclone rcat')" -eq 0 ] && [ "$(( $(lines) - lines_before ))" -eq 0 ]; } && ok "an id the log already holds: the upload fails before it writes, the remote object is not overwritten" || bad "reuse rc=$rc"
 
+# ---- restore, prune and close: their own scratch trees and state directory, so the tree and state above stay as the
+# invariants below read them. The open-file test reads AP_ARCHIVE_PROC, a scratch tree of <pid>/fd/<n> links.
+state=$t/state2; export AP_ARCHIVE_STATE=$state ONT_ROLE=watch ONT_AGENT=env-agent
+mkdir -p "$t/proc-none"; export AP_ARCHIVE_PROC=$t/proc-none
+: > "$t/words.json"; echo '[]' > "$t/words.json"
+minute=0
+# A record of its own tree, ended restorable: the tree $t/p/<name> (its project directory in $P), the id in $rid.
+record() {
+  local name=$1; shift
+  minute=$((minute+1)); P=$t/p/$name/projects/p; mkdir -p "$P"
+  "$@"
+  AP_ARCHIVE_ROOTS=$t/p/$name AP_ARCHIVE_NOW=$(printf '2026-12-11T13:%02d:00Z' "$minute") run upload session-records
+  rid=$(js "$(out)" 'r["id"]')
+  run check-restore "$rid" --key-file "$key"
+  [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["state"]')" = restorable ] || bad "record $name: rc=$rc $(cat "$t/err")"
+}
+word() { python3 -I -c 'import json, sys; p = sys.argv[1]; w = json.load(open(p)); w.append({"key": sys.argv[2], "status": sys.argv[3], "act_class": sys.argv[4], "target": sys.argv[5] or None}); json.dump(w, open(p, "w"))' "$t/words.json" "$@"; }
+word_status() { python3 -I -c 'import json, sys; print([w["status"] for w in json.load(open(sys.argv[1])) if w["key"] == sys.argv[2]][0])' "$t/words.json" "$1"; }
+pr() { run prune "$rid" --owner-word "$1" --client lead-cli --agent lead-agent --session sess-1; }
+snap() { (cd "$1" && find . -exec stat -c '%n %F %s %Y' {} + | sort; find . -type f -exec sha256sum {} + | sort); }
+states_of() { python3 -I -c 'import json, sys; print(" ".join(json.loads(l)["state"] for l in open(sys.argv[1]) if json.loads(l)["id"] == sys.argv[2]))' "$state/log.jsonl" "$1"; }
+counts() { js "$1" '" ".join(str(r[k]) for k in ("deleted", "kept_changed", "kept_open", "kept_with_session", "already_absent", "bytes_freed"))'; }
+two_files() { mk "$P/s1.jsonl" '{"s":1}' "$old"; mk "$P/s1/sub/a.txt" 'a of s1' "$old"; mk "$P/s2.jsonl" '{"s":2}' "$old"; }
+
+# spec: specs/ap/archive.md#R25
+test_prune_refuses_a_record_that_is_not_restorable() {
+  minute=$((minute+1)); P=$t/p/verified/projects/p; mkdir -p "$P"; two_files
+  AP_ARCHIVE_ROOTS=$t/p/verified AP_ARCHIVE_NOW=$(printf '2026-12-11T13:%02d:00Z' "$minute") run upload session-records
+  rid=$(js "$(out)" 'r["id"]'); word w-verified granted deletion "ap-archive:session-records:$rid"
+  snap "$t/p/verified" > "$t/snap.before"; lines_before=$(lines); reset
+  pr w-verified; r1=$rc; e1=$(cat "$t/err"); o1=$(out)
+  run prune no-such-id --owner-word w-verified --client lead-cli --agent lead-agent --session sess-1
+  { [ "$r1" -eq 2 ] && [ "$e1" = '{"error":{"code":"record_not_restorable"}}' ] && [ -z "$o1" ] && [ "$rc" -eq 2 ] && err_is unknown_record \
+    && [ "$(lines)" = "$lines_before" ] && [ "$(calls 'ont ')" -eq 0 ] && snap "$t/p/verified" | cmp -s - "$t/snap.before"; } \
+    && ok "prune of a verified record: record_not_restorable; of an unknown id: unknown_record; exit 2, no store call, nothing deleted" || bad "not restorable $r1 $rc $e1"
+}
+
+# spec: specs/ap/archive.md#R25
+# spec: specs/ap/archive.md#R36
+test_prune_refuses_a_word_of_another_target() {
+  record target two_files
+  local tgt="ap-archive:session-records:$rid"
+  word w-pad-1 granted deletion x; word w-pad-2 used deletion y; word w-pad-3 granted key_custody z
+  word w-other granted deletion "ap-archive:session-records:session-records-older-14d-20261211T130000Z-00000000"
+  word w-notarget granted deletion ""; word w-used used deletion "$tgt"; word w-act granted key_custody "$tgt"; word w-dup granted deletion "$tgt"
+  snap "$t/p/target" > "$t/snap.before"; lines_before=$(lines); local got="" w
+  for w in w-other w-notarget w-used w-act w-none; do reset; pr "$w"; got="$got $rc:$(sed -n 's/.*"code":"\([a-z_]*\)".*/\1/p' "$t/err")"; [ -s "$t/out" ] && got="$got+out"; done
+  reset; FAKE_DUP_KEY=w-dup pr w-dup; got="$got $rc:$(sed -n 's/.*"code":"\([a-z_]*\)".*/\1/p' "$t/err")"
+  { [ "$got" = " 2:word_other_target 2:word_other_target 2:word_not_granted 2:word_other_act 2:word_missing 2:word_missing" ] \
+    && [ "$(lines)" = "$lines_before" ] && snap "$t/p/target" | cmp -s - "$t/snap.before" && [ "$(word_status w-other)" = granted ] \
+    && ! grep -q '^ont action' "$t/calls-all.log" "$FAKE_LOG"; } \
+    && ok "prune refuses a word of another target or none (word_other_target), a used word (word_not_granted), another act (word_other_act), a key none or two words hold (word_missing): exit 2, nothing deleted, nothing validated or applied" || bad "word refusals:$got"
+  { [ "$(calls 'ont search')" -ge 2 ] && grep -q '"continuation":"c1:2"' "$t/ont-bodies.log" && ! grep '^search ' "$t/ont-bodies.log" | grep -q 'where\|native_key\|status'; } \
+    && ok "the word is found by paging ont search of owner_word (limit 1000, continuation), no filter on its key or status" || bad "search paging"
+  { [ "$(js "$(sed -n 's/^search //p' "$t/ont-bodies.log" | head -n 1)" 'r')" = "{'object_type': 'owner_word', 'limit': 1000}" ]; } && ok "the search request: object_type owner_word, limit 1000" || bad "search body"
+}
+
+# spec: specs/ap/archive.md#R25
+# spec: specs/ap/archive.md#R3
+test_prune_refuses_a_word_the_store_would_refuse() {
+  record storeword two_files
+  word w-store granted deletion "ap-archive:session-records:$rid"
+  snap "$t/p/storeword" > "$t/snap.before"; lines_before=$(lines)
+  reset; FAKE_VALIDATE_FAIL=word_not_granted pr w-store; r1=$rc; e1=$(cat "$t/err"); v1=$(calls 'ont action validate'); a1=$(calls 'ont action apply')
+  reset; FAKE_VALIDATE_REFUSE=role_not_admitted pr w-store; r2=$rc; e2=$(cat "$t/err")
+  reset; FAKE_VALIDATE_REFUSE=not_granted pr w-store; r3=$rc; e3=$(cat "$t/err")
+  { [ "$r1$r2$r3" = 222 ] && [ "$e1" = '{"error":{"code":"word_not_granted"}}' ] && [ "$e2" = '{"error":{"code":"role_not_admitted"}}' ] \
+    && [ "$e3" = '{"error":{"code":"not_granted"}}' ] && [ "$v1" -eq 1 ] && [ "$a1" -eq 0 ] && [ "$(calls 'ont action apply')" -eq 0 ] \
+    && [ "$(lines)" = "$lines_before" ] && snap "$t/p/storeword" | cmp -s - "$t/snap.before" && [ "$(word_status w-store)" = granted ]; } \
+    && ok "a word ont get shows granted but whose validate fails: its first failed criterion (word_not_granted), a refusal not a criterion with its code (role_not_admitted, not_granted); exit 2, nothing deleted or applied" || bad "store refusal $r1 $e1 / $r2 $e2 / $r3 $e3"
+  vb=$(sed -n 's/^action validate --client lead-cli //p' "$t/ont-bodies.log" | tail -n 1)
+  [ "$(js "$vb" '(r["action_type"], r["request_id"], r["role"], r["agent"], r["session"], r["parameters"]["act_class"], r["parameters"]["target"], r["parameters"]["owner_word"]["native_key"])')" = "('use_owner_word', '$rid-use-word', 'lead', 'lead-agent', 'sess-1', 'deletion', 'ap-archive:session-records:$rid', 'w-store')" ] \
+    && ok "the validate is the request of the apply: use_owner_word, <id>-use-word, role lead, the agent and session given" || bad "validate body $vb"
+}
+
+# spec: specs/ap/archive.md#R26
+# spec: specs/ap/archive.md#R27
+# spec: specs/ap/archive.md#R28
+# spec: specs/ap/archive.md#R37
+test_prune_keeps_a_changed_file_and_an_open_file() {
+  mkone() {
+    mk "$P/sa.jsonl" '{"s":"a"}' "$old"; mk "$P/sa/sub/f1.txt" 'f1 of sa' "$old"; mk "$P/sa/sub/deeper/f2.txt" 'f2 of sa' "$old"
+    mk "$P/sa/subagents/agent-1.jsonl" '{"agent":1}' "$old"; mk "$P/sa/keep/f3.txt" 'f3 of sa' "$old"
+    mk "$P/sb.jsonl" '{"s":"b"}' "$old"; mk "$P/sb/g.txt" 'g of sb' "$old"
+    mk "$P/sc.jsonl" '{"s":"c"}' "$old"
+    mk "$P/sd.jsonl" '{"s":"d"}' "$old"; mk "$P/sd/x.txt" 'x of sd' "$old"
+  }
+  record mixed mkone
+  word w-mixed granted deletion "ap-archive:session-records:$rid"
+  # After the upload: sb's g.txt changes, sc.jsonl is held open, sd's x.txt is gone, a file the manifest does not hold
+  # appears in sa/keep, and a link stands beside it.
+  mk "$P/sb/g.txt" 'g of sb' "$(ep 2026-11-02T00:00:00Z)"; rm -- "$P/sd/x.txt"; mk "$P/sa/keep/new.txt" 'not in the manifest' "$old"
+  ln -s "$P/sb.jsonl" "$P/sa/keep/link"
+  mkdir -p "$t/proc-open/4242/fd" "$t/proc-open/self" "$t/proc-open/77/fd"; ln -s "$P/sc.jsonl" "$t/proc-open/4242/fd/3"
+  ln -s "$t/no-such-file" "$t/proc-open/77/fd/5"
+  freed=$(( $(stat -c %s "$P/sa.jsonl") + $(stat -c %s "$P/sa/sub/f1.txt") + $(stat -c %s "$P/sa/sub/deeper/f2.txt") + $(stat -c %s "$P/sa/subagents/agent-1.jsonl") + $(stat -c %s "$P/sa/keep/f3.txt") + $(stat -c %s "$P/sd.jsonl") ))
+  reset; AP_ARCHIVE_PROC=$t/proc-open pr w-mixed; line=$(out)
+  { [ "$rc" -eq 0 ] && [ ! -s "$t/err" ] && [ "$(js "$line" 'r["state"]')" = closed ] && [ "$(counts "$line")" = "6 1 1 1 1 $freed" ]; } \
+    && ok "prune: sa and sd deleted (6 files, x.txt already absent), sb kept whole for its changed file, sc kept for its open file; closed" || bad "prune rc=$rc $line $(cat "$t/err")"
+  { [ ! -e "$P/sa.jsonl" ] && [ ! -e "$P/sa/sub" ] && [ ! -e "$P/sa/subagents" ] && [ ! -e "$P/sa/keep/f3.txt" ] && [ -f "$P/sa/keep/new.txt" ] && [ -L "$P/sa/keep/link" ] \
+    && [ -f "$P/sb.jsonl" ] && [ -f "$P/sb/g.txt" ] && [ -f "$P/sc.jsonl" ] && [ ! -e "$P/sd.jsonl" ] && [ ! -e "$P/sd" ] && [ -d "$P" ] && [ -f "$P/sb.jsonl" ]; } \
+    && ok "emptied directories removed deepest first, a directory that is not empty left, a file and a link the manifest does not hold untouched" || bad "tree after prune: $(cd "$P" && find . | sort | tr '\n' ' ')"
+  pl=$(python3 -I -c 'import json, sys; print([l for l in open(sys.argv[1]) if json.loads(l)["id"] == sys.argv[2]][-2].strip())' "$state/log.jsonl" "$rid")
+  { [ "$(states_of "$rid")" = "uploading uploaded verified restorable pruned closed" ] && [ "$(js "$pl" 'r["state"]')" = pruned ] \
+    && [ "$(js "$pl" '(r["client"], r["agent"], r["owner_word"]["object_type"], r["owner_word"]["native_key"], r["owner_word"]["namespace"]["instance"])')" = "('lead-cli', 'lead-agent', 'owner_word', 'w-mixed', 'vps://palantirkc')" ] \
+    && [ "$(counts "$pl")" = "6 1 1 1 1 $freed" ]; } \
+    && ok "the line pruned: deleted, kept_changed, kept_open, kept_with_session, already_absent, bytes_freed, client, agent and the word's id; then closed" || bad "pruned line $pl"
+  ab=$(sed -n 's/^action apply --client lead-cli //p' "$t/ont-bodies.log" | tail -n 1)
+  { [ "$(calls 'ont action apply --client lead-cli')" -eq 1 ] && [ "$(calls 'ont action validate --client lead-cli')" -eq 1 ] && [ "$(word_status w-mixed)" = used ] \
+    && [ "$(js "$ab" '(r["action_type"], r["request_id"], r["role"], r["agent"], r["session"], r["parameters"]["act_class"], r["parameters"]["target"], r["parameters"]["owner_word"]["native_key"])')" = "('use_owner_word', '$rid-use-word', 'lead', 'lead-agent', 'sess-1', 'deletion', 'ap-archive:session-records:$rid', 'w-mixed')" ] \
+    && ! grep -q '^ont-env ONT_ROLE=[^u]' "$FAKE_LOG" && ! grep -q 'env-agent' "$t/ont-bodies.log"; } \
+    && ok "one apply of use_owner_word: --client given, role lead, the agent and session given (not ONT_AGENT), <id>-use-word; ONT_ROLE removed from every ont call; the word used" || bad "apply $ab $(grep '^ont-env' "$FAKE_LOG" | sort -u)"
+  reset; pr w-mixed; r1=$rc; e1=$(cat "$t/err"); run close "$rid" --client lead-cli --agent lead-agent --session sess-2
+  { [ "$r1" -eq 2 ] && [ "$e1" = '{"error":{"code":"record_not_restorable"}}' ] && [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["state"]')" = closed ] && [ "$(calls 'ont ')" -eq 0 ] && [ -f "$P/sb.jsonl" ]; } \
+    && ok "a second prune of the closed record: record_not_restorable; close of it: exit 0, no store call" || bad "after closed $r1 $rc"
+  # A /proc/<pid>/fd that cannot be read keeps every file (kept_open).
+  record unreadable two_files
+  word w-unreadable granted deletion "ap-archive:session-records:$rid"
+  mkdir -p "$t/proc-bad/99"; echo x > "$t/proc-bad/99/fd"
+  reset; AP_ARCHIVE_PROC=$t/proc-bad pr w-unreadable; line=$(out)
+  { [ "$rc" -eq 0 ] && [ "$(counts "$line")" = "0 0 3 0 0 0" ] && [ -f "$P/s1.jsonl" ] && [ -f "$P/s1/sub/a.txt" ] && [ -f "$P/s2.jsonl" ]; } \
+    && ok "an fd directory that cannot be read: every file kept as held open (kept_open), nothing deleted" || bad "unreadable proc rc=$rc $line"
+}
+
+# spec: specs/ap/archive.md#R26
+test_prune_keeps_a_session_whole_when_one_file_changed() {
+  mkwhole() { mk "$P/w.jsonl" '{"w":1}' "$old"; mk "$P/w/a.txt" 'a' "$old"; mk "$P/w/b.txt" 'b of w' "$old"; mk "$P/w/c/d.txt" 'd' "$old"; }
+  record whole mkwhole
+  word w-whole granted deletion "ap-archive:session-records:$rid"
+  printf 'more\n' >> "$P/w/b.txt"; touch -d "@$old" "$P/w/b.txt"   # the same mtime, another size
+  snap "$t/p/whole" > "$t/snap.before"
+  reset; pr w-whole; line=$(out)
+  { [ "$rc" -eq 0 ] && [ "$(counts "$line")" = "0 1 0 3 0 0" ] && snap "$t/p/whole" | cmp -s - "$t/snap.before"; } \
+    && ok "one file of a session changed in size: no file of that session deleted (kept_changed 1, kept_with_session 3)" || bad "whole rc=$rc $line"
+}
+
+# spec: specs/ap/archive.md#R26
+test_a_session_changed_during_its_deletes_stops_and_counts() {
+  mkduring() { mk "$P/s.jsonl" '{"s":1}' "$old"; mk "$P/s/a.txt" 'a of s' "$old"; mk "$P/s/b.txt" 'b of s' "$old"; mk "$P/t.jsonl" '{"t":1}' "$old"; mk "$P/t/c.txt" 'c of t' "$old"; }
+  record during mkduring
+  word w-during granted deletion "ap-archive:session-records:$rid"
+  # A large scratch /proc makes each open-file test slow; a watcher appends to s/b.txt as soon as s/a.txt is gone,
+  # between the delete of a.txt and the test of b.txt.
+  python3 -I -c '
+import os, sys
+base, target = sys.argv[1], sys.argv[2]
+for pid in range(1000, 1300):
+    d = os.path.join(base, str(pid), "fd"); os.makedirs(d)
+    for n in range(100):
+        os.symlink(target, os.path.join(d, str(n)))' "$t/proc-big" "$t/recipient.pub"
+  rm -f "$t/watch.ready" "$t/watch.done"
+  python3 -I -c '
+import os, sys, time
+a, b, ready, done = sys.argv[1:5]
+open(ready, "w").close()
+end = time.time() + 100
+while os.path.lexists(a):
+    if time.time() > end:
+        sys.exit(1)
+    time.sleep(0.0002)
+with open(b, "ab") as f:
+    f.write(b"written during the deletes\n")
+open(done, "w").close()' "$P/s/a.txt" "$P/s/b.txt" "$t/watch.ready" "$t/watch.done" &
+  local watcher=$!
+  while [ ! -e "$t/watch.ready" ]; do sleep 0.05; done
+  freed=$(( $(stat -c %s "$P/s/a.txt") + $(stat -c %s "$P/t.jsonl") + $(stat -c %s "$P/t/c.txt") ))
+  reset; AP_ARCHIVE_PROC=$t/proc-big pr w-during; line=$(out); wait "$watcher"
+  { [ "$rc" -eq 0 ] && [ -e "$t/watch.done" ] && [ "$(counts "$line")" = "3 1 0 1 0 $freed" ] && [ ! -e "$P/s/a.txt" ] && [ -f "$P/s/b.txt" ] && [ -f "$P/s.jsonl" ] \
+    && [ ! -e "$P/t.jsonl" ] && [ ! -e "$P/t" ] && [ -d "$P/s" ]; } \
+    && ok "a file changed during its session's deletes: the session stops (a.txt deleted stays gone, b.txt kept_changed, s.jsonl kept_with_session); the next session t is deleted" || bad "during rc=$rc $line $(ls -A "$P" "$P/s" 2> /dev/null | tr '\n' ' ')"
+}
+
+# spec: specs/ap/archive.md#R28
+# spec: specs/ap/archive.md#R29
+# spec: specs/ap/archive.md#R30
+# spec: specs/ap/archive.md#R35
+test_close_applies_the_use_once_after_a_cut_prune() {
+  record cut two_files
+  word w-cut granted deletion "ap-archive:session-records:$rid"
+  run close "$rid" --client lead-cli --agent lead-agent --session sess-1; r0=$rc; e0=$(cat "$t/err")
+  run close no-such-id --client lead-cli --agent lead-agent --session sess-1
+  { [ "$r0" -eq 2 ] && [ "$e0" = '{"error":{"code":"record_not_pruned"}}' ] && [ "$rc" -eq 2 ] && err_is unknown_record; } \
+    && ok "close of a restorable record: record_not_pruned; of an unknown id: unknown_record (exit 2)" || bad "close refusals $r0 $rc"
+  # The prune is cut after its apply went through: the record says pruned, the store holds the use.
+  reset; { FAKE_APPLY=kill-after pr w-cut; } 2> /dev/null
+  { [ "$rc" -eq 137 ] && [ "$(states_of "$rid")" = "uploading uploaded verified restorable pruned" ] && [ "$(word_status w-cut)" = used ] && [ ! -e "$P/s1.jsonl" ]; } \
+    && ok "a prune cut after its apply: the record stays pruned" || bad "cut rc=$rc $(states_of "$rid")"
+  reset; run close "$rid" --client lead-cli --agent other-agent --session sess-1; c1=$rc; e1=$(cat "$t/err")
+  run close "$rid" --client other-cli --agent lead-agent --session sess-1; c2=$rc; e2=$(cat "$t/err")
+  { [ "$c1$c2" = 22 ] && [ "$e1" = '{"error":{"code":"close_other_actor"}}' ] && [ "$e2" = "$e1" ] && [ "$(calls 'ont ')" -eq 0 ]; } \
+    && ok "close by another client or agent: close_other_actor (exit 2), nothing applied" || bad "other actor $c1 $c2"
+  reset; run close "$rid" --client lead-cli --agent lead-agent --session sess-9
+  { [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["state"]')" = closed ] && [ "$(calls 'ont action apply --client lead-cli')" -eq 1 ] && [ "$(calls 'ont ')" -eq 1 ] \
+    && [ "$(python3 -I -c 'import json, sys; print(len(json.load(open(sys.argv[1]))))' "$t/applied.json")" -ge 1 ] \
+    && [ "$(states_of "$rid")" = "uploading uploaded verified restorable pruned closed" ]; } \
+    && ok "close of the pruned record: one apply, answered already applied, the record closed; the store holds one use" || bad "close rc=$rc $(out) $(cat "$t/err")"
+  lines_before=$(lines); reset; run close "$rid" --client lead-cli --agent lead-agent --session sess-1
+  { [ "$rc" -eq 0 ] && [ "$(lines)" = "$lines_before" ] && [ "$(calls 'ont ')" -eq 0 ]; } && ok "a second close changes nothing and applies nothing" || bad "second close rc=$rc"
+  # Cut before the apply, and an apply the store refuses: the record stays pruned, close uses the word once.
+  record cut2 two_files
+  word w-cut2 granted deletion "ap-archive:session-records:$rid"
+  reset; { FAKE_APPLY=kill-before pr w-cut2; } 2> /dev/null; k=$rc
+  reset; FAKE_APPLY=refuse run close "$rid" --client lead-cli --agent lead-agent --session sess-1; f1=$rc; e1=$(cat "$t/err"); o1=$(out)
+  { [ "$k" -eq 137 ] && [ "$f1" -eq 3 ] && [ "$e1" = '{"error":{"code":"word_use_refused"}}' ] && [ "$(js "$o1" 'r["state"]')" = pruned ] \
+    && [ "$(states_of "$rid")" = "uploading uploaded verified restorable pruned" ] && [ "$(word_status w-cut2)" = granted ]; } \
+    && ok "an apply the store refuses: word_use_refused (exit 3), the record stays pruned" || bad "refused apply $k $f1 $e1"
+  reset; run close "$rid" --client lead-cli --agent lead-agent --session sess-1
+  { [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["state"]')" = closed ] && [ "$(word_status w-cut2)" = used ] && [ "$(calls 'ont action apply')" -eq 1 ]; } \
+    && ok "close after a prune cut before its apply: the word used once, closed" || bad "close2 rc=$rc"
+}
+
+# spec: specs/ap/archive.md#R22
+# spec: specs/ap/archive.md#R23
+# spec: specs/ap/archive.md#R24
+# spec: specs/ap/archive.md#R36
+test_restore_refuses_an_unsafe_member_and_compares_sha256() {
+  mkrest() { two_files; mk "$P/s1/sub/deep/b.bin" 'binary of s1' "$old"; }
+  record rest mkrest
+  local obj=$remote/$rid.tar.zst.gpg man=$t/rest.manifest
+  python3 -I -c 'import gzip, sys; sys.stdout.buffer.write(gzip.decompress(open(sys.argv[1], "rb").read()))' "$state/$rid.manifest.gz" > "$man"
+  lines_before=$(lines); mkdir -p "$t/into"; reset
+  run restore "$rid" --key-file "$key" --into "$t/into"
+  { [ "$rc" -eq 0 ] && [ ! -s "$t/err" ] && [ "$(js "$(out)" '(r["id"], r["state"], r["files"])')" = "('$rid', 'restorable', 4)" ] && [ "$(lines)" = "$lines_before" ] \
+    && python3 -I -c '
+import hashlib, json, os, sys
+into = sys.argv[2]; rows = [json.loads(l) for l in open(sys.argv[1])]
+for r in rows:
+    p = os.path.join(into, r["path"]); st = os.lstat(p)
+    assert hashlib.sha256(open(p, "rb").read()).hexdigest() == r["sha256"] and st.st_size == r["size"] and st.st_mtime_ns == r["mtime_ns"], p
+files = [os.path.join(d, f) for d, _, fs in os.walk(into) for f in fs]
+assert sorted(os.path.relpath(f, into) for f in files) == sorted(r["path"] for r in rows), files' "$man" "$t/into" \
+    && [ "$(calls 'ont ')" -eq 0 ] && homes_gone; } \
+    && ok "restore: every file of the manifest written below the directory at its path with its SHA-256, size and mtime, the manifest member not written; the record unchanged, no store call" || bad "restore rc=$rc $(out) $(cat "$t/err")"
+  run restore "$rid" --into "$t/into" --key-file "$key"; n1=$rc; e1=$(cat "$t/err")
+  run restore "$rid" --into "$t/no-such-dir" --key-file "$key"; n2=$rc; e2=$(cat "$t/err")
+  run restore no-such-id --into "$t/no-such-dir" --key-file "$key"; n3=$rc; e3=$(cat "$t/err")
+  mkdir -p "$t/into-a"; AP_BACKUP_CONFIG=$t/c-noremote.json run restore "$rid" --into "$t/into-a" --key-file "$key"
+  { [ "$n1$n2$n3$rc" = 2222 ] && [ "$e1" = '{"error":{"code":"into_not_empty"}}' ] && [ "$e2" = "$e1" ] && [ "$e3" = '{"error":{"code":"unknown_record"}}' ] && err_is remote_missing; } \
+    && ok "restore refuses a directory that is not empty or not there (into_not_empty), an unknown id, no remote (exit 2)" || bad "restore refusals $n1$n2$n3$rc"
+  # A record that is only uploaded: record_not_verified.
+  minute=$((minute+1)); AP_ARCHIVE_ROOTS=$t/p/rest AP_ARCHIVE_NOW=$(printf '2026-12-11T13:%02d:00Z' "$minute") LSJSON_HIDE=1 run upload session-records; uid=$(js "$(out)" 'r["id"]')
+  run restore "$uid" --into "$t/into-a" --key-file "$key"; { [ "$rc" -eq 2 ] && err_is record_not_verified; } && ok "restore of an uploaded record: record_not_verified" || bad "restore uploaded rc=$rc"
+  # Crafted objects: the record's manifest first, then a member that escapes, a link, or a file whose SHA-256 differs.
+  cp -- "$obj" "$t/rest.obj"; lines_before=$(lines)
+  craft() {
+    python3 -I -c '
+import io, subprocess, sys, tarfile
+man, mode, out, digest = sys.argv[1:5]
+data = open(man, "rb").read(); buf = io.BytesIO()
+with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
+    def add(name, payload, kind=tarfile.REGTYPE, link=""):
+        ti = tarfile.TarInfo(name); ti.size = len(payload) if kind == tarfile.REGTYPE else 0; ti.type = kind; ti.linkname = link
+        tf.addfile(ti, io.BytesIO(payload) if kind == tarfile.REGTYPE else None)
+    add("manifest.jsonl", data)
+    first = __import__("json").loads(data.splitlines()[0])
+    if mode == "dotdot":
+        add("../escape.txt", b"escaped")
+    elif mode == "absolute":
+        add("/" + out.lstrip("/") + ".abs", b"absolute")
+    elif mode == "link":
+        add(first["path"], b"", tarfile.SYMTYPE, "/etc/hostname")
+    elif mode == "fifo":
+        add(first["path"], b"", tarfile.FIFOTYPE)
+    else:
+        add(first["path"], b"X" * first["size"])
+plain = subprocess.run(["zstd", "-q", "-c"], input=buf.getvalue(), capture_output=True, check=True).stdout
+rot = bytes((b + 128) % 256 for b in range(256))
+open(out, "wb").write(b"\x85FAKEPGP " + digest.encode() + b"\n" + plain.translate(rot))' "$man" "$1" "$obj" "$rcp_sha"
+  }
+  local got="" mode
+  for mode in dotdot absolute link fifo differ; do
+    craft "$mode"; rm -rf "$t/into-u"; mkdir -p "$t/into-u"; run restore "$rid" --into "$t/into-u" --key-file "$key"
+    got="$got $mode:$rc:$(sed -n 's/.*"code":"\([a-z_]*\)".*/\1/p' "$t/err"):$(find "$t/into-u" -mindepth 1 -type f | wc -l)"
+  done
+  cp -- "$t/rest.obj" "$obj"
+  { [ "$got" = " dotdot:3:member_unsafe:0 absolute:3:member_unsafe:0 link:3:member_unsafe:0 fifo:3:member_unsafe:0 differ:3:restore_mismatch:1" ] \
+    && [ ! -e "$t/escape.txt" ] && [ ! -e "$t/p/escape.txt" ] && [ ! -e "$obj.abs" ] && [ "$(lines)" = "$lines_before" ] && homes_gone; } \
+    && ok "restore: a member with ..,  an absolute path, a link or a FIFO is member_unsafe (exit 3, not written, nothing after it); a SHA-256 that differs restore_mismatch; the record unchanged" || bad "unsafe:$got"
+}
+
+# spec: specs/ap/archive.md#R21
+test_no_gpg_agent_outlives_the_verb() {
+  # A gpgconf that records whether the home it is given still exists when it is called.
+  mkdir -p "$t/bin-gpgconf"
+  printf '#!/usr/bin/env bash\n[ -d "$2" ] && s=present || s=absent\necho "gpgconf-call $* $s" >> "$FAKE_LOG"\n' > "$t/bin-gpgconf/gpgconf"; chmod +x "$t/bin-gpgconf/gpgconf"
+  local P0=$PATH; PATH="$t/bin-gpgconf:$PATH"
+  reset; minute=$((minute+1)); mkdir -p "$t/p/agent/projects/p"; P=$t/p/agent/projects/p; two_files
+  AP_ARCHIVE_ROOTS=$t/p/agent AP_ARCHIVE_NOW=$(printf '2026-12-11T13:%02d:00Z' "$minute") run upload session-records; rid=$(js "$(out)" 'r["id"]'); u=$rc
+  run check-restore "$rid" --key-file "$key"; c=$rc
+  mkdir -p "$t/into-g"; run restore "$rid" --into "$t/into-g" --key-file "$key"; r=$rc
+  PATH=$P0
+  local homes; homes=$(sed -n 's|^home ||p' "$FAKE_LOG" | sort -u)
+  { [ "$u$c$r" = 000 ] && [ "$(printf '%s\n' "$homes" | grep -c .)" -eq 3 ] \
+    && ! printf '%s\n' "$homes" | while read -r h; do grep -qx "gpgconf-call --homedir $h --kill all present" "$FAKE_LOG" && [ ! -e "$h" ] || echo "$h"; done | grep -q .; } \
+    && ok "upload, check-restore and restore: gpgconf --homedir <home> --kill all before each GnuPG home of the run is removed; no home left" || bad "gpg agent $u$c$r $(grep gpgconf-call "$FAKE_LOG")"
+}
+
+test_prune_refuses_a_record_that_is_not_restorable
+test_prune_refuses_a_word_of_another_target
+test_prune_refuses_a_word_the_store_would_refuse
+test_prune_keeps_a_changed_file_and_an_open_file
+test_prune_keeps_a_session_whole_when_one_file_changed
+test_a_session_changed_during_its_deletes_stops_and_counts
+test_close_applies_the_use_once_after_a_cut_prune
+test_restore_refuses_an_unsafe_member_and_compares_sha256
+test_no_gpg_agent_outlives_the_verb
+state=$t/state; export AP_ARCHIVE_STATE=$state; unset ONT_ROLE ONT_AGENT AP_ARCHIVE_PROC
+
 # The invariants across every run.
 reset
-! grep -q '^FORBIDDEN\|^OVERWRITE\|^ont \|^fake gpg: bad home\|^fake zstd' "$t/calls-all.log" && [ "$(sed -n 's/^rclone \([a-z]*\) .*/\1/p' "$t/calls-all.log" | sort -u | tr '\n' ' ')" = "cat lsjson rcat " ] && ok "no rclone verb but lsjson, rcat and cat, no object overwritten, no ont call" || bad "forbidden: $(grep '^FORBIDDEN\|^OVERWRITE\|^ont \|^fake gpg' "$t/calls-all.log")"
+! grep -q '^FORBIDDEN\|^OVERWRITE\|^fake gpg: bad home\|^fake zstd' "$t/calls-all.log" && [ "$(sed -n 's/^rclone \([a-z]*\) .*/\1/p' "$t/calls-all.log" | sort -u | tr '\n' ' ')" = "cat lsjson rcat " ] \
+  && ! grep '^ont ' "$t/calls-all.log" | grep -qv '^ont \(get\|search\|action validate --client [^ ]*\|action apply --client [^ ]*\)$' \
+  && ! grep '^action ' "$t/ont-bodies.log" | grep -qv '"action_type":"use_owner_word"' \
+  && ok "no rclone verb but lsjson, rcat and cat, no object overwritten; no ont call but get, search, and action validate and apply of use_owner_word" || bad "forbidden: $(grep '^FORBIDDEN\|^OVERWRITE\|^fake gpg' "$t/calls-all.log") $(grep '^ont ' "$t/calls-all.log" | sort -u)"
 ! grep -q SECRET_TOKEN "$t/all-output" "$state/log.jsonl" && ! grep -q 'PUBKEY-ONE\|KEY ' "$t/all-output" && ok "no output and no record holds what gpg or rclone printed, a key or a recipient" || bad "secret printed"
 tree_sums > "$t/tree.after"; cmp -s "$t/tree.before" "$t/tree.after" && ok "no file of the tree is changed or deleted by any run" || bad "tree changed at the end"
 [ -z "$(ls -A "$t/tmp")" ] && [ "$(ls -A "$state" | grep -v '\.manifest\.gz$' | tr '\n' ' ')" = "lock log.jsonl " ] && ok "after every run the state directory holds the lock, the log and manifests only" || bad "state: $(state_files)"
