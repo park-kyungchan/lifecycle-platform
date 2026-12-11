@@ -251,7 +251,7 @@ class CheckSkips(unittest.TestCase):
             "print('skipped here: ' + os.environ.get('CHECK_SKIPS', 'unset'))\n")
         for name in ("check-map.py", "check-spec-trace.py", "check-citations.py", "check-schema-use.py", "check-schema-design.py", "skips.py", "check-host.py"):
             (repo / "ci" / name).write_text("")
-        for name in ("test-install-content.sh", "test-pc-pull.sh", "test-backup-store.sh"):
+        for name in ("test-install-content.sh", "test-pc-pull.sh", "test-backup-store.sh", "test-ap-archive.sh"):
             (repo / "scripts" / name).write_text("exit 0\n")
         for name in ("test-git-config.sh", "test-install-etc.sh", "test-retire-hindsight.sh"):
             (repo / "host" / "scripts" / name).write_text("exit 0\n")
