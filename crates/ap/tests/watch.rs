@@ -8,6 +8,7 @@
     reason = "a test fails by panicking, so an unwrap or an expect in its helpers is how it reports"
 )]
 use ap::host::{Answer, Failure, Reply, System};
+use ap::orchestrate::{Orchestrator, default_quota_weekly_low_rule};
 use ap::watch::RUNTIMES;
 use ap::watch::checks::{GITHUB_REPOSITORIES, parse_token_expiry};
 use ap::watch::detect::{
@@ -5955,6 +5956,184 @@ fn r39_feed_quota_reads_live_and_observed_quota_and_applies_one_batch() {
         f.batches.borrow()[0]["actions"].as_array().unwrap().len(),
         3
     );
+}
+
+/// A feed fixture with three accounts under the weekly bound: AGY `c` at 16.4, Codex at 2 and Claude at 15.
+fn weekly_low_fixture() -> F {
+    let mut f = F::quiet();
+    let work_root = f.dir.parent().unwrap().to_path_buf();
+    let agy_dir = work_root.join(".agy-template-c");
+    let agy_token = agy_dir.join(".gemini/antigravity-cli/antigravity-oauth-token");
+    std::fs::create_dir_all(agy_token.parent().unwrap()).unwrap();
+    std::fs::write(&agy_token, "synthetic-agy").unwrap();
+    let codex_dir = work_root.join(".codex-template");
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    std::fs::write(codex_dir.join("auth.json"), "{\"auth_mode\":\"chatgpt\"}").unwrap();
+    set_policy(
+        &mut f,
+        json!({"accounts": {
+            "agy": [agy_dir.to_string_lossy()],
+            "codex": [codex_dir.to_string_lossy()],
+            "claude/sonnet": ["/invented/.claude-obs"]
+        }}),
+    );
+    f.agy_quota = json_reply(
+        true,
+        &json!({"command": {"data": {"groups": [{"name": "Gemini Models", "buckets": [
+            {"window": "5h", "remaining_fraction": 0.9, "reset_time": "2026-11-19T05:00:00Z"},
+            {"window": "weekly", "remaining_fraction": 0.164, "reset_time": "2026-11-23T00:00:00Z"}
+        ]}]}}}),
+    );
+    f.codex_quota = Some(json!({"rateLimitsByLimitId": {"codex": {
+        "primary": {"usedPercent": 0, "windowDurationMins": 300, "resetsAt": BASE + 10_800},
+        "secondary": {"usedPercent": 98, "windowDurationMins": 10080, "resetsAt": BASE + 86_400}
+    }}}));
+    f.runs.insert(
+        "run-claude-1".into(),
+        json!({
+            "runtime": "claude",
+            "account": ".claude-obs",
+            "started_at": utc(BASE - 120),
+            "ended_at": utc(BASE - 60),
+            "limit": json!({"windows": {
+                "five_hour": {"utilization": 0.35, "resets_at": BASE + 7_200},
+                "seven_day": {"utilization": 0.85, "resets_at": BASE + 172_800}
+            }}).to_string()
+        }),
+    );
+    f
+}
+
+fn inbox_ids(orch_dir: &std::path::Path) -> Vec<String> {
+    let state: Value =
+        serde_json::from_str(&std::fs::read_to_string(orch_dir.join("state.json")).unwrap())
+            .unwrap();
+    state["inbox"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+// spec: specs/ap/watch.md#R40
+#[test]
+fn r40_quota_weekly_low_is_emitted_once_a_window_and_the_default_rule_gives_one_line_each() {
+    let mut f = weekly_low_fixture();
+    let orch_dir = f.dir.parent().unwrap().join("orchestrator");
+    f.extra_env
+        .push(("AP_ORCHESTRATE_DIR".into(), orch_dir.to_string_lossy().into()));
+    let (v, exit) = f.run(&["--feed-quota"]);
+    assert_eq!(exit, 0, "{v}");
+    assert_eq!(v["outcome"], "applied");
+    assert_eq!(
+        v.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["at", "outcome", "pools", "retired"]
+    );
+    let first = inbox_ids(&orch_dir);
+    assert_eq!(first.len(), 3, "{first:?}");
+    let state: Value =
+        serde_json::from_str(&std::fs::read_to_string(orch_dir.join("state.json")).unwrap())
+            .unwrap();
+    let agy = state["inbox"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["payload"]["runtime"] == "agy")
+        .unwrap();
+    assert_eq!(agy["event_kind"], "quota_weekly_low");
+    assert_eq!(
+        agy["payload"],
+        json!({"runtime": "agy", "account": "c", "remaining_pct": 16, "resets_at": "2026-11-23T00:00:00Z"})
+    );
+    assert_eq!(
+        agy["id"],
+        "quota-weekly-low-agy-c-2026-11-23T00:00:00Z"
+    );
+    for e in state["inbox"].as_array().unwrap() {
+        assert!(!e.to_string().contains(&*f.dir.parent().unwrap().to_string_lossy()), "{e}");
+        assert!(!e["payload"]["account"].as_str().unwrap().contains('/'), "{e}");
+    }
+    let codex = state["inbox"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["payload"]["runtime"] == "codex")
+        .unwrap();
+    assert_eq!(codex["payload"]["remaining_pct"], 2);
+    let claude = state["inbox"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["payload"]["runtime"] == "claude")
+        .unwrap();
+    assert_eq!(claude["payload"]["account"], "claude-obs");
+    assert_eq!(claude["payload"]["remaining_pct"], 15);
+
+    let orch = Orchestrator::new(&orch_dir);
+    orch.upsert_rule(default_quota_weekly_low_rule()).unwrap();
+    let now = f.wall();
+    orch.tick_with(&mut f, now).unwrap();
+    let outbox = || {
+        std::fs::read_to_string(orch_dir.join("outbox.jsonl"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(outbox().len(), 3, "{:?}", outbox());
+
+    // A second pass over the same windows adds no event and no outbox line.
+    let (v, exit) = f.run(&["--feed-quota"]);
+    assert_eq!(exit, 0, "{v}");
+    assert_eq!(inbox_ids(&orch_dir), first);
+    orch.tick_with(&mut f, now).unwrap();
+    assert_eq!(outbox().len(), 3, "{:?}", outbox());
+    assert!(outbox().iter().all(|l| l.contains("quota-weekly-low-notify")));
+}
+
+// spec: specs/ap/watch.md#R40
+#[test]
+fn r40_quota_weekly_low_emits_nothing_without_the_variable_or_at_twenty_and_a_failing_emit_keeps_the_feed() {
+    // No AP_ORCHESTRATE_DIR: no event, nothing written beside the store.
+    let mut f = weekly_low_fixture();
+    let orch_dir = f.dir.parent().unwrap().join("orchestrator");
+    let (v, exit) = f.run(&["--feed-quota"]);
+    assert_eq!(exit, 0, "{v}");
+    assert_eq!(v["outcome"], "applied");
+    assert!(!orch_dir.exists());
+
+    // Every weekly reading at or over 20: no event.
+    let mut f = weekly_low_fixture();
+    let orch_dir = f.dir.parent().unwrap().join("orchestrator");
+    f.extra_env
+        .push(("AP_ORCHESTRATE_DIR".into(), orch_dir.to_string_lossy().into()));
+    f.agy_quota = json_reply(
+        true,
+        &json!({"command": {"data": {"groups": [{"name": "Gemini Models", "buckets": [
+            {"window": "weekly", "remaining_fraction": 0.25, "reset_time": "2026-11-23T00:00:00Z"}
+        ]}]}}}),
+    );
+    f.codex_quota = Some(json!({"rateLimitsByLimitId": {"codex": {
+        "secondary": {"usedPercent": 80, "windowDurationMins": 10080, "resetsAt": BASE + 86_400}
+    }}}));
+    f.runs.clear();
+    let (v, exit) = f.run(&["--feed-quota"]);
+    assert_eq!(exit, 0, "{v}");
+    assert!(!orch_dir.exists(), "{:?}", inbox_ids(&orch_dir));
+
+    // An emit that fails (the directory lies under a regular file) leaves the answer, the batch and the exit code.
+    let mut f = weekly_low_fixture();
+    let blocker = f.dir.parent().unwrap().join("blocker");
+    std::fs::write(&blocker, "x").unwrap();
+    f.extra_env.push((
+        "AP_ORCHESTRATE_DIR".into(),
+        blocker.join("orchestrator").to_string_lossy().into(),
+    ));
+    let (v, exit) = f.run(&["--feed-quota"]);
+    assert_eq!(exit, 0, "{v}");
+    assert_eq!(v["outcome"], "applied");
+    assert_eq!(f.batches.borrow().len(), 1);
 }
 
 // spec: specs/ap/watch.md#R39

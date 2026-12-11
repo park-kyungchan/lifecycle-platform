@@ -9,7 +9,8 @@
 use ap::host::{Answer, Reply, System};
 use ap::orchestrate::{
     AutomationRule, DurableState, EmitRequest, EventKind, Orchestrator, OutboxEntry, RiskTier,
-    RuleCondition, SessionAffinity, SessionState, StartRequest, StepRequest, iso_week_year,
+    RuleCondition, SessionAffinity, SessionState, StartRequest, StepRequest,
+    default_quota_weekly_low_rule, iso_week_year,
 };
 use serde_json::{Value, json};
 use std::{
@@ -3777,5 +3778,38 @@ fn cooldown_skipped_recorded_once_and_status_counts_survive_rule_runs_cap() {
     assert_eq!(
         fs::read(dir_leg.path().join("state.json")).unwrap(),
         state_leg_bytes
+    );
+}
+
+// spec: specs/ap/orchestrate.md#R6
+// spec: specs/ap/watch.md#R40
+#[test]
+fn default_quota_weekly_low_rule_turns_each_event_into_one_notify_local_line() {
+    let rule = default_quota_weekly_low_rule();
+    assert_eq!(rule.name, "quota-weekly-low-notify");
+    assert_eq!(rule.event_kind, "quota_weekly_low");
+    assert_eq!(rule.effect_action, "notify:local");
+    assert!(rule.condition.always && rule.enabled);
+
+    let dir = tempfile::tempdir().unwrap();
+    let orch = Orchestrator::new(dir.path());
+    orch.upsert_rule(rule).unwrap();
+    let req = EmitRequest {
+        id: Some("quota-weekly-low-agy-c-2026-12-12T00:00:00Z".to_owned()),
+        event_kind: "quota_weekly_low".to_owned(),
+        session: None,
+        signal_kind: None,
+        payload: json!({"runtime": "agy", "account": "c", "remaining_pct": 16, "resets_at": "2026-12-12T00:00:00Z"}),
+    };
+    orch.emit_event(&req, t(1_795_000_000)).unwrap();
+    orch.emit_event(&req, t(1_795_000_001)).unwrap();
+    orch.tick(t(1_795_000_002)).unwrap();
+    let outbox = fs::read_to_string(dir.path().join("outbox.jsonl")).unwrap();
+    assert_eq!(outbox.lines().count(), 1, "{outbox}");
+    let line: OutboxEntry = serde_json::from_str(outbox.lines().next().unwrap()).unwrap();
+    assert_eq!(line.rule, "quota-weekly-low-notify");
+    assert_eq!(
+        line.text,
+        "quota_weekly_low: agy c 16% left, resets 2026-12-12T00:00:00Z"
     );
 }
