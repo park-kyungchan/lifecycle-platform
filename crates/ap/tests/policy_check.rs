@@ -1338,3 +1338,34 @@ fn r12_merge_member_is_validated_by_the_reader_merge_last() {
     let Refusal { reader, .. } = check(&Fake::json(&both), None).unwrap_err();
     assert_eq!(reader, Some("measure"));
 }
+
+// spec: specs/ap/policy.md#R23
+// spec: specs/ap/policy.md#R12
+#[test]
+fn r23_units_check_rerun_is_the_integer_0_or_1() {
+    for n in [json!(0), json!(1)] {
+        let mut p = host();
+        p["units"]["check_rerun"] = n.clone();
+        let answer = check(&Fake::json(&p), None).unwrap();
+        assert_eq!(answer["status"], "ok", "{n}: {answer}");
+    }
+    for n in [
+        json!(2),
+        json!(-1),
+        json!(1.0),
+        json!("1"),
+        json!(true),
+        json!(null),
+    ] {
+        let mut p = host();
+        p["units"]["check_rerun"] = n.clone();
+        let Refusal { reader, failure } = check(&Fake::json(&p), None).unwrap_err();
+        assert_eq!(
+            (reader, failure.code, failure.field.as_str()),
+            (Some("units"), "policy_invalid", "policy"),
+            "{n}"
+        );
+        let detail = failure.detail.as_str().unwrap();
+        assert!(detail.starts_with("units.check_rerun "), "{n}: {detail}");
+    }
+}

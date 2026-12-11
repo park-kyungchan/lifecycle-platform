@@ -8,7 +8,7 @@ use super::object::{self, branch_ok, clone_of};
 use super::page_review::{self, key_ok, stage_unit, unit_ended};
 use super::render::{self, Role};
 use super::scan;
-use crate::host::{Failure, Host, System, args, digest, error, fail, new_session_id};
+use crate::host::{Answer, Failure, Host, System, args, digest, error, fail, new_session_id};
 use crate::review::{self, DIFF_OPTIONS, GIT_SAFE};
 use crate::status::quota::{self, Avoid, SelectedRoute, select_judged_route};
 use crate::store::work::{self, Action, Id, ObjectType, actions, objects, properties, values};
@@ -118,6 +118,211 @@ fn tail_bytes(bytes: &[u8], max: usize) -> String {
         from += 1;
     }
     String::from_utf8_lossy(&bytes[from..]).into_owned()
+}
+/// The rerun's and the base check's `ap check <dir>`: standard output and standard error each in
+/// its own file, so that a platform end can be told from a failed step (R56, R57).
+const SPLIT_CHECK: &str = r#"o=$1 e=$2; shift 2; exec "$@" >"$o" 2>"$e""#;
+/// The directory of the kept base copies under the units directory (R57); no unit key has its form.
+const BASE_COPIES: &str = "_base";
+/// The longest wait for the lock of a base copy (R57), and the pause between two tries.
+const BASE_WAIT: Duration = Duration::from_secs(2_760);
+const BASE_POLL: Duration = Duration::from_secs(10);
+/// The prefix of the key of a flaky check's finding (R56).
+const FLAKY: &str = "flaky-check-";
+/// The bound of a flaky finding's summary (R56).
+const SUMMARY: usize = 600;
+/// How one `ap check` of R17, R56 or R57 ended: its exit (null without one), whether it passed,
+/// whether it is a platform end (no test result), and its output.
+struct CheckEnd {
+    exit: Value,
+    passed: bool,
+    platform: bool,
+    output: Vec<u8>,
+}
+impl CheckEnd {
+    /// The run's first, failed, check of R17.
+    fn first(exit: Value, output: Vec<u8>) -> Self {
+        Self {
+            exit,
+            passed: false,
+            platform: false,
+            output,
+        }
+    }
+    /// A check of `split_check`: a call that did not run or ended without an exit is no test
+    /// result either.
+    fn of(res: Answer, stdout: Vec<u8>, stderr: Vec<u8>) -> Self {
+        match res {
+            Ok(r) => {
+                let platform =
+                    !r.success && (r.exit.is_none() || platform_end(r.exit, &stdout, &stderr));
+                let mut output = stdout;
+                output.extend(stderr);
+                if output.is_empty() {
+                    output = r.bytes;
+                }
+                Self {
+                    exit: r.exit.map(Value::from).unwrap_or(Value::Null),
+                    passed: r.success,
+                    platform,
+                    output,
+                }
+            }
+            Err(f) => Self {
+                exit: Value::Null,
+                passed: false,
+                platform: true,
+                output: f.code.as_bytes().to_vec(),
+            },
+        }
+    }
+    /// The detail of a stop: `at`, this check's `exit` and `output`, then `more`'s members over
+    /// them, within the 1,000 bytes of R22, `output` cut first so that the rest stays whole.
+    fn detail(&self, at: Value, more: Value) -> String {
+        let mut d = at;
+        d["exit"] = self.exit.clone();
+        for (k, v) in more.as_object().into_iter().flatten() {
+            d[k] = v.clone();
+        }
+        let mut max = 600;
+        loop {
+            d["output"] = json!(tail_bytes(&self.output, max));
+            let text = d.to_string();
+            if text.len() <= DETAIL || max == 0 {
+                return text;
+            }
+            max = max.saturating_sub((text.len() - DETAIL).max(1));
+        }
+    }
+}
+/// A platform end of `ap check`, no test result (R56): exit 2 with standard output empty and the
+/// last line of standard error one JSON object `{"error":...}` (`specs/ap/check.md` R3), or exit 3
+/// with a line that begins `engine_missing@ci/engine.sh:` (`specs/ap/check.md` R26).
+fn platform_end(exit: Option<i32>, stdout: &[u8], stderr: &[u8]) -> bool {
+    match exit {
+        Some(2) => {
+            let err = String::from_utf8_lossy(stderr);
+            let last = err
+                .trim_end_matches('\n')
+                .rsplit('\n')
+                .next()
+                .unwrap_or_default();
+            let v = serde_json::from_str::<Value>(last).ok();
+            let one = v.as_ref().and_then(Value::as_object);
+            stdout.is_empty() && one.is_some_and(|o| o.len() == 1 && o.contains_key("error"))
+        }
+        Some(3) => [stdout, stderr].iter().any(|b| {
+            String::from_utf8_lossy(b)
+                .split('\n')
+                .any(|l| l.starts_with("engine_missing@ci/engine.sh:"))
+        }),
+        _ => false,
+    }
+}
+/// The name of the failed test of one line (R56): Cargo's `test <name> ... FAILED`, unittest's
+/// `FAIL: <name>` or `ERROR: <name>`.
+fn failed_test(line: &str) -> Option<&str> {
+    let cargo = line
+        .strip_prefix("test ")
+        .and_then(|l| l.strip_suffix(" ... FAILED"));
+    let name = cargo
+        .or_else(|| line.strip_prefix("FAIL: "))
+        .or_else(|| line.strip_prefix("ERROR: "))?;
+    (!name.is_empty()).then_some(name)
+}
+/// The end of a match of `[0-9]+(\.[0-9]+)?m?s\b` that begins at `i`, if one does.
+fn duration_at(c: &[char], i: usize) -> Option<usize> {
+    let digits = |from: usize| {
+        let to = from
+            + c[from.min(c.len())..]
+                .iter()
+                .take_while(|c| c.is_ascii_digit())
+                .count();
+        (to > from).then_some(to)
+    };
+    let mut j = digits(i)?;
+    if c.get(j) == Some(&'.')
+        && let Some(k) = digits(j + 1)
+    {
+        j = k;
+    }
+    if c.get(j) == Some(&'m') {
+        j += 1;
+    }
+    let word = |p: usize| c.get(p).is_some_and(|c| c.is_alphanumeric() || *c == '_');
+    (c.get(j) == Some(&'s') && !word(j + 1)).then_some(j + 1)
+}
+/// A failed-test line as the key's hash reads it (R56): each run of non-space characters that
+/// begins with `/tmp/` replaced by `X`, then each match of `[0-9]+(\.[0-9]+)?m?s\b` by `X`.
+fn normalized(line: &str) -> String {
+    let mut first = String::new();
+    let mut rest = line;
+    while let Some(i) = rest.find("/tmp/") {
+        first.push_str(&rest[..i]);
+        first.push('X');
+        let after = &rest[i..];
+        rest = &after[after.find(char::is_whitespace).unwrap_or(after.len())..];
+    }
+    first.push_str(rest);
+    let c: Vec<char> = first.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < c.len() {
+        match duration_at(&c, i) {
+            Some(end) => {
+                out.push('X');
+                i = end;
+            }
+            None => {
+                out.push(c[i]);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+/// The failed-test lines of an output (R56), normalized and sorted bytewise (equal lines kept),
+/// each with the name of its test as the output has it.
+fn failed_tests(output: &[u8]) -> Vec<(String, String)> {
+    let text = String::from_utf8_lossy(output);
+    let mut lines: Vec<(String, String)> = text
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .filter_map(|l| Some((normalized(l), failed_test(l)?.to_owned())))
+        .collect();
+    lines.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    lines
+}
+/// The first 12 hexadecimal digits of the SHA-256 of `text`.
+fn hex12(text: &str) -> String {
+    digest(text.as_bytes())[..12].to_owned()
+}
+/// The key and the summary of the flaky check's finding of `unit` (R56).
+fn flaky_finding(repo: &str, unit: &str, lines: &[(String, String)]) -> (String, String) {
+    let joined: Vec<&str> = lines.iter().map(|l| l.0.as_str()).collect();
+    let key = format!(
+        "{FLAKY}{}-{unit}",
+        hex12(&format!("{repo}\n{}", joined.join("\n")))
+    );
+    let mut names: Vec<&str> = vec![];
+    for (_, name) in lines {
+        if !names.contains(&name.as_str()) {
+            names.push(name);
+        }
+    }
+    let tail = format!(" failed once and passed on the rerun, unit {unit}");
+    let mut kept = names.len();
+    loop {
+        let mut shown = names[..kept].join(", ");
+        if kept < names.len() {
+            shown.push_str(&format!(" and {} more", names.len() - kept));
+        }
+        let summary = format!("flaky check: {shown}{tail}");
+        if summary.len() <= SUMMARY || kept == 0 {
+            return (key, summary);
+        }
+        kept -= 1;
+    }
 }
 /// A refusal (R25): exit 2 before the run applied anything, else 3.
 #[derive(Debug)]
@@ -874,6 +1079,8 @@ struct Run {
     approval: Option<Approval>,
     /// `merge.check_minutes` of the policy (default 90, R31).
     merge_check_minutes: u64,
+    /// `units.check_rerun` of the policy is 1 (R56, R57).
+    check_rerun: bool,
     base: String,
     applied: bool,
     /// True when this call resumed a unit stopped with `check_not_started`.
@@ -922,6 +1129,11 @@ pub(crate) fn units(policy: &Value) -> Result<(String, Map<String, Value>), Fail
                     ));
                 }
             }
+            ("check_rerun", n) => {
+                if !n.as_u64().is_some_and(|n| n <= 1) {
+                    return Err(invalid("units.check_rerun", "is not the integer 0 or 1"));
+                }
+            }
             ("compact_percent", n) => {
                 if !n.as_u64().is_some_and(|n| (1..=100).contains(&n)) {
                     return Err(invalid(
@@ -949,6 +1161,11 @@ pub(crate) fn units(policy: &Value) -> Result<(String, Map<String, Value>), Fail
         }
     }
     Ok((directory, timeouts))
+}
+/// `units.check_rerun` of the policy is 1 (`specs/ap/policy.md` R23, R56, R57); absent or 0 is false.
+/// Called only after `units` passed on the same policy.
+pub(crate) fn check_rerun(policy: &Value) -> bool {
+    policy.pointer("/units/check_rerun").and_then(Value::as_u64) == Some(1)
 }
 /// `units.compact_window` and `units.compact_percent` of the policy, those present (R3, R4): what
 /// every stage on Claude Code gets. Called only after `units` passed on the same policy.
@@ -1240,6 +1457,7 @@ pub(crate) struct Checked {
     github: Github,
     approval: Option<Approval>,
     merge_check_minutes: u64,
+    check_rerun: bool,
 }
 /// The checks `ap unit run` makes on the unit `u` of the key `key` before any action (R2 to R4): the
 /// key, the repository, the branch, the policy's entries and the tiers. The dispatch pass
@@ -1263,6 +1481,7 @@ pub(crate) fn checked(s: &mut impl System, key: &str, u: &Value) -> Result<Check
     let reviews = page_review::policy(s)?;
     let (directory, timeouts) = units(&policy)?;
     let compaction = compaction(&policy);
+    let check_rerun = check_rerun(&policy);
     let github = github(&policy)?;
     let approval = approval(&policy)?;
     let merge_check_minutes = crate::policy::merge(&policy)?.check_minutes;
@@ -1270,6 +1489,7 @@ pub(crate) fn checked(s: &mut impl System, key: &str, u: &Value) -> Result<Check
     quota::config(&policy)?;
     let verifier = tier(u, "verifier", "reviewer", &policy)?;
     Ok(Checked {
+        check_rerun,
         github,
         approval,
         merge_check_minutes,
@@ -1324,6 +1544,7 @@ fn prepare(s: &mut impl System, store: Option<&str>, key: &str) -> Result<(Run, 
         token_file,
         approval: c.approval,
         merge_check_minutes: c.merge_check_minutes,
+        check_rerun: c.check_rerun,
         u,
         base: String::new(),
         applied: false,
@@ -2619,18 +2840,173 @@ impl Run {
             Err(_) => Value::Null,
         };
         let bytes = std::fs::read(&output).unwrap_or_default();
-        let tail = if !bytes.is_empty() {
-            tail_bytes(&bytes, 600)
+        let bytes = if !bytes.is_empty() {
+            bytes
         } else {
             match &res {
-                Ok(r) => tail_bytes(&r.bytes, 600),
-                Err(f) => f.code.to_owned(),
+                Ok(r) => r.bytes.clone(),
+                Err(f) => f.code.as_bytes().to_vec(),
             }
         };
+        if self.check_rerun {
+            return self.rerun(s, head, CheckEnd::first(exit, bytes));
+        }
+        let tail = tail_bytes(&bytes, 600);
         stop(
             "check_failed",
             json!({"head": head, "local": true, "exit": exit, "output": tail}),
         )
+    }
+    /// `ap check <dir>` with its standard output and standard error in two files of the unit's
+    /// directory (R56, R57), within the bound of the local check.
+    fn split_check(&mut self, s: &mut impl System, what: &str, dir: &str) -> CheckEnd {
+        self.done.local_checks += 1;
+        let name = format!("{}-{what}-{}.check", self.prefix, self.done.local_checks);
+        let out = self.home.join(format!("{name}.out"));
+        let err = self.home.join(format!("{name}.err"));
+        let (o, e) = (out.to_string_lossy(), err.to_string_lossy());
+        let argv = args(&["-c", SPLIT_CHECK, "sh", &o, &e, "ap", "check", dir]);
+        let res = s.call("sh", &argv, &Value::Null, LOCAL_CHECK_MS);
+        let stdout = std::fs::read(&out).unwrap_or_default();
+        let stderr = std::fs::read(&err).unwrap_or_default();
+        CheckEnd::of(res, stdout, stderr)
+    }
+    /// The rerun of a failed local check (R56): a platform end stops `check_failed` with scope
+    /// `platform`; a pass after a first output with failed-test lines opens the flaky finding and
+    /// goes on, or stops with scope `flaky` when the store holds its key already; any other end
+    /// goes to the base (R57).
+    fn rerun(&mut self, s: &mut impl System, head: &str, first: CheckEnd) -> Step {
+        let wt = self.wt.clone();
+        let rerun = self.split_check(s, "rerun", &wt);
+        let at = json!({"head": head, "local": true});
+        if rerun.platform {
+            return stop(
+                "check_failed",
+                rerun.detail(at, json!({"scope": "platform"})),
+            );
+        }
+        let lines = failed_tests(&first.output);
+        if rerun.passed && !lines.is_empty() {
+            let (key, summary) = flaky_finding(&self.repo, &self.key, &lines);
+            if self.open_incident(s, &key, summary)? {
+                self.clean_at(s, head)?;
+                return Ok(());
+            }
+            let more = json!({"scope": "flaky", "key": key});
+            return stop("check_failed", first.detail(at, more));
+        }
+        self.base_check(s, head, &first, &rerun)
+    }
+    /// The check of the base after a failed rerun (R57), in the kept base copy under its lock.
+    fn base_check(
+        &mut self,
+        s: &mut impl System,
+        head: &str,
+        first: &CheckEnd,
+        rerun: &CheckEnd,
+    ) -> Step {
+        let at = json!({"head": head, "local": true});
+        let (clone, taken) = (self.clone.clone(), self.base.clone());
+        let base = self.git(s, &clone, &["merge-base", &taken, head])?;
+        let root = self
+            .home
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let dir = root.join(BASE_COPIES);
+        let io = |what: &str| fail("io_error", "directory", json!(what));
+        let made = std::fs::DirBuilder::new().mode(0o700).create(&dir);
+        if made.is_err_and(|e| e.kind() != std::io::ErrorKind::AlreadyExists) || !real_dir(&dir) {
+            return Err(io("the base copies").into());
+        }
+        let name = self.repo.replacen('/', "-", 1);
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).mode(0o600);
+        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+        let lock = options
+            .open(dir.join(format!("{name}.lock")))
+            .map_err(|_| io("the lock of the base copy"))?;
+        let since = s.now();
+        while rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+            .is_err()
+        {
+            if s.now().saturating_duration_since(since) >= BASE_WAIT {
+                let more = json!({"scope": "platform", "reason": "base_busy"});
+                return stop("check_failed", rerun.detail(at, more));
+            }
+            s.pause(BASE_POLL);
+        }
+        let copy = dir.join(&name).to_string_lossy().into_owned();
+        if let Err(f) = object::base_copy(s, &clone, &copy, &self.repo, &base) {
+            let step = f
+                .detail
+                .as_str()
+                .map_or_else(|| f.detail.to_string(), str::to_owned);
+            return stop("git_failed", step);
+        }
+        let checked = self.split_check(s, "base", &copy);
+        drop(lock);
+        if checked.platform {
+            return stop(
+                "check_failed",
+                checked.detail(at, json!({"scope": "platform"})),
+            );
+        }
+        if !checked.passed {
+            let key = format!(
+                "base-check-failed-{}",
+                hex12(&format!("{}\n{base}", self.repo))
+            );
+            let summary = format!("base check failed: {} at {base}", self.repo);
+            self.open_incident(s, &key, summary)?;
+            let at = json!({"base": base});
+            return stop(
+                "base_check_failed",
+                checked.detail(at, json!({"scope": "base"})),
+            );
+        }
+        let mut more = json!({"scope": "diff", "rerun": {"exit": rerun.exit},
+            "base": {"commit": base, "exit": 0}});
+        more["exit"] = first.exit.clone();
+        stop("check_failed", rerun.detail(at, more))
+    }
+    /// `open_finding` of kind `incident`, detector `ap-unit`, severity `act`, the unit as subject
+    /// (R56, R57): true when it opened, false when the store already holds the key
+    /// (`revision_conflict`); any other refusal or failure ends the call (R22).
+    fn open_incident(&mut self, s: &mut impl System, key: &str, summary: String) -> Step<bool> {
+        let action = actions::OpenFinding {
+            detector: "ap-unit".to_owned(),
+            evidence: None,
+            finding: Id::new(key),
+            kind: values::FindingKind::Incident,
+            severity: values::FindingSeverity::Act,
+            subject: store::subject_of("unit", &self.key),
+            summary,
+        };
+        match self.apply(s, &action) {
+            Ok(_) => Ok(true),
+            Err(f) if f.code == store::REFUSED && store::code(&f) == "revision_conflict" => {
+                Ok(false)
+            }
+            Err(f) => Err(f.into()),
+        }
+    }
+    /// The summaries of the unit's open findings of kind `incident` whose key begins
+    /// `flaky-check-`, in the order of their keys (R56), read before a verifier stage is admitted.
+    fn flaky_lines(&self, s: &mut impl System) -> Result<Vec<String>, Failure> {
+        let all = vec![
+            json!({"eq": ["state", "open"]}),
+            json!({"eq": ["kind", "incident"]}),
+        ];
+        let mut found = store::search(s, self.store(), "finding", all)?;
+        found.retain(|(k, f)| {
+            k.starts_with(FLAKY)
+                && f["subject"]["object_type"] == "unit"
+                && f["subject"]["native_key"] == self.key.as_str()
+        });
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        let lines = found.iter().filter_map(|(_, f)| f["summary"].as_str());
+        Ok(lines.map(|l| l.replace(['\n', '\r'], " ")).collect())
     }
     /// The required check on the hosting service, without the automatic reviewer, run after an
     /// accept (R17, `specs/ap/ci.md` R7). Marks a draft pull request ready once; a failed required
@@ -2815,6 +3191,11 @@ impl Run {
         head: &str,
         v: &Verdicts,
     ) -> Step<(String, String)> {
+        // The open flaky findings of the unit, read before the stage is admitted (R56).
+        let flaky = match self.check_rerun {
+            true => self.flaky_lines(s)?,
+            false => vec![],
+        };
         // The verifier never runs on the implementer's runtime (`specs/ap/policy.md` R22).
         // With `routing.cross_family`, never the runtime of the work judged: the implementer's tier and every author
         // stage as it ran (a quota route may have moved it), `specs/ap/policy.md` R22.
@@ -2893,6 +3274,10 @@ impl Run {
                 round.push_str(&format!("Answer of the author: {answer}\n"));
             }
             text.push_str(&format!("\n{SECOND_LOOK}\n## The round\n\n{round}"));
+        }
+        // One line for each open flaky finding of the unit, after every line above (R56).
+        for line in &flaky {
+            text.push_str(&format!("{line}\n"));
         }
         let prompt = self.prompt(&format!("{n}.verifier.prompt.md"), &text)?;
         // The tier is the policy's: a model or an effort that is no text ends the form before the start.
@@ -4331,7 +4716,10 @@ fn decide_as(
 
 #[cfg(test)]
 mod tests {
-    use super::{PROTECTED_CONFIGS, PROTECTED_EXACT, PROTECTED_NAMES, PROTECTED_TREES, protected};
+    use super::{
+        PROTECTED_CONFIGS, PROTECTED_EXACT, PROTECTED_NAMES, PROTECTED_TREES, failed_tests,
+        flaky_finding, hex12, normalized, platform_end, protected,
+    };
     use crate::host::{Answer, Reply, System};
     use serde_json::{Value, json};
 
@@ -4574,5 +4962,74 @@ mod tests {
         for path in free {
             assert!(!protected(path), "{path}");
         }
+    }
+
+    // spec: specs/ap/unit-run.md#R56
+    #[test]
+    fn r56_the_hash_input_replaces_before_it_sorts_and_keeps_equal_lines() {
+        assert_eq!(
+            normalized("FAIL: a /tmp/zz-9/x.py:3 took 12.5ms, then 3s and 4sx /x/tmp/y"),
+            "FAIL: a X took X, then X and 4sx /xX"
+        );
+        assert_eq!(
+            normalized("test t1s_x ... FAILED 1.5.3s"),
+            "test t1s_x ... FAILED 1.X"
+        );
+        // Sorted after the replacement: `FAIL: q /tmp/zzz` sorts before `FAIL: q W` as it is, after
+        // it as `FAIL: q X`.
+        let out = b"test b ... FAILED\nFAIL: q W\nFAIL: q /tmp/zzz\ntest b ... FAILED\r\ntest  ... FAILED\nERROR: q /tmp/aaa\nok\n";
+        let lines = failed_tests(out);
+        let shown: Vec<(&str, &str)> = lines
+            .iter()
+            .map(|(l, n)| (l.as_str(), n.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("ERROR: q X", "q /tmp/aaa"),
+                ("FAIL: q W", "q W"),
+                ("FAIL: q X", "q /tmp/zzz"),
+                ("test b ... FAILED", "b"),
+                ("test b ... FAILED", "b"),
+            ]
+        );
+        let (key, summary) = flaky_finding("o/n", "u-1", &lines);
+        let input = "o/n\nERROR: q X\nFAIL: q W\nFAIL: q X\ntest b ... FAILED\ntest b ... FAILED";
+        assert_eq!(key, format!("flaky-check-{}-u-1", hex12(input)));
+        assert_eq!(
+            summary,
+            "flaky check: q /tmp/aaa, q W, q /tmp/zzz, b failed once and passed on the rerun, unit u-1"
+        );
+        // As many names as keep the summary within 600 bytes, the rest counted.
+        let many: Vec<(String, String)> = (0..100)
+            .map(|i| (format!("test n{i:03} ... FAILED"), format!("n{i:03}")))
+            .collect();
+        let (_, summary) = flaky_finding("o/n", "u-1", &many);
+        assert!(summary.len() <= 600, "{summary}");
+        let kept = summary.matches(", n").count() + 1;
+        assert!(
+            summary.contains(&format!(" and {} more failed once", 100 - kept)),
+            "{summary}"
+        );
+    }
+    // spec: specs/ap/unit-run.md#R56
+    #[test]
+    fn r56_platform_ends_of_ap_check() {
+        let refusal = b"{\"error\":{\"code\":\"usage\",\"field\":\"args\",\"detail\":null}}\n";
+        assert!(platform_end(Some(2), b"", refusal));
+        assert!(!platform_end(Some(2), b"x", refusal));
+        assert!(!platform_end(Some(1), b"", refusal));
+        assert!(!platform_end(
+            Some(2),
+            b"",
+            b"engine_missing@check: no engine/\n"
+        ));
+        assert!(!platform_end(Some(2), b"", b"{\"error\":1,\"more\":2}\n"));
+        assert!(platform_end(
+            Some(3),
+            b"a\nengine_missing@ci/engine.sh: failed\n",
+            b""
+        ));
+        assert!(!platform_end(Some(3), b"step failed\n", b""));
     }
 }
