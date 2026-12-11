@@ -22,7 +22,8 @@ PY = sys.executable
 MARK = "MARK9911223"
 STEPS = ("stops", "approvals", "merges", "owed uses", "delivery", "quota", "placement")
 TREE = ["README.md", "check", "specs", "specs/ap", "specs/ap/measure.md", "crates", "crates/ap", "evals",
-        "evals/decision-cost", "evals/decision-cost/mine", "ci"]
+        "evals/decision-cost", "evals/decision-cost/mine", "ci", "bin", "bin/gh", "bin/rg", "bin/ls", "bin/cat", "bin/sed",
+        "bin/head", "bin/echo", "bin/python3"]
 STAGE = "/var/lib/agent-platform/units/unit-%s/wt/" % MARK
 PLATFORM = "/root/workspace/platforms/lifecycle-platform/"
 TASK = "/root/workspace/work/topic-%s" % MARK
@@ -118,7 +119,14 @@ def session_c():
     blocks += [tool("Grep", {"pattern": MARK, "path": STAGE + "crates/dir-%s" % MARK}, "g1"),
                tool("Bash", {"command": "rg %s /root/workspace/platforms/academy-platform" % MARK}, "g2"),
                tool("Bash", {"command": "./%s/run 9911223" % MARK}, "g3"),
-               tool("Bash", {"command": "ont fn %s-9911223" % MARK}, "g4")]
+               tool("Bash", {"command": "ont fn %s-9911223" % MARK}, "g4"),
+               tool("Bash", {"command": "case $x in\n  zqblackbox)\n    ls ;;\nesac"}, "g5"),
+               tool("Bash", {"command": "arr=(\n  git zqblackbox\n  zqblackbox\n)"}, "g6"),
+               tool("Bash", {"command": "printf '{\"view\":\"zqblackbox\"}' | ont render"}, "g7"),
+               tool("Bash", {"command": "printf '{\"object_type\":\"zqblackbox\"}' | ont search"}, "g8"),
+               tool("Bash", {"command": "ap zqblackbox && git zqblackbox"}, "g9"),
+               tool("mcp__ont__ont_fn", {"name": "zqblackbox"}, "g10"),
+               tool("mcp__ont__ont_search", {"object_type": "zqblackbox"}, "g11")]
     return [user(s, stamp(12, 0, 0), "prompt %s" % MARK, cwd),
             assistant(s, "c1", stamp(12, 0, 5), blocks, usage(900), cwd),
             "this line is no json %s" % MARK,
@@ -250,13 +258,14 @@ class TestProgram(Fixture):
         self.put("c.jsonl", session_c())
         res = self.run_mine("--records", str(self.records))
         self.assertEqual(res.returncode, 0, res.stderr)
-        for text in (MARK, "9911223", "unit-MARK", "topic-", "task-", "lesson"):
+        for text in (MARK, "9911223", "unit-MARK", "topic-", "task-", "lesson", "zqblackbox"):
             self.assertNotIn(text, res.stdout, text)
         out = json.loads(res.stdout)
         self.assertEqual(out["totals"]["skipped"], 2)
         targets = {(r["target"], r["kind"]) for r in out["questions"]} | {(r["target"], "instructions") for r in out["instructions"]}
         for want in (("<academy>/#", "instructions"), ("<academy>/#", "other"), ("<wt>/#", "instructions"), ("<wt>/#", "code"),
-                     ("/tmp/#", "other"), ("/home/someone/#", "other"), ("rg", "search"), ("#", "other"), ("ont fn", "store")):
+                     ("/tmp/#", "other"), ("/home/someone/#", "other"), ("rg", "search"), ("#", "other"), ("ont fn #", "store"), ("ont render #", "store"), ("ont search #", "store"), ("git #", "other"),
+                     ("ap #", "other")):
             self.assertIn(want, targets)
         # the stage's path of this repository's tree is kept, the Academy ones under content/ and crates/ are not
         self.assertIn(("<wt>/specs/ap/measure.md", "instructions"), targets)
@@ -408,7 +417,7 @@ class TestForms(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.m = load_mine()
-        cls.ctx = cls.m.Context(set(TREE))
+        cls.ctx = cls.m.Context(set(TREE), cls.m.repository_schema())
 
     def test_hashes(self):
         h = self.m.hashes
@@ -464,24 +473,24 @@ class TestForms(unittest.TestCase):
         d = lambda cmd, cwd=None: self.d("Bash", {"command": cmd}, cwd)  # noqa: E731
         table = {
             "ap status KEY-12 --requests": ("read", "store", "ap status"),
-            "cd /x && ap orchestrate status": ("read", "store", "ap orchestrate status"),
+            "cd /x && ap orchestrate status": ("read", "store", "ap orchestrate #"),
             "set -o pipefail; ap status --sql-brief": ("read", "store", "ap status"),
             "ap deliver plan < r.json": ("read", "store", "ap deliver plan"),
             "ap deliver check": ("read", "store", "ap deliver check"),
-            "ap unit page k": ("read", "other", "ap unit page"),
+            "ap unit page k": ("read", "other", "ap unit #"),
             "ap check /x --timeout 9 -- ./check": ("read", "store", "ap check"),
             "ap fn horizon < r.json": ("read", "store", "ap fn horizon"),
-            "ap fn Bad-Name": ("read", "store", "ap fn"),
-            "ap merge request": ("read", "other", "ap merge request"),
+            "ap fn Bad-Name": ("read", "store", "ap fn #"),
+            "ap merge request": ("read", "other", "ap #"),
             "ap deliver": ("effect", None, None), "ap deliver accepts": ("effect", None, None),
             "ap unit approve k --head a": ("effect", None, None), "ap unit ready k": ("effect", None, None),
             "ap request < x": ("effect", None, None), "ap intent < x": ("effect", None, None),
             "ap measure sessions": ("effect", None, None),
             "ont --sql-store /x fn sql_work_brief": ("read", "store", "ont fn sql_work_brief"),
-            "ont fn %s" % MARK: ("read", "store", "ont fn"),
+            "ont fn %s" % MARK: ("read", "store", "ont fn #"),
             "echo '{\"object_type\":\"unit\"}' | ont search": ("read", "store", "ont search unit"),
             "echo \"{\\\"object_type\\\":\\\"host\\\"}\" | ont get": ("read", "store", "ont get host"),
-            "echo '{\"object_type\":\"Bad %s\"}' | ont search" % MARK: ("read", "store", "ont search"),
+            "echo '{\"object_type\":\"Bad %s\"}' | ont search" % MARK: ("read", "store", "ont search #"),
             "ont render --section units_live --write f --preimage-dir d": ("read", "store", "ont render units_live"),
             "echo '{\"view\":\"credit_pools\"}' | ont render": ("read", "store", "ont render credit_pools"),
             "ont action list": ("read", "store", "ont action list"),
@@ -490,7 +499,7 @@ class TestForms(unittest.TestCase):
             "git -C /x diff HEAD": ("read", "git_state", "git diff"),
             "git commit -m x": ("effect", None, None), "git add . && git push": ("effect", None, None),
             "git ls-tree -r HEAD": ("read", "git_state", "git ls-tree"),
-            "git checkout x": ("read", "other", "git checkout"),
+            "git checkout x": ("read", "other", "git #"),
             "gh pr view 5": ("read", "git_state", "gh pr"), "gh api repos/x": ("read", "git_state", "gh api"),
             "python3 -I -B x.py %s" % MARK: ("read", "other", "python3"),
             "./check content": ("read", "other", "check"),
@@ -516,9 +525,27 @@ class TestForms(unittest.TestCase):
             "echo a#b; ap status": ("read", "store", "ap status"),
             "gh --repo zqsecretthree pr list": ("read", "git_state", "gh pr"),
             "gh -R zqsecretfour issue view 3": ("read", "git_state", "gh issue"),
-            "gh zqsecretfive pr": ("read", "other", "gh"),
+            "gh zqsecretfive pr": ("read", "other", "gh #"),
             "git --git-dir zqsecretsix status": ("read", "git_state", "git status"),
-            "git zqsecretseven log": ("read", "other", "git"),
+            "git zqsecretseven log": ("read", "other", "git #"),
+            # a program or a slot that is not known is `#`: a case pattern, an array element, a view or type that is no name
+            "case $x in\n  zqcasemark)\n    ls ;;\nesac": ("read", "other", "#"),
+            "case $x in\n  zqcasemark)\n    ap status ;;\nesac": ("read", "store", "ap status"),
+            "arr=(\n  git zqarraymark\n  zqother\n)": ("read", "other", "git #"),
+            "zqunknownprog status": ("read", "other", "#"),
+            "ap zqverbmark": ("read", "other", "ap #"),
+            "ont zqverbmark": ("read", "store", "ont #"),
+            "ap unit zqsubmark k": ("read", "other", "ap unit #"),
+            "ont action zqsubmark": ("read", "store", "ont action #"),
+            "ap fn zqfnmark": ("read", "store", "ap fn #"),
+            "printf '{\"view\":\"zqviewmark\"}' | ont render": ("read", "store", "ont render #"),
+            "printf '{\"view\":\"units_live\"}' | ont render": ("read", "store", "ont render units_live"),
+            "ont render <<'EOF'\n{\"view\":\"units_live\"}\nEOF": ("read", "store", "ont render units_live"),
+            "ont render <<'EOF'\n{\"view\":\"zqviewmark\"}\nEOF": ("read", "store", "ont render #"),
+            "ont search <<< '{\"object_type\":\"unit\"}'": ("read", "store", "ont search unit"),
+            "ont search": ("read", "store", "ont search #"),
+            "ont render --check FILE": ("read", "store", "ont render #"),
+            "echo '{\"view\":\"units_live\"}'; ont render": ("read", "store", "ont render #"),
         }
         for cmd, want in table.items():
             self.assertEqual(d(cmd), want, cmd)
@@ -556,7 +583,11 @@ class TestForms(unittest.TestCase):
             (("Skill", {"skill": MARK}), ("read", "other", "Skill")),
             (("mcp__other__thing", {}), ("read", "other", "mcp__other__thing")),
             (("mcp__ont__ont_fn", {"name": "sql_check_host"}), ("read", "store", "ont fn sql_check_host")),
-            (("mcp__ont__ont_fn", {"name": "Bad %s" % MARK}), ("read", "store", "ont fn")),
+            (("mcp__ont__ont_fn", {"name": "Bad %s" % MARK}), ("read", "store", "ont fn #")),
+            (("mcp__ont__ont_fn", {"name": ["x"]}), ("read", "store", "ont fn #")),
+            (("mcp__ont__ont_fn", {}), ("read", "store", "ont fn #")),
+            (("mcp__ont__ont_search", {"object_type": "zqtypemark"}), ("read", "store", "ont search #")),
+            (("mcp__ont__ont_zqtool", {}), ("read", "store", "ont #")),
             (("mcp__ont__ont_search", {"object_type": "unit"}), ("read", "store", "ont search unit")),
             (("mcp__ont__ont_get", {"id": {"object_type": "host", "native_key": MARK}}), ("read", "store", "ont get host")),
             (("mcp__ont__ont_describe", {}), ("read", "store", "ont describe")),

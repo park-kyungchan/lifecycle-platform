@@ -6,11 +6,6 @@
    "area": "sessions_requests"
   },
   {
-   "pattern": "ap orchestrate status",
-   "call": "ap orchestrate status",
-   "area": "sessions_requests"
-  },
-  {
    "pattern": "ap deliver plan",
    "call": "ap deliver plan",
    "area": "releases_installs"

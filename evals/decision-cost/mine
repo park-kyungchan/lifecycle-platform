@@ -42,11 +42,16 @@ calls it counts, crates/ap/src/measure/count.rs:315-320 for the writing verbs of
   `<rel>` kept only when the whole <rel> is a path of this repository's tree, else `<wt>/#`; a task-directory worktree
   of lifecycle-platform and its platform checkout keep <rel>), `<academy>/#`, `<work>/#`, `<unit>/#`, `<repo>/#`, `/tmp/#`;
   /etc, /usr and the corpus keep their path; any other absolute path keeps its first two components and `/#`. No
-  unit key, task scope or Academy word reaches the output. A shell call is its first command form (`ap status`,
-  `ont fn <name>`, `ont render <view>`, `ont search <type>`, `git <verb>`, `rg`, ...) without argument values (a leading
-  `cd`, `set`, `export`, `echo` or here-document `cat` part is not the form): a name
-  of a function, view or object type is kept only in the form [a-z][a-z0-9_]{0,63}. A program given by a path is
-  written by its basename when that is a name of the tree or a program of /usr/bin, /usr/local/bin or /bin, else `#`.
+  unit key, task scope or Academy word reaches the output. A shell call is the first part whose program is `ap`, `ont` or
+  `git` when there is one, else its first part, written as its command form (`ap status`, `ont fn <name>`, `ont render
+  <view>`, `ont search <type>`, `git <verb>`, `rg`, ...) without argument values; comments, the bodies of here-documents
+  and the lines inside a quoted string are no parts. A program is kept only when it is `ap`, `ont` or `git` (a fixed list)
+  or a file name of this repository's tree or a program of /usr/bin, /usr/local/bin or /bin (a path is written by its
+  basename under the same rule), else `#`. A word after the program is kept only when known, else `#`: a git verb of R7's
+  GIT_READS and GIT_WRITES, an ap verb of `ap --help` as AGENTS.md lists it and an ap subverb of R7's unit writes or
+  `plan` or `check`, an ont function, view or object type (also the `name`, `view` and `object_type` of the ont MCP
+  tools, and the JSON literal that feeds `ont render|search|get|around|aggregate` through a pipe, a here-string or a
+  here-document) that ontology/work.schema.json of this checkout declares; when that file cannot be read the slot is `#`.
   Any other tool is written by its tool name, kind other; the ont MCP tools in their CLI form.
 - The tree of this repository is read once per run: `git -C <the directory holding this program> ls-tree -r -t
   --full-tree --name-only HEAD`; when that fails every stage path is `<wt>/#` (fail closed). --tree <file> (one path a
@@ -104,17 +109,15 @@ ACADEMY = ("academy-platform", "education-platform")
 
 AP_WRITES = ("request", "intent", "deliver", "run", "api", "resource", "measure")
 UNIT_WRITES = ("add", "amend", "ready", "drop", "review", "approve", "reject", "run", "write")
-AP_VERBS = ("version", "run", "gate", "review", "unit", "deliver", "request", "intent", "status", "work", "policy",
-            "watch", "check", "fn", "hook", "measure", "orchestrate", "evolve", "merge", "api", "resource")
-AP_SUBS = {
-    "unit": UNIT_WRITES + ("done", "defer", "undefer", "used", "page"),
-    "deliver": ("check", "plan", "accepts"),
-    "orchestrate": ("start", "step", "signal", "emit", "rule", "tick", "status"),
-    "review": ("start", "close", "revoke"),
-    "policy": ("check",),
-    "measure": ("sessions", "routing"),
-    "merge": ("request", "run", "status", "withdraw", "approve"),
-}
+AP_VERBS = ("version", "run", "gate", "review", "unit", "deliver", "request", "intent", "status", "work", "policy", "watch",
+            "check", "fn", "hook", "orchestrate", "measure")  # the verbs of `ap --help` as AGENTS.md lists them
+AP_SUBS = ("unit", "deliver", "orchestrate", "review", "policy", "measure")  # the verbs whose next word is a subverb
+AP_KNOWN_SUBS = UNIT_WRITES + ("plan", "check")
+ONT_SUBS = {"action": ("list", "validate", "apply", "batch"), "schema": ("check", "install", "plan", "gen")}
+MCP_ONT = ("describe", "get", "search", "index", "log", "fn", "render")
+FIXED_PROGRAMS = ("ap", "ont", "git")  # known whatever PATH holds, so the catalog is the same on every host
+GIT_R7 = ("add", "commit", "mv", "rm", "show", "log", "diff", "grep", "ls-tree", "status", "rev-parse", "cat-file", "ls-files",
+          "blame")  # GIT_WRITES and GIT_READS of crates/ap/src/measure/count.rs
 ONT_VERBS = ("schema", "describe", "get", "backup", "index", "search", "around", "aggregate", "log", "render", "action",
              "scenario", "fn", "mcp", "serve", "help")
 ONT_VALUE_OPTIONS = ("--store", "--sql-store", "--now", "--client")
@@ -126,19 +129,12 @@ GH_VERBS = GH_STATE + ("repo", "release", "workflow", "auth", "search", "status"
                        "config", "extension", "alias", "project", "ruleset", "secret", "variable", "ssh-key", "gpg-key", "org")
 GH_VALUE_OPTIONS = ("--repo", "-R", "--hostname")
 GIT_VALUE_OPTIONS = ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix", "--config-env")
-GIT_VERBS = ("add", "am", "archive", "bisect", "blame", "branch", "bundle", "cat-file", "checkout", "cherry-pick", "clean",
-             "clone", "commit", "config", "describe", "diff", "fetch", "for-each-ref", "format-patch", "gc", "grep", "init",
-             "log", "ls-files", "ls-remote", "ls-tree", "merge", "merge-base", "mv", "notes", "pull", "push", "range-diff",
-             "rebase", "reflog", "remote", "reset", "restore", "rev-list", "rev-parse", "revert", "rm", "shortlog", "show",
-             "show-ref", "sparse-checkout", "stash", "status", "submodule", "switch", "tag", "update-ref", "worktree")
 READERS = ("cat", "sed", "head", "tail", "wc", "less", "more", "awk", "jq", "diff", "sha256sum", "stat", "nl", "tac", "bat")
 SEARCHERS = ("grep", "rg", "find", "ls", "fd", "egrep", "fgrep")
 CODE_EXT = (".rs", ".py", ".ts", ".tsx", ".js", ".mjs", ".sh", ".go", ".c", ".h", ".cpp", ".java")
 INSTRUCTION_NAMES = ("AGENTS.md", "CLAUDE.md", "SKILL.md")
 
 NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
-WORD = re.compile(r"[a-z][a-z-]{0,31}")
-BARE = re.compile(r"[a-z][a-z0-9_.+-]{0,39}")
 FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,79}")
 REPO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 TOOL_NAME = re.compile(r"[A-Za-z0-9_.:-]{1,80}")
@@ -293,9 +289,28 @@ def path_kind(a, cwd):
 # ---- the call of a tool_use block ---------------------------------------------------------------------------------------
 
 class Context:
-    def __init__(self, tree):
+    def __init__(self, tree, schema=None):
         self.tree = tree
         self.names = {p.rsplit("/", 1)[-1] for p in tree}
+        schema = schema or {}
+        self.functions = schema.get("functions", frozenset())
+        self.views = schema.get("views", frozenset())
+        self.types = schema.get("types", frozenset())
+
+
+def repository_schema():
+    """The functions, views and object types that ontology/work.schema.json of this checkout declares; empty when it cannot
+    be read (every such slot is then `#`)."""
+    try:
+        with open(os.path.join(HERE, os.pardir, os.pardir, "ontology", "work.schema.json"), encoding="utf-8") as fh:
+            schema = json.load(fh)
+    except (OSError, ValueError):
+        schema = None
+
+    def keys(member):
+        return frozenset(k for k in schema[member] if isinstance(k, str)) \
+            if isinstance(schema, dict) and isinstance(schema.get(member), dict) else frozenset()
+    return {"functions": keys("functions"), "views": keys("views"), "types": keys("object_types")}
 
 
 def parts_of(command):
@@ -335,10 +350,19 @@ def parts_of(command):
 
 
 def form_parts(command):
-    """The parts that decide the form of a call: as `parts_of`, but a line break inside a quoted string does not end a part
-    (so no word of a multi-line argument becomes a command), a comment (a `#` that begins a word, to the end of its line) is
-    dropped, and the body of a here-document is dropped whichever part of its line holds the `<<`."""
-    out, cur, line, single, double, i = [], [], [], False, False, 0
+    """The parts that decide the form of a call, each as (text, feed): as `parts_of`, but a line break inside a quoted string
+    does not end a part (so no word of a multi-line argument becomes a command), a comment (a `#` that begins a word, to the
+    end of its line) is dropped, and the body of a here-document is dropped whichever part of its line holds the `<<`. The
+    feed of a part is the text that can hold the JSON it reads: the part before it when a pipe joins them, its own text and
+    the here-document bodies of its line."""
+    out, cur, line, single, double, i, piped, line_no, bodies = [], [], [], False, False, 0, False, 0, {}
+
+    def end(next_piped):
+        nonlocal cur, piped
+        out.append(["".join(cur), piped, line_no])
+        cur, piped = [], next_piped
+        line.append(" ")
+
     while i < len(command):
         ch = command[i]
         nxt = command[i + 1] if i + 1 < len(command) else ""
@@ -356,35 +380,35 @@ def form_parts(command):
         elif ch == '"' and not single:
             double = not double
         elif ch == "\n" and not single and not double:
-            out.append("".join(cur))
-            cur = []
+            out.append(["".join(cur), piped, line_no])
+            cur, piped = [], False
             i += 1
+            body = []
             for _, delim in HEREDOC.findall("".join(line)):
                 while i < len(command):
                     j = command.find("\n", i)
                     j = len(command) if j < 0 else j
-                    body, i = command[i:j], j + 1
-                    if body.strip() == delim:
+                    text, i = command[i:j], j + 1
+                    if text.strip() == delim:
                         break
-            line = []
+                    body.append(text)
+            bodies[line_no] = "\n".join(body)
+            line, line_no = [], line_no + 1
             continue
         elif ch in ";|" and not single and not double:
             i += 2 if ch == "|" and nxt == "|" else 1
-            out.append("".join(cur))
-            cur = []
-            line.append(" ")
+            end(ch == "|" and nxt != "|")
             continue
         elif ch == "&" and nxt == "&" and not single and not double:
             i += 2
-            out.append("".join(cur))
-            cur = []
-            line.append(" ")
+            end(False)
             continue
         cur.append(ch)
         line.append(ch)
         i += 1
-    out.append("".join(cur))
-    return out
+    out.append(["".join(cur), piped, line_no])
+    return [(text, ((out[k - 1][0] + " ") if pipe and k else "") + text + " " + bodies.get(no, ""))
+            for k, (text, pipe, no) in enumerate(out)]
 
 
 def words_of(part, strict=False):
@@ -471,10 +495,6 @@ def part_effect(words):
     return False
 
 
-def name_in(value):
-    return value if isinstance(value, str) and NAME.fullmatch(value) else None
-
-
 def json_member(command, member):
     """The first value of a JSON member written in a shell command (`"member":"value"`, escaped quotes too) when it
     has the form of a name; the program only reads it, so no other text of the command reaches a target."""
@@ -483,55 +503,72 @@ def json_member(command, member):
 
 
 def program_name(word, ctx):
+    """The program of a command form: ap, ont and git by a fixed list, any other word only when it is a file name of the
+    tree or a program of /usr/bin, /usr/local/bin or /bin (the same rule for a bare word and a path), else `#`."""
     base = word.rsplit("/", 1)[-1]
-    if "/" in word:
-        if FILE_NAME.fullmatch(base) and (base in ctx.names or any(os.path.isfile(os.path.join(d, base)) for d in PATH_DIRS)):
-            return base
+    if not FILE_NAME.fullmatch(base):
         return "#"
-    return word if BARE.fullmatch(word) and not re.search(r"[0-9]{3}", word) else "#"
+    if base in FIXED_PROGRAMS or base in ctx.names or any(os.path.isfile(os.path.join(d, base)) for d in PATH_DIRS):
+        return base
+    return "#"
 
 
-def shell_form(words, command, ctx, cwd):
-    """(target, kind) of the first command form of a shell call."""
+def slot(value, known):
+    """A word after a program name: kept only when it is known, else `#`."""
+    return value if isinstance(value, str) and value in known else "#"
+
+
+def is_arg(word):
+    return word[:1] not in ("-", "<", ">")
+
+
+def shell_form(words, feed, ctx, cwd):
+    """(target, kind) of the command form of a shell call."""
     prog = words[0].rsplit("/", 1)[-1]
     name = program_name(words[0], ctx)
     if prog == "ap" and name == "ap":
-        verb = words[1] if len(words) > 1 and words[1] in AP_VERBS else None
-        if verb is None:
+        if len(words) < 2 or not is_arg(words[1]):
             return "ap", "other"
-        sub = words[2] if len(words) > 2 and words[2] in AP_SUBS.get(verb, ()) else None
+        verb = words[1]
+        if verb not in AP_VERBS:
+            return "ap #", "other"
+        sub = words[2] if len(words) > 2 and is_arg(words[2]) else None
         if verb == "fn":
-            fn = name_in(words[2]) if len(words) > 2 else None
-            return ("ap fn " + fn if fn else "ap fn"), "store"
-        target = "ap " + verb + (" " + sub if sub else "")
+            return ("ap fn " + slot(sub, ctx.functions) if sub else "ap fn"), "store"
+        target = "ap " + verb + ((" " + slot(sub, AP_KNOWN_SUBS)) if sub and verb in AP_SUBS else "")
         store = verb in ("status", "check") or (verb, sub) in (("orchestrate", "status"), ("deliver", "plan"),
                                                                    ("deliver", "check"))
         return target, "store" if store else "other"
     if prog == "ont" and name == "ont":
         rest = after_options(words[1:], ONT_VALUE_OPTIONS)
-        verb = rest[0] if rest and rest[0] in ONT_VERBS else None
-        if verb is None:
+        if not rest or not is_arg(rest[0]):
             return "ont", "store"
+        verb = rest[0]
+        if verb not in ONT_VERBS:
+            return "ont #", "store"
         arg = None
         if verb == "fn":
-            arg = name_in(rest[1]) if len(rest) > 1 else None
+            arg = slot(rest[1], ctx.functions) if len(rest) > 1 and is_arg(rest[1]) else None
         elif verb == "render":
-            arg = json_member(command, "view")
+            view = json_member(feed, "view")
             if "--section" in rest and rest.index("--section") + 1 < len(rest):
-                arg = name_in(rest[rest.index("--section") + 1]) or arg
+                view = rest[rest.index("--section") + 1]
+            arg = slot(view, ctx.views)
         elif verb in ONT_JSON_VERBS:
-            arg = json_member(command, "object_type")
-        elif verb in ("action", "schema") and len(rest) > 1 and WORD.fullmatch(rest[1]):
-            arg = rest[1]
+            arg = slot(json_member(feed, "object_type"), ctx.types)
+        elif verb in ONT_SUBS and len(rest) > 1 and is_arg(rest[1]):
+            arg = slot(rest[1], ONT_SUBS[verb])
         return "ont " + verb + (" " + arg if arg else ""), "store"
     if prog == "git" and name == "git":
         verb, _ = git_verb(words)
-        verb = verb if verb in GIT_VERBS else None
-        return "git" + (" " + verb if verb else ""), "git_state" if verb in GIT_STATE else "other"
+        if verb is None:
+            return "git", "other"
+        return "git " + slot(verb, GIT_R7), "git_state" if verb in GIT_STATE else "other"
     if prog == "gh" and name == "gh":
         rest = after_options(words[1:], GH_VALUE_OPTIONS)
-        verb = rest[0] if rest and rest[0] in GH_VERBS else None
-        return "gh" + (" " + verb if verb else ""), "git_state" if verb in GH_STATE else "other"
+        if not rest or not is_arg(rest[0]):
+            return "gh", "other"
+        return "gh " + slot(rest[0], GH_VERBS), "git_state" if rest[0] in GH_STATE else "other"
     # a file reader or a searcher: the paths it names decide the kind first (R22's order), a searcher falls to search
     if name != "#" and (name in READERS or name in SEARCHERS):
         found = set()
@@ -549,24 +586,6 @@ def shell_form(words, command, ctx, cwd):
     return name, "other"
 
 
-def data_part(words):
-    """A part that only produces data: `echo`, `printf`, or `cat` with no file argument (a here-document, a redirect)."""
-    prog = words[0].rsplit("/", 1)[-1]
-    if prog in ("echo", "printf"):
-        return True
-    if prog != "cat":
-        return False
-    files, skip = [], False
-    for w in words[1:]:
-        if skip:
-            skip = False
-        elif w[:1] in ("<", ">") or w[:2] in ("1>", "2>", "&>"):
-            skip = w in ("<", ">", ">>", "1>", "2>", "&>")
-        elif not w.startswith("-"):
-            files.append(w)
-    return not files
-
-
 def describe(tool, inp, cwd, ctx):
     """('read' | 'effect' | 'none', kind, target) of one tool_use block."""
     if tool in NEITHER:
@@ -574,16 +593,15 @@ def describe(tool, inp, cwd, ctx):
     inp = inp if isinstance(inp, dict) else {}
     if tool == "Bash":
         command = inp.get("command") if isinstance(inp.get("command"), str) else ""
-        all_words = [words_of(p) for p in parts_of(command)]
-        words_list = [w for w in all_words if w]
+        words_list = [w for w in (words_of(p) for p in parts_of(command)) if w]
         if any(part_effect(w) for w in words_list):
             return "effect", None, None
-        forms = [w for w in (words_of(p, True) for p in form_parts(command)) if w]
+        forms = [(w, feed) for w, feed in ((words_of(t, True), f) for t, f in form_parts(command)) if w]
         if not forms:
             return "read", "other", "#"
-        # a part that only feeds data to the next one (`echo '{...}' | ont search`) is not the form of the call
-        lead = next((w for w in forms if not data_part(w)), forms[0])
-        target, kind = shell_form(lead, command, ctx, cwd)
+        # the first part whose program is ap, ont or git when there is one, else the first other part
+        lead = next((f for f in forms if f[0][0].rsplit("/", 1)[-1] in FIXED_PROGRAMS), forms[0])
+        target, kind = shell_form(lead[0], lead[1], ctx, cwd)
         return "read", kind, target
     if tool.startswith("mcp__ont__"):
         short = tool[len("mcp__ont__"):]
@@ -592,15 +610,16 @@ def describe(tool, inp, cwd, ctx):
             return "effect", None, None
         if short in ("action_list", "action_validate"):
             return "read", "store", "ont action " + short[len("action_"):]
+        if short not in MCP_ONT:
+            return "read", "store", "ont #"
         arg = None
         if short == "fn":
-            arg = name_in(inp.get("name"))
+            arg = slot(inp.get("name"), ctx.functions)
         elif short == "render":
-            arg = name_in(inp.get("view"))
+            arg = slot(inp.get("view"), ctx.views)
         elif short in ONT_JSON_VERBS:
             oid = inp.get("id") if isinstance(inp.get("id"), dict) else {}
-            arg = name_in(inp.get("object_type")) or name_in(oid.get("object_type"))
-        short = short if NAME.fullmatch(short) else "#"
+            arg = slot(inp.get("object_type") or oid.get("object_type"), ctx.types)
         return "read", "store", "ont " + short + (" " + arg if arg else "")
     if tool in FILE_TOOLS:
         member = "notebook_path" if tool == "NotebookEdit" else "path" if tool in ("Grep", "Glob") else "file_path"
@@ -899,7 +918,7 @@ def main(argv=None):
     except (Bad, OSError) as e:
         p.error(str(e) if isinstance(e, Bad) else "--tree cannot be read")
     readout = load_readout()
-    msgs, start, skipped = read_records(dirs, a.since, Context(tree), readout)
+    msgs, start, skipped = read_records(dirs, a.since, Context(tree, repository_schema()), readout)
     out, cases = catalog(msgs, start, skipped, mapping, a.since, a.top)
     text = dump(out)
     try:
