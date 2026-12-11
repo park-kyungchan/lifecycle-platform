@@ -315,3 +315,52 @@ Not taken, with the reason: that criteria were lost when intents were retired (t
 cicd-merge-lifecycle it names had passed and that intent is not retired; lead-event-driven-ops and verified-ops-facts
 received their criteria in round 6; the Academy moves are in the retire reasons); that the host step omitted
 `check-restore` (the packet held a stale copy; the finding in the store had it).
+
+## 10. Revision 5: the areas and their remotes (execution Lead, 2026-12-11)
+
+Written after the user's sign-in of the dedicated OAuth client (request act-rq-0fd8cff0, 16:29Z). Facts read 16:22Z
+to 16:33Z: the remote `gdrive-ultra` (scope `drive`) lists the Ultra root with nine folders and no area; the store
+backups and the archive write through `gdrive-lifecycle` (scope `drive.file`), named by the member `remote` of
+`/etc/agent-platform/backup.json`, a host file no unit installs (`host/scripts/install-etc.sh` installs
+`policy.json` alone); the Academy uploader writes through `gdrive-academy` by a folder id; an archive record holds
+the path of its object (`specs/ap/archive.md` R31) and its `remote_id`.
+
+- 10.1 Folders. The Ultra root holds four areas: `00-system`, `10-academy`, `20-engineering`, `30-personal`.
+  `00-backups` and the three `vps-*` folders go to `00-system`; `01-학원` to `10-academy`; `02-온톨로지` to
+  `20-engineering`; `03-기타` and `06-가족` to `30-personal`; `05-교회` moves only after its paused copy has
+  ended and been checked (finding duc-reminder-05-copy-paused). A move is a server-side directory move of one
+  remote: ids stay, so the uploader's folder id keeps working. Undo: the move back.
+- 10.2 Remotes. One remote an area, `gdrive-<area>` (`gdrive-00-system`, ...), of type `alias` whose `remote` is
+  `gdrive-ultra:<area>`: every area remote goes through the one dedicated client of `gdrive-ultra`, and no token or
+  client secret is copied into a second section. A host step of the Lead writes them with `rclone config create`.
+  Undo: `rclone config delete <name>`.
+- 10.3 Writers, as applied 2026-12-11T16:35Z to 17:02Z. The writer remote `gdrive-lifecycle` (scope `drive.file`,
+  its own client) gets `root_folder_id` of `00-system`, a folder that client made: `backup.json` keeps
+  `gdrive-lifecycle:vps-store-backup-enc`, every archive record keeps its path, and no unit changes a writer.
+  `drive.file` lets that remote reach only what its client made, so it cannot delete the other areas (9.10
+  narrowed for the writers). The Academy uploader keeps its folder id, which a move does not change. The old
+  account's remote is only read.
+- 10.4 Order, as run. Folders of the areas, then `00-system` made again by the writer's client, the four system
+  folders moved into it, `root_folder_id` set (`rclone config update` of a drive remote starts a browser
+  sign-in and waits: the value was written before the wait, and the Lead ended the waiting process), then the
+  other folders. Readback: file counts equal before and after each move (78, 3, 5, 40; 513, 63, 4, 65); the
+  17:00Z backup written to the new place; the restore drill passed on it at 17:02Z; the root lists the four
+  areas and `05-교회`, which waits for its copy.
+- 10.5 The policy. `docs/storage-policy.md` (unit `duc-areas-policy`): the decision table (Drive, GCS, the VPS,
+  nowhere), the areas, the remote of each, and the retention of each class; Leads read it before a new writer.
+- 10.6 Risk. `gdrive-ultra` and its area aliases (scope `drive`) can delete any object of the Drive; they are
+  used by the Lead for moves and reads, by no timer; the trash keeps a deleted object 30
+  days. 9.10 stays open: a remote that cannot delete is not possible with Drive scopes; the protection is the
+  encrypted copy count (the store backups keep 24 and 30 daily) and the restore drill.
+- 10.7 Departures, named. (a) The intent's constraint asked that the move of `vps-store-backup-enc` come with a pull
+  request changing `backup.json`; the folders moved by a host step and `root_folder_id` of `gdrive-lifecycle` lives
+  only in the host's rclone configuration: a host rebuilt from the repository writes `vps-*-enc` at the Drive root
+  until that setting is made again. `docs/storage-policy.md` and `deploy/README.md` (section on the store's backup)
+  state it. (b) The policy criterion asks that every writer target its own area remote; the writers keep
+  `gdrive-lifecycle`, whose root is `00-system`, because its scope `drive.file` cannot delete the other areas.
+- 10.8 The removal of rebuildable directories is no longer by hand after duc-task-dirs: its verb
+  `prune-rebuildable` plans a manifest with an id, takes a word whose target is `ap-archive:rebuildable:<id>`
+  (the 300 bytes of a target cannot name the directories), refuses a path outside that manifest, holds the build
+  lock and re-checks each directory; R41 loses `[draft]` saying so. The removal of 2026-12-11T15:12Z was the last by
+  a script of the Lead (finding duc-rebuildable-removed-20261211).
+
