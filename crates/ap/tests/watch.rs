@@ -6021,8 +6021,10 @@ fn inbox_ids(orch_dir: &std::path::Path) -> Vec<String> {
 fn r40_quota_weekly_low_is_emitted_once_a_window_and_the_default_rule_gives_one_line_each() {
     let mut f = weekly_low_fixture();
     let orch_dir = f.dir.parent().unwrap().join("orchestrator");
-    f.extra_env
-        .push(("AP_ORCHESTRATE_DIR".into(), orch_dir.to_string_lossy().into()));
+    f.extra_env.push((
+        "AP_ORCHESTRATE_DIR".into(),
+        orch_dir.to_string_lossy().into(),
+    ));
     let (v, exit) = f.run(&["--feed-quota"]);
     assert_eq!(exit, 0, "{v}");
     assert_eq!(v["outcome"], "applied");
@@ -6046,13 +6048,17 @@ fn r40_quota_weekly_low_is_emitted_once_a_window_and_the_default_rule_gives_one_
         agy["payload"],
         json!({"runtime": "agy", "account": "c", "remaining_pct": 16, "resets_at": "2026-11-23T00:00:00Z"})
     );
-    assert_eq!(
-        agy["id"],
-        "quota-weekly-low-agy-c-2026-11-23T00:00:00Z"
-    );
+    assert_eq!(agy["id"], "quota-weekly-low-agy-c-2026-11-23T00:00:00Z");
     for e in state["inbox"].as_array().unwrap() {
-        assert!(!e.to_string().contains(&*f.dir.parent().unwrap().to_string_lossy()), "{e}");
-        assert!(!e["payload"]["account"].as_str().unwrap().contains('/'), "{e}");
+        assert!(
+            !e.to_string()
+                .contains(&*f.dir.parent().unwrap().to_string_lossy()),
+            "{e}"
+        );
+        assert!(
+            !e["payload"]["account"].as_str().unwrap().contains('/'),
+            "{e}"
+        );
     }
     let codex = state["inbox"]
         .as_array()
@@ -6089,12 +6095,17 @@ fn r40_quota_weekly_low_is_emitted_once_a_window_and_the_default_rule_gives_one_
     assert_eq!(inbox_ids(&orch_dir), first);
     orch.tick_with(&mut f, now).unwrap();
     assert_eq!(outbox().len(), 3, "{:?}", outbox());
-    assert!(outbox().iter().all(|l| l.contains("quota-weekly-low-notify")));
+    assert!(
+        outbox()
+            .iter()
+            .all(|l| l.contains("quota-weekly-low-notify"))
+    );
 }
 
 // spec: specs/ap/watch.md#R40
 #[test]
-fn r40_quota_weekly_low_emits_nothing_without_the_variable_or_at_twenty_and_a_failing_emit_keeps_the_feed() {
+fn r40_quota_weekly_low_emits_nothing_without_the_variable_or_at_twenty_and_a_failing_emit_keeps_the_feed()
+ {
     // No AP_ORCHESTRATE_DIR: no event, nothing written beside the store.
     let mut f = weekly_low_fixture();
     let orch_dir = f.dir.parent().unwrap().join("orchestrator");
@@ -6106,8 +6117,10 @@ fn r40_quota_weekly_low_emits_nothing_without_the_variable_or_at_twenty_and_a_fa
     // Every weekly reading at or over 20: no event.
     let mut f = weekly_low_fixture();
     let orch_dir = f.dir.parent().unwrap().join("orchestrator");
-    f.extra_env
-        .push(("AP_ORCHESTRATE_DIR".into(), orch_dir.to_string_lossy().into()));
+    f.extra_env.push((
+        "AP_ORCHESTRATE_DIR".into(),
+        orch_dir.to_string_lossy().into(),
+    ));
     f.agy_quota = json_reply(
         true,
         &json!({"command": {"data": {"groups": [{"name": "Gemini Models", "buckets": [

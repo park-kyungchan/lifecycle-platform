@@ -228,9 +228,13 @@ fn weekly_window<'a>(runtime: &str, windows: &'a [RoutedWindow]) -> Option<&'a R
         })
         .filter(|w| w.remaining_percent.is_some())
         .min_by(|a, b| {
-            let (pa, pb) = (a.remaining_percent.unwrap_or(0.0), b.remaining_percent.unwrap_or(0.0));
-            pa.total_cmp(&pb)
-                .then_with(|| (a.resets_at.is_none(), &a.resets_at).cmp(&(b.resets_at.is_none(), &b.resets_at)))
+            let (pa, pb) = (
+                a.remaining_percent.unwrap_or(0.0),
+                b.remaining_percent.unwrap_or(0.0),
+            );
+            pa.total_cmp(&pb).then_with(|| {
+                (a.resets_at.is_none(), &a.resets_at).cmp(&(b.resets_at.is_none(), &b.resets_at))
+            })
         })
 }
 
@@ -246,7 +250,13 @@ fn account_label(account: &str) -> String {
     let name = last.rsplit_once("template-").map_or(last, |(_, rest)| rest);
     let label: String = name
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect();
     if label.is_empty() {
         "account".to_owned()
@@ -258,14 +268,19 @@ fn account_label(account: &str) -> String {
 /// One `quota_weekly_low` event for each routed account of a readable row (`live` or `observed`) whose
 /// weekly window reads under [`WEEKLY_LOW_PERCENT`] (`specs/ap/watch.md` R40). The id holds the runtime, the
 /// account's label and the window's reset time, or the ISO week of `now` when the window has none.
-pub(crate) fn weekly_low_events(policy: &Value, snapshot: &Value, now: SystemTime) -> Vec<EmitRequest> {
+pub(crate) fn weekly_low_events(
+    policy: &Value,
+    snapshot: &Value,
+    now: SystemTime,
+) -> Vec<EmitRequest> {
     let mut out = Vec::new();
     for runtime in RUNTIMES {
         for account in quota::policy_runtime_accounts(policy, runtime) {
             let readable = snapshot["accounts"].as_array().is_some_and(|rows| {
                 rows.iter().any(|r| {
                     r["runtime"].as_str() == Some(runtime)
-                        && r["account"].as_str().map(|a| a.trim_end_matches('/')) == Some(account.as_str())
+                        && r["account"].as_str().map(|a| a.trim_end_matches('/'))
+                            == Some(account.as_str())
                         && matches!(r["status"].as_str(), Some("live" | "observed"))
                 })
             });
@@ -282,7 +297,10 @@ pub(crate) fn weekly_low_events(policy: &Value, snapshot: &Value, now: SystemTim
                 continue;
             };
             let label = account_label(&account);
-            let when = window.resets_at.clone().unwrap_or_else(|| iso_week_year(now));
+            let when = window
+                .resets_at
+                .clone()
+                .unwrap_or_else(|| iso_week_year(now));
             out.push(EmitRequest {
                 id: Some(format!("quota-weekly-low-{runtime}-{label}-{when}")),
                 event_kind: "quota_weekly_low".to_owned(),
