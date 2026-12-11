@@ -3791,7 +3791,7 @@ fn default_quota_weekly_low_rule_turns_each_event_into_one_notify_local_line() {
     assert_eq!(rule.effect_action, "notify:local");
     assert!(rule.condition.always && rule.enabled);
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = TempDir::new("quota-weekly-low");
     let orch = Orchestrator::new(dir.path());
     orch.upsert_rule(rule).unwrap();
     let req = EmitRequest {
