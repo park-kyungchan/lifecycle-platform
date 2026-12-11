@@ -12,8 +12,8 @@
 use ap::{
     host::{Answer, Failure, Host, Reply, System},
     unit::object::{
-        Refusal, arguments, branch_ok, clone_of, current_name, execute, key_form, member_of,
-        same_repository,
+        Refusal, arguments, base_copy, branch_ok, clone_of, current_name, execute, key_form,
+        member_of, same_repository,
     },
     unit::render::{page_digest, page_part, plan_block, plan_digest, plan_structure},
 };
@@ -6072,4 +6072,81 @@ fn r63_the_refusal_comes_after_r46_and_before_the_copy() {
     assert!(f.applies().is_empty(), "nothing applied");
     assert_eq!(f.unit("cites")["state"], "draft");
     assert_eq!(r.shown(), shown);
+}
+
+/// The host's programs, without a policy file: what `ap check` reads of a tree before any effect.
+struct NoPolicy;
+impl System for NoPolicy {
+    fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+        Host.call(program, args, input, ms)
+    }
+}
+
+// spec: specs/ap/unit-run.md#R57
+#[test]
+fn base_copy_with_origin_is_a_tree_ap_check_admits() {
+    let r = Repo::new(&[("a.txt", "a\n"), (".gitignore", "target/\n")]);
+    let base = r.fetch();
+    let parent = r.t.at("units/_base");
+    std::fs::create_dir_all(&parent).unwrap();
+    let dir = parent.join("invented-widgets");
+    let dir_text = dir.to_str().unwrap();
+    let clone = r.clone.to_str().unwrap();
+    let before = r.shown();
+    base_copy(&mut NoPolicy, clone, dir_text, "invented/widgets", &base).unwrap();
+    // `ap check` admits the copy as a tree of the repository, at the base.
+    let admitted = |dir: &Path| {
+        let argv = [OsString::from(dir.as_os_str())];
+        let (_, tree, hosts) = ap::check::prepare(&NoPolicy, &argv).unwrap();
+        assert!(hosts.is_none());
+        (tree.repository, tree.head)
+    };
+    assert_eq!(
+        admitted(&dir),
+        ("invented/widgets".to_owned(), base.clone())
+    );
+    assert_eq!(
+        git(&dir, &["remote", "get-url", "origin"]),
+        "https://github.com/invented/widgets"
+    );
+    assert_eq!(git(&dir, &["status", "--porcelain"]), "");
+    // Nothing is added to the clone.
+    assert_eq!(r.shown(), before);
+
+    // Kept: the next base is checked out in the same copy, a changed file and an untracked file go,
+    // what Git ignores (the build's caches) stays.
+    let next = r.commit(&[("b.txt", "b\n")]);
+    assert_eq!(r.fetch(), next);
+    std::fs::write(dir.join("a.txt"), "changed\n").unwrap();
+    std::fs::write(dir.join("stray.txt"), "stray\n").unwrap();
+    std::fs::create_dir_all(dir.join("target")).unwrap();
+    std::fs::write(dir.join("target/cache"), "warm\n").unwrap();
+    std::fs::write(dir.join(".git/kept"), "").unwrap();
+    base_copy(&mut NoPolicy, clone, dir_text, "invented/widgets", &next).unwrap();
+    assert_eq!(
+        admitted(&dir),
+        ("invented/widgets".to_owned(), next.clone())
+    );
+    assert!(dir.join(".git/kept").exists(), "the copy is kept");
+    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "a\n");
+    assert!(!dir.join("stray.txt").exists());
+    assert!(dir.join("target/cache").exists());
+
+    // A broken copy is made again once.
+    std::fs::remove_file(dir.join(".git/HEAD")).unwrap();
+    base_copy(&mut NoPolicy, clone, dir_text, "invented/widgets", &next).unwrap();
+    assert!(!dir.join(".git/kept").exists(), "made again");
+    assert_eq!(
+        admitted(&dir),
+        ("invented/widgets".to_owned(), next.clone())
+    );
+
+    // A commit the clone does not hold: made again, and the second failure is `git_failed`.
+    let absent = "0123456789abcdef0123456789abcdef01234567";
+    let e = base_copy(&mut NoPolicy, clone, dir_text, "invented/widgets", absent).unwrap_err();
+    assert_eq!(
+        (e.code, e.field.as_str(), &e.detail),
+        ("git_failed", "clone", &json!("cat-file"))
+    );
+    assert_eq!(r.shown(), before);
 }
