@@ -971,10 +971,7 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         "claude/fixer",
         "claude/writer",
     ] {
-        assert!(
-            accounts.get(key).is_none(),
-            "accounts.{key} is not mapped"
-        );
+        assert!(accounts.get(key).is_none(), "accounts.{key} is not mapped");
     }
     // Routing order and map, with implementer effort at most high.
     assert_eq!(
