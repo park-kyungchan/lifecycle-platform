@@ -1052,7 +1052,7 @@ fn approval_member(v: &Value) -> Result<Approval, Failure> {
         }
     };
     let list = m.get("guarded").and_then(Value::as_array);
-    let list = list.filter(|l| (1..=60).contains(&l.len()));
+    let list = list.filter(|l| (1..=100).contains(&l.len()));
     let patterns: Option<Vec<String>> = list.and_then(|l| {
         l.iter()
             .map(|p| p.as_str().filter(|t| review::write_set_pattern(t).grammar))
@@ -1060,7 +1060,7 @@ fn approval_member(v: &Value) -> Result<Approval, Failure> {
             .collect()
     });
     let Some(guarded) = patterns else {
-        let why = "is not 1 to 60 patterns of the write set";
+        let why = "is not 1 to 100 patterns of the write set";
         return Err(invalid("units.approval.guarded", why));
     };
     let sample = m.get("sample").and_then(Value::as_u64);

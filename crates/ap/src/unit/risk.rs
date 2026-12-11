@@ -3,8 +3,9 @@
 use crate::review::{Reading, write_set_pattern};
 use serde_json::Value;
 
-/// High-risk `kind` values that always classify as `RiskTier::High`.
-const HIGH_KINDS: [&str; 4] = ["schema", "engine", "security", "deploy"];
+/// High-risk `kind` values (each a value of `unit_kind` of `ontology/work.schema.json`) that always
+/// classify as `RiskTier::High`.
+const HIGH_KINDS: [&str; 1] = ["schema"];
 /// Maximum `estimate_lines` for a non-`plain` docs/specs/tests change to classify as `RiskTier::Low`.
 const LOW_LINES_MAX: u64 = 300;
 
@@ -90,7 +91,7 @@ fn is_low_risk_path(pattern: &str) -> bool {
 ///
 /// Rules:
 /// - `High` if:
-///   - `unit["kind"]` is `"schema"`, `"engine"`, `"security"`, or `"deploy"`; OR
+///   - `unit["kind"]` is `"schema"`; OR
 ///   - `unit["class"] == "effect"`; OR
 ///   - ANY path in `unit["write_set"]` matches `guarded_patterns` (`units.approval.guarded`); OR
 ///   - `write_set` is empty (or absent) on a `contract` unit.
@@ -147,16 +148,20 @@ mod tests {
             "*.sql".to_owned(),
         ];
 
-        // High kinds: schema, engine, security, deploy.
-        for kind in ["schema", "engine", "security", "deploy"] {
+        // High kinds: schema.
+        for kind in HIGH_KINDS {
             let u = json!({"class": "contract", "kind": kind, "write_set": ["crates/ap/src/a.rs"], "estimate_lines": 50});
             assert_eq!(classify(&u, &[]), RiskTier::High, "kind={kind}");
             assert_eq!(classify(&u, &[]).as_str(), "high");
         }
 
         // Even a plain unit with a high kind is High.
-        let plain_security = json!({"class": "plain", "kind": "security", "write_set": ["docs/a.md"], "estimate_lines": 10});
-        assert_eq!(classify(&plain_security, &[]), RiskTier::High);
+        let plain_schema = json!({"class": "plain", "kind": "schema", "write_set": ["docs/a.md"], "estimate_lines": 10});
+        assert_eq!(classify(&plain_schema, &[]), RiskTier::High);
+
+        // Kinds the schema has but that are not high stay below High.
+        let plain_removal = json!({"class": "contract", "kind": "removal", "write_set": ["docs/a.md"], "estimate_lines": 10});
+        assert_eq!(classify(&plain_removal, &[]), RiskTier::Low);
 
         // Effect class is always High.
         let effect = json!({"class": "effect", "write_set": ["docs/a.md"], "estimate_lines": 20});
@@ -187,6 +192,61 @@ mod tests {
         // Broad write_set covering a guarded subtree is also High.
         let broad_ws = json!({"class": "contract", "write_set": ["host/**"], "estimate_lines": 10});
         assert_eq!(classify(&broad_ws, &guarded), RiskTier::High);
+    }
+
+    /// Every member of `HIGH_KINDS` is a value of the schema's `unit_kind`.
+    #[test]
+    fn high_kinds_are_values_of_unit_kind() {
+        let file = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../ontology/work.schema.json"
+        );
+        let bytes = std::fs::read(file).unwrap_or_default();
+        let schema: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        let values: Vec<&str> = schema["value_types"]["unit_kind"]["enum"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(!values.is_empty(), "the enum of unit_kind is read");
+        for kind in HIGH_KINDS {
+            assert!(values.contains(&kind), "{kind} is no value of unit_kind");
+        }
+    }
+
+    /// The tracked policy guards the paths that decide readiness, review, approval, merge, policy,
+    /// routing and quota admission.
+    #[test]
+    fn tracked_policy_guards_the_control_paths() {
+        let file = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../host/etc/agent-platform/policy.json"
+        );
+        let bytes = std::fs::read(file).unwrap_or_default();
+        let policy: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        let guarded: Vec<String> = policy["units"]["approval"]["guarded"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        assert!(!guarded.is_empty(), "the guarded list is read");
+        for path in [
+            "specs/ap/unit-run.md",
+            "specs/ap/policy.md",
+            "specs/ap/routing.md",
+            "crates/ap/src/unit/risk.rs",
+            "crates/ap/src/review.rs",
+            "crates/ap/src/policy.rs",
+            "crates/ap/src/status/quota.rs",
+        ] {
+            let u = json!({"class": "contract", "kind": "rust", "write_set": [path], "estimate_lines": 10});
+            assert_eq!(classify(&u, &guarded), RiskTier::High, "{path}");
+        }
+        let u = json!({"class": "contract", "kind": "rust", "write_set": ["specs/ap/measure.md"], "estimate_lines": 10});
+        assert_eq!(classify(&u, &guarded), RiskTier::Low);
     }
 
     #[test]
