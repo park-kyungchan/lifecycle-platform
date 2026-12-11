@@ -1022,6 +1022,7 @@ fn role_without_stage(cwd: &str, o: &Options) -> &'static str {
 }
 
 /// USD at list price in millionths (the read-out's `cost`): the `+long` rate past `long_over_tokens`, 0 without a price.
+/// The lookup is by exact name: a short Claude name (`opus`, `sonnet`, `haiku`) is priced by its alias rows in `evals/prices.tsv`.
 fn micros(model: Option<&str>, tok: &[u64; KINDS], rates: &Rates) -> i64 {
     let Some(mut r) = model.and_then(|m| rates.get(m)) else {
         return 0;

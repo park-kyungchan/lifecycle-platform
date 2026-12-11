@@ -227,14 +227,17 @@ pub(super) fn cost(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
             }
         }
     }
+    // R10: a run started in the window that has no `measured_at`, or (a union, a run counts once) one that holds a token
+    // member above 0 and no spend in its `days` in the window (a run priced 0 for want of a row, or one whose spend
+    // falls on its end day after the window).
     let unmeasured = mine
         .iter()
         .filter(|(_, f)| {
-            f["measured_at"].is_null()
-                && f["started_at"]
-                    .as_str()
-                    .and_then(|t| t.get(..10))
-                    .is_some_and(in_window)
+            f["started_at"]
+                .as_str()
+                .and_then(|t| t.get(..10))
+                .is_some_and(in_window)
+                && (f["measured_at"].is_null() || (holds_tokens(f) && !spends_in_window(f, &in_window)))
         })
         .count();
     let share = match total {
@@ -249,4 +252,23 @@ pub(super) fn cost(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
         "lead_refusals_a_pr": per(lead_refusals as f64, merged),
         "api": {"settled_usd": usd(settled), "reserved_usd": usd(reserved)}, "unmeasured": unmeasured}),
     )
+}
+
+/// A run object with a token member above 0 (`input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`).
+fn holds_tokens(run: &Value) -> bool {
+    [
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+    ]
+    .iter()
+    .any(|k| run[*k].as_i64().is_some_and(|n| n > 0))
+}
+
+/// A `days` entry of the run in the window holds spend.
+fn spends_in_window(run: &Value, in_window: &impl Fn(&str) -> bool) -> bool {
+    run["days"].as_array().into_iter().flatten().any(|d| {
+        d["day"].as_str().is_some_and(in_window) && d["usd_micros"].as_i64().is_some_and(|m| m > 0)
+    })
 }

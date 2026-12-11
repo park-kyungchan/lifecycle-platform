@@ -1948,6 +1948,123 @@ fn r10_cost_by_intent_unit_and_day_and_of_one_intent() {
 
 // spec: specs/ap/measure.md#R10
 #[test]
+fn cost_counts_a_token_run_without_spend_as_unmeasured() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    let spend = |day: &str, micros: i64| {
+        json!({"day": day, "messages": 1, "usd_micros": micros, "refusals": 0, "file_reads": 0,
+            "file_writes": 0, "store_reads": 0, "store_writes": 0})
+    };
+    let run = |started: &str, tokens: u64, days: Value, measured: bool| {
+        let mut r = json!({"role": "verifier", "runtime": "claude", "model": "opus", "status": "closed",
+            "started_at": started, "input_tokens": tokens, "days": days});
+        if measured {
+            r["measured_at"] = json!("2026-12-12T00:00:00Z");
+        }
+        r
+    };
+    let inside = "2026-12-11T10:00:00Z";
+    // Priced: a token run with spend in the window keeps it and is not counted.
+    f.put("run", "priced", run(inside, 5, json!([spend("2026-12-11", 2_000_000)]), true));
+    // Measured, tokens, days without spend (a model without a price row): counted.
+    f.put("run", "zero-spend", run(inside, 5, json!([spend("2026-12-11", 0)]), true));
+    // Measured, tokens, no days at all: counted.
+    f.put("run", "no-days", run(inside, 5, json!([]), true));
+    // The edge: spend booked on the end day after the window (the direct `.run.json` path): counted in this window.
+    f.put("run", "end-day-after", run("2026-12-11T23:59:00Z", 5, json!([spend("2026-12-12", 3_000_000)]), true));
+    // No `measured_at` and no tokens: counted once by the first rule.
+    f.put("run", "cold", run(inside, 0, json!([]), false));
+    // No `measured_at`, tokens and no spend: the union counts it once.
+    f.put("run", "cold-tokens", run(inside, 5, json!([]), false));
+    // Measured without tokens or spend: not counted.
+    f.put("run", "no-tokens", run(inside, 0, json!([]), true));
+    // Started outside the window: not counted.
+    f.put("run", "other-day", run("2026-12-10T10:00:00Z", 5, json!([]), true));
+    let v = cost(&mut f, json!({"since": "2026-12-11", "until": "2026-12-11"}));
+    assert_eq!(
+        v["unmeasured"], 5,
+        "zero-spend, no-days, end-day-after, cold and cold-tokens (once): {v}"
+    );
+    assert_eq!(v["total_usd"], 2.0, "a run already priced keeps its spend");
+}
+
+// spec: specs/ap/measure.md#R2
+// spec: specs/ap/measure.md#R10
+#[test]
+fn a_short_model_name_is_priced_by_its_alias_row() {
+    // Every row of an alias equals the row of its id (the `+long` rows too): 21 rows in all.
+    let table: Vec<(String, String, String)> = include_str!("../../../evals/prices.tsv")
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .map(|l| {
+            let c: Vec<&str> = l.split('\t').collect();
+            (c[0].to_owned(), c[1].to_owned(), c[2].to_owned())
+        })
+        .collect();
+    let mut aliased = 0;
+    for (alias, id) in [
+        ("opus", "claude-opus-5-5"),
+        ("sonnet", "claude-sonnet-5-5"),
+        ("haiku", "claude-haiku-5-5"),
+    ] {
+        let rows = |name: &str| -> Vec<(String, String)> {
+            table
+                .iter()
+                .filter(|(m, _, _)| m == name || *m == format!("{name}+long"))
+                .map(|(m, k, v)| (m.replacen(name, "", 1), format!("{k}={v}")))
+                .collect()
+        };
+        assert!(!rows(id).is_empty());
+        assert_eq!(rows(alias), rows(id), "{alias} equals {id}");
+        aliased += rows(alias).len();
+    }
+    assert_eq!(aliased, 21);
+
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    let e = bed.dir.path("platforms/lifecycle-platform");
+    // The transcript path: 1M input tokens of `opus` is 1M * 4 USD, of `sonnet` 1M * 2 USD, and a `haiku` prompt past
+    // 100k tokens takes the `+long` rate: 200k * 0.5 USD.
+    for (sid, model, input) in [
+        ("s-opus", "opus", 1_000_000),
+        ("s-sonnet", "sonnet", 1_000_000),
+        ("s-haiku", "haiku", 200_000),
+        ("s-none", "mystery", 1_000_000),
+    ] {
+        bed.file(
+            &format!("accounts/claude-a/projects/p/{sid}.jsonl"),
+            &[assistant(sid, "2026-11-18T10:00:00Z", &e, &format!("m-{sid}"), model, input, json!([]))],
+            "2026-11-18T10:00:01Z",
+        );
+    }
+    // The direct path: a stage record without a transcript.
+    let direct = |rel: &str, model: &str, session: &str, input: u64| {
+        let path = bed.dir.at(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            json!({"role": "implementer", "runtime": "claude", "model": model, "account": "/root/.claude-a",
+                "session": session, "cwd": bed.dir.path("elsewhere"), "start": "2026-11-18T12:00:00Z",
+                "end": "2026-11-18T12:10:00Z", "state": "ok", "turns": 1,
+                "tokens": {"input": input, "output": 0, "cache_read": 0, "cache_creation": 0}})
+            .to_string(),
+        )
+        .unwrap();
+    };
+    direct("units/u1/1.implementer.md.run.json", "sonnet", "d-sonnet", 1_000_000);
+    direct("units/u2/1.implementer.md.run.json", "haiku", "d-haiku", 200_000);
+    bed.pass(&mut f, "2026-11-18");
+    let priced = |session: &str| day(&f.run_of("session", session), "2026-11-18")["usd_micros"].clone();
+    assert_eq!(priced("s-opus"), 4_000_000);
+    assert_eq!(priced("s-sonnet"), 2_000_000);
+    assert_eq!(priced("s-haiku"), 100_000);
+    assert_eq!(priced("s-none"), 0, "a model without a row still prices 0");
+    assert_eq!(priced("d-sonnet"), 2_000_000);
+    assert_eq!(priced("d-haiku"), 100_000);
+}
+
+// spec: specs/ap/measure.md#R10
+#[test]
 fn r10_cost_of_an_intent_counts_the_run_of_its_lead_session() {
     let bed = Bed::new();
     let mut f = cost_store(&bed);

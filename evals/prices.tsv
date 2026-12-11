@@ -4,6 +4,9 @@
 #   (input + cache read + cache write) is over the threshold row; the page prices only claude-haiku-5-5 that way.
 # OpenAI: https://platform.openai.com/docs/pricing (read 2026-11-14; Standard column). A Codex cache write is read as the 30m write column,
 #   stored here as cache_write_5m; cache_write_1h is the 12h write column. Codex cached input is cache_read.
+# Short names: `opus`, `sonnet` and `haiku` are the names `ap run` stores (the policy's models.allowed) and the Claude CLI resolves them to
+#   claude-opus-5-5, claude-sonnet-5-5 and claude-haiku-5-5 today. Each alias row below equals the row of its id (haiku's +long rows too), so a short
+#   name prices exactly as its id. Re-read these rows when the CLI's aliases move; a model without a row prices 0.
 claude-fable-5-2	input	8
 claude-fable-5-2	output	40
 claude-fable-5-2	cache_read	0.2
@@ -35,6 +38,27 @@ claude-haiku-5-5+long	output	2.5
 claude-haiku-5-5+long	cache_read	0.05
 claude-haiku-5-5+long	cache_write_5m	0.625
 claude-haiku-5-5+long	cache_write_1h	1
+opus	input	4
+opus	output	20
+opus	cache_read	0.2
+opus	cache_write_5m	5
+opus	cache_write_1h	8
+sonnet	input	2
+sonnet	output	10
+sonnet	cache_read	0.1
+sonnet	cache_write_5m	2.5
+sonnet	cache_write_1h	4
+haiku	long_over_tokens	100000
+haiku	input	0.1
+haiku	output	0.5
+haiku	cache_read	0.01
+haiku	cache_write_5m	0.125
+haiku	cache_write_1h	0.2
+haiku+long	input	0.5
+haiku+long	output	2.5
+haiku+long	cache_read	0.05
+haiku+long	cache_write_5m	0.625
+haiku+long	cache_write_1h	1
 gpt-6.1-sol	input	2
 gpt-6.1-sol	output	10
 gpt-6.1-sol	cache_read	0.1
