@@ -30,10 +30,10 @@ Use monthly GCP/GenAI credits flexibly across six complementary workloads:
 
 ## 2.5 Batch routing (Vertex AI + Claude)
 
-For non-urgent async workloads (turnaround <24h, typically <1h), route through the two batch runners instead of burning interactive real-time quotas. What a runner accepts (models, default locations, caps) is what its `describe` prints; call it by the merged script's path in the delivery clone, since the copies on PATH may lack it:
+For non-urgent async workloads (turnaround <24h, typically <1h), route through the two batch runners instead of burning interactive real-time quotas. What a runner accepts (models, default locations, caps) is what its `describe` prints; call it by name; only when the name's `describe` exits non-zero, call `/var/lib/agent-platform/deliver/lifecycle-platform/scripts/<name> describe`, the delivery clone's copy:
 
-- **Claude (`ap-batch-claude`)**: `/var/lib/agent-platform/deliver/lifecycle-platform/scripts/ap-batch-claude describe`. Non-PII only (Academy student paths refused). Best for: `evals/batch/drift` spec-to-test semantic audits, Production Snapshot / `ap evolve` shadow hillclimbing LLM-as-judge (`evals`), cross-family PR merge reviews (`merge-review`), and weekly friction mining (`mining`). Never use interactive stage API keys (`anthropic-stage-key` stays on hold; interactive Claude stays on subscription `/root/.claude`).
-- **Vertex AI (`ap-batch-vertex`)**: `/var/lib/agent-platform/deliver/lifecycle-platform/scripts/ap-batch-vertex describe`. Auth is ADC. Best for: bulk corpus semantic re-indexing, multimodal video/PDF batch extraction, and Contextual Retrieval chunk-prefix synthesis.
+- **Claude (`ap-batch-claude`)**: `ap-batch-claude describe`. Non-PII only (Academy student paths refused). Best for: `evals/batch/drift` spec-to-test semantic audits, Production Snapshot / `ap evolve` shadow hillclimbing LLM-as-judge (`evals`), cross-family PR merge reviews (`merge-review`), and weekly friction mining (`mining`). Never use interactive stage API keys (`anthropic-stage-key` stays on hold; interactive Claude stays on subscription `/root/.claude`).
+- **Vertex AI (`ap-batch-vertex`)**: `ap-batch-vertex describe`. Auth is ADC. Best for: bulk corpus semantic re-indexing, multimodal video/PDF batch extraction, and Contextual Retrieval chunk-prefix synthesis.
 
 ## 3. Avoiding `rclone` shared-quota stalls
 
