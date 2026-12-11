@@ -951,8 +951,14 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         Some(&json!(["/root/.codex-template"])),
         "accounts.codex"
     );
-    // claude/reviewer, not claude/opus: opus is admitted for the reviewer role only (R6 key order).
-    for key in ["claude/sonnet", "claude/haiku", "claude/reviewer"] {
+    // claude/opus is admitted for the implementer, fixer and writer roles too: this lifts the earlier
+    // guard "opus for review only" by the user's word that stages run mainly on Claude.
+    for key in [
+        "claude/sonnet",
+        "claude/opus",
+        "claude/haiku",
+        "claude/reviewer",
+    ] {
         assert_eq!(
             accounts.get(key),
             Some(&json!(["/root/.claude"])),
@@ -961,14 +967,13 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
     }
     for key in [
         "claude",
-        "claude/opus",
         "claude/implementer",
         "claude/fixer",
         "claude/writer",
     ] {
         assert!(
             accounts.get(key).is_none(),
-            "accounts.{key} would admit opus outside review"
+            "accounts.{key} is not mapped"
         );
     }
     // Routing order and map, with implementer effort at most high.
@@ -982,6 +987,7 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
             ["agy", "gemini-4-hydrogen-low"],
             ["agy", "gemini-4-hydrogen-medium"],
             ["agy", "gemini-4-hydrogen-high"],
+            ["claude", "sonnet"],
             ["codex", "gpt-6.1-terra"],
             ["agy", "gemini-4-neon-low"],
             ["agy", "gemini-4-neon-medium"],

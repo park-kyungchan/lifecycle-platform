@@ -43,6 +43,9 @@
     "codex": [
       "/root/.codex-template"
     ],
+    "claude/opus": [
+      "/root/.claude"
+    ],
     "claude/sonnet": [
       "/root/.claude"
     ],
@@ -233,6 +236,10 @@
       [
         "agy",
         "gemini-4-hydrogen-high"
+      ],
+      [
+        "claude",
+        "sonnet"
       ],
       [
         "codex",

@@ -1600,6 +1600,50 @@ mod tests {
 
     // spec: specs/ap/policy.md#R22
     #[test]
+    fn repository_policy_moves_a_short_agy_route_to_claude() {
+        let policy: Value = serde_json::from_slice(include_bytes!(
+            "../../../../host/etc/agent-platform/policy.json"
+        ))
+        .unwrap();
+        let cfg = config(&policy).unwrap().unwrap();
+        let snapshot = json!({"accounts": [
+            {"runtime": "agy", "account": "/root/.agy-template-c", "windows": [{"pool": "Gemini Models", "window": "5h", "remaining_percent": 12.0, "disabled": false}]},
+            {"runtime": "claude", "account": "/root/.claude", "windows": [{"window": "five_hour", "remaining_percent": 60.0}]},
+            {"runtime": "codex", "account": "/root/.codex-template", "windows": [{"pool": "codex", "window": "primary", "remaining_percent": 0.0}]}
+        ]});
+        let route = |model: &str| SelectedRoute {
+            runtime: "agy".into(),
+            model: model.into(),
+            effort: "high".into(),
+            accounts: vec!["/root/.agy-template-c".into()],
+        };
+        for role in ["implementer", "writer"] {
+            let r = select_route(
+                &policy,
+                &cfg,
+                &snapshot,
+                role,
+                &route("gemini-4-neon-high"),
+                None,
+                |_| false,
+            );
+            assert_eq!((r.runtime.as_str(), r.model.as_str()), ("claude", "opus"));
+            assert_eq!(r.accounts, vec!["/root/.claude"]);
+        }
+        let r = select_route(
+            &policy,
+            &cfg,
+            &snapshot,
+            "implementer",
+            &route("gemini-4-hydrogen-high"),
+            None,
+            |_| false,
+        );
+        assert_eq!((r.runtime.as_str(), r.model.as_str()), ("claude", "sonnet"));
+    }
+
+    // spec: specs/ap/policy.md#R22
+    #[test]
     fn quota_route_selector_does_not_replace_an_unsupported_runtime() {
         let policy = sample_quota_policy();
         let cfg = config(&policy).unwrap().unwrap();
