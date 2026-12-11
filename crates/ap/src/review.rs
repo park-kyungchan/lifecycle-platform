@@ -203,6 +203,8 @@ struct PriorReview {
     runtime: Option<String>,
     family: Option<String>,
     author_family: Option<String>,
+    /// The review holds `same_family_admitted` true (work@37): its carry passes it on.
+    same_family_admitted: bool,
     unit: Option<Value>,
 }
 fn flat_fields(o: &Value) -> Value {
@@ -295,6 +297,7 @@ fn extract_prior(
         runtime: opt_str("runtime"),
         family: opt_str("family"),
         author_family: opt_str("author_family"),
+        same_family_admitted: f["same_family_admitted"] == true,
         unit,
     })
 }
@@ -660,7 +663,12 @@ fn carry_forward(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
             "rv-carry-{}",
             &digest(format!("{from_key}\n{head}").as_bytes())[..40]
         );
-        let params = json!({"review": prior.id, "unit": unit_id, "head": head});
+        let mut params = json!({"review": prior.id, "unit": unit_id, "head": head});
+        // The admission of a same-family look is carried with it, only when the review holds it
+        // (`specs/ap/unit-run.md` R37, `specs/ap/merge.md` R2); nothing otherwise.
+        if prior.same_family_admitted {
+            params["same_family_admitted"] = json!(true);
+        }
         let v = apply(s, r, "carry_review", req_id, params)?;
         let edits = v["result"]["edits"]
             .as_array()

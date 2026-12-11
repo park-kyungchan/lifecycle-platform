@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fast ont-sql v36 schema rehearsal for ontology/work.schema.json.
+# Fast ont-sql v37 schema rehearsal for ontology/work.schema.json.
 # Usage: bash ontology/rehearsal.sh /path/to/ont
 set -euo pipefail
 [[ $# == 1 ]] || { echo 'usage: rehearsal.sh /path/to/ont' >&2; exit 2; }
@@ -75,7 +75,7 @@ def created(res, kind):
     return next(e["id"] for e in res["edits"] if e["id"]["object_type"] == kind and e["change"] == "initial")
 
 
-# 1. Seed roles.json from deploy/roles.json and install work@36 into the fresh ont-sql store.
+# 1. Seed roles.json from deploy/roles.json and install work@37 into the fresh ont-sql store.
 all_roles = sorted(json.loads(ROLES_SRC.read_text(encoding="utf-8"))["principals"]["uid:0"])
 principals = {"uid:0": all_roles}
 if os.geteuid() != 0:
@@ -84,12 +84,12 @@ if os.geteuid() != 0:
 (STORE / "roles.json").chmod(0o644)
 
 schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
-assert schema["version"] == 36, schema["version"]
+assert schema["version"] == 37, schema["version"]
 inst = ok(["schema", "install", str(SCHEMA)])
-assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 36 and (STORE / "work.sqlite").is_file(), inst
+assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 37 and (STORE / "work.sqlite").is_file(), inst
 
 desc = ok(["describe"])
-assert desc["schema"]["work"]["version"] == 36
+assert desc["schema"]["work"]["version"] == 37
 assert len(desc["result"]["object_types"]) == len(schema["object_types"])
 assert len(desc["result"]["action_types"]) == len(schema["action_types"])
 
@@ -473,5 +473,114 @@ for idx, missing in enumerate(["pull_request", "family", "author_family", "runti
     got_prop = out_miss.get("property") or (out_miss.get("result") or {}).get("property")
     assert got_code == "rule_value_unavailable" and got_prop == missing, (missing, out_miss)
 
-print("v36 ont-sql rehearsal: ok")
+# 13. work@37 additions: review.same_family_admitted, recorded by start_unit_review and carried by carry_review
+#     under its criterion carried_admission_not_on_review; request_merge's review_same_family admits a review of
+#     one family that carries the record true.
+def admission_review(tag, pr, head, family, author_family, admitted):
+    p = {"kind": "packet", "repository": "owner/repo", "pull_request": pr, "head": head,
+         "model": "fixture-model", "effort": "high", "prompt": f"/tmp/{tag}.md", "prompt_sha256": "d" * 64, "round": 1}
+    for name, value in [("family", family), ("author_family", author_family), ("same_family_admitted", admitted)]:
+        if value is not None:
+            p[name] = value
+    rev = created(apply("start_unit_review", f"{tag}-start", p, role="dispatch"), "review")
+    apply("close_unit_review", f"{tag}-close", {"review": rev, "verdict": "accept", "report": f"/tmp/{tag}-r.md",
+                                                "report_sha256": "e" * 64, "session": "rehearsal-reviewer"}, role="dispatch")
+    got = ok(["get"], body={"id": rev})["result"]["objects"][0]["observations"][-1]["fields"]
+    assert {k: v.get("value") for k, v in got.items()}.get("same_family_admitted") == admitted, (tag, got)
+    return rev
+
+
+def merge_body(tag, pr, head, rev):
+    return {"action_type": "request_merge", "request_id": f"{tag}-mreq", "agent": "rehearsal", "session": "rehearsal-lead",
+            "role": "lead", "parameters": {"trunk": trunk_id, "repository": "owner/repo", "pull_request": pr, "head": head,
+                                           "review": rev, "head_branch": f"feat/{tag}", "requested_by": "rehearsal-lead"}}
+
+
+cases = [
+    # (family, author_family, same_family_admitted, applied)
+    ("anthropic", "anthropic", None, False),
+    ("anthropic", "anthropic", False, False),
+    ("anthropic", "anthropic", True, True),
+    ("openai", "anthropic", None, True),
+    ("openai", "anthropic", False, True),
+    ("openai", "anthropic", True, True),
+    (None, "anthropic", None, False),
+    (None, "anthropic", True, False),
+    ("anthropic", None, True, False),
+    (None, None, True, False),
+]
+for i, (family, author_family, admitted, applied) in enumerate(cases):
+    tag, pr, head = f"adm-{i}", 300 + i, f"{0xadd000 + i:040x}"
+    rev = admission_review(tag, pr, head, family, author_family, admitted)
+    if applied:
+        made = created(apply("request_merge", f"{tag}-mreq", merge_body(tag, pr, head, rev)["parameters"]), "merge")
+        assert made["object_type"] == "merge", (tag, made)
+    else:
+        refused(["action", "apply", "--client", "rehearsal"], "submission_criteria", now=tick(),
+                body=merge_body(tag, pr, head, rev), failed="review_same_family")
+
+# carry_review: the base's step (no parameter, a review without the record) is applied above (carry-apply-full);
+# the parameter true of a review without the record, or with it false, is refused carried_admission_not_on_review.
+refused(["action", "apply", "--client", "rehearsal"], "submission_criteria", now=tick(), failed="carried_admission_not_on_review",
+        body={"action_type": "carry_review", "request_id": "carry-adm-none", "agent": "rehearsal", "session": "rehearsal-dispatch",
+              "role": "dispatch", "parameters": {"review": carry_rev_full, "unit": u_carry, "head": carry_h2, "same_family_admitted": True}})
+
+# The parameter true of a review that holds it true is applied; the carried review holds it and passes request_merge.
+admit_req = created(apply("record_request", "req-admit", dict(req_p, words="Same-family admission unit.")), "request")
+u_admit = oid("unit", "u-admit")
+apply("add_unit", "unit-admit-add", {"unit": u_admit, "lane": "small", "class": "plain", "origin": admit_req,
+                                     "objective": "Verify carry_review carries same_family_admitted.",
+                                     "repository": "owner/repo", "write_set": ["src/**"],
+                                     "acceptance": [{"check": "./check", "kind": "invariant"}],
+                                     "implementer": tier, "verifier": tier})
+apply("ready_unit", "unit-admit-ready", {"unit": u_admit})
+apply("start_unit", "unit-admit-start", {"unit": u_admit}, role="dispatch")
+admit_run = created(apply("start_run", "admit-run-start", {"unit": u_admit, "role": "implementer", "runtime": "claude",
+                                                         "model": "fixture-model", "effort": "high"}, role="dispatch"), "run")
+apply("close_run", "admit-run-close", {"run": admit_run, "state": "ok"}, role="dispatch")
+admit_h1, admit_h2, admit_h3 = "7" * 40, "8" * 40, "9" * 40
+apply("record_head", "admit-head-1", {"unit": u_admit, "head": admit_h1, "pull_request": 78, "writers": ["rehearsal-writer"]}, role="dispatch")
+
+
+def admit_unit_review(tag, admitted):
+    p = {"kind": "packet", "repository": "owner/repo", "pull_request": 78, "head": admit_h1, "model": "fixture-model",
+         "effort": "high", "prompt": f"/tmp/{tag}.md", "prompt_sha256": "d" * 64, "unit": u_admit, "round": 1,
+         "runtime": "claude", "family": "anthropic", "author_run": admit_run, "author_family": "anthropic"}
+    if admitted is not None:
+        p["same_family_admitted"] = admitted
+    rev = created(apply("start_unit_review", f"{tag}-start", p, role="dispatch"), "review")
+    apply("close_unit_review", f"{tag}-close", {"review": rev, "verdict": "accept", "report": f"/tmp/{tag}-r.md",
+                                                "report_sha256": "e" * 64, "session": "rehearsal-reviewer", "unit": u_admit}, role="dispatch")
+    return rev
+
+
+admit_false = admit_unit_review("admit-rev-false", False)
+refused(["action", "apply", "--client", "rehearsal"], "submission_criteria", now=tick(), failed="carried_admission_not_on_review",
+        body={"action_type": "carry_review", "request_id": "carry-adm-false", "agent": "rehearsal", "session": "rehearsal-dispatch",
+              "role": "dispatch", "parameters": {"review": admit_false, "unit": u_admit, "head": admit_h2, "same_family_admitted": True}})
+admit_true = admit_unit_review("admit-rev-true", True)
+# Without the parameter the carried review lacks the record, and request_merge refuses it review_same_family.
+carried_bare = created(apply("carry_review", "carry-adm-bare", {"review": admit_true, "unit": u_admit, "head": admit_h3}, role="dispatch"), "review")
+bare_obs = ok(["get"], body={"id": carried_bare})["result"]["objects"][0]["observations"][-1]["fields"]
+assert "same_family_admitted" not in {k for k, v in bare_obs.items() if v.get("value") is not None}, bare_obs
+refused(["action", "apply", "--client", "rehearsal"], "submission_criteria", now=tick(), failed="review_same_family",
+        body={"action_type": "request_merge", "request_id": "admit-mreq-bare", "agent": "rehearsal", "session": "rehearsal-dispatch",
+              "role": "dispatch", "parameters": {"trunk": trunk_id, "repository": "owner/repo", "pull_request": 78, "head": admit_h3,
+                                                 "review": carried_bare, "head_branch": "feat/admit",
+                                                 "requested_by": "rehearsal-dispatch"}})
+carried_admit = created(apply("carry_review", "carry-adm-true", {"review": admit_true, "unit": u_admit, "head": admit_h2,
+                                                                 "same_family_admitted": True}, role="dispatch"), "review")
+admit_obs = ok(["get"], body={"id": carried_admit})["result"]["objects"][0]["observations"][-1]["fields"]
+admit_vals = {k: v.get("value") for k, v in admit_obs.items()}
+assert admit_vals["same_family_admitted"] is True and admit_vals["carried_from"] == admit_true, admit_vals
+assert admit_vals["family"] == admit_vals["author_family"] == "anthropic", admit_vals
+apply("record_head", "admit-head-2", {"unit": u_admit, "head": admit_h2, "pull_request": 78, "writers": ["rehearsal-writer"]}, role="dispatch")
+apply("accept_unit", "admit-accept-2", {"unit": u_admit, "head": admit_h2}, role="dispatch")
+admit_merge = created(apply("request_merge", "admit-mreq", {
+    "trunk": trunk_id, "repository": "owner/repo", "pull_request": 78, "head": admit_h2,
+    "review": carried_admit, "unit": u_admit, "head_branch": "feat/admit", "requested_by": "rehearsal-dispatch",
+}, role="dispatch"), "merge")
+assert admit_merge["object_type"] == "merge", admit_merge
+
+print("v37 ont-sql rehearsal: ok")
 PY

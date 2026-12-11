@@ -1,7 +1,7 @@
 {
  "format": "ontology-schema/v1",
  "domain": "work",
- "version": 36,
+ "version": 37,
  "namespace": {
   "instance": "vps://palantirkc",
   "account": "root"
@@ -689,6 +689,11 @@
      },
      "required": false,
      "description": "The author's model family (version 33)."
+    },
+    "same_family_admitted": {
+     "type": "boolean",
+     "required": false,
+     "description": "The look ran on the judged work's own model family because, at its start, the policy admitted it (routing.cross_family false, or every other family under quota_routing.min_remaining_percent) (version 37)."
     }
    }
   },
@@ -9330,6 +9335,10 @@
       "value_type": "model_family"
      },
      "required": false
+    },
+    "same_family_admitted": {
+     "type": "boolean",
+     "required": false
     }
    },
    "submission_criteria": [
@@ -9511,7 +9520,8 @@
       "runtime": "$runtime",
       "family": "$family",
       "author_run": "$author_run",
-      "author_family": "$author_family"
+      "author_family": "$author_family",
+      "same_family_admitted": "$same_family_admitted"
      }
     }
    ]
@@ -9713,6 +9723,10 @@
       "value_type": "commit_or_digest"
      },
      "required": true
+    },
+    "same_family_admitted": {
+     "type": "boolean",
+     "required": false
     }
    },
    "submission_criteria": [
@@ -9821,6 +9835,42 @@
        ]
       }
      ]
+    },
+    {
+     "code": "carried_admission_not_on_review",
+     "message": "Pass same_family_admitted true only when the carried review holds it true.",
+     "none": [
+      {
+       "all": [
+        {
+         "present": "$same_family_admitted"
+        },
+        {
+         "eq": [
+          "$same_family_admitted",
+          true
+         ]
+        },
+        {
+         "none": [
+          {
+           "all": [
+            {
+             "present": "$review.same_family_admitted"
+            },
+            {
+             "eq": [
+              "$review.same_family_admitted",
+              true
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
     }
    ],
    "rules": [
@@ -9846,7 +9896,8 @@
       "verdict": "accept",
       "started_at": "$now",
       "closed_at": "$now",
-      "carried_from": "$review"
+      "carried_from": "$review",
+      "same_family_admitted": "$same_family_admitted"
      }
     }
    ]
@@ -12971,9 +13022,26 @@
        "present": "$review.author_family"
       },
       {
-       "ne": [
-        "$review.family",
-        "$review.author_family"
+       "any": [
+        {
+         "ne": [
+          "$review.family",
+          "$review.author_family"
+         ]
+        },
+        {
+         "all": [
+          {
+           "present": "$review.same_family_admitted"
+          },
+          {
+           "eq": [
+            "$review.same_family_admitted",
+            true
+           ]
+          }
+         ]
+        }
        ]
       }
      ]

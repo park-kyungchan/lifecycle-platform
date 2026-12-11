@@ -648,6 +648,72 @@ pub(crate) struct AccountSummary {
     pub windows: Vec<RoutedWindow>,
 }
 
+/// Whether `w` is a window the route of `runtime` reads: AGY's pool `Gemini Models`, Codex's pool `codex`,
+/// Claude's `five_hour` and `seven_day`; `None` for another runtime.
+fn routed_window(runtime: &str, w: &Value) -> Option<bool> {
+    match runtime {
+        "agy" => Some(w["pool"].as_str() == Some("Gemini Models")),
+        "codex" => Some(w["pool"].as_str() == Some("codex")),
+        "claude" => Some(matches!(
+            w["window"].as_str(),
+            Some("five_hour" | "seven_day")
+        )),
+        _ => None,
+    }
+}
+
+/// The row of `(runtime, account)` in a snapshot of R55.
+fn account_row<'a>(snapshot: &'a Value, runtime: &str, account: &str) -> Option<&'a Value> {
+    let needle = account.trim_end_matches('/');
+    snapshot["accounts"].as_array()?.iter().find(|r| {
+        r["runtime"].as_str() == Some(runtime)
+            && r["account"].as_str().map(|a| a.trim_end_matches('/')) == Some(needle)
+    })
+}
+
+/// An account's reading for [`others_short`], read from the snapshot's windows themselves: the minimum raw
+/// `remaining_percent` over the routed windows that count (not disabled, a number from 0 to 100); `None`, unmeasured,
+/// when no window counts. Unlike [`account_remaining`], a null, disabled or negative window is not read as 0.
+fn measured(snapshot: &Value, runtime: &str, account: &str) -> Option<f64> {
+    let row = account_row(snapshot, runtime, account)?;
+    row["windows"]
+        .as_array()?
+        .iter()
+        .filter(|w| routed_window(runtime, w) == Some(true) && w["disabled"] != true)
+        .filter_map(|w| w["remaining_percent"].as_f64())
+        .filter(|p| (0.0..=100.0).contains(p))
+        .reduce(f64::min)
+}
+
+/// Whether every other family is short (`specs/ap/policy.md` R22): true exactly when the policy has a valid
+/// `quota_routing`, at least one candidate of its tiers (all tiers) has a model whose family
+/// (`crate::review::family_of`) is not `family`, and every such candidate is short: the accounts
+/// `route_accounts(policy, runtime, model, "reviewer")` gives it are not empty and every one is measured
+/// ([`measured`]) below `min_remaining_percent`. A candidate without accounts, an unmeasured account, an invalid or
+/// absent `quota_routing`, or no candidate of another family makes it false: it fails closed. A candidate whose
+/// model has no family counts as another family. Pure: it reads the snapshot of `report_with_store`, no probe.
+pub(crate) fn others_short(policy: &Value, snapshot: &Value, family: &str) -> bool {
+    let Ok(Some(cfg)) = config(policy) else {
+        return false;
+    };
+    let mut others = cfg
+        .tiers
+        .values()
+        .flatten()
+        .filter(|c| crate::review::family_of(&c.model) != Some(family))
+        .peekable();
+    if others.peek().is_none() {
+        return false;
+    }
+    others.all(|c| {
+        let accounts = route_accounts(policy, &c.runtime, &c.model, "reviewer");
+        !accounts.is_empty()
+            && accounts.iter().all(|a| {
+                measured(snapshot, &c.runtime, a).is_some_and(|r| r < cfg.min_remaining_percent)
+            })
+    })
+}
+
 /// Minimum remaining percentage, winning reset time, and routed windows for `(runtime, account)`.
 /// Ties on percentage break deterministically by earliest `resets_at` (present before absent),
 /// then window name.
@@ -656,22 +722,12 @@ pub(crate) fn account_summary(
     runtime: &str,
     account: &str,
 ) -> Option<AccountSummary> {
-    let needle = account.trim_end_matches('/');
-    let row = snapshot["accounts"].as_array()?.iter().find(|r| {
-        r["runtime"].as_str() == Some(runtime)
-            && r["account"].as_str().map(|a| a.trim_end_matches('/')) == Some(needle)
-    })?;
+    let row = account_row(snapshot, runtime, account)?;
     let windows = row["windows"].as_array()?;
     let mut routed = Vec::new();
     let mut best: Option<(f64, Option<String>, Option<String>, String)> = None;
     for w in windows {
-        let is_routed = match runtime {
-            "agy" => w["pool"].as_str() == Some("Gemini Models"),
-            "codex" => w["pool"].as_str() == Some("codex"),
-            "claude" => matches!(w["window"].as_str(), Some("five_hour" | "seven_day")),
-            _ => return None,
-        };
-        if !is_routed {
+        if !routed_window(runtime, w)? {
             continue;
         }
         let pool = w["pool"].as_str().map(str::to_owned);
@@ -900,13 +956,80 @@ pub(crate) fn select_live_route(
     allowed_models: Option<&[Value]>,
     avoid: &[String],
 ) -> Result<SelectedRoute, Failure> {
+    let avoid = Avoid {
+        runtimes: avoid,
+        family: None,
+    };
+    select_judged_route(
+        s,
+        policy,
+        store,
+        role,
+        requested,
+        implementer_kind,
+        allowed_models,
+        &avoid,
+    )
+    .map(|live| live.route)
+}
+
+/// What a look avoids: the runtimes of the work it judges, and that work's model family `F` as the caller knows it
+/// (`None` for a writer or an implementer, whose `avoid` is empty).
+pub(crate) struct Avoid<'a> {
+    pub runtimes: &'a [String],
+    pub family: Option<&'a str>,
+}
+
+/// A selected route, and for a look on the family it judges whether that look was admitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LiveRoute {
+    pub route: SelectedRoute,
+    /// `None` when the route's family is not `Avoid::family` (or that is `None`); else `Some(admitted)`, admitted
+    /// when every other family is short ([`others_short`]) on the snapshot the selection read.
+    pub same_family: Option<bool>,
+}
+
+/// [`select_live_route`] for a look that knows the family of the work it judges (`specs/ap/policy.md` R22): the
+/// filter of `avoid.runtimes` is lifted when every other family than `avoid.family` is short on the snapshot the
+/// selection already takes; the static route still comes first. The answer says whether the selected route is of
+/// that family and, if so, whether it was admitted. A route of that family that the selection does not read (no
+/// valid `quota_routing`: not admitted, no probe; a route outside the tiers: one snapshot) is answered the same way.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a route's inputs: the host, the policy, the store, the role, the request and three filters"
+)]
+pub(crate) fn select_judged_route(
+    s: &mut impl System,
+    policy: &Value,
+    store: Option<&str>,
+    role: &str,
+    requested: &SelectedRoute,
+    implementer_kind: Option<&str>,
+    allowed_models: Option<&[Value]>,
+    avoid: &Avoid<'_>,
+) -> Result<LiveRoute, Failure> {
+    let judged = |route: &SelectedRoute| {
+        avoid
+            .family
+            .filter(|f| crate::review::family_of(&route.model) == Some(*f))
+    };
     let Some(cfg) = config(policy)? else {
-        return Ok(requested.clone());
+        return Ok(LiveRoute {
+            route: requested.clone(),
+            same_family: judged(requested).map(|_| false),
+        });
     };
     if !matches!(requested.runtime.as_str(), "claude" | "agy" | "codex")
         || tier_for(&cfg, &requested.runtime, &requested.model).is_none()
     {
-        return Ok(requested.clone());
+        let same_family = judged(requested).map(|f| {
+            let snapshot = report_with_store(s, policy, store);
+            others_short(policy, &snapshot, f)
+        });
+        return Ok(LiveRoute {
+            route: requested.clone(),
+            same_family,
+        });
     }
     let bars = if let Some(kind) = implementer_kind
         && policy.get("routing").is_some()
@@ -916,7 +1039,10 @@ pub(crate) fn select_live_route(
         None
     };
     let snapshot = report_with_store(s, policy, store);
-    Ok(select_route(
+    let admitted = avoid
+        .family
+        .is_some_and(|f| others_short(policy, &snapshot, f));
+    let route = select_route(
         policy,
         &cfg,
         &snapshot,
@@ -924,7 +1050,7 @@ pub(crate) fn select_live_route(
         requested,
         allowed_models,
         |candidate| {
-            avoid.contains(&candidate.runtime)
+            (!admitted && avoid.runtimes.contains(&candidate.runtime))
                 || bars.as_ref().is_some_and(|(kind, keys)| {
                     keys.contains(&routing::bar_key(
                         &candidate.runtime,
@@ -933,7 +1059,9 @@ pub(crate) fn select_live_route(
                     ))
                 })
         },
-    ))
+    );
+    let same_family = judged(&route).map(|_| admitted);
+    Ok(LiveRoute { route, same_family })
 }
 
 fn refusal(f: Failure) -> Value {
@@ -1354,6 +1482,306 @@ mod tests {
                 stdout: vec![],
             })
         }
+    }
+
+    /// A snapshot of R55 with one routed window for each `(runtime, account, window)`.
+    fn short_snapshot(rows: &[(&str, &str, Value)]) -> Value {
+        let accounts: Vec<Value> = rows
+            .iter()
+            .map(|(runtime, account, window)| {
+                json!({"runtime": runtime, "account": account, "windows": [window]})
+            })
+            .collect();
+        json!({ "accounts": accounts })
+    }
+    fn agy_window(pct: Value) -> Value {
+        json!({"pool": "Gemini Models", "window": "5h", "remaining_percent": pct, "disabled": false})
+    }
+    fn codex_window(pct: Value) -> Value {
+        json!({"pool": "codex", "window": "primary", "remaining_percent": pct})
+    }
+
+    // spec: specs/ap/policy.md#R22
+    #[test]
+    fn others_short_holds_only_when_every_other_family_is_measured_short() {
+        // The sample's minimum is 10; its other families for Anthropic are AGY (/agy-a, /agy-b) and Codex (/codex-a).
+        let policy = sample_quota_policy();
+        let all = |a: Value, b: Value, c: Value| {
+            short_snapshot(&[
+                ("agy", "/agy-a", agy_window(a)),
+                ("agy", "/agy-b", agy_window(b)),
+                ("codex", "/codex-a", codex_window(c)),
+            ])
+        };
+        assert!(others_short(
+            &policy,
+            &all(json!(5.0), json!(3.0), json!(0.0)),
+            "anthropic"
+        ));
+        // One account at the minimum is not short.
+        assert!(!others_short(
+            &policy,
+            &all(json!(5.0), json!(10.0), json!(0.0)),
+            "anthropic"
+        ));
+        // One account unmeasured: no row, or its only window null, disabled or negative.
+        let no_codex = short_snapshot(&[
+            ("agy", "/agy-a", agy_window(json!(5.0))),
+            ("agy", "/agy-b", agy_window(json!(3.0))),
+        ]);
+        assert!(!others_short(&policy, &no_codex, "anthropic"));
+        assert!(!others_short(
+            &policy,
+            &all(json!(5.0), json!(3.0), Value::Null),
+            "anthropic"
+        ));
+        assert!(!others_short(
+            &policy,
+            &all(json!(5.0), json!(3.0), json!(-1.0)),
+            "anthropic"
+        ));
+        let mut disabled = all(json!(5.0), json!(3.0), json!(0.0));
+        disabled["accounts"][0]["windows"][0]["disabled"] = json!(true);
+        assert!(!others_short(&policy, &disabled, "anthropic"));
+        // A disabled or null window beside a measured one does not count: the account reads its measured window.
+        let mut beside = all(json!(5.0), json!(3.0), json!(0.0));
+        beside["accounts"][2]["windows"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"pool": "codex", "window": "secondary", "remaining_percent": null}));
+        assert!(others_short(&policy, &beside, "anthropic"));
+        // Without quota_routing, or with an invalid one: false.
+        let mut absent = policy.clone();
+        absent.as_object_mut().unwrap().remove("quota_routing");
+        assert!(!others_short(
+            &absent,
+            &all(json!(5.0), json!(3.0), json!(0.0)),
+            "anthropic"
+        ));
+        let mut invalid = policy.clone();
+        invalid["quota_routing"]["min_remaining_percent"] = json!(200);
+        assert!(!others_short(
+            &invalid,
+            &all(json!(5.0), json!(3.0), json!(0.0)),
+            "anthropic"
+        ));
+        // No candidate of another family: false.
+        let mut own = policy.clone();
+        own["quota_routing"]["tiers"] =
+            json!({"large": [{"runtime": "claude", "model": "opus", "effort": "high"}]});
+        assert!(!others_short(
+            &own,
+            &all(json!(5.0), json!(3.0), json!(0.0)),
+            "anthropic"
+        ));
+        // A candidate without accounts is not short.
+        let mut unmapped = policy.clone();
+        unmapped["accounts"] = json!({"agy": ["/agy-a", "/agy-b"], "claude": ["/claude-a"]});
+        assert!(!others_short(
+            &unmapped,
+            &all(json!(5.0), json!(3.0), json!(0.0)),
+            "anthropic"
+        ));
+    }
+
+    // spec: specs/ap/policy.md#R22
+    #[test]
+    fn the_hosts_policy_admits_anthropic_while_agy_and_codex_read_under_fifteen() {
+        let policy: Value = serde_json::from_slice(include_bytes!(
+            "../../../../host/etc/agent-platform/policy.json"
+        ))
+        .unwrap();
+        let snapshot = |agy: f64| {
+            short_snapshot(&[
+                ("agy", "/root/.agy-template-c", agy_window(json!(agy))),
+                (
+                    "claude",
+                    "/root/.claude",
+                    json!({"window": "five_hour", "remaining_percent": 60.0}),
+                ),
+                ("codex", "/root/.codex-template", codex_window(json!(0.0))),
+            ])
+        };
+        assert!(others_short(&policy, &snapshot(12.0), "anthropic"));
+        assert!(!others_short(&policy, &snapshot(16.0), "anthropic"));
+        // Claude itself at 60 is not short: Google's other families are not all short.
+        assert!(!others_short(&policy, &snapshot(12.0), "google"));
+        // With the avoid list lifted only while others_short holds, a Claude-judged look moves from a short AGY
+        // route to Claude; else it keeps the AGY route or goes to another family.
+        let cfg = config(&policy).unwrap().unwrap();
+        let requested = SelectedRoute {
+            runtime: "agy".into(),
+            model: "gemini-4-neon-high".into(),
+            effort: "high".into(),
+            accounts: vec!["/root/.agy-template-c".into()],
+        };
+        let avoid = ["claude".to_owned()];
+        let look = |snapshot: &Value| {
+            let admitted = others_short(&policy, snapshot, "anthropic");
+            select_route(&policy, &cfg, snapshot, "reviewer", &requested, None, |c| {
+                !admitted && avoid.contains(&c.runtime)
+            })
+        };
+        let moved = look(&snapshot(12.0));
+        assert_eq!(
+            (moved.runtime.as_str(), moved.model.as_str()),
+            ("claude", "opus")
+        );
+        assert_eq!(look(&snapshot(16.0)), requested);
+        let mut codex_up = snapshot(12.0);
+        codex_up["accounts"][2]["windows"][0]["remaining_percent"] = json!(40.0);
+        let other = look(&codex_up);
+        assert_eq!(
+            (other.runtime.as_str(), other.model.as_str()),
+            ("codex", "gpt-6.2-sol")
+        );
+    }
+
+    /// A host whose store answers the Claude quota read with `(account, utilization)` observations, and that
+    /// counts its calls.
+    struct Observed {
+        reads: usize,
+        runs: Vec<(&'static str, f64)>,
+    }
+    impl System for Observed {
+        fn call(
+            &mut self,
+            program: &str,
+            args: &[String],
+            input: &Value,
+            _: u64,
+        ) -> crate::host::Answer {
+            self.reads += 1;
+            assert_eq!(program, "ont");
+            assert_eq!(args, ["search", "--store", "/test/store"]);
+            assert_eq!(input["object_type"], "run");
+            let objects: Vec<Value> = self
+                .runs
+                .iter()
+                .enumerate()
+                .map(|(i, (account, used))| {
+                    let limit = json!({"window": "five_hour", "utilization": used}).to_string();
+                    json!({"id": {"native_key": format!("run-{i}")}, "head": {"fields": {
+                        "account": {"kind": "value", "value": account},
+                        "ended_at": {"kind": "value", "value": stamp(self.wall())},
+                        "limit": {"kind": "value", "value": limit}}}})
+                })
+                .collect();
+            let answer = json!({"status": "ok", "result": {"basis": {"qualified": true}, "objects": objects}});
+            Ok(crate::host::Reply {
+                success: true,
+                exit: Some(0),
+                bytes: answer.to_string().into_bytes(),
+                stdout: vec![],
+            })
+        }
+    }
+
+    // spec: specs/ap/policy.md#R22
+    #[test]
+    fn a_judged_look_lifts_its_avoid_list_only_while_every_other_family_is_short() {
+        // Two Claude-run candidates: opus (Anthropic, account claude-own) and gpt-6.2-sol (OpenAI, account
+        // claude-other); a look judging Anthropic work, on the static gpt-6.2-sol route, avoids Claude.
+        let mut policy = sample_quota_policy();
+        policy["models"]["allowed"] = json!(["opus", "gpt-6.2-sol"]);
+        policy["accounts"] =
+            json!({"claude/opus": ["/claude-own"], "claude/gpt-6.2-sol": ["/claude-other"]});
+        policy["quota_routing"] = json!({"min_remaining_percent": 15, "tiers": {"large": [
+            {"runtime": "claude", "model": "gpt-6.2-sol", "effort": "high"},
+            {"runtime": "claude", "model": "opus", "effort": "high"}]}});
+        let requested = SelectedRoute {
+            runtime: "claude".into(),
+            model: "gpt-6.2-sol".into(),
+            effort: "high".into(),
+            accounts: vec!["/claude-other".into()],
+        };
+        let runtimes = ["claude".to_owned()];
+        let judged = Avoid {
+            runtimes: &runtimes,
+            family: Some("anthropic"),
+        };
+        let store = Some("/test/store");
+        let select = |runs: Vec<(&'static str, f64)>, avoid: &Avoid<'_>| {
+            let mut host = Observed { reads: 0, runs };
+            let live = select_judged_route(
+                &mut host, &policy, store, "reviewer", &requested, None, None, avoid,
+            )
+            .unwrap();
+            (live, host.reads)
+        };
+        // The other family at 5 per cent: lifted, the look lands on opus, admitted, on one snapshot.
+        let (live, reads) = select(vec![("claude-other", 0.95), ("claude-own", 0.2)], &judged);
+        assert_eq!(
+            (live.route.runtime.as_str(), live.route.model.as_str()),
+            ("claude", "opus")
+        );
+        assert_eq!(live.same_family, Some(true));
+        assert_eq!(reads, 1);
+        // The other family at 50 per cent: not lifted, the static route stays, another family.
+        let (live, _) = select(vec![("claude-other", 0.5), ("claude-own", 0.2)], &judged);
+        assert_eq!(live.route, requested);
+        assert_eq!(live.same_family, None);
+        // Without the family (a writer, an implementer), the avoid list holds as on the base.
+        let writer = Avoid {
+            runtimes: &runtimes,
+            family: None,
+        };
+        let (live, _) = select(vec![("claude-other", 0.95), ("claude-own", 0.2)], &writer);
+        assert_eq!(live.route, requested);
+        assert_eq!(live.same_family, None);
+    }
+
+    /// A host on which any call fails the test: no probe may run.
+    struct NoProbe;
+    impl System for NoProbe {
+        fn call(&mut self, program: &str, _: &[String], _: &Value, _: u64) -> crate::host::Answer {
+            panic!("{program} called: no quota probe was expected");
+        }
+    }
+
+    // spec: specs/ap/policy.md#R22
+    #[test]
+    fn a_judged_look_without_quota_routing_is_not_admitted_and_takes_no_snapshot() {
+        let mut policy = sample_quota_policy();
+        policy.as_object_mut().unwrap().remove("quota_routing");
+        let requested = SelectedRoute {
+            runtime: "claude".into(),
+            model: "opus".into(),
+            effort: "high".into(),
+            accounts: vec!["/claude-a".into()],
+        };
+        let runtimes = ["claude".to_owned()];
+        let judged = |family| Avoid {
+            runtimes: &runtimes,
+            family,
+        };
+        let live = select_judged_route(
+            &mut NoProbe,
+            &policy,
+            None,
+            "reviewer",
+            &requested,
+            None,
+            None,
+            &judged(Some("anthropic")),
+        )
+        .unwrap();
+        assert_eq!(
+            (live.route, live.same_family),
+            (requested.clone(), Some(false))
+        );
+        let live = select_judged_route(
+            &mut NoProbe,
+            &policy,
+            None,
+            "reviewer",
+            &requested,
+            None,
+            None,
+            &judged(Some("openai")),
+        )
+        .unwrap();
+        assert_eq!(live.same_family, None);
     }
 
     // spec: specs/ap/policy.md#R22

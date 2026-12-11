@@ -378,6 +378,24 @@ impl W {
                     "objects": objects, "continuation": null}}),
                 )
             }
+            "search"
+                if input["object_type"] == "run"
+                    && input["where"]["all"][0] == json!({"eq": ["runtime", "claude"]}) =>
+            {
+                // The Claude quota read of `ap status --quota` (`specs/ap/status.md` R55): the Claude runs that
+                // observed a limit.
+                let objects: Vec<Value> = self
+                    .others
+                    .iter()
+                    .filter(|((t, _), f)| t == "run" && f["runtime"] == "claude" && f["limit"].is_string())
+                    .map(|((_, k), f)| json!({"id": json!({"object_type": "run", "native_key": k}), "head": {"fields": wrap(f)}}))
+                    .collect();
+                reply(
+                    true,
+                    &json!({"status": "ok", "result": {"basis": {"qualified": true},
+                    "objects": objects, "continuation": null}}),
+                )
+            }
             "search" if input["object_type"] == "run" => {
                 // The orphan runs (R28): the runs of the store by `status`.
                 let statuses = &input["where"]["all"][0]["in"];
@@ -2950,6 +2968,57 @@ fn r27_pass_holds_an_implementer_effort_outside_the_list() {
     ];
     assert_eq!(waiting(&v), pairs(&expected));
     assert_eq!(finding_searches(&w), 1);
+}
+
+// spec: specs/ap/work.md#R27
+// spec: specs/ap/routing.md#R5
+// spec: specs/ap/routing.md#R8
+// spec: specs/ap/policy.md#R22
+#[test]
+fn r27_a_same_runtime_pair_starts_while_every_other_family_is_short_on_one_snapshot_a_pass() {
+    // Two ready Claude-on-Claude units under cross_family; the other family (gpt-5, read on account a2) observed
+    // at 5 per cent remaining (admitted) or at 50 (held).
+    for (used, admitted) in [(0.95, true), (0.5, false)] {
+        let mut w = W::new();
+        let mut map = routing_map();
+        map["cross_family"] = json!(true);
+        w.policy_with(
+            json!({"work": {"prefix": PREFIX, "slice": SLICE, "slots": 16},
+            "models": {"allowed": ["opus", "haiku", "gpt-5"], "never": []},
+            "accounts": {"claude": [w.p("a1")], "claude/gpt-5": [w.p("a2")]},
+            "routing": map,
+            "quota_routing": {"min_remaining_percent": 15, "tiers": {"large": [
+                {"runtime": "claude", "model": "opus", "effort": "high"},
+                {"runtime": "claude", "model": "gpt-5", "effort": "high"}]}}}),
+        );
+        w.ready("one", &["o/**"], 1);
+        w.ready("two", &["t/**"], 2);
+        let at = "2026-11-18T10:00:00Z";
+        w.others.insert(
+            ("run".into(), "quota-a2".into()),
+            json!({"runtime": "claude", "account": "a2", "started_at": at, "ended_at": at,
+                "limit": json!({"window": "five_hour", "utilization": used}).to_string()}),
+        );
+        let v = w.ok();
+        if admitted {
+            assert_eq!(keys(&v["started"]), ["one", "two"], "{v}");
+        } else {
+            assert!(v["started"].as_array().unwrap().is_empty(), "{v}");
+            let held = [
+                ("one", "verifier same family"),
+                ("two", "verifier same family"),
+            ];
+            assert_eq!(waiting(&v), pairs(&held));
+        }
+        // One quota snapshot for the pass, not one a candidate.
+        let calls = w.calls.borrow().clone();
+        let reads = calls.iter().filter(|c| {
+            c.0 == "ont"
+                && c.1[0] == "search"
+                && c.2["where"]["all"][0] == json!({"eq": ["runtime", "claude"]})
+        });
+        assert_eq!(reads.count(), 1, "{used}");
+    }
 }
 
 // spec: specs/ap/work.md#R27
