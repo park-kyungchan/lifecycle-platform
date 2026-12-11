@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
 # Test of scripts/ap-archive (specs/ap/archive.md) with fakes of `rclone`, `gpg`, `gpgconf` and `ont` on PATH and the
-# real `zstd`, every path under one temporary directory but the GnuPG homes of the runs under /dev/shm (R21): the
+# real `zstd` (a fake of it on a check host that has none), every path under one temporary directory but the GnuPG homes of the runs under /dev/shm (R21): the
 # forms that answer `usage`, the selection of whole old sessions in a scratch tree, plan, the upload as ciphertext,
 # its verification against the fake remote, check-restore to `restorable` with every SHA-256 equal, each refusal and
 # each failed step, the lock, a run killed during the upload and the abandonment that follows. No network, no real
 # remote, no host record. Run by ./check.
 set -uo pipefail
 tool=${1:-$(cd "$(dirname "$0")" && pwd -P)/ap-archive}
-command -v zstd > /dev/null 2>&1 || { echo "FAIL zstd is not on PATH: the stream of an upload needs it"; exit 1; }
 [ -d /dev/shm ] || { echo "FAIL /dev/shm is absent: the GnuPG home of a run lives there"; exit 1; }
 t=$(mktemp -d)
 cleanup() {
@@ -89,6 +88,21 @@ FAKE
 printf '#!/usr/bin/env bash\necho "gpgconf $*" >> "$FAKE_LOG"\n' > "$fake/gpgconf"
 printf '#!/usr/bin/env bash\necho "ont $*" >> "$FAKE_LOG"\nexit 9\n' > "$fake/ont"
 chmod +x "$fake/rclone" "$fake/gpg" "$fake/gpgconf" "$fake/ont"
+# zstd: the real one when the host has it; else (or with TEST_FAKE_ZSTD=1) a fake that takes exactly the two argument
+# lists of the tool, `-q -c` (a line FAKEZSTD, then its input) and `-d -q -c` (the input without that line, else exit 1).
+if [ -n "${TEST_FAKE_ZSTD:-}" ] || ! command -v zstd > /dev/null 2>&1; then
+  echo "note: no zstd on this host: a fake zstd stands in"
+  cat > "$fake/zstd" <<'FAKE'
+#!/usr/bin/env bash
+export LC_ALL=C
+case "$*" in
+  "-q -c") printf 'FAKEZSTD\n'; exec cat ;;
+  "-d -q -c") IFS= read -r h; [ "$h" = FAKEZSTD ] || { cat > /dev/null; exit 1; }; exec cat ;;
+  *) echo "fake zstd: unexpected: $*" >> "$FAKE_LOG"; exit 9 ;;
+esac
+FAKE
+  chmod +x "$fake/zstd"
+fi
 export FAKE_DIR=$t FAKE_LOG=$t/calls.log PATH="$fake:$PATH" HOME=$t/home GNUPGHOME=$t/home-gnupg-env TMPDIR=$t/tmp
 # The calls of each step; every call of the test is kept in calls-all.log for the invariants at the end.
 reset() { cat "$FAKE_LOG" >> "$t/calls-all.log" 2> /dev/null; : > "$FAKE_LOG"; }
@@ -340,7 +354,7 @@ lines_before=$(lines); reset; AP_ARCHIVE_NOW=2026-12-11T14:11:00Z run upload ses
 
 # The invariants across every run.
 reset
-! grep -q '^FORBIDDEN\|^OVERWRITE\|^ont \|^fake gpg: bad home' "$t/calls-all.log" && [ "$(sed -n 's/^rclone \([a-z]*\) .*/\1/p' "$t/calls-all.log" | sort -u | tr '\n' ' ')" = "cat lsjson rcat " ] && ok "no rclone verb but lsjson, rcat and cat, no object overwritten, no ont call" || bad "forbidden: $(grep '^FORBIDDEN\|^OVERWRITE\|^ont \|^fake gpg' "$t/calls-all.log")"
+! grep -q '^FORBIDDEN\|^OVERWRITE\|^ont \|^fake gpg: bad home\|^fake zstd' "$t/calls-all.log" && [ "$(sed -n 's/^rclone \([a-z]*\) .*/\1/p' "$t/calls-all.log" | sort -u | tr '\n' ' ')" = "cat lsjson rcat " ] && ok "no rclone verb but lsjson, rcat and cat, no object overwritten, no ont call" || bad "forbidden: $(grep '^FORBIDDEN\|^OVERWRITE\|^ont \|^fake gpg' "$t/calls-all.log")"
 ! grep -q SECRET_TOKEN "$t/all-output" "$state/log.jsonl" && ! grep -q 'PUBKEY-ONE\|KEY ' "$t/all-output" && ok "no output and no record holds what gpg or rclone printed, a key or a recipient" || bad "secret printed"
 tree_sums > "$t/tree.after"; cmp -s "$t/tree.before" "$t/tree.after" && ok "no file of the tree is changed or deleted by any run" || bad "tree changed at the end"
 [ -z "$(ls -A "$t/tmp")" ] && [ "$(ls -A "$state" | grep -v '\.manifest\.gz$' | tr '\n' ' ')" = "lock log.jsonl " ] && ok "after every run the state directory holds the lock, the log and manifests only" || bad "state: $(state_files)"
