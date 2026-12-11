@@ -155,6 +155,8 @@ struct F {
     /// between `systemd-run … --` and the CLI.
     roles: Vec<String>,
     wraps: Vec<Vec<String>>,
+    /// The whole argv of each launch, in order.
+    argvs: Vec<Vec<String>>,
 }
 impl F {
     fn new() -> Self {
@@ -211,6 +213,7 @@ impl F {
             state_at_launch: None,
             roles: vec![],
             wraps: vec![],
+            argvs: vec![],
         };
         f.write_policy(json!({}));
         f.put("task", "invented-task", json!({"status": "open"}));
@@ -743,6 +746,7 @@ impl System for F {
             at = end;
         }
         self.wraps.push(wrap);
+        self.argvs.push(argv.to_vec());
         if argv[at + 1] == "codex" {
             let lines = [
                 json!({"type": "thread.started", "thread_id": unit}),
@@ -962,6 +966,83 @@ PYTHON
     let prompt = std::fs::read_to_string(f.home().join("1.prompt.md")).unwrap();
     assert!(prompt.contains("## Amendment JSON schema"));
     assert!(prompt.contains(r#""additionalProperties": false"#));
+}
+
+/// The words after `--permission-mode` in the argv of the writer's launch.
+fn mode_of(argv: &[String]) -> Option<&str> {
+    let at = argv.iter().position(|a| a == "--permission-mode")?;
+    argv.get(at + 1).map(String::as_str)
+}
+
+// spec: specs/ap/unit-write.md#R2
+#[test]
+fn a_writer_moved_to_claude_runs_in_auto() {
+    // A Claude writer whose mode is `bypassPermissions` (named by the policy, or left there by a quota route)
+    // runs in `auto`; another mode of a Claude writer is kept.
+    for (configured, expected) in [("bypassPermissions", "auto"), ("plan", "plan")] {
+        let mut f = F::new();
+        f.write_policy(json!({"writer": {"model": "opus", "effort": "high",
+            "permission_mode": configured, "directory": f.p("pages")}}));
+        f.says(&[F::good()]);
+        let (result, status) = f.ok();
+        assert_eq!(
+            (result["end"].as_str(), status),
+            (Some("accept"), 0),
+            "{result}"
+        );
+        assert_eq!(f.roles[0], "writer");
+        assert_eq!(mode_of(&f.argvs[0]), Some(expected), "{configured}");
+        assert!(
+            !f.argvs[0].iter().any(|a| a == "--dangerously-skip-permissions"),
+            "{configured}"
+        );
+    }
+}
+
+// spec: specs/ap/unit-write.md#R2
+#[test]
+fn an_agy_writer_keeps_bypass_permissions() {
+    let mut f = F::new();
+    let cli = f.t.join("bin/agy");
+    std::fs::write(
+        &cli,
+        r#"#!/bin/sh
+set -eu
+python3 - "$(dirname "$0")/object" <<'PYTHON'
+import json,sys
+print('{"event":"init","conversation_id":"agy-writer-test"}')
+answer=open(sys.argv[1]).readline().strip()
+print(json.dumps({"event":"result","result":{"status":"SUCCESS","response":answer}}))
+PYTHON
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let account = f.t.join("w1/.gemini/antigravity-cli");
+    std::fs::create_dir_all(&account).unwrap();
+    std::fs::write(account.join("antigravity-oauth-token"), "synthetic").unwrap();
+    f.write_policy(json!({
+        "models":{"allowed":["sonnet","gemini-4-neon-high"],"never":[]},
+        "accounts":{"agy/writer":[f.p("w1"),f.p("a2")],"claude":[f.p("a1")]},
+        "writer":{"runtime":"agy","model":"gemini-4-neon-high","effort":"high",
+            "permission_mode":"bypassPermissions","directory":f.p("pages")}
+    }));
+    f.says(&[F::good()]);
+    let (result, status) = f.ok();
+    assert_eq!(
+        (result["end"].as_str(), status),
+        (Some("accept"), 0),
+        "{result}"
+    );
+    let record = f.record(1);
+    assert_eq!(record["runtime"], "agy");
+    // AGY's bypass is its own flag; no Claude mode word is given.
+    assert!(
+        f.argvs[0].iter().any(|a| a == "--dangerously-skip-permissions"),
+        "{:?}",
+        f.argvs[0]
+    );
+    assert_eq!(mode_of(&f.argvs[0]), None);
 }
 
 // spec: specs/ap/unit-write.md#R3
