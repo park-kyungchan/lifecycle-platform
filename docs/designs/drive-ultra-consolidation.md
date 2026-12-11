@@ -2,7 +2,8 @@
 
 Design Lead: Fable, session 6c6bcf42, 2026-12-11, named by request act-rq-d2464b0e. Intent
 `drive-ultra-consolidation`, amended on 2026-12-11 and confirmed by request act-rq-bc947e5f (11:37Z). Entry mode:
-design_first. Tier: High (deploy, deletion of host data). Revision 3: the user's decision of 12:33Z on the class
+design_first. Tier: High (deploy, deletion of host data). Revision 4: section 9 answers a second evaluation and
+holds wherever it differs from an earlier section. Revision 3: the user's decision of 12:33Z on the class
 `task-dirs` (2.7, 6) and the measured rebuildable directories (2.7.1). Revision 2 followed one adversarial evaluation
 by a reviewer of
 another model family (gemini-4-carbon-high, verdict unsound: 5 blocking, 1 major and 1 minor finding on this intent;
@@ -263,3 +264,54 @@ unsound. Its report is kept with the host's review reports as `fable-e2e-carbon-
 - Not taken: three "wrong facts" the report quoted from this record do not stand in it (timers of a README, counts
   of schema types, files of `host/`). The record in the store from wave 1: the use of the owner word is in the
   store's log from the first prune (2.5); the object type stays in wave 2.
+
+## 9. Revision 4: the second evaluation and what changed
+
+Reviewer: gemini-4-carbon-high through `ap run`, 2026-12-11T13:07Z to 13:30Z, on revision 3, the six pages and the
+handover; verdict unsound (8 blocking, 5 major, 1 minor over both intents). Its report is kept with the host's review
+reports as `fable-e2e-carbon-20261211b.md`. Every point below was verified in the code or the store before it was
+taken.
+
+- 9.1 The use of the word. A role is a claim in the request of an apply, and `ONT_ROLE` is refused in a Lead's
+  environment (`specs/ap/roles.md` R3, R6). So `prune` and `close` take `--client`, `--agent` and `--session`, and
+  apply `use_owner_word` with the claim `role` `lead`, the request id `<id>-use-word`, and `ONT_ROLE` removed from
+  that call. The store's refusal for a word of another class is `word_other_act`; the tool's own refusal has that name.
+- 9.2 Proof of restore. The manifest holds the SHA-256 of every file. `check-restore` compares name, size and SHA-256
+  of every member. A verb `restore <id> --into <dir> --key-file <path>` extracts into an empty directory, refuses a
+  member that is absolute, holds `..` or is a link, and compares each SHA-256: it is the check of the criterion on
+  restore points.
+- 9.3 Upload. It lists the remote first; a record left `uploading` becomes `abandoned` with the name of its remote
+  object; the tool deletes nothing on the remote, and the Lead names such an object to the user. `upload --verify`
+  serves a record in state `uploaded` only.
+- 9.4 Prune also keeps a file some process holds open, and counts it.
+- 9.5 Two units build the tool: `duc-archive-script` (plan, upload, verify, check-restore; it deletes nothing) and
+  then `duc-archive-prune` (restore, prune, close). Wave 1 is `duc-disk-series-roots`, `duc-archive-spec`,
+  `duc-archive-script`, `duc-archive-prune`; the first real upload can run before the prune unit merges.
+- 9.6 The class `task-dirs` (2.7), further. A directory is selected only when no intent that is neither met nor
+  retired names it, a directory above it or one below it. Every active hold is resolved to directories: that of its
+  subject intent, that of the intent of its subject unit, and any path of the work directory its effect names; `plan`
+  lists a hold it could not resolve, and the Lead decides before any upload. A directory is not selected when a session
+  record whose working directory lies in it is newer than the cutoff: a paused session has no process. A directory
+  named `target`, `node_modules` or `.venv` is `rebuildable` only when `git check-ignore` says so in its worktree;
+  a tracked directory of that name is archived like any other. Before the prune of a directory that holds a worktree,
+  every commit of that worktree that no branch and no remote ref of its repository reaches joins the archive as a
+  `git bundle`: `git worktree prune` would leave a detached head's commits to the collector.
+- 9.7 Rebuildable directories by hand (2.7.1) are removed only when each is ignored by Git or outside a Git tree, has
+  no file newer than 3 days, is the working directory or holds an open file of no process, and no check holds the
+  host's build lock at that moment. The user's word naming the act lifts, for those paths alone, the rule that a
+  session does not touch another session's worktree.
+- 9.8 Room. The readback of the first prune is `df`, not 23 GiB: `session-records` alone does not reach the floor
+  (2.7). The floor needs 9.7 or the class `task-dirs`.
+- 9.9 A departure, named and kept: in wave 1 the archive's record is a host log and not an object of the store. The
+  reviewer asks for the object type first. It stays in wave 2 because a schema change is of the High tier and the disk
+  does not wait; from the first prune the store holds the owner word, its target and its use. When the type lands, an
+  earlier archive is recorded by one action from its log line: a record made late, not a history of actions.
+- 9.10 A risk that stays open: the host's credential for the Drive can delete remote objects, and after a prune the
+  archive is the only copy. It is named in each question that asks the user for a prune's word, until the unit of the
+  areas gives the archive a remote that cannot delete.
+- 9.11 Facts corrected: F4's lines; the first host step no longer promises the floor.
+
+Not taken, with the reason: that criteria were lost when intents were retired (the two criteria of
+cicd-merge-lifecycle it names had passed and that intent is not retired; lead-event-driven-ops and verified-ops-facts
+received their criteria in round 6; the Academy moves are in the retire reasons); that the host step omitted
+`check-restore` (the packet held a stale copy; the finding in the store had it).

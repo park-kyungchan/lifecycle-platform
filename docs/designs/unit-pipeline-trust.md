@@ -2,7 +2,8 @@
 
 Design Lead: Fable, session 6c6bcf42, 2026-12-11, named by request act-rq-64be95bd. Intent `unit-pipeline-trust`,
 drafted on 2026-12-11 and confirmed by request act-rq-c249cf7c (11:37Z). Entry mode: design_first. Tier: High (guarded
-paths of `ap`, the schema, policy). Revision 3: the user's decisions of the interview rounds 7 to 9 (12:33Z to 13:03Z)
+paths of `ap`, the schema, policy). Revision 4: section 9 answers a second evaluation and holds wherever it differs
+from an earlier section. Revision 3: the user's decisions of the interview rounds 7 to 9 (12:33Z to 13:03Z)
 are in sections 2.9 to 2.12 and 6. Revision 2 followed one adversarial evaluation by a reviewer of another model family
 (gemini-4-carbon-high, verdict unsound: 6 blocking, 1 major and 1 minor finding on this intent; section 8 answers
 each, and every finding acted on was first verified in the code). Execution is a later wave of an Opus Lead in
@@ -223,7 +224,8 @@ a pull request without a unit, because it would block the urgent path.
 
 2.12 Execution while other families are short (decided in round 8: `routing.cross_family` stays true). The policy
 admits a same-family verifier while every other family reads under `quota_routing.min_remaining_percent`
-(`crates/ap/src/unit/routing.rs:371-379`, `specs/ap/review.md` R6): 31 packet reviews were admitted so on
+(`crates/ap/src/unit/routing.rs:371-379`, `specs/ap/routing.md` R5, `specs/ap/policy.md` R22): 31 packet reviews were
+admitted so on
 2026-12-11, and all 72 page and plan looks of that day ran on Anthropic models. When another family has quota
 again, a unit whose implementer and verifier are both `claude` waits `verifier same family` until the Lead amends
 its verifier tier, which is outside the page's digest.
@@ -331,3 +333,49 @@ unsound. Its report is kept with the host's review reports as `fable-e2e-carbon-
 - Minor, line ranges of the pages: corrected on the pages.
 - Not taken: four "wrong facts" the report quoted from this record do not stand in it (timers of a README, counts of
   schema types, files of `host/`, a line range of the review code); they were checked against revision 1's text.
+
+## 9. Revision 4: the second evaluation and what changed
+
+Reviewer: gemini-4-carbon-high through `ap run`, 2026-12-11T13:07Z to 13:30Z, on revision 3, the six pages and the
+handover; verdict unsound (8 blocking, 5 major, 1 minor over both intents). Its report is kept with the host's review
+reports as `fable-e2e-carbon-20261211b.md`. Every point below was verified in the code or the store before it was
+taken.
+
+- 9.1 The check rerun (2.1). A failed test is named by a line of Cargo's form `test <name> ... FAILED` or by a line
+  of Python's unittest that begins `FAIL: ` or `ERROR: `; a shell test names none and is never quarantined. The base
+  check runs in a copy that is kept, `<units.directory>/_base/<repository>`, under a lock: the check host keys its
+  caches on the tree's path (`crates/ap/src/check/pc.sh`), so a new path each time would be a cold build each time.
+  An exit of `ap check` that is a refusal or a failed build of the engine is no test result: the unit stops
+  `check_failed` with scope platform. Known and kept, by the user's decision that the unit goes on: a rerun that
+  passes leaves a passed check for the head; the verifier is told the tests' names.
+- 9.2 `upt-tier-repair` is a unit of wave 1 and serves a criterion of its own (control paths are never approved by
+  the policy). Its set is 40 patterns: the 23 of section 6 and the code of routing, quota admission (which decides
+  when a same-family verifier is admitted), the orchestrator, delivery plans, the client, the host's ports, the watch
+  and the entry points, with seven more specs. Of the 55 units the policy approved in 14 days, 9 met a guarded pattern
+  already, 13 more would with this set, 38 with `specs/**` and `crates/ap/src/**`. The width is the user's to choose
+  (section 6 said `specs`; the narrowing was the design Lead's): question 4 of the intent. The unit also changes the
+  one test outside `risk.rs` that gives a unit the kind `security` (`crates/ap/tests/work.rs`).
+- 9.3 The brake (2.9) needs the schema first. No action of the store clears `approved_head` or `approved_by`, and
+  `held` is a criterion of `start_unit`, `resume_unit` and `reopen_unit`. A unit `upt-brake-schema` (kind schema, in
+  the proposal form of the skill ontology-engineering, with `ont schema plan` and the rehearsal) comes before
+  `upt-reject-policy-approval` and `upt-hold-lands-only`.
+- 9.4 Private values (2.10) are a direction, not yet a design. What the evaluation showed and the next design pass
+  starts from: a read grant of the engine is for a whole object type and every caller may read `intent`, so the values
+  need a type of their own and intent texts hold labels only; every renderer of intent text masks (the unit page, the
+  plan text, status, the intent's own show); the scan of a head runs after the author pushed it
+  (`specs/ap/unit-run.md` R44), so a value must be stopped before the branch leaves the host, and the title and body
+  of a pull request are scanned too. Until it is built, the Lead of an Academy intent keeps real values out of intent
+  text, criteria and pages by hand; two criteria held such values on 2026-12-11.
+- 9.5 Routing (2.12). The admission of a unit's verifier is `specs/ap/routing.md` R5 and `specs/ap/policy.md` R22.
+  A tier amended on a `ready` unit returns it to `draft`: the Lead reads the quota and sets the tiers before `ready`.
+- 9.6 The outcome's second clause says typed checks verify what a document look verifies; this design removes no
+  look (2.2). The clause is the user's to reword; asked at the handover.
+- 9.7 Criterion 3 allows a skip that is listed in its record. `upt-skip-proof` builds the listing on the unit and the
+  test that a head is not approved before an owed row ran; it adds no new declared skip.
+- 9.8 Order at the handover: the page look of a dependent unit comes after its spec unit merged and its `specs` were
+  amended, because `specs` is in the page's digest; after `upt-rules-spec` and `duc-archive-spec` merged, each intent's
+  design is linked again as a reference into the repository (the decision of round 8).
+
+Not taken, with the reason: that criteria were lost when intents were retired (the two criteria of
+cicd-merge-lifecycle it names had passed and that intent is not retired; lead-event-driven-ops and verified-ops-facts
+received their criteria in round 6).
