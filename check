@@ -91,6 +91,9 @@ python_steps() {
   # The work schema declares no action type and no view that the code, the content and the host's scripts do not name.
   # It also refuses a frame, content file, eval or specification naming a member the schema lacks, apart from ci/schema-use-allow.txt.
   python3 -I -B ci/check-schema-use.py
+  # The work schema's five design anti-patterns (ci/check-schema-design.py) stay within ci/schema-design-debt.json
+  # and the waivers of its debt file.
+  python3 -I -B ci/check-schema-design.py
   # Every skip site appends a declared id of ci/skips.json, and every declared id has its site.
   python3 -I -B ci/skips.py declared
   # Every ci/test_*.py in sorted order, but those that build their stores with the engine: each of these has a step

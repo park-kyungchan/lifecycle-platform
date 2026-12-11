@@ -30,6 +30,17 @@ Nothing here is installed by merging; installation is a separate, authorized ste
 ## Check
 `ont schema check ontology/work.schema.json` must exit 0, `"clean":true`.
 
+`python3 -I -B ci/check-schema-design.py` (a step of `./check`) holds the schema against five design anti-patterns:
+a property without a description, a string-typed property that holds the key of an object of another type, an object
+type nothing references, an action type that edits exactly one property of one object, and a type, property or
+action named `data`, `info`, `item`, `thing`, `misc`, `stuff`, `object` or `record` (whole or as last word). The rule
+of each class is in the script's header. `ci/schema-design-debt.json` lists every offender of the schema by name
+(`<object_type>.<property>` for a property, the type's or action's own name otherwise); an offender that is neither
+in that list nor in one of at most five waivers (each with a reason, an owner and an `until` no later than 30 days
+after HEAD's committer date) fails the check, and a name that stops being an offender must leave the list. The script
+reads only the head, so a new offender added to the debt list passes: that the list only shrinks is held by the
+review of the debt file's diff, not by the script.
+
 ## Directories the sources must never read
 Each `markdown_fields` source carries an `exclude` list. A pattern prunes a
 directory only when it matches the directory itself, so it is written per depth:

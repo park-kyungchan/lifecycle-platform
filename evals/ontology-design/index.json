@@ -1,0 +1,298 @@
+[
+  {
+    "id": "v29-clarification-rounds",
+    "construct": "property",
+    "versions": [
+      28,
+      29
+    ],
+    "brief": "briefs/v29-clarification-rounds.md",
+    "rubric": "rubrics/v29-clarification-rounds.md",
+    "citations": [
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:19-28",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:435-497",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:196-263",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:360-432",
+      "palantir/docs/foundry/ontology/ontology-structural-guidance.md:78-91",
+      "palantir/docs/foundry/ontology/ontology-structural-guidance.md:129-135",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:425-431",
+      "palantir/docs/foundry/ontology/ontology-best-practices.md:39-47"
+    ]
+  },
+  {
+    "id": "v29-close-unit-without-merge",
+    "construct": "action type",
+    "versions": [
+      28,
+      29
+    ],
+    "brief": "briefs/v29-close-unit-without-merge.md",
+    "rubric": "rubrics/v29-close-unit-without-merge.md",
+    "citations": [
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:19-28",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:360-432",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:500-575",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:136-193",
+      "palantir/docs/foundry/ontology/ontology-best-practices.md:28-29",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:400-431",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:306-315",
+      "palantir/docs/foundry/ontology/ontology-best-practices.md:39-47"
+    ]
+  },
+  {
+    "id": "v29-slim-unused-types",
+    "construct": "object type",
+    "versions": [
+      28,
+      29
+    ],
+    "brief": "briefs/v29-slim-unused-types.md",
+    "rubric": "rubrics/v29-slim-unused-types.md",
+    "citations": [
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:19-28",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:79-133",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:136-193",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:266-357",
+      "palantir/docs/foundry/ontology/ontology-best-practices.md:39-47",
+      "palantir/docs/foundry/ontology/ontology-best-practices.md:50-66",
+      "palantir/docs/foundry/ontology/ontology-best-practices.md:107-118",
+      "palantir/docs/foundry/ontology/ontology-design-validation.md:87-98",
+      "palantir/docs/foundry/ontology/ontology-best-practices.md:281-295"
+    ]
+  },
+  {
+    "id": "v33-hold-lift-gate",
+    "construct": "action type",
+    "versions": [
+      32,
+      33
+    ],
+    "brief": "briefs/v33-hold-lift-gate.md",
+    "rubric": "rubrics/v33-hold-lift-gate.md",
+    "citations": [
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:19-28",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:360-432",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:266-357",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:400-431",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:306-315",
+      "palantir/docs/foundry/ontology/ontology-best-practices.md:164-176",
+      "palantir/docs/foundry/ontology/ontology-best-practices.md:39-47"
+    ]
+  },
+  {
+    "id": "v33-merge-time",
+    "construct": "property",
+    "versions": [
+      32,
+      33
+    ],
+    "brief": "briefs/v33-merge-time.md",
+    "rubric": "rubrics/v33-merge-time.md",
+    "citations": [
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:19-28",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:196-263",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:500-575",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:435-497",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:208-213",
+      "palantir/docs/foundry/ontology/ontology-structural-guidance.md:264-272",
+      "palantir/docs/foundry/ontology/ontology-best-practices.md:164-176",
+      "palantir/docs/foundry/ontology/ontology-best-practices.md:39-47"
+    ]
+  },
+  {
+    "id": "v33-owner-allowance",
+    "construct": "object type",
+    "versions": [
+      32,
+      33
+    ],
+    "brief": "briefs/v33-owner-allowance.md",
+    "rubric": "rubrics/v33-owner-allowance.md",
+    "citations": [
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:19-28",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:196-263",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:136-193",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:360-432",
+      "palantir/docs/foundry/ontology/ontology-best-practices.md:99-102",
+      "palantir/docs/foundry/ontology/ontology-structural-guidance.md:212-219",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:168-192",
+      "palantir/docs/foundry/ontology/ontology-best-practices.md:39-47"
+    ]
+  },
+  {
+    "id": "v33-review-author-link",
+    "construct": "link type",
+    "versions": [
+      32,
+      33
+    ],
+    "brief": "briefs/v33-review-author-link.md",
+    "rubric": "rubrics/v33-review-author-link.md",
+    "citations": [
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:19-28",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:500-575",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:196-263",
+      "palantir/docs/foundry/ontology/ontology-structural-guidance.md:212-219",
+      "palantir/docs/foundry/ontology/ontology-structural-guidance.md:250-255",
+      "palantir/docs/foundry/ontology/ontology-design-validation.md:87-98",
+      "palantir/docs/foundry/ontology/ontology-best-practices.md:39-47"
+    ]
+  },
+  {
+    "id": "v33-review-families",
+    "construct": "property",
+    "versions": [
+      32,
+      33
+    ],
+    "brief": "briefs/v33-review-families.md",
+    "rubric": "rubrics/v33-review-families.md",
+    "citations": [
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:19-28",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:266-357",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:500-575",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:136-193",
+      "palantir/docs/foundry/ontology/ontology-structural-guidance.md:264-272",
+      "palantir/docs/foundry/ontology/ontology-structural-guidance.md:26-33",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:541-574",
+      "palantir/docs/foundry/ontology/ontology-best-practices.md:39-47"
+    ]
+  },
+  {
+    "id": "v33-run-duration",
+    "construct": "property",
+    "versions": [
+      32,
+      33
+    ],
+    "brief": "briefs/v33-run-duration.md",
+    "rubric": "rubrics/v33-run-duration.md",
+    "citations": [
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:19-28",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:266-357",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:30-76",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:196-263",
+      "palantir/docs/foundry/ontology/ontology-structural-guidance.md:26-33",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:349-356",
+      "palantir/docs/foundry/ontology/ontology-design-validation.md:87-98",
+      "palantir/docs/foundry/ontology/ontology-best-practices.md:39-47"
+    ]
+  },
+  {
+    "id": "v33-waste-measure",
+    "construct": "function",
+    "versions": [
+      32,
+      33
+    ],
+    "brief": "briefs/v33-waste-measure.md",
+    "rubric": "rubrics/v33-waste-measure.md",
+    "citations": [
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:19-28",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:266-357",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:30-76",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:306-315",
+      "palantir/docs/foundry/ontology/ontology-structural-guidance.md:17-24",
+      "palantir/docs/foundry/ontology/ontology-structural-guidance.md:35-40",
+      "palantir/docs/foundry/ontology/ontology-design-validation.md:45-63",
+      "palantir/docs/foundry/ontology/ontology-best-practices.md:39-47"
+    ]
+  },
+  {
+    "id": "v34-merge-attempts",
+    "construct": "object type",
+    "versions": [
+      33,
+      34
+    ],
+    "brief": "briefs/v34-merge-attempts.md",
+    "rubric": "rubrics/v34-merge-attempts.md",
+    "citations": [
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:19-28",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:196-263",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:435-497",
+      "palantir/docs/foundry/ontology/ontology-best-practices.md:99-102",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:472-497",
+      "palantir/docs/foundry/ontology/ontology-structural-guidance.md:137-152",
+      "palantir/docs/foundry/ontology/ontology-best-practices.md:223-236",
+      "palantir/docs/foundry/ontology/ontology-best-practices.md:39-47"
+    ]
+  },
+  {
+    "id": "v34-merge-queue-read",
+    "construct": "view",
+    "versions": [
+      33,
+      34
+    ],
+    "brief": "briefs/v34-merge-queue-read.md",
+    "rubric": "rubrics/v34-merge-queue-read.md",
+    "citations": [
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:19-28",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:266-357",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:435-497",
+      "palantir/docs/foundry/ontology/ontology-structural-guidance.md:35-40",
+      "palantir/docs/foundry/ontology/ontology-structural-guidance.md:62-69",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:317-347",
+      "palantir/docs/foundry/ontology/ontology-best-practices.md:39-47"
+    ]
+  },
+  {
+    "id": "v34-train-grants",
+    "construct": "grant",
+    "versions": [
+      33,
+      34
+    ],
+    "brief": "briefs/v34-train-grants.md",
+    "rubric": "rubrics/v34-train-grants.md",
+    "citations": [
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:19-28",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:136-193",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:360-432",
+      "palantir/docs/foundry/ontology/ontology-structural-guidance.md:298-303",
+      "palantir/docs/foundry/ontology/ontology-structural-guidance.md:343-358",
+      "palantir/docs/foundry/ontology/ontology-best-practices.md:207-221",
+      "palantir/docs/foundry/ontology/ontology-best-practices.md:39-47"
+    ]
+  },
+  {
+    "id": "v35-roleless-read-functions",
+    "construct": "grant",
+    "versions": [
+      34,
+      35
+    ],
+    "brief": "briefs/v35-roleless-read-functions.md",
+    "rubric": "rubrics/v35-roleless-read-functions.md",
+    "citations": [
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:19-28",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:136-193",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:266-357",
+      "palantir/docs/foundry/ontology/ontology-structural-guidance.md:352-358",
+      "palantir/docs/foundry/ontology/ontology-best-practices.md:157-162",
+      "palantir/docs/foundry/ontology/ontology-best-practices.md:288-293",
+      "palantir/docs/foundry/ontology/ontology-design-validation.md:102-118",
+      "palantir/docs/foundry/ontology/ontology-best-practices.md:39-47"
+    ]
+  },
+  {
+    "id": "v36-carried-review-fields",
+    "construct": "action type",
+    "versions": [
+      35,
+      36
+    ],
+    "brief": "briefs/v36-carried-review-fields.md",
+    "rubric": "rubrics/v36-carried-review-fields.md",
+    "citations": [
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:19-28",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:360-432",
+      "palantir/docs/foundry/ontology/ontology-anti-patterns.md:136-193",
+      "palantir/docs/foundry/ontology/ontology-structural-guidance.md:26-33",
+      "palantir/docs/foundry/ontology/ontology-structural-guidance.md:71-76",
+      "palantir/docs/foundry/ontology/ontology-best-practices.md:164-176",
+      "palantir/docs/foundry/ontology/ontology-best-practices.md:39-47"
+    ]
+  }
+]
