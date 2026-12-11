@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import datetime as dt
+import io
 import json
 import os
 import subprocess
@@ -180,6 +183,56 @@ class TestClaudeBatchRunner(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertEqual(out["code"], "key_group_or_other_access")
 
+    # spec: specs/ap/batch-runners.md#R5
+    def test_claude_describe(self) -> None:
+        # The key file is unreadable by the runner's own rule: describe must not touch it.
+        os.chmod(self.key_file, 0o644)
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", str(CLAUDE_BIN), "describe"],
+            capture_output=True, text=True, env=dict(os.environ, **self.env), check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(len(proc.stdout.strip().splitlines()), 1)
+        out = json.loads(proc.stdout)
+        self.assertEqual(out["runner"], "ap-batch-claude")
+        self.assertEqual(out["source"], "tool")
+        self.assertEqual(out["auth"], "key-file")
+        read_at = dt.datetime.strptime(out["read_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+        self.assertLess(abs((dt.datetime.now(dt.timezone.utc) - read_at).total_seconds()), 120)
+        self.assertEqual(
+            out["jobs"],
+            {
+                "evals": {
+                    "models": ["claude-haiku-5-5", "claude-sonnet-5-5"],
+                    "cap_usd": 25.0,
+                    "max_tokens": 8000,
+                    "max_requests": 10,
+                }
+            },
+        )
+        self.assertEqual(out["stops_usd"], {"standard": 75.0, "soak": 90.0})
+        self.assertEqual(out["day_cap_usd"], 25.0)
+        self.assertIn("ledger", out)
+        # No value of the policy's key_file (the path, its directory, its name) and no key text.
+        for secret in (str(self.key_file), self.key_file.name, "sk-ant-test-key-not-real"):
+            self.assertNotIn(secret, proc.stdout)
+
+    # spec: specs/ap/batch-runners.md#R5
+    def test_claude_describe_follows_the_policy_and_its_refusal(self) -> None:
+        data = json.loads(self.policy.read_text(encoding="utf-8"))
+        data["api"]["jobs"]["mining"] = {"models": ["claude-haiku-5-5"]}
+        data["api"]["day_cap_usd"] = 7
+        self.policy.write_text(json.dumps(data), encoding="utf-8")
+        rc, out = run_cmd([str(CLAUDE_BIN), "describe"], env=self.env)
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            out["jobs"]["mining"],
+            {"models": ["claude-haiku-5-5"], "cap_usd": 25.0, "max_tokens": 8000, "max_requests": 100},
+        )
+        self.assertEqual(out["day_cap_usd"], 7.0)
+        rc, out = run_cmd([str(CLAUDE_BIN), "describe"], env=dict(self.env, AP_POLICY_FILE=str(self.base / "none")))
+        self.assertEqual((rc, out["code"]), (2, "policy_not_found"))
+
 
 class TestVertexBatchRunner(unittest.TestCase):
     def setUp(self) -> None:
@@ -336,6 +389,70 @@ class TestVertexBatchRunner(unittest.TestCase):
             "submit", "--model", "gemini-4-neon", "--requests", str(link), "--dry-run", env={"PATH": str(empty)}
         )
         self.assertEqual((rc, out["code"]), (2, "academy_path"))
+
+
+    # spec: specs/ap/batch-runners.md#R5
+    def test_vertex_describe(self) -> None:
+        vx = load_vertex()
+        empty = self.base / "empty-bin"
+        empty.mkdir()
+        # No gcloud on PATH and a project, bucket and location in the environment: none may show.
+        env = {
+            "PATH": str(empty),
+            "VERTEX_PROJECT": "sentinel-project-id",
+            "VERTEX_BATCH_BUCKET": "sentinel-bucket-name",
+            "VERTEX_BATCH_LOCATION": "sentinel-location",
+        }
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", str(VERTEX_BIN), "describe"],
+            capture_output=True, text=True, env=dict(os.environ, **env), check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(len(proc.stdout.strip().splitlines()), 1)
+        out = json.loads(proc.stdout)
+        self.assertEqual((out["runner"], out["source"], out["auth"]), ("ap-batch-vertex", "tool", "gcloud-adc"))
+        self.assertIsNone(out["ledger"])
+        self.assertIsNone(out["caps"])
+        dt.datetime.strptime(out["read_at"], "%Y-%m-%dT%H:%M:%SZ")
+        self.assertEqual(
+            {m["name"]: (m["resource"], m["default_location"]) for m in out["models"]},
+            {
+                "gemini-3-flash-preview": ("publishers/google/models/gemini-3-flash-preview", "global"),
+                "gemini-embedding-001": ("publishers/google/models/gemini-embedding-001", "us-central1"),
+                "gemini-4-neon": ("publishers/google/models/gemini-4-neon", "global"),
+                "gemini-4-carbon": ("publishers/google/models/gemini-4-carbon", "global"),
+            },
+        )
+        self.assertIn("VERTEX_BATCH_LOCATION", out["location_rule"])
+        for private in ("sentinel-project-id", "sentinel-bucket-name", "sentinel-location",
+                        vx.DEFAULT_PROJECT, vx.DEFAULT_BUCKET):
+            self.assertNotIn(private, proc.stdout)
+
+    # spec: specs/ap/batch-runners.md#R5
+    def test_vertex_describe_reads_the_table_submit_uses(self) -> None:
+        vx = load_vertex()
+
+        def refuse(*_a, **_k):
+            raise AssertionError("describe must not use the network or a token")
+
+        vx.http_json = refuse
+        vx.adc_token = refuse
+        vx.urllib.request.urlopen = refuse
+        vx.SUPPORTED_MODELS["gemini-9-new"] = "publishers/google/models/gemini-9-new"
+        vx.SUPPORTED_MODELS["text-embedding-9"] = "publishers/google/models/text-embedding-9"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as ctx:
+            vx.build_parser().parse_args(["describe"]).func(argparse.Namespace())
+        self.assertEqual(ctx.exception.code, 0)
+        out = json.loads(buf.getvalue())
+        listed = {m["name"]: m for m in out["models"]}
+        self.assertEqual(listed["gemini-9-new"]["default_location"], "global")
+        self.assertEqual(listed["text-embedding-9"]["default_location"], "us-central1")
+        for name in listed:
+            # What describe lists, submit's name resolution accepts, and on the listed location.
+            self.assertEqual(vx.resolve_model_resource(name), listed[name]["resource"])
+            self.assertEqual(vx.default_location(listed[name]["resource"]), listed[name]["default_location"])
+        self.assertEqual(set(listed), set(vx.SUPPORTED_MODELS))
 
 
 if __name__ == "__main__":
