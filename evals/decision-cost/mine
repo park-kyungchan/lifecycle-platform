@@ -1,0 +1,840 @@
+#!/usr/bin/env -S python3 -I -B
+"""The question catalog: what the sessions of agents read, grouped by the state they sought, and which store call answers it.
+
+  python3 -I -B evals/decision-cost/mine --records <dir>... [--since YYYY-MM-DD] [--top N] [--map <file>] [--out <file>]
+                                          [--cases <file>] [--tree <file>]
+
+Reads the Claude Code session records `*.jsonl` under each --records directory (assistant lines with `message.usage` and
+`tool_use` blocks; a message spans several lines, each message id counts once, in the earliest-started session that holds
+it) and writes one JSON object with sorted keys, on standard output or in --out:
+
+  {since, sessions, areas: {<area>: {rows, answered}},
+   questions: [{target, kind, calls, sessions, context_tokens, seconds, answer, area, calls_before_effect,
+                calls_after_effect, context_tokens_before_effect, seconds_before_effect}],
+   rhythm: [{question, step, area, answer, calls, context_tokens}],
+   instructions: [{target, calls, sessions, context_tokens}], totals: {reads, effects, skipped}}
+
+The output holds counts and normalized targets only: no prompt, no answer, no argument value, no file content, and the
+same input gives the same bytes. It opens no socket and writes only --out and --cases (nothing else, no bytecode).
+Exit 0; 2 on a bad argument (a bad date or number, an unknown option, a records directory or map that cannot be read, an
+output that cannot be written); a line that is no JSON object, or an assistant line without a message id, is skipped
+and counted in totals.skipped.
+
+What is counted (specs/ap/measure.md R22 to R24, the draft requirements of the decision-cost specification; R7 for the
+calls it counts, crates/ap/src/measure/count.rs:315-320 for the writing verbs of `ap`):
+- Neither a read nor an effect: REPL, Poll, TaskCreate, TaskUpdate, TaskList, TaskGet, TaskStop, TodoWrite.
+- An effect: Edit, Write, MultiEdit or NotebookEdit on a path outside /tmp; in a shell call a part that is `git commit` or
+  `git push`, `ont action apply|batch`, or `ap` with a verb of request, intent, deliver (unless its second word is `plan`
+  or `check`: those two are reads of kind store), run, api, resource, measure, or `ap unit` with add, amend, ready,
+  drop, review, approve, reject, run or write; the MCP tool mcp__ont__ont_action_apply. A call with any such part is
+  an effect. Every other tool call is a read.
+- The kind of a read, the first that matches in the order store, corpus, instructions, task_files, git_state, code,
+  search, other (R22). store: every `ont` form, `ap status`, `ap orchestrate status`, `ap deliver plan|check`, `ap check`,
+  `ap fn <name>` (the door to the store's functions) and the MCP tools of ont. A path is classed by its repository-relative part
+  after the first anchored root (stage worktree, task-directory worktree, platform checkout, review checkout), else
+  by the session's cwd when the path lies under it and the cwd is outside the work root; the work root's other paths are
+  task_files. A shell call is classed by the paths it names only when its program reads or searches files (cat, sed,
+  head, tail, rg, grep, find, ls and the like); `git` and `gh` calls are git_state for the verbs R22 lists.
+- The target: a file tool's path (Grep and Glob: the path argument, else the session's cwd; the pattern is dropped), a
+  relative path first resolved against the cwd of its line; with each UUID, each run of 7 or more hex characters that
+  holds a digit and each run of digits written `#`. Anchored roots: `<wt>/<rel>` (stage worktree
+  /var/lib/agent-platform/units/<key>/wt/ and review checkout /var/lib/agent-platform/reviews/work/<key>/ as `<review>/<rel>`,
+  `<rel>` kept only when the whole <rel> is a path of this repository's tree, else `<wt>/#`; a task-directory worktree
+  of lifecycle-platform and its platform checkout keep <rel>), `<academy>/#`, `<work>/#`, `<unit>/#`, `<repo>/#`, `/tmp/#`;
+  /etc, /usr and the corpus keep their path; any other absolute path keeps its first two components and `/#`. No
+  unit key, task scope or Academy word reaches the output. A shell call is its first command form (`ap status`,
+  `ont fn <name>`, `ont render <view>`, `ont search <type>`, `git <verb>`, `rg`, ...) without argument values (a leading
+  `cd`, `set`, `export`, `echo` or here-document `cat` part is not the form): a name
+  of a function, view or object type is kept only in the form [a-z][a-z0-9_]{0,63}. A program given by a path is
+  written by its basename when that is a name of the tree or a program of /usr/bin, /usr/local/bin or /bin, else `#`.
+  Any other tool is written by its tool name, kind other; the ont MCP tools in their CLI form.
+- The tree of this repository is read once per run: `git -C <the directory holding this program> ls-tree -r -t
+  --full-tree --name-only HEAD`; when that fails every stage path is `<wt>/#` (fail closed). --tree <file> (one path a
+  line) replaces the read.
+- Weight: the context tokens of a message (input, cache read, cache write; each message id once) divided evenly over the
+  message's read calls, and likewise its seconds (the sum of the gaps of its lines to their previous lines, in
+  milliseconds). A row sums the exact shares and floors the sum, so a member is an integer. A row is the pair
+  (target, kind); a read before its session's first effect (by the time of the line, then the order of the blocks)
+  counts in the `_before_effect` members, a session with no effect has every read before; `calls` is the sum of the two parts.
+- `questions` holds every kind but instructions, by context_tokens descending, ties by target then kind, cut to --top
+  (default 20); `instructions` holds the reads of static instruction text and is never cut; `rhythm` has one row for each
+  question of the map's `rhythm` list, in the file's order, with the counts of the reads whose target matches one of its
+  patterns (0 when none): it is never cut. `areas` counts the rows of `questions` before the cut and the rows of `rhythm`.
+- The map (--map, default answers.json beside this program) is `{targets: [{pattern, call, area, case?}], rhythm:
+  [{question, step, area, call, patterns, case?}]}`; a pattern is an fnmatch glob (case sensitive) matched against the
+  whole target, the first entry in file order wins; a row without a match has the answer `no store answer` and the area
+  `other`. A row is answered when its call is a non-empty string. --cases writes, as a JSON array in the form of
+  evals/questions/cases.json, the `case` of each answered entry that carries one and that matches a row of `questions`
+  (before the cut) or is a rhythm entry, copied as written; the program computes no fn, args or expect itself.
+"""
+import argparse
+import collections
+import datetime
+import fnmatch
+import importlib.util
+import json
+import os
+import posixpath
+import re
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+from fractions import Fraction
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.abspath(__file__))
+READOUT = os.path.join(HERE, os.pardir, "readout.py")
+
+AREAS = ("hosts_placement", "accounts_quota_credit", "storage_backups", "releases_installs", "sessions_requests", "other")
+NO_ANSWER = "no store answer"
+KIND_ORDER = ("store", "corpus", "instructions", "task_files", "git_state", "code", "search", "other")
+NEITHER = frozenset(("REPL", "Poll", "TaskCreate", "TaskUpdate", "TaskList", "TaskGet", "TaskStop", "TodoWrite"))
+FILE_EFFECT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
+FILE_TOOLS = ("Read", "Grep", "Glob") + FILE_EFFECT_TOOLS
+
+WORK = "/root/workspace/work"
+PLATFORMS = "/root/workspace/platforms"
+UNITS = "/var/lib/agent-platform/units"
+REVIEWS = "/var/lib/agent-platform/reviews/work"
+CORPUS = "/root/workspace/external/reference-docs"
+PATH_DIRS = ("/usr/bin", "/usr/local/bin", "/bin")
+LIFECYCLE = ("lifecycle-platform", "agent-platform")
+ACADEMY = ("academy-platform", "education-platform")
+
+AP_WRITES = ("request", "intent", "deliver", "run", "api", "resource", "measure")
+UNIT_WRITES = ("add", "amend", "ready", "drop", "review", "approve", "reject", "run", "write")
+AP_VERBS = ("version", "run", "gate", "review", "unit", "deliver", "request", "intent", "status", "work", "policy",
+            "watch", "check", "fn", "hook", "measure", "orchestrate", "evolve", "merge", "api", "resource")
+AP_SUBS = {
+    "unit": UNIT_WRITES + ("done", "defer", "undefer", "used", "page"),
+    "deliver": ("check", "plan", "accepts"),
+    "orchestrate": ("start", "step", "signal", "emit", "rule", "tick", "status"),
+    "review": ("start", "close", "revoke"),
+    "policy": ("check",),
+    "measure": ("sessions", "routing"),
+    "merge": ("request", "run", "status", "withdraw", "approve"),
+}
+ONT_VERBS = ("schema", "describe", "get", "backup", "index", "search", "around", "aggregate", "log", "render", "action",
+             "scenario", "fn", "mcp", "serve", "help")
+ONT_VALUE_OPTIONS = ("--store", "--sql-store", "--now", "--client")
+ONT_JSON_VERBS = ("search", "get", "aggregate", "around")
+GIT_STATE = ("log", "show", "status", "diff", "grep", "ls-files", "branch", "rev-parse", "blame", "fetch", "worktree",
+             "ls-tree", "cat-file")
+GH_STATE = ("pr", "run", "api", "issue")
+READERS = ("cat", "sed", "head", "tail", "wc", "less", "more", "awk", "jq", "diff", "sha256sum", "stat", "nl", "tac", "bat")
+SEARCHERS = ("grep", "rg", "find", "ls", "fd", "egrep", "fgrep")
+CODE_EXT = (".rs", ".py", ".ts", ".tsx", ".js", ".mjs", ".sh", ".go", ".c", ".h", ".cpp", ".java")
+INSTRUCTION_NAMES = ("AGENTS.md", "CLAUDE.md", "SKILL.md")
+
+NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
+WORD = re.compile(r"[a-z][a-z-]{0,31}")
+BARE = re.compile(r"[a-z][a-z0-9_.+-]{0,39}")
+FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,79}")
+REPO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+TOOL_NAME = re.compile(r"[A-Za-z0-9_.:-]{1,80}")
+ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+HEX = re.compile(r"[0-9a-fA-F]{7,}")
+DIGITS = re.compile(r"[0-9]+")
+DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+
+def load_readout():
+    """The file helpers of evals/readout.py (`jsonl`, `num`), loaded by path; that file is not changed."""
+    spec = importlib.util.spec_from_file_location("decision_cost_readout", READOUT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# ---- normalizing a path -------------------------------------------------------------------------------------------
+
+def hashes(text):
+    """Each UUID, each run of 7 or more hex characters that holds a digit, and each run of digits becomes `#`."""
+    text = UUID.sub("#", text)
+    text = HEX.sub(lambda m: "#" if any(c.isdigit() for c in m.group()) else m.group(), text)
+    return DIGITS.sub("#", text)
+
+
+def under(path, root):
+    return path == root or path.startswith(root + "/")
+
+
+def resolve(path, cwd):
+    """The absolute, normalized path of a path argument against the cwd the record gives; None when it cannot be."""
+    if not isinstance(path, str) or not path or "\0" in path:
+        return None
+    if path == "~" or path.startswith("~/"):
+        path = "/root" + path[1:]
+    if not path.startswith("/"):
+        if not (isinstance(cwd, str) and cwd.startswith("/")):
+            return None
+        path = cwd + "/" + path
+    return posixpath.normpath("/" + path.lstrip("/"))
+
+
+def is_academy(repo):
+    return (repo in ACADEMY or repo.startswith(("edu-", "academy-")) or "academy" in repo.lower()
+            or any(w in repo for w in ("-edu-", "-education-platform")))
+
+
+def anchor(path):
+    """(kind, repo, rel) of an absolute path under an anchored root, else None. The kinds: task and platform (a
+    repository's worktree or checkout), stage and review (a checkout of the stage's store), unit (a stage's directory
+    outside wt/) and work (the work root outside a worktree)."""
+    m = re.fullmatch(re.escape(WORK) + r"/([^/]+)/wt/([^/]+)(?:/(.*))?", path)
+    if m:
+        return "task", m.group(2), m.group(3) or ""
+    m = re.fullmatch(re.escape(PLATFORMS) + r"/([^/]+)(?:/(.*))?", path)
+    if m:
+        return "platform", m.group(1), m.group(2) or ""
+    m = re.fullmatch(re.escape(UNITS) + r"/([^/]+)/wt(?:/(.*))?", path)
+    if m:
+        return "stage", None, m.group(2) or ""
+    m = re.fullmatch(re.escape(REVIEWS) + r"/([^/]+)(?:/(.*))?", path)
+    if m:
+        return "review", None, m.group(2) or ""
+    if re.fullmatch(re.escape(UNITS) + r"/[^/]+(?:/.*)?", path):
+        return "unit", None, ""
+    if under(path, WORK):
+        return "work", None, ""
+    return None
+
+
+def in_tree(label, rel, tree):
+    rel = rel.rstrip("/")
+    if rel == "":
+        return label + "/"
+    return label + "/" + hashes(rel) if rel in tree else label + "/#"
+
+
+def norm_path(path, cwd, tree):
+    """The normalized target of a path argument."""
+    a = resolve(path, cwd)
+    if a is None:
+        return "#"
+    t = anchor(a)
+    if t:
+        kind, repo, rel = t
+        if kind in ("task", "platform"):
+            if is_academy(repo):
+                return "<academy>/#"
+            if repo in LIFECYCLE:
+                return "<wt>/" + hashes(rel) if rel else "<wt>/"
+            return repo + "/#" if REPO_NAME.fullmatch(repo) else "#"
+        if kind == "stage":
+            return in_tree("<wt>", rel, tree)
+        if kind == "review":
+            return in_tree("<review>", rel, tree)
+        return "<unit>/#" if kind == "unit" else "<work>/#"
+    if under(a, "/tmp"):
+        return "/tmp/#"
+    if under(a, "/etc") or under(a, "/usr") or under(a, CORPUS):
+        return hashes(a)
+    return "/" + "/".join(a.split("/")[1:3]) + "/#" if a != "/" else "/#"
+
+
+def instruction_path(rel):
+    parts = rel.split("/")
+    base = parts[-1]
+    return (base in INSTRUCTION_NAMES or base.upper().startswith("README") or "runtime-references" in parts
+            or any(p in ("specs", "docs") for p in parts[:-1]))
+
+
+def code_path(rel):
+    parts = rel.split("/")
+    return rel.endswith(CODE_EXT) or any(p in ("src", "tests", "engine") for p in parts[:-1])
+
+
+def rel_kind(rel):
+    """The kind of a repository-relative path by its longest matching prefix (R22): `engine/specs/**`, `specs/**`,
+    `content/**`, `docs/**`, AGENTS.md, README.md and the other instruction names are instructions; otherwise `engine/**`,
+    `crates/**`, `scripts/**`, `ci/**`, `src/**`, `tests/**` and a source file are code; else None."""
+    if rel == "":
+        return None
+    parts = rel.split("/")
+    if parts[0] in ("specs", "content", "docs") or "runtime-references" in parts or parts[-1] in INSTRUCTION_NAMES \
+            or parts[-1].upper().startswith("README"):
+        return "instructions"
+    if parts[0] in ("engine", "crates", "scripts", "ci", "src", "tests") or rel.endswith(CODE_EXT):
+        return "code"
+    return None
+
+
+def path_kind(a, cwd):
+    """corpus, instructions, task_files or code for an absolute normalized path, else None (R22)."""
+    if under(a, CORPUS):
+        return "corpus"
+    t = anchor(a)
+    if t and t[0] in ("task", "platform", "stage", "review"):
+        return rel_kind(t[2])
+    if t is None and isinstance(cwd, str) and cwd.startswith("/") and cwd.count("/") >= 2 and not under(cwd, WORK) \
+            and under(a, cwd) and a != cwd:
+        return rel_kind(a[len(cwd) + 1:])
+    rel = a.lstrip("/")
+    if instruction_path(rel):
+        return "instructions"
+    if t and t[0] == "work":
+        return "task_files"
+    return "code" if code_path(rel) else None
+
+
+# ---- the call of a tool_use block ---------------------------------------------------------------------------------------
+
+class Context:
+    def __init__(self, tree):
+        self.tree = tree
+        self.names = {p.rsplit("/", 1)[-1] for p in tree}
+
+
+def parts_of(command):
+    """The parts of a shell command: split at `&&`, `||`, `;`, `|` and line breaks outside quotes (as R7)."""
+    out, cur, single, double, i = [], [], False, False, 0
+    while i < len(command):
+        ch = command[i]
+        nxt = command[i + 1] if i + 1 < len(command) else ""
+        if ch == "\\" and not single:
+            cur.append(ch + nxt)
+            i += 2
+            continue
+        if ch == "'" and not double:
+            single = not single
+        elif ch == '"' and not single:
+            double = not double
+        elif ch == "\n":
+            single = double = False
+            out.append("".join(cur))
+            cur = []
+            i += 1
+            continue
+        elif ch in ";|" and not single and not double:
+            i += 2 if ch == "|" and nxt == "|" else 1
+            out.append("".join(cur))
+            cur = []
+            continue
+        elif ch == "&" and nxt == "&" and not single and not double:
+            i += 2
+            out.append("".join(cur))
+            cur = []
+            continue
+        cur.append(ch)
+        i += 1
+    out.append("".join(cur))
+    return out
+
+
+def words_of(part):
+    """The words of a part after its leading `cd <dir>`, `set ...`, `export`, `time`, `sudo`, `env`, `timeout N`, shell keywords
+    and assignments; empty when the part holds no command."""
+    try:
+        w = shlex.split(part, comments=False, posix=True)
+    except ValueError:
+        w = part.split()
+    i = 0
+    while i < len(w):
+        x = w[i].lstrip("({")
+        if x == "":
+            i += 1
+        elif x == "cd":
+            i += 2
+        elif x in ("export", "time", "nohup", "exec", "command", "builtin", "env", "then", "do", "else", "if", "while",
+                   "until", "elif", "!"):
+            i += 1
+        elif x == "sudo":
+            i += 1
+            while i < len(w) and w[i].startswith("-"):
+                i += 2 if w[i] == "-u" else 1
+        elif x == "set":
+            i += 1
+            while i < len(w) and w[i][:1] in ("-", "+"):
+                i += 2 if w[i] in ("-o", "+o") else 1
+        elif x == "timeout":
+            i += 1
+            while i < len(w) and w[i].startswith("-"):
+                i += 1
+            i += 1
+        elif ASSIGNMENT.match(x):
+            i += 1
+        elif x in ("for", "case", "select", "done", "fi", "esac", "function"):
+            return []
+        else:
+            return [x] + w[i + 1:]
+    return []
+
+
+def after_options(words, value_options=()):
+    """The words after the leading options (an option of `value_options` takes the next word)."""
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if w in value_options:
+            i += 2
+        elif w.startswith("-") and w != "-":
+            i += 1
+        else:
+            break
+    return words[i:]
+
+
+def git_verb(words):
+    rest, i = words[1:], 0
+    while i < len(rest):
+        if rest[i] in ("-C", "-c"):
+            i += 2
+        elif rest[i].startswith("-"):
+            i += 1
+        else:
+            break
+    return (rest[i] if i < len(rest) else None), rest[i + 1:]
+
+
+def part_effect(words):
+    if not words:
+        return False
+    prog = words[0].rsplit("/", 1)[-1]
+    if prog == "ap" and len(words) > 1:
+        verb, sub = words[1], (words[2] if len(words) > 2 else None)
+        if verb == "deliver":
+            return sub not in ("plan", "check")
+        return verb in AP_WRITES or (verb == "unit" and sub in UNIT_WRITES)
+    if prog == "ont":
+        rest = after_options(words[1:], ONT_VALUE_OPTIONS)
+        return len(rest) > 1 and rest[0] == "action" and rest[1] in ("apply", "batch")
+    if prog == "git":
+        return git_verb(words)[0] in ("commit", "push")
+    return False
+
+
+def name_in(value):
+    return value if isinstance(value, str) and NAME.fullmatch(value) else None
+
+
+def json_member(command, member):
+    """The first value of a JSON member written in a shell command (`"member":"value"`, escaped quotes too) when it
+    has the form of a name; the program only reads it, so no other text of the command reaches a target."""
+    m = re.search(r'\\?"' + member + r'\\?"\s*:\s*\\?"([a-z][a-z0-9_]{0,63})\\?"', command)
+    return m.group(1) if m else None
+
+
+def program_name(word, ctx):
+    base = word.rsplit("/", 1)[-1]
+    if "/" in word:
+        if FILE_NAME.fullmatch(base) and (base in ctx.names or any(os.path.isfile(os.path.join(d, base)) for d in PATH_DIRS)):
+            return base
+        return "#"
+    return word if BARE.fullmatch(word) and not re.search(r"[0-9]{3}", word) else "#"
+
+
+def shell_form(words, command, ctx, cwd):
+    """(target, kind) of the first command form of a shell call."""
+    prog = words[0].rsplit("/", 1)[-1]
+    name = program_name(words[0], ctx)
+    if prog == "ap" and name == "ap":
+        verb = words[1] if len(words) > 1 and words[1] in AP_VERBS else None
+        if verb is None:
+            return "ap", "other"
+        sub = words[2] if len(words) > 2 and words[2] in AP_SUBS.get(verb, ()) else None
+        if verb == "fn":
+            fn = name_in(words[2]) if len(words) > 2 else None
+            return ("ap fn " + fn if fn else "ap fn"), "store"
+        target = "ap " + verb + (" " + sub if sub else "")
+        store = verb in ("status", "check") or (verb, sub) in (("orchestrate", "status"), ("deliver", "plan"),
+                                                                   ("deliver", "check"))
+        return target, "store" if store else "other"
+    if prog == "ont" and name == "ont":
+        rest = after_options(words[1:], ONT_VALUE_OPTIONS)
+        verb = rest[0] if rest and rest[0] in ONT_VERBS else None
+        if verb is None:
+            return "ont", "store"
+        arg = None
+        if verb == "fn":
+            arg = name_in(rest[1]) if len(rest) > 1 else None
+        elif verb == "render":
+            arg = json_member(command, "view")
+            if "--section" in rest and rest.index("--section") + 1 < len(rest):
+                arg = name_in(rest[rest.index("--section") + 1]) or arg
+        elif verb in ONT_JSON_VERBS:
+            arg = json_member(command, "object_type")
+        elif verb in ("action", "schema") and len(rest) > 1 and WORD.fullmatch(rest[1]):
+            arg = rest[1]
+        return "ont " + verb + (" " + arg if arg else ""), "store"
+    if prog == "git" and name == "git":
+        verb, _ = git_verb(words)
+        verb = verb if verb and WORD.fullmatch(verb) else None
+        return "git" + (" " + verb if verb else ""), "git_state" if verb in GIT_STATE else "other"
+    if prog == "gh" and name == "gh":
+        rest = after_options(words[1:])
+        verb = rest[0] if rest and WORD.fullmatch(rest[0]) else None
+        return "gh" + (" " + verb if verb else ""), "git_state" if verb in GH_STATE else "other"
+    # a file reader or a searcher: the paths it names decide the kind first (R22's order), a searcher falls to search
+    if name != "#" and (name in READERS or name in SEARCHERS):
+        found = set()
+        for w in words[1:]:
+            if w.startswith("-") or not ("/" in w or re.search(r"\.[A-Za-z]", w)):
+                continue
+            a = resolve(w, cwd)
+            k = path_kind(a, cwd) if a else None
+            if k:
+                found.add(k)
+        for k in KIND_ORDER:
+            if k in found:
+                return name, k
+        return name, "search" if name in SEARCHERS else "other"
+    return name, "other"
+
+
+def data_part(words):
+    """A part that only produces data: `echo`, `printf`, or `cat` with no file argument (a here-document)."""
+    prog = words[0].rsplit("/", 1)[-1]
+    return prog in ("echo", "printf") or (prog == "cat" and not [w for w in words[1:] if not w.startswith("-")])
+
+
+def describe(tool, inp, cwd, ctx):
+    """('read' | 'effect' | 'none', kind, target) of one tool_use block."""
+    if tool in NEITHER:
+        return "none", None, None
+    inp = inp if isinstance(inp, dict) else {}
+    if tool == "Bash":
+        command = inp.get("command") if isinstance(inp.get("command"), str) else ""
+        all_words = [words_of(p) for p in parts_of(command)]
+        words_list = [w for w in all_words if w]
+        if any(part_effect(w) for w in words_list):
+            return "effect", None, None
+        if not words_list:
+            return "read", "other", "#"
+        # a part that only feeds data to the next one (`echo '{...}' | ont search`) is not the form of the call
+        lead = next((w for w in words_list if not data_part(w)), words_list[0])
+        target, kind = shell_form(lead, command, ctx, cwd)
+        return "read", kind, target
+    if tool.startswith("mcp__ont__"):
+        short = tool[len("mcp__ont__"):]
+        short = short[4:] if short.startswith("ont_") else short
+        if short == "action_apply":
+            return "effect", None, None
+        if short in ("action_list", "action_validate"):
+            return "read", "store", "ont action " + short[len("action_"):]
+        arg = None
+        if short == "fn":
+            arg = name_in(inp.get("name"))
+        elif short == "render":
+            arg = name_in(inp.get("view"))
+        elif short in ONT_JSON_VERBS:
+            oid = inp.get("id") if isinstance(inp.get("id"), dict) else {}
+            arg = name_in(inp.get("object_type")) or name_in(oid.get("object_type"))
+        short = short if NAME.fullmatch(short) else "#"
+        return "read", "store", "ont " + short + (" " + arg if arg else "")
+    if tool in FILE_TOOLS:
+        member = "notebook_path" if tool == "NotebookEdit" else "path" if tool in ("Grep", "Glob") else "file_path"
+        raw = inp.get(member)
+        if raw in (None, "") and tool in ("Grep", "Glob"):
+            raw = cwd
+        a = resolve(raw, cwd)
+        if tool in FILE_EFFECT_TOOLS and not (a is not None and under(a, "/tmp")):
+            return "effect", None, None
+        kind = path_kind(a, cwd) if a else None
+        if kind is None:
+            kind = "search" if tool in ("Grep", "Glob") else "other"
+        return "read", kind, norm_path(raw, cwd, ctx.tree) if a else "#"
+    return "read", "other", tool if TOOL_NAME.fullmatch(tool) else "#"
+
+
+# ---- reading the records ------------------------------------------------------------------------------------------------
+
+def time_ms(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return int(dt.timestamp() * 1000)
+
+
+def day_of(ms):
+    return datetime.datetime.fromtimestamp(ms / 1000, datetime.timezone.utc).strftime("%Y-%m-%d")
+
+
+def read_records(dirs, since, ctx, readout):
+    """Messages by id, with the tool_use blocks, the usage and the occurrences of each, and the start of each session."""
+    files = sorted({f.resolve() for d in dirs for f in sorted(d.rglob("*.jsonl")) if f.is_file()}, key=str)
+    counts, msgs, start, first_cwd, seen = collections.Counter(), {}, {}, {}, set()
+    skipped = 0
+    for f in files:
+        prev, last = None, 0
+        for n, o in enumerate(readout.jsonl(f, counts)):
+            sid = o.get("sessionId") if isinstance(o.get("sessionId"), str) and o.get("sessionId") else "file:" + f.stem
+            ms = time_ms(o.get("timestamp"))
+            gap = max(0, ms - prev) if ms is not None and prev is not None else 0
+            if ms is not None:
+                prev, last = ms, ms
+                start[sid] = min(start.get(sid, ms), ms)
+                if isinstance(o.get("cwd"), str) and o["cwd"] and (ms, o["cwd"]) < first_cwd.get(sid, (1 << 62, "")):
+                    first_cwd[sid] = (ms, o["cwd"])
+            if since and (ms is None or day_of(ms) < since):
+                continue
+            m = o.get("message")
+            if o.get("type") != "assistant":
+                continue
+            if not isinstance(m, dict) or not isinstance(m.get("id"), str):
+                skipped += 1
+                continue
+            u = m.get("usage") if isinstance(m.get("usage"), dict) else {}
+            cc = u.get("cache_creation")
+            w5, w1 = ((readout.num(cc.get("ephemeral_5m_input_tokens")), readout.num(cc.get("ephemeral_1h_input_tokens")))
+                      if isinstance(cc, dict) else (readout.num(u.get("cache_creation_input_tokens")), 0))
+            tokens = readout.num(u.get("input_tokens")) + readout.num(u.get("cache_read_input_tokens")) + w5 + w1
+            rec = msgs.setdefault(m["id"], {"occ": [], "tokens": 0, "blocks": []})
+            rec["occ"].append((sid, str(f), n, gap))
+            rec["tokens"] = max(rec["tokens"], tokens)
+            cwd = o["cwd"] if isinstance(o.get("cwd"), str) and o["cwd"] else first_cwd.get(sid, (0, None))[1]
+            content = m.get("content") if isinstance(m.get("content"), list) else []
+            for bi, b in enumerate(b for b in content if isinstance(b, dict) and b.get("type") == "tool_use"
+                                   and isinstance(b.get("name"), str)):
+                bid = b["id"] if isinstance(b.get("id"), str) and b["id"] else "%s#%s" % (m["id"], bi)
+                if bid in seen:
+                    continue
+                seen.add(bid)
+                rec["blocks"].append(((ms if ms is not None else last, n, bi),) + describe(b["name"], b.get("input"), cwd, ctx))
+    skipped += counts["unreadable"]
+    return msgs, start, skipped
+
+
+def repository_tree(path):
+    """The paths of this repository's tree (`git ls-tree`, or the lines of --tree); empty when the read fails."""
+    if path:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            lines = [ln.rstrip("\n") for ln in fh]
+    else:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        try:
+            run = subprocess.run(["git", "-C", HERE, "ls-tree", "-r", "-t", "--full-tree", "--name-only", "HEAD"],
+                                 capture_output=True, text=True, timeout=120, env=env, stdin=subprocess.DEVNULL,
+                                 encoding="utf-8", errors="replace")
+        except (OSError, subprocess.SubprocessError):
+            return set()
+        lines = run.stdout.split("\n") if run.returncode == 0 else []
+    tree = set()
+    for ln in lines:
+        ln = ln.strip().strip("/")
+        while ln and ln not in tree:
+            tree.add(ln)
+            ln = ln.rpartition("/")[0]
+    return tree
+
+
+# ---- the map ------------------------------------------------------------------------------------------------------------
+
+class Bad(Exception):
+    pass
+
+
+def load_map(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            m = json.load(fh)
+    except (OSError, ValueError) as e:
+        raise Bad("map unreadable: %s" % type(e).__name__)
+    if not isinstance(m, dict):
+        raise Bad("map is not an object")
+    out = {}
+    for key, fields in (("targets", ("pattern",)), ("rhythm", ("question", "step", "patterns"))):
+        entries = m.get(key, [])
+        if not isinstance(entries, list):
+            raise Bad("map.%s is not a list" % key)
+        for e in entries:
+            if not isinstance(e, dict) or not all(f in e for f in fields):
+                raise Bad("map.%s entry lacks %s" % (key, "/".join(fields)))
+            if e.get("area", "other") not in AREAS:
+                raise Bad("map.%s entry has an unknown area" % key)
+            if not (e.get("call") is None or isinstance(e.get("call"), str)):
+                raise Bad("map.%s entry call is not a string" % key)
+            if not (e.get("case") is None or isinstance(e.get("case"), dict)):
+                raise Bad("map.%s entry case is not an object" % key)
+            pats = e["patterns"] if key == "rhythm" else [e["pattern"]]
+            if not isinstance(pats, list) or not all(isinstance(p, str) for p in pats):
+                raise Bad("map.%s entry patterns are not strings" % key)
+            if key == "rhythm" and not all(isinstance(e[f], str) for f in ("question", "step")):
+                raise Bad("map.rhythm entry question or step is not a string")
+        out[key] = entries
+    return out
+
+
+def answer_of(entry):
+    return entry["call"] if isinstance(entry.get("call"), str) and entry["call"] else NO_ANSWER
+
+
+# ---- the catalog ----------------------------------------------------------------------------------------------------------
+
+class Row:
+    __slots__ = ("calls", "sessions", "tokens", "seconds", "calls_b", "calls_a", "tokens_b", "seconds_b")
+
+    def __init__(self):
+        self.calls = self.calls_b = self.calls_a = 0
+        self.sessions = set()
+        self.tokens = self.seconds = self.tokens_b = self.seconds_b = Fraction(0)
+
+    def add(self, sid, before, tokens, seconds):
+        self.calls += 1
+        self.sessions.add(sid)
+        self.tokens += tokens
+        self.seconds += seconds
+        if before:
+            self.calls_b += 1
+            self.tokens_b += tokens
+            self.seconds_b += seconds
+        else:
+            self.calls_a += 1
+
+
+def floor(x):
+    return x.numerator // x.denominator
+
+
+def catalog(msgs, start, skipped, mapping, since, top):
+    reads, effects_by_session, owners = [], collections.defaultdict(list), set()
+    n_reads = n_effects = 0
+    for mid in sorted(msgs):
+        rec = msgs[mid]
+        owner = min({o[0] for o in rec["occ"]}, key=lambda s: (start.get(s, 1 << 62), s))
+        owners.add(owner)
+        mine = [o for o in rec["occ"] if o[0] == owner]
+        first_file = min(o[1] for o in mine)
+        gap = sum(o[3] for o in mine if o[1] == first_file)
+        mreads = [b for b in rec["blocks"] if b[1] == "read"]
+        for b in rec["blocks"]:
+            if b[1] == "effect":
+                n_effects += 1
+                effects_by_session[owner].append(b[0])
+        n_reads += len(mreads)
+        for b in mreads:
+            reads.append((owner, b[0], b[2], b[3], Fraction(rec["tokens"], len(mreads)), Fraction(gap, 1000 * len(mreads))))
+    first_effect = {s: min(keys) for s, keys in effects_by_session.items()}
+    rows, instr, rhythm = {}, {}, [Row() for _ in mapping["rhythm"]]
+    matches = {}
+
+    def rhythm_hits(target):
+        if target not in matches:
+            matches[target] = [i for i, e in enumerate(mapping["rhythm"])
+                               if any(fnmatch.fnmatchcase(target, p) for p in e["patterns"])]
+        return matches[target]
+
+    for sid, key, kind, target, tok, sec in reads:
+        before = sid not in first_effect or key < first_effect[sid]
+        if kind == "instructions":
+            instr.setdefault(target, Row()).add(sid, before, tok, sec)
+        else:
+            rows.setdefault((target, kind), Row()).add(sid, before, tok, sec)
+        for i in rhythm_hits(target):
+            rhythm[i].add(sid, before, tok, sec)
+    entry_of = {}
+
+    def target_entry(target):
+        if target not in entry_of:
+            entry_of[target] = next((i for i, e in enumerate(mapping["targets"]) if fnmatch.fnmatchcase(target, e["pattern"])), None)
+        return entry_of[target]
+
+    questions, matched = [], set()
+    for (target, kind), r in rows.items():
+        i = target_entry(target)
+        e = mapping["targets"][i] if i is not None else None
+        if e is not None:
+            matched.add(i)
+        questions.append({
+            "target": target, "kind": kind, "calls": r.calls, "sessions": len(r.sessions),
+            "context_tokens": floor(r.tokens), "seconds": floor(r.seconds),
+            "answer": answer_of(e) if e else NO_ANSWER, "area": e.get("area", "other") if e else "other",
+            "calls_before_effect": r.calls_b, "calls_after_effect": r.calls_a,
+            "context_tokens_before_effect": floor(r.tokens_b), "seconds_before_effect": floor(r.seconds_b)})
+    questions.sort(key=lambda q: (-q["context_tokens"], q["target"], q["kind"]))
+    rhythm_rows = [{"question": e["question"], "step": e["step"], "area": e.get("area", "other"), "answer": answer_of(e),
+                    "calls": r.calls, "context_tokens": floor(r.tokens)} for e, r in zip(mapping["rhythm"], rhythm)]
+    areas = {a: {"rows": 0, "answered": 0} for a in AREAS}
+    for row in questions + rhythm_rows:
+        areas[row["area"]]["rows"] += 1
+        areas[row["area"]]["answered"] += row["answer"] != NO_ANSWER
+    instructions = [{"target": t, "calls": r.calls, "sessions": len(r.sessions), "context_tokens": floor(r.tokens)}
+                    for t, r in instr.items()]
+    instructions.sort(key=lambda x: (-x["context_tokens"], x["target"]))
+    cases = [e["case"] for i, e in enumerate(mapping["targets"]) if i in matched and answer_of(e) != NO_ANSWER and e.get("case")]
+    cases += [e["case"] for e in mapping["rhythm"] if answer_of(e) != NO_ANSWER and e.get("case")]
+    out = {"since": since, "sessions": len(owners), "areas": areas, "questions": questions[:top], "rhythm": rhythm_rows,
+           "instructions": instructions, "totals": {"reads": n_reads, "effects": n_effects, "skipped": skipped}}
+    return out, cases
+
+
+def dump(obj):
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n"
+
+
+def cases_text(cases):
+    unique, seen = [], set()
+    for c in cases:
+        k = json.dumps(c, ensure_ascii=False)
+        if k not in seen:
+            seen.add(k)
+            unique.append(k)
+    return "[\n" + ",\n".join(unique) + "\n]\n" if unique else "[]\n"
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        sys.stderr.write("mine: bad argument: %s\n" % message)
+        sys.exit(2)
+
+
+def non_negative(text):
+    if not re.fullmatch(r"[0-9]{1,9}", text):
+        raise argparse.ArgumentTypeError("not a number")
+    return int(text)
+
+
+def day(text):
+    if not DAY.fullmatch(text):
+        raise argparse.ArgumentTypeError("not a day")
+    try:
+        datetime.date.fromisoformat(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("not a day")
+    return text
+
+
+def main(argv=None):
+    p = Parser(prog="mine", allow_abbrev=False, usage="mine --records <dir>... [--since YYYY-MM-DD] [--top N] [--map <file>] "
+               "[--out <file>] [--cases <file>] [--tree <file>]")
+    p.add_argument("--records", nargs="+", action="extend", required=True)
+    p.add_argument("--since", type=day)
+    p.add_argument("--top", type=non_negative, default=20)
+    p.add_argument("--map", default=os.path.join(HERE, "answers.json"))
+    p.add_argument("--out")
+    p.add_argument("--cases")
+    p.add_argument("--tree")
+    a = p.parse_args(argv)
+    dirs = [Path(d) for d in a.records]
+    if not all(d.is_dir() for d in dirs):
+        p.error("a records directory cannot be read")
+    try:
+        mapping = load_map(a.map)
+        tree = repository_tree(a.tree)
+    except (Bad, OSError) as e:
+        p.error(str(e) if isinstance(e, Bad) else "--tree cannot be read")
+    readout = load_readout()
+    msgs, start, skipped = read_records(dirs, a.since, Context(tree), readout)
+    out, cases = catalog(msgs, start, skipped, mapping, a.since, a.top)
+    text = dump(out)
+    try:
+        for path, body in ((a.out, text), (a.cases, cases_text(cases) if a.cases else None)):
+            if path:
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(body)
+    except OSError:
+        p.error("an output cannot be written")
+    if not a.out:
+        sys.stdout.write(text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
