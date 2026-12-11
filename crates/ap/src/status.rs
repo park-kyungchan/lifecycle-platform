@@ -1271,8 +1271,13 @@ fn stop_scope(stop: &Value) -> Value {
     let scope = match text(&stop["cause"]) {
         "lead_rejected" => return Value::Null,
         // A failed local check that no rerun read is counted as the diff's, a departure from I2.
-        "check_failed" | "acceptance_failed" | "secret_in_diff" | "path_outside_write_set"
-        | "protected_path_changed" | "repair_limit" | "unresolved_threads" => "diff",
+        "check_failed"
+        | "acceptance_failed"
+        | "secret_in_diff"
+        | "path_outside_write_set"
+        | "protected_path_changed"
+        | "repair_limit"
+        | "unresolved_threads" => "diff",
         "base_check_failed" | "merge_conflict" => "base",
         "page_cannot_hold" | "acceptance_not_runnable" => "page",
         _ => "platform",
@@ -1312,12 +1317,16 @@ fn indicator((key, u): &Found, reviews: &[Found], runs: &[Found], logs: &Indexed
         .zip(epoch(merged_at.unwrap_or_default()))
         .and_then(|(from, to)| to.checked_sub(from))
         .map(|secs| secs / 60);
-    let stopped = (logs.stopped.1 == 0).then(|| logs.stopped.0.get(key.as_str()).into_iter().flatten());
-    let stops = stopped
-        .clone()
-        .map(|rows| rows.map(|r| r["parameters"]["cause"].clone()).collect::<Vec<_>>());
-    let stop_scopes =
-        stopped.map(|rows| rows.map(|r| stop_scope(&r["parameters"])).collect::<Vec<_>>());
+    let stopped =
+        (logs.stopped.1 == 0).then(|| logs.stopped.0.get(key.as_str()).into_iter().flatten());
+    let stops = stopped.clone().map(|rows| {
+        rows.map(|r| r["parameters"]["cause"].clone())
+            .collect::<Vec<_>>()
+    });
+    let stop_scopes = stopped.map(|rows| {
+        rows.map(|r| stop_scope(&r["parameters"]))
+            .collect::<Vec<_>>()
+    });
     let mut row = json!({"unit": key, "intent": key_of(&u["intent"]), "class": u["class"],
         "implementer": match u["implementer"].is_object() {
             true => json!({"runtime": u["implementer"]["runtime"], "model": u["implementer"]["model"], "effort": u["implementer"]["effort"]}),
@@ -1440,7 +1449,10 @@ fn summarize(rows: &[&Value]) -> Value {
         (accepted as f64 / verdicts.len() as f64 * 1000.0).round() / 1000.0
     });
     // The scopes of the rows whose stops were read (R40): a null list is no unit of the measure.
-    let scoped: Vec<&Vec<Value>> = rows.iter().filter_map(|r| r["stop_scopes"].as_array()).collect();
+    let scoped: Vec<&Vec<Value>> = rows
+        .iter()
+        .filter_map(|r| r["stop_scopes"].as_array())
+        .collect();
     let scopes = || scoped.iter().copied().flatten();
     let outside = scopes().filter(|s| s.is_string() && **s != "diff").count();
     let outside = (!scoped.is_empty())
