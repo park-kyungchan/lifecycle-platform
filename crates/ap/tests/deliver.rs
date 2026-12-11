@@ -9863,6 +9863,7 @@ fn runners(w: &mut W) {
 // spec: specs/ap/deliver.md#R77
 // spec: specs/ap/deliver.md#R78
 // spec: specs/ap/deliver.md#R35
+// spec: specs/ap/deliver.md#R79
 #[test]
 fn scripts_are_installed_from_the_delivered_commit() {
     // A forward install: a copy of a past blob and an absent one are written, with mode 0755, and
