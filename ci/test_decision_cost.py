@@ -507,6 +507,18 @@ class TestForms(unittest.TestCase):
             "# zqmarkfour comment\nap status": ("read", "store", "ap status"),
             'echo "abc\nzqmarkfive': ("read", "other", "#"),
             "git commit -m \"a\nap status\"": ("effect", None, None),
+            # a here-document opened in an earlier part of its line, a comment that holds `;` or `|`, an option value
+            "cat > F <<'EOF' && echo written\nzqsecretone is the topic\nEOF\nap status": ("read", "store", "ap status"),
+            "cat <<'EOF' | cat > F\nzqsecrettwo is the topic\nEOF\nap status": ("read", "store", "ap status"),
+            "# look at the units; zqquota check first\nap status": ("read", "store", "ap status"),
+            "# zqbilling | zqmigration plan\nont fn sql_work_brief": ("read", "store", "ont fn sql_work_brief"),
+            "ap status # zqtrail; words": ("read", "store", "ap status"),
+            "echo a#b; ap status": ("read", "store", "ap status"),
+            "gh --repo zqsecretthree pr list": ("read", "git_state", "gh pr"),
+            "gh -R zqsecretfour issue view 3": ("read", "git_state", "gh issue"),
+            "gh zqsecretfive pr": ("read", "other", "gh"),
+            "git --git-dir zqsecretsix status": ("read", "git_state", "git status"),
+            "git zqsecretseven log": ("read", "other", "git"),
         }
         for cmd, want in table.items():
             self.assertEqual(d(cmd), want, cmd)
