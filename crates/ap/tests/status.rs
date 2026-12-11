@@ -854,7 +854,7 @@ fn r4_the_time_and_the_schema_are_the_first_answers_of_the_store() {
     let v = run(&mut f, &Call::Overview);
     // The fake's clock moves with every answer: the first one is the verb's `at`.
     assert_eq!(v["at"], "2026-11-17T12:00:00Z");
-    assert_eq!(v["schema"], 37);
+    assert_eq!(v["schema"], 38);
     let first_schema = v["schema"].clone();
     let members: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
     assert_eq!(
@@ -1583,7 +1583,7 @@ fn r17_the_overview_text_is_one_golden_text() {
     assert!(text.is_ascii());
 }
 const GOLDEN: &str = "\
-status 2026-11-17T12:00:00Z schema work@37
+status 2026-11-17T12:00:00Z schema work@38
 NEEDS THE LEAD
 finding f-urgent: Summary of f-urgent.
 unit u-stop: ci_failed
@@ -1711,7 +1711,7 @@ fn r17_the_text_stays_within_80_lines_and_says_what_it_cut() {
     assert!(text.ends_with("DELIVERY\nunreadable\n"), "{text}");
     assert_eq!(
         text.lines().next(),
-        Some("status 2026-11-17T12:00:00Z schema work@37")
+        Some("status 2026-11-17T12:00:00Z schema work@38")
     );
 }
 
@@ -5180,6 +5180,8 @@ fn r58_sql_brief_runs_sql_functions_and_formats_json_and_text() {
                 "other_unit": "u-b",
                 "intent": "i-1",
                 "other_intent": "i-2",
+                "state": "draft",
+                "other_state": "running",
                 "pattern": "crates/ap/src/**"
             },
             {
@@ -5187,6 +5189,8 @@ fn r58_sql_brief_runs_sql_functions_and_formats_json_and_text() {
                 "other_unit": "u-b",
                 "intent": "i-1",
                 "other_intent": "i-2",
+                "state": "draft",
+                "other_state": "running",
                 "pattern": "specs/ap/status.md"
             },
             {
@@ -5194,6 +5198,8 @@ fn r58_sql_brief_runs_sql_functions_and_formats_json_and_text() {
                 "other_unit": "u-d",
                 "intent": "i-2",
                 "other_intent": "i-3",
+                "state": "ready",
+                "other_state": "draft",
                 "pattern": "docs/foo.md\nbar"
             }
         ]),
@@ -5227,6 +5233,8 @@ fn r58_sql_brief_runs_sql_functions_and_formats_json_and_text() {
                 "other_unit": "u-b",
                 "intent": "i-1",
                 "other_intent": "i-2",
+                "state": "draft",
+                "other_state": "running",
                 "pattern": "crates/ap/src/**"
             },
             {
@@ -5234,6 +5242,8 @@ fn r58_sql_brief_runs_sql_functions_and_formats_json_and_text() {
                 "other_unit": "u-d",
                 "intent": "i-2",
                 "other_intent": "i-3",
+                "state": "ready",
+                "other_state": "draft",
                 "pattern": "docs/foo.md\nbar"
             }
         ])
@@ -5249,11 +5259,11 @@ fn r58_sql_brief_runs_sql_functions_and_formats_json_and_text() {
         "{rendered}"
     );
     assert!(
-        rendered.contains("overlap u-a [i-1] <-> u-b [i-2]: crates/ap/src/**\n"),
+        rendered.contains("overlap u-a [i-1] (draft) <-> u-b [i-2] (running): crates/ap/src/**\n"),
         "{rendered}"
     );
     assert!(
-        rendered.contains("overlap u-c [i-2] <-> u-d [i-3]: docs/foo.md bar\n"),
+        rendered.contains("overlap u-c [i-2] (ready) <-> u-d [i-3] (draft): docs/foo.md bar\n"),
         "{rendered}"
     );
     assert!(

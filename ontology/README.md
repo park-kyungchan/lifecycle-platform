@@ -2774,3 +2774,35 @@ version 36 (and the carried review then lacks the record); `carry_review` with t
 without it, or with it `false`, is refused `carried_admission_not_on_review`; with the parameter `true` of a review
 that holds it `true` it is applied and the carried review passes `request_merge`. The last line of standard output of
 the rehearsal is `v37 ont-sql rehearsal: ok`.
+
+## Version 38: the write-set overlap reads drafts and names the states
+Version 37 remains pinned at
+`b6e061d19ff5a212a47d3ed93bd28ebdd5bb8013:ontology/work.schema.json`,
+sha256 `4ff39643b12b66515e83148a29e43a1d0d5e3ad349bca1920c91c437569a33ea`.
+Version 38 lets `sql_write_set_overlap` see a unit still in `draft`. Why: two units of different intents that were
+meant to change the same file, one of them a draft after an amend and the other running, read `[]` in
+`ap status --sql-brief` because the function read only `ready`, `running`, `accepted` and `stopped` units, so a Lead had
+no row to order the pair by `depends_on`. Every value type, link type, view, source, grant, every other function,
+object type and action type, criterion and rule reads as on version 37 in canonical JSON; only `version` (`38`) and
+the function `sql_write_set_overlap` differ.
+
+1. **`sql_write_set_overlap()`** keeps no parameter. It reads units in the states `draft`, `ready`, `running`,
+   `accepted` and `stopped`; a unit with an empty write set joins no pattern and so is in no row. Its row gains two
+   strings, `state` and `other_state`, the states of `unit` and `other_unit` (the unit with the smaller key is `unit`),
+   so a Lead reads which of the pair is in flight. Pairs within one intent stay out, as does a pair of another
+   repository. The function returns at most 50 rows, ordered by `unit`, `other_unit` and `pattern`; rows past 50 are not
+   returned (`ap status --sql-brief` keeps the first pattern of each pair among them, `specs/ap/status.md` R58).
+
+### What the store does not check
+- That a pair is ordered: no action refuses `ready_unit` for a row of this function; the Lead orders the pair by
+  `depends_on`.
+
+### The migration and the rehearsal
+Migration: none (`ont schema plan` from version 37 is non-breaking; its one entry is
+`/functions/sql_write_set_overlap`). `ontology/migrate` knows version 38 with an empty step (`HIGHEST = 38`,
+`38: empty_step`), so delivery migrating from 37 to 38 answers ok with zero carried rows, changes no existing object's
+values, and `38 39` exits 2 (`unknown_pair`).
+`ontology/rehearsal.sh` installs `work@38` and holds, against the real engine: two drafts of different intents that
+share a pattern give a row whose `state` and `other_state` are `draft`, a third draft of the first intent gives no row
+with its own intent's draft, and after one of the pair is made `ready` its row names `ready` and `draft`. The last line
+of standard output of the rehearsal is `v38 ont-sql rehearsal: ok`.
