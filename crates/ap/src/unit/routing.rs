@@ -5,6 +5,7 @@
 //! pass would start a stage: `tier_not_in_order`, `tier_below_map`, `tier_over_bar` and
 //! `verifier_same_family`.
 use crate::host::{Failure, System, fail};
+use crate::status::quota;
 use crate::store::{self, work::values};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -282,10 +283,17 @@ pub fn effort(r: &Routing, u: &Value) -> Result<(), Failure> {
 
 /// The tests of a unit's tiers (R3 to R5): the implementer's effort first, then for a checked unit the three tests,
 /// the implementer's before the verifier's: the first refusal, or Ok for a unit that passes. `live` are the live
-/// bars.
+/// bars. The family test here admits nothing; `check_unit` and the dispatch pass run it with R5's admission and
+/// then [`map_tests`].
 pub fn judge(r: &Routing, live: &BTreeSet<String>, u: &Value) -> Result<(), Failure> {
     effort(r, u)?;
-    family(r, u)?;
+    family(r, u, |_| false)?;
+    map_tests(r, live, u)
+}
+
+/// The three tests of R5 over a checked unit (`tier_not_in_order`, `tier_below_map`, `tier_over_bar`), the
+/// implementer's before the verifier's; Ok for a unit that is not checked.
+pub fn map_tests(r: &Routing, live: &BTreeSet<String>, u: &Value) -> Result<(), Failure> {
     if !checked(u) {
         return Ok(());
     }
@@ -337,17 +345,37 @@ pub fn judge(r: &Routing, live: &BTreeSet<String>, u: &Value) -> Result<(), Fail
 }
 
 /// The family test of R5, right after the effort test and for every unit with both runtimes, a kind or none: with
-/// `cross_family`, a verifier whose runtime is its implementer's is `verifier_same_family`.
-pub fn family(r: &Routing, u: &Value) -> Result<(), Failure> {
+/// `cross_family`, a verifier whose runtime is its implementer's is `verifier_same_family`, unless `admit` answers
+/// true for the family of the implementer's model (every other family short, `specs/ap/policy.md` R22). `admit` is
+/// called only in that same-runtime case; a model without a family (`crate::review::family_of`) is not admitted.
+pub fn family(r: &Routing, u: &Value, admit: impl FnOnce(&str) -> bool) -> Result<(), Failure> {
     let runtime = |field: &str| u[field]["runtime"].as_str();
     match (runtime("implementer"), runtime("verifier")) {
-        (Some(i), Some(v)) if r.cross_family && i == v => Err(fail(
-            "verifier_same_family",
-            "verifier",
-            json!({"implementer": i}),
-        )),
+        (Some(i), Some(v)) if r.cross_family && i == v => {
+            let family = u["implementer"]["model"]
+                .as_str()
+                .and_then(crate::review::family_of);
+            if family.is_some_and(admit) {
+                return Ok(());
+            }
+            Err(fail(
+                "verifier_same_family",
+                "verifier",
+                json!({"implementer": i}),
+            ))
+        }
         _ => Ok(()),
     }
+}
+
+/// The admission of R5's family test for `family`: false without a valid, present `quota_routing` (no probe);
+/// else whether every other family is short on one snapshot of `ap status --quota` (`specs/ap/policy.md` R22).
+pub fn admitted(s: &mut impl System, policy: &Value, store: Option<&str>, family: &str) -> bool {
+    if !matches!(quota::config(policy), Ok(Some(_))) {
+        return false;
+    }
+    let snapshot = quota::report_with_store(s, policy, store);
+    quota::others_short(policy, &snapshot, family)
 }
 
 /// Whether the policy's `routing.cross_family` is `true` (R1): a look then never runs on the runtime of the work
@@ -377,14 +405,17 @@ pub fn wait_text(f: &Failure) -> String {
 /// every unit with an implementer tier, then one search of the findings and the three tests over the unit `u` as the
 /// op leaves it; nothing without the member, and no search for a unit without a kind and both tiers.
 pub fn check_unit(s: &mut impl System, store: Option<&str>, u: &Value) -> Result<(), Failure> {
-    let Some(r) = of_host(s)? else {
+    let Some(policy) = crate::work::policy(s)? else {
+        return Ok(());
+    };
+    let Some(r) = routing(&policy)? else {
         return Ok(());
     };
     effort(&r, u)?;
-    family(&r, u)?;
+    family(&r, u, |f| admitted(s, &policy, store, f))?;
     if !checked(u) {
         return Ok(());
     }
     let live = live_bars(s, store)?;
-    judge(&r, &live, u)
+    map_tests(&r, &live, u)
 }

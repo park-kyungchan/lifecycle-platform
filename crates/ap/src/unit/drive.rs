@@ -10,7 +10,7 @@ use super::render::{self, Role};
 use super::scan;
 use crate::host::{Failure, Host, System, args, digest, error, fail, new_session_id};
 use crate::review::{self, DIFF_OPTIONS, GIT_SAFE};
-use crate::status::quota::{self, SelectedRoute, select_live_route};
+use crate::status::quota::{self, Avoid, SelectedRoute, select_judged_route};
 use crate::store::work::{self, Action, Id, ObjectType, actions, objects, properties, values};
 use crate::store::{self, Actor, Applied, at};
 use serde_json::{Map, Value, json};
@@ -1144,7 +1144,25 @@ impl Tier {
         implementer_kind: Option<&str>,
         avoid: &[String],
     ) -> Result<Value, Failure> {
-        let selected = select_live_route(
+        let avoid = Avoid {
+            runtimes: avoid,
+            family: None,
+        };
+        self.judged(s, policy, store, role, implementer_kind, &avoid)
+            .map(|(req, _)| req)
+    }
+    /// [`Tier::live`] for a look that knows the family of the work it judges: the request members, and whether a
+    /// look on that family was admitted (`quota::select_judged_route`, `specs/ap/policy.md` R22).
+    fn judged(
+        &self,
+        s: &mut impl System,
+        policy: &Value,
+        store: Option<&str>,
+        role: &str,
+        implementer_kind: Option<&str>,
+        avoid: &Avoid<'_>,
+    ) -> Result<(Value, Option<bool>), Failure> {
+        let live = select_judged_route(
             s,
             policy,
             store,
@@ -1154,6 +1172,7 @@ impl Tier {
             None,
             avoid,
         )?;
+        let selected = live.route;
         // Claude stages can resume on another account. AGY and Codex use one account per stage.
         let claude = selected.runtime == "claude";
         let mode = if claude { "auto" } else { "bypassPermissions" };
@@ -1170,7 +1189,7 @@ impl Tier {
         if selected.accounts.len() > 1 && claude {
             req["next_accounts"] = json!(selected.accounts[1..]);
         }
-        Ok(req)
+        Ok((req, live.same_family))
     }
 }
 /// The policy file as one JSON object, or null.
@@ -2810,9 +2829,49 @@ impl Run {
                 }
             }
         }
-        let tier = self
-            .verifier
-            .live(s, &self.policy, self.store(), "reviewer", None, &avoid)?;
+        // The work judged is of the family of the last author stage as it ran, with a run object (R55).
+        let (author_run, author_word) = self
+            .authors()
+            .into_iter()
+            .rev()
+            .find_map(|a| {
+                let key = a.rec["run_object"]["key"]
+                    .as_str()
+                    .filter(|k| !k.is_empty())?;
+                let family = a.rec["model"].as_str().and_then(crate::review::family_of);
+                Some((Some(Id::new(key)), family))
+            })
+            .unwrap_or((None, None));
+        let author_family = author_word.and_then(values::ModelFamily::parse);
+        let cross = self
+            .policy
+            .pointer("/routing/cross_family")
+            .and_then(Value::as_bool);
+        // With `cross_family` true, the avoided runtimes are lifted while every other family is short
+        // (`specs/ap/policy.md` R22).
+        let judged = Avoid {
+            runtimes: &avoid,
+            family: author_word.filter(|_| cross == Some(true)),
+        };
+        let (tier, same_family) =
+            self.verifier
+                .judged(s, &self.policy, self.store(), "reviewer", None, &judged)?;
+        // A look on the author's family records its admission at its start (R19): with `cross_family` true only
+        // when every other family is short (else the unit stops before the stage, no look is spent on a review
+        // the merge would refuse), with `cross_family` false always; without the member nothing is recorded.
+        let look_family = tier["model"].as_str().and_then(crate::review::family_of);
+        let on_author_family = look_family.is_some() && look_family == author_word;
+        let same_family_admitted = match cross {
+            Some(true) if on_author_family => {
+                if same_family != Some(true) {
+                    let detail = json!({"family": author_word, "runtime": tier["runtime"]});
+                    return stop("verifier_same_family", detail);
+                }
+                Some(true)
+            }
+            Some(false) if on_author_family => Some(true),
+            _ => None,
+        };
         let resumed = self.second_look(v, head, &tier);
         let n = self.next();
         // The description as the run read it with the host's login, before the round (R19).
@@ -2843,21 +2902,6 @@ impl Run {
         let model = word("model")?;
         let runtime = runtime_of(&tier).map(str::to_owned);
         let family = crate::review::family_of(&model).and_then(values::ModelFamily::parse);
-        let (author_run, author_family) = self
-            .authors()
-            .into_iter()
-            .rev()
-            .find_map(|a| {
-                let key = a.rec["run_object"]["key"]
-                    .as_str()
-                    .filter(|k| !k.is_empty())?;
-                let family = a.rec["model"]
-                    .as_str()
-                    .and_then(crate::review::family_of)
-                    .and_then(values::ModelFamily::parse);
-                Some((Some(Id::new(key)), family))
-            })
-            .unwrap_or((None, None));
         let action = actions::StartUnitReview {
             author_family,
             author_run,
@@ -2874,6 +2918,7 @@ impl Run {
             repository: Some(self.repo.clone()),
             round: Some(store::integer(v.rounds() + 1, name)?),
             runtime,
+            same_family_admitted,
             unit: Some(Id::new(&self.key)),
         };
         let rid = self.rid();
@@ -3107,6 +3152,8 @@ impl Run {
             return Ok(None);
         };
         let (from, started) = (from.clone(), r["started_at"].as_str().unwrap_or_default());
+        // The admission of a same-family look is carried with it, and only when the review holds it (R37).
+        let admitted = (r["same_family_admitted"] == true).then_some(true);
         let Some(judged) = r["head"].as_str().filter(|h| hex40(h) && *h != head) else {
             return Ok(None);
         };
@@ -3149,6 +3196,7 @@ impl Run {
         let action = actions::CarryReview {
             head: values::CommitOrDigest(head.to_owned()),
             review: Id::new(&from),
+            same_family_admitted: admitted,
             unit: Id::new(&self.key),
         };
         let applied = match self.apply(s, &action) {

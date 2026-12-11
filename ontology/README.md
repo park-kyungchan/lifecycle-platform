@@ -2713,3 +2713,53 @@ five copied fields on `ont get`, confirms `request_merge` succeeds with the carr
 `review_not_accepting` and `review_same_family`), and verifies that omitting any one of the five fields on the source
 review refuses `carry_review` with `rule_value_unavailable`. The last line of standard output of the rehearsal is
 `v36 ont-sql rehearsal: ok`.
+
+## Version 37: a same-family review admitted by the policy
+Version 36 remains pinned at
+`95242163941505701dd04a2495d47f64a16cd7bf:ontology/work.schema.json`,
+sha256 `d4dfa86b3d957942976a5f4d6092fcb8f5b24b1f70471bd2063f93b89df4b6fd`.
+Version 37 admits a review on the judged work's own model family when the policy admitted it at the start of the
+look. Why: the user's word of 2026-12-11 (request `act-rq-9fe96dbbf330b4caa049c653eba752d7`) that a same-family review
+is allowed while every other family reads under `quota_routing.min_remaining_percent`. The admission is decided once,
+at the start of the look, and recorded on the review, so that a merge reads a fact of the review and not the quota of
+its own moment (a quota reset between the look and the merge does not refuse a review admitted before it). Every
+value type, link type, view, source, function, grant, every other object type and action type, and every other
+criterion and rule reads as on version 36 in canonical JSON.
+
+1. **`review.same_family_admitted`** (`boolean`, optional): the look ran on the judged work's own model family because,
+   at its start, the policy admitted it (`routing.cross_family` false, or every other family under
+   `quota_routing.min_remaining_percent`).
+2. **`start_unit_review`**: the optional parameter `same_family_admitted` (`boolean`), set on the review as given and
+   left unset when absent. `ap unit run` passes it for a unit's verifier look on the author's family
+   (`specs/ap/unit-run.md` R19); a page look and `ap review start` pass nothing.
+3. **`carry_review`**: the same optional parameter, set on the carried review as given (a rule value
+   `$review.same_family_admitted` would refuse `rule_value_unavailable` for every review without it), guarded by the
+   new criterion `carried_admission_not_on_review`, which refuses the parameter `true` unless the carried review holds
+   it `true`. `ap unit run`'s carry (`specs/ap/unit-run.md` R37) passes `true` exactly when the carried review holds
+   `true`, and nothing otherwise.
+4. **`request_merge`**: the criterion `review_same_family` keeps its code, its message and its guard (`$review` exists,
+   `family` and `author_family` present) and passes when the two families differ or the review holds
+   `same_family_admitted` `true`. Its kept message reads "recorded and differ"; it is shown only on a refusal, where it
+   still names what a review without the record needs. `request_merge` gains no parameter, `merge` no property.
+
+### What the store does not check
+- That the policy did admit the look: `same_family_admitted` is the caller's record (`ap unit run` reads the policy and
+  the quota snapshot at the start of the look, `specs/ap/policy.md` R22). How `family` and `author_family` are recorded
+  is unchanged.
+- How to restore version 36's behaviour without a schema change: `ap` passes nothing, and every review then reads as
+  on version 36.
+
+### The migration and the rehearsal
+Migration: none (`ont schema plan` from version 36 is non-breaking; its entries are `/action_types/carry_review`,
+`/action_types/request_merge`, `/action_types/start_unit_review` and the added
+`/object_types/review/properties/same_family_admitted`). `ontology/migrate` knows version 37 with an empty step
+(`HIGHEST = 37`, `37: empty_step`), so delivery migrating from 36 to 37 answers ok with zero carried rows, changes no
+existing object's values, and `37 38` exits 2 (`unknown_pair`).
+`ontology/rehearsal.sh` installs `work@37` and holds, against the real engine: a same-family review without the
+record, or with it `false`, is refused `review_same_family` by `request_merge`, and with it `true` is applied; a
+cross-family review is applied with the record absent, `false` or `true`; a review whose `family` or `author_family`
+is missing is refused `review_same_family` whatever the record; `carry_review` without the parameter is applied as on
+version 36 (and the carried review then lacks the record); `carry_review` with the parameter `true` of a review
+without it, or with it `false`, is refused `carried_admission_not_on_review`; with the parameter `true` of a review
+that holds it `true` it is applied and the carried review passes `request_merge`. The last line of standard output of
+the rehearsal is `v37 ont-sql rehearsal: ok`.

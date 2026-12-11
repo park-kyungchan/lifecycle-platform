@@ -4,7 +4,7 @@
 use super::object::{self, clone_of};
 use super::render::{self, Role};
 use crate::host::{Failure, Host, System, digest, error, fail};
-use crate::status::quota::{self, SelectedRoute, select_live_route};
+use crate::status::quota::{self, SelectedRoute, select_judged_route};
 use crate::store::work::{self, Id, actions, objects, properties, values};
 use crate::store::{self, Actor, Found, at, bad, only, shaped, sized};
 use serde_json::{Map, Value, json};
@@ -725,7 +725,7 @@ fn reviewer_stage(
     reviewer: &Map<String, Value>,
     resumed_rec: Option<&Value>,
     allowed_models: Option<&[Value]>,
-    avoid: &[String],
+    avoid: &quota::Avoid<'_>,
 ) -> Result<Map<String, Value>, Failure> {
     // The look's runtime is settled before any default is read (R4, R8): the resumed record's, else
     // the request's, else the policy's, else Claude. A default bound to a runtime (the model, the
@@ -813,7 +813,7 @@ fn reviewer_stage(
             effort,
             accounts: static_accounts,
         };
-        let selected = select_live_route(
+        let selected = select_judged_route(
             s,
             policy,
             store,
@@ -822,7 +822,8 @@ fn reviewer_stage(
             None,
             allowed_models,
             avoid,
-        )?;
+        )?
+        .route;
         apply_route(&mut stage, &requested, &selected);
     }
     Ok(stage)
@@ -892,7 +893,16 @@ fn look_at(
         .map(Vec::as_slice);
     let found = |k: &str| list.iter().find(|(key, _)| key == k).map(|(_, v)| v);
     let text_of = |v: &Value, k: &str| v[k].as_str().filter(|t| !t.is_empty()).map(str::to_owned);
-    let avoid = writer_runtimes(&policy, look);
+    // With `cross_family` true a page look avoids its writers' runtimes, lifted while every family other than the
+    // last writer stage's is short (`specs/ap/policy.md` R22); a page look records no admission.
+    let runtimes = writer_runtimes(&policy, look);
+    let writer_family = writer_author(&policy, look)
+        .and_then(|(_, family)| family)
+        .filter(|_| !runtimes.is_empty());
+    let avoid = quota::Avoid {
+        runtimes: &runtimes,
+        family: writer_family.as_ref().map(values::ModelFamily::as_str),
+    };
     let mut fresh_stage = None;
     let chosen;
     let (resume, earlier_keys) = match new.history {
@@ -1130,6 +1140,8 @@ fn look_at(
             <actions::StartUnitReview as work::Action>::NAME,
         )?),
         runtime,
+        // A page look records no admission (`specs/ap/unit-run.md` R19 is a unit's verifier look).
+        same_family_admitted: None,
         unit: look.page.then(|| Id::new(look.key)),
     };
     let rid = format!("{}-start", look.rid);

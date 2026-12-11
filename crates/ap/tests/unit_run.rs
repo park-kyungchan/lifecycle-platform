@@ -1368,6 +1368,10 @@ impl F {
                 if r["head"] == p["head"] {
                     failed.push("head_unchanged");
                 }
+                // work@37: the parameter true only when the carried review holds it true.
+                if p["same_family_admitted"] == true && r["same_family_admitted"] != true {
+                    failed.push("carried_admission_not_on_review");
+                }
                 let key = Self::made_key(
                     body["agent"].as_str().unwrap(),
                     body["request_id"].as_str().unwrap(),
@@ -1405,6 +1409,9 @@ impl F {
                         "verdict": "accept", "started_at": now, "closed_at": now, "carried_from": p["review"]});
                     for m in copied {
                         c[m] = r[m].clone();
+                    }
+                    if let Some(admitted) = p.get("same_family_admitted") {
+                        c["same_family_admitted"] = admitted.clone();
                     }
                     self.put("review", &key, c);
                 }
@@ -9631,4 +9638,140 @@ fn r17_fixer_push_keeps_pr_draft_and_ready_mark_runs_once_after_accept() {
         "ready must run after verifier accept and before accept_unit ({closed_accept} < {ready_call} < {accepted_call})"
     );
     assert!(!f.pr_draft);
+}
+
+/// The default policy's accounts, with `extra` over them.
+fn accounts_with(f: &F, extra: Value) -> Value {
+    let mut a = json!({"claude/implementer": [f.p("a1")], "claude/fixer": [f.p("a1"), f.p("a3")],
+        "claude/reviewer": [f.p("a2")], "claude": [f.p("a3")]});
+    for (k, v) in extra.as_object().unwrap() {
+        a[k] = v.clone();
+    }
+    a
+}
+/// A policy with `routing.cross_family` true and a `quota_routing` whose other family (`gpt-5`, run on Claude) is
+/// read on the verifier's account `a2`, observed at `used` of its five-hour window.
+fn admission_fixture(f: &mut F, used: f64) {
+    f.policy(json!({
+        "models": {"allowed": ["opus", "sonnet", "gpt-5"], "never": []},
+        "accounts": accounts_with(f, json!({})),
+        "routing": {"cross_family": true},
+        "quota_routing": {"min_remaining_percent": 15, "tiers": {"large": [
+            {"runtime": "claude", "model": "opus", "effort": "high"},
+            {"runtime": "claude", "model": "gpt-5", "effort": "high"}
+        ]}}
+    }));
+    let at = now();
+    f.put(
+        "run",
+        "quota-a2",
+        json!({"runtime": "claude", "account": "a2", "started_at": at, "ended_at": at,
+            "limit": json!({"window": "five_hour", "utilization": used}).to_string()}),
+    );
+}
+
+// spec: specs/ap/unit-run.md#R19
+#[test]
+fn r19_the_default_policy_records_no_admission_and_stops_nothing_new() {
+    // policy {} with Claude Opus on both sides: as on the base.
+    let mut f = F::new();
+    f.steps(&["implement", "accept"]);
+    let (a, status) = f.ok();
+    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
+    let start = f.bodies("start_unit_review");
+    assert_eq!(start.len(), 1);
+    let p = &start[0]["parameters"];
+    assert_eq!(
+        (&p["family"], &p["author_family"]),
+        (&json!("anthropic"), &json!("anthropic"))
+    );
+    assert!(p.get("same_family_admitted").is_none(), "{p}");
+}
+
+// spec: specs/ap/unit-run.md#R19
+// spec: specs/ap/policy.md#R22
+#[test]
+fn r19_a_same_family_look_under_cross_family_records_its_admission_or_stops_before_the_stage() {
+    // Every other family under 15 per cent (the account at 5): the look runs, admitted, and records it.
+    let mut f = F::new();
+    admission_fixture(&mut f, 0.95);
+    f.steps(&["implement", "accept"]);
+    let (a, status) = f.ok();
+    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
+    let start = f.bodies("start_unit_review");
+    assert_eq!(start.len(), 1);
+    let p = &start[0]["parameters"];
+    assert_eq!(p["family"], "anthropic");
+    assert_eq!(p["author_family"], "anthropic");
+    assert_eq!(p["same_family_admitted"], true, "{p}");
+    assert_eq!(f.packets()[0].1["same_family_admitted"], true);
+    // The other family at 50 per cent: not admitted, the unit stops before the stage, no look is spent.
+    let mut f = F::new();
+    admission_fixture(&mut f, 0.5);
+    f.steps(&["implement", "accept"]);
+    let a = f.stopped("verifier_same_family");
+    assert!(f.bodies("start_unit_review").is_empty(), "{a}");
+    assert_eq!(f.launches, 1, "{a}");
+}
+
+// spec: specs/ap/unit-run.md#R19
+#[test]
+fn r19_cross_family_false_records_a_same_family_look_and_a_cross_family_look_records_nothing() {
+    let mut f = F::new();
+    f.policy(json!({"routing": {"cross_family": false}}));
+    f.steps(&["implement", "accept"]);
+    let (a, _) = f.ok();
+    assert_eq!(a["state"], "merged", "{a}");
+    let start = f.bodies("start_unit_review");
+    assert_eq!(start[0]["parameters"]["same_family_admitted"], true);
+    // A look on another family passes no member, under cross_family false or true.
+    for cross in [false, true] {
+        let mut f = F::new();
+        f.policy(
+            json!({"models": {"allowed": ["opus", "gpt-5"], "never": []},
+            "routing": {"cross_family": cross}}),
+        );
+        f.set_unit(json!({"verifier": {"runtime": "claude", "model": "gpt-5", "effort": "xhigh"}}));
+        f.steps(&["implement", "accept"]);
+        let (a, _) = f.ok();
+        assert_eq!(a["state"], "merged", "{cross}: {a}");
+        let start = f.bodies("start_unit_review");
+        assert_eq!(start[0]["parameters"]["family"], "openai");
+        assert!(
+            start[0]["parameters"].get("same_family_admitted").is_none(),
+            "{cross}: {start:?}"
+        );
+    }
+}
+
+// spec: specs/ap/unit-run.md#R37
+// spec: specs/ap/merge.md#R2
+#[test]
+fn r37_a_carry_passes_the_admission_exactly_when_the_carried_review_holds_it() {
+    // An admitted same-family review (cross_family false): the carry passes the parameter true, and the carried
+    // review holds it.
+    let mut f = F::new();
+    f.policy(json!({"routing": {"cross_family": false}}));
+    f.train_queue = vec!["conflict", "ok"];
+    f.steps(&["implement", "acceptoutside"]);
+    let (a, _) = f.ok();
+    assert_eq!(a["state"], "merged", "{a}");
+    let carried = f.bodies("carry_review");
+    assert_eq!(carried.len(), 1);
+    assert_eq!(carried[0]["parameters"]["same_family_admitted"], true);
+    let packets = f.packets();
+    assert_eq!(packets[1].1["same_family_admitted"], true);
+    // A review without the record (policy {}): the carry passes nothing, as on the base.
+    let mut f = F::new();
+    f.train_queue = vec!["conflict", "ok"];
+    f.steps(&["implement", "acceptoutside"]);
+    let (a, _) = f.ok();
+    assert_eq!(a["state"], "merged", "{a}");
+    let carried = f.bodies("carry_review");
+    assert_eq!(carried.len(), 1);
+    assert!(
+        carried[0]["parameters"]
+            .get("same_family_admitted")
+            .is_none()
+    );
 }

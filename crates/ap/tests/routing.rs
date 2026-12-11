@@ -184,6 +184,11 @@ impl Fake {
                             .as_array()
                             .unwrap()
                             .contains(&f[i[0].as_str().unwrap()]),
+                        // The Claude quota read of `ap status --quota` (`specs/ap/status.md` R55).
+                        _ if c.get("ge").is_some() => {
+                            let g = &c["ge"];
+                            f[g[0].as_str().unwrap()].as_str() >= g[1].as_str()
+                        }
                         _ => panic!("filter {c}"),
                     })
             })
@@ -451,7 +456,8 @@ fn cross_family_refuses_a_verifier_on_its_implementers_runtime() {
     let parsed = ap::unit::routing::routing(&json!({"routing": routing.clone()}))
         .unwrap()
         .unwrap();
-    let refused = ap::unit::routing::family(&parsed, &unit("u-wait", "", OPUS, OPUS)).unwrap_err();
+    let refused =
+        ap::unit::routing::family(&parsed, &unit("u-wait", "", OPUS, OPUS), |_| false).unwrap_err();
     assert_eq!(
         ap::unit::routing::wait_text(&refused),
         "verifier same family"
@@ -461,6 +467,115 @@ fn cross_family_refuses_a_verifier_on_its_implementers_runtime() {
     f.policy(routing);
     let e = op(&mut f, &["add"], unit("u-bad", "schema", OPUS, OPUS)).unwrap_err();
     assert_eq!(e.code, "policy_invalid");
+}
+
+// spec: specs/ap/routing.md#R5
+// spec: specs/ap/policy.md#R22
+#[test]
+fn the_family_test_admits_a_same_runtime_pair_only_when_the_admission_answers_true() {
+    let mut routing = map();
+    routing["cross_family"] = json!(true);
+    let parsed = routing::routing(&json!({ "routing": routing }))
+        .unwrap()
+        .unwrap();
+    // A same-runtime unit: refused when the admission answers false, admitted when it answers true; the admission
+    // is asked for the family of the implementer's model.
+    let same = unit("u-same", "", OPUS, OPUS);
+    let e = routing::family(&parsed, &same, |_| false).unwrap_err();
+    assert_eq!(
+        (e.code, e.field.as_str(), e.detail),
+        (
+            "verifier_same_family",
+            "verifier",
+            json!({"implementer": "claude"})
+        )
+    );
+    let mut asked = vec![];
+    routing::family(&parsed, &same, |f| {
+        asked.push(f.to_owned());
+        true
+    })
+    .unwrap();
+    assert_eq!(asked, ["anthropic"]);
+    // A unit of two runtimes never asks.
+    let mut other = unit("u-other", "", OPUS, OPUS);
+    other["verifier"] = json!({"runtime": "agy", "model": "gemini-4-neon-high", "effort": "high"});
+    routing::family(&parsed, &other, |_| {
+        panic!("asked for a unit of two runtimes")
+    })
+    .unwrap();
+    // A model without a family is not admitted, and the admission is not asked.
+    let unnamed = unit("u-unnamed", "", "invented-model", "invented-model");
+    let e = routing::family(&parsed, &unnamed, |_| panic!("asked without a family")).unwrap_err();
+    assert_eq!(e.code, "verifier_same_family");
+    // Without cross_family nothing is asked.
+    let parsed = routing::routing(&json!({ "routing": map() }))
+        .unwrap()
+        .unwrap();
+    routing::family(&parsed, &same, |_| panic!("asked without cross_family")).unwrap();
+}
+
+/// A policy of the tests with `cross_family` true and, when `quota` is set, a `quota_routing` whose candidates are
+/// Claude's own (account `/scratch/a`) and one of another family (account `/scratch/o`, read as Claude's).
+fn admission_policy(f: &mut Fake, quota: bool) {
+    let mut routing = map();
+    routing["cross_family"] = json!(true);
+    let mut p = json!({"models": {"allowed": [HAIKU, SONNET, OPUS, "gpt-6.2-sol"], "never": []},
+        "accounts": {"claude": ["/scratch/a"], "claude/gpt-6.2-sol": ["/scratch/o"]},
+        "routing": routing});
+    if quota {
+        p["quota_routing"] = json!({"min_remaining_percent": 15, "tiers": {"large": [
+            {"runtime": "claude", "model": OPUS, "effort": "high"},
+            {"runtime": "claude", "model": "gpt-6.2-sol", "effort": "high"}]}});
+    }
+    f.raw_policy(p.to_string().as_bytes());
+}
+/// A Claude stage record of account `account` that observed `used` of its five-hour window.
+fn observed(f: &mut Fake, account: &str, used: f64) {
+    let at = "2026-11-23T00:10:00Z";
+    f.put(
+        "run",
+        &format!("quota-{account}"),
+        json!({"runtime": "claude", "account": account, "started_at": at, "ended_at": at,
+            "limit": json!({"window": "five_hour", "utilization": used}).to_string()}),
+    );
+}
+
+// spec: specs/ap/routing.md#R5
+// spec: specs/ap/policy.md#R22
+#[test]
+fn add_admits_a_same_runtime_verifier_while_every_other_family_is_short() {
+    let quota_reads = |f: &Fake| f.names().iter().filter(|n| *n == "search run").count();
+    // Without quota_routing: refused, and no quota snapshot is taken.
+    let mut f = Fake::new();
+    admission_policy(&mut f, false);
+    let e = op(&mut f, &["add"], unit("u-none", "schema", OPUS, OPUS)).unwrap_err();
+    assert_eq!(e.code, "verifier_same_family");
+    assert_eq!(quota_reads(&f), 0, "{:?}", f.names());
+    // The other family unmeasured: refused (it fails closed).
+    let mut f = Fake::new();
+    admission_policy(&mut f, true);
+    let e = op(&mut f, &["add"], unit("u-unmeasured", "schema", OPUS, OPUS)).unwrap_err();
+    assert_eq!(e.code, "verifier_same_family");
+    assert_eq!(quota_reads(&f), 1, "{:?}", f.names());
+    // The other family at 50 per cent: refused.
+    let mut f = Fake::new();
+    admission_policy(&mut f, true);
+    observed(&mut f, "o", 0.5);
+    let e = op(&mut f, &["add"], unit("u-enough", "schema", OPUS, OPUS)).unwrap_err();
+    assert_eq!(e.code, "verifier_same_family");
+    // The other family at 5 per cent, under the minimum of 15: admitted.
+    let mut f = Fake::new();
+    admission_policy(&mut f, true);
+    observed(&mut f, "o", 0.95);
+    let a = op(&mut f, &["add"], unit("u-short", "schema", OPUS, OPUS)).unwrap();
+    assert_eq!(a["state"], "draft");
+    // A unit of two runtimes takes no snapshot.
+    let before = quota_reads(&f);
+    let mut other = unit("u-two", "schema", OPUS, OPUS);
+    other["verifier"] = json!({"runtime": "agy", "model": "gemini-4-neon-high", "effort": "high"});
+    let _ = op(&mut f, &["add"], other);
+    assert_eq!(quota_reads(&f), before, "{:?}", f.names());
 }
 
 // spec: specs/ap/routing.md#R3

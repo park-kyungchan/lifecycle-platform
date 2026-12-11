@@ -451,6 +451,8 @@ pub fn execute(s: &mut impl System, store: Option<&str>) -> Result<Value, Box<Re
         delivery: None,
         routing,
         bars: None,
+        policy,
+        snapshot: None,
     };
     pass.run(s).map_err(|f| {
         Box::new(Refusal {
@@ -660,6 +662,10 @@ struct Pass {
     /// The policy's routing map, and the live bars read once by the first candidate it tests (R27).
     routing: Option<routing::Routing>,
     bars: Option<BTreeSet<String>>,
+    /// The policy as read, for R5's admission (`specs/ap/policy.md` R22).
+    policy: Value,
+    /// The one quota snapshot of the pass, taken by the first candidate whose admission is asked (R27).
+    snapshot: Option<Value>,
 }
 /// A candidate's end in this pass.
 enum End {
@@ -1111,7 +1117,19 @@ impl Pass {
         let Some(r) = self.routing.clone() else {
             return Ok(None);
         };
-        if let Err(e) = routing::effort(&r, f).and_then(|()| routing::family(&r, f)) {
+        // R5's admission of a same-runtime pair reads one quota snapshot a pass, and only with a valid
+        // `quota_routing` (`specs/ap/policy.md` R22).
+        let (policy, store) = (&self.policy, self.store.as_deref());
+        let snapshot = &mut self.snapshot;
+        let admit = |family: &str| {
+            if !matches!(status::quota::config(policy), Ok(Some(_))) {
+                return false;
+            }
+            let snapshot =
+                snapshot.get_or_insert_with(|| status::quota::report_with_store(s, policy, store));
+            status::quota::others_short(policy, snapshot, family)
+        };
+        if let Err(e) = routing::effort(&r, f).and_then(|()| routing::family(&r, f, admit)) {
             return Ok(Some(routing::wait_text(&e)));
         }
         if !routing::checked(f) {
@@ -1122,7 +1140,7 @@ impl Pass {
             self.bars = Some(routing::live_bars(s, r.as_deref())?);
         }
         let live = self.bars.clone().unwrap_or_default();
-        Ok(routing::judge(&r, &live, f)
+        Ok(routing::map_tests(&r, &live, f)
             .err()
             .map(|e| routing::wait_text(&e)))
     }
