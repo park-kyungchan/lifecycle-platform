@@ -3317,6 +3317,44 @@ fn r11_a_worker_that_opens_no_pull_request_and_a_dirty_worktree() {
     assert_eq!(g.launches, 1);
 }
 
+// spec: specs/ap/unit-run.md#R58
+// spec: specs/ap/unit-run.md#R11
+#[test]
+fn r58_an_implementer_that_cannot_hold_its_page_stops_page_cannot_hold() {
+    // A fresh implementer whose answer's first line names the point.
+    let mut f = F::new();
+    let point = format!("the rule \"R9\" cannot hold: {}", "Ä".repeat(130));
+    assert!(point.len() <= 300);
+    let answer = format!("Stop: page_cannot_hold: {point}\r\nThe reason, at length.\n");
+    std::fs::write(f.t.join("bin/nopr-answer"), &answer).unwrap();
+    f.steps(&["nopr", "nopr"]);
+    let a = f.stopped("page_cannot_hold");
+    let detail: Value = serde_json::from_str(a["stop_detail"].as_str().unwrap()).unwrap();
+    assert_eq!(detail, json!({"point": point}), "{a}");
+    assert_eq!(f.unit()["stop_cause"], "page_cannot_hold");
+    assert_eq!(f.unit()["stop_detail"], a["stop_detail"]);
+    // The resumed implementer stops so too.
+    let a = f.stopped("page_cannot_hold");
+    assert_eq!(a["stop_detail"], detail.to_string(), "{a}");
+    assert_eq!(f.launches, 2);
+    // Any other answer is `no_pull_request` with the detail of R11: an empty point, a point of 301
+    // bytes, a point with a control character, the line not first, another prefix.
+    for answer in [
+        "Stop: page_cannot_hold: \nmore".to_owned(),
+        format!("Stop: page_cannot_hold: {}", "x".repeat(301)),
+        "Stop: page_cannot_hold: a\ttab".to_owned(),
+        "Done.\nStop: page_cannot_hold: the point".to_owned(),
+        "stop: page_cannot_hold: the point".to_owned(),
+    ] {
+        let mut f = F::new();
+        std::fs::write(f.t.join("bin/nopr-answer"), &answer).unwrap();
+        f.steps(&["nopr"]);
+        let a = f.stopped("no_pull_request");
+        let detail = a["stop_detail"].as_str().unwrap();
+        assert!(detail.starts_with("ok: "), "{detail}");
+    }
+}
+
 // spec: specs/ap/unit-run.md#R12
 // spec: specs/ap/unit-run.md#R21
 #[test]

@@ -741,6 +741,16 @@ fn cited_detail(entries: &[String]) -> String {
         kept -= 1;
     }
 }
+/// The point of an implementer's answer whose first line is `Stop: page_cannot_hold: <point>`, the point
+/// 1 to 300 bytes of one line (R58); the line ends at the first line feed, a carriage return before it
+/// dropped, and a point holding a control character is no line of text, so that `{"point"}` stays whole
+/// within the 1,000 bytes of R22. Any other answer has none.
+fn page_cannot_hold(answer: &[u8]) -> Option<&str> {
+    let line = answer.split(|b| *b == b'\n').next().unwrap_or_default();
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let point = std::str::from_utf8(line.strip_prefix(b"Stop: page_cannot_hold: ")?).ok()?;
+    ((1..=300).contains(&point.len()) && !point.chars().any(char::is_control)).then_some(point)
+}
 /// The first `max` bytes of `t`, cut back to a character boundary.
 fn cut(t: &str, max: usize) -> String {
     let mut end = t.len().min(max);
@@ -2609,7 +2619,8 @@ impl Run {
             false => unreadable("form"),
         }
     }
-    /// No pull request: the implementer, fresh or resumed (R11).
+    /// No pull request: the implementer, fresh or resumed (R11), stopped `page_cannot_hold` by the first
+    /// line of its answer (R58).
     fn implement(&mut self, s: &mut impl System, t: &Tree) -> Step {
         let authors = self.authors();
         let named = |a: &&Author| a.role == "implementer" && session(&a.rec).is_some();
@@ -2625,7 +2636,10 @@ impl Run {
         let (rec, out) = self.author(s, "implementer", from, (&page, frame), &[])?;
         self.wait(s)?;
         match self.list(s)? {
-            None => stop("no_pull_request", Self::answered(&out, &rec)),
+            None => match page_cannot_hold(&std::fs::read(&out).unwrap_or_default()) {
+                Some(point) => stop("page_cannot_hold", json!({"point": point})),
+                None => stop("no_pull_request", Self::answered(&out, &rec)),
+            },
             Some(_) => Ok(()),
         }
     }

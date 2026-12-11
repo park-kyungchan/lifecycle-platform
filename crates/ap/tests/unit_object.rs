@@ -2820,6 +2820,10 @@ fn r33_the_frames_and_the_change() {
     );
     assert!(verifier.ends_with(&change), "{verifier}");
     assert!(include_str!("../src/unit/frames/implementer.md").contains("page_cannot_hold"));
+    // The line of `specs/ap/unit-run.md` R58 that stops the run `page_cannot_hold`.
+    assert!(include_str!("../src/unit/frames/implementer.md").contains(
+        "write `Stop: page_cannot_hold: <point>` as the first line of your final message"
+    ));
     // The door's one command and the page's `## Use` in the frames of the stages: no function a
     // stage role's grant lacks, and no word that a check still reaches the local PC.
     let door = "- One command leaves your view through the stage's door: `ap check <worktree>`, which the door places by the host's policy.\n";

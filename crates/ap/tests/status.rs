@@ -4175,7 +4175,7 @@ fn r40_the_summary_holds_the_count_the_medians_and_the_share_of_first_accepts() 
     assert_eq!(
         v["summary"],
         json!({"count": 3, "median_minutes": 55, "median_rounds": 1, "median_repairs": 0,
-        "first_accept_share": 0.5})
+        "first_accept_share": 0.5, "stops_outside_diff_per_unit": 0.667, "page_stops": 0, "unscoped": 0})
     );
     // An even count: the mean of the two middle values, a half where they add to an odd number.
     let mut g = indicator_store();
@@ -4199,7 +4199,8 @@ fn r40_the_summary_holds_the_count_the_medians_and_the_share_of_first_accepts() 
     assert_eq!(
         v["summary"],
         json!({"count": 0, "median_minutes": null, "median_rounds": null,
-        "median_repairs": null, "first_accept_share": null})
+        "median_repairs": null, "first_accept_share": null, "stops_outside_diff_per_unit": null,
+        "page_stops": 0, "unscoped": 0})
     );
     // A third that is not a half rounds to three places.
     let mut h = indicator_store();
@@ -4224,17 +4225,165 @@ fn r41_the_text_is_one_line_for_each_row_and_the_summary() {
     let v = indicators_of(&mut f, Some("vps"));
     let text = text_of(&Call::Indicators(Some("vps".into())), &v);
     let lines = [
-        "u-a vps contract claude/m1/high 2026-11-17T09:00:00Z 2026-11-17T10:30:30Z 90 2 1 repair limit,failed_check fixer:5/6/7/8,implementer:11/20/-/44,verifier:-/-/-/-",
+        "u-a vps contract claude/m1/high 2026-11-17T09:00:00Z 2026-11-17T10:30:30Z 90 2 1 repair limit:platform,failed_check:platform fixer:5/6/7/8,implementer:11/20/-/44,verifier:-/-/-/-",
         "u-b vps plain - 2026-11-17T11:00:00Z 2026-11-17T11:20:59Z 20 1 0 accept none -",
         "u-e vps plain - - - - 0 0 - none - log_cut",
-        "summary 3 units median minutes 55 rounds 1 repairs 0 first accepted 0.5",
+        "summary 3 units median minutes 55 rounds 1 repairs 0 first accepted 0.5 outside_diff=0.667 page_stops=0 unscoped=0",
     ];
     assert_eq!(text, lines.join("\n") + "\n");
     let mut none = F::empty();
     let v = indicators_of(&mut none, None);
     assert_eq!(
         text_of(&Call::Indicators(None), &v),
-        "summary 0 units median minutes - rounds - repairs - first accepted -\n"
+        "summary 0 units median minutes - rounds - repairs - first accepted - outside_diff=- page_stops=0 unscoped=0\n"
+    );
+}
+
+// spec: specs/ap/status.md#R36
+// spec: specs/ap/status.md#R39
+// spec: specs/ap/status.md#R40
+// spec: specs/ap/status.md#R41
+// spec: specs/ap/unit-run.md#R56
+// spec: specs/ap/unit-run.md#R57
+// spec: specs/ap/unit-run.md#R58
+#[test]
+fn indicators_scope_each_stop_by_its_detail_or_the_table() {
+    let mut f = indicator_store();
+    // u-b's stops, in the order they were applied: the detail's top-level string `scope` first, else
+    // the table by the cause.
+    let stops = [
+        (
+            "check_failed",
+            json!({"head": "h", "scope": "flaky", "key": "k"}),
+            json!("flaky"),
+        ),
+        (
+            "check_failed",
+            json!({"head": "h", "scope": "platform"}),
+            json!("platform"),
+        ),
+        (
+            "check_failed",
+            json!({"head": "h", "scope": "diff", "rerun": {"exit": 1}}),
+            json!("diff"),
+        ),
+        (
+            "check_failed",
+            json!({"head": "h", "exit": 1}),
+            json!("diff"),
+        ),
+        ("check_failed", json!("ok: not an object"), json!("diff")),
+        ("check_failed", json!({"scope": 7}), json!("diff")),
+        (
+            "base_check_failed",
+            json!({"base": "b", "scope": "base"}),
+            json!("base"),
+        ),
+        ("base_check_failed", Value::Null, json!("base")),
+        (
+            "page_cannot_hold",
+            json!({"point": "the rule"}),
+            json!("page"),
+        ),
+        ("acceptance_not_runnable", Value::Null, json!("page")),
+        ("merge_conflict", Value::Null, json!("base")),
+        ("acceptance_failed", Value::Null, json!("diff")),
+        ("secret_in_diff", Value::Null, json!("diff")),
+        ("path_outside_write_set", Value::Null, json!("diff")),
+        ("protected_path_changed", Value::Null, json!("diff")),
+        ("repair_limit", Value::Null, json!("diff")),
+        ("unresolved_threads", Value::Null, json!("diff")),
+        ("lead_rejected", json!({"reason": "no"}), Value::Null),
+        ("no_pull_request", json!("ok: done"), json!("platform")),
+        (
+            "fetch_failed",
+            json!({"base": {"scope": "diff"}}),
+            json!("platform"),
+        ),
+        (
+            "stage_refused",
+            json!({"code": "c", "field": "f"}),
+            json!("platform"),
+        ),
+    ];
+    for (n, (cause, detail, _)) in stops.iter().enumerate() {
+        let mut more = json!({"cause": cause});
+        match detail {
+            Value::Null => {}
+            Value::String(t) => more["detail"] = json!(t),
+            d => more["detail"] = json!(d.to_string()),
+        }
+        log_row(
+            &mut f,
+            "stop_unit",
+            "u-b",
+            &format!("2026-11-17T11:{n:02}:30Z"),
+            more,
+        );
+    }
+    let v = indicators_of(&mut f, Some("vps"));
+    let (a, b, e) = (&v["units"][0], &v["units"][1], &v["units"][2]);
+    let causes: Vec<&str> = stops.iter().map(|s| s.0).collect();
+    let scopes: Vec<Value> = stops.iter().map(|s| s.2.clone()).collect();
+    assert_eq!(b["stops"], json!(causes));
+    assert_eq!(b["stop_scopes"], json!(scopes));
+    // The stops recorded before, with no scope in their detail, are scoped by the table.
+    assert_eq!(a["stop_scopes"], json!(["platform", "platform"]));
+    assert_eq!(e["stop_scopes"], json!([]), "no stop row is no stop");
+    // Outside the diff: u-a's 2, then u-b's 1 flaky and 1 platform of the detail, 3 base, 2 page and 3
+    // platform of the table (`lead_rejected` unscoped), over 3 units: 12/3.
+    let summary = &v["summary"];
+    assert_eq!(summary["stops_outside_diff_per_unit"], 4.0);
+    assert_eq!(
+        (summary["page_stops"].clone(), summary["unscoped"].clone()),
+        (json!(2), json!(1))
+    );
+    let text = text_of(&Call::Indicators(Some("vps".into())), &v);
+    let line = text.lines().nth(1).unwrap();
+    assert!(
+        line.contains(" accept check_failed:flaky,check_failed:platform,check_failed:diff,"),
+        "{line}"
+    );
+    assert!(
+        line.contains(",unresolved_threads:diff,lead_rejected,no_pull_request:platform,"),
+        "{line}"
+    );
+    assert!(
+        text.ends_with(" first accepted 0.5 outside_diff=4.0 page_stops=2 unscoped=1\n"),
+        "{text}"
+    );
+    // No stop outside the diff: the share is 0.0 in serde's form.
+    let mut g = indicator_store();
+    g.log.retain(|r| r["action_type"] != "stop_unit");
+    log_row(
+        &mut g,
+        "stop_unit",
+        "u-b",
+        "2026-11-17T11:05:00Z",
+        json!({"cause": "repair_limit"}),
+    );
+    let v = indicators_of(&mut g, Some("vps"));
+    assert_eq!(v["summary"]["stops_outside_diff_per_unit"], json!(0.0));
+    let text = text_of(&Call::Indicators(Some("vps".into())), &v);
+    assert!(
+        text.ends_with(" outside_diff=0.0 page_stops=0 unscoped=0\n"),
+        "{text}"
+    );
+    // A withheld log of `stop_unit`: `stops` and `stop_scopes` are null, and no unit is measured.
+    let mut h = indicator_store();
+    h.withheld.insert("stop_unit", 1);
+    let v = indicators_of(&mut h, Some("vps"));
+    for row in v["units"].as_array().unwrap() {
+        assert!(
+            row["stops"].is_null() && row["stop_scopes"].is_null(),
+            "{row}"
+        );
+    }
+    assert_eq!(v["summary"]["stops_outside_diff_per_unit"], Value::Null);
+    let text = text_of(&Call::Indicators(Some("vps".into())), &v);
+    assert!(
+        text.ends_with(" outside_diff=- page_stops=0 unscoped=0\n"),
+        "{text}"
     );
 }
 

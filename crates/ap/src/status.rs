@@ -1260,6 +1260,30 @@ struct IndexedLogs<'a> {
     merged: (BTreeMap<&'a str, Vec<&'a Value>>, u64),
     stopped: (BTreeMap<&'a str, Vec<&'a Value>>, u64),
 }
+/// Where the cause of a stop lies (R36): the top-level string member `scope` of its detail when the detail
+/// is a JSON object that holds one (`specs/ap/unit-run.md` R56, R57), else a fixed table of causes;
+/// `lead_rejected`, the Lead's act and not a stop of the run, has none.
+fn stop_scope(stop: &Value) -> Value {
+    let detail = serde_json::from_str::<Value>(text(&stop["detail"])).unwrap_or_default();
+    if let Some(scope) = detail.get("scope").filter(|s| s.is_string()) {
+        return scope.clone();
+    }
+    let scope = match text(&stop["cause"]) {
+        "lead_rejected" => return Value::Null,
+        // A failed local check that no rerun read is counted as the diff's, a departure from I2.
+        "check_failed"
+        | "acceptance_failed"
+        | "secret_in_diff"
+        | "path_outside_write_set"
+        | "protected_path_changed"
+        | "repair_limit"
+        | "unresolved_threads" => "diff",
+        "base_check_failed" | "merge_conflict" => "base",
+        "page_cannot_hold" | "acceptance_not_runnable" => "page",
+        _ => "platform",
+    };
+    json!(scope)
+}
 /// The indicators of one merged unit, read from its pre-indexed log rows, reviews and runs (README "The status").
 fn indicator((key, u): &Found, reviews: &[Found], runs: &[Found], logs: &IndexedLogs<'_>) -> Value {
     let mut reviews: Vec<&Found> = reviews
@@ -1293,13 +1317,14 @@ fn indicator((key, u): &Found, reviews: &[Found], runs: &[Found], logs: &Indexed
         .zip(epoch(merged_at.unwrap_or_default()))
         .and_then(|(from, to)| to.checked_sub(from))
         .map(|secs| secs / 60);
-    let stops = (logs.stopped.1 == 0).then(|| {
-        logs.stopped
-            .0
-            .get(key.as_str())
-            .into_iter()
-            .flatten()
-            .map(|r| r["parameters"]["cause"].clone())
+    let stopped =
+        (logs.stopped.1 == 0).then(|| logs.stopped.0.get(key.as_str()).into_iter().flatten());
+    let stops = stopped.clone().map(|rows| {
+        rows.map(|r| r["parameters"]["cause"].clone())
+            .collect::<Vec<_>>()
+    });
+    let stop_scopes = stopped.map(|rows| {
+        rows.map(|r| stop_scope(&r["parameters"]))
             .collect::<Vec<_>>()
     });
     let mut row = json!({"unit": key, "intent": key_of(&u["intent"]), "class": u["class"],
@@ -1309,7 +1334,8 @@ fn indicator((key, u): &Found, reviews: &[Found], runs: &[Found], logs: &Indexed
         "ran": ran_of(runs), "kind": u["kind"].clone(),
         "started_at": started_at, "merged_at": merged_at, "minutes": minutes, "rounds": rounds,
         "repairs": runs.iter().filter(|r| r.1["role"] == "fixer").count(),
-        "first_verdict": reviews.first().map(|r| r.1["verdict"].clone()), "stops": stops, "tokens": tokens});
+        "first_verdict": reviews.first().map(|r| r.1["verdict"].clone()), "stops": stops,
+        "stop_scopes": stop_scopes, "tokens": tokens});
     let cut = [logs.began.1, logs.merged.1, logs.stopped.1]
         .iter()
         .any(|w| *w > 0);
@@ -1422,9 +1448,20 @@ fn summarize(rows: &[&Value]) -> Value {
         let accepted = verdicts.iter().filter(|v| **v == "accept").count();
         (accepted as f64 / verdicts.len() as f64 * 1000.0).round() / 1000.0
     });
+    // The scopes of the rows whose stops were read (R40): a null list is no unit of the measure.
+    let scoped: Vec<&Vec<Value>> = rows
+        .iter()
+        .filter_map(|r| r["stop_scopes"].as_array())
+        .collect();
+    let scopes = || scoped.iter().copied().flatten();
+    let outside = scopes().filter(|s| s.is_string() && **s != "diff").count();
+    let outside = (!scoped.is_empty())
+        .then(|| (outside as f64 / scoped.len() as f64 * 1000.0).round() / 1000.0);
     json!({"count": rows.len(), "median_minutes": median(numbers("minutes")),
         "median_rounds": median(numbers("rounds")), "median_repairs": median(numbers("repairs")),
-        "first_accept_share": share})
+        "first_accept_share": share, "stops_outside_diff_per_unit": outside,
+        "page_stops": scopes().filter(|s| *s == "page").count(),
+        "unscoped": scopes().filter(|s| s.is_null()).count()})
 }
 
 /// `urgent` findings, merges of the intent, and the units that look idle.
@@ -1900,7 +1937,13 @@ fn indicators_text(v: &Value) -> String {
         };
         let stops = match r["stops"].as_array() {
             Some(s) if s.is_empty() => "none".to_owned(),
-            Some(s) => s.iter().map(&g).collect::<Vec<_>>().join(","),
+            Some(s) => (s.iter().enumerate())
+                .map(|(i, cause)| match &r["stop_scopes"][i] {
+                    Value::Null => g(cause),
+                    scope => format!("{}:{}", g(cause), g(scope)),
+                })
+                .collect::<Vec<_>>()
+                .join(","),
             None => "-".to_owned(),
         };
         let tokens: Vec<String> = (r["tokens"].as_object().into_iter().flatten())
@@ -1929,7 +1972,14 @@ fn indicators_text(v: &Value) -> String {
         );
     }
     let m = &v["summary"];
-    out + &format!("summary {} units {}\n", g(&m["count"]), median_tail(m))
+    out + &format!(
+        "summary {} units {} outside_diff={} page_stops={} unscoped={}\n",
+        g(&m["count"]),
+        median_tail(m),
+        g(&m["stops_outside_diff_per_unit"]),
+        g(&m["page_stops"]),
+        g(&m["unscoped"]),
+    )
 }
 /// Compact deterministic plain-text pre-turn context packet for `--sql-brief --text` (R58).
 fn sql_brief_text(v: &Value) -> String {
