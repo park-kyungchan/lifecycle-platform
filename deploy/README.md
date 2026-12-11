@@ -394,6 +394,26 @@ tail -n 1 /var/lib/agent-platform/measure/disk.jsonl | python3 -m json.tool
 
 Undo: `systemctl disable --now ap-disk-series.timer`; the unit files and `/var/lib/agent-platform/measure/disk.jsonl` stay.
 
+## The archive of session records
+
+`scripts/ap-archive` (contract `specs/ap/archive.md`, test `scripts/test-ap-archive.sh`) moves whole old session records off this host as one encrypted archive on the remote. It is run by hand from a clean checkout of the merged commit, as root; there is no timer, no service and no install step. Built: `plan <class>`, `upload <class>`, `upload --verify <id>` and `check-restore <id> --key-file <path>`; the forms of `restore`, `prune` and `close` answer `usage` until they are built, and nothing of this tool deletes a file, on the host or on the remote. The one class is `session-records`: a session (`<id>.jsonl` under `projects/<project>` of a root, and its directory `<id>` when there is one) whose every file is older than 14 days, selected whole or not at all; the roots are `/root/.claude` and each `/root/.claude/homes/<home>`, or the directories of `AP_ARCHIVE_ROOTS` (joined by `:`).
+
+- Settings: `recipient` and the name of `remote` (the text before its first colon) of `/etc/agent-platform/backup.json` (`AP_BACKUP_CONFIG`), the same public key as the store's backup; the archives go to `<remote name>:vps-session-records-enc/<id>.tar.zst.gpg`. A remote directory that does not exist yet lists as empty (rclone's exit 3), and the first `rclone rcat` makes it.
+- State: `/var/lib/agent-platform/archive` (`AP_ARCHIVE_STATE`, mode 0700) holds `lock`, `log.jsonl` (one line a change of state; the last line of an id is its record) and `<id>.manifest.gz`. The GnuPG home of a run is a 0700 directory under `/dev/shm`, removed when the run ends.
+- `plan` reads the roots alone and prints `class`, `cutoff`, `sessions`, `files`, `bytes`, `links_skipped`. `upload` lists the remote, marks `abandoned` a record an earlier run left `uploading`, reads every selected file once into the manifest, streams `tar | zstd | gpg --encrypt | rclone rcat` (nothing staged on the host) and ends `verified` when the listing holds exactly one object of the name with the MD5 and byte count it sent. `check-restore` reads the object back through `gpg --decrypt` with the key file given and ends `restorable` when every member's name, size and SHA-256 equals the manifest.
+- Exits: 0 done; 2 refused before any effect (`usage`, `unknown_class`, `busy`, `recipient_missing`, `remote_missing`, `unknown_record`, `record_not_uploaded`, `record_not_verified`); 3 a step failed after an effect (`remote_failed`, `stream_failed`, `readback_mismatch`, `restore_mismatch`). The error is one line `{"error":{"code":"<code>"}}` on standard error.
+
+The first use (a trial root first, then the class's default roots); the key file is the store backup's decryption key, fetched into a 0700 directory under `/dev/shm` as in "The store's backup" and removed after:
+
+```sh
+python3 -I scripts/ap-archive plan session-records
+AP_ARCHIVE_ROOTS=<trial root> python3 -I scripts/ap-archive upload session-records   # ends "state":"verified"
+python3 -I scripts/ap-archive check-restore <id> --key-file "$W/key.asc"                # ends "state":"restorable"
+tail -n 1 /var/lib/agent-platform/archive/log.jsonl | python3 -m json.tool
+```
+
+A record left `uploaded` (a listing that did not yet show the object) is verified again by `upload --verify <id>`. Undo: none is needed; the tool deletes nothing, and an object on the remote stays until the Lead names it.
+
 ## Storage telemetry
 
 `scripts/ap-storage-check` inspects the SQLite stores, `ont --sql-store <store> describe` byte size (`describe_bytes`), and the vector corpus read-only against ADR-001 Stage 3 thresholds; when `ont describe` fails (exits non-zero, times out, or cannot run), it records `status: "warn"` with `measurement_failed` naming `describe_bytes` and its `cause` (not a Stage 3 trigger). With `--record <path>` it appends one compact JSON line per run to the JSONL time series (created mode `0644`, never rewriting earlier lines); with `--fail-on-measurement-failure` (set on `ap-storage-check.service`) it exits 1 only when `measurement_failed` is non-empty so `ap watch`'s `services` detector reports `failed ap-storage-check.service`, while a Stage 3 trigger stays `status: "warn"` in stdout and the `--record` line and exits 0 under the unit (`--fail-on-warn` stays available for manual use). Reason: a broken measurement gets a watch finding of its own, which a dismissed or long-standing capacity alarm can never hide (a Stage 3 trigger raises no watch finding: it is seen only in stdout and the `--record` line) (`/root/workspace/external/reference-docs/palantir/docs/foundry/health-checks/checks-reference.md:52-53`, `watching-checks.md:41`). `ap-storage-check.timer` starts `ap-storage-check.service` daily at `03:20:00 UTC` (`Persistent=true`); `ap deliver` installs and enables both (`specs/ap/deliver.md` R48 to R50).

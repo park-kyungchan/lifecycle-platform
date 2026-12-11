@@ -108,6 +108,8 @@ shell_steps() {
   bash scripts/test-install-content.sh
   bash scripts/test-pc-pull.sh
   bash scripts/test-backup-store.sh
+  # The archive tool of old session records (fakes of rclone, gpg and ont on PATH; the real zstd; no network).
+  bash scripts/test-ap-archive.sh
   # The tests of the Git configuration, of the policy's installer and of the retirement script (scratch directories
   # and fakes; no network, no root, no host file).
   bash host/scripts/test-git-config.sh
