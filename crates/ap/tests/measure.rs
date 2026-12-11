@@ -1965,13 +1965,30 @@ fn cost_counts_a_token_run_without_spend_as_unmeasured() {
     };
     let inside = "2026-12-11T10:00:00Z";
     // Priced: a token run with spend in the window keeps it and is not counted.
-    f.put("run", "priced", run(inside, 5, json!([spend("2026-12-11", 2_000_000)]), true));
+    f.put(
+        "run",
+        "priced",
+        run(inside, 5, json!([spend("2026-12-11", 2_000_000)]), true),
+    );
     // Measured, tokens, days without spend (a model without a price row): counted.
-    f.put("run", "zero-spend", run(inside, 5, json!([spend("2026-12-11", 0)]), true));
+    f.put(
+        "run",
+        "zero-spend",
+        run(inside, 5, json!([spend("2026-12-11", 0)]), true),
+    );
     // Measured, tokens, no days at all: counted.
     f.put("run", "no-days", run(inside, 5, json!([]), true));
     // The edge: spend booked on the end day after the window (the direct `.run.json` path): counted in this window.
-    f.put("run", "end-day-after", run("2026-12-11T23:59:00Z", 5, json!([spend("2026-12-12", 3_000_000)]), true));
+    f.put(
+        "run",
+        "end-day-after",
+        run(
+            "2026-12-11T23:59:00Z",
+            5,
+            json!([spend("2026-12-12", 3_000_000)]),
+            true,
+        ),
+    );
     // No `measured_at` and no tokens: counted once by the first rule.
     f.put("run", "cold", run(inside, 0, json!([]), false));
     // No `measured_at`, tokens and no spend: the union counts it once.
@@ -1979,8 +1996,15 @@ fn cost_counts_a_token_run_without_spend_as_unmeasured() {
     // Measured without tokens or spend: not counted.
     f.put("run", "no-tokens", run(inside, 0, json!([]), true));
     // Started outside the window: not counted.
-    f.put("run", "other-day", run("2026-12-10T10:00:00Z", 5, json!([]), true));
-    let v = cost(&mut f, json!({"since": "2026-12-11", "until": "2026-12-11"}));
+    f.put(
+        "run",
+        "other-day",
+        run("2026-12-10T10:00:00Z", 5, json!([]), true),
+    );
+    let v = cost(
+        &mut f,
+        json!({"since": "2026-12-11", "until": "2026-12-11"}),
+    );
     assert_eq!(
         v["unmeasured"], 5,
         "zero-spend, no-days, end-day-after, cold and cold-tokens (once): {v}"
@@ -2033,7 +2057,15 @@ fn a_short_model_name_is_priced_by_its_alias_row() {
     ] {
         bed.file(
             &format!("accounts/claude-a/projects/p/{sid}.jsonl"),
-            &[assistant(sid, "2026-11-18T10:00:00Z", &e, &format!("m-{sid}"), model, input, json!([]))],
+            &[assistant(
+                sid,
+                "2026-11-18T10:00:00Z",
+                &e,
+                &format!("m-{sid}"),
+                model,
+                input,
+                json!([]),
+            )],
             "2026-11-18T10:00:01Z",
         );
     }
@@ -2051,10 +2083,21 @@ fn a_short_model_name_is_priced_by_its_alias_row() {
         )
         .unwrap();
     };
-    direct("units/u1/1.implementer.md.run.json", "sonnet", "d-sonnet", 1_000_000);
-    direct("units/u2/1.implementer.md.run.json", "haiku", "d-haiku", 200_000);
+    direct(
+        "units/u1/1.implementer.md.run.json",
+        "sonnet",
+        "d-sonnet",
+        1_000_000,
+    );
+    direct(
+        "units/u2/1.implementer.md.run.json",
+        "haiku",
+        "d-haiku",
+        200_000,
+    );
     bed.pass(&mut f, "2026-11-18");
-    let priced = |session: &str| day(&f.run_of("session", session), "2026-11-18")["usd_micros"].clone();
+    let priced =
+        |session: &str| day(&f.run_of("session", session), "2026-11-18")["usd_micros"].clone();
     assert_eq!(priced("s-opus"), 4_000_000);
     assert_eq!(priced("s-sonnet"), 2_000_000);
     assert_eq!(priced("s-haiku"), 100_000);

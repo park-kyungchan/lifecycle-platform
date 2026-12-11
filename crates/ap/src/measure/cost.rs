@@ -237,7 +237,8 @@ pub(super) fn cost(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
                 .as_str()
                 .and_then(|t| t.get(..10))
                 .is_some_and(in_window)
-                && (f["measured_at"].is_null() || (holds_tokens(f) && !spends_in_window(f, &in_window)))
+                && (f["measured_at"].is_null()
+                    || (holds_tokens(f) && !spends_in_window(f, &in_window)))
         })
         .count();
     let share = match total {
