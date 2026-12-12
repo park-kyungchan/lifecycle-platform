@@ -3392,7 +3392,7 @@ fn in_repo(t: &Path, script: &str) {
 /// `crates/ap/src/run.rs` and a `ci` row covering `crates/ap/src/status.rs`, committed, and
 /// `refs/remotes/origin/main` at that commit (`specs/ap/check.md` R27).
 fn skip_rows_at_base(f: &Fake) {
-    let row = |id: &str, covers: &str, runs_on: &str| json!({"id": id, "file": "a.txt", "covers": [covers], "runs_on": runs_on, "how": "true"});
+    let row = |id: &str, covers: &str, runs_on: &str| json!({"id": id, "file": DOOR_RS, "covers": [covers], "runs_on": runs_on, "how": "true"});
     let table = json!({"rows": [
         row("here", "crates/ap/src/door.rs", "vps"),
         row("root", "crates/ap/src/run.rs", "vps-root"),
@@ -3429,7 +3429,7 @@ const DOOR_RS: &str = "crates/ap/src/door.rs";
 /// The text of `ci/skips.json` with one row per `(id, covers, runs_on, how)`.
 fn skips_text(rows: &[(&str, &str, &str, &str)]) -> String {
     let rows: Vec<Value> = (rows.iter())
-        .map(|(id, covers, runs_on, how)| json!({"id": id, "file": "a.txt", "covers": [covers], "runs_on": runs_on, "how": how}))
+        .map(|(id, covers, runs_on, how)| json!({"id": id, "file": DOOR_RS, "covers": [covers], "runs_on": runs_on, "how": how}))
         .collect();
     json!({ "rows": rows }).to_string()
 }
@@ -3946,4 +3946,247 @@ fn r27_a_file_named_as_the_base_still_leaves_the_covered_how_owed() {
     );
     let (_, result) = running.finish();
     assert_eq!(result.unwrap().1, 0);
+}
+
+/// The path the rows of `skipped_rows` cover; no row's file.
+const COVER: &str = "crates/ap/src/cover.rs";
+/// A fake PC check that runs green and then runs `lines` (shell), before its last line.
+fn printing(lines: &str) -> String {
+    format!("#!/bin/sh\necho \"check ran in $PWD\"\n{lines}\necho 'check: ok'\nexit 0\n")
+}
+/// Rows `a` to `d` of `vps`, covering `COVER`, `b` and `c` with one `how`.
+fn skipped_rows() -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
+    vec![
+        ("a", COVER, "vps", "echo a"),
+        ("b", COVER, "vps", "echo bc"),
+        ("c", COVER, "vps", "echo bc"),
+        ("d", COVER, "vps", "echo d"),
+    ]
+}
+/// A stage whose PC check is `check` and whose base holds `rows`, the check committed with that
+/// base so that the diff does not touch it; the worktree then changes `COVER` and `extra`.
+fn staged(check: &str, rows: &[(&str, &str, &str, &str)], extra: &[&str], after: &str) -> Fake {
+    let f = Fake::new().with_policy();
+    write(&f.t.join("repo/check"), check, 0o755);
+    base_with(&f.t, rows);
+    let mut changed = vec![COVER];
+    changed.extend_from_slice(extra);
+    commit_changes(&f, &changed);
+    if !after.is_empty() {
+        in_repo(
+            &f.t,
+            &format!(
+                "{after} && git add -A && git -c user.name=t -c user.email=t@e commit -q -m more"
+            ),
+        );
+    }
+    f
+}
+/// One request of `words` to the door of `f`: the output, the error stream, the closing and the
+/// rows of `checks.jsonl`.
+fn asked(f: Fake, words: &[&str]) -> (String, String, Option<Value>, Vec<Value>) {
+    let (door, repo, t) = (f.door(), f.s("repo"), f.t.clone());
+    let r = f.request("implementer");
+    let running = f.start(r, true);
+    let (out, err, closing) = ask(&door, &check_request(&repo, words));
+    // Before the end of the stage: its directory goes with `f`.
+    let rows = rows_of(&t);
+    let (_, result) = running.finish();
+    assert_eq!(result.unwrap().1, 0);
+    (text(&out), text(&err), closing, rows)
+}
+fn entries(closing: Option<Value>) -> Vec<Value> {
+    owed_entries(&closing.expect("a closing"))
+}
+fn every_met_row() -> Vec<Value> {
+    vec![
+        json!({"ids": ["a"], "how": "echo a"}),
+        json!({"ids": ["b", "c"], "how": "echo bc"}),
+        json!({"ids": ["d"], "how": "echo d"}),
+    ]
+}
+
+// spec: specs/ap/check.md#R27
+#[test]
+fn r27_owes_only_the_ids_the_pc_check_named_skipped() {
+    if on_pc() {
+        return;
+    }
+    // An earlier skipped line is replaced by the later one; a long line of other output between
+    // them is dropped and changes nothing.
+    let lines = "echo 'check: skipped a'; head -c 70000 /dev/zero | tr '\\0' x; echo; \
+                 echo 'check: skipped c d'";
+    for words in [&["./check"][..], &["./check", "all"][..]] {
+        let f = staged(&printing(lines), &skipped_rows(), &[], "");
+        let (out, _, closing, rows) = asked(f, words);
+        assert!(out.contains("check: skipped a\n"), "line relayed");
+        assert!(
+            out.contains("check: skipped c d\ncheck: ok\n"),
+            "line relayed"
+        );
+        assert_eq!(
+            entries(closing),
+            vec![
+                json!({"ids": ["c"], "how": "echo bc"}),
+                json!({"ids": ["d"], "how": "echo d"}),
+            ],
+            "{words:?}"
+        );
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["host"], json!("pc"));
+    }
+    // A skipped id no met row names owes nothing, and an entry with no id left is dropped.
+    let f = staged(
+        &printing("echo 'check: skipped zz a'"),
+        &skipped_rows(),
+        &[],
+        "",
+    );
+    let (_, _, closing, _) = asked(f, &["./check"]);
+    assert_eq!(
+        entries(closing),
+        vec![json!({"ids": ["a"], "how": "echo a"})]
+    );
+}
+
+// spec: specs/ap/check.md#R27
+#[test]
+fn r27_a_pc_check_that_named_no_skip_owes_nothing() {
+    if on_pc() {
+        return;
+    }
+    let f = staged(&printing(""), &skipped_rows(), &[], "");
+    let (_, _, closing, rows) = asked(f, &["./check"]);
+    assert_eq!(closing, Some(json!({"exit": 0})));
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        (&rows[0]["host"], &rows[0]["reason"]),
+        (&json!("pc"), &Value::Null)
+    );
+    assert!(rows.iter().all(|r| r["reason"] != json!("skip_rows_owed")));
+}
+
+// spec: specs/ap/check.md#R27
+#[test]
+fn r27_a_change_to_check_skips_or_a_rows_file_still_owes_it() {
+    if on_pc() {
+        return;
+    }
+    // The PC's check names no skip; each change below guards the ids it reaches all the same.
+    let commit = "git add -A && git -c user.name=t -c user.email=t@e commit -q -m more";
+    let all = skips_text(&skipped_rows());
+    for (what, after) in [
+        ("check", "printf '# more\\n' >> check"),
+        ("ci/skips.json", "printf '\\n' >> ci/skips.json"),
+        ("ci/skips.py", "printf 'pass\\n' > ci/skips.py"),
+        (
+            "a line naming CHECK_SKIPS",
+            "mkdir -p scripts && printf 'echo q >> \"$CHECK_SKIPS\"\\n' > scripts/q.sh",
+        ),
+    ] {
+        let f = Fake::new().with_policy();
+        write(&f.t.join("repo/check"), &printing(""), 0o755);
+        write(&f.t.join("repo/ci/skips.json"), &all, 0o644);
+        in_repo(
+            &f.t,
+            "git add -A && git -c user.name=t -c user.email=t@e commit -q -m skips \
+             && git update-ref refs/remotes/origin/main HEAD",
+        );
+        commit_changes(&f, &[COVER]);
+        in_repo(&f.t, &format!("{after} && {commit}"));
+        let (_, _, closing, _) = asked(f, &["./check"]);
+        assert_eq!(entries(closing), every_met_row(), "{what}");
+    }
+    // A row's file, in the base's table: only that row's id is guarded.
+    let row = |id: &str| json!({"id": id, "file": format!("crates/ap/src/file_{id}.rs"), "covers": [COVER], "runs_on": "vps", "how": format!("echo {id}")});
+    let own = json!({"rows": [row("a"), row("b"), row("c")]}).to_string();
+    let f = Fake::new().with_policy();
+    write(&f.t.join("repo/check"), &printing(""), 0o755);
+    write(&f.t.join("repo/ci/skips.json"), &own, 0o644);
+    in_repo(
+        &f.t,
+        "git add -A && git -c user.name=t -c user.email=t@e commit -q -m skips \
+         && git update-ref refs/remotes/origin/main HEAD",
+    );
+    commit_changes(&f, &[COVER, "crates/ap/src/file_b.rs"]);
+    let (_, _, closing, _) = asked(f, &["./check"]);
+    assert_eq!(
+        entries(closing),
+        vec![json!({"ids": ["b"], "how": "echo b"})]
+    );
+}
+
+// spec: specs/ap/check.md#R27
+#[test]
+fn r27_an_unreadable_skipped_line_owes_every_met_row() {
+    if on_pc() {
+        return;
+    }
+    for (what, lines) in [
+        ("a word of another form", "echo 'check: skipped c Bad_Word'"),
+        (
+            "a line over 64 KiB",
+            "echo 'check: skipped c'; { printf 'check: skipped c '; head -c 70000 /dev/zero | tr '\\0' a; echo; }",
+        ),
+    ] {
+        let f = staged(&printing(lines), &skipped_rows(), &[], "");
+        let (_, _, closing, _) = asked(f, &["./check"]);
+        assert_eq!(entries(closing), every_met_row(), "{what}");
+    }
+}
+
+// spec: specs/ap/check.md#R27
+#[test]
+fn r27_a_check_test_or_a_shard_owes_every_met_row() {
+    if on_pc() {
+        return;
+    }
+    // The PC's check names one skip; modes that skip steps holding sites leave every met id owed.
+    for words in [
+        &["./check", "test"][..],
+        &["./check", "test", "--shard", "one"][..],
+    ] {
+        let f = staged(
+            &printing("echo 'check: skipped c'"),
+            &skipped_rows(),
+            &[],
+            "",
+        );
+        let (_, _, closing, _) = asked(f, words);
+        assert_eq!(entries(closing), every_met_row(), "{words:?}");
+    }
+}
+
+// spec: specs/ap/check.md#R27
+#[test]
+fn r27_an_untracked_file_naming_check_skips_still_owes_it() {
+    if on_pc() {
+        return;
+    }
+    // The PC's check names no skip. A new file the worktree has not added, which `git diff` does
+    // not list, guards every id when it names the variable; one that does not, and a FIFO, do not.
+    for (what, setup, want) in [
+        (
+            "a line naming CHECK_SKIPS",
+            "printf '# CHECK_SKIPS\\n' > example.sh",
+            every_met_row(),
+        ),
+        ("another line", "printf '# other\\n' > example.sh", vec![]),
+        ("a FIFO", "mkfifo example.fifo", vec![]),
+    ] {
+        let f = staged(&printing(""), &skipped_rows(), &[], "");
+        let (door, repo, t) = (f.door(), f.s("repo"), f.t.clone());
+        let r = f.request("implementer");
+        let running = f.start(r, true);
+        // After the stage opened, which needs a clean worktree.
+        in_repo(&t, setup);
+        let (_, _, closing) = ask(&door, &check_request(&repo, &["./check"]));
+        let (_, result) = running.finish();
+        assert_eq!(result.unwrap().1, 0);
+        if want.is_empty() {
+            assert_eq!(closing, Some(json!({"exit": 0})), "{what}");
+        } else {
+            assert_eq!(entries(closing), want, "{what}");
+        }
+    }
 }
