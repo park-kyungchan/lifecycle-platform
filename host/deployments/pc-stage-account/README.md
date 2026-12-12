@@ -25,15 +25,16 @@ Why a distribution of its own, and not a second account in `ap-checks`:
 
 The cost: a second root file system, a third `tailscaled` with its own port, and a second keeper.
 
-Who acts. Every step on the PC is the user's. The Lead's steps all run on the VPS, and they are this list and nothing else:
+Who acts. Every step on the PC is the user's but M5 and M6, which the Lead runs from the VPS through `tailscale ssh apstage@ap-stages`. The Lead's steps are this list and nothing else:
 
 - **M1**: `ap policy check /etc/agent-platform/policy.json` and the forms of `scripts/install-etc.sh` (`install`, `check`, `rollback`) after delivery.
 - **M2**: the tailnet steps T1 and T2 of "The tailnet's rule": the policy file written through the Tailscale API with the OAuth client the user gave the Lead, whose secret no command prints.
 - **M3**: from the VPS, S1, S2, `tailscale ping ap-stages` and `tailscale status`.
 - **M4**: the real run of "The real run".
 - **M5**: at each move of lifecycle-platform's engine pin (`ontology/ENGINE-PIN`), the copy of the VPS's newly installed `/usr/local/bin/ont` to `/home/apstage/.cargo/bin/ont`, exactly as L5 of `deployments/pc-account/README.md` ("What this is") with `apstage@ap-stages` in place of `apcheck@ap-checks`: the same command, its readback and its undo, each written with `apstage@ap-stages`. The readback is `tailscale ssh apstage@ap-stages '. ~/.profile; ont --version'`, which prints `ont 0.1.0 <pin>`.
+- **M6**: right after the delivery of a merged commit, `install -D -m 755` its `install-tools.sh` to `/usr/local/lib/agent-platform/pc-stage-install-tools.sh` (its row), then `timeout 600 tailscale ssh apstage@ap-stages bash -s install < /usr/local/lib/agent-platform/pc-stage-install-tools.sh`; the readback (`bash -s readback`) and the undo (`bash -s undo`) the same way. No credential and no sudo. The Lead's finding records the install, the readback, and that the `ap watch` drift of the row cleared.
 
-Nothing in this repository installs anything on the PC. A merge of this README or of the policy changes nothing on the host or on the PC until the Lead runs `scripts/install-etc.sh install <merge>`.
+Nothing in this repository installs anything on the PC but M6's `install-tools.sh`, which places bun and gh in apstage's `~/.local/bin` and nothing else. A merge of this README or of the policy changes nothing on the host or on the PC until the Lead runs `scripts/install-etc.sh install <merge>`.
 
 ### How a command is written
 
@@ -69,7 +70,7 @@ The user prepares it, and reads every row again at step 1 of "The order". One ro
 | codex installed for `apstage` | `wsl -d ap-stages --exec sh -c '. ~/.profile; command -v codex; codex --version'` | a path under `/home/apstage`, then a version line (`0.175.0` was read there signed in on 2026-12-10) |
 | no Windows program starts | the user copies a Windows program (for example `whoami.exe`) into `\\wsl.localhost\ap-stages\home\apstage\`, runs `wsl -d ap-stages --exec /home/apstage/whoami.exe`, then removes the copy | an error and a non-zero `$LASTEXITCODE`; nothing of Windows prints |
 
-Where a stage of `pc-stage`'s real run fails for a missing program, its output names it, the user installs it, and the run is repeated. No credential is ever put into the account to install anything. Both rows above are installed as `apstage` with the CLI's own installer, before U2 and U3, and without a credential.
+Where a stage of `pc-stage`'s real run fails for a missing program, its output names it, the user installs it, except bun and gh, which M6 places, and the run is repeated. No credential is ever put into the account to install anything. Both rows above are installed as `apstage` with the CLI's own installer, before U2 and U3, and without a credential.
 
 ## The sign-in
 
