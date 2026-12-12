@@ -12672,7 +12672,171 @@ fn pc_r63_the_record_the_account_and_the_start_of_the_run() {
     // The start comes after the placement: the ping and the probe, then `start_run`, then the launch.
     assert_eq!(f.store().bodies("start_run").len(), 1);
     let events: Vec<&String> = f.events.iter().filter(|e| *e != "probe").collect();
-    assert_eq!(&events[..3], ["ont get", "ont start_run", "launch"]);
+    assert_eq!(
+        &events[..5],
+        [
+            "ont get",
+            "ont get",
+            "ont record_host_readings",
+            "ont start_run",
+            "launch"
+        ]
+    );
+    assert_eq!(v["host_reading"], "recorded");
+}
+
+/// A look of the unit `u-1` with a fake store whose host `pc` is not held, and the wall-clock
+/// seconds just before the call.
+fn pc_unit_look(f: &mut Fake, out: &str) -> (Value, u64) {
+    let mut r = f.look(out);
+    let store = f.store_with(&["unit:u-1"]);
+    r["unit"] = json!("u-1");
+    r["store"] = json!(store);
+    (r, wall_ms() / 1000)
+}
+/// The `get`s of the host object `pc` the store saw.
+fn pc_host_gets(f: &Fake) -> usize {
+    (f.store().bodies("get").iter())
+        .filter(|b| b["id"] == object_id("host", "pc"))
+        .count()
+}
+
+// spec: specs/ap/run.md#R76
+#[test]
+fn pc_r76_each_parsed_probe_of_a_unit_writes_one_reading_with_its_values_and_time() {
+    for (reason, remove) in [(None, None), (Some("pc_not_ready"), Some("pcbin/bwrap"))] {
+        let mut f = Fake::new();
+        f.pc();
+        f.mode("a1", "answer");
+        std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+        std::fs::write(f.t.join("ts/cpus"), "6\n").unwrap();
+        std::fs::write(f.t.join("ts/load"), "0.37\n").unwrap();
+        std::fs::write(f.t.join("ts/mem"), "8000000\n").unwrap();
+        if let Some(file) = remove {
+            std::fs::remove_file(f.t.join(file)).unwrap();
+        }
+        let (r, before) = pc_unit_look(&mut f, "x.md");
+        let (v, status) = f.run(&r).unwrap();
+        let after = wall_ms() / 1000;
+        assert_eq!(status, 0, "{v}");
+        let host = if reason.is_some() { "local" } else { "pc" };
+        assert_eq!(
+            (v["host"].clone(), v["host_reason"].clone()),
+            (json!(host), json!(reason)),
+            "{v}"
+        );
+        assert_eq!(v["host_reading"], "recorded", "{v}");
+        assert_eq!(pc_host_gets(&f), 1);
+        let applies = f.store().bodies("record_host_readings");
+        assert_eq!(applies.len(), 1, "{applies:?}");
+        let a = &applies[0];
+        assert_eq!((&a["agent"], &a["role"]), (&json!("ap-run"), &json!("dispatch")));
+        let p = &a["parameters"];
+        assert_eq!(p["host"], object_id("host", "pc"));
+        assert_eq!(
+            (&p["cpus"], &p["load_x100"], &p["available_mb"]),
+            (&json!(6), &json!(37), &json!(7812))
+        );
+        // The probe's time on this host's clock, between the call's start and its end.
+        let at = p["observed_at"].as_str().unwrap();
+        assert!(
+            ap::watch::utc(before).as_str() <= at && at <= ap::watch::utc(after).as_str(),
+            "{at}"
+        );
+    }
+}
+
+// spec: specs/ap/run.md#R76
+#[test]
+fn pc_r76_an_unreachable_pc_writes_no_reading() {
+    for flag in ["noping", "probe-fail", "probe-garbage"] {
+        let mut f = Fake::new();
+        f.pc();
+        f.mode("a1", "answer");
+        std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+        f.ts_flag(flag);
+        let (r, _) = pc_unit_look(&mut f, "x.md");
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{v}");
+        assert_eq!(
+            (v["host"].clone(), v["host_reason"].clone()),
+            (json!("local"), json!("pc_unreachable")),
+            "{flag} {v}"
+        );
+        assert_eq!(v["host_reading"], Value::Null, "{flag} {v}");
+        assert_eq!(pc_host_gets(&f), 0, "{flag}");
+        assert!(f.store().bodies("record_host_readings").is_empty(), "{flag}");
+        assert_eq!(f.store().bodies("start_run").len(), 1, "{flag}");
+    }
+}
+
+// spec: specs/ap/run.md#R76
+#[test]
+fn pc_r76_a_refused_or_lost_write_is_said_and_changes_no_placement() {
+    for busy in [false, true] {
+        let setup = |f: &mut Fake| {
+            f.pc();
+            f.mode("a1", "answer");
+            std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+            if busy {
+                std::fs::write(f.t.join("ts/load"), "9.50\n").unwrap();
+            }
+        };
+        // The same call without a store: the host and its reason the write may not change.
+        let mut f = Fake::new();
+        setup(&mut f);
+        let (v, status) = f.run(&f.look("x.md")).unwrap();
+        assert_eq!(status, 0, "{v}");
+        let without = (v["host"].clone(), v["host_reason"].clone());
+        assert_eq!(v["host_reading"], Value::Null, "{v}");
+        assert_eq!(without.0, if busy { "local" } else { "pc" });
+        for way in [Way::Refuse("not_granted"), Way::Lost] {
+            let mut f = Fake::new();
+            setup(&mut f);
+            let (r, _) = pc_unit_look(&mut f, "x.md");
+            f.way("record_host_readings", vec![way]);
+            let (v, status) = f.run(&r).unwrap();
+            assert_eq!(status, 0, "{v}");
+            assert_eq!(
+                (v["host"].clone(), v["host_reason"].clone()),
+                without,
+                "{v}"
+            );
+            assert_eq!(v["host_reading"], "not_recorded", "{v}");
+            assert_eq!(f.store().bodies("record_host_readings").len(), 1);
+            assert_eq!(f.store().bodies("start_run").len(), 1);
+        }
+    }
+}
+
+// spec: specs/ap/run.md#R76
+#[test]
+fn pc_r76_a_host_the_store_does_not_hold_is_declared_from_the_policy_at_the_reading() {
+    let mut f = Fake::new();
+    f.pc();
+    let (r, _) = pc_unit_look(&mut f, "x.md");
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!((status, &v["host_reading"]), (0, &json!("recorded")), "{v}");
+    let p = &f.store().bodies("record_host_readings")[0]["parameters"];
+    assert_eq!(
+        (&p["node"], &p["machine"], &p["declared_at"]),
+        (&json!("u@pc-1"), &json!("pc"), &p["observed_at"])
+    );
+    // A host the store holds keeps its declaration.
+    let mut f = Fake::new();
+    f.pc();
+    let (r, _) = pc_unit_look(&mut f, "x.md");
+    f.ont.as_mut().unwrap().objects.insert(
+        "host:pc".into(),
+        json!({"node": "n-1", "machine": "m-1", "declared_at": "2026-01-02T03:04:05Z"}),
+    );
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!((status, &v["host_reading"]), (0, &json!("recorded")), "{v}");
+    let p = &f.store().bodies("record_host_readings")[0]["parameters"];
+    assert_eq!(
+        (&p["node"], &p["machine"], &p["declared_at"]),
+        (&json!("n-1"), &json!("m-1"), &json!("2026-01-02T03:04:05Z"))
+    );
 }
 
 // spec: specs/ap/run-object.md#R15

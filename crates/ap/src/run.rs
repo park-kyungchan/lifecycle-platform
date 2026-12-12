@@ -3375,6 +3375,9 @@ struct Launch<'a> {
     reason: Option<&'static str>,
     /// An `agy` automatic resume's existing stage home and prompt argument (`specs/ap/run.md` R70).
     agy_resume: Option<(&'a str, &'a str)>,
+    /// Whether the store took the reading of R58's probe (R76); none when no probe was parsed or
+    /// the request has no `unit` or `intent`.
+    reading: Option<bool>,
 }
 /// One launch on one account, after the launches `earlier` (their entries of `attempts`); with a
 /// `lead` its input holds that text first; it resumes the session `resume` when one is given, else
@@ -3401,6 +3404,7 @@ fn attempt(
         pc,
         reason,
         agy_resume,
+        reading: host_reading,
     } = *launch;
     // The continuation is the text of a fresh call; a resumed call's text is a move's; an ask is
     // neither.
@@ -3441,6 +3445,12 @@ fn attempt(
         let host = if pc.is_some() { "pc" } else { "local" };
         record["host"] = json!(host);
         record["host_reason"] = json!(reason);
+        // Whether the store took the PC's reading (R76): said, never dropped.
+        record["host_reading"] = match host_reading {
+            None => Value::Null,
+            Some(true) => json!("recorded"),
+            Some(false) => json!("not_recorded"),
+        };
         entry["host"] = json!(host);
         if let Some(p) = pc {
             entry["egress_lines"] = Value::Null;
@@ -4412,11 +4422,11 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
         let files = (output, errs);
         // The placement of a look (R58): once per call, after the claim of `out` and before the
         // start of the run object and the first launch.
-        let (placed, reason) = match q.host {
-            false => (None, None),
+        let (placed, reason, host_reading) = match q.host {
+            false => (None, None, None),
             true => match pc::place(s, &q) {
-                pc::Place::Pc(placed) => (Some(placed), None),
-                pc::Place::Here(reason) => (None, Some(reason)),
+                (pc::Place::Pc(placed), read) => (Some(placed), None, read),
+                (pc::Place::Here(reason), read) => (None, Some(reason), read),
             },
         };
         if q.target.is_some() {
@@ -4448,6 +4458,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 pc: Some(p),
                 reason: None,
                 agy_resume: None,
+                reading: host_reading,
             };
             began = s.now();
             let (record, _, saved) =
@@ -4471,6 +4482,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     pc: Some(p),
                     reason: None,
                     agy_resume: None,
+                    reading: host_reading,
                 };
                 let (mut record, _, saved) =
                     attempt(s, &q, &p.account, &files, &launch, &object, &mut renewed);
@@ -4512,6 +4524,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     pc: None,
                     reason,
                     agy_resume: None,
+                    reading: host_reading,
                 };
                 began = s.now();
                 let (record, worked, saved) =
@@ -4552,6 +4565,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     pc: None,
                     reason,
                     agy_resume: Some((&target.home, &target.prompt)),
+                    reading: host_reading,
                 };
                 let (mut record, _, saved) = attempt(
                     s,
@@ -4590,6 +4604,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     pc: None,
                     reason,
                     agy_resume: None,
+                    reading: host_reading,
                 };
                 let (mut record, _, saved) =
                     attempt(s, &q, account, &files, &launch, &object, &mut renewed);
