@@ -1,8 +1,8 @@
-//! A look on the PC (`specs/ap/run.md` R57 to R63): the placement by one ping and one probe, the
-//! launch through `tailscale ssh` of the fixed script `check/stage.sh` with one payload, and the
-//! fetch of the proxy's lines. Everything that reaches the PC is that script, its arguments, the
-//! probe's and the fetch's texts and the payload; every `tailscale` child gets `PATH`, `HOME`, `USER`
-//! and `LOGNAME` alone.
+//! A look on the PC (`specs/ap/run.md` R57 to R63, R78, R83): the placement by one ping and one
+//! probe, the launch through `tailscale ssh` of the fixed script `check/stage.sh` with one payload,
+//! the fetch of the proxy's lines and, for an author, the return of its commits. Everything that
+//! reaches the PC is that script, its arguments, the probe's, the fetch's and the return's texts and
+//! the payload; every `tailscale` child gets `PATH`, `HOME`, `USER` and `LOGNAME` alone.
 use super::{Request, egress::pc as proxy, record_path};
 use crate::check::{self, Ctx, Pc, Stage, Stages, quote};
 use crate::host::{System, digest, new_session_id};
@@ -10,10 +10,10 @@ use serde_json::{Value, json};
 use std::{
     fs::{self, File},
     io::Write,
-    os::unix::fs::DirBuilderExt,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::Stdio,
-    time::UNIX_EPOCH,
+    process::{Command, Stdio},
+    time::{Duration, UNIX_EPOCH},
 };
 
 /// The PC's side of a look, run as `bash -c` (R59, R60).
@@ -86,6 +86,42 @@ flock -w 25 9 || exit 1
 f=$work/egress/$nonce.lines
 if [ -f "$f" ] && [ ! -L "$f" ]; then cat -- "$f" && rm -f -- "$f" || exit 1; fi
 exit 0"#;
+/// The return of an author's commits (R83): waits for the key's lock and, once it holds it, prints
+/// the bundle the PC's side left for the launch, or `ap-stage-commits: <word>` for its marker, and
+/// removes both; without the lock in time, or with neither file, it prints nothing and fails.
+const COMMITS: &str = r#"work=$1 key=$2 nonce=$3
+case $key in ????????????????) ;; *) exit 2 ;; esac
+case $key in *[!0-9a-f]*) exit 2 ;; esac
+case $nonce in '' | *[!0-9a-f-]*) exit 2 ;; esac
+case $work in /*) ;; *) exit 2 ;; esac
+mkdir -p -- "$work/locks" || exit 1
+exec 9>"$work/locks/$key" || exit 1
+flock -w 20 9 || exit 1
+b=$work/egress/$nonce.bundle m=$work/egress/$nonce.marker
+rc=1
+if [ -f "$b" ] && [ ! -L "$b" ]; then
+  cat -- "$b" && rc=0
+elif [ -f "$m" ] && [ ! -L "$m" ]; then
+  w=$(head -c 16 -- "$m")
+  case $w in none | unrelated | over | failed) printf 'ap-stage-commits: %s\n' "$w" && rc=0 ;; esac
+fi
+rm -f -- "$b" "$m"
+exit $rc"#;
+/// The bound of the return's answer (R83): the PC's bundle of at most 64 MiB, and 4,096 bytes.
+const COMMITS_BOUND: u64 = (64 << 20) + 4096;
+/// The bound of the return's call (R83).
+const COMMITS_MS: u64 = 120_000;
+/// The bound of each run of the host's `pre-commit` on a returned commit (R83).
+const ROSTER_BOUND: Duration = Duration::from_secs(300);
+/// The scratch directory of an author without `limits` on the PC (R83): under the view's own `/tmp`.
+const AUTHOR_SCRATCH: &str = "/tmp/ap-scratch";
+/// The names of a GitHub credential that no request with `host` holds in its `env` (R83).
+pub(crate) const GITHUB_TOKENS: [&str; 4] = [
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+];
 /// The bound of the probe (R58): 30 s for the proxy's `check`, 10 s for each of two readings of the
 /// token's end, 30 s for `claude auth status` and 10 s for the rest. A refresh past its 30 s is ended
 /// by its own `timeout` and the probe still answers, so a slow refresh is never `pc_unreachable`.
@@ -199,6 +235,30 @@ fn parse(text: &str) -> Option<Found> {
 pub(crate) fn admitted(runtime: super::Runtime, role: &str, plain: bool) -> bool {
     runtime == super::Runtime::Claude && matches!(role, "reviewer" | "writer") && plain
 }
+/// The admission of an author on the PC (R83): a Claude `implementer` or `fixer` whose request is
+/// `bare`: no `limits`, `resume`, `mcp_config` or `expect.file` (the view of `check/stage.sh` is its
+/// view).
+pub(crate) fn author_admitted(runtime: super::Runtime, role: &str, bare: bool) -> bool {
+    runtime == super::Runtime::Claude && author(role) && bare
+}
+/// Whether `role` commits: an implementer's or a fixer's stage (R83).
+pub(super) fn author(role: &str) -> bool {
+    matches!(role, "implementer" | "fixer")
+}
+/// What an author needs before the ping (R83): `cwd`'s `HEAD` on a branch, and no `SSH_AUTH_SOCK`,
+/// `GIT_SSH_COMMAND` or `ONT_` name but `ONT_ROLE` and `ONT_AGENT` in what the PC's side is given.
+fn author_ready(s: &mut impl System, q: &Request) -> bool {
+    let named = q.pc_env.iter().any(|(k, _)| {
+        k == "SSH_AUTH_SOCK"
+            || k == "GIT_SSH_COMMAND"
+            || (k.starts_with("ONT_") && k != "ONT_ROLE" && k != "ONT_AGENT")
+    });
+    if named {
+        return false;
+    }
+    let clean = super::base_env(s, &[]);
+    super::git(s, &clean, &q.cwd, &["symbolic-ref", "-q", "HEAD"]).is_ok_and(|r| r.success)
+}
 /// The placement of a look (R58): once per call, after the claim of `out`. For a request with `unit`
 /// or `intent` whose probe was parsed, the probe's reading is recorded on the host object of the PC
 /// before the decisions (R76), once and without a retry; whether the store took it changes no
@@ -219,6 +279,9 @@ fn decide(s: &mut impl System, q: &Request, reading: &mut Option<bool>) -> Place
     else {
         return Place::Here("no_pc_in_policy");
     };
+    if author(&q.role) && !author_ready(s, q) {
+        return Place::Here("pc_not_ready");
+    }
     let ping = [
         "ping",
         "--c",
@@ -290,6 +353,8 @@ pub(super) struct Staged {
     pub(super) input: File,
     pub(super) nonce: String,
     pub(super) words: Vec<String>,
+    /// The commit of `cwd`'s `HEAD` the payload sent: an author's commits descend from it (R83).
+    head: String,
     _stage: Stage,
 }
 /// A tar of `members` of `dir` into `file`.
@@ -325,7 +390,12 @@ pub(super) fn stage(
 ) -> Result<Staged, &'static str> {
     let nonce = new_session_id(s).map_err(|_| "nonce")?;
     let ctx = Ctx::own();
-    let limits = q.limits.as_ref().ok_or("limits")?;
+    // An author without `limits` gets the scratch directory under the view's `/tmp` (R83).
+    let (scratch, read_only) = match &q.limits {
+        Some(l) => (l.scratch.as_str(), l.read_only.as_slice()),
+        None if author(&q.role) => (AUTHOR_SCRATCH, &[][..]),
+        None => return Err("limits"),
+    };
     let dir = ctx.temp_dir().join(format!("ap-stage.{nonce}"));
     fs::DirBuilder::new()
         .mode(0o700)
@@ -376,10 +446,10 @@ pub(super) fn stage(
             members.push("main.bundle");
         }
     }
-    if !limits.read_only.is_empty() {
+    if !read_only.is_empty() {
         fs::create_dir(x.join("ro")).map_err(|_| "stage")?;
         let mut names = vec![];
-        for (i, (path, _)) in limits.read_only.iter().enumerate() {
+        for (i, (path, _)) in read_only.iter().enumerate() {
             fs::copy(path, x.join("ro").join(i.to_string())).map_err(|_| "read_only")?;
             names.extend_from_slice(path.as_bytes());
             names.push(0);
@@ -416,7 +486,7 @@ pub(super) fn stage(
         nonce.clone(),
         q.timeout.to_string(),
         q.cwd.clone(),
-        limits.scratch.clone(),
+        scratch.to_owned(),
         session.to_owned(),
     ];
     words.extend(outside);
@@ -427,6 +497,7 @@ pub(super) fn stage(
         input,
         nonce,
         words,
+        head: tree.head,
         _stage: guard,
     })
 }
@@ -472,4 +543,233 @@ pub(super) fn limits_member(q: &Request) -> Value {
         }
     }
     limits
+}
+
+/// What the return of an author's commits found (R83): the attempt's `pc_commits`.
+pub(super) struct Commits {
+    /// The bundle's `HEAD`, when an answer carried one.
+    head: Option<String>,
+    applied: bool,
+    /// Null when applied; else why not.
+    reason: Option<&'static str>,
+}
+impl Commits {
+    fn not(head: Option<String>, reason: &'static str) -> Self {
+        Commits {
+            head,
+            applied: false,
+            reason: Some(reason),
+        }
+    }
+    /// The attempt's member `pc_commits`.
+    pub(super) fn member(&self) -> Value {
+        json!({"head": self.head, "applied": self.applied, "reason": self.reason})
+    }
+    /// Every reason but null and `none` makes the state `failed`.
+    pub(super) fn fails(&self) -> bool {
+        !matches!(self.reason, None | Some("none"))
+    }
+}
+/// The return of an author's commits (R83), after R60's fetch: one call of the fixed text
+/// `ap-stage-commits`, then here, to the first refusal, the pack's `index-pack --strict`, the fetch
+/// of the bundle's `HEAD` to `refs/ap-pc/<nonce>`, the roster check of each commit, and the
+/// fast-forward that keeps the PC's commit ids.
+pub(super) fn commits(s: &mut impl System, q: &Request, p: &Placed, made: &Staged) -> Commits {
+    let text = format!(
+        "bash -c {} ap-stage-commits {} {} {}",
+        quote(COMMITS),
+        quote(&p.stages.work),
+        quote(&p.key),
+        quote(&made.nonce)
+    );
+    let (program, args) = through_env(s, &["ssh", &p.stages.ssh, &text]);
+    let out = match s.call_limit(&program, &args, &Value::Null, COMMITS_MS, COMMITS_BOUND) {
+        Ok(r) if r.success => r.stdout,
+        Ok(_) => return Commits::not(None, "fetch"),
+        Err(f) if f.detail["cause"] == "output_too_large" => return Commits::not(None, "bound"),
+        Err(_) => return Commits::not(None, "fetch"),
+    };
+    if out.len() as u64 > COMMITS_BOUND {
+        return Commits::not(None, "bound");
+    }
+    if let Some(word) = out.strip_prefix(b"ap-stage-commits: ") {
+        let reason = match word {
+            b"none\n" => "none",
+            b"unrelated\n" => "unrelated",
+            b"over\n" => "bound",
+            _ => "fetch",
+        };
+        return Commits::not(None, reason);
+    }
+    let Some((head, pack)) = bundle(&out) else {
+        return Commits::not(None, "fetch");
+    };
+    let reason = apply(s, q, made, &head, &out, pack);
+    Commits {
+        applied: reason.is_none(),
+        head: Some(head),
+        reason,
+    }
+}
+/// A bundle of one ref, `HEAD` (R83): its commit, and where its pack begins (after the header's
+/// first empty line). None for any other answer.
+fn bundle(bytes: &[u8]) -> Option<(String, usize)> {
+    let end = bytes.windows(2).position(|w| w == b"\n\n")?;
+    let header = std::str::from_utf8(&bytes[..end]).ok()?;
+    let mut lines = header.lines();
+    if !matches!(lines.next()?, "# v2 git bundle" | "# v3 git bundle") {
+        return None;
+    }
+    let mut head = None;
+    for line in lines {
+        if line.starts_with('-') || line.starts_with('@') {
+            continue;
+        }
+        let (id, name) = line.split_once(' ')?;
+        if name != "HEAD" || !check::is_hex(id) || head.is_some() {
+            return None;
+        }
+        head = Some(id.to_owned());
+    }
+    Some((head?, end + 2))
+}
+/// The four steps of R83 here, to the first refusal: None when the commits were applied, else the
+/// reason.
+fn apply(
+    s: &mut impl System,
+    q: &Request,
+    made: &Staged,
+    head: &str,
+    bytes: &[u8],
+    pack: usize,
+) -> Option<&'static str> {
+    let ctx = Ctx::own();
+    let clean = super::base_env(s, &[]);
+    let dir = ctx.temp_dir().join(format!("ap-commits.{}", made.nonce));
+    if fs::DirBuilder::new().mode(0o700).create(&dir).is_err() {
+        return Some("fetch");
+    }
+    let _guard = Stage(dir.clone());
+    let private = |name: &str, bytes: &[u8]| -> Option<PathBuf> {
+        let file = dir.join(name);
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&file)
+            .ok()?;
+        f.write_all(bytes).ok()?;
+        Some(file)
+    };
+    let (Some(whole), Some(pack)) = (private("bundle", bytes), private("pack", &bytes[pack..]))
+    else {
+        return Some("fetch");
+    };
+    // Each `git` here: this process's fixed short list alone, no hook or fsmonitor program.
+    let git = |words: &[&str], input: Option<&Path>, index: Option<&Path>| -> Option<Vec<u8>> {
+        let mut c: Command = ctx.command("git");
+        c.env_clear()
+            .envs(clean.iter().map(|(k, v)| (k, v)))
+            .env("LC_ALL", "C")
+            .args(crate::review::GIT_SAFE)
+            .arg("-C")
+            .arg(&q.cwd)
+            .args(words)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if let Some(index) = index {
+            c.env("GIT_INDEX_FILE", index);
+        }
+        match input {
+            Some(file) => c.stdin(File::open(file).ok()?),
+            None => c.stdin(Stdio::null()),
+        };
+        let out = c.output().ok()?;
+        out.status.success().then_some(out.stdout)
+    };
+    // a. The pack, checked whole.
+    let indexed = git(
+        &["index-pack", "--strict", "--fix-thin", "--stdin"],
+        Some(&pack),
+        None,
+    );
+    if indexed.is_none() {
+        return Some("fetch");
+    }
+    // b. The bundle's `HEAD` to the launch's own ref (its prerequisites and connectivity checked).
+    let Some(whole) = whole.to_str() else {
+        return Some("fetch");
+    };
+    let target = format!("refs/ap-pc/{}", made.nonce);
+    let spec = format!("HEAD:{target}");
+    let fetched = git(
+        &["fetch", "-q", "--no-tags", "--no-write-fetch-head", whole, &spec],
+        None,
+        None,
+    );
+    let at = git(&["rev-parse", "-q", "--verify", &format!("{target}^{{commit}}")], None, None)
+        .and_then(check::line);
+    if fetched.is_none() || at.as_deref() != Some(head) {
+        return Some("fetch");
+    }
+    // c. The roster check: the host's `pre-commit` once for each commit since the launch's head,
+    // on an index of that commit, so each run sees the commit's change since that head.
+    if let Some(hooks) = s.git_hooks() {
+        let file = hooks.join("pre-commit");
+        if fs::metadata(&file).is_ok_and(|m| m.is_file()) {
+            let range = format!("{}..{target}", made.head);
+            let Some(list) = git(&["rev-list", "--reverse", &range], None, None) else {
+                return Some("roster");
+            };
+            let real = fs::canonicalize(&q.cwd).ok();
+            let (Ok(list), Some(real)) = (String::from_utf8(list), real.as_deref().and_then(Path::to_str))
+            else {
+                return Some("roster");
+            };
+            let index = dir.join("index");
+            let vars = s.environment();
+            for c in list.lines() {
+                let _ = fs::remove_file(&index);
+                if git(&["read-tree", c], None, Some(&index)).is_none()
+                    || fs::set_permissions(&index, fs::Permissions::from_mode(0o600)).is_err()
+                {
+                    return Some("roster");
+                }
+                let code = crate::door::pre_commit_once(&file, real, &vars, &index, ROSTER_BOUND);
+                if code != Some(0) {
+                    return Some("roster");
+                }
+            }
+        }
+    }
+    // d. The fast-forward: only from the launch's head, in a clean worktree, to a descendant.
+    let now = git(&["rev-parse", "-q", "--verify", "HEAD^{commit}"], None, None)
+        .and_then(check::line);
+    if now.as_deref() != Some(made.head.as_str()) {
+        return Some("moved");
+    }
+    let status = git(
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--ignore-submodules=all",
+        ],
+        None,
+        None,
+    );
+    if !status.is_some_and(|o| o.is_empty()) {
+        return Some("dirty");
+    }
+    if git(&["merge-base", "--is-ancestor", &made.head, &target], None, None).is_none() {
+        return Some("unrelated");
+    }
+    let merged = git(&["merge", "--ff-only", "-q", &target], None, None);
+    let after = git(&["rev-parse", "-q", "--verify", "HEAD^{commit}"], None, None)
+        .and_then(check::line);
+    if merged.is_none() || after.as_deref() != Some(head) {
+        return Some("merge");
+    }
+    let _ = git(&["update-ref", "-d", &target], None, None);
+    None
 }

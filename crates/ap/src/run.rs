@@ -1669,9 +1669,15 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
     // No writer stage without `limits` (R53); no Codex stage without `limits` (R65).
     require!(role != "writer" || limits.is_some() => "invalid_input", "limits");
     require!(runtime != Runtime::Codex || limits.is_some() => "invalid_input", "limits");
-    // A stage on the PC (R57, R78): a Claude reviewer's or writer's, with `limits` of `scratch`
-    // and `read_only` files of at most 1 MiB, and without `resume`, `mcp_config` and `expect.file`.
+    // A stage on the PC (R57, R78, R83): a Claude reviewer's or writer's, with `limits` of
+    // `scratch` and `read_only` files of at most 1 MiB, and without `resume`, `mcp_config` and
+    // `expect.file`; or a Claude implementer's or fixer's without any of these four. No request
+    // with `host` continues a dirty worktree or holds a GitHub credential in its `env` (R83).
     if host {
+        let token = env
+            .iter()
+            .any(|(k, _)| pc::GITHUB_TOKENS.contains(&k.as_str()));
+        require!(!continue_dirty && !token => "invalid_input", "host");
         let regular =
             |p: &String| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() <= 1 << 20);
         let fits = limits.as_ref().is_some_and(|l| {
@@ -1679,7 +1685,10 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
             l.write.is_empty() && l.over.is_empty() && !l.show && paths
         });
         let plain = fits && resume.is_none() && mcp.is_empty() && expect_file.is_none();
-        require!(pc::admitted(runtime, role, plain) => "invalid_input", "host");
+        let bare = limits.is_none() && resume.is_none() && mcp.is_empty() && expect_file.is_none();
+        let admitted =
+            pc::admitted(runtime, role, plain) || pc::author_admitted(runtime, role, bare);
+        require!(admitted => "invalid_input", "host");
     }
     // A typed answer is the Claude CLI's: its answer is the object, not a text with a first line.
     let schema = match r.get("answer_schema") {
@@ -1862,13 +1871,17 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
         p.admit(runtime, role, &model, &accounts)?;
     }
     let pc = policy.as_ref().and_then(|p| p.pc.clone());
+    // What the PC's side is given (R59, R83): the request's `env`, `ONT_ROLE` and `ONT_AGENT`, an
+    // author's `GIT_AUTHOR_*` and `GIT_COMMITTER_*` with `git_author`, and `AP_HOST=pc`.
     let pc_env: Vec<(String, String)> = if host {
         let mut all = env.clone();
-        all.extend(
-            identity(runtime, (actor_role, &model), false)
-                .into_iter()
-                .filter(|(k, _)| k == "ONT_ROLE" || k == "ONT_AGENT"),
-        );
+        all.retain(|(k, _)| k != "AP_HOST");
+        all.extend(identity(
+            runtime,
+            (actor_role, &model),
+            git_author && pc::author(role),
+        ));
+        all.push(("AP_HOST".into(), "pc".into()));
         all
     } else {
         vec![]
@@ -3379,6 +3392,50 @@ struct Launch<'a> {
     /// the request has no `unit` or `intent`.
     reading: Option<bool>,
 }
+/// A record before its launch: `running`, on `account`, resuming `resume` when given.
+fn fresh_record(q: &Request, account: &str, resume: Option<&str>, object: &Object) -> Value {
+    json!({
+        "role": q.role, "runtime": q.runtime.word(),
+        "model": q.model, "effort": q.effort,
+        "account": account, "session": resume, "cwd": q.cwd, "unit": null,
+        "prompt": {"path": q.prompt, "sha256": q.prompt_sha256},
+        "answer": null, "start": stamp(SystemTime::now()), "end": null, "state": "running",
+        "turns": null,
+        "tokens": {"input": null, "output": null, "cache_read": null, "cache_creation": null},
+        "permission_denials": [], "results": 0, "expect_met": null,
+        "expect_file_before": q.expect_before, "unmet": null,
+        "resumes": q.resume.as_ref().map(|(_, _, file)| file), "limit": null,
+        "compact_window": q.compact_window,
+        "compact_percent": q.compact_percent,
+        "policy": policy_member(q),
+        "run_object": object.member(),
+    })
+}
+/// The record's `host_reading` (R63, R76): whether the store took the PC's reading.
+fn reading_member(reading: Option<bool>) -> Value {
+    match reading {
+        None => Value::Null,
+        Some(true) => json!("recorded"),
+        Some(false) => json!("not_recorded"),
+    }
+}
+/// The record of an author with `host` that R58 placed here (R83): it launched nothing, so it has
+/// no attempt; `failed` with `unmet` `launch`, `host` `local` (the caller sets `host_reason`).
+fn unplaced(q: &Request, account: &str, object: &Object, reading: Option<bool>) -> Value {
+    let mut record = fresh_record(q, account, None, object);
+    record["state"] = json!("failed");
+    record["unmet"] = json!("launch");
+    record["end"] = json!(stamp(SystemTime::now()));
+    record["host"] = json!("local");
+    record["host_reason"] = Value::Null;
+    record["host_reading"] = reading_member(reading);
+    record["attempts"] = json!([]);
+    record["cpu_seconds"] = cpu_sum(&record["attempts"]);
+    if let Some((path, _, sha256)) = &q.schema {
+        record["answer_schema"] = json!({"path": path, "sha256": sha256});
+    }
+    record
+}
 /// One launch on one account, after the launches `earlier` (their entries of `attempts`); with a
 /// `lead` its input holds that text first; it resumes the session `resume` when one is given, else
 /// it is a new session. Returns the final record, whether the session did work, and whether every
@@ -3409,22 +3466,7 @@ fn attempt(
     // The continuation is the text of a fresh call; a resumed call's text is a move's; an ask is
     // neither.
     let continued = lead.is_some() && q.resume.is_none() && !ask;
-    let mut record = json!({
-        "role": q.role, "runtime": q.runtime.word(),
-        "model": q.model, "effort": q.effort,
-        "account": account, "session": resume, "cwd": q.cwd, "unit": null,
-        "prompt": {"path": q.prompt, "sha256": q.prompt_sha256},
-        "answer": null, "start": stamp(SystemTime::now()), "end": null, "state": "running",
-        "turns": null,
-        "tokens": {"input": null, "output": null, "cache_read": null, "cache_creation": null},
-        "permission_denials": [], "results": 0, "expect_met": null,
-        "expect_file_before": q.expect_before, "unmet": null,
-        "resumes": q.resume.as_ref().map(|(_, _, file)| file), "limit": null,
-        "compact_window": q.compact_window,
-        "compact_percent": q.compact_percent,
-        "policy": policy_member(q),
-        "run_object": object.member(),
-    });
+    let mut record = fresh_record(q, account, resume, object);
     // A key launch (R54) runs on the API credit; a Claude stage's every launch says which it is (R56).
     // A launch on the PC runs on that account's sign-in, never on a key (R59).
     let key_file = Some(q.runtime)
@@ -3446,14 +3488,13 @@ fn attempt(
         record["host"] = json!(host);
         record["host_reason"] = json!(reason);
         // Whether the store took the PC's reading (R76): said, never dropped.
-        record["host_reading"] = match host_reading {
-            None => Value::Null,
-            Some(true) => json!("recorded"),
-            Some(false) => json!("not_recorded"),
-        };
+        record["host_reading"] = reading_member(host_reading);
         entry["host"] = json!(host);
         if let Some(p) = pc {
             entry["egress_lines"] = Value::Null;
+            if pc::author(&q.role) {
+                entry["pc_commits"] = Value::Null;
+            }
             entry["pc_config"] = json!(p.config);
             entry["limits"] = pc::limits_member(q);
             record["limits"] = pc::limits_member(q);
@@ -3906,9 +3947,16 @@ fn attempt(
     drop(agy_sign);
     drop(codex_sign);
     // The proxy's lines of a launch on the PC, fetched once the launch has ended (R60).
+    let mut returned = None;
     if let (Some(p), Some(made)) = (pc, &staged) {
         let lines = pc::fetch(s, q, p, &made.nonce);
         record["attempts"][earlier.len()]["egress_lines"] = json!(lines);
+        // An author's commits come back after the fetch (R83).
+        if pc::author(&q.role) {
+            let c = pc::commits(s, q, p, made);
+            record["attempts"][earlier.len()]["pc_commits"] = c.member();
+            returned = Some(c);
+        }
     }
     // The writer is stopped: the stream is read to its end, a last line without newline included.
     loop {
@@ -3950,6 +3998,11 @@ fn attempt(
         }
     };
     record["state"] = json!(state);
+    // Commits that did not come back, but those of a launch that made none, fail the stage (R83).
+    if returned.as_ref().is_some_and(pc::Commits::fails) {
+        record["state"] = json!("failed");
+        record["unmet"] = json!("pc_commits");
+    }
     if !stopped {
         // Something of the stage may still live: never `ok`.
         record["state"] = json!("failed");
@@ -4437,7 +4490,11 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
         // What a launch here needs (R4, R13, R17): made once, after the claim and before the first
         // launch here, which for a request placed on the PC is the way back's (R62).
         let hooks = host_hooks(s, &q);
-        let mut here = placed.is_none().then(|| make_here(s, &q, hooks.as_deref()));
+        // An author with `host` has no way back (R83): placed here, or lost on the PC, it
+        // launches nothing here.
+        let author = q.host && pc::author(&q.role);
+        let mut here =
+            (placed.is_none() && !author).then(|| make_here(s, &q, hooks.as_deref()));
         // When the last launch began: it and its ask share one `timeout_seconds` (R20).
         let mut began = s.now();
         // The calls of `claude auth status` of this call, by account (`specs/ap/run-limits.md` R15).
@@ -4493,7 +4550,14 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
             }
             lost = clean && last["state"] != "ok";
         }
-        if placed.is_none() || lost {
+        if author && (placed.is_none() || lost) {
+            if placed.is_none() {
+                last = unplaced(&q, &accounts[0], &object, host_reading);
+            }
+            last["state"] = json!("failed");
+            last["host_reason"] = json!(if lost { Some("pc_lost") } else { reason });
+            clean &= persist(&q.out, &last);
+        } else if placed.is_none() || lost {
             // A launch here: the first of the call, or the one launch that follows a launch on
             // the PC that did not end `ok` (R62), with a new session and the request's prompt.
             let here = here.get_or_insert_with(|| make_here(s, &q, hooks.as_deref()));

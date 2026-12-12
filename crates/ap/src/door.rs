@@ -1158,19 +1158,97 @@ fn call_fn(shared: &Shared, client: &Arc<Client>, name: &str, input: &Value) -> 
 /// The environment of the programs of a `hook` request: the port's, without every `GIT_` variable
 /// and `AP_DOOR` (R9).
 fn hook_environment(shared: &Shared) -> Vec<(&str, &str)> {
+    plain_environment(&shared.vars)
+}
+/// `vars` without every `GIT_` variable and `AP_DOOR` (R9).
+fn plain_environment(vars: &[(String, String)]) -> Vec<(&str, &str)> {
     let plain = |k: &str| !k.starts_with("GIT_") && k != "AP_DOOR";
-    shared
-        .vars
-        .iter()
+    vars.iter()
         .filter(|(k, _)| plain(k))
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect()
 }
-/// Starts `cmd` in a process group of its own, registered with the request, and waits for it until
+/// The owner of the process group of a program: a request of the door, or a call of `ap run`
+/// outside any door (`specs/ap/run.md` R83).
+trait Group {
+    /// The group `pid` started.
+    fn started(&self, pid: u32);
+    /// The deadline passed: every program of the owner is killed.
+    fn bound(&self);
+    fn finished(&self, pid: u32);
+}
+impl Group for Req {
+    fn started(&self, pid: u32) {
+        Req::started(self, pid);
+    }
+    fn bound(&self) {
+        self.end("bound");
+    }
+    fn finished(&self, pid: u32) {
+        Req::finished(self, pid);
+    }
+}
+/// The owner of one program started outside any door: its group, and whether its deadline passed.
+#[derive(Default)]
+struct Alone {
+    pid: Mutex<Option<u32>>,
+    passed: AtomicBool,
+}
+impl Group for Alone {
+    fn started(&self, pid: u32) {
+        *lock(&self.pid) = Some(pid);
+    }
+    fn bound(&self) {
+        self.passed.store(true, Ordering::SeqCst);
+        if let Some(pid) = *lock(&self.pid) {
+            kill_group(pid);
+        }
+    }
+    fn finished(&self, _pid: u32) {
+        *lock(&self.pid) = None;
+    }
+}
+/// The command of the host's `pre-commit` (R9): no argument, its working directory `cwd`, its
+/// standard input and output `/dev/null`, its standard error piped, exactly `vars`, the index
+/// `index` and the two settings that keep every `git` it starts from a hook or fsmonitor program.
+fn hook_command(file: &Path, cwd: &str, vars: Vec<(&str, &str)>, index: &OsStr) -> Command {
+    let mut hook = Command::new(file);
+    hook.current_dir(cwd)
+        .env_clear()
+        .envs(vars)
+        .env("GIT_INDEX_FILE", index)
+        .env("GIT_CONFIG_COUNT", "2")
+        .env("GIT_CONFIG_KEY_0", "core.hooksPath")
+        .env("GIT_CONFIG_VALUE_0", "/dev/null")
+        .env("GIT_CONFIG_KEY_1", "core.fsmonitor")
+        .env("GIT_CONFIG_VALUE_1", "false")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    hook
+}
+/// The host's `pre-commit` run once outside any door (`specs/ap/run.md` R83): as R9 runs it, in
+/// the environment `vars` without every `GIT_` variable and `AP_DOOR`, with `GIT_INDEX_FILE`
+/// `index`, in a process group of its own, bounded by `bound`, past which the group is killed. Its
+/// exit status (128 plus the signal's number when a signal ended it), or None when it could not be
+/// started or passed its bound.
+pub(crate) fn pre_commit_once(
+    file: &Path,
+    cwd: &str,
+    vars: &[(String, String)],
+    index: &Path,
+    bound: Duration,
+) -> Option<i32> {
+    let owner = Alone::default();
+    let hook = hook_command(file, cwd, plain_environment(vars), index.as_os_str());
+    let (status, _) = run_group(&owner, hook, Instant::now() + bound, first_line)?;
+    (!owner.passed.load(Ordering::SeqCst)).then(|| check::code(status))
+}
+/// Starts `cmd` in a process group of its own, registered with its owner, and waits for it until
 /// `deadline`, with what `reader` keeps of its standard error (piped). Past the deadline the
-/// request ends `bound`. None when the program cannot be started.
+/// owner is told (a request ends `bound`). None when the program cannot be started.
 fn run_group(
-    req: &Req,
+    req: &(impl Group + ?Sized),
     mut cmd: Command,
     deadline: Instant,
     reader: impl FnOnce(std::process::ChildStderr) -> Vec<u8> + Send + 'static,
@@ -1192,7 +1270,7 @@ fn run_group(
             Ok(Some(status)) => break Some(status),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
             _ => {
-                req.end("bound");
+                req.bound();
                 let _ = child.kill();
                 break child.wait().ok();
             }
@@ -1204,7 +1282,7 @@ fn run_group(
         let left = deadline.saturating_duration_since(Instant::now());
         match rx.recv_timeout(left.max(Duration::from_millis(100))) {
             Ok(bytes) => break bytes,
-            Err(mpsc::RecvTimeoutError::Timeout) => req.end("bound"),
+            Err(mpsc::RecvTimeoutError::Timeout) => req.bound(),
             Err(mpsc::RecvTimeoutError::Disconnected) => break vec![],
         }
     };
@@ -1246,23 +1324,17 @@ fn call_hook(
     let Some(a) = git_dir(shared, req, cwd) else {
         return Closing::Refused("not_admitted".into(), "dir".into());
     };
-    let mut hook = Command::new(file);
-    hook.current_dir(cwd)
-        .env_clear()
-        .envs(hook_environment(shared))
-        .env("GIT_INDEX_FILE", format!("{a}/{index}"))
-        .env("GIT_CONFIG_COUNT", "2")
-        .env("GIT_CONFIG_KEY_0", "core.hooksPath")
-        .env("GIT_CONFIG_VALUE_0", "/dev/null")
-        .env("GIT_CONFIG_KEY_1", "core.fsmonitor")
-        .env("GIT_CONFIG_VALUE_1", "false")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+    let index = format!("{a}/{index}");
+    let mut hook = hook_command(
+        file,
+        cwd,
+        hook_environment(shared),
+        OsStr::new(&index),
+    );
     if let Some(u) = &shared.stage.objects {
         hook.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &u.dir);
     }
-    let Some((status, line)) = run_group(req, hook, arrival + HOOK_BOUND, first_line) else {
+    let Some((status, line)) = run_group(&**req, hook, arrival + HOOK_BOUND, first_line) else {
         return Closing::Exit(127);
     };
     if !line.is_empty() {

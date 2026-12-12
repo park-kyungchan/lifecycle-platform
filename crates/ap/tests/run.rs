@@ -163,6 +163,8 @@ struct Fake {
     /// The units of launches on the PC: `systemctl stop` ends their group as a closed connection
     /// ends the PC's side (a hang-up first, then the kill).
     pc_units: std::collections::BTreeSet<String>,
+    /// The directory `git_hooks()` names (`specs/ap/run.md` R83): none unless a test makes one.
+    hooks: Option<PathBuf>,
 }
 /// The renewal home of an `agy` launch as the call `agy --print /usage` finds it
 /// (`specs/ap/run-limits.md` R21): the modes of the copy, of its directory and of the home, the
@@ -461,6 +463,7 @@ impl Fake {
             way: Arc::new(FakeWay::default()),
             foreign: vec![],
             pc_units: Default::default(),
+            hooks: None,
         }
     }
     /// How far the fake's clocks (`now` and `wall`) stand ahead of the real ones: the seconds the
@@ -884,6 +887,9 @@ impl System for Fake {
     }
     fn way_out(&self) -> Arc<dyn WayOut> {
         self.way.clone()
+    }
+    fn git_hooks(&self) -> Option<PathBuf> {
+        self.hooks.clone()
     }
 }
 fn code(r: Result<(Value, u8), Failure>) -> String {
@@ -11122,6 +11128,12 @@ case $1 in
       *ap-stage-fetch*)
         [ ! -e "$st/fetch-fail" ] || exit 1
         run | tee "$st/out.$n" ;;
+      *ap-stage-commits*)
+        [ ! -e "$st/commits-fail" ] || exit 1
+        if [ -e "$st/commits-answer" ]; then run > "$st/out.$n"; cat "$st/commits-answer"; exit 0; fi
+        # A pack that is not one: the bundle's header, then bytes no index-pack takes.
+        if [ -e "$st/commits-corrupt" ]; then run | sed -n '1,/^$/p'; printf 'PACKgarbage'; exit 0; fi
+        run | tee "$st/out.$n" ;;
       *)
         [ ! -e "$st/launch-fail" ] || exit 255
         if [ -e "$st/launch-lost" ]; then echo '{"type":"system","subtype":"init"}'; exit 255; fi
@@ -11223,6 +11235,25 @@ case $(cat "$here/mode" 2>/dev/null) in
     for _ in $(seq 1 90); do grep -q example-access-refreshed "$src" && break; sleep 0.5; done
     stat -c %i "$src" > "$here/signin.inode.2"; cat "$src" > "$here/signin.copy"
     result 'Verdict: accept\nhead' ;;
+  # An author's commits in the PC's repository of the key (the stand-in bwrap mounts nothing): the
+  # number in `commits` (default 1), then what `after` names: `dirty` (a file in the host's
+  # worktree), `moved` (a commit there), `orphan` (HEAD a commit of no parent), `planted` (a branch
+  # and a hook in the PC's repository).
+  commit) init
+    repo=$(echo @T@/pcwork/repos/*) tree=$(echo @T@/pcwork/trees/*)
+    pg() { git --git-dir="$repo" --work-tree="$tree" "$@"; }
+    for i in $(seq 1 "$(cat "$here/commits" 2>/dev/null || echo 1)"); do
+      echo "change $i" > "$tree/c$i.txt"
+      pg add "c$i.txt" && pg commit -q -m "c$i"
+    done > "$here/commit.out" 2>&1
+    case $(cat "$here/after" 2>/dev/null) in
+      dirty) echo dirt > "$PWD/dirt.txt" ;;
+      moved) git -C "$PWD" -c user.name=t -c user.email=t@t commit -q --allow-empty -m moved ;;
+      orphan) pg update-ref --no-deref HEAD "$(pg commit-tree -m orphan "$(pg write-tree)")" ;;
+      planted) pg branch planted && mkdir -p "$repo/hooks" && printf '#!/bin/sh\n' > "$repo/hooks/post-commit" ;;
+    esac
+    pg rev-parse HEAD > "$here/pc-head"
+    result 'done' ;;
   *) init; result 'Verdict: accept\nhead' ;;
 esac
 "#;
@@ -11424,7 +11455,10 @@ impl Fake {
     }
     fn ts_launches(&self) -> Vec<(u32, String)> {
         let rest = |a: &String| {
-            !a.contains("ap-stage-probe") && !a.contains("ap-stage-fetch") && a.starts_with("ssh")
+            !a.contains("ap-stage-probe")
+                && !a.contains("ap-stage-fetch")
+                && !a.contains("ap-stage-commits")
+                && a.starts_with("ssh")
         };
         self.ts_calls()
             .into_iter()
@@ -11566,6 +11600,7 @@ fn pc_r78_every_other_request_with_host_is_refused_before_any_effect() {
     let mut f = Fake::new();
     f.pc();
     let mut cases = vec![];
+    // An implementer or a fixer with `limits` (R83 admits one only without them).
     for role in ["implementer", "fixer"] {
         cases.push((pc_stage(&f, role, "x.md"), "invalid_input@host"));
     }
@@ -15609,4 +15644,416 @@ fn r47_agy_account_with_gemini_config_is_admitted_and_never_linked() {
         "bwrap args must bind nothing under .gemini/config except skills: {after:?}"
     );
     assert!(tpl_mcp.is_file(), "template mcp_config.json stays intact");
+}
+
+/// An author on the PC (`specs/ap/run.md` R83): a Claude `role` with `host` pc and `git_author`,
+/// without `limits`.
+fn pc_author(f: &Fake, role: &str, out: &str) -> Value {
+    let mut r = f.request(out);
+    r["role"] = json!(role);
+    r["host"] = json!("pc");
+    r["git_author"] = json!(true);
+    r
+}
+/// The host's hooks (R83): a synthetic `pre-commit` in `<t>/hooks` that notes each run and the
+/// names it sees staged against `HEAD` in `<t>/hooks.log`, and refuses when `refuse`.
+fn pc_hooks(f: &mut Fake, refuse: bool) {
+    let dir = f.t.join("hooks");
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = f.p("hooks.log");
+    executable(
+        &dir.join("pre-commit"),
+        &format!(
+            "#!/bin/sh\n{{ echo run; git diff --cached --name-only; }} >> '{log}'\nexit {}\n",
+            u8::from(refuse)
+        ),
+    );
+    forks::settled();
+    f.hooks = Some(dir);
+}
+/// The PC's repository of the key.
+fn pc_repo(f: &Fake) -> String {
+    format!("{}/repos/{}", f.p("pcwork"), f.key())
+}
+/// The commit the fake CLI left at `HEAD` of the PC's repository.
+fn pc_head(f: &Fake) -> String {
+    std::fs::read_to_string(f.t.join("pcbin/pc-head"))
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+/// The env words (`NAME=value`) of the launch `n` on the PC.
+fn pc_env_words(f: &Fake, n: u32) -> Vec<String> {
+    let w = f.launch_words(n);
+    let count: usize = w[17].parse().unwrap();
+    w[18..18 + count].to_vec()
+}
+
+// spec: specs/ap/run.md#R83
+#[test]
+fn pc_r83_an_applied_bundle_keeps_the_pc_commit_ids() {
+    let mut f = Fake::new();
+    f.pc();
+    pc_hooks(&mut f, false);
+    f.pc_mode("commit");
+    std::fs::write(f.t.join("pcbin/commits"), "2").unwrap();
+    std::fs::write(f.t.join("pcbin/after"), "planted").unwrap();
+    let cwd = f.p("cwd");
+    let before = git_in(&cwd, &["rev-parse", "HEAD"]);
+    let (v, status) = f.run(&pc_author(&f, "implementer", "x.md")).unwrap();
+    assert_eq!(status, 0, "{v} {}", f.ts("stderr.3"));
+    assert_eq!(
+        (&v["state"], &v["host"], &v["host_reason"]),
+        (&json!("ok"), &json!("pc"), &Value::Null),
+        "{v}"
+    );
+    let head = pc_head(&f);
+    assert_eq!(
+        v["attempts"][0]["pc_commits"],
+        json!({"head": head, "applied": true, "reason": null}),
+        "{v}"
+    );
+    // The branch moved to the PC's own commit ids, by a fast-forward; the launch's ref is gone.
+    assert_eq!(git_in(&cwd, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git_in(&cwd, &["rev-parse", "HEAD~2"]), before);
+    assert_eq!(git_in(&cwd, &["symbolic-ref", "HEAD"]), "refs/heads/main");
+    assert_eq!(git_in(&cwd, &["for-each-ref", "refs/ap-pc"]), "");
+    assert_eq!(git_in(&cwd, &["status", "--porcelain"]), "");
+    // The commits' author and committer are the stage's identity (R5), given to the PC (point 3).
+    assert_eq!(
+        git_in(&cwd, &["log", "-1", "--format=%an|%ae|%cn|%ce"]),
+        "implementer sonnet|implementer.sonnet@agents.invalid|implementer sonnet|implementer.sonnet@agents.invalid"
+    );
+    // The roster check ran once per commit, each seeing the commit's whole change since the head.
+    assert_eq!(
+        std::fs::read_to_string(f.p("hooks.log")).unwrap(),
+        "run\nc1.txt\nrun\nc1.txt\nc2.txt\n"
+    );
+    // The PC's repository after the CLI: HEAD detached at its commit, no branch, ref or hook the
+    // CLI made, no bundle or marker left once the return took it.
+    let repo = pc_repo(&f);
+    assert_eq!(
+        std::fs::read_to_string(format!("{repo}/HEAD")).unwrap().trim(),
+        head
+    );
+    let refs = git_in(&repo, &["for-each-ref", "--format=%(refname)"]);
+    for r in refs.lines() {
+        assert!(
+            ["refs/remotes/origin/main", "refs/ap-check/head", "refs/ap-check/main"].contains(&r),
+            "{refs}"
+        );
+    }
+    assert!(!Path::new(&format!("{repo}/hooks")).exists());
+    let left: Vec<_> = std::fs::read_dir(f.t.join("pcwork/egress"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".bundle") || n.ends_with(".marker"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    assert_eq!(f.ts_call("ap-stage-commits").len(), 1);
+    // The launch: the scratch under the view's /tmp, the identity and AP_HOST in its env words, the
+    // repository writable at cwd/.git and its excludes file read-only at its own path.
+    let n = f.ts_launches()[0].0;
+    assert_eq!(f.launch_words(n)[9], "/tmp/ap-scratch");
+    let env = pc_env_words(&f, n);
+    for w in [
+        "AP_HOST=pc",
+        "ONT_ROLE=implementer",
+        "GIT_AUTHOR_NAME=implementer sonnet",
+        "GIT_COMMITTER_EMAIL=implementer.sonnet@agents.invalid",
+    ] {
+        assert!(env.contains(&w.to_owned()), "{w} {env:?}");
+    }
+    assert_eq!(env.last().unwrap(), "AP_HOST=pc");
+    let words: Vec<String> = f.ts("bwrap.1").lines().map(str::to_owned).collect();
+    let has = |w: &[&str]| {
+        words
+            .windows(w.len())
+            .any(|x| x.iter().zip(w).all(|(a, b)| a == b))
+    };
+    let excludes = format!("{repo}/ap-check-excludes");
+    assert!(has(&["--bind", &repo, &format!("{cwd}/.git")]), "{words:?}");
+    assert!(has(&["--ro-bind", &excludes, &excludes]), "{words:?}");
+}
+
+// spec: specs/ap/run.md#R83
+#[test]
+fn pc_r83_an_index_pack_or_roster_refusal_leaves_the_branch() {
+    for case in ["roster", "pack"] {
+        let mut f = Fake::new();
+        f.pc();
+        pc_hooks(&mut f, case == "roster");
+        f.pc_mode("commit");
+        if case == "pack" {
+            f.ts_flag("commits-corrupt");
+        }
+        let cwd = f.p("cwd");
+        let before = git_in(&cwd, &["rev-parse", "HEAD"]);
+        let (v, status) = f.run(&pc_author(&f, "fixer", "x.md")).unwrap();
+        assert_eq!(status, 3, "{case} {v}");
+        let head = pc_head(&f);
+        let reason = if case == "roster" { "roster" } else { "fetch" };
+        assert_eq!(
+            v["attempts"][0]["pc_commits"],
+            json!({"head": head, "applied": false, "reason": reason}),
+            "{case} {v}"
+        );
+        assert_eq!(
+            (&v["state"], &v["unmet"], &v["host"], &v["host_reason"]),
+            (
+                &json!("failed"),
+                &json!("pc_commits"),
+                &json!("pc"),
+                &json!("pc_lost")
+            ),
+            "{case} {v}"
+        );
+        // No launch here (no way back), and the branch did not move.
+        assert_eq!(f.launches.len(), 1, "{case}");
+        assert_eq!(git_in(&cwd, &["rev-parse", "HEAD"]), before, "{case}");
+        let kept = git_in(&cwd, &["for-each-ref", "--format=%(objectname)", "refs/ap-pc"]);
+        let log = std::fs::read_to_string(f.p("hooks.log")).unwrap_or_default();
+        if case == "roster" {
+            // The refused commits stay at the launch's ref; the hook ran on the first only.
+            assert_eq!(kept, head);
+            assert_eq!(log, "run\nc1.txt\n");
+        } else {
+            assert_eq!((kept.as_str(), log.as_str()), ("", ""));
+        }
+    }
+}
+
+// spec: specs/ap/run.md#R83
+#[test]
+fn pc_r83_each_marker_and_answer_has_its_reason() {
+    for (case, reason, state) in [
+        ("none", "none", "ok"),
+        ("orphan", "unrelated", "failed"),
+        ("over", "bound", "failed"),
+        ("failed", "fetch", "failed"),
+        ("garbage", "fetch", "failed"),
+        ("silent", "fetch", "failed"),
+    ] {
+        let mut f = Fake::new();
+        f.pc();
+        match case {
+            "orphan" => {
+                f.pc_mode("commit");
+                std::fs::write(f.t.join("pcbin/after"), "orphan").unwrap();
+            }
+            "over" | "failed" => std::fs::write(
+                f.t.join("ts/commits-answer"),
+                format!("ap-stage-commits: {case}\n"),
+            )
+            .unwrap(),
+            "garbage" => std::fs::write(f.t.join("ts/commits-answer"), "garbage\n").unwrap(),
+            "silent" => f.ts_flag("commits-fail"),
+            _ => {}
+        }
+        let cwd = f.p("cwd");
+        let before = git_in(&cwd, &["rev-parse", "HEAD"]);
+        let (v, status) = f.run(&pc_author(&f, "implementer", "x.md")).unwrap();
+        assert_eq!(
+            v["attempts"][0]["pc_commits"],
+            json!({"head": null, "applied": false, "reason": reason}),
+            "{case} {v}"
+        );
+        assert_eq!(v["state"], state, "{case} {v}");
+        assert_eq!(status, if state == "ok" { 0 } else { 3 }, "{case}");
+        assert_eq!(git_in(&cwd, &["rev-parse", "HEAD"]), before, "{case}");
+        // What the PC's side wrote, as the return printed it.
+        let n = f.ts_call("ap-stage-commits")[0].0;
+        let printed = f.ts(&format!("out.{n}"));
+        match case {
+            "none" => assert_eq!(printed, "ap-stage-commits: none\n"),
+            "orphan" => assert_eq!(printed, "ap-stage-commits: unrelated\n"),
+            _ => {}
+        }
+    }
+}
+
+// spec: specs/ap/run.md#R83
+#[test]
+fn pc_r83_a_moved_or_dirty_worktree_is_not_merged() {
+    for after in ["moved", "dirty"] {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_mode("commit");
+        std::fs::write(f.t.join("pcbin/after"), after).unwrap();
+        let cwd = f.p("cwd");
+        let before = git_in(&cwd, &["rev-parse", "HEAD"]);
+        let (v, status) = f.run(&pc_author(&f, "implementer", "x.md")).unwrap();
+        assert_eq!(status, 3, "{after} {v}");
+        let head = pc_head(&f);
+        assert_eq!(
+            v["attempts"][0]["pc_commits"],
+            json!({"head": head, "applied": false, "reason": after}),
+            "{after} {v}"
+        );
+        let now = git_in(&cwd, &["rev-parse", "HEAD"]);
+        assert_ne!(now, head);
+        assert_eq!(now == before, after == "dirty", "{after}");
+        let kept = git_in(&cwd, &["for-each-ref", "--format=%(objectname)", "refs/ap-pc"]);
+        assert_eq!(kept, head, "{after}");
+    }
+}
+
+// spec: specs/ap/run.md#R83
+#[test]
+fn pc_r83_point_1_admits_a_bare_author_and_refuses_the_rest() {
+    let mut f = Fake::new();
+    f.pc();
+    std::fs::write(f.p("small.md"), "x").unwrap();
+    let author = |f: &Fake, k: &str, v: Value| {
+        let mut r = pc_author(f, "implementer", "x.md");
+        r[k] = v;
+        r
+    };
+    let mut cases = vec![
+        author(&f, "limits", json!({"scratch": f.p("scratch")})),
+        author(&f, "resume", json!({"record": f.p("e.run.json")})),
+        author(&f, "mcp_config", json!([f.p("small.md")])),
+        author(&f, "expect", json!({"file": f.p("o.txt")})),
+        author(&f, "continue_dirty", json!(true)),
+    ];
+    let mut look = f.look("x.md");
+    look["continue_dirty"] = json!(true);
+    cases.push(look);
+    for name in [
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GITHUB_ENTERPRISE_TOKEN",
+    ] {
+        cases.push(author(&f, "env", json!({name: "example"})));
+        let mut look = f.look("x.md");
+        look["env"] = json!({name: "example"});
+        cases.push(look);
+    }
+    let mut agy = f.agy("x.md");
+    agy["role"] = json!("implementer");
+    agy["host"] = json!("pc");
+    cases.push(agy);
+    for r in cases {
+        assert_eq!(code(f.run(&r)), "invalid_input@host", "{r}");
+        assert!(f.launches.is_empty() && f.ts_calls().is_empty(), "{r}");
+    }
+    // A bare implementer and a bare fixer are admitted and run on the PC.
+    for role in ["implementer", "fixer"] {
+        let mut f = Fake::new();
+        f.pc();
+        let (v, status) = f.run(&pc_author(&f, role, "x.md")).unwrap();
+        assert_eq!((status, &v["host"]), (0, &json!("pc")), "{role} {v}");
+        assert_eq!(f.ts_launches().len(), 1, "{role}");
+    }
+}
+
+// spec: specs/ap/run.md#R83
+#[test]
+fn pc_r83_an_author_placed_here_launches_nothing() {
+    for case in [
+        "detached",
+        "SSH_AUTH_SOCK",
+        "GIT_SSH_COMMAND",
+        "ONT_STORE",
+        "noping",
+    ] {
+        let mut f = Fake::new();
+        f.pc();
+        let mut r = pc_author(&f, "implementer", "x.md");
+        match case {
+            "detached" => {
+                git_in(&f.p("cwd"), &["checkout", "-q", "--detach"]);
+            }
+            "noping" => f.ts_flag("noping"),
+            name => r["env"] = json!({name: "example"}),
+        }
+        let (v, status) = f.run(&r).unwrap();
+        let reason = if case == "noping" {
+            "pc_unreachable"
+        } else {
+            "pc_not_ready"
+        };
+        assert_eq!(status, 3, "{case} {v}");
+        assert_eq!(
+            (
+                &v["state"],
+                &v["unmet"],
+                &v["host"],
+                &v["host_reason"],
+                &v["attempts"]
+            ),
+            (
+                &json!("failed"),
+                &json!("launch"),
+                &json!("local"),
+                &json!(reason),
+                &json!([])
+            ),
+            "{case} {v}"
+        );
+        assert_eq!(f.record("x.md")["host_reason"], reason, "{case}");
+        assert!(f.launches.is_empty(), "{case}");
+        // Point 2's decisions come before the ping: no `tailscale` at all.
+        let calls = f.ts_calls().len();
+        assert_eq!(calls, usize::from(case == "noping"), "{case}");
+    }
+}
+
+// spec: specs/ap/run.md#R83
+#[test]
+fn pc_r83_a_lost_author_has_no_way_back() {
+    let mut f = Fake::new();
+    f.pc();
+    f.ts_flag("launch-fail");
+    let (v, status) = f.run(&pc_author(&f, "implementer", "x.md")).unwrap();
+    assert_eq!(status, 3, "{v}");
+    assert_eq!(
+        (&v["state"], &v["host"], &v["host_reason"]),
+        (&json!("failed"), &json!("pc"), &json!("pc_lost")),
+        "{v}"
+    );
+    assert_eq!(f.launches.len(), 1);
+    assert_eq!(v["attempts"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v["attempts"][0]["pc_commits"]["reason"], "fetch", "{v}");
+}
+
+// spec: specs/ap/run.md#R83
+#[test]
+fn pc_r83_every_start_tidies_the_repository_and_only_an_author_writes_it() {
+    for role in ["reviewer", "writer"] {
+        let mut f = Fake::new();
+        f.pc();
+        let mut r = pc_stage(&f, role, "x.md");
+        r["git_author"] = json!(true);
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{role} {v}");
+        // A ref and a hook in the repository, as a stage that could write it would leave them.
+        let repo = pc_repo(&f);
+        let main = git_in(&f.p("cwd"), &["rev-parse", "refs/remotes/origin/main"]);
+        git_in(&repo, &["update-ref", "refs/heads/planted", &main]);
+        std::fs::create_dir_all(format!("{repo}/hooks")).unwrap();
+        std::fs::write(format!("{repo}/hooks/post-checkout"), "#!/bin/sh\n").unwrap();
+        std::fs::write(format!("{repo}/shallow"), format!("{main}\n")).unwrap();
+        let (v, status) = f.run(&pc_stage(&f, role, "y.md")).unwrap();
+        assert_eq!(status, 0, "{role} {v}");
+        assert_eq!(git_in(&repo, &["for-each-ref", "refs/heads"]), "", "{role}");
+        assert!(!Path::new(&format!("{repo}/hooks")).exists(), "{role}");
+        assert!(!Path::new(&format!("{repo}/shallow")).exists(), "{role}");
+        // Every launch on the PC gets AP_HOST=pc; only an author gets the commit identity.
+        let n = f.ts_launches()[0].0;
+        let env = pc_env_words(&f, n);
+        assert!(env.contains(&"AP_HOST=pc".to_owned()), "{env:?}");
+        assert!(!env.iter().any(|w| w.starts_with("GIT_")), "{env:?}");
+        let words: Vec<String> = f.ts("bwrap.1").lines().map(str::to_owned).collect();
+        let git = format!("{}/.git", f.p("cwd"));
+        let at = words.iter().position(|w| *w == git).unwrap();
+        assert_eq!(
+            (words[at - 2].as_str(), words[at - 1].as_str()),
+            ("--ro-bind", repo.as_str())
+        );
+        assert!(!words.iter().any(|w| w.ends_with("/ap-check-excludes")));
+        assert!(f.ts_call("ap-stage-commits").is_empty(), "{role}");
+    }
 }

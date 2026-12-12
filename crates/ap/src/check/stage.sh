@@ -5,6 +5,8 @@
 # <nonce> <seconds> <cwd> <scratch> <session> <the six words of the proxy's `outside` form, the socket
 # being the placeholder /ap-egress.sock> <n> <n words NAME=value> <the CLI's words>. The look runs in a
 # sandbox that is an allow-list; the proxy's lines go to <work>/egress/<nonce>.lines and nowhere else.
+# An implementer's or a fixer's commits (specs/ap/run.md R83) leave as <work>/egress/<nonce>.bundle, or
+# <work>/egress/<nonce>.marker says why none did; the PC pushes nothing and its repository has no remote.
 work=$1 key=$2 nonce=$3 limit=$4 cwd=$5 scratch=$6 session=$7
 shift 7
 start=$(date +%s)
@@ -110,14 +112,29 @@ for d in tmp homes egress; do
 done
 
 # The repository and the tree as `ap check` keeps them (check.md R6), and the ref origin/main.
-g() { git --git-dir="$repo" --work-tree="$tree" -c core.hooksPath=/dev/null -c gc.auto=0 -c maintenance.auto=false "$@"; }
-if [ -L "$repo" ] || [ ! -d "$repo" ] || [ ! -f "$repo/HEAD" ] || [ -L "$repo/HEAD" ]; then
+g() { git --git-dir="$repo" --work-tree="$tree" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false "$@"; }
+# The key's repository as every look finds it (specs/ap/run.md R83), which an author's view holds
+# writable: no hook, info, alternate or link to another repository, no shallow file, the fixed config
+# (no remote), every name replaced rather than written through.
+tidy() {
+  clean "$repo/hooks" "$repo/info" "$repo/commondir" "$repo/gitdir" "$repo/objects/info/alternates" \
+    "$repo/objects/info/http-alternates" "$repo/config" "$repo/shallow" &&
+    printf '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\texcludesFile = %s\n' "$repo/ap-check-excludes" > "$repo/config"
+}
+# Every ref but refs/remotes/origin/main, refs/ap-check/head and refs/ap-check/main goes; HEAD is
+# detached before.
+refs_only() {
+  g for-each-ref --format='delete %(refname)' |
+    grep -v -x -e 'delete refs/remotes/origin/main' -e 'delete refs/ap-check/head' -e 'delete refs/ap-check/main' |
+    g update-ref --no-deref --stdin
+}
+unsafe_repo() { [ -L "$repo" ] || [ ! -d "$repo" ] || [ ! -f "$repo/HEAD" ] || [ -L "$repo/HEAD" ] || [ -L "$repo/objects" ] || [ -L "$repo/refs" ]; }
+if unsafe_repo; then
   clean "$repo"
   git -c init.defaultBranch=main -c core.hooksPath=/dev/null init -q --bare -- "$repo" || bad "git init"
 fi
-clean "$repo/hooks" "$repo/info" "$repo/commondir" "$repo/gitdir" "$repo/objects/info/alternates" "$repo/objects/info/http-alternates" "$repo/index"
-mkdir -p -- "$repo/info" && cp -- "$in/exclude" "$repo/info/exclude" && cp -- "$in/global-excludes" "$repo/ap-check-excludes" &&
-  printf '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\texcludesFile = %s\n' "$repo/ap-check-excludes" > "$repo/config" ||
+clean "$repo/index" "$repo/ap-check-excludes"
+tidy && mkdir -p -- "$repo/info" && cp -- "$in/exclude" "$repo/info/exclude" && cp -- "$in/global-excludes" "$repo/ap-check-excludes" ||
   bad "repository"
 head=$(cat -- "$in/head")
 if [ -f "$in/head.bundle" ]; then
@@ -134,6 +151,7 @@ if [ -f "$in/extra/main" ]; then
 else
   g update-ref -d refs/remotes/origin/main 2>/dev/null
 fi
+refs_only || bad "refs"
 mkdir -p -- "$tree" && find "$tree" -mindepth 1 -maxdepth 1 -print0 | while IFS= read -r -d '' old; do clean "$old"; done
 tar -x -p -C "$tree" -f "$in/tree.tar" || bad "files"
 [ ! -e "$tree/.git" ] && [ ! -L "$tree/.git" ] && mkdir -- "$tree/.git" || bad "files"
@@ -377,14 +395,19 @@ setenv+=(--setenv PATH "/ap-bin:$PATH" --setenv HOME "$HOME" --setenv CLAUDE_CON
 inner='exec 3< <(exec python3 -I -c "$1" inside "$2" "$3" 2>/dev/null); IFS= read -r line <&3 || exit 97; [ "$line" = ready ] || exit 97; exec 3<&-; shift 3; exec "$@"'
 
 # A writer's tree is read-only at cwd (specs/ap/run.md R78): it writes only its home and its scratch.
-treebind=--bind
+# The key's repository is read-only at cwd/.git but for an implementer and a fixer (R83), whose view
+# also holds the repository's excludes file read-only at its own path.
+treebind=--bind gitbind=--ro-bind excludes=()
 [ "$role" = writer ] && treebind=--ro-bind
+case $role in implementer | fixer)
+  gitbind=--bind excludes=(--ro-bind "$repo/ap-check-excludes" "$repo/ap-check-excludes") ;;
+esac
 left=$((start + limit - $(date +%s)))
 [ "$left" -ge 1 ] || bad "time"
 # The CLI's input is a pipe, never a file: a file's path (it holds the nonce) shows in the look's own
 # /proc/self/fd/0. The lock's descriptor is closed for the sandbox.
 cat -- "$in/stdin" | timeout -k 10 "$left" nice -n 10 bwrap "${ns[@]}" "${view[@]}" \
-  "$treebind" "$tree" "$cwd" --ro-bind "$repo" "$cwd/.git" \
+  "$treebind" "$tree" "$cwd" "$gitbind" "$repo" "$cwd/.git" ${excludes[@]+"${excludes[@]}"} \
   ${readonly_binds[@]+"${readonly_binds[@]}"} \
   --bind "$run/scratch" "$scratch" \
   --bind "$home" "$home" ${credentials[@]+"${credentials[@]}"} \
@@ -393,4 +416,39 @@ cat -- "$in/stdin" | timeout -k 10 "$left" nice -n 10 bwrap "${ns[@]}" "${view[@
   bash -c "$inner" ap-inner "$prog" /ap-egress/ap-egress.sock "$port" "${cli[@]}" 9>&-
 rc=${PIPESTATUS[1]}
 touch -- "$work/used/$key"
+
+# An author's commits (specs/ap/run.md R83), still under the key's lock: the repository made as every
+# look finds it, HEAD first detached at its commit, then exactly one of <nonce>.bundle (mode 0600: what
+# HEAD adds to the look's head, when HEAD descends from it) or <nonce>.marker, one word: none (HEAD is
+# the look's head), unrelated (HEAD does not descend from it), over (a bundle over 64 MiB, removed) or
+# failed (no bundle could be made).
+commits() {
+  local out=$work/egress/$nonce.bundle mark=$work/egress/$nonce.marker word= c= a
+  rm -f -- "$out" "$mark"
+  if unsafe_repo || ! tidy; then
+    word=failed
+  elif ! c=$(g rev-parse -q --verify 'HEAD^{commit}') || ! g update-ref --no-deref HEAD "$c" || ! refs_only; then
+    word=failed
+  elif [ "$c" = "$head" ]; then
+    word=none
+  else
+    g merge-base --is-ancestor "$head" "$c" 2>/dev/null
+    a=$?
+    if [ "$a" = 1 ]; then
+      word=unrelated
+    elif [ "$a" != 0 ]; then
+      word=failed
+    elif (umask 077 && g bundle create -q "$out" HEAD "^$head" 2>/dev/null) && chmod 0600 -- "$out"; then
+      if [ "$(stat -c %s -- "$out")" -gt 67108864 ]; then
+        rm -f -- "$out"
+        word=over
+      fi
+    else
+      rm -f -- "$out"
+      word=failed
+    fi
+  fi
+  [ -z "$word" ] || (umask 077 && printf '%s\n' "$word" > "$mark")
+}
+case $role in implementer | fixer) commits ;; esac
 exit "$rc"
