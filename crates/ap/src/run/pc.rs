@@ -618,7 +618,8 @@ pub(super) fn commits(s: &mut impl System, q: &Request, p: &Placed, made: &Stage
     let reason = apply(s, q, made, &head, &out, pack);
     // A bundle not applied is kept beside the record, mode 0600 (R83).
     if reason.is_some() {
-        keep(q, &made.nonce, &out);
+        let clean = super::base_env(s, &[]);
+        keep(q, &clean, &made.nonce, &out);
     }
     Commits {
         applied: reason.is_none(),
@@ -626,10 +627,35 @@ pub(super) fn commits(s: &mut impl System, q: &Request, p: &Placed, made: &Stage
         reason,
     }
 }
-/// Keeps a bundle not applied as `<out>.pc-commits.<nonce>.bundle` (R83): a new file of mode 0600,
+/// Keeps a bundle not applied as `<git common dir>/ap-pc/<nonce>.bundle` of `cwd` (R83), whatever
+/// the length of `out`: the directory mode 0700, the file a new one of mode 0600,
 /// never one that exists (none is replaced).
-fn keep(q: &Request, nonce: &str, bytes: &[u8]) {
-    let file = format!("{}.pc-commits.{nonce}.bundle", q.out);
+fn keep(q: &Request, clean: &[(String, String)], nonce: &str, bytes: &[u8]) {
+    let mut c = Ctx::own().command("git");
+    c.env_clear()
+        .envs(clean.iter().map(|(k, v)| (k, v)))
+        .env("LC_ALL", "C")
+        .args(crate::review::GIT_SAFE)
+        .arg("-C")
+        .arg(&q.cwd)
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    let common = c
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| check::line(o.stdout))
+        .filter(|d| d.starts_with('/'));
+    let Some(common) = common else {
+        return;
+    };
+    let dir = Path::new(&common).join("ap-pc");
+    let _ = fs::DirBuilder::new().mode(0o700).create(&dir);
+    if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    let file = dir.join(format!("{nonce}.bundle"));
     if let Ok(mut f) = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -898,6 +924,17 @@ fn apply(
     let Some(branch) = made.branch.as_deref() else {
         return Some("moved");
     };
+    // No index entry hides a change from the read below (assume-unchanged or skip-worktree): every
+    // entry's tag is `H`.
+    let flags = git(&["ls-files", "-v", "-z"], None, None);
+    let plain = flags.is_some_and(|o| {
+        o.split(|b| *b == 0)
+            .filter(|e| !e.is_empty())
+            .all(|e| e.starts_with(b"H "))
+    });
+    if !plain {
+        return Some("dirty");
+    }
     let status = git(
         &[
             "--no-optional-locks",

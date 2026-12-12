@@ -119,7 +119,15 @@ g() { git --git-dir="$repo" --work-tree="$tree" -c core.hooksPath=/dev/null -c c
 tidy() {
   clean "$repo/hooks" "$repo/info" "$repo/commondir" "$repo/gitdir" "$repo/objects/info/alternates" \
     "$repo/objects/info/http-alternates" "$repo/config" "$repo/shallow" &&
-    printf '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\texcludesFile = %s\n' "$repo/ap-check-excludes" > "$repo/config"
+    printf '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\texcludesFile = %s\n' "$repo/ap-check-excludes" > "$repo/config" &&
+    unsym
+}
+# A kept ref that is symbolic goes, so that no update writes through it into a ref that then goes.
+unsym() {
+  local r
+  for r in refs/remotes/origin/main refs/ap-check/head refs/ap-check/main; do
+    if g symbolic-ref -q "$r" >/dev/null 2>&1 || [ -L "$repo/$r" ]; then g update-ref -d --no-deref "$r" || return 1; fi
+  done
 }
 # Every ref but refs/remotes/origin/main, refs/ap-check/head and refs/ap-check/main goes, a dangling
 # symbolic one too (for-each-ref lists none: each loose file under refs/ is deleted by its name); HEAD
@@ -154,9 +162,9 @@ if [ -f "$in/extra/main" ]; then
   if [ -f "$in/extra/main.bundle" ]; then
     g fetch -q --no-tags "$in/extra/main.bundle" "+refs/remotes/origin/main:refs/ap-check/main" || bad "main"
   fi
-  g update-ref refs/remotes/origin/main "$main" && [ "$(g rev-parse -q --verify "refs/remotes/origin/main^{commit}")" = "$main" ] || bad "main"
+  g update-ref --no-deref refs/remotes/origin/main "$main" && [ "$(g rev-parse -q --verify "refs/remotes/origin/main^{commit}")" = "$main" ] || bad "main"
 else
-  g update-ref -d refs/remotes/origin/main 2>/dev/null
+  g update-ref -d --no-deref refs/remotes/origin/main 2>/dev/null
 fi
 refs_only || bad "refs"
 mkdir -p -- "$tree" && find "$tree" -mindepth 1 -maxdepth 1 -print0 | while IFS= read -r -d '' old; do clean "$old"; done
@@ -435,10 +443,20 @@ commits() {
   rm -f -- "$out" "$mark"
   if unsafe_repo || ! tidy; then
     word=failed
-  elif ! c=$(g rev-parse -q --verify 'HEAD^{commit}') || ! g update-ref --no-deref HEAD "$c" || ! refs_only; then
-    word=failed
-  elif [ -n "$late" ]; then
+  else
+    if c=$(g rev-parse -q --verify 'HEAD^{commit}'); then
+      g update-ref --no-deref HEAD "$c" || word=failed
+    else
+      # An unborn or broken HEAD: detached at the look's head, so that the refs still go.
+      c= word=failed
+      g update-ref --no-deref HEAD "$head" 2>/dev/null
+    fi
+    refs_only || word=failed
+  fi
+  if [ -n "$late" ]; then
     return 0
+  elif [ -n "$word" ]; then
+    :
   elif [ "$c" = "$head" ]; then
     word=none
   else

@@ -11255,6 +11255,7 @@ case $(cat "$here/mode" 2>/dev/null) in
       detach) git -C "$PWD" checkout -q --detach ;;
       gitlink) git -C "$PWD" update-index --add --cacheinfo "160000,$(git -C "$PWD" rev-parse HEAD),sub" ;;
       late) : > @T@/ts/late ;;
+      unborn) pg symbolic-ref HEAD refs/heads/unborn ;;
       orphan) pg update-ref --no-deref HEAD "$(pg commit-tree -m orphan "$(pg write-tree)")" ;;
       planted) pg branch planted && pg symbolic-ref refs/heads/dangling refs/heads/nowhere &&
         mkdir -p "$repo/hooks" && printf '#!/bin/sh\n' > "$repo/hooks/post-commit" ;;
@@ -15704,13 +15705,13 @@ fn pc_head(f: &Fake) -> String {
         .trim()
         .to_owned()
 }
-/// The files `<out>.pc-commits.*` beside `x.md` (R83), by name.
+/// The bundles kept in the worktree's Git directory (R83), by name.
 fn pc_kept(f: &Fake) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(&f.t)
-        .unwrap()
+    let mut names: Vec<String> = std::fs::read_dir(f.t.join("cwd/.git/ap-pc"))
+        .into_iter()
+        .flatten()
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n.starts_with("x.md.pc-commits."))
         .collect();
     names.sort();
     names
@@ -15830,10 +15831,15 @@ fn pc_r83_an_index_pack_or_roster_refusal_leaves_the_branch() {
         if case == "pack" {
             f.ts_flag("commits-corrupt");
         }
-        std::fs::write(f.t.join("x.md.pc-commits.bundle"), "mine\n").unwrap();
+        // The roster case's `out` has a name of 220 bytes: the bundle is kept whatever its length.
+        let out = if case == "roster" {
+            format!("{}.md", "o".repeat(217))
+        } else {
+            "x.md".to_owned()
+        };
         let cwd = f.p("cwd");
         let before = git_in(&cwd, &["rev-parse", "HEAD"]);
-        let (v, status) = f.run(&pc_author(&f, "fixer", "x.md")).unwrap();
+        let (v, status) = f.run(&pc_author(&f, "fixer", &out)).unwrap();
         assert_eq!(status, 3, "{case} {v}");
         let head = pc_head(&f);
         let reason = if case == "roster" { "roster" } else { "fetch" };
@@ -15860,14 +15866,17 @@ fn pc_r83_an_index_pack_or_roster_refusal_leaves_the_branch() {
             &["for-each-ref", "--format=%(objectname)", "refs/ap-pc"],
         );
         let log = std::fs::read_to_string(f.p("hooks.log")).unwrap_or_default();
-        // The bundle is kept beside the record, mode 0600, and names the PC's commit.
-        // A file at the path an earlier form of the name had stays as it was (below).
+        // The bundle is kept in the worktree's Git directory, mode 0600 (its directory 0700), and
+        // names the PC's commit.
         let nonce = f.launch_words(f.ts_launches()[0].0)[6].clone();
-        let kept_file = f.t.join(format!("x.md.pc-commits.{nonce}.bundle"));
-        assert_eq!(
-            std::fs::read_to_string(f.t.join("x.md.pc-commits.bundle")).unwrap(),
-            "mine\n"
-        );
+        assert_eq!(pc_kept(&f), [format!("{nonce}.bundle")], "{case}");
+        let kept_file = f.t.join(format!("cwd/.git/ap-pc/{nonce}.bundle"));
+        let dir_mode = std::fs::metadata(f.t.join("cwd/.git/ap-pc"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "{case}");
         let mode = std::fs::metadata(&kept_file).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "{case}");
         let bytes = std::fs::read(&kept_file).unwrap();
@@ -15946,6 +15955,8 @@ fn pc_r83_a_moved_or_dirty_worktree_is_not_merged() {
         ("gitlink", "dirty", true),
         ("ignored", "merge", true),
         ("hidden", "dirty", true),
+        ("assumed", "dirty", true),
+        ("skipped", "dirty", true),
     ] {
         let mut f = Fake::new();
         f.pc();
@@ -15956,6 +15967,15 @@ fn pc_r83_a_moved_or_dirty_worktree_is_not_merged() {
             // A local file Git ignores, at the path the PC's commit adds.
             std::fs::write(f.t.join("cwd/.git/info/exclude"), "c1.txt\n").unwrap();
             std::fs::write(f.t.join("cwd/c1.txt"), "local\n").unwrap();
+        } else if after == "assumed" || after == "skipped" {
+            // A change of a tracked file whose index entry hides it from a status.
+            let flag = if after == "assumed" {
+                "--assume-unchanged"
+            } else {
+                "--skip-worktree"
+            };
+            git_in(&cwd, &["update-index", flag, "a.txt"]);
+            std::fs::write(f.t.join("cwd/a.txt"), "changed\n").unwrap();
         } else if after == "hidden" {
             // An untracked file the configuration hides from a plain status.
             git_in(&cwd, &["config", "status.showUntrackedFiles", "no"]);
@@ -16009,6 +16029,7 @@ fn pc_r83_point_1_admits_a_bare_author_and_refuses_the_rest() {
         author(&f, "limits", json!({"scratch": f.p("scratch")})),
         author(&f, "resume", json!({"record": f.p("e.run.json")})),
         author(&f, "mcp_config", json!([f.p("small.md")])),
+        author(&f, "mcp_config", json!([])),
         author(&f, "expect", json!({"file": f.p("o.txt")})),
         author(&f, "continue_dirty", json!(true)),
     ];
@@ -16132,6 +16153,12 @@ fn pc_r83_every_start_tidies_the_repository_and_only_an_author_writes_it() {
             &repo,
             &["symbolic-ref", "refs/heads/dangling", "refs/heads/nowhere"],
         );
+        // A kept ref made symbolic: an update would write through it into a ref that then goes.
+        git_in(&repo, &["update-ref", "refs/heads/old", &main]);
+        git_in(
+            &repo,
+            &["symbolic-ref", "refs/remotes/origin/main", "refs/heads/old"],
+        );
         std::fs::create_dir_all(format!("{repo}/hooks")).unwrap();
         std::fs::write(format!("{repo}/hooks/post-checkout"), "#!/bin/sh\n").unwrap();
         std::fs::write(format!("{repo}/shallow"), format!("{main}\n")).unwrap();
@@ -16142,6 +16169,25 @@ fn pc_r83_every_start_tidies_the_repository_and_only_an_author_writes_it() {
             !Path::new(&format!("{repo}/refs/heads/dangling")).exists(),
             "{role}"
         );
+        assert_eq!(
+            git_in(
+                &repo,
+                &["rev-parse", "-q", "--verify", "refs/remotes/origin/main"]
+            ),
+            main,
+            "{role}"
+        );
+        let symbolic = Command::new("git")
+            .args([
+                "-C",
+                &repo,
+                "symbolic-ref",
+                "-q",
+                "refs/remotes/origin/main",
+            ])
+            .status()
+            .unwrap();
+        assert!(!symbolic.success(), "{role}");
         assert!(!Path::new(&format!("{repo}/hooks")).exists(), "{role}");
         assert!(!Path::new(&format!("{repo}/shallow")).exists(), "{role}");
         // Every launch on the PC gets AP_HOST=pc; only an author gets the commit identity.
@@ -16312,4 +16358,36 @@ fn pc_r83_the_clean_read_is_the_last_before_the_ref_moves() {
         "{v}"
     );
     assert_eq!(git_in(&cwd, &["rev-parse", "refs/heads/main"]), before);
+}
+
+// spec: specs/ap/run.md#R83
+#[test]
+fn pc_r83_an_unborn_head_still_leaves_a_tidy_repository() {
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("commit");
+    std::fs::write(f.t.join("pcbin/after"), "planted unborn").unwrap();
+    let cwd = f.p("cwd");
+    let before = git_in(&cwd, &["rev-parse", "HEAD"]);
+    let (v, status) = f.run(&pc_author(&f, "implementer", "x.md")).unwrap();
+    assert_eq!(status, 3, "{v}");
+    assert_eq!(
+        v["attempts"][0]["pc_commits"],
+        json!({"head": null, "applied": false, "reason": "fetch"}),
+        "{v}"
+    );
+    let n = f.ts_call("ap-stage-commits")[0].0;
+    assert_eq!(f.ts(&format!("out.{n}")), "ap-stage-commits: failed\n");
+    // HEAD detached at the look's head, and no branch or dangling symbolic ref left.
+    let repo = pc_repo(&f);
+    assert_eq!(
+        std::fs::read_to_string(format!("{repo}/HEAD"))
+            .unwrap()
+            .trim(),
+        before
+    );
+    assert_eq!(git_in(&repo, &["for-each-ref", "refs/heads"]), "");
+    assert!(!Path::new(&format!("{repo}/refs/heads/dangling")).exists());
+    assert!(!Path::new(&format!("{repo}/hooks")).exists());
+    assert_eq!(git_in(&cwd, &["rev-parse", "HEAD"]), before);
 }

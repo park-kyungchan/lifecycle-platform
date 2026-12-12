@@ -1685,7 +1685,11 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
             l.write.is_empty() && l.over.is_empty() && !l.show && paths
         });
         let plain = fits && resume.is_none() && mcp.is_empty() && expect_file.is_none();
-        let bare = limits.is_none() && resume.is_none() && mcp.is_empty() && expect_file.is_none();
+        // `bare` is the absence of each member, an empty `mcp_config` included (R83).
+        let bare = limits.is_none()
+            && resume.is_none()
+            && r.get("mcp_config").is_none()
+            && expect_file.is_none();
         let admitted =
             pc::admitted(runtime, role, plain) || pc::author_admitted(runtime, role, bare);
         require!(admitted => "invalid_input", "host");
