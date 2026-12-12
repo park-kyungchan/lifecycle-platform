@@ -355,6 +355,8 @@ pub(super) struct Staged {
     pub(super) words: Vec<String>,
     /// The commit of `cwd`'s `HEAD` the payload sent: an author's commits descend from it (R83).
     head: String,
+    /// The branch `cwd`'s `HEAD` named at the launch: the one an author's commits may move (R83).
+    branch: Option<String>,
     _stage: Stage,
 }
 /// A tar of `members` of `dir` into `file`.
@@ -403,6 +405,13 @@ pub(super) fn stage(
         .map_err(|_| "stage")?;
     let guard = Stage(dir.clone());
     let tree = check::worktree(&ctx, &q.cwd).map_err(|_| "worktree")?;
+    // An author's commits move the branch `HEAD` names now, and no other (R83).
+    let branch = check::git(&ctx, &tree.dir, &["symbolic-ref", "-q", "HEAD"])
+        .and_then(check::line)
+        .filter(|b| b.starts_with("refs/heads/"));
+    if author(&q.role) && branch.is_none() {
+        return Err("branch");
+    }
     let first = check::payload(&ctx, &tree, p.head.as_deref(), &dir).map_err(|_| "payload")?;
     // What `check.md` R7 does not carry: the commit of origin/main and the history the bundle lacks,
     // each read-only file, and the proxy's text.
@@ -498,6 +507,7 @@ pub(super) fn stage(
         nonce,
         words,
         head: tree.head,
+        branch,
         _stage: guard,
     })
 }
@@ -605,10 +615,31 @@ pub(super) fn commits(s: &mut impl System, q: &Request, p: &Placed, made: &Stage
         return Commits::not(None, "fetch");
     };
     let reason = apply(s, q, made, &head, &out, pack);
+    // A bundle not applied is kept beside the record, mode 0600 (R83).
+    if reason.is_some() {
+        keep(q, &out);
+    }
     Commits {
         applied: reason.is_none(),
         head: Some(head),
         reason,
+    }
+}
+/// The file a bundle not applied is kept in: `<out>.pc-commits.bundle` (R83).
+pub(super) fn kept_bundle(q: &Request) -> String {
+    format!("{}.pc-commits.bundle", q.out)
+}
+fn keep(q: &Request, bytes: &[u8]) {
+    let file = kept_bundle(q);
+    let _ = fs::remove_file(&file);
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&file)
+        && f.write_all(bytes).is_err()
+    {
+        let _ = fs::remove_file(&file);
     }
 }
 /// A bundle of one ref, `HEAD` (R83): its commit, and where its pack begins (after the header's
@@ -687,6 +718,17 @@ fn apply(
         let out = c.output().ok()?;
         out.status.success().then_some(out.stdout)
     };
+    // `HEAD` still names the launch's branch, and that branch is still the launch's head.
+    let unmoved = |git: &dyn Fn(&[&str], Option<&Path>, Option<&Path>) -> Option<Vec<u8>>| {
+        let on = git(&["symbolic-ref", "-q", "HEAD"], None, None).and_then(check::line);
+        let now = git(
+            &["rev-parse", "-q", "--verify", "HEAD^{commit}"],
+            None,
+            None,
+        )
+        .and_then(check::line);
+        made.branch.is_some() && on == made.branch && now.as_deref() == Some(made.head.as_str())
+    };
     // a. The pack, checked whole.
     let indexed = git(
         &["index-pack", "--strict", "--fix-thin", "--stdin"],
@@ -747,6 +789,10 @@ fn apply(
             let index = dir.join("index");
             let vars = s.environment();
             for c in list.lines() {
+                // Each run sees `c`'s change since the launch's head only while `HEAD` is that head.
+                if !unmoved(&git) {
+                    return Some("moved");
+                }
                 let _ = fs::remove_file(&index);
                 if git(&["read-tree", c], None, Some(&index)).is_none()
                     || fs::set_permissions(&index, fs::Permissions::from_mode(0o600)).is_err()
@@ -760,23 +806,13 @@ fn apply(
             }
         }
     }
-    // d. The fast-forward: only from the launch's head, in a clean worktree, to a descendant.
-    let now = git(
-        &["rev-parse", "-q", "--verify", "HEAD^{commit}"],
-        None,
-        None,
-    )
-    .and_then(check::line);
-    if now.as_deref() != Some(made.head.as_str()) {
+    // d. The fast-forward: only from the launch's head on the launch's branch, in a clean
+    // worktree (submodules included), to a descendant, overwriting no ignored file.
+    if !unmoved(&git) {
         return Some("moved");
     }
     let status = git(
-        &[
-            "--no-optional-locks",
-            "status",
-            "--porcelain",
-            "--ignore-submodules=all",
-        ],
+        &["--no-optional-locks", "status", "--porcelain"],
         None,
         None,
     );
@@ -792,14 +828,21 @@ fn apply(
     {
         return Some("unrelated");
     }
-    let merged = git(&["merge", "--ff-only", "-q", &target], None, None);
-    let after = git(
-        &["rev-parse", "-q", "--verify", "HEAD^{commit}"],
+    let merged = git(
+        &["merge", "--ff-only", "--no-overwrite-ignore", "-q", &target],
         None,
         None,
-    )
-    .and_then(check::line);
-    if merged.is_none() || after.as_deref() != Some(head) {
+    );
+    let on = git(&["symbolic-ref", "-q", "HEAD"], None, None).and_then(check::line);
+    let after = made.branch.as_deref().and_then(|b| {
+        git(
+            &["rev-parse", "-q", "--verify", &format!("{b}^{{commit}}")],
+            None,
+            None,
+        )
+        .and_then(check::line)
+    });
+    if merged.is_none() || on != made.branch || after.as_deref() != Some(head) {
         return Some("merge");
     }
     let _ = git(&["update-ref", "-d", &target], None, None);

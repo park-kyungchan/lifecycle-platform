@@ -450,5 +450,10 @@ commits() {
   fi
   [ -z "$word" ] || (umask 077 && printf '%s\n' "$word" > "$mark")
 }
-case $role in implementer | fixer) commits ;; esac
+# A CLI its bound ended (timeout's 124 or 137), or a side at or past its bound, leaves neither file: an
+# author using its whole bound loses its commits.
+late=
+case $rc in 124 | 137) late=1 ;; esac
+[ "$(date +%s)" -lt $((start + limit)) ] || late=1
+case $role in implementer | fixer) [ -n "$late" ] || commits ;; esac
 exit "$rc"

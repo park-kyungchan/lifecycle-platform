@@ -11237,18 +11237,22 @@ case $(cat "$here/mode" 2>/dev/null) in
     result 'Verdict: accept\nhead' ;;
   # An author's commits in the PC's repository of the key (the stand-in bwrap mounts nothing): the
   # number in `commits` (default 1), then what `after` names: `dirty` (a file in the host's
-  # worktree), `moved` (a commit there), `orphan` (HEAD a commit of no parent), `planted` (a branch
-  # and a hook in the PC's repository).
+  # worktree), `moved` (a commit there), `detach` (its HEAD detached where it was), `gitlink` (a
+  # staged submodule entry there), `orphan` (HEAD a commit of no parent), `planted` (a branch and a
+  # hook in the PC's repository), `late` (the PC's clock past the look's bound).
   commit) init
     repo=$(echo @T@/pcwork/repos/*) tree=$(echo @T@/pcwork/trees/*)
     pg() { git --git-dir="$repo" --work-tree="$tree" "$@"; }
     for i in $(seq 1 "$(cat "$here/commits" 2>/dev/null || echo 1)"); do
       echo "change $i" > "$tree/c$i.txt"
-      pg add "c$i.txt" && pg commit -q -m "c$i"
+      pg add -f "c$i.txt" && pg commit -q -m "c$i"
     done > "$here/commit.out" 2>&1
     case $(cat "$here/after" 2>/dev/null) in
       dirty) echo dirt > "$PWD/dirt.txt" ;;
       moved) git -C "$PWD" -c user.name=t -c user.email=t@t commit -q --allow-empty -m moved ;;
+      detach) git -C "$PWD" checkout -q --detach ;;
+      gitlink) git -C "$PWD" update-index --add --cacheinfo "160000,$(git -C "$PWD" rev-parse HEAD),sub" ;;
+      late) : > @T@/ts/late ;;
       orphan) pg update-ref --no-deref HEAD "$(pg commit-tree -m orphan "$(pg write-tree)")" ;;
       planted) pg branch planted && mkdir -p "$repo/hooks" && printf '#!/bin/sh\n' > "$repo/hooks/post-commit" ;;
     esac
@@ -11319,7 +11323,12 @@ impl Fake {
             std::fs::create_dir_all(self.t.join(d)).unwrap();
         }
         let py = on_path("python3");
-        let fill = |s: &str| s.replace("@T@", &t).replace("@PY@", &py);
+        let date = on_path("date");
+        let fill = |s: &str| {
+            s.replace("@T@", &t)
+                .replace("@PY@", &py)
+                .replace("@DATE@", &date)
+        };
         executable(&self.t.join("tsbin/tailscale"), &fill(PC_TAILSCALE));
         for (name, text) in [
             ("bwrap", PC_BWRAP),
@@ -11341,12 +11350,17 @@ impl Fake {
                 "flock",
                 "#!/bin/sh\nif [ -e @T@/ts/nolock ] && [ \"$2\" = 25 ]; then exit 1; fi\nexec /usr/bin/flock \"$@\"\n",
             ),
+            // The PC's clock, `late` seconds past the bound once a fake CLI asks (R83).
+            (
+                "date",
+                "#!/bin/sh\nif [ -e @T@/ts/late ] && [ \"$*\" = +%s ]; then echo $(( $(@DATE@ +%s) + 100000 )); else exec @DATE@ \"$@\"; fi\n",
+            ),
         ] {
             executable(&self.t.join("pcbin").join(name), &fill(text));
         }
         for tool in PC_TOOLS.iter().chain(&["flock", "python3"]) {
             // `flock` and `python3` of the system are reached by the stand-ins' absolute paths.
-            if *tool != "flock" && *tool != "python3" {
+            if *tool != "flock" && *tool != "python3" && *tool != "date" {
                 let _ = std::os::unix::fs::symlink(on_path(tool), self.t.join("pcsys").join(tool));
             }
         }
@@ -11356,7 +11370,7 @@ impl Fake {
                 self.t.join("pcsys").join(to),
             );
         }
-        for name in ["bwrap", "python3", "claude", "flock"] {
+        for name in ["bwrap", "python3", "claude", "flock", "date"] {
             let _ = std::os::unix::fs::symlink(
                 self.t.join("pcbin").join(name),
                 self.t.join("pcsys").join(name),
@@ -15758,6 +15772,7 @@ fn pc_r83_an_applied_bundle_keeps_the_pc_commit_ids() {
         .filter(|n| n.ends_with(".bundle") || n.ends_with(".marker"))
         .collect();
     assert!(left.is_empty(), "{left:?}");
+    assert!(!f.t.join("x.md.pc-commits.bundle").exists());
     assert_eq!(f.ts_call("ap-stage-commits").len(), 1);
     // The launch: the scratch under the view's /tmp, the identity and AP_HOST in its env words, the
     // repository writable at cwd/.git and its excludes file read-only at its own path.
@@ -15824,6 +15839,16 @@ fn pc_r83_an_index_pack_or_roster_refusal_leaves_the_branch() {
             &["for-each-ref", "--format=%(objectname)", "refs/ap-pc"],
         );
         let log = std::fs::read_to_string(f.p("hooks.log")).unwrap_or_default();
+        // The bundle is kept beside the record, mode 0600, and names the PC's commit.
+        let kept_file = f.t.join("x.md.pc-commits.bundle");
+        let mode = std::fs::metadata(&kept_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{case}");
+        let bytes = std::fs::read(&kept_file).unwrap();
+        assert!(bytes.starts_with(b"# v2 git bundle\n") || bytes.starts_with(b"# v3 git bundle\n"));
+        assert!(
+            String::from_utf8_lossy(&bytes).contains(&format!("{head} HEAD\n")),
+            "{case}"
+        );
         if case == "roster" {
             // The refused commits stay at the launch's ref; the hook ran on the first only.
             assert_eq!(kept, head);
@@ -15886,29 +15911,54 @@ fn pc_r83_each_marker_and_answer_has_its_reason() {
 // spec: specs/ap/run.md#R83
 #[test]
 fn pc_r83_a_moved_or_dirty_worktree_is_not_merged() {
-    for after in ["moved", "dirty"] {
+    // `after` of the fake CLI, the reason, whether the roster check ran.
+    for (after, reason, hooked) in [
+        ("moved", "moved", false),
+        ("detach", "moved", false),
+        ("dirty", "dirty", true),
+        ("gitlink", "dirty", true),
+        ("ignored", "merge", true),
+    ] {
         let mut f = Fake::new();
         f.pc();
+        pc_hooks(&mut f, false);
         f.pc_mode("commit");
-        std::fs::write(f.t.join("pcbin/after"), after).unwrap();
         let cwd = f.p("cwd");
+        if after == "ignored" {
+            // A local file Git ignores, at the path the PC's commit adds.
+            std::fs::write(f.t.join("cwd/.git/info/exclude"), "c1.txt\n").unwrap();
+            std::fs::write(f.t.join("cwd/c1.txt"), "local\n").unwrap();
+        } else {
+            std::fs::write(f.t.join("pcbin/after"), after).unwrap();
+        }
         let before = git_in(&cwd, &["rev-parse", "HEAD"]);
         let (v, status) = f.run(&pc_author(&f, "implementer", "x.md")).unwrap();
         assert_eq!(status, 3, "{after} {v}");
         let head = pc_head(&f);
         assert_eq!(
             v["attempts"][0]["pc_commits"],
-            json!({"head": head, "applied": false, "reason": after}),
+            json!({"head": head, "applied": false, "reason": reason}),
             "{after} {v}"
         );
-        let now = git_in(&cwd, &["rev-parse", "HEAD"]);
-        assert_ne!(now, head);
-        assert_eq!(now == before, after == "dirty", "{after}");
+        // The launch's branch did not move, wherever HEAD went.
+        let main = git_in(&cwd, &["rev-parse", "refs/heads/main"]);
+        assert_eq!(main == before, after != "moved", "{after}");
+        assert_ne!(main, head, "{after}");
+        assert_ne!(git_in(&cwd, &["rev-parse", "HEAD"]), head, "{after}");
         let kept = git_in(
             &cwd,
             &["for-each-ref", "--format=%(objectname)", "refs/ap-pc"],
         );
         assert_eq!(kept, head, "{after}");
+        // The hook runs only while HEAD is the launch's head on its branch.
+        let log = std::fs::read_to_string(f.p("hooks.log")).unwrap_or_default();
+        assert_eq!(!log.is_empty(), hooked, "{after} {log}");
+        if after == "ignored" {
+            assert_eq!(
+                std::fs::read_to_string(f.t.join("cwd/c1.txt")).unwrap(),
+                "local\n"
+            );
+        }
     }
 }
 
@@ -16069,4 +16119,27 @@ fn pc_r83_every_start_tidies_the_repository_and_only_an_author_writes_it() {
         assert!(!words.iter().any(|w| w.ends_with("/ap-check-excludes")));
         assert!(f.ts_call("ap-stage-commits").is_empty(), "{role}");
     }
+}
+
+// spec: specs/ap/run.md#R83
+#[test]
+fn pc_r83_an_author_past_its_bound_loses_its_commits() {
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("commit");
+    std::fs::write(f.t.join("pcbin/after"), "late").unwrap();
+    let cwd = f.p("cwd");
+    let before = git_in(&cwd, &["rev-parse", "HEAD"]);
+    let (v, status) = f.run(&pc_author(&f, "implementer", "x.md")).unwrap();
+    assert_eq!(status, 3, "{v}");
+    assert_eq!(
+        v["attempts"][0]["pc_commits"],
+        json!({"head": null, "applied": false, "reason": "fetch"}),
+        "{v}"
+    );
+    // The PC's side wrote neither a bundle nor a marker, so the return printed nothing.
+    let n = f.ts_call("ap-stage-commits")[0].0;
+    assert_eq!(f.ts(&format!("out.{n}")), "");
+    assert_eq!(git_in(&cwd, &["rev-parse", "HEAD"]), before);
+    assert!(!f.t.join("x.md.pc-commits.bundle").exists());
 }
