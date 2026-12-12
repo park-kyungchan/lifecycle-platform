@@ -2316,6 +2316,41 @@ mod tests {
 
     // spec: specs/ap/policy.md#R22
     #[test]
+    fn the_host_policy_moves_a_short_agy_gemini_route_to_agy_claude() {
+        let policy: Value = serde_json::from_slice(include_bytes!(
+            "../../../../host/etc/agent-platform/policy.json"
+        ))
+        .unwrap();
+        let cfg = config(&policy).unwrap().unwrap();
+        let pool = |name: &str, pct: f64| json!({"pool": name, "window": "5h", "remaining_percent": pct, "disabled": false});
+        let snapshot = json!({"accounts": [
+            {"runtime": "agy", "account": "/root/.agy-template-c", "windows": [pool("Gemini Models", 3.0), pool("Claude and GPT models", 93.0)]},
+            {"runtime": "claude", "account": "/root/.claude", "windows": [{"window": "five_hour", "remaining_percent": 41.0}]},
+            {"runtime": "codex", "account": "/root/.codex-template", "windows": [{"pool": "codex", "window": "primary", "remaining_percent": 0.0}]}
+        ]});
+        let requested = SelectedRoute {
+            runtime: "agy".into(),
+            model: "gemini-4-hydrogen-low".into(),
+            effort: "low".into(),
+            accounts: vec!["/root/.agy-template-c".into()],
+        };
+        let r = select_route(
+            &policy,
+            &cfg,
+            &snapshot,
+            "implementer",
+            &requested,
+            None,
+            |_| false,
+        );
+        assert_eq!(
+            (r.runtime.as_str(), r.model.as_str(), r.effort.as_str()),
+            ("agy", "claude-sonnet-5-5-low", "low")
+        );
+    }
+
+    // spec: specs/ap/policy.md#R22
+    #[test]
     fn repository_policy_moves_a_short_agy_route_to_claude() {
         let policy: Value = serde_json::from_slice(include_bytes!(
             "../../../../host/etc/agent-platform/policy.json"

@@ -949,7 +949,11 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
     for model in allowed {
         let m = model.as_str().expect("model name is a string");
         assert!(
-            m != "fable" && !m.starts_with("claude") && !m.ends_with("-xhigh"),
+            m != "fable"
+                && (!m.starts_with("claude")
+                    || m == "claude-sonnet-5-5-low"
+                    || m == "claude-opus-5-5-high")
+                && !m.ends_with("-xhigh"),
             "models.allowed holds disallowed model {m}"
         );
     }

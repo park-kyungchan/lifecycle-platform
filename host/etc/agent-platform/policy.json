@@ -18,7 +18,9 @@
       "opus",
       "haiku",
       "gpt-6.1-terra",
-      "gpt-6-luna"
+      "gpt-6-luna",
+      "claude-sonnet-5-5-low",
+      "claude-opus-5-5-high"
     ],
     "never": [
       "*-contributor"
@@ -559,6 +561,11 @@
           "runtime": "claude",
           "model": "opus",
           "effort": "high"
+        },
+        {
+          "runtime": "agy",
+          "model": "claude-opus-5-5-high",
+          "effort": "high"
         }
       ],
       "medium": [
@@ -581,6 +588,11 @@
           "runtime": "claude",
           "model": "sonnet",
           "effort": "high"
+        },
+        {
+          "runtime": "agy",
+          "model": "claude-sonnet-5-5-low",
+          "effort": "low"
         }
       ]
     }
