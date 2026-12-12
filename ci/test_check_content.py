@@ -872,12 +872,19 @@ class ReportWidth(Scratch, unittest.TestCase):
     def test_a_row_padded_with_hangul_counted_as_one_fails(self):
         draft = self.fenced("┌─ a ──┐", "│ 가가   │", "└──────┘")
         self.assertEqual(measure(draft), (1, "line 3: box row 10, border 8\n"))
+        shifted = self.fenced("┌─ a ──┐", "  │ x  │", "└──────┘")
+        self.assertEqual(measure(shifted), (1, "line 3: box row 8, border 8, left 2, border 0\n"))
+        self.assertEqual(measure(self.fenced("  ┌─ a ──┐", "  │ x    │", "  └──────┘")), (0, ""))
 
     def test_a_box_or_fence_never_closed_fails(self):
         self.assertEqual(measure(self.fenced("┌─ a ─┐", "│ ab  │")), (1, "line 2: box never closed\n"))
         self.assertEqual(measure(self.fenced("┌─ 상황판 · 10:30Z", "│ ✔ 확인")), (1, "line 2: box never closed\n"))
         self.assertEqual(measure(self.fenced("┌─ a ──┐", "┌─ b ──┐", "│ ab   │", "└──────┘")), (1, "line 2: box never closed\n"))
         self.assertEqual(measure("```text\nabc\n"), (1, "line 1: fence never closed\n"))
+        # A fence line indented four spaces is content (CommonMark); an open board closes at └ and ─, not at └ alone.
+        self.assertEqual(measure("```text\n    ```\n"), (1, "line 1: fence never closed\n"))
+        self.assertEqual(measure("```text\n    ```\n```\n"), (0, ""))
+        self.assertEqual(measure(self.fenced("┌─ a", "│ x", "└")), (1, "line 2: box never closed\n"))
         # Inline code of three backticks is no fence; a chain tree's └─ closes no box.
         self.assertEqual(measure(self.fenced("x") + "\n``` A`B ```\n"), (0, ""))
         self.assertEqual(measure(self.fenced("연결", " ✔ intent", " └─ ✔ unit   ← intent", "    └─ ▶ review")), (0, ""))
@@ -892,6 +899,7 @@ class ReportWidth(Scratch, unittest.TestCase):
         self.assertEqual(measure("| a | b |\n| :-- | --: |\n| 1 | 2 |\n" + self.fenced("x")), (1, "line 2: Markdown table; draw it in a text fence\n"))
         self.assertEqual(measure("| 상태 |\n| --- |\n| 확인 |\n"), (1, "line 2: Markdown table; draw it in a text fence\n"))
         self.assertEqual(measure("| 상태 |\n:---:\n| 확인 |\n"), (1, "line 2: Markdown table; draw it in a text fence\n"))
+        self.assertEqual(measure("1. | 상태 |\n   | --- |\n   | 확인 |\n"), (1, "line 2: Markdown table; draw it in a text fence\n"))
         # A delimiter row is a table only under a header row of as many cells.
         self.assertEqual(measure("a\n\n---\n\nb - c\n\n--- | ---\n\na b\n--- | ---\n\nx | y\n---\n" + self.fenced("|---|---|")), (0, ""))
 
