@@ -23,10 +23,10 @@ def cells(line):
 
 
 def table_at(lines, index):
-    """Whether lines[index] is the delimiter row of a Markdown table: it has a pipe, and the line above, not blank,
-    has a pipe and as many cells."""
+    """Whether lines[index] is the delimiter row of a Markdown table: the line above, not blank, has a pipe and as
+    many cells (a one-column delimiter row may have none)."""
     line = lines[index]
-    if "|" not in line or not TABLE_RULE.match(line) or index == 0:
+    if not TABLE_RULE.match(line) or index == 0:
         return False
     header = lines[index - 1]
     return bool(header.strip()) and "|" in header and len(cells(header)) == len(cells(line))
@@ -65,12 +65,14 @@ def fence_of(line):
 
 
 def check(lines, limit):
-    """Findings of a draft: with a fence, only fenced lines are measured; without one, every line. A box opens at a
-    line starting with `┌` and closes at one starting with `└`; a closed top (`┐` at its end) fixes the border every
-    row and the footer must meet, an open top fixes none."""
+    """Findings of a draft: with a fence, only fenced lines are measured; without one, every line. In a `text` fence
+    or one without an info string (code fences hold no box), a box opens at a line starting with `┌`. A closed top
+    (`┐` at its end) fixes the border every row and its footer (`└` ... `┘`) must meet; an open top fixes none and
+    closes at a line of `└` and `─` only, so a chain tree's `└─ item` closes no box."""
     fenced = any(fence_of(line) for line in lines)
     opened = None  # the fence that is open: (character, length)
     opened_at = box_at = border = None
+    boxes = True  # whether the open fence (or a draft without fences) may hold a box
     found = []
 
     def unclosed():
@@ -85,6 +87,8 @@ def check(lines, limit):
             fence = fence_of(line)
             if opened is None and fence:
                 opened, opened_at, box_at, border = fence, number, None, None
+                info = line.lstrip()[fence[1]:].split()
+                boxes = not info or info[0] == "text"
                 continue
             if opened and fence and fence[0] == opened[0] and fence[1] >= opened[1] and not line.strip().strip(opened[0]):
                 unclosed()
@@ -97,13 +101,17 @@ def check(lines, limit):
             found.append(f"line {number}: {w} columns")
         stripped = line.rstrip()
         body = stripped.lstrip()
+        if not boxes:
+            continue
         if body.startswith("┌"):
             unclosed()
             box_at, border = number, (width(stripped) if body.endswith("┐") else None)
-        elif box_at is not None and body.startswith("└"):
-            if border is not None and (not body.endswith("┘") or width(stripped) != border):
+        elif border is not None and body.startswith("└"):
+            if not body.endswith("┘") or width(stripped) != border:
                 found.append(f"line {number}: box footer {width(stripped)}, border {border}")
             box_at, border = None, None
+        elif box_at is not None and re.fullmatch(r"└─*", body):
+            box_at = None
         elif border is not None:
             if not (body.startswith("│") and body.endswith("│")) or width(stripped) != border:
                 found.append(f"line {number}: box row {width(stripped)}, border {border}")
