@@ -37,6 +37,7 @@ import urllib.request
 CONFIG = "/etc/agent-platform/credit-feed.json"
 DATASET = "billing_export"
 TABLE_PREFIX = "gcp_billing_export_v1_"
+RESULT_TABLE = "credit_feed_result"
 NAMESPACE = {"instance": "vps://palantirkc", "account": "root"}
 ROLE = "watch"
 UNITS = re.compile(r"^([A-Z]{3})-([0-9]+)(?:\.[0-9]+)? of ([0-9]+)(?:\.[0-9]+)?$")
@@ -141,13 +142,24 @@ def export_table(project, token):
 
 
 def bq(project, token, sql, params=()):
-    body = {"query": sql, "useLegacySql": False, "timeoutMs": 90000, "maxResults": 10000,
-            "parameterMode": "NAMED", "queryParameters": list(params)}
-    d = http_json("https://bigquery.googleapis.com/bigquery/v2/projects/%s/queries" % project, token, body)
-    if not d.get("jobComplete") or d.get("pageToken"):
-        raise RuntimeError("query_incomplete")
-    names = [f["name"] for f in d["schema"]["fields"]]
-    return [dict(zip(names, [c.get("v") for c in r["f"]])) for r in d.get("rows", [])]
+    """One query as a job whose result goes to the table RESULT_TABLE of DATASET. A query without a destination makes
+    BigQuery create a hidden result dataset with an IAM grant to the caller, which the organization's domain-restricted
+    sharing policy refuses for a principal outside the organization (HTTP 403 policyViolation); a table of an existing
+    dataset needs no grant."""
+    base = "https://bigquery.googleapis.com/bigquery/v2/projects/%s" % project
+    query = {"query": sql, "useLegacySql": False, "parameterMode": "NAMED", "queryParameters": list(params),
+             "destinationTable": {"projectId": project, "datasetId": DATASET, "tableId": RESULT_TABLE},
+             "writeDisposition": "WRITE_TRUNCATE", "createDisposition": "CREATE_IF_NEEDED"}
+    job = http_json(base + "/jobs", token, {"configuration": {"query": query}})
+    ref = job["jobReference"]
+    for _ in range(30):
+        d = http_json(base + "/queries/%s?location=%s&timeoutMs=10000&maxResults=10000" % (ref["jobId"], ref.get("location", "US")), token)
+        if d.get("jobComplete"):
+            if d.get("pageToken"):
+                raise RuntimeError("query_result_paged")
+            names = [f["name"] for f in d["schema"]["fields"]]
+            return [dict(zip(names, [c.get("v") for c in r["f"]])) for r in d.get("rows", [])]
+    raise RuntimeError("query_incomplete")
 
 
 def main(argv=None):
@@ -175,6 +187,10 @@ def main(argv=None):
         coverage = dict(cov[0]) if cov else {}
         coverage["table"] = table
         result["through"] = coverage.get("through")
+        if not coverage.get("first_use"):
+            result["skipped"] = [{"pool": p, "reason": "export_empty"} for p in sorted(pools)]
+            print(json.dumps(result))
+            return 1
         ids = sorted({p["credit_id"] for p in pools.values()})
         credits = bq(project, token, "SELECT c.id AS id, SUM(c.amount) AS amount FROM %s, UNNEST(credits) AS c WHERE c.id IN UNNEST(@ids) GROUP BY id" % fq,
                      [{"name": "ids", "parameterType": {"type": "ARRAY", "arrayType": {"type": "STRING"}},
