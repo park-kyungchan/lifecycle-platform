@@ -199,8 +199,17 @@ fn parse(text: &str) -> Option<Found> {
 pub(super) fn admitted(runtime: super::Runtime, role: &str, plain: bool) -> bool {
     runtime == super::Runtime::Claude && matches!(role, "reviewer" | "writer") && plain
 }
-/// The placement of a look (R58): once per call, after the claim of `out`.
-pub(super) fn place(s: &mut impl System, q: &Request) -> Place {
+/// The placement of a look (R58): once per call, after the claim of `out`. For a request with `unit`
+/// or `intent` whose probe was parsed, the probe's reading is recorded on the host object of the PC
+/// before the decisions (R76), once and without a retry; whether the store took it changes no
+/// decision and is the second member (None when nothing was parsed or the request has no target).
+pub(super) fn place(s: &mut impl System, q: &Request) -> (Place, Option<bool>) {
+    let mut reading = None;
+    let place = decide(s, q, &mut reading);
+    (place, reading)
+}
+/// The decisions of `place`, with `reading` set by the recording of R76.
+fn decide(s: &mut impl System, q: &Request, reading: &mut Option<bool>) -> Place {
     let Some(
         pc @ Pc {
             stages: Some(stages),
@@ -238,13 +247,24 @@ pub(super) fn place(s: &mut impl System, q: &Request) -> Place {
     let Some(found) = parse(&String::from_utf8_lossy(&out)) else {
         return Place::Here("pc_unreachable");
     };
+    // One reading of this host's clock: the reading's time and the sign-in test's now, taken
+    // before the write so that a slow write moves neither.
+    let wall = s.wall().duration_since(UNIX_EPOCH).unwrap_or_default();
+    if q.target.is_some() {
+        let at = crate::watch::utc(wall.as_secs());
+        let r = check::reading_of(&found.probe, found.probe.wsl_mb, &at);
+        *reading = Some(check::record_host_readings(
+            s,
+            q.store.as_deref(),
+            "ap-run",
+            pc,
+            &r,
+        ));
+    }
     if !found.programs || !found.ready {
         return Place::Here("pc_not_ready");
     }
-    let now = s
-        .wall()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis());
+    let now = wall.as_millis();
     if !found
         .expires
         .is_some_and(|e| u128::from(e) > now + SIGN_IN_LEFT_MS)

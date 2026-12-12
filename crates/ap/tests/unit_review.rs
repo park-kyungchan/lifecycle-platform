@@ -832,6 +832,14 @@ impl F {
                 self.modify(kind, &key, json!({set: p["digest"]}));
                 json!([{"change": "update", "id": oid(kind, &key)}])
             }
+            "record_host_readings" => {
+                // The PC's reading of `ap run`'s probe claims `dispatch` (run.md R76, roles.md R3).
+                assert_eq!(
+                    (&body["agent"], &body["role"]),
+                    (&json!("ap-run"), &json!("dispatch"))
+                );
+                json!([])
+            }
             other => panic!("action {other}"),
         };
         self.applied.insert(derived, (content, edits.clone()));
