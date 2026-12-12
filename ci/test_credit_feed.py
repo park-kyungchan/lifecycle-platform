@@ -49,6 +49,20 @@ class Compute(unittest.TestCase):
             self.assertEqual(out, [])
             self.assertEqual({s["reason"] for s in skipped}, {"export_not_covering"})
 
+    def test_an_anchored_pool_counts_from_its_anchor_when_the_export_starts_later(self):
+        pools = {"pool-a": {**POOLS["pool-a"], "anchor": {"remaining": 290000, "at": "2040-01-03 06:00:00"}}, "pool-b": POOLS["pool-b"]}
+        late = {**COVER, "first_use": "2040-01-03 00:00:00+00"}
+        out, skipped = feed.compute(pools, rows(), [{"id": "invented-credit-a", "amount": "-99999"}], late, {"pool-a": "-2500.2"})
+        self.assertEqual(out[0]["pool"], "pool-a")
+        self.assertEqual(out[0]["remaining_units"], "KRW-287499 of 400000")
+        self.assertIn("anchor KRW-290000 at 2040-01-03 06:00", out[0]["notes"])
+        self.assertEqual(skipped, [{"pool": "pool-b", "reason": "export_not_covering"}])
+        too_late = {**COVER, "first_use": "2040-01-04 00:00:00+00"}
+        out, skipped = feed.compute(pools, rows(), [], too_late, {"pool-a": "0"})
+        self.assertEqual(out, [])
+        covered, _ = feed.compute(pools, rows(), [{"id": "invented-credit-a", "amount": "-1000"}], COVER, {})
+        self.assertEqual({o["pool"]: o["remaining_units"] for o in covered}["pool-a"], "KRW-399000 of 400000")
+
     def test_currency_mixed_or_other_and_unknown_original_are_skipped(self):
         out, skipped = feed.compute(POOLS, rows(a="KRW-400"), [], {**COVER, "currencies": "2"})
         self.assertEqual(out, [])
