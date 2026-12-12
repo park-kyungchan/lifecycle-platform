@@ -5,7 +5,7 @@
     clippy::expect_used,
     reason = "a test fails by panicking, so an unwrap or an expect in its helpers is how it reports"
 )]
-use ap::host::{Answer, Host, System};
+use ap::host::{Answer, Host, Reply, System};
 use serde_json::{Value, json};
 use std::{
     io::Write,
@@ -252,4 +252,212 @@ fn process_failed_names_its_cause() {
     assert_eq!(d["cause"], "stdin");
     assert_eq!(d["bound_ms"], 20_000);
     assert!(d.get("stream").is_none());
+}
+
+/// A store of scripted answers for `check::record_host_readings`: each call takes the next answer
+/// and is recorded with its program, arguments, input and bound.
+struct Script {
+    answers: std::collections::VecDeque<Answer>,
+    calls: Vec<(String, Vec<String>, Value, u64)>,
+}
+impl Script {
+    fn new(answers: Vec<Answer>) -> Self {
+        Self {
+            answers: answers.into(),
+            calls: vec![],
+        }
+    }
+}
+impl System for Script {
+    fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+        self.calls
+            .push((program.to_owned(), args.to_vec(), input.clone(), ms));
+        self.answers.pop_front().expect("an answer for every call")
+    }
+}
+fn answer(success: bool, v: &Value) -> Answer {
+    let bytes = serde_json::to_vec(v).unwrap();
+    Ok(Reply {
+        success,
+        exit: Some(if success { 0 } else { 2 }),
+        stdout: bytes.clone(),
+        bytes,
+    })
+}
+fn pc() -> ap::check::Pc {
+    ap::check::Pc {
+        ssh: "user@pc-node".into(),
+        work: "/work".into(),
+        busy_load: 1.5,
+        min_available_mb: 2_048,
+        stages: None,
+    }
+}
+fn reading() -> ap::check::Reading {
+    ap::check::Reading {
+        cpus: 8,
+        load_x100: 13,
+        available_mb: 2_048,
+        observed_at: "2026-12-12T05:00:00Z".into(),
+    }
+}
+fn applied(outcome: &str) -> Answer {
+    answer(
+        true,
+        &json!({"status": "ok", "result": {"outcome": outcome, "edits": []}}),
+    )
+}
+/// The apply's body, after a get: `ont action apply --client ap --store <store>` claiming `dispatch`.
+fn applied_body(s: &Script) -> &Value {
+    let (program, args, body, _) = &s.calls[1];
+    assert_eq!(program, "ont");
+    assert_eq!(
+        args,
+        &["action", "apply", "--client", "ap", "--store", "/scratch"]
+    );
+    assert_eq!(body["action_type"], "record_host_readings");
+    assert_eq!(body["role"], "dispatch");
+    assert_eq!(body["agent"], "ap-check");
+    let id = body["request_id"].as_str().unwrap();
+    assert!(id.len() == 35 && id.starts_with("hr-"), "{id}");
+    assert!(id[3..].bytes().all(|c| c.is_ascii_hexdigit()), "{id}");
+    body
+}
+
+// spec: specs/ap/run.md#R76
+#[test]
+fn a_reading_is_the_probe_with_its_load_times_100_rounded() {
+    let probe = ap::check::probe_line("8 0.125 4194304 2097152").unwrap();
+    let r = ap::check::reading_of(&probe, probe.available_mb(), "2026-12-12T05:00:00Z");
+    assert_eq!(r, reading());
+    let busy = ap::check::probe_line("4 3.996 1048576").unwrap();
+    let r = ap::check::reading_of(&busy, busy.available_mb(), "2026-12-12T05:01:00Z");
+    assert_eq!((r.cpus, r.load_x100, r.available_mb), (4, 400, 1_024));
+    assert_eq!(r.observed_at, "2026-12-12T05:01:00Z");
+}
+
+// spec: specs/ap/run.md#R76
+#[test]
+fn an_existing_host_takes_a_newer_reading_with_its_declaration() {
+    let field = |v: &str| json!({"kind": "value", "value": v});
+    let fields = |node: &str, at: &str| {
+        json!({"node": field(node), "machine": field("pc-machine"), "declared_at": field(at),
+               "observed_at": field("2026-12-12T04:00:00Z")})
+    };
+    let get = |id: &Value| {
+        json!({"status": "ok", "result": {"objects": [{"id": id, "head": "r2", "observations": [
+            {"revision": "r1", "fields": fields("old-node", "2026-11-01T00:00:00Z")},
+            {"revision": "r2", "fields": fields("pc-tailnet", "2026-12-01T00:00:00Z")}]}]}})
+    };
+    let host = json!({"object_type": "host", "namespace": {"instance": "vps://palantirkc", "account": "root"},
+                      "native_key": "pc"});
+    let mut s = Script::new(vec![answer(true, &get(&host)), applied("applied")]);
+    assert!(ap::check::record_host_readings(
+        &mut s,
+        Some("/scratch"),
+        "ap-check",
+        &pc(),
+        &reading()
+    ));
+    assert_eq!(s.calls.len(), 2);
+    let (program, args, body, _) = &s.calls[0];
+    assert_eq!(
+        (program.as_str(), args.as_slice()),
+        (
+            "ont",
+            &["get".to_owned(), "--store".into(), "/scratch".into()][..]
+        )
+    );
+    assert_eq!(body, &json!({ "id": host }));
+    let body = applied_body(&s);
+    assert_eq!(
+        body["parameters"],
+        json!({"host": host, "node": "pc-tailnet", "machine": "pc-machine",
+               "declared_at": "2026-12-01T00:00:00Z", "cpus": 8, "load_x100": 13, "available_mb": 2048,
+               "observed_at": "2026-12-12T05:00:00Z"})
+    );
+    assert!(s.calls.iter().all(|c| c.3 <= 5_000), "{:?}", s.calls);
+}
+
+// spec: specs/ap/run.md#R76
+#[test]
+fn a_missing_host_is_declared_as_the_pc_of_the_policy() {
+    let unavailable = json!({"status": "refused", "code": "unavailable"});
+    let mut first = None;
+    for outcome in ["applied", "already_applied"] {
+        let mut s = Script::new(vec![answer(false, &unavailable), applied(outcome)]);
+        assert!(ap::check::record_host_readings(
+            &mut s,
+            Some("/scratch"),
+            "ap-check",
+            &pc(),
+            &reading()
+        ));
+        let body = applied_body(&s).clone();
+        let p = &body["parameters"];
+        assert_eq!(
+            (
+                &p["node"],
+                &p["machine"],
+                &p["declared_at"],
+                &p["observed_at"]
+            ),
+            (
+                &json!("user@pc-node"),
+                &json!("pc"),
+                &json!("2026-12-12T05:00:00Z"),
+                &json!("2026-12-12T05:00:00Z")
+            )
+        );
+        // The same reading is the same request.
+        let id = body["request_id"].clone();
+        assert_eq!(first.get_or_insert(id.clone()), &id);
+        assert!(s.calls.iter().all(|c| c.3 <= 5_000), "{:?}", s.calls);
+    }
+}
+
+// spec: specs/ap/run.md#R76
+#[test]
+fn a_refused_apply_or_a_failed_get_records_nothing() {
+    let unavailable = json!({"status": "refused", "code": "unavailable"});
+    let older =
+        json!({"status": "refused", "code": "submission_criteria", "failed": ["older_reading"]});
+    let busy = json!({"status": "refused", "code": "store_busy"});
+    let failed = || {
+        Err(ap::host::Failure {
+            code: "process_failed",
+            field: "ont".into(),
+            detail: Value::Null,
+        })
+    };
+    let cases: Vec<(Vec<Answer>, usize)> = vec![
+        (vec![answer(false, &unavailable), answer(false, &older)], 2),
+        (vec![answer(false, &unavailable), answer(false, &busy)], 2),
+        (vec![answer(false, &unavailable), failed()], 2),
+        (vec![failed()], 1),
+        (vec![answer(false, &busy)], 1),
+        (
+            vec![answer(
+                true,
+                &json!({"status": "ok", "result": {"objects": []}}),
+            )],
+            1,
+        ),
+    ];
+    for (answers, calls) in cases {
+        let mut s = Script::new(answers);
+        assert!(!ap::check::record_host_readings(
+            &mut s,
+            None,
+            "ap-check",
+            &pc(),
+            &reading()
+        ));
+        assert_eq!(s.calls.len(), calls, "{:?}", s.calls);
+        assert!(
+            s.calls
+                .iter()
+                .all(|c| c.3 <= 5_000 && !c.1.contains(&"--store".to_owned()))
+        );
+    }
 }
