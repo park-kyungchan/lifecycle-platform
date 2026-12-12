@@ -703,12 +703,28 @@ fn apply(
     let target = format!("refs/ap-pc/{}", made.nonce);
     let spec = format!("HEAD:{target}");
     let fetched = git(
-        &["fetch", "-q", "--no-tags", "--no-write-fetch-head", whole, &spec],
+        &[
+            "fetch",
+            "-q",
+            "--no-tags",
+            "--no-write-fetch-head",
+            whole,
+            &spec,
+        ],
         None,
         None,
     );
-    let at = git(&["rev-parse", "-q", "--verify", &format!("{target}^{{commit}}")], None, None)
-        .and_then(check::line);
+    let at = git(
+        &[
+            "rev-parse",
+            "-q",
+            "--verify",
+            &format!("{target}^{{commit}}"),
+        ],
+        None,
+        None,
+    )
+    .and_then(check::line);
     if fetched.is_none() || at.as_deref() != Some(head) {
         return Some("fetch");
     }
@@ -722,8 +738,10 @@ fn apply(
                 return Some("roster");
             };
             let real = fs::canonicalize(&q.cwd).ok();
-            let (Ok(list), Some(real)) = (String::from_utf8(list), real.as_deref().and_then(Path::to_str))
-            else {
+            let (Ok(list), Some(real)) = (
+                String::from_utf8(list),
+                real.as_deref().and_then(Path::to_str),
+            ) else {
                 return Some("roster");
             };
             let index = dir.join("index");
@@ -743,8 +761,12 @@ fn apply(
         }
     }
     // d. The fast-forward: only from the launch's head, in a clean worktree, to a descendant.
-    let now = git(&["rev-parse", "-q", "--verify", "HEAD^{commit}"], None, None)
-        .and_then(check::line);
+    let now = git(
+        &["rev-parse", "-q", "--verify", "HEAD^{commit}"],
+        None,
+        None,
+    )
+    .and_then(check::line);
     if now.as_deref() != Some(made.head.as_str()) {
         return Some("moved");
     }
@@ -761,12 +783,22 @@ fn apply(
     if !status.is_some_and(|o| o.is_empty()) {
         return Some("dirty");
     }
-    if git(&["merge-base", "--is-ancestor", &made.head, &target], None, None).is_none() {
+    if git(
+        &["merge-base", "--is-ancestor", &made.head, &target],
+        None,
+        None,
+    )
+    .is_none()
+    {
         return Some("unrelated");
     }
     let merged = git(&["merge", "--ff-only", "-q", &target], None, None);
-    let after = git(&["rev-parse", "-q", "--verify", "HEAD^{commit}"], None, None)
-        .and_then(check::line);
+    let after = git(
+        &["rev-parse", "-q", "--verify", "HEAD^{commit}"],
+        None,
+        None,
+    )
+    .and_then(check::line);
     if merged.is_none() || after.as_deref() != Some(head) {
         return Some("merge");
     }

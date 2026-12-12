@@ -15733,13 +15733,20 @@ fn pc_r83_an_applied_bundle_keeps_the_pc_commit_ids() {
     // CLI made, no bundle or marker left once the return took it.
     let repo = pc_repo(&f);
     assert_eq!(
-        std::fs::read_to_string(format!("{repo}/HEAD")).unwrap().trim(),
+        std::fs::read_to_string(format!("{repo}/HEAD"))
+            .unwrap()
+            .trim(),
         head
     );
     let refs = git_in(&repo, &["for-each-ref", "--format=%(refname)"]);
     for r in refs.lines() {
         assert!(
-            ["refs/remotes/origin/main", "refs/ap-check/head", "refs/ap-check/main"].contains(&r),
+            [
+                "refs/remotes/origin/main",
+                "refs/ap-check/head",
+                "refs/ap-check/main"
+            ]
+            .contains(&r),
             "{refs}"
         );
     }
@@ -15812,7 +15819,10 @@ fn pc_r83_an_index_pack_or_roster_refusal_leaves_the_branch() {
         // No launch here (no way back), and the branch did not move.
         assert_eq!(f.launches.len(), 1, "{case}");
         assert_eq!(git_in(&cwd, &["rev-parse", "HEAD"]), before, "{case}");
-        let kept = git_in(&cwd, &["for-each-ref", "--format=%(objectname)", "refs/ap-pc"]);
+        let kept = git_in(
+            &cwd,
+            &["for-each-ref", "--format=%(objectname)", "refs/ap-pc"],
+        );
         let log = std::fs::read_to_string(f.p("hooks.log")).unwrap_or_default();
         if case == "roster" {
             // The refused commits stay at the launch's ref; the hook ran on the first only.
@@ -15894,7 +15904,10 @@ fn pc_r83_a_moved_or_dirty_worktree_is_not_merged() {
         let now = git_in(&cwd, &["rev-parse", "HEAD"]);
         assert_ne!(now, head);
         assert_eq!(now == before, after == "dirty", "{after}");
-        let kept = git_in(&cwd, &["for-each-ref", "--format=%(objectname)", "refs/ap-pc"]);
+        let kept = git_in(
+            &cwd,
+            &["for-each-ref", "--format=%(objectname)", "refs/ap-pc"],
+        );
         assert_eq!(kept, head, "{after}");
     }
 }

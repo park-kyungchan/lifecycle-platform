@@ -1325,12 +1325,7 @@ fn call_hook(
         return Closing::Refused("not_admitted".into(), "dir".into());
     };
     let index = format!("{a}/{index}");
-    let mut hook = hook_command(
-        file,
-        cwd,
-        hook_environment(shared),
-        OsStr::new(&index),
-    );
+    let mut hook = hook_command(file, cwd, hook_environment(shared), OsStr::new(&index));
     if let Some(u) = &shared.stage.objects {
         hook.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &u.dir);
     }

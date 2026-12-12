@@ -4493,8 +4493,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
         // An author with `host` has no way back (R83): placed here, or lost on the PC, it
         // launches nothing here.
         let author = q.host && pc::author(&q.role);
-        let mut here =
-            (placed.is_none() && !author).then(|| make_here(s, &q, hooks.as_deref()));
+        let mut here = (placed.is_none() && !author).then(|| make_here(s, &q, hooks.as_deref()));
         // When the last launch began: it and its ask share one `timeout_seconds` (R20).
         let mut began = s.now();
         // The calls of `claude auth status` of this call, by account (`specs/ap/run-limits.md` R15).
