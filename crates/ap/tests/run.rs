@@ -12730,7 +12730,10 @@ fn pc_r76_each_parsed_probe_of_a_unit_writes_one_reading_with_its_values_and_tim
         let applies = f.store().bodies("record_host_readings");
         assert_eq!(applies.len(), 1, "{applies:?}");
         let a = &applies[0];
-        assert_eq!((&a["agent"], &a["role"]), (&json!("ap-run"), &json!("dispatch")));
+        assert_eq!(
+            (&a["agent"], &a["role"]),
+            (&json!("ap-run"), &json!("dispatch"))
+        );
         let p = &a["parameters"];
         assert_eq!(p["host"], object_id("host", "pc"));
         assert_eq!(
@@ -12765,7 +12768,10 @@ fn pc_r76_an_unreachable_pc_writes_no_reading() {
         );
         assert_eq!(v["host_reading"], Value::Null, "{flag} {v}");
         assert_eq!(pc_host_gets(&f), 0, "{flag}");
-        assert!(f.store().bodies("record_host_readings").is_empty(), "{flag}");
+        assert!(
+            f.store().bodies("record_host_readings").is_empty(),
+            "{flag}"
+        );
         assert_eq!(f.store().bodies("start_run").len(), 1, "{flag}");
     }
 }
