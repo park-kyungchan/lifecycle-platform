@@ -2322,9 +2322,7 @@ mod tests {
         ))
         .unwrap();
         let cfg = config(&policy).unwrap().unwrap();
-        let pool = |name: &str, pct: f64| {
-            json!({"pool": name, "window": "5h", "remaining_percent": pct, "disabled": false})
-        };
+        let pool = |name: &str, pct: f64| json!({"pool": name, "window": "5h", "remaining_percent": pct, "disabled": false});
         let snapshot = json!({"accounts": [
             {"runtime": "agy", "account": "/root/.agy-template-c", "windows": [pool("Gemini Models", 3.0), pool("Claude and GPT models", 93.0)]},
             {"runtime": "claude", "account": "/root/.claude", "windows": [{"window": "five_hour", "remaining_percent": 41.0}]},
