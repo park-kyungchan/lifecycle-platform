@@ -3601,15 +3601,15 @@ mod tests {
         let after = b"check: skipped z\n".to_vec();
         for by in [1, 7, 8192, 100_000] {
             assert!(
-                matches!(run(&[at_bound.clone()], by), Named::Ids(_)),
+                matches!(run(std::slice::from_ref(&at_bound), by), Named::Ids(_)),
                 "{by}"
             );
-            assert_eq!(run(&[over.clone()], by), Named::Unread, "{by}");
+            assert_eq!(run(std::slice::from_ref(&over), by), Named::Unread, "{by}");
             // A long line of other output changes nothing, before or after a readable line.
             let want = Named::Ids(vec!["z".to_owned()]);
             assert_eq!(run(&[other.clone(), after.clone()], by), want, "{by}");
             assert_eq!(run(&[after.clone(), other.clone()], by), want, "{by}");
-            assert_eq!(run(&[other.clone()], by), Named::None, "{by}");
+            assert_eq!(run(std::slice::from_ref(&other), by), Named::None, "{by}");
             // A readable line replaces an unread one.
             assert_eq!(run(&[over.clone(), after.clone()], by), want, "{by}");
         }
