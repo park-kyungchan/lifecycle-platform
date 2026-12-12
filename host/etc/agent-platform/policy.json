@@ -188,7 +188,8 @@
   "work": {
     "slots": 4,
     "slice": "agents.slice",
-    "prefix": "ap-unit"
+    "prefix": "ap-unit",
+    "pages": 0
   },
   "hosts": {
     "pc": {
