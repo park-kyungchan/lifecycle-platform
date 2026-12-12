@@ -15831,9 +15831,10 @@ fn pc_r83_an_index_pack_or_roster_refusal_leaves_the_branch() {
         if case == "pack" {
             f.ts_flag("commits-corrupt");
         }
-        // The roster case's `out` has a name of 220 bytes: the bundle is kept whatever its length.
+        // The roster case's `out` has a name of 210 bytes (room left for the record's temporary
+        // names): the bundle is kept whatever its length, where a name beside `out` would not fit.
         let out = if case == "roster" {
-            format!("{}.md", "o".repeat(217))
+            format!("{}.md", "o".repeat(207))
         } else {
             "x.md".to_owned()
         };
