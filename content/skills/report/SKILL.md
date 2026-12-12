@@ -25,9 +25,9 @@ The first sentence names the exact thing the message is about (the file, reposit
 
 A progress message's board shows what changed, what is not done or not verified, and what you decided and why, each with its evidence in a card or a line.
 
-The reader sees a monospace terminal: keep a line within 80 columns; a Hangul character takes two columns, so align by display width, not by character count; inside a box use box-drawing and the marks, never a Markdown table; one blank line between parts.
+An explanation (how a thing works, its architecture, decisions in easier words) opens with numbered `## n.` parts: the big picture, a diagram, the execution order keyed to its ①②, the problem in plain words, a card with option blocks per decision, the decisions and footnotes at a glance.
 
-A sample of every part (invented values): [references/board-sample.md](references/board-sample.md); read it before the first full report of a session.
+The reader sees a monospace terminal: 80 columns, Hangul two; all that aligns goes in a `text` fence, never a Markdown table; one blank line between parts. Diagram, option block, measure bar, width check: [references/terminal-visuals.md](references/terminal-visuals.md). Samples (invented values): [references/board-sample.md](references/board-sample.md); read both before the first full report of a session.
 
 ## 3. Values and evidence
 
