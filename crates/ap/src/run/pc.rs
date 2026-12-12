@@ -664,6 +664,8 @@ fn bundle(bytes: &[u8]) -> Option<(String, usize)> {
     }
     Some((head?, end + 2))
 }
+/// A `git` of the return here: its words, its standard input, its index; its output when it succeeded.
+type Git<'a> = dyn Fn(&[&str], Option<&Path>, Option<&Path>) -> Option<Vec<u8>> + 'a;
 /// The four steps of R83 here, to the first refusal: None when the commits were applied, else the
 /// reason.
 fn apply(
@@ -719,7 +721,7 @@ fn apply(
         out.status.success().then_some(out.stdout)
     };
     // `HEAD` still names the launch's branch, and that branch is still the launch's head.
-    let unmoved = |git: &dyn Fn(&[&str], Option<&Path>, Option<&Path>) -> Option<Vec<u8>>| {
+    let unmoved = |git: &Git| {
         let on = git(&["symbolic-ref", "-q", "HEAD"], None, None).and_then(check::line);
         let now = git(
             &["rev-parse", "-q", "--verify", "HEAD^{commit}"],
