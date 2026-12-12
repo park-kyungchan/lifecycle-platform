@@ -2806,3 +2806,36 @@ values, and `38 39` exits 2 (`unknown_pair`).
 share a pattern give a row whose `state` and `other_state` are `draft`, a third draft of the first intent gives no row
 with its own intent's draft, and after one of the pair is made `ready` its row names `ready` and `draft`. The last line
 of standard output of the rehearsal is `v38 ont-sql rehearsal: ok`.
+
+## Version 39: a host's readings
+Version 38 remains pinned at
+`e92552c60aa1591e5c4396f47769d76b8b0f3d27:ontology/work.schema.json`,
+sha256 `f2e9b945b217ce2d1608448b7d79101e0c2f5d2661cf9d527f47d9f2ef6c5fd3`.
+Version 39 adds the action type `record_host_readings`, granted to `lead` and `dispatch`. Why: the host object of the
+PC declares `cpus`, `load_x100`, `available_mb` and `observed_at` (`specs/ap/run.md` R76), but no action wrote them, so
+placement had no reported state to read. Every value type, link type, view, source, function, object type, every
+other action type and every other grant reads as on version 38 in canonical JSON; only `version` (`39`), the added
+action type and the `actions` of the grants of `lead` and `dispatch` differ.
+
+1. **`record_host_readings(host, node, machine, declared_at, cpus, load_x100, available_mb, observed_at)`**, all
+   required: one `create_or_modify_object` of `host` that sets the eight members. The caller passes the declaration
+   it read (`node`, `machine`, `declared_at`), so a host this action creates is declared as the caller read it.
+   Criterion `declaration_changed` refuses when the host exists and its `node`, `machine` or `declared_at` differ from
+   the parameters (a `declare_host` came between the read and the apply); criterion `older_reading` refuses when the
+   host exists, holds an `observed_at`, and the parameter `observed_at` is strictly older. Both evaluate for a missing
+   host: `all` stops at the false `exists`, and `present` guards a host without a reading (engine
+   `specs/ont/action.md` R71, R77, R85). An equal `observed_at` is applied.
+
+### What the store does not check
+- That the readings are true: the store records what the caller's probe read.
+- That a reading is fresh: a reader compares `observed_at` with its own clock (`specs/ap/run.md` R76).
+
+### The migration and the rehearsal
+Migration: none (`ont schema plan` from version 38 is non-breaking; its entries are the added
+`/action_types/record_host_readings` and `/grants`). `ontology/migrate` knows version 39 with an empty step
+(`HIGHEST = 39`, `39: empty_step`), so delivery migrating from 38 to 39 answers ok with zero carried rows, changes no
+existing object's values, and `39 40` exits 2 (`unknown_pair`).
+`ontology/rehearsal.sh` installs `work@39` and holds, against the real engine: `record_host_readings` claiming
+`dispatch` creates a host it does not find with the parameters' declaration and readings, a strictly older
+`observed_at` is refused `older_reading`, and a changed `machine` is refused `declaration_changed`. The last line of
+standard output of the rehearsal is `v39 ont-sql rehearsal: ok`.

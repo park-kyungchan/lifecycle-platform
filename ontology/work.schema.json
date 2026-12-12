@@ -1,7 +1,7 @@
 {
  "format": "ontology-schema/v1",
  "domain": "work",
- "version": 38,
+ "version": 39,
  "namespace": {
   "instance": "vps://palantirkc",
   "account": "root"
@@ -10990,6 +10990,128 @@
     }
    ]
   },
+  "record_host_readings": {
+   "description": "Record a host's readings.",
+   "parameters": {
+    "host": {
+     "type": {
+      "ref": "host"
+     },
+     "required": true
+    },
+    "node": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 200
+    },
+    "machine": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 100
+    },
+    "declared_at": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": true
+    },
+    "cpus": {
+     "type": "integer",
+     "required": true
+    },
+    "load_x100": {
+     "type": "integer",
+     "required": true
+    },
+    "available_mb": {
+     "type": "integer",
+     "required": true
+    },
+    "observed_at": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": true
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "declaration_changed",
+     "message": "Read the host again.",
+     "none": [
+      {
+       "all": [
+        {
+         "exists": "$host"
+        },
+        {
+         "any": [
+          {
+           "ne": [
+            "$host.node",
+            "$node"
+           ]
+          },
+          {
+           "ne": [
+            "$host.machine",
+            "$machine"
+           ]
+          },
+          {
+           "ne": [
+            "$host.declared_at",
+            "$declared_at"
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "older_reading",
+     "message": "A later reading exists.",
+     "none": [
+      {
+       "all": [
+        {
+         "exists": "$host"
+        },
+        {
+         "present": "$host.observed_at"
+        },
+        {
+         "lt": [
+          "$observed_at",
+          "$host.observed_at"
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "create_or_modify_object": "host",
+     "set": {
+      "node": "$node",
+      "machine": "$machine",
+      "declared_at": "$declared_at",
+      "cpus": "$cpus",
+      "load_x100": "$load_x100",
+      "available_mb": "$available_mb",
+      "observed_at": "$observed_at"
+     }
+    }
+   ]
+  },
   "record_session": {
    "description": "Record one closed run of a Claude Code session no ap run started, from its session records (ap measure sessions, specs/ap/measure.md R6).",
    "parameters": {
@@ -15358,6 +15480,7 @@
     "record_disposition",
     "record_eval_run",
     "record_head",
+    "record_host_readings",
     "record_principle",
     "record_release_plan",
     "record_request",
@@ -15462,6 +15585,7 @@
     "open_finding",
     "record_check_run",
     "record_head",
+    "record_host_readings",
     "record_session_event",
     "reopen_unit",
     "request_merge",

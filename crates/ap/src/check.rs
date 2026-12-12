@@ -784,6 +784,116 @@ pub fn probe_line(line: &str) -> Option<Probe> {
         windows_mb: windows_kb.map(|k| k / 1024),
     })
 }
+/// One reading of the PC as the store's host object holds it (`specs/ap/run.md` R76): the probe's
+/// CPUs, its one-minute load times 100, the available memory in MB and the probe's time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reading {
+    pub cpus: u64,
+    pub load_x100: i64,
+    pub available_mb: u64,
+    pub observed_at: String,
+}
+/// The reading of `probe` at `at` (`%Y-%m-%dT%H:%M:%SZ`): the load times 100, rounded.
+pub fn reading_of(probe: &Probe, available_mb: u64, at: &str) -> Reading {
+    Reading {
+        cpus: probe.cpus,
+        load_x100: (probe.load_value() * 100.0).round() as i64,
+        available_mb,
+        observed_at: at.to_owned(),
+    }
+}
+/// The longest a recording of the PC's readings takes, its get and its apply together.
+const READINGS_MS: u64 = 5_000;
+/// Records `r` on the host object `pc` with the action `record_host_readings`, claiming `dispatch`
+/// (`specs/ap/run.md` R76, `specs/ap/roles.md` R3): one get of the host, then one apply that passes
+/// the declaration the get read, or, for a host the store does not hold, the node `pc.ssh`, the
+/// machine `pc` and the reading's time. Both share one deadline of 5 seconds. True when the store
+/// answers `applied` or `already_applied`; any other end is false, without a retry and without output.
+pub fn record_host_readings(
+    s: &mut impl System,
+    store: Option<&str>,
+    agent: &str,
+    pc: &Pc,
+    r: &Reading,
+) -> bool {
+    let deadline = s.now() + Duration::from_millis(READINGS_MS);
+    let ctx = json!({ "store": store });
+    let host = crate::host::id("host", "pc");
+    let ms = time_left(s, deadline);
+    if ms == 0 {
+        return false;
+    }
+    let Ok(reply) = crate::host::ont_within(s, &ctx, &["get"], &json!({ "id": host }), ms) else {
+        return false;
+    };
+    let Some((node, machine, declared_at)) = declaration(&reply, &host, pc, r) else {
+        return false;
+    };
+    let parameters = json!({
+        "host": host, "node": node, "machine": machine, "declared_at": declared_at,
+        "cpus": r.cpus, "load_x100": r.load_x100, "available_mb": r.available_mb,
+        "observed_at": r.observed_at,
+    });
+    let Ok(bytes) = serde_json::to_vec(&parameters) else {
+        return false;
+    };
+    let request_id = format!("hr-{}", &digest(&bytes)[..32]);
+    let body = json!({"action_type": "record_host_readings", "request_id": request_id,
+        "agent": agent, "role": "dispatch", "parameters": parameters});
+    let ms = time_left(s, deadline);
+    if ms == 0 {
+        return false;
+    }
+    let apply = ["action", "apply", "--client", "ap"];
+    let Ok(reply) = crate::host::ont_within(s, &ctx, &apply, &body, ms) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&reply.bytes) else {
+        return false;
+    };
+    reply.success
+        && v["status"] == "ok"
+        && matches!(
+            v["result"]["outcome"].as_str(),
+            Some("applied" | "already_applied")
+        )
+}
+/// The milliseconds from now to `deadline`, 0 when it has passed.
+fn time_left(s: &impl System, deadline: Instant) -> u64 {
+    u64::try_from(deadline.saturating_duration_since(s.now()).as_millis()).unwrap_or(0)
+}
+/// The declaration of the host `host` that a get answered, as `store::head` reads a head: its `node`,
+/// `machine` and `declared_at`; for a refusal `unavailable` that of a host not yet held. None for any
+/// other answer.
+fn declaration(
+    reply: &crate::host::Reply,
+    host: &Value,
+    pc: &Pc,
+    r: &Reading,
+) -> Option<(String, String, String)> {
+    let v: Value = serde_json::from_slice(&reply.bytes).ok()?;
+    if v["status"] == "refused" && v["code"] == "unavailable" {
+        return Some((pc.ssh.clone(), "pc".to_owned(), r.observed_at.clone()));
+    }
+    if !reply.success || v["status"] != "ok" {
+        return None;
+    }
+    let [o] = v["result"]["objects"].as_array()?.as_slice() else {
+        return None;
+    };
+    let head = o["head"].as_str().filter(|_| o["id"] == *host)?;
+    let observation = o["observations"]
+        .as_array()?
+        .iter()
+        .find(|ob| ob["revision"] == head)?;
+    let field = |name: &str| {
+        let f = &observation["fields"][name];
+        (f["kind"] == "value")
+            .then(|| f["value"].as_str().map(str::to_owned))
+            .flatten()
+    };
+    Some((field("node")?, field("machine")?, field("declared_at")?))
+}
 /// The revision the first line of `ont --version` names (R19): the third word of a line of exactly
 /// three words, the first `ont` and the third 40 hexadecimal digits; None for any other line.
 pub fn engine_line(line: &str) -> Option<String> {

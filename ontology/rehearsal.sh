@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fast ont-sql v38 schema rehearsal for ontology/work.schema.json.
+# Fast ont-sql v39 schema rehearsal for ontology/work.schema.json.
 # Usage: bash ontology/rehearsal.sh /path/to/ont
 set -euo pipefail
 [[ $# == 1 ]] || { echo 'usage: rehearsal.sh /path/to/ont' >&2; exit 2; }
@@ -75,7 +75,7 @@ def created(res, kind):
     return next(e["id"] for e in res["edits"] if e["id"]["object_type"] == kind and e["change"] == "initial")
 
 
-# 1. Seed roles.json from deploy/roles.json and install work@38 into the fresh ont-sql store.
+# 1. Seed roles.json from deploy/roles.json and install work@39 into the fresh ont-sql store.
 all_roles = sorted(json.loads(ROLES_SRC.read_text(encoding="utf-8"))["principals"]["uid:0"])
 principals = {"uid:0": all_roles}
 if os.geteuid() != 0:
@@ -84,12 +84,12 @@ if os.geteuid() != 0:
 (STORE / "roles.json").chmod(0o644)
 
 schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
-assert schema["version"] == 38, schema["version"]
+assert schema["version"] == 39, schema["version"]
 inst = ok(["schema", "install", str(SCHEMA)])
-assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 38 and (STORE / "work.sqlite").is_file(), inst
+assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 39 and (STORE / "work.sqlite").is_file(), inst
 
 desc = ok(["describe"])
-assert desc["schema"]["work"]["version"] == 38
+assert desc["schema"]["work"]["version"] == 39
 assert len(desc["result"]["object_types"]) == len(schema["object_types"])
 assert len(desc["result"]["action_types"]) == len(schema["action_types"])
 
@@ -624,5 +624,25 @@ for key, intent in (("d", intent_id), ("e", intent_b)):
 ov_order = [r["pattern"] for r in fn("sql_write_set_overlap", {}, "watch") if r["pattern"].startswith("rehearsal-order/")]
 assert ov_order == ["rehearsal-order/a.md", "rehearsal-order/b.md"], ov_order
 
-print("v38 ont-sql rehearsal: ok")
+# 15. work@39: record_host_readings (dispatch) creates a host it does not find with its declaration and readings;
+# a strictly older reading is refused older_reading and a changed declaration declaration_changed.
+hr_id = oid("host", "rehearsal-readings")
+hr_at = utc(NOW)
+hr_p = {"host": hr_id, "node": "readings-node", "machine": "readings-machine", "declared_at": hr_at,
+        "cpus": 8, "load_x100": 125, "available_mb": 4096, "observed_at": hr_at}
+assert created(apply("record_host_readings", "hr-new", hr_p, role="dispatch"), "host") == hr_id
+hr_obs = ok(["get"], body={"id": hr_id})["result"]["objects"][0]["observations"][-1]["fields"]
+assert {k: v.get("value") for k, v in hr_obs.items() if k in hr_p} == {k: v for k, v in hr_p.items() if k != "host"}, hr_obs
+
+
+def hr_refused(rid, code, **changed):
+    refused(["action", "apply", "--client", "rehearsal"], "submission_criteria", now=tick(), failed=code,
+            body={"action_type": "record_host_readings", "request_id": rid, "agent": "rehearsal", "session": "rehearsal-dispatch",
+                  "role": "dispatch", "parameters": dict(hr_p, **changed)})
+
+
+hr_refused("hr-older", "older_reading", observed_at=utc(NOW - 3600), load_x100=50)
+hr_refused("hr-machine", "declaration_changed", machine="another-machine", observed_at=utc(NOW + 60))
+
+print("v39 ont-sql rehearsal: ok")
 PY
