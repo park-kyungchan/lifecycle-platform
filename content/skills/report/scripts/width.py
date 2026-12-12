@@ -9,8 +9,27 @@ import re
 import sys
 import unicodedata
 
-# The separator row of a Markdown table (|---|:--:|), which a terminal shows as raw pipes and dashes.
-TABLE_RULE = re.compile(r"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)+\|?\s*$")
+# The delimiter row of a Markdown table (| --- | :-: |), which a terminal shows as raw pipes and dashes; it is a table
+# only under a header row of as many cells.
+TABLE_RULE = re.compile(r"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$")
+
+
+def cells(line):
+    """The cells of a table row: the text between its pipes, outer pipes dropped (an escaped pipe stays in its cell)."""
+    body = line.strip()
+    body = body[1:] if body.startswith("|") else body
+    body = body[:-1] if body.endswith("|") and not body.endswith("\\|") else body
+    return re.split(r"(?<!\\)\|", body)
+
+
+def table_at(lines, index):
+    """Whether lines[index] is the delimiter row of a Markdown table: it has a pipe, and the line above, not blank,
+    has a pipe and as many cells."""
+    line = lines[index]
+    if "|" not in line or not TABLE_RULE.match(line) or index == 0:
+        return False
+    header = lines[index - 1]
+    return bool(header.strip()) and "|" in header and len(cells(header)) == len(cells(line))
 
 
 def width(text):
@@ -35,34 +54,41 @@ def expand(text):
 
 
 def fence_of(line):
-    """The fence a line opens or closes (its character and length), or None."""
+    """The fence a line opens or closes (its character and length), or None. A run of backticks followed by another
+    backtick on its line is inline code, not a fence (CommonMark: the info string of a backtick fence has none)."""
     stripped = line.lstrip()
     for ch in ("`", "~"):
         n = len(stripped) - len(stripped.lstrip(ch))
-        if n >= 3:
+        if n >= 3 and not (ch == "`" and "`" in stripped[n:]):
             return ch, n
     return None
 
 
 def check(lines, limit):
-    """Findings of a draft: with a fence, only fenced lines are measured; without one, every line."""
+    """Findings of a draft: with a fence, only fenced lines are measured; without one, every line. A box opens at a
+    line starting with `┌` and closes at one starting with `└`; a closed top (`┐` at its end) fixes the border every
+    row and the footer must meet, an open top fixes none."""
     fenced = any(fence_of(line) for line in lines)
     opened = None  # the fence that is open: (character, length)
-    opened_at = border = border_at = None
+    opened_at = box_at = border = None
     found = []
+
+    def unclosed():
+        if box_at is not None:
+            found.append(f"line {box_at}: box never closed")
+
     for number, line in enumerate(lines, 1):
-        if opened is None and TABLE_RULE.match(line):
+        if opened is None and table_at(lines, number - 1):
             found.append(f"line {number}: Markdown table; draw it in a text fence")
             continue
         if fenced:
             fence = fence_of(line)
             if opened is None and fence:
-                opened, opened_at, border = fence, number, None
+                opened, opened_at, box_at, border = fence, number, None, None
                 continue
             if opened and fence and fence[0] == opened[0] and fence[1] >= opened[1] and not line.strip().strip(opened[0]):
-                if border is not None:
-                    found.append(f"line {border_at}: box never closed")
-                opened, border = None, None
+                unclosed()
+                opened, box_at, border = None, None, None
                 continue
             if opened is None:
                 continue
@@ -71,17 +97,17 @@ def check(lines, limit):
             found.append(f"line {number}: {w} columns")
         stripped = line.rstrip()
         body = stripped.lstrip()
-        if body.startswith("┌") and body.endswith("┐"):
-            border, border_at = width(stripped), number
-        elif border is not None and body.startswith("└"):
-            if not body.endswith("┘") or width(stripped) != border:
+        if body.startswith("┌"):
+            unclosed()
+            box_at, border = number, (width(stripped) if body.endswith("┐") else None)
+        elif box_at is not None and body.startswith("└"):
+            if border is not None and (not body.endswith("┘") or width(stripped) != border):
                 found.append(f"line {number}: box footer {width(stripped)}, border {border}")
-            border = None
+            box_at, border = None, None
         elif border is not None:
             if not (body.startswith("│") and body.endswith("│")) or width(stripped) != border:
                 found.append(f"line {number}: box row {width(stripped)}, border {border}")
-    if border is not None:
-        found.append(f"line {border_at}: box never closed")
+    unclosed()
     if opened is not None:
         found.append(f"line {opened_at}: fence never closed")
     return found

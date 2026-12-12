@@ -875,11 +875,18 @@ class ReportWidth(Scratch, unittest.TestCase):
 
     def test_a_box_or_fence_never_closed_fails(self):
         self.assertEqual(measure(self.fenced("┌─ a ─┐", "│ ab  │")), (1, "line 2: box never closed\n"))
+        self.assertEqual(measure(self.fenced("┌─ 상황판 · 10:30Z", "│ ✔ 확인")), (1, "line 2: box never closed\n"))
+        self.assertEqual(measure(self.fenced("┌─ a ──┐", "┌─ b ──┐", "│ ab   │", "└──────┘")), (1, "line 2: box never closed\n"))
         self.assertEqual(measure("```text\nabc\n"), (1, "line 1: fence never closed\n"))
+        # Inline code of three backticks is no fence; a chain tree's └─ closes no box.
+        self.assertEqual(measure(self.fenced("x") + "\n``` A`B ```\n"), (0, ""))
+        self.assertEqual(measure(self.fenced("연결", " ✔ intent", " └─ ✔ unit   ← intent", "    └─ ▶ review")), (0, ""))
 
     def test_a_markdown_table_outside_a_fence_fails(self):
         self.assertEqual(measure("| a | b |\n| :-- | --: |\n| 1 | 2 |\n" + self.fenced("x")), (1, "line 2: Markdown table; draw it in a text fence\n"))
-        self.assertEqual(measure("a\n\n---\n\nb - c\n" + self.fenced("|---|---|")), (0, ""))
+        self.assertEqual(measure("| 상태 |\n| --- |\n| 확인 |\n"), (1, "line 2: Markdown table; draw it in a text fence\n"))
+        # A delimiter row is a table only under a header row of as many cells.
+        self.assertEqual(measure("a\n\n---\n\nb - c\n\n--- | ---\n\na b\n--- | ---\n" + self.fenced("|---|---|")), (0, ""))
 
     def test_the_sample_with_a_planted_fault_fails_the_check(self):
         root = self.fixture()
