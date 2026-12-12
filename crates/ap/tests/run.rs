@@ -11239,7 +11239,8 @@ case $(cat "$here/mode" 2>/dev/null) in
   # number in `commits` (default 1), then each word `after` names: `dirty` (a file in the host's
   # worktree), `moved` (a commit there), `detach` (its HEAD detached where it was), `gitlink` (a
   # staged submodule entry there), `orphan` (HEAD a commit of no parent), `planted` (a branch and a
-  # hook in the PC's repository), `late` (the PC's clock past the look's bound).
+  # hook and a dangling symbolic ref in the PC's repository), `late` (the PC's clock past the look's
+  # bound), `todir` (the file `d` becomes a directory), `tofile` (the directory `e` becomes a file).
   commit) init
     repo=$(echo @T@/pcwork/repos/*) tree=$(echo @T@/pcwork/trees/*)
     pg() { git --git-dir="$repo" --work-tree="$tree" "$@"; }
@@ -11254,7 +11255,10 @@ case $(cat "$here/mode" 2>/dev/null) in
       gitlink) git -C "$PWD" update-index --add --cacheinfo "160000,$(git -C "$PWD" rev-parse HEAD),sub" ;;
       late) : > @T@/ts/late ;;
       orphan) pg update-ref --no-deref HEAD "$(pg commit-tree -m orphan "$(pg write-tree)")" ;;
-      planted) pg branch planted && mkdir -p "$repo/hooks" && printf '#!/bin/sh\n' > "$repo/hooks/post-commit" ;;
+      planted) pg branch planted && pg symbolic-ref refs/heads/dangling refs/heads/nowhere &&
+        mkdir -p "$repo/hooks" && printf '#!/bin/sh\n' > "$repo/hooks/post-commit" ;;
+      todir) pg rm -q d && mkdir "$tree/d" && echo x > "$tree/d/x" && pg add -f d/x && pg commit -q -m todir ;;
+      tofile) pg rm -q -r e && echo e > "$tree/e" && pg add -f e && pg commit -q -m tofile ;;
     esac; done
     pg rev-parse HEAD > "$here/pc-head"
     result 'done' ;;
@@ -15776,6 +15780,7 @@ fn pc_r83_an_applied_bundle_keeps_the_pc_commit_ids() {
         );
     }
     assert!(!Path::new(&format!("{repo}/hooks")).exists());
+    assert!(!Path::new(&format!("{repo}/refs/heads/dangling")).exists());
     let left: Vec<_> = std::fs::read_dir(f.t.join("pcwork/egress"))
         .unwrap()
         .flatten()
@@ -16119,12 +16124,20 @@ fn pc_r83_every_start_tidies_the_repository_and_only_an_author_writes_it() {
         let repo = pc_repo(&f);
         let main = git_in(&f.p("cwd"), &["rev-parse", "refs/remotes/origin/main"]);
         git_in(&repo, &["update-ref", "refs/heads/planted", &main]);
+        git_in(
+            &repo,
+            &["symbolic-ref", "refs/heads/dangling", "refs/heads/nowhere"],
+        );
         std::fs::create_dir_all(format!("{repo}/hooks")).unwrap();
         std::fs::write(format!("{repo}/hooks/post-checkout"), "#!/bin/sh\n").unwrap();
         std::fs::write(format!("{repo}/shallow"), format!("{main}\n")).unwrap();
         let (v, status) = f.run(&pc_stage(&f, role, "y.md")).unwrap();
         assert_eq!(status, 0, "{role} {v}");
         assert_eq!(git_in(&repo, &["for-each-ref", "refs/heads"]), "", "{role}");
+        assert!(
+            !Path::new(&format!("{repo}/refs/heads/dangling")).exists(),
+            "{role}"
+        );
         assert!(!Path::new(&format!("{repo}/hooks")).exists(), "{role}");
         assert!(!Path::new(&format!("{repo}/shallow")).exists(), "{role}");
         // Every launch on the PC gets AP_HOST=pc; only an author gets the commit identity.
@@ -16169,6 +16182,7 @@ fn pc_r83_an_author_past_its_bound_loses_its_commits() {
     let repo = pc_repo(&f);
     assert_eq!(git_in(&repo, &["for-each-ref", "refs/heads"]), "");
     assert!(!Path::new(&format!("{repo}/hooks")).exists());
+    assert!(!Path::new(&format!("{repo}/refs/heads/dangling")).exists());
 }
 
 // spec: specs/ap/run.md#R83
@@ -16205,4 +16219,66 @@ fn pc_r83_a_checkout_during_the_return_moves_no_other_branch() {
     assert_eq!(git_in(&cwd, &["rev-parse", "refs/heads/other"]), before);
     assert_eq!(git_in(&cwd, &["rev-parse", "refs/heads/main"]), before);
     assert_eq!(git_in(&cwd, &["status", "--porcelain"]), "");
+}
+
+// spec: specs/ap/run.md#R83
+#[test]
+fn pc_r83_a_file_becomes_a_directory_and_back_by_a_fast_forward() {
+    let mut f = Fake::new();
+    f.pc();
+    let cwd = f.p("cwd");
+    std::fs::write(f.t.join("cwd/d"), "file\n").unwrap();
+    std::fs::create_dir_all(f.t.join("cwd/e")).unwrap();
+    std::fs::write(f.t.join("cwd/e/y"), "inside\n").unwrap();
+    git_in(&cwd, &["add", "d", "e/y"]);
+    git_in(&cwd, &["commit", "-q", "-m", "d and e"]);
+    f.pc_mode("commit");
+    std::fs::write(f.t.join("pcbin/after"), "todir tofile").unwrap();
+    let (v, status) = f.run(&pc_author(&f, "implementer", "x.md")).unwrap();
+    assert_eq!(status, 0, "{v}");
+    let head = pc_head(&f);
+    assert_eq!(
+        v["attempts"][0]["pc_commits"],
+        json!({"head": head, "applied": true, "reason": null}),
+        "{v}"
+    );
+    assert_eq!(git_in(&cwd, &["rev-parse", "refs/heads/main"]), head);
+    assert_eq!(std::fs::read_to_string(f.t.join("cwd/d/x")).unwrap(), "x\n");
+    assert_eq!(std::fs::read_to_string(f.t.join("cwd/e")).unwrap(), "e\n");
+    assert_eq!(
+        git_in(&cwd, &["status", "--porcelain", "--untracked-files=all"]),
+        ""
+    );
+}
+
+// spec: specs/ap/run.md#R83
+#[test]
+fn pc_r83_the_clean_read_is_the_last_before_the_ref_moves() {
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("commit");
+    let cwd = f.p("cwd");
+    let before = git_in(&cwd, &["rev-parse", "HEAD"]);
+    // A `git` first on the stage's PATH that writes an untracked file into the worktree once, at the
+    // return's descent check: a change after the earlier checks and before the ref moves.
+    let real = on_path("git");
+    executable(
+        &f.t.join("tsbin/git"),
+        &format!(
+            "#!/bin/sh\nfor a; do case $a in --is-ancestor) if [ -e '{t}/ts/dirt' ]; then rm -f '{t}/ts/dirt'; echo dirt > '{cwd}/late-dirt.txt'; fi ;; esac; done\nexec '{real}' \"$@\"\n",
+            t = f.t.to_str().unwrap()
+        ),
+    );
+    forks::settled();
+    f.ts_flag("dirt");
+    let (v, status) = f.run(&pc_author(&f, "implementer", "x.md")).unwrap();
+    assert_eq!(status, 3, "{v}");
+    assert!(!f.t.join("ts/dirt").exists());
+    let head = pc_head(&f);
+    assert_eq!(
+        v["attempts"][0]["pc_commits"],
+        json!({"head": head, "applied": false, "reason": "dirty"}),
+        "{v}"
+    );
+    assert_eq!(git_in(&cwd, &["rev-parse", "refs/heads/main"]), before);
 }

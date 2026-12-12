@@ -664,8 +664,9 @@ fn bundle(bytes: &[u8]) -> Option<(String, usize)> {
 /// A `git` of the return here: its words, its standard input, its index; its output when it succeeded.
 type Git<'a> = dyn Fn(&[&str], Option<&Path>, Option<&Path>) -> Option<Vec<u8>> + 'a;
 /// Whether the files of `to` can be placed over `from` in the worktree `cwd` without overwriting
-/// anything Git does not track there (R83): no path added since `from` exists, and no directory
-/// above one is anything but a directory.
+/// anything `from` does not track there (R83): for each path added since `from`, nothing at it but a
+/// directory of no untracked entry (a directory that becomes a file), and above it nothing but
+/// directories or files `from` tracks (a file that becomes a directory).
 fn room(git: &Git, cwd: &str, from: &str, to: &str) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let words = [
@@ -680,13 +681,37 @@ fn room(git: &Git, cwd: &str, from: &str, to: &str) -> bool {
     let (Some(added), Ok(root)) = (git(&words, None, None), fs::canonicalize(cwd)) else {
         return false;
     };
+    let tracked = |a: &Path| {
+        a.to_str()
+            .and_then(|a| git(&["cat-file", "-e", &format!("{from}:{a}")], None, None))
+            .is_some()
+    };
+    // Nothing Git does not track under the directory `a` (ignored entries included).
+    let only_tracked = |a: &Path| {
+        a.to_str()
+            .and_then(|a| {
+                git(
+                    &["--literal-pathspecs", "ls-files", "--others", "-z", "--", a],
+                    None,
+                    None,
+                )
+            })
+            .is_some_and(|o| o.is_empty())
+    };
     added.split(|b| *b == 0).filter(|p| !p.is_empty()).all(|p| {
         let p = Path::new(std::ffi::OsStr::from_bytes(p));
-        fs::symlink_metadata(root.join(p)).is_err()
-            && p.ancestors()
-                .skip(1)
-                .filter(|a| !a.as_os_str().is_empty())
-                .all(|a| !fs::symlink_metadata(root.join(a)).is_ok_and(|m| !m.is_dir()))
+        let here = match fs::symlink_metadata(root.join(p)) {
+            Err(_) => true,
+            Ok(m) => m.is_dir() && only_tracked(p),
+        };
+        here && p
+            .ancestors()
+            .skip(1)
+            .filter(|a| !a.as_os_str().is_empty())
+            .all(|a| match fs::symlink_metadata(root.join(a)) {
+                Err(_) => true,
+                Ok(m) => m.is_dir() || tracked(a),
+            })
     })
 }
 /// The four steps of R83 here, to the first refusal: None when the commits were applied, else the
@@ -831,25 +856,12 @@ fn apply(
             }
         }
     }
-    // d. The fast-forward: only from the launch's head on the launch's branch, in a clean
-    // worktree (every untracked file and submodule counted, whatever the configuration says), to
-    // a descendant, overwriting no untracked or ignored file.
+    // d. The fast-forward: only from the launch's head on the launch's branch, to a descendant,
+    // overwriting no untracked or ignored file, in the run's worktree found clean by the last read
+    // before the ref moves (every untracked file and submodule counted, whatever the
+    // configuration says).
     if !unmoved(&git) {
         return Some("moved");
-    }
-    let status = git(
-        &[
-            "--no-optional-locks",
-            "status",
-            "--porcelain",
-            "--untracked-files=all",
-            "--ignore-submodules=none",
-        ],
-        None,
-        None,
-    );
-    if !status.is_some_and(|o| o.is_empty()) {
-        return Some("dirty");
     }
     if git(
         &["merge-base", "--is-ancestor", &made.head, &target],
@@ -871,6 +883,20 @@ fn apply(
     let Some(branch) = made.branch.as_deref() else {
         return Some("moved");
     };
+    let status = git(
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+        None,
+        None,
+    );
+    if !status.is_some_and(|o| o.is_empty()) {
+        return Some("dirty");
+    }
     let moved = git(
         &[
             "update-ref",

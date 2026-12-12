@@ -121,9 +121,16 @@ tidy() {
     "$repo/objects/info/http-alternates" "$repo/config" "$repo/shallow" &&
     printf '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\texcludesFile = %s\n' "$repo/ap-check-excludes" > "$repo/config"
 }
-# Every ref but refs/remotes/origin/main, refs/ap-check/head and refs/ap-check/main goes; HEAD is
-# detached before.
+# Every ref but refs/remotes/origin/main, refs/ap-check/head and refs/ap-check/main goes, a dangling
+# symbolic one too (for-each-ref lists none: each loose file under refs/ is deleted by its name); HEAD
+# is detached before.
+kept_ref() { case $1 in refs/remotes/origin/main | refs/ap-check/head | refs/ap-check/main) return 0 ;; esac; return 1; }
 refs_only() {
+  local r
+  find "$repo/refs" -mindepth 1 \( -type f -o -type l \) -print0 2>/dev/null | while IFS= read -r -d '' r; do
+    r=${r#"$repo/"}
+    kept_ref "$r" || g update-ref -d --no-deref "$r" 2>/dev/null || [ ! -e "$repo/$r" ] || exit 1
+  done || return 1
   g for-each-ref --format='delete %(refname)' |
     grep -v -x -e 'delete refs/remotes/origin/main' -e 'delete refs/ap-check/head' -e 'delete refs/ap-check/main' |
     g update-ref --no-deref --stdin
