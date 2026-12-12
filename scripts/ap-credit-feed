@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""Credit feed from the Cloud Billing BigQuery export (scripts/ap-credit-feed).
+
+Hotfix of finding lead-gcp-credit-spend-unattributed: the GCP credit pools of the store were declared once and
+never decremented, because no reading of the billing account existed on this host. Cloud Billing exports standard
+usage cost to the dataset `billing_export` of the host's gcloud project; this pass reads it and writes each
+configured GCP credit pool's remainder to the store.
+
+The pools come from the host file /etc/agent-platform/credit-feed.json (never from the repository, which is public):
+{"pools": {"<pool key>": {"credit_id": "<the credit's id in the export>", "start": "YYYY-MM-DD HH:MM:SS"}}}.
+For each pool: original = the "of <n>" of the pool's `remaining_units` in the store (the amount read in the
+Console); used = minus the sum of the export's credit amounts of exactly that credit id, over every project of
+the billing account; remaining = original - used, never below 0. A pool is written only when the export's first
+usage is at or before the pool's `start` (else its early use would be missing) and the export holds one currency,
+the pool's unit; otherwise it is left as it is and named in `skipped`. A written pool keeps its provider, kind,
+priority and expiry; its notes name the source and the export's last time.
+
+Writes: one `ont action apply` of `upsert_credit_pool` a pool, claiming the role `watch` in the request
+(specs/ap/roles.md R6: a program outside ap sends its fixed role and drops ONT_ROLE). The request id is the pool and
+a digest of the parameters, so a rerun with the same reading answers already applied and a changed reading is a new
+request. A failure of one pool does not stop the others.
+Prints one JSON line {at, table, through, pools, skipped, failed}; exits 0, or 1 when a pool was skipped or failed.
+Reads the network only at bigquery.googleapis.com, with root's Google ADC; the token is never printed.
+"""
+import argparse
+import hashlib
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import datetime as dt
+import urllib.parse
+import urllib.request
+
+CONFIG = "/etc/agent-platform/credit-feed.json"
+DATASET = "billing_export"
+TABLE_PREFIX = "gcp_billing_export_v1_"
+NAMESPACE = {"instance": "vps://palantirkc", "account": "root"}
+ROLE = "watch"
+UNITS = re.compile(r"^([A-Z]{3})-([0-9]+)(?:\.[0-9]+)? of ([0-9]+)(?:\.[0-9]+)?$")
+
+
+def parse_units(text):
+    """(currency, remaining, original) of a pool's remaining_units such as "KRW-100 of 400", else None."""
+    m = UNITS.match(text or "")
+    return (m.group(1), int(m.group(2)), int(m.group(3))) if m else None
+
+
+def covers(first_use, start):
+    """True when the export's first usage time is at or before the pool's start (both "YYYY-MM-DD HH:MM:SS...")."""
+    return bool(first_use) and first_use[:19] <= start[:19]
+
+
+def compute(pools, rows, credits, coverage):
+    """Pure: (items to write, skipped). pools: {key: {credit_id, start}}; rows: {key: store fields or None};
+    credits: [{"id", "amount"}] summed per credit id (amounts negative); coverage: {first_use, through, currency,
+    currencies, table}."""
+    out, skipped = [], []
+    for pool, spec in sorted(pools.items()):
+        row = rows.get(pool)
+        parsed = parse_units(row.get("remaining_units")) if row else None
+        if not parsed:
+            skipped.append({"pool": pool, "reason": "original_unknown"})
+            continue
+        currency, _, original = parsed
+        if str(coverage.get("currencies")) != "1" or coverage.get("currency") != currency:
+            skipped.append({"pool": pool, "reason": "currency_differs"})
+            continue
+        if not covers(coverage.get("first_use"), spec["start"]):
+            skipped.append({"pool": pool, "reason": "export_not_covering"})
+            continue
+        used = max(-sum(float(c["amount"]) for c in credits if c.get("id") == spec["credit_id"]), 0.0)
+        remaining = max(original - used, 0.0)
+        pct = max(0, min(100, math.floor(remaining * 100 / original))) if original else 0
+        notes = "source: billing_export %s through %s (all projects of the billing account); used %s-%d of this credit since %s" % (
+            coverage.get("table", ""), coverage.get("through", ""), currency, round(used), spec["start"][:10])
+        item = {"pool": pool, "remaining_pct": pct, "remaining_units": "%s-%d of %d" % (currency, math.floor(remaining), original),
+                "provider": row["provider"], "pool_kind": row["pool_kind"], "priority": row["priority"], "notes": notes[:600]}
+        if row.get("expires_at"):
+            item["expires_at"] = row["expires_at"]
+        out.append(item)
+    return out, skipped
+
+
+def request_of(item):
+    """The upsert_credit_pool request of an item; its id is the pool and a digest of its parameters."""
+    params = {k: item[k] for k in ("provider", "pool_kind", "remaining_pct", "remaining_units", "priority", "notes") if k in item}
+    if item.get("expires_at"):
+        params["expires_at"] = item["expires_at"]
+    params["credit_pool"] = {"object_type": "credit_pool", "namespace": NAMESPACE, "native_key": item["pool"]}
+    digest = hashlib.sha256(json.dumps(params, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:16]
+    return {"action_type": "upsert_credit_pool", "agent": "ap-credit-feed", "session": "ap-credit-feed", "role": ROLE,
+            "request_id": "credit-feed-%s-%s" % (item["pool"], digest), "parameters": params}
+
+
+def ont(args, body):
+    """One ont call with ONT_ROLE dropped (the role is in the request); (exit code, answer object)."""
+    env = {k: v for k, v in os.environ.items() if k not in ("ONT_ROLE", "ONT_AGENT")}
+    r = subprocess.run(["ont"] + args, input=json.dumps(body), capture_output=True, text=True, timeout=120, env=env)
+    try:
+        return r.returncode, json.loads(r.stdout or "{}")
+    except ValueError:
+        return r.returncode, {}
+
+
+def store_row(pool):
+    """The pool's head fields, or None when the store has no such pool (ont get refuses unavailable)."""
+    code, d = ont(["get"], {"id": {"object_type": "credit_pool", "namespace": NAMESPACE, "native_key": pool}})
+    objs = (d.get("result") or {}).get("objects") or []
+    if code != 0 or not objs:
+        return None
+    obs = objs[0]["observations"]
+    head = [o for o in obs if o.get("revision") == objs[0].get("head")] or obs[-1:]
+    return {k: v.get("value") for k, v in head[0]["fields"].items() if v.get("kind") == "value"}
+
+
+def gcloud(*args):
+    r = subprocess.run(["gcloud"] + list(args), capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        raise RuntimeError("gcloud_failed")
+    return r.stdout.strip()
+
+
+def http_json(url, token, body=None):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, headers={"Authorization": "Bearer " + token, "content-type": "application/json"})
+    return json.load(urllib.request.urlopen(req, timeout=120))
+
+
+def export_table(project, token):
+    found, page = [], ""
+    while True:
+        d = http_json("https://bigquery.googleapis.com/bigquery/v2/projects/%s/datasets/%s/tables?maxResults=1000%s"
+                      % (project, DATASET, "&pageToken=" + urllib.parse.quote(page) if page else ""), token)
+        found += [t["tableReference"]["tableId"] for t in d.get("tables", []) if t["tableReference"]["tableId"].startswith(TABLE_PREFIX)]
+        page = d.get("nextPageToken")
+        if not page:
+            return sorted(found)[0] if found else None
+
+
+def bq(project, token, sql, params=()):
+    body = {"query": sql, "useLegacySql": False, "timeoutMs": 90000, "maxResults": 10000,
+            "parameterMode": "NAMED", "queryParameters": list(params)}
+    d = http_json("https://bigquery.googleapis.com/bigquery/v2/projects/%s/queries" % project, token, body)
+    if not d.get("jobComplete") or d.get("pageToken"):
+        raise RuntimeError("query_incomplete")
+    names = [f["name"] for f in d["schema"]["fields"]]
+    return [dict(zip(names, [c.get("v") for c in r["f"]])) for r in d.get("rows", [])]
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="GCP credit pools from the Cloud Billing BigQuery export.")
+    ap.add_argument("--config", default=CONFIG)
+    args = ap.parse_args(argv)
+    at = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    result = {"at": at, "table": None, "through": None, "pools": [], "skipped": [], "failed": []}
+    try:
+        with open(args.config, encoding="utf-8") as fh:
+            pools = json.load(fh)["pools"]
+        if not isinstance(pools, dict) or not all(isinstance(p.get("credit_id"), str) and isinstance(p.get("start"), str) for p in pools.values()):
+            raise ValueError("config_invalid")
+        project = gcloud("config", "get-value", "project")
+        token = gcloud("auth", "application-default", "print-access-token")
+        table = export_table(project, token)
+        result["table"] = table
+        if not table:
+            result["skipped"] = [{"pool": p, "reason": "export_table_missing"} for p in sorted(pools)]
+            print(json.dumps(result))
+            return 1
+        fq = "`%s.%s.%s`" % (project, DATASET, table)
+        cov = bq(project, token, "SELECT CAST(MIN(usage_start_time) AS STRING) AS first_use, CAST(MAX(export_time) AS STRING) AS through, "
+                                 "COUNT(DISTINCT currency) AS currencies, ANY_VALUE(currency) AS currency FROM %s" % fq)
+        coverage = dict(cov[0]) if cov else {}
+        coverage["table"] = table
+        result["through"] = coverage.get("through")
+        ids = sorted({p["credit_id"] for p in pools.values()})
+        credits = bq(project, token, "SELECT c.id AS id, SUM(c.amount) AS amount FROM %s, UNNEST(credits) AS c WHERE c.id IN UNNEST(@ids) GROUP BY id" % fq,
+                     [{"name": "ids", "parameterType": {"type": "ARRAY", "arrayType": {"type": "STRING"}},
+                       "parameterValue": {"arrayValues": [{"value": i} for i in ids]}}])
+    except Exception as e:  # one line, no secret: the token never reaches the message
+        result["failed"].append({"pool": "*", "reason": type(e).__name__, "detail": str(e)[:160]})
+        print(json.dumps(result))
+        return 1
+    rows = {p: store_row(p) for p in pools}
+    items, result["skipped"] = compute(pools, rows, credits, coverage)
+    for item in items:
+        code, d = ont(["action", "apply"], request_of(item))
+        if code == 0 and d.get("status") == "ok":
+            result["pools"].append({k: item[k] for k in ("pool", "remaining_pct", "remaining_units")})
+        else:
+            result["failed"].append({"pool": item["pool"], "reason": d.get("code") or "ont_exit_%d" % code})
+    print(json.dumps(result))
+    return 1 if result["skipped"] or result["failed"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
