@@ -9,37 +9,66 @@ import unicodedata
 
 
 def width(text):
+    """Display columns of text: wide characters two, combining marks none, a tab to the next multiple of eight."""
     total = 0
     for ch in text:
-        if unicodedata.combining(ch):
+        if ch == "\t":
+            total += 8 - total % 8
+        elif unicodedata.combining(ch):
             continue
-        total += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        else:
+            total += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
     return total
 
 
+def expand(text):
+    """The text with each tab replaced by the spaces that reach the same column."""
+    out = ""
+    for ch in text:
+        out += " " * (8 - width(out) % 8) if ch == "\t" else ch
+    return out
+
+
+def fence_of(line):
+    """The fence a line opens or closes (its character and length), or None."""
+    stripped = line.lstrip()
+    for ch in ("`", "~"):
+        n = len(stripped) - len(stripped.lstrip(ch))
+        if n >= 3:
+            return ch, n
+    return None
+
+
 def check(lines, limit):
-    fenced = any(line.lstrip().startswith(("```", "~~~")) for line in lines)
-    inside = not fenced
+    fenced = any(fence_of(line) for line in lines)
+    opened = None  # the fence that is open: (character, length)
     border = None
     found = []
     for number, line in enumerate(lines, 1):
-        if fenced and line.lstrip().startswith(("```", "~~~")):
-            inside = not inside
-            border = None
-            continue
-        if not inside:
-            continue
+        if fenced:
+            fence = fence_of(line)
+            if opened is None and fence:
+                opened, border = fence, None
+                continue
+            if opened and fence and fence[0] == opened[0] and fence[1] >= opened[1] and not line.strip().strip(opened[0]):
+                opened, border = None, None
+                continue
+            if opened is None:
+                continue
         w = width(line)
         if w > limit:
             found.append(f"line {number}: {w} columns")
         stripped = line.rstrip()
-        if stripped.lstrip().startswith("┌") and stripped.endswith("┐"):
+        body = stripped.lstrip()
+        if body.startswith("┌") and body.endswith("┐"):
             border = width(stripped)
-        elif border is not None and stripped.lstrip().startswith("│") and stripped.endswith("│"):
-            if width(stripped) != border:
-                found.append(f"line {number}: box row {width(stripped)}, border {border}")
-        elif stripped.lstrip().startswith("└"):
+        elif border is not None and body.startswith("└"):
+            if not body.endswith("┘") or width(stripped) != border:
+                found.append(f"line {number}: box footer {width(stripped)}, border {border}")
             border = None
+        elif border is not None:
+            if not (body.startswith("│") and body.endswith("│")) or width(stripped) != border:
+                found.append(f"line {number}: box row {width(stripped)}, border {border}")
     return found
 
 
@@ -61,7 +90,7 @@ def main():
     args = parser.parse_args()
     lines = sys.stdin.read().splitlines()
     if args.box is not None:
-        drawn = box([line.rstrip() for line in lines], args.box, args.time)
+        drawn = box([expand(line.rstrip()) for line in lines], args.box, args.time)
         print("\n".join(drawn))
         return 1 if width(drawn[0]) > args.max else 0
     found = check(lines, args.max)

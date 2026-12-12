@@ -52,6 +52,8 @@ Headings, prose and lists in Markdown; all that aligns in `text` fences.
 
 1. ① **입력 검사**: `--target`이 `drive`가 아니면 거절합니다.
 2. ② **사본**: `sqlite3 .backup`이 `/var/backups/store.db`를 씁니다.
+3. ③ **압축**: 사본이 있을 때만 `zstd`가 `store.db.zst`를 씁니다.
+4. ④ **전송**: `rclone copy`가 `drive:backups`에 올립니다.
 
 ## 3. 결정
 
@@ -67,6 +69,10 @@ Headings, prose and lists in Markdown; all that aligns in `text` fences.
 
  사용량  ███░░░░░░░ 30%  quota-x 사용 가능 (ap status, 10:30Z)
 ```
+
+**Q2. 몇 시에 돌릴까?**
+
+03:00Z는 수업 시간과 겹치지 않습니다(예시).
 
 ```text
 결정
