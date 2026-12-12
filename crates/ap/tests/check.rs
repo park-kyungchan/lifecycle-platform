@@ -3052,7 +3052,14 @@ fn r27_an_owed_closing_of_another_form_is_no_door() {
 // spec: specs/ap/check.md#R15
 // spec: specs/ap/check.md#R16
 #[test]
-fn r4_cloud_fallback_runs_heavy_calls_on_cloud_and_keeps_light_calls_here() {
+fn r4_cloud_fallback_runs_every_call_on_cloud_before_this_host() {
+    fn starts(w: &World) -> usize {
+        fs::read_to_string(w.p("cloud/gcloud-calls"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains("instances start gce-checks"))
+            .count()
+    }
     let w = World::new();
     // Replace tailscale with a dual-host fake: `ap-checks` is down while `gce-checks` answers once
     // started by fake `gcloud`.
@@ -3150,61 +3157,72 @@ exit 2
     write(&w.p("pc/down"), "", 0o644);
     let d = w.dir();
 
-    // 1. PC down + light command with free build lock -> runs here (`pc_unreachable`), no gcloud.
-    let out = w.ap(&[&d, "--", "sh", "-c", "echo light-here"]);
+    // 1. PC down + light command + VM stopped -> starts the VM and runs on cloud, once.
+    let out = w.ap(&[&d, "--", "sh", "-c", "echo light-on-cloud"]);
     assert!(out.status.success(), "{out:?}");
-    assert_eq!(
-        lines(&out.stderr)[0],
-        "check: on this host (pc_unreachable)"
-    );
-    assert!(!w.p("cloud/gcloud-calls").exists());
-
-    // 2. PC down + whole check (`./check`, no command given) + VM stopped -> starts VM and runs on cloud.
-    let out = w.ap(&[&d]);
-    assert_eq!(out.status.code(), Some(3), "{out:?}");
     let err = lines(&out.stderr);
     assert_eq!(
         err[0],
         "check: on cloud (12 CPUs, load 0.25, 24576 MB available)"
+    );
+    assert_eq!(
+        err.iter().filter(|l| l.starts_with("check: on ")).count(),
+        1,
+        "{err:?}"
     );
     let gcalls = fs::read_to_string(w.p("cloud/gcloud-calls")).unwrap();
     assert!(
         gcalls.contains("compute instances describe gce-checks"),
         "{gcalls}"
     );
-    assert!(
-        gcalls.contains("compute instances start gce-checks"),
-        "{gcalls}"
-    );
+    assert_eq!(starts(&w), 1, "{gcalls}");
     let recs = w.records();
+    assert_eq!(recs.len(), 1, "{recs:?}");
     let cloud_rec = recs.last().unwrap();
     assert_eq!(cloud_rec["host"], "cloud", "{cloud_rec}");
     assert_eq!(cloud_rec["reason"], "pc_unreachable", "{cloud_rec}");
     assert_eq!(cloud_rec["pc_cpus"], 12, "{cloud_rec}");
     assert_eq!(cloud_rec["pc_available_mb"], 24576, "{cloud_rec}");
     assert_eq!(cloud_rec["pc_min_wsl_available_mb"], 24576, "{cloud_rec}");
-    // Verify `check_host_switch` orchestrate event was emitted with `{reason, host}`.
+
+    // 2. PC down + whole check (`./check`, no command given), VM left running by part 1 -> runs on
+    // cloud without another start; each call emitted one `check_host_switch` event.
+    let out = w.ap(&[&d]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert_eq!(
+        lines(&out.stderr)[0],
+        "check: on cloud (12 CPUs, load 0.25, 24576 MB available)"
+    );
+    assert_eq!(starts(&w), 1);
+    let cloud_rec = w.records().last().unwrap().clone();
+    assert_eq!(cloud_rec["host"], "cloud", "{cloud_rec}");
+    assert_eq!(cloud_rec["reason"], "pc_unreachable", "{cloud_rec}");
     let orch_state: Value =
         serde_json::from_str(&fs::read_to_string(w.p("orchestrator/state.json")).unwrap()).unwrap();
-    let ev = &orch_state["inbox"][0];
-    assert_eq!(ev["event_kind"], "check_host_switch", "{orch_state}");
-    assert_eq!(
-        ev["payload"],
-        serde_json::json!({"reason": "pc_unreachable", "host": "cloud"}),
-        "{orch_state}"
-    );
+    for i in 0..2 {
+        let ev = &orch_state["inbox"][i];
+        assert_eq!(ev["event_kind"], "check_host_switch", "{orch_state}");
+        assert_eq!(
+            ev["payload"],
+            serde_json::json!({"reason": "pc_unreachable", "host": "cloud"}),
+            "{orch_state}"
+        );
+    }
 
-    // 3. PC down + light command while build lock is HELD -> heavy! Runs on cloud.
-    let holder = hold(&w.p("build.lock"), "30");
-    let out = w.ap(&[&d, "--", "sh", "-c", "echo held-on-cloud"]);
-    release(holder);
+    // 3. PC down + light command, VM stopped and its start failing -> runs here
+    // (`cloud_start_failed`).
+    fs::remove_file(w.p("cloud/running")).unwrap();
+    write(&w.p("cloud/start-fails"), "", 0o644);
+    let out = w.ap(&[&d, "--", "sh", "-c", "echo start-fails"]);
+    fs::remove_file(w.p("cloud/start-fails")).unwrap();
     assert!(out.status.success(), "{out:?}");
-    assert!(
-        lines(&out.stderr)[0].starts_with("check: on cloud ("),
-        "{:?}",
-        lines(&out.stderr)
+    assert_eq!(
+        lines(&out.stderr)[0],
+        "check: on this host (cloud_start_failed)"
     );
-    assert_eq!(w.records().last().unwrap()["host"], "cloud");
+    let rec = w.records().last().unwrap().clone();
+    assert_eq!(rec["host"], "local", "{rec}");
+    assert_eq!(rec["reason"], "cloud_start_failed", "{rec}");
 
     // 4. Cloud lost mid-check -> runs here once with `cloud_lost`.
     write(&w.p("cloud/lose"), "", 0o644);

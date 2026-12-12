@@ -1013,13 +1013,11 @@ pub enum Place {
     },
     Here(&'static str, Option<Probe>),
 }
-/// Parameters for `place_hosts`: worktree key, optional engine pin, lazy heavy-call predicate
-/// (evaluated only when the PC is unreachable and `hosts.cloud` is configured), repository,
-/// store selector, overall deadline, and scratch directory for `tailscale` temp files.
+/// Parameters for `place_hosts`: worktree key, optional engine pin, repository, store selector,
+/// overall deadline, and scratch directory for `tailscale` temp files.
 pub struct Placement<'a> {
     pub key: &'a str,
     pub pin: Option<&'a str>,
-    pub heavy: &'a dyn Fn() -> bool,
     pub repository: &'a str,
     pub store_req: &'a Value,
     pub deadline: Instant,
@@ -1169,25 +1167,6 @@ fn answer(ctx: &Ctx, mut c: Command, limit: Duration) -> Option<Vec<u8>> {
     let bytes = rx.recv_timeout(Duration::from_secs(2)).ok()?;
     status.success().then_some(bytes)
 }
-/// Whether this host's build lock file exists and is currently held by another process (R4).
-fn build_lock_held(ctx: &Ctx) -> bool {
-    use rustix::fs::{FlockOperation, flock};
-    let lock = ctx
-        .var("HOST_CARGO_LOCK")
-        .unwrap_or_else(|| DEFAULT_LOCK.to_owned());
-    let Ok(file) = File::open(&lock) else {
-        return false;
-    };
-    matches!(
-        flock(&file, FlockOperation::NonBlockingLockExclusive),
-        Err(rustix::io::Errno::WOULDBLOCK)
-    )
-}
-/// Whether a call is heavy enough to wake `hosts.cloud` when the PC is unreachable (R4):
-/// a whole check (`./check`, `./check all`, `./check test`) or this host's build lock is held.
-fn is_heavy(ctx: &Ctx, call: &Call) -> bool {
-    whole(&call.command) || build_lock_held(ctx)
-}
 fn ping_sys(
     s: &mut impl System,
     env: &[(String, String)],
@@ -1287,9 +1266,6 @@ pub fn place_hosts_noted(
     let Some(cloud) = &hosts.cloud else {
         return pc_place;
     };
-    if !(p.heavy)() {
-        return pc_place;
-    }
     place_cloud(s, &env, cloud, p, pc_reason, note)
 }
 
@@ -1812,7 +1788,7 @@ fn open_cloud_budget_finding(
     let closed_hours = closed_seconds / 3600.0;
     let open_hours = open_seconds / 3600.0;
     let summary = format!(
-        "cloud budget {month}: {used_hours:.2} VM-hours reached monthly cap of {cap_hours} hours; heavy checks run on this host until next UTC month"
+        "cloud budget {month}: {used_hours:.2} VM-hours reached monthly cap of {cap_hours} hours; checks run on this host until next UTC month"
     );
     let evidence = format!(
         "month {month}, used {used_hours:.2} h (closed {closed_hours:.2} h + open {open_hours:.2} h), cap {cap_hours} h"
@@ -2907,14 +2883,12 @@ pub(crate) fn for_door(
     };
     let scratch = ctx.temp_dir();
     let mut sys = CtxSystem { ctx };
-    let heavy = || is_heavy(ctx, call);
     let placed = place_hosts_noted(
         &mut sys,
         &configured,
         &Placement {
             key: &key,
             pin: pin.as_deref(),
-            heavy: &heavy,
             repository: &tree.repository,
             store_req: &store_req,
             deadline,
@@ -3209,14 +3183,12 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
             let store_req = json!({});
             let scratch = ctx.temp_dir();
             let mut sys = CtxSystem { ctx: &ctx };
-            let heavy = || is_heavy(&ctx, &call);
             match place_hosts_noted(
                 &mut sys,
                 configured,
                 &Placement {
                     key: &key,
                     pin: pin.as_deref(),
-                    heavy: &heavy,
                     repository: &tree.repository,
                     store_req: &store_req,
                     deadline,
@@ -4204,7 +4176,7 @@ mod tests {
 
     // spec: specs/ap/check.md#R4
     #[test]
-    fn cloud_no_cloud_key_and_light_calls_keep_pc_unreachable_without_gcloud() {
+    fn cloud_absent_from_policy_keeps_pc_unreachable_without_gcloud() {
         let scratch = std::env::temp_dir();
         let store_req = json!({});
         let pin = "1111111111111111111111111111111111111111";
@@ -4219,27 +4191,6 @@ mod tests {
             &Placement {
                 key: "0123456789abcdef",
                 pin: None,
-                heavy: &|| true,
-                repository: "o/r",
-                store_req: &store_req,
-                deadline,
-                scratch: &scratch,
-            },
-        );
-        assert_eq!(p, Place::Here("pc_unreachable", None));
-        assert!(sys.calls.iter().all(|(prog, _)| prog != "gcloud"));
-
-        // 2. Policy with `cloud`, PC down, light call (`heavy: false`) -> `pc_unreachable`, zero `gcloud` calls.
-        let mut sys = FakeCloudSys::new(pin);
-        let hosts = FakeCloudSys::hosts_with_cloud(240);
-        let deadline = sys.now() + Duration::from_secs(2700);
-        let p = place_hosts(
-            &mut sys,
-            &hosts,
-            &Placement {
-                key: "0123456789abcdef",
-                pin: None,
-                heavy: &|| false,
                 repository: "o/r",
                 store_req: &store_req,
                 deadline,
@@ -4252,7 +4203,7 @@ mod tests {
 
     // spec: specs/ap/check.md#R4
     #[test]
-    fn cloud_pc_down_heavy_vm_stopped_starts_waits_and_places_on_cloud() {
+    fn cloud_pc_down_vm_stopped_starts_waits_and_places_on_cloud() {
         let scratch = std::env::temp_dir();
         let store_req = json!({});
         let pin = "1111111111111111111111111111111111111111";
@@ -4269,7 +4220,6 @@ mod tests {
             &Placement {
                 key: "0123456789abcdef",
                 pin: Some(pin),
-                heavy: &|| true,
                 repository: "park-kyungchan/lifecycle-platform",
                 store_req: &store_req,
                 deadline,
@@ -4349,7 +4299,6 @@ mod tests {
                 &Placement {
                     key: "0123456789abcdef",
                     pin: Some(pin),
-                    heavy: &|| true,
                     repository: "o/r",
                     store_req: &store_req,
                     deadline,
@@ -4375,7 +4324,6 @@ mod tests {
                 &Placement {
                     key: "0123456789abcdef",
                     pin: None,
-                    heavy: &|| true,
                     repository: "o/r",
                     store_req: &store_req,
                     deadline,
@@ -4396,7 +4344,6 @@ mod tests {
                 &Placement {
                     key: "0123456789abcdef",
                     pin: None,
-                    heavy: &|| true,
                     repository: "o/r",
                     store_req: &store_req,
                     deadline,
@@ -4419,7 +4366,6 @@ mod tests {
                 &Placement {
                     key: "0123456789abcdef",
                     pin: None,
-                    heavy: &|| true,
                     repository: "o/r",
                     store_req: &store_req,
                     deadline,
@@ -4450,7 +4396,6 @@ mod tests {
                 &Placement {
                     key: "0123456789abcdef",
                     pin: None,
-                    heavy: &|| true,
                     repository: "o/r",
                     store_req: &store_req,
                     deadline,
@@ -4510,7 +4455,6 @@ mod tests {
             &Placement {
                 key: "0123456789abcdef",
                 pin: Some(new_pin),
-                heavy: &|| true,
                 repository: "park-kyungchan/lifecycle-platform",
                 store_req: &store_req,
                 deadline,
@@ -4551,7 +4495,6 @@ mod tests {
             &Placement {
                 key: "0123456789abcdef",
                 pin: Some(new_pin),
-                heavy: &|| true,
                 repository: "park-kyungchan/lifecycle-platform",
                 store_req: &store_req,
                 deadline,
@@ -4647,7 +4590,6 @@ mod tests {
             &Placement {
                 key: "0123456789abcdef",
                 pin: Some(pin),
-                heavy: &|| true,
                 repository: "o/r",
                 store_req: &store_req,
                 deadline,
@@ -4670,7 +4612,7 @@ mod tests {
         assert_eq!(sys.open_finding_params[0]["severity"], "act");
         assert_eq!(sys.open_finding_params[0]["kind"], "incident");
 
-        // Second heavy call in the same month: pre-describe closed sum already >= 100 h ->
+        // Second call in the same month: pre-describe closed sum already >= 100 h ->
         // cloud_budget with ZERO additional gcloud calls and no second finding.
         let before_calls = sys.calls.len();
         let deadline = sys.now() + Duration::from_secs(2700);
@@ -4680,7 +4622,6 @@ mod tests {
             &Placement {
                 key: "0123456789abcdef",
                 pin: Some(pin),
-                heavy: &|| true,
                 repository: "o/r",
                 store_req: &store_req,
                 deadline,
@@ -4714,7 +4655,6 @@ mod tests {
             &Placement {
                 key: "0123456789abcdef",
                 pin: Some(pin),
-                heavy: &|| true,
                 repository: "o/r",
                 store_req: &store_req,
                 deadline,
@@ -4732,7 +4672,6 @@ mod tests {
             &Placement {
                 key: "0123456789abcdef",
                 pin: Some(pin),
-                heavy: &|| true,
                 repository: "o/r",
                 store_req: &store_req,
                 deadline,
@@ -4749,7 +4688,7 @@ mod tests {
     }
 
     // spec: specs/ap/check.md#R4
-    // Review N1 failing input A: PC off for a week, heavy check every 15 min (~8 min each) so the
+    // Review N1 failing input A: PC off for a week, a check every 15 min (~8 min each) so the
     // VM never hits its 10-minute idle stop and stays RUNNING continuously. The cap must fire at
     // 100.0 real VM-hours (call 400), not after ~187 VM-hours on day 8.
     #[test]
@@ -4789,7 +4728,6 @@ mod tests {
                 &Placement {
                     key: "0123456789abcdef",
                     pin: Some(pin),
-                    heavy: &|| true,
                     repository: "o/r",
                     store_req: &store_req,
                     deadline,
@@ -4827,7 +4765,6 @@ mod tests {
                 &Placement {
                     key: "0123456789abcdef",
                     pin: Some(pin),
-                    heavy: &|| true,
                     repository: "o/r",
                     store_req: &store_req,
                     deadline,
@@ -4883,7 +4820,7 @@ mod tests {
     // spec: specs/ap/check.md#R4
     // spec: specs/ap/check.md#R19
     // Review N1 failing input B (reused from /tmp/gce-r2-repro.patch): after a cloud push at
-    // `new_pin` ends `failed_restored`, repeated heavy calls with the PC off and VM stopped must
+    // `new_pin` ends `failed_restored`, repeated calls with the PC off and VM stopped must
     // NOT wake the VM (zero `gcloud start`/`resume` calls) and return `cloud_engine_differs`.
     #[test]
     fn cloud_suppressed_pin_never_wakes_stopped_vm_failing_input_b() {
@@ -4915,7 +4852,6 @@ mod tests {
                 &Placement {
                     key: "0123456789abcdef",
                     pin: Some(new_pin),
-                    heavy: &|| true,
                     repository: "park-kyungchan/lifecycle-platform",
                     store_req: &store_req,
                     deadline,
@@ -4946,7 +4882,6 @@ mod tests {
                 &Placement {
                     key: "0123456789abcdef",
                     pin: Some(new_pin),
-                    heavy: &|| true,
                     repository: "park-kyungchan/lifecycle-platform",
                     store_req: &store_req,
                     deadline,
@@ -4977,7 +4912,6 @@ mod tests {
                 &Placement {
                     key: "0123456789abcdef",
                     pin: Some(old_pin),
-                    heavy: &|| true,
                     repository: "park-kyungchan/lifecycle-platform",
                     store_req: &store_req,
                     deadline,
@@ -5021,7 +4955,6 @@ mod tests {
                 &Placement {
                     key: "0123456789abcdef",
                     pin: Some(new_pin),
-                    heavy: &|| true,
                     repository: "park-kyungchan/lifecycle-platform",
                     store_req: &store_req,
                     deadline,
@@ -5066,7 +4999,6 @@ mod tests {
                 &Placement {
                     key: "0123456789abcdef",
                     pin: Some(new_pin),
-                    heavy: &|| true,
                     repository: "park-kyungchan/lifecycle-platform",
                     store_req: &store_req,
                     deadline,
@@ -5086,7 +5018,6 @@ mod tests {
                 &Placement {
                     key: "0123456789abcdef",
                     pin: Some(next_pin),
-                    heavy: &|| true,
                     repository: "park-kyungchan/lifecycle-platform",
                     store_req: &store_req,
                     deadline,
@@ -5124,7 +5055,6 @@ mod tests {
             &Placement {
                 key: "0123456789abcdef",
                 pin: Some(pin),
-                heavy: &|| true,
                 repository: "o/r",
                 store_req: &store_req,
                 deadline,
@@ -5164,7 +5094,6 @@ mod tests {
             &Placement {
                 key: "0123456789abcdef",
                 pin: Some(pin),
-                heavy: &|| true,
                 repository: "o/r",
                 store_req: &store_req,
                 deadline,
@@ -5206,7 +5135,6 @@ mod tests {
             &Placement {
                 key: "0123456789abcdef",
                 pin: Some(new_pin),
-                heavy: &|| true,
                 repository: "park-kyungchan/lifecycle-platform",
                 store_req: &store_req,
                 deadline,
@@ -5265,7 +5193,6 @@ mod tests {
             &Placement {
                 key: "0123456789abcdef",
                 pin: Some(new_pin),
-                heavy: &|| true,
                 repository: "park-kyungchan/lifecycle-platform",
                 store_req: &store_req,
                 deadline,
@@ -5303,7 +5230,6 @@ mod tests {
             &Placement {
                 key: "0123456789abcdef",
                 pin: Some(new_pin),
-                heavy: &|| true,
                 repository: "park-kyungchan/lifecycle-platform",
                 store_req: &store_req,
                 deadline,
@@ -5334,7 +5260,6 @@ mod tests {
                 &Placement {
                     key: "0123456789abcdef",
                     pin: Some(pin),
-                    heavy: &|| true,
                     repository: "o/r",
                     store_req: &store_req,
                     deadline,
@@ -5362,7 +5287,6 @@ mod tests {
             &Placement {
                 key: "0123456789abcdef",
                 pin: Some(pin),
-                heavy: &|| true,
                 repository: "o/r",
                 store_req: &store_req,
                 deadline,
@@ -5382,7 +5306,6 @@ mod tests {
             &Placement {
                 key: "0123456789abcdef",
                 pin: Some(pin),
-                heavy: &|| true,
                 repository: "o/r",
                 store_req: &store_req,
                 deadline,
@@ -5401,44 +5324,15 @@ mod tests {
 
     // spec: specs/ap/check.md#R4
     #[test]
-    fn cloud_heavy_predicate_is_not_evaluated_without_cloud_or_when_pc_answers() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+    fn cloud_is_not_used_while_the_pc_answers() {
         let scratch = std::env::temp_dir();
         let store_req = json!({});
         let pin = "1111111111111111111111111111111111111111";
-
-        // 1. Without hosts.cloud -> heavy closure is never evaluated.
-        let mut sys = FakeCloudSys::new(pin);
-        let mut hosts = FakeCloudSys::hosts_with_cloud(240);
-        hosts.cloud = None;
-        let probed = AtomicBool::new(false);
-        let deadline = sys.now() + Duration::from_secs(2700);
-        let p = place_hosts(
-            &mut sys,
-            &hosts,
-            &Placement {
-                key: "0123456789abcdef",
-                pin: None,
-                heavy: &|| {
-                    probed.store(true, Ordering::SeqCst);
-                    true
-                },
-                repository: "o/r",
-                store_req: &store_req,
-                deadline,
-                scratch: &scratch,
-            },
-        );
-        assert_eq!(p, Place::Here("pc_unreachable", None));
-        assert!(!probed.load(Ordering::SeqCst));
-
-        // 2. When PC answers -> heavy closure is never evaluated even with hosts.cloud set.
         let mut sys = FakeCloudSys::new(pin);
         sys.pc_ping_ok = true;
         sys.ssh_replies
             .push_back((0, "22 0.50 16777216 \n\n".into()));
         let hosts = FakeCloudSys::hosts_with_cloud(240);
-        let probed = AtomicBool::new(false);
         let deadline = sys.now() + Duration::from_secs(2700);
         let p = place_hosts(
             &mut sys,
@@ -5446,10 +5340,6 @@ mod tests {
             &Placement {
                 key: "0123456789abcdef",
                 pin: None,
-                heavy: &|| {
-                    probed.store(true, Ordering::SeqCst);
-                    true
-                },
                 repository: "o/r",
                 store_req: &store_req,
                 deadline,
@@ -5457,7 +5347,7 @@ mod tests {
             },
         );
         assert!(matches!(p, Place::Pc { .. }), "{p:?}");
-        assert!(!probed.load(Ordering::SeqCst));
+        assert!(sys.calls.iter().all(|(prog, _)| prog != "gcloud"));
     }
 
     // spec: specs/ap/check.md#R4
@@ -5485,7 +5375,6 @@ mod tests {
             &Placement {
                 key: "0123456789abcdef",
                 pin: Some(pin),
-                heavy: &|| true,
                 repository: "o/r",
                 store_req: &store_req,
                 deadline,
@@ -5516,7 +5405,6 @@ mod tests {
             &Placement {
                 key: "0123456789abcdef",
                 pin: Some(pin),
-                heavy: &|| true,
                 repository: "o/r",
                 store_req: &store_req,
                 deadline,
@@ -5554,7 +5442,6 @@ mod tests {
             &Placement {
                 key: "0123456789abcdef",
                 pin: Some(new_pin),
-                heavy: &|| true,
                 repository: "park-kyungchan/lifecycle-platform",
                 store_req: &store_req,
                 deadline,
@@ -5593,7 +5480,6 @@ mod tests {
             &Placement {
                 key: "0123456789abcdef",
                 pin: Some(pin),
-                heavy: &|| true,
                 repository: "o/r",
                 store_req: &store_req,
                 deadline,
@@ -5618,7 +5504,6 @@ mod tests {
             &Placement {
                 key: "0123456789abcdef",
                 pin: Some(pin),
-                heavy: &|| true,
                 repository: "o/r",
                 store_req: &store_req,
                 deadline,
@@ -5652,7 +5537,6 @@ mod tests {
             &Placement {
                 key: "0123456789abcdef",
                 pin: Some(new_pin),
-                heavy: &|| true,
                 repository: "park-kyungchan/lifecycle-platform",
                 store_req: &store_req,
                 deadline,
@@ -5683,7 +5567,6 @@ mod tests {
             &Placement {
                 key: "0123456789abcdef",
                 pin: Some(new_pin),
-                heavy: &|| true,
                 repository: "park-kyungchan/lifecycle-platform",
                 store_req: &store_req,
                 deadline,
@@ -5720,7 +5603,6 @@ mod tests {
             &Placement {
                 key: "0123456789abcdef",
                 pin: Some(new_pin),
-                heavy: &|| true,
                 repository: "park-kyungchan/lifecycle-platform",
                 store_req: &store_req,
                 deadline,
@@ -5785,7 +5667,6 @@ mod tests {
             &Placement {
                 key: "0123456789abcdef",
                 pin: Some(pin),
-                heavy: &|| true,
                 repository: "o/r",
                 store_req: &store_req,
                 deadline,
@@ -5819,7 +5700,6 @@ mod tests {
             &Placement {
                 key: "0123456789abcdef",
                 pin: Some(pin),
-                heavy: &|| true,
                 repository: "o/r",
                 store_req: &store_req,
                 deadline,
@@ -6003,7 +5883,6 @@ mod tests {
             &Placement {
                 key: "0123456789abcdef",
                 pin: Some(pin),
-                heavy: &|| true,
                 repository: "park-kyungchan/lifecycle-platform",
                 store_req: &store_req,
                 deadline,
@@ -6178,7 +6057,6 @@ mod tests {
             &Placement {
                 key: "0123456789abcdef",
                 pin: Some(p1),
-                heavy: &|| true,
                 repository: "park-kyungchan/lifecycle-platform",
                 store_req: &store_req,
                 deadline,
@@ -6212,7 +6090,6 @@ mod tests {
             &Placement {
                 key: "0123456789abcdef",
                 pin: Some(p2),
-                heavy: &|| true,
                 repository: "park-kyungchan/lifecycle-platform",
                 store_req: &store_req,
                 deadline,
@@ -6257,7 +6134,6 @@ mod tests {
             &Placement {
                 key: "0123456789abcdef",
                 pin: Some(new_pin),
-                heavy: &|| true,
                 repository: "park-kyungchan/lifecycle-platform",
                 store_req: &store_req,
                 deadline,
@@ -6282,7 +6158,6 @@ mod tests {
             &Placement {
                 key: "0123456789abcdef",
                 pin: Some(new_pin),
-                heavy: &|| true,
                 repository: "park-kyungchan/lifecycle-platform",
                 store_req: &store_req,
                 deadline,
@@ -6310,7 +6185,6 @@ mod tests {
             &Placement {
                 key: "0123456789abcdef",
                 pin: Some(new_pin),
-                heavy: &|| true,
                 repository: "park-kyungchan/lifecycle-platform",
                 store_req: &store_req,
                 deadline,
@@ -6341,7 +6215,6 @@ mod tests {
             &Placement {
                 key: "0123456789abcdef",
                 pin: Some(new_pin),
-                heavy: &|| true,
                 repository: "park-kyungchan/lifecycle-platform",
                 store_req: &store_req,
                 deadline,
