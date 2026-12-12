@@ -7,12 +7,15 @@ usage cost to the dataset `billing_export` of the host's gcloud project; this pa
 configured GCP credit pool's remainder to the store.
 
 The pools come from the host file /etc/agent-platform/credit-feed.json (never from the repository, which is public):
-{"pools": {"<pool key>": {"credit_id": "<the credit's id in the export>", "start": "YYYY-MM-DD HH:MM:SS"}}}.
+{"pools": {"<pool key>": {"credit_id": "<the credit's id in the export>", "start": "YYYY-MM-DD HH:MM:SS",
+"anchor": {"remaining": <n>, "at": "YYYY-MM-DD HH:MM:SS"}}}}, the anchor optional: a remainder read in the Console at
+a time, for an export that begins after the credit's start (an export does not always reach back to it).
 For each pool: original = the "of <n>" of the pool's `remaining_units` in the store (the amount read in the
 Console); used = minus the sum of the export's credit amounts of exactly that credit id, over every project of
-the billing account; remaining = original - used, never below 0. A pool is written only when the export's first
-usage is at or before the pool's `start` (else its early use would be missing) and the export holds one currency,
-the pool's unit; otherwise it is left as it is and named in `skipped`. A written pool keeps its provider, kind,
+the billing account; remaining = original - used, never below 0. When the export's first usage is after the pool's `start`, a pool with an anchor whose
+time the export covers is written as anchor.remaining - the credit's use from anchor.at on (notes say "anchor");
+any other pool the export does not cover, or an export of another or more than one currency, is left as it is and
+named in `skipped`. A written pool keeps its provider, kind,
 priority and expiry; its notes name the source and the export's last time.
 
 Writes: one `ont action apply` of `upsert_credit_pool` a pool, claiming the role `watch` in the request
@@ -37,6 +40,7 @@ import urllib.request
 CONFIG = "/etc/agent-platform/credit-feed.json"
 DATASET = "billing_export"
 TABLE_PREFIX = "gcp_billing_export_v1_"
+RESULT_TABLE = "credit_feed_result"
 NAMESPACE = {"instance": "vps://palantirkc", "account": "root"}
 ROLE = "watch"
 UNITS = re.compile(r"^([A-Z]{3})-([0-9]+)(?:\.[0-9]+)? of ([0-9]+)(?:\.[0-9]+)?$")
@@ -53,10 +57,11 @@ def covers(first_use, start):
     return bool(first_use) and first_use[:19] <= start[:19]
 
 
-def compute(pools, rows, credits, coverage):
+def compute(pools, rows, credits, coverage, since=None):
     """Pure: (items to write, skipped). pools: {key: {credit_id, start}}; rows: {key: store fields or None};
     credits: [{"id", "amount"}] summed per credit id (amounts negative); coverage: {first_use, through, currency,
-    currencies, table}."""
+    currencies, table}; since: {pool: amount summed from the pool's anchor time on} for anchored pools."""
+    since = since or {}
     out, skipped = [], []
     for pool, spec in sorted(pools.items()):
         row = rows.get(pool)
@@ -68,14 +73,20 @@ def compute(pools, rows, credits, coverage):
         if str(coverage.get("currencies")) != "1" or coverage.get("currency") != currency:
             skipped.append({"pool": pool, "reason": "currency_differs"})
             continue
-        if not covers(coverage.get("first_use"), spec["start"]):
+        anchor = spec.get("anchor")
+        if covers(coverage.get("first_use"), spec["start"]):
+            mode, used = "start", max(-sum(float(c["amount"]) for c in credits if c.get("id") == spec["credit_id"]), 0.0)
+            remaining = max(original - used, 0.0)
+        elif anchor and covers(coverage.get("first_use"), anchor["at"]) and pool in since:
+            mode, used = "anchor", max(-float(since[pool] or 0), 0.0)
+            remaining = min(max(float(anchor["remaining"]) - used, 0.0), float(original))
+        else:
             skipped.append({"pool": pool, "reason": "export_not_covering"})
             continue
-        used = max(-sum(float(c["amount"]) for c in credits if c.get("id") == spec["credit_id"]), 0.0)
-        remaining = max(original - used, 0.0)
         pct = max(0, min(100, math.floor(remaining * 100 / original))) if original else 0
+        base = spec["start"][:10] if mode == "start" else "anchor %s-%d at %s" % (currency, int(anchor["remaining"]), anchor["at"][:16])
         notes = "source: billing_export %s through %s (all projects of the billing account); used %s-%d of this credit since %s" % (
-            coverage.get("table", ""), coverage.get("through", ""), currency, round(used), spec["start"][:10])
+            coverage.get("table", ""), coverage.get("through", ""), currency, round(used), base)
         item = {"pool": pool, "remaining_pct": pct, "remaining_units": "%s-%d of %d" % (currency, math.floor(remaining), original),
                 "provider": row["provider"], "pool_kind": row["pool_kind"], "priority": row["priority"], "notes": notes[:600]}
         if row.get("expires_at"):
@@ -141,13 +152,24 @@ def export_table(project, token):
 
 
 def bq(project, token, sql, params=()):
-    body = {"query": sql, "useLegacySql": False, "timeoutMs": 90000, "maxResults": 10000,
-            "parameterMode": "NAMED", "queryParameters": list(params)}
-    d = http_json("https://bigquery.googleapis.com/bigquery/v2/projects/%s/queries" % project, token, body)
-    if not d.get("jobComplete") or d.get("pageToken"):
-        raise RuntimeError("query_incomplete")
-    names = [f["name"] for f in d["schema"]["fields"]]
-    return [dict(zip(names, [c.get("v") for c in r["f"]])) for r in d.get("rows", [])]
+    """One query as a job whose result goes to the table RESULT_TABLE of DATASET. A query without a destination makes
+    BigQuery create a hidden result dataset with an IAM grant to the caller, which the organization's domain-restricted
+    sharing policy refuses for a principal outside the organization (HTTP 403 policyViolation); a table of an existing
+    dataset needs no grant."""
+    base = "https://bigquery.googleapis.com/bigquery/v2/projects/%s" % project
+    query = {"query": sql, "useLegacySql": False, "parameterMode": "NAMED", "queryParameters": list(params),
+             "destinationTable": {"projectId": project, "datasetId": DATASET, "tableId": RESULT_TABLE},
+             "writeDisposition": "WRITE_TRUNCATE", "createDisposition": "CREATE_IF_NEEDED"}
+    job = http_json(base + "/jobs", token, {"configuration": {"query": query}})
+    ref = job["jobReference"]
+    for _ in range(30):
+        d = http_json(base + "/queries/%s?location=%s&timeoutMs=10000&maxResults=10000" % (ref["jobId"], ref.get("location", "US")), token)
+        if d.get("jobComplete"):
+            if d.get("pageToken"):
+                raise RuntimeError("query_result_paged")
+            names = [f["name"] for f in d["schema"]["fields"]]
+            return [dict(zip(names, [c.get("v") for c in r["f"]])) for r in d.get("rows", [])]
+    raise RuntimeError("query_incomplete")
 
 
 def main(argv=None):
@@ -159,7 +181,9 @@ def main(argv=None):
     try:
         with open(args.config, encoding="utf-8") as fh:
             pools = json.load(fh)["pools"]
-        if not isinstance(pools, dict) or not all(isinstance(p.get("credit_id"), str) and isinstance(p.get("start"), str) for p in pools.values()):
+        if not isinstance(pools, dict) or not all(isinstance(p.get("credit_id"), str) and isinstance(p.get("start"), str)
+                                                  and (p.get("anchor") is None or (isinstance(p["anchor"].get("at"), str) and isinstance(p["anchor"].get("remaining"), (int, float))))
+                                                  for p in pools.values()):
             raise ValueError("config_invalid")
         project = gcloud("config", "get-value", "project")
         token = gcloud("auth", "application-default", "print-access-token")
@@ -175,16 +199,28 @@ def main(argv=None):
         coverage = dict(cov[0]) if cov else {}
         coverage["table"] = table
         result["through"] = coverage.get("through")
+        if not coverage.get("first_use"):
+            result["skipped"] = [{"pool": p, "reason": "export_empty"} for p in sorted(pools)]
+            print(json.dumps(result))
+            return 1
         ids = sorted({p["credit_id"] for p in pools.values()})
         credits = bq(project, token, "SELECT c.id AS id, SUM(c.amount) AS amount FROM %s, UNNEST(credits) AS c WHERE c.id IN UNNEST(@ids) GROUP BY id" % fq,
                      [{"name": "ids", "parameterType": {"type": "ARRAY", "arrayType": {"type": "STRING"}},
                        "parameterValue": {"arrayValues": [{"value": i} for i in ids]}}])
+        since = {}
+        if not all(covers(coverage.get("first_use"), p["start"]) for p in pools.values()):
+            for key, p in sorted(pools.items()):
+                if p.get("anchor") and not covers(coverage.get("first_use"), p["start"]):
+                    got = bq(project, token, "SELECT SUM(c.amount) AS amount FROM %s, UNNEST(credits) AS c WHERE c.id = @id AND usage_start_time >= TIMESTAMP(@at)" % fq,
+                             [{"name": "id", "parameterType": {"type": "STRING"}, "parameterValue": {"value": p["credit_id"]}},
+                              {"name": "at", "parameterType": {"type": "STRING"}, "parameterValue": {"value": p["anchor"]["at"] + "+00"}}])
+                    since[key] = (got[0].get("amount") if got else None) or 0
     except Exception as e:  # one line, no secret: the token never reaches the message
         result["failed"].append({"pool": "*", "reason": type(e).__name__, "detail": str(e)[:160]})
         print(json.dumps(result))
         return 1
     rows = {p: store_row(p) for p in pools}
-    items, result["skipped"] = compute(pools, rows, credits, coverage)
+    items, result["skipped"] = compute(pools, rows, credits, coverage, since)
     for item in items:
         code, d = ont(["action", "apply"], request_of(item))
         if code == 0 and d.get("status") == "ok":

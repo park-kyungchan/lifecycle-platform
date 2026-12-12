@@ -1,14 +1,21 @@
 # Report sample (invented values)
 
-Every part of the form of the report skill, as a terminal shows it: Hangul takes two columns, box-drawing, arrows and marks one, so every line of the box has the same display width and no line inside the text block passes 80 columns.
+Every part of the form of the report skill, as a terminal shows it: Hangul takes two columns, box-drawing, arrows and marks one, and no line inside a text block passes 80 columns. The board is open on the right; a closed box comes only from `width.py --box`, which pads each row to its border:
+
+```text
+┌─ 상황판 ─ 10:30Z ─┐
+│ ✔ 설치 확인   ok  │
+│ ▶ review   12분   │
+└───────────────────┘
+```
 
 ```text
 pull request 하나와 review 하나에 대한 보고입니다.
-┌─ 상황판 ────────────────────────────────── 10:30Z ─┐
-│ ✔ 설치 확인      installed = merged (checksum 3개) │
-│ ▶ unit review    실행 12분째 / 90                  │
-│ ? host 밖 사본   방식 선택 대기 ← 결정             │
-└────────────────────────────────────────────────────┘
+┌─ 상황판 · 10:30Z
+│ ✔ 설치 확인      installed = merged (checksum 3개)
+│ ▶ unit review    실행 12분째 / 90
+│ ? host 밖 사본   방식 선택 대기 ← 결정
+└─
 
 연결
  ✔ intent ctx-refit
@@ -31,7 +38,7 @@ A  있음: blocking¹ 5건. 모두 intent의 criteria에 넣음.
 
 ## Explanation sample (invented values)
 
-Headings, prose and lists in Markdown; all that aligns in `text` fences.
+The explanation form of terminal-visuals.md.
 
 ## 1. 큰 그림
 

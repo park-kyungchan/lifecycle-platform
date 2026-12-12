@@ -144,6 +144,13 @@ for path, limit in LIMITS:
 rr_used = sum(len(text.encode()) for name, text in texts.items() if name.startswith("runtime-references/"))
 if rr_used > RUNTIME_REFERENCES_TOTAL_BYTE_LIMIT:
     fail("file_over_limit", "runtime-references", f"{rr_used} bytes, limit {RUNTIME_REFERENCES_TOTAL_BYTE_LIMIT}: cut or consolidate runtime-references before adding")
+# The samples of the report skill pass its own width check: a line over 80 columns, a box off its border, a fence
+# never closed or a Markdown table there would be copied into messages by every CLI that reads the sample.
+REPORT_SAMPLE = "skills/report/references/board-sample.md"
+sample = subprocess.run([sys.executable, "-I", "-B", str(ROOT / "skills/report/scripts/width.py")], input=texts.get(REPORT_SAMPLE, ""),
+                        capture_output=True, text=True, timeout=60)
+for found in sample.stdout.splitlines() or ([f"width.py exited {sample.returncode}: {sample.stderr.strip()[-200:]}"] if sample.returncode else []):
+    fail("report_sample_width", REPORT_SAMPLE, f"{found}: references/terminal-visuals.md")
 # The execution mode of the Lead skill (specs/content/lead-skill.md R4): each of its five rules holds its fixed words.
 LEAD_EXECUTION_WORDS = ("session of its own", "ap status --wait", "never by a repeated", "subagent", "only the member", "ont render")
 execution = re.search(r"^### Execution mode\n(.*?)(?=^#{1,3} |\Z)", texts.get("skills/lead/SKILL.md", ""), re.M | re.S)

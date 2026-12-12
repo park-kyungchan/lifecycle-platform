@@ -1222,7 +1222,7 @@ fn r3_readings_missing_for_a_unit_with_and_without_a_check() {
     }
     // A plain unit, and a unit of lane `small`, without either: not refused.
     for set in [
-        json!({"class": "plain", "notes": "Invented notes of the Lead."}),
+        json!({"class": "plain", "kind": "rust", "notes": "Invented notes of the Lead."}),
         json!({"lane": "small", "origin": oid("request", "rq-1"),
             "notes": "Invented notes of the Lead."}),
     ] {
@@ -1834,7 +1834,7 @@ fn r9_the_look_resumes_the_last_closed_look_and_a_failed_fetch_is_repeated() {
     assert_eq!(rec2["resumes"], format!("{report}.run.json"));
     // A plain unit is looked at too.
     let mut f = F::new();
-    f.modify("unit", "u1", json!({"class": "plain"}));
+    f.modify("unit", "u1", json!({"class": "plain", "kind": "rust"}));
     f.says(&[F::good()]);
     assert_eq!(f.ok().0["reviews"].as_array().unwrap().len(), 1);
     // A look refused `fetch_failed` is repeated after 2 seconds, twice at most.
@@ -2059,7 +2059,7 @@ fn r10_a_look_refused_plain_writes_guarded_goes_back_to_the_writer() {
     let detail = json!({"patterns": ["src/widgets.rs"], "count": 1, "guarded": ["src/widgets.rs"]});
     // (a) A plain unit's page meets the guarded pattern: the look's refusal goes back once.
     let mut f = F::new();
-    f.modify("unit", "u1", json!({"class": "plain"}));
+    f.modify("unit", "u1", json!({"class": "plain", "kind": "rust"}));
     guarded(&f);
     let mut elsewhere = F::good();
     elsewhere["write_set"] = json!(["src/list.rs"]);
@@ -2082,7 +2082,7 @@ fn r10_a_look_refused_plain_writes_guarded_goes_back_to_the_writer() {
     assert_eq!(f.record(2)["resumes"], before.to_string_lossy().as_ref());
     // (b) Refused at every launch: the second ends the call `refused`, never `look_refused`.
     let mut f = F::new();
-    f.modify("unit", "u1", json!({"class": "plain"}));
+    f.modify("unit", "u1", json!({"class": "plain", "kind": "rust"}));
     guarded(&f);
     f.says(&[F::good(), F::good()]);
     let (v, status) = f.ok();

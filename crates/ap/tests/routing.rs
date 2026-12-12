@@ -408,6 +408,9 @@ fn unit(key: &str, kind: &str, implementer: &str, verifier: &str) -> Value {
     if !kind.is_empty() {
         r["kind"] = json!(kind);
     }
+    if kind == "schema" {
+        r["class"] = json!("contract");
+    }
     r
 }
 fn refusal(e: &Refusal) -> (String, String, Value) {
