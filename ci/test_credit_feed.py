@@ -120,6 +120,26 @@ class WithFakes(unittest.TestCase):
         self.assertFalse((Path(self.tmp.name) / "ont.log").exists())
 
 
+class Query(unittest.TestCase):
+    def test_a_query_writes_to_a_table_of_the_export_dataset_never_an_anonymous_one(self):
+        calls = []
+
+        def fake(url, token, body=None):
+            calls.append((url, body))
+            if url.endswith("/jobs"):
+                return {"jobReference": {"jobId": "j1", "location": "US"}}
+            return {"jobComplete": True, "schema": {"fields": [{"name": "n"}]}, "rows": [{"f": [{"v": "3"}]}]}
+        old = feed.http_json
+        feed.http_json = fake
+        try:
+            self.assertEqual(feed.bq("p", "t", "SELECT 3 AS n"), [{"n": "3"}])
+        finally:
+            feed.http_json = old
+        dest = calls[0][1]["configuration"]["query"]["destinationTable"]
+        self.assertEqual((dest["datasetId"], dest["tableId"]), ("billing_export", "credit_feed_result"))
+        self.assertIn("/queries/j1?location=US", calls[1][0])
+
+
 class Units(unittest.TestCase):
     def test_unit_files_run_the_script_as_role_watch_every_hour(self):
         service = (REPO_ROOT / "deploy" / "ap-credit-feed.service").read_text()
