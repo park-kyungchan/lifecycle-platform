@@ -6395,8 +6395,20 @@ fn class_above_tier_refuses_contract_with_no_high_reason() {
 fn plain_of_high_kind_is_refused() {
     let mut f = F::new();
     let detail = json!({"kind": "schema", "needs": "class contract, lane objective"});
-    let code = |e: &Refusal| (e.code.clone(), e.field.clone(), e.detail.clone(), e.after.clone());
-    let want = ("plain_of_high_kind".to_string(), "class".to_string(), detail, None);
+    let code = |e: &Refusal| {
+        (
+            e.code.clone(),
+            e.field.clone(),
+            e.detail.clone(),
+            e.after.clone(),
+        )
+    };
+    let want = (
+        "plain_of_high_kind".to_string(),
+        "class".to_string(),
+        detail,
+        None,
+    );
     // add: lane objective, then lane small, no call to the store.
     let r = with(added("u-a"), json!({"kind": "schema"}));
     assert_eq!(code(&no(&mut f, &["add"], r)), want);
@@ -6409,19 +6421,53 @@ fn plain_of_high_kind_is_refused() {
     assert_eq!(code(&no(&mut f, &["add"], small)), want);
     assert!(f.calls.is_empty());
     // amend: with class, with kind and with write_set alone.
-    yes(&mut f, &["add"], with(added("u-rust"), json!({"kind": "rust"})));
-    yes(&mut f, &["add"], with(added("u-ctr"), json!({"kind": "schema", "class": "contract"})));
-    let e = no(&mut f, &["amend"], on("m1", json!({"unit": "u-rust", "kind": "schema"})));
+    yes(
+        &mut f,
+        &["add"],
+        with(added("u-rust"), json!({"kind": "rust"})),
+    );
+    yes(
+        &mut f,
+        &["add"],
+        with(
+            added("u-ctr"),
+            json!({"kind": "schema", "class": "contract"}),
+        ),
+    );
+    let e = no(
+        &mut f,
+        &["amend"],
+        on("m1", json!({"unit": "u-rust", "kind": "schema"})),
+    );
     assert_eq!(code(&e), want);
-    let e = no(&mut f, &["amend"], on("m2", json!({"unit": "u-ctr", "class": "plain"})));
+    let e = no(
+        &mut f,
+        &["amend"],
+        on("m2", json!({"unit": "u-ctr", "class": "plain"})),
+    );
     assert_eq!(code(&e), want);
-    yes(&mut f, &["amend"], on("m3", json!({"unit": "u-ctr", "class": "plain", "kind": "rust"})));
+    yes(
+        &mut f,
+        &["amend"],
+        on(
+            "m3",
+            json!({"unit": "u-ctr", "class": "plain", "kind": "rust"}),
+        ),
+    );
     f.edit("unit", "u-rust", json!({"kind": "schema"}));
-    let e = no(&mut f, &["amend"], on("m4", json!({"unit": "u-rust", "write_set": ["src/b/**"]})));
+    let e = no(
+        &mut f,
+        &["amend"],
+        on("m4", json!({"unit": "u-rust", "write_set": ["src/b/**"]})),
+    );
     assert_eq!(code(&e), want);
     // ready of a stored plain schema draft.
     let e = ready(&mut f, "u-rust").unwrap_err();
     assert_eq!(code(&e), want);
     // Not refused: contract with kind schema (u-ctr added above), plain with kind rust.
-    yes(&mut f, &["add"], with(added("u-ok"), json!({"kind": "rust"})));
+    yes(
+        &mut f,
+        &["add"],
+        with(added("u-ok"), json!({"kind": "rust"})),
+    );
 }
