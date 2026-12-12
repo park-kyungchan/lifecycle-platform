@@ -4538,7 +4538,10 @@ fn r47_unit_kind_is_a_value_of_the_schema_and_is_stored() {
         let v = yes(
             &mut f,
             &["amend"],
-            on(&format!("k-{kind}"), json!({"unit": "u-one", "kind": kind})),
+            on(
+                &format!("k-{kind}"),
+                json!({"unit": "u-one", "kind": kind, "class": if kind == "schema" { "contract" } else { "plain" }}),
+            ),
         );
         assert_eq!(v["outcome"], "applied");
         assert_eq!(f.applies()[0]["parameters"]["kind"], kind);
@@ -5045,12 +5048,12 @@ fn r51_ready_tier_over_bar_holds_a_draft_before_its_checks_run() {
     // Added before the map existed, and the bar opened after it was added.
     let req = with(
         added("u-bar"),
-        json!({"kind": "schema", "acceptance": check("exit 1", "fails_on_base")}),
+        json!({"kind": "rust", "acceptance": check("exit 1", "fails_on_base")}),
     );
     yes(&mut f, &["add"], req);
     let t = Tmp::new();
     f.policy = Some(routing_policy(&t));
-    let key = "routing-bar-claude-m-schema";
+    let key = "routing-bar-claude-m-rust";
     f.put(
         "finding",
         key,
@@ -5117,7 +5120,7 @@ fn r51_ready_refuses_an_implementer_effort_outside_the_list() {
     // Added before the map existed, its implementer at xhigh.
     let req = with(
         added("u-eager"),
-        json!({"kind": "schema", "acceptance": check("exit 1", "fails_on_base"),
+        json!({"kind": "rust", "acceptance": check("exit 1", "fails_on_base"),
             "implementer": {"runtime": "claude", "model": "m", "effort": "xhigh"}}),
     );
     yes(&mut f, &["add"], req);
@@ -6385,4 +6388,86 @@ fn class_above_tier_refuses_contract_with_no_high_reason() {
             "class_above_tier"
         );
     }
+}
+
+// spec: specs/ap/unit.md#R66
+#[test]
+fn plain_of_high_kind_is_refused() {
+    let mut f = F::new();
+    let detail = json!({"kind": "schema", "needs": "class contract, lane objective"});
+    let code = |e: &Refusal| {
+        (
+            e.code.clone(),
+            e.field.clone(),
+            e.detail.clone(),
+            e.after.clone(),
+        )
+    };
+    let want = (
+        "plain_of_high_kind".to_string(),
+        "class".to_string(),
+        detail,
+        None,
+    );
+    // add: lane objective, then lane small, no call to the store.
+    let r = with(added("u-a"), json!({"kind": "schema"}));
+    assert_eq!(code(&no(&mut f, &["add"], r)), want);
+    assert!(f.calls.is_empty());
+    let small = with(
+        writer("s1"),
+        json!({"unit": "u-s", "lane": "small", "class": "plain", "kind": "schema", "origin": "q-small",
+            "objective": "o", "repository": "invented/widgets", "write_set": ["a"]}),
+    );
+    assert_eq!(code(&no(&mut f, &["add"], small)), want);
+    assert!(f.calls.is_empty());
+    // amend: with class, with kind and with write_set alone.
+    yes(
+        &mut f,
+        &["add"],
+        with(added("u-rust"), json!({"kind": "rust"})),
+    );
+    yes(
+        &mut f,
+        &["add"],
+        with(
+            added("u-ctr"),
+            json!({"kind": "schema", "class": "contract"}),
+        ),
+    );
+    let e = no(
+        &mut f,
+        &["amend"],
+        on("m1", json!({"unit": "u-rust", "kind": "schema"})),
+    );
+    assert_eq!(code(&e), want);
+    let e = no(
+        &mut f,
+        &["amend"],
+        on("m2", json!({"unit": "u-ctr", "class": "plain"})),
+    );
+    assert_eq!(code(&e), want);
+    yes(
+        &mut f,
+        &["amend"],
+        on(
+            "m3",
+            json!({"unit": "u-ctr", "class": "plain", "kind": "rust"}),
+        ),
+    );
+    f.edit("unit", "u-rust", json!({"kind": "schema"}));
+    let e = no(
+        &mut f,
+        &["amend"],
+        on("m4", json!({"unit": "u-rust", "write_set": ["src/b/**"]})),
+    );
+    assert_eq!(code(&e), want);
+    // ready of a stored plain schema draft.
+    let e = ready(&mut f, "u-rust").unwrap_err();
+    assert_eq!(code(&e), want);
+    // Not refused: contract with kind schema (u-ctr added above), plain with kind rust.
+    yes(
+        &mut f,
+        &["add"],
+        with(added("u-ok"), json!({"kind": "rust"})),
+    );
 }
