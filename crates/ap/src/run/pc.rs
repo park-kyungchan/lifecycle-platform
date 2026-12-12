@@ -193,6 +193,12 @@ fn parse(text: &str) -> Option<Found> {
         head: head?,
     })
 }
+/// The one admission of host `pc` (`specs/ap/run.md` R78): a Claude `reviewer` (`ont_role`
+/// `verifier` or none) or `writer`, whose request is `plain`: `limits` of `scratch` and at most
+/// `read_only` files of at most 1 MiB, and no `resume`, `mcp_config` or `expect.file`.
+pub(super) fn admitted(runtime: super::Runtime, role: &str, plain: bool) -> bool {
+    runtime == super::Runtime::Claude && matches!(role, "reviewer" | "writer") && plain
+}
 /// The placement of a look (R58): once per call, after the claim of `out`.
 pub(super) fn place(s: &mut impl System, q: &Request) -> Place {
     let Some(

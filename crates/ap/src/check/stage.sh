@@ -376,12 +376,15 @@ setenv+=(--setenv PATH "/ap-bin:$PATH" --setenv HOME "$HOME" --setenv CLAUDE_CON
 # Before the CLI the proxy's inside part must say `ready` on the loopback of the look's namespace.
 inner='exec 3< <(exec python3 -I -c "$1" inside "$2" "$3" 2>/dev/null); IFS= read -r line <&3 || exit 97; [ "$line" = ready ] || exit 97; exec 3<&-; shift 3; exec "$@"'
 
+# A writer's tree is read-only at cwd (specs/ap/run.md R78): it writes only its home and its scratch.
+treebind=--bind
+[ "$role" = writer ] && treebind=--ro-bind
 left=$((start + limit - $(date +%s)))
 [ "$left" -ge 1 ] || bad "time"
 # The CLI's input is a pipe, never a file: a file's path (it holds the nonce) shows in the look's own
 # /proc/self/fd/0. The lock's descriptor is closed for the sandbox.
 cat -- "$in/stdin" | timeout -k 10 "$left" nice -n 10 bwrap "${ns[@]}" "${view[@]}" \
-  --bind "$tree" "$cwd" --ro-bind "$repo" "$cwd/.git" \
+  "$treebind" "$tree" "$cwd" --ro-bind "$repo" "$cwd/.git" \
   ${readonly_binds[@]+"${readonly_binds[@]}"} \
   --bind "$run/scratch" "$scratch" \
   --bind "$home" "$home" ${credentials[@]+"${credentials[@]}"} \

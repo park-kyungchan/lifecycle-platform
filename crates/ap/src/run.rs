@@ -301,7 +301,7 @@ struct Request {
     /// The scratch directory of `limits`, as written, and the home its hidden paths are under
     /// (`specs/ap/run-limits.md`).
     limits: Option<Limits>,
-    /// `host` `pc` (R57): the look may run on the PC; the policy's `hosts.pc` as read for it (None
+    /// `host` `pc` (R57, R78): the stage may run on the PC; the policy's `hosts.pc` as read for it (None
     /// without a file or without `hosts`).
     host: bool,
     pc: Option<crate::check::Pc>,
@@ -1249,7 +1249,7 @@ pub(crate) struct Policy {
     key_accounts: Vec<(String, String)>,
     /// The string `api.key_file`, when the policy has one.
     batch_key_file: Option<String>,
-    /// `hosts.pc`, read only for a request with `host` (`specs/ap/run.md` R57).
+    /// `hosts.pc`, read only for a request with `host` (`specs/ap/run.md` R57, R78).
     pc: Option<crate::check::Pc>,
 }
 fn invalid(member: &str, why: &str) -> Failure {
@@ -1554,7 +1554,7 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
             Some(path(v, "record").map_err(|_| error("invalid_input", "resume"))?)
         }
     };
-    // `host` is the string `pc` (R57); its other conditions are checked once `limits` is read.
+    // `host` is the string `pc` (R57); its other conditions (R78) are checked once `limits` is read.
     let host = match r.get("host") {
         None => false,
         Some(v) if v == "pc" => true,
@@ -1669,8 +1669,8 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
     // No writer stage without `limits` (R53); no Codex stage without `limits` (R65).
     require!(role != "writer" || limits.is_some() => "invalid_input", "limits");
     require!(runtime != Runtime::Codex || limits.is_some() => "invalid_input", "limits");
-    // A look on the PC (R57): a Claude verifier's look with `limits` of `scratch` and
-    // `read_only` files of at most 1 MiB, and without `resume`, `mcp_config` and `expect.file`.
+    // A stage on the PC (R57, R78): a Claude reviewer's or writer's, with `limits` of `scratch`
+    // and `read_only` files of at most 1 MiB, and without `resume`, `mcp_config` and `expect.file`.
     if host {
         let regular =
             |p: &String| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() <= 1 << 20);
@@ -1678,9 +1678,8 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
             let paths = l.read_only.iter().all(|(a, b)| a == b && regular(a));
             l.write.is_empty() && l.over.is_empty() && !l.show && paths
         });
-        require!(runtime == Runtime::Claude && role == "reviewer" && actor_role == "verifier"
-            && fits && resume.is_none() && mcp.is_empty() && expect_file.is_none()
-            => "invalid_input", "host");
+        let plain = fits && resume.is_none() && mcp.is_empty() && expect_file.is_none();
+        require!(pc::admitted(runtime, role, plain) => "invalid_input", "host");
     }
     // A typed answer is the Claude CLI's: its answer is the object, not a text with a first line.
     let schema = match r.get("answer_schema") {

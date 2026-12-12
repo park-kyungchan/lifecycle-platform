@@ -11504,9 +11504,6 @@ fn pc_r57_each_refusal_of_the_member_host_comes_before_any_effect() {
             json!({"scratch": f.p("scratch"), "read_only": [big]}),
         ),
     ];
-    let mut no_ont = f.look("x.md");
-    no_ont.as_object_mut().unwrap().remove("ont_role");
-    cases.push(no_ont);
     let mut no_limits = f.look("x.md");
     no_limits.as_object_mut().unwrap().remove("limits");
     cases.push(no_limits);
@@ -11538,6 +11535,93 @@ fn pc_r57_each_refusal_of_the_member_host_comes_before_any_effect() {
         ),
     ] {
         assert_eq!(code(f.run(&r)), "invalid_input@host", "{r}");
+    }
+}
+
+/// A Claude stage on the PC of `role`: a look without `ont_role`.
+fn pc_stage(f: &Fake, role: &str, out: &str) -> Value {
+    let mut r = f.look(out);
+    r.as_object_mut().unwrap().remove("ont_role");
+    r["role"] = json!(role);
+    r
+}
+
+// spec: specs/ap/run.md#R78
+#[test]
+fn pc_r78_a_claude_reviewer_without_ont_role_and_a_writer_are_admitted() {
+    for role in ["reviewer", "writer"] {
+        let mut f = Fake::new();
+        f.pc();
+        let r = pc_stage(&f, role, "x.md");
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{role} {v}");
+        assert_eq!(v["host"], "pc", "{role} {v}");
+        assert_eq!(f.ts_launches().len(), 1, "{role}");
+    }
+}
+
+// spec: specs/ap/run.md#R78
+#[test]
+fn pc_r78_every_other_request_with_host_is_refused_before_any_effect() {
+    let mut f = Fake::new();
+    f.pc();
+    let mut cases = vec![];
+    for role in ["implementer", "fixer"] {
+        cases.push((pc_stage(&f, role, "x.md"), "invalid_input@host"));
+    }
+    let mut agy = f.agy("x.md");
+    agy["host"] = json!("pc");
+    agy["limits"] = json!({"scratch": f.p("scratch")});
+    cases.push((agy, "invalid_input@host"));
+    // Codex is refused by the members it does not build, `host` among them.
+    let mut codex = f.codex("x.md");
+    codex["host"] = json!("pc");
+    cases.push((codex, "invalid_input@host"));
+    // A writer's `limits` name its scratch directory alone (R53), checked first.
+    std::fs::write(f.p("small.md"), "x").unwrap();
+    for limits in [
+        json!({"scratch": f.p("scratch"), "write": [f.p("cwd")]}),
+        json!({"scratch": f.p("scratch"), "read_only": [f.p("small.md")]}),
+    ] {
+        let mut r = pc_stage(&f, "writer", "x.md");
+        r["limits"] = limits;
+        cases.push((r, "invalid_input@limits"));
+    }
+    for (r, want) in cases {
+        assert_eq!(code(f.run(&r)), want, "{r}");
+        assert!(f.launches.is_empty() && f.ts_calls().is_empty(), "{r}");
+    }
+}
+
+// spec: specs/ap/run.md#R78
+#[test]
+fn pc_r78_a_claude_writer_binds_its_tree_read_only() {
+    for role in ["writer", "reviewer"] {
+        let mut f = Fake::new();
+        f.pc();
+        let r = pc_stage(&f, role, "x.md");
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{role} {v}");
+        assert_eq!(v["host"], "pc", "{role} {v}");
+        let n = f.ts_launches()[0].0;
+        assert_eq!(f.launch_words(n)[14], role);
+        let words: Vec<String> = f.ts("bwrap.1").lines().map(str::to_owned).collect();
+        let has = |w: &[&str]| {
+            words
+                .windows(w.len())
+                .any(|x| x.iter().zip(w).all(|(a, b)| a == b))
+        };
+        let tree = format!("{}/trees/{}", f.p("pcwork"), f.key());
+        let cwd = f.p("cwd");
+        let (ro, rw) = (
+            has(&["--ro-bind", &tree, &cwd]),
+            has(&["--bind", &tree, &cwd]),
+        );
+        assert_eq!(
+            (ro, rw),
+            (role == "writer", role != "writer"),
+            "{role} {words:?}"
+        );
     }
 }
 
