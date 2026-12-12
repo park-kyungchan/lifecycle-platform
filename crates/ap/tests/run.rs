@@ -11236,7 +11236,7 @@ case $(cat "$here/mode" 2>/dev/null) in
     stat -c %i "$src" > "$here/signin.inode.2"; cat "$src" > "$here/signin.copy"
     result 'Verdict: accept\nhead' ;;
   # An author's commits in the PC's repository of the key (the stand-in bwrap mounts nothing): the
-  # number in `commits` (default 1), then what `after` names: `dirty` (a file in the host's
+  # number in `commits` (default 1), then each word `after` names: `dirty` (a file in the host's
   # worktree), `moved` (a commit there), `detach` (its HEAD detached where it was), `gitlink` (a
   # staged submodule entry there), `orphan` (HEAD a commit of no parent), `planted` (a branch and a
   # hook in the PC's repository), `late` (the PC's clock past the look's bound).
@@ -11247,7 +11247,7 @@ case $(cat "$here/mode" 2>/dev/null) in
       echo "change $i" > "$tree/c$i.txt"
       pg add -f "c$i.txt" && pg commit -q -m "c$i"
     done > "$here/commit.out" 2>&1
-    case $(cat "$here/after" 2>/dev/null) in
+    for a in $(cat "$here/after" 2>/dev/null); do case $a in
       dirty) echo dirt > "$PWD/dirt.txt" ;;
       moved) git -C "$PWD" -c user.name=t -c user.email=t@t commit -q --allow-empty -m moved ;;
       detach) git -C "$PWD" checkout -q --detach ;;
@@ -11255,7 +11255,7 @@ case $(cat "$here/mode" 2>/dev/null) in
       late) : > @T@/ts/late ;;
       orphan) pg update-ref --no-deref HEAD "$(pg commit-tree -m orphan "$(pg write-tree)")" ;;
       planted) pg branch planted && mkdir -p "$repo/hooks" && printf '#!/bin/sh\n' > "$repo/hooks/post-commit" ;;
-    esac
+    esac; done
     pg rev-parse HEAD > "$here/pc-head"
     result 'done' ;;
   *) init; result 'Verdict: accept\nhead' ;;
@@ -15696,6 +15696,17 @@ fn pc_head(f: &Fake) -> String {
         .trim()
         .to_owned()
 }
+/// The files `<out>.pc-commits.*` beside `x.md` (R83), by name.
+fn pc_kept(f: &Fake) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(&f.t)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("x.md.pc-commits."))
+        .collect();
+    names.sort();
+    names
+}
 /// The env words (`NAME=value`) of the launch `n` on the PC.
 fn pc_env_words(f: &Fake, n: u32) -> Vec<String> {
     let w = f.launch_words(n);
@@ -15772,7 +15783,7 @@ fn pc_r83_an_applied_bundle_keeps_the_pc_commit_ids() {
         .filter(|n| n.ends_with(".bundle") || n.ends_with(".marker"))
         .collect();
     assert!(left.is_empty(), "{left:?}");
-    assert!(!f.t.join("x.md.pc-commits.bundle").exists());
+    assert!(pc_kept(&f).is_empty());
     assert_eq!(f.ts_call("ap-stage-commits").len(), 1);
     // The launch: the scratch under the view's /tmp, the identity and AP_HOST in its env words, the
     // repository writable at cwd/.git and its excludes file read-only at its own path.
@@ -15810,6 +15821,7 @@ fn pc_r83_an_index_pack_or_roster_refusal_leaves_the_branch() {
         if case == "pack" {
             f.ts_flag("commits-corrupt");
         }
+        std::fs::write(f.t.join("x.md.pc-commits.bundle"), "mine\n").unwrap();
         let cwd = f.p("cwd");
         let before = git_in(&cwd, &["rev-parse", "HEAD"]);
         let (v, status) = f.run(&pc_author(&f, "fixer", "x.md")).unwrap();
@@ -15840,7 +15852,13 @@ fn pc_r83_an_index_pack_or_roster_refusal_leaves_the_branch() {
         );
         let log = std::fs::read_to_string(f.p("hooks.log")).unwrap_or_default();
         // The bundle is kept beside the record, mode 0600, and names the PC's commit.
-        let kept_file = f.t.join("x.md.pc-commits.bundle");
+        // A file at the path an earlier form of the name had stays as it was (below).
+        let nonce = f.launch_words(f.ts_launches()[0].0)[6].clone();
+        let kept_file = f.t.join(format!("x.md.pc-commits.{nonce}.bundle"));
+        assert_eq!(
+            std::fs::read_to_string(f.t.join("x.md.pc-commits.bundle")).unwrap(),
+            "mine\n"
+        );
         let mode = std::fs::metadata(&kept_file).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "{case}");
         let bytes = std::fs::read(&kept_file).unwrap();
@@ -15918,6 +15936,7 @@ fn pc_r83_a_moved_or_dirty_worktree_is_not_merged() {
         ("dirty", "dirty", true),
         ("gitlink", "dirty", true),
         ("ignored", "merge", true),
+        ("hidden", "dirty", true),
     ] {
         let mut f = Fake::new();
         f.pc();
@@ -15928,6 +15947,10 @@ fn pc_r83_a_moved_or_dirty_worktree_is_not_merged() {
             // A local file Git ignores, at the path the PC's commit adds.
             std::fs::write(f.t.join("cwd/.git/info/exclude"), "c1.txt\n").unwrap();
             std::fs::write(f.t.join("cwd/c1.txt"), "local\n").unwrap();
+        } else if after == "hidden" {
+            // An untracked file the configuration hides from a plain status.
+            git_in(&cwd, &["config", "status.showUntrackedFiles", "no"]);
+            std::fs::write(f.t.join("pcbin/after"), "dirty").unwrap();
         } else {
             std::fs::write(f.t.join("pcbin/after"), after).unwrap();
         }
@@ -16127,7 +16150,7 @@ fn pc_r83_an_author_past_its_bound_loses_its_commits() {
     let mut f = Fake::new();
     f.pc();
     f.pc_mode("commit");
-    std::fs::write(f.t.join("pcbin/after"), "late").unwrap();
+    std::fs::write(f.t.join("pcbin/after"), "planted late").unwrap();
     let cwd = f.p("cwd");
     let before = git_in(&cwd, &["rev-parse", "HEAD"]);
     let (v, status) = f.run(&pc_author(&f, "implementer", "x.md")).unwrap();
@@ -16141,5 +16164,45 @@ fn pc_r83_an_author_past_its_bound_loses_its_commits() {
     let n = f.ts_call("ap-stage-commits")[0].0;
     assert_eq!(f.ts(&format!("out.{n}")), "");
     assert_eq!(git_in(&cwd, &["rev-parse", "HEAD"]), before);
-    assert!(!f.t.join("x.md.pc-commits.bundle").exists());
+    assert!(pc_kept(&f).is_empty());
+    // The repository is still made as every look finds it: no branch or hook the CLI made.
+    let repo = pc_repo(&f);
+    assert_eq!(git_in(&repo, &["for-each-ref", "refs/heads"]), "");
+    assert!(!Path::new(&format!("{repo}/hooks")).exists());
+}
+
+// spec: specs/ap/run.md#R83
+#[test]
+fn pc_r83_a_checkout_during_the_return_moves_no_other_branch() {
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("commit");
+    let cwd = f.p("cwd");
+    let before = git_in(&cwd, &["rev-parse", "HEAD"]);
+    git_in(&cwd, &["branch", "other"]);
+    // A `git` first on the stage's PATH that checks out `other` once, just before the return
+    // moves a branch: a checkout that comes between the return's checks and its move.
+    let real = on_path("git");
+    executable(
+        &f.t.join("tsbin/git"),
+        &format!(
+            "#!/bin/sh\nfor a; do case $a in merge | 'ap run: pc commits') if [ -e '{t}/ts/switch' ]; then rm -f '{t}/ts/switch'; '{real}' -C '{cwd}' checkout -q other; fi ;; esac; done\nexec '{real}' \"$@\"\n",
+            t = f.t.to_str().unwrap()
+        ),
+    );
+    forks::settled();
+    f.ts_flag("switch");
+    let (v, status) = f.run(&pc_author(&f, "implementer", "x.md")).unwrap();
+    assert_eq!(status, 3, "{v}");
+    let head = pc_head(&f);
+    assert_eq!(
+        v["attempts"][0]["pc_commits"],
+        json!({"head": head, "applied": false, "reason": "moved"}),
+        "{v}"
+    );
+    assert!(!f.t.join("ts/switch").exists());
+    // Neither branch moved: `other` was never the launch's, and `main` went back to its head.
+    assert_eq!(git_in(&cwd, &["rev-parse", "refs/heads/other"]), before);
+    assert_eq!(git_in(&cwd, &["rev-parse", "refs/heads/main"]), before);
+    assert_eq!(git_in(&cwd, &["status", "--porcelain"]), "");
 }

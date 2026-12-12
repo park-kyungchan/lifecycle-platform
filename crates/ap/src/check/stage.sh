@@ -421,14 +421,17 @@ touch -- "$work/used/$key"
 # look finds it, HEAD first detached at its commit, then exactly one of <nonce>.bundle (mode 0600: what
 # HEAD adds to the look's head, when HEAD descends from it) or <nonce>.marker, one word: none (HEAD is
 # the look's head), unrelated (HEAD does not descend from it), over (a bundle over 64 MiB, removed) or
-# failed (no bundle could be made).
+# failed (no bundle could be made). With `late` the repository is made the same and neither file is
+# written.
 commits() {
-  local out=$work/egress/$nonce.bundle mark=$work/egress/$nonce.marker word= c= a
+  local late=$1 out=$work/egress/$nonce.bundle mark=$work/egress/$nonce.marker word= c= a
   rm -f -- "$out" "$mark"
   if unsafe_repo || ! tidy; then
     word=failed
   elif ! c=$(g rev-parse -q --verify 'HEAD^{commit}') || ! g update-ref --no-deref HEAD "$c" || ! refs_only; then
     word=failed
+  elif [ -n "$late" ]; then
+    return 0
   elif [ "$c" = "$head" ]; then
     word=none
   else
@@ -448,12 +451,12 @@ commits() {
       word=failed
     fi
   fi
-  [ -z "$word" ] || (umask 077 && printf '%s\n' "$word" > "$mark")
+  [ -n "$late" ] || [ -z "$word" ] || (umask 077 && printf '%s\n' "$word" > "$mark")
 }
-# A CLI its bound ended (timeout's 124 or 137), or a side at or past its bound, leaves neither file: an
-# author using its whole bound loses its commits.
+# A CLI its bound ended (timeout's 124 or 137), or a side at or past its bound, leaves neither file (the
+# repository is still made as every look finds it): an author using its whole bound loses its commits.
 late=
 case $rc in 124 | 137) late=1 ;; esac
 [ "$(date +%s)" -lt $((start + limit)) ] || late=1
-case $role in implementer | fixer) [ -n "$late" ] || commits ;; esac
+case $role in implementer | fixer) commits "$late" ;; esac
 exit "$rc"

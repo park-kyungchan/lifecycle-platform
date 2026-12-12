@@ -617,7 +617,7 @@ pub(super) fn commits(s: &mut impl System, q: &Request, p: &Placed, made: &Stage
     let reason = apply(s, q, made, &head, &out, pack);
     // A bundle not applied is kept beside the record, mode 0600 (R83).
     if reason.is_some() {
-        keep(q, &out);
+        keep(q, &made.nonce, &out);
     }
     Commits {
         applied: reason.is_none(),
@@ -625,13 +625,10 @@ pub(super) fn commits(s: &mut impl System, q: &Request, p: &Placed, made: &Stage
         reason,
     }
 }
-/// The file a bundle not applied is kept in: `<out>.pc-commits.bundle` (R83).
-pub(super) fn kept_bundle(q: &Request) -> String {
-    format!("{}.pc-commits.bundle", q.out)
-}
-fn keep(q: &Request, bytes: &[u8]) {
-    let file = kept_bundle(q);
-    let _ = fs::remove_file(&file);
+/// Keeps a bundle not applied as `<out>.pc-commits.<nonce>.bundle` (R83): a new file of mode 0600,
+/// never one that exists (none is replaced).
+fn keep(q: &Request, nonce: &str, bytes: &[u8]) {
+    let file = format!("{}.pc-commits.{nonce}.bundle", q.out);
     if let Ok(mut f) = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -666,6 +663,32 @@ fn bundle(bytes: &[u8]) -> Option<(String, usize)> {
 }
 /// A `git` of the return here: its words, its standard input, its index; its output when it succeeded.
 type Git<'a> = dyn Fn(&[&str], Option<&Path>, Option<&Path>) -> Option<Vec<u8>> + 'a;
+/// Whether the files of `to` can be placed over `from` in the worktree `cwd` without overwriting
+/// anything Git does not track there (R83): no path added since `from` exists, and no directory
+/// above one is anything but a directory.
+fn room(git: &Git, cwd: &str, from: &str, to: &str) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let words = [
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        "--diff-filter=A",
+        from,
+        to,
+    ];
+    let (Some(added), Ok(root)) = (git(&words, None, None), fs::canonicalize(cwd)) else {
+        return false;
+    };
+    added.split(|b| *b == 0).filter(|p| !p.is_empty()).all(|p| {
+        let p = Path::new(std::ffi::OsStr::from_bytes(p));
+        fs::symlink_metadata(root.join(p)).is_err()
+            && p.ancestors()
+                .skip(1)
+                .filter(|a| !a.as_os_str().is_empty())
+                .all(|a| !fs::symlink_metadata(root.join(a)).is_ok_and(|m| !m.is_dir()))
+    })
+}
 /// The four steps of R83 here, to the first refusal: None when the commits were applied, else the
 /// reason.
 fn apply(
@@ -809,12 +832,19 @@ fn apply(
         }
     }
     // d. The fast-forward: only from the launch's head on the launch's branch, in a clean
-    // worktree (submodules included), to a descendant, overwriting no ignored file.
+    // worktree (every untracked file and submodule counted, whatever the configuration says), to
+    // a descendant, overwriting no untracked or ignored file.
     if !unmoved(&git) {
         return Some("moved");
     }
     let status = git(
-        &["--no-optional-locks", "status", "--porcelain"],
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
         None,
         None,
     );
@@ -830,21 +860,68 @@ fn apply(
     {
         return Some("unrelated");
     }
-    let merged = git(
-        &["merge", "--ff-only", "--no-overwrite-ignore", "-q", &target],
+    // No path the commit adds lies in the worktree, and no directory it needs is a file there: the
+    // worktree is clean, so such a path is an ignored one, which nothing here overwrites.
+    if !room(&git, &q.cwd, &made.head, head) {
+        return Some("merge");
+    }
+    // The launch's branch alone moves, from its head to the fetched commit (a compare-and-swap
+    // of that ref, never the branch some later checkout names); then the index and the files go
+    // from the head to that commit while `HEAD` still names the branch, else the branch goes back.
+    let Some(branch) = made.branch.as_deref() else {
+        return Some("moved");
+    };
+    let moved = git(
+        &[
+            "update-ref",
+            "-m",
+            "ap run: pc commits",
+            branch,
+            head,
+            &made.head,
+        ],
         None,
         None,
     );
+    if moved.is_none() {
+        return Some("moved");
+    }
+    let back = || {
+        let _ = git(
+            &[
+                "update-ref",
+                "-m",
+                "ap run: pc commits back",
+                branch,
+                &made.head,
+                head,
+            ],
+            None,
+            None,
+        );
+    };
     let on = git(&["symbolic-ref", "-q", "HEAD"], None, None).and_then(check::line);
-    let after = made.branch.as_deref().and_then(|b| {
-        git(
-            &["rev-parse", "-q", "--verify", &format!("{b}^{{commit}}")],
-            None,
-            None,
-        )
-        .and_then(check::line)
-    });
-    if merged.is_none() || on != made.branch || after.as_deref() != Some(head) {
+    if on.as_deref() != Some(branch) {
+        back();
+        return Some("moved");
+    }
+    // A two-way read-tree from the head, whose index and files the clean worktree holds.
+    if git(&["read-tree", "-m", "-u", &made.head, head], None, None).is_none() {
+        back();
+        return Some("merge");
+    }
+    let after = git(
+        &[
+            "rev-parse",
+            "-q",
+            "--verify",
+            &format!("{branch}^{{commit}}"),
+        ],
+        None,
+        None,
+    )
+    .and_then(check::line);
+    if after.as_deref() != Some(head) {
         return Some("merge");
     }
     let _ = git(&["update-ref", "-d", &target], None, None);
