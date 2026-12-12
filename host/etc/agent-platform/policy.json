@@ -172,7 +172,11 @@
         "specs/ap/pc-egress.md",
         "specs/ap/routing.md",
         "specs/ap/orchestrate.md",
-        "specs/ap/client.md"
+        "specs/ap/client.md",
+        "modules/academy-workbench/tools/edu-ops/src/alimtalk.ts",
+        "modules/academy-workbench/tools/edu-ops/src/exam.ts",
+        "apps/academy/dc-gang-a/src/lms/dailyReportAlimtalkProtocol.ts",
+        "apps/academy/dc-gang-a/src/lms/examPaperWrite.ts"
       ],
       "sample": 5
     },
