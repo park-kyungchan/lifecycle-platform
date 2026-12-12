@@ -4156,3 +4156,37 @@ fn r27_a_check_test_or_a_shard_owes_every_met_row() {
         assert_eq!(entries(closing), every_met_row(), "{words:?}");
     }
 }
+
+// spec: specs/ap/check.md#R27
+#[test]
+fn r27_an_untracked_file_naming_check_skips_still_owes_it() {
+    if on_pc() {
+        return;
+    }
+    // The PC's check names no skip. A new file the worktree has not added, which `git diff` does
+    // not list, guards every id when it names the variable; one that does not, and a FIFO, do not.
+    for (what, setup, want) in [
+        (
+            "a line naming CHECK_SKIPS",
+            "printf '# CHECK_SKIPS\\n' > example.sh",
+            every_met_row(),
+        ),
+        ("another line", "printf '# other\\n' > example.sh", vec![]),
+        ("a FIFO", "mkfifo example.fifo", vec![]),
+    ] {
+        let f = staged(&printing(""), &skipped_rows(), &[], "");
+        let (door, repo, t) = (f.door(), f.s("repo"), f.t.clone());
+        let r = f.request("implementer");
+        let running = f.start(r, true);
+        // After the stage opened, which needs a clean worktree.
+        in_repo(&t, setup);
+        let (_, _, closing) = ask(&door, &check_request(&repo, &["./check"]));
+        let (_, result) = running.finish();
+        assert_eq!(result.unwrap().1, 0);
+        if want.is_empty() {
+            assert_eq!(closing, Some(json!({"exit": 0})), "{what}");
+        } else {
+            assert_eq!(entries(closing), want, "{what}");
+        }
+    }
+}

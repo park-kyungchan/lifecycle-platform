@@ -2938,6 +2938,47 @@ struct Meta {
     how: String,
     file: String,
 }
+/// Whether an untracked file (the NUL-separated paths of `git ls-files -z --others`) holds a line
+/// that names `CHECK_SKIPS`, read by `git grep` of those paths only (it opens regular files alone).
+/// True too when the paths cannot be given to Git or the call fails, so that the guard errs toward
+/// owing.
+fn untracked_names_skips(ctx: &Ctx, dir: &str, untracked: &[u8]) -> bool {
+    const MAX_PATHS: usize = 4096;
+    let paths: Vec<&[u8]> = (untracked.split(|b| *b == 0))
+        .filter(|p| !p.is_empty())
+        .collect();
+    if paths.is_empty() {
+        return false;
+    }
+    let Some(paths) = (paths.len() <= MAX_PATHS)
+        .then(|| paths.iter().map(|p| std::str::from_utf8(p).ok()).collect())
+        .and_then(|p: Option<Vec<&str>>| p)
+    else {
+        return true;
+    };
+    let pathspecs: Vec<String> = paths.iter().map(|p| format!(":(literal){p}")).collect();
+    let found = ctx.output(
+        ctx.git_command()
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "--no-optional-locks",
+                "grep",
+                "--untracked",
+                "--exclude-standard",
+                "-l",
+                "-F",
+                "-e",
+                "CHECK_SKIPS",
+                "--",
+            ])
+            .args(&pathspecs)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null()),
+    );
+    // Exit 0: a match; 1: none; anything else: not read.
+    found.is_none_or(|o| o.status.code() != Some(1))
+}
 /// The `file` of the row of `id` in a table.
 fn file_of<'a>(table: &'a [(SkipRow, Meta)], id: &str) -> Option<&'a str> {
     (table.iter())
@@ -3172,6 +3213,7 @@ fn skip_reading(ctx: &Ctx, dir: &str) -> Skips {
     let (Some(changed), Some(untracked)) = (changed, untracked) else {
         return Skips::No;
     };
+    let new_file_names_skips = untracked_names_skips(ctx, dir, &untracked);
     let text = [
         String::from_utf8_lossy(&changed),
         String::from_utf8_lossy(&untracked),
@@ -3203,8 +3245,8 @@ fn skip_reading(ctx: &Ctx, dir: &str) -> Skips {
     if owed.is_empty() {
         return Skips::No;
     }
-    // The trust guard: a line naming `CHECK_SKIPS` that a changed file adds or removes. A call that
-    // fails guards every id.
+    // The trust guard: a line naming `CHECK_SKIPS` that a changed file adds or removes, or that an
+    // untracked file holds (`git diff` does not see it). A call that fails guards every id.
     let naming = git(
         ctx,
         dir,
@@ -3220,7 +3262,7 @@ fn skip_reading(ctx: &Ctx, dir: &str) -> Skips {
             "--",
         ],
     );
-    let by_line = naming.is_none_or(|n| !n.is_empty());
+    let by_line = naming.is_none_or(|n| !n.is_empty()) || new_file_names_skips;
     let guarded = (owed.iter().flat_map(|o| &o.ids))
         .filter(|id| {
             let files = [file_of(&at_tree, id), file_of(&at_base, id)];
