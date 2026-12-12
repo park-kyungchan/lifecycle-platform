@@ -1,6 +1,6 @@
 """Tests of ci/check-content.py: the verbs of `ap` and the sections of crates/ap/README.md that content/ names,
-the model names and byte limits, the volatile operational values (specs/content/volatile-facts.md), the words of the Lead skill's execution mode, the paths and design routes, and the form
-of AGENTS.md.
+the model names and byte limits, the volatile operational values (specs/content/volatile-facts.md), the words of the Lead skill's execution mode, the paths and design routes, the form
+of AGENTS.md, and the width check of the report skill's terminal visuals with its planted faults.
 
 Each test copies what the check reads into a scratch directory, changes one file of content/ there
 (and its line of SHA256SUMS, so that only the case under test fails) and runs the copied check.
@@ -839,6 +839,59 @@ class OntologyUseSchemaLists(Scratch, unittest.TestCase):
         code, out = run_check(root)
         self.assertEqual(code, 1, out)
         self.assertIn(f"ontology_use_schema_mismatch@content/{self.DOC}:", out)
+
+
+WIDTH = REPO / "content/skills/report/scripts/width.py"
+SAMPLE = "skills/report/references/board-sample.md"
+
+
+def measure(draft, *args):
+    """width.py of the report skill on a draft: its exit code and its findings."""
+    done = subprocess.run([sys.executable, "-I", "-B", str(WIDTH), *args], input=draft, capture_output=True, text=True, timeout=60)
+    return done.returncode, done.stdout
+
+
+class ReportWidth(Scratch, unittest.TestCase):
+    """Planted faults of the report skill's terminal visuals (references/terminal-visuals.md): width.py finds each,
+    and the check refuses the sample that carries one."""
+
+    def fenced(self, *rows):
+        return "```text\n" + "\n".join(rows) + "\n```\n"
+
+    def test_an_open_board_and_a_drawn_box_pass(self):
+        board = self.fenced("┌─ 상황판 · 10:30Z", "│ ✔ 설치 확인      installed = merged", "└─")
+        self.assertEqual(measure(board), (0, ""))
+        code, drawn = measure("✔ 설치 확인   ok\n▶ review   12분\n", "--box", "상황판", "--time", "10:30Z")
+        self.assertEqual(code, 0, drawn)
+        self.assertEqual(measure(self.fenced(*drawn.splitlines())), (0, ""))
+
+    def test_a_line_over_80_columns_fails_counting_hangul_as_two(self):
+        self.assertEqual(measure(self.fenced("가" * 40)), (0, ""))
+        self.assertEqual(measure(self.fenced("가" * 40 + "x")), (1, "line 2: 81 columns\n"))
+
+    def test_a_row_padded_with_hangul_counted_as_one_fails(self):
+        draft = self.fenced("┌─ a ──┐", "│ 가가   │", "└──────┘")
+        self.assertEqual(measure(draft), (1, "line 3: box row 10, border 8\n"))
+
+    def test_a_box_or_fence_never_closed_fails(self):
+        self.assertEqual(measure(self.fenced("┌─ a ─┐", "│ ab  │")), (1, "line 2: box never closed\n"))
+        self.assertEqual(measure("```text\nabc\n"), (1, "line 1: fence never closed\n"))
+
+    def test_a_markdown_table_outside_a_fence_fails(self):
+        self.assertEqual(measure("| a | b |\n| :-- | --: |\n| 1 | 2 |\n" + self.fenced("x")), (1, "line 2: Markdown table; draw it in a text fence\n"))
+        self.assertEqual(measure("a\n\n---\n\nb - c\n" + self.fenced("|---|---|")), (0, ""))
+
+    def test_the_sample_with_a_planted_fault_fails_the_check(self):
+        root = self.fixture()
+        path = root / "content" / SAMPLE
+        path.write_text(path.read_text(encoding="utf-8").replace("└─\n", "│ " + "가" * 40 + "\n└─\n", 1), encoding="utf-8")
+        sums = root / "content/SHA256SUMS"
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        sums.write_text("".join(f"{digest}  {SAMPLE}\n" if l.endswith("  " + SAMPLE) else l + "\n" for l in sums.read_text().splitlines()))
+        code, out = run_check(root)
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"report_sample_width@content/{SAMPLE}: line ", out)
+        self.assertIn("82 columns", out)
 
 
 if __name__ == "__main__":

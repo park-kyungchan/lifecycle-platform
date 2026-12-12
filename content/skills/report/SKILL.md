@@ -25,9 +25,9 @@ The first sentence names the exact thing the message is about (the file, reposit
 
 A progress message's board shows what changed, what is not done or not verified, and what you decided and why, each with its evidence in a card or a line.
 
-An explanation (how a thing works, its architecture, decisions in easier words) opens with numbered `## n.` parts: the big picture, a diagram, the execution order keyed to its ①②, the problem in plain words, a card with option blocks per decision, the decisions and footnotes at a glance.
+An explanation (how a thing works, its architecture, decisions in easier words) takes the explanation form of terminal-visuals.md.
 
-The reader sees a monospace terminal: 80 columns, Hangul two; all that aligns goes in a `text` fence, never a Markdown table; one blank line between parts. Diagram, option block, measure bar, width check: [references/terminal-visuals.md](references/terminal-visuals.md). Samples (invented values): [references/board-sample.md](references/board-sample.md); read both before the first full report of a session.
+The reader sees a monospace terminal, the same in Claude Code, Codex and Antigravity: 80 columns, Hangul two; all that aligns goes in a `text` fence, never a Markdown table; a box has no right border unless `width.py --box` drew it; one blank line between parts. Run `width.py` on a draft with a fence before sending it. Rules: [references/terminal-visuals.md](references/terminal-visuals.md); samples (invented values): [references/board-sample.md](references/board-sample.md); read both before the first full report of a session.
 
 ## 3. Values and evidence
 

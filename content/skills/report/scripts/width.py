@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """Display width of report text: wide characters (Hangul) take two columns; see references/terminal-visuals.md.
 
-Check (default): fenced lines over --max and box rows off their border, exit 1 when any. --box TITLE: pad stdin rows into a box.
+Check (default): fenced lines over --max, box rows off their border, a box or fence never closed and a Markdown
+table outside a fence, exit 1 when any. --box TITLE: pad stdin rows into a closed box.
 """
 import argparse
+import re
 import sys
 import unicodedata
+
+# The separator row of a Markdown table (|---|:--:|), which a terminal shows as raw pipes and dashes.
+TABLE_RULE = re.compile(r"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)+\|?\s*$")
 
 
 def width(text):
@@ -40,17 +45,23 @@ def fence_of(line):
 
 
 def check(lines, limit):
+    """Findings of a draft: with a fence, only fenced lines are measured; without one, every line."""
     fenced = any(fence_of(line) for line in lines)
     opened = None  # the fence that is open: (character, length)
-    border = None
+    opened_at = border = border_at = None
     found = []
     for number, line in enumerate(lines, 1):
+        if opened is None and TABLE_RULE.match(line):
+            found.append(f"line {number}: Markdown table; draw it in a text fence")
+            continue
         if fenced:
             fence = fence_of(line)
             if opened is None and fence:
-                opened, border = fence, None
+                opened, opened_at, border = fence, number, None
                 continue
             if opened and fence and fence[0] == opened[0] and fence[1] >= opened[1] and not line.strip().strip(opened[0]):
+                if border is not None:
+                    found.append(f"line {border_at}: box never closed")
                 opened, border = None, None
                 continue
             if opened is None:
@@ -61,7 +72,7 @@ def check(lines, limit):
         stripped = line.rstrip()
         body = stripped.lstrip()
         if body.startswith("┌") and body.endswith("┐"):
-            border = width(stripped)
+            border, border_at = width(stripped), number
         elif border is not None and body.startswith("└"):
             if not body.endswith("┘") or width(stripped) != border:
                 found.append(f"line {number}: box footer {width(stripped)}, border {border}")
@@ -69,6 +80,10 @@ def check(lines, limit):
         elif border is not None:
             if not (body.startswith("│") and body.endswith("│")) or width(stripped) != border:
                 found.append(f"line {number}: box row {width(stripped)}, border {border}")
+    if border is not None:
+        found.append(f"line {border_at}: box never closed")
+    if opened is not None:
+        found.append(f"line {opened_at}: fence never closed")
     return found
 
 
