@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Credit feed from the Cloud Billing BigQuery export (scripts/ap-credit-feed).
+
+Hotfix of finding lead-gcp-credit-spend-unattributed: the GCP credit pools of the store were declared once and
+never decremented, because no reading of the billing account existed on this host. Cloud Billing now exports
+standard usage cost to the dataset `billing_export` of the host's gcloud project; this pass reads it and writes
+each GCP credit pool's remainder to the store.
+
+For each pool of POOLS: original = the "of <n>" of the pool's `remaining_units` (the amount the user read in
+the Console); used = minus the sum of the export's credit amounts whose credit id contains the pool's `match`,
+over every project of the billing account; remaining = original - used. A pool is written only when the
+export's first usage is on or before the pool's `start` (else its early use would be missing) and the export's
+currency is the pool's unit; otherwise it is left as it is and named in `skipped`. Each written pool keeps its
+provider, kind, priority and expiry; its notes say the source and the export's last time.
+
+Writes: one `ont action apply` of `upsert_credit_pool` a pool, under the caller's ONT_ROLE (the unit sets
+`watch`), with a request id of the pool and the hour, so a rerun in the same hour applies nothing new.
+Prints one JSON line {at, table, through, pools, skipped}; exits 0, or 1 when a pool was skipped or a call failed.
+Reads the network only at bigquery.googleapis.com, with root's Google ADC.
+"""
+import datetime as dt
+import json
+import math
+import re
+import subprocess
+import sys
+import urllib.request
+
+POOLS = {
+    "gcp-free-trial": {"match": "FreeTrial", "start": "2026-12-08"},
+    "gcp-gdp-monthly": {"match": "CREDIT_TYPE_MONTHLY", "start": "2026-12-08"},
+}
+DATASET = "billing_export"
+TABLE_PREFIX = "gcp_billing_export_v1_"
+NAMESPACE = {"instance": "vps://palantirkc", "account": "root"}
+UNITS = re.compile(r"^([A-Z]{3})-([0-9]+)(?:\.[0-9]+)? of ([0-9]+)(?:\.[0-9]+)?$")
+
+
+def parse_units(text):
+    """(currency, remaining, original) of a pool's remaining_units "KRW-292243 of 403070", else None."""
+    m = UNITS.match(text or "")
+    return (m.group(1), int(m.group(2)), int(m.group(3))) if m else None
+
+
+def compute(rows, credits, coverage, at):
+    """Pure: the pools to write and the pools skipped.
+
+    rows: {pool: {"remaining_units", "provider", "pool_kind", "priority", "expires_at"}} from the store
+    credits: [{"id", "amount"}] summed per credit id from the export (amounts are negative)
+    coverage: {"first_use": "YYYY-MM-DD...", "through": "...", "currency": "KRW", "table": "..."}
+    """
+    out, skipped = [], []
+    for pool, spec in POOLS.items():
+        row = rows.get(pool)
+        parsed = parse_units(row.get("remaining_units")) if row else None
+        if not parsed:
+            skipped.append({"pool": pool, "reason": "original_unknown"})
+            continue
+        currency, _, original = parsed
+        if coverage.get("currency") != currency:
+            skipped.append({"pool": pool, "reason": "currency_differs"})
+            continue
+        if not coverage.get("first_use") or coverage["first_use"][:10] > spec["start"]:
+            skipped.append({"pool": pool, "reason": "export_not_covering"})
+            continue
+        used = -sum(float(c["amount"]) for c in credits if spec["match"] in (c.get("id") or ""))
+        used = max(used, 0.0)
+        remaining = max(original - used, 0.0)
+        pct = max(0, min(100, math.floor(remaining * 100 / original))) if original else 0
+        notes = "source: billing_export %s through %s (all projects of the billing account); used %s-%d since %s; read %s" % (
+            coverage.get("table", ""), coverage.get("through", ""), currency, round(used), spec["start"], at)
+        out.append({"pool": pool, "remaining_pct": pct, "remaining_units": "%s-%d of %d" % (currency, math.floor(remaining), original),
+                    "provider": row["provider"], "pool_kind": row["pool_kind"], "priority": row["priority"],
+                    "expires_at": row.get("expires_at"), "notes": notes[:600]})
+    return out, skipped
+
+
+def run(args, stdin=None):
+    r = subprocess.run(args, input=stdin, capture_output=True, text=True, timeout=120)
+    if r.returncode != 0:
+        raise RuntimeError("%s exited %d" % (args[0], r.returncode))
+    return r.stdout.strip()
+
+
+def bq(project, token, sql):
+    body = json.dumps({"query": sql, "useLegacySql": False, "timeoutMs": 90000}).encode()
+    req = urllib.request.Request("https://bigquery.googleapis.com/bigquery/v2/projects/%s/queries" % project, data=body,
+                                 headers={"Authorization": "Bearer " + token, "content-type": "application/json"})
+    d = json.load(urllib.request.urlopen(req, timeout=120))
+    if not d.get("jobComplete"):
+        raise RuntimeError("query_incomplete")
+    names = [f["name"] for f in d["schema"]["fields"]]
+    return [dict(zip(names, [c.get("v") for c in r["f"]])) for r in d.get("rows", [])]
+
+
+def export_table(project, token):
+    req = urllib.request.Request("https://bigquery.googleapis.com/bigquery/v2/projects/%s/datasets/%s/tables" % (project, DATASET),
+                                 headers={"Authorization": "Bearer " + token})
+    tables = [t["tableReference"]["tableId"] for t in json.load(urllib.request.urlopen(req, timeout=60)).get("tables", [])]
+    found = sorted(t for t in tables if t.startswith(TABLE_PREFIX))
+    return found[0] if found else None
+
+
+def store_row(pool):
+    ident = {"object_type": "credit_pool", "namespace": NAMESPACE, "native_key": pool}
+    d = json.loads(run(["ont", "get"], json.dumps({"id": ident})))
+    objs = d.get("result", {}).get("objects", [])
+    if not objs:
+        return None
+    # Observations run oldest first; a later one overrides the fields it carries.
+    merged = {}
+    for obs in objs[0]["observations"]:
+        merged.update({k: v.get("value") for k, v in obs["fields"].items() if v.get("kind") == "value"})
+    return merged
+
+
+def apply(item, hour):
+    params = {k: item[k] for k in ("provider", "pool_kind", "remaining_pct", "remaining_units", "priority", "notes")}
+    if item.get("expires_at"):
+        params["expires_at"] = item["expires_at"]
+    params["credit_pool"] = {"object_type": "credit_pool", "namespace": NAMESPACE, "native_key": item["pool"]}
+    req = {"action_type": "upsert_credit_pool", "agent": "ap-credit-feed", "request_id": "credit-feed-%s-%s" % (item["pool"], hour),
+           "parameters": params}
+    d = json.loads(run(["ont", "action", "apply"], json.dumps(req)))
+    if d.get("status") != "ok":
+        raise RuntimeError("store_refused:%s" % d.get("code"))
+
+
+def main():
+    now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+    at = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        project = run(["gcloud", "config", "get-value", "project"])
+        token = run(["gcloud", "auth", "application-default", "print-access-token"])
+        table = export_table(project, token)
+        if not table:
+            print(json.dumps({"at": at, "table": None, "pools": [], "skipped": [{"pool": p, "reason": "export_table_missing"} for p in POOLS]}))
+            return 1
+        fq = "`%s.%s.%s`" % (project, DATASET, table)
+        cov = bq(project, token, "SELECT CAST(MIN(usage_start_time) AS STRING) AS first_use, CAST(MAX(export_time) AS STRING) AS through, ANY_VALUE(currency) AS currency FROM %s" % fq)
+        coverage = dict(cov[0]) if cov else {}
+        coverage["table"] = table
+        credits = bq(project, token, "SELECT c.id AS id, SUM(c.amount) AS amount FROM %s, UNNEST(credits) AS c GROUP BY id" % fq)
+        rows = {p: store_row(p) for p in POOLS}
+        items, skipped = compute(rows, credits, coverage, at)
+        hour = now.strftime("%Y%m%d%H")
+        for item in items:
+            apply(item, hour)
+    except Exception as e:  # one line, no secret: the token never reaches the message
+        print(json.dumps({"at": at, "error": type(e).__name__, "detail": str(e)[:200]}))
+        return 1
+    print(json.dumps({"at": at, "table": table, "through": coverage.get("through"),
+                      "pools": [{k: i[k] for k in ("pool", "remaining_pct", "remaining_units")} for i in items], "skipped": skipped}))
+    return 1 if skipped else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
