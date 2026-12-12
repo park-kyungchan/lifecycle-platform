@@ -44,6 +44,19 @@ const DESIGN_BYTES: u64 = 60_000;
 /// The most bytes of `use` (R47) and of the evidence of `used` (R50).
 const USE_BYTES: usize = 600;
 const EVIDENCE_BYTES: usize = 1000;
+/// The page budget (R64): the most bytes of the contract texts, the most acceptance checks, the most
+/// estimated lines, and the members of an `amend` that have it judged.
+const BUDGET_BYTES: usize = 6000;
+const BUDGET_CHECKS: usize = 6;
+const BUDGET_LINES: u64 = 600;
+const BUDGET_MEMBERS: [&str; 6] = [
+    "objective",
+    "use",
+    "interface",
+    "invariants",
+    "acceptance",
+    "estimate_lines",
+];
 /// The bounds of `wave` (R41).
 const WAVES: std::ops::RangeInclusive<u64> = 1..=99;
 /// Runs the command after the output file with both outputs into that file and standard input from
@@ -1271,6 +1284,38 @@ fn page_size(call: &work::Call, op: &str, p: &Value) -> Result<(), Failure> {
         false => Ok(()),
     }
 }
+/// The page budget (R64): `page_over_budget` (field `page`) when the bytes of `objective`, `use`, `interface`,
+/// `invariants` and the acceptance checks' text together pass `BUDGET_BYTES`, the checks pass `BUDGET_CHECKS`
+/// or `estimate_lines` passes `BUDGET_LINES`; `detail` names each limit passed, in that order, with its value.
+fn page_over_budget(page: &Value) -> Result<(), Failure> {
+    let text = |v: &Value| v.as_str().map_or(0, str::len);
+    let checks = page["acceptance"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let bytes = ["objective", "use", "interface", "invariants"]
+        .iter()
+        .map(|k| text(&page[*k]))
+        .chain(checks.iter().map(|c| text(&c["check"])))
+        .sum::<usize>();
+    let lines = page["estimate_lines"].as_u64().unwrap_or(0);
+    let mut passed = vec![];
+    if bytes > BUDGET_BYTES {
+        passed.push(json!({"name": "contract_bytes", "limit": BUDGET_BYTES, "value": bytes}));
+    }
+    if checks.len() > BUDGET_CHECKS {
+        passed.push(
+            json!({"name": "acceptance_checks", "limit": BUDGET_CHECKS, "value": checks.len()}),
+        );
+    }
+    if lines > BUDGET_LINES {
+        passed.push(json!({"name": "estimate_lines", "limit": BUDGET_LINES, "value": lines}));
+    }
+    match passed.is_empty() {
+        true => Ok(()),
+        false => Err(fail("page_over_budget", "page", json!({"passed": passed}))),
+    }
+}
 /// The engine gives the role of `ONT_ROLE` to a request that carries none (R4).
 pub(crate) fn lead_in_environment(s: &impl System) -> bool {
     s.environment()
@@ -1361,6 +1406,9 @@ fn write(
         _ => {}
     }
     page_size(&call, op, &p)?;
+    if op == "add" {
+        page_over_budget(&p)?;
+    }
     // The digest of the unit's block of the plan, added after the size is measured (R52).
     if op == "add" {
         p["plan_digest"] = json!(render::plan_digest(key, &p));
@@ -1402,6 +1450,11 @@ fn write(
             }
             p["page_digest"] = json!(render::page_digest(key, &page));
             page_size(&call, op, &p)?;
+            // The budget only when the request gives a member of it: a unit stored over it before R64 keeps
+            // its bookkeeping amendments.
+            if BUDGET_MEMBERS.iter().any(|k| r.get(k).is_some()) {
+                page_over_budget(&page)?;
+            }
             // The structure of the block as the amendment leaves it, when the request gives a member of it
             // with another value than the stored one; else the stored digest itself, or none, and a unit
             // without one keeps the rule without one (R52).

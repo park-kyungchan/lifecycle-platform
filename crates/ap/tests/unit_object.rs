@@ -1212,7 +1212,7 @@ fn r7_texts_within_their_bounds_and_the_shapes_of_the_other_members() {
     assert!(f.calls.is_empty());
     let all = with(
         added("u-one"),
-        json!({"objective": "o".repeat(2000), "estimate_lines": 0, "interface": "i".repeat(20_000)}),
+        json!({"objective": "o".repeat(2000), "estimate_lines": 0, "interface": "i".repeat(3000)}),
     );
     yes(&mut f, &["add"], all);
     assert_eq!(
@@ -1238,8 +1238,171 @@ fn r8_the_whole_action_request_at_most_60000_bytes() {
     );
     assert!(e.detail["bytes"].as_u64().unwrap() > 60_000 && e.detail["limit"] == 60_000);
     assert!(f.calls.is_empty());
-    let fits = with(big, json!({"read_first": ["r"]}));
+    let fits = with(
+        big,
+        json!({"read_first": ["r"], "interface": "\"".repeat(2900), "invariants": "\"".repeat(2900)}),
+    );
     yes(&mut f, &["add"], fits);
+}
+
+// spec: specs/ap/unit.md#R64
+#[test]
+fn page_over_budget_refuses_add_and_amend_past_each_limit() {
+    let mut f = F::new();
+    let passed = |e: &Refusal| {
+        assert_eq!(
+            (e.code.as_str(), e.field.as_str()),
+            ("page_over_budget", "page")
+        );
+        e.detail["passed"].clone()
+    };
+    let bytes = |name: &str, value: usize| json!([{"name": name, "limit": 6000, "value": value}]);
+    // (i) The contract texts of `added`: the interface pads them to the budget.
+    let base = added("u-one");
+    let own = ["objective", "use"].map(|k| base[k].as_str().unwrap().len());
+    let own = own.iter().sum::<usize>() + base["acceptance"][0]["check"].as_str().unwrap().len();
+    let rest = 6000 - own;
+    let req = |key: &str, members: Value| {
+        with(
+            with(added(key), json!({"interface": "i".repeat(rest)})),
+            members,
+        )
+    };
+    yes(&mut f, &["add"], req("u-one", json!({})));
+    assert_eq!(f.unit("u-one")["interface"].as_str().unwrap().len(), rest);
+    f.calls.clear();
+    let over = with(added("u-two"), json!({"interface": "i".repeat(rest + 1)}));
+    assert_eq!(
+        passed(&no(&mut f, &["add"], over)),
+        bytes("contract_bytes", 6001)
+    );
+    assert!(f.calls.is_empty());
+    // A character counts its UTF-8 bytes.
+    let accent = format!("é{}", "i".repeat(rest - 1));
+    let e = no(
+        &mut f,
+        &["add"],
+        with(added("u-two"), json!({"interface": accent})),
+    );
+    assert_eq!(passed(&e), bytes("contract_bytes", 6001));
+    let accent = format!("é{}", "i".repeat(rest - 2));
+    yes(
+        &mut f,
+        &["add"],
+        with(added("u-two"), json!({"interface": accent})),
+    );
+    // `use`, `invariants` and a check's text count.
+    let longer_use = format!("{USE}.");
+    let checks = json!([{"check": "test -f list.txt;", "kind": "fails_on_base"}]);
+    for (k, v) in [
+        ("use", json!(longer_use)),
+        ("invariants", json!("v")),
+        ("acceptance", checks),
+    ] {
+        let e = no(&mut f, &["add"], req("u-three", json!({k: v})));
+        assert_eq!(passed(&e), bytes("contract_bytes", 6001), "{k}");
+    }
+    // `not_built`, `notes` and `verifier_questions` do not.
+    let others = json!({"not_built": "n".repeat(1500), "notes": "m".repeat(3000),
+        "verifier_questions": "q".repeat(4000)});
+    yes(&mut f, &["add"], req("u-three", others));
+    // (ii) The checks and the estimated lines.
+    let many = |n: usize| {
+        json!(
+            (0..n)
+                .map(|i| json!({"check": format!("test -f {i}"), "kind": "invariant"}))
+                .collect::<Vec<_>>()
+        )
+    };
+    let e = no(
+        &mut f,
+        &["add"],
+        with(added("u-four"), json!({"acceptance": many(7)})),
+    );
+    assert_eq!(
+        passed(&e),
+        json!([{"name": "acceptance_checks", "limit": 6, "value": 7}])
+    );
+    yes(
+        &mut f,
+        &["add"],
+        with(added("u-four"), json!({"acceptance": many(6)})),
+    );
+    let e = no(
+        &mut f,
+        &["add"],
+        with(added("u-five"), json!({"estimate_lines": 601})),
+    );
+    assert_eq!(
+        passed(&e),
+        json!([{"name": "estimate_lines", "limit": 600, "value": 601}])
+    );
+    yes(
+        &mut f,
+        &["add"],
+        with(added("u-five"), json!({"estimate_lines": 600})),
+    );
+    let all = with(
+        added("u-six"),
+        json!({"interface": "i".repeat(6000), "acceptance": many(7), "estimate_lines": 601}),
+    );
+    let names: Vec<_> = passed(&no(&mut f, &["add"], all))
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].clone())
+        .collect();
+    assert_eq!(
+        names,
+        ["contract_bytes", "acceptance_checks", "estimate_lines"]
+    );
+    // (iii) An amendment is judged on the stored texts with the request's members in place.
+    yes(&mut f, &["add"], added("u-seven"));
+    let stored = f.unit("u-seven").clone();
+    let amend =
+        |rid: &str, members: Value| with(with(writer(rid), json!({"unit": "u-seven"})), members);
+    let e = no(
+        &mut f,
+        &["amend"],
+        amend("m1", json!({"interface": "i".repeat(rest + 1)})),
+    );
+    assert_eq!(passed(&e), bytes("contract_bytes", 6001));
+    let e = no(
+        &mut f,
+        &["amend"],
+        amend("m2", json!({"estimate_lines": 601})),
+    );
+    assert_eq!(
+        passed(&e),
+        json!([{"name": "estimate_lines", "limit": 600, "value": 601}])
+    );
+    assert_eq!(f.unit("u-seven"), &stored, "unchanged");
+    yes(
+        &mut f,
+        &["amend"],
+        amend("m3", json!({"interface": "A small interface."})),
+    );
+    // (iv) A unit stored over the budget before it: an amendment that gives none of its members passes.
+    f.modify("unit", "u-one", json!({"interface": "x".repeat(8000)}));
+    let over =
+        |rid: &str, members: Value| with(with(writer(rid), json!({"unit": "u-one"})), members);
+    yes(&mut f, &["amend"], over("b1", json!({"notes": "More."})));
+    yes(
+        &mut f,
+        &["amend"],
+        over("b2", json!({"depends_on": ["u-two"]})),
+    );
+    let e = no(
+        &mut f,
+        &["amend"],
+        over("b3", json!({"estimate_lines": 10})),
+    );
+    assert_eq!(passed(&e)[0]["name"], "contract_bytes");
+    yes(
+        &mut f,
+        &["amend"],
+        over("b4", json!({"interface": "y".repeat(100)})),
+    );
 }
 
 // spec: specs/ap/unit.md#R9
