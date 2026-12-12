@@ -2047,19 +2047,24 @@ mod tests {
             effort: "high".into(),
             accounts: vec!["/claude-a".into()],
         };
-        let look = |snapshot: &Value, avoid: &Avoid<'_>, requested: &SelectedRoute| {
-            let admitted = avoid
-                .family
-                .is_some_and(|f| others_short(&policy, snapshot, f));
-            select_route(&policy, &cfg, snapshot, "reviewer", requested, None, |c| {
-                avoids(avoid, admitted, c)
-            })
-        };
-        let moved = look(&snapshot, &judged, &opus);
+        let look =
+            |policy: &Value, snapshot: &Value, avoid: &Avoid<'_>, requested: &SelectedRoute| {
+                let cfg = config(policy).unwrap().unwrap();
+                let admitted = avoid
+                    .family
+                    .is_some_and(|f| others_short(policy, snapshot, f));
+                select_route(policy, &cfg, snapshot, "reviewer", requested, None, |c| {
+                    avoids(avoid, admitted, c)
+                })
+            };
+        let moved = look(&policy, &snapshot, &judged, &opus);
         assert_eq!(
             (moved.runtime.as_str(), moved.model.as_str()),
             ("codex", "gpt-6.2-sol")
         );
+        // The work can use a static AGY claude- route outside the tiers. Its family still bars
+        // the verifier's static opus route when every AGY candidate is Gemini.
+        assert!(look(&sample_quota_policy(), &snapshot, &judged, &opus) == moved);
         // With no runtime avoided, the family alone bars the Claude and the AGY claude- routes.
         let family_only = Avoid {
             runtimes: &[],
@@ -2071,14 +2076,14 @@ mod tests {
             effort: "high".into(),
             accounts: vec!["/agy-a".into(), "/agy-b".into()],
         };
-        let other = look(&snapshot, &family_only, &gemini);
+        let other = look(&policy, &snapshot, &family_only, &gemini);
         assert_eq!(
             (other.runtime.as_str(), other.model.as_str()),
             ("codex", "gpt-6.2-sol")
         );
         // Codex short too, every other family is short: the look is admitted and keeps its static route.
         let short = pooled_snapshot(3.5, 93.0, 5.0, 99.0);
-        assert_eq!(look(&short, &judged, &opus), opus);
+        assert_eq!(look(&policy, &short, &judged, &opus), opus);
         // Not admitted (Codex without accounts is not short) and no other family at the minimum: the static route
         // stays (the unit stops on it).
         let mut unmeasured = policy.clone();
@@ -2088,12 +2093,12 @@ mod tests {
             avoids(&judged, false, c)
         });
         assert_eq!(kept, opus);
-        // Without the family (a writer, an implementer), nothing but the runtimes is avoided.
+        // Writers and implementers pass no avoided runtimes or family.
         let writer = Avoid {
-            runtimes: &runtimes,
+            runtimes: &[],
             family: None,
         };
-        assert_eq!(look(&snapshot, &writer, &opus), opus);
+        assert_eq!(look(&policy, &snapshot, &writer, &opus), opus);
         // Live, on a runtime the look does not avoid: a Claude-run look judging Anthropic work, its static OpenAI
         // route short, does not move to Claude opus while another family is not short (Codex without accounts).
         let mut live = sample_quota_policy();
