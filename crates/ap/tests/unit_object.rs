@@ -2185,7 +2185,10 @@ fn r21_a_contract_unit_needs_an_accepting_review_of_this_very_page() {
     yes(
         &mut f,
         &["amend"],
-        with(writer("m"), json!({"unit": "u-one", "class": "contract"})),
+        with(
+            writer("m"),
+            json!({"unit": "u-one", "class": "contract", "kind": "schema"}),
+        ),
     );
     let digest = page_digest("u-one", f.unit("u-one"));
     let refused_with = |f: &mut F| {
@@ -4137,7 +4140,11 @@ fn r42_add_and_amend_store_the_digest_of_the_page_they_leave() {
 fn r44_a_stored_digest_that_is_not_the_page_s_refuses_ready_first() {
     let mut f = F::new();
     plain_unit(&mut f, "u-one", check("exit 1", "fails_on_base"));
-    f.edit("unit", "u-one", json!({"class": "contract"}));
+    f.edit(
+        "unit",
+        "u-one",
+        json!({"class": "contract", "kind": "schema"}),
+    );
     let digest = page_digest("u-one", f.unit("u-one"));
     f.page_review("p1", "u-one", &digest, true, "accept");
     // A stored digest another caller left: refused before any review is read, any fetch or check.
@@ -4444,7 +4451,7 @@ fn r46_a_contract_page_without_an_accepted_review_is_refused_before_any_read() {
         &mut f,
         &r,
         "rv",
-        json!({"class": "contract", "read_first": ["docs/missing.txt"], "specs": ["specs/w.md#R5"]}),
+        json!({"class": "contract", "kind": "schema", "read_first": ["docs/missing.txt"], "specs": ["specs/w.md#R5"]}),
     );
     f.calls.clear();
     let e = ready(&mut f, "rv").unwrap_err();
@@ -4746,7 +4753,7 @@ fn r49_kind_delivered_and_use_are_printed_outside_digest() {
     yes(&mut f, &["add"], added("u-dep"));
     yes(&mut f, &["add"], added("u-dep2"));
     let set = json!({"class": "contract", "depends_on": ["u-dep"], "kind": "rust",
-        "depends_delivered": ["u-dep", "u-dep2"]});
+        "depends_delivered": ["u-dep", "u-dep2"], "write_set": ["ci/widgets.sh"]});
     yes(&mut f, &["add"], with(added("u-one"), set));
     let head = format!(
         "# Unit u-one: contract, lane objective, no repository\nDepends on: u-dep\nKind: rust\n\
@@ -6316,4 +6323,66 @@ fn base_copy_with_origin_is_a_tree_ap_check_admits() {
         ("git_failed", "clone", &json!("cat-file"))
     );
     assert_eq!(r.shown(), before);
+}
+
+// spec: specs/ap/unit.md#R65
+#[test]
+fn class_above_tier_refuses_contract_with_no_high_reason() {
+    let t = Tmp::new();
+    let policy = t.at("policy.json");
+    let mut f = F::new();
+    stored(&mut f, "u-contract", "contract", json!(["docs/x.md"]));
+    for has_policy in [false, true] {
+        if has_policy {
+            std::fs::write(&policy, "{}").unwrap();
+            f.policy = Some(policy.clone());
+        }
+        f.calls.clear();
+        let e = ready(&mut f, "u-contract").unwrap_err();
+        assert_eq!(
+            (e.code.as_str(), e.field.as_str(), &e.after, &e.fields),
+            ("class_above_tier", "class", &None, &None)
+        );
+        assert_eq!(
+            e.detail,
+            json!({"checked":["kind","guarded","protected"],"needs":"class plain"})
+        );
+        assert_eq!(f.names(), ["get unit"]);
+    }
+    std::fs::write(&policy, "invalid").unwrap();
+    assert_eq!(
+        ready(&mut f, "u-contract").unwrap_err().code,
+        "policy_invalid"
+    );
+    f.edit("unit", "u-contract", json!({"kind":"schema"}));
+    assert_ne!(
+        ready(&mut f, "u-contract").unwrap_err().code,
+        "policy_invalid"
+    );
+    f.edit(
+        "unit",
+        "u-contract",
+        json!({"kind":"rust", "class":"effect"}),
+    );
+    assert_ne!(
+        ready(&mut f, "u-contract").unwrap_err().code,
+        "class_above_tier"
+    );
+    std::fs::write(
+        &policy,
+        json!({"units":{"approval":{"contract":"verifier","guarded":["src/**"],"sample":5}}})
+            .to_string(),
+    )
+    .unwrap();
+    for path in ["src/a.rs", "specs/x.md"] {
+        f.edit(
+            "unit",
+            "u-contract",
+            json!({"class":"contract", "write_set":[path]}),
+        );
+        assert_ne!(
+            ready(&mut f, "u-contract").unwrap_err().code,
+            "class_above_tier"
+        );
+    }
 }

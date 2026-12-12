@@ -363,6 +363,9 @@ impl F {
             "verifier": {"runtime": "claude", "model": "opus", "effort": "xhigh"},
             "estimate_lines": 40, "state": "draft", "writers": [], "rounds": 0,
             "added_at": now, "amended_at": now});
+        if class == "contract" {
+            u["kind"] = json!("schema");
+        }
         if repository {
             u["repository"] = json!("invented/widgets");
             u["branch"] = json!("ap/widgets-list");

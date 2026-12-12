@@ -6,7 +6,7 @@ use serde_json::Value;
 /// High-risk `kind` values (each a value of `unit_kind` of `ontology/work.schema.json`) that always
 /// classify as `RiskTier::High`.
 const HIGH_KINDS: [&str; 1] = ["schema"];
-/// Maximum `estimate_lines` for a non-`plain` docs/specs/tests change to classify as `RiskTier::Low`.
+/// Maximum `estimate_lines` for a docs/tests change to classify as `RiskTier::Low`.
 const LOW_LINES_MAX: u64 = 300;
 
 /// Risk tier of a unit for the lean pipeline.
@@ -55,7 +55,7 @@ fn matches_guarded(p: &str, g: &str) -> bool {
     g.contains('*') && !g.ends_with("/**") && crate::run::glob(g, p)
 }
 
-/// Whether a write-set entry is strictly docs, content, specs, README, or tests.
+/// Whether a write-set entry is strictly docs, README, or tests.
 fn is_low_risk_path(pattern: &str) -> bool {
     let base = pattern.strip_suffix("/**").unwrap_or(pattern);
     if base.is_empty() {
@@ -63,10 +63,6 @@ fn is_low_risk_path(pattern: &str) -> bool {
     }
     if base == "docs"
         || base.starts_with("docs/")
-        || base == "content"
-        || base.starts_with("content/")
-        || base == "specs"
-        || base.starts_with("specs/")
         || base == "README.md"
         || base.ends_with("/README.md")
     {
@@ -87,41 +83,45 @@ fn is_low_risk_path(pattern: &str) -> bool {
         || file.contains(".spec.")
 }
 
-/// Classify a unit into `RiskTier::Low`, `RiskTier::Medium`, or `RiskTier::High`.
-///
-/// Rules:
-/// - `High` if:
-///   - `unit["kind"]` is `"schema"`; OR
-///   - `unit["class"] == "effect"`; OR
-///   - ANY path in `unit["write_set"]` matches `guarded_patterns` (`units.approval.guarded`); OR
-///   - `write_set` is empty (or absent) on a `contract` unit.
-/// - `Low` if:
-///   - `unit["class"] == "plain"`; OR
-///   - `estimate_lines <= 300` AND `write_set` is non-empty AND all `write_set` paths are under
-///     `docs/`, `content/`, `specs/`, `README.md`, or tests (with zero guarded matches).
-/// - `Medium` otherwise (standard non-guarded code changes).
+/// The distinct reasons a unit is High, in contract order.
+pub fn high_reasons(unit: &Value, guarded: &[String]) -> Vec<&'static str> {
+    let mut reasons = Vec::new();
+    let patterns: Vec<&str> = unit["write_set"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if HIGH_KINDS.contains(&unit["kind"].as_str().unwrap_or_default()) {
+        reasons.push("kind");
+    }
+    if unit["class"] == "effect" {
+        reasons.push("class_effect");
+    }
+    if patterns
+        .iter()
+        .any(|p| guarded.iter().any(|g| matches_guarded(p, g)))
+    {
+        reasons.push("guarded");
+    }
+    if patterns.iter().any(|p| super::object::only_protected(p)) {
+        reasons.push("protected");
+    }
+    reasons
+}
+
+/// Classify a unit into its risk tier.
 pub fn classify(unit: &Value, guarded_patterns: &[String]) -> RiskTier {
-    let kind = unit["kind"].as_str().unwrap_or_default();
-    let class = unit["class"].as_str().unwrap_or_default();
     let write_set: Vec<&str> = unit["write_set"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
         .collect();
-
-    if HIGH_KINDS.contains(&kind)
-        || class == "effect"
-        || (class == "contract" && write_set.is_empty())
-        || write_set
-            .iter()
-            .any(|p| guarded_patterns.iter().any(|g| matches_guarded(p, g)))
+    if !high_reasons(unit, guarded_patterns).is_empty()
+        || (unit["class"] == "contract" && write_set.is_empty())
     {
         return RiskTier::High;
-    }
-
-    if class == "plain" {
-        return RiskTier::Low;
     }
 
     let small_estimate = unit["estimate_lines"]
@@ -246,39 +246,43 @@ mod tests {
             assert_eq!(classify(&u, &guarded), RiskTier::High, "{path}");
         }
         let u = json!({"class": "contract", "kind": "rust", "write_set": ["specs/ap/measure.md"], "estimate_lines": 10});
-        assert_eq!(classify(&u, &guarded), RiskTier::Low);
+        assert_eq!(classify(&u, &guarded), RiskTier::High);
     }
 
     #[test]
     fn low_risk_for_plain_and_small_docs_specs_content_readme_or_tests() {
         let guarded = vec!["ontology/**".to_owned()];
 
-        // Plain class with non-guarded paths -> Low regardless of estimate.
+        // Plain class alone does not make a code change Low.
         let plain = json!({"class": "plain", "write_set": ["crates/ap/src/work.rs"], "estimate_lines": 600});
-        assert_eq!(classify(&plain, &guarded), RiskTier::Low);
-        assert_eq!(classify(&plain, &guarded).as_str(), "low");
+        assert_eq!(classify(&plain, &guarded), RiskTier::Medium);
+        assert_eq!(classify(&plain, &guarded).as_str(), "medium");
 
-        // Contract unit <= 300 lines touching only docs/, content/, specs/, README.md, tests/.
+        // A small unit touching docs, README and tests is Low.
         let docs_only = json!({
             "class": "contract",
             "estimate_lines": 300,
             "write_set": [
                 "docs/guide.md",
-                "content/AGENTS.md",
-                "specs/ap/measure.md",
                 "README.md",
                 "crates/ap/README.md",
-                "crates/ap/tests/measure.rs",
-                "ci/test_readout.py"
+                "crates/ap/tests/measure.rs"
             ]
         });
         assert_eq!(classify(&docs_only, &guarded), RiskTier::Low);
+        assert_eq!(
+            classify(
+                &json!({"write_set": ["ci/test_readout.py"], "estimate_lines": 1}),
+                &[]
+            ),
+            RiskTier::High
+        );
 
-        // Subtree globs under docs/specs/tests with <= 300 lines -> Low.
+        // Subtree globs under docs/tests with <= 300 lines -> Low.
         let subtree_low = json!({
             "class": "contract",
             "estimate_lines": 120,
-            "write_set": ["docs/**", "specs/**", "tests/**"]
+            "write_set": ["docs/**", "tests/**"]
         });
         assert_eq!(classify(&subtree_low, &guarded), RiskTier::Low);
 
@@ -298,8 +302,40 @@ mod tests {
         assert_eq!(classify(&no_est_docs, &guarded), RiskTier::Medium);
 
         // Docs path that matches a guarded pattern -> High (guarded wins over Low!).
-        let guarded_specs = vec!["specs/ap/**".to_owned()];
+        let guarded_specs = vec!["docs/**".to_owned()];
         assert_eq!(classify(&docs_only, &guarded_specs), RiskTier::High);
+    }
+
+    // spec: specs/ap/unit.md#R65
+    #[test]
+    fn high_for_a_pattern_that_can_only_match_protected_paths() {
+        let unit = json!({"class":"contract", "write_set":["specs/**"]});
+        assert_eq!(high_reasons(&unit, &[]), vec!["protected"]);
+        assert_eq!(classify(&unit, &[]), RiskTier::High);
+        let all = json!({"kind":"schema", "class":"effect", "write_set":["specs/**"]});
+        assert_eq!(
+            high_reasons(&all, &["specs/**".into()]),
+            vec!["kind", "class_effect", "guarded", "protected"]
+        );
+    }
+
+    // spec: specs/ap/unit.md#R65
+    #[test]
+    fn plain_alone_is_not_low() {
+        assert_eq!(
+            classify(
+                &json!({"class":"plain", "write_set":["src/a.rs"], "estimate_lines":1}),
+                &[]
+            ),
+            RiskTier::Medium
+        );
+        assert_eq!(
+            classify(
+                &json!({"class":"plain", "write_set":["docs/a.md"], "estimate_lines":1}),
+                &[]
+            ),
+            RiskTier::Low
+        );
     }
 
     #[test]

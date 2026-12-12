@@ -463,7 +463,7 @@ fn write_set_form(patterns: &[&str]) -> Result<(), Failure> {
 }
 /// Whether a pattern of the grammar can only match protected paths (R39): an exact path that R36
 /// protects, or a directory that is, or lies under, a protected tree.
-fn only_protected(pattern: &str) -> bool {
+pub(super) fn only_protected(pattern: &str) -> bool {
     let p = write_set_pattern(pattern);
     p.grammar
         && match p.reading {
@@ -534,14 +534,14 @@ fn plain_writes_guarded(
         ("guarded", json!(met)),
     ))
 }
-/// R38, R39 and then R61 on the stored page of `u`, as `ready` and the look at a page judge it; only a
-/// unit of class `plain` reads the policy, once.
+/// R38, R39, R61 and R65 on the stored page, judged by ready and the look.
 pub(super) fn write_set_judged(s: &impl System, u: &Value) -> Result<(), Failure> {
     let stored = patterns(u.get("write_set"));
     let class = u["class"].as_str();
     write_set_form(&stored)?;
     plain_writes_protected(class, &stored)?;
-    if class != Some("plain") {
+    let reasons = super::risk::high_reasons(u, &[]);
+    if class != Some("plain") && (class != Some("contract") || !reasons.is_empty()) {
         return Ok(());
     }
     let approval = match crate::work::policy(s)? {
@@ -549,7 +549,18 @@ pub(super) fn write_set_judged(s: &impl System, u: &Value) -> Result<(), Failure
         None => None,
     };
     let guarded = approval.map(|a| a.guarded).unwrap_or_default();
-    plain_writes_guarded(class, &stored, &guarded)
+    plain_writes_guarded(class, &stored, &guarded)?;
+    if class == Some("contract")
+        && !stored.is_empty()
+        && super::risk::high_reasons(u, &guarded).is_empty()
+    {
+        return Err(fail(
+            "class_above_tier",
+            "class",
+            json!({"checked": ["kind", "guarded", "protected"], "needs": "class plain"}),
+        ));
+    }
+    Ok(())
 }
 /// The most failures R46's refusal lists.
 const CITATIONS_LISTED: usize = 50;
