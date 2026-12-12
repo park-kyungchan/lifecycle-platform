@@ -11240,7 +11240,8 @@ case $(cat "$here/mode" 2>/dev/null) in
   # worktree), `moved` (a commit there), `detach` (its HEAD detached where it was), `gitlink` (a
   # staged submodule entry there), `orphan` (HEAD a commit of no parent), `planted` (a branch and a
   # hook and a dangling symbolic ref in the PC's repository), `late` (the PC's clock past the look's
-  # bound), `todir` (the file `d` becomes a directory), `tofile` (the directory `e` becomes a file).
+  # bound), `todir` (the file `d` becomes a directory), `tofile` (the directory `e` becomes a file),
+  # `linkdir` (the link `s` becomes a directory), `bytedir` (the file `f\377` becomes a directory).
   commit) init
     repo=$(echo @T@/pcwork/repos/*) tree=$(echo @T@/pcwork/trees/*)
     pg() { git --git-dir="$repo" --work-tree="$tree" "$@"; }
@@ -11259,6 +11260,9 @@ case $(cat "$here/mode" 2>/dev/null) in
         mkdir -p "$repo/hooks" && printf '#!/bin/sh\n' > "$repo/hooks/post-commit" ;;
       todir) pg rm -q d && mkdir "$tree/d" && echo x > "$tree/d/x" && pg add -f d/x && pg commit -q -m todir ;;
       tofile) pg rm -q -r e && echo e > "$tree/e" && pg add -f e && pg commit -q -m tofile ;;
+      linkdir) pg rm -q s && mkdir "$tree/s" && echo sx > "$tree/s/x" && pg add -f s/x && pg commit -q -m linkdir ;;
+      bytedir) n=$(printf 'f\377') && pg rm -q "$n" && mkdir "$tree/$n" && echo bx > "$tree/$n/x" &&
+        pg add -f "$n/x" && pg commit -q -m bytedir ;;
     esac; done
     pg rev-parse HEAD > "$here/pc-head"
     result 'done' ;;
@@ -16230,10 +16234,22 @@ fn pc_r83_a_file_becomes_a_directory_and_back_by_a_fast_forward() {
     std::fs::write(f.t.join("cwd/d"), "file\n").unwrap();
     std::fs::create_dir_all(f.t.join("cwd/e")).unwrap();
     std::fs::write(f.t.join("cwd/e/y"), "inside\n").unwrap();
-    git_in(&cwd, &["add", "d", "e/y"]);
-    git_in(&cwd, &["commit", "-q", "-m", "d and e"]);
+    // A tracked link `s` to a directory that holds `x` already, and a file whose name is not UTF-8.
+    std::fs::create_dir_all(f.t.join("cwd/tgt")).unwrap();
+    std::fs::write(f.t.join("cwd/tgt/x"), "target\n").unwrap();
+    std::os::unix::fs::symlink("tgt", f.t.join("cwd/s")).unwrap();
+    let byte = {
+        use std::os::unix::ffi::OsStrExt;
+        f.t.join("cwd").join(std::ffi::OsStr::from_bytes(b"f\xff"))
+    };
+    std::fs::write(&byte, "bytes\n").unwrap();
+    git_in(&cwd, &["add", "-A"]);
+    git_in(
+        &cwd,
+        &["commit", "-q", "-m", "d, e, s, tgt and a byte name"],
+    );
     f.pc_mode("commit");
-    std::fs::write(f.t.join("pcbin/after"), "todir tofile").unwrap();
+    std::fs::write(f.t.join("pcbin/after"), "todir tofile linkdir bytedir").unwrap();
     let (v, status) = f.run(&pc_author(&f, "implementer", "x.md")).unwrap();
     assert_eq!(status, 0, "{v}");
     let head = pc_head(&f);
@@ -16245,6 +16261,21 @@ fn pc_r83_a_file_becomes_a_directory_and_back_by_a_fast_forward() {
     assert_eq!(git_in(&cwd, &["rev-parse", "refs/heads/main"]), head);
     assert_eq!(std::fs::read_to_string(f.t.join("cwd/d/x")).unwrap(), "x\n");
     assert_eq!(std::fs::read_to_string(f.t.join("cwd/e")).unwrap(), "e\n");
+    // The link became a directory of its own; the directory it named kept its file.
+    assert!(
+        std::fs::symlink_metadata(f.t.join("cwd/s"))
+            .unwrap()
+            .is_dir()
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.t.join("cwd/s/x")).unwrap(),
+        "sx\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.t.join("cwd/tgt/x")).unwrap(),
+        "target\n"
+    );
+    assert_eq!(std::fs::read_to_string(byte.join("x")).unwrap(), "bx\n");
     assert_eq!(
         git_in(&cwd, &["status", "--porcelain", "--untracked-files=all"]),
         ""

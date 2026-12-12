@@ -8,6 +8,7 @@ use crate::check::{self, Ctx, Pc, Stage, Stages, quote};
 use crate::host::{System, digest, new_session_id};
 use serde_json::{Value, json};
 use std::{
+    ffi::OsStr,
     fs::{self, File},
     io::Write,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
@@ -663,55 +664,65 @@ fn bundle(bytes: &[u8]) -> Option<(String, usize)> {
 }
 /// A `git` of the return here: its words, its standard input, its index; its output when it succeeded.
 type Git<'a> = dyn Fn(&[&str], Option<&Path>, Option<&Path>) -> Option<Vec<u8>> + 'a;
+/// The same `git`, whose words may be any bytes (a path of the worktree).
+type GitOs<'a> = dyn Fn(&[&OsStr], Option<&Path>, Option<&Path>) -> Option<Vec<u8>> + 'a;
 /// Whether the files of `to` can be placed over `from` in the worktree `cwd` without overwriting
-/// anything `from` does not track there (R83): for each path added since `from`, nothing at it but a
-/// directory of no untracked entry (a directory that becomes a file), and above it nothing but
-/// directories or files `from` tracks (a file that becomes a directory).
-fn room(git: &Git, cwd: &str, from: &str, to: &str) -> bool {
+/// anything `from` does not track there (R83): for each path added since `from`, its directories
+/// are read from the top, never through a link: below one that is absent, or below a file or link
+/// `from` tracks (one that becomes a directory), Git's view of the worktree holds nothing; an
+/// untracked file or link above it is refused; at the path itself lies nothing, or a directory of
+/// no untracked entry (a directory that becomes a file). Paths are bytes, UTF-8 or not.
+fn room(git: &GitOs, cwd: &str, from: &str, to: &str) -> bool {
     use std::os::unix::ffi::OsStrExt;
+    let os = OsStr::new;
     let words = [
-        "diff",
-        "--name-only",
-        "-z",
-        "--no-renames",
-        "--diff-filter=A",
-        from,
-        to,
+        os("diff"),
+        os("--name-only"),
+        os("-z"),
+        os("--no-renames"),
+        os("--diff-filter=A"),
+        os(from),
+        os(to),
     ];
     let (Some(added), Ok(root)) = (git(&words, None, None), fs::canonicalize(cwd)) else {
         return false;
     };
     let tracked = |a: &Path| {
-        a.to_str()
-            .and_then(|a| git(&["cat-file", "-e", &format!("{from}:{a}")], None, None))
-            .is_some()
+        let mut spec = std::ffi::OsString::from(format!("{from}:"));
+        spec.push(a.as_os_str());
+        git(&[os("cat-file"), os("-e"), &spec], None, None).is_some()
     };
     // Nothing Git does not track under the directory `a` (ignored entries included).
     let only_tracked = |a: &Path| {
-        a.to_str()
-            .and_then(|a| {
-                git(
-                    &["--literal-pathspecs", "ls-files", "--others", "-z", "--", a],
-                    None,
-                    None,
-                )
-            })
-            .is_some_and(|o| o.is_empty())
+        let words = [
+            os("--literal-pathspecs"),
+            os("ls-files"),
+            os("--others"),
+            os("-z"),
+            os("--"),
+            a.as_os_str(),
+        ];
+        git(&words, None, None).is_some_and(|o| o.is_empty())
     };
     added.split(|b| *b == 0).filter(|p| !p.is_empty()).all(|p| {
-        let p = Path::new(std::ffi::OsStr::from_bytes(p));
-        let here = match fs::symlink_metadata(root.join(p)) {
-            Err(_) => true,
-            Ok(m) => m.is_dir() && only_tracked(p),
-        };
-        here && p
+        let p = Path::new(OsStr::from_bytes(p));
+        let mut above: Vec<&Path> = p
             .ancestors()
             .skip(1)
             .filter(|a| !a.as_os_str().is_empty())
-            .all(|a| match fs::symlink_metadata(root.join(a)) {
-                Err(_) => true,
-                Ok(m) => m.is_dir() || tracked(a),
-            })
+            .collect();
+        above.reverse();
+        for a in above {
+            match fs::symlink_metadata(root.join(a)) {
+                Err(_) => return true,
+                Ok(m) if m.is_dir() => {}
+                Ok(_) => return tracked(a),
+            }
+        }
+        match fs::symlink_metadata(root.join(p)) {
+            Err(_) => true,
+            Ok(m) => m.is_dir() && only_tracked(p),
+        }
     })
 }
 /// The four steps of R83 here, to the first refusal: None when the commits were applied, else the
@@ -747,7 +758,7 @@ fn apply(
         return Some("fetch");
     };
     // Each `git` here: this process's fixed short list alone, no hook or fsmonitor program.
-    let git = |words: &[&str], input: Option<&Path>, index: Option<&Path>| -> Option<Vec<u8>> {
+    let run = |words: &[&OsStr], input: Option<&Path>, index: Option<&Path>| -> Option<Vec<u8>> {
         let mut c: Command = ctx.command("git");
         c.env_clear()
             .envs(clean.iter().map(|(k, v)| (k, v)))
@@ -767,6 +778,10 @@ fn apply(
         };
         let out = c.output().ok()?;
         out.status.success().then_some(out.stdout)
+    };
+    let git = |words: &[&str], input: Option<&Path>, index: Option<&Path>| {
+        let words: Vec<&OsStr> = words.iter().map(OsStr::new).collect();
+        run(&words, input, index)
     };
     // `HEAD` still names the launch's branch, and that branch is still the launch's head.
     let unmoved = |git: &Git| {
@@ -874,7 +889,7 @@ fn apply(
     }
     // No path the commit adds lies in the worktree, and no directory it needs is a file there: the
     // worktree is clean, so such a path is an ignored one, which nothing here overwrites.
-    if !room(&git, &q.cwd, &made.head, head) {
+    if !room(&run, &q.cwd, &made.head, head) {
         return Some("merge");
     }
     // The launch's branch alone moves, from its head to the fetched commit (a compare-and-swap
