@@ -224,7 +224,7 @@ impl AutomationRule {
     }
 }
 
-/// Default Automate rule for `check_host_switch` events emitted by `ap check` when placing a heavy
+/// Default Automate rule for `check_host_switch` events emitted by `ap check` when placing a
 /// call on `hosts.cloud` (`specs/ap/check.md` R4). Register via `ap orchestrate rule`.
 pub fn default_check_host_switch_rule() -> AutomationRule {
     AutomationRule {

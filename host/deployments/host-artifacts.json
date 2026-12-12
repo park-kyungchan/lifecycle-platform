@@ -52,5 +52,11 @@
     "destination": "deployments/cpu-ceiling/system.slice.d/10-ceiling.conf",
     "sha256": "2890c8a0e67e8ada7ca48a68a389fc617e05293cb14dcd68ba4d216b56acf681",
     "sanitization": "none; the repository's copy is the source, installed from the merged commit"
+  },
+  {
+    "source": "/usr/local/lib/agent-platform/pc-stage-install-tools.sh",
+    "destination": "deployments/pc-stage-account/install-tools.sh",
+    "sha256": "35a82236b926fc3f1a2efeaf6fee5029969e5b6b1b162ff0131e451df8a572f9",
+    "sanitization": "none"
   }
 ]
