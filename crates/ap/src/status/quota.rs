@@ -2010,15 +2010,9 @@ mod tests {
         assert_eq!(kept, claude);
         // Its own pool short, it is passed over for the Gemini route, whose pool has quota.
         let spent = pooled_snapshot(80.0, 4.0, 0.0, 5.0);
-        let replaced = select_route(
-            &policy,
-            &cfg,
-            &spent,
-            "implementer",
-            &claude,
-            None,
-            |_| false,
-        );
+        let replaced = select_route(&policy, &cfg, &spent, "implementer", &claude, None, |_| {
+            false
+        });
         assert_eq!(
             (replaced.runtime.as_str(), replaced.model.as_str()),
             ("agy", "gemini-4-neon-high")
@@ -2057,15 +2051,9 @@ mod tests {
             let admitted = avoid
                 .family
                 .is_some_and(|f| others_short(&policy, snapshot, f));
-            select_route(
-                &policy,
-                &cfg,
-                snapshot,
-                "reviewer",
-                requested,
-                None,
-                |c| avoids(avoid, admitted, c),
-            )
+            select_route(&policy, &cfg, snapshot, "reviewer", requested, None, |c| {
+                avoids(avoid, admitted, c)
+            })
         };
         let moved = look(&snapshot, &judged, &opus);
         assert_eq!(
@@ -2096,15 +2084,9 @@ mod tests {
         let mut unmeasured = policy.clone();
         unmeasured["accounts"] = json!({"agy": ["/agy-a", "/agy-b"], "claude": ["/claude-a"]});
         assert!(!others_short(&unmeasured, &short, "anthropic"));
-        let kept = select_route(
-            &unmeasured,
-            &cfg,
-            &short,
-            "reviewer",
-            &opus,
-            None,
-            |c| avoids(&judged, false, c),
-        );
+        let kept = select_route(&unmeasured, &cfg, &short, "reviewer", &opus, None, |c| {
+            avoids(&judged, false, c)
+        });
         assert_eq!(kept, opus);
         // Without the family (a writer, an implementer), nothing but the runtimes is avoided.
         let writer = Avoid {
