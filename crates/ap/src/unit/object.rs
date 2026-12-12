@@ -486,6 +486,21 @@ fn plain_writes_protected(class: Option<&str>, patterns: &[&str]) -> Result<(), 
         )),
     }
 }
+/// R66: a unit of class `plain` whose kind is in `HIGH_KINDS` is refused; no other unit is.
+fn plain_of_high_kind(class: Option<&str>, kind: Option<&str>) -> Result<(), Failure> {
+    match (class, kind) {
+        (Some("plain"), Some(k))
+            if super::risk::high_reasons(&json!({"kind": k}), &[]).contains(&"kind") =>
+        {
+            Err(fail(
+                "plain_of_high_kind",
+                "class",
+                json!({"kind": k, "needs": "class contract, lane objective"}),
+            ))
+        }
+        _ => Ok(()),
+    }
+}
 /// Whether `x` lies strictly under the directory `d`: it begins with `d/` and has at least one byte more.
 fn strictly_under(x: &str, d: &str) -> bool {
     x.strip_prefix(d)
@@ -550,6 +565,7 @@ pub(super) fn write_set_judged(s: &impl System, u: &Value) -> Result<(), Failure
     };
     let guarded = approval.map(|a| a.guarded).unwrap_or_default();
     plain_writes_guarded(class, &stored, &guarded)?;
+    plain_of_high_kind(class, u["kind"].as_str())?;
     if class == Some("contract")
         && !stored.is_empty()
         && super::risk::high_reasons(u, &guarded).is_empty()
@@ -1432,6 +1448,7 @@ fn write(
     }
     if op == "add" {
         plain_writes_protected(p["class"].as_str(), &patterns(p.get("write_set")))?;
+        plain_of_high_kind(p["class"].as_str(), p["kind"].as_str())?;
     }
     // `amend`, `drop`, `defer`, `undefer`, `used` and `done` of a unit the store does not have:
     // the actions would answer another refusal.
@@ -1452,6 +1469,15 @@ fn write(
             let class = p.get("class").unwrap_or(&stored["class"]);
             let set = p.get("write_set").or(stored.get("write_set"));
             plain_writes_protected(class.as_str(), &patterns(set))?;
+        }
+        if op == "amend"
+            && ["class", "kind", "write_set"]
+                .iter()
+                .any(|k| r.get(k).is_some())
+        {
+            let class = p.get("class").unwrap_or(&stored["class"]);
+            let kind = p.get("kind").unwrap_or(&stored["kind"]);
+            plain_of_high_kind(class.as_str(), kind.as_str())?;
         }
         if op == "amend" {
             // The page as the amendment leaves it: the unit as read, the request's members in their places.
