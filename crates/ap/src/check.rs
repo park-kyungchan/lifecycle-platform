@@ -2593,8 +2593,9 @@ fn relay(io: &dyn Io, mut pipe: impl Read, nonce: &str) -> Option<(i32, Option<u
     filter.status.map(|s| (s, filter.min_wsl_available_mb))
 }
 
-/// The command on the PC (R6 to R11): Ok with its exit status and the lowest `MemAvailable` of the
-/// PC's Linux while it ran (None where no command ran), Err when that status never came back.
+/// The command on the PC (R6 to R11): Ok with its exit status, the lowest `MemAvailable` of the
+/// PC's Linux while it ran (None where no command ran) and what the PC's standard output named
+/// skipped (R27), Err when that status never came back.
 fn on_pc(
     ctx: &Ctx,
     pc: &Pc,
@@ -2603,7 +2604,7 @@ fn on_pc(
     key: &str,
     pc_head: Option<&str>,
     deadline: Instant,
-) -> Result<(i32, Option<u64>), ()> {
+) -> Result<(i32, Option<u64>, Named), ()> {
     let say = |text: &str| ctx.say(text);
     let nonce = new_session_id(&Host).map_err(|_| say("check: pc: no nonce"))?;
     let stage = ctx.temp_dir().join(format!("ap-check.{nonce}"));
@@ -2656,29 +2657,132 @@ fn on_pc(
         let io = ctx.io.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
+            let mut skipped = SkippedLine::default();
             loop {
                 match pipe.read(&mut buf) {
                     Ok(0) => break,
-                    Ok(n) => io.out(&buf[..n]),
+                    Ok(n) => {
+                        io.out(&buf[..n]);
+                        skipped.feed(&buf[..n]);
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
+                    Err(_) => {
+                        skipped.broken = true;
+                        break;
+                    }
                 }
             }
-            let _ = out_tx.send(());
+            let _ = out_tx.send(skipped.finish());
         });
         out_rx
     });
     let ended = wait_until(ctx, &mut child, deadline + GRACE);
     let status = rx.recv_timeout(Duration::from_secs(5)).ok().flatten();
-    if let Some(out_rx) = relayed {
-        let _ = out_rx.recv_timeout(Duration::from_secs(5));
-    }
+    // A wait that times out, a channel that closes without a send, or no pipe: unread (R27).
+    let named = relayed
+        .and_then(|out_rx| out_rx.recv_timeout(Duration::from_secs(5)).ok())
+        .unwrap_or(Named::Unread);
     drop(stage);
     match (status, ended) {
-        (Some(s), _) => Ok(s),
+        (Some((s, low)), _) => Ok((s, low, named)),
         // Cut at the deadline's grace: the PC's own bound ends what is left there.
-        (None, None) => Ok((124, None)),
+        (None, None) => Ok((124, None, named)),
         (None, Some(_)) => Err(()),
+    }
+}
+/// What the PC's standard output named skipped (`specs/ap/check.md` R27): no `check: skipped ` line,
+/// the ids of the last such line, or a last such line that could not be read.
+#[derive(Debug, PartialEq)]
+enum Named {
+    None,
+    Ids(Vec<String>),
+    Unread,
+}
+/// The longest `check: skipped ` line `SkippedLine` buffers, in bytes.
+const SKIPPED_MAX: usize = 64 * 1024;
+const SKIPPED_HEAD: &[u8] = b"check: skipped ";
+/// The reading of the last line of the PC's standard output that begins `check: skipped `, fed the
+/// chunks as they come: a line split across chunks is joined, a line of other output is not kept,
+/// and a line that begins so but is over `SKIPPED_MAX` reads as unread.
+#[derive(Default)]
+struct SkippedLine {
+    line: Vec<u8>,
+    /// The line being read is not a skipped line, or is one over the bound: nothing is kept of it.
+    state: LineState,
+    reading: Option<Named>,
+    /// A read of the pipe failed.
+    broken: bool,
+}
+#[derive(Default, PartialEq)]
+enum LineState {
+    #[default]
+    Keeping,
+    Other,
+    Over,
+}
+impl SkippedLine {
+    fn feed(&mut self, mut chunk: &[u8]) {
+        while !chunk.is_empty() {
+            let end = chunk.iter().position(|b| *b == b'\n');
+            let part = &chunk[..end.unwrap_or(chunk.len())];
+            chunk = &chunk[end.map_or(chunk.len(), |i| i + 1)..];
+            self.part(part);
+            if end.is_some() {
+                self.end_line();
+            }
+        }
+    }
+    fn part(&mut self, part: &[u8]) {
+        if self.state != LineState::Keeping {
+            return;
+        }
+        let take = part.len().min(SKIPPED_MAX - self.line.len());
+        self.line.extend_from_slice(&part[..take]);
+        let n = self.line.len().min(SKIPPED_HEAD.len());
+        if self.line[..n] != SKIPPED_HEAD[..n] {
+            self.state = LineState::Other;
+            self.line.clear();
+        } else if take < part.len() {
+            // Over the bound, and the line began as a skipped line does.
+            self.state = LineState::Over;
+            self.line.clear();
+        }
+    }
+    fn end_line(&mut self) {
+        match self.state {
+            LineState::Over => self.reading = Some(Named::Unread),
+            LineState::Keeping if self.line.starts_with(SKIPPED_HEAD) => {
+                self.reading = Some(skipped_ids(&self.line[SKIPPED_HEAD.len()..]));
+            }
+            _ => {}
+        }
+        self.line.clear();
+        self.state = LineState::Keeping;
+    }
+    fn finish(mut self) -> Named {
+        self.end_line();
+        if self.broken {
+            return Named::Unread;
+        }
+        self.reading.unwrap_or(Named::None)
+    }
+}
+/// The ids of a skipped line after its head: every word separated by one space of the form of an id
+/// (R23), else unread.
+fn skipped_ids(rest: &[u8]) -> Named {
+    let words = std::str::from_utf8(rest).ok().map(|text| {
+        text.split(' ')
+            .map(|w| {
+                let ok = !w.is_empty()
+                    && w.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+                ok.then(|| w.to_owned())
+            })
+            .collect::<Option<Vec<String>>>()
+    });
+    match words.flatten() {
+        Some(ids) => Named::Ids(ids),
+        None => Named::Unread,
     }
 }
 
@@ -2823,7 +2927,41 @@ pub(crate) enum Ended {
 enum Skips {
     No,
     Here,
-    Owed(Vec<Owed>),
+    /// The met rows, and the ids among them whose guard holds (the changed paths meet `check`,
+    /// `ci/skips.json`, `ci/skips.py` or the id's file in either table, or a changed line names
+    /// `CHECK_SKIPS`).
+    Owed(Vec<Owed>, Vec<String>),
+}
+/// The `how` line and the `file` of a row of `ci/skips.json` (R23).
+#[derive(Clone)]
+struct Meta {
+    how: String,
+    file: String,
+}
+/// The `file` of the row of `id` in a table.
+fn file_of<'a>(table: &'a [(SkipRow, Meta)], id: &str) -> Option<&'a str> {
+    (table.iter())
+        .find(|((i, _, _), _)| i == id)
+        .map(|(_, m)| m.file.as_str())
+}
+/// The files whose change guards every row (R27): the check and what declares and reads its skips.
+const SELF_TOUCH: [&str; 3] = ["check", "ci/skips.json", "ci/skips.py"];
+/// The met rows a green `./check` or `./check all` on the PC leaves owed (R27): an id stays when the
+/// reading is unread, names it, or its guard holds; an entry keeps its `how` and its kept ids in
+/// order, and one with none is dropped.
+fn owed_after_pc(rows: Vec<Owed>, guarded: &[String], named: &Named) -> Vec<Owed> {
+    rows.into_iter()
+        .filter_map(|o| {
+            let ids: Vec<String> = (o.ids.into_iter())
+                .filter(|id| match named {
+                    Named::Unread => true,
+                    Named::Ids(ids) => ids.contains(id) || guarded.contains(id),
+                    Named::None => guarded.contains(id),
+                })
+                .collect();
+            (!ids.is_empty()).then_some(Owed { ids, how: o.how })
+        })
+        .collect()
 }
 /// One `how` line a green whole check on the PC leaves owed (R27): the ids of the met `vps` rows
 /// whose `how` is this text, in the order of R27.
@@ -2909,7 +3047,7 @@ pub(crate) fn for_door(
                 head.as_deref(),
                 deadline,
             ) {
-                Ok((exit, low)) => {
+                Ok((exit, low, named)) => {
                     if served() {
                         let seconds = (arrival.elapsed().as_millis() as f64) / 1000.0;
                         let (host, reason) = ("pc", None);
@@ -2929,9 +3067,24 @@ pub(crate) fn for_door(
                             Some(door),
                         );
                     }
-                    // A green whole check that skipped a met `vps` row owes its `how` (R27).
+                    // A green whole check that skipped a met `vps` row owes its `how` (R27); of
+                    // `./check` and `./check all`, only the rows the PC's check named skipped, left
+                    // unread, or whose guard holds.
                     match owed {
-                        Skips::Owed(rows) if exit == 0 => Ended::Owed("pc", rows),
+                        Skips::Owed(rows, guarded) if exit == 0 => {
+                            let rows = if matches!(call.command.len(), 1 | 2)
+                                && call.command.get(1).is_none_or(|w| w == "all")
+                            {
+                                owed_after_pc(rows, &guarded, &named)
+                            } else {
+                                rows
+                            };
+                            if rows.is_empty() {
+                                Ended::Exit("pc", exit)
+                            } else {
+                                Ended::Owed("pc", rows)
+                            }
+                        }
                         _ => Ended::Exit("pc", exit),
                     }
                 }
@@ -2950,7 +3103,7 @@ pub(crate) fn for_door(
             let cloud_pc = cloud.as_pc();
             ctx.say(&on_host_line("cloud", &probe));
             let ended = match on_pc(ctx, &cloud_pc, call, &tree, &key, head.as_deref(), deadline) {
-                Ok((exit, low)) => {
+                Ok((exit, low, _)) => {
                     if served() {
                         let seconds = (arrival.elapsed().as_millis() as f64) / 1000.0;
                         record(
@@ -2969,7 +3122,7 @@ pub(crate) fn for_door(
                         );
                     }
                     match owed {
-                        Skips::Owed(rows) if exit == 0 => Ended::Owed("cloud", rows),
+                        Skips::Owed(rows, _) if exit == 0 => Ended::Owed("cloud", rows),
                         _ => Ended::Exit("cloud", exit),
                     }
                 }
@@ -3029,7 +3182,7 @@ fn skip_reading(ctx: &Ctx, dir: &str) -> Skips {
         return Skips::No;
     }
     // The rows at the base, as `ap unit run` reads a commit's (`specs/ap/unit-run.md` R49).
-    let at_base: Option<Vec<(SkipRow, String)>> =
+    let at_base: Option<Vec<(SkipRow, Meta)>> =
         match git(ctx, dir, &["ls-tree", "-z", &origin, "--", SKIPS]) {
             None => None,
             Some(listed) if listed.is_empty() => Some(vec![]),
@@ -3048,15 +3201,42 @@ fn skip_reading(ctx: &Ctx, dir: &str) -> Skips {
     };
     let owed = met_rows(&at_base, &at_tree, &paths);
     if owed.is_empty() {
-        Skips::No
-    } else {
-        Skips::Owed(owed)
+        return Skips::No;
     }
+    // The trust guard: a line naming `CHECK_SKIPS` that a changed file adds or removes. A call that
+    // fails guards every id.
+    let naming = git(
+        ctx,
+        dir,
+        &[
+            "--no-optional-locks",
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "-G",
+            "CHECK_SKIPS",
+            &base,
+            "--",
+        ],
+    );
+    let by_line = naming.is_none_or(|n| !n.is_empty());
+    let guarded = (owed.iter().flat_map(|o| &o.ids))
+        .filter(|id| {
+            let files = [file_of(&at_tree, id), file_of(&at_base, id)];
+            by_line
+                || paths
+                    .iter()
+                    .any(|p| SELF_TOUCH.contains(p) || files.contains(&Some(*p)))
+        })
+        .cloned()
+        .collect();
+    Skips::Owed(owed, guarded)
 }
-/// The rows of a text of `ci/skips.json` with their `how` lines (R23): `skip_rows` of the text, each
-/// row paired with the `how` of the row of the same index of the same text; `None` when the text is
+/// The rows of a text of `ci/skips.json` with their `how` lines and `file` (R23): `skip_rows` of the
+/// text, each row paired with the `how` and `file` of the row of the same index of the same text; `None` when the text is
 /// not of the form or any row does not match.
-fn skip_table(text: &str) -> Option<Vec<(SkipRow, String)>> {
+fn skip_table(text: &str) -> Option<Vec<(SkipRow, Meta)>> {
     let rows = skip_rows(text)?;
     let table: Value = serde_json::from_str(text).ok()?;
     let listed = table.get("rows")?.as_array()?;
@@ -3068,7 +3248,12 @@ fn skip_table(text: &str) -> Option<Vec<(SkipRow, String)>> {
         .map(|(row, r)| {
             let id = r.get("id").and_then(Value::as_str)?;
             let how = r.get("how").and_then(Value::as_str)?;
-            (id == row.0).then(|| (row, how.to_owned()))
+            // `file` from the row's own value: `SkipRow` has none.
+            let file = r.get("file").and_then(Value::as_str)?;
+            (id == row.0).then(|| {
+                let (how, file) = (how.to_owned(), file.to_owned());
+                (row, Meta { how, file })
+            })
         })
         .collect()
 }
@@ -3077,7 +3262,7 @@ fn skip_table(text: &str) -> Option<Vec<(SkipRow, String)>> {
 /// path. Its `how` is the worktree's row's when that row is `vps`, else the base's. The order is the
 /// worktree's ids in its order, then the ids only the base has, in its order; rows whose `how` is the
 /// same text are one entry at the place of the first.
-fn met_rows(base: &[(SkipRow, String)], tree: &[(SkipRow, String)], paths: &[&str]) -> Vec<Owed> {
+fn met_rows(base: &[(SkipRow, Meta)], tree: &[(SkipRow, Meta)], paths: &[&str]) -> Vec<Owed> {
     let ids = (tree.iter()).map(|((id, _, _), _)| id).chain(
         (base.iter())
             .map(|((id, _, _), _)| id)
@@ -3086,9 +3271,8 @@ fn met_rows(base: &[(SkipRow, String)], tree: &[(SkipRow, String)], paths: &[&st
     let mut owed: Vec<Owed> = vec![];
     for id in ids {
         let of_id =
-            |table: &'_ [(SkipRow, String)]| (table.iter()).find(|((i, _, _), _)| i == id).cloned();
-        let rows: Vec<(SkipRow, String)> =
-            [of_id(tree), of_id(base)].into_iter().flatten().collect();
+            |table: &'_ [(SkipRow, Meta)]| (table.iter()).find(|((i, _, _), _)| i == id).cloned();
+        let rows: Vec<(SkipRow, Meta)> = [of_id(tree), of_id(base)].into_iter().flatten().collect();
         if !rows.iter().any(|((_, runs_on, _), _)| runs_on == "vps") {
             continue;
         }
@@ -3099,9 +3283,9 @@ fn met_rows(base: &[(SkipRow, String)], tree: &[(SkipRow, String)], paths: &[&st
             continue;
         }
         let how = match of_id(tree) {
-            Some(((_, runs_on, _), how)) if runs_on == "vps" => how,
+            Some(((_, runs_on, _), m)) if runs_on == "vps" => m.how,
             _ => match of_id(base) {
-                Some((_, how)) => how,
+                Some((_, m)) => m.how,
                 None => continue,
             },
         };
@@ -3120,7 +3304,7 @@ fn met_rows(base: &[(SkipRow, String)], tree: &[(SkipRow, String)], paths: &[&st
 /// without following a link and without blocking; none when either does not exist. `None` when `ci`
 /// is a link or not a directory, when the file is a link, a FIFO or any other file that is not a
 /// regular file, is larger than 1 MiB, or when its text is not of the form.
-fn worktree_skip_rows(dir: &Path) -> Option<Vec<(SkipRow, String)>> {
+fn worktree_skip_rows(dir: &Path) -> Option<Vec<(SkipRow, Meta)>> {
     use rustix::fs::{Mode, OFlags};
     use rustix::io::Errno;
     const MAX: u64 = 1 << 20;
@@ -3208,7 +3392,7 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
                         head.as_deref(),
                         deadline,
                     ) {
-                        Ok((exit, low)) => (Some(probe), low, ("pc", None, exit, None)),
+                        Ok((exit, low, _)) => (Some(probe), low, ("pc", None, exit, None)),
                         Err(()) => (Some(probe), None, local("pc_lost")),
                     }
                 }
@@ -3229,7 +3413,7 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
                             head.as_deref(),
                             deadline,
                         ) {
-                            Ok((exit, low)) => {
+                            Ok((exit, low, _)) => {
                                 (Some(probe), low, ("cloud", Some(pc_reason), exit, None))
                             }
                             Err(()) => (Some(probe), None, local("cloud_lost")),
@@ -3357,6 +3541,119 @@ fn on_host_line(host: &str, probe: &Probe) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: specs/ap/check.md#R27
+    #[test]
+    fn the_last_skipped_line_is_read_wherever_the_stream_splits_it() {
+        let ids = |w: &[&str]| Named::Ids(w.iter().map(|s| (*s).to_owned()).collect());
+        let read = |text: &[u8], cut: usize| {
+            let mut l = SkippedLine::default();
+            l.feed(&text[..cut]);
+            l.feed(&text[cut..]);
+            l.finish()
+        };
+        let cases: [(&[u8], Named); 9] = [
+            (b"one\ncheck: ok\n", Named::None),
+            (b"check: skipped a b-1\ncheck: ok\n", ids(&["a", "b-1"])),
+            // A later readable line replaces an earlier one, unread or not.
+            (b"check: skipped A\ncheck: skipped c\n", ids(&["c"])),
+            (b"check: skipped c\ncheck: skipped c  d\n", Named::Unread),
+            (
+                b"check: skipped c\ncheck: skipped d\ncheck: ok\n",
+                ids(&["d"]),
+            ),
+            // Not at the head of the line, or not with its space: not a skipped line.
+            (
+                b" check: skipped c\ncheck: skipped\nxcheck: skipped c\n",
+                Named::None,
+            ),
+            (b"check: skipped c d", ids(&["c", "d"])),
+            (b"check: skipped \n", Named::Unread),
+            (b"check: skipped c\r\n", Named::Unread),
+        ];
+        for (text, want) in cases {
+            for cut in 0..=text.len() {
+                assert_eq!(read(text, cut), want, "{text:?} cut at {cut}");
+            }
+        }
+    }
+
+    // spec: specs/ap/check.md#R27
+    #[test]
+    fn a_skipped_line_is_buffered_to_64_kib_and_other_long_lines_change_nothing() {
+        let line = |head: &str, n: usize| {
+            let mut v = head.as_bytes().to_vec();
+            v.resize(head.len() + n, b'a');
+            v.push(b'\n');
+            v
+        };
+        let run = |lines: &[Vec<u8>], by: usize| {
+            let mut l = SkippedLine::default();
+            for chunk in lines.concat().chunks(by) {
+                l.feed(chunk);
+            }
+            l.finish()
+        };
+        let head = "check: skipped ";
+        let at_bound = line(head, SKIPPED_MAX - head.len());
+        let over = line(head, SKIPPED_MAX - head.len() + 1);
+        let other = line("other ", 3 * SKIPPED_MAX);
+        let after = b"check: skipped z\n".to_vec();
+        for by in [1, 7, 8192, 100_000] {
+            assert!(
+                matches!(run(&[at_bound.clone()], by), Named::Ids(_)),
+                "{by}"
+            );
+            assert_eq!(run(&[over.clone()], by), Named::Unread, "{by}");
+            // A long line of other output changes nothing, before or after a readable line.
+            let want = Named::Ids(vec!["z".to_owned()]);
+            assert_eq!(run(&[other.clone(), after.clone()], by), want, "{by}");
+            assert_eq!(run(&[after.clone(), other.clone()], by), want, "{by}");
+            assert_eq!(run(&[other.clone()], by), Named::None, "{by}");
+            // A readable line replaces an unread one.
+            assert_eq!(run(&[over.clone(), after.clone()], by), want, "{by}");
+        }
+        let mut l = SkippedLine::default();
+        l.feed(&after);
+        l.broken = true;
+        assert_eq!(l.finish(), Named::Unread);
+    }
+
+    // spec: specs/ap/check.md#R27
+    #[test]
+    fn a_green_check_leaves_owed_only_what_it_names_or_guards() {
+        let owed = |a: &[&str], b: &[&str]| {
+            vec![
+                Owed {
+                    ids: a.iter().map(|s| (*s).to_owned()).collect(),
+                    how: "one".to_owned(),
+                },
+                Owed {
+                    ids: b.iter().map(|s| (*s).to_owned()).collect(),
+                    how: "two".to_owned(),
+                },
+            ]
+        };
+        let names = |w: &[&str]| Named::Ids(w.iter().map(|s| (*s).to_owned()).collect());
+        let guarded = ["c".to_owned()];
+        let rows = || owed(&["a", "b"], &["c"]);
+        assert_eq!(owed_after_pc(rows(), &guarded, &Named::Unread), rows());
+        assert_eq!(
+            owed_after_pc(rows(), &guarded, &Named::None),
+            vec![Owed {
+                ids: vec!["c".to_owned()],
+                how: "two".to_owned()
+            }]
+        );
+        assert_eq!(
+            owed_after_pc(rows(), &[], &names(&["b"])),
+            vec![Owed {
+                ids: vec!["b".to_owned()],
+                how: "one".to_owned()
+            }]
+        );
+        assert_eq!(owed_after_pc(rows(), &[], &Named::None), vec![]);
+    }
 
     // spec: specs/ap/check.md#R11
     #[test]
