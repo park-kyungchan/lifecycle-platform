@@ -8,7 +8,7 @@ use crate::host::{
 use crate::store;
 use serde_json::{Value, json};
 mod egress;
-mod pc;
+pub(crate) mod pc;
 use std::{
     ffi::OsString,
     fs::File,

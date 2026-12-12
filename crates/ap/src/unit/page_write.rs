@@ -892,10 +892,24 @@ fn call(
     let wd = home.join("work").join(n.to_string());
     let copied = match (&clone, &commit) {
         (Some(clone), Some(commit)) => {
-            object::copy(s, clone, &wd.to_string_lossy(), commit).map(|()| {
-                let mode = std::fs::Permissions::from_mode(0o700);
-                std::fs::set_permissions(&wd, mode).unwrap_or_default()
-            })
+            let dir = wd.to_string_lossy().into_owned();
+            // The copy gets the repository's GitHub origin as a page look's copy does, so the
+            // check of a worktree on the PC admits it (R15).
+            object::copy(s, clone, &dir, commit)
+                .and_then(|()| {
+                    let repo = work.unit["repository"].as_str().unwrap_or_default();
+                    let url = format!("https://github.com/{}.git", object::current_name(repo));
+                    let words = crate::host::args(&["-C", &dir, "remote", "add", "origin", &url]);
+                    s.call("git", &words, &Value::Null, 60_000)
+                        .ok()
+                        .filter(|r| r.success)
+                        .map(|_| ())
+                        .ok_or_else(|| fail("git_failed", "clone", json!("remote")))
+                })
+                .map(|()| {
+                    let mode = std::fs::Permissions::from_mode(0o700);
+                    std::fs::set_permissions(&wd, mode).unwrap_or_default()
+                })
         }
         _ => made(&wd, false),
     };
@@ -907,6 +921,7 @@ fn call(
             wd: &wd,
             schema: &schema,
             first_prompt: &text,
+            copied: clone.is_some() && commit.is_some(),
         };
         launches(s, &mut work, &stages, &bound, (&mut n, prompt), amendments)
     });
@@ -978,10 +993,13 @@ struct Stages<'a> {
     wd: &'a Path,
     schema: &'a Path,
     first_prompt: &'a str,
+    /// The working directory is a Git copy of the unit's repository (a clone and a commit).
+    copied: bool,
 }
 impl Stages<'_> {
     fn can_resume(&self, record: &Value) -> bool {
         self.w.runtime != "codex"
+            && record["host"] != "pc"
             && record["runtime"] == self.w.runtime.as_str()
             && self
                 .accounts
@@ -1034,7 +1052,10 @@ fn launches(
     let mut resume: Option<String> = None;
     let mut refusal = Value::Null;
     let end = loop {
-        let req = stages.request(work, *n, &prompt, resume.as_deref());
+        let mut req = stages.request(work, *n, &prompt, resume.as_deref());
+        if stages.copied && super::pc::free(s, &req, &[]) {
+            req["host"] = json!("pc");
+        }
         let out = req["out"].as_str().unwrap_or_default().to_owned();
         let (rec, _) = crate::run::execute(s, &req)?;
         let this = format!("{out}.run.json");
@@ -1381,6 +1402,7 @@ mod tests {
     }
 
     // spec: specs/ap/unit-write.md#R10
+    // spec: specs/ap/unit-write.md#R15
     #[test]
     fn writer_resume_requires_a_supported_runtime_and_the_prior_account() {
         let can_resume = |runtime, accounts: &[&str], record| {
@@ -1398,6 +1420,7 @@ mod tests {
                 wd: Path::new("/pages/unit/work/1"),
                 schema: Path::new("/pages/unit/schema.json"),
                 first_prompt: "Original page",
+                copied: false,
             };
             stages.can_resume(&record)
         };
@@ -1414,6 +1437,12 @@ mod tests {
             "claude",
             &["/claude-1", "/claude-2"],
             json!({"runtime": "claude", "account": "/claude-2"})
+        ));
+        // A session that lives on the PC is not resumed (R15).
+        assert!(!can_resume(
+            "claude",
+            &["/claude-1", "/claude-2"],
+            json!({"runtime": "claude", "account": "/claude-2", "host": "pc"})
         ));
     }
 }

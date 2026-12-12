@@ -34,6 +34,33 @@ use std::{
 static NEXT: AtomicU32 = AtomicU32::new(0);
 const FAKE: &str = include_str!("fixtures/fake-claude.sh");
 const SCRIPT: &str = include_str!("fixtures/unit_review/script.sh");
+/// The stand-in PC's side of a launch: the words after `tailscale ssh <host>` are the PC's shell
+/// words, of which the CLI's `--session-id` is read; the answer is the writer's first object or
+/// the reviewer's text, as the test left it in `pc-kind`, `object` and `pc-text`.
+const FAKE_TAILSCALE: &str = r#"#!/bin/bash
+here=$(dirname "$(readlink -f "$0")")
+eval "set -- $3"
+sid= prev=
+for a; do
+  case $prev in --session-id|--resume) sid=$a ;; esac
+  prev=$a
+done
+cat > /dev/null
+python3 -I - "$here" "$sid" <<'PY'
+import json, sys
+here, sid = sys.argv[1], sys.argv[2]
+print(json.dumps({"type": "system", "subtype": "init", "session_id": sid, "mcp_servers": []}), flush=True)
+e = {"type": "result", "subtype": "success", "is_error": False, "num_turns": 1, "session_id": sid,
+     "usage": {"input_tokens": 1, "output_tokens": 1}, "permission_denials": [], "api_error_status": None}
+if open(here + "/pc-kind").read().strip() == "writer":
+    obj = json.loads(open(here + "/object").read().split("\n")[0])
+    e["structured_output"] = obj
+    e["result"] = json.dumps(obj, separators=(",", ":"))
+else:
+    e["result"] = open(here + "/pc-text").read()
+print(json.dumps(e), flush=True)
+PY
+"#;
 const FRAME: &str = include_str!("../src/unit/frames/writer.md");
 const STORE: &str = "/invented/scratch/store";
 const BWRAP: &str = "/usr/bin/bwrap";
@@ -157,6 +184,11 @@ struct F {
     wraps: Vec<Vec<String>>,
     /// The whole argv of each launch, in order.
     argvs: Vec<Vec<String>>,
+    /// The words after the `tailscale` argument of each call through `/usr/bin/env`, in order.
+    tailscale: Vec<Vec<String>>,
+    /// A stand-in PC that answers the ping, the probe and the fetch, and runs the stage: without it
+    /// every `tailscale` call fails.
+    pc_ready: bool,
 }
 impl F {
     fn new() -> Self {
@@ -214,7 +246,12 @@ impl F {
             roles: vec![],
             wraps: vec![],
             argvs: vec![],
+            tailscale: vec![],
+            pc_ready: false,
         };
+        let fake_ts = f.t.join("bin/tailscale");
+        std::fs::write(&fake_ts, FAKE_TAILSCALE).unwrap();
+        std::fs::set_permissions(&fake_ts, std::fs::Permissions::from_mode(0o755)).unwrap();
         f.write_policy(json!({}));
         f.put("task", "invented-task", json!({"status": "open"}));
         f.put(
@@ -569,7 +606,10 @@ impl F {
             "start_run" => {
                 assert_eq!(body["agent"], "ap-run");
                 assert_eq!(body["role"], "dispatch");
-                assert!(p["role"] == "writer" || p["role"] == "reviewer", "{body}");
+                assert!(
+                    ["writer", "reviewer", "verifier"].contains(&p["role"].as_str().unwrap()),
+                    "{body}"
+                );
                 let key = format!(
                     "run-{}",
                     self.objects.keys().filter(|(t, _)| t == "run").count() + 1
@@ -593,6 +633,8 @@ impl F {
                 );
                 json!([{"change": "update", "id": oid("run", &key)}])
             }
+            // The reading of the PC's probe (`ap run`'s placement, run.md R76).
+            "record_host_readings" => json!([]),
             other => panic!("action {other}"),
         };
         self.applied.insert(derived, (content, edits.clone()));
@@ -672,6 +714,37 @@ impl System for F {
                 bytes: vec![],
                 stdout: b"bubblewrap 0.0.0\n".to_vec(),
             }),
+            // A call of `ap run`'s placement or fetch: the stand-in PC answers it, or it fails.
+            "/usr/bin/env" if args.iter().any(|a| a == "tailscale") => {
+                let at = args.iter().position(|a| a == "tailscale").unwrap();
+                let words = args[at + 1..].to_vec();
+                self.tailscale.push(words.clone());
+                let last = words.last().map_or("", String::as_str);
+                let answer = match words.first().map(String::as_str) {
+                    _ if !self.pc_ready => None,
+                    Some("ping") => Some(vec![]),
+                    Some("ssh") if last.contains("ap-stage-probe") => {
+                        let expires = (std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_secs()
+                            + 3600)
+                            * 1000;
+                        let text = format!(
+                            "4 0.10 16000000\nprograms yes yes yes\negress ap-egress ready 3.12.0\nconfig /invented/pc/.claude\nexpires {expires}\nhead \n"
+                        );
+                        Some(text.into_bytes())
+                    }
+                    Some("ssh") if last.contains("ap-stage-fetch") => Some(vec![]),
+                    _ => None,
+                };
+                Ok(Reply {
+                    success: answer.is_some(),
+                    exit: Some(i32::from(answer.is_none())),
+                    bytes: answer.clone().unwrap_or_default(),
+                    stdout: answer.unwrap_or_default(),
+                })
+            }
             _ => Host.call(program, args, input, ms),
         }
     }
@@ -682,11 +755,17 @@ impl System for F {
         cwd: &str,
         files: [std::fs::File; 3],
     ) -> std::io::Result<Child> {
-        let role = env
-            .iter()
-            .find(|(k, _)| k == "ONT_ROLE")
-            .map(|(_, v)| v.clone());
-        let role = role.unwrap_or_default();
+        // On the stand-in PC the role is among the words of the PC's shell, not the environment.
+        let remote = argv.iter().any(|a| a == "tailscale");
+        let role = match (remote, argv.iter().any(|a| a.contains("ONT_ROLE=writer"))) {
+            (true, true) => "writer".to_owned(),
+            (true, false) => "verifier".to_owned(),
+            _ => env
+                .iter()
+                .find(|(k, _)| k == "ONT_ROLE")
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default(),
+        };
         let codex_text = if role == "writer" {
             if let Some(key) = self.amend_at_launch.take() {
                 let now = stamp(self.clock);
@@ -747,6 +826,25 @@ impl System for F {
         }
         self.wraps.push(wrap);
         self.argvs.push(argv.to_vec());
+        if remote {
+            let writer = self.roles.last().is_some_and(|r| r == "writer");
+            let kind = if writer { "writer" } else { "reviewer" };
+            std::fs::write(self.t.join("bin/pc-kind"), kind).unwrap();
+            std::fs::write(self.t.join("bin/pc-text"), &codex_text).unwrap();
+            let child = Command::new(self.t.join("bin/tailscale"))
+                .args(&argv[at + 2..])
+                .env_clear()
+                .envs(env.iter().map(|(k, v)| (k, v)))
+                .current_dir(cwd)
+                .stdin(files[0].try_clone()?)
+                .stdout(files[1].try_clone()?)
+                .stderr(files[2].try_clone()?)
+                .process_group(0)
+                .spawn()?;
+            self.groups.insert(unit.clone(), child.id());
+            self.alive.insert(unit);
+            return Ok(child);
+        }
         if argv[at + 1] == "codex" {
             let lines = [
                 json!({"type": "thread.started", "thread_id": unit}),
@@ -922,12 +1020,8 @@ fn r2_the_policy_member_writer_and_its_accounts() {
     assert_eq!(rec["model"], "opus");
 }
 
-// spec: specs/ap/unit-write.md#R2
-// spec: specs/ap/unit-write.md#R5
-// spec: specs/ap/unit-write.md#R6
-#[test]
-fn agy_writes_and_applies_a_page_amendment_on_its_first_account() {
-    let mut f = F::new();
+/// The writer is an AGY one with its stand-in CLI and its first account.
+fn use_agy(f: &mut F) {
     let cli = f.t.join("bin/agy");
     std::fs::write(
         &cli,
@@ -952,6 +1046,15 @@ PYTHON
         "writer":{"runtime":"agy","model":"gemini-4-neon-high","effort":"high",
             "permission_mode":"bypassPermissions","directory":f.p("pages")}
     }));
+}
+
+// spec: specs/ap/unit-write.md#R2
+// spec: specs/ap/unit-write.md#R5
+// spec: specs/ap/unit-write.md#R6
+#[test]
+fn agy_writes_and_applies_a_page_amendment_on_its_first_account() {
+    let mut f = F::new();
+    use_agy(&mut f);
     f.says(&[F::good()]);
     let (result, status) = f.ok();
     assert_eq!(
@@ -2461,4 +2564,139 @@ fn leftover_close_run_writes_duration_and_page_look_names_writer_author_run() {
     assert_eq!(start_review["family"], "anthropic");
     assert_eq!(start_review["author_run"], oid("run", writer_run_key));
     assert_eq!(start_review["author_family"], writer_family);
+}
+
+/// The policy's `hosts`: a PC with a stage host.
+fn enable_pc(f: &F) {
+    let path = f.t.join("policy.json");
+    let mut policy: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    policy["hosts"] = json!({"pc": {"ssh": "u@pc-1", "work": f.p("pccheck"), "busy_load": 1.0,
+        "stages": {"ssh": "stage@pc-1", "work": f.p("pcwork")}}});
+    std::fs::write(path, policy.to_string()).unwrap();
+}
+/// The record of the stage of the look the answer's `reviews` names, `n`-th.
+fn look_record(f: &F, result: &Value, n: usize) -> Value {
+    let key = result["reviews"][n].as_str().unwrap();
+    let report = f.get("review", key)["report"].as_str().unwrap().to_owned();
+    serde_json::from_slice(&std::fs::read(format!("{report}.run.json")).unwrap()).unwrap()
+}
+fn pings(f: &F) -> usize {
+    f.tailscale.iter().filter(|w| w[0] == "ping").count()
+}
+
+// spec: specs/ap/unit-write.md#R15
+#[test]
+fn r15_a_claude_repository_writer_asks_for_the_pc_and_runs_here_with_the_reason() {
+    let mut f = F::new();
+    enable_pc(&f);
+    f.says(&[F::good()]);
+    let (result, status) = f.ok();
+    assert_eq!(
+        (result["end"].as_str(), status),
+        (Some("accept"), 0),
+        "{result}"
+    );
+    // The writer's placement was asked (one ping, which failed) and kept the launch here.
+    let record = f.record(1);
+    assert_eq!(
+        (&record["host"], &record["host_reason"]),
+        (&json!("local"), &json!("pc_unreachable")),
+        "{record}"
+    );
+    assert_eq!(f.bodies("amend_unit").len(), 1);
+    assert_eq!(f.roles[0], "writer");
+    // The page look asked as well: one more ping, its record the same.
+    assert_eq!(pings(&f), 2, "{:?}", f.tailscale);
+    assert!(f.tailscale.iter().all(|w| w[0] == "ping"));
+    let look = look_record(&f, &result, 0);
+    assert_eq!(
+        (&look["host"], &look["host_reason"]),
+        (&json!("local"), &json!("pc_unreachable"))
+    );
+}
+
+// spec: specs/ap/unit-write.md#R15
+#[test]
+fn r15_no_hosts_no_call_and_an_agy_writer_gives_no_host_while_its_look_asks_once() {
+    // Without `hosts` in the policy: no tailscale call and no host member anywhere.
+    let mut f = F::new();
+    f.says(&[F::good()]);
+    let (result, status) = f.ok();
+    assert_eq!(
+        (result["end"].as_str(), status),
+        (Some("accept"), 0),
+        "{result}"
+    );
+    assert!(f.tailscale.is_empty(), "{:?}", f.tailscale);
+    let record = f.record(1);
+    assert!(record.get("host").is_none() && record.get("host_reason").is_none());
+    let look = look_record(&f, &result, 0);
+    assert!(look.get("host").is_none() && look.get("host_reason").is_none());
+
+    // An AGY writer with `hosts.pc.stages`: no host for the writer, one ping for its page look.
+    let mut f = F::new();
+    use_agy(&mut f);
+    enable_pc(&f);
+    f.says(&[F::good()]);
+    let (result, status) = f.ok();
+    assert_eq!(
+        (result["end"].as_str(), status),
+        (Some("accept"), 0),
+        "{result}"
+    );
+    let record = f.record(1);
+    assert_eq!(record["runtime"], "agy");
+    assert!(record.get("host").is_none() && record.get("host_reason").is_none());
+    assert_eq!(pings(&f), 1, "{:?}", f.tailscale);
+    assert_eq!(f.tailscale.len(), 1);
+    let look = look_record(&f, &result, 0);
+    assert_eq!(
+        (&look["host"], &look["host_reason"]),
+        (&json!("local"), &json!("pc_unreachable"))
+    );
+}
+
+// spec: specs/ap/unit-write.md#R15
+#[test]
+fn r15_a_unit_without_a_repository_makes_no_tailscale_call() {
+    let mut f = F::new();
+    f.unit("u1", "contract", false);
+    enable_pc(&f);
+    f.says(&[F::good()]);
+    let (result, status) = f.ok();
+    assert_eq!(
+        (result["end"].as_str(), status),
+        (Some("accept"), 0),
+        "{result}"
+    );
+    assert!(f.tailscale.is_empty(), "{:?}", f.tailscale);
+    let record = f.record(1);
+    assert!(record.get("host").is_none() && record.get("host_reason").is_none());
+}
+
+// spec: specs/ap/unit-write.md#R15
+#[test]
+fn r15_a_ready_pc_runs_the_repository_writer_and_its_amendment_is_applied() {
+    let mut f = F::new();
+    enable_pc(&f);
+    f.pc_ready = true;
+    f.says(&[F::good()]);
+    let (result, status) = f.ok();
+    assert_eq!(
+        (result["end"].as_str(), status),
+        (Some("accept"), 0),
+        "{result}"
+    );
+    let record = f.record(1);
+    assert_eq!(record["host"], "pc", "{record}");
+    assert!(record["host_reason"].is_null(), "{record}");
+    assert_eq!(f.bodies("amend_unit").len(), 1);
+    assert_eq!(f.get("unit", "u1")["write_set"], json!(["src/widgets.rs"]));
+    // The launch was the PC's, which its worktree check admitted (the copy has its origin, R15).
+    assert!(
+        f.argvs[0].iter().any(|a| a == "tailscale"),
+        "{:?}",
+        f.argvs[0]
+    );
+    assert_eq!(f.roles[0], "writer");
 }

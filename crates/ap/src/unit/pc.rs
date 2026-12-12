@@ -1,14 +1,16 @@
-//! Whether a fresh look asks for the PC (`specs/ap/unit-run.md` R45, `specs/ap/unit-review.md` R36).
+//! Whether a fresh stage asks for the PC (`specs/ap/run.md` R78, `specs/ap/unit-run.md` R45, `specs/ap/unit-review.md` R36).
 use crate::host::System;
+use crate::run::Runtime;
 use serde_json::Value;
 
-/// Whether the look of a fresh session asks for the PC: the look is not a resume, the policy has
-/// `hosts.pc.stages`, the runtime is null or `claude`, and every `read_only` entry is a regular
-/// file of at most 1 MiB. This is the same test as `drive.rs` `pc_free` (with the `!resume`
-/// check) so a later unit can make `drive.rs` call it; it reads the policy with
-/// `crate::work::policy` and `crate::check::hosts`, and a policy that cannot be read means do not
-/// ask rather than a refused look. Reachability, load and memory stay with `ap run`'s placement
-/// (`specs/ap/run.md` R58).
+/// Whether a fresh stage of this unit's code asks for the PC: the one asker of every stage that
+/// `ap unit` places (`specs/ap/run.md` R78). The request is not a resume, the policy has
+/// `hosts.pc.stages`, and `crate::run::pc::admitted` accepts the request's runtime (null is
+/// Claude), its `role` and whether it is plain: no `mcp_config`, no `expect.file`, and every file
+/// of `files` (its `limits.read_only`) a regular file of at most 1 MiB. The policy is read with
+/// `crate::work::policy` and `crate::check::hosts`; a policy that cannot be read means do not ask
+/// rather than a refusal. Reachability, load and memory stay with `ap run`'s placement
+/// (`specs/ap/run.md` R58), which may keep the stage here with its reason.
 pub fn free(s: &impl System, req: &Value, files: &[String]) -> bool {
     if !req["resume"].is_null() {
         return false;
@@ -21,6 +23,11 @@ pub fn free(s: &impl System, req: &Value, files: &[String]) -> bool {
         return false;
     };
     let small = |p: &String| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() <= 1 << 20);
-    let claude = req["runtime"].is_null() || req["runtime"] == "claude";
-    pc.stages.is_some() && claude && files.iter().all(small)
+    let plain =
+        req["mcp_config"].is_null() && req["expect"]["file"].is_null() && files.iter().all(small);
+    let runtime = Runtime::of(req.get("runtime").filter(|v| !v.is_null()));
+    pc.stages.is_some()
+        && runtime.is_some_and(|r| {
+            crate::run::pc::admitted(r, req["role"].as_str().unwrap_or_default(), plain)
+        })
 }

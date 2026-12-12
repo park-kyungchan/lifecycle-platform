@@ -3180,23 +3180,6 @@ impl Run {
         }
         Ok(review)
     }
-    /// Whether the look of a fresh session asks for the PC (`specs/ap/unit-run.md` R45): the policy
-    /// has `hosts.pc.stages`, the look is a Claude one, and the files it reads are each a regular file
-    /// of at most 1 MiB. It reads nothing of this host's load or of the PC: where the look runs is
-    /// `ap run`'s placement (`specs/ap/run.md` R58), which may keep it here with its reason.
-    fn pc_free(&self, s: &mut impl System, req: &Value, files: &[String]) -> bool {
-        let Some(pc) = crate::work::policy(s)
-            .ok()
-            .flatten()
-            .and_then(|v| crate::check::hosts(&v).ok().flatten())
-        else {
-            return false;
-        };
-        let small =
-            |p: &String| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() <= 1 << 20);
-        let claude = req["runtime"].is_null() || req["runtime"] == "claude";
-        pc.stages.is_some() && claude && files.iter().all(small)
-    }
     /// A verifier round on `head`: its verdict and its review (R19, R20).
     fn verify(
         &mut self,
@@ -3332,7 +3315,7 @@ impl Run {
         (req["limits"], req["env"]) = self.limits(s, n, false, false, &files)?;
         if let Some((record, ..)) = &resumed {
             req["resume"] = json!({"record": record});
-        } else if self.pc_free(s, &req, &files) {
+        } else if super::pc::free(s, &req, &files) {
             req["host"] = json!("pc");
         }
         let review = self.start_review(s, (&call, &action), &mut req)?;

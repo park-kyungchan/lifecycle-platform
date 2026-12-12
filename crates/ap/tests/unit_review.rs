@@ -5359,37 +5359,77 @@ fn pc_free_gates_runtime_read_only_size_and_unreadable_policy_without_refusal() 
     let dir = vec![f.t.to_string_lossy().into_owned()];
 
     // No hosts in policy -> false.
-    assert!(!ap::unit::pc::free(&f, &json!({}), &small));
-    // hosts.pc without stages -> false.
-    enable_pc(&f, false);
-    assert!(!ap::unit::pc::free(&f, &json!({}), &small));
-    // hosts.pc.stages present: claude / null with regular <= 1 MiB file -> true.
-    enable_pc(&f, true);
-    assert!(ap::unit::pc::free(&f, &json!({}), &small));
-    assert!(ap::unit::pc::free(
-        &f,
-        &json!({"runtime": "claude"}),
-        &small
-    ));
-    assert!(!ap::unit::pc::free(&f, &json!({"runtime": "agy"}), &small));
     assert!(!ap::unit::pc::free(
         &f,
-        &json!({"resume": {"record": "/x"}}),
+        &json!({"role": "reviewer"}),
         &small
     ));
-    assert!(!ap::unit::pc::free(&f, &json!({}), &big));
-    assert!(!ap::unit::pc::free(&f, &json!({}), &dir));
+    // hosts.pc without stages -> false.
+    enable_pc(&f, false);
+    assert!(!ap::unit::pc::free(
+        &f,
+        &json!({"role": "reviewer"}),
+        &small
+    ));
+    // hosts.pc.stages present: claude / null with regular <= 1 MiB file -> true.
+    enable_pc(&f, true);
+    assert!(ap::unit::pc::free(&f, &json!({"role": "reviewer"}), &small));
+    assert!(ap::unit::pc::free(
+        &f,
+        &json!({"role": "reviewer", "runtime": "claude"}),
+        &small
+    ));
+    assert!(!ap::unit::pc::free(
+        &f,
+        &json!({"role": "reviewer", "runtime": "agy"}),
+        &small
+    ));
+    assert!(!ap::unit::pc::free(
+        &f,
+        &json!({"role": "reviewer", "resume": {"record": "/x"}}),
+        &small
+    ));
+    assert!(!ap::unit::pc::free(&f, &json!({"role": "reviewer"}), &big));
+    assert!(!ap::unit::pc::free(&f, &json!({"role": "reviewer"}), &dir));
 
     // 2. Malformed hosts in policy -> do not ask, never refuse the look.
     let path = f.t.join("policy.json");
     let mut pol: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     pol["hosts"] = json!({"pc": "malformed"});
     std::fs::write(&path, pol.to_string()).unwrap();
-    assert!(!ap::unit::pc::free(&f, &json!({}), &small));
+    assert!(!ap::unit::pc::free(
+        &f,
+        &json!({"role": "reviewer"}),
+        &small
+    ));
     let (v, status) = f.ok(&f.req("unit", "u1"));
     assert_eq!(status, 0);
     assert!(v.get("host").is_none() && f.tailscale_calls.is_empty());
     assert_eq!(f_last_run_role(&f), "reviewer");
+}
+
+// spec: specs/ap/unit-run.md#R45
+#[test]
+fn pc_free_asks_what_the_admission_of_ap_run_accepts() {
+    let f = F::new();
+    enable_pc(&f, true);
+    let small_file = f.t.join("small.md");
+    std::fs::write(&small_file, "ok").unwrap();
+    let small = vec![small_file.to_string_lossy().into_owned()];
+    let asks = |req: Value| ap::unit::pc::free(&f, &req, &small);
+    for role in ["reviewer", "writer"] {
+        assert!(asks(json!({"role": role})), "{role}");
+        assert!(asks(json!({"role": role, "runtime": null})), "{role}");
+        assert!(asks(json!({"role": role, "runtime": "claude"})), "{role}");
+    }
+    for role in ["implementer", "fixer"] {
+        assert!(!asks(json!({"role": role, "runtime": "claude"})), "{role}");
+    }
+    assert!(!asks(json!({})));
+    assert!(!asks(json!({"role": "reviewer", "mcp_config": "/x"})));
+    assert!(!asks(json!({"role": "reviewer", "expect": {"file": "/x"}})));
+    assert!(!asks(json!({"role": "writer", "runtime": "agy"})));
+    assert!(!asks(json!({"role": "reviewer", "runtime": "codex"})));
 }
 
 // spec: specs/ap/unit-review.md#R36
