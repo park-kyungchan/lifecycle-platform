@@ -3449,9 +3449,10 @@ fn attempt(
             Some(false) => json!("not_recorded"),
         };
         // The PC's count of stages and R77's bound at the probe, whatever was decided (R63).
-        record["host_bound"] = host_bound.map_or(Value::Null, |(stages, bound)| {
-            json!({"stages": stages, "bound": bound})
-        });
+        record["host_bound"] = host_bound.map_or(
+            Value::Null,
+            |(stages, bound)| json!({"stages": stages, "bound": bound}),
+        );
         entry["host"] = json!(host);
         if let Some(p) = pc {
             entry["egress_lines"] = Value::Null;
