@@ -2839,3 +2839,23 @@ existing object's values, and `39 40` exits 2 (`unknown_pair`).
 `dispatch` creates a host it does not find with the parameters' declaration and readings, a strictly older
 `observed_at` is refused `older_reading`, and a changed `machine` is refused `declaration_changed`. The last line of
 standard output of the rehearsal is `v39 ont-sql rehearsal: ok`.
+
+
+## Domain corpus
+`ontology/corpus.schema.json` declares the separate `corpus` domain (version 1, in the `work` schema's namespace) for
+public corpus custody and operational decisions (`publication` indexed from `palantir/index/items.jsonl` and
+`anthropic/index/items.jsonl` via the `records` source `publications`, plus Ontology-owned `publication_ruling`,
+`search_release` and `citation`). It declares three SQL functions (`release_gate`, `withdrawn_items` and
+`served_releases`) and six role-scoped actions (`propose_release` and `record_citation` for `corpus_intake`;
+`publish_release`, `rollback_release`, `withdraw_publication` and `restore_publication` for `corpus_steward`), while
+unauthenticated/roleless reads admit all four types and all three functions.
+
+`ci/check-schema-design.py --schema ontology/corpus.schema.json` (run in `./check` `python_steps`) holds the `corpus`
+schema to zero design anti-pattern offenders without a debt list. `ontology/corpus/` holds its `roles.json` (`uid:0`
+holding both roles), `install.sh` (targeting `/var/lib/ontology-platform/ont/corpus` or `$CORPUS_STORE`: `--plan`
+against an empty scratch directory while absent, and `--commit <sha> --accepted-by <request> --plan-sha256 <digest>`
+verifying the plan digest before any write, with `--file` admitted only on a non-default directory), `rehearsal.sh`
+(exercising `roles`, `log`, `gate`, `publish`, `withdraw`, `index` and `install` on a scratch store it removes), and
+`proposal.md` (proposal form v1, parts C to K). Nothing in `ontology/corpus/` is installed by merging or by
+`ap deliver`; the Lead installs it from the merged commit after the user's typed acceptance of `install.sh --plan`'s
+digest.
