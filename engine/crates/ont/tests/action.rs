@@ -1675,7 +1675,7 @@ fn check_schema_bytes(t: &Temp, bytes: &[u8]) -> (i32, Value) {
 
 #[test]
 fn actor_role_rule_value_writes_the_applying_role() {
-    // spec: specs/ont/action.md#R120
+    // action.md R120 [draft]: not traced until it is a numbered requirement
     let t = Temp::new();
     install_bytes(
         &t,
@@ -1752,7 +1752,7 @@ fn actor_role_rule_value_writes_the_applying_role() {
 
 #[test]
 fn actor_rule_value_other_member_refused_at_schema_check() {
-    // spec: specs/ont/action.md#R120
+    // action.md R120 [draft]: not traced until it is a numbered requirement
     let t = Temp::new();
     let rule = |set: Value| {
         work_with_actions(json!({"probe_actor": {
@@ -1793,7 +1793,7 @@ fn actor_rule_value_other_member_refused_at_schema_check() {
 
 #[test]
 fn parameter_named_actor_refused_at_schema_check() {
-    // spec: specs/ont/action.md#R120
+    // action.md R120 [draft]: not traced until it is a numbered requirement
     let t = Temp::new();
     let bytes = work_with_actions(json!({"probe_actor": {
         "description": "Probe.",
