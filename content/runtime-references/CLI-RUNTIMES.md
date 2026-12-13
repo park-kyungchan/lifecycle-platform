@@ -84,7 +84,7 @@ Private memory is unreviewed and invisible to other agents (`AGENTS.md` section 
 
 ## 9. A stage or a unit of work on this host
 
-- Start a stage (`implementer`, `fixer`, `verifier`, `reviewer`) on `claude`, `agy`, or `codex` via `ap run < request.json` (`crates/ap/README.md`, "One stage"): transient systemd scope, `timeout_seconds`, `<out>.run.json`, allow-list `bwrap` (secrets/`private/` hidden). Cross-family reviews run via `ap run` (or `ap review`), never direct CLI on a stage account/template (`HOME=/root/.agy-template-*` writes `.gemini/config/`, stopping `agy` stages).
+- Start a stage (`implementer`, `fixer`, `verifier`, `reviewer`) on `claude`, `agy`, or `codex` via `ap run < request.json` (`crates/ap/README.md`, "One stage"): transient systemd scope, `timeout_seconds`, `<out>.run.json`, allow-list `bwrap` (secrets/`private/` hidden). Cross-family reviews run via `ap run` (or `ap review`), never a direct CLI call in a stage's run home (`<account>/homes/<id>`); the agy accounts of the policy are the user's account homes `/root/.agy-accounts/{c,b}` (a and b), whose `.gemini/config/` no stage home reads (`specs/ap/run.md` R47).
 - `codex` stages mount stripped `auth.json` under `CODEX_HOME=<home>`, cap `effort` (`low`/`medium`/`high`), ignore `compact_window`/`compact_percent`, cannot resume (`specs/ap/run.md`).
 - Telemetry of the three runtimes: `ap measure sessions` (`specs/ap/measure.md`).
 - Live process != progress: check CPU, last stream event, lock holders first. Guards read refusal `code`, never text. Before stopping timers keep `systemctl is-active`; restart only those. `tailscale status` `-` means offline: read `--json` `Online`.
@@ -115,7 +115,7 @@ Config dir: `~/.gemini` (multi-account profiles: section 1).
 | Run | `agy --print "<prompt>" --output-format stream-json --model <slug> --effort <effort>` (`--add-dir <dir>`; `agy models` lists slugs; stdin JSON: `--input-format stream-json` + `--output-format stream-json`, no `--print`) |
 | Auto-update / bound | `AGY_CLI_DISABLE_AUTO_UPDATE=true`; `--print-timeout <duration>` (e.g. `15m`; read result before retrying) |
 | Permissions | `--dangerously-skip-permissions`; `--mode auto\|accept-edits\|plan` (`auto` needs terminal sandbox, else `default` soft-denies exit 0); `permissions.allow`; wrap headless runs in `bwrap` |
-| Isolation | Disposable `HOME=<dir>` linking only `.gemini/antigravity-cli/antigravity-oauth-token` + pointers, no `.gemini/config/` (never edit `mcp_config.json`, `agy mcp disable/remove`, or `HOME=/root/.agy-template-*`); `--disable-slash-commands`, `--settings '<json>'` |
+| Isolation | Disposable `HOME=<dir>` linking only `.gemini/antigravity-cli/antigravity-oauth-token` + pointers, no `.gemini/config/` (never edit `mcp_config.json`, `agy mcp disable/remove`, or an account home's `.gemini/config/` from a stage); `--disable-slash-commands`, `--settings '<json>'` |
 | Compaction & events | Auto-checkpoint near limit; `/compact`; `/context` (TUI). `conversation_id` on `init`/`step_update`/`result`; `result.{response,status,error,usage}` |
 | Resume & quota | `--conversation <conversation_id>` in same cwd & `HOME` (`--continue` latest). `agy usage` (`--json`) or `agy --print /usage` |
 
