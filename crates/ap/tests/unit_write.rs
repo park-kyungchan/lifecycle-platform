@@ -734,7 +734,7 @@ impl System for F {
                             + 3600)
                             * 1000;
                         let text = format!(
-                            "4 0.10 16000000\nprograms yes yes yes\negress ap-egress ready 3.12.0\nconfig /invented/pc/.claude\nexpires {expires}\nhead \n"
+                            "4 0.10 16000000\nprograms yes yes yes\negress ap-egress ready 3.12.0\nconfig /invented/pc/.claude\nexpires {expires}\nstages 0\nhead \n"
                         );
                         Some(text.into_bytes())
                     }

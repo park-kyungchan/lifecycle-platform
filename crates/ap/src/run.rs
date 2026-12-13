@@ -3371,6 +3371,9 @@ struct Launch<'a> {
     /// Whether the store took the reading of R58's probe (R76); none when no probe was parsed or
     /// the request has no `unit` or `intent`.
     reading: Option<bool>,
+    /// The count of stages in flight the probe found on the PC and the bound of R77 computed from
+    /// it (R63); none when no probe was parsed.
+    host_bound: Option<(u64, u64)>,
 }
 /// One launch on one account, after the launches `earlier` (their entries of `attempts`); with a
 /// `lead` its input holds that text first; it resumes the session `resume` when one is given, else
@@ -3398,6 +3401,7 @@ fn attempt(
         reason,
         agy_resume,
         reading: host_reading,
+        host_bound,
     } = *launch;
     // The continuation is the text of a fresh call; a resumed call's text is a move's; an ask is
     // neither.
@@ -3444,6 +3448,10 @@ fn attempt(
             Some(true) => json!("recorded"),
             Some(false) => json!("not_recorded"),
         };
+        // The PC's count of stages and R77's bound at the probe, whatever was decided (R63).
+        record["host_bound"] = host_bound.map_or(Value::Null, |(stages, bound)| {
+            json!({"stages": stages, "bound": bound})
+        });
         entry["host"] = json!(host);
         if let Some(p) = pc {
             entry["egress_lines"] = Value::Null;
@@ -4426,11 +4434,11 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
         let files = (output, errs);
         // The placement of a look (R58): once per call, after the claim of `out` and before the
         // start of the run object and the first launch.
-        let (placed, reason, host_reading) = match q.host {
-            false => (None, None, None),
+        let (placed, reason, host_reading, host_bound) = match q.host {
+            false => (None, None, None, None),
             true => match pc::place(s, &q) {
-                (pc::Place::Pc(placed), read) => (Some(placed), None, read),
-                (pc::Place::Here(reason), read) => (None, Some(reason), read),
+                (pc::Place::Pc(placed), read, counted) => (Some(placed), None, read, counted),
+                (pc::Place::Here(reason), read, counted) => (None, Some(reason), read, counted),
             },
         };
         if q.target.is_some() {
@@ -4463,6 +4471,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 reason: None,
                 agy_resume: None,
                 reading: host_reading,
+                host_bound,
             };
             began = s.now();
             let (record, _, saved) =
@@ -4487,6 +4496,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     reason: None,
                     agy_resume: None,
                     reading: host_reading,
+                    host_bound,
                 };
                 let (mut record, _, saved) =
                     attempt(s, &q, &p.account, &files, &launch, &object, &mut renewed);
@@ -4529,6 +4539,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     reason,
                     agy_resume: None,
                     reading: host_reading,
+                    host_bound,
                 };
                 began = s.now();
                 let (record, worked, saved) =
@@ -4570,6 +4581,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     reason,
                     agy_resume: Some((&target.home, &target.prompt)),
                     reading: host_reading,
+                    host_bound,
                 };
                 let (mut record, _, saved) = attempt(
                     s,
@@ -4609,6 +4621,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     reason,
                     agy_resume: None,
                     reading: host_reading,
+                    host_bound,
                 };
                 let (mut record, _, saved) =
                     attempt(s, &q, account, &files, &launch, &object, &mut renewed);

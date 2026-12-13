@@ -960,7 +960,7 @@ impl System for F {
                         } else {
                             let expires = (EPOCH + self.clock + 3600) * 1000;
                             let out = format!(
-                                "4 {} {}\nprograms yes yes yes\negress ap-egress ready 3.12.0\nconfig /invented/pc/.claude\nexpires {expires}\nhead \n",
+                                "4 {} {}\nprograms yes yes yes\negress ap-egress ready 3.12.0\nconfig /invented/pc/.claude\nexpires {expires}\nstages 0\nhead \n",
                                 self.pc_load, self.pc_mem_kb
                             );
                             ok(out.into_bytes())

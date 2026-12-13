@@ -11118,7 +11118,14 @@ case $1 in
       *ap-stage-probe*)
         [ ! -e "$st/probe-fail" ] || exit 1
         [ ! -e "$st/probe-garbage" ] || { echo garbage; exit 0; }
-        run | tee "$st/out.$n" ;;
+        # With `stages-line`, the probe's `stages` line is the file's text, or none when it is empty.
+        if [ -e "$st/stages-line" ]; then
+          run | while IFS= read -r l; do
+            case $l in "stages "* | stages) [ ! -s "$st/stages-line" ] || printf '%s\n' "$(cat "$st/stages-line")" ;; *) printf '%s\n' "$l" ;; esac
+          done | tee "$st/out.$n"
+        else
+          run | tee "$st/out.$n"
+        fi ;;
       *ap-stage-fetch*)
         [ ! -e "$st/fetch-fail" ] || exit 1
         run | tee "$st/out.$n" ;;
@@ -16341,4 +16348,333 @@ fn r47_agy_account_with_gemini_config_is_admitted_and_never_linked() {
         "bwrap args must bind nothing under .gemini/config except skills: {after:?}"
     );
     assert!(tpl_mcp.is_file(), "template mcp_config.json stays intact");
+}
+
+// ---- The bound on the PC's stages in flight (specs/ap/run.md R77) ------------------------------
+
+/// A key lock of the PC's `locks` directory held by the system `flock` (by its absolute path) until
+/// the value is dropped; the command is the process itself (`--no-fork`), so killing it frees the lock.
+struct Held(std::process::Child);
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+impl Fake {
+    /// The PC's `locks` directory, made.
+    fn pc_locks(&self) -> PathBuf {
+        let dir = self.t.join("pcwork/locks");
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+    /// Holds the exclusive lock of the file `name` of the PC's `locks`, made when absent; returns when
+    /// a shared attempt that does not wait fails.
+    fn pc_hold(&self, name: &str) -> Held {
+        let file = self.pc_locks().join(name);
+        let child = forks::forking(|| {
+            Command::new("/usr/bin/flock")
+                .args(["--exclusive", "--no-fork"])
+                .arg(&file)
+                .args(["/bin/sleep", "600"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+        })
+        .unwrap();
+        let held = Held(child);
+        for _ in 0..100 {
+            let free = forks::forking(|| {
+                Command::new("/usr/bin/flock")
+                    .args(["--shared", "--nonblock"])
+                    .arg(&file)
+                    .arg("/bin/true")
+                    .status()
+            })
+            .unwrap()
+            .success();
+            if !free {
+                return held;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("the lock of {name} was not taken");
+    }
+    /// The readings of the stand-in PC: CPUs, one-minute load and `MemAvailable` in kB.
+    fn pc_readings(&self, cpus: u32, load: &str, mem_kb: u64) {
+        std::fs::write(self.t.join("ts/cpus"), format!("{cpus}\n")).unwrap();
+        std::fs::write(self.t.join("ts/load"), format!("{load}\n")).unwrap();
+        std::fs::write(self.t.join("ts/mem"), format!("{mem_kb}\n")).unwrap();
+    }
+    /// The policy's `hosts.pc` with this `busy_load` and `min_available_mb` (the default when none).
+    fn pc_bound_policy(&mut self, busy_load: f64, min_available_mb: Option<u64>) {
+        let mut open = self.open_policy();
+        let mut hosts = self.hosts(true);
+        hosts["pc"]["busy_load"] = json!(busy_load);
+        if let Some(mb) = min_available_mb {
+            hosts["pc"]["min_available_mb"] = json!(mb);
+        }
+        open["hosts"] = hosts;
+        self.policy_is(&open);
+    }
+}
+/// One look through the stand-in PC with these readings, this policy and `held` key locks held (none
+/// of them the call's own); the stand-in, its record and the key locks' names.
+struct Bounded {
+    cpus: u32,
+    load: &'static str,
+    mem_kb: u64,
+    busy_load: f64,
+    min_available_mb: Option<u64>,
+}
+impl Bounded {
+    fn look(&self, held: usize) -> (Fake, Value) {
+        let mut f = Fake::new();
+        f.pc();
+        f.mode("a1", "answer");
+        std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+        f.pc_readings(self.cpus, self.load, self.mem_kb);
+        f.pc_bound_policy(self.busy_load, self.min_available_mb);
+        let names: Vec<String> = (0..held).map(|i| format!("{:016x}", 0x1111 + i)).collect();
+        assert!(!names.contains(&f.key()), "the call's own key");
+        let _locks: Vec<Held> = names.iter().map(|n| f.pc_hold(n)).collect();
+        let (v, status) = f.run(&f.look("x.md")).unwrap();
+        assert_eq!(status, 0, "{v}");
+        (f, v)
+    }
+}
+/// 4 CPUs at load 0.10 with `busy_load` 1.0: T 400, L 3; memory 2048 MB per stage.
+fn bound_3(mem_kb: u64) -> Bounded {
+    Bounded {
+        cpus: 4,
+        load: "0.10",
+        mem_kb,
+        busy_load: 1.0,
+        min_available_mb: None,
+    }
+}
+
+// spec: specs/ap/run.md#R77
+#[test]
+fn pc_r77_count_at_the_bound_stays_here() {
+    // (readings, stages held, the reason, the bound): the busy term alone, the memory term below it,
+    // equal terms (`pc_busy`) and a count over the bound.
+    let cases = [
+        (bound_3(16_000_000), 3, "pc_busy", 3),
+        (bound_3(16_000_000), 4, "pc_busy", 3),
+        (bound_3(5_000_000), 2, "pc_memory_low", 2),
+        (bound_3(5_000_000), 3, "pc_memory_low", 2),
+        (bound_3(6 * 1024 * 1024), 3, "pc_busy", 3),
+    ];
+    for (i, (readings, held, reason, bound)) in cases.iter().enumerate() {
+        let (f, v) = readings.look(*held);
+        assert_eq!(
+            (v["host"].clone(), v["host_reason"].clone()),
+            (json!("local"), json!(reason)),
+            "case {i}: {v}"
+        );
+        assert_eq!(
+            v["host_bound"],
+            json!({"stages": held, "bound": bound}),
+            "case {i}: {v}"
+        );
+        assert!(f.here_ran() && f.ts_launches().is_empty(), "case {i}");
+        assert_eq!(f.ts_call("ap-stage-probe").len(), 1, "case {i}");
+    }
+}
+
+// spec: specs/ap/run.md#R77
+#[test]
+fn pc_r77_count_below_the_bound_runs_on_the_pc() {
+    for (readings, held, bound) in [
+        (bound_3(16_000_000), 0, 3),
+        (bound_3(16_000_000), 2, 3),
+        (bound_3(5_000_000), 1, 2),
+    ] {
+        let (f, v) = readings.look(held);
+        assert_eq!(
+            (v["host"].clone(), v["host_reason"].clone()),
+            (json!("pc"), Value::Null),
+            "{held}: {v}"
+        );
+        assert_eq!(
+            v["host_bound"],
+            json!({"stages": held, "bound": bound}),
+            "{held}: {v}"
+        );
+        assert_eq!(f.ts_launches().len(), 1, "{held}");
+    }
+}
+
+// spec: specs/ap/run.md#R77
+#[test]
+fn pc_r77_zero_min_available_has_no_memory_term() {
+    // One MB available and `min_available_mb` 0: no memory term and no `pc_memory_low`.
+    let readings = Bounded {
+        min_available_mb: Some(0),
+        ..bound_3(1024)
+    };
+    let (f, v) = readings.look(2);
+    assert_eq!(
+        (&v["host"], &v["host_reason"], &v["host_bound"]),
+        (
+            &json!("pc"),
+            &Value::Null,
+            &json!({"stages": 2, "bound": 3})
+        ),
+        "{v}"
+    );
+    assert_eq!(f.ts_launches().len(), 1);
+    let (f, v) = readings.look(3);
+    assert_eq!(
+        (&v["host"], &v["host_reason"], &v["host_bound"]),
+        (
+            &json!("local"),
+            &json!("pc_busy"),
+            &json!({"stages": 3, "bound": 3})
+        ),
+        "{v}"
+    );
+    assert!(f.ts_launches().is_empty());
+}
+
+// spec: specs/ap/run.md#R77
+#[test]
+fn pc_r77_decimal_busy_load_is_whole_number_arithmetic() {
+    // `busy_load` 0.3, 6 CPUs and `load_x100` 80: T 180 and L 1.
+    let readings = Bounded {
+        cpus: 6,
+        load: "0.80",
+        mem_kb: 16_000_000,
+        busy_load: 0.3,
+        min_available_mb: None,
+    };
+    let (f, v) = readings.look(0);
+    assert_eq!(
+        (&v["host"], &v["host_reason"], &v["host_bound"]),
+        (
+            &json!("pc"),
+            &Value::Null,
+            &json!({"stages": 0, "bound": 1})
+        ),
+        "{v}"
+    );
+    assert_eq!(f.ts_launches().len(), 1);
+    let (f, v) = readings.look(1);
+    assert_eq!(
+        (&v["host"], &v["host_reason"], &v["host_bound"]),
+        (
+            &json!("local"),
+            &json!("pc_busy"),
+            &json!({"stages": 1, "bound": 1})
+        ),
+        "{v}"
+    );
+    assert!(f.ts_launches().is_empty());
+    // Under one whole CPU of headroom the bound is 0: nothing is placed, with no stage in flight.
+    let (f, v) = Bounded {
+        load: "1.20",
+        ..readings
+    }
+    .look(0);
+    assert_eq!(
+        (&v["host"], &v["host_reason"], &v["host_bound"]),
+        (
+            &json!("local"),
+            &json!("pc_busy"),
+            &json!({"stages": 0, "bound": 0})
+        ),
+        "{v}"
+    );
+    assert!(f.ts_launches().is_empty());
+}
+
+// spec: specs/ap/run.md#R77
+#[test]
+fn pc_r77_probe_without_stages_is_unreachable() {
+    // No line, and lines that are not `stages ` and 1 to 4 decimal digits.
+    for line in [
+        "",
+        "stages",
+        "stages ",
+        "stages 12345",
+        "stages -1",
+        "stages 1e2",
+        "stages  3",
+        "stages x",
+        "stages 3 ",
+    ] {
+        let mut f = Fake::new();
+        f.pc();
+        f.mode("a1", "answer");
+        std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+        std::fs::write(f.t.join("ts/stages-line"), line).unwrap();
+        let (v, status) = f.run(&f.look("x.md")).unwrap();
+        assert_eq!(status, 0, "{line:?} {v}");
+        assert_eq!(
+            (&v["host"], &v["host_reason"], &v["host_bound"]),
+            (&json!("local"), &json!("pc_unreachable"), &Value::Null),
+            "{line:?} {v}"
+        );
+        assert!(f.here_ran() && f.ts_launches().is_empty(), "{line:?}");
+        assert_eq!(f.ts_call("ap-stage-probe").len(), 1, "{line:?}");
+    }
+    // The line of four digits is read.
+    let mut f = Fake::new();
+    f.pc();
+    f.mode("a1", "answer");
+    std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+    std::fs::write(f.t.join("ts/stages-line"), "stages 9999\n").unwrap();
+    let (v, _) = f.run(&f.look("x.md")).unwrap();
+    assert_eq!(v["host_bound"], json!({"stages": 9999, "bound": 3}), "{v}");
+    assert_eq!(v["host_reason"], "pc_busy", "{v}");
+}
+
+// spec: specs/ap/run.md#R77
+#[test]
+fn pc_r77_held_lock_is_counted() {
+    let mut f = Fake::new();
+    f.pc();
+    f.mode("a1", "answer");
+    std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+    f.pc_readings(4, "0.10", 16_000_000);
+    f.pc_bound_policy(1.0, None);
+    let dir = f.pc_locks();
+    // One held lock of a key, one free lock, a link to the held lock, a directory of a key's name,
+    // and a held lock whose name is no key: the probe counts the first alone.
+    let _held = f.pc_hold("1111111111111111");
+    std::fs::write(dir.join("2222222222222222"), "").unwrap();
+    std::os::unix::fs::symlink(dir.join("1111111111111111"), dir.join("3333333333333333")).unwrap();
+    std::fs::create_dir(dir.join("4444444444444444")).unwrap();
+    let _other = f.pc_hold("NOT-A-KEY-LOCK-1");
+    let (v, status) = f.run(&f.look("x.md")).unwrap();
+    assert_eq!(status, 0, "{v}");
+    let probe = probe_out(&f);
+    assert!(
+        probe
+            .lines()
+            .filter(|l| l.starts_with("stages "))
+            .eq(["stages 1"]),
+        "{probe}"
+    );
+    assert_eq!(
+        (&v["host"], &v["host_reason"], &v["host_bound"]),
+        (
+            &json!("pc"),
+            &Value::Null,
+            &json!({"stages": 1, "bound": 3})
+        ),
+        "{v}"
+    );
+    // Without a `locks` directory the count is 0.
+    let mut f = Fake::new();
+    f.pc();
+    f.mode("a1", "answer");
+    std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+    let probe = {
+        let (v, _) = f.run(&f.look("x.md")).unwrap();
+        assert_eq!(v["host_bound"]["stages"], 0, "{v}");
+        probe_out(&f)
+    };
+    assert!(probe.lines().any(|l| l == "stages 0"), "{probe}");
 }
