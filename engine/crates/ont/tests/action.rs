@@ -1656,3 +1656,157 @@ fn modify_object_drops_retired_properties_after_schema_upgrade() {
     assert_eq!(fields["status"]["value"], "lifted");
     assert!(fields.get("task").is_none());
 }
+
+fn work_with_actions(actions: Value) -> Vec<u8> {
+    let mut v: Value = serde_json::from_slice(FIXTURE).unwrap();
+    for (name, def) in actions.as_object().unwrap() {
+        v["action_types"][name] = def.clone();
+        v["grants"][0]["actions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(name));
+    }
+    serde_json::to_vec(&v).unwrap()
+}
+fn check_schema_bytes(t: &Temp, bytes: &[u8]) -> (i32, Value) {
+    let file = t.file("probe.json", bytes);
+    run(&["--store", &t.store(), "schema", "check", &file], b"")
+}
+
+#[test]
+fn actor_role_rule_value_writes_the_applying_role() {
+    // spec: specs/ont/action.md#R120
+    let t = Temp::new();
+    install_bytes(
+        &t,
+        &work_with_actions(json!({
+            "note_as_actor": {
+                "description": "Create a note that keeps the applying role.",
+                "parameters": {"title": {"type": "string", "required": true}},
+                "submission_criteria": [],
+                "rules": [{"create_object": "note", "set": {
+                    "title": "$title", "label": "$actor.role"}}]
+            },
+            "note_as_actor_trust": {
+                "description": "Create a note that keeps the actor trust.",
+                "parameters": {"title": {"type": "string", "required": true}},
+                "submission_criteria": [],
+                "rules": [{"create_object": "note", "set": {
+                    "title": "$title", "label": "$actor.trust"}}]
+            }
+        })),
+    );
+    let label_of = |ans: &Value| -> Value {
+        let id = ans["result"]["edits"][0]["id"].clone();
+        let (code, got) = run_store(&t, &["get"], &json!({"id": id}));
+        assert_eq!(code, 0, "{got}");
+        got["result"]["objects"][0]["observations"][0]["fields"]["label"]["value"].clone()
+    };
+    let body = |action: &str, role: Option<&str>| {
+        let mut b = json!({"action_type":action,"parameters":{"title":"n"}});
+        if let Some(r) = role {
+            b["role"] = json!(r);
+        }
+        b
+    };
+    // validate runs the same plan the apply runs.
+    let (code, v) = run_store(
+        &t,
+        &["action", "validate"],
+        &body("note_as_actor", Some("deliver")),
+    );
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["result"]["valid"], true, "{v}");
+    assert_eq!(counts(&t), (0, 0), "validate writes nothing");
+    // apply writes the role of the call, and the log keeps its form.
+    let (code, ans) = apply(&t, body("note_as_actor", Some("deliver")));
+    assert_eq!(code, 0, "{ans}");
+    assert_eq!(label_of(&ans), "deliver");
+    let actors = t.applied_actors();
+    assert_eq!(actors[0]["role"], "deliver");
+    assert_eq!(actors[0]["actor_trust"], "self_reported");
+    assert_eq!(ans["result"]["actor_trust"], "self_reported");
+    // another role writes its own.
+    let (code, ans) = apply(&t, body("note_as_actor", Some("lead")));
+    assert_eq!(code, 0, "{ans}");
+    assert_eq!(label_of(&ans), "lead");
+    // $actor.trust is the trust value of the log entry.
+    let (code, ans) = apply(&t, body("note_as_actor_trust", Some("deliver")));
+    assert_eq!(code, 0, "{ans}");
+    assert_eq!(label_of(&ans), "self_reported");
+    // No role: refused, nothing applied.
+    let before = t.applied_actors().len();
+    for cmd in [["action", "validate"], ["action", "apply"]] {
+        let (code, ans) = run_store(&t, &cmd, &body("note_as_actor", None));
+        assert_eq!(code, 2, "{ans}");
+        assert_eq!(ans["code"], "rule_value_unavailable", "{ans}");
+        assert_eq!(ans["parameter"], "actor", "{ans}");
+        assert_eq!(ans["property"], "role", "{ans}");
+    }
+    assert_eq!(t.applied_actors().len(), before);
+    // $actor.trust needs no role.
+    let (code, ans) = apply(&t, body("note_as_actor_trust", None));
+    assert_eq!(code, 0, "{ans}");
+    assert_eq!(label_of(&ans), "self_reported");
+}
+
+#[test]
+fn actor_rule_value_other_member_refused_at_schema_check() {
+    // spec: specs/ont/action.md#R120
+    let t = Temp::new();
+    let rule = |set: Value| {
+        work_with_actions(json!({"probe_actor": {
+            "description": "Probe.", "parameters": {}, "submission_criteria": [],
+            "rules": [{"create_object": "probe", "set": set}]
+        }}))
+    };
+    let (code, ans) = check_schema_bytes(
+        &t,
+        &rule(json!({"kind":"$actor.principal","note":"x","count":1})),
+    );
+    assert_eq!(code, 2, "{ans}");
+    assert!(ans.to_string().contains("unknown_property"), "{ans}");
+    assert!(
+        ans.to_string()
+            .contains("/action_types/probe_actor/rules/0/set/kind"),
+        "{ans}"
+    );
+    // A destination that is not a string property.
+    let (code, ans) = check_schema_bytes(
+        &t,
+        &rule(json!({"kind":"x","note":"x","count":"$actor.role"})),
+    );
+    assert_eq!(code, 2, "{ans}");
+    assert!(ans.to_string().contains("invalid_rule"), "{ans}");
+    assert!(
+        ans.to_string()
+            .contains("/action_types/probe_actor/rules/0/set/count"),
+        "{ans}"
+    );
+    // A string destination holds.
+    let (code, ans) = check_schema_bytes(
+        &t,
+        &rule(json!({"kind":"$actor.role","note":"$actor.trust","count":1})),
+    );
+    assert_eq!(code, 0, "{ans}");
+}
+
+#[test]
+fn parameter_named_actor_refused_at_schema_check() {
+    // spec: specs/ont/action.md#R120
+    let t = Temp::new();
+    let bytes = work_with_actions(json!({"probe_actor": {
+        "description": "Probe.",
+        "parameters": {"actor": {"type": "string", "required": true}},
+        "submission_criteria": [],
+        "rules": [{"create_object": "probe", "set": {"kind":"$actor","note":"x","count":1}}]
+    }}));
+    let (code, ans) = check_schema_bytes(&t, &bytes);
+    assert_eq!(code, 2, "{ans}");
+    assert!(ans.to_string().contains("invalid_name"), "{ans}");
+    assert!(
+        ans.to_string()
+            .contains("/action_types/probe_actor/parameters/actor"),
+        "{ans}"
+    );
+}

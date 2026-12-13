@@ -379,6 +379,9 @@ pub(crate) fn check_parameters_size(params: &Value) -> Result<(), Failure> {
     }
     Ok(())
 }
+/// The actor's trust value the log, the apply answer and a rule's
+/// `$actor.trust` all read (`specs/ont/action.md` R13, R120).
+pub(crate) const ACTOR_TRUST: &str = "self_reported";
 pub(crate) fn actor_json(
     ctx: &Context,
     identity: &EngineIdentity,
@@ -405,7 +408,7 @@ pub(crate) fn actor_json(
     m.insert("host".into(), json!(identity.host));
     m.insert("claimed".into(), json!(claimed));
     m.insert("client".into(), json!(client));
-    m.insert("actor_trust".into(), json!("self_reported"));
+    m.insert("actor_trust".into(), json!(ACTOR_TRUST));
     if let Some(a) = agent {
         m.insert("agent".into(), json!(a));
     }
@@ -1376,6 +1379,9 @@ struct Planner<'a> {
     set: &'a SchemaSet,
     snap: Snapshot,
     params: &'a BTreeMap<String, Value>,
+    /// The actor the log records for this call (R12, R13): `$actor.role`
+    /// and `$actor.trust` read it (R120).
+    actor: &'a Value,
     action_id: String,
     now: u64,
     basis: BTreeMap<String, Value>,
@@ -1392,6 +1398,21 @@ impl<'a> Planner<'a> {
                 };
                 if p == "now" {
                     return Ok(Some(json!(application_time(self.now)?)));
+                }
+                // R120: the actor the engine resolved, never a parameter.
+                if let Some(member @ ("role" | "trust")) = p.strip_prefix("actor.") {
+                    let key = if member == "role" { "role" } else { "actor_trust" };
+                    return self
+                        .actor
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map(|v| Some(json!(v)))
+                        .ok_or_else(|| {
+                            Refusal::new("rule_value_unavailable")
+                                .with("parameter", json!("actor"))
+                                .with("property", json!(member))
+                                .into()
+                        });
                 }
                 if let Some((name, prop)) = p.split_once('.') {
                     let Some(value) = self.params.get(name) else {
@@ -2970,6 +2991,7 @@ fn validate_with(
             set,
             snap: snap.clone(),
             params: &params,
+            actor: &actor,
             action_id,
             now: ctx.now,
             basis: BTreeMap::new(),
@@ -3195,6 +3217,7 @@ pub(crate) fn apply_in_tx(
         set: &tx_set,
         snap: snap.clone(),
         params: &tparams,
+        actor,
         action_id: action_id.clone(),
         now: ctx.now,
         basis: BTreeMap::new(),
@@ -3583,7 +3606,7 @@ fn apply_found_sql(
     Ok(Answer::Enveloped {
         pins: pins_for(&set, &schema.domain),
         revision,
-        result: json!({"outcome":outcome,"action_id":action_id,"edits":edits,"action_type":req.action_type,"actor_trust":"self_reported"}),
+        result: json!({"outcome":outcome,"action_id":action_id,"edits":edits,"action_type":req.action_type,"actor_trust":ACTOR_TRUST}),
     })
 }
 
@@ -3858,7 +3881,7 @@ fn batch_found_sql(
             "outcome": if replayed { "already_applied" } else { "applied" },
             "request_id": req.request_id,
             "items": items,
-            "actor_trust": "self_reported"
+            "actor_trust": ACTOR_TRUST
         }),
     })
 }
@@ -4152,6 +4175,7 @@ mod tests {
             set: &set,
             snap: Snapshot::default(),
             params: &params,
+            actor: &json!({}),
             action_id: "act-test".to_string(),
             now: 1000,
             basis: BTreeMap::new(),
@@ -4193,6 +4217,7 @@ mod tests {
             set: &set,
             snap: Snapshot::default(),
             params: &params,
+            actor: &Value::Null,
             action_id: "act-feedback".into(),
             now: 1000,
             basis: BTreeMap::new(),
@@ -4235,6 +4260,7 @@ mod tests {
                         set: planner.set,
                         snap: planner.snap.clone(),
                         params: planner.params,
+                        actor: planner.actor,
                         action_id: planner.action_id.clone(),
                         now: planner.now,
                         basis: BTreeMap::new(),
@@ -4432,6 +4458,7 @@ mod tests {
                     set: planner.set,
                     snap: planner.snap.clone(),
                     params: planner.params,
+                    actor: planner.actor,
                     action_id: planner.action_id.clone(),
                     now: planner.now,
                     basis: BTreeMap::new(),

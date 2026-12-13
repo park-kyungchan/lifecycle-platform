@@ -3301,7 +3301,8 @@ pub fn check(schema: &Schema, other_domains_types: &BTreeSet<String>) -> Vec<Vio
         }
         for (pname, param) in &at.parameters {
             let pp = format!("{base}/parameters/{}", esc(pname));
-            if !valid_name(pname) || pname == "now" {
+            // `actor` is the engine's `$actor.<member>` (action.md R120).
+            if !valid_name(pname) || pname == "now" || pname == "actor" {
                 v(codes::INVALID_NAME, pp.clone(), &mut out);
             }
             check_description(param, &pp, &mut out);
@@ -3441,7 +3442,13 @@ pub fn check(schema: &Schema, other_domains_types: &BTreeSet<String>) -> Vec<Vio
                     }
                     continue;
                 }
-                scan_params(schema, at, val, &ptr, true, &mut out);
+                let dest = rule.object_target().and_then(|(_, target)| {
+                    schema
+                        .object_types
+                        .get(target)
+                        .and_then(|t| t.properties.get(key))
+                });
+                scan_rule_value(schema, at, val, dest.map(|p| &p.ty), &ptr, &mut out);
                 if let Some((_, target)) = rule.object_target()
                     && let Some(prop) = schema
                         .object_types
@@ -3487,12 +3494,22 @@ pub fn check(schema: &Schema, other_domains_types: &BTreeSet<String>) -> Vec<Vio
                 }
                 if let Some(val) = &refr.value {
                     let ptr = format!("{tp}/value");
-                    scan_params(schema, at, val, &ptr, true, &mut out);
-                    if let Some(prop) = schema
+                    let dest = schema
                         .object_types
                         .get(&refr.object_type)
-                        .and_then(|t| t.properties.get(&refr.property))
-                    {
+                        .and_then(|t| t.properties.get(&refr.property));
+                    scan_rule_value(
+                        schema,
+                        at,
+                        val,
+                        dest.map(|p| match &p.ty {
+                            PropertyType::Array(a) => &a.array,
+                            ty => ty,
+                        }),
+                        &ptr,
+                        &mut out,
+                    );
+                    if let Some(prop) = dest {
                         let ty = match &prop.ty {
                             PropertyType::Array(a) => &a.array,
                             ty => ty,
@@ -4051,6 +4068,48 @@ fn check_function_value(
     }
 }
 
+/// `scan_params` of a rule's `set` value or `set_reference.value`, which
+/// first reads `$actor.<member>` (action.md R120): a member other than `role`
+/// or `trust` is `unknown_property`, and a destination that is not a string
+/// property (`ty`, when the destination is declared) is `invalid_rule`, each at
+/// the value's pointer; every other string is scanned as before.
+fn scan_rule_value(
+    schema: &Schema,
+    at: &ActionType,
+    val: &Value,
+    ty: Option<&PropertyType>,
+    pointer: &str,
+    out: &mut Vec<Violation>,
+) {
+    match val {
+        Value::String(s) if s.starts_with("$actor.") => {
+            if !matches!(&s["$actor.".len()..], "role" | "trust") {
+                out.push(Violation::new(codes::UNKNOWN_PROPERTY, pointer.into()));
+            } else if ty.is_some_and(|ty| scalar_base(schema, ty) != Some(ScalarType::String)) {
+                out.push(Violation::new(codes::INVALID_RULE, pointer.into()));
+            }
+        }
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                let inner = match ty {
+                    Some(PropertyType::Array(a)) => Some(&*a.array),
+                    other => other,
+                };
+                scan_rule_value(schema, at, item, inner, &format!("{pointer}/{i}"), out);
+            }
+        }
+        Value::Object(map) => {
+            for (k, item) in map {
+                let inner = match ty {
+                    Some(PropertyType::Struct(s)) => s.struct_.get(k),
+                    other => other,
+                };
+                scan_rule_value(schema, at, item, inner, &format!("{pointer}/{}", esc(k)), out);
+            }
+        }
+        _ => scan_params(schema, at, val, pointer, true, out),
+    }
+}
 fn param_name(s: &str) -> Option<&str> {
     s.strip_prefix('$')
 }
