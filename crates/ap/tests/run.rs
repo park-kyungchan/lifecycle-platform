@@ -16398,13 +16398,19 @@ fn pc_r83_an_unborn_head_still_leaves_a_tidy_repository() {
 fn pc_r83_a_prerequisite_subject_of_any_bytes_is_read() {
     let mut f = Fake::new();
     f.pc();
-    // The launch's head has a subject that is not UTF-8: the bundle names it beside its id.
+    // The launch's head has a subject of raw bytes that are not UTF-8 (a commit object written as
+    // is: Git's own commands would re-encode it), which the bundle names beside its id.
     let cwd = f.p("cwd");
-    std::fs::write(f.t.join("message"), b"subject \xff\xfe\n").unwrap();
-    git_in(
-        &cwd,
-        &["commit", "-q", "--allow-empty", "-F", &f.p("message")],
-    );
+    let tree = git_in(&cwd, &["rev-parse", "HEAD^{tree}"]);
+    let parent = git_in(&cwd, &["rev-parse", "HEAD"]);
+    let mut object = format!(
+        "tree {tree}\nparent {parent}\nauthor t <t@t> 1 +0000\ncommitter t <t@t> 1 +0000\n\n"
+    )
+    .into_bytes();
+    object.extend_from_slice(b"subject \xff\xfe\n");
+    std::fs::write(f.t.join("object"), object).unwrap();
+    let raw = git_in(&cwd, &["hash-object", "-t", "commit", "-w", &f.p("object")]);
+    git_in(&cwd, &["update-ref", "refs/heads/main", &raw]);
     let before = git_in(&cwd, &["rev-parse", "HEAD"]);
     f.pc_mode("commit");
     let (v, status) = f.run(&pc_author(&f, "implementer", "x.md")).unwrap();
