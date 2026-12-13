@@ -370,14 +370,14 @@ fn decide(s: &mut impl System, q: &Request, reading: &mut Option<bool>) -> Place
             .max(0.0) as usize;
         let m = (pc.min_available_mb > 0).then(|| (r.available_mb / pc.min_available_mb) as usize);
         let bound = m.map_or(l, |m| m.min(l));
-        if let Some(n) = count_on_pc(s, q.store.as_deref(), deadline) {
-            if n >= bound {
-                return Place::Here(if m.is_some_and(|m| m < l) {
-                    "pc_memory_low"
-                } else {
-                    "pc_busy"
-                });
-            }
+        if let Some(n) = count_on_pc(s, q.store.as_deref(), deadline)
+            && n >= bound
+        {
+            return Place::Here(if m.is_some_and(|m| m < l) {
+                "pc_memory_low"
+            } else {
+                "pc_busy"
+            });
         }
     }
     let user = stages.ssh.split_once('@').map_or("", |(u, _)| u);
