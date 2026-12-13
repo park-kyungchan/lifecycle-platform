@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""The work schema is held against five design anti-patterns.
+"""A schema is held against five design anti-patterns.
 
-Usage: python3 -I -B ci/check-schema-design.py [<repository root>]
+Usage: python3 -I -B ci/check-schema-design.py [--schema <path>] [<repository root>]
 
-It reads ontology/work.schema.json and ci/schema-design-debt.json of the root (the current directory without an
-argument) and, only when the debt file holds a waiver, the committer date of HEAD of the root, read with
-`git -C <root> log -1 --format=%cI HEAD`, its calendar date as written (never the wall clock). It writes nothing.
-It reads only the head: a new offender added to the debt list passes. That the list only shrinks is held by the
-review of the debt file's diff, not by this script.
+Without `--schema`, it reads ontology/work.schema.json and ci/schema-design-debt.json of the root (the current
+directory without an argument) and, only when the debt file holds a waiver, the committer date of HEAD of the root,
+read with `git -C <root> log -1 --format=%cI HEAD`, its calendar date as written (never the wall clock). With
+`--schema <path>`, it reads that schema (relative to the root when not absolute) with no debt list and no waivers. It
+writes nothing. It reads only the head: a new offender added to the debt list passes. That the list only shrinks is
+held by the review of the debt file's diff, not by this script.
 
 The classes. A name is `<object_type>.<property>` for a property and the type's or action's own name otherwise.
 A word is a part of a name between underscores.
@@ -264,12 +265,16 @@ def given(waiver, member):
     return isinstance(value, str) and value.strip() != ''
 
 
-def run(root):
-    schema = load(root, SCHEMA)
-    data = load(root, DEBT)
+def run(root, schema_path=None):
+    schema = load(root, SCHEMA if schema_path is None else schema_path)
+    if schema_path is None:
+        data = load(root, DEBT)
+        debt = debt_of(data)
+        waivers = waivers_of(data)
+    else:
+        debt = {cls: [] for cls in CLASSES}
+        waivers = []
     offenders = {cls: list(dict.fromkeys(FINDERS[cls](schema))) for cls in CLASSES}
-    debt = debt_of(data)
-    waivers = waivers_of(data)
     today = None
     if waivers:
         today = head_date(root)
@@ -326,10 +331,40 @@ def run(root):
     return lines, 1 if outside or errors else 0
 
 
+def parse_args(argv):
+    schema_path = None
+    positional = []
+    i = 1
+    while i < len(argv):
+        arg = argv[i]
+        if arg == '--schema':
+            if schema_path is not None or i + 1 >= len(argv) or not argv[i + 1]:
+                return None, None
+            schema_path = argv[i + 1]
+            i += 2
+        elif arg.startswith('--schema='):
+            value = arg.split('=', 1)[1]
+            if schema_path is not None or not value:
+                return None, None
+            schema_path = value
+            i += 1
+        elif arg.startswith('-'):
+            return None, None
+        else:
+            positional.append(arg)
+            i += 1
+    if len(positional) > 1:
+        return None, None
+    return (positional[0] if positional else '.'), schema_path
+
+
 def main(argv):
-    root = argv[1] if len(argv) > 1 else '.'
+    root, schema_path = parse_args(argv)
+    if root is None:
+        print('usage: ci/check-schema-design.py [--schema <path>] [<repository root>]', file=sys.stderr)
+        return 2
     try:
-        lines, code = run(root)
+        lines, code = run(root, schema_path=schema_path)
     except Unreadable as error:
         print('schema-design: %s' % error, file=sys.stderr)
         return 2

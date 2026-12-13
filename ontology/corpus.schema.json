@@ -1,0 +1,203 @@
+{
+  "format": "ontology-schema/v1",
+  "domain": "corpus",
+  "version": 1,
+  "namespace": {"instance": "vps://palantirkc", "account": "root"},
+  "scope_keys": [],
+  "value_types": {
+    "corpus_area": {"base": "string", "enum": ["palantir", "anthropic"]},
+    "corpus_class": {"base": "string", "enum": ["documentation", "writing", "talk"]},
+    "publisher_state": {"base": "string", "enum": ["listed", "removed", "unlisted"]},
+    "release_status": {"base": "string", "enum": ["candidate", "published", "rolled_back"]},
+    "ruling_status": {"base": "string", "enum": ["open", "closed"]},
+    "citation_verdict": {"base": "string", "enum": ["exact", "moved", "changed", "unresolved", "unpinned"]},
+    "nonempty_text": {"base": "string", "pattern": "^[\\s\\S]+$"},
+    "utc_time": {"base": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"},
+    "nonneg_integer": {"base": "integer", "min": 0}
+  },
+  "sources": {
+    "publications": {"kind": "records", "glob": ["/root/workspace/external/reference-docs/palantir/index/items.jsonl", "/root/workspace/external/reference-docs/anthropic/index/items.jsonl"], "time_member": "time", "complete_listing": true, "fresh_for_s": 86400}
+  },
+  "object_types": {
+    "publication": {
+      "description": "One public corpus document or talk indexed from items.jsonl.",
+      "owner": {"source": "publications"},
+      "primary_key": {"from": "/item"},
+      "title": "path",
+      "properties": {
+        "area": {"type": {"value_type": "corpus_area"}, "required": true, "from": "/area", "description": "Top-level corpus area (palantir or anthropic)."},
+        "class": {"type": {"value_type": "corpus_class"}, "required": true, "from": "/class", "description": "Authority class of the copy (documentation, writing or talk)."},
+        "path": {"type": "string", "required": true, "from": "/path", "description": "Root-relative Markdown path in the corpus repository."},
+        "source": {"type": "string", "required": false, "from": "/source", "description": "Publisher canonical URL when present on the manifest row."},
+        "title": {"type": "string", "required": false, "from": "/title", "description": "Document or talk title rendered in the manifest."},
+        "sha256": {"type": "string", "required": true, "from": "/sha256", "description": "SHA-256 digest of the rendered Markdown copy."},
+        "aliases": {"type": {"array": "string"}, "required": true, "from": "/aliases", "description": "Prior or redirected URLs that resolve to this publication."},
+        "publisher_state": {"type": {"value_type": "publisher_state"}, "required": false, "from": "/publisher_state", "description": "Publisher availability state (listed, removed or unlisted)."},
+        "duplicate_of": {"type": {"ref": "publication"}, "required": false, "from": "/duplicate_of", "description": "Canonical publication this mirror copy duplicates."}
+      }
+    },
+    "publication_ruling": {
+      "description": "One steward withdrawal ruling on a corpus publication, open until restored.",
+      "owner": "ontology",
+      "primary_key": {"from": "$action_id"},
+      "title": "reason",
+      "properties": {
+        "publication": {"type": {"ref": "publication"}, "required": true, "description": "Publication excluded from serving while this ruling is open."},
+        "status": {"type": {"value_type": "ruling_status"}, "required": true, "description": "Lifecycle state of the ruling (open or closed)."},
+        "reason": {"type": {"value_type": "nonempty_text"}, "required": true, "description": "Why the steward withdrew this publication."},
+        "decided_at": {"type": {"value_type": "utc_time"}, "required": true, "description": "Trusted UTC timestamp when the withdrawal ruling was applied."},
+        "closed_at": {"type": {"value_type": "utc_time"}, "required": false, "description": "Trusted UTC timestamp when the ruling was closed by restore_publication."},
+        "close_reason": {"type": {"value_type": "nonempty_text"}, "required": false, "description": "Why the steward closed this withdrawal ruling."}
+      }
+    },
+    "search_release": {
+      "description": "One immutable, content-addressed search index release proposed, published or rolled back.",
+      "owner": "ontology",
+      "primary_key": {"from": "/native_key"},
+      "title": "manifest_digest",
+      "properties": {
+        "manifest_digest": {"type": {"value_type": "nonempty_text"}, "required": true, "description": "SHA-256 digest of the release manifest JSON."},
+        "corpus_commit": {"type": {"value_type": "nonempty_text"}, "required": true, "description": "Git commit of lifecycle-corpus the release was built from."},
+        "recipe": {"type": {"value_type": "nonempty_text"}, "required": true, "description": "Chunker, prefix, embedding and lexical tokenizer recipe identifier."},
+        "status": {"type": {"value_type": "release_status"}, "required": true, "description": "Lifecycle state of the release (candidate, published or rolled_back)."},
+        "parent": {"type": {"ref": "search_release"}, "required": false, "description": "Baseline release this candidate is gated against."},
+        "replaces": {"type": {"ref": "search_release"}, "required": false, "description": "Previously served published release that this publication replaced."},
+        "sealed_documentation": {"type": {"value_type": "nonneg_integer"}, "required": false, "description": "Sealed retrieval score on the documentation class."},
+        "sealed_writing": {"type": {"value_type": "nonneg_integer"}, "required": false, "description": "Sealed retrieval score on the writing class."},
+        "sealed_transcript": {"type": {"value_type": "nonneg_integer"}, "required": false, "description": "Sealed retrieval score on the transcript class."},
+        "authority_defects": {"type": {"value_type": "nonneg_integer"}, "required": false, "description": "Count of documentation or writing questions outranked by a transcript."},
+        "eval_digest": {"type": {"value_type": "nonempty_text"}, "required": false, "description": "SHA-256 digest of the sealed evaluation artifact that scored this candidate."},
+        "proposed_at": {"type": {"value_type": "utc_time"}, "required": true, "description": "Trusted UTC timestamp when propose_release recorded this candidate."},
+        "published_at": {"type": {"value_type": "utc_time"}, "required": false, "description": "Trusted UTC timestamp when publish_release published this release."},
+        "rolled_back_at": {"type": {"value_type": "utc_time"}, "required": false, "description": "Trusted UTC timestamp when rollback_release rolled this release back."},
+        "rollback_reason": {"type": {"value_type": "nonempty_text"}, "required": false, "description": "Why the steward rolled this published release back."}
+      }
+    },
+    "citation": {
+      "description": "One pinned corpus passage cited as evidence by a decision or document.",
+      "owner": "ontology",
+      "primary_key": {"from": "/native_key"},
+      "title": "pinned",
+      "properties": {
+        "pinned": {"type": {"value_type": "nonempty_text"}, "required": true, "description": "Pinned corpus span of the form path:a-b@<12-hex-sha256>."},
+        "quote_sha256": {"type": {"value_type": "nonempty_text"}, "required": true, "description": "SHA-256 digest of the cited lines."},
+        "citing_file": {"type": {"value_type": "nonempty_text"}, "required": true, "description": "Repository path of the document that cites the passage."},
+        "citing_commit": {"type": {"value_type": "nonempty_text"}, "required": true, "description": "Git commit of the citing document when the citation was recorded."},
+        "last_verdict": {"type": {"value_type": "citation_verdict"}, "required": true, "description": "Latest offline resolve verdict (exact, moved, changed, unresolved or unpinned)."},
+        "recorded_at": {"type": {"value_type": "utc_time"}, "required": true, "description": "Trusted UTC timestamp when record_citation stored this citation."},
+        "publication": {"type": {"ref": "publication"}, "required": false, "description": "Indexed corpus publication that holds the cited passage when available."}
+      }
+    }
+  },
+  "link_types": {
+    "publication_duplicate": {"from": "publication", "via": "duplicate_of", "to": "publication", "cardinality": "many_to_one", "names": {"forward": "duplicate_of", "reverse": "duplicates"}},
+    "release_parent": {"from": "search_release", "via": "parent", "to": "search_release", "cardinality": "many_to_one", "names": {"forward": "parent_release", "reverse": "child_releases"}},
+    "release_replaces": {"from": "search_release", "via": "replaces", "to": "search_release", "cardinality": "many_to_one", "names": {"forward": "replaced_release", "reverse": "replacing_releases"}},
+    "ruling_publication": {"from": "publication_ruling", "via": "publication", "to": "publication", "cardinality": "many_to_one", "names": {"forward": "ruled_publication", "reverse": "rulings"}},
+    "citation_publication": {"from": "citation", "via": "publication", "to": "publication", "cardinality": "many_to_one", "names": {"forward": "cited_publication", "reverse": "citations"}}
+  },
+  "action_types": {
+    "propose_release": {
+      "description": "Record a candidate search release with its manifest digest, corpus commit, recipe and optional sealed scores.",
+      "parameters": {
+        "search_release": {"type": {"ref": "search_release"}, "required": true, "description": "Identifier of the candidate search release to create."},
+        "manifest_digest": {"type": {"value_type": "nonempty_text"}, "required": true, "description": "SHA-256 digest of the release manifest."},
+        "corpus_commit": {"type": {"value_type": "nonempty_text"}, "required": true, "description": "Corpus Git commit the release was built from."},
+        "recipe": {"type": {"value_type": "nonempty_text"}, "required": true, "description": "Index build recipe identifier."},
+        "parent": {"type": {"ref": "search_release"}, "required": false, "description": "Baseline release this candidate is gated against."},
+        "sealed_documentation": {"type": {"value_type": "nonneg_integer"}, "required": false, "description": "Sealed retrieval score on the documentation class."},
+        "sealed_writing": {"type": {"value_type": "nonneg_integer"}, "required": false, "description": "Sealed retrieval score on the writing class."},
+        "sealed_transcript": {"type": {"value_type": "nonneg_integer"}, "required": false, "description": "Sealed retrieval score on the transcript class."},
+        "authority_defects": {"type": {"value_type": "nonneg_integer"}, "required": false, "description": "Count of documentation or writing questions outranked by a transcript."},
+        "eval_digest": {"type": {"value_type": "nonempty_text"}, "required": false, "description": "SHA-256 digest of the sealed evaluation artifact."}
+      },
+      "submission_criteria": [
+        {"code": "parent_missing", "message": "The parent release must exist before proposing a child release.", "none": [{"all": [{"present": "$parent"}, {"none": [{"exists": "$parent"}]}]}]}
+      ],
+      "rules": [
+        {"create_object": "search_release", "set": {"manifest_digest": "$manifest_digest", "corpus_commit": "$corpus_commit", "recipe": "$recipe", "status": "candidate", "parent": "$parent", "sealed_documentation": "$sealed_documentation", "sealed_writing": "$sealed_writing", "sealed_transcript": "$sealed_transcript", "authority_defects": "$authority_defects", "eval_digest": "$eval_digest", "proposed_at": "$now"}}
+      ]
+    },
+    "publish_release": {
+      "description": "Publish a candidate release that passes release_gate and replaces the sole served release (or none when none is served).",
+      "parameters": {
+        "search_release": {"type": {"ref": "search_release"}, "required": true, "description": "Candidate search release to publish."},
+        "replaces": {"type": {"ref": "search_release"}, "required": false, "description": "Sole currently served published release that this publication replaces."}
+      },
+      "submission_criteria": [
+        {"code": "not_candidate", "message": "Only a candidate release may be published.", "all": [{"exists": "$search_release"}, {"eq": ["$search_release.status", "candidate"]}]},
+        {"code": "release_gate_failed", "message": "The candidate release did not pass release_gate.", "all": [{"eq": [{"fn": "release_gate", "args": {"candidate": "$search_release"}}, true]}]},
+        {"code": "not_the_served_release", "message": "replaces must name the sole served release, or be omitted when none is served.", "any": [{"all": [{"none": [{"present": "$replaces"}]}, {"eq": [{"fn": "served_releases", "args": {}}, 0]}]}, {"all": [{"present": "$replaces"}, {"exists": "$replaces"}, {"eq": ["$replaces.status", "published"]}, {"eq": [{"fn": "served_releases", "args": {"except": "$replaces"}}, 0]}]}]}
+      ],
+      "rules": [
+        {"modify_object": "search_release", "target": "$search_release", "set": {"status": "published", "published_at": "$now", "replaces": "$replaces"}}
+      ]
+    },
+    "rollback_release": {
+      "description": "Roll back a published search release with a recorded reason.",
+      "parameters": {
+        "search_release": {"type": {"ref": "search_release"}, "required": true, "description": "Published search release to roll back."},
+        "reason": {"type": {"value_type": "nonempty_text"}, "required": true, "description": "Why the published release is rolled back."}
+      },
+      "submission_criteria": [
+        {"code": "not_published", "message": "Only a published release may be rolled back.", "all": [{"exists": "$search_release"}, {"eq": ["$search_release.status", "published"]}]}
+      ],
+      "rules": [
+        {"modify_object": "search_release", "target": "$search_release", "set": {"status": "rolled_back", "rolled_back_at": "$now", "rollback_reason": "$reason"}}
+      ]
+    },
+    "withdraw_publication": {
+      "description": "Open a withdrawal ruling on an indexed corpus publication that has no open ruling.",
+      "parameters": {
+        "publication": {"type": {"ref": "publication"}, "required": true, "description": "Indexed corpus publication to withdraw from serving."},
+        "reason": {"type": {"value_type": "nonempty_text"}, "required": true, "description": "Why the publication is withdrawn."}
+      },
+      "submission_criteria": [
+        {"code": "publication_missing", "message": "The publication must be indexed before it can be withdrawn.", "all": [{"exists": "$publication"}]},
+        {"code": "ruling_already_open", "message": "An open withdrawal ruling already exists for this publication.", "none": [{"all": [{"exists": "$publication"}, {"linked": {"link": "rulings", "from": "$publication", "where": {"all": [{"eq": ["status", "open"]}]}}}]}]}
+      ],
+      "rules": [
+        {"create_object": "publication_ruling", "set": {"publication": "$publication", "status": "open", "reason": "$reason", "decided_at": "$now"}}
+      ]
+    },
+    "restore_publication": {
+      "description": "Close an open withdrawal ruling on a corpus publication with a recorded reason.",
+      "parameters": {
+        "publication_ruling": {"type": {"ref": "publication_ruling"}, "required": true, "description": "Open withdrawal ruling to close."},
+        "reason": {"type": {"value_type": "nonempty_text"}, "required": true, "description": "Why the publication is restored."}
+      },
+      "submission_criteria": [
+        {"code": "ruling_not_open", "message": "Only an open ruling may be closed.", "all": [{"exists": "$publication_ruling"}, {"eq": ["$publication_ruling.status", "open"]}]}
+      ],
+      "rules": [
+        {"modify_object": "publication_ruling", "target": "$publication_ruling", "set": {"status": "closed", "closed_at": "$now", "close_reason": "$reason"}}
+      ]
+    },
+    "record_citation": {
+      "description": "Record a pinned corpus passage cited as evidence by a document or decision.",
+      "parameters": {
+        "citation": {"type": {"ref": "citation"}, "required": true, "description": "Identifier of the citation object to create."},
+        "pinned": {"type": {"value_type": "nonempty_text"}, "required": true, "description": "Pinned corpus span path:a-b@<12-hex-sha256>."},
+        "quote_sha256": {"type": {"value_type": "nonempty_text"}, "required": true, "description": "SHA-256 digest of the quoted lines."},
+        "citing_file": {"type": {"value_type": "nonempty_text"}, "required": true, "description": "Path of the document citing this passage."},
+        "citing_commit": {"type": {"value_type": "nonempty_text"}, "required": true, "description": "Git commit of the citing document."},
+        "last_verdict": {"type": {"value_type": "citation_verdict"}, "required": true, "description": "Offline resolve verdict of the pinned citation."},
+        "publication": {"type": {"ref": "publication"}, "required": false, "description": "Indexed publication holding the cited passage when available."}
+      },
+      "submission_criteria": [],
+      "rules": [
+        {"create_object": "citation", "set": {"pinned": "$pinned", "quote_sha256": "$quote_sha256", "citing_file": "$citing_file", "citing_commit": "$citing_commit", "last_verdict": "$last_verdict", "recorded_at": "$now", "publication": "$publication"}}
+      ]
+    }
+  },
+  "functions": {
+    "release_gate": {"kind": "sql", "description": "True when candidate has no parent, or its sealed scores are not below parent in any class present on parent and its authority defects are not higher.", "parameters": {"candidate": {"type": {"ref": "search_release"}, "required": true, "description": "Candidate search release to evaluate."}}, "returns": "boolean", "sql": "SELECT iif(EXISTS(SELECT 1 FROM object_search_release AS c LEFT JOIN object_search_release AS p ON p._key = json_extract(c.parent, '$.native_key') WHERE c._key = json_extract(:candidate, '$.native_key') AND (c.parent IS NULL OR (p._key IS NOT NULL AND (p.sealed_documentation IS NULL OR (c.sealed_documentation IS NOT NULL AND c.sealed_documentation >= p.sealed_documentation)) AND (p.sealed_writing IS NULL OR (c.sealed_writing IS NOT NULL AND c.sealed_writing >= p.sealed_writing)) AND (p.sealed_transcript IS NULL OR (c.sealed_transcript IS NOT NULL AND c.sealed_transcript >= p.sealed_transcript)) AND (p.authority_defects IS NULL OR (c.authority_defects IS NOT NULL AND c.authority_defects <= p.authority_defects))))), 1, 0) AS passed", "answer_bytes": 1024},
+    "withdrawn_items": {"kind": "sql", "description": "Each open withdrawal ruling with its publication item key, path, ruling key and reason, ordered by path.", "parameters": {}, "returns": {"array": {"struct": {"item": "string", "path": "string", "ruling": "string", "reason": "string"}}}, "sql": "SELECT p._key AS item, p.path AS path, r._key AS ruling, r.reason AS reason FROM object_publication_ruling AS r JOIN object_publication AS p ON p._key = json_extract(r.publication, '$.native_key') WHERE r.status = 'open' ORDER BY p.path ASC, r._key ASC", "answer_bytes": 262144},
+    "served_releases": {"kind": "sql", "description": "Count of published releases that no published release replaces, optionally excluding one release.", "parameters": {"except": {"type": {"ref": "search_release"}, "required": false, "description": "Optional release excluded from the served count."}}, "returns": "integer", "sql": "SELECT count(*) AS count FROM object_search_release AS r WHERE r.status = 'published' AND (:except IS NULL OR r._key != json_extract(:except, '$.native_key')) AND NOT EXISTS (SELECT 1 FROM object_search_release AS newer WHERE newer.status = 'published' AND json_extract(newer.replaces, '$.native_key') = r._key)", "answer_bytes": 1024}
+  },
+  "grants": [
+    {"principal": "agent", "scope": {}, "read": ["publication", "publication_ruling", "search_release", "citation"], "derive": ["publication", "publication_ruling", "search_release", "citation"], "actions": [], "functions": ["release_gate", "withdrawn_items", "served_releases"]},
+    {"principal": "agent", "role": "corpus_intake", "scope": {}, "read": ["publication", "publication_ruling", "search_release", "citation"], "derive": ["publication", "publication_ruling", "search_release", "citation"], "actions": ["propose_release", "record_citation"], "functions": ["release_gate", "withdrawn_items", "served_releases"]},
+    {"principal": "agent", "role": "corpus_steward", "scope": {}, "read": ["publication", "publication_ruling", "search_release", "citation"], "derive": ["publication", "publication_ruling", "search_release", "citation"], "actions": ["publish_release", "rollback_release", "withdraw_publication", "restore_publication"], "functions": ["release_gate", "withdrawn_items", "served_releases"]}
+  ]
+}

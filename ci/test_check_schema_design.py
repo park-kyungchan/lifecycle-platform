@@ -95,9 +95,14 @@ class CheckSchemaDesignTest(unittest.TestCase):
             env["GIT_AUTHOR_DATE"] = date
         subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, env=env)
 
-    def run_in(self, root):
-        done = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), str(root)], capture_output=True, text=True,
-                              env=GIT_ENV)
+    def run_in(self, root, *extra):
+        done = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), *extra, str(root)], capture_output=True,
+                              text=True, env=GIT_ENV)
+        return done.returncode, done.stdout.splitlines(), done.stderr
+
+    def run_args(self, *args):
+        done = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), *args], capture_output=True, text=True,
+                              env=GIT_ENV, cwd=str(REPO))
         return done.returncode, done.stdout.splitlines(), done.stderr
 
     def with_schema(self, change):
@@ -301,6 +306,44 @@ class CheckSchemaDesignTest(unittest.TestCase):
         self.run_in(root)
         after = sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if ".git/" not in p.as_posix() + "/")
         self.assertEqual(before, after)
+
+    def test_schema_option_checks_a_clean_schema_without_a_debt_file(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        clean = {
+            "format": "ontology-schema/v1",
+            "domain": "clean",
+            "object_types": {
+                "box": {"properties": {"label": prop(), "lid": ref("lid")}},
+                "lid": {"properties": {"size": prop("integer")}},
+            },
+            "action_types": {
+                "create_box": {"parameters": {}, "rules": [{"create_object": "box", "set": {"label": "$l"}}]},
+            },
+        }
+        path = Path(tmp.name) / "clean.schema.json"
+        path.write_text(json.dumps(clean), encoding="utf-8")
+        code, lines, err = self.run_args("--schema", str(path))
+        self.assertEqual((code, err), (0, ""), lines)
+        self.assertEqual(lines[-1], "schema-design: 0 offenders, 0 debt, 0 waived, 0 errors")
+
+    def test_schema_option_checks_corpus_schema_cleanly(self):
+        code, lines, err = self.run_args("--schema", "ontology/corpus.schema.json")
+        self.assertEqual((code, err), (0, ""), lines)
+        self.assertEqual(lines[-1], "schema-design: 0 offenders, 0 debt, 0 waived, 0 errors")
+
+    def test_schema_option_ignores_debt_and_fails_on_offenders(self):
+        root = self.make()
+        code, lines, err = self.run_in(root, "--schema", "ontology/work.schema.json")
+        self.assertEqual((code, err), (1, ""))
+        self.assertEqual(lines[-1], "schema-design: 5 offenders, 0 debt, 0 waived, 0 errors")
+
+    def test_schema_option_usage_and_unreadable_exit_two(self):
+        for args in (("--schema",), ("--schema=",), ("--unknown",), ("--schema", "a", "--schema", "b")):
+            code, _, err = self.run_args(*args)
+            self.assertEqual(code, 2, (args, err))
+        code, _, err = self.run_args("--schema", "/nonexistent/missing.schema.json")
+        self.assertEqual(code, 2, err)
 
 
 if __name__ == "__main__":
