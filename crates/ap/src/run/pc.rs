@@ -30,9 +30,11 @@ const SCRIPT: &str = include_str!("../check/stage.sh");
 /// `exp` of Codex's `<directory>/auth.json` token, nothing for `agy`. When Claude's end is a number
 /// within now plus the fourth argument (the look's seconds), it first runs the account's own
 /// `claude auth status` (bounded to 30 s, its output and exit discarded), which refreshes a sign-in
-/// near its end, and reads the end again; it prints the last reading. No other CLI is called. Then the
-/// `HEAD` file of the key's repository, read as text. It runs no Windows program and writes nothing
-/// but what `check` and the account's Claude CLI make.
+/// near its end, and reads the end again; it prints the last reading. No other CLI is called. Then
+/// `stages <n>` (R77): the sixth argument, a `python3 -I` program, counts under `timeout 5` the
+/// key locks held in the directory `locks` beside the first argument's `repos`; it takes and
+/// writes nothing that outlasts it. Then the `HEAD` file of the key's repository, read as text. It
+/// runs no Windows program and writes nothing but what `check` and the account's Claude CLI make.
 const PROBE: &str = r#"if [ -r "$HOME/.profile" ]; then . "$HOME/.profile" >/dev/null 2>&1 </dev/null; fi
 cli=$5
 case $cli in
@@ -67,6 +69,7 @@ case $4 in '' | *[!0-9]*) ;; *)
   esac ;;
 esac
 printf 'expires %s\n' "$e"
+printf 'stages %s\n' "$(timeout 5 python3 -I -c "$6" "$1" </dev/null 2>/dev/null | head -n 1)"
 printf 'head '
 [ -L "$1/HEAD" ] || head -c 80 -- "$1/HEAD" 2>/dev/null
 printf '\n'
@@ -96,6 +99,48 @@ try:
 except Exception:
     print("-")
 "#;
+/// The program that counts the stages in flight on the PC (R77): the regular files, not links, directly
+/// in the directory `locks` beside `repos` of its argument (the key's repository), whose name is 16
+/// characters of `0-9a-f` and on which a shared `flock` attempt that does not wait fails. A lock it
+/// gets is released at once; a file it cannot open is counted; a vanished one is not. It prints 0
+/// where `locks` is absent and nothing where `locks` cannot be listed (not a directory, a link,
+/// unreadable), so that the probe is then unreadable (`pc_unreachable`) on purpose.
+const STAGES: &str = r#"import errno, fcntl, os, re, stat, sys
+d = os.path.join(os.path.dirname(os.path.dirname(sys.argv[1])), "locks")
+try:
+    m = os.lstat(d)
+except FileNotFoundError:
+    print(0)
+    sys.exit(0)
+if not stat.S_ISDIR(m.st_mode):
+    sys.exit(1)
+n = 0
+for name in os.listdir(d):
+    if not re.fullmatch(r"[0-9a-f]{16}", name):
+        continue
+    p = os.path.join(d, name)
+    try:
+        if not stat.S_ISREG(os.lstat(p).st_mode):
+            continue
+    except FileNotFoundError:
+        continue
+    try:
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        continue
+    except OSError as e:
+        if e.errno != errno.ELOOP:
+            n += 1
+        continue
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        n += 1
+    finally:
+        os.close(fd)
+print(n)
+"#;
 /// The fetch (R60): waits for the key's lock, which the PC's side holds to its end, and once it holds
 /// it prints the lines file of the launch and removes it; without the lock in time it prints nothing,
 /// leaves the file and fails.
@@ -111,7 +156,8 @@ f=$work/egress/$nonce.lines
 if [ -f "$f" ] && [ ! -L "$f" ]; then cat -- "$f" && rm -f -- "$f" || exit 1; fi
 exit 0"#;
 /// The bound of the probe (R58): 30 s for the proxy's `check`, 10 s for each of two readings of the
-/// token's end, 30 s for `claude auth status` and 10 s for the rest. A refresh past its 30 s is ended
+/// token's end, 30 s for `claude auth status` and 10 s for the rest, of which the count of stages
+/// (R77) takes at most 5. A refresh past its 30 s is ended
 /// by its own `timeout` and the probe still answers, so a slow refresh is never `pc_unreachable`.
 const PROBE_MS: u64 = 90_000;
 /// What a Claude token must have left for a look to run on the PC (R58): the PC's side refreshes it
@@ -191,13 +237,15 @@ struct Found {
     ready: bool,
     config: String,
     expires: Option<u64>,
+    /// The stages in flight on the PC at the probe (R77).
+    stages: u64,
     head: Option<String>,
 }
 fn parse(text: &str) -> Option<Found> {
     let mut lines = text.lines();
     let probe = check::probe_line(lines.next()?)?;
-    let (mut programs, mut ready, mut config, mut expires, mut head) =
-        (None, None, None, None, None);
+    let (mut programs, mut ready, mut config, mut expires, mut stages, mut head) =
+        (None, None, None, None, None, None);
     for line in lines {
         if let Some(rest) = line.strip_prefix("programs ") {
             programs = Some(rest == "yes yes yes");
@@ -207,6 +255,12 @@ fn parse(text: &str) -> Option<Found> {
             config = Some(rest.to_owned());
         } else if let Some(rest) = line.strip_prefix("expires ") {
             expires = Some(rest.parse::<u64>().ok());
+        } else if let Some(rest) = line.strip_prefix("stages ") {
+            stages = Some(
+                (matches!(rest.len(), 1..=4) && rest.bytes().all(|c| c.is_ascii_digit()))
+                    .then(|| rest.parse::<u64>().ok())
+                    .flatten(),
+            );
         } else if let Some(rest) = line.strip_prefix("head ") {
             head = Some(Some(rest.to_owned()).filter(|h| check::is_hex(h)));
         }
@@ -218,6 +272,7 @@ fn parse(text: &str) -> Option<Found> {
         ready: ready?,
         config,
         expires: expires?,
+        stages: stages??,
         head: head?,
     })
 }
@@ -236,13 +291,32 @@ pub(crate) fn admitted(runtime: super::Runtime, role: &str, plain: bool) -> bool
 /// or `intent` whose probe was parsed, the probe's reading is recorded on the host object of the PC
 /// before the decisions (R76), once and without a retry; whether the store took it changes no
 /// decision and is the second member (None when nothing was parsed or the request has no target).
-pub(super) fn place(s: &mut impl System, q: &Request) -> (Place, Option<bool>) {
-    let mut reading = None;
-    let place = decide(s, q, &mut reading);
-    (place, reading)
+/// The third is the count of stages the probe found and the bound R77 computed from it, once the
+/// probe was parsed, whatever was decided (R63).
+pub(super) fn place(s: &mut impl System, q: &Request) -> (Place, Option<bool>, Option<(u64, u64)>) {
+    let (mut reading, mut counted) = (None, None);
+    let place = decide(s, q, &mut reading, &mut counted);
+    (place, reading, counted)
+}
+/// The bound on the PC's stages in flight (R77) from the probe's `reading` and `hosts.pc`, with whether
+/// the memory term is the one below the busy term (`pc_memory_low`). From whole numbers only:
+/// T = `busy_load` x CPUs x 100 rounded; L = (T - `load_x100`) / 100 rounded down, 0 when T is not
+/// above the load; M = `available_mb` / `min_available_mb` rounded down, none when that is 0.
+fn bound_of(reading: &check::Reading, pc: &Pc) -> (u64, bool) {
+    let t = (pc.busy_load * reading.cpus as f64 * 100.0).round() as i128;
+    let load = ((t - i128::from(reading.load_x100)).max(0) / 100) as u64;
+    match reading.available_mb.checked_div(pc.min_available_mb) {
+        Some(memory) => (load.min(memory), memory < load),
+        None => (load, false),
+    }
 }
 /// The decisions of `place`, with `reading` set by the recording of R76.
-fn decide(s: &mut impl System, q: &Request, reading: &mut Option<bool>) -> Place {
+fn decide(
+    s: &mut impl System,
+    q: &Request,
+    reading: &mut Option<bool>,
+    counted: &mut Option<(u64, u64)>,
+) -> Place {
     let Some(
         pc @ Pc {
             stages: Some(stages),
@@ -267,13 +341,14 @@ fn decide(s: &mut impl System, q: &Request, reading: &mut Option<bool>) -> Place
     let key = key_of(&q.cwd);
     let repo = format!("{}/repos/{key}", stages.work);
     let text = format!(
-        "bash -c {} ap-stage-probe {} {} {} {} {}",
+        "bash -c {} ap-stage-probe {} {} {} {} {} {}",
         quote(PROBE),
         quote(&repo),
         quote(proxy::PROGRAM),
         quote(EXPIRES),
         quote(&q.timeout.to_string()),
-        quote(q.runtime.word())
+        quote(q.runtime.word()),
+        quote(STAGES)
     );
     let Some(out) = call(s, &["ssh", &stages.ssh, &text], PROBE_MS) else {
         return Place::Here("pc_unreachable");
@@ -284,9 +359,11 @@ fn decide(s: &mut impl System, q: &Request, reading: &mut Option<bool>) -> Place
     // One reading of this host's clock: the reading's time and the sign-in test's now, taken
     // before the write so that a slow write moves neither.
     let wall = s.wall().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let at = crate::watch::utc(wall.as_secs());
+    let r = check::reading_of(&found.probe, found.probe.wsl_mb, &at);
+    let (bound, memory) = bound_of(&r, pc);
+    *counted = Some((found.stages, bound));
     if q.target.is_some() {
-        let at = crate::watch::utc(wall.as_secs());
-        let r = check::reading_of(&found.probe, found.probe.wsl_mb, &at);
         *reading = Some(check::record_host_readings(
             s,
             q.store.as_deref(),
@@ -312,6 +389,10 @@ fn decide(s: &mut impl System, q: &Request, reading: &mut Option<bool>) -> Place
     }
     if let Some(reason) = check::placement(pc, &found.probe) {
         return Place::Here(reason);
+    }
+    // R77: the PC's own count of stages in flight, at or over the bound, keeps the look here.
+    if found.stages >= bound {
+        return Place::Here(if memory { "pc_memory_low" } else { "pc_busy" });
     }
     let user = stages.ssh.split_once('@').map_or("", |(u, _)| u);
     Place::Pc(Box::new(Placed {
