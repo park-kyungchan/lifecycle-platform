@@ -1578,6 +1578,9 @@ mod tests {
             ]},
             {"runtime": "codex", "account": "/codex-a", "windows": [
                 {"pool": "codex", "window": "primary", "remaining_percent": 33.0}
+            ]},
+            {"runtime": "claude", "account": "/claude-a", "windows": [
+                {"window": "five_hour", "remaining_percent": 0.0}
             ]}
         ]});
         let kept_agy_claude = SelectedRoute {
@@ -1661,6 +1664,9 @@ mod tests {
             {"runtime": "agy", "account": "/agy-b", "windows": [
                 {"pool": "Claude and GPT models", "window": "5h", "remaining_percent": 20.0, "disabled": false},
                 {"pool": "Gemini Models", "window": "5h", "remaining_percent": 0.0, "disabled": false}
+            ]},
+            {"runtime": "claude", "account": "/claude-a", "windows": [
+                {"window": "five_hour", "remaining_percent": 0.0}
             ]}
         ]});
         let r_floor = select_route(
