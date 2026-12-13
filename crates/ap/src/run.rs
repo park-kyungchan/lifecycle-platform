@@ -156,14 +156,7 @@ impl Runtime {
         match self {
             Self::Claude => &[],
             Self::Agy => &["skills", "memory", "integration", "answer_schema"],
-            Self::Codex => &[
-                "skills",
-                "memory",
-                "integration",
-                "answer_schema",
-                "resume",
-                "host",
-            ],
+            Self::Codex => &["skills", "memory", "integration", "answer_schema", "resume"],
         }
     }
     /// The roles this runtime builds: Claude, `agy`, and `codex` run every stage role
@@ -3498,8 +3491,13 @@ fn attempt(
         record["session"] = json!(session);
     }
     // An `agy` or `codex` stage's home: the record's on a resume, else a new one named by the fresh id.
-    let agy_existing_home = agy_resume.map(|(h, _)| h).or(q.home.as_deref());
+    // A launch on the PC has no home here: its PC-side home is the PC's own (R59, R79).
+    let agy_existing_home = agy_resume
+        .map(|(h, _)| h)
+        .or(q.home.as_deref())
+        .filter(|_| pc.is_none());
     let home = match q.runtime {
+        _ if pc.is_some() => None,
         Runtime::Agy => Some(match agy_existing_home {
             Some(home) => PathBuf::from(home),
             None => Path::new(account).join("homes").join(&session),
@@ -3570,8 +3568,14 @@ fn attempt(
     let mut staged = None;
     let prompt = match pc {
         Some(p) => {
+            // The CLI's own words, no leading `--` (R59, R79): `agy` holds the placeholder of its
+            // prompt, which the PC's side replaces with the payload's CLI input.
             let mut words = vec![];
-            claude_args(q, &mut words, resume, &session);
+            match q.runtime {
+                Runtime::Claude => claude_args(q, &mut words, resume, &session),
+                Runtime::Agy => words = agy_args(q, None, Some(pc::AGY_PROMPT)),
+                Runtime::Codex => words = codex_args(q),
+            }
             match pc::stage(s, q, p, (lead, ask), &session, &words[1..]) {
                 Ok(made) => {
                     let input = made.input.try_clone();
@@ -3722,9 +3726,9 @@ fn attempt(
     let mut env = q.base_env.clone();
     let cli = argv.len();
     match q.runtime {
-        Runtime::Claude if pc.is_some() => {
-            // The words of the PC's side (R59); the launch's environment is the four variables a
-            // `tailscale` child gets, and nothing else of this host.
+        _ if pc.is_some() => {
+            // The words of the PC's side (R59, R79); the launch's environment is the four
+            // variables a `tailscale` child gets, and nothing else of this host.
             if let (Some(p), Some(made)) = (pc, &staged) {
                 argv.push("--".into());
                 argv.extend(pc::launch_words(p, made));

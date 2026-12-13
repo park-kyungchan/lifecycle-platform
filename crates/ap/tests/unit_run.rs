@@ -7805,14 +7805,19 @@ fn r45_a_look_asks_for_the_pc_while_this_host_is_idle() {
 
 // spec: specs/ap/unit-run.md#R45
 #[test]
-fn r45_no_stages_another_runtime_or_a_large_file_gives_no_host() {
-    let run = |f: &mut F, case: &str| {
-        // This host loaded and the old probe answering free: none of it asks for the PC now.
+fn r45_no_stages_or_a_large_file_gives_no_host_and_an_agy_verifier_asks_as_claudes_does() {
+    let run = |f: &mut F, case: &str, asks: bool| {
+        // This host loaded and the old probe answering free: only the request's own admission
+        // (`ap run`'s, run.md R78 and R79) decides whether the look asks for the PC.
         f.capacity = Some(capacity_of(true, 400));
         f.steps(&["implement", "accept"]);
         let (a, _) = f.ok();
         assert_eq!(a["state"], "merged", "{case} {a}");
-        assert!(look_records(f)[0].get("host").is_none(), "{case}");
+        let look = &look_records(f)[0];
+        match asks {
+            true => assert_eq!(look["host_reason"], "pc_unreachable", "{case} {look}"),
+            false => assert!(look.get("host").is_none(), "{case}"),
+        }
     };
     // (i) `hosts.pc` without `stages`.
     let mut f = F::new();
@@ -7820,8 +7825,9 @@ fn r45_no_stages_another_runtime_or_a_large_file_gives_no_host() {
         json!({"hosts": {"pc": {"ssh": "u@pc-1", "work": f.p("pcchecks"), "busy_load": 0.5}}}),
     );
     forks::settled();
-    run(&mut f, "no stages");
-    // (ii) A verifier of runtime `agy`.
+    run(&mut f, "no stages", false);
+    // (ii) A verifier of runtime `agy` asks as a Claude one does (run.md R79); its implementer,
+    // of the same runtime, is no look and never asks.
     let mut f = F::new();
     pc_world(&mut f, None);
     let file = f.t.join("policy.json");
@@ -7833,12 +7839,12 @@ fn r45_no_stages_another_runtime_or_a_large_file_gives_no_host() {
     let mut policy = read(&file);
     policy["hosts"] = hosts;
     std::fs::write(&file, policy.to_string()).unwrap();
-    run(&mut f, "agy");
+    run(&mut f, "agy", true);
     // (iii) A description file over 1 MiB.
     let mut f = F::new();
     pc_world(&mut f, None);
     f.body = Some("x".repeat((1 << 20) + 1));
-    run(&mut f, "large file");
+    run(&mut f, "large file", false);
 }
 
 // spec: specs/ap/unit-run.md#R45
