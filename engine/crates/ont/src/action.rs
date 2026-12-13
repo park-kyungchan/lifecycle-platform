@@ -1401,7 +1401,11 @@ impl<'a> Planner<'a> {
                 }
                 // R120: the actor the engine resolved, never a parameter.
                 if let Some(member @ ("role" | "trust")) = p.strip_prefix("actor.") {
-                    let key = if member == "role" { "role" } else { "actor_trust" };
+                    let key = if member == "role" {
+                        "role"
+                    } else {
+                        "actor_trust"
+                    };
                     return self
                         .actor
                         .get(key)

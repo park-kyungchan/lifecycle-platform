@@ -4104,7 +4104,14 @@ fn scan_rule_value(
                     Some(PropertyType::Struct(s)) => s.struct_.get(k),
                     other => other,
                 };
-                scan_rule_value(schema, at, item, inner, &format!("{pointer}/{}", esc(k)), out);
+                scan_rule_value(
+                    schema,
+                    at,
+                    item,
+                    inner,
+                    &format!("{pointer}/{}", esc(k)),
+                    out,
+                );
             }
         }
         _ => scan_params(schema, at, val, pointer, true, out),
