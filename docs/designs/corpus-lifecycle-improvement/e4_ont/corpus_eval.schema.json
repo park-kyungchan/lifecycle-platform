@@ -1,0 +1,686 @@
+{
+ "format": "ontology-schema/v1",
+ "domain": "corpus_eval",
+ "version": 1,
+ "namespace": {
+  "instance": "scratch",
+  "account": "fable-eval"
+ },
+ "scope_keys": [],
+ "value_types": {
+  "item_status": {
+   "base": "string",
+   "enum": [
+    "active",
+    "withdrawn"
+   ]
+  },
+  "revision_status": {
+   "base": "string",
+   "enum": [
+    "candidate",
+    "published",
+    "superseded",
+    "withdrawn"
+   ]
+  },
+  "release_status": {
+   "base": "string",
+   "enum": [
+    "candidate",
+    "published",
+    "rolled_back"
+   ]
+  }
+ },
+ "object_types": {
+  "source_item": {
+   "description": "One publisher document or video with a stable identity.",
+   "owner": "ontology",
+   "primary_key": {
+    "from": "/native_key"
+   },
+   "title": "canonical_url",
+   "properties": {
+    "publisher": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 300,
+     "description": "Publisher or feed key."
+    },
+    "source_class": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 300,
+     "description": "documentation, writing or transcript."
+    },
+    "canonical_url": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 300,
+     "description": "Current canonical URL."
+    },
+    "status": {
+     "type": {
+      "value_type": "item_status"
+     },
+     "required": true,
+     "description": "Whether the item may be served."
+    },
+    "withdraw_reason": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 300,
+     "description": "Why it was withdrawn."
+    }
+   }
+  },
+  "source_revision": {
+   "description": "One immutable copy of a source item.",
+   "owner": "ontology",
+   "primary_key": {
+    "from": "/native_key"
+   },
+   "title": "path",
+   "properties": {
+    "item": {
+     "type": {
+      "ref": "source_item"
+     },
+     "required": true,
+     "description": "The item this is a copy of."
+    },
+    "content_sha256": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 300,
+     "description": "SHA-256 of the copy."
+    },
+    "path": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 300,
+     "description": "Path in the corpus repository."
+    },
+    "corpus_commit": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 300,
+     "description": "Commit that added the copy."
+    },
+    "status": {
+     "type": {
+      "value_type": "revision_status"
+     },
+     "required": true,
+     "description": "Lifecycle state."
+    },
+    "superseded_by": {
+     "type": {
+      "ref": "source_revision"
+     },
+     "required": false,
+     "description": "The newer revision."
+    }
+   }
+  },
+  "search_release": {
+   "description": "One immutable manifest of what search serves.",
+   "owner": "ontology",
+   "primary_key": {
+    "from": "/native_key"
+   },
+   "title": "manifest_digest",
+   "properties": {
+    "manifest_digest": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 300,
+     "description": "Digest of the release manifest."
+    },
+    "corpus_commit": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 300,
+     "description": "Corpus commit the release was built from."
+    },
+    "recipe": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 300,
+     "description": "Chunker, context and embedding recipe."
+    },
+    "eval_hit_at_5": {
+     "type": "integer",
+     "required": false,
+     "description": "Gold rows hit in the top five."
+    },
+    "status": {
+     "type": {
+      "value_type": "release_status"
+     },
+     "required": true,
+     "description": "Lifecycle state."
+    },
+    "published_at": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 40,
+     "description": "Trusted time of publication."
+    }
+   }
+  }
+ },
+ "link_types": {
+  "revision_item": {
+   "from": "source_revision",
+   "via": "item",
+   "to": "source_item",
+   "cardinality": "many_to_one",
+   "names": {
+    "forward": "item",
+    "reverse": "revisions"
+   }
+  },
+  "revision_successor": {
+   "from": "source_revision",
+   "via": "superseded_by",
+   "to": "source_revision",
+   "cardinality": "many_to_one",
+   "names": {
+    "forward": "successor",
+    "reverse": "predecessors"
+   }
+  }
+ },
+ "action_types": {
+  "admit_item": {
+   "description": "Admit a source item.",
+   "parameters": {
+    "source_item": {
+     "type": {
+      "ref": "source_item"
+     },
+     "required": true
+    },
+    "publisher": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 300
+    },
+    "source_class": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 300
+    },
+    "canonical_url": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 300
+    }
+   },
+   "submission_criteria": [],
+   "rules": [
+    {
+     "create_object": "source_item",
+     "set": {
+      "publisher": "$publisher",
+      "source_class": "$source_class",
+      "canonical_url": "$canonical_url",
+      "status": "active"
+     }
+    }
+   ]
+  },
+  "admit_revision": {
+   "description": "Admit one copy of an item as a candidate.",
+   "parameters": {
+    "source_revision": {
+     "type": {
+      "ref": "source_revision"
+     },
+     "required": true
+    },
+    "item": {
+     "type": {
+      "ref": "source_item"
+     },
+     "required": true
+    },
+    "content_sha256": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 300
+    },
+    "path": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 300
+    },
+    "corpus_commit": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 300
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "unknown_item",
+     "message": "Admit the item first.",
+     "all": [
+      {
+       "exists": "$item"
+      }
+     ]
+    },
+    {
+     "code": "item_withdrawn",
+     "message": "A withdrawn item takes no revision; restore it first.",
+     "all": [
+      {
+       "eq": [
+        "$item.status",
+        "active"
+       ]
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "create_object": "source_revision",
+     "set": {
+      "item": "$item",
+      "content_sha256": "$content_sha256",
+      "path": "$path",
+      "corpus_commit": "$corpus_commit",
+      "status": "candidate"
+     }
+    }
+   ]
+  },
+  "supersede_revision": {
+   "description": "Publish a candidate revision in place of the published one.",
+   "parameters": {
+    "old": {
+     "type": {
+      "ref": "source_revision"
+     },
+     "required": true
+    },
+    "new": {
+     "type": {
+      "ref": "source_revision"
+     },
+     "required": true
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "old_not_published",
+     "message": "The old revision must be published.",
+     "all": [
+      {
+       "eq": [
+        "$old.status",
+        "published"
+       ]
+      }
+     ]
+    },
+    {
+     "code": "new_not_candidate",
+     "message": "The new revision must be a candidate.",
+     "all": [
+      {
+       "eq": [
+        "$new.status",
+        "candidate"
+       ]
+      }
+     ]
+    },
+    {
+     "code": "other_item",
+     "message": "Both revisions must be of one item.",
+     "all": [
+      {
+       "eq": [
+        "$old.item",
+        "$new.item"
+       ]
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "modify_object": "source_revision",
+     "target": "$old",
+     "set": {
+      "status": "superseded",
+      "superseded_by": "$new"
+     }
+    },
+    {
+     "modify_object": "source_revision",
+     "target": "$new",
+     "set": {
+      "status": "published"
+     }
+    }
+   ]
+  },
+  "publish_revision": {
+   "description": "Publish the first revision of an item.",
+   "parameters": {
+    "source_revision": {
+     "type": {
+      "ref": "source_revision"
+     },
+     "required": true
+    },
+    "source_item": {
+     "type": {
+      "ref": "source_item"
+     },
+     "required": true
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "not_candidate",
+     "message": "Only a candidate is published.",
+     "all": [
+      {
+       "eq": [
+        "$source_revision.status",
+        "candidate"
+       ]
+      }
+     ]
+    },
+    {
+     "code": "other_item",
+     "message": "Name the item of the revision.",
+     "all": [
+      {
+       "eq": [
+        "$source_revision.item",
+        "$source_item"
+       ]
+      }
+     ]
+    },
+    {
+     "code": "item_withdrawn",
+     "message": "The item is withdrawn.",
+     "all": [
+      {
+       "eq": [
+        "$source_item.status",
+        "active"
+       ]
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "modify_object": "source_revision",
+     "target": "$source_revision",
+     "set": {
+      "status": "published"
+     }
+    }
+   ]
+  },
+  "withdraw_item": {
+   "description": "Withdraw an item from every search surface.",
+   "parameters": {
+    "source_item": {
+     "type": {
+      "ref": "source_item"
+     },
+     "required": true
+    },
+    "reason": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 300
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "not_active",
+     "message": "Only an active item is withdrawn.",
+     "all": [
+      {
+       "eq": [
+        "$source_item.status",
+        "active"
+       ]
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "modify_object": "source_item",
+     "set": {
+      "status": "withdrawn",
+      "withdraw_reason": "$reason"
+     }
+    }
+   ]
+  },
+  "restore_item": {
+   "description": "Restore a withdrawn item.",
+   "parameters": {
+    "source_item": {
+     "type": {
+      "ref": "source_item"
+     },
+     "required": true
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "not_withdrawn",
+     "message": "Only a withdrawn item is restored.",
+     "all": [
+      {
+       "eq": [
+        "$source_item.status",
+        "withdrawn"
+       ]
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "modify_object": "source_item",
+     "set": {
+      "status": "active"
+     }
+    }
+   ]
+  },
+  "propose_release": {
+   "description": "Record a candidate search release.",
+   "parameters": {
+    "search_release": {
+     "type": {
+      "ref": "search_release"
+     },
+     "required": true
+    },
+    "manifest_digest": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 300
+    },
+    "corpus_commit": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 300
+    },
+    "recipe": {
+     "type": "string",
+     "required": true,
+     "max_bytes": 300
+    },
+    "eval_hit_at_5": {
+     "type": "integer",
+     "required": false
+    }
+   },
+   "submission_criteria": [],
+   "rules": [
+    {
+     "create_object": "search_release",
+     "set": {
+      "manifest_digest": "$manifest_digest",
+      "corpus_commit": "$corpus_commit",
+      "recipe": "$recipe",
+      "eval_hit_at_5": "$eval_hit_at_5",
+      "status": "candidate"
+     }
+    }
+   ]
+  },
+  "publish_release": {
+   "description": "Promote a candidate release that carries its eval score.",
+   "parameters": {
+    "search_release": {
+     "type": {
+      "ref": "search_release"
+     },
+     "required": true
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "not_candidate",
+     "message": "Only a candidate release is published.",
+     "all": [
+      {
+       "eq": [
+        "$search_release.status",
+        "candidate"
+       ]
+      }
+     ]
+    },
+    {
+     "code": "no_eval",
+     "message": "A release is scored before it is published.",
+     "all": [
+      {
+       "present": "$search_release.eval_hit_at_5"
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "modify_object": "search_release",
+     "set": {
+      "status": "published",
+      "published_at": "$now"
+     }
+    }
+   ]
+  }
+ },
+ "functions": {
+  "servable_revisions": {
+   "kind": "sql",
+   "description": "Published revisions of active items: what a search surface may serve.",
+   "parameters": {},
+   "returns": {
+    "array": {
+     "struct": {
+      "path": "string",
+      "content_sha256": "string"
+     }
+    }
+   },
+   "sql": "SELECT r.path AS path, r.content_sha256 AS content_sha256 FROM object_source_revision AS r JOIN object_source_item AS i ON json_extract(r.item, '$.native_key') = i._key WHERE r.status = 'published' AND i.status = 'active' ORDER BY r.path LIMIT 1000",
+   "answer_bytes": 65536
+  }
+ },
+ "grants": [
+  {
+   "principal": "agent",
+   "scope": {},
+   "read": [
+    "source_item",
+    "source_revision",
+    "search_release"
+   ],
+   "derive": [
+    "source_item",
+    "source_revision",
+    "search_release"
+   ],
+   "actions": [],
+   "functions": [
+    "servable_revisions"
+   ]
+  },
+  {
+   "principal": "agent",
+   "role": "corpus_intake",
+   "scope": {},
+   "read": [
+    "source_item",
+    "source_revision",
+    "search_release"
+   ],
+   "derive": [],
+   "actions": [
+    "admit_item",
+    "admit_revision",
+    "propose_release"
+   ],
+   "functions": [
+    "servable_revisions"
+   ]
+  },
+  {
+   "principal": "agent",
+   "role": "corpus_steward",
+   "scope": {},
+   "read": [
+    "source_item",
+    "source_revision",
+    "search_release"
+   ],
+   "derive": [],
+   "actions": [
+    "admit_item",
+    "admit_revision",
+    "propose_release",
+    "publish_revision",
+    "supersede_revision",
+    "withdraw_item",
+    "restore_item",
+    "publish_release"
+   ],
+   "functions": [
+    "servable_revisions"
+   ]
+  },
+  {
+   "principal": "agent",
+   "role": "retrieval_agent",
+   "scope": {},
+   "read": [],
+   "derive": [],
+   "actions": [],
+   "functions": []
+  }
+ ]
+}

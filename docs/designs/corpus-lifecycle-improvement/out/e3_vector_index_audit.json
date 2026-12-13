@@ -1,0 +1,140 @@
+{
+ "meta": {
+  "updated_at": "2026-12-08T10:27:57Z",
+  "schema_version": "1",
+  "model": "gemini-embedding-001",
+  "dim": "768",
+  "normalized": "1",
+  "dtype": "float16",
+  "repacked_at": "2026-12-08T11:24:25Z"
+ },
+ "meta_keys_missing_for_reproducible_release": [
+  "corpus_commit",
+  "chunker_version",
+  "prefix_recipe",
+  "task_type",
+  "build_id",
+  "source_manifest_digest"
+ ],
+ "files": 8305,
+ "chunks": 57921,
+ "indexed_at_range": [
+  "2026-12-08T10:12:28Z",
+  "2026-12-08T10:27:57Z"
+ ],
+ "chunks_by_root": {
+  "anthropic": 11233,
+  "docs": 1408,
+  "palantir": 34502,
+  "youtube": 10778
+ },
+ "chunks_by_class": {
+  "announcement": 1548,
+  "community": 2341,
+  "docs": 1286,
+  "documentation": 19825,
+  "release note": 4591,
+  "synthesis": 122,
+  "talk transcript": 1192,
+  "transcript": 10778,
+  "writing": 5005,
+  "writing: academy": 53,
+  "writing: blog": 356,
+  "writing: engineering": 493,
+  "writing: news": 1756,
+  "writing: other": 166,
+  "writing: research": 2946,
+  "writing: resources/articles": 2425,
+  "writing: resources/customer-stories": 2263,
+  "writing: resources/guides": 775
+ },
+ "candidate_files_now": 8313,
+ "unindexed": [
+  "youtube/aidotengineer/2026-12-05-QMtY2ZVLyUY.md",
+  "youtube/aidotengineer/2026-12-06-_uyN-ie7L9g.md",
+  "youtube/aidotengineer/2026-12-06-u-Gy1PQ4dYw.md",
+  "youtube/aidotengineer/2026-12-07-AnUH-wLTizU.md",
+  "youtube/aidotengineer/2026-12-07-BLXKd0IUqM8.md",
+  "youtube/aidotengineer/2026-12-08-1KedACPCONk.md",
+  "youtube/aidotengineer/2026-12-08-8ySD9XA19_Y.md",
+  "youtube/aidotengineer/2026-12-09-GURwzKssTnk.md"
+ ],
+ "indexed_not_candidate": [],
+ "hash_changed": [],
+ "md_files_under_roots_outside_index": {
+  "ci": 71,
+  "designs": 3,
+  "github": 43,
+  "official": 2,
+  "philschmid": 4,
+  "sources": 109,
+  "specs": 6
+ },
+ "integrity": {
+  "range_outside_file": 0,
+  "chunk_sha_ne_file_sha": 0,
+  "orphan_chunks": 0,
+  "duplicate_path_range": 0,
+  "file_chunk_count_mismatch": 0
+ },
+ "embedding_blob_bytes": {
+  "1536": 57921
+ },
+ "identical_embedding_groups_across_paths": 59,
+ "chunks_in_identical_groups": 122,
+ "identical_groups_spanning_classes": 0,
+ "identical_group_examples": [
+  [
+   [
+    "palantir/writing/blog/beyond-anonymisation-palantir-explained-3-46d9924df953.md",
+    "writing"
+   ],
+   [
+    "palantir/writing/site/beyond-anonymization.md",
+    "writing"
+   ]
+  ],
+  [
+   [
+    "palantir/writing/blog/designing-for-deletion-palantir-explained-6-adfe25fda810.md",
+    "writing"
+   ],
+   [
+    "palantir/writing/site/designing-for-deletion.md",
+    "writing"
+   ]
+  ],
+  [
+   [
+    "palantir/writing/blog/designing-for-deletion-palantir-explained-6-adfe25fda810.md",
+    "writing"
+   ],
+   [
+    "palantir/writing/site/designing-for-deletion.md",
+    "writing"
+   ]
+  ],
+  [
+   [
+    "palantir/writing/blog/designing-for-deletion-palantir-explained-6-adfe25fda810.md",
+    "writing"
+   ],
+   [
+    "palantir/writing/site/designing-for-deletion.md",
+    "writing"
+   ]
+  ],
+  [
+   [
+    "palantir/writing/blog/designing-for-deletion-palantir-explained-6-adfe25fda810.md",
+    "writing"
+   ],
+   [
+    "palantir/writing/site/designing-for-deletion.md",
+    "writing"
+   ]
+  ]
+ ],
+ "identical_cross_class_examples": [],
+ "chunk_id_kind": "INTEGER AUTOINCREMENT (not derived from content or revision; changes on every rebuild of a file)"
+}

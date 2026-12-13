@@ -1,0 +1,137 @@
+{
+ "measured": {
+  "files": 8313,
+  "chunks": 58061,
+  "embed_tokens_est": 20098347,
+  "doc_tokens_est": 18596590
+ },
+ "embedding_full_build_usd": {
+  "gemini-embedding-001 online": 3.01,
+  "gemini-embedding-001 batch (Vertex list)": 2.41,
+  "gemini-embedding-2 text batch": 2.01
+ },
+ "contextual_prefix_full_build": {
+  "gemini-3.5-flash-lite": {
+   "whole_document_no_cache_hits": {
+    "input_tokens_M": 1296.9,
+    "cached_tokens_M": 0.0,
+    "output_tokens_M": 6.97,
+    "usd": 203.25
+   },
+   "whole_document_90pct_implicit_cache_hits": {
+    "input_tokens_M": 166.0,
+    "cached_tokens_M": 1130.9,
+    "output_tokens_M": 6.97,
+    "usd": 50.58
+   },
+   "window_8k_tokens_no_cache_hits": {
+    "input_tokens_M": 287.4,
+    "cached_tokens_M": 0.0,
+    "output_tokens_M": 6.97,
+    "usd": 51.82
+   },
+   "window_2k_tokens_no_cache_hits": {
+    "input_tokens_M": 133.0,
+    "cached_tokens_M": 0.0,
+    "output_tokens_M": 6.97,
+    "usd": 28.66
+   }
+  },
+  "gemini-3.8-flash (from 2027-01-01)": {
+   "whole_document_no_cache_hits": {
+    "input_tokens_M": 1296.9,
+    "cached_tokens_M": 0.0,
+    "output_tokens_M": 6.97,
+    "usd": 998.84
+   },
+   "whole_document_90pct_implicit_cache_hits": {
+    "input_tokens_M": 166.0,
+    "cached_tokens_M": 1130.9,
+    "output_tokens_M": 6.97,
+    "usd": 235.46
+   },
+   "window_8k_tokens_no_cache_hits": {
+    "input_tokens_M": 287.4,
+    "cached_tokens_M": 0.0,
+    "output_tokens_M": 6.97,
+    "usd": 241.68
+   },
+   "window_2k_tokens_no_cache_hits": {
+    "input_tokens_M": 133.0,
+    "cached_tokens_M": 0.0,
+    "output_tokens_M": 6.97,
+    "usd": 125.87
+   }
+  }
+ },
+ "largest_whole_document_products": [
+  {
+   "path": "palantir/docs/foundry/release-notes/2026.md",
+   "doc_tokens_est": 291264,
+   "chunks": 1520,
+   "input_tokens_M_if_whole_doc_per_chunk": 442.7
+  },
+  {
+   "path": "palantir/docs/foundry/release-notes/2025.md",
+   "doc_tokens_est": 217333,
+   "chunks": 1110,
+   "input_tokens_M_if_whole_doc_per_chunk": 241.2
+  },
+  {
+   "path": "palantir/docs/foundry/release-notes/2024.md",
+   "doc_tokens_est": 168718,
+   "chunks": 1102,
+   "input_tokens_M_if_whole_doc_per_chunk": 185.9
+  },
+  {
+   "path": "palantir/docs/foundry/release-notes/2023.md",
+   "doc_tokens_est": 72898,
+   "chunks": 694,
+   "input_tokens_M_if_whole_doc_per_chunk": 50.6
+  },
+  {
+   "path": "palantir/writing/whitepapers/5kNQtZPwTK3B0BePZ5t5q4/Wisdom_of_Crowds_AI_Development_Platforms_Market_Study_Report_2026_Dresner_Advisory_Services.md",
+   "doc_tokens_est": 95218,
+   "chunks": 229,
+   "input_tokens_M_if_whole_doc_per_chunk": 21.8
+  }
+ ],
+ "files_over_embedding_or_context_limits": {
+  "doc_over_200k_tokens": 2,
+  "doc_over_1M_tokens": 0
+ },
+ "youtube_multimodal_remake": {
+  "videos_with_duration": 879,
+  "without_duration": 0,
+  "hours": 326.7,
+  "input_tokens_M": 117.6,
+  "output_tokens_M": 4.9,
+  "over_45_min_needing_chunked_driver": null,
+  "usd": {
+   "gemini-3.5-flash-lite": 23.77,
+   "gemini-3.8-flash (from 2027-01-01)": 106.59
+  }
+ },
+ "steady_state_monthly_usd": {
+  "embedding_batch": 0.125,
+  "context_flash_lite_window_8k": 2.68,
+  "new_videos_flash": 13.05
+ },
+ "cloud_sql_fixed_monthly_usd": {
+  "db-f1-micro us-central1 (shared, no SLA)": 10.17,
+  "db-g1-small us-central1 (shared, no SLA)": 28.05,
+  "1 vCPU + 3.75 GiB us-central1": 51.81,
+  "1 vCPU + 3.75 GiB asia-northeast3": 66.61
+ },
+ "against_credits": {
+  "monthly_developer_credit_usd": 40,
+  "left_for_batch_after_cloud_sql": {
+   "db-f1-micro us-central1 (shared, no SLA)": 29.83,
+   "db-g1-small us-central1 (shared, no SLA)": 11.95,
+   "1 vCPU + 3.75 GiB us-central1": -11.81,
+   "1 vCPU + 3.75 GiB asia-northeast3": -26.61
+  },
+  "one_time_backfill_usd (embedding batch + context flash-lite 8k window)": 54.23,
+  "free_trial_note": "Google's free-trial page (fetched twice 2026-12-12): the $300 credit cannot pay for Gemini platform (Vertex AI) services for sign-ups or upgrades on or after 2026-11-16; valid 90 days. The store's pool gcp-free-trial expires 2027-03-09 (= sign-up about 2026-12-09) and is routed to provider gcp-vertex-ai. Cloud SQL is not in the exclusion list."
+ }
+}

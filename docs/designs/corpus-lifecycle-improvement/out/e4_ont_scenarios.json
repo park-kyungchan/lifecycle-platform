@@ -1,0 +1,316 @@
+{
+ "ont_version": "ont 0.1.0 ed052d5b5d64d982686ebcd681510479ab8ed91c",
+ "steps": [
+  {
+   "exit": 2,
+   "ms": 19,
+   "status": "refused",
+   "code": "not_granted",
+   "hint": "Granted to roles: corpus_intake, corpus_steward. Retry with ONT_ROLE=<role> (e.g. ONT_ROLE=corpus_intake).",
+   "label": "no role claimed: admit refused",
+   "action": "admit_item",
+   "role": null
+  },
+  {
+   "exit": 0,
+   "ms": 25,
+   "status": "ok",
+   "outcome": "applied",
+   "label": "intake admits the item",
+   "action": "admit_item",
+   "role": "corpus_intake"
+  },
+  {
+   "exit": 0,
+   "ms": 14,
+   "status": "ok",
+   "outcome": "applied",
+   "label": "intake admits revision 1",
+   "action": "admit_revision",
+   "role": "corpus_intake"
+  },
+  {
+   "exit": 2,
+   "ms": 10,
+   "status": "refused",
+   "code": "not_granted",
+   "hint": "Granted to role: corpus_steward. Retry with ONT_ROLE=corpus_steward.",
+   "label": "DENIED: intake tries to publish",
+   "action": "publish_revision",
+   "role": "corpus_intake"
+  },
+  {
+   "exit": 2,
+   "ms": 10,
+   "status": "refused",
+   "code": "role_not_admitted",
+   "detail": "role_not_listed",
+   "field": "/role",
+   "hint": "Use a role admitted for your principal in roles.json via ONT_ROLE=<role>.",
+   "label": "DENIED: role the roles file does not admit",
+   "action": "withdraw_item",
+   "role": "retrieval_agent"
+  },
+  {
+   "exit": 0,
+   "ms": 10,
+   "status": "ok",
+   "outcome": "applied",
+   "label": "steward publishes revision 1",
+   "action": "publish_revision",
+   "role": "corpus_steward"
+  },
+  {
+   "exit": 0,
+   "ms": 6,
+   "status": "ok",
+   "outcome": "already_applied",
+   "label": "RETRY same request_id, same parameters",
+   "action": "publish_revision",
+   "role": "corpus_steward"
+  },
+  {
+   "exit": 2,
+   "ms": 14,
+   "status": "refused",
+   "code": "request_id_reused",
+   "hint": "Use a new request_id for different action parameters, or resend the exact original request to replay.",
+   "label": "RETRY same request_id, other parameters",
+   "action": "publish_revision",
+   "role": "corpus_steward"
+  },
+  {
+   "exit": 2,
+   "ms": 11,
+   "status": "refused",
+   "code": "submission_criteria",
+   "failed": [
+    "not_candidate"
+   ],
+   "hint": "Resolve the submission criteria: satisfy the failed criteria listed in failures before retrying.",
+   "label": "RETRY as a new request (no request_id reuse): criteria stop the duplicate",
+   "action": "publish_revision",
+   "role": "corpus_steward"
+  },
+  {
+   "exit": 0,
+   "ms": 11,
+   "status": "ok",
+   "outcome": "applied",
+   "label": "intake admits revision 2 (new URL, new heading)",
+   "action": "admit_revision",
+   "role": "corpus_intake"
+  },
+  {
+   "exit": 0,
+   "ms": 11,
+   "status": "ok",
+   "outcome": "applied",
+   "label": "steward supersedes r1 by r2",
+   "action": "supersede_revision",
+   "role": "corpus_steward"
+  },
+  {
+   "exit": 2,
+   "ms": 10,
+   "status": "refused",
+   "code": "revision_conflict",
+   "hint": "Re-read current object revisions via ont get or ont action validate and retry with updated expected revisions.",
+   "label": "STALE WRITE: same supersede again with the old expected revisions",
+   "action": "supersede_revision",
+   "role": "corpus_steward"
+  },
+  {
+   "exit": 0,
+   "ms": 9,
+   "status": "ok",
+   "outcome": "applied",
+   "label": "steward withdraws the item",
+   "action": "withdraw_item",
+   "role": "corpus_steward"
+  },
+  {
+   "exit": 2,
+   "ms": 7,
+   "status": "refused",
+   "code": "submission_criteria",
+   "failed": [
+    "item_withdrawn"
+   ],
+   "hint": "Resolve the submission criteria: satisfy the failed criteria listed in failures before retrying.",
+   "label": "REFUSED BY CRITERION: revision admitted for a withdrawn item",
+   "action": "admit_revision",
+   "role": "corpus_intake"
+  },
+  {
+   "exit": 0,
+   "ms": 9,
+   "status": "ok",
+   "outcome": "applied",
+   "label": "steward restores the item",
+   "action": "restore_item",
+   "role": "corpus_steward"
+  },
+  {
+   "exit": 0,
+   "ms": 10,
+   "status": "ok",
+   "outcome": "applied",
+   "label": "intake proposes release 1 without a score",
+   "action": "propose_release",
+   "role": "corpus_intake"
+  },
+  {
+   "exit": 2,
+   "ms": 10,
+   "status": "refused",
+   "code": "submission_criteria",
+   "failed": [
+    "no_eval"
+   ],
+   "hint": "Resolve the submission criteria: satisfy the failed criteria listed in failures before retrying.",
+   "label": "REFUSED BY CRITERION: publish an unscored release",
+   "action": "publish_release",
+   "role": "corpus_steward"
+  },
+  {
+   "exit": 0,
+   "ms": 10,
+   "status": "ok",
+   "outcome": "applied",
+   "label": "intake proposes release 2 with a score",
+   "action": "propose_release",
+   "role": "corpus_intake"
+  },
+  {
+   "exit": 0,
+   "ms": 11,
+   "status": "ok",
+   "outcome": "applied",
+   "label": "steward publishes release 2",
+   "action": "publish_release",
+   "role": "corpus_steward"
+  },
+  {
+   "exit": 0,
+   "ms": 33,
+   "status": "ok",
+   "outcome": "applied",
+   "label": "withdraw with 12000 revisions linked",
+   "action": "withdraw_item",
+   "role": "corpus_steward"
+  }
+ ],
+ "install": {
+  "exit": 0,
+  "ms": 15,
+  "status": "ok"
+ },
+ "validate_basis_shape": "[{'id': {'namespace': {'account': 'fable-eval', 'instance': 'scratch'}, 'native_key': 'ontology-overview@aaaa1111', 'object_type': 'source_revision'}, 'revision': 'act-rq-beb35993a803e24456ef0788d3477983#0'}, {'id': {'namespace': {'account': 'fable-eval', 'instance': 'scratch'}, 'native_key': 'ontol",
+ "historical_revision_still_readable": {
+  "exit": 0,
+  "text": "{\"authorization_revision\": 1, \"now\": 1797091756, \"result\": {\"basis\": {\"older_omitted\": 0, \"oversized_excluded\": 0}, \"kind\": \"objects\", \"objects\": [{\"head\": \"act-rq-0ff091264fe0283af531c5206da14de1#0\", \"id\": {\"namespace\": {\"account\": \"fable-eval\", \"instance\": \"scratch\"}, \"native_key\": \"ontology-overview@aaaa1111\", \"object_type\": \"source_revision\"}, \"observations\": [{\"change\": \"initial\", \"coverage\": \"complete\", \"fields\": {\"content_sha256\": {\"kind\": \"value\", \"value\": \"aaaa1111\"}, \"corpus_commit\": {"
+ },
+ "servable_after_supersede": {
+  "exit": 0,
+  "ms": 7,
+  "answer": "{\"answer\": [{\"content_sha256\": \"bbbb2222\", \"path\": \"palantir/docs/foundry/ontology/overview.md\"}], \"domain\": \"corpus_eval\", \"elapsed_ms\": 0, \"function\": \"servable_revisions\"}"
+ },
+ "servable_after_withdraw": {
+  "exit": 0,
+  "answer": "{\"answer\": [], \"domain\": \"corpus_eval\", \"elapsed_ms\": 0, \"function\": \"servable_revisions\"}"
+ },
+ "servable_after_restore": {
+  "exit": 0,
+  "answer": "{\"answer\": [{\"content_sha256\": \"bbbb2222\", \"path\": \"palantir/docs/foundry/ontology/overview.md\"}], \"domain\": \"corpus_eval\", \"elapsed_ms\": 0, \"function\": \"servable_revisions\"}"
+ },
+ "read_no_role": {
+  "exit": 0,
+  "n": 1,
+  "code": null
+ },
+ "read_role_retrieval_agent(no read grant, not in roles file)": {
+  "exit": 2,
+  "n": 0,
+  "code": "role_not_admitted",
+  "detail": "role_not_listed"
+ },
+ "audit_log_for_item": {
+  "exit": 0,
+  "rows": 3,
+  "first": "[{\"action_id\": \"act-rq-00f8561c19a533e4a77e2b86d26e5fc4\", \"action_type\": \"restore_item\", \"actor\": {\"actor_trust\": \"self_reported\", \"agent\": \"fable-eval\", \"claimed\": [\"agent\", \"client\", \"role\", \"session\"], \"client\": \"cli\", \"host\": \"srv1873899\", \"principal\": \"uid:0\", \"role\": \"corpus_steward\", \"session\": \"e4\"}, \"domain\": \"corpus_eval\", \"edits\": [{\"change\": \"update\", \"id\": {\"namespace\": {\"account\": \"fable-eval\", \"instance\": \"scratch\"}, \"native_key\": \"palantir-docs:foundry/ontology/overview\", \"object_type\": \"source_item\"}, \"revision\": \"act-rq-00f8561c19a533e4a77e2b86d26e5fc4#0\"}], \"outcome\": \"appli"
+ },
+ "refusals_logged": {
+  "exit": 0,
+  "rows": 8,
+  "codes": [
+   "not_granted",
+   "request_id_reused",
+   "revision_conflict",
+   "role_not_admitted",
+   "submission_criteria"
+  ]
+ },
+ "scale": {
+  "objects_requested": 12000,
+  "objects_applied": 12000,
+  "first_failure": null,
+  "load_seconds": 49.3,
+  "ms_per_object": 4.11,
+  "store_bytes": 37355520,
+  "bytes_per_object": 3113,
+  "search_eq_status_published": {
+   "exit": 0,
+   "ms": 102,
+   "objects": 1,
+   "basis": {
+    "matched": 1,
+    "oversized_excluded": 0,
+    "partial": 0,
+    "qualified": true,
+    "scanned": 1,
+    "stale": 0,
+    "stale_sources": [],
+    "unresolved_excluded": 0
+   },
+   "continuation": false,
+   "code": null
+  },
+  "search_eq_last_sha": {
+   "exit": 0,
+   "ms": 95,
+   "objects": 1,
+   "basis": {
+    "matched": 1,
+    "oversized_excluded": 0,
+    "partial": 0,
+    "qualified": true,
+    "scanned": 1,
+    "stale": 0,
+    "stale_sources": [],
+    "unresolved_excluded": 0
+   },
+   "continuation": false,
+   "code": null
+  },
+  "aggregate_by_status": {
+   "exit": 2,
+   "ms": 502,
+   "text": "{\"code\": \"result_too_large\", \"hint\": \"Narrow the query with a where filter or smaller scope so at most 10,000 heads are scanned.\", \"status\": \"refused\", \"trust_limit\": \"OS-account principal only; on this host every agent shares this UID, so the CLI does not authenticate a human.\"}"
+  },
+  "around_item_revisions": {
+   "exit": 2,
+   "ms": 552,
+   "objects": 0,
+   "basis": "null",
+   "code": "result_too_large",
+   "text": "{\"code\": \"result_too_large\", \"hint\": \"Narrow the query with a where filter or smaller scope so at most 10,000 heads are scanned.\", \"status\": \"refused\", \"trust_limit\": \"OS-account principal only; on this host every agent shares this UID, so the CLI does not authenticate a human.\"}"
+  },
+  "fn_servable": {
+   "exit": 0,
+   "ms": 10,
+   "code": null,
+   "n": null
+  }
+ }
+}

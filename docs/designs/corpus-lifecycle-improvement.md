@@ -1,6 +1,6 @@
 # DESIGN: corpus-lifecycle-improvement
 
-Written 2026-12-13T02:00Z by the design Lead (session 14bf3ab9, Claude Fable 5.2; Lead by request act-rq-77a348d7) on lifecycle-platform origin/main d3034c35 and lifecycle-corpus 73c3c7c (the installed checkout /root/workspace/external/reference-docs). Every corpus citation below is read at 73c3c7c. "measured" = a run of the evaluation of 2026-12-12 whose script and result are under /root/workspace/work/ws-corpus-lifecycle-improvement/eval-fable/ (report EVAL-FABLE-20261212.md beside it); "read today" = read by this Lead on 2026-12-13.
+Written 2026-12-13T02:00Z by the design Lead (session 14bf3ab9, Claude Fable 5.2; Lead by request act-rq-77a348d7) on lifecycle-platform origin/main d3034c35 and lifecycle-corpus 73c3c7c (the installed checkout /root/workspace/external/reference-docs). Every corpus citation below is read at 73c3c7c. "measured" = a run of the evaluation of 2026-12-12 whose report, scripts and results are committed beside this record under docs/designs/corpus-lifecycle-improvement/ (EVAL.md, e*.py, out/; "out/" below is that directory's); "read today" = read by this Lead on 2026-12-13.
 
 ## 0. Verified facts, user decisions, departures
 
@@ -46,15 +46,15 @@ One sentence: the corpus is served as immutable, content-addressed releases buil
 | What a host serves now | that host's pointer file, read from the host | host observations |
 | Search rows (chunks, vectors, lexical index) | none: rebuilt from a corpus commit and a recipe | — |
 
-No table mirrors Git, and no derived store is migrated: a PostgreSQL copy, if postgresql-ontology-migration wants one, imports a release by its manifest and must reconcile as out/e8_pgvector_parallel.json does.
+No table mirrors Git, and no derived store is migrated: a PostgreSQL + pgvector copy is made by importing a release by its manifest. cl-pg-import (section 4) commits that import with its reconciliation, restore and rollback, rehearsed on a local disposable PostgreSQL as out/e8_pgvector_parallel.json was, so the migration Lead runs it against whatever PostgreSQL the operational store ends on, before or after that cutover.
 
 ### 2.2 The release
 
-A release is a directory <releases>/<release_id>/ holding the index files and manifest.json. release_id is the first 16 hex digits of the SHA-256 of the manifest's canonical JSON without its own id, so the same inputs give the same release and a retry publishes nothing new. The manifest names: the corpus commit and the SHA-256 of SHA256SUMS at that commit (the per-file digests are that file, not copied); each index file with bytes and SHA-256; the recipe (chunker and prefix version, embedding model, dimension, dtype, lexical tokenizer); counts by root and class; the evaluation result that admitted it (gold digest, hits by class, authority defects); the parent release; built_at; not_after; and withdrawn, the list of item keys excluded, each with its ruling. A build writes a new directory and never opens a served one for writing. <releases>/current.json names the served release and is replaced by one rename.
+A release is a directory <releases>/<release_id>/ holding the index files and manifest.json. release_id is the first 16 hex digits of the SHA-256 of the manifest's canonical JSON without its own id, so the same inputs give the same release and a retry publishes nothing new. The manifest names: the corpus commit and the SHA-256 of SHA256SUMS at that commit (the per-file digests are that file, not copied); each index file with bytes and SHA-256; the recipe (chunker and prefix version, embedding model, dimension, dtype, lexical tokenizer); counts by root and class; the evaluation result that admitted it (gold digest, hits by class, authority defects); the parent release; built_at; not_after; coverage (the indexed files whose stored digest differs from the commit's SHA256SUMS line, which the reader will drop, and the candidate files the index does not hold); and withdrawn, the list of paths excluded, each with its ruling and, from cl-identity on, its item key (the reader stays path-based: a reissue expands an item to its paths). A build copies the index into a new directory and never opens a served one for writing; no manifest points at a file outside its directory. <releases>/current.json names the served release and is replaced by one rename. <releases> is /var/lib/agent-platform/corpus-releases unless the environment variable CORPUS_RELEASES or an argument names another directory, which every test does. /var/lib/agent-platform/corpus-vectors.sqlite stays the builder's working file and is read by no call once a release is served.
 
 The reader's rules (in the retrieval call, added through one module so that corpus-retrieval's work on ranking is not rewritten):
-- a hit is returned only when the working copy's file has the digest the release's SHA256SUMS line gives it; otherwise the hit is dropped and one line counts the dropped (the reproduced silent retarget becomes a visible stale count);
-- a hit of a withdrawn item is dropped, lexical or semantic;
+- a semantic row is returned only when the digest stored with it (the digest of the file it was built from) is the digest of the working copy's file now; otherwise it is dropped and one line counts the dropped (the reproduced silent retarget becomes a visible stale count). A lexical hit is computed from the working copy's bytes at the call and needs no such check;
+- a hit whose path a withdrawn entry names is dropped, lexical or semantic;
 - after not_after the call refuses (exit 4, naming the release and the refresh command) unless --expired-ok is given, which prints the same line first: a replica cannot answer indefinitely from a state the primary has left;
 - with no release installed the call answers as today from the working copy and says so: the lexical side needs no index.
 
@@ -79,7 +79,7 @@ The registries gain, per copy: item (publisher's native id where one exists: vid
 
 Security, stated as it is: inside one OS account a role is a claim the engine checks against roles.json, a guard against error and not a boundary (engine-map, engine-security). The boundary between the public corpus and protected data is custody: the corpus domain is its own store file, holds public text and decisions only, and no Academy path, store or credential is read by any tool of this design; a release holds corpus text only. A real second identity for criterion 1's denied actor comes from agent-identity-scoping; until it is delivered the denial test is the engine's refusal by role and is reported as that.
 
-Schema change: the corpus domain is new (no existing head is touched). It is written with the skill ontology-engineering, shown to the user in its proposal form, planned with ont schema plan and installed from a merged commit after the user's typed acceptance. The sketch eval-fable/e4_ont/corpus_eval.schema.json proves the engine accepts the shape; it is not the proposal.
+Schema change: the corpus domain is new (no existing head is touched). It is written with the skill ontology-engineering, shown to the user in its proposal form, planned with ont schema plan and installed from a merged commit after the user's typed acceptance. The sketch docs/designs/corpus-lifecycle-improvement/e4_ont/corpus_eval.schema.json proves the engine accepts the shape; it is not the proposal.
 
 Findings, not built around (to ontology-engineering-capability and postgresql-ontology-migration, with the evidence above): no vector property or nearest-neighbour read; aggregate and around refuse past 10,000 heads of a type; no per-object or per-property read policy and no identity below the OS account; a criterion cannot read through two references; no way to state "exactly one object in this state". Until they are answered, chunks are not Ontology objects here, and "the one published release" is held by publish_release naming the release it replaces.
 
@@ -98,7 +98,7 @@ The gate of a release is a frozen, stratified set: at least 120 rows across docu
 
 ## 3. Invariants
 
-1. A returned range names bytes the served release vouches for. Check: a test revises a fixture copy without rebuilding and asserts the hit is dropped and counted (the fixture of out/e7, T1).
+1. A semantic row is returned only when the file it was built from is the file now in the working copy. Check: a test revises a fixture copy without rebuilding and asserts the row is dropped and counted (the fixture of out/e7, T1).
 2. A build never changes a served release. Check: a test fails an embed call mid-build and asserts current.json and the served directory's digests are unchanged (T3).
 3. The same inputs give the same release id; publishing it twice changes nothing. Check: a test builds twice and compares ids; a second switch is a no-op.
 4. A withdrawn item is in no answer of a release issued after its ruling, on any host that installed it. Check: a test reissues with one withdrawn key and asserts no lexical or semantic hit of it; a test sets the clock past not_after and asserts exit 4.
@@ -127,34 +127,39 @@ Wave 2, after wave 1 has merged and is installed:
 6. cl-ont-schema (contract, schema, lifecycle-platform, about 400): the corpus domain with its proposal, plan and scenarios; installed after the user's typed acceptance.
 7. cl-ont-release (contract, python, about 350): release publish, rollback and reissue through the actions with the crash walk above; withdraw and restore; record_citation from cite check.
 
-Wave 3, measured before built:
+Wave 3, measured before built (cl-pg-import may start as soon as cl-release-read has merged):
 8. cl-replica (effect): the PC replica installed and verified by release verify, refreshed with the corpus, and one stage on the PC answering from it; a release archived to the Ultra Drive with a restore receipt.
 9. cl-offline-embedder (plain, a measurement): a larger open model and the translate-then-search drill on the sealed set, on the PC; the result decides whether a vector file ships in a release at all.
 10. cl-talks-provenance (contract, small): palantir/talks/README.md:14 corrected to the three declared transcript sources; the recipe members and checker extended to palantir/talks.
+11. cl-pg-import (contract, python, lifecycle-corpus, about 400): tools/release_pg.py imports a release into PostgreSQL + pgvector by its manifest (items, chunks, vectors, the withdrawn list, the release row), then reconciles identity sets, exact top-10 against the SQLite reader, recall by class, a second role's denial after a withdrawal, a switch and a rollback, and a dump restored to the same identity digest; the script of out/e8 is its starting point and a local container its test target. It follows cl-release-read and needs no unit of wave 2.
 
 Small, outside the waves: the shifted citation of docs/designs/sdd-hybrid-lifecycle.md:67 is corrected by cl-cite-pin's first check run as a lane-small unit of lifecycle-platform.
 
-The four pages of wave 1 are in the store. Each page of wave 2 and 3 is written when the wave before it has merged and is installed; those six units are deferred by this record.
+The four pages of wave 1 are in the store. Each page of wave 2 and 3 is written when the wave before it has merged and is installed; those seven units and the sealed set's step below are deferred by this record.
+
+The sealed set is a step of the Lead, not of a unit, because no implementer may see it: after cl-eval-strata has merged and before its use is recorded, the Lead submits one job of ap-batch-claude (job evals, within its cap) that writes at least 60 rows in the format of cl-eval-strata, by stratum, and 20 drill tasks in Korean and English, from ranges a script samples with a fixed seed; the Lead checks them with the harness's own row checks and by reading ten, and no row's text enters a page, a design record or the store. They are kept in /var/lib/agent-platform/evals/corpus-sealed/ (root only) with a copy on the Ultra Drive, and their SHA-256 is what a result names. With the 60 development rows the frozen set is 120 or more. The step is recorded as a finding of the intent with its command, readback and undo before it is run.
+
+Order inside wave 1: cl-cite-pin, cl-release-manifest, cl-release-read, cl-eval-strata, each depending on the one before, because each adds requirements to specs/corpus.md at the next free numbers and regenerates SHA256SUMS. cl-eval-strata comes last so that a result names the release and the index its calls read.
 
 Order against corpus-retrieval: cl-release-read and its cr-find-offline both edit tools/find.py; cl-release-read touches the places where hits are admitted and printed only and is made ready after cr-find-offline when that unit exists in the store, else first; cl-eval-strata edits tools/eval_retrieval.py, which cr-eval-gold made, by adding members and never renaming one. The store's write-set overlap list is read before each ready.
 
 ## 5. Undo
 
-Wave 1 is reverted by reverting its pull requests: the index file of today stays where it is and is named, not moved, by release 1. A release directory is deleted only when it is neither current nor the parent of current. The corpus domain is undone by not using it: no other domain refers to it. The point after which undo needs a migration: the first pinned citation merged into a design (the form must stay resolvable), and the first withdrawal ruling relied on by a reader.
+Wave 1 is reverted by reverting its pull requests: release 1 holds a copy of today's index, and the file of today stays where it is. A release directory is deleted only when it is neither current nor the parent of current. The corpus domain is undone by not using it: no other domain refers to it. The point after which undo needs a migration: the first pinned citation merged into a design (the form must stay resolvable), and the first withdrawal ruling relied on by a reader.
 
 ## 6. Open points only the user can decide
 
 - Typed acceptance of the corpus domain's schema proposal before its install (wave 2).
-- Purge of anything from the public history of lifecycle-corpus, should a withdrawal ever need it; and on what basis third parties' copies are kept in a public repository (EVAL-FABLE-20261212.md F12).
+- Purge of anything from the public history of lifecycle-corpus, should a withdrawal ever need it; and on what basis third parties' copies are kept in a public repository (docs/designs/corpus-lifecycle-improvement/EVAL.md, F12).
 - A card-spend cap, only if a job would pass the credit pools: this design needs none.
 
 ## 7. Least sure of
 
-- Where <releases> must live so that a confined stage reads it (specs/ap/run-limits.md); the unit fixes the path after reading how the corpus and offline caches are exposed.
+- Whether a confined stage can read <releases> (specs/ap/run-limits.md): cl-replica makes it readable there and proves it; until then a stage has no served release and answers lexically from the working copy, as section 2.2 allows.
 - Refusing after not_after: it is the only way a replica learns of a withdrawal, and it can stop a reader during an outage; --expired-ok is the escape, 14 days the default. A reviewer should try to break both.
 - Whether items.jsonl as one records source stays under the engine's bounds (50,000 records a run; reads of a type past 10,000 heads): 8,313 files today.
 - The moved verdict of resolve when the same lines occur twice in a file.
-- The free-trial credit paying Vertex is the user's statement; Google's page says otherwise for accounts opened after 2026-11-16 (eval-fable/out/e6_pricing_research_subagent.md). The first paid job is reconciled against its charge before any sizing.
+- The free-trial credit paying Vertex is the user's statement; Google's page says otherwise for accounts opened after 2026-11-16 (out/e6_pricing_research_subagent.md). The first paid job is reconciled against its charge before any sizing.
 
 ## 8. Criteria, units and budget
 
@@ -162,5 +167,5 @@ Wave 1 is reverted by reverting its pull requests: the index file of today stays
 - "New and revised publisher documents…": cl-release-manifest, cl-release-read, cl-identity.
 - "A Lead can use the public corpus to judge a real LifeCycle architecture decision…": cl-cite-pin, cl-release-read, cl-replica; finding itself by corpus-retrieval's offline call.
 - "Agents receive more useful and correctly attributable context…": cl-eval-strata, cl-offline-embedder; the context batch by corpus-retrieval.
-- "The migration Lead can import, reconcile, and rebuild…": the manifest of cl-release-manifest and the reconciliation of eval-fable/e8_pgvector_parallel.py as the vector postgresql-ontology-migration must reproduce.
+- "The migration Lead can import, reconcile, and rebuild…": cl-pg-import, on the manifest of cl-release-manifest; its first run is the migration Lead's.
 - Budget: the intent's constraint formula for batch spend; for units, the host's measure of USD a merged unit at list price as other intents carry it; wave 1 is four units; notify at 100 percent, hold at 150 percent (the numbers are in the intent's notes).

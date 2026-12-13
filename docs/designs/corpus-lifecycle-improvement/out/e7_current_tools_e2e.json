@@ -1,0 +1,78 @@
+{
+ "T1_revised_page_stale_index": {
+  "hit_before_revision": [
+   "palantir/docs/widgetry/ledger/overview.md:7-9 · 9 lines · documentation · copied 2026-01-15 · Ledger overview › Fields [hybrid rrf=0.0164 sem=#1 cos=1.000]"
+  ],
+  "hit_after_revision_without_rebuild": [
+   "palantir/docs/widgetry/ledger/overview.md:7-9 · 21 lines · documentation · copied 2026-01-15 · Ledger overview › Fields [hybrid rrf=0.0164 sem=#1 cos=1.000]"
+  ],
+  "same_range_returned": true,
+  "text_under_range_then": "## Fields\n\nThe stamp is written by the yard clerk at the gate, never by the buyer.",
+  "text_under_range_now": "## Fields\n\n## Renamed heading",
+  "text_changed_under_returned_range": true,
+  "any_staleness_warning_in_output": false,
+  "index_row_sha_equals_file_sha_now": false
+ },
+ "T2_withdrawal": {
+  "primary_after_delete_hits": [],
+  "primary_exit": 1,
+  "offline_replica_hits": [
+   "palantir/docs/widgetry/ledger/overview.md:7-9 · 9 lines · documentation · copied 2026-01-15 · Ledger overview › Fields [hybrid rrf=0.0164 sem=#1 cos=1.000]"
+  ],
+  "replica_exit": 0,
+  "replica_has_release_id_or_expiry_to_refuse_on": false,
+  "vector_db_meta_keys": [
+   "dim",
+   "dtype",
+   "model",
+   "normalized",
+   "schema_version"
+  ],
+  "note": "withdrawal on the primary reaches a replica only by copying; find.py reads no release identity, age or revocation list"
+ },
+ "T3_partial_failure_and_retry": {
+  "release_n": {
+   "files": 60,
+   "chunks": 60
+  },
+  "target": {
+   "files": 309,
+   "chunks": 309
+  },
+  "incremental_run_texts_needed": 251,
+  "after_failed_run_the_live_index_is": {
+   "exception": "RuntimeError: injected: HTTP 503 from the embedding endpoint",
+   "files": 258,
+   "chunks": 258,
+   "withdrawn_page_chunks_left": 0,
+   "revised_page_served_with_old_sha": false,
+   "new_pages_indexed": 199,
+   "new_pages_total": 250,
+   "equals_previous_release": false,
+   "equals_target_release": false
+  },
+  "after_retry": {
+   "exit": 0,
+   "equals_target_release": true,
+   "duplicate_ranges": 0
+  },
+  "texts_embedded_failed_run_plus_retry": 280,
+  "texts_paid_twice": 29,
+  "note": "build_embeddings.py writes the serving file in place: deletions commit first, then each wave of 200 files; a failure leaves a state that is neither the previous nor the target release, and no manifest names it"
+ },
+ "T4_url_move": {
+  "plan": [
+   {
+    "url": "/foundry/ontology/new-name/",
+    "state": "new",
+    "path": null
+   },
+   {
+    "url": "/foundry/ontology/old-name/",
+    "state": "removed",
+    "path": "palantir/docs/foundry/ontology/old-name.md"
+   }
+  ],
+  "reading": "identity is the URL: the moved page is 'new' (a second SourceItem and path) and the old URL is 'removed' (specs/refresh.md R13: reported, its copy kept, a reviewer decides); nothing links the two, and the old copy stays searchable as documentation"
+ }
+}

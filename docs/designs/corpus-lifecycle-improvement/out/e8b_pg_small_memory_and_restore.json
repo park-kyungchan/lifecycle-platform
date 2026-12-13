@@ -1,0 +1,21 @@
+{
+ "cleanup_candidate": "DELETE 57909\nDELETE 1\nERROR:  VACUUM cannot run inside a transaction block\n[exit 1]",
+ "update": "629145600\n128MB\n64MB",
+ "600m_hnsw_query": {
+  "wall_ms": 295,
+  "server_execution_ms": 4.093
+ },
+ "600m_exact_scan": {
+  "wall_ms": 826,
+  "server_execution_ms": 577.365
+ },
+ "600m_reindex_hnsw": {
+  "ms": 207388,
+  "out": "HINT:  Increase maintenance_work_mem to speed up builds.\nSET\nREINDEX\n113 MB"
+ },
+ "mem_after": "147.1MiB / 600MiB\noom=false restarts=0",
+ "dump": "383284742\n2dfd03e870c54015",
+ "dump_ms": 189902,
+ "restore": "115830|8305|43c541b1b9c1249fb760dbf677923044\n115830|8305|43c541b1b9c1249fb760dbf677923044",
+ "restore_ms": 312976
+}
