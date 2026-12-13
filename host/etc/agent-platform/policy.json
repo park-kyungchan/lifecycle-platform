@@ -275,6 +275,17 @@
       }
     }
   },
+  "batch": {
+    "vertex": {
+      "models": [
+        "gemini-3-flash-preview",
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-embedding-001"
+      ],
+      "day_cap_usd": 10
+    }
+  },
   "routing": {
     "cross_family": true,
     "order": [
