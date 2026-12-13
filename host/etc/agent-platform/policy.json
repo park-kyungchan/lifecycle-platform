@@ -550,6 +550,12 @@
   },
   "quota_routing": {
     "min_remaining_percent": 15,
+    "capacity": {
+      "/root/.agy-accounts/a": 5,
+      "/root/.agy-accounts/b": 1,
+      "/root/.codex-template": 0.8,
+      "/root/.claude": 5
+    },
     "tiers": {
       "large": [
         {
