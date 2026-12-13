@@ -239,7 +239,7 @@ fn weekly_window<'a>(runtime: &str, windows: &'a [RoutedWindow]) -> Option<&'a R
 }
 
 /// The label of an account path for an event: its last component without a leading dot and without
-/// the template prefix (`/root/.agy-template-c` gives `c`), cut to identifier characters; never a path.
+/// a template prefix (`/root/.agy-accounts/b` gives `b`, `/root/.agy-template-c` gives `c`), cut to identifier characters; never a path.
 fn account_label(account: &str) -> String {
     let last = account
         .trim_end_matches('/')
@@ -716,6 +716,7 @@ mod tests {
         ]));
         assert!(weekly_low_events(&policy, &snapshot, now).is_empty());
         assert_eq!(account_label("/root/.agy-template-c/"), "c");
+        assert_eq!(account_label("/root/.agy-accounts/b"), "b");
         assert_eq!(account_label("/root/.claude"), "claude");
         assert_eq!(account_label("/"), "account");
     }
