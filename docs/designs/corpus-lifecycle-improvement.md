@@ -118,24 +118,25 @@ Rollback is the same walk with the parent. Withdrawal: withdraw_item, then a rei
 
 Wave 1, lifecycle-corpus, files and Git only (no store, no spend):
 1. cl-cite-pin (contract, python, about 350 lines): tools/cite.py with pin, resolve and check; its tests; the requirement in specs/corpus.md. Usable: any design can pin and any reviewer can resolve offline.
-2. cl-release-manifest (contract, python, about 550 lines): tools/release.py (build, verify, switch, rollback, reissue, status), the reader module and its two call sites in tools/find.py, tools/build_embeddings.py writing to a new file; tests from the fixtures of out/e7; the requirements in specs/corpus.md. Usable: the installed index becomes release 1 with a manifest; stale and withdrawn hits stop.
-3. cl-eval-strata (contract, python and data, about 400 lines): the development gold rows by stratum, the authority count in the harness, the sealed set's format and the command that scores a sealed file kept outside the repository. Usable: a release can be gated.
+2. cl-release-manifest (contract, python, about 450 lines): tools/release.py (build, verify, switch, rollback, reissue, status); its tests; the requirements in specs/corpus.md. Usable: the installed index becomes release 1 with a manifest.
+3. cl-release-read (contract, python, about 350 lines, after 2): the reader's rules of section 2.2 at the places where tools/find.py admits and prints hits; tools/build_embeddings.py refusing a served index and starting a new one from a copy; tests from the fixtures of out/e7. Usable: stale and withdrawn hits stop; an expired replica refuses.
+4. cl-eval-strata (contract, python and data, about 400 lines): the development gold rows by stratum, the authority count in the harness, the sealed set's format and the command that scores a sealed file kept outside the repository. Usable: a release can be gated.
 
 Wave 2, after wave 1 has merged and is installed:
-4. cl-identity (contract, python, about 500): item, aliases, publisher_state, duplicate_of, change kind; the rendered items.jsonl; removed pages out of search; redirects as aliases.
-5. cl-ont-schema (contract, schema, lifecycle-platform, about 400): the corpus domain with its proposal, plan and scenarios; installed after the user's typed acceptance.
-6. cl-ont-release (contract, python, about 350): release publish, rollback and reissue through the actions with the crash walk above; withdraw and restore; record_citation from cite check.
+5. cl-identity (contract, python, about 500): item, aliases, publisher_state, duplicate_of, change kind; the rendered items.jsonl; removed pages out of search; redirects as aliases.
+6. cl-ont-schema (contract, schema, lifecycle-platform, about 400): the corpus domain with its proposal, plan and scenarios; installed after the user's typed acceptance.
+7. cl-ont-release (contract, python, about 350): release publish, rollback and reissue through the actions with the crash walk above; withdraw and restore; record_citation from cite check.
 
 Wave 3, measured before built:
-7. cl-replica (effect): the PC replica installed and verified by release verify, refreshed with the corpus, and one stage on the PC answering from it; a release archived to the Ultra Drive with a restore receipt.
-8. cl-offline-embedder (plain, a measurement): a larger open model and the translate-then-search drill on the sealed set, on the PC; the result decides whether a vector file ships in a release at all.
-9. cl-talks-provenance (contract, small): palantir/talks/README.md:14 corrected to the three declared transcript sources; the recipe members and checker extended to palantir/talks.
+8. cl-replica (effect): the PC replica installed and verified by release verify, refreshed with the corpus, and one stage on the PC answering from it; a release archived to the Ultra Drive with a restore receipt.
+9. cl-offline-embedder (plain, a measurement): a larger open model and the translate-then-search drill on the sealed set, on the PC; the result decides whether a vector file ships in a release at all.
+10. cl-talks-provenance (contract, small): palantir/talks/README.md:14 corrected to the three declared transcript sources; the recipe members and checker extended to palantir/talks.
 
 Small, outside the waves: the shifted citation of docs/designs/sdd-hybrid-lifecycle.md:67 is corrected by cl-cite-pin's first check run as a lane-small unit of lifecycle-platform.
 
-Each unit's page is written when the unit before it in its wave has merged; wave 2 and 3 are deferred by this record.
+The four pages of wave 1 are in the store. Each page of wave 2 and 3 is written when the wave before it has merged and is installed; those six units are deferred by this record.
 
-Order against corpus-retrieval: cl-release-manifest and its cr-find-offline both edit tools/find.py; cl-release-manifest touches it at two call sites only and is planned after cr-find-offline when that unit exists in the store, else first; cl-eval-strata edits tools/eval_retrieval.py, which cr-eval-gold made, by adding members and never renaming one. The store's write-set overlap list is read before each ready.
+Order against corpus-retrieval: cl-release-read and its cr-find-offline both edit tools/find.py; cl-release-read touches the places where hits are admitted and printed only and is made ready after cr-find-offline when that unit exists in the store, else first; cl-eval-strata edits tools/eval_retrieval.py, which cr-eval-gold made, by adding members and never renaming one. The store's write-set overlap list is read before each ready.
 
 ## 5. Undo
 
@@ -158,8 +159,8 @@ Wave 1 is reverted by reverting its pull requests: the index file of today stays
 ## 8. Criteria, units and budget
 
 - "Authorized operators govern corpus decisions…": cl-ont-schema, cl-ont-release; the second identity from agent-identity-scoping.
-- "New and revised publisher documents…": cl-release-manifest, cl-identity.
-- "A Lead can use the public corpus to judge a real LifeCycle architecture decision…": cl-cite-pin, cl-release-manifest, cl-replica; finding itself by corpus-retrieval's offline call.
+- "New and revised publisher documents…": cl-release-manifest, cl-release-read, cl-identity.
+- "A Lead can use the public corpus to judge a real LifeCycle architecture decision…": cl-cite-pin, cl-release-read, cl-replica; finding itself by corpus-retrieval's offline call.
 - "Agents receive more useful and correctly attributable context…": cl-eval-strata, cl-offline-embedder; the context batch by corpus-retrieval.
 - "The migration Lead can import, reconcile, and rebuild…": the manifest of cl-release-manifest and the reconciliation of eval-fable/e8_pgvector_parallel.py as the vector postgresql-ontology-migration must reproduce.
-- Budget: the intent's constraint formula for batch spend; for units, the host's measure of USD a merged unit at list price as other intents carry it; wave 1 is three units; notify at 100 percent, hold at 150 percent (the numbers are in the intent's notes).
+- Budget: the intent's constraint formula for batch spend; for units, the host's measure of USD a merged unit at list price as other intents carry it; wave 1 is four units; notify at 100 percent, hold at 150 percent (the numbers are in the intent's notes).
