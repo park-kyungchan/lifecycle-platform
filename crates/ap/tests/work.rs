@@ -138,6 +138,8 @@ struct W {
     touched: Vec<PathBuf>,
     /// The next searches of `run` the store refuses (R12's count, then R28's sweep).
     run_search_refusals: usize,
+    /// The next searches of `run` whose reply arrives 1 ms past the store call's timeout.
+    run_search_late: usize,
 }
 impl W {
     fn new() -> Self {
@@ -188,6 +190,7 @@ impl W {
             close_fails: false,
             touched: vec![],
             run_search_refusals: 0,
+            run_search_late: 0,
         };
         w.policy_with(json!({}));
         w
@@ -542,13 +545,23 @@ impl Drop for W {
     }
 }
 impl System for W {
-    fn call(&mut self, program: &str, args: &[String], input: &Value, _: u64) -> Answer {
+    fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
         self.calls
             .borrow_mut()
             .push((program.to_owned(), args.to_vec(), input.clone()));
         let words: Vec<&str> = args.iter().map(String::as_str).collect();
         match (program, &words[..]) {
-            ("ont", _) => self.ont(args, input),
+            ("ont", _) => {
+                if words.first().copied() == Some("search")
+                    && input["object_type"] == "run"
+                    && self.run_search_late > 0
+                {
+                    self.run_search_late -= 1;
+                    self.clock
+                        .set(self.clock.get() + Duration::from_millis(ms + 1));
+                }
+                self.ont(args, input)
+            }
             ("git", ["check-ref-format", "--branch", _]) => text(true, ""),
             (
                 "git",
@@ -1375,6 +1388,19 @@ fn r12_a_unit_on_the_pc_frees_its_slot() {
         waiting(&v),
         pairs(&[("c", "slots 2/2"), ("d", "slots 2/2")])
     );
+    assert_eq!(w.run_searches(), 2);
+    // A late search reply (1 ms past the store call's timeout) subtracts nothing and ends nothing.
+    let mut w = W::new();
+    w.policy_with(json!({"work": {"prefix": PREFIX, "slice": SLICE, "slots": 1}}));
+    w.ready("a", &["a/**"], 0);
+    w.set("a", json!({"state": "running"}));
+    w.ready("b", &["b/**"], 1);
+    w.live(&[live[0]]);
+    pc_run(&mut w, "r1", "pc", Some("a"));
+    w.run_search_late = 1;
+    let v = w.ok();
+    assert!(keys(&v["started"]).is_empty(), "{v}");
+    assert_eq!(waiting(&v), pairs(&[("b", "slots 1/1")]));
     assert_eq!(w.run_searches(), 2);
 }
 

@@ -8,6 +8,7 @@ use crate::check::{self, Ctx, Pc, Stage, Stages, quote};
 use crate::host::{System, digest, new_session_id};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     fs::{self, File},
     io::Write,
     os::unix::fs::DirBuilderExt,
@@ -243,6 +244,7 @@ fn count_on_pc(s: &mut impl System, store: Option<&str>, deadline: Instant) -> O
     let mut q = json!({"object_type": "run", "limit": COUNT_PAGE,
         "where": {"all": [{"in": ["status", ["running"]]}]}});
     let (mut n, mut busy) = (0, false);
+    let mut seen = BTreeSet::new();
     loop {
         let ms = u64::try_from(deadline.saturating_duration_since(s.now()).as_millis()).ok()?;
         if ms == 0 {
@@ -262,8 +264,8 @@ fn count_on_pc(s: &mut impl System, store: Option<&str>, deadline: Instant) -> O
             return None;
         }
         busy = false;
-        let r = &v["result"];
-        for o in r["objects"].as_array()? {
+        let r = v["result"].as_object()?;
+        for o in r.get("objects")?.as_array()? {
             o["id"]["native_key"].as_str()?;
             let host = &o["head"]["fields"]
                 .as_object()?
@@ -273,10 +275,15 @@ fn count_on_pc(s: &mut impl System, store: Option<&str>, deadline: Instant) -> O
                 n += 1;
             }
         }
-        match &r["continuation"] {
+        match r.get("continuation")? {
             Value::Null => return Some(n),
-            c if c == &q["continuation"] => return None,
-            c => q["continuation"] = c.clone(),
+            c => {
+                let token = c.as_str().filter(|t| !t.is_empty())?;
+                if !seen.insert(token.to_owned()) {
+                    return None;
+                }
+                q["continuation"] = Value::String(token.to_owned());
+            }
         }
     }
 }

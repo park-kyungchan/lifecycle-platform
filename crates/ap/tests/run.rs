@@ -16452,10 +16452,33 @@ fn pc_r77_failed_or_late_search_keeps_placement() {
             ],
         ),
         (
+            "missing continuation",
+            vec![
+                json!({"status": "ok", "result": {"basis": {"qualified": true},
+            "objects": runs_page(&["pc", "pc", "pc"], None)["result"]["objects"].clone()}}),
+            ],
+        ),
+        (
+            "invalid continuation",
+            vec![
+                json!({"status": "ok", "result": {"basis": {"qualified": true},
+            "objects": runs_page(&["pc", "pc", "pc"], None)["result"]["objects"].clone(),
+            "continuation": ""}}),
+            ],
+        ),
+        (
             "repeated continuation",
             vec![
                 runs_page(&["pc", "pc", "pc"], Some("c")),
                 runs_page(&["pc"], Some("c")),
+            ],
+        ),
+        (
+            "non-consecutive repeated continuation",
+            vec![
+                runs_page(&["pc", "pc", "pc"], Some("c1")),
+                runs_page(&["pc"], Some("c2")),
+                runs_page(&["pc"], Some("c1")),
             ],
         ),
         ("refused", vec![full()]),

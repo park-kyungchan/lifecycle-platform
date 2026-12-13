@@ -3,7 +3,9 @@
 //! each unit that may start as `ap unit run <key>` in a transient unit of its own; a `ready` unit that
 //! does not start gets what it waits on as its `waits_on`. When the policy has a writer, the pass also
 //! starts the writer of each draft unit of a horizon that has no page (R23 to R25).
-use crate::host::{Failure, Host, LIMIT, System, args, error, fail, id, new_session_id, require};
+use crate::host::{
+    Answer, Failure, Host, LIMIT, System, args, error, fail, id, new_session_id, require,
+};
 use crate::run::{self as stage, KEEP};
 use crate::status;
 use crate::store::{self, Actor};
@@ -18,7 +20,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::ExitCode,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// The longest wait for the pass's lock, and the step of that wait (R4).
@@ -1090,7 +1092,8 @@ impl Pass {
             Some(k) => k.clone(),
             None => {
                 let all = vec![json!({"in": ["status", ["running"]]})];
-                let found = store::search(s, self.store(), "run", all).unwrap_or_default();
+                let found =
+                    store::search(&mut Timed(s), self.store(), "run", all).unwrap_or_default();
                 let keys: BTreeSet<String> = found
                     .iter()
                     .filter(|(_, f)| f["host"]["native_key"] == "pc")
@@ -1413,6 +1416,24 @@ fn replace_started(home: &Path, text: &str) -> std::io::Result<()> {
     options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
     options.open(&new)?.write_all(text.as_bytes())?;
     std::fs::rename(&new, home.join("started"))
+}
+/// Enforces each store call's `ms` bound against `System::now` so a late reply is rejected (R12).
+struct Timed<'a, S: System>(&'a mut S);
+impl<S: System> System for Timed<'_, S> {
+    fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+        let began = self.0.now();
+        let reply = self.0.call(program, args, input, ms)?;
+        if self.0.now().saturating_duration_since(began) > Duration::from_millis(ms) {
+            return Err(fail("process_failed", program, json!({"cause": "timeout"})));
+        }
+        Ok(reply)
+    }
+    fn now(&self) -> Instant {
+        self.0.now()
+    }
+    fn pause(&mut self, duration: Duration) {
+        self.0.pause(duration);
+    }
 }
 /// One unit of a horizon (R23).
 pub struct Horizon {
