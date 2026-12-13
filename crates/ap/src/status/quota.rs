@@ -1555,12 +1555,10 @@ mod tests {
     #[test]
     fn select_route_ranks_by_remaining_percent_times_capacity() {
         let mut policy = sample_quota_policy();
-        policy["models"]["allowed"] = json!([
-            "gemini-4-neon-high",
-            "claude-opus-5-5-high",
-            "gpt-6.2-sol",
-            "opus"
-        ]);
+        policy["models"]["allowed"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("claude-opus-5-5-high"));
         policy["quota_routing"]["tiers"]["large"] = json!([
             {"runtime": "agy", "model": "claude-opus-5-5-high", "effort": "high"},
             {"runtime": "agy", "model": "gemini-4-neon-high", "effort": "high"},
