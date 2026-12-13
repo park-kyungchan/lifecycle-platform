@@ -1717,7 +1717,10 @@ fn actor_role_rule_value_writes_the_applying_role() {
     );
     assert_eq!(code, 0, "{v}");
     assert_eq!(v["result"]["valid"], true, "{v}");
-    assert_eq!(v["result"]["edits"][0]["values"], json!({"label":"deliver"}));
+    assert_eq!(
+        v["result"]["edits"][0]["values"],
+        json!({"label":"deliver"})
+    );
     assert_eq!(counts(&t), (0, 0), "validate writes nothing");
     let (code, v) = run_store(
         &t,
