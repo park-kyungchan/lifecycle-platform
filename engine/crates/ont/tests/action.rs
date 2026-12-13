@@ -1817,6 +1817,17 @@ fn actor_rule_value_other_member_refused_at_schema_check() {
             "{ans}"
         );
     }
+    // set_reference.value: its destination is a reference, never a string.
+    let bytes = work_with_actions(json!({"ref_actor": {
+        "description": "Probe.",
+        "parameters": {"note": {"type": {"ref": "note"}, "required": true}},
+        "submission_criteria": [],
+        "rules": [{"set_reference": {"object_type": "note", "property": "task",
+            "value": "$actor.role"}}]
+    }}));
+    let (code, ans) = check_schema_bytes(&t, &bytes);
+    assert_eq!(code, 2, "{ans}");
+    assert!(ans.to_string().contains("invalid_rule"), "{ans}");
     // A string destination holds.
     let (code, ans) = check_schema_bytes(
         &t,
@@ -1843,4 +1854,78 @@ fn parameter_named_actor_refused_at_schema_check() {
             .contains("/action_types/probe_actor/parameters/actor"),
         "{ans}"
     );
+}
+
+#[test]
+fn actor_values_belong_to_the_edit_of_their_rule_and_an_omitted_parameter_hides_nothing() {
+    // action.md R120 [draft]
+    let t = Temp::new();
+    let mut v: Value = serde_json::from_slice(FIXTURE).unwrap();
+    v["object_types"]["note"]["properties"]["labels"] =
+        json!({"type": {"array": "string"}, "required": false});
+    v["action_types"]["note_as_actor"] = json!({
+        "description": "Create a note that keeps the applying role.",
+        "parameters": {"title": {"type": "string", "required": true}},
+        "submission_criteria": [],
+        "rules": [{"create_object": "note", "set": {
+            "title": "$title", "label": "$actor.role"}}]
+    });
+    v["action_types"]["two_notes"] = json!({
+        "description": "A new note from the role, then a title change of another.",
+        "parameters": {
+            "title": {"type": "string", "required": true},
+            "other": {"type": {"ref": "note"}, "required": true}
+        },
+        "submission_criteria": [],
+        "rules": [
+            {"create_object": "note", "set": {"title": "$title", "label": "$actor.role"}},
+            {"modify_object": "note", "target": "$other", "set": {"title": "$title"}}
+        ]
+    });
+    v["action_types"]["maybe_labels"] = json!({
+        "description": "An array with an optional parameter beside the role.",
+        "parameters": {
+            "title": {"type": "string", "required": true},
+            "maybe": {"type": "string", "required": false}
+        },
+        "submission_criteria": [],
+        "rules": [{"create_object": "note", "set": {
+            "title": "$title", "labels": ["$maybe", "$actor.role"]}}]
+    });
+    for a in ["note_as_actor", "two_notes", "maybe_labels"] {
+        v["grants"][0]["actions"].as_array_mut().unwrap().push(json!(a));
+    }
+    install_bytes(&t, &serde_json::to_vec(&v).unwrap());
+    let (code, right) = apply(
+        &t,
+        json!({"action_type":"note_as_actor","parameters":{"title":"r"},"role":"right-before"}),
+    );
+    assert_eq!(code, 0, "{right}");
+    let other = right["result"]["edits"][0]["id"].clone();
+    // Only the edit of the rule that sets from the actor has `values`.
+    let (code, ans) = run_store(
+        &t,
+        &["action", "validate"],
+        &json!({"action_type":"two_notes","role":"deliver",
+            "parameters":{"title":"t","other":other}}),
+    );
+    assert_eq!(code, 0, "{ans}");
+    let edits = ans["result"]["edits"].as_array().unwrap();
+    assert_eq!(edits.len(), 2, "{ans}");
+    assert_eq!(edits[0]["values"], json!({"label":"deliver"}), "{ans}");
+    assert!(edits[1].get("values").is_none(), "{ans}");
+    // No role: refused though the optional parameter beside it is omitted.
+    let before = t.applied_actors().len();
+    for cmd in [["action", "validate"], ["action", "apply"]] {
+        let (code, ans) = run_store(
+            &t,
+            &cmd,
+            &json!({"action_type":"maybe_labels","parameters":{"title":"t"}}),
+        );
+        assert_eq!(code, 2, "{ans}");
+        assert_eq!(ans["code"], "rule_value_unavailable", "{ans}");
+        assert_eq!(ans["parameter"], "actor", "{ans}");
+        assert_eq!(ans["property"], "role", "{ans}");
+    }
+    assert_eq!(t.applied_actors().len(), before);
 }
