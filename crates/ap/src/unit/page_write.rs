@@ -313,16 +313,13 @@ fn accounts(policy: &Value, writer: &Writer) -> Result<Vec<String>, Failure> {
     let key = keys.iter().find(|k| all.get(k.as_str()).is_some());
     let key = key.ok_or_else(|| error("account_not_mapped", "writer"))?;
     let list = all[key.as_str()].as_array().cloned().unwrap_or_default();
-    let mut paths: Vec<String> = list
+    let paths: Vec<String> = list
         .iter()
         .filter_map(Value::as_str)
         .map(str::to_owned)
         .collect();
     if paths.is_empty() || paths.len() > 5 || paths.len() != list.len() {
         return Err(invalid(&format!("accounts.{key}"), "is not 1 to 5 paths"));
-    }
-    if runtime != "claude" {
-        paths.truncate(1);
     }
     Ok(paths)
 }
@@ -820,7 +817,10 @@ fn call(
         // refused as root, so a Claude writer runs in `auto`.
         w.permission_mode = "auto".to_owned();
     }
-    let accounts = selected.accounts;
+    let mut accounts = selected.accounts;
+    if w.runtime != "claude" {
+        accounts.truncate(1);
+    }
     let bound: Vec<String> = work.unit["write_set"]
         .as_array()
         .into_iter()
@@ -1444,5 +1444,41 @@ mod tests {
             &["/claude-1", "/claude-2"],
             json!({"runtime": "claude", "account": "/claude-2", "host": "pc"})
         ));
+    }
+
+    // spec: specs/ap/unit-write.md#R2
+    #[test]
+    fn accounts_returns_every_mapped_path_for_agy_and_codex() {
+        let policy = json!({
+            "models": {
+                "allowed": ["gemini-4-neon-high", "gpt-6.2-sol"],
+                "never": []
+            },
+            "accounts": {
+                "agy/writer": ["/agy-a", "/agy-b"],
+                "codex": ["/codex-a", "/codex-b"]
+            },
+            "writer": {
+                "runtime": "agy",
+                "model": "gemini-4-neon-high",
+                "effort": "high",
+                "permission_mode": "bypassPermissions"
+            }
+        });
+        let agy_w = writer(&policy).unwrap().unwrap();
+        assert_eq!(accounts(&policy, &agy_w).unwrap(), ["/agy-a", "/agy-b"]);
+
+        let mut codex_policy = policy.clone();
+        codex_policy["writer"] = json!({
+            "runtime": "codex",
+            "model": "gpt-6.2-sol",
+            "effort": "high",
+            "permission_mode": "bypassPermissions"
+        });
+        let codex_w = writer(&codex_policy).unwrap().unwrap();
+        assert_eq!(
+            accounts(&codex_policy, &codex_w).unwrap(),
+            ["/codex-a", "/codex-b"]
+        );
     }
 }
