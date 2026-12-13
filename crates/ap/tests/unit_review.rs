@@ -5382,11 +5382,14 @@ fn pc_free_gates_runtime_read_only_size_and_unreadable_policy_without_refusal() 
         &json!({"role": "reviewer", "runtime": "claude"}),
         &small
     ));
-    assert!(!ap::unit::pc::free(
-        &f,
-        &json!({"role": "reviewer", "runtime": "agy"}),
-        &small
-    ));
+    // `agy` and `codex` reviewers ask as Claude's do (`specs/ap/run.md` R79).
+    for runtime in ["agy", "codex"] {
+        assert!(ap::unit::pc::free(
+            &f,
+            &json!({"role": "reviewer", "runtime": runtime}),
+            &small
+        ));
+    }
     assert!(!ap::unit::pc::free(
         &f,
         &json!({"role": "reviewer", "resume": {"record": "/x"}}),
@@ -5431,8 +5434,18 @@ fn pc_free_asks_what_the_admission_of_ap_run_accepts() {
     assert!(!asks(json!({})));
     assert!(!asks(json!({"role": "reviewer", "mcp_config": "/x"})));
     assert!(!asks(json!({"role": "reviewer", "expect": {"file": "/x"}})));
-    assert!(!asks(json!({"role": "writer", "runtime": "agy"})));
-    assert!(!asks(json!({"role": "reviewer", "runtime": "codex"})));
+    // `agy` and `codex` reviewers and writers ask too, their implementers and fixers never (R79).
+    for runtime in ["agy", "codex"] {
+        for role in ["reviewer", "writer"] {
+            assert!(asks(json!({"role": role, "runtime": runtime})), "{runtime} {role}");
+        }
+        for role in ["implementer", "fixer"] {
+            assert!(!asks(json!({"role": role, "runtime": runtime})), "{runtime} {role}");
+        }
+    }
+    assert!(!asks(json!({"role": "writer", "runtime": "agy", "resume": {"record": "/x"}})));
+    assert!(!asks(json!({"role": "reviewer", "runtime": "codex", "mcp_config": "/x"})));
+    assert!(!asks(json!({"role": "reviewer", "runtime": "other"})));
 }
 
 // spec: specs/ap/unit-review.md#R36
@@ -5486,7 +5499,10 @@ fn pc_earlier_report_size_and_cut_finish_and_agy_page_look() {
         "{fin}"
     );
 
-    // 3. A fresh agy page look of a unit with a repository stays local and does not ask for PC.
+    // 3. A fresh agy page look of a unit with a repository asks for the PC (`specs/ap/run.md` R79):
+    // its placement ran, and its launch there is the first attempt of the look. The stand-in PC
+    // answers in Claude's words, which an `agy` look does not read, so the way back (R62) ran it
+    // here once, on its own account.
     let mut af = F::new();
     af.agy_policy(json!({}));
     enable_pc(&af, true);
@@ -5494,6 +5510,18 @@ fn pc_earlier_report_size_and_cut_finish_and_agy_page_look() {
     r["reviewer"] = json!({"runtime": "agy", "model": "gemini-4-neon-high", "effort": "high"});
     let (agy_v, status) = af.ok(&r);
     assert_eq!(status, 0, "{agy_v}");
-    assert!(agy_v.get("host").is_none() && af.tailscale_calls.is_empty());
-    assert_eq!(f_last_run_role(&af), "reviewer");
+    assert!(
+        af.tailscale_calls
+            .iter()
+            .any(|c| c.last().is_some_and(|w| w.contains("ap-stage-probe"))),
+        "{:?}",
+        af.tailscale_calls
+    );
+    let rec = record(agy_v["report"].as_str().unwrap());
+    assert_eq!(rec["runtime"], "agy");
+    assert_eq!(rec["host"], agy_v["host"]);
+    assert_eq!(rec["attempts"][0]["host"], "pc", "{rec}");
+    assert_eq!(rec["attempts"][0]["account"], "pc-stage");
+    // As on the PC for Claude, the run is a verifier's (`ont_role`).
+    assert_eq!(f_last_run_role(&af), "verifier");
 }

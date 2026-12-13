@@ -1,9 +1,9 @@
-# The PC's side of a look of `ap run` (specs/ap/run.md R59 to R61), run as `bash -c` through `tailscale ssh`
+# The PC's side of a stage of `ap run` (specs/ap/run.md R59 to R61, R79, R80), run as `bash -c` through `tailscale ssh`
 # with one payload on standard input: the section `tar <bytes>` (the worktree's state as specs/ap/check.md R7
 # sends it), the section `extra <bytes>` (a tar of the commit of origin/main, each read-only file and the
 # proxy's text), then, to the end, the bytes the CLI reads on its standard input. Arguments: <work> <key>
 # <nonce> <seconds> <cwd> <scratch> <session> <the six words of the proxy's `outside` form, the socket
-# being the placeholder /ap-egress.sock> <n> <n words NAME=value> <the CLI's words>. The look runs in a
+# being the placeholder /ap-egress.sock> <n> <n words NAME=value> <the CLI's words: claude, agy or codex first>. The look runs in a
 # sandbox that is an allow-list; the proxy's lines go to <work>/egress/<nonce>.lines and nowhere else.
 work=$1 key=$2 nonce=$3 limit=$4 cwd=$5 scratch=$6 session=$7
 shift 7
@@ -35,7 +35,17 @@ for w in ${envw[@]+"${envw[@]}"}; do
   case $w in *=*) ;; *) bad "bad variable" ;; esac
 done
 cli=("$@")
-[ "${cli[0]-}" = claude ] || bad "not the CLI"
+kind=${cli[0]-}
+case $kind in claude | agy | codex) ;; *) bad "not the CLI" ;; esac
+# An `agy` stage's prompt is one argument of its CLI (specs/ap/run.md R79): the payload's CLI input, put
+# in place of the placeholder that follows `--print`.
+if [ "$kind" = agy ]; then
+  for ((i = 1; i + 1 < ${#cli[@]}; i++)); do
+    if [ "${cli[i]}" = --print ] && [ "${cli[i+1]}" = /ap-prompt ]; then agy_at=$((i + 1)); break; fi
+  done
+  [ -n "${agy_at-}" ] || bad "not the CLI"
+fi
+account_home=$HOME
 tree=$work/trees/$key repo=$work/repos/$key home=$work/homes/$session
 tmp=$work/tmp/$nonce in=$work/tmp/$nonce/in lines=$work/egress/$nonce.lines
 run= outside_pid= signin_pid=
@@ -143,17 +153,32 @@ g update-index -q --refresh >/dev/null 2>&1
 # The look's home, where the CLI keeps its session (so an ask resumes in it), and what it may read of
 # the account's Claude configuration directory: its CLAUDE.md, and a sign-in derived from the account's
 # (below). A name the binds cover is absent or a regular file, never a link: no look loads what another
-# wrote.
+# wrote. An `agy` or `codex` stage's home holds the sign-in of its own runtime alone (R79, R80): no file
+# of the account's configuration is copied or bound.
 [ ! -L "$home" ] || bad "home"
 [ -d "$home" ] || mkdir -m 0700 -- "$home" || bad "home"
 cfg=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
 credentials=()
-for f in .credentials.json CLAUDE.md; do
+case $kind in
+  claude) covered=(.credentials.json CLAUDE.md) ;;
+  codex) covered=(auth.json) ;;
+  agy) covered=(.gemini/antigravity-cli/antigravity-oauth-token) ;;
+esac
+if [ "$kind" = agy ]; then
+  for d in .gemini .gemini/antigravity-cli; do
+    if [ -e "$home/$d" ] || [ -L "$home/$d" ]; then
+      [ -d "$home/$d" ] && [ ! -L "$home/$d" ] || bad "home"
+    else
+      mkdir -m 0700 -- "$home/$d" || bad "home"
+    fi
+  done
+fi
+for f in "${covered[@]}"; do
   if [ -e "$home/$f" ] || [ -L "$home/$f" ]; then
     [ -f "$home/$f" ] && [ ! -L "$home/$f" ] || bad "home"
   fi
 done
-if [ -f "$cfg/CLAUDE.md" ] && [ ! -L "$cfg/CLAUDE.md" ]; then credentials+=(--ro-bind "$cfg/CLAUDE.md" "$home/CLAUDE.md"); fi
+if [ "$kind" = claude ] && [ -f "$cfg/CLAUDE.md" ] && [ ! -L "$cfg/CLAUDE.md" ]; then credentials+=(--ro-bind "$cfg/CLAUDE.md" "$home/CLAUDE.md"); fi
 
 # What only this call knows, under a random name that is not the nonce: the look's scratch directory,
 # the directory of the proxy's socket, the directory of its `ap`, and copies of its read-only files.
@@ -228,7 +253,7 @@ found() {
   case $p in /*) [ -f "$p" ] && printf '%s' "$p" ;; *) return 1 ;; esac
 }
 ont=$(found ont) || ont=
-claude=$(found claude) || bad "claude"
+claude=$(found "$kind") || bad "$kind"
 python=$(found python3) || bad "python3"
 system() { case $1 in /usr/* | /etc/* | /bin/* | /sbin/* | /lib/* | /lib32/* | /lib64/* | /libx32/* | "$rustup_home"/* | "$cargo_bin"/*) return 0 ;; esac; return 1; }
 view=(--tmpfs /tmp --ro-bind /usr /usr --ro-bind /etc /etc)
@@ -246,6 +271,16 @@ done
 resolved=$(readlink -f -- "$claude") || resolved=$claude
 system "$claude" || view+=(--ro-bind "$claude" "$claude")
 [ "$resolved" = "$claude" ] || system "$resolved" || view+=(--ro-bind "$resolved" "$resolved")
+# Codex's two helpers, beside the program it resolves to, are seen beside the program as found
+# (specs/ap/run-limits.md R16): each only where a regular, executable file.
+if [ "$kind" = codex ]; then
+  for helper in codex-code-mode-host codex-exec-server; do
+    src=$(dirname -- "$resolved")/$helper dst=$(dirname -- "$claude")/$helper
+    if [ -f "$src" ] && [ ! -L "$src" ] && [ -x "$src" ]; then
+      { [ "$src" = "$dst" ] && system "$dst"; } || view+=(--ro-bind "$src" "$dst")
+    fi
+  done
+fi
 system "$python" || view+=(--ro-bind "$python" "$python")
 view+=(--dev /dev --proc /proc)
 ns=(--unshare-user --uid 0 --gid 0 --unshare-pid --unshare-net --die-with-parent --new-session)
@@ -351,7 +386,7 @@ near_end() {
   CLAUDE_CONFIG_DIR="$cfg" timeout 30 "$claude" auth status </dev/null >/dev/null 2>&1
   return 0
 }
-if [ -e "$cfg/.credentials.json" ] || [ -L "$cfg/.credentials.json" ]; then
+if [ "$kind" = claude ] && { [ -e "$cfg/.credentials.json" ] || [ -L "$cfg/.credentials.json" ]; }; then
   near_end
   "$python" -I -c "$signin" new "$cfg/.credentials.json" "$run/sign-in" </dev/null >/dev/null 2>&1 || bad "sign-in"
   credentials=(--ro-bind "$run/sign-in" "$home/.credentials.json" ${credentials[@]+"${credentials[@]}"})
@@ -365,12 +400,178 @@ if [ -e "$cfg/.credentials.json" ] || [ -L "$cfg/.credentials.json" ]; then
   signin_pid=$!
 fi
 
+# The sign-in of an `agy` or a `codex` stage (specs/ap/run.md R79, R80, specs/ap/run-limits.md R22): the
+# account's file is read once, without following a link (one JSON object of at most 65,536 bytes), and
+# a copy without any refresh token is made under tmp/<id> (mode 0600), bound read-only into this
+# run's view alone. The account's file is never bound, written or renamed. For `agy`, when its token ends
+# at or before now + the seconds given + 10 (run-limits.md R21 (a) to (f), on this side), the CLI first
+# renews a copy of it in a renewal home outside every view, which goes at every outcome; for `codex`
+# nothing is renewed. A missing, linked, oversized or unparsable file ends this side (exit 3).
+derive='import calendar, copy, datetime, json, os, re, shutil, signal, stat, subprocess, sys, time
+
+LIMIT = 65536
+PAST = "2000-01-01T00:00:00Z"
+END = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})")
+
+
+def read(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError
+        data = b""
+        while len(data) <= LIMIT:
+            part = os.read(fd, LIMIT + 1 - len(data))
+            if not part:
+                break
+            data += part
+    finally:
+        os.close(fd)
+    if len(data) > LIMIT:
+        raise ValueError
+    whole = json.loads(data)
+    if not isinstance(whole, dict):
+        raise ValueError
+    return whole
+
+
+def write(path, whole):
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY | os.O_CLOEXEC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        data = json.dumps(whole, separators=(",", ":"), ensure_ascii=False).encode()
+        done = 0
+        while done < len(data):
+            done += os.write(fd, data[done:])
+    finally:
+        os.close(fd)
+
+
+def seconds(text):
+    m = END.fullmatch(text) if isinstance(text, str) else None
+    if m is None:
+        return None
+    y, mo, d, h, mi, se = (int(m.group(i)) for i in range(1, 7))
+    zone = m.group(7)
+    offset = 0
+    if zone != "Z":
+        oh, om = int(zone[1:3]), int(zone[4:6])
+        if oh > 23 or om > 59:
+            return None
+        offset = (oh * 3600 + om * 60) * (1 if zone[0] == "+" else -1)
+    try:
+        local = calendar.timegm(datetime.datetime(y, mo, d, h, mi, se).timetuple())
+    except ValueError:
+        return None
+    return local - offset if local - offset >= 0 else None
+
+
+def where(whole):
+    inner = whole.get("token")
+    if isinstance(inner, dict) and "expiry" in inner:
+        return inner
+    return whole if "expiry" in whole else None
+
+
+def end_of(whole):
+    holder = where(whole)
+    return None if holder is None else seconds(holder["expiry"])
+
+
+def access(whole):
+    inner = whole.get("token")
+    holder = inner if isinstance(inner, dict) and "access_token" in inner else whole
+    token = holder.get("access_token")
+    return isinstance(token, str) and token != ""
+
+
+def renewed(whole, bound, renew):
+    end = end_of(whole)
+    if end is None or end > time.time() + bound + 10:
+        return whole
+    holder = copy.deepcopy(whole)
+    where(holder)["expiry"] = PAST
+    try:
+        os.mkdir(renew, 0o700)
+        os.mkdir(renew + "/.gemini", 0o700)
+        os.mkdir(renew + "/.gemini/antigravity-cli", 0o700)
+        write(renew + "/.gemini/antigravity-cli/antigravity-oauth-token", holder)
+        child = subprocess.Popen(
+            ["env", "-i", "PATH=" + os.environ.get("PATH", ""), "HOME=" + renew,
+             "AGY_CLI_DISABLE_AUTO_UPDATE=1", "agy", "--print", "/usage"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True)
+        try:
+            child.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            os.killpg(child.pid, signal.SIGKILL)
+            child.wait()
+        made = read(renew + "/.gemini/antigravity-cli/antigravity-oauth-token")
+        new = end_of(made)
+        if new is not None and new > time.time() and new > end and access(made):
+            return made
+    except Exception:
+        pass
+    return whole
+
+
+def main():
+    word, source, target = sys.argv[1:4]
+    whole = read(source)
+    if word == "codex":
+        whole.pop("refresh_token", None)
+        tokens = whole.get("tokens")
+        if isinstance(tokens, dict):
+            tokens["refresh_token"] = ""
+    elif word == "agy":
+        renew = sys.argv[5]
+        try:
+            whole = renewed(whole, int(sys.argv[4]), renew)
+        finally:
+            shutil.rmtree(renew, ignore_errors=True)
+        whole.pop("refresh_token", None)
+        inner = whole.get("token")
+        if isinstance(inner, dict):
+            inner.pop("refresh_token", None)
+    else:
+        return 2
+    write(target, whole)
+    return 0
+
+
+try:
+    sys.exit(main())
+except Exception:
+    sys.exit(1)
+'
+case $kind in
+  codex)
+    "$python" -I -c "$derive" codex "${CODEX_HOME:-$account_home/.codex}/auth.json" "$run/sign-in" </dev/null >/dev/null 2>&1 || bad "sign-in"
+    credentials=(--ro-bind "$run/sign-in" "$home/auth.json")
+    ;;
+  agy)
+    renew=$home.renew
+    clean "$renew"
+    "$python" -I -c "$derive" agy "$account_home/.gemini/antigravity-cli/antigravity-oauth-token" "$run/sign-in" "$limit" "$renew" </dev/null >/dev/null 2>&1
+    signed=$?
+    clean "$renew"
+    [ "$signed" -eq 0 ] || bad "sign-in"
+    credentials=(--ro-bind "$run/sign-in" "$home/.gemini/antigravity-cli/antigravity-oauth-token")
+    ;;
+esac
+
 # The look's environment: the request's, then the settings of this script, so that they win.
 port=$((20000 + RANDOM % 40000))
 proxy=http://127.0.0.1:$port
 setenv=(--clearenv)
 for w in ${envw[@]+"${envw[@]}"}; do setenv+=(--setenv "${w%%=*}" "${w#*=}"); done
-setenv+=(--setenv PATH "/ap-bin:$PATH" --setenv HOME "$HOME" --setenv CLAUDE_CONFIG_DIR "$home"
+case $kind in
+  claude) setenv+=(--setenv HOME "$HOME" --setenv CLAUDE_CONFIG_DIR "$home") ;;
+  codex) setenv+=(--setenv HOME "$HOME" --setenv CODEX_HOME "$home") ;;
+  agy) setenv+=(--setenv HOME "$home" --setenv AGY_CLI_DISABLE_AUTO_UPDATE 1
+    --setenv RUSTUP_HOME "$rustup_home" --setenv CARGO_HOME "${CARGO_HOME:-$account_home/.cargo}") ;;
+esac
+setenv+=(--setenv PATH "/ap-bin:$PATH"
   --setenv TMPDIR "$scratch/tmp" --setenv CARGO_TARGET_DIR "$scratch/target"
   --setenv HTTPS_PROXY "$proxy" --setenv https_proxy "$proxy" --setenv HTTP_PROXY "$proxy" --setenv http_proxy "$proxy")
 # Before the CLI the proxy's inside part must say `ready` on the loopback of the look's namespace.
@@ -383,7 +584,14 @@ left=$((start + limit - $(date +%s)))
 [ "$left" -ge 1 ] || bad "time"
 # The CLI's input is a pipe, never a file: a file's path (it holds the nonce) shows in the look's own
 # /proc/self/fd/0. The lock's descriptor is closed for the sandbox.
-cat -- "$in/stdin" | timeout -k 10 "$left" nice -n 10 bwrap "${ns[@]}" "${view[@]}" \
+# An `agy` stage's prompt is its argument, not its input (R79).
+stdin=$in/stdin
+if [ "$kind" = agy ]; then
+  cli[agy_at]=$(cat -- "$in/stdin"; printf x)
+  cli[agy_at]=${cli[agy_at]%x}
+  stdin=/dev/null
+fi
+cat -- "$stdin" | timeout -k 10 "$left" nice -n 10 bwrap "${ns[@]}" "${view[@]}" \
   "$treebind" "$tree" "$cwd" --ro-bind "$repo" "$cwd/.git" \
   ${readonly_binds[@]+"${readonly_binds[@]}"} \
   --bind "$run/scratch" "$scratch" \

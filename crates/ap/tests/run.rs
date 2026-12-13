@@ -11226,6 +11226,52 @@ case $(cat "$here/mode" 2>/dev/null) in
   *) init; result 'Verdict: accept\nhead' ;;
 esac
 "#;
+/// The stand-in `agy` of the PC: records its words (NUL-separated), its environment and the sign-in
+/// bound into its view; its `--print /usage` call (the PC's side renews with it, `run-limits.md` R22)
+/// is counted apart and, with `renew-to`, writes that file as the renewed token.
+const PC_AGY: &str = r#"#!/bin/bash
+here=$(dirname "$(readlink -f "$0")")
+tok=$HOME/.gemini/antigravity-cli/antigravity-oauth-token
+if [ "${2-}" = /usage ]; then
+  r=$(( $(cat "$here/renew.count" 2>/dev/null || echo 0) + 1 )); echo $r > "$here/renew.count"
+  { env | sort; printf 'ARGS=%s\n' "$*"; } > "$here/renew.env.$r"
+  cp -- "$tok" "$here/renew.given.$r" 2>/dev/null
+  [ ! -e "$here/renew-to" ] || cat "$here/renew-to" > "$tok"
+  exit 0
+fi
+n=$(( $(cat "$here/agy.count" 2>/dev/null || echo 0) + 1 )); echo $n > "$here/agy.count"
+env | sort > "$here/agy.env.$n"; printf '%s\0' "$@" > "$here/agy.args.$n"
+cat > "$here/agy.stdin.$n"
+w=(); m=$(cat @T@/ts/bwrap.count); mapfile -t w < @T@/ts/bwrap.$m
+for ((i = 2; i < ${#w[@]}; i++)); do
+  if [ "${w[i]}" = "$tok" ] && [ "${w[i-2]}" = --ro-bind ]; then
+    cat -- "${w[i-1]}" > "$here/agy.token.$n"; stat -c %a "${w[i-1]}" > "$here/agy.token.mode.$n"
+  fi
+done
+cid=$(cat /proc/sys/kernel/random/uuid)
+printf '{"event":"init","conversation_id":"%s","init":{"model":"m","cwd":"/x","tools":[],"permission_mode":"always-proceed"}}\n' "$cid"
+printf '{"event":"step_update","step_update":{"conversation_id":"%s","step_index":0,"state":"DONE","step_type":"user_input"}}\n' "$cid"
+printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"Verdict: accept\\nhead","duration_seconds":1,"num_turns":1,"usage":{"input_tokens":1,"output_tokens":1,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":2}}}\n' "$cid"
+"#;
+/// The stand-in `codex` of the PC: records its words (NUL-separated), its prompt, its environment and
+/// the `auth.json` bound into its view.
+const PC_CODEX: &str = r#"#!/bin/bash
+here=$(dirname "$(readlink -f "$0")")
+n=$(( $(cat "$here/codex.count" 2>/dev/null || echo 0) + 1 )); echo $n > "$here/codex.count"
+env | sort > "$here/codex.env.$n"; printf '%s\0' "$@" > "$here/codex.args.$n"; cat > "$here/codex.prompt.$n"
+auth=$CODEX_HOME/auth.json
+w=(); m=$(cat @T@/ts/bwrap.count); mapfile -t w < @T@/ts/bwrap.$m
+for ((i = 2; i < ${#w[@]}; i++)); do
+  if [ "${w[i]}" = "$auth" ] && [ "${w[i-2]}" = --ro-bind ]; then
+    cat -- "${w[i-1]}" > "$here/codex.auth.$n"; stat -c %a "${w[i-1]}" > "$here/codex.auth.mode.$n"
+  fi
+done
+tid=$(cat /proc/sys/kernel/random/uuid)
+printf '{"type":"thread.started","thread_id":"%s"}\n' "$tid"
+printf '{"type":"turn.started"}\n'
+printf '{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"Verdict: accept\\nhead"}}\n'
+printf '{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":50}}\n'
+"#;
 /// Programs of the system that the PC's side needs, linked into `pcsys`: the stage account's `PATH`
 /// holds these and the stand-ins, so a program the test removes is missing there.
 const PC_TOOLS: [&str; 35] = [
@@ -11294,6 +11340,10 @@ impl Fake {
             ("bwrap", PC_BWRAP),
             ("python3", PC_PYTHON),
             ("claude", PC_CLAUDE),
+            ("agy", PC_AGY),
+            ("codex", PC_CODEX),
+            ("codex-exec-server", "#!/bin/sh\nexit 0\n"),
+            ("codex-code-mode-host", "#!/bin/sh\nexit 0\n"),
             (
                 "nproc",
                 "#!/bin/sh\ncat @T@/ts/cpus 2>/dev/null || echo 4\n",
@@ -11325,7 +11375,7 @@ impl Fake {
                 self.t.join("pcsys").join(to),
             );
         }
-        for name in ["bwrap", "python3", "claude", "flock"] {
+        for name in ["bwrap", "python3", "claude", "flock", "agy", "codex"] {
             let _ = std::os::unix::fs::symlink(
                 self.t.join("pcbin").join(name),
                 self.t.join("pcsys").join(name),
@@ -11462,6 +11512,466 @@ fn pc_ok(f: &mut Fake, out: &str) -> Value {
     v
 }
 
+/// The `base64url` of `bytes`, without padding.
+fn b64url(bytes: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for c in bytes.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..=c.len() {
+            out.push(A[((n >> (18 - 6 * i)) & 63) as usize] as char);
+        }
+    }
+    out
+}
+/// A synthetic Codex `auth.json` whose access token is a JWT ending `ends_in` seconds from now.
+fn codex_auth_ending(ends_in: i64) -> Value {
+    let exp = i64::try_from(wall_ms() / 1_000).unwrap() + ends_in;
+    let jwt = format!(
+        "{}.{}.synthetic-signature",
+        b64url(br#"{"alg":"none"}"#),
+        b64url(json!({"exp": exp}).to_string().as_bytes())
+    );
+    let mut auth = synthetic_codex_auth();
+    auth["tokens"]["access_token"] = json!(jwt);
+    auth
+}
+impl Fake {
+    /// The policy of `pc()` that also allows the `agy` and `codex` models and accounts of the tests.
+    fn pc_runtimes(&mut self) {
+        let mut p = self.open_policy();
+        p["hosts"] = self.hosts(true);
+        p["models"]["allowed"]
+            .as_array_mut()
+            .unwrap()
+            .extend([json!(AGY_MODEL), json!(CODEX_MODEL)]);
+        p["accounts"]["agy"] = json!([self.p("g1")]);
+        p["accounts"]["codex"] = json!([self.p("c1")]);
+        self.policy_is(&p);
+    }
+    /// A stage of runtime `agy` or `codex` with `role`, `host` `pc` and `limits` of a scratch directory.
+    fn pc_other(&self, runtime: &str, role: &str, out: &str) -> Value {
+        let mut r = if runtime == "agy" {
+            self.agy(out)
+        } else {
+            self.codex(out)
+        };
+        r["role"] = json!(role);
+        r["host"] = json!("pc");
+        r["limits"] = json!({"scratch": self.p("scratch")});
+        r["timeout_seconds"] = json!(600);
+        r
+    }
+    /// The PC stage account's Codex sign-in, its access token ending `ends_in` seconds from now.
+    fn pc_codex(&self, ends_in: i64) {
+        std::fs::create_dir_all(self.t.join("pchome/.codex")).unwrap();
+        std::fs::write(
+            self.t.join("pchome/.codex/auth.json"),
+            codex_auth_ending(ends_in).to_string(),
+        )
+        .unwrap();
+    }
+    /// The PC stage account's `agy` token file.
+    fn pc_agy(&self, token: &str) -> PathBuf {
+        let file = self.t.join("pchome/.gemini/antigravity-cli/antigravity-oauth-token");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, token).unwrap();
+        file
+    }
+    /// What a stand-in CLI of the PC recorded under `<name>.<n>`, or its words (NUL-separated).
+    fn pc_seen(&self, name: &str) -> String {
+        std::fs::read_to_string(self.t.join("pcbin").join(name)).unwrap_or_default()
+    }
+    fn pc_words(&self, name: &str) -> Vec<String> {
+        self.pc_seen(name)
+            .split('\0')
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+    /// The stage's home on the PC of launch `n`: the session its words carry.
+    fn pc_home(&self, n: u32) -> String {
+        format!("{}/homes/{}", self.p("pcwork"), self.launch_words(n)[10])
+    }
+    /// The words of the CLI in launch `n`: after the request's `env` words.
+    fn pc_cli_words(&self, n: u32) -> Vec<String> {
+        let w = self.launch_words(n);
+        let env: usize = w[17].parse().unwrap();
+        w[18 + env..].to_vec()
+    }
+}
+/// A stage that was admitted on the PC and ran there, with its launch's number.
+fn pc_other_ok(f: &mut Fake, runtime: &str, role: &str, out: &str) -> (Value, u32) {
+    let (v, status) = f.run(&f.pc_other(runtime, role, out)).unwrap();
+    assert_eq!(status, 0, "{runtime} {role} {v}");
+    assert_eq!(
+        (&v["host"], &v["host_reason"], &v["state"]),
+        (&json!("pc"), &Value::Null, &json!("ok")),
+        "{runtime} {role} {v} {}",
+        f.ts("stderr.3")
+    );
+    let launches = f.ts_launches();
+    assert_eq!(launches.len(), 1, "{runtime} {role}");
+    (v, launches[0].0)
+}
+
+// spec: specs/ap/run.md#R79
+#[test]
+fn pc_r79_agy_and_codex_reviewers_and_writers_run_on_the_pc_with_their_own_words() {
+    for runtime in ["agy", "codex"] {
+        for role in ["reviewer", "writer"] {
+            let mut f = Fake::new();
+            f.pc();
+            f.pc_runtimes();
+            f.pc_agy(&agy_token("a", &agy_stamp(7_200)));
+            f.pc_codex(7_200);
+            let (v, n) = pc_other_ok(&mut f, runtime, role, "x.md");
+            assert_eq!(v["runtime"], runtime);
+            assert_eq!(v["account"], "pc-stage");
+            assert!(v["home"].is_null(), "no home of this host: {v}");
+            // The view of the writer's tree is read-only, a reviewer's is not (R78).
+            let words = f.launch_words(n);
+            assert_eq!(words[14], role);
+            let cli = f.pc_cli_words(n);
+            let config = if runtime == "agy" {
+                format!("stage@pc-1:{}/.gemini/antigravity-cli", f.p("pchome"))
+            } else {
+                format!("stage@pc-1:{}/.codex", f.p("pchome"))
+            };
+            assert_eq!(v["attempts"][0]["pc_config"], config);
+            // The CLI's own words, none of Claude's.
+            assert_eq!(cli[0], runtime);
+            assert!(!cli.contains(&"--".to_owned()), "no leading `--`: {cli:?}");
+            let seen = if runtime == "agy" {
+                assert_eq!(&cli[1..3], ["--print", "/ap-prompt"], "{cli:?}");
+                f.pc_words("agy.args.1")
+            } else {
+                assert_eq!(&cli[1..3], ["exec", "--json"], "{cli:?}");
+                assert_eq!(cli.last().unwrap(), "-");
+                f.pc_words("codex.args.1")
+            };
+            if runtime == "agy" {
+                // The prompt is the CLI's argument, in place of the placeholder; its input is empty.
+                assert_eq!(seen[..2], ["--print", "review this\n"], "{seen:?}");
+                assert_eq!(f.pc_seen("agy.stdin.1"), "");
+                assert_eq!(f.pc_seen("agy.count").trim(), "1");
+            } else {
+                assert_eq!(f.pc_seen("codex.prompt.1"), "review this\n");
+                assert_eq!(&seen[..2], ["exec", "--json"]);
+                assert!(seen.contains(&CODEX_MODEL.to_owned()));
+                assert!(seen.contains(&f.p("cwd")));
+            }
+            let stderr = std::fs::read_to_string(f.p("x.md.err")).unwrap_or_default();
+            assert!(!stderr.contains("synthetic"), "{stderr}");
+        }
+    }
+}
+
+// spec: specs/ap/run.md#R79
+// spec: specs/ap/pc-egress.md#R6
+#[test]
+fn pc_r79_the_proxys_words_of_agy_and_codex_hold_their_model_hosts() {
+    for (runtime, want) in [
+        (
+            "agy",
+            "daily-cloudcode-pa.googleapis.com,www.googleapis.com,oauth2.googleapis.com,aicode.googleapis.com",
+        ),
+        ("codex", "chatgpt.com,api.openai.com"),
+    ] {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_runtimes();
+        f.pc_agy(&agy_token("a", &agy_stamp(7_200)));
+        f.pc_codex(7_200);
+        let (_, n) = pc_other_ok(&mut f, runtime, "reviewer", "x.md");
+        let words = f.launch_words(n);
+        assert_eq!(&words[11..17].join(" ")[..7], "outside");
+        assert_eq!(words[14], "reviewer");
+        assert_eq!(words[15], want, "{runtime}");
+        assert!(!words[15].contains("anthropic"));
+        // The program the PC ran got the same words.
+        let argv = f.ts("outside.argv");
+        assert!(argv.lines().any(|l| l == want), "{argv}");
+    }
+}
+
+// spec: specs/ap/run.md#R80
+#[test]
+fn pc_r80_a_codex_stage_sees_its_sign_in_derived_without_a_refresh_token() {
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_runtimes();
+    f.pc_codex(7_200);
+    let account_file = f.t.join("pchome/.codex/auth.json");
+    let before = std::fs::read(&account_file).unwrap();
+    let (_, n) = pc_other_ok(&mut f, "codex", "reviewer", "x.md");
+    let home = f.pc_home(n);
+    let derived = f.pc_seen("codex.auth.1");
+    assert!(!derived.is_empty(), "the derived file was bound");
+    let v: Value = serde_json::from_str(&derived).unwrap();
+    assert!(v.get("refresh_token").is_none(), "{derived}");
+    assert_eq!(v["tokens"]["refresh_token"], "");
+    assert_eq!(v["tokens"]["account_id"], "synthetic-account-id");
+    assert!(!derived.contains("synthetic-top-refresh-token"));
+    assert!(!derived.contains("synthetic-inner-refresh-token"));
+    assert_eq!(f.pc_seen("codex.auth.mode.1").trim(), "600");
+    // The account's file is read once and never bound, written or renamed.
+    assert_eq!(std::fs::read(&account_file).unwrap(), before);
+    let bwrap = f.ts("bwrap.1");
+    assert!(!bwrap.lines().any(|l| l == account_file.to_str().unwrap()), "{bwrap}");
+    assert!(bwrap.lines().any(|l| l == format!("{home}/auth.json")));
+    // The environment is the CLI's home, the account's `HOME`; no configuration is copied.
+    let env = f.pc_seen("codex.env.1");
+    assert!(env.lines().any(|l| l == format!("CODEX_HOME={home}")), "{env}");
+    assert!(env.lines().any(|l| l == format!("HOME={}", f.p("pchome"))), "{env}");
+    assert!(!env.contains("CLAUDE_CONFIG_DIR"), "{env}");
+    assert!(!Path::new(&format!("{home}/config.toml")).exists());
+    // The two helpers are seen beside the program.
+    for helper in ["codex-exec-server", "codex-code-mode-host"] {
+        let src = f.p(&format!("pcbin/{helper}"));
+        let dst = f.p(&format!("pcsys/{helper}"));
+        let words: Vec<&str> = bwrap.lines().collect();
+        assert!(
+            words.windows(3).any(|w| w == ["--ro-bind", &src, &dst]),
+            "{helper} {bwrap}"
+        );
+    }
+    // The derived file goes with the call's directory.
+    for _ in 0..100 {
+        if std::fs::read_dir(f.t.join("pcwork/tmp")).unwrap().next().is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(std::fs::read_dir(f.t.join("pcwork/tmp")).unwrap().next().is_none());
+    no_sign_in_on_stderr(&f, "x.md");
+}
+
+// spec: specs/ap/run-limits.md#R22
+#[test]
+fn pc_r22_an_agy_stage_sees_its_token_derived_without_a_refresh_token() {
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_runtimes();
+    let token = json!({"auth_method": "oauth", "refresh_token": "synthetic-top-refresh",
+        "token": {"access_token": "synthetic-access-keep", "refresh_token": "synthetic-inner-refresh",
+        "token_type": "Bearer", "expiry": agy_stamp(7_200)}})
+    .to_string();
+    let account_file = f.pc_agy(&token);
+    let (_, n) = pc_other_ok(&mut f, "agy", "reviewer", "x.md");
+    let home = f.pc_home(n);
+    // No renewal for a token that ends after the bound: no call of the CLI but the stage's own.
+    assert_eq!(f.pc_seen("renew.count"), "");
+    let derived = f.pc_seen("agy.token.1");
+    let v: Value = serde_json::from_str(&derived).unwrap();
+    assert_eq!(v["token"]["access_token"], "synthetic-access-keep");
+    assert_eq!(v["auth_method"], "oauth");
+    assert!(!derived.contains("refresh_token") && !derived.contains("synthetic-top-refresh"));
+    assert_eq!(f.pc_seen("agy.token.mode.1").trim(), "600");
+    assert_eq!(std::fs::read_to_string(&account_file).unwrap(), token);
+    let bwrap = f.ts("bwrap.1");
+    assert!(!bwrap.lines().any(|l| l == account_file.to_str().unwrap()), "{bwrap}");
+    assert!(bwrap.lines().any(|l| l == format!("{home}/.gemini/antigravity-cli/antigravity-oauth-token")));
+    let env = f.pc_seen("agy.env.1");
+    for want in [
+        format!("HOME={home}"),
+        "AGY_CLI_DISABLE_AUTO_UPDATE=1".to_owned(),
+        format!("RUSTUP_HOME={}/.rustup", f.p("pchome")),
+        format!("CARGO_HOME={}/.cargo", f.p("pchome")),
+    ] {
+        assert!(env.lines().any(|l| l == want), "{want} {env}");
+    }
+    assert!(!env.contains("CLAUDE_CONFIG_DIR") && !env.contains("CODEX_HOME"), "{env}");
+    no_sign_in_on_stderr(&f, "x.md");
+}
+
+// spec: specs/ap/run-limits.md#R22
+// spec: specs/ap/run-limits.md#R21
+#[test]
+fn pc_r22_a_due_agy_token_is_renewed_in_a_renewal_home_and_the_account_file_stays() {
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_runtimes();
+    // Ends within the bound (600 s) and 10 s: due.
+    let old = agy_token("old", &agy_stamp(100));
+    let account_file = f.pc_agy(&old);
+    let renewed = agy_token("new", &agy_stamp(7_200));
+    std::fs::write(f.t.join("pcbin/renew-to"), &renewed).unwrap();
+    let (_, n) = pc_other_ok(&mut f, "agy", "reviewer", "x.md");
+    let home = f.pc_home(n);
+    assert_eq!(f.pc_seen("renew.count").trim(), "1");
+    // The call: `env -i` with `PATH`, the renewal home as `HOME` and the CLI's own variable.
+    let call = f.pc_seen("renew.env.1");
+    let lines: Vec<&str> = call
+        .lines()
+        .filter(|l| !l.starts_with("PWD=") && !l.starts_with("SHLVL=") && !l.starts_with('_'))
+        .collect();
+    assert!(lines.contains(&format!("HOME={home}.renew").as_str()), "{call}");
+    assert!(lines.contains(&"AGY_CLI_DISABLE_AUTO_UPDATE=1"), "{call}");
+    assert!(lines.contains(&"ARGS=--print /usage"), "{call}");
+    assert!(lines.iter().all(|l| ["ARGS=", "AGY_", "HOME=", "PATH="].iter().any(|p| l.starts_with(p))), "{call}");
+    // The copy the CLI was given holds the account's object with its end in the past.
+    let given: Value = serde_json::from_str(&f.pc_seen("renew.given.1")).unwrap();
+    assert_eq!(given["token"]["expiry"], "2000-01-01T00:00:00Z");
+    assert_eq!(given["token"]["access_token"], "synthetic-access-old");
+    // The stage's token is derived from the renewed copy, without any refresh token.
+    let derived = f.pc_seen("agy.token.1");
+    assert!(derived.contains("synthetic-access-new") && !derived.contains("old"), "{derived}");
+    assert!(!derived.contains("refresh_token"), "{derived}");
+    // The account's file is untouched, and the renewal home is gone and in no view.
+    assert_eq!(std::fs::read_to_string(&account_file).unwrap(), old);
+    assert!(!Path::new(&format!("{home}.renew")).exists());
+    assert!(!f.ts("bwrap.1").contains(".renew"));
+
+    // A renewal that changes nothing: the stage's token is derived from the account's bytes, the
+    // renewal home goes all the same, and the call is still `ok`.
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_runtimes();
+    let account_file = f.pc_agy(&old);
+    let (_, n) = pc_other_ok(&mut f, "agy", "reviewer", "x.md");
+    let home = f.pc_home(n);
+    assert_eq!(f.pc_seen("renew.count").trim(), "1");
+    assert!(f.pc_seen("agy.token.1").contains("synthetic-access-old"));
+    assert!(!f.pc_seen("agy.token.1").contains("refresh_token"));
+    assert_eq!(std::fs::read_to_string(&account_file).unwrap(), old);
+    assert!(!Path::new(&format!("{home}.renew")).exists());
+}
+
+// spec: specs/ap/run.md#R58
+// spec: specs/ap/run.md#R79
+#[test]
+fn pc_r58_a_codex_token_ending_within_the_bound_and_300_seconds_runs_here() {
+    // timeout 600 s + 300 s: ends at 800 s, 900 s: too soon, 1_000 s: enough.
+    for (ends_in, on_pc) in [(800, false), (880, false), (1_000, true)] {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_runtimes();
+        f.pc_codex(ends_in);
+        let (v, status) = f.run(&f.pc_other("codex", "reviewer", "x.md")).unwrap();
+        assert_eq!(status, 0, "{v}");
+        assert_eq!(v["state"], "ok", "{v}");
+        let probe = probe_out(&f);
+        let expires: Vec<&str> = probe.lines().filter_map(|l| l.strip_prefix("expires ")).collect();
+        assert!(expires.len() == 1 && expires[0].parse::<u64>().is_ok(), "{probe}");
+        assert!(!probe.contains("synthetic"), "{probe}");
+        assert!(probe.contains("programs yes yes yes"), "{probe}");
+        if on_pc {
+            assert_eq!((&v["host"], &v["host_reason"]), (&json!("pc"), &Value::Null), "{v}");
+            assert_eq!(f.ts_launches().len(), 1);
+        } else {
+            assert_eq!((&v["host"], &v["host_reason"]), (&json!("local"), &json!("pc_not_ready")), "{v}");
+            assert!(f.here_ran() && f.ts_launches().is_empty(), "{ends_in}");
+            assert_eq!(f.launches.len(), 1);
+            assert_eq!(v["account"], f.p("c1"));
+        }
+        // The probe never renews: no call of the CLI.
+        assert_eq!(f.pc_seen("codex.count").trim(), if on_pc { "1" } else { "" });
+    }
+    // No sign-in at all, or one without a number: here, with the same reason.
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_runtimes();
+    let (v, _) = f.run(&f.pc_other("codex", "reviewer", "x.md")).unwrap();
+    assert_eq!((&v["host"], &v["host_reason"]), (&json!("local"), &json!("pc_not_ready")), "{v}");
+    assert!(f.here_ran() && f.ts_launches().is_empty());
+}
+
+// spec: specs/ap/run.md#R58
+// spec: specs/ap/run-limits.md#R22
+#[test]
+fn pc_r58_an_agy_stage_has_no_sign_in_decision_in_the_placement() {
+    // No token file on the PC at all: the placement still puts the stage there, and the PC's side
+    // ends before the CLI (exit 3), which R62's way back covers.
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_runtimes();
+    let (v, status) = f.run(&f.pc_other("agy", "reviewer", "x.md")).unwrap();
+    assert_eq!(status, 0, "{v}");
+    assert_eq!(v["host_reason"], "pc_lost", "{v}");
+    assert_eq!(v["attempts"][0]["host"], "pc");
+    let probe = probe_out(&f);
+    assert!(probe.contains("expires -\n") && probe.contains("programs yes yes yes"), "{probe}");
+}
+
+// spec: specs/ap/run.md#R80
+// spec: specs/ap/run-limits.md#R22
+#[test]
+fn pc_r80_a_missing_linked_oversized_or_bad_sign_in_exits_3_and_one_launch_runs_here() {
+    type Setup = Box<dyn Fn(&Fake)>;
+    let big = |mut v: Value| {
+        v["padding"] = json!("x".repeat(70_000));
+        v.to_string()
+    };
+    let cases: Vec<(&str, &str, Setup)> = vec![
+        ("agy", "missing", Box::new(|_| {})),
+        (
+            "agy",
+            "linked",
+            Box::new(|f| {
+                let real = f.t.join("real-token");
+                std::fs::write(&real, agy_token("x", &agy_stamp(7_200))).unwrap();
+                let file = f.pc_agy("");
+                std::fs::remove_file(&file).unwrap();
+                std::os::unix::fs::symlink(&real, &file).unwrap();
+            }),
+        ),
+        (
+            "agy",
+            "oversized",
+            Box::new(move |f| {
+                f.pc_agy(&big(serde_json::from_str(&agy_token("x", &agy_stamp(7_200))).unwrap()));
+            }),
+        ),
+        ("agy", "bad", Box::new(|f| { f.pc_agy("not json"); })),
+        (
+            "codex",
+            "linked",
+            Box::new(|f| {
+                f.pc_codex(7_200);
+                let file = f.t.join("pchome/.codex/auth.json");
+                let real = f.t.join("real-auth");
+                std::fs::rename(&file, &real).unwrap();
+                std::os::unix::fs::symlink(&real, &file).unwrap();
+            }),
+        ),
+        (
+            "codex",
+            "oversized",
+            Box::new(|f| {
+                let mut v = codex_auth_ending(7_200);
+                v["padding"] = json!("x".repeat(70_000));
+                std::fs::create_dir_all(f.t.join("pchome/.codex")).unwrap();
+                std::fs::write(f.t.join("pchome/.codex/auth.json"), v.to_string()).unwrap();
+            }),
+        ),
+    ];
+    for (runtime, case, setup) in cases {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_runtimes();
+        setup(&f);
+        let (v, status) = f.run(&f.pc_other(runtime, "reviewer", "x.md")).unwrap();
+        assert_eq!(status, 0, "{runtime} {case} {v}");
+        let attempts = v["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 2, "{runtime} {case} {v}");
+        assert_eq!((&attempts[0]["host"], &attempts[1]["host"]), (&json!("pc"), &json!("local")));
+        assert_ne!(attempts[0]["state"], "ok", "{runtime} {case}");
+        assert_eq!((&v["host"], &v["host_reason"]), (&json!("local"), &json!("pc_lost")), "{v}");
+        // The PC's side said why, on its standard error, and no CLI ran there.
+        let err = f.ts(&format!("stderr.{}", f.ts_launches()[0].0));
+        assert!(err.contains("stage: pc: sign-in"), "{runtime} {case} {err}");
+        assert_eq!(f.pc_seen(&format!("{runtime}.count")), "", "{runtime} {case}");
+        assert_eq!(f.ts_launches().len(), 1);
+        // One launch here, the way back.
+        let here: Vec<_> = f.launches.iter().filter(|l| !l.contains(&"tailscale".to_owned())).collect();
+        assert_eq!(here.len(), 1, "{runtime} {case}");
+        assert_eq!(v["attempts"][1]["state"], "ok", "{runtime} {case} {v}");
+    }
+}
+
 // spec: specs/ap/run.md#R57
 #[test]
 fn pc_r57_each_refusal_of_the_member_host_comes_before_any_effect() {
@@ -11561,6 +12071,7 @@ fn pc_r78_a_claude_reviewer_without_ont_role_and_a_writer_are_admitted() {
 }
 
 // spec: specs/ap/run.md#R78
+// spec: specs/ap/run.md#R79
 #[test]
 fn pc_r78_every_other_request_with_host_is_refused_before_any_effect() {
     let mut f = Fake::new();
@@ -11569,14 +12080,13 @@ fn pc_r78_every_other_request_with_host_is_refused_before_any_effect() {
     for role in ["implementer", "fixer"] {
         cases.push((pc_stage(&f, role, "x.md"), "invalid_input@host"));
     }
-    let mut agy = f.agy("x.md");
-    agy["host"] = json!("pc");
-    agy["limits"] = json!({"scratch": f.p("scratch")});
-    cases.push((agy, "invalid_input@host"));
-    // Codex is refused by the members it does not build, `host` among them.
-    let mut codex = f.codex("x.md");
-    codex["host"] = json!("pc");
-    cases.push((codex, "invalid_input@host"));
+    // `agy` and `codex` are admitted as reviewer and writer only (R79): an implementer or a fixer
+    // of either, with `host`, is refused as Claude's is.
+    for runtime in ["agy", "codex"] {
+        for role in ["implementer", "fixer"] {
+            cases.push((f.pc_other(runtime, role, "x.md"), "invalid_input@host"));
+        }
+    }
     // A writer's `limits` name its scratch directory alone (R53), checked first.
     std::fs::write(f.p("small.md"), "x").unwrap();
     for limits in [
@@ -14178,7 +14688,8 @@ fn codex_r65_admits_fresh_limited_authors_and_reviewers() {
         assert_eq!(status, 0, "{record}");
         assert_eq!(record["role"], role);
     }
-    // Unbuilt members: skills, memory, integration, answer_schema, resume, host.
+    // Unbuilt members: skills, memory, integration, answer_schema, resume (`host` is admitted for a
+    // reviewer or a writer, R79).
     let schema_file = f.p("schema.json");
     std::fs::write(&schema_file, r#"{"type":"object"}"#).unwrap();
     for (field, value) in [
@@ -14187,7 +14698,6 @@ fn codex_r65_admits_fresh_limited_authors_and_reviewers() {
         ("integration", json!(true)),
         ("answer_schema", json!(schema_file)),
         ("resume", json!({"record": f.p("earlier.run.json")})),
-        ("host", json!("pc")),
     ] {
         let mut r = f.codex("unbuilt.md");
         r[field] = value;

@@ -3,7 +3,7 @@
 //! fetch of the proxy's lines. Everything that reaches the PC is that script, its arguments, the
 //! probe's and the fetch's texts and the payload; every `tailscale` child gets `PATH`, `HOME`, `USER`
 //! and `LOGNAME` alone.
-use super::{Request, egress::pc as proxy, record_path};
+use super::{Request, Runtime, egress::pc as proxy, record_path};
 use crate::check::{self, Ctx, Pc, Stage, Stages, quote};
 use crate::host::{System, digest, new_session_id};
 use serde_json::{Value, json};
@@ -19,19 +19,27 @@ use std::{
 /// The PC's side of a look, run as `bash -c` (R59, R60).
 const SCRIPT: &str = include_str!("../check/stage.sh");
 /// The probe (R58): the stage account's login environment, then the CPU count, the one-minute load and
-/// `MemAvailable` in kB; whether `PATH` finds `claude`, `bwrap` and a C compiler, the last `yes` only
-/// where the compiler and the file it resolves to are regular files in a directory the look's view
-/// shows (the system's directories and the toolchain of `check.md` R8); what the proxy's `check`
-/// answers (its text is the second argument, sent within the command: nothing is installed); the
-/// Claude configuration directory; the end of the access token, which the third argument (a
-/// `python3 -I` program) reads out of `<directory>/.credentials.json` as one number or `-`. When that
-/// end is a number within now plus the fourth argument (the look's seconds), it first runs the
-/// account's own `claude auth status` (bounded to 30 s, its output and exit discarded), which
-/// refreshes a sign-in near its end, and reads the end again; it prints the last reading. Then the
+/// `MemAvailable` in kB; whether `PATH` finds the stage's CLI (the fifth argument: `claude`, `agy` or
+/// `codex`), `bwrap` and a C compiler, the last `yes` only where the compiler and the file it
+/// resolves to are regular files in a directory the look's view shows (the system's directories and
+/// the toolchain of `check.md` R8); what the proxy's `check` answers (its text is the second
+/// argument, sent within the command: nothing is installed); the CLI's sign-in directory (Claude's
+/// configuration directory, Codex's `CODEX_HOME` or `$HOME/.codex`, `agy`'s
+/// `$HOME/.gemini/antigravity-cli`); the end of the access token, which the third argument (a
+/// `python3 -I` program) reads as one number or `-`: Claude's `<directory>/.credentials.json`, the
+/// `exp` of Codex's `<directory>/auth.json` token, nothing for `agy`. When Claude's end is a number
+/// within now plus the fourth argument (the look's seconds), it first runs the account's own
+/// `claude auth status` (bounded to 30 s, its output and exit discarded), which refreshes a sign-in
+/// near its end, and reads the end again; it prints the last reading. No other CLI is called. Then the
 /// `HEAD` file of the key's repository, read as text. It runs no Windows program and writes nothing
-/// but what `check` and the account's CLI make.
+/// but what `check` and the account's Claude CLI make.
 const PROBE: &str = r#"if [ -r "$HOME/.profile" ]; then . "$HOME/.profile" >/dev/null 2>&1 </dev/null; fi
-cfg=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
+cli=$5
+case $cli in
+  codex) cfg=${CODEX_HOME:-$HOME/.codex}; file=$cfg/auth.json ;;
+  agy) cfg=$HOME/.gemini/antigravity-cli; file= ;;
+  *) cli=claude; cfg=${CLAUDE_CONFIG_DIR:-$HOME/.claude}; file=$cfg/.credentials.json ;;
+esac
 shown() { case $1 in /usr/* | /bin/* | /sbin/* | /lib/* | /lib32/* | /lib64/* | /libx32/* | "${RUSTUP_HOME:-$HOME/.rustup}"/* | "${CARGO_HOME:-$HOME/.cargo}/bin"/*) return 0 ;; esac; return 1; }
 found() {
   local p r
@@ -44,15 +52,15 @@ found() {
   fi
   echo yes
 }
-end() { timeout 10 python3 -I -c "$1" "$cfg/.credentials.json" </dev/null 2>/dev/null | head -n 1; }
+end() { [ -n "$file" ] || { echo -; return; }; timeout 10 python3 -I -c "$1" "$cli" "$file" </dev/null 2>/dev/null | head -n 1; }
 printf '%s %s %s\n' "$(nproc)" "$(cut -d ' ' -f 1 /proc/loadavg)" "$(sed -n 's/^MemAvailable: *\([0-9][0-9]*\) kB$/\1/p' /proc/meminfo 2>/dev/null)"
-printf 'programs %s %s %s\n' "$(found claude)" "$(found bwrap)" "$(found cc)"
+printf 'programs %s %s %s\n' "$(found "$cli")" "$(found bwrap)" "$(found cc)"
 printf 'egress %s\n' "$(timeout 30 python3 -I -c "$2" check </dev/null 2>/dev/null | head -n 1)"
 printf 'config %s\n' "$cfg"
 e=$(end "$3")
 case $4 in '' | *[!0-9]*) ;; *)
   case $e in '' | *[!0-9]*) ;; *)
-    if command -v claude >/dev/null 2>&1 && [ "$e" -le $(( ( $(date +%s) + 10#$4 ) * 1000 )) ] 2>/dev/null; then
+    if [ "$cli" = claude ] && command -v claude >/dev/null 2>&1 && [ "$e" -le $(( ( $(date +%s) + 10#$4 ) * 1000 )) ] 2>/dev/null; then
       CLAUDE_CONFIG_DIR="$cfg" timeout 30 claude auth status </dev/null >/dev/null 2>&1
       e=$(end "$3")
     fi ;;
@@ -63,12 +71,21 @@ printf 'head '
 [ -L "$1/HEAD" ] || head -c 80 -- "$1/HEAD" 2>/dev/null
 printf '\n'
 exit 0"#;
-/// The program that reads the access token's end: only the number `claudeAiOauth.expiresAt`, or `-`.
-const EXPIRES: &str = r#"import json, math, sys
+/// The program that reads the access token's end, as one number of milliseconds since the epoch or `-`
+/// and nothing else of the file: for `claude` the number `claudeAiOauth.expiresAt` of its
+/// `.credentials.json`; for `codex` the `exp` (seconds) of the payload of the JWT `tokens.access_token`
+/// of its `auth.json`, times 1000, with no call that renews it.
+const EXPIRES: &str = r#"import base64, json, math, sys
+def number(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
 try:
-    v = json.load(open(sys.argv[1]))["claudeAiOauth"]["expiresAt"]
-    ok = isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
-    print(int(v) if ok else "-")
+    if sys.argv[1] == "codex":
+        part = json.load(open(sys.argv[2]))["tokens"]["access_token"].split(".")[1]
+        v = number(json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))["exp"])
+        print(int(v * 1000) if v is not None else "-")
+    else:
+        v = number(json.load(open(sys.argv[2]))["claudeAiOauth"]["expiresAt"])
+        print(int(v) if v is not None else "-")
 except Exception:
     print("-")
 "#;
@@ -90,11 +107,15 @@ exit 0"#;
 /// token's end, 30 s for `claude auth status` and 10 s for the rest. A refresh past its 30 s is ended
 /// by its own `timeout` and the probe still answers, so a slow refresh is never `pc_unreachable`.
 const PROBE_MS: u64 = 90_000;
-/// What a token must have left for a look to run on the PC (R58): the PC's side refreshes it near its
-/// end during the look (R59).
+/// What a Claude token must have left for a look to run on the PC (R58): the PC's side refreshes it
+/// near its end during the look (R59). A Codex token is not renewed: it must end later than this
+/// beyond the call's bound (R58).
 const SIGN_IN_LEFT_MS: u128 = 300_000;
 /// The placeholder the PC's side replaces with its proxy socket's path (R59).
 const SOCKET: &str = "/ap-egress.sock";
+/// The word that stands for an `agy` stage's prompt in the CLI's words on the PC (R79): after
+/// `--print`, where the PC's side puts the payload's CLI input.
+pub(super) const AGY_PROMPT: &str = "/ap-prompt";
 
 /// Where a look runs: on the PC, with what the probe found, or here, for this reason (R58).
 pub(super) enum Place {
@@ -193,11 +214,16 @@ fn parse(text: &str) -> Option<Found> {
         head: head?,
     })
 }
-/// The one admission of host `pc` (`specs/ap/run.md` R78): a Claude `reviewer` (`ont_role`
-/// `verifier` or none) or `writer`, whose request is `plain`: `limits` of `scratch` and at most
-/// `read_only` files of at most 1 MiB, and no `resume`, `mcp_config` or `expect.file`.
+/// The one admission of host `pc` (`specs/ap/run.md` R78, R79): a `reviewer` (`ont_role` `verifier`
+/// or none) or `writer` of runtime `claude`, `agy` or `codex`, whose request is `plain`: `limits` of
+/// `scratch` and at most `read_only` files of at most 1 MiB, and no `resume`, `mcp_config` or
+/// `expect.file`. No runtime has an `implementer` or a `fixer` there.
 pub(crate) fn admitted(runtime: super::Runtime, role: &str, plain: bool) -> bool {
-    runtime == super::Runtime::Claude && matches!(role, "reviewer" | "writer") && plain
+    matches!(
+        runtime,
+        super::Runtime::Claude | super::Runtime::Agy | super::Runtime::Codex
+    ) && matches!(role, "reviewer" | "writer")
+        && plain
 }
 /// The placement of a look (R58): once per call, after the claim of `out`. For a request with `unit`
 /// or `intent` whose probe was parsed, the probe's reading is recorded on the host object of the PC
@@ -234,12 +260,13 @@ fn decide(s: &mut impl System, q: &Request, reading: &mut Option<bool>) -> Place
     let key = key_of(&q.cwd);
     let repo = format!("{}/repos/{key}", stages.work);
     let text = format!(
-        "bash -c {} ap-stage-probe {} {} {} {}",
+        "bash -c {} ap-stage-probe {} {} {} {} {}",
         quote(PROBE),
         quote(&repo),
         quote(proxy::PROGRAM),
         quote(EXPIRES),
-        quote(&q.timeout.to_string())
+        quote(&q.timeout.to_string()),
+        quote(q.runtime.word())
     );
     let Some(out) = call(s, &["ssh", &stages.ssh, &text], PROBE_MS) else {
         return Place::Here("pc_unreachable");
@@ -265,11 +292,16 @@ fn decide(s: &mut impl System, q: &Request, reading: &mut Option<bool>) -> Place
         return Place::Here("pc_not_ready");
     }
     let now = wall.as_millis();
-    if !found
-        .expires
-        .is_some_and(|e| u128::from(e) > now + SIGN_IN_LEFT_MS)
-    {
-        return Place::Here("pc_signed_out");
+    let later_than = |ms: u128| found.expires.is_some_and(|e| u128::from(e) > now + ms);
+    match q.runtime {
+        // Claude's token is refreshed during the look (R59): 300 s left are enough.
+        Runtime::Claude if !later_than(SIGN_IN_LEFT_MS) => return Place::Here("pc_signed_out"),
+        // Codex's is not renewed: it must outlast the call's bound and 300 s (R58).
+        Runtime::Codex if !later_than(u128::from(q.timeout) * 1000 + SIGN_IN_LEFT_MS) => {
+            return Place::Here("pc_not_ready");
+        }
+        // `agy`'s sign-in is renewed by the PC's side (`run-limits.md` R22): no decision here.
+        Runtime::Claude | Runtime::Codex | Runtime::Agy => {}
     }
     if let Some(reason) = check::placement(pc, &found.probe) {
         return Place::Here(reason);
@@ -305,8 +337,12 @@ fn tar(ctx: &Ctx, dir: &Path, file: &Path, members: &[&str]) -> bool {
     check::status_of(ctx, &mut c)
 }
 /// The bytes the CLI reads on its standard input: the prompt, with a `lead` before it, or an ask's
-/// sentence alone (`input` of `run.rs`, as bytes).
+/// sentence alone (`input` of `run.rs`, as bytes). An `agy` stage takes its prompt as one argument:
+/// the bytes are that argument, which the PC's side puts in place of the placeholder (R79).
 fn cli_input(q: &Request, lead: Option<&str>, ask: bool) -> std::io::Result<Vec<u8>> {
+    if q.runtime == Runtime::Agy {
+        return Ok(q.argument.as_bytes().to_vec());
+    }
     let mut bytes = lead.map(|l| l.as_bytes().to_vec()).unwrap_or_default();
     if !ask {
         bytes.extend(fs::read(&q.prompt)?);
@@ -405,7 +441,7 @@ pub(super) fn stage(
     drop(out);
     let input = File::open(&frame).map_err(|_| "stage")?;
     // The words of the PC's shell: each one quoted, since `tailscale ssh` joins them with spaces.
-    let outside = proxy::outside(&q.actor_role, Path::new(SOCKET), &nonce);
+    let outside = proxy::outside(q.runtime, &q.actor_role, Path::new(SOCKET), &nonce);
     let mut words = vec![
         "bash".to_owned(),
         "-c".to_owned(),
