@@ -1,0 +1,248 @@
+{
+ "corpus_chunks": 58061,
+ "chunk_classes": {
+  "documentation": 19825,
+  "announcement": 1548,
+  "release note": 4591,
+  "talk transcript": 1192,
+  "writing": 5005,
+  "community": 2341,
+  "writing: academy": 53,
+  "writing: blog": 356,
+  "writing: engineering": 493,
+  "writing: news": 1756,
+  "writing: other": 166,
+  "writing: research": 2946,
+  "writing: resources/articles": 2425,
+  "writing: resources/customer-stories": 2263,
+  "writing: resources/guides": 775,
+  "synthesis": 122,
+  "docs": 1286,
+  "transcript": 10918
+ },
+ "chunk_build_seconds": 3.0,
+ "gold_rows": 32,
+ "hit_rule": "same file and >=1 shared line (tools/eval_retrieval.py first_hit), per-file cap 3, top 10",
+ "variants": [
+  {
+   "variant": "bm25_or_all_classes",
+   "docs_blog_range_hit": {
+    "3": [
+     14,
+     25
+    ],
+    "5": [
+     16,
+     25
+    ],
+    "10": [
+     18,
+     25
+    ]
+   },
+   "docs_blog_file_hit": {
+    "3": [
+     15,
+     25
+    ],
+    "5": [
+     17,
+     25
+    ],
+    "10": [
+     19,
+     25
+    ]
+   },
+   "by_class_range_hit10": {
+    "documentation": [
+     12,
+     16
+    ],
+    "blog": [
+     6,
+     9
+    ],
+    "transcript": [
+     1,
+     7
+    ]
+   },
+   "transcript_rows_range_hit": {
+    "3": [
+     1,
+     7
+    ],
+    "5": [
+     1,
+     7
+    ],
+    "10": [
+     1,
+     7
+    ]
+   },
+   "docs_blog_rows_with_transcript_in_top5": 3,
+   "misses10": [
+    "doc-effect-fallback",
+    "doc-execution-identity",
+    "doc-retry-effect-types",
+    "doc-expiry-limit",
+    "blog-lazy-tool-definitions",
+    "blog-compaction",
+    "blog-two-isolations"
+   ]
+  },
+  {
+   "variant": "bm25_or_all_classes_stem",
+   "docs_blog_range_hit": {
+    "3": [
+     14,
+     25
+    ],
+    "5": [
+     16,
+     25
+    ],
+    "10": [
+     18,
+     25
+    ]
+   },
+   "docs_blog_file_hit": {
+    "3": [
+     15,
+     25
+    ],
+    "5": [
+     18,
+     25
+    ],
+    "10": [
+     21,
+     25
+    ]
+   },
+   "by_class_range_hit10": {
+    "documentation": [
+     12,
+     16
+    ],
+    "blog": [
+     6,
+     9
+    ],
+    "transcript": [
+     1,
+     7
+    ]
+   },
+   "transcript_rows_range_hit": {
+    "3": [
+     0,
+     7
+    ],
+    "5": [
+     1,
+     7
+    ],
+    "10": [
+     1,
+     7
+    ]
+   },
+   "docs_blog_rows_with_transcript_in_top5": 6,
+   "misses10": [
+    "doc-budget",
+    "doc-effect-fallback",
+    "doc-execution-identity",
+    "doc-expiry-limit",
+    "blog-lazy-tool-definitions",
+    "blog-compaction",
+    "blog-two-isolations"
+   ]
+  },
+  {
+   "variant": "bm25_or_no_transcripts_stem",
+   "docs_blog_range_hit": {
+    "3": [
+     14,
+     25
+    ],
+    "5": [
+     16,
+     25
+    ],
+    "10": [
+     20,
+     25
+    ]
+   },
+   "docs_blog_file_hit": {
+    "3": [
+     15,
+     25
+    ],
+    "5": [
+     18,
+     25
+    ],
+    "10": [
+     22,
+     25
+    ]
+   },
+   "by_class_range_hit10": {
+    "documentation": [
+     13,
+     16
+    ],
+    "blog": [
+     7,
+     9
+    ],
+    "transcript": [
+     0,
+     7
+    ]
+   },
+   "transcript_rows_range_hit": {
+    "3": [
+     0,
+     7
+    ],
+    "5": [
+     0,
+     7
+    ],
+    "10": [
+     0,
+     7
+    ]
+   },
+   "docs_blog_rows_with_transcript_in_top5": 0,
+   "misses10": [
+    "doc-effect-fallback",
+    "doc-execution-identity",
+    "doc-expiry-limit",
+    "blog-compaction",
+    "blog-two-isolations"
+   ]
+  }
+ ],
+ "korean": [
+  {
+   "variant": "korean_keeping_english_terms (stem, no transcripts)",
+   "n": 8,
+   "range_hit10": 5,
+   "queries_with_no_searchable_token": 0
+  },
+  {
+   "variant": "korean_pure (stem, no transcripts)",
+   "n": 8,
+   "range_hit10": 0,
+   "queries_with_no_searchable_token": 8
+  }
+ ],
+ "one_query_seconds": 0.0277
+}

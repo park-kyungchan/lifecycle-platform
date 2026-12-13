@@ -1,0 +1,487 @@
+{
+ "sub_corpus_prefixes": null,
+ "model": {
+  "model": "intfloat/multilingual-e5-small",
+  "dim": 384,
+  "chunks": 58061,
+  "seconds": 565,
+  "threads": 16,
+  "prefix": "passage: / query: ",
+  "max_seq_length": 256,
+  "note": "first 16k (shortest) chunks embedded at max 512 tokens, the rest at 256 (length-sorted, so the short ones are under 256 tokens either way); run in three parts: 16:24Z-16:48Z, 16:48Z-17:30Z (PC left the tailnet), resumed 21:29Z from chunk 47424",
+  "corpus_commit": "73c3c7cd2d0e696cde2ceafdbd4f60211f6287d6"
+ },
+ "chunks": 58061,
+ "hit_rule": "same file and >=1 shared line; per-file cap 3; rank cut 10",
+ "gold_docs_blog_en": {
+  "all_classes": {
+   "bm25": {
+    "3": [
+     14,
+     25
+    ],
+    "5": [
+     16,
+     25
+    ],
+    "10": [
+     18,
+     25
+    ]
+   },
+   "semantic": {
+    "3": [
+     13,
+     25
+    ],
+    "5": [
+     16,
+     25
+    ],
+    "10": [
+     17,
+     25
+    ]
+   },
+   "hybrid": {
+    "3": [
+     16,
+     25
+    ],
+    "5": [
+     17,
+     25
+    ],
+    "10": [
+     18,
+     25
+    ]
+   },
+   "hybrid_misses10": [
+    "doc-ontology-validation",
+    "doc-budget",
+    "doc-effect-fallback",
+    "doc-expiry-limit",
+    "blog-lazy-tool-definitions",
+    "blog-compaction",
+    "blog-two-isolations"
+   ],
+   "rows_with_transcript_in_hybrid_top5": 7
+  },
+  "no_transcripts": {
+   "bm25": {
+    "3": [
+     14,
+     25
+    ],
+    "5": [
+     16,
+     25
+    ],
+    "10": [
+     20,
+     25
+    ]
+   },
+   "semantic": {
+    "3": [
+     14,
+     25
+    ],
+    "5": [
+     16,
+     25
+    ],
+    "10": [
+     17,
+     25
+    ]
+   },
+   "hybrid": {
+    "3": [
+     16,
+     25
+    ],
+    "5": [
+     17,
+     25
+    ],
+    "10": [
+     18,
+     25
+    ]
+   },
+   "hybrid_misses10": [
+    "doc-ontology-validation",
+    "doc-budget",
+    "doc-effect-fallback",
+    "doc-expiry-limit",
+    "blog-lazy-tool-definitions",
+    "blog-compaction",
+    "blog-two-isolations"
+   ],
+   "rows_with_transcript_in_hybrid_top5": 0
+  }
+ },
+ "gold_transcript_rows_en (supporting)": {
+  "bm25": {
+   "3": [
+    0,
+    7
+   ],
+   "5": [
+    1,
+    7
+   ],
+   "10": [
+    1,
+    7
+   ]
+  },
+  "semantic": {
+   "3": [
+    1,
+    7
+   ],
+   "5": [
+    1,
+    7
+   ],
+   "10": [
+    1,
+    7
+   ]
+  },
+  "hybrid": {
+   "3": [
+    2,
+    7
+   ],
+   "5": [
+    2,
+    7
+   ],
+   "10": [
+    2,
+    7
+   ]
+  },
+  "hybrid_misses10": [
+   "talk-review-debt",
+   "talk-model-judge-drift",
+   "talk-done-as-object",
+   "talk-watchdog",
+   "talk-intelligence-vs-context"
+  ],
+  "rows_with_transcript_in_hybrid_top5": 5
+ },
+ "gold_docs_blog_korean_pure": {
+  "all_classes": {
+   "bm25": {
+    "3": [
+     0,
+     25
+    ],
+    "5": [
+     0,
+     25
+    ],
+    "10": [
+     0,
+     25
+    ]
+   },
+   "semantic": {
+    "3": [
+     2,
+     25
+    ],
+    "5": [
+     3,
+     25
+    ],
+    "10": [
+     3,
+     25
+    ]
+   },
+   "hybrid": {
+    "3": [
+     2,
+     25
+    ],
+    "5": [
+     3,
+     25
+    ],
+    "10": [
+     3,
+     25
+    ]
+   },
+   "hybrid_misses10": [
+    "doc-auto-mute",
+    "doc-auto-pause",
+    "doc-ontology-principles",
+    "doc-ontology-validation",
+    "doc-evals-ontology-edits",
+    "doc-budget",
+    "doc-effect-fallback",
+    "doc-execution-identity",
+    "doc-submission-criteria",
+    "doc-apollo-channels",
+    "doc-retry-jitter",
+    "doc-retry-effect-types",
+    "doc-expiry-limit",
+    "doc-event-wait-limit",
+    "blog-contextual-retrieval",
+    "blog-think-tool",
+    "blog-lazy-tool-definitions",
+    "blog-floor-and-ceiling",
+    "blog-compaction",
+    "blog-progress-notes",
+    "blog-sticky-routing",
+    "blog-two-isolations"
+   ],
+   "rows_with_transcript_in_hybrid_top5": 15
+  },
+  "no_transcripts": {
+   "bm25": {
+    "3": [
+     0,
+     25
+    ],
+    "5": [
+     0,
+     25
+    ],
+    "10": [
+     0,
+     25
+    ]
+   },
+   "semantic": {
+    "3": [
+     3,
+     25
+    ],
+    "5": [
+     3,
+     25
+    ],
+    "10": [
+     4,
+     25
+    ]
+   },
+   "hybrid": {
+    "3": [
+     3,
+     25
+    ],
+    "5": [
+     3,
+     25
+    ],
+    "10": [
+     4,
+     25
+    ]
+   },
+   "hybrid_misses10": [
+    "doc-auto-mute",
+    "doc-auto-pause",
+    "doc-ontology-principles",
+    "doc-ontology-validation",
+    "doc-evals-ontology-edits",
+    "doc-budget",
+    "doc-effect-fallback",
+    "doc-execution-identity",
+    "doc-submission-criteria",
+    "doc-apollo-channels",
+    "doc-retry-jitter",
+    "doc-expiry-limit",
+    "doc-event-wait-limit",
+    "blog-contextual-retrieval",
+    "blog-think-tool",
+    "blog-lazy-tool-definitions",
+    "blog-floor-and-ceiling",
+    "blog-compaction",
+    "blog-progress-notes",
+    "blog-sticky-routing",
+    "blog-two-isolations"
+   ],
+   "rows_with_transcript_in_hybrid_top5": 0
+  }
+ },
+ "firstproof_en": {
+  "all_classes": {
+   "bm25": {
+    "3": [
+     3,
+     10
+    ],
+    "5": [
+     4,
+     10
+    ],
+    "10": [
+     5,
+     10
+    ]
+   },
+   "semantic": {
+    "3": [
+     1,
+     10
+    ],
+    "5": [
+     1,
+     10
+    ],
+    "10": [
+     1,
+     10
+    ]
+   },
+   "hybrid": {
+    "3": [
+     2,
+     10
+    ],
+    "5": [
+     2,
+     10
+    ],
+    "10": [
+     3,
+     10
+    ]
+   },
+   "hybrid_misses10": [
+    "fp-decisions",
+    "fp-not-mirror",
+    "fp-row-column",
+    "fp-chunk-link",
+    "fp-no-search",
+    "fp-decision-log",
+    "fp-proposal"
+   ],
+   "rows_with_transcript_in_hybrid_top5": 4
+  },
+  "no_transcripts": {
+   "bm25": {
+    "3": [
+     3,
+     10
+    ],
+    "5": [
+     5,
+     10
+    ],
+    "10": [
+     5,
+     10
+    ]
+   },
+   "semantic": {
+    "3": [
+     1,
+     10
+    ],
+    "5": [
+     1,
+     10
+    ],
+    "10": [
+     2,
+     10
+    ]
+   },
+   "hybrid": {
+    "3": [
+     2,
+     10
+    ],
+    "5": [
+     2,
+     10
+    ],
+    "10": [
+     3,
+     10
+    ]
+   },
+   "hybrid_misses10": [
+    "fp-decisions",
+    "fp-not-mirror",
+    "fp-row-column",
+    "fp-chunk-link",
+    "fp-no-search",
+    "fp-decision-log",
+    "fp-proposal"
+   ],
+   "rows_with_transcript_in_hybrid_top5": 0
+  }
+ },
+ "firstproof_korean_pure": {
+  "no_transcripts": {
+   "bm25": {
+    "3": [
+     0,
+     10
+    ],
+    "5": [
+     0,
+     10
+    ],
+    "10": [
+     0,
+     10
+    ]
+   },
+   "semantic": {
+    "3": [
+     0,
+     10
+    ],
+    "5": [
+     0,
+     10
+    ],
+    "10": [
+     0,
+     10
+    ]
+   },
+   "hybrid": {
+    "3": [
+     0,
+     10
+    ],
+    "5": [
+     0,
+     10
+    ],
+    "10": [
+     0,
+     10
+    ]
+   },
+   "hybrid_misses10": [
+    "fp-decisions",
+    "fp-not-mirror",
+    "fp-row-column",
+    "fp-export-leak",
+    "fp-vector-home",
+    "fp-chunk-link",
+    "fp-no-search",
+    "fp-decision-log",
+    "fp-proposal",
+    "fp-object-type"
+   ],
+   "rows_with_transcript_in_hybrid_top5": 0
+  }
+ },
+ "query_seconds_median (embed + scan)": 0.085
+}

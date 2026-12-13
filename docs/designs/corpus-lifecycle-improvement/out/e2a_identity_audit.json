@@ -1,0 +1,214 @@
+{
+ "palantir_manifest": {
+  "records": 7492,
+  "class": {
+   "index": 18,
+   "documentation": 4092,
+   "raw": 1390,
+   "talk": 135,
+   "writing": 1857
+  },
+  "with_source_url": 6795,
+  "former_nonempty": 383,
+  "former_total_old_paths": 388,
+  "same_as": 9,
+  "keys": [
+   "class",
+   "copied",
+   "former",
+   "former_sha",
+   "markdown_sha256",
+   "path",
+   "same_as",
+   "sha256",
+   "source",
+   "title"
+  ],
+  "source_urls_with_more_than_one_path": 378,
+  "paths_sharing_a_source_url": 1223,
+  "multi_path_examples": [
+   [
+    "palantir/docs/foundry/api/v2/admin-v2-resources/authentication-providers/get-authentication-provider.md",
+    "palantir/raw/api-json/docs/foundry/api/v2/admin-v2-resources/authentication-providers/get-authentication-provider.json",
+    "palantir/raw/superseded/docs/foundry/api/v2/admin-v2-resources/authentication-providers/get-authentication-provider@585fee727f08.md"
+   ],
+   [
+    "palantir/docs/foundry/api/v2/admin-v2-resources/authentication-providers/list-authentication-providers.md",
+    "palantir/raw/api-json/docs/foundry/api/v2/admin-v2-resources/authentication-providers/list-authentication-providers.json",
+    "palantir/raw/superseded/docs/foundry/api/v2/admin-v2-resources/authentication-providers/list-authentication-providers@3f49ac6c54d6.md"
+   ],
+   [
+    "palantir/docs/foundry/api/v2/admin-v2-resources/authentication-providers/preregister-group.md",
+    "palantir/raw/api-json/docs/foundry/api/v2/admin-v2-resources/authentication-providers/preregister-group.json",
+    "palantir/raw/superseded/docs/foundry/api/v2/admin-v2-resources/authentication-providers/preregister-group@69675a5494ff.md"
+   ]
+  ],
+  "identical_bytes_groups": 0,
+  "searched_md": 6089,
+  "searched_md_without_source": 5,
+  "searched_md_without_copied_date": 62
+ },
+ "anthropic_manifest": {
+  "records": 1316,
+  "class": {
+   "index": 8,
+   "raw": 20,
+   "writing": 1288
+  },
+  "with_source_url": 1288,
+  "former_nonempty": 53,
+  "former_total_old_paths": 53,
+  "same_as": 0,
+  "keys": [
+   "class",
+   "copied",
+   "former",
+   "path",
+   "sha256",
+   "source",
+   "title"
+  ],
+  "source_urls_with_more_than_one_path": 0,
+  "paths_sharing_a_source_url": 0,
+  "multi_path_examples": [],
+  "identical_bytes_groups": 0,
+  "searched_md": 1288,
+  "searched_md_without_source": 0,
+  "searched_md_without_copied_date": 8
+ },
+ "palantir_revisions": {
+  "change_records": 377,
+  "paths": 377,
+  "dates": {
+   "2026-12-05": 377
+  },
+  "old_revision_recoverable_from_git_history_of_same_path": 377,
+  "old_revision_not_found_in_git": 0,
+  "not_found_examples": [],
+  "new_sha_is_current_file": 377
+ },
+ "git_history_md": {
+  "modified_in_place": {
+   "specs": 36,
+   "AGENTS.md": 7,
+   "ROUTES.md": 17,
+   "README.md": 13,
+   "official": 1,
+   "youtube": 7,
+   "ci": 36,
+   "palantir/START.md": 10,
+   "anthropic/START.md": 4,
+   "anthropic/maps": 30,
+   "palantir/SOURCES.md": 48,
+   "palantir/maps": 65,
+   "designs": 2,
+   "docs": 10,
+   "palantir/TRENDS.md": 15,
+   "palantir/talks": 51,
+   "REVIEW.md": 3,
+   "palantir/README.md": 7,
+   "palantir/writing": 44,
+   "palantir/docs": 379,
+   "palantir/INDEX.md": 43
+  },
+  "added": {
+   "github": 43,
+   "youtube": 882,
+   "philschmid": 4,
+   "CLAUDE.md": 1,
+   "anthropic/writing": 1238,
+   "palantir/docs": 4021,
+   "designs": 3,
+   "specs": 6,
+   "anthropic/maps": 196,
+   "anthropic/README.md": 1,
+   "anthropic/START.md": 1,
+   "ci": 71,
+   "palantir/raw": 517,
+   "palantir/talks": 93,
+   "palantir/writing": 1852,
+   "palantir/maps": 334,
+   "official": 2,
+   "palantir/START.md": 1,
+   "palantir/SOURCES.md": 1,
+   "palantir/INDEX.md": 1,
+   "palantir/README.md": 1,
+   "palantir/TRENDS.md": 1,
+   "AGENTS.md": 1,
+   "REVIEW.md": 1,
+   "docs": 262,
+   "sources": 154,
+   "ROUTES.md": 1,
+   "README.md": 1
+  },
+  "deleted": {},
+  "renamed": {
+   "anthropic/raw": 3,
+   "anthropic/writing": 50,
+   "palantir/raw": 60,
+   "palantir/docs": 72,
+   "palantir/talks": 51,
+   "palantir/writing": 5
+  }
+ },
+ "palantir_talks": {
+  "files": 135,
+  "transcript_source": {
+   "asr": 31,
+   "youtube-captions": 58,
+   "gemini-video": 46
+  },
+  "writer_model": {
+   "claude-sonnet-5-5": 89,
+   "gemini-4-hydrogen": 4,
+   "unknown": 42
+  },
+  "readme_claim_line": [
+   [
+    14,
+    "- Every transcript here was made by Gemini from the video (`gemini-video`): names, numbers and rare terms can be misheard. The `Corrections log` lists what the "
+   ]
+  ]
+ },
+ "youtube": {
+  "files": {
+   "aidotengineer": 719,
+   "cloudxberry": 160
+  },
+  "captions": {
+   "youtube-automatic": 876,
+   "gemini-vertex": 3
+  },
+  "video_ids_in_two_files": 0,
+  "video_ids_also_in_palantir_talks": [],
+  "without_fetched": 0,
+  "revision_marker": "front matter has fetched + captions kind; no caption-track digest or prior revision kept (tools/youtube_build.py rewrites the file)"
+ },
+ "other_roots": {
+  "docs": {
+   "md": 71,
+   "front_matter_source_url": 60,
+   "front_matter_copy_date": 56
+  },
+  "github": {
+   "md": 21,
+   "front_matter_source_url": 21,
+   "front_matter_copy_date": 21
+  },
+  "philschmid": {
+   "md": 3,
+   "front_matter_source_url": 3,
+   "front_matter_copy_date": 3
+  },
+  "official": {
+   "md": 1,
+   "front_matter_source_url": 0,
+   "front_matter_copy_date": 0
+  }
+ },
+ "palantir_routes": {
+  "routes": 2342,
+  "without_basis_sha": 857,
+  "basis_sha_ne_current_file": 0
+ }
+}
