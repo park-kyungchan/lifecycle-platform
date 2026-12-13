@@ -16406,14 +16406,21 @@ fn pc_placed(f: &mut Fake, r: &Value) -> (Value, Value) {
     (v["host"].clone(), v["host_reason"].clone())
 }
 fn pc_searches(f: &Fake) -> Vec<&(Vec<String>, Value, u64)> {
-    f.store().calls.iter().filter(|c| c.0[0] == "search").collect()
+    f.store()
+        .calls
+        .iter()
+        .filter(|c| c.0[0] == "search")
+        .collect()
 }
 
 // spec: specs/ap/run.md#R77
 #[test]
 fn pc_r77_counts_all_pages() {
     let pc_pages = |second: &[&str]| {
-        vec![runs_page(&["pc", "pc"], Some("c1")), runs_page(second, None)]
+        vec![
+            runs_page(&["pc", "pc"], Some("c1")),
+            runs_page(second, None),
+        ]
     };
     let (mut f, r) = pc_bound(9, None, pc_pages(&["local", "pc"]));
     assert_eq!(pc_placed(&mut f, &r), (json!("local"), json!("pc_busy")));
@@ -16433,11 +16440,16 @@ fn pc_r77_counts_all_pages() {
 fn pc_r77_failed_or_late_search_keeps_placement() {
     let full = || runs_page(&["pc", "pc", "pc"], None);
     let mut cases: Vec<(&str, Vec<Value>)> = vec![
-        ("malformed result", vec![json!({"status": "ok", "result": "x"})]),
+        (
+            "malformed result",
+            vec![json!({"status": "ok", "result": "x"})],
+        ),
         (
             "malformed object",
-            vec![json!({"status": "ok", "result": {"basis": {"qualified": true},
-                "objects": [{"id": {"native_key": "r"}}], "continuation": null}})],
+            vec![
+                json!({"status": "ok", "result": {"basis": {"qualified": true},
+                "objects": [{"id": {"native_key": "r"}}], "continuation": null}}),
+            ],
         ),
         (
             "repeated continuation",
@@ -16497,7 +16509,16 @@ fn pc_r77_tied_terms_choose_busy() {
 fn pc_r77_deadline_is_shared_across_pages() {
     let pages = |n: usize| -> Vec<Value> {
         (0..n)
-            .map(|i| runs_page(&["pc"], if i + 1 < n { Some(["c1", "c2"][i]) } else { None }))
+            .map(|i| {
+                runs_page(
+                    &["pc"],
+                    if i + 1 < n {
+                        Some(["c1", "c2"][i])
+                    } else {
+                        None
+                    },
+                )
+            })
             .collect()
     };
     // One second a page: three pages fit, and their bounds only shrink.

@@ -265,7 +265,10 @@ fn count_on_pc(s: &mut impl System, store: Option<&str>, deadline: Instant) -> O
         let r = &v["result"];
         for o in r["objects"].as_array()? {
             o["id"]["native_key"].as_str()?;
-            let host = &o["head"]["fields"].as_object()?.get("host").map_or(&Value::Null, |h| &h["value"]);
+            let host = &o["head"]["fields"]
+                .as_object()?
+                .get("host")
+                .map_or(&Value::Null, |h| &h["value"]);
             if host["object_type"] == "host" && host["native_key"] == "pc" {
                 n += 1;
             }

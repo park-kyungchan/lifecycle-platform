@@ -1333,7 +1333,10 @@ fn r12_a_unit_on_the_pc_frees_its_slot() {
     w.live(&live);
     let v = w.ok();
     assert!(keys(&v["started"]).is_empty(), "{v}");
-    assert_eq!(waiting(&v), pairs(&[("c", "slots 2/2"), ("d", "slots 2/2")]));
+    assert_eq!(
+        waiting(&v),
+        pairs(&[("c", "slots 2/2"), ("d", "slots 2/2")])
+    );
     assert_eq!(w.run_searches(), 2);
     // `a` has two runs on the PC (counted once) and the service of `x`, outside the unit search,
     // has one too (never subtracted): three in flight less one is still two, so both wait.
@@ -1346,7 +1349,10 @@ fn r12_a_unit_on_the_pc_frees_its_slot() {
     pc_run(&mut w, "r4", "local", Some("b"));
     let v = w.ok();
     assert!(keys(&v["started"]).is_empty(), "{v}");
-    assert_eq!(waiting(&v), pairs(&[("c", "slots 2/2"), ("d", "slots 2/2")]));
+    assert_eq!(
+        waiting(&v),
+        pairs(&[("c", "slots 2/2"), ("d", "slots 2/2")])
+    );
     // With only `a` on the PC one slot is free: `c` starts, and `d` finds the two taken again.
     // The one search of the count serves both candidates, and R28's sweep makes the second.
     let mut w = W::new();
@@ -1365,7 +1371,10 @@ fn r12_a_unit_on_the_pc_frees_its_slot() {
     w.run_search_refusals = 1;
     let v = w.ok();
     assert!(keys(&v["started"]).is_empty(), "{v}");
-    assert_eq!(waiting(&v), pairs(&[("c", "slots 2/2"), ("d", "slots 2/2")]));
+    assert_eq!(
+        waiting(&v),
+        pairs(&[("c", "slots 2/2"), ("d", "slots 2/2")])
+    );
     assert_eq!(w.run_searches(), 2);
 }
 
