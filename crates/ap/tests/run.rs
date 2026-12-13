@@ -11983,6 +11983,22 @@ fn pc_r58_a_codex_token_that_is_no_jwt_gives_no_end_and_runs_here() {
         ),
         ("one part too many", format!("{header}.{payload}.sig.more")),
         (
+            "signature of length 1 mod 4",
+            format!("{header}.{payload}.abcde"),
+        ),
+        (
+            "exp a float",
+            format!("{header}.{}.sig", b64url(br#"{"exp":4102444800.5}"#)),
+        ),
+        (
+            "exp a string",
+            format!("{header}.{}.sig", b64url(br#"{"exp":"4102444800"}"#)),
+        ),
+        (
+            "exp a bool",
+            format!("{header}.{}.sig", b64url(br#"{"exp":true}"#)),
+        ),
+        (
             "signature with a foreign character",
             format!("{header}.{payload}.!"),
         ),
@@ -14868,6 +14884,7 @@ impl Fake {
 }
 
 // spec: specs/ap/run.md#R65
+// spec: specs/ap/run.md#R79
 // spec: specs/ap/run.md#R3
 // spec: specs/ap/policy.md#R6
 #[test]
@@ -14900,6 +14917,14 @@ fn codex_r65_admits_fresh_limited_authors_and_reviewers() {
         r[field] = value;
         assert_eq!(code(f.run(&r)), format!("invalid_input@{field}"), "{field}");
         f.untouched("unbuilt.md");
+    }
+    // `host` is refused for a codex implementer or fixer (R79), before any effect.
+    for role in ["implementer", "fixer"] {
+        let mut r = f.codex("host.md");
+        r["role"] = json!(role);
+        r["host"] = json!("pc");
+        assert_eq!(code(f.run(&r)), "invalid_input@host", "{role}");
+        f.untouched("host.md");
     }
     // `limits` is required.
     {

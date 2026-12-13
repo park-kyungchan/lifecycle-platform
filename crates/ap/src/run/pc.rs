@@ -81,15 +81,15 @@ def number(v):
 try:
     if sys.argv[1] == "codex":
         parts = json.load(open(sys.argv[2]))["tokens"]["access_token"].split(".")
-        if len(parts) != 3 or not all(re.fullmatch(r"[A-Za-z0-9_-]+", p) for p in parts):
+        if len(parts) != 3 or not all(re.fullmatch(r"[A-Za-z0-9_-]+", p) and len(p) % 4 != 1 for p in parts):
             raise ValueError
         def piece(p):
             return json.loads(base64.b64decode(p.replace("-", "+").replace("_", "/") + "=" * (-len(p) % 4), validate=True))
         head, body = piece(parts[0]), piece(parts[1])
         if not isinstance(head, dict) or not isinstance(body, dict):
             raise ValueError
-        v = number(body["exp"])
-        print(int(v * 1000) if v is not None else "-")
+        v = body["exp"]
+        print(v * 1000 if isinstance(v, int) and not isinstance(v, bool) else "-")
     else:
         v = number(json.load(open(sys.argv[2]))["claudeAiOauth"]["expiresAt"])
         print(int(v) if v is not None else "-")
