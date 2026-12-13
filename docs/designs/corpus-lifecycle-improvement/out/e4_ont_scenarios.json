@@ -238,7 +238,7 @@
  "audit_log_for_item": {
   "exit": 0,
   "rows": 3,
-  "first": "[{\"action_id\": \"act-rq-00f8561c19a533e4a77e2b86d26e5fc4\", \"action_type\": \"restore_item\", \"actor\": {\"actor_trust\": \"self_reported\", \"agent\": \"fable-eval\", \"claimed\": [\"agent\", \"client\", \"role\", \"session\"], \"client\": \"cli\", \"host\": \"srv1873899\", \"principal\": \"uid:0\", \"role\": \"corpus_steward\", \"session\": \"e4\"}, \"domain\": \"corpus_eval\", \"edits\": [{\"change\": \"update\", \"id\": {\"namespace\": {\"account\": \"fable-eval\", \"instance\": \"scratch\"}, \"native_key\": \"palantir-docs:foundry/ontology/overview\", \"object_type\": \"source_item\"}, \"revision\": \"act-rq-00f8561c19a533e4a77e2b86d26e5fc4#0\"}], \"outcome\": \"appli"
+  "first": "[{\"action_id\": \"act-rq-00f8561c19a533e4a77e2b86d26e5fc4\", \"action_type\": \"restore_item\", \"actor\": {\"actor_trust\": \"self_reported\", \"agent\": \"fable-eval\", \"claimed\": [\"agent\", \"client\", \"role\", \"session\"], \"client\": \"cli\", \"host\": \"vps\", \"principal\": \"uid:0\", \"role\": \"corpus_steward\", \"session\": \"e4\"}, \"domain\": \"corpus_eval\", \"edits\": [{\"change\": \"update\", \"id\": {\"namespace\": {\"account\": \"fable-eval\", \"instance\": \"scratch\"}, \"native_key\": \"palantir-docs:foundry/ontology/overview\", \"object_type\": \"source_item\"}, \"revision\": \"act-rq-00f8561c19a533e4a77e2b86d26e5fc4#0\"}], \"outcome\": \"appli"
  },
  "refusals_logged": {
   "exit": 0,
