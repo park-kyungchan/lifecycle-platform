@@ -28,23 +28,23 @@
   },
   "accounts": {
     "agy": [
-      "/root/.agy-accounts/c",
+      "/root/.agy-accounts/a",
       "/root/.agy-accounts/b"
     ],
     "agy/implementer": [
-      "/root/.agy-accounts/c",
+      "/root/.agy-accounts/a",
       "/root/.agy-accounts/b"
     ],
     "agy/fixer": [
-      "/root/.agy-accounts/c",
+      "/root/.agy-accounts/a",
       "/root/.agy-accounts/b"
     ],
     "agy/reviewer": [
-      "/root/.agy-accounts/c",
+      "/root/.agy-accounts/a",
       "/root/.agy-accounts/b"
     ],
     "agy/gemini-4-neon-high": [
-      "/root/.agy-accounts/c",
+      "/root/.agy-accounts/a",
       "/root/.agy-accounts/b"
     ],
     "codex": [

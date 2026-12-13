@@ -118,6 +118,7 @@ Config dir: `~/.gemini` (multi-account profiles: section 1).
 | Isolation | Disposable `HOME=<dir>` linking only `.gemini/antigravity-cli/antigravity-oauth-token` + pointers, no `.gemini/config/` (never edit `mcp_config.json`, `agy mcp disable/remove`, or `HOME=` a stage home); `--disable-slash-commands`, `--settings '<json>'` |
 | Compaction & events | Auto-checkpoint near limit; `/compact`; `/context` (TUI). `conversation_id` on `init`/`step_update`/`result`; `result.{response,status,error,usage}` |
 | Resume & quota | `--conversation <conversation_id>` in same cwd & `HOME` (`--continue` latest). `agy usage` (`--json`) or `agy --print /usage` |
+| One-off run from Claude Code | Skill `agy-print`: the caller picks the model, `skills/agy-print/scripts/agy-pick` the account (`/root/.agy-accounts/a` or `b`) with quota left |
 
 ## 12. Claude Code's code mode
 

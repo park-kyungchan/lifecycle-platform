@@ -444,22 +444,22 @@ class Unit(unittest.TestCase):
 
     def test_agy_account_default_is_account_c(self):
         m = load_module()
-        self.assertEqual(m.AGY_ACCOUNT, "/root/.agy-accounts/c")
-        expected_dir = os.path.dirname(os.path.realpath("/root/.agy-accounts/c/.gemini/antigravity-cli/antigravity-oauth-token"))
+        self.assertEqual(m.AGY_ACCOUNT, "/root/.agy-accounts/a")
+        expected_dir = os.path.dirname(os.path.realpath("/root/.agy-accounts/a/.gemini/antigravity-cli/antigravity-oauth-token"))
         self.assertEqual(m.agy_state(), [expected_dir])
         fake_home = self.w.t / "default-home"
         m.agy_home(str(fake_home))
         self.assertEqual(os.readlink(fake_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"),
-                         "/root/.agy-accounts/c/.gemini/antigravity-cli/antigravity-oauth-token")
+                         "/root/.agy-accounts/a/.gemini/antigravity-cli/antigravity-oauth-token")
         code, out, r = self.w.answers("--case", "c1", "--samples", "1", reader="agy-hydrogen", agy_account=None)
-        if os.path.isfile("/root/.agy-accounts/c/.gemini/antigravity-cli/antigravity-oauth-token"):
+        if os.path.isfile("/root/.agy-accounts/a/.gemini/antigravity-cli/antigravity-oauth-token"):
             self.assertEqual(code, 0, r.stdout + r.stderr)
             agy, = self.w.unit_calls()
             self.assertEqual(props(agy, "ReadWritePaths"), ["-/tmp", "-%s" % expected_dir])
             self.assertEqual(self.w.cli_runs()[0]["agy_token_link"],
-                             "/root/.agy-accounts/c/.gemini/antigravity-cli/antigravity-oauth-token")
+                             "/root/.agy-accounts/a/.gemini/antigravity-cli/antigravity-oauth-token")
             self.assertEqual(json.loads((self.w.out / "agy-hydrogen" / "run.json").read_text())["agy_account"],
-                             "/root/.agy-accounts/c")
+                             "/root/.agy-accounts/a")
         else:
             # Absent here, or behind an unreadable /root (a CI runner that is not root): refused either way.
             self.assertEqual(code, 2)
@@ -469,7 +469,7 @@ class Unit(unittest.TestCase):
     def test_agy_account_given_directory_and_symlink_token(self):
         w = self.w
         m = load_module()
-        real = w.t / "real-agy-c" / ".gemini" / "antigravity-cli"
+        real = w.t / "real-agy-a" / ".gemini" / "antigravity-cli"
         real.mkdir(parents=True)
         (real / "antigravity-oauth-token").write_text("synthetic")
         custom = w.t / "custom-agy"

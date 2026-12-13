@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""agy-pick: choose the Antigravity (agy) account for one headless run.
+
+Usage: agy-pick <model> [--account <label|home>]
+
+Reads the agy accounts of /etc/agent-platform/policy.json (key "agy", in policy order), reads each
+account's quota with "agy usage --json" in a throwaway HOME holding only a copy of the account's
+OAuth token (no log or config lands in the account), and answers ONE JSON line:
+  {"status":"ok","account":"a","home":"/root/.agy-accounts/a","model":...,"group":...,
+   "weekly":0.80,"five_hour":0.19,"reason":...,"accounts":[...]}
+The model must be in the policy's models.allowed. Its quota group is "Gemini Models" for a slug
+starting with "gemini", else "Claude and GPT models". An account is usable when both windows of
+that group are above 0 (a 5h window without a number does not limit); among usable accounts the
+one with the larger weekly share wins, ties go to policy order. --account forces one account
+(label = last path component, e.g. a or b) and is answered even when its quota is spent, with
+"warning". No usable account: status "exhausted" (exit 3) with each account's reset times.
+Refusals: status "refused" with "code" (exit 2). Never prints a token.
+Test hooks: AGY_PICK_POLICY (policy path), AGY_PICK_AGY (agy binary).
+"""
+import json, os, shutil, subprocess, sys, tempfile
+
+POLICY = os.environ.get("AGY_PICK_POLICY", "/etc/agent-platform/policy.json")
+AGY = os.environ.get("AGY_PICK_AGY", "/root/.local/bin/agy")
+TOKEN = os.path.join(".gemini", "antigravity-cli", "antigravity-oauth-token")
+
+
+def out(obj, code=0):
+    print(json.dumps(obj, ensure_ascii=False))
+    sys.exit(code)
+
+
+def refuse(code, detail=""):
+    out({"status": "refused", "code": code, "detail": detail}, 2)
+
+
+def label(home):
+    return os.path.basename(os.path.normpath(home))
+
+
+def group_of(model):
+    return "Gemini Models" if model.startswith("gemini") else "Claude and GPT models"
+
+
+def usage(home):
+    """Return {group: {"weekly": (frac|None, reset), "5h": (frac|None, reset)}} or raise."""
+    tok = os.path.join(home, TOKEN)
+    if not os.path.isfile(tok):
+        raise RuntimeError("agy_token_missing")
+    tmp = tempfile.mkdtemp(prefix="agy-pick-")
+    try:
+        os.chmod(tmp, 0o700)
+        dst = os.path.join(tmp, TOKEN)
+        os.makedirs(os.path.dirname(dst), mode=0o700)
+        shutil.copyfile(tok, dst)
+        os.chmod(dst, 0o600)
+        env = {"HOME": tmp, "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
+        r = subprocess.run([AGY, "usage", "--json"], env=env, capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            raise RuntimeError("agy_usage_failed")
+        data = json.loads(r.stdout)["command"]["data"]["groups"]
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    res = {}
+    for g in data:
+        w = {}
+        for b in g.get("buckets", []):
+            f = b.get("remaining_fraction")
+            w[b.get("window")] = (float(f) if isinstance(f, (int, float)) else None, b.get("reset_time"))
+        res[g.get("name")] = w
+    return res
+
+
+def main(argv):
+    if not argv or argv[0].startswith("-"):
+        refuse("usage", "agy-pick <model> [--account <label|home>]")
+    model, forced = argv[0], None
+    rest = argv[1:]
+    if rest:
+        if len(rest) != 2 or rest[0] != "--account":
+            refuse("usage", "agy-pick <model> [--account <label|home>]")
+        forced = rest[1]
+    try:
+        pol = json.load(open(POLICY))
+    except (OSError, ValueError):
+        refuse("policy_unreadable")
+    if model not in pol.get("models", {}).get("allowed", []):
+        refuse("model_not_allowed", model)
+    homes = pol.get("accounts", {}).get("agy", [])
+    if not homes:
+        refuse("no_agy_accounts")
+    if forced is not None:
+        match = [h for h in homes if forced in (h, label(h))]
+        if not match:
+            refuse("account_unknown", forced)
+    grp = group_of(model)
+    rows = []
+    for h in homes:
+        row = {"account": label(h), "home": h}
+        try:
+            w = usage(h).get(grp, {})
+            row["weekly"], row["weekly_reset"] = w.get("weekly", (None, None))
+            row["five_hour"], row["five_hour_reset"] = w.get("5h", (None, None))
+            wk = row["weekly"]
+            fh = row["five_hour"]
+            row["usable"] = wk is not None and wk > 0 and (fh is None or fh > 0)
+        except Exception as e:  # noqa: BLE001 - one unreadable account must not stop the others
+            row["error"] = str(e) if str(e).startswith("agy_") else "agy_usage_unreadable"
+            row["usable"] = False
+        rows.append(row)
+    base = {"model": model, "group": grp, "accounts": rows}
+    if forced is not None:
+        r = next(r for r in rows if forced in (r["home"], r["account"]))
+        ans = dict(base, status="ok", account=r["account"], home=r["home"], weekly=r.get("weekly"),
+                   five_hour=r.get("five_hour"), reason="named by the user")
+        if not r["usable"]:
+            ans["warning"] = "the named account has no quota left for this group (or could not be read)"
+        out(ans)
+    usable = [r for r in rows if r["usable"]]
+    if not usable:
+        out(dict(base, status="exhausted"), 3)
+    best = max(usable, key=lambda r: (r["weekly"], -rows.index(r)))
+    out(dict(base, status="ok", account=best["account"], home=best["home"], weekly=best["weekly"],
+             five_hour=best["five_hour"], reason="largest weekly share among accounts with both windows left"))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
