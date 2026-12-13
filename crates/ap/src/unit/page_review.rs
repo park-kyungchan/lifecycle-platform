@@ -760,6 +760,7 @@ fn reviewer_stage(
             .and_then(Value::as_str)
             .map(str::to_owned)
     };
+    let mut filled: Option<Vec<String>> = None;
     if runtime == "agy" {
         // An `agy` look has one account and runs without approval (`specs/ap/run.md` R47).
         stage
@@ -770,6 +771,7 @@ fn reviewer_stage(
             && let Some(paths) = mapped(policy, "agy", &model)?
         {
             stage.insert("account".into(), json!(paths[0]));
+            filled = Some(paths);
         }
     }
     for k in ["model", "effort", "account", "permission_mode"] {
@@ -806,6 +808,11 @@ fn reviewer_stage(
             for a in next.iter().filter_map(Value::as_str) {
                 static_accounts.push(a.to_owned());
             }
+        }
+        if let Some(paths) = filled
+            && static_accounts.len() == 1
+        {
+            static_accounts = paths;
         }
         let requested = SelectedRoute {
             runtime,
@@ -1949,5 +1956,121 @@ mod tests {
             apply_route(&mut stage, &claude, &selected);
             assert_eq!(stage["permission_mode"], "bypassPermissions");
         }
+    }
+
+    // spec: specs/ap/policy.md#R22
+    #[test]
+    fn reviewer_stage_expands_unpinned_agy_accounts_for_quota_fallback() {
+        struct Probe;
+        impl System for Probe {
+            fn call(
+                &mut self,
+                program: &str,
+                argv: &[String],
+                _: &Value,
+                _: u64,
+            ) -> crate::host::Answer {
+                assert_eq!(program, "env");
+                let home = argv
+                    .iter()
+                    .find_map(|arg| arg.strip_prefix("HOME="))
+                    .unwrap();
+                let tag = std::fs::read_to_string(
+                    Path::new(home).join(".gemini").join(crate::run::AGY_TOKEN),
+                )
+                .unwrap();
+                let pct = if tag == "a" { 0.0 } else { 0.66 };
+                let out = json!({"command": {"data": {"groups": [{"name": "Gemini Models", "buckets": [
+                    {"window": "weekly", "remaining_fraction": pct, "disabled": false}
+                ]}]}}});
+                Ok(crate::host::Reply {
+                    success: true,
+                    exit: Some(0),
+                    bytes: vec![],
+                    stdout: out.to_string().into_bytes(),
+                })
+            }
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("ap-reviewer-stage-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (name, tag) in [("a", "a"), ("b", "b")] {
+            let token = dir.join(name).join(".gemini").join(crate::run::AGY_TOKEN);
+            std::fs::create_dir_all(token.parent().unwrap()).unwrap();
+            std::fs::write(&token, tag).unwrap();
+        }
+        let a = dir.join("a").to_string_lossy().into_owned();
+        let b = dir.join("b").to_string_lossy().into_owned();
+        let policy = json!({
+            "models": {"allowed": ["gemini-4-neon-high", "gpt-6.2-sol"], "never": []},
+            "accounts": {"agy": [&a, &b], "codex": ["/codex-a", "/codex-b"]},
+            "quota_routing": {
+                "min_remaining_percent": 15,
+                "tiers": {"large": [
+                    {"runtime": "agy", "model": "gemini-4-neon-high", "effort": "high"},
+                    {"runtime": "codex", "model": "gpt-6.2-sol", "effort": "high"}
+                ]}
+            }
+        });
+        let reviews = Map::new();
+        let avoid_runtimes = ["agy".to_owned()];
+        let avoid = quota::Avoid {
+            runtimes: &avoid_runtimes,
+            family: Some("google"),
+        };
+
+        let unpinned = Map::from_iter([
+            ("runtime".into(), json!("agy")),
+            ("model".into(), json!("gemini-4-neon-high")),
+            ("effort".into(), json!("high")),
+        ]);
+        let stage = reviewer_stage(
+            &mut Probe, None, &policy, &reviews, &unpinned, None, None, &avoid,
+        )
+        .unwrap();
+        assert_eq!(stage["account"], b);
+        assert_eq!(stage["permission_mode"], "bypassPermissions");
+        assert!(!stage.contains_key("next_accounts"));
+
+        let pinned = Map::from_iter([
+            ("runtime".into(), json!("agy")),
+            ("model".into(), json!("gemini-4-neon-high")),
+            ("effort".into(), json!("high")),
+            ("account".into(), json!(a)),
+        ]);
+        let stage = reviewer_stage(
+            &mut Probe, None, &policy, &reviews, &pinned, None, None, &avoid,
+        )
+        .unwrap();
+        assert_eq!(stage["account"], a);
+        assert!(!stage.contains_key("next_accounts"));
+
+        let codex = Map::from_iter([
+            ("runtime".into(), json!("codex")),
+            ("model".into(), json!("gpt-6.2-sol")),
+            ("effort".into(), json!("high")),
+            ("account".into(), json!("/codex-a")),
+            ("permission_mode".into(), json!("bypassPermissions")),
+        ]);
+        let avoid_codex = quota::Avoid {
+            runtimes: &["agy".to_owned(), "codex".to_owned()],
+            family: None,
+        };
+        let stage = reviewer_stage(
+            &mut Probe,
+            None,
+            &policy,
+            &reviews,
+            &codex,
+            None,
+            None,
+            &avoid_codex,
+        )
+        .unwrap();
+        assert_eq!(stage["account"], "/codex-a");
+        assert!(!stage.contains_key("next_accounts"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
