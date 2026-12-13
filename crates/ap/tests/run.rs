@@ -16392,3 +16392,52 @@ fn pc_r83_an_unborn_head_still_leaves_a_tidy_repository() {
     assert!(!Path::new(&format!("{repo}/hooks")).exists());
     assert_eq!(git_in(&cwd, &["rev-parse", "HEAD"]), before);
 }
+
+// spec: specs/ap/run.md#R83
+#[test]
+fn pc_r83_a_prerequisite_subject_of_any_bytes_is_read() {
+    let mut f = Fake::new();
+    f.pc();
+    // The launch's head has a subject that is not UTF-8: the bundle names it beside its id.
+    let cwd = f.p("cwd");
+    std::fs::write(f.t.join("message"), b"subject \xff\xfe\n").unwrap();
+    git_in(
+        &cwd,
+        &["commit", "-q", "--allow-empty", "-F", &f.p("message")],
+    );
+    let before = git_in(&cwd, &["rev-parse", "HEAD"]);
+    f.pc_mode("commit");
+    let (v, status) = f.run(&pc_author(&f, "implementer", "x.md")).unwrap();
+    assert_eq!(status, 0, "{v}");
+    let head = pc_head(&f);
+    assert_eq!(
+        v["attempts"][0]["pc_commits"],
+        json!({"head": head, "applied": true, "reason": null}),
+        "{v}"
+    );
+    assert_eq!(git_in(&cwd, &["rev-parse", "HEAD~1"]), before);
+}
+
+// spec: specs/ap/run.md#R83
+#[test]
+fn pc_r83_the_roster_index_is_written_0600_whatever_the_umask() {
+    let mut f = Fake::new();
+    f.pc();
+    pc_hooks(&mut f, false);
+    f.pc_mode("commit");
+    // A `git` first on the stage's PATH that runs each `read-tree` under umask 022 and notes the
+    // mode of the index it wrote, as the call left it.
+    let real = on_path("git");
+    executable(
+        &f.t.join("tsbin/git"),
+        &format!(
+            "#!/bin/sh\nfor a; do case $a in read-tree) umask 022; '{real}' \"$@\"; rc=$?; stat -c %a \"$GIT_INDEX_FILE\" >> '{t}/ts/index-modes'; exit $rc ;; esac; done\nexec '{real}' \"$@\"\n",
+            t = f.t.to_str().unwrap()
+        ),
+    );
+    forks::settled();
+    let (v, status) = f.run(&pc_author(&f, "implementer", "x.md")).unwrap();
+    assert_eq!(status, 0, "{v}");
+    assert_eq!(v["attempts"][0]["pc_commits"]["applied"], true, "{v}");
+    assert_eq!(f.ts("index-modes"), "600\n");
+}

@@ -670,18 +670,19 @@ fn keep(q: &Request, clean: &[(String, String)], nonce: &str, bytes: &[u8]) {
 /// first empty line). None for any other answer.
 fn bundle(bytes: &[u8]) -> Option<(String, usize)> {
     let end = bytes.windows(2).position(|w| w == b"\n\n")?;
-    let header = std::str::from_utf8(&bytes[..end]).ok()?;
-    let mut lines = header.lines();
-    if !matches!(lines.next()?, "# v2 git bundle" | "# v3 git bundle") {
+    // Read as bytes: a prerequisite's comment is the subject of its commit, UTF-8 or not.
+    let mut lines = bytes[..end].split(|b| *b == b'\n');
+    if !matches!(lines.next()?, b"# v2 git bundle" | b"# v3 git bundle") {
         return None;
     }
     let mut head = None;
     for line in lines {
-        if line.starts_with('-') || line.starts_with('@') {
+        if line.starts_with(b"-") || line.starts_with(b"@") {
             continue;
         }
-        let (id, name) = line.split_once(' ')?;
-        if name != "HEAD" || !check::is_hex(id) || head.is_some() {
+        let at = line.iter().position(|b| *b == b' ')?;
+        let (id, name) = (std::str::from_utf8(&line[..at]).ok()?, &line[at + 1..]);
+        if name != b"HEAD".as_slice() || !check::is_hex(id) || head.is_some() {
             return None;
         }
         head = Some(id.to_owned());
@@ -885,7 +886,14 @@ fn apply(
                     return Some("moved");
                 }
                 let _ = fs::remove_file(&index);
-                if git(&["read-tree", c], None, Some(&index)).is_none()
+                // The index is made mode 0600 before Git writes into it (its lock file is set
+                // so at once, whatever the umask), in this call's own directory (mode 0700).
+                let read = git(
+                    &["-c", "core.sharedRepository=0600", "read-tree", c],
+                    None,
+                    Some(&index),
+                );
+                if read.is_none()
                     || fs::set_permissions(&index, fs::Permissions::from_mode(0o600)).is_err()
                 {
                     return Some("roster");
