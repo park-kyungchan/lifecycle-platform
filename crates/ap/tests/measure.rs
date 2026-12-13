@@ -3845,7 +3845,7 @@ fn multi_runtime_and_pages_run_json_are_measured_directly() {
             "role": "implementer",
             "runtime": "agy",
             "model": "gemini-4-neon-high",
-            "account": "/root/.agy-accounts/c",
+            "account": "/root/.agy-accounts/a",
             "session": "agy-conv-1",
             "cwd": elsewhere,
             "start": "2026-11-18T09:00:00Z",

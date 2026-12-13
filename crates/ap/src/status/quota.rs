@@ -1640,7 +1640,7 @@ mod tests {
         .unwrap();
         let snapshot = |agy: f64| {
             short_snapshot(&[
-                ("agy", "/root/.agy-accounts/c", agy_window(json!(agy))),
+                ("agy", "/root/.agy-accounts/a", agy_window(json!(agy))),
                 (
                     "claude",
                     "/root/.claude",
@@ -1661,7 +1661,7 @@ mod tests {
             runtime: "agy".into(),
             model: "gemini-4-neon-high".into(),
             effort: "high".into(),
-            accounts: vec!["/root/.agy-accounts/c".into()],
+            accounts: vec!["/root/.agy-accounts/a".into()],
         };
         let avoid = ["claude".to_owned()];
         let look = |snapshot: &Value| {
@@ -2325,7 +2325,7 @@ mod tests {
         let cfg = config(&policy).unwrap().unwrap();
         let pool = |name: &str, pct: f64| json!({"pool": name, "window": "5h", "remaining_percent": pct, "disabled": false});
         let snapshot = json!({"accounts": [
-            {"runtime": "agy", "account": "/root/.agy-accounts/c", "windows": [pool("Gemini Models", 3.0), pool("Claude and GPT models", 93.0)]},
+            {"runtime": "agy", "account": "/root/.agy-accounts/a", "windows": [pool("Gemini Models", 3.0), pool("Claude and GPT models", 93.0)]},
             {"runtime": "claude", "account": "/root/.claude", "windows": [{"window": "five_hour", "remaining_percent": 41.0}]},
             {"runtime": "codex", "account": "/root/.codex-template", "windows": [{"pool": "codex", "window": "primary", "remaining_percent": 0.0}]}
         ]});
@@ -2333,7 +2333,7 @@ mod tests {
             runtime: "agy".into(),
             model: "gemini-4-hydrogen-low".into(),
             effort: "low".into(),
-            accounts: vec!["/root/.agy-accounts/c".into()],
+            accounts: vec!["/root/.agy-accounts/a".into()],
         };
         let r = select_route(
             &policy,
@@ -2359,7 +2359,7 @@ mod tests {
         .unwrap();
         let cfg = config(&policy).unwrap().unwrap();
         let snapshot = json!({"accounts": [
-            {"runtime": "agy", "account": "/root/.agy-accounts/c", "windows": [{"pool": "Gemini Models", "window": "5h", "remaining_percent": 12.0, "disabled": false}]},
+            {"runtime": "agy", "account": "/root/.agy-accounts/a", "windows": [{"pool": "Gemini Models", "window": "5h", "remaining_percent": 12.0, "disabled": false}]},
             {"runtime": "claude", "account": "/root/.claude", "windows": [{"window": "five_hour", "remaining_percent": 60.0}]},
             {"runtime": "codex", "account": "/root/.codex-template", "windows": [{"pool": "codex", "window": "primary", "remaining_percent": 0.0}]}
         ]});
@@ -2367,7 +2367,7 @@ mod tests {
             runtime: "agy".into(),
             model: model.into(),
             effort: "high".into(),
-            accounts: vec!["/root/.agy-accounts/c".into()],
+            accounts: vec!["/root/.agy-accounts/a".into()],
         };
         for role in ["implementer", "writer"] {
             let r = select_route(

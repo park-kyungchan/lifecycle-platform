@@ -612,10 +612,10 @@ class Session(unittest.TestCase):
         code, out, _ = self.w.call("gate", "--baseline", path, "--candidate", self.w.t / "worse.json")
         self.assertEqual((code, out["status"]), (1, "fail"))
 
-    def test_agy_account_default_is_account_c_and_given_account_is_used(self):
+    def test_agy_account_default_is_account_a_and_given_account_is_used(self):
         mod = load(self.w.run_path, "intake_agy_default")
-        self.assertEqual(mod.R.AGY_ACCOUNT, "/root/.agy-accounts/c")
-        real = self.w.t / "real-agy-c" / ".gemini" / "antigravity-cli"
+        self.assertEqual(mod.R.AGY_ACCOUNT, "/root/.agy-accounts/a")
+        real = self.w.t / "real-agy-a" / ".gemini" / "antigravity-cli"
         real.mkdir(parents=True)
         (real / "antigravity-oauth-token").write_text("synthetic")
         custom = self.w.t / "custom-agy"
@@ -636,14 +636,14 @@ class Session(unittest.TestCase):
         out2 = self.w.t / "out-default"
         code, out, r = self.w.call("answers", "--root", self.w.root, "--reader", "agy-hydrogen", "--out", out2,
                                    "--samples", "1", "--case", "one")
-        if os.path.isfile("/root/.agy-accounts/c/.gemini/antigravity-cli/antigravity-oauth-token"):
+        if os.path.isfile("/root/.agy-accounts/a/.gemini/antigravity-cli/antigravity-oauth-token"):
             self.assertEqual((code, r.stderr), (0, ""), out)
-            expected_dir = os.path.dirname(os.path.realpath("/root/.agy-accounts/c/.gemini/antigravity-cli/antigravity-oauth-token"))
+            expected_dir = os.path.dirname(os.path.realpath("/root/.agy-accounts/a/.gemini/antigravity-cli/antigravity-oauth-token"))
             self.assertEqual(props(self.w.units()[-1], "ReadWritePaths"), ["-/tmp", "-%s" % expected_dir])
             self.assertEqual(json.loads((out2 / "agy-hydrogen" / "run.json").read_text())["agy_account"],
-                             "/root/.agy-accounts/c")
+                             "/root/.agy-accounts/a")
             self.assertEqual(self.w.lines("cli.jsonl")[-1]["agy_token_link"],
-                             "/root/.agy-accounts/c/.gemini/antigravity-cli/antigravity-oauth-token")
+                             "/root/.agy-accounts/a/.gemini/antigravity-cli/antigravity-oauth-token")
         else:
             # Absent here, or behind an unreadable /root (a CI runner that is not root): refused either way.
             self.assertEqual(code, 2)
