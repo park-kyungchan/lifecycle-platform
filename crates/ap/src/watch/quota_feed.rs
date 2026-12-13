@@ -716,6 +716,7 @@ mod tests {
         ]));
         assert!(weekly_low_events(&policy, &snapshot, now).is_empty());
         assert_eq!(account_label("/root/.agy-template-c/"), "c");
+        assert_eq!(account_label("/root/.agy-accounts/b"), "b");
         assert_eq!(account_label("/root/.claude"), "claude");
         assert_eq!(account_label("/"), "account");
     }
