@@ -9,7 +9,7 @@ repo_root=$(cd -- "$(dirname -- "$(realpath "$0")")/../.." && pwd -P)
 rehearsal_root=$(mktemp -d)
 trap 'rm -rf -- "$rehearsal_root"' EXIT
 
-exec python3 -I -B - "$ONT" "$repo_root" "$rehearsal_root" <<'PY'
+python3 -I -B - "$ONT" "$repo_root" "$rehearsal_root" <<'PY'
 import json
 import os
 import stat
@@ -504,4 +504,14 @@ assert p_plan_after.returncode == 0, (p_plan_after.returncode, p_plan_after.stdo
 plan_after = json.loads(p_plan_after.stdout)
 assert plan_after["status"] == "ok" and plan_after["from"]["version"] == 1 and plan_after["changes"] == [], plan_after
 print("case install: ok")
+
+# Verify a failing rehearsal removes its scratch store before exiting 1.
+cleanup_tmp = ROOT / "cleanup-check"
+cleanup_tmp.mkdir(mode=0o700)
+p_fail = subprocess.run(
+    ["bash", str(REPO / "ontology" / "corpus" / "rehearsal.sh"), "/bin/false"],
+    text=True, capture_output=True, env=dict(BASE_ENV, TMPDIR=str(cleanup_tmp)), timeout=60,
+)
+assert p_fail.returncode == 1, (p_fail.returncode, p_fail.stdout, p_fail.stderr)
+assert list(cleanup_tmp.iterdir()) == [], f"rehearsal leaked scratch dir: {list(cleanup_tmp.iterdir())}"
 PY
