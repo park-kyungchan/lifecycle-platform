@@ -965,7 +965,10 @@ fn select_route(
                 continue;
             }
             let score = remaining * account_capacity(cfg, account);
-            if best.as_ref().is_none_or(|(best_score, ..)| score > *best_score) {
+            if best
+                .as_ref()
+                .is_none_or(|(best_score, ..)| score > *best_score)
+            {
                 best = Some((score, candidate, account.clone(), paths.clone()));
             }
         }
