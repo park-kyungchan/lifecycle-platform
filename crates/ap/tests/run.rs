@@ -16418,7 +16418,7 @@ fn pc_searches(f: &Fake) -> Vec<&(Vec<String>, Value, u64)> {
 fn pc_r77_counts_all_pages() {
     let pc_pages = |second: &[&str]| {
         vec![
-            runs_page(&["pc", "pc"], Some("c1")),
+            runs_page(&["pc", "pc"], Some("c1:7231")),
             runs_page(second, None),
         ]
     };
@@ -16430,7 +16430,7 @@ fn pc_r77_counts_all_pages() {
         searches[0].1["where"],
         json!({"all": [{"in": ["status", ["running"]]}]})
     );
-    assert_eq!(searches[1].1["continuation"], "c1");
+    assert_eq!(searches[1].1["continuation"], "c1:7231");
     let (mut f, r) = pc_bound(9, None, pc_pages(&["local", "local"]));
     assert_eq!(pc_placed(&mut f, &r), (json!("pc"), Value::Null));
 }
@@ -16452,6 +16452,19 @@ fn pc_r77_failed_or_late_search_keeps_placement() {
             ],
         ),
         (
+            "malformed host field",
+            vec![
+                json!({"status": "ok", "result": {"basis": {"qualified": true},
+            "objects": [
+                runs_page(&["pc", "pc", "pc"], None)["result"]["objects"][0].clone(),
+                runs_page(&["pc", "pc", "pc"], None)["result"]["objects"][1].clone(),
+                runs_page(&["pc", "pc", "pc"], None)["result"]["objects"][2].clone(),
+                {"id": object_id("run", "run-3-bad"), "head": {"fields": {"host": false}}},
+            ],
+            "continuation": null}}),
+            ],
+        ),
+        (
             "missing continuation",
             vec![
                 json!({"status": "ok", "result": {"basis": {"qualified": true},
@@ -16459,7 +16472,7 @@ fn pc_r77_failed_or_late_search_keeps_placement() {
             ],
         ),
         (
-            "invalid continuation",
+            "invalid empty continuation",
             vec![
                 json!({"status": "ok", "result": {"basis": {"qualified": true},
             "objects": runs_page(&["pc", "pc", "pc"], None)["result"]["objects"].clone(),
@@ -16467,18 +16480,25 @@ fn pc_r77_failed_or_late_search_keeps_placement() {
             ],
         ),
         (
+            "invalid nonempty continuation",
+            vec![
+                runs_page(&["pc", "pc", "pc"], Some("bogus")),
+                runs_page(&[], None),
+            ],
+        ),
+        (
             "repeated continuation",
             vec![
-                runs_page(&["pc", "pc", "pc"], Some("c")),
-                runs_page(&["pc"], Some("c")),
+                runs_page(&["pc", "pc", "pc"], Some("c1:7231")),
+                runs_page(&["pc"], Some("c1:7231")),
             ],
         ),
         (
             "non-consecutive repeated continuation",
             vec![
-                runs_page(&["pc", "pc", "pc"], Some("c1")),
-                runs_page(&["pc"], Some("c2")),
-                runs_page(&["pc"], Some("c1")),
+                runs_page(&["pc", "pc", "pc"], Some("c1:7231")),
+                runs_page(&["pc"], Some("c1:7232")),
+                runs_page(&["pc"], Some("c1:7231")),
             ],
         ),
         ("refused", vec![full()]),
@@ -16536,7 +16556,7 @@ fn pc_r77_deadline_is_shared_across_pages() {
                 runs_page(
                     &["pc"],
                     if i + 1 < n {
-                        Some(["c1", "c2"][i])
+                        Some(["c1:7231", "c1:7232"][i])
                     } else {
                         None
                     },

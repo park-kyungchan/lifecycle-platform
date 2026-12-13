@@ -237,6 +237,22 @@ pub(crate) fn admitted(runtime: super::Runtime, role: &str, plain: bool) -> bool
 const COUNT_MS: u64 = 5_000;
 /// Objects asked per page of the count.
 const COUNT_PAGE: u64 = 100;
+/// Whether `token` is a `c1:` search cursor (`engine/crates/ont/src/search.rs`): nonempty
+/// even-length ASCII hex pairs decoding to UTF-8.
+fn valid_continuation(token: &str) -> bool {
+    let Some(hex) = token.strip_prefix("c1:") else {
+        return false;
+    };
+    if hex.is_empty() || !hex.len().is_multiple_of(2) || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return false;
+    }
+    let bytes: Option<Vec<u8>> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+        .collect();
+    bytes.is_some_and(|b| String::from_utf8(b).is_ok())
+}
 /// The `running` runs of the store whose host is `pc` (R77), over every page under the one
 /// `deadline`; None for any failure, refusal, malformed or repeated reply, or a reply that ends late.
 fn count_on_pc(s: &mut impl System, store: Option<&str>, deadline: Instant) -> Option<usize> {
@@ -266,19 +282,30 @@ fn count_on_pc(s: &mut impl System, store: Option<&str>, deadline: Instant) -> O
         busy = false;
         let r = v["result"].as_object()?;
         for o in r.get("objects")?.as_array()? {
-            o["id"]["native_key"].as_str()?;
-            let host = &o["head"]["fields"]
-                .as_object()?
-                .get("host")
-                .map_or(&Value::Null, |h| &h["value"]);
-            if host["object_type"] == "host" && host["native_key"] == "pc" {
-                n += 1;
+            crate::store::work::Id::<crate::store::work::objects::Run>::from_value(&o["id"])?;
+            let fields = o["head"]["fields"].as_object()?;
+            if let Some(h) = fields.get("host") {
+                let entry = h.as_object()?;
+                match entry.get("kind")?.as_str()? {
+                    "missing" | "null" | "blank" | "unknown" | "not_performed"
+                        if entry.len() == 1 => {}
+                    "value" if entry.len() == 2 => {
+                        let id =
+                            crate::store::work::Id::<crate::store::work::objects::Host>::from_value(
+                                entry.get("value")?,
+                            )?;
+                        if id.native_key() == "pc" {
+                            n += 1;
+                        }
+                    }
+                    _ => return None,
+                }
             }
         }
         match r.get("continuation")? {
             Value::Null => return Some(n),
             c => {
-                let token = c.as_str().filter(|t| !t.is_empty())?;
+                let token = c.as_str().filter(|t| valid_continuation(t))?;
                 if !seen.insert(token.to_owned()) {
                     return None;
                 }
