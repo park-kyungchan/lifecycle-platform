@@ -1893,7 +1893,10 @@ fn actor_values_belong_to_the_edit_of_their_rule_and_an_omitted_parameter_hides_
             "title": "$title", "labels": ["$maybe", "$actor.role"]}}]
     });
     for a in ["note_as_actor", "two_notes", "maybe_labels"] {
-        v["grants"][0]["actions"].as_array_mut().unwrap().push(json!(a));
+        v["grants"][0]["actions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(a));
     }
     install_bytes(&t, &serde_json::to_vec(&v).unwrap());
     let (code, right) = apply(
