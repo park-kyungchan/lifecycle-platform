@@ -235,62 +235,192 @@ class TestClaudeBatchRunner(unittest.TestCase):
 
 
 class TestVertexBatchRunner(unittest.TestCase):
+    NOW = "2026-12-13T12:00:00Z"
+
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.base = Path(self.tmp.name)
+        self.bin_dir = self.base / "bin"
+        self.bin_dir.mkdir()
+        self.policy = self.base / "policy.json"
+        self.prices = self.base / "prices.tsv"
+        self.ledger = self.base / "ledger-dir" / "vertex-ledger.jsonl"
+        self.write_policy()
+        self.write_prices()
+        self.write_fake_ont(self.default_pools())
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def test_vertex_dry_run_flash_and_embedding(self) -> None:
-        req = self.base / "vreq.jsonl"
-        req.write_text(
-            json.dumps({"request": {"contents": [{"role": "user", "parts": [{"text": "Hi"}]}]}}) + "\n",
-            encoding="utf-8",
-        )
-        for model in ("gemini-3-flash-preview", "gemini-embedding-001"):
-            rc, out = run_cmd(
-                [str(VERTEX_BIN), "submit", "--model", model, "--requests", str(req), "--dry-run"]
-            )
-            self.assertEqual(rc, 0)
-            self.assertTrue(out["dry_run"])
-            self.assertEqual(out["payload"]["model"], f"publishers/google/models/{model}")
-            self.assertEqual(out["requests"], 1)
+    def write_policy(
+        self,
+        models: list[str] | None = None,
+        day_cap_usd: float = 10,
+        repositories: dict | None = None,
+    ) -> None:
+        data: dict = {
+            "batch": {
+                "vertex": {
+                    "models": models
+                    if models is not None
+                    else [
+                        "gemini-3-flash-preview",
+                        "gemini-4-neon",
+                        "gemini-4-carbon",
+                        "gemini-embedding-001",
+                    ],
+                    "day_cap_usd": day_cap_usd,
+                }
+            }
+        }
+        if repositories is not None:
+            data["repositories"] = repositories
+        self.policy.write_text(json.dumps(data), encoding="utf-8")
 
-    def request_file(self, name: str = "vreq.jsonl", directory: Path | None = None) -> Path:
+    def write_prices(self, extra: str = "") -> None:
+        rows = [
+            "gemini-3-flash-preview@global\tinput\t0.5",
+            "gemini-3-flash-preview@global\toutput\t3",
+            "gemini-3-flash-preview@global\tcache_read\t0.05",
+            "gemini-4-neon@global\tinput\t3",
+            "gemini-4-neon@global\toutput\t15",
+            "gemini-4-neon@global\tcache_read\t0.15",
+            "gemini-4-neon@europe-west4\tinput\t3",
+            "gemini-4-neon@europe-west4\toutput\t15",
+            "gemini-4-neon@us-east5\tinput\t3",
+            "gemini-4-neon@us-east5\toutput\t15",
+            "gemini-4-carbon@global\tinput\t4",
+            "gemini-4-carbon@global\toutput\t20",
+            "gemini-4-carbon@global\tcache_read\t0.2",
+            "gemini-embedding-001@us-central1\tinput\t0.15",
+            "gemini-embedding-001@global\tinput\t0.15",
+        ]
+        if extra:
+            rows.append(extra.strip())
+        self.prices.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    def default_pools(
+        self,
+        monthly_krw: int = 150000,
+        trial_krw: int = 300000,
+        through: str = "2026-12-13 10:00:00+00",
+        updated_at: str = "2026-12-13T11:00:00Z",
+        trial_expires: str = "2027-03-09T00:00:00Z",
+    ) -> dict[str, dict | None]:
+        return {
+            "gcp-gdp-monthly": {
+                "provider": "gcp-vertex-ai",
+                "pool_kind": "monthly_credit",
+                "priority": 2,
+                "remaining_pct": 50,
+                "remaining_units": f"KRW-{monthly_krw} of 300000",
+                "notes": f"source: billing_export gcp_billing_export_v1_T through {through} (all projects)",
+                "updated_at": updated_at,
+            },
+            "gcp-free-trial": {
+                "provider": "gcp-vertex-ai",
+                "pool_kind": "one_time_credit",
+                "priority": 3,
+                "remaining_pct": 75,
+                "remaining_units": f"KRW-{trial_krw} of 400000",
+                "notes": f"source: billing_export gcp_billing_export_v1_T through {through} (all projects)",
+                "updated_at": updated_at,
+                "expires_at": trial_expires,
+            },
+        }
+
+    def write_fake_ont(self, pools: dict[str, dict | None], env_log: Path | None = None) -> None:
+        pools_file = self.base / "fake-ont-pools.json"
+        pools_file.write_text(json.dumps(pools), encoding="utf-8")
+        log_stmt = ""
+        if env_log is not None:
+            log_stmt = (
+                f"with open({str(env_log)!r}, 'a', encoding='utf-8') as lf:\n"
+                "    lf.write(json.dumps({'ONT_ROLE': os.environ.get('ONT_ROLE'), "
+                "'ONT_AGENT': os.environ.get('ONT_AGENT')}) + '\\n')\n"
+            )
+        script = (
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            f"{log_stmt}"
+            f"pools = json.load(open({str(pools_file)!r}, encoding='utf-8'))\n"
+            "req = json.loads(sys.stdin.read() or '{}')\n"
+            "key = ((req.get('id') or {}).get('native_key'))\n"
+            "row = pools.get(key)\n"
+            "if row is None:\n"
+            "    print(json.dumps({'status': 'refused', 'code': 'unavailable'}))\n"
+            "    sys.exit(2)\n"
+            "fields = {k: {'kind': 'value', 'value': v} for k, v in row.items()}\n"
+            "print(json.dumps({'status': 'ok', 'result': {'objects': [{'head': 'r1', "
+            "'observations': [{'revision': 'r1', 'fields': fields}]}]}}))\n"
+        )
+        ont_path = self.bin_dir / "ont"
+        ont_path.write_text(script, encoding="utf-8")
+        ont_path.chmod(0o755)
+
+    def vertex_env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        merged = {
+            "PATH": f"{self.bin_dir}:{os.environ.get('PATH', '')}",
+            "AP_POLICY_FILE": str(self.policy),
+            "AP_VERTEX_PRICES": str(self.prices),
+            "AP_VERTEX_BATCH_LEDGER": str(self.ledger),
+            "AP_BATCH_NOW": self.NOW,
+            "VERTEX_BATCH_LOCATION": "",
+            "VERTEX_PROJECT": "",
+            "VERTEX_BATCH_BUCKET": "",
+        }
+        if extra:
+            merged.update(extra)
+        return merged
+
+    def request_file(
+        self,
+        name: str = "vreq.jsonl",
+        directory: Path | None = None,
+        lines: list[dict] | None = None,
+    ) -> Path:
         req = (directory or self.base) / name
         req.parent.mkdir(parents=True, exist_ok=True)
-        req.write_text(
-            json.dumps({"request": {"contents": [{"role": "user", "parts": [{"text": "Hi"}]}]}}) + "\n",
-            encoding="utf-8",
+        items = (
+            lines
+            if lines is not None
+            else [{"request": {"contents": [{"role": "user", "parts": [{"text": "Hi"}]}]}}]
         )
+        req.write_text("\n".join(json.dumps(x) for x in items) + "\n", encoding="utf-8")
         return req
 
     def dry_run(self, *args: str, env: dict[str, str] | None = None) -> tuple[int, dict]:
-        # An empty VERTEX_BATCH_LOCATION is unset, whatever the host's environment holds.
-        merged = {"VERTEX_BATCH_LOCATION": ""}
-        merged.update(env or {})
-        return run_cmd([str(VERTEX_BIN), *args], env=merged)
+        return run_cmd([str(VERTEX_BIN), *args], env=self.vertex_env(env))
+
+    def test_vertex_dry_run_flash_and_embedding(self) -> None:
+        req = self.request_file()
+        for model in ("gemini-3-flash-preview", "gemini-embedding-001"):
+            rc, out = self.dry_run("submit", "--model", model, "--requests", str(req), "--dry-run")
+            self.assertEqual(rc, 0, out)
+            self.assertTrue(out["dry_run"])
+            self.assertEqual(out["payload"]["model"], f"publishers/google/models/{model}")
+            self.assertEqual(out["requests"], 1)
+            self.assertFalse(self.ledger.exists())
 
     # spec: specs/ap/batch-runners.md#R1
     def test_vertex_generative_models_default_to_global(self) -> None:
         req = self.request_file()
         for model in ("gemini-4-neon", "gemini-3-flash-preview"):
             rc, out = self.dry_run("submit", "--model", model, "--requests", str(req), "--dry-run")
-            self.assertEqual(rc, 0)
+            self.assertEqual(rc, 0, out)
             self.assertEqual(out["location"], "global")
             self.assertEqual(out["payload"]["model"], f"publishers/google/models/{model}")
         rc, out = self.dry_run(
-            "submit", "--model", "publishers/google/models/gemini-9-x", "--requests", str(req), "--dry-run"
+            "submit", "--model", "publishers/google/models/gemini-4-neon", "--requests", str(req), "--dry-run"
         )
         self.assertEqual((rc, out["location"]), (0, "global"))
 
     # spec: specs/ap/batch-runners.md#R1
     def test_vertex_embedding_models_default_to_us_central1(self) -> None:
         req = self.request_file()
-        for model in ("gemini-embedding-001", "publishers/google/models/text-embedding-9"):
+        for model in ("gemini-embedding-001", "publishers/google/models/gemini-embedding-001"):
             rc, out = self.dry_run("submit", "--model", model, "--requests", str(req), "--dry-run")
-            self.assertEqual(rc, 0)
+            self.assertEqual(rc, 0, out)
             self.assertEqual(out["location"], "us-central1")
 
     # spec: specs/ap/batch-runners.md#R1
@@ -301,11 +431,17 @@ class TestVertexBatchRunner(unittest.TestCase):
         self.assertEqual((rc, out["location"]), (0, "europe-west4"))
         rc, out = self.dry_run("--location", "us-east5", *base, env={"VERTEX_BATCH_LOCATION": "europe-west4"})
         self.assertEqual((rc, out["location"]), (0, "us-east5"))
-        rc, out = self.dry_run("--location", "global", "submit", "--model", "gemini-embedding-001",
-                               "--requests", str(req), "--dry-run")
+        rc, out = self.dry_run(
+            "--location", "global", "submit", "--model", "gemini-embedding-001", "--requests", str(req), "--dry-run"
+        )
         self.assertEqual((rc, out["location"]), (0, "global"))
         rc, out = self.dry_run(
-            "submit", "--model", "gemini-embedding-001", "--requests", str(req), "--dry-run",
+            "submit",
+            "--model",
+            "gemini-embedding-001",
+            "--requests",
+            str(req),
+            "--dry-run",
             env={"VERTEX_BATCH_LOCATION": "global"},
         )
         self.assertEqual((rc, out["location"]), (0, "global"))
@@ -338,8 +474,10 @@ class TestVertexBatchRunner(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(
             calls,
-            ["https://aiplatform.googleapis.com/v1/batchPredictionJobs/1",
-             "https://us-central1-aiplatform.googleapis.com/v1/batchPredictionJobs/1"],
+            [
+                "https://aiplatform.googleapis.com/v1/batchPredictionJobs/1",
+                "https://us-central1-aiplatform.googleapis.com/v1/batchPredictionJobs/1",
+            ],
         )
         self.assertTrue(url.startswith("https://us-central1-"))
 
@@ -348,71 +486,107 @@ class TestVertexBatchRunner(unittest.TestCase):
         req = self.request_file()
         for model in ("gemini-4-neon", "gemini-4-carbon", "gemini-3-flash-preview", "gemini-embedding-001"):
             rc, out = self.dry_run("submit", "--model", model, "--requests", str(req), "--dry-run")
-            self.assertEqual(rc, 0)
+            self.assertEqual(rc, 0, out)
             self.assertEqual(out["payload"]["model"], f"publishers/google/models/{model}")
         proc = subprocess.run(
             [sys.executable, "-I", "-B", str(VERTEX_BIN), "submit", "--help"],
-            capture_output=True, text=True, check=False,
+            capture_output=True,
+            text=True,
+            check=False,
         )
         flat = " ".join(proc.stdout.split())
         for model in ("gemini-3-flash-preview", "gemini-embedding-001", "gemini-4-neon", "gemini-4-carbon"):
             self.assertIn(model, flat)
 
     # spec: specs/ap/batch-runners.md#R3
+    # spec: specs/ap/batch-runners.md#R8
     def test_vertex_refuses_unsupported_model(self) -> None:
-        req = self.base / "vreq.jsonl"
-        req.write_text("{}\n", encoding="utf-8")
-        rc, out = self.dry_run("submit", "--model", "gemini-1.0-old", "--requests", str(req), "--dry-run")
-        self.assertEqual(rc, 2)
-        self.assertEqual(out["code"], "unsupported_model")
+        req = self.request_file()
+        for bad in ("gemini-1.0-old", "publishers/google/models/gemini-9-x"):
+            rc, out = self.dry_run("submit", "--model", bad, "--requests", str(req), "--dry-run")
+            self.assertEqual((rc, out["code"]), (2, "unsupported_model"), bad)
+
+        # Narrowing batch.vertex.models refuses models removed from it.
+        self.write_policy(models=["gemini-3-flash-preview"])
+        rc, out = self.dry_run("submit", "--model", "gemini-4-neon", "--requests", str(req), "--dry-run")
+        self.assertEqual((rc, out["code"]), (2, "unsupported_model"))
 
     # spec: specs/ap/batch-runners.md#R4
     def test_vertex_refuses_academy_pii_paths(self) -> None:
         dirs = [
-            "edu-x", "education-notes", "academy-q", "consultations", "students", "student-records",
-            "evals/lesson", "work/EDU-Y/data",
+            "edu-x",
+            "education-notes",
+            "academy-q",
+            "consultations",
+            "students",
+            "student-records",
+            "evals/lesson",
+            "work/EDU-Y/data",
         ]
-        # No gcloud on PATH: a refusal comes before any token is read.
         empty = self.base / "empty-bin"
         empty.mkdir()
         for sub in dirs:
             req = self.request_file(directory=self.base / sub)
             for extra in (["--dry-run"], []):
                 rc, out = self.dry_run(
-                    "submit", "--model", "gemini-4-neon", "--requests", str(req), *extra,
+                    "submit",
+                    "--model",
+                    "gemini-4-neon",
+                    "--requests",
+                    str(req),
+                    *extra,
                     env={"PATH": str(empty)},
                 )
                 self.assertEqual((rc, out["code"]), (2, "academy_path"), sub)
         link = self.base / "plain.jsonl"
         link.symlink_to(self.request_file(directory=self.base / "edu-x"))
         rc, out = self.dry_run(
-            "submit", "--model", "gemini-4-neon", "--requests", str(link), "--dry-run", env={"PATH": str(empty)}
+            "submit",
+            "--model",
+            "gemini-4-neon",
+            "--requests",
+            str(link),
+            "--dry-run",
+            env={"PATH": str(empty)},
         )
         self.assertEqual((rc, out["code"]), (2, "academy_path"))
 
-
     # spec: specs/ap/batch-runners.md#R5
-    def test_vertex_describe(self) -> None:
+    # spec: specs/ap/batch-runners.md#R9
+    def test_vertex_describe_offline_with_project_env_and_no_ont(self) -> None:
         vx = load_vertex()
         empty = self.base / "empty-bin"
         empty.mkdir()
-        # No gcloud on PATH and a project, bucket and location in the environment: none may show.
-        env = {
-            "PATH": str(empty),
-            "VERTEX_PROJECT": "sentinel-project-id",
-            "VERTEX_BATCH_BUCKET": "sentinel-bucket-name",
-            "VERTEX_BATCH_LOCATION": "sentinel-location",
-        }
+        # No gcloud and no ont on PATH; project/bucket env set: describe still exits 0 and leaks nothing.
+        env = self.vertex_env(
+            {
+                "PATH": str(empty),
+                "VERTEX_PROJECT": "sentinel-project-id",
+                "VERTEX_BATCH_BUCKET": "sentinel-bucket-name",
+                "VERTEX_BATCH_LOCATION": "sentinel-location",
+            }
+        )
         proc = subprocess.run(
             [sys.executable, "-I", "-B", str(VERTEX_BIN), "describe"],
-            capture_output=True, text=True, env=dict(os.environ, **env), check=False,
+            capture_output=True,
+            text=True,
+            env=dict(os.environ, **env),
+            check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(len(proc.stdout.strip().splitlines()), 1)
         out = json.loads(proc.stdout)
         self.assertEqual((out["runner"], out["source"], out["auth"]), ("ap-batch-vertex", "tool", "gcloud-adc"))
-        self.assertIsNone(out["ledger"])
-        self.assertIsNone(out["caps"])
+        self.assertEqual(
+            out["ledger"],
+            {"path": str(self.ledger), "reservations": 0, "settled": 0, "unsettled_usd": 0.0},
+        )
+        self.assertFalse(self.ledger.exists())
+        self.assertEqual(out["caps"]["day_cap_usd"], 10.0)
+        self.assertEqual(out["caps"]["day_spent_usd"], 0.0)
+        self.assertEqual(out["caps"]["krw_per_usd"], 1500)
+        self.assertIn("balance_unknown", out["caps"])
+        self.assertNotIn("left_usd", out["caps"])
         dt.datetime.strptime(out["read_at"], "%Y-%m-%dT%H:%M:%SZ")
         self.assertEqual(
             {m["name"]: (m["resource"], m["default_location"]) for m in out["models"]},
@@ -423,36 +597,602 @@ class TestVertexBatchRunner(unittest.TestCase):
                 "gemini-4-carbon": ("publishers/google/models/gemini-4-carbon", "global"),
             },
         )
-        self.assertIn("VERTEX_BATCH_LOCATION", out["location_rule"])
-        for private in ("sentinel-project-id", "sentinel-bucket-name", "sentinel-location",
-                        vx.DEFAULT_PROJECT, vx.DEFAULT_BUCKET):
+        for private in (
+            "sentinel-project-id",
+            "sentinel-bucket-name",
+            "sentinel-location",
+            vx.DEFAULT_PROJECT,
+            vx.DEFAULT_BUCKET,
+        ):
             self.assertNotIn(private, proc.stdout)
 
     # spec: specs/ap/batch-runners.md#R5
-    def test_vertex_describe_reads_the_table_submit_uses(self) -> None:
+    # spec: specs/ap/batch-runners.md#R9
+    def test_vertex_describe_shows_caps_ledger_and_policy_refusals(self) -> None:
+        self.ledger.parent.mkdir(parents=True, exist_ok=True)
+        self.ledger.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "event": "settle",
+                            "at": "2026-12-13T09:30:00Z",
+                            "rid": None,
+                            "job": "projects/p/locations/global/batchPredictionJobs/0",
+                            "model": "gemini-3-flash-preview",
+                            "location": "global",
+                            "requests": 1,
+                            "tokens": {"input": 100, "output": 100, "cache_read": 0},
+                            "usd_micros": 500000,
+                            "priced": True,
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "event": "reserve",
+                            "at": "2026-12-13T09:00:00Z",
+                            "rid": "r-settled",
+                            "model": "gemini-3-flash-preview",
+                            "location": "global",
+                            "requests": 2,
+                            "usd_micros": 500000,
+                            "priced": True,
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "event": "settle",
+                            "at": "2026-12-13T11:00:00Z",
+                            "rid": "r-settled",
+                            "job": "projects/p/locations/global/batchPredictionJobs/1",
+                            "model": "gemini-3-flash-preview",
+                            "location": "global",
+                            "requests": 2,
+                            "tokens": {"input": 100, "output": 100, "cache_read": 0},
+                            "usd_micros": 1000000,
+                            "priced": True,
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "event": "reserve",
+                            "at": "2026-12-13T11:30:00Z",
+                            "rid": "r-open",
+                            "model": "gemini-4-neon",
+                            "location": "global",
+                            "requests": 1,
+                            "usd_micros": 2000000,
+                            "priced": True,
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        # Pools total 150,000 + 300,000 = 450,000 KRW -> 300 USD; minus $2 unsettled and $1 settled after 10:00 = $297
+        # (the $0.50 settled at 09:30 is at/before through=10:00, so it is counted in day_spent_usd=3.5 but not subtracted again from left_usd).
+        rc, out = self.dry_run("describe")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(
+            out["ledger"],
+            {"path": str(self.ledger), "reservations": 1, "settled": 2, "unsettled_usd": 2.0},
+        )
+        self.assertEqual(out["caps"]["day_cap_usd"], 10.0)
+        self.assertEqual(out["caps"]["day_spent_usd"], 3.5)
+        self.assertEqual(out["caps"]["krw_per_usd"], 1500)
+        self.assertEqual(out["caps"]["left_usd"], 297.0)
+
+        # Policy errors refuse with exit 2.
+        rc, out = self.dry_run("describe", env={"AP_POLICY_FILE": str(self.base / "missing.json")})
+        self.assertEqual((rc, out["code"]), (2, "policy_not_found"))
+        bad_pol = self.base / "bad.json"
+        bad_pol.write_text("{not-json", encoding="utf-8")
+        rc, out = self.dry_run("describe", env={"AP_POLICY_FILE": str(bad_pol)})
+        self.assertEqual((rc, out["code"]), (2, "policy_invalid"))
+        no_vx = self.base / "no-vx.json"
+        no_vx.write_text(json.dumps({"api": {}}), encoding="utf-8")
+        rc, out = self.dry_run("describe", env={"AP_POLICY_FILE": str(no_vx)})
+        self.assertEqual((rc, out["code"]), (2, "policy_missing_vertex"))
+
+    # spec: specs/ap/batch-runners.md#R6
+    def test_vertex_live_submit_ledger_0600_upload_cap_and_release_rules(self) -> None:
+        req = self.request_file(
+            lines=[
+                {"request": {"contents": [{"role": "user", "parts": [{"text": "one"}]}]}},
+                {
+                    "request": {
+                        "contents": [{"role": "user", "parts": [{"text": "two"}]}],
+                        "generationConfig": {"maxOutputTokens": 99999},
+                    }
+                },
+                {
+                    "request": {
+                        "contents": [{"role": "user", "parts": [{"text": "three"}]}],
+                        "generationConfig": {"maxOutputTokens": 256},
+                    }
+                },
+            ]
+        )
         vx = load_vertex()
+        env = self.vertex_env()
+        saved_env = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        self.addCleanup(
+            lambda: [
+                os.environ.__setitem__(k, v) if v is not None else os.environ.pop(k, None)
+                for k, v in saved_env.items()
+            ]
+        )
 
-        def refuse(*_a, **_k):
-            raise AssertionError("describe must not use the network or a token")
+        uploaded: list[bytes] = []
+        mode = {"step": "ok"}
 
-        vx.http_json = refuse
-        vx.adc_token = refuse
-        vx.urllib.request.urlopen = refuse
-        vx.SUPPORTED_MODELS["gemini-9-new"] = "publishers/google/models/gemini-9-new"
-        vx.SUPPORTED_MODELS["text-embedding-9"] = "publishers/google/models/text-embedding-9"
+        def fake_http(method, url, token, project, body=None, **kwargs):
+            if method == "GET" and "/storage/v1/b/" in url:
+                return 200, b"{}"
+            if method == "POST" and "/upload/storage/v1/b/" in url:
+                if mode["step"] == "upload_fail":
+                    return 500, b"upload err"
+                assert isinstance(body, bytes)
+                uploaded.append(body)
+                return 200, b"{}"
+            if method == "POST" and "batchPredictionJobs" in url:
+                if mode["step"] == "create_4xx":
+                    return 400, b"bad request"
+                if mode["step"] == "create_5xx":
+                    return 503, b"unavailable"
+                return 200, json.dumps(
+                    {
+                        "name": "projects/p/locations/global/batchPredictionJobs/job-1",
+                        "state": "JOB_STATE_PENDING",
+                    }
+                ).encode()
+            raise AssertionError(f"unexpected http {method} {url}")
+
+        vx.adc_token = lambda: "fake-token"
+        vx.http_json = fake_http
+
+        def run_live() -> tuple[int, dict]:
+            buf = io.StringIO()
+            args = vx.build_parser().parse_args(
+                ["submit", "--model", "gemini-3-flash-preview", "--requests", str(req)]
+            )
+            with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as ctx:
+                args.func(args)
+            return int(ctx.exception.code), json.loads(buf.getvalue())
+
+        # 1) Successful submit: verifies 0o600 ledger, 0o700 new parent dir, capped maxOutputTokens in upload, staging paths.
+        rc, out = run_live()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(os.stat(self.ledger).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(self.ledger.parent).st_mode & 0o777, 0o700)
+        rid = out["rid"]
+        self.assertTrue(out["input_uri"].endswith(f"/inputs/{rid}.jsonl"))
+        self.assertTrue(out["output_prefix"].endswith(f"/outputs/{rid}/"))
+        up_lines = [json.loads(line) for line in uploaded[0].decode("utf-8").splitlines()]
+        self.assertEqual(
+            [ln["request"]["generationConfig"]["maxOutputTokens"] for ln in up_lines],
+            [8192, 8192, 256],
+        )
+        rows = [json.loads(line) for line in self.ledger.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([r["event"] for r in rows], ["reserve", "submitted"])
+
+        # 2) Pre-create upload failure releases its reservation.
+        mode["step"] = "upload_fail"
+        rc, out = run_live()
+        self.assertEqual((rc, out["code"]), (3, "gcs_upload_failed"))
+        rows = [json.loads(line) for line in self.ledger.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([r["event"] for r in rows[-2:]], ["reserve", "release"])
+
+        # 3) Definite HTTP 4xx create refusal releases its reservation.
+        mode["step"] = "create_4xx"
+        rc, out = run_live()
+        self.assertEqual((rc, out["code"]), (3, "vertex_batch_submit_failed"))
+        rows = [json.loads(line) for line in self.ledger.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([r["event"] for r in rows[-2:]], ["reserve", "release"])
+
+        # 4) Ambiguous HTTP 5xx create stays reserved (no release row).
+        mode["step"] = "create_5xx"
+        rc, out = run_live()
+        self.assertEqual((rc, out["code"]), (3, "vertex_batch_submit_failed"))
+        rows = [json.loads(line) for line in self.ledger.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(rows[-1]["event"], "reserve")
+
+    # spec: specs/ap/batch-runners.md#R6
+    # spec: specs/ap/batch-runners.md#R10
+    def test_vertex_paginated_collect_settles_once_and_extracts_all_token_shapes(self) -> None:
+        vx = load_vertex()
+        env = self.vertex_env()
+        saved_env = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        self.addCleanup(
+            lambda: [
+                os.environ.__setitem__(k, v) if v is not None else os.environ.pop(k, None)
+                for k, v in saved_env.items()
+            ]
+        )
+
+        job_name = "projects/p/locations/global/batchPredictionJobs/job-paged"
+        self.ledger.parent.mkdir(parents=True, exist_ok=True)
+        self.ledger.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "event": "reserve",
+                            "at": "2026-12-13T10:30:00Z",
+                            "rid": "r-paged",
+                            "model": "gemini-3-flash-preview",
+                            "location": "global",
+                            "requests": 3,
+                            "usd_micros": 50000,
+                            "priced": True,
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "event": "submitted",
+                            "at": "2026-12-13T10:30:05Z",
+                            "rid": "r-paged",
+                            "job": job_name,
+                            "model": "gemini-3-flash-preview",
+                            "location": "global",
+                            "requests": 3,
+                            "usd_micros": 50000,
+                            "priced": True,
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        page1_jsonl = (
+            json.dumps(
+                {
+                    "response": {
+                        "usageMetadata": {
+                            "promptTokenCount": 1200,
+                            "cachedContentTokenCount": 200,
+                            "candidatesTokenCount": 400,
+                        }
+                    }
+                }
+            )
+            + "\n"
+        ).encode()
+        page2_jsonl = (
+            json.dumps({"response": {"tokenCount": "100"}})
+            + "\n"
+            + json.dumps({"embeddings": {"statistics": {"token_count": 50}}})
+            + "\n"
+        ).encode()
+
+        def fake_http(method, url, token, project, **kwargs):
+            if "batchPredictionJobs/job-paged" in url:
+                return 200, json.dumps(
+                    {
+                        "name": job_name,
+                        "model": "publishers/google/models/gemini-3-flash-preview",
+                        "state": "JOB_STATE_SUCCEEDED",
+                        "outputInfo": {"gcsOutputDirectory": "gs://bkt/outputs/r-paged/pred"},
+                    }
+                ).encode()
+            if "/storage/v1/b/bkt/o?prefix=" in url and "pageToken=" not in url:
+                return 200, json.dumps(
+                    {
+                        "items": [{"name": "outputs/r-paged/pred/001.jsonl"}],
+                        "nextPageToken": "tok-2",
+                    }
+                ).encode()
+            if "pageToken=tok-2" in url:
+                return 200, json.dumps(
+                    {"items": [{"name": "outputs/r-paged/pred/002.jsonl"}]}
+                ).encode()
+            if "001.jsonl" in url:
+                return 200, page1_jsonl
+            if "002.jsonl" in url:
+                return 200, page2_jsonl
+            raise AssertionError(f"unexpected {method} {url}")
+
+        vx.adc_token = lambda: "fake-token"
+        vx.http_json = fake_http
+        out_file = self.base / "preds.jsonl"
+
+        def run_collect() -> tuple[int, dict]:
+            buf = io.StringIO()
+            args = vx.build_parser().parse_args(["collect", "--job", job_name, "--out", str(out_file)])
+            with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as ctx:
+                args.func(args)
+            return int(ctx.exception.code), json.loads(buf.getvalue())
+
+        rc, out1 = run_collect()
+        self.assertEqual(rc, 0, out1)
+        self.assertEqual(out1["files"], 2)
+        self.assertFalse(out1["already_settled"])
+        # input = (1200-200) + 100 + 50 = 1150; output = 400; cache_read = 200
+        # half rate for gemini-3-flash-preview@global (in=0.5, out=3, cache=0.05):
+        # (1150*0.5 + 400*3 + 200*0.05) / 2 = (575 + 1200 + 10) / 2 = 892.5 -> ceil = 893 micros
+        self.assertEqual(out1["tokens"], {"input": 1150, "output": 400, "cache_read": 200})
+        self.assertEqual(out1["usd_micros"], 893)
+        self.assertTrue(out1["priced"])
+
+        # Repeated collect adds nothing to the ledger.
+        ledger_before = self.ledger.read_text(encoding="utf-8")
+        rc, out2 = run_collect()
+        self.assertEqual(rc, 0, out2)
+        self.assertTrue(out2["already_settled"])
+        self.assertEqual(self.ledger.read_text(encoding="utf-8"), ledger_before)
+
+        # Unpriced model at collect records tokens with priced=false, usd_micros=None.
+        unpriced_job = "projects/p/locations/us-central1/batchPredictionJobs/job-unpriced"
+
+        def fake_http_unpriced(method, url, token, project, **kwargs):
+            if "job-unpriced" in url:
+                return 200, json.dumps(
+                    {
+                        "name": unpriced_job,
+                        "model": "publishers/google/models/gemini-4-neon",
+                        "state": "JOB_STATE_SUCCEEDED",
+                        "outputInfo": {"gcsOutputDirectory": "gs://bkt/outputs/u/"},
+                    }
+                ).encode()
+            if "/storage/v1/b/bkt/o?prefix=" in url:
+                return 200, json.dumps({"items": [{"name": "outputs/u/001.jsonl"}]}).encode()
+            return 200, page1_jsonl
+
+        vx.http_json = fake_http_unpriced
         buf = io.StringIO()
+        args = vx.build_parser().parse_args(["collect", "--job", unpriced_job, "--out", str(out_file)])
         with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as ctx:
-            vx.build_parser().parse_args(["describe"]).func(argparse.Namespace())
+            args.func(args)
         self.assertEqual(ctx.exception.code, 0)
-        out = json.loads(buf.getvalue())
-        listed = {m["name"]: m for m in out["models"]}
-        self.assertEqual(listed["gemini-9-new"]["default_location"], "global")
-        self.assertEqual(listed["text-embedding-9"]["default_location"], "us-central1")
-        for name in listed:
-            # What describe lists, submit's name resolution accepts, and on the listed location.
-            self.assertEqual(vx.resolve_model_resource(name), listed[name]["resource"])
-            self.assertEqual(vx.default_location(listed[name]["resource"]), listed[name]["default_location"])
-        self.assertEqual(set(listed), set(vx.SUPPORTED_MODELS))
+        unpriced_out = json.loads(buf.getvalue())
+        self.assertFalse(unpriced_out["priced"])
+        self.assertIsNone(unpriced_out["usd_micros"])
+        last_row = json.loads(self.ledger.read_text(encoding="utf-8").splitlines()[-1])
+        self.assertFalse(last_row["priced"])
+        self.assertIsNone(last_row["usd_micros"])
+        self.assertEqual(last_row["tokens"]["output"], 400)
+
+    # spec: specs/ap/batch-runners.md#R7
+    def test_vertex_day_cap_and_two_submits_fit_one_at_a_time(self) -> None:
+        # 1 request with maxOutputTokens=8192 on gemini-4-neon@global (out=15):
+        # output part alone is 8192*15/2 = 61440 micros ($0.06144).
+        # With day_cap_usd=0.10 ($0.10 = 100,000 micros), ONE submit fits, TWO do not!
+        self.write_policy(day_cap_usd=0.10)
+        req = self.request_file()
+
+        vx = load_vertex()
+        env = self.vertex_env()
+        saved_env = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        self.addCleanup(
+            lambda: [
+                os.environ.__setitem__(k, v) if v is not None else os.environ.pop(k, None)
+                for k, v in saved_env.items()
+            ]
+        )
+
+        def fake_http(method, url, token, project, body=None, **kwargs):
+            if method == "POST" and "batchPredictionJobs" in url:
+                return 200, json.dumps({"name": "projects/p/locations/global/batchPredictionJobs/j1", "state": "JOB_STATE_PENDING"}).encode()
+            return 200, b"{}"
+
+        vx.adc_token = lambda: "fake-token"
+        vx.http_json = fake_http
+
+        buf = io.StringIO()
+        args = vx.build_parser().parse_args(["submit", "--model", "gemini-4-neon", "--requests", str(req)])
+        with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as ctx:
+            args.func(args)
+        self.assertEqual(ctx.exception.code, 0)
+
+        # Second submit (even dry-run, with no gcloud on PATH) is refused day_cap_exceeded!
+        empty = self.base / "empty-bin"
+        empty.mkdir(exist_ok=True)
+        rc, out = self.dry_run(
+            "submit",
+            "--model",
+            "gemini-4-neon",
+            "--requests",
+            str(req),
+            "--dry-run",
+            env={"PATH": str(self.bin_dir)},
+        )
+        self.assertEqual((rc, out["code"]), (2, "day_cap_exceeded"))
+
+        # Now raise day cap and tighten pool balance so only ONE submit fits in KRW pools.
+        self.ledger.unlink()
+        self.write_policy(day_cap_usd=10)
+        # 150 KRW // 1500 = 0.10 USD = 100,000 micros (fits one ~61,460 micro submit, not two).
+        self.write_fake_ont(self.default_pools(monthly_krw=150, trial_krw=0))
+        buf = io.StringIO()
+        args = vx.build_parser().parse_args(["submit", "--model", "gemini-4-neon", "--requests", str(req)])
+        with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as ctx:
+            args.func(args)
+        self.assertEqual(ctx.exception.code, 0)
+
+        rc, out = self.dry_run("submit", "--model", "gemini-4-neon", "--requests", str(req), "--dry-run")
+        self.assertEqual((rc, out["code"]), (2, "pool_exhausted"))
+
+        # Expired pool counts 0 -> pool_exhausted even when its remaining_units is positive.
+        self.ledger.unlink()
+        self.write_fake_ont(
+            self.default_pools(monthly_krw=0, trial_krw=300000, trial_expires=self.NOW)
+        )
+        rc, out = self.dry_run("submit", "--model", "gemini-4-neon", "--requests", str(req), "--dry-run")
+        self.assertEqual((rc, out["code"]), (2, "pool_exhausted"))
+
+    # spec: specs/ap/batch-runners.md#R7
+    def test_vertex_balance_unknown_cases_and_ont_env_sanitized(self) -> None:
+        req = self.request_file()
+        env_log = self.base / "ont-env.jsonl"
+
+        # Verify ONT_ROLE and ONT_AGENT are dropped when calling ont get.
+        self.write_fake_ont(self.default_pools(), env_log=env_log)
+        rc, out = self.dry_run(
+            "submit",
+            "--model",
+            "gemini-3-flash-preview",
+            "--requests",
+            str(req),
+            "--dry-run",
+            env={"ONT_ROLE": "lead", "ONT_AGENT": "should-drop"},
+        )
+        self.assertEqual(rc, 0, out)
+        seen = [json.loads(line) for line in env_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(seen), 2)
+        self.assertTrue(all(e["ONT_ROLE"] is None and e["ONT_AGENT"] is None for e in seen))
+
+        # 1) Stale updated_at (> 24h old).
+        self.write_fake_ont(self.default_pools(updated_at="2026-12-12T11:59:59Z"))
+        rc, out = self.dry_run("submit", "--model", "gemini-3-flash-preview", "--requests", str(req), "--dry-run")
+        self.assertEqual((rc, out["code"]), (2, "balance_unknown"))
+
+        # 2) Absent pool row.
+        pools = self.default_pools()
+        pools["gcp-free-trial"] = None
+        self.write_fake_ont(pools)
+        rc, out = self.dry_run("submit", "--model", "gemini-3-flash-preview", "--requests", str(req), "--dry-run")
+        self.assertEqual((rc, out["code"]), (2, "balance_unknown"))
+
+        # 3) Negative remaining_pct.
+        pools = self.default_pools()
+        pools["gcp-gdp-monthly"]["remaining_pct"] = -1
+        self.write_fake_ont(pools)
+        rc, out = self.dry_run("submit", "--model", "gemini-3-flash-preview", "--requests", str(req), "--dry-run")
+        self.assertEqual((rc, out["code"]), (2, "balance_unknown"))
+
+        # 4) Notes not from billing_export.
+        pools = self.default_pools()
+        pools["gcp-gdp-monthly"]["notes"] = "source: declared manually"
+        self.write_fake_ont(pools)
+        rc, out = self.dry_run("submit", "--model", "gemini-3-flash-preview", "--requests", str(req), "--dry-run")
+        self.assertEqual((rc, out["code"]), (2, "balance_unknown"))
+
+        # 5) Non-KRW remaining_units.
+        pools = self.default_pools()
+        pools["gcp-gdp-monthly"]["remaining_units"] = "USD-100 of 100"
+        self.write_fake_ont(pools)
+        rc, out = self.dry_run("submit", "--model", "gemini-3-flash-preview", "--requests", str(req), "--dry-run")
+        self.assertEqual((rc, out["code"]), (2, "balance_unknown"))
+
+    # spec: specs/ap/batch-runners.md#R7
+    def test_vertex_refuses_project_bucket_override_and_unsupported_input(self) -> None:
+        req = self.request_file()
+        for argv, extra_env in (
+            (["--project", "other-proj", "submit", "--model", "gemini-3-flash-preview", "--requests", str(req), "--dry-run"], {}),
+            (["--bucket", "other-bkt", "submit", "--model", "gemini-3-flash-preview", "--requests", str(req), "--dry-run"], {}),
+            (["submit", "--model", "gemini-3-flash-preview", "--requests", str(req), "--dry-run"], {"VERTEX_PROJECT": "other-proj"}),
+            (["submit", "--model", "gemini-3-flash-preview", "--requests", str(req), "--dry-run"], {"VERTEX_BATCH_BUCKET": "other-bkt"}),
+            (["--project", "other-proj", "status", "--job", "projects/p/locations/global/batchPredictionJobs/1"], {}),
+            (["--bucket", "other-bkt", "collect", "--job", "projects/p/locations/global/batchPredictionJobs/1", "--out", str(self.base / "o.jsonl")], {}),
+            (["init-bucket"], {"VERTEX_PROJECT": "other-proj"}),
+        ):
+            rc, out = self.dry_run(*argv, env=extra_env)
+            self.assertEqual((rc, out["code"]), (2, "project_not_credited"), (argv, extra_env))
+
+        # fileData and inlineData refused offline before token/network.
+        for bad_part in (
+            {"fileData": {"mimeType": "application/pdf", "fileUri": "gs://x/y.pdf"}},
+            {"inlineData": {"mimeType": "image/png", "data": "AAAA"}},
+        ):
+            bad_req = self.request_file(
+                name="bad-input.jsonl",
+                lines=[{"request": {"contents": [{"role": "user", "parts": [bad_part]}]}}],
+            )
+            rc, out = self.dry_run(
+                "submit",
+                "--model",
+                "gemini-3-flash-preview",
+                "--requests",
+                str(bad_req),
+                "--dry-run",
+            )
+            self.assertEqual((rc, out["code"]), (2, "unsupported_input"))
+
+    # spec: specs/ap/batch-runners.md#R10
+    def test_vertex_prices_tsv_unpriced_model_and_repo_fallback(self) -> None:
+        req = self.request_file()
+        real_prices = ROOT / "evals" / "prices.tsv"
+
+        # Embedding model has no row in real evals/prices.tsv -> unpriced_model.
+        rc, out = self.dry_run(
+            "submit",
+            "--model",
+            "gemini-embedding-001",
+            "--requests",
+            str(req),
+            "--dry-run",
+            env={"AP_VERTEX_PRICES": str(real_prices)},
+        )
+        self.assertEqual((rc, out["code"]), (2, "unpriced_model"))
+
+        # Unpriced location for generative model -> unpriced_model.
+        rc, out = self.dry_run(
+            "--location",
+            "us-central1",
+            "submit",
+            "--model",
+            "gemini-4-neon",
+            "--requests",
+            str(req),
+            "--dry-run",
+            env={"AP_VERTEX_PRICES": str(real_prices)},
+        )
+        self.assertEqual((rc, out["code"]), (2, "unpriced_model"))
+
+        # Priced model at global succeeds against real evals/prices.tsv.
+        rc, out = self.dry_run(
+            "submit",
+            "--model",
+            "gemini-4-carbon",
+            "--requests",
+            str(req),
+            "--dry-run",
+            env={"AP_VERTEX_PRICES": str(real_prices)},
+        )
+        self.assertEqual(rc, 0, out)
+        self.assertGreater(out["estimate_usd_micros"], 0)
+
+        # Missing explicit AP_VERTEX_PRICES -> prices_not_found.
+        rc, out = self.dry_run(
+            "submit",
+            "--model",
+            "gemini-3-flash-preview",
+            "--requests",
+            str(req),
+            "--dry-run",
+            env={"AP_VERTEX_PRICES": str(self.base / "no-such-prices.tsv")},
+        )
+        self.assertEqual((rc, out["code"]), (2, "prices_not_found"))
+
+        # Installed-script fallback: policy repositories["park-kyungchan/lifecycle-platform"].clone/evals/prices.tsv.
+        clone_dir = self.base / "clone-repo"
+        (clone_dir / "evals").mkdir(parents=True)
+        clone_prices = clone_dir / "evals" / "prices.tsv"
+        clone_prices.write_text(self.prices.read_text(encoding="utf-8"), encoding="utf-8")
+        installed_bin = self.base / "installed" / "bin" / "ap-batch-vertex"
+        installed_bin.parent.mkdir(parents=True)
+        installed_bin.write_text(VERTEX_BIN.read_text(encoding="utf-8"), encoding="utf-8")
+        installed_bin.chmod(0o755)
+        self.write_policy(repositories={"park-kyungchan/lifecycle-platform": {"clone": str(clone_dir)}})
+        rc, out = run_cmd(
+            [str(installed_bin), "submit", "--model", "gemini-3-flash-preview", "--requests", str(req), "--dry-run"],
+            env=self.vertex_env({"AP_VERTEX_PRICES": ""}),
+        )
+        self.assertEqual(rc, 0, out)
+
+        # Without clone prices either, installed script refuses prices_not_found.
+        clone_prices.unlink()
+        rc, out = run_cmd(
+            [str(installed_bin), "submit", "--model", "gemini-3-flash-preview", "--requests", str(req), "--dry-run"],
+            env=self.vertex_env({"AP_VERTEX_PRICES": ""}),
+        )
+        self.assertEqual((rc, out["code"]), (2, "prices_not_found"))
 
 
 if __name__ == "__main__":
