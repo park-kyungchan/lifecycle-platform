@@ -7,6 +7,11 @@
 # Short names: `opus`, `sonnet` and `haiku` are the names `ap run` stores (the policy's models.allowed) and the Claude CLI resolves them to
 #   claude-opus-5-5, claude-sonnet-5-5 and claude-haiku-5-5 today. Each alias row below equals the row of its id (haiku's +long rows too), so a short
 #   name prices exactly as its id. Re-read these rows when the CLI's aliases move; a model without a row prices 0.
+# Google Vertex AI batch: https://cloud.google.com/vertex-ai/generative-ai/pricing and
+#   https://cloud.google.com/vertex-ai/generative-ai/docs/batch-prediction-genai/batch-prediction (read 2026-12-13).
+#   Rows are keyed `<model>@<location>` at list price; Vertex batch prediction bills at half the list rate (50% off).
+#   A `<model>@<location>` without a row is refused `unpriced_model` on submit (and recorded with `priced: false` if unpriced at collect).
+#   No row is listed for `gemini-embedding-001` until its regional batch rate is verified.
 claude-fable-5-2	input	8
 claude-fable-5-2	output	40
 claude-fable-5-2	cache_read	0.2
@@ -135,3 +140,18 @@ gemini-4-carbon-low	output	1.5
 gemini-4-carbon-low	cache_read	0.025
 gemini-4-carbon-low	cache_write_5m	0.25
 gemini-4-carbon-low	cache_write_1h	0.25
+gemini-3-flash-preview@global	input	0.5
+gemini-3-flash-preview@global	output	3
+gemini-3-flash-preview@global	cache_read	0.05
+gemini-3-flash-preview@global	cache_write_5m	0
+gemini-3-flash-preview@global	cache_write_1h	0
+gemini-4-neon@global	input	3
+gemini-4-neon@global	output	15
+gemini-4-neon@global	cache_read	0.15
+gemini-4-neon@global	cache_write_5m	0
+gemini-4-neon@global	cache_write_1h	0
+gemini-4-carbon@global	input	4
+gemini-4-carbon@global	output	20
+gemini-4-carbon@global	cache_read	0.2
+gemini-4-carbon@global	cache_write_5m	0
+gemini-4-carbon@global	cache_write_1h	0
