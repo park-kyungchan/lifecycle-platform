@@ -11982,6 +11982,18 @@ fn pc_r58_a_codex_token_that_is_no_jwt_gives_no_end_and_runs_here() {
             format!("{}.{payload}.sig", b64url(b"[1]")),
         ),
         ("one part too many", format!("{header}.{payload}.sig.more")),
+        (
+            "signature with a foreign character",
+            format!("{header}.{payload}.!"),
+        ),
+        (
+            "payload with a foreign character",
+            format!("{header}.{payload}!.sig"),
+        ),
+        (
+            "header with a foreign character",
+            format!("{header}*.{payload}.sig"),
+        ),
     ] {
         let mut f = Fake::new();
         f.pc();

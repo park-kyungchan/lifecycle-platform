@@ -75,15 +75,17 @@ exit 0"#;
 /// and nothing else of the file: for `claude` the number `claudeAiOauth.expiresAt` of its
 /// `.credentials.json`; for `codex` the `exp` (seconds) of the payload of the JWT `tokens.access_token`
 /// of its `auth.json`, times 1000, with no call that renews it.
-const EXPIRES: &str = r#"import base64, json, math, sys
+const EXPIRES: &str = r#"import base64, json, math, re, sys
 def number(v):
     return v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
 try:
     if sys.argv[1] == "codex":
         parts = json.load(open(sys.argv[2]))["tokens"]["access_token"].split(".")
-        if len(parts) != 3 or not all(parts):
+        if len(parts) != 3 or not all(re.fullmatch(r"[A-Za-z0-9_-]+", p) for p in parts):
             raise ValueError
-        head, body = (json.loads(base64.urlsafe_b64decode(p + "=" * (-len(p) % 4))) for p in parts[:2])
+        def piece(p):
+            return json.loads(base64.b64decode(p.replace("-", "+").replace("_", "/") + "=" * (-len(p) % 4), validate=True))
+        head, body = piece(parts[0]), piece(parts[1])
         if not isinstance(head, dict) or not isinstance(body, dict):
             raise ValueError
         v = number(body["exp"])
