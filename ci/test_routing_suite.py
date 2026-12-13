@@ -442,7 +442,7 @@ class Unit(unittest.TestCase):
         ag = json.loads(w.sample("c1", 1, "agy-hydrogen").with_suffix(".json").read_text())
         self.assertEqual((ag["input_tokens"], ag["output_tokens"], ag["session"]), (33, 9, "agy-session-1"))
 
-    def test_agy_account_default_is_account_c(self):
+    def test_agy_account_default_is_account_a(self):
         m = load_module()
         self.assertEqual(m.AGY_ACCOUNT, "/root/.agy-accounts/a")
         expected_dir = os.path.dirname(os.path.realpath("/root/.agy-accounts/a/.gemini/antigravity-cli/antigravity-oauth-token"))

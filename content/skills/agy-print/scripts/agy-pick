@@ -65,7 +65,10 @@ def usage(home):
         w = {}
         for b in g.get("buckets", []):
             f = b.get("remaining_fraction")
-            w[b.get("window")] = (float(f) if isinstance(f, (int, float)) else None, b.get("reset_time"))
+            if b.get("disabled") is True:
+                f = 0.0
+            ok = isinstance(f, (int, float)) and not isinstance(f, bool)
+            w[b.get("window")] = (float(f) if ok else None, b.get("reset_time"))
         res[g.get("name")] = w
     return res
 
@@ -80,12 +83,16 @@ def main(argv):
             refuse("usage", "agy-pick <model> [--account <label|home>]")
         forced = rest[1]
     try:
-        pol = json.load(open(POLICY))
-    except (OSError, ValueError):
+        with open(POLICY) as fh:
+            pol = json.load(fh)
+        allowed = pol["models"]["allowed"]
+        homes = pol.get("accounts", {}).get("agy") or []
+        if not isinstance(allowed, list) or not isinstance(homes, list):
+            raise ValueError
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         refuse("policy_unreadable")
-    if model not in pol.get("models", {}).get("allowed", []):
+    if model not in allowed:
         refuse("model_not_allowed", model)
-    homes = pol.get("accounts", {}).get("agy", [])
     if not homes:
         refuse("no_agy_accounts")
     if forced is not None:

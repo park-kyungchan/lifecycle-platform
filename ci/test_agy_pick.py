@@ -1,5 +1,5 @@
 """Tests of content/skills/agy-print/scripts/agy-pick with a fake agy and a fake policy."""
-import json, os, subprocess, tempfile, unittest
+import json, os, shutil, subprocess, tempfile, unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -13,7 +13,10 @@ tok = open(os.path.join(home, ".gemini/antigravity-cli/antigravity-oauth-token")
 q = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "quota.json")))[tok]
 def g(name, wk, fh):
     b = [{"window": "weekly", "remaining_fraction": wk, "reset_time": "2040-01-02T00:00:00Z"}]
-    b.append({"window": "5h"} if fh is None else {"window": "5h", "remaining_fraction": fh, "reset_time": "2040-01-01T05:00:00Z"})
+    if fh == "disabled":
+        b.append({"window": "5h", "disabled": True})
+    else:
+        b.append({"window": "5h"} if fh is None else {"window": "5h", "remaining_fraction": fh, "reset_time": "2040-01-01T05:00:00Z"})
     return {"name": name, "buckets": b}
 print(json.dumps({"command": {"data": {"groups": [g("Gemini Models", *q["gemini"]), g("Claude and GPT models", *q["other"])]}}}))
 """
@@ -22,6 +25,7 @@ print(json.dumps({"command": {"data": {"groups": [g("Gemini Models", *q["gemini"
 class AgyPick(unittest.TestCase):
     def setUp(self):
         self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t, True)
         self.homes = []
         for name in ("a", "b"):
             h = self.t / "accounts" / name
@@ -84,6 +88,13 @@ class AgyPick(unittest.TestCase):
         code, out = self.run_pick({"tok-b": {"gemini": [0.5, 0.5], "other": [1, 1]}}, "gemini-4-neon-medium")
         self.assertEqual(out["account"], "b")
         self.assertEqual(out["accounts"][0]["error"], "agy_token_missing")
+
+    def test_a_disabled_five_hour_window_counts_as_spent_and_a_bad_policy_is_refused(self):
+        code, out = self.run_pick({"tok-a": {"gemini": [0.9, "disabled"], "other": [1, 1]},
+                                   "tok-b": {"gemini": [0.2, 0.5], "other": [1, 1]}}, "gemini-4-neon-medium")
+        self.assertEqual(out["account"], "b")
+        (self.t / "policy.json").write_text("[]")
+        self.assertEqual(self.run_pick({}, "gemini-4-neon-medium")[1]["code"], "policy_unreadable")
 
     def test_the_token_never_reaches_the_answer(self):
         code, out = self.run_pick({"tok-a": {"gemini": [1, 1], "other": [1, 1]},
