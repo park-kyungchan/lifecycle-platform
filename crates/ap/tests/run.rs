@@ -11237,6 +11237,7 @@ if [ "${2-}" = /usage ]; then
   { env | sort; printf 'ARGS=%s\n' "$*"; } > "$here/renew.env.$r"
   cp -- "$tok" "$here/renew.given.$r" 2>/dev/null
   [ ! -e "$here/renew-to" ] || cat "$here/renew-to" > "$tok"
+  [ ! -e "$here/renew-hang" ] || { echo 1000 > @T@/clock; sleep 600; }
   exit 0
 fi
 n=$(( $(cat "$here/agy.count" 2>/dev/null || echo 0) + 1 )); echo $n > "$here/agy.count"
@@ -11961,6 +11962,79 @@ fn pc_r58_an_agy_stage_has_no_sign_in_decision_in_the_placement() {
     );
 }
 
+// spec: specs/ap/run.md#R58
+// spec: specs/ap/run.md#R79
+#[test]
+fn pc_r58_a_codex_token_that_is_no_jwt_gives_no_end_and_runs_here() {
+    let exp = json!({"exp": 4_102_444_800_u64}).to_string();
+    let payload = b64url(exp.as_bytes());
+    let header = b64url(br#"{"alg":"none"}"#);
+    for (case, token) in [
+        ("payload alone", payload.clone()),
+        ("no signature", format!("{header}.{payload}")),
+        ("empty signature", format!("{header}.{payload}.")),
+        (
+            "header not json",
+            format!("{}.{payload}.sig", b64url(b"nope")),
+        ),
+        (
+            "header not an object",
+            format!("{}.{payload}.sig", b64url(b"[1]")),
+        ),
+        ("one part too many", format!("{header}.{payload}.sig.more")),
+    ] {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_runtimes();
+        let mut auth = synthetic_codex_auth();
+        auth["tokens"]["access_token"] = json!(token);
+        std::fs::create_dir_all(f.t.join("pchome/.codex")).unwrap();
+        std::fs::write(f.t.join("pchome/.codex/auth.json"), auth.to_string()).unwrap();
+        let (v, status) = f.run(&f.pc_other("codex", "reviewer", "x.md")).unwrap();
+        assert_eq!(status, 0, "{case} {v}");
+        assert_eq!(
+            (&v["host"], &v["host_reason"]),
+            (&json!("local"), &json!("pc_not_ready")),
+            "{case} {v}"
+        );
+        assert!(probe_out(&f).contains("expires -\n"), "{case}");
+        assert!(f.here_ran() && f.ts_launches().is_empty(), "{case}");
+    }
+}
+
+// spec: specs/ap/run-limits.md#R22
+// spec: specs/ap/run-limits.md#R21
+#[test]
+fn pc_r22_a_stage_stopped_during_the_renewal_leaves_no_renewal_home() {
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_runtimes();
+    let old = agy_token("old", &agy_stamp(100));
+    let account_file = f.pc_agy(&old);
+    // The renewal call hangs and moves the clock past the bound: `ap run` stops the launch.
+    std::fs::write(f.t.join("pcbin/renew-hang"), "").unwrap();
+    let (v, status) = f.run(&f.pc_other("agy", "reviewer", "x.md")).unwrap();
+    assert_eq!(status, 0, "{v}");
+    assert_eq!(v["attempts"][0]["host"], "pc", "{v}");
+    assert_ne!(v["attempts"][0]["state"], "ok", "{v}");
+    assert_eq!(f.pc_seen("renew.count").trim(), "1");
+    let homes = f.t.join("pcwork/homes");
+    let mut left = vec![];
+    for _ in 0..100 {
+        left = std::fs::read_dir(&homes)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".renew"))
+            .collect();
+        if left.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(left.is_empty(), "{left:?}");
+    assert_eq!(std::fs::read_to_string(&account_file).unwrap(), old);
+}
+
 // spec: specs/ap/run.md#R80
 // spec: specs/ap/run-limits.md#R22
 #[test]
@@ -11999,6 +12073,27 @@ fn pc_r80_a_missing_linked_oversized_or_bad_sign_in_exits_3_and_one_launch_runs_
             "bad",
             Box::new(|f| {
                 f.pc_agy("not json");
+            }),
+        ),
+        // `NaN` is no JSON: a derived file would carry it into the stage's view.
+        (
+            "agy",
+            "nan",
+            Box::new(|f| {
+                f.pc_agy(&format!(
+                    r#"{{"metadata":NaN,"token":{{"access_token":"a","expiry":"{}"}}}}"#,
+                    agy_stamp(7_200)
+                ));
+            }),
+        ),
+        (
+            "codex",
+            "nan",
+            Box::new(|f| {
+                f.pc_codex(7_200);
+                let file = f.t.join("pchome/.codex/auth.json");
+                let text = std::fs::read_to_string(&file).unwrap();
+                std::fs::write(&file, text.replacen('{', r#"{"metadata":NaN,"#, 1)).unwrap();
             }),
         ),
         (

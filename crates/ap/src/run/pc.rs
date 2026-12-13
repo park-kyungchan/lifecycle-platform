@@ -80,8 +80,13 @@ def number(v):
     return v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
 try:
     if sys.argv[1] == "codex":
-        part = json.load(open(sys.argv[2]))["tokens"]["access_token"].split(".")[1]
-        v = number(json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))["exp"])
+        parts = json.load(open(sys.argv[2]))["tokens"]["access_token"].split(".")
+        if len(parts) != 3 or not all(parts):
+            raise ValueError
+        head, body = (json.loads(base64.urlsafe_b64decode(p + "=" * (-len(p) % 4))) for p in parts[:2])
+        if not isinstance(head, dict) or not isinstance(body, dict):
+            raise ValueError
+        v = number(body["exp"])
         print(int(v * 1000) if v is not None else "-")
     else:
         v = number(json.load(open(sys.argv[2]))["claudeAiOauth"]["expiresAt"])

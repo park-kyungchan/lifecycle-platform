@@ -48,7 +48,7 @@ fi
 account_home=$HOME
 tree=$work/trees/$key repo=$work/repos/$key home=$work/homes/$session
 tmp=$work/tmp/$nonce in=$work/tmp/$nonce/in lines=$work/egress/$nonce.lines
-run= outside_pid= signin_pid=
+run= outside_pid= signin_pid= renew=
 # Removes paths; a link is removed, never followed (find does not follow one, even as an argument).
 clean() { find "$@" -type d ! -perm -u=rwx -exec chmod u+rwx {} + 2>/dev/null; rm -rf -- "$@"; }
 # At the end: the keeping of the derived sign-in ends, the proxy's outside part ends (it removes its
@@ -68,6 +68,7 @@ finish() {
     wait "$outside_pid" 2>/dev/null
   fi
   if [ -n "$run" ]; then clean "$run"; fi
+  if [ -n "$renew" ]; then clean "$renew"; fi
   clean "$tmp"
 }
 trap finish EXIT
@@ -429,17 +430,25 @@ def read(path):
         os.close(fd)
     if len(data) > LIMIT:
         raise ValueError
-    whole = json.loads(data)
+    whole = json.loads(data, parse_constant=refuse)
     if not isinstance(whole, dict):
         raise ValueError
     return whole
+
+
+def refuse(constant):
+    raise ValueError
+
+
+def stop(number, frame):
+    sys.exit(1)
 
 
 def write(path, whole):
     fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY | os.O_CLOEXEC, 0o600)
     try:
         os.fchmod(fd, 0o600)
-        data = json.dumps(whole, separators=(",", ":"), ensure_ascii=False).encode()
+        data = json.dumps(whole, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
         done = 0
         while done < len(data):
             done += os.write(fd, data[done:])
@@ -491,6 +500,7 @@ def renewed(whole, bound, renew):
         return whole
     holder = copy.deepcopy(whole)
     where(holder)["expiry"] = PAST
+    child = None
     try:
         os.mkdir(renew, 0o700)
         os.mkdir(renew + "/.gemini", 0o700)
@@ -512,10 +522,20 @@ def renewed(whole, bound, renew):
             return made
     except Exception:
         pass
+    finally:
+        # A stop during the call ends the CLI too: nothing of it outlives this program.
+        if child is not None and child.poll() is None:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            child.wait()
     return whole
 
 
 def main():
+    for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(number, stop)
     word, source, target = sys.argv[1:4]
     whole = read(source)
     if word == "codex":
