@@ -997,7 +997,11 @@ mod tests {
             }
         }
         let agy = outside(Runtime::Agy, "reviewer", Path::new("/s"), "a");
-        assert!(agy[4].split(',').any(|n| n == "daily-cloudcode-pa.googleapis.com"));
+        assert!(
+            agy[4]
+                .split(',')
+                .any(|n| n == "daily-cloudcode-pa.googleapis.com")
+        );
         let codex = outside(Runtime::Codex, "reviewer", Path::new("/s"), "a");
         assert!(codex[4].split(',').any(|n| n == "api.openai.com"));
         assert_ne!(agy[4], codex[4]);

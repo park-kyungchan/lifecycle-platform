@@ -11575,7 +11575,9 @@ impl Fake {
     }
     /// The PC stage account's `agy` token file.
     fn pc_agy(&self, token: &str) -> PathBuf {
-        let file = self.t.join("pchome/.gemini/antigravity-cli/antigravity-oauth-token");
+        let file = self
+            .t
+            .join("pchome/.gemini/antigravity-cli/antigravity-oauth-token");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, token).unwrap();
         file
@@ -11720,12 +11722,21 @@ fn pc_r80_a_codex_stage_sees_its_sign_in_derived_without_a_refresh_token() {
     // The account's file is read once and never bound, written or renamed.
     assert_eq!(std::fs::read(&account_file).unwrap(), before);
     let bwrap = f.ts("bwrap.1");
-    assert!(!bwrap.lines().any(|l| l == account_file.to_str().unwrap()), "{bwrap}");
+    assert!(
+        !bwrap.lines().any(|l| l == account_file.to_str().unwrap()),
+        "{bwrap}"
+    );
     assert!(bwrap.lines().any(|l| l == format!("{home}/auth.json")));
     // The environment is the CLI's home, the account's `HOME`; no configuration is copied.
     let env = f.pc_seen("codex.env.1");
-    assert!(env.lines().any(|l| l == format!("CODEX_HOME={home}")), "{env}");
-    assert!(env.lines().any(|l| l == format!("HOME={}", f.p("pchome"))), "{env}");
+    assert!(
+        env.lines().any(|l| l == format!("CODEX_HOME={home}")),
+        "{env}"
+    );
+    assert!(
+        env.lines().any(|l| l == format!("HOME={}", f.p("pchome"))),
+        "{env}"
+    );
     assert!(!env.contains("CLAUDE_CONFIG_DIR"), "{env}");
     assert!(!Path::new(&format!("{home}/config.toml")).exists());
     // The two helpers are seen beside the program.
@@ -11740,12 +11751,21 @@ fn pc_r80_a_codex_stage_sees_its_sign_in_derived_without_a_refresh_token() {
     }
     // The derived file goes with the call's directory.
     for _ in 0..100 {
-        if std::fs::read_dir(f.t.join("pcwork/tmp")).unwrap().next().is_none() {
+        if std::fs::read_dir(f.t.join("pcwork/tmp"))
+            .unwrap()
+            .next()
+            .is_none()
+        {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    assert!(std::fs::read_dir(f.t.join("pcwork/tmp")).unwrap().next().is_none());
+    assert!(
+        std::fs::read_dir(f.t.join("pcwork/tmp"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
     no_sign_in_on_stderr(&f, "x.md");
 }
 
@@ -11772,8 +11792,15 @@ fn pc_r22_an_agy_stage_sees_its_token_derived_without_a_refresh_token() {
     assert_eq!(f.pc_seen("agy.token.mode.1").trim(), "600");
     assert_eq!(std::fs::read_to_string(&account_file).unwrap(), token);
     let bwrap = f.ts("bwrap.1");
-    assert!(!bwrap.lines().any(|l| l == account_file.to_str().unwrap()), "{bwrap}");
-    assert!(bwrap.lines().any(|l| l == format!("{home}/.gemini/antigravity-cli/antigravity-oauth-token")));
+    assert!(
+        !bwrap.lines().any(|l| l == account_file.to_str().unwrap()),
+        "{bwrap}"
+    );
+    assert!(
+        bwrap
+            .lines()
+            .any(|l| l == format!("{home}/.gemini/antigravity-cli/antigravity-oauth-token"))
+    );
     let env = f.pc_seen("agy.env.1");
     for want in [
         format!("HOME={home}"),
@@ -11783,7 +11810,10 @@ fn pc_r22_an_agy_stage_sees_its_token_derived_without_a_refresh_token() {
     ] {
         assert!(env.lines().any(|l| l == want), "{want} {env}");
     }
-    assert!(!env.contains("CLAUDE_CONFIG_DIR") && !env.contains("CODEX_HOME"), "{env}");
+    assert!(
+        !env.contains("CLAUDE_CONFIG_DIR") && !env.contains("CODEX_HOME"),
+        "{env}"
+    );
     no_sign_in_on_stderr(&f, "x.md");
 }
 
@@ -11808,17 +11838,28 @@ fn pc_r22_a_due_agy_token_is_renewed_in_a_renewal_home_and_the_account_file_stay
         .lines()
         .filter(|l| !l.starts_with("PWD=") && !l.starts_with("SHLVL=") && !l.starts_with('_'))
         .collect();
-    assert!(lines.contains(&format!("HOME={home}.renew").as_str()), "{call}");
+    assert!(
+        lines.contains(&format!("HOME={home}.renew").as_str()),
+        "{call}"
+    );
     assert!(lines.contains(&"AGY_CLI_DISABLE_AUTO_UPDATE=1"), "{call}");
     assert!(lines.contains(&"ARGS=--print /usage"), "{call}");
-    assert!(lines.iter().all(|l| ["ARGS=", "AGY_", "HOME=", "PATH="].iter().any(|p| l.starts_with(p))), "{call}");
+    assert!(
+        lines.iter().all(|l| ["ARGS=", "AGY_", "HOME=", "PATH="]
+            .iter()
+            .any(|p| l.starts_with(p))),
+        "{call}"
+    );
     // The copy the CLI was given holds the account's object with its end in the past.
     let given: Value = serde_json::from_str(&f.pc_seen("renew.given.1")).unwrap();
     assert_eq!(given["token"]["expiry"], "2000-01-01T00:00:00Z");
     assert_eq!(given["token"]["access_token"], "synthetic-access-old");
     // The stage's token is derived from the renewed copy, without any refresh token.
     let derived = f.pc_seen("agy.token.1");
-    assert!(derived.contains("synthetic-access-new") && !derived.contains("old"), "{derived}");
+    assert!(
+        derived.contains("synthetic-access-new") && !derived.contains("old"),
+        "{derived}"
+    );
     assert!(!derived.contains("refresh_token"), "{derived}");
     // The account's file is untouched, and the renewal home is gone and in no view.
     assert_eq!(std::fs::read_to_string(&account_file).unwrap(), old);
@@ -11854,28 +11895,49 @@ fn pc_r58_a_codex_token_ending_within_the_bound_and_300_seconds_runs_here() {
         assert_eq!(status, 0, "{v}");
         assert_eq!(v["state"], "ok", "{v}");
         let probe = probe_out(&f);
-        let expires: Vec<&str> = probe.lines().filter_map(|l| l.strip_prefix("expires ")).collect();
-        assert!(expires.len() == 1 && expires[0].parse::<u64>().is_ok(), "{probe}");
+        let expires: Vec<&str> = probe
+            .lines()
+            .filter_map(|l| l.strip_prefix("expires "))
+            .collect();
+        assert!(
+            expires.len() == 1 && expires[0].parse::<u64>().is_ok(),
+            "{probe}"
+        );
         assert!(!probe.contains("synthetic"), "{probe}");
         assert!(probe.contains("programs yes yes yes"), "{probe}");
         if on_pc {
-            assert_eq!((&v["host"], &v["host_reason"]), (&json!("pc"), &Value::Null), "{v}");
+            assert_eq!(
+                (&v["host"], &v["host_reason"]),
+                (&json!("pc"), &Value::Null),
+                "{v}"
+            );
             assert_eq!(f.ts_launches().len(), 1);
         } else {
-            assert_eq!((&v["host"], &v["host_reason"]), (&json!("local"), &json!("pc_not_ready")), "{v}");
+            assert_eq!(
+                (&v["host"], &v["host_reason"]),
+                (&json!("local"), &json!("pc_not_ready")),
+                "{v}"
+            );
             assert!(f.here_ran() && f.ts_launches().is_empty(), "{ends_in}");
             assert_eq!(f.launches.len(), 1);
             assert_eq!(v["account"], f.p("c1"));
         }
         // The probe never renews: no call of the CLI.
-        assert_eq!(f.pc_seen("codex.count").trim(), if on_pc { "1" } else { "" });
+        assert_eq!(
+            f.pc_seen("codex.count").trim(),
+            if on_pc { "1" } else { "" }
+        );
     }
     // No sign-in at all, or one without a number: here, with the same reason.
     let mut f = Fake::new();
     f.pc();
     f.pc_runtimes();
     let (v, _) = f.run(&f.pc_other("codex", "reviewer", "x.md")).unwrap();
-    assert_eq!((&v["host"], &v["host_reason"]), (&json!("local"), &json!("pc_not_ready")), "{v}");
+    assert_eq!(
+        (&v["host"], &v["host_reason"]),
+        (&json!("local"), &json!("pc_not_ready")),
+        "{v}"
+    );
     assert!(f.here_ran() && f.ts_launches().is_empty());
 }
 
@@ -11893,7 +11955,10 @@ fn pc_r58_an_agy_stage_has_no_sign_in_decision_in_the_placement() {
     assert_eq!(v["host_reason"], "pc_lost", "{v}");
     assert_eq!(v["attempts"][0]["host"], "pc");
     let probe = probe_out(&f);
-    assert!(probe.contains("expires -\n") && probe.contains("programs yes yes yes"), "{probe}");
+    assert!(
+        probe.contains("expires -\n") && probe.contains("programs yes yes yes"),
+        "{probe}"
+    );
 }
 
 // spec: specs/ap/run.md#R80
@@ -11922,10 +11987,20 @@ fn pc_r80_a_missing_linked_oversized_or_bad_sign_in_exits_3_and_one_launch_runs_
             "agy",
             "oversized",
             Box::new(move |f| {
-                f.pc_agy(&big(serde_json::from_str(&agy_token("x", &agy_stamp(7_200))).unwrap()));
+                f.pc_agy(&big(serde_json::from_str(&agy_token(
+                    "x",
+                    &agy_stamp(7_200),
+                ))
+                .unwrap()));
             }),
         ),
-        ("agy", "bad", Box::new(|f| { f.pc_agy("not json"); })),
+        (
+            "agy",
+            "bad",
+            Box::new(|f| {
+                f.pc_agy("not json");
+            }),
+        ),
         (
             "codex",
             "linked",
@@ -11957,16 +12032,31 @@ fn pc_r80_a_missing_linked_oversized_or_bad_sign_in_exits_3_and_one_launch_runs_
         assert_eq!(status, 0, "{runtime} {case} {v}");
         let attempts = v["attempts"].as_array().unwrap();
         assert_eq!(attempts.len(), 2, "{runtime} {case} {v}");
-        assert_eq!((&attempts[0]["host"], &attempts[1]["host"]), (&json!("pc"), &json!("local")));
+        assert_eq!(
+            (&attempts[0]["host"], &attempts[1]["host"]),
+            (&json!("pc"), &json!("local"))
+        );
         assert_ne!(attempts[0]["state"], "ok", "{runtime} {case}");
-        assert_eq!((&v["host"], &v["host_reason"]), (&json!("local"), &json!("pc_lost")), "{v}");
+        assert_eq!(
+            (&v["host"], &v["host_reason"]),
+            (&json!("local"), &json!("pc_lost")),
+            "{v}"
+        );
         // The PC's side said why, on its standard error, and no CLI ran there.
         let err = f.ts(&format!("stderr.{}", f.ts_launches()[0].0));
         assert!(err.contains("stage: pc: sign-in"), "{runtime} {case} {err}");
-        assert_eq!(f.pc_seen(&format!("{runtime}.count")), "", "{runtime} {case}");
+        assert_eq!(
+            f.pc_seen(&format!("{runtime}.count")),
+            "",
+            "{runtime} {case}"
+        );
         assert_eq!(f.ts_launches().len(), 1);
         // One launch here, the way back.
-        let here: Vec<_> = f.launches.iter().filter(|l| !l.contains(&"tailscale".to_owned())).collect();
+        let here: Vec<_> = f
+            .launches
+            .iter()
+            .filter(|l| !l.contains(&"tailscale".to_owned()))
+            .collect();
         assert_eq!(here.len(), 1, "{runtime} {case}");
         assert_eq!(v["attempts"][1]["state"], "ok", "{runtime} {case} {v}");
     }

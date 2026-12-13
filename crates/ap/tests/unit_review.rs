@@ -5437,14 +5437,24 @@ fn pc_free_asks_what_the_admission_of_ap_run_accepts() {
     // `agy` and `codex` reviewers and writers ask too, their implementers and fixers never (R79).
     for runtime in ["agy", "codex"] {
         for role in ["reviewer", "writer"] {
-            assert!(asks(json!({"role": role, "runtime": runtime})), "{runtime} {role}");
+            assert!(
+                asks(json!({"role": role, "runtime": runtime})),
+                "{runtime} {role}"
+            );
         }
         for role in ["implementer", "fixer"] {
-            assert!(!asks(json!({"role": role, "runtime": runtime})), "{runtime} {role}");
+            assert!(
+                !asks(json!({"role": role, "runtime": runtime})),
+                "{runtime} {role}"
+            );
         }
     }
-    assert!(!asks(json!({"role": "writer", "runtime": "agy", "resume": {"record": "/x"}})));
-    assert!(!asks(json!({"role": "reviewer", "runtime": "codex", "mcp_config": "/x"})));
+    assert!(!asks(
+        json!({"role": "writer", "runtime": "agy", "resume": {"record": "/x"}})
+    ));
+    assert!(!asks(
+        json!({"role": "reviewer", "runtime": "codex", "mcp_config": "/x"})
+    ));
     assert!(!asks(json!({"role": "reviewer", "runtime": "other"})));
 }
 
