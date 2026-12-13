@@ -1717,11 +1717,31 @@ fn actor_role_rule_value_writes_the_applying_role() {
     );
     assert_eq!(code, 0, "{v}");
     assert_eq!(v["result"]["valid"], true, "{v}");
+    assert_eq!(v["result"]["edits"][0]["values"], json!({"label":"deliver"}));
     assert_eq!(counts(&t), (0, 0), "validate writes nothing");
+    let (code, v) = run_store(
+        &t,
+        &["action", "validate"],
+        &body("note_as_actor_trust", Some("deliver")),
+    );
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(
+        v["result"]["edits"][0]["values"],
+        json!({"label":"self_reported"})
+    );
+    // An action that uses no $actor value answers as before.
+    let (code, v) = run_store(
+        &t,
+        &["action", "validate"],
+        &json!({"action_type":"record_note","parameters":{"title":"n","task":task_id()}}),
+    );
+    assert_eq!(code, 0, "{v}");
+    assert!(v["result"]["edits"][0].get("values").is_none(), "{v}");
     // apply writes the role of the call, and the log keeps its form.
     let (code, ans) = apply(&t, body("note_as_actor", Some("deliver")));
     assert_eq!(code, 0, "{ans}");
     assert_eq!(label_of(&ans), "deliver");
+    assert!(ans["result"]["edits"][0].get("values").is_none(), "{ans}");
     let actors = t.applied_actors();
     assert_eq!(actors[0]["role"], "deliver");
     assert_eq!(actors[0]["actor_trust"], "self_reported");
@@ -1783,6 +1803,17 @@ fn actor_rule_value_other_member_refused_at_schema_check() {
             .contains("/action_types/probe_actor/rules/0/set/count"),
         "{ans}"
     );
+    // A container where the destination is a scalar string.
+    for kind in [json!(["$actor.role"]), json!({"nested":"$actor.role"})] {
+        let (code, ans) = check_schema_bytes(&t, &rule(json!({"kind":kind,"note":"x","count":1})));
+        assert_eq!(code, 2, "{ans}");
+        assert!(ans.to_string().contains("invalid_rule"), "{ans}");
+        assert!(
+            ans.to_string()
+                .contains("/action_types/probe_actor/rules/0/set/kind"),
+            "{ans}"
+        );
+    }
     // A string destination holds.
     let (code, ans) = check_schema_bytes(
         &t,

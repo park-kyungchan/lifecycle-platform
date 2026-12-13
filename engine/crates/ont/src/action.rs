@@ -379,9 +379,6 @@ pub(crate) fn check_parameters_size(params: &Value) -> Result<(), Failure> {
     }
     Ok(())
 }
-/// The actor's trust value the log, the apply answer and a rule's
-/// `$actor.trust` all read (`specs/ont/action.md` R13, R120).
-pub(crate) const ACTOR_TRUST: &str = "self_reported";
 pub(crate) fn actor_json(
     ctx: &Context,
     identity: &EngineIdentity,
@@ -408,7 +405,7 @@ pub(crate) fn actor_json(
     m.insert("host".into(), json!(identity.host));
     m.insert("claimed".into(), json!(claimed));
     m.insert("client".into(), json!(client));
-    m.insert("actor_trust".into(), json!(ACTOR_TRUST));
+    m.insert("actor_trust".into(), json!("self_reported"));
     if let Some(a) = agent {
         m.insert("agent".into(), json!(a));
     }
@@ -2013,6 +2010,58 @@ pub(crate) fn application_time(secs: u64) -> Result<String, Failure> {
         &stamp[13..15]
     ))
 }
+/// R120: a validate edit whose properties a rule sets from `$actor.role` or
+/// `$actor.trust` carries `values`, those properties as apply writes them
+/// (the plan is the one apply runs; the log's `edits` keep their form).
+fn actor_values_into(at: &ActionType, planned: &[Planned], edits: &mut [Value]) {
+    fn uses_actor(v: &Value) -> bool {
+        match v {
+            Value::String(s) => s.starts_with("$actor."),
+            Value::Array(a) => a.iter().any(uses_actor),
+            Value::Object(m) => m.values().any(uses_actor),
+            _ => false,
+        }
+    }
+    for edit in edits.iter_mut() {
+        let Some(p) = planned
+            .iter()
+            .find(|p| edit.get("revision").and_then(Value::as_str) == Some(p.revision.as_str()))
+        else {
+            continue;
+        };
+        let mut values = Map::new();
+        for rule in &at.rules {
+            let target = [
+                &rule.create_object,
+                &rule.modify_object,
+                &rule.create_or_modify_object,
+            ]
+            .into_iter()
+            .flatten()
+            .next();
+            let sets = target
+                .filter(|t| **t == p.id.object_type)
+                .into_iter()
+                .flat_map(|_| rule.set.iter());
+            let refs = rule
+                .set_reference
+                .as_ref()
+                .filter(|r| r.object_type == p.id.object_type)
+                .and_then(|r| r.value.as_ref().map(|v| (&r.property, v)))
+                .into_iter();
+            for (key, value) in sets.chain(refs) {
+                if uses_actor(value)
+                    && let Some(Knowledge::Value(v)) = p.fields.get(key)
+                {
+                    values.insert(key.clone(), v.clone());
+                }
+            }
+        }
+        if !values.is_empty() {
+            edit["values"] = Value::Object(values);
+        }
+    }
+}
 fn uses_now(at: &ActionType) -> bool {
     fn contains(v: &Value) -> bool {
         match v {
@@ -3013,6 +3062,7 @@ fn validate_with(
             }),
         )?;
         check_planned(set, &planner)?;
+        actor_values_into(&at, &planner.planned, &mut edits);
         for b in planner.basis.values() {
             if !basis.contains(b) {
                 basis.push(b.clone());
@@ -3610,7 +3660,7 @@ fn apply_found_sql(
     Ok(Answer::Enveloped {
         pins: pins_for(&set, &schema.domain),
         revision,
-        result: json!({"outcome":outcome,"action_id":action_id,"edits":edits,"action_type":req.action_type,"actor_trust":ACTOR_TRUST}),
+        result: json!({"outcome":outcome,"action_id":action_id,"edits":edits,"action_type":req.action_type,"actor_trust":"self_reported"}),
     })
 }
 
@@ -3885,7 +3935,7 @@ fn batch_found_sql(
             "outcome": if replayed { "already_applied" } else { "applied" },
             "request_id": req.request_id,
             "items": items,
-            "actor_trust": ACTOR_TRUST
+            "actor_trust": "self_reported"
         }),
     })
 }

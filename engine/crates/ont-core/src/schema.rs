@@ -3448,7 +3448,14 @@ pub fn check(schema: &Schema, other_domains_types: &BTreeSet<String>) -> Vec<Vio
                         .get(target)
                         .and_then(|t| t.properties.get(key))
                 });
-                scan_rule_value(schema, at, val, dest.map(|p| &p.ty), &ptr, &mut out);
+                scan_rule_value(
+                    schema,
+                    at,
+                    val,
+                    dest.map_or(Dest::Unknown, |p| Dest::Is(&p.ty)),
+                    &ptr,
+                    &mut out,
+                );
                 if let Some((_, target)) = rule.object_target()
                     && let Some(prop) = schema
                         .object_types
@@ -3502,9 +3509,9 @@ pub fn check(schema: &Schema, other_domains_types: &BTreeSet<String>) -> Vec<Vio
                         schema,
                         at,
                         val,
-                        dest.map(|p| match &p.ty {
-                            PropertyType::Array(a) => &a.array,
-                            ty => ty,
+                        dest.map_or(Dest::Unknown, |p| match &p.ty {
+                            PropertyType::Array(a) => Dest::Is(&a.array),
+                            ty => Dest::Is(ty),
                         }),
                         &ptr,
                         &mut out,
@@ -4068,16 +4075,26 @@ fn check_function_value(
     }
 }
 
+/// The destination of a rule value in `scan_rule_value`.
+#[derive(Clone, Copy)]
+enum Dest<'a> {
+    /// Not declared (another violation names it): nothing to compare.
+    Unknown,
+    /// The value is a container where the destination is none.
+    Mismatch,
+    Is(&'a PropertyType),
+}
 /// `scan_params` of a rule's `set` value or `set_reference.value`, which
 /// first reads `$actor.<member>` (action.md R120): a member other than `role`
 /// or `trust` is `unknown_property`, and a destination that is not a string
-/// property (`ty`, when the destination is declared) is `invalid_rule`, each at
-/// the value's pointer; every other string is scanned as before.
+/// property (`dest`, also an array or struct that holds the value where the
+/// destination is neither) is `invalid_rule`, each at the value's pointer;
+/// every other string is scanned as before.
 fn scan_rule_value(
     schema: &Schema,
     at: &ActionType,
     val: &Value,
-    ty: Option<&PropertyType>,
+    dest: Dest<'_>,
     pointer: &str,
     out: &mut Vec<Violation>,
 ) {
@@ -4085,14 +4102,19 @@ fn scan_rule_value(
         Value::String(s) if s.starts_with("$actor.") => {
             if !matches!(&s["$actor.".len()..], "role" | "trust") {
                 out.push(Violation::new(codes::UNKNOWN_PROPERTY, pointer.into()));
-            } else if ty.is_some_and(|ty| scalar_base(schema, ty) != Some(ScalarType::String)) {
+            } else if match dest {
+                Dest::Unknown => false,
+                Dest::Mismatch => true,
+                Dest::Is(ty) => scalar_base(schema, ty) != Some(ScalarType::String),
+            } {
                 out.push(Violation::new(codes::INVALID_RULE, pointer.into()));
             }
         }
         Value::Array(items) => {
             for (i, item) in items.iter().enumerate() {
-                let inner = match ty {
-                    Some(PropertyType::Array(a)) => Some(&*a.array),
+                let inner = match dest {
+                    Dest::Is(PropertyType::Array(a)) => Dest::Is(&a.array),
+                    Dest::Is(_) => Dest::Mismatch,
                     other => other,
                 };
                 scan_rule_value(schema, at, item, inner, &format!("{pointer}/{i}"), out);
@@ -4100,8 +4122,11 @@ fn scan_rule_value(
         }
         Value::Object(map) => {
             for (k, item) in map {
-                let inner = match ty {
-                    Some(PropertyType::Struct(s)) => s.struct_.get(k),
+                let inner = match dest {
+                    Dest::Is(PropertyType::Struct(s)) => {
+                        s.struct_.get(k).map_or(Dest::Unknown, Dest::Is)
+                    }
+                    Dest::Is(_) => Dest::Mismatch,
                     other => other,
                 };
                 scan_rule_value(
