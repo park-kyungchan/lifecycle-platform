@@ -1541,7 +1541,10 @@ mod tests {
                 "for {bad}"
             );
             assert!(
-                err.detail.starts_with("quota_routing.capacity"),
+                err.detail
+                    .as_str()
+                    .unwrap()
+                    .starts_with("quota_routing.capacity"),
                 "unexpected detail '{}' for {bad}",
                 err.detail
             );
