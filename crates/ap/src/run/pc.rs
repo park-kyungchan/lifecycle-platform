@@ -13,7 +13,7 @@ use std::{
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::Stdio,
-    time::UNIX_EPOCH,
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 /// The PC's side of a look, run as `bash -c` (R59, R60).
@@ -232,6 +232,51 @@ pub(crate) fn admitted(runtime: super::Runtime, role: &str, plain: bool) -> bool
     ) && matches!(role, "reviewer" | "writer")
         && plain
 }
+/// The longest the count of R77 takes, from just before the recording of R76.
+const COUNT_MS: u64 = 5_000;
+/// Objects asked per page of the count.
+const COUNT_PAGE: u64 = 100;
+/// The `running` runs of the store whose host is `pc` (R77), over every page under the one
+/// `deadline`; None for any failure, refusal, malformed or repeated reply, or a reply that ends late.
+fn count_on_pc(s: &mut impl System, store: Option<&str>, deadline: Instant) -> Option<usize> {
+    let ctx = json!({ "store": store });
+    let mut q = json!({"object_type": "run", "limit": COUNT_PAGE,
+        "where": {"all": [{"in": ["status", ["running"]]}]}});
+    let (mut n, mut busy) = (0, false);
+    loop {
+        let ms = u64::try_from(deadline.saturating_duration_since(s.now()).as_millis()).ok()?;
+        if ms == 0 {
+            return None;
+        }
+        let reply = crate::host::ont_within(s, &ctx, &["search"], &q, ms).ok()?;
+        if s.now() > deadline {
+            return None;
+        }
+        let v: Value = serde_json::from_slice(&reply.bytes).ok()?;
+        if v["code"] == "store_busy" && !busy {
+            busy = true;
+            s.pause(Duration::from_millis(200).min(deadline.saturating_duration_since(s.now())));
+            continue;
+        }
+        if !reply.success || v["status"] != "ok" || v["result"]["basis"]["qualified"] != true {
+            return None;
+        }
+        busy = false;
+        let r = &v["result"];
+        for o in r["objects"].as_array()? {
+            o["id"]["native_key"].as_str()?;
+            let host = &o["head"]["fields"].as_object()?.get("host").map_or(&Value::Null, |h| &h["value"]);
+            if host["object_type"] == "host" && host["native_key"] == "pc" {
+                n += 1;
+            }
+        }
+        match &r["continuation"] {
+            Value::Null => return Some(n),
+            c if c == &q["continuation"] => return None,
+            c => q["continuation"] = c.clone(),
+        }
+    }
+}
 /// The placement of a look (R58): once per call, after the claim of `out`. For a request with `unit`
 /// or `intent` whose probe was parsed, the probe's reading is recorded on the host object of the PC
 /// before the decisions (R76), once and without a retry; whether the store took it changes no
@@ -284,9 +329,11 @@ fn decide(s: &mut impl System, q: &Request, reading: &mut Option<bool>) -> Place
     // One reading of this host's clock: the reading's time and the sign-in test's now, taken
     // before the write so that a slow write moves neither.
     let wall = s.wall().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let at = crate::watch::utc(wall.as_secs());
+    let r = check::reading_of(&found.probe, found.probe.wsl_mb, &at);
+    // The count's deadline (R77): taken just before the recording, which keeps its own 5 s.
+    let deadline = s.now() + Duration::from_millis(COUNT_MS);
     if q.target.is_some() {
-        let at = crate::watch::utc(wall.as_secs());
-        let r = check::reading_of(&found.probe, found.probe.wsl_mb, &at);
         *reading = Some(check::record_host_readings(
             s,
             q.store.as_deref(),
@@ -312,6 +359,23 @@ fn decide(s: &mut impl System, q: &Request, reading: &mut Option<bool>) -> Place
     }
     if let Some(reason) = check::placement(pc, &found.probe) {
         return Place::Here(reason);
+    }
+    // R77: the bound of the readings, only for a request with a unit or an intent.
+    if q.target.is_some() {
+        let l = (pc.busy_load * r.cpus as f64 - r.load_x100 as f64 / 100.0)
+            .floor()
+            .max(0.0) as usize;
+        let m = (pc.min_available_mb > 0).then(|| (r.available_mb / pc.min_available_mb) as usize);
+        let bound = m.map_or(l, |m| m.min(l));
+        if let Some(n) = count_on_pc(s, q.store.as_deref(), deadline) {
+            if n >= bound {
+                return Place::Here(if m.is_some_and(|m| m < l) {
+                    "pc_memory_low"
+                } else {
+                    "pc_busy"
+                });
+            }
+        }
     }
     let user = stages.ssh.split_once('@').map_or("", |(u, _)| u);
     Place::Pc(Box::new(Placed {

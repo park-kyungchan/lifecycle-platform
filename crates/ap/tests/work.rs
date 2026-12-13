@@ -136,6 +136,8 @@ struct W {
     close_fails: bool,
     /// Files whose time moves at every pause (a record that changes between R14's two readings).
     touched: Vec<PathBuf>,
+    /// The next searches of `run` the store refuses (R12's count, then R28's sweep).
+    run_search_refusals: usize,
 }
 impl W {
     fn new() -> Self {
@@ -185,6 +187,7 @@ impl W {
             scope_words: BTreeMap::new(),
             close_fails: false,
             touched: vec![],
+            run_search_refusals: 0,
         };
         w.policy_with(json!({}));
         w
@@ -397,7 +400,11 @@ impl W {
                 )
             }
             "search" if input["object_type"] == "run" => {
-                // The orphan runs (R28): the runs of the store by `status`.
+                if self.run_search_refusals > 0 {
+                    self.run_search_refusals -= 1;
+                    return reply(false, &json!({"status": "refused", "code": "unavailable"}));
+                }
+                // The orphan runs (R28) and R12's count: the runs of the store by `status`.
                 let statuses = &input["where"]["all"][0]["in"];
                 assert_eq!(statuses[0], "status");
                 let statuses = statuses[1].as_array().unwrap();
@@ -1291,6 +1298,75 @@ fn r12_the_slots() {
     let v = w.ok();
     assert_eq!(keys(&v["started"]), ["a"]);
     assert_eq!(waiting(&v), pairs(&[("b", "slots 2/2")]));
+}
+
+/// A `running` run of the store on `host`, of the unit `unit` when it is given.
+fn pc_run(w: &mut W, key: &str, host: &str, unit: Option<&str>) {
+    let mut f = json!({"status": "running", "role": "reviewer",
+        "host": json!({"object_type": "host", "native_key": host})});
+    if let Some(unit) = unit {
+        f["unit"] = uid(unit);
+    }
+    w.others.insert(("run".into(), key.into()), f);
+}
+
+// spec: specs/ap/work.md#R12
+// spec: specs/ap/run.md#R77
+#[test]
+fn r12_a_unit_on_the_pc_frees_its_slot() {
+    let service = |k: &str| format!("{PREFIX}-{k}.service loaded active running d");
+    let slots = || json!({"work": {"prefix": PREFIX, "slice": SLICE, "slots": 2}});
+    let setup = |w: &mut W| {
+        w.policy_with(slots());
+        for (n, k) in ["a", "b"].iter().enumerate() {
+            w.ready(k, &[&format!("{k}/**")], n as u32);
+            w.set(k, json!({"state": "running"}));
+        }
+        w.ready("c", &["c/**"], 3);
+        w.ready("d", &["d/**"], 4);
+    };
+    let live = [service("a"), service("b")];
+    let live: Vec<&str> = live.iter().map(String::as_str).collect();
+    // Without a run on the PC: both slots are held.
+    let mut w = W::new();
+    setup(&mut w);
+    w.live(&live);
+    let v = w.ok();
+    assert!(keys(&v["started"]).is_empty(), "{v}");
+    assert_eq!(waiting(&v), pairs(&[("c", "slots 2/2"), ("d", "slots 2/2")]));
+    assert_eq!(w.run_searches(), 2);
+    // `a` has two runs on the PC (counted once) and the service of `x`, outside the unit search,
+    // has one too (never subtracted): three in flight less one is still two, so both wait.
+    let mut w = W::new();
+    setup(&mut w);
+    w.live(&[live[0], live[1], &service("x")]);
+    pc_run(&mut w, "r1", "pc", Some("a"));
+    pc_run(&mut w, "r2", "pc", Some("a"));
+    pc_run(&mut w, "r3", "pc", Some("x"));
+    pc_run(&mut w, "r4", "local", Some("b"));
+    let v = w.ok();
+    assert!(keys(&v["started"]).is_empty(), "{v}");
+    assert_eq!(waiting(&v), pairs(&[("c", "slots 2/2"), ("d", "slots 2/2")]));
+    // With only `a` on the PC one slot is free: `c` starts, and `d` finds the two taken again.
+    // The one search of the count serves both candidates, and R28's sweep makes the second.
+    let mut w = W::new();
+    setup(&mut w);
+    w.live(&live);
+    pc_run(&mut w, "r1", "pc", Some("a"));
+    let v = w.ok();
+    assert_eq!(keys(&v["started"]), ["c"], "{v}");
+    assert_eq!(waiting(&v), pairs(&[("d", "slots 2/2")]));
+    assert_eq!(w.run_searches(), 2);
+    // A failed search subtracts nothing and ends nothing.
+    let mut w = W::new();
+    setup(&mut w);
+    w.live(&live);
+    pc_run(&mut w, "r1", "pc", Some("a"));
+    w.run_search_refusals = 1;
+    let v = w.ok();
+    assert!(keys(&v["started"]).is_empty(), "{v}");
+    assert_eq!(waiting(&v), pairs(&[("c", "slots 2/2"), ("d", "slots 2/2")]));
+    assert_eq!(w.run_searches(), 2);
 }
 
 // spec: specs/ap/work.md#R13

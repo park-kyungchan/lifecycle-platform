@@ -453,6 +453,7 @@ pub fn execute(s: &mut impl System, store: Option<&str>) -> Result<Value, Box<Re
         bars: None,
         policy,
         snapshot: None,
+        on_pc: None,
     };
     pass.run(s).map_err(|f| {
         Box::new(Refusal {
@@ -666,6 +667,9 @@ struct Pass {
     policy: Value,
     /// The one quota snapshot of the pass, taken by the first candidate whose admission is asked (R27).
     snapshot: Option<Value>,
+    /// The one search of the running runs, at the first slot test (R12): the keys of the units a
+    /// running run on the PC works on; empty after a failed search.
+    on_pc: Option<BTreeSet<String>>,
 }
 /// A candidate's end in this pass.
 enum End {
@@ -1082,7 +1086,25 @@ impl Pass {
                 return Ok(Some(format!("write set overlaps {}", o.key)));
             }
         }
-        let n = flying + self.started.len();
+        let on_pc = match &self.on_pc {
+            Some(k) => k.clone(),
+            None => {
+                let all = vec![json!({"in": ["status", ["running"]]})];
+                let found = store::search(s, self.store(), "run", all).unwrap_or_default();
+                let keys: BTreeSet<String> = found
+                    .iter()
+                    .filter(|(_, f)| f["host"]["native_key"] == "pc")
+                    .filter_map(|(_, f)| f["unit"]["native_key"].as_str().map(str::to_owned))
+                    .collect();
+                self.on_pc.insert(keys).clone()
+            }
+        };
+        // R12: a unit in flight whose run is on the PC holds no slot of this host.
+        let freed = units
+            .iter()
+            .filter(|u| u.in_flight && on_pc.contains(&u.key))
+            .count();
+        let n = (flying + self.started.len()).saturating_sub(freed);
         if n >= self.work.slots {
             return Ok(Some(format!("slots {n}/{}", self.work.slots)));
         }

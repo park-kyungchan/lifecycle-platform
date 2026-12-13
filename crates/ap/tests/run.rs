@@ -288,6 +288,11 @@ struct FakeOnt {
     objects: BTreeMap<String, Value>,
     /// A real engine: its calls go to it unchanged (arguments and input), each still recorded.
     engine: Option<PathBuf>,
+    /// The answers of the next searches, one each; an empty list answers no object.
+    pages: Vec<Value>,
+    /// The seconds the fake clock moves ahead at each answered search, and the total so far.
+    search_step: u64,
+    shifted: u64,
 }
 impl FakeOnt {
     fn with(exist: &[&str]) -> Self {
@@ -319,6 +324,15 @@ impl FakeOnt {
         let refuse = |code: &str| Ok((false, json!({"status": "refused", "code": code})));
         if let Some(Way::Refuse(code)) = way {
             return refuse(code);
+        }
+        if action == "search" {
+            if matches!(way, Some(Way::Lost)) {
+                return Err(());
+            }
+            let none = json!({"status": "ok", "result": {"basis": {"qualified": true},
+                "objects": [], "continuation": null}});
+            let page = (!self.pages.is_empty()).then(|| self.pages.remove(0));
+            return Ok((true, page.unwrap_or(none)));
         }
         if action == "get" {
             if matches!(way, Some(Way::Lost)) {
@@ -638,7 +652,12 @@ impl System for Fake {
             });
             self.events
                 .push(format!("ont {}", name.unwrap_or_default()));
+            let clock = self.t.join("clock");
             let ont = self.ont.as_mut().unwrap();
+            if args[0] == "search" && ont.search_step > 0 {
+                ont.shifted += ont.search_step;
+                std::fs::write(clock, ont.shifted.to_string()).unwrap();
+            }
             if let Some(engine) = ont.engine.clone() {
                 let engine = engine.to_str().unwrap().to_owned();
                 return forks::forking(|| Host.call(&engine, args, input, ms));
@@ -6458,6 +6477,7 @@ fn run_object_r7_the_start_comes_after_admission_and_before_the_first_launch() {
     r["ont_role"] = json!("verifier");
     r["intent"] = json!("i-1");
     r.as_object_mut().unwrap().remove("unit");
+    r.as_object_mut().unwrap().remove("store");
     assert_eq!(f.run(&r).unwrap().1, 0);
     let start = &f.store().bodies("start_run")[0];
     assert_eq!(
@@ -6787,6 +6807,7 @@ fn run_object_r15_every_start_run_names_host_local_and_the_account_it_uses() {
     let mut f = Fake::new();
     let mut r = f.for_unit("b.md");
     r.as_object_mut().unwrap().remove("unit");
+    r.as_object_mut().unwrap().remove("store");
     r["intent"] = json!("i-1");
     assert_eq!(f.run(&r).unwrap().1, 0);
     let starts = f.store().bodies("start_run");
@@ -13396,11 +13417,12 @@ fn pc_r63_the_record_the_account_and_the_start_of_the_run() {
     assert_eq!(f.store().bodies("start_run").len(), 1);
     let events: Vec<&String> = f.events.iter().filter(|e| *e != "probe").collect();
     assert_eq!(
-        &events[..5],
+        &events[..6],
         [
             "ont get",
             "ont get",
             "ont record_host_readings",
+            "ont search",
             "ont start_run",
             "launch"
         ]
@@ -16341,4 +16363,169 @@ fn r47_agy_account_with_gemini_config_is_admitted_and_never_linked() {
         "bwrap args must bind nothing under .gemini/config except skills: {after:?}"
     );
     assert!(tpl_mcp.is_file(), "template mcp_config.json stays intact");
+}
+
+/// One page of the fake's search of running runs: the hosts of its runs, and a continuation.
+fn runs_page(hosts: &[&str], continuation: Option<&str>) -> Value {
+    let objects: Vec<Value> = hosts
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            json!({"id": object_id("run", &format!("run-{i}-{h}")), "head": {"fields": {
+                "status": {"kind": "value", "value": "running"},
+                "host": {"kind": "value", "value": object_id("host", h)}}}})
+        })
+        .collect();
+    json!({"status": "ok", "result": {"basis": {"qualified": true},
+        "objects": objects, "continuation": continuation}})
+}
+/// A look of the unit `u-1` on a PC of 4 CPUs at the load 0.50 (the first term 3) whose memory
+/// gives `memory_terms` of the memory term, with `pages` as the answers of the search.
+fn pc_bound(memory_terms: u64, min: Option<u64>, pages: Vec<Value>) -> (Fake, Value) {
+    let mut f = Fake::new();
+    f.pc();
+    f.mode("a1", "answer");
+    std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+    std::fs::write(f.t.join("ts/cpus"), "4\n").unwrap();
+    std::fs::write(f.t.join("ts/load"), "0.50\n").unwrap();
+    let kb = memory_terms * 2048 * 1024 + 1024 * 100;
+    std::fs::write(f.t.join("ts/mem"), format!("{kb}\n")).unwrap();
+    if let Some(min) = min {
+        let mut p = f.open_policy();
+        p["hosts"] = f.hosts(true);
+        p["hosts"]["pc"]["min_available_mb"] = json!(min);
+        f.policy_is(&p);
+    }
+    let (r, _) = pc_unit_look(&mut f, "x.md");
+    f.ont.as_mut().unwrap().pages = pages;
+    (f, r)
+}
+fn pc_placed(f: &mut Fake, r: &Value) -> (Value, Value) {
+    let (v, status) = f.run(r).unwrap();
+    assert_eq!(status, 0, "{v}");
+    (v["host"].clone(), v["host_reason"].clone())
+}
+fn pc_searches(f: &Fake) -> Vec<&(Vec<String>, Value, u64)> {
+    f.store().calls.iter().filter(|c| c.0[0] == "search").collect()
+}
+
+// spec: specs/ap/run.md#R77
+#[test]
+fn pc_r77_counts_all_pages() {
+    let pc_pages = |second: &[&str]| {
+        vec![runs_page(&["pc", "pc"], Some("c1")), runs_page(second, None)]
+    };
+    let (mut f, r) = pc_bound(9, None, pc_pages(&["local", "pc"]));
+    assert_eq!(pc_placed(&mut f, &r), (json!("local"), json!("pc_busy")));
+    let searches = pc_searches(&f);
+    assert_eq!(searches.len(), 2);
+    assert_eq!(
+        searches[0].1["where"],
+        json!({"all": [{"in": ["status", ["running"]]}]})
+    );
+    assert_eq!(searches[1].1["continuation"], "c1");
+    let (mut f, r) = pc_bound(9, None, pc_pages(&["local", "local"]));
+    assert_eq!(pc_placed(&mut f, &r), (json!("pc"), Value::Null));
+}
+
+// spec: specs/ap/run.md#R77
+#[test]
+fn pc_r77_failed_or_late_search_keeps_placement() {
+    let full = || runs_page(&["pc", "pc", "pc"], None);
+    let mut cases: Vec<(&str, Vec<Value>)> = vec![
+        ("malformed result", vec![json!({"status": "ok", "result": "x"})]),
+        (
+            "malformed object",
+            vec![json!({"status": "ok", "result": {"basis": {"qualified": true},
+                "objects": [{"id": {"native_key": "r"}}], "continuation": null}})],
+        ),
+        (
+            "repeated continuation",
+            vec![
+                runs_page(&["pc", "pc", "pc"], Some("c")),
+                runs_page(&["pc"], Some("c")),
+            ],
+        ),
+        ("refused", vec![full()]),
+        ("lost", vec![full()]),
+        ("late", vec![full()]),
+    ];
+    for (name, pages) in cases.drain(..) {
+        let (mut f, r) = pc_bound(9, None, pages);
+        match name {
+            "refused" => f.way("search", vec![Way::Refuse("store_busy_forever")]),
+            "lost" => f.way("search", vec![Way::Lost]),
+            "late" => f.ont.as_mut().unwrap().search_step = 6,
+            _ => {}
+        }
+        assert_eq!(pc_placed(&mut f, &r), (json!("pc"), Value::Null), "{name}");
+    }
+    // Without a unit or an intent: no store call at all, and no bound test.
+    let (mut f, mut r) = pc_bound(9, None, vec![full()]);
+    r.as_object_mut().unwrap().remove("unit");
+    r.as_object_mut().unwrap().remove("store");
+    assert_eq!(pc_placed(&mut f, &r), (json!("pc"), Value::Null));
+    assert!(f.store().calls.is_empty());
+}
+
+// spec: specs/ap/run.md#R77
+#[test]
+fn pc_r77_zero_memory_divisor_omits_memory_term() {
+    // Almost no memory, but a divisor of 0: only the first term (3) bounds.
+    let (mut f, r) = pc_bound(0, Some(0), vec![runs_page(&["pc", "pc", "pc"], None)]);
+    assert_eq!(pc_placed(&mut f, &r), (json!("local"), json!("pc_busy")));
+    let (mut f, r) = pc_bound(0, Some(0), vec![runs_page(&["pc", "pc"], None)]);
+    assert_eq!(pc_placed(&mut f, &r), (json!("pc"), Value::Null));
+}
+
+// spec: specs/ap/run.md#R77
+#[test]
+fn pc_r77_tied_terms_choose_busy() {
+    // Both terms are 3: a tie is pc_busy.
+    let (mut f, r) = pc_bound(3, None, vec![runs_page(&["pc", "pc", "pc"], None)]);
+    assert_eq!(pc_placed(&mut f, &r), (json!("local"), json!("pc_busy")));
+    // The memory term alone is the smaller (1 against 3): pc_memory_low.
+    let (mut f, r) = pc_bound(1, None, vec![runs_page(&["pc"], None)]);
+    assert_eq!(
+        pc_placed(&mut f, &r),
+        (json!("local"), json!("pc_memory_low"))
+    );
+}
+
+// spec: specs/ap/run.md#R77
+#[test]
+fn pc_r77_deadline_is_shared_across_pages() {
+    let pages = |n: usize| -> Vec<Value> {
+        (0..n)
+            .map(|i| runs_page(&["pc"], if i + 1 < n { Some(["c1", "c2"][i]) } else { None }))
+            .collect()
+    };
+    // One second a page: three pages fit, and their bounds only shrink.
+    let (mut f, r) = pc_bound(9, None, pages(3));
+    f.ont.as_mut().unwrap().search_step = 1;
+    assert_eq!(pc_placed(&mut f, &r), (json!("local"), json!("pc_busy")));
+    let ms: Vec<u64> = pc_searches(&f).iter().map(|c| c.2).collect();
+    assert_eq!(ms.len(), 3);
+    assert!(ms[0] <= 5_000 && ms[0] > ms[1] && ms[1] > ms[2], "{ms:?}");
+    // Two seconds a page: the third answer ends past the one deadline and the count is dropped.
+    let (mut f, r) = pc_bound(9, None, pages(3));
+    f.ont.as_mut().unwrap().search_step = 2;
+    assert_eq!(pc_placed(&mut f, &r), (json!("pc"), Value::Null));
+    let ms: Vec<u64> = pc_searches(&f).iter().map(|c| c.2).collect();
+    assert!(ms.len() == 3 && ms[0] > ms[1] && ms[1] > ms[2], "{ms:?}");
+}
+
+// spec: specs/ap/run.md#R77
+#[test]
+fn pc_r77_record_failure_still_searches() {
+    let (mut f, r) = pc_bound(9, None, vec![runs_page(&["pc", "pc", "pc"], None)]);
+    f.way("record_host_readings", vec![Way::Refuse("unavailable")]);
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!(status, 0, "{v}");
+    assert_ne!(v["host_reading"], "recorded", "{v}");
+    assert_eq!(
+        (v["host"].clone(), v["host_reason"].clone()),
+        (json!("local"), json!("pc_busy"))
+    );
+    assert_eq!(pc_searches(&f).len(), 1);
 }
