@@ -78,7 +78,7 @@ def emit(obj: dict[str, Any], exit_code: int = 0) -> None:
     sys.exit(exit_code)
 
 
-def fail(code: str, detail: str = "", exit_code: int = 2) -> None:
+def fail(code: str, detail: Any = "", exit_code: int = 2) -> None:
     out: dict[str, Any] = {"status": "refused", "code": code}
     if detail:
         out["detail"] = detail
@@ -118,6 +118,133 @@ def parse_utc_time(text: str) -> dt.datetime | None:
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=dt.timezone.utc)
     return parsed.astimezone(dt.timezone.utc)
+
+
+SECRET_FORMS = frozenset(
+    {"private_key", "github_token", "model_key", "tailnet_key", "assigned_value"}
+)
+_PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY")
+_GITHUB_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:gh[opsur]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})"
+)
+_MODEL_KEY_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:sk-[A-Za-z0-9_-]{32,}|AIza[A-Za-z0-9_-]{35,})"
+)
+_TAILNET_KEY_RE = re.compile(r"(?<![A-Za-z0-9_-])tskey-[A-Za-z0-9-]{20,}")
+_ASSIGNED_NAMES = (
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "apikey",
+    "api_key",
+    "api-key",
+    "private_key",
+    "access_key",
+)
+_NAME_RUN_RE = re.compile(r"[A-Za-z0-9_.-]+")
+_VALUE_RUN_RE = re.compile(r"[A-Za-z0-9+/=_.~-]+")
+_ASCII_DIGIT_RE = re.compile(r"[0-9]")
+_ASCII_LETTER_RE = re.compile(r"[A-Za-z]")
+_RRN_RE = re.compile(r"(?<![0-9])[0-9]{6}-[1-4][0-9]{6}(?![0-9])")
+_KR_MOBILE_RE = re.compile(
+    r"(?<![0-9])01[016789][- ]?[0-9]{3,4}[- ]?[0-9]{4}(?![0-9])"
+)
+_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})(?![A-Za-z0-9-])"
+)
+_ADMITTED_EMAIL_DOMAINS = ("example.com", "example.org", "example.net")
+
+
+def _has_assigned_value(text: str) -> bool:
+    n = len(text)
+    for match in _NAME_RUN_RE.finditer(text):
+        low = match.group(0).lower()
+        if not any(word in low for word in _ASSIGNED_NAMES):
+            continue
+        at = match.end()
+        if at < n and text[at] in "\"'":
+            at += 1
+        while at < n and text[at] in " \t":
+            at += 1
+        for sep in (":=", "=", ":"):
+            if not text.startswith(sep, at):
+                continue
+            v = at + len(sep)
+            while v < n and text[v] in " \t":
+                v += 1
+            if v < n and text[v] in "\"'":
+                v += 1
+            vm = _VALUE_RUN_RE.match(text, v)
+            if (
+                vm is not None
+                and vm.end() - v >= 32
+                and _ASCII_DIGIT_RE.search(vm.group(0)) is not None
+                and _ASCII_LETTER_RE.search(vm.group(0)) is not None
+            ):
+                return True
+    return False
+
+
+def _is_admitted_email(local: str, domain: str) -> bool:
+    dom = domain.lower()
+    if any(dom == d or dom.endswith("." + d) for d in _ADMITTED_EMAIL_DOMAINS):
+        return True
+    base_local = local.split("+", 1)[0].lower()
+    return base_local in ("noreply", "no-reply")
+
+
+def _scan_string(text: str) -> str | None:
+    if _PRIVATE_KEY_RE.search(text):
+        return "private_key"
+    if _GITHUB_TOKEN_RE.search(text):
+        return "github_token"
+    if _MODEL_KEY_RE.search(text):
+        return "model_key"
+    if _TAILNET_KEY_RE.search(text):
+        return "tailnet_key"
+    if _has_assigned_value(text):
+        return "assigned_value"
+    if _RRN_RE.search(text):
+        return "rrn"
+    if _KR_MOBILE_RE.search(text):
+        return "kr_mobile"
+    for match in _EMAIL_RE.finditer(text):
+        if not _is_admitted_email(match.group(1), match.group(2)):
+            return "email"
+    return None
+
+
+def _iter_strings(obj: Any) -> Iterator[str]:
+    stack: list[Any] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            yield cur
+        elif isinstance(cur, list):
+            stack.extend(reversed(cur))
+        elif isinstance(cur, dict):
+            stack.extend(reversed(list(cur.values())))
+
+
+def scan_items(objects: Any) -> tuple[int, str] | None:
+    for line_no, obj in objects:
+        for text in _iter_strings(obj):
+            hit = _scan_string(text)
+            if hit is not None:
+                return (line_no, hit)
+    return None
+
+
+def scan_requests(path: str | os.PathLike[str]) -> tuple[int, str] | None:
+    raw_text = Path(path).read_bytes().decode("utf-8")
+    items: list[tuple[int, Any]] = []
+    for idx, raw_line in enumerate(raw_text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        items.append((idx, json.loads(line)))
+    return scan_items(items)
 
 
 def is_academy_or_pii_path(raw_path: str) -> bool:
@@ -428,7 +555,8 @@ def prepare_requests(
     and compute conservative half-rate batch estimate in USD micros."""
     if not path.is_file():
         fail("requests_not_found", str(path))
-    raw_text = path.read_text(encoding="utf-8")
+    raw_bytes = path.read_bytes()
+    raw_text = raw_bytes.decode("utf-8")
     out_lines: list[bytes] = []
     count = 0
     sum_in = 0
@@ -441,6 +569,11 @@ def prepare_requests(
             obj = json.loads(line)
         except json.JSONDecodeError as exc:
             fail("requests_invalid_json", f"line {idx}: {exc}")
+        hit = scan_items([(idx, obj)])
+        if hit is not None:
+            hit_line, hit_form = hit
+            code = "input_secret" if hit_form in SECRET_FORMS else "input_personal_data"
+            fail(code, {"line": hit_line, "form": hit_form})
         if not isinstance(obj, dict):
             fail("requests_invalid_shape", f"line {idx}: expected JSON object")
         if contains_unsupported_input(obj):

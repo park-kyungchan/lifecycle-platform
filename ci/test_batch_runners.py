@@ -29,6 +29,14 @@ def load_vertex():
     return mod
 
 
+def load_claude():
+    loader = machinery.SourceFileLoader("ap_batch_claude", str(CLAUDE_BIN))
+    spec = util.spec_from_loader("ap_batch_claude", loader)
+    mod = util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
 def run_cmd(cmd: list[str], env: dict[str, str] | None = None) -> tuple[int, dict]:
     merged = dict(os.environ)
     if env:
@@ -1193,6 +1201,456 @@ class TestVertexBatchRunner(unittest.TestCase):
             env=self.vertex_env({"AP_VERTEX_PRICES": ""}),
         )
         self.assertEqual((rc, out["code"]), (2, "prices_not_found"))
+
+
+class TestBatchInputScan(unittest.TestCase):
+    NOW = "2026-12-13T12:00:00Z"
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.bin_dir = self.base / "bin"
+        self.bin_dir.mkdir()
+        self.empty_bin = self.base / "empty-bin"
+        self.empty_bin.mkdir()
+        self.policy = self.base / "policy.json"
+        self.prices = self.base / "prices.tsv"
+        self.vertex_ledger = self.base / "vertex-ledger.jsonl"
+        self.claude_ledger = self.base / "claude-ledger.jsonl"
+        self.key_file = self.base / "anthropic-key"
+        self.key_file.write_text("placeholder-key\n", encoding="ascii")
+        os.chmod(self.key_file, 0o600)
+
+        self.policy.write_text(
+            json.dumps(
+                {
+                    "api": {
+                        "key_file": str(self.key_file),
+                        "stops_usd": {"standard": 75, "soak": 90},
+                        "day_cap_usd": 25,
+                        "jobs": {
+                            "evals": {
+                                "cap_usd": 25,
+                                "models": ["claude-haiku-5-5", "claude-sonnet-5-5"],
+                                "max_tokens": 8000,
+                                "max_requests": 10,
+                            }
+                        },
+                    },
+                    "batch": {
+                        "vertex": {
+                            "models": ["gemini-3-flash-preview", "gemini-4-neon"],
+                            "day_cap_usd": 10,
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.prices.write_text(
+            "gemini-3-flash-preview@global\tinput\t0.5\n"
+            "gemini-3-flash-preview@global\toutput\t3\n"
+            "gemini-3-flash-preview@global\tcache_read\t0.05\n",
+            encoding="utf-8",
+        )
+        self._write_fake_ont()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _write_fake_ont(self) -> None:
+        pools = {
+            "gcp-gdp-monthly": {
+                "provider": "gcp-vertex-ai",
+                "pool_kind": "monthly_credit",
+                "priority": 2,
+                "remaining_pct": 50,
+                "remaining_units": "KRW-150000 of 300000",
+                "notes": "source: billing_export gcp_billing_export_v1_T through 2026-12-13 10:00:00+00 (all projects)",
+                "updated_at": "2026-12-13T11:00:00Z",
+            },
+            "gcp-free-trial": {
+                "provider": "gcp-vertex-ai",
+                "pool_kind": "one_time_credit",
+                "priority": 3,
+                "remaining_pct": 75,
+                "remaining_units": "KRW-300000 of 400000",
+                "notes": "source: billing_export gcp_billing_export_v1_T through 2026-12-13 10:00:00+00 (all projects)",
+                "updated_at": "2026-12-13T11:00:00Z",
+                "expires_at": "2027-03-09T00:00:00Z",
+            },
+        }
+        pools_file = self.base / "ont-pools.json"
+        pools_file.write_text(json.dumps(pools), encoding="utf-8")
+        script = (
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            f"pools = json.load(open({str(pools_file)!r}, encoding='utf-8'))\n"
+            "req = json.loads(sys.stdin.read() or '{}')\n"
+            "row = pools.get(((req.get('id') or {}).get('native_key')))\n"
+            "fields = {k: {'kind': 'value', 'value': v} for k, v in row.items()}\n"
+            "print(json.dumps({'status': 'ok', 'result': {'objects': [{'head': 'r1', "
+            "'observations': [{'revision': 'r1', 'fields': fields}]}]}}))\n"
+        )
+        ont_path = self.bin_dir / "ont"
+        ont_path.write_text(script, encoding="utf-8")
+        ont_path.chmod(0o755)
+
+    def _vertex_env(self, offline: bool = False) -> dict[str, str]:
+        return {
+            "PATH": str(self.empty_bin) if offline else f"{self.bin_dir}:{os.environ.get('PATH', '')}",
+            "AP_POLICY_FILE": str(self.policy),
+            "AP_VERTEX_PRICES": str(self.prices),
+            "AP_VERTEX_BATCH_LEDGER": str(self.vertex_ledger),
+            "AP_BATCH_NOW": self.NOW,
+            "VERTEX_BATCH_LOCATION": "",
+            "VERTEX_PROJECT": "",
+            "VERTEX_BATCH_BUCKET": "",
+        }
+
+    def _claude_env(self) -> dict[str, str]:
+        return {
+            "PATH": str(self.empty_bin),
+            "AP_POLICY_FILE": str(self.policy),
+            "AP_CLAUDE_BATCH_LEDGER": str(self.claude_ledger),
+            "AP_CLAUDE_KEY_FILE": str(self.key_file),
+            "AP_BATCH_NOW": self.NOW,
+        }
+
+    @staticmethod
+    def _planted_cases() -> list[tuple[str, str, str]]:
+        # Every piece is shorter than specs/ap/unit-run.md#R44 minimums and joined at runtime.
+        return [
+            ("input_secret", "private_key", "-----BEG" + "IN RSA PRI" + "VATE KEY-----"),
+            ("input_secret", "private_key", "-----BEG" + "IN PRI" + "VATE KEY-----"),
+            ("input_secret", "github_token", "g" + "hp_" + "a1" * 18),
+            ("input_secret", "github_token", "github_" + "pat_" + "b2" * 11),
+            ("input_secret", "model_key", "s" + "k-" + "c3" * 16),
+            ("input_secret", "model_key", "AI" + "za" + "d4" * 17 + "x"),
+            ("input_secret", "tailnet_key", "ts" + "key-" + "e5" * 10),
+            ("input_secret", "assigned_value", "api" + "_key=" + "f6" * 16),
+            ("input_secret", "assigned_value", "tok" + "en:=" + "g7" * 15 + "x"),
+            ("input_personal_data", "rrn", "900101-" + "1234567"),
+            ("input_personal_data", "kr_mobile", "010-" + "1234-5678"),
+            ("input_personal_data", "kr_mobile", "016 " + "234 5678"),
+            ("input_personal_data", "kr_mobile", "019" + "12345678"),
+            ("input_personal_data", "email", "alice@" + "corp.co.kr"),
+        ]
+
+    @staticmethod
+    def _vertex_line(text: str) -> dict:
+        return {"request": {"contents": [{"role": "user", "parts": [{"text": text}]}]}}
+
+    @staticmethod
+    def _claude_line(cid: str, text: str) -> dict:
+        return {
+            "custom_id": cid,
+            "params": {
+                "model": "claude-haiku-5-5",
+                "max_tokens": 256,
+                "messages": [{"role": "user", "content": text}],
+            },
+        }
+
+    # spec: specs/ap/batch-runners.md#R11
+    def test_planted_table_refused_and_clean_admitted_on_both_runners(self) -> None:
+        import hashlib
+
+        # Make key file unreadable by policy so live Claude submit proves key_file is never read.
+        os.chmod(self.key_file, 0o644)
+        sentinel = "SENTINEL-LINE-TEXT"
+
+        for idx, (expected_code, expected_form, planted) in enumerate(self._planted_cases()):
+            payload_text = f"{sentinel} {planted} tail"
+            digest = hashlib.sha256(planted.encode("utf-8")).hexdigest()
+
+            vreq = self.base / f"v-{idx}.jsonl"
+            vreq.write_text(
+                json.dumps(self._vertex_line("clean public brief"))
+                + "\n\n"
+                + json.dumps(self._vertex_line(payload_text))
+                + "\n",
+                encoding="utf-8",
+            )
+            creq = self.base / f"c-{idx}.jsonl"
+            creq.write_text(
+                json.dumps(self._claude_line("ok-1", "clean public brief"))
+                + "\n\n"
+                + json.dumps(self._claude_line("hit-3", payload_text))
+                + "\n",
+                encoding="utf-8",
+            )
+
+            for extra in (["--dry-run"], []):
+                for runner_cmd, env in (
+                    (
+                        [str(VERTEX_BIN), "submit", "--model", "gemini-3-flash-preview", "--requests", str(vreq), *extra],
+                        self._vertex_env(offline=True),
+                    ),
+                    (
+                        [str(CLAUDE_BIN), "submit", "--job", "evals", "--requests", str(creq), *extra],
+                        self._claude_env(),
+                    ),
+                ):
+                    merged = dict(os.environ)
+                    merged.update(env)
+                    proc = subprocess.run(
+                        [sys.executable, "-I", "-B", *runner_cmd],
+                        capture_output=True,
+                        text=True,
+                        env=merged,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 2, (runner_cmd, proc.stdout, proc.stderr))
+                    out = json.loads(proc.stdout)
+                    self.assertEqual(out["status"], "refused")
+                    self.assertEqual(out["code"], expected_code, (expected_form, out))
+                    self.assertEqual(out["detail"], {"line": 3, "form": expected_form})
+                    combined = proc.stdout + proc.stderr
+                    for forbidden in (planted, digest, sentinel):
+                        self.assertNotIn(forbidden, combined)
+
+        self.assertFalse(self.vertex_ledger.exists())
+        self.assertFalse(self.claude_ledger.exists())
+
+        # Clean public brief + admitted emails pass dry-run on both runners.
+        os.chmod(self.key_file, 0o600)
+        admitted_text = (
+            "Public design brief: contact a@" + "example.com, b@" + "sub.example.org, "
+            "c@" + "a.b.example.net, noreply@" + "corp.kr, No-Reply+tag@" + "corp.kr, "
+            "NOREPLY+ci@" + "service.io"
+        )
+        vclean = self.base / "v-clean.jsonl"
+        vclean.write_text(json.dumps(self._vertex_line(admitted_text)) + "\n", encoding="utf-8")
+        cclean = self.base / "c-clean.jsonl"
+        cclean.write_text(json.dumps(self._claude_line("clean-1", admitted_text)) + "\n", encoding="utf-8")
+
+        rc, out = run_cmd(
+            [str(VERTEX_BIN), "submit", "--model", "gemini-3-flash-preview", "--requests", str(vclean), "--dry-run"],
+            env=self._vertex_env(offline=False),
+        )
+        self.assertEqual(rc, 0, out)
+        rc, out = run_cmd(
+            [str(CLAUDE_BIN), "submit", "--job", "evals", "--requests", str(cclean), "--dry-run"],
+            env=self._claude_env(),
+        )
+        self.assertEqual(rc, 0, out)
+
+    # spec: specs/ap/batch-runners.md#R11
+    def test_scan_form_order_boundaries_and_structure(self) -> None:
+        pk = "-----BEG" + "IN EC PRI" + "VATE KEY-----"
+        gh = "g" + "ho_" + "a1" * 18
+        mk = "s" + "k-" + "b2" * 16
+        tk = "ts" + "key-" + "c3" * 10
+        av = "pass" + "wd: '" + "d4" * 16 + "'"
+        rrn = "920304-" + "2345678"
+        mob = "010-" + "9876-5432"
+        mail = "user@" + "notexample.com"
+
+        for mod in (load_vertex(), load_claude()):
+            # Exact form priority order within a single string.
+            ordered = [
+                ("private_key", pk),
+                ("github_token", gh),
+                ("model_key", mk),
+                ("tailnet_key", tk),
+                ("assigned_value", av),
+                ("rrn", rrn),
+                ("kr_mobile", mob),
+                ("email", mail),
+            ]
+            for i in range(len(ordered)):
+                combined = " ".join(val for _, val in ordered[i:])
+                self.assertEqual(mod.scan_items([(1, combined)]), (1, ordered[i][0]))
+
+            # Dict keys are not scanned; nested values, lists, and top-level strings are scanned.
+            self.assertIsNone(mod.scan_items([(1, {pk: "safe", gh: [1, True, None]})]))
+            self.assertEqual(mod.scan_items([(2, {"outer": [{"inner": tk}]})]), (2, "tailnet_key"))
+            self.assertEqual(mod.scan_items([(4, mob)]), (4, "kr_mobile"))
+
+            # Boundary and minimum-length exclusions.
+            clean_samples = [
+                "x" + gh,
+                "_" + mk,
+                "-" + tk,
+                "g" + "hp_" + "a1" * 17 + "a",  # 35 < 36
+                "github_" + "pat_" + "b" * 21,  # 21 < 22
+                "s" + "k-" + "c" * 31,  # 31 < 32
+                "AI" + "za" + "d" * 34,  # 34 < 35
+                "ts" + "key-" + "e" * 19,  # 19 < 20
+                "-----beg" + "in rsa pri" + "vate key-----",  # case-sensitive
+                "G" + "HP_" + "A1" * 18,  # case-sensitive
+                "S" + "K-" + "B2" * 16,  # case-sensitive
+                "TS" + "KEY-" + "C3" * 10,  # case-sensitive
+                "sec" + "ret=" + "a" * 32,  # no digit
+                "sec" + "ret=" + "1" * 32,  # no letter
+                "sec" + "ret=" + "a1" * 15 + "a",  # 31 < 32
+                "tok" + "en=\n" + "a1" * 16,  # newline breaks blank run
+                "1900101-" + "1234567",  # leading digit
+                "900101-" + "12345678",  # trailing digit
+                "900101-" + "5234567",  # gender digit outside 1-4
+                "0010-" + "1234-5678",  # leading digit
+                "010-" + "1234-56789",  # trailing digit
+                "012-" + "1234-5678",  # invalid prefix
+                "user@" + "EXAMPLE.COM",
+                "user@" + "sub.example.org",
+                "user@" + "a.b.example.net",
+                "NoReply@" + "corp.kr",
+                "no-reply+build@" + "corp.kr",
+                "bad@" + "corp.com-extra",  # trailing hyphen lookahead
+            ]
+            for sample in clean_samples:
+                self.assertIsNone(mod.scan_items([(1, sample)]), sample)
+
+            # Non-ASCII prefix before b-d is a valid boundary; mixed admitted+disallowed emails hit.
+            self.assertEqual(mod.scan_items([(1, "가" + gh)]), (1, "github_token"))
+            self.assertEqual(
+                mod.scan_items([(1, "noreply@" + "c.kr and real@" + "example.com.kr")]),
+                (1, "email"),
+            )
+            for bad_mail in ("noreply2@" + "c.kr", "my-noreply@" + "c.kr", "a@" + "notexample.com"):
+                self.assertEqual(mod.scan_items([(1, bad_mail)]), (1, "email"), bad_mail)
+
+            # scan_requests wrapper skips blank lines and preserves 1-based line numbers.
+            req = self.base / "scan-wrap.jsonl"
+            req.write_text(
+                "\n"
+                + json.dumps({"ok": "a@" + "example.com"})
+                + "\n\n"
+                + json.dumps({"nested": [rrn]})
+                + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(mod.scan_requests(req), (4, "rrn"))
+
+    # spec: specs/ap/batch-runners.md#R11
+    def test_scan_order_before_shape_model_tokens_unsupported_and_single_read_sha256(self) -> None:
+        import hashlib
+
+        rrn = "900101-" + "1234567"
+        tk = "ts" + "key-" + "e5" * 10
+
+        # Invalid JSON still refuses requests_invalid_json before scan.
+        bad_json = self.base / "bad-json.jsonl"
+        bad_json.write_text("{not-json " + tk + "\n", encoding="utf-8")
+        rc, out = run_cmd(
+            [str(CLAUDE_BIN), "submit", "--job", "evals", "--requests", str(bad_json), "--dry-run"],
+            env=self._claude_env(),
+        )
+        self.assertEqual((rc, out["code"]), (2, "requests_invalid_json"))
+        rc, out = run_cmd(
+            [str(VERTEX_BIN), "submit", "--model", "gemini-3-flash-preview", "--requests", str(bad_json), "--dry-run"],
+            env=self._vertex_env(offline=True),
+        )
+        self.assertEqual((rc, out["code"]), (2, "requests_invalid_json"))
+
+        # Look 1 option (a): Claude refuses input_secret / input_personal_data before shape, model, max_tokens.
+        claude_bad_items = [
+            json.dumps(tk),  # top-level string (non-dict)
+            json.dumps({"missing": rrn}),  # missing custom_id and params
+            json.dumps(
+                {
+                    "custom_id": "c1",
+                    "params": {
+                        "model": "disallowed-model",
+                        "max_tokens": 999999,
+                        "messages": [{"role": "user", "content": tk}],
+                    },
+                }
+            ),
+        ]
+        expected_hits = [
+            ("input_secret", "tailnet_key"),
+            ("input_personal_data", "rrn"),
+            ("input_secret", "tailnet_key"),
+        ]
+        for idx, (raw_line, (exp_code, exp_form)) in enumerate(zip(claude_bad_items, expected_hits)):
+            p = self.base / f"c-order-{idx}.jsonl"
+            p.write_text(raw_line + "\n", encoding="utf-8")
+            rc, out = run_cmd(
+                [str(CLAUDE_BIN), "submit", "--job", "evals", "--requests", str(p), "--dry-run"],
+                env=self._claude_env(),
+            )
+            self.assertEqual((rc, out["code"], out["detail"]), (2, exp_code, {"line": 1, "form": exp_form}))
+
+        # Vertex refuses input_secret / input_personal_data before shape, unsupported_input, maxOutputTokens.
+        vertex_bad_items = [
+            json.dumps(tk),  # top-level string (non-dict)
+            json.dumps(
+                {
+                    "request": {
+                        "contents": [
+                            {
+                                "role": "user",
+                                "parts": [
+                                    {"fileData": {"mimeType": "application/pdf", "fileUri": "gs://x/y.pdf"}},
+                                    {"text": rrn},
+                                ],
+                            }
+                        ],
+                        "generationConfig": {"maxOutputTokens": -5},
+                    }
+                }
+            ),
+        ]
+        for idx, (raw_line, (exp_code, exp_form)) in enumerate(
+            zip(vertex_bad_items, [("input_secret", "tailnet_key"), ("input_personal_data", "rrn")])
+        ):
+            p = self.base / f"v-order-{idx}.jsonl"
+            p.write_text(raw_line + "\n", encoding="utf-8")
+            rc, out = run_cmd(
+                [str(VERTEX_BIN), "submit", "--model", "gemini-3-flash-preview", "--requests", str(p), "--dry-run"],
+                env=self._vertex_env(offline=True),
+            )
+            self.assertEqual((rc, out["code"], out["detail"]), (2, exp_code, {"line": 1, "form": exp_form}))
+
+        # Claude computes requests_sha256 from the single read_bytes() snapshot (no second read).
+        cl = load_claude()
+        req = self.base / "single-read.jsonl"
+        content = (json.dumps(self._claude_line("s1", "hello public")) + "\n").encode("utf-8")
+        req.write_bytes(content)
+        expected_sha = hashlib.sha256(content).hexdigest()
+
+        env = self._claude_env()
+        saved_env = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        self.addCleanup(
+            lambda: [
+                os.environ.__setitem__(k, v) if v is not None else os.environ.pop(k, None)
+                for k, v in saved_env.items()
+            ]
+        )
+
+        reads = {"count": 0}
+        orig_read_bytes = Path.read_bytes
+
+        def counting_read_bytes(path_self: Path) -> bytes:
+            if path_self == req:
+                reads["count"] += 1
+                if reads["count"] > 1:
+                    raise AssertionError("req_path.read_bytes() called more than once")
+            return orig_read_bytes(path_self)
+
+        Path.read_bytes = counting_read_bytes  # type: ignore[method-assign]
+        try:
+            buf = io.StringIO()
+            args = argparse.Namespace(
+                job="evals",
+                requests=str(req),
+                queue="auto",
+                cache_system=False,
+                out=None,
+                dry_run=True,
+            )
+            with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as ctx:
+                cl.cmd_submit(args)
+        finally:
+            Path.read_bytes = orig_read_bytes  # type: ignore[method-assign]
+
+        self.assertEqual(ctx.exception.code, 0)
+        out = json.loads(buf.getvalue())
+        self.assertEqual(reads["count"], 1)
+        self.assertEqual(out["requests_sha256"], expected_sha)
 
 
 if __name__ == "__main__":
