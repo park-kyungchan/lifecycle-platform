@@ -8187,6 +8187,17 @@ fn r59_an_author_that_asked_and_ran_here_runs_once_more_without_host_as_today() 
         "{commits:?}"
     );
     assert_eq!(f.creates.len(), 1);
+    // A launch here that moved the branch's head (an author that could write here) did today's
+    // work itself: it is neither run again nor published by the run.
+    let mut f = F::new();
+    pc_answers(&mut f, &["lost", "accept"]);
+    f.steps(&["implement"]);
+    let (a, _) = f.ok();
+    assert_eq!(a["state"], "merged", "{a}");
+    let authors = author_records(&f);
+    assert_eq!(authors.len(), 1);
+    assert_eq!(authors[0].2["host"], "local");
+    assert!(f.creates.is_empty());
 }
 
 // spec: specs/ap/unit-run.md#R59

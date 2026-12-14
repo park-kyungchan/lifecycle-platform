@@ -2577,6 +2577,11 @@ impl Run {
                 .join(format!("{n}.{role}.md"))
                 .to_string_lossy()
                 .into_owned();
+            // The head before a stage that asks, against which a launch here is read (R59 (6)).
+            let before = match asks {
+                true => Some(self.git(s, &self.wt, &["rev-parse", "HEAD"])?),
+                false => None,
+            };
             let mut text = base.clone();
             if asks {
                 text.push_str(&format!("\n{PATCH}"));
@@ -2628,10 +2633,15 @@ impl Run {
             }
             // A stage that asked but did not run on the PC (R58 kept it here, R62 ran it here, its
             // worktree read-only, `specs/ap/run.md` R57) is not published: the round runs once more
-            // without `host`, as an author here does today; both records stay (R59).
+            // without `host`, as an author here does today; both records stay (R59). One that moved
+            // the branch's head here did an author's work as today and is not run again.
             if asks && rec["host"] != "pc" {
-                asks = false;
-                continue;
+                let now = self.git(s, &self.wt, &["rev-parse", "HEAD"])?;
+                if before.as_deref() == Some(now.as_str()) {
+                    asks = false;
+                    continue;
+                }
+                return Ok((rec, out));
             }
             // The work of a stage that ran on the PC is committed and pushed by the run, and the
             // pull request opened with its answer (R59).
