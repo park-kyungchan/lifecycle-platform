@@ -314,8 +314,11 @@ undo() {
     fi
     case "$kind" in
       K)
-        rm -rf "$path"
-        mv "$copy" "$path"
+        # A copy that is gone was already moved back by an undo that stopped later.
+        if [ -e "$copy" ] || [ -L "$copy" ]; then
+          rm -rf "$path"
+          mv "$copy" "$path"
+        fi
         ;;
       F) rm -f "$path" ;;
       D)
