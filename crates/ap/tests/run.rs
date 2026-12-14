@@ -13609,7 +13609,10 @@ fn pc_r58_an_active_hold_on_host_pc_keeps_the_look_here_with_pc_held_and_no_ping
         assert_eq!(v["attempts"][0]["host"], "local");
         assert_eq!(v["account"], f.p("a1"));
         // Nothing of the probe: no reading, no bound.
-        assert_eq!((&v["host_reading"], &v["host_bound"]), (&Value::Null, &Value::Null));
+        assert_eq!(
+            (&v["host_reading"], &v["host_bound"]),
+            (&Value::Null, &Value::Null)
+        );
         assert!(f.store().bodies("record_host_readings").is_empty());
         // One search of the active holds, before any other call of the placement.
         let searches = f.searches();
@@ -13618,7 +13621,10 @@ fn pc_r58_an_active_hold_on_host_pc_keeps_the_look_here_with_pc_held_and_no_ping
         let search = f.store().calls.iter().find(|c| c.0[0] == "search").unwrap();
         assert_eq!(search.2, 15_000);
         if unit {
-            assert_eq!(search.0, ["search", "--store", f.p("scratch-store").as_str()]);
+            assert_eq!(
+                search.0,
+                ["search", "--store", f.p("scratch-store").as_str()]
+            );
             let start = &f.store().bodies("start_run")[0]["parameters"];
             assert_eq!(start["host"], object_id("host", "local"));
             let events: Vec<&String> = (f.events.iter())

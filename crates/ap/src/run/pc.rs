@@ -324,9 +324,14 @@ fn active() -> Value {
 /// None when the search failed or an answer could not be read.
 fn held(s: &mut impl System, store: Option<&str>) -> Option<bool> {
     let filter = Some(active());
-    let (holds, _) =
-        crate::store::search_pages(s, store, ("hold", filter), crate::store::STATUS_PAGE, HOLDS_MS)
-            .ok()?;
+    let (holds, _) = crate::store::search_pages(
+        s,
+        store,
+        ("hold", filter),
+        crate::store::STATUS_PAGE,
+        HOLDS_MS,
+    )
+    .ok()?;
     Some(holds.iter().any(|(_, h)| {
         h["status"] == "active"
             && h["subject"]["object_type"] == "host"
