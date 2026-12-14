@@ -15259,13 +15259,14 @@ fn codex_r65_admits_fresh_limited_authors_and_reviewers() {
     // A codex implementer or fixer with `host` is admitted only in a Git worktree with nothing to
     // commit (R84): in a `cwd` that is none it is refused before any launch, Git read and nothing else.
     for role in ["implementer", "fixer"] {
-        let mut r = f.codex("host.md");
+        let mut g = Fake::new();
+        let mut r = g.codex("host.md");
         r["role"] = json!(role);
         r["host"] = json!("pc");
-        assert_eq!(code(f.run(&r)), "invalid_input@host", "{role}");
-        assert!(f.launches.is_empty() && f.calls().is_empty(), "{role}");
+        assert_eq!(code(g.run(&r)), "invalid_input@host", "{role}");
+        assert!(g.launches.is_empty() && g.calls().is_empty(), "{role}");
         for suffix in ["", ".run.json", ".stream.jsonl", ".err"] {
-            assert!(!Path::new(&f.p(&format!("host.md{suffix}"))).exists());
+            assert!(!Path::new(&g.p(&format!("host.md{suffix}"))).exists());
         }
     }
     // `limits` is required.
