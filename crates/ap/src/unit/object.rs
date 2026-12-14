@@ -764,13 +764,12 @@ fn wording(text: &str, digits: &str) -> Option<String> {
 /// `<path>#R<n>` names a requirement that the file `<path>` of the base has, else `clause_missing` (field
 /// `specs.<i>` of the first such entry, `detail` `{"entries", "count"}`). Each file is read once; a failed read
 /// is `git_failed`. It fetches nothing and writes nothing.
-fn clauses_judged(
-    s: &mut impl System,
-    u: &Value,
-    clone: &str,
-    base: &str,
-) -> Result<(), Failure> {
-    let specs = u.get("specs").and_then(Value::as_array).into_iter().flatten();
+fn clauses_judged(s: &mut impl System, u: &Value, clone: &str, base: &str) -> Result<(), Failure> {
+    let specs = u
+        .get("specs")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten();
     let mut texts: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut missing: Vec<(usize, String)> = vec![];
     for (i, entry) in specs.enumerate() {
@@ -783,14 +782,22 @@ fn clauses_judged(
         if !texts.contains_key(path) {
             texts.insert(path.to_owned(), file_text(s, clone, base, path)?);
         }
-        if texts[path].as_deref().and_then(|t| wording(t, digits)).is_none() {
+        if texts[path]
+            .as_deref()
+            .and_then(|t| wording(t, digits))
+            .is_none()
+        {
             missing.push((i, entry.to_owned()));
         }
     }
     let Some((i, _)) = missing.first() else {
         return Ok(());
     };
-    let entries: Vec<&str> = missing.iter().take(CITATIONS_LISTED).map(|(_, e)| e.as_str()).collect();
+    let entries: Vec<&str> = missing
+        .iter()
+        .take(CITATIONS_LISTED)
+        .map(|(_, e)| e.as_str())
+        .collect();
     let detail = json!({"entries": entries, "count": missing.len()});
     Err(fail("clause_missing", &format!("specs.{i}"), detail))
 }

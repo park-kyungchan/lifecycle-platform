@@ -5199,7 +5199,11 @@ fn r54_no_plan_review_is_asked_of_a_unit_marked_or_not() {
             "verdict": "accept", "started_at": "2026-11-19T00:00:00Z", "head": "1".repeat(64)}),
     );
     // Version 40: no plan review is asked. A unit whose plan_reviewed is not its digest is made ready.
-    plain_unit(&mut f, "u-never", check("test -f list.txt", "fails_on_base"));
+    plain_unit(
+        &mut f,
+        "u-never",
+        check("test -f list.txt", "fails_on_base"),
+    );
     let v: Value = serde_json::from_str(&unmarked(&mut f, "u-never", "r54-0").unwrap()).unwrap();
     assert_eq!(v["state"], "ready");
     // Marked with the digest of its block: ready.
@@ -6037,14 +6041,23 @@ fn r63_a_cited_clause_the_base_does_not_have_is_clause_missing() {
     f.calls.clear();
     ready(&mut f, "have").unwrap();
     assert_eq!(f.unit("have")["state"], "ready");
-    assert!(!f.names().iter().any(|n| n == "get review"), "{:?}", f.names());
+    assert!(
+        !f.names().iter().any(|n| n == "get review"),
+        "{:?}",
+        f.names()
+    );
     // A clause the file does not have and a file the base does not have: refused once, the first in
     // entry order, every such entry listed.
     let lack = json!({"specs": ["specs/w.md#R1", "specs/w.md#R9", "specs/gone.md#R1"]});
     cited(&mut f, &r, "lack", lack);
     let e = ready(&mut f, "lack").unwrap_err();
     assert_eq!(
-        (e.code.as_str(), e.field.as_str(), &e.detail, e.after.as_deref()),
+        (
+            e.code.as_str(),
+            e.field.as_str(),
+            &e.detail,
+            e.after.as_deref()
+        ),
         (
             "clause_missing",
             "specs.1",

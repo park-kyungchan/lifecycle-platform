@@ -9263,7 +9263,11 @@ fn r54_a_cited_requirement_changed_since_a_page_review_stops_nothing() {
     let (a, _) = f.ok();
     assert_eq!(a["state"], "merged", "{a}");
     assert!(f.launches >= 1);
-    assert!(!f.actions().iter().any(|a| a == "stop_unit"), "{:?}", f.actions());
+    assert!(
+        !f.actions().iter().any(|a| a == "stop_unit"),
+        "{:?}",
+        f.actions()
+    );
 }
 
 // spec: specs/ap/unit-run.md#R55
