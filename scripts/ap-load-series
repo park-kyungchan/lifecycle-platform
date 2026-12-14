@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""One-minute load series of this host (scripts/ap-load-series, specs/ap/measure.md R28).
+
+  python3 -I -B scripts/ap-load-series [--output <path>]
+
+Appends one compact JSON line {"at", "load1", "cpus"} to --output (default
+/var/lib/agent-platform/measure/load.jsonl):
+  - `at`: the UTC time of the reading to the second, `YYYY-MM-DDTHH:MM:SSZ`
+  - `load1`: the host's one-minute load average (os.getloadavg, /proc/loadavg), to two decimals
+  - `cpus`: the host's CPU count (os.cpu_count)
+
+The file is created owner-only (0600) when absent; a missing parent directory is made as ap-disk-series makes it.
+The line is appended under an exclusive lock of the file and synced. Retention: when the oldest dated line is more
+than 31 days old, every line older than 30 days is dropped by writing a new owner-only file beside the old one and
+renaming it over it, so a file is rewritten at most once a day and keeps between 30 and 31 days. A line whose `at`
+does not parse is kept. Standard library only; nothing is read but the load and the CPU count, and nothing is
+written but the output file (and the new file of a rewrite, renamed over it).
+
+Exits 0 after the line is written (nothing on standard output). An output that cannot be written, a load or CPU
+count that cannot be read, or a rewrite that fails is one line `error: ...` on standard error and exit 1, so
+`ap watch`'s `services` detector reports `failed ap-load-series.service`; a failed rewrite leaves the old file,
+with the new line, in place.
+"""
+import argparse
+import datetime as dt
+import fcntl
+import json
+import os
+import sys
+
+DEFAULT_OUTPUT = "/var/lib/agent-platform/measure/load.jsonl"
+KEEP = dt.timedelta(days=30)
+REWRITE_AFTER = dt.timedelta(days=31)
+AT_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def read_host() -> tuple[float, int]:
+    """The host's one-minute load and CPU count; OSError when either cannot be read."""
+    load1 = os.getloadavg()[0]
+    cpus = os.cpu_count()
+    if not cpus:
+        raise OSError("cpu count unavailable")
+    return round(load1, 2), int(cpus)
+
+
+def record(now: dt.datetime, load1: float, cpus: int) -> dict:
+    return {"at": now.astimezone(dt.timezone.utc).strftime(AT_FORMAT), "load1": load1, "cpus": cpus}
+
+
+def parse_at(line: bytes) -> dt.datetime | None:
+    try:
+        at = json.loads(line)["at"]
+        return dt.datetime.strptime(at, AT_FORMAT).replace(tzinfo=dt.timezone.utc)
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def open_locked(path: str) -> int:
+    """Open path for append under an exclusive lock, creating it 0600 when absent; the fd names the current file."""
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    while True:
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+            os.fchmod(fd, 0o600)
+        except FileExistsError:
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CLOEXEC)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            # A rewrite by another run may have renamed a new file over the one this fd holds: open it again.
+            if os.fstat(fd).st_ino == os.stat(path).st_ino:
+                return fd
+        except FileNotFoundError:
+            pass
+        except BaseException:
+            os.close(fd)
+            raise
+        os.close(fd)
+
+
+def rewrite_due(path: str, now: dt.datetime) -> bool:
+    """True when the oldest dated line of path is more than REWRITE_AFTER old."""
+    with open(path, "rb") as handle:
+        for line in handle:
+            at = parse_at(line)
+            if at is not None:
+                return now - at > REWRITE_AFTER
+    return False
+
+
+def rewrite(path: str, now: dt.datetime) -> int:
+    """Write the lines of path not older than KEEP to a new 0600 file and rename it over path; the count dropped."""
+    cutoff = now - KEEP
+    directory = os.path.dirname(os.path.abspath(path))
+    tmp = os.path.join(directory, f".{os.path.basename(path)}.{os.getpid()}.tmp")
+    dropped = 0
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as out, open(path, "rb") as src:
+            for line in src:
+                at = parse_at(line)
+                if at is not None and at < cutoff:
+                    dropped += 1
+                    continue
+                out.write(line)
+            out.flush()
+            os.fsync(out.fileno())
+        os.rename(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+    dfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+    return dropped
+
+
+def append(path: str, payload: dict, now: dt.datetime) -> None:
+    """Append one line under the file's lock, then rewrite the file when its retention is due."""
+    line = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+    fd = open_locked(path)
+    try:
+        written = os.write(fd, line)
+        if written != len(line):
+            raise OSError(f"short write ({written} of {len(line)} bytes)")
+        os.fsync(fd)
+        if rewrite_due(path, now):
+            try:
+                rewrite(path, now)
+            except OSError as exc:
+                raise RewriteError(exc) from exc
+    finally:
+        os.close(fd)
+
+
+class RewriteError(Exception):
+    pass
+
+
+def main(argv: list[str] | None = None, now: dt.datetime | None = None, host=read_host) -> int:
+    parser = argparse.ArgumentParser(description="Append one line of this host's one-minute load.")
+    parser.add_argument(
+        "--output",
+        default=DEFAULT_OUTPUT,
+        help=f"JSONL file to append to (default: {DEFAULT_OUTPUT})",
+    )
+    args = parser.parse_args(argv)
+    now = now or dt.datetime.now(dt.timezone.utc)
+    try:
+        load1, cpus = host()
+    except OSError as exc:
+        print(f"error: cannot read the host's load: {exc}", file=sys.stderr)
+        return 1
+    try:
+        append(args.output, record(now, load1, cpus), now)
+    except RewriteError as exc:
+        print(f"error: failed to rewrite {args.output}: {exc}", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"error: failed to write {args.output}: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
