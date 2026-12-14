@@ -2271,7 +2271,7 @@ fn r13_the_frame() {
         "A page that fixes a schema fixture or a test schema",
         "ont --store <dir>/store schema install <file>",
         "A card line of `## Notes` (unit-write.md R3)",
-        "`interface` 20,000",
+        "`interface` 4,000",
         "at most 20 acceptance checks, each one line of at most 600 bytes",
         "every line of it that begins `blocking`",
         "Each message you send re-reads this whole session",

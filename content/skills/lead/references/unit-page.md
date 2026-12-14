@@ -2,14 +2,14 @@
 
 Read in design mode when writing or amending a unit page, picking class, kind and tiers, or planning a host step (one no unit can run is a finding naming command, readback and undo).
 
-A page is a `unit` object (`crates/ap/README.md` "The unit object"), created via `ap unit write <key>` (`specs/ap/unit-write.md`) or `ap unit add` / `amend` (`specs/ap/unit.md`). `ap unit page <key>` renders it with the repo's `AGENTS.md`, `map.json` and the role frame (`crates/ap/src/unit/frames/`), so a page restates no shared rule.
+A page is a `unit` object (`crates/ap/README.md` "The unit object"), written by the Lead with `ap unit add` / `amend` (`specs/ap/unit.md`); no writer stage. `ap unit page <key>` renders it with the repo's `AGENTS.md`, `map.json` and the role frame (`crates/ap/src/unit/frames/`), so a page restates no shared rule.
 
 ## 1. The fields
 
 | Field | How it is written |
 | --- | --- |
 | `objective` | Post-merge state as true/false sentences; first user and real run proving use |
-| `interface` | Exact flags, fields, error codes, signatures and response shapes tested by acceptance (fixed after reading code) |
+| `interface` | What a caller observes (flags, fields, codes, formats), tested by acceptance; <=4,000 bytes; a point the code cannot hold is built nearest and listed under `Departures` |
 | `invariants` | Testable rules, never lists of test names |
 | `acceptance` | Executable `{check, kind}` pairs: `fails_on_base` (fails on base, passes after) or `invariant` (passes on both); `ap unit ready` runs them on base under allow-list `bwrap` |
 | `not_built` | Neighboring scope, excluded by name |
@@ -48,7 +48,7 @@ Implementer: policy routing.map small row, medium. Verifier: policy routing.map 
 - Non-failing `fails_on_base` check, or one unrelated to the change: `ap unit ready` catches the first; inspect every check for the second.
 - A check running cargo, whole `./check`, or past 300 s: name one command. Checks have no crate registry or network (`specs/ap/run-limits.md` R12): cargo fails `invariant_fails_on_base` or passes `fails_on_base` vacuously. Grep the test exists; `verifier_questions` name its `ap check` call and quote its result line (section 2).
 - Naming allowed-to-change tests in `invariants`: write "assertions on values changed here may update, each named in the PR".
-- Write set at plan time: the card's `Write set` line names every path the unit may change; the Lead amends it into `write_set` after the plan review and widens an incomplete one by one amend or orders a prerequisite unit first; a writer may narrow it, never widen it.
+- Write set: name every path the unit may change at `add`; widen an incomplete one by one amend, or order a prerequisite unit first.
 - A literal next ID (requirement number, schema version): refer relatively ("next free R-number", "next schema version"); checks read it.
 - Implementation code in a page: fix observable behavior only.
 
@@ -59,7 +59,7 @@ Implementer: policy routing.map small row, medium. Verifier: policy routing.map 
 - Branch rules / required checks change only via Lead `github/apply` (`effect`) after the job passes on `main`.
 - Confinement: checks (`ap unit ready`) and stages (`ap run` / `ap unit run`, in Claude and Antigravity) run under allow-list `bwrap` with read-only skills, corpus and offline caches (`bun` for TypeScript), host secrets and private custody hidden.
 - Tiers: policy `routing` (`specs/ap/routing.md`) sets minimum implementer/verifier tiers by `kind` and size (`ap unit add` refuses below-map or over-bar tiers); effort <= `high` (`routing.implementer_efforts`). Verifier >= implementer.
-- Reviewers use `reviews.models` (`/etc/agent-platform/policy.json`, effort <= `high`): `contract`/`effect` page/plan via `reviews.runtime`/`reviews.model`; design attack (`references/judging.md` section 1) via cross-family `reviews.models` on `ap run`. Follow-ups resume (`resume`, max 3, `specs/ap/unit-review.md` R8) or pass `earlier`.
+- Reviewers use `reviews.models` (`policy.json`, effort <= `high`): a plan look of the design once a digest; a page look only of a `contract`/`effect` unit without a repository; design attack (`references/judging.md` section 1) cross-family on `ap run`. Follow-ups resume (`resume`, max 3) or pass `earlier`.
 
 ## 5. The allowed models
 
