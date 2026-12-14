@@ -3332,14 +3332,12 @@ fn r23_a_look_that_resumes_runs_the_same_checks_first() {
 #[test]
 fn r24_the_frames_name_the_kinds_of_a_blocking_finding() {
     let page = include_str!("../src/unit/frames/reviewer.md");
-    for name in [
-        "unbuildable",
-        "contradiction",
-        "check",
-        "write_set",
-        "unguarded_effect",
-    ] {
+    for name in ["check", "write_set", "unguarded_effect"] {
         assert!(page.contains(&format!("`blocking {name}:`")), "{name}");
+    }
+    // A page look blocks on no rule the implementer resolves on the code (design 2.2).
+    for name in ["unbuildable", "contradiction"] {
+        assert!(!page.contains(&format!("`blocking {name}:`")), "{name}");
     }
     for name in [
         "unreached_criterion",
@@ -3361,7 +3359,8 @@ fn r24_the_frames_name_the_kinds_of_a_blocking_finding() {
     assert!(page.contains(
         "each numbered point of `interface`, each rule of `invariants` and each acceptance check"
     ));
-    assert!(page.contains("A card line of `## Notes` (unit-write.md R3)"));
+    assert!(!page.contains("card line"));
+    assert!(REPAIR_LOOK.contains("A defect on text that did not change is blocking only when"));
     assert!(REPAIR_LOOK.contains("`missed before:`"));
     assert!(REPAIR_LOOK.contains("`## Again`"));
     assert!(REPAIR_LOOK.contains("where the text changed and where a fact moved"));

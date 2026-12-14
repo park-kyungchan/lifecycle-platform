@@ -6,7 +6,7 @@ Depends on: base-unit
 
 The widget list holds every widget once.
 
-## Interface (fixed by the Lead; where a point cannot hold, stop and report, do not choose another)
+## Interface (the behaviour a caller observes, fixed by the Lead; where a point cannot hold on the code, build the nearest behaviour that keeps the fixed parts and list it under Departures)
 
 1. The form:
 
