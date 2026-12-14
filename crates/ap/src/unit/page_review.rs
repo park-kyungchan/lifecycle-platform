@@ -875,7 +875,8 @@ fn look_at(
             ));
         }
     }
-    // The cap of a plan look (R34): after REPAIR_CAP closed looks with the verdict `repair` since the
+    // The cap of a plan look (R34): after REPAIR_CAP looks with the verdict `repair` (closed or revoked: a revoked
+    // look keeps its verdict and still counts) since the
     // intent's newest accepting look (or since its first look), a new one needs `again` naming a request of
     // the user said after the newest of them; a changed digest alone does not pass it.
     if !look.page {
@@ -886,7 +887,7 @@ fn look_at(
             .map(|(_, v)| closed_at(v))
             .max();
         let repairs: Vec<String> = (list.iter())
-            .filter(|(_, v)| closed(v) && v["verdict"] == "repair")
+            .filter(|(_, v)| v["verdict"] == "repair")
             .map(|(_, v)| closed_at(v))
             .filter(|at| accepted.as_ref().is_none_or(|a| at > a))
             .collect();

@@ -2554,6 +2554,7 @@ fn r7_a_fourth_review_after_three_repairs_needs_the_users_word() {
         ),
         (with(json!({"kind": "question"})), "not_the_users_word"),
         (with(json!({"status": "superseded"})), "request_not_current"),
+        (with(json!({"route": "aside"})), "not_routed_here"),
     ] {
         let mut s = Script::new(vec![search_reviews(three_repairs()), request_get(fields)]);
         let detail = refusal(&mut s, "start", &r, "review_round_cap", "again");
@@ -2587,8 +2588,14 @@ fn r7_a_fourth_review_after_three_repairs_needs_the_users_word() {
     for bad in [json!(""), json!("a\nb"), json!(7)] {
         let mut r = start_request();
         r["again"] = bad;
-        let mut s = Script::new(vec![search_reviews(vec![])]);
+        let mut s = Script::new(vec![]);
         let e = execute(&mut s, "start", &r).unwrap_err();
         assert_eq!((e.code, e.field.as_str()), ("invalid_input", "again"));
+        s.finish();
     }
+    // A `unit` member that is null names no unit: the cap holds as for a request without one.
+    let mut rn = start_request();
+    rn["unit"] = Value::Null;
+    let mut s = Script::new(vec![search_reviews(three_repairs())]);
+    refusal(&mut s, "start", &rn, "review_round_cap", "pull_request");
 }

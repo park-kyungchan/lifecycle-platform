@@ -357,6 +357,9 @@ pub(crate) fn again_refused(
     if q["said_at"].as_str().is_none_or(|said| said <= after) {
         return Ok(Some("said_before_the_newest_repair"));
     }
+    if q["route"] == "aside" {
+        return Ok(Some("not_routed_here"));
+    }
     if let Some(intent) = intent {
         let named = |v: &Value| {
             v["native_key"] == intent && v.get("object_type").is_none_or(|t| t == "intent")
@@ -866,13 +869,18 @@ fn policy_of(s: &impl System) -> Value {
     file.and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default()
 }
+/// Whether a start request names a unit: a `unit` member that is null names none (the engine drops a null
+/// optional parameter, so such a start records a review without a unit and is judged as one).
+fn names_unit(r: &Value) -> bool {
+    r.get("unit").is_some_and(|u| !u.is_null())
+}
 /// The admission of a start of a pull request without a unit (`specs/ap/review.md` R6): whether the review records
 /// `same_family_admitted` `true`. With `routing.cross_family` true a look on the author's family is admitted while
 /// every other family is short (`routing::admitted`, one quota snapshot), else refused `review_same_family`; with it
 /// false a look on the author's family is admitted; an absent policy or member admits nothing. It reads `model`, the
 /// policy and the snapshot only, before the prompt file and any write.
 fn start_admission(s: &mut impl System, r: &Value) -> Result<bool, Failure> {
-    if r.get("pull_request").is_none() || r.get("unit").is_some() {
+    if r.get("pull_request").is_none() || names_unit(r) {
         return Ok(false);
     }
     let policy = policy_of(s);
@@ -977,7 +985,7 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
         let repository = text(r, "repository")?;
         require!(number.as_u64().is_some_and(|n| n > 0) => "invalid_input", "pull_request");
         // The cap of R7, for a pull request without a unit, before the hosting service is read.
-        if r.get("unit").is_none() {
+        if !names_unit(r) {
             repair_cap(s, r, repository, number.as_u64().unwrap_or_default())?;
         }
         let p = pr(s, repository, number)?;

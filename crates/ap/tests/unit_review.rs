@@ -5086,6 +5086,14 @@ fn r34_hard_three_round_review_cap_for_pages_and_plans_with_again_override() {
     {
         plan_review(&mut pf, &format!("plan-repair-{n}"), "repair", at);
     }
+    // A revoked look keeps its verdict and still counts.
+    pf.put(
+        "review",
+        "plan-repair-0",
+        json!({"kind": "plan", "intent": oid("intent", "widgets"), "status": "revoked",
+            "verdict": "repair", "head": "1".repeat(64), "started_at": "2030-01-01T01:00:00Z",
+            "closed_at": "2030-01-01T01:00:00Z"}),
+    );
     let before = spent(&pf);
     let e = keyed(&mut pf, &me).unwrap_err();
     assert_eq!(
