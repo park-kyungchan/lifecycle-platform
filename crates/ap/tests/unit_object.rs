@@ -1136,7 +1136,7 @@ fn r7_texts_within_their_bounds_and_the_shapes_of_the_other_members() {
     let mut f = F::new();
     for (name, limit) in [
         ("objective", 2000),
-        ("interface", 20_000),
+        ("interface", 4000),
         ("invariants", 3000),
         ("not_built", 1500),
         ("notes", 3000),
@@ -1153,6 +1153,29 @@ fn r7_texts_within_their_bounds_and_the_shapes_of_the_other_members() {
         assert_eq!((e.code.as_str(), e.field.as_str()), ("invalid_input", name));
         assert_eq!(e.detail, json!({"bytes": limit + 1, "limit": limit}));
     }
+    // `interface` is ap's own bound, 4,000 bytes, beside the schema's 20,000: at add and at amend.
+    yes(
+        &mut f,
+        &["add"],
+        with(added("u-iface"), json!({"interface": "x".repeat(4000)})),
+    );
+    let e = no(
+        &mut f,
+        &["amend"],
+        with(
+            with(writer("m-iface"), json!({"unit": "u-iface"})),
+            json!({"interface": "x".repeat(4001)}),
+        ),
+    );
+    assert_eq!(
+        (e.code.as_str(), e.field.as_str(), &e.detail),
+        (
+            "invalid_input",
+            "interface",
+            &json!({"bytes": 4001, "limit": 4000})
+        )
+    );
+    f.calls.clear();
     let e = no(
         &mut f,
         &["drop"],
@@ -1214,10 +1237,14 @@ fn r7_texts_within_their_bounds_and_the_shapes_of_the_other_members() {
 #[test]
 fn r8_the_whole_action_request_at_most_60000_bytes() {
     let mut f = F::new();
+    // Every list at its count bound and every text at its bound in escaped bytes: over 60,000 together.
     let big = with(
         added("u-one"),
-        json!({"interface": "\"".repeat(20_000), "invariants": "\"".repeat(3000),
-            "write_set": vec!["w".repeat(200); 60], "read_first": vec!["r".repeat(300); 10]}),
+        json!({"objective": "\"".repeat(2000), "interface": "\"".repeat(4000),
+            "invariants": "\"".repeat(3000), "not_built": "\"".repeat(1500),
+            "notes": "\"".repeat(3000), "verifier_questions": "\"".repeat(4000),
+            "report": "\"".repeat(1000), "write_set": vec!["w".repeat(200); 60],
+            "read_first": vec!["r".repeat(300); 40]}),
     );
     let e = no(&mut f, &["add"], big.clone());
     assert_eq!(
@@ -1228,7 +1255,9 @@ fn r8_the_whole_action_request_at_most_60000_bytes() {
     assert!(f.calls.is_empty());
     let fits = with(
         big,
-        json!({"read_first": ["r"], "interface": "\"".repeat(2900), "invariants": "\"".repeat(2900)}),
+        json!({"objective": "o", "read_first": ["r"], "interface": "\"".repeat(2900),
+            "invariants": "\"".repeat(2900), "not_built": "n", "notes": "n", "report": "r",
+            "verifier_questions": "q"}),
     );
     yes(&mut f, &["add"], fits);
 }
@@ -1250,41 +1279,45 @@ fn page_over_budget_refuses_add_and_amend_past_each_limit() {
     let own = ["objective", "use"].map(|k| base[k].as_str().unwrap().len());
     let own = own.iter().sum::<usize>() + base["acceptance"][0]["check"].as_str().unwrap().len();
     let rest = 6000 - own;
-    let req = |key: &str, members: Value| {
-        with(
-            with(added(key), json!({"interface": "i".repeat(rest)})),
-            members,
-        )
-    };
+    // `interface` holds at most 4,000 bytes (R7): `invariants` takes the rest.
+    let fill =
+        |n: usize| json!({"interface": "i".repeat(4000), "invariants": "v".repeat(n - 4000)});
+    let req = |key: &str, members: Value| with(with(added(key), fill(rest)), members);
     yes(&mut f, &["add"], req("u-one", json!({})));
-    assert_eq!(f.unit("u-one")["interface"].as_str().unwrap().len(), rest);
+    assert_eq!(f.unit("u-one")["interface"].as_str().unwrap().len(), 4000);
     f.calls.clear();
-    let over = with(added("u-two"), json!({"interface": "i".repeat(rest + 1)}));
+    let over = with(added("u-two"), fill(rest + 1));
     assert_eq!(
         passed(&no(&mut f, &["add"], over)),
         bytes("contract_bytes", 6001)
     );
     assert!(f.calls.is_empty());
     // A character counts its UTF-8 bytes.
-    let accent = format!("é{}", "i".repeat(rest - 1));
+    let accent = format!("é{}", "v".repeat(rest - 4001));
     let e = no(
         &mut f,
         &["add"],
-        with(added("u-two"), json!({"interface": accent})),
+        with(
+            with(added("u-two"), fill(rest)),
+            json!({"invariants": accent}),
+        ),
     );
     assert_eq!(passed(&e), bytes("contract_bytes", 6001));
-    let accent = format!("é{}", "i".repeat(rest - 2));
+    let accent = format!("é{}", "v".repeat(rest - 4002));
     yes(
         &mut f,
         &["add"],
-        with(added("u-two"), json!({"interface": accent})),
+        with(
+            with(added("u-two"), fill(rest)),
+            json!({"invariants": accent}),
+        ),
     );
     // `use`, `invariants` and a check's text count.
     let longer_use = format!("{USE}.");
     let checks = json!([{"check": "test -f list.txt;", "kind": "fails_on_base"}]);
     for (k, v) in [
         ("use", json!(longer_use)),
-        ("invariants", json!("v")),
+        ("invariants", json!("v".repeat(rest - 4000 + 1))),
         ("acceptance", checks),
     ] {
         let e = no(&mut f, &["add"], req("u-three", json!({k: v})));
@@ -1332,7 +1365,8 @@ fn page_over_budget_refuses_add_and_amend_past_each_limit() {
     );
     let all = with(
         added("u-six"),
-        json!({"interface": "i".repeat(6000), "acceptance": many(7), "estimate_lines": 601}),
+        json!({"interface": "i".repeat(4000), "invariants": "v".repeat(3000), "acceptance": many(7),
+            "estimate_lines": 601}),
     );
     let names: Vec<_> = passed(&no(&mut f, &["add"], all))
         .as_array()
@@ -1349,11 +1383,7 @@ fn page_over_budget_refuses_add_and_amend_past_each_limit() {
     let stored = f.unit("u-seven").clone();
     let amend =
         |rid: &str, members: Value| with(with(writer(rid), json!({"unit": "u-seven"})), members);
-    let e = no(
-        &mut f,
-        &["amend"],
-        amend("m1", json!({"interface": "i".repeat(rest + 1)})),
-    );
+    let e = no(&mut f, &["amend"], amend("m1", fill(rest + 1)));
     assert_eq!(passed(&e), bytes("contract_bytes", 6001));
     let e = no(
         &mut f,

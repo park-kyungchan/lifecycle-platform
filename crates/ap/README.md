@@ -186,7 +186,7 @@ A look that the Lead starts (`ap unit review` with `unit`, the claim `lead`) of 
 
 ## The page writer
 
-`ap unit write <key> [--store <path>]`: `specs/ap/unit-write.md`. Set `writer.runtime` to `agy` to run the writer on its configured AGY account. Its loop never gives `again`: a look refused `already_reviewed` is taken as the verdict of the review it names (`accept` ends the call, `repair` goes back with that review's report); a report goes back as its path, an empty line and its text (the path alone when the text cannot be given); and a report with a line `blocking <kind>:` whose finding has `decision needed:` ends the call `repair` with no further launch, for the Lead to decide (R14).
+`ap unit write <key> [--store <path>]`: `specs/ap/unit-write.md`. Unrequired: the Lead writes pages with `add` and `amend` (`interface` at most 4,000 bytes, what a caller observes), a unit with a repository needs no page look before `ready`, and the policy's `work.pages` 0 starts no writer; the verb stays callable until it is removed. Set `writer.runtime` to `agy` to run the writer on its configured AGY account. Its loop never gives `again`: a look refused `already_reviewed` is taken as the verdict of the review it names (`accept` ends the call, `repair` goes back with that review's report); a report goes back as its path, an empty line and its text (the path alone when the text cannot be given); and a report with a line `blocking <kind>:` whose finding has `decision needed:` ends the call `repair` with no further launch, for the Lead to decide (R14).
 
 ## One case
 
