@@ -630,6 +630,17 @@ fn envelope(
     )
 }
 
+/// The bytes of the line [`render`] prints for an `ok` enveloped answer, its
+/// newline included (`specs/ont/read-sql.md` R41 measures describe by it).
+pub(crate) fn enveloped_bytes(
+    pins: &std::collections::BTreeMap<String, ont_core::schema::SchemaPin>,
+    revision: u64,
+    result: Value,
+    now: u64,
+) -> usize {
+    envelope(pins, revision, result, now, "ok", 0).stdout.len()
+}
+
 pub(crate) fn render(result: Result<Answer, Failure>, now: u64) -> Outcome {
     match result {
         Ok(Answer::Plain(value)) => Outcome::line(&value, 0),

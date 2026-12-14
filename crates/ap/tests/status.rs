@@ -63,6 +63,8 @@ struct F {
     cwd: Option<String>,
     /// Pre-canned `ont fn <name>` answers keyed by function name.
     fns: BTreeMap<String, Value>,
+    /// Entries to a page of a scoped `ont describe` (`{}` answers the index).
+    describe_page: usize,
 }
 impl F {
     fn empty() -> Self {
@@ -84,6 +86,7 @@ impl F {
             log_loops: false,
             cwd: None,
             fns: BTreeMap::new(),
+            describe_page: usize::MAX,
         }
     }
     fn put(&mut self, kind: &str, key: &str, fields: Value) {
@@ -235,7 +238,59 @@ impl F {
             "skipped": 0, "withheld": withheld}),
         )
     }
-    fn describe(&self) -> Answer {
+    /// `ont describe` as the engine bounds it (`engine/specs/ont/read-sql.md` R40, R41): `{}` is the
+    /// index of the one domain `work`; `{"domain": "work"}` its whole entries, `describe_page` to a
+    /// page, by kind in page order, with a continuation of the next position.
+    fn describe(&self, b: &Value) -> Answer {
+        const LISTS: [&str; 7] = [
+            "object_types",
+            "interfaces",
+            "link_types",
+            "action_types",
+            "functions",
+            "sources",
+            "views",
+        ];
+        let whole = self.whole();
+        if b.get("domain").is_none() {
+            assert_eq!(b, &json!({}), "only the index is read without a domain");
+            let mut index = json!({"form": "index", "domains": [{"domain": "work", "whole_bytes": 1}],
+                "continuation": null});
+            for list in LISTS {
+                index[list] = whole[list]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|e| json!({"domain": "work", "name": e["name"]}))
+                    .collect();
+            }
+            return self.ok(index);
+        }
+        assert_eq!(b["domain"], "work");
+        let flat: Vec<(&str, &Value)> = LISTS
+            .iter()
+            .flat_map(|l| {
+                whole[*l]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(move |e| (*l, e))
+            })
+            .collect();
+        let from: usize = b["continuation"].as_str().map_or(0, |c| c.parse().unwrap());
+        let to = from.saturating_add(self.describe_page).min(flat.len());
+        let mut page = json!({"form": "entries", "domains": [{"domain": "work"}],
+            "continuation": (to < flat.len()).then(|| to.to_string())});
+        for list in LISTS {
+            page[list] = json!([]);
+        }
+        for (list, entry) in &flat[from..to] {
+            page[*list].as_array_mut().unwrap().push((*entry).clone());
+        }
+        self.ok(page)
+    }
+    /// The whole describe answer of the schema, as the engine lists it before the bound.
+    fn whole(&self) -> Value {
         let map = |kind: &str| -> Vec<Value> {
             let all = self.schema[kind].as_object().unwrap().iter();
             all.map(|(name, v)| {
@@ -266,10 +321,8 @@ impl F {
             .into_iter()
             .map(|v| json!({"name": v["name"], "args": v["args"], "object_type": v["object_type"]}))
             .collect();
-        self.ok(
-            json!({"object_types": types, "action_types": actions, "link_types": map("link_types"),
-            "views": views, "functions": [], "sources": [], "domains": []}),
-        )
+        json!({"object_types": types, "action_types": actions, "link_types": map("link_types"),
+            "views": views, "functions": [], "sources": [], "domains": []})
     }
     fn aggregate(&self, b: &Value) -> Answer {
         let (kind, property) = (
@@ -324,7 +377,7 @@ impl System for F {
             "get" => self.get(input),
             "search" => self.search(input),
             "render" => self.render(input),
-            "describe" => self.describe(),
+            "describe" => self.describe(input),
             "aggregate" => self.aggregate(input),
             "log" => self.log(input),
             "fn" => {
@@ -2126,8 +2179,9 @@ fn r21_the_text_of_a_word_is_one_line_per_match_and_never_the_whole_description(
     );
     assert!(lines[1].starts_with("property ") && lines[1].contains(".unit: "));
     assert_eq!(lines[12], format!("(+{} more)", v["more"]));
+    // The index, then the one domain's single page.
     let described = f.calls.iter().filter(|c| c.0[0] == "describe").count();
-    assert_eq!(described, 1);
+    assert_eq!(described, 2);
     assert!(text.len() < 5_000 && v.to_string().len() < 5_000);
     let v = run(&mut f, &term("urgent"));
     assert!(
@@ -2148,6 +2202,55 @@ fn r21_the_text_of_a_word_is_one_line_per_match_and_never_the_whole_description(
         text_of(&term("units_live"), &v),
         "view units_live: unit (no arguments)\n"
     );
+}
+
+// spec: specs/ap/status.md#R19
+#[test]
+fn term_reads_describe_through_its_pages() {
+    // The whole answer in one page, and in pages of three entries: the same matches and text.
+    let mut f = fixture();
+    let words = [
+        "unit",
+        "urgent",
+        "finding",
+        "reviews_of_unit",
+        "finding_severity",
+    ];
+    let whole: Vec<Value> = words.iter().map(|w| run(&mut f, &term(w))).collect();
+    f.describe_page = 3;
+    for (word, before) in words.iter().zip(&whole) {
+        let v = run(&mut f, &term(word));
+        assert_eq!(&v, before, "{word}");
+        assert!(!v["matches"].as_array().unwrap().is_empty(), "{word}");
+        let described: Vec<&Value> = (f.calls.iter())
+            .filter(|c| c.0[0] == "describe")
+            .map(|c| &c.1)
+            .collect();
+        assert_eq!(described[0], &json!({}), "the index first");
+        assert!(described.len() > 10, "{}", described.len());
+        assert_eq!(described[1], &json!({"domain": "work"}));
+        for (n, body) in described.iter().enumerate().skip(2) {
+            assert_eq!(body["domain"], "work");
+            assert_eq!(body["continuation"], json!(((n - 1) * 3).to_string()));
+        }
+    }
+    // An engine whose `{}` is no index is read whole, once.
+    let mut f = fixture();
+    let whole = f.whole();
+    let read = ap::store::describe(&mut OldEngine(&mut f, whole.clone()), None).unwrap();
+    assert_eq!(read, whole);
+    assert_eq!(f.calls.len(), 1);
+}
+
+/// An engine before the bound: `describe` answers the whole schema to `{}`.
+struct OldEngine<'a>(&'a mut F, Value);
+impl System for OldEngine<'_> {
+    fn call(&mut self, _: &str, args: &[String], input: &Value, _ms: u64) -> Answer {
+        assert_eq!(args.last().map(String::as_str), Some("describe"));
+        assert_eq!(input, &json!({}));
+        self.0.calls.push((args.to_vec(), input.clone()));
+        self.0.ok(self.1.clone())
+    }
 }
 
 // spec: specs/ap/status.md#R22

@@ -1547,3 +1547,106 @@ fn action_tools_offer_domain() {
         );
     }
 }
+
+#[test]
+fn ont_describe_is_never_response_too_large() {
+    // spec: specs/ont/mcp.md#R14
+    // spec: specs/ont/read-sql.md#R41
+    let t = Temp::new();
+    let mut s = schema(&t);
+    s["object_types"]["note"] = json!({"owner":"ontology","primary_key":{"from":"$action_id"},
+        "properties":{"title":{"type":"string","required":false}}});
+    let mut granted = vec![];
+    let mut add = |name: &str, count: usize| {
+        let mut parameters = serde_json::Map::new();
+        for j in 0..count {
+            parameters.insert(
+                format!("p{j:03}"),
+                json!({"type":"string","required":false,"description":"z".repeat(300)}),
+            );
+        }
+        parameters.insert("title".into(), json!({"type":"string","required":true}));
+        s["action_types"][name] = json!({"description":"x".repeat(300),"parameters":parameters,
+            "rules":[{"create_object":"note","set":{"title":"$title"}}]});
+        granted.push(name.to_string());
+    };
+    for i in 0..200 {
+        add(&format!("note_{i:03}"), 5);
+    }
+    // One action whose entry alone passes every bound.
+    add("huge", 800);
+    s["grants"][0]["read"] = json!(["task", "note"]);
+    s["grants"][0]["actions"] = json!(granted);
+    let dir = t.0.join("big");
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = dir.display().to_string();
+    let file = t.0.join("big.json");
+    std::fs::write(&file, serde_json::to_vec(&s).unwrap()).unwrap();
+    let (code, out, _) = sub(&store, &["schema", "install", file.to_str().unwrap()], b"");
+    assert_eq!(code, 0, "{out}");
+    let mut server = ont::mcp::Server::new(action_config(&store, "describe"), &ont::cli::execute);
+    let mut call = |arguments: &Value| -> Value {
+        let response = server
+            .handle_line(
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                    "params":{"name":"ont_describe","arguments":arguments}})
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap();
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.len() < ont::describe::MAX_ANSWER_BYTES,
+            "{}",
+            text.len()
+        );
+        let body: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(body["status"], "ok", "{arguments}: {body}");
+        assert_eq!(response["result"]["isError"], false);
+        body
+    };
+    // The whole answer passes the MCP bound (the base refused `{}` with
+    // `response_too_large`); the index does not.
+    let index = call(&json!({}));
+    assert_eq!(index["result"]["form"], "index");
+    let max = ont::mcp::MAX_RESPONSE as u64;
+    assert!(index["result"]["whole_bytes"].as_u64().unwrap() > max);
+    assert!(
+        index["result"]["domains"][0]["whole_bytes"]
+            .as_u64()
+            .unwrap()
+            > max
+    );
+    assert_eq!(
+        index["result"]["action_types"].as_array().unwrap().len(),
+        201
+    );
+    for request in [
+        json!({"domain":"work"}),
+        json!({"names":true}),
+        json!({"about":"note"}),
+        json!({"object_type":"note"}),
+        json!({"action_type":"huge"}),
+        json!({"action_type":"note_007"}),
+        json!({"function":"absent"}),
+        json!({"view":"absent"}),
+    ] {
+        let (mut next, mut seen, mut answers) = (request.clone(), 0, 0);
+        loop {
+            let page = call(&next);
+            answers += 1;
+            seen += page["result"]["action_types"]
+                .as_array()
+                .map_or(0, Vec::len);
+            match page["result"]["continuation"].as_str() {
+                Some(c) => next["continuation"] = json!(c),
+                None => break,
+            }
+            assert!(answers < 100, "{request}");
+        }
+        if request.get("domain").is_some() || request.get("about").is_some() {
+            assert!(answers > 1, "{request}");
+            assert_eq!(seen, 201, "{request}");
+        }
+    }
+}

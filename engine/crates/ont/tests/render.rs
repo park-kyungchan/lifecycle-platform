@@ -1468,8 +1468,18 @@ fn describe_discovers_readable_views_and_arguments_on_cli_and_mcp() {
         {"domain":"board","name":"items","args":[],"object_type":"item"},
         {"domain":"board","name":"named_items","args":["title"],"object_type":"item"}
     ]);
+    // `{}` is the index (read-sql.md R40): each view with its type, no args.
+    let (code, index) = t.run(&["describe"], json!({}));
+    assert_eq!(code, 0, "{index}");
+    assert_eq!(
+        index["result"]["views"],
+        json!([
+            {"domain":"board","name":"items","object_type":"item"},
+            {"domain":"board","name":"named_items","object_type":"item"}
+        ])
+    );
     for input in [
-        json!({}),
+        json!({"about":"item"}),
         json!({"domain":"board"}),
         json!({"object_type":"item"}),
     ] {
@@ -1505,12 +1515,9 @@ fn describe_discovers_readable_views_and_arguments_on_cli_and_mcp() {
         describe["fields"],
         "op?: describe|null; domain?: string|null; object_type?: string|null"
     );
-    assert!(
-        describe["notes"]
-            .as_str()
-            .unwrap()
-            .contains("lists views and args")
-    );
+    assert!(describe["notes"].as_str().unwrap().contains(
+        "{} is an index; domain or one scope (object_type, about?, action_type?, function?, view?"
+    ));
 }
 
 // Documents: one generated block over several document blocks.
@@ -1632,7 +1639,7 @@ fn document_over_two_types_renders_the_same_bytes_twice() {
             "markdown":"<!-- ont:render named_items title=last schema=board@1 -->\n| Key | Title | Rank |\n| --- | --- | --- |\n| z | last | 10 |\n<!-- /ont:render -->"})
     );
     // describe lists the table views and not the document.
-    let (code, answer) = t.run(&["describe"], json!({}));
+    let (code, answer) = t.run(&["describe"], json!({"domain":"board"}));
     assert_eq!(code, 0, "{answer}");
     assert_eq!(
         answer["result"]["views"],
