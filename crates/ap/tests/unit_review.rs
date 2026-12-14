@@ -5053,16 +5053,46 @@ fn r34_hard_three_round_review_cap_for_pages_and_plans_with_again_override() {
             .contains("## Again\n\nLead approved extra round after architecture pivot\n")
     );
 
-    // 2. Plan reviews (intent subject): 3 closed reviews allowed, 4th refused `review_round_cap`
-    // (field `intent`), overridden with `--again <reason>`.
+    // 2. Plan looks (intent subject): accepts do not count; 3 closed repairs since the newest accept refuse a
+    // new look `review_round_cap` (field `intent`), and `again` passes only by naming a request of the user
+    // said after the newest repair (a changed digest alone does not).
     let mut pf = F::new();
     plan_fixture(&mut pf);
     let me = ["--intent", "widgets", "--session", "lead-1"];
     for _ in 0..3 {
         let v = keyed_ok(&mut pf, &me);
-        assert_eq!(v["kind"], "plan");
+        assert_eq!(
+            (&v["kind"], &v["verdict"]),
+            (&json!("plan"), &json!("accept"))
+        );
         pf.tick(5);
     }
+    let plan_review = |pf: &mut F, key: &str, verdict: &str, closed: &str| {
+        pf.put(
+            "review",
+            key,
+            json!({"kind": "plan", "intent": oid("intent", "widgets"), "status": "closed",
+                "verdict": verdict, "head": "1".repeat(64), "started_at": closed, "closed_at": closed}),
+        );
+    };
+    for (n, at) in [
+        "2030-01-01T01:00:00Z",
+        "2030-01-01T02:00:00Z",
+        "2030-01-01T03:00:00Z",
+    ]
+    .iter()
+    .enumerate()
+    {
+        plan_review(&mut pf, &format!("plan-repair-{n}"), "repair", at);
+    }
+    // A revoked look keeps its verdict and still counts.
+    pf.put(
+        "review",
+        "plan-repair-0",
+        json!({"kind": "plan", "intent": oid("intent", "widgets"), "status": "revoked",
+            "verdict": "repair", "head": "1".repeat(64), "started_at": "2030-01-01T01:00:00Z",
+            "closed_at": "2030-01-01T01:00:00Z"}),
+    );
     let before = spent(&pf);
     let e = keyed(&mut pf, &me).unwrap_err();
     assert_eq!(
@@ -5071,24 +5101,69 @@ fn r34_hard_three_round_review_cap_for_pages_and_plans_with_again_override() {
             ("review_round_cap".into(), "intent".into()),
             None,
             &Some("widgets".to_owned()),
-            &json!({"closed": 3, "limit": 3})
+            &json!({"repairs": 3, "limit": 3, "newest": "2030-01-01T03:00:00Z"})
         )
     );
     assert_eq!(spent(&pf), before);
-    let p4 = keyed_ok(
-        &mut pf,
-        &[
-            "--intent",
-            "widgets",
-            "--session",
-            "lead-1",
-            "--again",
-            "Design updated after feedback",
-        ],
+    // A reason that names no word of the user said after the newest repair is refused `again`.
+    let word = |said: &str, route: Value| {
+        let mut w = json!({"words": "Look at the plan once more.", "kind": "order", "status": "current",
+            "said_at": said});
+        w.as_object_mut()
+            .unwrap()
+            .extend(route.as_object().unwrap().clone());
+        w
+    };
+    let routed = json!({"route": "intent", "intent": oid("intent", "widgets")});
+    pf.put(
+        "request",
+        "rq-old",
+        word("2030-01-01T02:30:00Z", routed.clone()),
     );
+    pf.put(
+        "request",
+        "rq-elsewhere",
+        word(
+            "2030-01-01T04:00:00Z",
+            json!({"route": "subject", "subject": oid("intent", "other")}),
+        ),
+    );
+    pf.put(
+        "request",
+        "rq-new",
+        word(
+            "2030-01-01T04:00:00Z",
+            json!({"route": "subject", "subject": oid("intent", "widgets")}),
+        ),
+    );
+    for (key, why) in [
+        ("rq-old", "said_before_the_newest_repair"),
+        ("rq-elsewhere", "not_routed_here"),
+    ] {
+        let again = [&me[..], &["--again", key]].concat();
+        let e = keyed(&mut pf, &again).unwrap_err();
+        assert_eq!(code(&e), ("review_round_cap".into(), "again".into()));
+        assert_eq!(e.detail["again"], why, "{key}");
+        assert_eq!(spent(&pf), before);
+    }
+    let again = [
+        &me[..],
+        &["--again", "rq-new: the user asked for one more look"],
+    ]
+    .concat();
+    let p4 = keyed_ok(&mut pf, &again);
     assert_eq!(p4["kind"], "plan");
-    assert_eq!(p4["verdict"], "accept");
-    assert!(prompt_of(&pf, &p4).contains("## Again\n\nDesign updated after feedback\n"));
+    assert!(prompt_of(&pf, &p4).contains("## Again\n\nrq-new: the user asked for one more look\n"));
+    // A newer accepting look starts the count again: no cap without `again`.
+    pf.tick(5);
+    plan_review(
+        &mut pf,
+        "plan-accept-late",
+        "accept",
+        "2031-01-01T00:00:00Z",
+    );
+    let v = keyed_ok(&mut pf, &me);
+    assert_eq!(v["kind"], "plan");
 }
 
 // spec: specs/ap/unit-review.md#R35

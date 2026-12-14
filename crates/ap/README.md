@@ -96,6 +96,10 @@ and `prompt_sha256`. Optional integer `attempt` (2 to 99) appends a newline and
 that number to the digest input; omit it for the first attempt. A repeated request
 reads the review and returns `outcome: already_applied` only while it is running.
 A closed review is refused with `review_already_closed`; retry with a new `attempt`.
+A pull request without a unit that has 3 packet reviews with the verdict `repair` (revoked ones count) takes a new
+review only when `again` names a current order, decision or answer of the user said after the newest of them (routed
+to the request's `intent` when it has one), else `review_round_cap`, before GitHub is read (`specs/ap/review.md` R7).
+A plan look has the same cap on the repairs since the intent's newest accepting plan look (`specs/ap/unit-review.md` R34).
 It does not launch a reviewer. On `work@33`, `start` writes `family` from `model` (omitting `runtime`, which the request does not carry), and a unit-less carry copies the prior review's optional `runtime` and `family` (`specs/ap/review.md` R5). When `carry_forward: true` or `carry_from` is supplied
 with `repository`, `pull_request`, `head` and optional `worktree` and `base` (`specs/ap/review.md`
 R1 to R4), `start` resolves the base exclusively from `refs/remotes/origin/<baseRefName>` (refusing
