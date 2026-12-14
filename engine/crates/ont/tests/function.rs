@@ -328,8 +328,16 @@ fn describe_lists_each_function_with_its_signature_and_not_its_program() {
             ),
         ],
     );
-    let (code, out) = sub(&store, &["describe"], b"");
+    // The whole entry is read by scope; `{}` is the index (read-sql.md R40).
+    let (code, out) = sub(&store, &["describe"], br#"{"function":"echo"}"#);
     assert_eq!(code, 0, "{out}");
+    let (_, hidden) = sub(&store, &["describe"], br#"{"function":"secret"}"#);
+    assert_eq!(hidden["result"]["functions"], json!([]), "{hidden}");
+    let (_, index) = sub(&store, &["describe"], b"");
+    assert_eq!(
+        index["result"]["functions"],
+        json!([{"domain":"demo","name":"echo","description":"A synthetic function."}])
+    );
     assert_eq!(
         out["result"]["functions"],
         json!([{

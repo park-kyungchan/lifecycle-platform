@@ -172,6 +172,27 @@ class Replay(unittest.TestCase):
         self.assertEqual(out["keys"], {"record_key": {"key_equal": 3, "key_missing": 1, "key_differs": 1},
                                        "previous_record_key": {"key_equal": 3, "key_missing": 1, "key_differs": 1}})
 
+    def test_describe_is_read_by_scope_through_its_pages(self):
+        L = Lines()
+        self.make(L, 1)
+        self.write(L)
+        plain = self.ok()
+        # The engine's own answer, its describe requests logged: the scope lesson_record, not the index.
+        log = self.tmp / "describe.log"
+        logged = self.fake_ont(f'case "$*" in *describe*) tee -a {log} | {ONT} "$@";; *) exec {ONT} "$@";; esac')
+        self.assertEqual(self.ok(ont=logged), plain)
+        self.assertEqual(log.read_text(), json.dumps({"object_type": "lesson_record"}))
+        # A first page without the type and a continuation: the next page is read with it.
+        log.unlink()
+        paged = self.fake_ont(
+            'case "$*" in *describe*) body=$(cat); printf "%s\\n" "$body" >> ' + str(log) + '; case "$body" in '
+            '*continuation*) printf "%s" "$body" | sed \'s/, "continuation": "c1"//\' | ' + ONT + ' "$@";; '
+            '*) echo \'{"status":"ok","result":{"object_types":[],"continuation":"c1"}}\';; esac;; '
+            '*) exec ' + ONT + ' "$@";; esac')
+        self.assertEqual(self.ok(ont=paged), plain)
+        self.assertEqual(log.read_text().splitlines(), [json.dumps({"object_type": "lesson_record"}),
+                                                        json.dumps({"object_type": "lesson_record", "continuation": "c1"})])
+
     def test_cut_marker_is_a_parameter(self):
         L = Lines()
         self.make(L, 1, store={"progress": "cut~~", "cut_fields": 2}, rec={"progress": "cut more"})

@@ -465,8 +465,8 @@ fn describe_lists_sql_functions_with_kind_and_returns() {
     install_sql(&t, &schema);
     install_present(&t, &schema);
     for (code, body) in [
-        present(&t, &["describe"], b"{}"),
-        sql(&t, &["describe"], b"{}"),
+        present(&t, &["describe"], br#"{"domain":"desk"}"#),
+        sql(&t, &["describe"], br#"{"domain":"desk"}"#),
     ] {
         assert_eq!(code, 0, "{body}");
         let functions = body["result"]["functions"].as_array().unwrap();
@@ -1125,8 +1125,9 @@ fn present_core_function_calls_are_unchanged() {
     // A program entry reads and writes back as before, with no kind.
     let def = FunctionDef::from_value(&entry(&echo));
     assert_eq!(def.to_value(), entry(&echo));
-    // `ont describe` of the present core lists it as before.
-    let (code, described) = present(&t, &["describe"], b"{}");
+    // `ont describe` of the present core lists it as before (the whole
+    // entry by its domain; `{}` is the index, read-sql.md R40).
+    let (code, described) = present(&t, &["describe"], br#"{"domain":"desk"}"#);
     assert_eq!(code, 0, "{described}");
     let listed = described["result"]["functions"]
         .as_array()

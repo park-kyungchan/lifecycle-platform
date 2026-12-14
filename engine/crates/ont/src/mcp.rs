@@ -163,8 +163,8 @@ fn tools() -> Vec<Tool> {
         Tool {
             op: ToolOp::Read(Op::Describe),
             spec: json!({"name":"ont_describe",
-         "description":"Call first: object types and properties, links, actions, views, functions and sources this caller may read. Includes schema pins and authorization_revision.",
-         "inputSchema":{"type":"object","properties":{"domain":s,"object_type":s}}}),
+         "description":"Call first: {} indexes what this caller may read; details by scope (domain, object_type, action_type, function, view), paged by continuation. Includes schema pins and authorization_revision.",
+         "inputSchema":{"type":"object","properties":{"domain":s,"object_type":s,"action_type":s,"function":s,"view":s,"continuation":s}}}),
         },
         Tool {
             op: ToolOp::Read(Op::Get),

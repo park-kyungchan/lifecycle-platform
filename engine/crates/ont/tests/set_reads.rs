@@ -196,7 +196,7 @@ fn around_one_two_three_hops_both_directions_dedup_and_limit() {
                 t.store().display().to_string(),
                 "describe".into(),
             ],
-            &b"{}"[..],
+            &br#"{"domain":"test"}"#[..],
             0,
             0,
         );

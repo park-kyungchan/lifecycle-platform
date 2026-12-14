@@ -100,7 +100,7 @@ Migration to **Google Cloud SQL (PostgreSQL 16+) + `pgvector`** (or AlloyDB if >
 | **Active/Total Heads** | `heads >= 50,000` | `scripts/ap-storage-check` (`SELECT COUNT(*) FROM heads`) |
 | **Database Size** | `db_size >= 500 MiB` | `scripts/ap-storage-check` (SQLite file + WAL size per DB) |
 | **Vector Corpus Size** | `vector_chunks >= 150,000` | `scripts/ap-storage-check` (`SELECT COUNT(*) FROM chunks` in `corpus-vectors.sqlite`) |
-| **Describe Payload Size** | `describe_bytes >= 235,930` (90% of 262,144 MCP limit) | `scripts/ap-storage-check` (`echo '{}' \| ont --sql-store <store> describe` stdout bytes) |
+| **Describe Payload Size** | `describe_bytes >= 235,930` (90% of 262,144 MCP limit) | `scripts/ap-storage-check`: the largest domain's whole describe size, the largest `whole_bytes` of the domains in the index `echo '{}' \| ont --sql-store <store> describe` answers (`engine/specs/ont/read-sql.md` R40); every describe answer is bounded at 131,072 bytes and pages (R41), and `describe_answer_bytes` records the bytes of the `{}` answer itself |
 | **Write Contention** | `store_busy >= 5 / week` | `ont serve` / `action_log` refusal telemetry |
 | **Deployment Topology** | `multi_host_active_write = true` | Architectural requirement (active-active writers on >=2 hosts) |
 
