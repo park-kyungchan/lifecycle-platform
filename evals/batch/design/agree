@@ -1,0 +1,87 @@
+#!/usr/bin/env -S python3 -I -B
+"""The agreement of the models on the construct of each design brief, from the outputs of `score`.
+
+  agree <score output>...
+
+Each file holds the JSON line `score` printed for one model. Per brief: the share of all samples of all models whose
+construct is the most frequent one; the list of briefs under 0.75. Prints one JSON line; writes nothing. Every
+refusal is {"status":"<code>"} with exit 2. Contract: evals/batch/design/README.md.
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+BAR = 0.75
+
+
+def load(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+L = load("batch_lib", os.path.join(HERE, "..", "lib.py"))
+E = load("evals_common", os.path.join(HERE, "..", "evals", "common.py"))
+E.L = L
+D = load("design_common", os.path.join(HERE, "common.py"))
+D.L, D.E = L, E
+
+
+def whole(v):
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+
+def read_score(path):
+    """The score output of one model: the last line of the file that is not empty, in the form `score` prints."""
+    try:
+        with open(path, "rb") as f:
+            lines = [x for x in f.read().decode("utf-8").splitlines() if x.strip()]
+        v = json.loads(lines[-1])
+    except (OSError, ValueError, IndexError):
+        raise L.Refuse("score_unreadable")
+    ok = isinstance(v, dict) and v.get("status") == "ok" and isinstance(v.get("model"), str) \
+        and isinstance(v.get("briefs"), list)
+    for b in v.get("briefs", []) if ok else []:
+        ok = ok and isinstance(b, dict) and isinstance(b.get("id"), str) and whole(b.get("samples")) \
+            and isinstance(b.get("constructs"), dict) and all(
+                (k == "null" or k in D.CONSTRUCTS) and whole(n) for k, n in b["constructs"].items()) \
+            and sum(b["constructs"].values()) == b["samples"]
+    if not ok:
+        raise L.Refuse("score_unreadable")
+    return v
+
+
+def run(argv):
+    if not argv or any(not p or p.startswith("-") for p in argv):
+        raise L.Refuse("usage")
+    paths = E.paths(*argv)
+    scores = [read_score(p) for p in paths]
+    models = [s["model"] for s in scores]
+    if len(set(models)) != len(models):
+        raise L.Refuse("usage")
+    totals = {}
+    for s in scores:
+        for b in s["briefs"]:
+            t = totals.setdefault(b["id"], {"samples": 0, "constructs": {}})
+            t["samples"] += b["samples"]
+            for k, n in b["constructs"].items():
+                t["constructs"][k] = t["constructs"].get(k, 0) + n
+    rows, under = [], []
+    for cid in sorted(totals):
+        t = totals[cid]
+        named = sorted(((-n, k) for k, n in t["constructs"].items() if k != "null" and n > 0))
+        top = named[0][1] if named else None
+        share = round(-named[0][0] / t["samples"], 4) if named and t["samples"] else 0.0
+        rows.append({"id": cid, "samples": t["samples"], "construct": top, "agreement": share,
+                     "constructs": dict(sorted(t["constructs"].items()))})
+        if share < BAR:
+            under.append(cid)
+    return {"status": "ok", "models": sorted(models), "briefs": rows, "under": under}, 0
+
+
+if __name__ == "__main__":
+    sys.exit(L.main(run))
