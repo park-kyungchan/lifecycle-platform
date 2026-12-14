@@ -344,7 +344,12 @@ fn every_service_names_its_role() {
             .collect();
         if matches!(
             service,
-            "ont-backup" | "ont-serve" | "ap-disk-series" | "ap-load-series" | "ap-pg" | "ap-pg-dump"
+            "ont-backup"
+                | "ont-serve"
+                | "ap-disk-series"
+                | "ap-load-series"
+                | "ap-pg"
+                | "ap-pg-dump"
         ) {
             assert!(lines.is_empty(), "{service}");
             continue;
