@@ -11209,12 +11209,22 @@ esac
 "#;
 const PC_CLAUDE: &str = r#"#!/bin/bash
 here=$(dirname "$(readlink -f "$0")")
-# The account's own refresh (`claude auth status`), answered before the count of looks: it prints an
-# invented name, and with `refresh-ms` it writes an invented sign-in ending that many ms from now.
+# `claude auth status`, as the installed CLI answers it: it prints an invented name and leaves a token
+# past its end as it was (run.md R85), so a side that relied on it alone would stay signed out.
 if [ "${1-}" = auth ]; then
   printf 'CLAUDE_CONFIG_DIR=%s %s\n' "${CLAUDE_CONFIG_DIR-}" "$*" >> "$here/auth.log"
   echo 'example-user@example.invalid'; echo 'example-user@example.invalid' >&2
-  [ ! -e @T@/ts/slow-auth ] || sleep 40
+  exit 0
+fi
+# The account's own renewal (R85), one print call of the small model, answered before the count of
+# looks: it prints an invented answer and name, saves a session for its directory under the
+# configuration directory, and with `refresh-ms` writes an invented sign-in ending that many ms from now.
+if [ "${1-}" = --print ] && [ "${2-}" = --model ] && [ "${3-}" = haiku ]; then
+  printf 'CLAUDE_CONFIG_DIR=%s PWD=%s %s\n' "${CLAUDE_CONFIG_DIR-}" "$PWD" "$*" >> "$here/renew.log"
+  echo 'ok example-user@example.invalid'; echo 'example-user@example.invalid' >&2
+  saved="$CLAUDE_CONFIG_DIR/projects/$(printf '%s' "$PWD" | tr -c 'A-Za-z0-9' '-')"
+  mkdir -p -- "$saved" && echo '{}' > "$saved/example.jsonl"; echo '{}' > "$PWD/left"
+  [ ! -e @T@/ts/slow-renew ] || sleep 40
   if [ -e "$here/refresh-ms" ]; then
     now=$(date +%s%3N)
     printf '{"claudeAiOauth":{"accessToken":"example-access-refreshed","refreshToken":"example-refresh-refreshed","expiresAt":%s,"refreshTokenExpiresAt":%s}}' \
@@ -11328,10 +11338,11 @@ printf '{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_toke
 "#;
 /// Programs of the system that the PC's side needs, linked into `pcsys`: the stage account's `PATH`
 /// holds these and the stand-ins, so a program the test removes is missing there.
-const PC_TOOLS: [&str; 35] = [
+const PC_TOOLS: [&str; 36] = [
     "bash", "sh", "git", "tar", "od", "tr", "find", "timeout", "nice", "cat", "mkdir", "cp",
     "chmod", "touch", "rm", "date", "sleep", "seq", "head", "readlink", "mv", "dirname", "id",
     "env", "ls", "grep", "wc", "sort", "uname", "rmdir", "basename", "tail", "true", "tee", "stat",
+    "mktemp",
 ];
 fn on_path(name: &str) -> String {
     let path = std::env::var("PATH").unwrap_or_default();
@@ -12869,9 +12880,42 @@ fn pc_r59_the_sides_view_is_an_allow_list_and_the_proxy_comes_before_the_cli() {
     );
 }
 
-/// What the stand-in `claude auth status` logged on the PC, one line per call.
+/// What the stand-in renewal (R85) logged on the PC, one line per call.
 fn auth_log(f: &Fake) -> String {
-    std::fs::read_to_string(f.t.join("pcbin/auth.log")).unwrap_or_default()
+    std::fs::read_to_string(f.t.join("pcbin/renew.log")).unwrap_or_default()
+}
+/// The words of the renewal (R85) after the CLI's name.
+const RENEWAL: &str = "--print --model haiku --strict-mcp-config --disable-slash-commands ok";
+/// Each logged renewal ran with the account's configuration directory, in a scratch directory under
+/// it that is gone with the session the CLI saved for it, and `claude auth status` was never called.
+fn renewed_in_scratch(f: &Fake) {
+    let cfg = format!("{}/.claude", f.p("pchome"));
+    let log = auth_log(f);
+    assert!(!log.is_empty(), "no renewal");
+    for line in log.lines() {
+        let (head, words) = line.split_once(" --").unwrap();
+        assert_eq!(format!("--{words}"), RENEWAL, "{line}");
+        let pwd = head
+            .strip_prefix(&format!("CLAUDE_CONFIG_DIR={cfg} PWD="))
+            .unwrap_or_else(|| panic!("{line}"));
+        let scratch = pwd
+            .strip_prefix(&format!("{cfg}/ap-renew."))
+            .unwrap_or_else(|| panic!("{line}"));
+        assert!(!scratch.contains('/'), "{line}");
+        assert!(!Path::new(pwd).exists(), "{line}");
+        let saved: String = pwd
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        assert!(
+            !Path::new(&format!("{cfg}/projects/{saved}")).exists(),
+            "{line}"
+        );
+    }
+    assert!(
+        !f.t.join("pcbin/auth.log").exists(),
+        "`claude auth status` was called"
+    );
 }
 /// What the probe printed.
 fn probe_out(f: &Fake) -> String {
@@ -12901,7 +12945,7 @@ fn placed_here(f: &mut Fake, out: &str, reason: &str) -> Value {
     assert!(f.here_ran() && f.ts_launches().is_empty(), "{reason}");
     v
 }
-/// Nothing of the sign-in and nothing `claude auth status` printed reached `<out>.err` or the PC's
+/// Nothing of the sign-in and nothing the renewal (R85) printed reached `<out>.err` or the PC's
 /// standard error.
 fn no_sign_in_on_stderr(f: &Fake, out: &str) {
     let mut texts = vec![std::fs::read_to_string(f.p(&format!("{out}.err"))).unwrap_or_default()];
@@ -12938,6 +12982,7 @@ fn pc_r58_a_missing_cc_or_one_the_view_does_not_show_keeps_the_look_here() {
 }
 
 // spec: specs/ap/run.md#R58
+// spec: specs/ap/run.md#R85
 // spec: specs/ap/run-limits.md#R15
 #[test]
 fn pc_sign_in_r58_a_token_ending_within_the_bound_is_refreshed_and_the_look_lands_on_the_pc() {
@@ -12951,14 +12996,10 @@ fn pc_sign_in_r58_a_token_ending_within_the_bound_is_refreshed_and_the_look_land
         (json!("pc"), Value::Null),
         "{v}"
     );
-    // One refresh, by the probe, with the account's configuration directory.
+    // One renewal, by the probe, with the account's configuration directory.
     let log = auth_log(&f);
     assert_eq!(log.lines().count(), 1, "{log}");
-    assert!(
-        log.starts_with(&format!("CLAUDE_CONFIG_DIR={}/.claude ", f.p("pchome")))
-            && log.trim_end().ends_with("auth status"),
-        "{log}"
-    );
+    renewed_in_scratch(&f);
     // The probe printed the refreshed end, and nothing of the sign-in or of the refresh.
     let out = probe_out(&f);
     for w in ["example-user", "example-access", "sk-ant"] {
@@ -12997,6 +13038,7 @@ fn pc_sign_in_r58_a_token_left_unrefreshed_needs_only_300_seconds() {
     let mut f = Fake::new();
     f.pc();
     pc_ok(&mut f, "x.md");
+    assert!(!f.t.join("pcbin/renew.log").exists());
     assert!(!f.t.join("pcbin/auth.log").exists());
 }
 
@@ -13007,7 +13049,7 @@ fn pc_sign_in_r58_a_slow_refresh_is_not_pc_unreachable() {
     let mut f = Fake::new();
     f.pc();
     here_answers(&f);
-    f.ts_flag("slow-auth");
+    f.ts_flag("slow-renew");
     f.credentials(200_000, 90_000_000);
     placed_here(&mut f, "x.md", "pc_signed_out");
     // The refresh was cut at its 30 seconds; the probe still read the end.
@@ -13018,6 +13060,72 @@ fn pc_sign_in_r58_a_slow_refresh_is_not_pc_unreachable() {
         .find_map(|l| l.strip_prefix("expires "))
         .unwrap();
     assert!(end.parse::<u64>().is_ok(), "{out}");
+}
+
+// spec: specs/ap/run.md#R85
+// spec: specs/ap/run.md#R58
+#[test]
+fn pc_sign_in_r85_a_token_past_its_end_that_the_renewal_makes_later_places_the_look_on_the_pc() {
+    // The end's first reading is 2,279 seconds past; the renewal makes it about 8 hours ahead.
+    let mut f = Fake::new();
+    f.pc();
+    f.credentials(-2_279_000, 90_000_000);
+    std::fs::write(f.t.join("pcbin/refresh-ms"), "28795000").unwrap();
+    let v = pc_ok(&mut f, "x.md");
+    assert_eq!(
+        (v["host"].clone(), v["host_reason"].clone()),
+        (json!("pc"), Value::Null),
+        "{v}"
+    );
+    assert_eq!(v["attempts"][0]["host"], "pc", "{v}");
+    // One renewal, by the probe; the probe's `expires` is the second reading.
+    assert_eq!(auth_log(&f).lines().count(), 1);
+    renewed_in_scratch(&f);
+    let out = probe_out(&f);
+    let end: u128 = out
+        .lines()
+        .find_map(|l| l.strip_prefix("expires "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(end > now_ms() + 28_000_000, "{out}");
+    for w in ["example-", "SECRET", "sk-ant"] {
+        assert!(!out.contains(w), "{w}: {out}");
+    }
+    no_sign_in_on_stderr(&f, "x.md");
+}
+
+// spec: specs/ap/run.md#R85
+// spec: specs/ap/run.md#R58
+#[test]
+fn pc_sign_in_r85_a_renewal_that_does_not_help_keeps_the_look_here_signed_out() {
+    // Past its end, and the renewal leaves it so: here, `pc_signed_out`, after one renewal.
+    let mut f = Fake::new();
+    f.pc();
+    here_answers(&f);
+    f.credentials(-2_279_000, 90_000_000);
+    let v = placed_here(&mut f, "x.md", "pc_signed_out");
+    assert_eq!(v["attempts"][0]["host"], "local", "{v}");
+    assert_eq!(auth_log(&f).lines().count(), 1);
+    renewed_in_scratch(&f);
+    // Renewed, but still within 300 seconds of its end: here too.
+    let mut f = Fake::new();
+    f.pc();
+    here_answers(&f);
+    f.credentials(-2_279_000, 90_000_000);
+    std::fs::write(f.t.join("pcbin/refresh-ms"), "200000").unwrap();
+    placed_here(&mut f, "x.md", "pc_signed_out");
+    assert_eq!(auth_log(&f).lines().count(), 1);
+    renewed_in_scratch(&f);
+    let out = probe_out(&f);
+    let end: u128 = out
+        .lines()
+        .find_map(|l| l.strip_prefix("expires "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(end > now_ms() && end < now_ms() + 300_000, "{out}");
+    no_sign_in_on_stderr(&f, "x.md");
 }
 
 // spec: specs/ap/run.md#R59
@@ -13061,6 +13169,7 @@ fn pc_sign_in_r59_the_look_sees_a_derived_sign_in_without_the_refresh_token() {
 }
 
 // spec: specs/ap/run.md#R59
+// spec: specs/ap/run.md#R85
 // spec: specs/ap/run-limits.md#R15
 #[test]
 fn pc_sign_in_r59_the_derived_sign_in_is_rewritten_in_place_and_refreshed_near_its_end() {
@@ -13074,11 +13183,7 @@ fn pc_sign_in_r59_the_derived_sign_in_is_rewritten_in_place_and_refreshed_near_i
     // The probe made no call (its token outlived the look's bound); the PC's side made one.
     let log = auth_log(&f);
     assert_eq!(log.lines().count(), 1, "{log}");
-    assert!(
-        log.starts_with(&format!("CLAUDE_CONFIG_DIR={}/.claude ", f.p("pchome")))
-            && log.trim_end().ends_with("auth status"),
-        "{log}"
-    );
+    renewed_in_scratch(&f);
     let copy = std::fs::read_to_string(f.t.join("pcbin/signin.copy")).unwrap();
     assert!(copy.contains("example-access-refreshed"), "{copy}");
     assert!(!copy.contains("refreshToken"), "{copy}");
