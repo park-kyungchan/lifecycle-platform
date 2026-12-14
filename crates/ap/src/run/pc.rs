@@ -709,7 +709,11 @@ pub(super) fn take_patch(
             .flatten()
     };
     if let Some(n) = head.strip_prefix("too_large ").and_then(size) {
-        return Err(if n > PATCH_MAX { "pc_patch_too_large" } else { REFUSED });
+        return Err(if n > PATCH_MAX {
+            "pc_patch_too_large"
+        } else {
+            REFUSED
+        });
     }
     let n = head.strip_prefix("patch ").and_then(size).ok_or(REFUSED)?;
     let bytes = &out[at + 1..];
@@ -764,9 +768,10 @@ pub(super) fn apply<I: System>(
             Err(REFUSED)
         };
     }
-    let dir = Ctx::own()
-        .temp_dir()
-        .join(format!("ap-patch.{}", new_session_id(s).map_err(|_| REFUSED)?));
+    let dir = Ctx::own().temp_dir().join(format!(
+        "ap-patch.{}",
+        new_session_id(s).map_err(|_| REFUSED)?
+    ));
     fs::DirBuilder::new()
         .mode(0o700)
         .create(&dir)

@@ -17079,7 +17079,12 @@ fn pc_r84_an_author_on_the_pc_brings_back_one_patch_applied_to_cwd_uncommitted()
         let (v, code) = f.run(&f.pc_author(role, "x.md")).unwrap();
         assert_eq!(code, 0, "{role} {v} {}", f.ts("stderr.3"));
         assert_eq!(
-            (&v["host"], &v["host_reason"], &v["patch_reason"], &v["state"]),
+            (
+                &v["host"],
+                &v["host_reason"],
+                &v["patch_reason"],
+                &v["state"]
+            ),
             (&json!("pc"), &Value::Null, &Value::Null, &json!("ok")),
             "{role} {v}"
         );
@@ -17220,7 +17225,12 @@ fn author_way_back(f: &mut Fake, reason: &str, want: Option<(String, String, Str
     let (v, code) = f.run(&f.pc_author("implementer", "x.md")).unwrap();
     assert_eq!(code, 0, "{reason} {v}");
     assert_eq!(
-        (&v["host"], &v["host_reason"], &v["patch_reason"], &v["patch"]),
+        (
+            &v["host"],
+            &v["host_reason"],
+            &v["patch_reason"],
+            &v["patch"]
+        ),
         (
             &json!("local"),
             &json!("pc_lost"),

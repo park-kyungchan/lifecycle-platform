@@ -4590,8 +4590,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 saved && !left.is_zero() && !author,
                 lead,
                 last["session"].as_str(),
-            )
-            {
+            ) {
                 let earlier = last["attempts"].as_array().cloned().unwrap_or_default();
                 let launch = Launch {
                     earlier: &earlier,
