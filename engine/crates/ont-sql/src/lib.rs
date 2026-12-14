@@ -233,6 +233,7 @@ impl Store {
         let path = self.domain_path(domain);
         check_file(&path)?;
         let mut connection = open_existing(&path)?;
+        fn_calls_index(&connection);
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let refreshed = refresh(&tx, domain, &self.set)?;
         let current = refreshed.as_ref().unwrap_or(&self.set);
@@ -653,6 +654,33 @@ fn fn_calls_table() -> Result<&'static str, Refusal> {
     SCHEMA
         .get(start..start + end + 2)
         .ok_or_else(Refusal::store_failure)
+}
+
+/// The `CREATE INDEX IF NOT EXISTS fn_calls_by_call` statement of
+/// [`SCHEMA`], without its `;`.
+fn fn_calls_index_statement() -> Option<&'static str> {
+    let start = SCHEMA.find("CREATE INDEX IF NOT EXISTS fn_calls_by_call ")?;
+    let end = SCHEMA.get(start..)?.find(';')?;
+    SCHEMA.get(start..start + end)
+}
+
+/// Create the index `fn_calls_by_call` of [`SCHEMA`] on a file that lacks it
+/// (`specs/ont/store-sql.md` R8): one statement in its own transaction, no
+/// `user_version` change and no row rewritten. The index only speeds the
+/// lookup of a repeated answer (`specs/ont/fn.md` R43), so a failure (a busy
+/// or read-only file) leaves the file as it was and the next open tries
+/// again.
+fn fn_calls_index(connection: &Connection) {
+    let present = connection
+        .query_row(
+            "SELECT 1 FROM sqlite_schema WHERE type='index' AND name='fn_calls_by_call'",
+            [],
+            |_| Ok(()),
+        )
+        .optional();
+    if let (Ok(None), Some(statement)) = (present, fn_calls_index_statement()) {
+        let _ = connection.execute_batch(statement);
+    }
 }
 
 /// Upgrade a file read as version 1 (`specs/ont/store-sql.md` R32): in one

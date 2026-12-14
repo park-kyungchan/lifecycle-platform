@@ -481,7 +481,12 @@ impl<'a> Write<'a> {
     /// the declared one or a digest that is not 64 lowercase hex digits is
     /// `invalid_fn_call`. The row carries the transaction's pin; an answer
     /// is kept as compact JSON (keys sorted) up to
-    /// [`MAX_LOGGED_ANSWER_BYTES`], its sha256 always.
+    /// [`MAX_LOGGED_ANSWER_BYTES`], its sha256 always. A repeated answer
+    /// (`specs/ont/fn.md` R43) keeps only its digest: when the newest
+    /// earlier answered row of the same `function` and `parameters_sha256`,
+    /// whoever called, has the same `answer_sha256`, the row's `answer` is
+    /// NULL; its text is the newest earlier row with that digest whose
+    /// `answer` is not NULL.
     pub fn log_fn_call(&mut self, call: &FnCall) -> Result<i64, Refusal> {
         let Some(def) = self.schema.functions.get(&call.function) else {
             return Err(Refusal::new("unknown_function"));
@@ -497,6 +502,10 @@ impl<'a> Write<'a> {
                 let text = json_text(v)?;
                 let digest = sha256_hex(text.as_bytes());
                 let kept = (text.len() <= MAX_LOGGED_ANSWER_BYTES).then_some(text);
+                let kept = match kept {
+                    Some(text) if !self.repeats(call, &digest)? => Some(text),
+                    _ => None,
+                };
                 ("answered", None, kept, Some(digest))
             }
             Err(c) => ("refused", Some(c.as_str()), None, None),
@@ -522,6 +531,21 @@ impl<'a> Write<'a> {
             ],
         ))?;
         Ok(self.tx.last_insert_rowid())
+    }
+
+    /// Whether `digest` is the `answer_sha256` of the newest earlier answered
+    /// `fn_calls` row of the call's `function` and `parameters_sha256`, any
+    /// actor (`specs/ont/fn.md` R43); the index `fn_calls_by_call` serves it.
+    fn repeats(&self, call: &FnCall, digest: &str) -> Result<bool, Refusal> {
+        let previous: Option<Option<String>> = db(self
+            .tx
+            .query_row(
+                "SELECT answer_sha256 FROM fn_calls WHERE function=?1 AND parameters_sha256=?2 AND outcome='answered' ORDER BY seq DESC LIMIT 1",
+                params![call.function, call.parameters_sha256],
+                |r| r.get(0),
+            )
+            .optional())?;
+        Ok(previous.flatten().as_deref() == Some(digest))
     }
 }
 
