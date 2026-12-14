@@ -4,17 +4,18 @@ model gets right, the agreement of its samples on the construct and the citation
 
   score --clone <lifecycle-platform> [--rev origin/main] --answers <results file> --judged <results file>
         --model <id> [--corpus <reference-docs root>] [--samples <3..9>] [--max-tokens <1024..8000>]
-        [--judge-max-tokens <1024..8000>] [--thinking-budget <0..8192>] [--judge-thinking-budget <0..8192>]
+        [--judge-max-tokens <1024..8000>] [--thinking-level <minimal|low|medium|high>]
+        [--judge-thinking-level <minimal|low|medium|high>]
         [--record [--store <path>] [--cost-usd <x>]]
 
 Reads both result files in either line form (Message Batches or Vertex predictions), builds the answer and judge
 requests again to know the brief and sample of each key (`--judge-max-tokens` the one given to `judge`, default
-8000; `--thinking-budget` the answers' and `--judge-thinking-budget` the judge's, defaults 3072 and 1024, each read
-for a gemini-* model only, under the same bound of 8192 as `build` and `judge`), skips thought parts, reads the first line of an answer in the canonical ANSWER form, resolves
-every cited range in the corpus at the commit of ci/corpus-pin.txt, and prints one JSON line. With --record it
-applies one record_eval_run through ONT_BIN (default `ont`). Writes no file. Every refusal is {"status":"<code>"}
-with exit 2 and nothing applied; a refusal of the store is `store_failed`, exit 3. Contract:
-evals/batch/design/README.md.
+8000, read for a Claude judge only; `--thinking-level` the answers' and `--judge-thinking-level` the judge's, both
+default low, each read for a gemini-* model only), skips thought parts, reads the first line of an answer in the
+canonical ANSWER form, resolves every cited range in the corpus at the commit of ci/corpus-pin.txt, and prints one
+JSON line. With --record it applies one record_eval_run through ONT_BIN (default `ont`). Writes no file. Every
+refusal is {"status":"<code>"} with exit 2 and nothing applied; a refusal of the store is `store_failed`, exit 3.
+Contract: evals/batch/design/README.md.
 """
 import decimal
 import importlib.machinery
@@ -51,8 +52,8 @@ def parse(argv):
     p.add_argument("--samples", default="3")
     p.add_argument("--max-tokens")
     p.add_argument("--judge-max-tokens")
-    p.add_argument("--thinking-budget")
-    p.add_argument("--judge-thinking-budget")
+    p.add_argument("--thinking-level")
+    p.add_argument("--judge-thinking-level")
     p.add_argument("--record", action="store_true")
     p.add_argument("--store")
     p.add_argument("--cost-usd")
@@ -81,12 +82,12 @@ def run(argv):
     clone, answers, judged, corpus_dir, store = E.paths(a.clone, a.answers, a.judged, a.corpus, a.store)
     fam = D.family(a.model)
     judge_family = "gemini" if fam == "claude" else "claude"
-    a.max_tokens, a.thinking_budget = D.limits(a.model, a.max_tokens, a.thinking_budget, D.THINKING_BUDGET)
-    a.judge_max_tokens, a.judge_thinking_budget = D.limits(judge_family + "-x", a.judge_max_tokens,
-                                                           a.judge_thinking_budget, D.JUDGE_THINKING_BUDGET,
-                                                           D.JUDGE_MAX_TOKENS)
+    a.max_tokens, a.thinking_level = D.limits(a.model, a.max_tokens, a.thinking_level, D.THINKING_LEVEL)
+    a.judge_max_tokens, a.judge_thinking_level = D.limits(judge_family + "-x", a.judge_max_tokens,
+                                                          a.judge_thinking_level, D.JUDGE_THINKING_LEVEL,
+                                                          D.JUDGE_MAX_TOKENS)
     repo = D.Repo(clone, a.rev)
-    asked = D.answer_requests(repo, a.model, a.samples, a.max_tokens, a.thinking_budget)
+    asked = D.answer_requests(repo, a.model, a.samples, a.max_tokens, a.thinking_level)
     answer_counts, got = D.results(answers, {r[2] for r in asked})
     system = repo.text(D.JUDGE_PROMPT)
     judge_keys = {}
@@ -94,7 +95,7 @@ def run(argv):
         how, text = got.get(key, (None, None))
         if how == "read":
             judge_keys[key] = D.judge_key(repo, judge_family, case, key, text, system, a.judge_max_tokens,
-                                          a.judge_thinking_budget)
+                                          a.judge_thinking_level)
     judge_counts, verdicts = D.results(judged, set(judge_keys.values()))
     corpus = D.Corpus(corpus_dir, repo)
 
