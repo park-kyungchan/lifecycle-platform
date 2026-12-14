@@ -3,12 +3,13 @@
 sample a request of its own, in the line form of the model's family.
 
   build --clone <lifecycle-platform> [--rev origin/main] --model <claude-*|gemini-*> --samples <3..9> --out <dir>
-        [--max-tokens <1024..8000>] [--thinking-budget <0..24576>]
+        [--max-tokens <1024..8000>] [--thinking-budget <0..8192>]
 
 Reads the index, the briefs, the skill ontology-engineering and the answer prompt from Git's objects at the commit;
-writes <dir>/requests.jsonl and prints one JSON line. `--thinking-budget` (default 8192) is read for a gemini-* model
+writes <dir>/requests.jsonl and prints one JSON line. `--thinking-budget` (default 3072) is read for a gemini-* model
 only: its generationConfig is {"maxOutputTokens": max_tokens + budget, "thinkingConfig": {"thinkingBudget":
-budget}}, so thinking cannot use up the answer; a claude-* request does not change with it. Calls no model and opens
+budget}}, so thinking cannot use up the answer; the sum over 8192 (the cap of scripts/ap-batch-vertex) is usage,
+and --max-tokens not given is then min(8000, 8192 - budget). A claude-* request does not change with the budget. Calls no model and opens
 no socket; starts no program but git. Every refusal is {"status":"<code>"} with exit 2 and nothing written.
 Contract: evals/batch/design/README.md.
 """
@@ -41,21 +42,19 @@ def parse(argv):
     p.add_argument("--model", required=True)
     p.add_argument("--samples", required=True)
     p.add_argument("--out", required=True)
-    p.add_argument("--max-tokens", default="8000")
-    p.add_argument("--thinking-budget", default=str(D.THINKING_BUDGET))
+    p.add_argument("--max-tokens")
+    p.add_argument("--thinking-budget")
     a = p.parse_args(argv)
     if not a.clone or not a.out or not a.rev or a.rev.startswith("-"):
         raise L.Refuse("usage")
     a.samples = E.integer(a.samples, 3, 9)
-    a.max_tokens = E.integer(a.max_tokens, 1024, 8000)
-    a.thinking_budget = E.integer(a.thinking_budget, 0, D.THINKING_MAX)
     return a
 
 
 def run(argv):
     a = parse(argv)
     clone, out = E.paths(a.clone, a.out)
-    D.family(a.model)
+    a.max_tokens, a.thinking_budget = D.limits(a.model, a.max_tokens, a.thinking_budget, D.THINKING_BUDGET)
     repo = D.Repo(clone, a.rev)
     requests = D.answer_requests(repo, a.model, a.samples, a.max_tokens, a.thinking_budget)
     L.write_files(out, [("requests.jsonl", E.lines_file([r[3] for r in requests]))])

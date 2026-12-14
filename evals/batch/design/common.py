@@ -33,11 +33,16 @@ ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,99}$")
 # The default of the judge's own token limit (`judge --judge-max-tokens`): a Gemini judge's thinking counts
 # against maxOutputTokens, and 2000 cut a third of the verdicts of the first baseline.
 JUDGE_MAX_TOKENS = 8000
-# The default thinking budget of a gemini-* request (`--thinking-budget`, 0..24576). Vertex counts thinking against
-# maxOutputTokens, so a Gemini request asks for the budget on top of its answer budget: maxOutputTokens is
-# max_tokens + budget and thinkingConfig.thinkingBudget is the budget. A claude-* request does not carry it.
-THINKING_BUDGET = 8192
-THINKING_MAX = 24576
+MAX_TOKENS = 8000
+# The thinking budget of a gemini-* request (0..8192): the answers' (`--thinking-budget`, default 3072) and a Gemini
+# judge's (`--judge-thinking-budget`, default 1024). Vertex counts thinking against maxOutputTokens, so a Gemini
+# request asks for the budget on top of its answer budget: maxOutputTokens is max_tokens + budget and
+# thinkingConfig.thinkingBudget is the budget. scripts/ap-batch-vertex clips maxOutputTokens to SUBMIT_CAP, so a sum
+# over it is `usage` here and nothing is clipped after build. A claude-* request does not carry it.
+THINKING_BUDGET = 3072
+JUDGE_THINKING_BUDGET = 1024
+THINKING_MAX = 8192
+SUBMIT_CAP = 8192
 CORRECT_POINTS = 7
 CACHE = {"type": "ephemeral", "ttl": "1h"}
 COUNT_WORDS = ("read", "refused", "errored", "unreadable", "stale", "duplicate", "skipped")
@@ -74,6 +79,19 @@ def family(model):
     if not MODEL.match(model):
         raise L.Refuse("usage")
     return model.split("-", 1)[0]
+
+
+def limits(model, max_tokens, budget, default_budget, default_max=MAX_TOKENS):
+    """(max_tokens, budget) of a request of `model` from the options' texts (None when not given). The budget is
+    0..8192 for either family and read for a gemini-* id only. For a gemini-* id the sum is at most SUBMIT_CAP
+    (`usage` over it); a limit not given is then the default lowered to SUBMIT_CAP minus the budget."""
+    b = E.integer(str(default_budget) if budget is None else budget, 0, THINKING_MAX)
+    if family(model) == "claude":
+        return E.integer(str(default_max) if max_tokens is None else max_tokens, 1024, 8000), b
+    m = min(default_max, SUBMIT_CAP - b) if max_tokens is None else E.integer(max_tokens, 1024, 8000)
+    if m < 1024 or m + b > SUBMIT_CAP:
+        raise L.Refuse("usage")
+    return m, b
 
 
 # Git at one commit.
@@ -228,7 +246,7 @@ def judge_user(rubric, answer):
 
 
 def judge_request(repo, judge_model, case, answer_key, answer_text, system=None, max_tokens=JUDGE_MAX_TOKENS,
-                  thinking_budget=THINKING_BUDGET):
+                  thinking_budget=JUDGE_THINKING_BUDGET):
     """(key, line). The key is the SHA-256 of [the request without the judge's model, the answer's key], so that
     `score` finds it from the answers, the judge's token limit and (Gemini) its thinking budget alone (both are in
     the request); nothing in the request names the brief, the answering model or the sample."""
@@ -242,7 +260,7 @@ def judge_request(repo, judge_model, case, answer_key, answer_text, system=None,
 
 
 def judge_key(repo, judge_family, case, answer_key, answer_text, system, max_tokens=JUDGE_MAX_TOKENS,
-              thinking_budget=THINKING_BUDGET):
+              thinking_budget=JUDGE_THINKING_BUDGET):
     stand_in = "claude-x" if judge_family == "claude" else "gemini-x"
     return judge_request(repo, stand_in, case, answer_key, answer_text, system, max_tokens, thinking_budget)[0]
 
