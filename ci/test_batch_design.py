@@ -348,6 +348,14 @@ class Build(Base):
                     "ANSWER construct=view; name=a; cite=other/x.md:1-2; engine=none",
                     "ANSWER construct=view; name=a; cite=%s:1-2" % ANTI):
             self.assertIsNone(d.answer_line(bad), bad)
+        # The first line of the form is read wherever it stands: an answer cut after it still has it, a later
+        # different line is ignored, and a malformed line before it does not hide it.
+        first = "ANSWER construct=view; name=first_pick; cite=%s:1-2; engine=none" % ANTI
+        later = "ANSWER construct=grant; name=second_pick; cite=%s:3-4; engine=none" % ANTI
+        self.assertEqual(d.answer_line(first + "\n\nThe decision, cut at its lim")["name"], "first_pick")
+        self.assertEqual(d.answer_line(first + "\nThe decision.\n" + later + "\n")["name"], "first_pick")
+        self.assertEqual(d.answer_line("ANSWER construct=table; name=a; cite=; engine=none\nx\n" + later)["name"],
+                         "second_pick")
 
 
 class Judge(Base):
@@ -402,6 +410,45 @@ class Judge(Base):
                              ["points", "failing_choice", "reason"])
 
 
+    def test_the_judge_max_tokens_option_sets_the_judges_limit_and_its_key(self):
+        # spec: specs/evals/ontology.md#R14
+        _, lines = self.build("claude-opus-5-5")
+        answers = self.answered("claude-opus-5-5", lines, lambda b, s: ("ok", answer_text("view", [], "GOOD")))
+
+        def judge(model, *extra):
+            out = self.fresh("judge")
+            am = "gemini-4-neon" if model.startswith("claude-") else "claude-opus-5-5"
+            rc, answer = self.run_program("judge", "--clone", self.clone, "--answers", answers, "--answer-model",
+                                          am, "--model", model, "--out", out, *extra)
+            self.assertEqual(rc, 0, answer)
+            return (out / "requests.jsonl").read_bytes()
+
+        default = judge("gemini-4-carbon")
+        configs = [json.loads(x)["request"]["generationConfig"]["maxOutputTokens"] for x in default.splitlines()]
+        self.assertEqual(set(configs), {8000})
+        self.assertEqual(default, judge("gemini-4-carbon", "--judge-max-tokens", "8000"))
+        small = judge("gemini-4-carbon", "--judge-max-tokens", "3000")
+        self.assertEqual(small, judge("gemini-4-carbon", "--judge-max-tokens", "3000"))
+        self.assertEqual({json.loads(x)["request"]["generationConfig"]["maxOutputTokens"]
+                          for x in small.splitlines()}, {3000})
+        self.assertFalse({key_of(x) for x in default.decode().splitlines()}
+                         & {key_of(x) for x in small.decode().splitlines()})
+        # A Claude judge gets it as max_tokens.
+        _, lines = self.build("gemini-4-neon")
+        answers = self.answered("gemini-4-neon", lines, lambda b, s: ("ok", answer_text("view", [], "GOOD")))
+        self.assertEqual({json.loads(x)["params"]["max_tokens"] for x in judge("claude-opus-5-5").splitlines()},
+                         {8000})
+        self.assertEqual({json.loads(x)["params"]["max_tokens"]
+                          for x in judge("claude-opus-5-5", "--judge-max-tokens", "1024").splitlines()}, {1024})
+        for bad in ("1023", "8001", "x", ""):
+            out = self.fresh()
+            rc, answer = self.run_program("judge", "--clone", self.clone, "--answers", answers, "--answer-model",
+                                          "gemini-4-neon", "--model", "claude-opus-5-5", "--out", out,
+                                          "--judge-max-tokens", bad)
+            self.assertEqual((rc, answer), (2, {"status": "usage"}), bad)
+            self.assertFalse(out.exists())
+
+
 class Score(Base):
     def setUp(self):
         self.log = self.fresh("ont").with_suffix(".log")
@@ -410,12 +457,12 @@ class Score(Base):
             self.ont.write_text(FAKE_ONT)
             self.ont.chmod(0o755)
 
-    def round(self, model, judge_model, decide, judged_form="ok"):
+    def round(self, model, judge_model, decide, judged_form="ok", *extra):
         _, lines = self.build(model)
         answers = self.answered(model, lines, decide)
         out = self.fresh("judge")
         rc, _ = self.run_program("judge", "--clone", self.clone, "--answers", answers, "--answer-model", model,
-                                 "--model", judge_model, "--out", out)
+                                 "--model", judge_model, "--out", out, *extra)
         self.assertEqual(rc, 0)
         judged = self.judged(judge_model, (out / "requests.jsonl").read_text().splitlines(), judged_form)
         return answers, judged
@@ -474,6 +521,21 @@ class Score(Base):
                                      lambda b, s: ("ok", answer_text("view", [], "GOOD")), judged_form="garbage")
         rc, out = self.score("gemini-4-neon", answers, judged)
         self.assertEqual((rc, out["correct_briefs"], out["unjudged"]), (0, 0, 3 * len(self.index)))
+
+    def test_score_finds_the_verdicts_of_the_judge_max_tokens_given_to_judge(self):
+        # spec: specs/evals/ontology.md#R14
+        # spec: specs/evals/ontology.md#R15
+        answers, judged = self.round("claude-opus-5-5", "gemini-4-carbon",
+                                     lambda b, s: ("ok", answer_text(self.index[b]["construct"], [ANTI + ":19-28"])),
+                                     "ok", "--judge-max-tokens", "4000")
+        n = len(self.index)
+        rc, out = self.score("claude-opus-5-5", answers, judged, "--judge-max-tokens", "4000")
+        self.assertEqual((rc, out["correct_briefs"], out["unjudged"]), (0, n, 0))
+        rc, out = self.score("claude-opus-5-5", answers, judged)
+        self.assertEqual((rc, out["correct_briefs"], out["unjudged"], out["counts"]["judged"]["stale"]),
+                         (0, 0, 3 * n, 3 * n))
+        rc, out = self.score("claude-opus-5-5", answers, judged, "--judge-max-tokens", "900")
+        self.assertEqual((rc, out), (2, {"status": "usage"}))
 
     def test_score_refusals(self):
         # spec: specs/evals/ontology.md#R15
@@ -582,6 +644,11 @@ class Programs(unittest.TestCase):
             self.assertIn(words, m.group(1))
         prompt = (DESIGN / "answer.md").read_text().rstrip("\n").splitlines()[-1]
         self.assertTrue(prompt.startswith("ANSWER construct=<construct>; name=<snake_case>; cite=palantir/"))
+        # The prompt asks for the line first and last, so that an answer cut at its limit still carries it.
+        self.assertIn("The first line of your answer and its last line", (DESIGN / "answer.md").read_text())
+        for n, words in ((13, "first line of the answer that matches"), (14, "--judge-max-tokens"),
+                         (15, "--judge-max-tokens")):
+            self.assertIn(words, re.search(r"^- R%d \[draft\]: (.*)$" % n, text, re.M).group(1))
 
 
 if __name__ == "__main__":

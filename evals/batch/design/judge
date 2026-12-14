@@ -4,9 +4,11 @@ judge of the other family.
 
   judge --clone <lifecycle-platform> [--rev origin/main] --answers <results file> --answer-model <id>
         --model <judge id> --out <dir> [--samples <3..9>] [--max-tokens <1024..8000>]
+        [--judge-max-tokens <1024..8000>]
 
 `--samples` and `--max-tokens` are those the answers were built with (defaults 3 and 8000): the answer requests are
-built again to know the brief of each key. Writes <dir>/requests.jsonl and prints one JSON line. Calls no model and
+built again to know the brief of each key. `--judge-max-tokens` (default 8000) is the judge's own limit (Claude
+max_tokens, Gemini maxOutputTokens); it is in the request and so in its key. Writes <dir>/requests.jsonl and prints one JSON line. Calls no model and
 opens no socket. Every refusal is {"status":"<code>"} with exit 2 and nothing written. Contract:
 evals/batch/design/README.md.
 """
@@ -42,11 +44,13 @@ def parse(argv):
     p.add_argument("--out", required=True)
     p.add_argument("--samples", default="3")
     p.add_argument("--max-tokens", default="8000")
+    p.add_argument("--judge-max-tokens", default=str(D.JUDGE_MAX_TOKENS))
     a = p.parse_args(argv)
     if not a.clone or not a.out or not a.answers or not a.rev or a.rev.startswith("-"):
         raise L.Refuse("usage")
     a.samples = E.integer(a.samples, 3, 9)
     a.max_tokens = E.integer(a.max_tokens, 1024, 8000)
+    a.judge_max_tokens = E.integer(a.judge_max_tokens, 1024, 8000)
     return a
 
 
@@ -63,7 +67,7 @@ def run(argv):
     for case, _, key, _ in asked:
         how, text = got.get(key, (None, None))
         if how == "read":
-            lines.append(D.judge_request(repo, a.model, case, key, text, system)[1])
+            lines.append(D.judge_request(repo, a.model, case, key, text, system, a.judge_max_tokens)[1])
     L.write_files(out, [("requests.jsonl", E.lines_file(lines))])
     return {"status": "ok", "model": a.model, "answer_model": a.answer_model, "answers": len(lines),
             "requests": len(lines), "commit": repo.commit, "counts": counts}, 0

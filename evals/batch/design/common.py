@@ -30,7 +30,9 @@ DEFAULT_CORPUS = "/root/workspace/external/reference-docs"
 CONSTRUCTS = ("object type", "property", "link type", "action type", "function", "view", "grant")
 MODEL = re.compile(r"^(claude|gemini)-[a-z0-9][a-z0-9.-]{0,56}$")
 ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,99}$")
-JUDGE_MAX_TOKENS = 2000
+# The default of the judge's own token limit (`judge --judge-max-tokens`): a Gemini judge's thinking counts
+# against maxOutputTokens, and 2000 cut a third of the verdicts of the first baseline.
+JUDGE_MAX_TOKENS = 8000
 CORRECT_POINTS = 7
 CACHE = {"type": "ephemeral", "ttl": "1h"}
 COUNT_WORDS = ("read", "refused", "errored", "unreadable", "stale", "duplicate", "skipped")
@@ -160,8 +162,8 @@ def labelled(repo, paths):
 
 
 def answer_system(repo):
-    """The method (every file of the skill at the commit) and then the answer prompt, whose last line asks for the
-    canonical answer line."""
+    """The method (every file of the skill at the commit) and then the answer prompt, which asks for the canonical
+    answer line first and last and whose last line is its form."""
     return labelled(repo, repo.tree(SKILL)) + "\n" + repo.text(ANSWER_PROMPT).rstrip("\n") + "\n"
 
 
@@ -218,12 +220,12 @@ def judge_user(rubric, answer):
     return "Rubric:\n" + rubric.rstrip("\n") + "\n\nAnswer:\n" + answer.rstrip("\n") + "\n"
 
 
-def judge_request(repo, judge_model, case, answer_key, answer_text, system=None):
+def judge_request(repo, judge_model, case, answer_key, answer_text, system=None, max_tokens=JUDGE_MAX_TOKENS):
     """(key, line). The key is the SHA-256 of [the request without the judge's model, the answer's key], so that
-    `score` finds it from the answers alone; nothing in the request names the brief, the answering model or the
-    sample."""
+    `score` finds it from the answers and the judge's token limit alone (the limit is in the request); nothing in the
+    request names the brief, the answering model or the sample."""
     system = system if system is not None else repo.text(JUDGE_PROMPT)
-    keyed, body = request_of(judge_model, JUDGE_MAX_TOKENS, system, judge_user(rubric_text(repo, case), answer_text),
+    keyed, body = request_of(judge_model, max_tokens, system, judge_user(rubric_text(repo, case), answer_text),
                              schema=True)
     plain = dict(body)
     plain.pop("model", None)
@@ -231,9 +233,9 @@ def judge_request(repo, judge_model, case, answer_key, answer_text, system=None)
     return k, line(judge_model, k, body)
 
 
-def judge_key(repo, judge_family, case, answer_key, answer_text, system):
+def judge_key(repo, judge_family, case, answer_key, answer_text, system, max_tokens=JUDGE_MAX_TOKENS):
     stand_in = "claude-x" if judge_family == "claude" else "gemini-x"
-    return judge_request(repo, stand_in, case, answer_key, answer_text, system)[0]
+    return judge_request(repo, stand_in, case, answer_key, answer_text, system, max_tokens)[0]
 
 
 # The result lines of both forms.
@@ -326,17 +328,14 @@ def verdict(text):
 
 # The canonical answer line.
 def answer_line(text):
-    """{"construct","name","cite":[...],"engine"} of the last line of the answer that begins `ANSWER `, or None when
-    there is none or it is malformed."""
-    found = None
+    """{"construct","name","cite":[...],"engine"} of the first line of the answer that matches the form (enclosing
+    backticks stripped), wherever it stands, or None when no line does. The prompt asks for the line first and last,
+    so an answer cut at its token limit still carries it; a later line, even a different one, is not read."""
     for raw in (text or "").splitlines():
-        stripped = raw.strip().strip("`").strip()
-        if stripped.startswith("ANSWER "):
-            found = stripped
-    m = ANSWER_LINE.match(found) if found else None
-    if not m:
-        return None
-    return {"construct": m.group(1), "name": m.group(2), "cite": m.group(3).split(","), "engine": m.group(4)}
+        m = ANSWER_LINE.match(raw.strip().strip("`").strip())
+        if m:
+            return {"construct": m.group(1), "name": m.group(2), "cite": m.group(3).split(","), "engine": m.group(4)}
+    return None
 
 
 # The corpus at its pinned commit.
