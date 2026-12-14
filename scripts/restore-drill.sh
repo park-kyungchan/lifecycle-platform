@@ -10,7 +10,11 @@
 #   1. SHA-256 12-hex prefix matches the remote backup filename,
 #   2. PRAGMA integrity_check returns exactly "ok",
 #   3. row counts of heads, history, and action_log are readable,
-#   4. compares SHA-256 and row counts with the newest local plain backup when one exists.
+#   4. compares SHA-256 and row counts with the newest local plain backup when one exists,
+#   5. when the store's archive directory (backup.json member `archive`; absent, /var/lib/agent-platform/store-archive
+#      for the default store and none for another) holds an archived row: reads one row back with
+#      `ap-store-archive --read` (scripts/ap-store-archive, beside this script, or AP_STORE_ARCHIVE_BIN) and compares
+#      it with the line of its file; a row it cannot read back fails the drill (archive_read_failed).
 # Cleans up /dev/shm, then records one eval_run (suite backup-restore-drill, effort deterministic)
 # through `ont action apply` (action record_eval_run, role from ONT_ROLE, default measure).
 #
@@ -28,6 +32,7 @@ shm_base=${AP_DRILL_SHM_BASE-/dev/shm}
 while [ "${shm_base%/}" != "$shm_base" ]; do shm_base=${shm_base%/}; done
 ont_bin=${ONT_BIN:-ont}
 ont_role=${ONT_ROLE:-measure}
+archive_bin=${AP_STORE_ARCHIVE_BIN:-$(dirname -- "${BASH_SOURCE[0]}")/ap-store-archive}
 
 [ -n "$cfg" ] || { echo "refuse: AP_BACKUP_CONFIG is empty" >&2; exit 2; }
 [ -n "$secret" ] && [ -n "$project" ] || { echo "refuse: secret or project is empty" >&2; exit 2; }
@@ -44,11 +49,15 @@ store = d.get("store", "/var/lib/ontology-platform/ont/v2")
 assert isinstance(store, str) and store and store.startswith("/") and not re.search(r"[\x00-\x1f]", store), "store"
 remote = d.get("remote") or ""
 assert isinstance(remote, str) and remote != "" and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*:[A-Za-z0-9_./-]*", remote) and ".." not in remote, "remote"
-print(store, remote, sep="\n")
+# The archive directory of the store: the member `archive`, else the directory of the timer for the default store only.
+archive = d.get("archive", "/var/lib/agent-platform/store-archive" if store == "/var/lib/ontology-platform/ont/v2" else "")
+assert isinstance(archive, str) and (archive == "" or archive.startswith("/") and not re.search(r"[\x00-\x1f]", archive)), "archive"
+print(store, remote, archive, sep="\n")
 ' "$cfg" 2> /dev/null) || { echo "refuse: backup settings invalid or remote missing" >&2; exit 2; }
-[ "${#cfgv[@]}" -eq 2 ] || { echo "refuse: backup settings invalid" >&2; exit 2; }
+[ "${#cfgv[@]}" -eq 3 ] || { echo "refuse: backup settings invalid" >&2; exit 2; }
 store=${cfgv[0]}
 remote=${cfgv[1]}
+archive_dir=${cfgv[2]}
 
 at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
@@ -249,6 +258,55 @@ print("1" if d.get("ok") else "0", d.get("code") or "-", d.get("integrity") or "
   fi
 fi
 
+# 6b. Read one archived row back from the store's archive directory (scripts/ap-store-archive --read).
+archive_json=""
+if [ -z "$fail_code" ] && [ -n "$archive_dir" ]; then
+  if ! archive_json=$(python3 -I - "$archive_dir" "$archive_bin" <<'PY'
+import gzip, json, os, re, subprocess, sys
+
+archive_dir, tool = sys.argv[1], sys.argv[2]
+KEYS = {"fn_calls": ("seq",), "action_log": ("seq",), "history": ("sequence",), "action_edits": ("action_seq", "ordinal")}
+NAME = re.compile(r"[a-z][a-z0-9_]*-archive-[0-9]{8}T[0-9]{6}Z(?:-[0-9]+)?\.(history|action_log|action_edits|fn_calls)\.jsonl\.gz")
+
+def done(ok, state, table=None, key=None):
+    print(json.dumps({"ok": ok, "state": state, "table": table, "key": key}))
+    sys.exit(0)
+
+if not os.path.isdir(archive_dir):
+    done(True, "no_directory")
+names = sorted((n for n in os.listdir(archive_dir) if NAME.fullmatch(n)), reverse=True)
+if not names:
+    done(True, "no_files")
+for name in names:
+    table = NAME.fullmatch(name).group(1)
+    try:
+        with gzip.open(os.path.join(archive_dir, name), "rt", encoding="utf-8") as gz:
+            line = gz.readline()
+        if not line:
+            continue
+        key = ":".join(str(int(json.loads(line)[c])) for c in KEYS[table])
+    except Exception:
+        done(False, "unreadable_file", table)
+    try:
+        proc = subprocess.run(
+            ["python3", "-I", "-B", tool, "--read", f"{table}:{key}", "--out", archive_dir],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600, check=False,
+        )
+    except Exception:
+        done(False, "read_failed", table, key)
+    if proc.returncode != 0 or proc.stdout != (line if line.endswith("\n") else line + "\n"):
+        done(False, "read_differs", table, key)
+    done(True, "read", table, key)
+done(True, "no_rows")
+PY
+  ); then
+    archive_json='{"ok":false,"state":"read_failed","table":null,"key":null}'
+  fi
+  if [ "$(python3 -I -c 'import json, sys; print(1 if json.loads(sys.argv[1]).get("ok") else 0)' "$archive_json" 2> /dev/null)" != 1 ]; then
+    fail_code=archive_read_failed
+  fi
+fi
+
 # 7. Remove ephemeral key material and decrypted database from /dev/shm before recording to the store.
 cleanup
 work_dir=""
@@ -317,11 +375,12 @@ elif [ -z "$fail_code" ]; then
 fi
 
 # Emit one compact JSON summary line (no secrets or raw command stderr).
-python3 -I - "$at" "$fail_code" "$remote_file" "$sha_prefix" "$inspect_json" "$eval_recorded" <<'PY'
+python3 -I - "$at" "$fail_code" "$remote_file" "$sha_prefix" "$inspect_json" "$eval_recorded" "$archive_json" <<'PY'
 import json, sys
 
-at, fail_code, remote_file, sha_prefix, inspect_raw, eval_rec = sys.argv[1:7]
+at, fail_code, remote_file, sha_prefix, inspect_raw, eval_rec, archive_raw = sys.argv[1:8]
 insp = json.loads(inspect_raw) if inspect_raw else {}
+arch = json.loads(archive_raw) if archive_raw else None
 out = {
     "at": at,
     "suite": "backup-restore-drill",
@@ -335,6 +394,7 @@ out = {
     "local_sha_match": insp.get("local_sha_match"),
     "local_counts": insp.get("local_counts"),
     "eval_run_recorded": (eval_rec == "true"),
+    "archive_read": ({k: arch.get(k) for k in ("state", "table", "key")} if arch else None),
 }
 print(json.dumps(out, separators=(",", ":")))
 PY

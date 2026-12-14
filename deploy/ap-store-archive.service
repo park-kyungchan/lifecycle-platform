@@ -1,0 +1,27 @@
+[Unit]
+Description=Daily retention of the work store: archive old rows, verify, then delete them (ADR-001 section 5)
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-store-archive --store /var/lib/ontology-platform/ont/v2/work.sqlite --out /var/lib/agent-platform/store-archive --prune --confirm --backup-config /etc/agent-platform/backup.json
+Slice=agents.slice
+Nice=10
+IOSchedulingClass=idle
+CPUQuota=25%
+TimeoutStartSec=3600
+UMask=0077
+Environment=TZ=UTC
+Environment=HOME=/root
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+NoNewPrivileges=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+ProtectSystem=full
