@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily pg_dump of ap-pg at 03:40 UTC
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/docs/runbooks/ap-pg.md
+
+[Timer]
+OnCalendar=*-*-* 03:40:00 UTC
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

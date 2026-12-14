@@ -1,0 +1,425 @@
+#!/usr/bin/env python3
+"""ap-pg: the host's PostgreSQL 17 with pgvector in the container ap-pg (deploy/ap-pg.service).
+
+Verbs (each prints one JSON line on stdout; exit 0 done, 1 failed, 2 usage):
+  prepare                       make AP_PG_DIR (0700) with data/, dumps/ and secrets.json (0600), the generated
+                                passwords of postgres, corpus_writer and corpus_reader, written once and never
+                                rewritten; write the one-start bootstrap password the image's first initdb reads
+  roles                         wait for the server, then create or update the login roles corpus_writer and
+                                corpus_reader and the postgres password from secrets.json, the database corpus,
+                                extension vector and the grants (corpus_reader reads public's tables now and later)
+  probe                         {"ok","version","vector","listen"}: ok only when SELECT 1 answers, extension vector
+                                is available and the published address is 127.0.0.1:5432 alone
+  dump                          pg_dump -Fc of every database into dumps/ap-pg-<UTC stamp>.dump; keeps the newest 3
+  undo [--remove-data --confirm]
+                                stop and disable ap-pg.service and the dump timer (<container>.service and
+                                <container>-dump.timer), remove the container; keep AP_PG_DIR unless
+                                --remove-data --confirm
+
+Environment: AP_PG_DIR (default /var/lib/agent-platform/pg), AP_PG_CONTAINER (default ap-pg), RUNTIME_DIRECTORY
+(systemd's, default /run/ap-pg: where the bootstrap password lies), AP_PG_WAIT (seconds roles waits for the server,
+default 480). The docker CLI and systemctl are found on PATH.
+
+No password is ever put in argv, stdout, stderr or a record: psql reads SQL on stdin, and roles sends SCRAM-SHA-256
+verifiers computed here, never a password, so no server log line can hold one either. The only file that holds the
+passwords is secrets.json. The bootstrap password is a throwaway: it is fresh at each start, roles replaces it with
+the postgres password of secrets.json and removes its file.
+"""
+import base64
+import datetime as dt
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import time
+
+USERS = ("postgres", "corpus_writer", "corpus_reader")
+DATABASE = "corpus"
+SECRETS = "secrets.json"
+BOOTSTRAP = "bootstrap-password"
+KEEP = 3
+PG_UID = 999  # the postgres user of the Debian-based postgres and pgvector images
+SCRAM_ITERATIONS = 4096
+DUMP_NAME = re.compile(r"^ap-pg-\d{8}T\d{6}Z\.dump$")
+DB_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}$")
+USAGE = "ap-pg prepare | roles | probe | dump | undo [--remove-data --confirm]"
+
+
+class Fail(Exception):
+    def __init__(self, code, detail=None):
+        super().__init__(code)
+        self.code = code
+        self.detail = detail
+
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+def pg_dir():
+    return os.environ.get("AP_PG_DIR") or "/var/lib/agent-platform/pg"
+
+
+def container():
+    return os.environ.get("AP_PG_CONTAINER") or "ap-pg"
+
+
+def run_dir():
+    return (os.environ.get("RUNTIME_DIRECTORY") or "/run/ap-pg").split(":")[0]
+
+
+def first_line(data):
+    text = data.decode("utf-8", "replace") if isinstance(data, bytes) else (data or "")
+    for line in text.splitlines():
+        if line.strip():
+            return line.strip()[:300]
+    return None
+
+
+def run(argv, stdin=None, timeout=120, stdout=subprocess.PIPE):
+    """One command of the docker CLI or systemctl, without a shell. Nothing secret is in argv."""
+    try:
+        return subprocess.run(argv, input=stdin, stdout=stdout, stderr=subprocess.PIPE, timeout=timeout, check=False)
+    except FileNotFoundError:
+        raise Fail(f"{argv[0]}_missing") from None
+    except subprocess.TimeoutExpired:
+        raise Fail("timeout", f"{argv[0]} {argv[1]} ran out of {timeout} seconds") from None
+
+
+def psql(sql, db="postgres", timeout=120, quiet_errors=False):
+    """SQL on psql's stdin inside the container as its postgres (the image's local socket); returns stdout."""
+    cp = run(
+        ["docker", "exec", "-i", container(), "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-A", "-t", "-F", "\t",
+         "-U", "postgres", "-d", db],
+        stdin=sql.encode(), timeout=timeout)
+    if cp.returncode != 0:
+        # roles' statements carry SCRAM verifiers: its psql errors are not echoed, only the exit status.
+        raise Fail("psql_failed", f"exit status {cp.returncode}" if quiet_errors else first_line(cp.stderr))
+    return cp.stdout.decode("utf-8", "replace")
+
+
+# ---- the secrets file ----------------------------------------------------------------------------------------------
+
+def write_new(path, data, mode):
+    """Create `path` with `data` and `mode`; never replaces an existing entry (O_EXCL)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    try:
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def read_secrets():
+    path = os.path.join(pg_dir(), SECRETS)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        raise Fail("secrets_missing", f"{path} is absent: run prepare") from None
+    if not stat.S_ISREG(st.st_mode):
+        raise Fail("secrets_invalid", f"{path} is not a regular file")
+    try:
+        with open(path, "rb") as fh:
+            value = json.loads(fh.read())
+    except (OSError, ValueError):
+        raise Fail("secrets_invalid", f"{path} is not a JSON object of the three passwords") from None
+    if not isinstance(value, dict) or any(not isinstance(value.get(u), str) or not value.get(u) for u in USERS):
+        raise Fail("secrets_invalid", f"{path} is not a JSON object of the three passwords")
+    return value
+
+
+def make_dir(path, mode=0o700):
+    try:
+        os.mkdir(path, mode)
+        return True
+    except FileExistsError:
+        if os.path.islink(path) or not os.path.isdir(path):
+            raise Fail("dir_invalid", f"{path} is not a directory") from None
+        return False
+
+
+def prepare(_args):
+    d = pg_dir()
+    os.makedirs(os.path.dirname(os.path.abspath(d)), exist_ok=True)
+    make_dir(d)
+    os.chmod(d, 0o700)
+    for sub in ("data", "dumps"):
+        make_dir(os.path.join(d, sub))
+    path = os.path.join(d, SECRETS)
+    if os.path.lexists(path):
+        read_secrets()
+        st = os.stat(path)
+        if stat.S_IMODE(st.st_mode) != 0o600:
+            os.chmod(path, 0o600)
+        state = "kept"
+    else:
+        body = json.dumps({u: secrets.token_urlsafe(32) for u in USERS}, indent=1, sort_keys=True).encode() + b"\n"
+        tmp = f"{path}.new.{os.getpid()}"
+        write_new(tmp, body, 0o600)
+        try:
+            os.link(tmp, path)  # fails when another prepare wrote it first: the file is never rewritten
+        except FileExistsError:
+            pass
+        finally:
+            os.unlink(tmp)
+        dfd = os.open(d, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+        read_secrets()
+        state = "created"
+    # The bootstrap password: what the image's first initdb gives postgres before roles sets the real one.
+    rd = run_dir()
+    os.makedirs(rd, 0o700, exist_ok=True)
+    boot = os.path.join(rd, BOOTSTRAP)
+    try:
+        os.unlink(boot)
+    except FileNotFoundError:
+        pass
+    write_new(boot, secrets.token_urlsafe(32).encode(), 0o400)
+    if os.geteuid() == 0:
+        try:
+            os.chown(boot, PG_UID, PG_UID)
+        except OSError:
+            pass  # the entrypoint reads the file as root before it drops to postgres; the owner is a second door
+    emit({"ok": True, "verb": "prepare", "dir": d, "secrets": state})
+    return 0
+
+
+# ---- roles ---------------------------------------------------------------------------------------------------------
+
+def scram_verifier(password, salt=None, iterations=SCRAM_ITERATIONS):
+    """PostgreSQL's SCRAM-SHA-256 verifier of `password` (RFC 5802, RFC 7677): what pg_authid stores."""
+    salt = salt if salt is not None else secrets.token_bytes(16)
+    salted = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
+    client_key = hmac.new(salted, b"Client Key", hashlib.sha256).digest()
+    stored_key = hashlib.sha256(client_key).digest()
+    server_key = hmac.new(salted, b"Server Key", hashlib.sha256).digest()
+    b64 = lambda b: base64.b64encode(b).decode()  # noqa: E731
+    return f"SCRAM-SHA-256${iterations}:{b64(salt)}${b64(stored_key)}:{b64(server_key)}"
+
+
+def wait_ready():
+    """Until the server answers on TCP inside the container (the first initdb's own server listens on no TCP)."""
+    try:
+        limit = max(0.0, float(os.environ.get("AP_PG_WAIT", "480")))
+    except ValueError:
+        limit = 480.0
+    deadline = time.monotonic() + limit
+    while True:
+        cp = run(["docker", "exec", container(), "pg_isready", "-q", "-h", "127.0.0.1", "-p", "5432", "-U", "postgres"],
+                 timeout=30)
+        if cp.returncode == 0:
+            return
+        if time.monotonic() >= deadline:
+            raise Fail("not_ready", f"the server of {container()} did not answer within {int(limit)} seconds")
+        time.sleep(2)
+
+
+def roles_sql(passwords):
+    q = lambda s: "'" + s.replace("'", "''") + "'"  # noqa: E731
+    v = {u: q(scram_verifier(passwords[u])) for u in USERS}
+    cluster = (
+        "SET client_min_messages = warning;\n"
+        "DO $$ BEGIN\n"
+        "  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'corpus_writer') THEN CREATE ROLE corpus_writer; END IF;\n"
+        "  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'corpus_reader') THEN CREATE ROLE corpus_reader; END IF;\n"
+        "END $$;\n"
+        f"ALTER ROLE postgres PASSWORD {v['postgres']};\n"
+        "ALTER ROLE corpus_writer WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
+        f" PASSWORD {v['corpus_writer']};\n"
+        "ALTER ROLE corpus_reader WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
+        f" PASSWORD {v['corpus_reader']};\n"
+        f"SELECT 'CREATE DATABASE {DATABASE}' WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = '{DATABASE}')"
+        " \\gexec\n"
+        f"GRANT CONNECT, TEMPORARY ON DATABASE {DATABASE} TO corpus_writer;\n"
+        f"GRANT CONNECT ON DATABASE {DATABASE} TO corpus_reader;\n"
+    )
+    dml = "SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER"
+    database = (
+        "SET client_min_messages = warning;\n"
+        "CREATE EXTENSION IF NOT EXISTS vector;\n"
+        "GRANT USAGE, CREATE ON SCHEMA public TO corpus_writer;\n"
+        "GRANT USAGE ON SCHEMA public TO corpus_reader;\n"
+        f"GRANT {dml} ON ALL TABLES IN SCHEMA public TO corpus_writer;\n"
+        "GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO corpus_writer;\n"
+        "GRANT SELECT ON ALL TABLES IN SCHEMA public TO corpus_reader;\n"
+        f"ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT {dml} ON TABLES TO corpus_writer;\n"
+        "ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT USAGE, SELECT, UPDATE ON SEQUENCES"
+        " TO corpus_writer;\n"
+        "ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT SELECT ON TABLES TO corpus_reader;\n"
+        "ALTER DEFAULT PRIVILEGES FOR ROLE corpus_writer IN SCHEMA public GRANT SELECT ON TABLES TO corpus_reader;\n"
+        "SELECT extversion FROM pg_extension WHERE extname = 'vector';\n"
+    )
+    return cluster, database
+
+
+def roles(_args):
+    passwords = read_secrets()
+    wait_ready()
+    cluster, database = roles_sql(passwords)
+    psql(cluster, "postgres", quiet_errors=True)
+    out = psql(database, DATABASE, quiet_errors=True)
+    vector = first_line(out)
+    if not vector:
+        raise Fail("vector_missing", "extension vector is not installed in the database corpus")
+    try:
+        os.unlink(os.path.join(run_dir(), BOOTSTRAP))
+    except FileNotFoundError:
+        pass
+    emit({"ok": True, "verb": "roles", "roles": ["corpus_reader", "corpus_writer"], "database": DATABASE,
+          "vector": vector})
+    return 0
+
+
+# ---- probe ---------------------------------------------------------------------------------------------------------
+
+PROBE_SQL = (
+    "SELECT 1, current_setting('server_version'),"
+    " coalesce((SELECT coalesce(installed_version, default_version) FROM pg_available_extensions"
+    " WHERE name = 'vector'), '');\n"
+)
+
+
+def probe(_args):
+    answer = {"ok": False, "version": None, "vector": None, "listen": []}
+    selected = False
+    try:
+        cp = run(["docker", "port", container(), "5432/tcp"], timeout=30)
+        if cp.returncode == 0:
+            answer["listen"] = sorted({l.strip() for l in cp.stdout.decode("utf-8", "replace").splitlines() if l.strip()})
+        cols = (first_line(psql(PROBE_SQL, "postgres", timeout=30)) or "").split("\t")
+        if len(cols) == 3:
+            selected = cols[0] == "1"
+            answer["version"] = cols[1].split()[0] if cols[1].split() else None
+            answer["vector"] = cols[2] or None
+    except Fail:
+        pass
+    answer["ok"] = bool(selected and answer["vector"] and answer["listen"] == ["127.0.0.1:5432"])
+    emit(answer)
+    return 0 if answer["ok"] else 1
+
+
+# ---- dump ----------------------------------------------------------------------------------------------------------
+
+def dump(_args):
+    dumps = os.path.join(pg_dir(), "dumps")
+    if not os.path.isdir(dumps):
+        raise Fail("dir_missing", f"{dumps} is absent: run prepare")
+    names = [l for l in psql("SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate"
+                             " ORDER BY datname;\n").splitlines() if l]
+    bad = [n for n in names if not DB_NAME.match(n)]
+    if bad or not names:
+        raise Fail("database_names", "a database name is not plain" if bad else "no database answered")
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    final = os.path.join(dumps, f"ap-pg-{stamp}.dump")
+    if os.path.lexists(final):
+        raise Fail("dump_exists", f"{final} exists")
+    tmp = final + ".partial"
+    parts = []
+    try:
+        # pg_dump -Fc holds one database: the file of a stamp is a tar of one -Fc archive per database.
+        with tarfile.open(tmp, "w") as tar:
+            for name in names:
+                part = os.path.join(dumps, f".ap-pg-{stamp}.{name}.part")
+                parts.append(part)
+                with open(part, "wb") as fh:
+                    cp = run(["docker", "exec", container(), "pg_dump", "-Fc", "-U", "postgres", "-d", name],
+                             stdout=fh, timeout=3000)
+                if cp.returncode != 0:
+                    raise Fail("pg_dump_failed", f"{name}: {first_line(cp.stderr) or f'exit status {cp.returncode}'}")
+                tar.add(part, arcname=f"{name}.dump", recursive=False)
+                os.unlink(part)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, final)
+    finally:
+        for p in [tmp, *parts]:
+            try:
+                os.unlink(p)
+            except FileNotFoundError:
+                pass
+    kept = sorted(n for n in os.listdir(dumps) if DUMP_NAME.match(n))
+    removed = kept[:-KEEP] if len(kept) > KEEP else []
+    for n in removed:
+        os.unlink(os.path.join(dumps, n))
+    emit({"ok": True, "verb": "dump", "file": final, "databases": names, "bytes": os.path.getsize(final),
+          "removed": removed})
+    return 0
+
+
+# ---- undo ----------------------------------------------------------------------------------------------------------
+
+def undo(args):
+    remove = "--remove-data" in args
+    units = {}
+    # The units are named by the container: ap-pg.service and ap-pg-dump.timer by default, none of the host's when
+    # AP_PG_CONTAINER names a scratch container.
+    c = container()
+    names = (f"{c}-dump.timer", f"{c}-dump.service", f"{c}.service")
+    for unit in names:
+        verb = ["stop"] if unit == names[1] else ["disable", "--now"]
+        run(["systemctl", *verb, unit])
+    for unit in names:
+        active = first_line(run(["systemctl", "is-active", unit]).stdout) or "unknown"
+        enabled = first_line(run(["systemctl", "is-enabled", unit]).stdout) or "unknown"
+        if active in ("active", "activating", "reloading", "deactivating") or enabled == "enabled":
+            raise Fail("unit_running", f"{unit}: {active}, {enabled}")
+        units[unit] = {"active": active, "enabled": enabled}
+    cp = run(["docker", "rm", "--force", container()])
+    if cp.returncode == 0:
+        gone = "removed"
+    elif run(["docker", "container", "inspect", container()]).returncode != 0:
+        gone = "absent"
+    else:
+        raise Fail("container_remains", first_line(cp.stderr))
+    d = pg_dir()
+    if not remove:
+        data = "kept" if os.path.isdir(d) else "absent"
+    elif not os.path.lexists(d):
+        data = "absent"
+    else:
+        real = os.path.realpath(d)
+        if not os.path.isabs(d) or real == "/" or len([p for p in real.split("/") if p]) < 2 or os.path.islink(d):
+            raise Fail("dir_refused", f"{d} is not a directory this verb removes")
+        shutil.rmtree(d)
+        data = "removed"
+    emit({"ok": True, "verb": "undo", "units": units, "container": gone, "dir": d, "data": data})
+    return 0
+
+
+VERBS = {"prepare": prepare, "roles": roles, "probe": probe, "dump": dump, "undo": undo}
+
+
+def main(argv):
+    if not argv or argv[0] not in VERBS:
+        emit({"ok": False, "error": "usage", "usage": USAGE})
+        return 2
+    verb, args = argv[0], argv[1:]
+    if verb == "undo":
+        if sorted(args) not in ([], ["--confirm", "--remove-data"]):
+            emit({"ok": False, "verb": verb, "error": "usage", "usage": USAGE})
+            return 2
+    elif args:
+        emit({"ok": False, "verb": verb, "error": "usage", "usage": USAGE})
+        return 2
+    try:
+        return VERBS[verb](args)
+    except Fail as e:
+        emit({"ok": False, "verb": verb, "error": e.code, "detail": e.detail})
+        return 1
+    except OSError as e:
+        emit({"ok": False, "verb": verb, "error": "os_error", "detail": f"{e.strerror}: {e.filename}"})
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

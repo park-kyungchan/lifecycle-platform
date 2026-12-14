@@ -365,6 +365,8 @@ impl HealthGate {
                 "ap policy check".to_owned(),
                 "ont describe".to_owned(),
                 "ap status --brief".to_owned(),
+                // The host's PostgreSQL with pgvector (deploy/ap-pg.service): answers, has vector, loopback only.
+                "scripts/ap-pg probe".to_owned(),
             ],
             "academy-platform" => vec!["scripts/deliver-host.sh".to_owned()],
             "lifecycle-corpus" => vec!["./check".to_owned()],
