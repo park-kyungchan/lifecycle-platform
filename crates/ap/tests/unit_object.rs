@@ -393,21 +393,7 @@ impl F {
                     .the(&u("intent"), "intent")
                     .is_some_and(|i| i["status"] == "confirmed" || i["status"] == "assumed");
                 need(!objective || open, "intent_not_open_for_units");
-                // Version 16: a plan review counts only when it started after the unit was added; version 27:
-                // a unit with plan_digest needs plan_reviewed equal to it.
-                let added = u("added_at");
-                let plan = match u("plan_digest") {
-                    Value::Null => self.objects.iter().any(|((t, _), r)| {
-                        t == "review"
-                            && r["kind"] == "plan"
-                            && r["intent"] == u("intent")
-                            && r["status"] == "closed"
-                            && r["verdict"] == "accept"
-                            && r["started_at"].as_str() > added.as_str()
-                    }),
-                    digest => u("plan_reviewed") == digest,
-                };
-                need(!objective || plan, "plan_not_reviewed");
+                // Version 40: no plan review is asked (plan_not_reviewed removed).
                 // Version 16: the digest given, when the unit stores one, is the stored one; an accepted page
                 // review whose head is the stored digest, whenever it started.
                 let stored = u("page_digest");
@@ -418,8 +404,10 @@ impl F {
                 );
                 let class = u("class");
                 let page = !stored.is_null() && reviewed("page", "unit", &p["unit"], Some(&stored));
+                // Version 40: only a unit without a repository needs the page review.
+                let repository = u("repository").as_str().is_some_and(|r| !r.is_empty());
                 need(
-                    (class != "contract" && class != "effect") || page,
+                    (class != "contract" && class != "effect") || repository || page,
                     "page_not_reviewed",
                 );
                 // Version 25: a deferred unit is not made ready.
@@ -4442,9 +4430,10 @@ fn done_closes_non_repo_and_effect_units_and_python_kind_is_accepted() {
     assert_eq!(f.unit("u-effect")["state"], "done");
 }
 
+// spec: specs/ap/unit.md#R21
 // spec: specs/ap/unit.md#R46
 #[test]
-fn r46_a_contract_page_without_an_accepted_review_is_refused_before_any_read() {
+fn r21_a_contract_page_with_a_repository_needs_no_page_review_and_r46_judges_it() {
     let r = cited_repo();
     let mut f = F::new();
     cited(
@@ -4453,17 +4442,10 @@ fn r46_a_contract_page_without_an_accepted_review_is_refused_before_any_read() {
         "rv",
         json!({"class": "contract", "kind": "schema", "read_first": ["docs/missing.txt"], "specs": ["specs/w.md#R5"]}),
     );
-    f.calls.clear();
+    // No page review: not page_not_reviewed (schema version 40), the citations on the base refuse it.
     let e = ready(&mut f, "rv").unwrap_err();
-    assert_eq!(e.code, "page_not_reviewed");
-    assert!(
-        f.names()
-            .iter()
-            .all(|n| n != "search" && !n.starts_with("git")),
-        "{:?}",
-        f.names()
-    );
-    // Reviewed, the same page is refused by R46.
+    assert_eq!(e.code, "read_first_missing");
+    // An accepted review changes nothing of that.
     accepted(&mut f, "rv");
     let e = ready(&mut f, "rv").unwrap_err();
     assert_eq!(e.code, "read_first_missing");
@@ -5204,7 +5186,7 @@ fn r52_add_sends_the_plan_digest_and_an_amendment_of_no_plan_field_keeps_it_plan
 
 // spec: specs/ap/unit.md#R54
 #[test]
-fn r54_a_plan_block_changed_since_its_mark_is_refused_plan_not_reviewed() {
+fn r54_no_plan_review_is_asked_of_a_unit_marked_or_not() {
     let mut f = F::new();
     plain_unit(&mut f, "u-dep", check("test -f list.txt", "fails_on_base"));
     plain_unit(&mut f, "u-mark", check("test -f list.txt", "fails_on_base"));
@@ -5216,8 +5198,10 @@ fn r54_a_plan_block_changed_since_its_mark_is_refused_plan_not_reviewed() {
         json!({"kind": "plan", "intent": oid("intent", "widgets"), "status": "closed",
             "verdict": "accept", "started_at": "2026-11-19T00:00:00Z", "head": "1".repeat(64)}),
     );
-    let e = unmarked(&mut f, "u-mark", "r54-1").unwrap_err();
-    assert_eq!((e.code.as_str(), &e.after), ("plan_not_reviewed", &None));
+    // Version 40: no plan review is asked. A unit whose plan_reviewed is not its digest is made ready.
+    plain_unit(&mut f, "u-never", check("test -f list.txt", "fails_on_base"));
+    let v: Value = serde_json::from_str(&unmarked(&mut f, "u-never", "r54-0").unwrap()).unwrap();
+    assert_eq!(v["state"], "ready");
     // Marked with the digest of its block: ready.
     let mark = |f: &mut F| {
         let u = f.objects.get_mut(&k("unit", "u-mark")).unwrap();
@@ -5248,8 +5232,6 @@ fn r54_a_plan_block_changed_since_its_mark_is_refused_plan_not_reviewed() {
         let u = f.unit("u-mark");
         assert_eq!(u["state"], "draft");
         assert_ne!(u["plan_digest"], u["plan_reviewed"]);
-        let e = unmarked(&mut f, "u-mark", "r54-4").unwrap_err();
-        assert_eq!((e.code.as_str(), &e.after), ("plan_not_reviewed", &None));
         mark(&mut f);
     }
     // A unit without a digest keeps the rule of schema version 16: a plan review started after it was added.
@@ -5448,14 +5430,15 @@ fn r54_plan_structure_an_amend_of_the_write_set_or_specs_leaves_the_unit_reviewe
             serde_json::from_str(&unmarked(&mut f, "u-mark", &format!("w-r{n}")).unwrap()).unwrap();
         assert_eq!(v["state"], "ready", "{n}");
     }
-    // The objective amended: refused until a plan review marks the new digest.
+    // The objective amended: a new digest, and still no plan review is asked (schema version 40).
     let r = with(
         writer("w-o"),
         json!({"unit": "u-mark", "objective": "The widget list holds every widget once, sorted."}),
     );
     yes(&mut f, &["amend"], r);
-    let e = unmarked(&mut f, "u-mark", "w-r9").unwrap_err();
-    assert_eq!((e.code.as_str(), &e.after), ("plan_not_reviewed", &None));
+    assert_ne!(f.unit("u-mark")["plan_digest"], json!(old));
+    let v: Value = serde_json::from_str(&unmarked(&mut f, "u-mark", "w-r9").unwrap()).unwrap();
+    assert_eq!(v["state"], "ready");
 }
 
 // spec: specs/ap/unit.md#R53
@@ -6022,223 +6005,74 @@ fn r62_a_fails_on_base_check_that_compares_the_commits_is_refused() {
     }
 }
 
-/// A page review of `unit` with the digest `head`, closed `verdict` at `closed`, with the base `base` when
-/// one is given, as a look records it (`specs/ap/unit-review.md` R6).
-fn reviewed(
-    f: &mut F,
-    key: &str,
-    unit: &str,
-    head: &str,
-    verdict: &str,
-    base: Option<&str>,
-    closed: &str,
-) {
-    f.page_review(key, unit, head, true, verdict);
-    f.modify("review", key, json!({"closed_at": closed}));
-    if let Some(base) = base {
-        f.modify("review", key, json!({"base": base}));
-    }
-}
-/// A review that accepted the page of `unit` as it is, with the base `base`, closed at `closed`.
-fn accepted_at(f: &mut F, key: &str, unit: &str, base: Option<&str>, closed: &str) {
-    let digest = page_digest(unit, f.unit(unit));
-    reviewed(f, key, unit, &digest, "accept", base, closed);
+// spec: specs/ap/unit.md#R53
+#[test]
+fn r53_ready_fetches_before_it_reads_a_design_named_by_repository_path() {
+    let r = cited_repo();
+    r.fetch();
+    // The record lands on the remote after the clone's last fetch: read without a fetch it is absent.
+    let text = "# Design\n\nD1: one list.\n";
+    r.commit(&[("docs/DESIGN.md", text)]);
+    let mut f = F::new();
+    let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+    f.modify(
+        "intent",
+        "widgets",
+        json!({"design": "invented/widgets:docs/DESIGN.md", "plan_design": digest}),
+    );
+    cited(&mut f, &r, "dz", json!({"specs": ["specs/w.md#R1"]}));
+    ready(&mut f, "dz").unwrap();
+    assert_eq!(f.unit("dz")["state"], "ready");
 }
 
 // spec: specs/ap/unit.md#R63
 #[test]
-fn r63_a_unit_without_an_accepting_review_with_a_base_is_not_tested() {
+fn r63_a_cited_clause_the_base_does_not_have_is_clause_missing() {
     let r = cited_repo();
     let mut f = F::new();
-    let b0 = r.fetch();
-    r.commit(&[("specs/w.md", "- R1: a widget is listed twice.\n")]);
-    // No review of the page at all.
-    cited(&mut f, &r, "none", json!({"specs": ["specs/w.md#R1"]}));
-    ready(&mut f, "none").unwrap();
-    assert_eq!(f.unit("none")["state"], "ready");
-    // The newest accepting review of the digest has no base: the older one's is not taken.
-    cited(&mut f, &r, "nobase", json!({"specs": ["specs/w.md#R1"]}));
-    accepted_at(
-        &mut f,
-        "nb-old",
-        "nobase",
-        Some(&b0),
-        "2026-11-18T01:00:00Z",
-    );
-    accepted_at(&mut f, "nb-new", "nobase", None, "2026-11-18T02:00:00Z");
-    ready(&mut f, "nobase").unwrap();
-    assert_eq!(f.unit("nobase")["state"], "ready");
-    // A path cited without `#R<n>` is not compared, and no review is read for it.
-    cited(&mut f, &r, "whole", json!({"specs": ["specs/w.md"]}));
-    accepted_at(&mut f, "wh", "whole", Some(&b0), "2026-11-18T01:00:00Z");
+    // A clause the base has, with or without a tag, and a path cited without `#R<n>`: ready, no review read.
+    r.commit(&[("specs/v.md", "- R2 [draft]: a draft clause.\n")]);
+    let have = json!({"specs": ["specs/w.md#R1", "specs/v.md#R2", "specs/w.md"]});
+    cited(&mut f, &r, "have", have);
     f.calls.clear();
-    ready(&mut f, "whole").unwrap();
-    assert_eq!(f.unit("whole")["state"], "ready");
-    assert!(
-        !f.names().iter().any(|n| n == "get review"),
-        "{:?}",
-        f.names()
-    );
-}
-
-// spec: specs/ap/unit.md#R63
-#[test]
-fn r63_the_newest_of_two_bases_of_one_digest_is_compared() {
-    let r = cited_repo();
-    let mut f = F::new();
-    let b0 = r.fetch();
-    r.commit(&[("specs/w.md", "- R1: a widget is listed twice.\n")]);
-    let b1 = r.fetch();
-    cited(&mut f, &r, "two", json!({"specs": ["specs/w.md#R1"]}));
-    let digest = page_digest("two", f.unit("two"));
-    let at = |hour: u32| format!("2026-11-18T{hour:02}:00:00Z");
-    reviewed(&mut f, "old", "two", &digest, "accept", Some(&b1), &at(1));
-    reviewed(&mut f, "new", "two", &digest, "accept", Some(&b0), &at(2));
-    // Newer, but not an accept of this digest: neither is taken.
-    reviewed(
-        &mut f,
-        "repair",
-        "two",
-        &digest,
-        "repair",
-        Some(&b1),
-        &at(3),
-    );
-    let other = "e".repeat(64);
-    reviewed(&mut f, "other", "two", &other, "accept", Some(&b1), &at(4));
-    let e = ready(&mut f, "two").unwrap_err();
+    ready(&mut f, "have").unwrap();
+    assert_eq!(f.unit("have")["state"], "ready");
+    assert!(!f.names().iter().any(|n| n == "get review"), "{:?}", f.names());
+    // A clause the file does not have and a file the base does not have: refused once, the first in
+    // entry order, every such entry listed.
+    let lack = json!({"specs": ["specs/w.md#R1", "specs/w.md#R9", "specs/gone.md#R1"]});
+    cited(&mut f, &r, "lack", lack);
+    let e = ready(&mut f, "lack").unwrap_err();
     assert_eq!(
-        (e.code.as_str(), e.field.as_str(), e.after.as_deref()),
-        ("cited_requirement_changed", "specs.0", None)
+        (e.code.as_str(), e.field.as_str(), &e.detail, e.after.as_deref()),
+        (
+            "clause_missing",
+            "specs.1",
+            &json!({"entries": ["specs/w.md#R9", "specs/gone.md#R1"], "count": 2}),
+            None
+        )
     );
-    assert_eq!(e.detail, json!({"entries": ["specs/w.md#R1"], "count": 1}));
-    assert!(e.fields.is_none());
-    assert_eq!(f.unit("two")["state"], "draft");
-    // The newest base is the call's own: nothing changed since.
-    f.modify("review", "new", json!({"base": b1}));
-    ready(&mut f, "two").unwrap();
-    assert_eq!(f.unit("two")["state"], "ready");
-}
-
-// spec: specs/ap/unit.md#R63
-#[test]
-fn r63_a_draft_tag_removed_or_another_requirement_edited_is_no_change() {
-    let r = cited_repo();
-    let then = "- R1: a widget is listed once.\n- R2 [draft]: a widget has a name.\n- R3: a widget has a price.\n";
-    r.commit(&[("specs/w.md", then)]);
-    let b = r.fetch();
-    let now = "- R1: a widget is listed once.\n- R2: a widget has a name.\n- R4: a widget has a price, in cents.\n";
-    r.commit(&[
-        ("specs/w.md", now),
-        ("specs/new.md", "- R1: a new widget.\n"),
-    ]);
-    let mut f = F::new();
-    let specs = json!([
-        "specs/w.md#R1",
-        "specs/w.md#R2",
-        "specs/w.md#R9",
-        "specs/w.md"
-    ]);
-    cited(&mut f, &r, "tag", json!({ "specs": specs }));
-    accepted_at(&mut f, "pr-tag", "tag", Some(&b), "2026-11-18T01:00:00Z");
-    ready(&mut f, "tag").unwrap();
-    assert_eq!(f.unit("tag")["state"], "ready");
-    // A requirement of a file only the call's base holds is changed, and only that one.
-    let specs = json!([
-        "specs/w.md#R1",
-        "specs/w.md#R2",
-        "specs/new.md#R1",
-        "specs/w.md#R9"
-    ]);
-    cited(&mut f, &r, "added", json!({ "specs": specs }));
-    accepted_at(
-        &mut f,
-        "pr-added",
-        "added",
-        Some(&b),
-        "2026-11-18T01:00:00Z",
-    );
-    let e = ready(&mut f, "added").unwrap_err();
-    assert_eq!(
-        (e.code.as_str(), e.field.as_str()),
-        ("cited_requirement_changed", "specs.2")
-    );
-    assert_eq!(
-        e.detail,
-        json!({"entries": ["specs/new.md#R1"], "count": 1})
-    );
-}
-
-// spec: specs/ap/unit.md#R63
-#[test]
-fn r63_an_unreadable_base_counts_every_entry_changed_and_never_git_failed() {
-    let r = cited_repo();
-    let readable = r.fetch();
-    // Nothing is reworded after the readable base, but the call's base is another commit.
-    r.commit(&[]);
-    let mut f = F::new();
-    let specs = json!(["specs/w.md#R1", "specs/w.md", "specs/x.md#R2"]);
-    for (unit, base) in [("lost", "f".repeat(40)), ("odd", "not-a-commit".to_owned())] {
-        cited(&mut f, &r, unit, json!({ "specs": specs }));
-        accepted_at(
-            &mut f,
-            &format!("pr-{unit}"),
-            unit,
-            Some(&base),
-            "2026-11-18T01:00:00Z",
-        );
-        let e = ready(&mut f, unit).unwrap_err();
-        assert_eq!(
-            (e.code.as_str(), e.field.as_str(), e.after.as_deref()),
-            ("cited_requirement_changed", "specs.0", None),
-            "{unit}"
-        );
-        assert_eq!(
-            e.detail,
-            json!({"entries": ["specs/w.md#R1", "specs/x.md#R2"], "count": 2})
-        );
-        assert_eq!(f.unit(unit)["state"], "draft");
-    }
-    cited(&mut f, &r, "kept", json!({ "specs": specs }));
-    accepted_at(
-        &mut f,
-        "pr-kept",
-        "kept",
-        Some(&readable),
-        "2026-11-18T01:00:00Z",
-    );
-    ready(&mut f, "kept").unwrap();
-    assert_eq!(f.unit("kept")["state"], "ready");
+    assert_eq!(f.unit("lack")["state"], "draft");
 }
 
 // spec: specs/ap/unit.md#R63
 #[test]
 fn r63_the_refusal_comes_after_r46_and_before_the_copy() {
     let r = cited_repo();
-    let b = r.fetch();
-    r.commit(&[("specs/w.md", "- R1: a widget is listed twice.\n")]);
     let mut f = F::new();
     // R46 first.
-    let both = json!({"specs": ["specs/w.md#R1"], "read_first": ["docs/missing.txt"]});
+    let both = json!({"specs": ["specs/w.md#R9"], "read_first": ["docs/missing.txt"]});
     cited(&mut f, &r, "both", both);
-    accepted_at(&mut f, "pr-both", "both", Some(&b), "2026-11-18T01:00:00Z");
     let e = ready(&mut f, "both").unwrap_err();
     assert_eq!(e.code, "read_first_missing");
-    // Then the cited requirements, before the copy: no copy, no check, nothing applied.
-    cited(&mut f, &r, "cites", json!({"specs": ["specs/w.md#R1"]}));
-    accepted_at(
-        &mut f,
-        "pr-cites",
-        "cites",
-        Some(&b),
-        "2026-11-18T01:00:00Z",
-    );
+    // Then the cited clauses, before the copy: no copy, no check, nothing applied.
+    cited(&mut f, &r, "cites", json!({"specs": ["specs/w.md#R9"]}));
     let shown = r.shown();
     f.calls.clear();
     let e = ready(&mut f, "cites").unwrap_err();
     assert_eq!(
         (e.code.as_str(), e.after.as_deref()),
-        ("cited_requirement_changed", None)
+        ("clause_missing", None)
     );
     assert_eq!(gone(&f), (false, false, false), "{:?}", f.names());
     let git: Vec<&String> = (f.calls.iter())

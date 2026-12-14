@@ -1,7 +1,7 @@
 {
  "format": "ontology-schema/v1",
  "domain": "work",
- "version": 39,
+ "version": 40,
  "namespace": {
   "instance": "vps://palantirkc",
   "account": "root"
@@ -7172,97 +7172,6 @@
      ]
     },
     {
-     "code": "plan_not_reviewed",
-     "message": "No accepting plan review counts for this unit's plan as it stands: run ap unit review with the intent.",
-     "none": [
-      {
-       "all": [
-        {
-         "exists": "$unit"
-        },
-        {
-         "eq": [
-          "$unit.lane",
-          "objective"
-         ]
-        },
-        {
-         "present": "$intent"
-        },
-        {
-         "none": [
-          {
-           "any": [
-            {
-             "all": [
-              {
-               "present": "$unit.plan_digest"
-              },
-              {
-               "present": "$unit.plan_reviewed"
-              },
-              {
-               "eq": [
-                "$unit.plan_reviewed",
-                "$unit.plan_digest"
-               ]
-              }
-             ]
-            },
-            {
-             "all": [
-              {
-               "none": [
-                {
-                 "present": "$unit.plan_digest"
-                }
-               ]
-              },
-              {
-               "linked": {
-                "from": "$intent",
-                "link": "intent_reviews",
-                "where": {
-                 "all": [
-                  {
-                   "eq": [
-                    "kind",
-                    "plan"
-                   ]
-                  },
-                  {
-                   "eq": [
-                    "status",
-                    "closed"
-                   ]
-                  },
-                  {
-                   "eq": [
-                    "verdict",
-                    "accept"
-                   ]
-                  },
-                  {
-                   "gt": [
-                    "started_at",
-                    "$unit.added_at"
-                   ]
-                  }
-                 ]
-                }
-               }
-              }
-             ]
-            }
-           ]
-          }
-         ]
-        }
-       ]
-      }
-     ]
-    },
-    {
      "code": "page_digest_differs",
      "message": "Give the digest the unit stores, or amend the unit (amend_unit stores the digest of its page).",
      "none": [
@@ -7289,12 +7198,19 @@
     },
     {
      "code": "page_not_reviewed",
-     "message": "Review the page first: a review of kind page of the unit, closed accept, whose head is the page_digest the unit stores.",
+     "message": "Review the page first: a unit without a repository, of class contract or effect, needs a review of kind page of the unit, closed accept, whose head is the page_digest the unit stores.",
      "none": [
       {
        "all": [
         {
          "exists": "$unit"
+        },
+        {
+         "none": [
+          {
+           "present": "$unit.repository"
+          }
+         ]
         },
         {
          "in": [

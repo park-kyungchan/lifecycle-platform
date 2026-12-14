@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fast ont-sql v39 schema rehearsal for ontology/work.schema.json.
+# Fast ont-sql v40 schema rehearsal for ontology/work.schema.json.
 # Usage: bash ontology/rehearsal.sh /path/to/ont
 set -euo pipefail
 [[ $# == 1 ]] || { echo 'usage: rehearsal.sh /path/to/ont' >&2; exit 2; }
@@ -75,7 +75,7 @@ def created(res, kind):
     return next(e["id"] for e in res["edits"] if e["id"]["object_type"] == kind and e["change"] == "initial")
 
 
-# 1. Seed roles.json from deploy/roles.json and install work@39 into the fresh ont-sql store.
+# 1. Seed roles.json from deploy/roles.json and install work@40 into the fresh ont-sql store.
 all_roles = sorted(json.loads(ROLES_SRC.read_text(encoding="utf-8"))["principals"]["uid:0"])
 principals = {"uid:0": all_roles}
 if os.geteuid() != 0:
@@ -84,12 +84,12 @@ if os.geteuid() != 0:
 (STORE / "roles.json").chmod(0o644)
 
 schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
-assert schema["version"] == 39, schema["version"]
+assert schema["version"] == 40, schema["version"]
 inst = ok(["schema", "install", str(SCHEMA)])
-assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 39 and (STORE / "work.sqlite").is_file(), inst
+assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 40 and (STORE / "work.sqlite").is_file(), inst
 
 desc = ok(["describe"])
-assert desc["schema"]["work"]["version"] == 39
+assert desc["schema"]["work"]["version"] == 40
 assert len(desc["result"]["object_types"]) == len(schema["object_types"])
 assert len(desc["result"]["action_types"]) == len(schema["action_types"])
 
@@ -644,5 +644,25 @@ def hr_refused(rid, code, **changed):
 hr_refused("hr-older", "older_reading", observed_at=utc(NOW - 3600), load_x100=50)
 hr_refused("hr-machine", "declaration_changed", machine="another-machine", observed_at=utc(NOW + 60))
 
-print("v39 ont-sql rehearsal: ok")
+# 16. work@40: ready_unit asks no plan review and a page review only of a unit without a repository. A contract
+# unit of an intent with no plan review, with a repository and no page review, is made ready; a contract unit
+# without a repository and no page review is refused page_not_reviewed.
+intent_c = oid("intent", "rehearsal-v40")
+apply("draft_intent", "nl-intent", {"intent": intent_c, "origin": req_id, "outcome": "Third intent for the v40 rehearsal.", "first_user": "Rehearsal."})
+apply("add_criterion", "nl-crit", {"intent": intent_c, "statement": "Units start without a look.", "check": "bash ontology/rehearsal.sh /usr/local/bin/ont"})
+nl_yes = created(apply("record_request", "req-nl-yes", dict(req_p, kind="answer", words="Confirmed.", said_at=utc(NOW + 5))), "request")
+apply("route_request", "route-nl-yes", {"request": nl_yes, "subject": intent_c})
+apply("confirm_intent", "nl-confirm", {"intent": intent_c, "by": nl_yes})
+nl_unit = lambda key, extra: apply("add_unit", "nl-add-" + key, dict({
+    "unit": oid("unit", "nl-" + key), "lane": "objective", "class": "contract", "intent": intent_c,
+    "objective": "A contract unit with no look.", "write_set": ["rehearsal-nolook/" + key + ".md"],
+    "acceptance": [{"check": "./check", "kind": "invariant"}], "implementer": tier, "verifier": tier}, **extra))
+nl_unit("repo", {"repository": "owner/repo"})
+nl_unit("host", {})
+apply("ready_unit", "nl-ready-repo", {"unit": oid("unit", "nl-repo"), "intent": intent_c})
+refused(["action", "apply", "--client", "rehearsal"], "submission_criteria", now=tick(), failed="page_not_reviewed",
+        body={"action_type": "ready_unit", "request_id": "nl-ready-host", "agent": "rehearsal", "session": "rehearsal-lead",
+              "role": "lead", "parameters": {"unit": oid("unit", "nl-host"), "intent": intent_c}})
+
+print("v40 ont-sql rehearsal: ok")
 PY
