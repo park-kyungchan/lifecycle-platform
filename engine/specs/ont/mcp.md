@@ -19,7 +19,7 @@ Moved from crates/ont/README.md ("mcp") at cf328f3c07623d39f300cb3a84599bed30ca2
 - R11: `isError` is true exactly when the subcommand's exit code would not be 0: a refusal, `source_failed`, an internal failure (a panic inside one call is contained and answered `panic@<file>:<line>`).
 - R12: There is no `structuredContent`.
 - R13: Bounds: a request line over 1,048,576 bytes is answered `-32600` `request_too_large` and discarded as it is read;
-- R14: a `T` over 262,144 bytes (measured on the `text` bytes; the wire line is that text JSON-escaped and can be up to about twice as long) is replaced by the refusal `response_too_large` (with `bytes` and, for `ont_search` and `ont_log`, `retry_with_smaller_limit`: true);
+- R14: a `T` over 262,144 bytes (measured on the `text` bytes; the wire line is that text JSON-escaped and can be up to about twice as long) is replaced by the refusal `response_too_large` (with `bytes` and, for `ont_search` and `ont_log`, `retry_with_smaller_limit`: true); `ont_describe` takes the members `describe` takes (`read-sql.md` R26) and its `T` is at most 131,071 bytes (`read-sql.md` R41), so it is never replaced;
 - R15: `tools/list` is constant and at most 6,500 bytes.
 
 | Tool | Operation |

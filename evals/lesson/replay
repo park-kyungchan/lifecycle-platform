@@ -135,6 +135,19 @@ def ont(binary, store, request, op, describe=False):
     return out["result"]
 
 
+def described_types(a):
+    """The object types `ont describe` lists for the scope `lesson_record`, read through its pages (a scoped
+    describe answers whole entries a page at a time, `continuation` naming the next)."""
+    request, types = {"object_type": "lesson_record"}, []
+    for _ in range(1000):
+        desc = ont(a.ont, a.store, request, ["describe"], describe=True)
+        types += desc["object_types"]
+        if desc.get("continuation") is None:
+            return types
+        request = dict(request, continuation=desc["continuation"])
+    raise Stop("ont_failed")
+
+
 def objects(binary, store, where):
     """Every `lesson_record` object matching `where`, as {member: value} of the members in the value state."""
     found, cont = [], None
@@ -274,8 +287,7 @@ def replay(a, days):
     files = session_files(a.sessions)
     calls = read_calls(files, a.lesson_cwd, days)
     read_answers(files, calls)
-    desc = ont(a.ont, a.store, {}, ["describe"], describe=True)
-    declared = {p["name"] for t in desc["object_types"] if t.get("name") == "lesson_record" for p in t["properties"]}
+    declared = {p["name"] for t in described_types(a) if t.get("name") == "lesson_record" for p in t["properties"]}
     if not set(MEMBERS) <= declared:
         raise Stop("schema_missing_members")
     dates = set(days) | {p[0] for c in calls.values() if c["tool"] == "get" and (c["answer"] or {}).get("status") == "observed" and (p := parse_get(c["answer"]))}

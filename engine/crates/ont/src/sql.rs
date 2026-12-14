@@ -932,23 +932,6 @@ pub(crate) fn render(ctx: &Context, req: &RenderRequest, dir: &Path) -> Result<A
     crate::render::read_render(ctx, req, &source, &principal)
 }
 
-/// The describe request of the SQL core (R26): `DescribeRequest`'s members
-/// and `about`, `names`.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SqlDescribeRequest {
-    #[serde(default)]
-    op: Option<String>,
-    #[serde(default)]
-    domain: Option<String>,
-    #[serde(default)]
-    object_type: Option<String>,
-    #[serde(default)]
-    about: Option<String>,
-    #[serde(default)]
-    names: Option<bool>,
-}
-
 /// SQLITE_BUSY is `store_busy`, any other SQLite error `store_failure`.
 #[track_caller]
 fn sqlite_err(e: ont_sql::rusqlite::Error) -> Failure {
@@ -965,60 +948,24 @@ fn sqlite_err(e: ont_sql::rusqlite::Error) -> Failure {
     }
 }
 
-/// `describe` (R26 to R28): the request is checked before the open; the
-/// provenance is each domain's latest install, read in its own snapshot.
-/// `describe` from a typed [`DescribeRequest`] on `dir`.
+/// `describe` (R26 to R28, R40 to R43): the request is checked before the
+/// open; the provenance is each domain's latest install, read in its own
+/// snapshot. `describe` from a typed [`DescribeRequest`] on `dir`.
 pub(crate) fn describe_req(
     ctx: &Context,
     req: &DescribeRequest,
     dir: &Path,
 ) -> Result<Answer, Failure> {
-    describe_with(ctx, req, None, false, dir)
+    req.check()?;
+    describe_with(ctx, req, dir)
 }
 
 pub(crate) fn describe(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, Failure> {
-    let req: SqlDescribeRequest = crate::cli::parse_request(request)?;
-    if req.op.as_deref().is_some_and(|op| op != "describe") {
-        return Err(
-            Refusal::input("invalid_request", "/op", "must be describe when non-null").into(),
-        );
-    }
-    if req.object_type.is_some() && req.about.is_some() {
-        return Err(Refusal::input(
-            "invalid_request",
-            "/about",
-            "object_type or about, not both",
-        )
-        .into());
-    }
-    let SqlDescribeRequest {
-        op,
-        domain,
-        object_type,
-        about,
-        names,
-    } = req;
-    let describe = DescribeRequest {
-        op,
-        domain,
-        object_type,
-    };
-    describe_with(
-        ctx,
-        &describe,
-        about.as_deref(),
-        names.unwrap_or(false),
-        dir,
-    )
+    let req = DescribeRequest::parse(request)?;
+    describe_with(ctx, &req, dir)
 }
 
-fn describe_with(
-    ctx: &Context,
-    describe: &DescribeRequest,
-    about: Option<&str>,
-    names: bool,
-    dir: &Path,
-) -> Result<Answer, Failure> {
+fn describe_with(ctx: &Context, describe: &DescribeRequest, dir: &Path) -> Result<Answer, Failure> {
     let store = open_read_only(dir)?;
     let principal = read_principal(
         ctx,
@@ -1052,9 +999,8 @@ fn describe_with(
         describe,
         store.schema_set(),
         &provenance,
-        about,
-        names,
         &principal,
+        ctx.now,
     )
 }
 

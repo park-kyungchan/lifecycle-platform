@@ -698,7 +698,7 @@ fn sql_store_is_taken_by_describe_render_and_backup() {
     assert_eq!(command("describe")["options"], json!(["--sql-store"]));
     assert_eq!(
         command("describe")["notes"],
-        "lists views and args for readable object types; --sql-store: about?: string|null; names?: bool|null"
+        "{} is an index; domain or one scope (object_type, about?, action_type?, function?, view?: string|null) gives whole entries in pages (continuation?: string|null); names?: bool|null"
     );
     assert_eq!(command("backup")["options"], json!(["--sql-store"]));
     assert_eq!(
@@ -790,6 +790,14 @@ fn desk_pair() -> Pair {
     p.install_with(&desk_schema(), Some("example/desk"));
     p
 }
+/// `domains` of an index without the `whole_bytes` of each.
+fn without_whole(domains: &Value) -> Value {
+    let mut domains = domains.clone();
+    for d in domains.as_array_mut().unwrap() {
+        d.as_object_mut().unwrap().remove("whole_bytes");
+    }
+    domains
+}
 fn names(answer: &Value, list: &str) -> Vec<String> {
     answer["result"][list]
         .as_array()
@@ -859,7 +867,11 @@ fn describe_about_and_names_on_the_sql_core() {
     assert_eq!(card["result"]["functions"], json!([]));
     assert_eq!(card["result"]["sources"], json!([]));
     assert!(card["result"].get("interfaces").is_none(), "{card}");
-    assert_eq!(card["result"]["domains"], all["result"]["domains"]);
+    // `{}` is the index (R40): its domains carry `whole_bytes` besides.
+    assert_eq!(
+        card["result"]["domains"],
+        without_whole(&all["result"]["domains"])
+    );
     assert_eq!(card["schema"], all["schema"]);
     assert_eq!(
         card["authorization_revision"],
@@ -894,7 +906,7 @@ fn describe_about_and_names_on_the_sql_core() {
         assert!(!expected.is_empty(), "{list}");
         assert_eq!(named["result"][list], json!(expected), "{list}");
     }
-    assert_eq!(named["result"]["domains"], all["result"]["domains"]);
+    assert_eq!(named["result"]["domains"], card["result"]["domains"]);
     let both = describe(json!({"about":"card","names":true,"domain":"desk"}));
     assert_eq!(
         both["result"]["action_types"],
@@ -947,6 +959,409 @@ fn describe_about_and_names_work_via_store_flag() {
     let (code, answer) = p.one(false, &["backup"], &json!({}));
     assert_eq!(code, 0, "{answer}");
     assert!(answer["result"]["files"].is_array(), "{answer}");
+}
+
+/// The entry lists of a describe answer, in page order (`read-sql.md` R41).
+const LISTS: [&str; 7] = [
+    "object_types",
+    "interfaces",
+    "link_types",
+    "action_types",
+    "functions",
+    "sources",
+    "views",
+];
+const BOUND: usize = ont::describe::MAX_ANSWER_BYTES;
+
+/// A domain whose whole answer passes the bound: 120 action types with long
+/// descriptions (a first line of 200 bytes and a second line) and parameters,
+/// a type, a link, a function and a view; with `huge`, also an action whose
+/// entry alone passes the bound (800 parameters of 300-byte descriptions).
+fn big_schema(huge: bool) -> Value {
+    let long = |i: usize| format!("{} {i}\nA second line.", "é".repeat(100));
+    let mut actions = serde_json::Map::new();
+    let mut granted = vec![];
+    let rules = json!([{"create_object":"thing","set":{"name":"$name"}}]);
+    for i in 0..120 {
+        let name = format!("act_{i:03}");
+        let mut parameters = serde_json::Map::new();
+        for j in 0..5 {
+            parameters.insert(
+                format!("p{j}"),
+                json!({"type":"string","required":false,"description":"x".repeat(200)}),
+            );
+        }
+        parameters.insert("name".into(), json!({"type":"string","required":true}));
+        actions.insert(
+            name.clone(),
+            json!({"description":long(i),"parameters":parameters,"rules":rules}),
+        );
+        granted.push(name);
+    }
+    if huge {
+        let mut parameters = serde_json::Map::new();
+        for j in 0..800 {
+            parameters.insert(
+                format!("p{j:03}"),
+                json!({"type":"string","required":false,"description":"y".repeat(300)}),
+            );
+        }
+        parameters.insert("name".into(), json!({"type":"string","required":true}));
+        actions.insert(
+            "huge".into(),
+            json!({"description":"Many parameters.","parameters":parameters,"rules":rules}),
+        );
+        granted.push("huge".into());
+    }
+    json!({
+        "format":"ontology-schema/v1","domain":"big","version":1,
+        "namespace":{"instance":"test","account":"big"},
+        "object_types":{"thing":{"description":long(0),"owner":"ontology",
+            "primary_key":{"from":"$action_id"},"title":"name",
+            "properties":{"name":{"type":"string","required":false},
+                "other":{"type":{"ref":"thing"},"required":false}}}},
+        "link_types":{"thing_other":{"from":"thing","via":"other","to":"thing",
+            "cardinality":"many_to_one","names":{"forward":"other","reverse":"others"}}},
+        "action_types":actions,
+        "functions":{"look":{"description":"A synthetic function.",
+            "parameters":{"word":{"type":"string","required":true}},
+            "program":"/bin/true","answer_bytes":64,"timeout_ms":1000}},
+        "grants":[{"principal":"agent","read":["thing"],"actions":granted}],
+        "views":{"things":{"object_type":"thing","order":[{"property":"name","direction":"asc"}],
+            "columns":[{"header":"Name","property":"name"}]}}
+    })
+}
+
+/// Every page of `request` on the SQL core, following each continuation;
+/// every line within the bound, its newline included.
+fn pages(p: &Pair, request: &Value) -> Vec<Value> {
+    let mut out: Vec<Value> = vec![];
+    let mut request = request.clone();
+    loop {
+        let (code, line) = p.run(true, NOW, &["describe"], &request);
+        assert_eq!(code, 0, "{request}: {line}");
+        assert!(line.len() <= BOUND, "{request}: {}", line.len());
+        let answer: Value = serde_json::from_str(&line).unwrap();
+        let next = answer["result"]["continuation"].clone();
+        out.push(answer);
+        match next {
+            Value::String(c) => request["continuation"] = json!(c),
+            Value::Null => return out,
+            other => panic!("{other}"),
+        }
+        assert!(out.len() < 100, "{request}");
+    }
+}
+
+/// The answer the pages make together: the first page's envelope and
+/// `domains`, each list the lists of every page in order, without `form` and
+/// `continuation` (today's whole answer). Every page has the same envelope
+/// and `domains` and the form `entries`.
+fn joined(pages: &[Value]) -> Value {
+    let mut whole = pages[0].clone();
+    for page in pages {
+        assert_eq!(page["result"]["form"], "entries", "{page}");
+        assert_eq!(page["result"]["domains"], pages[0]["result"]["domains"]);
+        assert_eq!(page["schema"], pages[0]["schema"]);
+        assert_eq!(
+            page["authorization_revision"],
+            pages[0]["authorization_revision"]
+        );
+    }
+    let result = whole["result"].as_object_mut().unwrap();
+    result.remove("form");
+    result.remove("continuation");
+    for list in LISTS {
+        let all: Vec<Value> = pages
+            .iter()
+            .flat_map(|p| p["result"][list].as_array().cloned().unwrap_or_default())
+            .collect();
+        if list == "interfaces" && all.is_empty() {
+            result.remove(list);
+        } else {
+            result.insert(list.into(), json!(all));
+        }
+    }
+    whole
+}
+
+/// `list` of each answer in turn: the entries of several domains, by kind
+/// and then by domain as one answer lists them.
+fn merged(wholes: &[&Value], list: &str) -> Vec<Value> {
+    wholes
+        .iter()
+        .flat_map(|w| w["result"][list].as_array().cloned().unwrap_or_default())
+        .collect()
+}
+
+/// The bytes of the line `ont` prints for `answer`.
+fn line_bytes(answer: &Value) -> usize {
+    answer.to_string().len() + 1
+}
+
+#[test]
+fn describe_without_scope_answers_the_index_under_the_bound() {
+    // spec: specs/ont/read-sql.md#R40
+    // spec: specs/ont/read-sql.md#R41
+    let p = desk_pair();
+    p.install(&big_schema(false));
+    let (code, line) = p.run(true, NOW, &["describe"], &json!({}));
+    assert_eq!(code, 0, "{line}");
+    assert!(line.len() <= BOUND, "{}", line.len());
+    let index: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(index["result"]["form"], "index");
+    assert_eq!(index["result"]["continuation"], Value::Null);
+    // The envelope is today's: the pins of every listed domain, the revision.
+    let pinned: Vec<&String> = index["schema"].as_object().unwrap().keys().collect();
+    assert_eq!(pinned, ["big", "board", "desk"]);
+    assert_eq!(index["schema"]["big"]["version"], 1);
+    assert!(index["authorization_revision"].is_u64(), "{index}");
+    // Each domain's `whole_bytes` is the bytes of its unbounded answer,
+    // which its pages joined give.
+    let mut wholes = vec![];
+    for d in index["result"]["domains"].as_array().unwrap() {
+        let whole = joined(&pages(&p, &json!({"domain":d["domain"]})));
+        assert_eq!(d["whole_bytes"], json!(line_bytes(&whole)), "{d}");
+        wholes.push(whole);
+    }
+    assert!(wholes[0].to_string().len() > BOUND);
+    assert_eq!(index["result"]["domains"][1]["repository"], "example/board");
+    // The unbounded `{}`: every domain's entries, by kind then domain.
+    let mut all = wholes[0].clone();
+    all["schema"] = index["schema"].clone();
+    all["result"]["domains"] = without_whole(&index["result"]["domains"]);
+    let wholes: Vec<&Value> = wholes.iter().collect();
+    for list in LISTS {
+        let entries = merged(&wholes, list);
+        if list == "interfaces" && entries.is_empty() {
+            all["result"].as_object_mut().unwrap().remove(list);
+        } else {
+            all["result"][list] = json!(entries);
+        }
+    }
+    assert_eq!(index["result"]["whole_bytes"], json!(line_bytes(&all)));
+    // Each entry in its index form: a name, a one-line description of at
+    // most 160 bytes cut at a character boundary, `from` and `to` of a link,
+    // `object_type` of a view.
+    let one_line = |d: &Value| -> Value {
+        let Some(text) = d.as_str() else {
+            return Value::Null;
+        };
+        let first = text.lines().next().unwrap_or("");
+        let mut end = first.len().min(160);
+        while !first.is_char_boundary(end) {
+            end -= 1;
+        }
+        json!(first[..end])
+    };
+    for list in LISTS {
+        let short: Vec<Value> = all["result"][list]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(|e| match list {
+                "link_types" => {
+                    json!({"domain":e["domain"],"name":e["name"],"from":e["from"],"to":e["to"]})
+                }
+                "views" => {
+                    json!({"domain":e["domain"],"name":e["name"],"object_type":e["object_type"]})
+                }
+                "sources" => json!({"domain":e["domain"],"name":e["name"]}),
+                _ => {
+                    json!({"domain":e["domain"],"name":e["name"],"description":one_line(&e["description"])})
+                }
+            })
+            .collect();
+        assert!(!short.is_empty(), "{list}");
+        assert_eq!(index["result"][list], json!(short), "{list}");
+    }
+    let first = &index["result"]["action_types"][0];
+    assert_eq!(first["name"], "act_000");
+    assert_eq!(first["description"], json!("é".repeat(80)));
+    // `names: false` is the index too; `names: true` lists every entry by name.
+    let (_, same) = p.run(true, NOW, &["describe"], &json!({"names":false}));
+    assert_eq!(same, line);
+    let named = joined(&pages(&p, &json!({"names":true})));
+    for list in LISTS {
+        let expected: Vec<Value> = index["result"][list]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| json!({"domain":e["domain"],"name":e["name"]}))
+            .collect();
+        assert_eq!(named["result"][list], json!(expected), "{list}");
+    }
+}
+
+#[test]
+fn describe_scoped_pages_join_to_the_whole_answer() {
+    // spec: specs/ont/read-sql.md#R41
+    // spec: specs/ont/read-sql.md#R43
+    let p = desk_pair();
+    p.install(&big_schema(false));
+    let big_pages = pages(&p, &json!({"domain":"big"}));
+    assert!(big_pages.len() > 1, "{}", big_pages.len());
+    assert_eq!(big_pages[0]["schema"].as_object().unwrap().len(), 1);
+    let big = joined(&big_pages);
+    let desk = joined(&pages(&p, &json!({"domain":"desk"})));
+    let board = joined(&pages(&p, &json!({"domain":"board"})));
+    let acts: Vec<String> = (0..120).map(|i| format!("act_{i:03}")).collect();
+    assert_eq!(names(&big, "action_types"), acts);
+    assert_eq!(names(&big, "object_types"), ["thing"]);
+    assert_eq!(names(&big, "link_types"), ["thing_other"]);
+    assert_eq!(names(&big, "functions"), ["look"]);
+    assert_eq!(names(&big, "views"), ["things"]);
+    // A page holds whole entries: each listed entry is as its domain lists it.
+    assert_eq!(
+        big["result"]["action_types"][7]["parameters"]
+            .as_array()
+            .unwrap()
+            .len(),
+        6
+    );
+    // `object_type` keeps every admitted action and function, as today.
+    let thing = joined(&pages(&p, &json!({"object_type":"thing"})));
+    assert_eq!(names(&thing, "object_types"), ["thing"]);
+    assert_eq!(names(&thing, "views"), ["things"]);
+    for list in ["action_types", "functions", "sources"] {
+        assert_eq!(
+            thing["result"][list],
+            json!(merged(&[&big, &board, &desk], list)),
+            "{list}"
+        );
+    }
+    // `about` keeps the actions with a rule on the type.
+    let about = pages(&p, &json!({"about":"thing","domain":"big"}));
+    assert!(about.len() > 1);
+    let about = joined(&about);
+    assert_eq!(
+        about["result"]["action_types"],
+        big["result"]["action_types"]
+    );
+    assert_eq!(about["result"]["functions"], json!([]));
+    // One action type, function or view by name.
+    let one = |request: Value| -> Value {
+        let all = pages(&p, &request);
+        assert_eq!(all.len(), 1, "{request}");
+        let only = joined(&all);
+        assert_eq!(only["result"]["domains"], without_whole(&index_domains(&p)));
+        only
+    };
+    let act = one(json!({"action_type":"act_007"}));
+    assert_eq!(
+        act["result"]["action_types"],
+        json!([big["result"]["action_types"][7].clone()])
+    );
+    for list in [
+        "object_types",
+        "link_types",
+        "functions",
+        "sources",
+        "views",
+    ] {
+        assert_eq!(act["result"][list], json!([]), "{list}");
+    }
+    assert!(act["result"].get("interfaces").is_none());
+    let lookup = one(json!({"function":"lookup"}));
+    assert_eq!(lookup["result"]["functions"], desk["result"]["functions"]);
+    assert_eq!(lookup["result"]["action_types"], json!([]));
+    let cards = one(json!({"view":"cards"}));
+    assert_eq!(names(&cards, "views"), ["cards"]);
+    assert_eq!(cards["result"]["object_types"], json!([]));
+    for (request, list) in [
+        (json!({"view":"secrets"}), "views"),
+        (json!({"view":"absent"}), "views"),
+        (json!({"function":"absent"}), "functions"),
+    ] {
+        assert_eq!(one(request.clone())["result"][list], json!([]), "{request}");
+    }
+    let (code, answer) = p.one(
+        true,
+        &["describe"],
+        &json!({"action_type":"act_007","domain":"desk"}),
+    );
+    assert_eq!(code, 0, "{answer}");
+    assert_eq!(answer["result"]["action_types"], json!([]));
+    assert_eq!(answer["result"]["form"], "entries");
+    assert_eq!(answer["result"]["continuation"], Value::Null);
+    // At most one scope; the later one is refused.
+    for (request, field) in [
+        (json!({"object_type":"thing","view":"things"}), "/view"),
+        (json!({"action_type":"a","function":"f"}), "/function"),
+        (json!({"about":"thing","action_type":"a"}), "/action_type"),
+        (json!({"object_type":"thing","about":"thing"}), "/about"),
+        (json!({"continuation":7}), "/continuation"),
+    ] {
+        let (code, answer) = p.one(true, &["describe"], &request);
+        assert_eq!(code, 2, "{request}");
+        refused(&answer, "invalid_request", field);
+    }
+    // A continuation is for the request it was issued for.
+    let token = big_pages[0]["result"]["continuation"].as_str().unwrap();
+    for request in [
+        json!({"about":"thing","domain":"big","continuation":token}),
+        json!({"domain":"big","names":true,"continuation":token}),
+        json!({"continuation":token}),
+        json!({"domain":"big","continuation":"d1:0:0000000000000000"}),
+        json!({"domain":"big","continuation":"l1:a1"}),
+        json!({"domain":"big","continuation":format!("{token}0")}),
+    ] {
+        let (code, answer) = p.one(true, &["describe"], &request);
+        assert_eq!(code, 2, "{request}: {answer}");
+        refused(&answer, "invalid_continuation", "/continuation");
+    }
+    let (code, answer) = p.one(
+        true,
+        &["describe"],
+        &json!({"domain":"big","names":false,"continuation":token}),
+    );
+    assert_eq!(code, 0, "{answer}");
+    assert_eq!(answer, big_pages[1]);
+}
+
+/// `domains` of the index, each with its `whole_bytes`.
+fn index_domains(p: &Pair) -> Value {
+    let (_, index) = p.one(true, &["describe"], &json!({}));
+    index["result"]["domains"].clone()
+}
+
+#[test]
+fn describe_an_entry_over_the_bound_is_its_index_form() {
+    // spec: specs/ont/read-sql.md#R42
+    let p = Pair::new();
+    p.install(&big_schema(true));
+    let (code, answer) = p.one(true, &["describe"], &json!({"action_type":"huge"}));
+    assert_eq!(code, 0, "{answer}");
+    let entry = &answer["result"]["action_types"][0];
+    assert_eq!(
+        entry.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["description", "domain", "name", "whole_bytes"]
+    );
+    assert_eq!(entry["description"], "Many parameters.");
+    assert!(
+        entry["whole_bytes"].as_u64().unwrap() > 800 * 300,
+        "{entry}"
+    );
+    assert_eq!(answer["result"]["continuation"], Value::Null);
+    // In the domain's pages it keeps its place, after the entries before it.
+    let all = joined(&pages(&p, &json!({"domain":"big"})));
+    let actions = all["result"]["action_types"].as_array().unwrap();
+    assert_eq!(actions.len(), 121);
+    assert_eq!(actions[120], *entry);
+    assert!(actions[119]["parameters"].is_array());
+    // The index lists it as any other, without its size.
+    let (_, index) = p.one(true, &["describe"], &json!({}));
+    assert_eq!(
+        index["result"]["action_types"][120],
+        json!({"domain":"big","name":"huge","description":"Many parameters."})
+    );
+    assert!(
+        index["result"]["domains"][0]["whole_bytes"]
+            .as_u64()
+            .unwrap()
+            > 800 * 300
+    );
 }
 
 #[test]

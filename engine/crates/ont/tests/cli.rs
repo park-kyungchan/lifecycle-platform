@@ -339,7 +339,11 @@ fn describe_lists_only_what_one_grant_view_admits() {
         run(&["--store", &t.store(), "schema", "install", &file], b"").0,
         0
     );
-    let (code, ans) = run(&["--store", &t.store(), "describe"], b"{}");
+    // The domain's whole entries (`{}` answers the index, read-sql.md R40).
+    let (code, ans) = run(
+        &["--store", &t.store(), "describe"],
+        br#"{"domain":"work"}"#,
+    );
     assert_eq!(code, 0, "{ans}");
     assert_eq!(ans["result"]["domains"][0]["domain"], "work");
     assert_eq!(ans["result"]["object_types"].as_array().unwrap().len(), 1);
