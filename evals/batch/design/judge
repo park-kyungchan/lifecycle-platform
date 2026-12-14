@@ -1,0 +1,73 @@
+#!/usr/bin/env -S python3 -I -B
+"""The design suite's judge requests: one rubric-scoring request for each answer read of one model, written for a
+judge of the other family.
+
+  judge --clone <lifecycle-platform> [--rev origin/main] --answers <results file> --answer-model <id>
+        --model <judge id> --out <dir> [--samples <3..9>] [--max-tokens <1024..8000>]
+
+`--samples` and `--max-tokens` are those the answers were built with (defaults 3 and 8000): the answer requests are
+built again to know the brief of each key. Writes <dir>/requests.jsonl and prints one JSON line. Calls no model and
+opens no socket. Every refusal is {"status":"<code>"} with exit 2 and nothing written. Contract:
+evals/batch/design/README.md.
+"""
+import importlib.machinery
+import importlib.util
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def load(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+L = load("batch_lib", os.path.join(HERE, "..", "lib.py"))
+E = load("evals_common", os.path.join(HERE, "..", "evals", "common.py"))
+E.L = L
+D = load("design_common", os.path.join(HERE, "common.py"))
+D.L, D.E = L, E
+
+
+def parse(argv):
+    p = E.Parser(add_help=False, allow_abbrev=False)
+    p.add_argument("--clone", required=True)
+    p.add_argument("--rev", default="origin/main")
+    p.add_argument("--answers", required=True)
+    p.add_argument("--answer-model", required=True)
+    p.add_argument("--model", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--samples", default="3")
+    p.add_argument("--max-tokens", default="8000")
+    a = p.parse_args(argv)
+    if not a.clone or not a.out or not a.answers or not a.rev or a.rev.startswith("-"):
+        raise L.Refuse("usage")
+    a.samples = E.integer(a.samples, 3, 9)
+    a.max_tokens = E.integer(a.max_tokens, 1024, 8000)
+    return a
+
+
+def run(argv):
+    a = parse(argv)
+    clone, answers, out = E.paths(a.clone, a.answers, a.out)
+    if D.family(a.answer_model) == D.family(a.model):
+        raise L.Refuse("same_family")
+    repo = D.Repo(clone, a.rev)
+    asked = D.answer_requests(repo, a.answer_model, a.samples, a.max_tokens)
+    counts, got = D.results(answers, {r[2] for r in asked})
+    system = repo.text(D.JUDGE_PROMPT)
+    lines = []
+    for case, _, key, _ in asked:
+        how, text = got.get(key, (None, None))
+        if how == "read":
+            lines.append(D.judge_request(repo, a.model, case, key, text, system)[1])
+    L.write_files(out, [("requests.jsonl", E.lines_file(lines))])
+    return {"status": "ok", "model": a.model, "answer_model": a.answer_model, "answers": len(lines),
+            "requests": len(lines), "commit": repo.commit, "counts": counts}, 0
+
+
+if __name__ == "__main__":
+    sys.exit(L.main(run))
