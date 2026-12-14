@@ -1,0 +1,445 @@
+#!/usr/bin/env -S python3 -I -B
+"""The drill: a question set put to one fresh read-only Claude stage, and its record.
+
+  run --questions FILE --out DIR [--key FILE] [--model opus] [--store-dir /var/lib/ontology-platform/ont/v2]
+      [--account /root/.claude]
+
+FILE holds one question a line (empty lines skipped). DIR is absent or an empty directory. The program writes
+DIR/prompt.md (the questions numbered, the sentence that only `ont` read verbs and `ap status` may be used, the
+marker call `: Q<n>` before the calls of question n, and the closing lines `Q<n> | answered|unanswered | <answer>`;
+no path), makes the empty DIR/cwd and starts ONE stage by `ap run` (on the PATH): role reviewer, runtime claude,
+permission_mode auto, limits {scratch: DIR/scratch, read_only: [the store directory]}, answer DIR/answer.md. The
+stage sees the store read-only and nothing else of the host's state (specs/ap/run-limits.md R1, R16). There is no
+retry of the stage.
+
+Then it reads the stage's record (DIR/answer.md.run.json), the stream (DIR/answer.md.stream.jsonl, only for the
+session id when the record lacks it), the session record of the launch's home
+(<home>/projects/*/<session>.jsonl) and the answer, and writes DIR/record.json and DIR/record.md:
+  {"session","start","end","questions":[{"n","answered","matches_key","calls","seconds","context_tokens",
+   "manual_joins","first_tried","answer"}],"invalid"}
+A question's calls are the tool calls after its marker and before the next marker; its seconds run from its marker
+to the next marker or the session's last line; its context tokens are input, cache read and cache write of the
+messages of its span (one message once, by its id); a manual join is a call that pipes `ont` output into python,
+jq or awk, or loops over `ont` calls; first_tried is `function:NAME`, `view:NAME` or `object_type:NAME` of its first
+`ont` call (`verb:NAME` when that call names none). matches_key: the key's line `Q<n> expect: <regex>` searched in
+the stage's one-line answer; null without a key or without a line for n. invalid: `store_not_found` when every store
+call (`ont` or `ap status`) answered store_not_found, `no_marker` when no marker was seen; such a run is kept.
+The record holds counts, the one-line answers (at most 300 characters each) and nothing else of the session: no
+command, no tool output.
+
+Exit 0 with a record; 2 on usage, with {"error":{"code","field","detail"}} on standard error, or on a refusal of
+`ap run`, whose error is passed on unchanged. Standard library only.
+"""
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+DEFAULT_STORE = "/var/lib/ontology-platform/ont/v2"
+DEFAULT_ACCOUNT = "/root/.claude"
+VALUED = ("--questions", "--out", "--key", "--model", "--store-dir", "--account")
+ANSWER_MAX = 300
+MARKER = re.compile(r"\s*:\s*Q([1-9][0-9]*)\s*;?\s*")
+ANSWER_LINE = re.compile(r"\s*[*`]*Q([1-9][0-9]*)[*`]*\s*\|\s*(answered|unanswered)\s*\|\s?(.*)")
+KEY_LINE = re.compile(r"Q([1-9][0-9]*)\s+expect:\s?(.*)")
+ONT_CALL = re.compile(r"(?:^|(?<=[\s;&|(`{]))(?:[\w./-]*/)?ont(?=\s|$)")
+AP_STATUS = re.compile(r"(?:^|(?<=[\s;&|(`{]))(?:[\w./-]*/)?ap\s+status\b")
+PIPE_INTO = re.compile(r"\|\s*(?:[\w./-]*/)?(?:python3?(?:\.\d+)?|jq|g?awk|mawk)\b")
+LOOP = re.compile(r"\b(?:for|while|until)\b.*?\bdo\b", re.S)
+XARGS = re.compile(r"\bxargs\b")
+ONT_VALUED = ("--store", "--sql-store", "--client")
+FIRST_NAMED = (("view", re.compile(r'"view"\s*:\s*"([^"\\]{1,128})"')),
+               ("object_type", re.compile(r'"object_type"\s*:\s*"([^"\\]{1,128})"')))
+READ_VERBS = "describe, get, search, around, aggregate, log, render, fn and action list"
+
+
+class Usage(Exception):
+    def __init__(self, code, field, detail=None):
+        super().__init__(code)
+        self.error = {"code": code, "field": field, "detail": detail}
+
+
+def options(argv):
+    got, i = {}, 0
+    while i < len(argv):
+        word = argv[i]
+        if word in VALUED and word not in got and i + 1 < len(argv) and argv[i + 1] != "":
+            got[word] = argv[i + 1]
+            i += 2
+        else:
+            raise Usage("usage", "args", {"word": word})
+    for name in ("--questions", "--out"):
+        if name not in got:
+            raise Usage("usage", name, "required")
+    return got
+
+
+def read_lines(path, field):
+    try:
+        return Path(path).read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        raise Usage("unreadable", field, None)
+
+
+def read_questions(path):
+    questions = [line.strip() for line in read_lines(path, "--questions") if line.strip()]
+    if not questions:
+        raise Usage("no_questions", "--questions", None)
+    return questions
+
+
+def read_key(path, count):
+    """{n: compiled regex} of the lines `Q<n> expect: <regex>`; another nonempty line or a bad regex is usage."""
+    key = {}
+    for number, line in enumerate(read_lines(path, "--key"), 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        m = KEY_LINE.fullmatch(line.strip())
+        if not m or not 1 <= int(m.group(1)) <= count or int(m.group(1)) in key:
+            raise Usage("key_line", "--key", {"line": number})
+        try:
+            key[int(m.group(1))] = re.compile(m.group(2))
+        except re.error:
+            raise Usage("key_line", "--key", {"line": number})
+    return key
+
+
+def prompt_text(questions):
+    lines = [
+        "You answer the questions below from the Ontology store alone, each in turn, in their order.",
+        "",
+        "Only the read verbs of `ont` (" + READ_VERBS + ") and `ap status` may be used: run no other command, "
+        "change nothing, write no file, and start no other agent. `ont help` and `ont <verb> --help` tell their "
+        "forms.",
+        "",
+        "Before the first call of question n, run the marker call `: Q<n>` as its own Bash call (for question 3: "
+        "`: Q3`), and nothing else in that call. Run the marker of a question once, even when you find no call for "
+        "it.",
+        "",
+        "End your answer with one line a question, in the order of the questions and nothing after them:",
+        "`Q<n> | answered | <the answer in one line>` when the store answered it, else "
+        "`Q<n> | unanswered | <in one line, what was missing>`.",
+        "",
+        "The questions:",
+        "",
+    ]
+    lines += ["%d. %s" % (n, q) for n, q in enumerate(questions, 1)]
+    return "\n".join(lines) + "\n"
+
+
+def prepare(out):
+    """DIR absent or empty; makes it (mode 0700), DIR/cwd (empty), and returns the resolved DIR."""
+    path = Path(out)
+    if path.is_symlink() or path.exists() and (not path.is_dir() or any(path.iterdir())):
+        raise Usage("out_not_empty", "--out", None)
+    try:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = Path(os.path.realpath(path))
+        (path / "cwd").mkdir(mode=0o700)
+    except OSError:
+        raise Usage("out_unwritable", "--out", None)
+    return path
+
+
+def jsonl(path):
+    try:
+        fh = open(path, encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    with fh:
+        for raw in fh:
+            try:
+                o = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(o, dict):
+                yield o
+
+
+def read_json(path):
+    try:
+        o = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return {}
+    return o if isinstance(o, dict) else {}
+
+
+def session_of(run_record, stream):
+    session = run_record.get("session")
+    if isinstance(session, str) and session:
+        return session
+    for o in jsonl(stream):
+        if o.get("type") == "system" and isinstance(o.get("session_id"), str):
+            return o["session_id"]
+    return None
+
+
+def session_file(run_record, account, session):
+    if not session or "/" in session or session.startswith("."):
+        return None
+    home = run_record.get("home")
+    home = Path(home) if isinstance(home, str) and home else Path(account) / "homes" / session
+    found = sorted((home / "projects").glob("*/" + session + ".jsonl")) if (home / "projects").is_dir() else []
+    return found[0] if found else None
+
+
+def stamp(text):
+    try:
+        return datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def count(x):
+    return x if isinstance(x, int) and not isinstance(x, bool) and x > 0 else 0
+
+
+def result_text(block):
+    content = block.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and isinstance(b.get("text"), str))
+    return ""
+
+
+def ont_words(command):
+    """The words of the first `ont` call of a command: (verb, name or None), or None when it calls no `ont`."""
+    m = ONT_CALL.search(command)
+    if not m:
+        return None
+    try:
+        words = shlex.split(command[m.end():], comments=False)
+    except ValueError:
+        words = command[m.end():].split()
+    i = 0
+    while i < len(words) and words[i].startswith("-"):
+        i += 2 if words[i] in ONT_VALUED else 1
+    verb = words[i] if i < len(words) else None
+    if verb == "fn" and i + 1 < len(words) and not words[i + 1].startswith("-"):
+        return "fn", words[i + 1]
+    if verb == "action" and i + 1 < len(words):
+        return "action " + words[i + 1], None
+    return verb, None
+
+
+def first_tried(command):
+    words = ont_words(command)
+    if words is None:
+        return None
+    verb, name = words
+    if verb == "fn" and name:
+        return "function:" + name
+    for kind, pattern in FIRST_NAMED:
+        m = pattern.search(command)
+        if m:
+            return kind + ":" + m.group(1)
+    return "verb:" + (verb or "")
+
+
+def manual_join(command):
+    m = ONT_CALL.search(command)
+    if not m:
+        return False
+    if PIPE_INTO.search(command, m.end()):
+        return True
+    for pattern in (LOOP, XARGS):
+        around = pattern.search(command)
+        if around and ONT_CALL.search(command, around.end()):
+            return True
+    return False
+
+
+def read_session(path):
+    """The ordered tool calls (time, id, command or None, marker n or None), the messages (id -> first time, marker
+    n or None, tokens), the tool results (id -> text) and the last time of the session record."""
+    calls, messages, results, last = [], {}, {}, None
+    for o in jsonl(path) if path else ():
+        ts = stamp(o.get("timestamp")) if o.get("timestamp") else None
+        if ts and (last is None or ts > last):
+            last = ts
+        m = o.get("message")
+        if not isinstance(m, dict) or not isinstance(m.get("content"), list):
+            continue
+        if o.get("type") == "user":
+            for b in m["content"]:
+                if isinstance(b, dict) and b.get("type") == "tool_result" and isinstance(b.get("tool_use_id"), str):
+                    results[b["tool_use_id"]] = result_text(b)
+            continue
+        if o.get("type") != "assistant" or not isinstance(m.get("id"), str):
+            continue
+        u = m.get("usage") if isinstance(m.get("usage"), dict) else {}
+        tokens = (count(u.get("input_tokens")), count(u.get("cache_read_input_tokens")),
+                  count(u.get("cache_creation_input_tokens")))
+        rec = messages.setdefault(m["id"], {"ts": ts, "marker": None, "tokens": tokens})
+        rec["tokens"] = tuple(max(a, b) for a, b in zip(rec["tokens"], tokens))
+        for b in m["content"]:
+            if not (isinstance(b, dict) and b.get("type") == "tool_use"):
+                continue
+            inp = b.get("input") if isinstance(b.get("input"), dict) else {}
+            command = inp.get("command") if b.get("name") == "Bash" and isinstance(inp.get("command"), str) else None
+            mk = MARKER.fullmatch(command) if command is not None else None
+            marker = int(mk.group(1)) if mk else None
+            if marker is not None:
+                rec["marker"] = marker
+            calls.append({"ts": ts, "id": b.get("id"), "command": command, "marker": marker, "message": m["id"]})
+    return calls, messages, results, last
+
+
+def measure(calls, messages, results, last, count_q):
+    """Per question n (1..count_q): calls, seconds, context tokens, manual joins, first tried; and the reason the run
+    is invalid, or None."""
+    rows = {n: {"calls": 0, "seconds": 0.0, "context_tokens": 0, "manual_joins": 0, "first_tried": None}
+            for n in range(1, count_q + 1)}
+    markers = [c for c in calls if c["marker"] is not None]
+    # The spans: from each marker to the next marker or the session's last time.
+    for i, mk in enumerate(markers):
+        row = rows.get(mk["marker"])
+        end = markers[i + 1]["ts"] if i + 1 < len(markers) else last
+        if row is not None and mk["ts"] and end and end > mk["ts"]:
+            row["seconds"] += (end - mk["ts"]).total_seconds()
+    # The calls, in order, each in the span of the last marker before it.
+    current, message_span = None, {}
+    for c in calls:
+        if c["marker"] is not None:
+            current = c["marker"]
+            continue
+        row = rows.get(current)
+        if row is None:
+            continue
+        row["calls"] += 1
+        command = c["command"] or ""
+        if manual_join(command):
+            row["manual_joins"] += 1
+        if row["first_tried"] is None:
+            row["first_tried"] = first_tried(command)
+    # The messages, in order of their first line: a message that holds a marker is that marker's, else the span's.
+    current = None
+    for mid, rec in messages.items():
+        if rec["marker"] is not None:
+            current = rec["marker"]
+        message_span[mid] = current
+    for mid, n in message_span.items():
+        if n in rows:
+            rows[n]["context_tokens"] += sum(messages[mid]["tokens"])
+    for row in rows.values():
+        row["seconds"] = round(row["seconds"], 1)
+    store_calls = [c for c in calls if c["marker"] is None and c["command"]
+                   and (ONT_CALL.search(c["command"]) or AP_STATUS.search(c["command"]))]
+    invalid = None
+    if store_calls and all("store_not_found" in results.get(c["id"], "") for c in store_calls):
+        invalid = "store_not_found"
+    elif not markers:
+        invalid = "no_marker"
+    return rows, invalid
+
+
+def read_answers(path):
+    """{n: (answered, one-line answer)} of the answer's lines `Q<n> | answered|unanswered | <answer>`; the last
+    line of a number counts."""
+    answers = {}
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return answers
+    for line in text.splitlines():
+        m = ANSWER_LINE.fullmatch(line.rstrip())
+        if m:
+            answer = m.group(3).strip().strip("`").strip()
+            answers[int(m.group(1))] = (m.group(2) == "answered", answer[:ANSWER_MAX])
+    return answers
+
+
+def cell(value):
+    if value is None:
+        return "-"
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    return str(value).replace("|", "\\|")
+
+
+def markdown(record):
+    lines = ["# Drill record", "",
+             "- session: %s" % cell(record["session"]),
+             "- start: %s" % cell(record["start"]),
+             "- end: %s" % cell(record["end"]),
+             "- invalid: %s" % cell(record["invalid"]), "",
+             "| Q | answered | matches key | calls | seconds | context tokens | manual joins | first tried | answer |",
+             "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+    for q in record["questions"]:
+        lines.append("| " + " | ".join(cell(q[k]) for k in (
+            "n", "answered", "matches_key", "calls", "seconds", "context_tokens", "manual_joins", "first_tried",
+            "answer")) + " |")
+    return "\n".join(lines) + "\n"
+
+
+def main(argv):
+    got = options(argv)
+    questions = read_questions(got["--questions"])
+    key = read_key(got["--key"], len(questions)) if "--key" in got else None
+    store_dir = os.path.abspath(got.get("--store-dir", DEFAULT_STORE))
+    account = os.path.abspath(got.get("--account", DEFAULT_ACCOUNT))
+    out = prepare(got["--out"])
+    prompt = out / "prompt.md"
+    prompt.write_text(prompt_text(questions), encoding="utf-8")
+    answer = out / "answer.md"
+    request = {
+        "role": "reviewer",
+        "runtime": "claude",
+        "account": account,
+        "model": got.get("--model", "opus"),
+        "permission_mode": "auto",
+        "cwd": str(out / "cwd"),
+        "prompt": str(prompt),
+        "out": str(answer),
+        "limits": {"scratch": str(out / "scratch"), "read_only": [store_dir]},
+    }
+    try:
+        done = subprocess.run(["ap", "run"], input=json.dumps(request), capture_output=True, text=True)
+    except OSError:
+        raise Usage("ap_unavailable", "ap", None)
+    if done.returncode == 2:
+        sys.stderr.write(done.stderr)
+        return 2
+    run_record = read_json(str(answer) + ".run.json")
+    if not run_record:
+        try:
+            printed = json.loads(done.stdout)
+            run_record = printed if isinstance(printed, dict) else {}
+        except ValueError:
+            run_record = {}
+    session = session_of(run_record, str(answer) + ".stream.jsonl")
+    calls, messages, results, last = read_session(session_file(run_record, account, session))
+    rows, invalid = measure(calls, messages, results, last, len(questions))
+    answers = read_answers(answer)
+    first = min((rec["ts"] for rec in messages.values() if rec["ts"]), default=None)
+    record = {
+        "session": session,
+        "start": run_record.get("start") or (first.isoformat() if first else None),
+        "end": run_record.get("end") or (last.isoformat() if last else None),
+        "questions": [],
+        "invalid": invalid,
+    }
+    for n in range(1, len(questions) + 1):
+        answered, text = answers.get(n, (False, None))
+        match = None
+        if key is not None and n in key:
+            match = bool(text is not None and key[n].search(text))
+        record["questions"].append(dict({"n": n, "answered": answered, "matches_key": match}, **rows[n],
+                                        answer=text))
+    (out / "record.json").write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
+    (out / "record.md").write_text(markdown(record), encoding="utf-8")
+    sys.stdout.write(json.dumps({"record": str(out / "record.json"), "invalid": invalid}) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Usage as e:
+        sys.stderr.write(json.dumps({"error": e.error}) + "\n")
+        sys.exit(2)
