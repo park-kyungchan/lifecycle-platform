@@ -320,6 +320,32 @@ impl FakeOnt {
         if let Some(Way::Refuse(code)) = way {
             return refuse(code);
         }
+        // The read of the holds on host `pc` (R58): one search of the active holds.
+        if action == "search" {
+            if matches!(way, Some(Way::Lost)) {
+                return Err(());
+            }
+            assert_eq!(input["object_type"], "hold", "{input}");
+            assert_eq!(
+                input["where"],
+                json!({"all": [{"eq": ["status", "active"]}]})
+            );
+            let objects: Vec<Value> = (self.objects.iter())
+                .filter_map(|(k, f)| Some((k.strip_prefix("hold:")?, f)))
+                .filter(|(_, f)| f["status"] == "active")
+                .map(|(key, f)| {
+                    let fields: serde_json::Map<String, Value> = (f.as_object().unwrap().iter())
+                        .map(|(k, v)| (k.clone(), json!({"kind": "value", "value": v})))
+                        .collect();
+                    json!({"id": object_id("hold", key), "head": {"fields": fields}})
+                })
+                .collect();
+            return Ok((
+                true,
+                json!({"status": "ok", "result": {"basis": {"qualified": true},
+                    "objects": objects, "continuation": null}}),
+            ));
+        }
         if action == "get" {
             if matches!(way, Some(Way::Lost)) {
                 return Err(());
@@ -11428,6 +11454,10 @@ impl Fake {
         self.env.push(("PATH".into(), path));
         self.env.push(("USER".into(), "root".into()));
         self.env.push(("LOGNAME".into(), "root".into()));
+        // The store the placement reads the holds on host `pc` from (R58): none is held.
+        if self.ont.is_none() {
+            self.ont = Some(FakeOnt::default());
+        }
         self.pc_policy(true);
         let mut open = self.open_policy();
         open["hosts"] = self.hosts(true);
@@ -13522,9 +13552,10 @@ fn pc_r63_the_record_the_account_and_the_start_of_the_run() {
     assert_eq!(f.store().bodies("start_run").len(), 1);
     let events: Vec<&String> = f.events.iter().filter(|e| *e != "probe").collect();
     assert_eq!(
-        &events[..5],
+        &events[..6],
         [
             "ont get",
+            "ont search",
             "ont get",
             "ont record_host_readings",
             "ont start_run",
@@ -13532,6 +13563,160 @@ fn pc_r63_the_record_the_account_and_the_start_of_the_run() {
         ]
     );
     assert_eq!(v["host_reading"], "recorded");
+}
+
+impl Fake {
+    /// A hold of the fake store with this status and subject (`object_id`, or null for none).
+    fn hold_on(&mut self, key: &str, status: &str, subject: Value) {
+        let mut h = json!({"status": status, "effect": "no starts", "until": "the owner lifts it"});
+        if !subject.is_null() {
+            h["subject"] = subject;
+        }
+        (self.ont.as_mut().unwrap().objects).insert(format!("hold:{key}"), h);
+    }
+    /// The searches the fake store saw.
+    fn searches(&self) -> Vec<Value> {
+        self.store().bodies("search")
+    }
+}
+
+// spec: specs/ap/run.md#R58
+#[test]
+fn pc_r58_an_active_hold_on_host_pc_keeps_the_look_here_with_pc_held_and_no_ping() {
+    // With a unit and its store, and without (the host's store, `pc()`'s fake).
+    for unit in [true, false] {
+        let mut f = Fake::new();
+        f.pc();
+        f.mode("a1", "answer");
+        std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+        let mut r = f.look("x.md");
+        if unit {
+            let store = f.store_with(&["unit:u-1"]);
+            (r["unit"], r["store"]) = (json!("u-1"), json!(store));
+        }
+        f.hold_on("h-unit", "active", object_id("unit", "u-1"));
+        f.hold_on("h-pc", "active", object_id("host", "pc"));
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{v}");
+        assert_eq!(
+            (&v["host"], &v["host_reason"], &v["state"]),
+            (&json!("local"), &json!("pc_held"), &json!("ok")),
+            "{v}"
+        );
+        // No ping, no probe, no launch, no fetch on the PC: the look ran here.
+        assert!(f.ts_calls().is_empty(), "{:?}", f.ts_calls());
+        assert!(f.here_ran());
+        assert_eq!(v["attempts"][0]["host"], "local");
+        assert_eq!(v["account"], f.p("a1"));
+        // Nothing of the probe: no reading, no bound.
+        assert_eq!(
+            (&v["host_reading"], &v["host_bound"]),
+            (&Value::Null, &Value::Null)
+        );
+        assert!(f.store().bodies("record_host_readings").is_empty());
+        // One search of the active holds, before any other call of the placement.
+        let searches = f.searches();
+        assert_eq!(searches.len(), 1, "{searches:?}");
+        assert_eq!(searches[0]["object_type"], "hold");
+        let search = f.store().calls.iter().find(|c| c.0[0] == "search").unwrap();
+        assert_eq!(search.2, 15_000);
+        if unit {
+            assert_eq!(
+                search.0,
+                ["search", "--store", f.p("scratch-store").as_str()]
+            );
+            let start = &f.store().bodies("start_run")[0]["parameters"];
+            assert_eq!(start["host"], object_id("host", "local"));
+            let events: Vec<&String> = (f.events.iter())
+                .filter(|e| e.starts_with("ont ") || *e == "launch")
+                .collect();
+            assert_eq!(
+                &events[..4],
+                ["ont get", "ont search", "ont start_run", "launch"]
+            );
+        } else {
+            assert_eq!(search.0, ["search"]);
+            assert!(f.store().bodies("start_run").is_empty());
+        }
+    }
+}
+
+// spec: specs/ap/run.md#R58
+#[test]
+fn pc_r58_a_hold_read_that_fails_keeps_the_look_here_with_pc_hold_unread() {
+    for way in [Way::Lost, Way::Refuse("unavailable")] {
+        let mut f = Fake::new();
+        f.pc();
+        f.mode("a1", "answer");
+        std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+        let (r, _) = pc_unit_look(&mut f, "x.md");
+        f.way("search", vec![way]);
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{v}");
+        assert_eq!(
+            (&v["host"], &v["host_reason"]),
+            (&json!("local"), &json!("pc_hold_unread")),
+            "{v}"
+        );
+        assert!(f.ts_calls().is_empty(), "{:?}", f.ts_calls());
+        assert!(f.here_ran());
+        assert_eq!(f.searches().len(), 1);
+        assert_eq!(v["host_reading"], Value::Null);
+    }
+}
+
+// spec: specs/ap/run.md#R58
+#[test]
+fn pc_r58_a_hold_of_another_subject_or_a_lifted_one_changes_no_placement() {
+    let mut f = Fake::new();
+    f.pc();
+    let (r, _) = pc_unit_look(&mut f, "x.md");
+    f.hold_on("h-unit", "active", object_id("unit", "u-1"));
+    f.hold_on("h-intent", "active", object_id("intent", "i-1"));
+    f.hold_on("h-local", "active", object_id("host", "local"));
+    f.hold_on("h-finding", "active", object_id("finding", "pc"));
+    f.hold_on("h-lifted", "lifted", object_id("host", "pc"));
+    f.hold_on("h-task", "active", Value::Null);
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!(status, 0, "{v}");
+    assert_eq!(
+        (&v["host"], &v["host_reason"]),
+        (&json!("pc"), &Value::Null),
+        "{v}"
+    );
+    assert_eq!(f.searches().len(), 1);
+    // The search came before the ping: the placement of today followed it.
+    let calls = f.ts_calls();
+    assert!(calls[0].1.starts_with("ping "), "{calls:?}");
+    // Without such a hold a reason of R58 is decided as today, after the read.
+    let mut f = Fake::new();
+    f.pc();
+    f.mode("a1", "answer");
+    std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+    f.hold_on("h-local", "active", object_id("host", "local"));
+    std::fs::write(f.t.join("ts/load"), "9.50\n").unwrap();
+    let (v, _) = f.run(&f.look("y.md")).unwrap();
+    assert_eq!(
+        (&v["host"], &v["host_reason"]),
+        (&json!("local"), &json!("pc_busy")),
+        "{v}"
+    );
+    assert_eq!(f.searches().len(), 1);
+}
+
+// spec: specs/ap/run.md#R58
+#[test]
+fn pc_r58_without_hosts_pc_stages_the_holds_are_not_read() {
+    let mut f = Fake::new();
+    f.pc();
+    let mut open = f.open_policy();
+    open["hosts"] = f.hosts(false);
+    f.policy_is(&open);
+    f.hold_on("h-pc", "active", object_id("host", "pc"));
+    let (v, status) = f.run(&f.look("x.md")).unwrap();
+    assert_eq!(status, 0, "{v}");
+    assert_eq!(v["host_reason"], "no_pc_in_policy", "{v}");
+    assert!(f.searches().is_empty() && f.ts_calls().is_empty());
 }
 
 /// A look of the unit `u-1` with a fake store whose host `pc` is not held, and the wall-clock

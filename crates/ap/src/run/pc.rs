@@ -164,6 +164,8 @@ const PROBE_MS: u64 = 90_000;
 /// near its end during the look (R59). A Codex token is not renewed: it must end later than this
 /// beyond the call's bound (R58).
 const SIGN_IN_LEFT_MS: u128 = 300_000;
+/// The bound of each page of the read of the holds on host `pc` (R58): one attempt, as `absent`'s.
+const HOLDS_MS: u64 = 15_000;
 /// The placeholder the PC's side replaces with its proxy socket's path (R59).
 const SOCKET: &str = "/ap-egress.sock";
 /// The word that stands for an `agy` stage's prompt in the CLI's words on the PC (R79): after
@@ -287,7 +289,9 @@ pub(crate) fn admitted(runtime: super::Runtime, role: &str, plain: bool) -> bool
     ) && matches!(role, "reviewer" | "writer")
         && plain
 }
-/// The placement of a look (R58): once per call, after the claim of `out`. For a request with `unit`
+/// The placement of a look (R58): once per call, after the claim of `out`. Before the ping the
+/// active holds are read once: one on host `pc` keeps the look here (`pc_held`), and so does a read
+/// that fails (`pc_hold_unread`), with nothing sent to the PC (R82). For a request with `unit`
 /// or `intent` whose probe was parsed, the probe's reading is recorded on the host object of the PC
 /// before the decisions (R76), once and without a retry; whether the store took it changes no
 /// decision and is the second member (None when nothing was parsed or the request has no target).
@@ -310,6 +314,30 @@ fn bound_of(reading: &check::Reading, pc: &Pc) -> (u64, bool) {
         None => (load, false),
     }
 }
+/// The filter of the one search of `held`: the active holds, as `ap status` and `ap unit run` read them.
+fn active() -> Value {
+    json!({"all": [{"eq": ["status", "active"]}]})
+}
+/// Whether an active hold names host `pc` as its subject (R58, R82): one search of the active holds of
+/// `store` (the host's own without one), each page one attempt bound to 15 seconds as the store's
+/// other reads of `ap run` (`absent`, `start_run`), a hold of any other subject read and passed over.
+/// None when the search failed or an answer could not be read.
+fn held(s: &mut impl System, store: Option<&str>) -> Option<bool> {
+    let filter = Some(active());
+    let (holds, _) = crate::store::search_pages(
+        s,
+        store,
+        ("hold", filter),
+        crate::store::STATUS_PAGE,
+        HOLDS_MS,
+    )
+    .ok()?;
+    Some(holds.iter().any(|(_, h)| {
+        h["status"] == "active"
+            && h["subject"]["object_type"] == "host"
+            && h["subject"]["native_key"] == "pc"
+    }))
+}
 /// The decisions of `place`, with `reading` set by the recording of R76.
 fn decide(
     s: &mut impl System,
@@ -326,6 +354,13 @@ fn decide(
     else {
         return Place::Here("no_pc_in_policy");
     };
+    // R58, R82: an active hold on host `pc`, read from the store before the ping, keeps the look
+    // here; a read that fails keeps it here too, so the PC is never used against an unread hold.
+    match held(s, q.store.as_deref()) {
+        Some(false) => {}
+        Some(true) => return Place::Here("pc_held"),
+        None => return Place::Here("pc_hold_unread"),
+    }
     let ping = [
         "ping",
         "--c",
