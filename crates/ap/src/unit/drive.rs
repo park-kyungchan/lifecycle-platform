@@ -2561,7 +2561,7 @@ impl Run {
         // one that `ap run` admits there (R59, `specs/ap/run.md` R84); a resume never asks.
         let asks = from.is_none()
             && self.nothing_to_commit(s)?
-            && super::pc::free(s, &self.stage(&tier, role, role, ("", &out)), files);
+            && super::pc::author(s, &self.stage(&tier, role, role, ("", &out)), files);
         let mut text = match (frame.is_empty(), new_session) {
             (true, _) => page.to_owned(),
             (false, None) => format!("{page}\n{frame}"),

@@ -8195,6 +8195,47 @@ fn r59_no_change_gives_no_commit_and_a_failed_commit_or_push_stops_with_the_work
 
 // spec: specs/ap/unit-run.md#R59
 #[test]
+fn r59_an_author_asks_what_the_admission_of_an_author_by_ap_run_accepts() {
+    let mut f = F::new();
+    let asks = |f: &F, req: Value| ap::unit::pc::author(f, &req, &[]);
+    // Without `hosts.pc.stages`, nothing asks.
+    assert!(!asks(
+        &f,
+        json!({"role": "implementer", "runtime": "claude"})
+    ));
+    pc_answers(&mut f, &[]);
+    for runtime in ["claude", "agy", "codex"] {
+        for role in ["implementer", "fixer"] {
+            assert!(
+                asks(&f, json!({"role": role, "runtime": runtime})),
+                "{runtime} {role}"
+            );
+        }
+        // A look is the look's asker's (R45), never an author's.
+        assert!(
+            !asks(&f, json!({"role": "reviewer", "runtime": runtime})),
+            "{runtime}"
+        );
+    }
+    let resumed = json!({"role": "fixer", "runtime": "claude", "resume": {"record": "/x"}});
+    assert!(!asks(&f, resumed));
+    assert!(!asks(
+        &f,
+        json!({"role": "implementer", "runtime": "claude", "mcp_config": "/x"})
+    ));
+    assert!(!asks(
+        &f,
+        json!({"role": "implementer", "runtime": "other"})
+    ));
+    let big = f.t.join("big.md");
+    std::fs::write(&big, "x".repeat((1 << 20) + 1)).unwrap();
+    let files = [big.to_string_lossy().into_owned()];
+    let req = json!({"role": "fixer", "runtime": "claude"});
+    assert!(!ap::unit::pc::author(&f, &req, &files));
+}
+
+// spec: specs/ap/unit-run.md#R59
+#[test]
 fn r59_an_author_that_does_not_ask_publishes_as_today_and_a_resume_never_asks() {
     // No `hosts.pc.stages`: the implementer commits, pushes and opens its pull request itself.
     let mut f = F::new();
