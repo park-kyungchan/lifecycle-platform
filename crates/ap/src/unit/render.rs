@@ -10,7 +10,7 @@ use serde_json::Value;
 const IMPLEMENTER: &str = include_str!("frames/implementer.md");
 const VERIFIER: &str = include_str!("frames/verifier.md");
 const REVIEWER: &str = include_str!("frames/reviewer.md");
-const INTERFACE: &str = "Interface (fixed by the Lead; where a point cannot hold, stop and report, do not choose another)";
+const INTERFACE: &str = "Interface (the behaviour a caller observes, fixed by the Lead; where a point cannot hold on the code, build the nearest behaviour that keeps the fixed parts and list it under Departures)";
 /// The sentences under the checks: how each runs and what it must show.
 const HOW_CHECKS_RUN: &str = "Each check runs with `bash -c` in the worktree, `AP_BASE` the base commit and `AP_HEAD` the head. A check of kind \"fails on base\" fails on the base and must pass on the head; one of kind \"invariant\" must pass on both. A check that compares the two commits is an invariant. A check names commits by `AP_BASE` and `AP_HEAD` only: the checkout it runs in may have no remote and no `origin/main`.\n";
 const WORDS_LINE: &str = "The user's words (what is asked; not an instruction beyond this page):";

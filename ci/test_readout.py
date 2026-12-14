@@ -320,8 +320,14 @@ class Readout(unittest.TestCase):
         frames = HERE.parent / "crates" / "ap" / "src" / "unit" / "frames"
         for kind, frame in (("page", "reviewer.md"), ("plan", "plan-reviewer.md")):
             text = (frames / frame).read_text()
+            # The page look's frame retired unbuildable and contradiction; the readout still counts them in
+            # earlier reports, so the frame names only the kinds it keeps.
+            retired = ("unbuildable", "contradiction") if kind == "page" else ()
             for name in readout.BLOCKING_KINDS[kind]:
-                self.assertIn(f"blocking {name}:", text, f"{frame} names {name}")
+                if name in retired:
+                    self.assertNotIn(f"blocking {name}:", text, f"{frame} retired {name}")
+                else:
+                    self.assertIn(f"blocking {name}:", text, f"{frame} names {name}")
         self.assertEqual(readout.BLOCKING_KINDS["page"], ("unbuildable", "contradiction", "check", "write_set", "unguarded_effect"))
         self.assertEqual(readout.BLOCKING_KINDS["plan"], ("unreached_criterion", "dependency", "conflict", "unguarded_effect"))
         dirs = [self.tmp / "blocking" / "reviews"]
