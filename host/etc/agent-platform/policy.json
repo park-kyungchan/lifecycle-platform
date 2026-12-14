@@ -225,6 +225,13 @@
       "monthly_hours": 100
     }
   },
+  "credit_grants": {
+    "claude-max-api-monthly": {
+      "amount": 100,
+      "unit": "USD",
+      "kind": "monthly"
+    }
+  },
   "api": {
     "key_file": "/etc/agent-platform/credentials/anthropic-api-key",
     "stops_usd": {

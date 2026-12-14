@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Offline tests of scripts/ap-credit-feed (GCP credit pools from the Cloud Billing BigQuery export) and of its unit
-files deploy/ap-credit-feed.{service,timer}. No network and no store: compute() and request_of() are pure, and
-store_row() and main() run against a fake `ont` and a fake `gcloud` on PATH. All values are invented."""
+files deploy/ap-credit-feed.{service,timer}. No network and no store: compute(), claude_item() and request_of() are
+pure, and store_row() and main() run against a fake `ont` and a fake `gcloud` on PATH, with the policy and the Claude
+batch ledger in temporary files (AP_POLICY_FILE, AP_CLAUDE_BATCH_LEDGER). All values are invented."""
+import datetime as dt
 import importlib.machinery
 import importlib.util
 import io
@@ -19,6 +21,22 @@ loader = importlib.machinery.SourceFileLoader("ap_credit_feed", str(SCRIPT))
 spec = importlib.util.spec_from_loader("ap_credit_feed", loader)
 feed = importlib.util.module_from_spec(spec)
 loader.exec_module(feed)
+BATCH = REPO_ROOT / "scripts" / "ap-batch-claude"
+batch_loader = importlib.machinery.SourceFileLoader("ap_batch_claude_for_feed", str(BATCH))
+batch_spec = importlib.util.spec_from_loader("ap_batch_claude_for_feed", batch_loader)
+batch = importlib.util.module_from_spec(batch_spec)
+batch_loader.exec_module(batch)
+ENV = ("AP_POLICY_FILE", "AP_CLAUDE_BATCH_LEDGER", "AP_BATCH_NOW")
+GRANT = {"amount": 100, "unit": "USD", "kind": "monthly"}
+NOW = dt.datetime(2040, 2, 10, 12, 30, 5, tzinfo=dt.timezone.utc)
+LEDGER = [
+    {"batch_id": "b1", "job": "drift", "started_at": "2040-02-01T01:00:00Z", "reserved_usd": 10.0},
+    {"batch_id": "b1", "settled_usd": 7.25, "settled_at": "2040-02-01T02:00:00Z"},
+    {"batch_id": "b2", "job": "drift", "started_at": "2040-02-09T01:00:00Z", "reserved_usd": 12.5},
+    {"batch_id": "b3", "job": "merge-review", "started_at": "2040-01-31T23:59:59Z", "reserved_usd": 40.0},
+    {"batch_id": "b4", "job": "merge-review", "started_at": "2040-02-10T00:00:00Z", "reserved_usd": 5.0, "settled_usd": 0.3333},
+    {"job": "no-batch-id", "started_at": "2040-02-10T00:00:00Z", "reserved_usd": 99.0},
+]
 
 POOLS = {"pool-a": {"credit_id": "invented-credit-a", "start": "2040-01-01 00:00:00"},
          "pool-b": {"credit_id": "invented-credit-b", "start": "2040-01-01 00:00:00"}}
@@ -100,13 +118,25 @@ def fake_bin(directory, name, script):
 
 
 class WithFakes(unittest.TestCase):
+    """A fake `ont` and `gcloud` go on PATH; the policy and the ledger are temporary files, the clock unset."""
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.old = os.environ.get("PATH", "")
+        self.old_env = {k: os.environ.get(k) for k in ENV}
         os.environ["PATH"] = self.tmp.name + ":" + self.old
+        self.policy = Path(self.tmp.name) / "policy.json"
+        self.ledger = Path(self.tmp.name) / "claude-ledger.jsonl"
+        os.environ["AP_POLICY_FILE"] = str(self.policy)
+        os.environ["AP_CLAUDE_BATCH_LEDGER"] = str(self.ledger)
+        os.environ.pop("AP_BATCH_NOW", None)
 
     def tearDown(self):
         os.environ["PATH"] = self.old
+        for k, v in self.old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
         self.tmp.cleanup()
 
     def test_store_row_is_none_when_ont_refuses_and_reads_the_head_observation(self):
@@ -119,7 +149,8 @@ class WithFakes(unittest.TestCase):
         self.assertEqual(feed.store_row("pool-a"), {"remaining_units": "KRW-2 of 2"})
 
     def test_main_without_config_or_gcloud_fails_in_one_line_and_writes_nothing(self):
-        fake_bin(self.tmp.name, "ont", "echo called >> %s/ont.log; exit 1\n" % self.tmp.name)
+        # Only the Claude pool (R43) reaches ont: no GCP pool is read or written without a config or gcloud.
+        fake_bin(self.tmp.name, "ont", "cat >> %s/ont.log; echo >> %s/ont.log; exit 1\n" % (self.tmp.name, self.tmp.name))
         fake_bin(self.tmp.name, "gcloud", "exit 1\n")
         for config in (str(Path(self.tmp.name) / "absent.json"), None):
             if config is None:
@@ -131,7 +162,129 @@ class WithFakes(unittest.TestCase):
             line = json.loads(buf.getvalue())
             self.assertEqual(line["pools"], [])
             self.assertTrue(line["failed"])
-        self.assertFalse((Path(self.tmp.name) / "ont.log").exists())
+            self.assertIn({"pool": "claude-max-api-monthly", "reason": "ont_exit_1"}, line["failed"])
+        calls = [json.loads(x) for x in (Path(self.tmp.name) / "ont.log").read_text().splitlines() if x.strip()]
+        self.assertTrue(calls)
+        for call in calls:
+            key = (call.get("id") or call.get("parameters", {}).get("credit_pool") or {}).get("native_key")
+            self.assertEqual(key, "claude-max-api-monthly")
+
+
+# spec: specs/ap/watch.md#R43
+class ClaudeFeed(WithFakes):
+    """The pool claude-max-api-monthly from the ledger of scripts/ap-batch-claude against credit_grants."""
+
+    def test_spend_is_counted_as_summarize_spend_counts_it(self):
+        for month in ("2040-02", "2040-01", "2040-03"):
+            want = batch.summarize_spend(LEDGER, month, month + "-10")
+            self.assertEqual(feed.month_spend(LEDGER, month), (want["month_settled_usd"], want["month_reserved_usd"]))
+        self.assertEqual(feed.month_spend(LEDGER, "2040-02"), (7.5833, 12.5))
+        self.assertEqual(feed.month_spend([], "2040-02"), (0.0, 0.0))
+        bad = LEDGER + [{"batch_id": "b9", "started_at": "2040-02-01T00:00:00Z", "reserved_usd": "many"}]
+        with self.assertRaises(ValueError):
+            batch.summarize_spend(bad, "2040-02", "2040-02-10")
+        with self.assertRaises(ValueError):
+            feed.month_spend(bad, "2040-02")
+
+    def test_values_against_the_grant_keep_the_row_and_create_a_missing_one(self):
+        row = {"provider": "kept-provider", "pool_kind": "monthly_credit", "priority": 5, "expires_at": "2040-12-31T00:00:00Z",
+               "remaining_pct": 100, "remaining_units": "USD-100 of 100", "notes": "source: declared"}
+        item = feed.claude_item(LEDGER, GRANT, row, NOW, "/ledger/x.jsonl")
+        self.assertEqual(item["remaining_pct"], 79)
+        self.assertEqual(item["remaining_units"], "USD-79.92 of 100")
+        self.assertEqual(item["notes"], "source: ledger 2040-02-10T12:30:05Z spent USD 20.0833 of 100 (ledger /ledger/x.jsonl)")
+        self.assertEqual((item["provider"], item["pool_kind"], item["priority"], item["expires_at"]),
+                         ("kept-provider", "monthly_credit", 5, "2040-12-31T00:00:00Z"))
+        new = feed.claude_item([], GRANT, None, NOW, "/ledger/x.jsonl")
+        self.assertEqual((new["remaining_pct"], new["remaining_units"]), (100, "USD-100.00 of 100"))
+        self.assertEqual((new["provider"], new["pool_kind"], new["priority"]), ("anthropic-claude-max", "monthly_credit", 2))
+        self.assertNotIn("expires_at", new)
+        over = feed.claude_item(LEDGER + [{"batch_id": "b5", "started_at": "2040-02-03", "settled_usd": 500}], GRANT, None, NOW)
+        self.assertEqual((over["remaining_pct"], over["remaining_units"]), (0, "USD-0.00 of 100"))
+        exact = feed.claude_item([{"batch_id": "e", "started_at": "2040-02-01", "settled_usd": 0.3}], {**GRANT, "amount": 1}, None, NOW)
+        self.assertEqual(exact["remaining_pct"], 70)
+        self.assertLessEqual(len(feed.claude_item([], GRANT, None, NOW, "/" + "p" * 900)["notes"].encode()), 600)
+        r1, r2 = feed.request_of(item), feed.request_of(dict(item))
+        self.assertEqual(r1["request_id"], r2["request_id"])
+        self.assertTrue(r1["request_id"].startswith("credit-feed-claude-max-api-monthly-"))
+        self.assertEqual(r1["role"], "watch")
+
+    def test_unknown_is_minus_one_and_never_100_unread(self):
+        row = {"provider": "anthropic-claude-max", "pool_kind": "monthly_credit", "priority": 2, "remaining_pct": 100}
+        cases = [(LEDGER, GRANT, None, "now_unparsable"), (None, GRANT, NOW, "ledger_unreadable"),
+                 (LEDGER, None, NOW, "grant_absent"), (LEDGER, {**GRANT, "unit": "KRW"}, NOW, "grant_not_monthly_usd"),
+                 (LEDGER, {**GRANT, "kind": "one_time"}, NOW, "grant_not_monthly_usd"),
+                 (LEDGER, {**GRANT, "amount": 0}, NOW, "grant_not_monthly_usd"),
+                 (LEDGER, {**GRANT, "amount": True}, NOW, "grant_not_monthly_usd"),
+                 (LEDGER, {**GRANT, "amount": "100"}, NOW, "grant_not_monthly_usd"),
+                 (LEDGER, 100, NOW, "grant_not_monthly_usd"),
+                 ([{"batch_id": "m", "started_at": "2040-02-01", "settled_usd": "x"}], GRANT, NOW, "ledger_malformed"),
+                 ([{"batch_id": "m", "started_at": "2040-02-01", "reserved_usd": None}], GRANT, NOW, "ledger_malformed")]
+        for ledger, grant, now, reason in cases:
+            item = feed.claude_item(ledger, grant, row, now)
+            self.assertEqual((item["remaining_pct"], item["remaining_units"]), (-1, "unknown"), reason)
+            self.assertTrue(item["notes"].startswith("unknown: " + reason), item["notes"])
+            self.assertEqual(item["priority"], 2)
+
+    def test_read_ledger_and_read_grant(self):
+        self.assertEqual(feed.read_ledger(str(self.ledger)), [])
+        self.ledger.write_text('{"batch_id":"a","reserved_usd":1}\n\nnot json\n[1]\n{"batch_id":"b"}\n{"batch_id":"c", "reser', encoding="utf-8")
+        self.assertEqual(feed.read_ledger(str(self.ledger)), [{"batch_id": "a", "reserved_usd": 1}, {"batch_id": "b"}])
+        self.assertEqual(feed.read_ledger(str(Path(self.tmp.name))), None)
+        self.ledger.write_bytes(b"\xff\xfe\n")
+        self.assertIsNone(feed.read_ledger(str(self.ledger)))
+        self.assertEqual(feed.ledger_file(), str(self.ledger))
+        self.assertEqual(feed.policy_file(), str(self.policy))
+        os.environ["AP_CLAUDE_BATCH_LEDGER"] = ""
+        self.assertEqual(feed.ledger_file(), str(batch.ledger_path()))
+        self.assertIsNone(feed.read_grant(str(self.policy)))
+        self.policy.write_text("{not json", encoding="utf-8")
+        self.assertIsNone(feed.read_grant(str(self.policy)))
+        self.policy.write_text(json.dumps({"api": {"stops_usd": {"standard": 75}}}), encoding="utf-8")
+        self.assertIsNone(feed.read_grant(str(self.policy)))
+        self.policy.write_text(json.dumps({"credit_grants": {"claude-max-api-monthly": GRANT}}), encoding="utf-8")
+        self.assertEqual(feed.read_grant(str(self.policy)), GRANT)
+        host = json.loads((REPO_ROOT / "host" / "etc" / "agent-platform" / "policy.json").read_text())
+        self.assertEqual(host["credit_grants"], {"claude-max-api-monthly": GRANT})
+
+    def test_main_writes_the_claude_pool_first_when_gcloud_fails(self):
+        log = Path(self.tmp.name) / "ont.log"
+        fake_bin(self.tmp.name, "ont", 'body=$(cat); printf "%%s %%s\\n" "$1" "$body" >> %s\n'
+                 'if [ "$1" = action ]; then echo \'{"status":"ok","result":{"outcome":"applied"}}\'; else echo \'{"status":"refused","code":"unavailable"}\'; exit 2; fi\n' % log)
+        fake_bin(self.tmp.name, "gcloud", "exit 1\n")
+        self.policy.write_text(json.dumps({"credit_grants": {"claude-max-api-monthly": GRANT}}), encoding="utf-8")
+        self.ledger.write_text("\n".join(json.dumps(r) for r in LEDGER) + "\n{broken", encoding="utf-8")
+        os.environ["AP_BATCH_NOW"] = "2040-02-10T12:30:05Z"
+        config = Path(self.tmp.name) / "c.json"
+        config.write_text(json.dumps({"pools": POOLS}))
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(feed.main(["--config", str(config)]), 1)
+        line = json.loads(buf.getvalue())
+        self.assertEqual(line["pools"], [{"pool": "claude-max-api-monthly", "remaining_pct": 79, "remaining_units": "USD-79.92 of 100"}])
+        self.assertEqual([f["pool"] for f in line["failed"]], ["*"])
+        applied = [json.loads(x.split(" ", 1)[1]) for x in log.read_text().splitlines() if x.startswith("action ")]
+        self.assertEqual(len(applied), 1)
+        params = applied[0]["parameters"]
+        self.assertTrue(params["notes"].startswith("source: ledger 2040-02-10T12:30:05Z spent USD 20.0833 of 100 (ledger "))
+        self.assertEqual((params["provider"], params["priority"]), ("anthropic-claude-max", 2))
+        # An unreadable clock or ledger and an absent grant write -1, and the pass still ends in one line.
+        os.environ["AP_BATCH_NOW"] = "not a time"
+        self.policy.unlink()
+        for ledger in (str(self.ledger), self.tmp.name):
+            os.environ["AP_CLAUDE_BATCH_LEDGER"] = ledger
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(feed.main(["--config", str(config)]), 1)
+            got = json.loads(buf.getvalue())["pools"]
+            self.assertEqual([(p["pool"], p["remaining_pct"]) for p in got], [("claude-max-api-monthly", -1)])
+        os.environ["AP_BATCH_NOW"] = "2040-02-10T12:30:05Z"
+        os.environ["PATH"] = self.tmp.name  # no ont at all: no traceback, the pool lands in failed
+        os.unlink(Path(self.tmp.name) / "ont")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(feed.main(["--config", str(config)]), 1)
+        self.assertIn({"pool": "claude-max-api-monthly", "reason": "ont_exit_127"}, json.loads(buf.getvalue())["failed"])
 
 
 class Query(unittest.TestCase):
