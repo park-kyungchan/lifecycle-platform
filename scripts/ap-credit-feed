@@ -24,6 +24,14 @@ a digest of the parameters, so a rerun with the same reading answers already app
 request. A failure of one pool does not stop the others.
 Prints one JSON line {at, table, through, pools, skipped, failed}; exits 0, or 1 when a pool was skipped or failed.
 Reads the network only at bigquery.googleapis.com, with root's Google ADC; the token is never printed.
+
+The Claude API credit (specs/ap/watch.md R43): on every pass, before and independent of the BigQuery part, the pool
+claude-max-api-monthly is written from the ledger of scripts/ap-batch-claude (AP_CLAUDE_BATCH_LEDGER, else that
+runner's path), read only, never written or locked: the spend of the UTC month, settled plus reserved of a batch not
+yet settled, counted as that runner's summarize_spend counts it, against the grant of the policy member
+credit_grants (AP_POLICY_FILE, else /etc/agent-platform/policy.json), a monthly amount in USD. A missing ledger is no
+spend; an unreadable ledger, an absent or other grant, a malformed ledger or an unparsable AP_BATCH_NOW writes
+remaining_pct -1 with notes "unknown: <reason>", never 100 unread. A failed write of this pool is in `failed`.
 """
 import argparse
 import hashlib
@@ -43,6 +51,11 @@ TABLE_PREFIX = "gcp_billing_export_v1_"
 RESULT_TABLE = "credit_feed_result"
 NAMESPACE = {"instance": "vps://palantirkc", "account": "root"}
 ROLE = "watch"
+CLAUDE_POOL = "claude-max-api-monthly"
+# The fields of claude-max-api-monthly for a row the store lacks; a row it holds keeps its own.
+CLAUDE_NEW = {"provider": "anthropic-claude-max", "pool_kind": "monthly_credit", "priority": 2}
+POLICY = "/etc/agent-platform/policy.json"
+LEDGER = "/var/lib/agent-platform/api/claude-ledger.jsonl"
 UNITS = re.compile(r"^([A-Z]{3})-([0-9]+)(?:\.[0-9]+)? of ([0-9]+)(?:\.[0-9]+)?$")
 
 
@@ -95,6 +108,131 @@ def compute(pools, rows, credits, coverage, since=None):
     return out, skipped
 
 
+def policy_file():
+    """The host policy, as scripts/ap-batch-claude finds it."""
+    return os.environ.get("AP_POLICY_FILE", "").strip() or POLICY
+
+
+def ledger_file():
+    """The ledger of scripts/ap-batch-claude, as that runner finds it."""
+    return os.environ.get("AP_CLAUDE_BATCH_LEDGER", "").strip() or LEDGER
+
+
+def utc_now():
+    """The pass's time, AP_BATCH_NOW when set (as scripts/ap-batch-claude); ValueError when it does not parse."""
+    override = os.environ.get("AP_BATCH_NOW", "").strip()
+    if override:
+        t = dt.datetime.fromisoformat(override.replace("Z", "+00:00"))
+        if t.tzinfo is None:
+            t = t.replace(tzinfo=dt.timezone.utc)
+        return t.astimezone(dt.timezone.utc)
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def read_ledger(path):
+    """The ledger's rows (JSON objects; any other line skipped), [] when the file is missing, None when unreadable."""
+    if not os.path.lexists(path):
+        return []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except (OSError, UnicodeDecodeError):
+        return None
+    rows = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            rows.append(row)
+    return rows
+
+
+def read_grant(path):
+    """The entry of CLAUDE_POOL in the policy's credit_grants, or None when the policy or the entry is absent."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            grants = json.load(fh).get("credit_grants")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return grants.get(CLAUDE_POOL) if isinstance(grants, dict) else None
+
+
+def month_spend(rows, month):
+    """(settled, reserved) USD of the month "YYYY-MM", as summarize_spend of scripts/ap-batch-claude counts them: the
+    rows merged by batch_id, a batch of the month counting its settled amount, else its reserved one. A malformed
+    amount raises ValueError or TypeError, as there."""
+    batches = {}
+    for row in rows:
+        bid = row.get("batch_id")
+        if not bid:
+            continue
+        batches.setdefault(bid, {}).update(row)
+    settled_sum, reserved_sum = 0.0, 0.0
+    for rec in batches.values():
+        started = str(rec.get("started_at", ""))
+        settled = rec.get("settled_usd")
+        reserved = float(rec.get("reserved_usd", 0.0))
+        if started.startswith(month):
+            if settled is not None:
+                settled_sum += float(settled)
+            else:
+                reserved_sum += reserved
+    return round(settled_sum, 4), round(reserved_sum, 4)
+
+
+def _amount_text(amount):
+    return str(int(amount)) if float(amount).is_integer() else repr(float(amount))
+
+
+def _cut(text, limit=600):
+    return text.encode("utf-8")[:limit].decode("utf-8", "ignore")
+
+
+def claude_item(ledger_rows, grant, row, now, path=None):
+    """Pure: the upsert item of CLAUDE_POOL. ledger_rows: read_ledger's answer; grant: read_grant's; row: the store's
+    fields or None; now: the pass's UTC time or None. Unknown: remaining_pct -1, notes "unknown: <reason>"."""
+    base = dict(CLAUDE_NEW)
+    if row:
+        base.update({k: row[k] for k in CLAUDE_NEW if row.get(k) is not None})
+    item = {"pool": CLAUDE_POOL, **base}
+    if row and row.get("expires_at"):
+        item["expires_at"] = row["expires_at"]
+    stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ") if now else None
+
+    def unknown(reason):
+        notes = "unknown: %s" % reason + (" %s" % stamp if stamp else "")
+        return {**item, "remaining_pct": -1, "remaining_units": "unknown", "notes": _cut(notes)}
+
+    if now is None:
+        return unknown("now_unparsable")
+    if ledger_rows is None:
+        return unknown("ledger_unreadable")
+    if grant is None:
+        return unknown("grant_absent")
+    amount = grant.get("amount") if isinstance(grant, dict) else None
+    if (not isinstance(grant, dict) or grant.get("unit") != "USD" or grant.get("kind") != "monthly"
+            or isinstance(amount, bool) or not isinstance(amount, (int, float))
+            or not math.isfinite(amount) or amount <= 0):
+        return unknown("grant_not_monthly_usd")
+    try:
+        settled, reserved = month_spend(ledger_rows, now.strftime("%Y-%m"))
+    except (ValueError, TypeError, AttributeError):
+        return unknown("ledger_malformed")
+    spent = settled + reserved
+    if not math.isfinite(spent):
+        return unknown("ledger_malformed")
+    left = max(amount - spent, 0.0)
+    pct = max(0, min(100, math.floor(round(left * 100 / amount, 6))))
+    grant_text = _amount_text(amount)
+    notes = "source: ledger %s spent USD %.4f of %s (ledger %s)" % (stamp, spent, grant_text, path or ledger_file())
+    return {**item, "remaining_pct": pct, "remaining_units": "USD-%.2f of %s" % (left, grant_text), "notes": _cut(notes)}
+
+
 def request_of(item):
     """The upsert_credit_pool request of an item; its id is the pool and a digest of its parameters."""
     params = {k: item[k] for k in ("provider", "pool_kind", "remaining_pct", "remaining_units", "priority", "notes") if k in item}
@@ -109,22 +247,38 @@ def request_of(item):
 def ont(args, body):
     """One ont call with ONT_ROLE dropped (the role is in the request); (exit code, answer object)."""
     env = {k: v for k, v in os.environ.items() if k not in ("ONT_ROLE", "ONT_AGENT")}
-    r = subprocess.run(["ont"] + args, input=json.dumps(body), capture_output=True, text=True, timeout=120, env=env)
     try:
-        return r.returncode, json.loads(r.stdout or "{}")
+        r = subprocess.run(["ont"] + args, input=json.dumps(body), capture_output=True, text=True, timeout=120, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return 127, {}
+    try:
+        answer = json.loads(r.stdout or "{}")
     except ValueError:
         return r.returncode, {}
+    return r.returncode, answer if isinstance(answer, dict) else {}
 
 
 def store_row(pool):
     """The pool's head fields, or None when the store has no such pool (ont get refuses unavailable)."""
     code, d = ont(["get"], {"id": {"object_type": "credit_pool", "namespace": NAMESPACE, "native_key": pool}})
-    objs = (d.get("result") or {}).get("objects") or []
-    if code != 0 or not objs:
+    try:
+        objs = (d.get("result") or {}).get("objects") or []
+        if code != 0 or not objs:
+            return None
+        obs = objs[0]["observations"]
+        head = [o for o in obs if o.get("revision") == objs[0].get("head")] or obs[-1:]
+        return {k: v.get("value") for k, v in head[0]["fields"].items() if v.get("kind") == "value"}
+    except (AttributeError, KeyError, IndexError, TypeError):  # an answer of another shape is no row
         return None
-    obs = objs[0]["observations"]
-    head = [o for o in obs if o.get("revision") == objs[0].get("head")] or obs[-1:]
-    return {k: v.get("value") for k, v in head[0]["fields"].items() if v.get("kind") == "value"}
+
+
+def write_item(item, result):
+    """One upsert_credit_pool of an item; the pool lands in result's pools, or in its failed with the store's code."""
+    code, d = ont(["action", "apply"], request_of(item))
+    if code == 0 and d.get("status") == "ok":
+        result["pools"].append({k: item[k] for k in ("pool", "remaining_pct", "remaining_units")})
+    else:
+        result["failed"].append({"pool": item["pool"], "reason": d.get("code") or "ont_exit_%d" % code})
 
 
 def gcloud(*args):
@@ -178,6 +332,12 @@ def main(argv=None):
     args = ap.parse_args(argv)
     at = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     result = {"at": at, "table": None, "through": None, "pools": [], "skipped": [], "failed": []}
+    path = ledger_file()
+    try:
+        now = utc_now()
+    except ValueError:
+        now = None
+    write_item(claude_item(read_ledger(path), read_grant(policy_file()), store_row(CLAUDE_POOL), now, path), result)
     try:
         with open(args.config, encoding="utf-8") as fh:
             pools = json.load(fh)["pools"]
@@ -222,11 +382,7 @@ def main(argv=None):
     rows = {p: store_row(p) for p in pools}
     items, result["skipped"] = compute(pools, rows, credits, coverage, since)
     for item in items:
-        code, d = ont(["action", "apply"], request_of(item))
-        if code == 0 and d.get("status") == "ok":
-            result["pools"].append({k: item[k] for k in ("pool", "remaining_pct", "remaining_units")})
-        else:
-            result["failed"].append({"pool": item["pool"], "reason": d.get("code") or "ont_exit_%d" % code})
+        write_item(item, result)
     print(json.dumps(result))
     return 1 if result["skipped"] or result["failed"] else 0
 
