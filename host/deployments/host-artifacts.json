@@ -56,7 +56,7 @@
   {
     "source": "/usr/local/lib/agent-platform/pc-stage-install-tools.sh",
     "destination": "deployments/pc-stage-account/install-tools.sh",
-    "sha256": "35a82236b926fc3f1a2efeaf6fee5029969e5b6b1b162ff0131e451df8a572f9",
+    "sha256": "2baef5e145403e3f2dba3a04d4c7a0ffb5df630ea47a9d7296afd2a6a8dc2bda",
     "sanitization": "none"
   }
 ]
