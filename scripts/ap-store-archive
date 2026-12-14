@@ -1,32 +1,61 @@
 #!/usr/bin/env python3
-"""90-day cold archive materialization and optional verified pruning for ont-sql stores.
+"""Retention for ont-sql stores: archive old rows to verified .jsonl.gz files, then optionally delete them.
 
 Usage:
-  ap-store-archive --store <sqlite> [--older-than-days 90] --out <dir>
-                   [--upload-gcs <bucket>] [--prune --confirm] [--now <epoch>]
+  ap-store-archive --store <sqlite> --out <dir> [--fn-calls-days 7] [--log-days 30 | --older-than-days 30]
+                   [--prune --confirm [--vacuum]] [--backup-config <backup.json>]
+                   [--upload-gcs <bucket>] [--now <epoch>]
+  ap-store-archive --read <table>:<key> --out <dir>
 
-Safety invariants:
-  - Read-only export by default (never mutates SQLite unless --prune --confirm).
-  - Never touches `heads` and never prunes any `history` row referenced by `heads.sequence`.
-  - Verifies on-disk gzip decompression, JSONL row counts, and SHA-256 manifest
-    before any GCS upload or database pruning.
-  - Verifies `PRAGMA foreign_key_check` inside the prune transaction before COMMIT,
-    then compacts via `PRAGMA wal_checkpoint(TRUNCATE); VACUUM;`.
+Windows: `fn_calls` rows with `called_at` older than `--fn-calls-days` (default 7); `history`, `action_log` and
+`action_edits` rows older than `--log-days` (default 30; `--older-than-days` is the same option, kept for callers).
+
+Never selected, so never deleted:
+  - `heads`, any `history` row that `heads.sequence` references, and any `history` row an action of the window
+    still in the store edited;
+  - for each `answer_sha256` that a kept `fn_calls` row with `answer` NULL carries: the newest row of that digest
+    whose `answer` is not NULL, and the newest such row before the kept row (the row whose text it repeats,
+    engine/specs/ont/store-sql.md R16), so every kept deduplicated row still resolves its text in the store.
+
+Safety:
+  - Read-only by default; the store is written only with --prune --confirm (a named exception to `ont` as the only
+    writer, docs/adr/ADR-001-storage-scaling-osv2-cloudsql.md section 5).
+  - Every file is re-read from disk (gzip decompression, line count and keys equal to the rows selected, SHA-256
+    equal to the .sha256 manifest) before any delete; a failed verification deletes nothing (exit 4).
+  - Deletes go in transactions of at most 500 rows (BEGIN IMMEDIATE, busy timeout 5 s, foreign keys on); a batch
+    still busy after its attempts stops the run (`store_busy`, exit 5) with the earlier batches committed.
+  - VACUUM only with --vacuum; `PRAGMA foreign_key_check` is read after the prune (non-empty: exit 5).
+  - With --backup-config, every archive file the remote lacks is encrypted with gpg to the settings' `recipient`
+    and copied to `<remote>/store-archive/<name>.gpg` (as scripts/backup-store.sh copies a backup); the output of
+    gpg and rclone is discarded, so no credential reaches an output.
+
+Exit: 0 ok (also `busy`: another run holds the out directory's lock); 1 store not found, or --read found nothing
+(nothing on stdout); 2 refused arguments or settings; 3 the off-host copy failed (the local files stay);
+4 verification failed (nothing deleted); 5 the prune stopped (store_busy, a constraint, foreign_key_check).
+One compact JSON line on stdout (a --read prints the archived row instead).
 """
 import argparse
+import bisect
 import datetime as dt
+import fcntl
 import gzip
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 BATCH_SIZE = 500
+BUSY_TIMEOUT_MS = 5000
+BATCH_ATTEMPTS = 3
+BATCH_PAUSE_S = 0.02
+REMOTE_SUBDIR = "store-archive"
 
 HISTORY_COLS = [
     "sequence",
@@ -71,67 +100,134 @@ ACTION_EDITS_COLS = [
     "history_sequence",
 ]
 
+FN_CALLS_COLS = [
+    "seq",
+    "function",
+    "kind",
+    "schema_version",
+    "schema_sha256",
+    "text_sha256",
+    "actor",
+    "called_at",
+    "parameters_sha256",
+    "outcome",
+    "code",
+    "answer",
+    "answer_sha256",
+    "elapsed_ms",
+    "action_seq",
+]
+
+TABLES = ("history", "action_log", "action_edits", "fn_calls")
+COLUMNS = {
+    "history": HISTORY_COLS,
+    "action_log": ACTION_LOG_COLS,
+    "action_edits": ACTION_EDITS_COLS,
+    "fn_calls": FN_CALLS_COLS,
+}
+KEY_COLS = {
+    "history": ("sequence",),
+    "action_log": ("seq",),
+    "action_edits": ("action_seq", "ordinal"),
+    "fn_calls": ("seq",),
+}
+ARCHIVE_NAME = re.compile(
+    r"[a-z][a-z0-9_]*-archive-[0-9]{8}T[0-9]{6}Z(?:-[0-9]+)?"
+    r"\.(?:(?:history|action_log|action_edits|fn_calls)\.jsonl\.gz|sha256|manifest\.json)"
+)
+
+HISTORY_WHERE = """
+    ingested_at < :log_cutoff
+    AND sequence NOT IN (SELECT sequence FROM heads)
+    AND sequence NOT IN (
+        SELECT ae.history_sequence
+        FROM action_edits ae
+        JOIN action_log al ON al.seq = ae.action_seq
+        WHERE al.submitted_at >= :log_cutoff
+    )
+"""
+
+
+class VerificationFailed(Exception):
+    pass
+
+
+class PruneStopped(Exception):
+    def __init__(self, code: str, detail: str):
+        super().__init__(detail)
+        self.code = code
+        self.detail = detail
+
+
+def emit(obj: dict) -> None:
+    print(json.dumps(obj, sort_keys=True, separators=(",", ":")), flush=True)
+
 
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
-        while True:
-            chunk = f.read(65536)
-            if not chunk:
-                break
+        for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
 
 
-def write_jsonl_gz(path: Path, columns: list[str], rows: list[tuple]) -> int:
-    count = 0
-    with gzip.open(path, "wt", encoding="utf-8", compresslevel=6) as gz:
+def row_key(table: str, rec: dict) -> tuple:
+    return tuple(int(rec[c]) for c in KEY_COLS[table])
+
+
+def write_jsonl_gz(path: Path, table: str, rows, on_row=None) -> list[tuple]:
+    """Stream rows into a new gzip JSONL file (one compact, key-sorted object a line); answer their keys."""
+    columns = COLUMNS[table]
+    keys: list[tuple] = []
+    with gzip.open(path, "xt", encoding="utf-8", compresslevel=6) as gz:
         for row in rows:
             rec = dict(zip(columns, row))
+            if on_row is not None and not on_row(rec):
+                continue
             gz.write(json.dumps(rec, sort_keys=True, separators=(",", ":")) + "\n")
-            count += 1
-    return count
+            keys.append(row_key(table, rec))
+    return keys
 
 
-def verify_archive(
-    out_dir: Path,
-    sha_manifest_path: Path,
-    expected_counts: dict[str, int],
-) -> dict[str, str]:
-    """Re-read .sha256 manifest and every .jsonl.gz from disk to prove integrity."""
-    manifest_hashes: dict[str, str] = {}
-    for raw_line in sha_manifest_path.read_text(encoding="utf-8").splitlines():
+def read_sha_manifest(path: Path) -> dict[str, str]:
+    hashes: dict[str, str] = {}
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
         if not line:
             continue
         parts = line.split("  ", 1)
         if len(parts) != 2:
-            raise ValueError(f"malformed sha256 manifest line: {raw_line}")
-        digest, fname = parts
-        manifest_hashes[fname] = digest
+            raise VerificationFailed(f"malformed sha256 manifest line: {raw_line}")
+        hashes[parts[1]] = parts[0]
+    return hashes
 
-    if set(manifest_hashes.keys()) != set(expected_counts.keys()):
-        raise ValueError("sha256 manifest file set mismatch")
 
-    verified: dict[str, str] = {}
-    for fname, expected_rows in expected_counts.items():
-        fpath = out_dir / fname
-        actual_digest = sha256_file(fpath)
-        if actual_digest != manifest_hashes[fname]:
-            raise ValueError(
-                f"checksum mismatch for {fname}: expected {manifest_hashes[fname]}, got {actual_digest}"
-            )
-        actual_rows = 0
-        with gzip.open(fpath, "rt", encoding="utf-8") as gz:
-            for line in gz:
-                json.loads(line)
-                actual_rows += 1
-        if actual_rows != expected_rows:
-            raise ValueError(
-                f"row count mismatch for {fname}: expected {expected_rows}, got {actual_rows}"
-            )
-        verified[fname] = actual_digest
-    return verified
+def verify_archive(out_dir: Path, sha_manifest_path: Path, expected: dict[str, tuple[str, list[tuple]]]) -> dict[str, str]:
+    """Re-read the .sha256 manifest and every file from disk: digest, decompression, line count and keys."""
+    try:
+        manifest_hashes = read_sha_manifest(sha_manifest_path)
+        if set(manifest_hashes) != set(expected):
+            raise VerificationFailed("sha256 manifest file set mismatch")
+        verified: dict[str, str] = {}
+        for fname, (table, keys) in expected.items():
+            fpath = out_dir / fname
+            digest = sha256_file(fpath)
+            if digest != manifest_hashes[fname]:
+                raise VerificationFailed(f"checksum mismatch for {fname}")
+            got: list[tuple] = []
+            with gzip.open(fpath, "rt", encoding="utf-8") as gz:
+                for line in gz:
+                    got.append(row_key(table, json.loads(line)))
+            if len(got) != len(keys):
+                raise VerificationFailed(f"row count mismatch for {fname}: expected {len(keys)}, got {len(got)}")
+            if got != keys:
+                raise VerificationFailed(f"row keys differ for {fname}")
+            verified[fname] = digest
+        return verified
+    except VerificationFailed:
+        raise
+    except Exception as exc:  # unreadable, truncated or not gzip, a line that is not JSON
+        raise VerificationFailed(f"{type(exc).__name__}: {exc}") from None
 
 
 def upload_to_gcs(bucket: str, files: list[Path]) -> str:
@@ -143,321 +239,543 @@ def upload_to_gcs(bucket: str, files: list[Path]) -> str:
     cmd = [gcloud, "storage", "cp", *[str(p) for p in files], dest]
     proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True)
     if proc.returncode != 0:
-        raise RuntimeError(f"gcloud storage cp failed (rc={proc.returncode}): {proc.stderr.strip()}")
+        raise RuntimeError(f"gcloud storage cp failed (rc={proc.returncode})")
     return dest
 
 
-def chunked(items: list[int], size: int):
+def chunked(items: list, size: int):
     for i in range(0, len(items), size):
         yield items[i : i + size]
 
 
-def export_candidates(store_path: Path, cutoff_epoch: int):
-    uri = f"file:{store_path}?mode=ro"
-    con = sqlite3.connect(uri, uri=True, timeout=10.0)
+def protected_fn_calls(con: sqlite3.Connection, fn_cutoff: int) -> set[int]:
+    """The old fn_calls rows whose text a kept NULL-answer row needs (see the module docstring)."""
+    kept_null = con.execute(
+        """
+        SELECT seq, answer_sha256 FROM fn_calls
+        WHERE called_at >= ? AND answer IS NULL AND answer_sha256 IS NOT NULL
+        ORDER BY seq
+        """,
+        (fn_cutoff,),
+    ).fetchall()
+    if not kept_null:
+        return set()
+    digests = {d for _, d in kept_null}
+    with_text: dict[str, tuple[list[int], list[bool]]] = {}
+    for seq, digest, called_at in con.execute(
+        "SELECT seq, answer_sha256, called_at FROM fn_calls WHERE answer IS NOT NULL ORDER BY seq"
+    ):
+        if digest in digests:
+            seqs, old = with_text.setdefault(digest, ([], []))
+            seqs.append(int(seq))
+            old.append(called_at < fn_cutoff)
+    protected: set[int] = set()
+    for seq, digest in kept_null:
+        found = with_text.get(digest)
+        if not found:
+            continue  # an answer over 8,192 bytes: no row of the digest holds its text
+        seqs, old = found
+        if old[-1]:
+            protected.add(seqs[-1])  # the newest row of the digest with text
+        i = bisect.bisect_left(seqs, int(seq)) - 1
+        if i >= 0 and old[i]:
+            protected.add(seqs[i])  # the row whose text this one repeats
+    return protected
+
+
+def export_candidates(store_path: Path, out_dir: Path, prefix: str, log_cutoff: int, fn_cutoff: int) -> dict:
+    """Write the four archive files from one read snapshot of the store."""
+    con = sqlite3.connect(f"file:{store_path}?mode=ro", uri=True, timeout=10.0, isolation_level=None)
     try:
+        con.execute("BEGIN")
         heads_before = con.execute("SELECT COUNT(*) FROM heads").fetchone()[0]
-        hist_rows = con.execute(
-            f"""
-            SELECT {", ".join(HISTORY_COLS)}
-            FROM history
-            WHERE ingested_at < ?
-              AND sequence NOT IN (SELECT sequence FROM heads)
-              AND sequence NOT IN (
-                  SELECT ae.history_sequence
-                  FROM action_edits ae
-                  JOIN action_log al ON al.seq = ae.action_seq
-                  WHERE al.submitted_at >= ?
-              )
-            ORDER BY sequence ASC
-            """,
-            (cutoff_epoch, cutoff_epoch),
-        ).fetchall()
+        max_fn_seq = con.execute("SELECT COALESCE(MAX(seq), 0) FROM fn_calls").fetchone()[0]
+        max_action_seq = con.execute("SELECT COALESCE(MAX(seq), 0) FROM action_log").fetchone()[0]
+        params = {"log_cutoff": log_cutoff}
+        files = {t: out_dir / f"{prefix}.{t}.jsonl.gz" for t in TABLES}
+        keys: dict[str, list[tuple]] = {}
 
-        action_rows = con.execute(
-            f"""
-            SELECT {", ".join(ACTION_LOG_COLS)}
-            FROM action_log
-            WHERE submitted_at < ?
-            ORDER BY seq ASC
-            """,
-            (cutoff_epoch,),
-        ).fetchall()
-
-        hist_seqs = [int(r[0]) for r in hist_rows]
-        action_seqs = [int(r[0]) for r in action_rows]
-
-        edit_rows_map: dict[tuple[int, int], tuple] = {}
-        for batch in chunked(action_seqs, BATCH_SIZE):
-            marks = ",".join("?" for _ in batch)
-            for row in con.execute(
-                f"SELECT {', '.join(ACTION_EDITS_COLS)} FROM action_edits WHERE action_seq IN ({marks})",
-                batch,
-            ):
-                edit_rows_map[(int(row[0]), int(row[1]))] = row
-        for batch in chunked(hist_seqs, BATCH_SIZE):
-            marks = ",".join("?" for _ in batch)
-            for row in con.execute(
-                f"SELECT {', '.join(ACTION_EDITS_COLS)} FROM action_edits WHERE history_sequence IN ({marks})",
-                batch,
-            ):
-                edit_rows_map[(int(row[0]), int(row[1]))] = row
-
-        edit_rows = [edit_rows_map[k] for k in sorted(edit_rows_map.keys())]
-        return heads_before, hist_rows, action_rows, edit_rows
-    finally:
-        con.close()
-
-
-def prune_archived(
-    store_path: Path,
-    hist_seqs: list[int],
-    action_seqs: list[int],
-) -> tuple[dict[str, int], int]:
-    con = sqlite3.connect(str(store_path), timeout=10.0, isolation_level=None)
-    try:
-        con.execute("PRAGMA busy_timeout = 10000")
-        con.execute("PRAGMA foreign_keys = ON")
-        con.execute("BEGIN IMMEDIATE")
-        pruned_edits = 0
-        pruned_actions = 0
-        pruned_history = 0
-        try:
-            for batch in chunked(action_seqs, BATCH_SIZE):
-                marks = ",".join("?" for _ in batch)
-                cur = con.execute(
-                    f"DELETE FROM action_edits WHERE action_seq IN ({marks})",
-                    batch,
-                )
-                pruned_edits += cur.rowcount
-
-            for batch in chunked(hist_seqs, BATCH_SIZE):
-                marks = ",".join("?" for _ in batch)
-                cur = con.execute(
-                    f"""
-                    DELETE FROM action_edits
-                    WHERE history_sequence IN ({marks})
-                      AND history_sequence NOT IN (SELECT sequence FROM heads)
-                    """,
-                    batch,
-                )
-                pruned_edits += cur.rowcount
-
-            for batch in chunked(action_seqs, BATCH_SIZE):
-                marks = ",".join("?" for _ in batch)
-                cur = con.execute(
-                    f"DELETE FROM action_log WHERE seq IN ({marks})",
-                    batch,
-                )
-                pruned_actions += cur.rowcount
-
-            for batch in chunked(hist_seqs, BATCH_SIZE):
-                marks = ",".join("?" for _ in batch)
-                # Double-guard: NEVER delete a history row referenced by heads.sequence.
-                cur = con.execute(
-                    f"""
-                    DELETE FROM history
-                    WHERE sequence IN ({marks})
-                      AND sequence NOT IN (SELECT sequence FROM heads)
-                    """,
-                    batch,
-                )
-                pruned_history += cur.rowcount
-
-            fk_errors = con.execute("PRAGMA foreign_key_check").fetchall()
-            if fk_errors:
-                con.execute("ROLLBACK")
-                raise RuntimeError(f"foreign_key_check failed after prune: {fk_errors[:5]}")
-
-            con.execute("COMMIT")
-        except Exception:
-            if con.in_transaction:
-                con.execute("ROLLBACK")
-            raise
-
-        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        con.execute("VACUUM")
-        heads_after = con.execute("SELECT COUNT(*) FROM heads").fetchone()[0]
-        return (
-            {
-                "history": pruned_history,
-                "action_log": pruned_actions,
-                "action_edits": pruned_edits,
-            },
-            heads_after,
+        keys["history"] = write_jsonl_gz(
+            files["history"],
+            "history",
+            con.execute(f"SELECT {', '.join(HISTORY_COLS)} FROM history WHERE {HISTORY_WHERE} ORDER BY sequence", params),
         )
+        keys["action_log"] = write_jsonl_gz(
+            files["action_log"],
+            "action_log",
+            con.execute(
+                f"SELECT {', '.join(ACTION_LOG_COLS)} FROM action_log WHERE submitted_at < :log_cutoff ORDER BY seq",
+                params,
+            ),
+        )
+        keys["action_edits"] = write_jsonl_gz(
+            files["action_edits"],
+            "action_edits",
+            con.execute(
+                f"""
+                SELECT {', '.join(ACTION_EDITS_COLS)} FROM action_edits
+                WHERE action_seq IN (SELECT seq FROM action_log WHERE submitted_at < :log_cutoff)
+                   OR history_sequence IN (SELECT sequence FROM history WHERE {HISTORY_WHERE})
+                ORDER BY action_seq, ordinal
+                """,
+                params,
+            ),
+        )
+
+        protected = protected_fn_calls(con, fn_cutoff)
+        with_text_digest: dict[int, str] = {}
+
+        def keep_out(rec: dict) -> bool:
+            if int(rec["seq"]) in protected:
+                return False
+            if rec["answer"] is not None and rec["answer_sha256"] is not None:
+                with_text_digest[int(rec["seq"])] = rec["answer_sha256"]
+            return True
+
+        keys["fn_calls"] = write_jsonl_gz(
+            files["fn_calls"],
+            "fn_calls",
+            con.execute(
+                f"SELECT {', '.join(FN_CALLS_COLS)} FROM fn_calls WHERE called_at < ? ORDER BY seq",
+                (fn_cutoff,),
+            ),
+            keep_out,
+        )
+        con.execute("COMMIT")
+        return {
+            "heads_before": heads_before,
+            "max_fn_seq": max_fn_seq,
+            "max_action_seq": max_action_seq,
+            "files": files,
+            "keys": keys,
+            "protected": len(protected),
+            "with_text_digest": with_text_digest,
+        }
     finally:
         con.close()
+
+
+def open_writer(store_path: Path) -> sqlite3.Connection:
+    con = sqlite3.connect(str(store_path), timeout=BUSY_TIMEOUT_MS / 1000.0, isolation_level=None)
+    con.execute(f"PRAGMA busy_timeout = {int(BUSY_TIMEOUT_MS)}")
+    con.execute("PRAGMA foreign_keys = ON")
+    return con
+
+
+class Pruner:
+    """Deletes in transactions of at most BATCH_SIZE rows; counts transactions, rows and busy waits."""
+
+    def __init__(self, con: sqlite3.Connection):
+        self.con = con
+        self.transactions = 0
+        self.largest_batch = 0
+        self.busy_waits = 0
+
+    def batch(self, rows: int, work) -> int:
+        if rows > BATCH_SIZE:
+            raise RuntimeError("batch larger than BATCH_SIZE")
+        for attempt in range(1, BATCH_ATTEMPTS + 1):
+            try:
+                self.con.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc) and "busy" not in str(exc):
+                    raise PruneStopped("store_failure", str(exc)) from None
+                self.busy_waits += 1
+                if attempt == BATCH_ATTEMPTS:
+                    raise PruneStopped("store_busy", f"BEGIN IMMEDIATE busy after {attempt} attempts") from None
+                time.sleep(BATCH_PAUSE_S * 10)
+                continue
+            try:
+                deleted = work(self.con)
+                self.con.execute("COMMIT")
+            except sqlite3.IntegrityError as exc:
+                self.con.execute("ROLLBACK")
+                raise PruneStopped("constraint_failed", str(exc)) from None
+            except sqlite3.OperationalError as exc:
+                if self.con.in_transaction:
+                    self.con.execute("ROLLBACK")
+                busy = "locked" in str(exc) or "busy" in str(exc)
+                raise PruneStopped("store_busy" if busy else "store_failure", str(exc)) from None
+            self.transactions += 1
+            self.largest_batch = max(self.largest_batch, deleted)
+            time.sleep(BATCH_PAUSE_S)  # room for the engine's writers between batches
+            return deleted
+        raise PruneStopped("store_busy", "unreachable")
+
+
+def prune_archived(pruner: Pruner, exported: dict, pruned: dict[str, int], kept: dict[str, int]) -> None:
+    keys = exported["keys"]
+
+    for batch in chunked(keys["action_edits"], BATCH_SIZE):
+        pruned["action_edits"] += pruner.batch(
+            len(batch),
+            lambda con, b=batch: sum(
+                con.execute("DELETE FROM action_edits WHERE action_seq = ? AND ordinal = ?", k).rowcount for k in b
+            ),
+        )
+
+    for batch in chunked([k[0] for k in keys["action_log"]], BATCH_SIZE):
+        marks = ",".join("?" for _ in batch)
+        pruned["action_log"] += pruner.batch(
+            len(batch),
+            lambda con, b=batch, m=marks: con.execute(f"DELETE FROM action_log WHERE seq IN ({m})", b).rowcount,
+        )
+
+    for batch in chunked([k[0] for k in keys["history"]], BATCH_SIZE):
+        marks = ",".join("?" for _ in batch)
+        # Double guard: never a history row that heads.sequence references, whatever moved since the snapshot.
+        pruned["history"] += pruner.batch(
+            len(batch),
+            lambda con, b=batch, m=marks: con.execute(
+                f"DELETE FROM history WHERE sequence IN ({m}) AND sequence NOT IN (SELECT sequence FROM heads)", b
+            ).rowcount,
+        )
+
+    with_text = exported["with_text_digest"]
+    max_fn_seq = exported["max_fn_seq"]
+
+    def delete_fn_calls(con: sqlite3.Connection, batch: list[int]) -> int:
+        # A NULL-answer row written after the snapshot may repeat the text of a row of this batch: keep that row.
+        late = {
+            r[0]
+            for r in con.execute(
+                "SELECT DISTINCT answer_sha256 FROM fn_calls WHERE seq > ? AND answer IS NULL AND answer_sha256 IS NOT NULL",
+                (max_fn_seq,),
+            )
+        }
+        go = [s for s in batch if with_text.get(s) not in late]
+        kept["fn_calls_written_after_snapshot"] += len(batch) - len(go)
+        if not go:
+            return 0
+        marks = ",".join("?" for _ in go)
+        return con.execute(f"DELETE FROM fn_calls WHERE seq IN ({marks})", go).rowcount
+
+    for batch in chunked([k[0] for k in keys["fn_calls"]], BATCH_SIZE):
+        pruned["fn_calls"] += pruner.batch(len(batch), lambda con, b=batch: delete_fn_calls(con, b))
+
+
+def load_backup_settings(path: Path) -> dict:
+    """The remote and recipient of scripts/backup-store.sh's settings file (same validation)."""
+    d: dict = {}
+    if path.exists():
+        d = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(d, dict):
+            raise ValueError("settings")
+    remote = d.get("remote") or ""
+    if not isinstance(remote, str) or (
+        remote
+        and (not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*:[A-Za-z0-9_./-]*", remote) or ".." in remote)
+    ):
+        raise ValueError("remote")
+    recipient = ""
+    if "recipient" in d:
+        recipient = d["recipient"]
+        if not isinstance(recipient, str) or not recipient.startswith("/") or re.search(r"[\x00-\x1f]", recipient):
+            raise ValueError("recipient")
+    return {"remote": remote, "recipient": recipient}
+
+
+def quiet(cmd: list[str]) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def remote_names(dest: str) -> set[str] | None:
+    proc = subprocess.run(
+        ["rclone", "lsf", dest], stdin=subprocess.DEVNULL, capture_output=True, text=True
+    )
+    if proc.returncode != 0:
+        return None
+    return {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+
+
+def copy_off_host(settings: dict, out_dir: Path) -> dict:
+    """Encrypt and copy every archive file the remote lacks; answer {remote, code, copied}."""
+    remote = settings["remote"]
+    if not remote:
+        return {"remote": "none", "code": None, "copied": 0}
+    recipient = settings["recipient"]
+    if not recipient:
+        return {"remote": "failed", "code": "recipient_missing", "copied": 0}
+    rpath = Path(recipient)
+    if not rpath.is_file() or rpath.stat().st_size == 0 or shutil.which("gpg") is None:
+        return {"remote": "failed", "code": "encrypt_failed", "copied": 0}
+    base = remote if remote.endswith((":", "/")) else remote + "/"
+    dest = f"{base}{REMOTE_SUBDIR}/"
+    present = remote_names(dest) or set()  # a missing folder lists as a failure: copy everything
+    local = sorted(p.name for p in out_dir.iterdir() if p.is_file() and ARCHIVE_NAME.fullmatch(p.name))
+    todo = [n for n in local if f"{n}.gpg" not in present]
+    if not todo:
+        return {"remote": "unchanged", "code": None, "copied": 0}
+    work = Path(tempfile.mkdtemp(prefix=".enc.", dir=out_dir))
+    try:
+        home = work / "home"
+        home.mkdir(mode=0o700)
+        for name in todo:
+            src = out_dir / name
+            enc = work / f"{name}.gpg"
+            proc = quiet(
+                ["gpg", "--homedir", str(home), "--batch", "--no-tty", "--quiet", "--encrypt",
+                 "--recipient-file", recipient, "--output", str(enc), "--", str(src)]
+            )
+            # The encrypted file must exist, be nonempty and not begin as the plain file does.
+            if proc.returncode != 0 or not enc.is_file() or enc.stat().st_size == 0:
+                return {"remote": "failed", "code": "encrypt_failed", "copied": 0}
+            with src.open("rb") as a, enc.open("rb") as b:
+                head = a.read(16)
+                if head and b.read(len(head)) == head:
+                    return {"remote": "failed", "code": "encrypt_failed", "copied": 0}
+            if quiet(["rclone", "copyto", str(enc), f"{dest}{name}.gpg"]).returncode != 0:
+                return {"remote": "failed", "code": "remote_copy_failed", "copied": 0}
+            enc.unlink()
+        listing = remote_names(dest)
+        if listing is None or any(f"{n}.gpg" not in listing for n in todo):
+            return {"remote": "failed", "code": "remote_list_failed", "copied": 0}
+        return {"remote": "copied", "code": None, "copied": len(todo)}
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def read_archived(spec: str, out_dir: Path) -> int:
+    table, sep, key_text = spec.partition(":")
+    if not sep or table not in KEY_COLS:
+        print("refuse: --read takes <table>:<key>, table one of " + ", ".join(TABLES), file=sys.stderr)
+        return 2
+    parts = key_text.split(":")
+    if len(parts) != len(KEY_COLS[table]) or not all(re.fullmatch(r"-?[0-9]+", p) for p in parts):
+        print(f"refuse: the key of {table} is {':'.join(KEY_COLS[table])}", file=sys.stderr)
+        return 2
+    key = tuple(int(p) for p in parts)
+    if not out_dir.is_dir():
+        return 1
+    suffix = f".{table}.jsonl.gz"
+    names = sorted(
+        (n for n in os.listdir(out_dir) if n.endswith(suffix) and ARCHIVE_NAME.fullmatch(n)), reverse=True
+    )
+    for name in names:
+        manifest = out_dir / (name[: -len(suffix)] + ".manifest.json")
+        try:
+            ranges = json.loads(manifest.read_text(encoding="utf-8")).get("key_ranges", {})
+            r = ranges.get(table)
+            if r is not None and (r["min"] is None or not (tuple(r["min"]) <= key <= tuple(r["max"]))):
+                continue
+        except (OSError, ValueError, KeyError, TypeError):
+            pass  # an older manifest or none: scan the file
+        try:
+            with gzip.open(out_dir / name, "rt", encoding="utf-8") as gz:
+                for line in gz:
+                    if row_key(table, json.loads(line)) == key:
+                        sys.stdout.write(line if line.endswith("\n") else line + "\n")
+                        return 0
+        except (OSError, ValueError, EOFError, KeyError) as exc:
+            print(f"read: {name}: {type(exc).__name__}", file=sys.stderr)
+    return 1
+
+
+def free_prefix(out_dir: Path, base: str) -> str:
+    """A stem no file of the out directory uses yet: a run never overwrites an earlier run's archive."""
+    taken = {n for n in os.listdir(out_dir)}
+    n = 0
+    while True:
+        prefix = base if n == 0 else f"{base}-{n}"
+        if not any(t.startswith(prefix + ".") for t in taken):
+            return prefix
+        n += 1
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Export >90d ont-sql history/action_log to .jsonl.gz + .sha256 with optional verified prune."
+        description="Archive old ont-sql rows to verified .jsonl.gz files, optionally delete them, or read one back."
     )
-    p.add_argument("--store", required=True, help="Path to domain SQLite store file")
+    p.add_argument("--store", help="Path to the domain SQLite store file")
+    p.add_argument("--out", required=True, help="Directory of the archive files and manifests")
+    p.add_argument("--fn-calls-days", type=int, default=7, help="Archive fn_calls rows older than this (default 7)")
     p.add_argument(
+        "--log-days",
         "--older-than-days",
+        dest="log_days",
         type=int,
-        default=90,
-        help="Archive rows strictly older than this many days (default: 90)",
+        default=30,
+        help="Archive history, action_log and action_edits rows older than this (default 30)",
     )
-    p.add_argument("--out", required=True, help="Output directory for archive files and manifests")
-    p.add_argument(
-        "--upload-gcs",
-        default=None,
-        help="Optional GCS bucket/prefix (gs://bucket[/prefix]) for verified archive upload",
-    )
-    p.add_argument(
-        "--prune",
-        action="store_true",
-        help="Delete archived history/action_log rows and VACUUM (requires --confirm)",
-    )
-    p.add_argument(
-        "--confirm",
-        action="store_true",
-        help="Explicit confirmation required together with --prune",
-    )
-    p.add_argument(
-        "--now",
-        type=int,
-        default=None,
-        help="Optional Unix epoch timestamp override (defaults to current UTC time)",
-    )
+    p.add_argument("--read", metavar="TABLE:KEY", help="Print the archived row of that table and key")
+    p.add_argument("--upload-gcs", default=None, help="Optional gs://bucket[/prefix] for a verified upload")
+    p.add_argument("--backup-config", default=None, help="backup.json whose remote and recipient take the files off host")
+    p.add_argument("--prune", action="store_true", help="Delete the archived rows (requires --confirm)")
+    p.add_argument("--confirm", action="store_true", help="Explicit confirmation required together with --prune")
+    p.add_argument("--vacuum", action="store_true", help="After a prune, checkpoint the WAL and VACUUM")
+    p.add_argument("--now", type=int, default=None, help="Unix epoch override (default: the current time)")
     return p.parse_args(argv)
+
+
+def refuse(code: str, message: str | None = None) -> int:
+    out = {"status": "refused", "code": code}
+    if message:
+        out["message"] = message
+    emit(out)
+    return 2
 
 
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
+    out_dir = Path(args.out)
 
-    if args.older_than_days < 1:
-        print(
-            json.dumps({"status": "refused", "code": "invalid_older_than_days"}),
-            file=sys.stdout,
-        )
-        return 2
+    if args.read is not None:
+        return read_archived(args.read, out_dir)
 
+    if not args.store:
+        return refuse("store_required")
+    if args.log_days < 1:
+        return refuse("invalid_older_than_days")
+    if args.fn_calls_days < 1:
+        return refuse("invalid_fn_calls_days")
     if args.prune and not args.confirm:
-        print(
-            json.dumps(
-                {
-                    "status": "refused",
-                    "code": "prune_requires_confirm",
-                    "message": "--prune requires --confirm; database was not modified",
-                }
-            ),
-            file=sys.stdout,
-        )
-        return 2
+        return refuse("prune_requires_confirm", "--prune requires --confirm; database was not modified")
+    if args.vacuum and not (args.prune and args.confirm):
+        return refuse("vacuum_requires_prune", "--vacuum runs only after --prune --confirm")
+    settings = None
+    if args.backup_config is not None:
+        try:
+            settings = load_backup_settings(Path(args.backup_config))
+        except Exception:
+            return refuse("settings_invalid", "the backup settings file is not valid")
 
     store_path = Path(args.store)
     if store_path.is_symlink() or not store_path.is_file():
-        print(
-            json.dumps(
-                {
-                    "status": "error",
-                    "code": "store_not_found",
-                    "store": str(store_path),
-                }
-            ),
-            file=sys.stdout,
-        )
+        emit({"status": "error", "code": "store_not_found", "store": str(store_path)})
         return 1
 
-    now_epoch = int(time.time()) if args.now is None else int(args.now)
-    cutoff_epoch = now_epoch - args.older_than_days * 86400
+    started = time.time()
+    now_epoch = int(started) if args.now is None else int(args.now)
+    log_cutoff = now_epoch - args.log_days * 86400
+    fn_cutoff = now_epoch - args.fn_calls_days * 86400
     ts_label = dt.datetime.fromtimestamp(now_epoch, tz=dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    domain = store_path.stem
 
-    out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
+    with open(out_dir / ".ap-store-archive.lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            emit({"status": "busy", "code": "busy", "out": str(out_dir)})
+            return 0
+        for stale in out_dir.glob(".enc.*"):  # working files a killed run left; this run holds the lock
+            shutil.rmtree(stale, ignore_errors=True)
+        return archive_run(args, store_path, out_dir, settings, started, now_epoch, log_cutoff, fn_cutoff, ts_label)
 
-    heads_before, hist_rows, action_rows, edit_rows = export_candidates(store_path, cutoff_epoch)
 
-    prefix = f"{domain}-archive-{ts_label}"
-    hist_file = out_dir / f"{prefix}.history.jsonl.gz"
-    action_file = out_dir / f"{prefix}.action_log.jsonl.gz"
-    edits_file = out_dir / f"{prefix}.action_edits.jsonl.gz"
+def archive_run(args, store_path, out_dir, settings, started, now_epoch, log_cutoff, fn_cutoff, ts_label) -> int:
+    domain = store_path.stem
+    prefix = free_prefix(out_dir, f"{domain}-archive-{ts_label}")
+    exported = export_candidates(store_path, out_dir, prefix, log_cutoff, fn_cutoff)
+    files: dict[str, Path] = exported["files"]
+    keys: dict[str, list[tuple]] = exported["keys"]
     sha_file = out_dir / f"{prefix}.sha256"
     manifest_file = out_dir / f"{prefix}.manifest.json"
+    counts = {t: len(keys[t]) for t in TABLES}
 
-    n_hist = write_jsonl_gz(hist_file, HISTORY_COLS, hist_rows)
-    n_action = write_jsonl_gz(action_file, ACTION_LOG_COLS, action_rows)
-    n_edits = write_jsonl_gz(edits_file, ACTION_EDITS_COLS, edit_rows)
+    sha_file.write_text("".join(f"{sha256_file(files[t])}  {files[t].name}\n" for t in TABLES), encoding="utf-8")
 
-    expected_counts = {
-        hist_file.name: n_hist,
-        action_file.name: n_action,
-        edits_file.name: n_edits,
+    summary = {
+        "status": "ok",
+        "mode": "export_only",
+        "code": None,
+        "domain": domain,
+        "store": str(store_path),
+        "fn_calls_days": args.fn_calls_days,
+        "log_days": args.log_days,
+        "older_than_days": args.log_days,
+        "cutoff_epoch": log_cutoff,
+        "fn_calls_cutoff_epoch": fn_cutoff,
+        "exported_counts": counts,
+        "pruned_counts": {t: 0 for t in TABLES},
+        "kept_counts": {"fn_calls_text_of_kept_rows": exported["protected"], "fn_calls_written_after_snapshot": 0},
+        "heads_count_before": exported["heads_before"],
+        "heads_count_after": exported["heads_before"],
+        "checksum_verified": False,
+        "foreign_key_check": None,
+        "transactions": 0,
+        "largest_batch": 0,
+        "busy_waits": 0,
+        "vacuumed": False,
+        "uploaded_gcs": None,
+        "off_host": None,
+        "files": {**{t: str(files[t]) for t in TABLES}, "sha256": str(sha_file), "manifest": str(manifest_file)},
     }
-    sha_lines = []
-    for fpath in (hist_file, action_file, edits_file):
-        sha_lines.append(f"{sha256_file(fpath)}  {fpath.name}")
-    sha_file.write_text("\n".join(sha_lines) + "\n", encoding="utf-8")
 
-    # Independent read-back verification before any upload or prune.
-    verified_hashes = verify_archive(out_dir, sha_file, expected_counts)
+    # Independent read-back verification before any upload or delete.
+    try:
+        verified = verify_archive(out_dir, sha_file, {files[t].name: (t, keys[t]) for t in TABLES})
+    except VerificationFailed as exc:
+        summary.update(status="error", code="verification_failed", detail=str(exc))
+        emit(summary)
+        return 4
+    summary["checksum_verified"] = True
 
     manifest = {
         "domain": domain,
         "store": str(store_path),
         "created_at_epoch": now_epoch,
-        "older_than_days": args.older_than_days,
-        "cutoff_epoch": cutoff_epoch,
-        "exported_counts": {
-            "history": n_hist,
-            "action_log": n_action,
-            "action_edits": n_edits,
+        "fn_calls_days": args.fn_calls_days,
+        "log_days": args.log_days,
+        "older_than_days": args.log_days,
+        "cutoff_epoch": log_cutoff,
+        "fn_calls_cutoff_epoch": fn_cutoff,
+        "exported_counts": counts,
+        "files": {t: files[t].name for t in TABLES},
+        "key_ranges": {
+            t: {"min": list(min(keys[t])) if keys[t] else None, "max": list(max(keys[t])) if keys[t] else None}
+            for t in TABLES
         },
-        "sha256": verified_hashes,
+        "sha256": verified,
         "checksum_verified": True,
     }
     manifest_file.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
-    uploaded_dest = None
     if args.upload_gcs:
-        uploaded_dest = upload_to_gcs(
-            args.upload_gcs,
-            [hist_file, action_file, edits_file, sha_file, manifest_file],
+        summary["uploaded_gcs"] = upload_to_gcs(
+            args.upload_gcs, [*(files[t] for t in TABLES), sha_file, manifest_file]
         )
 
-    pruned_counts = {"history": 0, "action_log": 0, "action_edits": 0}
-    heads_after = heads_before
-    vacuumed = False
-    mode = "export_only"
-
+    exit_code = 0
     if args.prune and args.confirm:
-        pruned_counts, heads_after = prune_archived(
-            store_path,
-            [int(r[0]) for r in hist_rows],
-            [int(r[0]) for r in action_rows],
-        )
-        vacuumed = True
-        mode = "pruned"
+        summary["mode"] = "pruned"
+        con = open_writer(store_path)
+        try:
+            pruner = Pruner(con)
+            try:
+                prune_archived(pruner, exported, summary["pruned_counts"], summary["kept_counts"])
+            except PruneStopped as exc:
+                summary.update(status="failed", code=exc.code, detail=exc.detail)
+                exit_code = 5
+            summary["transactions"] = pruner.transactions
+            summary["largest_batch"] = pruner.largest_batch
+            summary["busy_waits"] = pruner.busy_waits
+            fk = con.execute("PRAGMA foreign_key_check").fetchall()
+            summary["foreign_key_check"] = [list(r) for r in fk[:5]]
+            if fk and exit_code == 0:
+                summary.update(status="failed", code="foreign_key_check_failed")
+                exit_code = 5
+            if args.vacuum and exit_code == 0:
+                con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                con.execute("VACUUM")
+                summary["vacuumed"] = True
+            summary["heads_count_after"] = con.execute("SELECT COUNT(*) FROM heads").fetchone()[0]
+            summary["action_log_store_busy_in_run"] = con.execute(
+                "SELECT COUNT(*) FROM action_log WHERE seq > ? AND code = 'store_busy'",
+                (exported["max_action_seq"],),
+            ).fetchone()[0]
+        finally:
+            con.close()
 
-    summary = {
-        "status": "ok",
-        "mode": mode,
-        "domain": domain,
-        "store": str(store_path),
-        "older_than_days": args.older_than_days,
-        "cutoff_epoch": cutoff_epoch,
-        "exported_counts": manifest["exported_counts"],
-        "pruned_counts": pruned_counts,
-        "heads_count_before": heads_before,
-        "heads_count_after": heads_after,
-        "checksum_verified": True,
-        "uploaded_gcs": uploaded_dest,
-        "vacuumed": vacuumed,
-        "files": {
-            "history": str(hist_file),
-            "action_log": str(action_file),
-            "action_edits": str(edits_file),
-            "sha256": str(sha_file),
-            "manifest": str(manifest_file),
-        },
-    }
-    print(json.dumps(summary, indent=2, sort_keys=True))
-    return 0
+    if settings is not None:
+        summary["off_host"] = copy_off_host(settings, out_dir)
+        if summary["off_host"]["code"] and exit_code == 0:
+            summary.update(status="failed", code=summary["off_host"]["code"])
+            exit_code = 3
+
+    summary["started_at_epoch"] = int(started)
+    summary["ended_at_epoch"] = int(time.time())
+    emit(summary)
+    return exit_code
 
 
 if __name__ == "__main__":
