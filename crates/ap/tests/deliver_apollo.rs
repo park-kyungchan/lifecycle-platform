@@ -294,7 +294,8 @@ fn the_health_gate_probes_the_hosts_postgresql_and_recalls_when_it_fails() {
             command: c.clone(),
             exit_code: i32::from(c == "scripts/ap-pg probe"),
             summary: if c == "scripts/ap-pg probe" {
-                r#"{"ok":false,"version":"17.12","vector":"1.0.0","listen":["0.0.0.0:5432"]}"#.to_owned()
+                r#"{"ok":false,"version":"17.12","vector":"1.0.0","listen":["0.0.0.0:5432"]}"#
+                    .to_owned()
             } else {
                 "ok".to_owned()
             },
