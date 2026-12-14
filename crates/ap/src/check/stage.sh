@@ -290,10 +290,10 @@ ns=(--unshare-user --uid 0 --gid 0 --unshare-pid --unshare-net --die-with-parent
 # account's .credentials.json, which holds the refresh token, but a file derived from it under tmp/<id>
 # (mode 0600, without refreshToken and refreshTokenExpiresAt, padded with spaces to a multiple of 4,096
 # bytes), read-only at <home>/.credentials.json. Every 30 seconds until the look's end, outside the
-# sandbox, the account's own `claude auth status` runs when the token ends within 210 seconds (at most
+# sandbox, the account's own CLI renews the sign-in (R85) when the token ends within 210 seconds (at most
 # once in 60 seconds), and the derived file is rewritten in place when it differs: the same inode, never
 # a rename, which a read-only bind of one file would not show. The program prints nothing of the file but
-# the number `expiresAt`; neither it nor `claude auth status` writes to standard error or the lines file.
+# the number `expiresAt`; neither it nor the renewal writes to standard error or the lines file.
 signin='import json, math, os, sys
 
 LIMIT = 65536
@@ -384,7 +384,14 @@ near_end() {
   now=$(date +%s)
   [ "$e" -le $((now * 1000 + 210000)) ] 2>/dev/null && [ $((now - signin_at)) -ge 60 ] || return 0
   signin_at=$now
-  CLAUDE_CONFIG_DIR="$cfg" timeout 30 "$claude" auth status </dev/null >/dev/null 2>&1
+  # The renewal (specs/ap/run.md R85). Not `claude auth status` alone: the installed CLI's `auth status`
+  # leaves a token past its end as it was, while one print call renews it. One word to the smallest
+  # model, in a scratch directory under the configuration directory (removed with the session the CLI
+  # saved for it there), bounded, its output discarded.
+  local d
+  d=$(mktemp -d "$cfg/ap-renew.XXXXXXXX" 2>/dev/null) || return 0
+  ( cd -- "$d" && CLAUDE_CONFIG_DIR="$cfg" timeout 30 "$claude" --print --model haiku --strict-mcp-config --disable-slash-commands ok </dev/null >/dev/null 2>&1 )
+  rm -rf -- "$d" "$cfg/projects/$(printf '%s' "$d" | tr -c 'A-Za-z0-9' '-')" 2>/dev/null
   return 0
 }
 if [ "$kind" = claude ] && { [ -e "$cfg/.credentials.json" ] || [ -L "$cfg/.credentials.json" ]; }; then
