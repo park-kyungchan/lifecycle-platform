@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fast ont-sql v40 schema rehearsal for ontology/work.schema.json.
+# Fast ont-sql v41 schema rehearsal for ontology/work.schema.json.
 # Usage: bash ontology/rehearsal.sh /path/to/ont
 set -euo pipefail
 [[ $# == 1 ]] || { echo 'usage: rehearsal.sh /path/to/ont' >&2; exit 2; }
@@ -75,7 +75,7 @@ def created(res, kind):
     return next(e["id"] for e in res["edits"] if e["id"]["object_type"] == kind and e["change"] == "initial")
 
 
-# 1. Seed roles.json from deploy/roles.json and install work@40 into the fresh ont-sql store.
+# 1. Seed roles.json from deploy/roles.json and install work@41 into the fresh ont-sql store.
 all_roles = sorted(json.loads(ROLES_SRC.read_text(encoding="utf-8"))["principals"]["uid:0"])
 principals = {"uid:0": all_roles}
 if os.geteuid() != 0:
@@ -84,12 +84,12 @@ if os.geteuid() != 0:
 (STORE / "roles.json").chmod(0o644)
 
 schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
-assert schema["version"] == 40, schema["version"]
+assert schema["version"] == 41, schema["version"]
 inst = ok(["schema", "install", str(SCHEMA)])
-assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 40 and (STORE / "work.sqlite").is_file(), inst
+assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 41 and (STORE / "work.sqlite").is_file(), inst
 
 desc = ok(["describe"])
-assert desc["schema"]["work"]["version"] == 40
+assert desc["schema"]["work"]["version"] == 41
 assert len(desc["result"]["object_types"]) == len(schema["object_types"])
 assert len(desc["result"]["action_types"]) == len(schema["action_types"])
 
@@ -664,5 +664,62 @@ refused(["action", "apply", "--client", "rehearsal"], "submission_criteria", now
         body={"action_type": "ready_unit", "request_id": "nl-ready-host", "agent": "rehearsal", "session": "rehearsal-lead",
               "role": "lead", "parameters": {"unit": oid("unit", "nl-host"), "intent": intent_c}})
 
-print("v40 ont-sql rehearsal: ok")
+# 17. work@41: sql_units_owing_use leaves out a unit whose intent is met or retired, and keeps a unit without an
+# intent or whose intent is not in the store.
+def owing_intent(key):
+    i = oid("intent", key)
+    apply("draft_intent", key + "-draft", {"intent": i, "origin": req_id, "outcome": "An intent of the v41 rehearsal.", "first_user": "Rehearsal."})
+    crit = created(apply("add_criterion", key + "-crit", {"intent": i, "statement": "Its unit was used.", "check": "bash ontology/rehearsal.sh /usr/local/bin/ont"}), "criterion")
+    yes = created(apply("record_request", key + "-yes", dict(req_p, kind="answer", words="Confirmed.", said_at=utc(NOW + 6))), "request")
+    apply("route_request", key + "-route", {"request": yes, "subject": i})
+    apply("confirm_intent", key + "-confirm", {"intent": i, "by": yes})
+    return i, crit
+
+
+def merged_owing(key, intent=None, absent=None):
+    u = oid("unit", key)
+    p = {"unit": u, "lane": "objective" if intent else "small", "class": "plain", "objective": "A unit that owes a use.",
+         "use": "Run the v41 rehearsal.", "repository": "owner/repo", "write_set": ["src/**"],
+         "acceptance": [{"check": "./check", "kind": "invariant"}], "implementer": tier, "verifier": tier}
+    of = {"intent": intent} if intent else {}
+    p.update(of)
+    if intent is None:
+        p["origin"] = created(apply("record_request", key + "-req", dict(req_p, words="Owing unit " + key + ".")), "request")
+        if absent:
+            p["intent"] = absent
+    apply("add_unit", key + "-add", p)
+    apply("ready_unit", key + "-ready", dict({"unit": u}, **of))
+    apply("start_unit", key + "-start", dict({"unit": u}, **of), role="dispatch")
+    apply("record_head", key + "-head", {"unit": u, "head": head_sha, "writers": ["rehearsal-writer"]}, role="dispatch")
+    rev = created(apply("start_unit_review", key + "-rev", {"kind": "packet", "head": head_sha, "model": "fixture-model", "effort": "high",
+                                                            "prompt": "/tmp/" + key + ".md", "prompt_sha256": "d" * 64, "unit": u, "round": 1}, role="dispatch"), "review")
+    apply("close_unit_review", key + "-rev-close", {"review": rev, "verdict": "accept", "report": "/tmp/" + key + "-r.md", "report_sha256": "e" * 64,
+                                                    "session": "rehearsal-reviewer", "unit": u}, role="dispatch")
+    apply("accept_unit", key + "-acc", {"unit": u, "head": head_sha}, role="dispatch")
+    apply("merge_unit", key + "-merge", dict({"unit": u, "head": head_sha, "merged_commit": head_sha}, **of), role="dispatch")
+
+
+def owing():
+    rows = fn("sql_units_owing_use", {}, "watch")
+    assert rows == sorted(rows, key=lambda r: (r["ended_at"], r["unit_key"])), rows
+    return {r["unit_key"]: r["intent_key"] for r in rows}
+
+
+intent_met, crit_met = owing_intent("rehearsal-v41-met")
+intent_ret, _ = owing_intent("rehearsal-v41-retired")
+merged_owing("ow-met", intent_met)
+merged_owing("ow-retired", intent_ret)
+merged_owing("ow-none")
+merged_owing("ow-absent", absent=oid("intent", "rehearsal-v41-absent"))
+ow = owing()
+assert ow.get("ow-met") == "rehearsal-v41-met" and ow.get("ow-retired") == "rehearsal-v41-retired", ow
+assert ow.get("ow-none") == "" and ow.get("ow-absent") == "rehearsal-v41-absent", ow
+apply("check_criterion", "ow-met-check", {"criterion": crit_met, "state": "pass", "evidence": "Rehearsal."})
+apply("close_intent", "ow-met-close", {"intent": intent_met, "reason": "Met in the rehearsal."})
+apply("retire_intent", "ow-retired-retire", {"intent": intent_ret, "reason": "Retired in the rehearsal."})
+ow_after = owing()
+assert "ow-met" not in ow_after and "ow-retired" not in ow_after, ow_after
+assert ow_after == {k: v for k, v in ow.items() if k not in ("ow-met", "ow-retired")}, (ow, ow_after)
+
+print("v41 ont-sql rehearsal: ok")
 PY

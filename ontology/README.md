@@ -2873,6 +2873,37 @@ more than the end state.
 plan review, with a repository and no page review, is made ready; a contract unit without a repository and no page
 review is refused `page_not_reviewed`. The last line of standard output of the rehearsal is `v40 ont-sql rehearsal: ok`.
 
+## Version 41: owed uses of open intents only
+Version 40 remains pinned at
+`13ba44d0a610aed88257e4181b4c1c76432e7de8:ontology/work.schema.json`,
+sha256 `7b3e2e06b2663369e8cd4ead5031d6aac7f80460cb7992a0e26a72b4b3274486`.
+Version 41 changes only the function `sql_units_owing_use`. Why: an owed use of an intent that is met or retired is
+closed by rule, not by a run, so a reader of owed uses asked for the open ones and filtered the rest by hand. Every
+value type, link type, view, source, object type, action type, grant and every other function reads as on version 40
+in canonical JSON; only `version` (`41`) and the function's `sql` and `description` differ.
+
+1. **`sql_units_owing_use` leaves out a unit whose intent is met or retired.** A merged unit with a required `use`
+   and no `used_at` is listed unless an `intent` object whose key is the unit's `intent` reference has the status
+   `met` or `retired` (`NOT EXISTS` over `object_intent`). A unit without an intent, or whose intent is not in the
+   store, stays listed with its `intent_key` as before. Its parameters (none), its returned struct (`unit_key`,
+   `intent_key`, `class`, `use`, `merged_commit`, `ended_at`), its order (`ended_at`, then the unit's key) and its
+   `answer_bytes` are as on version 40.
+2. **Who may call it.** The text now reads the view `object_intent` too; `grants[0]` (no role, scope `{}`) already reads
+   every `work` object type, so every caller that could call it on version 40 still can (engine `specs/ont/fn.md` R40).
+
+### What the store does not check
+- That the uses left out were made: closing them, or recording them, is the Lead's act (`record_use`).
+- `sql_work_brief`'s `units_owing_use` counts per listed intent as before; it lists intents `draft` and `confirmed`.
+
+### The migration and the rehearsal
+Migration: none (`ont schema plan` from version 40 is non-breaking: a function's text changed touches no head).
+`ontology/migrate` knows version 41 with an empty step (`HIGHEST = 41`, `41: empty_step`), so delivery migrating from
+40 to 41 answers ok with zero carried rows, changes no existing object's values, and `41 42` exits 2 (`unknown_pair`).
+`ontology/rehearsal.sh` installs `work@41` and holds, against the real engine: four merged units owing a use, of a
+confirmed intent later closed met, of a confirmed intent later retired, of no intent and of an intent not in the store,
+are listed; after the close and the retirement the first two are no longer listed and the other two are listed as
+before, in the function's order. The last line of standard output of the rehearsal is `v41 ont-sql rehearsal: ok`.
+
 
 
 ## Domain corpus
