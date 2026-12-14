@@ -342,7 +342,10 @@ fn every_service_names_its_role() {
             .lines()
             .filter(|l| l.starts_with("Environment=ONT_ROLE="))
             .collect();
-        if matches!(service, "ont-backup" | "ont-serve" | "ap-disk-series" | "ap-load-series") {
+        if matches!(
+            service,
+            "ont-backup" | "ont-serve" | "ap-disk-series" | "ap-load-series"
+        ) {
             assert!(lines.is_empty(), "{service}");
             continue;
         }
