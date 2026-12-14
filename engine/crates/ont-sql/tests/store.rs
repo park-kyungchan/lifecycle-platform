@@ -2295,3 +2295,225 @@ fn open_read_only_and_write_domain_hold_contract() {
         "store_failure"
     );
 }
+
+/// One answered call of `echo` by `principal` with the parameters' digest
+/// `parameters` and the answer `answer`.
+fn echo_call(principal: &str, parameters: &str, answer: Value) -> FnCall {
+    FnCall {
+        function: "echo".into(),
+        kind: "program".into(),
+        text_sha256: "a".repeat(64),
+        actor: json!({ "principal": principal }),
+        called_at: 50,
+        parameters_sha256: parameters.repeat(64),
+        answer: Ok(answer),
+        elapsed_ms: 1,
+        action_seq: None,
+    }
+}
+fn sha256_text(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+/// `(answer, answer_sha256)` of the `fn_calls` row `seq`.
+fn fn_row(c: &Connection, seq: i64) -> (Option<String>, Option<String>) {
+    c.query_row(
+        "SELECT answer,answer_sha256 FROM fn_calls WHERE seq=?1",
+        [seq],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .unwrap()
+}
+/// The text of a row's answer: its own, else that of the newest earlier row
+/// with its digest whose `answer` is not NULL (`fn.md` R43).
+fn answer_text(c: &Connection, seq: i64) -> Option<String> {
+    c.query_row(
+        "SELECT a.answer FROM fn_calls a, fn_calls r WHERE r.seq=?1 AND a.seq<=r.seq AND a.answer_sha256=r.answer_sha256 AND a.answer IS NOT NULL ORDER BY a.seq DESC LIMIT 1",
+        [seq],
+        |r| r.get(0),
+    )
+    .ok()
+}
+
+#[test]
+fn a_repeated_answer_keeps_its_digest_not_its_text() {
+    // spec: specs/ont/fn.md#R43
+    // spec: specs/ont/store-sql.md#R16
+    let t = Temp::new();
+    let mut store = store_with(&t.0, &["alpha.schema.json"]);
+    let reader = Connection::open(t.0.join("alpha.sqlite")).unwrap();
+    let text = "{\"word\":\"hi\"}";
+    let digest = sha256_text(text);
+    let first = store
+        .write("alpha", |w| w.log_fn_call(&echo_call("one", "b", json!({"word": "hi"}))))
+        .unwrap();
+    assert_eq!(fn_row(&reader, first), (Some(text.into()), Some(digest.clone())));
+    // Another actor, the same function, parameters and answer: digest only.
+    let second = store
+        .write("alpha", |w| w.log_fn_call(&echo_call("two", "b", json!({"word": "hi"}))))
+        .unwrap();
+    assert_eq!(fn_row(&reader, second), (None, Some(digest.clone())));
+    // A refusal between two answers is not the previous answer.
+    let refused = FnCall {
+        answer: Err("function_timeout".into()),
+        ..echo_call("one", "b", json!(null))
+    };
+    let r = store.write("alpha", |w| w.log_fn_call(&refused)).unwrap();
+    let third = store
+        .write("alpha", |w| w.log_fn_call(&echo_call("one", "b", json!({"word": "hi"}))))
+        .unwrap();
+    assert_eq!(fn_row(&reader, third), (None, Some(digest.clone())));
+    assert_eq!(
+        reader
+            .query_row(
+                "SELECT outcome,code,answer,answer_sha256 FROM fn_calls WHERE seq=?1",
+                [r],
+                |r| Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?
+                ))
+            )
+            .unwrap(),
+        ("refused".into(), Some("function_timeout".into()), None, None)
+    );
+    // Other parameters with the same answer: a first answer, kept whole.
+    let other = store
+        .write("alpha", |w| w.log_fn_call(&echo_call("one", "c", json!({"word": "hi"}))))
+        .unwrap();
+    assert_eq!(fn_row(&reader, other), (Some(text.into()), Some(digest.clone())));
+    // The text of every deduplicated row is found through its digest.
+    for seq in [second, third] {
+        assert_eq!(answer_text(&reader, seq).as_deref(), Some(text));
+    }
+    // An answer over 8,192 bytes keeps its digest only, first or repeated.
+    let big = json!({"word": "x".repeat(9000)});
+    let big_digest = sha256_text(&serde_json::to_string(&big).unwrap());
+    for _ in 0..2 {
+        let seq = store
+            .write("alpha", |w| w.log_fn_call(&echo_call("one", "d", big.clone())))
+            .unwrap();
+        assert_eq!(fn_row(&reader, seq), (None, Some(big_digest.clone())));
+    }
+    // No text is lost: every answered NULL row of at most 8,192 bytes has an
+    // earlier row with its digest that holds the text.
+    assert_eq!(
+        count(
+            &reader,
+            &format!(
+                "SELECT count(*) FROM fn_calls r WHERE r.outcome='answered' AND r.answer IS NULL AND r.answer_sha256<>'{big_digest}' AND NOT EXISTS (SELECT 1 FROM fn_calls a WHERE a.seq<r.seq AND a.answer_sha256=r.answer_sha256 AND a.answer IS NOT NULL)"
+            )
+        ),
+        0
+    );
+}
+
+#[test]
+fn a_changed_answer_is_kept_whole() {
+    // spec: specs/ont/fn.md#R43
+    // spec: specs/ont/store-sql.md#R16
+    let t = Temp::new();
+    let mut store = store_with(&t.0, &["alpha.schema.json"]);
+    let reader = Connection::open(t.0.join("alpha.sqlite")).unwrap();
+    let mut rows = Vec::new();
+    for word in ["hi", "ho", "hi", "hi"] {
+        let seq = store
+            .write("alpha", |w| w.log_fn_call(&echo_call("one", "b", json!({"word": word}))))
+            .unwrap();
+        rows.push(fn_row(&reader, seq));
+    }
+    let hi = "{\"word\":\"hi\"}".to_string();
+    let ho = "{\"word\":\"ho\"}".to_string();
+    assert_eq!(
+        rows,
+        [
+            (Some(hi.clone()), Some(sha256_text(&hi))),
+            (Some(ho.clone()), Some(sha256_text(&ho))),
+            // Back to an earlier answer: changed against the newest row, kept whole.
+            (Some(hi.clone()), Some(sha256_text(&hi))),
+            (None, Some(sha256_text(&hi))),
+        ]
+    );
+}
+
+#[test]
+fn the_append_open_creates_the_fn_calls_index() {
+    // spec: specs/ont/store-sql.md#R8
+    // spec: specs/ont/fn.md#R43
+    // A file of the base's format (no index) and a table of the live store's
+    // order of size: 150,000 calls of about 300 answer bytes over 200
+    // parameter sets.
+    const ROWS: i64 = 150_000;
+    let t = Temp::new();
+    drop(store_with(&t.0, &["alpha.schema.json"]));
+    let path = t.0.join("alpha.sqlite");
+    let index = "SELECT count(*) FROM sqlite_schema WHERE type='index' AND name='fn_calls_by_call'";
+    {
+        let mut raw = Connection::open(&path).unwrap();
+        assert_eq!(count(&raw, index), 1);
+        raw.execute_batch("DROP INDEX fn_calls_by_call").unwrap();
+        let tx = raw.transaction().unwrap();
+        {
+            let mut insert = tx
+                .prepare(
+                    "INSERT INTO fn_calls(function,kind,schema_version,schema_sha256,text_sha256,actor,called_at,parameters_sha256,outcome,code,answer,answer_sha256,elapsed_ms,action_seq) VALUES ('echo','program',1,?1,?1,'{}',?2,?3,'answered',NULL,?4,?5,1,NULL)",
+                )
+                .unwrap();
+            for i in 0..ROWS {
+                let answer = format!("{{\"word\":\"{:0>280}\"}}", i % 997);
+                insert
+                    .execute(params![
+                        "a".repeat(64),
+                        i,
+                        sha256_text(&(i % 200).to_string()),
+                        answer,
+                        sha256_text(&answer),
+                    ])
+                    .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+    let rows_before = |c: &Connection| {
+        count(c, "SELECT count(*) FROM fn_calls")
+            + count(c, "SELECT coalesce(sum(length(answer)),0) FROM fn_calls")
+    };
+    let raw = Connection::open(&path).unwrap();
+    let before = rows_before(&raw);
+    // Opening for reads and writes creates nothing.
+    let store = Store::open(&t.0).unwrap();
+    assert_eq!(count(&raw, index), 0);
+    // The append's open creates it, with no version change and no row rewritten.
+    let last = FnCall {
+        parameters_sha256: sha256_text(&((ROWS - 1) % 200).to_string()),
+        ..echo_call("one", "b", json!({"word": format!("{:0>280}", (ROWS - 1) % 997)}))
+    };
+    let started = std::time::Instant::now();
+    let first = store.write_domain("alpha", |w| w.log_fn_call(&last)).unwrap();
+    let with_index = started.elapsed();
+    assert_eq!(count(&raw, index), 1);
+    assert_eq!(count(&raw, "PRAGMA user_version"), 2);
+    let plan: String = raw
+        .query_row(
+            "EXPLAIN QUERY PLAN SELECT answer_sha256 FROM fn_calls WHERE function='echo' AND parameters_sha256='' AND outcome='answered' ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| r.get(3),
+        )
+        .unwrap();
+    assert!(plan.contains("fn_calls_by_call"), "{plan}");
+    // The answer repeats the last row of its parameters: digest only.
+    assert_eq!(fn_row(&raw, first).0, None);
+    let started = std::time::Instant::now();
+    let second = store.write_domain("alpha", |w| w.log_fn_call(&last)).unwrap();
+    let deduplicated = started.elapsed();
+    assert_eq!(fn_row(&raw, second).0, None);
+    assert_eq!(rows_before(&raw), before + 2);
+    assert!(answer_text(&raw, second).is_some());
+    eprintln!(
+        "fn_calls of {ROWS} rows: append with the index's creation {with_index:?}, deduplicated append {deduplicated:?}"
+    );
+}
