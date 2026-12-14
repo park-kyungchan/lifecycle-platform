@@ -1,0 +1,241 @@
+"""Tests of scripts/ap-load-series and deploy/ap-load-series.{service,timer} (specs/ap/measure.md R28).
+
+Scratch directories only; the host's load is faked through main()'s `host` and `now` parameters, except in the
+command-line tests, which read the real load of the machine running them and write only under a scratch directory.
+"""
+import datetime as dt
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = REPO_ROOT / "scripts" / "ap-load-series"
+DEPLOY_DIR = REPO_ROOT / "deploy"
+DEPLOY_README = DEPLOY_DIR / "README.md"
+
+
+def load_module():
+    loader = importlib.machinery.SourceFileLoader("ap_load_series_under_test", str(SCRIPT))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+MOD = load_module()
+NOW = dt.datetime(2026, 12, 14, 12, 0, 0, tzinfo=dt.timezone.utc)
+
+
+def at(t: dt.datetime) -> str:
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def line(t: dt.datetime, load1: float = 0.5) -> str:
+    return json.dumps({"at": at(t), "load1": load1, "cpus": 2}, separators=(",", ":")) + "\n"
+
+
+class Base(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="test-load-series-"))
+        self.out = self.tmp / "measure" / "load.jsonl"
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def run_main(self, now: dt.datetime = NOW, host=lambda: (0.73, 2)) -> int:
+        return MOD.main(["--output", str(self.out)], now=now, host=host)
+
+    def lines(self) -> list[dict]:
+        return [json.loads(x) for x in self.out.read_text(encoding="utf-8").splitlines()]
+
+
+# spec: specs/ap/measure.md#R28
+class TestAppend(Base):
+    def test_appends_one_line_of_three_members_and_creates_the_file_owner_only(self) -> None:
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.lines(), [{"at": "2026-12-14T12:00:00Z", "load1": 0.73, "cpus": 2}])
+        self.assertEqual(stat.S_IMODE(self.out.stat().st_mode), 0o600)
+        self.assertEqual(self.run_main(NOW + dt.timedelta(minutes=1), host=lambda: (1.9, 2)), 0)
+        self.assertEqual(
+            self.lines(),
+            [
+                {"at": "2026-12-14T12:00:00Z", "load1": 0.73, "cpus": 2},
+                {"at": "2026-12-14T12:01:00Z", "load1": 1.9, "cpus": 2},
+            ],
+        )
+
+    def test_an_existing_file_keeps_its_mode(self) -> None:
+        self.out.parent.mkdir()
+        self.out.write_text(line(NOW - dt.timedelta(minutes=1)), encoding="utf-8")
+        os.chmod(self.out, 0o640)
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(stat.S_IMODE(self.out.stat().st_mode), 0o640)
+        self.assertEqual(len(self.lines()), 2)
+
+    def test_writes_nothing_but_its_output_file(self) -> None:
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(sorted(p.name for p in self.tmp.rglob("*")), ["load.jsonl", "measure"])
+
+    def test_the_utc_second_of_a_local_time(self) -> None:
+        local = NOW.astimezone(dt.timezone(dt.timedelta(hours=9)))
+        self.assertEqual(MOD.record(local, 1.0, 4)["at"], "2026-12-14T12:00:00Z")
+
+    def test_a_host_read_failure_is_one_line_and_exit_1(self) -> None:
+        def broken():
+            raise OSError("no loadavg")
+
+        self.assertEqual(self.run_main(host=broken), 1)
+        self.assertFalse(self.out.exists())
+
+    def test_the_real_host_reading(self) -> None:
+        load1, cpus = MOD.read_host()
+        self.assertIsInstance(load1, float)
+        self.assertIsInstance(cpus, int)
+        self.assertGreaterEqual(cpus, 1)
+
+
+class TestCommandLine(Base):
+    def cli(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, "-I", "-B", str(SCRIPT), *args], capture_output=True, text=True, check=False
+        )
+
+    def test_appends_and_exits_0_with_nothing_on_stdout(self) -> None:
+        proc = self.cli("--output", str(self.out))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "")
+        (row,) = self.lines()
+        self.assertEqual(set(row), {"at", "load1", "cpus"})
+        self.assertRegex(row["at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertIsInstance(row["load1"], (int, float))
+        self.assertIsInstance(row["cpus"], int)
+
+    def test_an_unwritable_path_is_one_line_on_stderr_and_exit_1(self) -> None:
+        blocker = self.tmp / "file"
+        blocker.write_text("", encoding="utf-8")
+        for target in (blocker / "load.jsonl", self.tmp):
+            proc = self.cli("--output", str(target))
+            self.assertEqual(proc.returncode, 1)
+            self.assertEqual(proc.stdout, "")
+            self.assertEqual(len(proc.stderr.splitlines()), 1, proc.stderr)
+            self.assertTrue(proc.stderr.startswith("error: "), proc.stderr)
+
+
+class TestRetention(Base):
+    def seed(self, start: dt.datetime, end: dt.datetime, step: dt.timedelta, head: str = "") -> None:
+        self.out.parent.mkdir(exist_ok=True)
+        rows = [head]
+        t = start
+        while t <= end:
+            rows.append(line(t))
+            t += step
+        self.out.write_text("".join(rows), encoding="utf-8")
+        os.chmod(self.out, 0o600)
+
+    def test_no_rewrite_while_the_oldest_line_is_31_days_old_or_newer(self) -> None:
+        self.seed(NOW - dt.timedelta(days=31), NOW - dt.timedelta(hours=1), dt.timedelta(hours=1))
+        before = self.out.stat().st_ino
+        count = len(self.lines())
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.out.stat().st_ino, before)
+        self.assertEqual(len(self.lines()), count + 1)
+
+    def test_a_due_rewrite_drops_every_line_older_than_30_days_by_rename(self) -> None:
+        self.seed(
+            NOW - dt.timedelta(days=32),
+            NOW - dt.timedelta(minutes=1),
+            dt.timedelta(hours=1),
+            head="not json\n",
+        )
+        before = self.out.stat().st_ino
+        self.assertEqual(self.run_main(), 0)
+        self.assertNotEqual(self.out.stat().st_ino, before)
+        self.assertEqual(stat.S_IMODE(self.out.stat().st_mode), 0o600)
+        text = self.out.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(text[0], "not json")
+        kept = [json.loads(x) for x in text[1:]]
+        cutoff = at(NOW - dt.timedelta(days=30))
+        self.assertTrue(all(r["at"] >= cutoff for r in kept))
+        self.assertEqual(kept[0]["at"], cutoff)
+        self.assertEqual(kept[-1], {"at": at(NOW), "load1": 0.73, "cpus": 2})
+        self.assertEqual(sorted(p.name for p in self.out.parent.iterdir()), ["load.jsonl"])
+
+    def test_at_most_one_rewrite_a_day_over_minutely_runs(self) -> None:
+        start = NOW - dt.timedelta(days=31, hours=2)
+        self.seed(start, NOW - dt.timedelta(minutes=10), dt.timedelta(minutes=10))
+        rewrites = []
+        inode = self.out.stat().st_ino
+        t = NOW
+        end = NOW + dt.timedelta(days=3)
+        while t < end:
+            self.assertEqual(self.run_main(t), 0)
+            ino = self.out.stat().st_ino
+            if ino != inode:
+                rewrites.append(t)
+                inode = ino
+            t += dt.timedelta(minutes=10)
+        self.assertGreaterEqual(len(rewrites), 3)
+        for a, b in zip(rewrites, rewrites[1:]):
+            self.assertGreaterEqual(b - a, dt.timedelta(days=1))
+        oldest = dt.datetime.strptime(self.lines()[0]["at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+        self.assertLessEqual(end - oldest, dt.timedelta(days=31, minutes=10))
+
+    def test_a_failed_rewrite_keeps_the_old_file_with_the_new_line(self) -> None:
+        self.seed(NOW - dt.timedelta(days=32), NOW - dt.timedelta(days=1), dt.timedelta(days=1))
+        count = len(self.lines())
+        stale = self.out.parent / f".load.jsonl.{os.getpid()}.tmp"
+        stale.write_text("", encoding="utf-8")
+        self.assertEqual(self.run_main(), 1)
+        self.assertEqual(len(self.lines()), count + 1)
+        stale.unlink()
+        self.assertEqual(self.run_main(NOW + dt.timedelta(minutes=1)), 0)
+        self.assertEqual(self.lines()[0]["at"], at(NOW - dt.timedelta(days=29)))
+
+
+class TestUnitsAndDocs(unittest.TestCase):
+    def units(self, name: str) -> tuple[str, str]:
+        return (
+            (DEPLOY_DIR / f"{name}.service").read_text(encoding="utf-8"),
+            (DEPLOY_DIR / f"{name}.timer").read_text(encoding="utf-8"),
+        )
+
+    @staticmethod
+    def value(text: str, key: str) -> list[str]:
+        return [x.split("=", 1)[1] for x in text.splitlines() if x.startswith(key + "=")]
+
+    def test_the_units_run_every_minute_in_the_slice_and_niceness_of_the_disk_series(self) -> None:
+        svc, tmr = self.units("ap-load-series")
+        disk, _ = self.units("ap-disk-series")
+        self.assertIn(
+            "ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-load-series"
+            " --output /var/lib/agent-platform/measure/load.jsonl",
+            svc.splitlines(),
+        )
+        self.assertEqual(self.value(svc, "Type"), ["oneshot"])
+        for key in ("Slice", "Nice"):
+            self.assertEqual(self.value(svc, key), self.value(disk, key), key)
+        self.assertNotIn("Environment=ONT_ROLE=", svc)
+        self.assertEqual(self.value(tmr, "OnCalendar"), ["*-*-* *:*:00 UTC"])
+        self.assertEqual(self.value(tmr, "WantedBy"), ["timers.target"])
+        self.assertEqual(self.value(tmr, "Persistent"), ["false"])
+        timeout = int(self.value(svc, "TimeoutStartSec")[0])
+        self.assertLess(timeout, 60)
+
+    def test_the_readme_documents_the_series(self) -> None:
+        text = DEPLOY_README.read_text(encoding="utf-8")
+        self.assertIn("ap-load-series.service", text)
+        self.assertIn("ap-load-series.timer", text)
+        self.assertIn("/var/lib/agent-platform/measure/load.jsonl", text)
+        self.assertIn("## Minute load series", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
