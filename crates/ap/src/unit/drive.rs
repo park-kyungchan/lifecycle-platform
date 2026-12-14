@@ -36,6 +36,20 @@ const DESCRIPTION_TAIL: &str =
 const PAT: &str = "github_pat_";
 const SECOND_LOOK: &str = include_str!("frames/second-look.md");
 const CONTINUE: &str = include_str!("frames/continue.md");
+/// The frame after the others of an author stage that asks for the PC: files only, no commit, no
+/// push, no pull request; its final message is the description (R59).
+const PATCH: &str = include_str!("frames/patch.md");
+/// The line before the frame of an author stage that starts fresh instead of resuming a record of an
+/// author that asked for the PC, whose session is not resumed (R59).
+const PATCH_FRESH: &str = "This is a new session, not a resumption: the earlier author's work came back as a patch, and its session is not resumed; this line overrides every statement of the frame below that this is your own earlier, resumed session. The worktree holds that work as the run committed it: read git status and git log origin/main..HEAD in the worktree to see it.";
+/// The committer of the one commit of an author that asked for the PC (R59).
+const COMMITTER: [&str; 2] = [
+    "GIT_COMMITTER_NAME=ap unit run",
+    "GIT_COMMITTER_EMAIL=ap-unit@agents.invalid",
+];
+/// The most bytes of a pull request's description the run opens (R59), below the hosting service's
+/// bound of 65,536 characters.
+const BODY: usize = 60_000;
 /// The line before the frame of an author stage that starts fresh on the page's runtime instead of
 /// resuming a record of another runtime (R11).
 const NEW_SESSION: &str = "This is a new session on another runtime, not a resumption; this line overrides every statement of the frame below that this is your own earlier, resumed session. Read git status and git log origin/main..HEAD in the worktree to see what the earlier stage left.";
@@ -1545,9 +1559,17 @@ fn prepare(s: &mut impl System, store: Option<&str>, key: &str) -> Result<(Run, 
     Ok((run, lock))
 }
 
+/// Whether an author record is of a stage that asked for the PC: its record has `host`
+/// (`specs/ap/run.md` R63), whether it ran there or here (R59).
+fn asked_pc(rec: &Value) -> bool {
+    rec.get("host").is_some_and(|h| !h.is_null())
+}
+
 fn author_new_session(previous: &Value, tier: &Value) -> Option<&'static str> {
     let runtime = runtime_of(tier);
-    if runtime_of(previous) != runtime {
+    if asked_pc(previous) {
+        Some(PATCH_FRESH)
+    } else if runtime_of(previous) != runtime {
         Some(NEW_SESSION)
     } else if runtime == Some("codex") {
         Some(
@@ -2526,30 +2548,60 @@ impl Run {
             &[],
         )?;
         let new_session = from.and_then(|previous| author_new_session(&previous.rec, &tier));
+        // A fixer of an author that asked for the PC starts fresh with the report in its prompt (R59).
+        let inline = from.is_some_and(|a| asked_pc(&a.rec)) && role == "fixer";
         let from = from.filter(|_| new_session.is_none());
-        let text = match (frame.is_empty(), new_session) {
-            (true, _) => page.to_owned(),
-            (false, None) => format!("{page}\n{frame}"),
-            (false, Some(line)) => format!("{page}\n{line}\n\n{frame}"),
-        };
         let n = self.next();
-        // The credential: the stage token read anew, or the host's login; named in its file (R41).
-        let token = self.stage_token(s)?;
-        let credential = if token.is_some() { "token" } else { "host" };
-        self.prompt(&format!("{n}.credential"), &format!("{credential}\n"))?;
-        let (limits, mut env) = self.limits(s, n, true, token.is_none(), files)?;
-        if let Some(t) = token {
-            env["GH_TOKEN"] = json!(t);
-        }
-        let prompt = self.prompt(&format!("{n}.{role}.prompt.md"), &text)?;
         let out = self
             .home
             .join(format!("{n}.{role}.md"))
             .to_string_lossy()
             .into_owned();
+        // A fresh stage asks for the PC when its worktree has nothing to commit and the request is
+        // one that `ap run` admits there (R59, `specs/ap/run.md` R84); a resume never asks.
+        let asks = from.is_none()
+            && self.nothing_to_commit(s)?
+            && super::pc::free(s, &self.stage(&tier, role, role, ("", &out)), files);
+        let mut text = match (frame.is_empty(), new_session) {
+            (true, _) => page.to_owned(),
+            (false, None) => format!("{page}\n{frame}"),
+            (false, Some(line)) => format!("{page}\n{line}\n\n{frame}"),
+        };
+        if inline {
+            for file in files {
+                let report = std::fs::read(file).unwrap_or_default();
+                let report = String::from_utf8_lossy(&report[..report.len().min(1 << 20)]);
+                text.push_str(&format!(
+                    "\n## The report, written here\n\nThe file named under \"The round\", as the run read it:\n\n{report}\n"
+                ));
+            }
+        }
+        if asks {
+            text.push_str(&format!("\n{PATCH}"));
+        }
+        // The credential: the stage token read anew, or the host's login; named in its file (R41).
+        // A stage that asks for the PC holds none (R59).
+        let token = match asks {
+            true => None,
+            false => self.stage_token(s)?,
+        };
+        let credential = match (asks, &token) {
+            (true, _) => "none",
+            (false, Some(_)) => "token",
+            (false, None) => "host",
+        };
+        self.prompt(&format!("{n}.credential"), &format!("{credential}\n"))?;
+        let (limits, mut env) = self.limits(s, n, !asks, token.is_none() && !asks, files)?;
+        if let Some(t) = token {
+            env["GH_TOKEN"] = json!(t);
+        }
+        let prompt = self.prompt(&format!("{n}.{role}.prompt.md"), &text)?;
         let mut req = self.stage(&tier, role, role, (&prompt, &out));
         req["git_author"] = json!(true);
         (req["limits"], req["env"]) = (limits, env);
+        if asks {
+            req["host"] = json!("pc");
+        }
         if new_session.is_some() {
             req["continue_dirty"] = json!(true);
         }
@@ -2572,7 +2624,142 @@ impl Run {
         if role == "fixer" {
             self.done.fixer_answer = Some(out.clone());
         }
+        // The work of a stage that asked for the PC, here or there, is committed and pushed by the
+        // run, and the pull request opened with its answer (R59).
+        if asks {
+            self.publish(s, n, role, &rec, &out)?;
+        }
         Ok((rec, out))
+    }
+    /// Whether the worktree has nothing to commit, as `ap run` reads it for an author with `host`
+    /// (`specs/ap/run.md` R84).
+    fn nothing_to_commit(&self, s: &mut impl System) -> Step<bool> {
+        let words = ["status", "--porcelain", "--ignore-submodules=all"];
+        Ok(self.git(s, &self.wt, &words)?.is_empty())
+    }
+    /// The one commit of the work of an author stage that asked for the PC and ended `ok`, wherever
+    /// it ran, then the push of the branch and the draft pull request with the stage's answer as its
+    /// description, or the push alone to an open one (R59). An implementer's answer of the form of
+    /// R58 and a worktree with nothing to commit publish nothing; a failed step stops the unit with
+    /// the worktree as it is.
+    fn publish(&mut self, s: &mut impl System, n: u64, role: &str, rec: &Value, out: &str) -> Step {
+        if rec["state"] != "ok" {
+            return Ok(());
+        }
+        let answer = std::fs::read(out).unwrap_or_default();
+        if role == "implementer" && page_cannot_hold(&answer).is_some() {
+            return Ok(());
+        }
+        let t = self.tree(s)?;
+        if t.clean {
+            return Ok(());
+        }
+        let failed = |step: &str, reply: &[u8]| {
+            let reply = cut(&crate::unit::redact(reply), 600);
+            stop("commit_failed", json!({"step": step, "reply": reply}))
+        };
+        if !t.on_branch {
+            return failed("branch", b"");
+        }
+        let wt = self.wt.clone();
+        let mut add = vec!["-C", wt.as_str()];
+        add.extend(GIT_SAFE);
+        add.extend(["add", "-A"]);
+        let added = s.call("git", &args(&add), &Value::Null, 120_000);
+        match added {
+            Ok(r) if r.success => {}
+            Ok(r) => return failed("add", &r.bytes),
+            Err(_) => return failed("add", b""),
+        }
+        // The author named as `ap run` names a stage's commits (`specs/ap/run-object.md` R5), the run
+        // as the committer; this host's ordinary `git commit`, so the repository's hooks run.
+        let model = rec["model"].as_str().unwrap_or("unknown");
+        let clean = |t: String| -> String {
+            let keep = |c: &char| c.is_ascii_alphanumeric() || ".-".contains(*c);
+            t.chars().map(|c| if keep(&c) { c } else { '-' }).collect()
+        };
+        let name = format!("GIT_AUTHOR_NAME={role} {model}");
+        let email = format!(
+            "GIT_AUTHOR_EMAIL={}@agents.invalid",
+            clean(format!("{role}.{model}"))
+        );
+        let subject = match role {
+            "implementer" => self.title(),
+            _ => format!("Repair: {}", self.title()),
+        };
+        let body = format!("The {role}'s work of stage {n}, committed by ap unit run.");
+        let mut words = vec![name.as_str(), email.as_str(), COMMITTER[0], COMMITTER[1]];
+        words.extend([
+            "git", "-C", &wt, "commit", "--quiet", "-m", &subject, "-m", &body,
+        ]);
+        let committed = s.call("env", &args(&words), &Value::Null, 600_000);
+        let refused = match committed {
+            Ok(r) if r.success => None,
+            Ok(r) => Some(r.bytes),
+            Err(_) => Some(vec![]),
+        };
+        if let Some(reply) = refused {
+            // The index back to `HEAD`: the files stay as the author left them.
+            let _ = review::git(s, &wt, &["reset", "--quiet"]);
+            return failed("commit", &reply);
+        }
+        let head = self.git(s, &wt, &["rev-parse", "HEAD"])?;
+        let to = format!("HEAD:refs/heads/{}", self.branch);
+        let mut push = vec!["--no-replace-objects", "-C", wt.as_str()];
+        push.extend(GIT_SAFE);
+        push.extend(["push", "--quiet", "origin", to.as_str()]);
+        let pushed = s.call("git", &args(&push), &Value::Null, 120_000);
+        if !pushed.is_ok_and(|r| r.success) {
+            return stop("push_failed", json!({"head": head}));
+        }
+        let open = match self.u["pull_request"].as_u64() {
+            Some(n) => Some(n),
+            None => self.list(s)?.map(|(n, _)| n),
+        };
+        if open.is_some() {
+            return Ok(());
+        }
+        let text = scrubbed(&String::from_utf8_lossy(&answer));
+        let file = self.prompt(&format!("{n}.{role}.body.md"), &cut(&text, BODY))?;
+        let create = [
+            "pr",
+            "create",
+            "--repo",
+            &self.repo,
+            "--base",
+            "main",
+            "--head",
+            &self.branch,
+            "--draft",
+            "--title",
+            &self.title(),
+            "--body-file",
+            &file,
+        ];
+        match s.call("gh", &args(&create), &Value::Null, 60_000) {
+            Ok(r) if r.success => Ok(()),
+            Ok(r) => {
+                let reply = crate::unit::redact(&r.bytes);
+                said(
+                    "pull_request_failed",
+                    json!({"head": head, "reply": reply}),
+                    reply,
+                )
+            }
+            Err(_) => stop("pull_request_failed", json!({"head": head})),
+        }
+    }
+    /// The title of the pull request and the subject of the commit the run makes (R59): the
+    /// objective's first sentence, at most 72 bytes, else the unit's key.
+    fn title(&self) -> String {
+        let objective = text(&self.u, "objective").unwrap_or_default();
+        let first = objective.lines().next().unwrap_or_default();
+        let first = first.split(". ").next().unwrap_or_default();
+        let first = cut(first.trim().trim_end_matches('.'), 72);
+        match first.trim().is_empty() {
+            true => self.key.clone(),
+            false => first.trim().to_owned(),
+        }
     }
     /// The stage token of the unit's repository, read anew through the port, or `None` for the host's
     /// login (R41): a file that cannot be read, or text of another form, stops the unit.

@@ -252,6 +252,8 @@ struct F {
     comments: Vec<Vec<String>>,
     /// Every `gh pr comment` fails.
     comment_fails: bool,
+    /// Every `gh pr create`: its words and the text of its `--body-file` (R59).
+    creates: Vec<(Vec<String>, String)>,
     /// The step of the App's status that fails (R42): `openssl`, `installation`, `access_tokens`,
     /// `status`; with `-missing` after it, the answer lacks its member.
     app_fails: Option<&'static str>,
@@ -367,6 +369,7 @@ impl F {
             body_fails: false,
             comments: vec![],
             comment_fails: false,
+            creates: vec![],
             app_fails: None,
             status_headers: vec![],
             wall: None,
@@ -1438,6 +1441,11 @@ impl F {
                 self.put("run", &key, r);
                 json!([{"change": "initial", "id": oid("run", &key)}])
             }
+            // The PC's reading of a probe that answered (run.md R76).
+            "record_host_readings" => {
+                self.put("host", "pc", p.clone());
+                json!([{"change": "initial", "id": oid("host", "pc")}])
+            }
             "request_merge" => {
                 let tk = p["trunk"]["native_key"].as_str().unwrap_or_default();
                 let trunk = self.objects.get(&k("trunk", tk));
@@ -1674,6 +1682,14 @@ impl F {
                     .into_iter()
                     .collect();
                 ok(json!({"state": "success", "statuses": list}))
+            }
+            // The draft pull request the run opens for an author that asked for the PC (R59).
+            ("pr", "create") => {
+                let file = a.windows(2).find(|w| w[0] == "--body-file").unwrap()[1].clone();
+                let body = std::fs::read_to_string(file).unwrap();
+                self.creates.push((a.to_vec(), body));
+                std::fs::write(self.t.join("bin/pr-open"), "").unwrap();
+                ok(json!({}))
             }
             // The report as a comment (R43).
             ("pr", "comment") => {
@@ -7886,6 +7902,326 @@ fn r45_a_second_look_after_one_on_the_pc_starts_a_fresh_session() {
     assert!(records[1]["resumes"].is_null(), "{}", records[1]);
     assert_eq!(records[1]["host_reason"], "pc_unreachable");
     assert_eq!(f.capacity_calls, 0);
+}
+
+// ---- Authors on the PC (specs/ap/unit-run.md R59) -------------------------------------------------
+
+/// A PC that answers (run.md R58 to R60, R84): the ping, a probe of a ready PC, a fetch of the proxy's
+/// lines that fails (null, run.md R60), and the patch the last launch left. A launch does the next
+/// line of `pcfake/steps`: `change` and `nothing` work in a copy of the worktree and leave the binary
+/// diff against `HEAD` as the patch, answering `pcfake/answer.<k>` or an invented report; `accept` and
+/// `repair` answer a verdict on the worktree's head; any other line loses the connection.
+const PC_ANSWERS: &str = r#"#!/bin/bash
+st=@T@/pcfake
+n=$(( $(cat "$st/count" 2>/dev/null || echo 0) + 1 )); echo $n > "$st/count"
+printf '%s\n' "$*" > "$st/args.$n"
+[ "$1" = ping ] && exit 0
+[ "$1" = ssh ] || exit 1
+text=$3
+case $text in
+  *ap-stage-probe*)
+    printf '8 0.10 9000000\nprograms yes yes yes\negress ap-egress ready 3.12.0\nconfig /home/stage/.claude\nexpires 99999999999999\nstages 0\nhead -\n'
+    exit 0 ;;
+  *ap-stage-fetch*) exit 1 ;;
+  *ap-stage-patch*)
+    if [ -e "$st/patch" ]; then printf 'patch %s\n' "$(wc -c < "$st/patch")"; cat "$st/patch"; rm -f "$st/patch"; else echo none; fi
+    exit 0 ;;
+esac
+cat > /dev/null
+k=$(( $(cat "$st/launches" 2>/dev/null || echo 0) + 1 )); echo $k > "$st/launches"
+act=$(sed -n "${k}p" "$st/steps")
+sid=$(printf '%s\n' "$text" | grep -oE -- "--session-id'? '?[0-9a-f-]{36}" | grep -oE '[0-9a-f-]{36}$' | head -n 1)
+wt=$(cat "$st/wt")
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+answer() {
+  printf '{"type":"system","subtype":"init","session_id":"%s","mcp_servers":[]}\n' "$sid"
+  python3 -I -c 'import json,sys; print(json.dumps({"type":"result","subtype":"success","is_error":False,"num_turns":1,"result":sys.argv[1],"session_id":sys.argv[2],"usage":{"input_tokens":1,"output_tokens":1},"permission_denials":[]}))' "$1" "$sid"
+}
+case $act in
+  change | nothing)
+    d=$(mktemp -d); cp -a "$wt/." "$d/"; rm -f "$d/.git"
+    if [ "$act" = change ]; then mkdir -p "$d/src"; echo "pc $k" >> "$d/src/widgets.rs"; echo "new $k" > "$d/src/pc$k.rs"; fi
+    g=$(git -C "$wt" rev-parse --absolute-git-dir); idx=$(mktemp -u)
+    ( cd "$d" && export GIT_DIR=$g GIT_WORK_TREE=$d GIT_INDEX_FILE=$idx && git read-tree HEAD && git add -A && git diff --cached --binary --full-index --no-renames ) > "$st/patch.new"
+    mv "$st/patch.new" "$st/patch"; rm -rf "$d" "$idx"
+    answer "$(cat "$st/answer.$k" 2>/dev/null || printf 'Plan: the widget list, as it ended.\nDepartures: none')" ;;
+  accept | repair) answer "$(printf 'Verdict: %s\n%s\nAn invented report.' "$act" "$(git -C "$wt" rev-parse HEAD)")" ;;
+  *) echo 'connection to pc-1 lost' >&2; exit 255 ;;
+esac
+"#;
+
+/// The clone's `origin` in the form of the hosting service, as `ap run` sends a worktree to the PC
+/// only from such a clone (`specs/ap/check.md` R2): an `ssh` stand-in serves it from `origin.git`.
+const SSH: &str = r#"#!/bin/sh
+for last; do :; done
+case $last in
+  git-upload-pack*) exec git-upload-pack "@ORIGIN@" ;;
+  git-receive-pack*) exec git-receive-pack "@ORIGIN@" ;;
+esac
+exit 1
+"#;
+
+/// The policy with `hosts.pc.stages` and the PC of `PC_ANSWERS` doing `steps`, one per launch there.
+fn pc_answers(f: &mut F, steps: &[&str]) {
+    let ssh = f.t.join("bin/ssh-origin");
+    std::fs::write(&ssh, SSH.replace("@ORIGIN@", &f.p("origin.git"))).unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let clone = f.t.join("clone");
+    git(
+        &clone,
+        &["config", "core.sshCommand", ssh.to_str().unwrap()],
+    );
+    let url = "ssh://git@github.com/invented/widgets.git";
+    git(&clone, &["remote", "set-url", "origin", url]);
+    f.policy(
+        json!({"hosts": {"pc": {"ssh": "u@pc-1", "work": f.p("pcchecks"), "busy_load": 0.5,
+        "stages": {"ssh": "stage@pc-1", "work": f.p("pcwork")}}}}),
+    );
+    let st = f.t.join("pcfake");
+    std::fs::create_dir_all(&st).unwrap();
+    std::fs::write(st.join("wt"), f.wt().to_str().unwrap()).unwrap();
+    std::fs::write(st.join("steps"), steps.join("\n") + "\n").unwrap();
+    let stand_in = f.t.join("bin/tailscale");
+    std::fs::write(&stand_in, PC_ANSWERS.replace("@T@", f.t.to_str().unwrap())).unwrap();
+    std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+    forks::settled();
+    let path = format!(
+        "{}:{}",
+        f.p("bin"),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    f.env.retain(|(k, _)| k != "PATH");
+    f.env.push(("PATH".into(), path));
+}
+/// The author records of the unit's directory by `<n>`: `(n, role, record)`.
+fn author_records(f: &F) -> Vec<(u64, String, Value)> {
+    let mut list = vec![];
+    for e in std::fs::read_dir(f.home()).unwrap().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some((n, rest)) = name.split_once('.') else {
+            continue;
+        };
+        let role = rest.strip_suffix(".md.run.json");
+        if let (Ok(n), Some(role @ ("implementer" | "fixer"))) = (n.parse::<u64>(), role) {
+            let rec: Value = serde_json::from_slice(&std::fs::read(e.path()).unwrap()).unwrap();
+            list.push((n, role.to_owned(), rec));
+        }
+    }
+    list.sort_by_key(|(n, _, _)| *n);
+    list
+}
+/// The commits of the unit's branch on the origin after `base`, oldest first: author, committer,
+/// subject.
+fn branch_commits(f: &F, base: &str) -> Vec<String> {
+    let range = format!("{base}..refs/heads/unit/{KEY}");
+    let log = f.origin(&["log", "--reverse", "--format=%an|%cn|%s", &range]);
+    log.lines().map(str::to_owned).collect()
+}
+
+// spec: specs/ap/unit-run.md#R59
+#[test]
+fn r59_an_implementer_on_the_pc_gives_one_commit_a_push_and_a_draft_pull_request_by_the_run() {
+    let mut f = F::new();
+    pc_answers(&mut f, &["change", "accept"]);
+    let answer = "Plan: an invented plan, as it ended.\nChoices: none.\nDepartures: none";
+    std::fs::write(f.t.join("pcfake/answer.1"), answer).unwrap();
+    let base = f.origin(&["rev-parse", "refs/heads/main"]);
+    let (a, _) = f.ok();
+    assert_eq!(a["state"], "merged", "{a}");
+    // The implementer ran on the PC and its patch was applied here (run.md R63, R84).
+    let authors = author_records(&f);
+    let (n, role, rec) = &authors[0];
+    assert_eq!((authors.len(), role.as_str()), (1, "implementer"));
+    assert_eq!(rec["host"], "pc", "{rec}");
+    assert_eq!(rec["host_reason"], Value::Null, "{rec}");
+    assert_eq!(rec["patch"]["files"], 2, "{rec}");
+    // It held no credential, no write right and no push right: scratch and read-only files only.
+    let credential = std::fs::read_to_string(f.home().join(format!("{n}.credential"))).unwrap();
+    assert_eq!(credential, "none\n");
+    assert!(
+        a["credentials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["credential"] == "none")
+    );
+    let limits = rec["limits"].as_object().unwrap();
+    assert!(
+        limits.keys().all(|k| k == "scratch" || k == "read_only"),
+        "{limits:?}"
+    );
+    // Its frame tells it to change files only, its final message being the description.
+    let prompt =
+        std::fs::read_to_string(f.home().join(format!("{n}.implementer.prompt.md"))).unwrap();
+    assert!(prompt.contains("Do not commit") && prompt.contains("Departures: none"));
+    // No CLI ran here: every launch was the PC's.
+    assert!(!f.t.join("bin/calls.log").exists());
+    // ONE commit, made by the run with the author's name, pushed as the branch's head.
+    let commits = branch_commits(&f, &base);
+    assert_eq!(commits.len(), 1, "{commits:?}");
+    assert!(
+        commits[0].starts_with("implementer opus|ap unit run|The invented widget list"),
+        "{commits:?}"
+    );
+    let shown = f.origin(&[
+        "show",
+        "--name-only",
+        "--format=",
+        &format!("refs/heads/unit/{KEY}"),
+    ]);
+    assert!(
+        shown.contains("src/widgets.rs") && shown.contains("src/pc1.rs"),
+        "{shown}"
+    );
+    // The draft pull request, opened by the run with the author's final message as its body.
+    assert_eq!(f.creates.len(), 1);
+    let (words, body) = &f.creates[0];
+    for w in [
+        "--draft",
+        "--repo",
+        "invented/widgets",
+        "--base",
+        "main",
+        &format!("unit/{KEY}"),
+    ] {
+        assert!(words.iter().any(|x| x == w), "{w} {words:?}");
+    }
+    assert_eq!(body.trim_end(), answer);
+}
+
+// spec: specs/ap/unit-run.md#R59
+#[test]
+fn r59_a_fixer_of_an_author_on_the_pc_starts_fresh_with_the_report_inline() {
+    let mut f = F::new();
+    pc_answers(&mut f, &["change", "repair", "change", "accept"]);
+    let base = f.origin(&["rev-parse", "refs/heads/main"]);
+    let (a, _) = f.ok();
+    assert_eq!(a["state"], "merged", "{a}");
+    let authors = author_records(&f);
+    let roles: Vec<&str> = authors.iter().map(|(_, r, _)| r.as_str()).collect();
+    assert_eq!(roles, ["implementer", "fixer"]);
+    let (n, _, fixer) = &authors[1];
+    // A fresh session (never the resume of the PC's), placed on the PC, its patch applied here.
+    assert!(fixer["resumes"].is_null(), "{fixer}");
+    assert_eq!(fixer["host"], "pc", "{fixer}");
+    assert_eq!(fixer["patch"]["files"], 2, "{fixer}");
+    let prompt = std::fs::read_to_string(f.home().join(format!("{n}.fixer.prompt.md"))).unwrap();
+    assert!(prompt.contains("its session is not resumed"), "{prompt}");
+    assert!(prompt.contains("## The report, written here"), "{prompt}");
+    assert!(prompt.contains("Verdict: repair") && prompt.contains("An invented report."));
+    assert!(prompt.contains("Do not commit"));
+    // The fixer's work: one more commit by the run, pushed to the open pull request.
+    let commits = branch_commits(&f, &base);
+    assert_eq!(commits.len(), 2, "{commits:?}");
+    assert!(
+        commits[1].starts_with("fixer opus|ap unit run|Repair: "),
+        "{commits:?}"
+    );
+    assert_eq!(f.creates.len(), 1);
+    assert_eq!(a["repairs"], 1, "{a}");
+}
+
+// spec: specs/ap/unit-run.md#R59
+#[test]
+fn r59_an_author_that_asked_and_ran_here_is_published_as_one_from_the_pc() {
+    // The launch on the PC is lost; R62's launch here leaves the work uncommitted (run.md R84).
+    let mut f = F::new();
+    pc_answers(&mut f, &["lost", "accept"]);
+    f.steps(&["uncommitted"]);
+    let base = f.origin(&["rev-parse", "refs/heads/main"]);
+    let (a, _) = f.ok();
+    assert_eq!(a["state"], "merged", "{a}");
+    let (_, _, rec) = &author_records(&f)[0];
+    assert_eq!(
+        (&rec["host"], &rec["host_reason"], &rec["patch_reason"]),
+        (&json!("local"), &json!("pc_lost"), &json!("launch")),
+        "{rec}"
+    );
+    assert_eq!(branch_commits(&f, &base).len(), 1);
+    assert_eq!(f.creates.len(), 1);
+    assert_eq!(
+        f.creates[0].1.trim_end(),
+        "Plan: the widget list, here.\nDepartures: none"
+    );
+}
+
+// spec: specs/ap/unit-run.md#R59
+#[test]
+fn r59_no_change_gives_no_commit_and_a_failed_commit_or_push_stops_with_the_worktree_as_it_is() {
+    // An implementer that changed nothing: no commit, no push, no pull request, as here.
+    let mut f = F::new();
+    pc_answers(&mut f, &["nothing"]);
+    f.stopped("no_pull_request");
+    assert_eq!(author_records(&f)[0].2["patch"]["bytes"], 0);
+    assert!(f.creates.is_empty() && f.origin_head().is_none());
+    // A commit the repository's hook refuses: the run's commit is this host's ordinary one.
+    let hook = |f: &F, repo: &str, name: &str| {
+        let dir = f.t.join(format!("hooks-{name}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(name);
+        std::fs::write(&file, "#!/bin/sh\necho invented refusal >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        forks::settled();
+        git(
+            &f.t.join(repo),
+            &["config", "core.hooksPath", dir.to_str().unwrap()],
+        );
+    };
+    let mut f = F::new();
+    pc_answers(&mut f, &["change"]);
+    hook(&f, "clone", "pre-commit");
+    let a = f.stopped("commit_failed");
+    let detail: Value = serde_json::from_str(a["stop_detail"].as_str().unwrap()).unwrap();
+    assert_eq!(detail["step"], "commit", "{detail}");
+    assert!(
+        detail["reply"]
+            .as_str()
+            .unwrap()
+            .contains("invented refusal")
+    );
+    // The files as the author left them, nothing staged.
+    let status = git(&f.wt(), &["status", "--porcelain", "--untracked-files=all"]);
+    let lines: Vec<&str> = status.lines().collect();
+    assert_eq!(lines, ["?? src/pc1.rs", "?? src/widgets.rs"], "{status}");
+    assert!(f.creates.is_empty() && f.origin_head().is_none());
+    // A push the origin refuses.
+    let mut f = F::new();
+    pc_answers(&mut f, &["change"]);
+    hook(&f, "origin.git", "pre-receive");
+    f.stopped("push_failed");
+    assert!(f.creates.is_empty() && f.origin_head().is_none());
+    assert!(git(&f.wt(), &["status", "--porcelain"]).is_empty());
+}
+
+// spec: specs/ap/unit-run.md#R59
+#[test]
+fn r59_an_author_that_does_not_ask_publishes_as_today_and_a_resume_never_asks() {
+    // No `hosts.pc.stages`: the implementer commits, pushes and opens its pull request itself.
+    let mut f = F::new();
+    f.steps(&["implement", "accept"]);
+    let (a, _) = f.ok();
+    assert_eq!(a["state"], "merged", "{a}");
+    let (n, _, rec) = &author_records(&f)[0];
+    assert!(rec.get("host").is_none(), "{rec}");
+    let credential = std::fs::read_to_string(f.home().join(format!("{n}.credential"))).unwrap();
+    assert_eq!(credential, "host\n");
+    assert!(f.creates.is_empty());
+    let prompt =
+        std::fs::read_to_string(f.home().join(format!("{n}.implementer.prompt.md"))).unwrap();
+    assert!(!prompt.contains("Do not commit"));
+    // A session resumed after the PC came into the policy: the resume does not ask for the PC.
+    let mut f = F::new();
+    f.steps(&["nopr", "implement"]);
+    f.stopped("no_pull_request");
+    pc_answers(&mut f, &["accept"]);
+    f.set_unit(json!({"state": "stopped"}));
+    let (a, _) = f.ok();
+    assert_eq!(a["state"], "merged", "{a}");
+    let authors = author_records(&f);
+    let (_, _, resumed) = &authors[1];
+    assert!(!resumed["resumes"].is_null(), "{resumed}");
+    assert!(resumed.get("host").is_none(), "{resumed}");
+    assert!(f.creates.is_empty());
 }
 
 impl F {

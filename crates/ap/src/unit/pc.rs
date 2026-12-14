@@ -1,12 +1,15 @@
-//! Whether a fresh stage asks for the PC (`specs/ap/run.md` R78, `specs/ap/unit-run.md` R45, `specs/ap/unit-review.md` R36).
+//! Whether a fresh stage asks for the PC (`specs/ap/run.md` R78, R84, `specs/ap/unit-run.md` R45, R59,
+//! `specs/ap/unit-review.md` R36).
 use crate::host::System;
 use crate::run::Runtime;
 use serde_json::Value;
 
 /// Whether a fresh stage of this unit's code asks for the PC: the one asker of every stage that
 /// `ap unit` places (`specs/ap/run.md` R78). The request is not a resume, the policy has
-/// `hosts.pc.stages`, and `crate::run::pc::admitted` accepts the request's runtime (null is
-/// Claude), its `role` and whether it is plain: no `mcp_config`, no `expect.file`, and every file
+/// `hosts.pc.stages`, and `crate::run::pc::admitted` (a look or a writer) or
+/// `crate::run::pc::author_admitted` (an implementer or a fixer, whose work comes back as one patch,
+/// `specs/ap/unit-run.md` R59) accepts the request's runtime (null is Claude), its `role` and whether
+/// it is plain: no `mcp_config`, no `expect.file`, and every file
 /// of `files` (its `limits.read_only`) a regular file of at most 1 MiB. The policy is read with
 /// `crate::work::policy` and `crate::check::hosts`; a policy that cannot be read means do not ask
 /// rather than a refusal. Reachability, load and memory stay with `ap run`'s placement
@@ -28,6 +31,8 @@ pub fn free(s: &impl System, req: &Value, files: &[String]) -> bool {
     let runtime = Runtime::of(req.get("runtime").filter(|v| !v.is_null()));
     pc.stages.is_some()
         && runtime.is_some_and(|r| {
-            crate::run::pc::admitted(r, req["role"].as_str().unwrap_or_default(), plain)
+            let role = req["role"].as_str().unwrap_or_default();
+            crate::run::pc::admitted(r, role, plain)
+                || crate::run::pc::author_admitted(r, role, plain)
         })
 }
