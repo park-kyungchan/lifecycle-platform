@@ -33,6 +33,11 @@ ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,99}$")
 # The default of the judge's own token limit (`judge --judge-max-tokens`): a Gemini judge's thinking counts
 # against maxOutputTokens, and 2000 cut a third of the verdicts of the first baseline.
 JUDGE_MAX_TOKENS = 8000
+# The default thinking budget of a gemini-* request (`--thinking-budget`, 0..24576). Vertex counts thinking against
+# maxOutputTokens, so a Gemini request asks for the budget on top of its answer budget: maxOutputTokens is
+# max_tokens + budget and thinkingConfig.thinkingBudget is the budget. A claude-* request does not carry it.
+THINKING_BUDGET = 8192
+THINKING_MAX = 24576
 CORRECT_POINTS = 7
 CACHE = {"type": "ephemeral", "ttl": "1h"}
 COUNT_WORDS = ("read", "refused", "errored", "unreadable", "stale", "duplicate", "skipped")
@@ -179,9 +184,11 @@ def rubric_text(repo, case):
 
 
 # The requests of each family.
-def request_of(model, max_tokens, system, user, schema=False):
-    """(the body whose key is taken, the line without its key). Claude: Message Batches `params`; Gemini: the
-    Vertex `request` (the model is given at submission, so the key's body also names it)."""
+def request_of(model, max_tokens, system, user, schema=False, thinking_budget=THINKING_BUDGET):
+    """(the body whose key is taken, the line without its key). Claude: Message Batches `params` (the thinking
+    budget is not read); Gemini: the Vertex `request` (the model is given at submission, so the key's body also
+    names it), whose maxOutputTokens is `max_tokens` plus the thinking budget, so thinking cannot use up the
+    answer."""
     if family(model) == "claude":
         params = {"model": model, "max_tokens": max_tokens,
                   "system": [{"type": "text", "text": system, "cache_control": dict(CACHE)}],
@@ -189,7 +196,7 @@ def request_of(model, max_tokens, system, user, schema=False):
         if schema:
             params["output_config"] = {"format": {"type": "json_schema", "schema": JUDGE_SCHEMA}}
         return params, params
-    config = {"maxOutputTokens": max_tokens}
+    config = {"maxOutputTokens": max_tokens + thinking_budget, "thinkingConfig": {"thinkingBudget": thinking_budget}}
     if schema:
         config["responseMimeType"] = "application/json"
         config["responseSchema"] = VERTEX_SCHEMA
@@ -204,12 +211,12 @@ def line(model, key, body):
     return L.canon({"key": key, "request": body})
 
 
-def answer_requests(repo, model, samples, max_tokens):
+def answer_requests(repo, model, samples, max_tokens, thinking_budget=THINKING_BUDGET):
     """[(case, sample, key, line)] by case id, then sample: the key is the SHA-256 of [params, s]."""
     system = answer_system(repo)
     out = []
     for case in cases(repo):
-        keyed, body = request_of(model, max_tokens, system, brief_user(repo, case))
+        keyed, body = request_of(model, max_tokens, system, brief_user(repo, case), thinking_budget=thinking_budget)
         for s in range(1, samples + 1):
             k = L.sha256(L.canon([keyed, s]))
             out.append((case, s, k, line(model, k, body)))
@@ -220,22 +227,24 @@ def judge_user(rubric, answer):
     return "Rubric:\n" + rubric.rstrip("\n") + "\n\nAnswer:\n" + answer.rstrip("\n") + "\n"
 
 
-def judge_request(repo, judge_model, case, answer_key, answer_text, system=None, max_tokens=JUDGE_MAX_TOKENS):
+def judge_request(repo, judge_model, case, answer_key, answer_text, system=None, max_tokens=JUDGE_MAX_TOKENS,
+                  thinking_budget=THINKING_BUDGET):
     """(key, line). The key is the SHA-256 of [the request without the judge's model, the answer's key], so that
-    `score` finds it from the answers and the judge's token limit alone (the limit is in the request); nothing in the
-    request names the brief, the answering model or the sample."""
+    `score` finds it from the answers, the judge's token limit and (Gemini) its thinking budget alone (both are in
+    the request); nothing in the request names the brief, the answering model or the sample."""
     system = system if system is not None else repo.text(JUDGE_PROMPT)
     keyed, body = request_of(judge_model, max_tokens, system, judge_user(rubric_text(repo, case), answer_text),
-                             schema=True)
+                             schema=True, thinking_budget=thinking_budget)
     plain = dict(body)
     plain.pop("model", None)
     k = L.sha256(L.canon([plain, answer_key]))
     return k, line(judge_model, k, body)
 
 
-def judge_key(repo, judge_family, case, answer_key, answer_text, system, max_tokens=JUDGE_MAX_TOKENS):
+def judge_key(repo, judge_family, case, answer_key, answer_text, system, max_tokens=JUDGE_MAX_TOKENS,
+              thinking_budget=THINKING_BUDGET):
     stand_in = "claude-x" if judge_family == "claude" else "gemini-x"
-    return judge_request(repo, stand_in, case, answer_key, answer_text, system, max_tokens)[0]
+    return judge_request(repo, stand_in, case, answer_key, answer_text, system, max_tokens, thinking_budget)[0]
 
 
 # The result lines of both forms.

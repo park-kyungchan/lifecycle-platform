@@ -4,14 +4,17 @@ model gets right, the agreement of its samples on the construct and the citation
 
   score --clone <lifecycle-platform> [--rev origin/main] --answers <results file> --judged <results file>
         --model <id> [--corpus <reference-docs root>] [--samples <3..9>] [--max-tokens <1024..8000>]
-        [--judge-max-tokens <1024..8000>] [--record [--store <path>] [--cost-usd <x>]]
+        [--judge-max-tokens <1024..8000>] [--thinking-budget <0..24576>] [--judge-thinking-budget <0..24576>]
+        [--record [--store <path>] [--cost-usd <x>]]
 
 Reads both result files in either line form (Message Batches or Vertex predictions), builds the answer and judge
 requests again to know the brief and sample of each key (`--judge-max-tokens` the one given to `judge`, default
-8000), reads the first line of an answer in the canonical ANSWER form, resolves every cited range in the corpus at the
-commit of ci/corpus-pin.txt, and prints one JSON line. With --record it applies one record_eval_run through ONT_BIN
-(default `ont`). Writes no file. Every refusal is {"status":"<code>"} with exit 2 and nothing applied; a refusal of the store is
-`store_failed`, exit 3. Contract: evals/batch/design/README.md.
+8000; `--thinking-budget` the answers' and `--judge-thinking-budget` the judge's, default 8192, each read for a
+gemini-* model only), skips thought parts, reads the first line of an answer in the canonical ANSWER form, resolves
+every cited range in the corpus at the commit of ci/corpus-pin.txt, and prints one JSON line. With --record it
+applies one record_eval_run through ONT_BIN (default `ont`). Writes no file. Every refusal is {"status":"<code>"}
+with exit 2 and nothing applied; a refusal of the store is `store_failed`, exit 3. Contract:
+evals/batch/design/README.md.
 """
 import decimal
 import importlib.machinery
@@ -48,6 +51,8 @@ def parse(argv):
     p.add_argument("--samples", default="3")
     p.add_argument("--max-tokens", default="8000")
     p.add_argument("--judge-max-tokens", default=str(D.JUDGE_MAX_TOKENS))
+    p.add_argument("--thinking-budget", default=str(D.THINKING_BUDGET))
+    p.add_argument("--judge-thinking-budget", default=str(D.THINKING_BUDGET))
     p.add_argument("--record", action="store_true")
     p.add_argument("--store")
     p.add_argument("--cost-usd")
@@ -60,6 +65,8 @@ def parse(argv):
     a.samples = E.integer(a.samples, 3, 9)
     a.max_tokens = E.integer(a.max_tokens, 1024, 8000)
     a.judge_max_tokens = E.integer(a.judge_max_tokens, 1024, 8000)
+    a.thinking_budget = E.integer(a.thinking_budget, 0, D.THINKING_MAX)
+    a.judge_thinking_budget = E.integer(a.judge_thinking_budget, 0, D.THINKING_MAX)
     a.cost_micros = 0
     if a.cost_usd is not None:
         if not re.fullmatch(r"[0-9]{1,9}(?:\.[0-9]{1,6})?", a.cost_usd):
@@ -79,14 +86,15 @@ def run(argv):
     fam = D.family(a.model)
     judge_family = "gemini" if fam == "claude" else "claude"
     repo = D.Repo(clone, a.rev)
-    asked = D.answer_requests(repo, a.model, a.samples, a.max_tokens)
+    asked = D.answer_requests(repo, a.model, a.samples, a.max_tokens, a.thinking_budget)
     answer_counts, got = D.results(answers, {r[2] for r in asked})
     system = repo.text(D.JUDGE_PROMPT)
     judge_keys = {}
     for case, s, key, _ in asked:
         how, text = got.get(key, (None, None))
         if how == "read":
-            judge_keys[key] = D.judge_key(repo, judge_family, case, key, text, system, a.judge_max_tokens)
+            judge_keys[key] = D.judge_key(repo, judge_family, case, key, text, system, a.judge_max_tokens,
+                                          a.judge_thinking_budget)
     judge_counts, verdicts = D.results(judged, set(judge_keys.values()))
     corpus = D.Corpus(corpus_dir, repo)
 
