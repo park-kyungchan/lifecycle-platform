@@ -2348,12 +2348,19 @@ fn a_repeated_answer_keeps_its_digest_not_its_text() {
     let text = "{\"word\":\"hi\"}";
     let digest = sha256_text(text);
     let first = store
-        .write("alpha", |w| w.log_fn_call(&echo_call("one", "b", json!({"word": "hi"}))))
+        .write("alpha", |w| {
+            w.log_fn_call(&echo_call("one", "b", json!({"word": "hi"})))
+        })
         .unwrap();
-    assert_eq!(fn_row(&reader, first), (Some(text.into()), Some(digest.clone())));
+    assert_eq!(
+        fn_row(&reader, first),
+        (Some(text.into()), Some(digest.clone()))
+    );
     // Another actor, the same function, parameters and answer: digest only.
     let second = store
-        .write("alpha", |w| w.log_fn_call(&echo_call("two", "b", json!({"word": "hi"}))))
+        .write("alpha", |w| {
+            w.log_fn_call(&echo_call("two", "b", json!({"word": "hi"})))
+        })
         .unwrap();
     assert_eq!(fn_row(&reader, second), (None, Some(digest.clone())));
     // A refusal between two answers is not the previous answer.
@@ -2363,7 +2370,9 @@ fn a_repeated_answer_keeps_its_digest_not_its_text() {
     };
     let r = store.write("alpha", |w| w.log_fn_call(&refused)).unwrap();
     let third = store
-        .write("alpha", |w| w.log_fn_call(&echo_call("one", "b", json!({"word": "hi"}))))
+        .write("alpha", |w| {
+            w.log_fn_call(&echo_call("one", "b", json!({"word": "hi"})))
+        })
         .unwrap();
     assert_eq!(fn_row(&reader, third), (None, Some(digest.clone())));
     assert_eq!(
@@ -2379,13 +2388,23 @@ fn a_repeated_answer_keeps_its_digest_not_its_text() {
                 ))
             )
             .unwrap(),
-        ("refused".into(), Some("function_timeout".into()), None, None)
+        (
+            "refused".into(),
+            Some("function_timeout".into()),
+            None,
+            None
+        )
     );
     // Other parameters with the same answer: a first answer, kept whole.
     let other = store
-        .write("alpha", |w| w.log_fn_call(&echo_call("one", "c", json!({"word": "hi"}))))
+        .write("alpha", |w| {
+            w.log_fn_call(&echo_call("one", "c", json!({"word": "hi"})))
+        })
         .unwrap();
-    assert_eq!(fn_row(&reader, other), (Some(text.into()), Some(digest.clone())));
+    assert_eq!(
+        fn_row(&reader, other),
+        (Some(text.into()), Some(digest.clone()))
+    );
     // The text of every deduplicated row is found through its digest.
     for seq in [second, third] {
         assert_eq!(answer_text(&reader, seq).as_deref(), Some(text));
@@ -2395,7 +2414,9 @@ fn a_repeated_answer_keeps_its_digest_not_its_text() {
     let big_digest = sha256_text(&serde_json::to_string(&big).unwrap());
     for _ in 0..2 {
         let seq = store
-            .write("alpha", |w| w.log_fn_call(&echo_call("one", "d", big.clone())))
+            .write("alpha", |w| {
+                w.log_fn_call(&echo_call("one", "d", big.clone()))
+            })
             .unwrap();
         assert_eq!(fn_row(&reader, seq), (None, Some(big_digest.clone())));
     }
@@ -2422,7 +2443,9 @@ fn a_changed_answer_is_kept_whole() {
     let mut rows = Vec::new();
     for word in ["hi", "ho", "hi", "hi"] {
         let seq = store
-            .write("alpha", |w| w.log_fn_call(&echo_call("one", "b", json!({"word": word}))))
+            .write("alpha", |w| {
+                w.log_fn_call(&echo_call("one", "b", json!({"word": word})))
+            })
             .unwrap();
         rows.push(fn_row(&reader, seq));
     }
@@ -2490,10 +2513,16 @@ fn the_append_open_creates_the_fn_calls_index() {
     // The append's open creates it, with no version change and no row rewritten.
     let last = FnCall {
         parameters_sha256: sha256_text(&((ROWS - 1) % 200).to_string()),
-        ..echo_call("one", "b", json!({"word": format!("{:0>280}", (ROWS - 1) % 997)}))
+        ..echo_call(
+            "one",
+            "b",
+            json!({"word": format!("{:0>280}", (ROWS - 1) % 997)}),
+        )
     };
     let started = std::time::Instant::now();
-    let first = store.write_domain("alpha", |w| w.log_fn_call(&last)).unwrap();
+    let first = store
+        .write_domain("alpha", |w| w.log_fn_call(&last))
+        .unwrap();
     let with_index = started.elapsed();
     assert_eq!(count(&raw, index), 1);
     assert_eq!(count(&raw, "PRAGMA user_version"), 2);
@@ -2508,7 +2537,9 @@ fn the_append_open_creates_the_fn_calls_index() {
     // The answer repeats the last row of its parameters: digest only.
     assert_eq!(fn_row(&raw, first).0, None);
     let started = std::time::Instant::now();
-    let second = store.write_domain("alpha", |w| w.log_fn_call(&last)).unwrap();
+    let second = store
+        .write_domain("alpha", |w| w.log_fn_call(&last))
+        .unwrap();
     let deduplicated = started.elapsed();
     assert_eq!(fn_row(&raw, second).0, None);
     assert_eq!(rows_before(&raw), before + 2);
