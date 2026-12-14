@@ -44,7 +44,7 @@ The PC's side is the script `crates/ap/src/check/pc.sh`, run as `bash -c` by the
 
 ## Not included
 
-- A reviewer's or writer's stage of runtime `claude`, `agy` or `codex` may run on the PC by `specs/ap/run.md` R57 to R63, R78 and R79, while every build of `ap check` and every other stage stays as this file says: the sessions of implementer and fixer stay on this host, and a build on the PC leaves no artifact here.
+- A reviewer's or writer's stage of runtime `claude`, `agy` or `codex` may run on the PC by `specs/ap/run.md` R57 to R63, R78 and R79, while every build of `ap check` and every other stage stays as this file says: an implementer's or a fixer's session stays on this host unless `ap run` places it on the PC by `specs/ap/run.md` R84, whose work comes back as one patch applied here and which commits, pushes and writes nothing of the PC's cached repository there, and a build on the PC leaves no artifact here.
 - No change of the acceptance checks `ap unit run` runs or of delivery's build; `./check` changes only by the declared skips of R22 and R23, the marker of R5, and the `--shard <name>` option of `./check test` (`specs/ap/ci.md` R2, leaving `./check` and `./check test` without `--shard` unchanged), and no check it ran is removed. No skipped check is run by the dispatch pass or by delivery, and the store keeps no record of where one last ran.
 - A stage with `limits` reaches the PC through the door alone (R20), and a call the door places here leaves its line in the door's record, not a row here.
 - Submodules and nested repositories are sent as the directory entries Git lists, without their content.
