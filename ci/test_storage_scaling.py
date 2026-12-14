@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline unit tests for Stage 1 storage scaling tools:
-- scripts/ap-store-archive (90d cold archive export, checksum verification, --prune --confirm safety)
+- scripts/ap-store-archive (archive export with --older-than-days, checksum verification, --prune --confirm safety;
+  the fn_calls window, batches, --vacuum and --read are ci/test_store_archive.py)
 - scripts/ap-storage-check (read-only telemetry & Stage 3 Cloud SQL trigger firing)
 """
 import ast
@@ -219,7 +220,7 @@ class StorageScalingTests(unittest.TestCase):
             self.assertEqual(res["exported_counts"]["history"], 1)
             self.assertEqual(res["exported_counts"]["action_log"], 1)
             self.assertEqual(res["exported_counts"]["action_edits"], 2)
-            self.assertEqual(res["pruned_counts"], {"history": 0, "action_log": 0, "action_edits": 0})
+            self.assertEqual(res["pruned_counts"], {"history": 0, "action_log": 0, "action_edits": 0, "fn_calls": 0})
 
             # Verify .sha256 manifest matches on-disk gzipped JSONL files.
             sha_path = Path(res["files"]["sha256"])
@@ -261,7 +262,7 @@ class StorageScalingTests(unittest.TestCase):
             self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
             self.assertEqual(json.loads(refused.stdout)["code"], "prune_requires_confirm")
 
-            # 3. --prune --confirm deletes archived rows, preserves all heads, passes FK check, VACUUMs.
+            # 3. --prune --confirm deletes archived rows, preserves all heads, passes FK check; VACUUM only with --vacuum.
             pruned = subprocess.run(
                 [
                     sys.executable,
@@ -284,7 +285,8 @@ class StorageScalingTests(unittest.TestCase):
             self.assertEqual(pruned.returncode, 0, pruned.stdout + pruned.stderr)
             pres = json.loads(pruned.stdout)
             self.assertEqual(pres["mode"], "pruned")
-            self.assertTrue(pres["vacuumed"])
+            self.assertFalse(pres["vacuumed"])
+            self.assertEqual(pres["foreign_key_check"], [])
             self.assertTrue(pres["checksum_verified"])
             self.assertEqual(pres["heads_count_before"], 2)
             self.assertEqual(pres["heads_count_after"], 2)

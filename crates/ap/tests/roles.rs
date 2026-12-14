@@ -350,6 +350,7 @@ fn every_service_names_its_role() {
                 | "ap-load-series"
                 | "ap-pg"
                 | "ap-pg-dump"
+                | "ap-store-archive"
         ) {
             assert!(lines.is_empty(), "{service}");
             continue;
