@@ -8123,26 +8123,70 @@ fn r59_a_fixer_of_an_author_on_the_pc_starts_fresh_with_the_report_inline() {
 
 // spec: specs/ap/unit-run.md#R59
 #[test]
-fn r59_an_author_that_asked_and_ran_here_is_published_as_one_from_the_pc() {
-    // The launch on the PC is lost; R62's launch here leaves the work uncommitted (run.md R84).
+fn r59_an_author_that_asked_and_ran_here_runs_once_more_without_host_as_today() {
+    // The implementer's launch on the PC is lost; R62's launch here, its worktree read-only on the
+    // real host, changes nothing (the fake step `nothing`). The run publishes nothing of it and runs
+    // the round once more without `host`: that author commits, pushes and opens its pull request.
     let mut f = F::new();
     pc_answers(&mut f, &["lost", "accept"]);
-    f.steps(&["uncommitted"]);
+    f.steps(&["nothing", "implement"]);
     let base = f.origin(&["rev-parse", "refs/heads/main"]);
     let (a, _) = f.ok();
     assert_eq!(a["state"], "merged", "{a}");
-    let (_, _, rec) = &author_records(&f)[0];
+    let authors = author_records(&f);
+    let roles: Vec<&str> = authors.iter().map(|(_, r, _)| r.as_str()).collect();
+    assert_eq!(roles, ["implementer", "implementer"]);
+    let (first, _, asked) = &authors[0];
     assert_eq!(
-        (&rec["host"], &rec["host_reason"], &rec["patch_reason"]),
+        (
+            &asked["host"],
+            &asked["host_reason"],
+            &asked["patch_reason"]
+        ),
         (&json!("local"), &json!("pc_lost"), &json!("launch")),
-        "{rec}"
+        "{asked}"
     );
-    assert_eq!(branch_commits(&f, &base).len(), 1);
+    let (second, _, again) = &authors[1];
+    assert!(again.get("host").is_none(), "{again}");
+    assert!(again["resumes"].is_null(), "{again}");
+    let read = |n: &u64, name: &str| {
+        std::fs::read_to_string(f.home().join(format!("{n}.{name}"))).unwrap()
+    };
+    assert_eq!(read(first, "credential"), "none\n");
+    assert_eq!(read(second, "credential"), "host\n");
+    assert!(read(first, "implementer.prompt.md").contains("Do not commit"));
+    assert!(!read(second, "implementer.prompt.md").contains("Do not commit"));
+    // The second author's own commit and pull request; the run made neither.
+    let commits = branch_commits(&f, &base);
+    assert_eq!(commits.len(), 1, "{commits:?}");
+    assert!(
+        commits[0].starts_with("implementer opus|implementer opus|widget "),
+        "{commits:?}"
+    );
+    assert!(f.creates.is_empty());
+    // A fixer that asked and was lost runs once more here as today, and pushes to the open one.
+    let mut f = F::new();
+    pc_answers(&mut f, &["change", "repair", "lost", "accept"]);
+    f.steps(&["nothing", "fix"]);
+    let base = f.origin(&["rev-parse", "refs/heads/main"]);
+    let (a, _) = f.ok();
+    assert_eq!(a["state"], "merged", "{a}");
+    let authors = author_records(&f);
+    let roles: Vec<&str> = authors.iter().map(|(_, r, _)| r.as_str()).collect();
+    assert_eq!(roles, ["implementer", "fixer", "fixer"]);
+    assert_eq!(authors[1].2["host"], "local", "{}", authors[1].2);
+    assert!(authors[2].2.get("host").is_none(), "{}", authors[2].2);
+    let commits = branch_commits(&f, &base);
+    assert_eq!(commits.len(), 2, "{commits:?}");
+    assert!(
+        commits[0].starts_with("implementer opus|ap unit run|"),
+        "{commits:?}"
+    );
+    assert!(
+        commits[1].starts_with("fixer opus|fixer opus|fix "),
+        "{commits:?}"
+    );
     assert_eq!(f.creates.len(), 1);
-    assert_eq!(
-        f.creates[0].1.trim_end(),
-        "Plan: the widget list, here.\nDepartures: none"
-    );
 }
 
 // spec: specs/ap/unit-run.md#R59

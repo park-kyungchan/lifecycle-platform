@@ -2551,18 +2551,12 @@ impl Run {
         // A fixer of an author that asked for the PC starts fresh with the report in its prompt (R59).
         let inline = from.is_some_and(|a| asked_pc(&a.rec)) && role == "fixer";
         let from = from.filter(|_| new_session.is_none());
-        let n = self.next();
-        let out = self
-            .home
-            .join(format!("{n}.{role}.md"))
-            .to_string_lossy()
-            .into_owned();
         // A fresh stage asks for the PC when its worktree has nothing to commit and the request is
         // one that `ap run` admits there (R59, `specs/ap/run.md` R84); a resume never asks.
-        let asks = from.is_none()
+        let mut asks = from.is_none()
             && self.nothing_to_commit(s)?
-            && super::pc::author(s, &self.stage(&tier, role, role, ("", &out)), files);
-        let mut text = match (frame.is_empty(), new_session) {
+            && super::pc::author(s, &self.stage(&tier, role, role, ("", "")), files);
+        let mut base = match (frame.is_empty(), new_session) {
             (true, _) => page.to_owned(),
             (false, None) => format!("{page}\n{frame}"),
             (false, Some(line)) => format!("{page}\n{line}\n\n{frame}"),
@@ -2571,65 +2565,81 @@ impl Run {
             for file in files {
                 let report = std::fs::read(file).unwrap_or_default();
                 let report = String::from_utf8_lossy(&report[..report.len().min(1 << 20)]);
-                text.push_str(&format!(
+                base.push_str(&format!(
                     "\n## The report, written here\n\nThe file named under \"The round\", as the run read it:\n\n{report}\n"
                 ));
             }
         }
-        if asks {
-            text.push_str(&format!("\n{PATCH}"));
-        }
-        // The credential: the stage token read anew, or the host's login; named in its file (R41).
-        // A stage that asks for the PC holds none (R59).
-        let token = match asks {
-            true => None,
-            false => self.stage_token(s)?,
-        };
-        let credential = match (asks, &token) {
-            (true, _) => "none",
-            (false, Some(_)) => "token",
-            (false, None) => "host",
-        };
-        self.prompt(&format!("{n}.credential"), &format!("{credential}\n"))?;
-        let (limits, mut env) = self.limits(s, n, !asks, token.is_none() && !asks, files)?;
-        if let Some(t) = token {
-            env["GH_TOKEN"] = json!(t);
-        }
-        let prompt = self.prompt(&format!("{n}.{role}.prompt.md"), &text)?;
-        let mut req = self.stage(&tier, role, role, (&prompt, &out));
-        req["git_author"] = json!(true);
-        (req["limits"], req["env"]) = (limits, env);
-        if asks {
-            req["host"] = json!("pc");
-        }
-        if new_session.is_some() {
-            req["continue_dirty"] = json!(true);
-        }
-        if let Some(a) = from {
-            for k in ["model", "effort", "runtime"]
-                .iter()
-                .filter(|k| a.rec[**k].is_string())
-            {
-                req[*k] = a.rec[*k].clone();
+        loop {
+            let n = self.next();
+            let out = self
+                .home
+                .join(format!("{n}.{role}.md"))
+                .to_string_lossy()
+                .into_owned();
+            let mut text = base.clone();
+            if asks {
+                text.push_str(&format!("\n{PATCH}"));
             }
-            req["resume"] = json!({"record": a.path});
-            // The members follow the runtime the resume settled (R4).
-            self.compact(&mut req);
+            // The credential: the stage token read anew, or the host's login; named in its file
+            // (R41). A stage that asks for the PC holds none (R59).
+            let token = match asks {
+                true => None,
+                false => self.stage_token(s)?,
+            };
+            let credential = match (asks, &token) {
+                (true, _) => "none",
+                (false, Some(_)) => "token",
+                (false, None) => "host",
+            };
+            self.prompt(&format!("{n}.credential"), &format!("{credential}\n"))?;
+            let (limits, mut env) = self.limits(s, n, !asks, token.is_none() && !asks, files)?;
+            if let Some(t) = token {
+                env["GH_TOKEN"] = json!(t);
+            }
+            let prompt = self.prompt(&format!("{n}.{role}.prompt.md"), &text)?;
+            let mut req = self.stage(&tier, role, role, (&prompt, &out));
+            req["git_author"] = json!(true);
+            (req["limits"], req["env"]) = (limits, env);
+            if asks {
+                req["host"] = json!("pc");
+            }
+            if new_session.is_some() {
+                req["continue_dirty"] = json!(true);
+            }
+            if let Some(a) = from {
+                for k in ["model", "effort", "runtime"]
+                    .iter()
+                    .filter(|k| a.rec[**k].is_string())
+                {
+                    req[*k] = a.rec[*k].clone();
+                }
+                req["resume"] = json!({"record": a.path});
+                // The members follow the runtime the resume settled (R4).
+                self.compact(&mut req);
+            }
+            let (rec, _) = crate::run::execute(s, &req).map_err(refused)?;
+            let admitted = json!({"stage": n, "role": role, "credential": credential});
+            self.done.credentials.push(admitted);
+            // The stage's commits reach `<G>` before anything reads the branch (R51).
+            self.import(s)?;
+            if role == "fixer" {
+                self.done.fixer_answer = Some(out.clone());
+            }
+            // A stage that asked but did not run on the PC (R58 kept it here, R62 ran it here, its
+            // worktree read-only, `specs/ap/run.md` R57) is not published: the round runs once more
+            // without `host`, as an author here does today; both records stay (R59).
+            if asks && rec["host"] != "pc" {
+                asks = false;
+                continue;
+            }
+            // The work of a stage that ran on the PC is committed and pushed by the run, and the
+            // pull request opened with its answer (R59).
+            if asks {
+                self.publish(s, n, role, &rec, &out)?;
+            }
+            return Ok((rec, out));
         }
-        let (rec, _) = crate::run::execute(s, &req).map_err(refused)?;
-        let admitted = json!({"stage": n, "role": role, "credential": credential});
-        self.done.credentials.push(admitted);
-        // The stage's commits reach `<G>` before anything reads the branch (R51).
-        self.import(s)?;
-        if role == "fixer" {
-            self.done.fixer_answer = Some(out.clone());
-        }
-        // The work of a stage that asked for the PC, here or there, is committed and pushed by the
-        // run, and the pull request opened with its answer (R59).
-        if asks {
-            self.publish(s, n, role, &rec, &out)?;
-        }
-        Ok((rec, out))
     }
     /// Whether the worktree has nothing to commit, as `ap run` reads it for an author with `host`
     /// (`specs/ap/run.md` R84).
@@ -2637,9 +2647,9 @@ impl Run {
         let words = ["status", "--porcelain", "--ignore-submodules=all"];
         Ok(self.git(s, &self.wt, &words)?.is_empty())
     }
-    /// The one commit of the work of an author stage that asked for the PC and ended `ok`, wherever
-    /// it ran, then the push of the branch and the draft pull request with the stage's answer as its
-    /// description, or the push alone to an open one (R59). An implementer's answer of the form of
+    /// The one commit of the work of an author stage that ran on the PC and ended `ok`, then the push
+    /// of the branch and the draft pull request with the stage's answer as its description, or the
+    /// push alone to an open one (R59). An implementer's answer of the form of
     /// R58 and a worktree with nothing to commit publish nothing; a failed step stops the unit with
     /// the worktree as it is.
     fn publish(&mut self, s: &mut impl System, n: u64, role: &str, rec: &Value, out: &str) -> Step {

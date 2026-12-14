@@ -64,8 +64,6 @@ case "$act" in
   fix)       commit "fix $n" src/widgets.rs; push; echo "Fixed: the finding." ;;
   unpushed)  commit "fix $n" src/widgets.rs; echo "Fixed, not pushed." ;;
   nothing)   echo "Not changed: the finding is wrong, shown by an invented command." ;;
-  # An author that asked for the PC and ran here: files changed, nothing committed (unit-run.md R59).
-  uncommitted) mkdir -p src; echo "here $n" >> src/widgets.rs; printf 'Plan: the widget list, here.\nDepartures: none\n' ;;
   accept|repair) verdict "$act" ;;
   write)     echo written > src/verifier.rs; verdict accept ;;
   push)      commit "verifier $n" src/widgets.rs; push; verdict accept ;;
