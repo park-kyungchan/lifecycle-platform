@@ -194,7 +194,11 @@ fn refusal(s: &mut Script, verb: &str, r: &Value, code: &str, field: &str) -> Va
 }
 #[test]
 fn start_exact_calls_and_store() {
-    let mut s = Script::new(vec![pr(HEAD, "OPEN", "main"), start_apply()]);
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr(HEAD, "OPEN", "main"),
+        start_apply(),
+    ]);
     let (v, code) = execute(&mut s, "start", &start_request()).unwrap();
     assert_eq!(
         (v, code),
@@ -290,7 +294,7 @@ fn prompt_unreadable() {
 #[test]
 fn start_head_differs() {
     for (head, state) in [(BASE, "OPEN"), (HEAD, "CLOSED")] {
-        let mut s = Script::new(vec![pr(head, state, "main")]);
+        let mut s = Script::new(vec![search_reviews(vec![]), pr(head, state, "main")]);
         assert_eq!(
             refusal(
                 &mut s,
@@ -404,7 +408,7 @@ fn store_refusal_preserves_codes() {
     let mut a = start_apply();
     a.bytes=serde_json::to_vec(&json!({"status":"refused","result":{"criteria":[{"passed":false,"code":"duplicate_running_review"}]}})).unwrap();
     a.success = false;
-    let mut s = Script::new(vec![pr(HEAD, "OPEN", "main"), a]);
+    let mut s = Script::new(vec![search_reviews(vec![]), pr(HEAD, "OPEN", "main"), a]);
     let e = execute(&mut s, "start", &start_request()).unwrap_err();
     assert_eq!(
         (e.code, e.field.as_str(), e.detail),
@@ -427,7 +431,11 @@ fn store_refusal_preserves_codes() {
 fn optional_store_forwarded_everywhere() {
     let mut r = start_request();
     r["store"] = json!("/root/workspace/work/example/store.sqlite");
-    let mut steps = vec![pr(HEAD, "OPEN", "main"), start_apply()];
+    let mut steps = vec![
+        search_reviews(vec![]),
+        pr(HEAD, "OPEN", "main"),
+        start_apply(),
+    ];
     for s in &mut steps {
         if s.program == "ont" {
             s.argv
@@ -457,7 +465,7 @@ fn malformed_current_review_refused() {
 fn unreadable_store_answer_stops() {
     let mut a = start_apply();
     a.bytes = b"not JSON".to_vec();
-    let mut s = Script::new(vec![pr(HEAD, "OPEN", "main"), a]);
+    let mut s = Script::new(vec![search_reviews(vec![]), pr(HEAD, "OPEN", "main"), a]);
     let e = execute(&mut s, "start", &start_request()).unwrap_err();
     assert_eq!(
         (e.code, e.field.as_str()),
@@ -510,6 +518,7 @@ fn repeated_start_steps(status: &str) -> Vec<Step> {
     response["result"]["outcome"] = json!("already_applied");
     a.bytes = serde_json::to_vec(&response).unwrap();
     vec![
+        search_reviews(vec![]),
         pr(HEAD, "OPEN", "main"),
         a,
         get("review", json!({"status":status})),
@@ -552,7 +561,7 @@ fn start_attempt_changes_request_id() {
         ));
         assert!(!ids.contains(&a.body["request_id"]));
         ids.push(a.body["request_id"].clone());
-        let mut s = Script::new(vec![pr(HEAD, "OPEN", "main"), a]);
+        let mut s = Script::new(vec![search_reviews(vec![]), pr(HEAD, "OPEN", "main"), a]);
         assert_eq!(
             execute(&mut s, "start", &r).unwrap().0["outcome"],
             "applied"
@@ -1961,7 +1970,11 @@ fn start_writes_family_without_runtime_and_unitless_carry_copies_both() {
             ),
             expected_params,
         );
-        let mut s = Script::new(vec![pr(HEAD, "OPEN", "main"), apply_step]);
+        let mut s = Script::new(vec![
+            search_reviews(vec![]),
+            pr(HEAD, "OPEN", "main"),
+            apply_step,
+        ]);
         let mut req = start_request();
         req["model"] = json!(model);
         let (v, code) = execute(&mut s, "start", &req).unwrap();
@@ -2108,7 +2121,11 @@ fn start_records_author_family_and_unitless_carry_copies_it() {
             ),
             expected_params,
         );
-        let mut s = Script::new(vec![pr(HEAD, "OPEN", "main"), apply_step]);
+        let mut s = Script::new(vec![
+            search_reviews(vec![]),
+            pr(HEAD, "OPEN", "main"),
+            apply_step,
+        ]);
         let mut req = start_request();
         req["model"] = json!("opus");
         req["author_family"] = json!(af);
@@ -2307,6 +2324,7 @@ fn start_admits_same_family_when_others_short() {
     let policy = admission_policy(Some(true));
     let mut s = Script::new(vec![
         quota_search(Some(0.95)),
+        search_reviews(vec![]),
         pr(HEAD, "OPEN", "main"),
         admission_apply(
             "opus",
@@ -2338,6 +2356,7 @@ fn start_admits_same_family_when_others_short() {
                     "limit": {"kind": "value", "value": json!({"window": "five_hour", "utilization": 0.9}).to_string()}}}}],
                 "continuation": null}}),
         ),
+        search_reviews(vec![]),
         pr(HEAD, "OPEN", "main"),
         admission_apply(
             "gpt-6.2-sol",
@@ -2351,6 +2370,7 @@ fn start_admits_same_family_when_others_short() {
     s.finish();
     // A review of another family than the author's records no admission and reads no quota.
     let mut s = Script::new(vec![
+        search_reviews(vec![]),
         pr(HEAD, "OPEN", "main"),
         admission_apply("opus", "anthropic", json!({"author_family": "openai"})),
     ])
@@ -2364,6 +2384,7 @@ fn start_admits_same_family_when_others_short() {
     s.finish();
     // With `cross_family` false and equal families the admission is recorded without a quota read.
     let mut s = Script::new(vec![
+        search_reviews(vec![]),
         pr(HEAD, "OPEN", "main"),
         admission_apply(
             "opus",
@@ -2378,6 +2399,7 @@ fn start_admits_same_family_when_others_short() {
     // Without the member, and without a policy, nothing is recorded.
     for policy in [Some(admission_policy(None)), None] {
         let mut s = Script::new(vec![
+            search_reviews(vec![]),
             pr(HEAD, "OPEN", "main"),
             admission_apply("opus", "anthropic", json!({"author_family": "anthropic"})),
         ]);
@@ -2437,6 +2459,7 @@ fn start_requires_author_family_without_unit() {
     // Not for `cross_family` false or absent (the base starts it).
     for cross in [Some(false), None] {
         let mut s = Script::new(vec![
+            search_reviews(vec![]),
             pr(HEAD, "OPEN", "main"),
             admission_apply("opus", "anthropic", json!({})),
         ])
@@ -2448,5 +2471,124 @@ fn start_requires_author_family_without_unit() {
             0
         );
         s.finish();
+    }
+}
+
+/// A packet review of pull request 12 of `owner/repo` with `verdict` and `status`, closed at `closed`.
+fn pr12_review(key: &str, verdict: &str, status: &str, closed: &str) -> Value {
+    review_obj(
+        key,
+        json!({"kind": "packet", "repository": "owner/repo", "pull_request": 12, "head": HEAD,
+            "status": status, "verdict": verdict, "closed_at": closed}),
+    )
+}
+/// Three repairs (one revoked, which still counts), an accept and an abandoned review of pull request 12; the
+/// newest repair closed at 2026-11-14T08:00:00Z.
+fn three_repairs() -> Vec<Value> {
+    vec![
+        pr12_review("r1", "repair", "closed", "2026-11-14T06:00:00Z"),
+        pr12_review("r2", "repair", "revoked", "2026-11-14T07:00:00Z"),
+        pr12_review("r3", "repair", "closed", "2026-11-14T08:00:00Z"),
+        pr12_review("a1", "accept", "closed", "2026-11-14T08:30:00Z"),
+        review_obj(
+            "x1",
+            json!({"kind": "packet", "repository": "owner/repo", "pull_request": 12,
+            "head": HEAD, "status": "abandoned"}),
+        ),
+    ]
+}
+/// The request `request` of the store with `fields`.
+fn request_get(fields: Value) -> Step {
+    get("request", fields)
+}
+
+// spec: specs/ap/review.md#R7
+#[test]
+fn r7_a_fourth_review_after_three_repairs_needs_the_users_word() {
+    // Two repairs: no cap.
+    let two = three_repairs()[1..].to_vec();
+    let mut s = Script::new(vec![
+        search_reviews(two),
+        pr(HEAD, "OPEN", "main"),
+        start_apply(),
+    ]);
+    assert_eq!(execute(&mut s, "start", &start_request()).unwrap().1, 0);
+    s.finish();
+    // Three repairs, no `again`: refused before the hosting service is read, nothing applied.
+    let mut s = Script::new(vec![search_reviews(three_repairs())]);
+    let detail = refusal(
+        &mut s,
+        "start",
+        &start_request(),
+        "review_round_cap",
+        "pull_request",
+    );
+    assert_eq!(
+        detail,
+        json!({"repairs": 3, "limit": 3, "newest": "2026-11-14T08:00:00Z"})
+    );
+    // `again` naming a current order of the user said after the newest repair: the review starts.
+    let word = json!({"status": "current", "kind": "order", "said_at": "2026-11-14T09:00:00Z"});
+    let mut r = start_request();
+    r["again"] = json!("request: the user asks for one more round");
+    let mut s = Script::new(vec![
+        search_reviews(three_repairs()),
+        request_get(word.clone()),
+        pr(HEAD, "OPEN", "main"),
+        start_apply(),
+    ]);
+    assert_eq!(execute(&mut s, "start", &r).unwrap().1, 0);
+    s.finish();
+    // Each way a request is not that word: refused `again` with the reason, nothing applied.
+    let with = |extra: Value| {
+        let mut w = word.clone();
+        w.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        w
+    };
+    for (fields, why) in [
+        (
+            with(json!({"said_at": "2026-11-14T08:00:00Z"})),
+            "said_before_the_newest_repair",
+        ),
+        (with(json!({"kind": "question"})), "not_the_users_word"),
+        (with(json!({"status": "superseded"})), "request_not_current"),
+    ] {
+        let mut s = Script::new(vec![search_reviews(three_repairs()), request_get(fields)]);
+        let detail = refusal(&mut s, "start", &r, "review_round_cap", "again");
+        assert_eq!(detail["again"], why, "{detail}");
+    }
+    // With the request's own `intent`, the word must be routed to it, in either stored form.
+    let mut ri = r.clone();
+    ri["intent"] = id("intent");
+    let mut s = Script::new(vec![
+        search_reviews(three_repairs()),
+        request_get(with(json!({"route": "intent", "intent": id("other")}))),
+    ]);
+    let detail = refusal(&mut s, "start", &ri, "review_round_cap", "again");
+    assert_eq!(detail["again"], "not_routed_here");
+    for routed in [
+        json!({"route": "intent", "intent": id("intent")}),
+        json!({"route": "subject", "subject": id("intent")}),
+    ] {
+        let mut a = start_apply();
+        a.body["parameters"]["intent"] = id("intent");
+        let mut s = Script::new(vec![
+            search_reviews(three_repairs()),
+            request_get(with(routed)),
+            pr(HEAD, "OPEN", "main"),
+            a,
+        ]);
+        assert_eq!(execute(&mut s, "start", &ri).unwrap().1, 0);
+        s.finish();
+    }
+    // An `again` that is no line of text is refused before any call.
+    for bad in [json!(""), json!("a\nb"), json!(7)] {
+        let mut r = start_request();
+        r["again"] = bad;
+        let mut s = Script::new(vec![search_reviews(vec![])]);
+        let e = execute(&mut s, "start", &r).unwrap_err();
+        assert_eq!((e.code, e.field.as_str()), ("invalid_input", "again"));
     }
 }

@@ -875,9 +875,38 @@ fn look_at(
             ));
         }
     }
-    // Hard 3-round review convergence cap (R34): at most MAX_REVIEW_ROUNDS closed accept/repair
-    // reviews per unit/intent subject unless `again` / `--again <reason>` is explicitly passed.
-    if new.again.is_none() {
+    // The cap of a plan look (R34): after REPAIR_CAP closed looks with the verdict `repair` since the
+    // intent's newest accepting look (or since its first look), a new one needs `again` naming a request of
+    // the user said after the newest of them; a changed digest alone does not pass it.
+    if !look.page {
+        let closed_at = |v: &Value| v["closed_at"].as_str().unwrap_or_default().to_owned();
+        let closed = |v: &Value| v["status"] == "closed";
+        let accepted = (list.iter())
+            .filter(|(_, v)| closed(v) && v["verdict"] == "accept")
+            .map(|(_, v)| closed_at(v))
+            .max();
+        let repairs: Vec<String> = (list.iter())
+            .filter(|(_, v)| closed(v) && v["verdict"] == "repair")
+            .map(|(_, v)| closed_at(v))
+            .filter(|at| accepted.as_ref().is_none_or(|a| at > a))
+            .collect();
+        if repairs.len() >= crate::review::REPAIR_CAP {
+            let newest = repairs.iter().max().cloned().unwrap_or_default();
+            let mut detail = json!({"repairs": repairs.len(), "limit": crate::review::REPAIR_CAP,
+                "newest": newest});
+            let Some(again) = new.again else {
+                return Err(fail("review_round_cap", look.member(), detail));
+            };
+            let why = crate::review::again_refused(s, look.store, again, Some(look.key), &newest)?;
+            if let Some(why) = why {
+                detail["again"] = json!(why);
+                return Err(fail("review_round_cap", "again", detail));
+            }
+        }
+    }
+    // Hard 3-round review convergence cap of a page look (R34): at most MAX_REVIEW_ROUNDS closed
+    // accept/repair reviews per unit unless `again` / `--again <reason>` is explicitly passed.
+    if look.page && new.again.is_none() {
         let closed = list
             .iter()
             .filter(|(_, v)| {

@@ -320,6 +320,106 @@ fn pr_packet_reviews(
         })
         .collect())
 }
+/// The most closed reviews with the verdict `repair` a subject takes before a new one needs the user's word
+/// (`specs/ap/review.md` R7, `specs/ap/unit-review.md` R34).
+pub(crate) const REPAIR_CAP: usize = 3;
+/// Why `again` does not pass the cap of R7 (and of a plan look, `specs/ap/unit-review.md` R34), or none when it
+/// does: its first word, a trailing `:` dropped, names a request of the store that is `current`, of kind `order`,
+/// `decision` or `answer`, said strictly after `after` (the `closed_at` of the newest repair), and, when `intent`
+/// is given, routed to it (`route` `intent` with that `intent`, or `route` `subject` with that intent as
+/// `subject`). One `get` of the request; it writes nothing.
+pub(crate) fn again_refused(
+    s: &mut impl System,
+    store: Option<&str>,
+    again: &str,
+    intent: Option<&str>,
+    after: &str,
+) -> Result<Option<&'static str>, Failure> {
+    let key = again.split_whitespace().next().unwrap_or_default();
+    let key = key.strip_suffix(':').unwrap_or(key);
+    if key.is_empty() {
+        return Ok(Some("unknown_request"));
+    }
+    let read = crate::store::get_of::<crate::store::work::objects::Request>(s, store, key);
+    let Some(q) = read.map_err(|mut f| {
+        f.field = "again".into();
+        f
+    })?
+    else {
+        return Ok(Some("unknown_request"));
+    };
+    if q["status"] != "current" {
+        return Ok(Some("request_not_current"));
+    }
+    if !matches!(q["kind"].as_str(), Some("order" | "decision" | "answer")) {
+        return Ok(Some("not_the_users_word"));
+    }
+    if q["said_at"].as_str().is_none_or(|said| said <= after) {
+        return Ok(Some("said_before_the_newest_repair"));
+    }
+    if let Some(intent) = intent {
+        let named = |v: &Value| {
+            v["native_key"] == intent && v.get("object_type").is_none_or(|t| t == "intent")
+        };
+        let routed = (q["route"] == "intent" && named(&q["intent"]))
+            || (q["route"] == "subject" && named(&q["subject"]));
+        if !routed {
+            return Ok(Some("not_routed_here"));
+        }
+    }
+    Ok(None)
+}
+/// R7: a pull request without a unit whose packet reviews hold `REPAIR_CAP` or more with the verdict `repair`
+/// (any status: a revoked review still counts; an abandoned one has no verdict; a carried one is `accept`) takes
+/// a new review only when `again` passes `again_refused` against the newest of them, else `review_round_cap`.
+/// Judged after the request's members and the prompt are read and before the pull request is read from the
+/// hosting service and anything is applied.
+fn repair_cap(
+    s: &mut impl System,
+    r: &Value,
+    repository: &str,
+    number: u64,
+) -> Result<(), Failure> {
+    let again = match r.get("again") {
+        None => None,
+        Some(v) => {
+            let a = v
+                .as_str()
+                .filter(|a| !a.trim().is_empty() && a.len() <= 600 && !a.contains(['\n', '\r']));
+            Some(a.ok_or_else(|| error("invalid_input", "again"))?)
+        }
+    };
+    let reviews = pr_packet_reviews(s, r, repository, number)?;
+    let repairs: Vec<&Value> = reviews
+        .iter()
+        .filter(|o| field(o, "verdict") == "repair")
+        .collect();
+    if repairs.len() < REPAIR_CAP {
+        return Ok(());
+    }
+    let newest = repairs
+        .iter()
+        .filter_map(|o| field(o, "closed_at").as_str())
+        .max()
+        .unwrap_or_default()
+        .to_owned();
+    let mut detail = json!({"repairs": repairs.len(), "limit": REPAIR_CAP, "newest": newest});
+    let Some(again) = again else {
+        return Err(fail("review_round_cap", "pull_request", detail));
+    };
+    let store = r.get("store").and_then(Value::as_str);
+    let intent = r.get("intent").and_then(|i| match i {
+        Value::String(t) => Some(t.as_str()),
+        other => other["native_key"].as_str(),
+    });
+    match again_refused(s, store, again, intent, &newest)? {
+        None => Ok(()),
+        Some(why) => {
+            detail["again"] = json!(why);
+            Err(fail("review_round_cap", "again", detail))
+        }
+    }
+}
 fn newest_closed(reviews: &[Value]) -> Option<&Value> {
     reviews
         .iter()
@@ -876,6 +976,10 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
     if let Some(number) = r.get("pull_request") {
         let repository = text(r, "repository")?;
         require!(number.as_u64().is_some_and(|n| n > 0) => "invalid_input", "pull_request");
+        // The cap of R7, for a pull request without a unit, before the hosting service is read.
+        if r.get("unit").is_none() {
+            repair_cap(s, r, repository, number.as_u64().unwrap_or_default())?;
+        }
         let p = pr(s, repository, number)?;
         if p["state"] != "OPEN" || p["headRefOid"] != head {
             return Err(fail("review_head_differs", "head", p["headRefOid"].clone()));
