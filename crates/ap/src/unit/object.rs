@@ -761,108 +761,46 @@ fn wording(text: &str, digits: &str) -> Option<String> {
         Some(rest.trim().to_owned())
     })
 }
-/// R63: the cited requirements of the unit `key` read as `u`, compared between B, the `base` of the newest
-/// accepting page review of the unit's page digest, and `base`, the commit of the call's fetch: the
-/// changed `specs` entries with their index, in entry order. A unit that cites no `<path>#R<n>` reads
-/// nothing; one without such a review, or whose newest one has no `base`, and a B equal to `base`, are not
-/// compared. A B that cannot be read counts every entry changed, and a failed read at B its entry: a read
-/// of B is never `git_failed`; a failed read at `base` is. It fetches nothing and writes nothing. Called
-/// by `ready` (`on_base`) and by `ap unit run` (`specs/ap/unit-run.md` R54), never by a look.
-pub(super) fn cited_changed(
-    s: &mut impl System,
-    store: Option<&str>,
-    key: &str,
-    u: &Value,
-    clone: &str,
-    base: &str,
-) -> Result<Vec<(usize, String)>, Failure> {
+/// R63: the clauses the unit `u` cites, at `base` of the clone: every `specs` entry of the form
+/// `<path>#R<n>` names a requirement that the file `<path>` of the base has, else `clause_missing` (field
+/// `specs.<i>` of the first such entry, `detail` `{"entries", "count"}`). Each file is read once; a failed read
+/// is `git_failed`. It fetches nothing and writes nothing.
+fn clauses_judged(s: &mut impl System, u: &Value, clone: &str, base: &str) -> Result<(), Failure> {
     let specs = u
         .get("specs")
         .and_then(Value::as_array)
         .into_iter()
         .flatten();
-    let entries: Vec<(usize, &str, &str, &str)> = specs
-        .enumerate()
-        .filter_map(|(i, e)| {
-            let e = e.as_str()?;
-            cited_entry(e).map(|(path, digits)| (i, e, path, digits))
-        })
-        .collect();
-    if entries.is_empty() {
-        return Ok(vec![]);
-    }
-    // The newest accepting review of the page as read, by `closed_at` as text and then by key.
-    let digest = render::page_digest(key, u);
-    let keys = at(
-        store::view_keys(s, store, "reviews_of_unit", json!({"unit": key})),
-        "reviews",
-    )?;
-    let mut newest: Option<(String, String, Value)> = None;
-    for k in keys {
-        let review = at(store::get_of::<objects::Review>(s, store, &k), "reviews")?;
-        let Some(v) = review else { continue };
-        if v["kind"] != "page"
-            || v["status"] != "closed"
-            || v["verdict"] != "accept"
-            || v["head"] != digest
-        {
+    let mut texts: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut missing: Vec<(usize, String)> = vec![];
+    for (i, entry) in specs.enumerate() {
+        let Some(entry) = entry.as_str() else {
             continue;
-        }
-        let closed = v["closed_at"].as_str().unwrap_or_default().to_owned();
-        let newer = newest
-            .as_ref()
-            .is_none_or(|(c, n, _)| (closed.as_str(), k.as_str()) > (c.as_str(), n.as_str()));
-        if newer {
-            newest = Some((closed, k, v));
-        }
-    }
-    let Some(b) = newest.and_then(|(_, _, v)| v["base"].as_str().map(str::to_owned)) else {
-        return Ok(vec![]);
-    };
-    if b == base {
-        return Ok(vec![]);
-    }
-    let all = || entries.iter().map(|e| (e.0, e.1.to_owned())).collect();
-    let hex = b.len() == 40
-        && b.bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
-    if !hex {
-        return Ok(all());
-    }
-    let exists: Vec<String> = ["-C", clone, "cat-file", "-e", &format!("{b}^{{commit}}")]
-        .iter()
-        .map(|w| (*w).to_owned())
-        .collect();
-    if !s
-        .call("git", &exists, &Value::Null, 60_000)
-        .is_ok_and(|r| r.success)
-    {
-        return Ok(all());
-    }
-    // The text of each file at each commit, read once: at B a failed read is kept as such.
-    let mut at_b: BTreeMap<&str, Option<Option<String>>> = BTreeMap::new();
-    let mut at_t: BTreeMap<&str, Option<String>> = BTreeMap::new();
-    let mut changed = vec![];
-    for (i, entry, path, digits) in entries.iter().copied() {
-        if !at_b.contains_key(path) {
-            at_b.insert(path, file_text(s, clone, &b, path).ok());
-        }
-        if !at_t.contains_key(path) {
-            at_t.insert(path, file_text(s, clone, base, path)?);
-        }
-        let then = match &at_b[path] {
-            None => {
-                changed.push((i, entry.to_owned()));
-                continue;
-            }
-            Some(text) => text.as_deref().and_then(|t| wording(t, digits)),
         };
-        let now = at_t[path].as_deref().and_then(|t| wording(t, digits));
-        if then != now {
-            changed.push((i, entry.to_owned()));
+        let Some((path, digits)) = cited_entry(entry) else {
+            continue;
+        };
+        if !texts.contains_key(path) {
+            texts.insert(path.to_owned(), file_text(s, clone, base, path)?);
+        }
+        if texts[path]
+            .as_deref()
+            .and_then(|t| wording(t, digits))
+            .is_none()
+        {
+            missing.push((i, entry.to_owned()));
         }
     }
-    Ok(changed)
+    let Some((i, _)) = missing.first() else {
+        return Ok(());
+    };
+    let entries: Vec<&str> = missing
+        .iter()
+        .take(CITATIONS_LISTED)
+        .map(|(_, e)| e.as_str())
+        .collect();
+    let detail = json!({"entries": entries, "count": missing.len()});
+    Err(fail("clause_missing", &format!("specs.{i}"), detail))
 }
 fn read_first_ok(e: &str) -> bool {
     let Some((path, range)) = e.rsplit_once(':') else {
@@ -1544,8 +1482,10 @@ fn write(
     let mut answer = json!({"unit": key, "outcome": applied.outcome, "state": back["state"],
         "amended_at": back["amended_at"]});
     if op == "amend" {
-        // True when the class needs a page review and none accepted names the digest read back (R17).
+        // True when the unit needs a page review (a contract or effect without a repository) and none
+        // accepted names the digest read back (R17).
         let outdated = (back["class"] == "contract" || back["class"] == "effect")
+            && back["repository"].as_str().is_none_or(str::is_empty)
             && !accepted_page(s, store, key, &render::page_digest(key, &back))?;
         answer["page_review_outdated"] = json!(outdated);
     }
@@ -1578,15 +1518,17 @@ fn ready(
             let detail = json!({"digest": digest, "stored": stored});
             return Err(fail("page_digest_differs", "unit", detail));
         }
-        design_reviewed(s, store, &u)?;
+        design_reviewed(s, store, &u, true)?;
+        // Only a unit without a repository, whose page is the whole change, needs a page review (R21).
         if (u["class"] == "contract" || u["class"] == "effect")
+            && u["repository"].as_str().is_none_or(str::is_empty)
             && !accepted_page(s, store, key, &digest)?
         {
             return Err(fail("page_not_reviewed", "unit", json!({"digest": digest})));
         }
         // The routing map's tests, before the acceptance checks run on the base (`specs/ap/routing.md` R7).
         super::routing::check_unit(s, store, &u)?;
-        (base, checks) = on_base(s, store, key, &u)?;
+        (base, checks) = on_base(s, store, &u)?;
     }
     let action = ready_action(key, &u, digest)?;
     let call = work::Call {
@@ -1627,7 +1569,7 @@ pub(super) fn program_first(
     (actor, rid): (&Actor, String),
     (key, u, revision): (&str, &Value, String),
 ) -> Result<(), Failure> {
-    design_reviewed(s, store, u)?;
+    design_reviewed(s, store, u, false)?;
     super::routing::check_unit(s, store, u)?;
     let action = ready_action(key, u, render::page_digest(key, u))?;
     let call = work::Call {
@@ -1668,7 +1610,7 @@ pub(super) fn program_first(
     }
 }
 /// The submission criteria of the store's `ready_unit` (`ontology/work.schema.json`), in its order.
-const READY_CRITERIA: [&str; 12] = [
+const READY_CRITERIA: [&str; 11] = [
     "unit_not_draft",
     "write_set_missing",
     "acceptance_missing",
@@ -1677,15 +1619,21 @@ const READY_CRITERIA: [&str; 12] = [
     "intent_not_open_for_units",
     "intent_differs",
     "intent_parameter_required",
-    "plan_not_reviewed",
     "page_digest_differs",
     "page_not_reviewed",
     "deferred",
 ];
 /// A draft unit of the lane `objective`: its `specs` hold a string (`specs_missing`), its intent, when it exists in
 /// the store, names a design record (`design_missing`), and the record's bytes as read now have the digest the
-/// intent's last accepting plan review marked, else `design_not_reviewed` (R53).
-fn design_reviewed(s: &mut impl System, store: Option<&str>, u: &Value) -> Result<(), Failure> {
+/// intent's last accepting plan review marked, else `design_not_reviewed` (R53). With `fetch_first` (`ready`), a
+/// record named by a repository path is read after a fetch of that repository's clone, so that `origin/main` is
+/// the remote's; a fetch that fails leaves the clone as it was and the record is read from it.
+fn design_reviewed(
+    s: &mut impl System,
+    store: Option<&str>,
+    u: &Value,
+    fetch_first: bool,
+) -> Result<(), Failure> {
     if u["lane"] != "objective" {
         return Ok(());
     }
@@ -1705,6 +1653,13 @@ fn design_reviewed(s: &mut impl System, store: Option<&str>, u: &Value) -> Resul
         _ => return Err(fail("design_missing", "unit", json!({"intent": intent}))),
     };
     let reviewed = read["plan_design"].as_str();
+    if fetch_first
+        && !path.starts_with('/')
+        && let Some((repo, _)) = path.split_once(':')
+        && let Ok(clone) = clone_of(s, repo)
+    {
+        drop(fetch(s, &clone));
+    }
     let now = design_record_in(s, path)
         .ok()
         .map(|r| crate::host::digest(r.as_bytes()));
@@ -2046,33 +2001,21 @@ pub fn base_copy(
     make(s)
 }
 /// The acceptance checks of `u` on the base, in a throwaway copy (R23 to R27): the base and the checks.
-/// Before the copy, the citations on the base (R46) and the cited requirements of R63, which only
-/// `ready` compares here: a look judges R46 itself and never compares them.
+/// Before the copy, the citations on the base (R46) and the clauses the unit cites (R63).
 fn on_base(
     s: &mut impl System,
     store: Option<&str>,
-    key: &str,
     u: &Value,
 ) -> Result<(Value, Vec<Value>), Failure> {
     let Some(repository) = u["repository"].as_str().filter(|r| !r.is_empty()) else {
         return checks_on_base(s, u, None, None);
     };
-    // The fetch, then the citations on the base (R46), the cited requirements (R63), then the copy
-    // and the checks.
+    // The fetch, then the citations on the base (R46), the cited clauses (R63), then the copy and
+    // the checks.
     let clone = clone_of(s, repository)?;
     let base = fetch(s, &clone)?;
     citations_judged(s, store, u, &clone, &base)?;
-    let changed = cited_changed(s, store, key, u, &clone, &base)?;
-    if let Some((i, _)) = changed.first() {
-        let listed = changed.iter().take(CITATIONS_LISTED);
-        let entries: Vec<&str> = listed.map(|(_, e)| e.as_str()).collect();
-        let detail = json!({"entries": entries, "count": changed.len()});
-        return Err(fail(
-            "cited_requirement_changed",
-            &format!("specs.{i}"),
-            detail,
-        ));
-    }
+    clauses_judged(s, u, &clone, &base)?;
     checks_on_base(s, u, Some(&clone), Some(&base))
 }
 /// The criteria of the store's `ready_unit` on the page itself, in the store's order, judged from the

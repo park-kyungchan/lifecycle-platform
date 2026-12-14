@@ -55,7 +55,7 @@ const BWRAP: &str = "/usr/bin/bwrap";
 /// The epoch second of `2026-11-18T00:00:00Z`, the fake store's clock at 0.
 const EPOCH: u64 = 1_794_960_000;
 /// The submission criteria of `ready_unit` in the store's order (`ontology/work.schema.json`).
-const READY_CRITERIA: [&str; 12] = [
+const READY_CRITERIA: [&str; 11] = [
     "unit_not_draft",
     "write_set_missing",
     "acceptance_missing",
@@ -64,7 +64,6 @@ const READY_CRITERIA: [&str; 12] = [
     "intent_not_open_for_units",
     "intent_differs",
     "intent_parameter_required",
-    "plan_not_reviewed",
     "page_digest_differs",
     "page_not_reviewed",
     "deferred",
@@ -597,8 +596,10 @@ impl F {
                 && r["verdict"] == "accept"
                 && p.get("page_digest").is_some_and(|d| &r["head"] == d)
         });
+        // Version 40: only a unit without a repository needs the page review.
         let class = &u["class"];
-        if (class == "contract" || class == "effect") && !reviewed {
+        let repository = u["repository"].as_str().is_some_and(|r| !r.is_empty());
+        if (class == "contract" || class == "effect") && !repository && !reviewed {
             failed.push("page_not_reviewed");
         }
         failed.extend(self.ready_fails.iter().copied());
@@ -4375,24 +4376,24 @@ fn r28_program_first_the_store_s_criteria_of_ready_unit_refuse_a_look_but_page_n
         (&json!("lead"), &json!("lead"))
     );
     // Another criterion fails: the first in the store's order, every failed code but `page_not_reviewed`.
-    f.ready_fails = vec!["plan_not_reviewed"];
+    f.ready_fails = vec!["deferred"];
     let e = refused_first(&mut f, "u1");
     assert_eq!(
         e,
         (
-            "plan_not_reviewed".into(),
+            "deferred".into(),
             "unit".into(),
-            json!({"failed": ["plan_not_reviewed"]})
+            json!({"failed": ["deferred"]})
         )
     );
-    f.ready_fails = vec!["intent_not_open_for_units", "plan_not_reviewed"];
+    f.ready_fails = vec!["intent_not_open_for_units", "deferred"];
     let e = refused_first(&mut f, "u1");
     assert_eq!(
         e,
         (
             "intent_not_open_for_units".into(),
             "unit".into(),
-            json!({"failed": ["intent_not_open_for_units", "plan_not_reviewed"]})
+            json!({"failed": ["intent_not_open_for_units", "deferred"]})
         )
     );
     // `ap unit ready` refuses the same criterion first.
@@ -4484,7 +4485,7 @@ fn r31_program_first_the_look_of_ap_unit_write_runs_what_it_ran_but_status_129()
     // A draft page without specs, of an intent without a design: the look under `dispatch` is made.
     f.modify("unit", "u1", json!({"specs": []}));
     f.modify("intent", "widgets", json!({"design": null}));
-    f.ready_fails = vec!["plan_not_reviewed"];
+    f.ready_fails = vec!["deferred"];
     let n = NEXT.fetch_add(1, Ordering::SeqCst);
     let r = json!({"request_id": format!("wr{n}"), "agent": "ap-write", "session": "p-u1", "unit": "u1"});
     let (v, _) = execute_as(&mut f, Some(STORE), &r, "dispatch").unwrap();

@@ -976,7 +976,7 @@ names the unit, or names the given intent.
 | --- | --- | --- | --- |
 | `add_unit` | `unit`, `lane`, `class`, `objective`; optional every other page property | a `draft` unit, `rounds` 0, `writers` empty, `added_at` and `amended_at` | lane `objective`: `intent_required`; `intent_not_open_for_units` (the intent is not `confirmed` or `assumed`). Lane `small`: `origin_required`; `origin_not_current`; `small_must_be_plain`; `small_needs_one_repository_and_a_write_set` (no or an empty `repository`, no or an empty `write_set`); `request_has_a_live_unit` (another unit of this origin is not `merged`, `done` or `dropped`). Both: `objective_empty`; `depends_on_itself`; a key used before: `revision_conflict` from the engine |
 | `amend_unit` | `unit`; optional every page property but `lane`, `intent` and `origin` | given members replace their values; `state` `draft`, `amended_at` | `unit_not_amendable` (not `draft`, `ready` or `stopped`); `objective_empty` (given and empty); `small_must_be_plain` (lane `small` and another class given); `depends_on_itself`; a member `lane`, `intent` or `origin`: `invalid_parameter` from the engine |
-| `ready_unit` | `unit`; optional `intent` | `draft` becomes `ready`, `ready_at` | `unit_not_draft`; `write_set_missing` (absent or empty); `acceptance_missing` (absent or empty); `tiers_missing` (no `implementer` or no `verifier`); `dependency_dropped`; `intent_not_open_for_units`; `intent_differs`; `intent_parameter_required`; `plan_not_reviewed` (lane `objective`: no review of kind `plan` of the intent is `closed` with verdict `accept`); `page_not_reviewed` (class `contract` or `effect`: no review of kind `page` of the unit is `closed` with verdict `accept` and STARTED later than `amended_at`) |
+| `ready_unit` | `unit`; optional `intent` | `draft` becomes `ready`, `ready_at` | `unit_not_draft`; `write_set_missing` (absent or empty); `acceptance_missing` (absent or empty); `tiers_missing` (no `implementer` or no `verifier`); `dependency_dropped`; `intent_not_open_for_units`; `intent_differs`; `intent_parameter_required`; `page_digest_differs`; `page_not_reviewed` (version 40: class `contract` or `effect` and no `repository`: no review of kind `page` of the unit is `closed` with verdict `accept` whose `head` is the stored `page_digest`); `deferred`. Version 40 removed `plan_not_reviewed` |
 | `start_unit` | `unit`; optional `intent` | `ready` becomes `running`, `started_at` | `unit_not_ready`; `intent_differs`; `intent_parameter_required`; `intent_not_open_for_units`; `dependency_not_merged` (a unit of `depends_on` is not `merged` or `done`); `held`; `intent_not_confirmed` (class `contract` or `effect` and the intent is not `confirmed`) |
 | `record_head` | `unit`, `head`, `writers`; optional `pull_request`, `rounds`, `delivered_lines` | sets them; `writers` is the whole new list | `unit_not_running` (not `running` or `stopped`) |
 | `stop_unit` | `unit`, `cause`; optional `detail` | `running` becomes `stopped`: `stop_cause`, `stop_detail`, `ended_at` | `unit_not_running`; `cause_empty` |
@@ -2839,6 +2839,40 @@ existing object's values, and `39 40` exits 2 (`unknown_pair`).
 `dispatch` creates a host it does not find with the parameters' declaration and readings, a strictly older
 `observed_at` is refused `older_reading`, and a changed `machine` is refused `declaration_changed`. The last line of
 standard output of the rehearsal is `v39 ont-sql rehearsal: ok`.
+
+## Version 40: ready without looks of a change that will exist as a diff
+Version 39 remains pinned at
+`b832a04446881d1d4dee8ed6731e5126ae9bd964:ontology/work.schema.json`,
+sha256 `338b471eceaf1231968adf2af48724ac5eec0f6fa475920d0382d236267cc10d`.
+Version 40 changes only the submission criteria of `ready_unit`. Why: a unit with a repository is reviewed once, on
+its diff, by the packet review that `accept_unit` asks (`head_not_reviewed`), and a look at its page before the change
+exists repeated that review on a description (the user's acceptance of the schema change, 2026-12-14). Every value type,
+link type, view, source, function, object type, every other action type and every grant reads as on version 39 in
+canonical JSON; only `version` (`40`) and the two criteria below differ.
+
+1. **`plan_not_reviewed` is removed.** No plan review is asked of a unit to be made ready. `plan_digest` and
+   `plan_reviewed` stay stored and `mark_plan_reviewed` still writes them; the design record's review
+   (`design_not_reviewed`, judged by `ap`, `specs/ap/unit.md` R53) is unchanged.
+2. **`page_not_reviewed` is narrowed** to a unit without a repository: its `all` gains `{"none": [{"present":
+   "$unit.repository"}]}` after `exists`. A unit without a repository has no diff and no packet review and ends by
+   `complete_unit`, so its page is the whole change and keeps its look; a unit with a repository is no longer refused
+   for want of one. Its code, message, place and the rest of its condition are as on version 39.
+
+### What the store does not check
+- That a unit with a repository is reviewed: `accept_unit`'s `head_not_reviewed` asks a closed accepting packet review
+  of the head before a merge, as before.
+
+### The migration and the rehearsal
+Migration: none (`ont schema plan` from version 39 is non-breaking: a criterion removed and one narrowed touch no
+head). `ontology/migrate` knows version 40 with an empty step (`HIGHEST = 40`, `40: empty_step`), so delivery migrating
+from 39 to 40 answers ok with zero carried rows, changes no existing object's values, and `40 41` exits 2
+(`unknown_pair`). The old binary with the new schema still refuses a contract unit without a page review by its own
+check (stricter); the new binary with the old schema is refused by the store (stricter): no window of the delivery admits
+more than the end state.
+`ontology/rehearsal.sh` installs `work@40` and holds, against the real engine: a contract unit of an intent with no
+plan review, with a repository and no page review, is made ready; a contract unit without a repository and no page
+review is refused `page_not_reviewed`. The last line of standard output of the rehearsal is `v40 ont-sql rehearsal: ok`.
+
 
 
 ## Domain corpus
