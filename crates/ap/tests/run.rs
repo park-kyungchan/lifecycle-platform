@@ -13406,7 +13406,10 @@ fn pc_r83_a_lost_launch_on_the_pc_keeps_its_stream_and_error_text_beside_the_rec
         // The record on disk says the same.
         let on_disk: Value =
             serde_json::from_str(&std::fs::read_to_string(f.p("x.md.run.json")).unwrap()).unwrap();
-        assert_eq!(on_disk["attempts"][0]["evidence"], v["attempts"][0]["evidence"]);
+        assert_eq!(
+            on_disk["attempts"][0]["evidence"],
+            v["attempts"][0]["evidence"]
+        );
         match case {
             "lost" => {
                 assert_eq!(kept, "{\"type\":\"system\",\"subtype\":\"init\"}\n");
