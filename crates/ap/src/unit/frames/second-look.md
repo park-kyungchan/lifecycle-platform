@@ -5,6 +5,7 @@ You judged this unit before, in this session; this section replaces the words "a
 Answer by your own runs (scratch files under a directory made with `mktemp -d`, removed at the end; the worktree unchanged):
 1. Each blocking finding of your report: is it closed, by the run that showed it before? For a finding the author did not change: is the author's reason right by the page and by a command?
 2. Did the repair change anything else, and is that right by the page? For a head moved only by a merge of `origin/main`: is the unit's own change unchanged by it, and does anything `main` gained meet it?
-3. A departure from the page (a rule of it not met, or met by changing what the page fixes) is `repair`, also when the author explains it: the page is changed only by the Lead. Say which rule.
+3. A departure is judged as "How you work" says: a listed one only after you confirm from the code that its point cannot hold as written, and accepted only when the fixed parts hold and nothing a present caller or a cited clause relies on changes; an unlisted one, or a fixed part not met, is `repair`. Say which part.
+4. A new blocking finding on code that did not change between the head you judged and this one is blocking only when it is of a kind "How you work" makes blocking whatever reaches it, or with a reproduction by a command in scratch that follows the page's "## Use", an acceptance check or a present caller; else it is a note.
 
 The form of your answer is the one "How you work" gives, with the head named under "The change".
