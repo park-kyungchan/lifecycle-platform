@@ -15,6 +15,7 @@ import tempfile
 import unittest
 from importlib import machinery, util
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 CLAUDE_BIN = ROOT / "scripts" / "ap-batch-claude"
@@ -50,10 +51,62 @@ def run_cmd(cmd: list[str], env: dict[str, str] | None = None) -> tuple[int, dic
     return proc.returncode, data
 
 
+def claude_grant_row(
+    left: str = "60.00",
+    grant: str = "100",
+    updated_at: str = "2026-12-08T11:00:00Z",
+    **over: object,
+) -> dict:
+    """A claude-max-api-monthly credit_pool row as scripts/ap-credit-feed writes it; `over` replaces fields
+    (a value None drops the field)."""
+    row: dict = {
+        "provider": "anthropic-claude-max",
+        "pool_kind": "monthly_credit",
+        "priority": 2,
+        "remaining_pct": 60,
+        "remaining_units": f"USD-{left} of {grant}",
+        "notes": f"source: ledger {updated_at} spent USD 40.0000 of {grant} (ledger /x/claude-ledger.jsonl)",
+        "updated_at": updated_at,
+    }
+    row.update(over)
+    return {k: v for k, v in row.items() if v is not None}
+
+
+def write_fake_ont_script(bin_dir: Path, pools: dict, calls: Path | None = None) -> Path:
+    """A fake `ont` on bin_dir answering `ont get` of a credit_pool from `pools` (a missing key: refused);
+    each call appends one line to `calls` when given."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    pools_file = bin_dir / "ont-pools.json"
+    pools_file.write_text(json.dumps(pools), encoding="utf-8")
+    log_stmt = ""
+    if calls is not None:
+        log_stmt = f"open({str(calls)!r}, 'a', encoding='utf-8').write(' '.join(sys.argv[1:]) + '\\n')\n"
+    script = (
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        f"{log_stmt}"
+        f"pools = json.load(open({str(pools_file)!r}, encoding='utf-8'))\n"
+        "req = json.loads(sys.stdin.read() or '{}')\n"
+        "row = pools.get(((req.get('id') or {}).get('native_key')))\n"
+        "if row is None:\n"
+        "    print(json.dumps({'status': 'refused', 'code': 'unavailable'}))\n"
+        "    sys.exit(2)\n"
+        "fields = {k: {'kind': 'value', 'value': v} for k, v in row.items()}\n"
+        "print(json.dumps({'status': 'ok', 'result': {'objects': [{'head': 'r1', "
+        "'observations': [{'revision': 'r1', 'fields': fields}]}]}}))\n"
+    )
+    ont_path = bin_dir / "ont"
+    ont_path.write_text(script, encoding="utf-8")
+    ont_path.chmod(0o755)
+    return ont_path
+
+
 class TestClaudeBatchRunner(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.base = Path(self.tmp.name)
+        self.bin_dir = self.base / "bin"
+        write_fake_ont_script(self.bin_dir, {"claude-max-api-monthly": claude_grant_row()})
         self.policy = self.base / "policy.json"
         self.ledger = self.base / "ledger.jsonl"
         self.key_file = self.base / "anthropic-key"
@@ -84,6 +137,7 @@ class TestClaudeBatchRunner(unittest.TestCase):
             "AP_CLAUDE_BATCH_LEDGER": str(self.ledger),
             "AP_CLAUDE_KEY_FILE": str(self.key_file),
             "AP_BATCH_NOW": "2026-12-08T12:00:00Z",
+            "PATH": f"{self.bin_dir}:{os.environ.get('PATH', '')}",
         }
 
     def tearDown(self) -> None:
@@ -177,6 +231,9 @@ class TestClaudeBatchRunner(unittest.TestCase):
         self.assertEqual(out["code"], "budget_exceeded")
 
         # On soak day (Dec 27), the same request fits under $90 soak stop!
+        write_fake_ont_script(
+            self.bin_dir, {"claude-max-api-monthly": claude_grant_row(updated_at="2026-12-27T11:00:00Z")}
+        )
         soak_env = dict(self.env, AP_BATCH_NOW="2026-12-27T12:00:00Z")
         rc, out = run_cmd(
             [str(CLAUDE_BIN), "submit", "--job", "evals", "--requests", str(req), "--dry-run"],
@@ -240,6 +297,293 @@ class TestClaudeBatchRunner(unittest.TestCase):
         self.assertEqual(out["day_cap_usd"], 7.0)
         rc, out = run_cmd([str(CLAUDE_BIN), "describe"], env=dict(self.env, AP_POLICY_FILE=str(self.base / "none")))
         self.assertEqual((rc, out["code"]), (2, "policy_not_found"))
+
+
+class TestClaudeGrantPreflight(unittest.TestCase):
+    NOW = "2026-12-08T12:00:00Z"
+    READ = "2026-12-08T11:00:00Z"
+    NOTE = "NOTE-SENTINEL-TEXT"
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.bin_dir = self.base / "bin"
+        self.calls = self.base / "ont-calls.log"
+        self.policy = self.base / "policy.json"
+        self.ledger = self.base / "api" / "claude-ledger.jsonl"
+        self.key_file = self.base / "anthropic-key"
+        self.key_file.write_text("placeholder-key\n", encoding="ascii")
+        os.chmod(self.key_file, 0o600)
+        self.policy.write_text(
+            json.dumps(
+                {
+                    "api": {
+                        "key_file": str(self.key_file),
+                        "stops_usd": {"standard": 75, "soak": 90},
+                        "day_cap_usd": 25,
+                        "jobs": {"evals": {"cap_usd": 25, "models": ["claude-haiku-5-5"], "max_tokens": 8000}},
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.params = {"model": "claude-haiku-5-5", "max_tokens": 1000, "messages": [{"role": "user", "content": "Hi"}]}
+        self.req = self.base / "req.jsonl"
+        self.req.write_text(json.dumps({"custom_id": "c1", "params": self.params}) + "\n", encoding="utf-8")
+        self.estimate = load_claude().estimate_request_worst_case_usd(self.params)
+        self.set_row(self.row())
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def row(self, **over: object) -> dict:
+        notes = f"source: ledger {self.READ} spent USD 90.0000 of 100 {self.NOTE}"
+        kwargs: dict = {"left": "10.00", "updated_at": self.READ, "notes": notes}
+        kwargs.update(over)
+        return claude_grant_row(**kwargs)
+
+    def set_row(self, row: dict | None) -> None:
+        write_fake_ont_script(self.bin_dir, {} if row is None else {"claude-max-api-monthly": row}, calls=self.calls)
+
+    def env(self, path: Path | None = None) -> dict[str, str]:
+        return {
+            "PATH": str(path or self.bin_dir),
+            "AP_POLICY_FILE": str(self.policy),
+            "AP_CLAUDE_BATCH_LEDGER": str(self.ledger),
+            "AP_CLAUDE_KEY_FILE": str(self.key_file),
+            "AP_BATCH_NOW": self.NOW,
+        }
+
+    def submit(self, *extra: str, path: Path | None = None) -> tuple[int, dict, str]:
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", str(CLAUDE_BIN), "submit", "--job", "evals", "--requests", str(self.req), *extra],
+            capture_output=True,
+            text=True,
+            env=self.env(path),
+            check=False,
+        )
+        out = json.loads(proc.stdout.strip().splitlines()[-1]) if proc.stdout.strip() else {}
+        return proc.returncode, out, proc.stdout + proc.stderr
+
+    def write_ledger(self, rows: list[dict]) -> None:
+        self.ledger.parent.mkdir(parents=True, exist_ok=True)
+        self.ledger.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+    def ledger_rows(self) -> list[dict]:
+        if not self.ledger.exists():
+            return []
+        return [json.loads(line) for line in self.ledger.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def args(self, dry_run: bool) -> argparse.Namespace:
+        return argparse.Namespace(
+            job="evals", requests=str(self.req), queue="auto", cache_system=False, out="", dry_run=dry_run
+        )
+
+    def run_in_process(self, mod, dry_run: bool) -> tuple[object, dict]:
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, self.env()), contextlib.redirect_stdout(buf):
+            try:
+                mod.cmd_submit(self.args(dry_run))
+            except SystemExit as exc:
+                code: object = exc.code
+            else:
+                code = None
+        text = buf.getvalue().strip()
+        return code, (json.loads(text.splitlines()[-1]) if text else {})
+
+    # spec: specs/ap/batch-runners.md#R12
+    def test_each_refusal_code_offline_dry_and_live(self) -> None:
+        cases = [
+            ("grant_unknown", None),
+            ("grant_unknown", self.row(remaining_pct=-1, remaining_units="unknown", notes=f"unknown: grant_absent {self.NOTE}")),
+            ("grant_unknown", self.row(remaining_pct="60")),
+            ("grant_unknown", self.row(remaining_pct=True)),
+            ("grant_unknown", self.row(notes=f"source: billing_export {self.NOTE}")),
+            ("grant_unknown", self.row(updated_at=None)),
+            ("grant_unknown", self.row(updated_at="yesterday")),
+            ("grant_unknown", self.row(updated_at="2026-12-07T11:59:59Z")),
+            ("grant_unknown", self.row(remaining_units="KRW-10 of 100")),
+            ("grant_unknown", self.row(remaining_units="USD-10.00")),
+            ("grant_unknown", self.row(expires_at="soon")),
+            ("grant_expired", self.row(expires_at=self.NOW)),
+            ("grant_expired", self.row(expires_at="2026-12-01T00:00:00Z")),
+            ("grant_exhausted", self.row(left="0.00")),
+            ("grant_exhausted", self.row(left=f"{self.estimate / 2:.6f}")),
+        ]
+        # The key file is unreadable by the runner's own rule: a refusal must come before any key read.
+        os.chmod(self.key_file, 0o644)
+        for expected, row in cases:
+            self.set_row(row)
+            for extra in (["--dry-run"], []):
+                self.calls.unlink(missing_ok=True)
+                rc, out, text = self.submit(*extra)
+                self.assertEqual((rc, out.get("code")), (2, expected), (row, extra, out))
+                self.assertNotIn(self.NOTE, text)
+                self.assertEqual(self.calls.read_text(encoding="utf-8"), "get\n")
+                self.assertFalse(self.ledger.exists(), (row, extra))
+
+        # No ont on PATH at all: grant_unknown, offline.
+        empty = self.base / "empty-bin"
+        empty.mkdir()
+        for extra in (["--dry-run"], []):
+            rc, out, _ = self.submit(*extra, path=empty)
+            self.assertEqual((rc, out["code"]), (2, "grant_unknown"))
+            self.assertFalse(self.ledger.exists())
+
+        # A row read exactly 24 h ago and expiring later is admitted; the dry run reports what is left.
+        self.set_row(self.row(updated_at="2026-12-07T12:00:00Z", expires_at="2026-12-31T00:00:00Z"))
+        rc, out, _ = self.submit("--dry-run")
+        self.assertEqual(rc, 0, out)
+        self.assertAlmostEqual(out["grant_left_usd"], 10.0 - self.estimate, places=4)
+        self.assertFalse(self.ledger.exists())
+
+        # The R4 path refusal and the stops stay before any ont call.
+        self.set_row(None)
+        self.calls.unlink(missing_ok=True)
+        edu = self.base / "edu-x"
+        edu.mkdir()
+        (edu / "req.jsonl").write_text(self.req.read_text(encoding="utf-8"), encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", str(CLAUDE_BIN), "submit", "--job", "evals", "--requests", str(edu / "req.jsonl"), "--dry-run"],
+            capture_output=True, text=True, env=self.env(), check=False,
+        )
+        self.assertEqual((proc.returncode, json.loads(proc.stdout)["code"]), (2, "academy_path"))
+        self.write_ledger([{"batch_id": "b0", "job": "drift", "started_at": "2026-12-02T00:00:00Z", "settled_usd": 74.9999}])
+        rc, out, _ = self.submit("--dry-run")
+        self.assertEqual((rc, out["code"]), (2, "budget_exceeded"))
+        self.assertFalse(self.calls.exists())
+
+    # spec: specs/ap/batch-runners.md#R12
+    def test_subtracts_unsettled_started_at_or_after_the_read_only(self) -> None:
+        rows = [
+            {"batch_id": "b-before", "job": "drift", "started_at": "2026-12-08T10:59:59Z", "reserved_usd": 5.0},
+            {"reservation_id": "rsv-b", "job": "drift", "started_at": "2026-12-08T11:10:00Z", "reserved_usd": 2.0},
+            {"batch_id": "b-after", "reservation_id": "rsv-b", "job": "drift", "started_at": "2026-12-08T11:10:00Z", "reserved_usd": 2.0},
+            {"batch_id": "b-settled", "job": "drift", "started_at": "2026-12-08T11:20:00Z", "reserved_usd": 3.0},
+            {"batch_id": "b-settled", "settled_at": "2026-12-08T11:50:00Z", "settled_usd": 1.0},
+            {"reservation_id": "rsv-at-read", "job": "drift", "started_at": self.READ, "reserved_usd": 1.0},
+            {"reservation_id": "rsv-released", "job": "drift", "started_at": "2026-12-08T11:30:00Z", "reserved_usd": 4.0},
+            {"reservation_id": "rsv-released", "released_at": "2026-12-08T11:31:00Z"},
+            {"reservation_id": "rsv-old", "job": "drift", "started_at": "2026-12-08T10:00:00Z", "reserved_usd": 7.0},
+        ]
+        mod = load_claude()
+        read_at = mod.parse_utc_time(self.READ)
+        self.assertAlmostEqual(mod.unsettled_usd_since(rows, read_at), 3.0)
+        self.write_ledger(rows)
+        rc, out, _ = self.submit("--dry-run")
+        self.assertEqual(rc, 0, out)
+        self.assertAlmostEqual(out["grant_left_usd"], 10.0 - 3.0 - self.estimate, places=4)
+        self.assertEqual(len(self.ledger_rows()), len(rows))
+
+        over = 10.0 - 3.0 - self.estimate + 0.001
+        self.write_ledger(rows + [{"reservation_id": "rsv-new", "job": "drift", "started_at": "2026-12-08T11:40:00Z", "reserved_usd": over}])
+        rc, out, _ = self.submit("--dry-run")
+        self.assertEqual((rc, out["code"]), (2, "grant_exhausted"))
+        rc, out, _ = self.submit()
+        self.assertEqual((rc, out["code"]), (2, "grant_exhausted"))
+        self.assertEqual(len(self.ledger_rows()), len(rows) + 1)
+
+        self.write_ledger(rows + [{"reservation_id": "rsv-new", "job": "drift", "started_at": "2026-12-08T10:40:00Z", "reserved_usd": over}])
+        rc, out, _ = self.submit("--dry-run")
+        self.assertEqual(rc, 0, out)
+
+    # spec: specs/ap/batch-runners.md#R12
+    def test_reservation_before_the_post_and_release_on_failure(self) -> None:
+        mod = load_claude()
+        seen: list[list[dict]] = []
+
+        def ok_post(method, url, key, body=None, timeout=60):
+            self.assertEqual(method, "POST")
+            seen.append(self.ledger_rows())
+            return 200, json.dumps({"id": "msgbatch_t1", "processing_status": "in_progress"}).encode("utf-8")
+
+        with mock.patch.object(mod, "api_request", side_effect=ok_post):
+            code, out = self.run_in_process(mod, dry_run=False)
+        self.assertIn(code, (0, None))
+        self.assertEqual(out["batch_id"], "msgbatch_t1")
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(len(seen[0]), 1)
+        rsv = seen[0][0]
+        self.assertEqual(
+            set(rsv), {"reservation_id", "job", "queue", "started_at", "requests", "reserved_usd", "requests_sha256"}
+        )
+        self.assertRegex(rsv["reservation_id"], r"^rsv-[0-9a-f]+$")
+        self.assertEqual(rsv["started_at"], self.NOW)
+        rows = self.ledger_rows()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0], rsv)
+        self.assertEqual(rows[1]["batch_id"], "msgbatch_t1")
+        self.assertEqual(rows[1]["reservation_id"], rsv["reservation_id"])
+        for field in ("job", "queue", "started_at", "requests", "reserved_usd", "requests_sha256", "processing_status"):
+            self.assertIn(field, rows[1])
+        self.assertEqual(self.ledger.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.ledger.parent.stat().st_mode & 0o777, 0o700)
+        # The batch counts once in the stops and in the grant subtraction.
+        spend = mod.summarize_spend(rows, "2026-12", "2026-12-08")
+        self.assertAlmostEqual(spend["month_total_usd"], round(self.estimate, 4), places=4)
+        self.assertAlmostEqual(mod.unsettled_usd_since(rows, mod.parse_utc_time(self.READ)), rsv["reserved_usd"])
+
+        # A refused POST (SystemExit) and an error each release their reservation and re-raise.
+        def refused_post(method, url, key, body=None, timeout=60):
+            seen.append(self.ledger_rows())
+            mod.fail("api_http_error", "HTTP 500", exit_code=3)
+
+        with mock.patch.object(mod, "api_request", side_effect=refused_post):
+            code, out = self.run_in_process(mod, dry_run=False)
+        self.assertEqual((code, out["code"]), (3, "api_http_error"))
+        self.assertEqual(len(seen[-1]), 3)
+        with mock.patch.object(mod, "api_request", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                self.run_in_process(mod, dry_run=False)
+        # A key read refusal after the reservation releases it too; nothing is posted.
+        os.chmod(self.key_file, 0o644)
+        post = mock.Mock()
+        with mock.patch.object(mod, "api_request", post):
+            code, out = self.run_in_process(mod, dry_run=False)
+        self.assertEqual((code, out["code"]), (2, "key_group_or_other_access"))
+        post.assert_not_called()
+
+        rows = self.ledger_rows()
+        self.assertEqual(len(rows), 2 + 3 * 2)
+        for rsv_row, release in zip(rows[2::2], rows[3::2]):
+            self.assertNotIn("batch_id", rsv_row)
+            self.assertEqual(set(release), {"reservation_id", "released_at"})
+            self.assertEqual(release["reservation_id"], rsv_row["reservation_id"])
+        self.assertEqual(len({r["reservation_id"] for r in rows}), 4)
+        # Released reservations count nowhere; the stops and the grant see only the posted batch.
+        self.assertEqual(mod.summarize_spend(rows, "2026-12", "2026-12-08"), spend)
+        self.assertAlmostEqual(mod.unsettled_usd_since(rows, mod.parse_utc_time(self.READ)), rsv["reserved_usd"])
+
+    # spec: specs/ap/batch-runners.md#R12
+    def test_refusal_posts_nothing(self) -> None:
+        mod = load_claude()
+        post = mock.Mock(side_effect=AssertionError("posted"))
+        key = mock.Mock(side_effect=AssertionError("key read"))
+        cases = [
+            ("grant_unknown", self.row(notes="manual")),
+            ("grant_expired", self.row(expires_at="2026-12-08T11:59:59Z")),
+            ("grant_exhausted", self.row(left="0.00")),
+        ]
+        with mock.patch.object(mod, "api_request", post), mock.patch.object(mod, "read_key_file", key):
+            for expected, row in cases:
+                self.set_row(row)
+                for dry_run in (True, False):
+                    code, out = self.run_in_process(mod, dry_run)
+                    self.assertEqual((code, out["code"]), (2, expected))
+                    self.assertFalse(self.ledger.exists())
+
+            # The locked recheck: an open reservation the unlocked read missed refuses the job, appending nothing.
+            self.set_row(self.row())
+            self.write_ledger(
+                [{"reservation_id": "rsv-other", "job": "drift", "started_at": "2026-12-08T11:59:00Z", "reserved_usd": 10.0}]
+            )
+            before = self.ledger.read_bytes()
+            with mock.patch.object(mod, "load_ledger", return_value=[]):
+                code, out = self.run_in_process(mod, dry_run=False)
+            self.assertEqual((code, out["code"]), (2, "grant_exhausted"))
+            self.assertEqual(self.ledger.read_bytes(), before)
+        post.assert_not_called()
+        key.assert_not_called()
 
 
 class TestVertexBatchRunner(unittest.TestCase):
@@ -1279,6 +1623,7 @@ class TestBatchInputScan(unittest.TestCase):
                 "updated_at": "2026-12-13T11:00:00Z",
                 "expires_at": "2027-03-09T00:00:00Z",
             },
+            "claude-max-api-monthly": claude_grant_row(updated_at="2026-12-13T11:00:00Z"),
         }
         pools_file = self.base / "ont-pools.json"
         pools_file.write_text(json.dumps(pools), encoding="utf-8")
@@ -1310,7 +1655,7 @@ class TestBatchInputScan(unittest.TestCase):
 
     def _claude_env(self) -> dict[str, str]:
         return {
-            "PATH": str(self.empty_bin),
+            "PATH": str(self.bin_dir),
             "AP_POLICY_FILE": str(self.policy),
             "AP_CLAUDE_BATCH_LEDGER": str(self.claude_ledger),
             "AP_CLAUDE_KEY_FILE": str(self.key_file),
