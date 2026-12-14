@@ -11155,6 +11155,12 @@ case $1 in
       *ap-stage-fetch*)
         [ ! -e "$st/fetch-fail" ] || exit 1
         run | tee "$st/out.$n" ;;
+      # The fetch of an author's patch (R84): with `patch-fail` it fails, with `patch-text` it
+      # answers that file as the patch.
+      *ap-stage-patch*)
+        [ ! -e "$st/patch-fail" ] || exit 1
+        if [ -e "$st/patch-text" ]; then run > /dev/null; printf 'patch %s\n' "$(wc -c < "$st/patch-text")"; cat "$st/patch-text"; exit 0; fi
+        run | tee "$st/out.$n" ;;
       *)
         [ ! -e "$st/launch-fail" ] || exit 255
         if [ -e "$st/launch-lost" ]; then echo '{"type":"system","subtype":"init"}'; echo 'connection to pc-1 lost' >&2; exit 255; fi
@@ -11256,6 +11262,20 @@ case $(cat "$here/mode" 2>/dev/null) in
     for _ in $(seq 1 90); do grep -q example-access-refreshed "$src" && break; sleep 0.5; done
     stat -c %i "$src" > "$here/signin.inode.2"; cat "$src" > "$here/signin.copy"
     result 'Verdict: accept\nhead' ;;
+  # An author (R84): it changes a file, removes one and makes a binary one in the tree the view binds
+  # at its cwd; `author-big` also makes a file over the patch's bound, `author-moved` also writes an
+  # untracked file into this host's cwd, as if the worktree moved during the launch.
+  author | author-big | author-moved) init
+    w=(); m=$(cat @T@/ts/bwrap.count); mapfile -t w < @T@/ts/bwrap.$m
+    dir= tree=
+    for ((i = 1; i < ${#w[@]}; i++)); do [ "${w[i-1]}" = --chdir ] && dir=${w[i]}; done
+    for ((i = 2; i < ${#w[@]}; i++)); do [ "${w[i-2]}" = --bind ] && [ "${w[i]}" = "$dir" ] && tree=${w[i-1]}; done
+    printf 'changed\n' > "$tree/a.txt"; rm -f -- "$tree/b.txt"; printf 'new\0\1\2\377\n' > "$tree/c.bin"
+    case $(cat "$here/mode") in
+      author-big) head -c 9000000 /dev/urandom > "$tree/big.bin" ;;
+      author-moved) echo moved > "$dir/moved.txt" ;;
+    esac
+    result 'done' ;;
   *) init; result 'Verdict: accept\nhead' ;;
 esac
 "#;
@@ -11512,7 +11532,10 @@ impl Fake {
     }
     fn ts_launches(&self) -> Vec<(u32, String)> {
         let rest = |a: &String| {
-            !a.contains("ap-stage-probe") && !a.contains("ap-stage-fetch") && a.starts_with("ssh")
+            !a.contains("ap-stage-probe")
+                && !a.contains("ap-stage-fetch")
+                && !a.contains("ap-stage-patch")
+                && a.starts_with("ssh")
         };
         self.ts_calls()
             .into_iter()
@@ -12327,18 +12350,22 @@ fn pc_r78_every_other_request_with_host_is_refused_before_any_effect() {
     let mut f = Fake::new();
     f.pc();
     let mut cases = vec![];
+    // An implementer or a fixer of any runtime is admitted by R84 only under the conditions of a
+    // reviewer: one that is not plain is refused as a reviewer's is.
+    std::fs::write(f.p("small.md"), "x").unwrap();
     for role in ["implementer", "fixer"] {
-        cases.push((pc_stage(&f, role, "x.md"), "invalid_input@host"));
+        let mut r = pc_stage(&f, role, "x.md");
+        r["mcp_config"] = json!([f.p("small.md")]);
+        cases.push((r, "invalid_input@host"));
     }
-    // `agy` and `codex` are admitted as reviewer and writer only (R79): an implementer or a fixer
-    // of either, with `host`, is refused as Claude's is.
     for runtime in ["agy", "codex"] {
         for role in ["implementer", "fixer"] {
-            cases.push((f.pc_other(runtime, role, "x.md"), "invalid_input@host"));
+            let mut r = f.pc_other(runtime, role, "x.md");
+            r["limits"]["show"] = json!(["~/.config/gh"]);
+            cases.push((r, "invalid_input@host"));
         }
     }
     // A writer's `limits` name its scratch directory alone (R53), checked first.
-    std::fs::write(f.p("small.md"), "x").unwrap();
     for limits in [
         json!({"scratch": f.p("scratch"), "write": [f.p("cwd")]}),
         json!({"scratch": f.p("scratch"), "read_only": [f.p("small.md")]}),
@@ -16981,4 +17008,294 @@ fn pc_r77_held_lock_is_counted() {
         probe_out(&f)
     };
     assert!(probe.lines().any(|l| l == "stages 0"), "{probe}");
+}
+
+// ---- An author on the PC (specs/ap/run.md R84) -------------------------------------------------
+
+impl Fake {
+    /// An author on the PC: a Claude `role`, `host` pc, `limits` of a scratch directory.
+    fn pc_author(&self, role: &str, out: &str) -> Value {
+        let mut r = self.request(out);
+        r["role"] = json!(role);
+        r["host"] = json!("pc");
+        r["limits"] = json!({"scratch": self.p("scratch")});
+        r
+    }
+    /// `cwd` as Git shows it: `HEAD`, the index's entries and `git status --porcelain`.
+    fn cwd_state(&self) -> (String, String, String) {
+        let cwd = self.p("cwd");
+        (
+            git_in(&cwd, &["rev-parse", "HEAD"]),
+            git_in(&cwd, &["ls-files", "-s"]),
+            git_in(&cwd, &["status", "--porcelain"]),
+        )
+    }
+    /// The launches here (not through `tailscale`).
+    fn here_launches(&self) -> usize {
+        self.launches
+            .iter()
+            .filter(|l| !l.contains(&"tailscale".to_owned()))
+            .count()
+    }
+    /// What the key's repository on the PC holds that a patch could have written: its refs, its lock
+    /// files, and whether it has the object `id`.
+    fn pc_repo(&self, id: &str) -> (String, Vec<PathBuf>, bool) {
+        let repo = self.t.join("pcwork/repos").join(self.key());
+        let repo = repo.to_str().unwrap();
+        let refs = git_in(repo, &["for-each-ref", "--format=%(refname)"]);
+        let mut locks = vec![];
+        let mut dirs = vec![PathBuf::from(repo)];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if p.extension().is_some_and(|x| x == "lock") {
+                    locks.push(p);
+                }
+            }
+        }
+        let has = forks::forking(|| {
+            Command::new("git")
+                .args(["--git-dir", repo, "cat-file", "-e", id])
+                .output()
+        })
+        .unwrap()
+        .status
+        .success();
+        (refs, locks, has)
+    }
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
+fn pc_r84_an_author_on_the_pc_brings_back_one_patch_applied_to_cwd_uncommitted() {
+    for role in ["implementer", "fixer"] {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_mode("author");
+        let (head, index, status) = f.cwd_state();
+        assert_eq!(status, "");
+        let (v, code) = f.run(&f.pc_author(role, "x.md")).unwrap();
+        assert_eq!(code, 0, "{role} {v} {}", f.ts("stderr.3"));
+        assert_eq!(
+            (&v["host"], &v["host_reason"], &v["patch_reason"], &v["state"]),
+            (&json!("pc"), &Value::Null, &Value::Null, &json!("ok")),
+            "{role} {v}"
+        );
+        // One launch, on the PC, and no launch here.
+        assert_eq!(f.ts_launches().len(), 1, "{role}");
+        assert_eq!(f.here_launches(), 0, "{role}");
+        assert_eq!(f.ts_call("ap-stage-patch").len(), 1, "{role}");
+        // The change is in the tree, uncommitted: HEAD and the index as they were.
+        let (head2, index2, status2) = f.cwd_state();
+        assert_eq!((head2, index2), (head.clone(), index), "{role}");
+        assert_eq!(status2, "M a.txt\n D b.txt\n?? c.bin", "{role}");
+        assert_eq!(std::fs::read(f.p("cwd/a.txt")).unwrap(), b"changed\n");
+        assert_eq!(
+            std::fs::read(f.p("cwd/c.bin")).unwrap(),
+            b"new\0\x01\x02\xff\n"
+        );
+        assert!(!f.t.join("cwd/b.txt").exists());
+        let patch = &v["patch"];
+        assert_eq!(patch["files"], 3, "{role} {v}");
+        assert!(patch["bytes"].as_u64().unwrap() > 0, "{v}");
+        let sha = patch["sha256"].as_str().unwrap();
+        assert!(sha.len() == 64 && sha.bytes().all(|c| c.is_ascii_hexdigit()));
+        // Nothing of the patch is in the key's repository on the PC: no ref but the placement's, no
+        // lock, not the new file's object; and no patch file is left there.
+        let blob = git_in(&f.p("cwd"), &["hash-object", "c.bin"]);
+        let (refs, locks, has) = f.pc_repo(&blob);
+        let mut refs: Vec<&str> = refs.lines().collect();
+        refs.sort_unstable();
+        assert_eq!(
+            refs,
+            ["refs/ap-check/head", "refs/remotes/origin/main"],
+            "{role}"
+        );
+        assert!(locks.is_empty(), "{locks:?}");
+        assert!(!has, "{role}: the patch's object is not in the repository");
+        let left: Vec<_> = std::fs::read_dir(f.t.join("pcwork/egress"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .filter(|n| n.to_string_lossy().contains("patch"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        // The record on disk holds the same patch.
+        assert_eq!(f.record("x.md")["patch"], *patch);
+    }
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
+fn pc_r84_an_author_that_changed_nothing_gives_files_0() {
+    let mut f = Fake::new();
+    f.pc();
+    let before = f.cwd_state();
+    let (v, code) = f.run(&f.pc_author("implementer", "x.md")).unwrap();
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["host"], "pc");
+    let empty = format!("{:x}", sha2::Sha256::digest(b""));
+    assert_eq!(
+        v["patch"],
+        json!({"sha256": empty, "bytes": 0, "files": 0}),
+        "{v}"
+    );
+    assert_eq!(v["patch_reason"], Value::Null);
+    assert_eq!(f.cwd_state(), before);
+    assert_eq!(f.here_launches(), 0);
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
+fn pc_r84_an_author_is_admitted_as_a_reviewer_is_and_its_cwd_must_have_nothing_to_commit() {
+    let mut f = Fake::new();
+    f.pc();
+    // Something to commit: refused before any launch, `continue_dirty` or not.
+    std::fs::write(f.p("cwd/u.txt"), "x").unwrap();
+    for role in ["implementer", "fixer"] {
+        for dirty in [false, true] {
+            let mut r = f.pc_author(role, "x.md");
+            if dirty {
+                r["continue_dirty"] = json!(true);
+            }
+            assert_eq!(code(f.run(&r)), "worktree_dirty@cwd", "{r}");
+            assert!(f.launches.is_empty() && f.ts_calls().is_empty(), "{r}");
+        }
+    }
+    std::fs::remove_file(f.p("cwd/u.txt")).unwrap();
+    std::fs::write(f.p("cwd/a.txt"), "staged\n").unwrap();
+    git_in(&f.p("cwd"), &["add", "a.txt"]);
+    assert_eq!(
+        code(f.run(&f.pc_author("fixer", "x.md"))),
+        "worktree_dirty@cwd"
+    );
+    git_in(&f.p("cwd"), &["reset", "-q", "--hard"]);
+    // Not a Git worktree: not admitted.
+    std::fs::create_dir_all(f.p("plain")).unwrap();
+    let mut r = f.pc_author("implementer", "x.md");
+    r["cwd"] = json!(f.p("plain"));
+    assert_eq!(code(f.run(&r)), "invalid_input@host", "{r}");
+    // Under the conditions of a reviewer only (R78): no `resume`, no `mcp_config`.
+    std::fs::write(f.p("small.md"), "x").unwrap();
+    let mut r = f.pc_author("implementer", "x.md");
+    r["mcp_config"] = json!([f.p("small.md")]);
+    assert_eq!(code(f.run(&r)), "invalid_input@host", "{r}");
+    assert!(f.launches.is_empty() && f.ts_calls().is_empty());
+    // A request without `host` is as before: an implementer in a dirty worktree with
+    // `continue_dirty` runs here.
+    std::fs::write(f.p("cwd/u.txt"), "x").unwrap();
+    let mut r = f.pc_author("implementer", "y.md");
+    r.as_object_mut().unwrap().remove("host");
+    r.as_object_mut().unwrap().remove("limits");
+    r["continue_dirty"] = json!(true);
+    let (v, _) = f.run(&r).unwrap();
+    assert!(v.get("patch").is_none() && v.get("host").is_none(), "{v}");
+    assert!(f.ts_calls().is_empty());
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
+fn pc_r84_an_author_of_agy_or_codex_is_admitted_on_the_pc() {
+    for runtime in ["agy", "codex"] {
+        for role in ["implementer", "fixer"] {
+            let mut f = Fake::new();
+            f.pc();
+            f.pc_runtimes();
+            f.pc_agy(&agy_token("a", &agy_stamp(7_200)));
+            f.pc_codex(7_200);
+            let (v, n) = pc_other_ok(&mut f, runtime, role, "x.md");
+            assert_eq!(f.launch_words(n)[14], role);
+            assert_eq!(v["patch"]["files"], 0, "{runtime} {role} {v}");
+            assert_eq!(f.here_launches(), 0);
+        }
+    }
+}
+
+/// An author whose patch did not come back: the worktree as `want` says (the state before the run
+/// unless given), the record's reasons, and one launch here after the one on the PC.
+fn author_way_back(f: &mut Fake, reason: &str, want: Option<(String, String, String)>) -> Value {
+    let before = f.cwd_state();
+    let (v, code) = f.run(&f.pc_author("implementer", "x.md")).unwrap();
+    assert_eq!(code, 0, "{reason} {v}");
+    assert_eq!(
+        (&v["host"], &v["host_reason"], &v["patch_reason"], &v["patch"]),
+        (
+            &json!("local"),
+            &json!("pc_lost"),
+            &json!(reason),
+            &Value::Null
+        ),
+        "{reason} {v}"
+    );
+    assert_eq!(f.cwd_state(), want.unwrap_or(before), "{reason}");
+    assert_eq!(f.ts_launches().len(), 1, "{reason}");
+    assert_eq!(f.here_launches(), 1, "{reason}");
+    let attempts = v["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2, "{v}");
+    assert_eq!(
+        (&attempts[0]["host"], &attempts[0]["patch_reason"]),
+        (&json!("pc"), &json!(reason))
+    );
+    assert_eq!(attempts[1]["host"], "local");
+    v
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
+fn pc_r84_a_launch_on_the_pc_that_ends_other_than_ok_leaves_cwd_and_runs_here() {
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("nores");
+    author_way_back(&mut f, "launch", None);
+    assert!(f.ts_call("ap-stage-patch").len() <= 1);
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
+fn pc_r84_a_patch_over_8_mib_leaves_cwd_and_runs_here() {
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("author-big");
+    author_way_back(&mut f, "pc_patch_too_large", None);
+    assert!(!f.t.join("cwd/c.bin").exists());
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
+fn pc_r84_a_patch_that_does_not_apply_or_cannot_be_fetched_leaves_cwd_and_runs_here() {
+    // A patch whose context is not in cwd: `git apply --check` refuses it whole.
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("author");
+    std::fs::write(
+        f.t.join("ts/patch-text"),
+        "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-not there\n+x\n\
+         diff --git a/n.txt b/n.txt\nnew file mode 100644\n--- /dev/null\n+++ b/n.txt\n@@ -0,0 +1 @@\n+n\n",
+    )
+    .unwrap();
+    author_way_back(&mut f, "pc_patch_refused", None);
+    assert!(!f.t.join("cwd/n.txt").exists());
+    // A fetch that fails.
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("author");
+    f.ts_flag("patch-fail");
+    author_way_back(&mut f, "pc_patch_refused", None);
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
+fn pc_r84_a_cwd_that_moved_during_the_launch_refuses_the_patch_and_runs_here() {
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("author-moved");
+    let (head, index, _) = f.cwd_state();
+    author_way_back(
+        &mut f,
+        "pc_patch_refused",
+        Some((head, index, "?? moved.txt".to_owned())),
+    );
+    assert_eq!(std::fs::read(f.p("cwd/a.txt")).unwrap(), b"one\n");
 }

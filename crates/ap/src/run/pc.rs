@@ -1,6 +1,7 @@
 //! A look on the PC (`specs/ap/run.md` R57 to R63): the placement by one ping and one probe, the
 //! launch through `tailscale ssh` of the fixed script `check/stage.sh` with one payload, and the
-//! fetch of the proxy's lines. Everything that reaches the PC is that script, its arguments, the
+//! fetch of the proxy's lines; for an author (R84), the fetch of its one patch and its apply to `cwd`.
+//! Everything that reaches the PC is that script, its arguments, the
 //! probe's and the fetch's texts and the payload; every `tailscale` child gets `PATH`, `HOME`, `USER`
 //! and `LOGNAME` alone.
 use super::{Request, Runtime, egress::pc as proxy, record_path};
@@ -155,6 +156,36 @@ flock -w 25 9 || exit 1
 f=$work/egress/$nonce.lines
 if [ -f "$f" ] && [ ! -L "$f" ]; then cat -- "$f" && rm -f -- "$f" || exit 1; fi
 exit 0"#;
+/// The fetch of an author's patch (R84), after the launch on the PC has ended: waits for the key's
+/// lock, as the fetch of the lines does, and once it holds it prints `patch <bytes>` and the patch
+/// file of the launch, or `too_large <bytes>` without it when it is over the bound (the fourth
+/// argument), or `none` where the PC's side made none; it removes the file. Without the lock in time
+/// it prints nothing, leaves the file and fails.
+const PATCH_FETCH: &str = r#"work=$1 key=$2 nonce=$3 max=$4
+case $key in ????????????????) ;; *) exit 2 ;; esac
+case $key in *[!0-9a-f]*) exit 2 ;; esac
+case $nonce in '' | *[!0-9a-f-]*) exit 2 ;; esac
+case $max in '' | *[!0-9]*) exit 2 ;; esac
+case $work in /*) ;; *) exit 2 ;; esac
+mkdir -p -- "$work/locks" || exit 1
+exec 9>"$work/locks/$key" || exit 1
+flock -w 25 9 || exit 1
+f=$work/egress/$nonce.patch
+if [ -f "$f" ] && [ ! -L "$f" ]; then
+  n=$(wc -c < "$f") || exit 1
+  n=${n//[!0-9]/}
+  if [ "$n" -gt "$max" ]; then
+    printf 'too_large %s\n' "$n"
+  else
+    printf 'patch %s\n' "$n" && cat -- "$f" || exit 1
+  fi
+  rm -f -- "$f"
+else
+  echo none
+fi
+exit 0"#;
+/// The bound of an author's patch (R84): 8 MiB.
+pub(super) const PATCH_MAX: u64 = 8 << 20;
 /// The bound of the probe (R58): 30 s for the proxy's `check`, 10 s for each of two readings of the
 /// token's end, 30 s for `claude auth status` and 10 s for the rest, of which the count of stages
 /// (R77) takes at most 5. A refresh past its 30 s is ended
@@ -278,16 +309,26 @@ fn parse(text: &str) -> Option<Found> {
         head: head?,
     })
 }
-/// The one admission of host `pc` (`specs/ap/run.md` R78, R79): a `reviewer` (`ont_role` `verifier`
-/// or none) or `writer` of runtime `claude`, `agy` or `codex`, whose request is `plain`: `limits` of
-/// `scratch` and at most `read_only` files of at most 1 MiB, and no `resume`, `mcp_config` or
-/// `expect.file`. No runtime has an `implementer` or a `fixer` there.
+/// The admission of host `pc` that the askers of `ap unit` follow (`specs/ap/run.md` R78, R79): a
+/// `reviewer` (`ont_role` `verifier` or none) or `writer` of runtime `claude`, `agy` or `codex`, whose
+/// request is `plain`: `limits` of `scratch` and at most `read_only` files of at most 1 MiB, and no
+/// `resume`, `mcp_config` or `expect.file`. An `implementer` or a `fixer` is `author_admitted`'s, which
+/// `ap run` alone reads, so no asker of `ap unit` asks the PC for an author.
 pub(crate) fn admitted(runtime: super::Runtime, role: &str, plain: bool) -> bool {
     matches!(
         runtime,
         super::Runtime::Claude | super::Runtime::Agy | super::Runtime::Codex
     ) && matches!(role, "reviewer" | "writer")
         && plain
+}
+/// The admission of an author on the PC by `ap run` (R84): an `implementer` or a `fixer` of the
+/// runtimes and under the conditions `admitted` gives a reviewer.
+pub(crate) fn author_admitted(runtime: super::Runtime, role: &str, plain: bool) -> bool {
+    author(role) && admitted(runtime, "reviewer", plain)
+}
+/// Whether a role is an author's, whose work on the PC comes back as one patch (R84).
+pub(super) fn author(role: &str) -> bool {
+    matches!(role, "implementer" | "fixer")
 }
 /// The placement of a look (R58): once per call, after the claim of `out`. Before the ping the
 /// active holds are read once: one on host `pc` keeps the look here (`pc_held`), and so does a read
@@ -445,6 +486,8 @@ pub(super) struct Staged {
     pub(super) input: File,
     pub(super) nonce: String,
     pub(super) words: Vec<String>,
+    /// The commit the worktree's state was sent at, which an author's patch applies to (R84).
+    pub(super) head: String,
     _stage: Stage,
 }
 /// A tar of `members` of `dir` into `file`.
@@ -586,6 +629,7 @@ pub(super) fn stage(
         input,
         nonce,
         words,
+        head: tree.head.clone(),
         _stage: guard,
     })
 }
@@ -631,4 +675,124 @@ pub(super) fn limits_member(q: &Request) -> Value {
         }
     }
     limits
+}
+/// The fetch of an author's patch (R84), once the launch on the PC has ended: its bytes, or the reason
+/// it cannot be applied: `pc_patch_too_large` over 8 MiB, `pc_patch_refused` when the fetch failed (no
+/// answer, no lock in time, an answer that cannot be read) or the PC's side made no patch.
+pub(super) fn take_patch(
+    s: &mut impl System,
+    p: &Placed,
+    nonce: &str,
+) -> Result<Vec<u8>, &'static str> {
+    const REFUSED: &str = "pc_patch_refused";
+    let text = format!(
+        "bash -c {} ap-stage-patch {} {} {} {}",
+        quote(PATCH_FETCH),
+        quote(&p.stages.work),
+        quote(&p.key),
+        quote(nonce),
+        quote(&PATCH_MAX.to_string())
+    );
+    let (program, args) = through_env(s, &["ssh", &p.stages.ssh, &text]);
+    let reply = s
+        .call_limit(&program, &args, &Value::Null, 30_000, PATCH_MAX + 64)
+        .map_err(|_| REFUSED)?;
+    if !reply.success {
+        return Err(REFUSED);
+    }
+    let out = reply.stdout;
+    let at = out.iter().position(|b| *b == b'\n').ok_or(REFUSED)?;
+    let head = std::str::from_utf8(&out[..at]).map_err(|_| REFUSED)?;
+    let size = |n: &str| {
+        (!n.is_empty() && n.len() <= 20 && n.bytes().all(|c| c.is_ascii_digit()))
+            .then(|| n.parse::<u64>().ok())
+            .flatten()
+    };
+    if let Some(n) = head.strip_prefix("too_large ").and_then(size) {
+        return Err(if n > PATCH_MAX { "pc_patch_too_large" } else { REFUSED });
+    }
+    let n = head.strip_prefix("patch ").and_then(size).ok_or(REFUSED)?;
+    let bytes = &out[at + 1..];
+    if bytes.len() as u64 != n {
+        return Err(REFUSED);
+    }
+    if n > PATCH_MAX {
+        return Err("pc_patch_too_large");
+    }
+    Ok(bytes.to_vec())
+}
+/// The apply of an author's patch to `cwd` (R84): `cwd` must still be at the commit the launch was
+/// sent and have nothing to commit, and the patch must apply there whole (`git apply --check`); then
+/// it is applied to the working tree alone, so `HEAD` and the index stay as they were. Returns the
+/// record's `patch` (`sha256`, `bytes`, `files`), or `pc_patch_refused` with `cwd` as it was: a
+/// patch that applied in part is undone (the files it named, back to `HEAD`, and the files it made,
+/// removed).
+pub(super) fn apply<I: System>(
+    s: &mut I,
+    q: &Request,
+    staged: &Staged,
+    bytes: &[u8],
+) -> Result<Value, &'static str> {
+    const REFUSED: &str = "pc_patch_refused";
+    if bytes.len() as u64 > PATCH_MAX {
+        return Err("pc_patch_too_large");
+    }
+    let clean = super::base_env(s, &[]);
+    let git = |s: &mut I, words: &[&str]| {
+        super::git(s, &clean, &q.cwd, words)
+            .ok()
+            .filter(|r| r.success)
+            .map(|r| r.stdout)
+    };
+    // `cwd` as the launch left it: the same commit, nothing to commit.
+    let head = git(s, &["rev-parse", "-q", "--verify", "HEAD^{commit}"])
+        .and_then(check::line)
+        .ok_or(REFUSED)?;
+    let status = git(s, &["status", "--porcelain", "--ignore-submodules=all"]).ok_or(REFUSED)?;
+    if head != staged.head || !status.is_empty() {
+        return Err(REFUSED);
+    }
+    let files = bytes
+        .split(|b| *b == b'\n')
+        .filter(|l| l.starts_with(b"diff --git "))
+        .count();
+    let member = json!({"sha256": digest(bytes), "bytes": bytes.len(), "files": files});
+    if files == 0 {
+        return if bytes.is_empty() {
+            Ok(member)
+        } else {
+            Err(REFUSED)
+        };
+    }
+    let dir = Ctx::own()
+        .temp_dir()
+        .join(format!("ap-patch.{}", new_session_id(s).map_err(|_| REFUSED)?));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|_| REFUSED)?;
+    let guard = Stage(dir.clone());
+    let file = dir.join("patch");
+    fs::write(&file, bytes).map_err(|_| REFUSED)?;
+    let file = file.to_str().ok_or(REFUSED)?.to_owned();
+    let words = |check: bool| {
+        let mut w = vec!["apply", "--binary", "--whitespace=nowarn"];
+        if check {
+            w.push("--check");
+        }
+        w.push(file.as_str());
+        w
+    };
+    if git(s, &words(true)).is_none() {
+        return Err(REFUSED);
+    }
+    if git(s, &words(false)).is_none() {
+        // Back to `HEAD` and the clean state read above: a file the patch made is untracked, a
+        // file it changed or removed is tracked.
+        let _ = git(s, &["checkout", "-q", "-f", "HEAD", "--", "."]);
+        let _ = git(s, &["clean", "-q", "-f", "-d"]);
+        return Err(REFUSED);
+    }
+    drop(guard);
+    Ok(member)
 }
