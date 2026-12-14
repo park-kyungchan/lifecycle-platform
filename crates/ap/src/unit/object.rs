@@ -23,10 +23,11 @@ pub const WORDS: [&str; 9] = [
 ];
 /// The bound of a whole action request: the engine takes 65,536 bytes.
 const PAGE_LIMIT: usize = 60_000;
-/// The texts of the page with the schema's bounds.
+/// The texts of the page with their bounds: the schema's, but `interface`, which `ap` holds to 4,000 bytes
+/// (what a caller observes; R7) while the schema keeps 20,000, so that no stored unit is touched.
 const TEXTS: [(&str, usize); 9] = [
     ("objective", 2000),
-    ("interface", 20_000),
+    ("interface", 4000),
     ("invariants", 3000),
     ("not_built", 1500),
     ("notes", 3000),

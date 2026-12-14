@@ -14,8 +14,8 @@ Source: `content/` in `lifecycle-platform` (`specs/content/agents-file.md`). Edi
 Adaptive SDD risk-tiered pipeline (never fix a bottlenecked workflow with itself):
 - Phase 0: prefer deterministic SQL/code & Before/After hooks (`ap status --sql-brief`, `ont fn`, `ap check`) over agents.
 - `Low`: 1-pass + `ap check` + CI.
-- `Medium`: concise intent + executable tests + single cross-family diff review, <=3 rounds (no separate page writer/look).
-- `High` (engine, schema, security, deploy, guarded): 1. Request & Intent (`clarify`), 2. Design (HOW in Git) <-> Spec (WHAT in `specs/`, dual entry, `[draft]` mergeable), 3. Plan & Units (`ont schema plan`, cross-family top-tier review, `ap unit done`), 4. Deliver (install from merged commit, read back, rollback), 5. Operate & Retire.
+- `Medium`: concise intent + executable tests + single cross-family diff review, <=3 rounds (no page writer/look).
+- `High` (engine, schema, security, deploy, guarded): 1. Request & Intent (`clarify`), 2. Design (HOW in Git) <-> Spec (WHAT in `specs/`, dual entry, `[draft]` mergeable), 3. Plan & Units (`ont schema plan`, pages by Lead, one cross-family diff review, `ap unit done`), 4. Deliver (install from merged commit, read back, rollback), 5. Operate & Retire.
 
 Lanes: question = source-only; `small` = one revertible `plain` unit; `objective` = risk-tiered; incident = triage/dismiss.
 
