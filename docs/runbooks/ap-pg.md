@@ -51,8 +51,8 @@ With lifecycle-corpus's own tool, as the container's `postgres` into the databas
 ```sh
 /usr/bin/time -v python3 tools/release_pg.py --container ap-pg import <served release>      # seconds, max RSS of the client
 python3 tools/release_pg.py --container ap-pg reconcile <served release>                    # counts, identity, top-10
-docker stats --no-stream ap-pg                                                              # container memory (and peak in the cgroup:)
-cat /sys/fs/cgroup/system.slice/docker-$(docker inspect -f '{{.Id}}' ap-pg).scope/memory.peak
+docker stats --no-stream ap-pg                                                              # container memory now
+cat /sys/fs/cgroup/system.slice/docker-$(docker inspect -f '{{.Id}}' ap-pg).scope/memory.peak    # its peak (cgroup v2, systemd driver)
 du -sb /var/lib/agent-platform/pg/data                                                      # data directory size
 ```
 
