@@ -2732,6 +2732,52 @@ fn write_with(path: &str, bytes: &[u8], mode: Option<u32>) -> Result<(), Failure
 /// The mode of the record, the stream and the error file: readable by their owner alone, asked
 /// for at the creation (`specs/ap/run.md` R11).
 const OWNER_ONLY: u32 = 0o600;
+/// The stream and the error text of a launch on the PC that did not end `ok`, copied from the
+/// call's own open files to `<out>.pc.stream.jsonl` and `<out>.pc.err` (owner-only, created anew)
+/// and named in the last attempt of host `pc` as `evidence`; null when either could not be kept,
+/// and then neither file is left. Nothing here fails the call (`specs/ap/run.md` R83).
+fn keep_pc_evidence(out: &str, (output, errs): &(File, File), record: &mut Value) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let keep = |mut from: &File, to: &str| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(OWNER_ONLY)
+            .open(to)?;
+        from.seek(SeekFrom::Start(0))?;
+        std::io::copy(&mut from, &mut file).map(drop)
+    };
+    let (stream, err) = (format!("{out}.pc.stream.jsonl"), format!("{out}.pc.err"));
+    let mut made = vec![];
+    let mut kept = true;
+    for (from, to) in [(output, &stream), (errs, &err)] {
+        match keep(from, to) {
+            Ok(()) => made.push(to),
+            Err(e) => {
+                // A file this call created and could not fill goes; one it found is not its own.
+                if e.kind() != std::io::ErrorKind::AlreadyExists && Path::new(to).exists() {
+                    made.push(to);
+                }
+                kept = false;
+                break;
+            }
+        }
+    }
+    let evidence = if kept {
+        json!({"stream": stream, "err": err})
+    } else {
+        for path in made {
+            let _ = std::fs::remove_file(path);
+        }
+        Value::Null
+    };
+    if let Some(entry) = record["attempts"]
+        .as_array_mut()
+        .and_then(|a| a.iter_mut().rev().find(|e| e["host"] == "pc"))
+    {
+        entry["evidence"] = evidence;
+    }
+}
 fn write_record(out: &str, record: &Value) -> Result<(), Failure> {
     let mut bytes = serde_json::to_vec_pretty(record).map_err(|_| error("io_error", "record"))?;
     bytes.push(b'\n');
@@ -4507,6 +4553,11 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 ask_spent = true;
             }
             lost = clean && last["state"] != "ok";
+            // What the launch on the PC wrote stays readable beside the record, kept before the
+            // launch here empties the stream and the error file (R83).
+            if lost {
+                keep_pc_evidence(&q.out, &files, &mut last);
+            }
         }
         if placed.is_none() || lost {
             // A launch here: the first of the call, or the one launch that follows a launch on

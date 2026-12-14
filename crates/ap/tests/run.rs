@@ -11131,7 +11131,7 @@ case $1 in
         run | tee "$st/out.$n" ;;
       *)
         [ ! -e "$st/launch-fail" ] || exit 255
-        if [ -e "$st/launch-lost" ]; then echo '{"type":"system","subtype":"init"}'; exit 255; fi
+        if [ -e "$st/launch-lost" ]; then echo '{"type":"system","subtype":"init"}'; echo 'connection to pc-1 lost' >&2; exit 255; fi
         tee "$st/stdin.$n" | run 2> >(tee "$st/stderr.$n" >&2) ;;
     esac ;;
 esac
@@ -13365,6 +13365,122 @@ fn pc_r62_a_cut_here_after_the_way_back_moves_on_as_for_any_fresh_look() {
     assert_eq!(
         accounts,
         ["pc-stage", f.p("a1").as_str(), f.p("a2").as_str()]
+    );
+}
+
+/// The mode bits of `path`.
+fn mode_of(path: &str) -> u32 {
+    std::fs::metadata(path)
+        .unwrap_or_else(|e| panic!("{path}: {e}"))
+        .permissions()
+        .mode()
+        & 0o777
+}
+
+// spec: specs/ap/run.md#R83
+#[test]
+fn pc_r83_a_lost_launch_on_the_pc_keeps_its_stream_and_error_text_beside_the_record() {
+    for (case, flag, mode) in [
+        ("lost", Some("launch-lost"), ""),
+        ("cut", None, "cut"),
+        ("failed", Some("launch-fail"), ""),
+    ] {
+        let (f, v) = way_back_here(case, flag, mode, "answer", None);
+        let (stream, err) = (f.p("x.md.pc.stream.jsonl"), f.p("x.md.pc.err"));
+        // The PC attempt names both files; the launch here has no `evidence`.
+        assert_eq!(
+            v["attempts"][0]["evidence"],
+            json!({"stream": stream, "err": err}),
+            "{case} {v}"
+        );
+        assert!(v["attempts"][1].get("evidence").is_none(), "{case} {v}");
+        assert!(v.get("evidence").is_none(), "{case} {v}");
+        // Owner-only, as the record's other files; kept even when empty (an empty `<out>.err` of
+        // the launch here goes at the call's end, R11).
+        for path in [&stream, &err, &f.p("x.md.stream.jsonl")] {
+            assert_eq!(mode_of(path), 0o600, "{case} {path}");
+        }
+        let kept = std::fs::read_to_string(&stream).unwrap();
+        let here = std::fs::read_to_string(f.p("x.md.stream.jsonl")).unwrap();
+        assert_ne!(kept, here, "{case}: the launch here writes its own stream");
+        // The record on disk says the same.
+        let on_disk: Value =
+            serde_json::from_str(&std::fs::read_to_string(f.p("x.md.run.json")).unwrap()).unwrap();
+        assert_eq!(on_disk["attempts"][0]["evidence"], v["attempts"][0]["evidence"]);
+        match case {
+            "lost" => {
+                assert_eq!(kept, "{\"type\":\"system\",\"subtype\":\"init\"}\n");
+                assert_eq!(
+                    std::fs::read_to_string(&err).unwrap(),
+                    "connection to pc-1 lost\n"
+                );
+                assert!(
+                    !std::fs::read_to_string(f.p("x.md.err"))
+                        .unwrap_or_default()
+                        .contains("pc-1"),
+                    "the launch here's error file is its own"
+                );
+            }
+            "cut" => assert!(kept.contains("rate_limit"), "{kept}"),
+            // Either may be empty.
+            _ => assert_eq!(kept, ""),
+        }
+    }
+}
+
+// spec: specs/ap/run.md#R83
+#[test]
+fn pc_r83_a_launch_on_the_pc_that_ended_ok_or_none_keeps_no_evidence() {
+    // Ended ok on the PC.
+    let mut f = Fake::new();
+    f.pc();
+    let v = pc_ok(&mut f, "x.md");
+    assert!(v["attempts"][0].get("evidence").is_none(), "{v}");
+    for name in ["x.md.pc.stream.jsonl", "x.md.pc.err"] {
+        assert!(!Path::new(&f.p(name)).exists(), "{name}");
+    }
+    // Never launched on the PC: placed here.
+    let mut f = Fake::new();
+    f.pc();
+    f.ts_flag("noping");
+    f.mode("a1", "answer");
+    std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+    let (v, status) = f.run(&f.look("x.md")).unwrap();
+    assert_eq!(status, 0, "{v}");
+    assert_eq!(v["host"], "local", "{v}");
+    assert_eq!(v["host_reason"], "pc_unreachable", "{v}");
+    assert!(
+        v["attempts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a.get("evidence").is_none()),
+        "{v}"
+    );
+    for name in ["x.md.pc.stream.jsonl", "x.md.pc.err"] {
+        assert!(!Path::new(&f.p(name)).exists(), "{name}");
+    }
+}
+
+// spec: specs/ap/run.md#R83
+#[test]
+fn pc_r83_evidence_that_cannot_be_kept_is_null_and_the_call_goes_on() {
+    let mut f = Fake::new();
+    f.pc();
+    f.mode("a1", "answer");
+    std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+    f.ts_flag("launch-lost");
+    // A file of that name is already there: not the call's own, so not overwritten.
+    std::fs::write(f.p("x.md.pc.err"), "someone else's").unwrap();
+    let (v, status) = f.run(&f.look("x.md")).unwrap();
+    assert_eq!(status, 0, "{v}");
+    assert_eq!(v["host_reason"], "pc_lost", "{v}");
+    assert_eq!(v["attempts"][0]["evidence"], Value::Null, "{v}");
+    assert_eq!(v["attempts"][1]["state"], "ok", "{v}");
+    assert!(!Path::new(&f.p("x.md.pc.stream.jsonl")).exists());
+    assert_eq!(
+        std::fs::read_to_string(f.p("x.md.pc.err")).unwrap(),
+        "someone else's"
     );
 }
 
