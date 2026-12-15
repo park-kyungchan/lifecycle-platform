@@ -97,8 +97,6 @@ if ! work_dir=$(mktemp -d "$shm_base/ap-restore-drill.XXXXXX" 2> /dev/null); the
 else
   chmod 0700 -- "$work_dir"
   mkdir -m 0700 -- "$work_dir/gnupg"
-  printf 'allow-loopback-pinentry\ndisable-scdaemon\nno-grab\n' > "$work_dir/gnupg/gpg-agent.conf"
-  chmod 0600 -- "$work_dir/gnupg/gpg-agent.conf"
 fi
 
 # Best-effort pre-launch of gpg-agent inside the ephemeral GNUPGHOME before running gpg,

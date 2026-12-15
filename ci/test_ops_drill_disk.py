@@ -77,9 +77,6 @@ class TestRestoreDrill(unittest.TestCase):
         # Short path under /tmp so gpg-agent's Unix socket stays well within sun_path (108 bytes).
         cls.gpg_home = Path(tempfile.mkdtemp(prefix="drlgpg.", dir="/tmp"))
         os.chmod(cls.gpg_home, 0o700)
-        agent_conf = cls.gpg_home / "gpg-agent.conf"
-        agent_conf.write_text("allow-loopback-pinentry\ndisable-scdaemon\nno-grab\n", encoding="utf-8")
-        os.chmod(agent_conf, 0o600)
         gpg_env = clean_gpg_env()
         gpg_env["GNUPGHOME"] = str(cls.gpg_home)
         base_cmd = [
@@ -486,6 +483,10 @@ exec "{self.gpg_bin}" "$@"
             self.assertEqual(work_path.parent, self.shm_base)
             self.assertTrue(work_path.name.startswith("ap-restore-drill."))
             self.assertTrue(gnupg_path.is_dir(), "ephemeral GNUPGHOME should exist while decrypting")
+            self.assertFalse(
+                (gnupg_path / "gpg-agent.conf").exists(),
+                "restore-drill.sh must not write gpg-agent.conf (disable-scdaemon triggers GnuPG 2.4.8 Bad secret key at len 38/54)",
+            )
 
             os.killpg(proc.pid, signal.SIGTERM)
             proc.communicate(timeout=10)
