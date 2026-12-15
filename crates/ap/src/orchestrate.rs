@@ -79,7 +79,8 @@ pub const DELIVER_FAILED_CODES: &[&str] = &[
 /// The most events one pending delivery names as coalesced.
 const DELIVER_COALESCED_MAX: usize = 100;
 
-/// The bound of one `use_check` command in the sandbox, in seconds (`specs/ap/orchestrate.md` R21).
+/// The bound of one `use_check` in seconds: `RuntimeMaxSec` of a `command` check's transient unit
+/// (`specs/ap/orchestrate.md` R21).
 pub const USE_CHECK_SECONDS: u64 = 300;
 
 /// The role a `unit:used` effect claims for `record_use`: the role whose grant holds that action
@@ -2750,7 +2751,12 @@ fn decide_action_effect(
                 event_id: event.id.clone(),
                 rule: rule.name.clone(),
                 status: status.to_owned(),
-                action: rule.effect_action.clone(),
+                // The fallback runs its own action (`notify:local`), not the failed effect.
+                action: if status == "fallback_fired" {
+                    "notify:local".to_owned()
+                } else {
+                    rule.effect_action.clone()
+                },
                 at: ts.to_owned(),
                 reason: Some(reason.to_owned()),
             };
@@ -2926,8 +2932,8 @@ pub fn effect_request_id(rule: &str, event_id: &str) -> String {
     format!("{prefix}-{}", &hex[..16])
 }
 
-/// The command of the first line of `text` of the form `use_check: <command>` (a leading `- ` or
-/// `* ` allowed), trimmed and not empty (`specs/ap/orchestrate.md` R21).
+/// The text of the first line of `text` of the form `use_check: <check>` (a leading `- ` or `* `
+/// allowed), trimmed and not empty (`specs/ap/orchestrate.md` R21); `parse_use_check` reads it.
 pub fn use_check_command(text: &str) -> Option<&str> {
     text.lines().find_map(|line| {
         let l = line.trim_start();
@@ -2953,10 +2959,167 @@ fn use_check_evidence(command: &str, stdout: &str) -> String {
     truncate_utf8(&text, USE_EVIDENCE_MAX_BYTES)
 }
 
+/// Where a `store` use check reads its value: an `ont fn` function or an `ont render` view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UseCheckSource {
+    Function(String),
+    View(String),
+}
+
+/// A typed `use_check` of a unit's page (`specs/ap/orchestrate.md` R21, Design 11.7 K6).
+#[derive(Debug, Clone, PartialEq)]
+pub enum UseCheck {
+    /// `{"kind":"store","fn"|"view":<name>,"args":{..},"pointer":"/..","equals":<json>}`: passes
+    /// iff the value at the RFC 6901 `pointer` of the answer equals `equals`.
+    Store {
+        source: UseCheckSource,
+        args: Value,
+        pointer: String,
+        equals: Value,
+    },
+    /// `{"kind":"command","argv":["/abs/bin", ..]}`: run without a shell in a transient systemd
+    /// unit with a read-only file system; passes iff it exits 0.
+    Command { argv: Vec<String> },
+}
+
+/// The programs a `command` use check may not name as a word that starts it or that is followed
+/// by a `-c` flag: a shell, or a wrapper that hands its words to one.
+const USE_CHECK_SHELLS: &[&str] = &[
+    "sh", "bash", "dash", "zsh", "ksh", "mksh", "ash", "fish", "csh", "tcsh", "busybox", "env",
+];
+
+/// The most words of a `command` use check's `argv`.
+const USE_CHECK_ARGV_MAX: usize = 64;
+
+/// Whether `name` can name a function or a view to `ont`: 1 to 128 ASCII letters, digits, `_`,
+/// `-`, `.` and `:`, not starting with `-` (never read as a flag).
+fn use_check_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+}
+
+/// Parses the text of a `use_check:` line (`specs/ap/orchestrate.md` R21, Design 11.7 K6): a JSON
+/// object of exactly one of the two kinds `store` and `command`, with no other member. A `store`
+/// check names exactly one of `fn` and `view`, an optional object `args`, a `pointer` that is
+/// empty or starts with `/`, and `equals` (any JSON value, null included). A `command` check's
+/// `argv` is 1 to 64 strings without a NUL byte whose first is an absolute path, and no word of
+/// it is a shell (`sh`, `bash`, ..., `env`, `busybox`) that starts it or is followed by a flag
+/// holding `c` (`-c`, `-lc`). Any other text is refused with the reason.
+pub fn parse_use_check(text: &str) -> Result<UseCheck, String> {
+    let v: Value = serde_json::from_str(text).map_err(|_| "not_json".to_owned())?;
+    let o = v.as_object().ok_or_else(|| "not_object".to_owned())?;
+    let allowed: &[&str] = match o.get("kind").and_then(Value::as_str) {
+        Some("store") => &["kind", "fn", "view", "args", "pointer", "equals"],
+        Some("command") => &["kind", "argv"],
+        _ => return Err("kind".to_owned()),
+    };
+    if let Some(k) = o.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(format!("unknown_member_{k}"));
+    }
+    if o["kind"] == "command" {
+        let words = o
+            .get("argv")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "argv".to_owned())?;
+        if words.is_empty() || words.len() > USE_CHECK_ARGV_MAX {
+            return Err("argv".to_owned());
+        }
+        let argv = words
+            .iter()
+            .map(|w| {
+                w.as_str()
+                    .filter(|w| !w.contains('\0'))
+                    .map(str::to_owned)
+                    .ok_or_else(|| "argv".to_owned())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if !argv[0].starts_with('/') || argv[0].ends_with('/') {
+            return Err("argv_not_absolute".to_owned());
+        }
+        let base = |w: &str| w.rsplit('/').next().unwrap_or(w).to_owned();
+        for (i, w) in argv.iter().enumerate() {
+            if !USE_CHECK_SHELLS.contains(&base(w).as_str()) {
+                continue;
+            }
+            let shell_flag = argv
+                .get(i + 1)
+                .is_some_and(|n| n.starts_with('-') && !n.starts_with("--") && n.contains('c'));
+            if i == 0 || shell_flag {
+                return Err("argv_shell".to_owned());
+            }
+        }
+        return Ok(UseCheck::Command { argv });
+    }
+    let name = |key: &str| -> Result<Option<String>, String> {
+        match o.get(key) {
+            None => Ok(None),
+            Some(Value::String(n)) if use_check_name_ok(n) => Ok(Some(n.clone())),
+            Some(_) => Err(key.to_owned()),
+        }
+    };
+    let source = match (name("fn")?, name("view")?) {
+        (Some(f), None) => UseCheckSource::Function(f),
+        (None, Some(v)) => UseCheckSource::View(v),
+        _ => return Err("fn_or_view".to_owned()),
+    };
+    let args = match o.get("args") {
+        None => json!({}),
+        Some(a @ Value::Object(_)) => a.clone(),
+        Some(_) => return Err("args".to_owned()),
+    };
+    let pointer = match o.get("pointer").and_then(Value::as_str) {
+        Some(p) if p.is_empty() || p.starts_with('/') => p.to_owned(),
+        _ => return Err("pointer".to_owned()),
+    };
+    let equals = o
+        .get("equals")
+        .cloned()
+        .ok_or_else(|| "equals".to_owned())?;
+    Ok(UseCheck::Store {
+        source,
+        args,
+        pointer,
+        equals,
+    })
+}
+
+/// The words `systemd-run` is called with for a `command` use check's `argv`: a transient unit
+/// outside the stage sandbox that waits, pipes its output, is collected, and keeps the file system
+/// read-only (`ProtectSystem=strict`, `ReadOnlyPaths=/`, a private `/tmp`, no new privileges),
+/// bound to `USE_CHECK_SECONDS` (`specs/ap/orchestrate.md` R21). No shell reads `argv`.
+pub fn use_check_unit_args(argv: &[String]) -> Vec<String> {
+    let runtime = format!("RuntimeMaxSec={USE_CHECK_SECONDS}");
+    let mut words = args(&[
+        "--wait",
+        "--pipe",
+        "--collect",
+        "--quiet",
+        "-p",
+        "ProtectSystem=strict",
+        "-p",
+        "ReadOnlyPaths=/",
+        "-p",
+        "PrivateTmp=yes",
+        "-p",
+        "NoNewPrivileges=yes",
+        "-p",
+        &runtime,
+        "--",
+    ]);
+    words.extend(argv.iter().cloned());
+    words
+}
+
 /// The `unit:used` effect of `rule` on `event` (`specs/ap/orchestrate.md` R21): reads the unit of
 /// the event's `unit`, skips a unit already used, not merged or done, or whose use names nothing,
-/// runs its `use_check` in the sandbox or matches the event's closed `run` of that unit, skips a
-/// free-text use, and applies `record_use` with request id `request_id` as role `lead`.
+/// runs its typed `use_check` (a store read matched at a JSON pointer, or a command in a transient
+/// read-only systemd unit) or matches the event's closed `run` of that unit whose state is `ok`,
+/// skips a free-text use, refuses a malformed `use_check` (`invalid_use_check`) without running it,
+/// and applies `record_use` with request id `request_id` as role `lead`.
 fn unit_used_effect(
     sys: &mut impl System,
     store_dir: &Path,
@@ -2992,24 +3155,44 @@ fn unit_used_effect(
         return skipped("use_not_named");
     }
     let notes = fields["notes"].as_str().unwrap_or_default();
-    let evidence = if let Some(command) =
-        use_check_command(use_text).or_else(|| use_check_command(notes))
-    {
-        match run_use_check(sys, command) {
-            Ok(stdout) => use_check_evidence(command, &stdout),
-            Err(reason) => return EffectOutcome::Failed(reason, false),
-        }
-    } else if let Some(run) = nonempty("run") {
-        match store_get_fields(sys, store_dir, "run", &run) {
-            Ok(Some(r)) if r["unit"]["native_key"] == unit.as_str() && r["status"] == "closed" => {
-                format!("run: {run}")
+    let evidence =
+        if let Some(text) = use_check_command(use_text).or_else(|| use_check_command(notes)) {
+            let Ok(check) = parse_use_check(text) else {
+                return EffectOutcome::Failed("invalid_use_check".to_owned(), false);
+            };
+            match check {
+                UseCheck::Command { argv } => match run_use_check_unit(sys, &argv) {
+                    Ok(stdout) => use_check_evidence(text, &stdout),
+                    Err(reason) => return EffectOutcome::Failed(reason, false),
+                },
+                UseCheck::Store {
+                    source,
+                    args,
+                    pointer,
+                    equals,
+                } => match run_use_check_store(sys, store_dir, &source, &args, &pointer, &equals) {
+                    Ok(()) => truncate_utf8(
+                        &format!("use_check: {text}; matched"),
+                        USE_EVIDENCE_MAX_BYTES,
+                    ),
+                    Err(failed) => return failed,
+                },
             }
-            Ok(_) => return skipped("run_not_matching"),
-            Err(failed) => return failed,
-        }
-    } else {
-        return skipped("free_text_use");
-    };
+        } else if let Some(run) = nonempty("run") {
+            match store_get_fields(sys, store_dir, "run", &run) {
+                Ok(Some(r))
+                    if r["unit"]["native_key"] == unit.as_str()
+                        && r["status"] == "closed"
+                        && r["state"] == "ok" =>
+                {
+                    format!("run: {run}")
+                }
+                Ok(_) => return skipped("run_not_matching"),
+                Err(failed) => return failed,
+            }
+        } else {
+            return skipped("free_text_use");
+        };
     let actor = crate::store::Actor {
         agent: "ap-orchestrate",
         session: &rule.name,
@@ -3182,7 +3365,11 @@ fn deliver_record(
         event_id: event.to_owned(),
         rule: rule.to_owned(),
         status: status.to_owned(),
-        action: DELIVER_RUN.to_owned(),
+        action: if status == "fallback_fired" {
+            "notify:local".to_owned()
+        } else {
+            DELIVER_RUN.to_owned()
+        },
         at: ts.to_owned(),
         reason: Some(reason.to_owned()),
     };
@@ -3701,66 +3888,118 @@ fn store_get_fields(
     ))
 }
 
-/// Runs one `use_check` command (`specs/ap/orchestrate.md` R21) in the allow-list view of an
-/// acceptance check (`specs/ap/run-limits.md` R12: no network, the root read-only) whose working
-/// directory is an empty scratch directory bound read-only too, under `timeout 300`; its standard
-/// output when it exits 0, else the reason.
-fn run_use_check(sys: &mut impl System, command: &str) -> Result<String, String> {
-    use std::os::unix::fs::DirBuilderExt;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let scratch = std::env::temp_dir().join(format!("ap-use-check-{}-{nanos}", std::process::id()));
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&scratch)
-        .map_err(|_| "sandbox_unavailable".to_owned())?;
-    let dir = scratch.to_string_lossy().into_owned();
-    let ran = run_use_check_in(sys, &dir, command);
-    let _ = fs::remove_dir(&scratch);
-    ran
-}
-
-fn run_use_check_in(sys: &mut impl System, dir: &str, command: &str) -> Result<String, String> {
-    let mut words =
-        crate::run::check_view(&*sys, dir).ok_or_else(|| "sandbox_unavailable".to_owned())?;
-    if let Some(at) = words
-        .windows(3)
-        .position(|w| w[0] == "--bind" && w[1] == dir && w[2] == dir)
-    {
-        words[at] = "--ro-bind".to_owned();
-    }
-    let seconds = USE_CHECK_SECONDS.to_string();
-    words.extend(args(&[
-        "/usr/bin/env",
-        "-i",
-        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-        "HOME=/tmp",
-        "LC_ALL=C.UTF-8",
-        "timeout",
-        "-k",
-        "10",
-        &seconds,
-        "bash",
-        "-c",
-        command,
-    ]));
-    let (program, rest) = words
-        .split_first()
-        .ok_or_else(|| "sandbox_unavailable".to_owned())?;
-    let within = (USE_CHECK_SECONDS + 20) * 1_000;
-    match sys.call(program, rest, &Value::Null, within) {
+/// Runs one `command` use check (`specs/ap/orchestrate.md` R21, Design 11.7 K6) on the host,
+/// outside the stage sandbox, as a transient systemd unit (`use_check_unit_args`): `argv` is
+/// executed directly, never through a shell. Its standard output when it exits 0, else the reason:
+/// `use_check_exit_<n>`, `use_check_killed`, `use_check_timeout` (the call's bound passed) or
+/// `transient_unit_failed` (`systemd-run` could not be called).
+fn run_use_check_unit(sys: &mut impl System, argv: &[String]) -> Result<String, String> {
+    let words = use_check_unit_args(argv);
+    let within = (USE_CHECK_SECONDS + 30) * 1_000;
+    match sys.call("systemd-run", &words, &Value::Null, within) {
         Ok(r) if r.success && r.exit == Some(0) => {
             Ok(String::from_utf8_lossy(&r.stdout).into_owned())
         }
         Ok(r) => Err(match r.exit {
-            Some(124 | 137) => "use_check_timeout".to_owned(),
             Some(n) => format!("use_check_exit_{n}"),
             None => "use_check_killed".to_owned(),
         }),
-        Err(f) if f.code == "timeout" => Err("use_check_timeout".to_owned()),
-        Err(_) => Err("sandbox_failed".to_owned()),
+        Err(f) if is_call_timeout(&f) => Err("use_check_timeout".to_owned()),
+        Err(_) => Err("transient_unit_failed".to_owned()),
+    }
+}
+
+/// Whether a failed call is the bound of `Host::call` passing: `process_failed` with the cause
+/// `timeout` (or a fake's code `timeout`).
+fn is_call_timeout(f: &crate::host::Failure) -> bool {
+    f.code == "timeout" || (f.code == "process_failed" && f.detail["cause"] == "timeout")
+}
+
+/// Runs one `store` use check (`specs/ap/orchestrate.md` R21, Design 11.7 K6): `ont fn <name>`
+/// with `{"parameters": args}` (the value read is the function's `answer`) or `ont render` with
+/// `{"view", "args"}` (the value read is the whole answer, a truncated rendering refused), each
+/// with `--sql-store` and `ONT_ROLE` unchanged, `store_busy` asked again up to five times; then the
+/// value at the RFC 6901 `pointer` must equal `equals`. A refusal of the store is a final failure
+/// named by its code, an unreadable answer or a failed call one a later tick may try again; an
+/// absent pointer is `use_check_pointer_absent`, another value `use_check_mismatch`.
+fn run_use_check_store(
+    sys: &mut impl System,
+    store_dir: &Path,
+    source: &UseCheckSource,
+    check_args: &Value,
+    pointer: &str,
+    equals: &Value,
+) -> Result<(), EffectOutcome> {
+    let store_str = store_dir.to_string_lossy();
+    let (mut cmd_args, body) = match source {
+        UseCheckSource::Function(name) => {
+            (args(&["fn", name]), json!({ "parameters": check_args }))
+        }
+        UseCheckSource::View(name) => (
+            args(&["render"]),
+            json!({ "view": name, "args": check_args }),
+        ),
+    };
+    cmd_args.extend(args(&["--sql-store", store_str.as_ref()]));
+    let again = |code: &str| EffectOutcome::Failed(code.to_owned(), true);
+    let within = (USE_CHECK_SECONDS + 30) * 1_000;
+    let mut tries = 0usize;
+    let v = loop {
+        let reply = sys.call("ont", &cmd_args, &body, within).map_err(|f| {
+            again(if is_call_timeout(&f) {
+                "use_check_timeout"
+            } else {
+                f.code
+            })
+        })?;
+        let v: Value =
+            serde_json::from_slice(&reply.bytes).map_err(|_| again("store_answer_unreadable"))?;
+        if v["code"] == "store_busy" {
+            if tries < 5 {
+                tries += 1;
+                sys.pause(Duration::from_millis(200));
+                continue;
+            }
+            return Err(again("store_busy"));
+        }
+        if v["status"] == "refused"
+            && let Some(code) = v["code"].as_str()
+        {
+            return Err(EffectOutcome::Failed(code.to_owned(), false));
+        }
+        if !reply.success {
+            return Err(again("store_answer_unreadable"));
+        }
+        break v;
+    };
+    let value = match source {
+        UseCheckSource::Function(name) => match v.get("answer") {
+            Some(answer) if v["function"] == name.as_str() => answer.clone(),
+            _ => return Err(again("store_answer_unreadable")),
+        },
+        UseCheckSource::View(_) => {
+            if v["status"] != "ok" {
+                return Err(again("store_answer_unreadable"));
+            }
+            if v["truncated"] == true {
+                return Err(EffectOutcome::Failed(
+                    "use_check_view_truncated".to_owned(),
+                    false,
+                ));
+            }
+            v
+        }
+    };
+    match value.pointer(pointer) {
+        None => Err(EffectOutcome::Failed(
+            "use_check_pointer_absent".to_owned(),
+            false,
+        )),
+        Some(found) if found == equals => Ok(()),
+        Some(_) => Err(EffectOutcome::Failed(
+            "use_check_mismatch".to_owned(),
+            false,
+        )),
     }
 }
 
