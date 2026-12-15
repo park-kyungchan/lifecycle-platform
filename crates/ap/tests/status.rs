@@ -5601,7 +5601,10 @@ fn r58_sql_brief_includes_next_units_queue() {
         ])
     );
     let rendered = text_of(&Call::SqlBrief, &v);
-    let next: Vec<&str> = rendered.lines().filter(|l| l.starts_with("next ")).collect();
+    let next: Vec<&str> = rendered
+        .lines()
+        .filter(|l| l.starts_with("next "))
+        .collect();
     assert_eq!(
         next,
         [
