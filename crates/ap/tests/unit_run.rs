@@ -10942,3 +10942,76 @@ fn r60_approve_holds_a_changed_model_list_to_its_citations() {
     );
     assert_eq!(f.bodies("approve_unit").len(), 1);
 }
+
+// spec: specs/ap/unit-run.md#R11
+// spec: specs/ap/unit-run.md#R25
+#[test]
+fn resume_after_push_failed_pushes_ahead_branch_and_opens_pr() {
+    // 1. Trigger push_failed via a pre-receive hook on origin.git after PC implementer commits.
+    let mut f = F::new();
+    pc_answers(&mut f, &["change", "accept"]);
+    let hooks_dir = f.t.join("hooks-pre-receive");
+    std::fs::create_dir_all(&hooks_dir).unwrap();
+    let hook_path = hooks_dir.join("pre-receive");
+    std::fs::write(
+        &hook_path,
+        "#!/bin/sh\necho 'invented refusal' >&2\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    git(
+        &f.t.join("origin.git"),
+        &["config", "core.hooksPath", hooks_dir.to_str().unwrap()],
+    );
+    f.stopped("push_failed");
+    assert!(f.creates.is_empty() && f.origin_head().is_none());
+    assert!(git(&f.wt(), &["status", "--porcelain"]).is_empty());
+    let local_head = git(&f.wt(), &["rev-parse", "HEAD"]);
+
+    // 2. Remove the hook and resume ap unit run.
+    git(
+        &f.t.join("origin.git"),
+        &["config", "--unset", "core.hooksPath"],
+    );
+    let authors_before = std::fs::read_dir(f.home())
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .ends_with(".implementer.md.run.json")
+        })
+        .count();
+    assert_eq!(authors_before, 1);
+
+    // Clear PC script so a second implementer launch would fail, and let the verifier accept.
+    f.calls.clear();
+    let (a, code) = f.run().unwrap();
+    assert_eq!(code, 0, "{a}");
+    assert_eq!(a["state"], "merged", "{a}");
+    assert_eq!(f.origin_head().as_deref(), Some(local_head.as_str()));
+    // No second implementer stage ran; draft PR was opened with the author's answer; push was never forced.
+    let authors_after = std::fs::read_dir(f.home())
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .ends_with(".implementer.md.run.json")
+        })
+        .count();
+    assert_eq!(authors_after, 1, "must not re-invoke implementer");
+    assert_eq!(f.creates.len(), 1, "must open one draft PR");
+    for (prog, args, _) in &f.calls {
+        if prog == "git" && args.iter().any(|w| w == "push") {
+            assert!(
+                !args
+                    .iter()
+                    .any(|w| w == "--force" || w == "-f" || w.starts_with("--force-with-lease")),
+                "push must never force-push: {args:?}"
+            );
+        }
+    }
+    // Verifier review ran (not bypassed).
+    assert!(!a["reviews"].as_array().unwrap().is_empty(), "{a}");
+}
