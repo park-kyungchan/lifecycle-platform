@@ -1,4 +1,4 @@
-//! `ap watch` (`specs/ap/watch.md`): one pass of the ten detectors under the lock `pass.lock` of
+//! `ap watch` (`specs/ap/watch.md`): one pass of the detectors of R4 under the lock `pass.lock` of
 //! the watch directory. Each detector reads its sources and yields signals, or is `unreadable`; per
 //! signal the pass opens, sees again or reopens the finding of its key, and per detector that read
 //! it closes each live finding of that detector it did not yield (`open_finding`,
@@ -12,6 +12,7 @@ pub mod detect;
 pub mod drift;
 pub mod login;
 pub mod quota_feed;
+pub mod record_scan;
 pub mod runtimes;
 
 use crate::host::{Failure, Host, LIMIT, System, digest, fail, id, new_session_id};
@@ -32,9 +33,22 @@ use std::{
 
 /// The watch directory of the host (R1); a test passes its own.
 pub const DIRECTORY: &str = "/var/lib/agent-platform/watch";
-/// The detectors in the order of a pass (R4, R20).
+/// The detectors of R20's order, the first nine of a pass.
 pub const DETECTORS: [&str; 9] = [
     "delivery", "login", "services", "host", "records", "accounts", "checks", "runtimes", "drift",
+];
+/// The detectors in the order of a pass (R4): those of `DETECTORS`, then `transcripts` (R50).
+pub const PASS_ORDER: [&str; 10] = [
+    DETECTORS[0],
+    DETECTORS[1],
+    DETECTORS[2],
+    DETECTORS[3],
+    DETECTORS[4],
+    DETECTORS[5],
+    DETECTORS[6],
+    DETECTORS[7],
+    DETECTORS[8],
+    "transcripts",
 ];
 /// Fixed CLI flags `ap run` invokes per runtime (R26).
 pub struct RuntimeSpec {
@@ -143,6 +157,7 @@ pub fn families(detector: &str) -> Vec<String> {
         ],
         "runtimes" => &["cli"],
         "drift" => &["drift", "drift pc ont", "drift cloud", "inventory"],
+        "transcripts" => &["secret"],
         _ => &[],
     };
     let mut all: Vec<String> = fixed.iter().map(|f| (*f).to_owned()).collect();
@@ -507,7 +522,7 @@ impl Pass {
     fn act(&mut self, s: &mut impl System, d: &str, reading: &Reading, unreadable_count: u64) {
         let detector = format!("watch:{d}");
         let kind = match d {
-            "login" => "security",
+            "login" | "transcripts" => "security",
             "drift" => "drift",
             _ => "incident",
         };
@@ -667,7 +682,7 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
     let mut readings: Vec<(&str, Reading)> = vec![];
     // The busy share `host` read beside its reading (R12, R17).
     let mut busy: Option<i64> = None;
-    for d in DETECTORS {
+    for d in PASS_ORDER {
         let reading = match d {
             "delivery" => detect::delivery(s, now, member(d)),
             "login" => login::detect(s, dir),
@@ -681,6 +696,7 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
             "accounts" => accounts::detect(s, now, &policy),
             "checks" => checks::detect(s, dir, now, &policy),
             "runtimes" => runtimes::detect(s, member(d)),
+            "transcripts" => record_scan::detect(s, now, member(d)),
             _ => drift::detect(s, &policy),
         };
         readings.push((d, reading));
@@ -703,6 +719,21 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
             }
         })
         .collect();
+    // `transcripts` idle (R50 (e)): it read, its window holds no record, and the previous pass kept
+    // no record and no unreadable count of it, so no finding of it can be live: no search, no
+    // action and no entry of the answer.
+    let empty = json!({});
+    let idle: Vec<bool> = readings
+        .iter()
+        .map(|(d, reading)| {
+            *d == "transcripts"
+                && reading.as_ref().is_ok_and(|r| {
+                    r.signals.is_empty() && r.state.as_ref().is_some_and(|m| m == &empty)
+                })
+                && member(d).is_none_or(|m| m == &empty)
+                && prior_unreadable.and_then(|u| u.get(*d)).is_none()
+        })
+        .collect();
     let mut p = Pass {
         session: format!("ww-{}", &drawn[..16]),
         prefix: format!("ww-{}", &drawn[..16]),
@@ -715,13 +746,15 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
         closed: vec![],
         failed: vec![],
     };
-    for ((d, reading), &count) in readings.iter().zip(&counts) {
-        p.act(s, d, reading, count);
+    for (((d, reading), &count), &idle) in readings.iter().zip(&counts).zip(&idle) {
+        if !idle {
+            p.act(s, d, reading, count);
+        }
     }
     let mut next = Map::new();
     let mut unreadable = Map::new();
     let mut detectors = Map::new();
-    for ((d, reading), &count) in readings.iter().zip(&counts) {
+    for (((d, reading), &count), &idle) in readings.iter().zip(&counts).zip(&idle) {
         let (state, signals, member) = match reading {
             Ok(r) => ("ok", r.signals.len(), r.state.as_ref()),
             Err(_) => ("unreadable", 1, member(d)),
@@ -736,7 +769,9 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
             "host" => json!({"state": state, "signals": signals, "busy": busy}),
             _ => json!({"state": state, "signals": signals}),
         };
-        detectors.insert((*d).to_owned(), entry);
+        if !idle {
+            detectors.insert((*d).to_owned(), entry);
+        }
     }
     next.insert("unreadable".to_owned(), Value::Object(unreadable));
     let bytes = format!("{}\n", Value::Object(next));
