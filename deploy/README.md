@@ -7,6 +7,7 @@ The files of this directory make `ap deliver` run with no session in the path. T
 | `ap-deliver.service` | One run of `/usr/local/bin/ap deliver` with the host's request on stdin (`Type=oneshot`, in `agents.slice`, which holds the host's CPU and memory limits; `Nice=10`; at most an hour). `SuccessExitStatus=2`: a refusal (exit 2, nothing installed) is no failure of the unit; the exits 3, 4 and 5 fail it | `/etc/systemd/system/ap-deliver.service` |
 | `ap-deliver.timer` | Starts the service ten minutes after boot and ten minutes after each run ended | `/etc/systemd/system/ap-deliver.timer` |
 | `deliver.json` | The timer's request of this host: `repository`, `url`, `state` (`/var/lib/agent-platform/deliver`), `build_lock` (the build lock `scripts/install-ap.sh` names), `build_wait_seconds: 480` (wait up to eight minutes for that lock), `etc` (this repository itself, `park-kyungchan/lifecycle-platform`: delivery also runs `host/scripts/install-etc.sh` of the tip it delivered, which installs the host's configuration files from `host/etc/`, section "The configuration files"), and `pc` (the PC checks account `apcheck@ap-checks`, host `pc`, and target `/home/apcheck/.cargo/bin/ont`: delivery pushes the host's `ont` binary to the checks account when the PC is reachable, section "The PC checks engine"). It has no `by` and no `reason`: that is the timer's form. It has no member `engine`: every call installs the engine of `engine/` of the tip and a higher version of `ontology/work.schema.json` (section "The engine and the schema"); a request that still carries `engine` is accepted and the member ignored (`specs/ap/deliver.md` R14) | `/etc/agent-platform/deliver.json` |
+| `orchestrate-rules.json` | The declared rules of `ap orchestrate` that apply an action effect: `unit-used-on-install` and `unit-used-on-run`, the effect `unit:used` (`specs/ap/orchestrate.md` R21), each shipped with `enabled` false; section "The orchestrate rules" | Not installed: a Lead registers a rule from the checkout with `ap orchestrate rule` |
 | `ap-storage-check.service` | Daily read-only run of `scripts/ap-storage-check --record /var/lib/agent-platform/storage-check.jsonl --fail-on-measurement-failure` (`Type=oneshot`, `Slice=agents.slice`, `Nice=10`, `CPUQuota=15%`, `Environment=ONT_ROLE=verifier`, R52 confinement lines; exits 1 only when `measurement_failed` is non-empty so `ap watch`'s `services` detector reports `failed ap-storage-check.service`, while Stage 3 triggers keep `status: "warn"` in the record and exit 0, and `ap watch`'s `storage` detector opens a finding per met trigger) | `/etc/systemd/system/ap-storage-check.service` |
 | `ap-storage-check.timer` | Starts `ap-storage-check.service` daily at 03:20 UTC (`OnCalendar=*-*-* 03:20:00 UTC`, `Persistent=true`) | `/etc/systemd/system/ap-storage-check.timer` |
 | `ap-store-archive.service` | Daily retention of the work store: `scripts/ap-store-archive --store /var/lib/ontology-platform/ont/v2/work.sqlite --out /var/lib/agent-platform/store-archive --prune --confirm --backup-config /etc/agent-platform/backup.json` (`Type=oneshot`, `Slice=agents.slice`, `Nice=10`, `IOSchedulingClass=idle`, `CPUQuota=25%`, `TimeoutStartSec=3600`, `UMask=0077`, no `ONT_ROLE`: it never invokes `ont`, R52 confinement lines; no `--vacuum`; section "The store's retention") | `/etc/systemd/system/ap-store-archive.service` |
@@ -1129,6 +1130,26 @@ gh repo view park-kyungchan/education-platform --json name --jq .name           
 Read-back: the grep prints nothing; the four archived repositories answer `true`; `lifecycle-platform`,
 `academy-platform` and `bible-commentary-station` answer their own names and `false`; each old name of a renamed
 repository answers the new name. Undo: none; the step only reads.
+
+## The orchestrate rules
+
+`orchestrate-rules.json` declares the rules of `ap orchestrate` whose effect writes to the store (`specs/ap/orchestrate.md` R21). `ap deliver` does not install it and no rule of it is on: each ships with `enabled` false (Design 11.5, the undo of an effect is its switch). `unit-used-on-install` watches `merge_installed` and `unit-used-on-run` watches `run_closed_for_use`; each event names its unit in the payload member `unit` (and, for a typed run, the run in `run`). For such an event the effect `unit:used` reads the unit, skips one already used, not merged or done, or whose use names nothing, runs the command of a line `use_check: <command>` of the unit's `use` or `notes` in the sandbox of an acceptance check (no network, the root and an empty working directory read-only, `timeout 300`), and on exit 0 applies `record_use` (role `lead`, request id `<rule>-<event id>`) with the command and its trimmed standard output as evidence; a non-zero exit or a timeout records `effect_failed` and the `notify:local` fallback line, never a use. A free-text use without `use_check` or typed run is recorded `skipped` (`free_text_use`) and stays owed to a Lead.
+
+Turn one on after the install of the commit that holds it, from the delivered checkout:
+
+```
+jq '.rules[] | select(.name == "unit-used-on-install") | .enabled = true' /root/workspace/platforms/lifecycle-platform/deploy/orchestrate-rules.json | ap orchestrate rule
+ap orchestrate status | jq '.rules[] | select(.name == "unit-used-on-install")'
+```
+
+Use: emit the event of an installed unit whose page declares `use_check:` and let the next tick (or `ap orchestrate tick`) take it; read the result in `ap orchestrate status` (`rule_runs`, the execution's `reason`) and the unit's `used_at` and `use_evidence`:
+
+```
+printf '{"id":"merge-installed:<unit>","event_kind":"merge_installed","payload":{"unit":"<unit>"}}' | ap orchestrate emit
+ap orchestrate tick
+```
+
+`ap-orchestrate.service` stops a tick after `TimeoutStartSec=120`: a `use_check` must end well within that under the timer, or the tick is cut and the attempt counts (after `1 + max_retries` attempts the effect ends `effect_failed`, reason `attempts_exhausted`). Undo: the same `jq` with `.enabled = false` into `ap orchestrate rule`; a use already recorded stays recorded.
 
 ## The CLI hooks
 
