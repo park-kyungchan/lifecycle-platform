@@ -165,26 +165,27 @@ store = ROOT / "store"
 store.mkdir(mode=0o700)
 seed_roles(store)
 inst = ok(store, ["schema", "install", str(schema_copy_path)])
-assert inst["result"]["domain"] == "corpus" and inst["result"]["version"] == 1, inst
+assert inst["result"]["domain"] == "corpus" and inst["result"]["version"] == 2, inst
 
 # Case 1: roles (no role, the other role, an unlisted role) via ont scenario (design invariant 8).
 all_actions = list(schema["action_types"].keys())
+assert len(all_actions) == 7, all_actions
 intake_actions = ["propose_release", "record_citation"]
-steward_actions = ["publish_release", "rollback_release", "withdraw_publication", "restore_publication"]
+steward_actions = ["publish_release", "rollback_release", "record_release_eval", "withdraw_publication", "restore_publication"]
 
 sc_none = ok(store, ["scenario"], body={
     "domain": "corpus",
     "steps": [{"action_type": a, "parameters": {}} for a in all_actions] + [{"fn": "withdrawn_items"}, {"fn": "served_releases"}],
 })
-assert [s["refusal"]["code"] for s in sc_none["steps"][:6]] == ["not_granted"] * 6, sc_none
-assert sc_none["steps"][6]["answer"] == [] and sc_none["steps"][7]["answer"] == 0, sc_none
+assert [s["refusal"]["code"] for s in sc_none["steps"][:7]] == ["not_granted"] * 7, sc_none
+assert sc_none["steps"][7]["answer"] == [] and sc_none["steps"][8]["answer"] == 0, sc_none
 
 sc_intake = ok(store, ["scenario"], body={
     "domain": "corpus",
     "role": "corpus_intake",
     "steps": [{"action_type": a, "parameters": {}} for a in steward_actions],
 })
-assert [s["refusal"]["code"] for s in sc_intake["steps"]] == ["not_granted"] * 4, sc_intake
+assert [s["refusal"]["code"] for s in sc_intake["steps"]] == ["not_granted"] * 5, sc_intake
 
 sc_steward = ok(store, ["scenario"], body={
     "domain": "corpus",
@@ -418,6 +419,177 @@ refused(store, ["action", "apply", "--client", "rehearsal"], "submission_criteri
 })
 print("case publish: ok")
 
+# Case 5b: record_release_eval (one-time baseline bootstrap on sole served release, via ont scenario and live applies).
+eval_scores = {
+    "sealed_documentation": 810,
+    "sealed_writing": 760,
+    "sealed_transcript": 520,
+    "authority_defects": 1,
+    "eval_digest": "a" * 64,
+}
+sc_eval_steward = ok(store, ["scenario"], body={
+    "domain": "corpus",
+    "role": "corpus_steward",
+    "steps": [
+        {"action_type": "record_release_eval", "parameters": {"search_release": rel_low_doc, **eval_scores}},
+        {"action_type": "record_release_eval", "parameters": {"search_release": rel_eq, **eval_scores}},
+        {"action_type": "record_release_eval", "parameters": {"search_release": rel_base, **eval_scores}},
+    ],
+})
+assert sc_eval_steward["steps"][0]["refusal"]["code"] == "submission_criteria" and "not_the_served_release" in sc_eval_steward["steps"][0]["refusal"]["failed"], sc_eval_steward
+assert sc_eval_steward["steps"][1]["refusal"]["code"] == "submission_criteria" and "not_the_served_release" in sc_eval_steward["steps"][1]["refusal"]["failed"], sc_eval_steward
+assert sc_eval_steward["steps"][2]["refusal"]["code"] == "submission_criteria" and "eval_already_recorded" in sc_eval_steward["steps"][2]["refusal"]["failed"], sc_eval_steward
+
+# Live scratch applies: publish two unscored releases so rel_boot1 is replaced published and rel_boot2 is sole served.
+rel_boot1 = oid("search_release", "rel-boot-1")
+rel_boot2 = oid("search_release", "rel-boot-2")
+apply(store, "propose_release", "prop-boot1", {
+    "search_release": rel_boot1,
+    "manifest_digest": "b" * 64,
+    "corpus_commit": "c" * 40,
+    "recipe": "chunk-v1/bm25",
+}, role="corpus_intake")
+apply(store, "publish_release", "pub-boot1", {"search_release": rel_boot1, "replaces": rel_base}, role="corpus_steward")
+apply(store, "propose_release", "prop-boot2", {
+    "search_release": rel_boot2,
+    "manifest_digest": "d" * 64,
+    "corpus_commit": "e" * 40,
+    "recipe": "chunk-v1/bm25",
+}, role="corpus_intake")
+apply(store, "publish_release", "pub-boot2", {"search_release": rel_boot2, "replaces": rel_boot1}, role="corpus_steward")
+
+# Scenario check against unscored sole served release (rel_boot2) and replaced published release (rel_boot1).
+sc_eval_boot = ok(store, ["scenario"], body={
+    "domain": "corpus",
+    "role": "corpus_steward",
+    "steps": [
+        {"action_type": "record_release_eval", "parameters": {"search_release": rel_boot1, **eval_scores}},
+        {"action_type": "record_release_eval", "parameters": {"search_release": rel_boot2, **eval_scores}},
+        {"action_type": "record_release_eval", "parameters": {"search_release": rel_boot2, **eval_scores}},
+    ],
+})
+assert sc_eval_boot["steps"][0]["refusal"]["code"] == "submission_criteria" and "not_the_served_release" in sc_eval_boot["steps"][0]["refusal"]["failed"], sc_eval_boot
+assert sc_eval_boot["steps"][1]["outcome"] == "applied", sc_eval_boot
+assert sc_eval_boot["steps"][2]["refusal"]["code"] == "submission_criteria" and "eval_already_recorded" in sc_eval_boot["steps"][2]["refusal"]["failed"], sc_eval_boot
+
+# Roleless and corpus_intake refused not_granted on live apply.
+refused(store, ["action", "apply", "--client", "rehearsal"], "not_granted", now=tick(), body={
+    "action_type": "record_release_eval",
+    "request_id": "eval-roleless",
+    "agent": "rehearsal",
+    "session": "corpus-rehearsal",
+    "parameters": {"search_release": rel_boot2, **eval_scores},
+})
+refused(store, ["action", "apply", "--client", "rehearsal"], "not_granted", now=tick(), body={
+    "action_type": "record_release_eval",
+    "request_id": "eval-intake",
+    "agent": "rehearsal",
+    "session": "corpus-rehearsal",
+    "role": "corpus_intake",
+    "parameters": {"search_release": rel_boot2, **eval_scores},
+})
+
+# candidate, rolled_back, and replaced published releases refused not_the_served_release on live apply.
+for rid, target in (
+    ("eval-candidate", rel_low_doc),
+    ("eval-rolled-back", rel_eq),
+    ("eval-replaced", rel_boot1),
+):
+    refused(store, ["action", "apply", "--client", "rehearsal"], "submission_criteria", now=tick(), failed="not_the_served_release", body={
+        "action_type": "record_release_eval",
+        "request_id": rid,
+        "agent": "rehearsal",
+        "session": "corpus-rehearsal",
+        "role": "corpus_steward",
+        "parameters": {"search_release": target, **eval_scores},
+    })
+
+# Sole served published release with no eval succeeds once.
+apply(store, "record_release_eval", "eval-boot2-once", {"search_release": rel_boot2, **eval_scores}, role="corpus_steward")
+boot2_fields = ok(store, ["get"], body={"id": rel_boot2})["result"]["objects"][0]["observations"][-1]["fields"]
+assert boot2_fields["sealed_documentation"]["value"] == 810, boot2_fields
+assert boot2_fields["sealed_writing"]["value"] == 760, boot2_fields
+assert boot2_fields["sealed_transcript"]["value"] == 520, boot2_fields
+assert boot2_fields["authority_defects"]["value"] == 1, boot2_fields
+assert boot2_fields["eval_digest"]["value"] == "a" * 64, boot2_fields
+
+# Second call on rel_boot2 refused eval_already_recorded.
+refused(store, ["action", "apply", "--client", "rehearsal"], "submission_criteria", now=tick(), failed="eval_already_recorded", body={
+    "action_type": "record_release_eval",
+    "request_id": "eval-boot2-twice",
+    "agent": "rehearsal",
+    "session": "corpus-rehearsal",
+    "role": "corpus_steward",
+    "parameters": {"search_release": rel_boot2, **eval_scores},
+})
+
+# Child candidates gated against bootstrapped rel_boot2: lower score or higher defects refused, equal/higher publishes.
+rel_child_low = oid("search_release", "rel-boot2-child-low")
+rel_child_defects = oid("search_release", "rel-boot2-child-defects")
+rel_child_pass = oid("search_release", "rel-boot2-child-pass")
+
+apply(store, "propose_release", "prop-boot2-low", {
+    "search_release": rel_child_low,
+    "manifest_digest": "f" * 64,
+    "corpus_commit": "1" * 40,
+    "recipe": "chunk-v2/bm25",
+    "parent": rel_boot2,
+    "sealed_documentation": 809,
+    "sealed_writing": 760,
+    "sealed_transcript": 520,
+    "authority_defects": 1,
+    "eval_digest": "2" * 64,
+}, role="corpus_intake")
+assert call_fn(store, "release_gate", {"candidate": rel_child_low}) is False
+refused(store, ["action", "apply", "--client", "rehearsal"], "submission_criteria", now=tick(), failed="release_gate_failed", body={
+    "action_type": "publish_release",
+    "request_id": "pub-boot2-low",
+    "agent": "rehearsal",
+    "session": "corpus-rehearsal",
+    "role": "corpus_steward",
+    "parameters": {"search_release": rel_child_low, "replaces": rel_boot2},
+})
+
+apply(store, "propose_release", "prop-boot2-defects", {
+    "search_release": rel_child_defects,
+    "manifest_digest": "3" * 64,
+    "corpus_commit": "1" * 40,
+    "recipe": "chunk-v2/bm25",
+    "parent": rel_boot2,
+    "sealed_documentation": 810,
+    "sealed_writing": 760,
+    "sealed_transcript": 520,
+    "authority_defects": 2,
+    "eval_digest": "4" * 64,
+}, role="corpus_intake")
+assert call_fn(store, "release_gate", {"candidate": rel_child_defects}) is False
+refused(store, ["action", "apply", "--client", "rehearsal"], "submission_criteria", now=tick(), failed="release_gate_failed", body={
+    "action_type": "publish_release",
+    "request_id": "pub-boot2-defects",
+    "agent": "rehearsal",
+    "session": "corpus-rehearsal",
+    "role": "corpus_steward",
+    "parameters": {"search_release": rel_child_defects, "replaces": rel_boot2},
+})
+
+apply(store, "propose_release", "prop-boot2-pass", {
+    "search_release": rel_child_pass,
+    "manifest_digest": "5" * 64,
+    "corpus_commit": "1" * 40,
+    "recipe": "chunk-v2/bm25",
+    "parent": rel_boot2,
+    "sealed_documentation": 820,
+    "sealed_writing": 760,
+    "sealed_transcript": 525,
+    "authority_defects": 1,
+    "eval_digest": "6" * 64,
+}, role="corpus_intake")
+assert call_fn(store, "release_gate", {"candidate": rel_child_pass}) is True
+apply(store, "publish_release", "pub-boot2-pass", {"search_release": rel_child_pass, "replaces": rel_boot2}, role="corpus_steward")
+assert call_fn(store, "served_releases", {}) == 1
+assert call_fn(store, "served_releases", {"except": rel_child_pass}) == 0
+print("case record_release_eval: ok")
+
 # Case 6: withdraw (twice refused, withdrawn_items, restore).
 assert call_fn(store, "withdrawn_items", {}) == []
 
@@ -502,7 +674,7 @@ assert (inst_target / "corpus.sqlite").is_file()
 p_plan_after = subprocess.run(["bash", str(INSTALL_SH), "--plan"], text=True, capture_output=True, env=inst_env, timeout=60)
 assert p_plan_after.returncode == 0, (p_plan_after.returncode, p_plan_after.stdout, p_plan_after.stderr)
 plan_after = json.loads(p_plan_after.stdout)
-assert plan_after["status"] == "ok" and plan_after["from"]["version"] == 1 and plan_after["changes"] == [], plan_after
+assert plan_after["status"] == "ok" and plan_after["from"]["version"] == 2 and plan_after["changes"] == [], plan_after
 print("case install: ok")
 
 # Verify a failing rehearsal removes its scratch store before exiting 1.
