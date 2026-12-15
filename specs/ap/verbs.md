@@ -32,6 +32,9 @@ Purpose: an agent of any CLI learns from `ap` itself which verbs it has, the req
 | `measure` (and `ap` with no argument as the functions `cost`, `flow` and `share`) | `specs/ap/measure.md` |
 | `gate`, `review` | `specs/ap/gate.md`, `specs/ap/review.md`, and their sections of `crates/ap/README.md` |
 | `merge` | `specs/ap/merge.md` |
+| `wave` | `specs/ap/wave.md` |
+| `program` | `specs/ap/program.md` |
+| `lead` | `specs/ap/program.md` |
 
 Each verb's own refusals and exits are in its contract; this file holds only the argument lists above that reach no verb.
 

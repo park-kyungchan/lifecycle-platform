@@ -9,8 +9,8 @@
 use ap::host::{Answer, Reply, System};
 use ap::orchestrate::{
     AutomationRule, DurableState, EmitRequest, EventKind, Orchestrator, OutboxEntry, RiskTier,
-    RuleCondition, SessionAffinity, SessionState, StartRequest, StepRequest,
-    default_quota_weekly_low_rule, iso_week_year,
+    RuleCondition, SessionAffinity, SessionState, StartRequest, StepRequest, UNIT_USED,
+    default_quota_weekly_low_rule, effect_request_id, iso_week_year, use_check_command,
 };
 use serde_json::{Value, json};
 use std::{
@@ -647,6 +647,11 @@ impl System for FakeOnt {
             bytes: bytes.clone(),
             stdout: bytes,
         })
+    }
+
+    /// A fixed home without files, so the sandbox view of a `use_check` is the same on every host.
+    fn home(&self) -> Option<PathBuf> {
+        Some(PathBuf::from("/nonexistent-ap-orchestrate-test-home"))
     }
 }
 
@@ -3850,4 +3855,476 @@ fn default_unit_stalled_rule_formats_and_deduplicates_by_revision() {
         line.text,
         "unit_stalled: demo-unit state=accepted revision=r#7 cause=merge_check_failed"
     );
+}
+
+/// The answer of `ont get` for one object whose head holds `fields` (each a value).
+fn get_answer(kind: &str, key: &str, fields: &Value) -> Value {
+    let wrapped: serde_json::Map<String, Value> = fields
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| (k.clone(), json!({"kind": "value", "value": v})))
+        .collect();
+    json!({
+        "status": "ok",
+        "result": {
+            "objects": [{
+                "id": {
+                    "object_type": kind,
+                    "namespace": {"instance": "vps://palantirkc", "account": "root"},
+                    "native_key": key
+                },
+                "head": "r#1",
+                "observations": [{"revision": "r#1", "fields": wrapped}]
+            }]
+        }
+    })
+}
+
+fn used_rule(name: &str, event_kind: &str) -> AutomationRule {
+    AutomationRule {
+        effect_action: UNIT_USED.to_owned(),
+        ..store_rule(name, event_kind, Some("notify:local"))
+    }
+}
+
+fn emit_unit_event(orch: &Orchestrator, id: &str, kind: &str, payload: Value, at: u64) {
+    orch.emit_event(
+        &EmitRequest {
+            id: Some(id.to_owned()),
+            event_kind: kind.to_owned(),
+            session: None,
+            signal_kind: None,
+            payload,
+        },
+        t(at),
+    )
+    .unwrap();
+}
+
+fn applied_answer(outcome: &str) -> Value {
+    json!({"status": "ok", "result": {"outcome": outcome, "edits": []}})
+}
+
+// spec: specs/ap/orchestrate.md#R6
+// spec: specs/ap/orchestrate.md#R12
+// spec: specs/ap/orchestrate.md#R21
+#[test]
+fn effect_unit_used_runs_use_check_and_skips_free_text() {
+    let dir = TempDir::new("unit-used");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(used_rule("unit-used-on-install", "merge_installed"))
+        .unwrap();
+    orch.upsert_rule(used_rule("unit-used-on-run", "run_closed_for_use"))
+        .unwrap();
+
+    // The closed lists: `unit:used` watches only its two event kinds, and is never a fallback.
+    let err = orch
+        .upsert_rule(used_rule("used-on-finding", "finding_urgent"))
+        .unwrap_err();
+    assert_eq!(
+        (err.code, err.field.as_str()),
+        ("invalid_input", "event_kind")
+    );
+    let mut bad_fb = store_rule("bad-fb-used", "merge_installed", None);
+    bad_fb.fallback_action = Some(UNIT_USED.to_owned());
+    let err = orch.upsert_rule(bad_fb).unwrap_err();
+    assert_eq!(
+        (err.code, err.field.as_str()),
+        ("invalid_effect", "fallback_action")
+    );
+
+    assert_eq!(
+        use_check_command("Run it.\nuse_check: ap --version "),
+        Some("ap --version")
+    );
+    assert_eq!(use_check_command("- use_check: true"), Some("true"));
+    assert_eq!(use_check_command("see use_check: x in the notes"), None);
+    assert_eq!(use_check_command("use_check:   "), None);
+
+    // 1. A merged unit whose notes declare a use_check: the check runs in the sandbox and
+    //    record_use applies with the command and its trimmed stdout, request id `<rule>-<event>`.
+    emit_unit_event(
+        &orch,
+        "ev-a",
+        "merge_installed",
+        json!({"unit": "u-check"}),
+        1_796_000_000,
+    );
+    let mut fake = FakeOnt::default();
+    fake.push_ok(get_answer(
+        "unit",
+        "u-check",
+        &json!({"state": "merged", "use": "The teacher's next lesson run.", "notes": "first line\nuse_check: ap --version"}),
+    ));
+    fake.push_ok(json!("ap 9.9"));
+    fake.push_ok(applied_answer("applied"));
+    let tick = orch.tick_with(&mut fake, t(1_796_000_010)).unwrap();
+    assert_eq!(tick.rules_fired, 1);
+    assert_eq!(tick.executions.len(), 1);
+    let exec = &tick.executions[0];
+    assert_eq!(
+        (
+            exec.status.as_str(),
+            exec.action.as_str(),
+            exec.reason.as_deref()
+        ),
+        ("fired", "unit:used", Some("applied"))
+    );
+    assert_eq!(fake.calls.len(), 3);
+    assert_eq!(fake.calls[0].program, "ont");
+    assert_eq!(
+        fake.calls[0].args,
+        ["get", "--sql-store", "/fake/sql-store"]
+    );
+    assert_eq!(fake.calls[0].input["id"]["native_key"], "u-check");
+    let sandbox = &fake.calls[1];
+    assert!(sandbox.program.ends_with("bwrap"), "{}", sandbox.program);
+    let words = &sandbox.args;
+    assert!(words.iter().any(|w| w == "--unshare-net"));
+    assert!(
+        words
+            .windows(2)
+            .any(|w| w[0] == "--remount-ro" && w[1] == "/")
+    );
+    let scratch_ro = words
+        .windows(3)
+        .any(|w| w[0] == "--ro-bind" && w[1] == w[2] && w[1].contains("ap-use-check-"));
+    assert!(scratch_ro, "scratch directory bound read-only: {words:?}");
+    assert!(
+        !words
+            .windows(3)
+            .any(|w| w[0] == "--bind" && w[1].contains("ap-use-check-"))
+    );
+    assert!(words.windows(4).any(|w| w == ["10", "300", "bash", "-c"]));
+    assert_eq!(words.last().map(String::as_str), Some("ap --version"));
+    let apply = &fake.calls[2];
+    assert_eq!(
+        apply.args,
+        [
+            "action",
+            "apply",
+            "--client",
+            "ap",
+            "--sql-store",
+            "/fake/sql-store"
+        ]
+    );
+    assert_eq!(apply.input["action_type"], "record_use");
+    assert_eq!(apply.input["request_id"], "unit-used-on-install-ev-a");
+    assert_eq!(apply.input["role"], "lead");
+    assert_eq!(apply.input["parameters"]["unit"]["native_key"], "u-check");
+    let evidence = apply.input["parameters"]["evidence"].as_str().unwrap();
+    assert!(
+        evidence.starts_with("use_check: ap --version; exit 0; stdout: "),
+        "{evidence}"
+    );
+    assert!(evidence.contains("ap 9.9"), "{evidence}");
+    let state: DurableState =
+        serde_json::from_slice(&fs::read(dir.path().join("state.json")).unwrap()).unwrap();
+    assert!(state.inbox.iter().all(|e| e.processed));
+    assert!(state.effect_attempts.is_empty());
+
+    // 2. Replay of the same event id changes nothing and calls nothing.
+    emit_unit_event(
+        &orch,
+        "ev-a",
+        "merge_installed",
+        json!({"unit": "u-check"}),
+        1_796_000_020,
+    );
+    let mut fake = FakeOnt::default();
+    let tick = orch.tick_with(&mut fake, t(1_796_000_030)).unwrap();
+    assert!(tick.idle);
+    assert!(fake.calls.is_empty());
+
+    // 3. A free-text use without use_check and without a typed run stays owed: skipped, one read.
+    // 4. A use_check that exits non-zero never records use: effect_failed, then the fallback line.
+    // 5. An already used unit and 6. a unit not merged are skipped after one read.
+    emit_unit_event(
+        &orch,
+        "ev-b",
+        "merge_installed",
+        json!({"unit": "u-free"}),
+        1_796_000_040,
+    );
+    emit_unit_event(
+        &orch,
+        "ev-c",
+        "merge_installed",
+        json!({"unit": "u-fail"}),
+        1_796_000_041,
+    );
+    emit_unit_event(
+        &orch,
+        "ev-d",
+        "merge_installed",
+        json!({"unit": "u-used"}),
+        1_796_000_042,
+    );
+    emit_unit_event(
+        &orch,
+        "ev-e",
+        "merge_installed",
+        json!({"unit": "u-open"}),
+        1_796_000_043,
+    );
+    let mut fake = FakeOnt::default();
+    fake.push_ok(get_answer(
+        "unit",
+        "u-free",
+        &json!({"state": "done", "use": "The teacher uses it in Thursday's lesson.", "notes": "no check"}),
+    ));
+    fake.push_ok(get_answer(
+        "unit",
+        "u-fail",
+        &json!({"state": "merged", "use": "use_check: false"}),
+    ));
+    fake.push_refused(json!(""));
+    fake.push_ok(get_answer(
+        "unit",
+        "u-used",
+        &json!({"state": "merged", "use": "use_check: true", "used_at": "2026-12-01T00:00:00Z"}),
+    ));
+    fake.push_ok(get_answer(
+        "unit",
+        "u-open",
+        &json!({"state": "accepted", "use": "use_check: true"}),
+    ));
+    let tick = orch.tick_with(&mut fake, t(1_796_000_050)).unwrap();
+    let seen: Vec<(&str, &str, Option<&str>)> = tick
+        .executions
+        .iter()
+        .map(|e| (e.event_id.as_str(), e.status.as_str(), e.reason.as_deref()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("ev-b", "skipped", Some("free_text_use")),
+            ("ev-c", "effect_failed", Some("use_check_exit_3")),
+            ("ev-c", "fallback_fired", Some("use_check_exit_3")),
+            ("ev-d", "skipped", Some("already_used")),
+            ("ev-e", "skipped", Some("unit_not_merged")),
+        ]
+    );
+    assert_eq!(tick.rules_fired, 0);
+    assert_eq!(fake.calls.len(), 5);
+    assert!(
+        !fake
+            .calls
+            .iter()
+            .any(|c| c.input["action_type"] == "record_use")
+    );
+    let outbox = fs::read_to_string(dir.path().join("outbox.jsonl")).unwrap();
+    assert!(
+        outbox.contains("[fallback] unit:used u-fail: use_check_exit_3"),
+        "{outbox}"
+    );
+
+    // 7. A closed run of the unit named by the event: record_use with the run's key.
+    emit_unit_event(
+        &orch,
+        "ev-f",
+        "run_closed_for_use",
+        json!({"unit": "u-run", "run": "run-1"}),
+        1_796_000_060,
+    );
+    let mut fake = FakeOnt::default();
+    fake.push_ok(get_answer(
+        "unit",
+        "u-run",
+        &json!({"state": "merged", "use": "The run of the lesson replay."}),
+    ));
+    fake.push_ok(get_answer(
+        "run",
+        "run-1",
+        &json!({"status": "closed", "unit": {"object_type": "unit", "native_key": "u-run"}}),
+    ));
+    fake.push_ok(applied_answer("already_applied"));
+    let tick = orch.tick_with(&mut fake, t(1_796_000_070)).unwrap();
+    assert_eq!(tick.executions[0].status, "fired");
+    assert_eq!(
+        tick.executions[0].reason.as_deref(),
+        Some("already_applied")
+    );
+    assert_eq!(fake.calls[1].input["id"]["object_type"], "run");
+    assert_eq!(fake.calls[2].input["request_id"], "unit-used-on-run-ev-f");
+    assert_eq!(fake.calls[2].input["parameters"]["evidence"], "run: run-1");
+
+    // 7b. The event id of deploy/README.md (`merge-installed:<unit>`) holds a colon, which `ont`
+    //     refuses in a request id: the effect sends an admitted, deterministic one instead.
+    emit_unit_event(
+        &orch,
+        "merge-installed:u-demo",
+        "merge_installed",
+        json!({"unit": "u-demo"}),
+        1_796_000_072,
+    );
+    let mut fake = FakeOnt::default();
+    fake.push_ok(get_answer(
+        "unit",
+        "u-demo",
+        &json!({"state": "merged", "use": "use_check: true"}),
+    ));
+    fake.push_ok(json!(""));
+    fake.push_ok(applied_answer("applied"));
+    let tick = orch.tick_with(&mut fake, t(1_796_000_074)).unwrap();
+    assert_eq!(tick.executions[0].status, "fired");
+    let sent = fake.calls[2].input["request_id"].as_str().unwrap();
+    assert!(ont_admits_request_id(sent), "{sent}");
+    assert_eq!(
+        sent,
+        effect_request_id("unit-used-on-install", "merge-installed:u-demo")
+    );
+    assert!(
+        sent.starts_with("unit-used-on-install-merge-installed_u-demo-"),
+        "{sent}"
+    );
+
+    // 8. A store failure is tried again on a later tick, effect_failed recorded once.
+    emit_unit_event(
+        &orch,
+        "ev-h",
+        "merge_installed",
+        json!({"unit": "u-busy"}),
+        1_796_000_080,
+    );
+    let mut fake = FakeOnt::default();
+    fake.push_ok(json!("not an answer"));
+    let tick = orch.tick_with(&mut fake, t(1_796_000_090)).unwrap();
+    assert_eq!(tick.executions.len(), 1);
+    assert_eq!(
+        tick.executions[0].reason.as_deref(),
+        Some("store_answer_unreadable")
+    );
+    let mut fake = FakeOnt::default();
+    fake.push_ok(get_answer(
+        "unit",
+        "u-busy",
+        &json!({"state": "merged", "use": "use_check: true"}),
+    ));
+    fake.push_ok(json!(""));
+    fake.push_ok(applied_answer("applied"));
+    let tick = orch.tick_with(&mut fake, t(1_796_000_100)).unwrap();
+    let statuses: Vec<&str> = tick.executions.iter().map(|e| e.status.as_str()).collect();
+    assert_eq!(statuses, ["fired"]);
+    assert_eq!(
+        fake.calls[2].input["parameters"]["evidence"],
+        "use_check: true; exit 0; stdout: \"\""
+    );
+
+    // 9. Attempts started by ticks that never finished (cut during a use_check) end the effect
+    //    once the budget `1 + max_retries` is spent, without running it or recording use.
+    emit_unit_event(
+        &orch,
+        "ev-g",
+        "merge_installed",
+        json!({"unit": "u-cut"}),
+        1_796_000_110,
+    );
+    let mut state: DurableState =
+        serde_json::from_slice(&fs::read(dir.path().join("state.json")).unwrap()).unwrap();
+    state.effect_attempts.insert(
+        "ev-g".to_owned(),
+        BTreeMap::from([("unit-used-on-install".to_owned(), 4)]),
+    );
+    fs::write(
+        dir.path().join("state.json"),
+        serde_json::to_vec(&state).unwrap(),
+    )
+    .unwrap();
+    let mut fake = FakeOnt::default();
+    let tick = orch.tick_with(&mut fake, t(1_796_000_120)).unwrap();
+    assert!(fake.calls.is_empty());
+    assert_eq!(tick.executions[0].status, "effect_failed");
+    assert_eq!(
+        tick.executions[0].reason.as_deref(),
+        Some("attempts_exhausted")
+    );
+    assert_eq!(tick.executions[1].status, "fallback_fired");
+    let state: DurableState =
+        serde_json::from_slice(&fs::read(dir.path().join("state.json")).unwrap()).unwrap();
+    assert!(state.inbox.iter().all(|e| e.processed));
+    assert!(state.effect_attempts.is_empty());
+}
+
+/// The rule of `ont action apply` for a request id (`valid_request_id` of the engine).
+fn ont_admits_request_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+// spec: specs/ap/orchestrate.md#R21
+#[test]
+fn effect_request_id_is_admitted_by_ont_and_deterministic() {
+    // An admitted `<rule>-<event_id>` is kept as it is.
+    assert_eq!(
+        effect_request_id("unit-used-on-install", "ev-a"),
+        "unit-used-on-install-ev-a"
+    );
+    let long_event = "merge-installed-academy-ops-v4-cli-ontology-01";
+    let cases = [
+        ("unit-used-on-install", "merge-installed:u-demo"),
+        ("unit-used-on-install", long_event),
+        ("unit-used-on-run", "run/closed#1"),
+        ("r", &"x".repeat(128)),
+        ("rule:with/colon#", "ev"),
+    ];
+    for (rule, ev) in cases {
+        let id = effect_request_id(rule, ev);
+        assert!(ont_admits_request_id(&id), "{rule} {ev} -> {id}");
+        assert_eq!(id, effect_request_id(rule, ev), "deterministic");
+    }
+    // Over 64 bytes `<rule>-<event_id>` is mapped, and two events sharing a long prefix differ.
+    assert!(format!("unit-used-on-install-{long_event}").len() > 64);
+    assert_ne!(
+        effect_request_id("unit-used-on-install", long_event),
+        effect_request_id(
+            "unit-used-on-install",
+            "merge-installed-academy-ops-v4-cli-ontology-02"
+        )
+    );
+    // Sanitizing alone would make these equal; the digest keeps them apart.
+    assert_ne!(effect_request_id("r", "a:b"), effect_request_id("r", "a/b"));
+    assert_ne!(
+        effect_request_id("a", "b:c"),
+        effect_request_id("a-b", ":c")
+    );
+}
+
+// spec: specs/ap/orchestrate.md#R21
+#[test]
+fn declared_orchestrate_rules_ship_disabled_and_register() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let bytes = fs::read(repo_root.join("deploy/orchestrate-rules.json")).unwrap();
+    let file: Value = serde_json::from_slice(&bytes).unwrap();
+    let rules = file["rules"].as_array().unwrap();
+    let mut kinds: Vec<&str> = Vec::new();
+    let dir = TempDir::new("declared-rules");
+    let orch = Orchestrator::new(dir.path());
+    for r in rules {
+        assert!(r["purpose"].as_str().is_some_and(|p| !p.is_empty()), "{r}");
+        let rule: AutomationRule = serde_json::from_value(r.clone()).unwrap();
+        assert!(!rule.enabled, "rule {} ships disabled", rule.name);
+        assert_eq!(rule.effect_action, UNIT_USED);
+        assert_eq!(rule.fallback_action.as_deref(), Some("notify:local"));
+        kinds.push(r["event_kind"].as_str().unwrap());
+        orch.upsert_rule(rule).unwrap();
+    }
+    kinds.sort_unstable();
+    assert_eq!(kinds, ["merge_installed", "run_closed_for_use"]);
+    // Registered disabled, the rules leave an event unprocessed by no effect and the tick calls nothing.
+    emit_unit_event(
+        &orch,
+        "ev-x",
+        "merge_installed",
+        json!({"unit": "u-x"}),
+        1_796_000_000,
+    );
+    let mut fake = FakeOnt::default();
+    let tick = orch.tick_with(&mut fake, t(1_796_000_010)).unwrap();
+    assert!(tick.executions.is_empty());
+    assert!(fake.calls.is_empty());
 }
