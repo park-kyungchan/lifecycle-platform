@@ -1,0 +1,414 @@
+//! The wire client against a mock PostgreSQL server on a loopback socket
+//! (`specs/ont/store-pg.md` R1 to R8); offline.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+use ont_pg::scram::{ScramClient, base64_decode, base64_encode, hi, hmac_sha256};
+use ont_pg::wire::{OID_TEXT, OID_UNKNOWN};
+use ont_pg::{Password, PgConfig, PgConn, PgError, PgParam, code_of};
+use sha2::{Digest, Sha256};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::thread::JoinHandle;
+
+const PASSWORD: &str = "s3cret-Synthetic-PW";
+
+fn read_msg(s: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
+    let mut head = [0u8; 5];
+    s.read_exact(&mut head).ok()?;
+    let len = i32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize - 4;
+    let mut body = vec![0u8; len];
+    s.read_exact(&mut body).ok()?;
+    Some((head[0], body))
+}
+
+fn send(s: &mut TcpStream, tag: u8, body: &[u8]) {
+    let mut out = vec![tag];
+    out.extend_from_slice(&(body.len() as i32 + 4).to_be_bytes());
+    out.extend_from_slice(body);
+    let _ = s.write_all(&out);
+}
+
+fn auth(kind: i32, rest: &[u8]) -> Vec<u8> {
+    [&kind.to_be_bytes()[..], rest].concat()
+}
+
+/// The startup message's parameters.
+fn read_startup(s: &mut TcpStream) -> Vec<(String, String)> {
+    let mut len = [0u8; 4];
+    s.read_exact(&mut len).unwrap();
+    let mut body = vec![0u8; i32::from_be_bytes(len) as usize - 4];
+    s.read_exact(&mut body).unwrap();
+    assert_eq!(&body[..4], &196_608i32.to_be_bytes());
+    let words: Vec<String> = body[4..]
+        .split(|b| *b == 0)
+        .map(|w| String::from_utf8(w.to_vec()).unwrap())
+        .collect();
+    words
+        .chunks(2)
+        .filter(|c| c.len() == 2 && !c[0].is_empty())
+        .map(|c| (c[0].clone(), c[1].clone()))
+        .collect()
+}
+
+fn ready(s: &mut TcpStream, status: u8) {
+    send(s, b'Z', &[status]);
+}
+
+fn after_auth(s: &mut TcpStream) {
+    send(s, b'R', &auth(0, &[]));
+    send(s, b'S', b"server_version\x0017.2\x00");
+    send(s, b'K', &[0, 0, 0, 1, 0, 0, 0, 2]);
+    ready(s, b'I');
+}
+
+/// The server side of SCRAM-SHA-256; `tamper` breaks its signature.
+/// Answers whether the client's proof held.
+fn scram_server(s: &mut TcpStream, password: &[u8], tamper: bool) -> bool {
+    send(s, b'R', &auth(10, b"SCRAM-SHA-256\x00\x00"));
+    let (tag, body) = read_msg(s).unwrap();
+    assert_eq!(tag, b'p');
+    let mech_end = body.iter().position(|b| *b == 0).unwrap();
+    assert_eq!(&body[..mech_end], b"SCRAM-SHA-256");
+    let first = String::from_utf8(body[mech_end + 5..].to_vec()).unwrap();
+    let bare = first.strip_prefix("n,,").unwrap().to_string();
+    assert!(bare.starts_with("n=,r="), "{bare}");
+    let client_nonce = bare.strip_prefix("n=,r=").unwrap();
+    let salt = b"synthetic-salt";
+    let server_first = format!("r={client_nonce}srvNonce,s={},i=4096", base64_encode(salt));
+    send(s, b'R', &auth(11, server_first.as_bytes()));
+    let (tag, body) = read_msg(s).unwrap();
+    assert_eq!(tag, b'p');
+    let fin = String::from_utf8(body).unwrap();
+    let (without_proof, proof) = fin.rsplit_once(",p=").unwrap();
+    let salted = hi(password, salt, 4096);
+    let stored: [u8; 32] = Sha256::digest(hmac_sha256(&salted, b"Client Key")).into();
+    let auth_message = format!("{bare},{server_first},{without_proof}");
+    let signature = hmac_sha256(&stored, auth_message.as_bytes());
+    let key: Vec<u8> = base64_decode(proof)
+        .unwrap()
+        .iter()
+        .zip(signature)
+        .map(|(a, b)| a ^ b)
+        .collect();
+    let ok = Sha256::digest(&key)[..] == stored[..];
+    let mut server_sig = hmac_sha256(
+        &hmac_sha256(&salted, b"Server Key"),
+        auth_message.as_bytes(),
+    );
+    if tamper {
+        server_sig[0] ^= 1;
+    }
+    send(
+        s,
+        b'R',
+        &auth(12, format!("v={}", base64_encode(&server_sig)).as_bytes()),
+    );
+    ok
+}
+
+fn mock<T: Send + 'static>(
+    f: impl FnOnce(TcpStream) -> T + Send + 'static,
+) -> (u16, JoinHandle<T>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || f(listener.accept().unwrap().0));
+    (port, handle)
+}
+
+fn config(port: u16) -> PgConfig {
+    let mut c = PgConfig::new("127.0.0.1", port, "ont_writer", "ont");
+    c.password = Some(Password::new(PASSWORD));
+    c.statement_timeout_ms = 5000;
+    c
+}
+
+fn error_body(code: &str, message: &str) -> Vec<u8> {
+    format!("SERROR\0C{code}\0M{message}\0\0").into_bytes()
+}
+
+// spec: specs/ont/store-pg.md#R3
+#[test]
+fn scram_matches_rfc_7677_example() {
+    let mut c = ScramClient::new("user", b"pencil", "rOprNGfwEbeRWgbNEkqO");
+    assert_eq!(c.client_first(), "n,,n=user,r=rOprNGfwEbeRWgbNEkqO");
+    let server_first =
+        "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
+    assert_eq!(
+        c.client_final(server_first).unwrap(),
+        "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+    );
+    assert_eq!(
+        c.verify_server_final("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="),
+        Ok(())
+    );
+    assert!(
+        c.verify_server_final("v=7rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=")
+            .is_err()
+    );
+    assert!(c.verify_server_final("e=invalid-proof").is_err());
+    // RFC 4231 test case 2.
+    let mac = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+    let hex: String = mac.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        hex,
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    );
+    for text in ["", "f", "fo", "foo", "foob", "fooba", "foobar"] {
+        assert_eq!(
+            base64_decode(&base64_encode(text.as_bytes())).unwrap(),
+            text.as_bytes()
+        );
+    }
+    assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    assert_eq!(base64_decode("Zm9=YmFy"), None);
+    // A server nonce that does not extend the client's, or a bad count.
+    let mut c = ScramClient::new("", b"pw", "abc");
+    assert!(c.client_final("r=xyz,s=QUJD,i=4096").is_err());
+    assert!(c.client_final("r=abcd,s=QUJD,i=0").is_err());
+    assert!(c.client_final("r=abcd,s=QUJD,i=2000000").is_err());
+    assert!(c.client_final("m=ext,r=abcd,s=QUJD,i=4096").is_err());
+}
+
+// spec: specs/ont/store-pg.md#R1
+// spec: specs/ont/store-pg.md#R2
+// spec: specs/ont/store-pg.md#R4
+// spec: specs/ont/store-pg.md#R5
+// spec: specs/ont/store-pg.md#R6
+#[test]
+fn connects_with_scram_and_runs_queries() {
+    let (port, server) = mock(|mut s| {
+        let startup = read_startup(&mut s);
+        assert!(
+            scram_server(&mut s, PASSWORD.as_bytes(), false),
+            "client proof"
+        );
+        after_auth(&mut s);
+        let mut log = vec![];
+        // Simple query.
+        let (tag, body) = read_msg(&mut s).unwrap();
+        log.push((tag, body));
+        send(&mut s, b'T', b"\x00\x01x\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x19\xff\xff\xff\xff\xff\xff\x00\x00");
+        send(&mut s, b'D', b"\x00\x01\x00\x00\x00\x01a");
+        send(&mut s, b'C', b"SELECT 1\0");
+        ready(&mut s, b'I');
+        // Extended query: Parse, Bind, Describe, Execute, Sync.
+        for _ in 0..5 {
+            log.push(read_msg(&mut s).unwrap());
+        }
+        send(&mut s, b'1', &[]);
+        send(&mut s, b'2', &[]);
+        send(&mut s, b'T', b"\x00\x02a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x19\xff\xff\xff\xff\xff\xff\x00\x00b\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x19\xff\xff\xff\xff\xff\xff\x00\x00");
+        send(&mut s, b'D', b"\x00\x02\x00\x00\x00\x01v\xff\xff\xff\xff");
+        send(&mut s, b'C', b"SELECT 1\0");
+        ready(&mut s, b'T');
+        // An error in the extended query: the server skips to Sync.
+        for _ in 0..5 {
+            log.push(read_msg(&mut s).unwrap());
+        }
+        send(&mut s, b'1', &[]);
+        send(&mut s, b'E', &error_body("23505", "duplicate key value"));
+        ready(&mut s, b'E');
+        // Rollback, savepoint, insert count.
+        for _ in 0..2 {
+            log.push(read_msg(&mut s).unwrap());
+            send(&mut s, b'C', b"ROLLBACK\0");
+            ready(&mut s, b'I');
+        }
+        for _ in 0..5 {
+            log.push(read_msg(&mut s).unwrap());
+        }
+        send(&mut s, b'C', b"INSERT 0 3\0");
+        ready(&mut s, b'I');
+        log.push(read_msg(&mut s).unwrap());
+        (startup, log)
+    });
+    let mut conn = PgConn::connect(&config(port)).unwrap();
+    assert_eq!(conn.transaction_status(), b'I');
+    assert_eq!(conn.server_parameter("server_version"), Some("17.2"));
+    let sets = conn.simple_query("SELECT 'a' AS x").unwrap();
+    assert_eq!(sets.len(), 1);
+    assert_eq!(sets[0].columns[0].name, "x");
+    assert_eq!(sets[0].columns[0].type_oid, OID_TEXT);
+    assert_eq!(sets[0].rows[0].get(0), Some("a"));
+    let rows = conn
+        .query(
+            "SELECT $1, $2",
+            &[PgParam::text("v"), PgParam::null(OID_UNKNOWN)],
+        )
+        .unwrap();
+    assert_eq!(rows.rows[0].0, vec![Some("v".to_string()), None]);
+    assert_eq!(conn.transaction_status(), b'T');
+    let err = conn
+        .execute("INSERT INTO t VALUES ($1)", &[PgParam::int8(7)])
+        .unwrap_err();
+    assert_eq!(
+        (err.code, err.sqlstate.as_deref()),
+        ("conflict", Some("23505"))
+    );
+    assert_eq!(conn.transaction_status(), b'E');
+    conn.rollback().unwrap();
+    assert!(conn.savepoint("Bad name").is_err());
+    conn.rollback_to_savepoint("sp_1").unwrap();
+    assert_eq!(conn.execute("INSERT", &[PgParam::bool(true)]).unwrap(), 3);
+    assert!(conn.query("SELECT '\0'", &[]).is_err());
+    drop(conn);
+    let (startup, log) = server.join().unwrap();
+    let get = |k: &str| {
+        startup
+            .iter()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.as_str())
+    };
+    assert_eq!(get("user"), Some("ont_writer"));
+    assert_eq!(get("database"), Some("ont"));
+    assert_eq!(get("application_name"), Some("ont-pg"));
+    assert_eq!(get("client_encoding"), Some("UTF8"));
+    assert_eq!(get("statement_timeout"), Some("5000"));
+    assert!(startup.iter().all(|(_, v)| !v.contains(PASSWORD)));
+    assert_eq!(log[0], (b'Q', b"SELECT 'a' AS x\0".to_vec()));
+    let tags: Vec<u8> = log[1..6].iter().map(|m| m.0).collect();
+    assert_eq!(tags, b"PBDES");
+    // Parse: names, text, two parameter types.
+    assert_eq!(
+        log[1].1,
+        b"\0SELECT $1, $2\0\x00\x02\x00\x00\x00\x19\x00\x00\x00\x00".to_vec()
+    );
+    // Bind: no format codes (text), "v", NULL, text results.
+    assert_eq!(
+        log[2].1,
+        b"\0\0\x00\x00\x00\x02\x00\x00\x00\x01v\xff\xff\xff\xff\x00\x00".to_vec()
+    );
+    assert_eq!(log[3].1, b"P\0".to_vec());
+    assert_eq!(log[4].1, b"\0\x00\x00\x00\x00".to_vec());
+    assert!(log[6].1.ends_with(b"\x00\x01\x00\x00\x00\x14"), "int8 type");
+    assert!(log[7].1.ends_with(b"\x00\x00\x00\x017\x00\x00"));
+    assert_eq!(log[11], (b'Q', b"ROLLBACK\0".to_vec()));
+    assert_eq!(log[12], (b'Q', b"ROLLBACK TO SAVEPOINT sp_1\0".to_vec()));
+    assert!(log[14].1.ends_with(b"\x00\x00\x00\x01t\x00\x00"));
+    assert_eq!(log[18].0, b'X', "terminate on drop");
+}
+
+// spec: specs/ont/store-pg.md#R3
+#[test]
+fn refuses_other_methods_and_a_false_server() {
+    for kind in [3, 5] {
+        let (port, server) = mock(move |mut s| {
+            read_startup(&mut s);
+            send(&mut s, b'R', &auth(kind, b"salt"));
+            read_msg(&mut s)
+        });
+        let err = PgConn::connect(&config(port)).unwrap_err();
+        assert_eq!(err.code, "store_failure");
+        assert!(err.message.contains("only SCRAM-SHA-256"), "{err}");
+        assert_eq!(server.join().unwrap(), None, "no password message was sent");
+    }
+    let (port, server) = mock(|mut s| {
+        read_startup(&mut s);
+        send(&mut s, b'R', &auth(10, b"SCRAM-SHA-256-PLUS\x00\x00"));
+        read_msg(&mut s)
+    });
+    assert!(PgConn::connect(&config(port)).is_err());
+    assert_eq!(server.join().unwrap(), None);
+    let (port, server) = mock(|mut s| {
+        read_startup(&mut s);
+        let ok = scram_server(&mut s, PASSWORD.as_bytes(), true);
+        after_auth(&mut s);
+        ok
+    });
+    let err = PgConn::connect(&config(port)).unwrap_err();
+    assert!(err.message.contains("signature"), "{err}");
+    assert!(server.join().unwrap());
+    // A server that skips the final message cannot end the exchange.
+    let (port, server) = mock(|mut s| {
+        read_startup(&mut s);
+        send(&mut s, b'R', &auth(10, b"SCRAM-SHA-256\x00\x00"));
+        read_msg(&mut s);
+        after_auth(&mut s);
+    });
+    assert!(PgConn::connect(&config(port)).is_err());
+    server.join().unwrap();
+    // Trust: AuthenticationOk at once.
+    let (port, server) = mock(|mut s| {
+        read_startup(&mut s);
+        after_auth(&mut s);
+        read_msg(&mut s)
+    });
+    let conn = PgConn::connect(&PgConfig::new("127.0.0.1", port, "u", "d")).unwrap();
+    drop(conn);
+    assert_eq!(server.join().unwrap().map(|m| m.0), Some(b'X'));
+}
+
+// spec: specs/ont/store-pg.md#R7
+#[test]
+fn maps_sqlstate_to_store_codes() {
+    for (state, code) in [
+        ("40001", "store_busy"),
+        ("55P03", "store_busy"),
+        ("57014", "store_busy"),
+        ("23505", "conflict"),
+        ("23503", "store_failure"),
+        ("42P01", "store_failure"),
+    ] {
+        assert_eq!(code_of(state), code);
+        let e = PgError::server(state, "m");
+        assert_eq!(e.refusal().code, code);
+        assert!(e.refusal().violations.is_empty());
+    }
+    let long = "é".repeat(300);
+    assert!(PgError::server("XX000", &long).message.len() <= 200);
+    assert_eq!(PgError::client("x").sqlstate, None);
+    assert_eq!(
+        PgError::server("40001", "could not serialize").to_string(),
+        "store_busy (sqlstate 40001): could not serialize"
+    );
+}
+
+// spec: specs/ont/store-pg.md#R8
+#[test]
+fn keeps_the_password_out_of_sight_and_breaks_on_bad_frames() {
+    let c = config(1);
+    assert!(!format!("{c:?}").contains(PASSWORD));
+    assert!(format!("{c:?}").contains("Password(<redacted>)"));
+    let (port, server) = mock(|mut s| {
+        read_startup(&mut s);
+        send(&mut s, b'R', &auth(10, b"SCRAM-SHA-256\x00\x00"));
+        read_msg(&mut s);
+        send(
+            &mut s,
+            b'E',
+            &error_body(
+                "28P01",
+                "password authentication failed for user \"ont_writer\"",
+            ),
+        );
+    });
+    let err = PgConn::connect(&config(port)).unwrap_err();
+    server.join().unwrap();
+    assert_eq!(err.sqlstate.as_deref(), Some("28P01"));
+    assert!(!err.to_string().contains(PASSWORD) && !format!("{err:?}").contains(PASSWORD));
+    // A bad length breaks the connection; later calls touch no socket.
+    let (port, server) = mock(|mut s| {
+        read_startup(&mut s);
+        after_auth(&mut s);
+        read_msg(&mut s);
+        s.write_all(&[b'Z', 0, 0, 0, 2]).unwrap();
+        read_msg(&mut s)
+    });
+    let mut conn = PgConn::connect(&config(port)).unwrap();
+    assert_eq!(
+        conn.simple_query("SELECT 1").unwrap_err().code,
+        "store_failure"
+    );
+    let again = conn.simple_query("SELECT 1").unwrap_err();
+    assert!(again.message.contains("broken"), "{again}");
+    drop(conn);
+    assert_eq!(server.join().unwrap(), None);
+    // A password file: its first line.
+    let dir = std::env::temp_dir().join(format!("ont-pg-wire-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("pw");
+    std::fs::write(&file, format!("{PASSWORD}\nsecond\n")).unwrap();
+    assert_eq!(Password::from_file(&file).unwrap(), Password::new(PASSWORD));
+    let missing = Password::from_file(&dir.join("none")).unwrap_err();
+    assert!(!missing.message.contains("none"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

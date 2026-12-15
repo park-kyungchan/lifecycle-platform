@@ -1,0 +1,635 @@
+//! A synchronous client of the PostgreSQL protocol 3.0 over
+//! `std::net::TcpStream` (`specs/ont/store-pg.md` R1 to R8): startup,
+//! SCRAM-SHA-256, the simple and the extended query with text parameters,
+//! transactions and the mapping of SQLSTATE to the store's codes.
+use crate::scram::{ScramClient, base64_encode};
+use ont_core::schema::valid_name;
+use ont_sql::Refusal;
+use std::fmt;
+use std::io::{BufReader, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::Duration;
+
+const PROTOCOL_3: i32 = 196_608;
+/// The largest backend message read; a longer one breaks the connection.
+pub const MAX_MESSAGE_BYTES: usize = 1 << 30;
+const MAX_ERROR_BYTES: usize = 200;
+const SCRAM: &str = "SCRAM-SHA-256";
+
+pub const OID_UNKNOWN: u32 = 0;
+pub const OID_BOOL: u32 = 16;
+pub const OID_INT8: u32 = 20;
+pub const OID_TEXT: u32 = 25;
+pub const OID_FLOAT8: u32 = 701;
+pub const OID_JSONB: u32 = 3802;
+
+/// A password: its bytes are zeroed on drop and never shown by `Debug`.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Password(Vec<u8>);
+impl Password {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self(text.into().into_bytes())
+    }
+    /// The first line of a file (without its line end); the error names
+    /// neither the content nor the path.
+    pub fn from_file(path: &std::path::Path) -> Result<Self, PgError> {
+        let mut bytes =
+            std::fs::read(path).map_err(|_| PgError::client("password file is unreadable"))?;
+        let line = bytes.split(|b| *b == b'\n').next().unwrap_or_default();
+        let password = Self(line.strip_suffix(b"\r").unwrap_or(line).to_vec());
+        bytes.iter_mut().for_each(|b| *b = 0);
+        std::hint::black_box(&bytes);
+        Ok(password)
+    }
+}
+impl Drop for Password {
+    fn drop(&mut self) {
+        self.0.iter_mut().for_each(|b| *b = 0);
+        std::hint::black_box(&self.0);
+    }
+}
+impl fmt::Debug for Password {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Password(<redacted>)")
+    }
+}
+
+/// Where and as whom to connect. `Debug` shows no password.
+#[derive(Debug, Clone)]
+pub struct PgConfig {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub database: String,
+    pub password: Option<Password>,
+    pub application_name: String,
+    pub connect_timeout: Duration,
+    /// The read and write timeout of the socket; `None` waits forever.
+    pub io_timeout: Option<Duration>,
+    /// Sent as the startup parameter `statement_timeout` when not 0.
+    pub statement_timeout_ms: u64,
+}
+impl PgConfig {
+    pub fn new(host: &str, port: u16, user: &str, database: &str) -> Self {
+        Self {
+            host: host.to_string(),
+            port,
+            user: user.to_string(),
+            database: database.to_string(),
+            password: None,
+            application_name: "ont-pg".to_string(),
+            connect_timeout: Duration::from_secs(10),
+            io_timeout: Some(Duration::from_secs(60)),
+            statement_timeout_ms: 0,
+        }
+    }
+}
+
+/// A failure: `code` is the store's code (R7), `sqlstate` the server's
+/// when it sent one, `message` at most 200 bytes and never a password.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgError {
+    pub code: &'static str,
+    pub sqlstate: Option<String>,
+    pub message: String,
+}
+impl PgError {
+    pub fn server(sqlstate: &str, message: &str) -> Self {
+        Self {
+            code: code_of(sqlstate),
+            sqlstate: Some(sqlstate.to_string()),
+            message: cut(message),
+        }
+    }
+    pub fn client(message: &str) -> Self {
+        Self {
+            code: "store_failure",
+            sqlstate: None,
+            message: cut(message),
+        }
+    }
+    /// The store refusal of this failure (no violations).
+    pub fn refusal(&self) -> Refusal {
+        Refusal {
+            code: self.code,
+            violations: Vec::new(),
+        }
+    }
+}
+impl fmt::Display for PgError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.sqlstate {
+            Some(s) => write!(f, "{} (sqlstate {s}): {}", self.code, self.message),
+            None => write!(f, "{}: {}", self.code, self.message),
+        }
+    }
+}
+impl std::error::Error for PgError {}
+
+/// The store's code of a SQLSTATE (R7).
+pub fn code_of(sqlstate: &str) -> &'static str {
+    match sqlstate {
+        "40001" | "55P03" | "57014" => "store_busy",
+        "23505" => "conflict",
+        _ => "store_failure",
+    }
+}
+
+fn cut(text: &str) -> String {
+    let mut end = text.len().min(MAX_ERROR_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.get(..end).unwrap_or_default().to_string()
+}
+
+/// One parameter of the extended query, sent in text form: its type OID
+/// (`OID_UNKNOWN` lets the server infer it) and its text, `None` for NULL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgParam {
+    pub type_oid: u32,
+    pub value: Option<String>,
+}
+impl PgParam {
+    pub fn null(type_oid: u32) -> Self {
+        Self {
+            type_oid,
+            value: None,
+        }
+    }
+    pub fn text(value: impl Into<String>) -> Self {
+        Self {
+            type_oid: OID_TEXT,
+            value: Some(value.into()),
+        }
+    }
+    pub fn untyped(value: impl Into<String>) -> Self {
+        Self {
+            type_oid: OID_UNKNOWN,
+            value: Some(value.into()),
+        }
+    }
+    pub fn int8(value: i64) -> Self {
+        Self {
+            type_oid: OID_INT8,
+            value: Some(value.to_string()),
+        }
+    }
+    pub fn bool(value: bool) -> Self {
+        Self {
+            type_oid: OID_BOOL,
+            value: Some(if value { "t" } else { "f" }.to_string()),
+        }
+    }
+    pub fn float8(value: f64) -> Self {
+        let text = if value.is_nan() {
+            "NaN".to_string()
+        } else if value.is_infinite() {
+            if value > 0.0 { "Infinity" } else { "-Infinity" }.to_string()
+        } else {
+            format!("{value:?}")
+        };
+        Self {
+            type_oid: OID_FLOAT8,
+            value: Some(text),
+        }
+    }
+    pub fn jsonb(value: impl Into<String>) -> Self {
+        Self {
+            type_oid: OID_JSONB,
+            value: Some(value.into()),
+        }
+    }
+}
+
+/// A column of a result: its name and type OID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgColumn {
+    pub name: String,
+    pub type_oid: u32,
+}
+
+/// A row in text form; `None` is NULL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgRow(pub Vec<Option<String>>);
+impl PgRow {
+    pub fn get(&self, i: usize) -> Option<&str> {
+        self.0.get(i).and_then(|v| v.as_deref())
+    }
+}
+
+/// The answer of one statement: columns, rows and the command tag.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PgRows {
+    pub columns: Vec<PgColumn>,
+    pub rows: Vec<PgRow>,
+    pub command: String,
+}
+impl PgRows {
+    /// The count at the end of the command tag (`INSERT 0 3` is 3), else 0.
+    pub fn rows_affected(&self) -> u64 {
+        self.command
+            .rsplit(' ')
+            .next()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0)
+    }
+}
+
+/// A reader of one message body.
+struct Body<'a>(&'a [u8]);
+impl<'a> Body<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], PgError> {
+        let (head, rest) = self.0.split_at_checked(n).ok_or_else(short)?;
+        self.0 = rest;
+        Ok(head)
+    }
+    fn i16(&mut self) -> Result<i16, PgError> {
+        let b = self.take(2)?;
+        Ok(i16::from_be_bytes([b[0], b[1]]))
+    }
+    fn i32(&mut self) -> Result<i32, PgError> {
+        let b = self.take(4)?;
+        Ok(i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn cstr(&mut self) -> Result<String, PgError> {
+        let end = self.0.iter().position(|b| *b == 0).ok_or_else(short)?;
+        let text = utf8(self.take(end)?)?;
+        self.take(1)?;
+        Ok(text)
+    }
+}
+fn short() -> PgError {
+    PgError::client("protocol violation: short message")
+}
+fn utf8(b: &[u8]) -> Result<String, PgError> {
+    String::from_utf8(b.to_vec()).map_err(|_| PgError::client("protocol violation: not UTF-8"))
+}
+
+/// One frame: the tag (none for the startup message), the length, the body.
+fn frame(out: &mut Vec<u8>, tag: Option<u8>, body: &[u8]) -> Result<(), PgError> {
+    let len = i32::try_from(body.len() + 4).map_err(|_| PgError::client("message too long"))?;
+    out.extend(tag);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(body);
+    Ok(())
+}
+fn cstr(out: &mut Vec<u8>, text: &str) -> Result<(), PgError> {
+    if text.contains('\0') {
+        return Err(PgError::client("text holds a NUL byte"));
+    }
+    out.extend_from_slice(text.as_bytes());
+    out.push(0);
+    Ok(())
+}
+
+fn parse_error(body: &[u8]) -> PgError {
+    let (mut code, mut message) = (String::new(), String::new());
+    let mut fields = Body(body);
+    while let Some((&kind, _)) = fields.0.split_first() {
+        if kind == 0 || fields.take(1).is_err() {
+            break;
+        }
+        let Ok(value) = fields.cstr() else { break };
+        match kind {
+            b'C' => code = value,
+            b'M' => message = value,
+            _ => {}
+        }
+    }
+    PgError::server(&code, &message)
+}
+
+/// A connection. A socket or protocol failure breaks it: every later call
+/// answers `store_failure` (R8).
+pub struct PgConn {
+    reader: BufReader<TcpStream>,
+    writer: TcpStream,
+    status: u8,
+    broken: bool,
+    parameters: Vec<(String, String)>,
+}
+
+impl fmt::Debug for PgConn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PgConn")
+            .field("status", &char::from(self.status))
+            .field("broken", &self.broken)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for PgConn {
+    fn drop(&mut self) {
+        if !self.broken {
+            let _ = self.writer.write_all(&[b'X', 0, 0, 0, 4]);
+        }
+    }
+}
+
+impl PgConn {
+    /// Connect, authenticate and wait for the first ReadyForQuery (R2, R3).
+    pub fn connect(config: &PgConfig) -> Result<Self, PgError> {
+        let addrs = (config.host.as_str(), config.port)
+            .to_socket_addrs()
+            .map_err(|_| PgError::client("cannot resolve the store host"))?;
+        let stream = addrs
+            .into_iter()
+            .find_map(|a| TcpStream::connect_timeout(&a, config.connect_timeout).ok())
+            .ok_or_else(|| PgError::client("cannot connect to the store"))?;
+        let setup = |s: &TcpStream| -> std::io::Result<TcpStream> {
+            s.set_nodelay(true)?;
+            s.set_read_timeout(config.io_timeout)?;
+            s.set_write_timeout(config.io_timeout)?;
+            s.try_clone()
+        };
+        let writer = setup(&stream).map_err(|_| PgError::client("cannot set up the socket"))?;
+        let mut conn = Self {
+            reader: BufReader::new(stream),
+            writer,
+            status: b'I',
+            broken: false,
+            parameters: Vec::new(),
+        };
+        conn.startup(config).inspect_err(|_| conn.broken = true)?;
+        Ok(conn)
+    }
+
+    /// The status of the last ReadyForQuery: `I` idle, `T` in a
+    /// transaction, `E` in a failed transaction.
+    pub fn transaction_status(&self) -> u8 {
+        self.status
+    }
+
+    /// A run-time parameter the server reported (`server_version`, ...).
+    pub fn server_parameter(&self, name: &str) -> Option<&str> {
+        self.parameters
+            .iter()
+            .rev()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn startup(&mut self, config: &PgConfig) -> Result<(), PgError> {
+        let mut body = PROTOCOL_3.to_be_bytes().to_vec();
+        let timeout = config.statement_timeout_ms.to_string();
+        let mut pairs = vec![
+            ("user", config.user.as_str()),
+            ("database", config.database.as_str()),
+            ("application_name", config.application_name.as_str()),
+            ("client_encoding", "UTF8"),
+            ("DateStyle", "ISO"),
+        ];
+        if config.statement_timeout_ms > 0 {
+            pairs.push(("statement_timeout", timeout.as_str()));
+        }
+        for (k, v) in pairs {
+            cstr(&mut body, k)?;
+            cstr(&mut body, v)?;
+        }
+        body.push(0);
+        let mut out = Vec::new();
+        frame(&mut out, None, &body)?;
+        self.send(&out)?;
+        let mut scram: Option<ScramClient> = None;
+        let mut verified = false;
+        loop {
+            let (tag, body) = self.read()?;
+            let mut b = Body(&body);
+            match tag {
+                b'R' => match b.i32()? {
+                    0 if scram.is_none() || verified => break,
+                    0 => return Err(PgError::client("server ended SCRAM without its signature")),
+                    10 => {
+                        let mut offered = false;
+                        loop {
+                            let m = b.cstr()?;
+                            if m.is_empty() {
+                                break;
+                            }
+                            offered |= m == SCRAM;
+                        }
+                        if !offered {
+                            return Err(PgError::client("server offers no SCRAM-SHA-256"));
+                        }
+                        let password = config
+                            .password
+                            .as_ref()
+                            .ok_or_else(|| PgError::client("the store asks for a password"))?;
+                        let client = ScramClient::new("", &password.0, &nonce()?);
+                        let first = client.client_first();
+                        let mut msg = Vec::new();
+                        cstr(&mut msg, SCRAM)?;
+                        let len = i32::try_from(first.len()).map_err(|_| short())?;
+                        msg.extend_from_slice(&len.to_be_bytes());
+                        msg.extend_from_slice(first.as_bytes());
+                        self.send_frame(b'p', &msg)?;
+                        scram = Some(client);
+                    }
+                    11 => {
+                        let client = scram.as_mut().ok_or_else(short)?;
+                        let text = utf8(b.0)?;
+                        let reply = client.client_final(&text).map_err(PgError::client)?;
+                        self.send_frame(b'p', reply.as_bytes())?;
+                    }
+                    12 => {
+                        let client = scram.as_ref().ok_or_else(short)?;
+                        client
+                            .verify_server_final(&utf8(b.0)?)
+                            .map_err(PgError::client)?;
+                        verified = true;
+                    }
+                    3 | 5 => {
+                        return Err(PgError::client(
+                            "server asks for a cleartext or MD5 password; only SCRAM-SHA-256 is accepted",
+                        ));
+                    }
+                    _ => return Err(PgError::client("unsupported authentication request")),
+                },
+                b'E' => return Err(parse_error(&body)),
+                b'N' => {}
+                _ => return Err(PgError::client("protocol violation during authentication")),
+            }
+        }
+        self.collect().map(|_| ())
+    }
+
+    /// Run one or more statements with the simple query protocol; one
+    /// answer per statement (R4).
+    pub fn simple_query(&mut self, sql: &str) -> Result<Vec<PgRows>, PgError> {
+        let mut body = Vec::new();
+        cstr(&mut body, sql)?;
+        self.send_frame(b'Q', &body)?;
+        self.collect()
+    }
+
+    /// [`Self::simple_query`] without its answers.
+    pub fn batch_execute(&mut self, sql: &str) -> Result<(), PgError> {
+        self.simple_query(sql).map(|_| ())
+    }
+
+    /// One statement with `$1..$n` bound to `params` in text form, by
+    /// Parse, Bind, Describe, Execute and Sync (R5).
+    pub fn query(&mut self, sql: &str, params: &[PgParam]) -> Result<PgRows, PgError> {
+        let n = i16::try_from(params.len()).map_err(|_| PgError::client("too many parameters"))?;
+        let mut parse = Vec::new();
+        cstr(&mut parse, "")?;
+        cstr(&mut parse, sql)?;
+        parse.extend_from_slice(&n.to_be_bytes());
+        let mut bind = vec![0, 0, 0, 0];
+        bind.extend_from_slice(&n.to_be_bytes());
+        for p in params {
+            parse.extend_from_slice(&p.type_oid.to_be_bytes());
+            match &p.value {
+                None => bind.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(v) => {
+                    let len = i32::try_from(v.len())
+                        .map_err(|_| PgError::client("parameter too long"))?;
+                    bind.extend_from_slice(&len.to_be_bytes());
+                    bind.extend_from_slice(v.as_bytes());
+                }
+            }
+        }
+        bind.extend_from_slice(&[0, 0]);
+        let mut out = Vec::new();
+        frame(&mut out, Some(b'P'), &parse)?;
+        frame(&mut out, Some(b'B'), &bind)?;
+        frame(&mut out, Some(b'D'), b"P\0")?;
+        frame(&mut out, Some(b'E'), &[0, 0, 0, 0, 0])?;
+        frame(&mut out, Some(b'S'), &[])?;
+        self.send(&out)?;
+        Ok(self.collect()?.pop().unwrap_or_default())
+    }
+
+    /// [`Self::query`]'s count of rows affected.
+    pub fn execute(&mut self, sql: &str, params: &[PgParam]) -> Result<u64, PgError> {
+        self.query(sql, params).map(|r| r.rows_affected())
+    }
+
+    pub fn begin(&mut self) -> Result<(), PgError> {
+        self.batch_execute("BEGIN")
+    }
+    pub fn commit(&mut self) -> Result<(), PgError> {
+        self.batch_execute("COMMIT")
+    }
+    pub fn rollback(&mut self) -> Result<(), PgError> {
+        self.batch_execute("ROLLBACK")
+    }
+    /// `SAVEPOINT <name>`; a name that is not a schema name is refused.
+    pub fn savepoint(&mut self, name: &str) -> Result<(), PgError> {
+        self.batch_execute(&format!("SAVEPOINT {}", savepoint_name(name)?))
+    }
+    pub fn release_savepoint(&mut self, name: &str) -> Result<(), PgError> {
+        self.batch_execute(&format!("RELEASE SAVEPOINT {}", savepoint_name(name)?))
+    }
+    pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<(), PgError> {
+        self.batch_execute(&format!("ROLLBACK TO SAVEPOINT {}", savepoint_name(name)?))
+    }
+
+    /// Read to ReadyForQuery; the first ErrorResponse is the answer (R6).
+    fn collect(&mut self) -> Result<Vec<PgRows>, PgError> {
+        let mut sets = Vec::new();
+        let mut current = PgRows::default();
+        let mut error = None;
+        loop {
+            let (tag, body) = self.read()?;
+            let mut b = Body(&body);
+            match tag {
+                b'1' | b'2' | b'3' | b'n' | b't' | b's' | b'N' | b'A' | b'K' => {}
+                b'S' => {
+                    let (k, v) = (b.cstr()?, b.cstr()?);
+                    self.parameters.push((k, v));
+                }
+                b'T' => {
+                    current.columns.clear();
+                    for _ in 0..b.i16()? {
+                        let name = b.cstr()?;
+                        b.take(6)?;
+                        let type_oid = b.i32()? as u32;
+                        b.take(8)?;
+                        current.columns.push(PgColumn { name, type_oid });
+                    }
+                }
+                b'D' => {
+                    let mut row = Vec::new();
+                    for _ in 0..b.i16()? {
+                        let len = b.i32()?;
+                        row.push(match usize::try_from(len) {
+                            Ok(len) => Some(utf8(b.take(len)?)?),
+                            Err(_) => None,
+                        });
+                    }
+                    current.rows.push(PgRow(row));
+                }
+                b'C' => {
+                    current.command = b.cstr()?;
+                    sets.push(std::mem::take(&mut current));
+                }
+                b'I' => sets.push(std::mem::take(&mut current)),
+                b'E' => {
+                    error.get_or_insert_with(|| parse_error(&body));
+                }
+                b'Z' => {
+                    self.status = *body.first().ok_or_else(short)?;
+                    return error.map_or(Ok(sets), Err);
+                }
+                _ => {
+                    self.broken = true;
+                    return Err(PgError::client("protocol violation: unexpected message"));
+                }
+            }
+        }
+    }
+
+    fn send_frame(&mut self, tag: u8, body: &[u8]) -> Result<(), PgError> {
+        let mut out = Vec::new();
+        frame(&mut out, Some(tag), body)?;
+        self.send(&out)
+    }
+
+    fn send(&mut self, bytes: &[u8]) -> Result<(), PgError> {
+        if self.broken {
+            return Err(PgError::client("connection is broken"));
+        }
+        self.writer.write_all(bytes).map_err(|e| self.io(&e))
+    }
+
+    fn read(&mut self) -> Result<(u8, Vec<u8>), PgError> {
+        let mut head = [0u8; 5];
+        self.reader.read_exact(&mut head).map_err(|e| self.io(&e))?;
+        let len = i32::from_be_bytes([head[1], head[2], head[3], head[4]]);
+        let len = usize::try_from(len)
+            .ok()
+            .and_then(|l| l.checked_sub(4))
+            .filter(|l| *l <= MAX_MESSAGE_BYTES)
+            .ok_or_else(|| {
+                self.broken = true;
+                PgError::client("protocol violation: bad message length")
+            })?;
+        let mut body = vec![0u8; len];
+        self.reader.read_exact(&mut body).map_err(|e| self.io(&e))?;
+        Ok((head[0], body))
+    }
+
+    fn io(&mut self, e: &std::io::Error) -> PgError {
+        self.broken = true;
+        PgError::client(&format!("store connection failed: {}", e.kind()))
+    }
+}
+
+fn savepoint_name(name: &str) -> Result<&str, PgError> {
+    if valid_name(name) {
+        Ok(name)
+    } else {
+        Err(PgError::client("invalid savepoint name"))
+    }
+}
+
+/// 18 random bytes of the operating system, in base64.
+fn nonce() -> Result<String, PgError> {
+    let mut bytes = [0u8; 18];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .map_err(|_| PgError::client("no randomness for the SCRAM nonce"))?;
+    Ok(base64_encode(&bytes))
+}
