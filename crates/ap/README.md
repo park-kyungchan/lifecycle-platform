@@ -22,6 +22,8 @@ The contract of each kept verb is its specification under `specs/ap/`; its secti
 | `gate` | `ap gate < request.json` | `specs/ap/gate.md`, section "The gate" |
 | `merge` | `ap merge request\|run\|status\|withdraw\|approve` | `specs/ap/merge.md`, section "The merge train" |
 | `wave` | `ap wave brief <wave> [--store <path>] [--text]`, `ap wave plan <wave> <plan-file> [--store <path>] [--session <id>] [--agent <name>] [--dry-run] [--write]` | `specs/ap/wave.md`, section "Waves" |
+| `program` | `ap program status [--store <path>] [--text]` | `specs/ap/program.md`, section "The program" |
+| `lead` | `ap lead start --cli <claude\|agy> --model <model> --wave <wave> [--account <dir>] [--role <role>] [--dry-run] [--store <path>] [--policy <file>]` | `specs/ap/program.md`, section "Leads" |
 | `review` | `ap review <start\|close\|revoke> < request.json` | `specs/ap/review.md`, section "One review" |
 | `unit` (a request on standard input) | `ap unit < request.json` | sections "One unit", "One case" |
 
@@ -316,3 +318,11 @@ Every apply of `ap` names its role, and the work schema's grants give each role 
 ## Waves
 
 `ap wave brief <wave> [--store <path>] [--text]` and `ap wave plan <wave> <plan-file> [--store <path>] [--session <id>] [--agent <name>] [--dry-run] [--write]`: `specs/ap/wave.md`. `brief` reads `sql_wave_brief` and `sql_open_questions` (read-only) and prints compact JSON or `--text` lines for exception Lead packets. `plan` enforces VPS Lead authority (refusing stage roles, stage door, and PC principals), adds absent units from the JSON plan as `draft` idempotently via `add_unit` (attaching the wave's intent and integer wave number), readies via `ap unit ready` only drafts whose `depends_on` are all `merged` or `done` and whose `depends_delivered` are installed, flags empty-acceptance drafts as `needs_writer` (invoking `ap unit write` without a page look for repository units when `--write` is given), and prints one JSON summary `{wave, plan_sha256, dry_run, added, existing, readied, waiting_deps, needs_writer, errors}`.
+
+## The program
+
+`ap program status [--store <path>] [--text]`: `specs/ap/program.md` R1 to R3. One read-only call that gives a fresh session the program: the live waves by state (`running`, `planned`, `blocked`), the open questions to the design Lead and to the user, the unrouted requests, the active holds, the `credit_pool` rows and the open findings of severity `act` or `urgent`, as one JSON object with their counts, or with `--text` a line of counts and one line per row.
+
+## Leads
+
+`ap lead start --cli <claude|agy> --model <model> --wave <wave> [--account <dir>] [--role <execution_lead|exception_lead|program_lead>] [--dry-run] [--store <path>] [--policy <file>]`: `specs/ap/program.md` R4 to R10. It refuses `codex` and any other CLI (`unsupported_cli`) and a model outside `models.allowed` or inside `models.never` (`model_not_allowed`), takes the role's `context_window`, `compact_at`, `denied_tools`, `limits` and `effort` from the policy's `roles.<role>` (else the defaults 400000, 200000 or 850000 tokens and 0.9), and checks that the wave is open. A Claude Lead gets `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`, `DISABLE_AUTOUPDATER=1`, `--model` and `--effort`; an `agy` Lead `HOME=<account>` (default `/root/.agy-accounts/a`) with `GH_CONFIG_DIR=/root/.config/gh` and `GIT_CONFIG_GLOBAL=/root/.gitconfig`, so `gh` and Git (and `ap unit run`) read the host's own files under an account home, and `AGY_CLI_DISABLE_AUTO_UPDATE=true`; both get a fresh `AP_SESSION_ID` and the wave brief (`ap wave brief <wave> --text`) as their first prompt. `--dry-run` prints the plan and starts nothing; otherwise it opens a new Herdr tab (`herdr_unavailable` outside Herdr) and runs the CLI there. It sends no input to a running session and watches none.
