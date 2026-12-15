@@ -1,4 +1,4 @@
-//! `ap wave brief` and `ap wave plan` (`specs/ap/wave.md` R1 to R7) against fakes: a fake `ont`
+//! `ap wave brief`, `ap wave result` and `ap wave plan` (`specs/ap/wave.md` R1 to R8) against fakes: a fake `ont`
 //! store answering `get`, `render`, `fn`, and `action apply` for `add_unit`, `amend_unit`,
 //! `ready_unit`, `start_run`, and `close_run`; a scratch Git repository and clone; and the fake
 //! `claude` CLI for `--write` verification without a page look.
@@ -8,7 +8,9 @@
     reason = "a test fails by panicking, so an unwrap or an expect in its helpers is how it reports"
 )]
 use ap::host::{Answer, Host, Reply, System};
-use ap::wave::{Command as WaveCommand, PlanArgs, brief, brief_text, parse, plan};
+use ap::wave::{
+    Command as WaveCommand, PlanArgs, brief, brief_text, parse, plan, result, result_text,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -91,6 +93,7 @@ struct F {
     alive: BTreeSet<String>,
     sql_briefs: BTreeMap<String, Vec<Value>>,
     sql_questions: BTreeMap<String, Vec<Value>>,
+    sql_results: BTreeMap<String, Vec<Value>>,
 }
 
 impl F {
@@ -153,6 +156,7 @@ impl F {
             alive: BTreeSet::new(),
             sql_briefs: BTreeMap::new(),
             sql_questions: BTreeMap::new(),
+            sql_results: BTreeMap::new(),
         };
         let policy = json!({
             "models": {"allowed": ["sonnet", "opus"], "never": []},
@@ -289,6 +293,9 @@ impl F {
                     }
                     "sql_open_questions" => {
                         json!(self.sql_questions.get(&wave).cloned().unwrap_or_default())
+                    }
+                    "sql_wave_result" => {
+                        json!(self.sql_results.get(&wave).cloned().unwrap_or_default())
                     }
                     other => panic!("unexpected fn {other}"),
                 };
@@ -655,6 +662,128 @@ fn wave_brief_returns_json_and_text_from_sql_functions() {
     // Unknown wave is refused.
     let err = brief(&mut f, Some(STORE), "missing").unwrap_err();
     assert_eq!((err.code, err.field.as_str()), ("unknown_wave", "wave"));
+}
+
+// spec: specs/ap/wave.md#R8
+#[test]
+fn wave_result_reads_brief_and_result_rows_read_only() {
+    let words = |w: &[&str]| w.iter().map(OsString::from).collect::<Vec<_>>();
+    assert!(matches!(
+        parse(&words(&["result", "w8b", "--store", "/s", "--text"])),
+        Ok(WaveCommand::Result(b)) if b.wave == "w8b" && b.store.as_deref() == Some("/s") && b.text
+    ));
+    assert!(matches!(
+        parse(&words(&["result", "w8b"])),
+        Ok(WaveCommand::Result(b)) if b.wave == "w8b" && b.store.is_none() && !b.text
+    ));
+    for bad in [
+        &["result"][..],
+        &["result", "w8b", "w9"],
+        &["result", "w8b", "--store", "rel"],
+        &["result", "w8b", "--store"],
+        &["result", "w8b", "--text", "--text"],
+        &["result", "w8b", "--store", "/a", "--store", "/b"],
+        &["result", "w8b", "--dry-run"],
+    ] {
+        let e = parse(&words(bad)).unwrap_err();
+        assert_eq!((e.code, e.field.as_str()), ("usage", "args"), "{bad:?}");
+    }
+
+    let mut f = F::new();
+    let brief_row = json!({
+        "wave": "w8b",
+        "intent_key": "widgets-intent",
+        "number": 8,
+        "priority": 1,
+        "state": "done",
+        "design_path": "docs/design.md",
+        "design_heading": "Wave 8b",
+        "design_digest": "a".repeat(64),
+        "plan_digest": "",
+        "lead_session": "",
+        "lead_lease_until": "",
+        "limits": "auto",
+        "limits_extra": "",
+        "opened_at": "2026-12-15T00:00:00Z",
+        "ended_at": "2026-12-16T00:00:00Z",
+        "end_reason": "all units merged",
+        "units": 2,
+        "units_open": 0,
+        "units_merged": 2,
+        "open_questions": 0,
+        "open_user_questions": 0,
+        "decisions": 1,
+        "active_holds": 0
+    });
+    f.sql_briefs.insert("w8b".into(), vec![brief_row.clone()]);
+    let rows = vec![
+        json!({"kind": "decision", "key": "d1", "state": "recorded", "detail": "Keep the flag.", "at": "2026-12-15T01:00:00Z"}),
+        json!({"kind": "question", "key": "q1", "state": "answered", "detail": "yes", "at": "2026-12-15T02:00:00Z"}),
+        json!({"kind": "unit", "key": "u1", "state": "merged", "detail": "b".repeat(40), "at": "2026-12-15T03:00:00Z"}),
+        json!({"kind": "unit", "key": "u2", "state": "merged", "detail": null, "at": "2026-12-15T04:00:00Z"}),
+    ];
+    f.sql_results.insert("w8b".into(), rows.clone());
+
+    let out = result(&mut f, Some(STORE), "w8b").unwrap();
+    assert_eq!(
+        out,
+        json!({"status": "ok", "wave": "w8b", "brief": brief_row, "rows": rows})
+    );
+    // Strictly read-only: only the two SQL functions are called, nothing is applied.
+    assert!(f.actions().is_empty(), "result must be read-only");
+    let called: Vec<(String, String, Value)> = f
+        .calls
+        .iter()
+        .map(|c| (c.0.clone(), c.1.join(" "), c.2["parameters"].clone()))
+        .collect();
+    assert!(
+        called
+            .iter()
+            .all(|c| c.0 == "ont" && c.1.starts_with("fn ")),
+        "{called:?}"
+    );
+    for name in ["sql_wave_brief", "sql_wave_result"] {
+        assert!(
+            called
+                .iter()
+                .any(|c| c.1.starts_with(&format!("fn {name}")) && c.2 == json!({"wave": "w8b"})),
+            "{name} not called with the wave: {called:?}"
+        );
+    }
+
+    let txt = result_text(&out);
+    assert_eq!(txt, result_text(&out), "text is deterministic");
+    let unit_line = format!(
+        "unit u1 state=merged at=2026-12-15T03:00:00Z: {}",
+        "b".repeat(40)
+    );
+    let lines: Vec<&str> = txt.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            "wave w8b intent=widgets-intent number=8 priority=1 state=done",
+            "opened=2026-12-15T00:00:00Z ended=2026-12-16T00:00:00Z end_reason=all units merged",
+            "counts units=2 open=0 merged=2 decisions=1 holds=0 open_questions=0 user_questions=0 rows=4",
+            "decision d1 state=recorded at=2026-12-15T01:00:00Z: Keep the flag.",
+            "question q1 state=answered at=2026-12-15T02:00:00Z: yes",
+            unit_line.as_str(),
+            "unit u2 state=merged at=2026-12-15T04:00:00Z: -",
+        ]
+    );
+
+    // A known wave with no result rows still answers, and says so in text.
+    f.sql_briefs
+        .insert("w9".into(), vec![json!({"wave": "w9", "state": "planned"})]);
+    let empty = result(&mut f, Some(STORE), "w9").unwrap();
+    assert_eq!(empty["rows"], json!([]));
+    assert!(result_text(&empty).ends_with("rows none\n"));
+
+    // Unknown wave is refused before sql_wave_result is read.
+    let before = f.calls.len();
+    let err = result(&mut f, Some(STORE), "missing").unwrap_err();
+    assert_eq!((err.code, err.field.as_str()), ("unknown_wave", "wave"));
+    assert_eq!(f.calls.len(), before + 1, "only sql_wave_brief is read");
+    assert!(f.actions().is_empty());
 }
 
 // spec: specs/ap/wave.md#R3
