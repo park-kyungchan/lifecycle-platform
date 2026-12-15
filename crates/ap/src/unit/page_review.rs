@@ -1135,7 +1135,12 @@ fn look_at(
             Some((repo, clone, commit)) => (Some((clone, commit)), Some(repo)),
             None => (None, None),
         };
-        (format!("{part}\n{rest}\n{PLAN_REVIEWER}"), head, copy, copy_repo)
+        (
+            format!("{part}\n{rest}\n{PLAN_REVIEWER}"),
+            head,
+            copy,
+            copy_repo,
+        )
     };
     // The checks `ap unit ready` runs on the base, at the commit the text names (R23).
     if look.page {
