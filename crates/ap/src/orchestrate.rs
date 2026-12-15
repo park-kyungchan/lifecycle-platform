@@ -2592,7 +2592,7 @@ fn decide_action_effect(
     let outcome = if attempt > budget {
         EffectOutcome::Failed("attempts_exhausted".to_owned(), false)
     } else {
-        act(rule, event, &format!("{}-{}", rule.name, event.id))
+        act(rule, event, &effect_request_id(&rule.name, &event.id))
     };
     let record =
         |state: &mut DurableState, counters: &mut TickCounters, status: &str, reason: &str| {
@@ -2749,6 +2749,31 @@ fn return_action_attempt(state: &mut DurableState, event_id: &str, rule_name: &s
     if rules.is_empty() {
         state.effect_attempts.remove(event_id);
     }
+}
+
+/// The request id of an action effect for `(rule, event_id)` (`specs/ap/orchestrate.md` R21):
+/// `<rule>-<event_id>` when that is a request id `ont action apply` admits (1 to 64 ASCII bytes of
+/// letters, digits, `.`, `_`, `-`); otherwise its first 47 bytes with every other byte made `_`,
+/// then `-` and the first 16 hex digits of the SHA-256 of `<len>:<rule><len>:<event_id>`. The
+/// same `(rule, event_id)` always gives the same id, so a replay is `already_applied`.
+pub fn effect_request_id(rule: &str, event_id: &str) -> String {
+    let plain = format!("{rule}-{event_id}");
+    let admitted = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
+    if plain.len() <= 64 && plain.bytes().all(admitted) {
+        return plain;
+    }
+    let prefix: String = plain
+        .bytes()
+        .take(47)
+        .map(|b| if admitted(b) { char::from(b) } else { '_' })
+        .collect();
+    let mut h = Sha256::new();
+    for field in [rule, event_id] {
+        h.update(format!("{}:", field.len()).as_bytes());
+        h.update(field.as_bytes());
+    }
+    let hex = format!("{:x}", h.finalize());
+    format!("{prefix}-{}", &hex[..16])
 }
 
 /// The command of the first line of `text` of the form `use_check: <command>` (a leading `- ` or

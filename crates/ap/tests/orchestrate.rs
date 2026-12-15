@@ -10,7 +10,7 @@ use ap::host::{Answer, Reply, System};
 use ap::orchestrate::{
     AutomationRule, DurableState, EmitRequest, EventKind, Orchestrator, OutboxEntry, RiskTier,
     RuleCondition, SessionAffinity, SessionState, StartRequest, StepRequest, UNIT_USED,
-    default_quota_weekly_low_rule, iso_week_year, use_check_command,
+    default_quota_weekly_low_rule, effect_request_id, iso_week_year, use_check_command,
 };
 use serde_json::{Value, json};
 use std::{
@@ -4151,6 +4151,36 @@ fn effect_unit_used_runs_use_check_and_skips_free_text() {
     assert_eq!(fake.calls[2].input["request_id"], "unit-used-on-run-ev-f");
     assert_eq!(fake.calls[2].input["parameters"]["evidence"], "run: run-1");
 
+    // 7b. The event id of deploy/README.md (`merge-installed:<unit>`) holds a colon, which `ont`
+    //     refuses in a request id: the effect sends an admitted, deterministic one instead.
+    emit_unit_event(
+        &orch,
+        "merge-installed:u-demo",
+        "merge_installed",
+        json!({"unit": "u-demo"}),
+        1_796_000_072,
+    );
+    let mut fake = FakeOnt::default();
+    fake.push_ok(get_answer(
+        "unit",
+        "u-demo",
+        &json!({"state": "merged", "use": "use_check: true"}),
+    ));
+    fake.push_ok(json!(""));
+    fake.push_ok(applied_answer("applied"));
+    let tick = orch.tick_with(&mut fake, t(1_796_000_074)).unwrap();
+    assert_eq!(tick.executions[0].status, "fired");
+    let sent = fake.calls[2].input["request_id"].as_str().unwrap();
+    assert!(ont_admits_request_id(sent), "{sent}");
+    assert_eq!(
+        sent,
+        effect_request_id("unit-used-on-install", "merge-installed:u-demo")
+    );
+    assert!(
+        sent.starts_with("unit-used-on-install-merge-installed_u-demo-"),
+        "{sent}"
+    );
+
     // 8. A store failure is tried again on a later tick, effect_failed recorded once.
     emit_unit_event(
         &orch,
@@ -4216,6 +4246,52 @@ fn effect_unit_used_runs_use_check_and_skips_free_text() {
         serde_json::from_slice(&fs::read(dir.path().join("state.json")).unwrap()).unwrap();
     assert!(state.inbox.iter().all(|e| e.processed));
     assert!(state.effect_attempts.is_empty());
+}
+
+/// The rule of `ont action apply` for a request id (`valid_request_id` of the engine).
+fn ont_admits_request_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+// spec: specs/ap/orchestrate.md#R21
+#[test]
+fn effect_request_id_is_admitted_by_ont_and_deterministic() {
+    // An admitted `<rule>-<event_id>` is kept as it is.
+    assert_eq!(
+        effect_request_id("unit-used-on-install", "ev-a"),
+        "unit-used-on-install-ev-a"
+    );
+    let long_event = "merge-installed-academy-ops-v4-cli-ontology-01";
+    let cases = [
+        ("unit-used-on-install", "merge-installed:u-demo"),
+        ("unit-used-on-install", long_event),
+        ("unit-used-on-run", "run/closed#1"),
+        ("r", &"x".repeat(128)),
+        ("rule:with/colon#", "ev"),
+    ];
+    for (rule, ev) in cases {
+        let id = effect_request_id(rule, ev);
+        assert!(ont_admits_request_id(&id), "{rule} {ev} -> {id}");
+        assert_eq!(id, effect_request_id(rule, ev), "deterministic");
+    }
+    // Over 64 bytes `<rule>-<event_id>` is mapped, and two events sharing a long prefix differ.
+    assert!(format!("unit-used-on-install-{long_event}").len() > 64);
+    assert_ne!(
+        effect_request_id("unit-used-on-install", long_event),
+        effect_request_id(
+            "unit-used-on-install",
+            "merge-installed-academy-ops-v4-cli-ontology-02"
+        )
+    );
+    // Sanitizing alone would make these equal; the digest keeps them apart.
+    assert_ne!(effect_request_id("r", "a:b"), effect_request_id("r", "a/b"));
+    assert_ne!(
+        effect_request_id("a", "b:c"),
+        effect_request_id("a-b", ":c")
+    );
 }
 
 // spec: specs/ap/orchestrate.md#R21
