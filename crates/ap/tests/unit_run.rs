@@ -10854,3 +10854,91 @@ fn r37_an_accept_carries_over_a_regenerated_generated_file() {
     );
     assert_eq!(f.bodies("carry_review").len(), 1);
 }
+
+// spec: specs/ap/unit-run.md#R60
+// spec: specs/ap/unit-run.md#R33
+#[test]
+fn r60_approve_holds_a_changed_model_list_to_its_citations() {
+    const OWNER: &str = "act-rq-00000000000000000000000000000060";
+    const EVAL_RUN: &str = "act-evolve-60-1";
+    let mut f = F::new();
+    f.set_unit(json!({"class": "contract"}));
+    f.steps(&["implement", "accept"]);
+    let (a, _) = f.ok();
+    assert_eq!(a["waits_for"], "approve", "{a}");
+    let head = a["head"].as_str().unwrap().to_owned();
+    // A head that adds the policy's source with a list of models and a qualified list, made in the
+    // clone (the merge base with `main` has no such file).
+    let clone = f.t.join("clone");
+    let edit = f.t.join("policy-edit");
+    git(
+        &clone,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            edit.to_str().unwrap(),
+            &head,
+        ],
+    );
+    let source = edit.join("host/etc/agent-platform/policy.json");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    let policy = json!({"models": {"allowed": ["opus"], "never": []},
+        "ontology": {"qualified": [["claude", "opus"]]}});
+    std::fs::write(&source, policy.to_string()).unwrap();
+    git(&edit, &["add", "-A"]);
+    git(&edit, &["commit", "--quiet", "-m", "qualify opus"]);
+    let changed = git(&edit, &["rev-parse", "HEAD"]);
+    git(
+        &clone,
+        &["worktree", "remove", "--force", edit.to_str().unwrap()],
+    );
+    f.set_unit(json!({"head": changed}));
+    let r = json!({"request_id": "ap-60", "head": changed, "reason": "Read the diff."});
+    // No citation on the page.
+    let (e, after) = f.decide("approve", "lead-1", r.clone()).unwrap_err();
+    assert_eq!(
+        (e.code, e.field.as_str(), after),
+        ("model_list_requires_owner_request", "request", None)
+    );
+    assert_eq!(
+        e.detail["changed"],
+        json!(["models.allowed", "models.never", "ontology.qualified"])
+    );
+    // A cited request the store does not hold, then one that is not the owner's word.
+    f.set_unit(json!({"notes": format!("Owner request {OWNER}; eval_run {EVAL_RUN}.")}));
+    let (e, _) = f.decide("approve", "lead-1", r.clone()).unwrap_err();
+    assert_eq!(e.code, "model_list_requires_owner_request");
+    f.put(
+        "request",
+        OWNER,
+        json!({"status": "current", "words_verified": true, "kind": "preference", "words": "w"}),
+    );
+    let (e, _) = f.decide("approve", "lead-1", r.clone()).unwrap_err();
+    assert_eq!(e.code, "model_list_requires_owner_request");
+    // The owner's order, but no stored eval run for the qualified list.
+    f.modify("request", OWNER, json!({"kind": "order"}));
+    let (e, _) = f.decide("approve", "lead-1", r.clone()).unwrap_err();
+    assert_eq!(
+        (e.code, e.field.as_str(), &e.detail["changed"]),
+        (
+            "qualification_requires_eval_run",
+            "eval_run",
+            &json!(["ontology.qualified"])
+        )
+    );
+    assert!(f.bodies("approve_unit").is_empty());
+    // Both in the store: the approval applies.
+    f.put(
+        "eval_run",
+        EVAL_RUN,
+        json!({"suite": "invented", "target_model": "opus", "effort": "high"}),
+    );
+    let answer = f.decide("approve", "lead-1", r).unwrap();
+    assert_eq!(
+        (&answer["outcome"], &answer["approved_head"]),
+        (&json!("applied"), &json!(changed))
+    );
+    assert_eq!(f.bodies("approve_unit").len(), 1);
+}

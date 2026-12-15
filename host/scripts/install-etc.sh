@@ -11,8 +11,8 @@
 # Exit codes: 0 done (check: same), 1 check differs / a failure after a write began, 2 refused before any write.
 # Order of install: lock, the record, the repository, the accepted check of every main merge from the first one
 # whose first parent does not hold the recorded commit up to <commit>, stage the file, `ap policy check` on the staged
-# bytes, target checks, the kept copy (read back) and the write by rename (read back) unless the target already holds
-# the bytes, the record.
+# bytes, target checks, the guard of the model lists (`ap policy guard`, specs/ap/policy.md R28), the kept copy (read
+# back) and the write by rename (read back) unless the target already holds the bytes, the record.
 set -euo pipefail
 umask 077
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY \
@@ -473,6 +473,110 @@ verify() { # <file>: ap policy check, exit 0
   timeout 60 ap policy check "$1" >/dev/null || refuse "verify_failed $TARGET"
 }
 
+# ---- the guard of the model lists (specs/ap/policy.md R26, R28) -------------------------------------------------
+# The citations of a text on standard input, as words for `ap policy guard`: --request <key> and --eval-run <key>.
+CITE_PY=$(
+  cat <<'PY'
+import re, sys
+
+SEP = "[ \\t\\r\\n:=`'\"]+"
+text = sys.stdin.read()
+requests, eval_runs = [], []
+for m in re.finditer(r"(?<![A-Za-z0-9._-])act-rq-[A-Za-z0-9._-]*[A-Za-z0-9]", text):
+    if m.group(0) not in requests and len(m.group(0)) <= 120:
+        requests.append(m.group(0))
+for m in re.finditer(r"(?<![A-Za-z0-9_])eval_run(?:" + SEP + r"keys?)?" + SEP + r"(act-[A-Za-z0-9._-]*[A-Za-z0-9])", text):
+    if m.group(1) not in eval_runs and len(m.group(1)) <= 120:
+        eval_runs.append(m.group(1))
+for k in requests[:20]:
+    print("--request")
+    print(k)
+for k in eval_runs[:20]:
+    print("--eval-run")
+    print(k)
+PY
+)
+# The pages of the units of this repository whose pull request is one of the numbers given (`ont search`), as text.
+UNIT_PY=$(
+  cat <<'PY'
+import json, subprocess, sys
+
+repo = sys.argv[1]
+RENAMED = {
+    "park-kyungchan/agent-platform": "park-kyungchan/lifecycle-platform",
+    "park-kyungchan/education-platform": "park-kyungchan/academy-platform",
+}
+PAGE = ("objective", "interface", "invariants", "not_built", "notes", "use", "report", "verifier_questions")
+
+
+def same(r):
+    return isinstance(r, str) and RENAMED.get(r, r) == RENAMED.get(repo, repo)
+
+
+def field(o, k):
+    return (((o.get("head") or {}).get("fields") or {}).get(k) or {}).get("value")
+
+
+for pr in sys.argv[2:]:
+    query = {"object_type": "unit", "where": {"all": [{"eq": ["pull_request", int(pr)]}]}, "limit": 200}
+    try:
+        p = subprocess.run(["ont", "search"], input=json.dumps(query).encode(), capture_output=True, timeout=60)
+        v = json.loads(p.stdout)
+        objects = v["result"]["objects"] if p.returncode == 0 and v["status"] == "ok" else []
+    except Exception:
+        objects = []
+    for o in objects if isinstance(objects, list) else []:
+        if not isinstance(o, dict) or not same(field(o, "repository")):
+            continue
+        for k in PAGE:
+            if isinstance(field(o, k), str):
+                print(field(o, k))
+        origin = field(o, "origin")
+        if isinstance(origin, dict) and isinstance(origin.get("native_key"), str):
+            print(origin["native_key"])
+PY
+)
+GUARD_CODES='^(model_list_requires_owner_request|qualification_requires_eval_run)$'
+GUARD_CODE=
+run_guard() { # <ap policy guard words...>: 0 passes; else GUARD_CODE is the refusal's code, or empty
+  local rc=0 err
+  GUARD_CODE=
+  err=$(timeout 60 ap policy guard "$@" 2>&1 >/dev/null) || rc=$?
+  [[ $rc -ne 0 ]] || return 0
+  if [[ $rc -eq 2 ]]; then
+    GUARD_CODE=$(python3 -I -c 'import json, sys
+try:
+    c = json.loads(sys.argv[1])["error"]["code"]
+    print(c if isinstance(c, str) else "")
+except Exception:
+    print("")' "$err")
+  fi
+  return 1
+}
+guard_lists() { # <commit> <staged file>: the installed target against the staged file
+  local commit=$1 src=$2 text pages
+  local range=() prs=() cite=()
+  run_guard --base "$TARGET" --head "$src" && return 0
+  [[ $GUARD_CODE =~ $GUARD_CODES ]] || refuse "guard_failed $commit"
+  if [[ -n $REC_COMMIT && $REC_COMMIT != none ]]; then
+    range=("$REC_COMMIT..$commit")
+  elif g rev-parse --verify --quiet "$commit^1^{commit}" >/dev/null; then
+    range=("$commit^1..$commit")
+  else
+    range=(-n 1 "$commit")
+  fi
+  text=$(g log --format=%B "${range[@]}") || refuse "history_unreadable $commit"
+  mapfile -t prs < <(g log --format=%s "${range[@]}" | sed -nE 's/^Merge pull request #([1-9][0-9]{0,8}) from .*/\1/p')
+  pages=
+  if [[ ${#prs[@]} -gt 0 ]]; then
+    pages=$(python3 -I -c "$UNIT_PY" "$REPOSITORY" "${prs[@]}") || pages=
+  fi
+  mapfile -t cite < <(printf '%s\n%s\n' "$text" "$pages" | python3 -I -c "$CITE_PY")
+  run_guard --base "$TARGET" --head "$src" --verify-store "${cite[@]}" && return 0
+  [[ $GUARD_CODE =~ $GUARD_CODES ]] || refuse "guard_failed $commit"
+  refuse "$GUARD_CODE $commit"
+}
+
 # ---- the forms -------------------------------------------------------------------------------------------
 do_install() {
   local commit=$1 src sum cur
@@ -491,6 +595,7 @@ do_install() {
   if [[ $cur != "$sum" && ( -z $REC_SHA || $cur != "$REC_SHA" ) ]]; then
     refuse "target_changed $TARGET"
   fi
+  guard_lists "$commit" "$src"
   # The target already holds the bytes: no write and no kept copy; the record still follows the commit.
   KEPT=none
   if [[ $cur != "$sum" ]]; then
