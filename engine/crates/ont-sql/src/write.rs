@@ -1,10 +1,16 @@
 //! The write transaction: appends, the action log and function calls.
 use crate::read::{
-    DomainRead, Head, HistoryRow, LoggedAction, Snapshot, count_applied, decode_word, read_head,
-    read_head_row, read_history, read_logged, word,
+    ActionLogQuery, AppliedAction, DomainRead, Head, HeadAccess, HistoryRow, InstallProvenance,
+    LoggedAction, ObjectViewRow, RefusedAction, RefusedActionsQuery, Snapshot, count_applied,
+    decode_word, read_action_log_page, read_head, read_head_access, read_head_row, read_history,
+    read_history_page, read_last_applied_seq, read_latest_install_provenance, read_live_keys,
+    read_logged, read_object_view_page, read_refused_actions_page, read_scan_heads, word,
+};
+use crate::select::{
+    SelectRefusal, SelectRows, run_select as select_run, types_read as select_types,
 };
 use crate::{Refusal, db, esc, open_reader_mode, to_i64};
-use ont_core::schema::{PropertyType, Schema, SchemaPin, SchemaSet, codes};
+use ont_core::schema::{FunctionDef, PropertyType, Schema, SchemaPin, SchemaSet, codes};
 use ont_core::{Change, Id, Knowledge, Observation, Scope};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
@@ -439,6 +445,11 @@ impl<'a> Write<'a> {
         Ok(seq)
     }
 
+    /// The connection of this SQLite write transaction.
+    pub fn connection(&self) -> &Connection {
+        &self.tx
+    }
+
     /// The applied rows of this file's `action_log` inside the transaction
     /// (`specs/ont/store-sql.md` R29); refused rows are not counted.
     pub fn action_count(&self) -> Result<usize, Refusal> {
@@ -449,12 +460,7 @@ impl<'a> Write<'a> {
     /// transaction (`specs/ont/store-sql.md` R37): none when no action
     /// applied; refused rows are not read. Integers go through R21.
     pub fn last_applied_seq(&self) -> Result<Option<u64>, Refusal> {
-        let seq: Option<i64> = db(self.tx.query_row(
-            "SELECT MAX(seq) FROM action_log WHERE outcome='applied'",
-            [],
-            |r| r.get(0),
-        ))?;
-        seq.map(crate::to_u64).transpose()
+        read_last_applied_seq(&self.tx)
     }
 
     /// The `action_log` row of `action_id` inside the transaction
@@ -549,6 +555,34 @@ impl<'a> Write<'a> {
     }
 }
 
+/// Backend-agnostic write transaction on one domain (`specs/ont/store-sql.md` R42).
+pub trait DomainWrite: DomainRead {
+    type Snapshot: DomainRead;
+
+    /// Open a step of the transaction (R40).
+    fn begin_step(&mut self) -> Result<(), Refusal>;
+    /// Close the open step (R40): keep its writes when `keep`, else roll them back.
+    fn end_step(&mut self, keep: bool) -> Result<(), Refusal>;
+    /// The schema set this transaction checks against.
+    fn schema_set(&self) -> &SchemaSet;
+    /// Append one edit; the answer is the history row's sequence (R13, R14).
+    fn append(&mut self, edit: &Edit) -> Result<i64, Refusal>;
+    /// Renew the head of an object in place (R38).
+    fn renew(
+        &mut self,
+        object_type: &str,
+        key: &str,
+        observed_at: u64,
+        fresh_until: u64,
+    ) -> Result<(), Refusal>;
+    /// Log one action, applied or refused; the answer is its `seq` (R15).
+    fn log_action(&mut self, row: &ActionRow) -> Result<i64, Refusal>;
+    /// Log one function call; the answer is its `seq` (R16).
+    fn log_fn_call(&mut self, call: &FnCall) -> Result<i64, Refusal>;
+    /// A read snapshot of another domain in this transaction's schema set (R31).
+    fn snapshot_of(&self, domain: &str) -> Result<Self::Snapshot, Refusal>;
+}
+
 /// The reads of the transaction see its own appends (`specs/ont/store-sql.md` R28).
 impl DomainRead for Write<'_> {
     fn head(&self, object_type: &str, key: &str) -> Result<Option<Head>, Refusal> {
@@ -560,8 +594,111 @@ impl DomainRead for Write<'_> {
     fn head_row(&self, head: &Head) -> Result<HistoryRow, Refusal> {
         read_head_row(&self.tx, self.domain, head)
     }
-    fn connection(&self) -> &Connection {
-        &self.tx
+    fn head_access(&self, object_type: &str, key: &str) -> Result<Option<HeadAccess>, Refusal> {
+        read_head_access(&self.tx, self.domain, object_type, key)
+    }
+    fn scan_heads(
+        &self,
+        object_type: &str,
+        after_key: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<HeadAccess>, Refusal> {
+        read_scan_heads(&self.tx, self.domain, object_type, after_key, limit)
+    }
+    fn live_keys(&self, object_type: &str, limit: usize) -> Result<Vec<String>, Refusal> {
+        read_live_keys(&self.tx, object_type, limit)
+    }
+    fn object_view_page(
+        &self,
+        object_type: &str,
+        after_key: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ObjectViewRow>, Refusal> {
+        read_object_view_page(&self.tx, self.domain, object_type, after_key, limit)
+    }
+    fn latest_install_provenance(&self) -> Result<InstallProvenance, Refusal> {
+        read_latest_install_provenance(&self.tx)
+    }
+    fn history_page(
+        &self,
+        before_seq: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<HistoryRow>, Refusal> {
+        read_history_page(&self.tx, self.domain, before_seq, limit)
+    }
+    fn action_log_page(
+        &self,
+        query: &ActionLogQuery,
+        limit: usize,
+    ) -> Result<Vec<AppliedAction>, Refusal> {
+        read_action_log_page(&self.tx, query, limit)
+    }
+    fn refused_actions_page(
+        &self,
+        query: &RefusedActionsQuery,
+        limit: usize,
+    ) -> Result<Vec<RefusedAction>, Refusal> {
+        read_refused_actions_page(&self.tx, query, limit)
+    }
+    fn types_read(
+        &self,
+        schema: &Schema,
+        def: &FunctionDef,
+    ) -> Result<BTreeSet<String>, SelectRefusal> {
+        select_types(&self.tx, schema, def)
+    }
+    fn run_select(
+        &self,
+        schema: &Schema,
+        def: &FunctionDef,
+        args: &BTreeMap<String, Value>,
+        now: u64,
+    ) -> Result<SelectRows, SelectRefusal> {
+        select_run(&self.tx, schema, def, args, now)
+    }
+    fn action_count(&self) -> Result<usize, Refusal> {
+        Write::action_count(self)
+    }
+    fn find_action(&self, action_id: &str) -> Result<Option<LoggedAction>, Refusal> {
+        Write::find_action(self, action_id)
+    }
+    fn last_applied_seq(&self) -> Result<Option<u64>, Refusal> {
+        Write::last_applied_seq(self)
+    }
+}
+
+impl DomainWrite for Write<'_> {
+    type Snapshot = Snapshot;
+
+    fn begin_step(&mut self) -> Result<(), Refusal> {
+        Write::begin_step(self)
+    }
+    fn end_step(&mut self, keep: bool) -> Result<(), Refusal> {
+        Write::end_step(self, keep)
+    }
+    fn schema_set(&self) -> &SchemaSet {
+        Write::schema_set(self)
+    }
+    fn append(&mut self, edit: &Edit) -> Result<i64, Refusal> {
+        Write::append(self, edit)
+    }
+    fn renew(
+        &mut self,
+        object_type: &str,
+        key: &str,
+        observed_at: u64,
+        fresh_until: u64,
+    ) -> Result<(), Refusal> {
+        Write::renew(self, object_type, key, observed_at, fresh_until)
+    }
+    fn log_action(&mut self, row: &ActionRow) -> Result<i64, Refusal> {
+        Write::log_action(self, row)
+    }
+    fn log_fn_call(&mut self, call: &FnCall) -> Result<i64, Refusal> {
+        Write::log_fn_call(self, call)
+    }
+    fn snapshot_of(&self, domain: &str) -> Result<Self::Snapshot, Refusal> {
+        Write::snapshot_of(self, domain)
     }
 }
 

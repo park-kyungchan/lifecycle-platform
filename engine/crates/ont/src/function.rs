@@ -22,7 +22,7 @@ use crate::principal::{
 };
 use crate::{Answer, Context, Failure, READ_ONLY_ENV, Refusal, internal};
 use ont_core::schema::{FunctionDef, FunctionKind, PropertyType, ScalarType, Schema, SchemaSet};
-use ont_sql::{SelectRefusal, SelectRows, SqlCell};
+use ont_sql::{DomainRead, SelectRefusal, SelectRows, SqlCell};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -645,11 +645,12 @@ fn call_found_sql(
     }
     // The views the text reads, each read by a grant that applies to the
     // call's role (R40), before the SELECT runs.
-    let types = ont_sql::types_read(snapshot.connection(), schema, def)
+    let types = snapshot
+        .types_read(schema, def)
         .map_err(|r| named(select_refusal(r)))?;
     let principal = Principal::bind_role(set, role.as_deref())?;
     select_granted(principal.view(), schema, &types).map_err(named)?;
-    let rows = ont_sql::run_select(snapshot.connection(), schema, def, &checked, ctx.now);
+    let rows = snapshot.run_select(schema, def, &checked, ctx.now);
     drop(snapshot);
     let answer = sql_function_answer(schema, def, rows).map_err(named)?;
     Ok(Answer::Plain(json!({
