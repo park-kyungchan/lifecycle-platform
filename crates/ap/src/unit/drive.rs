@@ -146,6 +146,11 @@ const BASE_POLL: Duration = Duration::from_secs(10);
 const FLAKY: &str = "flaky-check-";
 /// The bound of a flaky finding's summary (R56).
 const SUMMARY: usize = 600;
+/// The required check of the hosting service whose run on the base R57 reads, the App that must
+/// have made it (GitHub Actions), and the bound of that read.
+const BASE_CI_CHECK: &str = "rust";
+const BASE_CI_APP: u64 = 15_368;
+const BASE_CI_MS: u64 = 30_000;
 /// How one `ap check` of R17, R56 or R57 ended: its exit (null without one), whether it passed,
 /// whether it is a platform end (no test result), and its output.
 struct CheckEnd {
@@ -326,6 +331,11 @@ fn flaky_finding(repo: &str, unit: &str, lines: &[(String, String)]) -> (String,
         }
     }
     let tail = format!(" failed once and passed on the rerun, unit {unit}");
+    (key, bounded(&names, &tail))
+}
+/// `flaky check: <names><tail>`, as many names as keep it within 600 bytes, the rest counted as
+/// ` and <k> more` (R56, R57).
+fn bounded(names: &[&str], tail: &str) -> String {
     let mut kept = names.len();
     loop {
         let mut shown = names[..kept].join(", ");
@@ -334,9 +344,71 @@ fn flaky_finding(repo: &str, unit: &str, lines: &[(String, String)]) -> (String,
         }
         let summary = format!("flaky check: {shown}{tail}");
         if summary.len() <= SUMMARY || kept == 0 {
-            return (key, summary);
+            return summary;
         }
         kept -= 1;
+    }
+}
+/// The names of the failed tests of an output (R57), each as the key's hash reads a line: runs that
+/// begin with `/tmp/` and durations replaced by `X`, so that two runs of one test name it alike.
+fn test_names(output: &[u8]) -> std::collections::BTreeSet<String> {
+    let lines = failed_tests(output).into_iter();
+    lines.map(|(_, name)| normalized(&name)).collect()
+}
+/// The key and the summary of the finding of the tests that failed at the head and at a base whose
+/// required CI passed (R57).
+fn known_finding(
+    repo: &str,
+    unit: &str,
+    base: &str,
+    names: &std::collections::BTreeSet<String>,
+) -> (String, String) {
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let hashed = format!("{repo}\n{base}\n{}", names.join("\n"));
+    let key = format!("{FLAKY}{}-{unit}", hex12(&hashed));
+    let tail = format!(
+        " failed on this host at the head and at the base {base}, whose required CI passed on \
+         the hosting service; the pull request's CI decides them, unit {unit}"
+    );
+    (key, bounded(&names, &tail))
+}
+/// The state of the required check `rust` of GitHub Actions on `commit` as the hosting service
+/// reads it (R57): `green` when its newest run completed with `success`; `red`, `pending`,
+/// `missing` or `unreadable` otherwise.
+fn base_ci(s: &mut impl System, repo: &str, commit: &str) -> &'static str {
+    let path = format!("repos/{repo}/commits/{commit}/check-runs?per_page=100");
+    let read = s.call("gh", &args(&["api", &path]), &Value::Null, BASE_CI_MS);
+    let Some(v) = read
+        .ok()
+        .filter(|r| r.success)
+        .and_then(|r| serde_json::from_slice::<Value>(&r.stdout).ok())
+    else {
+        return "unreadable";
+    };
+    let Some(runs) = v["check_runs"].as_array() else {
+        return "unreadable";
+    };
+    let actions = |r: &Value| match r["app"]["id"].as_u64() {
+        Some(id) => id == BASE_CI_APP,
+        None => r["app"]["slug"] == "github-actions",
+    };
+    let order = |(i, r): &(usize, &Value)| {
+        let text = |k: &str| r[k].as_str().unwrap_or_default().to_owned();
+        (
+            text("completed_at"),
+            text("started_at"),
+            r["id"].as_u64(),
+            *i,
+        )
+    };
+    let newest = (runs.iter().enumerate())
+        .filter(|(_, r)| r["name"] == BASE_CI_CHECK && actions(r))
+        .max_by_key(order);
+    match newest {
+        None => "missing",
+        Some((_, r)) if r["status"] != "completed" => "pending",
+        Some((_, r)) if r["conclusion"] == "success" => "green",
+        Some(_) => "red",
     }
 }
 /// A refusal (R25): exit 2 before the run applied anything, else 3.
@@ -1055,6 +1127,9 @@ struct Done {
     guarded: Option<(String, bool)>,
     /// Whether this call already triggered one automatic `gh run rerun <id> --failed` on a `check_not_started` resume.
     reran_not_started: bool,
+    /// The tests this call let fail on this host at a head because they failed at a base whose
+    /// required CI passed (R57), their names as the key's hash reads them.
+    known_base_failures: std::collections::BTreeSet<String>,
 }
 /// The heads this call's own fixer and updates moved, one after the other, from the head `from`
 /// (R19).
@@ -3259,7 +3334,6 @@ impl Run {
             return stop("git_failed", step);
         }
         let checked = self.split_check(s, "base", &copy);
-        drop(lock);
         if checked.platform {
             return stop(
                 "check_failed",
@@ -3267,6 +3341,12 @@ impl Run {
             );
         }
         if !checked.passed {
+            let ends = [first, rerun, &checked];
+            let known = self.known_base(s, head, &base, &copy, ends)?;
+            drop(lock);
+            if known {
+                return Ok(());
+            }
             let key = format!(
                 "base-check-failed-{}",
                 hex12(&format!("{}\n{base}", self.repo))
@@ -3283,6 +3363,49 @@ impl Run {
             "base": {"commit": base, "exit": 0}});
         more["exit"] = first.exit.clone();
         stop("check_failed", rerun.detail(at, more))
+    }
+    /// A failed base check whose required CI on the hosting service passed (R57): false when that CI
+    /// is not green or the base's output names no failed test, so that `base_check_failed` stands;
+    /// a head whose failed tests are not all among the base's stops `check_failed` with scope
+    /// `diff`; else the base is checked once more under the lock, the finding of the known tests
+    /// is opened or seen again, they are recorded, and the unit goes on (true).
+    fn known_base(
+        &mut self,
+        s: &mut impl System,
+        head: &str,
+        base: &str,
+        copy: &str,
+        [first, rerun, checked]: [&CheckEnd; 3],
+    ) -> Step<bool> {
+        if base_ci(s, &self.repo, base) != "green" {
+            return Ok(false);
+        }
+        let known = test_names(&checked.output);
+        if known.is_empty() {
+            return Ok(false);
+        }
+        let at = json!({"head": head, "local": true});
+        let (once, again) = (test_names(&first.output), test_names(&rerun.output));
+        let names: std::collections::BTreeSet<String> = once.union(&again).cloned().collect();
+        let held = !rerun.passed && !once.is_empty() && !again.is_empty();
+        if !held || !names.is_subset(&known) {
+            let mut more = json!({"scope": "diff", "rerun": {"exit": rerun.exit},
+                "base": {"commit": base, "exit": checked.exit, "ci": "green"}});
+            more["exit"] = first.exit.clone();
+            return stop("check_failed", rerun.detail(at, more));
+        }
+        let more = self.split_check(s, "base-rerun", copy);
+        if more.platform {
+            return stop(
+                "check_failed",
+                more.detail(at, json!({"scope": "platform"})),
+            );
+        }
+        let (key, summary) = known_finding(&self.repo, &self.key, base, &names);
+        self.open_incident(s, &key, summary)?;
+        self.done.known_base_failures.extend(names);
+        self.clean_at(s, head)?;
+        Ok(true)
     }
     /// `open_finding` of kind `incident`, detector `ap-unit`, severity `act`, the unit as subject
     /// (R56, R57): true when it opened, false when the store already holds the key
@@ -4991,6 +5114,9 @@ impl Run {
         }
         if let Some(c) = &out.cleanup {
             a["cleanup"] = c.clone();
+        }
+        if !self.done.known_base_failures.is_empty() {
+            a["known_base_failures"] = json!(self.done.known_base_failures);
         }
         if let Some((cause, detail)) = stopped {
             self.clear_last_refusal();
