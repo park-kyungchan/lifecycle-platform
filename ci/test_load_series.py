@@ -85,7 +85,7 @@ class TestAppend(Base):
         (cg / "memory.events").write_text("low 0\nhigh 7\nmax 0\noom 0\n", encoding="utf-8")
         self.assertEqual(self.run_main(slice_cgroup=cg), 0)
         self.assertEqual(
-            self.lines(),
+            [{k: v for k, v in r.items() if k != "tailnet"} for r in self.lines()],
             [
                 {
                     "at": "2026-12-14T12:00:00Z",
