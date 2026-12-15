@@ -6,7 +6,7 @@ use serde::Serialize;
 const HELP: &str = "Usage: ap <verb> [< request.json]\n";
 /// Every verb the dispatch below knows: the verb, its request form, the heading of the section of
 /// `crates/ap/README.md` that documents it. `ap --help` prints one line of this table per verb.
-const VERBS: [(&str, &str, &str); 20] = [
+const VERBS: [(&str, &str, &str); 22] = [
     ("version", "version | --version", "The older verbs"),
     ("run", "run < request.json", "One stage"),
     ("gate", "gate < request.json", "The gate"),
@@ -78,6 +78,16 @@ const VERBS: [(&str, &str, &str); 20] = [
         "wave",
         "wave brief <wave> [--store <path>] [--text] | wave plan <wave> <plan-file> [--store <path>] [--session <id>] [--agent <name>] [--dry-run] [--write]",
         "Waves",
+    ),
+    (
+        "program",
+        "program status [--store <path>] [--text]",
+        "The program",
+    ),
+    (
+        "lead",
+        "lead start --cli <claude|agy> --model <model> --wave <wave> [--account <dir>] [--role <execution_lead|exception_lead|program_lead>] [--dry-run] [--store <path>] [--policy <file>]",
+        "Leads",
     ),
 ];
 fn verb_line(verb: &str, form: &str, heading: &str) -> String {
@@ -323,6 +333,24 @@ fn main() -> ExitCode {
             };
         }
         return ap::wave::cli(&args[1..]);
+    }
+    if args.first().is_some_and(|arg| arg == "program") {
+        if args.len() == 2 && args[1] == "--help" {
+            return match io::stdout().lock().write_all(ap::program::HELP.as_bytes()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => fail("io_error", "stdout", 4),
+            };
+        }
+        return ap::program::cli(&args[1..]);
+    }
+    if args.first().is_some_and(|arg| arg == "lead") {
+        if args.len() == 2 && args[1] == "--help" {
+            return match io::stdout().lock().write_all(ap::lead::HELP.as_bytes()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => fail("io_error", "stdout", 4),
+            };
+        }
+        return ap::lead::cli(&args[1..]);
     }
     // `ap measure` prints its own usage (`specs/ap/measure.md` R1).
     if args.first().is_some_and(|arg| arg == "measure") {
