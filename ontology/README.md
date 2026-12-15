@@ -2990,6 +2990,69 @@ session refused) and withdrawn; a decision, a hold on the wave and a repository 
 pacing and floors written. The last line of standard output of the rehearsal is `v42 ont-sql rehearsal: ok`.
 
 
+## Version 43: the queue of ready units
+Version 42 remains pinned at
+`eae5fdd07c91ebf8b0a516c132ec8545f9c87a74:ontology/work.schema.json`,
+sha256 `6a6bd3de37bd0776c66ad1f186ae9bae8c8144648ffbe9792c17a780cd6f733f`.
+Version 43 only adds the function `sql_next_units`. Why: which ready unit may start now, and on what each other one
+waits, was read by a Lead from `sql_write_set_overlap`, holds, pools and the order of waves by hand; one deterministic
+store call now answers it, so the order of work is a query and not a judgement (corpus:
+`palantir/docs/foundry/dynamic-scheduling/scheduling-overview.md:28-32`). Every value type, link type, view, source,
+object type, action type and every other function reads as on version 42 in canonical JSON; only `version` (`43`), the
+added function and the `functions` of four grants differ.
+
+1. **`sql_next_units()`**, kind sql, no parameter, returns an array of `{unit, intent, wave, repository, priority,
+   ready_at, decision, constraint, blocker, queue_pos}` (`answer_bytes` 262144). It reads every unit in state `ready`
+   with a non-empty `repository`, ordered by `priority`, then `ready_at` (none first), then key; `queue_pos` is the
+   row's place in that order, from 1. A unit's wave is the wave its `wave_ref` names, or, without `wave_ref`, the wave
+   of its intent whose `number` is its integer `wave` (as `sql_wave_brief` reads it; `""` for none); its `priority` is
+   the wave's priority, else its intent's `priority`, else 99. `decision` is `wait` when one of the constraints below
+   holds, the first that holds giving `constraint` and `blocker`; else `start_now` with both `""`:
+   - `held`: an active hold whose `unit` or `subject` is the unit, whose `intent` or `subject` is its intent, or whose
+     `subject` is its wave; `blocker` the hold's key (the smallest).
+   - `dependency_not_merged`: a unit of its `depends_on` that is not in the store in state `merged` or `done`;
+     `blocker` that unit's key (the first in `depends_on`).
+   - `write_set_overlap`: its write set meets that of another unit of the same repository in state `running`,
+     `accepted` or `stopped`; `blocker` that unit's key (the smallest).
+   - `write_set_wait`: its write set meets that of another `ready` unit of the same repository whose (`ready_at`, key)
+     is strictly smaller; `blocker` that older unit's key (the oldest). It holds whatever that older unit waits on, so
+     a younger unit never starts while an older one it meets is ready.
+   - `pool_hard`: a credit pool whose `provider` is the `runtime` of the unit's `implementer` or `verifier` holds
+     `hard_used_pct` and `remaining_pct`, and `100 - remaining_pct >= hard_used_pct`; `blocker` the pool's key (the
+     smallest).
+   - `pool_soft`: as `pool_hard` with `soft_used_pct`, when the unit's priority is above 1.
+
+   Two write sets meet as in `sql_write_set_overlap`: the same pattern, or one pattern `<dir>/**` holding the other.
+   A meeting is not counted when the paths both hold (the narrower pattern) are a path, or lie under a `<dir>/**`
+   path, of the repository's `shared_doc_paths` or `generated_paths` (the `repository` object whose key or `name` is
+   the unit's `repository`).
+2. **Grants**: `sql_next_units` joins the `functions` of `grants[0]` (no role), `lead`, `dispatch` and `watch`. The text
+   reads `object_unit`, `object_wave`, `object_intent`, `object_repository`, `object_credit_pool` and `object_hold`,
+   each in `read` of those grants (engine `specs/ont/fn.md` R40).
+
+### What the store does not check
+- That a unit is started in this order: no action refuses `start_unit` for a row that says `wait` (`start_unit`
+  keeps its own `held` and `dependency_not_merged`); `ap unit run` and `ap work` do not yet read the function.
+- A hold on a host: a unit names no host, so such a hold is not read here.
+- That a pool's numbers are fresh: a pool without `remaining_pct` holds no unit; one written `-1` (unknown) reads
+  as used past every threshold, and so holds.
+
+### The migration and the rehearsal
+Migration: none (`ont schema plan` from version 42 is non-breaking: its entries are the added
+`/functions/sql_next_units` and `/grants`, and none touches a head). `ontology/migrate` knows version 43 with an empty
+step (`HIGHEST = 43`, `43: empty_step`), so delivery migrating from 42 to 43 answers ok with zero carried rows,
+changes no existing object's values, and `43 44` exits 2 (`unknown_pair`).
+`ontology/rehearsal.sh` installs `work@43` and holds, against the real engine, for ready units of one repository with
+a generated and a shared path: a unit met by a running unit waits `write_set_overlap`; of two ready units that meet,
+the younger waits `write_set_wait` on the older, also when the older is itself held; two units that meet only on
+the generated and the shared path both start; a unit held directly, and one whose wave is held, wait `held` on the
+hold; a unit whose dependency runs waits `dependency_not_merged`; units whose runtime's pool is past its hard or soft
+threshold wait `pool_hard` and `pool_soft`, and a unit of priority 1 is not held by the soft threshold; rows come in
+order of the wave's, else the intent's, else the default priority, then `ready_at`, with `queue_pos` 1, 2, ...; the
+answer is the same without a role and with `lead`, `dispatch` and `watch`; after the unit's hold is lifted that unit
+starts and the younger one still waits on it. The last line of standard output of the rehearsal is
+`v43 ont-sql rehearsal: ok`.
+
 
 ## Domain corpus
 `ontology/corpus.schema.json` declares the separate `corpus` domain (version 1, in the `work` schema's namespace) for
