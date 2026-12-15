@@ -117,8 +117,13 @@ def store_failed():
     return L.Refuse("store_failed", exit_code=3)
 
 
-def search(engine, object_type, where):
-    found = engine.search(object_type, where)
+# Every search asks the export projection: no property the schema marks restricted reaches an item or a page
+# (lib.py, EXPORT; evals/batch/README.md, the export rule).
+READ = {"export": True}
+
+
+def search(engine, object_type, where, read=READ):
+    found = engine.search(object_type, where, read)
     if found is None:
         raise store_failed()
     return dict(found)
@@ -128,8 +133,8 @@ def search_closed_reviews(engine):
     return search(engine, "review", [{"eq": ["status", "closed"]}])
 
 
-def search_units(engine):
-    return search(engine, "unit", [{"in": ["state", UNIT_STATES]}])
+def search_units(engine, read=READ):
+    return search(engine, "unit", [{"in": ["state", UNIT_STATES]}], read)
 
 
 def search_intents(engine):
@@ -138,7 +143,9 @@ def search_intents(engine):
 
 def stop_rows(engine, since, after):
     """(rows, withheld) of `ont log` for stop_unit from `since` to the day `after`, every page; `store_failed` for an
-    answer that is not ok, has no `rows` or `withheld`, or gives a continuation twice."""
+    answer that is not ok, has no `rows` or `withheld`, or gives a continuation twice. `ont log` refuses export, so
+    each row keeps only the parameters that write no restricted property (the detail, which sets `stop_detail`)."""
+    keep = L.exportable_parameters(L.load_work_schema(), "stop_unit")
     q = {"action_type": "stop_unit", "outcome": "applied", "since": since + "T00:00:00Z",
          "until": after + "T00:00:00Z", "parameters": True, "limit": 1000}
     rows, withheld, seen = [], 0, set()
@@ -150,7 +157,8 @@ def stop_rows(engine, since, after):
         if not isinstance(r.get("rows"), list) or not isinstance(r.get("withheld"), int) \
                 or isinstance(r.get("withheld"), bool):
             raise store_failed()
-        rows.extend(r["rows"])
+        rows.extend(L.scrub_parameters(row, keep) if isinstance(row, dict) and isinstance(row.get("parameters"), dict)
+                    else row for row in r["rows"])
         withheld += r["withheld"]
         c = r.get("continuation")
         if c is None:
@@ -308,8 +316,7 @@ def make_items(reviews, units, intents, rows, since, until, counts):
         if academy.holds(None, unit, [intent] if intent else []):
             counts["academy_skipped"] += 1
             continue
-        detail = params.get("detail")
-        text = f"cause: {params['cause']}\ndetail: {detail if isinstance(detail, str) else ''}"
+        text = f"cause: {params['cause']}"
         context = {"review_kind": "none", "review_verdict": "none", "unit_class": word(u.get("class")),
                    "unit_lane": word(u.get("lane"))}
         items.append(new_item(row["action_id"], "stop", params["cause"], None, unit, intent, at, text, context))
