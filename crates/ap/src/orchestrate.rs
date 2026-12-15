@@ -262,6 +262,26 @@ pub fn default_quota_weekly_low_rule() -> AutomationRule {
     }
 }
 
+/// Default Automate rule for `unit_stalled` events emitted by `ap work` when a candidate remains
+/// `not_restarted` or a cut run exhausts its single retry (`specs/ap/work.md`). Register via
+/// `ap orchestrate rule`.
+pub fn default_unit_stalled_rule() -> AutomationRule {
+    AutomationRule {
+        name: "unit-stalled-notify".to_owned(),
+        event_kind: "unit_stalled".to_owned(),
+        condition: RuleCondition {
+            always: true,
+            ..RuleCondition::default()
+        },
+        effect_action: "notify:local".to_owned(),
+        fallback_action: None,
+        enabled: true,
+        cooldown_seconds: 0,
+        last_fired_at: None,
+        max_retries: None,
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -591,8 +611,9 @@ fn now_epoch(now: SystemTime) -> u64 {
 fn valid_identifier(s: &str, max: usize) -> bool {
     !s.is_empty()
         && s.len() <= max
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/'))
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/' | b'#')
+        })
 }
 
 /// Durable orchestrator handle rooted at `state_dir` and reading `store_dir`.
@@ -2750,6 +2771,22 @@ fn format_outbox_text(event: &InboxEvent) -> String {
                     .get("resets_at")
                     .and_then(Value::as_str)
                     .unwrap_or("at an unknown time")
+            )
+        }
+        "unit_stalled" => {
+            let text = |key: &str| {
+                event
+                    .payload
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+            };
+            format!(
+                "unit_stalled: {} state={} revision={} cause={}",
+                text("unit"),
+                text("state"),
+                text("revision"),
+                text("cause")
             )
         }
         _ => {
