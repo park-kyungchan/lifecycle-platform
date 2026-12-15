@@ -14,12 +14,15 @@ mod write;
 pub use carry::{CarriedAction, CarriedEdit, CarriedInstall, Carry};
 pub use install::Install;
 pub use plan::{MAX_PLAN_KEYS, Plan, PlanChange, PlanPin, Planned};
-pub use read::{DomainRead, Head, HistoryRow, LoggedAction, Snapshot, fold};
+pub use read::{
+    ActionLogQuery, AppliedAction, DomainRead, Head, HeadAccess, HistoryRow, InstallProvenance,
+    LoggedAction, ObjectViewRow, RefusedAction, RefusedActionsQuery, Snapshot, fold,
+};
 pub use select::{
     MAX_SELECT_ROWS, MAX_SELECT_STEPS, SQL_FUNCTIONS, SelectRefusal, SelectRows, SqlCell,
     run_select, types_read,
 };
-pub use write::{ActionRow, Edit, FnCall, MAX_LOGGED_ANSWER_BYTES, Write};
+pub use write::{ActionRow, DomainWrite, Edit, FnCall, MAX_LOGGED_ANSWER_BYTES, Write};
 
 use ont_core::schema::{Schema, SchemaPin, SchemaSet, Violation, codes, valid_name};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
@@ -102,6 +105,53 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     let mut s = path.as_os_str().to_os_string();
     s.push(suffix);
     PathBuf::from(s)
+}
+
+/// Backend-agnostic store interface (`specs/ont/store-sql.md` R42): multi-domain
+/// schema management, snapshots, write transactions, trials, and backups.
+pub trait StoreBackend {
+    type Snapshot: DomainRead;
+    type Write<'a>: DomainWrite<Snapshot = Self::Snapshot>;
+
+    /// The schema set of the latest installs this store has read.
+    fn schema_set(&self) -> &SchemaSet;
+    /// The installed domains in name order.
+    fn domains(&self) -> Vec<&str>;
+    /// The domains opened in an immutable read-only mode (R41); empty on backends without one.
+    fn immutable_domains(&self) -> &BTreeSet<String>;
+    /// A read snapshot of `domain`.
+    fn snapshot(&self, domain: &str) -> Result<Self::Snapshot, Refusal>;
+    /// One write transaction on `domain`, committed when `f` returns `Ok`, rolled back otherwise.
+    fn write<T>(
+        &mut self,
+        domain: &str,
+        f: impl FnOnce(&mut Self::Write<'_>) -> Result<T, Refusal>,
+    ) -> Result<T, Refusal>;
+    /// One write transaction on `domain` through a shared store reference (R41).
+    fn write_domain<T>(
+        &self,
+        domain: &str,
+        f: impl FnOnce(&mut Self::Write<'_>) -> Result<T, Refusal>,
+    ) -> Result<T, Refusal>;
+    /// One write transaction on `domain` rolled back whatever `f` returns (R39).
+    fn trial<T>(
+        &mut self,
+        domain: &str,
+        f: impl FnOnce(&mut Self::Write<'_>) -> Result<T, Refusal>,
+    ) -> Result<T, Refusal>;
+    /// Copy `domain`'s state to `target` (R26).
+    fn backup_to(&self, domain: &str, target: &Path) -> Result<(), Refusal>;
+    /// Install a schema without plan/gate (R17).
+    fn install_schema(&mut self, bytes: &[u8], install: &Install) -> Result<SchemaPin, Refusal>;
+    /// Plan a candidate schema against the domain's latest install (`schema-plan.md`).
+    fn plan_schema(&self, bytes: &[u8]) -> Result<Plan, Refusal>;
+    /// Install a candidate schema through its plan (`schema-plan.md`).
+    fn install_planned(
+        &mut self,
+        bytes: &[u8],
+        install: &Install,
+        backup: Option<&Path>,
+    ) -> Result<Planned, Refusal>;
 }
 
 /// The store: the files of every domain under one directory and the schema
@@ -376,6 +426,62 @@ impl Store {
             }
         }
         Ok(file)
+    }
+}
+
+impl StoreBackend for Store {
+    type Snapshot = Snapshot;
+    type Write<'a> = Write<'a>;
+
+    fn schema_set(&self) -> &SchemaSet {
+        Store::schema_set(self)
+    }
+    fn domains(&self) -> Vec<&str> {
+        Store::domains(self)
+    }
+    fn immutable_domains(&self) -> &BTreeSet<String> {
+        Store::immutable_domains(self)
+    }
+    fn snapshot(&self, domain: &str) -> Result<Self::Snapshot, Refusal> {
+        Store::snapshot(self, domain)
+    }
+    fn write<T>(
+        &mut self,
+        domain: &str,
+        f: impl FnOnce(&mut Self::Write<'_>) -> Result<T, Refusal>,
+    ) -> Result<T, Refusal> {
+        Store::write(self, domain, f)
+    }
+    fn write_domain<T>(
+        &self,
+        domain: &str,
+        f: impl FnOnce(&mut Self::Write<'_>) -> Result<T, Refusal>,
+    ) -> Result<T, Refusal> {
+        Store::write_domain(self, domain, f)
+    }
+    fn trial<T>(
+        &mut self,
+        domain: &str,
+        f: impl FnOnce(&mut Self::Write<'_>) -> Result<T, Refusal>,
+    ) -> Result<T, Refusal> {
+        Store::trial(self, domain, f)
+    }
+    fn backup_to(&self, domain: &str, target: &Path) -> Result<(), Refusal> {
+        Store::backup_to(self, domain, target)
+    }
+    fn install_schema(&mut self, bytes: &[u8], install: &Install) -> Result<SchemaPin, Refusal> {
+        Store::install_schema(self, bytes, install)
+    }
+    fn plan_schema(&self, bytes: &[u8]) -> Result<Plan, Refusal> {
+        Store::plan_schema(self, bytes)
+    }
+    fn install_planned(
+        &mut self,
+        bytes: &[u8],
+        install: &Install,
+        backup: Option<&Path>,
+    ) -> Result<Planned, Refusal> {
+        Store::install_planned(self, bytes, install, backup)
     }
 }
 
