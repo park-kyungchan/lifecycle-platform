@@ -99,7 +99,8 @@
     "models": [
       "gpt-6.2-sol",
       "gemini-4-neon-high",
-      "opus"
+      "opus",
+      "gemini-4-carbon-high"
     ],
     "directory": "/var/lib/agent-platform/reviews",
     "task": "workspace-strategy-reassessment-20261109"
@@ -321,6 +322,23 @@
   },
   "routing": {
     "cross_family": true,
+    "claude_verifiers": {
+      "guarded": [
+        "agy",
+        "gemini-4-neon-high",
+        "high"
+      ],
+      "large": [
+        "agy",
+        "gemini-4-neon-high",
+        "high"
+      ],
+      "small": [
+        "agy",
+        "gemini-4-neon-medium",
+        "medium"
+      ]
+    },
     "order": [
       [
         "agy",
