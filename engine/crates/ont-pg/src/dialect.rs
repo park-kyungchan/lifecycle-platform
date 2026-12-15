@@ -1,5 +1,5 @@
 //! The rewrite of a function of kind sql from SQLite's dialect to
-//! PostgreSQL's (`specs/ont/store-pg.md` R16 to R20): one SELECT over the
+//! PostgreSQL's (`specs/ont/store-pg.md` R15 to R20): one SELECT over the
 //! domain's views, read as tokens, its functions, joins and `:name`
 //! bindings rewritten, its literals and identifiers kept.
 use crate::ddl::{pg_ident, quoted};
@@ -434,7 +434,13 @@ impl Rewrite {
                     if matches!(t.get(i + 1), Some(Tok::Str(_))) {
                         return Err(prepare(format!("the literal prefix {w} is not supported")));
                     }
-                    let as_operator = operand && matches!(lw.as_str(), "like" | "glob");
+                    let not_like_expr = prev == "not"
+                        && matches!(lw.as_str(), "like" | "glob")
+                        && is_punct(t, next, "(")
+                        && close(t, next.unwrap_or(i))
+                            .is_ok_and(|end| split_args(&t[next.unwrap_or(i) + 1..end]).len() == 1);
+                    let as_operator =
+                        (operand && matches!(lw.as_str(), "like" | "glob")) || not_like_expr;
                     if is_punct(t, next, "(") && !KEYWORDS.contains(&lw.as_str()) && !as_operator {
                         let open = next.unwrap_or(i);
                         let end = close(t, open)?;
@@ -667,7 +673,7 @@ impl Rewrite {
 }
 
 /// Rewrite one SELECT of SQLite's dialect over the views of `schema` into
-/// PostgreSQL's over the schema `pg_schema` (R16): `:name` becomes `$n` in
+/// PostgreSQL's over the schema `pg_schema` (R15, R16): `:name` becomes `$n` in
 /// the order of `param_order` (`now` last when it is not listed), counting
 /// only the names the text uses.
 pub fn translate_select(

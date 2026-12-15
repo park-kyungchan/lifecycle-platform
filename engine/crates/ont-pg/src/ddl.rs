@@ -1,5 +1,5 @@
-//! The PostgreSQL 17 DDL of one domain (`specs/ont/store-pg.md` R10 to
-//! R15): the tables of `schema.sql` in a schema of the domain, partial
+//! The PostgreSQL 17 DDL of one domain (`specs/ont/store-pg.md` R9 to
+//! R14): the tables of `schema.sql` in a schema of the domain, partial
 //! expression indexes, extended statistics, owner-rights views, the two
 //! time functions and the grants that leave a reader role the views only.
 use ont_core::schema::{Cardinality, PropertyType, ScalarType, Schema, valid_name};
@@ -96,7 +96,7 @@ pub fn column_expr(schema: &Schema, property: &str, ty: &PropertyType) -> String
 }
 
 /// The DDL of `schema` in the PostgreSQL schema `pg_schema`, one statement
-/// an element, safe to run again (R10). A name that is not a schema name
+/// an element, safe to run again (R9). A name that is not a schema name
 /// is `store_failure`.
 pub fn install_ddl(
     schema: &Schema,
@@ -197,7 +197,7 @@ pub fn install_ddl(
     Ok(out)
 }
 
-/// One `DO` block (R15): drop every `object_` and `link_` view of the
+/// One `DO` block (R13): drop every `object_` and `link_` view of the
 /// schema, and every `idx_ont_` index and `stat_ont_` statistics object
 /// whose name the schema no longer gives.
 fn cleanup(pg_schema: &str, indexes: &[String], stats: &[String]) -> String {

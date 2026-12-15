@@ -526,59 +526,79 @@ impl PgConn {
         self.batch_execute(&format!("ROLLBACK TO SAVEPOINT {}", savepoint_name(name)?))
     }
 
-    /// Read to ReadyForQuery; the first ErrorResponse is the answer (R6).
+    /// Read to ReadyForQuery; the first ErrorResponse is the answer (R5).
     fn collect(&mut self) -> Result<Vec<PgRows>, PgError> {
         let mut sets = Vec::new();
         let mut current = PgRows::default();
         let mut error = None;
         loop {
             let (tag, body) = self.read()?;
-            let mut b = Body(&body);
-            match tag {
-                b'1' | b'2' | b'3' | b'n' | b't' | b's' | b'N' | b'A' | b'K' => {}
-                b'S' => {
-                    let (k, v) = (b.cstr()?, b.cstr()?);
-                    self.parameters.push((k, v));
-                }
-                b'T' => {
-                    current.columns.clear();
-                    for _ in 0..b.i16()? {
-                        let name = b.cstr()?;
-                        b.take(6)?;
-                        let type_oid = b.i32()? as u32;
-                        b.take(8)?;
-                        current.columns.push(PgColumn { name, type_oid });
-                    }
-                }
-                b'D' => {
-                    let mut row = Vec::new();
-                    for _ in 0..b.i16()? {
-                        let len = b.i32()?;
-                        row.push(match usize::try_from(len) {
-                            Ok(len) => Some(utf8(b.take(len)?)?),
-                            Err(_) => None,
-                        });
-                    }
-                    current.rows.push(PgRow(row));
-                }
-                b'C' => {
-                    current.command = b.cstr()?;
-                    sets.push(std::mem::take(&mut current));
-                }
-                b'I' => sets.push(std::mem::take(&mut current)),
-                b'E' => {
-                    error.get_or_insert_with(|| parse_error(&body));
-                }
-                b'Z' => {
-                    self.status = *body.first().ok_or_else(short)?;
-                    return error.map_or(Ok(sets), Err);
-                }
-                _ => {
+            if tag == b'Z' {
+                let Some(&status) = body.first() else {
                     self.broken = true;
-                    return Err(PgError::client("protocol violation: unexpected message"));
-                }
+                    return Err(short());
+                };
+                self.status = status;
+                return error.map_or(Ok(sets), Err);
+            }
+            if let Err(e) = self.handle_message(tag, &body, &mut sets, &mut current, &mut error) {
+                self.broken = true;
+                return Err(e);
             }
         }
+    }
+
+    fn handle_message(
+        &mut self,
+        tag: u8,
+        body: &[u8],
+        sets: &mut Vec<PgRows>,
+        current: &mut PgRows,
+        error: &mut Option<PgError>,
+    ) -> Result<(), PgError> {
+        let mut b = Body(body);
+        match tag {
+            b'1' | b'2' | b'3' | b'n' | b't' | b's' | b'N' | b'A' | b'K' => {}
+            b'S' => {
+                let (k, v) = (b.cstr()?, b.cstr()?);
+                self.parameters.push((k, v));
+            }
+            b'T' => {
+                current.columns.clear();
+                let count = usize::try_from(b.i16()?).map_err(|_| short())?;
+                for _ in 0..count {
+                    let name = b.cstr()?;
+                    b.take(6)?;
+                    let type_oid = b.i32()? as u32;
+                    b.take(8)?;
+                    current.columns.push(PgColumn { name, type_oid });
+                }
+            }
+            b'D' => {
+                let count = usize::try_from(b.i16()?).map_err(|_| short())?;
+                let mut row = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let len = b.i32()?;
+                    row.push(if len == -1 {
+                        None
+                    } else {
+                        let len = usize::try_from(len).map_err(|_| short())?;
+                        Some(utf8(b.take(len)?)?)
+                    });
+                }
+                current.rows.push(PgRow(row));
+            }
+            b'C' => {
+                current.command = b.cstr()?;
+                sets.push(std::mem::take(current));
+            }
+            b'I' => sets.push(std::mem::take(current)),
+            b'E' => {
+                error.get_or_insert_with(|| parse_error(body));
+            }
+            _ => return Err(PgError::client("protocol violation: unexpected message")),
+        }
+        Ok(())
     }
 
     fn send_frame(&mut self, tag: u8, body: &[u8]) -> Result<(), PgError> {

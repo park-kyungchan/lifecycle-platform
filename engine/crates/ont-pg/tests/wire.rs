@@ -402,6 +402,27 @@ fn keeps_the_password_out_of_sight_and_breaks_on_bad_frames() {
     assert!(again.message.contains("broken"), "{again}");
     drop(conn);
     assert_eq!(server.join().unwrap(), None);
+    // A truncated DataRow also breaks the connection so it cannot desync.
+    let (port, server) = mock(|mut s| {
+        read_startup(&mut s);
+        after_auth(&mut s);
+        read_msg(&mut s);
+        send(&mut s, b'D', b"\x00\x01\x00\x00\x00\x05ab");
+        read_msg(&mut s)
+    });
+    let mut conn = PgConn::connect(&config(port)).unwrap();
+    assert_eq!(
+        conn.simple_query("SELECT 1").unwrap_err().code,
+        "store_failure"
+    );
+    assert!(
+        conn.simple_query("SELECT 1")
+            .unwrap_err()
+            .message
+            .contains("broken")
+    );
+    drop(conn);
+    assert_eq!(server.join().unwrap(), None);
     // A password file: its first line.
     let dir = std::env::temp_dir().join(format!("ont-pg-wire-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

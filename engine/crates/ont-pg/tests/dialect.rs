@@ -254,6 +254,10 @@ fn rewrites_operators_and_casts() {
             "SELECT a NOT ILIKE 'x%' AND b ILIKE 'y'",
         ),
         (
+            "SELECT a NOT LIKE ('x' || '%') AND NOT like('y%', b)",
+            "SELECT a NOT ILIKE ('x' || '%') AND NOT (b ILIKE 'y%')",
+        ),
+        (
             "SELECT a IS b, a IS NOT b, a IS NULL, a IS NOT NULL, a IS NOT DISTINCT FROM b",
             "SELECT a IS NOT DISTINCT FROM b, a IS DISTINCT FROM b, a IS NULL, a IS NOT NULL, a IS NOT DISTINCT FROM b",
         ),

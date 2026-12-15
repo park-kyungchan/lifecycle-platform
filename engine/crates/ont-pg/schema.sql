@@ -59,7 +59,7 @@ CREATE TABLE IF NOT EXISTS @S@.action_log (
  request_id TEXT,
  elapsed_ms BIGINT,
  functions TEXT NOT NULL DEFAULT '[]'
-  CHECK (pg_input_is_valid(functions, 'jsonb') AND jsonb_typeof(functions::jsonb) = 'array'),
+  CHECK (CASE WHEN pg_input_is_valid(functions, 'jsonb') THEN jsonb_typeof(functions::jsonb) = 'array' ELSE false END),
  CHECK (domain = schema_domain),
  CHECK ((outcome = 'applied' AND action_id IS NOT NULL AND code IS NULL AND failed IS NULL)
     OR (outcome = 'refused' AND action_id IS NULL AND code IS NOT NULL AND edits = '[]'))
