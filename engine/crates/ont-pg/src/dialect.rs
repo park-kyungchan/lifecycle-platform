@@ -5,6 +5,7 @@
 use crate::ddl::{pg_ident, quoted};
 use ont_core::schema::{MAX_SQL_BYTES, Schema, valid_name};
 use ont_sql::{SQL_FUNCTIONS, SelectRefusal};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The PostgreSQL text and the parameter names bound to `$1..$n`.
@@ -113,6 +114,8 @@ const NILADIC_FUNCTIONS: &[&str] = &[
     "localtime",
     "localtimestamp",
     "session_user",
+    "system_user",
+    "user",
 ];
 /// Words that end a FROM clause at their depth.
 const END_FROM: &[&str] = &[
@@ -421,6 +424,8 @@ struct Rewrite {
     schema: String,
     views: BTreeSet<String>,
     slots: BTreeMap<String, usize>,
+    /// The views the text reads, as the FROM clauses name them.
+    read: RefCell<BTreeSet<String>>,
 }
 
 #[derive(Default)]
@@ -638,6 +643,7 @@ impl Rewrite {
                     if !self.views.contains(&name) {
                         return Err(denied("read", &name));
                     }
+                    self.read.borrow_mut().insert(name.clone());
                     out.push_str(&format!("{}.{}", self.schema, quoted(&pg_ident(&name))));
                     i + 1
                 }
@@ -752,6 +758,7 @@ impl Rewrite {
             }
             ("unicode", 1) => format!("ascii({})", a(0)),
             ("like", 2) => format!("({} ILIKE {})", a(1), a(0)),
+            ("like", 3) => format!("({} ILIKE {} ESCAPE {})", a(1), a(0), a(2)),
             ("max", n) if n >= 2 => format!("greatest({all})"),
             ("min", n) if n >= 2 => format!("least({all})"),
             ("total", 1) => format!("CAST(coalesce(sum({}), 0) AS double precision)", a(0)),
@@ -786,6 +793,17 @@ pub fn translate_select(
     sql: &str,
     param_order: &[String],
 ) -> Result<TranslatedSql, SelectRefusal> {
+    translate_select_views(schema, pg_schema, sql, param_order).map(|(t, _)| t)
+}
+
+/// [`translate_select`] with the names of the views (`object_<type>`,
+/// `link_<link>`) its FROM clauses read (`specs/ont/store-pg.md` R26).
+pub fn translate_select_views(
+    schema: &Schema,
+    pg_schema: &str,
+    sql: &str,
+    param_order: &[String],
+) -> Result<(TranslatedSql, BTreeSet<String>), SelectRefusal> {
     if !valid_name(pg_schema) {
         return Err(prepare("invalid PostgreSQL schema name"));
     }
@@ -841,7 +859,8 @@ pub fn translate_select(
             .enumerate()
             .map(|(i, p)| (p.clone(), i + 1))
             .collect(),
+        read: RefCell::new(BTreeSet::new()),
     };
     let sql = rewrite.seq(&t)?.trim().to_string();
-    Ok(TranslatedSql { sql, params })
+    Ok((TranslatedSql { sql, params }, rewrite.read.into_inner()))
 }
