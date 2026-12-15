@@ -7517,6 +7517,112 @@ fn transcripts_pasted_sign_in_forms() {
 }
 
 // spec: specs/ap/watch.md#R50
+#[test]
+fn transcripts_oauth_code_inside_base64_is_no_hit() {
+    use ap::watch::record_scan::{form, scan};
+    let oauth = oauth_secret();
+    let tail = "Oc7Marker".repeat(3);
+    // Inside a base64 run: the byte before `4` is of the base64 alphabet.
+    for before in ["A", "z", "9", "+", "/"] {
+        let line = format!("{{\"data\":\"iVBORw0KGgo{before}{oauth}\"}}");
+        assert_eq!(form(line.as_bytes()), None, "{before}");
+    }
+    // Standing apart before, but the run goes on into base64 or its padding.
+    for after in ["+", "/", "=", "+AAAA", "/AAAA", "=="] {
+        let line = format!("{{\"data\":\"{oauth}{after}\"}}");
+        assert_eq!(form(line.as_bytes()), None, "{after}");
+    }
+    // A pasted code standing apart on both sides is a hit: at the line's start and end, in a
+    // JSON string, and after a space before a period.
+    for line in [
+        oauth.clone(),
+        format!("{{\"text\":\"{oauth}\"}}"),
+        format!("code {oauth}. done"),
+        format!("({oauth})"),
+    ] {
+        assert_eq!(form(line.as_bytes()), Some("oauth code"), "{line}");
+    }
+    // Fewer than 20 bytes before the run ends is no hit.
+    let short = ["4", "/", "0", &tail[..19]].concat();
+    assert_eq!(form(format!("\"{short}\"").as_bytes()), None);
+
+    // A hit kept under the earlier form is judged again: a record whose entry holds an
+    // `oauth code` hit is read from 0, so an image line loses its hit and a pasted code keeps it.
+    let f = F::quiet();
+    let now = f.now();
+    let home = f.home.join("rejudge");
+    let write = |rel: &str, text: &str| {
+        let path = home.join(".claude/projects/p").join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        set_mtime(&path, now - 60);
+        let size = std::fs::metadata(&path).unwrap().len();
+        (path.to_string_lossy().into_owned(), size)
+    };
+    let (image, image_size) = write(
+        "image.jsonl",
+        &format!("{{\"m\":\"a\"}}\n{{\"data\":\"iVBORw0KGgoA{oauth}+AAAA==\"}}\n"),
+    );
+    let (pasted, pasted_size) = write("pasted.jsonl", &format!("{{\"text\":\"{oauth}\"}}\n"));
+    let (clean, clean_size) = write("clean.jsonl", "{\"m\":\"a\"}\n");
+    let prior = json!({
+        image.clone(): {"length": image_size, "lines": 2, "hits": [[2, "oauth code"]]},
+        pasted.clone(): {"length": pasted_size, "lines": 1, "hits": [[1, "oauth code"]]},
+        clean.clone(): {"length": clean_size, "lines": 1, "hits": []},
+    });
+    let next = scan(&home, now, Some(&prior), 1 << 20).unwrap();
+    assert_eq!(
+        next.read,
+        image_size + pasted_size,
+        "the clean record is not read"
+    );
+    assert_eq!(
+        next.state,
+        json!({
+            image.clone(): {"length": image_size, "lines": 2, "hits": []},
+            pasted.clone(): {"length": pasted_size, "lines": 1, "hits": [[1, "oauth code"]]},
+            clean.clone(): {"length": clean_size, "lines": 1, "hits": []},
+        })
+    );
+    // A record that does not fit in what is left of the bound keeps its entry unread.
+    let kept = scan(&home, now, Some(&prior), 8).unwrap();
+    assert_eq!(kept.read, 0);
+    assert_eq!(kept.state, prior);
+    // Once judged again, an entry without an `oauth code` hit is not read again.
+    let after = scan(&home, now, Some(&next.state), 1 << 20).unwrap();
+    assert_eq!(after.read, pasted_size);
+    assert_eq!(after.state, next.state);
+
+    // A pass: the finding names the pasted code only.
+    let mut f = F::quiet();
+    let now = f.now();
+    put_record(
+        &f,
+        ".claude/projects/-root-work/img.jsonl",
+        &format!("{{\"data\":\"iVBORw0KGgoA{oauth}+AAAA==\"}}\n"),
+        now - 120,
+    );
+    let rec = put_record(
+        &f,
+        ".claude/projects/-root-work/code.jsonl",
+        &format!("a\n{{\"text\":\"{oauth}\"}}\n"),
+        now - 60,
+    );
+    f.at(5);
+    let v = f.pass();
+    let ko = k("transcripts", "secret oauth code");
+    assert_eq!(v["opened"], json!([ko]), "{v}");
+    assert_eq!(
+        f.finding(&ko)["evidence"],
+        format!("1 hit in 1 record: {rec}:2")
+    );
+    let all = everything(&f, &v);
+    for leak in [oauth.as_str(), "Oc7Marker"] {
+        assert!(!all.contains(leak), "leaked: {leak}");
+    }
+}
+
+// spec: specs/ap/watch.md#R50
 // spec: specs/ap/watch.md#R8
 #[test]
 fn transcripts_reads_appended_bytes_only_and_bounds_a_pass() {

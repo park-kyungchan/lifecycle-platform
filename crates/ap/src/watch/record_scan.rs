@@ -52,16 +52,20 @@ fn name_byte(b: u8) -> bool {
 fn base64_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"+/-_".contains(&b)
 }
-/// `4/0` followed by at least 20 bytes of A-Z a-z 0-9 _ -.
+/// `4/0` followed by at least 20 bytes of A-Z a-z 0-9 _ -, standing apart from base64 on both
+/// sides: the byte before `4` is not one of A-Z a-z 0-9 + / (or the line begins there), and the run
+/// ends at a byte that is not one of A-Z a-z 0-9 _ - + / = (or the line ends). So `4/0` inside
+/// base64 data, such as a pasted image, is no hit.
 fn oauth_code(line: &[u8]) -> bool {
+    let before = |b: u8| b.is_ascii_alphanumeric() || b == b'+' || b == b'/';
+    let after = |b: u8| name_byte(b) || b"+/=".contains(&b);
     (0..line.len()).any(|i| {
-        line[i..].starts_with(b"4/0")
-            && line[i + 3..]
-                .iter()
-                .take(20)
-                .take_while(|b| name_byte(**b))
-                .count()
-                >= 20
+        if !line[i..].starts_with(b"4/0") || (i > 0 && before(line[i - 1])) {
+            return false;
+        }
+        let start = i + 3;
+        let n = line[start..].iter().take_while(|b| name_byte(**b)).count();
+        n >= 20 && line.get(start + n).is_none_or(|b| !after(*b))
     })
 }
 /// The six bits of a base64 or base64url byte.
@@ -230,9 +234,17 @@ struct Got {
     lines: u64,
     hits: Vec<(u64, &'static str)>,
 }
-/// Reads at most `limit` bytes of `path` from `from` (line `lines` + 1 begins there) and judges each
-/// line that ends with a line feed. None when the record is gone or is no longer a regular file.
-fn read_from(path: &str, from: u64, limit: u64, lines: u64) -> Result<Option<Got>, String> {
+/// Reads at most `limit` bytes of `path` from `from` (line `lines` + 1 begins there), up to the end
+/// of line `until` at most, and judges each line that ends with a line feed by `judge` (given the
+/// line's number). None when the record is gone or is no longer a regular file.
+fn read_from(
+    path: &str,
+    from: u64,
+    limit: u64,
+    lines: u64,
+    until: u64,
+    judge: impl Fn(u64, &[u8]) -> Option<&'static str>,
+) -> Result<Option<Got>, String> {
     let unread = || format!("{path} cannot be read");
     let mut options = fs::OpenOptions::new();
     options.read(true);
@@ -257,7 +269,7 @@ fn read_from(path: &str, from: u64, limit: u64, lines: u64) -> Result<Option<Got
     };
     let mut buf = vec![0u8; CHUNK];
     let mut carry: Vec<u8> = vec![];
-    while got.read < limit {
+    while got.read < limit && got.lines < until {
         let want = usize::try_from(limit - got.read).map_or(CHUNK, |l| l.min(CHUNK));
         let n = match file.read(&mut buf[..want]) {
             Ok(0) => break,
@@ -268,12 +280,16 @@ fn read_from(path: &str, from: u64, limit: u64, lines: u64) -> Result<Option<Got
         got.read += n as u64;
         let mut start = 0;
         while let Some(at) = buf[start..n].iter().position(|b| *b == b'\n') {
+            if got.lines >= until {
+                break;
+            }
             let piece = &buf[start..start + at];
+            let number = got.lines + 1;
             let (len, found) = if carry.is_empty() {
-                (piece.len(), form(piece))
+                (piece.len(), judge(number, piece))
             } else {
                 carry.extend_from_slice(piece);
-                let judged = (carry.len(), form(&carry));
+                let judged = (carry.len(), judge(number, &carry));
                 carry.fill(0);
                 carry.clear();
                 judged
@@ -292,6 +308,45 @@ fn read_from(path: &str, from: u64, limit: u64, lines: u64) -> Result<Option<Got
     Ok(Some(got))
 }
 
+/// Judges again the `oauth code` hits of an entry, which may have been kept under the form before
+/// it stood apart from base64: the record's lines up to the last such hit are read from 0 and each
+/// such line is judged by `form`, keeping the hit it yields now, if any; every other hit, line and
+/// length stays. Done only when the record did not shrink and its scanned length fits in `left`;
+/// the bytes read (0 when not done), or None when the record is gone.
+fn rejudge(path: &str, e: &mut Entry, size: u64, left: u64) -> Result<Option<u64>, String> {
+    let marked: Vec<u64> = e
+        .hits
+        .iter()
+        .filter(|h| h.1 == OAUTH_CODE)
+        .map(|h| h.0)
+        .collect();
+    let Some(&until) = marked.iter().max() else {
+        return Ok(Some(0));
+    };
+    if e.length > size || e.length > left {
+        return Ok(Some(0));
+    }
+    let judge = |n: u64, line: &[u8]| {
+        if marked.contains(&n) {
+            form(line)
+        } else {
+            None
+        }
+    };
+    let Some(got) = read_from(path, 0, e.length, 0, until, judge)? else {
+        return Ok(None);
+    };
+    e.hits = e
+        .hits
+        .iter()
+        .filter_map(|&(n, f)| match f {
+            OAUTH_CODE if n <= got.lines => got.hits.iter().find(|h| h.0 == n).copied(),
+            _ => Some((n, f)),
+        })
+        .collect();
+    Ok(Some(got.read))
+}
+
 /// The scan of one pass: the member `transcripts` of `state.json` after it, the bytes it read, and
 /// the paths of the window's records that have an entry, newest first.
 pub struct Scanned {
@@ -301,8 +356,9 @@ pub struct Scanned {
 }
 /// Lists the records of the window under `home` and reads, newest first and at most `bound` bytes
 /// in all, what each added since its entry of `prior`: an unchanged size is not read, a grown one
-/// is read from its scanned length, a shrunk or new one from 0. A record not reached keeps its
-/// entry; one outside the window or gone has none.
+/// is read from its scanned length, a shrunk or new one from 0. An entry's `oauth code` hits are
+/// judged again first (`rejudge`). A record not reached keeps its entry; one outside the window or
+/// gone has none.
 pub fn scan(home: &Path, now: u64, prior: Option<&Value>, bound: u64) -> Result<Scanned, String> {
     let mut records = vec![];
     for root in ROOTS {
@@ -316,7 +372,13 @@ pub fn scan(home: &Path, now: u64, prior: Option<&Value>, bound: u64) -> Result<
     let mut order = vec![];
     let mut read = 0u64;
     for r in &records {
-        let old = stored.and_then(|m| m.get(&r.path)).and_then(Entry::of);
+        let mut old = stored.and_then(|m| m.get(&r.path)).and_then(Entry::of);
+        if let Some(e) = old.as_mut() {
+            match rejudge(&r.path, e, r.size, bound.saturating_sub(read))? {
+                Some(n) => read += n,
+                None => continue,
+            }
+        }
         let (from, lines, mut hits) = match &old {
             Some(e) if e.length == r.size => {
                 next.insert(r.path.clone(), e.value());
@@ -334,7 +396,8 @@ pub fn scan(home: &Path, now: u64, prior: Option<&Value>, bound: u64) -> Result<
             }
             continue;
         }
-        let Some(got) = read_from(&r.path, from, (r.size - from).min(left), lines)? else {
+        let limit = (r.size - from).min(left);
+        let Some(got) = read_from(&r.path, from, limit, lines, u64::MAX, |_, l| form(l))? else {
             continue;
         };
         read += got.read;
