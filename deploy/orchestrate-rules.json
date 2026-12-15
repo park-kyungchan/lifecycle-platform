@@ -25,6 +25,19 @@
       "enabled": false,
       "cooldown_seconds": 0,
       "max_retries": 3
+    },
+    {
+      "name": "deliver-run-on-merge",
+      "purpose": "Ask ap-deliver.service through the door to install the merged tip, one delivery at a time, a second pass after an engine install, a finding and a deliver_terminal event on a terminal end (specs/ap/orchestrate.md R22).",
+      "event_kind": "unit_merged",
+      "condition": {
+        "always": true
+      },
+      "effect_action": "deliver:run",
+      "fallback_action": "notify:local",
+      "enabled": false,
+      "cooldown_seconds": 0,
+      "max_retries": 3
     }
   ]
 }
