@@ -97,7 +97,30 @@ if ! work_dir=$(mktemp -d "$shm_base/ap-restore-drill.XXXXXX" 2> /dev/null); the
 else
   chmod 0700 -- "$work_dir"
   mkdir -m 0700 -- "$work_dir/gnupg"
+  printf 'allow-loopback-pinentry\ndisable-scdaemon\nno-grab\n' > "$work_dir/gnupg/gpg-agent.conf"
+  chmod 0600 -- "$work_dir/gnupg/gpg-agent.conf"
 fi
+
+# Start gpg-agent inside the ephemeral GNUPGHOME and verify it answers before running gpg,
+# avoiding GnuPG's short autostart connect timeout under concurrent CPU load.
+ensure_gpg_agent() {
+  local homedir=$1
+  local attempt
+  for attempt in 1 2 3 4 5; do
+    if env -u GPG_AGENT_INFO -u GPG_TTY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
+      GNUPGHOME="$homedir" gpg-connect-agent /bye > /dev/null 2>&1; then
+      return 0
+    fi
+    env -u GPG_AGENT_INFO -u GPG_TTY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
+      GNUPGHOME="$homedir" gpgconf --launch gpg-agent > /dev/null 2>&1 || true
+    if env -u GPG_AGENT_INFO -u GPG_TTY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
+      GNUPGHOME="$homedir" gpg-connect-agent /bye > /dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.2
+  done
+  return 1
+}
 
 base=$remote
 case "$base" in *:|*/) ;; *) base=$base/ ;; esac
@@ -127,17 +150,38 @@ fi
 
 # 3. Fetch decryption key from Secret Manager into ephemeral /dev/shm GNUPGHOME (never echoed or written elsewhere).
 if [ -z "$fail_code" ]; then
-  if ! (gcloud secrets versions access latest --secret "$secret" --project "$project" 2> /dev/null \
-    | GNUPGHOME="$work_dir/gnupg" gpg --batch --no-tty --quiet --import > /dev/null 2>&1); then
+  if ! gcloud secrets versions access latest --secret "$secret" --project "$project" > "$work_dir/key.asc" 2> /dev/null \
+    || [ ! -s "$work_dir/key.asc" ]; then
+    rm -f -- "$work_dir/key.asc"
     fail_code=key_import_failed
+  else
+    imported=0
+    for attempt in 1 2 3; do
+      if ensure_gpg_agent "$work_dir/gnupg" \
+        && env -u GPG_AGENT_INFO -u GPG_TTY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
+          GNUPGHOME="$work_dir/gnupg" gpg --batch --no-tty --quiet --pinentry-mode loopback --no-autostart \
+          --import "$work_dir/key.asc" > /dev/null 2>&1; then
+        imported=1
+        break
+      fi
+      GNUPGHOME="$work_dir/gnupg" gpgconf --kill gpg-agent > /dev/null 2>&1 || true
+      sleep 0.2
+    done
+    rm -f -- "$work_dir/key.asc"
+    if [ "$imported" -ne 1 ]; then
+      fail_code=key_import_failed
+    fi
   fi
 fi
 
 # 4. Decrypt backup inside /dev/shm.
 if [ -z "$fail_code" ]; then
   # gpg's own diagnostics (no key material) go to stderr on failure so a failed run names its cause.
-  if ! GNUPGHOME="$work_dir/gnupg" gpg --batch --no-tty --quiet --output "$work_dir/work.sqlite" \
-    --decrypt "$work_dir/backup.sqlite.gpg" < /dev/null > /dev/null 2> "$work_dir/gpg-decrypt.err" \
+  if ! ensure_gpg_agent "$work_dir/gnupg" \
+    || ! env -u GPG_AGENT_INFO -u GPG_TTY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
+      GNUPGHOME="$work_dir/gnupg" gpg --batch --no-tty --quiet --pinentry-mode loopback --no-autostart \
+      --output "$work_dir/work.sqlite" \
+      --decrypt "$work_dir/backup.sqlite.gpg" < /dev/null > /dev/null 2> "$work_dir/gpg-decrypt.err" \
     || [ ! -s "$work_dir/work.sqlite" ]; then
     fail_code=decrypt_failed
     tail -n 3 -- "$work_dir/gpg-decrypt.err" | sed 's/^/restore-drill: gpg: /' >&2 || true

@@ -61,6 +61,13 @@ def make_work_db(path: Path, heads: int = 3, history: int = 5, action_log: int =
         con.close()
 
 
+def clean_gpg_env() -> dict[str, str]:
+    env = dict(os.environ)
+    for var in ("GNUPGHOME", "GPG_AGENT_INFO", "GPG_TTY", "DISPLAY", "DBUS_SESSION_BUS_ADDRESS"):
+        env.pop(var, None)
+    return env
+
+
 class TestRestoreDrill(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -70,6 +77,11 @@ class TestRestoreDrill(unittest.TestCase):
         # Short path under /tmp so gpg-agent's Unix socket stays well within sun_path (108 bytes).
         cls.gpg_home = Path(tempfile.mkdtemp(prefix="drlgpg.", dir="/tmp"))
         os.chmod(cls.gpg_home, 0o700)
+        agent_conf = cls.gpg_home / "gpg-agent.conf"
+        agent_conf.write_text("allow-loopback-pinentry\ndisable-scdaemon\nno-grab\n", encoding="utf-8")
+        os.chmod(agent_conf, 0o600)
+        gpg_env = clean_gpg_env()
+        gpg_env["GNUPGHOME"] = str(cls.gpg_home)
         base_cmd = [
             cls.gpg_bin,
             "--homedir",
@@ -83,19 +95,29 @@ class TestRestoreDrill(unittest.TestCase):
         ]
         gen = subprocess.run(
             base_cmd + ["--quick-generate-key", "drill-test@example.invalid", "default", "default", "never"],
+            env=gpg_env,
             capture_output=True,
             text=True,
             check=False,
         )
         if gen.returncode != 0:
             raise RuntimeError(f"failed to generate throwaway gpg key: {gen.stderr}")
-        pub = subprocess.run(base_cmd + ["--armor", "--export"], capture_output=True, check=True)
-        sec = subprocess.run(base_cmd + ["--armor", "--export-secret-keys"], capture_output=True, check=True)
+        pub = subprocess.run(base_cmd + ["--armor", "--export"], env=gpg_env, capture_output=True, check=True)
+        sec = subprocess.run(
+            base_cmd + ["--armor", "--export-secret-keys"], env=gpg_env, capture_output=True, check=True
+        )
         cls.pub_asc = cls.gpg_home / "recipient.asc"
         cls.sec_asc = cls.gpg_home / "secret.asc"
         cls.pub_asc.write_bytes(pub.stdout)
         cls.sec_asc.write_bytes(sec.stdout)
         os.chmod(cls.sec_asc, 0o600)
+        # Public-key encryption below needs no gpg-agent; shut down the setup agent right away.
+        subprocess.run(
+            ["gpgconf", "--homedir", str(cls.gpg_home), "--kill", "all"],
+            env=gpg_env,
+            capture_output=True,
+            check=False,
+        )
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -188,13 +210,14 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
 
     def encrypt_to_remote(self, plain: Path, remote_name: str) -> Path:
         dst = self.remote_dir / remote_name
-        env = dict(os.environ)
+        env = clean_gpg_env()
         env["GNUPGHOME"] = str(self.gpg_home)
         subprocess.run(
             [
                 self.gpg_bin,
                 "--batch",
                 "--no-tty",
+                "--no-autostart",
                 "--quiet",
                 "--encrypt",
                 "--recipient-file",
@@ -211,7 +234,7 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         return dst
 
     def run_drill(self, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
-        env = dict(os.environ)
+        env = clean_gpg_env()
         env["PATH"] = f"{self.fake_bin}:{env.get('PATH', '')}"
         env["AP_BACKUP_CONFIG"] = str(self.cfg_path)
         env["AP_DRILL_SHM_BASE"] = str(self.shm_base)
@@ -228,7 +251,7 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
             env=env,
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=120,
             check=False,
         )
 
@@ -417,7 +440,7 @@ exec "{self.gpg_bin}" "$@"
 """,
         )
 
-        env = dict(os.environ)
+        env = clean_gpg_env()
         env["PATH"] = f"{self.fake_bin}:{env.get('PATH', '')}"
         env["AP_BACKUP_CONFIG"] = str(self.cfg_path)
         env["AP_DRILL_SHM_BASE"] = str(self.shm_base)
@@ -440,7 +463,7 @@ exec "{self.gpg_bin}" "$@"
         )
         gnupg_path: Path | None = None
         try:
-            deadline = time.monotonic() + 15.0
+            deadline = time.monotonic() + 45.0
             while time.monotonic() < deadline:
                 if ready_file.is_file() and ready_file.read_text(encoding="utf-8").strip():
                     break
@@ -491,7 +514,7 @@ if [ -n "${{TEST_DECRYPT_GATE:-}}" ]; then
   for arg in "$@"; do
     if [ "$arg" = "--decrypt" ]; then
       printf '%s\\n' "${{GNUPGHOME:-}}" > "$TEST_DECRYPT_READY"
-      for _ in $(seq 1 300); do
+      for _ in $(seq 1 1200); do
         [ -f "$TEST_DECRYPT_RELEASE" ] && break
         sleep 0.05
       done
@@ -502,7 +525,7 @@ exec "{self.gpg_bin}" "$@"
 """,
         )
 
-        env_a = dict(os.environ)
+        env_a = clean_gpg_env()
         env_a["PATH"] = f"{self.fake_bin}:{env_a.get('PATH', '')}"
         env_a["AP_BACKUP_CONFIG"] = str(self.cfg_path)
         env_a["AP_DRILL_SHM_BASE"] = str(shm_base_a)
@@ -525,7 +548,7 @@ exec "{self.gpg_bin}" "$@"
             start_new_session=True,
         )
         try:
-            deadline = time.monotonic() + 15.0
+            deadline = time.monotonic() + 45.0
             while time.monotonic() < deadline:
                 if ready_file.is_file() and ready_file.read_text(encoding="utf-8").strip():
                     break
@@ -548,7 +571,7 @@ exec "{self.gpg_bin}" "$@"
 
             # Release drill A so it finishes decrypting and completes cleanly.
             release_file.write_text("go\n", encoding="utf-8")
-            out_a, err_a = proc_a.communicate(timeout=30)
+            out_a, err_a = proc_a.communicate(timeout=60)
             self.assertEqual(proc_a.returncode, 0, msg=f"drill A failed: out={out_a} err={err_a}")
             summary_a = json.loads(out_a.strip())
             self.assertEqual(summary_a["status"], "ok")
