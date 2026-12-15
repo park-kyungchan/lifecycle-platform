@@ -256,7 +256,7 @@ What a case record means, for the read-out (`evals/readout.py`) and any other re
 
 ### The engine and the schema
 
-`specs/ap/deliver.md` R37 to R46; the contract of `ontology/migrate` is in its Interface, and what a Lead does with `engine` is in its part "What a Lead does after each end".
+`specs/ap/deliver.md` R37 to R46; the schema step (R44) plans a higher `ontology/work.schema.json` via `ont schema plan` before backup or marker, passing `--accepted-by <key>` to `ont schema install` for a breaking plan with no uncovered changes when accepted by explicit request `by` or by Lead-approved units (`approved_by == "lead"`, `approved_head == second parent`) on every schema-changing merge commit in `from..tip` (recording `breaking`, `plan_sha256` and `accepted_by` in `last.json`); the contract of `ontology/migrate` is in its Interface, and what a Lead does with `engine` is in its part "What a Lead does after each end".
 
 ## Routes
 
