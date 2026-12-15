@@ -1,4 +1,5 @@
-//! `ap wave brief|plan`: wave packet reads (`sql_wave_brief`, `sql_open_questions`) and
+//! `ap wave brief|result|plan`: wave packet reads (`sql_wave_brief`, `sql_open_questions`), the
+//! derived wave result (`sql_wave_brief`, `sql_wave_result`), and
 //! deterministic wave-plan compilation from JSON (`add_unit` as draft, dependency-gated
 //! `ready_unit` via `ap unit ready`, and optional `ap unit write` without a page look for repo
 //! units) under Lead authority (`specs/ap/wave.md`).
@@ -24,7 +25,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-pub const HELP: &str = "Usage: ap wave brief <wave> [--store <path>] [--text]\n       ap wave plan <wave> <plan-file> [--store <path>] [--session <id>] [--agent <name>] [--dry-run] [--write]\nReads a wave brief packet from sql_wave_brief and sql_open_questions (read-only), or compiles a JSON wave plan into draft units and readies only drafts whose depends_on are merged/done and whose depends_delivered are installed (specs/ap/wave.md).\n";
+pub const HELP: &str = "Usage: ap wave brief <wave> [--store <path>] [--text]\n       ap wave result <wave> [--store <path>] [--text]\n       ap wave plan <wave> <plan-file> [--store <path>] [--session <id>] [--agent <name>] [--dry-run] [--write]\nReads a wave brief packet from sql_wave_brief and sql_open_questions (read-only), reads the derived wave result from sql_wave_brief and sql_wave_result (read-only), or compiles a JSON wave plan into draft units and readies only drafts whose depends_on are merged/done and whose depends_delivered are installed (specs/ap/wave.md).\n";
 
 /// Page properties copied from a plan unit block into an `ap unit add` request.
 const ADD_PROPERTIES: [&str; 22] = [
@@ -73,6 +74,8 @@ pub struct PlanArgs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Brief(BriefArgs),
+    /// `ap wave result`: same arguments as `brief` (`specs/ap/wave.md` R8).
+    Result(BriefArgs),
     Plan(PlanArgs),
 }
 
@@ -91,13 +94,14 @@ pub fn parse(argv: &[OsString]) -> Result<Command, Failure> {
     let words = words.ok_or_else(usage)?;
     let (sub, rest) = words.split_first().ok_or_else(usage)?;
     match *sub {
-        "brief" => parse_brief(rest),
+        "brief" => parse_brief(rest).map(Command::Brief),
+        "result" => parse_brief(rest).map(Command::Result),
         "plan" => parse_plan(rest),
         _ => Err(usage()),
     }
 }
 
-fn parse_brief(words: &[&str]) -> Result<Command, Failure> {
+fn parse_brief(words: &[&str]) -> Result<BriefArgs, Failure> {
     let usage = || error("usage", "args");
     let (mut wave, mut store, mut text) = (None, None, false);
     let mut it = words.iter().copied();
@@ -113,7 +117,7 @@ fn parse_brief(words: &[&str]) -> Result<Command, Failure> {
         }
     }
     let wave = wave.ok_or_else(usage)?;
-    Ok(Command::Brief(BriefArgs { wave, store, text }))
+    Ok(BriefArgs { wave, store, text })
 }
 
 fn parse_plan(words: &[&str]) -> Result<Command, Failure> {
@@ -280,6 +284,92 @@ pub fn brief_text(v: &Value) -> String {
                 dash(&q["text"]),
             ));
         }
+    }
+    out
+}
+
+/// Read-only derived wave result from `sql_wave_brief` and `sql_wave_result` (`specs/ap/wave.md` R8).
+pub fn result(s: &mut impl System, store: Option<&str>, wave: &str) -> Result<Value, Failure> {
+    if !plain_key(wave) {
+        return Err(error("invalid_input", "wave"));
+    }
+    match client::resolve(s, store)? {
+        Some(endpoint) => {
+            let mut transport = client::Transport::new(s, endpoint);
+            result_inner(&mut transport, None, wave)
+        }
+        None => result_inner(s, store, wave),
+    }
+}
+
+fn result_inner(s: &mut impl System, store: Option<&str>, wave: &str) -> Result<Value, Failure> {
+    let briefs = at(
+        store::function(s, store, "sql_wave_brief", &json!({"wave": wave})),
+        "sql_wave_brief",
+    )?;
+    let row = briefs
+        .as_array()
+        .and_then(|rows| rows.first())
+        .cloned()
+        .ok_or_else(|| fail("unknown_wave", "wave", json!(wave)))?;
+    let rows = at(
+        store::function(s, store, "sql_wave_result", &json!({"wave": wave})),
+        "sql_wave_result",
+    )?;
+    if !rows.is_array() {
+        return Err(error("store_answer_unreadable", "sql_wave_result"));
+    }
+    Ok(json!({
+        "status": "ok",
+        "wave": wave,
+        "brief": row,
+        "rows": rows,
+    }))
+}
+
+/// Deterministic plain-text summary of `ap wave result --text` (`specs/ap/wave.md` R8): the wave
+/// header, its state and counts, then one line per `sql_wave_result` row in the store's order.
+pub fn result_text(v: &Value) -> String {
+    let b = &v["brief"];
+    let rows = v["rows"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut out = String::new();
+    out.push_str(&format!(
+        "wave {} intent={} number={} priority={} state={}\n",
+        dash(&v["wave"]),
+        dash(&b["intent_key"]),
+        cell(&b["number"]),
+        cell(&b["priority"]),
+        dash(&b["state"]),
+    ));
+    out.push_str(&format!(
+        "opened={} ended={} end_reason={}\n",
+        dash(&b["opened_at"]),
+        dash(&b["ended_at"]),
+        dash(&b["end_reason"]),
+    ));
+    out.push_str(&format!(
+        "counts units={} open={} merged={} decisions={} holds={} open_questions={} user_questions={} rows={}\n",
+        cell(&b["units"]),
+        cell(&b["units_open"]),
+        cell(&b["units_merged"]),
+        cell(&b["decisions"]),
+        cell(&b["active_holds"]),
+        cell(&b["open_questions"]),
+        cell(&b["open_user_questions"]),
+        rows.len(),
+    ));
+    if rows.is_empty() {
+        out.push_str("rows none\n");
+    }
+    for r in rows {
+        out.push_str(&format!(
+            "{} {} state={} at={}: {}\n",
+            cell(&r["kind"]),
+            cell(&r["key"]),
+            cell(&r["state"]),
+            cell(&r["at"]),
+            cell(&r["detail"]),
+        ));
     }
     out
 }
@@ -956,11 +1046,20 @@ pub fn plan(s: &mut impl System, args: &PlanArgs) -> Result<(Value, u8), Failure
 }
 
 pub fn cli(argv: &[OsString]) -> ExitCode {
-    let result = parse(argv).and_then(|cmd| match cmd {
+    let answer = parse(argv).and_then(|cmd| match cmd {
         Command::Brief(a) => {
             let v = brief(&mut Host, a.store.as_deref(), &a.wave)?;
             let out = if a.text {
                 brief_text(&v)
+            } else {
+                format!("{v}\n")
+            };
+            Ok((out, 0u8))
+        }
+        Command::Result(a) => {
+            let v = result(&mut Host, a.store.as_deref(), &a.wave)?;
+            let out = if a.text {
+                result_text(&v)
             } else {
                 format!("{v}\n")
             };
@@ -971,7 +1070,7 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
             Ok((format!("{v}\n"), status))
         }
     });
-    let (written, status) = match result {
+    let (written, status) = match answer {
         Ok((out, status)) => (std::io::stdout().write_all(out.as_bytes()), status),
         Err(f) => {
             let v =

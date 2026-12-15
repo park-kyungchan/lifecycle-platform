@@ -21,7 +21,7 @@ The contract of each kept verb is its specification under `specs/ap/`; its secti
 | `door` | `ap door <socket>` | `specs/ap/door.md` |
 | `gate` | `ap gate < request.json` | `specs/ap/gate.md`, section "The gate" |
 | `merge` | `ap merge request\|run\|status\|withdraw\|approve` | `specs/ap/merge.md`, section "The merge train" |
-| `wave` | `ap wave brief <wave> [--store <path>] [--text]`, `ap wave plan <wave> <plan-file> [--store <path>] [--session <id>] [--agent <name>] [--dry-run] [--write]` | `specs/ap/wave.md`, section "Waves" |
+| `wave` | `ap wave brief <wave> [--store <path>] [--text]`, `ap wave result <wave> [--store <path>] [--text]`, `ap wave plan <wave> <plan-file> [--store <path>] [--session <id>] [--agent <name>] [--dry-run] [--write]` | `specs/ap/wave.md`, section "Waves" |
 | `program` | `ap program status [--store <path>] [--text]` | `specs/ap/program.md`, section "The program" |
 | `lead` | `ap lead start --cli <claude\|agy> --model <model> --wave <wave> [--account <dir>] [--role <role>] [--dry-run] [--store <path>] [--policy <file>]` | `specs/ap/program.md`, section "Leads" |
 | `review` | `ap review <start\|close\|revoke> < request.json` | `specs/ap/review.md`, section "One review" |
@@ -317,7 +317,7 @@ Every apply of `ap` names its role, and the work schema's grants give each role 
 
 ## Waves
 
-`ap wave brief <wave> [--store <path>] [--text]` and `ap wave plan <wave> <plan-file> [--store <path>] [--session <id>] [--agent <name>] [--dry-run] [--write]`: `specs/ap/wave.md`. `brief` reads `sql_wave_brief` and `sql_open_questions` (read-only) and prints compact JSON or `--text` lines for exception Lead packets. `plan` enforces VPS Lead authority (refusing stage roles, stage door, and PC principals), adds absent units from the JSON plan as `draft` idempotently via `add_unit` (attaching the wave's intent and integer wave number), readies via `ap unit ready` only drafts whose `depends_on` are all `merged` or `done` and whose `depends_delivered` are installed, flags empty-acceptance drafts as `needs_writer` (invoking `ap unit write` without a page look for repository units when `--write` is given), and prints one JSON summary `{wave, plan_sha256, dry_run, added, existing, readied, waiting_deps, needs_writer, errors}`.
+`ap wave brief <wave> [--store <path>] [--text]`, `ap wave result <wave> [--store <path>] [--text]` and `ap wave plan <wave> <plan-file> [--store <path>] [--session <id>] [--agent <name>] [--dry-run] [--write]`: `specs/ap/wave.md`. `brief` reads `sql_wave_brief` and `sql_open_questions` (read-only) and prints compact JSON or `--text` lines for exception Lead packets. `result` reads `sql_wave_brief` and `sql_wave_result` (read-only, R8), refuses `unknown_wave`, and prints `{status, wave, brief, rows}` or with `--text` the wave header, state, counts and one line per result row, so a Lead reads a wave's outcome without a results prose file. `plan` enforces VPS Lead authority (refusing stage roles, stage door, and PC principals), adds absent units from the JSON plan as `draft` idempotently via `add_unit` (attaching the wave's intent and integer wave number), readies via `ap unit ready` only drafts whose `depends_on` are all `merged` or `done` and whose `depends_delivered` are installed, flags empty-acceptance drafts as `needs_writer` (invoking `ap unit write` without a page look for repository units when `--write` is given), and prints one JSON summary `{wave, plan_sha256, dry_run, added, existing, readied, waiting_deps, needs_writer, errors}`.
 
 ## The program
 
