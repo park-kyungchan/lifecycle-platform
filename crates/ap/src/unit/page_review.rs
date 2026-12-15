@@ -1117,7 +1117,7 @@ fn look_at(
             text,
             render::page_digest(look.key, &subject),
             clone.zip(commit),
-            repository,
+            repository.clone(),
         )
     } else {
         let planned = plan(
