@@ -1376,6 +1376,12 @@ struct Planner<'a> {
     set: &'a SchemaSet,
     snap: Snapshot,
     params: &'a BTreeMap<String, Value>,
+    /// The actor the action log entry of this call records (R12, R13):
+    /// its `role` is a rule's `$actor.role` (R120).
+    actor: &'a Value,
+    /// Per index of a planned edit, the properties its rule set from
+    /// `$actor.role` and the value written (R120; `validate` shows them).
+    actor_values: BTreeMap<usize, Map<String, Value>>,
     action_id: String,
     now: u64,
     basis: BTreeMap<String, Value>,
@@ -1705,8 +1711,27 @@ impl<'a> Planner<'a> {
                     None => return Err(Refusal::new("unknown_type").into()),
                 }
             }
+            let first_out = edits.len();
             let mut set_map = BTreeMap::new();
+            let mut actor_set = Map::new();
             for (key, value) in &rule.set {
+                // R120: the role the log records, refused when it has none.
+                if rule.actor_role_value(self.schema, at, key) == Some(true) {
+                    let role = self
+                        .actor
+                        .get("role")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            Failure::from(
+                                Refusal::new("rule_value_unavailable")
+                                    .with("parameter", json!("actor"))
+                                    .with("property", json!("role")),
+                            )
+                        })?;
+                    actor_set.insert(key.clone(), json!(role));
+                    set_map.insert(key.clone(), json!(role));
+                    continue;
+                }
                 let value = match function_call(value) {
                     Some(call) => self.call_function(call, &mut run)?,
                     None => self.substitute(value)?,
@@ -1770,6 +1795,11 @@ impl<'a> Planner<'a> {
                 edits.extend(self.do_set_ref(at, rule, r, false)?);
             } else if let Some(r) = &rule.clear_reference {
                 edits.extend(self.do_set_ref(at, rule, r, true)?);
+            }
+            if !actor_set.is_empty() {
+                for i in first_out..edits.len() {
+                    self.actor_values.insert(i, actor_set.clone());
+                }
             }
             let mut assignments: BTreeMap<String, Option<String>> = rule
                 .set
@@ -2970,6 +3000,8 @@ fn validate_with(
             set,
             snap: snap.clone(),
             params: &params,
+            actor: &actor,
+            actor_values: BTreeMap::new(),
             action_id,
             now: ctx.now,
             basis: BTreeMap::new(),
@@ -2987,6 +3019,13 @@ fn validate_with(
             }),
         )?;
         check_planned(set, &planner)?;
+        // R120: the edit of a rule that sets `$actor.role` shows the value;
+        // the apply answer's and the log's edits keep their form.
+        for (i, values) in &planner.actor_values {
+            if let Some(edit) = edits.get_mut(*i) {
+                edit["values"] = Value::Object(values.clone());
+            }
+        }
         for b in planner.basis.values() {
             if !basis.contains(b) {
                 basis.push(b.clone());
@@ -3195,6 +3234,8 @@ pub(crate) fn apply_in_tx(
         set: &tx_set,
         snap: snap.clone(),
         params: &tparams,
+        actor,
+        actor_values: BTreeMap::new(),
         action_id: action_id.clone(),
         now: ctx.now,
         basis: BTreeMap::new(),
@@ -4152,6 +4193,8 @@ mod tests {
             set: &set,
             snap: Snapshot::default(),
             params: &params,
+            actor: &Value::Null,
+            actor_values: BTreeMap::new(),
             action_id: "act-test".to_string(),
             now: 1000,
             basis: BTreeMap::new(),
@@ -4193,6 +4236,8 @@ mod tests {
             set: &set,
             snap: Snapshot::default(),
             params: &params,
+            actor: &Value::Null,
+            actor_values: BTreeMap::new(),
             action_id: "act-feedback".into(),
             now: 1000,
             basis: BTreeMap::new(),
@@ -4235,6 +4280,8 @@ mod tests {
                         set: planner.set,
                         snap: planner.snap.clone(),
                         params: planner.params,
+                        actor: planner.actor,
+                        actor_values: BTreeMap::new(),
                         action_id: planner.action_id.clone(),
                         now: planner.now,
                         basis: BTreeMap::new(),
@@ -4432,6 +4479,8 @@ mod tests {
                     set: planner.set,
                     snap: planner.snap.clone(),
                     params: planner.params,
+                    actor: planner.actor,
+                    actor_values: BTreeMap::new(),
                     action_id: planner.action_id.clone(),
                     now: planner.now,
                     basis: BTreeMap::new(),

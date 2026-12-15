@@ -1071,10 +1071,13 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         for size in ["small", "large"] {
             for role in ["implementer", "verifier"] {
                 let tier = &row[size][role];
-                // An agy implementer is verified by another family at the top tier (claude/opus).
-                let lowest = match (size, role) {
-                    ("small", "implementer") => json!(["agy", "gemini-4-hydrogen-low"]),
-                    (_, "implementer") => json!(["agy", "gemini-4-neon-low"]),
+                // Schema units run implementer on claude/opus and verify on agy/gemini-4-neon-high;
+                // other kinds start agy implementers verified cross-family on claude/opus.
+                let lowest = match (kind.as_str(), size, role) {
+                    ("schema", _, "implementer") => json!(["claude", "opus"]),
+                    ("schema", _, _) => json!(["agy", "gemini-4-neon-high"]),
+                    (_, "small", "implementer") => json!(["agy", "gemini-4-hydrogen-low"]),
+                    (_, _, "implementer") => json!(["agy", "gemini-4-neon-low"]),
                     _ => json!(["claude", "opus"]),
                 };
                 assert_eq!(tier, &lowest, "routing.map.{kind}.{size}.{role} is {tier}");
@@ -1133,6 +1136,8 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
             );
         }
     }
+    assert_eq!(p["batch"]["vertex"]["day_cap_usd"], json!(65));
+    assert_eq!(p["api"]["jobs"]["evals"]["cap_usd"], json!(60));
 }
 
 // spec: specs/ap/policy.md#R12

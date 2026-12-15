@@ -1471,8 +1471,24 @@ class TestVertexBatchRunner(unittest.TestCase):
         req = self.request_file()
         real_prices = ROOT / "evals" / "prices.tsv"
 
-        # Embedding model has no row in real evals/prices.tsv -> unpriced_model.
+        # Embedding model at default us-central1 succeeds against real evals/prices.tsv.
         rc, out = self.dry_run(
+            "submit",
+            "--model",
+            "gemini-embedding-001",
+            "--requests",
+            str(req),
+            "--dry-run",
+            env={"AP_VERTEX_PRICES": str(real_prices)},
+        )
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out["location"], "us-central1")
+        self.assertGreater(out["estimate_usd_micros"], 0)
+
+        # Unpriced location for embedding model -> unpriced_model.
+        rc, out = self.dry_run(
+            "--location",
+            "global",
             "submit",
             "--model",
             "gemini-embedding-001",

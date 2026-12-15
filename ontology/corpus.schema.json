@@ -1,7 +1,7 @@
 {
   "format": "ontology-schema/v1",
   "domain": "corpus",
-  "version": 1,
+  "version": 2,
   "namespace": {"instance": "vps://palantirkc", "account": "root"},
   "scope_keys": [],
   "value_types": {
@@ -146,6 +146,24 @@
         {"modify_object": "search_release", "target": "$search_release", "set": {"status": "rolled_back", "rolled_back_at": "$now", "rollback_reason": "$reason"}}
       ]
     },
+    "record_release_eval": {
+      "description": "Attach sealed evaluation scores once to the sole served published search release when no eval fields are recorded.",
+      "parameters": {
+        "search_release": {"type": {"ref": "search_release"}, "required": true, "description": "Sole served published search release to attach sealed baseline scores to."},
+        "sealed_documentation": {"type": {"value_type": "nonneg_integer"}, "required": true, "description": "Sealed retrieval score on the documentation class."},
+        "sealed_writing": {"type": {"value_type": "nonneg_integer"}, "required": true, "description": "Sealed retrieval score on the writing class."},
+        "sealed_transcript": {"type": {"value_type": "nonneg_integer"}, "required": true, "description": "Sealed retrieval score on the transcript class."},
+        "authority_defects": {"type": {"value_type": "nonneg_integer"}, "required": true, "description": "Count of documentation or writing questions outranked by a transcript."},
+        "eval_digest": {"type": {"value_type": "nonempty_text"}, "required": true, "description": "SHA-256 digest of the sealed evaluation artifact."}
+      },
+      "submission_criteria": [
+        {"code": "not_the_served_release", "message": "Only the sole served published release may have baseline eval scores recorded.", "all": [{"exists": "$search_release"}, {"eq": ["$search_release.status", "published"]}, {"eq": [{"fn": "served_releases", "args": {"except": "$search_release"}}, 0]}]},
+        {"code": "eval_already_recorded", "message": "Sealed evaluation scores or eval_digest are already recorded on this release.", "none": [{"present": "$search_release.eval_digest"}, {"present": "$search_release.sealed_documentation"}, {"present": "$search_release.sealed_writing"}, {"present": "$search_release.sealed_transcript"}, {"present": "$search_release.authority_defects"}]}
+      ],
+      "rules": [
+        {"modify_object": "search_release", "target": "$search_release", "set": {"sealed_documentation": "$sealed_documentation", "sealed_writing": "$sealed_writing", "sealed_transcript": "$sealed_transcript", "authority_defects": "$authority_defects", "eval_digest": "$eval_digest"}}
+      ]
+    },
     "withdraw_publication": {
       "description": "Open a withdrawal ruling on an indexed corpus publication that has no open ruling.",
       "parameters": {
@@ -198,6 +216,6 @@
   "grants": [
     {"principal": "agent", "scope": {}, "read": ["publication", "publication_ruling", "search_release", "citation"], "derive": ["publication", "publication_ruling", "search_release", "citation"], "actions": [], "functions": ["release_gate", "withdrawn_items", "served_releases"]},
     {"principal": "agent", "role": "corpus_intake", "scope": {}, "read": ["publication", "publication_ruling", "search_release", "citation"], "derive": ["publication", "publication_ruling", "search_release", "citation"], "actions": ["propose_release", "record_citation"], "functions": ["release_gate", "withdrawn_items", "served_releases"]},
-    {"principal": "agent", "role": "corpus_steward", "scope": {}, "read": ["publication", "publication_ruling", "search_release", "citation"], "derive": ["publication", "publication_ruling", "search_release", "citation"], "actions": ["publish_release", "rollback_release", "withdraw_publication", "restore_publication"], "functions": ["release_gate", "withdrawn_items", "served_releases"]}
+    {"principal": "agent", "role": "corpus_steward", "scope": {}, "read": ["publication", "publication_ruling", "search_release", "citation"], "derive": ["publication", "publication_ruling", "search_release", "citation"], "actions": ["publish_release", "rollback_release", "record_release_eval", "withdraw_publication", "restore_publication"], "functions": ["release_gate", "withdrawn_items", "served_releases"]}
   ]
 }
