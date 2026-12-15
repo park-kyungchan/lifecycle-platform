@@ -65,6 +65,11 @@ const CLOUD_RUN_RESERVE_SECONDS: u64 = 600;
 /// Longest possible single cloud VM run (3 h GCE hard stop + 10 min idle stop), used to cap an
 /// unobserved gap when closing a previously recorded `open_start` (R4).
 const CLOUD_MAX_RUN_SECONDS: u64 = 3 * 3_600 + 10 * 60;
+/// The GCP credit pools `scripts/ap-batch-vertex` draws, whose floors are read before a wake of
+/// `hosts.cloud` (R35, `specs/ap/batch-runners.md` R13).
+const GCP_POOLS: [&str; 2] = ["gcp-gdp-monthly", "gcp-free-trial"];
+/// The runner's rate of a pool's KRW (`scripts/ap-batch-vertex`, `specs/ap/batch-runners.md` R7).
+const KRW_PER_USD: u128 = 1_500;
 /// The `ont` binary path on the cloud checks host (same as the PC).
 pub(crate) const DEFAULT_CLOUD_ONT: &str = "/home/apcheck/.cargo/bin/ont";
 /// The settings every `git` of a call gets before its command word, as the driver's own Git calls
@@ -1862,6 +1867,114 @@ fn note_cloud_unreachable(
     Place::Here("cloud_unreachable", None)
 }
 
+/// What R35 reads of one `credit_pool` row's fields.
+#[derive(Debug, PartialEq)]
+enum PoolFloor {
+    /// No floor, or a value that cannot be read: the current behaviour.
+    Open,
+    /// `budget_floor_usd_micros` negative or not an integer (fail closed).
+    Invalid,
+    /// The pool's remaining value is at or under its floor, in USD micros.
+    Reached(u64),
+}
+
+/// The floor of one GCP pool against its remaining value as `scripts/ap-batch-vertex` reads it (R35):
+/// `remaining_units` `KRW-<n>[.<d>] of <m>[.<d>]` at 1,500 KRW to the USD, 0 once `expires_at` is at or
+/// before `now` (seconds since the epoch), where an expired pool holds nothing to keep.
+fn pool_floor(fields: &Value, now: f64) -> PoolFloor {
+    let raw = &fields["budget_floor_usd_micros"];
+    if raw.is_null() {
+        return PoolFloor::Open;
+    }
+    let Some(floor) = raw.as_u64() else {
+        return PoolFloor::Invalid;
+    };
+    let Some(krw) = fields["remaining_units"].as_str().and_then(krw_remaining) else {
+        return PoolFloor::Open;
+    };
+    match &fields["expires_at"] {
+        Value::Null => {}
+        Value::String(t) if t.is_empty() => {}
+        Value::String(t) => match parse_rfc3339_utc_secs(t) {
+            Some(at) if at <= now => return PoolFloor::Open,
+            Some(_) => {}
+            None => return PoolFloor::Open,
+        },
+        _ => return PoolFloor::Open,
+    }
+    let remaining_micros = krw.saturating_mul(1_000_000) / KRW_PER_USD;
+    if remaining_micros <= u128::from(floor) {
+        PoolFloor::Reached(floor)
+    } else {
+        PoolFloor::Open
+    }
+}
+
+/// The `<n>` of `KRW-<n>[.<d>] of <m>[.<d>]`, else None.
+fn krw_remaining(units: &str) -> Option<u128> {
+    let (left, total) = units.strip_prefix("KRW-")?.split_once(" of ")?;
+    let whole = |text: &str| -> Option<u128> {
+        let (int, frac) = text.split_once('.').unwrap_or((text, "0"));
+        let digits = |d: &str| !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit());
+        (digits(int) && digits(frac))
+            .then(|| int.parse().ok())
+            .flatten()
+    };
+    whole(total)?;
+    whole(left)
+}
+
+/// USD micros as a decimal USD amount without trailing zeros (`5000000` is `5`, `2500000` `2.5`).
+fn usd_text(micros: u64) -> String {
+    let (whole, frac) = (micros / 1_000_000, micros % 1_000_000);
+    if frac == 0 {
+        return whole.to_string();
+    }
+    let frac = format!("{frac:06}");
+    format!("{whole}.{}", frac.trim_end_matches('0'))
+}
+
+/// One `&'static str` per distinct text, so a reason of R35 can name its pool and floor.
+fn interned(text: String) -> &'static str {
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<BTreeSet<&'static str>>> = OnceLock::new();
+    let mut seen = SEEN
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&known) = seen.get(text.as_str()) {
+        return known;
+    }
+    let leaked: &'static str = Box::leak(text.into_boxed_str());
+    seen.insert(leaked);
+    leaked
+}
+
+/// The reason that keeps a call from waking `hosts.cloud` (R35): `budget_floor <pool> <floor USD>`
+/// for the first GCP pool at or under its floor, `floor_invalid <pool>` for one whose floor is not a
+/// whole number of micros at or above 0; None when every pool is above its floor, has none, or its
+/// row cannot be read.
+fn budget_floor_hold(s: &mut impl System, store_req: &Value) -> Option<&'static str> {
+    let store = store_req["store"].as_str();
+    let now = s
+        .wall()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64());
+    for pool in GCP_POOLS {
+        let Ok(Some(fields)) = crate::store::get(s, store, "credit_pool", pool) else {
+            continue;
+        };
+        match pool_floor(&fields, now) {
+            PoolFloor::Open => {}
+            PoolFloor::Invalid => return Some(interned(format!("floor_invalid {pool}"))),
+            PoolFloor::Reached(floor) => {
+                return Some(interned(format!("budget_floor {pool} {}", usd_text(floor))));
+            }
+        }
+    }
+    None
+}
+
 fn place_cloud<S: System>(
     s: &mut S,
     env: &[(String, String)],
@@ -1897,6 +2010,10 @@ fn place_cloud<S: System>(
     );
     if p.deadline.saturating_duration_since(s.now()) < min_needed {
         return Place::Here(pc_reason, None);
+    }
+    // The floors of the GCP credit pools before any wake (R35): at or under one, the call stays here.
+    if let Some(reason) = budget_floor_hold(s, p.store_req) {
+        return Place::Here(reason, None);
     }
     let wake_start = s.now();
     let wait_end = wake_start + Duration::from_secs(cloud.wait_seconds);
@@ -4190,6 +4307,8 @@ mod tests {
         start_install_params: Vec<Value>,
         close_install_outcomes: Vec<String>,
         open_finding_params: Vec<Value>,
+        /// The `credit_pool` rows `ont get` answers, by native key (R35); any other is `unavailable`.
+        credit_pools: BTreeMap<String, Value>,
     }
     impl Drop for FakeCloudSys {
         fn drop(&mut self) {
@@ -4243,6 +4362,7 @@ mod tests {
                 start_install_params: vec![],
                 close_install_outcomes: vec![],
                 open_finding_params: vec![],
+                credit_pools: BTreeMap::new(),
             }
         }
         fn set_env(&mut self, key: &str, val: &str) {
@@ -4325,6 +4445,34 @@ mod tests {
                 });
             }
             if program == "ont" {
+                if argv.first().map(String::as_str) == Some("get") {
+                    let key = input["id"]["native_key"].as_str().unwrap_or_default();
+                    let body = match self.credit_pools.get(key) {
+                        Some(fields) => {
+                            let fields: serde_json::Map<String, Value> = fields
+                                .as_object()
+                                .into_iter()
+                                .flatten()
+                                .map(|(k, v)| (k.clone(), json!({"kind": "value", "value": v})))
+                                .collect();
+                            json!({"status": "ok", "result": {"objects": [{
+                                "id": input["id"].clone(),
+                                "head": "r1",
+                                "observations": [{"revision": "r1", "fields": fields}]
+                            }]}})
+                        }
+                        None => json!({"status": "refused", "code": "unavailable"}),
+                    }
+                    .to_string()
+                    .into_bytes();
+                    let found = self.credit_pools.contains_key(key);
+                    return Ok(crate::host::Reply {
+                        success: found,
+                        exit: Some(if found { 0 } else { 2 }),
+                        bytes: body.clone(),
+                        stdout: body,
+                    });
+                }
                 if argv.first().map(String::as_str) == Some("search") {
                     let clauses = input.pointer("/where/all").and_then(Value::as_array);
                     let is_running = clauses.is_some_and(|a| {
@@ -4511,6 +4659,173 @@ mod tests {
                 .stderr(stderr)
                 .spawn()
         }
+    }
+
+    // spec: specs/ap/check.md#R35
+    #[test]
+    fn budget_floor_of_a_gcp_pool_keeps_the_cloud_host_asleep() {
+        let scratch = std::env::temp_dir();
+        let store_req = json!({});
+        let hosts = FakeCloudSys::hosts_with_cloud(240);
+        let place = |sys: &mut FakeCloudSys, timeout: u64| {
+            let deadline = sys.now() + Duration::from_secs(timeout);
+            place_hosts(
+                sys,
+                &hosts,
+                &Placement {
+                    key: "0123456789abcdef",
+                    pin: None,
+                    repository: "o/r",
+                    store_req: &store_req,
+                    deadline,
+                    scratch: &scratch,
+                },
+            )
+        };
+        let gcloud = |sys: &FakeCloudSys| sys.calls.iter().filter(|(p, _)| p == "gcloud").count();
+        let gets = |sys: &FakeCloudSys| {
+            sys.calls
+                .iter()
+                .filter(|(p, a)| p == "ont" && a.first().map(String::as_str) == Some("get"))
+                .count()
+        };
+        let pool = |units: &str, floor: Value, expires: Option<&str>| {
+            let mut v = json!({
+                "provider": "gcp-vertex-ai",
+                "pool_kind": "monthly_credit",
+                "priority": 2,
+                "remaining_units": units,
+                "budget_floor_usd_micros": floor,
+            });
+            if let Some(at) = expires {
+                v["expires_at"] = json!(at);
+            }
+            v
+        };
+        let with = |pools: &[(&str, Value)]| {
+            let mut sys = FakeCloudSys::new("1111111111111111111111111111111111111111");
+            for (k, v) in pools {
+                sys.credit_pools.insert((*k).to_owned(), v.clone());
+            }
+            sys
+        };
+
+        // 7,500 KRW is 5 USD at the runner's rate: at the floor, no gcloud call and the reason names it.
+        let mut sys = with(&[(
+            "gcp-gdp-monthly",
+            pool("KRW-7500 of 300000", json!(5_000_000), None),
+        )]);
+        assert_eq!(
+            place(&mut sys, 2700),
+            Place::Here("budget_floor gcp-gdp-monthly 5", None)
+        );
+        assert_eq!(gcloud(&sys), 0, "{:?}", sys.calls);
+        assert_eq!(gets(&sys), 1);
+
+        // The second pool under its floor, the first with none: named with a fractional floor.
+        let mut sys = with(&[
+            (
+                "gcp-gdp-monthly",
+                pool("KRW-150000 of 300000", Value::Null, None),
+            ),
+            (
+                "gcp-free-trial",
+                pool(
+                    "KRW-100 of 400000",
+                    json!(2_500_000),
+                    Some("2027-03-09T00:00:00Z"),
+                ),
+            ),
+        ]);
+        assert_eq!(
+            place(&mut sys, 2700),
+            Place::Here("budget_floor gcp-free-trial 2.5", None)
+        );
+        assert_eq!((gcloud(&sys), gets(&sys)), (0, 2));
+
+        // A negative or non-integer floor fails closed: no wake, the pool named.
+        for bad in [json!(-1), json!(1.5), json!("5000000"), json!(true)] {
+            let mut sys = with(&[("gcp-gdp-monthly", pool("KRW-150000 of 300000", bad, None))]);
+            assert_eq!(
+                place(&mut sys, 2700),
+                Place::Here("floor_invalid gcp-gdp-monthly", None)
+            );
+            assert_eq!(gcloud(&sys), 0);
+        }
+
+        // Above the floor, no floor, an expired pool, a row that cannot be read (absent, another
+        // currency, unknown units, an unparsable expiry) or no store at all: the wake goes on as before.
+        let open = [
+            vec![(
+                "gcp-gdp-monthly",
+                pool("KRW-7502 of 300000", json!(5_000_000), None),
+            )],
+            vec![(
+                "gcp-gdp-monthly",
+                pool("KRW-0 of 300000", Value::Null, None),
+            )],
+            vec![(
+                "gcp-free-trial",
+                pool(
+                    "KRW-0 of 400000",
+                    json!(9_000_000),
+                    Some("2026-12-01T00:00:00Z"),
+                ),
+            )],
+            vec![(
+                "gcp-gdp-monthly",
+                pool("USD-1 of 300", json!(5_000_000), None),
+            )],
+            vec![("gcp-gdp-monthly", pool("unknown", json!(5_000_000), None))],
+            vec![(
+                "gcp-gdp-monthly",
+                pool("KRW-1 of 300000", json!(5_000_000), Some("soon")),
+            )],
+            vec![],
+        ];
+        for pools in open {
+            let mut sys = with(&pools);
+            let placed = place(&mut sys, 2700);
+            assert!(
+                !matches!(placed, Place::Here(r, _) if r.starts_with("budget_floor") || r.starts_with("floor_invalid")),
+                "{pools:?}: {placed:?}"
+            );
+            assert!(gcloud(&sys) > 0, "{pools:?}: the wake must go on");
+            assert_eq!(gets(&sys), 2);
+        }
+
+        // The refusals before it keep their order: a short timeout reads no pool.
+        let mut sys = with(&[(
+            "gcp-gdp-monthly",
+            pool("KRW-0 of 300000", json!(5_000_000), None),
+        )]);
+        assert_eq!(place(&mut sys, 600), Place::Here("pc_unreachable", None));
+        assert_eq!((gcloud(&sys), gets(&sys)), (0, 0));
+    }
+
+    // spec: specs/ap/check.md#R35
+    #[test]
+    fn budget_floor_reads_krw_units_and_prints_usd() {
+        assert_eq!(krw_remaining("KRW-7500 of 300000"), Some(7500));
+        assert_eq!(krw_remaining("KRW-7500.9 of 300000.0"), Some(7500));
+        for bad in [
+            "USD-1 of 2",
+            "KRW-1",
+            "KRW- of 2",
+            "KRW-1 of x",
+            "KRW-1.of 2",
+            "unknown",
+        ] {
+            assert_eq!(krw_remaining(bad), None, "{bad}");
+        }
+        assert_eq!(usd_text(5_000_000), "5");
+        assert_eq!(usd_text(2_500_000), "2.5");
+        assert_eq!(usd_text(1_234_567), "1.234567");
+        assert_eq!(usd_text(10), "0.00001");
+        assert_eq!(usd_text(0), "0");
+        let a = interned("budget_floor x 1".to_owned());
+        let b = interned("budget_floor x 1".to_owned());
+        assert!(std::ptr::eq(a, b));
     }
 
     // spec: specs/ap/check.md#R4
@@ -5484,8 +5799,11 @@ mod tests {
             placed,
             Place::Here("cloud_engine_differs", Some(_))
         ));
+        // The `credit_pool` reads of R35 come before any wake; nothing else reaches the store.
         assert!(
-            sys.calls.iter().all(|(p, _)| p != "ont"),
+            sys.calls
+                .iter()
+                .all(|(p, a)| p != "ont" || a.first().map(String::as_str) == Some("get")),
             "busy deliver lock must skip all store/reconcile/push calls: {:?}",
             sys.calls
         );
