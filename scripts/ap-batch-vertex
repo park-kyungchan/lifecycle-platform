@@ -15,6 +15,7 @@ import argparse
 import contextlib
 import datetime as dt
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -27,6 +28,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from decimal import Decimal, InvalidOperation, ROUND_CEILING
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -44,6 +46,14 @@ LIFECYCLE_REPO_KEY = "park-kyungchan/lifecycle-platform"
 MAX_OUTPUT_TOKENS_CAP = 8192
 KRW_PER_USD = 1500
 MAX_POOL_AGE_SECONDS = 24 * 3600
+OBSERVED_WINDOW_DAYS = 7
+OBSERVED_MIN_SAMPLES = 3
+OBSERVED_MULTIPLIER = Fraction(6, 5)
+FINDING_DETECTOR = "ap-batch-vertex"
+FINDING_ROLE = "watch"
+FINDING_BUSY_RETRIES = 5
+DEFAULT_RID_SUFFIX_RE = re.compile(r"[-_.]?\d{8}T\d{6}Z-[0-9a-f]{12}$")
+DISPLAY_PREFIX_TRIM_RE = re.compile(r"[0-9._-]+$")
 GCP_POOLS = ("gcp-gdp-monthly", "gcp-free-trial")
 ONT_NAMESPACE = {"instance": "vps://palantirkc", "account": "root"}
 
@@ -715,6 +725,8 @@ def reconcile_ledger(rows: list[dict[str, Any]], now: dt.datetime) -> dict[str, 
         rid = row.get("rid")
         job = row.get("job")
         if event == "reserve" and isinstance(rid, str) and rid:
+            raw_dn = row.get("display_name")
+            raw_basis = row.get("basis")
             reservations[rid] = {
                 "rid": rid,
                 "state": "reserved",
@@ -723,9 +735,12 @@ def reconcile_ledger(rows: list[dict[str, Any]], now: dt.datetime) -> dict[str, 
                 "model": str(row.get("model", "")),
                 "location": str(row.get("location", "")),
                 "requests": int(row.get("requests") or 0),
+                "display_name": raw_dn if isinstance(raw_dn, str) and raw_dn else None,
+                "basis": raw_basis if isinstance(raw_basis, str) and raw_basis else None,
                 "job": None,
                 "settled_at": None,
                 "settled_micros": None,
+                "settled_requests": None,
                 "priced": bool(row.get("priced", True)),
             }
         elif event == "release" and isinstance(rid, str) and rid in reservations:
@@ -758,6 +773,11 @@ def reconcile_ledger(rows: list[dict[str, Any]], now: dt.datetime) -> dict[str, 
                 rec["settled_at"] = settled_at
                 rec["settled_micros"] = settled_micros
                 rec["priced"] = priced
+                raw_reqs = row.get("requests")
+                if isinstance(raw_reqs, int) and not isinstance(raw_reqs, bool) and raw_reqs > 0:
+                    rec["settled_requests"] = raw_reqs
+                if not rec["model"] and isinstance(row.get("model"), str) and row.get("model"):
+                    rec["model"] = str(row["model"])
                 if isinstance(job, str) and job:
                     rec["job"] = job
                     job_to_rid[job] = target_rid
@@ -811,6 +831,156 @@ def reconcile_ledger(rows: list[dict[str, Any]], now: dt.datetime) -> dict[str, 
         "day_spent_micros": day_spent_micros,
         "priced_settlements": priced_settlements,
     }
+
+
+def display_name_prefix(display_name: str) -> str:
+    """Display name with any trailing default rid suffix and trailing run of ASCII digits, '-', '_' and '.' removed."""
+    stripped = DEFAULT_RID_SUFFIX_RE.sub("", display_name)
+    return DISPLAY_PREFIX_TRIM_RE.sub("", stripped)
+
+
+def compute_reservation(
+    ledger_state: dict[str, Any],
+    now: dt.datetime,
+    short_model: str,
+    display_name: str,
+    req_count: int,
+    worst_case_micros: int,
+) -> tuple[int, str, int | None]:
+    """Compute (reserve_usd_micros, basis, samples) from settled priced jobs of the last 7 days matching
+    short_model and display_name_prefix (rules: R14). Falls back to worst_case_micros when fewer than 3 exist."""
+    target_prefix = display_name_prefix(display_name)
+    if not target_prefix:
+        return worst_case_micros, "worst_case", None
+    cutoff = now - dt.timedelta(days=OBSERVED_WINDOW_DAYS)
+    per_request_costs: list[Fraction] = []
+    for rec in ledger_state["reservations"].values():
+        if rec["state"] != "settled":
+            continue
+        if not rec["priced"] or rec["settled_micros"] is None or rec["settled_micros"] < 0:
+            continue
+        dn = rec.get("display_name")
+        if not isinstance(dn, str) or not dn:
+            continue
+        if short_model_name(rec["model"]) != short_model:
+            continue
+        if display_name_prefix(dn) != target_prefix:
+            continue
+        sdt = parse_utc_time(rec.get("settled_at") or "")
+        if sdt is None or sdt < cutoff or sdt > now:
+            continue
+        reqs = rec.get("settled_requests") or rec.get("requests") or 0
+        if reqs <= 0:
+            continue
+        per_request_costs.append(Fraction(rec["settled_micros"], reqs))
+    n = len(per_request_costs)
+    if n < OBSERVED_MIN_SAMPLES:
+        return worst_case_micros, "worst_case", None
+    per_request_costs.sort()
+    rank = (95 * n + 99) // 100
+    p95 = per_request_costs[rank - 1]
+    observed_micros = math.ceil(p95 * req_count * OBSERVED_MULTIPLIER)
+    return observed_micros, "observed", n
+
+
+def cut_utf8(text: str, limit: int) -> str:
+    cleaned = "".join(" " if ord(ch) < 32 or ord(ch) == 127 else ch for ch in text)
+    return cleaned.encode("utf-8")[:limit].decode("utf-8", "ignore")
+
+
+def ont_bin() -> str:
+    return os.environ.get("ONT_BIN", "").strip() or "ont"
+
+
+def open_over_reservation_finding(info: dict[str, Any]) -> dict[str, Any]:
+    """Open an incident/act finding via ont action apply when settled cost exceeds reserved cost (rules: R14).
+    Never raises; store failures are returned as {'status': 'failed', 'key': ..., 'code': ...}."""
+    rid = str(info["rid"])
+    model = str(info["model"])
+    reserved_micros = int(info["reserved_micros"])
+    settled_micros = int(info["settled_micros"])
+    reserved_usd = reserved_micros / 1_000_000
+    settled_usd = settled_micros / 1_000_000
+
+    raw_key = f"vertex-over-reserve-{rid}"
+    if len(raw_key.encode("utf-8")) > 200:
+        finding_key = f"vertex-over-reserve-{hashlib.sha256(rid.encode('utf-8')).hexdigest()[:32]}"
+    else:
+        finding_key = raw_key
+    request_id = f"vb-over-{hashlib.sha256(rid.encode('utf-8')).hexdigest()[:32]}"
+
+    summary = cut_utf8(
+        f"Vertex batch {rid} ({model}) settled at USD {settled_usd:.6f}, above reserved USD {reserved_usd:.6f}",
+        600,
+    )
+    ev_parts = [
+        f"job={info['job_name']}",
+        f"rid={rid}",
+        f"model={model}",
+        f"location={info['location']}",
+        f"requests={info['requests']}",
+        f"reserved_usd_micros={reserved_micros}",
+        f"settled_usd_micros={settled_micros}",
+    ]
+    if info.get("basis"):
+        ev_parts.append(f"basis={info['basis']}")
+    if info.get("display_name"):
+        ev_parts.append(f"display_name={info['display_name']}")
+    evidence = cut_utf8(" ".join(ev_parts), 2000)
+
+    body = {
+        "action_type": "open_finding",
+        "agent": FINDING_DETECTOR,
+        "role": FINDING_ROLE,
+        "request_id": request_id,
+        "parameters": {
+            "finding": {
+                "object_type": "finding",
+                "namespace": ONT_NAMESPACE,
+                "native_key": finding_key,
+            },
+            "kind": "incident",
+            "detector": FINDING_DETECTOR,
+            "severity": "act",
+            "summary": summary,
+            "evidence": evidence,
+        },
+    }
+    env = {k: v for k, v in os.environ.items() if k not in ("ONT_ROLE", "ONT_AGENT")}
+    cmd = [ont_bin(), "action", "apply", "--client", FINDING_DETECTOR]
+    payload = json.dumps(body, ensure_ascii=False)
+    for attempt in range(FINDING_BUSY_RETRIES + 1):
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=payload,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                env=env,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return {"status": "failed", "key": finding_key, "code": "ont_unavailable"}
+        try:
+            ans = json.loads(proc.stdout or "{}")
+        except ValueError:
+            return {"status": "failed", "key": finding_key, "code": "store_answer_unreadable"}
+        if not isinstance(ans, dict):
+            return {"status": "failed", "key": finding_key, "code": "store_answer_unreadable"}
+        if ans.get("code") == "store_busy" and attempt < FINDING_BUSY_RETRIES:
+            time.sleep(0.2)
+            continue
+        if ans.get("status") == "refused" and isinstance(ans.get("code"), str):
+            failed = ans.get("failed")
+            first = failed[0] if isinstance(failed, list) and failed and isinstance(failed[0], str) else None
+            err_code = first if ans["code"] == "submission_criteria" and first else ans["code"]
+            return {"status": "failed", "key": finding_key, "code": err_code}
+        outcome = (ans.get("result") or {}).get("outcome") if isinstance(ans.get("result"), dict) else None
+        if proc.returncode == 0 and ans.get("status") == "ok" and outcome in ("applied", "already_applied"):
+            return {"status": outcome, "key": finding_key}
+        return {"status": "failed", "key": finding_key, "code": str(ans.get("code") or f"ont_exit_{proc.returncode}")}
+    return {"status": "failed", "key": finding_key, "code": "store_busy"}
 
 
 def read_credit_pool_row(pool: str) -> tuple[dict[str, Any] | None, str | None]:
@@ -1016,7 +1186,7 @@ def cmd_submit(args: argparse.Namespace) -> None:
         fail("unpriced_model", f"no price row for {short_model}@{location}")
 
     req_path = Path(args.requests)
-    count, upload_bytes, sum_in, sum_out, estimate_micros = prepare_requests(req_path, embedding, price_row)
+    count, upload_bytes, sum_in, sum_out, worst_case_micros = prepare_requests(req_path, embedding, price_row)
 
     now = utc_now()
     stamp = now.strftime("%Y%m%dT%H%M%SZ")
@@ -1031,40 +1201,53 @@ def cmd_submit(args: argparse.Namespace) -> None:
     if args.dry_run:
         rows = read_ledger_readonly(lp)
         state = reconcile_ledger(rows, now)
-        check_submit_caps(now, state, vertex_cfg["day_cap_micros"], estimate_micros)
-        emit(
-            {
-                "status": "ok",
-                "dry_run": True,
-                "discount": "50% off Vertex AI Batch Prediction",
-                "project": DEFAULT_PROJECT,
-                "location": location,
-                "requests": count,
-                "rid": rid,
-                "estimate_usd_micros": estimate_micros,
-                "estimate_usd": round(estimate_micros / 1_000_000, 6),
-                "payload": payload,
-            }
+        estimate_micros, basis, samples = compute_reservation(
+            state, now, short_model, display, count, worst_case_micros
         )
+        check_submit_caps(now, state, vertex_cfg["day_cap_micros"], estimate_micros)
+        dry_out: dict[str, Any] = {
+            "status": "ok",
+            "dry_run": True,
+            "discount": "50% off Vertex AI Batch Prediction",
+            "project": DEFAULT_PROJECT,
+            "location": location,
+            "requests": count,
+            "rid": rid,
+            "estimate_usd_micros": estimate_micros,
+            "estimate_usd": round(estimate_micros / 1_000_000, 6),
+            "worst_case_usd_micros": worst_case_micros,
+            "basis": basis,
+            "payload": payload,
+        }
+        if basis == "observed" and samples is not None:
+            dry_out["samples"] = samples
+        emit(dry_out)
 
     with locked_ledger_rw(lp) as ledger:
         rows = ledger.read_rows()
         state = reconcile_ledger(rows, now)
-        check_submit_caps(now, state, vertex_cfg["day_cap_micros"], estimate_micros)
-        ledger.append(
-            {
-                "event": "reserve",
-                "at": format_utc(now),
-                "rid": rid,
-                "model": short_model,
-                "location": location,
-                "requests": count,
-                "est_input_tokens": sum_in,
-                "max_output_tokens": sum_out,
-                "usd_micros": estimate_micros,
-                "priced": True,
-            }
+        estimate_micros, basis, samples = compute_reservation(
+            state, now, short_model, display, count, worst_case_micros
         )
+        check_submit_caps(now, state, vertex_cfg["day_cap_micros"], estimate_micros)
+        reserve_row: dict[str, Any] = {
+            "event": "reserve",
+            "at": format_utc(now),
+            "rid": rid,
+            "display_name": display,
+            "model": short_model,
+            "location": location,
+            "requests": count,
+            "est_input_tokens": sum_in,
+            "max_output_tokens": sum_out,
+            "usd_micros": estimate_micros,
+            "worst_case_usd_micros": worst_case_micros,
+            "basis": basis,
+            "priced": True,
+        }
+        if basis == "observed" and samples is not None:
+            reserve_row["samples"] = samples
+        ledger.append(reserve_row)
 
     # Pre-create phase: any failure definitely prevented job creation -> release reservation.
     try:
@@ -1121,18 +1304,21 @@ def cmd_submit(args: argparse.Namespace) -> None:
                 "priced": True,
             }
         )
-    emit(
-        {
-            "status": "ok",
-            "rid": rid,
-            "job_name": job_name,
-            "state": job.get("state"),
-            "requests": count,
-            "input_uri": input_uri,
-            "output_prefix": output_prefix,
-            "estimate_usd_micros": estimate_micros,
-        }
-    )
+    live_out: dict[str, Any] = {
+        "status": "ok",
+        "rid": rid,
+        "job_name": job_name,
+        "state": job.get("state"),
+        "requests": count,
+        "input_uri": input_uri,
+        "output_prefix": output_prefix,
+        "estimate_usd_micros": estimate_micros,
+        "worst_case_usd_micros": worst_case_micros,
+        "basis": basis,
+    }
+    if basis == "observed" and samples is not None:
+        live_out["samples"] = samples
+    emit(live_out)
 
 
 def locate_job(args: argparse.Namespace, token: str) -> tuple[str, int, bytes]:
@@ -1345,6 +1531,7 @@ def cmd_collect(args: argparse.Namespace) -> None:
     now = utc_now()
     lp = ledger_path()
 
+    over_reserve_info: dict[str, Any] | None = None
     with locked_ledger_rw(lp) as ledger:
         rows = ledger.read_rows()
         lstate = reconcile_ledger(rows, now)
@@ -1400,20 +1587,39 @@ def cmd_collect(args: argparse.Namespace) -> None:
                     "priced": priced,
                 }
             )
+            if (
+                matched is not None
+                and rid is not None
+                and priced
+                and usd_micros is not None
+                and usd_micros > matched["reserved_micros"]
+            ):
+                over_reserve_info = {
+                    "rid": rid,
+                    "job_name": job_name,
+                    "model": short_model,
+                    "location": location,
+                    "requests": req_count,
+                    "reserved_micros": matched["reserved_micros"],
+                    "settled_micros": usd_micros,
+                    "basis": matched.get("basis"),
+                    "display_name": matched.get("display_name"),
+                }
 
-    emit(
-        {
-            "status": "ok",
-            "job_name": job_name,
-            "out": str(out_path),
-            "files": len(pred_objs),
-            "bytes": out_path.stat().st_size,
-            "tokens": tokens,
-            "usd_micros": usd_micros,
-            "priced": priced,
-            "already_settled": already_settled,
-        }
-    )
+    answer: dict[str, Any] = {
+        "status": "ok",
+        "job_name": job_name,
+        "out": str(out_path),
+        "files": len(pred_objs),
+        "bytes": out_path.stat().st_size,
+        "tokens": tokens,
+        "usd_micros": usd_micros,
+        "priced": priced,
+        "already_settled": already_settled,
+    }
+    if over_reserve_info is not None:
+        answer["finding"] = open_over_reservation_finding(over_reserve_info)
+    emit(answer)
 
 
 def describe_runner() -> dict[str, Any]:
