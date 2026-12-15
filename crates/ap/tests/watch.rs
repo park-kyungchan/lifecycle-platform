@@ -240,6 +240,9 @@ struct F {
     /// Calls made through `System::call_env`: records `(program, args, env_keys)` — NEVER values.
     env_keys: RefCell<Vec<EnvCall>>,
     reads: RefCell<Vec<String>>,
+    /// The home `System::home` answers (the passwd entry's): a temporary directory, so that no pass
+    /// reads the session records of the host.
+    home: PathBuf,
 }
 impl F {
     /// A healthy host: every detector reads and yields nothing once `login.json` is recorded.
@@ -316,6 +319,7 @@ impl F {
             calls: RefCell::default(),
             env_keys: RefCell::default(),
             reads: RefCell::default(),
+            home: dir.join("home"),
         };
         for spec in &RUNTIMES {
             f.cli_version
@@ -1081,6 +1085,9 @@ impl System for F {
     }
     fn policy_file(&self) -> Option<PathBuf> {
         self.policy.clone()
+    }
+    fn home(&self) -> Option<PathBuf> {
+        Some(self.home.clone())
     }
     fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
         self.reads.borrow_mut().push(path.into());
@@ -7035,4 +7042,411 @@ fn r39_feed_quota_fixtures_draw_distinct_uuids_for_parallel_probes() {
         t1.join().unwrap();
         t2.join().unwrap();
     });
+}
+
+// ---- transcripts: a secret spilled in a session record (R50).
+
+/// Sets the modification time of `path` to `secs` since 1970.
+fn set_mtime(path: &std::path::Path, secs: u64) {
+    let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+        .unwrap();
+}
+/// Writes `text` as the record `rel` under the fake home, modified at `mtime`; its path.
+fn put_record(f: &F, rel: &str, text: &str, mtime: u64) -> String {
+    let path = f.home.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, text).unwrap();
+    set_mtime(&path, mtime);
+    path.to_string_lossy().into_owned()
+}
+/// Appends `text` to the record `path`, modified at `mtime`.
+fn append_record(path: &str, text: &str, mtime: u64) {
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    file.write_all(text.as_bytes()).unwrap();
+    drop(file);
+    set_mtime(std::path::Path::new(path), mtime);
+}
+/// A GitHub token of the scan's form, built at run time around the marker `Zq9Marker`.
+fn github_secret() -> String {
+    ["gh", "p_", &"Zq9Marker".repeat(4)].concat()
+}
+/// A pasted sign-in code of the form `oauth code`, built at run time around `Oc7Marker`.
+fn oauth_secret() -> String {
+    ["4", "/", "0", &"Oc7Marker".repeat(3)].concat()
+}
+/// The base64 (`url` for base64url) of `bytes`, without padding.
+fn b64(bytes: &[u8], url: bool) -> String {
+    let abc: &[u8] = if url {
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    } else {
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    };
+    let mut out = String::new();
+    for c in bytes.chunks(3) {
+        let n = c.len();
+        let v = u32::from(c[0]) << 16
+            | u32::from(*c.get(1).unwrap_or(&0)) << 8
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..=n {
+            out.push(abc[(v >> (18 - 6 * i) & 63) as usize] as char);
+        }
+    }
+    out
+}
+/// Everything a pass leaves where a secret must never be: the answer, the store's findings and
+/// log, the action bodies, every call's argv and input, the reads, and every file of the watch
+/// directory.
+fn everything(f: &F, v: &Value) -> String {
+    let mut all = format!(
+        "{v}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n",
+        f.findings,
+        f.log,
+        f.bodies(),
+        f.calls.borrow(),
+        f.reads.borrow()
+    );
+    for entry in std::fs::read_dir(&f.dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            all.push_str(&String::from_utf8_lossy(&std::fs::read(&path).unwrap()));
+        }
+    }
+    all
+}
+
+// spec: specs/ap/watch.md#R50
+// spec: specs/ap/watch.md#R4
+// spec: specs/ap/watch.md#R19
+#[test]
+fn transcripts_hit_names_path_and_line_never_the_text() {
+    let order = ap::watch::PASS_ORDER;
+    assert_eq!(order[..9], ap::watch::DETECTORS);
+    assert_eq!(order[9], "transcripts");
+    let mut f = F::quiet();
+    // No record in the window and none kept: the detector is idle, with no search and no entry.
+    f.reset();
+    let v = f.pass();
+    assert_eq!(v["detectors"]["transcripts"], Value::Null, "{v}");
+    assert_eq!(f.state()["transcripts"], json!({}));
+    assert!(
+        f.calls
+            .borrow()
+            .iter()
+            .all(|c| c.1[0] != "search" || c.2["where"]["all"][0]["eq"][1] != "watch:transcripts")
+    );
+    let now = f.now();
+    let secret = github_secret();
+    let line = format!("{{\"type\":\"user\",\"message\":{{\"content\":\"use {secret} now\"}}}}");
+    let text = format!("{{\"type\":\"user\"}}\n{{\"type\":\"assistant\"}}\n{line}\n");
+    let rec = put_record(&f, ".claude/projects/-root-work/s1.jsonl", &text, now - 60);
+    // Not sources: a name not ending `.jsonl`, a record older than 30 days, a link under a root,
+    // and a root that is a link.
+    put_record(&f, ".claude/projects/-root-work/notes.txt", &text, now - 60);
+    put_record(
+        &f,
+        ".claude/projects/-root-old/s0.jsonl",
+        &text,
+        now - 31 * 86_400,
+    );
+    let outside = put_record(&f, "elsewhere/brain/c/t.jsonl", &text, now - 60);
+    std::os::unix::fs::symlink(&outside, f.home.join(".claude/projects/-root-work/l.jsonl"))
+        .unwrap();
+    std::fs::create_dir_all(f.home.join(".gemini/antigravity")).unwrap();
+    std::os::unix::fs::symlink(
+        f.home.join("elsewhere/brain"),
+        f.home.join(".gemini/antigravity/brain"),
+    )
+    .unwrap();
+    f.reset();
+    f.at(5);
+    let v = f.pass();
+    let kt = k("transcripts", "secret github_token");
+    assert_eq!(v["opened"], json!([kt]), "{v}");
+    assert_eq!(
+        v["detectors"]["transcripts"],
+        json!({"state": "ok", "signals": 1})
+    );
+    let o = f.finding(&kt);
+    assert_eq!(o["detector"], "watch:transcripts");
+    assert_eq!(
+        (o["kind"].as_str(), o["severity"].as_str()),
+        (Some("security"), Some("act"))
+    );
+    assert!(
+        o["summary"]
+            .as_str()
+            .unwrap()
+            .starts_with("secret github_token: ")
+    );
+    assert_eq!(o["evidence"], format!("1 hit in 1 record: {rec}:3"));
+    assert_eq!(
+        family("transcripts", o["summary"].as_str().unwrap()).as_deref(),
+        Some("secret")
+    );
+    let size = std::fs::metadata(&rec).unwrap().len();
+    assert_eq!(
+        f.state()["transcripts"],
+        json!({rec.clone(): {"length": size, "lines": 3, "hits": [[3, "github_token"]]}})
+    );
+    // No byte of the line, of the value or of a digest of either is anywhere.
+    let all = everything(&f, &v);
+    for leak in [
+        secret.clone(),
+        "Zq9Marker".to_owned(),
+        line.clone(),
+        sha(&secret),
+        sha(&line),
+        sha(&format!("{line}\n")),
+    ] {
+        assert!(!all.contains(&leak), "leaked: {leak}");
+    }
+    // The pass made no call to read the records: they are read by the file system.
+    assert!(
+        f.programs()
+            .iter()
+            .all(|(_, a)| a.iter().all(|w| !w.contains(".jsonl")))
+    );
+    // The secret line removed (the record shrank): the next pass closes the finding.
+    std::fs::write(&rec, "{\"type\":\"user\"}\n").unwrap();
+    set_mtime(std::path::Path::new(&rec), now + 600);
+    f.reset();
+    f.at(10);
+    let v = f.pass();
+    assert_eq!(v["closed"], json!([kt]), "{v}");
+    assert_eq!(
+        v["detectors"]["transcripts"],
+        json!({"state": "ok", "signals": 0})
+    );
+    assert_eq!(
+        f.state()["transcripts"][&rec],
+        json!({"length": 16, "lines": 1, "hits": []})
+    );
+    // A directory of a root that cannot be listed makes the detector unreadable (unless the tests
+    // run with a capability that lists it anyway).
+    let locked = f.home.join(".claude/projects/-root-locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&locked).is_err() {
+        f.at(15);
+        let v = f.pass();
+        assert_eq!(v["detectors"]["transcripts"]["state"], "unreadable", "{v}");
+        assert_eq!(f.state()["transcripts"][&rec]["lines"], 1);
+    }
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+// spec: specs/ap/watch.md#R50
+// spec: specs/ap/watch.md#R7
+#[test]
+fn transcripts_pasted_sign_in_forms() {
+    use ap::watch::record_scan::form;
+    let oauth = oauth_secret();
+    assert_eq!(
+        form(format!("code: {oauth}").as_bytes()),
+        Some("oauth code")
+    );
+    let short = ["4", "/", "0", &"a".repeat(19)].concat();
+    assert_eq!(form(format!("code: {short} x").as_bytes()), None);
+    let token = |member: &str| {
+        let object = format!("{{\"{member}\":\"Et5Marker\",\"expiry\":\"2026-12-31T00:00:00Z\"}}");
+        b64(object.as_bytes(), member.len().is_multiple_of(2))
+    };
+    for member in ["client_secret", "refresh_token", "access_token", "id_token"] {
+        let t = token(member);
+        assert!(t.len() >= 40 && t.starts_with("eyJ"), "{t}");
+        assert_eq!(
+            form(format!("pasted {t}==").as_bytes()),
+            Some("encoded token"),
+            "{member}"
+        );
+        // Pasted text in a record is a JSON string: after an escaped line feed the run begins.
+        let escaped = format!("{{\"text\":\"output:\\n{t}\"}}");
+        assert_eq!(form(escaped.as_bytes()), Some("encoded token"), "{member}");
+        // A run that begins before `eyJ` is not one.
+        assert_eq!(form(format!("pasted x{t}").as_bytes()), None, "{member}");
+    }
+    // A header without a token member, a short run, and an array are no hit.
+    let header = b64(
+        b"{\"alg\":\"RS256\",\"typ\":\"JWT\",\"kid\":\"0123456789\"}",
+        true,
+    );
+    assert!(header.len() >= 40);
+    assert_eq!(form(format!("jwt {header}.x").as_bytes()), None);
+    let tiny = b64(b"{\"id_token\":\"x\"}", true);
+    assert!(tiny.len() < 40);
+    assert_eq!(form(format!("t {tiny}").as_bytes()), None);
+    let array = b64(
+        b"[\"access_token\",\"refresh_token\",\"client_secret\"]",
+        true,
+    );
+    assert_eq!(form(format!("t {array}").as_bytes()), None);
+    // One line yields one hit, of the first form it holds.
+    let both = format!("{} and {oauth}", github_secret());
+    assert_eq!(form(both.as_bytes()), Some("github_token"));
+
+    // A pass over the Antigravity roots: one signal per form, newest records first.
+    let mut f = F::quiet();
+    let now = f.now();
+    let older = put_record(
+        &f,
+        ".gemini/antigravity-cli/brain/c1/transcript.jsonl",
+        &format!("a\nb\nc\n{{\"out\":\"{oauth}\"}}\n"),
+        now - 3_600,
+    );
+    let newer = put_record(
+        &f,
+        ".gemini/antigravity-ide/brain/c2/transcript.jsonl",
+        &format!("a\n{{\"out\":\"{oauth}\"}}\nc\n"),
+        now - 60,
+    );
+    let t = token("refresh_token");
+    let encoded = put_record(
+        &f,
+        ".gemini/antigravity/brain/c3/transcript.jsonl",
+        &format!("{{\"text\":\"{t}\"}}\n"),
+        now - 120,
+    );
+    f.at(5);
+    let v = f.pass();
+    let (ko, ke) = (
+        k("transcripts", "secret oauth code"),
+        k("transcripts", "secret encoded token"),
+    );
+    assert_eq!(v["opened"], json!([ko, ke]), "{v}");
+    assert_eq!(
+        v["detectors"]["transcripts"],
+        json!({"state": "ok", "signals": 2})
+    );
+    assert_eq!(
+        f.finding(&ko)["evidence"],
+        format!("2 hits in 2 records: {newer}:2, {older}:4")
+    );
+    assert_eq!(
+        f.finding(&ke)["evidence"],
+        format!("1 hit in 1 record: {encoded}:1")
+    );
+    assert_eq!(f.finding(&ke)["kind"], "security");
+    let all = everything(&f, &v);
+    for leak in [oauth.as_str(), "Oc7Marker", t.as_str(), "Et5Marker"] {
+        assert!(!all.contains(leak), "leaked: {leak}");
+    }
+}
+
+// spec: specs/ap/watch.md#R50
+// spec: specs/ap/watch.md#R8
+#[test]
+fn transcripts_reads_appended_bytes_only_and_bounds_a_pass() {
+    use ap::watch::record_scan::{BOUND, scan};
+    assert_eq!(BOUND, 256 * 1024 * 1024);
+    let mut f = F::quiet();
+    let now = f.now();
+    let secret = github_secret();
+    let clean = format!("{{\"m\":\"{}\"}}\n", "a".repeat(secret.len()));
+    let dirty = format!("{{\"m\":\"{secret}\"}}\n");
+    assert_eq!(clean.len(), dirty.len());
+    let rec = put_record(
+        &f,
+        ".claude/projects/-root-work/s.jsonl",
+        &format!("{clean}{clean}"),
+        now - 60,
+    );
+    f.at(1);
+    f.pass();
+    let len = |n: usize| json!(clean.len() * n);
+    assert_eq!(
+        f.state()["transcripts"][&rec],
+        json!({"length": len(2), "lines": 2, "hits": []})
+    );
+    // The first line rewritten in place, the size unchanged: the record is not read.
+    std::fs::write(&rec, format!("{dirty}{clean}")).unwrap();
+    set_mtime(std::path::Path::new(&rec), now + 60);
+    f.at(2);
+    let v = f.pass();
+    assert_eq!(v["detectors"]["transcripts"]["signals"], 0, "{v}");
+    // Two lines appended: only they are read, from the scanned length, numbered on.
+    let oauth = oauth_secret();
+    append_record(&rec, &format!("{clean}{{\"o\":\"{oauth}\"}}\n"), now + 120);
+    f.at(3);
+    let v = f.pass();
+    let ko = k("transcripts", "secret oauth code");
+    assert_eq!(v["opened"], json!([ko]), "{v}");
+    assert_eq!(
+        f.finding(&ko)["evidence"],
+        format!("1 hit in 1 record: {rec}:4")
+    );
+    let size = std::fs::metadata(&rec).unwrap().len();
+    assert_eq!(
+        f.state()["transcripts"][&rec],
+        json!({"length": size, "lines": 4, "hits": [[4, "oauth code"]]})
+    );
+    // A line not yet ended by a line feed is not scanned; once ended, it is line 5.
+    append_record(&rec, "{\"m\":\"tail", now + 180);
+    f.at(4);
+    f.pass();
+    assert_eq!(f.state()["transcripts"][&rec]["length"], size);
+    append_record(&rec, "\"}\n", now + 240);
+    f.at(5);
+    f.pass();
+    assert_eq!(f.state()["transcripts"][&rec]["lines"], 5);
+    // The record shrank: it is read from 0, and the line rewritten in place is found.
+    std::fs::write(&rec, &dirty).unwrap();
+    set_mtime(std::path::Path::new(&rec), now + 300);
+    f.at(6);
+    let v = f.pass();
+    let kg = k("transcripts", "secret github_token");
+    assert_eq!(v["opened"], json!([kg]), "{v}");
+    assert_eq!(v["closed"], json!([ko]), "{v}");
+    assert_eq!(
+        f.finding(&kg)["evidence"],
+        format!("1 hit in 1 record: {rec}:1")
+    );
+
+    // The bound: records newest first, at most `bound` bytes in all; a record not reached keeps
+    // its entry and is read on a later pass; one outside the window is dropped.
+    let home = f.home.join("bounded");
+    let line = format!("{{\"m\":\"{}\"}}\n", "b".repeat(11)); // 20 bytes
+    assert_eq!(line.len(), 20);
+    let write = |rel: &str, n: usize, mtime: u64| {
+        let path = home.join(".claude/projects/p").join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, line.repeat(n)).unwrap();
+        set_mtime(&path, mtime);
+        path.to_string_lossy().into_owned()
+    };
+    let a = write("a.jsonl", 3, now - 10);
+    let b = write("b.jsonl", 3, now - 20);
+    let c = write("c.jsonl", 3, now - 30);
+    let entry = |n: u64| json!({"length": 20 * n, "lines": n, "hits": []});
+    let first = scan(&home, now, None, 100).unwrap();
+    assert_eq!(first.read, 100);
+    assert_eq!(
+        first.state,
+        json!({a.clone(): entry(3), b.clone(): entry(2)})
+    );
+    assert_eq!(first.order, [a.clone(), b.clone()]);
+    let second = scan(&home, now, Some(&first.state), 100).unwrap();
+    assert_eq!(second.read, 80);
+    assert_eq!(
+        second.state,
+        json!({a.clone(): entry(3), b.clone(): entry(3), c.clone(): entry(3)})
+    );
+    let third = scan(&home, now, Some(&second.state), 100).unwrap();
+    assert_eq!((third.read, &third.state), (0, &second.state));
+    // a and c grow by one line; a bound of 20 reaches only a, and c keeps its entry.
+    append_record(&a, &line, now - 10);
+    append_record(&c, &line, now - 30);
+    let fourth = scan(&home, now, Some(&third.state), 20).unwrap();
+    assert_eq!(fourth.read, 20);
+    assert_eq!(fourth.state[&a], entry(4));
+    assert_eq!(fourth.state[&c], entry(3));
+    // b falls outside the window of 30 days: its entry is dropped.
+    set_mtime(std::path::Path::new(&b), now - 31 * 86_400);
+    let fifth = scan(&home, now, Some(&fourth.state), 100).unwrap();
+    assert_eq!(fifth.read, 20);
+    assert_eq!(
+        fifth.state,
+        json!({a.clone(): entry(4), c.clone(): entry(4)})
+    );
 }
