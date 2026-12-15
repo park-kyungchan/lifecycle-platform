@@ -20,6 +20,7 @@ HOME = os.environ.get("HOME", "/")
 SINCE, UNTIL = "2026-11-14", "2026-12-14"
 SESSION_MARKER = "OEC-MARKER-SESSION"
 ACADEMY_MARKER = "OEC-MARKER-ACADEMY"
+RESTRICTED_MARKER = "OEC-MARKER-RESTRICTED"
 
 
 def load(name, path):
@@ -31,6 +32,11 @@ def load(name, path):
 
 LIB = load("batch_lib", REPO / "evals" / "batch" / "lib.py")
 SCHEMA = json.loads((REPO / "ontology" / "work.schema.json").read_text())
+# The properties ontology/work.schema.json marks restricted: the fake engine leaves them out of a search with
+# "export": true, as the engine does (engine specs/ont/read-sql.md R44), and refuses a log with export.
+RESTRICTED = {t: sorted(p for p, d in o["properties"].items() if d.get("restricted") is True)
+              for t, o in json.loads((REPO / "ontology" / "work.schema.json").read_text())["object_types"].items()}
+RESTRICTED = {t: ps for t, ps in RESTRICTED.items() if ps}
 AREAS = [a["area"] for a in json.loads((JOB / "areas.json").read_text())]
 
 # The fake engine: objects by type and log rows in ont-state.json beside its directory; every call recorded with
@@ -54,6 +60,9 @@ if args[:1] == ["--store"]:
     args = args[2:]
 def fields_of(f):
     return {p: {"kind": "value", "value": v} for p, v in f.items()}
+RESTRICTED = @RESTRICTED@
+def exported(kind, f):
+    return {p: v for p, v in f.items() if body.get("export") is not True or p not in RESTRICTED.get(kind, [])}
 if args == ["search"]:
     kind = body["object_type"]
     if st.get("search_fails") == kind:
@@ -70,9 +79,12 @@ if args == ["search"]:
     page = min(int(body.get("limit", 15)), 4)
     chunk = rows[start:start + page]
     nxt = str(start + page) if start + page < len(rows) else None
-    objs = [{"id": {"object_type": kind, "native_key": k}, "head": {"fields": fields_of(f)}} for k, f in chunk]
+    objs = [{"id": {"object_type": kind, "native_key": k}, "head": {"fields": fields_of(exported(kind, f))}}
+            for k, f in chunk]
     out({"status": "ok", "result": {"objects": objs, "basis": {"qualified": True}, "continuation": nxt}})
 if args == ["log"]:
+    if "export" in body:
+        out({"status": "refused", "code": "export_forbidden_on_log"}, 2)
     if st.get("log_no_withheld"):
         out({"status": "ok", "result": {"rows": [], "continuation": None}})
     rows = [r for r in st["rows"] if body["since"] <= r["submitted_at"] < body["until"]
@@ -116,7 +128,7 @@ class Case(unittest.TestCase):
         self.tmp = Path(os.path.realpath(tmp.name))
         self.bin = self.tmp / "bin"
         self.bin.mkdir()
-        (self.bin / "ont").write_text(FAKE_ONT.replace("@PY@", PY))
+        (self.bin / "ont").write_text(FAKE_ONT.replace("@PY@", PY).replace("@RESTRICTED@", json.dumps(RESTRICTED)))
         (self.bin / "ont").chmod(0o755)
         self.put({"objects": {}, "rows": [], "log": []})
         self.n = 0
@@ -305,10 +317,14 @@ class BuildTest(Case):
         self.assertEqual(len(p["messages"]), 1)
         for k in self.KEYS:
             self.assertIn(f"key: {k}\n", text)
-        self.assertIn("reading: Run the batch on the PC.", text)
+        self.assertIn("topic: batch-host", text)
+        self.assertNotIn("Run the batch on the PC.", text)  # a request's reading is restricted
         self.assertIn("finding: The check failed on the head.", text)
         self.assertIn("disposition: dismissed", text)
-        self.assertIn("lift_reason: Back.", text)
+        self.assertIn("until: the PC is back", text)
+        self.assertIn("until: review", text)
+        for restricted in ("Back.", "no deploy", "no merge", "lift_reason", "effect", "reading"):
+            self.assertNotIn(restricted, text)  # a hold's effect and lift reason are restricted
         self.assertIn("criterion: It holds.", text)
         self.assertIn("reason: Checked the diff.", text)
         self.assertIn("unit_class: contract", text)
@@ -330,7 +346,9 @@ class BuildTest(Case):
             self.assertIn(c["argv"][-1], ("search", "log"))
             if c["argv"][-1] == "search":
                 self.assertNotIn(c["body"]["object_type"], ("session_event", "agent_session"))
+                self.assertIs(c["body"].get("export"), True)
             else:
+                self.assertNotIn("export", c["body"])
                 if "action_type" in c["body"]:
                     self.assertIn(c["body"]["action_type"], ("waive_criterion", "approve_unit", "set_hold"))
                 else:
@@ -354,8 +372,8 @@ class BuildTest(Case):
             fields = {"reading": f"{ACADEMY_MARKER} {name}", "kind": "order", "topic": "t",
                       "said_at": f"2026-11-2{n}T10:00:00Z", "status": "current", **extra}
             self.add("request", f"rq-{name}", **fields)
-        self.add("request", "rq-word", reading=f"{ACADEMY_MARKER} see edu-lessons/plan.md", kind="order",
-                 topic="t", said_at="2026-11-29T10:00:00Z", status="current")
+        self.add("request", "rq-word", reading=ACADEMY_MARKER, kind="order", topic="see edu-lessons/plan.md",
+                 said_at="2026-11-29T10:00:00Z", status="current")
         self.add("request", "rq-ok", reading="Plain.", kind="order", topic="t", said_at="2026-11-29T11:00:00Z",
                  status="superseded")
         self.row("a-x", "set_hold", "2026-11-27T10:00:00Z", {"subject": oid("unit", "u1"), "effect": ACADEMY_MARKER,
@@ -403,13 +421,68 @@ class BuildTest(Case):
         self.assertEqual(sorted(seen), sorted(i["key"] for i in whole["items"]))
 
     def test_scan_withheld(self):
-        self.add("request", "rq-mail", reading="Write to someone@mail.invalid.org now.", kind="order", topic="t",
-                 said_at="2026-11-20T10:00:00Z", status="current")
-        self.add("request", "rq-ok", reading="Write to noreply@example.com.", kind="order", topic="t",
-                 said_at="2026-11-20T11:00:00Z", status="current")
+        # The input scan judges what is exported: a finding's reason with an address is withheld, one with a
+        # placeholder address is sent; an address in a request's reading is restricted and never read at all.
+        self.add("finding", "f-mail", kind="note", detector="x", summary="S.", severity="info", state="dismissed",
+                 reason="Write to someone@mail.invalid.org now.", ended_at="2026-11-20T10:00:00Z")
+        self.add("finding", "f-ok", kind="note", detector="x", summary="S.", severity="info", state="dismissed",
+                 reason="Write to noreply@example.com.", ended_at="2026-11-20T11:00:00Z")
+        self.add("request", "rq-mail", reading="Write to other@mail.invalid.org now.", kind="order", topic="t",
+                 said_at="2026-11-20T12:00:00Z", status="current")
         v, items, reqs, out = self.build()
-        self.assertEqual((v["items"], v["scan_withheld"]), (1, 1))
-        self.assertNotIn("someone@", self.all_text(out))
+        self.assertEqual((v["items"], v["scan_withheld"]), (2, 1))
+        self.assertEqual([i["key"] for i in items["items"]], ["finding:f-ok", "request:rq-mail"])
+        text = self.all_text(out)
+        self.assertNotIn("someone@", text)
+        self.assertNotIn("other@", text)
+        self.assertIn("noreply@example.com", text)
+
+    def test_restricted_text_is_never_read(self):
+        # Every restricted property holds the marker, and so does a set_hold row's effect: none reaches a file.
+        self.month()
+        st = self.state()
+        for kind, props in RESTRICTED.items():
+            for f in st["objects"].get(kind, {}).values():
+                f.update({p: f"{RESTRICTED_MARKER} {kind}.{p}" for p in props})
+        for row in st["rows"]:
+            if row["action_type"] == "set_hold":
+                row["parameters"]["effect"] = RESTRICTED_MARKER
+        self.put(st)
+        self.assertEqual(sorted(RESTRICTED), ["hold", "intent", "question", "request", "unit"])
+        v, items, reqs, out = self.build()
+        self.assertEqual([i["key"] for i in items["items"]], self.KEYS)
+        self.assertNotIn(RESTRICTED_MARKER, self.all_text(out))
+        text = reqs[0]["params"]["messages"][0]["content"]
+        hold_set = next(i for i in text.split("\n\n") if i.startswith("key: hold_set:a-hold\n"))
+        self.assertNotIn("effect", hold_set)
+        self.assertIn("until: review", hold_set)
+        # Every search asked the export projection; without it the fake would answer the marker.
+        searches = [c["body"] for c in self.calls() if c["argv"][-1] == "search"]
+        self.assertTrue(searches and all(s.get("export") is True for s in searches))
+
+    def test_exportable_parameters(self):
+        self.assertEqual(LIB.EXPORT, {"export": True})
+        want = {"set_hold": {"subject", "until", "scope"}, "stop_unit": {"unit", "cause"},
+                "lift_hold": {"hold", "owner_word"}, "waive_criterion": {"criterion", "by", "reason"},
+                "approve_unit": {"unit", "head", "reason"}, "note_intent": {"intent"},
+                "withdraw_question": {"question", "session"}}
+        for action, params in want.items():
+            self.assertEqual(LIB.exportable_parameters(SCHEMA, action), params, action)
+        rr = LIB.exportable_parameters(SCHEMA, "record_request")
+        self.assertTrue(rr and not rr & {"words", "reading"})
+        self.assertEqual(rr, set(SCHEMA["action_types"]["record_request"]["parameters"]) - {"words", "reading"})
+        # Fail closed: an action the schema does not declare, or a rule on an undeclared type.
+        for action in ("no_such_action",):
+            with self.assertRaises(LIB.Refuse) as e:
+                LIB.exportable_parameters(SCHEMA, action)
+            self.assertEqual(e.exception.answer, {"status": "schema_unreadable"})
+        broken = json.loads(json.dumps(SCHEMA))
+        broken["action_types"]["set_hold"]["rules"][0]["create_object"] = "nothing"
+        with self.assertRaises(LIB.Refuse):
+            LIB.exportable_parameters(broken, "set_hold")
+        row = {"action_id": "a", "parameters": {"subject": 1, "effect": 2, "until": 3, "extra": 4}}
+        self.assertEqual(LIB.scrub_parameters(row, LIB.exportable_parameters(SCHEMA, "set_hold")),
+                         {"action_id": "a", "parameters": {"subject": 1, "until": 3}})
 
     def test_refusals(self):
         self.month()

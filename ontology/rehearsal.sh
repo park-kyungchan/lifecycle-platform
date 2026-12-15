@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fast ont-sql v43 schema rehearsal for ontology/work.schema.json.
+# Fast ont-sql v44 schema rehearsal for ontology/work.schema.json.
 # Usage: bash ontology/rehearsal.sh /path/to/ont
 set -euo pipefail
 [[ $# == 1 ]] || { echo 'usage: rehearsal.sh /path/to/ont' >&2; exit 2; }
@@ -75,7 +75,7 @@ def created(res, kind):
     return next(e["id"] for e in res["edits"] if e["id"]["object_type"] == kind and e["change"] == "initial")
 
 
-# 1. Seed roles.json from deploy/roles.json and install work@43 into the fresh ont-sql store.
+# 1. Seed roles.json from deploy/roles.json and install work@44 into the fresh ont-sql store.
 all_roles = sorted(json.loads(ROLES_SRC.read_text(encoding="utf-8"))["principals"]["uid:0"])
 principals = {"uid:0": all_roles}
 if os.geteuid() != 0:
@@ -84,12 +84,12 @@ if os.geteuid() != 0:
 (STORE / "roles.json").chmod(0o644)
 
 schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
-assert schema["version"] == 43, schema["version"]
+assert schema["version"] == 44, schema["version"]
 inst = ok(["schema", "install", str(SCHEMA)])
-assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 43 and (STORE / "work.sqlite").is_file(), inst
+assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 44 and (STORE / "work.sqlite").is_file(), inst
 
 desc = ok(["describe"])
-assert desc["schema"]["work"]["version"] == 43
+assert desc["schema"]["work"]["version"] == 44
 assert len(desc["result"]["object_types"]) == len(schema["object_types"])
 assert len(desc["result"]["action_types"]) == len(schema["action_types"])
 
@@ -908,5 +908,97 @@ apply("lift_hold", "n-lift-unit", {"hold": hold_unit, "reason": "Answered.", "ow
 after = next_units("watch")
 assert (after["n-f"]["decision"], after["n-k"]["constraint"], after["n-k"]["blocker"]) == ("start_now", "write_set_wait", "n-f"), after
 
-print("v43 ont-sql rehearsal: ok")
+# 20. work@44: nine properties carry restricted (engine specs/ont/schema-language.md R36). The plan from the version
+# before, this schema without the nine marks, is nine restricted_added changes, none breaking and none uncovered; a
+# search or get with export: true answers none of the nine (engine specs/ont/read-sql.md R44) while one without it
+# answers them as before; a where on one of them under export and a log with export are refused.
+RESTRICTED = {"request": ["reading", "words"], "hold": ["effect", "lift_reason"], "question": ["answer", "text"],
+              "unit": ["notes", "stop_detail"], "intent": ["notes"]}
+marked = {t: sorted(p for p, d in o["properties"].items() if d.get("restricted") is True)
+          for t, o in schema["object_types"].items()}
+assert {t: ps for t, ps in marked.items() if ps} == RESTRICTED, marked
+prior = json.loads(SCHEMA.read_text(encoding="utf-8"))
+prior["version"] = schema["version"] - 1
+for t, ps in RESTRICTED.items():
+    for p in ps:
+        del prior["object_types"][t]["properties"][p]["restricted"]
+prior_file = STORE.parent / "work-prior.schema.json"
+prior_file.write_text(json.dumps(prior, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+STORE_PRIOR = STORE.parent / "store-prior"
+STORE_PRIOR.mkdir(mode=0o700)
+(STORE_PRIOR / "roles.json").write_text((STORE / "roles.json").read_text(encoding="utf-8"), encoding="utf-8")
+
+
+def ont_prior(args):
+    p = subprocess.run([ONT, "--store", str(STORE_PRIOR)] + args, input="", text=True, capture_output=True, env=BASE_ENV, timeout=60)
+    out = json.loads(p.stdout)
+    assert p.returncode == 0 and out.get("status") == "ok", f"ont {args}: rc={p.returncode} out={out} err={p.stderr!r}"
+    return out
+
+
+ont_prior(["schema", "install", str(prior_file)])
+plan_r = ont_prior(["schema", "plan", str(SCHEMA)])
+want = sorted("/object_types/%s/properties/%s" % (t, p) for t, ps in RESTRICTED.items() for p in ps)
+assert sorted(c["pointer"] for c in plan_r["changes"]) == want, plan_r
+assert all(c["kind"] == "restricted_added" and c["breaking"] is False and c["heads"] == 0 and c["migration"] is None
+           for c in plan_r["changes"]), plan_r
+assert plan_r["breaking"] is False and plan_r["uncovered"] == [], plan_r
+print("work@%d -> work@%d plan: %d restricted_added, breaking: no, uncovered: 0, plan_sha256: %s"
+      % (prior["version"], schema["version"], len(plan_r["changes"]), plan_r["plan_sha256"]))
+
+# A value in each of the nine: a unit with notes stopped with a detail, an intent's notes; the request words and
+# reading, the lifted hold's effect and lift reason and the answered question's text and answer are written above.
+notes_u = next_unit("r-notes", ["restricted/**"], intent=intent_m, notes="Restricted notes of the unit.")
+apply("start_unit", "r-notes-start", {"unit": notes_u, "intent": intent_m}, role="dispatch")
+apply("stop_unit", "r-notes-stop", {"unit": notes_u, "cause": "failed_check", "detail": "Restricted detail of the stop."})
+apply("note_intent", "r-intent-notes", {"intent": intent_m, "notes": "Restricted notes of the intent."})
+
+
+def search_all(object_type, export):
+    body = {"object_type": object_type, "limit": 1000}
+    if export is not None:
+        body["export"] = export
+    found = []
+    while True:
+        r = ok(["search"], body=body)["result"]
+        found += [(o["id"]["native_key"], o["head"]["fields"]) for o in r["objects"]]
+        if r.get("continuation") is None:
+            return found
+        body["continuation"] = r["continuation"]
+
+
+for t, ps in RESTRICTED.items():
+    plain, absent, exported = search_all(t, None), search_all(t, False), search_all(t, True)
+    assert plain == absent, t
+    assert [k for k, _ in plain] == [k for k, _ in exported] and plain, t
+    for p in ps:
+        assert any(p in f for _, f in plain), (t, p)
+        assert not any(p in f for _, f in exported), (t, p)
+    for (k, f), (_, g) in zip(plain, exported):
+        assert g == {n: v for n, v in f.items() if n not in ps}, (t, k)
+
+
+def fields_of_answer(value):
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if k == "fields" and isinstance(v, dict):
+                yield v
+            else:
+                yield from fields_of_answer(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from fields_of_answer(v)
+
+
+for t, id_ in (("request", req_id), ("hold", hold_unit), ("question", q_user), ("unit", notes_u), ("intent", intent_m)):
+    plain = list(fields_of_answer(ok(["get"], body={"id": id_})["result"]))
+    exported = list(fields_of_answer(ok(["get"], body={"id": id_, "export": True})["result"]))
+    assert plain and exported, (t, id_)
+    assert all(p in plain[-1] for p in RESTRICTED[t]), (t, plain[-1])
+    assert not any(p in f for f in exported for p in RESTRICTED[t]), (t, exported)
+refused(["search"], "restricted_property_in_export",
+        body={"object_type": "hold", "where": {"eq": ["effect", "dispatch"]}, "export": True})
+refused(["log"], "export_forbidden_on_log", body={"action_type": "set_hold", "parameters": True, "export": True})
+
+print("v44 ont-sql rehearsal: ok")
 PY
