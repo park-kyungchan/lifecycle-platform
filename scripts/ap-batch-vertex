@@ -846,10 +846,13 @@ def read_credit_pool_row(pool: str) -> tuple[dict[str, Any] | None, str | None]:
 
 
 def evaluate_gcp_pool_balance(
-    now: dt.datetime, ledger_state: dict[str, Any]
+    now: dt.datetime,
+    ledger_state: dict[str, Any],
+    floors: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[int | None, str | None]:
     """Read gcp-gdp-monthly and gcp-free-trial via local ont get.
-    Returns (left_micros, None) or (None, reason) for balance_unknown."""
+    Returns (left_micros, None) or (None, reason) for balance_unknown. When `floors` is given, each pool row
+    read puts {"raw": its budget_floor_usd_micros, "expired": bool} there, from the same read (rules: R13)."""
     total_krw = 0
     through_times: list[dt.datetime] = []
 
@@ -857,6 +860,8 @@ def evaluate_gcp_pool_balance(
         row, err = read_credit_pool_row(pool)
         if row is None:
             return None, f"{pool}: {err or 'absent'}"
+        if floors is not None:
+            floors[pool] = {"raw": row.get("budget_floor_usd_micros"), "expired": False}
         pct = row.get("remaining_pct")
         if isinstance(pct, bool) or not isinstance(pct, int) or pct < 0:
             return None, f"{pool}: negative_or_missing_pct"
@@ -892,6 +897,8 @@ def evaluate_gcp_pool_balance(
                 return None, f"{pool}: invalid_expires_at"
             if exp_dt <= now:
                 remaining_krw = 0
+                if floors is not None:
+                    floors[pool]["expired"] = True
 
         total_krw += remaining_krw
         through_times.append(through_dt)
@@ -908,6 +915,35 @@ def evaluate_gcp_pool_balance(
     return left_micros, None
 
 
+def floor_micros(raw: Any) -> tuple[int | None, bool]:
+    """(floor in USD micros or None for no floor, valid) of a pool's budget_floor_usd_micros: absent or null is
+    no floor; a negative or non-integer value is not valid (rules: R13)."""
+    if raw is None:
+        return None, True
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        return None, False
+    return raw, True
+
+
+def pool_floors(floors: dict[str, dict[str, Any]]) -> tuple[list[dict[str, Any]], int, str | None]:
+    """(the pools with a floor, each {"pool", "floor_usd"}; the sum of their floors in micros; the first pool
+    whose floor is not valid, else None). An expired pool holds nothing to keep and adds no floor."""
+    named: list[dict[str, Any]] = []
+    total = 0
+    for pool in GCP_POOLS:
+        rec = floors.get(pool)
+        if rec is None:
+            continue
+        value, valid = floor_micros(rec.get("raw"))
+        if not valid:
+            return [], 0, pool
+        if value is None or rec.get("expired"):
+            continue
+        total += value
+        named.append({"pool": pool, "floor_usd": round(value / 1_000_000, 6)})
+    return named, total, None
+
+
 def check_submit_caps(
     now: dt.datetime,
     ledger_state: dict[str, Any],
@@ -919,7 +955,8 @@ def check_submit_caps(
             "day_cap_exceeded",
             f"day_spent_micros={ledger_state['day_spent_micros']} estimate_micros={estimate_micros} cap_micros={day_cap_micros}",
         )
-    left_micros, err = evaluate_gcp_pool_balance(now, ledger_state)
+    floors: dict[str, dict[str, Any]] = {}
+    left_micros, err = evaluate_gcp_pool_balance(now, ledger_state, floors)
     if err is not None or left_micros is None:
         fail("balance_unknown", err or "pool balance unavailable")
     if left_micros <= 0 or left_micros < estimate_micros:
@@ -927,6 +964,13 @@ def check_submit_caps(
             "pool_exhausted",
             f"left_micros={left_micros} estimate_micros={estimate_micros}",
         )
+    # The floors of the pools this job draws, from the same reads (rules: R13): only the pools and their floors
+    # are printed.
+    named, total_floor, invalid = pool_floors(floors)
+    if invalid is not None:
+        fail("floor_invalid", {"pool": invalid})
+    if named and left_micros - estimate_micros < total_floor:
+        fail("budget_floor", {"floors": named})
     return left_micros
 
 
@@ -1380,7 +1424,9 @@ def describe_runner() -> dict[str, Any]:
     lp = ledger_path()
     rows = read_ledger_readonly(lp)
     lstate = reconcile_ledger(rows, now)
-    left_micros, bal_err = evaluate_gcp_pool_balance(now, lstate)
+    floors: dict[str, dict[str, Any]] = {}
+    left_micros, bal_err = evaluate_gcp_pool_balance(now, lstate, floors)
+    named_floors, total_floor, invalid_floor = pool_floors(floors)
 
     caps: dict[str, Any] = {
         "day_cap_usd": float(vertex_cfg["day_cap_usd"]),
@@ -1420,6 +1466,9 @@ def describe_runner() -> dict[str, Any]:
             "unsettled_usd": round(lstate["unsettled_micros"] / 1_000_000, 6),
         },
         "caps": caps,
+        # The sum of the floors of the pools read, null when none has one (rules: R13).
+        "floor_usd": round(total_floor / 1_000_000, 6) if named_floors else None,
+        **({"floor_invalid": invalid_floor} if invalid_floor is not None else {}),
     }
 
 

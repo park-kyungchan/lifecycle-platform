@@ -299,6 +299,26 @@ class TestClaudeBatchRunner(unittest.TestCase):
         self.assertEqual((rc, out["code"]), (2, "policy_not_found"))
 
 
+    # spec: specs/ap/batch-runners.md#R13
+    def test_budget_floor_claude_describe_adds_floor_usd(self) -> None:
+        rc, out = run_cmd([str(CLAUDE_BIN), "describe"], env=self.env)
+        self.assertEqual((rc, out["floor_usd"]), (0, None))
+        self.assertNotIn("floor_invalid", out)
+        write_fake_ont_script(
+            self.bin_dir, {"claude-max-api-monthly": claude_grant_row(budget_floor_usd_micros=2_500_000)}
+        )
+        rc, out = run_cmd([str(CLAUDE_BIN), "describe"], env=self.env)
+        self.assertEqual((rc, out["floor_usd"]), (0, 2.5))
+        write_fake_ont_script(self.bin_dir, {"claude-max-api-monthly": claude_grant_row(budget_floor_usd_micros=-5)})
+        rc, out = run_cmd([str(CLAUDE_BIN), "describe"], env=self.env)
+        self.assertEqual((rc, out["floor_usd"], out["floor_invalid"]), (0, None, "claude-max-api-monthly"))
+        # No ont at all: still offline and exit 0, the floor unknown.
+        empty = self.base / "empty-bin"
+        empty.mkdir()
+        rc, out = run_cmd([str(CLAUDE_BIN), "describe"], env=dict(self.env, PATH=str(empty)))
+        self.assertEqual((rc, out["floor_usd"]), (0, None))
+
+
 class TestClaudeGrantPreflight(unittest.TestCase):
     NOW = "2026-12-08T12:00:00Z"
     READ = "2026-12-08T11:00:00Z"
@@ -584,6 +604,80 @@ class TestClaudeGrantPreflight(unittest.TestCase):
             self.assertEqual(self.ledger.read_bytes(), before)
         post.assert_not_called()
         key.assert_not_called()
+
+
+    # spec: specs/ap/batch-runners.md#R13
+    def test_budget_floor_claude_refuses_under_the_floor_after_the_grant_checks(self) -> None:
+        # The key file is unreadable by the runner's own rule: a refusal must come before any key read.
+        os.chmod(self.key_file, 0o644)
+        # 10 USD left: a floor of 10 USD is crossed by any estimate; the refusal names the pool and the floor only.
+        self.set_row(self.row(budget_floor_usd_micros=10_000_000))
+        for extra in (["--dry-run"], []):
+            self.calls.unlink(missing_ok=True)
+            rc, out, text = self.submit(*extra)
+            self.assertEqual((rc, out.get("code")), (2, "budget_floor"), (extra, out))
+            self.assertEqual(out["detail"], {"floors": [{"pool": "claude-max-api-monthly", "floor_usd": 10.0}]})
+            self.assertNotIn(self.NOTE, text)
+            self.assertNotIn("10.00", text)
+            self.assertEqual(self.calls.read_text(encoding="utf-8"), "get\n")
+            self.assertFalse(self.ledger.exists(), extra)
+
+        # A negative or non-integer floor fails closed, naming the pool.
+        for bad in (-1, 1.5, "5000000", True):
+            self.set_row(self.row(budget_floor_usd_micros=bad))
+            for extra in (["--dry-run"], []):
+                rc, out, _ = self.submit(*extra)
+                self.assertEqual((rc, out.get("code")), (2, "floor_invalid"), (bad, extra, out))
+                self.assertEqual(out["detail"], {"pool": "claude-max-api-monthly"})
+                self.assertFalse(self.ledger.exists())
+
+        # The refusals of R12 keep their order before it.
+        self.set_row(self.row(left="0.00", budget_floor_usd_micros=-1))
+        self.assertEqual(self.submit("--dry-run")[1]["code"], "grant_exhausted")
+        self.set_row(self.row(expires_at=self.NOW, budget_floor_usd_micros=10_000_000))
+        self.assertEqual(self.submit("--dry-run")[1]["code"], "grant_expired")
+        self.set_row(self.row(updated_at="2026-12-07T11:59:59Z", budget_floor_usd_micros=10_000_000))
+        self.assertEqual(self.submit("--dry-run")[1]["code"], "grant_unknown")
+
+        # Above the floor, or no floor (absent or null): admitted, the dry run as before.
+        for floor in (5_000_000, None):
+            row = self.row() if floor is None else self.row(budget_floor_usd_micros=floor)
+            self.set_row(row)
+            rc, out, _ = self.submit("--dry-run")
+            self.assertEqual(rc, 0, (floor, out))
+            self.assertAlmostEqual(out["grant_left_usd"], 10.0 - self.estimate, places=4)
+        self.assertFalse(self.ledger.exists())
+
+    # spec: specs/ap/batch-runners.md#R13
+    def test_budget_floor_claude_live_recheck_under_the_lock(self) -> None:
+        # Unsettled spend appears between the unlocked check and the locked one: the floor refuses there,
+        # before the reservation and the key read.
+        mod = load_claude()
+        self.set_row(self.row(budget_floor_usd_micros=5_000_000))
+        real = mod.locked_ledger
+
+        @contextlib.contextmanager
+        def racing(path):
+            self.write_ledger(
+                [{"reservation_id": "rsv-other", "job": "evals", "started_at": self.NOW, "reserved_usd": 5.5}]
+            )
+            with real(path) as ledger:
+                yield ledger
+
+        key_reads: list[str] = []
+        posts: list[str] = []
+
+        def no_post(*args: object, **kwargs: object) -> None:
+            posts.append(str(args[1]))
+            raise AssertionError("no network call in a test")
+
+        with mock.patch.object(mod, "locked_ledger", racing), mock.patch.object(
+            mod, "read_key_file", side_effect=lambda p: key_reads.append(p) or "k"
+        ), mock.patch.object(mod, "api_request", side_effect=no_post):
+            code, out = self.run_in_process(mod, dry_run=False)
+        self.assertEqual((code, out.get("code")), (2, "budget_floor"), out)
+        self.assertEqual((key_reads, posts), ([], []))
+        self.assertEqual([r["reservation_id"] for r in self.ledger_rows()], ["rsv-other"])
 
 
 class TestVertexBatchRunner(unittest.TestCase):
@@ -1699,6 +1793,92 @@ class TestVertexBatchRunner(unittest.TestCase):
             env=self.vertex_env({"AP_VERTEX_PRICES": ""}),
         )
         self.assertEqual((rc, out["code"]), (2, "prices_not_found"))
+
+
+    # spec: specs/ap/batch-runners.md#R13
+    def test_budget_floor_vertex_refuses_under_the_sum_of_the_floors(self) -> None:
+        req = self.request_file()
+        gcloud_log = self.base / "gcloud-calls"
+        gcloud = self.bin_dir / "gcloud"
+        gcloud.write_text(f"#!/bin/sh\necho \"$*\" >> {gcloud_log}\nexit 1\n", encoding="utf-8")
+        gcloud.chmod(0o755)
+
+        def submit(*extra: str) -> tuple[int, dict]:
+            return self.dry_run("submit", "--model", "gemini-3-flash-preview", "--requests", str(req), *extra)
+
+        def pools(gdp: object = None, trial: object = None, **kw: object) -> dict:
+            out = self.default_pools(**kw)
+            if gdp is not None:
+                out["gcp-gdp-monthly"]["budget_floor_usd_micros"] = gdp
+            if trial is not None:
+                out["gcp-free-trial"]["budget_floor_usd_micros"] = trial
+            return out
+
+        # 150,000 + 300,000 KRW = 300 USD left: floors of 150 USD each leave nothing for any estimate.
+        self.write_fake_ont(pools(gdp=150_000_000, trial=150_000_000))
+        for extra in (["--dry-run"], []):
+            rc, out = submit(*extra)
+            self.assertEqual((rc, out.get("code")), (2, "budget_floor"), (extra, out))
+            self.assertEqual(
+                out["detail"],
+                {"floors": [{"pool": "gcp-gdp-monthly", "floor_usd": 150.0}, {"pool": "gcp-free-trial", "floor_usd": 150.0}]},
+            )
+            self.assertNotIn("billing_export", json.dumps(out))
+            self.assertNotIn("left", json.dumps(out))
+            self.assertFalse(gcloud_log.exists(), "no token read before the floor")
+            rows = self.ledger.read_text(encoding="utf-8").splitlines() if self.ledger.exists() else []
+            self.assertEqual(rows, [])
+
+        # One pool's floor alone names that pool.
+        self.write_fake_ont(pools(gdp=299_999_999))
+        rc, out = submit("--dry-run")
+        self.assertEqual((rc, out["code"]), (2, "budget_floor"))
+        self.assertEqual(out["detail"], {"floors": [{"pool": "gcp-gdp-monthly", "floor_usd": 299.999999}]})
+
+        # Under the floors' sum: admitted; no floor at all: admitted as before.
+        for p in (pools(gdp=100_000_000, trial=100_000_000), pools()):
+            self.write_fake_ont(p)
+            rc, out = submit("--dry-run")
+            self.assertEqual(rc, 0, out)
+
+        # An expired pool holds nothing to keep: its floor does not count.
+        self.write_fake_ont(pools(gdp=50_000_000, trial=900_000_000, trial_expires=self.NOW))
+        rc, out = submit("--dry-run")
+        self.assertEqual(rc, 0, out)
+
+        # A negative or non-integer floor fails closed, naming the pool, in a dry run and live.
+        for bad in (-1, 1.5, "5000000", True):
+            self.write_fake_ont(pools(trial=bad))
+            for extra in (["--dry-run"], []):
+                rc, out = submit(*extra)
+                self.assertEqual((rc, out.get("code")), (2, "floor_invalid"), (bad, extra, out))
+                self.assertEqual(out["detail"], {"pool": "gcp-free-trial"})
+        self.assertFalse(gcloud_log.exists())
+
+        # The refusals of R7 keep their order before it.
+        self.write_fake_ont(pools(gdp=-1, updated_at="2026-12-12T11:59:59Z"))
+        self.assertEqual(submit("--dry-run")[1]["code"], "balance_unknown")
+        self.write_fake_ont(pools(gdp=-1, monthly_krw=0, trial_krw=0))
+        self.assertEqual(submit("--dry-run")[1]["code"], "pool_exhausted")
+        self.write_policy(day_cap_usd=0)
+        self.write_fake_ont(pools(gdp=-1))
+        self.assertEqual(submit("--dry-run")[1]["code"], "day_cap_exceeded")
+
+    # spec: specs/ap/batch-runners.md#R13
+    def test_budget_floor_vertex_describe_adds_floor_usd(self) -> None:
+        rc, out = self.dry_run("describe")
+        self.assertEqual((rc, out["floor_usd"]), (0, None))
+        self.assertNotIn("floor_invalid", out)
+        pools = self.default_pools()
+        pools["gcp-gdp-monthly"]["budget_floor_usd_micros"] = 5_000_000
+        pools["gcp-free-trial"]["budget_floor_usd_micros"] = 2_500_000
+        self.write_fake_ont(pools)
+        rc, out = self.dry_run("describe")
+        self.assertEqual((rc, out["floor_usd"]), (0, 7.5))
+        pools["gcp-free-trial"]["budget_floor_usd_micros"] = -2
+        self.write_fake_ont(pools)
+        rc, out = self.dry_run("describe")
+        self.assertEqual((rc, out["floor_usd"], out["floor_invalid"]), (0, None, "gcp-free-trial"))
 
 
 class TestBatchInputScan(unittest.TestCase):
