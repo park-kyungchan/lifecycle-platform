@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fast ont-sql v41 schema rehearsal for ontology/work.schema.json.
+# Fast ont-sql v42 schema rehearsal for ontology/work.schema.json.
 # Usage: bash ontology/rehearsal.sh /path/to/ont
 set -euo pipefail
 [[ $# == 1 ]] || { echo 'usage: rehearsal.sh /path/to/ont' >&2; exit 2; }
@@ -75,7 +75,7 @@ def created(res, kind):
     return next(e["id"] for e in res["edits"] if e["id"]["object_type"] == kind and e["change"] == "initial")
 
 
-# 1. Seed roles.json from deploy/roles.json and install work@41 into the fresh ont-sql store.
+# 1. Seed roles.json from deploy/roles.json and install work@42 into the fresh ont-sql store.
 all_roles = sorted(json.loads(ROLES_SRC.read_text(encoding="utf-8"))["principals"]["uid:0"])
 principals = {"uid:0": all_roles}
 if os.geteuid() != 0:
@@ -84,12 +84,12 @@ if os.geteuid() != 0:
 (STORE / "roles.json").chmod(0o644)
 
 schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
-assert schema["version"] == 41, schema["version"]
+assert schema["version"] == 42, schema["version"]
 inst = ok(["schema", "install", str(SCHEMA)])
-assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 41 and (STORE / "work.sqlite").is_file(), inst
+assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 42 and (STORE / "work.sqlite").is_file(), inst
 
 desc = ok(["describe"])
-assert desc["schema"]["work"]["version"] == 41
+assert desc["schema"]["work"]["version"] == 42
 assert len(desc["result"]["object_types"]) == len(schema["object_types"])
 assert len(desc["result"]["action_types"]) == len(schema["action_types"])
 
@@ -721,5 +721,103 @@ ow_after = owing()
 assert "ow-met" not in ow_after and "ow-retired" not in ow_after, ow_after
 assert ow_after == {k: v for k, v in ow.items() if k not in ("ow-met", "ow-retired")}, (ow, ow_after)
 
-print("v41 ont-sql rehearsal: ok")
+# 18. work@42: waves, questions, decisions and repositories, their actions and the three SQL functions; the
+# optional intent.priority and credit_pool pacing and floors.
+def fields(id_):
+    head = ok(["get"], body={"id": id_})["result"]["objects"][0]["observations"][-1]["fields"]
+    return {k: v.get("value") for k, v in head.items()}
+
+
+def lead_refused(action, rid, params, failed):
+    refused(["action", "apply", "--client", "rehearsal"], "submission_criteria", now=tick(), failed=failed,
+            body={"action_type": action, "request_id": rid, "agent": "rehearsal", "session": "rehearsal-lead",
+                  "role": "lead", "parameters": params})
+
+
+intent_w, _ = owing_intent("rehearsal-v42")
+wave = oid("wave", "rehearsal-3a")
+open_p = {"wave": wave, "intent": intent_w, "number": 3, "priority": 1, "design_path": "docs/designs/rehearsal.md",
+          "design_heading": "Wave 3a", "design_digest": "a" * 64, "limits": "Three units, one hour.", "by": req_id}
+apply("open_wave", "w-open", open_p)
+lead_refused("open_wave", "w-open-again", open_p, "wave_exists")
+assert fields(wave)["state"] == "planned", fields(wave)
+order = created(apply("record_request", "w-order", dict(req_p, words="Lead wave 3a.")), "request")
+apply("take_wave", "w-take", {"wave": wave, "intent": intent_w, "session": "rehearsal-lead", "lease_until": utc(NOW + 3600), "by": order})
+lead_refused("take_wave", "w-take-other", {"wave": wave, "intent": intent_w, "session": "another-lead",
+                                           "lease_until": utc(NOW + 7200), "by": order}, "leased_to_another")
+lead_refused("take_wave", "w-take-past", {"wave": wave, "intent": intent_w, "session": "rehearsal-lead",
+                                          "lease_until": utc(NOW - 60), "by": order}, "lease_not_ahead")
+assert fields(intent_w)["lead_session"] == "rehearsal-lead" and fields(wave)["state"] == "running"
+
+# Units of the wave are read by wave_ref, or without one by the integer wave and the intent.
+apply("add_unit", "w-unit", {"unit": oid("unit", "w-u1"), "lane": "objective", "class": "plain", "intent": intent_w,
+                             "objective": "A unit of wave 3a.", "wave": 3})
+apply("add_unit", "w-unit-other", {"unit": oid("unit", "w-u2"), "lane": "objective", "class": "plain", "intent": intent_w,
+                                   "objective": "A unit of another wave.", "wave": 4})
+
+q_user, q_lead, q_gone = oid("question", "w-q-user"), oid("question", "w-q-lead"), oid("question", "w-q-gone")
+apply("ask_question", "w-ask-user", {"question": q_user, "intent": intent_w, "wave": wave, "from": "rehearsal-lead", "to": "user",
+                                     "class": "decision", "text": "Ship wave 3a today?", "default_answer": "No.", "due_at": utc(NOW + 600)})
+apply("ask_question", "w-ask-lead", {"question": q_lead, "wave": wave, "unit": oid("unit", "w-u1"), "from": "rehearsal-lead",
+                                     "to": "design_lead", "class": "clarification", "text": "Which heading binds?"})
+apply("ask_question", "w-ask-gone", {"question": q_gone, "wave": wave, "from": "rehearsal-lead", "to": "user", "class": "parked_act",
+                                     "text": "Lift the hold?", "command": "ap unit run w-u1", "readback": "ap status", "undo": "ap unit defer w-u1"})
+lead_refused("ask_question", "w-ask-parked", {"question": oid("question", "w-q-parked"), "from": "rehearsal-lead", "to": "user",
+                                              "class": "parked_act", "text": "Run it?"}, "parked_act_unnamed")
+lead_refused("ask_question", "w-ask-nowave", {"question": oid("question", "w-q-nowave"), "wave": oid("wave", "absent"),
+                                              "from": "rehearsal-lead", "to": "user", "class": "reminder", "text": "Remember."}, "wave_unknown")
+qs = fn("sql_open_questions", {}, None)
+assert [r["question"] for r in qs] == ["w-q-user", "w-q-lead", "w-q-gone"], qs
+assert qs[0]["to"] == "user" and qs[0]["from"] == "rehearsal-lead" and qs[0]["wave_key"] == "rehearsal-3a", qs
+assert [r["question"] for r in fn("sql_open_questions", {"to": "design_lead"}, "dispatch")] == ["w-q-lead"]
+assert fn("sql_open_questions", {"wave": "absent"}, None) == []
+
+lead_refused("answer_question", "w-answer-noword", {"question": q_user, "answer": "Yes."}, "by_not_the_users_word")
+yes_word = created(apply("record_request", "w-yes", dict(req_p, kind="answer", words="Yes, ship it.")), "request")
+apply("answer_question", "w-answer-user", {"question": q_user, "answer": "Yes.", "by": yes_word})
+lead_refused("answer_question", "w-answer-nosession", {"question": q_lead, "answer": "The second."}, "session_missing")
+apply("answer_question", "w-answer-lead", {"question": q_lead, "answer": "The second.", "session": "rehearsal-design"})
+apply("withdraw_question", "w-withdraw", {"question": q_gone, "reason": "No hold any more.", "session": "rehearsal-lead"})
+lead_refused("withdraw_question", "w-withdraw-again", {"question": q_gone, "reason": "Again.", "session": "rehearsal-lead"}, "question_not_open")
+assert fn("sql_open_questions", {}, None) == []
+assert fields(q_user)["state"] == "answered" and fields(q_gone)["state"] == "withdrawn"
+
+apply("record_decision", "w-decide", {"decision": oid("decision", "w-d1"), "wave": wave, "unit": oid("unit", "w-u1"),
+                                      "kind": "choice_where_silent", "statement": "Take the second heading.",
+                                      "reason": "The design Lead answered.", "basis": "question w-q-lead", "session": "rehearsal-lead"})
+apply("set_hold", "w-hold", {"subject": wave, "effect": "dispatch", "until": "the answer"})
+apply("upsert_repository", "w-repo", {"repository": oid("repository", "owner/repo"), "name": "owner/repo",
+                                      "generated_paths": ["content/SHA256SUMS"], "shared_doc_paths": ["ontology/README.md"]})
+assert fields(oid("repository", "owner/repo"))["generated_paths"] == ["content/SHA256SUMS"]
+
+brief = fn("sql_wave_brief", {"wave": "rehearsal-3a"}, None)
+assert len(brief) == 1, brief
+b = brief[0]
+assert (b["intent_key"], b["number"], b["state"], b["lead_session"]) == ("rehearsal-v42", 3, "running", "rehearsal-lead"), b
+assert (b["units"], b["units_open"], b["units_merged"], b["open_questions"], b["decisions"], b["active_holds"]) == (1, 1, 0, 0, 1, 1), b
+assert fn("sql_wave_brief", {"wave": "absent"}, "dispatch") == []
+
+apply("block_wave", "w-block", {"wave": wave, "reason": "Waits for the hold."})
+lead_refused("block_wave", "w-block-again", {"wave": wave, "reason": "Again."}, "wave_not_live")
+apply("close_wave", "w-close", {"wave": wave, "reason": "Wave 3a ended."})
+lead_refused("close_wave", "w-close-again", {"wave": wave, "reason": "Again."}, "wave_done")
+lead_refused("take_wave", "w-take-done", {"wave": wave, "intent": intent_w, "session": "rehearsal-lead",
+                                          "lease_until": utc(NOW + 3600), "by": order}, "wave_done")
+w = fields(wave)
+assert w["state"] == "done" and w["lead_lease_until"] == w["ended_at"] and w["end_reason"] == "Wave 3a ended.", w
+result = fn("sql_wave_result", {"wave": "rehearsal-3a"}, None)
+assert [r["kind"] for r in result] == ["decision", "question", "question", "question", "unit", "wave"], result
+assert {r["key"] for r in result} == {"w-d1", "w-q-user", "w-q-lead", "w-q-gone", "w-u1", "rehearsal-3a"}, result
+assert next(r for r in result if r["kind"] == "wave")["state"] == "done", result
+
+# The additive properties: intent.priority by amend_intent_metadata, credit_pool pacing and floors by upsert_credit_pool.
+apply("amend_intent_metadata", "w-priority", {"intent": intent_w, "priority": 2})
+assert fields(intent_w)["priority"] == 2
+apply("upsert_credit_pool", "w-pool", {"credit_pool": oid("credit_pool", "rehearsal-v42"), "provider": "provider-v42",
+                                       "pool_kind": "rolling_5h", "priority": 9, "soft_used_pct": 70, "hard_used_pct": 90,
+                                       "reserve_floor_pct": 10, "budget_floor_usd_micros": 5000000}, role="watch")
+pool = fields(oid("credit_pool", "rehearsal-v42"))
+assert (pool["soft_used_pct"], pool["hard_used_pct"], pool["reserve_floor_pct"], pool["budget_floor_usd_micros"]) == (70, 90, 10, 5000000), pool
+
+print("v42 ont-sql rehearsal: ok")
 PY
