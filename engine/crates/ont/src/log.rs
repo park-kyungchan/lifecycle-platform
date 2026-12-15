@@ -5,6 +5,7 @@ use crate::store_types::ActionLogEntry;
 use crate::{Answer, Context, Failure, Refusal};
 use ont_core::Id;
 use ont_core::schema::{SchemaSet, valid_name};
+use ont_sql::{ActionLogQuery, DomainRead, RefusedActionsQuery};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -544,59 +545,41 @@ impl RefusedStream<'_> {
         if self.done || !self.buffer.is_empty() {
             return Ok(());
         }
-        let sql = format!(
-            "SELECT seq,action_type,domain,actor,submitted_at,parameters,basis,code,failed,request_id \
-             FROM action_log WHERE outcome='refused' AND seq {} ?1 ORDER BY seq DESC LIMIT ?2",
-            if self.inclusive { "<=" } else { "<" }
-        );
-        let limit = i64::try_from(want).unwrap_or(i64::MAX);
-        let connection = self.snapshot.connection();
-        let mut stmt = connection.prepare(&sql).map_err(sql_db)?;
-        let raw = stmt
-            .query_map(ont_sql::rusqlite::params![self.bound, limit], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, Option<String>>(7)?,
-                    r.get::<_, Option<String>>(8)?,
-                    r.get::<_, Option<String>>(9)?,
-                ))
-            })
-            .map_err(sql_db)?;
+        let query = RefusedActionsQuery {
+            before_seq: Some(self.bound),
+            inclusive: self.inclusive,
+            require_request_id: false,
+        };
+        let rows = self
+            .snapshot
+            .refused_actions_page(&query, want)
+            .map_err(crate::sql::sql_err)?;
         let failure = || Failure::Internal(crate::internal!("store_failure"));
-        let json = |text: &str| serde_json::from_str::<Value>(text).map_err(|_| failure());
-        for row in raw {
-            let (seq, action_type, domain, actor, at, parameters, basis, code, failed, request_id) =
-                row.map_err(sql_db)?;
-            let code = code.ok_or_else(failure)?;
-            let failed = failed.as_deref().map(json).transpose()?;
-            let basis = json(&basis)?;
-            let field = basis
+        for row in rows {
+            let code = row.code.ok_or_else(failure)?;
+            let field = row
+                .basis
                 .get("field")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let parameter = basis
+            let parameter = row
+                .basis
                 .get("parameter")
                 .and_then(Value::as_str)
                 .map(str::to_string);
             self.buffer.push_back((
-                seq,
+                row.seq,
                 RefusedEntry {
-                    action_type,
-                    domain,
-                    actor: json(&actor)?,
-                    submitted_at: u64::try_from(at).map_err(|_| failure())?,
-                    parameters: json(&parameters)?,
+                    action_type: row.action_type,
+                    domain: row.domain,
+                    actor: row.actor,
+                    submitted_at: row.submitted_at,
+                    parameters: row.parameters,
                     code,
-                    failed,
+                    failed: row.failed,
                     field,
                     parameter,
-                    request_id,
+                    request_id: row.request_id,
                 },
             ));
         }
@@ -729,100 +712,42 @@ struct Stream<'a> {
     done: bool,
 }
 
-fn sql_db(e: ont_sql::rusqlite::Error) -> Failure {
-    match e {
-        ont_sql::rusqlite::Error::SqliteFailure(f, _)
-            if f.code == ont_sql::rusqlite::ErrorCode::DatabaseBusy =>
-        {
-            Refusal::new("store_busy").into()
-        }
-        _ => Failure::Internal(crate::internal!("store_failure")),
-    }
-}
-
 impl Stream<'_> {
     /// Fill an empty buffer with up to `want` rows of the SQL selection (R18).
     fn fill(&mut self, additions: &LogAdditions, want: usize) -> Result<(), Failure> {
-        use ont_sql::rusqlite::types::Value as Sql;
         if self.done || !self.buffer.is_empty() {
             return Ok(());
         }
-        let mut sql = format!(
-            "SELECT seq,action_id,action_type,domain,schema_domain,schema_version,actor,submitted_at,parameters,basis,edits,outcome,functions \
-             FROM action_log WHERE outcome='applied' AND seq {} ?1",
-            if self.inclusive { "<=" } else { "<" }
-        );
-        let mut args = vec![Sql::Integer(self.bound)];
-        if let Some(action_id) = &additions.action_id {
-            args.push(Sql::Text(action_id.clone()));
-            sql.push_str(&format!(" AND action_id = ?{}", args.len()));
-        }
-        if let Some(id) = &additions.object {
-            args.push(Sql::Text(id.object_type.clone()));
-            args.push(Sql::Text(id.native_key.clone()));
-            sql.push_str(&format!(
-                " AND seq IN (SELECT e.action_seq FROM action_edits e JOIN history h ON h.sequence = e.history_sequence WHERE h.type = ?{} AND h.key = ?{})",
-                args.len() - 1,
-                args.len()
-            ));
-        }
-        args.push(Sql::Integer(i64::try_from(want).unwrap_or(i64::MAX)));
-        sql.push_str(&format!(" ORDER BY seq DESC LIMIT ?{}", args.len()));
-        let connection = self.snapshot.connection();
-        let mut stmt = connection.prepare(&sql).map_err(sql_db)?;
-        let raw = stmt
-            .query_map(ont_sql::rusqlite::params_from_iter(args), |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, i64>(7)?,
-                    r.get::<_, String>(8)?,
-                    r.get::<_, String>(9)?,
-                    r.get::<_, String>(10)?,
-                    r.get::<_, String>(11)?,
-                    r.get::<_, String>(12)?,
-                ))
-            })
-            .map_err(sql_db)?;
-        let failure = || Failure::Internal(crate::internal!("store_failure"));
-        let json = |text: &str| serde_json::from_str::<Value>(text).map_err(|_| failure());
-        for row in raw {
-            let (
-                seq,
-                action_id,
-                action_type,
-                domain,
-                schema_domain,
-                version,
-                actor,
-                at,
-                p,
-                b,
-                e,
-                o,
-                functions,
-            ) = row.map_err(sql_db)?;
+        let query = ActionLogQuery {
+            before_seq: Some(self.bound),
+            inclusive: self.inclusive,
+            action_id: additions.action_id.clone(),
+            object: additions
+                .object
+                .as_ref()
+                .map(|id| (id.object_type.clone(), id.native_key.clone())),
+        };
+        let rows = self
+            .snapshot
+            .action_log_page(&query, want)
+            .map_err(crate::sql::sql_err)?;
+        for row in rows {
             self.buffer.push_back((
-                seq,
+                row.seq,
                 ActionLogEntry {
-                    action_id,
-                    action_type,
-                    domain,
-                    schema_domain,
-                    schema_version: u64::try_from(version).map_err(|_| failure())?,
-                    actor: json(&actor)?,
-                    submitted_at: u64::try_from(at).map_err(|_| failure())?,
-                    parameters: json(&p)?,
-                    basis: json(&b)?,
-                    edits: json(&e)?,
-                    outcome: o,
+                    action_id: row.action_id,
+                    action_type: row.action_type,
+                    domain: row.domain,
+                    schema_domain: row.schema_domain,
+                    schema_version: row.schema_version,
+                    actor: row.actor,
+                    submitted_at: row.submitted_at,
+                    parameters: row.parameters,
+                    basis: row.basis,
+                    edits: row.edits,
+                    outcome: row.outcome,
                 },
-                json(&functions)?,
+                row.functions,
             ));
         }
         match self.buffer.back() {
@@ -962,72 +887,52 @@ fn read_refused_by_id(
     let failure = || Failure::Internal(crate::internal!("store_failure"));
     let mut page = Page::default();
     let mut found: Vec<(i64, &str, Vec<u8>)> = Vec::new();
-    let bound = i64::try_from(SCAN_LIMIT).unwrap_or(i64::MAX);
+    let query = RefusedActionsQuery {
+        before_seq: None,
+        inclusive: false,
+        require_request_id: true,
+    };
     for (domain, snapshot) in &snapshots {
-        let mut stmt = snapshot
-            .connection()
-            .prepare(
-                "SELECT seq,action_type,actor,submitted_at,parameters,basis,code,failed,request_id,schema_version \
-                 FROM action_log WHERE outcome='refused' AND request_id IS NOT NULL ORDER BY seq DESC LIMIT ?1",
-            )
-            .map_err(sql_db)?;
-        let raw = stmt
-            .query_map([bound], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, Option<String>>(6)?,
-                    r.get::<_, Option<String>>(7)?,
-                    r.get::<_, String>(8)?,
-                    r.get::<_, i64>(9)?,
-                ))
-            })
-            .map_err(sql_db)?;
-        let mut read = 0usize;
-        for row in raw {
-            let (seq, action_type, actor, at, parameters, basis, code, failed, request_id, version) =
-                row.map_err(sql_db)?;
-            read += 1;
-            let actor: Value = serde_json::from_str(&actor).map_err(|_| failure())?;
-            let Some(client) = actor.get("client").and_then(Value::as_str) else {
+        let rows = snapshot
+            .refused_actions_page(&query, SCAN_LIMIT)
+            .map_err(crate::sql::sql_err)?;
+        let read = rows.len();
+        for row in rows {
+            let Some(request_id) = row.request_id else {
                 continue;
             };
-            let agent = actor.get("agent").and_then(Value::as_str);
+            let Some(client) = row.actor.get("client").and_then(Value::as_str) else {
+                continue;
+            };
+            let agent = row.actor.get("agent").and_then(Value::as_str);
             if crate::action::request_action_id(client, agent, &request_id) != action_id {
                 continue;
             }
             // The row as the refusal line of `action.md` R93, plus `field` and
             // `parameter` kept in `action_log.basis` (`read-sql.md` R33).
             let mut line = Map::new();
-            line.insert("action_type".into(), json!(action_type));
-            line.insert("actor".into(), actor);
-            if let Some(code) = code {
+            line.insert("action_type".into(), json!(row.action_type));
+            line.insert("actor".into(), row.actor);
+            if let Some(code) = row.code {
                 line.insert("code".into(), json!(code));
             }
             line.insert("domain".into(), json!(domain));
-            if let Some(failed) = failed {
-                let failed: Value = serde_json::from_str(&failed).map_err(|_| failure())?;
+            if let Some(failed) = row.failed {
                 line.insert("failed".into(), failed);
             }
-            let basis: Value = serde_json::from_str(&basis).map_err(|_| failure())?;
-            if let Some(field) = basis.get("field").and_then(Value::as_str) {
+            if let Some(field) = row.basis.get("field").and_then(Value::as_str) {
                 line.insert("field".into(), json!(field));
             }
-            if let Some(parameter) = basis.get("parameter").and_then(Value::as_str) {
+            if let Some(parameter) = row.basis.get("parameter").and_then(Value::as_str) {
                 line.insert("parameter".into(), json!(parameter));
             }
             line.insert("outcome".into(), json!("refused"));
-            let parameters: Value = serde_json::from_str(&parameters).map_err(|_| failure())?;
-            line.insert("parameters".into(), parameters);
+            line.insert("parameters".into(), row.parameters);
             line.insert("request_id".into(), json!(request_id));
-            line.insert("schema_version".into(), json!(version));
-            line.insert("submitted_at".into(), json!(at));
+            line.insert("schema_version".into(), json!(row.schema_version));
+            line.insert("submitted_at".into(), json!(row.submitted_at));
             let bytes = serde_json::to_vec(&Value::Object(line)).map_err(|_| failure())?;
-            found.push((seq, domain, bytes));
+            found.push((row.seq, domain, bytes));
         }
         if read >= SCAN_LIMIT {
             page.scan_limited = true;
