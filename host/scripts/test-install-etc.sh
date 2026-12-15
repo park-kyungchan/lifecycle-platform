@@ -53,9 +53,32 @@ export FAKE_ONT_GETS=$scratch/gets.log
 export FAKE_ONT_MERGE_SEARCHES=$scratch/merge-searches.log
 : >"$FAKE_ONT_MERGE_SEARCHES"
 
+export FAKE_AP_GUARDS=$scratch/guards.log
+: >"$FAKE_AP_GUARDS"
+export FAKE_AP_GUARD_SCRIPT=$repo_root/../ci/check-policy-model-lists.py
 cat >"$scratch/bin/ap" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+# `ap policy guard`: the comparison of ci/check-policy-model-lists.py, the same rule without the store; with
+# --verify-store a key counts only when FAKE_AP_STORE_KEYS (words) names it, as the store would hold it.
+if [[ $# -ge 1 && $1 == policy && ${2:-} == guard ]]; then
+  shift 2
+  printf '%s\n' "$*" >>"$FAKE_AP_GUARDS"
+  words=()
+  verify=false
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --verify-store) verify=true; shift ;;
+      --store) shift 2 ;;
+      --request | --eval-run)
+        if [[ $verify == false || " ${FAKE_AP_STORE_KEYS:-} " == *" $2 "* ]]; then words+=("$1" "$2"); fi
+        shift 2
+        ;;
+      *) words+=("$1" "$2"); shift 2 ;;
+    esac
+  done
+  exec python3 -I -B "$FAKE_AP_GUARD_SCRIPT" "${words[@]}"
+fi
 if [[ $# -eq 3 && $1 == policy && $2 == check ]]; then
   if grep -q INVALID -- "$3"; then
     echo '{"error":{"code":"policy_invalid"}}' >&2
@@ -184,6 +207,10 @@ kind = q["object_type"]
 conds = q["where"]["all"]
 if kind == "review":
     assert sorted(c["eq"][0] for c in conds) == ["head", "kind", "status"], conds
+elif kind == "unit":
+    assert [c["eq"][0] for c in conds] == ["pull_request"], conds
+    with open(os.environ["FAKE_AP_GUARDS"], "a") as log:
+        log.write("search unit %s\n" % conds[0]["eq"][1])
 elif kind == "merge":
     assert sorted(c["eq"][0] for c in conds) == ["check_conclusion", "merged_commit", "outcome"], conds
     if os.environ.get("FAKE_ONT_MERGE_SEARCHES"):
@@ -210,7 +237,7 @@ chmod 0755 "$scratch/bin/ap" "$scratch/bin/cmp" "$scratch/bin/date" "$scratch/bi
 export PATH=$scratch/bin:$PATH
 
 # ---- the history of the scratch repository ------------------------------------------------------------------
-policy_text() { printf 'policy version %s\n' "$1"; }
+policy_text() { printf '{"version": %s}\n' "$1"; }
 sha_of() { sha256sum | cut -d' ' -f1; }
 declare -A M H # merge commit and head of merge n
 work=$scratch/work
@@ -869,6 +896,71 @@ inst install "${M[30]}"
 ok "conflict-resolved merge exits 2" rc_is 2
 ok "conflict-resolved merge is tree_differs" equals "$ERR" "tree_differs ${M[30]}"
 ok "conflict-resolved merge writes nothing" equals "$(sig)" "$before"
+
+# spec: specs/ap/policy.md#R28
+# ---- the guard of the model lists --------------------------------------------------------------------------------
+# A merged change of a guarded member of the policy installs only with a current owner request the store holds, cited
+# in a commit message or the unit's page, and for a qualification list with a stored eval run as well; a change of
+# another member installs as before, the guard called without the store.
+guard_pr() { # <n> <policy text> <commit message>
+  local n=$1 branch=feature-$1
+  git -C "$work" checkout -q -b "$branch" main
+  printf '%s\n' "$2" >"$work/host/etc/agent-platform/policy.json"
+  git -C "$work" add -A
+  git -C "$work" commit -q -m "$3"
+  H[$n]=$(git -C "$work" rev-parse HEAD)
+  git -C "$work" checkout -q main
+  git -C "$work" merge -q --no-ff -m "Merge pull request #$n from owner/$branch" "$branch"
+  M[$n]=$(git -C "$work" rev-parse HEAD)
+}
+narrow='{"version": 40, "models": {"allowed": ["opus"], "never": []}}'
+qualified='{"version": 41, "models": {"allowed": ["opus"], "never": []}, "ontology": {"qualified": [["claude", "opus"]]}}'
+guard_pr 40 "$narrow" "narrow the models"
+guard_pr 41 "$qualified" "qualify opus, owner request act-rq-00000000000000000000000000000041"
+guard_pr 42 '{"version": 42, "models": {"allowed": ["opus"], "never": []}, "ontology": {"qualified": [["claude", "opus"]]}, "quota": {"slice": "a.slice"}}' "a quota change"
+refresh
+for n in 40 41 42; do add_review "r$n" packet "${H[$n]}" closed accept "$repo" "$n"; done
+set_state "${M[30]}" 30
+: >"$FAKE_AP_GUARDS"
+before=$(sig)
+inst install "${M[40]}"
+ok "a changed models.allowed without a citation exits 2" rc_is 2
+ok "it is model_list_requires_owner_request" equals "$ERR" "model_list_requires_owner_request ${M[40]}"
+ok "and writes nothing" equals "$(sig)" "$before"
+ok "the guard compared the installed target with the staged file" grep -q -- "--base $target --head " "$FAKE_AP_GUARDS"
+ok "the unit of the merged pull request was searched" grep -qx "search unit 40" "$FAKE_AP_GUARDS"
+printf '{"object_type":"unit","key":"u40","pull_request":40,"repository":"%s","objective":"Narrow the models (owner request act-rq-00000000000000000000000000000040)."}\n' \
+  "$repo" >>"$FAKE_ONT_DB"
+before=$(sig)
+inst install "${M[40]}"
+ok "a cited request the store does not hold is refused" equals "$ERR" "model_list_requires_owner_request ${M[40]}"
+ok "a cited request the store does not hold writes nothing" equals "$(sig)" "$before"
+ok "the citation of the unit's page went to the guard with --verify-store" \
+  grep -q -- "--verify-store --request act-rq-00000000000000000000000000000040" "$FAKE_AP_GUARDS"
+FAKE_AP_STORE_KEYS=act-rq-00000000000000000000000000000040 FAKE_DATE=20261106T000040Z inst install "${M[40]}"
+ok "a cited request the store holds installs" rc_is 0
+ok "the narrowed models are installed" equals "$(<"$target")" "$narrow"
+FAKE_AP_STORE_KEYS=act-rq-00000000000000000000000000000041 inst install "${M[41]}"
+ok "a qualification list without an eval run is refused" equals "$ERR" "qualification_requires_eval_run ${M[41]}"
+ok "the request of the commit message was cited" \
+  grep -q -- "--request act-rq-00000000000000000000000000000041" "$FAKE_AP_GUARDS"
+printf '{"object_type":"unit","key":"u41","pull_request":41,"repository":"%s","notes":"eval_run act-evolve-41-1"}\n' \
+  "$repo" >>"$FAKE_ONT_DB"
+before=$(sig)
+FAKE_AP_STORE_KEYS=act-rq-00000000000000000000000000000041 inst install "${M[41]}"
+ok "an eval run the store does not hold is refused" equals "$ERR" "qualification_requires_eval_run ${M[41]}"
+ok "and writes nothing" equals "$(sig)" "$before"
+FAKE_AP_STORE_KEYS="act-rq-00000000000000000000000000000041 act-evolve-41-1" FAKE_DATE=20261106T000041Z inst install "${M[41]}"
+ok "a qualification list with its request and eval run installs" rc_is 0
+ok "the qualified list is installed" equals "$(<"$target")" "$qualified"
+: >"$FAKE_AP_GUARDS"
+FAKE_DATE=20261106T000042Z inst install "${M[42]}"
+ok "a change of another member installs without a citation" rc_is 0
+ok "the guard ran once, without the store" equals "$(wc -l <"$FAKE_AP_GUARDS")" 1
+ok "and with no citation" not grep -q -- "--verify-store" "$FAKE_AP_GUARDS"
+set_state "${M[30]}" 30
+FAKE_AP_GUARD_SCRIPT=/nonexistent/guard.py inst install "${M[40]}"
+ok "a guard that fails otherwise is guard_failed" equals "$ERR" "guard_failed ${M[40]}"
 
 if [[ $failures -ne 0 ]]; then
   printf 'test-install-etc: failed (%d of %d)\n' "$failures" "$checks" >&2

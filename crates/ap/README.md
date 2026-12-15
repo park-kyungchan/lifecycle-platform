@@ -12,7 +12,7 @@ The contract of each kept verb is its specification under `specs/ap/`; its secti
 | `intent` | `ap intent [--store <path>] [--text] < request.json` | `specs/ap/intent.md` |
 | `status` | `ap status [<key> [--requests] \| --term <word>]`, `--brief [<intent>] [--directory <path>]`, `--sql-brief`, `--wait <intent>` (units, findings and merges), `--indicators` | `specs/ap/status.md` |
 | `work` | `ap work [--store <path>]` | `specs/ap/work.md` |
-| `policy` | `ap policy check [<file>]` | `specs/ap/policy.md` R12 to R16 |
+| `policy` | `ap policy check [<file>]`, `ap policy guard --base <file> --head <file> [--request <key>]... [--eval-run <key>]... [--verify-store] [--store <path>]` | `specs/ap/policy.md` R12 to R16, R25, R26 |
 | `watch` | `ap watch [--read-settings \| --record-login --totp-file <path> [--replace]]` | `specs/ap/watch.md` |
 | `check` | `ap check <dir> [--timeout <seconds>] [--reason <text>] [-- <command> [<arg>...]]` | `specs/ap/check.md` |
 | `measure` | `ap measure sessions [--since <YYYY-MM-DD>]` | `specs/ap/measure.md` |
@@ -273,6 +273,8 @@ What a case record means, for the read-out (`evals/readout.py`) and any other re
 ## The policy check
 
 `ap policy check [<file>]`: `specs/ap/policy.md` R12 to R16. Its reader `writer` reads the member `writer` of the page writer (`specs/ap/unit-write.md` R2, including optional `small`/`large` complexity tiers); `client` reads `store_url` (`specs/ap/policy.md` R19, `specs/ap/client.md`); `routing` reads `routing` (`specs/ap/policy.md` R21); `quota_routing` reads optional `quota_routing` (`specs/ap/policy.md` R22) for zero-token quota-aware dynamic model and account selection across `ap unit write`, `ap unit run` and `ap unit review`.
+
+After `merge` come the readers `roles`, `ontology` and `scheduling` (`specs/ap/policy.md` R25): the optional members of the lead roles (`context_window`, `compact_at`, `denied_tools`, `limits`, `effort`, `models`), of the models qualified for a schema decision (`ontology.qualified`) and of the models a Lead starts on (`scheduling.lead_preference`, `claude` or `agy` only), each list of `[cli, model]` pairs held to `models.allowed` and `models.never`. `ap policy guard` (`specs/ap/policy.md` R26) compares the guarded model lists of two policy files (`models.allowed`, `models.never`, `routing.map`, `quota_routing.tiers`, `reviews.models`; and the qualification lists `ontology.qualified`, `roles.<role>.models`): a change needs an owner request (`--request act-rq-...`, with `--verify-store` a current, verified request of the owner's word in the store), and a change of a qualification list also an eval run (`--eval-run`), else `model_list_requires_owner_request` or `qualification_requires_eval_run`, exit 2. The same rule runs in `./check` (`ci/check-policy-model-lists.py --git`, R27), in `host/scripts/install-etc.sh` before a write (R28) and in `ap unit approve` (`specs/ap/unit-run.md` R60), which reads the citations from the unit's page.
 
 ## The API credit
 
