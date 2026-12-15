@@ -919,6 +919,254 @@ fn r3_a_stage_session_in_an_account_home_is_measured_on_its_records_run() {
     assert_eq!(made["session"], "s-home-2");
 }
 
+/// A transcript line of one `agy` model call, with members the pass must never keep.
+fn agy_line(at: &str, model: &str, [input, read, output]: [u64; 3]) -> Value {
+    json!({"step_index": 3, "type": "PLANNER_RESPONSE", "created_at": at, "model": model,
+        "input_tokens": input, "cache_read_tokens": read, "output_tokens": output,
+        "content": "SECRET-TEXT", "tool_calls": [{"name": "view_file", "input": {"path": "/secret/file"}}]})
+}
+/// The transcript of conversation `conversation` under the `agy` account `account` of the scratch directory.
+fn agy_transcript(account: &str, conversation: &str) -> String {
+    format!(
+        "agy/{account}/.gemini/antigravity-cli/brain/{conversation}/.system_generated/logs/transcript_full.jsonl"
+    )
+}
+/// A policy whose `agy` routes name the accounts `agy/a` and `agy/b` of the scratch directory, and other routes
+/// accounts that are not read for a Lead.
+fn agy_policy(bed: &Bed, f: &mut Fake) {
+    let (a, b) = (bed.dir.path("agy/a"), bed.dir.path("agy/b"));
+    let policy = json!({"accounts": {"agy": [&a], "agy/implementer": [&a, &b],
+        "codex": [bed.dir.path("codex/a")], "claude/opus": [bed.dir.path("accounts/claude-a")]}});
+    let path = bed.dir.at("policy.json");
+    std::fs::write(&path, policy.to_string()).unwrap();
+    f.policy = Some(path);
+}
+
+// spec: specs/ap/measure.md#R3
+// spec: specs/ap/measure.md#R5
+// spec: specs/ap/measure.md#R6
+#[test]
+fn r3_an_agy_lead_conversation_is_a_lead_run() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    agy_policy(&bed, &mut f);
+    f.put(
+        "intent",
+        "credit-pool-use",
+        json!({"lead_session": "conv-lead", "status": "confirmed"}),
+    );
+    f.put(
+        "intent",
+        "staged",
+        json!({"lead_session": "conv-staged", "status": "confirmed"}),
+    );
+    f.put(
+        "intent",
+        "broken",
+        json!({"lead_session": "conv-bad", "status": "confirmed"}),
+    );
+    let neon = "gemini-4-neon-high";
+    let lead = bed.file(
+        &agy_transcript("b", "conv-lead"),
+        &[
+            json!({"step_index": 0, "type": "USER_INPUT", "created_at": "2026-11-18T05:18:00Z", "content": "SECRET-TEXT"}),
+            agy_line("2026-11-18T05:18:59.250Z", neon, [1000, 4000, 100]),
+            agy_line("2026-11-18T06:00:00Z", "gemini-9-unpriced", [10, 0, 5]),
+            agy_line("2026-11-19T07:43:56Z", neon, [500, 6000, 200]),
+        ],
+        "2026-11-19T07:44:00Z",
+    );
+    // A conversation a stage record names is measured by its record, not as a Lead's.
+    let record = bed.dir.at("units/u-agy/1.implementer.md.run.json");
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    std::fs::write(
+        &record,
+        json!({"role": "implementer", "runtime": "agy", "model": neon, "session": "conv-staged",
+            "account": bed.dir.path("agy/a"), "cwd": bed.dir.path("elsewhere"),
+            "start": "2026-11-18T08:00:00Z", "end": "2026-11-18T08:30:00Z", "state": "ok", "turns": 1,
+            "tokens": {"input": 7, "output": 7, "cache_read": 7, "cache_creation": 0}})
+        .to_string(),
+    )
+    .unwrap();
+    bed.file(
+        &agy_transcript("a", "conv-staged"),
+        &[agy_line("2026-11-18T08:10:00Z", neon, [99, 99, 99])],
+        "2026-11-18T08:30:00Z",
+    );
+    // A transcript with a line that cannot be parsed is counted, never fatal; its calls still count.
+    let bad = bed.dir.at(&agy_transcript("a", "conv-bad"));
+    std::fs::create_dir_all(bad.parent().unwrap()).unwrap();
+    std::fs::write(
+        &bad,
+        format!(
+            "not json\n{}\n",
+            agy_line("2026-11-18T09:00:00Z", neon, [1, 0, 1])
+        ),
+    )
+    .unwrap();
+    touch(&bad, "2026-11-18T09:00:01Z");
+
+    let line = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(line["files"]["agy_read"], 2, "{line}");
+    assert_eq!(line["files"]["agy_unreadable"], 1, "{line}");
+    assert_eq!(line["files"]["unreadable_lines"], 1, "{line}");
+    assert_eq!(line["failed"], json!({}));
+    let run = f.run_of("session", "conv-lead");
+    for (field, want) in [
+        ("runtime", json!("agy")),
+        ("role", json!("lead")),
+        ("state", json!("session")),
+        ("intent", oid("intent", "credit-pool-use")),
+        ("account", json!("b")),
+        ("uses", oid("account", "b")),
+        ("host", oid("host", "local")),
+        ("model", json!(neon)),
+        ("started_at", json!("2026-11-18T05:18:59Z")),
+        ("ended_at", json!("2026-11-19T07:43:56Z")),
+        ("input_tokens", json!(1510)),
+        ("cache_read_tokens", json!(10_000)),
+        ("output_tokens", json!(305)),
+        ("cache_write_tokens", json!(0)),
+    ] {
+        assert_eq!(run[field], want, "{field}: {run}");
+    }
+    assert!(run.get("record").is_none(), "{run}");
+    assert_eq!(
+        days(&run),
+        [("2026-11-18".to_owned(), 2), ("2026-11-19".to_owned(), 1)]
+    );
+    // List price by the rows of `evals/prices.tsv`; a model without a row prices 0.
+    assert_eq!(
+        day(&run, "2026-11-18")["usd_micros"],
+        1000 * 5 / 2 + 4000 / 4 + 100 * 15
+    );
+    assert_eq!(
+        day(&run, "2026-11-19")["usd_micros"],
+        500 * 5 / 2 + 6000 / 4 + 200 * 15
+    );
+    let base = &hex("agy:conv-lead:")[..32];
+    assert!(
+        f.applies()
+            .contains(&("record_session".to_owned(), format!("measure-{base}"))),
+        "{:?}",
+        f.applies()
+    );
+    let staged: Vec<_> = (f.runs().into_iter())
+        .filter(|(_, r)| r["session"] == "conv-staged")
+        .collect();
+    assert_eq!(staged.len(), 1, "{staged:?}");
+    assert_eq!(staged[0].1["role"], "implementer");
+    assert_eq!(staged[0].1["input_tokens"], 7);
+    assert_eq!(f.run_of("session", "conv-bad")["role"], "lead");
+    let sent =
+        serde_json::to_string(&(f.calls.iter().map(|(_, b)| b).collect::<Vec<_>>())).unwrap();
+    assert!(
+        !sent.contains("SECRET-TEXT") && !sent.contains("/secret/"),
+        "{sent}"
+    );
+
+    // A pass that finds nothing new applies nothing new.
+    let again = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(
+        (
+            &again["runs"]["recorded"],
+            &again["runs"]["extended"],
+            &again["runs"]["measured"]
+        ),
+        (&json!(0), &json!(0), &json!(0)),
+        "{again}"
+    );
+
+    // A conversation that grew extends its run, as a Claude session's does.
+    let mut text = std::fs::read_to_string(&lead).unwrap();
+    text += &format!("{}\n", agy_line("2026-11-19T09:00:00Z", neon, [100, 0, 10]));
+    std::fs::write(&lead, text).unwrap();
+    touch(&lead, "2026-11-19T09:00:01Z");
+    let grew = bed.pass(&mut f, "2026-11-19");
+    assert_eq!(
+        (&grew["runs"]["extended"], &grew["runs"]["measured"]),
+        (&json!(1), &json!(1)),
+        "{grew}"
+    );
+    let after = f.run_of("session", "conv-lead");
+    assert_eq!(after["ended_at"], "2026-11-19T09:00:00Z");
+    assert_eq!(after["input_tokens"], 1610);
+    assert_eq!(after["output_tokens"], 315);
+    assert_eq!(after["started_at"], run["started_at"]);
+    assert_eq!(
+        days(&after),
+        [("2026-11-18".to_owned(), 2), ("2026-11-19".to_owned(), 2)]
+    );
+    assert!(
+        f.applies()
+            .iter()
+            .any(|(a, r)| a == "extend_session" && r.starts_with(&format!("measure-{base}-x-")))
+    );
+}
+
+// spec: specs/ap/measure.md#R3
+#[test]
+fn r3_an_agy_conversation_that_is_no_lead_is_not_read() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    agy_policy(&bed, &mut f);
+    f.put(
+        "intent",
+        "by-claude",
+        json!({"lead_session": "s-claude", "status": "confirmed"}),
+    );
+    f.put(
+        "intent",
+        "absent",
+        json!({"lead_session": "conv-absent", "status": "confirmed"}),
+    );
+    f.put(
+        "intent",
+        "old",
+        json!({"lead_session": "conv-old", "status": "confirmed"}),
+    );
+    let neon = "gemini-4-neon-high";
+    // A conversation that is no Lead's, and one whose transcript would be counted unreadable if it were opened.
+    bed.file(
+        &agy_transcript("a", "conv-other"),
+        &[agy_line("2026-11-18T10:00:00Z", neon, [5, 5, 5])],
+        "2026-11-18T10:00:01Z",
+    );
+    let junk = bed.dir.at(&agy_transcript("b", "conv-junk"));
+    std::fs::create_dir_all(junk.parent().unwrap()).unwrap();
+    std::fs::write(&junk, "not json\n").unwrap();
+    // A Lead's transcript under an account of a route that is not `agy`, and one modified before `--since`.
+    let codex = bed
+        .dir
+        .at(&agy_transcript("a", "s-claude").replacen("agy/", "codex/", 1));
+    std::fs::create_dir_all(codex.parent().unwrap()).unwrap();
+    std::fs::write(&codex, "not json\n").unwrap();
+    bed.file(
+        &agy_transcript("a", "conv-old"),
+        &[agy_line("2026-11-10T10:00:00Z", neon, [5, 5, 5])],
+        "2026-11-10T10:00:01Z",
+    );
+    bed.file(
+        "accounts/claude-a/projects/p/s-claude.jsonl",
+        &[msg(
+            "s-claude",
+            "2026-11-18T10:00:00Z",
+            &bed.dir.path("platforms/lifecycle-platform"),
+            "c1",
+        )],
+        "2026-11-18T10:00:01Z",
+    );
+    let line = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(line["files"]["agy_read"], 0, "{line}");
+    assert_eq!(line["files"]["agy_unreadable"], 0, "{line}");
+    assert_eq!(line["files"]["unreadable_lines"], 0, "{line}");
+    let runs = f.runs();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let claude = f.run_of("session", "s-claude");
+    assert_eq!(claude["runtime"], "claude");
+    assert_eq!(claude["intent"], oid("intent", "by-claude"));
+}
+
 // spec: specs/ap/measure.md#R4
 #[test]
 fn r4_a_fork_repeats_messages_and_a_later_pass_counts_no_day_twice() {

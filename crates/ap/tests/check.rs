@@ -3051,6 +3051,7 @@ fn r27_an_owed_closing_of_another_form_is_no_door() {
 // spec: specs/ap/check.md#R11
 // spec: specs/ap/check.md#R15
 // spec: specs/ap/check.md#R16
+// spec: specs/ap/check.md#R35
 #[test]
 fn r4_cloud_fallback_runs_every_call_on_cloud_before_this_host() {
     fn starts(w: &World) -> usize {
@@ -3137,6 +3138,22 @@ exit 2
         cloud = w.s("cloud"),
     );
     write(&w.p("bin/gcloud"), &gcloud, 0o755);
+    // A fake local store: the pool `gcp-gdp-monthly` from `cloud/pool.json` when it exists, every
+    // other `ont get` `unavailable` (R35: a row that cannot be read leaves the placement as it was).
+    let ont = format!(
+        r#"#!/bin/sh
+body=$(cat)
+echo "$1" >> "{cloud}/ont-calls"
+case $body in
+*'"native_key":"gcp-gdp-monthly"'*)
+  if [ -e "{cloud}/pool.json" ]; then cat "{cloud}/pool.json"; exit 0; fi ;;
+esac
+echo '{{"status":"refused","code":"unavailable"}}'
+exit 2
+"#,
+        cloud = w.s("cloud"),
+    );
+    write(&w.p("bin/ont"), &ont, 0o755);
     w.policy(&format!(
         r#"{{
   "hosts": {{
@@ -3237,4 +3254,45 @@ exit 2
     assert_eq!(lost_rec["host"], "local", "{lost_rec}");
     assert_eq!(lost_rec["reason"], "cloud_lost", "{lost_rec}");
     assert_eq!(lost_rec["pc_cpus"], 12, "{lost_rec}");
+    fs::remove_file(w.p("cloud/lose")).unwrap();
+
+    // 5. A floor on a GCP pool that its remaining value (7,500 KRW = 5 USD) does not exceed: the
+    // cloud host is not woken nor asked, the call runs here and says which pool and floor (R35).
+    let pool = serde_json::json!({"status": "ok", "result": {"objects": [{
+        "id": {"object_type": "credit_pool", "namespace": {"instance": "vps://palantirkc", "account": "root"}, "native_key": "gcp-gdp-monthly"},
+        "head": "r1",
+        "observations": [{"revision": "r1", "fields": {
+            "remaining_units": {"kind": "value", "value": "KRW-7500 of 300000"},
+            "budget_floor_usd_micros": {"kind": "value", "value": 5_000_000}
+        }}]
+    }]}});
+    write(&w.p("cloud/pool.json"), &pool.to_string(), 0o644);
+    let gcalls_before = fs::read_to_string(w.p("cloud/gcloud-calls"))
+        .unwrap()
+        .lines()
+        .count();
+    let out = w.ap(&[&d, "--", "sh", "-c", "echo held-by-floor"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        lines(&out.stderr)[0],
+        "check: on this host (budget_floor gcp-gdp-monthly 5)"
+    );
+    assert!(
+        lines(&out.stdout).iter().any(|l| l == "held-by-floor"),
+        "{out:?}"
+    );
+    let gcalls_after = fs::read_to_string(w.p("cloud/gcloud-calls"))
+        .unwrap()
+        .lines()
+        .count();
+    assert_eq!(gcalls_after, gcalls_before);
+    let rec = w.records().last().unwrap().clone();
+    assert_eq!(rec["host"], "local", "{rec}");
+    assert_eq!(rec["reason"], "budget_floor gcp-gdp-monthly 5", "{rec}");
+    assert!(
+        fs::read_to_string(w.p("cloud/ont-calls"))
+            .unwrap()
+            .lines()
+            .all(|l| l == "get")
+    );
 }

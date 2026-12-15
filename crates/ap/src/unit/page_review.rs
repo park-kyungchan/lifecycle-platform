@@ -34,7 +34,7 @@ const EARLIER: &str =
     "## Earlier reports (claims of earlier reviewers; check them, do not trust them)";
 const CYCLE: &str = "These units depend on each other in a cycle:";
 const MEMBERS: &str =
-    "request_id agent session unit intent task reviewer resume earlier timeout_seconds again";
+    "request_id agent session unit intent task reviewer resume earlier timeout_seconds again wave";
 const REVIEWER: [&str; 8] = [
     "runtime",
     "model",
@@ -301,6 +301,10 @@ fn call(
         (None, Some(i)) => (false, key(i, "intent")?),
         _ => return Err(bad("intent")),
     };
+    // A wave scopes a look at a plan only (R26).
+    if page && r.get("wave").is_some() {
+        return Err(bad("wave"));
+    }
     let mut new = None;
     if let Some(which) = ending {
         key(&r[which], which)?;
@@ -345,6 +349,8 @@ struct New<'a> {
     history: History<'a>,
     /// Why the caller looks again at a digest that has a closed review (R33): one line of 1 to 600 bytes.
     again: Option<&'a str>,
+    /// The wave of the intent whose design record, or its section, a look at a plan reads (R26).
+    wave: Option<&'a str>,
 }
 fn request(r: &Value) -> Result<New<'_>, Failure> {
     let task = r.get("task").map(|t| sized(t, "task", 512)).transpose()?;
@@ -381,6 +387,7 @@ fn request(r: &Value) -> Result<New<'_>, Failure> {
     if again.is_some_and(|a| a.contains(['\n', '\r'])) {
         return Err(bad("again"));
     }
+    let wave = r.get("wave").map(|v| key(v, "wave")).transpose()?;
     let timeout = match r.get("timeout_seconds") {
         None => TIMEOUT,
         Some(v) => v
@@ -396,6 +403,7 @@ fn request(r: &Value) -> Result<New<'_>, Failure> {
         timeout,
         history: History::Request,
         again,
+        wave,
     })
 }
 /// The accounts of the first key present among `<runtime>/reviewer`, `<runtime>/<model>` and
@@ -1083,14 +1091,21 @@ fn look_at(
     let mut copy_repo = repository.clone();
     let mut read_only = vec![];
     let mut blocks = vec![];
-    // The design record the intent names, read once before the text is built (R26).
-    let design = match text_of(&subject, "design").filter(|_| !look.page) {
-        Some(path) => {
+    // The design record the intent names, or the one of the wave the request names, read once before the text is
+    // built (R26).
+    let design = match (new.wave, text_of(&subject, "design")) {
+        _ if look.page => None,
+        (Some(wave), _) => Some(wave_design(s, look, wave)?),
+        (None, Some(path)) => {
             let record = object::design_record_in(s, &path);
             let record = record.map_err(|why| fail("design_unreadable", "intent", json!(why)))?;
-            Some((path, record))
+            Some(Design {
+                path,
+                wave: None,
+                record,
+            })
         }
-        None => None,
+        (None, None) => None,
     };
     let (mut text, head, copy) = if look.page {
         let clone = repository.as_deref().map(|r| clone_of(s, r)).transpose()?;
@@ -1105,8 +1120,7 @@ fn look_at(
             clone.zip(commit),
         )
     } else {
-        let at = design.as_ref().map(|(p, r)| (p.as_str(), r.as_str()));
-        let planned = plan(s, look.store, look.key, &subject, at, resumed.is_none())?;
+        let planned = plan(s, look.store, look.key, &subject, design.as_ref(), resumed.is_none())?;
         (read_only, blocks) = (planned.clones, planned.blocks);
         if let Some((repo, clone, commit)) = planned.single_copy {
             copy_repo = Some(repo);
@@ -1356,10 +1370,53 @@ fn look_at(
         trace,
     )?;
     if !look.page && ending.verdict == "accept" {
-        let record = design.as_ref().map(|(_, r)| digest(r.as_bytes()));
+        // The intent's mark is of its own record: a look scoped to a wave marks no design (R25, R26).
+        let record = design
+            .as_ref()
+            .filter(|d| d.wave.is_none())
+            .map(|d| digest(d.record.as_bytes()));
         a.0["marks"] = marks(s, look, &review, &blocks, record);
     }
     Ok(a)
+}
+/// The design record a look at a plan reads (R26): its path, the wave and the heading of its section when the
+/// request names a wave, and the bytes read.
+struct Design {
+    path: String,
+    wave: Option<(String, String)>,
+    record: String,
+}
+/// The design record of the wave `key` of the intent looked at (R26): one `ont get` of the wave, which must exist
+/// and serve the intent (else `unknown_wave`); its `design_path` read as `specs/ap/unit.md` R53 reads it, and of it
+/// the section under `design_heading`, at most 60,000 bytes; else `design_unreadable` (field `wave`).
+fn wave_design(s: &mut impl System, look: &Look, key: &str) -> Result<Design, Failure> {
+    let unknown = || fail("unknown_wave", "wave", json!(key));
+    let wave = at(store::get_of::<objects::Wave>(s, look.store, key), "wave")?;
+    let wave = wave.filter(|w| w["intent"]["native_key"] == look.key);
+    let wave = wave.ok_or_else(unknown)?;
+    let named = |m: &str| {
+        wave[m]
+            .as_str()
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+    };
+    let unreadable = |why: &str| fail("design_unreadable", "wave", json!(why));
+    let path = named("design_path").ok_or_else(|| unreadable("absent"))?;
+    let heading = named("design_heading").ok_or_else(|| unreadable("no_section"))?;
+    let (text, capped) = object::design_prefix_in(s, &path).map_err(unreadable)?;
+    let range = object::design_section(&text, &heading);
+    let range = range.ok_or_else(|| unreadable("no_section"))?;
+    // A section that runs to the end of a record cut at its bound may go on after the cut.
+    let cut = capped && range.end == text.len();
+    if cut || range.len() as u64 > object::DESIGN_BYTES {
+        return Err(unreadable("too_large"));
+    }
+    let record = text.get(range).unwrap_or_default().to_owned();
+    Ok(Design {
+        path,
+        wave: Some((key.to_owned(), heading)),
+        record,
+    })
 }
 /// The marks of an accepted plan (R25): `mark_plan_reviewed` of every unit of the plan part with the digest of
 /// the block the text held, then `mark_design_reviewed` with the digest of the design record read. A mark
@@ -1863,7 +1920,7 @@ fn plan(
     store: Option<&str>,
     key: &str,
     intent: &Value,
-    design: Option<(&str, &str)>,
+    design: Option<&Design>,
     fresh: bool,
 ) -> Result<Planned, Failure> {
     let eq = |k: &str, v: Value| json!({"eq": [k, v]});
@@ -1927,8 +1984,12 @@ fn plan(
         );
         part.push_str(&ended_line(&line));
     }
-    if let Some((path, record)) = design {
-        part.push_str(&format!("\n## Design record\n\nPath: {path}\n-----\n"));
+    if let Some(Design { path, wave, record }) = design {
+        part.push_str(&format!("\n## Design record\n\nPath: {path}\n"));
+        if let Some((key, heading)) = wave {
+            part.push_str(&format!("Wave: {key}\nSection: {heading}\n"));
+        }
+        part.push_str("-----\n");
         part.push_str(record);
         if !record.ends_with('\n') {
             part.push('\n');
