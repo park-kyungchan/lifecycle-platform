@@ -1120,7 +1120,14 @@ fn look_at(
             clone.zip(commit),
         )
     } else {
-        let planned = plan(s, look.store, look.key, &subject, design.as_ref(), resumed.is_none())?;
+        let planned = plan(
+            s,
+            look.store,
+            look.key,
+            &subject,
+            design.as_ref(),
+            resumed.is_none(),
+        )?;
         (read_only, blocks) = (planned.clones, planned.blocks);
         if let Some((repo, clone, commit)) = planned.single_copy {
             copy_repo = Some(repo);
