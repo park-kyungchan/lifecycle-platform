@@ -9,6 +9,7 @@ use super::page_review::{self, key_ok, stage_unit, unit_ended};
 use super::render::{self, Role};
 use super::scan;
 use crate::host::{Answer, Failure, Host, System, args, digest, error, fail, new_session_id};
+use crate::policy;
 use crate::review::{self, DIFF_OPTIONS, GIT_SAFE};
 use crate::status::quota::{self, Avoid, SelectedRoute, select_judged_route};
 use crate::store::work::{self, Action, Id, ObjectType, actions, objects, properties, values};
@@ -2951,6 +2952,19 @@ impl Run {
         let set: Vec<String> = set.filter_map(|p| p.as_str().map(str::to_owned)).collect();
         let by_policy = (self.approval.as_ref())
             .map(|a| review::outside(&a.guarded, &paths).len() != paths.len());
+        // R60: a head that changes a guarded model list of the policy's source is guarded; a failed
+        // read counts as a change.
+        let by_policy = match by_policy {
+            Some(false) if paths.contains(&policy::POLICY_SOURCE) => {
+                let (b, h) = (policy_at(s, wt, base), policy_at(s, wt, head));
+                let changed = match (b, h) {
+                    (Ok(b), Ok(h)) => !policy::changes(&b, &h).is_empty(),
+                    _ => true,
+                };
+                Some(changed)
+            }
+            other => other,
+        };
         let outside = review::outside(&set, &paths);
         if !outside.is_empty() {
             let shown: Vec<&&str> = outside.iter().take(10).collect();
@@ -4899,6 +4913,80 @@ impl Run {
     }
 }
 
+/// The policy's source at `commit` in the repository `dir` (R60): an absent file, or one that is not
+/// one JSON object, reads as holding no member.
+fn policy_at(s: &mut impl System, dir: &str, commit: &str) -> Result<Value, Failure> {
+    let path = policy::POLICY_SOURCE;
+    let listed = review::git(s, dir, &["ls-tree", commit, "--", path])?;
+    if listed.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    let text = review::git(s, dir, &["show", &format!("{commit}:{path}")])?;
+    let v = serde_json::from_str::<Value>(&text).ok();
+    Ok(v.filter(Value::is_object).unwrap_or_else(|| json!({})))
+}
+/// The members of a unit's page whose text may cite an owner request or an eval run (R60).
+const PAGE_TEXT: [&str; 8] = [
+    "objective",
+    "interface",
+    "invariants",
+    "not_built",
+    "notes",
+    "use",
+    "report",
+    "verifier_questions",
+];
+/// R60: when the diff from the merge base of `refs/remotes/origin/main` and `head` to `head` changes
+/// a guarded model list of the policy's source, the unit's page cites a current, verified owner
+/// request in the store (and a stored eval run for a qualification list), else the guard's refusal:
+/// `model_list_requires_owner_request` or `qualification_requires_eval_run`, and `policy_diff_unread`
+/// for a failed read of the clone.
+fn model_lists_cited(
+    s: &mut impl System,
+    store: Option<&str>,
+    u: &Value,
+    head: &str,
+) -> Result<(), Failure> {
+    let Some(repository) = u["repository"].as_str() else {
+        return Ok(());
+    };
+    let Ok(clone) = clone_of(s, repository) else {
+        return Ok(());
+    };
+    let unread = |_| error("policy_diff_unread", "head");
+    let main = "refs/remotes/origin/main";
+    let base = review::git(s, &clone, &["merge-base", main, head]).map_err(unread)?;
+    let base = base.trim().to_owned();
+    let path = policy::POLICY_SOURCE;
+    let words = [
+        "diff",
+        "--no-renames",
+        "--name-only",
+        "-z",
+        &base,
+        head,
+        "--",
+        path,
+    ];
+    let names = review::git(s, &clone, &words).map_err(unread)?;
+    if !names.split('\0').any(|n| n == path) {
+        return Ok(());
+    }
+    let before = policy_at(s, &clone, &base).map_err(unread)?;
+    let after = policy_at(s, &clone, head).map_err(unread)?;
+    let mut text = String::new();
+    for member in PAGE_TEXT {
+        if let Some(v) = u[member].as_str() {
+            text.push_str(v);
+            text.push('\n');
+        }
+    }
+    if let Some(origin) = u["origin"]["native_key"].as_str() {
+        text.push_str(origin);
+    }
+    let cited = policy::citations(&text);
+    policy::guard(s, store, &before, &after, &cited, true).map(drop)
+}
 /// The arguments after `approve` or `reject`: none, or `--store <absolute path>` (R33).
 fn store_argument(argv: &[OsString]) -> Result<Option<String>, Failure> {
     let words: Option<Vec<&str>> = argv.iter().map(|a| a.to_str()).collect();
@@ -5041,6 +5129,10 @@ fn decide_as(
             Some(full) if hex40(full) && full.starts_with(head) => full.to_owned(),
             _ => format!("{head:0<40}"),
         };
+        // R60: the guard of the policy's model lists, on the head the unit holds.
+        if u["state"] == "accepted" && u["head"].as_str() == Some(head.as_str()) {
+            model_lists_cited(s, store, &u, &head)?;
+        }
         let action = actions::ApproveUnit {
             head: values::CommitOrDigest(head),
             reason: reason.to_owned(),

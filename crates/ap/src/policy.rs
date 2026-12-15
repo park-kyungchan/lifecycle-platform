@@ -1,6 +1,8 @@
 //! `ap policy check`: the host's policy file run through every reader `ap` has of it, without an
-//! effect (`specs/ap/policy.md` R12 to R16).
+//! effect (`specs/ap/policy.md` R12 to R16, R25); `ap policy guard`: a change of a guarded model list
+//! held to an owner request and, for a qualification list, an eval run (R26).
 use crate::host::{Answer, Failure, Host, System, error, fail};
+use crate::store::{self, work::objects};
 use crate::unit::{drive, object, page_review, page_write, routing};
 use crate::{run, work};
 use serde_json::{Value, json};
@@ -12,7 +14,7 @@ use std::{
 };
 
 /// The readers, in the order the check runs them (R12).
-const READERS: [&str; 13] = [
+const READERS: [&str; 16] = [
     "models",
     "quota",
     "units",
@@ -26,6 +28,9 @@ const READERS: [&str; 13] = [
     "quota_routing",
     "measure",
     "merge",
+    "roles",
+    "ontology",
+    "scheduling",
 ];
 
 /// The most entries of `repositories.<name>.generated` and of `repositories.<name>.shared_docs` (R24).
@@ -180,6 +185,467 @@ pub fn merge(policy: &Value) -> Result<MergePolicy, Failure> {
     Ok(MergePolicy { check_minutes })
 }
 
+/// The lead roles `roles` may name (R25).
+const ROLE_NAMES: [&str; 3] = ["program_lead", "execution_lead", "exception_lead"];
+/// The members of one entry of `roles` (R25).
+const ROLE_MEMBERS: [&str; 6] = [
+    "context_window",
+    "compact_at",
+    "denied_tools",
+    "limits",
+    "effort",
+    "models",
+];
+/// The CLIs of a list of pairs of `roles.<role>.models` and `ontology.qualified` (R25).
+const PAIR_CLIS: [&str; 3] = ["claude", "agy", "codex"];
+/// The CLIs of `scheduling.lead_preference`: `codex` is refused until a later change lifts it (R25).
+const LEAD_CLIS: [&str; 2] = ["claude", "agy"];
+/// The most pairs of a list of pairs (R25).
+const PAIRS_MOST: usize = 20;
+/// The most entries of `roles.<role>.denied_tools` (R25).
+const DENIED_MOST: usize = 64;
+
+/// A `[cli, model]` pair of a list of pairs (R25).
+pub type Pair = (String, String);
+
+/// One entry of the member `roles` (R25).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RolePolicy {
+    pub context_window: u64,
+    pub compact_at: f64,
+    pub denied_tools: Vec<String>,
+    pub limits: Option<String>,
+    pub effort: Option<String>,
+    pub models: Vec<Pair>,
+}
+
+fn invalid(detail: String) -> Failure {
+    fail("policy_invalid", "policy", json!(detail))
+}
+
+/// The list of pairs `v` at the member `at`, each `<cli>` one of `clis` (R25).
+fn pairs(policy: &Value, at: &str, v: &Value, clis: &[&str]) -> Result<Vec<Pair>, Failure> {
+    let list = v
+        .as_array()
+        .filter(|l| !l.is_empty() && l.len() <= PAIRS_MOST);
+    let list =
+        list.ok_or_else(|| invalid(format!("{at} is not a list of 1 to 20 [cli, model] pairs")))?;
+    let allowed = policy["models"]["allowed"].as_array();
+    let never = policy["models"]["never"].as_array();
+    let mut out: Vec<Pair> = vec![];
+    for (i, p) in list.iter().enumerate() {
+        let pair = p
+            .as_array()
+            .filter(|p| p.len() == 2)
+            .and_then(|p| Some((p[0].as_str()?, p[1].as_str()?)));
+        let Some((cli, model)) = pair else {
+            return Err(invalid(format!(
+                "{at}.{i} is not a [cli, model] pair of two strings"
+            )));
+        };
+        if !clis.contains(&cli) {
+            let names = clis.join(", ");
+            return Err(invalid(format!(
+                "{at}.{i} names a cli that is not one of {names}"
+            )));
+        }
+        if !allowed.is_some_and(|a| a.iter().any(|m| m == model)) {
+            return Err(invalid(format!(
+                "{at}.{i} names a model that is not in models.allowed"
+            )));
+        }
+        let mut patterns = never.into_iter().flatten().filter_map(Value::as_str);
+        if patterns.any(|pattern| run::glob(pattern, model)) {
+            return Err(invalid(format!(
+                "{at}.{i} names a model that matches models.never"
+            )));
+        }
+        if out.iter().any(|(c, m)| c == cli && m == model) {
+            return Err(invalid(format!("{at}.{i} names a pair given twice")));
+        }
+        out.push((cli.to_owned(), model.to_owned()));
+    }
+    Ok(out)
+}
+
+/// The object of the member `name`, with only the members `members` (R25); none when absent.
+fn member_object<'a>(
+    policy: &'a Value,
+    name: &str,
+    members: &[&str],
+) -> Result<Option<&'a serde_json::Map<String, Value>>, Failure> {
+    let Some(m) = policy.get(name) else {
+        return Ok(None);
+    };
+    let m = m
+        .as_object()
+        .ok_or_else(|| invalid(format!("{name} is not an object")))?;
+    if let Some(k) = m.keys().find(|k| !members.contains(&k.as_str())) {
+        return Err(invalid(format!("{name}.{k} is not a member of {name}")));
+    }
+    Ok(Some(m))
+}
+
+/// The optional top-level member `roles` (R25): each lead role's entry, in the order of the keys.
+pub fn roles(policy: &Value) -> Result<Vec<(String, RolePolicy)>, Failure> {
+    let Some(all) = member_object(policy, "roles", &ROLE_NAMES)? else {
+        return Ok(vec![]);
+    };
+    let mut out = vec![];
+    for (name, v) in all {
+        let at = format!("roles.{name}");
+        let o = v
+            .as_object()
+            .ok_or_else(|| invalid(format!("{at} is not an object")))?;
+        if let Some(k) = o.keys().find(|k| !ROLE_MEMBERS.contains(&k.as_str())) {
+            return Err(invalid(format!("{at}.{k} is not a member of a role")));
+        }
+        let context_window = o.get("context_window").and_then(Value::as_u64);
+        let context_window = context_window
+            .filter(|n| (50_000..=2_000_000).contains(n))
+            .ok_or_else(|| {
+                invalid(format!(
+                    "{at}.context_window is not an integer from 50000 to 2000000"
+                ))
+            })?;
+        let compact_at = o.get("compact_at").and_then(Value::as_f64);
+        let compact_at = compact_at
+            .filter(|f| f.is_finite() && (0.5..=0.98).contains(f))
+            .ok_or_else(|| invalid(format!("{at}.compact_at is not a number from 0.5 to 0.98")))?;
+        let denied_tools = match o.get("denied_tools") {
+            None => vec![],
+            Some(d) => {
+                let list = d.as_array().filter(|l| {
+                    l.len() <= DENIED_MOST
+                        && l.iter().all(|w| w.as_str().is_some_and(|w| !w.is_empty()))
+                });
+                let list = list.ok_or_else(|| {
+                    invalid(format!(
+                        "{at}.denied_tools is not a list of at most 64 non-empty strings"
+                    ))
+                })?;
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            }
+        };
+        let limits = match o.get("limits") {
+            None => None,
+            Some(l) => Some(
+                l.as_str()
+                    .filter(|l| !l.is_empty() && l.len() <= 200 && !l.contains(".."))
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "{at}.limits is not a non-empty string of at most 200 bytes without .."
+                        ))
+                    })?,
+            ),
+        };
+        let effort = match o.get("effort") {
+            None => None,
+            Some(e) => Some(
+                e.as_str()
+                    .filter(|e| matches!(*e, "low" | "medium" | "high"))
+                    .map(str::to_owned)
+                    .ok_or_else(|| invalid(format!("{at}.effort is not low, medium or high")))?,
+            ),
+        };
+        let models = match o.get("models") {
+            None => vec![],
+            Some(m) => pairs(policy, &format!("{at}.models"), m, &PAIR_CLIS)?,
+        };
+        let role = RolePolicy {
+            context_window,
+            compact_at,
+            denied_tools,
+            limits,
+            effort,
+            models,
+        };
+        out.push((name.clone(), role));
+    }
+    Ok(out)
+}
+
+/// The optional top-level member `ontology` (R25): its `qualified` pairs, none when absent.
+pub fn ontology(policy: &Value) -> Result<Option<Vec<Pair>>, Failure> {
+    let Some(o) = member_object(policy, "ontology", &["qualified"])? else {
+        return Ok(None);
+    };
+    let q = o.get("qualified").unwrap_or(&Value::Null);
+    pairs(policy, "ontology.qualified", q, &PAIR_CLIS).map(Some)
+}
+
+/// The optional top-level member `scheduling` (R25): its `lead_preference` pairs, never `codex`.
+pub fn scheduling(policy: &Value) -> Result<Option<Vec<Pair>>, Failure> {
+    let Some(o) = member_object(policy, "scheduling", &["lead_preference"])? else {
+        return Ok(None);
+    };
+    let l = o.get("lead_preference").unwrap_or(&Value::Null);
+    pairs(policy, "scheduling.lead_preference", l, &LEAD_CLIS).map(Some)
+}
+
+/// The path of the host's policy file in this repository (R27, R28; `specs/ap/unit-run.md` R60).
+pub const POLICY_SOURCE: &str = "host/etc/agent-platform/policy.json";
+/// The owner lists: a change needs an owner request (R26).
+const OWNER_LISTS: [&str; 5] = [
+    "models.allowed",
+    "models.never",
+    "routing.map",
+    "quota_routing.tiers",
+    "reviews.models",
+];
+/// The most bytes of a key of `--request` or `--eval-run` (R26).
+const KEY_MOST: usize = 120;
+
+/// The guarded members that differ between two policies (R26).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Changes {
+    /// The owner lists that changed.
+    pub owner: Vec<String>,
+    /// The qualification lists that changed: `ontology.qualified`, `roles.<role>.models`.
+    pub qualification: Vec<String>,
+}
+impl Changes {
+    /// Whether no guarded member changed.
+    pub fn is_empty(&self) -> bool {
+        self.owner.is_empty() && self.qualification.is_empty()
+    }
+    /// Every changed member, the owner lists first.
+    pub fn all(&self) -> Vec<String> {
+        self.owner
+            .iter()
+            .chain(&self.qualification)
+            .cloned()
+            .collect()
+    }
+}
+/// The member at the dotted `path` of `v`: none when a step is not an object or lacks the key.
+fn member_at<'a>(v: &'a Value, path: &[&str]) -> Option<&'a Value> {
+    path.iter().try_fold(v, |v, k| v.as_object()?.get(*k))
+}
+/// The canonical JSON of a member (keys sorted, no space), none when absent (R26).
+fn canonical(v: Option<&Value>) -> Option<String> {
+    v.map(Value::to_string)
+}
+/// The guarded members of `base` and `head` whose canonical JSON differs (R26).
+pub fn changes(base: &Value, head: &Value) -> Changes {
+    let differs =
+        |path: &[&str]| canonical(member_at(base, path)) != canonical(member_at(head, path));
+    let mut c = Changes::default();
+    for p in OWNER_LISTS {
+        if differs(&p.split('.').collect::<Vec<_>>()) {
+            c.owner.push(p.to_owned());
+        }
+    }
+    if differs(&["ontology", "qualified"]) {
+        c.qualification.push("ontology.qualified".to_owned());
+    }
+    let mut names: Vec<&str> = [base, head]
+        .iter()
+        .filter_map(|v| v.get("roles").and_then(Value::as_object))
+        .flat_map(|o| o.keys().map(String::as_str))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    for name in names {
+        if differs(&["roles", name, "models"]) {
+            c.qualification.push(format!("roles.{name}.models"));
+        }
+    }
+    c
+}
+
+/// The keys a text cites (R26): owner requests and eval runs, each once, in the order of the text.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Citations {
+    pub requests: Vec<String>,
+    pub eval_runs: Vec<String>,
+}
+fn key_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-')
+}
+/// The key that begins at `at` with `prefix`: the longest run of key characters that ends in a letter
+/// or digit and is longer than the prefix.
+fn key_at(t: &[u8], at: usize, prefix: &str) -> Option<String> {
+    if !t[at..].starts_with(prefix.as_bytes()) {
+        return None;
+    }
+    let mut end = at + t[at..].iter().take_while(|c| key_char(**c)).count();
+    while end > at && !t[end - 1].is_ascii_alphanumeric() {
+        end -= 1;
+    }
+    (end > at + prefix.len()).then(|| String::from_utf8_lossy(&t[at..end]).into_owned())
+}
+fn separator(c: u8) -> bool {
+    matches!(
+        c,
+        b' ' | b'\t' | b'\r' | b'\n' | b':' | b'=' | b'`' | b'\'' | b'"'
+    )
+}
+/// The eval run key cited after the word `eval_run` that ends at `at`.
+fn eval_run_after(t: &[u8], at: usize) -> Option<String> {
+    let skip = |i: usize| i + t[i..].iter().take_while(|c| separator(**c)).count();
+    let first = skip(at);
+    if first == at {
+        return None;
+    }
+    if let Some(key) = key_at(t, first, "act-") {
+        return Some(key);
+    }
+    for word in ["keys", "key"] {
+        if t[first..].starts_with(word.as_bytes()) {
+            let after = first + word.len();
+            let next = skip(after);
+            if next > after {
+                return key_at(t, next, "act-");
+            }
+        }
+    }
+    None
+}
+/// The citations of `text` (R26).
+pub fn citations(text: &str) -> Citations {
+    let t = text.as_bytes();
+    let mut c = Citations::default();
+    for at in 0..t.len() {
+        let free = at == 0 || !key_char(t[at - 1]);
+        if free
+            && let Some(key) = key_at(t, at, "act-rq-")
+            && !c.requests.contains(&key)
+        {
+            c.requests.push(key);
+        }
+        let word = at == 0 || !(t[at - 1].is_ascii_alphanumeric() || t[at - 1] == b'_');
+        if word
+            && t[at..].starts_with(b"eval_run")
+            && let Some(key) = eval_run_after(t, at + "eval_run".len())
+            && !c.eval_runs.contains(&key)
+        {
+            c.eval_runs.push(key);
+        }
+    }
+    c
+}
+/// Whether `key` is of the form of a key of `--request` and `--eval-run` (R26).
+fn key_form(key: &str) -> bool {
+    key.len() > 4 && key.len() <= KEY_MOST && key.starts_with("act-") && key.bytes().all(key_char)
+}
+/// Whether the store holds the request `key` current, verified and of the owner's word (R26).
+fn owner_request(s: &mut impl System, store: Option<&str>, key: &str) -> Result<bool, Failure> {
+    let q = store::get_of::<objects::Request>(s, store, key)?;
+    Ok(q.is_some_and(|q| {
+        q["status"] == "current"
+            && q["words_verified"] == true
+            && matches!(q["kind"].as_str(), Some("order" | "decision" | "answer"))
+    }))
+}
+/// The guard of R26 on two policies: the answer, or the refusal. With `verify` every key is read
+/// from the store; the store is read only when a guarded member changed.
+pub fn guard(
+    s: &mut impl System,
+    store: Option<&str>,
+    base: &Value,
+    head: &Value,
+    cited: &Citations,
+    verify: bool,
+) -> Result<Value, Failure> {
+    let c = changes(base, head);
+    if c.is_empty() {
+        return Ok(json!({"status": "ok", "changed": [], "requests": [], "eval_runs": []}));
+    }
+    let mut requests = vec![];
+    for key in &cited.requests {
+        if !verify || owner_request(s, store, key)? {
+            requests.push(key.clone());
+        }
+    }
+    if requests.is_empty() {
+        let detail = json!({"changed": c.all(), "requests": cited.requests});
+        return Err(fail("model_list_requires_owner_request", "request", detail));
+    }
+    let mut eval_runs = vec![];
+    if !c.qualification.is_empty() {
+        for key in &cited.eval_runs {
+            if !verify || store::get(s, store, "eval_run", key)?.is_some() {
+                eval_runs.push(key.clone());
+            }
+        }
+        if eval_runs.is_empty() {
+            let detail = json!({"changed": c.qualification, "eval_runs": cited.eval_runs});
+            return Err(fail("qualification_requires_eval_run", "eval_run", detail));
+        }
+    }
+    Ok(json!({"status": "ok", "changed": c.all(), "requests": requests, "eval_runs": eval_runs}))
+}
+
+/// The words of `ap policy guard` (R26).
+struct GuardArgs {
+    base: String,
+    head: String,
+    cited: Citations,
+    verify: bool,
+    store: Option<String>,
+}
+fn guard_args(argv: &[OsString]) -> Result<GuardArgs, Failure> {
+    let usage = || error("usage", "args");
+    let words: Option<Vec<&str>> = argv.iter().map(|a| a.to_str()).collect();
+    let words = words.ok_or_else(usage)?;
+    let (mut base, mut head, mut store, mut verify) = (None, None, None, false);
+    let mut cited = Citations::default();
+    let mut i = 0;
+    while i < words.len() {
+        let value = words.get(i + 1).copied();
+        match (words[i], value) {
+            ("--verify-store", _) if !verify => {
+                verify = true;
+                i += 1;
+                continue;
+            }
+            ("--base", Some(v)) if base.is_none() => base = Some(v.to_owned()),
+            ("--head", Some(v)) if head.is_none() => head = Some(v.to_owned()),
+            ("--store", Some(v)) if store.is_none() && v.starts_with('/') => {
+                store = Some(v.to_owned());
+            }
+            ("--request", Some(v)) if key_form(v) => cited.requests.push(v.to_owned()),
+            ("--eval-run", Some(v)) if key_form(v) => cited.eval_runs.push(v.to_owned()),
+            _ => return Err(usage()),
+        }
+        i += 2;
+    }
+    let (Some(base), Some(head)) = (base, head) else {
+        return Err(usage());
+    };
+    Ok(GuardArgs {
+        base,
+        head,
+        cited,
+        verify,
+        store,
+    })
+}
+/// The file at `path` as one JSON object, else `policy_invalid` with the field `field` (R26).
+fn policy_object(s: &impl System, path: &str, field: &str) -> Result<Value, Failure> {
+    let refused = |why: &str| fail("policy_invalid", field, json!(format!("{field} {why}")));
+    let bytes = s
+        .read(path)
+        .map_err(|_| refused("is not a readable file"))?;
+    let v: Value = serde_json::from_slice(&bytes).map_err(|_| refused("is not JSON"))?;
+    match v.is_object() {
+        true => Ok(v),
+        false => Err(refused("is not one JSON object")),
+    }
+}
+/// `ap policy guard` (R26).
+fn guard_cli(s: &mut impl System, argv: &[OsString]) -> Result<Value, Failure> {
+    let a = guard_args(argv)?;
+    let base = policy_object(s, &a.base, "base")?;
+    let head = policy_object(s, &a.head, "head")?;
+    guard(s, a.store.as_deref(), &base, &head, &a.cited, a.verify)
+}
+
 /// The file as read once: every reader meets this answer for the path, never the file system.
 struct Once {
     file: PathBuf,
@@ -272,11 +738,29 @@ pub fn check(s: &impl System, file: Option<&Path>) -> Result<Value, Refusal> {
         crate::measure::policy_domain_clis(&value).map(drop),
     )?;
     at("merge", merge(&value).map(drop))?;
+    at("roles", roles(&value).map(drop))?;
+    at("ontology", ontology(&value).map(drop))?;
+    at("scheduling", scheduling(&value).map(drop))?;
     let path = w.file.to_str().unwrap_or_default();
     Ok(json!({"status": "ok", "path": path, "sha256": sha256, "readers": READERS}))
 }
 
 pub fn cli(argv: &[OsString]) -> ExitCode {
+    if argv.first().is_some_and(|w| w == "guard") {
+        let (value, status) = match guard_cli(&mut Host, &argv[1..]) {
+            Ok(v) => (v, 0),
+            Err(e) => (
+                json!({"error": {"code": store::code(&e), "field": e.field, "detail": e.detail}}),
+                2,
+            ),
+        };
+        let written = if status == 0 {
+            writeln!(std::io::stdout(), "{value}")
+        } else {
+            writeln!(std::io::stderr(), "{value}")
+        };
+        return ExitCode::from(if written.is_ok() { status } else { 4 });
+    }
     let result = match argv {
         [word] if word == "check" => check(&Host, None),
         [word, file] if word == "check" => check(&Host, Some(Path::new(file))),

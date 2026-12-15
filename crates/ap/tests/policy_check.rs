@@ -139,7 +139,7 @@ fn r12_the_host_shape_passes_every_reader_after_one_read() {
     assert_eq!(
         answer,
         json!({"status": "ok", "path": PATH, "sha256": digest,
-            "readers": ["models", "quota", "units", "reviews", "repositories", "work", "check", "writer", "client", "routing", "quota_routing", "measure", "merge"]})
+            "readers": ["models", "quota", "units", "reviews", "repositories", "work", "check", "writer", "client", "routing", "quota_routing", "measure", "merge", "roles", "ontology", "scheduling"]})
     );
     assert_eq!(fake.reads.get(), 1);
     assert!(fake.calls.is_empty());
@@ -972,7 +972,10 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
             "routing",
             "quota_routing",
             "measure",
-            "merge"
+            "merge",
+            "roles",
+            "ontology",
+            "scheduling"
         ]),
         "{answer}"
     );
@@ -1246,7 +1249,15 @@ fn r12_measure_domain_clis_is_validated_by_the_reader_measure_last() {
     let measure_idx = readers.iter().position(|r| r == "measure").unwrap();
     let merge_idx = readers.iter().position(|r| r == "merge").unwrap();
     assert_eq!(merge_idx, measure_idx + 1);
-    assert_eq!(readers.last(), Some(&json!("merge")));
+    assert_eq!(
+        readers[merge_idx..],
+        [
+            json!("merge"),
+            json!("roles"),
+            json!("ontology"),
+            json!("scheduling")
+        ]
+    );
     let p: Value = serde_json::from_slice(bytes).unwrap();
     let edu = &p["measure"]["domain_clis"]["edu-academy-memory"];
     assert_eq!(
@@ -1525,4 +1536,662 @@ fn r24_generated_and_shared_docs_are_read_by_the_reader_repositories() {
             .unwrap()
             .starts_with(&format!("{name}.shared_docs.0 "))
     );
+}
+
+/// The host's shape with the three members of R25, each valid.
+fn with_leads() -> Value {
+    let mut p = host();
+    p["roles"] = json!({
+        "program_lead": {"context_window": 1_000_000, "compact_at": 0.8, "denied_tools": ["WebFetch"],
+            "limits": "lead.limits", "effort": "high",
+            "models": [["claude", "claude-opus-4-1"], ["codex", "sonnet"]]},
+        "execution_lead": {"context_window": 50_000, "compact_at": 0.5},
+        "exception_lead": {"context_window": 2_000_000, "compact_at": 0.98, "denied_tools": []}});
+    p["ontology"] = json!({"qualified": [["claude", "claude-opus-4-1"], ["agy", "sonnet"]]});
+    p["scheduling"] =
+        json!({"lead_preference": [["claude", "claude-opus-4-1"], ["agy", "sonnet"]]});
+    p
+}
+
+// spec: specs/ap/policy.md#R12
+// spec: specs/ap/policy.md#R13
+// spec: specs/ap/policy.md#R25
+#[test]
+fn r25_roles_ontology_and_scheduling_are_read_after_merge() {
+    let p = with_leads();
+    let answer = check(&Fake::json(&p), None).unwrap();
+    assert_eq!(answer["status"], "ok", "{answer}");
+    let readers = answer["readers"].as_array().unwrap();
+    assert_eq!(
+        readers[readers.len() - 4..],
+        [
+            json!("merge"),
+            json!("roles"),
+            json!("ontology"),
+            json!("scheduling")
+        ]
+    );
+    // The typed reads.
+    let roles = ap::policy::roles(&p).unwrap();
+    let names: Vec<&str> = roles.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["exception_lead", "execution_lead", "program_lead"]);
+    let lead = &roles[2].1;
+    assert_eq!(
+        (lead.context_window, lead.compact_at, lead.effort.as_deref()),
+        (1_000_000, 0.8, Some("high"))
+    );
+    assert_eq!(lead.models[1], ("codex".to_owned(), "sonnet".to_owned()));
+    assert_eq!(lead.limits.as_deref(), Some("lead.limits"));
+    assert_eq!(lead.denied_tools, ["WebFetch"]);
+    let q = ap::policy::ontology(&p).unwrap().unwrap();
+    assert_eq!(q.len(), 2);
+    let l = ap::policy::scheduling(&p).unwrap().unwrap();
+    assert_eq!(l[0], ("claude".to_owned(), "claude-opus-4-1".to_owned()));
+    // Absent, each passes and reads as nothing.
+    assert!(ap::policy::roles(&host()).unwrap().is_empty());
+    assert_eq!(ap::policy::ontology(&host()).unwrap(), None);
+    assert_eq!(ap::policy::scheduling(&host()).unwrap(), None);
+}
+
+// spec: specs/ap/policy.md#R14
+// spec: specs/ap/policy.md#R25
+#[test]
+fn r25_a_malformed_member_is_refused_by_its_reader() {
+    let role = |set: Value| {
+        let mut r = json!({"context_window": 200_000, "compact_at": 0.75});
+        for (k, v) in set.as_object().unwrap() {
+            match v {
+                Value::Null => {
+                    r.as_object_mut().unwrap().remove(k);
+                }
+                v => r[k] = v.clone(),
+            }
+        }
+        json!({"program_lead": r})
+    };
+    let pairs21: Vec<Value> = (0..21).map(|_| json!(["claude", "sonnet"])).collect();
+    let tools65: Vec<Value> = (0..65).map(|i| json!(format!("Tool{i}"))).collect();
+    let cases: Vec<(&str, Value, &str)> = vec![
+        ("roles", json!([]), "roles is not an object"),
+        ("roles", json!({"lead": {}}), "roles.lead "),
+        ("roles", json!({"program_lead": 1}), "roles.program_lead "),
+        (
+            "roles",
+            role(json!({"color": "red"})),
+            "roles.program_lead.color ",
+        ),
+        (
+            "roles",
+            role(json!({"context_window": null})),
+            "roles.program_lead.context_window ",
+        ),
+        (
+            "roles",
+            role(json!({"context_window": 49_999})),
+            "roles.program_lead.context_window ",
+        ),
+        (
+            "roles",
+            role(json!({"context_window": 2_000_001})),
+            "roles.program_lead.context_window ",
+        ),
+        (
+            "roles",
+            role(json!({"context_window": 100_000.5})),
+            "roles.program_lead.context_window ",
+        ),
+        (
+            "roles",
+            role(json!({"compact_at": null})),
+            "roles.program_lead.compact_at ",
+        ),
+        (
+            "roles",
+            role(json!({"compact_at": 0.49})),
+            "roles.program_lead.compact_at ",
+        ),
+        (
+            "roles",
+            role(json!({"compact_at": 0.99})),
+            "roles.program_lead.compact_at ",
+        ),
+        (
+            "roles",
+            role(json!({"compact_at": "0.8"})),
+            "roles.program_lead.compact_at ",
+        ),
+        (
+            "roles",
+            role(json!({"denied_tools": tools65})),
+            "roles.program_lead.denied_tools ",
+        ),
+        (
+            "roles",
+            role(json!({"denied_tools": [""]})),
+            "roles.program_lead.denied_tools ",
+        ),
+        (
+            "roles",
+            role(json!({"denied_tools": "Bash"})),
+            "roles.program_lead.denied_tools ",
+        ),
+        (
+            "roles",
+            role(json!({"limits": ""})),
+            "roles.program_lead.limits ",
+        ),
+        (
+            "roles",
+            role(json!({"limits": "a/../b"})),
+            "roles.program_lead.limits ",
+        ),
+        (
+            "roles",
+            role(json!({"limits": "x".repeat(201)})),
+            "roles.program_lead.limits ",
+        ),
+        (
+            "roles",
+            role(json!({"effort": "xhigh"})),
+            "roles.program_lead.effort ",
+        ),
+        (
+            "roles",
+            role(json!({"models": []})),
+            "roles.program_lead.models ",
+        ),
+        (
+            "roles",
+            role(json!({"models": pairs21})),
+            "roles.program_lead.models ",
+        ),
+        (
+            "roles",
+            role(json!({"models": [["claude"]]})),
+            "roles.program_lead.models.0 ",
+        ),
+        (
+            "roles",
+            role(json!({"models": [["gemini", "sonnet"]]})),
+            "roles.program_lead.models.0 ",
+        ),
+        (
+            "roles",
+            role(json!({"models": [["claude", "haiku"]]})),
+            "roles.program_lead.models.0 ",
+        ),
+        (
+            "roles",
+            role(json!({"models": [["claude", "sonnet"], ["claude", "sonnet"]]})),
+            "roles.program_lead.models.1 ",
+        ),
+        ("ontology", json!("x"), "ontology is not an object"),
+        ("ontology", json!({}), "ontology.qualified "),
+        ("ontology", json!({"qualified": []}), "ontology.qualified "),
+        (
+            "ontology",
+            json!({"qualified": [["claude", "sonnet"]], "extra": 1}),
+            "ontology.extra ",
+        ),
+        (
+            "ontology",
+            json!({"qualified": [["claude", "opus-9"]]}),
+            "ontology.qualified.0 ",
+        ),
+        ("scheduling", json!(1), "scheduling is not an object"),
+        ("scheduling", json!({}), "scheduling.lead_preference "),
+        (
+            "scheduling",
+            json!({"lead_preference": [["claude", "sonnet"]], "x": 1}),
+            "scheduling.x ",
+        ),
+        (
+            "scheduling",
+            json!({"lead_preference": [["codex", "sonnet"]]}),
+            "scheduling.lead_preference",
+        ),
+        (
+            "scheduling",
+            json!({"lead_preference": [["agy", "sonnet"], ["codex", "claude-opus-4-1"]]}),
+            "scheduling.lead_preference.1 ",
+        ),
+    ];
+    for (member, value, prefix) in cases {
+        let (reader, code, field, detail) = refused(member, value.clone());
+        assert_eq!(
+            (reader, code.as_str(), field.as_str()),
+            (Some(member), "policy_invalid", "policy"),
+            "{member} {value}"
+        );
+        let detail = detail.as_str().unwrap().to_owned();
+        assert!(detail.starts_with(prefix), "{value}: {detail}");
+    }
+    // A model that matches models.never is refused though allowed.
+    let mut p = with_leads();
+    p["models"]["never"] = json!(["son*"]);
+    let Refusal { reader, failure } = check(&Fake::json(&p), None).unwrap_err();
+    assert_eq!(reader, Some("roles"));
+    let detail = failure.detail.as_str().unwrap().to_owned();
+    assert!(
+        detail.starts_with("roles.program_lead.models.1 "),
+        "{detail}"
+    );
+    assert!(detail.ends_with("matches models.never"), "{detail}");
+    // The order: merge before roles, roles before ontology, ontology before scheduling.
+    let mut p = with_leads();
+    p["scheduling"] = json!({"lead_preference": [["codex", "sonnet"]]});
+    p["ontology"] = json!({"qualified": []});
+    let Refusal { reader, .. } = check(&Fake::json(&p), None).unwrap_err();
+    assert_eq!(reader, Some("ontology"));
+    p["roles"] = json!([]);
+    let Refusal { reader, .. } = check(&Fake::json(&p), None).unwrap_err();
+    assert_eq!(reader, Some("roles"));
+    p["merge"] = json!({"check_minutes": 0});
+    let Refusal { reader, .. } = check(&Fake::json(&p), None).unwrap_err();
+    assert_eq!(reader, Some("merge"));
+}
+
+/// A store of requests and eval runs: `ont get` answers the objects of `objects`, `unavailable`
+/// otherwise; every other call is refused.
+struct Store {
+    objects: Vec<(&'static str, &'static str, Value)>,
+    gets: Vec<String>,
+}
+impl System for Store {
+    fn call(&mut self, program: &str, args: &[String], input: &Value, _: u64) -> Answer {
+        assert_eq!((program, args[0].as_str()), ("ont", "get"), "{args:?}");
+        let id = &input["id"];
+        let (kind, key) = (
+            id["object_type"].as_str().unwrap(),
+            id["native_key"].as_str().unwrap(),
+        );
+        self.gets.push(format!("{kind} {key}"));
+        let found = self
+            .objects
+            .iter()
+            .find(|(k, n, _)| *k == kind && *n == key);
+        let v = match found {
+            None => json!({"status": "refused", "code": "unavailable"}),
+            Some((_, _, o)) => {
+                let fields: serde_json::Map<String, Value> = (o.as_object().unwrap().iter())
+                    .map(|(k, v)| (k.clone(), json!({"kind": "value", "value": v})))
+                    .collect();
+                json!({"status": "ok", "now": 1, "result": {"objects": [{"id": id, "head": "r#1",
+                    "observations": [{"revision": "r#1", "fields": fields}]}]}})
+            }
+        };
+        let bytes = serde_json::to_vec(&v).unwrap();
+        Ok(ap::host::Reply {
+            success: v["status"] == "ok",
+            exit: None,
+            bytes: bytes.clone(),
+            stdout: bytes,
+        })
+    }
+}
+
+const OWNER: &str = "act-rq-0123456789abcdef0123456789abcdef";
+
+// spec: specs/ap/policy.md#R26
+#[test]
+fn r26_a_guarded_list_changes_only_with_its_citations() {
+    use ap::policy::{Citations, changes, citations, guard};
+    let base = with_leads();
+    // Unrelated edits and another order of the keys: nothing guarded changed.
+    let mut head: Value =
+        serde_json::from_str(&serde_json::to_string_pretty(&base).unwrap()).unwrap();
+    head["quota"]["busy_limit"] = json!(90);
+    head["work"]["slots"] = json!(5);
+    head["roles"]["program_lead"]["effort"] = json!("low");
+    head["routing"]["large_lines"] = json!(300);
+    assert!(changes(&base, &head).is_empty());
+    let mut s = Store {
+        objects: vec![],
+        gets: vec![],
+    };
+    let none = Citations::default();
+    let ok = guard(&mut s, None, &base, &head, &none, true).unwrap();
+    assert_eq!(ok["changed"], json!([]));
+    assert!(s.gets.is_empty(), "the store is read only for a change");
+    // Each owner list.
+    for (member, path) in [
+        ("models.allowed", ["models", "allowed"]),
+        ("models.never", ["models", "never"]),
+        ("routing.map", ["routing", "map"]),
+        ("quota_routing.tiers", ["quota_routing", "tiers"]),
+        ("reviews.models", ["reviews", "models"]),
+    ] {
+        let mut head = base.clone();
+        head[path[0]][path[1]] = json!(["changed"]);
+        let c = changes(&base, &head);
+        assert_eq!(
+            (c.owner, c.qualification),
+            (vec![member.to_owned()], vec![])
+        );
+        let e = guard(&mut s, None, &base, &head, &none, false).unwrap_err();
+        assert_eq!(
+            (e.code, e.field.as_str(), &e.detail["changed"]),
+            (
+                "model_list_requires_owner_request",
+                "request",
+                &json!([member])
+            )
+        );
+        let cited = Citations {
+            requests: vec![OWNER.into()],
+            eval_runs: vec![],
+        };
+        let ok = guard(&mut s, None, &base, &head, &cited, false).unwrap();
+        assert_eq!(
+            (&ok["changed"], &ok["requests"]),
+            (&json!([member]), &json!([OWNER]))
+        );
+    }
+    // A qualification list: ontology.qualified, a role's models, a role removed.
+    for (member, change) in [
+        (
+            "ontology.qualified",
+            json!({"ontology": {"qualified": [["claude", "sonnet"]]}}),
+        ),
+        (
+            "roles.execution_lead.models",
+            json!({"roles": {"execution_lead": {"models": [["claude", "sonnet"]]}}}),
+        ),
+    ] {
+        let mut head = base.clone();
+        let (k, v) = change.as_object().unwrap().iter().next().unwrap();
+        let (k2, v2) = v.as_object().unwrap().iter().next().unwrap();
+        head[k][k2] = match k.as_str() {
+            "roles" => {
+                let mut r = base["roles"][k2].clone();
+                r["models"] = v2["models"].clone();
+                r
+            }
+            _ => v2.clone(),
+        };
+        let c = changes(&base, &head);
+        assert_eq!(c.qualification, [member], "{member}");
+        let only_request = Citations {
+            requests: vec![OWNER.into()],
+            eval_runs: vec![],
+        };
+        let e = guard(&mut s, None, &base, &head, &only_request, false).unwrap_err();
+        assert_eq!(
+            (e.code, e.field.as_str(), &e.detail["changed"]),
+            (
+                "qualification_requires_eval_run",
+                "eval_run",
+                &json!([member])
+            )
+        );
+        let both = Citations {
+            requests: vec![OWNER.into()],
+            eval_runs: vec!["act-evolve-1-2".into()],
+        };
+        let ok = guard(&mut s, None, &base, &head, &both, false).unwrap();
+        assert_eq!(ok["eval_runs"], json!(["act-evolve-1-2"]));
+    }
+    let mut head = base.clone();
+    head["roles"]
+        .as_object_mut()
+        .unwrap()
+        .remove("program_lead");
+    assert_eq!(
+        changes(&base, &head).qualification,
+        ["roles.program_lead.models"]
+    );
+    // The citations of a text.
+    let text = format!(
+        "Narrow it (owner request {OWNER}). x{OWNER} is none.\neval_run act-evr-1, eval_run: `act-evr-2`. \
+         eval_run keys act-evr-3; record_eval_run act-x-1; eval_runs act-no-1; eval_run key\nact-evr-4."
+    );
+    assert_eq!(
+        citations(&text),
+        Citations {
+            requests: vec![OWNER.into()],
+            eval_runs: ["act-evr-1", "act-evr-2", "act-evr-3", "act-evr-4"]
+                .map(String::from)
+                .to_vec(),
+        }
+    );
+}
+
+// spec: specs/ap/policy.md#R26
+#[test]
+fn r26_the_store_holds_the_owner_request_and_the_eval_run() {
+    use ap::policy::{Citations, guard};
+    let base = with_leads();
+    let mut head = base.clone();
+    head["ontology"]["qualified"] = json!([["claude", "sonnet"]]);
+    let request = |status: &str, verified: bool, kind: &str| json!({"status": status, "words_verified": verified, "kind": kind, "words": "w"});
+    let cited = |requests: &[&str], eval_runs: &[&str]| Citations {
+        requests: requests.iter().map(|k| (*k).to_owned()).collect(),
+        eval_runs: eval_runs.iter().map(|k| (*k).to_owned()).collect(),
+    };
+    let mut s = Store {
+        objects: vec![
+            (
+                "request",
+                "act-rq-superseded",
+                request("superseded", true, "order"),
+            ),
+            (
+                "request",
+                "act-rq-unverified",
+                request("current", false, "order"),
+            ),
+            (
+                "request",
+                "act-rq-preference",
+                request("current", true, "preference"),
+            ),
+            ("request", OWNER, request("current", true, "decision")),
+            (
+                "eval_run",
+                "act-evolve-1-2",
+                json!({"suite": "s", "target_model": "sonnet"}),
+            ),
+        ],
+        gets: vec![],
+    };
+    for bad in [
+        "act-rq-superseded",
+        "act-rq-unverified",
+        "act-rq-preference",
+        "act-rq-absent",
+    ] {
+        let e = guard(
+            &mut s,
+            Some("/scratch/store"),
+            &base,
+            &head,
+            &cited(&[bad], &["act-evolve-1-2"]),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(e.code, "model_list_requires_owner_request", "{bad}");
+    }
+    let e = guard(
+        &mut s,
+        None,
+        &base,
+        &head,
+        &cited(&[OWNER], &["act-evolve-9"]),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(e.code, "qualification_requires_eval_run");
+    let ok = guard(
+        &mut s,
+        None,
+        &base,
+        &head,
+        &cited(
+            &["act-rq-unverified", OWNER],
+            &["act-evolve-9", "act-evolve-1-2"],
+        ),
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        ok,
+        json!({"status": "ok", "changed": ["ontology.qualified"], "requests": [OWNER],
+            "eval_runs": ["act-evolve-1-2"]})
+    );
+    assert!(s.gets.contains(&format!("request {OWNER}")), "{:?}", s.gets);
+    assert!(
+        s.gets.contains(&"eval_run act-evolve-1-2".to_owned()),
+        "{:?}",
+        s.gets
+    );
+}
+
+// spec: specs/ap/policy.md#R26
+#[test]
+fn r26_the_command_compares_two_files() {
+    let dir = scratch("guard");
+    let (base, head) = (dir.join("base.json"), dir.join("head.json"));
+    let p = with_leads();
+    std::fs::write(&base, serde_json::to_string_pretty(&p).unwrap()).unwrap();
+    let mut q = p.clone();
+    q["quota"]["busy_limit"] = json!(90);
+    std::fs::write(&head, q.to_string()).unwrap();
+    let (b, h) = (base.to_str().unwrap(), head.to_str().unwrap());
+    // Unchanged lists: exit 0 without a read of the store, even with --verify-store.
+    let out = ap(
+        &[
+            "policy",
+            "guard",
+            "--head",
+            h,
+            "--base",
+            b,
+            "--verify-store",
+            "--store",
+            "/nonexistent/store",
+        ],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        v,
+        json!({"status": "ok", "changed": [], "requests": [], "eval_runs": []})
+    );
+    // A changed qualification list.
+    q["ontology"]["qualified"] = json!([["claude", "sonnet"]]);
+    std::fs::write(&head, q.to_string()).unwrap();
+    let out = ap(&["policy", "guard", "--base", b, "--head", h], None);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let e: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(
+        e,
+        json!({"error": {"code": "model_list_requires_owner_request", "field": "request",
+            "detail": {"changed": ["ontology.qualified"], "requests": []}}})
+    );
+    let out = ap(
+        &[
+            "policy",
+            "guard",
+            "--base",
+            b,
+            "--head",
+            h,
+            "--request",
+            OWNER,
+        ],
+        None,
+    );
+    let e: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(
+        (out.status.code(), &e["error"]["code"]),
+        (Some(2), &json!("qualification_requires_eval_run"))
+    );
+    let out = ap(
+        &[
+            "policy",
+            "guard",
+            "--eval-run",
+            "act-evolve-1-2",
+            "--base",
+            b,
+            "--head",
+            h,
+            "--request",
+            OWNER,
+        ],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["changed"], json!(["ontology.qualified"]));
+    // Forms refused: usage, and a file that is not one JSON object.
+    for args in [
+        vec!["policy", "guard", "--base", b],
+        vec![
+            "policy",
+            "guard",
+            "--base",
+            b,
+            "--head",
+            h,
+            "--request",
+            "rq-1",
+        ],
+        vec![
+            "policy", "guard", "--base", b, "--head", h, "--store", "relative",
+        ],
+        vec!["policy", "guard", "--base", b, "--base", b, "--head", h],
+        vec![
+            "policy",
+            "guard",
+            "--base",
+            b,
+            "--head",
+            h,
+            "--verify-store",
+            "--verify-store",
+        ],
+    ] {
+        let out = ap(&args, None);
+        let e: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(
+            (out.status.code(), &e["error"]["code"]),
+            (Some(2), &json!("usage")),
+            "{args:?}"
+        );
+    }
+    std::fs::write(&head, "[1]").unwrap();
+    let out = ap(&["policy", "guard", "--base", b, "--head", h], None);
+    let e: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(
+        (out.status.code(), &e["error"]["code"], &e["error"]["field"]),
+        (Some(2), &json!("policy_invalid"), &json!("head"))
+    );
+    let gone = dir.join("gone.json");
+    let out = ap(
+        &[
+            "policy",
+            "guard",
+            "--base",
+            gone.to_str().unwrap(),
+            "--head",
+            b,
+        ],
+        None,
+    );
+    let e: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(e["error"]["field"], "base");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// spec: specs/ap/policy.md#R25
+#[test]
+fn r25_the_repository_policy_holds_none_of_the_three_members() {
+    let bytes = include_bytes!("../../../host/etc/agent-platform/policy.json");
+    let p: Value = serde_json::from_slice(bytes).unwrap();
+    for member in ["roles", "ontology", "scheduling"] {
+        assert!(p.get(member).is_none(), "{member}");
+    }
 }
