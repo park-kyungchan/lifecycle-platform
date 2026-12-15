@@ -3,7 +3,7 @@
 //! domain's views, read as tokens, its functions, joins and `:name`
 //! bindings rewritten, its literals and identifiers kept.
 use crate::ddl::{pg_ident, quoted};
-use ont_core::schema::{Schema, valid_name};
+use ont_core::schema::{MAX_SQL_BYTES, Schema, valid_name};
 use ont_sql::{SQL_FUNCTIONS, SelectRefusal};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -24,6 +24,9 @@ enum Tok {
     Param(String),
     Punct(String),
 }
+
+/// The deepest parenthesis nesting `translate_select` accepts before recursing.
+const MAX_PAREN_DEPTH: usize = 64;
 
 /// Words that may precede `(` without naming a function.
 const KEYWORDS: &[&str] = &[
@@ -261,6 +264,33 @@ fn word(t: &[Tok], i: Option<usize>) -> Option<String> {
 fn is_punct(t: &[Tok], i: Option<usize>, p: &str) -> bool {
     matches!(i.and_then(|i| t.get(i)), Some(Tok::Punct(x)) if x == p)
 }
+/// Verify balanced parentheses and bound nesting depth before recursing.
+fn check_parens(t: &[Tok]) -> Result<(), SelectRefusal> {
+    let mut depth = 0usize;
+    for tok in t {
+        match tok {
+            Tok::Punct(p) if p == "(" => {
+                depth += 1;
+                if depth > MAX_PAREN_DEPTH {
+                    return Err(prepare(format!(
+                        "parenthesis depth exceeds {MAX_PAREN_DEPTH}"
+                    )));
+                }
+            }
+            Tok::Punct(p) if p == ")" => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| prepare("unbalanced parentheses"))?;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err(prepare("unbalanced parentheses"));
+    }
+    Ok(())
+}
+
 /// The index of the `)` that closes the `(` at `open`.
 fn close(t: &[Tok], open: usize) -> Result<usize, SelectRefusal> {
     let mut depth = 0usize;
@@ -500,9 +530,7 @@ impl Rewrite {
                     }
                     match lw.as_str() {
                         "select" => st = Clause::default(),
-                        "from" if prev != "distinct" => {
-                            (st.in_from, st.expect_table) = (true, true)
-                        }
+                        "from" => (st.in_from, st.expect_table) = (true, true),
                         "cross" | "natural" => st.cross = true,
                         "join" if st.in_from => {
                             st.expect_table = true;
@@ -511,21 +539,36 @@ impl Rewrite {
                         "like" => {
                             out.push_str("ILIKE");
                             (operand, i) = (false, i + 1);
+                            prev.clear();
                             continue;
                         }
                         "glob" | "regexp" | "match" => {
                             return Err(prepare(format!("{lw} has no PostgreSQL form")));
                         }
-                        "is" => {
+                        "is" if operand && !is_punct(t, prev_sig(t, i), ".") => {
                             let not = next.filter(|_| word(t, next).as_deref() == Some("not"));
                             let after = not.map_or(next, |n| sig(t, n + 1));
+                            let after_word = word(t, after);
+                            if after_word.as_deref() == Some("distinct") {
+                                let from = after.and_then(|d| sig(t, d + 1));
+                                if word(t, from).as_deref() == Some("from") {
+                                    out.push_str(match not {
+                                        Some(_) => "IS NOT DISTINCT FROM",
+                                        None => "IS DISTINCT FROM",
+                                    });
+                                    (operand, i) = (false, from.unwrap_or(i) + 1);
+                                    prev.clear();
+                                    continue;
+                                }
+                            }
                             let plain = ["null", "true", "false", "distinct", "not"];
-                            if !plain.contains(&word(t, after).as_deref().unwrap_or_default()) {
+                            if !plain.contains(&after_word.as_deref().unwrap_or_default()) {
                                 out.push_str(match not {
                                     Some(_) => "IS DISTINCT FROM",
                                     None => "IS NOT DISTINCT FROM",
                                 });
                                 (operand, i) = (false, not.unwrap_or(i) + 1);
+                                prev.clear();
                                 continue;
                             }
                         }
@@ -533,8 +576,9 @@ impl Rewrite {
                         _ => {}
                     }
                     out.push_str(w);
-                    operand =
-                        !KEYWORDS.contains(&lw.as_str()) || matches!(lw.as_str(), "end" | "null");
+                    operand = !KEYWORDS.contains(&lw.as_str())
+                        || matches!(lw.as_str(), "end" | "null")
+                        || is_punct(t, prev_sig(t, i), ".");
                     prev = lw;
                     i += 1;
                     continue;
@@ -745,6 +789,9 @@ pub fn translate_select(
     if !valid_name(pg_schema) {
         return Err(prepare("invalid PostgreSQL schema name"));
     }
+    if sql.len() > MAX_SQL_BYTES {
+        return Err(prepare(format!("SQL text exceeds {MAX_SQL_BYTES} bytes")));
+    }
     let mut t = tokenize(sql)?;
     if let Some(p) = t.iter().position(|x| *x == Tok::Punct(";".into())) {
         if sig(&t, p + 1).is_some() {
@@ -760,6 +807,7 @@ pub fn translate_select(
         }
         None => return Err(prepare("empty text")),
     }
+    check_parens(&t)?;
     let used: BTreeSet<&str> = t
         .iter()
         .filter_map(|x| match x {

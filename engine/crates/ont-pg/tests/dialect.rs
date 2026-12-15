@@ -2,7 +2,7 @@
 //! R15 to R20), on a synthetic schema and on every function of kind sql of
 //! the corpus and work schemas.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-use ont_core::schema::{FunctionKind, Schema};
+use ont_core::schema::{FunctionKind, MAX_SQL_BYTES, Schema};
 use ont_pg::{TranslatedSql, translate_select};
 use ont_sql::SelectRefusal;
 use serde_json::json;
@@ -251,6 +251,111 @@ fn refuses_quoted_calls_parenthesized_from_table_and_into() {
         format!(r#"SELECT "current_timestamp", t.current_timestamp FROM {T} AS t"#)
     );
     assert!(prepare_err("SELECT * FROM ()").contains("table"));
+}
+
+// spec: specs/ont/store-pg.md#R15
+// spec: specs/ont/store-pg.md#R19
+#[test]
+fn checks_from_after_distinct_alias_and_bounds_length_and_depth() {
+    let denied = |sql: &str| match tr(sql, &[]) {
+        Err(SelectRefusal::Denied { action, name }) => (action, name.unwrap_or_default()),
+        other => panic!("{sql}: {other:?}"),
+    };
+    // Column aliases named distinct (or is) must not bypass FROM checking.
+    assert_eq!(
+        denied("SELECT key AS distinct FROM heads"),
+        ("read", "heads".into())
+    );
+    assert_eq!(
+        denied("SELECT usename, passwd AS distinct FROM pg_catalog.pg_shadow"),
+        ("read", "pg_catalog".into())
+    );
+    assert_eq!(
+        denied("SELECT 1 AS distinct FROM object_desk_task, heads"),
+        ("read", "heads".into())
+    );
+    assert_eq!(
+        denied("SELECT a AS is DISTINCT FROM heads"),
+        ("read", "heads".into())
+    );
+    assert_eq!(
+        denied("SELECT t.is DISTINCT FROM heads"),
+        ("read", "heads".into())
+    );
+    assert_eq!(
+        denied("SELECT a IS DISTINCT FROM b FROM heads"),
+        ("read", "heads".into())
+    );
+    assert_eq!(
+        denied("SELECT a IS NOT DISTINCT FROM b FROM heads"),
+        ("read", "heads".into())
+    );
+    assert_eq!(
+        denied("SELECT 1 FROM (SELECT 1 AS distinct FROM heads) AS s"),
+        ("read", "heads".into())
+    );
+    assert_eq!(
+        denied(
+            "SELECT 1 FROM object_desk_task AS a JOIN object_desk_task AS b ON a.title IS NOT DISTINCT FROM b.title JOIN heads AS h ON TRUE"
+        ),
+        ("read", "heads".into())
+    );
+    assert_eq!(
+        ok("SELECT 1 AS distinct FROM object_desk_task"),
+        format!("SELECT 1 AS distinct FROM {T}")
+    );
+    assert_eq!(
+        ok("SELECT a IS DISTINCT FROM b, a IS NOT DISTINCT FROM b FROM object_desk_task"),
+        format!("SELECT a IS DISTINCT FROM b, a IS NOT DISTINCT FROM b FROM {T}")
+    );
+    assert_eq!(
+        ok("SELECT a AS is, 1 FROM object_desk_task"),
+        format!("SELECT a AS is, 1 FROM {T}")
+    );
+
+    // Text size bound (MAX_SQL_BYTES) and parenthesis depth bound (64).
+    let at_limit = format!("SELECT 1{}", " ".repeat(MAX_SQL_BYTES - "SELECT 1".len()));
+    assert_eq!(at_limit.len(), MAX_SQL_BYTES);
+    assert_eq!(ok(&at_limit), "SELECT 1");
+    let over_limit = format!(
+        "SELECT 1{}",
+        " ".repeat(MAX_SQL_BYTES + 1 - "SELECT 1".len())
+    );
+    assert!(prepare_err(&over_limit).contains("exceeds"));
+
+    let nested = |depth: usize| {
+        format!(
+            "SELECT {}1{} FROM object_desk_task",
+            "(".repeat(depth),
+            ")".repeat(depth)
+        )
+    };
+    assert_eq!(
+        ok(&nested(64)),
+        format!("SELECT {}1{} FROM {T}", "(".repeat(64), ")".repeat(64))
+    );
+    assert!(prepare_err(&nested(65)).contains("parenthesis depth"));
+    for deep in [1000, 2000, 4000] {
+        assert!(prepare_err(&nested(deep)).contains("parenthesis depth"));
+    }
+    let nested_iif = |depth: usize| {
+        format!(
+            "SELECT {}1{} FROM object_desk_task",
+            "iif(1, ".repeat(depth),
+            ", 0)".repeat(depth)
+        )
+    };
+    assert!(tr(&nested_iif(64), &[]).is_ok());
+    assert!(prepare_err(&nested_iif(65)).contains("parenthesis depth"));
+    let nested_from = |depth: usize| {
+        format!(
+            "SELECT * FROM {}object_desk_task{}",
+            "(".repeat(depth),
+            ")".repeat(depth)
+        )
+    };
+    assert!(tr(&nested_from(64), &[]).is_ok());
+    assert!(prepare_err(&nested_from(65)).contains("parenthesis depth"));
 }
 
 // spec: specs/ont/store-pg.md#R16
