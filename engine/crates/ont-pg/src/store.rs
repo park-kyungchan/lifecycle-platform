@@ -1,0 +1,1821 @@
+//! The PostgreSQL store backend of the domain `corpus`
+//! (`specs/ont/store-pg.md` R21 to R30): `PgStore` implements
+//! `ont_sql::StoreBackend`, `PgSnapshot` `DomainRead`, and `PgWrite`
+//! `DomainWrite` and `DomainRead`, over the tables, views and functions of
+//! `ddl` in one PostgreSQL schema, with the codes of the SQLite backend.
+use crate::ddl::{install_ddl, pg_ident, quoted};
+use crate::dialect::translate_select_views;
+use crate::wire::{
+    OID_BOOL, OID_BYTEA, OID_FLOAT4, OID_FLOAT8, OID_INT2, OID_INT4, OID_INT8, OID_JSON, OID_JSONB,
+    OID_NUMERIC, OID_OID, OID_TEXT, PgConfig, PgConn, PgError, PgParam, PgRow, PgRows, bytea_bytes,
+};
+use ont_core::schema::{
+    CheckedSchema, FunctionDef, PropertyType, ScalarType, Schema, SchemaPin, SchemaSet, Violation,
+    codes, valid_name,
+};
+use ont_core::{Change, Id, Knowledge, Observation, Scope};
+use ont_sql::{
+    ActionLogQuery, ActionRow, AppliedAction, DomainRead, DomainWrite, Edit, FnCall, Head,
+    HeadAccess, HistoryRow, Install, InstallProvenance, LoggedAction, MAX_LOGGED_ANSWER_BYTES,
+    MAX_SELECT_ROWS, ObjectViewRow, Plan, Planned, Refusal, RefusedAction, RefusedActionsQuery,
+    SelectRefusal, SelectRows, SqlCell, StoreBackend, fold,
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+/// The one domain this backend serves; any other is `unknown_domain`.
+pub const DOMAIN: &str = "corpus";
+/// The PostgreSQL schema of the domain by default.
+pub const DEFAULT_PG_SCHEMA: &str = "corpus";
+/// The role that may read the views only, by default.
+pub const DEFAULT_READER_ROLE: &str = "corpus_reader";
+/// The `statement_timeout` of one SELECT of a function of kind sql (H7).
+pub const DEFAULT_SELECT_TIMEOUT_MS: u64 = 5000;
+/// The `lock_timeout` of a write transaction or an install.
+pub const LOCK_TIMEOUT_MS: u64 = 10_000;
+const SELECT_SAVEPOINT: &str = "ont_select";
+const STEP_SAVEPOINT: &str = "ont_step";
+const MAX_MESSAGE_BYTES: usize = 200;
+
+/// Where the store is: the wire configuration (its password never shown),
+/// the PostgreSQL schema of the domain, the reader role of the views and
+/// the time limit of one SELECT of a function of kind sql.
+#[derive(Debug, Clone)]
+pub struct PgStoreConfig {
+    pub wire: PgConfig,
+    pub pg_schema: String,
+    pub reader_role: String,
+    pub select_timeout_ms: u64,
+}
+impl PgStoreConfig {
+    /// `wire` with the schema `corpus`, the reader `corpus_reader` and a
+    /// SELECT time limit of 5000 ms.
+    pub fn new(wire: PgConfig) -> Self {
+        Self {
+            wire,
+            pg_schema: DEFAULT_PG_SCHEMA.to_string(),
+            reader_role: DEFAULT_READER_ROLE.to_string(),
+            select_timeout_ms: DEFAULT_SELECT_TIMEOUT_MS,
+        }
+    }
+}
+
+fn refusal(code: &'static str) -> Refusal {
+    Refusal {
+        code,
+        violations: Vec::new(),
+    }
+}
+fn failure() -> Refusal {
+    refusal("store_failure")
+}
+fn schema_refusal(violations: Vec<Violation>) -> Refusal {
+    Refusal {
+        code: "schema_violation",
+        violations,
+    }
+}
+fn violation(code: &'static str, pointer: impl Into<String>) -> Refusal {
+    schema_refusal(vec![Violation {
+        code,
+        pointer: pointer.into(),
+        message: None,
+    }])
+}
+fn pg(e: PgError) -> Refusal {
+    e.refusal()
+}
+fn to_i64(v: u64) -> Result<i64, Refusal> {
+    i64::try_from(v).map_err(|_| refusal("value_out_of_range"))
+}
+fn to_u64(v: i64) -> Result<u64, Refusal> {
+    u64::try_from(v).map_err(|_| failure())
+}
+fn limit_i64(limit: usize) -> i64 {
+    i64::try_from(limit).unwrap_or(i64::MAX)
+}
+fn esc(s: &str) -> String {
+    s.replace('~', "~0").replace('/', "~1")
+}
+fn cut(text: &str) -> String {
+    let mut end = text.len().min(MAX_MESSAGE_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.get(..end).unwrap_or_default().to_string()
+}
+// The crate names no `serde` trait (its dependencies stay `serde_json`):
+// these are macros so that each call site infers its type.
+macro_rules! json_text {
+    ($value:expr) => {
+        serde_json::to_string($value).map_err(|_| failure())
+    };
+}
+macro_rules! decode {
+    ($raw:expr) => {
+        serde_json::from_str($raw).map_err(|_| failure())
+    };
+}
+macro_rules! decode_word {
+    ($word:expr) => {
+        serde_json::from_value(Value::String($word)).map_err(|_| failure())
+    };
+}
+macro_rules! word {
+    ($value:expr) => {
+        match serde_json::to_value($value) {
+            Ok(Value::String(s)) => Ok(s),
+            _ => Err(failure()),
+        }
+    };
+}
+/// The lowercase sha256 of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+fn valid_digest(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+// Cells of a text-form row.
+fn txt(row: &PgRow, i: usize) -> Result<String, Refusal> {
+    row.get(i).map(str::to_string).ok_or_else(failure)
+}
+fn opt(row: &PgRow, i: usize) -> Option<String> {
+    row.get(i).map(str::to_string)
+}
+fn int(row: &PgRow, i: usize) -> Result<i64, Refusal> {
+    row.get(i).and_then(|v| v.parse().ok()).ok_or_else(failure)
+}
+fn opt_int(row: &PgRow, i: usize) -> Result<Option<i64>, Refusal> {
+    row.get(i)
+        .map(|v| v.parse().map_err(|_| failure()))
+        .transpose()
+}
+fn boolean(row: &PgRow, i: usize) -> Result<bool, Refusal> {
+    match row.get(i) {
+        Some("t") => Ok(true),
+        Some("f") => Ok(false),
+        _ => Err(failure()),
+    }
+}
+
+/// A stored scope must be a valid `Scope::Domain` of the domain.
+fn decode_scope(raw: &str, domain: &str) -> Result<Scope, Refusal> {
+    let scope: Scope = decode!(raw)?;
+    match &scope {
+        Scope::Domain { domain: d, .. } if d == domain && scope.validate().is_ok() => Ok(scope),
+        _ => Err(failure()),
+    }
+}
+
+/// The latest `schema_installs` row: version, sha256 and bytes.
+struct Latest {
+    version: i64,
+    sha256: String,
+    bytes: Vec<u8>,
+}
+
+fn latest_install(conn: &mut PgConn, s: &str, with_bytes: bool) -> Result<Option<Latest>, PgError> {
+    let columns = if with_bytes {
+        "version, sha256, bytes"
+    } else {
+        "version, sha256, NULL"
+    };
+    let rows = conn.query(
+        &format!("SELECT {columns} FROM {s}.schema_installs ORDER BY version DESC LIMIT 1"),
+        &[],
+    )?;
+    let Some(row) = rows.rows.first() else {
+        return Ok(None);
+    };
+    let bad = || PgError::client("schema_installs row does not decode");
+    let version = int(row, 0).map_err(|_| bad())?;
+    let sha256 = txt(row, 1).map_err(|_| bad())?;
+    let bytes = match row.get(2) {
+        Some(b) => bytea_bytes(b).ok_or_else(bad)?,
+        None if with_bytes => return Err(bad()),
+        None => Vec::new(),
+    };
+    Ok(Some(Latest {
+        version,
+        sha256,
+        bytes,
+    }))
+}
+
+/// The checked schema of an install row: its bytes check as installed
+/// bytes of the domain `corpus` with the row's version and sha256.
+fn checked_install(latest: &Latest) -> Result<CheckedSchema, Refusal> {
+    let checked =
+        Schema::check_installed_bytes(&latest.bytes, &BTreeSet::new()).map_err(schema_refusal)?;
+    let pin = checked.pin();
+    if pin.domain != DOMAIN {
+        return Err(failure());
+    }
+    if pin.version != to_u64(latest.version)? || pin.sha256 != latest.sha256 {
+        return Err(refusal("schema_pin_mismatch"));
+    }
+    Ok(checked)
+}
+
+/// Whether the latest row is `pin`.
+fn same_pin(latest: Option<&Latest>, pin: Option<&SchemaPin>) -> Result<bool, Refusal> {
+    Ok(match (latest, pin) {
+        (Some(l), Some(p)) => to_i64(p.version)? == l.version && p.sha256 == l.sha256,
+        _ => false,
+    })
+}
+
+/// The store: one connection of the writer, the schema set of the latest
+/// install of the domain `corpus` in the PostgreSQL schema.
+pub struct PgStore {
+    config: PgStoreConfig,
+    schema_q: String,
+    conn: RefCell<PgConn>,
+    set: SchemaSet,
+    immutable: BTreeSet<String>,
+}
+
+impl std::fmt::Debug for PgStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgStore")
+            .field("config", &self.config)
+            .field("domains", &self.set.pins().keys().collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PgStore {
+    /// Connect and read the latest `schema_installs` row of the schema
+    /// (R22): none, or no schema or table yet, is a store without domains;
+    /// a row of a domain other than `corpus` is `store_failure`.
+    pub fn open(config: PgStoreConfig) -> Result<Self, Refusal> {
+        if !valid_name(&config.pg_schema) || !valid_name(&config.reader_role) {
+            return Err(failure());
+        }
+        let schema_q = quoted(&config.pg_schema);
+        let mut conn = PgConn::connect(&config.wire).map_err(pg)?;
+        let set = match latest_install(&mut conn, &schema_q, true) {
+            Ok(None) => SchemaSet::default(),
+            Ok(Some(latest)) => {
+                SchemaSet::new(vec![checked_install(&latest)?]).map_err(schema_refusal)?
+            }
+            Err(e) if matches!(e.sqlstate.as_deref(), Some("42P01" | "3F000")) => {
+                SchemaSet::default()
+            }
+            Err(e) => return Err(pg(e)),
+        };
+        Ok(Self {
+            config,
+            schema_q,
+            conn: RefCell::new(conn),
+            set,
+            immutable: BTreeSet::new(),
+        })
+    }
+
+    /// The configuration the store was opened with.
+    pub fn config(&self) -> &PgStoreConfig {
+        &self.config
+    }
+
+    /// The domain must be `corpus` and installed, else `unknown_domain`.
+    fn check_domain(&self, domain: &str) -> Result<(), Refusal> {
+        if domain != DOMAIN || self.set.pin(domain).is_none() {
+            return Err(refusal("unknown_domain"));
+        }
+        Ok(())
+    }
+
+    /// The writer's connection, opened again when a failure broke it.
+    fn ready(&self) -> Result<(), Refusal> {
+        let mut conn = self.conn.try_borrow_mut().map_err(|_| failure())?;
+        if conn.is_broken() {
+            *conn = PgConn::connect(&self.config.wire).map_err(pg)?;
+        }
+        Ok(())
+    }
+
+    fn tx<T>(
+        &self,
+        set: &SchemaSet,
+        keep: bool,
+        f: impl FnOnce(&mut PgWrite<'_>) -> Result<T, Refusal>,
+    ) -> Result<(T, Option<SchemaSet>), Refusal> {
+        self.ready()?;
+        let rollback = |conn: &RefCell<PgConn>| {
+            if let Ok(mut c) = conn.try_borrow_mut() {
+                let _ = c.rollback();
+            }
+        };
+        let begun = (|| {
+            let mut c = self.conn.try_borrow_mut().map_err(|_| failure())?;
+            c.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")
+                .map_err(pg)?;
+            c.batch_execute(&format!("SET LOCAL lock_timeout = {LOCK_TIMEOUT_MS}"))
+                .map_err(pg)?;
+            c.batch_execute(&format!(
+                "LOCK TABLE {}.schema_installs IN EXCLUSIVE MODE",
+                self.schema_q
+            ))
+            .map_err(pg)?;
+            refresh(&mut c, &self.schema_q, set)
+        })();
+        let refreshed = match begun {
+            Ok(r) => r,
+            Err(e) => {
+                rollback(&self.conn);
+                return Err(e);
+            }
+        };
+        let current = refreshed.as_ref().unwrap_or(set);
+        let out = match PgWrite::new(
+            &self.conn,
+            &self.config.pg_schema,
+            current,
+            self.config.select_timeout_ms,
+        ) {
+            Ok(mut w) => f(&mut w),
+            Err(e) => Err(e),
+        };
+        let mut c = self.conn.try_borrow_mut().map_err(|_| failure())?;
+        match out {
+            Ok(v) if keep => {
+                c.commit().map_err(pg)?;
+                Ok((v, refreshed))
+            }
+            Ok(v) => {
+                c.rollback().map_err(pg)?;
+                Ok((v, None))
+            }
+            Err(e) => {
+                let _ = c.rollback();
+                Err(e)
+            }
+        }
+    }
+
+    /// Install a schema of the domain `corpus` without plan or gate
+    /// (R24): in one transaction the DDL of `install_ddl`, then, under the
+    /// lock of `schema_installs`, the latest row's bytes are a no-op (rolled
+    /// back), a version not above it `schema_version_conflict`, else the new
+    /// row.
+    pub fn install_schema(
+        &mut self,
+        bytes: &[u8],
+        install: &Install,
+    ) -> Result<SchemaPin, Refusal> {
+        let candidate = Schema::parse(bytes).map(|s| s.domain).unwrap_or_default();
+        if candidate != DOMAIN {
+            return Err(refusal("unknown_domain"));
+        }
+        let checked = Schema::check_bytes(bytes, &BTreeSet::new()).map_err(schema_refusal)?;
+        let next = SchemaSet::new(vec![checked.clone()]).map_err(schema_refusal)?;
+        let ddl = install_ddl(
+            checked.schema(),
+            &self.config.pg_schema,
+            &self.config.reader_role,
+        )?;
+        self.ready()?;
+        let pin = checked.pin().clone();
+        let s = self.schema_q.clone();
+        let mut c = self.conn.try_borrow_mut().map_err(|_| failure())?;
+        let run = (|| -> Result<bool, Refusal> {
+            c.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")
+                .map_err(pg)?;
+            c.batch_execute(&format!("SET LOCAL lock_timeout = {LOCK_TIMEOUT_MS}"))
+                .map_err(pg)?;
+            for statement in &ddl {
+                c.batch_execute(statement).map_err(pg)?;
+            }
+            c.batch_execute(&format!("LOCK TABLE {s}.schema_installs IN EXCLUSIVE MODE"))
+                .map_err(pg)?;
+            if let Some(latest) = latest_install(&mut c, &s, false).map_err(pg)? {
+                if latest.sha256 == pin.sha256 {
+                    return Ok(false);
+                }
+                if to_i64(pin.version)? <= latest.version {
+                    return Err(refusal("schema_version_conflict"));
+                }
+            }
+            let text = |v: &Option<String>| match v {
+                Some(t) => PgParam::text(t.clone()),
+                None => PgParam::null(OID_TEXT),
+            };
+            c.execute(
+                &format!("INSERT INTO {s}.schema_installs(version,sha256,bytes,installed_at,source_repository,source_commit,source_path,principal,host,role,client,plan_sha256,request) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)"),
+                &[
+                    PgParam::int8(to_i64(pin.version)?),
+                    PgParam::text(pin.sha256.to_ascii_lowercase()),
+                    PgParam::bytea(bytes),
+                    PgParam::int8(to_i64(install.installed_at)?),
+                    text(&install.source_repository),
+                    text(&install.source_commit),
+                    text(&install.source_path),
+                    text(&install.principal),
+                    text(&install.host),
+                    text(&install.role),
+                    text(&install.client),
+                    text(&install.plan_sha256),
+                    text(&install.request),
+                ],
+            )
+            .map_err(pg)?;
+            Ok(true)
+        })();
+        match run {
+            Ok(true) => {
+                c.commit().map_err(pg)?;
+                drop(c);
+                self.set = next;
+                Ok(pin)
+            }
+            Ok(false) => {
+                c.rollback().map_err(pg)?;
+                drop(c);
+                self.set = next;
+                Ok(pin)
+            }
+            Err(e) => {
+                let _ = c.rollback();
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Inside a transaction: the set to use when the latest install differs
+/// from the cached pin (re-read and re-checked), else `None`.
+fn refresh(conn: &mut PgConn, s: &str, set: &SchemaSet) -> Result<Option<SchemaSet>, Refusal> {
+    let latest = latest_install(conn, s, false)
+        .map_err(pg)?
+        .ok_or_else(failure)?;
+    if same_pin(Some(&latest), set.pin(DOMAIN))? {
+        return Ok(None);
+    }
+    let latest = latest_install(conn, s, true)
+        .map_err(pg)?
+        .ok_or_else(failure)?;
+    let checked = checked_install(&latest)?;
+    Ok(Some(SchemaSet::new(vec![checked]).map_err(schema_refusal)?))
+}
+
+impl StoreBackend for PgStore {
+    type Snapshot = PgSnapshot;
+    type Write<'a> = PgWrite<'a>;
+
+    fn schema_set(&self) -> &SchemaSet {
+        &self.set
+    }
+    fn domains(&self) -> Vec<&str> {
+        self.set.pins().keys().map(String::as_str).collect()
+    }
+    fn immutable_domains(&self) -> &BTreeSet<String> {
+        &self.immutable
+    }
+    fn snapshot(&self, domain: &str) -> Result<PgSnapshot, Refusal> {
+        self.check_domain(domain)?;
+        PgSnapshot::begin(&self.config, self.set.pin(domain))
+    }
+    fn write<T>(
+        &mut self,
+        domain: &str,
+        f: impl FnOnce(&mut Self::Write<'_>) -> Result<T, Refusal>,
+    ) -> Result<T, Refusal> {
+        self.check_domain(domain)?;
+        let (out, fresh) = self.tx(&self.set, true, f)?;
+        if let Some(fresh) = fresh {
+            self.set = fresh;
+        }
+        Ok(out)
+    }
+    fn write_domain<T>(
+        &self,
+        domain: &str,
+        f: impl FnOnce(&mut Self::Write<'_>) -> Result<T, Refusal>,
+    ) -> Result<T, Refusal> {
+        self.check_domain(domain)?;
+        self.tx(&self.set, true, f).map(|(out, _)| out)
+    }
+    fn trial<T>(
+        &mut self,
+        domain: &str,
+        f: impl FnOnce(&mut Self::Write<'_>) -> Result<T, Refusal>,
+    ) -> Result<T, Refusal> {
+        self.check_domain(domain)?;
+        self.tx(&self.set, false, f).map(|(out, _)| out)
+    }
+    /// A copy of a PostgreSQL schema is `pg_dump`'s, outside the engine:
+    /// `unknown_domain` for another domain, else `store_failure` (R29).
+    fn backup_to(&self, domain: &str, _target: &Path) -> Result<(), Refusal> {
+        self.check_domain(domain)?;
+        Err(failure())
+    }
+    fn install_schema(&mut self, bytes: &[u8], install: &Install) -> Result<SchemaPin, Refusal> {
+        PgStore::install_schema(self, bytes, install)
+    }
+    /// No plan on this backend yet (R29): `store_failure`.
+    fn plan_schema(&self, _bytes: &[u8]) -> Result<Plan, Refusal> {
+        Err(failure())
+    }
+    /// No plan on this backend yet (R29): `store_failure`.
+    fn install_planned(
+        &mut self,
+        _bytes: &[u8],
+        _install: &Install,
+        _backup: Option<&Path>,
+    ) -> Result<Planned, Refusal> {
+        Err(failure())
+    }
+}
+
+/// A read snapshot: its own connection inside one `REPEATABLE READ READ
+/// ONLY` transaction whose first read is the latest install, rolled back
+/// when dropped (R23).
+pub struct PgSnapshot {
+    conn: RefCell<PgConn>,
+    pg_schema: String,
+    schema_q: String,
+    select_timeout_ms: u64,
+}
+
+impl std::fmt::Debug for PgSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgSnapshot")
+            .field("pg_schema", &self.pg_schema)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for PgSnapshot {
+    fn drop(&mut self) {
+        let conn = self.conn.get_mut();
+        if !conn.is_broken() {
+            let _ = conn.rollback();
+        }
+    }
+}
+
+impl PgSnapshot {
+    fn begin(config: &PgStoreConfig, pin: Option<&SchemaPin>) -> Result<Self, Refusal> {
+        let mut conn = PgConn::connect(&config.wire).map_err(pg)?;
+        let schema_q = quoted(&config.pg_schema);
+        conn.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .map_err(pg)?;
+        let snapshot = Self {
+            conn: RefCell::new(conn),
+            pg_schema: config.pg_schema.clone(),
+            schema_q,
+            select_timeout_ms: config.select_timeout_ms,
+        };
+        let latest = {
+            let mut c = snapshot.conn.try_borrow_mut().map_err(|_| failure())?;
+            latest_install(&mut c, &snapshot.schema_q, false).map_err(pg)?
+        };
+        if !same_pin(latest.as_ref(), pin)? {
+            return Err(refusal("store_busy"));
+        }
+        Ok(snapshot)
+    }
+
+    fn rd(&self) -> Reader<'_> {
+        Reader {
+            conn: &self.conn,
+            pg_schema: &self.pg_schema,
+            s: &self.schema_q,
+            select_timeout_ms: self.select_timeout_ms,
+        }
+    }
+}
+
+/// One write transaction on the domain `corpus` over the writer's
+/// connection (R27); its reads see its own appends.
+pub struct PgWrite<'a> {
+    conn: &'a RefCell<PgConn>,
+    pg_schema: &'a str,
+    schema_q: String,
+    set: &'a SchemaSet,
+    schema: &'a Schema,
+    pin: &'a SchemaPin,
+    select_timeout_ms: u64,
+    step: bool,
+}
+
+impl std::fmt::Debug for PgWrite<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgWrite")
+            .field("pg_schema", &self.pg_schema)
+            .field("pin", self.pin)
+            .field("step", &self.step)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The reads of one connection (a snapshot's or a write's).
+struct Reader<'a> {
+    conn: &'a RefCell<PgConn>,
+    pg_schema: &'a str,
+    s: &'a str,
+    select_timeout_ms: u64,
+}
+
+/// The columns of a history row, with its install's sha256; `{s}` is the schema.
+const ROW_SQL: &str = "SELECT h.sequence,h.type,h.key,h.revision,h.source_revision,h.observed_at,h.fresh_until,h.change,h.supersedes,h.coverage,h.fields::text,h.lineage,h.ingested_at,h.schema_version,s.sha256 FROM {s}.history h JOIN {s}.schema_installs s ON s.version=h.schema_version";
+
+impl Reader<'_> {
+    fn q(&self, sql: &str, params: &[PgParam]) -> Result<PgRows, Refusal> {
+        let mut c = self.conn.try_borrow_mut().map_err(|_| failure())?;
+        c.query(sql, params).map_err(pg)
+    }
+
+    fn history_rows(&self, tail: &str, params: &[PgParam]) -> Result<Vec<HistoryRow>, Refusal> {
+        let sql = format!("{} {tail}", ROW_SQL.replace("{s}", self.s));
+        let rows = self.q(&sql, params)?;
+        let mut out = Vec::with_capacity(rows.rows.len());
+        for r in &rows.rows {
+            out.push(HistoryRow {
+                sequence: int(r, 0)?,
+                object_type: txt(r, 1)?,
+                key: txt(r, 2)?,
+                revision: txt(r, 3)?,
+                source_revision: txt(r, 4)?,
+                observed_at: to_u64(int(r, 5)?)?,
+                fresh_until: to_u64(int(r, 6)?)?,
+                change: decode_word!(txt(r, 7)?)?,
+                supersedes: opt(r, 8),
+                coverage: decode_word!(txt(r, 9)?)?,
+                changes: decode!(&txt(r, 10)?)?,
+                lineage: decode!(&txt(r, 11)?)?,
+                ingested_at: to_u64(int(r, 12)?)?,
+                schema: SchemaPin {
+                    domain: DOMAIN.to_string(),
+                    version: to_u64(int(r, 13)?)?,
+                    sha256: txt(r, 14)?,
+                },
+            });
+        }
+        Ok(out)
+    }
+
+    fn head(&self, object_type: &str, key: &str) -> Result<Option<Head>, Refusal> {
+        let rows = self.q(
+            &format!(
+                "SELECT fields::text,revision,sequence,scope,retracted FROM {}.heads WHERE type=$1 AND key=$2",
+                self.s
+            ),
+            &[PgParam::text(object_type), PgParam::text(key)],
+        )?;
+        let Some(r) = rows.rows.first() else {
+            return Ok(None);
+        };
+        let retracted = boolean(r, 4)?;
+        let fields: BTreeMap<String, Knowledge> = decode!(&txt(r, 0)?)?;
+        if fields.keys().any(String::is_empty) || (retracted && !fields.is_empty()) {
+            return Err(failure());
+        }
+        Ok(Some(Head {
+            object_type: object_type.to_string(),
+            key: key.to_string(),
+            fields,
+            revision: txt(r, 1)?,
+            sequence: int(r, 2)?,
+            scope: decode_scope(&txt(r, 3)?, DOMAIN)?,
+            retracted,
+        }))
+    }
+
+    fn history(&self, object_type: &str, key: &str) -> Result<Vec<HistoryRow>, Refusal> {
+        let rows = self.history_rows(
+            "WHERE h.type=$1 AND h.key=$2 ORDER BY h.sequence",
+            &[PgParam::text(object_type), PgParam::text(key)],
+        )?;
+        if fold(&rows).iter().any(|o| o.validate().is_err()) {
+            return Err(failure());
+        }
+        Ok(rows)
+    }
+
+    fn head_row(&self, head: &Head) -> Result<HistoryRow, Refusal> {
+        let mut rows = self.history_rows(
+            "WHERE h.sequence=$1 ORDER BY h.sequence",
+            &[PgParam::int8(head.sequence)],
+        )?;
+        match rows.pop() {
+            Some(row)
+                if rows.is_empty()
+                    && row.object_type == head.object_type
+                    && row.key == head.key
+                    && row.revision == head.revision =>
+            {
+                Ok(row)
+            }
+            _ => Err(failure()),
+        }
+    }
+
+    fn head_access(&self, object_type: &str, key: &str) -> Result<Option<HeadAccess>, Refusal> {
+        let rows = self.q(
+            &format!(
+                "SELECT scope,retracted FROM {}.heads WHERE type=$1 AND key=$2",
+                self.s
+            ),
+            &[PgParam::text(object_type), PgParam::text(key)],
+        )?;
+        let Some(r) = rows.rows.first() else {
+            return Ok(None);
+        };
+        Ok(Some(HeadAccess {
+            key: key.to_string(),
+            scope: decode_scope(&txt(r, 0)?, DOMAIN)?,
+            retracted: boolean(r, 1)?,
+        }))
+    }
+
+    fn scan_heads(
+        &self,
+        object_type: &str,
+        after_key: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<HeadAccess>, Refusal> {
+        let s = self.s;
+        let rows = match after_key {
+            Some(after) => self.q(
+                &format!("SELECT key,scope,retracted FROM {s}.heads WHERE type=$1 AND key>$2 ORDER BY key LIMIT $3"),
+                &[
+                    PgParam::text(object_type),
+                    PgParam::text(after),
+                    PgParam::int8(limit_i64(limit)),
+                ],
+            )?,
+            None => self.q(
+                &format!("SELECT key,scope,retracted FROM {s}.heads WHERE type=$1 ORDER BY key LIMIT $2"),
+                &[PgParam::text(object_type), PgParam::int8(limit_i64(limit))],
+            )?,
+        };
+        rows.rows
+            .iter()
+            .map(|r| {
+                Ok(HeadAccess {
+                    key: txt(r, 0)?,
+                    scope: decode_scope(&txt(r, 1)?, DOMAIN)?,
+                    retracted: boolean(r, 2)?,
+                })
+            })
+            .collect()
+    }
+
+    fn live_keys(&self, object_type: &str, limit: usize) -> Result<Vec<String>, Refusal> {
+        let rows = self.q(
+            &format!(
+                "SELECT key FROM {}.heads WHERE type=$1 AND NOT retracted ORDER BY key LIMIT $2",
+                self.s
+            ),
+            &[PgParam::text(object_type), PgParam::int8(limit_i64(limit))],
+        )?;
+        rows.rows.iter().map(|r| txt(r, 0)).collect()
+    }
+
+    fn object_view_page(
+        &self,
+        object_type: &str,
+        after_key: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ObjectViewRow>, Refusal> {
+        if !valid_name(object_type) {
+            return Err(failure());
+        }
+        let s = self.s;
+        let view = quoted(&pg_ident(&format!("object_{object_type}")));
+        let head = format!(
+            "SELECT o._key, o._scope, hd.fields::text, hi.coverage, hi.fresh_until, hi.schema_version, si.sha256 \
+             FROM {s}.{view} o JOIN {s}.heads hd ON hd.sequence=o._sequence \
+             JOIN {s}.history hi ON hi.sequence=o._sequence \
+             JOIN {s}.schema_installs si ON si.version=hi.schema_version"
+        );
+        let rows = match after_key {
+            Some(after) => self.q(
+                &format!("{head} WHERE o._key > $1 ORDER BY o._key LIMIT $2"),
+                &[PgParam::text(after), PgParam::int8(limit_i64(limit))],
+            )?,
+            None => self.q(
+                &format!("{head} ORDER BY o._key LIMIT $1"),
+                &[PgParam::int8(limit_i64(limit))],
+            )?,
+        };
+        rows.rows
+            .iter()
+            .map(|r| {
+                Ok(ObjectViewRow {
+                    key: txt(r, 0)?,
+                    scope: decode_scope(&txt(r, 1)?, DOMAIN)?,
+                    fields: decode!(&txt(r, 2)?)?,
+                    coverage: decode_word!(txt(r, 3)?)?,
+                    fresh_until: to_u64(int(r, 4)?)?,
+                    schema: SchemaPin {
+                        domain: DOMAIN.to_string(),
+                        version: to_u64(int(r, 5)?)?,
+                        sha256: txt(r, 6)?,
+                    },
+                })
+            })
+            .collect()
+    }
+
+    fn latest_install_provenance(&self) -> Result<InstallProvenance, Refusal> {
+        let rows = self.q(
+            &format!(
+                "SELECT source_repository,source_commit,source_path FROM {}.schema_installs ORDER BY version DESC LIMIT 1",
+                self.s
+            ),
+            &[],
+        )?;
+        let r = rows.rows.first().ok_or_else(failure)?;
+        Ok(InstallProvenance {
+            source_repository: opt(r, 0),
+            source_commit: opt(r, 1),
+            source_path: opt(r, 2),
+        })
+    }
+
+    fn history_page(
+        &self,
+        before_seq: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<HistoryRow>, Refusal> {
+        let limit = PgParam::int8(limit_i64(limit));
+        match before_seq {
+            Some(seq) => self.history_rows(
+                "WHERE h.sequence < $1 ORDER BY h.sequence DESC LIMIT $2",
+                &[PgParam::int8(seq), limit],
+            ),
+            None => self.history_rows("ORDER BY h.sequence DESC LIMIT $1", &[limit]),
+        }
+    }
+
+    fn action_log_page(
+        &self,
+        query: &ActionLogQuery,
+        limit: usize,
+    ) -> Result<Vec<AppliedAction>, Refusal> {
+        let s = self.s;
+        let mut sql = format!(
+            "SELECT seq,action_id,action_type,domain,schema_domain,schema_version,actor,submitted_at,parameters,basis,edits,outcome,functions \
+             FROM {s}.action_log WHERE outcome='applied'"
+        );
+        let mut args = Vec::new();
+        if let Some(bound) = query.before_seq {
+            args.push(PgParam::int8(bound));
+            let op = if query.inclusive { "<=" } else { "<" };
+            sql.push_str(&format!(" AND seq {op} ${}", args.len()));
+        }
+        if let Some(action_id) = &query.action_id {
+            args.push(PgParam::text(action_id.clone()));
+            sql.push_str(&format!(" AND action_id = ${}", args.len()));
+        }
+        if let Some((object_type, key)) = &query.object {
+            args.push(PgParam::text(object_type.clone()));
+            args.push(PgParam::text(key.clone()));
+            sql.push_str(&format!(
+                " AND seq IN (SELECT e.action_seq FROM {s}.action_edits e JOIN {s}.history h ON h.sequence = e.history_sequence WHERE h.type = ${} AND h.key = ${})",
+                args.len() - 1,
+                args.len()
+            ));
+        }
+        args.push(PgParam::int8(limit_i64(limit)));
+        sql.push_str(&format!(" ORDER BY seq DESC LIMIT ${}", args.len()));
+        let rows = self.q(&sql, &args)?;
+        rows.rows
+            .iter()
+            .map(|r| {
+                Ok(AppliedAction {
+                    seq: int(r, 0)?,
+                    action_id: txt(r, 1)?,
+                    action_type: txt(r, 2)?,
+                    domain: txt(r, 3)?,
+                    schema_domain: txt(r, 4)?,
+                    schema_version: to_u64(int(r, 5)?)?,
+                    actor: decode!(&txt(r, 6)?)?,
+                    submitted_at: to_u64(int(r, 7)?)?,
+                    parameters: decode!(&txt(r, 8)?)?,
+                    basis: decode!(&txt(r, 9)?)?,
+                    edits: decode!(&txt(r, 10)?)?,
+                    outcome: txt(r, 11)?,
+                    functions: decode!(&txt(r, 12)?)?,
+                })
+            })
+            .collect()
+    }
+
+    fn refused_actions_page(
+        &self,
+        query: &RefusedActionsQuery,
+        limit: usize,
+    ) -> Result<Vec<RefusedAction>, Refusal> {
+        let mut sql = format!(
+            "SELECT seq,action_type,domain,schema_version,actor,submitted_at,parameters,basis,code,failed,request_id \
+             FROM {}.action_log WHERE outcome='refused'",
+            self.s
+        );
+        let mut args = Vec::new();
+        if let Some(bound) = query.before_seq {
+            args.push(PgParam::int8(bound));
+            let op = if query.inclusive { "<=" } else { "<" };
+            sql.push_str(&format!(" AND seq {op} ${}", args.len()));
+        }
+        if query.require_request_id {
+            sql.push_str(" AND request_id IS NOT NULL");
+        }
+        args.push(PgParam::int8(limit_i64(limit)));
+        sql.push_str(&format!(" ORDER BY seq DESC LIMIT ${}", args.len()));
+        let rows = self.q(&sql, &args)?;
+        rows.rows
+            .iter()
+            .map(|r| {
+                Ok(RefusedAction {
+                    seq: int(r, 0)?,
+                    action_type: txt(r, 1)?,
+                    domain: txt(r, 2)?,
+                    schema_version: to_u64(int(r, 3)?)?,
+                    actor: decode!(&txt(r, 4)?)?,
+                    submitted_at: to_u64(int(r, 5)?)?,
+                    parameters: decode!(&txt(r, 6)?)?,
+                    basis: decode!(&txt(r, 7)?)?,
+                    code: opt(r, 8),
+                    failed: opt(r, 9).as_deref().map(|v| decode!(v)).transpose()?,
+                    request_id: opt(r, 10),
+                })
+            })
+            .collect()
+    }
+
+    fn types_read(
+        &self,
+        schema: &Schema,
+        def: &FunctionDef,
+    ) -> Result<BTreeSet<String>, SelectRefusal> {
+        let order: Vec<String> = def.parameters.keys().cloned().collect();
+        let (_, views) = translate_select_views(schema, self.pg_schema, &def.sql, &order)?;
+        Ok(types_of_views(schema, &views))
+    }
+
+    fn run_select(
+        &self,
+        schema: &Schema,
+        def: &FunctionDef,
+        args: &BTreeMap<String, Value>,
+        now: u64,
+    ) -> Result<SelectRows, SelectRefusal> {
+        let order: Vec<String> = def.parameters.keys().cloned().collect();
+        let (t, _) = translate_select_views(schema, self.pg_schema, &def.sql, &order)?;
+        let params = t
+            .params
+            .iter()
+            .map(|name| select_param(schema, def, name, args, now))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut c = self
+            .conn
+            .try_borrow_mut()
+            .map_err(|_| SelectRefusal::Step("connection is busy".into()))?;
+        bounded_select(&mut c, &t.sql, &params, self.select_timeout_ms)
+    }
+
+    fn action_count(&self) -> Result<usize, Refusal> {
+        let rows = self.q(
+            &format!(
+                "SELECT COUNT(*) FROM {}.action_log WHERE outcome='applied'",
+                self.s
+            ),
+            &[],
+        )?;
+        let n = rows.rows.first().map(|r| int(r, 0)).ok_or_else(failure)??;
+        usize::try_from(n).map_err(|_| failure())
+    }
+
+    fn find_action(&self, action_id: &str) -> Result<Option<LoggedAction>, Refusal> {
+        let rows = self.q(
+            &format!(
+                "SELECT seq,domain,action_id,action_type,schema_version,actor,submitted_at,parameters,basis,edits,request_id FROM {}.action_log WHERE action_id=$1",
+                self.s
+            ),
+            &[PgParam::text(action_id)],
+        )?;
+        let Some(r) = rows.rows.first() else {
+            return Ok(None);
+        };
+        Ok(Some(LoggedAction {
+            seq: int(r, 0)?,
+            domain: txt(r, 1)?,
+            action_id: txt(r, 2)?,
+            action_type: txt(r, 3)?,
+            schema_version: to_u64(int(r, 4)?)?,
+            actor: decode!(&txt(r, 5)?)?,
+            submitted_at: to_u64(int(r, 6)?)?,
+            parameters: decode!(&txt(r, 7)?)?,
+            basis: decode!(&txt(r, 8)?)?,
+            edits: decode!(&txt(r, 9)?)?,
+            request_id: opt(r, 10),
+        }))
+    }
+
+    fn last_applied_seq(&self) -> Result<Option<u64>, Refusal> {
+        let rows = self.q(
+            &format!(
+                "SELECT MAX(seq) FROM {}.action_log WHERE outcome='applied'",
+                self.s
+            ),
+            &[],
+        )?;
+        let r = rows.rows.first().ok_or_else(failure)?;
+        opt_int(r, 0)?.map(to_u64).transpose()
+    }
+}
+
+/// The object types the views read: `object_<T>` is T, `link_<L>` the `from` of L.
+fn types_of_views(schema: &Schema, views: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut types = BTreeSet::new();
+    for view in views {
+        if let Some(t) = view.strip_prefix("object_")
+            && schema.object_types.contains_key(t)
+        {
+            types.insert(t.to_string());
+        } else if let Some(l) = view.strip_prefix("link_")
+            && let Some(link) = schema.link_types.get(l)
+        {
+            types.insert(link.from.clone());
+        }
+    }
+    types
+}
+
+/// The type OID of a NULL of a declared parameter: `int8` for an integer,
+/// timestamp or boolean base, `float8` for a decimal base, else `text`.
+fn null_oid(schema: &Schema, ty: &PropertyType) -> u32 {
+    let base = match ty {
+        PropertyType::Scalar(s) => Some(*s),
+        PropertyType::ValueType(v) => schema.value_types.get(&v.value_type).map(|d| d.base),
+        _ => None,
+    };
+    match base {
+        Some(ScalarType::Integer | ScalarType::Timestamp | ScalarType::Boolean) => OID_INT8,
+        Some(ScalarType::Decimal) => OID_FLOAT8,
+        _ => OID_TEXT,
+    }
+}
+
+/// The parameter `$k` of a SELECT (R25): `now` is the time; a declared
+/// parameter's value is bound as SQLite binds it (a string as `text`, an
+/// integer or a boolean as `int8`, another number as `float8`, an array or
+/// object as its JSON text), and NULL with the type of its declaration.
+fn select_param(
+    schema: &Schema,
+    def: &FunctionDef,
+    name: &str,
+    args: &BTreeMap<String, Value>,
+    now: u64,
+) -> Result<PgParam, SelectRefusal> {
+    if name == "now" {
+        return i64::try_from(now)
+            .map(PgParam::int8)
+            .map_err(|_| SelectRefusal::Prepare("value_out_of_range".into()));
+    }
+    let Some(declared) = def.parameters.get(name) else {
+        return Err(SelectRefusal::Prepare(cut(&format!(
+            "parameter :{name} is not declared"
+        ))));
+    };
+    Ok(match args.get(name) {
+        None | Some(Value::Null) => PgParam::null(null_oid(schema, &declared.ty)),
+        Some(Value::String(s)) => PgParam::text(s.clone()),
+        Some(Value::Bool(b)) => PgParam::int8(i64::from(*b)),
+        Some(Value::Number(n)) if n.is_i64() || n.is_u64() => match n.as_i64() {
+            Some(i) => PgParam::int8(i),
+            None => return Err(SelectRefusal::Prepare("value_out_of_range".into())),
+        },
+        Some(Value::Number(n)) => PgParam::float8(n.as_f64().unwrap_or(f64::NAN)),
+        Some(v @ (Value::Array(_) | Value::Object(_))) => PgParam::text(v.to_string()),
+    })
+}
+
+/// One SELECT under H7 (R25, R26): inside `SAVEPOINT ont_select`,
+/// `SET LOCAL statement_timeout`, then the text executed for at most
+/// `MAX_SELECT_ROWS + 1` rows; the savepoint is rolled back to and
+/// released on every return, so the time limit ends with it and a failure
+/// leaves the transaction usable. SQLSTATE 57014 is `StepBound`, a row
+/// past `MAX_SELECT_ROWS` `RowBound`, an error of class 42 `Prepare`, any
+/// other `Step`.
+pub fn bounded_select(
+    conn: &mut PgConn,
+    sql: &str,
+    params: &[PgParam],
+    timeout_ms: u64,
+) -> Result<SelectRows, SelectRefusal> {
+    let step = |e: PgError| SelectRefusal::Step(cut(&e.message));
+    conn.savepoint(SELECT_SAVEPOINT).map_err(step)?;
+    let max = u32::try_from(MAX_SELECT_ROWS + 1).unwrap_or(u32::MAX);
+    let answer = conn
+        .batch_execute(&format!("SET LOCAL statement_timeout = {timeout_ms}"))
+        .and_then(|()| conn.query_bounded(sql, params, max));
+    let restored = conn
+        .rollback_to_savepoint(SELECT_SAVEPOINT)
+        .and_then(|()| conn.release_savepoint(SELECT_SAVEPOINT));
+    let (rows, suspended) = match answer {
+        Ok(r) => r,
+        Err(e) => {
+            return Err(match e.sqlstate.as_deref() {
+                Some("57014") => SelectRefusal::StepBound,
+                Some(s) if s.starts_with("42") => SelectRefusal::Prepare(cut(&e.message)),
+                _ => SelectRefusal::Step(cut(&e.message)),
+            });
+        }
+    };
+    restored.map_err(step)?;
+    if suspended || rows.rows.len() > MAX_SELECT_ROWS {
+        return Err(SelectRefusal::RowBound);
+    }
+    let columns: Vec<String> = rows.columns.iter().map(|c| c.name.clone()).collect();
+    let oids: Vec<u32> = rows.columns.iter().map(|c| c.type_oid).collect();
+    let rows = rows
+        .rows
+        .iter()
+        .map(|r| {
+            oids.iter()
+                .enumerate()
+                .map(|(i, oid)| cell(*oid, r.get(i)))
+                .collect()
+        })
+        .collect();
+    Ok(SelectRows { columns, rows })
+}
+
+/// A JSON value with every object's members in byte order, compact.
+pub fn canonical_json(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut members: Vec<(&String, &Value)> = map.iter().collect();
+            members.sort_by(|a, b| a.0.cmp(b.0));
+            let inner: Vec<String> = members
+                .iter()
+                .map(|(k, v)| format!("{}:{}", Value::String((*k).clone()), canonical_json(v)))
+                .collect();
+            format!("{{{}}}", inner.join(","))
+        }
+        Value::Array(items) => {
+            let inner: Vec<String> = items.iter().map(canonical_json).collect();
+            format!("[{}]", inner.join(","))
+        }
+        other => other.to_string(),
+    }
+}
+
+/// The cell of a text value of a column type (R25), as SQLite answers it:
+/// `bool` 0 or 1, the integer types `Integer`, `float4`/`float8` `Real`,
+/// `numeric` `Integer` when whole and in range else `Real`, `bytea`
+/// `Blob`, `json`/`jsonb` its compact text, anything else `Text`.
+pub fn cell(oid: u32, value: Option<&str>) -> SqlCell {
+    let Some(v) = value else {
+        return SqlCell::Null;
+    };
+    let text = || SqlCell::Text(v.to_string());
+    match oid {
+        OID_BOOL => SqlCell::Integer(i64::from(v == "t")),
+        OID_INT2 | OID_INT4 | OID_INT8 | OID_OID => {
+            v.parse().map_or_else(|_| text(), SqlCell::Integer)
+        }
+        OID_FLOAT4 | OID_FLOAT8 => v.parse().map_or_else(|_| text(), SqlCell::Real),
+        OID_NUMERIC => match v.parse::<i64>() {
+            Ok(i) => SqlCell::Integer(i),
+            Err(_) => v.parse().map_or_else(|_| text(), SqlCell::Real),
+        },
+        OID_BYTEA => SqlCell::Blob,
+        OID_JSON | OID_JSONB => serde_json::from_str::<Value>(v)
+            .map_or_else(|_| text(), |j| SqlCell::Text(canonical_json(&j))),
+        _ => text(),
+    }
+}
+
+/// The methods of `DomainRead`, each the same read of [`Reader`].
+macro_rules! domain_read_methods {
+    () => {
+        fn head(&self, object_type: &str, key: &str) -> Result<Option<Head>, Refusal> {
+            self.rd().head(object_type, key)
+        }
+        fn history(&self, object_type: &str, key: &str) -> Result<Vec<HistoryRow>, Refusal> {
+            self.rd().history(object_type, key)
+        }
+        fn head_row(&self, head: &Head) -> Result<HistoryRow, Refusal> {
+            self.rd().head_row(head)
+        }
+        fn head_access(&self, object_type: &str, key: &str) -> Result<Option<HeadAccess>, Refusal> {
+            self.rd().head_access(object_type, key)
+        }
+        fn scan_heads(
+            &self,
+            object_type: &str,
+            after_key: Option<&str>,
+            limit: usize,
+        ) -> Result<Vec<HeadAccess>, Refusal> {
+            self.rd().scan_heads(object_type, after_key, limit)
+        }
+        fn live_keys(&self, object_type: &str, limit: usize) -> Result<Vec<String>, Refusal> {
+            self.rd().live_keys(object_type, limit)
+        }
+        fn object_view_page(
+            &self,
+            object_type: &str,
+            after_key: Option<&str>,
+            limit: usize,
+        ) -> Result<Vec<ObjectViewRow>, Refusal> {
+            self.rd().object_view_page(object_type, after_key, limit)
+        }
+        fn latest_install_provenance(&self) -> Result<InstallProvenance, Refusal> {
+            self.rd().latest_install_provenance()
+        }
+        fn history_page(
+            &self,
+            before_seq: Option<i64>,
+            limit: usize,
+        ) -> Result<Vec<HistoryRow>, Refusal> {
+            self.rd().history_page(before_seq, limit)
+        }
+        fn action_log_page(
+            &self,
+            query: &ActionLogQuery,
+            limit: usize,
+        ) -> Result<Vec<AppliedAction>, Refusal> {
+            self.rd().action_log_page(query, limit)
+        }
+        fn refused_actions_page(
+            &self,
+            query: &RefusedActionsQuery,
+            limit: usize,
+        ) -> Result<Vec<RefusedAction>, Refusal> {
+            self.rd().refused_actions_page(query, limit)
+        }
+        fn types_read(
+            &self,
+            schema: &Schema,
+            def: &FunctionDef,
+        ) -> Result<BTreeSet<String>, SelectRefusal> {
+            self.rd().types_read(schema, def)
+        }
+        fn run_select(
+            &self,
+            schema: &Schema,
+            def: &FunctionDef,
+            args: &BTreeMap<String, Value>,
+            now: u64,
+        ) -> Result<SelectRows, SelectRefusal> {
+            self.rd().run_select(schema, def, args, now)
+        }
+        fn action_count(&self) -> Result<usize, Refusal> {
+            self.rd().action_count()
+        }
+        fn find_action(&self, action_id: &str) -> Result<Option<LoggedAction>, Refusal> {
+            self.rd().find_action(action_id)
+        }
+        fn last_applied_seq(&self) -> Result<Option<u64>, Refusal> {
+            self.rd().last_applied_seq()
+        }
+    };
+}
+impl DomainRead for PgSnapshot {
+    domain_read_methods!();
+}
+impl DomainRead for PgWrite<'_> {
+    domain_read_methods!();
+}
+
+fn check_ref_namespaces(
+    set: &SchemaSet,
+    ty: &PropertyType,
+    value: &Value,
+    pointer: &str,
+) -> Result<(), Refusal> {
+    match ty {
+        PropertyType::Ref(r) => {
+            let id: Id = serde_json::from_value(value.clone())
+                .map_err(|_| violation(codes::WRONG_VALUE_TYPE, pointer))?;
+            let Some(target) = set
+                .schema_of(&r.target)
+                .or_else(|| set.schema_of_interface(&r.target))
+            else {
+                return Ok(());
+            };
+            if id.namespace != target.namespace {
+                return Err(violation(codes::REF_NAMESPACE_MISMATCH, pointer));
+            }
+            Ok(())
+        }
+        PropertyType::Array(a) => {
+            if let Value::Array(items) = value {
+                for item in items {
+                    check_ref_namespaces(set, &a.array, item, pointer)?;
+                }
+            }
+            Ok(())
+        }
+        PropertyType::Struct(s) => {
+            if let Value::Object(map) = value {
+                for (name, ty) in &s.struct_ {
+                    if let Some(v) = map.get(name) {
+                        check_ref_namespaces(set, ty, v, pointer)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The change of `next` against `previous`: a new or different property is
+/// a member with its knowledge, one removed is the member `null`.
+fn changes(
+    previous: &BTreeMap<String, Knowledge>,
+    next: &BTreeMap<String, Knowledge>,
+) -> BTreeMap<String, Option<Knowledge>> {
+    let mut out: BTreeMap<String, Option<Knowledge>> = next
+        .iter()
+        .filter(|(name, k)| previous.get(*name) != Some(*k))
+        .map(|(name, k)| (name.clone(), Some(k.clone())))
+        .collect();
+    for name in previous.keys() {
+        if !next.contains_key(name) {
+            out.insert(name.clone(), None);
+        }
+    }
+    out
+}
+
+impl<'a> PgWrite<'a> {
+    fn new(
+        conn: &'a RefCell<PgConn>,
+        pg_schema: &'a str,
+        set: &'a SchemaSet,
+        select_timeout_ms: u64,
+    ) -> Result<Self, Refusal> {
+        let schema = set.schema(DOMAIN).ok_or_else(failure)?;
+        let pin = set.pin(DOMAIN).ok_or_else(failure)?;
+        Ok(Self {
+            conn,
+            pg_schema,
+            schema_q: quoted(pg_schema),
+            set,
+            schema,
+            pin,
+            select_timeout_ms,
+            step: false,
+        })
+    }
+
+    fn rd(&self) -> Reader<'_> {
+        Reader {
+            conn: self.conn,
+            pg_schema: self.pg_schema,
+            s: &self.schema_q,
+            select_timeout_ms: self.select_timeout_ms,
+        }
+    }
+
+    fn q(&self, sql: &str, params: &[PgParam]) -> Result<PgRows, Refusal> {
+        self.rd().q(sql, params)
+    }
+
+    fn exists(&self, sql: &str, params: &[PgParam]) -> Result<bool, Refusal> {
+        let rows = self.q(sql, params)?;
+        boolean(rows.rows.first().ok_or_else(failure)?, 0)
+    }
+
+    fn returning(&self, sql: &str, params: &[PgParam]) -> Result<i64, Refusal> {
+        let rows = self.q(sql, params)?;
+        int(rows.rows.first().ok_or_else(failure)?, 0)
+    }
+
+    /// Checks (h) to (k) of an append, then its history row and its head.
+    fn write_edit(&self, edit: &Edit) -> Result<i64, Refusal> {
+        let Edit {
+            object_type,
+            key,
+            scope,
+            observation,
+            ingested_at,
+        } = edit;
+        let s = &self.schema_q;
+        // (h)
+        let duplicate = self.exists(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM {s}.history WHERE type=$1 AND key=$2 AND revision=$3)"
+            ),
+            &[
+                PgParam::text(object_type.clone()),
+                PgParam::text(key.clone()),
+                PgParam::text(observation.revision.clone()),
+            ],
+        )?;
+        if duplicate {
+            return Err(refusal("duplicate_revision"));
+        }
+        let head = self.rd().head(object_type, key)?;
+        // (i)
+        if let Some(h) = &head
+            && h.scope != *scope
+        {
+            return Err(refusal("scope_conflict"));
+        }
+        // (j)
+        let live = head.as_ref().filter(|h| !h.retracted);
+        let order_ok = match live {
+            None => observation.change == Change::Initial,
+            Some(h) => {
+                observation.change != Change::Initial
+                    && observation.supersedes.as_deref() == Some(h.revision.as_str())
+            }
+        };
+        if !order_ok {
+            return Err(refusal("revision_conflict"));
+        }
+        // (k)
+        if observation.change == Change::Refresh
+            && live.is_some_and(|h| h.fields != observation.fields)
+        {
+            return Err(violation(codes::REFRESH_FIELDS_DIFFER, "/fields"));
+        }
+        let empty = BTreeMap::new();
+        let previous = live.map_or(&empty, |h| &h.fields);
+        let delta = changes(previous, &observation.fields);
+        let scope_json = serde_json::to_string(scope)
+            .map_err(|_| violation(codes::SCOPE_KEYS_MISMATCH, "/scope/keys"))?;
+        let supersedes = match &observation.supersedes {
+            Some(v) => PgParam::text(v.clone()),
+            None => PgParam::null(OID_TEXT),
+        };
+        let sequence = self.returning(
+            &format!("INSERT INTO {s}.history(type,key,revision,source_revision,observed_at,fresh_until,change,supersedes,coverage,fields,lineage,ingested_at,schema_version) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING sequence"),
+            &[
+                PgParam::text(object_type.clone()),
+                PgParam::text(key.clone()),
+                PgParam::text(observation.revision.clone()),
+                PgParam::text(observation.source_revision.clone()),
+                PgParam::int8(to_i64(observation.observed_at)?),
+                PgParam::int8(to_i64(observation.fresh_until)?),
+                PgParam::text(word!(&observation.change)?),
+                supersedes,
+                PgParam::text(word!(&observation.coverage)?),
+                PgParam::jsonb(json_text!(&delta)?),
+                PgParam::text(json_text!(&observation.lineage)?),
+                PgParam::int8(to_i64(*ingested_at)?),
+                PgParam::int8(to_i64(self.pin.version)?),
+            ],
+        )?;
+        self.q(
+            &format!("INSERT INTO {s}.heads(type,key,fields,revision,sequence,scope,retracted) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (type,key) DO UPDATE SET fields=excluded.fields,revision=excluded.revision,sequence=excluded.sequence,scope=excluded.scope,retracted=excluded.retracted"),
+            &[
+                PgParam::text(object_type.clone()),
+                PgParam::text(key.clone()),
+                PgParam::jsonb(json_text!(&observation.fields)?),
+                PgParam::text(observation.revision.clone()),
+                PgParam::int8(sequence),
+                PgParam::text(scope_json),
+                PgParam::bool(observation.change == Change::Retraction),
+            ],
+        )?;
+        Ok(sequence)
+    }
+
+    /// Whether `digest` is the `answer_sha256` of the newest earlier
+    /// answered `fn_calls` row of the call (`specs/ont/fn.md` R43).
+    fn repeats(&self, call: &FnCall, digest: &str) -> Result<bool, Refusal> {
+        let rows = self.q(
+            &format!(
+                "SELECT answer_sha256 FROM {}.fn_calls WHERE function=$1 AND parameters_sha256=$2 AND outcome='answered' ORDER BY seq DESC LIMIT 1",
+                self.schema_q
+            ),
+            &[
+                PgParam::text(call.function.clone()),
+                PgParam::text(call.parameters_sha256.clone()),
+            ],
+        )?;
+        Ok(rows.rows.first().and_then(|r| r.get(0)) == Some(digest))
+    }
+}
+
+impl DomainWrite for PgWrite<'_> {
+    type Snapshot = PgSnapshot;
+
+    /// `SAVEPOINT ont_step`; inside an open step `store_failure` (R27).
+    fn begin_step(&mut self) -> Result<(), Refusal> {
+        if self.step {
+            return Err(failure());
+        }
+        let mut c = self.conn.try_borrow_mut().map_err(|_| failure())?;
+        c.savepoint(STEP_SAVEPOINT).map_err(pg)?;
+        self.step = true;
+        Ok(())
+    }
+
+    fn end_step(&mut self, keep: bool) -> Result<(), Refusal> {
+        if !self.step {
+            return Err(failure());
+        }
+        self.step = false;
+        let mut c = self.conn.try_borrow_mut().map_err(|_| failure())?;
+        if !keep {
+            c.rollback_to_savepoint(STEP_SAVEPOINT).map_err(pg)?;
+        }
+        c.release_savepoint(STEP_SAVEPOINT).map_err(pg)
+    }
+
+    fn schema_set(&self) -> &SchemaSet {
+        self.set
+    }
+
+    /// The checks of `ont_sql::Write::append` in its order, then the rows.
+    fn append(&mut self, edit: &Edit) -> Result<i64, Refusal> {
+        let Edit {
+            object_type,
+            key,
+            scope,
+            observation,
+            ingested_at: _,
+        } = edit;
+        let schema = self.schema;
+        // (a)
+        ont_core::observation_payload(observation).map_err(|e| refusal(e.code()))?;
+        // (b)
+        let id = Id {
+            object_type: object_type.clone(),
+            namespace: schema.namespace.clone(),
+            native_key: key.clone(),
+        };
+        id.validate().map_err(|_| refusal("invalid_request"))?;
+        // (b2)
+        if observation.change == Change::Initial && observation.supersedes.is_some() {
+            return Err(violation(codes::INVALID_CHANGE_KIND, "/supersedes"));
+        }
+        // (c)
+        observation
+            .validate()
+            .map_err(|_| refusal("invalid_evidence"))?;
+        // (d)
+        if !schema.object_types.contains_key(object_type) {
+            return Err(violation(
+                codes::UNKNOWN_TYPE,
+                format!("/object_types/{}", esc(object_type)),
+            ));
+        }
+        // (e)
+        let Scope::Domain {
+            namespace,
+            domain,
+            keys,
+        } = scope
+        else {
+            return Err(violation(codes::SCOPE_DOMAIN_MISMATCH, "/scope"));
+        };
+        if *domain != schema.domain {
+            return Err(violation(codes::SCOPE_DOMAIN_MISMATCH, "/scope/domain"));
+        }
+        if *namespace != schema.namespace {
+            return Err(violation(
+                codes::SCOPE_NAMESPACE_MISMATCH,
+                "/scope/namespace",
+            ));
+        }
+        let declared: BTreeSet<&str> = schema.scope_keys.iter().map(String::as_str).collect();
+        let given: BTreeSet<&str> = keys.keys().map(String::as_str).collect();
+        if keys.iter().any(|(k, v)| k.is_empty() || v.is_empty()) || given != declared {
+            return Err(violation(codes::SCOPE_KEYS_MISMATCH, "/scope/keys"));
+        }
+        // (f)
+        if observation.change == Change::Backfill {
+            return Err(violation(codes::INVALID_CHANGE_KIND, "/change"));
+        }
+        // (g)
+        if observation.change != Change::Retraction {
+            self.set
+                .validate_fields(object_type, &observation.fields)
+                .map_err(|v| schema_refusal(vec![v]))?;
+            if let Some(props) = schema.object_types.get(object_type).map(|t| &t.properties) {
+                for (name, prop) in props {
+                    if let Some(Knowledge::Value(v)) = observation.fields.get(name) {
+                        check_ref_namespaces(
+                            self.set,
+                            &prop.ty,
+                            v,
+                            &format!("/fields/{}", esc(name)),
+                        )?;
+                    }
+                }
+            }
+        }
+        self.write_edit(edit)
+    }
+
+    fn renew(
+        &mut self,
+        object_type: &str,
+        key: &str,
+        observed_at: u64,
+        fresh_until: u64,
+    ) -> Result<(), Refusal> {
+        let rd = self.rd();
+        let head = rd
+            .head(object_type, key)?
+            .filter(|h| !h.retracted)
+            .ok_or_else(|| refusal("revision_conflict"))?;
+        let row = rd.head_row(&head)?;
+        if observed_at < row.observed_at {
+            return Err(refusal("renewal_goes_back"));
+        }
+        let observation = Observation {
+            revision: row.revision,
+            source_revision: row.source_revision,
+            observed_at,
+            fresh_until,
+            change: row.change,
+            supersedes: row.supersedes,
+            coverage: row.coverage,
+            fields: head.fields,
+            lineage: row.lineage,
+        };
+        observation
+            .validate()
+            .map_err(|_| refusal("invalid_evidence"))?;
+        ont_core::observation_payload(&observation).map_err(|e| refusal(e.code()))?;
+        let changed = self
+            .q(
+                &format!(
+                    "UPDATE {}.history SET observed_at=$1, fresh_until=$2 WHERE sequence=$3",
+                    self.schema_q
+                ),
+                &[
+                    PgParam::int8(to_i64(observed_at)?),
+                    PgParam::int8(to_i64(fresh_until)?),
+                    PgParam::int8(head.sequence),
+                ],
+            )?
+            .rows_affected();
+        if changed != 1 {
+            return Err(failure());
+        }
+        Ok(())
+    }
+
+    fn log_action(&mut self, row: &ActionRow) -> Result<i64, Refusal> {
+        let shape = match row.outcome.as_str() {
+            "applied" => row.action_id.is_some() && row.code.is_none() && row.failed.is_none(),
+            "refused" => row.action_id.is_none() && row.code.is_some() && row.edits.is_empty(),
+            _ => false,
+        };
+        if !shape {
+            return Err(refusal("invalid_action_row"));
+        }
+        let s = self.schema_q.clone();
+        let mut seen = BTreeSet::new();
+        let mut edits = Vec::new();
+        for sequence in &row.edits {
+            if !seen.insert(*sequence) {
+                return Err(refusal("unknown_edit"));
+            }
+            let found = self.q(
+                &format!("SELECT type,key,revision,change FROM {s}.history WHERE sequence=$1"),
+                &[PgParam::int8(*sequence)],
+            )?;
+            let Some(r) = found.rows.first() else {
+                return Err(refusal("unknown_edit"));
+            };
+            let (object_type, native_key, revision, change) =
+                (txt(r, 0)?, txt(r, 1)?, txt(r, 2)?, txt(r, 3)?);
+            let logged = self.exists(
+                &format!("SELECT EXISTS(SELECT 1 FROM {s}.action_edits WHERE history_sequence=$1)"),
+                &[PgParam::int8(*sequence)],
+            )?;
+            if logged {
+                return Err(refusal("unknown_edit"));
+            }
+            let change: Change = decode_word!(change)?;
+            let id = Id {
+                object_type,
+                namespace: self.schema.namespace.clone(),
+                native_key,
+            };
+            edits.push(json!({"id": id, "revision": revision, "change": change}));
+        }
+        if let Some(action_id) = &row.action_id {
+            let duplicate = self.exists(
+                &format!("SELECT EXISTS(SELECT 1 FROM {s}.action_log WHERE action_id=$1)"),
+                &[PgParam::text(action_id.clone())],
+            )?;
+            if duplicate {
+                return Err(refusal("duplicate_action_id"));
+            }
+        }
+        let text = |v: Option<String>| match v {
+            Some(t) => PgParam::text(t),
+            None => PgParam::null(OID_TEXT),
+        };
+        let failed = row.failed.as_ref().map(|v| json_text!(v)).transpose()?;
+        let elapsed = match row.elapsed_ms {
+            Some(ms) => PgParam::int8(to_i64(ms)?),
+            None => PgParam::null(OID_INT8),
+        };
+        let seq = self.returning(
+            &format!("INSERT INTO {s}.action_log(action_id,action_type,domain,schema_domain,schema_version,actor,submitted_at,parameters,basis,edits,outcome,code,failed,request_id,elapsed_ms,functions) VALUES ($1,$2,$3,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING seq"),
+            &[
+                text(row.action_id.clone()),
+                PgParam::text(row.action_type.clone()),
+                PgParam::text(DOMAIN),
+                PgParam::int8(to_i64(self.pin.version)?),
+                PgParam::text(json_text!(&row.actor)?),
+                PgParam::int8(to_i64(row.submitted_at)?),
+                PgParam::text(json_text!(&row.parameters)?),
+                PgParam::text(json_text!(&row.basis)?),
+                PgParam::text(json_text!(&edits)?),
+                PgParam::text(row.outcome.clone()),
+                text(row.code.clone()),
+                text(failed),
+                text(row.request_id.clone()),
+                elapsed,
+                PgParam::text(json_text!(&row.functions)?),
+            ],
+        )?;
+        for (ordinal, sequence) in row.edits.iter().enumerate() {
+            let ordinal = i64::try_from(ordinal).map_err(|_| refusal("value_out_of_range"))?;
+            self.q(
+                &format!("INSERT INTO {s}.action_edits(action_seq,ordinal,history_sequence) VALUES ($1,$2,$3)"),
+                &[
+                    PgParam::int8(seq),
+                    PgParam::int8(ordinal),
+                    PgParam::int8(*sequence),
+                ],
+            )?;
+        }
+        Ok(seq)
+    }
+
+    fn log_fn_call(&mut self, call: &FnCall) -> Result<i64, Refusal> {
+        let Some(def) = self.schema.functions.get(&call.function) else {
+            return Err(refusal("unknown_function"));
+        };
+        if call.kind != def.kind.as_str()
+            || !valid_digest(&call.text_sha256)
+            || !valid_digest(&call.parameters_sha256)
+        {
+            return Err(refusal("invalid_fn_call"));
+        }
+        let (outcome, code, answer, answer_sha256) = match &call.answer {
+            Ok(v) => {
+                let text = json_text!(v)?;
+                let digest = sha256_hex(text.as_bytes());
+                let kept = (text.len() <= MAX_LOGGED_ANSWER_BYTES).then_some(text);
+                let kept = match kept {
+                    Some(text) if !self.repeats(call, &digest)? => Some(text),
+                    _ => None,
+                };
+                ("answered", None, kept, Some(digest))
+            }
+            Err(c) => ("refused", Some(c.clone()), None, None),
+        };
+        let text = |v: Option<String>| match v {
+            Some(t) => PgParam::text(t),
+            None => PgParam::null(OID_TEXT),
+        };
+        let action_seq = match call.action_seq {
+            Some(seq) => PgParam::int8(to_i64(seq)?),
+            None => PgParam::null(OID_INT8),
+        };
+        self.returning(
+            &format!("INSERT INTO {}.fn_calls(function,kind,schema_version,schema_sha256,text_sha256,actor,called_at,parameters_sha256,outcome,code,answer,answer_sha256,elapsed_ms,action_seq) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING seq", self.schema_q),
+            &[
+                PgParam::text(call.function.clone()),
+                PgParam::text(call.kind.clone()),
+                PgParam::int8(to_i64(self.pin.version)?),
+                PgParam::text(self.pin.sha256.clone()),
+                PgParam::text(call.text_sha256.clone()),
+                PgParam::text(json_text!(&call.actor)?),
+                PgParam::int8(to_i64(call.called_at)?),
+                PgParam::text(call.parameters_sha256.clone()),
+                PgParam::text(outcome),
+                text(code),
+                text(answer),
+                text(answer_sha256),
+                PgParam::int8(to_i64(call.elapsed_ms)?),
+                action_seq,
+            ],
+        )
+    }
+
+    /// One domain only: every domain is `unknown_domain` (R27).
+    fn snapshot_of(&self, _domain: &str) -> Result<PgSnapshot, Refusal> {
+        Err(refusal("unknown_domain"))
+    }
+}
