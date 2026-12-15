@@ -459,12 +459,12 @@ fn call_step(
             Refusal::new("function_kind_unsupported").with("kind", json!("program")),
         ));
     }
-    let connection = DomainRead::connection(w);
-    let types =
-        ont_sql::types_read(connection, schema, def).map_err(|r| named(select_refusal(r)))?;
+    let types = w
+        .types_read(schema, def)
+        .map_err(|r| named(select_refusal(r)))?;
     let principal = Principal::bind_role(set, role.as_deref())?;
     select_granted(principal.view(), schema, &types).map_err(named)?;
-    let rows = ont_sql::run_select(connection, schema, def, &checked, ctx.now);
+    let rows = w.run_select(schema, def, &checked, ctx.now);
     let answer = sql_function_answer(schema, def, rows).map_err(named)?;
     let mut out = Map::new();
     out.insert("outcome".into(), json!("answered"));
