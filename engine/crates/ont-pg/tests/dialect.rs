@@ -95,6 +95,143 @@ fn refuses_what_is_not_one_select_over_views() {
     assert_eq!(ok("SELECT 1;  "), "SELECT 1");
 }
 
+// spec: specs/ont/store-pg.md#R15
+// spec: specs/ont/store-pg.md#R17
+#[test]
+fn refuses_quoted_calls_parenthesized_from_table_and_into() {
+    let denied = |sql: &str| match tr(sql, &[]) {
+        Err(SelectRefusal::Denied { action, name }) => (action, name.unwrap_or_default()),
+        other => panic!("{sql}: {other:?}"),
+    };
+    // Quoted and schema-qualified function calls.
+    assert_eq!(
+        denied(r#"SELECT "pg_read_file"('x')"#),
+        ("function", "pg_read_file".into())
+    );
+    assert_eq!(
+        denied(r#"SELECT "pg_sleep"(1)"#),
+        ("function", "pg_sleep".into())
+    );
+    assert_eq!(
+        denied("SELECT `pg_sleep`(1)"),
+        ("function", "pg_sleep".into())
+    );
+    assert_eq!(
+        denied("SELECT [pg_sleep](1)"),
+        ("function", "pg_sleep".into())
+    );
+    assert_eq!(
+        denied(r#"SELECT pg_catalog."pg_read_file"('x')"#),
+        ("function", "pg_read_file".into())
+    );
+    assert_eq!(
+        denied("SELECT other_schema.lower('x')"),
+        ("function", "lower".into())
+    );
+    assert_eq!(
+        denied(r#"SELECT "other_schema".lower('x')"#),
+        ("function", "lower".into())
+    );
+    assert_eq!(
+        denied(r#"SELECT "lower"('x')"#),
+        ("function", "lower".into())
+    );
+    assert_eq!(
+        denied("SELECT other_schema.cast(1 AS text)"),
+        ("function", "cast".into())
+    );
+    assert_eq!(
+        denied(r#"SELECT * FROM "json_each"(tags)"#),
+        ("function", "json_each".into())
+    );
+    // Parenthesized FROM table expressions and TABLE shorthand.
+    assert_eq!(
+        denied("SELECT * FROM (ont_desk.heads AS a JOIN ont_desk.heads AS b ON TRUE)"),
+        ("read", "ont_desk".into())
+    );
+    assert_eq!(
+        denied(
+            "SELECT * FROM (pg_catalog.pg_class AS a JOIN pg_catalog.pg_namespace AS b ON TRUE)"
+        ),
+        ("read", "pg_catalog".into())
+    );
+    assert_eq!(denied("SELECT * FROM (heads)"), ("read", "heads".into()));
+    assert_eq!(
+        denied("SELECT * FROM ((ont_desk.heads AS a JOIN ont_desk.heads AS b ON TRUE))"),
+        ("read", "ont_desk".into())
+    );
+    assert_eq!(
+        denied("SELECT * FROM (object_desk_task AS a JOIN ont_desk.heads AS b ON TRUE)"),
+        ("read", "ont_desk".into())
+    );
+    assert_eq!(
+        denied(
+            "SELECT * FROM (SELECT _key FROM object_desk_task) AS a JOIN (ont_desk.heads AS b JOIN ont_desk.heads AS c ON TRUE) ON TRUE"
+        ),
+        ("read", "ont_desk".into())
+    );
+    assert_eq!(
+        denied("SELECT * FROM (TABLE ont_desk.heads) AS t"),
+        ("statement", "table".into())
+    );
+    assert_eq!(
+        denied("SELECT _key FROM object_desk_task UNION ALL TABLE ont_desk.heads"),
+        ("statement", "table".into())
+    );
+    assert_eq!(
+        denied("SELECT 1 WHERE EXISTS (TABLE ont_desk.heads)"),
+        ("statement", "table".into())
+    );
+    assert_eq!(
+        ok("SELECT * FROM (object_desk_task AS a JOIN object_desk_task AS b ON a._key = b._key)"),
+        format!("SELECT * FROM ({T} AS a JOIN {T} AS b ON a._key = b._key)")
+    );
+    assert_eq!(
+        ok(
+            "SELECT * FROM ((object_desk_task AS a JOIN object_desk_task AS b ON a._key = b._key) LEFT JOIN object_desk_task AS c ON c._key = a._key)"
+        ),
+        format!(
+            "SELECT * FROM (({T} AS a JOIN {T} AS b ON a._key = b._key) LEFT JOIN {T} AS c ON c._key = a._key)"
+        )
+    );
+    // SELECT ... INTO, nested WITH, and locking FOR clauses.
+    assert_eq!(
+        denied("SELECT _key INTO TEMP leaked FROM object_desk_task"),
+        ("statement", "into".into())
+    );
+    assert_eq!(
+        denied("SELECT _key INTO leaked FROM object_desk_task"),
+        ("statement", "into".into())
+    );
+    assert_eq!(
+        denied("SELECT _key FROM object_desk_task INTO TEMP leaked"),
+        ("statement", "into".into())
+    );
+    assert_eq!(
+        denied("SELECT (WITH x AS (SELECT 1) SELECT * FROM x)"),
+        ("statement", "with".into())
+    );
+    assert_eq!(
+        denied(
+            "SELECT * FROM (WITH x AS (DELETE FROM object_desk_task RETURNING 1) SELECT * FROM x) AS t"
+        ),
+        ("statement", "with".into())
+    );
+    assert_eq!(
+        denied("SELECT _key FROM object_desk_task FOR UPDATE"),
+        ("statement", "for".into())
+    );
+    assert_eq!(
+        denied("SELECT _key FROM object_desk_task AS t FOR SHARE"),
+        ("statement", "for".into())
+    );
+    assert_eq!(
+        ok(r#"SELECT "into", "with", "table", "for" FROM object_desk_task"#),
+        format!(r#"SELECT "into", "with", "table", "for" FROM {T}"#)
+    );
+    assert!(prepare_err("SELECT * FROM ()").contains("table"));
+}
+
 // spec: specs/ont/store-pg.md#R16
 #[test]
 fn numbers_parameters_in_declared_order() {

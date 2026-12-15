@@ -73,11 +73,13 @@ const KEYWORDS: &[&str] = &[
 const AFTER_TABLE: &[&str] = &[
     "cross",
     "except",
+    "for",
     "full",
     "group",
     "having",
     "inner",
     "intersect",
+    "into",
     "join",
     "left",
     "limit",
@@ -86,12 +88,16 @@ const AFTER_TABLE: &[&str] = &[
     "order",
     "outer",
     "right",
+    "table",
     "union",
     "using",
     "where",
     "window",
+    "with",
     "offset",
 ];
+/// Clause or statement keywords forbidden inside a read-only SELECT (R15).
+const FORBIDDEN_KEYWORDS: &[&str] = &["for", "into", "table", "with"];
 /// Words that end a FROM clause at their depth.
 const END_FROM: &[&str] = &[
     "where",
@@ -228,6 +234,10 @@ fn sig(t: &[Tok], mut i: usize) -> Option<usize> {
         i += 1;
     }
     None
+}
+/// The index of the last token before `i` that is not a space.
+fn prev_sig(t: &[Tok], i: usize) -> Option<usize> {
+    t.get(..i)?.iter().rposition(|x| *x != Tok::Space)
 }
 fn word(t: &[Tok], i: Option<usize>) -> Option<String> {
     match i.and_then(|i| t.get(i)) {
@@ -381,7 +391,11 @@ struct Clause {
 impl Rewrite {
     /// The tokens of one depth; each parenthesis is a depth of its own.
     fn seq(&self, t: &[Tok]) -> Result<String, SelectRefusal> {
-        let (mut out, mut st, mut operand, mut i) = (String::new(), Clause::default(), false, 0);
+        self.seq_with(t, Clause::default())
+    }
+
+    fn seq_with(&self, t: &[Tok], mut st: Clause) -> Result<String, SelectRefusal> {
+        let (mut out, mut operand, mut i) = (String::new(), false, 0);
         let mut prev = String::new();
         while let Some(tok) = t.get(i) {
             if !matches!(tok, Tok::Space | Tok::Word(_)) {
@@ -401,7 +415,12 @@ impl Rewrite {
             match tok {
                 Tok::Space => out.push(' '),
                 Tok::Str(s) => (operand, out) = (true, out + &literal(s)),
-                Tok::Ident(s) => (operand, out) = (true, out + &quoted(s)),
+                Tok::Ident(s) => {
+                    if is_punct(t, sig(t, i + 1), "(") {
+                        return Err(denied("function", s));
+                    }
+                    (operand, out) = (true, out + &quoted(s));
+                }
                 Tok::Num(n) => (operand, out) = (true, out + n),
                 Tok::Param(p) => {
                     let n = self
@@ -433,6 +452,12 @@ impl Rewrite {
                     let next = sig(t, i + 1);
                     if matches!(t.get(i + 1), Some(Tok::Str(_))) {
                         return Err(prepare(format!("the literal prefix {w} is not supported")));
+                    }
+                    if is_punct(t, next, "(") && is_punct(t, prev_sig(t, i), ".") {
+                        return Err(denied("function", &lw));
+                    }
+                    if FORBIDDEN_KEYWORDS.contains(&lw.as_str()) {
+                        return Err(denied("statement", &lw));
                     }
                     let not_like_expr = prev == "not"
                         && matches!(lw.as_str(), "like" | "glob")
@@ -509,20 +534,38 @@ impl Rewrite {
         let mut i = match &t[i] {
             Tok::Punct(p) if p == "(" => {
                 let end = close(t, i)?;
-                out.push_str(&format!("({})", self.seq(&t[i + 1..end])?));
+                let inner = &t[i + 1..end];
+                let first = sig(inner, 0).ok_or_else(|| prepare("a table is expected"))?;
+                let body = if word(inner, Some(first)).as_deref() == Some("select") {
+                    self.seq(inner)?
+                } else {
+                    self.seq_with(
+                        inner,
+                        Clause {
+                            in_from: true,
+                            expect_table: true,
+                            cross: false,
+                            join_on: false,
+                        },
+                    )?
+                };
+                out.push_str(&format!("({body})"));
                 end + 1
             }
             Tok::Word(_) | Tok::Ident(_) => {
-                let name = match &t[i] {
-                    Tok::Ident(s) => s.clone(),
-                    _ => word(t, Some(i)).unwrap_or_default(),
+                let (is_word, name) = match &t[i] {
+                    Tok::Ident(s) => (false, s.clone()),
+                    _ => (true, word(t, Some(i)).unwrap_or_default()),
                 };
+                if is_word && FORBIDDEN_KEYWORDS.contains(&name.as_str()) {
+                    return Err(denied("statement", &name));
+                }
                 let next = sig(t, i + 1);
                 if is_punct(t, next, ".") {
                     return Err(denied("read", &name));
                 }
                 if is_punct(t, next, "(") {
-                    if name != "json_each" {
+                    if !is_word || name != "json_each" {
                         return Err(denied("function", &name));
                     }
                     let open = next.unwrap_or(i);
