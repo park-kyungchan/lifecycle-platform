@@ -6,7 +6,10 @@
 //! list, asked as the stage, and `hook`, the host's Git hook `pre-commit` run for the stage's own
 //! worktree; besides `checked`, the stage's report of a call it ran here after the door's answer
 //! to `check`, from which the door appends the call's row. Every request leaves one line of the
-//! door's record. `ap fn <name>` is the client of
+//! door's record. Besides, the single operation `deliver_run` (R14): the rule engine, as its own
+//! principal and role, asks the host's delivery service `ap-deliver.service` to start, without
+//! waiting for it; the service runs `ap deliver` on its fixed request file. Over the socket the
+//! verb `deliver_run` is refused to every stage. `ap fn <name>` is the client of
 //! `fn`, `ap hook pre-commit` of `hook`, `ap check` under `AP_DOOR` the client of `check`. The bytes between the two ends are
 //! this crate's own: the request is one line of JSON; the answer is frames of one tag byte and a
 //! four-byte big-endian length, the two output streams as they are produced, then one closing
@@ -65,6 +68,19 @@ const DEFAULT_LOG: &str = "/var/lib/agent-platform/door.jsonl";
 const NAME_MAX: usize = 200;
 /// The longest input of `ap fn` (R8).
 const INPUT_MAX: usize = 60_000;
+/// The roles that may ask for `deliver_run` (R14).
+pub const DELIVERERS: [&str; 2] = ["rule", "lead"];
+/// The one principal that may ask for `deliver_run` (R14): the rule engine's own, root on this
+/// host. A stage (`stage`) and the PC (`ts:` principals of `deploy/roles.json`) are refused.
+pub const DELIVER_PRINCIPAL: &str = "uid:0";
+/// The delivery service `deliver_run` starts (R14): `ap deliver` with its fixed request on its
+/// standard input (`deploy/ap-deliver.service`).
+pub const DELIVER_SERVICE: &str = "ap-deliver.service";
+/// The fixed request file of the delivery service (`StandardInput=` of `deploy/ap-deliver.service`);
+/// its member `state` names the directory of the record `last.json` (`specs/ap/deliver.md` R35).
+pub const DELIVER_REQUEST: &str = "/etc/agent-platform/deliver.json";
+/// The bound of one `systemctl` call of `deliver_run` and `deliver_state` (R14).
+const DELIVER_CALL_MS: u64 = 30_000;
 /// The longest path a socket address holds, without its NUL.
 const ADDRESS_MAX: usize = 107;
 /// The tags of the answer's frames.
@@ -596,6 +612,7 @@ fn asked(shared: &Shared, line: Option<&[u8]>) -> Asked {
         Some("checked") => Some("checked"),
         Some("fn") => Some("fn"),
         Some("hook") => Some("hook"),
+        Some("deliver_run") => Some("deliver_run"),
         _ => None,
     };
     let name = match verb {
@@ -635,6 +652,7 @@ fn asked(shared: &Shared, line: Option<&[u8]>) -> Asked {
             ),
             Some("fn") => (&["door", "verb", "name", "input"], &[]),
             Some("hook") => (&["door", "verb", "dir", "index"], &[]),
+            Some("deliver_run") => (&["door", "verb"], &[]),
             _ => return invalid("verb"),
         };
         if o.keys().any(|k| !members.contains(&k.as_str())) {
@@ -648,6 +666,7 @@ fn asked(shared: &Shared, line: Option<&[u8]>) -> Asked {
             Some("check") => check_of(shared, o, &mut form),
             Some("checked") => checked_of(shared, o),
             Some("hook") => hook_of(shared, o),
+            Some("deliver_run") => deliver_run_of(shared),
             _ => fn_of(o),
         }
     })();
@@ -840,6 +859,19 @@ fn hook_of(shared: &Shared, o: &serde_json::Map<String, Value>) -> Result<What, 
         return not_admitted("objects");
     }
     Ok(What::Hook(cwd.clone(), file, index.to_owned()))
+}
+/// A `deliver_run` request over the socket (R14): asked by a stage, which is never the rule
+/// engine's principal, so it is refused, by its role first: `not_admitted` `role` for a role other
+/// than `rule` or `lead`, else `not_admitted` `principal`. Nothing is started.
+fn deliver_run_of(shared: &Shared) -> Result<What, Refusal> {
+    let caller = Caller {
+        principal: "stage",
+        role: &shared.stage.role,
+    };
+    match admit_deliver(&caller) {
+        Err(refusal) => Err(refusal),
+        Ok(()) => not_admitted("principal"),
+    }
 }
 /// A `fn` request (R5).
 fn fn_of(o: &serde_json::Map<String, Value>) -> Result<What, Refusal> {
@@ -1546,6 +1578,119 @@ pub(crate) fn ask_call(
             _ => return None,
         }
     }
+}
+
+/// Who asks for `deliver_run` (R14): the principal as `deploy/roles.json` names one (`uid:0`, a
+/// `ts:` principal of the PC) or `stage` for a stage's door, and the role it claims.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Caller<'a> {
+    pub principal: &'a str,
+    pub role: &'a str,
+}
+impl Caller<'static> {
+    /// The rule engine `ap orchestrate tick` (`ap-orchestrate.service`, root, agent
+    /// `ap-orchestrate`), claiming the role `rule`.
+    pub const RULE_ENGINE: Caller<'static> = Caller {
+        principal: DELIVER_PRINCIPAL,
+        role: "rule",
+    };
+}
+/// Why `deliver_run` did not start the service (R14).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeliverError {
+    /// The caller is not admitted: the code `not_admitted` and the field (`role`, `principal`).
+    Refused(&'static str, &'static str),
+    /// `systemctl` could not be called or did not accept the start: its reason, which a later
+    /// request may not meet.
+    Failed(String),
+}
+/// The admission of `deliver_run` (R14): the role first (`rule` or `lead`), then the principal
+/// (the rule engine's own, `uid:0`).
+fn admit_deliver(caller: &Caller) -> Result<(), Refusal> {
+    if !DELIVERERS.contains(&caller.role) {
+        return not_admitted("role");
+    }
+    if caller.principal != DELIVER_PRINCIPAL {
+        return not_admitted("principal");
+    }
+    Ok(())
+}
+/// The operation `deliver_run` (R14): for an admitted caller, one call `systemctl start --no-block
+/// ap-deliver.service`, which queues the start of the delivery service and returns at once: the
+/// service runs `ap deliver` with the fixed request file and no word of the caller, and a start
+/// asked while one is queued or running joins it, so one delivery runs at a time. It runs no
+/// build, names no path, starts no shell and waits for no delivery.
+pub fn deliver_run(s: &mut impl System, caller: &Caller) -> Result<(), DeliverError> {
+    admit_deliver(caller).map_err(|(code, field)| DeliverError::Refused(code, field))?;
+    let words = crate::host::args(&["start", "--no-block", DELIVER_SERVICE]);
+    match s.call("systemctl", &words, &Value::Null, DELIVER_CALL_MS) {
+        Ok(r) if r.success && r.exit == Some(0) => Ok(()),
+        Ok(r) => Err(DeliverError::Failed(match r.exit {
+            Some(n) => format!("systemctl_exit_{n}"),
+            None => "systemctl_killed".to_owned(),
+        })),
+        Err(f) => Err(DeliverError::Failed(format!("systemctl_{}", f.code))),
+    }
+}
+/// What the delivery service shows (R14): whether it runs (its `ActiveState` is `activating`,
+/// `active`, `deactivating`, `reloading` or `refreshing`), the exit status of its last run
+/// (`ExecMainStatus`), and the bytes of the record of `ap deliver`, `<state>/last.json` of the
+/// fixed request (`specs/ap/deliver.md` R35), None when there is no such file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliverState {
+    pub running: bool,
+    pub exit: Option<i32>,
+    pub record: Option<Vec<u8>>,
+}
+/// Reads what the delivery service shows (R14) with one `systemctl show` and the read of its
+/// record, the path of which comes from the member `state` (an absolute path) of the fixed
+/// request; else the reason it cannot be read.
+pub fn deliver_state(s: &mut impl System) -> Result<DeliverState, String> {
+    let words = crate::host::args(&[
+        "show",
+        DELIVER_SERVICE,
+        "--property=ActiveState",
+        "--property=ExecMainStatus",
+    ]);
+    let shown = match s.call("systemctl", &words, &Value::Null, DELIVER_CALL_MS) {
+        Ok(r) if r.success => String::from_utf8_lossy(&r.stdout).into_owned(),
+        Ok(_) => return Err("systemctl_show_failed".to_owned()),
+        Err(f) => return Err(format!("systemctl_{}", f.code)),
+    };
+    let value = |key: &str| {
+        shown
+            .lines()
+            .find_map(|l| l.trim().strip_prefix(key)?.strip_prefix('='))
+            .map(str::to_owned)
+    };
+    let Some(active) = value("ActiveState") else {
+        return Err("systemctl_show_unreadable".to_owned());
+    };
+    let running = matches!(
+        active.as_str(),
+        "activating" | "active" | "deactivating" | "reloading" | "refreshing"
+    );
+    let exit = value("ExecMainStatus").and_then(|n| n.trim().parse::<i32>().ok());
+    let request: Value = s
+        .read(DELIVER_REQUEST)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .ok_or_else(|| "request_unreadable".to_owned())?;
+    let state = request["state"]
+        .as_str()
+        .filter(|p| p.starts_with('/') && !p.contains('\0'))
+        .ok_or_else(|| "request_unreadable".to_owned())?;
+    let last = Path::new(state).join("last.json");
+    let record = match s.read(&last.to_string_lossy()) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Err("record_unreadable".to_owned()),
+    };
+    Ok(DeliverState {
+        running,
+        exit,
+        record,
+    })
 }
 
 /// `ap fn --help`.

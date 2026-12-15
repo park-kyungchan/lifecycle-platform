@@ -4190,3 +4190,235 @@ fn r27_an_untracked_file_naming_check_skips_still_owes_it() {
         }
     }
 }
+
+/// The host of the operation `deliver_run` (R14): `systemctl` noted and answered by the test, and
+/// the two files `deliver_state` reads, held here.
+struct DeliverHost {
+    calls: Vec<(String, Vec<String>)>,
+    start: Answer,
+    shown: Answer,
+    files: BTreeMap<String, Vec<u8>>,
+}
+fn answer(success: bool, exit: i32, out: &str) -> Answer {
+    Ok(Reply {
+        success,
+        exit: Some(exit),
+        bytes: out.as_bytes().to_vec(),
+        stdout: out.as_bytes().to_vec(),
+    })
+}
+fn copy(a: &Answer) -> Answer {
+    match a {
+        Ok(r) => Ok(Reply {
+            success: r.success,
+            exit: r.exit,
+            bytes: r.bytes.clone(),
+            stdout: r.stdout.clone(),
+        }),
+        Err(f) => Err(Failure {
+            code: f.code,
+            field: f.field.clone(),
+            detail: f.detail.clone(),
+        }),
+    }
+}
+impl DeliverHost {
+    fn new() -> Self {
+        let mut files = BTreeMap::new();
+        files.insert(
+            ap::door::DELIVER_REQUEST.to_owned(),
+            br#"{"repository":"o/r","state":"/fake/deliver"}"#.to_vec(),
+        );
+        Self {
+            calls: Vec::new(),
+            start: answer(true, 0, ""),
+            shown: answer(true, 0, "ActiveState=inactive\nExecMainStatus=0\n"),
+            files,
+        }
+    }
+}
+impl System for DeliverHost {
+    fn call(&mut self, program: &str, args: &[String], _input: &Value, _ms: u64) -> Answer {
+        self.calls.push((program.to_owned(), args.to_vec()));
+        assert_eq!(program, "systemctl", "the operation calls systemctl alone");
+        match args.first().map(String::as_str) {
+            Some("start") => copy(&self.start),
+            _ => copy(&self.shown),
+        }
+    }
+    fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+        (self.files.get(path).cloned()).ok_or_else(|| std::io::ErrorKind::NotFound.into())
+    }
+}
+
+// spec: specs/ap/door.md#R14
+#[test]
+fn r14_deliver_run_admits_the_rule_engine_and_starts_the_service_without_waiting() {
+    use ap::door::{Caller, DeliverError, deliver_run};
+    // The rule engine (uid 0, role rule) and a Lead of this host's root: one queued start, the
+    // fixed service and no word of the caller.
+    for caller in [
+        Caller::RULE_ENGINE,
+        Caller {
+            principal: "uid:0",
+            role: "lead",
+        },
+    ] {
+        let mut h = DeliverHost::new();
+        assert_eq!(deliver_run(&mut h, &caller), Ok(()), "{caller:?}");
+        let want: Vec<String> = ["start", "--no-block", "ap-deliver.service"]
+            .map(str::to_owned)
+            .to_vec();
+        assert_eq!(h.calls, [("systemctl".to_owned(), want)], "{caller:?}");
+    }
+    // Every other role, then a principal of a stage or of the PC: refused, nothing called.
+    let refusals = [
+        ("uid:0", "implementer", "role"),
+        ("uid:0", "fixer", "role"),
+        ("uid:0", "verifier", "role"),
+        ("uid:0", "reviewer", "role"),
+        ("uid:0", "writer", "role"),
+        ("uid:0", "dispatch", "role"),
+        ("uid:0", "deliver", "role"),
+        ("uid:0", "watch", "role"),
+        ("ts:someone@github", "lead", "principal"),
+        ("ts:someone@github", "rule", "principal"),
+        ("stage", "lead", "principal"),
+        ("stage", "rule", "principal"),
+        ("uid:1000", "rule", "principal"),
+        ("stage", "implementer", "role"),
+    ];
+    for (principal, role, field) in refusals {
+        let mut h = DeliverHost::new();
+        let got = deliver_run(&mut h, &Caller { principal, role });
+        assert_eq!(
+            got,
+            Err(DeliverError::Refused("not_admitted", field)),
+            "{principal} {role}"
+        );
+        assert!(h.calls.is_empty(), "{principal} {role}");
+    }
+    // A start systemctl does not take, or cannot be run: the reason, nothing more.
+    let mut h = DeliverHost::new();
+    h.start = answer(false, 5, "");
+    assert_eq!(
+        deliver_run(&mut h, &Caller::RULE_ENGINE),
+        Err(DeliverError::Failed("systemctl_exit_5".to_owned()))
+    );
+    h.start = Err(Failure {
+        code: "timeout",
+        field: String::new(),
+        detail: Value::Null,
+    });
+    assert_eq!(
+        deliver_run(&mut h, &Caller::RULE_ENGINE),
+        Err(DeliverError::Failed("systemctl_timeout".to_owned()))
+    );
+}
+
+// spec: specs/ap/door.md#R14
+#[test]
+fn r14_deliver_state_reads_the_service_and_the_record_of_the_fixed_request() {
+    use ap::door::{DeliverState, deliver_state};
+    let mut h = DeliverHost::new();
+    // No record yet: the service ended, its last exit, no bytes.
+    assert_eq!(
+        deliver_state(&mut h),
+        Ok(DeliverState {
+            running: false,
+            exit: Some(0),
+            record: None
+        })
+    );
+    let shown = &h.calls[0];
+    assert_eq!(
+        shown.1,
+        [
+            "show",
+            "ap-deliver.service",
+            "--property=ActiveState",
+            "--property=ExecMainStatus"
+        ]
+    );
+    // The record under the request's `state`; a running service whatever the order of the lines.
+    h.files.insert(
+        "/fake/deliver/last.json".to_owned(),
+        b"{\"end\":\"current\"}".to_vec(),
+    );
+    for (active, running) in [
+        ("activating", true),
+        ("active", true),
+        ("deactivating", true),
+        ("reloading", true),
+        ("inactive", false),
+        ("failed", false),
+    ] {
+        h.shown = answer(
+            true,
+            0,
+            &format!("ExecMainStatus=4\nActiveState={active}\n"),
+        );
+        let got = deliver_state(&mut h).unwrap();
+        assert_eq!((got.running, got.exit), (running, Some(4)), "{active}");
+        assert_eq!(got.record.as_deref(), Some(&b"{\"end\":\"current\"}"[..]));
+    }
+    // What cannot be read is named.
+    h.shown = answer(true, 0, "Nothing=1\n");
+    assert_eq!(
+        deliver_state(&mut h),
+        Err("systemctl_show_unreadable".to_owned())
+    );
+    h.shown = answer(false, 1, "");
+    assert_eq!(
+        deliver_state(&mut h),
+        Err("systemctl_show_failed".to_owned())
+    );
+    h.shown = answer(true, 0, "ActiveState=inactive\n");
+    for request in [
+        &b"not json"[..],
+        br#"{"state":"relative/dir"}"#,
+        br#"{"state":7}"#,
+    ] {
+        h.files
+            .insert(ap::door::DELIVER_REQUEST.to_owned(), request.to_vec());
+        assert_eq!(deliver_state(&mut h), Err("request_unreadable".to_owned()));
+    }
+    h.files.remove(ap::door::DELIVER_REQUEST);
+    assert_eq!(deliver_state(&mut h), Err("request_unreadable".to_owned()));
+}
+
+// spec: specs/ap/door.md#R2
+// spec: specs/ap/door.md#R6
+// spec: specs/ap/door.md#R14
+#[test]
+fn r14_the_socket_refuses_deliver_run_to_every_stage_and_starts_nothing() {
+    if on_pc() {
+        return;
+    }
+    for role in ["implementer", "fixer", "verifier", "reviewer"] {
+        let f = Fake::new();
+        let door = f.door();
+        let r = f.request(role);
+        let running = f.start(r, true);
+        let (_, _, closing) = ask(&door, &json!({"door": 1, "verb": "deliver_run"}));
+        assert_eq!(closing, refused("not_admitted", "role"), "{role}");
+        let (_, _, closing) = ask(
+            &door,
+            &json!({"door": 1, "verb": "deliver_run", "path": "/x"}),
+        );
+        assert_eq!(closing, refused("invalid_request", "request"), "{role}");
+        let (f, result) = running.finish();
+        assert_eq!(result.unwrap().1, 0);
+        let lines: Vec<Value> = (f.lines("door.jsonl").into_iter())
+            .filter(|l| l["verb"] == "deliver_run")
+            .collect();
+        assert_eq!(lines.len(), 2, "{role}");
+        for l in &lines {
+            eight(l);
+            assert!(l["name"].is_null() && l["exit"].is_null(), "{l}");
+        }
+        assert_eq!(lines[0]["reason"], "not_admitted");
+        // Nothing was started for it: no `systemctl` is among the fakes' notes.
+        assert!(!f.text("ont.args").contains("ap-deliver"), "{role}");
+    }
+}
