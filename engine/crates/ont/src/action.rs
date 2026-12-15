@@ -1376,12 +1376,12 @@ struct Planner<'a> {
     set: &'a SchemaSet,
     snap: Snapshot,
     params: &'a BTreeMap<String, Value>,
-    /// The actor the log records for this call (R12, R13): `$actor.role`
-    /// and `$actor.trust` read it (R120).
+    /// The actor the action log entry of this call records (R12, R13):
+    /// its `role` is a rule's `$actor.role` (R120).
     actor: &'a Value,
-    /// Per edit revision, the properties its rule sets from `$actor.role` or
-    /// `$actor.trust`, as written (R120; `validate` shows them).
-    actor_values: BTreeMap<String, Map<String, Value>>,
+    /// Per index of a planned edit, the properties its rule set from
+    /// `$actor.role` and the value written (R120; `validate` shows them).
+    actor_values: BTreeMap<usize, Map<String, Value>>,
     action_id: String,
     now: u64,
     basis: BTreeMap<String, Value>,
@@ -1390,39 +1390,6 @@ struct Planner<'a> {
     overlay: BTreeMap<String, ObjectState>,
 }
 impl<'a> Planner<'a> {
-    /// `$actor.role` or `$actor.trust` (R120): the member of the actor the log
-    /// records, `rule_value_unavailable` when the actor holds none.
-    fn actor_member(&self, member: &str) -> Result<Value, Failure> {
-        let key = if member == "role" {
-            "role"
-        } else {
-            "actor_trust"
-        };
-        self.actor
-            .get(key)
-            .and_then(Value::as_str)
-            .map(|v| json!(v))
-            .ok_or_else(|| {
-                Refusal::new("rule_value_unavailable")
-                    .with("parameter", json!("actor"))
-                    .with("property", json!(member))
-                    .into()
-            })
-    }
-    /// Every `$actor.role` and `$actor.trust` in `v` has a value, whatever
-    /// else the value holds: an omitted optional parameter beside one does
-    /// not skip the refusal (R120).
-    fn check_actor(&self, v: &Value) -> Result<(), Failure> {
-        match v {
-            Value::String(s) => match s.strip_prefix("$actor.") {
-                Some(member @ ("role" | "trust")) => self.actor_member(member).map(|_| ()),
-                _ => Ok(()),
-            },
-            Value::Array(a) => a.iter().try_for_each(|x| self.check_actor(x)),
-            Value::Object(m) => m.values().try_for_each(|x| self.check_actor(x)),
-            _ => Ok(()),
-        }
-    }
     fn substitute(&mut self, v: &Value) -> Result<Option<Value>, Failure> {
         match v {
             Value::String(s) => {
@@ -1431,10 +1398,6 @@ impl<'a> Planner<'a> {
                 };
                 if p == "now" {
                     return Ok(Some(json!(application_time(self.now)?)));
-                }
-                // R120: the actor the engine resolved, never a parameter.
-                if let Some(member @ ("role" | "trust")) = p.strip_prefix("actor.") {
-                    return self.actor_member(member).map(Some);
                 }
                 if let Some((name, prop)) = p.split_once('.') {
                     let Some(value) = self.params.get(name) else {
@@ -1468,7 +1431,6 @@ impl<'a> Planner<'a> {
                 Ok(self.params.get(p).cloned())
             }
             Value::Array(values) => {
-                self.check_actor(v)?;
                 let mut out = Vec::new();
                 for value in values {
                     let Some(value) = self.substitute(value)? else {
@@ -1479,7 +1441,6 @@ impl<'a> Planner<'a> {
                 Ok(Some(Value::Array(out)))
             }
             Value::Object(values) => {
-                self.check_actor(v)?;
                 let mut out = Map::new();
                 for (key, value) in values {
                     let Some(value) = self.substitute(value)? else {
@@ -1727,7 +1688,6 @@ impl<'a> Planner<'a> {
         let mut edits = Vec::new();
         for rule in &at.rules {
             let first_edit = self.planned.len();
-            let first_out = edits.len();
             // Defensive: only Ontology-owned types.
             let targets: Vec<String> = [
                 rule.create_object.clone(),
@@ -1751,8 +1711,27 @@ impl<'a> Planner<'a> {
                     None => return Err(Refusal::new("unknown_type").into()),
                 }
             }
+            let first_out = edits.len();
             let mut set_map = BTreeMap::new();
+            let mut actor_set = Map::new();
             for (key, value) in &rule.set {
+                // R120: the role the log records, refused when it has none.
+                if rule.actor_role_value(self.schema, at, key) == Some(true) {
+                    let role = self
+                        .actor
+                        .get("role")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            Failure::from(
+                                Refusal::new("rule_value_unavailable")
+                                    .with("parameter", json!("actor"))
+                                    .with("property", json!("role")),
+                            )
+                        })?;
+                    actor_set.insert(key.clone(), json!(role));
+                    set_map.insert(key.clone(), json!(role));
+                    continue;
+                }
                 let value = match function_call(value) {
                     Some(call) => self.call_function(call, &mut run)?,
                     None => self.substitute(value)?,
@@ -1817,17 +1796,9 @@ impl<'a> Planner<'a> {
             } else if let Some(r) = &rule.clear_reference {
                 edits.extend(self.do_set_ref(at, rule, r, true)?);
             }
-            let actor_set: Map<String, Value> = rule
-                .set
-                .iter()
-                .filter(|(_, v)| uses_actor(v))
-                .filter_map(|(k, _)| set_map.get(k).map(|v| (k.clone(), v.clone())))
-                .collect();
             if !actor_set.is_empty() {
-                for edit in &edits[first_out..] {
-                    if let Some(rev) = edit.get("revision").and_then(Value::as_str) {
-                        self.actor_values.insert(rev.to_string(), actor_set.clone());
-                    }
+                for i in first_out..edits.len() {
+                    self.actor_values.insert(i, actor_set.clone());
                 }
             }
             let mut assignments: BTreeMap<String, Option<String>> = rule
@@ -2046,28 +2017,6 @@ pub(crate) fn application_time(secs: u64) -> Result<String, Failure> {
         &stamp[11..13],
         &stamp[13..15]
     ))
-}
-/// R120: a validate edit whose rule sets properties from `$actor.role` or
-/// `$actor.trust` carries `values`, those properties as apply writes them
-/// (the plan is the one apply runs; the log's `edits` keep their form).
-fn actor_values_into(values: &BTreeMap<String, Map<String, Value>>, edits: &mut [Value]) {
-    for edit in edits.iter_mut() {
-        if let Some(v) = edit
-            .get("revision")
-            .and_then(Value::as_str)
-            .and_then(|rev| values.get(rev))
-        {
-            edit["values"] = Value::Object(v.clone());
-        }
-    }
-}
-fn uses_actor(v: &Value) -> bool {
-    match v {
-        Value::String(s) => matches!(s.as_str(), "$actor.role" | "$actor.trust"),
-        Value::Array(a) => a.iter().any(uses_actor),
-        Value::Object(m) => m.values().any(uses_actor),
-        _ => false,
-    }
 }
 fn uses_now(at: &ActionType) -> bool {
     fn contains(v: &Value) -> bool {
@@ -3052,13 +3001,13 @@ fn validate_with(
             snap: snap.clone(),
             params: &params,
             actor: &actor,
+            actor_values: BTreeMap::new(),
             action_id,
             now: ctx.now,
             basis: BTreeMap::new(),
             edit_index: 0,
             planned: Vec::new(),
             overlay: BTreeMap::new(),
-            actor_values: BTreeMap::new(),
         };
         augment_planner(&mut planner, &at, ctx.snapshot_max_heads, &mut *source)?;
         edits = planner.plan_with(
@@ -3070,7 +3019,13 @@ fn validate_with(
             }),
         )?;
         check_planned(set, &planner)?;
-        actor_values_into(&planner.actor_values, &mut edits);
+        // R120: the edit of a rule that sets `$actor.role` shows the value;
+        // the apply answer's and the log's edits keep their form.
+        for (i, values) in &planner.actor_values {
+            if let Some(edit) = edits.get_mut(*i) {
+                edit["values"] = Value::Object(values.clone());
+            }
+        }
         for b in planner.basis.values() {
             if !basis.contains(b) {
                 basis.push(b.clone());
@@ -3280,13 +3235,13 @@ pub(crate) fn apply_in_tx(
         snap: snap.clone(),
         params: &tparams,
         actor,
+        actor_values: BTreeMap::new(),
         action_id: action_id.clone(),
         now: ctx.now,
         basis: BTreeMap::new(),
         edit_index: 0,
         planned: Vec::new(),
         overlay: BTreeMap::new(),
-        actor_values: BTreeMap::new(),
     };
     augment_planner(&mut planner, &tat, ctx.snapshot_max_heads, &mut *tx)?;
     let edits = planner.plan_with(
@@ -4238,14 +4193,14 @@ mod tests {
             set: &set,
             snap: Snapshot::default(),
             params: &params,
-            actor: &json!({}),
+            actor: &Value::Null,
+            actor_values: BTreeMap::new(),
             action_id: "act-test".to_string(),
             now: 1000,
             basis: BTreeMap::new(),
             edit_index: 0,
             planned: Vec::new(),
             overlay: BTreeMap::new(),
-            actor_values: BTreeMap::new(),
         };
         let err = planner.plan(&at).unwrap_err();
         match err {
@@ -4282,13 +4237,13 @@ mod tests {
             snap: Snapshot::default(),
             params: &params,
             actor: &Value::Null,
+            actor_values: BTreeMap::new(),
             action_id: "act-feedback".into(),
             now: 1000,
             basis: BTreeMap::new(),
             edit_index: 0,
             planned: Vec::new(),
             overlay: BTreeMap::new(),
-            actor_values: BTreeMap::new(),
         };
         run(&mut planner);
     }
@@ -4326,13 +4281,13 @@ mod tests {
                         snap: planner.snap.clone(),
                         params: planner.params,
                         actor: planner.actor,
+                        actor_values: BTreeMap::new(),
                         action_id: planner.action_id.clone(),
                         now: planner.now,
                         basis: BTreeMap::new(),
                         edit_index: 0,
                         planned: Vec::new(),
                         overlay: BTreeMap::new(),
-                        actor_values: BTreeMap::new(),
                     }
                 };
                 let err = key_planner
@@ -4525,13 +4480,13 @@ mod tests {
                     snap: planner.snap.clone(),
                     params: planner.params,
                     actor: planner.actor,
+                    actor_values: BTreeMap::new(),
                     action_id: planner.action_id.clone(),
                     now: planner.now,
                     basis: BTreeMap::new(),
                     edit_index: 0,
                     planned: Vec::new(),
                     overlay: BTreeMap::new(),
-                    actor_values: BTreeMap::new(),
                 };
                 let err = key_planner
                     .create_key(

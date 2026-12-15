@@ -1673,8 +1673,48 @@ fn check_schema_bytes(t: &Temp, bytes: &[u8]) -> (i32, Value) {
     run(&["--store", &t.store(), "schema", "check", &file], b"")
 }
 
+fn label_of(t: &Temp, ans: &Value) -> Value {
+    let id = ans["result"]["edits"][0]["id"].clone();
+    let (code, got) = run_store(t, &["get"], &json!({"id": id}));
+    assert_eq!(code, 0, "{got}");
+    let observations = got["result"]["objects"][0]["observations"]
+        .as_array()
+        .unwrap()
+        .clone();
+    // The observation this answer's edit wrote.
+    let revision = &ans["result"]["edits"][0]["revision"];
+    observations
+        .iter()
+        .find(|o| &o["revision"] == revision)
+        .unwrap_or_else(|| panic!("{got}"))["fields"]["label"]["value"]
+        .clone()
+}
+/// A library context with no role, whatever `ONT_ROLE` the test runs under.
+fn no_role(t: &Temp) -> Context {
+    let mut ctx = Context::new(t.store_path(), NOW);
+    ctx.role = None;
+    ctx
+}
+fn lib_validate(ctx: &Context, body: Value) -> Result<Value, Failure> {
+    let req: ont::action::ValidateActionRequest = serde_json::from_value(body).unwrap();
+    match ont::action::validate_action(ctx, &req)? {
+        ont::Answer::Enveloped { result, .. } => Ok(result),
+        _ => panic!("enveloped"),
+    }
+}
+fn assert_role_unavailable(answer: Result<Value, Failure>) {
+    match answer {
+        Err(Failure::Refused(r)) => {
+            assert_eq!(r.code, "rule_value_unavailable");
+            assert_eq!(r.extra["parameter"], "actor");
+            assert_eq!(r.extra["property"], "role");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 #[test]
-fn actor_role_rule_value_writes_the_applying_role() {
+fn actor_role_rule_value_writes_the_logged_role() {
     // action.md R120 [draft]: not traced until it is a numbered requirement
     let t = Temp::new();
     install_bytes(
@@ -1687,21 +1727,32 @@ fn actor_role_rule_value_writes_the_applying_role() {
                 "rules": [{"create_object": "note", "set": {
                     "title": "$title", "label": "$actor.role"}}]
             },
-            "note_as_actor_trust": {
-                "description": "Create a note that keeps the actor trust.",
-                "parameters": {"title": {"type": "string", "required": true}},
+            "relabel_as_actor": {
+                "description": "Label a note with the applying role.",
+                "parameters": {"note": {"type": {"ref": "note"}, "required": true}},
                 "submission_criteria": [],
-                "rules": [{"create_object": "note", "set": {
-                    "title": "$title", "label": "$actor.trust"}}]
+                "rules": [{"modify_object": "note", "set": {"label": "$actor.role"}}]
+            },
+            "tag_as_actor": {
+                "description": "Create or modify a tag labelled with the applying role.",
+                "parameters": {},
+                "submission_criteria": [],
+                "rules": [{"create_or_modify_object": "tag", "set": {"label": "$actor.role"}}]
+            },
+            "two_notes": {
+                "description": "A new note from the role, then a title change of another.",
+                "parameters": {
+                    "title": {"type": "string", "required": true},
+                    "other": {"type": {"ref": "note"}, "required": true}
+                },
+                "submission_criteria": [],
+                "rules": [
+                    {"create_object": "note", "set": {"title": "$title", "label": "$actor.role"}},
+                    {"modify_object": "note", "target": "$other", "set": {"title": "$title"}}
+                ]
             }
         })),
     );
-    let label_of = |ans: &Value| -> Value {
-        let id = ans["result"]["edits"][0]["id"].clone();
-        let (code, got) = run_store(&t, &["get"], &json!({"id": id}));
-        assert_eq!(code, 0, "{got}");
-        got["result"]["objects"][0]["observations"][0]["fields"]["label"]["value"].clone()
-    };
     let body = |action: &str, role: Option<&str>| {
         let mut b = json!({"action_type":action,"parameters":{"title":"n"}});
         if let Some(r) = role {
@@ -1709,7 +1760,7 @@ fn actor_role_rule_value_writes_the_applying_role() {
         }
         b
     };
-    // validate runs the same plan the apply runs.
+    // validate shows the value in the edit of the rule that sets it.
     let (code, v) = run_store(
         &t,
         &["action", "validate"],
@@ -1722,213 +1773,261 @@ fn actor_role_rule_value_writes_the_applying_role() {
         json!({"label":"deliver"})
     );
     assert_eq!(counts(&t), (0, 0), "validate writes nothing");
+    // An action that sets no $actor.role answers as before.
     let (code, v) = run_store(
         &t,
         &["action", "validate"],
-        &body("note_as_actor_trust", Some("deliver")),
-    );
-    assert_eq!(code, 0, "{v}");
-    assert_eq!(
-        v["result"]["edits"][0]["values"],
-        json!({"label":"self_reported"})
-    );
-    // An action that uses no $actor value answers as before.
-    let (code, v) = run_store(
-        &t,
-        &["action", "validate"],
-        &json!({"action_type":"record_note","parameters":{"title":"n","task":task_id()}}),
+        &json!({"action_type":"record_note","role":"deliver",
+            "parameters":{"title":"n","task":task_id()}}),
     );
     assert_eq!(code, 0, "{v}");
     assert!(v["result"]["edits"][0].get("values").is_none(), "{v}");
-    // apply writes the role of the call, and the log keeps its form.
-    let (code, ans) = apply(&t, body("note_as_actor", Some("deliver")));
-    assert_eq!(code, 0, "{ans}");
-    assert_eq!(label_of(&ans), "deliver");
+    // apply writes the role the log records; answer and log keep their form.
+    let mut req = body("note_as_actor", None);
+    req["request_id"] = json!("actor-role-1");
+    let mut ctx = no_role(&t);
+    ctx.role = Some("deliver".into());
+    let ans = json!({"result": lib_apply(&ctx, req.clone()).unwrap()});
+    assert_eq!(label_of(&t, &ans), "deliver");
     assert!(ans["result"]["edits"][0].get("values").is_none(), "{ans}");
+    assert_eq!(ans["result"]["actor_trust"], "self_reported");
     let actors = t.applied_actors();
     assert_eq!(actors[0]["role"], "deliver");
     assert_eq!(actors[0]["actor_trust"], "self_reported");
-    assert_eq!(ans["result"]["actor_trust"], "self_reported");
-    // another role writes its own.
+    let first = ans["result"]["edits"][0]["id"].clone();
+    // A replay of the applied request id answers already_applied without
+    // judging the role again, even with none.
+    let again = lib_apply(&no_role(&t), req).unwrap();
+    assert_eq!(again["outcome"], "already_applied", "{again}");
+    assert_eq!(again["edits"], ans["result"]["edits"]);
+    assert_eq!(t.applied_actors().len(), 1);
+    // Another role writes its own; modify and create_or_modify alike.
     let (code, ans) = apply(&t, body("note_as_actor", Some("lead")));
     assert_eq!(code, 0, "{ans}");
-    assert_eq!(label_of(&ans), "lead");
-    // $actor.trust is the trust value of the log entry.
-    let (code, ans) = apply(&t, body("note_as_actor_trust", Some("deliver")));
-    assert_eq!(code, 0, "{ans}");
-    assert_eq!(label_of(&ans), "self_reported");
-    // No role: refused, nothing applied.
-    let before = t.applied_actors().len();
-    for cmd in [["action", "validate"], ["action", "apply"]] {
-        let (code, ans) = run_store(&t, &cmd, &body("note_as_actor", None));
-        assert_eq!(code, 2, "{ans}");
-        assert_eq!(ans["code"], "rule_value_unavailable", "{ans}");
-        assert_eq!(ans["parameter"], "actor", "{ans}");
-        assert_eq!(ans["property"], "role", "{ans}");
-    }
-    assert_eq!(t.applied_actors().len(), before);
-    // $actor.trust needs no role.
-    let (code, ans) = apply(&t, body("note_as_actor_trust", None));
-    assert_eq!(code, 0, "{ans}");
-    assert_eq!(label_of(&ans), "self_reported");
-}
-
-#[test]
-fn actor_rule_value_other_member_refused_at_schema_check() {
-    // action.md R120 [draft]: not traced until it is a numbered requirement
-    let t = Temp::new();
-    let rule = |set: Value| {
-        work_with_actions(json!({"probe_actor": {
-            "description": "Probe.", "parameters": {}, "submission_criteria": [],
-            "rules": [{"create_object": "probe", "set": set}]
-        }}))
-    };
-    let (code, ans) = check_schema_bytes(
+    assert_eq!(label_of(&t, &ans), "lead");
+    let (code, ans) = apply(
         &t,
-        &rule(json!({"kind":"$actor.principal","note":"x","count":1})),
-    );
-    assert_eq!(code, 2, "{ans}");
-    assert!(ans.to_string().contains("unknown_property"), "{ans}");
-    assert!(
-        ans.to_string()
-            .contains("/action_types/probe_actor/rules/0/set/kind"),
-        "{ans}"
-    );
-    // A destination that is not a string property.
-    let (code, ans) = check_schema_bytes(
-        &t,
-        &rule(json!({"kind":"x","note":"x","count":"$actor.role"})),
-    );
-    assert_eq!(code, 2, "{ans}");
-    assert!(ans.to_string().contains("invalid_rule"), "{ans}");
-    assert!(
-        ans.to_string()
-            .contains("/action_types/probe_actor/rules/0/set/count"),
-        "{ans}"
-    );
-    // A container where the destination is a scalar string.
-    for kind in [json!(["$actor.role"]), json!({"nested":"$actor.role"})] {
-        let (code, ans) = check_schema_bytes(&t, &rule(json!({"kind":kind,"note":"x","count":1})));
-        assert_eq!(code, 2, "{ans}");
-        assert!(ans.to_string().contains("invalid_rule"), "{ans}");
-        assert!(
-            ans.to_string()
-                .contains("/action_types/probe_actor/rules/0/set/kind"),
-            "{ans}"
-        );
-    }
-    // set_reference.value: its destination is a reference, never a string.
-    let bytes = work_with_actions(json!({"ref_actor": {
-        "description": "Probe.",
-        "parameters": {"note": {"type": {"ref": "note"}, "required": true}},
-        "submission_criteria": [],
-        "rules": [{"set_reference": {"object_type": "note", "property": "task",
-            "value": "$actor.role"}}]
-    }}));
-    let (code, ans) = check_schema_bytes(&t, &bytes);
-    assert_eq!(code, 2, "{ans}");
-    assert!(ans.to_string().contains("invalid_rule"), "{ans}");
-    // A string destination holds.
-    let (code, ans) = check_schema_bytes(
-        &t,
-        &rule(json!({"kind":"$actor.role","note":"$actor.trust","count":1})),
+        json!({"action_type":"relabel_as_actor","role":"review","parameters":{"note":first}}),
     );
     assert_eq!(code, 0, "{ans}");
-}
-
-#[test]
-fn parameter_named_actor_refused_at_schema_check() {
-    // action.md R120 [draft]: not traced until it is a numbered requirement
-    let t = Temp::new();
-    let bytes = work_with_actions(json!({"probe_actor": {
-        "description": "Probe.",
-        "parameters": {"actor": {"type": "string", "required": true}},
-        "submission_criteria": [],
-        "rules": [{"create_object": "probe", "set": {"kind":"$actor","note":"x","count":1}}]
-    }}));
-    let (code, ans) = check_schema_bytes(&t, &bytes);
-    assert_eq!(code, 2, "{ans}");
-    assert!(ans.to_string().contains("invalid_name"), "{ans}");
-    assert!(
-        ans.to_string()
-            .contains("/action_types/probe_actor/parameters/actor"),
-        "{ans}"
-    );
-}
-
-#[test]
-fn actor_values_belong_to_the_edit_of_their_rule_and_an_omitted_parameter_hides_nothing() {
-    // action.md R120 [draft]
-    let t = Temp::new();
-    let mut v: Value = serde_json::from_slice(FIXTURE).unwrap();
-    v["object_types"]["note"]["properties"]["labels"] =
-        json!({"type": {"array": "string"}, "required": false});
-    v["action_types"]["note_as_actor"] = json!({
-        "description": "Create a note that keeps the applying role.",
-        "parameters": {"title": {"type": "string", "required": true}},
-        "submission_criteria": [],
-        "rules": [{"create_object": "note", "set": {
-            "title": "$title", "label": "$actor.role"}}]
-    });
-    v["action_types"]["two_notes"] = json!({
-        "description": "A new note from the role, then a title change of another.",
-        "parameters": {
-            "title": {"type": "string", "required": true},
-            "other": {"type": {"ref": "note"}, "required": true}
-        },
-        "submission_criteria": [],
-        "rules": [
-            {"create_object": "note", "set": {"title": "$title", "label": "$actor.role"}},
-            {"modify_object": "note", "target": "$other", "set": {"title": "$title"}}
-        ]
-    });
-    v["action_types"]["maybe_labels"] = json!({
-        "description": "An array with an optional parameter beside the role.",
-        "parameters": {
-            "title": {"type": "string", "required": true},
-            "maybe": {"type": "string", "required": false}
-        },
-        "submission_criteria": [],
-        "rules": [{"create_object": "note", "set": {
-            "title": "$title", "labels": ["$maybe", "$actor.role"]}}]
-    });
-    for a in ["note_as_actor", "two_notes", "maybe_labels"] {
-        v["grants"][0]["actions"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!(a));
-    }
-    install_bytes(&t, &serde_json::to_vec(&v).unwrap());
-    let (code, right) = apply(
+    assert_eq!(label_of(&t, &ans), "review");
+    let (code, ans) = apply(
         &t,
-        json!({"action_type":"note_as_actor","parameters":{"title":"r"},"role":"right-before"}),
+        json!({"action_type":"tag_as_actor","role":"deliver","parameters":{}}),
     );
-    assert_eq!(code, 0, "{right}");
-    let other = right["result"]["edits"][0]["id"].clone();
-    // Only the edit of the rule that sets from the actor has `values`.
-    let (code, ans) = run_store(
+    assert_eq!(code, 0, "{ans}");
+    assert_eq!(label_of(&t, &ans), "deliver");
+    // Only the edit of the rule that sets $actor.role has `values`.
+    let (code, v) = run_store(
         &t,
         &["action", "validate"],
         &json!({"action_type":"two_notes","role":"deliver",
-            "parameters":{"title":"t","other":other}}),
+            "parameters":{"title":"t","other":first}}),
     );
-    assert_eq!(code, 0, "{ans}");
-    let edits = ans["result"]["edits"].as_array().unwrap();
-    assert_eq!(edits.len(), 2, "{ans}");
-    assert_eq!(edits[0]["values"], json!({"label":"deliver"}), "{ans}");
-    assert!(edits[1].get("values").is_none(), "{ans}");
-    // No role: refused though the optional parameter beside it is omitted.
+    assert_eq!(code, 0, "{v}");
+    let edits = v["result"]["edits"].as_array().unwrap();
+    assert_eq!(edits.len(), 2, "{v}");
+    assert_eq!(edits[0]["values"], json!({"label":"deliver"}), "{v}");
+    assert!(edits[1].get("values").is_none(), "{v}");
+    // No role: refused, nothing applied, in validate and apply alike.
     let before = t.applied_actors().len();
-    for cmd in [["action", "validate"], ["action", "apply"]] {
-        let (code, ans) = run_store(
-            &t,
-            &cmd,
-            &json!({"action_type":"maybe_labels","parameters":{"title":"t"}}),
-        );
-        assert_eq!(code, 2, "{ans}");
-        assert_eq!(ans["code"], "rule_value_unavailable", "{ans}");
-        assert_eq!(ans["parameter"], "actor", "{ans}");
-        assert_eq!(ans["property"], "role", "{ans}");
+    let relabel = json!({"action_type":"relabel_as_actor","parameters":{"note":first}});
+    for b in [body("note_as_actor", None), relabel] {
+        assert_role_unavailable(lib_validate(&no_role(&t), b.clone()));
+        assert_role_unavailable(lib_apply(&no_role(&t), b));
     }
     assert_eq!(t.applied_actors().len(), before);
+}
+
+#[test]
+fn actor_role_outside_a_top_level_string_set_value_is_not_substituted() {
+    // action.md R120 [draft]: not traced until it is a numbered requirement
+    let t = Temp::new();
+    let with = |extra: Value| {
+        let mut v: Value = serde_json::from_slice(&work_with_actions(extra)).unwrap();
+        v["object_types"]["note"]["properties"]["labels"] =
+            json!({"type": {"array": "string"}, "required": false});
+        v["object_types"]["note"]["properties"]["pair"] =
+            json!({"type": {"struct": {"who": "string"}}, "required": false});
+        serde_json::to_vec(&v).unwrap()
+    };
+    let probe = |rule: Value, criteria: Value| {
+        with(json!({"probe_actor": {
+            "description": "Probe.",
+            "parameters": {"note": {"type": {"ref": "note"}, "required": true}},
+            "submission_criteria": criteria,
+            "rules": [rule]
+        }}))
+    };
+    let refused_at = |bytes: &[u8], code: &str, pointer: &str| {
+        let (exit, ans) = check_schema_bytes(&t, bytes);
+        assert_eq!(exit, 2, "{ans}");
+        let found = ans.to_string();
+        assert!(found.contains(code), "{code} {ans}");
+        assert!(found.contains(pointer), "{pointer} {ans}");
+        assert!(
+            code == "invalid_rule" || !found.contains("invalid_rule"),
+            "{ans}"
+        );
+    };
+    let p = "/action_types/probe_actor";
+    // Inside an array, an object or a struct value: the base's refusal.
+    refused_at(
+        &probe(
+            json!({"modify_object": "note", "set": {"labels": ["$actor.role"]}}),
+            json!([]),
+        ),
+        "unknown_parameter",
+        &format!("{p}/rules/0/set/labels/0"),
+    );
+    refused_at(
+        &probe(
+            json!({"modify_object": "note", "set": {"pair": {"who": "$actor.role"}}}),
+            json!([]),
+        ),
+        "unknown_parameter",
+        &format!("{p}/rules/0/set/pair/who"),
+    );
+    // set_reference, a criterion and a delete rule: the base's refusal.
+    refused_at(
+        &probe(
+            json!({"set_reference": {"object_type": "note", "property": "task",
+                "value": "$actor.role"}}),
+            json!([]),
+        ),
+        "unknown_parameter",
+        &format!("{p}/rules/0/set_reference/value"),
+    );
+    refused_at(
+        &probe(
+            json!({"modify_object": "note", "set": {"label": "x"}}),
+            json!([{"code": "c", "message": "m", "all": [{"eq": ["label", "$actor.role"]}]}]),
+        ),
+        "unknown_parameter",
+        &format!("{p}/submission_criteria/0"),
+    );
+    refused_at(
+        &probe(
+            json!({"delete_object": "note", "set": {"label": "$actor.role"}}),
+            json!([]),
+        ),
+        "unknown_parameter",
+        &format!("{p}/rules/0/set/label"),
+    );
+    // No other $actor member: the base's refusal.
+    for other in ["$actor.trust", "$actor"] {
+        refused_at(
+            &probe(
+                json!({"modify_object": "note", "set": {"label": other}}),
+                json!([]),
+            ),
+            "unknown_parameter",
+            &format!("{p}/rules/0/set/label"),
+        );
+    }
+    // A top-level set value whose destination is not a string property.
+    for (ty, key) in [("probe", "count"), ("note", "task"), ("note", "missing")] {
+        let mut set = json!({"title": "x", "kind": "x", "note": "x", "count": 1});
+        if ty == "note" {
+            set = json!({"title": "x"});
+        }
+        set[key] = json!("$actor.role");
+        refused_at(
+            &with(json!({"probe_actor": {
+                "description": "Probe.", "parameters": {}, "submission_criteria": [],
+                "rules": [{"create_object": ty, "set": set}]
+            }})),
+            "invalid_rule",
+            &format!("{p}/rules/0/set/{key}"),
+        );
+    }
+    // A string destination, scalar or a value type of base string, holds.
+    let (code, ans) = check_schema_bytes(
+        &t,
+        &with(json!({"probe_actor": {
+            "description": "Probe.",
+            "parameters": {"task": {"type": {"ref": "task"}, "required": true}},
+            "submission_criteria": [],
+            "rules": [{"create_object": "hold", "set": {"task": "$task",
+                "effect": "$actor.role", "until": "x", "status": "$actor.role"}}]
+        }})),
+    );
+    assert_eq!(code, 0, "{ans}");
+    // At run time a string that is not exactly $actor.role is a literal.
+    install_bytes(
+        &t,
+        &with(json!({"literal_actor": {
+            "description": "A label that only names the actor.",
+            "parameters": {"title": {"type": "string", "required": true}},
+            "submission_criteria": [],
+            "rules": [{"create_object": "note", "set": {
+                "title": "$title", "label": "by $actor.role"}}]
+        }})),
+    );
+    let (code, ans) = apply(
+        &t,
+        json!({"action_type":"literal_actor","role":"deliver","parameters":{"title":"n"}}),
+    );
+    assert_eq!(code, 0, "{ans}");
+    assert_eq!(label_of(&t, &ans), "by $actor.role");
+}
+
+#[test]
+fn installed_schema_with_parameter_named_actor_still_opens() {
+    // action.md R120 [draft]: not traced until it is a numbered requirement
+    let t = Temp::new();
+    let mut v: Value = serde_json::from_slice(&work_with_actions(json!({
+        "make_seat": {
+            "description": "Create a seat.",
+            "parameters": {"role": {"type": "string", "required": true}},
+            "submission_criteria": [],
+            "rules": [{"create_object": "seat", "set": {"role": "$role"}}]
+        },
+        "note_by_seat": {
+            "description": "A note labelled with the role of a seat.",
+            "parameters": {
+                "title": {"type": "string", "required": true},
+                "actor": {"type": {"ref": "seat"}, "required": true}
+            },
+            "submission_criteria": [],
+            "rules": [{"create_object": "note", "set": {
+                "title": "$title", "label": "$actor.role"}}]
+        }
+    })))
+    .unwrap();
+    v["object_types"]["seat"] = json!({
+        "description": "A seat.", "owner": "ontology",
+        "primary_key": {"from": "$action_id"}, "title": "role",
+        "properties": {"role": {"type": "string", "required": true}}
+    });
+    for g in ["read", "derive"] {
+        v["grants"][0][g]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("seat"));
+    }
+    let bytes = serde_json::to_vec(&v).unwrap();
+    // The parameter `actor` is admitted as on the base.
+    let (code, ans) = check_schema_bytes(&t, &bytes);
+    assert_eq!(code, 0, "{ans}");
+    install_bytes(&t, &bytes);
+    // The store opens and the action is listed.
+    let (code, ans) = run_store(&t, &["action", "list"], &json!({"op":"list_actions"}));
+    assert_eq!(code, 0, "{ans}");
+    assert!(ans.to_string().contains("note_by_seat"), "{ans}");
+    let (code, seat) = apply(
+        &t,
+        json!({"action_type":"make_seat","parameters":{"role":"from-the-seat"}}),
+    );
+    assert_eq!(code, 0, "{seat}");
+    let seat = seat["result"]["edits"][0]["id"].clone();
+    // `$actor.role` stays the parameter's property there, whatever the role.
+    let req = json!({"action_type":"note_by_seat","role":"deliver",
+        "parameters":{"title":"n","actor":seat}});
+    let (code, v) = run_store(&t, &["action", "validate"], &req);
+    assert_eq!(code, 0, "{v}");
+    assert!(v["result"]["edits"][0].get("values").is_none(), "{v}");
+    let (code, ans) = apply(&t, req);
+    assert_eq!(code, 0, "{ans}");
+    assert_eq!(label_of(&t, &ans), "from-the-seat");
 }

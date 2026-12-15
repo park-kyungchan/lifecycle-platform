@@ -1218,6 +1218,34 @@ impl ActionRule {
                 .as_ref()
                 .map(|r| r.object_type.as_str()))
     }
+    /// `specs/ont/action.md` R120: whether the `set` value of `key` is the
+    /// engine's `$actor.role`, and then whether its destination holds it.
+    /// `None` unless the value is exactly `"$actor.role"`, the rule is a
+    /// `create_object`, `modify_object` or `create_or_modify_object`, and the
+    /// action declares no parameter `actor` (whose `$actor.role` keeps the
+    /// `$parameter.property` form of R45); else `Some(true)` when the
+    /// destination is a declared property of the rule's type whose type is a
+    /// string (a scalar `string` or a value type of base `string`), and
+    /// `Some(false)` otherwise.
+    pub fn actor_role_value(&self, schema: &Schema, at: &ActionType, key: &str) -> Option<bool> {
+        if self.set.get(key).and_then(Value::as_str) != Some(ACTOR_ROLE)
+            || at.parameters.contains_key("actor")
+        {
+            return None;
+        }
+        let target = self
+            .create_object
+            .as_deref()
+            .or(self.modify_object.as_deref())
+            .or(self.create_or_modify_object.as_deref())?;
+        Some(
+            schema
+                .object_types
+                .get(target)
+                .and_then(|t| t.properties.get(key))
+                .is_some_and(|p| scalar_base(schema, &p.ty) == Some(ScalarType::String)),
+        )
+    }
     fn object_target(&self) -> Option<(&'static str, &str)> {
         [
             ("create_object", &self.create_object),
@@ -3301,8 +3329,7 @@ pub fn check(schema: &Schema, other_domains_types: &BTreeSet<String>) -> Vec<Vio
         }
         for (pname, param) in &at.parameters {
             let pp = format!("{base}/parameters/{}", esc(pname));
-            // `actor` is the engine's `$actor.<member>` (action.md R120).
-            if !valid_name(pname) || pname == "now" || pname == "actor" {
+            if !valid_name(pname) || pname == "now" {
                 v(codes::INVALID_NAME, pp.clone(), &mut out);
             }
             check_description(param, &pp, &mut out);
@@ -3416,6 +3443,13 @@ pub fn check(schema: &Schema, other_domains_types: &BTreeSet<String>) -> Vec<Vio
             }
             for (key, val) in &rule.set {
                 let ptr = format!("{rp}/set/{}", esc(key));
+                // action.md R120: the engine's role, never a parameter.
+                if let Some(holds) = rule.actor_role_value(schema, at, key) {
+                    if !holds {
+                        v(codes::INVALID_RULE, ptr, &mut out);
+                    }
+                    continue;
+                }
                 if holds_fn(val) {
                     let prop = rule.object_target().and_then(|(_, target)| {
                         schema
@@ -3442,20 +3476,7 @@ pub fn check(schema: &Schema, other_domains_types: &BTreeSet<String>) -> Vec<Vio
                     }
                     continue;
                 }
-                let dest = rule.object_target().and_then(|(_, target)| {
-                    schema
-                        .object_types
-                        .get(target)
-                        .and_then(|t| t.properties.get(key))
-                });
-                scan_rule_value(
-                    schema,
-                    at,
-                    val,
-                    dest.map_or(Dest::Unknown, |p| Dest::Is(&p.ty)),
-                    &ptr,
-                    &mut out,
-                );
+                scan_params(schema, at, val, &ptr, true, &mut out);
                 if let Some((_, target)) = rule.object_target()
                     && let Some(prop) = schema
                         .object_types
@@ -3501,22 +3522,12 @@ pub fn check(schema: &Schema, other_domains_types: &BTreeSet<String>) -> Vec<Vio
                 }
                 if let Some(val) = &refr.value {
                     let ptr = format!("{tp}/value");
-                    let dest = schema
+                    scan_params(schema, at, val, &ptr, true, &mut out);
+                    if let Some(prop) = schema
                         .object_types
                         .get(&refr.object_type)
-                        .and_then(|t| t.properties.get(&refr.property));
-                    scan_rule_value(
-                        schema,
-                        at,
-                        val,
-                        dest.map_or(Dest::Unknown, |p| match &p.ty {
-                            PropertyType::Array(a) => Dest::Is(&a.array),
-                            ty => Dest::Is(ty),
-                        }),
-                        &ptr,
-                        &mut out,
-                    );
-                    if let Some(prop) = dest {
+                        .and_then(|t| t.properties.get(&refr.property))
+                    {
                         let ty = match &prop.ty {
                             PropertyType::Array(a) => &a.array,
                             ty => ty,
@@ -4075,73 +4086,9 @@ fn check_function_value(
     }
 }
 
-/// The destination of a rule value in `scan_rule_value`.
-#[derive(Clone, Copy)]
-enum Dest<'a> {
-    /// Not declared (another violation names it): nothing to compare.
-    Unknown,
-    /// The value is a container where the destination is none.
-    Mismatch,
-    Is(&'a PropertyType),
-}
-/// `scan_params` of a rule's `set` value or `set_reference.value`, which
-/// first reads `$actor.<member>` (action.md R120): a member other than `role`
-/// or `trust` is `unknown_property`, and a destination that is not a string
-/// property (`dest`, also an array or struct that holds the value where the
-/// destination is neither) is `invalid_rule`, each at the value's pointer;
-/// every other string is scanned as before.
-fn scan_rule_value(
-    schema: &Schema,
-    at: &ActionType,
-    val: &Value,
-    dest: Dest<'_>,
-    pointer: &str,
-    out: &mut Vec<Violation>,
-) {
-    match val {
-        Value::String(s) if s.starts_with("$actor.") => {
-            if !matches!(&s["$actor.".len()..], "role" | "trust") {
-                out.push(Violation::new(codes::UNKNOWN_PROPERTY, pointer.into()));
-            } else if match dest {
-                Dest::Unknown => false,
-                Dest::Mismatch => true,
-                Dest::Is(ty) => scalar_base(schema, ty) != Some(ScalarType::String),
-            } {
-                out.push(Violation::new(codes::INVALID_RULE, pointer.into()));
-            }
-        }
-        Value::Array(items) => {
-            for (i, item) in items.iter().enumerate() {
-                let inner = match dest {
-                    Dest::Is(PropertyType::Array(a)) => Dest::Is(&a.array),
-                    Dest::Is(_) => Dest::Mismatch,
-                    other => other,
-                };
-                scan_rule_value(schema, at, item, inner, &format!("{pointer}/{i}"), out);
-            }
-        }
-        Value::Object(map) => {
-            for (k, item) in map {
-                let inner = match dest {
-                    Dest::Is(PropertyType::Struct(s)) => {
-                        s.struct_.get(k).map_or(Dest::Unknown, Dest::Is)
-                    }
-                    Dest::Is(_) => Dest::Mismatch,
-                    other => other,
-                };
-                scan_rule_value(
-                    schema,
-                    at,
-                    item,
-                    inner,
-                    &format!("{pointer}/{}", esc(k)),
-                    out,
-                );
-            }
-        }
-        _ => scan_params(schema, at, val, pointer, true, out),
-    }
-}
+/// The `set` value that is the role the action log records for the actor
+/// (`specs/ont/action.md` R120).
+pub const ACTOR_ROLE: &str = "$actor.role";
 fn param_name(s: &str) -> Option<&str> {
     s.strip_prefix('$')
 }
