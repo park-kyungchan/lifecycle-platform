@@ -4263,26 +4263,18 @@ impl Run {
         if !regular(&ours) || !regular(&theirs) || base.as_ref().is_some_and(|b| !regular(b)) {
             return Err("absent");
         }
-        let base = match base {
-            Some((_, b)) => b,
-            None => {
-                let empty = review::git(s, &self.wt, &["hash-object", "-w", "--", "/dev/null"]);
-                empty.map_err(|_| "union_failed")?.trim_end().to_owned()
-            }
+        // The three stages as files of the unit's directory, outside the worktree, merged by
+        // `git merge-file -p --union` (every Git release has it); the files removed after.
+        let file = |part: &str| {
+            let name = format!("{}-{}.union.{part}", self.prefix, self.done.updates);
+            self.home.join(name)
         };
-        let words = [
-            "merge-file",
-            "--object-id",
-            "--union",
-            &ours.1,
-            &base,
-            &theirs.1,
-        ];
-        let merged = review::git(s, &self.wt, &words).map_err(|_| "union_failed")?;
-        let merged = merged.trim_end();
-        if !hex40(merged) {
-            return Err("union_failed");
+        let files = [file("base"), file("ours"), file("theirs"), file("merged")];
+        let merged = self.union_files(s, [base.map(|b| b.1), Some(ours.1), Some(theirs.1)], &files);
+        for f in &files {
+            let _ = std::fs::remove_file(f);
         }
+        let merged = merged?;
         let info = format!("{},{merged},{path}", ours.0);
         let words = ["update-index", "--cacheinfo", &info];
         if !self.git_ok(s, &self.wt, &words) {
@@ -4292,6 +4284,56 @@ impl Run {
             return Err("union_failed");
         }
         Ok(())
+    }
+    /// The union of the blobs `stages` (base, ours, theirs; an absent base read as empty) through the
+    /// files `files` (base, ours, theirs, merged), written to the object store: its object id.
+    fn union_files(
+        &self,
+        s: &mut impl System,
+        stages: [Option<String>; 3],
+        files: &[PathBuf; 4],
+    ) -> Result<String, &'static str> {
+        for (object, file) in stages.iter().zip(files) {
+            let bytes = match object {
+                Some(object) => {
+                    let mut words = args(&["--no-replace-objects", "-C", &self.wt]);
+                    words.extend(args(&GIT_SAFE));
+                    words.extend(args(&["cat-file", "blob", object]));
+                    let out = s.call("git", &words, &Value::Null, 30_000);
+                    let out = out.ok().filter(|r| r.success).ok_or("union_failed")?;
+                    out.stdout
+                }
+                None => vec![],
+            };
+            std::fs::write(file, bytes).map_err(|_| "union_failed")?;
+        }
+        let path = |i: usize| files[i].to_string_lossy().into_owned();
+        let (base, ours, theirs, merged) = (path(0), path(1), path(2), path(3));
+        let mut words = args(&["--no-replace-objects", "-C", &self.wt]);
+        words.extend(args(&GIT_SAFE));
+        words.extend(args(&[
+            "merge-file",
+            "-p",
+            "--union",
+            &ours,
+            &base,
+            &theirs,
+        ]));
+        let out = s.call("git", &words, &Value::Null, 30_000);
+        // A union merge writes no conflict marker: an exit of 1 to 127 (a count of conflicts in
+        // some releases) still gives the merged text; an exit of 128 or more, or none, is a failure.
+        let out = out
+            .ok()
+            .filter(|r| r.success || r.exit.is_some_and(|e| (1..128).contains(&e)));
+        let out = out.ok_or("union_failed")?;
+        std::fs::write(&merged, out.stdout).map_err(|_| "union_failed")?;
+        let words = ["hash-object", "-w", "--no-filters", "--", &merged];
+        let object = review::git(s, &self.wt, &words).map_err(|_| "union_failed")?;
+        let object = object.trim_end();
+        match hex40(object) {
+            true => Ok(object.to_owned()),
+            false => Err("union_failed"),
+        }
     }
 
     /// An accepted unit: the pull request read, then the merge through the train, the reopen on a
