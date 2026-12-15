@@ -1239,6 +1239,7 @@ def cmd_collect(args: argparse.Namespace) -> None:
             if not args.wait:
                 emit({"status": "pending", "job_name": job.get("name"), "state": state})
             time.sleep(max(10, args.poll_seconds))
+            token = adc_token()
             code, raw = http_json("GET", url, token, DEFAULT_PROJECT)
 
         out_dir_uri = job.get("outputInfo", {}).get("gcsOutputDirectory", "")
