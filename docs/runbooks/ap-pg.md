@@ -2,8 +2,8 @@
 
 `deploy/ap-pg.service` runs one container named `ap-pg` from `pgvector/pgvector` pinned by digest
 (`sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061`, PostgreSQL 17 with pgvector):
-data in `/var/lib/agent-platform/pg/data`, port 5432 published on `127.0.0.1` only, `--memory 1g --memory-swap 1g`
-(no swap beyond the gigabyte), `--cpus 1`, `shared_buffers=256MB`. `deploy/ap-pg-dump.timer` starts
+data in `/var/lib/agent-platform/pg/data`, port 5432 published on `127.0.0.1` only, `--memory 1536m --memory-swap 1536m`
+(1.5 GiB, no swap beyond it), `--oom-score-adj -500`, `--cpus 1`, `shared_buffers=384MB`, `maintenance_work_mem=256MB`. `deploy/ap-pg-dump.timer` starts
 `deploy/ap-pg-dump.service` daily at 03:40 UTC. `scripts/ap-pg` (Python 3, standard library, the docker CLI) is the
 one tool of the service; each verb prints one JSON line on stdout and exits 0 done, 1 failed, 2 usage.
 
@@ -11,11 +11,11 @@ one tool of the service; each verb prints one JSON line on stdout and exits 0 do
 | --- | --- |
 | `prepare` | (`ExecStartPre`) makes `AP_PG_DIR` (default `/var/lib/agent-platform/pg`, mode 0700) with `data/`, `dumps/` and `secrets.json` (0600, root): generated passwords of `postgres`, `corpus_writer` and `corpus_reader`, written once and never rewritten (an invalid file fails the verb and stays as it is). Writes a fresh throwaway bootstrap password to `/run/ap-pg/bootstrap-password` (systemd's `RuntimeDirectory`, 0700) for the image's first `initdb`. |
 | `roles` | (`ExecStartPost`) waits until the server answers on TCP inside the container (`AP_PG_WAIT`, default 480 seconds), then over `docker exec -i ap-pg psql` with SQL on stdin: creates or updates the login roles `corpus_writer` and `corpus_reader` and sets the `postgres` password, all from `secrets.json` as SCRAM-SHA-256 verifiers computed by the script (no password reaches the server, its log or the journal); creates the database `corpus` when absent; in it, `CREATE EXTENSION IF NOT EXISTS vector`, `corpus_writer` usage and create on `public` and DML on its tables, `corpus_reader` `SELECT` on `public`'s tables now and, by default privileges of `postgres` and `corpus_writer`, later. Removes the bootstrap file. Idempotent. |
-| `probe` | `{"ok","version","vector","listen"}`: `ok` only when `SELECT 1` answers, extension `vector` is available and `docker port ap-pg 5432/tcp` is `127.0.0.1:5432` alone. The deliver health gate of lifecycle-platform runs it beside its other probes (`crates/ap/src/deliver_apollo.rs`). |
+| `probe` | `{"ok","version","vector","listen","memory"}`: `ok` only when `SELECT 1` answers, extension `vector` is available and `docker port ap-pg 5432/tcp` is `127.0.0.1:5432` alone; `memory` holds `{"current_bytes","anon_bytes","file_bytes","shmem_bytes","limit_bytes"}` read from the container's cgroup v2 `memory.current`, `memory.stat` (`anon`/`file`/`shmem`) and `memory.max` (`"max"` as `null`) under `AP_PG_CGROUP_ROOT` (default `/sys/fs/cgroup`, checking `system.slice/docker-<id>.scope` then `docker/<id>`), or `null` when the container id or cgroup directory is absent. The deliver health gate of lifecycle-platform runs it beside its other probes (`crates/ap/src/deliver_apollo.rs`). |
 | `dump` | one `pg_dump -Fc` per database (every connectable non-template database: `corpus`, `postgres`) as members `<database>.dump` of one tar file `dumps/ap-pg-<UTC stamp>.dump` (0600); keeps the newest 3. |
 | `undo [--remove-data --confirm]` | `systemctl disable --now ap-pg-dump.timer`, `stop ap-pg-dump.service`, `disable --now ap-pg.service` (named by `AP_PG_CONTAINER`), reads back that none is active or enabled, `docker rm --force ap-pg`; keeps `AP_PG_DIR` unless both flags are given. |
 
-`AP_PG_CONTAINER` (default `ap-pg`) and `AP_PG_DIR` name another container and directory, for tests and scratch runs.
+`AP_PG_CONTAINER` (default `ap-pg`), `AP_PG_DIR` and `AP_PG_CGROUP_ROOT` (default `/sys/fs/cgroup`) name another container, directory and cgroup root, for tests and scratch runs.
 
 ## Secrets
 
