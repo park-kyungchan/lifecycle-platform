@@ -93,8 +93,20 @@ class TestRestoreDrill(unittest.TestCase):
             "--passphrase",
             "",
         ]
+        # Backdate the throwaway key so a small backward clock step (e.g. NTP or WSL2 Hyper-V
+        # time sync) right after key generation never triggers GnuPG's "created in the future
+        # (time warp or clock problem)" refusal during --import or --encrypt.
         gen = subprocess.run(
-            base_cmd + ["--quick-generate-key", "drill-test@example.invalid", "default", "default", "never"],
+            base_cmd
+            + [
+                "--faked-system-time",
+                "20200101T000000",
+                "--quick-generate-key",
+                "drill-test@example.invalid",
+                "default",
+                "default",
+                "never",
+            ],
             env=gpg_env,
             capture_output=True,
             text=True,
@@ -210,9 +222,12 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
 
     def encrypt_to_remote(self, plain: Path, remote_name: str) -> Path:
         dst = self.remote_dir / remote_name
+        enc_home = self.tmp / "enc-gnupg"
+        enc_home.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(enc_home, 0o700)
         env = clean_gpg_env()
-        env["GNUPGHOME"] = str(self.gpg_home)
-        subprocess.run(
+        env["GNUPGHOME"] = str(enc_home)
+        proc = subprocess.run(
             [
                 self.gpg_bin,
                 "--batch",
@@ -228,9 +243,11 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
                 str(plain),
             ],
             env=env,
-            check=True,
+            check=False,
             capture_output=True,
+            text=True,
         )
+        self.assertEqual(proc.returncode, 0, msg=f"gpg encrypt failed: out={proc.stdout} err={proc.stderr}")
         return dst
 
     def run_drill(self, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
