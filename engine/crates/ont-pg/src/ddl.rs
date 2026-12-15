@@ -82,17 +82,36 @@ fn indexed(schema: &Schema, property: &str, ty: &PropertyType) -> bool {
     }
 }
 
-/// The view column of a property over `heads.fields` (R12): text for a
-/// string, decimal or date base, `bigint` for integer and timestamp, 0 or
-/// 1 for boolean, `jsonb` for a reference, an array or a struct.
+/// The view column of a property over `heads.fields` (R12): text in the
+/// collation `"C"` (SQLite's BINARY order) for a string, decimal or date
+/// base, `bigint` for integer and timestamp, 0 or 1 for boolean, `jsonb`
+/// for a reference, an array or a struct.
 pub fn column_expr(schema: &Schema, property: &str, ty: &PropertyType) -> String {
     let text = format!("(fields #>> '{{{property},value}}')");
     match base(schema, ty) {
         Some(ScalarType::Integer | ScalarType::Timestamp) => format!("CAST({text} AS bigint)"),
         Some(ScalarType::Boolean) => format!("CAST(CAST({text} AS boolean) AS integer)"),
-        Some(_) => text,
+        Some(_) => format!("({text} COLLATE \"C\")"),
         None => format!("(fields #> '{{{property},value}}')"),
     }
+}
+
+/// The names of the partial expression indexes (`idx_ont_<type>_<prop>`)
+/// and of the statistics objects (`stat_ont_<type>`) the DDL of `schema`
+/// creates (R11), in the order of [`install_ddl`].
+pub fn derived_names(schema: &Schema) -> Result<(Vec<String>, Vec<String>), Refusal> {
+    let (mut indexes, mut stats) = (Vec::new(), Vec::new());
+    for (name, ty) in &schema.object_types {
+        let name = checked(name)?;
+        for (property, def) in &ty.properties {
+            let property = checked(property)?;
+            if indexed(schema, property, &def.ty) {
+                indexes.push(pg_ident(&format!("idx_ont_{name}_{property}")));
+            }
+        }
+        stats.push(pg_ident(&format!("stat_ont_{name}")));
+    }
+    Ok((indexes, stats))
 }
 
 /// The DDL of `schema` in the PostgreSQL schema `pg_schema`, one statement
