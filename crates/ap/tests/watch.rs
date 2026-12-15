@@ -8037,7 +8037,7 @@ fn pc_flow_port_and_idle_open_findings_with_pc_subject_watch_md_r53() {
     f.files.insert(
         "/var/lib/agent-platform/measure/load.jsonl".into(),
         json!({
-            "at": "2026-12-15T11:50:00Z",
+            "at": "2026-11-18T23:55:00Z",
             "load1": 0.5,
             "cpus": 2,
             "agents_slice": null,
