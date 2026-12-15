@@ -30,7 +30,7 @@ Amounts are whole USD, as JSON integers.
 | `jobs.mining.models` | `claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-fable-5-2` | The models the job may use |
 | `jobs.mining.max_tokens` | 8000 | The output cap of one request |
 | `jobs.mining.max_requests` | 400 | The most requests of one batch |
-| `jobs.evals.cap_usd` | 25 | The month's spend of job `evals` |
+| `jobs.evals.cap_usd` | 60 | The month's spend of job `evals` |
 | `jobs.evals.models` | `claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`, `claude-fable-5-2` | The models the job may use |
 | `jobs.evals.max_tokens` | 8000 | The output cap of one request |
 | `jobs.evals.max_requests` | 300 | The most requests of one batch |
