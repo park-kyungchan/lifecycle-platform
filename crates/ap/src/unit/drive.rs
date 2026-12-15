@@ -903,6 +903,7 @@ pub fn execute(
         other => Err(fail("unit_not_runnable", "unit", json!(other))),
     };
     begun.map_err(|f| refusal(f, 2, false))?;
+    run.clear_last_refusal();
     let driven = run.leftovers(s).and_then(|()| match ended {
         true => Ok(Outcome {
             cleanup: Some(run.cleanup(s)),
@@ -1070,6 +1071,7 @@ struct Run {
     session: String,
     prefix: String,
     u: Value,
+    rev: String,
     repo: String,
     branch: String,
     clone: String,
@@ -1566,6 +1568,7 @@ fn prepare(s: &mut impl System, store: Option<&str>, key: &str) -> Result<(Run, 
         check_rerun: c.check_rerun,
         resolvable: c.resolvable,
         u,
+        rev: String::new(),
         base: String::new(),
         applied: false,
         resumed_not_started: false,
@@ -1646,11 +1649,43 @@ impl Run {
     }
     fn reread(&mut self, s: &mut impl System) -> Result<(), Failure> {
         let u = at(
-            store::get_of::<objects::Unit>(s, self.store(), &self.key),
+            store::head_of::<objects::Unit>(s, self.store(), &self.key),
             "unit",
         )?;
-        self.u = u.ok_or_else(|| error("store_answer_unreadable", "unit"))?;
+        let (rev, u) = u.ok_or_else(|| error("store_answer_unreadable", "unit"))?;
+        self.u = u;
+        self.rev = rev;
         Ok(())
+    }
+    /// Write `<units_dir>/<key>/last_refusal.json` (mode 0600, atomic rename) on a refused run.
+    fn write_last_refusal(&self, code: &str, wall: std::time::SystemTime) {
+        let new = self.home.join("last_refusal.json.new");
+        let target = self.home.join("last_refusal.json");
+        let _ = std::fs::remove_file(&new);
+        let body = json!({
+            "code": code,
+            "revision": self.rev,
+            "at": crate::run::stamp(wall),
+        });
+        let Ok(bytes) = serde_json::to_vec(&body) else {
+            return;
+        };
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true).mode(0o600);
+        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+        if options
+            .open(&new)
+            .and_then(|mut f| f.write_all(&bytes))
+            .is_ok()
+        {
+            let _ = std::fs::rename(&new, &target);
+        } else {
+            let _ = std::fs::remove_file(&new);
+        }
+    }
+    /// Remove `<units_dir>/<key>/last_refusal.json` when a run starts or ends merged/accepted/stopped.
+    fn clear_last_refusal(&self) {
+        let _ = std::fs::remove_file(self.home.join("last_refusal.json"));
     }
     /// `start_unit` from `ready`, `resume_unit` from `stopped` (R6).
     fn begin(&mut self, s: &mut impl System) -> Result<(), Failure> {
@@ -2820,6 +2855,57 @@ impl Run {
             false => unreadable("form"),
         }
     }
+    /// Resume after `push_failed` (R11/R12): when there is no open pull request and the worktree is
+    /// clean, on the unit branch, and ahead of base with an existing completed author stage, push
+    /// `HEAD:refs/heads/<branch>` (never forced) and open the draft pull request with the last
+    /// completed author's answer file as body, before calling `implement()`.
+    fn publish_ahead(&mut self, s: &mut impl System, author: &Author) -> Step {
+        let head = self.git(s, &self.wt, &["rev-parse", "HEAD"])?;
+        let to = format!("HEAD:refs/heads/{}", self.branch);
+        let mut push = vec!["--no-replace-objects", "-C", self.wt.as_str()];
+        push.extend(GIT_SAFE);
+        push.extend(["push", "--quiet", "origin", to.as_str()]);
+        let pushed = s.call("git", &args(&push), &Value::Null, 120_000);
+        if !pushed.is_ok_and(|r| r.success) {
+            return stop("push_failed", json!({"head": head}));
+        }
+        let answer_path = author
+            .path
+            .strip_suffix(".run.json")
+            .unwrap_or(&author.path);
+        let answer = std::fs::read(answer_path).unwrap_or_default();
+        let text = scrubbed(&String::from_utf8_lossy(&answer));
+        let n = self.next();
+        let file = self.prompt(&format!("{n}.{}.body.md", author.role), &cut(&text, BODY))?;
+        let create = [
+            "pr",
+            "create",
+            "--repo",
+            &self.repo,
+            "--base",
+            "main",
+            "--head",
+            &self.branch,
+            "--draft",
+            "--title",
+            &self.title(),
+            "--body-file",
+            &file,
+        ];
+        match s.call("gh", &args(&create), &Value::Null, 60_000) {
+            Ok(r) if r.success => {}
+            Ok(r) => {
+                let reply = crate::unit::redact(&r.bytes);
+                return said(
+                    "pull_request_failed",
+                    json!({"head": head, "reply": reply}),
+                    reply,
+                );
+            }
+            Err(_) => return stop("pull_request_failed", json!({"head": head})),
+        }
+        self.wait(s)
+    }
     /// No pull request: the implementer, fresh or resumed (R11), stopped `page_cannot_hold` by the first
     /// line of its answer (R58).
     fn implement(&mut self, s: &mut impl System, t: &Tree) -> Step {
@@ -3969,7 +4055,19 @@ impl Run {
             }
             let t = self.tree(s)?;
             let Some((number, head)) = pr else {
-                self.implement(s, &t)?;
+                if t.clean
+                    && t.on_branch
+                    && t.ahead != "0"
+                    && let Some(author) = self
+                        .authors()
+                        .into_iter()
+                        .rev()
+                        .find(|a| a.rec["state"] == "ok")
+                {
+                    self.publish_ahead(s, &author)?;
+                } else {
+                    self.implement(s, &t)?;
+                }
                 continue;
             };
             let pending = self.own_merge(s, &t, &head);
@@ -4895,15 +4993,20 @@ impl Run {
             a["cleanup"] = c.clone();
         }
         if let Some((cause, detail)) = stopped {
+            self.clear_last_refusal();
             (a["stop_cause"], a["stop_detail"]) = (json!(cause), json!(detail));
             return Ok((a, 3));
         }
         if let Some(code) = &out.refused {
+            self.write_last_refusal(code, s.wall());
             a["refused"] = json!(code);
             if let Some(reply) = &out.detail {
                 a["detail"] = json!(reply);
             }
             return Ok((a, 3));
+        }
+        if matches!(u["state"].as_str(), Some("merged" | "accepted" | "stopped")) {
+            self.clear_last_refusal();
         }
         if u["state"] == "accepted" {
             let approve = u["class"] == "contract" || u["class"] == "effect";

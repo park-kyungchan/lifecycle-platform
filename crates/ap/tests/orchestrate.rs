@@ -3813,3 +3813,41 @@ fn default_quota_weekly_low_rule_turns_each_event_into_one_notify_local_line() {
         "quota_weekly_low: agy c 16% left, resets 2026-12-12T00:00:00Z"
     );
 }
+
+// spec: specs/ap/orchestrate.md#R6
+// spec: specs/ap/work.md#R9
+#[test]
+fn default_unit_stalled_rule_formats_and_deduplicates_by_revision() {
+    let rule = ap::orchestrate::default_unit_stalled_rule();
+    assert_eq!(rule.name, "unit-stalled-notify");
+    assert_eq!(rule.event_kind, "unit_stalled");
+    assert_eq!(rule.effect_action, "notify:local");
+    assert!(rule.condition.always && rule.enabled);
+
+    let dir = TempDir::new("unit-stalled");
+    let orch = Orchestrator::new(dir.path());
+    orch.upsert_rule(rule).unwrap();
+    let req = EmitRequest {
+        id: Some("unit_stalled:demo-unit:r#7".to_owned()),
+        event_kind: "unit_stalled".to_owned(),
+        session: None,
+        signal_kind: None,
+        payload: json!({
+            "unit": "demo-unit",
+            "state": "accepted",
+            "revision": "r#7",
+            "cause": "merge_check_failed"
+        }),
+    };
+    orch.emit_event(&req, t(1_795_000_000)).unwrap();
+    orch.emit_event(&req, t(1_795_000_001)).unwrap();
+    orch.tick(t(1_795_000_002)).unwrap();
+    let outbox = fs::read_to_string(dir.path().join("outbox.jsonl")).unwrap();
+    assert_eq!(outbox.lines().count(), 1, "{outbox}");
+    let line: OutboxEntry = serde_json::from_str(outbox.lines().next().unwrap()).unwrap();
+    assert_eq!(line.rule, "unit-stalled-notify");
+    assert_eq!(
+        line.text,
+        "unit_stalled: demo-unit state=accepted revision=r#7 cause=merge_check_failed"
+    );
+}
