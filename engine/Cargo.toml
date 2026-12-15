@@ -9,7 +9,7 @@ rust-version = "1.100"
 license = "MIT"
 
 [workspace.dependencies]
-serde = { version = "=1.0.229", features = ["derive"] }
+serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.154"
 rusqlite = { version = "=0.32.1", features = ["bundled", "functions", "hooks"] }
 sha2 = "=0.10.9"
