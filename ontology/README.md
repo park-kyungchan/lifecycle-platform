@@ -2991,46 +2991,6 @@ pacing and floors written. The last line of standard output of the rehearsal is 
 
 
 
-## Version 43: restricted properties
-Version 43 marks nine properties `restricted: true` (engine `schema-language.md` R36): the words the user and the Lead
-write that must never leave the store in an external model's payload or a future embedding. An export read
-(`ont get` or `ont search` with `"export": true`, engine `read-sql.md` R44) drops them; every other read answers them
-as before.
-
-| type | restricted properties |
-| --- | --- |
-| `request` | `words` (the user's own text), `reading` |
-| `hold` | `effect`, `lift_reason` |
-| `question` | `text`, `answer` |
-| `unit` | `notes`, `stop_detail` |
-| `intent` | `notes` |
-
-The names are the schema's own: a request's text is `words` (there is no `request.text`), and a hold's free text is
-`effect` and `lift_reason` (there is no `hold.notes`). Version 43 changes nothing else: no type, action, function,
-view or grant.
-
-### What the store does not check
-- An action parameter carries no mark (`invalid_restricted`); the raw parameters of a call stay in the action log,
-  which no export reads (`ont log` refuses `export`, engine `log.md` R34). A reader that sends a log row outside
-  drops the parameters that set a restricted property itself, as `evals/batch/` does.
-- `around`, `aggregate`, `render`, views and functions answer restricted properties as before: only `get` and
-  `search` take `export`.
-
-### The migration and the rehearsal
-Migration: none (`ont schema plan` from version 42 is non-breaking: each change is `restricted_added` and touches no
-head). Removing a mark later is breaking (`restricted_removed`, engine `schema-plan.md` R17) and installs only with
-`--accepted-by`. `ontology/migrate` knows version 43 with an empty step (`HIGHEST = 43`, `43: empty_step`), so
-delivery migrating from 42 to 43 answers ok with zero carried rows and `43 44` exits 2 (`unknown_pair`). The `ont`
-that reads `restricted` is installed before the schema: an older `ont` refuses it (`unknown_field`).
-`ontology/rehearsal.sh` installs `work@43` and holds, against the real engine: the nine marks are exactly the schema's
-restricted properties and `describe` lists them; `search` with `export` over `request`, `hold`, `question`, `unit` and
-`intent` answers the same rows as without it and no restricted member; `get` with `export` answers the head only
-without `words` and `reading`, and refuses `history` 2 (`history_forbidden_in_export`); a `select` of `words` is
-refused `restricted_property_in_export`; `log` with `export` is refused `export_forbidden_on_log`. The last line of
-standard output of the rehearsal is `v43 ont-sql rehearsal: ok`.
-
-
-
 ## Domain corpus
 `ontology/corpus.schema.json` declares the separate `corpus` domain (version 1, in the `work` schema's namespace) for
 public corpus custody and operational decisions (`publication` indexed from `palantir/index/items.jsonl` and

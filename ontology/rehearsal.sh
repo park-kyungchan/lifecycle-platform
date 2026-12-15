@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fast ont-sql v43 schema rehearsal for ontology/work.schema.json.
+# Fast ont-sql v42 schema rehearsal for ontology/work.schema.json.
 # Usage: bash ontology/rehearsal.sh /path/to/ont
 set -euo pipefail
 [[ $# == 1 ]] || { echo 'usage: rehearsal.sh /path/to/ont' >&2; exit 2; }
@@ -75,7 +75,7 @@ def created(res, kind):
     return next(e["id"] for e in res["edits"] if e["id"]["object_type"] == kind and e["change"] == "initial")
 
 
-# 1. Seed roles.json from deploy/roles.json and install work@43 into the fresh ont-sql store.
+# 1. Seed roles.json from deploy/roles.json and install work@42 into the fresh ont-sql store.
 all_roles = sorted(json.loads(ROLES_SRC.read_text(encoding="utf-8"))["principals"]["uid:0"])
 principals = {"uid:0": all_roles}
 if os.geteuid() != 0:
@@ -84,12 +84,12 @@ if os.geteuid() != 0:
 (STORE / "roles.json").chmod(0o644)
 
 schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
-assert schema["version"] == 43, schema["version"]
+assert schema["version"] == 42, schema["version"]
 inst = ok(["schema", "install", str(SCHEMA)])
-assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 43 and (STORE / "work.sqlite").is_file(), inst
+assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 42 and (STORE / "work.sqlite").is_file(), inst
 
 desc = ok(["describe"])
-assert desc["schema"]["work"]["version"] == 43
+assert desc["schema"]["work"]["version"] == 42
 assert len(desc["result"]["object_types"]) == len(schema["object_types"])
 assert len(desc["result"]["action_types"]) == len(schema["action_types"])
 
@@ -819,28 +819,5 @@ apply("upsert_credit_pool", "w-pool", {"credit_pool": oid("credit_pool", "rehear
 pool = fields(oid("credit_pool", "rehearsal-v42"))
 assert (pool["soft_used_pct"], pool["hard_used_pct"], pool["reserve_floor_pct"], pool["budget_floor_usd_micros"]) == (70, 90, 10, 5000000), pool
 
-# 19. work@43: the nine restricted properties are absent from every export read (engine read-sql.md R44), present
-# without export, listed by describe, and the log refuses export.
-RESTRICTED = {"request": {"words", "reading"}, "hold": {"effect", "lift_reason"}, "question": {"text", "answer"},
-              "unit": {"notes", "stop_detail"}, "intent": {"notes"}}
-assert {(t, p) for t, ps in RESTRICTED.items() for p in ps} == {
-    (t, p) for t, o in schema["object_types"].items() for p, d in o["properties"].items() if d.get("restricted")}
-for kind, props in sorted(RESTRICTED.items()):
-    rows = ok(["search"], body={"object_type": kind, "export": True, "limit": 1000})["result"]["objects"]
-    assert rows, kind
-    for row in rows:
-        assert not props & set(row["head"]["fields"]), (kind, row)
-    plain = ok(["search"], body={"object_type": kind, "limit": 1000})["result"]["objects"]
-    assert [r["id"] for r in plain] == [r["id"] for r in rows], kind
-    listed = ok(["describe"], body={"object_type": kind})["result"]["object_types"][0]["properties"]
-    assert {p["name"] for p in listed if p.get("restricted") is True} == props, (kind, listed)
-assert {"words", "reading"} <= set(fields(req_id))
-got = ok(["get"], body={"id": req_id, "export": True})["result"]["objects"][0]["observations"]
-assert len(got) == 1 and not {"words", "reading"} & set(got[0]["fields"]), got
-assert ok(["get"], body={"id": q_user, "export": True})["result"]["objects"][0]["observations"][-1]["fields"].keys().isdisjoint({"text", "answer"})
-refused(["get"], "history_forbidden_in_export", body={"id": req_id, "export": True, "history": 2})
-refused(["search"], "restricted_property_in_export", body={"object_type": "request", "export": True, "select": ["words"]})
-refused(["log"], "export_forbidden_on_log", body={"export": True, "parameters": True})
-
-print("v43 ont-sql rehearsal: ok")
+print("v42 ont-sql rehearsal: ok")
 PY

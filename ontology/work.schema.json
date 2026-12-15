@@ -1,7 +1,7 @@
 {
  "format": "ontology-schema/v1",
  "domain": "work",
- "version": 43,
+ "version": 42,
  "namespace": {
   "instance": "vps://palantirkc",
   "account": "root"
@@ -495,8 +495,7 @@
      "type": "string",
      "required": true,
      "max_bytes": 300,
-     "description": "Change blocked by this hold; unique among active holds on the task.",
-     "restricted": true
+     "description": "Change blocked by this hold; unique among active holds on the task."
     },
     "until": {
      "type": "string",
@@ -515,8 +514,7 @@
      "type": "string",
      "required": false,
      "max_bytes": 300,
-     "description": "Optional explanation of why the hold condition was satisfied.",
-     "restricted": true
+     "description": "Optional explanation of why the hold condition was satisfied."
     },
     "set_at": {
      "type": {
@@ -936,8 +934,7 @@
      "type": "string",
      "required": true,
      "max_bytes": 24000,
-     "description": "The user's own text in the user's language, unchanged.",
-     "restricted": true
+     "description": "The user's own text in the user's language, unchanged."
     },
     "words_verified": {
      "type": "boolean",
@@ -959,8 +956,7 @@
      "type": "string",
      "required": true,
      "max_bytes": 1000,
-     "description": "What the agent took the message to mean, in English: the order, decision or answer in a sentence or two.",
-     "restricted": true
+     "description": "What the agent took the message to mean, in English: the order, decision or answer in a sentence or two."
     },
     "kind": {
      "type": {
@@ -1191,8 +1187,7 @@
      "type": "string",
      "required": false,
      "max_bytes": 4000,
-     "description": "The Lead's free text for the next Lead: the state, the next step, where things are. Replaced whole by note_intent.",
-     "restricted": true
+     "description": "The Lead's free text for the next Lead: the state, the next step, where things are. Replaced whole by note_intent."
     },
     "closed_at": {
      "type": {
@@ -1501,8 +1496,7 @@
      "type": "string",
      "required": false,
      "max_bytes": 3000,
-     "description": "Notes for the worker.",
-     "restricted": true
+     "description": "Notes for the worker."
     },
     "verifier_questions": {
      "type": "string",
@@ -1666,8 +1660,7 @@
      "type": "string",
      "required": false,
      "max_bytes": 1000,
-     "description": "The stop in words. Valid only while state is stopped.",
-     "restricted": true
+     "description": "The stop in words. Valid only while state is stopped."
     },
     "waits_on": {
      "type": "string",
@@ -3312,8 +3305,7 @@
      },
      "required": true,
      "max_bytes": 1200,
-     "description": "The question in words.",
-     "restricted": true
+     "description": "The question in words."
     },
     "default_answer": {
      "type": "string",
@@ -3325,8 +3317,7 @@
      "type": "string",
      "required": false,
      "max_bytes": 1200,
-     "description": "The answer given, or the reason the question was withdrawn.",
-     "restricted": true
+     "description": "The answer given, or the reason the question was withdrawn."
     },
     "answered_by_request": {
      "type": {

@@ -14,10 +14,6 @@ import stat
 L = None  # evals/batch/lib.py, set by the program that loads this file
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SCHEMA = os.path.normpath(os.path.join(HERE, "..", "..", "..", "ontology", "work.schema.json"))
-# Every search of the store is an export read: no property marked `restricted: true` comes back (evals/batch/README.md,
-# "Restricted properties").
-EXPORT = {"export": True}
 DETECTOR = "batch:mining"
 AGENT = "batch-mining"
 PREFIX = "bm-"
@@ -121,8 +117,8 @@ def store_failed():
     return L.Refuse("store_failed", exit_code=3)
 
 
-def search(engine, object_type, where, members=EXPORT):
-    found = engine.search(object_type, where, members)
+def search(engine, object_type, where):
+    found = engine.search(object_type, where)
     if found is None:
         raise store_failed()
     return dict(found)
@@ -138,16 +134,6 @@ def search_units(engine):
 
 def search_intents(engine):
     return search(engine, "intent", [{"in": ["status", INTENT_STATES]}])
-
-
-def restricted_parameters():
-    """{action type: parameter names} that set a restricted property of ontology/work.schema.json; refuses
-    `schema_unreadable` when the schema cannot be read, so no row goes out unread."""
-    try:
-        with open(SCHEMA, encoding="utf-8") as f:
-            return L.restricted_parameters(json.load(f))
-    except (OSError, ValueError, AttributeError, TypeError):
-        raise L.Refuse("schema_unreadable")
 
 
 def stop_rows(engine, since, after):
@@ -168,10 +154,7 @@ def stop_rows(engine, since, after):
         withheld += r["withheld"]
         c = r.get("continuation")
         if c is None:
-            # A row's raw parameters hold the words of the restricted property they set (unit.stop_detail): dropped.
-            drop = restricted_parameters()
-            return [{**row, "parameters": L.without_restricted(row.get("parameters"), "stop_unit", drop)}
-                    if isinstance(row, dict) else row for row in rows], withheld
+            return rows, withheld
         token = json.dumps(c, sort_keys=True)
         if token in seen:
             raise store_failed()
@@ -326,7 +309,7 @@ def make_items(reviews, units, intents, rows, since, until, counts):
             counts["academy_skipped"] += 1
             continue
         detail = params.get("detail")
-        text = f"cause: {params['cause']}" + (f"\ndetail: {detail}" if isinstance(detail, str) else "")
+        text = f"cause: {params['cause']}\ndetail: {detail if isinstance(detail, str) else ''}"
         context = {"review_kind": "none", "review_verdict": "none", "unit_class": word(u.get("class")),
                    "unit_lane": word(u.get("lane"))}
         items.append(new_item(row["action_id"], "stop", params["cause"], None, unit, intent, at, text, context))

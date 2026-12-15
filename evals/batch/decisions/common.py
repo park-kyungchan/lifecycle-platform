@@ -94,8 +94,6 @@ class Vocab:
         self.views = set(schema.get("views") or {})
         self.roles = {g["role"] for g in schema.get("grants") or [] if isinstance(g, dict) and isinstance(g.get("role"), str)}
         self.enums = {k: v.get("enum") for k, v in (schema.get("value_types") or {}).items() if isinstance(v, dict)}
-        # The parameters that set a property marked `restricted: true`: dropped from every log row (README.md).
-        self.restricted = L.restricted_parameters(schema)
 
     def enum(self, name):
         values = self.enums.get(name)
@@ -150,17 +148,12 @@ def load_vocab():
 
 
 # The store.
-# Every search is an export read: no property marked `restricted: true` comes back (evals/batch/README.md,
-# "Restricted properties").
-EXPORT = {"export": True}
-
-
 def store_failed():
     return L.Refuse("store_failed", exit_code=3)
 
 
 def search(engine, object_type, where):
-    found = engine.search(object_type, where, EXPORT)
+    found = engine.search(object_type, where)
     if found is None:
         raise store_failed()
     return dict(found)
@@ -221,8 +214,7 @@ class Store:
                 if not isinstance(params, dict) or not isinstance(row.get("action_id"), str) \
                         or not isinstance(row.get("submitted_at"), str):
                     raise store_failed()
-            self.rows[action] = [{**row, "parameters": L.without_restricted(row["parameters"], action,
-                                                                            vocab.restricted)} for row in rows]
+            self.rows[action] = rows
         # Every applied action of the window, without parameters: only the objects its edits name are counted.
         self.touches = collections.Counter()
         for row in log_rows(engine, bounds):
