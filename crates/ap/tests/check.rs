@@ -174,6 +174,13 @@ struct World {
 fn write(path: &Path, text: &str, mode: u32) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, text).unwrap();
+    // Backdate fixture mtimes so a small backward host clock step between packing and extracting
+    // the test payload never makes GNU tar print a "time stamp ... is in the future" warning.
+    if let Some(past) = std::time::SystemTime::now().checked_sub(Duration::from_secs(60))
+        && let Ok(file) = fs::OpenOptions::new().write(true).open(path)
+    {
+        let _ = file.set_modified(past);
+    }
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 fn sh(dir: &Path, script: &str) -> String {
@@ -254,7 +261,8 @@ impl World {
         std::os::unix::fs::symlink("a.txt", w.repo.join("link")).unwrap();
         sh(
             &w.repo,
-            "git init -q -b main . && git remote add origin https://github.com/example/repo.git \
+            "touch -h -d '60 seconds ago' link \
+             && git init -q -b main . && git remote add origin https://github.com/example/repo.git \
              && git add -A && git -c user.name=t -c user.email=t@e commit -q -m one",
         );
         w
