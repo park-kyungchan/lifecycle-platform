@@ -100,6 +100,7 @@ A pull request without a unit that has 3 packet reviews with the verdict `repair
 review only when `again` names a current order, decision or answer of the user said after the newest of them (routed
 to the request's `intent` when it has one), else `review_round_cap`, before GitHub is read (`specs/ap/review.md` R7).
 A plan look has the same cap on the repairs since the intent's newest accepting plan look (`specs/ap/unit-review.md` R34).
+A plan look after a repair look, resumed or given that look's report, converges: it reports each earlier blocking finding `earlier <kind>: closed` or `open`, and a new finding as a note unless it is `blocking credential:`, `blocking private_data:`, `blocking irreversible:` or `blocking criteria:`; it closes `repair` only on such a line or an earlier point open, else `accept`, and the answer names a verdict that differs from the first line as `verdict_read` (`specs/ap/unit-review.md` R14, R24).
 It does not launch a reviewer. On `work@33`, `start` writes `family` from `model` (omitting `runtime`, which the request does not carry), and a unit-less carry copies the prior review's optional `runtime` and `family` (`specs/ap/review.md` R5). When `carry_forward: true` or `carry_from` is supplied
 with `repository`, `pull_request`, `head` and optional `worktree` and `base` (`specs/ap/review.md`
 R1 to R4), `start` resolves the base exclusively from `refs/remotes/origin/<baseRefName>` (refusing
