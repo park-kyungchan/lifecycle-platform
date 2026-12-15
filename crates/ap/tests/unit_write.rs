@@ -1800,9 +1800,59 @@ fn r8_the_apply_by_the_code_of_amend() {
 }
 
 // spec: specs/ap/unit-write.md#R9
+// spec: specs/ap/unit.md#R21
+#[test]
+fn r9_repo_and_plain_units_skip_page_look_while_repoless_contract_and_effect_keep_one() {
+    // Repository units (every class) and repo-less plain units run no page look.
+    for (class, repository) in [
+        ("contract", true),
+        ("effect", true),
+        ("plain", true),
+        ("plain", false),
+    ] {
+        let mut f = F::new();
+        f.unit("u1", class, repository);
+        if class == "plain" {
+            f.modify("unit", "u1", json!({"kind": "rust"}));
+        }
+        f.says(&[F::good()]);
+        let (v, status) = f.ok();
+        assert_eq!(
+            (v["end"].as_str(), status),
+            (Some("accept"), 0),
+            "{class} repo={repository}: {v}"
+        );
+        assert_eq!(
+            v["reviews"],
+            json!([]),
+            "{class} repo={repository} must skip page look"
+        );
+        assert!(
+            f.bodies("start_unit_review").is_empty(),
+            "{class} repo={repository} must not start a page review"
+        );
+    }
+    // Repo-less contract and effect units keep their single page look (Design 2.2, unit.md R21).
+    for class in ["contract", "effect"] {
+        let mut f = F::new();
+        f.unit("u1", class, false);
+        f.says(&[F::good()]);
+        let (v, status) = f.ok();
+        assert_eq!(
+            (v["end"].as_str(), status),
+            (Some("accept"), 0),
+            "{class} repo=false: {v}"
+        );
+        assert_eq!(v["reviews"].as_array().unwrap().len(), 1, "{class}: {v}");
+        assert_eq!(f.bodies("start_unit_review").len(), 1, "{class}");
+    }
+}
+
+// spec: specs/ap/unit-write.md#R9
 #[test]
 fn r9_the_look_resumes_the_last_closed_look_and_a_failed_fetch_is_repeated() {
     let mut f = F::new();
+    f.unit("u1", "contract", false);
     f.verdicts = VecDeque::from(["repair", "accept"]);
     f.says(&[
         F::good(),
@@ -1832,32 +1882,45 @@ fn r9_the_look_resumes_the_last_closed_look_and_a_failed_fetch_is_repeated() {
     )
     .unwrap();
     assert_eq!(rec2["resumes"], format!("{report}.run.json"));
-    // A plain unit is looked at too.
+    // A plain unit (and any repository unit) is no longer looked at.
     let mut f = F::new();
     f.modify("unit", "u1", json!({"class": "plain", "kind": "rust"}));
     f.says(&[F::good()]);
-    assert_eq!(f.ok().0["reviews"].as_array().unwrap().len(), 1);
-    // A look refused `fetch_failed` is repeated after 2 seconds, twice at most.
+    assert_eq!(f.ok().0["reviews"], json!([]));
+    // A look refused for a non-retryable store reason (`duplicate_running_review`) ends `look_refused`.
     let mut f = F::new();
-    f.fetches = VecDeque::from([None, Some("fatal: a"), Some("fatal: b")]);
-    f.says(&[F::good()]);
-    let (v, _) = f.ok();
-    assert_eq!(v["end"], "accept");
-    assert_eq!(f.again(), 2);
-    let mut f = F::new();
-    f.fetches = VecDeque::from([None, Some("fatal: a"), Some("fatal: b"), Some("fatal: c")]);
+    f.unit("u1", "contract", false);
+    let mut amended = f.get("unit", "u1");
+    amended["interface"] = F::good()["interface"].clone();
+    amended["acceptance"] = F::good()["acceptance"].clone();
+    amended["write_set"] = F::good()["write_set"].clone();
+    let digest = page_digest("u1", &amended);
+    f.put(
+        "review",
+        "rv-running",
+        json!({
+            "unit": oid("unit", "u1"),
+            "kind": "page",
+            "head": digest,
+            "status": "running",
+        }),
+    );
     f.says(&[F::good()]);
     let (v, status) = f.ok();
-    assert_eq!((v["end"].as_str(), status), (Some("look_refused"), 3));
-    assert_eq!(v["refusal"]["code"], "fetch_failed");
-    assert_eq!(f.fetch_calls(), 4);
+    assert_eq!(
+        (v["end"].as_str(), status),
+        (Some("look_refused"), 3),
+        "{v}"
+    );
+    assert_eq!(v["refusal"]["code"], "duplicate_running_review");
 }
 
 // spec: specs/ap/unit-write.md#R10
 #[test]
 fn r10_each_way_back_resumes_the_launch_before() {
-    // A refused amendment, then a look refused on the base: the second launch's refusal ends the call.
+    // A refused amendment, then a look refused on the base (repo-less contract unit): the second launch's refusal ends the call.
     let mut f = F::new();
+    f.unit("u1", "contract", false);
     f.says(&[
         json!({"branch": "x"}),
         json!({"acceptance": [{"check": "true", "kind": "fails_on_base"}], "write_set": ["src/widgets.rs"],
@@ -1890,6 +1953,7 @@ fn r10_each_way_back_resumes_the_launch_before() {
     assert!(!f.home().join("3.prompt.md").exists());
     // A repair goes back as the path of the look's report, to the same session.
     let mut f = F::new();
+    f.unit("u1", "contract", false);
     f.verdicts = VecDeque::from(["repair", "accept"]);
     let mut changed = F::good();
     changed["interface"] = json!("1. `widgets list` prints each widget once.");
@@ -1911,6 +1975,9 @@ fn r10_each_way_back_resumes_the_launch_before() {
 fn r10_codex_writer_retries_bad_json_and_repairs_in_fresh_sessions() {
     for repair in [false, true] {
         let mut f = F::new();
+        if repair {
+            f.unit("u1", "contract", false);
+        }
         f.codex_for("writer");
         let mut amended = F::good();
         amended["interface"] = json!("1. `widgets list` prints each widget once.");
@@ -1948,6 +2015,7 @@ fn r10_codex_writer_retries_bad_json_and_repairs_in_fresh_sessions() {
 #[test]
 fn codex_page_review_launches_with_limits() {
     let mut f = F::new();
+    f.unit("u1", "contract", false);
     f.codex_for("reviewer");
     f.says(&[F::good()]);
     let (v, status) = f.ok();
@@ -1972,6 +2040,7 @@ fn page_reviewer_starts_fresh_after_repair_on_codex_or_a_changed_runtime_or_acco
         ("claude", "claude"),
     ] {
         let mut f = F::new();
+        f.unit("u1", "contract", false);
         let path = f.t.join("policy.json");
         let base: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         f.codex_for("reviewer");
@@ -2026,84 +2095,42 @@ fn page_reviewer_starts_fresh_after_repair_on_codex_or_a_changed_runtime_or_acco
 // spec: specs/ap/unit-write.md#R10
 #[test]
 fn r10_a_look_refused_for_a_citation_goes_back_to_the_writer() {
+    // Repo-less contract unit: a look refused on the base (`invariant_fails_on_base`) goes back to the writer.
     let mut f = F::new();
-    let mut missing = F::good();
-    missing["read_first"] = json!(["docs/missing.txt what it is for"]);
-    let mut held = F::good();
-    held["read_first"] = json!(["AGENTS.md what it is for"]);
-    f.says(&[missing, held]);
+    f.unit("u1", "contract", false);
+    let mut failing = F::good();
+    failing["acceptance"] = json!([{"check": "false", "kind": "invariant"}]);
+    f.says(&[failing, F::good()]);
     let (v, status) = f.ok();
     assert_eq!((v["end"].as_str(), status), (Some("accept"), 0), "{v}");
     assert_eq!(v["launches"].as_array().unwrap().len(), 2);
     assert_eq!(v["amendments"], 2);
-    // The next launch's prompt: the fixed sentence, then the look's refusal as one JSON line.
     let back = f.prompt(2);
     assert!(
         back.starts_with("Your amendment was not taken as it stands:"),
         "{back}"
     );
     let line: Value = serde_json::from_str(back.lines().nth(1).unwrap()).unwrap();
-    assert_eq!(line["code"], "read_first_missing");
-    assert_eq!(line["field"], "read_first.0");
+    assert_eq!(line["code"], "invariant_fails_on_base");
+    assert_eq!(line["field"], "acceptance");
     assert_eq!(line["after"], Value::Null);
 }
 
 // spec: specs/ap/unit-write.md#R10
 #[test]
 fn r10_a_look_refused_plain_writes_guarded_goes_back_to_the_writer() {
-    // A policy whose `units.approval` guards the path the good amendment names.
-    let guarded = |f: &F| {
-        f.write_policy(json!({"units": {"directory": f.p("units"),
-            "approval": {"contract": "verifier", "guarded": ["src/widgets.rs"], "sample": 5}}}));
-    };
-    let detail = json!({"patterns": ["src/widgets.rs"], "count": 1, "guarded": ["src/widgets.rs"]});
-    // (a) A plain unit's page meets the guarded pattern: the look's refusal goes back once.
+    // Plain units no longer run a page look in `ap unit write` (`plain_writes_guarded` is judged at `ready`);
+    // a plain repository unit ends `accept` with `reviews: []` once `amend_unit` applies.
     let mut f = F::new();
     f.modify("unit", "u1", json!({"class": "plain", "kind": "rust"}));
-    guarded(&f);
-    let mut elsewhere = F::good();
-    elsewhere["write_set"] = json!(["src/list.rs"]);
-    f.says(&[F::good(), elsewhere]);
-    let (v, status) = f.ok();
-    assert_eq!((v["end"].as_str(), status), (Some("accept"), 0), "{v}");
-    assert_eq!(v["launches"].as_array().unwrap().len(), 2);
-    assert_eq!(v["amendments"], 2);
-    let back = f.prompt(2);
-    assert!(
-        back.starts_with("Your amendment was not taken as it stands:"),
-        "{back}"
-    );
-    let line: Value = serde_json::from_str(back.lines().nth(1).unwrap()).unwrap();
-    assert_eq!(line["code"], "plain_writes_guarded");
-    assert_eq!(line["field"], "write_set");
-    assert_eq!(line["detail"], detail);
-    assert_eq!(line["after"], Value::Null);
-    let before = f.home().join("1.amend.json.run.json");
-    assert_eq!(f.record(2)["resumes"], before.to_string_lossy().as_ref());
-    // (b) Refused at every launch: the second ends the call `refused`, never `look_refused`.
-    let mut f = F::new();
-    f.modify("unit", "u1", json!({"class": "plain", "kind": "rust"}));
-    guarded(&f);
-    f.says(&[F::good(), F::good()]);
-    let (v, status) = f.ok();
-    assert_eq!((v["end"].as_str(), status), (Some("refused"), 3), "{v}");
-    assert_eq!(v["launches"].as_array().unwrap().len(), 2);
-    assert_eq!(v["amendments"], 2);
-    assert_eq!(
-        v["refusal"],
-        json!({"code": "plain_writes_guarded", "field": "write_set", "detail": detail})
-    );
-    let line: Value = serde_json::from_str(f.prompt(2).lines().nth(1).unwrap()).unwrap();
-    assert_eq!(line["code"], "plain_writes_guarded");
-    // A refused look closes no review.
-    assert_eq!(v["reviews"], json!([]));
-    // (c) The control: a unit of class `contract` under the same policy is not refused by it.
-    let mut f = F::new();
-    guarded(&f);
+    f.write_policy(json!({"units": {"directory": f.p("units"),
+        "approval": {"contract": "verifier", "guarded": ["src/widgets.rs"], "sample": 5}}}));
     f.says(&[F::good()]);
     let (v, status) = f.ok();
     assert_eq!((v["end"].as_str(), status), (Some("accept"), 0), "{v}");
     assert_eq!(v["launches"].as_array().unwrap().len(), 1);
+    assert_eq!(v["amendments"], 1);
+    assert_eq!(v["reviews"], json!([]));
 }
 
 // spec: specs/ap/unit-write.md#R11
@@ -2143,8 +2170,9 @@ fn r11_the_answer_and_each_end() {
         (Some("stage"), 3, Some(0))
     );
     assert_eq!(v["launches"][0]["state"], "failed");
-    // `look_abandoned`: the reviewer gave no verdict.
+    // `look_abandoned`: the reviewer gave no verdict (repo-less contract unit).
     let mut f = F::new();
+    f.unit("u1", "contract", false);
     std::fs::write(f.t.join("bin/none"), "").unwrap();
     f.says(&[F::good()]);
     let (v, status) = f.ok();
@@ -2184,8 +2212,9 @@ fn r10_a_call_makes_at_most_two_launches() {
     assert_eq!(v["refusal"]["field"], "notes");
     assert!(!f.home().join("3.prompt.md").exists());
     assert_eq!(f.answers.len(), 1);
-    // Two looks that say `repair`: the second ends the call `repair`.
+    // Two looks that say `repair` (repo-less contract unit): the second ends the call `repair`.
     let mut f = F::new();
+    f.unit("u1", "contract", false);
     f.verdicts = VecDeque::from(["repair", "repair"]);
     f.says(&[F::good(), changed()]);
     let (v, status) = f.ok();
@@ -2201,6 +2230,7 @@ fn r10_a_call_makes_at_most_two_launches() {
 #[test]
 fn r12_the_store_only_through_amend_the_look_and_the_run() {
     let mut f = F::new();
+    f.unit("u1", "contract", false);
     f.verdicts = VecDeque::from(["accept"]);
     f.says(&[json!({"class": "effect"}), F::good()]);
     let (v, _) = f.ok();
@@ -2359,8 +2389,9 @@ fn changed() -> Value {
 // spec: specs/ap/unit-write.md#R14
 #[test]
 fn r14_an_already_reviewed_look_is_taken_as_its_verdict() {
-    // A second call whose amendment leaves the digest of an earlier accept: that accept, no new look.
+    // A second call whose amendment leaves the digest of an earlier accept (repo-less contract unit): that accept, no new look.
     let mut f = F::new();
+    f.unit("u1", "contract", false);
     f.says(&[F::good()]);
     let (v, _) = f.ok();
     assert_eq!(v["end"], "accept", "{v}");
@@ -2377,6 +2408,7 @@ fn r14_an_already_reviewed_look_is_taken_as_its_verdict() {
     // what would go back after the second launch, so it ends the call `repair`, and is not a second
     // entry of `reviews`.
     let mut f = F::new();
+    f.unit("u1", "contract", false);
     f.verdicts = VecDeque::from(["repair"]);
     f.says(&[F::good(), json!({"estimate_lines": 50})]);
     let (v, status) = f.ok();
@@ -2435,6 +2467,7 @@ fn r14_a_decision_needed_ends_the_call_with_repair() {
         "blocking check: missed before: decision needed: x",
     ] {
         let mut f = F::new();
+        f.unit("u1", "contract", false);
         reviewer_says(&f, line);
         f.verdicts = VecDeque::from(["repair"]);
         f.says(&[F::good()]);
@@ -2457,6 +2490,7 @@ fn r14_a_decision_needed_ends_the_call_with_repair() {
         "Blocking contradiction: decision needed: x",
     ] {
         let mut f = F::new();
+        f.unit("u1", "contract", false);
         reviewer_says(&f, line);
         f.verdicts = VecDeque::from(["repair", "accept"]);
         f.says(&[F::good(), changed()]);
@@ -2505,6 +2539,7 @@ fn r10_a_check_comparing_the_commits_goes_back_to_the_writer() {
 #[test]
 fn leftover_close_run_writes_duration_and_page_look_names_writer_author_run() {
     let mut f = F::new();
+    f.unit("u1", "contract", false);
     let home = f.home();
     std::fs::create_dir_all(&home).unwrap();
     let path = home.join("1.amend.json.run.json");
@@ -2577,12 +2612,6 @@ fn enable_pc(f: &F) {
         "stages": {"ssh": "stage@pc-1", "work": f.p("pcwork")}}});
     std::fs::write(path, policy.to_string()).unwrap();
 }
-/// The record of the stage of the look the answer's `reviews` names, `n`-th.
-fn look_record(f: &F, result: &Value, n: usize) -> Value {
-    let key = result["reviews"][n].as_str().unwrap();
-    let report = f.get("review", key)["report"].as_str().unwrap().to_owned();
-    serde_json::from_slice(&std::fs::read(format!("{report}.run.json")).unwrap()).unwrap()
-}
 fn pings(f: &F) -> usize {
     f.tailscale.iter().filter(|w| w[0] == "ping").count()
 }
@@ -2608,14 +2637,10 @@ fn r15_a_claude_repository_writer_asks_for_the_pc_and_runs_here_with_the_reason(
     );
     assert_eq!(f.bodies("amend_unit").len(), 1);
     assert_eq!(f.roles[0], "writer");
-    // The page look asked as well: one more ping, its record the same.
-    assert_eq!(pings(&f), 2, "{:?}", f.tailscale);
+    // Repository units skip the page look: only the writer pinged the PC and no review ran.
+    assert_eq!(pings(&f), 1, "{:?}", f.tailscale);
     assert!(f.tailscale.iter().all(|w| w[0] == "ping"));
-    let look = look_record(&f, &result, 0);
-    assert_eq!(
-        (&look["host"], &look["host_reason"]),
-        (&json!("local"), &json!("pc_unreachable"))
-    );
+    assert_eq!(result["reviews"], json!([]));
 }
 
 // spec: specs/ap/unit-write.md#R15
@@ -2633,11 +2658,10 @@ fn r15_no_hosts_no_call_and_an_agy_writer_asks_for_the_pc_as_its_look_does() {
     assert!(f.tailscale.is_empty(), "{:?}", f.tailscale);
     let record = f.record(1);
     assert!(record.get("host").is_none() && record.get("host_reason").is_none());
-    let look = look_record(&f, &result, 0);
-    assert!(look.get("host").is_none() && look.get("host_reason").is_none());
+    assert_eq!(result["reviews"], json!([]));
 
-    // An AGY writer with `hosts.pc.stages` asks for the PC as a Claude writer does (R79): one
-    // ping for the writer and one for its page look, each failing, each launch kept here.
+    // An AGY repository writer with `hosts.pc.stages` asks for the PC (one ping, kept here),
+    // and skips the page look.
     let mut f = F::new();
     use_agy(&mut f);
     enable_pc(&f);
@@ -2655,40 +2679,34 @@ fn r15_no_hosts_no_call_and_an_agy_writer_asks_for_the_pc_as_its_look_does() {
         (&json!("local"), &json!("pc_unreachable")),
         "{record}"
     );
-    assert_eq!(pings(&f), 2, "{:?}", f.tailscale);
-    assert_eq!(f.tailscale.len(), 2);
-    let look = look_record(&f, &result, 0);
-    assert_eq!(
-        (&look["host"], &look["host_reason"]),
-        (&json!("local"), &json!("pc_unreachable"))
-    );
+    assert_eq!(pings(&f), 1, "{:?}", f.tailscale);
+    assert_eq!(f.tailscale.len(), 1);
+    assert_eq!(result["reviews"], json!([]));
 }
 
 // spec: specs/ap/unit-write.md#R15
 #[test]
 fn r15_a_codex_writer_and_its_codex_look_ask_for_the_pc_too() {
-    for role in ["writer", "reviewer"] {
-        let mut f = F::new();
-        f.codex_for(role);
-        enable_pc(&f);
-        f.says(&[F::good()]);
-        let (result, status) = f.ok();
-        assert_eq!(
-            (result["end"].as_str(), status),
-            (Some("accept"), 0),
-            "{role} {result}"
-        );
-        // One ping for each launch that asks: the codex one, and the Claude one of the other role.
-        let (writer, look) = (f.record(1), look_record(&f, &result, 0));
-        let codex = if role == "writer" { &writer } else { &look };
-        assert_eq!(codex["runtime"], "codex", "{role}");
-        assert_eq!(
-            (&codex["host"], &codex["host_reason"]),
-            (&json!("local"), &json!("pc_unreachable")),
-            "{role} {codex}"
-        );
-        assert_eq!(pings(&f), 2, "{role} {:?}", f.tailscale);
-    }
+    let mut f = F::new();
+    f.codex_for("writer");
+    enable_pc(&f);
+    f.says(&[F::good()]);
+    let (result, status) = f.ok();
+    assert_eq!(
+        (result["end"].as_str(), status),
+        (Some("accept"), 0),
+        "{result}"
+    );
+    // Repository codex writer asks for the PC (one ping) and skips the page look.
+    let writer = f.record(1);
+    assert_eq!(writer["runtime"], "codex");
+    assert_eq!(
+        (&writer["host"], &writer["host_reason"]),
+        (&json!("local"), &json!("pc_unreachable")),
+        "{writer}"
+    );
+    assert_eq!(pings(&f), 1, "{:?}", f.tailscale);
+    assert_eq!(result["reviews"], json!([]));
 }
 
 // spec: specs/ap/unit-write.md#R15
