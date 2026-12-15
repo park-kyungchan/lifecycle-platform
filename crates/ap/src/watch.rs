@@ -147,7 +147,7 @@ pub fn families(detector: &str) -> Vec<String> {
             "cpu over",
         ],
         "records" => &["backup stale", "backup copy stale"],
-        "accounts" => &["sign-in", "limit"],
+        "accounts" => &["sign-in", "limit", "unused"],
         "checks" => &[
             "main red",
             "dependabot",
