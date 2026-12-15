@@ -101,25 +101,13 @@ else
   chmod 0600 -- "$work_dir/gnupg/gpg-agent.conf"
 fi
 
-# Start gpg-agent inside the ephemeral GNUPGHOME and verify it answers before running gpg,
-# avoiding GnuPG's short autostart connect timeout under concurrent CPU load.
-ensure_gpg_agent() {
+# Best-effort pre-launch of gpg-agent inside the ephemeral GNUPGHOME before running gpg,
+# reducing autostart races under concurrent CPU load while remaining compatible with callers
+# that provide fake gpg/gpgconf binaries or paths without a live gpg-agent.
+warm_gpg_agent() {
   local homedir=$1
-  local attempt
-  for attempt in 1 2 3 4 5; do
-    if env -u GPG_AGENT_INFO -u GPG_TTY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
-      GNUPGHOME="$homedir" gpg-connect-agent /bye > /dev/null 2>&1; then
-      return 0
-    fi
-    env -u GPG_AGENT_INFO -u GPG_TTY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
-      GNUPGHOME="$homedir" gpgconf --launch gpg-agent > /dev/null 2>&1 || true
-    if env -u GPG_AGENT_INFO -u GPG_TTY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
-      GNUPGHOME="$homedir" gpg-connect-agent /bye > /dev/null 2>&1; then
-      return 0
-    fi
-    sleep 0.2
-  done
-  return 1
+  env -u GPG_AGENT_INFO -u GPG_TTY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
+    GNUPGHOME="$homedir" gpgconf --launch gpg-agent > /dev/null 2>&1 || true
 }
 
 base=$remote
@@ -157,14 +145,15 @@ if [ -z "$fail_code" ]; then
   else
     imported=0
     for attempt in 1 2 3; do
-      if ensure_gpg_agent "$work_dir/gnupg" \
-        && env -u GPG_AGENT_INFO -u GPG_TTY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
-          GNUPGHOME="$work_dir/gnupg" gpg --batch --no-tty --quiet --pinentry-mode loopback --no-autostart \
-          --import "$work_dir/key.asc" > /dev/null 2>&1; then
+      warm_gpg_agent "$work_dir/gnupg"
+      if env -u GPG_AGENT_INFO -u GPG_TTY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
+        GNUPGHOME="$work_dir/gnupg" gpg --batch --no-tty --quiet --pinentry-mode loopback \
+        --import < "$work_dir/key.asc" > /dev/null 2>&1; then
         imported=1
         break
       fi
-      GNUPGHOME="$work_dir/gnupg" gpgconf --kill gpg-agent > /dev/null 2>&1 || true
+      env -u GPG_AGENT_INFO -u GPG_TTY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
+        GNUPGHOME="$work_dir/gnupg" gpgconf --kill gpg-agent > /dev/null 2>&1 || true
       sleep 0.2
     done
     rm -f -- "$work_dir/key.asc"
@@ -176,12 +165,12 @@ fi
 
 # 4. Decrypt backup inside /dev/shm.
 if [ -z "$fail_code" ]; then
+  warm_gpg_agent "$work_dir/gnupg"
   # gpg's own diagnostics (no key material) go to stderr on failure so a failed run names its cause.
-  if ! ensure_gpg_agent "$work_dir/gnupg" \
-    || ! env -u GPG_AGENT_INFO -u GPG_TTY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
-      GNUPGHOME="$work_dir/gnupg" gpg --batch --no-tty --quiet --pinentry-mode loopback --no-autostart \
-      --output "$work_dir/work.sqlite" \
-      --decrypt "$work_dir/backup.sqlite.gpg" < /dev/null > /dev/null 2> "$work_dir/gpg-decrypt.err" \
+  if ! env -u GPG_AGENT_INFO -u GPG_TTY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
+    GNUPGHOME="$work_dir/gnupg" gpg --batch --no-tty --quiet --pinentry-mode loopback \
+    --output "$work_dir/work.sqlite" \
+    --decrypt "$work_dir/backup.sqlite.gpg" < /dev/null > /dev/null 2> "$work_dir/gpg-decrypt.err" \
     || [ ! -s "$work_dir/work.sqlite" ]; then
     fail_code=decrypt_failed
     tail -n 3 -- "$work_dir/gpg-decrypt.err" | sed 's/^/restore-drill: gpg: /' >&2 || true

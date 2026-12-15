@@ -609,6 +609,51 @@ exec "{self.gpg_bin}" "$@"
             proc = self.run_drill({"AP_DRILL_SHM_BASE": bad_base})
             self.assertEqual(proc.returncode, 2, msg=f"expected rc 2 for AP_DRILL_SHM_BASE={bad_base!r}")
 
+    def test_fake_gpg_and_long_shm_base_does_not_require_gpg_connect_agent(self) -> None:
+        db = self.tmp / "fakegpg.sqlite"
+        make_work_db(db, heads=2, history=3, action_log=1)
+        sha = sha256_file(db)
+        (self.remote_dir / f"work-20261209T020000Z-{sha[:12]}.sqlite.gpg").write_bytes(
+            b"FAKEPGP\n" + db.read_bytes()
+        )
+        # Long shm base (>108 bytes so real Unix domain sockets under it would fail sun_path limits).
+        long_shm = self.tmp / ("long-shm-base-" + "x" * 95)
+        long_shm.mkdir(mode=0o700, parents=True)
+        write_exec(
+            self.fake_bin / "gpg",
+            """#!/usr/bin/env bash
+set -euo pipefail
+out=""; dec=""; imp=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --output) out=$2; shift 2 ;;
+    --decrypt) dec=$2; shift 2 ;;
+    --import) imp=1; shift ;;
+    *) shift ;;
+  esac
+done
+if [ "$imp" = 1 ]; then
+  data=$(cat)
+  [ -n "$data" ] || exit 2
+  exit 0
+fi
+if [ -n "$dec" ]; then
+  tail -c +9 -- "$dec" > "$out"
+  exit 0
+fi
+exit 0
+""",
+        )
+        write_exec(self.fake_bin / "gpgconf", "#!/bin/sh\nexit 0\n")
+        write_exec(self.fake_bin / "gpg-connect-agent", "#!/bin/sh\nexit 127\n")
+
+        proc = self.run_drill({"AP_DRILL_SHM_BASE": str(long_shm)})
+        self.assertEqual(proc.returncode, 0, msg=f"out={proc.stdout} err={proc.stderr}")
+        summary = json.loads(proc.stdout.strip())
+        self.assertEqual(summary["status"], "ok")
+        self.assertIsNone(summary["code"])
+        self.assertEqual(self.shm_drill_dirs(long_shm), set())
+
 
 class TestDiskSeries(unittest.TestCase):
     def setUp(self) -> None:
