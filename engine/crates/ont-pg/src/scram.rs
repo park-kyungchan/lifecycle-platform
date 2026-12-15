@@ -160,7 +160,7 @@ impl ScramClient {
 
     /// Checks the server-final-message's signature in constant time.
     pub fn verify_server_final(&self, server_final: &str) -> Result<(), &'static str> {
-        if server_final.starts_with("e=") {
+        if server_final.split(',').any(|p| p.starts_with("e=")) {
             return Err("scram server refused the client proof");
         }
         let want = self

@@ -145,6 +145,10 @@ fn scram_matches_rfc_7677_example() {
             .is_err()
     );
     assert!(c.verify_server_final("e=invalid-proof").is_err());
+    assert!(
+        c.verify_server_final("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=,e=other-error")
+            .is_err()
+    );
     // RFC 4231 test case 2.
     let mac = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
     let hex: String = mac.iter().map(|b| format!("{b:02x}")).collect();
@@ -250,6 +254,12 @@ fn connects_with_scram_and_runs_queries() {
     conn.rollback_to_savepoint("sp_1").unwrap();
     assert_eq!(conn.execute("INSERT", &[PgParam::bool(true)]).unwrap(), 3);
     assert!(conn.query("SELECT '\0'", &[]).is_err());
+    assert!(
+        conn.query("SELECT $1", &[PgParam::text("a\0b")])
+            .unwrap_err()
+            .message
+            .contains("NUL")
+    );
     drop(conn);
     let (startup, log) = server.join().unwrap();
     let get = |k: &str| {
@@ -423,6 +433,32 @@ fn keeps_the_password_out_of_sight_and_breaks_on_bad_frames() {
     );
     drop(conn);
     assert_eq!(server.join().unwrap(), None);
+    // A FATAL ErrorResponse followed by immediate EOF preserves the SQLSTATE and breaks the connection.
+    let (port, server) = mock(|mut s| {
+        read_startup(&mut s);
+        after_auth(&mut s);
+        read_msg(&mut s);
+        send(
+            &mut s,
+            b'E',
+            &error_body(
+                "57P01",
+                "terminating connection due to administrator command",
+            ),
+        );
+    });
+    let mut conn = PgConn::connect(&config(port)).unwrap();
+    let fatal = conn.simple_query("SELECT 1").unwrap_err();
+    assert_eq!(fatal.sqlstate.as_deref(), Some("57P01"));
+    assert!(fatal.message.contains("terminating connection"), "{fatal}");
+    assert!(
+        conn.simple_query("SELECT 1")
+            .unwrap_err()
+            .message
+            .contains("broken")
+    );
+    drop(conn);
+    server.join().unwrap();
     // A password file: its first line.
     let dir = std::env::temp_dir().join(format!("ont-pg-wire-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

@@ -483,6 +483,9 @@ impl PgConn {
             match &p.value {
                 None => bind.extend_from_slice(&(-1i32).to_be_bytes()),
                 Some(v) => {
+                    if v.contains('\0') {
+                        return Err(PgError::client("text holds a NUL byte"));
+                    }
                     let len = i32::try_from(v.len())
                         .map_err(|_| PgError::client("parameter too long"))?;
                     bind.extend_from_slice(&len.to_be_bytes());
@@ -532,7 +535,10 @@ impl PgConn {
         let mut current = PgRows::default();
         let mut error = None;
         loop {
-            let (tag, body) = self.read()?;
+            let (tag, body) = match self.read() {
+                Ok(frame) => frame,
+                Err(e) => return Err(error.unwrap_or(e)),
+            };
             if tag == b'Z' {
                 let Some(&status) = body.first() else {
                     self.broken = true;

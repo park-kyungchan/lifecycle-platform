@@ -98,6 +98,19 @@ const AFTER_TABLE: &[&str] = &[
 ];
 /// Clause or statement keywords forbidden inside a read-only SELECT (R15).
 const FORBIDDEN_KEYWORDS: &[&str] = &["for", "into", "table", "with"];
+/// Unquoted niladic SQL functions forbidden without parentheses (R15).
+const NILADIC_FUNCTIONS: &[&str] = &[
+    "current_catalog",
+    "current_date",
+    "current_role",
+    "current_schema",
+    "current_time",
+    "current_timestamp",
+    "current_user",
+    "localtime",
+    "localtimestamp",
+    "session_user",
+];
 /// Words that end a FROM clause at their depth.
 const END_FROM: &[&str] = &[
     "where",
@@ -458,6 +471,10 @@ impl Rewrite {
                     }
                     if FORBIDDEN_KEYWORDS.contains(&lw.as_str()) {
                         return Err(denied("statement", &lw));
+                    }
+                    if !is_punct(t, prev_sig(t, i), ".") && NILADIC_FUNCTIONS.contains(&lw.as_str())
+                    {
+                        return Err(denied("function", &lw));
                     }
                     let not_like_expr = prev == "not"
                         && matches!(lw.as_str(), "like" | "glob")

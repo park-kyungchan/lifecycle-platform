@@ -229,6 +229,27 @@ fn refuses_quoted_calls_parenthesized_from_table_and_into() {
         ok(r#"SELECT "into", "with", "table", "for" FROM object_desk_task"#),
         format!(r#"SELECT "into", "with", "table", "for" FROM {T}"#)
     );
+    for niladic in [
+        "current_timestamp",
+        "CURRENT_DATE",
+        "current_time",
+        "current_user",
+        "current_role",
+        "current_catalog",
+        "current_schema",
+        "session_user",
+        "localtime",
+        "localtimestamp",
+    ] {
+        assert_eq!(
+            denied(&format!("SELECT {niladic}")),
+            ("function", niladic.to_ascii_lowercase())
+        );
+    }
+    assert_eq!(
+        ok(r#"SELECT "current_timestamp", t.current_timestamp FROM object_desk_task AS t"#),
+        format!(r#"SELECT "current_timestamp", t.current_timestamp FROM {T} AS t"#)
+    );
     assert!(prepare_err("SELECT * FROM ()").contains("table"));
 }
 
