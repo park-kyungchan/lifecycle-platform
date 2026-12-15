@@ -1880,6 +1880,481 @@ class TestVertexBatchRunner(unittest.TestCase):
         rc, out = self.dry_run("describe")
         self.assertEqual((rc, out["floor_usd"], out["floor_invalid"]), (0, None, "gcp-free-trial"))
 
+    # spec: specs/ap/batch-runners.md#R14
+    # spec: specs/ap/batch-runners.md#R7
+    def test_reserve_observed_p95(self) -> None:
+        vx = load_vertex()
+        # Prefix normalization: trailing digits/-/_/. and default rid suffixes collapse cleanly.
+        self.assertEqual(vx.display_name_prefix("corpus-context-part-001"), "corpus-context-part")
+        self.assertEqual(vx.display_name_prefix("corpus-context-part_2.3"), "corpus-context-part")
+        self.assertEqual(
+            vx.display_name_prefix("ap-batch-gemini-3-flash-preview-20261215T131430Z-683d78319749"),
+            "ap-batch-gemini-3-flash-preview",
+        )
+        self.assertEqual(
+            vx.display_name_prefix("ap-batch-gemini-4-neon-20261215T111202Z-0c83f507478f"),
+            "ap-batch-gemini-4-neon",
+        )
+
+        # Build a 4-request file for gemini-3-flash-preview@global (in=0.5, out=3, default maxOutputTokens=8192).
+        req = self.request_file(
+            name="ctx.jsonl",
+            lines=[{"request": {"contents": [{"role": "user", "parts": [{"text": f"doc {i}"}]}]}} for i in range(4)],
+        )
+
+        # 0 matching settled jobs -> worst_case, byte-for-byte equal to worst_case_usd_micros.
+        rc, base_out = self.dry_run(
+            "submit",
+            "--model",
+            "gemini-3-flash-preview",
+            "--requests",
+            str(req),
+            "--display-name",
+            "corpus-context-part-004",
+            "--dry-run",
+        )
+        self.assertEqual(rc, 0, base_out)
+        self.assertEqual(base_out["basis"], "worst_case")
+        self.assertNotIn("samples", base_out)
+        self.assertEqual(base_out["estimate_usd_micros"], base_out["worst_case_usd_micros"])
+        worst_case = base_out["worst_case_usd_micros"]
+        self.assertGreater(worst_case, 40_000)
+
+        def write_ledger(rows: list[dict]) -> None:
+            self.ledger.parent.mkdir(parents=True, exist_ok=True)
+            self.ledger.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+        def settled_pair(
+            rid: str,
+            *,
+            display_name: str | None = "corpus-context-part-001",
+            model: str = "gemini-3-flash-preview",
+            requests: int = 10,
+            settled_micros: int = 10_000,
+            settled_at: str = "2026-12-12T12:00:00Z",
+            reserved_at: str = "2026-12-12T10:00:00Z",
+            priced: bool = True,
+        ) -> list[dict]:
+            res: dict = {
+                "event": "reserve",
+                "at": reserved_at,
+                "rid": rid,
+                "model": model,
+                "location": "global",
+                "requests": requests,
+                "usd_micros": 100_000,
+                "priced": True,
+            }
+            if display_name is not None:
+                res["display_name"] = display_name
+            settle: dict = {
+                "event": "settle",
+                "at": settled_at,
+                "rid": rid,
+                "job": f"projects/p/locations/global/batchPredictionJobs/{rid}",
+                "model": model,
+                "location": "global",
+                "requests": requests,
+                "tokens": {"input": 100, "output": 100, "cache_read": 0},
+                "usd_micros": settled_micros if priced else None,
+                "priced": priced,
+            }
+            return [res, settle]
+
+        # Only 2 valid matches plus non-qualifying rows (no display_name, >7d old, other model, other prefix, unpriced, unreleased):
+        # still falls back to worst_case byte-for-byte.
+        rows = (
+            settled_pair("r-ok-1", display_name="corpus-context-part-1", requests=10, settled_micros=9_000)
+            + settled_pair("r-ok-2", display_name="corpus-context-part_2", requests=10, settled_micros=10_000)
+            + settled_pair("r-no-dn", display_name=None, requests=10, settled_micros=5_000)
+            + settled_pair("r-old", display_name="corpus-context-part-0", settled_at="2026-12-06T11:59:59Z")
+            + settled_pair("r-other-model", display_name="corpus-context-part-9", model="gemini-4-neon")
+            + settled_pair("r-other-prefix", display_name="other-job-1")
+            + settled_pair("r-unpriced", display_name="corpus-context-part-8", priced=False)
+            + [
+                {
+                    "event": "reserve",
+                    "at": "2026-12-12T10:00:00Z",
+                    "rid": "r-open-only",
+                    "display_name": "corpus-context-part-7",
+                    "model": "gemini-3-flash-preview",
+                    "location": "global",
+                    "requests": 10,
+                    "usd_micros": 5_000,
+                    "priced": True,
+                }
+            ]
+        )
+        write_ledger(rows)
+        rc, out2 = self.dry_run(
+            "submit",
+            "--model",
+            "gemini-3-flash-preview",
+            "--requests",
+            str(req),
+            "--display-name",
+            "corpus-context-part-004",
+            "--dry-run",
+        )
+        self.assertEqual(rc, 0, out2)
+        self.assertEqual(out2["basis"], "worst_case")
+        self.assertNotIn("samples", out2)
+        self.assertEqual(out2["estimate_usd_micros"], worst_case)
+        self.assertEqual(out2["worst_case_usd_micros"], worst_case)
+
+        # Adding a 3rd matching priced settle right on the 7-day boundary switches to observed:
+        # per-req costs: 900, 1000, 1250 -> n=3 -> p95 rank=ceil(2.85)=3 -> 1250 micros/req
+        # for 4 requests: ceil(1250 * 4 * 1.2) = 6000 micros.
+        rows += settled_pair(
+            "r-ok-3",
+            display_name="corpus-context-part.3",
+            requests=4,
+            settled_micros=5_000,
+            settled_at="2026-12-06T12:00:00Z",
+        )
+        write_ledger(rows)
+        rc, out3 = self.dry_run(
+            "submit",
+            "--model",
+            "gemini-3-flash-preview",
+            "--requests",
+            str(req),
+            "--display-name",
+            "corpus-context-part-004",
+            "--dry-run",
+        )
+        self.assertEqual(rc, 0, out3)
+        self.assertEqual(out3["basis"], "observed")
+        self.assertEqual(out3["samples"], 3)
+        self.assertEqual(out3["estimate_usd_micros"], 6_000)
+        self.assertEqual(out3["estimate_usd"], 0.006)
+        self.assertEqual(out3["worst_case_usd_micros"], worst_case)
+
+        # 20 samples: 19 at 1,000 micros/req and 1 outlier at 9,000 micros/req.
+        # Nearest-rank p95: ceil(0.95 * 20) = 19th value (1,000 micros/req), dropping the single outlier.
+        # For 4 requests: ceil(1000 * 4 * 1.2) = 4800 micros.
+        twenty_rows: list[dict] = []
+        for i in range(19):
+            twenty_rows += settled_pair(
+                f"r-20-{i}",
+                display_name=f"corpus-context-part-{i}",
+                requests=10,
+                settled_micros=10_000,
+            )
+        twenty_rows += settled_pair(
+            "r-20-outlier",
+            display_name="corpus-context-part-99",
+            requests=10,
+            settled_micros=90_000,
+        )
+        write_ledger(twenty_rows)
+        rc, out20 = self.dry_run(
+            "submit",
+            "--model",
+            "gemini-3-flash-preview",
+            "--requests",
+            str(req),
+            "--display-name",
+            "corpus-context-part-100",
+            "--dry-run",
+        )
+        self.assertEqual(rc, 0, out20)
+        self.assertEqual(out20["basis"], "observed")
+        self.assertEqual(out20["samples"], 20)
+        self.assertEqual(out20["estimate_usd_micros"], 4_800)
+        self.assertEqual(out20["worst_case_usd_micros"], worst_case)
+
+        # Default display name ap-batch-<model>-<rid> collapses to ap-batch-<model> across submits.
+        default_rows: list[dict] = []
+        for i, micros in enumerate((2_000, 3_000, 2_500)):
+            rid = f"20261212T10000{i}Z-abcdef01234{i}"
+            default_rows += settled_pair(
+                rid,
+                display_name=f"ap-batch-gemini-3-flash-preview-{rid}",
+                requests=2,
+                settled_micros=micros,
+            )
+        write_ledger(default_rows)
+        rc, out_def = self.dry_run("submit", "--model", "gemini-3-flash-preview", "--requests", str(req), "--dry-run")
+        self.assertEqual(rc, 0, out_def)
+        # per-req costs: 1000, 1250, 1500 -> p95 = 1500 -> ceil(1500 * 4 * 1.2) = 7200.
+        self.assertEqual(out_def["basis"], "observed")
+        self.assertEqual(out_def["samples"], 3)
+        self.assertEqual(out_def["estimate_usd_micros"], 7_200)
+
+        # Live submit under a tight day cap where worst_case (~49,170 micros) exceeds day_cap ($0.02 = 20,000 micros),
+        # but observed reservation (6,000 micros) admits multiple submits and writes display_name/basis/samples/worst_case_usd_micros.
+        self.write_policy(day_cap_usd=0.02)
+        write_ledger(
+            settled_pair("r-cap-1", display_name="corpus-context-part-1", requests=4, settled_micros=5_000, settled_at="2026-12-12T12:00:00Z")
+            + settled_pair("r-cap-2", display_name="corpus-context-part-2", requests=4, settled_micros=5_000, settled_at="2026-12-12T13:00:00Z")
+            + settled_pair("r-cap-3", display_name="corpus-context-part-3", requests=4, settled_micros=5_000, settled_at="2026-12-12T14:00:00Z")
+        )
+        env = self.vertex_env()
+        saved_env = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        self.addCleanup(
+            lambda: [
+                os.environ.__setitem__(k, v) if v is not None else os.environ.pop(k, None)
+                for k, v in saved_env.items()
+            ]
+        )
+
+        job_n = {"i": 0}
+
+        def fake_http(method, url, token, project, body=None, **kwargs):
+            if method == "POST" and "batchPredictionJobs" in url:
+                job_n["i"] += 1
+                return 200, json.dumps(
+                    {
+                        "name": f"projects/p/locations/global/batchPredictionJobs/obs-{job_n['i']}",
+                        "state": "JOB_STATE_PENDING",
+                    }
+                ).encode()
+            return 200, b"{}"
+
+        vx.adc_token = lambda: "fake-token"
+        vx.http_json = fake_http
+
+        for part in (4, 5):
+            buf = io.StringIO()
+            args = vx.build_parser().parse_args(
+                [
+                    "submit",
+                    "--model",
+                    "gemini-3-flash-preview",
+                    "--requests",
+                    str(req),
+                    "--display-name",
+                    f"corpus-context-part-{part}",
+                ]
+            )
+            with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as ctx:
+                args.func(args)
+            self.assertEqual(ctx.exception.code, 0, buf.getvalue())
+            out_live = json.loads(buf.getvalue())
+            self.assertEqual(out_live["basis"], "observed")
+            self.assertEqual(out_live["samples"], 3)
+            self.assertEqual(out_live["estimate_usd_micros"], 6_000)
+            self.assertEqual(out_live["worst_case_usd_micros"], worst_case)
+
+        ledger_rows = [json.loads(line) for line in self.ledger.read_text(encoding="utf-8").splitlines()]
+        new_reserves = [r for r in ledger_rows if r["event"] == "reserve" and r["display_name"] in ("corpus-context-part-4", "corpus-context-part-5")]
+        self.assertEqual(len(new_reserves), 2)
+        for r in new_reserves:
+            self.assertEqual(r["basis"], "observed")
+            self.assertEqual(r["samples"], 3)
+            self.assertEqual(r["usd_micros"], 6_000)
+            self.assertEqual(r["worst_case_usd_micros"], worst_case)
+
+        # A job with an unrecorded prefix still hits worst_case and is refused day_cap_exceeded.
+        rc, out_ref = self.dry_run(
+            "submit",
+            "--model",
+            "gemini-3-flash-preview",
+            "--requests",
+            str(req),
+            "--display-name",
+            "fresh-prefix-1",
+            "--dry-run",
+        )
+        self.assertEqual((rc, out_ref["code"]), (2, "day_cap_exceeded"))
+
+    # spec: specs/ap/batch-runners.md#R14
+    def test_settle_over_reservation_opens_finding(self) -> None:
+        vx = load_vertex()
+        ont_log = self.base / "ont-apply.jsonl"
+        ont_mode = self.base / "ont-mode.json"
+        ont_mode.write_text(json.dumps({"mode": "ok"}), encoding="utf-8")
+
+        fake_ont = (
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            f"log_path = {str(ont_log)!r}\n"
+            f"mode = json.load(open({str(ont_mode)!r}, encoding='utf-8'))\n"
+            "body = json.loads(sys.stdin.read() or '{}')\n"
+            "with open(log_path, 'a', encoding='utf-8') as lf:\n"
+            "    lf.write(json.dumps({'argv': sys.argv[1:], 'body': body, 'ONT_ROLE': os.environ.get('ONT_ROLE'), 'ONT_AGENT': os.environ.get('ONT_AGENT')}) + '\\n')\n"
+            "if mode['mode'] == 'refused':\n"
+            "    print(json.dumps({'status': 'refused', 'code': 'not_granted'}))\n"
+            "    sys.exit(2)\n"
+            "print(json.dumps({'status': 'ok', 'result': {'outcome': 'applied', 'edits': []}}))\n"
+        )
+        ont_path = self.bin_dir / "ont"
+        ont_path.write_text(fake_ont, encoding="utf-8")
+        ont_path.chmod(0o755)
+
+        env = self.vertex_env({"ONT_ROLE": "lead", "ONT_AGENT": "caller-agent"})
+        saved_env = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        self.addCleanup(
+            lambda: [
+                os.environ.__setitem__(k, v) if v is not None else os.environ.pop(k, None)
+                for k, v in saved_env.items()
+            ]
+        )
+
+        # Prediction JSONL that settles at (1000*0.5 + 1000*3) / 2 = 1750 micros ($0.001750).
+        pred_jsonl = (
+            json.dumps(
+                {
+                    "response": {
+                        "usageMetadata": {
+                            "promptTokenCount": 1000,
+                            "cachedContentTokenCount": 0,
+                            "candidatesTokenCount": 1000,
+                        }
+                    }
+                }
+            )
+            + "\n"
+        ).encode()
+
+        def setup_job(rid: str, job_id: str, reserved_micros: int) -> str:
+            job_name = f"projects/p/locations/global/batchPredictionJobs/{job_id}"
+            self.ledger.parent.mkdir(parents=True, exist_ok=True)
+            with self.ledger.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "event": "reserve",
+                            "at": "2026-12-13T10:00:00Z",
+                            "rid": rid,
+                            "display_name": "corpus-context-part-1",
+                            "model": "gemini-3-flash-preview",
+                            "location": "global",
+                            "requests": 1,
+                            "usd_micros": reserved_micros,
+                            "worst_case_usd_micros": 12_300,
+                            "basis": "observed",
+                            "samples": 3,
+                            "priced": True,
+                        }
+                    )
+                    + "\n"
+                )
+                fh.write(
+                    json.dumps(
+                        {
+                            "event": "submitted",
+                            "at": "2026-12-13T10:00:05Z",
+                            "rid": rid,
+                            "job": job_name,
+                            "model": "gemini-3-flash-preview",
+                            "location": "global",
+                            "requests": 1,
+                            "usd_micros": reserved_micros,
+                            "priced": True,
+                        }
+                    )
+                    + "\n"
+                )
+            return job_name
+
+        def make_http(job_name: str, rid: str):
+            def fake_http(method, url, token, project, **kwargs):
+                if f"batchPredictionJobs/{job_name.rsplit('/', 1)[-1]}" in url:
+                    return 200, json.dumps(
+                        {
+                            "name": job_name,
+                            "model": "publishers/google/models/gemini-3-flash-preview",
+                            "state": "JOB_STATE_SUCCEEDED",
+                            "outputInfo": {"gcsOutputDirectory": f"gs://bkt/outputs/{rid}/pred"},
+                        }
+                    ).encode()
+                if "/storage/v1/b/bkt/o?prefix=" in url:
+                    return 200, json.dumps({"items": [{"name": f"outputs/{rid}/pred/001.jsonl"}]}).encode()
+                if "001.jsonl" in url:
+                    return 200, pred_jsonl
+                raise AssertionError(f"unexpected {method} {url}")
+
+            return fake_http
+
+        vx.adc_token = lambda: "fake-token"
+        out_file = self.base / "preds.jsonl"
+
+        def run_collect(job_name: str) -> tuple[int, dict]:
+            buf = io.StringIO()
+            args = vx.build_parser().parse_args(["collect", "--job", job_name, "--out", str(out_file)])
+            with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as ctx:
+                args.func(args)
+            return int(ctx.exception.code), json.loads(buf.getvalue())
+
+        # 1) Settled (1750) > reserved (1000) -> opens one finding (kind incident, severity act).
+        rid1 = "20261213T100000Z-aaaa11112222"
+        job1 = setup_job(rid1, "job-over-1", reserved_micros=1_000)
+        vx.http_json = make_http(job1, rid1)
+        rc, ans1 = run_collect(job1)
+        self.assertEqual(rc, 0, ans1)
+        self.assertEqual(ans1["status"], "ok")
+        self.assertEqual(ans1["usd_micros"], 1_750)
+        self.assertEqual(ans1["finding"], {"status": "applied", "key": f"vertex-over-reserve-{rid1}"})
+
+        calls = [json.loads(line) for line in ont_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(calls), 1)
+        c = calls[0]
+        self.assertEqual(c["argv"], ["action", "apply", "--client", "ap-batch-vertex"])
+        self.assertIsNone(c["ONT_ROLE"])
+        self.assertIsNone(c["ONT_AGENT"])
+        body = c["body"]
+        self.assertEqual(body["action_type"], "open_finding")
+        self.assertEqual(body["role"], "watch")
+        self.assertEqual(body["agent"], "ap-batch-vertex")
+        params = body["parameters"]
+        self.assertEqual(params["kind"], "incident")
+        self.assertEqual(params["severity"], "act")
+        self.assertEqual(params["detector"], "ap-batch-vertex")
+        self.assertEqual(params["finding"]["native_key"], f"vertex-over-reserve-{rid1}")
+        self.assertIn(rid1, params["summary"])
+        self.assertIn("gemini-3-flash-preview", params["summary"])
+        self.assertIn("0.001000", params["summary"])
+        self.assertIn("0.001750", params["summary"])
+
+        # Repeated collect on the same settled job does not open another finding.
+        rc, ans1_again = run_collect(job1)
+        self.assertEqual(rc, 0, ans1_again)
+        self.assertTrue(ans1_again["already_settled"])
+        self.assertNotIn("finding", ans1_again)
+        self.assertEqual(len(ont_log.read_text(encoding="utf-8").splitlines()), 1)
+
+        # 2) Settled (1750) <= reserved (1750) -> no finding opened.
+        rid2 = "20261213T100100Z-bbbb11112222"
+        job2 = setup_job(rid2, "job-within-2", reserved_micros=1_750)
+        vx.http_json = make_http(job2, rid2)
+        rc, ans2 = run_collect(job2)
+        self.assertEqual(rc, 0, ans2)
+        self.assertNotIn("finding", ans2)
+        self.assertEqual(len(ont_log.read_text(encoding="utf-8").splitlines()), 1)
+
+        # 3) Store refusal is reported in answer['finding'] and never fails collect.
+        ont_mode.write_text(json.dumps({"mode": "refused"}), encoding="utf-8")
+        rid3 = "20261213T100200Z-cccc11112222"
+        job3 = setup_job(rid3, "job-over-refused", reserved_micros=1_000)
+        vx.http_json = make_http(job3, rid3)
+        rc, ans3 = run_collect(job3)
+        self.assertEqual(rc, 0, ans3)
+        self.assertEqual(ans3["status"], "ok")
+        self.assertEqual(ans3["finding"], {"status": "failed", "key": f"vertex-over-reserve-{rid3}", "code": "not_granted"})
+        # Ledger still received the settle row and output file was written.
+        rows = [json.loads(line) for line in self.ledger.read_text(encoding="utf-8").splitlines()]
+        self.assertTrue(any(r["event"] == "settle" and r["rid"] == rid3 for r in rows))
+        self.assertEqual(out_file.read_bytes(), pred_jsonl)
+
+        # 4) Missing ont binary is also reported in answer['finding'] and never fails collect.
+        empty = self.base / "empty-ont-bin"
+        empty.mkdir()
+        os.environ["PATH"] = str(empty)
+        rid4 = "20261213T100300Z-dddd11112222"
+        job4 = setup_job(rid4, "job-over-no-ont", reserved_micros=1_000)
+        vx.http_json = make_http(job4, rid4)
+        rc, ans4 = run_collect(job4)
+        self.assertEqual(rc, 0, ans4)
+        self.assertEqual(ans4["status"], "ok")
+        self.assertEqual(
+            ans4["finding"],
+            {"status": "failed", "key": f"vertex-over-reserve-{rid4}", "code": "ont_unavailable"},
+        )
+
 
 class TestBatchInputScan(unittest.TestCase):
     NOW = "2026-12-13T12:00:00Z"
