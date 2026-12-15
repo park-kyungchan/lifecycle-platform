@@ -1080,6 +1080,7 @@ fn look_at(
     }
     // The text and its digest, from the one read of the subject (R6, R7).
     let repository = text_of(&subject, "repository").filter(|_| look.page);
+    let mut copy_repo = repository.clone();
     let mut read_only = vec![];
     let mut blocks = vec![];
     // The design record the intent names, read once before the text is built (R26).
@@ -1105,11 +1106,22 @@ fn look_at(
         )
     } else {
         let at = design.as_ref().map(|(p, r)| (p.as_str(), r.as_str()));
-        let planned = plan(s, look.store, look.key, &subject, at)?;
+        let planned = plan(s, look.store, look.key, &subject, at, resumed.is_none())?;
         (read_only, blocks) = (planned.clones, planned.blocks);
-        let head = digest(planned.part.as_bytes());
-        let (part, rest) = (planned.part, planned.rest);
-        (format!("{part}\n{rest}\n{PLAN_REVIEWER}"), head, None)
+        if let Some((repo, clone, commit)) = planned.single_copy {
+            copy_repo = Some(repo);
+            let head = digest(planned.part.as_bytes());
+            let (part, rest) = (planned.part, planned.rest);
+            (
+                format!("{part}\n{rest}\n{PLAN_REVIEWER}"),
+                head,
+                Some((clone, commit)),
+            )
+        } else {
+            let head = digest(planned.part.as_bytes());
+            let (part, rest) = (planned.part, planned.rest);
+            (format!("{part}\n{rest}\n{PLAN_REVIEWER}"), head, None)
+        }
     };
     // The checks `ap unit ready` runs on the base, at the commit the text names (R23).
     if look.page {
@@ -1189,6 +1201,7 @@ fn look_at(
         // one the text names and the checks of R23 ran at; none for a plan or a unit without one.
         base: copy
             .as_ref()
+            .filter(|_| look.page)
             .map(|(_, commit)| values::CommitOrDigest(commit.clone())),
         effort,
         family,
@@ -1310,7 +1323,7 @@ fn look_at(
         Some((clone, commit)) => {
             let dir = wd.to_string_lossy().into_owned();
             let copied = object::copy(s, clone, &dir, commit).and_then(|()| {
-                let repo = repository.as_deref().unwrap_or_default();
+                let repo = copy_repo.as_deref().unwrap_or_default();
                 let url = format!("https://github.com/{}.git", object::current_name(repo));
                 let words = crate::host::args(&["-C", &dir, "remote", "add", "origin", &url]);
                 s.call("git", &words, &Value::Null, 60_000)
@@ -1838,6 +1851,8 @@ struct Planned {
     rest: String,
     /// The clones `## Repositories` names, in its order (R13).
     clones: Vec<String>,
+    /// For a fresh plan look naming exactly one repository: `(repo, clone, commit)` (R36).
+    single_copy: Option<(String, String, String)>,
     /// Each unit of the plan part in its order, with the digest of its block (R25).
     blocks: Vec<(String, String)>,
 }
@@ -1849,6 +1864,7 @@ fn plan(
     key: &str,
     intent: &Value,
     design: Option<(&str, &str)>,
+    fresh: bool,
 ) -> Result<Planned, Failure> {
     let eq = |k: &str, v: Value| json!({"eq": [k, v]});
     let by = |o: &Found| {
@@ -1967,12 +1983,27 @@ fn plan(
         rest.push_str("No unit of the plan has a repository.\n");
     }
     let mut clones = vec![];
+    let mut fetched = vec![];
     for r in repositories {
         let clone = clone_of(s, r)?;
         let commit = object::fetch(s, &clone)?;
-        rest.push_str(&format!("- {r}: clone {clone}, origin/main at {commit}\n"));
-        clones.push(clone);
+        fetched.push((r, clone, commit));
     }
+    let single_copy = match (fresh, fetched.as_slice()) {
+        (true, [(r, clone, commit)]) => {
+            rest.push_str(&format!(
+                "- {r}: the working directory (cwd), origin/main at {commit}\n"
+            ));
+            Some(((*r).to_owned(), clone.clone(), commit.clone()))
+        }
+        _ => {
+            for (r, clone, commit) in fetched {
+                rest.push_str(&format!("- {r}: clone {clone}, origin/main at {commit}\n"));
+                clones.push(clone);
+            }
+            None
+        }
+    };
     rest.push_str("\n## States now\n\n");
     for (k, u) in &placed {
         rest.push_str(&format!(
@@ -1990,6 +2021,7 @@ fn plan(
         part,
         rest,
         clones,
+        single_copy,
         blocks,
     })
 }

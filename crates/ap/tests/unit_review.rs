@@ -1574,10 +1574,8 @@ fn r7_the_plan_part_is_a_golden_text_and_its_digest_ignores_every_state() {
         (&v["digest"], &oid("intent", "widgets"))
     );
     let commit = git(&f.t.join("clone"), &["rev-parse", "origin/main"]);
-    let repositories = format!(
-        "\n- invented/widgets: clone {}, origin/main at {commit}\n",
-        f.p("clone")
-    );
+    let repositories =
+        format!("\n- invented/widgets: the working directory (cwd), origin/main at {commit}\n");
     assert!(rest.starts_with(&repositories), "{rest}");
     let states = "## States now\n\n- unit a: draft\n- unit b: draft\n- unit g: draft\n- unit c: draft\n- unit d: draft\n- criterion c1: open\n- criterion c2: open\n";
     assert!(rest.contains(states), "{rest}");
@@ -3599,20 +3597,16 @@ fn r13_a_look_reads_only_a_plans_clones_and_the_earlier_reports_beside_its_direc
         let bind = ["--ro-bind".to_owned(), p.clone(), p];
         assert!(wrap.windows(3).any(|w| w == bind), "{wrap:?}");
     }
-    // A plan: the clone of its `## Repositories`, then, with `earlier`, the report.
+    // A fresh one-repo plan: its clone is copied into cwd, not in `read_only`.
     plan_fixture(&mut f);
     let (plan, _) = f.ok(&f.req("intent", "widgets"));
     let rec = record(plan["report"].as_str().unwrap());
-    assert_eq!(rec["limits"]["read_only"], json!([f.p("clone")]), "{rec}");
+    assert!(rec["limits"].get("read_only").is_none(), "{rec}");
     let mut r = f.req("intent", "widgets");
     r["earlier"] = json!([plan["review"]]);
     let (v, _) = f.ok(&r);
     let rec = record(v["report"].as_str().unwrap());
-    assert_eq!(
-        rec["limits"]["read_only"],
-        json!([f.p("clone"), plan["report"]]),
-        "{rec}"
-    );
+    assert_eq!(rec["limits"]["read_only"], json!([plan["report"]]), "{rec}");
 }
 
 impl F {
@@ -5329,11 +5323,15 @@ fn pc_resumed_plan_and_no_repo_looks_do_not_ask_for_pc() {
     let last_run = f.bodies("apply", "start_run").pop().unwrap();
     assert_eq!(last_run["parameters"]["role"], "reviewer");
 
-    // 2. Plan look (directory in read_only, and also plan without repos) does not ask for PC.
+    // 2. Plan look without repos stays local and does not ask for PC.
     let mut pf = F::new();
-    plan_fixture(&mut pf);
+    pf.put(
+        "intent",
+        "empty",
+        json!({"status": "confirmed", "outcome": "x", "first_user": "y"}),
+    );
     enable_pc(&pf, true);
-    let (plan_v, status) = pf.ok(&pf.req("intent", "widgets"));
+    let (plan_v, status) = pf.ok(&pf.req("intent", "empty"));
     assert_eq!(status, 0);
     assert!(plan_v.get("host").is_none() && pf.tailscale_calls.is_empty());
     assert!(
@@ -5344,7 +5342,7 @@ fn pc_resumed_plan_and_no_repo_looks_do_not_ask_for_pc() {
     assert_eq!(
         f_last_run_role(&pf),
         "reviewer",
-        "plan look stays under reviewer"
+        "zero-repo plan look stays under reviewer"
     );
 
     // 3. Page look of a unit without a repository (cwd an empty directory) stays local.
@@ -5367,6 +5365,66 @@ fn f_last_run_role(f: &F) -> String {
         .as_str()
         .unwrap()
         .to_owned()
+}
+
+// spec: specs/ap/unit-review.md#R36
+#[test]
+fn pc_fresh_one_repo_plan_look_asks_for_pc_with_verifier_and_copies_repo() {
+    let mut f = F::new();
+    plan_fixture(&mut f);
+    enable_pc(&f, true);
+    let (v, status) = f.ok(&f.req("intent", "widgets"));
+    assert_eq!(
+        (status, &v["verdict"], &v["host"], &v["host_reason"]),
+        (0, &json!("accept"), &json!("pc"), &Value::Null),
+        "{v}"
+    );
+    let rec = record(v["report"].as_str().unwrap());
+    assert_eq!(
+        (&rec["host"], &rec["host_reason"], &rec["account"]),
+        (&json!("pc"), &Value::Null, &json!("pc-stage"))
+    );
+    assert_eq!(f_last_run_role(&f), "verifier");
+    assert_eq!(f.cwd_git.len(), 1);
+    let (cwd, top, head, origin) = &f.cwd_git[0];
+    assert_eq!(cwd, top);
+    assert!(!head.is_empty());
+    assert_eq!(
+        ap::check::github(origin),
+        Some("invented/widgets".to_owned()),
+        "{origin}"
+    );
+    let review = f.get("review", v["review"].as_str().unwrap());
+    let prompt = std::fs::read_to_string(review["prompt"].as_str().unwrap()).unwrap();
+    assert!(
+        prompt.contains("- invented/widgets: the working directory (cwd), origin/main at "),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("- invented/widgets: clone "), "{prompt}");
+}
+
+// spec: specs/ap/unit-review.md#R36
+#[test]
+fn pc_two_repo_plan_look_does_not_ask_for_pc() {
+    let mut f = F::new();
+    plan_fixture(&mut f);
+    let mut policy: Value =
+        serde_json::from_str(&std::fs::read_to_string(f.p("policy.json")).unwrap()).unwrap();
+    policy["repositories"]["invented/gadgets"] = json!({"clone": f.p("clone")});
+    std::fs::write(f.p("policy.json"), policy.to_string()).unwrap();
+    f.unit("u3", "plain", true);
+    f.modify(
+        "unit",
+        "u3",
+        json!({"intent": oid("intent", "widgets"), "repository": "invented/gadgets"}),
+    );
+    enable_pc(&f, true);
+    let (v, status) = f.ok(&f.req("intent", "widgets"));
+    assert_eq!(status, 0);
+    assert!(v.get("host").is_none() && f.tailscale_calls.is_empty());
+    assert!(record(v["report"].as_str().unwrap()).get("host").is_none());
+    assert_eq!(f_last_run_role(&f), "reviewer");
+    assert!(f.cwd_git.is_empty());
 }
 
 // spec: specs/ap/unit-review.md#R36
