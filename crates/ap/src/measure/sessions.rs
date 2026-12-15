@@ -1,7 +1,8 @@
 //! The pass `ap measure sessions` (`specs/ap/measure.md` R2 to R8, R20): the session records of each account, the
 //! stage records, the door's record and the checks log are read as the read-out `evals/readout.py` reads them; each
 //! run of route `engineering` is matched to the store's runs, recorded when it has none (carrying stage `end_state`
-//! and `duration_seconds`), extended when it grew, and measured by UTC day, and `checks.jsonl` is ingested via
+//! and `duration_seconds`), extended when it grew, and measured by UTC day; the transcript of an `agy` Lead's
+//! conversation (the `lead_session` of an intent) is a run of role `lead` the same way (R3); `checks.jsonl` is ingested via
 //! `record_check_run`. Nothing is written but the four actions; no path, cwd, text or input leaves this file but a
 //! run's `record` and `check_run.command`.
 use super::checks;
@@ -980,6 +981,8 @@ struct Run {
     days: BTreeMap<String, Day>,
     started_at: Option<String>,
     ended_at: Option<String>,
+    /// The intent whose `lead_session` this run's session is, for an `agy` Lead's run (R3).
+    lead_of: Option<String>,
 }
 
 fn under(path: &str, root: &str) -> bool {
@@ -1442,32 +1445,228 @@ struct Tally {
     failed: BTreeMap<String, u64>,
 }
 
-/// Reads `measure.domain_clis` once through the existing policy reader. On an unreadable policy
-/// file or a malformed member, logs one line to stderr and returns empty rules with the digest of
-/// the empty string so the pass continues.
-fn load_domain_clis(s: &impl System) -> (DomainClis, String) {
+/// Reads the policy once through the existing policy reader: `measure.domain_clis` and the account directories
+/// of the `agy` routes (R3). On an unreadable policy file or a malformed `measure.domain_clis`, logs one line to
+/// stderr and returns empty rules with the digest of the empty string so the pass continues (the `agy` accounts
+/// of a readable policy are kept).
+fn load_policy(s: &impl System) -> (DomainClis, String, Vec<PathBuf>) {
     let empty_digest = || crate::host::digest(b"");
     let root = match crate::work::policy(s) {
         Ok(Some(v)) => v,
-        Ok(None) => return (DomainClis::new(), empty_digest()),
+        Ok(None) => return (DomainClis::new(), empty_digest(), vec![]),
         Err(f) => {
             let detail = f.detail.as_str().unwrap_or(f.code);
             let _ = writeln!(std::io::stderr(), "measure: policy_invalid: {detail}");
-            return (DomainClis::new(), empty_digest());
+            return (DomainClis::new(), empty_digest(), vec![]);
         }
     };
+    let agy = agy_accounts(&root);
     match policy_domain_clis(&root) {
         Ok(clis) => {
             let digest = match root.get("measure").and_then(|m| m.get("domain_clis")) {
                 Some(v) => crate::host::digest(v.to_string().as_bytes()),
                 None => empty_digest(),
             };
-            (clis, digest)
+            (clis, digest, agy)
         }
         Err(f) => {
             let detail = f.detail.as_str().unwrap_or(f.code);
             let _ = writeln!(std::io::stderr(), "measure: policy_invalid: {detail}");
-            (DomainClis::new(), empty_digest())
+            (DomainClis::new(), empty_digest(), agy)
+        }
+    }
+}
+
+// The transcripts of an `agy` Lead (R3).
+
+/// The account directories of the policy's `agy` routes (`agy` and `agy/<name>` under `accounts`), absolute ones
+/// only, each once, by path.
+fn agy_accounts(root: &Value) -> Vec<PathBuf> {
+    let routes = root.get("accounts").and_then(Value::as_object);
+    let mut found = BTreeSet::new();
+    for (route, paths) in routes.into_iter().flatten() {
+        if route != RUNTIME_AGY && !route.starts_with("agy/") {
+            continue;
+        }
+        for p in paths
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if p.starts_with('/') {
+                found.insert(PathBuf::from(p));
+            }
+        }
+    }
+    found.into_iter().collect()
+}
+const RUNTIME_AGY: &str = "agy";
+/// The role of a run of an `agy` Lead's conversation (R3): the stored `run.role`, not an apply's claim.
+const LEAD: &str = "lead";
+/// The transcript of conversation `<id>` under an `agy` account directory.
+fn agy_transcript(account: &Path, conversation: &str) -> PathBuf {
+    account
+        .join(".gemini/antigravity-cli/brain")
+        .join(conversation)
+        .join(".system_generated/logs/transcript_full.jsonl")
+}
+/// Whether a `lead_session` can name a conversation directory: one path component of at most 200 bytes.
+fn conversation_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 200
+        && id != "."
+        && id != ".."
+        && !id.contains('/')
+        && !id.contains('\0')
+}
+/// The members of a transcript line the pass keeps; serde skips every other member.
+#[derive(serde::Deserialize)]
+struct AgyLine {
+    #[serde(default)]
+    model: Option<Value>,
+    #[serde(default)]
+    created_at: Option<Value>,
+    #[serde(default)]
+    input_tokens: Option<Value>,
+    #[serde(default)]
+    cache_read_tokens: Option<Value>,
+    #[serde(default)]
+    output_tokens: Option<Value>,
+}
+/// A token count of a transcript line: a whole number or its decimal text; an absent member is 0.
+fn agy_count(v: Option<&Value>) -> Option<u64> {
+    match v {
+        None => Some(0),
+        Some(Value::Number(n)) => n.as_u64(),
+        Some(Value::String(t)) => t.parse().ok(),
+        Some(_) => None,
+    }
+}
+/// One model call of a transcript line (a line with `input_tokens`): its time (UTC, to the second), model and
+/// tokens. `Err` for a line that is not such a call as it should be.
+/// A call: its time, its model and its tokens.
+type AgyCall = (String, String, [u64; KINDS]);
+fn agy_call(raw: &str) -> Result<Option<AgyCall>, ()> {
+    let line: AgyLine = serde_json::from_str(raw).map_err(|_| ())?;
+    let Some(input) = line.input_tokens.as_ref() else {
+        return Ok(None);
+    };
+    let input = agy_count(Some(input)).ok_or(())?;
+    let read = agy_count(line.cache_read_tokens.as_ref()).ok_or(())?;
+    let output = agy_count(line.output_tokens.as_ref()).ok_or(())?;
+    let at = (line.created_at.as_ref())
+        .and_then(Value::as_str)
+        .and_then(parse_rfc3339)
+        .ok_or(())?;
+    let model = (line.model.as_ref())
+        .and_then(Value::as_str)
+        .filter(|m| !m.is_empty())
+        .unwrap_or("unknown")
+        .to_owned();
+    Ok(Some((utc(at), model, [input, output, read, 0, 0])))
+}
+#[derive(Default)]
+struct AgyRead {
+    /// By conversation: the account directory's last component and the calls.
+    conversations: BTreeMap<String, (String, Vec<AgyCall>)>,
+    read: u64,
+    unreadable: u64,
+    unreadable_lines: u64,
+}
+/// The transcripts of the `agy` Lead conversations: for each `lead_session` of an intent that no stage record names
+/// as its `session`, the first account (by path) that holds its transcript, when that file was modified at or after
+/// `since_epoch`. No other conversation is opened.
+fn read_agy_leads(
+    accounts: &[PathBuf],
+    leads: &BTreeMap<String, String>,
+    staged: &BTreeSet<&str>,
+    since_epoch: u64,
+    include_academy: bool,
+    skipped: &mut u64,
+) -> AgyRead {
+    let mut r = AgyRead::default();
+    if accounts.is_empty() {
+        return r;
+    }
+    for conversation in leads.keys() {
+        if staged.contains(conversation.as_str()) || !conversation_id(conversation) {
+            continue;
+        }
+        if !include_academy && academy(conversation, false) {
+            *skipped += 1;
+            continue;
+        }
+        for account in accounts {
+            let path = agy_transcript(account, conversation);
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            let mtime = (meta.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            if mtime < since_epoch {
+                break;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                r.unreadable += 1;
+                break;
+            };
+            r.read += 1;
+            let (mut calls, mut bad) = (vec![], 0);
+            for raw in String::from_utf8_lossy(&bytes).lines() {
+                if raw.trim().is_empty() {
+                    continue;
+                }
+                match agy_call(raw) {
+                    Ok(Some(call)) => calls.push(call),
+                    Ok(None) => {}
+                    Err(()) => bad += 1,
+                }
+            }
+            if bad > 0 {
+                r.unreadable += 1;
+                r.unreadable_lines += bad;
+            }
+            let name = (account.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            r.conversations.insert(conversation.clone(), (name, calls));
+            break;
+        }
+    }
+    r
+}
+/// The runs of the `agy` Lead conversations (R3, R5): runtime `agy`, role `lead`, the intent whose `lead_session`
+/// it is, one message per call of a day at or after `--since`.
+fn add_agy_leads(p: &mut Pass<'_>, agy: AgyRead, leads: &BTreeMap<String, String>) {
+    for (conversation, (account, calls)) in agy.conversations {
+        let key = Key::Session(conversation.clone());
+        if p.runs.contains_key(&key) {
+            continue;
+        }
+        let mut run = Run {
+            runtime: RUNTIME_AGY.to_owned(),
+            session: conversation.clone(),
+            role: LEAD.to_owned(),
+            account,
+            lead_of: leads.get(&conversation).cloned(),
+            ..Run::default()
+        };
+        for (ts, model, tok) in calls {
+            let day = ts[..10].to_owned();
+            if day.as_str() < p.o.since.as_str() {
+                continue;
+            }
+            let usd = micros(Some(&model), &tok, &p.o.rates);
+            run.messages.push((ts, tok));
+            *run.models.entry(model).or_default() += 1;
+            let d = run.days.entry(day).or_default();
+            d.messages += 1;
+            d.usd_micros += usd;
+        }
+        if !run.messages.is_empty() {
+            p.runs.insert(key, run);
         }
     }
 }
@@ -1487,10 +1686,29 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
     let mut checks_store = checks::read_store(s, st)?;
     let include_academy = variable(s, "AP_MEASURE_INCLUDE_ACADEMY")
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    let (domain_clis, domain_clis_sha256) = load_domain_clis(s);
+    let (domain_clis, domain_clis_sha256, agy_accounts) = load_policy(s);
     let walked = session_files(&o.accounts, include_academy);
     let mut skipped = walked.skipped;
     let stages = read_stages(&o.work_root, &o.stage_dirs, include_academy, &mut skipped);
+    // The Lead conversations: each `lead_session` of an intent, the first intent by key (R3).
+    let mut leads: BTreeMap<String, String> = BTreeMap::new();
+    for (k, f) in &intents {
+        if let Some(session) = f["lead_session"].as_str().filter(|v| !v.is_empty()) {
+            leads.entry(session.to_owned()).or_insert_with(|| k.clone());
+        }
+    }
+    let staged: BTreeSet<&str> = (stages.iter())
+        .map(|st| st.session.as_str())
+        .filter(|v| !v.is_empty())
+        .collect();
+    let agy = read_agy_leads(
+        &agy_accounts,
+        &leads,
+        &staged,
+        since_epoch,
+        include_academy,
+        &mut skipped,
+    );
     let cache_file = cache_path(s, &o);
     let read = read_sessions(
         &walked.files,
@@ -1500,8 +1718,11 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
         &domain_clis,
         &domain_clis_sha256,
     );
-    let (files, cached, unreadable) = (read.files, read.cached, read.unreadable);
+    let (files, cached) = (read.files, read.cached);
+    let unreadable = read.unreadable + agy.unreadable_lines;
+    let (agy_read, agy_unreadable) = (agy.read, agy.unreadable);
     let mut p = assemble(&o, include_academy, read, stages, now);
+    add_agy_leads(&mut p, agy, &leads);
     let stage_by_path: BTreeMap<String, usize> = p
         .stages
         .iter()
@@ -1680,7 +1901,9 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
                         x["duration_seconds"] = json!(secs);
                     }
                 }
-                if let Some(i) = intent_of(&intents, &run.cwd, &run.session) {
+                if let Some(i) =
+                    (run.lead_of.clone()).or_else(|| intent_of(&intents, &run.cwd, &run.session))
+                {
                     x["intent"] = id("intent", &i);
                 }
                 match store::unit_action(
@@ -1745,7 +1968,8 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
     );
     let unchanged = found.iter().filter(|(k, _)| !changed.contains(k)).count();
     let line = json!({"at": utc(now), "since": o.since,
-        "files": {"read": files, "cached": cached, "skipped_academy": skipped, "unreadable_lines": unreadable},
+        "files": {"read": files, "cached": cached, "skipped_academy": skipped, "unreadable_lines": unreadable,
+            "agy_read": agy_read, "agy_unreadable": agy_unreadable},
         "skipped_route": p.skipped_route.len(),
         "runs": {"recorded": t.recorded, "extended": t.extended, "measured": t.measured, "unchanged": unchanged},
         "checks": {"read": checks_tally.read, "recorded": checks_tally.recorded, "already_applied": checks_tally.already_applied, "unparsed": checks_tally.unparsed, "failed": checks_tally.failed},
