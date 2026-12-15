@@ -22,7 +22,8 @@ pub const APT: &str = "/var/log/apt/history.log";
 /// The checks log (`specs/ap/check.md` R15) and the door's record (`specs/ap/door.md` R6) `pc down`
 /// reads (R30), at these default paths only.
 pub const CHECKS_LOG: &str = "/var/lib/agent-platform/checks.jsonl";
-pub const LOAD_SERIES: &str = "/var/lib/agent-platform/measure/load.jsonl";
+pub const DOOR_LOG: &str = "/var/lib/agent-platform/door.jsonl";
+const LOAD_SERIES: &str = "/var/lib/agent-platform/measure/load.jsonl";
 /// How far back a reading of the PC counts (R30), in seconds.
 const PC_WINDOW: u64 = 3_600;
 /// The units `services` leaves to `delivery` and `records`.
