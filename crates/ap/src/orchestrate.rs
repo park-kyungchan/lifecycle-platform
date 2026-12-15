@@ -31,8 +31,27 @@ pub const DEFAULT_STATE_DIR: &str = "/var/lib/agent-platform/orchestrator";
 /// Default SQL Ontology store directory (`specs/ap/orchestrate.md` R12).
 pub const DEFAULT_STORE_DIR: &str = "/var/lib/ontology-platform/ont/v2";
 
-/// Closed list of effect actions accepted by `ap orchestrate rule` (`specs/ap/orchestrate.md` R6).
-pub const ALLOWED_EFFECTS: &[&str] = &["notify:local"];
+/// Closed list of effect actions accepted by `ap orchestrate rule` (`specs/ap/orchestrate.md` R6, R21).
+pub const ALLOWED_EFFECTS: &[&str] = &["notify:local", UNIT_USED];
+
+/// Closed list of fallback actions accepted by `ap orchestrate rule` (`specs/ap/orchestrate.md` R6).
+pub const ALLOWED_FALLBACKS: &[&str] = &["notify:local"];
+
+/// The action effect that records the use of a merged or done unit (`specs/ap/orchestrate.md` R21).
+pub const UNIT_USED: &str = "unit:used";
+
+/// The event kinds a `unit:used` rule may watch (`specs/ap/orchestrate.md` R21).
+pub const UNIT_USED_EVENT_KINDS: &[&str] = &["merge_installed", "run_closed_for_use"];
+
+/// The bound of one `use_check` command in the sandbox, in seconds (`specs/ap/orchestrate.md` R21).
+pub const USE_CHECK_SECONDS: u64 = 300;
+
+/// The role a `unit:used` effect claims for `record_use`: the role whose grant holds that action
+/// (`specs/ap/roles.md` R2) until the role `rule` of `specs/ap/roles.md` R7 exists.
+pub const UNIT_USED_ROLE: &str = "lead";
+
+/// The bound of `record_use`'s `evidence` in bytes (`ontology/work.schema.json`).
+const USE_EVIDENCE_MAX_BYTES: usize = 1_000;
 
 /// Maximum number of pending outbox entries staged in `DurableState.outbox_pending` at once.
 const OUTBOX_PENDING_LIMIT: usize = 500;
@@ -311,6 +330,10 @@ pub struct RuleExecution {
     pub status: String,
     pub action: String,
     pub at: String,
+    /// Why an action effect ended as it did (`skipped`, `effect_failed`, or the store's outcome of
+    /// a `fired` one), `specs/ap/orchestrate.md` R21.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// One notification line staged in `outbox_pending` and appended to `<state-dir>/outbox.jsonl`
@@ -382,6 +405,10 @@ pub struct DurableState {
     /// recorded (`specs/ap/orchestrate.md` R6).
     #[serde(default)]
     pub not_executed_events: BTreeMap<String, BTreeSet<String>>,
+    /// `(event_id -> rule name -> attempts started)` of action effects, saved before an attempt runs
+    /// so a tick cut during a `use_check` counts it (`specs/ap/orchestrate.md` R21).
+    #[serde(default)]
+    pub effect_attempts: BTreeMap<String, BTreeMap<String, u8>>,
 }
 
 impl Default for DurableState {
@@ -406,6 +433,7 @@ impl Default for DurableState {
             rule_stats: BTreeMap::new(),
             cooldown_skipped_events: BTreeMap::new(),
             not_executed_events: BTreeMap::new(),
+            effect_attempts: BTreeMap::new(),
         }
     }
 }
@@ -1477,11 +1505,20 @@ impl Orchestrator {
             return Err(OrchestrateError::new(
                 "invalid_effect",
                 "effect_action",
-                "effect_action must be one of: notify:local",
+                "effect_action must be one of: notify:local, unit:used",
+            ));
+        }
+        if rule.effect_action == UNIT_USED
+            && !UNIT_USED_EVENT_KINDS.contains(&rule.event_kind.as_str())
+        {
+            return Err(OrchestrateError::new(
+                "invalid_input",
+                "event_kind",
+                "a unit:used rule watches merge_installed or run_closed_for_use",
             ));
         }
         if let Some(fb) = &rule.fallback_action
-            && !ALLOWED_EFFECTS.contains(&fb.as_str())
+            && !ALLOWED_FALLBACKS.contains(&fb.as_str())
         {
             return Err(OrchestrateError::new(
                 "invalid_effect",
@@ -1775,6 +1812,18 @@ impl Orchestrator {
             self.max_outbox_seq_in_file()
         };
 
+        // Count each action effect attempt before it runs and save it, so a tick cut during a
+        // `use_check` still spends one attempt of the rule's budget (`R21`).
+        let started = start_action_attempts(&mut state, &pending_indices);
+        if !started.is_empty() {
+            self.save_state_atomic(&state)?;
+            state_dirty = true;
+        }
+        let store_dir = self.store_dir.clone();
+        let mut act = |rule: &AutomationRule, event: &InboxEvent, request_id: &str| {
+            unit_used_effect(sys, &store_dir, rule, event, request_id)
+        };
+
         // 3. Decide in memory: drain persistent inbox events.
         for idx in pending_indices {
             let event = state.inbox[idx].clone();
@@ -1826,10 +1875,12 @@ impl Orchestrator {
                 epoch,
                 file_max_outbox_seq,
                 &mut counters,
+                &mut act,
             );
             if outcome.all_resolved {
                 state.inbox[idx].processed = true;
                 state.effect_retries.remove(&event.id);
+                state.effect_attempts.remove(&event.id);
                 state.event_rule_done.remove(&event.id);
                 state.cooldown_skipped_events.remove(&event.id);
                 state.not_executed_events.remove(&event.id);
@@ -1853,10 +1904,21 @@ impl Orchestrator {
                 epoch,
                 file_max_outbox_seq,
                 &mut counters,
+                &mut act,
             );
             if outcome.any_recorded || outcome.state_mutated {
                 counters.events_processed += 1;
                 state_dirty = true;
+            }
+        }
+        // An attempt counted above that did not run this tick (cooldown, an unmatched condition,
+        // a full outbox) gives its count back.
+        for (event_id, rule_name) in started {
+            if !counters
+                .effects_ran
+                .contains(&(event_id.clone(), rule_name.clone()))
+            {
+                return_action_attempt(&mut state, &event_id, &rule_name);
             }
         }
 
@@ -1891,6 +1953,7 @@ impl Orchestrator {
                             status: "effect_failed".to_owned(),
                             action: "notify:local".to_owned(),
                             at: ts.clone(),
+                            reason: None,
                         };
                         push_rule_run(&mut state, exec.clone());
                         counters.executions.push(exec);
@@ -2015,7 +2078,24 @@ struct TickCounters {
     signals_delivered: usize,
     executions: Vec<RuleExecution>,
     new_ledger_events: Vec<SessionEvent>,
+    /// `(event_id, rule)` pairs whose action effect was decided this tick (`R21`).
+    effects_ran: BTreeSet<(String, String)>,
 }
+
+/// What one attempt of an action effect gave (`specs/ap/orchestrate.md` R21).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EffectOutcome {
+    /// The store applied the action: its outcome, `applied` or `already_applied`.
+    Applied(String),
+    /// Nothing was applied, for this reason; the rule is done with the event.
+    Skipped(String),
+    /// The effect failed for this reason; `true` when a later tick may try it again.
+    Failed(String, bool),
+}
+
+/// The action effect of one rule on one event, given the rule, the event and the request id
+/// `<rule>-<event_id>` (`specs/ap/orchestrate.md` R21).
+type ActionEffect<'a> = dyn FnMut(&AutomationRule, &InboxEvent, &str) -> EffectOutcome + 'a;
 
 fn parse_outbox_seq_id(id: &str) -> Option<u64> {
     id.strip_prefix('n')?.parse::<u64>().ok()
@@ -2135,6 +2215,10 @@ struct EvalOutcome {
     state_mutated: bool,
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal decide step of one event: the state, the event, the clock, the outbox floor, the counters and the action effect"
+)]
 fn evaluate_rules_for_event(
     state: &mut DurableState,
     event: &InboxEvent,
@@ -2143,6 +2227,7 @@ fn evaluate_rules_for_event(
     epoch: u64,
     file_max_outbox_seq: u64,
     counters: &mut TickCounters,
+    act: &mut ActionEffect<'_>,
 ) -> EvalOutcome {
     let mut any_recorded = false;
     let mut all_resolved = true;
@@ -2196,6 +2281,7 @@ fn evaluate_rules_for_event(
                     status: "cooldown_skipped".to_owned(),
                     action: rule.effect_action.clone(),
                     at: ts.to_owned(),
+                    reason: None,
                 };
                 counters.cooldown_skipped += 1;
                 push_rule_run(state, exec.clone());
@@ -2209,6 +2295,28 @@ fn evaluate_rules_for_event(
                         .or_default()
                         .insert(rule.name.clone());
                 }
+            }
+            continue;
+        }
+
+        if rule.effect_action == UNIT_USED {
+            if syn_kind.is_some() {
+                continue;
+            }
+            let decided = decide_action_effect(
+                state,
+                event,
+                &rule,
+                ts,
+                epoch,
+                file_max_outbox_seq,
+                counters,
+                act,
+            );
+            any_recorded |= decided.recorded;
+            state_mutated |= decided.recorded;
+            if !decided.resolved {
+                all_resolved = false;
             }
             continue;
         }
@@ -2232,6 +2340,7 @@ fn evaluate_rules_for_event(
                     status: "not_executed".to_owned(),
                     action: rule.effect_action.clone(),
                     at: ts.to_owned(),
+                    reason: None,
                 };
                 push_rule_run(state, exec.clone());
                 counters.executions.push(exec);
@@ -2279,6 +2388,7 @@ fn evaluate_rules_for_event(
                         status: "effect_failed".to_owned(),
                         action: rule.effect_action.clone(),
                         at: ts.to_owned(),
+                        reason: None,
                     };
                     push_rule_run(state, exec.clone());
                     counters.executions.push(exec);
@@ -2318,6 +2428,7 @@ fn evaluate_rules_for_event(
                     status: "fallback_fired".to_owned(),
                     action: fallback.clone(),
                     at: ts.to_owned(),
+                    reason: None,
                 };
                 counters.fallback_fired += 1;
                 any_recorded = true;
@@ -2342,6 +2453,7 @@ fn evaluate_rules_for_event(
                     status: "effect_failed".to_owned(),
                     action: rule.effect_action.clone(),
                     at: ts.to_owned(),
+                    reason: None,
                 };
                 push_rule_run(state, exec.clone());
                 counters.executions.push(exec);
@@ -2379,6 +2491,7 @@ fn evaluate_rules_for_event(
             status: "fired".to_owned(),
             action: rule.effect_action.clone(),
             at: ts.to_owned(),
+            reason: None,
         };
         counters.rules_fired += 1;
         any_recorded = true;
@@ -2433,6 +2546,489 @@ fn evaluate_rules_for_event(
         any_recorded,
         all_resolved,
         state_mutated,
+    }
+}
+
+/// Whether a decided action effect recorded something and whether the rule is done with the event.
+struct Decided {
+    recorded: bool,
+    resolved: bool,
+}
+
+/// Decides one `unit:used` rule on one persistent inbox event (`specs/ap/orchestrate.md` R21): runs
+/// the effect at most once a tick within `1 + max_retries` attempts, records `fired`, `skipped` or
+/// `effect_failed` with its reason, and on a final failure stages the `notify:local` fallback once.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal decide step of one rule on one event, as evaluate_rules_for_event"
+)]
+fn decide_action_effect(
+    state: &mut DurableState,
+    event: &InboxEvent,
+    rule: &AutomationRule,
+    ts: &str,
+    epoch: u64,
+    file_max_outbox_seq: u64,
+    counters: &mut TickCounters,
+    act: &mut ActionEffect<'_>,
+) -> Decided {
+    let wants_fallback = rule.fallback_action.as_deref() == Some("notify:local");
+    if wants_fallback && state.outbox_pending.len() >= OUTBOX_PENDING_LIMIT {
+        return Decided {
+            recorded: false,
+            resolved: false,
+        };
+    }
+    counters
+        .effects_ran
+        .insert((event.id.clone(), rule.name.clone()));
+    let budget = rule.effective_max_retries().saturating_add(1);
+    let attempt = state
+        .effect_attempts
+        .get(&event.id)
+        .and_then(|m| m.get(&rule.name))
+        .copied()
+        .unwrap_or(1);
+    let outcome = if attempt > budget {
+        EffectOutcome::Failed("attempts_exhausted".to_owned(), false)
+    } else {
+        act(rule, event, &effect_request_id(&rule.name, &event.id))
+    };
+    let record =
+        |state: &mut DurableState, counters: &mut TickCounters, status: &str, reason: &str| {
+            let exec = RuleExecution {
+                event_id: event.id.clone(),
+                rule: rule.name.clone(),
+                status: status.to_owned(),
+                action: rule.effect_action.clone(),
+                at: ts.to_owned(),
+                reason: Some(reason.to_owned()),
+            };
+            push_rule_run(state, exec.clone());
+            counters.executions.push(exec);
+        };
+    let done = |state: &mut DurableState| {
+        state
+            .event_rule_done
+            .entry(event.id.clone())
+            .or_default()
+            .insert(rule.name.clone());
+    };
+    match outcome {
+        EffectOutcome::Applied(applied) => {
+            record(state, counters, "fired", &applied);
+            counters.rules_fired += 1;
+            if let Some(r_mut) = state.rules.get_mut(&rule.name) {
+                r_mut.last_fired_at = Some(epoch);
+            }
+            let stats = state
+                .rule_stats
+                .entry(rule.name.clone())
+                .or_insert(RuleRunSummary {
+                    fired: 0,
+                    last_fired_at: None,
+                });
+            stats.fired += 1;
+            stats.last_fired_at = Some(ts.to_owned());
+            prune_rule_from_event_map(&mut state.cooldown_skipped_events, &rule.name);
+            done(state);
+            record_session_rule_ledger(
+                state,
+                event,
+                rule,
+                EventKind::Checkpoint,
+                "rule_effect",
+                &rule.effect_action,
+                "rule_fired",
+                ts,
+                &mut counters.new_ledger_events,
+            );
+        }
+        EffectOutcome::Skipped(reason) => {
+            record(state, counters, "skipped", &reason);
+            done(state);
+        }
+        EffectOutcome::Failed(reason, retryable) => {
+            let failures = state
+                .effect_retries
+                .entry(event.id.clone())
+                .or_default()
+                .entry(rule.name.clone())
+                .or_insert(0);
+            let first = *failures == 0;
+            *failures = failures.saturating_add(1);
+            if first {
+                record(state, counters, "effect_failed", &reason);
+            }
+            if retryable && attempt < budget {
+                return Decided {
+                    recorded: true,
+                    resolved: false,
+                };
+            }
+            if wants_fallback {
+                let unit = event
+                    .payload
+                    .get("unit")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&event.id);
+                stage_outbox_entry(
+                    state,
+                    file_max_outbox_seq,
+                    ts,
+                    &rule.name,
+                    &event.id,
+                    format!("[fallback] unit:used {unit}: {reason}"),
+                );
+                record(state, counters, "fallback_fired", &reason);
+                counters.fallback_fired += 1;
+                record_session_rule_ledger(
+                    state,
+                    event,
+                    rule,
+                    EventKind::Error,
+                    "rule_fallback",
+                    "notify:local",
+                    "fallback_fired",
+                    ts,
+                    &mut counters.new_ledger_events,
+                );
+            }
+            done(state);
+        }
+    }
+    Decided {
+        recorded: true,
+        resolved: true,
+    }
+}
+
+/// Counts one started attempt for each enabled action-effect rule of each pending inbox event the
+/// rule is not done with, and names the pairs counted (`specs/ap/orchestrate.md` R21).
+fn start_action_attempts(state: &mut DurableState, pending: &[usize]) -> Vec<(String, String)> {
+    let mut started = Vec::new();
+    for &idx in pending {
+        let event = &state.inbox[idx];
+        for rule in state.rules.values() {
+            if !rule.enabled
+                || rule.effect_action != UNIT_USED
+                || rule.event_kind != event.event_kind
+                || state
+                    .event_rule_done
+                    .get(&event.id)
+                    .is_some_and(|done| done.contains(&rule.name))
+            {
+                continue;
+            }
+            started.push((event.id.clone(), rule.name.clone()));
+        }
+    }
+    for (event_id, rule_name) in &started {
+        let n = state
+            .effect_attempts
+            .entry(event_id.clone())
+            .or_default()
+            .entry(rule_name.clone())
+            .or_insert(0);
+        *n = n.saturating_add(1);
+    }
+    started
+}
+
+/// Gives back one attempt counted by `start_action_attempts` that did not run.
+fn return_action_attempt(state: &mut DurableState, event_id: &str, rule_name: &str) {
+    let Some(rules) = state.effect_attempts.get_mut(event_id) else {
+        return;
+    };
+    if let Some(n) = rules.get_mut(rule_name) {
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            rules.remove(rule_name);
+        }
+    }
+    if rules.is_empty() {
+        state.effect_attempts.remove(event_id);
+    }
+}
+
+/// The request id of an action effect for `(rule, event_id)` (`specs/ap/orchestrate.md` R21):
+/// `<rule>-<event_id>` when that is a request id `ont action apply` admits (1 to 64 ASCII bytes of
+/// letters, digits, `.`, `_`, `-`); otherwise its first 47 bytes with every other byte made `_`,
+/// then `-` and the first 16 hex digits of the SHA-256 of `<len>:<rule><len>:<event_id>`. The
+/// same `(rule, event_id)` always gives the same id, so a replay is `already_applied`.
+pub fn effect_request_id(rule: &str, event_id: &str) -> String {
+    let plain = format!("{rule}-{event_id}");
+    let admitted = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
+    if plain.len() <= 64 && plain.bytes().all(admitted) {
+        return plain;
+    }
+    let prefix: String = plain
+        .bytes()
+        .take(47)
+        .map(|b| if admitted(b) { char::from(b) } else { '_' })
+        .collect();
+    let mut h = Sha256::new();
+    for field in [rule, event_id] {
+        h.update(format!("{}:", field.len()).as_bytes());
+        h.update(field.as_bytes());
+    }
+    let hex = format!("{:x}", h.finalize());
+    format!("{prefix}-{}", &hex[..16])
+}
+
+/// The command of the first line of `text` of the form `use_check: <command>` (a leading `- ` or
+/// `* ` allowed), trimmed and not empty (`specs/ap/orchestrate.md` R21).
+pub fn use_check_command(text: &str) -> Option<&str> {
+    text.lines().find_map(|line| {
+        let l = line.trim_start();
+        let l = l
+            .strip_prefix("- ")
+            .or_else(|| l.strip_prefix("* "))
+            .unwrap_or(l);
+        l.strip_prefix("use_check:")
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+    })
+}
+
+/// The evidence of a passed `use_check`: the command and its trimmed standard output, at most
+/// 1,000 bytes (`record_use`'s bound).
+fn use_check_evidence(command: &str, stdout: &str) -> String {
+    let out = stdout.trim();
+    let text = if out.is_empty() {
+        format!("use_check: {command}; exit 0")
+    } else {
+        format!("use_check: {command}; exit 0; stdout: {out}")
+    };
+    truncate_utf8(&text, USE_EVIDENCE_MAX_BYTES)
+}
+
+/// The `unit:used` effect of `rule` on `event` (`specs/ap/orchestrate.md` R21): reads the unit of
+/// the event's `unit`, skips a unit already used, not merged or done, or whose use names nothing,
+/// runs its `use_check` in the sandbox or matches the event's closed `run` of that unit, skips a
+/// free-text use, and applies `record_use` with request id `request_id` as role `lead`.
+fn unit_used_effect(
+    sys: &mut impl System,
+    store_dir: &Path,
+    rule: &AutomationRule,
+    event: &InboxEvent,
+    request_id: &str,
+) -> EffectOutcome {
+    let skipped = |reason: &str| EffectOutcome::Skipped(reason.to_owned());
+    let nonempty = |key: &str| {
+        event
+            .payload
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|k| !k.is_empty())
+            .map(str::to_owned)
+    };
+    let Some(unit) = nonempty("unit") else {
+        return skipped("no_unit");
+    };
+    let fields = match store_get_fields(sys, store_dir, "unit", &unit) {
+        Ok(Some(fields)) => fields,
+        Ok(None) => return skipped("unknown_unit"),
+        Err(failed) => return failed,
+    };
+    if !fields["used_at"].is_null() {
+        return skipped("already_used");
+    }
+    if !matches!(fields["state"].as_str(), Some("merged" | "done")) {
+        return skipped("unit_not_merged");
+    }
+    let use_text = fields["use"].as_str().unwrap_or_default();
+    if use_text.trim().is_empty() || use_text.starts_with("none:") {
+        return skipped("use_not_named");
+    }
+    let notes = fields["notes"].as_str().unwrap_or_default();
+    let evidence = if let Some(command) =
+        use_check_command(use_text).or_else(|| use_check_command(notes))
+    {
+        match run_use_check(sys, command) {
+            Ok(stdout) => use_check_evidence(command, &stdout),
+            Err(reason) => return EffectOutcome::Failed(reason, false),
+        }
+    } else if let Some(run) = nonempty("run") {
+        match store_get_fields(sys, store_dir, "run", &run) {
+            Ok(Some(r)) if r["unit"]["native_key"] == unit.as_str() && r["status"] == "closed" => {
+                format!("run: {run}")
+            }
+            Ok(_) => return skipped("run_not_matching"),
+            Err(failed) => return failed,
+        }
+    } else {
+        return skipped("free_text_use");
+    };
+    let actor = crate::store::Actor {
+        agent: "ap-orchestrate",
+        session: &rule.name,
+        role: UNIT_USED_ROLE,
+    };
+    let body = crate::store::body(
+        &actor,
+        "record_use",
+        request_id.to_owned(),
+        json!({"unit": crate::host::id("unit", &unit), "evidence": evidence}),
+    );
+    match store_effect_call(
+        sys,
+        store_dir,
+        &["action", "apply", "--client", "ap"],
+        &body,
+    ) {
+        Ok(v) => match v["result"]["outcome"].as_str() {
+            Some(o @ ("applied" | "already_applied")) => EffectOutcome::Applied(o.to_owned()),
+            _ => EffectOutcome::Failed("store_answer_unreadable".to_owned(), true),
+        },
+        Err(failed) => failed,
+    }
+}
+
+/// One `ont` call of an action effect with `--sql-store` (R12): `store_busy` asked again up to five
+/// times; a refusal of the store is a final failure named by its code, anything else unreadable or
+/// failed a failure a later tick may try again.
+fn store_effect_call(
+    sys: &mut impl System,
+    store_dir: &Path,
+    command: &[&str],
+    body: &Value,
+) -> Result<Value, EffectOutcome> {
+    let store_str = store_dir.to_string_lossy();
+    let mut cmd_args = args(command);
+    cmd_args.extend(args(&["--sql-store", store_str.as_ref()]));
+    let again = |code: &str| EffectOutcome::Failed(code.to_owned(), true);
+    let mut tries = 0usize;
+    loop {
+        let reply = sys
+            .call("ont", &cmd_args, body, 30_000)
+            .map_err(|f| again(f.code))?;
+        let v: Value =
+            serde_json::from_slice(&reply.bytes).map_err(|_| again("store_answer_unreadable"))?;
+        if v["code"] == "store_busy" {
+            if tries < 5 {
+                tries += 1;
+                sys.pause(Duration::from_millis(200));
+                continue;
+            }
+            return Err(again("store_busy"));
+        }
+        if v["status"] == "refused"
+            && let Some(code) = v["code"].as_str()
+        {
+            return Err(EffectOutcome::Failed(code.to_owned(), false));
+        }
+        if !reply.success || v["status"] != "ok" || !v["result"].is_object() {
+            return Err(again("store_answer_unreadable"));
+        }
+        return Ok(v);
+    }
+}
+
+/// The fields of the head of one object by `ont get`, each the value or null; `None` when the store
+/// does not hold it (its refusal `unavailable`).
+fn store_get_fields(
+    sys: &mut impl System,
+    store_dir: &Path,
+    kind: &str,
+    key: &str,
+) -> Result<Option<Value>, EffectOutcome> {
+    let object = crate::host::id(kind, key);
+    let v = match store_effect_call(sys, store_dir, &["get"], &json!({ "id": object })) {
+        Err(EffectOutcome::Failed(code, false)) if code == "unavailable" => return Ok(None),
+        other => other?,
+    };
+    let unreadable = || EffectOutcome::Failed("store_answer_unreadable".to_owned(), true);
+    let objects = v["result"]["objects"].as_array().ok_or_else(unreadable)?;
+    let [o] = objects.as_slice() else {
+        return Err(unreadable());
+    };
+    if o["id"]["native_key"] != key {
+        return Err(unreadable());
+    }
+    let head = o["head"].as_str().ok_or_else(unreadable)?;
+    let observation = o["observations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|ob| ob["revision"] == head)
+        .ok_or_else(unreadable)?;
+    let fields = observation["fields"].as_object().ok_or_else(unreadable)?;
+    Ok(Some(
+        fields
+            .iter()
+            .map(|(k, f)| {
+                let value = if f["kind"] == "value" {
+                    f["value"].clone()
+                } else {
+                    Value::Null
+                };
+                (k.clone(), value)
+            })
+            .collect(),
+    ))
+}
+
+/// Runs one `use_check` command (`specs/ap/orchestrate.md` R21) in the allow-list view of an
+/// acceptance check (`specs/ap/run-limits.md` R12: no network, the root read-only) whose working
+/// directory is an empty scratch directory bound read-only too, under `timeout 300`; its standard
+/// output when it exits 0, else the reason.
+fn run_use_check(sys: &mut impl System, command: &str) -> Result<String, String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let scratch = std::env::temp_dir().join(format!("ap-use-check-{}-{nanos}", std::process::id()));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&scratch)
+        .map_err(|_| "sandbox_unavailable".to_owned())?;
+    let dir = scratch.to_string_lossy().into_owned();
+    let ran = run_use_check_in(sys, &dir, command);
+    let _ = fs::remove_dir(&scratch);
+    ran
+}
+
+fn run_use_check_in(sys: &mut impl System, dir: &str, command: &str) -> Result<String, String> {
+    let mut words =
+        crate::run::check_view(&*sys, dir).ok_or_else(|| "sandbox_unavailable".to_owned())?;
+    if let Some(at) = words
+        .windows(3)
+        .position(|w| w[0] == "--bind" && w[1] == dir && w[2] == dir)
+    {
+        words[at] = "--ro-bind".to_owned();
+    }
+    let seconds = USE_CHECK_SECONDS.to_string();
+    words.extend(args(&[
+        "/usr/bin/env",
+        "-i",
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "HOME=/tmp",
+        "LC_ALL=C.UTF-8",
+        "timeout",
+        "-k",
+        "10",
+        &seconds,
+        "bash",
+        "-c",
+        command,
+    ]));
+    let (program, rest) = words
+        .split_first()
+        .ok_or_else(|| "sandbox_unavailable".to_owned())?;
+    let within = (USE_CHECK_SECONDS + 20) * 1_000;
+    match sys.call(program, rest, &Value::Null, within) {
+        Ok(r) if r.success && r.exit == Some(0) => {
+            Ok(String::from_utf8_lossy(&r.stdout).into_owned())
+        }
+        Ok(r) => Err(match r.exit {
+            Some(124 | 137) => "use_check_timeout".to_owned(),
+            Some(n) => format!("use_check_exit_{n}"),
+            None => "use_check_killed".to_owned(),
+        }),
+        Err(f) if f.code == "timeout" => Err("use_check_timeout".to_owned()),
+        Err(_) => Err("sandbox_failed".to_owned()),
     }
 }
 
@@ -2522,7 +3118,7 @@ fn retain_active_event_rule_markers(
             if !rule.enabled {
                 return false;
             }
-            if require_legacy && rule.effect_action == "notify:local" {
+            if require_legacy && ALLOWED_EFFECTS.contains(&rule.effect_action.as_str()) {
                 return false;
             }
             if event_id.starts_with("finding-urgent:") {
@@ -2677,6 +3273,7 @@ fn record_condition_failure(
             status: "evaluation_failed".to_owned(),
             action: rule.effect_action.clone(),
             at: ts.to_owned(),
+            reason: None,
         };
         push_rule_run(state, exec.clone());
         counters.executions.push(exec);
@@ -3452,6 +4049,9 @@ mod tests {
             1_796_000_000,
             0,
             &mut counters,
+            &mut |_: &AutomationRule, _: &InboxEvent, _: &str| {
+                EffectOutcome::Skipped("not_called".to_owned())
+            },
         );
         assert!(outcome.any_recorded);
         assert_eq!(state.outbox_seq, 1);
