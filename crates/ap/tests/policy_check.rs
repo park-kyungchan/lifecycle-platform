@@ -875,13 +875,55 @@ fn r12_the_repository_policy_names_the_regrouped_repositories() {
     assert_eq!(answer["status"], "ok", "{answer}");
     let p: Value = serde_json::from_slice(bytes).unwrap();
     // The two regrouped repositories by their new names and the corpus, their clones and their stage tokens; no absorbed one.
+    let clones: Vec<(&str, &Value)> = p["repositories"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(name, entry)| (name.as_str(), &entry["clone"]))
+        .collect();
     assert_eq!(
-        p["repositories"],
-        json!({
-            "park-kyungchan/lifecycle-platform": {"clone": "/root/workspace/platforms/lifecycle-platform"},
-            "park-kyungchan/academy-platform": {"clone": "/root/workspace/platforms/academy-platform"},
-            "park-kyungchan/lifecycle-corpus": {"clone": "/root/workspace/external/reference-docs"}
-        })
+        clones,
+        [
+            (
+                "park-kyungchan/academy-platform",
+                &json!("/root/workspace/platforms/academy-platform")
+            ),
+            (
+                "park-kyungchan/lifecycle-corpus",
+                &json!("/root/workspace/external/reference-docs")
+            ),
+            (
+                "park-kyungchan/lifecycle-platform",
+                &json!("/root/workspace/platforms/lifecycle-platform")
+            )
+        ]
+    );
+    // The declared generated and shared files (R24), apart: the corpus's sums, the platform's two
+    // shared documents, nothing else.
+    let repos = &p["repositories"];
+    assert_eq!(
+        repos["park-kyungchan/lifecycle-corpus"]["generated"],
+        json!([{"path": "SHA256SUMS", "regenerate": ["sh", "-c",
+            "git ls-files -z | grep -zvx SHA256SUMS | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS"]}])
+    );
+    assert_eq!(
+        repos["park-kyungchan/lifecycle-platform"]["shared_docs"],
+        json!(["crates/ap/README.md", "deploy/README.md"])
+    );
+    for (name, entry) in repos.as_object().unwrap() {
+        let mut keys: Vec<&str> = entry
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.retain(|k| !["clone", "generated", "shared_docs"].contains(k));
+        assert!(keys.is_empty(), "{name}: {keys:?}");
+    }
+    assert!(
+        repos["park-kyungchan/academy-platform"]
+            .get("generated")
+            .is_none()
     );
     assert_eq!(
         p["units"]["github"]["stage_tokens"],
@@ -1377,4 +1419,110 @@ fn r23_units_check_rerun_is_the_integer_0_or_1() {
         let detail = failure.detail.as_str().unwrap();
         assert!(detail.starts_with("units.check_rerun "), "{n}: {detail}");
     }
+}
+
+// spec: specs/ap/policy.md#R24
+// spec: specs/ap/policy.md#R12
+#[test]
+fn r24_generated_and_shared_docs_are_read_by_the_reader_repositories() {
+    let with = |entry: Value| {
+        let mut p = host();
+        p["repositories"]["park-kyungchan/other"] = entry;
+        p
+    };
+    // Both members of their forms pass, at most 20 of each.
+    let twenty: Vec<String> = (0..20).map(|i| format!("docs/d{i}.md")).collect();
+    let gen20: Vec<Value> = (0..20)
+        .map(|i| json!({"path": format!("g/s{i}"), "regenerate": ["sh", "-c", "true"]}))
+        .collect();
+    let ok = with(json!({"clone": "/srv/other", "generated": gen20, "shared_docs": twenty}));
+    assert_eq!(check(&Fake::json(&ok), None).unwrap()["status"], "ok");
+    let argv32: Vec<&str> = vec!["x"; 32];
+    let ok =
+        with(json!({"clone": "/srv/other", "generated": [{"path": "SUMS", "regenerate": argv32}]}));
+    assert_eq!(check(&Fake::json(&ok), None).unwrap()["status"], "ok");
+    // Each malformed member is refused by the reader `repositories`, naming the member.
+    let name = "repositories.park-kyungchan/other";
+    let gen21: Vec<Value> = (0..21)
+        .map(|i| json!({"path": format!("g/s{i}"), "regenerate": ["true"]}))
+        .collect();
+    let docs21: Vec<String> = (0..21).map(|i| format!("docs/d{i}.md")).collect();
+    let argv33: Vec<&str> = vec!["x"; 33];
+    for (member, value) in [
+        ("generated", json!({"path": "SUMS"})),
+        ("generated", json!(gen21)),
+        ("generated.0", json!([{"path": "SUMS"}])),
+        (
+            "generated.0",
+            json!([{"path": "SUMS", "regenerate": ["true"], "other": 1}]),
+        ),
+        (
+            "generated.0.path",
+            json!([{"path": "src/**", "regenerate": ["true"]}]),
+        ),
+        (
+            "generated.0.path",
+            json!([{"path": "/SUMS", "regenerate": ["true"]}]),
+        ),
+        (
+            "generated.0.path",
+            json!([{"path": "a/../SUMS", "regenerate": ["true"]}]),
+        ),
+        (
+            "generated.0.regenerate",
+            json!([{"path": "SUMS", "regenerate": []}]),
+        ),
+        (
+            "generated.0.regenerate",
+            json!([{"path": "SUMS", "regenerate": argv33}]),
+        ),
+        (
+            "generated.0.regenerate",
+            json!([{"path": "SUMS", "regenerate": "sh"}]),
+        ),
+        (
+            "generated.0.regenerate",
+            json!([{"path": "SUMS", "regenerate": ["", "x"]}]),
+        ),
+        (
+            "generated.0.regenerate",
+            json!([{"path": "SUMS", "regenerate": ["sh", 1]}]),
+        ),
+        (
+            "generated.1.path",
+            json!([{"path": "SUMS", "regenerate": ["true"]}, {"path": "SUMS", "regenerate": ["true"]}]),
+        ),
+        ("shared_docs", json!("docs/a.md")),
+        ("shared_docs", json!(docs21)),
+        ("shared_docs.0", json!(["docs/**"])),
+        ("shared_docs.1", json!(["docs/a.md", 2])),
+    ] {
+        let key = member.split('.').next().unwrap();
+        let p = with(json!({"clone": "/srv/other", key: value}));
+        let fake = Fake::json(&p);
+        let Refusal { reader, failure } = check(&fake, None).unwrap_err();
+        assert_eq!(reader, Some("repositories"), "{member}");
+        assert_eq!(
+            (failure.code, failure.field.as_str()),
+            ("policy_invalid", "policy")
+        );
+        let detail = failure.detail.as_str().unwrap().to_owned();
+        assert!(
+            detail.starts_with(&format!("{name}.{member} ")),
+            "{member}: {detail}"
+        );
+    }
+    // A path both generated and shared is declared twice.
+    let p = with(
+        json!({"clone": "/srv/other", "generated": [{"path": "SUMS", "regenerate": ["true"]}],
+        "shared_docs": ["SUMS"]}),
+    );
+    let Refusal { failure, .. } = check(&Fake::json(&p), None).unwrap_err();
+    assert!(
+        failure
+            .detail
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("{name}.shared_docs.0 "))
+    );
 }

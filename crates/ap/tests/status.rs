@@ -65,6 +65,8 @@ struct F {
     fns: BTreeMap<String, Value>,
     /// Entries to a page of a scoped `ont describe` (`{}` answers the index).
     describe_page: usize,
+    /// The path of the host's policy file, read from `files`; none by default.
+    policy: Option<String>,
 }
 impl F {
     fn empty() -> Self {
@@ -87,6 +89,7 @@ impl F {
             cwd: None,
             fns: BTreeMap::new(),
             describe_page: usize::MAX,
+            policy: None,
         }
     }
     fn put(&mut self, kind: &str, key: &str, fields: Value) {
@@ -401,6 +404,9 @@ impl System for F {
         }
     }
     fn pause(&mut self, _: std::time::Duration) {}
+    fn policy_file(&self) -> Option<std::path::PathBuf> {
+        self.policy.as_ref().map(std::path::PathBuf::from)
+    }
     fn cwd(&self) -> std::io::Result<std::path::PathBuf> {
         match &self.cwd {
             Some(d) => Ok(d.into()),
@@ -5549,4 +5555,49 @@ fn r58_sql_brief_runs_sql_functions_and_formats_json_and_text() {
     f_err.refuse = Some(("fn", json!({"code": "not_granted"})));
     let err = execute(&mut f_err, None, &Call::SqlBrief).unwrap_err();
     assert_eq!(ap::store::code(&err), "not_granted");
+}
+
+// spec: specs/ap/status.md#R58
+// spec: specs/ap/policy.md#R24
+#[test]
+fn shared_docs_are_no_overlap_in_the_brief() {
+    let mut f = F::empty();
+    f.fns.insert("sql_work_brief".into(), json!([]));
+    f.fns.insert("sql_route_model".into(), json!([]));
+    let row = |unit: &str, other: &str, pattern: &str| {
+        json!({"unit": unit, "other_unit": other, "intent": "i-1", "other_intent": "i-2",
+            "state": "ready", "other_state": "running", "pattern": pattern})
+    };
+    let rows = json!([
+        row("u-a", "u-b", "crates/ap/README.md"),
+        row("u-a", "u-b", "crates/ap/src/**"),
+        row("u-c", "u-d", "deploy/README.md"),
+        row("u-e", "u-f", "docs/x.md"),
+    ]);
+    f.fns.insert("sql_write_set_overlap".into(), rows.clone());
+    // Without a policy every row is read as before.
+    let v = run(&mut f, &Call::SqlBrief);
+    assert_eq!(v["write_set_overlaps"].as_array().unwrap().len(), 3, "{v}");
+    let policy = json!({"repositories": {
+        "o/r": {"clone": "/srv/r", "shared_docs": ["crates/ap/README.md", "deploy/README.md"]},
+        "o/s": {"clone": "/srv/s"}}});
+    f.policy = Some("/etc/invented-policy.json".into());
+    f.files
+        .insert("/etc/invented-policy.json".into(), policy.to_string());
+    let v = run(&mut f, &Call::SqlBrief);
+    assert_eq!(f.calls.len(), 3, "the three functions, no more");
+    assert_eq!(
+        v["write_set_overlaps"],
+        json!([
+            row("u-a", "u-b", "crates/ap/src/**"),
+            row("u-e", "u-f", "docs/x.md")
+        ])
+    );
+    let rendered = text_of(&Call::SqlBrief, &v);
+    assert!(!rendered.contains("README"), "{rendered}");
+    // A policy that cannot be read leaves every row.
+    f.files
+        .insert("/etc/invented-policy.json".into(), "not json".into());
+    let v = run(&mut f, &Call::SqlBrief);
+    assert_eq!(v["write_set_overlaps"].as_array().unwrap().len(), 3, "{v}");
 }

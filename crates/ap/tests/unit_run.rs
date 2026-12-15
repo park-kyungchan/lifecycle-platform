@@ -10582,3 +10582,275 @@ fn r17_exit_that_is_no_test_result_stops_scope_platform() {
     assert!(!f.base_copy().exists());
     drop(held);
 }
+
+/// The command that writes the invented repository's sums again, as the policy declares it for a
+/// repository whose `SHA256SUMS` lists every other tracked file.
+const REGENERATE: &str =
+    "git ls-files -z | grep -zvx SHA256SUMS | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS";
+impl F {
+    /// The policy's entry of `invented/widgets` with the members `generated` and `shared_docs`.
+    fn declared(&self, generated: Value, shared_docs: Value) {
+        let entry =
+            json!({"clone": self.p("clone"), "generated": generated, "shared_docs": shared_docs});
+        self.policy(json!({"repositories": {"invented/widgets": entry}}));
+    }
+    /// The sums of `main` declared as generated, with `argv` as their `regenerate`.
+    fn sums(&self, argv: &[&str]) {
+        self.declared(
+            json!([{"path": "SHA256SUMS", "regenerate": argv}]),
+            json!([]),
+        );
+    }
+    /// A commit on the origin's `main` made by the shell lines `lines` in a clone of it.
+    fn main_by(&self, lines: &str) {
+        let dir = self.t.join("mover");
+        let _ = std::fs::remove_dir_all(&dir);
+        let origin = self.p("origin.git");
+        git(&self.t, &["clone", "--quiet", &origin, "mover"]);
+        let out = forks::forking(|| {
+            Command::new("sh")
+                .args(["-ec", lines])
+                .current_dir(&dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+        })
+        .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "--quiet", "-m", "main moved"]);
+        git(&dir, &["push", "--quiet", "origin", "HEAD:refs/heads/main"]);
+    }
+    /// The file `path` of the commit `commit` on the origin.
+    fn shown(&self, commit: &str, path: &str) -> String {
+        self.origin(&["show", &format!("{commit}:{path}")])
+    }
+}
+/// The author's edit: a widget and the sums written again; `main` moved by `main` in its own clone.
+fn sums_edit(main: &str) -> String {
+    format!(
+        "set -e\nmkdir -p src; echo widget >> src/widgets.rs\ngit add -A\n{REGENERATE}\nm=$(mktemp -d)\n\
+         git clone -q \"$(git remote get-url origin)\" \"$m\"\n\
+         (cd \"$m\" && {main} && git add -A && {REGENERATE} && git add -A \
+         && git -c user.name=Invented -c user.email=invented@example.invalid commit -qm 'main moved' \
+         && git push -q origin HEAD:refs/heads/main)\nrm -rf \"$m\"\n"
+    )
+}
+
+// spec: specs/ap/unit-run.md#R26
+// spec: specs/ap/policy.md#R24
+#[test]
+fn r26_a_conflict_only_on_a_declared_generated_file_is_regenerated_and_merged() {
+    let mut f = F::new();
+    f.sums(&["sh", "-c", REGENERATE]);
+    f.seed_main("SHA256SUMS");
+    f.set_unit(json!({"write_set": ["src/**", "SHA256SUMS"], "acceptance": []}));
+    let edit = sums_edit("mkdir -p docs && echo other > docs/other.md");
+    std::fs::write(f.t.join("bin/edit.sh"), edit).unwrap();
+    f.steps(&["edit", "accept"]);
+    let (a, status) = f.ok();
+    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
+    assert_eq!(a["updates"], 1, "{a}");
+    // The run's own merge: two parents, R26's message and author, the sums of the merged tree.
+    let head = a["head"].as_str().unwrap();
+    let parents = f.origin(&["rev-list", "--parents", "-n", "1", head]);
+    assert_eq!(parents.split(' ').count(), 3, "{parents}");
+    let line = f.origin(&["log", "-1", "--format=%an <%ae>|%cn|%s", head]);
+    assert_eq!(
+        line,
+        format!(
+            "ap unit run <ap-unit@agents.invalid>|ap unit run|Merge origin/main into unit/{KEY} (ap unit run)"
+        )
+    );
+    let sums = f.shown(head, "SHA256SUMS");
+    assert!(!sums.contains("<<<<<<<"), "{sums}");
+    let listed: Vec<&str> = sums.lines().map(|l| &l[66..]).collect();
+    assert_eq!(listed, ["AGENTS.md", "docs/other.md", "src/widgets.rs"]);
+    let check = f.t.join("check-sums");
+    git(
+        &f.t,
+        &[
+            "clone",
+            "--quiet",
+            "--branch",
+            &format!("unit/{KEY}"),
+            &f.p("origin.git"),
+            "check-sums",
+        ],
+    );
+    assert_eq!(git(&check, &["rev-parse", "HEAD"]), head);
+    let out = forks::forking(|| {
+        Command::new("sh")
+            .args(["-c", &format!("{REGENERATE} && git diff --exit-code")])
+            .current_dir(&check)
+            .output()
+    })
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "the sums are the merged tree's: {out:?}"
+    );
+    // The regenerate ran as an acceptance check runs: in the worktree's view, without a network.
+    let wrap = f.check_wraps.last().unwrap();
+    assert!(wrap.iter().any(|w| w == "--unshare-net"), "{wrap:?}");
+
+    // A regenerate that fails aborts the merge: `merge_conflict` with the path and its cause.
+    let mut f = F::new();
+    f.sums(&["sh", "-c", "exit 3"]);
+    f.seed_main("SHA256SUMS");
+    f.set_unit(json!({"write_set": ["src/**", "SHA256SUMS"], "acceptance": []}));
+    let edit = sums_edit("mkdir -p docs && echo other > docs/other.md");
+    std::fs::write(f.t.join("bin/edit.sh"), edit).unwrap();
+    f.steps(&["edit", "accept"]);
+    let a = f.stopped("merge_conflict");
+    let d = detail(&a);
+    assert_eq!(d["paths"], json!(["SHA256SUMS"]), "{d}");
+    assert_eq!(
+        d["resolved"],
+        json!({"path": "SHA256SUMS", "cause": "regenerate_failed"})
+    );
+    assert!(d["base"].as_str().is_some_and(|b| b.len() == 40), "{d}");
+    assert_eq!(git(&f.wt(), &["status", "--porcelain"]), "");
+    // A regenerate that leaves no file: `absent`.
+    let mut f = F::new();
+    f.sums(&["sh", "-c", "rm -f SHA256SUMS"]);
+    f.seed_main("SHA256SUMS");
+    f.set_unit(json!({"write_set": ["src/**", "SHA256SUMS"], "acceptance": []}));
+    let edit = sums_edit("mkdir -p docs && echo other > docs/other.md");
+    std::fs::write(f.t.join("bin/edit.sh"), edit).unwrap();
+    f.steps(&["edit", "accept"]);
+    let d = detail(&f.stopped("merge_conflict"));
+    assert_eq!(
+        d["resolved"],
+        json!({"path": "SHA256SUMS", "cause": "absent"})
+    );
+    assert_eq!(git(&f.wt(), &["status", "--porcelain"]), "");
+}
+
+// spec: specs/ap/unit-run.md#R26
+#[test]
+fn r26_a_conflict_on_an_undeclared_path_still_stops() {
+    // The sums are declared, the widgets are not: the stop of R26 as without the member.
+    let mut f = F::new();
+    f.sums(&["sh", "-c", REGENERATE]);
+    f.seed_main("SHA256SUMS");
+    f.set_unit(json!({"write_set": ["src/**", "SHA256SUMS"], "acceptance": []}));
+    let edit = sums_edit("mkdir -p src && echo theirs >> src/widgets.rs");
+    std::fs::write(f.t.join("bin/edit.sh"), edit).unwrap();
+    f.steps(&["edit", "accept"]);
+    let a = f.stopped("merge_conflict");
+    let d = detail(&a);
+    assert_eq!(
+        d.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["base", "paths"],
+        "{d}"
+    );
+    assert_eq!(d["paths"], json!(["SHA256SUMS", "src/widgets.rs"]), "{d}");
+    assert_eq!(git(&f.wt(), &["status", "--porcelain"]), "");
+    assert!(f.check_wraps.is_empty(), "no regenerate ran");
+    assert_eq!(f.launches, 1);
+}
+
+// spec: specs/ap/unit-run.md#R26
+// spec: specs/ap/unit-run.md#R37
+#[test]
+fn r26_a_conflict_only_on_a_shared_doc_is_union_merged() {
+    // A contract unit's accept; `main` then adds a line to the same shared document.
+    let mut f = F::new();
+    f.declared(json!([]), json!(["docs/shared.md"]));
+    f.seed_main("docs/shared.md");
+    f.set_unit(
+        json!({"class": "contract", "write_set": ["src/**", "docs/shared.md"], "acceptance": []}),
+    );
+    let edit = "set -e\nmkdir -p src; echo widget >> src/widgets.rs; echo 'the unit line' >> docs/shared.md\n";
+    std::fs::write(f.t.join("bin/edit.sh"), edit).unwrap();
+    f.steps(&["edit", "accept"]);
+    let (a, _) = f.ok();
+    assert_eq!(a["waits_for"], "approve", "{a}");
+    f.main_by("echo 'the main line' >> docs/shared.md; mkdir -p docs; echo other > docs/other.md");
+    f.set_unit(json!({"state": "running"}));
+    let (b, status) = f.ok();
+    assert_eq!(
+        (
+            b["state"].as_str(),
+            b["updates"].as_u64(),
+            b["rounds"].as_u64(),
+            status
+        ),
+        (Some("accepted"), Some(1), Some(1), 0),
+        "{b}"
+    );
+    // Git's union merge: both lines kept, no conflict marker.
+    let head = b["head"].as_str().unwrap();
+    assert_eq!(
+        f.shown(head, "docs/shared.md"),
+        "invented\nthe unit line\nthe main line"
+    );
+    // The review stands: carried, no second verifier, the shared document named as resolved.
+    assert_eq!(f.launches, 2);
+    assert_eq!(b["carried"]["from"], a["reviews"][0]["key"], "{b}");
+    let text = std::fs::read_to_string(b["carried"]["file"].as_str().unwrap()).unwrap();
+    for part in [
+        "\n- docs/other.md\n",
+        "\nResolved generated and shared files:\n- docs/shared.md\n",
+        "The unit's patch is unchanged outside the declared generated and shared files",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+}
+
+// spec: specs/ap/unit-run.md#R37
+// spec: specs/ap/unit-run.md#R26
+#[test]
+fn r37_an_accept_carries_over_a_regenerated_generated_file() {
+    let mut f = F::new();
+    f.sums(&["sh", "-c", REGENERATE]);
+    f.seed_main("SHA256SUMS");
+    f.set_unit(
+        json!({"class": "contract", "write_set": ["src/**", "SHA256SUMS"], "acceptance": []}),
+    );
+    let edit =
+        format!("set -e\nmkdir -p src; echo widget >> src/widgets.rs\ngit add -A\n{REGENERATE}\n");
+    std::fs::write(f.t.join("bin/edit.sh"), edit).unwrap();
+    f.steps(&["edit", "accept", "accept"]);
+    let (a, _) = f.ok();
+    assert_eq!(a["waits_for"], "approve", "{a}");
+    let judged = a["head"].as_str().unwrap().to_owned();
+    // `main` moves outside the write set and writes its sums again: the update conflicts on them only.
+    f.main_by(&format!(
+        "mkdir -p docs; echo other > docs/other.md; git add -A; {REGENERATE}"
+    ));
+    f.set_unit(json!({"state": "running"}));
+    let (b, _) = f.ok();
+    assert_eq!(
+        (
+            b["state"].as_str(),
+            b["updates"].as_u64(),
+            b["rounds"].as_u64()
+        ),
+        (Some("accepted"), Some(1), Some(1)),
+        "{b}"
+    );
+    assert_eq!(f.launches, 2, "no verifier stage after the update");
+    assert_eq!(b["carried"]["from"], a["reviews"][0]["key"], "{b}");
+    let head = b["head"].as_str().unwrap();
+    assert_eq!(f.origin(&["rev-parse", &format!("{head}^1")]), judged);
+    let text = std::fs::read_to_string(b["carried"]["file"].as_str().unwrap()).unwrap();
+    for part in [
+        "\n- docs/other.md\n",
+        "\nResolved generated and shared files:\n- SHA256SUMS\n",
+        "Every update merged without a conflict outside the declared generated and shared files.",
+        "None of these paths meets the unit's write set.",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    // A change of another file of the unit's patch needs a new look: a verifier round, nothing carried.
+    f.push_from_elsewhere(&format!("unit/{KEY}"), "src/widgets.rs");
+    let (c, _) = f.ok();
+    assert_eq!(
+        (c["state"].as_str(), c["rounds"].as_u64()),
+        (Some("accepted"), Some(2)),
+        "{c}"
+    );
+    assert_eq!(f.bodies("carry_review").len(), 1);
+}

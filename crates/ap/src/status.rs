@@ -1144,6 +1144,33 @@ fn first_overlaps(raw: Value) -> Value {
     Value::Array(out)
 }
 
+/// The rows of `sql_write_set_overlap` whose shared pattern is not a shared documentation file the
+/// host's policy declares (`repositories.<name>.shared_docs`, `specs/ap/policy.md` R24): the rows name
+/// no repository, so a path any repository declares is left out (R58). A policy that cannot be read
+/// leaves every row.
+fn without_shared_docs(s: &impl System, rows: Value) -> Value {
+    let policy = crate::work::policy(s).ok().flatten().unwrap_or_default();
+    let all = policy.get("repositories").and_then(Value::as_object);
+    let mut shared: Vec<String> = vec![];
+    for (name, entry) in all.into_iter().flatten() {
+        if let Ok(r) = crate::policy::resolvable(name, entry) {
+            shared.extend(r.shared_docs);
+        }
+    }
+    match rows {
+        Value::Array(rows) if !shared.is_empty() => Value::Array(
+            rows.into_iter()
+                .filter(|r| {
+                    !r["pattern"]
+                        .as_str()
+                        .is_some_and(|p| shared.iter().any(|d| d == p))
+                })
+                .collect(),
+        ),
+        rows => rows,
+    }
+}
+
 /// Deterministic fast pre-turn context packet (R58): three SQL function calls, zero writes.
 fn sql_brief(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure> {
     let intents =
@@ -1169,7 +1196,7 @@ fn sql_brief(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure>
         .and_then(|rows| rows.first())
         .cloned()
         .unwrap_or(Value::Null);
-    let write_set_overlaps = first_overlaps(overlaps);
+    let write_set_overlaps = first_overlaps(without_shared_docs(s, overlaps));
     Ok(json!({
         "intents": intents,
         "active_holds": active_holds,

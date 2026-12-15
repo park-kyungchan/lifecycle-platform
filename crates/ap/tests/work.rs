@@ -11,7 +11,7 @@
 #[path = "fixtures/work/forks.rs"]
 mod forks;
 use ap::host::{Answer, Failure, Reply, System};
-use ap::work::{Observed, arguments, execute, observe, overlap};
+use ap::work::{Observed, arguments, execute, observe, overlap, overlap_beyond};
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
@@ -1269,6 +1269,62 @@ fn r11_the_overlap_rule() {
     w.reset();
     let v = w.ok();
     assert_eq!(keys(&v["started"]), ["third", "fourth"]);
+}
+
+// spec: specs/ap/work.md#R11
+// spec: specs/ap/policy.md#R24
+#[test]
+fn shared_docs_are_no_overlap() {
+    let docs = |d: &[&str]| d.iter().map(|p| (*p).to_owned()).collect::<Vec<String>>();
+    let shared = docs(&["crates/ap/README.md"]);
+    assert!(!overlap_beyond(
+        "crates/ap/README.md",
+        "crates/ap/README.md",
+        &shared
+    ));
+    assert!(!overlap_beyond(
+        "crates/ap/**",
+        "crates/ap/README.md",
+        &shared
+    ));
+    assert!(overlap_beyond(
+        "crates/ap/**",
+        "crates/ap/src/run.rs",
+        &shared
+    ));
+    assert!(overlap_beyond(
+        "crates/ap/README.md",
+        "crates/ap/README.md",
+        &docs(&[])
+    ));
+    let mut w = W::new();
+    let repos = json!({"o/r": {"clone": w.p("clone-r"), "shared_docs": ["crates/ap/README.md", "deploy/README.md"]},
+        "o/s": {"clone": w.p("clone-s")}});
+    w.policy_with(
+        json!({"work": {"prefix": PREFIX, "slice": SLICE, "slots": 16}, "repositories": repos}),
+    );
+    w.ready("first", &["crates/ap/src/run.rs", "crates/ap/README.md"], 1);
+    // Meets the first only in a shared document of `o/r`: no overlap.
+    w.ready(
+        "second",
+        &["crates/ap/README.md", "deploy/README.md", "specs/x.md"],
+        2,
+    );
+    // Meets the first in a file that is not one.
+    w.ready("third", &["crates/ap/src/**"], 3);
+    // The same document in another repository, which declares none: an overlap.
+    w.ready("fourth", &["crates/ap/README.md"], 4);
+    w.set("fourth", json!({"repository": "o/s"}));
+    w.put("busy", json!({"state": "accepted", "class": "contract", "repository": "o/s", "write_set": ["crates/ap/README.md"]}));
+    let v = w.ok();
+    assert_eq!(keys(&v["started"]), ["first", "second"], "{v}");
+    assert_eq!(
+        waiting(&v),
+        pairs(&[
+            ("third", "write set overlaps first"),
+            ("fourth", "write set overlaps busy")
+        ])
+    );
 }
 
 // spec: specs/ap/work.md#R12

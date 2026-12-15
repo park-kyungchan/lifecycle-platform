@@ -28,6 +28,115 @@ const READERS: [&str; 13] = [
     "merge",
 ];
 
+/// The most entries of `repositories.<name>.generated` and of `repositories.<name>.shared_docs` (R24).
+const RESOLVABLE_MOST: usize = 20;
+/// The generated files and the shared documentation files a policy declares for one repository
+/// (`specs/ap/policy.md` R24): what the update of `ap unit run` resolves on a conflict, what its carry
+/// leaves out of the comparison, and (the shared documents) what no write-set overlap counts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Resolvable {
+    /// Each generated file's exact path with the argv that writes it again.
+    pub generated: Vec<(String, Vec<String>)>,
+    /// The exact paths of the shared documentation files.
+    pub shared_docs: Vec<String>,
+}
+impl Resolvable {
+    /// Whether `path` is a declared generated file.
+    pub fn is_generated(&self, path: &str) -> bool {
+        self.generated.iter().any(|(p, _)| p == path)
+    }
+    /// Whether `path` is a declared shared documentation file.
+    pub fn is_shared(&self, path: &str) -> bool {
+        self.shared_docs.iter().any(|p| p == path)
+    }
+    /// Whether `path` is declared at all.
+    pub fn declares(&self, path: &str) -> bool {
+        self.is_generated(path) || self.is_shared(path)
+    }
+    /// Every declared path: the generated ones, then the shared documents.
+    pub fn paths(&self) -> Vec<&str> {
+        let generated = self.generated.iter().map(|(p, _)| p.as_str());
+        generated
+            .chain(self.shared_docs.iter().map(String::as_str))
+            .collect()
+    }
+}
+/// The members `generated` and `shared_docs` of the policy's entry `entry` of `repositories`, whose
+/// name is `name` (R24); both optional. A malformed one is `policy_invalid` naming the member.
+pub fn resolvable(name: &str, entry: &Value) -> Result<Resolvable, Failure> {
+    let invalid = |member: String, why: &str| {
+        fail(
+            "policy_invalid",
+            "policy",
+            json!(format!("repositories.{name}.{member} {why}")),
+        )
+    };
+    fn exact(p: &Value) -> Option<&str> {
+        p.as_str().filter(|t| {
+            let w = crate::review::write_set_pattern(t);
+            w.grammar && w.reading == crate::review::Reading::Exact(t)
+        })
+    }
+    let mut r = Resolvable::default();
+    let mut seen: Vec<&str> = vec![];
+    if let Some(g) = entry.get("generated") {
+        let list = g.as_array().filter(|l| l.len() <= RESOLVABLE_MOST);
+        let list =
+            list.ok_or_else(|| invalid("generated".into(), "is not a list of at most 20 entries"))?;
+        for (i, e) in list.iter().enumerate() {
+            let member = format!("generated.{i}");
+            let o = e
+                .as_object()
+                .filter(|o| o.len() == 2 && o.contains_key("path") && o.contains_key("regenerate"));
+            let o = o.ok_or_else(|| invalid(member.clone(), "is not {path, regenerate}"))?;
+            let path = exact(&o["path"])
+                .ok_or_else(|| invalid(format!("{member}.path"), "is not an exact path"))?;
+            if seen.contains(&path) {
+                return Err(invalid(format!("{member}.path"), "is declared twice"));
+            }
+            seen.push(path);
+            let argv = o["regenerate"].as_array().filter(|a| {
+                (1..=32).contains(&a.len())
+                    && a.iter()
+                        .all(|w| w.as_str().is_some_and(|w| !w.contains('\0')))
+                    && a[0].as_str().is_some_and(|w| !w.is_empty())
+            });
+            let argv = argv.ok_or_else(|| {
+                invalid(
+                    format!("{member}.regenerate"),
+                    "is not 1 to 32 strings, the first not empty",
+                )
+            })?;
+            let argv = argv.iter().filter_map(Value::as_str).map(str::to_owned);
+            r.generated.push((path.to_owned(), argv.collect()));
+        }
+    }
+    if let Some(d) = entry.get("shared_docs") {
+        let list = d.as_array().filter(|l| l.len() <= RESOLVABLE_MOST);
+        let list =
+            list.ok_or_else(|| invalid("shared_docs".into(), "is not a list of at most 20 paths"))?;
+        for (i, p) in list.iter().enumerate() {
+            let member = format!("shared_docs.{i}");
+            let path = exact(p).ok_or_else(|| invalid(member.clone(), "is not an exact path"))?;
+            if seen.contains(&path) {
+                return Err(invalid(member, "is declared twice"));
+            }
+            seen.push(path);
+            r.shared_docs.push(path.to_owned());
+        }
+    }
+    Ok(r)
+}
+/// The declared files of `repository` in the policy `policy` (R24), the entry found as the clone's
+/// reader finds it (an old name of the regroup read as its new one): none without the entry.
+pub fn resolvable_of(policy: &Value, repository: &str) -> Result<Resolvable, Failure> {
+    let all = policy.get("repositories").and_then(Value::as_object);
+    match all.and_then(|all| object::member_of(all, repository)) {
+        Some((name, entry)) if entry.is_object() => resolvable(name, entry),
+        _ => Ok(Resolvable::default()),
+    }
+}
+
 /// Default required-check wait timeout in minutes for `ap merge` (`specs/ap/merge.md` R7).
 pub const DEFAULT_MERGE_CHECK_MINUTES: u64 = 90;
 
@@ -143,6 +252,7 @@ pub fn check(s: &impl System, file: Option<&Path>) -> Result<Value, Refusal> {
         Some(Value::Object(all)) => {
             for key in all.keys() {
                 at("repositories", object::clone_of(&w, key).map(drop))?;
+                at("repositories", resolvable(key, &all[key]).map(drop))?;
             }
         }
         // Not an object: the reader refuses for any name.
