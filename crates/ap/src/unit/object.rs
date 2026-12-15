@@ -1624,10 +1624,10 @@ const READY_CRITERIA: [&str; 11] = [
     "deferred",
 ];
 /// A draft unit of the lane `objective`: its `specs` hold a string (`specs_missing`), its intent, when it exists in
-/// the store, names a design record (`design_missing`), and the record's bytes as read now have the digest the
-/// intent's last accepting plan review marked, else `design_not_reviewed` (R53). With `fetch_first` (`ready`), a
-/// record named by a repository path is read after a fetch of that repository's clone, so that `origin/main` is
-/// the remote's; a fetch that fails leaves the clone as it was and the record is read from it.
+/// the store, names a design record (`design_missing`), and the record's bytes as read now, or a non-empty prefix of
+/// them, have the digest the intent's last accepting plan review marked, else `design_not_reviewed` (R53). With
+/// `fetch_first` (`ready`), a record named by a repository path is read after a fetch of that repository's clone, so
+/// that `origin/main` is the remote's; a fetch that fails leaves the clone as it was and the record is read from it.
 fn design_reviewed(
     s: &mut impl System,
     store: Option<&str>,
@@ -1660,17 +1660,43 @@ fn design_reviewed(
     {
         drop(fetch(s, &clone));
     }
-    let now = design_record_in(s, path)
-        .ok()
-        .map(|r| crate::host::digest(r.as_bytes()));
-    match (now, reviewed) {
-        (Some(now), Some(reviewed)) if now == reviewed => Ok(()),
+    let read_now = design_record_in(s, path).ok();
+    match (read_now, reviewed) {
+        (Some(now), Some(reviewed)) if reviewed_prefix(now.as_bytes(), reviewed) => Ok(()),
         _ => Err(fail(
             "design_not_reviewed",
             "unit",
             json!({"design": path, "reviewed": reviewed}),
         )),
     }
+}
+/// Whether `reviewed`, a SHA-256 in lower-case hex, is the digest of the first n bytes of `record` for some n
+/// from 1 to its length (R53): a record whose text a plan look accepted stays reviewed when text is appended to it.
+/// The record is hashed once, byte by byte, and a copy of the running state is finished at every length; the empty
+/// prefix never counts.
+fn reviewed_prefix(record: &[u8], reviewed: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    let hex = reviewed.as_bytes();
+    if hex.len() != 64 {
+        return false;
+    }
+    let mut want = [0u8; 32];
+    for (i, pair) in hex.chunks(2).enumerate() {
+        let nibble = |b: u8| match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            _ => None,
+        };
+        match (nibble(pair[0]), nibble(pair[1])) {
+            (Some(h), Some(l)) => want[i] = (h << 4) | l,
+            _ => return false,
+        }
+    }
+    let mut running = Sha256::new();
+    record.iter().any(|b| {
+        running.update([*b]);
+        running.clone().finalize().as_slice() == want
+    })
 }
 /// Read a design record from either an absolute host path (`/...`) or a repo-relative Git spec
 /// (`<owner>/<repo>:<path>` or `<owner>/<repo>:<path>@<sha>`).
