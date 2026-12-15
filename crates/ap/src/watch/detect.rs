@@ -957,7 +957,7 @@ fn pc_flow(
                 }
             };
             let pc_run_open = runs.iter().any(|(_, fields, started)| {
-                fields["host"].as_str() == Some("pc")
+                fields["host"]["native_key"].as_str() == Some("pc")
                     && *started <= line_at
                     && fields["ended_at"]
                         .as_str()

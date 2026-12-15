@@ -8132,3 +8132,91 @@ fn pc_flow_port_and_idle_open_findings_with_pc_subject_watch_md_r53() {
     );
     assert!(opened.contains(&json!(k("host", "pc flow idle"))), "{v}");
 }
+
+// spec: specs/ap/watch.md#R53
+#[test]
+fn pc_flow_idle_respects_open_and_ended_pc_runs_watch_md_r53() {
+    let mut f = F::quiet();
+    f.policy = Some("/etc/agent-platform/policy.json".into());
+    f.files.insert(
+        "/etc/agent-platform/policy.json".into(),
+        json!({
+            "hosts": {
+                "pc": {
+                    "ssh": "apcheck@ap-checks",
+                    "stages": {"ssh": "apstage@ap-stages"}
+                }
+            }
+        })
+        .to_string()
+        .into_bytes(),
+    );
+    f.files.insert(
+        "/var/lib/agent-platform/measure/load.jsonl".into(),
+        json!({
+            "at": "2026-11-18T23:55:00Z",
+            "load1": 0.5,
+            "cpus": 2,
+            "agents_slice": null,
+            "tailnet": [
+                {
+                    "peer": "ap-stages",
+                    "port": 7432,
+                    "opened_by": "peer",
+                    "bytes_in": 100,
+                    "bytes_out": 200,
+                    "sockets": 1,
+                    "new": 0
+                }
+            ]
+        })
+        .to_string()
+        .into_bytes(),
+    );
+    // Open pc run covers 2026-11-18T23:55:00Z: no pc flow idle.
+    f.runs.insert(
+        "run-pc-open".into(),
+        json!({
+            "host": {"object_type": "host", "namespace": "ap", "native_key": "pc"},
+            "started_at": "2026-11-18T23:50:00Z"
+        }),
+    );
+    let v = f.pass();
+    let opened = v["opened"].as_array().unwrap();
+    assert!(!opened.contains(&json!(k("host", "pc flow idle"))), "{v}");
+
+    // Ended pc run before 2026-11-18T23:57:00Z: pc flow idle opens.
+    f.runs.insert(
+        "run-pc-open".into(),
+        json!({
+            "host": {"object_type": "host", "namespace": "ap", "native_key": "pc"},
+            "started_at": "2026-11-18T23:50:00Z",
+            "ended_at": "2026-11-18T23:56:00Z"
+        }),
+    );
+    f.files.insert(
+        "/var/lib/agent-platform/measure/load.jsonl".into(),
+        json!({
+            "at": "2026-11-18T23:57:00Z",
+            "load1": 0.5,
+            "cpus": 2,
+            "agents_slice": null,
+            "tailnet": [
+                {
+                    "peer": "ap-stages",
+                    "port": 7432,
+                    "opened_by": "peer",
+                    "bytes_in": 100,
+                    "bytes_out": 200,
+                    "sockets": 1,
+                    "new": 0
+                }
+            ]
+        })
+        .to_string()
+        .into_bytes(),
+    );
+    let v2 = f.pass();
+    let opened2 = v2["opened"].as_array().unwrap();
+    assert!(opened2.contains(&json!(k("host", "pc flow idle"))), "{v2}");
+}
