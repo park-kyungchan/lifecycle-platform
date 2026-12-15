@@ -9,8 +9,9 @@ Appends one compact JSON line {"at", "load1", "cpus", "agents_slice"} to --outpu
   - `load1`: the host's one-minute load average (os.getloadavg, /proc/loadavg), to two decimals
   - `cpus`: the host's CPU count (os.cpu_count)
   - `agents_slice`: when --slice-cgroup (default /sys/fs/cgroup/agents.slice) exists,
-    {"current_bytes", "anon_bytes", "file_bytes", "high_events"} from memory.current, memory.stat (anon, file)
-    and memory.events (high); null when the directory does not exist
+    {"current_bytes", "anon_bytes", "file_bytes", "high_events", and optional "kernel_bytes"} from
+    memory.current, memory.stat (anon, file, optional kernel) and memory.events (high); null when the
+    directory does not exist
 
 The file is created owner-only (0600) when absent; a missing parent directory is made as ap-disk-series makes it.
 The line is appended under an exclusive lock of the file and synced. Retention: when the oldest dated line is more
@@ -53,12 +54,15 @@ def read_host() -> tuple[float, int]:
     return round(load1, 2), int(cpus)
 
 
-def read_kv_int(path: str, keys: tuple[str, ...]) -> dict[str, int]:
+def read_kv_int(
+    path: str, keys: tuple[str, ...], optional_keys: tuple[str, ...] = ()
+) -> dict[str, int]:
+    wanted = set(keys) | set(optional_keys)
     values: dict[str, int] = {}
     with open(path, "r", encoding="utf-8") as handle:
         for line in handle:
             parts = line.split()
-            if len(parts) == 2 and parts[0] in keys:
+            if len(parts) == 2 and parts[0] in wanted:
                 values[parts[0]] = int(parts[1])
     for key in keys:
         if key not in values:
@@ -74,14 +78,19 @@ def read_slice_memory(cgroup_dir: str) -> dict | None:
         raise OSError(f"{cgroup_dir} is not a directory")
     with open(os.path.join(cgroup_dir, "memory.current"), "r", encoding="utf-8") as handle:
         current_bytes = int(handle.read().strip())
-    stat_vals = read_kv_int(os.path.join(cgroup_dir, "memory.stat"), ("anon", "file"))
+    stat_vals = read_kv_int(
+        os.path.join(cgroup_dir, "memory.stat"), ("anon", "file"), optional_keys=("kernel",)
+    )
     event_vals = read_kv_int(os.path.join(cgroup_dir, "memory.events"), ("high",))
-    return {
+    result = {
         "current_bytes": current_bytes,
         "anon_bytes": stat_vals["anon"],
         "file_bytes": stat_vals["file"],
         "high_events": event_vals["high"],
     }
+    if "kernel" in stat_vals:
+        result["kernel_bytes"] = stat_vals["kernel"]
+    return result
 
 
 def _split_addr_port(endpoint: str) -> tuple[str, int] | None:

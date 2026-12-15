@@ -718,6 +718,9 @@ fn routing_member_is_validated_by_the_reader_routing_after_client() {
     assert_eq!(routing_idx, client_idx + 1);
     let set = |path: &[&str], v: Value| {
         let mut r = routing();
+        let floor = |e: &str| json!(["claude", "claude-sonnet-5-5", e]);
+        r["claude_verifiers"] =
+            json!({"guarded": floor("high"), "large": floor("high"), "small": floor("medium")});
         let (last, up) = path.split_last().unwrap();
         let parent = format!("/{}", up.join("/"));
         let at = match up.is_empty() {
@@ -824,6 +827,39 @@ fn routing_member_is_validated_by_the_reader_routing_after_client() {
             set(&["implementer_efforts"], json!(["low", "high", "low"])),
             "routing.implementer_efforts.2 is named twice",
         ),
+        (
+            set(&["claude_verifiers"], json!([])),
+            "routing.claude_verifiers is not an object",
+        ),
+        (
+            set(&["claude_verifiers", "small"], Value::Null),
+            "routing.claude_verifiers.small is missing",
+        ),
+        (
+            set(
+                &["claude_verifiers", "huge"],
+                json!(["claude", "claude-sonnet-5-5", "high"]),
+            ),
+            "routing.claude_verifiers.huge is not a member",
+        ),
+        (
+            set(&["claude_verifiers", "small"], sonnet.clone()),
+            "routing.claude_verifiers.small is not a triple [runtime, model, effort]",
+        ),
+        (
+            set(
+                &["claude_verifiers", "large"],
+                json!(["agy", "nope", "high"]),
+            ),
+            "routing.claude_verifiers.large is not a pair of routing.order",
+        ),
+        (
+            set(
+                &["claude_verifiers", "guarded"],
+                json!(["claude", "claude-sonnet-5-5", "huge"]),
+            ),
+            "routing.claude_verifiers.guarded.2 is not one of low, medium, high, xhigh, max",
+        ),
     ] {
         assert_eq!(
             refused("routing", r),
@@ -852,6 +888,13 @@ fn routing_member_is_validated_by_the_reader_routing_after_client() {
     }
     let mut p = host();
     p["routing"] = r;
+    assert_eq!(check(&Fake::json(&p), None).unwrap()["status"], "ok");
+    // The floors of a Claude-authored unit pass (R1, R15).
+    let mut p = host();
+    p["routing"] = set(
+        &["claude_verifiers", "small"],
+        json!(["claude", "claude-opus-5-5", "max"]),
+    );
     assert_eq!(check(&Fake::json(&p), None).unwrap()["status"], "ok");
     // The list of implementer efforts passes.
     let mut p = host();
@@ -951,9 +994,17 @@ fn r12_the_repository_policy_names_the_regrouped_repositories() {
 
 // spec: specs/ap/policy.md#R21
 // spec: specs/ap/routing.md#R1
+// spec: specs/ap/routing.md#R15
 #[test]
 fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
-    const REVIEW_MODELS: [&str; 3] = ["gpt-6.2-sol", "gemini-4-neon-high", "opus"];
+    // gemini-4-carbon-high joins the review models for independent reads of host-wide designs and eval judging, by
+    // the owner's request act-rq-90a65ca2074f17736a84282f23c4d895 (the model-use and pool-share decisions).
+    const REVIEW_MODELS: [&str; 4] = [
+        "gpt-6.2-sol",
+        "gemini-4-neon-high",
+        "opus",
+        "gemini-4-carbon-high",
+    ];
     let bytes = include_bytes!("../../../host/etc/agent-platform/policy.json");
     let answer = check(&Fake::with(bytes), None).unwrap();
     assert_eq!(answer["status"], "ok", "{answer}");
@@ -1121,9 +1172,35 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
     assert!(
         models.contains(&json!("gemini-4-neon-high"))
             && models.contains(&json!("gpt-6.2-sol"))
-            && models.contains(&json!("opus")),
+            && models.contains(&json!("opus"))
+            && models.contains(&json!("gemini-4-carbon-high")),
         "reviews.models lacks expected models: {models:?}"
     );
+    // The verifier of a Claude-authored unit (`specs/ap/routing.md` R15): agy gemini-4-neon-high at effort high for a
+    // guarded or a large unit, gemini-4-neon-medium at effort medium for a small one; each pair is of the order.
+    assert_eq!(
+        p["routing"]["claude_verifiers"],
+        json!({"guarded": ["agy", "gemini-4-neon-high", "high"],
+            "large": ["agy", "gemini-4-neon-high", "high"],
+            "small": ["agy", "gemini-4-neon-medium", "medium"]})
+    );
+    let r = ap::unit::routing::routing(&p).unwrap().unwrap();
+    let cv = r
+        .claude_verifiers
+        .as_ref()
+        .expect("claude_verifiers is read");
+    assert_eq!(
+        (&r.order[cv.guarded.verifier], cv.guarded.effort.as_str()),
+        (&("agy".to_owned(), "gemini-4-neon-high".to_owned()), "high")
+    );
+    assert_eq!(
+        (&r.order[cv.small.verifier], cv.small.effort.as_str()),
+        (
+            &("agy".to_owned(), "gemini-4-neon-medium".to_owned()),
+            "medium"
+        )
+    );
+    assert!(r.guarded.contains(&"engine/**".to_owned()));
     // Multi-provider quota_routing tiers (large + medium), all efforts <= high.
     assert_eq!(p["quota_routing"]["min_remaining_percent"], json!(15));
     for tier_name in ["large", "medium"] {

@@ -32,7 +32,7 @@ pub const DEFAULT_STATE_DIR: &str = "/var/lib/agent-platform/orchestrator";
 pub const DEFAULT_STORE_DIR: &str = "/var/lib/ontology-platform/ont/v2";
 
 /// Closed list of effect actions accepted by `ap orchestrate rule` (`specs/ap/orchestrate.md` R6, R21).
-pub const ALLOWED_EFFECTS: &[&str] = &["notify:local", UNIT_USED];
+pub const ALLOWED_EFFECTS: &[&str] = &["notify:local", UNIT_USED, DELIVER_RUN];
 
 /// Closed list of fallback actions accepted by `ap orchestrate rule` (`specs/ap/orchestrate.md` R6).
 pub const ALLOWED_FALLBACKS: &[&str] = &["notify:local"];
@@ -43,7 +43,44 @@ pub const UNIT_USED: &str = "unit:used";
 /// The event kinds a `unit:used` rule may watch (`specs/ap/orchestrate.md` R21).
 pub const UNIT_USED_EVENT_KINDS: &[&str] = &["merge_installed", "run_closed_for_use"];
 
-/// The bound of one `use_check` command in the sandbox, in seconds (`specs/ap/orchestrate.md` R21).
+/// The action effect that asks the host's delivery service to install a merged tip
+/// (`specs/ap/orchestrate.md` R22).
+pub const DELIVER_RUN: &str = "deliver:run";
+
+/// The event kinds a `deliver:run` rule may watch (`specs/ap/orchestrate.md` R22).
+pub const DELIVER_RUN_EVENT_KINDS: &[&str] = &["unit_merged"];
+
+/// The event kind `deliver:run` emits on a terminal end of a delivery (`specs/ap/orchestrate.md` R22).
+pub const DELIVER_TERMINAL: &str = "deliver_terminal";
+
+/// The role a `deliver:run` effect claims for its finding (`open_finding`, `see_finding_again`,
+/// `reopen_finding`): `lead`, whose grant holds them, while `deploy/roles.json` has no role `rule`.
+pub const DELIVER_FINDING_ROLE: &str = "lead";
+
+/// The detector of the findings of `deliver:run` (`specs/ap/orchestrate.md` R22).
+pub const DELIVER_DETECTOR: &str = "ap-deliver-run";
+
+/// Seconds after a request in which an ended service with an unchanged record is a start still
+/// queued, not a delivery that wrote nothing (`specs/ap/orchestrate.md` R22).
+pub const DELIVER_START_GRACE_SECONDS: u64 = 300;
+
+/// The codes of a `refused` end of `ap deliver` that a later request may not meet: another
+/// attempt or the build lock held (`specs/ap/orchestrate.md` R22, `specs/ap/deliver.md` R35).
+pub const DELIVER_TRANSIENT_CODES: &[&str] = &["attempt_running", "busy", "build_busy"];
+
+/// The codes that end `ap deliver` `failed` with nothing installed (`specs/ap/deliver.md` R36, R46,
+/// R58): terminal whatever the end says.
+pub const DELIVER_FAILED_CODES: &[&str] = &[
+    "schema_install_failed",
+    "migrate_failed",
+    "roles_install_failed",
+];
+
+/// The most events one pending delivery names as coalesced.
+const DELIVER_COALESCED_MAX: usize = 100;
+
+/// The bound of one `use_check` in seconds: `RuntimeMaxSec` of a `command` check's transient unit
+/// (`specs/ap/orchestrate.md` R21).
 pub const USE_CHECK_SECONDS: u64 = 300;
 
 /// The role a `unit:used` effect claims for `record_use`: the role whose grant holds that action
@@ -409,6 +446,67 @@ pub struct DurableState {
     /// so a tick cut during a `use_check` counts it (`specs/ap/orchestrate.md` R21).
     #[serde(default)]
     pub effect_attempts: BTreeMap<String, BTreeMap<String, u8>>,
+    /// The one delivery `deliver:run` asked for and has not concluded (`specs/ap/orchestrate.md` R22).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deliver_run: Option<DeliverPending>,
+}
+
+/// The delivery a `deliver:run` rule asked the delivery service for, kept until it concludes
+/// (`specs/ap/orchestrate.md` R22): at most one at a time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliverPending {
+    /// The rule that asked.
+    pub rule: String,
+    /// The event that started it.
+    pub event: String,
+    /// The events that arrived while it was pending and were folded into it.
+    #[serde(default)]
+    pub coalesced: Vec<String>,
+    /// True when an event was folded in after the request: one more delivery follows a success.
+    #[serde(default)]
+    pub again: bool,
+    /// 1, or 2 for the second pass after a first pass that installed the engine.
+    pub pass: u8,
+    /// False while a request is owed (a retry of a transient end, asked on the next tick).
+    pub requested: bool,
+    /// When the last request was made (UTC seconds).
+    pub requested_epoch: u64,
+    /// The SHA-256 of the record `last.json` when the request was made, None without one.
+    #[serde(default)]
+    pub before: Option<String>,
+    /// Requests made again after a transient end.
+    #[serde(default)]
+    pub retries: u8,
+    /// The terminal end classified, while its finding is owed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<DeliverTerminal>,
+    /// Attempts at the finding of `terminal`.
+    #[serde(default)]
+    pub finding_tries: u8,
+}
+
+/// A terminal end of a delivery (`specs/ap/orchestrate.md` R22): the reason, the record's members
+/// that name it, and the first 16 hex digits of the record's SHA-256.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliverTerminal {
+    pub reason: String,
+    pub end: Option<String>,
+    pub code: Option<String>,
+    pub install: Option<String>,
+    pub tip: Option<String>,
+    pub digest: String,
+}
+
+/// The class of one ended delivery (`specs/ap/orchestrate.md` R22).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeliverClass {
+    /// `current` or `installed` with every check of the record clean; `engine` when the call
+    /// installed the engine alone (`target` `/usr/local/bin/ont`, `specs/ap/deliver.md` R67).
+    Success { end: String, engine: bool },
+    /// A `refused` end a later request may not meet, with its code.
+    Transient(String),
+    /// Any other end: the reason.
+    Terminal(String),
 }
 
 impl Default for DurableState {
@@ -434,6 +532,7 @@ impl Default for DurableState {
             cooldown_skipped_events: BTreeMap::new(),
             not_executed_events: BTreeMap::new(),
             effect_attempts: BTreeMap::new(),
+            deliver_run: None,
         }
     }
 }
@@ -594,6 +693,9 @@ pub struct StatusReport {
     pub rules: Vec<AutomationRule>,
     pub rule_runs: BTreeMap<String, RuleRunSummary>,
     pub outbox_recent: Vec<OutboxEntry>,
+    /// The delivery `deliver:run` asked for and has not concluded (`specs/ap/orchestrate.md` R22).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deliver_run: Option<DeliverPending>,
 }
 
 /// Canonical JSON serialization with recursively sorted object keys for stable digests.
@@ -1505,7 +1607,16 @@ impl Orchestrator {
             return Err(OrchestrateError::new(
                 "invalid_effect",
                 "effect_action",
-                "effect_action must be one of: notify:local, unit:used",
+                "effect_action must be one of: notify:local, unit:used, deliver:run",
+            ));
+        }
+        if rule.effect_action == DELIVER_RUN
+            && !DELIVER_RUN_EVENT_KINDS.contains(&rule.event_kind.as_str())
+        {
+            return Err(OrchestrateError::new(
+                "invalid_input",
+                "event_kind",
+                "a deliver:run rule watches unit_merged",
             ));
         }
         if rule.effect_action == UNIT_USED
@@ -1645,6 +1756,7 @@ impl Orchestrator {
             && !has_unprocessed
             && !has_finding_urgent_rule
             && !needs_weekly_digest
+            && state.deliver_run.is_none()
         {
             if notified_pruned {
                 self.save_state_atomic(&state)?;
@@ -1775,6 +1887,26 @@ impl Orchestrator {
             }
         }
 
+        // 2b. Follow the one delivery `deliver:run` asked for (`R22`): conclude it when the service
+        // has ended, ask again when owed. Its outbox line and its `deliver_terminal` event are
+        // staged in memory with everything else.
+        let deliver_file_max = if state.deliver_run.is_some() {
+            self.max_outbox_seq_in_file()
+        } else {
+            0
+        };
+        if poll_deliver_run(
+            sys,
+            &self.store_dir,
+            &mut state,
+            &ts,
+            epoch,
+            deliver_file_max,
+            &mut counters,
+        ) {
+            state_dirty = true;
+        }
+
         let pending_indices: Vec<usize> = state
             .inbox
             .iter()
@@ -1820,8 +1952,15 @@ impl Orchestrator {
             state_dirty = true;
         }
         let store_dir = self.store_dir.clone();
-        let mut act = |rule: &AutomationRule, event: &InboxEvent, request_id: &str| {
-            unit_used_effect(sys, &store_dir, rule, event, request_id)
+        let mut act = |state: &mut DurableState,
+                       rule: &AutomationRule,
+                       event: &InboxEvent,
+                       request_id: &str| {
+            if rule.effect_action == DELIVER_RUN {
+                deliver_run_effect(sys, state, rule, event, epoch)
+            } else {
+                unit_used_effect(sys, &store_dir, rule, event, request_id)
+            }
         };
 
         // 3. Decide in memory: drain persistent inbox events.
@@ -2060,6 +2199,7 @@ impl Orchestrator {
             rules: state.rules.values().cloned().collect(),
             rule_runs,
             outbox_recent,
+            deliver_run: state.deliver_run.clone(),
         })
     }
 
@@ -2095,7 +2235,13 @@ pub enum EffectOutcome {
 
 /// The action effect of one rule on one event, given the rule, the event and the request id
 /// `<rule>-<event_id>` (`specs/ap/orchestrate.md` R21).
-type ActionEffect<'a> = dyn FnMut(&AutomationRule, &InboxEvent, &str) -> EffectOutcome + 'a;
+type ActionEffect<'a> =
+    dyn FnMut(&mut DurableState, &AutomationRule, &InboxEvent, &str) -> EffectOutcome + 'a;
+
+/// Whether `action` is an action effect, decided by `decide_action_effect` (R21, R22).
+fn is_action_effect(action: &str) -> bool {
+    action == UNIT_USED || action == DELIVER_RUN
+}
 
 fn parse_outbox_seq_id(id: &str) -> Option<u64> {
     id.strip_prefix('n')?.parse::<u64>().ok()
@@ -2299,7 +2445,7 @@ fn evaluate_rules_for_event(
             continue;
         }
 
-        if rule.effect_action == UNIT_USED {
+        if is_action_effect(&rule.effect_action) {
             if syn_kind.is_some() {
                 continue;
             }
@@ -2592,7 +2738,12 @@ fn decide_action_effect(
     let outcome = if attempt > budget {
         EffectOutcome::Failed("attempts_exhausted".to_owned(), false)
     } else {
-        act(rule, event, &effect_request_id(&rule.name, &event.id))
+        act(
+            state,
+            rule,
+            event,
+            &effect_request_id(&rule.name, &event.id),
+        )
     };
     let record =
         |state: &mut DurableState, counters: &mut TickCounters, status: &str, reason: &str| {
@@ -2600,7 +2751,12 @@ fn decide_action_effect(
                 event_id: event.id.clone(),
                 rule: rule.name.clone(),
                 status: status.to_owned(),
-                action: rule.effect_action.clone(),
+                // The fallback runs its own action (`notify:local`), not the failed effect.
+                action: if status == "fallback_fired" {
+                    "notify:local".to_owned()
+                } else {
+                    rule.effect_action.clone()
+                },
                 at: ts.to_owned(),
                 reason: Some(reason.to_owned()),
             };
@@ -2678,7 +2834,7 @@ fn decide_action_effect(
                     ts,
                     &rule.name,
                     &event.id,
-                    format!("[fallback] unit:used {unit}: {reason}"),
+                    format!("[fallback] {} {unit}: {reason}", rule.effect_action),
                 );
                 record(state, counters, "fallback_fired", &reason);
                 counters.fallback_fired += 1;
@@ -2711,7 +2867,7 @@ fn start_action_attempts(state: &mut DurableState, pending: &[usize]) -> Vec<(St
         let event = &state.inbox[idx];
         for rule in state.rules.values() {
             if !rule.enabled
-                || rule.effect_action != UNIT_USED
+                || !is_action_effect(&rule.effect_action)
                 || rule.event_kind != event.event_kind
                 || state
                     .event_rule_done
@@ -2776,8 +2932,8 @@ pub fn effect_request_id(rule: &str, event_id: &str) -> String {
     format!("{prefix}-{}", &hex[..16])
 }
 
-/// The command of the first line of `text` of the form `use_check: <command>` (a leading `- ` or
-/// `* ` allowed), trimmed and not empty (`specs/ap/orchestrate.md` R21).
+/// The text of the first line of `text` of the form `use_check: <check>` (a leading `- ` or `* `
+/// allowed), trimmed and not empty (`specs/ap/orchestrate.md` R21); `parse_use_check` reads it.
 pub fn use_check_command(text: &str) -> Option<&str> {
     text.lines().find_map(|line| {
         let l = line.trim_start();
@@ -2803,10 +2959,167 @@ fn use_check_evidence(command: &str, stdout: &str) -> String {
     truncate_utf8(&text, USE_EVIDENCE_MAX_BYTES)
 }
 
+/// Where a `store` use check reads its value: an `ont fn` function or an `ont render` view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UseCheckSource {
+    Function(String),
+    View(String),
+}
+
+/// A typed `use_check` of a unit's page (`specs/ap/orchestrate.md` R21, Design 11.7 K6).
+#[derive(Debug, Clone, PartialEq)]
+pub enum UseCheck {
+    /// `{"kind":"store","fn"|"view":<name>,"args":{..},"pointer":"/..","equals":<json>}`: passes
+    /// iff the value at the RFC 6901 `pointer` of the answer equals `equals`.
+    Store {
+        source: UseCheckSource,
+        args: Value,
+        pointer: String,
+        equals: Value,
+    },
+    /// `{"kind":"command","argv":["/abs/bin", ..]}`: run without a shell in a transient systemd
+    /// unit with a read-only file system; passes iff it exits 0.
+    Command { argv: Vec<String> },
+}
+
+/// The programs a `command` use check may not name as a word that starts it or that is followed
+/// by a `-c` flag: a shell, or a wrapper that hands its words to one.
+const USE_CHECK_SHELLS: &[&str] = &[
+    "sh", "bash", "dash", "zsh", "ksh", "mksh", "ash", "fish", "csh", "tcsh", "busybox", "env",
+];
+
+/// The most words of a `command` use check's `argv`.
+const USE_CHECK_ARGV_MAX: usize = 64;
+
+/// Whether `name` can name a function or a view to `ont`: 1 to 128 ASCII letters, digits, `_`,
+/// `-`, `.` and `:`, not starting with `-` (never read as a flag).
+fn use_check_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+}
+
+/// Parses the text of a `use_check:` line (`specs/ap/orchestrate.md` R21, Design 11.7 K6): a JSON
+/// object of exactly one of the two kinds `store` and `command`, with no other member. A `store`
+/// check names exactly one of `fn` and `view`, an optional object `args`, a `pointer` that is
+/// empty or starts with `/`, and `equals` (any JSON value, null included). A `command` check's
+/// `argv` is 1 to 64 strings without a NUL byte whose first is an absolute path, and no word of
+/// it is a shell (`sh`, `bash`, ..., `env`, `busybox`) that starts it or is followed by a flag
+/// holding `c` (`-c`, `-lc`). Any other text is refused with the reason.
+pub fn parse_use_check(text: &str) -> Result<UseCheck, String> {
+    let v: Value = serde_json::from_str(text).map_err(|_| "not_json".to_owned())?;
+    let o = v.as_object().ok_or_else(|| "not_object".to_owned())?;
+    let allowed: &[&str] = match o.get("kind").and_then(Value::as_str) {
+        Some("store") => &["kind", "fn", "view", "args", "pointer", "equals"],
+        Some("command") => &["kind", "argv"],
+        _ => return Err("kind".to_owned()),
+    };
+    if let Some(k) = o.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(format!("unknown_member_{k}"));
+    }
+    if o["kind"] == "command" {
+        let words = o
+            .get("argv")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "argv".to_owned())?;
+        if words.is_empty() || words.len() > USE_CHECK_ARGV_MAX {
+            return Err("argv".to_owned());
+        }
+        let argv = words
+            .iter()
+            .map(|w| {
+                w.as_str()
+                    .filter(|w| !w.contains('\0'))
+                    .map(str::to_owned)
+                    .ok_or_else(|| "argv".to_owned())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if !argv[0].starts_with('/') || argv[0].ends_with('/') {
+            return Err("argv_not_absolute".to_owned());
+        }
+        let base = |w: &str| w.rsplit('/').next().unwrap_or(w).to_owned();
+        for (i, w) in argv.iter().enumerate() {
+            if !USE_CHECK_SHELLS.contains(&base(w).as_str()) {
+                continue;
+            }
+            let shell_flag = argv
+                .get(i + 1)
+                .is_some_and(|n| n.starts_with('-') && !n.starts_with("--") && n.contains('c'));
+            if i == 0 || shell_flag {
+                return Err("argv_shell".to_owned());
+            }
+        }
+        return Ok(UseCheck::Command { argv });
+    }
+    let name = |key: &str| -> Result<Option<String>, String> {
+        match o.get(key) {
+            None => Ok(None),
+            Some(Value::String(n)) if use_check_name_ok(n) => Ok(Some(n.clone())),
+            Some(_) => Err(key.to_owned()),
+        }
+    };
+    let source = match (name("fn")?, name("view")?) {
+        (Some(f), None) => UseCheckSource::Function(f),
+        (None, Some(v)) => UseCheckSource::View(v),
+        _ => return Err("fn_or_view".to_owned()),
+    };
+    let args = match o.get("args") {
+        None => json!({}),
+        Some(a @ Value::Object(_)) => a.clone(),
+        Some(_) => return Err("args".to_owned()),
+    };
+    let pointer = match o.get("pointer").and_then(Value::as_str) {
+        Some(p) if p.is_empty() || p.starts_with('/') => p.to_owned(),
+        _ => return Err("pointer".to_owned()),
+    };
+    let equals = o
+        .get("equals")
+        .cloned()
+        .ok_or_else(|| "equals".to_owned())?;
+    Ok(UseCheck::Store {
+        source,
+        args,
+        pointer,
+        equals,
+    })
+}
+
+/// The words `systemd-run` is called with for a `command` use check's `argv`: a transient unit
+/// outside the stage sandbox that waits, pipes its output, is collected, and keeps the file system
+/// read-only (`ProtectSystem=strict`, `ReadOnlyPaths=/`, a private `/tmp`, no new privileges),
+/// bound to `USE_CHECK_SECONDS` (`specs/ap/orchestrate.md` R21). No shell reads `argv`.
+pub fn use_check_unit_args(argv: &[String]) -> Vec<String> {
+    let runtime = format!("RuntimeMaxSec={USE_CHECK_SECONDS}");
+    let mut words = args(&[
+        "--wait",
+        "--pipe",
+        "--collect",
+        "--quiet",
+        "-p",
+        "ProtectSystem=strict",
+        "-p",
+        "ReadOnlyPaths=/",
+        "-p",
+        "PrivateTmp=yes",
+        "-p",
+        "NoNewPrivileges=yes",
+        "-p",
+        &runtime,
+        "--",
+    ]);
+    words.extend(argv.iter().cloned());
+    words
+}
+
 /// The `unit:used` effect of `rule` on `event` (`specs/ap/orchestrate.md` R21): reads the unit of
 /// the event's `unit`, skips a unit already used, not merged or done, or whose use names nothing,
-/// runs its `use_check` in the sandbox or matches the event's closed `run` of that unit, skips a
-/// free-text use, and applies `record_use` with request id `request_id` as role `lead`.
+/// runs its typed `use_check` (a store read matched at a JSON pointer, or a command in a transient
+/// read-only systemd unit) or matches the event's closed `run` of that unit whose state is `ok`,
+/// skips a free-text use, refuses a malformed `use_check` (`invalid_use_check`) without running it,
+/// and applies `record_use` with request id `request_id` as role `lead`.
 fn unit_used_effect(
     sys: &mut impl System,
     store_dir: &Path,
@@ -2842,24 +3155,44 @@ fn unit_used_effect(
         return skipped("use_not_named");
     }
     let notes = fields["notes"].as_str().unwrap_or_default();
-    let evidence = if let Some(command) =
-        use_check_command(use_text).or_else(|| use_check_command(notes))
-    {
-        match run_use_check(sys, command) {
-            Ok(stdout) => use_check_evidence(command, &stdout),
-            Err(reason) => return EffectOutcome::Failed(reason, false),
-        }
-    } else if let Some(run) = nonempty("run") {
-        match store_get_fields(sys, store_dir, "run", &run) {
-            Ok(Some(r)) if r["unit"]["native_key"] == unit.as_str() && r["status"] == "closed" => {
-                format!("run: {run}")
+    let evidence =
+        if let Some(text) = use_check_command(use_text).or_else(|| use_check_command(notes)) {
+            let Ok(check) = parse_use_check(text) else {
+                return EffectOutcome::Failed("invalid_use_check".to_owned(), false);
+            };
+            match check {
+                UseCheck::Command { argv } => match run_use_check_unit(sys, &argv) {
+                    Ok(stdout) => use_check_evidence(text, &stdout),
+                    Err(reason) => return EffectOutcome::Failed(reason, false),
+                },
+                UseCheck::Store {
+                    source,
+                    args,
+                    pointer,
+                    equals,
+                } => match run_use_check_store(sys, store_dir, &source, &args, &pointer, &equals) {
+                    Ok(()) => truncate_utf8(
+                        &format!("use_check: {text}; matched"),
+                        USE_EVIDENCE_MAX_BYTES,
+                    ),
+                    Err(failed) => return failed,
+                },
             }
-            Ok(_) => return skipped("run_not_matching"),
-            Err(failed) => return failed,
-        }
-    } else {
-        return skipped("free_text_use");
-    };
+        } else if let Some(run) = nonempty("run") {
+            match store_get_fields(sys, store_dir, "run", &run) {
+                Ok(Some(r))
+                    if r["unit"]["native_key"] == unit.as_str()
+                        && r["status"] == "closed"
+                        && r["state"] == "ok" =>
+                {
+                    format!("run: {run}")
+                }
+                Ok(_) => return skipped("run_not_matching"),
+                Err(failed) => return failed,
+            }
+        } else {
+            return skipped("free_text_use");
+        };
     let actor = crate::store::Actor {
         agent: "ap-orchestrate",
         session: &rule.name,
@@ -2883,6 +3216,592 @@ fn unit_used_effect(
         },
         Err(failed) => failed,
     }
+}
+
+/// The class of one ended delivery by the record `ap deliver` printed and kept
+/// (`specs/ap/orchestrate.md` R22, `specs/ap/deliver.md` R35, R36, R51, R57, R58, R76) and the
+/// service's exit status, when known. Success is `current` or `installed` alone, and only when the
+/// unit files have no row `failed` and the code is not `units_failed`, `etc` is null or `same` or
+/// `installed`, `merges` is null or has `failed` 0, and the exit, when known, is 0. A `refused` end
+/// with the code `attempt_running`, `busy` or `build_busy` is transient. Everything else is
+/// terminal: `failed`, `failed_restored`, `not_started`, `unrecorded`, every other refusal, the
+/// codes `schema_install_failed`, `migrate_failed` and `roles_install_failed`, and a record that
+/// is not JSON or names no known end. A terminal reason is `<end>` or `<end>:<code>`, for a
+/// failed check of a success `<end>:units_failed`, `<end>:etc_<result>`, `<end>:merges_failed`
+/// or `<end>:exit_<n>`, and `record_unreadable` or `exit_<n>` for a record that cannot be read.
+pub fn classify_deliver(exit: Option<i32>, record: &[u8]) -> DeliverClass {
+    let unreadable = || {
+        DeliverClass::Terminal(match exit {
+            Some(n) if n != 0 => format!("exit_{n}"),
+            _ => "record_unreadable".to_owned(),
+        })
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(record) else {
+        return unreadable();
+    };
+    let Some(end) = v["end"].as_str() else {
+        return unreadable();
+    };
+    let code = v["code"].as_str();
+    let with_code = |e: &str| match code {
+        Some(c) => format!("{e}:{c}"),
+        None => e.to_owned(),
+    };
+    if code.is_some_and(|c| DELIVER_FAILED_CODES.contains(&c)) {
+        return DeliverClass::Terminal(with_code(end));
+    }
+    match end {
+        "current" | "installed" => {
+            let failed_row = v["units"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|r| r["result"] == "failed"));
+            if failed_row || code == Some("units_failed") {
+                return DeliverClass::Terminal(format!("{end}:units_failed"));
+            }
+            if !v["etc"].is_null() {
+                let result = v["etc"]["result"].as_str();
+                if !matches!(result, Some("same" | "installed")) {
+                    let result = result.unwrap_or("unreadable");
+                    return DeliverClass::Terminal(format!("{end}:etc_{result}"));
+                }
+            }
+            if !v["merges"].is_null() && v["merges"]["failed"].as_u64() != Some(0) {
+                return DeliverClass::Terminal(format!("{end}:merges_failed"));
+            }
+            if let Some(n) = exit
+                && n != 0
+            {
+                return DeliverClass::Terminal(format!("{end}:exit_{n}"));
+            }
+            DeliverClass::Success {
+                end: end.to_owned(),
+                engine: end == "installed" && v["target"] == "/usr/local/bin/ont",
+            }
+        }
+        "refused" => match code {
+            Some(c) if DELIVER_TRANSIENT_CODES.contains(&c) => {
+                DeliverClass::Transient(c.to_owned())
+            }
+            _ => DeliverClass::Terminal(with_code(end)),
+        },
+        "failed" | "failed_restored" | "not_started" | "unrecorded" => {
+            DeliverClass::Terminal(with_code(end))
+        }
+        _ => unreadable(),
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Asks the door for `deliver_run` as the rule engine (`specs/ap/door.md` R14) after reading the
+/// record as it stands: the record's digest before the request, and whether the service was
+/// already running (its run may predate the merge, so one more delivery follows it).
+fn deliver_request(
+    sys: &mut impl System,
+) -> Result<(Option<String>, bool), crate::door::DeliverError> {
+    let st = crate::door::deliver_state(sys).map_err(crate::door::DeliverError::Failed)?;
+    crate::door::deliver_run(sys, &crate::door::Caller::RULE_ENGINE)?;
+    Ok((st.record.as_deref().map(sha256_hex), st.running))
+}
+
+/// The `deliver:run` effect of `rule` on a `unit_merged` event (`specs/ap/orchestrate.md` R22):
+/// with a delivery pending, the event is folded into it (`coalesced`); else the door is asked to
+/// start the delivery service, which this tick does not wait for (`requested`).
+fn deliver_run_effect(
+    sys: &mut impl System,
+    state: &mut DurableState,
+    rule: &AutomationRule,
+    event: &InboxEvent,
+    epoch: u64,
+) -> EffectOutcome {
+    if let Some(p) = state.deliver_run.as_mut() {
+        if p.event != event.id
+            && !p.coalesced.contains(&event.id)
+            && p.coalesced.len() < DELIVER_COALESCED_MAX
+        {
+            p.coalesced.push(event.id.clone());
+        }
+        // A delivery already asked for may have fetched its tip before this merge.
+        p.again |= p.requested || p.terminal.is_some();
+        return EffectOutcome::Applied("coalesced".to_owned());
+    }
+    match deliver_request(sys) {
+        Ok((before, running)) => {
+            state.deliver_run = Some(DeliverPending {
+                rule: rule.name.clone(),
+                event: event.id.clone(),
+                coalesced: Vec::new(),
+                again: running,
+                pass: 1,
+                requested: true,
+                requested_epoch: epoch,
+                before,
+                retries: 0,
+                terminal: None,
+                finding_tries: 0,
+            });
+            EffectOutcome::Applied("requested".to_owned())
+        }
+        Err(crate::door::DeliverError::Refused(code, field)) => {
+            EffectOutcome::Failed(format!("door_{code}_{field}"), false)
+        }
+        Err(crate::door::DeliverError::Failed(reason)) => EffectOutcome::Failed(reason, true),
+    }
+}
+
+/// One line of `rule_runs` and of the tick's executions for the pending delivery.
+fn deliver_record(
+    state: &mut DurableState,
+    counters: &mut TickCounters,
+    event: &str,
+    rule: &str,
+    status: &str,
+    reason: &str,
+    ts: &str,
+) {
+    let exec = RuleExecution {
+        event_id: event.to_owned(),
+        rule: rule.to_owned(),
+        status: status.to_owned(),
+        action: if status == "fallback_fired" {
+            "notify:local".to_owned()
+        } else {
+            DELIVER_RUN.to_owned()
+        },
+        at: ts.to_owned(),
+        reason: Some(reason.to_owned()),
+    };
+    push_rule_run(state, exec.clone());
+    counters.executions.push(exec);
+}
+
+/// The longest a delivery may stay pending while the service's state cannot be read.
+const DELIVER_WAIT_MAX_SECONDS: u64 = 7_200;
+
+/// Follows the one pending delivery of `deliver:run` (`specs/ap/orchestrate.md` R22); true when the
+/// state changed. While the service runs, or its start may still be queued, nothing changes. An
+/// ended delivery is classified by `classify_deliver`: a success that installed the engine alone
+/// asks for the second pass at once; another success concludes (`delivered`); a transient end is
+/// asked again on the next tick, at most `max_retries` times, then left to `ap-deliver.timer`; a
+/// terminal end opens (or sees again, or reopens) its finding, emits `deliver_terminal` into the
+/// inbox and records `effect_failed` with the `notify:local` fallback. A concluded delivery into
+/// which a later event was folded is followed by a new one.
+fn poll_deliver_run(
+    sys: &mut impl System,
+    store_dir: &Path,
+    state: &mut DurableState,
+    ts: &str,
+    epoch: u64,
+    file_max_outbox_seq: u64,
+    counters: &mut TickCounters,
+) -> bool {
+    let Some(mut p) = state.deliver_run.clone() else {
+        return false;
+    };
+    let Some(rule) = state
+        .rules
+        .get(&p.rule)
+        .filter(|r| r.effect_action == DELIVER_RUN)
+        .cloned()
+    else {
+        state.deliver_run = None;
+        return true;
+    };
+    let mut request_now = false;
+    if p.terminal.is_none() {
+        if !p.requested {
+            request_now = true;
+        } else {
+            let read = match crate::door::deliver_state(sys) {
+                Ok(st) => Some(st),
+                Err(reason) => {
+                    if epoch < p.requested_epoch.saturating_add(DELIVER_WAIT_MAX_SECONDS) {
+                        return false;
+                    }
+                    p.terminal = Some(deliver_terminal_of(
+                        &p,
+                        format!("state_unreadable:{reason}"),
+                        None,
+                    ));
+                    None
+                }
+            };
+            if let Some(st) = read {
+                if st.running {
+                    return false;
+                }
+                let fresh = st.record.as_deref().map(sha256_hex) != p.before;
+                let class = if !fresh {
+                    if epoch
+                        < p.requested_epoch
+                            .saturating_add(DELIVER_START_GRACE_SECONDS)
+                    {
+                        return false;
+                    }
+                    DeliverClass::Terminal(match st.exit {
+                        Some(n) if n != 0 => format!("no_record:exit_{n}"),
+                        _ => "no_record".to_owned(),
+                    })
+                } else {
+                    classify_deliver(st.exit, st.record.as_deref().unwrap_or_default())
+                };
+                match class {
+                    DeliverClass::Success { end, engine } => {
+                        let reason = if engine { "installed_engine" } else { &end };
+                        deliver_record(
+                            state,
+                            counters,
+                            &p.event,
+                            &rule.name,
+                            "delivered",
+                            reason,
+                            ts,
+                        );
+                        if engine && p.pass == 1 && rule.enabled {
+                            p.pass = 2;
+                            p.retries = 0;
+                            p.requested = false;
+                            request_now = true;
+                        } else {
+                            return deliver_conclude(sys, state, &rule, p, epoch, ts, counters);
+                        }
+                    }
+                    DeliverClass::Transient(code) => {
+                        if rule.enabled && p.retries < rule.effective_max_retries() {
+                            p.retries = p.retries.saturating_add(1);
+                            p.requested = false;
+                            deliver_record(
+                                state,
+                                counters,
+                                &p.event,
+                                &rule.name,
+                                "deliver_retry",
+                                &code,
+                                ts,
+                            );
+                            state.deliver_run = Some(p);
+                            return true;
+                        }
+                        let reason = format!("left_to_timer:{code}");
+                        deliver_record(
+                            state, counters, &p.event, &rule.name, "skipped", &reason, ts,
+                        );
+                        return deliver_conclude(sys, state, &rule, p, epoch, ts, counters);
+                    }
+                    DeliverClass::Terminal(reason) => {
+                        // A record left unchanged is an earlier delivery's: none of its members.
+                        let record = st.record.as_deref().filter(|_| fresh);
+                        p.terminal = Some(deliver_terminal_of(&p, reason, record));
+                    }
+                }
+            }
+        }
+    }
+    if request_now {
+        if !rule.enabled {
+            deliver_record(
+                state,
+                counters,
+                &p.event,
+                &rule.name,
+                "skipped",
+                "rule_disabled",
+                ts,
+            );
+            state.deliver_run = None;
+            return true;
+        }
+        match deliver_request(sys) {
+            Ok((before, running)) => {
+                p.requested = true;
+                p.requested_epoch = epoch;
+                p.before = before;
+                p.again |= running;
+                let reason = if p.pass == 2 && p.retries == 0 {
+                    "second_pass".to_owned()
+                } else {
+                    format!("retry_{}", p.retries)
+                };
+                deliver_record(
+                    state,
+                    counters,
+                    &p.event,
+                    &rule.name,
+                    "deliver_requested",
+                    &reason,
+                    ts,
+                );
+                state.deliver_run = Some(p);
+                return true;
+            }
+            Err(crate::door::DeliverError::Failed(_))
+                if p.retries < rule.effective_max_retries() =>
+            {
+                p.retries = p.retries.saturating_add(1);
+                state.deliver_run = Some(p);
+                return true;
+            }
+            Err(e) => {
+                let reason = match e {
+                    crate::door::DeliverError::Refused(code, field) => {
+                        format!("door_{code}_{field}")
+                    }
+                    crate::door::DeliverError::Failed(reason) => format!("request_failed:{reason}"),
+                };
+                p.terminal = Some(deliver_terminal_of(&p, reason, None));
+            }
+        }
+    }
+    let Some(term) = p.terminal.clone() else {
+        state.deliver_run = Some(p);
+        return true;
+    };
+    let finding = match deliver_finding(sys, store_dir, &rule, &term) {
+        Ok(key) => Ok(key),
+        Err(EffectOutcome::Failed(_, true)) if p.finding_tries < rule.effective_max_retries() => {
+            p.finding_tries = p.finding_tries.saturating_add(1);
+            state.deliver_run = Some(p);
+            return true;
+        }
+        Err(EffectOutcome::Failed(code, _)) => Err(code),
+        Err(_) => Err("finding_not_opened".to_owned()),
+    };
+    let key = finding.as_ref().ok().cloned();
+    let id = format!("deliver-terminal:{}", term.digest);
+    if !state.inbox.iter().any(|e| e.id == id) {
+        state.inbox.push(InboxEvent {
+            id,
+            event_kind: DELIVER_TERMINAL.to_owned(),
+            session: None,
+            signal_kind: None,
+            payload: json!({
+                "rule": rule.name,
+                "event": p.event,
+                "coalesced": p.coalesced,
+                "pass": p.pass,
+                "reason": term.reason,
+                "end": term.end,
+                "code": term.code,
+                "install": term.install,
+                "tip": term.tip,
+                "finding": key,
+            }),
+            emitted_at: ts.to_owned(),
+            emitted_epoch: epoch,
+            processed: false,
+        });
+    }
+    let reason = match &finding {
+        Ok(_) => term.reason.clone(),
+        Err(code) => format!("{}; finding_failed:{code}", term.reason),
+    };
+    deliver_record(
+        state,
+        counters,
+        &p.event,
+        &rule.name,
+        "effect_failed",
+        &reason,
+        ts,
+    );
+    if rule.fallback_action.as_deref() == Some("notify:local")
+        && state.outbox_pending.len() < OUTBOX_PENDING_LIMIT
+    {
+        let subject = state
+            .inbox
+            .iter()
+            .find(|e| e.id == p.event)
+            .and_then(|e| e.payload.get("unit").and_then(Value::as_str))
+            .map_or_else(|| p.event.clone(), str::to_owned);
+        stage_outbox_entry(
+            state,
+            file_max_outbox_seq,
+            ts,
+            &rule.name,
+            &p.event,
+            format!("[fallback] {DELIVER_RUN} {subject}: {}", term.reason),
+        );
+        deliver_record(
+            state,
+            counters,
+            &p.event,
+            &rule.name,
+            "fallback_fired",
+            &term.reason,
+            ts,
+        );
+        counters.fallback_fired += 1;
+    }
+    deliver_conclude(sys, state, &rule, p, epoch, ts, counters)
+}
+
+/// The terminal end of `p` for `reason`, with the record's members when there is one.
+fn deliver_terminal_of(
+    p: &DeliverPending,
+    reason: String,
+    record: Option<&[u8]>,
+) -> DeliverTerminal {
+    let v: Value = record
+        .and_then(|b| serde_json::from_slice(b).ok())
+        .unwrap_or(Value::Null);
+    let text = |k: &str| v[k].as_str().map(str::to_owned);
+    let digest = match record {
+        Some(b) => sha256_hex(b),
+        None => sha256_hex(format!("{}:{}:{reason}", p.event, p.requested_epoch).as_bytes()),
+    };
+    DeliverTerminal {
+        end: text("end"),
+        code: text("code"),
+        install: text("install"),
+        tip: text("tip"),
+        digest: digest[..16].to_owned(),
+        reason,
+    }
+}
+
+/// Concludes the pending delivery `p`: a later event folded into it starts a new one (asked at
+/// once) while the rule is enabled, else nothing is pending.
+fn deliver_conclude(
+    sys: &mut impl System,
+    state: &mut DurableState,
+    rule: &AutomationRule,
+    p: DeliverPending,
+    epoch: u64,
+    ts: &str,
+    counters: &mut TickCounters,
+) -> bool {
+    state.deliver_run = None;
+    if !(p.again && rule.enabled) {
+        return true;
+    }
+    let event = p.coalesced.last().cloned().unwrap_or(p.event);
+    let next = DeliverPending {
+        rule: rule.name.clone(),
+        event: event.clone(),
+        coalesced: Vec::new(),
+        again: false,
+        pass: 1,
+        requested: false,
+        requested_epoch: epoch,
+        before: None,
+        retries: 0,
+        terminal: None,
+        finding_tries: 0,
+    };
+    match deliver_request(sys) {
+        Ok((before, running)) => {
+            state.deliver_run = Some(DeliverPending {
+                requested: true,
+                before,
+                again: running,
+                ..next
+            });
+            deliver_record(
+                state,
+                counters,
+                &event,
+                &rule.name,
+                "deliver_requested",
+                "again",
+                ts,
+            );
+        }
+        // Asked again on the next tick, within the rule's retries.
+        Err(_) => state.deliver_run = Some(next),
+    }
+    true
+}
+
+/// The finding of a terminal delivery (`specs/ap/orchestrate.md` R22): one per reason, key
+/// `deliver-run-<reason>` (lower-case letters, digits and `-`), opened by `open_finding` (kind
+/// `incident`, severity `act`, detector `ap-deliver-run`) as agent `ap-orchestrate` claiming role
+/// `lead`; a key in use is seen again (`see_finding_again`), and one no longer live reopened
+/// (`reopen_finding`). Each request id is made of the rule, the verb, the key and the record's digest.
+fn deliver_finding(
+    sys: &mut impl System,
+    store_dir: &Path,
+    rule: &AutomationRule,
+    term: &DeliverTerminal,
+) -> Result<String, EffectOutcome> {
+    let mut key: String = format!("deliver-run-{}", term.reason)
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    key.truncate(100);
+    let none = || "null".to_owned();
+    let summary = truncate_utf8(
+        &format!(
+            "ap deliver ended {} after a merge (rule {})",
+            term.reason, rule.name
+        ),
+        600,
+    );
+    let evidence = truncate_utf8(
+        &format!(
+            "end {}, code {}, install {}, tip {}, record {}",
+            term.end.clone().unwrap_or_else(none),
+            term.code.clone().unwrap_or_else(none),
+            term.install.clone().unwrap_or_else(none),
+            term.tip.clone().unwrap_or_else(none),
+            term.digest
+        ),
+        2_000,
+    );
+    let actor = crate::store::Actor {
+        agent: "ap-orchestrate",
+        session: &rule.name,
+        role: DELIVER_FINDING_ROLE,
+    };
+    let finding = crate::host::id("finding", &key);
+    let mut apply = |verb: &str, action: &str, parameters: Value| {
+        let rid = effect_request_id(&rule.name, &format!("{verb}:{key}:{}", term.digest));
+        let body = crate::store::body(&actor, action, rid, parameters);
+        let v = store_effect_call(
+            sys,
+            store_dir,
+            &["action", "apply", "--client", "ap"],
+            &body,
+        )?;
+        match v["result"]["outcome"].as_str() {
+            Some("applied" | "already_applied") => Ok(()),
+            _ => Err(EffectOutcome::Failed(
+                "store_answer_unreadable".to_owned(),
+                true,
+            )),
+        }
+    };
+    let opened = apply(
+        "open",
+        "open_finding",
+        json!({"finding": finding, "kind": "incident", "detector": DELIVER_DETECTOR,
+            "summary": summary, "evidence": evidence, "severity": "act"}),
+    );
+    match opened {
+        Err(EffectOutcome::Failed(code, false)) if code == "revision_conflict" => {}
+        other => return other.map(|()| key.clone()),
+    }
+    match apply(
+        "see",
+        "see_finding_again",
+        json!({"finding": finding, "evidence": evidence, "severity": "act"}),
+    ) {
+        Err(EffectOutcome::Failed(_, false)) => {}
+        other => return other.map(|()| key.clone()),
+    }
+    apply(
+        "reopen",
+        "reopen_finding",
+        json!({"finding": finding, "evidence": evidence}),
+    )
+    .map(|()| key.clone())
 }
 
 /// One `ont` call of an action effect with `--sql-store` (R12): `store_busy` asked again up to five
@@ -2969,66 +3888,118 @@ fn store_get_fields(
     ))
 }
 
-/// Runs one `use_check` command (`specs/ap/orchestrate.md` R21) in the allow-list view of an
-/// acceptance check (`specs/ap/run-limits.md` R12: no network, the root read-only) whose working
-/// directory is an empty scratch directory bound read-only too, under `timeout 300`; its standard
-/// output when it exits 0, else the reason.
-fn run_use_check(sys: &mut impl System, command: &str) -> Result<String, String> {
-    use std::os::unix::fs::DirBuilderExt;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let scratch = std::env::temp_dir().join(format!("ap-use-check-{}-{nanos}", std::process::id()));
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&scratch)
-        .map_err(|_| "sandbox_unavailable".to_owned())?;
-    let dir = scratch.to_string_lossy().into_owned();
-    let ran = run_use_check_in(sys, &dir, command);
-    let _ = fs::remove_dir(&scratch);
-    ran
-}
-
-fn run_use_check_in(sys: &mut impl System, dir: &str, command: &str) -> Result<String, String> {
-    let mut words =
-        crate::run::check_view(&*sys, dir).ok_or_else(|| "sandbox_unavailable".to_owned())?;
-    if let Some(at) = words
-        .windows(3)
-        .position(|w| w[0] == "--bind" && w[1] == dir && w[2] == dir)
-    {
-        words[at] = "--ro-bind".to_owned();
-    }
-    let seconds = USE_CHECK_SECONDS.to_string();
-    words.extend(args(&[
-        "/usr/bin/env",
-        "-i",
-        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-        "HOME=/tmp",
-        "LC_ALL=C.UTF-8",
-        "timeout",
-        "-k",
-        "10",
-        &seconds,
-        "bash",
-        "-c",
-        command,
-    ]));
-    let (program, rest) = words
-        .split_first()
-        .ok_or_else(|| "sandbox_unavailable".to_owned())?;
-    let within = (USE_CHECK_SECONDS + 20) * 1_000;
-    match sys.call(program, rest, &Value::Null, within) {
+/// Runs one `command` use check (`specs/ap/orchestrate.md` R21, Design 11.7 K6) on the host,
+/// outside the stage sandbox, as a transient systemd unit (`use_check_unit_args`): `argv` is
+/// executed directly, never through a shell. Its standard output when it exits 0, else the reason:
+/// `use_check_exit_<n>`, `use_check_killed`, `use_check_timeout` (the call's bound passed) or
+/// `transient_unit_failed` (`systemd-run` could not be called).
+fn run_use_check_unit(sys: &mut impl System, argv: &[String]) -> Result<String, String> {
+    let words = use_check_unit_args(argv);
+    let within = (USE_CHECK_SECONDS + 30) * 1_000;
+    match sys.call("systemd-run", &words, &Value::Null, within) {
         Ok(r) if r.success && r.exit == Some(0) => {
             Ok(String::from_utf8_lossy(&r.stdout).into_owned())
         }
         Ok(r) => Err(match r.exit {
-            Some(124 | 137) => "use_check_timeout".to_owned(),
             Some(n) => format!("use_check_exit_{n}"),
             None => "use_check_killed".to_owned(),
         }),
-        Err(f) if f.code == "timeout" => Err("use_check_timeout".to_owned()),
-        Err(_) => Err("sandbox_failed".to_owned()),
+        Err(f) if is_call_timeout(&f) => Err("use_check_timeout".to_owned()),
+        Err(_) => Err("transient_unit_failed".to_owned()),
+    }
+}
+
+/// Whether a failed call is the bound of `Host::call` passing: `process_failed` with the cause
+/// `timeout` (or a fake's code `timeout`).
+fn is_call_timeout(f: &crate::host::Failure) -> bool {
+    f.code == "timeout" || (f.code == "process_failed" && f.detail["cause"] == "timeout")
+}
+
+/// Runs one `store` use check (`specs/ap/orchestrate.md` R21, Design 11.7 K6): `ont fn <name>`
+/// with `{"parameters": args}` (the value read is the function's `answer`) or `ont render` with
+/// `{"view", "args"}` (the value read is the whole answer, a truncated rendering refused), each
+/// with `--sql-store` and `ONT_ROLE` unchanged, `store_busy` asked again up to five times; then the
+/// value at the RFC 6901 `pointer` must equal `equals`. A refusal of the store is a final failure
+/// named by its code, an unreadable answer or a failed call one a later tick may try again; an
+/// absent pointer is `use_check_pointer_absent`, another value `use_check_mismatch`.
+fn run_use_check_store(
+    sys: &mut impl System,
+    store_dir: &Path,
+    source: &UseCheckSource,
+    check_args: &Value,
+    pointer: &str,
+    equals: &Value,
+) -> Result<(), EffectOutcome> {
+    let store_str = store_dir.to_string_lossy();
+    let (mut cmd_args, body) = match source {
+        UseCheckSource::Function(name) => {
+            (args(&["fn", name]), json!({ "parameters": check_args }))
+        }
+        UseCheckSource::View(name) => (
+            args(&["render"]),
+            json!({ "view": name, "args": check_args }),
+        ),
+    };
+    cmd_args.extend(args(&["--sql-store", store_str.as_ref()]));
+    let again = |code: &str| EffectOutcome::Failed(code.to_owned(), true);
+    let within = (USE_CHECK_SECONDS + 30) * 1_000;
+    let mut tries = 0usize;
+    let v = loop {
+        let reply = sys.call("ont", &cmd_args, &body, within).map_err(|f| {
+            again(if is_call_timeout(&f) {
+                "use_check_timeout"
+            } else {
+                f.code
+            })
+        })?;
+        let v: Value =
+            serde_json::from_slice(&reply.bytes).map_err(|_| again("store_answer_unreadable"))?;
+        if v["code"] == "store_busy" {
+            if tries < 5 {
+                tries += 1;
+                sys.pause(Duration::from_millis(200));
+                continue;
+            }
+            return Err(again("store_busy"));
+        }
+        if v["status"] == "refused"
+            && let Some(code) = v["code"].as_str()
+        {
+            return Err(EffectOutcome::Failed(code.to_owned(), false));
+        }
+        if !reply.success {
+            return Err(again("store_answer_unreadable"));
+        }
+        break v;
+    };
+    let value = match source {
+        UseCheckSource::Function(name) => match v.get("answer") {
+            Some(answer) if v["function"] == name.as_str() => answer.clone(),
+            _ => return Err(again("store_answer_unreadable")),
+        },
+        UseCheckSource::View(_) => {
+            if v["status"] != "ok" {
+                return Err(again("store_answer_unreadable"));
+            }
+            if v["truncated"] == true {
+                return Err(EffectOutcome::Failed(
+                    "use_check_view_truncated".to_owned(),
+                    false,
+                ));
+            }
+            v
+        }
+    };
+    match value.pointer(pointer) {
+        None => Err(EffectOutcome::Failed(
+            "use_check_pointer_absent".to_owned(),
+            false,
+        )),
+        Some(found) if found == equals => Ok(()),
+        Some(_) => Err(EffectOutcome::Failed(
+            "use_check_mismatch".to_owned(),
+            false,
+        )),
     }
 }
 
@@ -4049,7 +5020,7 @@ mod tests {
             1_796_000_000,
             0,
             &mut counters,
-            &mut |_: &AutomationRule, _: &InboxEvent, _: &str| {
+            &mut |_: &mut DurableState, _: &AutomationRule, _: &InboxEvent, _: &str| {
                 EffectOutcome::Skipped("not_called".to_owned())
             },
         );

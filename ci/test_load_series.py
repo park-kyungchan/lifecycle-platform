@@ -96,6 +96,31 @@ class TestAppend(Base):
                         "anon_bytes": 3000000000,
                         "file_bytes": 1200000000,
                         "high_events": 7,
+                        "kernel_bytes": 94967296,
+                    },
+                }
+            ],
+        )
+
+    def test_reads_agents_slice_memory_without_kernel_key(self) -> None:
+        cg = self.tmp / "agents-no-kernel.slice"
+        cg.mkdir()
+        (cg / "memory.current").write_text("4294967296\n", encoding="utf-8")
+        (cg / "memory.stat").write_text("anon 3000000000\nfile 1200000000\n", encoding="utf-8")
+        (cg / "memory.events").write_text("low 0\nhigh 7\nmax 0\noom 0\n", encoding="utf-8")
+        self.assertEqual(self.run_main(slice_cgroup=cg), 0)
+        self.assertEqual(
+            self.lines(),
+            [
+                {
+                    "at": "2026-12-14T12:00:00Z",
+                    "load1": 0.73,
+                    "cpus": 2,
+                    "agents_slice": {
+                        "current_bytes": 4294967296,
+                        "anon_bytes": 3000000000,
+                        "file_bytes": 1200000000,
+                        "high_events": 7,
                     },
                 }
             ],
@@ -154,6 +179,7 @@ class TestCommandLine(Base):
             ("missing_stat_key", {"memory.current": "100\n", "memory.stat": "anon 50\n", "memory.events": "high 0\n"}),
             ("missing_event_key", {"memory.current": "100\n", "memory.stat": "anon 50\nfile 50\n", "memory.events": "low 0\n"}),
             ("bad_int", {"memory.current": "not-an-int\n", "memory.stat": "anon 50\nfile 50\n", "memory.events": "high 0\n"}),
+            ("bad_kernel_int", {"memory.current": "100\n", "memory.stat": "anon 50\nfile 50\nkernel bad\n", "memory.events": "high 0\n"}),
         ]
         for name, files in cases:
             cg = self.tmp / f"bad-{name}"

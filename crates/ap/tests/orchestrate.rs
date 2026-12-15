@@ -6,11 +6,13 @@
     reason = "a test fails by panicking, so an unwrap or an expect in its helpers is how it reports"
 )]
 
-use ap::host::{Answer, Reply, System};
+use ap::host::{Answer, Failure, Reply, System};
 use ap::orchestrate::{
-    AutomationRule, DurableState, EmitRequest, EventKind, Orchestrator, OutboxEntry, RiskTier,
-    RuleCondition, SessionAffinity, SessionState, StartRequest, StepRequest, UNIT_USED,
-    default_quota_weekly_low_rule, effect_request_id, iso_week_year, use_check_command,
+    AutomationRule, DELIVER_RUN, DELIVER_TERMINAL, DeliverClass, DurableState, EmitRequest,
+    EventKind, Orchestrator, OutboxEntry, RiskTier, RuleCondition, SessionAffinity, SessionState,
+    StartRequest, StepRequest, UNIT_USED, UseCheck, UseCheckSource, classify_deliver,
+    default_quota_weekly_low_rule, effect_request_id, iso_week_year, parse_use_check,
+    use_check_command, use_check_unit_args,
 };
 use serde_json::{Value, json};
 use std::{
@@ -586,6 +588,8 @@ struct RecordedCall {
 struct FakeOnt {
     calls: Vec<RecordedCall>,
     replies: VecDeque<(bool, Value)>,
+    /// A program whose next call passes `Host::call`'s bound (`process_failed`, cause `timeout`).
+    timeout_program: Option<&'static str>,
 }
 
 impl FakeOnt {
@@ -606,6 +610,14 @@ impl System for FakeOnt {
             input: input.clone(),
             env: Vec::new(),
         });
+        if self.timeout_program == Some(program) {
+            self.timeout_program = None;
+            return Err(Failure {
+                code: "process_failed",
+                field: program.to_owned(),
+                detail: json!({"cause": "timeout", "ms": 330_000, "bound_ms": 330_000}),
+            });
+        }
         let (success, body) = self
             .replies
             .pop_front()
@@ -3938,11 +3950,16 @@ fn effect_unit_used_runs_use_check_and_skips_free_text() {
         use_check_command("Run it.\nuse_check: ap --version "),
         Some("ap --version")
     );
+    assert!(
+        parse_use_check("ap --version").is_err(),
+        "free text is no typed check"
+    );
     assert_eq!(use_check_command("- use_check: true"), Some("true"));
     assert_eq!(use_check_command("see use_check: x in the notes"), None);
     assert_eq!(use_check_command("use_check:   "), None);
 
-    // 1. A merged unit whose notes declare a use_check: the check runs in the sandbox and
+    // 1. A merged unit whose notes declare a typed command use_check: it runs on the host in a
+    //    transient unit and
     //    record_use applies with the command and its trimmed stdout, request id `<rule>-<event>`.
     emit_unit_event(
         &orch,
@@ -3955,7 +3972,7 @@ fn effect_unit_used_runs_use_check_and_skips_free_text() {
     fake.push_ok(get_answer(
         "unit",
         "u-check",
-        &json!({"state": "merged", "use": "The teacher's next lesson run.", "notes": "first line\nuse_check: ap --version"}),
+        &json!({"state": "merged", "use": "The teacher's next lesson run.", "notes": "first line\nuse_check: {\"kind\":\"command\",\"argv\":[\"/usr/local/bin/ap\",\"--version\"]}"}),
     ));
     fake.push_ok(json!("ap 9.9"));
     fake.push_ok(applied_answer("applied"));
@@ -3978,26 +3995,13 @@ fn effect_unit_used_runs_use_check_and_skips_free_text() {
         ["get", "--sql-store", "/fake/sql-store"]
     );
     assert_eq!(fake.calls[0].input["id"]["native_key"], "u-check");
-    let sandbox = &fake.calls[1];
-    assert!(sandbox.program.ends_with("bwrap"), "{}", sandbox.program);
-    let words = &sandbox.args;
-    assert!(words.iter().any(|w| w == "--unshare-net"));
-    assert!(
-        words
-            .windows(2)
-            .any(|w| w[0] == "--remount-ro" && w[1] == "/")
+    let host = &fake.calls[1];
+    assert_eq!(host.program, "systemd-run");
+    assert!(!host.args.iter().any(|w| w == "bash" || w == "-c"));
+    assert_eq!(
+        host.args[host.args.len() - 3..],
+        ["--", "/usr/local/bin/ap", "--version"]
     );
-    let scratch_ro = words
-        .windows(3)
-        .any(|w| w[0] == "--ro-bind" && w[1] == w[2] && w[1].contains("ap-use-check-"));
-    assert!(scratch_ro, "scratch directory bound read-only: {words:?}");
-    assert!(
-        !words
-            .windows(3)
-            .any(|w| w[0] == "--bind" && w[1].contains("ap-use-check-"))
-    );
-    assert!(words.windows(4).any(|w| w == ["10", "300", "bash", "-c"]));
-    assert_eq!(words.last().map(String::as_str), Some("ap --version"));
     let apply = &fake.calls[2];
     assert_eq!(
         apply.args,
@@ -4016,7 +4020,9 @@ fn effect_unit_used_runs_use_check_and_skips_free_text() {
     assert_eq!(apply.input["parameters"]["unit"]["native_key"], "u-check");
     let evidence = apply.input["parameters"]["evidence"].as_str().unwrap();
     assert!(
-        evidence.starts_with("use_check: ap --version; exit 0; stdout: "),
+        evidence.starts_with(
+            "use_check: {\"kind\":\"command\",\"argv\":[\"/usr/local/bin/ap\",\"--version\"]}; exit 0; stdout: "
+        ),
         "{evidence}"
     );
     assert!(evidence.contains("ap 9.9"), "{evidence}");
@@ -4078,18 +4084,18 @@ fn effect_unit_used_runs_use_check_and_skips_free_text() {
     fake.push_ok(get_answer(
         "unit",
         "u-fail",
-        &json!({"state": "merged", "use": "use_check: false"}),
+        &json!({"state": "merged", "use": "use_check: {\"kind\":\"command\",\"argv\":[\"/usr/bin/false\"]}"}),
     ));
     fake.push_refused(json!(""));
     fake.push_ok(get_answer(
         "unit",
         "u-used",
-        &json!({"state": "merged", "use": "use_check: true", "used_at": "2026-12-01T00:00:00Z"}),
+        &json!({"state": "merged", "use": "use_check: {\"kind\":\"command\",\"argv\":[\"/usr/bin/true\"]}", "used_at": "2026-12-01T00:00:00Z"}),
     ));
     fake.push_ok(get_answer(
         "unit",
         "u-open",
-        &json!({"state": "accepted", "use": "use_check: true"}),
+        &json!({"state": "accepted", "use": "use_check: {\"kind\":\"command\",\"argv\":[\"/usr/bin/true\"]}"}),
     ));
     let tick = orch.tick_with(&mut fake, t(1_796_000_050)).unwrap();
     let seen: Vec<(&str, &str, Option<&str>)> = tick
@@ -4108,6 +4114,7 @@ fn effect_unit_used_runs_use_check_and_skips_free_text() {
         ]
     );
     assert_eq!(tick.rules_fired, 0);
+    assert_eq!(tick.executions[2].action, "notify:local");
     assert_eq!(fake.calls.len(), 5);
     assert!(
         !fake
@@ -4138,7 +4145,7 @@ fn effect_unit_used_runs_use_check_and_skips_free_text() {
     fake.push_ok(get_answer(
         "run",
         "run-1",
-        &json!({"status": "closed", "unit": {"object_type": "unit", "native_key": "u-run"}}),
+        &json!({"status": "closed", "state": "ok", "unit": {"object_type": "unit", "native_key": "u-run"}}),
     ));
     fake.push_ok(applied_answer("already_applied"));
     let tick = orch.tick_with(&mut fake, t(1_796_000_070)).unwrap();
@@ -4164,7 +4171,7 @@ fn effect_unit_used_runs_use_check_and_skips_free_text() {
     fake.push_ok(get_answer(
         "unit",
         "u-demo",
-        &json!({"state": "merged", "use": "use_check: true"}),
+        &json!({"state": "merged", "use": "use_check: {\"kind\":\"command\",\"argv\":[\"/usr/bin/true\"]}"}),
     ));
     fake.push_ok(json!(""));
     fake.push_ok(applied_answer("applied"));
@@ -4201,7 +4208,7 @@ fn effect_unit_used_runs_use_check_and_skips_free_text() {
     fake.push_ok(get_answer(
         "unit",
         "u-busy",
-        &json!({"state": "merged", "use": "use_check: true"}),
+        &json!({"state": "merged", "use": "use_check: {\"kind\":\"command\",\"argv\":[\"/usr/bin/true\"]}"}),
     ));
     fake.push_ok(json!(""));
     fake.push_ok(applied_answer("applied"));
@@ -4210,7 +4217,7 @@ fn effect_unit_used_runs_use_check_and_skips_free_text() {
     assert_eq!(statuses, ["fired"]);
     assert_eq!(
         fake.calls[2].input["parameters"]["evidence"],
-        "use_check: true; exit 0; stdout: \"\""
+        "use_check: {\"kind\":\"command\",\"argv\":[\"/usr/bin/true\"]}; exit 0; stdout: \"\""
     );
 
     // 9. Attempts started by ticks that never finished (cut during a use_check) end the effect
@@ -4246,6 +4253,355 @@ fn effect_unit_used_runs_use_check_and_skips_free_text() {
         serde_json::from_slice(&fs::read(dir.path().join("state.json")).unwrap()).unwrap();
     assert!(state.inbox.iter().all(|e| e.processed));
     assert!(state.effect_attempts.is_empty());
+}
+
+/// The `ont fn` answer line of a function.
+fn fn_answer(name: &str, answer: Value) -> Value {
+    json!({"function": name, "domain": "work", "answer": answer, "elapsed_ms": 3})
+}
+
+/// Emits one `merge_installed` event, ticks with `fake`, and gives the tick's
+/// `(status, action, reason)` rows.
+fn used_tick(
+    orch: &Orchestrator,
+    fake: &mut FakeOnt,
+    id: &str,
+    unit: &str,
+    at: u64,
+) -> Vec<(String, String, Option<String>)> {
+    emit_unit_event(orch, id, "merge_installed", json!({"unit": unit}), at);
+    let tick = orch.tick_with(fake, t(at + 5)).unwrap();
+    tick.executions
+        .iter()
+        .map(|e| (e.status.clone(), e.action.clone(), e.reason.clone()))
+        .collect()
+}
+
+fn row(status: &str, action: &str, reason: &str) -> (String, String, Option<String>) {
+    (
+        status.to_owned(),
+        action.to_owned(),
+        Some(reason.to_owned()),
+    )
+}
+
+// spec: specs/ap/orchestrate.md#R21
+#[test]
+fn effect_unit_used_typed_store_and_host_command() {
+    // The parser: exactly two kinds, no other member, no shell.
+    assert_eq!(
+        parse_use_check(
+            r#"{"kind":"store","fn":"sql_next_units","args":{"limit":1},"pointer":"/0/key","equals":"u-a"}"#
+        ),
+        Ok(UseCheck::Store {
+            source: UseCheckSource::Function("sql_next_units".to_owned()),
+            args: json!({"limit": 1}),
+            pointer: "/0/key".to_owned(),
+            equals: json!("u-a"),
+        })
+    );
+    assert_eq!(
+        parse_use_check(r#"{"kind":"store","view":"units_used","pointer":"","equals":null}"#),
+        Ok(UseCheck::Store {
+            source: UseCheckSource::View("units_used".to_owned()),
+            args: json!({}),
+            pointer: String::new(),
+            equals: Value::Null,
+        })
+    );
+    assert_eq!(
+        parse_use_check(r#"{"kind":"command","argv":["/usr/local/bin/ap","--version"]}"#),
+        Ok(UseCheck::Command {
+            argv: vec!["/usr/local/bin/ap".to_owned(), "--version".to_owned()],
+        })
+    );
+    // `grep bash` names a shell only as data, not followed by `-c`: admitted.
+    assert!(
+        parse_use_check(r#"{"kind":"command","argv":["/usr/bin/grep","bash","/etc/shells"]}"#)
+            .is_ok()
+    );
+    for bad in [
+        "ap --version",
+        "[]",
+        r#"{"kind":"shell","argv":["/bin/true"]}"#,
+        r#"{"kind":"command","argv":[]}"#,
+        r#"{"kind":"command","argv":["ap","--version"]}"#,
+        r#"{"kind":"command","argv":["/bin/sh","-c","ap --version"]}"#,
+        r#"{"kind":"command","argv":["/usr/bin/bash","-lc","true"]}"#,
+        r#"{"kind":"command","argv":["/usr/bin/env","bash"]}"#,
+        r#"{"kind":"command","argv":["/usr/bin/timeout","5","/bin/bash","-c","true"]}"#,
+        r#"{"kind":"command","argv":["/bin/true",1]}"#,
+        r#"{"kind":"command","argv":["/bin/true"],"shell":true}"#,
+        r#"{"kind":"command","argv":"/bin/true"}"#,
+        r#"{"kind":"store","pointer":"/a","equals":1}"#,
+        r#"{"kind":"store","fn":"f","view":"v","pointer":"/a","equals":1}"#,
+        r#"{"kind":"store","fn":"f","pointer":"a","equals":1}"#,
+        r#"{"kind":"store","fn":"f","pointer":"/a"}"#,
+        r#"{"kind":"store","fn":"--help","pointer":"/a","equals":1}"#,
+        r#"{"kind":"store","fn":"f","args":[1],"pointer":"/a","equals":1}"#,
+    ] {
+        assert!(parse_use_check(bad).is_err(), "{bad}");
+    }
+    // The transient unit: outside the stage sandbox, read-only file system, 300 seconds, argv
+    // passed after `--` without a shell.
+    let argv = vec!["/usr/local/bin/ap".to_owned(), "--version".to_owned()];
+    assert_eq!(
+        use_check_unit_args(&argv),
+        [
+            "--wait",
+            "--pipe",
+            "--collect",
+            "--quiet",
+            "-p",
+            "ProtectSystem=strict",
+            "-p",
+            "ReadOnlyPaths=/",
+            "-p",
+            "PrivateTmp=yes",
+            "-p",
+            "NoNewPrivileges=yes",
+            "-p",
+            "RuntimeMaxSec=300",
+            "--",
+            "/usr/local/bin/ap",
+            "--version",
+        ]
+    );
+
+    let dir = TempDir::new("unit-used-typed");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(used_rule("unit-used-on-install", "merge_installed"))
+        .unwrap();
+    let merged = |page: &str| json!({"state": "merged", "use": page});
+    let store_check = r#"{"kind":"store","fn":"sql_next_units","args":{"limit":1},"pointer":"/rows/0/key","equals":"u-store"}"#;
+
+    // 1. Store: `ont fn` against `--sql-store`, the pointer matches, record_use applies.
+    let mut fake = FakeOnt::default();
+    fake.push_ok(get_answer(
+        "unit",
+        "u-store",
+        &merged(&format!(
+            "The teacher's next lesson.\n- use_check: {store_check}"
+        )),
+    ));
+    fake.push_ok(fn_answer(
+        "sql_next_units",
+        json!({"rows": [{"key": "u-store"}]}),
+    ));
+    fake.push_ok(applied_answer("applied"));
+    let rows = used_tick(&orch, &mut fake, "ev-s1", "u-store", 1_796_100_000);
+    assert_eq!(rows, [row("fired", "unit:used", "applied")]);
+    assert_eq!(fake.calls.len(), 3);
+    assert_eq!(fake.calls[1].program, "ont");
+    assert_eq!(
+        fake.calls[1].args,
+        ["fn", "sql_next_units", "--sql-store", "/fake/sql-store"]
+    );
+    assert_eq!(fake.calls[1].input, json!({"parameters": {"limit": 1}}));
+    let apply = &fake.calls[2];
+    assert_eq!(apply.input["action_type"], "record_use");
+    assert_eq!(
+        apply.input["parameters"]["evidence"],
+        format!("use_check: {store_check}; matched")
+    );
+
+    // 2. Store: a value that differs is no use: effect_failed, the fallback line (its action is
+    //    the fallback's own), no record_use.
+    let mut fake = FakeOnt::default();
+    fake.push_ok(get_answer(
+        "unit",
+        "u-miss",
+        &merged(&format!("use_check: {store_check}")),
+    ));
+    fake.push_ok(fn_answer(
+        "sql_next_units",
+        json!({"rows": [{"key": "u-other"}]}),
+    ));
+    let rows = used_tick(&orch, &mut fake, "ev-s2", "u-miss", 1_796_100_100);
+    assert_eq!(
+        rows,
+        [
+            row("effect_failed", "unit:used", "use_check_mismatch"),
+            row("fallback_fired", "notify:local", "use_check_mismatch"),
+        ]
+    );
+    assert_eq!(fake.calls.len(), 2);
+
+    // 3. Store view: `ont render`; a pointer that resolves to nothing is no use.
+    let view_check = r#"{"kind":"store","view":"units_used","args":{"unit":"u-view"},"pointer":"/rows","equals":1}"#;
+    let mut fake = FakeOnt::default();
+    fake.push_ok(get_answer(
+        "unit",
+        "u-view",
+        &merged(&format!("use_check: {view_check}")),
+    ));
+    fake.push_ok(json!({"status": "ok", "markdown": "", "truncated": false}));
+    let rows = used_tick(&orch, &mut fake, "ev-s3", "u-view", 1_796_100_200);
+    assert_eq!(
+        rows[0],
+        row("effect_failed", "unit:used", "use_check_pointer_absent")
+    );
+    assert_eq!(
+        fake.calls[1].args,
+        ["render", "--sql-store", "/fake/sql-store"]
+    );
+    assert_eq!(
+        fake.calls[1].input,
+        json!({"view": "units_used", "args": {"unit": "u-view"}})
+    );
+    // ... and one whose value at the pointer equals `equals` records use.
+    let mut fake = FakeOnt::default();
+    fake.push_ok(get_answer(
+        "unit",
+        "u-view2",
+        &merged(&format!("use_check: {view_check}")),
+    ));
+    fake.push_ok(json!({"status": "ok", "markdown": "| Key |", "rows": 1, "truncated": false}));
+    fake.push_ok(applied_answer("applied"));
+    let rows = used_tick(&orch, &mut fake, "ev-s4", "u-view2", 1_796_100_300);
+    assert_eq!(rows, [row("fired", "unit:used", "applied")]);
+
+    // 4. Command: argv runs in a transient systemd unit with the read-only flags, never a shell;
+    //    exit 0 records use.
+    let cmd_check = r#"{"kind":"command","argv":["/usr/local/bin/ap","--version"]}"#;
+    let mut fake = FakeOnt::default();
+    fake.push_ok(get_answer(
+        "unit",
+        "u-cmd",
+        &json!({"state": "done", "use": "The lesson run.", "notes": format!("* use_check: {cmd_check}")}),
+    ));
+    fake.push_ok(json!("ap 9.9"));
+    fake.push_ok(applied_answer("applied"));
+    let rows = used_tick(&orch, &mut fake, "ev-c1", "u-cmd", 1_796_100_400);
+    assert_eq!(rows, [row("fired", "unit:used", "applied")]);
+    let host = &fake.calls[1];
+    assert_eq!(host.program, "systemd-run");
+    assert_eq!(host.args, use_check_unit_args(&argv));
+    assert!(host.args.iter().any(|w| w == "ProtectSystem=strict"));
+    assert!(host.args.iter().any(|w| w == "ReadOnlyPaths=/"));
+    assert!(
+        !host
+            .args
+            .iter()
+            .any(|w| w == "bash" || w == "sh" || w == "-c")
+    );
+    assert_eq!(host.input, Value::Null);
+    let evidence = fake.calls[2].input["parameters"]["evidence"]
+        .as_str()
+        .unwrap();
+    assert!(
+        evidence.starts_with(&format!("use_check: {cmd_check}; exit 0; stdout: ")),
+        "{evidence}"
+    );
+
+    // 5. Command: a non-zero exit and a call past its bound (`process_failed`, cause `timeout`)
+    //    never record use.
+    let mut fake = FakeOnt::default();
+    fake.push_ok(get_answer(
+        "unit",
+        "u-exit",
+        &merged(&format!("use_check: {cmd_check}")),
+    ));
+    fake.push_refused(json!(""));
+    let rows = used_tick(&orch, &mut fake, "ev-c2", "u-exit", 1_796_100_500);
+    assert_eq!(
+        rows[0],
+        row("effect_failed", "unit:used", "use_check_exit_3")
+    );
+    let mut fake = FakeOnt {
+        timeout_program: Some("systemd-run"),
+        ..FakeOnt::default()
+    };
+    fake.push_ok(get_answer(
+        "unit",
+        "u-slow",
+        &merged(&format!("use_check: {cmd_check}")),
+    ));
+    let rows = used_tick(&orch, &mut fake, "ev-c3", "u-slow", 1_796_100_600);
+    assert_eq!(
+        rows,
+        [
+            row("effect_failed", "unit:used", "use_check_timeout"),
+            row("fallback_fired", "notify:local", "use_check_timeout"),
+        ]
+    );
+
+    // 6. A malformed typed use_check (here a shell wrapper) is refused without running anything.
+    for (i, bad) in [
+        r#"{"kind":"command","argv":["/bin/bash","-c","/usr/local/bin/ap --version"]}"#,
+        r#"{"kind":"command","argv":[]}"#,
+        r#"{"kind":"command","argv":["ap"]}"#,
+        "/usr/local/bin/ap --version",
+        r#"{"kind":"store","fn":"sql_next_units","pointer":"rows"}"#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let unit = format!("u-bad-{i}");
+        let mut fake = FakeOnt::default();
+        fake.push_ok(get_answer(
+            "unit",
+            &unit,
+            &merged(&format!("use_check: {bad}")),
+        ));
+        let rows = used_tick(
+            &orch,
+            &mut fake,
+            &format!("ev-b{i}"),
+            &unit,
+            1_796_100_700 + i as u64 * 10,
+        );
+        assert_eq!(
+            rows[0],
+            row("effect_failed", "unit:used", "invalid_use_check"),
+            "{bad}"
+        );
+        assert_eq!(fake.calls.len(), 1, "{bad}: only the unit was read");
+    }
+
+    // 7. A free-text use stays owed: skipped, no record_use.
+    let mut fake = FakeOnt::default();
+    fake.push_ok(get_answer(
+        "unit",
+        "u-free",
+        &merged("The teacher runs it on Thursday."),
+    ));
+    let rows = used_tick(&orch, &mut fake, "ev-f1", "u-free", 1_796_100_800);
+    assert_eq!(rows, [row("skipped", "unit:used", "free_text_use")]);
+    assert_eq!(fake.calls.len(), 1);
+
+    // 8. A closed run of the unit whose state is not `ok` does not match.
+    emit_unit_event(
+        &orch,
+        "ev-r1",
+        "merge_installed",
+        json!({"unit": "u-run", "run": "run-9"}),
+        1_796_100_900,
+    );
+    let mut fake = FakeOnt::default();
+    fake.push_ok(get_answer("unit", "u-run", &merged("The lesson replay.")));
+    fake.push_ok(get_answer(
+        "run",
+        "run-9",
+        &json!({"status": "closed", "state": "failed", "unit": {"object_type": "unit", "native_key": "u-run"}}),
+    ));
+    let tick = orch.tick_with(&mut fake, t(1_796_100_905)).unwrap();
+    assert_eq!(
+        tick.executions[0].reason.as_deref(),
+        Some("run_not_matching")
+    );
+    assert_eq!(tick.executions[0].status, "skipped");
+
+    // No record_use was sent but for a verified match or exit 0.
+    let state: DurableState =
+        serde_json::from_slice(&fs::read(dir.path().join("state.json")).unwrap()).unwrap();
+    let fired: Vec<&str> = state
+        .rule_runs
+        .iter()
+        .filter(|r| r.status == "fired")
+        .map(|r| r.event_id.as_str())
+        .collect();
+    assert_eq!(fired, ["ev-s1", "ev-s4", "ev-c1"]);
 }
 
 /// The rule of `ont action apply` for a request id (`valid_request_id` of the engine).
@@ -4308,13 +4664,21 @@ fn declared_orchestrate_rules_ship_disabled_and_register() {
         assert!(r["purpose"].as_str().is_some_and(|p| !p.is_empty()), "{r}");
         let rule: AutomationRule = serde_json::from_value(r.clone()).unwrap();
         assert!(!rule.enabled, "rule {} ships disabled", rule.name);
-        assert_eq!(rule.effect_action, UNIT_USED);
+        let want = if rule.event_kind == "unit_merged" {
+            DELIVER_RUN
+        } else {
+            UNIT_USED
+        };
+        assert_eq!(rule.effect_action, want);
         assert_eq!(rule.fallback_action.as_deref(), Some("notify:local"));
         kinds.push(r["event_kind"].as_str().unwrap());
         orch.upsert_rule(rule).unwrap();
     }
     kinds.sort_unstable();
-    assert_eq!(kinds, ["merge_installed", "run_closed_for_use"]);
+    assert_eq!(
+        kinds,
+        ["merge_installed", "run_closed_for_use", "unit_merged"]
+    );
     // Registered disabled, the rules leave an event unprocessed by no effect and the tick calls nothing.
     emit_unit_event(
         &orch,
@@ -4323,8 +4687,850 @@ fn declared_orchestrate_rules_ship_disabled_and_register() {
         json!({"unit": "u-x"}),
         1_796_000_000,
     );
+    emit_unit_event(
+        &orch,
+        "ev-m",
+        "unit_merged",
+        json!({"unit": "u-x"}),
+        1_796_000_000,
+    );
     let mut fake = FakeOnt::default();
     let tick = orch.tick_with(&mut fake, t(1_796_000_010)).unwrap();
     assert!(tick.executions.is_empty());
     assert!(fake.calls.is_empty());
+}
+
+/// The host of a `deliver:run` test: `systemctl` (the start the door asks for, and the state of the
+/// delivery service it shows), `ont` (the applies of the finding), and the two files the door
+/// reads, the fixed request and the record of `ap deliver`, both held here: nothing of the host.
+struct DeliverHost {
+    calls: Vec<RecordedCall>,
+    active: &'static str,
+    exit: i32,
+    record: Option<Vec<u8>>,
+    start_exit: i32,
+    store: VecDeque<(bool, Value)>,
+}
+
+impl DeliverHost {
+    fn new(record: Option<Value>) -> Self {
+        Self {
+            calls: Vec::new(),
+            active: "inactive",
+            exit: 0,
+            record: record.map(|r| serde_json::to_vec(&r).unwrap()),
+            start_exit: 0,
+            store: VecDeque::new(),
+        }
+    }
+    fn ended(&mut self, record: Value, exit: i32) {
+        self.active = "inactive";
+        self.exit = exit;
+        self.record = Some(serde_json::to_vec(&record).unwrap());
+    }
+    fn starts(&self) -> usize {
+        self.calls
+            .iter()
+            .filter(|c| {
+                c.program == "systemctl" && c.args.first().map(String::as_str) == Some("start")
+            })
+            .count()
+    }
+    fn applies(&self) -> Vec<&Value> {
+        self.calls
+            .iter()
+            .filter(|c| c.program == "ont")
+            .map(|c| &c.input)
+            .collect()
+    }
+}
+
+impl System for DeliverHost {
+    fn call(&mut self, program: &str, args: &[String], input: &Value, _ms: u64) -> Answer {
+        self.calls.push(RecordedCall {
+            program: program.to_owned(),
+            args: args.to_vec(),
+            input: input.clone(),
+            env: Vec::new(),
+        });
+        let reply = |success: bool, exit: i32, bytes: Vec<u8>| {
+            Ok(Reply {
+                success,
+                exit: Some(exit),
+                bytes: bytes.clone(),
+                stdout: bytes,
+            })
+        };
+        if program == "systemctl" {
+            if args.first().map(String::as_str) == Some("start") {
+                return reply(self.start_exit == 0, self.start_exit, Vec::new());
+            }
+            let shown = format!(
+                "ActiveState={}\nExecMainStatus={}\n",
+                self.active, self.exit
+            );
+            return reply(true, 0, shown.into_bytes());
+        }
+        let (success, body) = self
+            .store
+            .pop_front()
+            .expect("DeliverHost ran out of store replies");
+        reply(
+            success,
+            if success { 0 } else { 2 },
+            serde_json::to_vec(&body).unwrap(),
+        )
+    }
+
+    fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+        let missing = || std::io::Error::from(std::io::ErrorKind::NotFound);
+        if path == ap::door::DELIVER_REQUEST {
+            return Ok(br#"{"repository":"o/r","state":"/fake/deliver"}"#.to_vec());
+        }
+        if path == "/fake/deliver/last.json" {
+            return self.record.clone().ok_or_else(missing);
+        }
+        Err(missing())
+    }
+}
+
+fn deliver_rule() -> AutomationRule {
+    AutomationRule {
+        effect_action: DELIVER_RUN.to_owned(),
+        max_retries: Some(2),
+        ..store_rule("deliver-run-on-merge", "unit_merged", Some("notify:local"))
+    }
+}
+
+/// A record of `ap deliver` (`specs/ap/deliver.md` R35) of `end` and `code`, its `at` the second
+/// `at`, the pair's target, no step's member; `extra` replaces members.
+fn deliver_record(at: u64, end: &str, code: Option<&str>, extra: Value) -> Value {
+    let mut r = json!({
+        "at": at, "by": "timer", "repository": "o/r", "target": "/usr/local/bin/ap",
+        "tip": "c0ffee", "from": "beef", "end": end, "outcome": null, "code": code,
+        "detail": null, "install": "ap.c0ffee.1", "attempt": 1, "installers": [],
+        "units": null, "etc": null, "merges": null,
+    });
+    for (k, v) in extra.as_object().unwrap() {
+        r[k] = v.clone();
+    }
+    r
+}
+
+fn state_of(dir: &Path) -> DurableState {
+    serde_json::from_slice(&fs::read(dir.join("state.json")).unwrap()).unwrap()
+}
+
+fn statuses(tick: &ap::orchestrate::TickReport) -> Vec<(String, Option<String>)> {
+    tick.executions
+        .iter()
+        .map(|e| (e.status.clone(), e.reason.clone()))
+        .collect()
+}
+
+fn st(status: &str, reason: &str) -> (String, Option<String>) {
+    (status.to_owned(), Some(reason.to_owned()))
+}
+
+// spec: specs/ap/orchestrate.md#R22
+#[test]
+fn r22_classify_every_end_of_deliver_and_the_compound_success() {
+    let class =
+        |r: Value, exit: Option<i32>| classify_deliver(exit, &serde_json::to_vec(&r).unwrap());
+    let rec = |end: &str, code: Option<&str>, extra: Value| deliver_record(1, end, code, extra);
+    let ok = |end: &str, engine: bool| DeliverClass::Success {
+        end: end.to_owned(),
+        engine,
+    };
+    let terminal = |reason: &str| DeliverClass::Terminal(reason.to_owned());
+
+    // Success: `current` or `installed`, every check clean, the exit 0 or unknown.
+    assert_eq!(
+        class(rec("current", None, json!({})), Some(0)),
+        ok("current", false)
+    );
+    assert_eq!(
+        class(rec("installed", None, json!({})), None),
+        ok("installed", false)
+    );
+    let clean = json!({
+        "units": [{"name": "a.service", "before": null, "after": "x", "result": "written", "enabled": null},
+                  {"name": "b.timer", "before": "x", "after": "x", "result": "host_differs", "enabled": true}],
+        "code": "units_host_differs",
+        "etc": {"repository": "o/r", "from": null, "tip": "e", "result": "same", "code": null, "detail": null},
+        "merges": {"marked": 2, "already": 1, "unrecorded": 0, "failed": 0, "error": null},
+    });
+    assert_eq!(
+        class(rec("installed", None, clean.clone()), Some(0)),
+        ok("installed", false)
+    );
+    let mut etc_installed = clean.clone();
+    etc_installed["etc"]["result"] = json!("installed");
+    assert_eq!(
+        class(rec("current", None, etc_installed), Some(0)),
+        ok("current", false)
+    );
+    // The engine installed alone (R67): a success that owes the second pass.
+    let engine = json!({"target": "/usr/local/bin/ont"});
+    assert_eq!(
+        class(rec("installed", None, engine.clone()), Some(0)),
+        ok("installed", true)
+    );
+    assert_eq!(
+        class(rec("current", None, engine), Some(0)),
+        ok("current", false)
+    );
+
+    // The compound checks of a success (K8 a, b, c): each failure is terminal.
+    for end in ["current", "installed"] {
+        let row_failed = json!({"units": [{"name": "a.service", "before": null, "after": null, "result": "failed", "enabled": null}]});
+        assert_eq!(
+            class(rec(end, None, row_failed), Some(0)),
+            terminal(&format!("{end}:units_failed"))
+        );
+        assert_eq!(
+            class(
+                rec(end, Some("units_failed"), json!({"units": []})),
+                Some(0)
+            ),
+            terminal(&format!("{end}:units_failed"))
+        );
+        for result in ["fetch_failed", "not_accepted", "failed", "differs"] {
+            let etc = json!({"etc": {"repository": "o/r", "from": null, "tip": null, "result": result, "code": null, "detail": null}});
+            assert_eq!(
+                class(rec(end, None, etc), Some(0)),
+                terminal(&format!("{end}:etc_{result}"))
+            );
+        }
+        let merges = json!({"merges": {"marked": 0, "already": 0, "unrecorded": 0, "failed": 1, "error": "store_refused"}});
+        assert_eq!(
+            class(rec(end, None, merges), Some(0)),
+            terminal(&format!("{end}:merges_failed"))
+        );
+        assert_eq!(
+            class(rec(end, None, json!({})), Some(4)),
+            terminal(&format!("{end}:exit_4"))
+        );
+    }
+
+    // Transient: a refusal another attempt or the build lock causes, whatever the exit (2 or 3).
+    for code in ["attempt_running", "busy", "build_busy"] {
+        for exit in [Some(2), Some(3), None] {
+            assert_eq!(
+                class(rec("refused", Some(code), json!({})), exit),
+                DeliverClass::Transient(code.to_owned())
+            );
+        }
+    }
+
+    // Terminal: every other refusal of R35.
+    for code in [
+        "not_accepted",
+        "pair_differs",
+        "suppressed",
+        "attempts_exhausted",
+        "invalid_input",
+        "past_not_on_chain",
+        "engine_differs",
+        "schema_differs",
+        "store_refused",
+        "store_unreadable",
+        "held_by_rollback",
+        "attempt_exists",
+        "disk_low",
+    ] {
+        assert_eq!(
+            class(rec("refused", Some(code), json!({})), Some(2)),
+            terminal(&format!("refused:{code}"))
+        );
+    }
+    assert_eq!(
+        class(rec("refused", None, json!({})), Some(2)),
+        terminal("refused")
+    );
+    // Terminal: the ends that are no success, with and without a code.
+    for end in ["failed", "failed_restored", "not_started", "unrecorded"] {
+        assert_eq!(class(rec(end, None, json!({})), Some(3)), terminal(end));
+        assert_eq!(
+            class(rec(end, Some("ap_exit_1"), json!({})), Some(4)),
+            terminal(&format!("{end}:ap_exit_1"))
+        );
+    }
+    // Terminal: the codes that end a call with nothing installed (R46, R58), whatever the end.
+    for code in [
+        "schema_install_failed",
+        "migrate_failed",
+        "roles_install_failed",
+    ] {
+        assert_eq!(
+            class(rec("failed", Some(code), json!({})), Some(4)),
+            terminal(&format!("failed:{code}"))
+        );
+        assert_eq!(
+            class(rec("current", Some(code), json!({})), Some(0)),
+            terminal(&format!("current:{code}"))
+        );
+    }
+    // Terminal: a record that is not JSON, or names no end of R35.
+    assert_eq!(
+        classify_deliver(Some(0), b"not json"),
+        terminal("record_unreadable")
+    );
+    assert_eq!(classify_deliver(Some(5), b"not json"), terminal("exit_5"));
+    assert_eq!(classify_deliver(None, b""), terminal("record_unreadable"));
+    assert_eq!(
+        class(json!({"end": "sideways"}), Some(0)),
+        terminal("record_unreadable")
+    );
+    assert_eq!(class(json!({"code": "busy"}), Some(2)), terminal("exit_2"));
+}
+
+// spec: specs/ap/orchestrate.md#R6
+// spec: specs/ap/orchestrate.md#R22
+#[test]
+fn r22_deliver_run_watches_unit_merged_alone_and_is_no_fallback() {
+    let dir = TempDir::new("deliver-rule");
+    let orch = Orchestrator::new(dir.path());
+    orch.upsert_rule(deliver_rule()).unwrap();
+    for kind in ["merge_installed", "finding_urgent", "deliver_terminal"] {
+        let mut rule = deliver_rule();
+        rule.name = format!("deliver-on-{kind}");
+        rule.event_kind = kind.to_owned();
+        let err = orch.upsert_rule(rule).unwrap_err();
+        assert_eq!(
+            (err.code, err.field.as_str()),
+            ("invalid_input", "event_kind")
+        );
+    }
+    let mut rule = store_rule("deliver-fb", "unit_merged", None);
+    rule.fallback_action = Some(DELIVER_RUN.to_owned());
+    let err = orch.upsert_rule(rule).unwrap_err();
+    assert_eq!(
+        (err.code, err.field.as_str()),
+        ("invalid_effect", "fallback_action")
+    );
+}
+
+// spec: specs/ap/orchestrate.md#R22
+// spec: specs/ap/door.md#R14
+#[test]
+fn r22_a_merge_asks_for_one_delivery_without_waiting_and_later_merges_coalesce() {
+    let dir = TempDir::new("deliver-coalesce");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(deliver_rule()).unwrap();
+    let t0 = 1_796_000_000;
+    emit_unit_event(
+        &orch,
+        "merged:u-1",
+        "unit_merged",
+        json!({"unit": "u-1"}),
+        t0,
+    );
+    let mut h = DeliverHost::new(Some(deliver_record(1, "current", None, json!({}))));
+
+    // The tick asks the door once and returns: the start is queued, not waited for.
+    let tick = orch.tick_with(&mut h, t(t0 + 10)).unwrap();
+    assert_eq!(statuses(&tick), [st("fired", "requested")]);
+    assert_eq!(tick.executions[0].action, DELIVER_RUN);
+    assert_eq!(h.starts(), 1);
+    let start = h.calls.iter().find(|c| c.args[0] == "start").unwrap();
+    assert_eq!(start.program, "systemctl");
+    assert_eq!(start.args, ["start", "--no-block", "ap-deliver.service"]);
+    assert!(h.applies().is_empty());
+    let pending = orch.status().unwrap().deliver_run.unwrap();
+    assert_eq!(
+        (pending.event.as_str(), pending.pass, pending.requested),
+        ("merged:u-1", 1, true)
+    );
+    assert!(!pending.again);
+
+    // While the service runs, a second and a third merge fold into the one delivery.
+    h.active = "activating";
+    emit_unit_event(
+        &orch,
+        "merged:u-2",
+        "unit_merged",
+        json!({"unit": "u-2"}),
+        t0 + 20,
+    );
+    emit_unit_event(
+        &orch,
+        "merged:u-3",
+        "unit_merged",
+        json!({"unit": "u-3"}),
+        t0 + 21,
+    );
+    let tick = orch.tick_with(&mut h, t(t0 + 30)).unwrap();
+    assert_eq!(
+        statuses(&tick),
+        [st("fired", "coalesced"), st("fired", "coalesced")]
+    );
+    assert_eq!(h.starts(), 1);
+    let pending = orch.status().unwrap().deliver_run.unwrap();
+    assert_eq!(pending.coalesced, ["merged:u-2", "merged:u-3"]);
+    assert!(pending.again);
+    // A tick while it runs changes nothing and asks nothing more.
+    let before = fs::read(dir.path().join("state.json")).unwrap();
+    let tick = orch.tick_with(&mut h, t(t0 + 40)).unwrap();
+    assert!(tick.executions.is_empty());
+    assert_eq!(h.starts(), 1);
+    assert_eq!(fs::read(dir.path().join("state.json")).unwrap(), before);
+
+    // It ends installed: delivered, and one more delivery follows for the merges folded in.
+    h.ended(deliver_record(2, "installed", None, json!({})), 0);
+    let tick = orch.tick_with(&mut h, t(t0 + 50)).unwrap();
+    assert_eq!(
+        statuses(&tick),
+        [
+            st("delivered", "installed"),
+            st("deliver_requested", "again")
+        ]
+    );
+    assert_eq!(h.starts(), 2);
+    let pending = orch.status().unwrap().deliver_run.unwrap();
+    assert_eq!(
+        (pending.event.as_str(), pending.pass, pending.again),
+        ("merged:u-3", 1, false)
+    );
+
+    // That one ends current: nothing is pending, the tick is idle again, no finding was opened.
+    h.ended(deliver_record(3, "current", None, json!({})), 0);
+    let tick = orch.tick_with(&mut h, t(t0 + 60)).unwrap();
+    assert_eq!(statuses(&tick), [st("delivered", "current")]);
+    assert!(orch.status().unwrap().deliver_run.is_none());
+    let tick = orch.tick_with(&mut h, t(t0 + 70)).unwrap();
+    assert!(tick.idle);
+    assert_eq!(h.starts(), 2);
+    assert!(h.applies().is_empty());
+    assert!(
+        state_of(dir.path())
+            .inbox
+            .iter()
+            .all(|e| e.event_kind != DELIVER_TERMINAL)
+    );
+}
+
+// spec: specs/ap/orchestrate.md#R22
+#[test]
+fn r22_a_first_pass_that_installed_the_engine_runs_the_second_pass() {
+    let dir = TempDir::new("deliver-engine");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(deliver_rule()).unwrap();
+    let t0 = 1_796_000_000;
+    emit_unit_event(
+        &orch,
+        "merged:u-e",
+        "unit_merged",
+        json!({"unit": "u-e"}),
+        t0,
+    );
+    let mut h = DeliverHost::new(None);
+    orch.tick_with(&mut h, t(t0 + 10)).unwrap();
+    assert_eq!(h.starts(), 1);
+
+    let engine = json!({"target": "/usr/local/bin/ont", "from": "old-tree", "to": "new-tree"});
+    h.ended(deliver_record(2, "installed", None, engine.clone()), 0);
+    let tick = orch.tick_with(&mut h, t(t0 + 20)).unwrap();
+    assert_eq!(
+        statuses(&tick),
+        [
+            st("delivered", "installed_engine"),
+            st("deliver_requested", "second_pass")
+        ]
+    );
+    assert_eq!(h.starts(), 2);
+    assert_eq!(orch.status().unwrap().deliver_run.unwrap().pass, 2);
+
+    // A second pass that installed the engine again concludes: no third pass.
+    h.ended(deliver_record(3, "installed", None, engine), 0);
+    let tick = orch.tick_with(&mut h, t(t0 + 30)).unwrap();
+    assert_eq!(statuses(&tick), [st("delivered", "installed_engine")]);
+    assert_eq!(h.starts(), 2);
+    assert!(orch.status().unwrap().deliver_run.is_none());
+
+    // The usual case: the second pass installs the pair.
+    emit_unit_event(
+        &orch,
+        "merged:u-f",
+        "unit_merged",
+        json!({"unit": "u-f"}),
+        t0 + 40,
+    );
+    orch.tick_with(&mut h, t(t0 + 41)).unwrap();
+    h.ended(
+        deliver_record(
+            4,
+            "installed",
+            None,
+            json!({"target": "/usr/local/bin/ont"}),
+        ),
+        0,
+    );
+    orch.tick_with(&mut h, t(t0 + 50)).unwrap();
+    h.ended(deliver_record(5, "installed", None, json!({})), 0);
+    let tick = orch.tick_with(&mut h, t(t0 + 60)).unwrap();
+    assert_eq!(statuses(&tick), [st("delivered", "installed")]);
+    assert_eq!(h.starts(), 4);
+    assert!(orch.status().unwrap().deliver_run.is_none());
+    assert!(h.applies().is_empty());
+}
+
+// spec: specs/ap/orchestrate.md#R22
+#[test]
+fn r22_a_busy_delivery_is_asked_again_then_left_to_the_timer_without_a_finding() {
+    let dir = TempDir::new("deliver-busy");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(deliver_rule()).unwrap();
+    let t0 = 1_796_000_000;
+    emit_unit_event(
+        &orch,
+        "merged:u-b",
+        "unit_merged",
+        json!({"unit": "u-b"}),
+        t0,
+    );
+    let mut h = DeliverHost::new(None);
+    orch.tick_with(&mut h, t(t0 + 10)).unwrap();
+
+    let mut at = 10;
+    for (n, code) in ["busy", "attempt_running"].iter().enumerate() {
+        at += 1;
+        h.ended(deliver_record(at, "refused", Some(code), json!({})), 2);
+        let tick = orch.tick_with(&mut h, t(t0 + at * 100)).unwrap();
+        assert_eq!(statuses(&tick), [st("deliver_retry", code)]);
+        // Not asked in the tick that read the refusal: on the next one.
+        assert_eq!(h.starts(), n + 1);
+        let tick = orch.tick_with(&mut h, t(t0 + at * 100 + 1)).unwrap();
+        assert_eq!(
+            statuses(&tick),
+            [st("deliver_requested", &format!("retry_{}", n + 1))]
+        );
+        assert_eq!(h.starts(), n + 2);
+    }
+    // Past the rule's two retries the timer is left to deliver it: no finding, no event, no line.
+    h.ended(
+        deliver_record(99, "refused", Some("build_busy"), json!({})),
+        3,
+    );
+    let tick = orch.tick_with(&mut h, t(t0 + 10_000)).unwrap();
+    assert_eq!(statuses(&tick), [st("skipped", "left_to_timer:build_busy")]);
+    assert_eq!(tick.fallback_fired, 0);
+    assert_eq!(h.starts(), 3);
+    assert!(orch.status().unwrap().deliver_run.is_none());
+    assert!(h.applies().is_empty());
+    let state = state_of(dir.path());
+    assert!(state.inbox.iter().all(|e| e.event_kind != DELIVER_TERMINAL));
+    assert!(state.outbox_pending.is_empty());
+    assert!(!dir.path().join("outbox.jsonl").exists());
+}
+
+/// One delivery that ends with `record` and `exit`, after one request: the tick that reads its
+/// end, the host and the state after it. The store answers `store` in order.
+fn deliver_once(
+    tag: &str,
+    record: Option<Value>,
+    exit: i32,
+    store: Vec<(bool, Value)>,
+) -> (ap::orchestrate::TickReport, DeliverHost, DurableState) {
+    let dir = TempDir::new(tag);
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(deliver_rule()).unwrap();
+    let t0 = 1_796_000_000;
+    emit_unit_event(
+        &orch,
+        "merged:u-t",
+        "unit_merged",
+        json!({"unit": "u-t"}),
+        t0,
+    );
+    let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
+    orch.tick_with(&mut h, t(t0 + 10)).unwrap();
+    match record {
+        Some(r) => h.ended(r, exit),
+        None => {
+            h.active = "failed";
+            h.exit = exit;
+        }
+    }
+    h.store = store.into();
+    let tick = orch.tick_with(&mut h, t(t0 + 1_000)).unwrap();
+    (tick, h, state_of(dir.path()))
+}
+
+// spec: specs/ap/orchestrate.md#R22
+#[test]
+fn r22_every_terminal_end_opens_a_finding_and_emits_deliver_terminal() {
+    let cases: Vec<(Value, i32, &str)> = vec![
+        (
+            deliver_record(1, "failed", Some("ap_exit_1"), json!({})),
+            4,
+            "failed:ap_exit_1",
+        ),
+        (
+            deliver_record(1, "failed_restored", Some("ap_exit_1"), json!({})),
+            3,
+            "failed_restored:ap_exit_1",
+        ),
+        (
+            deliver_record(1, "not_started", Some("install_busy"), json!({})),
+            3,
+            "not_started:install_busy",
+        ),
+        (
+            deliver_record(1, "unrecorded", None, json!({})),
+            5,
+            "unrecorded",
+        ),
+        (
+            deliver_record(1, "refused", Some("suppressed"), json!({})),
+            3,
+            "refused:suppressed",
+        ),
+        (
+            deliver_record(1, "refused", Some("held_by_rollback"), json!({})),
+            2,
+            "refused:held_by_rollback",
+        ),
+        (
+            deliver_record(1, "refused", Some("not_accepted"), json!({})),
+            2,
+            "refused:not_accepted",
+        ),
+        (
+            deliver_record(1, "refused", Some("pair_differs"), json!({})),
+            3,
+            "refused:pair_differs",
+        ),
+        (
+            deliver_record(1, "refused", Some("attempts_exhausted"), json!({})),
+            3,
+            "refused:attempts_exhausted",
+        ),
+        (
+            deliver_record(1, "failed", Some("roles_install_failed"), json!({})),
+            4,
+            "failed:roles_install_failed",
+        ),
+        (
+            deliver_record(1, "installed", Some("units_failed"), json!({"units": []})),
+            0,
+            "installed:units_failed",
+        ),
+        (
+            deliver_record(
+                1,
+                "current",
+                None,
+                json!({"merges": {"marked": 0, "already": 0, "unrecorded": 0, "failed": 2, "error": "x"}}),
+            ),
+            0,
+            "current:merges_failed",
+        ),
+    ];
+    for (n, (record, exit, reason)) in cases.into_iter().enumerate() {
+        let install = record["install"].clone();
+        let (tick, h, state) = deliver_once(
+            &format!("deliver-terminal-{n}"),
+            Some(record),
+            exit,
+            vec![(true, applied_answer("applied"))],
+        );
+        assert_eq!(
+            statuses(&tick),
+            [st("effect_failed", reason), st("fallback_fired", reason)],
+            "{reason}"
+        );
+        assert_eq!(tick.fallback_fired, 1);
+        // The finding: open_finding as agent ap-orchestrate claiming role lead, one key a reason.
+        let applies = h.applies();
+        assert_eq!(applies.len(), 1, "{reason}");
+        let body = applies[0];
+        assert_eq!(body["action_type"], "open_finding");
+        assert_eq!(
+            (body["agent"].as_str(), body["role"].as_str()),
+            (Some("ap-orchestrate"), Some("lead"))
+        );
+        let p = &body["parameters"];
+        let key = format!("deliver-run-{}", reason.replace([':', '_'], "-"));
+        assert_eq!(p["finding"]["native_key"], key.as_str(), "{reason}");
+        assert_eq!(
+            (p["kind"].as_str(), p["severity"].as_str()),
+            (Some("incident"), Some("act"))
+        );
+        assert_eq!(p["detector"], "ap-deliver-run");
+        assert!(p["summary"].as_str().unwrap().contains(reason));
+        assert!(
+            h.calls
+                .iter()
+                .any(|c| c.program == "ont" && c.args[..3] == ["action", "apply", "--client"])
+        );
+        // The event of P13, in the inbox, and the fallback line staged once.
+        let ev: Vec<_> = state
+            .inbox
+            .iter()
+            .filter(|e| e.event_kind == DELIVER_TERMINAL)
+            .collect();
+        assert_eq!(ev.len(), 1, "{reason}");
+        assert!(ev[0].id.starts_with("deliver-terminal:"));
+        assert_eq!(ev[0].payload["reason"], reason);
+        assert_eq!(ev[0].payload["event"], "merged:u-t");
+        assert_eq!(ev[0].payload["finding"], key.as_str());
+        assert_eq!(ev[0].payload["install"], install);
+        assert!(state.deliver_run.is_none(), "{reason}");
+        assert_eq!(h.starts(), 1, "{reason}");
+    }
+}
+
+// spec: specs/ap/orchestrate.md#R22
+#[test]
+fn r22_a_finding_in_use_is_seen_again_or_reopened_and_a_busy_store_waits() {
+    let refused = |code: &str| (false, json!({"status": "refused", "code": code}));
+    let failed = deliver_record(1, "failed", None, json!({}));
+
+    // A key in use: seen again.
+    let (tick, h, _) = deliver_once(
+        "deliver-seen",
+        Some(failed.clone()),
+        4,
+        vec![
+            refused("revision_conflict"),
+            (true, applied_answer("applied")),
+        ],
+    );
+    let verbs: Vec<_> = h
+        .applies()
+        .iter()
+        .map(|b| b["action_type"].clone())
+        .collect();
+    assert_eq!(verbs, ["open_finding", "see_finding_again"]);
+    assert_eq!(tick.executions[0].reason.as_deref(), Some("failed"));
+
+    // A key of a closed finding: reopened.
+    let (_, h, _) = deliver_once(
+        "deliver-reopen",
+        Some(failed.clone()),
+        4,
+        vec![
+            refused("revision_conflict"),
+            refused("finding_not_live"),
+            (true, applied_answer("applied")),
+        ],
+    );
+    let verbs: Vec<_> = h
+        .applies()
+        .iter()
+        .map(|b| b["action_type"].clone())
+        .collect();
+    assert_eq!(
+        verbs,
+        ["open_finding", "see_finding_again", "reopen_finding"]
+    );
+
+    // A refusal of the store: the event and the line still go, the reason names the refusal.
+    let (tick, _, state) = deliver_once(
+        "deliver-refused",
+        Some(failed.clone()),
+        4,
+        vec![refused("role_not_admitted")],
+    );
+    assert_eq!(
+        tick.executions[0].reason.as_deref(),
+        Some("failed; finding_failed:role_not_admitted")
+    );
+    let ev = state
+        .inbox
+        .iter()
+        .find(|e| e.event_kind == DELIVER_TERMINAL)
+        .unwrap();
+    assert!(ev.payload["finding"].is_null());
+
+    // An unreadable answer: nothing is concluded, the next tick opens the finding.
+    let dir = TempDir::new("deliver-finding-later");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(deliver_rule()).unwrap();
+    let t0 = 1_796_000_000;
+    emit_unit_event(&orch, "merged:u-l", "unit_merged", json!({}), t0);
+    let mut h = DeliverHost::new(None);
+    orch.tick_with(&mut h, t(t0 + 10)).unwrap();
+    h.ended(failed, 4);
+    h.store = vec![(true, json!("not an answer"))].into();
+    let tick = orch.tick_with(&mut h, t(t0 + 20)).unwrap();
+    assert!(tick.executions.is_empty());
+    let pending = orch.status().unwrap().deliver_run.unwrap();
+    assert_eq!(pending.finding_tries, 1);
+    assert_eq!(pending.terminal.as_ref().unwrap().reason, "failed");
+    h.store = vec![(true, applied_answer("applied"))].into();
+    let tick = orch.tick_with(&mut h, t(t0 + 30)).unwrap();
+    assert_eq!(statuses(&tick)[0], st("effect_failed", "failed"));
+    assert!(orch.status().unwrap().deliver_run.is_none());
+    assert_eq!(h.starts(), 1);
+}
+
+// spec: specs/ap/orchestrate.md#R22
+#[test]
+fn r22_a_service_that_ends_without_a_record_is_terminal_after_the_grace() {
+    let dir = TempDir::new("deliver-norecord");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(deliver_rule()).unwrap();
+    let t0 = 1_796_000_000;
+    emit_unit_event(
+        &orch,
+        "merged:u-n",
+        "unit_merged",
+        json!({"unit": "u-n"}),
+        t0,
+    );
+    let mut h = DeliverHost::new(Some(deliver_record(0, "current", None, json!({}))));
+    orch.tick_with(&mut h, t(t0)).unwrap();
+    // Inactive, the record unchanged: within the grace the start may still be queued.
+    let tick = orch.tick_with(&mut h, t(t0 + 60)).unwrap();
+    assert!(tick.executions.is_empty());
+    assert!(orch.status().unwrap().deliver_run.is_some());
+    // After it: the service ran and wrote nothing (`invalid_input`, a crash): terminal.
+    h.active = "failed";
+    h.exit = 2;
+    h.store = vec![(true, applied_answer("applied"))].into();
+    let tick = orch.tick_with(&mut h, t(t0 + 400)).unwrap();
+    assert_eq!(statuses(&tick)[0], st("effect_failed", "no_record:exit_2"));
+    assert_eq!(
+        h.applies()[0]["parameters"]["finding"]["native_key"],
+        "deliver-run-no-record-exit-2"
+    );
+    // The record left unchanged is an earlier delivery's: the event names none of its members.
+    let state = state_of(dir.path());
+    let ev = state
+        .inbox
+        .iter()
+        .find(|e| e.event_kind == DELIVER_TERMINAL)
+        .unwrap();
+    assert_eq!(ev.payload["reason"], "no_record:exit_2");
+    assert!(ev.payload["end"].is_null() && ev.payload["install"].is_null());
+    assert!(orch.status().unwrap().deliver_run.is_none());
+}
+
+// spec: specs/ap/orchestrate.md#R22
+#[test]
+fn r22_a_start_systemctl_refuses_is_retried_then_falls_back() {
+    let dir = TempDir::new("deliver-start-fails");
+    let orch = Orchestrator::with_store(dir.path(), "/fake/sql-store");
+    orch.upsert_rule(deliver_rule()).unwrap();
+    let t0 = 1_796_000_000;
+    emit_unit_event(
+        &orch,
+        "merged:u-s",
+        "unit_merged",
+        json!({"unit": "u-s"}),
+        t0,
+    );
+    let mut h = DeliverHost::new(None);
+    h.start_exit = 5;
+    let tick = orch.tick_with(&mut h, t(t0 + 10)).unwrap();
+    assert_eq!(statuses(&tick), [st("effect_failed", "systemctl_exit_5")]);
+    // Asked again on later ticks within 1 + max_retries attempts, then the fallback line.
+    orch.tick_with(&mut h, t(t0 + 20)).unwrap();
+    let tick = orch.tick_with(&mut h, t(t0 + 30)).unwrap();
+    assert_eq!(statuses(&tick), [st("fallback_fired", "systemctl_exit_5")]);
+    assert_eq!(h.starts(), 3);
+    assert!(orch.status().unwrap().deliver_run.is_none());
+    assert!(state_of(dir.path()).inbox[0].processed);
 }
