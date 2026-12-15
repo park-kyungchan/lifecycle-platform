@@ -1,11 +1,15 @@
 //! Reads of `heads` and `history`, and the fold of history rows into whole
 //! observations.
+use crate::select::{
+    SelectRefusal, SelectRows, run_select as select_run, types_read as select_types,
+};
 use crate::{Refusal, Store, db, to_i64, to_u64};
-use ont_core::schema::SchemaPin;
+use ont_core::schema::{FunctionDef, Schema, SchemaPin, valid_name};
 use ont_core::{Change, Coverage, Knowledge, Lineage, Observation, Scope};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// One row of `history`: the change of one edit against the state before it.
 #[derive(Debug, Clone, PartialEq)]
@@ -37,6 +41,89 @@ pub struct Head {
     pub sequence: i64,
     pub scope: Scope,
     pub retracted: bool,
+}
+
+/// Admission metadata of one `heads` row without decoding its `fields`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadAccess {
+    pub key: String,
+    pub scope: Scope,
+    pub retracted: bool,
+}
+
+/// One row of the `object_<type>` view joined with `heads`, `history`, and
+/// `schema_installs`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ObjectViewRow {
+    pub key: String,
+    pub scope: Scope,
+    pub fields: BTreeMap<String, Knowledge>,
+    pub coverage: Coverage,
+    pub fresh_until: u64,
+    pub schema: SchemaPin,
+}
+
+/// Source provenance of the latest `schema_installs` row.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InstallProvenance {
+    pub source_repository: Option<String>,
+    pub source_commit: Option<String>,
+    pub source_path: Option<String>,
+}
+
+/// Filter for [`DomainRead::action_log_page`]: applied rows newest first
+/// (`ORDER BY seq DESC`), optionally bounded by `before_seq` (`<` unless
+/// `inclusive` is true), `action_id`, and `(object_type, key)`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActionLogQuery {
+    pub before_seq: Option<i64>,
+    pub inclusive: bool,
+    pub action_id: Option<String>,
+    pub object: Option<(String, String)>,
+}
+
+/// One applied row of `action_log` returned by [`DomainRead::action_log_page`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppliedAction {
+    pub seq: i64,
+    pub action_id: String,
+    pub action_type: String,
+    pub domain: String,
+    pub schema_domain: String,
+    pub schema_version: u64,
+    pub actor: Value,
+    pub submitted_at: u64,
+    pub parameters: Value,
+    pub basis: Value,
+    pub edits: Value,
+    pub outcome: String,
+    pub functions: Value,
+}
+
+/// Filter for [`DomainRead::refused_actions_page`]: refused rows newest first
+/// (`ORDER BY seq DESC`), optionally bounded by `before_seq` (`<` unless
+/// `inclusive` is true) and requiring a non-null `request_id`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RefusedActionsQuery {
+    pub before_seq: Option<i64>,
+    pub inclusive: bool,
+    pub require_request_id: bool,
+}
+
+/// One refused row of `action_log` returned by [`DomainRead::refused_actions_page`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefusedAction {
+    pub seq: i64,
+    pub action_type: String,
+    pub domain: String,
+    pub schema_version: u64,
+    pub actor: Value,
+    pub submitted_at: u64,
+    pub parameters: Value,
+    pub basis: Value,
+    pub code: Option<String>,
+    pub failed: Option<Value>,
+    pub request_id: Option<String>,
 }
 
 /// Fold history rows into whole observations: from an empty map, apply each
@@ -92,6 +179,18 @@ fn decode_scope(raw: &str, domain: &str) -> Result<Scope, Refusal> {
     }
 }
 
+fn decode_retracted(value: i64) -> Result<bool, Refusal> {
+    match value {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(Refusal::store_failure()),
+    }
+}
+
+fn limit_i64(limit: usize) -> i64 {
+    i64::try_from(limit).unwrap_or(i64::MAX)
+}
+
 /// The head row of an object, decoded; a row that does not decode is `store_failure`.
 pub(crate) fn read_head(
     connection: &Connection,
@@ -109,11 +208,7 @@ pub(crate) fn read_head(
     let Some((fields, revision, sequence, scope, retracted)) = row else {
         return Ok(None);
     };
-    let retracted = match retracted {
-        0 => false,
-        1 => true,
-        _ => return Err(Refusal::store_failure()),
-    };
+    let retracted = decode_retracted(retracted)?;
     let fields: BTreeMap<String, Knowledge> = decode(&fields)?;
     if fields.keys().any(String::is_empty) || (retracted && !fields.is_empty()) {
         return Err(Refusal::store_failure());
@@ -127,6 +222,342 @@ pub(crate) fn read_head(
         scope: decode_scope(&scope, domain)?,
         retracted,
     }))
+}
+
+/// Admission metadata of an object's head without reading or decoding `fields`.
+pub(crate) fn read_head_access(
+    connection: &Connection,
+    domain: &str,
+    object_type: &str,
+    key: &str,
+) -> Result<Option<HeadAccess>, Refusal> {
+    let row: Option<(String, i64)> = db(connection
+        .query_row(
+            "SELECT scope,retracted FROM heads WHERE type=?1 AND key=?2",
+            params![object_type, key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional())?;
+    let Some((scope, retracted)) = row else {
+        return Ok(None);
+    };
+    Ok(Some(HeadAccess {
+        key: key.to_string(),
+        scope: decode_scope(&scope, domain)?,
+        retracted: decode_retracted(retracted)?,
+    }))
+}
+
+/// Heads of `object_type` in key order (retracted included), without reading `fields`.
+pub(crate) fn read_scan_heads(
+    connection: &Connection,
+    domain: &str,
+    object_type: &str,
+    after_key: Option<&str>,
+    limit: usize,
+) -> Result<Vec<HeadAccess>, Refusal> {
+    let limit = limit_i64(limit);
+    let (sql, args): (&str, Vec<SqlValue>) = match after_key {
+        Some(after) => (
+            "SELECT key,scope,retracted FROM heads WHERE type=?1 AND key>?2 ORDER BY key LIMIT ?3",
+            vec![
+                SqlValue::Text(object_type.to_string()),
+                SqlValue::Text(after.to_string()),
+                SqlValue::Integer(limit),
+            ],
+        ),
+        None => (
+            "SELECT key,scope,retracted FROM heads WHERE type=?1 ORDER BY key LIMIT ?2",
+            vec![
+                SqlValue::Text(object_type.to_string()),
+                SqlValue::Integer(limit),
+            ],
+        ),
+    };
+    let mut stmt = db(connection.prepare(sql))?;
+    let raw = db(stmt.query_map(params_from_iter(args), |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    }))?;
+    let mut out = Vec::new();
+    for row in raw {
+        let (key, scope, retracted) = db(row)?;
+        out.push(HeadAccess {
+            key,
+            scope: decode_scope(&scope, domain)?,
+            retracted: decode_retracted(retracted)?,
+        });
+    }
+    Ok(out)
+}
+
+/// Non-retracted keys of `object_type` in key order, up to `limit`.
+pub(crate) fn read_live_keys(
+    connection: &Connection,
+    object_type: &str,
+    limit: usize,
+) -> Result<Vec<String>, Refusal> {
+    let mut stmt = db(connection
+        .prepare("SELECT key FROM heads WHERE type=?1 AND retracted=0 ORDER BY key LIMIT ?2"))?;
+    let raw = db(stmt.query_map(params![object_type, limit_i64(limit)], |r| {
+        r.get::<_, String>(0)
+    }))?;
+    let mut out = Vec::new();
+    for row in raw {
+        out.push(db(row)?);
+    }
+    Ok(out)
+}
+
+/// One page of `object_<object_type>` joined with `heads`, `history`, and
+/// `schema_installs`, in key order.
+pub(crate) fn read_object_view_page(
+    connection: &Connection,
+    domain: &str,
+    object_type: &str,
+    after_key: Option<&str>,
+    limit: usize,
+) -> Result<Vec<ObjectViewRow>, Refusal> {
+    if !valid_name(object_type) {
+        return Err(Refusal::store_failure());
+    }
+    let limit = limit_i64(limit);
+    let (sql, args) = match after_key {
+        Some(after) => (
+            format!(
+                "SELECT o._key, o._scope, hd.fields, hi.coverage, hi.fresh_until, hi.schema_version, s.sha256 \
+                 FROM \"object_{object_type}\" o JOIN heads hd ON hd.sequence=o._sequence \
+                 JOIN history hi ON hi.sequence=o._sequence \
+                 JOIN schema_installs s ON s.version=hi.schema_version \
+                 WHERE o._key > ?1 ORDER BY o._key LIMIT ?2"
+            ),
+            vec![SqlValue::Text(after.to_string()), SqlValue::Integer(limit)],
+        ),
+        None => (
+            format!(
+                "SELECT o._key, o._scope, hd.fields, hi.coverage, hi.fresh_until, hi.schema_version, s.sha256 \
+                 FROM \"object_{object_type}\" o JOIN heads hd ON hd.sequence=o._sequence \
+                 JOIN history hi ON hi.sequence=o._sequence \
+                 JOIN schema_installs s ON s.version=hi.schema_version \
+                 ORDER BY o._key LIMIT ?1"
+            ),
+            vec![SqlValue::Integer(limit)],
+        ),
+    };
+    let mut stmt = db(connection.prepare(&sql))?;
+    let raw = db(stmt.query_map(params_from_iter(args), |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, String>(6)?,
+        ))
+    }))?;
+    let mut out = Vec::new();
+    for row in raw {
+        let (key, scope, fields, coverage, fresh_until, version, sha256) = db(row)?;
+        out.push(ObjectViewRow {
+            key,
+            scope: decode_scope(&scope, domain)?,
+            fields: decode(&fields)?,
+            coverage: decode_word(coverage)?,
+            fresh_until: to_u64(fresh_until)?,
+            schema: SchemaPin {
+                domain: domain.to_string(),
+                version: to_u64(version)?,
+                sha256,
+            },
+        });
+    }
+    Ok(out)
+}
+
+/// Provenance of the latest `schema_installs` row.
+pub(crate) fn read_latest_install_provenance(
+    connection: &Connection,
+) -> Result<InstallProvenance, Refusal> {
+    db(connection.query_row(
+        "SELECT source_repository,source_commit,source_path FROM schema_installs ORDER BY version DESC LIMIT 1",
+        [],
+        |r| {
+            Ok(InstallProvenance {
+                source_repository: r.get(0)?,
+                source_commit: r.get(1)?,
+                source_path: r.get(2)?,
+            })
+        },
+    ))
+}
+
+/// Filtered page of applied `action_log` rows, newest first.
+pub(crate) fn read_action_log_page(
+    connection: &Connection,
+    query: &ActionLogQuery,
+    limit: usize,
+) -> Result<Vec<AppliedAction>, Refusal> {
+    let mut sql = String::from(
+        "SELECT seq,action_id,action_type,domain,schema_domain,schema_version,actor,submitted_at,parameters,basis,edits,outcome,functions \
+         FROM action_log WHERE outcome='applied'",
+    );
+    let mut args = Vec::new();
+    if let Some(bound) = query.before_seq {
+        args.push(SqlValue::Integer(bound));
+        let op = if query.inclusive { "<=" } else { "<" };
+        sql.push_str(&format!(" AND seq {op} ?{}", args.len()));
+    }
+    if let Some(action_id) = &query.action_id {
+        args.push(SqlValue::Text(action_id.clone()));
+        sql.push_str(&format!(" AND action_id = ?{}", args.len()));
+    }
+    if let Some((object_type, key)) = &query.object {
+        args.push(SqlValue::Text(object_type.clone()));
+        args.push(SqlValue::Text(key.clone()));
+        sql.push_str(&format!(
+            " AND seq IN (SELECT e.action_seq FROM action_edits e JOIN history h ON h.sequence = e.history_sequence WHERE h.type = ?{} AND h.key = ?{})",
+            args.len() - 1,
+            args.len()
+        ));
+    }
+    args.push(SqlValue::Integer(limit_i64(limit)));
+    sql.push_str(&format!(" ORDER BY seq DESC LIMIT ?{}", args.len()));
+    let mut stmt = db(connection.prepare(&sql))?;
+    let raw = db(stmt.query_map(params_from_iter(args), |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, i64>(7)?,
+            r.get::<_, String>(8)?,
+            r.get::<_, String>(9)?,
+            r.get::<_, String>(10)?,
+            r.get::<_, String>(11)?,
+            r.get::<_, String>(12)?,
+        ))
+    }))?;
+    let mut out = Vec::new();
+    for row in raw {
+        let (
+            seq,
+            action_id,
+            action_type,
+            domain,
+            schema_domain,
+            schema_version,
+            actor,
+            submitted_at,
+            parameters,
+            basis,
+            edits,
+            outcome,
+            functions,
+        ) = db(row)?;
+        out.push(AppliedAction {
+            seq,
+            action_id,
+            action_type,
+            domain,
+            schema_domain,
+            schema_version: to_u64(schema_version)?,
+            actor: decode(&actor)?,
+            submitted_at: to_u64(submitted_at)?,
+            parameters: decode(&parameters)?,
+            basis: decode(&basis)?,
+            edits: decode(&edits)?,
+            outcome,
+            functions: decode(&functions)?,
+        });
+    }
+    Ok(out)
+}
+
+/// Filtered page of refused `action_log` rows, newest first.
+pub(crate) fn read_refused_actions_page(
+    connection: &Connection,
+    query: &RefusedActionsQuery,
+    limit: usize,
+) -> Result<Vec<RefusedAction>, Refusal> {
+    let mut sql = String::from(
+        "SELECT seq,action_type,domain,schema_version,actor,submitted_at,parameters,basis,code,failed,request_id \
+         FROM action_log WHERE outcome='refused'",
+    );
+    let mut args = Vec::new();
+    if let Some(bound) = query.before_seq {
+        args.push(SqlValue::Integer(bound));
+        let op = if query.inclusive { "<=" } else { "<" };
+        sql.push_str(&format!(" AND seq {op} ?{}", args.len()));
+    }
+    if query.require_request_id {
+        sql.push_str(" AND request_id IS NOT NULL");
+    }
+    args.push(SqlValue::Integer(limit_i64(limit)));
+    sql.push_str(&format!(" ORDER BY seq DESC LIMIT ?{}", args.len()));
+    let mut stmt = db(connection.prepare(&sql))?;
+    let raw = db(stmt.query_map(params_from_iter(args), |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
+            r.get::<_, Option<String>>(8)?,
+            r.get::<_, Option<String>>(9)?,
+            r.get::<_, Option<String>>(10)?,
+        ))
+    }))?;
+    let mut out = Vec::new();
+    for row in raw {
+        let (
+            seq,
+            action_type,
+            domain,
+            schema_version,
+            actor,
+            submitted_at,
+            parameters,
+            basis,
+            code,
+            failed,
+            request_id,
+        ) = db(row)?;
+        let failed = failed.as_deref().map(decode).transpose()?;
+        out.push(RefusedAction {
+            seq,
+            action_type,
+            domain,
+            schema_version: to_u64(schema_version)?,
+            actor: decode(&actor)?,
+            submitted_at: to_u64(submitted_at)?,
+            parameters: decode(&parameters)?,
+            basis: decode(&basis)?,
+            code,
+            failed,
+            request_id,
+        });
+    }
+    Ok(out)
+}
+
+/// The highest `seq` of an applied `action_log` row, none when no action applied.
+pub(crate) fn read_last_applied_seq(connection: &Connection) -> Result<Option<u64>, Refusal> {
+    let seq: Option<i64> = db(connection.query_row(
+        "SELECT MAX(seq) FROM action_log WHERE outcome='applied'",
+        [],
+        |r| r.get(0),
+    ))?;
+    seq.map(to_u64).transpose()
 }
 
 impl Store {
@@ -154,15 +585,14 @@ impl Store {
 /// The columns of a history row, with its install's sha256.
 const ROW_SQL: &str = "SELECT h.sequence,h.type,h.key,h.revision,h.source_revision,h.observed_at,h.fresh_until,h.change,h.supersedes,h.coverage,h.fields,h.lineage,h.ingested_at,h.schema_version,s.sha256 FROM history h JOIN schema_installs s ON s.version=h.schema_version";
 
-/// The history rows a `WHERE` clause over `h` selects, decoded, in `sequence` order.
-fn rows_where(
+/// Run a `ROW_SQL` query and decode each row.
+fn query_history_rows(
     connection: &Connection,
     domain: &str,
-    condition: &str,
+    sql: &str,
     values: impl rusqlite::Params,
 ) -> Result<Vec<HistoryRow>, Refusal> {
-    let mut stmt =
-        db(connection.prepare(&format!("{ROW_SQL} WHERE {condition} ORDER BY h.sequence")))?;
+    let mut stmt = db(connection.prepare(sql))?;
     type Raw = (
         i64,
         String,
@@ -240,6 +670,46 @@ fn rows_where(
         });
     }
     Ok(rows)
+}
+
+/// The history rows a `WHERE` clause over `h` selects, decoded, in `sequence` order.
+fn rows_where(
+    connection: &Connection,
+    domain: &str,
+    condition: &str,
+    values: impl rusqlite::Params,
+) -> Result<Vec<HistoryRow>, Refusal> {
+    query_history_rows(
+        connection,
+        domain,
+        &format!("{ROW_SQL} WHERE {condition} ORDER BY h.sequence"),
+        values,
+    )
+}
+
+/// One page of `history` rows in descending `sequence` order, optionally
+/// strictly below `before_seq`.
+pub(crate) fn read_history_page(
+    connection: &Connection,
+    domain: &str,
+    before_seq: Option<i64>,
+    limit: usize,
+) -> Result<Vec<HistoryRow>, Refusal> {
+    let limit = limit_i64(limit);
+    match before_seq {
+        Some(seq) => query_history_rows(
+            connection,
+            domain,
+            &format!("{ROW_SQL} WHERE h.sequence < ?1 ORDER BY h.sequence DESC LIMIT ?2"),
+            params![seq, limit],
+        ),
+        None => query_history_rows(
+            connection,
+            domain,
+            &format!("{ROW_SQL} ORDER BY h.sequence DESC LIMIT ?1"),
+            params![limit],
+        ),
+    }
 }
 
 /// An object's history rows in `sequence` order, every folded observation
@@ -351,17 +821,12 @@ impl Snapshot {
     /// The highest `seq` of an applied `action_log` row in this snapshot,
     /// none when no action applied (`specs/ont/store-sql.md` R36).
     pub fn last_applied_seq(&self) -> Result<Option<u64>, Refusal> {
-        let seq: Option<i64> = db(self.connection.query_row(
-            "SELECT MAX(seq) FROM action_log WHERE outcome='applied'",
-            [],
-            |r| r.get(0),
-        ))?;
-        seq.map(to_u64).transpose()
+        read_last_applied_seq(&self.connection)
     }
 }
 
-/// The reads of one domain's file that a snapshot and a write transaction
-/// both answer (`specs/ont/store-sql.md` R28).
+/// Backend-agnostic reads of one domain that both a snapshot and a write
+/// transaction answer (`specs/ont/store-sql.md` R28).
 pub trait DomainRead {
     /// An object's head, a retracted one too (`retracted: true`).
     fn head(&self, object_type: &str, key: &str) -> Result<Option<Head>, Refusal>;
@@ -370,8 +835,65 @@ pub trait DomainRead {
     /// The history row of a head: the row with its `sequence`, of its object
     /// and revision; none is `store_failure`.
     fn head_row(&self, head: &Head) -> Result<HistoryRow, Refusal>;
-    /// The connection the reads run on.
-    fn connection(&self) -> &Connection;
+    /// Admission metadata (`scope`, `retracted`) of one head without decoding `fields`.
+    fn head_access(&self, object_type: &str, key: &str) -> Result<Option<HeadAccess>, Refusal>;
+    /// Heads of `object_type` in key order (retracted included), after `after_key`, up to `limit`.
+    fn scan_heads(
+        &self,
+        object_type: &str,
+        after_key: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<HeadAccess>, Refusal>;
+    /// Non-retracted keys of `object_type` in key order, up to `limit`.
+    fn live_keys(&self, object_type: &str, limit: usize) -> Result<Vec<String>, Refusal>;
+    /// One page of `object_<object_type>` joined with `heads`, `history`, and
+    /// `schema_installs`, after `after_key`, in key order, up to `limit`.
+    fn object_view_page(
+        &self,
+        object_type: &str,
+        after_key: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ObjectViewRow>, Refusal>;
+    /// Source provenance of the latest `schema_installs` row.
+    fn latest_install_provenance(&self) -> Result<InstallProvenance, Refusal>;
+    /// One page of `history` rows in descending `sequence` order, optionally below `before_seq`.
+    fn history_page(
+        &self,
+        before_seq: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<HistoryRow>, Refusal>;
+    /// Filtered page of applied `action_log` rows, newest first, up to `limit`.
+    fn action_log_page(
+        &self,
+        query: &ActionLogQuery,
+        limit: usize,
+    ) -> Result<Vec<AppliedAction>, Refusal>;
+    /// Filtered page of refused `action_log` rows, newest first, up to `limit`.
+    fn refused_actions_page(
+        &self,
+        query: &RefusedActionsQuery,
+        limit: usize,
+    ) -> Result<Vec<RefusedAction>, Refusal>;
+    /// The object types whose views a SQL function reads (`specs/ont/fn.md` R41).
+    fn types_read(
+        &self,
+        schema: &Schema,
+        def: &FunctionDef,
+    ) -> Result<BTreeSet<String>, SelectRefusal>;
+    /// Run a SQL function SELECT over the domain's views (`specs/ont/store-sql.md` R33-R35).
+    fn run_select(
+        &self,
+        schema: &Schema,
+        def: &FunctionDef,
+        args: &BTreeMap<String, Value>,
+        now: u64,
+    ) -> Result<SelectRows, SelectRefusal>;
+    /// The applied rows of `action_log` (R29); refused rows are not counted.
+    fn action_count(&self) -> Result<usize, Refusal>;
+    /// The `action_log` row of `action_id` (R30).
+    fn find_action(&self, action_id: &str) -> Result<Option<LoggedAction>, Refusal>;
+    /// The highest `seq` of an applied `action_log` row, none when no action applied (R36, R37).
+    fn last_applied_seq(&self) -> Result<Option<u64>, Refusal>;
 }
 
 impl DomainRead for Snapshot {
@@ -384,8 +906,88 @@ impl DomainRead for Snapshot {
     fn head_row(&self, head: &Head) -> Result<HistoryRow, Refusal> {
         Snapshot::head_row(self, head)
     }
-    fn connection(&self) -> &Connection {
-        Snapshot::connection(self)
+    fn head_access(&self, object_type: &str, key: &str) -> Result<Option<HeadAccess>, Refusal> {
+        read_head_access(&self.connection, &self.domain, object_type, key)
+    }
+    fn scan_heads(
+        &self,
+        object_type: &str,
+        after_key: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<HeadAccess>, Refusal> {
+        read_scan_heads(
+            &self.connection,
+            &self.domain,
+            object_type,
+            after_key,
+            limit,
+        )
+    }
+    fn live_keys(&self, object_type: &str, limit: usize) -> Result<Vec<String>, Refusal> {
+        read_live_keys(&self.connection, object_type, limit)
+    }
+    fn object_view_page(
+        &self,
+        object_type: &str,
+        after_key: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ObjectViewRow>, Refusal> {
+        read_object_view_page(
+            &self.connection,
+            &self.domain,
+            object_type,
+            after_key,
+            limit,
+        )
+    }
+    fn latest_install_provenance(&self) -> Result<InstallProvenance, Refusal> {
+        read_latest_install_provenance(&self.connection)
+    }
+    fn history_page(
+        &self,
+        before_seq: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<HistoryRow>, Refusal> {
+        read_history_page(&self.connection, &self.domain, before_seq, limit)
+    }
+    fn action_log_page(
+        &self,
+        query: &ActionLogQuery,
+        limit: usize,
+    ) -> Result<Vec<AppliedAction>, Refusal> {
+        read_action_log_page(&self.connection, query, limit)
+    }
+    fn refused_actions_page(
+        &self,
+        query: &RefusedActionsQuery,
+        limit: usize,
+    ) -> Result<Vec<RefusedAction>, Refusal> {
+        read_refused_actions_page(&self.connection, query, limit)
+    }
+    fn types_read(
+        &self,
+        schema: &Schema,
+        def: &FunctionDef,
+    ) -> Result<BTreeSet<String>, SelectRefusal> {
+        select_types(&self.connection, schema, def)
+    }
+    fn run_select(
+        &self,
+        schema: &Schema,
+        def: &FunctionDef,
+        args: &BTreeMap<String, Value>,
+        now: u64,
+    ) -> Result<SelectRows, SelectRefusal> {
+        select_run(&self.connection, schema, def, args, now)
+    }
+    fn action_count(&self) -> Result<usize, Refusal> {
+        Snapshot::action_count(self)
+    }
+    fn find_action(&self, action_id: &str) -> Result<Option<LoggedAction>, Refusal> {
+        Snapshot::find_action(self, action_id)
+    }
+    fn last_applied_seq(&self) -> Result<Option<u64>, Refusal> {
+        Snapshot::last_applied_seq(self)
     }
 }
 

@@ -726,19 +726,14 @@ fn run_source_sql(store: &mut ont_sql::Store, schema: &Schema, name: &str, now: 
 /// type's in key order; more than [`MAX_EXISTING_HEADS`] in all fails the
 /// source at the type that passes the bound.
 fn live_heads(
-    w: &ont_sql::Write<'_>,
+    w: &dyn DomainRead,
     namespace: &ont_core::Namespace,
     owned: &[String],
 ) -> Result<Result<Vec<Id>, (String, String)>, ont_sql::Refusal> {
     let mut existing: Vec<Id> = Vec::new();
-    let connection = DomainRead::connection(w);
     for type_name in owned {
-        let mut stmt = sql_db(
-            connection.prepare("SELECT key FROM heads WHERE type=?1 AND retracted=0 ORDER BY key"),
-        )?;
-        let mut rows = sql_db(stmt.query([type_name]))?;
-        while let Some(row) = sql_db(rows.next())? {
-            let key: String = sql_db(row.get(0))?;
+        let remaining = MAX_EXISTING_HEADS + 1 - existing.len();
+        for key in w.live_keys(type_name, remaining)? {
             existing.push(Id {
                 object_type: type_name.clone(),
                 namespace: namespace.clone(),
@@ -750,24 +745,6 @@ fn live_heads(
         }
     }
     Ok(Ok(existing))
-}
-
-/// SQLITE_BUSY is `store_busy`; any other SQLite error `store_failure`.
-fn sql_db<T>(result: ont_sql::rusqlite::Result<T>) -> Result<T, ont_sql::Refusal> {
-    result.map_err(|e| {
-        let code = match e {
-            ont_sql::rusqlite::Error::SqliteFailure(f, _)
-                if f.code == ont_sql::rusqlite::ErrorCode::DatabaseBusy =>
-            {
-                "store_busy"
-            }
-            _ => "store_failure",
-        };
-        ont_sql::Refusal {
-            code,
-            violations: vec![],
-        }
-    })
 }
 
 /// `N` of a revision `r<N>@<written_at>`.
