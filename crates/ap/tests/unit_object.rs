@@ -5510,8 +5510,8 @@ fn r53_design_not_reviewed_refuses_ready_until_a_plan_review_read_the_record() {
     f.modify("intent", "widgets", json!({"plan_design": reviewed}));
     let v: Value = serde_json::from_str(&ready(&mut f, "u-d1").unwrap()).unwrap();
     assert_eq!(v["state"], "ready");
-    // The record changed since: refused with the digest reviewed.
-    std::fs::write(&design, "# Design\n\nD1: one list.\nD2: sorted.\n").unwrap();
+    // The text reviewed changed since (not only appended to): refused with the digest reviewed.
+    std::fs::write(&design, "# Design\n\nD1: one sorted list.\n").unwrap();
     let e = ready(&mut f, "u-d2").unwrap_err();
     assert_eq!(
         (e.code.as_str(), &e.detail),
@@ -5566,6 +5566,134 @@ fn r53_design_not_reviewed_refuses_ready_until_a_plan_review_read_the_record() {
     let e = unmarked(&mut f, "u-d1", "r53-again").unwrap_err();
     assert_eq!(e.code, "unit_not_draft");
     assert!(!f.names().contains(&"get intent".to_owned()));
+}
+
+// spec: specs/ap/unit.md#R53
+#[test]
+fn r53_design_with_appended_section_after_accepted_look_is_reviewed() {
+    let t = Tmp::new();
+    let design = t.at("DESIGN.md");
+    let accepted = "# Design\n\nD1: one list.\n";
+    std::fs::write(&design, accepted).unwrap();
+    let path = design.to_str().unwrap().to_owned();
+    let reviewed = format!("{:x}", Sha256::digest(accepted.as_bytes()));
+    let mut f = F::new();
+    f.modify(
+        "intent",
+        "widgets",
+        json!({"design": path, "plan_design": reviewed}),
+    );
+    for key in ["u-p1", "u-p2", "u-p3"] {
+        plain_unit(&mut f, key, check("test -f list.txt", "fails_on_base"));
+    }
+    // A section appended after the accepted look: the accepted text is a prefix of the record, so ready.
+    std::fs::write(
+        &design,
+        format!("{accepted}\n## 9. Later\n\nD9: appended.\n"),
+    )
+    .unwrap();
+    let v: Value = serde_json::from_str(&ready(&mut f, "u-p1").unwrap()).unwrap();
+    assert_eq!(v["state"], "ready");
+    // A second section appended, and a record of the full 60,000 bytes whose first byte alone was accepted.
+    std::fs::write(
+        &design,
+        format!("{accepted}\n## 9. Later\n\nD9: appended.\n\n## 10. Again\n"),
+    )
+    .unwrap();
+    let v: Value = serde_json::from_str(&ready(&mut f, "u-p2").unwrap()).unwrap();
+    assert_eq!(v["state"], "ready");
+    let full = t.at("FULL.md");
+    std::fs::write(&full, "y".repeat(60_000)).unwrap();
+    f.modify(
+        "intent",
+        "widgets",
+        json!({"design": full.to_str().unwrap(), "plan_design": format!("{:x}", Sha256::digest(b"y"))}),
+    );
+    let v: Value = serde_json::from_str(&ready(&mut f, "u-p3").unwrap()).unwrap();
+    assert_eq!(v["state"], "ready");
+}
+
+// spec: specs/ap/unit.md#R53
+#[test]
+fn r53_design_with_accepted_text_edited_is_not_reviewed() {
+    let t = Tmp::new();
+    let design = t.at("DESIGN.md");
+    let accepted = "# Design\n\nD1: one list.\n";
+    let path = design.to_str().unwrap().to_owned();
+    let reviewed = format!("{:x}", Sha256::digest(accepted.as_bytes()));
+    let empty = format!("{:x}", Sha256::digest(b""));
+    let mut f = F::new();
+    plain_unit(&mut f, "u-e", check("test -f list.txt", "fails_on_base"));
+    // Accepted text edited, shortened, or with text inserted before its end (each with a section appended or not):
+    // refused, nothing fetched beyond the intent, no check run.
+    for (case, text) in [
+        ("edited", "# Design\n\nD1: two lists.\n"),
+        ("edited, appended", "# Design\n\nD1: two lists.\n\n## 9.\n"),
+        ("shortened", "# Design\n\nD1: one list"),
+        ("removed", "# Design\n"),
+        ("inserted", "# Design\n\nD0: first.\nD1: one list.\n"),
+        (
+            "inserted, appended",
+            "# Design\n\nD1: one, list.\n\n## 9.\n",
+        ),
+    ] {
+        std::fs::write(&design, text).unwrap();
+        f.modify(
+            "intent",
+            "widgets",
+            json!({"design": path, "plan_design": reviewed}),
+        );
+        f.calls.clear();
+        let e = ready(&mut f, "u-e").unwrap_err();
+        assert_eq!(
+            (e.code.as_str(), e.field.as_str(), &e.detail, &e.after),
+            (
+                "design_not_reviewed",
+                "unit",
+                &json!({"design": path, "reviewed": reviewed}),
+                &None
+            ),
+            "{case}"
+        );
+        assert_eq!(f.names(), ["get unit", "get intent"], "{case}");
+    }
+    // The empty prefix never counts: the digest of zero bytes reviews no record, an empty one neither; nor does a
+    // plan_design that is no lower-case hex digest, or none.
+    let appended = format!("{accepted}\n## 9.\n");
+    for (name, text, mark) in [
+        ("zero bytes", Some(appended.as_str()), json!(empty)),
+        ("empty record", Some(""), json!(empty)),
+        (
+            "upper case",
+            Some(&appended),
+            json!(reviewed.to_uppercase()),
+        ),
+        ("short", Some(&appended), json!(reviewed[..63])),
+        ("absent", Some(&appended), Value::Null),
+        ("unreadable", None, json!(reviewed)),
+    ] {
+        let p = match text {
+            Some(text) => {
+                std::fs::write(&design, text).unwrap();
+                path.clone()
+            }
+            None => t.at("ABSENT.md").to_str().unwrap().to_owned(),
+        };
+        f.modify(
+            "intent",
+            "widgets",
+            json!({"design": p, "plan_design": mark}),
+        );
+        let e = ready(&mut f, "u-e").unwrap_err();
+        assert_eq!(
+            (e.code.as_str(), &e.detail),
+            (
+                "design_not_reviewed",
+                &json!({"design": p, "reviewed": mark})
+            ),
+            "{name}"
+        );
+    }
 }
 
 // spec: specs/ap/unit.md#R53
