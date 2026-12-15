@@ -8,8 +8,9 @@ Verbs (each prints one JSON line on stdout; exit 0 done, 1 failed, 2 usage):
   roles                         wait for the server, then create or update the login roles corpus_writer and
                                 corpus_reader and the postgres password from secrets.json, the database corpus,
                                 extension vector and the grants (corpus_reader reads public's tables now and later)
-  probe                         {"ok","version","vector","listen"}: ok only when SELECT 1 answers, extension vector
-                                is available and the published address is 127.0.0.1:5432 alone
+  probe                         {"ok","version","vector","listen","memory"}: ok only when SELECT 1 answers,
+                                extension vector is available and the published address is 127.0.0.1:5432 alone;
+                                memory holds cgroup v2 current/anon/file/shmem/limit bytes or null when absent
   dump                          pg_dump -Fc of every database into dumps/ap-pg-<UTC stamp>.dump; keeps the newest 3
   undo [--remove-data --confirm]
                                 stop and disable ap-pg.service and the dump timer (<container>.service and
@@ -18,7 +19,8 @@ Verbs (each prints one JSON line on stdout; exit 0 done, 1 failed, 2 usage):
 
 Environment: AP_PG_DIR (default /var/lib/agent-platform/pg), AP_PG_CONTAINER (default ap-pg), RUNTIME_DIRECTORY
 (systemd's, default /run/ap-pg: where the bootstrap password lies), AP_PG_WAIT (seconds roles waits for the server,
-default 480). The docker CLI and systemctl are found on PATH.
+default 480), AP_PG_CGROUP_ROOT (default /sys/fs/cgroup: cgroup v2 root read by probe). The docker CLI and systemctl
+are found on PATH.
 
 No password is ever put in argv, stdout, stderr or a record: psql reads SQL on stdin, and roles sends SCRAM-SHA-256
 verifiers computed here, never a password, so no server log line can hold one either. The only file that holds the
@@ -74,6 +76,10 @@ def container():
 
 def run_dir():
     return (os.environ.get("RUNTIME_DIRECTORY") or "/run/ap-pg").split(":")[0]
+
+
+def cgroup_root():
+    return os.environ.get("AP_PG_CGROUP_ROOT") or "/sys/fs/cgroup"
 
 
 def first_line(data):
@@ -290,8 +296,53 @@ PROBE_SQL = (
 )
 
 
+def probe_memory():
+    """Container memory from cgroup v2 under AP_PG_CGROUP_ROOT, or None when container id or cgroup dir is absent."""
+    try:
+        cp = run(["docker", "inspect", "--format", "{{.Id}}", container()], timeout=30)
+    except Fail:
+        return None
+    if cp.returncode != 0:
+        return None
+    cid = first_line(cp.stdout)
+    if not cid or "/" in cid or "\\" in cid or cid in (".", ".."):
+        return None
+    root = cgroup_root()
+    cg_dir = None
+    for cand in (os.path.join(root, "system.slice", f"docker-{cid}.scope"), os.path.join(root, "docker", cid)):
+        if os.path.isdir(cand):
+            cg_dir = cand
+            break
+    if cg_dir is None:
+        return None
+    try:
+        with open(os.path.join(cg_dir, "memory.current"), "r", encoding="utf-8") as fh:
+            current_bytes = int(fh.read().strip())
+        stats = {}
+        with open(os.path.join(cg_dir, "memory.stat"), "r", encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) == 2:
+                    stats[parts[0]] = parts[1]
+        anon_bytes = int(stats["anon"])
+        file_bytes = int(stats["file"])
+        shmem_bytes = int(stats["shmem"])
+        with open(os.path.join(cg_dir, "memory.max"), "r", encoding="utf-8") as fh:
+            raw_max = fh.read().strip()
+        limit_bytes = None if raw_max == "max" else int(raw_max)
+    except (OSError, ValueError, KeyError):
+        return None
+    return {
+        "current_bytes": current_bytes,
+        "anon_bytes": anon_bytes,
+        "file_bytes": file_bytes,
+        "shmem_bytes": shmem_bytes,
+        "limit_bytes": limit_bytes,
+    }
+
+
 def probe(_args):
-    answer = {"ok": False, "version": None, "vector": None, "listen": []}
+    answer = {"ok": False, "version": None, "vector": None, "listen": [], "memory": None}
     selected = False
     try:
         cp = run(["docker", "port", container(), "5432/tcp"], timeout=30)
@@ -304,6 +355,7 @@ def probe(_args):
             answer["vector"] = cols[2] or None
     except Fail:
         pass
+    answer["memory"] = probe_memory()
     answer["ok"] = bool(selected and answer["vector"] and answer["listen"] == ["127.0.0.1:5432"])
     emit(answer)
     return 0 if answer["ok"] else 1
