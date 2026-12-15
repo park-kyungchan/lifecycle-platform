@@ -2,7 +2,7 @@
 //! the statements of a synthetic schema and of the corpus and work schemas.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use ont_core::schema::Schema;
-use ont_pg::ddl::{MAX_IDENT_BYTES, pg_ident};
+use ont_pg::ddl::{MAX_IDENT_BYTES, derived_names, pg_ident};
 use ont_pg::install_ddl;
 use serde_json::json;
 use std::path::Path;
@@ -135,7 +135,7 @@ fn creates_the_tables_and_the_time_functions() {
 #[test]
 fn indexes_and_statistics_per_type() {
     let ddl = install_ddl(&desk(), "ont_desk", "ont_reader").unwrap();
-    assert!(ddl.contains(&"CREATE INDEX IF NOT EXISTS \"idx_ont_desk_task_status\" ON \"ont_desk\".heads (((fields #>> '{status,value}'))) WHERE type = 'desk_task' AND NOT retracted".to_string()));
+    assert!(ddl.contains(&"CREATE INDEX IF NOT EXISTS \"idx_ont_desk_task_status\" ON \"ont_desk\".heads ((((fields #>> '{status,value}') COLLATE \"C\"))) WHERE type = 'desk_task' AND NOT retracted".to_string()));
     assert!(ddl.contains(&"CREATE INDEX IF NOT EXISTS \"idx_ont_desk_task_due\" ON \"ont_desk\".heads ((CAST((fields #>> '{due,value}') AS bigint))) WHERE type = 'desk_task' AND NOT retracted".to_string()));
     assert!(
         ddl.iter().any(|s| s.contains("\"idx_ont_desk_task_owner\"")
@@ -157,6 +157,23 @@ fn indexes_and_statistics_per_type() {
         "CREATE STATISTICS IF NOT EXISTS \"ont_desk\".\"stat_ont_desk_task\" ON type, retracted, (CAST((fields #>> '{due,value}') AS bigint))",
     );
     assert!(stat.ends_with("FROM \"ont_desk\".heads"));
+    let (indexes, stats) = derived_names(&desk()).unwrap();
+    assert_eq!(
+        indexes,
+        [
+            "idx_ont_desk_task_due",
+            "idx_ont_desk_task_owner",
+            "idx_ont_desk_task_status",
+            "idx_ont_desk_task_urgent"
+        ]
+    );
+    assert_eq!(stats, ["stat_ont_desk_person", "stat_ont_desk_task"]);
+    for name in indexes {
+        assert!(
+            ddl.iter()
+                .any(|s| s.starts_with(&format!("CREATE INDEX IF NOT EXISTS \"{name}\"")))
+        );
+    }
     // At most 8 columns and expressions.
     let work = install_ddl(&repo_schema("work.schema.json"), "work", "ont_reader").unwrap();
     for s in work.iter().filter(|s| s.starts_with("CREATE STATISTICS")) {
@@ -172,7 +189,7 @@ fn owner_rights_views() {
         find(&ddl, "CREATE VIEW \"ont_desk\".\"object_desk_task\""),
         "CREATE VIEW \"ont_desk\".\"object_desk_task\" WITH (security_invoker = false) AS SELECT key AS _key, revision AS _revision, sequence AS _sequence, scope AS _scope, \
 CAST((fields #>> '{due,value}') AS bigint) AS \"due\", (fields #> '{helpers,value}') AS \"helpers\", CAST((fields #>> '{minutes,value}') AS bigint) AS \"minutes\", \
-(fields #> '{owner,value}') AS \"owner\", (fields #>> '{status,value}') AS \"status\", (fields #>> '{title,value}') AS \"title\", \
+(fields #> '{owner,value}') AS \"owner\", ((fields #>> '{status,value}') COLLATE \"C\") AS \"status\", ((fields #>> '{title,value}') COLLATE \"C\") AS \"title\", \
 CAST(CAST((fields #>> '{urgent,value}') AS boolean) AS integer) AS \"urgent\" FROM \"ont_desk\".heads WHERE type = 'desk_task' AND NOT retracted"
     );
     let one = find(&ddl, "CREATE VIEW \"ont_desk\".\"link_task_owner\"");
