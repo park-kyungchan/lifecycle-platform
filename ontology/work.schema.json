@@ -1,7 +1,7 @@
 {
  "format": "ontology-schema/v1",
  "domain": "work",
- "version": 41,
+ "version": 42,
  "namespace": {
   "instance": "vps://palantirkc",
   "account": "root"
@@ -375,6 +375,55 @@
     "held",
     "withdrawn",
     "failed"
+   ]
+  },
+  "wave_state": {
+   "base": "string",
+   "enum": [
+    "planned",
+    "running",
+    "blocked",
+    "done"
+   ]
+  },
+  "question_target": {
+   "base": "string",
+   "enum": [
+    "user",
+    "design_lead"
+   ]
+  },
+  "question_class": {
+   "base": "string",
+   "enum": [
+    "decision",
+    "parked_act",
+    "clarification",
+    "reminder"
+   ]
+  },
+  "question_state": {
+   "base": "string",
+   "enum": [
+    "open",
+    "answered",
+    "withdrawn"
+   ]
+  },
+  "decision_kind": {
+   "base": "string",
+   "enum": [
+    "departure",
+    "choice_where_silent",
+    "waive",
+    "defer",
+    "repair_route",
+    "approval_with_reason",
+    "review_verdict",
+    "request_routing",
+    "finding_triage",
+    "scope_split",
+    "escalation"
    ]
   }
  },
@@ -1194,6 +1243,11 @@
      },
      "required": false,
      "description": "Optional round and focus metadata keyed by 1-based question index."
+    },
+    "priority": {
+     "type": "integer",
+     "required": false,
+     "description": "Order among open intents: a lower integer comes first (amend_intent_metadata)."
     }
    }
   },
@@ -1705,6 +1759,13 @@
      },
      "required": false,
      "description": "When merge_unit applied; complete_unit leaves it (version 33)."
+    },
+    "wave_ref": {
+     "type": {
+      "ref": "wave"
+     },
+     "required": false,
+     "description": "The wave the unit belongs to, beside the integer wave."
     }
    }
   },
@@ -2699,6 +2760,26 @@
      },
      "required": true,
      "description": "UTC timestamp when this pool record was last updated."
+    },
+    "soft_used_pct": {
+     "type": "integer",
+     "required": false,
+     "description": "Used percentage (0..=100) from which routing paces this pool."
+    },
+    "hard_used_pct": {
+     "type": "integer",
+     "required": false,
+     "description": "Used percentage (0..=100) from which routing stops taking this pool."
+    },
+    "reserve_floor_pct": {
+     "type": "integer",
+     "required": false,
+     "description": "Remaining percentage (0..=100) kept in reserve, never routed."
+    },
+    "budget_floor_usd_micros": {
+     "type": "integer",
+     "required": false,
+     "description": "Remaining budget in USD micros kept in reserve, never routed."
     }
    }
   },
@@ -3033,6 +3114,378 @@
       "value_type": "utc_time"
      },
      "required": false
+    }
+   }
+  },
+  "wave": {
+   "description": "One wave of an intent's work: the units a Lead runs together under one design section, its limits and its lease.",
+   "owner": "ontology",
+   "implements": [
+    "subject"
+   ],
+   "primary_key": {
+    "from": "/native_key"
+   },
+   "title": "design_heading",
+   "properties": {
+    "intent": {
+     "type": {
+      "ref": "intent"
+     },
+     "required": true,
+     "description": "The intent the wave serves."
+    },
+    "number": {
+     "type": "integer",
+     "required": true,
+     "description": "The Lead's number of the wave within its intent; a unit of the wave without wave_ref names it in its integer wave."
+    },
+    "priority": {
+     "type": "integer",
+     "required": true,
+     "description": "Order among open waves: a lower integer comes first."
+    },
+    "design_path": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 300,
+     "description": "The repository path of the design record the wave carries out."
+    },
+    "design_heading": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 200,
+     "description": "The heading of the design section that defines the wave."
+    },
+    "design_digest": {
+     "type": {
+      "value_type": "sha256_hex"
+     },
+     "required": true,
+     "description": "The sha256 of the design record as the wave was opened."
+    },
+    "plan_digest": {
+     "type": {
+      "value_type": "sha256_hex"
+     },
+     "required": false,
+     "description": "The sha256 of the wave's plan, when it has one."
+    },
+    "lead_session": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 64,
+     "description": "The session that took the wave last (take_wave)."
+    },
+    "lead_lease_until": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": false,
+     "description": "Until when that session holds the wave; close_wave sets it to the close, so no lease outlives the wave."
+    },
+    "state": {
+     "type": {
+      "value_type": "wave_state"
+     },
+     "required": true,
+     "description": "planned when opened, running once taken, blocked, or done."
+    },
+    "limits": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 200,
+     "description": "The wave's limits in words: units, hours or spend it may take."
+    },
+    "limits_extra": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 600,
+     "description": "More of the limits, when 200 bytes do not hold them."
+    },
+    "opened_by": {
+     "type": {
+      "ref": "request"
+     },
+     "required": true,
+     "description": "The current request that opened the wave."
+    },
+    "opened_at": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": true,
+     "description": "When open_wave applied."
+    },
+    "ended_at": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": false,
+     "description": "When close_wave applied."
+    },
+    "end_reason": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 600,
+     "description": "Why the wave was blocked or closed."
+    }
+   }
+  },
+  "question": {
+   "description": "One question owed an answer: to the user or to the design Lead, about an intent, a wave or a unit, open until answered or withdrawn.",
+   "owner": "ontology",
+   "implements": [
+    "subject"
+   ],
+   "primary_key": {
+    "from": "/native_key"
+   },
+   "title": "text",
+   "properties": {
+    "intent": {
+     "type": {
+      "ref": "intent"
+     },
+     "required": false,
+     "description": "The intent the question is about."
+    },
+    "wave": {
+     "type": {
+      "ref": "wave"
+     },
+     "required": false,
+     "description": "The wave the question is about."
+    },
+    "unit": {
+     "type": {
+      "ref": "unit"
+     },
+     "required": false,
+     "description": "The unit the question is about."
+    },
+    "from": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 64,
+     "description": "The session or role that asks."
+    },
+    "to": {
+     "type": {
+      "value_type": "question_target"
+     },
+     "required": true,
+     "description": "Who answers: the user, or the design Lead."
+    },
+    "class": {
+     "type": {
+      "value_type": "question_class"
+     },
+     "required": true,
+     "description": "decision, parked_act (an act that waits for its word), clarification or reminder."
+    },
+    "state": {
+     "type": {
+      "value_type": "question_state"
+     },
+     "required": true,
+     "description": "open, answered or withdrawn."
+    },
+    "text": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 1200,
+     "description": "The question in words."
+    },
+    "default_answer": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 600,
+     "description": "The answer taken when none comes by due_at."
+    },
+    "answer": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 1200,
+     "description": "The answer given, or the reason the question was withdrawn."
+    },
+    "answered_by_request": {
+     "type": {
+      "ref": "request"
+     },
+     "required": false,
+     "description": "The user's current verified request that answered (a question to the user)."
+    },
+    "answered_by_session": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 64,
+     "description": "The session that answered or withdrew it."
+    },
+    "command": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 600,
+     "description": "The command a parked act runs once answered."
+    },
+    "readback": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 600,
+     "description": "How the result of that command is read back."
+    },
+    "undo": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 600,
+     "description": "How that command is undone."
+    },
+    "due_at": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": false,
+     "description": "When an answer is due."
+    },
+    "asked_at": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": true,
+     "description": "When ask_question applied."
+    },
+    "answered_at": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": false,
+     "description": "When the question was answered or withdrawn."
+    }
+   }
+  },
+  "decision": {
+   "description": "One decision a Lead made within a wave, with its reason and basis: a departure, a choice where the page is silent, a waiver, a routing.",
+   "owner": "ontology",
+   "primary_key": {
+    "from": "/native_key"
+   },
+   "title": "statement",
+   "properties": {
+    "wave": {
+     "type": {
+      "ref": "wave"
+     },
+     "required": true,
+     "description": "The wave the decision was made in."
+    },
+    "unit": {
+     "type": {
+      "ref": "unit"
+     },
+     "required": false,
+     "description": "The unit it is about, when one."
+    },
+    "kind": {
+     "type": {
+      "value_type": "decision_kind"
+     },
+     "required": true,
+     "description": "The kind of decision."
+    },
+    "statement": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 600,
+     "description": "What was decided."
+    },
+    "reason": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 600,
+     "description": "Why."
+    },
+    "basis": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 300,
+     "description": "What it rests on: a clause, a file and line, a request."
+    },
+    "session": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 64,
+     "description": "The session that decided."
+    },
+    "at": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": true,
+     "description": "When record_decision applied."
+    }
+   }
+  },
+  "repository": {
+   "description": "One repository the work changes, keyed owner/name: its generated and shared document paths, which a write set reads.",
+   "owner": "ontology",
+   "implements": [
+    "subject"
+   ],
+   "primary_key": {
+    "from": "/native_key"
+   },
+   "title": "name",
+   "properties": {
+    "name": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 200,
+     "description": "owner/name."
+    },
+    "generated_paths": {
+     "type": {
+      "array": {
+       "value_type": "write_pattern"
+      }
+     },
+     "required": false,
+     "description": "Paths a build generates; not to be edited by hand."
+    },
+    "shared_doc_paths": {
+     "type": {
+      "array": {
+       "value_type": "write_pattern"
+      }
+     },
+     "required": false,
+     "description": "Document paths many units change, read for overlap."
+    },
+    "updated_at": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": true,
+     "description": "When upsert_repository applied last."
     }
    }
   }
@@ -3586,6 +4039,96 @@
    "names": {
     "forward": "merge_install",
     "reverse": "install_merges"
+   }
+  },
+  "wave_intent": {
+   "from": "wave",
+   "via": "intent",
+   "to": "intent",
+   "cardinality": "many_to_one",
+   "names": {
+    "forward": "wave_intent",
+    "reverse": "intent_waves"
+   }
+  },
+  "wave_opened_by": {
+   "from": "wave",
+   "via": "opened_by",
+   "to": "request",
+   "cardinality": "many_to_one",
+   "names": {
+    "forward": "wave_opened_by",
+    "reverse": "request_opened_waves"
+   }
+  },
+  "question_intent": {
+   "from": "question",
+   "via": "intent",
+   "to": "intent",
+   "cardinality": "many_to_one",
+   "names": {
+    "forward": "question_intent",
+    "reverse": "intent_questions"
+   }
+  },
+  "question_wave": {
+   "from": "question",
+   "via": "wave",
+   "to": "wave",
+   "cardinality": "many_to_one",
+   "names": {
+    "forward": "question_wave",
+    "reverse": "wave_questions"
+   }
+  },
+  "question_unit": {
+   "from": "question",
+   "via": "unit",
+   "to": "unit",
+   "cardinality": "many_to_one",
+   "names": {
+    "forward": "question_unit",
+    "reverse": "unit_questions"
+   }
+  },
+  "question_answered_by_request": {
+   "from": "question",
+   "via": "answered_by_request",
+   "to": "request",
+   "cardinality": "many_to_one",
+   "names": {
+    "forward": "question_answered_by_request",
+    "reverse": "request_answered_questions"
+   }
+  },
+  "decision_wave": {
+   "from": "decision",
+   "via": "wave",
+   "to": "wave",
+   "cardinality": "many_to_one",
+   "names": {
+    "forward": "decision_wave",
+    "reverse": "wave_decisions"
+   }
+  },
+  "decision_unit": {
+   "from": "decision",
+   "via": "unit",
+   "to": "unit",
+   "cardinality": "many_to_one",
+   "names": {
+    "forward": "decision_unit",
+    "reverse": "unit_decisions"
+   }
+  },
+  "unit_wave": {
+   "from": "unit",
+   "via": "wave_ref",
+   "to": "wave",
+   "cardinality": "many_to_one",
+   "names": {
+    "forward": "unit_wave",
+    "reverse": "wave_units"
    }
   }
  },
@@ -11548,7 +12091,7 @@
    ]
   },
   "amend_intent_metadata": {
-   "description": "Update metadata (directory, entry_mode, notes, design, clarify_rounds) of an open intent without resetting status or confirmation.",
+   "description": "Update metadata (directory, entry_mode, notes, design, clarify_rounds, priority) of an open intent without resetting status or confirmation.",
    "parameters": {
     "intent": {
      "type": {
@@ -11588,6 +12131,10 @@
       }
      },
      "required": false
+    },
+    "priority": {
+     "type": "integer",
+     "required": false
     }
    },
    "submission_criteria": [
@@ -11622,7 +12169,8 @@
       "entry_mode": "$entry_mode",
       "notes": "$notes",
       "design": "$design",
-      "clarify_rounds": "$clarify_rounds"
+      "clarify_rounds": "$clarify_rounds",
+      "priority": "$priority"
      }
     }
    ]
@@ -12360,6 +12908,22 @@
      "type": "string",
      "required": false,
      "max_bytes": 600
+    },
+    "soft_used_pct": {
+     "type": "integer",
+     "required": false
+    },
+    "hard_used_pct": {
+     "type": "integer",
+     "required": false
+    },
+    "reserve_floor_pct": {
+     "type": "integer",
+     "required": false
+    },
+    "budget_floor_usd_micros": {
+     "type": "integer",
+     "required": false
     }
    },
    "submission_criteria": [],
@@ -12375,6 +12939,10 @@
       "expires_at": "$expires_at",
       "priority": "$priority",
       "notes": "$notes",
+      "soft_used_pct": "$soft_used_pct",
+      "hard_used_pct": "$hard_used_pct",
+      "reserve_floor_pct": "$reserve_floor_pct",
+      "budget_floor_usd_micros": "$budget_floor_usd_micros",
       "updated_at": "$now"
      }
     }
@@ -14713,6 +15281,938 @@
      }
     }
    ]
+  },
+  "open_wave": {
+   "description": "Open a wave of an intent: its number, priority, design section and digest, and limits, by a current request; the wave starts planned.",
+   "parameters": {
+    "wave": {
+     "type": {
+      "ref": "wave"
+     },
+     "required": true
+    },
+    "intent": {
+     "type": {
+      "ref": "intent"
+     },
+     "required": true
+    },
+    "number": {
+     "type": "integer",
+     "required": true
+    },
+    "priority": {
+     "type": "integer",
+     "required": true
+    },
+    "design_path": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 300
+    },
+    "design_heading": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 200
+    },
+    "design_digest": {
+     "type": {
+      "value_type": "sha256_hex"
+     },
+     "required": true
+    },
+    "plan_digest": {
+     "type": {
+      "value_type": "sha256_hex"
+     },
+     "required": false
+    },
+    "limits": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 200
+    },
+    "limits_extra": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 600
+    },
+    "by": {
+     "type": {
+      "ref": "request"
+     },
+     "required": true
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "wave_exists",
+     "message": "This wave is open already: take, block or close it.",
+     "none": [
+      {
+       "exists": "$wave"
+      }
+     ]
+    },
+    {
+     "code": "intent_closed",
+     "message": "Name an intent that exists and is neither met nor retired.",
+     "all": [
+      {
+       "exists": "$intent"
+      },
+      {
+       "none": [
+        {
+         "in": [
+          "$intent.status",
+          [
+           "met",
+           "retired"
+          ]
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "by_not_current",
+     "message": "by must be a current request: the word that opens the wave.",
+     "all": [
+      {
+       "exists": "$by"
+      },
+      {
+       "eq": [
+        "$by.status",
+        "current"
+       ]
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "create_object": "wave",
+     "set": {
+      "intent": "$intent",
+      "number": "$number",
+      "priority": "$priority",
+      "design_path": "$design_path",
+      "design_heading": "$design_heading",
+      "design_digest": "$design_digest",
+      "plan_digest": "$plan_digest",
+      "limits": "$limits",
+      "limits_extra": "$limits_extra",
+      "opened_by": "$by",
+      "state": "planned",
+      "opened_at": "$now"
+     }
+    }
+   ]
+  },
+  "take_wave": {
+   "description": "A Lead session takes a wave that is not done until its lease ends: the wave runs under it, and its intent names it as the Lead by the user's word.",
+   "parameters": {
+    "wave": {
+     "type": {
+      "ref": "wave"
+     },
+     "required": true
+    },
+    "intent": {
+     "type": {
+      "ref": "intent"
+     },
+     "required": true
+    },
+    "session": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 64
+    },
+    "lease_until": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": true
+    },
+    "by": {
+     "type": {
+      "ref": "request"
+     },
+     "required": true
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "wave_unknown",
+     "message": "Name an existing wave.",
+     "all": [
+      {
+       "exists": "$wave"
+      }
+     ]
+    },
+    {
+     "code": "wave_done",
+     "message": "This wave is done: open a new wave.",
+     "all": [
+      {
+       "ne": [
+        "$wave.state",
+        "done"
+       ]
+      }
+     ]
+    },
+    {
+     "code": "intent_differs",
+     "message": "Give the wave's own intent.",
+     "all": [
+      {
+       "eq": [
+        "$wave.intent",
+        "$intent"
+       ]
+      }
+     ]
+    },
+    {
+     "code": "intent_closed",
+     "message": "Name an intent that exists and is neither met nor retired.",
+     "all": [
+      {
+       "exists": "$intent"
+      },
+      {
+       "none": [
+        {
+         "in": [
+          "$intent.status",
+          [
+           "met",
+           "retired"
+          ]
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "by_not_the_users_word",
+     "message": "by must be a current request of kind order, decision or delegation: the user's word that names the Lead.",
+     "all": [
+      {
+       "exists": "$by"
+      },
+      {
+       "eq": [
+        "$by.status",
+        "current"
+       ]
+      },
+      {
+       "in": [
+        "$by.kind",
+        [
+         "order",
+         "decision",
+         "delegation"
+        ]
+       ]
+      }
+     ]
+    },
+    {
+     "code": "lease_not_ahead",
+     "message": "lease_until must be after now.",
+     "all": [
+      {
+       "gt": [
+        "$lease_until",
+        "$now"
+       ]
+      }
+     ]
+    },
+    {
+     "code": "leased_to_another",
+     "message": "Another session holds this wave's lease: wait for its end or its close.",
+     "none": [
+      {
+       "all": [
+        {
+         "present": "$wave.lead_session"
+        },
+        {
+         "present": "$wave.lead_lease_until"
+        },
+        {
+         "ne": [
+          "$wave.lead_session",
+          "$session"
+         ]
+        },
+        {
+         "gt": [
+          "$wave.lead_lease_until",
+          "$now"
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "modify_object": "wave",
+     "set": {
+      "state": "running",
+      "lead_session": "$session",
+      "lead_lease_until": "$lease_until"
+     }
+    },
+    {
+     "modify_object": "intent",
+     "set": {
+      "lead_session": "$session",
+      "lead_named_by": "$by"
+     }
+    }
+   ]
+  },
+  "block_wave": {
+   "description": "Block a planned or running wave, with the reason; take_wave runs it again.",
+   "parameters": {
+    "wave": {
+     "type": {
+      "ref": "wave"
+     },
+     "required": true
+    },
+    "reason": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 600
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "wave_unknown",
+     "message": "Name an existing wave.",
+     "all": [
+      {
+       "exists": "$wave"
+      }
+     ]
+    },
+    {
+     "code": "wave_not_live",
+     "message": "Only a planned or running wave is blocked.",
+     "all": [
+      {
+       "in": [
+        "$wave.state",
+        [
+         "planned",
+         "running"
+        ]
+       ]
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "modify_object": "wave",
+     "set": {
+      "state": "blocked",
+      "end_reason": "$reason"
+     }
+    }
+   ]
+  },
+  "close_wave": {
+   "description": "Close a wave that is not done, with the reason: it ends now and its lease ends with it.",
+   "parameters": {
+    "wave": {
+     "type": {
+      "ref": "wave"
+     },
+     "required": true
+    },
+    "reason": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 600
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "wave_unknown",
+     "message": "Name an existing wave.",
+     "all": [
+      {
+       "exists": "$wave"
+      }
+     ]
+    },
+    {
+     "code": "wave_done",
+     "message": "This wave is done already.",
+     "all": [
+      {
+       "ne": [
+        "$wave.state",
+        "done"
+       ]
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "modify_object": "wave",
+     "set": {
+      "state": "done",
+      "ended_at": "$now",
+      "end_reason": "$reason",
+      "lead_lease_until": "$now"
+     }
+    }
+   ]
+  },
+  "ask_question": {
+   "description": "Ask the user or the design Lead one question about an intent, a wave or a unit; a parked act names its command, its read-back and its undo.",
+   "parameters": {
+    "question": {
+     "type": {
+      "ref": "question"
+     },
+     "required": true
+    },
+    "intent": {
+     "type": {
+      "ref": "intent"
+     },
+     "required": false
+    },
+    "wave": {
+     "type": {
+      "ref": "wave"
+     },
+     "required": false
+    },
+    "unit": {
+     "type": {
+      "ref": "unit"
+     },
+     "required": false
+    },
+    "from": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 64
+    },
+    "to": {
+     "type": {
+      "value_type": "question_target"
+     },
+     "required": true
+    },
+    "class": {
+     "type": {
+      "value_type": "question_class"
+     },
+     "required": true
+    },
+    "text": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 1200
+    },
+    "default_answer": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 600
+    },
+    "command": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 600
+    },
+    "readback": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 600
+    },
+    "undo": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 600
+    },
+    "due_at": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": false
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "question_exists",
+     "message": "This question is asked already: choose a new key.",
+     "none": [
+      {
+       "exists": "$question"
+      }
+     ]
+    },
+    {
+     "code": "intent_unknown",
+     "message": "Name an existing intent, or none.",
+     "none": [
+      {
+       "all": [
+        {
+         "present": "$intent"
+        },
+        {
+         "none": [
+          {
+           "exists": "$intent"
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "wave_unknown",
+     "message": "Name an existing wave, or none.",
+     "none": [
+      {
+       "all": [
+        {
+         "present": "$wave"
+        },
+        {
+         "none": [
+          {
+           "exists": "$wave"
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "unit_unknown",
+     "message": "Name an existing unit, or none.",
+     "none": [
+      {
+       "all": [
+        {
+         "present": "$unit"
+        },
+        {
+         "none": [
+          {
+           "exists": "$unit"
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "parked_act_unnamed",
+     "message": "A parked act names its command, readback and undo.",
+     "any": [
+      {
+       "ne": [
+        "$class",
+        "parked_act"
+       ]
+      },
+      {
+       "all": [
+        {
+         "present": "$command"
+        },
+        {
+         "present": "$readback"
+        },
+        {
+         "present": "$undo"
+        }
+       ]
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "create_object": "question",
+     "set": {
+      "intent": "$intent",
+      "wave": "$wave",
+      "unit": "$unit",
+      "from": "$from",
+      "to": "$to",
+      "class": "$class",
+      "text": "$text",
+      "default_answer": "$default_answer",
+      "command": "$command",
+      "readback": "$readback",
+      "undo": "$undo",
+      "due_at": "$due_at",
+      "state": "open",
+      "asked_at": "$now"
+     }
+    }
+   ]
+  },
+  "answer_question": {
+   "description": "Answer an open question: one to the user by the user's current verified request, one to the design Lead by the answering session.",
+   "parameters": {
+    "question": {
+     "type": {
+      "ref": "question"
+     },
+     "required": true
+    },
+    "answer": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 1200
+    },
+    "by": {
+     "type": {
+      "ref": "request"
+     },
+     "required": false
+    },
+    "session": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 64
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "question_not_open",
+     "message": "Choose an open question.",
+     "all": [
+      {
+       "exists": "$question"
+      },
+      {
+       "eq": [
+        "$question.state",
+        "open"
+       ]
+      }
+     ]
+    },
+    {
+     "code": "by_not_the_users_word",
+     "message": "A question to the user is answered by the user's current request whose words are verified.",
+     "any": [
+      {
+       "ne": [
+        "$question.to",
+        "user"
+       ]
+      },
+      {
+       "all": [
+        {
+         "present": "$by"
+        },
+        {
+         "exists": "$by"
+        },
+        {
+         "eq": [
+          "$by.status",
+          "current"
+         ]
+        },
+        {
+         "eq": [
+          "$by.words_verified",
+          true
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "session_missing",
+     "message": "A question to the design Lead names the session that answers.",
+     "any": [
+      {
+       "ne": [
+        "$question.to",
+        "design_lead"
+       ]
+      },
+      {
+       "present": "$session"
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "modify_object": "question",
+     "set": {
+      "state": "answered",
+      "answer": "$answer",
+      "answered_by_request": "$by",
+      "answered_by_session": "$session",
+      "answered_at": "$now"
+     }
+    }
+   ]
+  },
+  "withdraw_question": {
+   "description": "Withdraw an open question that no longer needs an answer, with the reason and the session.",
+   "parameters": {
+    "question": {
+     "type": {
+      "ref": "question"
+     },
+     "required": true
+    },
+    "reason": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 600
+    },
+    "session": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 64
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "question_not_open",
+     "message": "Choose an open question.",
+     "all": [
+      {
+       "exists": "$question"
+      },
+      {
+       "eq": [
+        "$question.state",
+        "open"
+       ]
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "modify_object": "question",
+     "set": {
+      "state": "withdrawn",
+      "answer": "$reason",
+      "answered_by_session": "$session",
+      "answered_at": "$now"
+     }
+    }
+   ]
+  },
+  "record_decision": {
+   "description": "Record one decision of a wave, with its kind, reason and basis, by the deciding session.",
+   "parameters": {
+    "decision": {
+     "type": {
+      "ref": "decision"
+     },
+     "required": true
+    },
+    "wave": {
+     "type": {
+      "ref": "wave"
+     },
+     "required": true
+    },
+    "unit": {
+     "type": {
+      "ref": "unit"
+     },
+     "required": false
+    },
+    "kind": {
+     "type": {
+      "value_type": "decision_kind"
+     },
+     "required": true
+    },
+    "statement": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 600
+    },
+    "reason": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 600
+    },
+    "basis": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 300
+    },
+    "session": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 64
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "decision_exists",
+     "message": "This decision is recorded already: choose a new key.",
+     "none": [
+      {
+       "exists": "$decision"
+      }
+     ]
+    },
+    {
+     "code": "wave_unknown",
+     "message": "Name an existing wave.",
+     "all": [
+      {
+       "exists": "$wave"
+      }
+     ]
+    },
+    {
+     "code": "unit_unknown",
+     "message": "Name an existing unit, or none.",
+     "none": [
+      {
+       "all": [
+        {
+         "present": "$unit"
+        },
+        {
+         "none": [
+          {
+           "exists": "$unit"
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "create_object": "decision",
+     "set": {
+      "wave": "$wave",
+      "unit": "$unit",
+      "kind": "$kind",
+      "statement": "$statement",
+      "reason": "$reason",
+      "basis": "$basis",
+      "session": "$session",
+      "at": "$now"
+     }
+    }
+   ]
+  },
+  "upsert_repository": {
+   "description": "Declare or update a repository: its name and its generated and shared document paths.",
+   "parameters": {
+    "repository": {
+     "type": {
+      "ref": "repository"
+     },
+     "required": true
+    },
+    "name": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 200
+    },
+    "generated_paths": {
+     "type": {
+      "array": {
+       "value_type": "write_pattern"
+      }
+     },
+     "required": false
+    },
+    "shared_doc_paths": {
+     "type": {
+      "array": {
+       "value_type": "write_pattern"
+      }
+     },
+     "required": false
+    }
+   },
+   "submission_criteria": [],
+   "rules": [
+    {
+     "create_or_modify_object": "repository",
+     "set": {
+      "name": "$name",
+      "generated_paths": "$generated_paths",
+      "shared_doc_paths": "$shared_doc_paths",
+      "updated_at": "$now"
+     }
+    }
+   ]
   }
  },
  "functions": {
@@ -15212,6 +16712,110 @@
    "answer_bytes": 65536,
    "sql": "SELECT 'check_seconds' AS measure, coalesce(c.event, 'none') || '/' || coalesce(c.conclusion, 'none') AS key, count(*) AS count, coalesce(sum(c.duration_seconds), 0) AS seconds FROM object_check_run AS c WHERE c.run_kind = 'run' AND c.ended_at >= :since AND c.ended_at < :until AND (:repository IS NULL OR c.repository = :repository) GROUP BY 2 UNION ALL SELECT 'pull_request_seconds', CASE WHEN m._key IS NULL THEN 'not_landed' WHEN c.head = m.head THEN 'landed_head' ELSE 'superseded' END, count(*), coalesce(sum(c.duration_seconds), 0) FROM object_check_run AS c LEFT JOIN object_merge AS m ON m.repository = c.repository AND m.pull_request = c.pull_request AND m.outcome = 'landed' WHERE c.run_kind = 'run' AND c.event = 'pull_request' AND c.ended_at >= :since AND c.ended_at < :until AND (:repository IS NULL OR c.repository = :repository) GROUP BY 2 UNION ALL SELECT 'job_seconds', c.command, count(*), coalesce(sum(c.duration_seconds), 0) FROM object_check_run AS c WHERE c.run_kind = 'job' AND c.ended_at >= :since AND c.ended_at < :until AND (:repository IS NULL OR c.repository = :repository) GROUP BY 2 ORDER BY 1, 2 LIMIT 200"
   },
+  "sql_wave_brief": {
+   "kind": "sql",
+   "description": "One wave's brief: its intent, number, priority, state, design section and digests, lease, limits, and counts of its units, open questions, decisions and active holds (version 42).",
+   "parameters": {
+    "wave": {
+     "type": "string",
+     "required": true,
+     "description": "Wave native key."
+    }
+   },
+   "returns": {
+    "array": {
+     "struct": {
+      "wave": "string",
+      "intent_key": "string",
+      "number": "integer",
+      "priority": "integer",
+      "state": "string",
+      "design_path": "string",
+      "design_heading": "string",
+      "design_digest": "string",
+      "plan_digest": "string",
+      "lead_session": "string",
+      "lead_lease_until": "string",
+      "limits": "string",
+      "limits_extra": "string",
+      "opened_at": "string",
+      "ended_at": "string",
+      "end_reason": "string",
+      "units": "integer",
+      "units_open": "integer",
+      "units_merged": "integer",
+      "open_questions": "integer",
+      "open_user_questions": "integer",
+      "decisions": "integer",
+      "active_holds": "integer"
+     }
+    }
+   },
+   "sql": "SELECT w._key AS wave, json_extract(w.intent, '$.native_key') AS intent_key, w.number AS number, w.priority AS priority, w.state AS state, w.design_path AS design_path, w.design_heading AS design_heading, w.design_digest AS design_digest, coalesce(w.plan_digest, '') AS plan_digest, coalesce(w.lead_session, '') AS lead_session, coalesce(w.lead_lease_until, '') AS lead_lease_until, w.limits AS limits, coalesce(w.limits_extra, '') AS limits_extra, w.opened_at AS opened_at, coalesce(w.ended_at, '') AS ended_at, coalesce(w.end_reason, '') AS end_reason, (SELECT count(*) FROM object_unit AS u WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key')))) AS units, (SELECT count(*) FROM object_unit AS u WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key'))) AND u.state IN ('draft', 'ready', 'running', 'accepted', 'stopped')) AS units_open, (SELECT count(*) FROM object_unit AS u WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key'))) AND u.state IN ('merged', 'done')) AS units_merged, (SELECT count(*) FROM object_question AS q WHERE json_extract(q.wave, '$.native_key') = w._key AND q.state = 'open') AS open_questions, (SELECT count(*) FROM object_question AS q WHERE json_extract(q.wave, '$.native_key') = w._key AND q.state = 'open' AND q.\"to\" = 'user') AS open_user_questions, (SELECT count(*) FROM object_decision AS d WHERE json_extract(d.wave, '$.native_key') = w._key) AS decisions, (SELECT count(*) FROM object_hold AS h WHERE h.status = 'active' AND json_extract(h.subject, '$.object_type') = 'wave' AND json_extract(h.subject, '$.native_key') = w._key) AS active_holds FROM object_wave AS w WHERE w._key = :wave ORDER BY w._key ASC",
+   "answer_bytes": 65536
+  },
+  "sql_wave_result": {
+   "kind": "sql",
+   "description": "What one wave produced: the wave, its units with their state and merged commit, its decisions and its questions with their answers, ordered by kind, time and key (version 42).",
+   "parameters": {
+    "wave": {
+     "type": "string",
+     "required": true,
+     "description": "Wave native key."
+    }
+   },
+   "returns": {
+    "array": {
+     "struct": {
+      "kind": "string",
+      "key": "string",
+      "state": "string",
+      "detail": "string",
+      "at": "string"
+     }
+    }
+   },
+   "sql": "SELECT 'wave' AS kind, w._key AS key, w.state AS state, coalesce(w.end_reason, '') AS detail, coalesce(w.ended_at, w.opened_at) AS at FROM object_wave AS w WHERE w._key = :wave UNION ALL SELECT 'unit', u._key, u.state, coalesce(u.merged_commit, ''), coalesce(u.ended_at, '') FROM object_unit AS u JOIN object_wave AS w ON w._key = :wave WHERE (json_extract(u.wave_ref, '$.native_key') = w._key OR (u.wave_ref IS NULL AND u.wave = w.number AND json_extract(u.intent, '$.native_key') = json_extract(w.intent, '$.native_key'))) UNION ALL SELECT 'decision', d._key, d.kind, substr(d.statement, 1, 300), d.at FROM object_decision AS d WHERE json_extract(d.wave, '$.native_key') = :wave UNION ALL SELECT 'question', q._key, q.state, substr(coalesce(q.answer, q.text), 1, 300), coalesce(q.answered_at, q.asked_at) FROM object_question AS q WHERE json_extract(q.wave, '$.native_key') = :wave ORDER BY 1 ASC, 5 ASC, 2 ASC LIMIT 1000",
+   "answer_bytes": 262144
+  },
+  "sql_open_questions": {
+   "kind": "sql",
+   "description": "The open questions, to the user or the design Lead and of one wave when given, the earliest due first (version 42).",
+   "parameters": {
+    "to": {
+     "type": "string",
+     "required": false,
+     "description": "user or design_lead."
+    },
+    "wave": {
+     "type": "string",
+     "required": false,
+     "description": "Wave native key."
+    }
+   },
+   "returns": {
+    "array": {
+     "struct": {
+      "question": "string",
+      "to": "string",
+      "from": "string",
+      "class": "string",
+      "text": "string",
+      "default_answer": "string",
+      "command": "string",
+      "readback": "string",
+      "undo": "string",
+      "due_at": "string",
+      "asked_at": "string",
+      "intent_key": "string",
+      "wave_key": "string",
+      "unit_key": "string"
+     }
+    }
+   },
+   "sql": "SELECT q._key AS question, q.\"to\" AS \"to\", q.\"from\" AS \"from\", q.class AS class, q.text AS text, coalesce(q.default_answer, '') AS default_answer, coalesce(q.command, '') AS command, coalesce(q.readback, '') AS readback, coalesce(q.undo, '') AS undo, coalesce(q.due_at, '') AS due_at, q.asked_at AS asked_at, coalesce(json_extract(q.intent, '$.native_key'), '') AS intent_key, coalesce(json_extract(q.wave, '$.native_key'), '') AS wave_key, coalesce(json_extract(q.unit, '$.native_key'), '') AS unit_key FROM object_question AS q WHERE q.state = 'open' AND (:to IS NULL OR q.\"to\" = :to) AND (:wave IS NULL OR json_extract(q.wave, '$.native_key') = :wave) ORDER BY coalesce(q.due_at, '9999-12-31T23:59:59Z') ASC, q.asked_at ASC, q._key ASC LIMIT 200",
+   "answer_bytes": 262144
+  },
   "sql_write_set_overlap": {
    "kind": "sql",
    "description": "Pairs of units of different intents in the states draft, ready, running, accepted and stopped, each with a non-empty write set, that hold the same pattern or one's pattern is a directory of the other's path; each row names the two units' states; at most 50 rows (version 38).",
@@ -15244,6 +16848,7 @@
     "check_run",
     "credit_pool",
     "criterion",
+    "decision",
     "disposition",
     "eval_run",
     "finding",
@@ -15255,13 +16860,16 @@
     "merge",
     "owner_word",
     "principle",
+    "question",
     "release_plan",
+    "repository",
     "request",
     "review",
     "run",
     "session_event",
     "trunk",
-    "unit"
+    "unit",
+    "wave"
    ],
    "derive": [
     "account",
@@ -15269,6 +16877,7 @@
     "automation_rule",
     "check_run",
     "criterion",
+    "decision",
     "disposition",
     "eval_run",
     "finding",
@@ -15280,13 +16889,16 @@
     "merge",
     "owner_word",
     "principle",
+    "question",
     "release_plan",
+    "repository",
     "request",
     "review",
     "run",
     "session_event",
     "trunk",
-    "unit"
+    "unit",
+    "wave"
    ],
    "actions": [],
    "functions": [
@@ -15300,6 +16912,7 @@
     "sql_merge_clearance",
     "sql_merge_flow",
     "sql_merge_queue",
+    "sql_open_questions",
     "sql_open_sessions",
     "sql_owner_words",
     "sql_release_plans",
@@ -15309,6 +16922,8 @@
     "sql_unit_trace",
     "sql_units_owing_use",
     "sql_waste",
+    "sql_wave_brief",
+    "sql_wave_result",
     "sql_work_brief",
     "sql_write_set_overlap"
    ]
@@ -15324,6 +16939,7 @@
     "check_run",
     "credit_pool",
     "criterion",
+    "decision",
     "disposition",
     "eval_run",
     "finding",
@@ -15335,13 +16951,16 @@
     "merge",
     "owner_word",
     "principle",
+    "question",
     "release_plan",
+    "repository",
     "request",
     "review",
     "run",
     "session_event",
     "trunk",
-    "unit"
+    "unit",
+    "wave"
    ],
    "derive": [],
    "actions": [
@@ -15352,10 +16971,13 @@
     "amend_intent_metadata",
     "amend_principle",
     "amend_unit",
+    "answer_question",
     "answer_questions",
     "approve_unit",
     "approve_unit_by_policy",
+    "ask_question",
     "assume_intent",
+    "block_wave",
     "carry_review",
     "check_criterion",
     "clarify_intent",
@@ -15365,6 +16987,7 @@
     "close_merge",
     "close_run",
     "close_unit_review",
+    "close_wave",
     "complete_unit",
     "confirm_intent",
     "confirm_intent_delegated",
@@ -15388,11 +17011,13 @@
     "note_intent",
     "note_unit_wait",
     "open_finding",
+    "open_wave",
     "permit_landing",
     "plan_finding_as_intent",
     "plan_finding_as_unit",
     "ready_unit",
     "record_check_run",
+    "record_decision",
     "record_disposition",
     "record_eval_run",
     "record_head",
@@ -15426,13 +17051,16 @@
     "stop_unit",
     "supersede_request",
     "sync_trunk",
+    "take_wave",
     "transition_agent_session",
     "undefer_unit",
     "upsert_automation_rule",
     "upsert_credit_pool",
+    "upsert_repository",
     "use_owner_word",
     "waive_criterion",
-    "withdraw_merge"
+    "withdraw_merge",
+    "withdraw_question"
    ],
    "functions": [
     "cost",
@@ -15445,6 +17073,7 @@
     "sql_merge_clearance",
     "sql_merge_flow",
     "sql_merge_queue",
+    "sql_open_questions",
     "sql_open_sessions",
     "sql_owner_words",
     "sql_release_plans",
@@ -15454,6 +17083,8 @@
     "sql_unit_trace",
     "sql_units_owing_use",
     "sql_waste",
+    "sql_wave_brief",
+    "sql_wave_result",
     "sql_work_brief",
     "sql_write_set_overlap"
    ]
@@ -15469,6 +17100,7 @@
     "check_run",
     "credit_pool",
     "criterion",
+    "decision",
     "disposition",
     "eval_run",
     "finding",
@@ -15480,13 +17112,16 @@
     "merge",
     "owner_word",
     "principle",
+    "question",
     "release_plan",
+    "repository",
     "request",
     "review",
     "run",
     "session_event",
     "trunk",
-    "unit"
+    "unit",
+    "wave"
    ],
    "derive": [],
    "actions": [
@@ -15521,11 +17156,14 @@
     "sql_check_host",
     "sql_merge_clearance",
     "sql_merge_queue",
+    "sql_open_questions",
     "sql_open_sessions",
     "sql_route_model",
     "sql_stop_disposition",
     "sql_unit_trace",
     "sql_units_owing_use",
+    "sql_wave_brief",
+    "sql_wave_result",
     "sql_work_brief",
     "sql_write_set_overlap"
    ]
@@ -15541,6 +17179,7 @@
     "check_run",
     "credit_pool",
     "criterion",
+    "decision",
     "disposition",
     "eval_run",
     "finding",
@@ -15552,13 +17191,16 @@
     "merge",
     "owner_word",
     "principle",
+    "question",
     "release_plan",
+    "repository",
     "request",
     "review",
     "run",
     "session_event",
     "trunk",
-    "unit"
+    "unit",
+    "wave"
    ],
    "derive": [],
    "actions": [
@@ -15590,6 +17232,7 @@
     "check_run",
     "credit_pool",
     "criterion",
+    "decision",
     "disposition",
     "eval_run",
     "finding",
@@ -15601,13 +17244,16 @@
     "merge",
     "owner_word",
     "principle",
+    "question",
     "release_plan",
+    "repository",
     "request",
     "review",
     "run",
     "session_event",
     "trunk",
-    "unit"
+    "unit",
+    "wave"
    ],
    "derive": [],
    "actions": [
@@ -15643,6 +17289,7 @@
     "check_run",
     "credit_pool",
     "criterion",
+    "decision",
     "disposition",
     "eval_run",
     "finding",
@@ -15654,13 +17301,16 @@
     "merge",
     "owner_word",
     "principle",
+    "question",
     "release_plan",
+    "repository",
     "request",
     "review",
     "run",
     "session_event",
     "trunk",
-    "unit"
+    "unit",
+    "wave"
    ],
    "derive": [],
    "actions": [
@@ -15704,6 +17354,7 @@
     "check_run",
     "credit_pool",
     "criterion",
+    "decision",
     "disposition",
     "eval_run",
     "finding",
@@ -15715,13 +17366,16 @@
     "merge",
     "owner_word",
     "principle",
+    "question",
     "release_plan",
+    "repository",
     "request",
     "review",
     "run",
     "session_event",
     "trunk",
-    "unit"
+    "unit",
+    "wave"
    ],
    "derive": [],
    "actions": [
