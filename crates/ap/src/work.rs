@@ -622,6 +622,12 @@ pub fn overlap(a: &str, b: &str) -> bool {
     };
     within(a, b) || within(b, a)
 }
+/// Two write-set patterns overlap (R11) somewhere other than a shared document of `shared_docs`: a
+/// pattern that is itself a shared document meets the other only in that document.
+pub fn overlap_beyond(a: &str, b: &str, shared_docs: &[String]) -> bool {
+    let shared = |p: &str| shared_docs.iter().any(|d| d == p);
+    overlap(a, b) && !shared(a) && !shared(b)
+}
 /// The first `max` bytes of `t`, cut back to a character boundary.
 fn cut_to(t: &str, max: usize) -> String {
     let mut end = t.len().min(max);
@@ -1076,9 +1082,15 @@ impl Pass {
                 || o.f["state"] == "accepted";
             o.key != key && busy && o.f["repository"] == repository
         });
+        // A pair whose only meeting is a shared document of the repository is no overlap (R11).
+        let shared = crate::policy::resolvable_of(&self.policy, repository);
+        let shared = shared.unwrap_or_default().shared_docs;
         for o in others {
             let theirs = strings(&o.f["write_set"]);
-            if mine.iter().any(|a| theirs.iter().any(|b| overlap(a, b))) {
+            if mine
+                .iter()
+                .any(|a| theirs.iter().any(|b| overlap_beyond(a, b, &shared)))
+            {
                 return Ok(Some(format!("write set overlaps {}", o.key)));
             }
         }

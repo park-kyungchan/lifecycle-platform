@@ -65,13 +65,27 @@
   },
   "repositories": {
     "park-kyungchan/lifecycle-platform": {
-      "clone": "/root/workspace/platforms/lifecycle-platform"
+      "clone": "/root/workspace/platforms/lifecycle-platform",
+      "shared_docs": [
+        "crates/ap/README.md",
+        "deploy/README.md"
+      ]
     },
     "park-kyungchan/academy-platform": {
       "clone": "/root/workspace/platforms/academy-platform"
     },
     "park-kyungchan/lifecycle-corpus": {
-      "clone": "/root/workspace/external/reference-docs"
+      "clone": "/root/workspace/external/reference-docs",
+      "generated": [
+        {
+          "path": "SHA256SUMS",
+          "regenerate": [
+            "sh",
+            "-c",
+            "git ls-files -z | grep -zvx SHA256SUMS | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS"
+          ]
+        }
+      ]
     }
   },
   "reviews": {
