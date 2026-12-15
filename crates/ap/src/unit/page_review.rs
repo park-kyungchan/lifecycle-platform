@@ -1106,7 +1106,7 @@ fn look_at(
         }
         (None, None) => None,
     };
-    let (mut text, head, copy) = if look.page {
+    let (mut text, head, copy, copy_repo) = if look.page {
         let clone = repository.as_deref().map(|r| clone_of(s, r)).transpose()?;
         if let Some(clone) = &clone {
             object::fetch(s, clone)?;
@@ -1117,13 +1117,25 @@ fn look_at(
             text,
             render::page_digest(look.key, &subject),
             clone.zip(commit),
+            repository,
         )
     } else {
-        let planned = plan(s, look.store, look.key, &subject, design.as_ref())?;
+        let planned = plan(
+            s,
+            look.store,
+            look.key,
+            &subject,
+            design.as_ref(),
+            resumed.is_none(),
+        )?;
         (read_only, blocks) = (planned.clones, planned.blocks);
         let head = digest(planned.part.as_bytes());
         let (part, rest) = (planned.part, planned.rest);
-        (format!("{part}\n{rest}\n{PLAN_REVIEWER}"), head, None)
+        let (copy, copy_repo) = match planned.only_repo {
+            Some((repo, clone, commit)) => (Some((clone, commit)), Some(repo)),
+            None => (None, None),
+        };
+        (format!("{part}\n{rest}\n{PLAN_REVIEWER}"), head, copy, copy_repo)
     };
     // The checks `ap unit ready` runs on the base, at the commit the text names (R23).
     if look.page {
@@ -1324,7 +1336,7 @@ fn look_at(
         Some((clone, commit)) => {
             let dir = wd.to_string_lossy().into_owned();
             let copied = object::copy(s, clone, &dir, commit).and_then(|()| {
-                let repo = repository.as_deref().unwrap_or_default();
+                let repo = copy_repo.as_deref().unwrap_or_default();
                 let url = format!("https://github.com/{}.git", object::current_name(repo));
                 let words = crate::host::args(&["-C", &dir, "remote", "add", "origin", &url]);
                 s.call("git", &words, &Value::Null, 60_000)
@@ -1897,6 +1909,8 @@ struct Planned {
     clones: Vec<String>,
     /// Each unit of the plan part in its order, with the digest of its block (R25).
     blocks: Vec<(String, String)>,
+    /// For a fresh plan look naming exactly one repository: `(repo, clone, commit)` (R36).
+    only_repo: Option<(String, String, String)>,
 }
 /// The plan part and the rest of the intent `key` read as `intent` (R7), with the section `## Design record`
 /// when the intent names one, its path and the bytes read (R26).
@@ -1906,6 +1920,7 @@ fn plan(
     key: &str,
     intent: &Value,
     design: Option<&Design>,
+    fresh: bool,
 ) -> Result<Planned, Failure> {
     let eq = |k: &str, v: Value| json!({"eq": [k, v]});
     let by = |o: &Found| {
@@ -2028,11 +2043,20 @@ fn plan(
         rest.push_str("No unit of the plan has a repository.\n");
     }
     let mut clones = vec![];
+    let mut only_repo = None;
+    let one_repo = fresh && repositories.len() == 1;
     for r in repositories {
         let clone = clone_of(s, r)?;
         let commit = object::fetch(s, &clone)?;
-        rest.push_str(&format!("- {r}: clone {clone}, origin/main at {commit}\n"));
-        clones.push(clone);
+        if one_repo {
+            rest.push_str(&format!(
+                "- {r}: the working directory (cwd), origin/main at {commit}\n"
+            ));
+            only_repo = Some((r.to_owned(), clone, commit));
+        } else {
+            rest.push_str(&format!("- {r}: clone {clone}, origin/main at {commit}\n"));
+            clones.push(clone);
+        }
     }
     rest.push_str("\n## States now\n\n");
     for (k, u) in &placed {
@@ -2052,6 +2076,7 @@ fn plan(
         rest,
         clones,
         blocks,
+        only_repo,
     })
 }
 

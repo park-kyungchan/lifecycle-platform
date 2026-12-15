@@ -5929,3 +5929,34 @@ fn plan_repair_look_always_blocking_kind_closes_repair() {
         assert!(v.get("marks").is_none(), "{kind}");
     }
 }
+
+// spec: specs/ap/unit-review.md#R36
+#[test]
+fn one_repo_plan_look_asks_for_pc() {
+    let mut f = F::new();
+    plan_fixture(&mut f);
+    enable_pc(&f, true);
+
+    let (v, status) = f.ok(&f.req("intent", "i1"));
+    assert_eq!(
+        (status, &v["host"], &v["host_reason"]),
+        (0, &json!("pc"), &Value::Null),
+        "{v}"
+    );
+}
+
+// spec: specs/ap/unit-review.md#R36
+#[test]
+fn two_repo_plan_look_does_not_ask_for_pc() {
+    let mut f = F::new();
+    plan_fixture(&mut f);
+    f.add_repo("org/other");
+    let mut u2 = f.units.get("u1").unwrap().clone();
+    u2["repository"] = json!("org/other");
+    f.units.insert("u2".to_owned(), u2);
+    enable_pc(&f, true);
+
+    let (v, status) = f.ok(&f.req("intent", "i1"));
+    assert_eq!(status, 0);
+    assert!(v.get("host").is_none(), "{v}");
+}
