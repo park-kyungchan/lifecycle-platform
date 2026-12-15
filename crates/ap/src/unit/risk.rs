@@ -215,8 +215,8 @@ mod tests {
         }
     }
 
-    /// The tracked policy guards the paths that decide readiness, review, approval, merge, policy,
-    /// routing and quota admission.
+    /// The tracked policy guards the control paths that decide readiness, review, approval, merge,
+    /// policy, delivery, and execution.
     #[test]
     fn tracked_policy_guards_the_control_paths() {
         let file = concat!(
@@ -232,19 +232,25 @@ mod tests {
             .filter_map(Value::as_str)
             .map(str::to_owned)
             .collect();
-        assert!(!guarded.is_empty(), "the guarded list is read");
+        assert_eq!(guarded.len(), 76, "the guarded list is read");
         for path in [
             "specs/ap/unit-run.md",
             "specs/ap/policy.md",
-            "specs/ap/routing.md",
+            "crates/ap/src/unit/drive.rs",
             "crates/ap/src/unit/risk.rs",
             "crates/ap/src/review.rs",
             "crates/ap/src/policy.rs",
-            "crates/ap/src/status/quota.rs",
         ] {
             let u = json!({"class": "contract", "kind": "rust", "write_set": [path], "estimate_lines": 10});
             assert_eq!(classify(&u, &guarded), RiskTier::High, "{path}");
+            assert!(
+                high_reasons(&u, &guarded).contains(&"guarded"),
+                "{path} should be guarded"
+            );
         }
+        // Removed non-control paths are no longer guarded.
+        let unguarded = json!({"class": "contract", "kind": "rust", "write_set": ["crates/ap/src/status/quota.rs"], "estimate_lines": 10});
+        assert_eq!(classify(&unguarded, &guarded), RiskTier::Medium);
         let u = json!({"class": "contract", "kind": "rust", "write_set": ["specs/ap/measure.md"], "estimate_lines": 10});
         assert_eq!(classify(&u, &guarded), RiskTier::High);
     }

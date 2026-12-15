@@ -1,25 +1,28 @@
 #!/usr/bin/env python3
 """One-minute load series of this host (scripts/ap-load-series, specs/ap/measure.md R28).
 
-  python3 -I -B scripts/ap-load-series [--output <path>]
+  python3 -I -B scripts/ap-load-series [--output <path>] [--slice-cgroup <path>]
 
-Appends one compact JSON line {"at", "load1", "cpus"} to --output (default
+Appends one compact JSON line {"at", "load1", "cpus", "agents_slice"} to --output (default
 /var/lib/agent-platform/measure/load.jsonl):
   - `at`: the UTC time of the reading to the second, `YYYY-MM-DDTHH:MM:SSZ`
   - `load1`: the host's one-minute load average (os.getloadavg, /proc/loadavg), to two decimals
   - `cpus`: the host's CPU count (os.cpu_count)
+  - `agents_slice`: when --slice-cgroup (default /sys/fs/cgroup/agents.slice) exists,
+    {"current_bytes", "anon_bytes", "file_bytes", "high_events"} from memory.current, memory.stat (anon, file)
+    and memory.events (high); null when the directory does not exist
 
 The file is created owner-only (0600) when absent; a missing parent directory is made as ap-disk-series makes it.
 The line is appended under an exclusive lock of the file and synced. Retention: when the oldest dated line is more
 than 31 days old, every line older than 30 days is dropped by writing a new owner-only file beside the old one and
 renaming it over it, so a file is rewritten at most once a day and keeps between 30 and 31 days. A line whose `at`
-does not parse is kept. Standard library only; nothing is read but the load and the CPU count, and nothing is
-written but the output file (and the new file of a rewrite, renamed over it).
+does not parse is kept. Standard library only; nothing is read but the load, the CPU count and the optional slice
+cgroup files, and nothing is written but the output file (and the new file of a rewrite, renamed over it).
 
 Exits 0 after the line is written (nothing on standard output). An output that cannot be written, a load or CPU
-count that cannot be read, or a rewrite that fails is one line `error: ...` on standard error and exit 1, so
-`ap watch`'s `services` detector reports `failed ap-load-series.service`; a failed rewrite leaves the old file,
-with the new line, in place.
+count that cannot be read, an existing slice cgroup directory whose required files or keys cannot be read or parsed,
+or a rewrite that fails is one line `error: ...` on standard error and exit 1, so `ap watch`'s `services` detector
+reports `failed ap-load-series.service`; a failed rewrite leaves the old file, with the new line, in place.
 """
 import argparse
 import datetime as dt
@@ -29,6 +32,7 @@ import os
 import sys
 
 DEFAULT_OUTPUT = "/var/lib/agent-platform/measure/load.jsonl"
+DEFAULT_SLICE_CGROUP = "/sys/fs/cgroup/agents.slice"
 KEEP = dt.timedelta(days=30)
 REWRITE_AFTER = dt.timedelta(days=31)
 AT_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
@@ -43,8 +47,44 @@ def read_host() -> tuple[float, int]:
     return round(load1, 2), int(cpus)
 
 
-def record(now: dt.datetime, load1: float, cpus: int) -> dict:
-    return {"at": now.astimezone(dt.timezone.utc).strftime(AT_FORMAT), "load1": load1, "cpus": cpus}
+def read_kv_int(path: str, keys: tuple[str, ...]) -> dict[str, int]:
+    values: dict[str, int] = {}
+    with open(path, "r", encoding="utf-8") as handle:
+        for line in handle:
+            parts = line.split()
+            if len(parts) == 2 and parts[0] in keys:
+                values[parts[0]] = int(parts[1])
+    for key in keys:
+        if key not in values:
+            raise ValueError(f"missing key {key!r} in {os.path.basename(path)}")
+    return values
+
+
+def read_slice_memory(cgroup_dir: str) -> dict | None:
+    """Read cgroup v2 memory counters from cgroup_dir, or None when cgroup_dir does not exist."""
+    if not os.path.exists(cgroup_dir):
+        return None
+    if not os.path.isdir(cgroup_dir):
+        raise OSError(f"{cgroup_dir} is not a directory")
+    with open(os.path.join(cgroup_dir, "memory.current"), "r", encoding="utf-8") as handle:
+        current_bytes = int(handle.read().strip())
+    stat_vals = read_kv_int(os.path.join(cgroup_dir, "memory.stat"), ("anon", "file"))
+    event_vals = read_kv_int(os.path.join(cgroup_dir, "memory.events"), ("high",))
+    return {
+        "current_bytes": current_bytes,
+        "anon_bytes": stat_vals["anon"],
+        "file_bytes": stat_vals["file"],
+        "high_events": event_vals["high"],
+    }
+
+
+def record(now: dt.datetime, load1: float, cpus: int, agents_slice: dict | None = None) -> dict:
+    return {
+        "at": now.astimezone(dt.timezone.utc).strftime(AT_FORMAT),
+        "load1": load1,
+        "cpus": cpus,
+        "agents_slice": agents_slice,
+    }
 
 
 def parse_at(line: bytes) -> dt.datetime | None:
@@ -150,6 +190,11 @@ def main(argv: list[str] | None = None, now: dt.datetime | None = None, host=rea
         default=DEFAULT_OUTPUT,
         help=f"JSONL file to append to (default: {DEFAULT_OUTPUT})",
     )
+    parser.add_argument(
+        "--slice-cgroup",
+        default=DEFAULT_SLICE_CGROUP,
+        help=f"cgroup v2 directory for agents.slice (default: {DEFAULT_SLICE_CGROUP})",
+    )
     args = parser.parse_args(argv)
     now = now or dt.datetime.now(dt.timezone.utc)
     try:
@@ -158,7 +203,13 @@ def main(argv: list[str] | None = None, now: dt.datetime | None = None, host=rea
         print(f"error: cannot read the host's load: {exc}", file=sys.stderr)
         return 1
     try:
-        append(args.output, record(now, load1, cpus), now)
+        agents_slice = read_slice_memory(args.slice_cgroup)
+    except (OSError, ValueError) as exc:
+        detail = " ".join(str(exc).splitlines())
+        print(f"error: cannot read slice cgroup {args.slice_cgroup}: {detail}", file=sys.stderr)
+        return 1
+    try:
+        append(args.output, record(now, load1, cpus, agents_slice), now)
     except RewriteError as exc:
         print(f"error: failed to rewrite {args.output}: {exc}", file=sys.stderr)
         return 1
