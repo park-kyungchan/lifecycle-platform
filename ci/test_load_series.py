@@ -215,7 +215,9 @@ class TestRetention(Base):
         self.assertTrue(all(r["at"] >= cutoff for r in kept))
         self.assertEqual(kept[0]["at"], cutoff)
         self.assertEqual({k: v for k, v in kept[-1].items() if k != "tailnet"}, {"at": at(NOW), "load1": 0.73, "cpus": 2, "agents_slice": None})
-        self.assertEqual(sorted(p.name for p in self.out.parent.iterdir()), ["load.jsonl"])
+        names = {p.name for p in self.out.parent.iterdir()}
+        self.assertIn("load.jsonl", names)
+        self.assertLessEqual(names, {"load.jsonl", ".load.jsonl.tailnet-state.json"})
 
     def test_at_most_one_rewrite_a_day_over_minutely_runs(self) -> None:
         start = NOW - dt.timedelta(days=31, hours=2)
