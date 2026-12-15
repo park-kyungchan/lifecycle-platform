@@ -2537,9 +2537,14 @@ impl Run {
         let _ = std::fs::remove_dir_all(&fresh);
         Ok(())
     }
+    /// The page of a stage of `role` with the stage packet read from the worktree between the page and
+    /// the frame (R61); `ap unit page` and the page's digest stay as they are.
     fn page(&mut self, s: &mut impl System, role: Role) -> Step<String> {
         let u = self.u.clone();
-        Ok(render::page_text(s, self.store(), &self.key, &u, Some(role))?.0)
+        let packet = super::packet::build(&u, Path::new(&self.wt));
+        let (text, _) =
+            render::page_text_packed(s, self.store(), &self.key, &u, Some(role), &packet)?;
+        Ok(text)
     }
     /// One author stage of `role` with `git_author`, resuming `from` when given, reading `files`
     /// beside its worktree: its record and its answer's path (R11 to R13, R21, R38). Its text is the
