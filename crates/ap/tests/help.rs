@@ -321,22 +321,15 @@ fn merge_r16_gate_help_omits_merge() {
 // spec: specs/ap/verbs.md#R1
 // spec: specs/ap/verbs.md#R2
 #[test]
-fn wave_r1_the_help_names_wave_and_its_forms() {
+fn wave_r1_the_help_names_wave_brief_and_plan() {
     let all = String::from_utf8(ap(&["--help"]).stdout).unwrap();
     let line = all
         .lines()
         .find(|l| l.trim_start().starts_with("wave: "))
         .unwrap();
-    assert!(
-        line.contains("wave <brief|result> <wave> [--store <path>] [--text]"),
-        "{line}"
-    );
-    assert!(line.contains("(README \"One wave\")"), "{line}");
+    assert!(line.contains("wave brief <wave>"), "{line}");
+    assert!(line.contains("wave plan <wave> <plan-file>"), "{line}");
     let wave = String::from_utf8(ap(&["wave", "--help"]).stdout).unwrap();
-    for form in [
-        "ap wave brief <wave> [--store <path>] [--text]",
-        "ap wave result <wave> [--store <path>] [--text]",
-    ] {
-        assert!(wave.contains(form), "{form} missing from:\n{wave}");
-    }
+    assert!(wave.contains("ap wave brief <wave>"), "{wave}");
+    assert!(wave.contains("ap wave plan <wave> <plan-file>"), "{wave}");
 }

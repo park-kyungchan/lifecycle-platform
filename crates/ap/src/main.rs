@@ -6,7 +6,7 @@ use serde::Serialize;
 const HELP: &str = "Usage: ap <verb> [< request.json]\n";
 /// Every verb the dispatch below knows: the verb, its request form, the heading of the section of
 /// `crates/ap/README.md` that documents it. `ap --help` prints one line of this table per verb.
-const VERBS: [(&str, &str, &str); 20] = [
+const VERBS: [(&str, &str, &str); 22] = [
     ("version", "version | --version", "The older verbs"),
     ("run", "run < request.json", "One stage"),
     ("gate", "gate < request.json", "The gate"),
@@ -76,8 +76,18 @@ const VERBS: [(&str, &str, &str); 20] = [
     ),
     (
         "wave",
-        "wave <brief|result> <wave> [--store <path>] [--text]",
-        "One wave",
+        "wave brief <wave> [--store <path>] [--text] | wave plan <wave> <plan-file> [--store <path>] [--session <id>] [--agent <name>] [--dry-run] [--write]",
+        "Waves",
+    ),
+    (
+        "program",
+        "program status [--store <path>] [--text]",
+        "The program",
+    ),
+    (
+        "lead",
+        "lead start --cli <claude|agy> --model <model> --wave <wave> [--account <dir>] [--role <execution_lead|exception_lead|program_lead>] [--dry-run] [--store <path>] [--policy <file>]",
+        "Leads",
     ),
 ];
 fn verb_line(verb: &str, form: &str, heading: &str) -> String {
@@ -96,7 +106,6 @@ const CHECK_HELP: &str = "Usage: ap check <dir> [--timeout <seconds>] [--reason 
 const ORCHESTRATE_HELP: &str = "Usage: ap orchestrate <start|step|signal|emit|rule|tick|status> [--state-dir <dir>] [--store <dir>]\nDurable event-driven session orchestrator with WAL ledger replay deduplication, zero-compute signal suspend/rehydrate, immutable L3 session affinity, closed-effect Automate rules (notify:local -> outbox.jsonl), store-polled finding_urgent/weekly_digest events, and read-only status (rule_runs, outbox_recent).\n";
 const EVOLVE_HELP: &str = "Usage: ap evolve --target <path> --goal <reduce_cost|improve_accuracy|reduce_latency> --suite <runner_path> [--candidate <path>] [--max-iterations <1..5>] [--record] [--store <path>]\nEvaluates baseline vs candidate against a deterministic evaluation suite under a strict 1..=5 iteration cap, emitting a structured JSON Proposal (accept or reject) and optionally recording an eval_run via record_eval_run.\n";
 const MERGE_HELP: &str = "Usage: ap merge request < request.json\n       ap merge run [--once]\n       ap merge status [--text]\n       ap merge withdraw < request.json\n       ap merge approve < request.json\nQueues, serves, inspects, withdraws and approves merge-train attempts on declared trunks without bypass or force push (specs/ap/merge.md).\n";
-const WAVE_HELP: &str = "Usage: ap wave brief <wave> [--store <path>] [--text]\n       ap wave result <wave> [--store <path>] [--text]\nReads one wave's brief or derived result from the store (read-only, zero writes; specs/ap/wave.md).\nbrief calls sql_wave_brief, sql_open_questions, and qualified searches of the wave's units and routed requests.\nresult calls sql_wave_brief and sql_wave_result and prints the summary counts and rows.\n";
 const BUILD_REVISION: &str = match option_env!("AP_BUILD_REVISION") {
     Some(value) => value,
     None => "unknown",
@@ -318,12 +327,30 @@ fn main() -> ExitCode {
     }
     if args.first().is_some_and(|arg| arg == "wave") {
         if args.len() == 2 && args[1] == "--help" {
-            return match io::stdout().lock().write_all(WAVE_HELP.as_bytes()) {
+            return match io::stdout().lock().write_all(ap::wave::HELP.as_bytes()) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(_) => fail("io_error", "stdout", 4),
             };
         }
         return ap::wave::cli(&args[1..]);
+    }
+    if args.first().is_some_and(|arg| arg == "program") {
+        if args.len() == 2 && args[1] == "--help" {
+            return match io::stdout().lock().write_all(ap::program::HELP.as_bytes()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => fail("io_error", "stdout", 4),
+            };
+        }
+        return ap::program::cli(&args[1..]);
+    }
+    if args.first().is_some_and(|arg| arg == "lead") {
+        if args.len() == 2 && args[1] == "--help" {
+            return match io::stdout().lock().write_all(ap::lead::HELP.as_bytes()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => fail("io_error", "stdout", 4),
+            };
+        }
+        return ap::lead::cli(&args[1..]);
     }
     // `ap measure` prints its own usage (`specs/ap/measure.md` R1).
     if args.first().is_some_and(|arg| arg == "measure") {

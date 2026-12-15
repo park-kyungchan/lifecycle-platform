@@ -1,0 +1,221 @@
+//! The PostgreSQL 17 DDL of one domain (`specs/ont/store-pg.md` R9 to
+//! R14): the tables of `schema.sql` in a schema of the domain, partial
+//! expression indexes, extended statistics, owner-rights views, the two
+//! time functions and the grants that leave a reader role the views only.
+use ont_core::schema::{Cardinality, PropertyType, ScalarType, Schema, valid_name};
+use ont_sql::Refusal;
+use sha2::{Digest, Sha256};
+
+/// The tables, the call index and the functions; `@S@` is the schema.
+pub const TABLES: &str = include_str!("../schema.sql");
+/// The base tables a reader may not read.
+pub const BASE_TABLES: [&str; 6] = [
+    "schema_installs",
+    "history",
+    "heads",
+    "action_log",
+    "action_edits",
+    "fn_calls",
+];
+/// PostgreSQL's longest identifier, in bytes.
+pub const MAX_IDENT_BYTES: usize = 63;
+/// The most property expressions one `stat_ont_<type>` carries (with
+/// `type` and `retracted`, PostgreSQL's limit of 8).
+pub const MAX_STAT_EXPRESSIONS: usize = 6;
+/// Property names that receive a partial expression index (as `ont-sql`).
+const INDEXED_PROPERTY_NAMES: &[&str] = &[
+    "status", "state", "detector", "role", "kind", "provider", "suite",
+];
+
+fn refusal() -> Refusal {
+    Refusal {
+        code: "store_failure",
+        violations: Vec::new(),
+    }
+}
+
+fn checked(name: &str) -> Result<&str, Refusal> {
+    if valid_name(name) {
+        Ok(name)
+    } else {
+        Err(refusal())
+    }
+}
+
+/// An identifier PostgreSQL keeps whole: `name` itself when at most 63
+/// bytes, else its first 46 bytes, `_` and 16 hex digits of its sha256.
+pub fn pg_ident(name: &str) -> String {
+    if name.len() <= MAX_IDENT_BYTES {
+        return name.to_string();
+    }
+    let digest = Sha256::digest(name.as_bytes());
+    let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    format!("{}_{hex}", name.get(..46).unwrap_or(name))
+}
+
+/// `"name"` with `"` doubled.
+pub fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn base(schema: &Schema, ty: &PropertyType) -> Option<ScalarType> {
+    match ty {
+        PropertyType::Scalar(s) => Some(*s),
+        PropertyType::ValueType(v) => schema.value_types.get(&v.value_type).map(|d| d.base),
+        _ => None,
+    }
+}
+
+fn indexed(schema: &Schema, property: &str, ty: &PropertyType) -> bool {
+    use ScalarType::{Boolean, Date, Timestamp};
+    match ty {
+        PropertyType::Scalar(Boolean | Timestamp | Date) | PropertyType::Ref(_) => true,
+        PropertyType::ValueType(v) => {
+            v.value_type == "utc_time"
+                || INDEXED_PROPERTY_NAMES.contains(&property)
+                || schema.value_types.get(&v.value_type).is_some_and(|d| {
+                    d.enum_values.is_some() || matches!(d.base, Boolean | Timestamp | Date)
+                })
+        }
+        PropertyType::Scalar(_) => INDEXED_PROPERTY_NAMES.contains(&property),
+        PropertyType::Array(_) | PropertyType::Struct(_) => false,
+    }
+}
+
+/// The view column of a property over `heads.fields` (R12): text for a
+/// string, decimal or date base, `bigint` for integer and timestamp, 0 or
+/// 1 for boolean, `jsonb` for a reference, an array or a struct.
+pub fn column_expr(schema: &Schema, property: &str, ty: &PropertyType) -> String {
+    let text = format!("(fields #>> '{{{property},value}}')");
+    match base(schema, ty) {
+        Some(ScalarType::Integer | ScalarType::Timestamp) => format!("CAST({text} AS bigint)"),
+        Some(ScalarType::Boolean) => format!("CAST(CAST({text} AS boolean) AS integer)"),
+        Some(_) => text,
+        None => format!("(fields #> '{{{property},value}}')"),
+    }
+}
+
+/// The DDL of `schema` in the PostgreSQL schema `pg_schema`, one statement
+/// an element, safe to run again (R9). A name that is not a schema name
+/// is `store_failure`.
+pub fn install_ddl(
+    schema: &Schema,
+    pg_schema: &str,
+    reader_role: &str,
+) -> Result<Vec<String>, Refusal> {
+    let s = quoted(checked(pg_schema)?);
+    let reader = quoted(checked(reader_role)?);
+    let mut out = vec![format!("CREATE SCHEMA IF NOT EXISTS {s}")];
+    out.extend(
+        TABLES
+            .split(";\n")
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(|t| t.replace("@S@", &s)),
+    );
+    let (mut indexes, mut stats, mut views, mut tail) = (vec![], vec![], vec![], vec![]);
+    for (name, ty) in &schema.object_types {
+        let name = checked(name)?;
+        let mut columns = vec![
+            "key AS _key".to_string(),
+            "revision AS _revision".to_string(),
+            "sequence AS _sequence".to_string(),
+            "scope AS _scope".to_string(),
+        ];
+        let mut exprs = Vec::new();
+        for (property, def) in &ty.properties {
+            let property = checked(property)?;
+            let expr = column_expr(schema, property, &def.ty);
+            columns.push(format!("{expr} AS {}", quoted(property)));
+            if indexed(schema, property, &def.ty) {
+                let idx = pg_ident(&format!("idx_ont_{name}_{property}"));
+                tail.push(format!(
+                    "CREATE INDEX IF NOT EXISTS {} ON {s}.heads (({expr})) WHERE type = '{name}' AND NOT retracted",
+                    quoted(&idx)
+                ));
+                indexes.push(idx);
+                exprs.push(format!("({expr})"));
+            }
+        }
+        let stat = pg_ident(&format!("stat_ont_{name}"));
+        exprs.truncate(MAX_STAT_EXPRESSIONS);
+        let on: Vec<String> = ["type".to_string(), "retracted".to_string()]
+            .into_iter()
+            .chain(exprs)
+            .collect();
+        tail.push(format!(
+            "CREATE STATISTICS IF NOT EXISTS {s}.{} ON {} FROM {s}.heads",
+            quoted(&stat),
+            on.join(", ")
+        ));
+        stats.push(stat);
+        let view = pg_ident(&format!("object_{name}"));
+        tail.push(format!(
+            "CREATE VIEW {s}.{} WITH (security_invoker = false) AS SELECT {} FROM {s}.heads WHERE type = '{name}' AND NOT retracted",
+            quoted(&view),
+            columns.join(", ")
+        ));
+        views.push(view);
+    }
+    for (name, link) in &schema.link_types {
+        let view = pg_ident(&format!("link_{}", checked(name)?));
+        let (from, via) = (checked(&link.from)?, checked(&link.via)?);
+        let body = match link.cardinality {
+            Cardinality::ManyToOne => format!(
+                "SELECT key AS _from_key, fields #>> '{{{via},value,object_type}}' AS _to_type, fields #>> '{{{via},value,native_key}}' AS _to_key FROM {s}.heads WHERE type = '{from}' AND NOT retracted AND jsonb_typeof(fields #> '{{{via},value}}') = 'object'"
+            ),
+            Cardinality::ManyToMany => format!(
+                "SELECT h.key AS _from_key, j.value #>> '{{object_type}}' AS _to_type, j.value #>> '{{native_key}}' AS _to_key FROM {s}.heads AS h CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(h.fields #> '{{{via},value}}') = 'array' THEN h.fields #> '{{{via},value}}' ELSE '[]'::jsonb END) AS j(value) WHERE h.type = '{from}' AND NOT h.retracted"
+            ),
+        };
+        tail.push(format!(
+            "CREATE VIEW {s}.{} WITH (security_invoker = false) AS {body}",
+            quoted(&view)
+        ));
+        views.push(view);
+    }
+    out.push(cleanup(pg_schema, &indexes, &stats));
+    out.extend(tail);
+    let bases: Vec<String> = BASE_TABLES.iter().map(|t| format!("{s}.{t}")).collect();
+    let functions = format!("{s}.ont_day(bigint), {s}.ont_minutes(bigint, bigint)");
+    out.extend([
+        format!("REVOKE ALL ON ALL TABLES IN SCHEMA {s} FROM PUBLIC"),
+        format!(
+            "REVOKE ALL ON TABLE {} FROM PUBLIC, {reader}",
+            bases.join(", ")
+        ),
+        format!("REVOKE ALL ON ALL SEQUENCES IN SCHEMA {s} FROM PUBLIC, {reader}"),
+        format!("REVOKE CREATE ON SCHEMA {s} FROM PUBLIC, {reader}"),
+        format!("REVOKE ALL ON FUNCTION {functions} FROM PUBLIC"),
+        format!("GRANT USAGE ON SCHEMA {s} TO {reader}"),
+        format!("GRANT EXECUTE ON FUNCTION {functions} TO {reader}"),
+    ]);
+    if !views.is_empty() {
+        let list: Vec<String> = views.iter().map(|v| format!("{s}.{}", quoted(v))).collect();
+        out.push(format!("GRANT SELECT ON {} TO {reader}", list.join(", ")));
+    }
+    Ok(out)
+}
+
+/// One `DO` block (R13): drop every `object_` and `link_` view of the
+/// schema, and every `idx_ont_` index and `stat_ont_` statistics object
+/// whose name the schema no longer gives.
+fn cleanup(pg_schema: &str, indexes: &[String], stats: &[String]) -> String {
+    let array = |names: &[String]| {
+        let items: Vec<String> = names.iter().map(|n| format!("'{n}'")).collect();
+        format!("ARRAY[{}]::text[]", items.join(","))
+    };
+    format!(
+        "DO $ont$ DECLARE r record; BEGIN \
+FOR r IN SELECT c.relname, c.relkind FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+WHERE n.nspname = '{pg_schema}' AND ((c.relkind = 'v' AND (c.relname LIKE 'object\\_%' OR c.relname LIKE 'link\\_%')) \
+OR (c.relkind = 'i' AND c.relname LIKE 'idx\\_ont\\_%' AND c.relname <> ALL ({}))) LOOP \
+IF r.relkind = 'v' THEN EXECUTE format('DROP VIEW %I.%I', '{pg_schema}', r.relname); \
+ELSE EXECUTE format('DROP INDEX %I.%I', '{pg_schema}', r.relname); END IF; END LOOP; \
+FOR r IN SELECT x.stxname FROM pg_catalog.pg_statistic_ext x JOIN pg_catalog.pg_namespace n ON n.oid = x.stxnamespace \
+WHERE n.nspname = '{pg_schema}' AND x.stxname LIKE 'stat\\_ont\\_%' AND x.stxname <> ALL ({}) LOOP \
+EXECUTE format('DROP STATISTICS %I.%I', '{pg_schema}', r.stxname); END LOOP; END $ont$",
+        array(indexes),
+        array(stats)
+    )
+}

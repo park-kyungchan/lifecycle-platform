@@ -98,6 +98,23 @@ impl Pair {
         pair.install("sql-reads-beta.schema.json");
         pair
     }
+    /// Both stores with `alpha` from `alpha` and `beta` from its fixture.
+    fn with_alpha(alpha: &Value) -> Self {
+        let pair = Self::new();
+        let bytes = serde_json::to_vec_pretty(alpha).unwrap();
+        for dir in [pair.store(), pair.dir()] {
+            let mut sql = ont_sql::Store::open(&dir).unwrap();
+            sql.install_schema(
+                &bytes,
+                &ont_sql::Install {
+                    installed_at: 1,
+                    ..ont_sql::Install::default()
+                },
+            )
+            .unwrap();
+        }
+        pair
+    }
     fn store(&self) -> PathBuf {
         self.0.join("p")
     }
@@ -1731,4 +1748,212 @@ fn read_only_directory_store_answers() {
     assert!(!ro.join("alpha.sqlite-wal").exists());
     assert!(!ro.join("alpha.sqlite-shm").exists());
     assert!(!ro.join("busy.jsonl").exists());
+}
+
+/// `alpha` at version 2 with `item.name` (its title) and `item.count`
+/// marked restricted.
+fn restricted_alpha() -> Value {
+    let mut v: Value = serde_json::from_slice(&std::fs::read(fixture(V1)).unwrap()).unwrap();
+    v["version"] = json!(2);
+    for p in ["name", "count"] {
+        v["object_types"]["item"]["properties"][p]["restricted"] = json!(true);
+    }
+    v
+}
+
+#[test]
+fn export_drops_restricted_properties() {
+    // spec: specs/ont/read-sql.md#R9
+    // spec: specs/ont/read-sql.md#R44
+    // spec: specs/ont/schema-language.md#R36
+    // spec: specs/ont/log.md#R34
+    let p = Pair::with_alpha(&restricted_alpha());
+    let a1 = fields(&[
+        ("code", val(json!("x"))),
+        ("name", val(json!("SECRET-NAME-1"))),
+        ("count", val(json!(7001))),
+    ]);
+    let a2 = fields(&[
+        ("code", val(json!("x"))),
+        ("name", val(json!("SECRET-NAME-2"))),
+        ("count", val(json!(7002))),
+    ]);
+    p.put("item", "a", "public", obs("r0", Change::Initial, None, a1));
+    p.put(
+        "item",
+        "a",
+        "public",
+        obs("r1", Change::Update, Some("r0"), a2),
+    );
+    p.one(
+        "part",
+        "p1",
+        "public",
+        &[("name", val(json!("plain part")))],
+    );
+    let a = id("item", "a");
+    let run = |command: &str, request: Value| {
+        let out = p.run(true, NOW, command, &request);
+        assert!(out.stderr.is_empty(), "{}", out.stderr);
+        (out.stdout, out.code)
+    };
+    let leaks = |stdout: &str| {
+        ["SECRET-NAME", "7001", "7002"]
+            .iter()
+            .any(|s| stdout.contains(s))
+    };
+
+    // Without export, and with export false, every read is as before.
+    let (plain, _) = run("get", json!({"id":a}));
+    assert!(leaks(&plain), "{plain}");
+    assert_eq!(
+        run("get", json!({"id":a,"export":false})),
+        run("get", json!({"id":a}))
+    );
+    let search = json!({"object_type":"item"});
+    let (plain_search, _) = run("search", search.clone());
+    assert!(leaks(&plain_search));
+    assert_eq!(
+        run("search", json!({"object_type":"item","export":false})),
+        run("search", search)
+    );
+
+    // get with export: the head only, no restricted member.
+    let (out, code) = run("get", json!({"id":a,"export":true}));
+    assert_eq!(code, 0, "{out}");
+    assert!(!leaks(&out), "{out}");
+    let answer: Value = serde_json::from_str(&out).unwrap();
+    let observations = answer["result"]["objects"][0]["observations"]
+        .as_array()
+        .unwrap();
+    assert_eq!(observations.len(), 1, "{answer}");
+    assert_eq!(observations[0]["revision"], "r1");
+    assert_eq!(
+        observations[0]["fields"],
+        json!({"code":{"kind":"value","value":"x"}})
+    );
+    assert_eq!(answer["result"]["basis"]["older_omitted"], 1);
+    for history in [0, 1] {
+        let (out, code) = run("get", json!({"id":a,"export":true,"history":history}));
+        assert_eq!(code, 0, "{out}");
+        assert!(!leaks(&out), "{out}");
+    }
+    let (out, code) = run("get", json!({"id":a,"export":true,"history":2}));
+    assert_eq!(code, 2);
+    refused(
+        &serde_json::from_str(&out).unwrap(),
+        "history_forbidden_in_export",
+        "/history",
+    );
+    let (out, _) = run("get", json!({"id":a,"export":true,"history":101}));
+    refused(
+        &serde_json::from_str(&out).unwrap(),
+        "limit_too_large",
+        "/history",
+    );
+    let (out, _) = run(
+        "get",
+        json!({"id":a,"export":true,"select":["code","name"]}),
+    );
+    refused(
+        &serde_json::from_str(&out).unwrap(),
+        "restricted_property_in_export",
+        "/select/1",
+    );
+    let (out, _) = run(
+        "get",
+        json!({"id":a,"export":true,"select":["nope","name"]}),
+    );
+    refused(
+        &serde_json::from_str(&out).unwrap(),
+        "undeclared_property",
+        "/select/0",
+    );
+    let (out, _) = run(
+        "get",
+        json!({"id":id("item","zz"),"export":true,"select":["name"]}),
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["code"],
+        "unavailable"
+    );
+    let (out, code) = run("get", json!({"id":a,"export":true,"select":["code"]}));
+    assert_eq!(code, 0, "{out}");
+    assert!(!leaks(&out), "{out}");
+
+    // search with export: no restricted member, the key as a restricted title.
+    let (out, code) = run("search", json!({"object_type":"item","export":true}));
+    assert_eq!(code, 0, "{out}");
+    assert!(!leaks(&out), "{out}");
+    let answer: Value = serde_json::from_str(&out).unwrap();
+    let row = &answer["result"]["objects"][0];
+    assert_eq!(row["title"], "a");
+    assert_eq!(
+        row["head"]["fields"],
+        json!({"code":{"kind":"value","value":"x"}})
+    );
+    let (out, _) = run(
+        "search",
+        json!({"object_type":"item","export":true,"select":["count"]}),
+    );
+    refused(
+        &serde_json::from_str(&out).unwrap(),
+        "restricted_property_in_export",
+        "/select/0",
+    );
+    let (out, _) = run(
+        "search",
+        json!({"object_type":"item","export":true,"where":{"all":[{"eq":["code","x"]},{"prefix":["name","SECRET"]}]}}),
+    );
+    refused(
+        &serde_json::from_str(&out).unwrap(),
+        "restricted_property_in_export",
+        "/where",
+    );
+    let (out, code) = run(
+        "search",
+        json!({"object_type":"item","export":true,"where":{"eq":["code","x"]}}),
+    );
+    assert_eq!(code, 0, "{out}");
+    assert!(!leaks(&out));
+    // An interface: each row by its own type; part's name stays.
+    let (out, code) = run("search", json!({"object_type":"thing","export":true}));
+    assert_eq!(code, 0, "{out}");
+    assert!(!leaks(&out), "{out}");
+    assert!(out.contains("plain part"), "{out}");
+    let (out, _) = run(
+        "search",
+        json!({"object_type":"thing","export":true,"select":["name"]}),
+    );
+    refused(
+        &serde_json::from_str(&out).unwrap(),
+        "restricted_property_in_export",
+        "/select/0",
+    );
+
+    // log refuses export; export false is as without it.
+    let (out, code) = run("log", json!({"export":true,"parameters":true}));
+    assert_eq!(code, 2);
+    refused(
+        &serde_json::from_str(&out).unwrap(),
+        "export_forbidden_on_log",
+        "/export",
+    );
+    assert_eq!(run("log", json!({"export":false})), run("log", json!({})));
+
+    // describe lists the mark on marked properties only.
+    let (out, _) = run("describe", json!({"object_type":"item"}));
+    let answer: Value = serde_json::from_str(&out).unwrap();
+    let props = answer["result"]["object_types"][0]["properties"]
+        .as_array()
+        .unwrap();
+    for prop in props {
+        let marked = ["name", "count"].contains(&prop["name"].as_str().unwrap());
+        assert_eq!(
+            prop.get("restricted") == Some(&json!(true)),
+            marked,
+            "{prop}"
+        );
+        assert_eq!(prop.get("restricted").is_some(), marked, "{prop}");
+    }
 }

@@ -288,7 +288,7 @@ fn entries(
                 "primary_key":serde_json::to_value(&ty.primary_key).unwrap_or(Value::Null),
                 "owner":serde_json::to_value(&ty.owner).unwrap_or(Value::Null),
                 "properties":ty.properties.iter().map(|(pname,p)| {
-                    json!({
+                    let mut prop = json!({
                         "name":pname,
                         "description":p.description,
                         "type":serde_json::to_value(&p.ty).unwrap_or(Value::Null),
@@ -297,7 +297,12 @@ fn entries(
                         "template":p.template,
                         "transform":p.transform,
                         "max_bytes":p.max_bytes
-                    })
+                    });
+                    // `schema-language.md` R36: present only when marked.
+                    if p.restricted {
+                        prop["restricted"] = json!(true);
+                    }
+                    prop
                 }).collect::<Vec<_>>()
             });
             if !ty.implements.is_empty() {

@@ -1139,7 +1139,7 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
             );
         }
     }
-    assert_eq!(p["batch"]["vertex"]["day_cap_usd"], json!(65));
+    assert_eq!(p["batch"]["vertex"]["day_cap_usd"], json!(25));
     assert_eq!(p["api"]["jobs"]["evals"]["cap_usd"], json!(60));
 }
 

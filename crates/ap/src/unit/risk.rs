@@ -232,7 +232,17 @@ mod tests {
             .filter_map(Value::as_str)
             .map(str::to_owned)
             .collect();
-        assert_eq!(guarded.len(), 76, "the guarded list is read");
+        assert_eq!(guarded.len(), 81, "the guarded list is read");
+        // The added control paths (work, frames, build inputs, toolchain) are listed.
+        for pattern in [
+            "crates/ap/src/work.rs",
+            "crates/ap/src/unit/frames/**",
+            "crates/ap/Cargo.toml",
+            "crates/ap/build.rs",
+            "rust-toolchain.toml",
+        ] {
+            assert!(guarded.iter().any(|g| g == pattern), "{pattern} is listed");
+        }
         for path in [
             "specs/ap/unit-run.md",
             "specs/ap/policy.md",
@@ -240,6 +250,11 @@ mod tests {
             "crates/ap/src/unit/risk.rs",
             "crates/ap/src/review.rs",
             "crates/ap/src/policy.rs",
+            "crates/ap/src/work.rs",
+            "crates/ap/src/unit/frames/implementer.md",
+            "crates/ap/Cargo.toml",
+            "crates/ap/build.rs",
+            "rust-toolchain.toml",
         ] {
             let u = json!({"class": "contract", "kind": "rust", "write_set": [path], "estimate_lines": 10});
             assert_eq!(classify(&u, &guarded), RiskTier::High, "{path}");

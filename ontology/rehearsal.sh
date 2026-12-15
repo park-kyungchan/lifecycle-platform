@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fast ont-sql v42 schema rehearsal for ontology/work.schema.json.
+# Fast ont-sql v43 schema rehearsal for ontology/work.schema.json.
 # Usage: bash ontology/rehearsal.sh /path/to/ont
 set -euo pipefail
 [[ $# == 1 ]] || { echo 'usage: rehearsal.sh /path/to/ont' >&2; exit 2; }
@@ -75,7 +75,7 @@ def created(res, kind):
     return next(e["id"] for e in res["edits"] if e["id"]["object_type"] == kind and e["change"] == "initial")
 
 
-# 1. Seed roles.json from deploy/roles.json and install work@42 into the fresh ont-sql store.
+# 1. Seed roles.json from deploy/roles.json and install work@43 into the fresh ont-sql store.
 all_roles = sorted(json.loads(ROLES_SRC.read_text(encoding="utf-8"))["principals"]["uid:0"])
 principals = {"uid:0": all_roles}
 if os.geteuid() != 0:
@@ -84,12 +84,12 @@ if os.geteuid() != 0:
 (STORE / "roles.json").chmod(0o644)
 
 schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
-assert schema["version"] == 42, schema["version"]
+assert schema["version"] == 43, schema["version"]
 inst = ok(["schema", "install", str(SCHEMA)])
-assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 42 and (STORE / "work.sqlite").is_file(), inst
+assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 43 and (STORE / "work.sqlite").is_file(), inst
 
 desc = ok(["describe"])
-assert desc["schema"]["work"]["version"] == 42
+assert desc["schema"]["work"]["version"] == 43
 assert len(desc["result"]["object_types"]) == len(schema["object_types"])
 assert len(desc["result"]["action_types"]) == len(schema["action_types"])
 
@@ -819,5 +819,94 @@ apply("upsert_credit_pool", "w-pool", {"credit_pool": oid("credit_pool", "rehear
 pool = fields(oid("credit_pool", "rehearsal-v42"))
 assert (pool["soft_used_pct"], pool["hard_used_pct"], pool["reserve_floor_pct"], pool["budget_floor_usd_micros"]) == (70, 90, 10, 5000000), pool
 
-print("v42 ont-sql rehearsal: ok")
+# 19. work@43: sql_next_units answers every ready unit with a repository in queue order, start_now or wait with its
+# first constraint and blocker: a hold on the unit or its wave, a dependency not merged, a write set met by a running
+# unit or by an older ready unit (not on a shared or generated path of the repository), a pool past its hard or soft
+# threshold.
+REPO_N = "owner/next"
+apply("upsert_repository", "n-repo", {"repository": oid("repository", REPO_N), "name": REPO_N,
+                                      "generated_paths": ["gen/SUMS"], "shared_doc_paths": ["docs/**"]})
+intent_n, _ = owing_intent("rehearsal-v43")
+intent_m, _ = owing_intent("rehearsal-v43-plain")
+apply("amend_intent_metadata", "n-priority", {"intent": intent_n, "priority": 2})
+for number, priority in ((5, 1), (6, 3)):
+    apply("open_wave", "n-wave-%d" % number, {"wave": oid("wave", "rehearsal-n%d" % number), "intent": intent_n, "number": number,
+                                              "priority": priority, "design_path": "docs/designs/rehearsal.md",
+                                              "design_heading": "Wave n%d" % number, "design_digest": "a" * 64,
+                                              "limits": "Rehearsal.", "by": req_id})
+
+
+def next_unit(key, write_set, intent=intent_n, runtime="rt-next", ready=True, **extra):
+    u = oid("unit", key)
+    apply("add_unit", key + "-add", dict({"unit": u, "lane": "objective", "class": "plain", "intent": intent,
+                                          "objective": "A unit of the v43 queue.", "repository": REPO_N, "write_set": write_set,
+                                          "acceptance": [{"check": "./check", "kind": "invariant"}],
+                                          "implementer": dict(tier, runtime=runtime), "verifier": dict(tier, runtime=runtime)}, **extra))
+    if ready:
+        apply("ready_unit", key + "-ready", {"unit": u, "intent": intent})
+    return u
+
+
+run_n = next_unit("n-run", ["src/run/**"])
+apply("start_unit", "n-run-start", {"unit": run_n, "intent": intent_n}, role="dispatch")
+next_unit("n-b", ["lib/**", "docs/guide.md", "gen/SUMS"])
+next_unit("n-a", ["src/run/x.rs"], wave=5)
+next_unit("n-c", ["lib/c.rs"], intent=intent_m)
+next_unit("n-d", ["docs/guide.md", "gen/SUMS"], intent=intent_m)
+next_unit("n-e", ["dep/**"], intent=intent_m, depends_on=[run_n])
+held_n = next_unit("n-f", ["f/**"], intent=intent_m)
+hold_unit = created(apply("set_hold", "n-hold-unit", {"subject": held_n, "effect": "dispatch", "until": "the answer"}), "hold")
+next_unit("n-i", ["i/**"], wave=6)
+hold_wave = created(apply("set_hold", "n-hold-wave", {"subject": oid("wave", "rehearsal-n6"), "effect": "dispatch", "until": "the answer"}), "hold")
+next_unit("n-k", ["f/k.rs"], intent=intent_m)
+apply("upsert_credit_pool", "n-pool-hard", {"credit_pool": oid("credit_pool", "rehearsal-v43-hard"), "provider": "rt-hard",
+                                            "pool_kind": "rolling_5h", "priority": 9, "remaining_pct": 5, "soft_used_pct": 70,
+                                            "hard_used_pct": 90}, role="watch")
+apply("upsert_credit_pool", "n-pool-soft", {"credit_pool": oid("credit_pool", "rehearsal-v43-soft"), "provider": "rt-soft",
+                                            "pool_kind": "rolling_5h", "priority": 9, "remaining_pct": 25, "soft_used_pct": 70,
+                                            "hard_used_pct": 90}, role="watch")
+next_unit("n-g", ["g/**"], intent=intent_m, runtime="rt-hard")
+next_unit("n-h", ["h/**"], intent=intent_m, runtime="rt-soft")
+next_unit("n-s", ["s/**"], runtime="rt-soft", wave=5)
+
+
+def next_units(role):
+    rows = fn("sql_next_units", {}, role)
+    assert [r["queue_pos"] for r in rows] == list(range(1, len(rows) + 1)), rows
+    assert rows == sorted(rows, key=lambda r: (r["priority"], r["ready_at"], r["unit"])), rows
+    assert all(r["repository"] and (r["decision"] == "start_now") == (r["constraint"] == "" == r["blocker"]) for r in rows), rows
+    return {r["unit"]: r for r in rows if r["repository"] == REPO_N}
+
+
+nu = next_units(None)
+for role in ("lead", "dispatch", "watch"):
+    assert next_units(role) == nu
+assert "n-run" not in nu, nu
+order = [k for k in nu]
+assert order == ["n-a", "n-s", "n-b", "n-i", "n-c", "n-d", "n-e", "n-f", "n-k", "n-g", "n-h"], order
+got = {k: (r["decision"], r["constraint"], r["blocker"]) for k, r in nu.items()}
+assert got == {
+    "n-a": ("wait", "write_set_overlap", "n-run"),
+    "n-b": ("start_now", "", ""),
+    "n-s": ("start_now", "", ""),
+    "n-i": ("wait", "held", hold_wave["native_key"]),
+    "n-c": ("wait", "write_set_wait", "n-b"),
+    "n-d": ("start_now", "", ""),
+    "n-e": ("wait", "dependency_not_merged", "n-run"),
+    "n-f": ("wait", "held", hold_unit["native_key"]),
+    "n-k": ("wait", "write_set_wait", "n-f"),
+    "n-g": ("wait", "pool_hard", "rehearsal-v43-hard"),
+    "n-h": ("wait", "pool_soft", "rehearsal-v43-soft"),
+}, got
+assert nu["n-s"]["priority"] == 1, nu  # a soft threshold does not hold a unit of priority 1
+assert (nu["n-a"]["wave"], nu["n-a"]["priority"], nu["n-i"]["wave"], nu["n-i"]["priority"]) == ("rehearsal-n5", 1, "rehearsal-n6", 3), nu
+assert (nu["n-b"]["wave"], nu["n-b"]["priority"], nu["n-b"]["intent"], nu["n-c"]["priority"]) == ("", 2, "rehearsal-v43", 99), nu
+assert nu["n-c"]["ready_at"] > nu["n-b"]["ready_at"], nu
+lift_n = created(apply("record_request", "n-lift-req", dict(req_p, words="Lift the v43 hold.", record="/tmp/rehearsal.jsonl", said_at=utc(NOW + 5))), "request")
+word_n = created(apply("grant_owner_word", "n-lift-word", {"request": lift_n, "act_class": "hold_lift", "hold": hold_unit}), "owner_word")
+apply("lift_hold", "n-lift-unit", {"hold": hold_unit, "reason": "Answered.", "owner_word": word_n})
+after = next_units("watch")
+assert (after["n-f"]["decision"], after["n-k"]["constraint"], after["n-k"]["blocker"]) == ("start_now", "write_set_wait", "n-f"), after
+
+print("v43 ont-sql rehearsal: ok")
 PY
