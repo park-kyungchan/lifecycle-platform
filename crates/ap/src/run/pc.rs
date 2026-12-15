@@ -29,13 +29,16 @@ const SCRIPT: &str = include_str!("../check/stage.sh");
 /// `$HOME/.gemini/antigravity-cli`); the end of the access token, which the third argument (a
 /// `python3 -I` program) reads as one number or `-`: Claude's `<directory>/.credentials.json`, the
 /// `exp` of Codex's `<directory>/auth.json` token, nothing for `agy`. When Claude's end is a number
-/// within now plus the fourth argument (the look's seconds), it first runs the account's own
-/// `claude auth status` (bounded to 30 s, its output and exit discarded), which refreshes a sign-in
-/// near its end, and reads the end again; it prints the last reading. No other CLI is called. Then
+/// within now plus the fourth argument (the look's seconds), it first renews the sign-in by one call
+/// of the account's own CLI that renews it (R85: `claude --print --model haiku` of one word, in a
+/// scratch directory under the configuration directory that goes with the session it saved there,
+/// bounded to 30 s, its output and exit discarded), and reads the end again; it prints the last
+/// reading. No other CLI is called. Then
 /// `stages <n>` (R77): the sixth argument, a `python3 -I` program, counts under `timeout 5` the
 /// key locks held in the directory `locks` beside the first argument's `repos`; it takes and
 /// writes nothing that outlasts it. Then the `HEAD` file of the key's repository, read as text. It
-/// runs no Windows program and writes nothing but what `check` and the account's Claude CLI make.
+/// runs no Windows program and writes nothing but what `check` makes and what the account's Claude CLI
+/// writes under its configuration directory.
 const PROBE: &str = r#"if [ -r "$HOME/.profile" ]; then . "$HOME/.profile" >/dev/null 2>&1 </dev/null; fi
 cli=$5
 case $cli in
@@ -64,7 +67,14 @@ e=$(end "$3")
 case $4 in '' | *[!0-9]*) ;; *)
   case $e in '' | *[!0-9]*) ;; *)
     if [ "$cli" = claude ] && command -v claude >/dev/null 2>&1 && [ "$e" -le $(( ( $(date +%s) + 10#$4 ) * 1000 )) ] 2>/dev/null; then
-      CLAUDE_CONFIG_DIR="$cfg" timeout 30 claude auth status </dev/null >/dev/null 2>&1
+      # The renewal (run.md R85). Not `claude auth status` alone: the installed CLI's `auth status`
+      # leaves a token past its end as it was, while one print call renews it. One word to the
+      # smallest model, in a scratch directory under the configuration directory (removed with the
+      # session the CLI saved for it there), bounded, its output discarded.
+      if d=$(mktemp -d "$cfg/ap-renew.XXXXXXXX" 2>/dev/null); then
+        ( cd -- "$d" && CLAUDE_CONFIG_DIR="$cfg" timeout 30 claude --print --model haiku --strict-mcp-config --disable-slash-commands ok </dev/null >/dev/null 2>&1 )
+        rm -rf -- "$d" "$cfg/projects/$(printf '%s' "$d" | tr -c 'A-Za-z0-9' '-')" 2>/dev/null
+      fi
       e=$(end "$3")
     fi ;;
   esac ;;
@@ -187,8 +197,8 @@ exit 0"#;
 /// The bound of an author's patch (R84): 8 MiB.
 pub(super) const PATCH_MAX: u64 = 8 << 20;
 /// The bound of the probe (R58): 30 s for the proxy's `check`, 10 s for each of two readings of the
-/// token's end, 30 s for `claude auth status` and 10 s for the rest, of which the count of stages
-/// (R77) takes at most 5. A refresh past its 30 s is ended
+/// token's end, 30 s for the renewal (R85) and 10 s for the rest, of which the count of stages
+/// (R77) takes at most 5. A renewal past its 30 s is ended
 /// by its own `timeout` and the probe still answers, so a slow refresh is never `pc_unreachable`.
 const PROBE_MS: u64 = 90_000;
 /// What a Claude token must have left for a look to run on the PC (R58): the PC's side refreshes it
@@ -454,7 +464,8 @@ fn decide(
     let now = wall.as_millis();
     let later_than = |ms: u128| found.expires.is_some_and(|e| u128::from(e) > now + ms);
     match q.runtime {
-        // Claude's token is refreshed during the look (R59): 300 s left are enough.
+        // Claude's token is refreshed during the look (R59): 300 s left are enough. The end read is
+        // the probe's second reading, after its renewal (R85).
         Runtime::Claude if !later_than(SIGN_IN_LEFT_MS) => return Place::Here("pc_signed_out"),
         // Codex's is not renewed: it must outlast the call's bound and 300 s (R58).
         Runtime::Codex if !later_than(u128::from(q.timeout) * 1000 + SIGN_IN_LEFT_MS) => {

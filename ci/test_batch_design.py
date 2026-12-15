@@ -240,7 +240,7 @@ class Build(Base):
             r = v["request"]
             self.assertEqual(set(r), {"contents", "systemInstruction", "generationConfig"})
             self.assertEqual(r["generationConfig"],
-                             {"maxOutputTokens": 5000 + 3072, "thinkingConfig": {"thinkingBudget": 3072}})
+                             {"maxOutputTokens": 8192, "thinkingConfig": {"thinkingLevel": "low"}})
             self.assertEqual(r["contents"][0]["role"], "user")
         keys = [key_of(x) for x in lines]
         self.assertEqual(len(set(keys)), len(keys))
@@ -425,18 +425,14 @@ class Judge(Base):
             return (out / "requests.jsonl").read_bytes()
 
         default = judge("gemini-4-carbon")
-        configs = [json.loads(x)["request"]["generationConfig"]["maxOutputTokens"] for x in default.splitlines()]
-        # A Gemini judge's default limit is lowered so that it and the judge's budget (1024) fit 8192.
-        self.assertEqual(set(configs), {8192})
-        self.assertEqual(default, judge("gemini-4-carbon", "--judge-max-tokens", "7168"))
-        self.assertEqual(default, judge("gemini-4-carbon", "--judge-max-tokens", "7168", "--judge-thinking-budget",
-                                        "1024"))
-        small = judge("gemini-4-carbon", "--judge-max-tokens", "3000")
-        self.assertEqual(small, judge("gemini-4-carbon", "--judge-max-tokens", "3000"))
-        self.assertEqual({json.loads(x)["request"]["generationConfig"]["maxOutputTokens"]
-                          for x in small.splitlines()}, {3000 + 1024})
-        self.assertFalse({key_of(x) for x in default.decode().splitlines()}
-                         & {key_of(x) for x in small.decode().splitlines()})
+        configs = [json.loads(x)["request"]["generationConfig"] for x in default.splitlines()]
+        # A Gemini judge's limit is the submitter's cap of 8192, whatever --judge-max-tokens says.
+        self.assertEqual({canon(c) for c in configs},
+                         {canon({"maxOutputTokens": 8192, "thinkingConfig": {"thinkingLevel": "low"},
+                                 "responseMimeType": "application/json",
+                                 "responseSchema": configs[0]["responseSchema"]})})
+        self.assertEqual(default, judge("gemini-4-carbon", "--judge-max-tokens", "3000"))
+        self.assertEqual(default, judge("gemini-4-carbon", "--judge-thinking-level", "low"))
         # A Claude judge gets it as max_tokens.
         _, lines = self.build("gemini-4-neon")
         answers = self.answered("gemini-4-neon", lines, lambda b, s: ("ok", answer_text("view", [], "GOOD")))
@@ -452,48 +448,53 @@ class Judge(Base):
             self.assertEqual((rc, answer), (2, {"status": "usage"}), bad)
             self.assertFalse(out.exists())
 
-    def test_the_thinking_budget_is_added_to_a_gemini_limit_within_the_submitters_cap(self):
+    def test_the_thinking_level_is_a_gemini_requests_with_the_submitters_cap(self):
         # spec: specs/evals/ontology.md#R13
         # spec: specs/evals/ontology.md#R14
         def config(lines):
             return {canon({k: v for k, v in json.loads(x)["request"]["generationConfig"].items()
                            if k in ("maxOutputTokens", "thinkingConfig")}) for x in lines}
 
-        def gc(limit, budget):
-            return {canon({"maxOutputTokens": limit + budget, "thinkingConfig": {"thinkingBudget": budget}})}
+        def gc(level):
+            return {canon({"maxOutputTokens": 8192, "thinkingConfig": {"thinkingLevel": level}})}
 
-        _, use = self.build("gemini-4-neon", 3, None, "--max-tokens", "5000", "--thinking-budget", "3072")
-        self.assertEqual(config(use), gc(5000, 3072))
-        self.assertEqual(use, self.build("gemini-4-neon", 3, None, "--max-tokens", "5000")[1])
-        # No limit given: the default 8000 lowered to 8192 minus the budget.
         _, default = self.build("gemini-4-neon")
-        self.assertEqual(config(default), gc(5120, 3072))
-        _, zero = self.build("gemini-4-neon", 3, None, "--thinking-budget", "0")
-        self.assertEqual(config(zero), gc(8000, 0))
-        _, edge = self.build("gemini-4-carbon", 3, None, "--max-tokens", "1024", "--thinking-budget", "7168")
-        self.assertEqual(config(edge), gc(1024, 7168))
-        self.assertFalse({key_of(x) for x in default} & {key_of(x) for x in zero})
-        # A claude-* id ignores it: the same bytes for every budget, and its limit keeps 8000.
+        self.assertEqual(config(default), gc("low"))
+        self.assertNotIn("thinkingBudget", "".join(default))
+        self.assertEqual(default, self.build("gemini-4-neon", 3, None, "--thinking-level", "low")[1])
+        # --max-tokens is not read for a gemini-* id.
+        self.assertEqual(default, self.build("gemini-4-neon", 3, None, "--max-tokens", "5000")[1])
+        levels = {}
+        for level in ("minimal", "low", "medium", "high"):
+            _, got = self.build("gemini-4-carbon", 3, None, "--thinking-level", level)
+            self.assertEqual(config(got), gc(level))
+            levels[level] = {key_of(x) for x in got}
+        # The level is in the request and so in the key.
+        for x in levels:
+            for y in levels:
+                if x != y:
+                    self.assertFalse(levels[x] & levels[y], (x, y))
+        # A claude-* id ignores it: the same bytes for every level, and its limit keeps 8000.
         a, b = self.fresh(), self.fresh()
         self.build("claude-opus-5-5", 3, a)
-        self.build("claude-opus-5-5", 3, b, "--thinking-budget", "8192")
+        self.build("claude-opus-5-5", 3, b, "--thinking-level", "high")
         self.assertEqual((a / "requests.jsonl").read_bytes(), (b / "requests.jsonl").read_bytes())
-        # Over the cap of 8192, or a budget out of range, is usage with nothing written.
-        for model, extra in (("gemini-4-neon", ["--max-tokens", "8000"]),
-                             ("gemini-4-neon", ["--max-tokens", "5121"]),
-                             ("gemini-4-neon", ["--max-tokens", "1024", "--thinking-budget", "7169"]),
-                             ("gemini-4-neon", ["--thinking-budget", "7169"]),
-                             ("gemini-4-neon", ["--thinking-budget", "8193"]),
-                             ("gemini-4-neon", ["--thinking-budget", "-1"]),
-                             ("gemini-4-neon", ["--thinking-budget", ""]),
-                             ("claude-opus-5-5", ["--thinking-budget", "8193"])):
+        # Another level, or a removed budget option, is usage with nothing written.
+        for model, extra in (("gemini-4-neon", ["--thinking-level", "max"]),
+                             ("gemini-4-neon", ["--thinking-level", "LOW"]),
+                             ("gemini-4-neon", ["--thinking-level", ""]),
+                             ("gemini-4-neon", ["--thinking-budget", "1024"]),
+                             ("gemini-4-neon", ["--max-tokens", "8001"]),
+                             ("claude-opus-5-5", ["--thinking-level", "none"]),
+                             ("claude-opus-5-5", ["--thinking-budget", "0"])):
             out = self.fresh()
             rc, answer = self.run_program("build", "--clone", self.clone, "--out", out, "--model", model,
                                           "--samples", "3", *extra)
             self.assertEqual((rc, answer), (2, {"status": "usage"}), (model, extra))
             self.assertFalse(out.exists())
-        # judge: --answer-thinking-budget (or --thinking-budget, the same value) rebuilds the Gemini answers' keys.
-        answers = self.answered("gemini-4-neon", zero, lambda b, s: ("ok", answer_text("view", [], "GOOD")))
+        # judge: --thinking-level rebuilds the Gemini answers' keys.
+        _, high = self.build("gemini-4-neon", 3, None, "--thinking-level", "high")
+        answers = self.answered("gemini-4-neon", high, lambda b, s: ("ok", answer_text("view", [], "GOOD")))
 
         def judge(answer_model, model, *extra):
             out = self.fresh("judge")
@@ -502,31 +503,29 @@ class Judge(Base):
             return rc, answer, out / "requests.jsonl"
 
         rc, answer, _ = judge("gemini-4-neon", "claude-opus-5-5")
-        self.assertEqual((rc, answer["requests"], answer["counts"]["stale"]), (0, 0, len(zero)))
-        rc, answer, path = judge("gemini-4-neon", "claude-opus-5-5", "--answer-thinking-budget", "0")
-        self.assertEqual((rc, answer["requests"]), (0, len(zero)), answer)
-        rc, _, same = judge("gemini-4-neon", "claude-opus-5-5", "--thinking-budget", "0")
-        self.assertEqual(path.read_bytes(), same.read_bytes())
-        # A Claude judge ignores --judge-thinking-budget.
-        rc, _, other = judge("gemini-4-neon", "claude-opus-5-5", "--answer-thinking-budget", "0",
-                             "--judge-thinking-budget", "100")
+        self.assertEqual((rc, answer["requests"], answer["counts"]["stale"]), (0, 0, len(high)))
+        rc, answer, path = judge("gemini-4-neon", "claude-opus-5-5", "--thinking-level", "high")
+        self.assertEqual((rc, answer["requests"]), (0, len(high)), answer)
+        # A Claude judge ignores --judge-thinking-level.
+        rc, _, other = judge("gemini-4-neon", "claude-opus-5-5", "--thinking-level", "high",
+                             "--judge-thinking-level", "minimal")
         self.assertEqual(path.read_bytes(), other.read_bytes())
-        rc, answer, path = judge("gemini-4-neon", "claude-opus-5-5", "--thinking-budget", "0",
-                                 "--answer-thinking-budget", "1")
-        self.assertEqual((rc, answer, path.parent.exists()), (2, {"status": "usage"}, False))
-        # A Gemini judge: --judge-max-tokens plus --judge-thinking-budget, at most 8192.
+        for extra in (["--answer-thinking-budget", "0"], ["--thinking-budget", "0"],
+                      ["--judge-thinking-budget", "0"], ["--thinking-level", "x"]):
+            rc, answer, path = judge("gemini-4-neon", "claude-opus-5-5", *extra)
+            self.assertEqual((rc, answer, path.parent.exists()), (2, {"status": "usage"}, False), extra)
+        # A Gemini judge: 8192 and --judge-thinking-level.
         _, lines = self.build("claude-opus-5-5")
         answers = self.answered("claude-opus-5-5", lines, lambda b, s: ("ok", answer_text("view", [], "GOOD")))
-        rc, _, path = judge("claude-opus-5-5", "gemini-4-carbon", "--judge-max-tokens", "4000",
-                            "--judge-thinking-budget", "2048")
+        rc, _, path = judge("claude-opus-5-5", "gemini-4-carbon", "--judge-thinking-level", "medium")
         self.assertEqual(rc, 0)
         got = path.read_text().splitlines()
         self.assertEqual(len(got), len(lines))
-        self.assertEqual(config(got), gc(4000, 2048))
-        rc, _, path = judge("claude-opus-5-5", "gemini-4-carbon", "--judge-thinking-budget", "2048")
-        self.assertEqual(config(path.read_text().splitlines()), gc(6144, 2048))
-        for extra in (["--judge-max-tokens", "8000"], ["--judge-max-tokens", "7169"],
-                      ["--judge-thinking-budget", "7169"], ["--judge-thinking-budget", "8193"]):
+        self.assertEqual(config(got), gc("medium"))
+        rc, _, path = judge("claude-opus-5-5", "gemini-4-carbon")
+        self.assertEqual(config(path.read_text().splitlines()), gc("low"))
+        for extra in (["--judge-thinking-level", "8192"], ["--judge-max-tokens", "8001"],
+                      ["--judge-thinking-budget", "1024"]):
             rc, answer, path = judge("claude-opus-5-5", "gemini-4-carbon", *extra)
             self.assertEqual((rc, answer, path.parent.exists()), (2, {"status": "usage"}, False), extra)
 
@@ -607,43 +606,50 @@ class Score(Base):
     def test_score_finds_the_verdicts_of_the_judge_max_tokens_given_to_judge(self):
         # spec: specs/evals/ontology.md#R14
         # spec: specs/evals/ontology.md#R15
-        answers, judged = self.round("claude-opus-5-5", "gemini-4-carbon",
+        answers, judged = self.round("gemini-4-neon", "claude-opus-5-5",
                                      lambda b, s: ("ok", answer_text(self.index[b]["construct"], [ANTI + ":19-28"])),
                                      "ok", "--judge-max-tokens", "4000")
         n = len(self.index)
-        rc, out = self.score("claude-opus-5-5", answers, judged, "--judge-max-tokens", "4000")
+        rc, out = self.score("gemini-4-neon", answers, judged, "--judge-max-tokens", "4000")
         self.assertEqual((rc, out["correct_briefs"], out["unjudged"]), (0, n, 0))
-        rc, out = self.score("claude-opus-5-5", answers, judged)
+        rc, out = self.score("gemini-4-neon", answers, judged)
         self.assertEqual((rc, out["correct_briefs"], out["unjudged"], out["counts"]["judged"]["stale"]),
                          (0, 0, 3 * n, 3 * n))
-        rc, out = self.score("claude-opus-5-5", answers, judged, "--judge-max-tokens", "900")
+        # A Gemini judge's key does not read --judge-max-tokens (its maxOutputTokens is 8192).
+        answers, judged = self.round("claude-opus-5-5", "gemini-4-carbon",
+                                     lambda b, s: ("ok", answer_text(self.index[b]["construct"], [ANTI + ":19-28"])),
+                                     "ok", "--judge-max-tokens", "4000")
+        rc, out = self.score("claude-opus-5-5", answers, judged)
+        self.assertEqual((rc, out["correct_briefs"], out["unjudged"]), (0, n, 0))
+        rc, out = self.score("gemini-4-neon", answers, judged, "--judge-max-tokens", "900")
         self.assertEqual((rc, out), (2, {"status": "usage"}))
 
-    def test_score_finds_the_keys_of_the_thinking_budgets_given(self):
+    def test_score_finds_the_keys_of_the_thinking_levels_given(self):
         # spec: specs/evals/ontology.md#R15
         model, judge_model = "gemini-4-neon", "claude-opus-5-5"
-        _, lines = self.build(model, 3, None, "--thinking-budget", "1000")
+        _, lines = self.build(model, 3, None, "--thinking-level", "medium")
         answers = self.answered(model, lines, lambda b, s: ("ok", answer_text(self.index[b]["construct"],
                                                                               [ANTI + ":19-28"])))
         out = self.fresh("judge")
         rc, _ = self.run_program("judge", "--clone", self.clone, "--answers", answers, "--answer-model", model,
-                                 "--model", judge_model, "--out", out, "--answer-thinking-budget", "1000")
+                                 "--model", judge_model, "--out", out, "--thinking-level", "medium")
         self.assertEqual(rc, 0)
         judged = self.judged(judge_model, (out / "requests.jsonl").read_text().splitlines(), "ok")
         n = len(self.index)
-        rc, got = self.score(model, answers, judged, "--thinking-budget", "1000")
+        rc, got = self.score(model, answers, judged, "--thinking-level", "medium")
         self.assertEqual((rc, got["correct_briefs"], got["stopped"]), (0, n, 0))
         rc, got = self.score(model, answers, judged)
         self.assertEqual((rc, got["correct_briefs"], got["stopped"]), (0, 0, 3 * n))
-        # A Gemini judge's budget is in its key.
+        # A Gemini judge's level is in its key.
         answers, judged = self.round("claude-opus-5-5", "gemini-4-carbon",
                                      lambda b, s: ("ok", answer_text(self.index[b]["construct"], [ANTI + ":19-28"])),
-                                     "ok", "--judge-thinking-budget", "0")
-        rc, got = self.score("claude-opus-5-5", answers, judged, "--judge-thinking-budget", "0")
+                                     "ok", "--judge-thinking-level", "high")
+        rc, got = self.score("claude-opus-5-5", answers, judged, "--judge-thinking-level", "high")
         self.assertEqual((rc, got["correct_briefs"], got["unjudged"]), (0, n, 0))
         rc, got = self.score("claude-opus-5-5", answers, judged)
         self.assertEqual((rc, got["correct_briefs"], got["unjudged"]), (0, 0, 3 * n))
-        for extra in (["--judge-thinking-budget", "8193"], ["--judge-max-tokens", "8000"]):
+        for extra in (["--judge-thinking-level", "max"], ["--judge-thinking-budget", "0"],
+                      ["--thinking-budget", "0"], ["--judge-max-tokens", "8001"]):
             rc, got = self.score("claude-opus-5-5", answers, judged, *extra)
             self.assertEqual((rc, got), (2, {"status": "usage"}), extra)
 

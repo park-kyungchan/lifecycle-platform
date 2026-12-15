@@ -4,17 +4,15 @@ judge of the other family.
 
   judge --clone <lifecycle-platform> [--rev origin/main] --answers <results file> --answer-model <id>
         --model <judge id> --out <dir> [--samples <3..9>] [--max-tokens <1024..8000>]
-        [--thinking-budget|--answer-thinking-budget <0..8192>] [--judge-max-tokens <1024..8000>]
-        [--judge-thinking-budget <0..8192>]
+        [--thinking-level <minimal|low|medium|high>] [--judge-max-tokens <1024..8000>]
+        [--judge-thinking-level <minimal|low|medium|high>]
 
-`--samples`, `--max-tokens` and the thinking budget are those the answers were built with (defaults as `build`'s:
-3, 8000 and 3072, the budget read for gemini-* answers only): the answer requests are built again to know the brief
-of each key. `--thinking-budget` and `--answer-thinking-budget` name the same value (both given and different is
-usage). `--judge-max-tokens` (default 8000) is the judge's own limit (Claude max_tokens, Gemini maxOutputTokens);
-a Gemini judge also gets `--judge-thinking-budget` (default 1024) and maxOutputTokens is then the limit plus the
-budget, at most 8192 (usage over it; a limit not given is then lowered to 8192 minus the budget). Both are in the
-request and so in its key. Writes <dir>/requests.jsonl and prints one JSON line. Calls no model and opens no
-socket. Every refusal is {"status":"<code>"} with exit 2 and nothing written. Contract:
+`--samples`, `--max-tokens` and `--thinking-level` are those the answers were built with (defaults as `build`'s: 3,
+8000 and low; the limit read for claude-* answers only, the level for gemini-* answers only): the answer requests
+are built again to know the brief of each key. `--judge-max-tokens` (default 8000) is a Claude judge's max_tokens; a
+Gemini judge gets {"maxOutputTokens": 8192, "thinkingConfig": {"thinkingLevel": <--judge-thinking-level, default
+low>}} instead. They are in the request and so in its key. Writes <dir>/requests.jsonl and prints one JSON line.
+Calls no model and opens no socket. Every refusal is {"status":"<code>"} with exit 2 and nothing written. Contract:
 evals/batch/design/README.md.
 """
 import importlib.machinery
@@ -50,18 +48,12 @@ def parse(argv):
     p.add_argument("--samples", default="3")
     p.add_argument("--max-tokens")
     p.add_argument("--judge-max-tokens")
-    p.add_argument("--thinking-budget")
-    p.add_argument("--answer-thinking-budget")
-    p.add_argument("--judge-thinking-budget")
+    p.add_argument("--thinking-level")
+    p.add_argument("--judge-thinking-level")
     a = p.parse_args(argv)
     if not a.clone or not a.out or not a.answers or not a.rev or a.rev.startswith("-"):
         raise L.Refuse("usage")
     a.samples = E.integer(a.samples, 3, 9)
-    if a.thinking_budget is not None and a.answer_thinking_budget is not None \
-            and a.thinking_budget != a.answer_thinking_budget:
-        raise L.Refuse("usage")
-    if a.answer_thinking_budget is None:
-        a.answer_thinking_budget = a.thinking_budget
     return a
 
 
@@ -70,12 +62,11 @@ def run(argv):
     clone, answers, out = E.paths(a.clone, a.answers, a.out)
     if D.family(a.answer_model) == D.family(a.model):
         raise L.Refuse("same_family")
-    a.max_tokens, a.answer_thinking_budget = D.limits(a.answer_model, a.max_tokens, a.answer_thinking_budget,
-                                                      D.THINKING_BUDGET)
-    a.judge_max_tokens, a.judge_thinking_budget = D.limits(a.model, a.judge_max_tokens, a.judge_thinking_budget,
-                                                           D.JUDGE_THINKING_BUDGET, D.JUDGE_MAX_TOKENS)
+    a.max_tokens, a.thinking_level = D.limits(a.answer_model, a.max_tokens, a.thinking_level, D.THINKING_LEVEL)
+    a.judge_max_tokens, a.judge_thinking_level = D.limits(a.model, a.judge_max_tokens, a.judge_thinking_level,
+                                                          D.JUDGE_THINKING_LEVEL, D.JUDGE_MAX_TOKENS)
     repo = D.Repo(clone, a.rev)
-    asked = D.answer_requests(repo, a.answer_model, a.samples, a.max_tokens, a.answer_thinking_budget)
+    asked = D.answer_requests(repo, a.answer_model, a.samples, a.max_tokens, a.thinking_level)
     counts, got = D.results(answers, {r[2] for r in asked})
     system = repo.text(D.JUDGE_PROMPT)
     lines = []
@@ -83,7 +74,7 @@ def run(argv):
         how, text = got.get(key, (None, None))
         if how == "read":
             lines.append(D.judge_request(repo, a.model, case, key, text, system, a.judge_max_tokens,
-                                          a.judge_thinking_budget)[1])
+                                          a.judge_thinking_level)[1])
     L.write_files(out, [("requests.jsonl", E.lines_file(lines))])
     return {"status": "ok", "model": a.model, "answer_model": a.answer_model, "answers": len(lines),
             "requests": len(lines), "commit": repo.commit, "counts": counts}, 0
