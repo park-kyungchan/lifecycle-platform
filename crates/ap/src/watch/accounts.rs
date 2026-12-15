@@ -330,11 +330,13 @@ fn collect_limits(now: u64, runs: &[(String, Value, u64)], out: &mut Vec<Signal>
 
 /// `accounts` (R20 to R22, R51): Claude sign-in expiry, recent `run` usage limits and sign-ins unused
 /// for 30 days, the last two from one search of `run`.
+pub(crate) type RunsCache = Option<Result<Vec<(String, Value, u64)>, String>>;
+
 pub(crate) fn detect(
     s: &mut impl System,
     now: u64,
     policy: &Result<Option<Value>, String>,
-    runs_cache: &mut Option<Result<Vec<(String, Value, u64)>, String>>,
+    runs_cache: &mut RunsCache,
 ) -> Reading {
     let policy = match policy {
         Ok(Some(p)) => p,
@@ -365,11 +367,9 @@ pub(crate) fn detect(
         Some(Err(e)) => return Err(e.clone()),
         None => {
             let res = recent_runs(s, now);
+            let out = res.clone();
             *runs_cache = Some(res);
-            match runs_cache.as_ref().unwrap() {
-                Ok(r) => r.clone(),
-                Err(e) => return Err(e.clone()),
-            }
+            out?
         }
     };
     collect_limits(now, &runs, &mut r.signals);

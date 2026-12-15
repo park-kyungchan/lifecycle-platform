@@ -451,7 +451,7 @@ pub(crate) fn host(
     now: u64,
     prior: Option<&Value>,
     policy: &Result<Option<Value>, String>,
-    runs_cache: &mut Option<Result<Vec<(String, Value, u64)>, String>>,
+    runs_cache: &mut super::accounts::RunsCache,
 ) -> (Reading, Option<i64>) {
     match host_read(s, now, prior, policy, runs_cache) {
         Ok((r, busy)) => (Ok(r), busy),
@@ -463,7 +463,7 @@ fn host_read(
     now: u64,
     prior: Option<&Value>,
     policy: &Result<Option<Value>, String>,
-    runs_cache: &mut Option<Result<Vec<(String, Value, u64)>, String>>,
+    runs_cache: &mut super::accounts::RunsCache,
 ) -> Result<(Read, Option<i64>), String> {
     let mut r = Read::default();
     let mut state = prior.cloned().unwrap_or_else(|| json!({}));
@@ -860,7 +860,7 @@ fn pc_flow(
     now: u64,
     prior: Option<&Value>,
     policy: &Result<Option<Value>, String>,
-    runs_cache: &mut Option<Result<Vec<(String, Value, u64)>, String>>,
+    runs_cache: &mut super::accounts::RunsCache,
     r: &mut Read,
     state: &mut Value,
 ) -> Result<(), String> {
@@ -875,10 +875,10 @@ fn pc_flow(
         .into_iter()
         .flatten()
     {
-        if let Some((_, host)) = ssh.split_once('@') {
-            if !host.is_empty() {
-                pc_nodes.insert(host.to_owned());
-            }
+        if let Some((_, host)) = ssh.split_once('@')
+            && !host.is_empty()
+        {
+            pc_nodes.insert(host.to_owned());
         }
     }
     if !pc.is_object() || pc_nodes.is_empty() {
@@ -947,10 +947,12 @@ fn pc_flow(
                 Some(Ok(r)) => r.as_slice(),
                 Some(Err(e)) => return Err(e.clone()),
                 None => {
-                    *runs_cache = Some(super::accounts::recent_runs(s, now));
-                    match runs_cache.as_ref().unwrap() {
-                        Ok(r) => r.as_slice(),
-                        Err(e) => return Err(e.clone()),
+                    let res = super::accounts::recent_runs(s, now);
+                    *runs_cache = Some(res);
+                    match runs_cache.as_ref() {
+                        Some(Ok(r)) => r.as_slice(),
+                        Some(Err(e)) => return Err(e.clone()),
+                        None => unreachable!(),
                     }
                 }
             };

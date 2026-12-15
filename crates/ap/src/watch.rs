@@ -691,7 +691,7 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
     let mut readings: Vec<(&str, Reading)> = vec![];
     // The busy share `host` read beside its reading (R12, R17).
     let mut busy: Option<i64> = None;
-    let mut runs_cache: Option<Result<Vec<(String, Value, u64)>, String>> = None;
+    let mut runs_cache: accounts::RunsCache = None;
     for d in PASS_ORDER {
         let reading = match d {
             "delivery" => detect::delivery(s, now, member(d)),
