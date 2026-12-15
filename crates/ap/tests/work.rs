@@ -23,7 +23,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::{AtomicU32, Ordering},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -116,7 +116,10 @@ struct W {
     proc: RefCell<VecDeque<String>>,
     cgroup: RefCell<VecDeque<String>>,
     base: Instant,
+    wall_base: SystemTime,
     clock: Cell<Duration>,
+    /// The transient units whose `systemctl stop` fails.
+    stop_fails: BTreeSet<String>,
     /// A lock the test holds, let go at the first pause.
     held: Option<Held>,
     /// The objects of the store that are not units (intents, reviews), by kind and key.
@@ -174,7 +177,9 @@ impl W {
             proc: RefCell::default(),
             cgroup: RefCell::default(),
             base: Instant::now(),
+            wall_base: SystemTime::now(),
             clock: Cell::default(),
+            stop_fails: BTreeSet::new(),
             held: None,
             others: BTreeMap::new(),
             listed_pages: String::new(),
@@ -584,6 +589,7 @@ impl System for W {
                     None => broken("systemctl"),
                 }
             }
+            ("systemctl", ["stop", unit]) => text(!self.stop_fails.contains(*unit), ""),
             ("systemctl", ["show", "-p", "ControlGroup", "--value", SLICE]) => {
                 text(true, &format!("/{SLICE}\n"))
             }
@@ -636,6 +642,9 @@ impl System for W {
     }
     fn now(&self) -> Instant {
         self.base + self.clock.get()
+    }
+    fn wall(&self) -> SystemTime {
+        self.wall_base + self.clock.get()
     }
     fn pause(&mut self, d: Duration) {
         self.held = None;
@@ -966,7 +975,7 @@ fn r5_the_reading_of_the_store_and_of_the_service_manager() {
     assert_eq!(search.0, "ont");
     assert_eq!(
         search.2["where"]["all"],
-        json!([{"in": ["state", ["ready", "running", "accepted"]]}])
+        json!([{"in": ["state", ["ready", "running", "accepted", "stopped"]]}])
     );
     // Only `aptest-q.service` is a live run unit; `d` is not read.
     assert_eq!(keys(&v["in_flight"]), ["aptest-q.service"]);
@@ -1028,7 +1037,8 @@ fn r7_a_running_unit_no_run_holds_is_cut_and_never_started() {
     let v = w.ok();
     assert_eq!(keys(&v["cut"]), ["r"]);
     assert_eq!(keys(&v["in_flight"]), ["s"]);
-    assert!(w.calls_of("systemd-run").is_empty() && w.gets().is_empty());
+    assert!(w.calls_of("systemd-run").is_empty());
+    assert_eq!(w.gets(), ["r"]);
 }
 
 // spec: specs/ap/work.md#R8
@@ -3443,4 +3453,219 @@ fn r28_no_close_begins_sixty_seconds_after_the_first() {
     }
     let v = w.ok();
     assert_eq!(v["runs"]["left"], 2);
+}
+
+// spec: specs/ap/work.md#R5
+// spec: specs/ap/work.md#R11
+#[test]
+fn stopped_unit_holds_write_set_and_stops_live_service() {
+    let mut w = W::new();
+    let repos = json!({
+        "o/r": {"clone": w.p("clone-r"), "shared_docs": ["crates/ap/README.md"]},
+    });
+    w.policy_with(json!({
+        "work": {"prefix": PREFIX, "slice": SLICE, "slots": 16},
+        "repositories": repos
+    }));
+    // Stopped unit holds its write set against overlapping ready units, with shared_docs excluded.
+    w.put(
+        "s-hold",
+        json!({
+            "state": "stopped",
+            "repository": "o/r",
+            "write_set": ["crates/ap/src/work.rs", "crates/ap/README.md"]
+        }),
+    );
+    w.put(
+        "d-gone",
+        json!({
+            "state": "dropped",
+            "repository": "o/r",
+            "write_set": ["crates/ap/src/other.rs"]
+        }),
+    );
+    w.put(
+        "r-live",
+        json!({
+            "state": "running",
+            "repository": "o/r",
+            "write_set": ["crates/ap/src/live.rs"]
+        }),
+    );
+    w.put(
+        "a-live",
+        json!({
+            "state": "accepted",
+            "class": "contract",
+            "repository": "o/r",
+            "write_set": ["crates/ap/src/acc.rs"]
+        }),
+    );
+    w.ready("rd-overlap", &["crates/ap/src/work.rs"], 1);
+    w.ready("rd-shared-only", &["crates/ap/README.md", "docs/x.md"], 2);
+    w.ready("rd-live", &["crates/ap/src/rdlive.rs"], 3);
+    w.live(&[
+        "aptest-s-hold.service loaded active running s-hold",
+        "aptest-d-gone.service loaded active running d-gone",
+        "aptest-r-live.service loaded active running r-live",
+        "aptest-a-live.service loaded active running a-live",
+        "aptest-rd-live.service loaded active running rd-live",
+    ]);
+    let v = w.ok();
+    assert_eq!(keys(&v["stopped_units"]), ["s-hold", "d-gone"]);
+    let stops: Vec<Vec<String>> = w
+        .calls_of("systemctl")
+        .into_iter()
+        .filter(|c| c.first().map(String::as_str) == Some("stop"))
+        .collect();
+    assert_eq!(
+        stops,
+        vec![
+            vec!["stop".to_owned(), "aptest-s-hold.service".to_owned()],
+            vec!["stop".to_owned(), "aptest-d-gone.service".to_owned()],
+        ]
+    );
+    // Ready, running, and accepted live services are never stopped.
+    assert_eq!(keys(&v["in_flight"]), ["a-live", "r-live", "rd-live"]);
+    // Overlapping ready unit waits on stopped unit; shared_docs-only ready unit starts.
+    assert_eq!(keys(&v["started"]), ["rd-shared-only"]);
+    assert_eq!(
+        waiting(&v),
+        pairs(&[("rd-overlap", "write set overlaps s-hold")])
+    );
+    // Once the stopped unit is dropped (or merged), the overlapping ready unit starts.
+    w.set("s-hold", json!({"state": "dropped"}));
+    w.live(&[
+        "aptest-r-live.service loaded active running r-live",
+        "aptest-a-live.service loaded active running a-live",
+        "aptest-rd-live.service loaded active running rd-live",
+    ]);
+    w.reset();
+    let v2 = w.ok();
+    assert!(v2.get("stopped_units").is_none());
+    assert_eq!(keys(&v2["started"]), ["rd-overlap"]);
+}
+
+// spec: specs/ap/work.md#R7
+// spec: specs/ap/work.md#R9
+// spec: specs/ap/orchestrate.md#R7
+#[test]
+fn cut_and_retryable_merge_refusal_retry_once_after_delay_then_emit_unit_stalled() {
+    let mut w = W::new();
+    let orch_dir = w.dir.join("orchestrator");
+    w.env.push((
+        "AP_ORCHESTRATE_DIR".into(),
+        orch_dir.to_string_lossy().into_owned(),
+    ));
+    let orch = ap::orchestrate::Orchestrator::new(&orch_dir);
+    orch.upsert_rule(ap::orchestrate::default_unit_stalled_rule())
+        .unwrap();
+
+    let head = "a".repeat(40);
+    let merge_unit = || {
+        json!({
+            "state": "accepted",
+            "class": "plain",
+            "lane": "small",
+            "repository": "o/r",
+            "head": head,
+            "write_set": ["m/**"],
+            "implementer": {"runtime": "claude", "model": "opus", "effort": "high"},
+            "verifier": {"runtime": "claude", "model": "opus", "effort": "high"}
+        })
+    };
+    // 1. Cut running unit.
+    w.put(
+        "cut-u",
+        json!({"state": "running", "repository": "o/r", "write_set": ["c/**"]}),
+    );
+    // 2. Retryable merge refusal (merge_base_moved).
+    w.put("m-retry", merge_unit());
+    let rev_m_retry = w.revision("m-retry");
+    std::fs::create_dir_all(w.root().join("m-retry")).unwrap();
+    std::fs::write(w.root().join("m-retry").join("started"), &rev_m_retry).unwrap();
+    std::fs::write(
+        w.root().join("m-retry").join("last_refusal.json"),
+        serde_json::to_vec(&json!({"code": "merge_base_moved", "revision": rev_m_retry, "at": "2026-12-15T00:00:00Z"})).unwrap(),
+    )
+    .unwrap();
+    // 3. Non-retryable merge refusal (merge_check_failed).
+    w.put("m-fail", merge_unit());
+    let rev_m_fail = w.revision("m-fail");
+    std::fs::create_dir_all(w.root().join("m-fail")).unwrap();
+    std::fs::write(w.root().join("m-fail").join("started"), &rev_m_fail).unwrap();
+    std::fs::write(
+        w.root().join("m-fail").join("last_refusal.json"),
+        serde_json::to_vec(&json!({"code": "merge_check_failed", "revision": rev_m_fail, "at": "2026-12-15T00:00:00Z"})).unwrap(),
+    )
+    .unwrap();
+
+    // Pass 1 (t=0): cut-u and m-retry record first-seen in retry.json (not started, no stalled event).
+    // m-fail is non-retryable: never retried, immediately emits unit_stalled.
+    let v1 = w.ok();
+    assert_eq!(keys(&v1["started"]), Vec::<String>::new());
+    assert_eq!(keys(&v1["cut"]), ["cut-u"]);
+    assert_eq!(keys(&v1["not_restarted"]), ["m-fail", "m-retry"]);
+    assert!(w.root().join("cut-u").join("retry.json").exists());
+    assert!(w.root().join("m-retry").join("retry.json").exists());
+    assert!(!w.root().join("m-fail").join("retry.json").exists());
+
+    let st1: ap::orchestrate::DurableState =
+        serde_json::from_slice(&std::fs::read(orch_dir.join("state.json")).unwrap()).unwrap();
+    assert_eq!(st1.inbox.len(), 1);
+    assert_eq!(st1.inbox[0].id, format!("unit_stalled:m-fail:{rev_m_fail}"));
+    assert_eq!(st1.inbox[0].payload["cause"], "merge_check_failed");
+
+    // Pass 2 (t=30s): still under 60s delay -> no retry yet, still only m-fail in inbox.
+    w.clock.set(Duration::from_secs(30));
+    w.reset();
+    let v2 = w.ok();
+    assert_eq!(keys(&v2["started"]), Vec::<String>::new());
+    assert_eq!(keys(&v2["cut"]), ["cut-u"]);
+    let st2: ap::orchestrate::DurableState =
+        serde_json::from_slice(&std::fs::read(orch_dir.join("state.json")).unwrap()).unwrap();
+    assert_eq!(st2.inbox.len(), 1);
+
+    // Pass 3 (t=60s): delay elapsed -> cut-u and m-retry each retry once via systemd-run.
+    w.clock.set(Duration::from_secs(60));
+    w.reset();
+    let v3 = w.ok();
+    assert_eq!(keys(&v3["started"]), ["cut-u", "m-retry"]);
+    assert_eq!(keys(&v3["cut"]), Vec::<String>::new());
+    assert_eq!(keys(&v3["not_restarted"]), ["m-fail"]);
+
+    // Pass 4 (t=120s): still at same revision after single retry -> no second retry, emits unit_stalled.
+    w.clock.set(Duration::from_secs(120));
+    w.reset();
+    let v4 = w.ok();
+    assert_eq!(keys(&v4["started"]), Vec::<String>::new());
+    assert_eq!(keys(&v4["cut"]), ["cut-u"]);
+    assert_eq!(keys(&v4["not_restarted"]), ["m-fail", "m-retry"]);
+
+    let rev_cut = w.revision("cut-u");
+    let st4: ap::orchestrate::DurableState =
+        serde_json::from_slice(&std::fs::read(orch_dir.join("state.json")).unwrap()).unwrap();
+    let ids: BTreeSet<String> = st4.inbox.iter().map(|e| e.id.clone()).collect();
+    assert_eq!(
+        ids,
+        [
+            format!("unit_stalled:cut-u:{rev_cut}"),
+            format!("unit_stalled:m-fail:{rev_m_fail}"),
+            format!("unit_stalled:m-retry:{rev_m_retry}"),
+        ]
+        .into_iter()
+        .collect()
+    );
+
+    // Emit failure (unwritable orchestrator path) never fails an ap work pass.
+    let bad_orch = w.dir.join("not-a-dir");
+    std::fs::write(&bad_orch, "file").unwrap();
+    w.env.retain(|(k, _)| k != "AP_ORCHESTRATE_DIR");
+    w.env.push((
+        "AP_ORCHESTRATE_DIR".into(),
+        bad_orch.to_string_lossy().into_owned(),
+    ));
+    w.reset();
+    let v5 = w.ok();
+    assert_eq!(keys(&v5["cut"]), ["cut-u"]);
 }

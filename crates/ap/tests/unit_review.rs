@@ -3972,6 +3972,81 @@ fn r26_a_design_unreadable_refuses_the_look_before_anything_is_applied() {
     assert_eq!((status, &v["verdict"]), (0, &json!("accept")), "{v}");
 }
 
+// spec: specs/ap/unit-review.md#R26
+#[test]
+fn r26_a_plan_look_scoped_to_a_wave_reads_its_section_of_a_large_record() {
+    let mut f = F::new();
+    plan_fixture(&mut f);
+    // An intent's record of many waves, past 60,000 bytes: the look at the plan without a wave is refused.
+    let section =
+        "## 2. Wave two\n\nD2: sorted by name.\n\n### 2.1 Detail\n\n```\n# not a heading\n```\n";
+    let text = format!(
+        "# Design\n\n## 1. Wave one\n\n{}\n{section}## 3. Later\n\nD3.\n",
+        "D1. ".repeat(16_000)
+    );
+    assert!(text.len() > 60_000);
+    std::fs::write(f.t.join("DESIGN.md"), &text).unwrap();
+    let path = f.p("DESIGN.md");
+    f.modify("intent", "widgets", json!({"design": path}));
+    let e = f.refusal(&f.req("intent", "widgets"));
+    assert_eq!(
+        (e.code.as_str(), e.field.as_str(), &e.detail),
+        ("design_unreadable", "intent", &json!("too_large"))
+    );
+    // Scoped to the wave: its section alone is the record of the plan part, and no design mark is applied.
+    let wave = |heading: &str, intent: &str| {
+        json!({"intent": oid("intent", intent), "number": 2, "priority": 1, "design_path": path,
+            "design_heading": heading, "design_digest": sha(section.as_bytes()), "state": "planned"})
+    };
+    f.put("wave", "w2", wave("## 2. Wave two", "widgets"));
+    let mut r = f.req("intent", "widgets");
+    r["wave"] = json!("w2");
+    let (v, status) = f.ok(&r);
+    assert_eq!((status, &v["verdict"]), (0, &json!("accept")), "{v}");
+    let prompt = prompt_of(&f, &v);
+    let (part, _) = prompt.split_once("\n## Repositories\n").unwrap();
+    let block = format!(
+        "\n## Design record\n\nPath: {path}\nWave: w2\nSection: ## 2. Wave two\n-----\n{section}-----\n"
+    );
+    assert_eq!(
+        part,
+        PLAN_PART.replacen("\n## Units\n", &format!("{block}\n## Units\n"), 1)
+    );
+    assert_eq!(v["digest"], json!(sha(part.as_bytes())));
+    assert_eq!(v["marks"], json!({"applied": 5, "failed": []}));
+    assert!(f.bodies("apply", "mark_design_reviewed").is_empty());
+    // A wave that is absent or serves another intent, a heading the record lacks, and a wave on a page look.
+    f.put("wave", "w-other", wave("2. Wave two", "other"));
+    f.put("wave", "w-lost", wave("9. Never", "widgets"));
+    for (key, code, field, detail) in [
+        ("w-none", "unknown_wave", "wave", json!("w-none")),
+        ("w-other", "unknown_wave", "wave", json!("w-other")),
+        ("w-lost", "design_unreadable", "wave", json!("no_section")),
+    ] {
+        let mut r = f.req("intent", "widgets");
+        r["wave"] = json!(key);
+        f.calls.clear();
+        let e = f.refusal(&r);
+        assert_eq!(
+            (e.code.as_str(), e.field.as_str(), &e.detail, e.after),
+            (code, field, &detail, None),
+            "{key}"
+        );
+        let actions = f
+            .calls
+            .iter()
+            .filter(|c| c.0 == "ont" && c.1[0] == "action");
+        assert_eq!(actions.count(), 0, "{key}");
+    }
+    let mut r = f.req("unit", "a");
+    r["wave"] = json!("w2");
+    let e = f.refusal(&r);
+    assert_eq!(
+        (e.code.as_str(), e.field.as_str()),
+        ("invalid_input", "wave")
+    );
+}
+
 // spec: specs/ap/unit-review.md#R25
 #[test]
 fn r25_marks_on_accept_name_every_block_read_and_the_design_record() {

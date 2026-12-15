@@ -1427,3 +1427,62 @@ fn migrations_and_status_are_checked() {
         assert!(ont_core::schema::codes::ALL.contains(&code), "{code}");
     }
 }
+
+#[test]
+fn restricted_marks_a_property_and_no_parameter() {
+    // spec: specs/ont/schema-language.md#R36
+    // A marked property checks, parses as `restricted: true` and serializes
+    // the member back; an unmarked one serializes without it.
+    let mut m = base_value();
+    m["object_types"]["thing"]["properties"]["note"] = json!({"type":"string","restricted":true});
+    assert!(check_of(m.clone()).is_empty());
+    let schema: Schema = serde_json::from_value(m.clone()).unwrap();
+    let props = &schema.object_types["thing"].properties;
+    assert!(props["note"].restricted);
+    assert!(!props["name"].restricted);
+    assert!(schema.restricted("thing", "note"));
+    assert!(!schema.restricted("thing", "name"));
+    assert!(!schema.restricted("gone", "note"));
+    let back = serde_json::to_value(&schema).unwrap();
+    assert_eq!(
+        back["object_types"]["thing"]["properties"]["note"]["restricted"],
+        json!(true)
+    );
+    assert!(
+        back["object_types"]["thing"]["properties"]["name"]
+            .get("restricted")
+            .is_none()
+    );
+    // `restricted: false` is the default and is not serialized.
+    let mut f = base_value();
+    f["object_types"]["thing"]["properties"]["name"]["restricted"] = json!(false);
+    let schema: Schema = serde_json::from_value(f).unwrap();
+    let back = serde_json::to_value(&schema).unwrap();
+    assert_eq!(
+        back,
+        serde_json::to_value(serde_json::from_value::<Schema>(base_value()).unwrap()).unwrap()
+    );
+    // A non-boolean is a parse refusal.
+    let mut bad = base_value();
+    bad["object_types"]["thing"]["properties"]["name"]["restricted"] = json!("yes");
+    let bytes = serde_json::to_vec(&bad).unwrap();
+    assert!(Schema::check_bytes(&bytes, &BTreeSet::new()).is_err());
+    // An action parameter takes no mark, at install and on installed bytes.
+    let mut m = base_value();
+    m["grants"][0]["actions"] = json!(["act"]);
+    m["action_types"] = json!({"act":{"parameters":{"p":{"type":"string","restricted":true}},
+        "submission_criteria":[],"rules":[]}});
+    assert_eq!(
+        pairs(&check_of(m.clone())),
+        vec![(
+            "invalid_restricted",
+            "/action_types/act/parameters/p/restricted"
+        )]
+    );
+    let bytes = serde_json::to_vec(&m).unwrap();
+    let refused = Schema::check_installed_bytes(&bytes, &BTreeSet::new()).unwrap_err();
+    assert_eq!(refused[0].code, "invalid_restricted");
+    for code in ["invalid_restricted", "restricted_vector_source"] {
+        assert!(ont_core::schema::codes::ALL.contains(&code), "{code}");
+    }
+}
