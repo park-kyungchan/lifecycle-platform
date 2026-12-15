@@ -8031,7 +8031,8 @@ fn pc_flow_port_and_idle_open_findings_with_pc_subject_watch_md_r53() {
                 }
             }
         })
-        .to_string(),
+        .to_string()
+        .into_bytes(),
     );
     f.files.insert(
         "/var/lib/agent-platform/measure/load.jsonl".into(),
@@ -8052,7 +8053,8 @@ fn pc_flow_port_and_idle_open_findings_with_pc_subject_watch_md_r53() {
                 }
             ]
         })
-        .to_string(),
+        .to_string()
+        .into_bytes(),
     );
     let v = f.pass();
     let opened = v["opened"].as_array().unwrap();
