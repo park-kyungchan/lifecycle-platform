@@ -52,6 +52,10 @@ def out(v, code=0):
     sys.exit(code)
 if args[:1] == ["--store"]:
     args = args[2:]
+def exported(kind, f):
+    # As the engine's export read (engine read-sql.md R44): no property marked restricted.
+    drop = st.get("restricted", {}).get(kind, []) if body.get("export") else []
+    return {p: v for p, v in f.items() if p not in drop}
 def fields_of(f):
     return {p: {"kind": "value", "value": v} for p, v in f.items()}
 if args == ["search"]:
@@ -70,7 +74,7 @@ if args == ["search"]:
     page = min(int(body.get("limit", 15)), 4)
     chunk = rows[start:start + page]
     nxt = str(start + page) if start + page < len(rows) else None
-    objs = [{"id": {"object_type": kind, "native_key": k}, "head": {"fields": fields_of(f)}} for k, f in chunk]
+    objs = [{"id": {"object_type": kind, "native_key": k}, "head": {"fields": fields_of(exported(kind, f))}} for k, f in chunk]
     out({"status": "ok", "result": {"objects": objs, "basis": {"qualified": True}, "continuation": nxt}})
 if args == ["log"]:
     if st.get("log_no_withheld"):
@@ -109,6 +113,10 @@ def entry(key, decision_type, area="next_held_owed", data=("unit.state",), logic
             "action": action, "security": security, "fixed_rule": fixed_rule}
 
 
+# The properties ontology/work.schema.json marks restricted, by type: the fake drops them from an export search.
+RESTRICTED = {t: sorted(p for p, d in o["properties"].items() if d.get("restricted"))
+              for t, o in json.loads((REPO / "ontology" / "work.schema.json").read_text())["object_types"].items()}
+
 class Case(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -118,7 +126,7 @@ class Case(unittest.TestCase):
         self.bin.mkdir()
         (self.bin / "ont").write_text(FAKE_ONT.replace("@PY@", PY))
         (self.bin / "ont").chmod(0o755)
-        self.put({"objects": {}, "rows": [], "log": []})
+        self.put({"objects": {}, "rows": [], "log": [], "restricted": RESTRICTED})
         self.n = 0
 
     def path(self, name):
@@ -305,10 +313,17 @@ class BuildTest(Case):
         self.assertEqual(len(p["messages"]), 1)
         for k in self.KEYS:
             self.assertIn(f"key: {k}\n", text)
-        self.assertIn("reading: Run the batch on the PC.", text)
+        # request.reading, hold.effect and hold.lift_reason are restricted: every search is an export read and a
+        # set_hold row's effect is dropped, so they read `none` and their words reach no request.
+        self.assertIn("reading: none", text)
+        self.assertIn("lift_reason: none", text)
+        self.assertIn("effect: none", text)
+        for words in ("Run the batch on the PC.", "Back.", "no deploy", "no merge"):
+            self.assertNotIn(words, text)
+        searches = [c["body"] for c in self.calls() if c["argv"][-1] == "search"]
+        self.assertTrue(searches and all(s.get("export") is True for s in searches), searches)
         self.assertIn("finding: The check failed on the head.", text)
         self.assertIn("disposition: dismissed", text)
-        self.assertIn("lift_reason: Back.", text)
         self.assertIn("criterion: It holds.", text)
         self.assertIn("reason: Checked the diff.", text)
         self.assertIn("unit_class: contract", text)
@@ -354,8 +369,8 @@ class BuildTest(Case):
             fields = {"reading": f"{ACADEMY_MARKER} {name}", "kind": "order", "topic": "t",
                       "said_at": f"2026-11-2{n}T10:00:00Z", "status": "current", **extra}
             self.add("request", f"rq-{name}", **fields)
-        self.add("request", "rq-word", reading=f"{ACADEMY_MARKER} see edu-lessons/plan.md", kind="order",
-                 topic="t", said_at="2026-11-29T10:00:00Z", status="current")
+        self.add("request", "rq-word", reading=ACADEMY_MARKER, kind="order",
+                 topic="see edu-lessons/plan.md", said_at="2026-11-29T10:00:00Z", status="current")
         self.add("request", "rq-ok", reading="Plain.", kind="order", topic="t", said_at="2026-11-29T11:00:00Z",
                  status="superseded")
         self.row("a-x", "set_hold", "2026-11-27T10:00:00Z", {"subject": oid("unit", "u1"), "effect": ACADEMY_MARKER,
@@ -403,10 +418,11 @@ class BuildTest(Case):
         self.assertEqual(sorted(seen), sorted(i["key"] for i in whole["items"]))
 
     def test_scan_withheld(self):
-        self.add("request", "rq-mail", reading="Write to someone@mail.invalid.org now.", kind="order", topic="t",
-                 said_at="2026-11-20T10:00:00Z", status="current")
-        self.add("request", "rq-ok", reading="Write to noreply@example.com.", kind="order", topic="t",
-                 said_at="2026-11-20T11:00:00Z", status="current")
+        # A finding's summary is not restricted, so it reaches the scan; the scan stays fail-closed.
+        self.add("finding", "f-mail", kind="lesson", detector="x", summary="Write to someone@mail.invalid.org now.",
+                 severity="info", state="dismissed", reason="r", ended_at="2026-11-20T10:00:00Z")
+        self.add("finding", "f-ok", kind="lesson", detector="x", summary="Write to noreply@example.com.",
+                 severity="info", state="dismissed", reason="r", ended_at="2026-11-20T11:00:00Z")
         v, items, reqs, out = self.build()
         self.assertEqual((v["items"], v["scan_withheld"]), (1, 1))
         self.assertNotIn("someone@", self.all_text(out))
@@ -562,6 +578,25 @@ class CompareTest(Case):
         self.assertEqual(self.prog("compare", [a, bad], code=2), {"status": "catalog_unreadable"})
         self.assertEqual(self.prog("compare", [a], code=2), {"status": "usage"})
         self.assertEqual(self.prog("compare", [a, "/x/edu-y/c.json"], code=2), {"status": "academy_path"})
+
+
+class RestrictedTest(unittest.TestCase):
+    def test_restricted_parameters_follow_the_schema_marks(self):
+        got = LIB.restricted_parameters(SCHEMA)
+        self.assertEqual(got["set_hold"], {"effect"})
+        self.assertEqual(got["lift_hold"], {"reason"})
+        self.assertEqual(got["stop_unit"], {"detail"})
+        self.assertEqual(got["record_request"], {"words", "reading"})
+        self.assertNotIn("waive_criterion", got)
+        self.assertNotIn("approve_unit", got)
+        self.assertEqual(LIB.without_restricted({"effect": "e", "until": "u"}, "set_hold", got), {"until": "u"})
+        self.assertEqual(LIB.without_restricted({"reason": "r"}, "approve_unit", got), {"reason": "r"})
+        # A schema without marks restricts nothing.
+        plain = json.loads(json.dumps(SCHEMA))
+        for o in plain["object_types"].values():
+            for d in o["properties"].values():
+                d.pop("restricted", None)
+        self.assertEqual(LIB.restricted_parameters(plain), {})
 
 
 class FilesTest(unittest.TestCase):

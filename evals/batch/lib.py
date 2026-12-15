@@ -7,6 +7,7 @@ evals/batch/README.md.
 import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -252,6 +253,37 @@ def write_files(out, files):
         raise Refuse("out_unwritable")
 
 
+# The restricted properties (README.md, "Restricted properties").
+PARAMETER = re.compile(r"\$([a-z][a-z0-9_]*)")
+
+
+def restricted_parameters(schema):
+    """{action type: set of parameter names} of the parameters a rule of the action writes into a property marked
+    `restricted: true`: a log row's raw parameters hold the same words, and no export read drops them."""
+    objects = schema.get("object_types") or {}
+    marked = {(t, p) for t, o in objects.items() for p, d in ((o or {}).get("properties") or {}).items()
+              if isinstance(d, dict) and d.get("restricted") is True}
+    out = {}
+    for name, action in (schema.get("action_types") or {}).items():
+        params = set((action or {}).get("parameters") or {})
+        for rule in (action or {}).get("rules") or []:
+            if not isinstance(rule, dict):
+                continue
+            target = rule.get("create_object") or rule.get("modify_object") or rule.get("create_or_modify_object")
+            for prop, value in (rule.get("set") or {}).items():
+                if (target, prop) in marked and isinstance(value, str):
+                    out.setdefault(name, set()).update(set(PARAMETER.findall(value)) & params)
+    return out
+
+
+def without_restricted(params, action, restricted):
+    """The parameters of a log row of `action` without those `restricted` (restricted_parameters) names for it."""
+    drop = restricted.get(action) or set()
+    if not isinstance(params, dict) or not drop:
+        return params
+    return {k: v for k, v in params.items() if k not in drop}
+
+
 # The store engine.
 def finding_id(native_key):
     return {"object_type": "finding", "namespace": NAMESPACE, "native_key": native_key}
@@ -284,10 +316,11 @@ class Engine:
                 continue
             return (v if isinstance(v, dict) else None), done.returncode == 0
 
-    def search(self, object_type, where):
+    def search(self, object_type, where, members=None):
         """Every object of every page as (native_key, fields), each field its value or None; None when an answer
-        is not `ok` and qualified."""
-        body = {"object_type": object_type, "where": {"all": where}, "limit": 15}
+        is not `ok` and qualified. `members` are added to the request, as `{"export": true}` by a builder of a
+        model's payload (README.md, "Restricted properties")."""
+        body = {"object_type": object_type, "where": {"all": where}, "limit": 15, **(members or {})}
         found = []
         while True:
             v, ok = self.call(["search"], body)

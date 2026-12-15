@@ -57,6 +57,10 @@ def take(flag):
         del args[i:i + 2]
         return v
 store, client = take("--store"), take("--client")
+def exported(kind, f):
+    # As the engine's export read (engine read-sql.md R44): no property marked restricted.
+    drop = st.get("restricted", {}).get(kind, []) if body.get("export") else []
+    return {p: v for p, v in f.items() if p not in drop}
 def fields_of(f):
     return {p: {"kind": "value", "value": v} for p, v in f.items()}
 if args == ["search"]:
@@ -77,7 +81,7 @@ if args == ["search"]:
     page = min(int(body.get("limit", 15)), st.get("page", 4))
     chunk = rows[start:start + page]
     nxt = str(start + page) if start + page < len(rows) else None
-    objs = [{"id": {"object_type": kind, "native_key": k}, "head": {"fields": fields_of(f)}} for k, f in chunk]
+    objs = [{"id": {"object_type": kind, "native_key": k}, "head": {"fields": fields_of(exported(kind, f))}} for k, f in chunk]
     out({"status": "ok", "result": {"objects": objs, "basis": {"qualified": True}, "continuation": nxt}})
 if args == ["log"]:
     if st.get("log_fails"):
@@ -175,6 +179,10 @@ REPORT_D = report("Verdict: repair", "0123abcd", "note: only a note", "What I ra
 REPORT_E = report("Verdict: repair", "deadbeef", "blocking wrong behaviour: x", "more")
 
 
+# The properties ontology/work.schema.json marks restricted, by type: the fake drops them from an export search.
+RESTRICTED = {t: sorted(p for p, d in o["properties"].items() if d.get("restricted"))
+              for t, o in json.loads((REPO / "ontology" / "work.schema.json").read_text())["object_types"].items()}
+
 class Case(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -186,7 +194,7 @@ class Case(unittest.TestCase):
         (self.bin / "ont").chmod(0o755)
         self.reports = self.tmp / "reports"
         self.reports.mkdir()
-        self.put({"objects": {}, "rows": [], "rids": {}, "log": []})
+        self.put({"objects": {}, "rows": [], "rids": {}, "log": [], "restricted": RESTRICTED})
         self.n = 0
 
     def path(self, name):
@@ -349,15 +357,15 @@ class BatchMiningTest(Case):
                        "blocking check: the acceptance check passes on the base.\n  evidence line"),
             "rq-a#2": ("blocking", "write_set", "rq-a", "u1", "i1", "2026-11-17T10:00:00Z",
                        "- blocking write_set: needs ci/x.py."),
-            "stop-1": ("stop", "limit", None, "u1", "i1", "2026-11-18T08:00:00Z", "cause: limit\ndetail: hit the limit"),
+            "stop-1": ("stop", "limit", None, "u1", "i1", "2026-11-18T08:00:00Z", "cause: limit"),
             "rq-b#1": ("blocking", None, "rq-b", "u2", "i1", "2026-11-18T09:00:00Z",
                        "1. blocking dependency: named for a plan, not a page\ndetail line"),
             "rq-c#1": ("blocking", "dependency", "rq-c", None, "i1", "2026-11-19T10:00:00Z",
                        "blocking dependency: unit u3 is missing from the plan.\n  Add it.\n"),
             "rq-d": ("repair", None, "rq-d", "u1", "i1", "2026-11-20T10:00:00Z", "note: only a note\nWhat I ran\nran"),
             "rq-e": ("repair", None, "rq-e", "u2", "i1", "2026-11-20T12:00:00Z", "blocking wrong behaviour: x\nmore"),
-            "stop-2": ("stop", "failed_check", None, "u2", "i1", "2026-11-21T23:59:59Z",
-                       "cause: failed_check\ndetail: line one\nline two"),
+            # A stop's detail sets unit.stop_detail, which the schema marks restricted: it never reaches an item.
+            "stop-2": ("stop", "failed_check", None, "u2", "i1", "2026-11-21T23:59:59Z", "cause: failed_check"),
         }
         for item_id, (kind, name, review, unit, intent, at, text) in want.items():
             i = by[item_id]
@@ -368,6 +376,10 @@ class BatchMiningTest(Case):
         # The queries: every page of three searches, and the log with the day after the window's end.
         searches = [c["body"] for c in self.calls() if c["argv"][-1:] == ["search"]]
         self.assertEqual({s["object_type"] for s in searches}, {"review", "unit", "intent"})
+        self.assertTrue(all(s.get("export") is True for s in searches), searches)
+        for item in items["items"]:
+            self.assertNotIn("hit the limit", item["text"])
+            self.assertNotIn("line one", item["text"])
         reviews = [s for s in searches if s["object_type"] == "review"]
         self.assertEqual(reviews[0]["where"], {"all": [{"eq": ["status", "closed"]}]})
         self.assertGreater(len(reviews), 1)

@@ -111,6 +111,10 @@ def take(flag):
         del args[i:i + 2]
         return v
 store, client = take("--store"), take("--client")
+def exported(kind, f):
+    # As the engine's export read (engine read-sql.md R44): no property marked restricted.
+    drop = st.get("restricted", {}).get(kind, []) if body.get("export") else []
+    return {p: v for p, v in f.items() if p not in drop}
 def fields_of(f):
     return {p: {"kind": "value", "value": v} for p, v in f.items()}
 if args == ["search"]:
@@ -133,7 +137,7 @@ if args == ["search"]:
     page = min(int(body.get("limit", 15)), st.get("page", 4))
     chunk = rows[start:start + page]
     nxt = str(start + page) if start + page < len(rows) else None
-    objs = [{"id": {"object_type": kind, "native_key": k}, "head": {"fields": fields_of(f)}} for k, f in chunk]
+    objs = [{"id": {"object_type": kind, "native_key": k}, "head": {"fields": fields_of(exported(kind, f))}} for k, f in chunk]
     out({"status": "ok", "result": {"objects": objs, "basis": {"qualified": True}, "continuation": nxt}})
 if args == ["action", "apply"]:
     rid = body["request_id"]
@@ -223,6 +227,10 @@ os.execv("@GIT@", ["@GIT@"] + sys.argv[1:])
 '''
 
 
+# The properties ontology/work.schema.json marks restricted, by type: the fake drops them from an export search.
+RESTRICTED = {t: sorted(p for p, d in o["properties"].items() if d.get("restricted"))
+              for t, o in json.loads((REPO / "ontology" / "work.schema.json").read_text())["object_types"].items()}
+
 class Repo:
     """A scratch repository with helper methods to commit and make real merge commits."""
 
@@ -281,7 +289,7 @@ class Case(unittest.TestCase):
         self.assertIsNotNone(real_git)
         (self.bin / "git").write_text(GIT_WRAP.replace("@PY@", PY).replace("@GIT@", real_git))
         (self.bin / "git").chmod(0o755)
-        self.put_ont({"objects": {}, "rids": {}, "log": []})
+        self.put_ont({"objects": {}, "rids": {}, "log": [], "restricted": RESTRICTED})
         self.put_gh({"comments": {}, "calls": []})
         self.n = 0
 
@@ -424,9 +432,16 @@ class BatchMergeReviewTest(Case):
                                                          "schema": json.loads((MR / "verdict.schema.json").read_text())}})
         text = p["messages"][0]["content"]
         for needle in (OWNER, "42", "u1", mc, "Keep prog.py exiting 2 on --bad.", "CLI flag --bad exits 2.",
-                       "No network.", "python3 prog.py", "No flags beyond --bad.", "Small fix.",
+                       "No network.", "python3 prog.py", "No flags beyond --bad.",
                        "Does --bad still exit 2?", "specs/prog.md", r1, r2, "-    sys.exit(2)", "+    sys.exit(0)"):
             self.assertIn(needle, text)
+        # unit.notes is restricted: every search is an export read, so the notes never reach the payload.
+        self.assertNotIn("Small fix.", canon(p))
+        self.assertNotIn("## notes", text)
+        searches = [c["body"] for c in self.ont_state()["log"] if c["argv"][-1:] == ["search"]]
+        self.assertTrue(searches)
+        for body in searches:
+            self.assertIs(body.get("export"), True, body)
         # Order check: header -> page members -> spec requirements -> diff
         self.assertLess(text.index("objective"), text.index("specs/prog.md"))
         self.assertLess(text.index(r1), text.index("+    sys.exit(0)"))

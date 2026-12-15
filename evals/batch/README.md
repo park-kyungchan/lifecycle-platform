@@ -9,6 +9,14 @@ A batch job asks a model, through the Message Batches API, a question whose inpu
 - The request line: `{"custom_id":<key>,"params":<params>}`, one entry of `requests` of the Message Batches API. The result line: `{"custom_id","result":{"type":"succeeded","message":{...}}}`, or `result.type` `errored`, `canceled` or `expired`, as that API's results give them. A line of a result file that is not of this form (or not UTF-8, or whose `succeeded` result has no `message` object) is no result line; an empty line is not counted.
 - The key: the 64 lower-case hex digits of the SHA-256 of `params` written as JSON with sorted keys, no white space between tokens and non-ASCII characters unescaped, in UTF-8. Nothing of a run (a time, a host path, a commit) is in `params`, so the same input keeps its key, and a changed prompt, model or `max_tokens` changes every key.
 
+## Restricted properties
+
+`ontology/work.schema.json` marks the properties whose words must never reach a model's payload `restricted: true` (version 43: `request.words` and `reading`, `hold.effect` and `lift_reason`, `question.text` and `answer`, `unit.notes` and `stop_detail`, `intent.notes`). A builder that puts what it read from the store into a request reads it so that none of them comes back:
+
+- Every `ont search` of `decisions/`, `mining/` and `merge_review/` carries `"export": true` (`Engine.search`'s `members`): the engine drops every restricted property from the answer (engine `read-sql.md` R44), so a member read from one is absent and reads `none` where an item names it. An `ont` that does not know `export` refuses the request, and the builder answers `store_failed`: nothing is sent unread.
+- `ont log` takes no `export` (it refuses it): its rows hold the raw parameters of each call. `restricted_parameters` of `lib.py` names, from the schema's rules, the parameters an action writes into a restricted property (`set_hold.effect`, `stop_unit.detail`, ...), and the builder drops them from every row it keeps (`without_restricted`) before an item is made. No builder sends a raw action-log row.
+- The input scans stay as they are and stay fail-closed: an item the scan of `scripts/ap-batch-claude` would refuse is withheld, whatever the marks.
+
 ## The drift job
 
 The question: does a test that cites a numbered requirement of a specification test its sentence? `ci/check-spec-trace.py` shows that a requirement is cited; this job asks whether the citing tests would fail if the sentence stopped holding. Its first user is the Lead at a session's start, who reads its findings (detector `batch:drift`, severity `info`) in `findings` of `ap status`; they stay out of `needs` of `ap status --brief`.

@@ -14,11 +14,11 @@ Three programs carry it by hand: `build`, `read` and `compare`. None calls a mod
 
 Each item is one record in the window, keyed `<kind>:<native key or action id>`:
 
-- `request`: a request (current or superseded) whose `said_at` is in the window: its kind, status, route and reading. Never its words.
+- `request`: a request (current or superseded) whose `said_at` is in the window: its kind, status, route and reading. Never its words. `reading` is restricted (`evals/batch/README.md`, "Restricted properties"): the export search leaves it out, so it reads `none`.
 - `review`: a closed review whose `closed_at` is in the window, not `abandoned` and not carried: its kind and verdict, its unit's class and lane, and the summaries (at most five) of the findings whose unit or subject is the review's unit (for a review without a unit, whose intent is the review's), first seen in the window and not after the review closed.
 - `finding`: a finding `dismissed` or `closed` whose `ended_at` is in the window: its kind, detector, severity, disposition (its state), summary and reason.
-- `hold_lift`: a lifted hold whose `lifted_at` is in the window: its subject's type, effect, until, scope and lift reason.
-- `waiver`, `approval`, `hold_set`: an applied `waive_criterion`, `approve_unit` or `set_hold` row of `ont log` in the window, with its parameters (the criterion's statement and the reason; the unit's class and lane and the reason; the subject's type, effect, until and scope).
+- `hold_lift`: a lifted hold whose `lifted_at` is in the window: its subject's type, effect, until, scope and lift reason; effect and lift reason are restricted and read `none`.
+- `waiver`, `approval`, `hold_set`: an applied `waive_criterion`, `approve_unit` or `set_hold` row of `ont log` in the window, with its parameters (the criterion's statement and the reason; the unit's class and lane and the reason; the subject's type, effect, until and scope). A parameter that sets a restricted property (`set_hold`'s `effect`) is dropped from the row and reads `none`.
 
 The reads: `ont search` of `request`, `finding`, `unit`, `intent` and `criterion` over every value of their status or state, of `review` with status `closed` and of `hold` with status `lifted`, each over every page; `ont log` of each of the three action types with `parameters`, and once of every applied action of the window without parameters, whose rows' `edits` give the cost. An answer that is not `ok`, a search page that is not qualified, a log answer without `rows` or `withheld`, a log row of the three types without `action_id`, `submitted_at` or an object `parameters`, or a continuation given twice, is `store_failed`. No `session_event` or `agent_session` is searched, no report or record file is opened, and no prompt text of a CLI is read.
 

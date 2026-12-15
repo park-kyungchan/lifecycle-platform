@@ -276,7 +276,7 @@ def engine(store):
 
 
 def read_findings(eng):
-    found = M.search(eng, "finding", [{"eq": ["detector", DETECTOR]}])
+    found = M.search(eng, "finding", [{"eq": ["detector", DETECTOR]}], {"export": True})
     return {k: f for k, f in found.items() if f.get("detector") == DETECTOR}
 
 
