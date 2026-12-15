@@ -51,6 +51,9 @@ struct SqlGetRequest {
     history: Option<u64>,
     #[serde(default)]
     select: Option<Vec<String>>,
+    /// The export projection (R44).
+    #[serde(default)]
+    export: bool,
 }
 impl SqlGetRequest {
     fn parse(bytes: &[u8]) -> Result<Self, Refusal> {
@@ -81,6 +84,9 @@ struct SqlSearchRequest {
     continuation: Option<String>,
     #[serde(default)]
     select: Option<Vec<String>>,
+    /// The export projection (R44).
+    #[serde(default)]
+    export: bool,
 }
 impl SqlSearchRequest {
     fn parse(bytes: &[u8]) -> Result<Self, Refusal> {
@@ -457,6 +463,20 @@ pub(crate) fn get(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, F
         }
         Some(n) => n,
     };
+    // R44: an export answers the head observation only.
+    let history = if req.export {
+        if history > 1 && req.history.is_some() {
+            return Err(Refusal::input(
+                "history_forbidden_in_export",
+                "/history",
+                "an export answers the head only: history 0 or 1, or no history",
+            )
+            .into());
+        }
+        1
+    } else {
+        history
+    };
     check_select_form(req.select.as_deref())?;
     let store = open_read_only(dir)?;
     let set = store.schema_set();
@@ -484,8 +504,148 @@ pub(crate) fn get(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, F
             select_observations(result, names);
         }
     }
+    if req.export {
+        let restricted = restricted_of(set, &req.id.object_type);
+        refuse_restricted(req.select.as_deref(), None, &restricted)?;
+        if let Answer::Enveloped { result, .. } = &mut answer {
+            export_observations(result, &restricted);
+        }
+    }
     attach_immutable(&mut answer, &immutable);
     Ok(answer)
+}
+
+/// The properties `object_type` declares `restricted: true` (R44,
+/// `schema-language.md` R36); none for a name no installed schema declares.
+fn restricted_of(set: &SchemaSet, object_type: &str) -> BTreeSet<String> {
+    set.schema_of(object_type)
+        .and_then(|s| s.object_types.get(object_type))
+        .map(|t| {
+            t.properties
+                .iter()
+                .filter(|(_, d)| d.restricted)
+                .map(|(n, _)| n.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The restricted properties of a searched name: a type's own, or, for an
+/// interface, every property restricted in a type that implements it (R44).
+fn restricted_searched(set: &SchemaSet, name: &str) -> BTreeSet<String> {
+    if set.schema_of(name).is_some() {
+        return restricted_of(set, name);
+    }
+    match set.schema_of_interface(name) {
+        Some(schema) => schema
+            .implementers(name)
+            .into_iter()
+            .flat_map(|t| restricted_of(set, t))
+            .collect(),
+        None => BTreeSet::new(),
+    }
+}
+
+/// The property names a filter compares, each once.
+fn filter_properties<'a>(filter: &'a Filter, out: &mut BTreeSet<&'a str>) {
+    match filter {
+        Filter::Eq(p, _)
+        | Filter::Ne(p, _)
+        | Filter::In(p, _)
+        | Filter::Lt(p, _)
+        | Filter::Le(p, _)
+        | Filter::Gt(p, _)
+        | Filter::Ge(p, _)
+        | Filter::Prefix(p, _)
+        | Filter::Unresolved(p) => {
+            out.insert(p);
+        }
+        Filter::All(fs) | Filter::Any(fs) | Filter::NoneOf(fs) => {
+            for f in fs {
+                filter_properties(f, out);
+            }
+        }
+    }
+}
+
+/// R44: under `export`, a `select` naming a restricted property is
+/// `restricted_property_in_export` at `/select/<i>` of the first such name,
+/// and a filter comparing one is the same refusal at `/where`.
+fn refuse_restricted(
+    select: Option<&[String]>,
+    filter: Option<&Filter>,
+    restricted: &BTreeSet<String>,
+) -> Result<(), Failure> {
+    const RULE: &str =
+        "an export never reads a restricted property: leave it out of select and where";
+    if let Some(i) = select
+        .unwrap_or_default()
+        .iter()
+        .position(|n| restricted.contains(n))
+    {
+        return Err(Refusal::input(
+            "restricted_property_in_export",
+            &format!("/select/{i}"),
+            RULE,
+        )
+        .into());
+    }
+    let mut used = BTreeSet::new();
+    if let Some(f) = filter {
+        filter_properties(f, &mut used);
+    }
+    if used.iter().any(|p| restricted.contains(*p)) {
+        return Err(Refusal::input("restricted_property_in_export", "/where", RULE).into());
+    }
+    Ok(())
+}
+
+/// Drop every restricted member from each observation's `fields` (R44).
+fn export_observations(result: &mut Value, restricted: &BTreeSet<String>) {
+    let Some(objects) = result.get_mut("objects").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for view in objects {
+        let Some(observations) = view.get_mut("observations").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for obs in observations {
+            if let Some(Value::Object(fields)) = obs.get_mut("fields") {
+                fields.retain(|name, _| !restricted.contains(name));
+            }
+        }
+    }
+}
+
+/// Drop every restricted member of the row's own type from each search
+/// row's `head.fields`, and answer the native key as the `title` of a row
+/// whose type's title property is restricted (R44).
+fn export_rows(result: &mut Value, set: &SchemaSet) {
+    let Some(objects) = result.get_mut("objects").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for row in objects {
+        let id = row.get("id");
+        let ty = id
+            .and_then(|i| i.get("object_type"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let key = id.and_then(|i| i.get("native_key")).cloned();
+        let restricted = restricted_of(set, &ty);
+        if let Some(Value::Object(fields)) = row.get_mut("head").and_then(|h| h.get_mut("fields")) {
+            fields.retain(|name, _| !restricted.contains(name));
+        }
+        let title = set
+            .schema_of(&ty)
+            .and_then(|s| s.object_types.get(&ty))
+            .and_then(|t| t.title.as_ref());
+        if let (Some(title), Some(key)) = (title, key)
+            && restricted.contains(title)
+        {
+            row["title"] = key;
+        }
+    }
 }
 
 /// Keep in each observation's `fields` only the members `names` names.
@@ -610,6 +770,7 @@ pub(crate) fn search(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer
         limit: given,
         continuation,
         select,
+        export,
     } = req;
     let search = SearchRequest {
         op,
@@ -627,6 +788,13 @@ pub(crate) fn search(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer
         &source,
         &principal,
     )?;
+    if export {
+        let restricted = restricted_searched(set, &search.object_type);
+        refuse_restricted(select.as_deref(), search.filter.as_ref(), &restricted)?;
+        if let Answer::Enveloped { result, .. } = &mut answer {
+            export_rows(result, set);
+        }
+    }
     attach_immutable(&mut answer, &immutable);
     Ok(answer)
 }
@@ -866,12 +1034,23 @@ struct SqlLogRequest {
     domain: Option<String>,
     #[serde(default)]
     basis: Option<bool>,
+    /// Refused when true (R44, `log.md` R34).
+    #[serde(default)]
+    export: bool,
 }
 
 /// `log` (R17 to R22): applied rows from the `action_log` of each domain
 /// file, refused rows from `DIR/refusals.jsonl`.
 pub(crate) fn log(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, Failure> {
     let req: SqlLogRequest = crate::cli::parse_request(request)?;
+    if req.export {
+        return Err(Refusal::input(
+            "export_forbidden_on_log",
+            "/export",
+            "the log answers raw parameters: export reads objects with get or search",
+        )
+        .into());
+    }
     let SqlLogRequest {
         outcome,
         action_type,
@@ -885,6 +1064,7 @@ pub(crate) fn log(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, F
         action_id,
         domain,
         basis,
+        export: _,
     } = req;
     let log = crate::log::LogRequest {
         outcome,
