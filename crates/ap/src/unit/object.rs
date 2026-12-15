@@ -40,8 +40,10 @@ const TEXTS: [(&str, usize); 9] = [
 const PAGE: &str = "class objective interface invariants acceptance not_built write_set read_first specs notes verifier_questions report repository branch implementer verifier estimate_lines depends_on wave kind use depends_delivered";
 /// The members of a request that the structure of the unit's block of the plan is built from (R52).
 const PLAN_FIELDS: [&str; 4] = ["objective", "depends_on", "class", "repository"];
-/// The most bytes of a design record (R53).
-const DESIGN_BYTES: u64 = 60_000;
+/// The most bytes of a design record a plan reviewer is given (R53, `specs/ap/unit-review.md` R26).
+pub(super) const DESIGN_BYTES: u64 = 60_000;
+/// The most bytes of a design record `ready` reads to find a reviewed prefix (R53): the tail after them is not read.
+const PREFIX_BYTES: u64 = 1 << 20;
 /// The most bytes of `use` (R47) and of the evidence of `used` (R50).
 const USE_BYTES: usize = 600;
 const EVIDENCE_BYTES: usize = 1000;
@@ -1623,9 +1625,11 @@ const READY_CRITERIA: [&str; 11] = [
     "page_not_reviewed",
     "deferred",
 ];
-/// A draft unit of the lane `objective`: its `specs` hold a string (`specs_missing`), its intent, when it exists in
+/// A draft unit of the lane `objective`: its `specs` hold a string (`specs_missing`); a unit whose `wave_ref` names a
+/// wave that names a design record has that record, or its section under the wave's heading, read now with the
+/// wave's digest as the digest of all of it or of a non-empty prefix of it; any other unit's intent, when it exists in
 /// the store, names a design record (`design_missing`), and the record's bytes as read now, or a non-empty prefix of
-/// them, have the digest the intent's last accepting plan review marked, else `design_not_reviewed` (R53). With
+/// them, have the digest the intent's last accepting plan review marked; else `design_not_reviewed` (R53). With
 /// `fetch_first` (`ready`), a record named by a repository path is read after a fetch of that repository's clone, so
 /// that `origin/main` is the remote's; a fetch that fails leaves the clone as it was and the record is read from it.
 fn design_reviewed(
@@ -1641,6 +1645,32 @@ fn design_reviewed(
     if !specs.is_some_and(|a| a.iter().any(Value::is_string)) {
         return Err(fail("specs_missing", "specs", Value::Null));
     }
+    if let Some(key) = u["wave_ref"]["native_key"].as_str() {
+        let wave = at(store::get_of::<objects::Wave>(s, store, key), "wave")?;
+        let named = |w: &Value, m: &str| w[m].as_str().filter(|t| !t.is_empty()).map(str::to_owned);
+        if let Some(w) = wave
+            && let (Some(path), Some(digest)) =
+                (named(&w, "design_path"), named(&w, "design_digest"))
+        {
+            let heading = named(&w, "design_heading").unwrap_or_default();
+            fetched(s, &path, fetch_first);
+            let reviewed = design_prefix_in(s, &path).is_ok_and(|(now, _)| {
+                reviewed_prefix(now.as_bytes(), &digest)
+                    || design_section(&now, &heading)
+                        .and_then(|part| now.get(part))
+                        .is_some_and(|part| reviewed_prefix(part.as_bytes(), &digest))
+            });
+            return if reviewed {
+                Ok(())
+            } else {
+                Err(fail(
+                    "design_not_reviewed",
+                    "unit",
+                    json!({"design": path, "reviewed": digest, "wave": key}),
+                ))
+            };
+        }
+    }
     let Some(intent) = u["intent"]["native_key"].as_str() else {
         return Ok(());
     };
@@ -1653,6 +1683,20 @@ fn design_reviewed(
         _ => return Err(fail("design_missing", "unit", json!({"intent": intent}))),
     };
     let reviewed = read["plan_design"].as_str();
+    fetched(s, path, fetch_first);
+    let read_now = design_prefix_in(s, path).ok();
+    match (read_now, reviewed) {
+        (Some((now, _)), Some(reviewed)) if reviewed_prefix(now.as_bytes(), reviewed) => Ok(()),
+        _ => Err(fail(
+            "design_not_reviewed",
+            "unit",
+            json!({"design": path, "reviewed": reviewed}),
+        )),
+    }
+}
+/// With `fetch_first`, one fetch of the clone of the repository a record named by a repository path is in; a fetch
+/// that fails, or a repository with no clone, leaves everything as it was (R53).
+fn fetched(s: &mut impl System, path: &str, fetch_first: bool) {
     if fetch_first
         && !path.starts_with('/')
         && let Some((repo, _)) = path.split_once(':')
@@ -1660,15 +1704,39 @@ fn design_reviewed(
     {
         drop(fetch(s, &clone));
     }
-    let read_now = design_record_in(s, path).ok();
-    match (read_now, reviewed) {
-        (Some(now), Some(reviewed)) if reviewed_prefix(now.as_bytes(), reviewed) => Ok(()),
-        _ => Err(fail(
-            "design_not_reviewed",
-            "unit",
-            json!({"design": path, "reviewed": reviewed}),
-        )),
+}
+/// The section of `text` under `heading` (R53, `specs/ap/unit-review.md` R26): from the first line, outside fenced
+/// code, that is a Markdown heading (1 to 6 `#` and then a space, a tab or the line's end) whose title, trimmed, is
+/// `heading` without its leading `#`s, trimmed, up to the next heading of the same or a higher level outside fenced
+/// code (a line whose start, after spaces, is three backticks or three tildes opens or closes one), else to the end.
+/// None when no line is that heading or `heading` has no title; else the section's bytes as a range of `text`.
+pub(super) fn design_section(text: &str, heading: &str) -> Option<std::ops::Range<usize>> {
+    let want = heading.trim().trim_start_matches('#').trim();
+    if want.is_empty() {
+        return None;
     }
+    let level = |line: &str| {
+        let hashes = line.bytes().take_while(|b| *b == b'#').count();
+        let rest = &line[hashes..];
+        let spaced = rest.is_empty() || rest.starts_with([' ', '\t']);
+        ((1..=6).contains(&hashes) && spaced).then(|| (hashes, rest.trim().to_owned()))
+    };
+    let (mut fence, mut start, mut offset) = (false, None, 0);
+    for line in text.split_inclusive('\n') {
+        let bare = line.trim_end_matches(['\n', '\r']);
+        let opened = bare.trim_start();
+        if opened.starts_with("```") || opened.starts_with("~~~") {
+            fence = !fence;
+        } else if !fence && let Some((n, title)) = level(bare) {
+            match start {
+                Some((from, at_level)) if n <= at_level => return Some(from..offset),
+                None if title == want => start = Some((offset, n)),
+                _ => {}
+            }
+        }
+        offset += line.len();
+    }
+    start.map(|(from, _)| from..text.len())
 }
 /// Whether `reviewed`, a SHA-256 in lower-case hex, is the digest of the first n bytes of `record` for some n
 /// from 1 to its length (R53): a record whose text a plan look accepted stays reviewed when text is appended to it.
@@ -1699,10 +1767,27 @@ fn reviewed_prefix(record: &[u8], reviewed: &str) -> bool {
     })
 }
 /// Read a design record from either an absolute host path (`/...`) or a repo-relative Git spec
-/// (`<owner>/<repo>:<path>` or `<owner>/<repo>:<path>@<sha>`).
+/// (`<owner>/<repo>:<path>` or `<owner>/<repo>:<path>@<sha>`): all of it, at most 60,000 bytes, else `too_large`
+/// (`specs/ap/unit-review.md` R26).
 pub(super) fn design_record_in(s: &mut impl System, path: &str) -> Result<String, &'static str> {
+    design_text_in(s, path, DESIGN_BYTES, true).map(|(text, _)| text)
+}
+/// The first bytes of a design record named as `design_record_in` names it, at most 1 MiB, and whether more bytes
+/// follow (R53): a longer record is never `too_large`; its text is cut at the bound, back to a character boundary.
+pub(super) fn design_prefix_in(
+    s: &mut impl System,
+    path: &str,
+) -> Result<(String, bool), &'static str> {
+    design_text_in(s, path, PREFIX_BYTES, false)
+}
+fn design_text_in(
+    s: &mut impl System,
+    path: &str,
+    bound: u64,
+    whole: bool,
+) -> Result<(String, bool), &'static str> {
     if path.starts_with('/') {
-        return design_record(path);
+        return design_file(path, bound, whole);
     }
     let Some((repo, rest)) = path.split_once(':') else {
         return Err("unreadable");
@@ -1723,16 +1808,26 @@ pub(super) fn design_record_in(s: &mut impl System, path: &str) -> Result<String
     }
     let clone = clone_of(s, repo).map_err(|_| "absent")?;
     let spec = format!("{rev}:{rel_path}");
-    let out = crate::review::git(s, &clone, &["show", &spec]).map_err(|_| "absent")?;
-    if out.len() as u64 > DESIGN_BYTES {
-        return Err("too_large");
+    let mut out = crate::review::git(s, &clone, &["show", &spec]).map_err(|_| "absent")?;
+    let capped = out.len() as u64 > bound;
+    if capped {
+        if whole {
+            return Err("too_large");
+        }
+        let mut cut = usize::try_from(bound).unwrap_or(usize::MAX);
+        while !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.truncate(cut);
     }
-    Ok(out)
+    Ok((out, capped))
 }
 /// The design record at `path` (R53, `specs/ap/unit-review.md` R26): a regular file, a link as its last component
-/// not followed, valid UTF-8, at most 60,000 bytes; else the word of what it is: `absent`, `not_a_file`,
-/// `too_large`, `not_utf8` or `unreadable`. It is only read.
-pub(super) fn design_record(path: &str) -> Result<String, &'static str> {
+/// not followed, valid UTF-8; else the word of what it is: `absent`, `not_a_file`, `too_large`, `not_utf8` or
+/// `unreadable`. At most `bound + 1` bytes are read: with `whole` a longer file is `too_large`; without, its first
+/// `bound` bytes are kept, an incomplete character at the cut dropped, and the answer says that more bytes follow.
+/// It is only read.
+fn design_file(path: &str, bound: u64, whole: bool) -> Result<(String, bool), &'static str> {
     use rustix::fs::{Mode, OFlags};
     use std::io::ErrorKind;
     let meta = std::fs::symlink_metadata(path).map_err(|e| match e.kind() {
@@ -1754,12 +1849,28 @@ pub(super) fn design_record(path: &str) -> Result<String, &'static str> {
         return Err("not_a_file");
     }
     let mut bytes = vec![];
-    let read = file.take(DESIGN_BYTES + 1).read_to_end(&mut bytes);
+    let read = file.take(bound + 1).read_to_end(&mut bytes);
     read.map_err(|_| "unreadable")?;
-    if bytes.len() as u64 > DESIGN_BYTES {
-        return Err("too_large");
+    let capped = bytes.len() as u64 > bound;
+    if capped {
+        if whole {
+            return Err("too_large");
+        }
+        bytes.truncate(usize::try_from(bound).unwrap_or(usize::MAX));
     }
-    String::from_utf8(bytes).map_err(|_| "not_utf8")
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok((text, capped)),
+        // A character cut by the bound is no fault of the record: the text ends before it.
+        Err(e) if capped && e.utf8_error().error_len().is_none() => {
+            let valid = e.utf8_error().valid_up_to();
+            let mut bytes = e.into_bytes();
+            bytes.truncate(valid);
+            String::from_utf8(bytes)
+                .map(|text| (text, true))
+                .map_err(|_| "not_utf8")
+        }
+        Err(_) => Err("not_utf8"),
+    }
 }
 /// Some review of kind `page` of the unit, closed `accept`, names `digest` as its head, whenever it
 /// started (R17, R21).

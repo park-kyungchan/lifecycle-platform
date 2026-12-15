@@ -29,6 +29,9 @@ type ClaudeWindows = BTreeMap<String, BTreeMap<String, Value>>;
 
 const PROBE: Duration = Duration::from_secs(15);
 const CLAUDE_AGE: Duration = Duration::from_secs(6 * 3600);
+/// The start of the `account` a PC stage records for a run: `pc-<the user of stages.ssh>`
+/// (`crates/ap/src/run/pc.rs`, `Placed::account`).
+const PC_ACCOUNT_PREFIX: &str = "pc-";
 const CODEX_REQUESTS: &str = concat!(
     "{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"ap_quota\",\"version\":\"1\"}}}\n",
     "{\"method\":\"initialized\",\"params\":{}}\n",
@@ -303,6 +306,77 @@ fn claude_windows(runs: Vec<store::Found>) -> ClaudeWindows {
     accounts
 }
 
+/// Whether `account`, the `account` of a Claude run, is the label a PC stage records for its runs
+/// (`pc-<the user of stages.ssh>`, `crates/ap/src/run/pc.rs`) and not the basename of a policy Claude account.
+fn pc_label(account: &str, basenames: &[&str]) -> bool {
+    account.starts_with(PC_ACCOUNT_PREFIX) && !basenames.contains(&account)
+}
+
+/// The windows observed for the policy Claude account of basename `name` (R57): its own runs', and when `sole`
+/// (the policy has exactly one Claude account directory) also those of the PC stage host's runs ([`pc_label`]),
+/// the latest `observed_at` per window.
+fn claude_account(
+    observed: &ClaudeWindows,
+    name: &str,
+    sole: bool,
+    basenames: &[&str],
+) -> BTreeMap<String, Value> {
+    let mut windows = observed.get(name).cloned().unwrap_or_default();
+    let pc = observed
+        .iter()
+        .filter(|(label, _)| sole && pc_label(label, basenames));
+    for (_, theirs) in pc {
+        for (window, value) in theirs {
+            let prior = windows.entry(window.clone()).or_default();
+            let newer = match (prior["observed_at"].as_str(), value["observed_at"].as_str()) {
+                (None, _) => true,
+                (Some(old), Some(new)) => old < new,
+                (Some(_), None) => false,
+            };
+            if newer {
+                *prior = value.clone();
+            }
+        }
+    }
+    windows
+}
+
+/// Whether a window's `resets_at` is at or before `now`: such a reading is of a window that has
+/// reset since, never carried (R57). A window without a reset time, or with one that does not parse, stays.
+fn reset_passed(window: &Value, now: SystemTime) -> bool {
+    let now = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    window["resets_at"]
+        .as_str()
+        .and_then(epoch)
+        .is_some_and(|reset| reset <= now)
+}
+
+/// Drops from a row of R55 each window whose reset has passed at `now`; a readable row left without a
+/// window becomes `unavailable` with reason `reset_passed`.
+fn drop_passed_row(row: &mut Value, now: SystemTime) {
+    let Some(windows) = row["windows"].as_array_mut() else {
+        return;
+    };
+    if windows.is_empty() {
+        return;
+    }
+    windows.retain(|w| !reset_passed(w, now));
+    if windows.is_empty() {
+        row["status"] = json!("unavailable");
+        row["reason"] = json!("reset_passed");
+    }
+}
+
+/// A snapshot of R55 with every window whose reset has passed at `now` dropped (as `ap status --quota`
+/// drops it at each row's read): what `ap watch --feed-quota` writes reads it at its own read time.
+pub(crate) fn drop_passed(snapshot: &Value, now: SystemTime) -> Value {
+    let mut out = snapshot.clone();
+    for row in out["accounts"].as_array_mut().into_iter().flatten() {
+        drop_passed_row(row, now);
+    }
+    out
+}
+
 fn accounts(policy: &Value) -> BTreeMap<(&str, &str), Vec<&str>> {
     let mut all = BTreeMap::<_, Vec<_>>::new();
     for (route, paths) in policy["accounts"].as_object().into_iter().flatten() {
@@ -365,6 +439,15 @@ pub(crate) fn report_with_store(s: &mut impl System, policy: &Value, store: Opti
         .any(|(runtime, _)| *runtime == "claude")
         .then(|| claude_observed(s, store, s.wall()))
         .transpose();
+    let claude_dirs: Vec<&str> = configured
+        .keys()
+        .filter(|(runtime, _)| *runtime == "claude")
+        .map(|(_, path)| *path)
+        .collect();
+    let basenames: Vec<&str> = claude_dirs
+        .iter()
+        .filter_map(|path| Path::new(path).file_name()?.to_str())
+        .collect();
     let mut rows = Vec::new();
     for (&(runtime, account), routes) in &configured {
         let (source, windows, problem) = match runtime {
@@ -381,19 +464,23 @@ pub(crate) fn report_with_store(s: &mut impl System, policy: &Value, store: Opti
             "claude" => {
                 let name = Path::new(account).file_name();
                 let unique = name.is_some()
-                    && configured
-                        .keys()
-                        .filter(|(runtime, path)| {
-                            *runtime == "claude" && Path::new(path).file_name() == name
-                        })
+                    && claude_dirs
+                        .iter()
+                        .filter(|path| Path::new(path).file_name() == name)
                         .count()
                         == 1;
+                let observed = observations.as_ref().ok().and_then(Option::as_ref);
+                // A PC stage's runs count for the policy's Claude account only when it has one.
+                let sole = claude_dirs.len() == 1;
+                let pc_runs = observed.is_some_and(|o| o.keys().any(|l| pc_label(l, &basenames)));
                 let windows = name
                     .and_then(|name| name.to_str())
                     .filter(|_| unique)
-                    .and_then(|name| observations.as_ref().ok()?.as_ref()?.get(name))
-                    .map(|windows| windows.values().cloned().collect());
-                let problem = if !unique {
+                    .zip(observed)
+                    .map(|(name, observed)| claude_account(observed, name, sole, &basenames))
+                    .filter(|windows| !windows.is_empty())
+                    .map(|windows| windows.into_values().collect());
+                let problem = if !unique || (pc_runs && !sole) {
                     "ambiguous_account"
                 } else if observations.is_err() {
                     "store_unavailable"
@@ -404,19 +491,20 @@ pub(crate) fn report_with_store(s: &mut impl System, policy: &Value, store: Opti
             }
             _ => unreachable!(),
         };
-        let windows = windows.unwrap_or_default();
-        let status = if windows.is_empty() {
-            "unavailable"
-        } else if runtime == "claude" {
-            "observed"
-        } else {
-            "live"
-        };
-        rows.push(
-            json!({"runtime": runtime, "account": account, "routes": routes,
-            "source": source, "status": status, "read_at": stamp(s.wall()), "windows": windows,
-            "reason": (status == "unavailable").then_some(problem)}),
-        );
+        let read = s.wall();
+        let mut row = json!({"runtime": runtime, "account": account, "routes": routes,
+            "source": source, "status": "unavailable", "read_at": stamp(read),
+            "windows": windows.unwrap_or_default(), "reason": problem});
+        if row["windows"].as_array().is_some_and(|w| !w.is_empty()) {
+            row["status"] = json!(if runtime == "claude" {
+                "observed"
+            } else {
+                "live"
+            });
+            row["reason"] = Value::Null;
+        }
+        drop_passed_row(&mut row, read);
+        rows.push(row);
     }
     json!({"accounts": rows, "allowed_models": policy["models"]["allowed"]})
 }
@@ -1465,6 +1553,180 @@ mod tests {
         let windows = &observed[".claude"];
         assert_eq!(windows["five_hour"]["resets_at"], "2026-12-08T15:00:00Z");
         assert_eq!(windows["five_hour"]["observed_at"], "2026-12-06T09:30:00Z");
+    }
+
+    /// A store of Claude runs for [`report_with_store`], read at a fixed wall clock.
+    struct Runs {
+        runs: Vec<Value>,
+        now: SystemTime,
+    }
+
+    impl System for Runs {
+        fn call(
+            &mut self,
+            program: &str,
+            _: &[String],
+            input: &Value,
+            _: u64,
+        ) -> crate::host::Answer {
+            assert_eq!(program, "ont");
+            assert_eq!(input["object_type"], "run");
+            let objects: Vec<Value> = self
+                .runs
+                .iter()
+                .enumerate()
+                .map(|(n, run)| {
+                    let fields: serde_json::Map<String, Value> = run
+                        .as_object()
+                        .unwrap()
+                        .iter()
+                        .map(|(k, v)| (k.clone(), json!({"kind": "value", "value": v})))
+                        .collect();
+                    json!({"id": {"native_key": format!("run-{n}")}, "head": {"fields": fields}})
+                })
+                .collect();
+            let answer = json!({"status": "ok", "result": {
+                "basis": {"qualified": true}, "objects": objects}});
+            Ok(crate::host::Reply {
+                success: true,
+                exit: Some(0),
+                bytes: answer.to_string().into_bytes(),
+                stdout: vec![],
+            })
+        }
+        fn wall(&self) -> SystemTime {
+            self.now
+        }
+    }
+
+    /// One Claude run of `account` ended at `ended` (seconds) with `windows` of `{utilization, resets_at}`.
+    fn claude_run(account: &str, ended: u64, windows: Value) -> Value {
+        json!({"runtime": "claude", "account": account,
+            "started_at": stamp(UNIX_EPOCH + Duration::from_secs(ended - 60)),
+            "ended_at": stamp(UNIX_EPOCH + Duration::from_secs(ended)),
+            "limit": json!({"windows": windows}).to_string()})
+    }
+
+    const NOW: u64 = 1_797_000_000; // 2026-12-11T13:20:00Z
+
+    // spec: specs/ap/status.md#R57
+    #[test]
+    fn a_pc_stage_claude_run_is_observed_for_the_claude_account() {
+        let policy = json!({"accounts": {"claude/opus": ["/invented/.claude"], "claude/sonnet": ["/invented/.claude/"]}});
+        let mut host = Runs {
+            runs: vec![
+                // The account's own run, older: its seven_day reading gives way to the PC's newer one.
+                claude_run(
+                    ".claude",
+                    NOW - 7_200,
+                    json!({
+                    "seven_day": {"utilization": 0.72, "resets_at": NOW + 300_000},
+                    "five_hour": {"utilization": 0.10, "resets_at": NOW + 3_600}}),
+                ),
+                claude_run(
+                    "pc-stages",
+                    NOW - 600,
+                    json!({
+                    "seven_day": {"utilization": 0.83, "resets_at": NOW + 300_000}}),
+                ),
+            ],
+            now: UNIX_EPOCH + Duration::from_secs(NOW),
+        };
+        let report = report_with_store(&mut host, &policy, Some("/test/store"));
+        let row = &report["accounts"][0];
+        assert_eq!(row["status"], "observed", "{row}");
+        assert!(row["reason"].is_null());
+        let windows = row["windows"].as_array().unwrap();
+        let seven = windows.iter().find(|w| w["window"] == "seven_day").unwrap();
+        assert_eq!(seven["remaining_percent"].as_f64().unwrap().round(), 17.0);
+        assert_eq!(
+            seven["observed_at"],
+            stamp(UNIX_EPOCH + Duration::from_secs(NOW - 600))
+        );
+        let five = windows.iter().find(|w| w["window"] == "five_hour").unwrap();
+        assert_eq!(
+            five["observed_at"],
+            stamp(UNIX_EPOCH + Duration::from_secs(NOW - 7_200))
+        );
+
+        // Only the PC's runs since: the account still reads observed, `observed_at` the run's `ended_at`.
+        host.runs.remove(0);
+        let report = report_with_store(&mut host, &policy, Some("/test/store"));
+        let row = &report["accounts"][0];
+        assert_eq!(row["status"], "observed", "{row}");
+        assert_eq!(row["windows"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            row["windows"][0]["observed_at"],
+            stamp(UNIX_EPOCH + Duration::from_secs(NOW - 600))
+        );
+
+        // With two Claude account directories the PC's runs match neither.
+        let two = json!({"accounts": {"claude/opus": ["/invented/.claude"], "claude/sonnet": ["/invented/.claude-b"]}});
+        let report = report_with_store(&mut host, &two, Some("/test/store"));
+        for row in report["accounts"].as_array().unwrap() {
+            assert_eq!(row["status"], "unavailable", "{row}");
+            assert_eq!(row["reason"], "ambiguous_account", "{row}");
+        }
+
+        // A policy account whose basename begins `pc-` keeps its own runs only.
+        let named = json!({"accounts": {"claude": ["/invented/pc-stages"]}});
+        let report = report_with_store(&mut host, &named, Some("/test/store"));
+        assert_eq!(report["accounts"][0]["status"], "observed");
+    }
+
+    // spec: specs/ap/status.md#R57
+    #[test]
+    fn a_window_whose_reset_has_passed_is_dropped() {
+        let policy = json!({"accounts": {"claude": ["/invented/.claude"]}});
+        let mut host = Runs {
+            runs: vec![claude_run(
+                ".claude",
+                NOW - 600,
+                json!({
+                "seven_day": {"utilization": 0.83, "resets_at": NOW - 1},
+                "seven_day_sonnet": {"utilization": 0.20, "resets_at": NOW},
+                "five_hour": {"utilization": 0.10, "resets_at": NOW + 3_600}}),
+            )],
+            now: UNIX_EPOCH + Duration::from_secs(NOW),
+        };
+        let report = report_with_store(&mut host, &policy, Some("/test/store"));
+        let row = &report["accounts"][0];
+        assert_eq!(row["status"], "observed", "{row}");
+        let names: Vec<_> = row["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w["window"].clone())
+            .collect();
+        // A reset before or at the read time is dropped, never carried.
+        assert_eq!(names, [json!("five_hour")]);
+
+        // Every window reset since: the account is unavailable, `reset_passed`.
+        host.now = UNIX_EPOCH + Duration::from_secs(NOW + 3_600);
+        let report = report_with_store(&mut host, &policy, Some("/test/store"));
+        let row = &report["accounts"][0];
+        assert_eq!(row["status"], "unavailable", "{row}");
+        assert_eq!(row["reason"], "reset_passed");
+        assert_eq!(row["windows"], json!([]));
+
+        // Every runtime's row: a live window without a reset stays, a passed one goes.
+        let snapshot = json!({"accounts": [
+            {"runtime": "agy", "account": "/a", "status": "live", "reason": null, "windows": [
+                {"pool": "Gemini Models", "window": "5h", "remaining_percent": 10.0, "resets_at": stamp(UNIX_EPOCH + Duration::from_secs(NOW))},
+                {"pool": "Gemini Models", "window": "weekly", "remaining_percent": 50.0, "resets_at": null}]},
+            {"runtime": "codex", "account": "/c", "status": "live", "reason": null, "windows": [
+                {"pool": "codex", "window": "primary", "remaining_percent": 1.0, "resets_at": "2026-12-01T00:00:00Z"}]}
+        ]});
+        let dropped = drop_passed(&snapshot, UNIX_EPOCH + Duration::from_secs(NOW));
+        assert_eq!(dropped["accounts"][0]["status"], "live");
+        assert_eq!(
+            dropped["accounts"][0]["windows"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(account_remaining(&dropped, "agy", "/a"), Some(50.0));
+        assert_eq!(dropped["accounts"][1]["status"], "unavailable");
+        assert_eq!(dropped["accounts"][1]["reason"], "reset_passed");
+        assert_eq!(account_remaining(&dropped, "codex", "/c"), None);
     }
 
     // spec: specs/ap/status.md#R22

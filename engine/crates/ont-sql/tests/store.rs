@@ -3,7 +3,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use ont_core::{Change, Coverage, Knowledge, Lineage, Namespace, Observation, Scope};
 use ont_sql::rusqlite::{Connection, params};
-use ont_sql::{ActionRow, DomainRead, Edit, FnCall, Install, LoggedAction, Refusal, Store, fold};
+use ont_sql::{
+    ActionLogQuery, ActionRow, DomainRead, DomainWrite, Edit, FnCall, HeadAccess, Install,
+    InstallProvenance, LoggedAction, Refusal, RefusedActionsQuery, SqlCell, Store, StoreBackend,
+    fold,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
@@ -363,7 +367,7 @@ fn trial_rolls_back_and_a_step_rolls_back_to_its_savepoint() {
         obs("r1", Change::Initial, None, label("two")),
     );
     let history = |w: &ont_sql::Write<'_>| -> i64 {
-        DomainRead::connection(w)
+        w.connection()
             .query_row("SELECT count(*) FROM history", [], |r| r.get(0))
             .unwrap()
     };
@@ -1837,7 +1841,7 @@ fn domain_read_answers_in_a_snapshot_and_inside_a_write() {
     let history = read.history("shelf", "k1").unwrap();
     assert_eq!(read.head_row(&head).unwrap(), history[0]);
     assert_eq!(head, snapshot.head("shelf", "k1").unwrap().unwrap());
-    let one: i64 = read
+    let one: i64 = snapshot
         .connection()
         .query_row("SELECT COUNT(*) FROM heads", [], |r| r.get(0))
         .unwrap();
@@ -1860,7 +1864,7 @@ fn domain_read_answers_in_a_snapshot_and_inside_a_write() {
             let mut stale = head.clone();
             stale.revision = "r1".into();
             assert_eq!(read.head_row(&stale).unwrap_err().code, "store_failure");
-            let n: i64 = read
+            let n: i64 = w
                 .connection()
                 .query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))
                 .unwrap();
@@ -2547,4 +2551,461 @@ fn the_append_open_creates_the_fn_calls_index() {
     eprintln!(
         "fn_calls of {ROWS} rows: append with the index's creation {with_index:?}, deduplicated append {deduplicated:?}"
     );
+}
+
+/// Exercise `StoreBackend`, `DomainRead`, and `DomainWrite` generically over
+/// any backend `S: StoreBackend` (no SQLite types).
+fn exercise_store_backend<S: StoreBackend>(store: &mut S, backup_target: &Path) {
+    let alpha_sql_v1 = serde_json::to_vec(&json!({
+        "format": "ontology-schema/v1",
+        "domain": "alpha",
+        "version": 1,
+        "namespace": {"instance": "test", "account": "alpha"},
+        "scope_keys": ["team"],
+        "object_types": {
+            "shelf": {
+                "owner": "ontology",
+                "primary_key": {"from": "/native_key"},
+                "properties": {
+                    "label": {"type": "string", "required": true}
+                }
+            }
+        },
+        "functions": {
+            "echo": {
+                "description": "Answers its parameters.",
+                "parameters": {
+                    "word": {"type": "string", "required": true}
+                },
+                "program": "/bin/cat",
+                "answer_bytes": 4096,
+                "timeout_ms": 10000
+            },
+            "list_shelves": {
+                "kind": "sql",
+                "description": "Lists shelves in key order.",
+                "parameters": {
+                    "prefix": {"type": "string", "required": false}
+                },
+                "returns": {"array": {"struct": {"key": "string", "label": "string"}}},
+                "sql": "SELECT _key AS key, label FROM object_shelf WHERE (:prefix IS NULL OR substr(_key, 1, length(:prefix)) = :prefix) ORDER BY _key",
+                "answer_bytes": 4096
+            }
+        }
+    }))
+    .unwrap();
+    let alpha_sql_v2 = serde_json::to_vec(&json!({
+        "format": "ontology-schema/v1",
+        "domain": "alpha",
+        "version": 2,
+        "namespace": {"instance": "test", "account": "alpha"},
+        "scope_keys": ["team"],
+        "object_types": {
+            "shelf": {
+                "owner": "ontology",
+                "primary_key": {"from": "/native_key"},
+                "properties": {
+                    "label": {"type": "string", "required": true},
+                    "note": {"type": "string", "required": false}
+                }
+            }
+        },
+        "functions": {
+            "echo": {
+                "description": "Answers its parameters.",
+                "parameters": {
+                    "word": {"type": "string", "required": true}
+                },
+                "program": "/bin/cat",
+                "answer_bytes": 4096,
+                "timeout_ms": 10000
+            },
+            "list_shelves": {
+                "kind": "sql",
+                "description": "Lists shelves in key order.",
+                "parameters": {
+                    "prefix": {"type": "string", "required": false}
+                },
+                "returns": {"array": {"struct": {"key": "string", "label": "string"}}},
+                "sql": "SELECT _key AS key, label FROM object_shelf WHERE (:prefix IS NULL OR substr(_key, 1, length(:prefix)) = :prefix) ORDER BY _key",
+                "answer_bytes": 4096
+            }
+        }
+    }))
+    .unwrap();
+
+    let who_v1 = Install {
+        installed_at: 10,
+        source_repository: Some("example/alpha".into()),
+        source_commit: Some("commit-1".into()),
+        source_path: Some("alpha.json".into()),
+        ..Install::default()
+    };
+    let pin1 = store.install_schema(&alpha_sql_v1, &who_v1).unwrap();
+    assert_eq!(pin1.domain, "alpha");
+    assert_eq!(pin1.version, 1);
+    store
+        .install_schema(&fixture("beta.schema.json"), &install())
+        .unwrap();
+    assert_eq!(store.domains(), vec!["alpha", "beta"]);
+    assert!(store.immutable_domains().is_empty());
+    assert_eq!(store.schema_set().pin("alpha"), Some(&pin1));
+
+    // Plan and install v2 through StoreBackend::plan_schema + install_planned.
+    let plan = store.plan_schema(&alpha_sql_v2).unwrap();
+    assert!(!plan.breaking);
+    let who_v2 = Install {
+        installed_at: 20,
+        source_repository: Some("example/alpha".into()),
+        source_commit: Some("commit-2".into()),
+        source_path: Some("alpha.v2.json".into()),
+        plan_sha256: Some(plan.sha256()),
+        ..Install::default()
+    };
+    let planned = store.install_planned(&alpha_sql_v2, &who_v2, None).unwrap();
+    assert!(planned.changed);
+    assert_eq!(planned.pin.version, 2);
+
+    // Exercise DomainWrite + DomainRead inside a write transaction, including
+    // steps, renew, log_action (applied and refused), log_fn_call, snapshot_of,
+    // and SQL function execution seeing uncommitted writes.
+    let schema = store.schema_set().schema("alpha").unwrap().clone();
+    let fn_def = schema.functions.get("list_shelves").unwrap().clone();
+    store
+        .write("alpha", |w| {
+            assert_eq!(w.schema_set().pin("alpha"), Some(&planned.pin));
+            let s1 = w.append(&edit(
+                "shelf",
+                "a1",
+                label_obs("r1", Change::Initial, None, "alpha-1"),
+            ))?;
+            let s2 = w.append(&edit(
+                "shelf",
+                "a2",
+                label_obs("r1", Change::Initial, None, "alpha-2"),
+            ))?;
+            // Rolled-back step leaves no trace.
+            w.begin_step()?;
+            w.append(&edit(
+                "shelf",
+                "a_rolled_back",
+                label_obs("r1", Change::Initial, None, "gone"),
+            ))?;
+            assert!(w.head("shelf", "a_rolled_back")?.is_some());
+            w.end_step(false)?;
+            assert!(w.head("shelf", "a_rolled_back")?.is_none());
+
+            // Kept step persists inside transaction.
+            w.begin_step()?;
+            let s3 = w.append(&edit(
+                "shelf",
+                "a3",
+                label_obs("r1", Change::Initial, None, "alpha-3"),
+            ))?;
+            w.end_step(true)?;
+
+            // Retract a2 so live_keys vs scan_heads/object_view_page differ.
+            let s4 = w.append(&edit(
+                "shelf",
+                "a2",
+                obs("r2", Change::Retraction, Some("r1"), BTreeMap::new()),
+            ))?;
+
+            // Renew a1 in place.
+            w.renew("shelf", "a1", 15, 25)?;
+            let a1_head = w.head("shelf", "a1")?.unwrap();
+            let a1_row = w.head_row(&a1_head)?;
+            assert_eq!(a1_row.observed_at, 15);
+            assert_eq!(a1_row.fresh_until, 25);
+
+            // Log applied and refused actions.
+            let mut app1 = applied("act-gen-1");
+            app1.edits = vec![s1, s2];
+            let seq1 = w.log_action(&app1)?;
+            let mut app2 = applied("act-gen-2");
+            app2.edits = vec![s3, s4];
+            let seq2 = w.log_action(&app2)?;
+            let mut ref1 = ActionRow {
+                action_id: None,
+                outcome: "refused".into(),
+                code: Some("submission_criteria".into()),
+                request_id: Some("req-ref-1".into()),
+                basis: json!({"field": "/label"}),
+                ..applied("unused")
+            };
+            ref1.edits = Vec::new();
+            let _ref_seq1 = w.log_action(&ref1)?;
+            let mut ref2 = ActionRow {
+                action_id: None,
+                outcome: "refused".into(),
+                code: Some("not_granted".into()),
+                request_id: None,
+                ..applied("unused")
+            };
+            ref2.edits = Vec::new();
+            let _ref_seq2 = w.log_action(&ref2)?;
+
+            assert_eq!(w.action_count()?, 2);
+            assert_eq!(w.last_applied_seq()?, Some(seq2 as u64));
+            assert_eq!(w.find_action("act-gen-1")?.map(|r| r.seq), Some(seq1));
+
+            // Cross-domain snapshot_of inside DomainWrite.
+            let beta_snap = w.snapshot_of("beta")?;
+            assert!(beta_snap.head("note", "n1")?.is_none());
+            assert_eq!(w.snapshot_of("alpha").err().unwrap().code, "unknown_domain");
+
+            // Dynamic dispatch &dyn DomainRead inside write sees uncommitted state.
+            let dyn_read: &dyn DomainRead = w;
+            assert_eq!(dyn_read.live_keys("shelf", 10)?, vec!["a1", "a3"]);
+            assert_eq!(
+                dyn_read.types_read(&schema, &fn_def).unwrap(),
+                std::collections::BTreeSet::from(["shelf".to_string()])
+            );
+            let sel = dyn_read
+                .run_select(&schema, &fn_def, &BTreeMap::new(), 100)
+                .unwrap();
+            assert_eq!(sel.columns, vec!["key", "label"]);
+            assert_eq!(
+                sel.rows,
+                vec![
+                    vec![SqlCell::Text("a1".into()), SqlCell::Text("alpha-1".into())],
+                    vec![SqlCell::Text("a3".into()), SqlCell::Text("alpha-3".into())],
+                ]
+            );
+            Ok(())
+        })
+        .unwrap();
+
+    // Exercise StoreBackend::write_domain (log_fn_call through shared ref).
+    let fn_seq = store
+        .write_domain("alpha", |w| {
+            w.log_fn_call(&echo_call("gen", "b", json!({"word": "ok"})))
+        })
+        .unwrap();
+    assert_eq!(fn_seq, 1);
+
+    // Exercise StoreBackend::trial (rolls back appends).
+    let trial_seen = store
+        .trial("alpha", |w| {
+            w.append(&edit(
+                "shelf",
+                "a_trial",
+                label_obs("r1", Change::Initial, None, "ephemeral"),
+            ))?;
+            w.live_keys("shelf", 10)
+        })
+        .unwrap();
+    assert_eq!(trial_seen, vec!["a1", "a3", "a_trial"]);
+
+    // Exercise every DomainRead method on S::Snapshot and &dyn DomainRead.
+    let snap = store.snapshot("alpha").unwrap();
+    let read: &dyn DomainRead = &snap;
+    assert_eq!(
+        read.latest_install_provenance().unwrap(),
+        InstallProvenance {
+            source_repository: Some("example/alpha".into()),
+            source_commit: Some("commit-2".into()),
+            source_path: Some("alpha.v2.json".into()),
+        }
+    );
+    assert_eq!(
+        read.head_access("shelf", "a1").unwrap(),
+        Some(HeadAccess {
+            key: "a1".into(),
+            scope: scope(),
+            retracted: false,
+        })
+    );
+    assert_eq!(
+        read.head_access("shelf", "a2").unwrap(),
+        Some(HeadAccess {
+            key: "a2".into(),
+            scope: scope(),
+            retracted: true,
+        })
+    );
+    assert_eq!(read.head_access("shelf", "a_trial").unwrap(), None);
+
+    // scan_heads pagination (includes retracted).
+    let scan1 = read.scan_heads("shelf", None, 2).unwrap();
+    assert_eq!(
+        scan1
+            .iter()
+            .map(|h| (h.key.as_str(), h.retracted))
+            .collect::<Vec<_>>(),
+        vec![("a1", false), ("a2", true)]
+    );
+    let scan2 = read.scan_heads("shelf", Some("a2"), 2).unwrap();
+    assert_eq!(
+        scan2
+            .iter()
+            .map(|h| (h.key.as_str(), h.retracted))
+            .collect::<Vec<_>>(),
+        vec![("a3", false)]
+    );
+
+    // live_keys respects limit and skips retracted.
+    assert_eq!(read.live_keys("shelf", 1).unwrap(), vec!["a1"]);
+    assert_eq!(read.live_keys("shelf", 10).unwrap(), vec!["a1", "a3"]);
+
+    // object_view_page pagination (non-retracted only) and invalid type refusal.
+    let page1 = read.object_view_page("shelf", None, 1).unwrap();
+    assert_eq!(page1.len(), 1);
+    assert_eq!(page1[0].key, "a1");
+    assert_eq!(page1[0].fresh_until, 25);
+    assert_eq!(page1[0].schema, planned.pin);
+    let page2 = read.object_view_page("shelf", Some("a1"), 10).unwrap();
+    assert_eq!(page2.len(), 1);
+    assert_eq!(page2[0].key, "a3");
+    assert_eq!(
+        read.object_view_page("Bad-Name", None, 10)
+            .unwrap_err()
+            .code,
+        "store_failure"
+    );
+
+    // history_page descending pagination.
+    let hp1 = read.history_page(None, 2).unwrap();
+    assert_eq!(hp1.len(), 2);
+    assert!(hp1[0].sequence > hp1[1].sequence);
+    let hp2 = read.history_page(Some(hp1[1].sequence), 10).unwrap();
+    assert_eq!(hp2.len(), 2);
+    assert!(hp2[0].sequence < hp1[1].sequence);
+    assert!(hp2[0].sequence > hp2[1].sequence);
+
+    // action_log_page filtering by seq bound, action_id, and object.
+    let all_applied = read
+        .action_log_page(&ActionLogQuery::default(), 10)
+        .unwrap();
+    assert_eq!(
+        all_applied
+            .iter()
+            .map(|r| r.action_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["act-gen-2", "act-gen-1"]
+    );
+    let by_id = read
+        .action_log_page(
+            &ActionLogQuery {
+                action_id: Some("act-gen-1".into()),
+                ..ActionLogQuery::default()
+            },
+            10,
+        )
+        .unwrap();
+    assert_eq!(by_id.len(), 1);
+    assert_eq!(by_id[0].action_id, "act-gen-1");
+    let by_obj = read
+        .action_log_page(
+            &ActionLogQuery {
+                object: Some(("shelf".into(), "a3".into())),
+                ..ActionLogQuery::default()
+            },
+            10,
+        )
+        .unwrap();
+    assert_eq!(by_obj.len(), 1);
+    assert_eq!(by_obj[0].action_id, "act-gen-2");
+    let before_excl = read
+        .action_log_page(
+            &ActionLogQuery {
+                before_seq: Some(all_applied[0].seq),
+                inclusive: false,
+                ..ActionLogQuery::default()
+            },
+            10,
+        )
+        .unwrap();
+    assert_eq!(before_excl.len(), 1);
+    assert_eq!(before_excl[0].action_id, "act-gen-1");
+    let before_incl = read
+        .action_log_page(
+            &ActionLogQuery {
+                before_seq: Some(all_applied[0].seq),
+                inclusive: true,
+                ..ActionLogQuery::default()
+            },
+            10,
+        )
+        .unwrap();
+    assert_eq!(before_incl.len(), 2);
+
+    // refused_actions_page filtering by require_request_id and seq bound.
+    let all_refused = read
+        .refused_actions_page(&RefusedActionsQuery::default(), 10)
+        .unwrap();
+    assert_eq!(all_refused.len(), 2);
+    assert!(all_refused[0].seq > all_refused[1].seq);
+    let with_req_id = read
+        .refused_actions_page(
+            &RefusedActionsQuery {
+                require_request_id: true,
+                ..RefusedActionsQuery::default()
+            },
+            10,
+        )
+        .unwrap();
+    assert_eq!(with_req_id.len(), 1);
+    assert_eq!(with_req_id[0].request_id.as_deref(), Some("req-ref-1"));
+    let ref_before = read
+        .refused_actions_page(
+            &RefusedActionsQuery {
+                before_seq: Some(all_refused[0].seq),
+                inclusive: false,
+                require_request_id: false,
+            },
+            10,
+        )
+        .unwrap();
+    assert_eq!(ref_before.len(), 1);
+    assert_eq!(ref_before[0].seq, all_refused[1].seq);
+
+    // types_read and run_select with bound parameter on Snapshot.
+    assert_eq!(
+        read.types_read(&schema, &fn_def).unwrap(),
+        std::collections::BTreeSet::from(["shelf".to_string()])
+    );
+    let filtered_sel = read
+        .run_select(
+            &schema,
+            &fn_def,
+            &BTreeMap::from([("prefix".to_string(), json!("a3"))]),
+            100,
+        )
+        .unwrap();
+    assert_eq!(
+        filtered_sel.rows,
+        vec![vec![
+            SqlCell::Text("a3".into()),
+            SqlCell::Text("alpha-3".into()),
+        ]]
+    );
+
+    // action_count, find_action, last_applied_seq via DomainRead.
+    assert_eq!(read.action_count().unwrap(), 2);
+    assert_eq!(
+        read.find_action("act-gen-2").unwrap().map(|r| r.action_id),
+        Some("act-gen-2".into())
+    );
+    assert_eq!(
+        read.last_applied_seq().unwrap(),
+        Some(all_applied[0].seq as u64)
+    );
+    drop(snap);
+
+    // StoreBackend::backup_to creates a copy at backup_target.
+    store.backup_to("alpha", backup_target).unwrap();
+    assert!(backup_target.is_file());
+}
+
+#[test]
+fn store_backend_and_domain_traits_work_generically() {
+    // spec: specs/ont/store-sql.md#R28
+    // spec: specs/ont/store-sql.md#R42
+    let t = Temp::new();
+    let mut store = Store::open(&t.0).unwrap();
+    let backup = t.0.join("alpha.backup.sqlite");
+    exercise_store_backend(&mut store, &backup);
+    let pin = store.schema_set().pin("alpha").unwrap().clone();
+    ont_sql::verify_copy(&backup, &pin).unwrap();
 }
