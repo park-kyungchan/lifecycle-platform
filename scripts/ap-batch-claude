@@ -439,9 +439,10 @@ def read_credit_pool_row(pool: str) -> tuple[dict[str, Any] | None, str | None]:
     return {k: v.get("value") for k, v in fields.items() if isinstance(v, dict) and v.get("kind") == "value"}, None
 
 
-def read_grant_row(now: dt.datetime) -> tuple[float, dt.datetime]:
-    """(USD left, read time) of the Claude API credit pool row, else the refusal grant_unknown or
-    grant_expired (exit 2). The detail is a reason code only: no value of the row is printed."""
+def read_grant_row(now: dt.datetime) -> tuple[float, dt.datetime, Any]:
+    """(USD left, read time, the row's budget_floor_usd_micros as stored) of the Claude API credit pool row,
+    else the refusal grant_unknown or grant_expired (exit 2). The detail is a reason code only: no value of
+    the row is printed."""
     row, err = read_credit_pool_row(GRANT_POOL)
     if row is None:
         fail("grant_unknown", err or "absent")
@@ -471,7 +472,24 @@ def read_grant_row(now: dt.datetime) -> tuple[float, dt.datetime]:
             fail("grant_unknown", "expires_at")
         if exp_dt <= now:
             fail("grant_expired", "expires_at")
-    return left, updated_dt
+    return left, updated_dt, row.get("budget_floor_usd_micros")
+
+
+def grant_floor_micros(raw: Any) -> int | None:
+    """The pool's floor in USD micros, None when absent or null; the refusal floor_invalid (exit 2) naming
+    the pool when the value is negative or not an integer (rules: R13)."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        fail("floor_invalid", {"pool": GRANT_POOL})
+    return raw
+
+
+def check_grant_floor(after: float, floor: int | None) -> None:
+    """The refusal budget_floor (exit 2) when the USD left after this job is under the pool's floor; the
+    detail names the pool and its floor only (rules: R13)."""
+    if floor is not None and after * 1_000_000 < floor:
+        fail("budget_floor", {"floors": [{"pool": GRANT_POOL, "floor_usd": round(floor / 1_000_000, 6)}]})
 
 
 def _started_since(row: dict[str, Any], since: dt.datetime) -> bool:
@@ -614,6 +632,17 @@ def cmd_describe(_args: argparse.Namespace) -> None:
     api = load_api_policy()
     standard, soak, day_cap = stop_limits(api)
     jobs = api.get("jobs", {})
+    # The pool's floor by one local `ont get` (rules: R13): null when the row is not read or holds none.
+    row, _ = read_credit_pool_row(GRANT_POOL)
+    floor_raw = row.get("budget_floor_usd_micros") if row is not None else None
+    floor_valid = floor_raw is None or (
+        not isinstance(floor_raw, bool) and isinstance(floor_raw, int) and floor_raw >= 0
+    )
+    floor_out: dict[str, Any] = {
+        "floor_usd": round(floor_raw / 1_000_000, 6) if floor_valid and floor_raw is not None else None
+    }
+    if not floor_valid:
+        floor_out["floor_invalid"] = GRANT_POOL
     emit(
         {
             "runner": "ap-batch-claude",
@@ -624,6 +653,7 @@ def cmd_describe(_args: argparse.Namespace) -> None:
             "day_cap_usd": day_cap,
             "ledger": {"path": str(ledger_path())},
             "auth": "key-file",
+            **floor_out,
         }
     )
 
@@ -743,8 +773,11 @@ def cmd_submit(args: argparse.Namespace) -> None:
         )
 
     # The Claude API credit grant (rules: R12): offline, before any key read or network call, also in a dry run.
-    grant_left, grant_read_at = read_grant_row(now)
+    grant_left, grant_read_at, grant_floor_raw = read_grant_row(now)
     left_after = grant_left_after(grant_left, grant_read_at, ledger_rows, worst_case_usd)
+    # The pool's floor (rules: R13), after the grant checks and before the dry-run answer or any key read.
+    grant_floor = grant_floor_micros(grant_floor_raw)
+    check_grant_floor(left_after, grant_floor)
 
     req_sha256 = hashlib.sha256(raw_bytes).hexdigest()
     started_at = now.strftime(TIME_FORMAT)
@@ -768,7 +801,7 @@ def cmd_submit(args: argparse.Namespace) -> None:
     # Recheck and reserve in one lock, before the key read and the POST.
     reservation_id = "rsv-" + secrets.token_hex(8)
     with locked_ledger(ledger_path()) as ledger:
-        grant_left_after(grant_left, grant_read_at, ledger.rows(), worst_case_usd)
+        check_grant_floor(grant_left_after(grant_left, grant_read_at, ledger.rows(), worst_case_usd), grant_floor)
         ledger.append(
             {
                 "reservation_id": reservation_id,

@@ -16,7 +16,8 @@ the billing account; remaining = original - used, never below 0. When the export
 time the export covers is written as anchor.remaining - the credit's use from anchor.at on (notes say "anchor");
 any other pool the export does not cover, or an export of another or more than one currency, is left as it is and
 named in `skipped`. A written pool keeps its provider, kind,
-priority and expiry; its notes name the source and the export's last time.
+priority, expiry and floor (budget_floor_usd_micros, which a Lead sets; specs/ap/batch-runners.md R13); its notes
+name the source and the export's last time.
 
 Writes: one `ont action apply` of `upsert_credit_pool` a pool, claiming the role `watch` in the request
 (specs/ap/roles.md R6: a program outside ap sends its fixed role and drops ONT_ROLE). The request id is the pool and
@@ -70,6 +71,15 @@ def covers(first_use, start):
     return bool(first_use) and first_use[:19] <= start[:19]
 
 
+def keep_floor(item, row):
+    """The item with the stored floor of the row passed through (specs/ap/batch-runners.md R13): an upsert carries
+    the floor a Lead set, so a pass of the feed never drops it."""
+    floor = (row or {}).get("budget_floor_usd_micros")
+    if isinstance(floor, int) and not isinstance(floor, bool):
+        item["budget_floor_usd_micros"] = floor
+    return item
+
+
 def compute(pools, rows, credits, coverage, since=None):
     """Pure: (items to write, skipped). pools: {key: {credit_id, start}}; rows: {key: store fields or None};
     credits: [{"id", "amount"}] summed per credit id (amounts negative); coverage: {first_use, through, currency,
@@ -104,7 +114,7 @@ def compute(pools, rows, credits, coverage, since=None):
                 "provider": row["provider"], "pool_kind": row["pool_kind"], "priority": row["priority"], "notes": notes[:600]}
         if row.get("expires_at"):
             item["expires_at"] = row["expires_at"]
-        out.append(item)
+        out.append(keep_floor(item, row))
     return out, skipped
 
 
@@ -199,7 +209,7 @@ def claude_item(ledger_rows, grant, row, now, path=None):
     base = dict(CLAUDE_NEW)
     if row:
         base.update({k: row[k] for k in CLAUDE_NEW if row.get(k) is not None})
-    item = {"pool": CLAUDE_POOL, **base}
+    item = keep_floor({"pool": CLAUDE_POOL, **base}, row)
     if row and row.get("expires_at"):
         item["expires_at"] = row["expires_at"]
     stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ") if now else None
@@ -235,7 +245,8 @@ def claude_item(ledger_rows, grant, row, now, path=None):
 
 def request_of(item):
     """The upsert_credit_pool request of an item; its id is the pool and a digest of its parameters."""
-    params = {k: item[k] for k in ("provider", "pool_kind", "remaining_pct", "remaining_units", "priority", "notes") if k in item}
+    params = {k: item[k] for k in ("provider", "pool_kind", "remaining_pct", "remaining_units", "priority", "notes",
+                                   "budget_floor_usd_micros") if k in item}
     if item.get("expires_at"):
         params["expires_at"] = item["expires_at"]
     params["credit_pool"] = {"object_type": "credit_pool", "namespace": NAMESPACE, "native_key": item["pool"]}
