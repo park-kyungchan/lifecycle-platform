@@ -387,7 +387,7 @@ impl F {
     fn mode(&self, account: &str, mode: &str) {
         std::fs::write(self.t.join(format!("bin/mode-{account}")), mode).unwrap();
     }
-    /// A file of the reviewer's directory: `verdict`, `digest`, `digest-once`, `none` or `touch`.
+    /// A file of the reviewer's directory: `verdict`, `digest`, `digest-once`, `none`, `body` or `touch`.
     fn answer(&self, name: &str, text: Option<&str>) {
         let path = self.t.join("bin").join(name);
         match text {
@@ -5609,4 +5609,248 @@ fn pc_earlier_report_size_and_cut_finish_and_agy_page_look() {
     assert_eq!(rec["attempts"][0]["account"], "pc-stage");
     // As on the PC for Claude, the run is a verifier's (`ont_role`).
     assert_eq!(f_last_run_role(&af), "verifier");
+}
+
+// ---- A plan look after a repair look converges (R14, R24) --------------------------------------
+
+const PLAN_REPAIR: &str = include_str!("../src/unit/frames/plan-repair.md");
+
+/// A plan look of `widgets` from the request `r` whose reviewer answers `verdict` and, after the digest, `body`.
+fn plan_look(f: &mut F, with: Option<(&str, Value)>, verdict: &str, body: &str) -> Value {
+    let r = match with {
+        Some((member, value)) => plan_req(f, member, value),
+        None => f.req("intent", "widgets"),
+    };
+    f.answer("verdict", Some(verdict));
+    f.answer("body", Some(body));
+    let (v, status) = f.ok(&r);
+    f.answer("verdict", None);
+    f.answer("body", None);
+    f.tick(5);
+    assert_eq!(status, 0, "{v}");
+    v
+}
+fn plan_req(f: &F, member: &str, value: Value) -> Value {
+    let mut r = f.req("intent", "widgets");
+    r[member] = value;
+    r
+}
+fn marks_applied(f: &F) -> usize {
+    f.actions()
+        .iter()
+        .filter(|a| a.starts_with("mark_"))
+        .count()
+}
+
+// spec: specs/ap/unit-review.md#R14
+// spec: specs/ap/unit-review.md#R24
+#[test]
+fn plan_repair_look_new_blocking_point_on_unchanged_text_closes_accept() {
+    let mut f = F::new();
+    plan_fixture(&mut f);
+    // A first plan look keeps the verdict of its first line, whatever its lines.
+    let first = plan_look(
+        &mut f,
+        None,
+        "repair",
+        "blocking dependency: unit b uses a later unit\nnote: invented\n",
+    );
+    assert_eq!(first["verdict"], "repair", "{first}");
+    assert!(first.get("verdict_read").is_none(), "{first}");
+    assert!(!prompt_of(&f, &first).contains(PLAN_REPAIR));
+    // The look resumed after it judges the earlier point closed and raises new points on the unchanged
+    // plan: they are notes, so it closes `accept` and the plan is marked.
+    let body = "earlier dependency: closed\nearlier note: open: still invented\n\
+        blocking conflict: a new point on unchanged text\n- blocking dependency: another new point\n";
+    let second = plan_look(
+        &mut f,
+        Some(("resume", first["review"].clone())),
+        "repair",
+        body,
+    );
+    assert_eq!(
+        (&second["verdict"], &second["verdict_read"]),
+        (
+            &json!("accept"),
+            &json!({"stated": "repair", "read": "accept"})
+        ),
+        "{second}"
+    );
+    assert_eq!(second["session"], first["session"]);
+    assert_eq!(second["marks"], json!({"applied": 5, "failed": []}));
+    let key = second["review"].as_str().unwrap();
+    assert_eq!(f.get("review", key)["verdict"], "accept");
+    let close = f.bodies("apply", "close_unit_review").pop().unwrap();
+    assert_eq!(close["parameters"]["verdict"], "accept");
+    // Its frame replaces `repair-look.md` and names the earlier repair look.
+    let prompt = prompt_of(&f, &second);
+    let frame = format!(
+        "{PLAN_REVIEWER}\n{PLAN_REPAIR}\nThe earlier repair look: review `{}`.\n\nDigest: ",
+        first["review"].as_str().unwrap()
+    );
+    assert!(prompt.contains(&frame), "{prompt}");
+    assert!(!prompt.contains(REPAIR_LOOK));
+    // After that accept a look is no longer after a repair look: its first line holds.
+    let me = ["--intent", "widgets", "--session", "lead-1"];
+    f.answer("verdict", Some("repair"));
+    f.answer("body", Some("blocking dependency: invented\n"));
+    let third = keyed_ok(&mut f, &me);
+    f.answer("verdict", None);
+    f.answer("body", None);
+    f.tick(5);
+    assert_eq!(third["verdict"], "repair", "{third}");
+    assert!(third.get("verdict_read").is_none() && third.get("marks").is_none());
+    let prompt = prompt_of(&f, &third);
+    assert!(prompt.contains(REPAIR_LOOK) && !prompt.contains(PLAN_REPAIR));
+    // The key form after that repair: the session looked three times, so a new one with the earlier reports;
+    // it converges too, and a first line that agrees gives no `verdict_read`.
+    f.answer(
+        "body",
+        Some("earlier dependency: closed\nnote: a new point\n"),
+    );
+    let fourth = keyed_ok(&mut f, &me);
+    f.answer("body", None);
+    assert_ne!(fourth["session"], first["session"]);
+    assert_eq!(fourth["verdict"], "accept", "{fourth}");
+    assert!(fourth.get("verdict_read").is_none(), "{fourth}");
+    assert_eq!(fourth["marks"], json!({"applied": 5, "failed": []}));
+    let prompt = prompt_of(&f, &fourth);
+    let frame = format!(
+        "{PLAN_REVIEWER}\n{PLAN_REPAIR}\nThe earlier repair look: review `{}`.\n\n## Earlier reports",
+        third["review"].as_str().unwrap()
+    );
+    assert!(prompt.contains(&frame), "{prompt}");
+    // A request form after a repair look without `resume` or `earlier` gives the reviewer no earlier report:
+    // not a plan repair look, its first line holds.
+    let fifth = plan_look(&mut f, None, "repair", "note: x\n");
+    let sixth = plan_look(&mut f, None, "repair", "note: x\n");
+    assert_eq!(
+        (&fifth["verdict"], &sixth["verdict"]),
+        (&json!("repair"), &json!("repair"))
+    );
+    assert!(!prompt_of(&f, &sixth).contains(PLAN_REPAIR));
+    // A page repair look keeps the verdict of its first line.
+    let mut g = F::new();
+    let page = first_look(&mut g, "repair");
+    g.tick(5);
+    g.amend("u1");
+    g.tick(5);
+    g.answer("verdict", Some("repair"));
+    g.answer("body", Some("earlier check: closed\nnote: invented\n"));
+    let (v, _) = g.ok(&resume(&g, &page["review"]));
+    assert_eq!(v["verdict"], "repair", "{v}");
+    assert!(v.get("verdict_read").is_none());
+    let prompt = prompt_of(&g, &v);
+    assert!(prompt.contains(REPAIR_LOOK) && !prompt.contains(PLAN_REPAIR));
+}
+
+// spec: specs/ap/unit-review.md#R14
+#[test]
+fn plan_repair_look_earlier_point_open_closes_repair() {
+    let mut f = F::new();
+    plan_fixture(&mut f);
+    let first = plan_look(
+        &mut f,
+        None,
+        "repair",
+        "blocking unreached_criterion: c2 has no unit\nblocking conflict: c and d\n",
+    );
+    let before = marks_applied(&f);
+    // A fresh session with the earlier report: an earlier point open keeps it `repair`, whatever its first line;
+    // an open line in a list is read the same.
+    let body =
+        "earlier conflict: closed\n- earlier unreached_criterion: open: c2 still has no unit\n";
+    let earlier = Some(("earlier", json!([first["review"]])));
+    let second = plan_look(&mut f, earlier, "accept", body);
+    assert_ne!(second["session"], first["session"]);
+    assert_eq!(
+        (&second["verdict"], &second["verdict_read"]),
+        (
+            &json!("repair"),
+            &json!({"stated": "accept", "read": "repair"})
+        ),
+        "{second}"
+    );
+    assert!(second.get("marks").is_none());
+    assert_eq!(marks_applied(&f), before);
+    assert_eq!(
+        f.get("review", second["review"].as_str().unwrap())["verdict"],
+        "repair"
+    );
+    // Each kind of the plan frame, resumed.
+    for kind in ["dependency", "conflict", "unguarded_effect"] {
+        let mut g = F::new();
+        plan_fixture(&mut g);
+        let first = plan_look(&mut g, None, "repair", "note: x\n");
+        let v = plan_look(
+            &mut g,
+            Some(("resume", first["review"].clone())),
+            "accept",
+            &format!("2. earlier {kind}: open: x\n"),
+        );
+        assert_eq!(v["verdict"], "repair", "{kind}: {v}");
+    }
+    // A look cut after its stage is finished by the same rule: its prompt held the frame.
+    f.answer("body", Some("earlier conflict: open: c and d\n"));
+    f.die_after = Some("close_run");
+    let e = f.refusal(&plan_req(&f, "earlier", json!([second["review"]])));
+    assert_eq!(e.after, Some("start"));
+    (f.dead, f.die_after) = (false, None);
+    f.answer("body", None);
+    let running = f
+        .reviews_of("intent", "widgets")
+        .into_iter()
+        .find(|(_, r)| r["status"] == "running")
+        .unwrap()
+        .0;
+    let (v, status) = f.ok(&plan_req(&f, "finish", json!(running)));
+    assert_eq!(
+        (status, &v["verdict"], &v["verdict_read"]),
+        (
+            0,
+            &json!("repair"),
+            &json!({"stated": "accept", "read": "repair"})
+        ),
+        "{v}"
+    );
+    assert!(v.get("marks").is_none());
+}
+
+// spec: specs/ap/unit-review.md#R14
+// spec: specs/ap/unit-review.md#R24
+#[test]
+fn plan_repair_look_always_blocking_kind_closes_repair() {
+    assert!(
+        PLAN_REPAIR.contains("`earlier <kind>: closed`")
+            && PLAN_REPAIR.contains("`earlier <kind>: open`")
+    );
+    for kind in ["credential", "private_data", "irreversible", "criteria"] {
+        assert!(
+            PLAN_REPAIR.contains(&format!("`blocking {kind}:`")),
+            "{kind}"
+        );
+    }
+    assert!(PLAN_REPAIR.contains("`note:`"));
+    for (kind, verdict) in [
+        ("credential", "accept"),
+        ("private_data", "accept"),
+        ("irreversible", "repair"),
+        ("criteria", "accept"),
+    ] {
+        let mut f = F::new();
+        plan_fixture(&mut f);
+        let first = plan_look(&mut f, None, "repair", "blocking dependency: invented\n");
+        let body =
+            format!("earlier dependency: closed\nblocking {kind}: a new point on unchanged text\n");
+        let v = plan_look(
+            &mut f,
+            Some(("resume", first["review"].clone())),
+            verdict,
+            &body,
+        );
+        assert_eq!(v["verdict"], "repair", "{kind}: {v}");
+        let read = (verdict != "repair").then(|| json!({"stated": verdict, "read": "repair"}));
+        assert_eq!(v.get("verdict_read"), read.as_ref(), "{kind}: {v}");
+        assert!(v.get("marks").is_none(), "{kind}");
+    }
 }

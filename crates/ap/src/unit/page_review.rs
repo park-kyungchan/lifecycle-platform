@@ -19,6 +19,17 @@ use std::{
 
 const PLAN_REVIEWER: &str = include_str!("frames/plan-reviewer.md");
 const REPAIR_LOOK: &str = include_str!("frames/repair-look.md");
+/// The frame of a plan look after a repair look, which replaces `repair-look.md` for it (R14, R24).
+const PLAN_REPAIR: &str = include_str!("frames/plan-repair.md");
+/// The kinds of `plan-reviewer.md`: an earlier one of them reported open keeps a plan repair look `repair`.
+const PLAN_KINDS: [&str; 4] = [
+    "unreached_criterion",
+    "dependency",
+    "conflict",
+    "unguarded_effect",
+];
+/// The kinds a new finding of a plan repair look is blocking with (R24).
+const ALWAYS_BLOCKING: [&str; 4] = ["credential", "private_data", "irreversible", "criteria"];
 const EARLIER: &str =
     "## Earlier reports (claims of earlier reviewers; check them, do not trust them)";
 const CYCLE: &str = "These units depend on each other in a cycle:";
@@ -112,6 +123,8 @@ impl Look<'_> {
 /// How a review closes (R14, R19).
 struct Ending {
     verdict: &'static str,
+    /// The verdict of the report's first line, when the close read another one (R14).
+    stated: Option<&'static str>,
     cause: Option<String>,
     report: Option<String>,
     sha: Option<String>,
@@ -978,6 +991,13 @@ fn look_at(
         }
         History::Request => (new.resume, new.earlier),
     };
+    // A plan repair look: the newest repair look since the newest accepting one is the look resumed or one
+    // of the earlier reports (R14).
+    let converge_on = newest_repair(&list)
+        .filter(|_| !look.page)
+        .filter(|k| resume == Some(*k) || earlier_keys.contains(k))
+        .map(str::to_owned);
+    let converge = converge_on.is_some();
     let mut resumed = None;
     let mut resumed_rec = None;
     if let Some(k) = resume {
@@ -1112,6 +1132,14 @@ fn look_at(
     }
     if let Some((_, _, wd)) = &resumed {
         remove_tree(wd);
+    }
+    // A plan look after a repair look, given that look by `resume` or `earlier`, converges on its blocking
+    // findings (R14, R24): its frame replaces `repair-look.md`.
+    if let Some(repaired) = converge_on {
+        text.push_str(&format!(
+            "\n{PLAN_REPAIR}\nThe earlier repair look: review `{repaired}`.\n"
+        ));
+    } else if resumed.is_some() {
         text.push('\n');
         text.push_str(REPAIR_LOOK);
     }
@@ -1304,7 +1332,7 @@ fn look_at(
         Err(_) => None,
     };
     remove_tree(&wd);
-    let mut ending = judge(rec.as_ref(), &out, &head, look.actor.session);
+    let mut ending = judge(rec.as_ref(), &out, &head, look.actor.session, converge);
     close(s, look, &review, &mut ending, "close", trace)?;
     let mut a = answer(
         s,
@@ -1388,7 +1416,7 @@ fn started_refusal(s: &mut impl System, look: &Look, head: &str, mut f: Failure)
 }
 /// How the stage's report closes the review (R14): only a report the stage wrote, of the form, naming
 /// `head`, closes `accept` or `repair`.
-fn judge(rec: Option<&Value>, out: &str, head: &str, caller: &str) -> Ending {
+fn judge(rec: Option<&Value>, out: &str, head: &str, caller: &str, converge: bool) -> Ending {
     let session = rec
         .and_then(|r| r["session"].as_str())
         .filter(|t| !t.is_empty() && t.len() <= 200);
@@ -1402,6 +1430,7 @@ fn judge(rec: Option<&Value>, out: &str, head: &str, caller: &str) -> Ending {
     let account = account.filter(|a| a.len() <= 40);
     let abandoned = |cause: &str| Ending {
         verdict: "abandoned",
+        stated: None,
         cause: Some(cause.to_owned()),
         report: None,
         sha: None,
@@ -1435,14 +1464,57 @@ fn judge(rec: Option<&Value>, out: &str, head: &str, caller: &str) -> Ending {
     if runs.next() != Some(head) || runs.next().is_some() {
         return abandoned("report_form");
     }
+    // A plan repair look closes by its lines, not by its first line (R14).
+    let read = match converge {
+        true if text.split('\n').any(holds_repair) => "repair",
+        true => "accept",
+        false => verdict,
+    };
     Ending {
-        verdict,
+        verdict: read,
+        stated: (read != verdict).then_some(verdict),
         cause: None,
         report: Some(out.to_owned()),
         sha,
         session,
         account,
     }
+}
+/// A line of a plan repair look's report that keeps it `repair` (R14): `earlier <kind>: open` of a plan kind,
+/// or `blocking <kind>:` of an always-blocking kind, after the list marks `evals/readout.py` skips.
+fn holds_repair(line: &str) -> bool {
+    let mut l = line.trim_end_matches('\r');
+    loop {
+        let t = l.trim_start_matches([' ', '\t', '-', '*']);
+        let d = t.trim_start_matches(|c: char| c.is_ascii_digit());
+        let t = match d.strip_prefix('.') {
+            Some(rest) if d.len() < t.len() => rest,
+            _ => t,
+        };
+        if t.len() == l.len() {
+            break;
+        }
+        l = t;
+    }
+    PLAN_KINDS
+        .iter()
+        .any(|k| l.starts_with(&format!("earlier {k}: open")))
+        || (ALWAYS_BLOCKING.iter()).any(|k| l.starts_with(&format!("blocking {k}:")))
+}
+/// The newest closed plan look with the verdict `repair` since the newest closed accepting one (or since the
+/// first look): the earlier repair look of a plan repair look (R14).
+fn newest_repair(list: &[Found]) -> Option<&str> {
+    let closed_at = |v: &Value| v["closed_at"].as_str().unwrap_or_default().to_owned();
+    let closed = |v: &Value| v["status"] == "closed";
+    let accepted = (list.iter())
+        .filter(|(_, v)| closed(v) && v["verdict"] == "accept")
+        .map(|(_, v)| closed_at(v))
+        .max();
+    (list.iter())
+        .filter(|(_, v)| closed(v) && v["verdict"] == "repair")
+        .filter(|(_, v)| accepted.as_ref().is_none_or(|a| closed_at(v) > *a))
+        .max_by_key(|(_, v)| closed_at(v))
+        .map(|(k, _)| k.as_str())
 }
 /// `close_unit_review` with request id `<request_id>-<suffix>`; a session the store refuses as a
 /// writer closes `abandoned` with the caller's session (R14, R19).
@@ -1520,6 +1592,13 @@ fn answer(
         "reviews": listing(&list)});
     if let Some(cause) = &e.cause {
         a["cause"] = json!(cause);
+    }
+    // The verdict the close read for a plan repair look, when its first line said another (R14).
+    if let Some(stated) = e
+        .stated
+        .filter(|t| e.verdict != "abandoned" && *t != e.verdict)
+    {
+        a["verdict_read"] = json!({"stated": stated, "read": e.verdict});
     }
     if let Some(host) = rec.and_then(|r| r.get("host")).filter(|v| !v.is_null()) {
         a["host"] = host.clone();
@@ -1633,9 +1712,9 @@ fn ended(
     remove_tree(&look.scratch(key));
     let head = v["head"].as_str().unwrap_or_default();
     let mut ending = match which {
-        "finish" => judge(rec, &out, head, look.actor.session),
+        "finish" => judge(rec, &out, head, look.actor.session, plan_repair(look, &v)),
         _ => {
-            let mut e = judge(None, &out, head, look.actor.session);
+            let mut e = judge(None, &out, head, look.actor.session, false);
             let session = rec
                 .and_then(|r| r["session"].as_str())
                 .filter(|t| !t.is_empty() && t.len() <= 200);
@@ -1660,6 +1739,13 @@ fn ended(
     )?;
     (a["run_closed"], a["unit_not_stopped"]) = (run_closed, not_stopped);
     Ok((a, status))
+}
+/// Whether the review `v` of a plan was a plan repair look: its prompt, as its digest was recorded, holds the
+/// frame `plan-repair.md` (R14, R19).
+fn plan_repair(look: &Look, v: &Value) -> bool {
+    let prompt = v["prompt"].as_str().and_then(|p| std::fs::read(p).ok());
+    let recorded = prompt.filter(|b| v["prompt_sha256"].as_str() == Some(digest(b).as_str()));
+    !look.page && recorded.is_some_and(|b| String::from_utf8_lossy(&b).contains(PLAN_REPAIR))
 }
 /// `close_run` of the stage's own run, with the stage's own request id, when the store's run names this
 /// record (R17): its outcome, the code of its refusal or failure, or null when it was not applied.
