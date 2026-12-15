@@ -1309,6 +1309,144 @@ class TestVertexBatchRunner(unittest.TestCase):
         self.assertIsNone(last_row["usd_micros"])
         self.assertEqual(last_row["tokens"]["output"], 400)
 
+    # spec: specs/ap/batch-runners.md#R6
+    def test_vertex_collect_wait_refreshes_token_each_poll(self) -> None:
+        vx = load_vertex()
+        env = self.vertex_env()
+        saved_env = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        self.addCleanup(
+            lambda: [
+                os.environ.__setitem__(k, v) if v is not None else os.environ.pop(k, None)
+                for k, v in saved_env.items()
+            ]
+        )
+
+        job_name = "projects/p/locations/global/batchPredictionJobs/job-wait"
+        self.ledger.parent.mkdir(parents=True, exist_ok=True)
+        self.ledger.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "event": "reserve",
+                            "at": "2026-12-13T10:30:00Z",
+                            "rid": "r-wait",
+                            "model": "gemini-3-flash-preview",
+                            "location": "global",
+                            "requests": 1,
+                            "usd_micros": 10000,
+                            "priced": True,
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "event": "submitted",
+                            "at": "2026-12-13T10:30:05Z",
+                            "rid": "r-wait",
+                            "job": job_name,
+                            "model": "gemini-3-flash-preview",
+                            "location": "global",
+                            "requests": 1,
+                            "usd_micros": 10000,
+                            "priced": True,
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        pred_jsonl = (
+            json.dumps(
+                {
+                    "response": {
+                        "usageMetadata": {
+                            "promptTokenCount": 100,
+                            "cachedContentTokenCount": 0,
+                            "candidatesTokenCount": 50,
+                        }
+                    }
+                }
+            )
+            + "\n"
+        ).encode()
+
+        issued_tokens = iter(["tok-1", "tok-2"])
+        poll_calls = 0
+        http_calls: list[tuple[str, str]] = []
+
+        def fake_http(method, url, token, project, **kwargs):
+            nonlocal poll_calls
+            if "batchPredictionJobs/job-wait" in url:
+                poll_calls += 1
+                http_calls.append(("poll", token))
+                if poll_calls == 1:
+                    self.assertEqual(token, "tok-1")
+                    return 200, json.dumps({"name": job_name, "state": "JOB_STATE_RUNNING"}).encode()
+                if token != "tok-2":
+                    return 401, json.dumps(
+                        {
+                            "error": {
+                                "code": 401,
+                                "message": "Request had invalid authentication credentials.",
+                                "status": "UNAUTHENTICATED",
+                                "details": [{"reason": "ACCESS_TOKEN_TYPE_UNSUPPORTED"}],
+                            }
+                        }
+                    ).encode()
+                return 200, json.dumps(
+                    {
+                        "name": job_name,
+                        "model": "publishers/google/models/gemini-3-flash-preview",
+                        "state": "JOB_STATE_SUCCEEDED",
+                        "outputInfo": {"gcsOutputDirectory": "gs://bkt/outputs/r-wait/pred"},
+                    }
+                ).encode()
+            if "/storage/v1/b/bkt/o?prefix=" in url:
+                http_calls.append(("gcs_list", token))
+                if token != "tok-2":
+                    return 401, b'{"error": {"reason": "ACCESS_TOKEN_TYPE_UNSUPPORTED"}}'
+                return 200, json.dumps({"items": [{"name": "outputs/r-wait/pred/001.jsonl"}]}).encode()
+            if "001.jsonl" in url:
+                http_calls.append(("gcs_download", token))
+                if token != "tok-2":
+                    return 401, b'{"error": {"reason": "ACCESS_TOKEN_TYPE_UNSUPPORTED"}}'
+                return 200, pred_jsonl
+            raise AssertionError(f"unexpected {method} {url}")
+
+        vx.adc_token = lambda: next(issued_tokens)
+        vx.http_json = fake_http
+        out_file = self.base / "wait-preds.jsonl"
+
+        buf = io.StringIO()
+        args = vx.build_parser().parse_args(["collect", "--job", job_name, "--out", str(out_file), "--wait"])
+        with mock.patch.object(vx.time, "sleep") as sleep_mock:
+            with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as ctx:
+                args.func(args)
+
+        self.assertEqual(int(ctx.exception.code), 0, buf.getvalue())
+        out = json.loads(buf.getvalue())
+        self.assertEqual(out["status"], "ok")
+        self.assertEqual(out["files"], 1)
+        self.assertFalse(out["already_settled"])
+        self.assertEqual(out_file.read_bytes(), pred_jsonl)
+        sleep_mock.assert_called_once_with(20)
+        self.assertEqual(
+            http_calls,
+            [
+                ("poll", "tok-1"),
+                ("poll", "tok-2"),
+                ("gcs_list", "tok-2"),
+                ("gcs_download", "tok-2"),
+            ],
+        )
+        rows = [json.loads(line) for line in self.ledger.read_text(encoding="utf-8").splitlines()]
+        settle_rows = [r for r in rows if r["event"] == "settle"]
+        self.assertEqual(len(settle_rows), 1)
+        self.assertEqual(settle_rows[0]["rid"], "r-wait")
+
     # spec: specs/ap/batch-runners.md#R7
     def test_vertex_day_cap_and_two_submits_fit_one_at_a_time(self) -> None:
         # 1 request with maxOutputTokens=8192 on gemini-4-neon@global (out=15):
