@@ -37,3 +37,7 @@ until the crate was removed from the workspace because nothing consumed it; its 
 The operational command is `ont`. Pinned contracts, recorded diagnostics and
 commands over archived source retain their historical names.
 
+
+## Export
+
+- R34: With `--sql-store`, `log` takes the optional boolean member `export`: `export: true` is refused `export_forbidden_on_log` at `/export` after the request is parsed and before any other check (`read-sql.md` R44), since a row's `parameters` are the raw words of a call that no property mark covers; `export: false` or no member answers as before.

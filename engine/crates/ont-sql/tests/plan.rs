@@ -969,3 +969,65 @@ fn r4_a_shrunk_interface_narrows_its_references() {
     assert!(!plan.breaking);
     assert!(plan.uncovered.is_empty());
 }
+
+#[test]
+fn r17_stripping_a_restricted_mark_is_breaking_and_adding_one_is_not() {
+    // spec: specs/ont/schema-plan.md#R4
+    // spec: specs/ont/schema-plan.md#R17
+    let t = Temp::new();
+    let mut store = seeded(&t);
+    // Adding the mark: one additive change, installed without a request.
+    let mut v2 = shelf(2);
+    v2["object_types"]["book"]["properties"]["note"]["restricted"] = json!(true);
+    let plan = store.plan_schema(&bytes(&v2)).unwrap();
+    assert_eq!(
+        summary(&plan),
+        vec![row(
+            "restricted_added",
+            "/object_types/book/properties/note",
+            false,
+            0
+        )]
+    );
+    assert!(!plan.breaking && plan.uncovered.is_empty());
+    let planned = store
+        .install_planned(&bytes(&v2), &install(), None)
+        .unwrap();
+    assert!(planned.changed && planned.migrated == 0);
+    // Stripping it: breaking, touching no head, covered by no migration and
+    // never uncovered; an install without a request is refused.
+    let v3 = shelf(3);
+    let plan = store.plan_schema(&bytes(&v3)).unwrap();
+    assert_eq!(
+        summary(&plan),
+        vec![row(
+            "restricted_removed",
+            "/object_types/book/properties/note",
+            true,
+            0
+        )]
+    );
+    assert!(plan.breaking && plan.uncovered.is_empty());
+    assert_eq!(plan.changes[0].migration, None);
+    let before = state(&t.dir());
+    let refusal = store.install_planned(&bytes(&v3), &install(), None);
+    assert_eq!(refused(refusal), "plan_not_accepted");
+    assert_eq!(state(&t.dir()), before);
+    let planned = store
+        .install_planned(&bytes(&v3), &accepted("req-strip"), None)
+        .unwrap();
+    assert!(planned.changed && planned.plan.breaking);
+    // A mark and a description changed together: the mark is R17's change,
+    // the description `changed`.
+    let mut v4 = shelf(4);
+    v4["object_types"]["book"]["properties"]["note"]["restricted"] = json!(true);
+    v4["object_types"]["book"]["properties"]["note"]["description"] = json!("A note.");
+    let kinds: Vec<&str> = store
+        .plan_schema(&bytes(&v4))
+        .unwrap()
+        .changes
+        .iter()
+        .map(|c| c.kind)
+        .collect();
+    assert_eq!(kinds, vec!["changed", "restricted_added"]);
+}
