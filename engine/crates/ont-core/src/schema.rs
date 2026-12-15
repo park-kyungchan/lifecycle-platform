@@ -84,6 +84,8 @@ pub mod codes {
     pub const INVALID_FUNCTION_CALL: &str = "invalid_function_call";
     pub const INVALID_MIGRATION: &str = "invalid_migration";
     pub const INVALID_STATUS: &str = "invalid_status";
+    pub const INVALID_RESTRICTED: &str = "invalid_restricted";
+    pub const RESTRICTED_VECTOR_SOURCE: &str = "restricted_vector_source";
     pub const ALL: &[&str] = &[
         INVALID_FORMAT,
         INVALID_VERSION,
@@ -157,6 +159,8 @@ pub mod codes {
         INVALID_FUNCTION_CALL,
         INVALID_MIGRATION,
         INVALID_STATUS,
+        INVALID_RESTRICTED,
+        RESTRICTED_VECTOR_SOURCE,
     ];
 }
 /// Whether rule `j` of an action (a `modify_object`, `delete_object`,
@@ -401,6 +405,16 @@ pub struct PropertyDef {
     /// parameter has none (`invalid_status`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<Status>,
+    /// `restricted: true` marks a property whose value an export read
+    /// (`specs/ont/read-sql.md` R44) never answers; false when absent and
+    /// then not serialized (`specs/ont/schema-language.md` R36). An action
+    /// parameter has none (`invalid_restricted`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub restricted: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// The status of an object type or a property (`specs/ont/schema-plan.md`
@@ -3601,7 +3615,43 @@ pub fn check(schema: &Schema, other_domains_types: &BTreeSet<String>) -> Vec<Vio
         }
     }
     check_migrations(schema, &mut out);
+    check_restricted(schema, &mut out);
     out
+}
+
+/// `invalid_restricted` at a `restricted` of an action parameter
+/// (`specs/ont/schema-language.md` R36). A parameter is an input, not a
+/// stored value: the mark belongs on the property the parameter sets.
+/// `restricted_vector_source` is reserved for a vector or embedding member
+/// sourced from a restricted property: the language declares no such member
+/// today, so no schema reaches it (R36).
+fn check_restricted(schema: &Schema, out: &mut Vec<Violation>) {
+    for (name, at) in &schema.action_types {
+        for (p, def) in &at.parameters {
+            if def.restricted {
+                out.push(Violation::new(
+                    codes::INVALID_RESTRICTED,
+                    format!(
+                        "/action_types/{}/parameters/{}/restricted",
+                        esc(name),
+                        esc(p)
+                    ),
+                ));
+            }
+        }
+    }
+}
+
+impl Schema {
+    /// Whether the object type `object_type` of this schema declares the
+    /// property `property` with `restricted: true`
+    /// (`specs/ont/schema-language.md` R36).
+    pub fn restricted(&self, object_type: &str, property: &str) -> bool {
+        self.object_types
+            .get(object_type)
+            .and_then(|t| t.properties.get(property))
+            .is_some_and(|d| d.restricted)
+    }
 }
 
 /// `invalid_status` at a status of an action parameter and

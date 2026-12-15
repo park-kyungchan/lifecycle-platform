@@ -12,7 +12,11 @@ use ap::{
     status::{Call, execute, parse, text_of},
 };
 use serde_json::{Value, json};
-use std::{cell::RefCell, collections::BTreeMap, ffi::OsString};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
+};
 
 const SCHEMA: &str = include_str!("../../../ontology/work.schema.json");
 /// 2026-11-17T12:00:00Z.
@@ -63,6 +67,8 @@ struct F {
     cwd: Option<String>,
     /// Pre-canned `ont fn <name>` answers keyed by function name.
     fns: BTreeMap<String, Value>,
+    /// Pre-canned `ont fn <name>` refusals keyed by function name, before `fns`.
+    fn_refusals: BTreeMap<String, Value>,
     /// Entries to a page of a scoped `ont describe` (`{}` answers the index).
     describe_page: usize,
     /// The path of the host's policy file, read from `files`; none by default.
@@ -88,6 +94,7 @@ impl F {
             log_loops: false,
             cwd: None,
             fns: BTreeMap::new(),
+            fn_refusals: BTreeMap::new(),
             describe_page: usize::MAX,
             policy: None,
         }
@@ -385,6 +392,9 @@ impl System for F {
             "log" => self.log(input),
             "fn" => {
                 let name = args.get(1).map_or("", String::as_str);
+                if let Some(answer) = self.fn_refusals.get(name) {
+                    return refused(answer.clone());
+                }
                 match self.fns.get(name) {
                     Some(answer) => reply(
                         true,
@@ -913,7 +923,7 @@ fn r4_the_time_and_the_schema_are_the_first_answers_of_the_store() {
     let v = run(&mut f, &Call::Overview);
     // The fake's clock moves with every answer: the first one is the verb's `at`.
     assert_eq!(v["at"], "2026-11-17T12:00:00Z");
-    assert_eq!(v["schema"], 42);
+    assert_eq!(v["schema"], 43);
     let first_schema = v["schema"].clone();
     let members: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
     assert_eq!(
@@ -1642,7 +1652,7 @@ fn r17_the_overview_text_is_one_golden_text() {
     assert!(text.is_ascii());
 }
 const GOLDEN: &str = "\
-status 2026-11-17T12:00:00Z schema work@42
+status 2026-11-17T12:00:00Z schema work@43
 NEEDS THE LEAD
 finding f-urgent: Summary of f-urgent.
 unit u-stop: ci_failed
@@ -1770,7 +1780,7 @@ fn r17_the_text_stays_within_80_lines_and_says_what_it_cut() {
     assert!(text.ends_with("DELIVERY\nunreadable\n"), "{text}");
     assert_eq!(
         text.lines().next(),
-        Some("status 2026-11-17T12:00:00Z schema work@42")
+        Some("status 2026-11-17T12:00:00Z schema work@43")
     );
 }
 
@@ -5464,21 +5474,16 @@ fn r58_sql_brief_runs_sql_functions_and_formats_json_and_text() {
     );
 
     let v = execute(&mut f, Some("/tmp/store"), &Call::SqlBrief).unwrap();
-    assert_eq!(f.calls.len(), 3, "must execute 3 SQL functions");
+    assert_eq!(f.calls.len(), 4, "must execute 4 SQL functions");
     assert_eq!(f.calls[0].0, vec!["fn", "sql_work_brief"]);
     assert_eq!(f.calls[0].1, json!({"parameters": {}}));
     assert_eq!(f.calls[1].0, vec!["fn", "sql_route_model"]);
     assert_eq!(f.calls[1].1, json!({"parameters": {"risk_tier": "high"}}));
     assert_eq!(f.calls[2].0, vec!["fn", "sql_write_set_overlap"]);
     assert_eq!(f.calls[2].1, json!({"parameters": {}}));
-    assert_eq!(
-        f.stores,
-        vec![
-            Some("/tmp/store".into()),
-            Some("/tmp/store".into()),
-            Some("/tmp/store".into()),
-        ]
-    );
+    assert_eq!(f.calls[3].0, vec!["fn", "sql_next_units"]);
+    assert_eq!(f.calls[3].1, json!({"parameters": {}}));
+    assert_eq!(f.stores, vec![Some("/tmp/store".into()); 4]);
     assert_eq!(v["active_holds"], 1);
     assert_eq!(v["open_findings"], 3);
     assert_eq!(v["top_pool"]["pool_key"], "agy-ultra-5h");
@@ -5558,6 +5563,81 @@ fn r58_sql_brief_runs_sql_functions_and_formats_json_and_text() {
 }
 
 // spec: specs/ap/status.md#R58
+#[test]
+fn r58_sql_brief_includes_next_units_queue() {
+    let mut f = F::empty();
+    f.fns.insert("sql_work_brief".into(), json!([]));
+    f.fns.insert("sql_route_model".into(), json!([]));
+    f.fns.insert("sql_write_set_overlap".into(), json!([]));
+    let row = |pos: u64, unit: &str, decision: &str, constraint: &str, blocker: &str| {
+        json!({"unit": unit, "intent": "i-1", "wave": "w-1", "repository": "o/r", "priority": 1,
+            "ready_at": format!("2026-12-15T00:00:0{pos}Z"), "decision": decision,
+            "constraint": constraint, "blocker": blocker, "queue_pos": pos})
+    };
+    let queue = json!([
+        row(1, "u-old", "start_now", "", ""),
+        row(2, "u-young", "wait", "write_set_wait", "u-old"),
+        row(3, "u-held", "wait", "held", "hold-1\nx"),
+        row(4, "u-pool", "wait", "pool_soft", "quota-claude"),
+    ]);
+    f.fns.insert("sql_next_units".into(), queue.clone());
+    let v = execute(&mut f, None, &Call::SqlBrief).unwrap();
+    assert_eq!(f.calls[3].0, vec!["fn", "sql_next_units"]);
+    assert_eq!(f.calls[3].1, json!({"parameters": {}}));
+    assert_eq!(f.calls.len(), 4);
+    // The rows as the store gives them, in its order, whole.
+    assert_eq!(v["next_units"], queue);
+    let members: BTreeSet<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(
+        members,
+        BTreeSet::from([
+            "intents",
+            "active_holds",
+            "open_findings",
+            "top_pool",
+            "routes",
+            "write_set_overlaps",
+            "next_units"
+        ])
+    );
+    let rendered = text_of(&Call::SqlBrief, &v);
+    let next: Vec<&str> = rendered
+        .lines()
+        .filter(|l| l.starts_with("next "))
+        .collect();
+    assert_eq!(
+        next,
+        [
+            "next 1 u-old [i-1] start_now ready 2026-12-15T00:00:01Z",
+            "next 2 u-young [i-1] wait write_set_wait on u-old ready 2026-12-15T00:00:02Z",
+            "next 3 u-held [i-1] wait held on hold-1 x ready 2026-12-15T00:00:03Z",
+            "next 4 u-pool [i-1] wait pool_soft on quota-claude ready 2026-12-15T00:00:04Z",
+        ],
+        "{rendered}"
+    );
+    // An empty queue prints no line.
+    f.fns.insert("sql_next_units".into(), json!([]));
+    let empty = run(&mut f, &Call::SqlBrief);
+    assert_eq!(empty["next_units"], json!([]));
+    assert!(!text_of(&Call::SqlBrief, &empty).contains("next "));
+    // A store whose schema has no `sql_next_units` (before version 43): null and the rest of the packet.
+    f.fns.remove("sql_next_units");
+    let old = run(&mut f, &Call::SqlBrief);
+    assert_eq!(old["next_units"], Value::Null);
+    assert_eq!(old["write_set_overlaps"], json!([]));
+    assert!(
+        text_of(&Call::SqlBrief, &old).ends_with("next unreadable\n"),
+        "{}",
+        text_of(&Call::SqlBrief, &old)
+    );
+    // Any other refusal of the function is the verb's.
+    f.fn_refusals
+        .insert("sql_next_units".into(), json!({"code": "not_granted"}));
+    let err = execute(&mut f, None, &Call::SqlBrief).unwrap_err();
+    assert_eq!(ap::store::code(&err), "not_granted");
+}
+
+// spec: specs/ap/status.md#R58
 // spec: specs/ap/policy.md#R24
 #[test]
 fn shared_docs_are_no_overlap_in_the_brief() {
@@ -5585,7 +5665,7 @@ fn shared_docs_are_no_overlap_in_the_brief() {
     f.files
         .insert("/etc/invented-policy.json".into(), policy.to_string());
     let v = run(&mut f, &Call::SqlBrief);
-    assert_eq!(f.calls.len(), 3, "the three functions, no more");
+    assert_eq!(f.calls.len(), 4, "the four functions, no more");
     assert_eq!(
         v["write_set_overlaps"],
         json!([
