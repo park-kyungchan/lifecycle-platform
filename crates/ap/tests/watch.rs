@@ -8020,7 +8020,7 @@ fn r11_ap_pg_dump_and_ap_store_archive_are_read_once_installed() {
 // spec: specs/ap/watch.md#R53
 #[test]
 fn pc_flow_port_and_idle_open_findings_with_pc_subject_watch_md_r53() {
-    let mut f = Fake::new();
+    let mut f = F::quiet();
     f.files.insert(
         "/etc/agent-platform/policy.json".into(),
         json!({
