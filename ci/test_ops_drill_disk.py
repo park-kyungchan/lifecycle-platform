@@ -93,20 +93,8 @@ class TestRestoreDrill(unittest.TestCase):
             "--passphrase",
             "",
         ]
-        # Backdate the throwaway key so a small backward clock step (e.g. NTP or WSL2 Hyper-V
-        # time sync) right after key generation never triggers GnuPG's "created in the future
-        # (time warp or clock problem)" refusal during --import or --encrypt.
         gen = subprocess.run(
-            base_cmd
-            + [
-                "--faked-system-time",
-                "20200101T000000",
-                "--quick-generate-key",
-                "drill-test@example.invalid",
-                "default",
-                "default",
-                "never",
-            ],
+            base_cmd + ["--quick-generate-key", "drill-test@example.invalid", "default", "default", "never"],
             env=gpg_env,
             capture_output=True,
             text=True,
@@ -234,6 +222,8 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
                 "--no-tty",
                 "--no-autostart",
                 "--quiet",
+                "--ignore-time-conflict",
+                "--ignore-valid-from",
                 "--encrypt",
                 "--recipient-file",
                 str(self.pub_asc),

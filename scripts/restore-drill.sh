@@ -148,6 +148,7 @@ if [ -z "$fail_code" ]; then
       warm_gpg_agent "$work_dir/gnupg"
       if env -u GPG_AGENT_INFO -u GPG_TTY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
         GNUPGHOME="$work_dir/gnupg" gpg --batch --no-tty --quiet \
+        --ignore-time-conflict --ignore-valid-from \
         --import < "$work_dir/key.asc" > /dev/null 2>&1; then
         imported=1
         break
@@ -169,6 +170,7 @@ if [ -z "$fail_code" ]; then
   # gpg's own diagnostics (no key material) go to stderr on failure so a failed run names its cause.
   if ! env -u GPG_AGENT_INFO -u GPG_TTY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
     GNUPGHOME="$work_dir/gnupg" gpg --batch --no-tty --quiet \
+    --ignore-time-conflict --ignore-valid-from \
     --output "$work_dir/work.sqlite" \
     --decrypt "$work_dir/backup.sqlite.gpg" < /dev/null > /dev/null 2> "$work_dir/gpg-decrypt.err" \
     || [ ! -s "$work_dir/work.sqlite" ]; then
