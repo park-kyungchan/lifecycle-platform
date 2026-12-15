@@ -3707,6 +3707,188 @@ fn r22_accounts_limit_newest_per_window_and_search_failure() {
     assert_eq!(v["detectors"]["accounts"]["state"], "unreadable");
 }
 
+/// A `run` row of `runtime` and `account` started `ago` seconds before the base.
+fn run_of(runtime: &str, account: &str, ago: u64) -> Value {
+    json!({"role": "implementer", "runtime": runtime, "model": "invented-model",
+        "account": account, "started_at": utc(BASE - ago)})
+}
+
+/// The `ont search` calls of `run` a pass made.
+fn run_searches(f: &F) -> usize {
+    let calls = f.calls.borrow();
+    calls
+        .iter()
+        .filter(|(p, a, i)| {
+            p == "ont" && a.iter().any(|w| w == "search") && i["object_type"] == "run"
+        })
+        .count()
+}
+
+// spec: specs/ap/watch.md#R51
+#[test]
+fn accounts_unused_for_30_days_listed() {
+    const DAY: u64 = 86_400;
+    let mut f = F::quiet();
+    let claude = "/invented/home/.claude";
+    set_policy(
+        &mut f,
+        json!({
+            "accounts": {
+                "claude/opus": [claude],
+                "claude/sonnet": [format!("{claude}/")],
+                "agy": ["/invented/agy/a", "/invented/agy/b"],
+                "agy/fixer": ["/invented/agy/a"],
+                "codex": ["/invented/.codex-template"],
+                "other": ["/invented/other/z"]
+            }
+        }),
+    );
+    f.files.insert(
+        format!("{claude}/.credentials.json"),
+        json!({"claudeAiOauth": {"refreshTokenExpiresAt": (BASE + 200 * 3_600) * 1_000}})
+            .to_string()
+            .into_bytes(),
+    );
+    // claude .claude: newest run 31 days ago -> unused, evidence the newest run.
+    f.runs.insert(
+        "run-claude-old".into(),
+        run_of("claude", ".claude", 40 * DAY),
+    );
+    f.runs.insert(
+        "run-claude-new".into(),
+        run_of("claude", ".claude", 31 * DAY),
+    );
+    // agy a: 30 days exactly is not more than 30 days -> listed nowhere.
+    f.runs
+        .insert("run-agy-a".into(), run_of("agy", "a", 30 * DAY));
+    // agy b: no run; codex: only a run 91 days ago -> no run in 90 days.
+    f.runs.insert(
+        "run-codex-old".into(),
+        run_of("codex", ".codex-template", 91 * DAY),
+    );
+    // A sign-in only the store names: codex ws-x 45 days ago; agy c used yesterday.
+    f.runs
+        .insert("run-codex-ws".into(), run_of("codex", "ws-x", 45 * DAY));
+    f.runs.insert("run-agy-c".into(), run_of("agy", "c", DAY));
+    let v = f.pass();
+    assert_eq!(run_searches(&f), 1);
+    let kc = k("accounts", "unused claude .claude");
+    let kb = k("accounts", "unused agy b");
+    let kx = k("accounts", "unused codex .codex-template");
+    let kw = k("accounts", "unused codex ws-x");
+    let mut opened: Vec<String> = serde_json::from_value(v["opened"].clone()).unwrap();
+    opened.sort();
+    let mut want = vec![kc.clone(), kb.clone(), kx.clone(), kw.clone()];
+    want.sort();
+    assert_eq!(opened, want, "{v}");
+    for key in &want {
+        let finding = f.finding(key);
+        assert_eq!(finding["severity"], "info");
+        assert_eq!(finding["kind"], "incident");
+        assert_eq!(finding["detector"], "watch:accounts");
+        assert!(finding["summary"].as_str().unwrap().starts_with("unused "));
+        assert_eq!(
+            ap::watch::family("accounts", finding["summary"].as_str().unwrap()).as_deref(),
+            Some("unused")
+        );
+    }
+    assert_eq!(
+        f.finding(&kc)["evidence"],
+        format!("started_at {}, run run-claude-new", utc(BASE - 31 * DAY))
+    );
+    assert_eq!(
+        f.finding(&kw)["evidence"],
+        format!("started_at {}, run run-codex-ws", utc(BASE - 45 * DAY))
+    );
+    assert_eq!(f.finding(&kb)["evidence"], "no run in 90 days");
+    assert_eq!(f.finding(&kx)["evidence"], "no run in 90 days");
+    // A run of agy b closes its finding; the others stay open.
+    f.runs
+        .insert("run-agy-b".into(), run_of("agy", "b", 2 * DAY));
+    f.at(5);
+    f.reset();
+    let v = f.pass();
+    assert_eq!(run_searches(&f), 1);
+    assert_eq!(v["closed"], json!([kb]));
+    for key in [&kc, &kx, &kw] {
+        assert_eq!(f.finding(key)["state"], "open");
+    }
+    // A store with no run in 90 days leaves the family unknown: nothing closes.
+    f.runs.clear();
+    f.at(10);
+    let v = f.pass();
+    assert_eq!(v["detectors"]["accounts"]["state"], "ok");
+    assert_eq!(v["closed"], json!([]));
+    for key in [&kc, &kx, &kw] {
+        assert_eq!(f.finding(key)["state"], "open");
+    }
+    // No policy file: the family is unknown (R20).
+    f.runs
+        .insert("run-agy-c2".into(), run_of("agy", "c", 50 * DAY));
+    f.policy = None;
+    f.at(15);
+    let v = f.pass();
+    assert_eq!(v["closed"], json!([]));
+    assert_eq!(v["opened"], json!([]));
+    // A failed search makes `accounts` unreadable (R22).
+    set_policy(&mut f, json!({"accounts": {"agy": ["/invented/agy/b"]}}));
+    f.dead.insert("ont".into());
+    f.at(20);
+    let (v, exit) = f.run(&[]);
+    assert_eq!(exit, 1);
+    assert_eq!(v["detectors"]["accounts"]["state"], "unreadable");
+}
+
+// spec: specs/ap/watch.md#R51
+#[test]
+fn accounts_unused_reads_no_account_file() {
+    let mut f = F::quiet();
+    let claude = "/invented/home/.claude";
+    let agy = "/invented/agy/a";
+    let codex = "/invented/codex-template";
+    set_policy(
+        &mut f,
+        json!({"accounts": {"claude": [claude], "agy": [agy], "codex/fixer": [codex]}}),
+    );
+    // Files in every directory: only R21's credentials file of the Claude directory is read.
+    for dir in [claude, agy, codex] {
+        f.files.insert(
+            format!("{dir}/.credentials.json"),
+            json!({"claudeAiOauth": {"refreshTokenExpiresAt": (BASE + 200 * 3_600) * 1_000}})
+                .to_string()
+                .into_bytes(),
+        );
+        f.files
+            .insert(format!("{dir}/auth.json"), b"{\"invented\":1}".to_vec());
+    }
+    f.runs
+        .insert("run-other".into(), run_of("agy", "other", 3_600));
+    let v = f.pass();
+    let mut opened: Vec<String> = serde_json::from_value(v["opened"].clone()).unwrap();
+    opened.sort();
+    let mut want = vec![
+        k("accounts", "unused claude .claude"),
+        k("accounts", "unused agy a"),
+        k("accounts", "unused codex codex-template"),
+    ];
+    want.sort();
+    assert_eq!(opened, want, "{v}");
+    let reads = f.reads.borrow().clone();
+    let touched: Vec<&String> = reads
+        .iter()
+        .filter(|p| [claude, agy, codex].iter().any(|d| p.starts_with(d)))
+        .collect();
+    assert_eq!(touched, [&format!("{claude}/.credentials.json")]);
+    for (program, args) in f.programs() {
+        assert!(
+            !args
+                .iter()
+                .any(|a| [agy, codex].iter().any(|d| a.contains(d))),
+            "{program} {args:?}"
+        );
+    }
+}
+
 // spec: specs/ap/watch.md#R23
 #[test]
 fn r23_checks_main_red_newest_completed_workflow() {
