@@ -5243,8 +5243,8 @@ fn r21_github_actions_ingest_records_jobs_before_runs_is_idempotent_and_handles_
     );
 
     // Pass 2: run 1004's jobs now succeed; runs 1001/1 and 1002/2 are already held so their jobs
-    // MUST NOT be fetched again; simulate updated_at drift on 1001/1 to prove `request_id_reused`
-    // for an already-held `external_id` counts as `already_applied`, NOT `failed`!
+    // MUST NOT be fetched again; an updated_at drift on 1001/1 is a changed run, recorded once under
+    // a request id of its new fields (R29), never refused.
     f.gh_calls.clear();
     let runs_pass2 = runs_jsonl.replace("2026-11-18T10:05:10Z", "2026-11-18T10:05:12Z");
     let jobs_1004 = json!({
@@ -5266,10 +5266,10 @@ fn r21_github_actions_ingest_records_jobs_before_runs_is_idempotent_and_handles_
     ];
 
     let line2 = bed.pass(&mut f, "2026-11-18");
-    // 1001/1 (request_id_reused -> already_applied), 1002/2 (already_applied), 2004 + 1004/1 (recorded).
+    // 1001/1 (changed -> recorded), 1002/2 (held unchanged, not sent), 2004 + 1004/1 (recorded).
     assert_eq!(
         line2["checks"],
-        json!({"read": 4, "recorded": 2, "already_applied": 2, "unparsed": 0, "failed": 0})
+        json!({"read": 4, "recorded": 3, "already_applied": 1, "unparsed": 0, "failed": 0})
     );
     assert_eq!(line2["failed"], json!({}));
 
@@ -5562,6 +5562,56 @@ fi
     assert_eq!(line["checks"]["recorded"], 5, "3 jobs + 2 runs: {line}");
     assert_eq!(line["failed"], json!({}));
 
+    // A second pass over the same runs sends nothing: the engine's stored fields (the host a
+    // reference) equal the fields the pass would send (R29), so the log holds no new row, applied
+    // or refused.
+    let again = Command::new(&ap)
+        .arg("measure")
+        .args(&args)
+        .env_clear()
+        .env("PATH", &path)
+        .env("HOME", bed.dir.path("home"))
+        .env("AP_DOOR_LOG", bed.dir.path("door.jsonl"))
+        .env("AP_CHECKS_LOG", bed.dir.path("checks.jsonl"))
+        .output()
+        .unwrap();
+    let line: Value = serde_json::from_slice(&again.stdout)
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&again.stderr)));
+    assert_eq!(again.status.code(), Some(0), "{line}");
+    assert_eq!(
+        line["checks"],
+        json!({"read": 2, "recorded": 0, "already_applied": 2, "unparsed": 0, "failed": 0}),
+        "{line}"
+    );
+    for outcome in ["applied", "refused"] {
+        let mut c = Command::new(&ont)
+            .arg("--store")
+            .arg(&store)
+            .arg("log")
+            .env("PATH", &path)
+            .env("ONT_ROLE", "measure")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            let body = json!({"outcome": outcome, "action_type": "record_check_run", "limit": 100});
+            c.stdin
+                .take()
+                .unwrap()
+                .write_all(body.to_string().as_bytes())
+                .unwrap();
+        }
+        let out = c.wait_with_output().unwrap();
+        let logged: Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+        let rows = logged["result"]["rows"].as_array().unwrap().len();
+        let want = if outcome == "applied" { 5 } else { 0 };
+        assert_eq!(rows, want, "{outcome}: {logged}");
+    }
+
     let ci = ont_call(
         &["fn", "sql_ci_flow"],
         r#"{"parameters": {"since": "2026-11-10T00:00:00Z", "until": "2026-11-11T00:00:00Z", "repository": "o/r"}}"#,
@@ -5578,4 +5628,112 @@ fi
         ]),
         "{ci}"
     );
+}
+
+// spec: specs/ap/measure.md#R29
+// spec: specs/ap/measure.md#R20
+// spec: specs/ap/measure.md#R21
+#[test]
+fn a_recorded_unchanged_run_is_not_sent_again() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    for h in ["local", "github"] {
+        f.put("host", h, json!({"name": h}));
+    }
+    f.put(
+        "trunk",
+        "o/r:main",
+        json!({"repository": "o/r", "branch": "main", "tip": "a".repeat(40),
+            "declared_at": "2026-11-18T00:00:00Z"}),
+    );
+    let lines = [
+        json!({"start": "2026-11-18T10:00:00Z", "end": "2026-11-18T10:00:13Z", "seconds": 12.6,
+            "host": "local", "command": ["./check", "test"], "exit": 0}),
+        json!({"start": "2026-11-18T11:00:00Z", "end": "2026-11-18T11:00:30Z", "seconds": 30.0,
+            "host": "local", "command": ["./check"], "exit": 1, "reason": "door_refused"}),
+    ]
+    .map(|l| l.to_string());
+    std::fs::write(
+        bed.dir.at("checks.jsonl"),
+        format!("{}\n", lines.join("\n")),
+    )
+    .unwrap();
+    let sha = "1".repeat(40);
+    let run = |updated: &str| {
+        json!({"id": 3001, "name": "rust", "event": "push", "conclusion": "success",
+            "status": "completed", "head_branch": "main", "head_sha": sha, "run_attempt": 1,
+            "created_at": "2026-11-18T10:00:00Z", "run_started_at": "2026-11-18T10:00:10Z",
+            "updated_at": updated, "pull_requests": []})
+        .to_string()
+    };
+    let job = json!({"id": 4001, "name": "test", "status": "completed", "conclusion": "success",
+        "head_sha": sha, "created_at": "2026-11-18T10:00:10Z",
+        "started_at": "2026-11-18T10:00:15Z", "completed_at": "2026-11-18T10:04:15Z"})
+    .to_string();
+    let replies = |runs: String| {
+        vec![
+            ("actions/runs/3001/attempts/1/jobs".to_owned(), gh_ok(&job)),
+            ("actions/runs?created=>=2026-11-18".to_owned(), gh_ok(&runs)),
+        ]
+    };
+    let sent = |f: &Fake| -> Vec<String> {
+        f.applies()
+            .into_iter()
+            .filter(|(a, _)| a == "record_check_run")
+            .map(|(_, rid)| rid)
+            .collect()
+    };
+
+    // Pass 1 records the two lines, the job and the run.
+    f.gh_replies = replies(run("2026-11-18T10:05:10Z"));
+    let first = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(
+        first["checks"],
+        json!({"read": 4, "recorded": 4, "already_applied": 0, "unparsed": 0, "failed": 0})
+    );
+    let after_first = sent(&f);
+    assert_eq!(after_first.len(), 4);
+
+    // Pass 2 over the same runs applies nothing and is refused nothing.
+    f.gh_replies = replies(run("2026-11-18T10:05:10Z"));
+    let second = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(
+        second["checks"],
+        json!({"read": 3, "recorded": 0, "already_applied": 3, "unparsed": 0, "failed": 0})
+    );
+    assert_eq!(second["failed"], json!({}));
+    assert_eq!(sent(&f), after_first, "no record_check_run is sent again");
+
+    // The run changed (its updated_at): one apply, under a request id of the run and its fields.
+    f.gh_replies = replies(run("2026-11-18T10:05:12Z"));
+    let third = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(
+        third["checks"],
+        json!({"read": 3, "recorded": 1, "already_applied": 2, "unparsed": 0, "failed": 0})
+    );
+    let after_third = sent(&f);
+    assert_eq!(after_third.len(), 5);
+    let changed = after_third[4].clone();
+    assert!(
+        changed.starts_with("measure-gh-") && changed.len() == 43,
+        "{changed}"
+    );
+    assert_ne!(changed, format!("measure-gh-{}", &hex("run:3001/1")[..32]));
+    let held: Vec<Value> = f
+        .check_runs()
+        .into_iter()
+        .filter(|(_, v)| v["external_id"] == "run:3001/1")
+        .map(|(_, v)| v["ended_at"].clone())
+        .collect();
+    assert_eq!(held.len(), 2, "the changed run is recorded once: {held:?}");
+    assert!(held.contains(&json!("2026-11-18T10:05:12Z")));
+
+    // A repeat of the changed run sends nothing again.
+    f.gh_replies = replies(run("2026-11-18T10:05:12Z"));
+    let fourth = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(
+        fourth["checks"],
+        json!({"read": 3, "recorded": 0, "already_applied": 3, "unparsed": 0, "failed": 0})
+    );
+    assert_eq!(sent(&f), after_third);
 }

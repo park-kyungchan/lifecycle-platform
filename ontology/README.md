@@ -2906,6 +2906,91 @@ before, in the function's order. The last line of standard output of the rehears
 
 
 
+## Version 42: waves, questions, decisions and repositories
+Version 41 remains pinned at
+`06b58b853fe523cf3c842996304c88f3373c3b17:ontology/work.schema.json`,
+sha256 `4e254e9e6762b4b491e864cfae448e5cd2add71b7df392b130db21e8acfa659b`.
+Version 42 only adds. Why: what a wave is, which questions are owed and to whom, what a Lead decided within a wave,
+and which paths of a repository are generated or shared change in the world and were read from files and session
+text; one store call now answers each (corpus: `palantir/docs/foundry/ontology/ontology-structural-guidance.md:20-24`,
+`:73-76`; `ontology-anti-patterns.md:196-205`, `:349-360`; `dynamic-scheduling/scheduling-overview.md:28-32`).
+`session_event`, `release_plan`, `disposition`, `sql_release_plans`, `sql_stop_disposition` and the integer
+`unit.wave` read as on version 41.
+
+1. **Value types** `wave_state` (`planned`, `running`, `blocked`, `done`), `question_target` (`user`, `design_lead`),
+   `question_class` (`decision`, `parked_act`, `clarification`, `reminder`), `question_state` (`open`, `answered`,
+   `withdrawn`) and `decision_kind` (`departure`, `choice_where_silent`, `waive`, `defer`, `repair_route`,
+   `approval_with_reason`, `review_verdict`, `request_routing`, `finding_triage`, `scope_split`, `escalation`).
+2. **Object types**, each Ontology-owned, keyed `/native_key`, every property described:
+   - `wave` (implements `subject`, title `design_heading`): `intent`, `number`, `priority`, `design_path` (300),
+     `design_heading` (200), `design_digest`, `limits` (200), `opened_by` (a request), `opened_at`, `state`
+     required; `plan_digest`, `lead_session` (64), `lead_lease_until`, `limits_extra` (600), `ended_at`,
+     `end_reason` (600) optional. Links `wave_intent`, `wave_opened_by`.
+   - `question` (implements `subject`, title `text`): `from` (64), `to`, `class`, `state`, `text` (1200), `asked_at`
+     required; `intent`, `wave`, `unit`, `default_answer` (600), `answer` (1200), `answered_by_request`,
+     `answered_by_session` (64), `command`, `readback`, `undo` (600 each), `due_at`, `answered_at` optional. Links
+     `question_intent`, `question_wave`, `question_unit`, `question_answered_by_request`.
+   - `decision` (title `statement`): `wave`, `kind`, `statement` (600), `reason` (600), `basis` (300), `session`
+     (64), `at` required; `unit` optional. Links `decision_wave`, `decision_unit`.
+   - `repository` (implements `subject`, title `name`): `name` (200), `updated_at` required; `generated_paths`,
+     `shared_doc_paths` (arrays of `write_pattern`) optional.
+3. **Optional properties** `unit.wave_ref` (a reference to a wave, link `unit_wave`, beside the integer `wave`),
+   `intent.priority` (written by `amend_intent_metadata`'s new optional parameter `priority`) and
+   `credit_pool.soft_used_pct`, `hard_used_pct`, `reserve_floor_pct`, `budget_floor_usd_micros` (integers, written by
+   `upsert_credit_pool`'s four new optional parameters; an absent one leaves the stored value).
+4. **Actions**, granted to `lead` alone:
+   - `open_wave`: creates a `planned` wave of an open intent by a current request (`wave_exists`, `intent_closed`,
+     `by_not_current`).
+   - `take_wave`: sets the wave `running` with `lead_session` and `lead_lease_until`, and the intent's
+     `lead_session` and `lead_named_by`, by a current request of kind order, decision or delegation (`wave_unknown`,
+     `wave_done`, `intent_differs`, `intent_closed`, `by_not_the_users_word`, `lease_not_ahead`; `leased_to_another`
+     while another session's lease runs).
+   - `block_wave`: a planned or running wave becomes `blocked` with `end_reason` (`wave_not_live`); `take_wave` runs
+     it again.
+   - `close_wave`: a wave not done becomes `done`, `ended_at` and `lead_lease_until` now, `end_reason` given.
+   - `ask_question`: creates an `open` question (`question_exists`; `intent_unknown`, `wave_unknown`, `unit_unknown`
+     for a named absent object; `parked_act_unnamed` when a parked act lacks `command`, `readback` or `undo`).
+   - `answer_question`: an open question becomes `answered` (`question_not_open`); one `to` the user needs `by`, a
+     current request whose words are verified (`by_not_the_users_word`), one `to` the design Lead the answering
+     `session` (`session_missing`).
+   - `withdraw_question`: an open question becomes `withdrawn`, its reason in `answer`, with the session and the time.
+   - `record_decision`: creates a decision of an existing wave (`decision_exists`, `wave_unknown`, `unit_unknown`).
+   - `upsert_repository`: creates or updates a repository with `updated_at` now.
+5. **Functions** of kind sql, granted on `grants[0]` (no role), `lead` and `dispatch`:
+   - `sql_wave_brief(wave)`: one row of the wave (none for an unknown key) with its intent, number, priority, state,
+     design section and digests, lease, limits, and the counts `units`, `units_open`, `units_merged`,
+     `open_questions`, `open_user_questions`, `decisions` and `active_holds`. A unit is of the wave when its
+     `wave_ref` names it, or, without `wave_ref`, when its integer `wave` is the wave's `number` and its intent the
+     wave's.
+   - `sql_wave_result(wave)`: rows `{kind, key, state, detail, at}` of the wave, its units (`detail` the merged
+     commit), its decisions (the statement) and its questions (the answer, else the text), ordered by kind, time, key.
+   - `sql_open_questions(to?, wave?)`: the open questions, of one target and one wave when given, the earliest
+     `due_at` first (none last), then `asked_at` and key.
+6. **Grants**: the four types join `read` and `derive` of `grants[0]` and `read` of every role grant that lists an
+   action.
+
+### What the store does not check
+- No action of version 42 writes `unit.wave_ref`: `add_unit` and `amend_unit` are built by `ap` as typed requests, so
+  a parameter there waits for the verb that sets it; until then a unit is placed in a wave by its integer `wave`.
+- That a lease is honoured off the store: `take_wave` refuses another session only while the lease runs.
+- That a question's `command`, `readback` and `undo` are right, or that a decision's `basis` exists.
+- Ordinary properties cannot be cleared (engine `action.md` R73): `close_wave` ends the lease by setting
+  `lead_lease_until` to the close, and keeps `lead_session` as the last session that led.
+
+### The migration and the rehearsal
+Migration: none (`ont schema plan` from version 41 is non-breaking: every change is `added` or `changed` and touches no
+head). `ontology/migrate` knows version 42 with an empty step (`HIGHEST = 42`, `42: empty_step`), so delivery
+migrating from 41 to 42 answers ok with zero carried rows, changes no existing object's values, and `42 43` exits 2
+(`unknown_pair`).
+`ontology/rehearsal.sh` installs `work@42` and holds, against the real engine: a wave opened, taken (another session's
+take refused while the lease runs, a lease in the past refused), blocked and closed (its lease ends at the close);
+questions to the user and to the design Lead asked, answered (without the user's verified word refused, without a
+session refused) and withdrawn; a decision, a hold on the wave and a repository recorded; `sql_open_questions`,
+`sql_wave_brief` and `sql_wave_result` answering with and without a role; `intent.priority` and the credit pool's
+pacing and floors written. The last line of standard output of the rehearsal is `v42 ont-sql rehearsal: ok`.
+
+
+
 ## Domain corpus
 `ontology/corpus.schema.json` declares the separate `corpus` domain (version 1, in the `work` schema's namespace) for
 public corpus custody and operational decisions (`publication` indexed from `palantir/index/items.jsonl` and
