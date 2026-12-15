@@ -320,6 +320,32 @@ impl FakeOnt {
         if let Some(Way::Refuse(code)) = way {
             return refuse(code);
         }
+        // The read of the holds on host `pc` (R58): one search of the active holds.
+        if action == "search" {
+            if matches!(way, Some(Way::Lost)) {
+                return Err(());
+            }
+            assert_eq!(input["object_type"], "hold", "{input}");
+            assert_eq!(
+                input["where"],
+                json!({"all": [{"eq": ["status", "active"]}]})
+            );
+            let objects: Vec<Value> = (self.objects.iter())
+                .filter_map(|(k, f)| Some((k.strip_prefix("hold:")?, f)))
+                .filter(|(_, f)| f["status"] == "active")
+                .map(|(key, f)| {
+                    let fields: serde_json::Map<String, Value> = (f.as_object().unwrap().iter())
+                        .map(|(k, v)| (k.clone(), json!({"kind": "value", "value": v})))
+                        .collect();
+                    json!({"id": object_id("hold", key), "head": {"fields": fields}})
+                })
+                .collect();
+            return Ok((
+                true,
+                json!({"status": "ok", "result": {"basis": {"qualified": true},
+                    "objects": objects, "continuation": null}}),
+            ));
+        }
         if action == "get" {
             if matches!(way, Some(Way::Lost)) {
                 return Err(());
@@ -11118,13 +11144,26 @@ case $1 in
       *ap-stage-probe*)
         [ ! -e "$st/probe-fail" ] || exit 1
         [ ! -e "$st/probe-garbage" ] || { echo garbage; exit 0; }
-        run | tee "$st/out.$n" ;;
+        # With `stages-line`, the probe's `stages` line is the file's text, or none when it is empty.
+        if [ -e "$st/stages-line" ]; then
+          run | while IFS= read -r l; do
+            case $l in "stages "* | stages) [ ! -s "$st/stages-line" ] || printf '%s\n' "$(cat "$st/stages-line")" ;; *) printf '%s\n' "$l" ;; esac
+          done | tee "$st/out.$n"
+        else
+          run | tee "$st/out.$n"
+        fi ;;
       *ap-stage-fetch*)
         [ ! -e "$st/fetch-fail" ] || exit 1
         run | tee "$st/out.$n" ;;
+      # The fetch of an author's patch (R84): with `patch-fail` it fails, with `patch-text` it
+      # answers that file as the patch.
+      *ap-stage-patch*)
+        [ ! -e "$st/patch-fail" ] || exit 1
+        if [ -e "$st/patch-text" ]; then run > /dev/null; printf 'patch %s\n' "$(wc -c < "$st/patch-text")"; cat "$st/patch-text"; exit 0; fi
+        run | tee "$st/out.$n" ;;
       *)
         [ ! -e "$st/launch-fail" ] || exit 255
-        if [ -e "$st/launch-lost" ]; then echo '{"type":"system","subtype":"init"}'; exit 255; fi
+        if [ -e "$st/launch-lost" ]; then echo '{"type":"system","subtype":"init"}'; echo 'connection to pc-1 lost' >&2; exit 255; fi
         tee "$st/stdin.$n" | run 2> >(tee "$st/stderr.$n" >&2) ;;
     esac ;;
 esac
@@ -11170,12 +11209,22 @@ esac
 "#;
 const PC_CLAUDE: &str = r#"#!/bin/bash
 here=$(dirname "$(readlink -f "$0")")
-# The account's own refresh (`claude auth status`), answered before the count of looks: it prints an
-# invented name, and with `refresh-ms` it writes an invented sign-in ending that many ms from now.
+# `claude auth status`, as the installed CLI answers it: it prints an invented name and leaves a token
+# past its end as it was (run.md R85), so a side that relied on it alone would stay signed out.
 if [ "${1-}" = auth ]; then
   printf 'CLAUDE_CONFIG_DIR=%s %s\n' "${CLAUDE_CONFIG_DIR-}" "$*" >> "$here/auth.log"
   echo 'example-user@example.invalid'; echo 'example-user@example.invalid' >&2
-  [ ! -e @T@/ts/slow-auth ] || sleep 40
+  exit 0
+fi
+# The account's own renewal (R85), one print call of the small model, answered before the count of
+# looks: it prints an invented answer and name, saves a session for its directory under the
+# configuration directory, and with `refresh-ms` writes an invented sign-in ending that many ms from now.
+if [ "${1-}" = --print ] && [ "${2-}" = --model ] && [ "${3-}" = haiku ]; then
+  printf 'CLAUDE_CONFIG_DIR=%s PWD=%s %s\n' "${CLAUDE_CONFIG_DIR-}" "$PWD" "$*" >> "$here/renew.log"
+  echo 'ok example-user@example.invalid'; echo 'example-user@example.invalid' >&2
+  saved="$CLAUDE_CONFIG_DIR/projects/$(printf '%s' "$PWD" | tr -c 'A-Za-z0-9' '-')"
+  mkdir -p -- "$saved" && echo '{}' > "$saved/example.jsonl"; echo '{}' > "$PWD/left"
+  [ ! -e @T@/ts/slow-renew ] || sleep 40
   if [ -e "$here/refresh-ms" ]; then
     now=$(date +%s%3N)
     printf '{"claudeAiOauth":{"accessToken":"example-access-refreshed","refreshToken":"example-refresh-refreshed","expiresAt":%s,"refreshTokenExpiresAt":%s}}' \
@@ -11223,15 +11272,77 @@ case $(cat "$here/mode" 2>/dev/null) in
     for _ in $(seq 1 90); do grep -q example-access-refreshed "$src" && break; sleep 0.5; done
     stat -c %i "$src" > "$here/signin.inode.2"; cat "$src" > "$here/signin.copy"
     result 'Verdict: accept\nhead' ;;
+  # An author (R84): it changes a file, removes one and makes a binary one in the tree the view binds
+  # at its cwd; `author-big` also makes a file over the patch's bound, `author-moved` also writes an
+  # untracked file into this host's cwd, as if the worktree moved during the launch.
+  author | author-big | author-moved) init
+    w=(); m=$(cat @T@/ts/bwrap.count); mapfile -t w < @T@/ts/bwrap.$m
+    dir= tree=
+    for ((i = 1; i < ${#w[@]}; i++)); do [ "${w[i-1]}" = --chdir ] && dir=${w[i]}; done
+    for ((i = 2; i < ${#w[@]}; i++)); do [ "${w[i-2]}" = --bind ] && [ "${w[i]}" = "$dir" ] && tree=${w[i-1]}; done
+    printf 'changed\n' > "$tree/a.txt"; rm -f -- "$tree/b.txt"; printf 'new\0\1\2\377\n' > "$tree/c.bin"
+    case $(cat "$here/mode") in
+      author-big) head -c 9000000 /dev/urandom > "$tree/big.bin" ;;
+      author-moved) echo moved > "$dir/moved.txt" ;;
+    esac
+    result 'done' ;;
   *) init; result 'Verdict: accept\nhead' ;;
 esac
 "#;
+/// The stand-in `agy` of the PC: records its words (NUL-separated), its environment and the sign-in
+/// bound into its view; its `--print /usage` call (the PC's side renews with it, `run-limits.md` R22)
+/// is counted apart and, with `renew-to`, writes that file as the renewed token.
+const PC_AGY: &str = r#"#!/bin/bash
+here=$(dirname "$(readlink -f "$0")")
+tok=$HOME/.gemini/antigravity-cli/antigravity-oauth-token
+if [ "${2-}" = /usage ]; then
+  r=$(( $(cat "$here/renew.count" 2>/dev/null || echo 0) + 1 )); echo $r > "$here/renew.count"
+  { env | sort; printf 'ARGS=%s\n' "$*"; } > "$here/renew.env.$r"
+  cp -- "$tok" "$here/renew.given.$r" 2>/dev/null
+  [ ! -e "$here/renew-to" ] || cat "$here/renew-to" > "$tok"
+  [ ! -e "$here/renew-hang" ] || { echo 1000 > @T@/clock; sleep 600; }
+  exit 0
+fi
+n=$(( $(cat "$here/agy.count" 2>/dev/null || echo 0) + 1 )); echo $n > "$here/agy.count"
+env | sort > "$here/agy.env.$n"; printf '%s\0' "$@" > "$here/agy.args.$n"
+cat > "$here/agy.stdin.$n"
+w=(); m=$(cat @T@/ts/bwrap.count); mapfile -t w < @T@/ts/bwrap.$m
+for ((i = 2; i < ${#w[@]}; i++)); do
+  if [ "${w[i]}" = "$tok" ] && [ "${w[i-2]}" = --ro-bind ]; then
+    cat -- "${w[i-1]}" > "$here/agy.token.$n"; stat -c %a "${w[i-1]}" > "$here/agy.token.mode.$n"
+  fi
+done
+cid=$(cat /proc/sys/kernel/random/uuid)
+printf '{"event":"init","conversation_id":"%s","init":{"model":"m","cwd":"/x","tools":[],"permission_mode":"always-proceed"}}\n' "$cid"
+printf '{"event":"step_update","step_update":{"conversation_id":"%s","step_index":0,"state":"DONE","step_type":"user_input"}}\n' "$cid"
+printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"Verdict: accept\\nhead","duration_seconds":1,"num_turns":1,"usage":{"input_tokens":1,"output_tokens":1,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":2}}}\n' "$cid"
+"#;
+/// The stand-in `codex` of the PC: records its words (NUL-separated), its prompt, its environment and
+/// the `auth.json` bound into its view.
+const PC_CODEX: &str = r#"#!/bin/bash
+here=$(dirname "$(readlink -f "$0")")
+n=$(( $(cat "$here/codex.count" 2>/dev/null || echo 0) + 1 )); echo $n > "$here/codex.count"
+env | sort > "$here/codex.env.$n"; printf '%s\0' "$@" > "$here/codex.args.$n"; cat > "$here/codex.prompt.$n"
+auth=$CODEX_HOME/auth.json
+w=(); m=$(cat @T@/ts/bwrap.count); mapfile -t w < @T@/ts/bwrap.$m
+for ((i = 2; i < ${#w[@]}; i++)); do
+  if [ "${w[i]}" = "$auth" ] && [ "${w[i-2]}" = --ro-bind ]; then
+    cat -- "${w[i-1]}" > "$here/codex.auth.$n"; stat -c %a "${w[i-1]}" > "$here/codex.auth.mode.$n"
+  fi
+done
+tid=$(cat /proc/sys/kernel/random/uuid)
+printf '{"type":"thread.started","thread_id":"%s"}\n' "$tid"
+printf '{"type":"turn.started"}\n'
+printf '{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"Verdict: accept\\nhead"}}\n'
+printf '{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":50}}\n'
+"#;
 /// Programs of the system that the PC's side needs, linked into `pcsys`: the stage account's `PATH`
 /// holds these and the stand-ins, so a program the test removes is missing there.
-const PC_TOOLS: [&str; 35] = [
+const PC_TOOLS: [&str; 36] = [
     "bash", "sh", "git", "tar", "od", "tr", "find", "timeout", "nice", "cat", "mkdir", "cp",
     "chmod", "touch", "rm", "date", "sleep", "seq", "head", "readlink", "mv", "dirname", "id",
     "env", "ls", "grep", "wc", "sort", "uname", "rmdir", "basename", "tail", "true", "tee", "stat",
+    "mktemp",
 ];
 fn on_path(name: &str) -> String {
     let path = std::env::var("PATH").unwrap_or_default();
@@ -11294,6 +11405,10 @@ impl Fake {
             ("bwrap", PC_BWRAP),
             ("python3", PC_PYTHON),
             ("claude", PC_CLAUDE),
+            ("agy", PC_AGY),
+            ("codex", PC_CODEX),
+            ("codex-exec-server", "#!/bin/sh\nexit 0\n"),
+            ("codex-code-mode-host", "#!/bin/sh\nexit 0\n"),
             (
                 "nproc",
                 "#!/bin/sh\ncat @T@/ts/cpus 2>/dev/null || echo 4\n",
@@ -11325,7 +11440,7 @@ impl Fake {
                 self.t.join("pcsys").join(to),
             );
         }
-        for name in ["bwrap", "python3", "claude", "flock"] {
+        for name in ["bwrap", "python3", "claude", "flock", "agy", "codex"] {
             let _ = std::os::unix::fs::symlink(
                 self.t.join("pcbin").join(name),
                 self.t.join("pcsys").join(name),
@@ -11370,6 +11485,10 @@ impl Fake {
         self.env.push(("PATH".into(), path));
         self.env.push(("USER".into(), "root".into()));
         self.env.push(("LOGNAME".into(), "root".into()));
+        // The store the placement reads the holds on host `pc` from (R58): none is held.
+        if self.ont.is_none() {
+            self.ont = Some(FakeOnt::default());
+        }
         self.pc_policy(true);
         let mut open = self.open_policy();
         open["hosts"] = self.hosts(true);
@@ -11424,7 +11543,10 @@ impl Fake {
     }
     fn ts_launches(&self) -> Vec<(u32, String)> {
         let rest = |a: &String| {
-            !a.contains("ap-stage-probe") && !a.contains("ap-stage-fetch") && a.starts_with("ssh")
+            !a.contains("ap-stage-probe")
+                && !a.contains("ap-stage-fetch")
+                && !a.contains("ap-stage-patch")
+                && a.starts_with("ssh")
         };
         self.ts_calls()
             .into_iter()
@@ -11460,6 +11582,678 @@ fn pc_ok(f: &mut Fake, out: &str) -> Value {
     assert_eq!(status, 0, "{v}");
     assert_eq!(v["host"], "pc", "{} {}", f.ts("stderr.3"), f.ts("stderr.2"));
     v
+}
+
+/// The `base64url` of `bytes`, without padding.
+fn b64url(bytes: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for c in bytes.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..=c.len() {
+            out.push(A[((n >> (18 - 6 * i)) & 63) as usize] as char);
+        }
+    }
+    out
+}
+/// A synthetic Codex `auth.json` whose access token is a JWT ending `ends_in` seconds from now.
+fn codex_auth_ending(ends_in: i64) -> Value {
+    let exp = i64::try_from(wall_ms() / 1_000).unwrap() + ends_in;
+    let jwt = format!(
+        "{}.{}.synthetic-signature",
+        b64url(br#"{"alg":"none"}"#),
+        b64url(json!({"exp": exp}).to_string().as_bytes())
+    );
+    let mut auth = synthetic_codex_auth();
+    auth["tokens"]["access_token"] = json!(jwt);
+    auth
+}
+impl Fake {
+    /// The policy of `pc()` that also allows the `agy` and `codex` models and accounts of the tests.
+    fn pc_runtimes(&mut self) {
+        let mut p = self.open_policy();
+        p["hosts"] = self.hosts(true);
+        p["models"]["allowed"]
+            .as_array_mut()
+            .unwrap()
+            .extend([json!(AGY_MODEL), json!(CODEX_MODEL)]);
+        p["accounts"]["agy"] = json!([self.p("g1")]);
+        p["accounts"]["codex"] = json!([self.p("c1")]);
+        self.policy_is(&p);
+    }
+    /// A stage of runtime `agy` or `codex` with `role`, `host` `pc` and `limits` of a scratch directory.
+    fn pc_other(&self, runtime: &str, role: &str, out: &str) -> Value {
+        let mut r = if runtime == "agy" {
+            self.agy(out)
+        } else {
+            self.codex(out)
+        };
+        r["role"] = json!(role);
+        r["host"] = json!("pc");
+        r["limits"] = json!({"scratch": self.p("scratch")});
+        r["timeout_seconds"] = json!(600);
+        r
+    }
+    /// The PC stage account's Codex sign-in, its access token ending `ends_in` seconds from now.
+    fn pc_codex(&self, ends_in: i64) {
+        std::fs::create_dir_all(self.t.join("pchome/.codex")).unwrap();
+        std::fs::write(
+            self.t.join("pchome/.codex/auth.json"),
+            codex_auth_ending(ends_in).to_string(),
+        )
+        .unwrap();
+    }
+    /// The PC stage account's `agy` token file.
+    fn pc_agy(&self, token: &str) -> PathBuf {
+        let file = self
+            .t
+            .join("pchome/.gemini/antigravity-cli/antigravity-oauth-token");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, token).unwrap();
+        file
+    }
+    /// What a stand-in CLI of the PC recorded under `<name>.<n>`, or its words (NUL-separated).
+    fn pc_seen(&self, name: &str) -> String {
+        std::fs::read_to_string(self.t.join("pcbin").join(name)).unwrap_or_default()
+    }
+    fn pc_words(&self, name: &str) -> Vec<String> {
+        self.pc_seen(name)
+            .split('\0')
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+    /// The stage's home on the PC of launch `n`: the session its words carry.
+    fn pc_home(&self, n: u32) -> String {
+        format!("{}/homes/{}", self.p("pcwork"), self.launch_words(n)[10])
+    }
+    /// The words of the CLI in launch `n`: after the request's `env` words.
+    fn pc_cli_words(&self, n: u32) -> Vec<String> {
+        let w = self.launch_words(n);
+        let env: usize = w[17].parse().unwrap();
+        w[18 + env..].to_vec()
+    }
+}
+/// A stage that was admitted on the PC and ran there, with its launch's number.
+fn pc_other_ok(f: &mut Fake, runtime: &str, role: &str, out: &str) -> (Value, u32) {
+    let (v, status) = f.run(&f.pc_other(runtime, role, out)).unwrap();
+    assert_eq!(status, 0, "{runtime} {role} {v}");
+    assert_eq!(
+        (&v["host"], &v["host_reason"], &v["state"]),
+        (&json!("pc"), &Value::Null, &json!("ok")),
+        "{runtime} {role} {v} {}",
+        f.ts("stderr.3")
+    );
+    let launches = f.ts_launches();
+    assert_eq!(launches.len(), 1, "{runtime} {role}");
+    (v, launches[0].0)
+}
+
+// spec: specs/ap/run.md#R79
+#[test]
+fn pc_r79_agy_and_codex_reviewers_and_writers_run_on_the_pc_with_their_own_words() {
+    for runtime in ["agy", "codex"] {
+        for role in ["reviewer", "writer"] {
+            let mut f = Fake::new();
+            f.pc();
+            f.pc_runtimes();
+            f.pc_agy(&agy_token("a", &agy_stamp(7_200)));
+            f.pc_codex(7_200);
+            let (v, n) = pc_other_ok(&mut f, runtime, role, "x.md");
+            assert_eq!(v["runtime"], runtime);
+            assert_eq!(v["account"], "pc-stage");
+            assert!(v["home"].is_null(), "no home of this host: {v}");
+            // The view of the writer's tree is read-only, a reviewer's is not (R78).
+            let words = f.launch_words(n);
+            assert_eq!(words[14], role);
+            let cli = f.pc_cli_words(n);
+            let config = if runtime == "agy" {
+                format!("stage@pc-1:{}/.gemini/antigravity-cli", f.p("pchome"))
+            } else {
+                format!("stage@pc-1:{}/.codex", f.p("pchome"))
+            };
+            assert_eq!(v["attempts"][0]["pc_config"], config);
+            // The CLI's own words, none of Claude's.
+            assert_eq!(cli[0], runtime);
+            assert!(!cli.contains(&"--".to_owned()), "no leading `--`: {cli:?}");
+            let seen = if runtime == "agy" {
+                assert_eq!(&cli[1..3], ["--print", "/ap-prompt"], "{cli:?}");
+                f.pc_words("agy.args.1")
+            } else {
+                assert_eq!(&cli[1..3], ["exec", "--json"], "{cli:?}");
+                assert_eq!(cli.last().unwrap(), "-");
+                f.pc_words("codex.args.1")
+            };
+            if runtime == "agy" {
+                // The prompt is the CLI's argument, in place of the placeholder; its input is empty.
+                assert_eq!(seen[..2], ["--print", "review this\n"], "{seen:?}");
+                assert_eq!(f.pc_seen("agy.stdin.1"), "");
+                assert_eq!(f.pc_seen("agy.count").trim(), "1");
+            } else {
+                assert_eq!(f.pc_seen("codex.prompt.1"), "review this\n");
+                assert_eq!(&seen[..2], ["exec", "--json"]);
+                assert!(seen.contains(&CODEX_MODEL.to_owned()));
+                assert!(seen.contains(&f.p("cwd")));
+            }
+            let stderr = std::fs::read_to_string(f.p("x.md.err")).unwrap_or_default();
+            assert!(!stderr.contains("synthetic"), "{stderr}");
+        }
+    }
+}
+
+// spec: specs/ap/run.md#R79
+// spec: specs/ap/pc-egress.md#R6
+#[test]
+fn pc_r79_the_proxys_words_of_agy_and_codex_hold_their_model_hosts() {
+    for (runtime, want) in [
+        (
+            "agy",
+            "daily-cloudcode-pa.googleapis.com,www.googleapis.com,oauth2.googleapis.com,aicode.googleapis.com",
+        ),
+        ("codex", "chatgpt.com,api.openai.com"),
+    ] {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_runtimes();
+        f.pc_agy(&agy_token("a", &agy_stamp(7_200)));
+        f.pc_codex(7_200);
+        let (_, n) = pc_other_ok(&mut f, runtime, "reviewer", "x.md");
+        let words = f.launch_words(n);
+        assert_eq!(&words[11..17].join(" ")[..7], "outside");
+        assert_eq!(words[14], "reviewer");
+        assert_eq!(words[15], want, "{runtime}");
+        assert!(!words[15].contains("anthropic"));
+        // The program the PC ran got the same words.
+        let argv = f.ts("outside.argv");
+        assert!(argv.lines().any(|l| l == want), "{argv}");
+    }
+}
+
+// spec: specs/ap/run.md#R80
+#[test]
+fn pc_r80_a_codex_stage_sees_its_sign_in_derived_without_a_refresh_token() {
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_runtimes();
+    f.pc_codex(7_200);
+    let account_file = f.t.join("pchome/.codex/auth.json");
+    let before = std::fs::read(&account_file).unwrap();
+    let (_, n) = pc_other_ok(&mut f, "codex", "reviewer", "x.md");
+    let home = f.pc_home(n);
+    let derived = f.pc_seen("codex.auth.1");
+    assert!(!derived.is_empty(), "the derived file was bound");
+    let v: Value = serde_json::from_str(&derived).unwrap();
+    assert!(v.get("refresh_token").is_none(), "{derived}");
+    assert_eq!(v["tokens"]["refresh_token"], "");
+    assert_eq!(v["tokens"]["account_id"], "synthetic-account-id");
+    assert!(!derived.contains("synthetic-top-refresh-token"));
+    assert!(!derived.contains("synthetic-inner-refresh-token"));
+    assert_eq!(f.pc_seen("codex.auth.mode.1").trim(), "600");
+    // The account's file is read once and never bound, written or renamed.
+    assert_eq!(std::fs::read(&account_file).unwrap(), before);
+    let bwrap = f.ts("bwrap.1");
+    assert!(
+        !bwrap.lines().any(|l| l == account_file.to_str().unwrap()),
+        "{bwrap}"
+    );
+    assert!(bwrap.lines().any(|l| l == format!("{home}/auth.json")));
+    // The environment is the CLI's home, the account's `HOME`; no configuration is copied.
+    let env = f.pc_seen("codex.env.1");
+    assert!(
+        env.lines().any(|l| l == format!("CODEX_HOME={home}")),
+        "{env}"
+    );
+    assert!(
+        env.lines().any(|l| l == format!("HOME={}", f.p("pchome"))),
+        "{env}"
+    );
+    assert!(!env.contains("CLAUDE_CONFIG_DIR"), "{env}");
+    assert!(!Path::new(&format!("{home}/config.toml")).exists());
+    // The two helpers are seen beside the program.
+    for helper in ["codex-exec-server", "codex-code-mode-host"] {
+        let src = f.p(&format!("pcbin/{helper}"));
+        let dst = f.p(&format!("pcsys/{helper}"));
+        let words: Vec<&str> = bwrap.lines().collect();
+        assert!(
+            words.windows(3).any(|w| w == ["--ro-bind", &src, &dst]),
+            "{helper} {bwrap}"
+        );
+    }
+    // The derived file goes with the call's directory.
+    for _ in 0..100 {
+        if std::fs::read_dir(f.t.join("pcwork/tmp"))
+            .unwrap()
+            .next()
+            .is_none()
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        std::fs::read_dir(f.t.join("pcwork/tmp"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    no_sign_in_on_stderr(&f, "x.md");
+}
+
+// spec: specs/ap/run-limits.md#R22
+#[test]
+fn pc_r22_an_agy_stage_sees_its_token_derived_without_a_refresh_token() {
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_runtimes();
+    let token = json!({"auth_method": "oauth", "refresh_token": "synthetic-top-refresh",
+        "token": {"access_token": "synthetic-access-keep", "refresh_token": "synthetic-inner-refresh",
+        "token_type": "Bearer", "expiry": agy_stamp(7_200)}})
+    .to_string();
+    let account_file = f.pc_agy(&token);
+    let (_, n) = pc_other_ok(&mut f, "agy", "reviewer", "x.md");
+    let home = f.pc_home(n);
+    // No renewal for a token that ends after the bound: no call of the CLI but the stage's own.
+    assert_eq!(f.pc_seen("renew.count"), "");
+    let derived = f.pc_seen("agy.token.1");
+    let v: Value = serde_json::from_str(&derived).unwrap();
+    assert_eq!(v["token"]["access_token"], "synthetic-access-keep");
+    assert_eq!(v["auth_method"], "oauth");
+    assert!(!derived.contains("refresh_token") && !derived.contains("synthetic-top-refresh"));
+    assert_eq!(f.pc_seen("agy.token.mode.1").trim(), "600");
+    assert_eq!(std::fs::read_to_string(&account_file).unwrap(), token);
+    let bwrap = f.ts("bwrap.1");
+    assert!(
+        !bwrap.lines().any(|l| l == account_file.to_str().unwrap()),
+        "{bwrap}"
+    );
+    assert!(
+        bwrap
+            .lines()
+            .any(|l| l == format!("{home}/.gemini/antigravity-cli/antigravity-oauth-token"))
+    );
+    let env = f.pc_seen("agy.env.1");
+    for want in [
+        format!("HOME={home}"),
+        "AGY_CLI_DISABLE_AUTO_UPDATE=1".to_owned(),
+        format!("RUSTUP_HOME={}/.rustup", f.p("pchome")),
+        format!("CARGO_HOME={}/.cargo", f.p("pchome")),
+    ] {
+        assert!(env.lines().any(|l| l == want), "{want} {env}");
+    }
+    assert!(
+        !env.contains("CLAUDE_CONFIG_DIR") && !env.contains("CODEX_HOME"),
+        "{env}"
+    );
+    no_sign_in_on_stderr(&f, "x.md");
+}
+
+// spec: specs/ap/run-limits.md#R22
+// spec: specs/ap/run-limits.md#R21
+#[test]
+fn pc_r22_a_due_agy_token_is_renewed_in_a_renewal_home_and_the_account_file_stays() {
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_runtimes();
+    // Ends within the bound (600 s) and 10 s: due.
+    let old = agy_token("old", &agy_stamp(100));
+    let account_file = f.pc_agy(&old);
+    let renewed = agy_token("new", &agy_stamp(7_200));
+    std::fs::write(f.t.join("pcbin/renew-to"), &renewed).unwrap();
+    let (_, n) = pc_other_ok(&mut f, "agy", "reviewer", "x.md");
+    let home = f.pc_home(n);
+    assert_eq!(f.pc_seen("renew.count").trim(), "1");
+    // The call: `env -i` with `PATH`, the renewal home as `HOME` and the CLI's own variable.
+    let call = f.pc_seen("renew.env.1");
+    let lines: Vec<&str> = call
+        .lines()
+        .filter(|l| !l.starts_with("PWD=") && !l.starts_with("SHLVL=") && !l.starts_with('_'))
+        .collect();
+    assert!(
+        lines.contains(&format!("HOME={home}.renew").as_str()),
+        "{call}"
+    );
+    assert!(lines.contains(&"AGY_CLI_DISABLE_AUTO_UPDATE=1"), "{call}");
+    assert!(lines.contains(&"ARGS=--print /usage"), "{call}");
+    assert!(
+        lines.iter().all(|l| ["ARGS=", "AGY_", "HOME=", "PATH="]
+            .iter()
+            .any(|p| l.starts_with(p))),
+        "{call}"
+    );
+    // The copy the CLI was given holds the account's object with its end in the past.
+    let given: Value = serde_json::from_str(&f.pc_seen("renew.given.1")).unwrap();
+    assert_eq!(given["token"]["expiry"], "2000-01-01T00:00:00Z");
+    assert_eq!(given["token"]["access_token"], "synthetic-access-old");
+    // The stage's token is derived from the renewed copy, without any refresh token.
+    let derived = f.pc_seen("agy.token.1");
+    assert!(
+        derived.contains("synthetic-access-new") && !derived.contains("old"),
+        "{derived}"
+    );
+    assert!(!derived.contains("refresh_token"), "{derived}");
+    // The account's file is untouched, and the renewal home is gone and in no view.
+    assert_eq!(std::fs::read_to_string(&account_file).unwrap(), old);
+    assert!(!Path::new(&format!("{home}.renew")).exists());
+    assert!(!f.ts("bwrap.1").contains(".renew"));
+
+    // A renewal that changes nothing: the stage's token is derived from the account's bytes, the
+    // renewal home goes all the same, and the call is still `ok`.
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_runtimes();
+    let account_file = f.pc_agy(&old);
+    let (_, n) = pc_other_ok(&mut f, "agy", "reviewer", "x.md");
+    let home = f.pc_home(n);
+    assert_eq!(f.pc_seen("renew.count").trim(), "1");
+    assert!(f.pc_seen("agy.token.1").contains("synthetic-access-old"));
+    assert!(!f.pc_seen("agy.token.1").contains("refresh_token"));
+    assert_eq!(std::fs::read_to_string(&account_file).unwrap(), old);
+    assert!(!Path::new(&format!("{home}.renew")).exists());
+}
+
+// spec: specs/ap/run.md#R58
+// spec: specs/ap/run.md#R79
+#[test]
+fn pc_r58_a_codex_token_ending_within_the_bound_and_300_seconds_runs_here() {
+    // timeout 600 s + 300 s: ends at 800 s, 900 s: too soon, 1_000 s: enough.
+    for (ends_in, on_pc) in [(800, false), (880, false), (1_000, true)] {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_runtimes();
+        f.pc_codex(ends_in);
+        let (v, status) = f.run(&f.pc_other("codex", "reviewer", "x.md")).unwrap();
+        assert_eq!(status, 0, "{v}");
+        assert_eq!(v["state"], "ok", "{v}");
+        let probe = probe_out(&f);
+        let expires: Vec<&str> = probe
+            .lines()
+            .filter_map(|l| l.strip_prefix("expires "))
+            .collect();
+        assert!(
+            expires.len() == 1 && expires[0].parse::<u64>().is_ok(),
+            "{probe}"
+        );
+        assert!(!probe.contains("synthetic"), "{probe}");
+        assert!(probe.contains("programs yes yes yes"), "{probe}");
+        if on_pc {
+            assert_eq!(
+                (&v["host"], &v["host_reason"]),
+                (&json!("pc"), &Value::Null),
+                "{v}"
+            );
+            assert_eq!(f.ts_launches().len(), 1);
+        } else {
+            assert_eq!(
+                (&v["host"], &v["host_reason"]),
+                (&json!("local"), &json!("pc_not_ready")),
+                "{v}"
+            );
+            assert!(f.here_ran() && f.ts_launches().is_empty(), "{ends_in}");
+            assert_eq!(f.launches.len(), 1);
+            assert_eq!(v["account"], f.p("c1"));
+        }
+        // The probe never renews: no call of the CLI.
+        assert_eq!(
+            f.pc_seen("codex.count").trim(),
+            if on_pc { "1" } else { "" }
+        );
+    }
+    // No sign-in at all, or one without a number: here, with the same reason.
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_runtimes();
+    let (v, _) = f.run(&f.pc_other("codex", "reviewer", "x.md")).unwrap();
+    assert_eq!(
+        (&v["host"], &v["host_reason"]),
+        (&json!("local"), &json!("pc_not_ready")),
+        "{v}"
+    );
+    assert!(f.here_ran() && f.ts_launches().is_empty());
+}
+
+// spec: specs/ap/run.md#R58
+// spec: specs/ap/run-limits.md#R22
+#[test]
+fn pc_r58_an_agy_stage_has_no_sign_in_decision_in_the_placement() {
+    // No token file on the PC at all: the placement still puts the stage there, and the PC's side
+    // ends before the CLI (exit 3), which R62's way back covers.
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_runtimes();
+    let (v, status) = f.run(&f.pc_other("agy", "reviewer", "x.md")).unwrap();
+    assert_eq!(status, 0, "{v}");
+    assert_eq!(v["host_reason"], "pc_lost", "{v}");
+    assert_eq!(v["attempts"][0]["host"], "pc");
+    let probe = probe_out(&f);
+    assert!(
+        probe.contains("expires -\n") && probe.contains("programs yes yes yes"),
+        "{probe}"
+    );
+}
+
+// spec: specs/ap/run.md#R58
+// spec: specs/ap/run.md#R79
+#[test]
+fn pc_r58_a_codex_token_that_is_no_jwt_gives_no_end_and_runs_here() {
+    let exp = json!({"exp": 4_102_444_800_u64}).to_string();
+    let payload = b64url(exp.as_bytes());
+    let header = b64url(br#"{"alg":"none"}"#);
+    for (case, token) in [
+        ("payload alone", payload.clone()),
+        ("no signature", format!("{header}.{payload}")),
+        ("empty signature", format!("{header}.{payload}.")),
+        (
+            "header not json",
+            format!("{}.{payload}.sig", b64url(b"nope")),
+        ),
+        (
+            "header not an object",
+            format!("{}.{payload}.sig", b64url(b"[1]")),
+        ),
+        ("one part too many", format!("{header}.{payload}.sig.more")),
+        (
+            "signature of length 1 mod 4",
+            format!("{header}.{payload}.abcde"),
+        ),
+        (
+            "exp a float",
+            format!("{header}.{}.sig", b64url(br#"{"exp":4102444800.5}"#)),
+        ),
+        (
+            "exp a string",
+            format!("{header}.{}.sig", b64url(br#"{"exp":"4102444800"}"#)),
+        ),
+        (
+            "exp a bool",
+            format!("{header}.{}.sig", b64url(br#"{"exp":true}"#)),
+        ),
+        (
+            "signature with a foreign character",
+            format!("{header}.{payload}.!"),
+        ),
+        (
+            "payload with a foreign character",
+            format!("{header}.{payload}!.sig"),
+        ),
+        (
+            "header with a foreign character",
+            format!("{header}*.{payload}.sig"),
+        ),
+    ] {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_runtimes();
+        let mut auth = synthetic_codex_auth();
+        auth["tokens"]["access_token"] = json!(token);
+        std::fs::create_dir_all(f.t.join("pchome/.codex")).unwrap();
+        std::fs::write(f.t.join("pchome/.codex/auth.json"), auth.to_string()).unwrap();
+        let (v, status) = f.run(&f.pc_other("codex", "reviewer", "x.md")).unwrap();
+        assert_eq!(status, 0, "{case} {v}");
+        assert_eq!(
+            (&v["host"], &v["host_reason"]),
+            (&json!("local"), &json!("pc_not_ready")),
+            "{case} {v}"
+        );
+        assert!(probe_out(&f).contains("expires -\n"), "{case}");
+        assert!(f.here_ran() && f.ts_launches().is_empty(), "{case}");
+    }
+}
+
+// spec: specs/ap/run-limits.md#R22
+// spec: specs/ap/run-limits.md#R21
+#[test]
+fn pc_r22_a_stage_stopped_during_the_renewal_leaves_no_renewal_home() {
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_runtimes();
+    let old = agy_token("old", &agy_stamp(100));
+    let account_file = f.pc_agy(&old);
+    // The renewal call hangs and moves the clock past the bound: `ap run` stops the launch.
+    std::fs::write(f.t.join("pcbin/renew-hang"), "").unwrap();
+    let (v, status) = f.run(&f.pc_other("agy", "reviewer", "x.md")).unwrap();
+    assert_eq!(status, 0, "{v}");
+    assert_eq!(v["attempts"][0]["host"], "pc", "{v}");
+    assert_ne!(v["attempts"][0]["state"], "ok", "{v}");
+    assert_eq!(f.pc_seen("renew.count").trim(), "1");
+    let homes = f.t.join("pcwork/homes");
+    let mut left = vec![];
+    for _ in 0..100 {
+        left = std::fs::read_dir(&homes)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".renew"))
+            .collect();
+        if left.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(left.is_empty(), "{left:?}");
+    assert_eq!(std::fs::read_to_string(&account_file).unwrap(), old);
+}
+
+// spec: specs/ap/run.md#R80
+// spec: specs/ap/run-limits.md#R22
+#[test]
+fn pc_r80_a_missing_linked_oversized_or_bad_sign_in_exits_3_and_one_launch_runs_here() {
+    type Setup = Box<dyn Fn(&Fake)>;
+    let big = |mut v: Value| {
+        v["padding"] = json!("x".repeat(70_000));
+        v.to_string()
+    };
+    let cases: Vec<(&str, &str, Setup)> = vec![
+        ("agy", "missing", Box::new(|_| {})),
+        (
+            "agy",
+            "linked",
+            Box::new(|f| {
+                let real = f.t.join("real-token");
+                std::fs::write(&real, agy_token("x", &agy_stamp(7_200))).unwrap();
+                let file = f.pc_agy("");
+                std::fs::remove_file(&file).unwrap();
+                std::os::unix::fs::symlink(&real, &file).unwrap();
+            }),
+        ),
+        (
+            "agy",
+            "oversized",
+            Box::new(move |f| {
+                f.pc_agy(&big(serde_json::from_str(&agy_token(
+                    "x",
+                    &agy_stamp(7_200),
+                ))
+                .unwrap()));
+            }),
+        ),
+        (
+            "agy",
+            "bad",
+            Box::new(|f| {
+                f.pc_agy("not json");
+            }),
+        ),
+        // `NaN` is no JSON: a derived file would carry it into the stage's view.
+        (
+            "agy",
+            "nan",
+            Box::new(|f| {
+                f.pc_agy(&format!(
+                    r#"{{"metadata":NaN,"token":{{"access_token":"a","expiry":"{}"}}}}"#,
+                    agy_stamp(7_200)
+                ));
+            }),
+        ),
+        (
+            "codex",
+            "nan",
+            Box::new(|f| {
+                f.pc_codex(7_200);
+                let file = f.t.join("pchome/.codex/auth.json");
+                let text = std::fs::read_to_string(&file).unwrap();
+                std::fs::write(&file, text.replacen('{', r#"{"metadata":NaN,"#, 1)).unwrap();
+            }),
+        ),
+        (
+            "codex",
+            "linked",
+            Box::new(|f| {
+                f.pc_codex(7_200);
+                let file = f.t.join("pchome/.codex/auth.json");
+                let real = f.t.join("real-auth");
+                std::fs::rename(&file, &real).unwrap();
+                std::os::unix::fs::symlink(&real, &file).unwrap();
+            }),
+        ),
+        (
+            "codex",
+            "oversized",
+            Box::new(|f| {
+                let mut v = codex_auth_ending(7_200);
+                v["padding"] = json!("x".repeat(70_000));
+                std::fs::create_dir_all(f.t.join("pchome/.codex")).unwrap();
+                std::fs::write(f.t.join("pchome/.codex/auth.json"), v.to_string()).unwrap();
+            }),
+        ),
+    ];
+    for (runtime, case, setup) in cases {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_runtimes();
+        setup(&f);
+        let (v, status) = f.run(&f.pc_other(runtime, "reviewer", "x.md")).unwrap();
+        assert_eq!(status, 0, "{runtime} {case} {v}");
+        let attempts = v["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 2, "{runtime} {case} {v}");
+        assert_eq!(
+            (&attempts[0]["host"], &attempts[1]["host"]),
+            (&json!("pc"), &json!("local"))
+        );
+        assert_ne!(attempts[0]["state"], "ok", "{runtime} {case}");
+        assert_eq!(
+            (&v["host"], &v["host_reason"]),
+            (&json!("local"), &json!("pc_lost")),
+            "{v}"
+        );
+        // The PC's side said why, on its standard error, and no CLI ran there.
+        let err = f.ts(&format!("stderr.{}", f.ts_launches()[0].0));
+        assert!(err.contains("stage: pc: sign-in"), "{runtime} {case} {err}");
+        assert_eq!(
+            f.pc_seen(&format!("{runtime}.count")),
+            "",
+            "{runtime} {case}"
+        );
+        assert_eq!(f.ts_launches().len(), 1);
+        // One launch here, the way back.
+        let here: Vec<_> = f
+            .launches
+            .iter()
+            .filter(|l| !l.contains(&"tailscale".to_owned()))
+            .collect();
+        assert_eq!(here.len(), 1, "{runtime} {case}");
+        assert_eq!(v["attempts"][1]["state"], "ok", "{runtime} {case} {v}");
+    }
 }
 
 // spec: specs/ap/run.md#R57
@@ -11561,24 +12355,28 @@ fn pc_r78_a_claude_reviewer_without_ont_role_and_a_writer_are_admitted() {
 }
 
 // spec: specs/ap/run.md#R78
+// spec: specs/ap/run.md#R79
 #[test]
 fn pc_r78_every_other_request_with_host_is_refused_before_any_effect() {
     let mut f = Fake::new();
     f.pc();
     let mut cases = vec![];
-    for role in ["implementer", "fixer"] {
-        cases.push((pc_stage(&f, role, "x.md"), "invalid_input@host"));
-    }
-    let mut agy = f.agy("x.md");
-    agy["host"] = json!("pc");
-    agy["limits"] = json!({"scratch": f.p("scratch")});
-    cases.push((agy, "invalid_input@host"));
-    // Codex is refused by the members it does not build, `host` among them.
-    let mut codex = f.codex("x.md");
-    codex["host"] = json!("pc");
-    cases.push((codex, "invalid_input@host"));
-    // A writer's `limits` name its scratch directory alone (R53), checked first.
+    // An implementer or a fixer of any runtime is admitted by R84 only under the conditions of a
+    // reviewer: one that is not plain is refused as a reviewer's is.
     std::fs::write(f.p("small.md"), "x").unwrap();
+    for role in ["implementer", "fixer"] {
+        let mut r = pc_stage(&f, role, "x.md");
+        r["mcp_config"] = json!([f.p("small.md")]);
+        cases.push((r, "invalid_input@host"));
+    }
+    for runtime in ["agy", "codex"] {
+        for role in ["implementer", "fixer"] {
+            let mut r = f.pc_other(runtime, role, "x.md");
+            r["limits"]["show"] = json!(["~/.config/gh"]);
+            cases.push((r, "invalid_input@host"));
+        }
+    }
+    // A writer's `limits` name its scratch directory alone (R53), checked first.
     for limits in [
         json!({"scratch": f.p("scratch"), "write": [f.p("cwd")]}),
         json!({"scratch": f.p("scratch"), "read_only": [f.p("small.md")]}),
@@ -12082,9 +12880,42 @@ fn pc_r59_the_sides_view_is_an_allow_list_and_the_proxy_comes_before_the_cli() {
     );
 }
 
-/// What the stand-in `claude auth status` logged on the PC, one line per call.
+/// What the stand-in renewal (R85) logged on the PC, one line per call.
 fn auth_log(f: &Fake) -> String {
-    std::fs::read_to_string(f.t.join("pcbin/auth.log")).unwrap_or_default()
+    std::fs::read_to_string(f.t.join("pcbin/renew.log")).unwrap_or_default()
+}
+/// The words of the renewal (R85) after the CLI's name.
+const RENEWAL: &str = "--print --model haiku --strict-mcp-config --disable-slash-commands ok";
+/// Each logged renewal ran with the account's configuration directory, in a scratch directory under
+/// it that is gone with the session the CLI saved for it, and `claude auth status` was never called.
+fn renewed_in_scratch(f: &Fake) {
+    let cfg = format!("{}/.claude", f.p("pchome"));
+    let log = auth_log(f);
+    assert!(!log.is_empty(), "no renewal");
+    for line in log.lines() {
+        let (head, words) = line.split_once(" --").unwrap();
+        assert_eq!(format!("--{words}"), RENEWAL, "{line}");
+        let pwd = head
+            .strip_prefix(&format!("CLAUDE_CONFIG_DIR={cfg} PWD="))
+            .unwrap_or_else(|| panic!("{line}"));
+        let scratch = pwd
+            .strip_prefix(&format!("{cfg}/ap-renew."))
+            .unwrap_or_else(|| panic!("{line}"));
+        assert!(!scratch.contains('/'), "{line}");
+        assert!(!Path::new(pwd).exists(), "{line}");
+        let saved: String = pwd
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        assert!(
+            !Path::new(&format!("{cfg}/projects/{saved}")).exists(),
+            "{line}"
+        );
+    }
+    assert!(
+        !f.t.join("pcbin/auth.log").exists(),
+        "`claude auth status` was called"
+    );
 }
 /// What the probe printed.
 fn probe_out(f: &Fake) -> String {
@@ -12114,7 +12945,7 @@ fn placed_here(f: &mut Fake, out: &str, reason: &str) -> Value {
     assert!(f.here_ran() && f.ts_launches().is_empty(), "{reason}");
     v
 }
-/// Nothing of the sign-in and nothing `claude auth status` printed reached `<out>.err` or the PC's
+/// Nothing of the sign-in and nothing the renewal (R85) printed reached `<out>.err` or the PC's
 /// standard error.
 fn no_sign_in_on_stderr(f: &Fake, out: &str) {
     let mut texts = vec![std::fs::read_to_string(f.p(&format!("{out}.err"))).unwrap_or_default()];
@@ -12151,6 +12982,7 @@ fn pc_r58_a_missing_cc_or_one_the_view_does_not_show_keeps_the_look_here() {
 }
 
 // spec: specs/ap/run.md#R58
+// spec: specs/ap/run.md#R85
 // spec: specs/ap/run-limits.md#R15
 #[test]
 fn pc_sign_in_r58_a_token_ending_within_the_bound_is_refreshed_and_the_look_lands_on_the_pc() {
@@ -12164,14 +12996,10 @@ fn pc_sign_in_r58_a_token_ending_within_the_bound_is_refreshed_and_the_look_land
         (json!("pc"), Value::Null),
         "{v}"
     );
-    // One refresh, by the probe, with the account's configuration directory.
+    // One renewal, by the probe, with the account's configuration directory.
     let log = auth_log(&f);
     assert_eq!(log.lines().count(), 1, "{log}");
-    assert!(
-        log.starts_with(&format!("CLAUDE_CONFIG_DIR={}/.claude ", f.p("pchome")))
-            && log.trim_end().ends_with("auth status"),
-        "{log}"
-    );
+    renewed_in_scratch(&f);
     // The probe printed the refreshed end, and nothing of the sign-in or of the refresh.
     let out = probe_out(&f);
     for w in ["example-user", "example-access", "sk-ant"] {
@@ -12210,6 +13038,7 @@ fn pc_sign_in_r58_a_token_left_unrefreshed_needs_only_300_seconds() {
     let mut f = Fake::new();
     f.pc();
     pc_ok(&mut f, "x.md");
+    assert!(!f.t.join("pcbin/renew.log").exists());
     assert!(!f.t.join("pcbin/auth.log").exists());
 }
 
@@ -12220,7 +13049,7 @@ fn pc_sign_in_r58_a_slow_refresh_is_not_pc_unreachable() {
     let mut f = Fake::new();
     f.pc();
     here_answers(&f);
-    f.ts_flag("slow-auth");
+    f.ts_flag("slow-renew");
     f.credentials(200_000, 90_000_000);
     placed_here(&mut f, "x.md", "pc_signed_out");
     // The refresh was cut at its 30 seconds; the probe still read the end.
@@ -12231,6 +13060,72 @@ fn pc_sign_in_r58_a_slow_refresh_is_not_pc_unreachable() {
         .find_map(|l| l.strip_prefix("expires "))
         .unwrap();
     assert!(end.parse::<u64>().is_ok(), "{out}");
+}
+
+// spec: specs/ap/run.md#R85
+// spec: specs/ap/run.md#R58
+#[test]
+fn pc_sign_in_r85_a_token_past_its_end_that_the_renewal_makes_later_places_the_look_on_the_pc() {
+    // The end's first reading is 2,279 seconds past; the renewal makes it about 8 hours ahead.
+    let mut f = Fake::new();
+    f.pc();
+    f.credentials(-2_279_000, 90_000_000);
+    std::fs::write(f.t.join("pcbin/refresh-ms"), "28795000").unwrap();
+    let v = pc_ok(&mut f, "x.md");
+    assert_eq!(
+        (v["host"].clone(), v["host_reason"].clone()),
+        (json!("pc"), Value::Null),
+        "{v}"
+    );
+    assert_eq!(v["attempts"][0]["host"], "pc", "{v}");
+    // One renewal, by the probe; the probe's `expires` is the second reading.
+    assert_eq!(auth_log(&f).lines().count(), 1);
+    renewed_in_scratch(&f);
+    let out = probe_out(&f);
+    let end: u128 = out
+        .lines()
+        .find_map(|l| l.strip_prefix("expires "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(end > now_ms() + 28_000_000, "{out}");
+    for w in ["example-", "SECRET", "sk-ant"] {
+        assert!(!out.contains(w), "{w}: {out}");
+    }
+    no_sign_in_on_stderr(&f, "x.md");
+}
+
+// spec: specs/ap/run.md#R85
+// spec: specs/ap/run.md#R58
+#[test]
+fn pc_sign_in_r85_a_renewal_that_does_not_help_keeps_the_look_here_signed_out() {
+    // Past its end, and the renewal leaves it so: here, `pc_signed_out`, after one renewal.
+    let mut f = Fake::new();
+    f.pc();
+    here_answers(&f);
+    f.credentials(-2_279_000, 90_000_000);
+    let v = placed_here(&mut f, "x.md", "pc_signed_out");
+    assert_eq!(v["attempts"][0]["host"], "local", "{v}");
+    assert_eq!(auth_log(&f).lines().count(), 1);
+    renewed_in_scratch(&f);
+    // Renewed, but still within 300 seconds of its end: here too.
+    let mut f = Fake::new();
+    f.pc();
+    here_answers(&f);
+    f.credentials(-2_279_000, 90_000_000);
+    std::fs::write(f.t.join("pcbin/refresh-ms"), "200000").unwrap();
+    placed_here(&mut f, "x.md", "pc_signed_out");
+    assert_eq!(auth_log(&f).lines().count(), 1);
+    renewed_in_scratch(&f);
+    let out = probe_out(&f);
+    let end: u128 = out
+        .lines()
+        .find_map(|l| l.strip_prefix("expires "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(end > now_ms() && end < now_ms() + 300_000, "{out}");
+    no_sign_in_on_stderr(&f, "x.md");
 }
 
 // spec: specs/ap/run.md#R59
@@ -12274,6 +13169,7 @@ fn pc_sign_in_r59_the_look_sees_a_derived_sign_in_without_the_refresh_token() {
 }
 
 // spec: specs/ap/run.md#R59
+// spec: specs/ap/run.md#R85
 // spec: specs/ap/run-limits.md#R15
 #[test]
 fn pc_sign_in_r59_the_derived_sign_in_is_rewritten_in_place_and_refreshed_near_its_end() {
@@ -12287,11 +13183,7 @@ fn pc_sign_in_r59_the_derived_sign_in_is_rewritten_in_place_and_refreshed_near_i
     // The probe made no call (its token outlived the look's bound); the PC's side made one.
     let log = auth_log(&f);
     assert_eq!(log.lines().count(), 1, "{log}");
-    assert!(
-        log.starts_with(&format!("CLAUDE_CONFIG_DIR={}/.claude ", f.p("pchome")))
-            && log.trim_end().ends_with("auth status"),
-        "{log}"
-    );
+    renewed_in_scratch(&f);
     let copy = std::fs::read_to_string(f.t.join("pcbin/signin.copy")).unwrap();
     assert!(copy.contains("example-access-refreshed"), "{copy}");
     assert!(!copy.contains("refreshToken"), "{copy}");
@@ -12638,6 +13530,125 @@ fn pc_r62_a_cut_here_after_the_way_back_moves_on_as_for_any_fresh_look() {
     );
 }
 
+/// The mode bits of `path`.
+fn mode_of(path: &str) -> u32 {
+    std::fs::metadata(path)
+        .unwrap_or_else(|e| panic!("{path}: {e}"))
+        .permissions()
+        .mode()
+        & 0o777
+}
+
+// spec: specs/ap/run.md#R83
+#[test]
+fn pc_r83_a_lost_launch_on_the_pc_keeps_its_stream_and_error_text_beside_the_record() {
+    for (case, flag, mode) in [
+        ("lost", Some("launch-lost"), ""),
+        ("cut", None, "cut"),
+        ("failed", Some("launch-fail"), ""),
+    ] {
+        let (f, v) = way_back_here(case, flag, mode, "answer", None);
+        let (stream, err) = (f.p("x.md.pc.stream.jsonl"), f.p("x.md.pc.err"));
+        // The PC attempt names both files; the launch here has no `evidence`.
+        assert_eq!(
+            v["attempts"][0]["evidence"],
+            json!({"stream": stream, "err": err}),
+            "{case} {v}"
+        );
+        assert!(v["attempts"][1].get("evidence").is_none(), "{case} {v}");
+        assert!(v.get("evidence").is_none(), "{case} {v}");
+        // Owner-only, as the record's other files; kept even when empty (an empty `<out>.err` of
+        // the launch here goes at the call's end, R11).
+        for path in [&stream, &err, &f.p("x.md.stream.jsonl")] {
+            assert_eq!(mode_of(path), 0o600, "{case} {path}");
+        }
+        let kept = std::fs::read_to_string(&stream).unwrap();
+        let here = std::fs::read_to_string(f.p("x.md.stream.jsonl")).unwrap();
+        assert_ne!(kept, here, "{case}: the launch here writes its own stream");
+        // The record on disk says the same.
+        let on_disk: Value =
+            serde_json::from_str(&std::fs::read_to_string(f.p("x.md.run.json")).unwrap()).unwrap();
+        assert_eq!(
+            on_disk["attempts"][0]["evidence"],
+            v["attempts"][0]["evidence"]
+        );
+        match case {
+            "lost" => {
+                assert_eq!(kept, "{\"type\":\"system\",\"subtype\":\"init\"}\n");
+                assert_eq!(
+                    std::fs::read_to_string(&err).unwrap(),
+                    "connection to pc-1 lost\n"
+                );
+                assert!(
+                    !std::fs::read_to_string(f.p("x.md.err"))
+                        .unwrap_or_default()
+                        .contains("pc-1"),
+                    "the launch here's error file is its own"
+                );
+            }
+            "cut" => assert!(kept.contains("rate_limit"), "{kept}"),
+            // Either may be empty.
+            _ => assert_eq!(kept, ""),
+        }
+    }
+}
+
+// spec: specs/ap/run.md#R83
+#[test]
+fn pc_r83_a_launch_on_the_pc_that_ended_ok_or_none_keeps_no_evidence() {
+    // Ended ok on the PC.
+    let mut f = Fake::new();
+    f.pc();
+    let v = pc_ok(&mut f, "x.md");
+    assert!(v["attempts"][0].get("evidence").is_none(), "{v}");
+    for name in ["x.md.pc.stream.jsonl", "x.md.pc.err"] {
+        assert!(!Path::new(&f.p(name)).exists(), "{name}");
+    }
+    // Never launched on the PC: placed here.
+    let mut f = Fake::new();
+    f.pc();
+    f.ts_flag("noping");
+    f.mode("a1", "answer");
+    std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+    let (v, status) = f.run(&f.look("x.md")).unwrap();
+    assert_eq!(status, 0, "{v}");
+    assert_eq!(v["host"], "local", "{v}");
+    assert_eq!(v["host_reason"], "pc_unreachable", "{v}");
+    assert!(
+        v["attempts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a.get("evidence").is_none()),
+        "{v}"
+    );
+    for name in ["x.md.pc.stream.jsonl", "x.md.pc.err"] {
+        assert!(!Path::new(&f.p(name)).exists(), "{name}");
+    }
+}
+
+// spec: specs/ap/run.md#R83
+#[test]
+fn pc_r83_evidence_that_cannot_be_kept_is_null_and_the_call_goes_on() {
+    let mut f = Fake::new();
+    f.pc();
+    f.mode("a1", "answer");
+    std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+    f.ts_flag("launch-lost");
+    // A file of that name is already there: not the call's own, so not overwritten.
+    std::fs::write(f.p("x.md.pc.err"), "someone else's").unwrap();
+    let (v, status) = f.run(&f.look("x.md")).unwrap();
+    assert_eq!(status, 0, "{v}");
+    assert_eq!(v["host_reason"], "pc_lost", "{v}");
+    assert_eq!(v["attempts"][0]["evidence"], Value::Null, "{v}");
+    assert_eq!(v["attempts"][1]["state"], "ok", "{v}");
+    assert!(!Path::new(&f.p("x.md.pc.stream.jsonl")).exists());
+    assert_eq!(
+        std::fs::read_to_string(f.p("x.md.pc.err")).unwrap(),
+        "someone else's"
+    );
+}
+
 // spec: specs/ap/run.md#R63
 #[test]
 fn pc_r63_the_record_the_account_and_the_start_of_the_run() {
@@ -12673,9 +13684,10 @@ fn pc_r63_the_record_the_account_and_the_start_of_the_run() {
     assert_eq!(f.store().bodies("start_run").len(), 1);
     let events: Vec<&String> = f.events.iter().filter(|e| *e != "probe").collect();
     assert_eq!(
-        &events[..5],
+        &events[..6],
         [
             "ont get",
+            "ont search",
             "ont get",
             "ont record_host_readings",
             "ont start_run",
@@ -12683,6 +13695,160 @@ fn pc_r63_the_record_the_account_and_the_start_of_the_run() {
         ]
     );
     assert_eq!(v["host_reading"], "recorded");
+}
+
+impl Fake {
+    /// A hold of the fake store with this status and subject (`object_id`, or null for none).
+    fn hold_on(&mut self, key: &str, status: &str, subject: Value) {
+        let mut h = json!({"status": status, "effect": "no starts", "until": "the owner lifts it"});
+        if !subject.is_null() {
+            h["subject"] = subject;
+        }
+        (self.ont.as_mut().unwrap().objects).insert(format!("hold:{key}"), h);
+    }
+    /// The searches the fake store saw.
+    fn searches(&self) -> Vec<Value> {
+        self.store().bodies("search")
+    }
+}
+
+// spec: specs/ap/run.md#R58
+#[test]
+fn pc_r58_an_active_hold_on_host_pc_keeps_the_look_here_with_pc_held_and_no_ping() {
+    // With a unit and its store, and without (the host's store, `pc()`'s fake).
+    for unit in [true, false] {
+        let mut f = Fake::new();
+        f.pc();
+        f.mode("a1", "answer");
+        std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+        let mut r = f.look("x.md");
+        if unit {
+            let store = f.store_with(&["unit:u-1"]);
+            (r["unit"], r["store"]) = (json!("u-1"), json!(store));
+        }
+        f.hold_on("h-unit", "active", object_id("unit", "u-1"));
+        f.hold_on("h-pc", "active", object_id("host", "pc"));
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{v}");
+        assert_eq!(
+            (&v["host"], &v["host_reason"], &v["state"]),
+            (&json!("local"), &json!("pc_held"), &json!("ok")),
+            "{v}"
+        );
+        // No ping, no probe, no launch, no fetch on the PC: the look ran here.
+        assert!(f.ts_calls().is_empty(), "{:?}", f.ts_calls());
+        assert!(f.here_ran());
+        assert_eq!(v["attempts"][0]["host"], "local");
+        assert_eq!(v["account"], f.p("a1"));
+        // Nothing of the probe: no reading, no bound.
+        assert_eq!(
+            (&v["host_reading"], &v["host_bound"]),
+            (&Value::Null, &Value::Null)
+        );
+        assert!(f.store().bodies("record_host_readings").is_empty());
+        // One search of the active holds, before any other call of the placement.
+        let searches = f.searches();
+        assert_eq!(searches.len(), 1, "{searches:?}");
+        assert_eq!(searches[0]["object_type"], "hold");
+        let search = f.store().calls.iter().find(|c| c.0[0] == "search").unwrap();
+        assert_eq!(search.2, 15_000);
+        if unit {
+            assert_eq!(
+                search.0,
+                ["search", "--store", f.p("scratch-store").as_str()]
+            );
+            let start = &f.store().bodies("start_run")[0]["parameters"];
+            assert_eq!(start["host"], object_id("host", "local"));
+            let events: Vec<&String> = (f.events.iter())
+                .filter(|e| e.starts_with("ont ") || *e == "launch")
+                .collect();
+            assert_eq!(
+                &events[..4],
+                ["ont get", "ont search", "ont start_run", "launch"]
+            );
+        } else {
+            assert_eq!(search.0, ["search"]);
+            assert!(f.store().bodies("start_run").is_empty());
+        }
+    }
+}
+
+// spec: specs/ap/run.md#R58
+#[test]
+fn pc_r58_a_hold_read_that_fails_keeps_the_look_here_with_pc_hold_unread() {
+    for way in [Way::Lost, Way::Refuse("unavailable")] {
+        let mut f = Fake::new();
+        f.pc();
+        f.mode("a1", "answer");
+        std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+        let (r, _) = pc_unit_look(&mut f, "x.md");
+        f.way("search", vec![way]);
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{v}");
+        assert_eq!(
+            (&v["host"], &v["host_reason"]),
+            (&json!("local"), &json!("pc_hold_unread")),
+            "{v}"
+        );
+        assert!(f.ts_calls().is_empty(), "{:?}", f.ts_calls());
+        assert!(f.here_ran());
+        assert_eq!(f.searches().len(), 1);
+        assert_eq!(v["host_reading"], Value::Null);
+    }
+}
+
+// spec: specs/ap/run.md#R58
+#[test]
+fn pc_r58_a_hold_of_another_subject_or_a_lifted_one_changes_no_placement() {
+    let mut f = Fake::new();
+    f.pc();
+    let (r, _) = pc_unit_look(&mut f, "x.md");
+    f.hold_on("h-unit", "active", object_id("unit", "u-1"));
+    f.hold_on("h-intent", "active", object_id("intent", "i-1"));
+    f.hold_on("h-local", "active", object_id("host", "local"));
+    f.hold_on("h-finding", "active", object_id("finding", "pc"));
+    f.hold_on("h-lifted", "lifted", object_id("host", "pc"));
+    f.hold_on("h-task", "active", Value::Null);
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!(status, 0, "{v}");
+    assert_eq!(
+        (&v["host"], &v["host_reason"]),
+        (&json!("pc"), &Value::Null),
+        "{v}"
+    );
+    assert_eq!(f.searches().len(), 1);
+    // The search came before the ping: the placement of today followed it.
+    let calls = f.ts_calls();
+    assert!(calls[0].1.starts_with("ping "), "{calls:?}");
+    // Without such a hold a reason of R58 is decided as today, after the read.
+    let mut f = Fake::new();
+    f.pc();
+    f.mode("a1", "answer");
+    std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+    f.hold_on("h-local", "active", object_id("host", "local"));
+    std::fs::write(f.t.join("ts/load"), "9.50\n").unwrap();
+    let (v, _) = f.run(&f.look("y.md")).unwrap();
+    assert_eq!(
+        (&v["host"], &v["host_reason"]),
+        (&json!("local"), &json!("pc_busy")),
+        "{v}"
+    );
+    assert_eq!(f.searches().len(), 1);
+}
+
+// spec: specs/ap/run.md#R58
+#[test]
+fn pc_r58_without_hosts_pc_stages_the_holds_are_not_read() {
+    let mut f = Fake::new();
+    f.pc();
+    let mut open = f.open_policy();
+    open["hosts"] = f.hosts(false);
+    f.policy_is(&open);
+    f.hold_on("h-pc", "active", object_id("host", "pc"));
+    let (v, status) = f.run(&f.look("x.md")).unwrap();
+    assert_eq!(status, 0, "{v}");
+    assert_eq!(v["host_reason"], "no_pc_in_policy", "{v}");
+    assert!(f.searches().is_empty() && f.ts_calls().is_empty());
 }
 
 /// A look of the unit `u-1` with a fake store whose host `pc` is not held, and the wall-clock
@@ -14161,6 +15327,7 @@ impl Fake {
 }
 
 // spec: specs/ap/run.md#R65
+// spec: specs/ap/run.md#R79
 // spec: specs/ap/run.md#R3
 // spec: specs/ap/policy.md#R6
 #[test]
@@ -14178,7 +15345,8 @@ fn codex_r65_admits_fresh_limited_authors_and_reviewers() {
         assert_eq!(status, 0, "{record}");
         assert_eq!(record["role"], role);
     }
-    // Unbuilt members: skills, memory, integration, answer_schema, resume, host.
+    // Unbuilt members: skills, memory, integration, answer_schema, resume (`host` is admitted for a
+    // reviewer or a writer, R79).
     let schema_file = f.p("schema.json");
     std::fs::write(&schema_file, r#"{"type":"object"}"#).unwrap();
     for (field, value) in [
@@ -14187,12 +15355,24 @@ fn codex_r65_admits_fresh_limited_authors_and_reviewers() {
         ("integration", json!(true)),
         ("answer_schema", json!(schema_file)),
         ("resume", json!({"record": f.p("earlier.run.json")})),
-        ("host", json!("pc")),
     ] {
         let mut r = f.codex("unbuilt.md");
         r[field] = value;
         assert_eq!(code(f.run(&r)), format!("invalid_input@{field}"), "{field}");
         f.untouched("unbuilt.md");
+    }
+    // A codex implementer or fixer with `host` is admitted only in a Git worktree with nothing to
+    // commit (R84): in a `cwd` that is none it is refused before any launch, Git read and nothing else.
+    for role in ["implementer", "fixer"] {
+        let mut g = Fake::new();
+        let mut r = g.codex("host.md");
+        r["role"] = json!(role);
+        r["host"] = json!("pc");
+        assert_eq!(code(g.run(&r)), "invalid_input@host", "{role}");
+        assert!(g.launches.is_empty() && g.calls().is_empty(), "{role}");
+        for suffix in ["", ".run.json", ".stream.jsonl", ".err"] {
+            assert!(!Path::new(&g.p(&format!("host.md{suffix}"))).exists());
+        }
     }
     // `limits` is required.
     {
@@ -15609,4 +16789,633 @@ fn r47_agy_account_with_gemini_config_is_admitted_and_never_linked() {
         "bwrap args must bind nothing under .gemini/config except skills: {after:?}"
     );
     assert!(tpl_mcp.is_file(), "template mcp_config.json stays intact");
+}
+
+// ---- The bound on the PC's stages in flight (specs/ap/run.md R77) ------------------------------
+
+/// A key lock of the PC's `locks` directory held by the system `flock` (by its absolute path) until
+/// the value is dropped; the command is the process itself (`--no-fork`), so killing it frees the lock.
+struct Held(std::process::Child);
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+impl Fake {
+    /// The PC's `locks` directory, made.
+    fn pc_locks(&self) -> PathBuf {
+        let dir = self.t.join("pcwork/locks");
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+    /// Holds the exclusive lock of the file `name` of the PC's `locks`, made when absent; returns when
+    /// a shared attempt that does not wait fails.
+    fn pc_hold(&self, name: &str) -> Held {
+        let file = self.pc_locks().join(name);
+        let child = forks::forking(|| {
+            Command::new("/usr/bin/flock")
+                .args(["--exclusive", "--no-fork"])
+                .arg(&file)
+                .args(["/bin/sleep", "600"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+        })
+        .unwrap();
+        let held = Held(child);
+        for _ in 0..100 {
+            let free = forks::forking(|| {
+                Command::new("/usr/bin/flock")
+                    .args(["--shared", "--nonblock"])
+                    .arg(&file)
+                    .arg("/bin/true")
+                    .status()
+            })
+            .unwrap()
+            .success();
+            if !free {
+                return held;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("the lock of {name} was not taken");
+    }
+    /// The readings of the stand-in PC: CPUs, one-minute load and `MemAvailable` in kB.
+    fn pc_readings(&self, cpus: u32, load: &str, mem_kb: u64) {
+        std::fs::write(self.t.join("ts/cpus"), format!("{cpus}\n")).unwrap();
+        std::fs::write(self.t.join("ts/load"), format!("{load}\n")).unwrap();
+        std::fs::write(self.t.join("ts/mem"), format!("{mem_kb}\n")).unwrap();
+    }
+    /// The policy's `hosts.pc` with this `busy_load` and `min_available_mb` (the default when none).
+    fn pc_bound_policy(&mut self, busy_load: f64, min_available_mb: Option<u64>) {
+        let mut open = self.open_policy();
+        let mut hosts = self.hosts(true);
+        hosts["pc"]["busy_load"] = json!(busy_load);
+        if let Some(mb) = min_available_mb {
+            hosts["pc"]["min_available_mb"] = json!(mb);
+        }
+        open["hosts"] = hosts;
+        self.policy_is(&open);
+    }
+}
+/// One look through the stand-in PC with these readings, this policy and `held` key locks held (none
+/// of them the call's own); the stand-in, its record and the key locks' names.
+struct Bounded {
+    cpus: u32,
+    load: &'static str,
+    mem_kb: u64,
+    busy_load: f64,
+    min_available_mb: Option<u64>,
+}
+impl Bounded {
+    fn look(&self, held: usize) -> (Fake, Value) {
+        let mut f = Fake::new();
+        f.pc();
+        f.mode("a1", "answer");
+        std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+        f.pc_readings(self.cpus, self.load, self.mem_kb);
+        f.pc_bound_policy(self.busy_load, self.min_available_mb);
+        let names: Vec<String> = (0..held).map(|i| format!("{:016x}", 0x1111 + i)).collect();
+        assert!(!names.contains(&f.key()), "the call's own key");
+        let _locks: Vec<Held> = names.iter().map(|n| f.pc_hold(n)).collect();
+        let (v, status) = f.run(&f.look("x.md")).unwrap();
+        assert_eq!(status, 0, "{v}");
+        (f, v)
+    }
+}
+/// 4 CPUs at load 0.10 with `busy_load` 1.0: T 400, L 3; memory 2048 MB per stage.
+fn bound_3(mem_kb: u64) -> Bounded {
+    Bounded {
+        cpus: 4,
+        load: "0.10",
+        mem_kb,
+        busy_load: 1.0,
+        min_available_mb: None,
+    }
+}
+
+// spec: specs/ap/run.md#R77
+#[test]
+fn pc_r77_count_at_the_bound_stays_here() {
+    // (readings, stages held, the reason, the bound): the busy term alone, the memory term below it,
+    // equal terms (`pc_busy`) and a count over the bound.
+    let cases = [
+        (bound_3(16_000_000), 3, "pc_busy", 3),
+        (bound_3(16_000_000), 4, "pc_busy", 3),
+        (bound_3(5_000_000), 2, "pc_memory_low", 2),
+        (bound_3(5_000_000), 3, "pc_memory_low", 2),
+        (bound_3(6 * 1024 * 1024), 3, "pc_busy", 3),
+    ];
+    for (i, (readings, held, reason, bound)) in cases.iter().enumerate() {
+        let (f, v) = readings.look(*held);
+        assert_eq!(
+            (v["host"].clone(), v["host_reason"].clone()),
+            (json!("local"), json!(reason)),
+            "case {i}: {v}"
+        );
+        assert_eq!(
+            v["host_bound"],
+            json!({"stages": held, "bound": bound}),
+            "case {i}: {v}"
+        );
+        assert!(f.here_ran() && f.ts_launches().is_empty(), "case {i}");
+        assert_eq!(f.ts_call("ap-stage-probe").len(), 1, "case {i}");
+    }
+}
+
+// spec: specs/ap/run.md#R77
+#[test]
+fn pc_r77_count_below_the_bound_runs_on_the_pc() {
+    for (readings, held, bound) in [
+        (bound_3(16_000_000), 0, 3),
+        (bound_3(16_000_000), 2, 3),
+        (bound_3(5_000_000), 1, 2),
+    ] {
+        let (f, v) = readings.look(held);
+        assert_eq!(
+            (v["host"].clone(), v["host_reason"].clone()),
+            (json!("pc"), Value::Null),
+            "{held}: {v}"
+        );
+        assert_eq!(
+            v["host_bound"],
+            json!({"stages": held, "bound": bound}),
+            "{held}: {v}"
+        );
+        assert_eq!(f.ts_launches().len(), 1, "{held}");
+    }
+}
+
+// spec: specs/ap/run.md#R77
+#[test]
+fn pc_r77_zero_min_available_has_no_memory_term() {
+    // One MB available and `min_available_mb` 0: no memory term and no `pc_memory_low`.
+    let readings = Bounded {
+        min_available_mb: Some(0),
+        ..bound_3(1024)
+    };
+    let (f, v) = readings.look(2);
+    assert_eq!(
+        (&v["host"], &v["host_reason"], &v["host_bound"]),
+        (
+            &json!("pc"),
+            &Value::Null,
+            &json!({"stages": 2, "bound": 3})
+        ),
+        "{v}"
+    );
+    assert_eq!(f.ts_launches().len(), 1);
+    let (f, v) = readings.look(3);
+    assert_eq!(
+        (&v["host"], &v["host_reason"], &v["host_bound"]),
+        (
+            &json!("local"),
+            &json!("pc_busy"),
+            &json!({"stages": 3, "bound": 3})
+        ),
+        "{v}"
+    );
+    assert!(f.ts_launches().is_empty());
+}
+
+// spec: specs/ap/run.md#R77
+#[test]
+fn pc_r77_decimal_busy_load_is_whole_number_arithmetic() {
+    // `busy_load` 0.3, 6 CPUs and `load_x100` 80: T 180 and L 1.
+    let readings = Bounded {
+        cpus: 6,
+        load: "0.80",
+        mem_kb: 16_000_000,
+        busy_load: 0.3,
+        min_available_mb: None,
+    };
+    let (f, v) = readings.look(0);
+    assert_eq!(
+        (&v["host"], &v["host_reason"], &v["host_bound"]),
+        (
+            &json!("pc"),
+            &Value::Null,
+            &json!({"stages": 0, "bound": 1})
+        ),
+        "{v}"
+    );
+    assert_eq!(f.ts_launches().len(), 1);
+    let (f, v) = readings.look(1);
+    assert_eq!(
+        (&v["host"], &v["host_reason"], &v["host_bound"]),
+        (
+            &json!("local"),
+            &json!("pc_busy"),
+            &json!({"stages": 1, "bound": 1})
+        ),
+        "{v}"
+    );
+    assert!(f.ts_launches().is_empty());
+    // Under one whole CPU of headroom the bound is 0: nothing is placed, with no stage in flight.
+    let (f, v) = Bounded {
+        load: "1.20",
+        ..readings
+    }
+    .look(0);
+    assert_eq!(
+        (&v["host"], &v["host_reason"], &v["host_bound"]),
+        (
+            &json!("local"),
+            &json!("pc_busy"),
+            &json!({"stages": 0, "bound": 0})
+        ),
+        "{v}"
+    );
+    assert!(f.ts_launches().is_empty());
+}
+
+// spec: specs/ap/run.md#R77
+#[test]
+fn pc_r77_probe_without_stages_is_unreachable() {
+    // No line, and lines that are not `stages ` and 1 to 4 decimal digits.
+    for line in [
+        "",
+        "stages",
+        "stages ",
+        "stages 12345",
+        "stages -1",
+        "stages 1e2",
+        "stages  3",
+        "stages x",
+        "stages 3 ",
+    ] {
+        let mut f = Fake::new();
+        f.pc();
+        f.mode("a1", "answer");
+        std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+        std::fs::write(f.t.join("ts/stages-line"), line).unwrap();
+        let (v, status) = f.run(&f.look("x.md")).unwrap();
+        assert_eq!(status, 0, "{line:?} {v}");
+        assert_eq!(
+            (&v["host"], &v["host_reason"], &v["host_bound"]),
+            (&json!("local"), &json!("pc_unreachable"), &Value::Null),
+            "{line:?} {v}"
+        );
+        assert!(f.here_ran() && f.ts_launches().is_empty(), "{line:?}");
+        assert_eq!(f.ts_call("ap-stage-probe").len(), 1, "{line:?}");
+    }
+    // The line of four digits is read.
+    let mut f = Fake::new();
+    f.pc();
+    f.mode("a1", "answer");
+    std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+    std::fs::write(f.t.join("ts/stages-line"), "stages 9999\n").unwrap();
+    let (v, _) = f.run(&f.look("x.md")).unwrap();
+    assert_eq!(v["host_bound"], json!({"stages": 9999, "bound": 3}), "{v}");
+    assert_eq!(v["host_reason"], "pc_busy", "{v}");
+}
+
+// spec: specs/ap/run.md#R77
+#[test]
+fn pc_r77_held_lock_is_counted() {
+    let mut f = Fake::new();
+    f.pc();
+    f.mode("a1", "answer");
+    std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+    f.pc_readings(4, "0.10", 16_000_000);
+    f.pc_bound_policy(1.0, None);
+    let dir = f.pc_locks();
+    // One held lock of a key, one free lock, a link to the held lock, a directory of a key's name,
+    // and a held lock whose name is no key: the probe counts the first alone.
+    let _held = f.pc_hold("1111111111111111");
+    std::fs::write(dir.join("2222222222222222"), "").unwrap();
+    std::os::unix::fs::symlink(dir.join("1111111111111111"), dir.join("3333333333333333")).unwrap();
+    std::fs::create_dir(dir.join("4444444444444444")).unwrap();
+    let _other = f.pc_hold("NOT-A-KEY-LOCK-1");
+    let (v, status) = f.run(&f.look("x.md")).unwrap();
+    assert_eq!(status, 0, "{v}");
+    let probe = probe_out(&f);
+    assert!(
+        probe
+            .lines()
+            .filter(|l| l.starts_with("stages "))
+            .eq(["stages 1"]),
+        "{probe}"
+    );
+    assert_eq!(
+        (&v["host"], &v["host_reason"], &v["host_bound"]),
+        (
+            &json!("pc"),
+            &Value::Null,
+            &json!({"stages": 1, "bound": 3})
+        ),
+        "{v}"
+    );
+    // Without a `locks` directory the count is 0.
+    let mut f = Fake::new();
+    f.pc();
+    f.mode("a1", "answer");
+    std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+    let probe = {
+        let (v, _) = f.run(&f.look("x.md")).unwrap();
+        assert_eq!(v["host_bound"]["stages"], 0, "{v}");
+        probe_out(&f)
+    };
+    assert!(probe.lines().any(|l| l == "stages 0"), "{probe}");
+}
+
+// ---- An author on the PC (specs/ap/run.md R84) -------------------------------------------------
+
+impl Fake {
+    /// An author on the PC: a Claude `role`, `host` pc, `limits` of a scratch directory.
+    fn pc_author(&self, role: &str, out: &str) -> Value {
+        let mut r = self.request(out);
+        r["role"] = json!(role);
+        r["host"] = json!("pc");
+        r["limits"] = json!({"scratch": self.p("scratch")});
+        r
+    }
+    /// `cwd` as Git shows it: `HEAD`, the index's entries and `git status --porcelain`.
+    fn cwd_state(&self) -> (String, String, String) {
+        let cwd = self.p("cwd");
+        (
+            git_in(&cwd, &["rev-parse", "HEAD"]),
+            git_in(&cwd, &["ls-files", "-s"]),
+            git_in(&cwd, &["status", "--porcelain"]),
+        )
+    }
+    /// The launches here (not through `tailscale`).
+    fn here_launches(&self) -> usize {
+        self.launches
+            .iter()
+            .filter(|l| !l.contains(&"tailscale".to_owned()))
+            .count()
+    }
+    /// What the key's repository on the PC holds that a patch could have written: its refs, its lock
+    /// files, and whether it has the object `id`.
+    fn pc_repo(&self, id: &str) -> (String, Vec<PathBuf>, bool) {
+        let repo = self.t.join("pcwork/repos").join(self.key());
+        let repo = repo.to_str().unwrap();
+        let refs = git_in(repo, &["for-each-ref", "--format=%(refname)"]);
+        let mut locks = vec![];
+        let mut dirs = vec![PathBuf::from(repo)];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if p.extension().is_some_and(|x| x == "lock") {
+                    locks.push(p);
+                }
+            }
+        }
+        let has = forks::forking(|| {
+            Command::new("git")
+                .args(["--git-dir", repo, "cat-file", "-e", id])
+                .output()
+        })
+        .unwrap()
+        .status
+        .success();
+        (refs, locks, has)
+    }
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
+fn pc_r84_an_author_on_the_pc_brings_back_one_patch_applied_to_cwd_uncommitted() {
+    for role in ["implementer", "fixer"] {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_mode("author");
+        let (head, index, status) = f.cwd_state();
+        assert_eq!(status, "");
+        let (v, code) = f.run(&f.pc_author(role, "x.md")).unwrap();
+        assert_eq!(code, 0, "{role} {v} {}", f.ts("stderr.3"));
+        assert_eq!(
+            (
+                &v["host"],
+                &v["host_reason"],
+                &v["patch_reason"],
+                &v["state"]
+            ),
+            (&json!("pc"), &Value::Null, &Value::Null, &json!("ok")),
+            "{role} {v}"
+        );
+        // One launch, on the PC, and no launch here.
+        assert_eq!(f.ts_launches().len(), 1, "{role}");
+        assert_eq!(f.here_launches(), 0, "{role}");
+        assert_eq!(f.ts_call("ap-stage-patch").len(), 1, "{role}");
+        // The change is in the tree, uncommitted: HEAD and the index as they were.
+        let (head2, index2, status2) = f.cwd_state();
+        assert_eq!((head2, index2), (head.clone(), index), "{role}");
+        assert_eq!(status2, "M a.txt\n D b.txt\n?? c.bin", "{role}");
+        assert_eq!(std::fs::read(f.p("cwd/a.txt")).unwrap(), b"changed\n");
+        assert_eq!(
+            std::fs::read(f.p("cwd/c.bin")).unwrap(),
+            b"new\0\x01\x02\xff\n"
+        );
+        assert!(!f.t.join("cwd/b.txt").exists());
+        let patch = &v["patch"];
+        assert_eq!(patch["files"], 3, "{role} {v}");
+        assert!(patch["bytes"].as_u64().unwrap() > 0, "{v}");
+        let sha = patch["sha256"].as_str().unwrap();
+        assert!(sha.len() == 64 && sha.bytes().all(|c| c.is_ascii_hexdigit()));
+        // Nothing of the patch is in the key's repository on the PC: no ref but the placement's, no
+        // lock, not the new file's object; and no patch file is left there.
+        let blob = git_in(&f.p("cwd"), &["hash-object", "c.bin"]);
+        let (refs, locks, has) = f.pc_repo(&blob);
+        let mut refs: Vec<&str> = refs.lines().collect();
+        refs.sort_unstable();
+        assert_eq!(
+            refs,
+            ["refs/ap-check/head", "refs/remotes/origin/main"],
+            "{role}"
+        );
+        assert!(locks.is_empty(), "{locks:?}");
+        assert!(!has, "{role}: the patch's object is not in the repository");
+        let left: Vec<_> = std::fs::read_dir(f.t.join("pcwork/egress"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .filter(|n| n.to_string_lossy().contains("patch"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        // The record on disk holds the same patch.
+        assert_eq!(f.record("x.md")["patch"], *patch);
+    }
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
+fn pc_r84_an_author_that_changed_nothing_gives_files_0() {
+    let mut f = Fake::new();
+    f.pc();
+    let before = f.cwd_state();
+    let (v, code) = f.run(&f.pc_author("implementer", "x.md")).unwrap();
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["host"], "pc");
+    let empty = format!("{:x}", sha2::Sha256::digest(b""));
+    assert_eq!(
+        v["patch"],
+        json!({"sha256": empty, "bytes": 0, "files": 0}),
+        "{v}"
+    );
+    assert_eq!(v["patch_reason"], Value::Null);
+    assert_eq!(f.cwd_state(), before);
+    assert_eq!(f.here_launches(), 0);
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
+fn pc_r84_an_author_is_admitted_as_a_reviewer_is_and_its_cwd_must_have_nothing_to_commit() {
+    let mut f = Fake::new();
+    f.pc();
+    // Something to commit: refused before any launch, `continue_dirty` or not.
+    std::fs::write(f.p("cwd/u.txt"), "x").unwrap();
+    for role in ["implementer", "fixer"] {
+        for dirty in [false, true] {
+            let mut r = f.pc_author(role, "x.md");
+            if dirty {
+                r["continue_dirty"] = json!(true);
+            }
+            assert_eq!(code(f.run(&r)), "worktree_dirty@cwd", "{r}");
+            assert!(f.launches.is_empty() && f.ts_calls().is_empty(), "{r}");
+        }
+    }
+    std::fs::remove_file(f.p("cwd/u.txt")).unwrap();
+    std::fs::write(f.p("cwd/a.txt"), "staged\n").unwrap();
+    git_in(&f.p("cwd"), &["add", "a.txt"]);
+    assert_eq!(
+        code(f.run(&f.pc_author("fixer", "x.md"))),
+        "worktree_dirty@cwd"
+    );
+    git_in(&f.p("cwd"), &["reset", "-q", "--hard"]);
+    // Not a Git worktree: not admitted.
+    std::fs::create_dir_all(f.p("plain")).unwrap();
+    let mut r = f.pc_author("implementer", "x.md");
+    r["cwd"] = json!(f.p("plain"));
+    assert_eq!(code(f.run(&r)), "invalid_input@host", "{r}");
+    // Under the conditions of a reviewer only (R78): no `resume`, no `mcp_config`.
+    std::fs::write(f.p("small.md"), "x").unwrap();
+    let mut r = f.pc_author("implementer", "x.md");
+    r["mcp_config"] = json!([f.p("small.md")]);
+    assert_eq!(code(f.run(&r)), "invalid_input@host", "{r}");
+    assert!(f.launches.is_empty() && f.ts_calls().is_empty());
+    // A request without `host` is as before: an implementer in a dirty worktree with
+    // `continue_dirty` runs here.
+    std::fs::write(f.p("cwd/u.txt"), "x").unwrap();
+    let mut r = f.pc_author("implementer", "y.md");
+    r.as_object_mut().unwrap().remove("host");
+    r.as_object_mut().unwrap().remove("limits");
+    r["continue_dirty"] = json!(true);
+    let (v, _) = f.run(&r).unwrap();
+    assert!(v.get("patch").is_none() && v.get("host").is_none(), "{v}");
+    assert!(f.ts_calls().is_empty());
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
+fn pc_r84_an_author_of_agy_or_codex_is_admitted_on_the_pc() {
+    for runtime in ["agy", "codex"] {
+        for role in ["implementer", "fixer"] {
+            let mut f = Fake::new();
+            f.pc();
+            f.pc_runtimes();
+            f.pc_agy(&agy_token("a", &agy_stamp(7_200)));
+            f.pc_codex(7_200);
+            let (v, n) = pc_other_ok(&mut f, runtime, role, "x.md");
+            assert_eq!(f.launch_words(n)[14], role);
+            assert_eq!(v["patch"]["files"], 0, "{runtime} {role} {v}");
+            assert_eq!(f.here_launches(), 0);
+        }
+    }
+}
+
+/// An author whose patch did not come back: the worktree as `want` says (the state before the run
+/// unless given), the record's reasons, and one launch here after the one on the PC.
+fn author_way_back(f: &mut Fake, reason: &str, want: Option<(String, String, String)>) -> Value {
+    let before = f.cwd_state();
+    let (v, code) = f.run(&f.pc_author("implementer", "x.md")).unwrap();
+    assert_eq!(code, 0, "{reason} {v}");
+    assert_eq!(
+        (
+            &v["host"],
+            &v["host_reason"],
+            &v["patch_reason"],
+            &v["patch"]
+        ),
+        (
+            &json!("local"),
+            &json!("pc_lost"),
+            &json!(reason),
+            &Value::Null
+        ),
+        "{reason} {v}"
+    );
+    assert_eq!(f.cwd_state(), want.unwrap_or(before), "{reason}");
+    assert_eq!(f.ts_launches().len(), 1, "{reason}");
+    assert_eq!(f.here_launches(), 1, "{reason}");
+    let attempts = v["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2, "{v}");
+    assert_eq!(
+        (&attempts[0]["host"], &attempts[0]["patch_reason"]),
+        (&json!("pc"), &json!(reason))
+    );
+    assert_eq!(attempts[1]["host"], "local");
+    v
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
+fn pc_r84_a_launch_on_the_pc_that_ends_other_than_ok_leaves_cwd_and_runs_here() {
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("nores");
+    author_way_back(&mut f, "launch", None);
+    assert!(f.ts_call("ap-stage-patch").len() <= 1);
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
+fn pc_r84_a_patch_over_8_mib_leaves_cwd_and_runs_here() {
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("author-big");
+    author_way_back(&mut f, "pc_patch_too_large", None);
+    assert!(!f.t.join("cwd/c.bin").exists());
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
+fn pc_r84_a_patch_that_does_not_apply_or_cannot_be_fetched_leaves_cwd_and_runs_here() {
+    // A patch whose context is not in cwd: `git apply --check` refuses it whole.
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("author");
+    std::fs::write(
+        f.t.join("ts/patch-text"),
+        "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-not there\n+x\n\
+         diff --git a/n.txt b/n.txt\nnew file mode 100644\n--- /dev/null\n+++ b/n.txt\n@@ -0,0 +1 @@\n+n\n",
+    )
+    .unwrap();
+    author_way_back(&mut f, "pc_patch_refused", None);
+    assert!(!f.t.join("cwd/n.txt").exists());
+    // A fetch that fails.
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("author");
+    f.ts_flag("patch-fail");
+    author_way_back(&mut f, "pc_patch_refused", None);
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
+fn pc_r84_a_cwd_that_moved_during_the_launch_refuses_the_patch_and_runs_here() {
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("author-moved");
+    let (head, index, _) = f.cwd_state();
+    author_way_back(
+        &mut f,
+        "pc_patch_refused",
+        Some((head, index, "?? moved.txt".to_owned())),
+    );
+    assert_eq!(std::fs::read(f.p("cwd/a.txt")).unwrap(), b"one\n");
 }

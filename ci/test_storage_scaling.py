@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline unit tests for Stage 1 storage scaling tools:
-- scripts/ap-store-archive (90d cold archive export, checksum verification, --prune --confirm safety)
+- scripts/ap-store-archive (archive export with --older-than-days, checksum verification, --prune --confirm safety;
+  the fn_calls window, batches, --vacuum and --read are ci/test_store_archive.py)
 - scripts/ap-storage-check (read-only telemetry & Stage 3 Cloud SQL trigger firing)
 """
 import ast
@@ -219,7 +220,7 @@ class StorageScalingTests(unittest.TestCase):
             self.assertEqual(res["exported_counts"]["history"], 1)
             self.assertEqual(res["exported_counts"]["action_log"], 1)
             self.assertEqual(res["exported_counts"]["action_edits"], 2)
-            self.assertEqual(res["pruned_counts"], {"history": 0, "action_log": 0, "action_edits": 0})
+            self.assertEqual(res["pruned_counts"], {"history": 0, "action_log": 0, "action_edits": 0, "fn_calls": 0})
 
             # Verify .sha256 manifest matches on-disk gzipped JSONL files.
             sha_path = Path(res["files"]["sha256"])
@@ -261,7 +262,7 @@ class StorageScalingTests(unittest.TestCase):
             self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
             self.assertEqual(json.loads(refused.stdout)["code"], "prune_requires_confirm")
 
-            # 3. --prune --confirm deletes archived rows, preserves all heads, passes FK check, VACUUMs.
+            # 3. --prune --confirm deletes archived rows, preserves all heads, passes FK check; VACUUM only with --vacuum.
             pruned = subprocess.run(
                 [
                     sys.executable,
@@ -284,7 +285,8 @@ class StorageScalingTests(unittest.TestCase):
             self.assertEqual(pruned.returncode, 0, pruned.stdout + pruned.stderr)
             pres = json.loads(pruned.stdout)
             self.assertEqual(pres["mode"], "pruned")
-            self.assertTrue(pres["vacuumed"])
+            self.assertFalse(pres["vacuumed"])
+            self.assertEqual(pres["foreign_key_check"], [])
             self.assertTrue(pres["checksum_verified"])
             self.assertEqual(pres["heads_count_before"], 2)
             self.assertEqual(pres["heads_count_after"], 2)
@@ -500,7 +502,8 @@ class StorageScalingTests(unittest.TestCase):
             self.assertEqual(ok_data["stage3_triggers"], [])
             self.assertEqual(ok_data["measurement_failed"], [])
             self.assertEqual(ok_data["totals"]["describe_bytes"], 100)
-            self.assertEqual(ok_data["describe"], {"describe_bytes": 100, "cause": None})
+            # An answer that is no index (an engine before the bound) is whole: its own bytes.
+            self.assertEqual(ok_data["describe"], {"describe_bytes": 100, "describe_answer_bytes": 100, "cause": None})
             self.assertEqual(ok_data["thresholds"]["describe_bytes"], 101)
             self.assertEqual(argv_capture.read_text(encoding="utf-8"), f"--sql-store {store_dir} describe")
             self.assertEqual(stdin_capture.read_text(encoding="utf-8"), "{}")
@@ -733,6 +736,95 @@ class StorageScalingTests(unittest.TestCase):
             self.assertEqual(missing_ont_data["measurement_failed"][0]["metric"], "describe_bytes")
             self.assertIn("spawn:", missing_ont_data["measurement_failed"][0]["cause"])
 
+    def test_describe_bytes_is_the_largest_domain_whole(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store_dir = root / "ont"
+            store_dir.mkdir()
+            create_ont_store(store_dir / "work.sqlite")
+            vectors_db = root / "missing-vectors.sqlite"
+            # The index `describe {}` answers: each domain with the bytes of its whole answer.
+            index = {
+                "status": "ok",
+                "schema": {"lesson": {"version": 1}, "work": {"version": 2}},
+                "result": {
+                    "form": "index",
+                    "domains": [
+                        {"domain": "lesson", "whole_bytes": 40_000},
+                        {"domain": "work", "whole_bytes": 240_000},
+                    ],
+                    "whole_bytes": 280_000,
+                    "continuation": None,
+                    "object_types": [],
+                },
+            }
+            line = json.dumps(index) + "\n"
+            fake_ont = root / "fake-ont"
+            fake_ont.write_text(
+                "#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\n" f"sys.stdout.write({line!r})\n",
+                encoding="utf-8",
+            )
+            fake_ont.chmod(0o755)
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(CHECK_BIN),
+                    "--store-dir",
+                    str(store_dir),
+                    "--vectors-db",
+                    str(vectors_db),
+                    "--ont",
+                    str(fake_ont),
+                ],
+                capture_output=True,
+                text=True,
+                env=self.isolated_env,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            data = json.loads(proc.stdout)
+            self.assertEqual(
+                data["describe"],
+                {"describe_bytes": 240_000, "describe_answer_bytes": len(line.encode("utf-8")), "cause": None},
+            )
+            self.assertEqual(data["totals"]["describe_bytes"], 240_000)
+            self.assertEqual(data["totals"]["describe_answer_bytes"], len(line.encode("utf-8")))
+            # The threshold is unchanged and compares the largest domain's whole size.
+            self.assertEqual(data["thresholds"]["describe_bytes"], 235_930)
+            self.assertEqual(
+                data["stage3_triggers"],
+                [{"metric": "describe_bytes", "target": "all_domains", "value": 240_000, "threshold": 235_930}],
+            )
+            self.assertEqual(data["status"], "warn")
+
+            # An index without domains measures 0; the answer's own bytes stay apart.
+            index["result"]["domains"] = []
+            line = json.dumps(index) + "\n"
+            fake_ont.write_text(
+                "#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\n" f"sys.stdout.write({line!r})\n",
+                encoding="utf-8",
+            )
+            empty_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(CHECK_BIN),
+                    "--store-dir",
+                    str(store_dir),
+                    "--vectors-db",
+                    str(vectors_db),
+                    "--ont",
+                    str(fake_ont),
+                ],
+                capture_output=True,
+                text=True,
+                env=self.isolated_env,
+                check=False,
+            )
+            empty = json.loads(empty_proc.stdout)
+            self.assertEqual(empty["describe"]["describe_bytes"], 0)
+            self.assertEqual(empty["describe"]["describe_answer_bytes"], len(line.encode("utf-8")))
+            self.assertEqual(empty["status"], "ok")
+
     def test_storage_check_service_and_explicit_ont_in_tests(self):
         service_text = STORAGE_CHECK_SERVICE.read_text(encoding="utf-8")
         exec_lines = [l for l in service_text.splitlines() if l.startswith("ExecStart=")]
@@ -776,7 +868,7 @@ class StorageScalingTests(unittest.TestCase):
                 has_ont_flag,
                 f"CHECK_BIN call at line {node.lineno} must pass --ont with an explicit fake ont",
             )
-        self.assertEqual(check_calls, 11)
+        self.assertEqual(check_calls, 13)
 
 
 if __name__ == "__main__":

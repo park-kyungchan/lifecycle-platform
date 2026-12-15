@@ -4,14 +4,19 @@
 Supports the Gemini generative models (gemini-3-flash-preview, gemini-4-neon,
 gemini-4-carbon) and gemini-embedding-001 (bulk corpus semantic embeddings) via
 gcloud ADC and a private GCS staging bucket with 7-day auto-cleanup TTL. Zero API
-keys stored. Rules: specs/ap/batch-runners.md.
+keys stored. Enforces policy allow-list, half-rate pricing, locked 0600 ledger,
+daily USD cap, and live Billing-export credit-pool balance checks before upload.
+Rules: specs/ap/batch-runners.md.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
+import fcntl
 import json
+import math
 import os
 import re
 import subprocess
@@ -20,14 +25,34 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
+from decimal import Decimal, InvalidOperation, ROUND_CEILING
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
-DEFAULT_PROJECT = os.environ.get("VERTEX_PROJECT", "project-7a7ef156-6ea9-43dd-a46")
+DEFAULT_PROJECT = "project-7a7ef156-6ea9-43dd-a46"
 GENERATIVE_LOCATION = "global"
 EMBEDDING_LOCATION = "us-central1"
 JOB_NAME_RE = re.compile(r"^/?projects/[^/]+/locations/([^/]+)/batchPredictionJobs/[^/]+$")
-DEFAULT_BUCKET = os.environ.get("VERTEX_BATCH_BUCKET", "ap-vertex-batch-7a7ef156")
+OUTPUT_RID_RE = re.compile(r"(?:^|/)outputs/([^/]+)/?$")
+DEFAULT_BUCKET = "ap-vertex-batch-7a7ef156"
+
+DEFAULT_POLICY_PATH = "/etc/agent-platform/policy.json"
+DEFAULT_LEDGER_PATH = "/var/lib/agent-platform/api/vertex-ledger.jsonl"
+LIFECYCLE_REPO_KEY = "park-kyungchan/lifecycle-platform"
+
+MAX_OUTPUT_TOKENS_CAP = 8192
+KRW_PER_USD = 1500
+MAX_POOL_AGE_SECONDS = 24 * 3600
+GCP_POOLS = ("gcp-gdp-monthly", "gcp-free-trial")
+ONT_NAMESPACE = {"instance": "vps://palantirkc", "account": "root"}
+
+UNITS_RE = re.compile(r"^([A-Z]{3})-([0-9]+)(?:\.[0-9]+)? of ([0-9]+)(?:\.[0-9]+)?$")
+EXPORT_THROUGH_RE = re.compile(
+    r"\bbilling_export\b.*?\bthrough\s+"
+    r"(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}(?::?\d{2})?|\s*UTC)?)"
+)
+UNSUPPORTED_INPUT_KEYS = frozenset({"fileData", "inlineData", "file_data", "inline_data"})
 
 SUPPORTED_MODELS = {
     "gemini-3-flash-preview": "publishers/google/models/gemini-3-flash-preview",
@@ -40,16 +65,186 @@ ACADEMY_PREFIXES = ("edu-", "education-", "academy-")
 PII_PATH_PARTS = ("consultations", "students", "student-records")
 
 
+class RunnerError(Exception):
+    def __init__(self, code: str, detail: str = "", exit_code: int = 3) -> None:
+        super().__init__(detail or code)
+        self.code = code
+        self.detail = detail
+        self.exit_code = exit_code
+
+
 def emit(obj: dict[str, Any], exit_code: int = 0) -> None:
     sys.stdout.write(json.dumps(obj, ensure_ascii=False, sort_keys=True) + "\n")
     sys.exit(exit_code)
 
 
-def fail(code: str, detail: str = "", exit_code: int = 2) -> None:
+def fail(code: str, detail: Any = "", exit_code: int = 2) -> None:
     out: dict[str, Any] = {"status": "refused", "code": code}
     if detail:
         out["detail"] = detail
     emit(out, exit_code)
+
+
+def utc_now() -> dt.datetime:
+    override = os.environ.get("AP_BATCH_NOW", "").strip()
+    if override:
+        parsed = parse_utc_time(override)
+        if parsed is not None:
+            return parsed
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def format_utc(ts: dt.datetime) -> str:
+    return ts.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_utc_time(text: str) -> dt.datetime | None:
+    raw = text.strip()
+    if not raw:
+        return None
+    if raw.endswith(" UTC"):
+        raw = raw[:-4].strip() + "+00:00"
+    elif raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    if re.search(r"[+-]\d{2}$", raw):
+        raw = raw + ":00"
+    elif re.search(r"[+-]\d{4}$", raw):
+        raw = raw[:-2] + ":" + raw[-2:]
+    raw = raw.replace(" ", "T", 1)
+    try:
+        parsed = dt.datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
+
+
+SECRET_FORMS = frozenset(
+    {"private_key", "github_token", "model_key", "tailnet_key", "assigned_value"}
+)
+_PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY")
+_GITHUB_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:gh[opsur]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})"
+)
+_MODEL_KEY_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:sk-[A-Za-z0-9_-]{32,}|AIza[A-Za-z0-9_-]{35,})"
+)
+_TAILNET_KEY_RE = re.compile(r"(?<![A-Za-z0-9_-])tskey-[A-Za-z0-9-]{20,}")
+_ASSIGNED_NAMES = (
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "apikey",
+    "api_key",
+    "api-key",
+    "private_key",
+    "access_key",
+)
+_NAME_RUN_RE = re.compile(r"[A-Za-z0-9_.-]+")
+_VALUE_RUN_RE = re.compile(r"[A-Za-z0-9+/=_.~-]+")
+_ASCII_DIGIT_RE = re.compile(r"[0-9]")
+_ASCII_LETTER_RE = re.compile(r"[A-Za-z]")
+_RRN_RE = re.compile(r"(?<![0-9])[0-9]{6}-[1-4][0-9]{6}(?![0-9])")
+_KR_MOBILE_RE = re.compile(
+    r"(?<![0-9])01[016789][- ]?[0-9]{3,4}[- ]?[0-9]{4}(?![0-9])"
+)
+_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})(?![A-Za-z0-9-])"
+)
+_ADMITTED_EMAIL_DOMAINS = ("example.com", "example.org", "example.net")
+
+
+def _has_assigned_value(text: str) -> bool:
+    n = len(text)
+    for match in _NAME_RUN_RE.finditer(text):
+        low = match.group(0).lower()
+        if not any(word in low for word in _ASSIGNED_NAMES):
+            continue
+        at = match.end()
+        if at < n and text[at] in "\"'":
+            at += 1
+        while at < n and text[at] in " \t":
+            at += 1
+        for sep in (":=", "=", ":"):
+            if not text.startswith(sep, at):
+                continue
+            v = at + len(sep)
+            while v < n and text[v] in " \t":
+                v += 1
+            if v < n and text[v] in "\"'":
+                v += 1
+            vm = _VALUE_RUN_RE.match(text, v)
+            if (
+                vm is not None
+                and vm.end() - v >= 32
+                and _ASCII_DIGIT_RE.search(vm.group(0)) is not None
+                and _ASCII_LETTER_RE.search(vm.group(0)) is not None
+            ):
+                return True
+    return False
+
+
+def _is_admitted_email(local: str, domain: str) -> bool:
+    dom = domain.lower()
+    if any(dom == d or dom.endswith("." + d) for d in _ADMITTED_EMAIL_DOMAINS):
+        return True
+    base_local = local.split("+", 1)[0].lower()
+    return base_local in ("noreply", "no-reply")
+
+
+def _scan_string(text: str) -> str | None:
+    if _PRIVATE_KEY_RE.search(text):
+        return "private_key"
+    if _GITHUB_TOKEN_RE.search(text):
+        return "github_token"
+    if _MODEL_KEY_RE.search(text):
+        return "model_key"
+    if _TAILNET_KEY_RE.search(text):
+        return "tailnet_key"
+    if _has_assigned_value(text):
+        return "assigned_value"
+    if _RRN_RE.search(text):
+        return "rrn"
+    if _KR_MOBILE_RE.search(text):
+        return "kr_mobile"
+    for match in _EMAIL_RE.finditer(text):
+        if not _is_admitted_email(match.group(1), match.group(2)):
+            return "email"
+    return None
+
+
+def _iter_strings(obj: Any) -> Iterator[str]:
+    stack: list[Any] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            yield cur
+        elif isinstance(cur, list):
+            stack.extend(reversed(cur))
+        elif isinstance(cur, dict):
+            stack.extend(reversed(list(cur.values())))
+
+
+def scan_items(objects: Any) -> tuple[int, str] | None:
+    for line_no, obj in objects:
+        for text in _iter_strings(obj):
+            hit = _scan_string(text)
+            if hit is not None:
+                return (line_no, hit)
+    return None
+
+
+def scan_requests(path: str | os.PathLike[str]) -> tuple[int, str] | None:
+    raw_text = Path(path).read_bytes().decode("utf-8")
+    items: list[tuple[int, Any]] = []
+    for idx, raw_line in enumerate(raw_text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        items.append((idx, json.loads(line)))
+    return scan_items(items)
 
 
 def is_academy_or_pii_path(raw_path: str) -> bool:
@@ -63,6 +258,107 @@ def is_academy_or_pii_path(raw_path: str) -> bool:
             if part == "evals" and idx + 1 < len(parts) and parts[idx + 1] == "lesson":
                 return True
     return False
+
+
+def check_no_project_or_bucket_override(args: argparse.Namespace) -> None:
+    if getattr(args, "project", None) is not None:
+        fail("project_not_credited", "--project override is not permitted")
+    if getattr(args, "bucket", None) is not None:
+        fail("project_not_credited", "--bucket override is not permitted")
+    if os.environ.get("VERTEX_PROJECT", "").strip():
+        fail("project_not_credited", "VERTEX_PROJECT override is not permitted")
+    if os.environ.get("VERTEX_BATCH_BUCKET", "").strip():
+        fail("project_not_credited", "VERTEX_BATCH_BUCKET override is not permitted")
+
+
+def policy_path() -> Path:
+    env = os.environ.get("AP_POLICY_FILE", "").strip()
+    return Path(env) if env else Path(DEFAULT_POLICY_PATH)
+
+
+def ledger_path() -> Path:
+    env = os.environ.get("AP_VERTEX_BATCH_LEDGER", "").strip()
+    return Path(env) if env else Path(DEFAULT_LEDGER_PATH)
+
+
+def load_vertex_policy() -> tuple[dict[str, Any], dict[str, Any]]:
+    p = policy_path()
+    if not p.is_file():
+        fail("policy_not_found", str(p))
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        fail("policy_invalid", str(exc))
+    if not isinstance(data, dict):
+        fail("policy_invalid", "policy.json root must be an object")
+    batch = data.get("batch")
+    vertex = batch.get("vertex") if isinstance(batch, dict) else None
+    if not isinstance(vertex, dict):
+        fail("policy_missing_vertex", "policy.json has no 'batch.vertex' object")
+    models = vertex.get("models")
+    if not isinstance(models, list) or not models or not all(isinstance(m, str) and m.strip() for m in models):
+        fail("policy_missing_vertex", "batch.vertex.models must be a non-empty list of model names")
+    day_cap = vertex.get("day_cap_usd")
+    if (
+        isinstance(day_cap, bool)
+        or not isinstance(day_cap, (int, float))
+        or not math.isfinite(day_cap)
+        or day_cap < 0
+    ):
+        fail("policy_missing_vertex", "batch.vertex.day_cap_usd must be a non-negative number")
+    return data, {
+        "models": [m.strip() for m in models],
+        "day_cap_usd": float(day_cap),
+        "day_cap_micros": int((Decimal(str(day_cap)) * Decimal(1_000_000)).to_integral_value(rounding=ROUND_CEILING)),
+    }
+
+
+def resolve_prices_path(policy_data: dict[str, Any] | None) -> Path | None:
+    env = os.environ.get("AP_VERTEX_PRICES", "").strip()
+    if env:
+        p = Path(env)
+        return p if p.is_file() else None
+    rel = Path(__file__).resolve().parent.parent / "evals" / "prices.tsv"
+    if rel.is_file():
+        return rel
+    if isinstance(policy_data, dict):
+        repos = policy_data.get("repositories")
+        entry = repos.get(LIFECYCLE_REPO_KEY) if isinstance(repos, dict) else None
+        clone = entry.get("clone") if isinstance(entry, dict) else None
+        if isinstance(clone, str) and clone.strip():
+            cp = Path(clone.strip()) / "evals" / "prices.tsv"
+            if cp.is_file():
+                return cp
+    return None
+
+
+def load_prices(path: Path) -> dict[str, dict[str, Decimal]]:
+    rates: dict[str, dict[str, Decimal]] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        parts = stripped.split("\t")
+        if len(parts) != 3:
+            continue
+        key, kind, val_s = parts
+        try:
+            val = Decimal(val_s.strip())
+        except InvalidOperation:
+            continue
+        rates.setdefault(key, {})[kind] = val
+    return rates
+
+
+def lookup_price_row(
+    rates: dict[str, dict[str, Decimal]], short_model: str, location: str, is_embedding: bool
+) -> dict[str, Decimal] | None:
+    row = rates.get(f"{short_model}@{location}")
+    if not row or "input" not in row:
+        return None
+    if not is_embedding and "output" not in row:
+        return None
+    return row
 
 
 def env_location() -> str:
@@ -102,6 +398,30 @@ def job_location_candidates(flag: str | None, job: str) -> list[str]:
     return [GENERATIVE_LOCATION, EMBEDDING_LOCATION]
 
 
+def short_model_name(model: str) -> str:
+    return model.rsplit("/", 1)[-1]
+
+
+def model_resource_of(name: str) -> str:
+    if name.startswith("publishers/"):
+        return name
+    return f"publishers/google/models/{name}"
+
+
+def resolve_model_resource(model: str, allowed_models: list[str] | None = None) -> str:
+    allowed = allowed_models if allowed_models is not None else list(SUPPORTED_MODELS.keys())
+    allowed_shorts = {short_model_name(m) for m in allowed}
+    if model.startswith("publishers/"):
+        short = short_model_name(model)
+        if short and short in allowed_shorts:
+            return model
+        fail("unsupported_model", f"model={model}; allowed={sorted(allowed_shorts)}")
+    if model in allowed_shorts:
+        return model_resource_of(model)
+    fail("unsupported_model", f"model={model}; allowed={sorted(allowed_shorts)}")
+    raise AssertionError("unreachable")
+
+
 def adc_token() -> str:
     env = dict(os.environ)
     if not env.get("GOOGLE_APPLICATION_CREDENTIALS") and Path("/root/.config/gcloud").is_dir():
@@ -115,8 +435,7 @@ def adc_token() -> str:
         )
         return tok.decode("ascii").strip()
     except Exception as exc:
-        fail("adc_token_failed", str(exc), exit_code=3)
-    raise AssertionError("unreachable")
+        raise RunnerError("adc_token_failed", str(exc), exit_code=3) from exc
 
 
 def http_json(
@@ -147,23 +466,13 @@ def http_json(
         err = exc.read().decode("utf-8", errors="replace")[:600]
         return exc.code, err.encode("utf-8")
     except Exception as exc:
-        fail("network_error", f"{type(exc).__name__}: {exc}", exit_code=3)
-    raise AssertionError("unreachable")
+        raise RunnerError("network_error", f"{type(exc).__name__}: {exc}", exit_code=3) from exc
 
 
 def vertex_endpoint(location: str) -> str:
     if location == "global":
         return "https://aiplatform.googleapis.com/v1"
     return f"https://{location}-aiplatform.googleapis.com/v1"
-
-
-def resolve_model_resource(model: str) -> str:
-    if model in SUPPORTED_MODELS:
-        return SUPPORTED_MODELS[model]
-    if model.startswith("publishers/"):
-        return model
-    fail("unsupported_model", f"model={model}; supported={sorted(SUPPORTED_MODELS.keys())}")
-    raise AssertionError("unreachable")
 
 
 def ensure_bucket(token: str, project: str, bucket: str, location: str) -> dict[str, Any]:
@@ -176,7 +485,7 @@ def ensure_bucket(token: str, project: str, bucket: str, location: str) -> dict[
     if code == 200:
         return {"bucket": bucket, "created": False}
     if code != 404:
-        fail("gcs_bucket_check_failed", f"HTTP {code}: {raw.decode('utf-8', 'replace')}", exit_code=3)
+        raise RunnerError("gcs_bucket_check_failed", f"HTTP {code}: {raw.decode('utf-8', 'replace')}", exit_code=3)
 
     create_loc = "US-CENTRAL1" if location == "global" else location.upper()
     payload = {
@@ -201,7 +510,7 @@ def ensure_bucket(token: str, project: str, bucket: str, location: str) -> dict[
         body=payload,
     )
     if code not in (200, 201):
-        fail("gcs_bucket_create_failed", f"HTTP {code}: {raw.decode('utf-8', 'replace')}", exit_code=3)
+        raise RunnerError("gcs_bucket_create_failed", f"HTTP {code}: {raw.decode('utf-8', 'replace')}", exit_code=3)
     return {"bucket": bucket, "created": True, "location": create_loc, "ttl_days": 7}
 
 
@@ -225,110 +534,582 @@ def build_batch_job_payload(
     }
 
 
-def validate_jsonl(path: Path) -> int:
+def contains_unsupported_input(obj: Any) -> bool:
+    if isinstance(obj, dict):
+        for key, val in obj.items():
+            if key in UNSUPPORTED_INPUT_KEYS:
+                return True
+            if contains_unsupported_input(val):
+                return True
+    elif isinstance(obj, list):
+        for item in obj:
+            if contains_unsupported_input(item):
+                return True
+    return False
+
+
+def prepare_requests(
+    path: Path, is_embedding: bool, price_row: dict[str, Decimal]
+) -> tuple[int, bytes, int, int, int]:
+    """Single-read snapshot: validate JSONL, refuse fileData/inlineData, cap maxOutputTokens,
+    and compute conservative half-rate batch estimate in USD micros."""
     if not path.is_file():
         fail("requests_not_found", str(path))
+    raw_bytes = path.read_bytes()
+    raw_text = raw_bytes.decode("utf-8")
+    out_lines: list[bytes] = []
     count = 0
-    for idx, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-        line = line.strip()
+    sum_in = 0
+    sum_out = 0
+    for idx, raw_line in enumerate(raw_text.splitlines(), start=1):
+        line = raw_line.strip()
         if not line:
             continue
         try:
             obj = json.loads(line)
         except json.JSONDecodeError as exc:
             fail("requests_invalid_json", f"line {idx}: {exc}")
+        hit = scan_items([(idx, obj)])
+        if hit is not None:
+            hit_line, hit_form = hit
+            code = "input_secret" if hit_form in SECRET_FORMS else "input_personal_data"
+            fail(code, {"line": hit_line, "form": hit_form})
         if not isinstance(obj, dict):
             fail("requests_invalid_shape", f"line {idx}: expected JSON object")
+        if contains_unsupported_input(obj):
+            fail("unsupported_input", f"line {idx}: fileData/inlineData parts are not supported")
+        if not is_embedding:
+            target = obj["request"] if isinstance(obj.get("request"), dict) else obj
+            if "generationConfig" in target:
+                gc = target["generationConfig"]
+                if not isinstance(gc, dict):
+                    fail("requests_invalid_shape", f"line {idx}: generationConfig must be an object")
+            elif "generation_config" in target:
+                gc = target.pop("generation_config")
+                if not isinstance(gc, dict):
+                    fail("requests_invalid_shape", f"line {idx}: generation_config must be an object")
+                target["generationConfig"] = gc
+            else:
+                gc = {}
+                target["generationConfig"] = gc
+
+            snake_max = gc.pop("max_output_tokens", None)
+            given = gc.get("maxOutputTokens")
+            if given is None:
+                given = snake_max
+            if given is None:
+                eff_max = MAX_OUTPUT_TOKENS_CAP
+            else:
+                if isinstance(given, bool) or not isinstance(given, int) or given <= 0:
+                    fail("requests_invalid_shape", f"line {idx}: maxOutputTokens must be a positive integer")
+                eff_max = min(given, MAX_OUTPUT_TOKENS_CAP)
+            gc["maxOutputTokens"] = eff_max
+            sum_out += eff_max
+
+        encoded = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        sum_in += max(1, len(encoded) // 3)
+        out_lines.append(encoded + b"\n")
         count += 1
     if count == 0:
         fail("requests_empty", str(path))
-    return count
+
+    in_rate = price_row["input"]
+    out_rate = price_row.get("output", Decimal(0))
+    raw_micros = (Decimal(sum_in) * in_rate + Decimal(sum_out) * out_rate) / Decimal(2)
+    estimate_micros = int(raw_micros.to_integral_value(rounding=ROUND_CEILING))
+    return count, b"".join(out_lines), sum_in, sum_out, estimate_micros
+
+
+def ensure_parent_dir_0700(path: Path) -> None:
+    parent = path.parent
+    missing: list[Path] = []
+    cur = parent
+    while not cur.exists():
+        missing.append(cur)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    for d in reversed(missing):
+        d.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(d, 0o700)
+
+
+def parse_ledger_text(text: str) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for idx, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError as exc:
+            fail("ledger_invalid", f"line {idx}: {exc}")
+        if not isinstance(obj, dict):
+            fail("ledger_invalid", f"line {idx}: expected JSON object")
+        rows.append(obj)
+    return rows
+
+
+def read_ledger_readonly(path: Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    fd = os.open(str(path), os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        chunks: list[bytes] = []
+        while True:
+            buf = os.read(fd, 65536)
+            if not buf:
+                break
+            chunks.append(buf)
+        return parse_ledger_text(b"".join(chunks).decode("utf-8"))
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+class LockedLedger:
+    def __init__(self, fd: int) -> None:
+        self.fd = fd
+
+    def read_rows(self) -> list[dict[str, Any]]:
+        os.lseek(self.fd, 0, os.SEEK_SET)
+        chunks: list[bytes] = []
+        while True:
+            buf = os.read(self.fd, 65536)
+            if not buf:
+                break
+            chunks.append(buf)
+        return parse_ledger_text(b"".join(chunks).decode("utf-8"))
+
+    def append(self, row: dict[str, Any]) -> None:
+        os.lseek(self.fd, 0, os.SEEK_END)
+        payload = (json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+        os.write(self.fd, payload)
+        os.fsync(self.fd)
+
+
+@contextlib.contextmanager
+def locked_ledger_rw(path: Path) -> Iterator[LockedLedger]:
+    ensure_parent_dir_0700(path)
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield LockedLedger(fd)
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def reconcile_ledger(rows: list[dict[str, Any]], now: dt.datetime) -> dict[str, Any]:
+    today = now.astimezone(dt.timezone.utc).strftime("%Y-%m-%d")
+    reservations: dict[str, dict[str, Any]] = {}
+    job_to_rid: dict[str, str] = {}
+    orphan_settlements: dict[str, dict[str, Any]] = {}
+    settled_jobs: set[str] = set()
+    settled_rids: set[str] = set()
+
+    for row in rows:
+        event = row.get("event")
+        rid = row.get("rid")
+        job = row.get("job")
+        if event == "reserve" and isinstance(rid, str) and rid:
+            reservations[rid] = {
+                "rid": rid,
+                "state": "reserved",
+                "reserved_at": str(row.get("at", "")),
+                "reserved_micros": int(row.get("usd_micros") or 0),
+                "model": str(row.get("model", "")),
+                "location": str(row.get("location", "")),
+                "requests": int(row.get("requests") or 0),
+                "job": None,
+                "settled_at": None,
+                "settled_micros": None,
+                "priced": bool(row.get("priced", True)),
+            }
+        elif event == "release" and isinstance(rid, str) and rid in reservations:
+            reservations[rid]["state"] = "released"
+        elif event == "submitted" and isinstance(rid, str) and rid in reservations:
+            rec = reservations[rid]
+            if rec["state"] != "settled":
+                rec["state"] = "submitted"
+            if isinstance(job, str) and job:
+                rec["job"] = job
+                job_to_rid[job] = rid
+        elif event == "settle":
+            target_rid: str | None = None
+            if isinstance(rid, str) and rid in reservations:
+                target_rid = rid
+            elif isinstance(job, str) and job in job_to_rid:
+                target_rid = job_to_rid[job]
+
+            priced = bool(row.get("priced", False))
+            raw_micros = row.get("usd_micros")
+            settled_micros = int(raw_micros) if priced and raw_micros is not None else None
+            settled_at = str(row.get("at", ""))
+
+            if isinstance(job, str) and job:
+                settled_jobs.add(job)
+            if target_rid is not None:
+                settled_rids.add(target_rid)
+                rec = reservations[target_rid]
+                rec["state"] = "settled"
+                rec["settled_at"] = settled_at
+                rec["settled_micros"] = settled_micros
+                rec["priced"] = priced
+                if isinstance(job, str) and job:
+                    rec["job"] = job
+                    job_to_rid[job] = target_rid
+            elif isinstance(job, str) and job:
+                orphan_settlements[job] = {
+                    "job": job,
+                    "settled_at": settled_at,
+                    "settled_micros": settled_micros,
+                    "priced": priced,
+                }
+
+    unsettled_micros = 0
+    open_reservations = 0
+    settled_count = len(orphan_settlements)
+    day_spent_micros = 0
+    priced_settlements: list[tuple[dt.datetime, int]] = []
+
+    for rec in reservations.values():
+        state = rec["state"]
+        if state in ("reserved", "submitted"):
+            open_reservations += 1
+            unsettled_micros += rec["reserved_micros"]
+            if rec["reserved_at"].startswith(today):
+                day_spent_micros += rec["reserved_micros"]
+        elif state == "settled":
+            settled_count += 1
+            if rec["priced"] and rec["settled_micros"] is not None:
+                day_anchor = rec["reserved_at"] or (rec["settled_at"] or "")
+                if day_anchor.startswith(today):
+                    day_spent_micros += rec["settled_micros"]
+                sdt = parse_utc_time(rec["settled_at"] or "")
+                if sdt is not None:
+                    priced_settlements.append((sdt, rec["settled_micros"]))
+
+    for rec in orphan_settlements.values():
+        if rec["priced"] and rec["settled_micros"] is not None:
+            if rec["settled_at"].startswith(today):
+                day_spent_micros += rec["settled_micros"]
+            sdt = parse_utc_time(rec["settled_at"])
+            if sdt is not None:
+                priced_settlements.append((sdt, rec["settled_micros"]))
+
+    return {
+        "reservations": reservations,
+        "job_to_rid": job_to_rid,
+        "settled_jobs": settled_jobs,
+        "settled_rids": settled_rids,
+        "open_reservations": open_reservations,
+        "settled_count": settled_count,
+        "unsettled_micros": unsettled_micros,
+        "day_spent_micros": day_spent_micros,
+        "priced_settlements": priced_settlements,
+    }
+
+
+def read_credit_pool_row(pool: str) -> tuple[dict[str, Any] | None, str | None]:
+    env = {k: v for k, v in os.environ.items() if k not in ("ONT_ROLE", "ONT_AGENT")}
+    body = json.dumps({"id": {"object_type": "credit_pool", "namespace": ONT_NAMESPACE, "native_key": pool}})
+    try:
+        proc = subprocess.run(
+            ["ont", "get"],
+            input=body,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=env,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None, "ont_unavailable"
+    if proc.returncode != 0:
+        return None, "absent"
+    try:
+        data = json.loads(proc.stdout or "{}")
+    except ValueError:
+        return None, "ont_invalid"
+    objs = (data.get("result") or {}).get("objects") or []
+    if not objs:
+        return None, "absent"
+    obs = objs[0].get("observations") or []
+    if not obs:
+        return None, "absent"
+    head = [o for o in obs if o.get("revision") == objs[0].get("head")] or obs[-1:]
+    fields = head[0].get("fields") or {}
+    return {k: v.get("value") for k, v in fields.items() if isinstance(v, dict) and v.get("kind") == "value"}, None
+
+
+def evaluate_gcp_pool_balance(
+    now: dt.datetime, ledger_state: dict[str, Any]
+) -> tuple[int | None, str | None]:
+    """Read gcp-gdp-monthly and gcp-free-trial via local ont get.
+    Returns (left_micros, None) or (None, reason) for balance_unknown."""
+    total_krw = 0
+    through_times: list[dt.datetime] = []
+
+    for pool in GCP_POOLS:
+        row, err = read_credit_pool_row(pool)
+        if row is None:
+            return None, f"{pool}: {err or 'absent'}"
+        pct = row.get("remaining_pct")
+        if isinstance(pct, bool) or not isinstance(pct, int) or pct < 0:
+            return None, f"{pool}: negative_or_missing_pct"
+        notes = row.get("notes")
+        if not isinstance(notes, str):
+            return None, f"{pool}: not_billing_export"
+        tm = EXPORT_THROUGH_RE.search(notes)
+        if not tm:
+            return None, f"{pool}: not_billing_export"
+        through_dt = parse_utc_time(tm.group(1))
+        if through_dt is None:
+            return None, f"{pool}: invalid_export_time"
+        updated_at = row.get("updated_at")
+        if not isinstance(updated_at, str) or not updated_at.strip():
+            return None, f"{pool}: missing_updated_at"
+        updated_dt = parse_utc_time(updated_at)
+        if updated_dt is None:
+            return None, f"{pool}: invalid_updated_at"
+        if (now - updated_dt).total_seconds() > MAX_POOL_AGE_SECONDS:
+            return None, f"{pool}: stale_updated_at"
+        units_text = row.get("remaining_units")
+        um = UNITS_RE.match(units_text) if isinstance(units_text, str) else None
+        if not um or um.group(1) != "KRW":
+            return None, f"{pool}: non_krw"
+        remaining_krw = int(um.group(2))
+
+        expires_at = row.get("expires_at")
+        if expires_at is not None and expires_at != "":
+            if not isinstance(expires_at, str):
+                return None, f"{pool}: invalid_expires_at"
+            exp_dt = parse_utc_time(expires_at)
+            if exp_dt is None:
+                return None, f"{pool}: invalid_expires_at"
+            if exp_dt <= now:
+                remaining_krw = 0
+
+        total_krw += remaining_krw
+        through_times.append(through_dt)
+
+    earliest_through = min(through_times)
+    settled_after_micros = sum(
+        micros for sdt, micros in ledger_state["priced_settlements"] if sdt > earliest_through
+    )
+    left_micros = (
+        (total_krw * 1_000_000) // KRW_PER_USD
+        - ledger_state["unsettled_micros"]
+        - settled_after_micros
+    )
+    return left_micros, None
+
+
+def check_submit_caps(
+    now: dt.datetime,
+    ledger_state: dict[str, Any],
+    day_cap_micros: int,
+    estimate_micros: int,
+) -> int:
+    if ledger_state["day_spent_micros"] + estimate_micros >= day_cap_micros:
+        fail(
+            "day_cap_exceeded",
+            f"day_spent_micros={ledger_state['day_spent_micros']} estimate_micros={estimate_micros} cap_micros={day_cap_micros}",
+        )
+    left_micros, err = evaluate_gcp_pool_balance(now, ledger_state)
+    if err is not None or left_micros is None:
+        fail("balance_unknown", err or "pool balance unavailable")
+    if left_micros <= 0 or left_micros < estimate_micros:
+        fail(
+            "pool_exhausted",
+            f"left_micros={left_micros} estimate_micros={estimate_micros}",
+        )
+    return left_micros
 
 
 def cmd_init_bucket(args: argparse.Namespace) -> None:
+    check_no_project_or_bucket_override(args)
     location = args.location or env_location() or EMBEDDING_LOCATION
-    token = adc_token()
-    info = ensure_bucket(token, args.project, args.bucket, location)
+    try:
+        token = adc_token()
+        info = ensure_bucket(token, DEFAULT_PROJECT, DEFAULT_BUCKET, location)
+    except RunnerError as exc:
+        fail(exc.code, exc.detail, exit_code=exc.exit_code)
     emit({"status": "ok", **info})
+
+
+def release_reservation(lp: Path, rid: str, reason: str) -> None:
+    with locked_ledger_rw(lp) as ledger:
+        ledger.append(
+            {
+                "event": "release",
+                "at": format_utc(utc_now()),
+                "rid": rid,
+                "reason": reason,
+            }
+        )
 
 
 def cmd_submit(args: argparse.Namespace) -> None:
     if is_academy_or_pii_path(args.requests):
         fail("academy_path", "refusing Academy/PII path for Vertex batch")
-    model_res = resolve_model_resource(args.model)
+    check_no_project_or_bucket_override(args)
+    policy_data, vertex_cfg = load_vertex_policy()
+    model_res = resolve_model_resource(args.model, vertex_cfg["models"])
+    short_model = short_model_name(model_res)
     location = resolve_submit_location(args.location, model_res)
+    embedding = is_embedding_model(model_res)
+
+    prices_file = resolve_prices_path(policy_data)
+    if prices_file is None:
+        fail("prices_not_found", "no evals/prices.tsv found")
+    rates = load_prices(prices_file)
+    price_row = lookup_price_row(rates, short_model, location, embedding)
+    if price_row is None:
+        fail("unpriced_model", f"no price row for {short_model}@{location}")
+
     req_path = Path(args.requests)
-    count = validate_jsonl(req_path)
-    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    display = args.display_name or f"ap-batch-{args.model}-{stamp}"
-    input_obj = f"inputs/{stamp}-{req_path.name}"
-    input_uri = f"gs://{args.bucket}/{input_obj}"
-    output_prefix = f"gs://{args.bucket}/outputs/{stamp}/"
+    count, upload_bytes, sum_in, sum_out, estimate_micros = prepare_requests(req_path, embedding, price_row)
+
+    now = utc_now()
+    stamp = now.strftime("%Y%m%dT%H%M%SZ")
+    rid = f"{stamp}-{uuid.uuid4().hex[:12]}"
+    display = args.display_name or f"ap-batch-{short_model}-{rid}"
+    input_obj = f"inputs/{rid}.jsonl"
+    input_uri = f"gs://{DEFAULT_BUCKET}/{input_obj}"
+    output_prefix = f"gs://{DEFAULT_BUCKET}/outputs/{rid}/"
     payload = build_batch_job_payload(display, model_res, input_uri, output_prefix)
+    lp = ledger_path()
 
     if args.dry_run:
+        rows = read_ledger_readonly(lp)
+        state = reconcile_ledger(rows, now)
+        check_submit_caps(now, state, vertex_cfg["day_cap_micros"], estimate_micros)
         emit(
             {
                 "status": "ok",
                 "dry_run": True,
                 "discount": "50% off Vertex AI Batch Prediction",
-                "project": args.project,
+                "project": DEFAULT_PROJECT,
                 "location": location,
                 "requests": count,
+                "rid": rid,
+                "estimate_usd_micros": estimate_micros,
+                "estimate_usd": round(estimate_micros / 1_000_000, 6),
                 "payload": payload,
             }
         )
 
-    token = adc_token()
-    ensure_bucket(token, args.project, args.bucket, location)
+    with locked_ledger_rw(lp) as ledger:
+        rows = ledger.read_rows()
+        state = reconcile_ledger(rows, now)
+        check_submit_caps(now, state, vertex_cfg["day_cap_micros"], estimate_micros)
+        ledger.append(
+            {
+                "event": "reserve",
+                "at": format_utc(now),
+                "rid": rid,
+                "model": short_model,
+                "location": location,
+                "requests": count,
+                "est_input_tokens": sum_in,
+                "max_output_tokens": sum_out,
+                "usd_micros": estimate_micros,
+                "priced": True,
+            }
+        )
 
-    upload_url = (
-        f"https://storage.googleapis.com/upload/storage/v1/b/{urllib.parse.quote(args.bucket)}/o"
-        f"?uploadType=media&name={urllib.parse.quote(input_obj, safe='')}"
-    )
-    code, raw = http_json(
-        "POST",
-        upload_url,
-        token,
-        args.project,
-        body=req_path.read_bytes(),
-        content_type="application/jsonl",
-    )
-    if code not in (200, 201):
-        fail("gcs_upload_failed", f"HTTP {code}: {raw.decode('utf-8', 'replace')}", exit_code=3)
+    # Pre-create phase: any failure definitely prevented job creation -> release reservation.
+    try:
+        token = adc_token()
+        ensure_bucket(token, DEFAULT_PROJECT, DEFAULT_BUCKET, location)
+        upload_url = (
+            f"https://storage.googleapis.com/upload/storage/v1/b/{urllib.parse.quote(DEFAULT_BUCKET)}/o"
+            f"?uploadType=media&name={urllib.parse.quote(input_obj, safe='')}"
+        )
+        code, raw = http_json(
+            "POST",
+            upload_url,
+            token,
+            DEFAULT_PROJECT,
+            body=upload_bytes,
+            content_type="application/jsonl",
+        )
+        if code not in (200, 201):
+            raise RunnerError("gcs_upload_failed", f"HTTP {code}: {raw.decode('utf-8', 'replace')}", exit_code=3)
+    except RunnerError as exc:
+        release_reservation(lp, rid, exc.code)
+        fail(exc.code, exc.detail, exit_code=exc.exit_code)
+    except Exception as exc:
+        release_reservation(lp, rid, type(exc).__name__)
+        fail("pre_create_failed", f"{type(exc).__name__}: {exc}", exit_code=3)
 
+    # Create phase: release ONLY on definite HTTP 4xx; lost or 5xx stays reserved.
     ep = vertex_endpoint(location)
-    job_url = f"{ep}/projects/{args.project}/locations/{location}/batchPredictionJobs"
-    code, raw = http_json("POST", job_url, token, args.project, body=payload)
+    job_url = f"{ep}/projects/{DEFAULT_PROJECT}/locations/{location}/batchPredictionJobs"
+    try:
+        code, raw = http_json("POST", job_url, token, DEFAULT_PROJECT, body=payload)
+    except RunnerError as exc:
+        fail(exc.code, exc.detail, exit_code=exc.exit_code)
+
+    if 400 <= code < 500:
+        release_reservation(lp, rid, f"vertex_http_{code}")
+        fail("vertex_batch_submit_failed", f"HTTP {code}: {raw.decode('utf-8', 'replace')}", exit_code=3)
     if code not in (200, 201):
         fail("vertex_batch_submit_failed", f"HTTP {code}: {raw.decode('utf-8', 'replace')}", exit_code=3)
+
     job = json.loads(raw.decode("utf-8"))
+    job_name = job.get("name")
+    with locked_ledger_rw(lp) as ledger:
+        ledger.append(
+            {
+                "event": "submitted",
+                "at": format_utc(utc_now()),
+                "rid": rid,
+                "job": job_name,
+                "model": short_model,
+                "location": location,
+                "requests": count,
+                "usd_micros": estimate_micros,
+                "priced": True,
+            }
+        )
     emit(
         {
             "status": "ok",
-            "job_name": job.get("name"),
+            "rid": rid,
+            "job_name": job_name,
             "state": job.get("state"),
             "requests": count,
             "input_uri": input_uri,
             "output_prefix": output_prefix,
+            "estimate_usd_micros": estimate_micros,
         }
     )
 
 
 def locate_job(args: argparse.Namespace, token: str) -> tuple[str, int, bytes]:
     """Read the job on the first candidate location that knows it (HTTP 404 moves on)."""
+    project = getattr(args, "project", None) or DEFAULT_PROJECT
     code, raw, url = 0, b"", ""
     for location in job_location_candidates(args.location, args.job):
         url = f"{vertex_endpoint(location)}/{args.job.lstrip('/')}"
-        code, raw = http_json("GET", url, token, args.project)
+        code, raw = http_json("GET", url, token, project)
         if code != 404:
             break
     return url, code, raw
 
 
 def cmd_status(args: argparse.Namespace) -> None:
-    token = adc_token()
-    _, code, raw = locate_job(args, token)
+    check_no_project_or_bucket_override(args)
+    try:
+        token = adc_token()
+        _, code, raw = locate_job(args, token)
+    except RunnerError as exc:
+        fail(exc.code, exc.detail, exit_code=exc.exit_code)
     if code != 200:
         fail("vertex_batch_status_failed", f"HTTP {code}: {raw.decode('utf-8', 'replace')}", exit_code=3)
     job = json.loads(raw.decode("utf-8"))
@@ -344,88 +1125,300 @@ def cmd_status(args: argparse.Namespace) -> None:
     )
 
 
+def parse_nonneg_int(val: Any) -> int:
+    if isinstance(val, bool) or val is None:
+        return 0
+    if isinstance(val, int):
+        return max(0, val)
+    if isinstance(val, str):
+        try:
+            return max(0, int(val.strip()))
+        except ValueError:
+            return 0
+    return 0
+
+
+def extract_prediction_tokens(raw_jsonl: bytes) -> tuple[int, dict[str, int]]:
+    """Extract (record_count, {input, output, cache_read}) from Vertex prediction JSONL.
+    Priority per line: usageMetadata, else response.tokenCount, else embeddings.statistics.token_count."""
+    total_in = 0
+    total_out = 0
+    total_cache_read = 0
+    count = 0
+    for raw_line in raw_jsonl.decode("utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        count += 1
+        resp = rec.get("response") if isinstance(rec.get("response"), dict) else rec
+        usage = resp.get("usageMetadata") if isinstance(resp.get("usageMetadata"), dict) else None
+        if usage is None and isinstance(rec.get("usageMetadata"), dict):
+            usage = rec["usageMetadata"]
+        if usage is not None:
+            prompt = parse_nonneg_int(usage.get("promptTokenCount"))
+            cached = parse_nonneg_int(usage.get("cachedContentTokenCount"))
+            cand = parse_nonneg_int(usage.get("candidatesTokenCount"))
+            thoughts = parse_nonneg_int(usage.get("thoughtsTokenCount"))
+            total_cache_read += cached
+            total_in += max(0, prompt - cached)
+            total_out += cand + thoughts
+            continue
+        if "tokenCount" in resp:
+            total_in += parse_nonneg_int(resp.get("tokenCount"))
+            continue
+        emb = resp.get("embeddings") if isinstance(resp.get("embeddings"), dict) else rec.get("embeddings")
+        if isinstance(emb, dict) and isinstance(emb.get("statistics"), dict) and "token_count" in emb["statistics"]:
+            total_in += parse_nonneg_int(emb["statistics"].get("token_count"))
+            continue
+        preds = resp.get("predictions")
+        if isinstance(preds, list):
+            for pred in preds:
+                if (
+                    isinstance(pred, dict)
+                    and isinstance(pred.get("embeddings"), dict)
+                    and isinstance(pred["embeddings"].get("statistics"), dict)
+                    and "token_count" in pred["embeddings"]["statistics"]
+                ):
+                    total_in += parse_nonneg_int(pred["embeddings"]["statistics"].get("token_count"))
+    return count, {"input": total_in, "output": total_out, "cache_read": total_cache_read}
+
+
+def try_load_rates_for_collect() -> dict[str, dict[str, Decimal]]:
+    policy_data: dict[str, Any] | None = None
+    p = policy_path()
+    if p.is_file():
+        try:
+            loaded = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                policy_data = loaded
+        except Exception:
+            policy_data = None
+    prices_file = resolve_prices_path(policy_data)
+    if prices_file is None:
+        return {}
+    return load_prices(prices_file)
+
+
+def extract_rid_from_job(job: dict[str, Any]) -> str | None:
+    candidates = [
+        ((job.get("outputConfig") or {}).get("gcsDestination") or {}).get("outputUriPrefix"),
+        (job.get("outputInfo") or {}).get("gcsOutputDirectory"),
+    ]
+    for uri in candidates:
+        if not isinstance(uri, str) or not uri:
+            continue
+        m = OUTPUT_RID_RE.search(uri.rstrip("/"))
+        if m:
+            return m.group(1)
+        m2 = re.search(r"/outputs/([^/]+)/", uri)
+        if m2:
+            return m2.group(1)
+    return None
+
+
 def cmd_collect(args: argparse.Namespace) -> None:
-    token = adc_token()
-    url, code, raw = locate_job(args, token)
-    while True:
-        if code != 200:
-            fail("vertex_batch_status_failed", f"HTTP {code}: {raw.decode('utf-8', 'replace')}", exit_code=3)
-        job = json.loads(raw.decode("utf-8"))
-        state = job.get("state", "")
-        if state == "JOB_STATE_SUCCEEDED":
-            break
-        if state in ("JOB_STATE_FAILED", "JOB_STATE_CANCELLED", "JOB_STATE_EXPIRED"):
-            fail("vertex_batch_failed", json.dumps(job.get("error", state)), exit_code=3)
-        if not args.wait:
-            emit({"status": "pending", "job_name": job.get("name"), "state": state})
-        time.sleep(max(10, args.poll_seconds))
-        code, raw = http_json("GET", url, token, args.project)
+    check_no_project_or_bucket_override(args)
+    try:
+        token = adc_token()
+        url, code, raw = locate_job(args, token)
+        while True:
+            if code != 200:
+                fail("vertex_batch_status_failed", f"HTTP {code}: {raw.decode('utf-8', 'replace')}", exit_code=3)
+            job = json.loads(raw.decode("utf-8"))
+            state = job.get("state", "")
+            if state == "JOB_STATE_SUCCEEDED":
+                break
+            if state in ("JOB_STATE_FAILED", "JOB_STATE_CANCELLED", "JOB_STATE_EXPIRED"):
+                fail("vertex_batch_failed", json.dumps(job.get("error", state)), exit_code=3)
+            if not args.wait:
+                emit({"status": "pending", "job_name": job.get("name"), "state": state})
+            time.sleep(max(10, args.poll_seconds))
+            code, raw = http_json("GET", url, token, DEFAULT_PROJECT)
 
-    out_dir_uri = job.get("outputInfo", {}).get("gcsOutputDirectory", "")
-    if not out_dir_uri.startswith("gs://"):
-        fail("output_uri_missing", json.dumps(job.get("outputInfo")), exit_code=3)
-    without_scheme = out_dir_uri[len("gs://") :]
-    bucket, _, prefix = without_scheme.partition("/")
-    list_url = (
-        f"https://storage.googleapis.com/storage/v1/b/{urllib.parse.quote(bucket)}/o"
-        f"?prefix={urllib.parse.quote(prefix)}"
-    )
-    code, raw = http_json("GET", list_url, token, args.project)
-    if code != 200:
-        fail("gcs_list_failed", f"HTTP {code}: {raw.decode('utf-8', 'replace')}", exit_code=3)
-    items = json.loads(raw.decode("utf-8")).get("items", [])
-    pred_objs = [it["name"] for it in items if it["name"].endswith(".jsonl")]
-    if not pred_objs:
-        fail("predictions_not_found", out_dir_uri, exit_code=3)
+        out_dir_uri = job.get("outputInfo", {}).get("gcsOutputDirectory", "")
+        if not out_dir_uri.startswith("gs://"):
+            fail("output_uri_missing", json.dumps(job.get("outputInfo")), exit_code=3)
+        without_scheme = out_dir_uri[len("gs://") :]
+        bucket, _, prefix = without_scheme.partition("/")
 
-    chunks: list[bytes] = []
-    for name in sorted(pred_objs):
-        dl_url = (
-            f"https://storage.googleapis.com/storage/v1/b/{urllib.parse.quote(bucket)}/o/"
-            f"{urllib.parse.quote(name, safe='')}?alt=media"
-        )
-        code, raw = http_json("GET", dl_url, token, args.project, timeout=180)
-        if code != 200:
-            fail("gcs_download_failed", f"HTTP {code} for {name}", exit_code=3)
-        chunks.append(raw)
-        if raw and not raw.endswith(b"\n"):
-            chunks.append(b"\n")
+        pred_objs: list[str] = []
+        page_token: str | None = None
+        while True:
+            list_url = (
+                f"https://storage.googleapis.com/storage/v1/b/{urllib.parse.quote(bucket)}/o"
+                f"?prefix={urllib.parse.quote(prefix)}"
+            )
+            if page_token:
+                list_url += f"&pageToken={urllib.parse.quote(page_token, safe='')}"
+            code, raw = http_json("GET", list_url, token, DEFAULT_PROJECT)
+            if code != 200:
+                fail("gcs_list_failed", f"HTTP {code}: {raw.decode('utf-8', 'replace')}", exit_code=3)
+            listing = json.loads(raw.decode("utf-8"))
+            for it in listing.get("items", []):
+                name = it.get("name", "")
+                if name.endswith(".jsonl"):
+                    pred_objs.append(name)
+            page_token = listing.get("nextPageToken")
+            if not page_token:
+                break
 
+        if not pred_objs:
+            fail("predictions_not_found", out_dir_uri, exit_code=3)
+
+        chunks: list[bytes] = []
+        for name in sorted(pred_objs):
+            dl_url = (
+                f"https://storage.googleapis.com/storage/v1/b/{urllib.parse.quote(bucket)}/o/"
+                f"{urllib.parse.quote(name, safe='')}?alt=media"
+            )
+            code, raw = http_json("GET", dl_url, token, DEFAULT_PROJECT, timeout=180)
+            if code != 200:
+                fail("gcs_download_failed", f"HTTP {code} for {name}", exit_code=3)
+            chunks.append(raw)
+            if raw and not raw.endswith(b"\n"):
+                chunks.append(b"\n")
+    except RunnerError as exc:
+        fail(exc.code, exc.detail, exit_code=exc.exit_code)
+
+    combined = b"".join(chunks)
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_path.with_suffix(out_path.suffix + ".tmp")
-    tmp.write_bytes(b"".join(chunks))
+    tmp.write_bytes(combined)
     os.chmod(tmp, 0o600)
     tmp.replace(out_path)
+
+    rec_count, tokens = extract_prediction_tokens(combined)
+    job_name = str(job.get("name") or args.job)
+    rates = try_load_rates_for_collect()
+    now = utc_now()
+    lp = ledger_path()
+
+    with locked_ledger_rw(lp) as ledger:
+        rows = ledger.read_rows()
+        lstate = reconcile_ledger(rows, now)
+        rid = lstate["job_to_rid"].get(job_name)
+        if rid is None:
+            cand_rid = extract_rid_from_job(job)
+            if cand_rid and cand_rid in lstate["reservations"]:
+                rid = cand_rid
+        matched = lstate["reservations"].get(rid) if rid else None
+
+        already_settled = (rid is not None and rid in lstate["settled_rids"]) or (
+            job_name in lstate["settled_jobs"]
+        )
+
+        job_model_raw = str(job.get("model") or "")
+        short_model = short_model_name(job_model_raw) if job_model_raw else (matched["model"] if matched else "")
+        named_loc = JOB_NAME_RE.match(job_name)
+        location = (
+            named_loc.group(1)
+            if named_loc
+            else (matched["location"] if matched else "")
+        )
+        req_count = matched["requests"] if matched else rec_count
+        embedding = is_embedding_model(job_model_raw or short_model)
+        price_row = lookup_price_row(rates, short_model, location, embedding) if short_model and location else None
+        if price_row is not None:
+            in_rate = price_row["input"]
+            out_rate = price_row.get("output", Decimal(0))
+            cache_rate = price_row.get("cache_read", Decimal(0))
+            raw_micros = (
+                Decimal(tokens["input"]) * in_rate
+                + Decimal(tokens["output"]) * out_rate
+                + Decimal(tokens["cache_read"]) * cache_rate
+            ) / Decimal(2)
+            usd_micros: int | None = int(raw_micros.to_integral_value(rounding=ROUND_CEILING))
+            priced = True
+        else:
+            usd_micros = None
+            priced = False
+
+        if not already_settled:
+            ledger.append(
+                {
+                    "event": "settle",
+                    "at": format_utc(now),
+                    "rid": rid,
+                    "job": job_name,
+                    "model": short_model,
+                    "location": location,
+                    "requests": req_count,
+                    "tokens": tokens,
+                    "usd_micros": usd_micros,
+                    "priced": priced,
+                }
+            )
+
     emit(
         {
             "status": "ok",
-            "job_name": job.get("name"),
+            "job_name": job_name,
             "out": str(out_path),
             "files": len(pred_objs),
             "bytes": out_path.stat().st_size,
+            "tokens": tokens,
+            "usd_micros": usd_micros,
+            "priced": priced,
+            "already_settled": already_settled,
         }
     )
 
 
 def describe_runner() -> dict[str, Any]:
-    """What the runner accepts, from SUPPORTED_MODELS and the location rule `submit` applies.
-    Offline: no token, no network, and no project, bucket or account (rules: R5)."""
+    """What the runner accepts, from policy batch.vertex.models, ledger, and credit pools.
+    Offline: no network, no token, and no project, bucket or account (rules: R5, R9)."""
+    _, vertex_cfg = load_vertex_policy()
+    now = utc_now()
+    lp = ledger_path()
+    rows = read_ledger_readonly(lp)
+    lstate = reconcile_ledger(rows, now)
+    left_micros, bal_err = evaluate_gcp_pool_balance(now, lstate)
+
+    caps: dict[str, Any] = {
+        "day_cap_usd": float(vertex_cfg["day_cap_usd"]),
+        "day_spent_usd": round(lstate["day_spent_micros"] / 1_000_000, 6),
+        "krw_per_usd": KRW_PER_USD,
+    }
+    if bal_err is None and left_micros is not None:
+        caps["left_usd"] = round(left_micros / 1_000_000, 6)
+    else:
+        caps["balance_unknown"] = bal_err or "pool balance unavailable"
+
+    models_out = []
+    for entry in vertex_cfg["models"]:
+        resource = model_resource_of(entry)
+        models_out.append(
+            {
+                "name": short_model_name(entry),
+                "resource": resource,
+                "default_location": default_location(resource),
+            }
+        )
+
     return {
         "runner": "ap-batch-vertex",
         "source": "tool",
-        "read_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "models": [
-            {"name": name, "resource": resource, "default_location": default_location(resource)}
-            for name, resource in SUPPORTED_MODELS.items()
-        ],
+        "read_at": format_utc(now),
+        "models": models_out,
         "location_rule": (
             "--location, else VERTEX_BATCH_LOCATION, else "
             f"{GENERATIVE_LOCATION} for a generative model and {EMBEDDING_LOCATION} for an embedding model"
         ),
         "auth": "gcloud-adc",
-        "ledger": None,
-        "caps": None,
+        "ledger": {
+            "path": str(lp),
+            "reservations": lstate["open_reservations"],
+            "settled": lstate["settled_count"],
+            "unsettled_usd": round(lstate["unsettled_micros"] / 1_000_000, 6),
+        },
+        "caps": caps,
     }
 
 
@@ -438,14 +1431,14 @@ def build_parser() -> argparse.ArgumentParser:
         prog="ap-batch-vertex",
         epilog="short model names: " + ", ".join(SUPPORTED_MODELS),
     )
-    p.add_argument("--project", default=DEFAULT_PROJECT)
+    p.add_argument("--project", default=None)
     p.add_argument(
         "--location",
         default=None,
         help="Vertex location; default: VERTEX_BATCH_LOCATION, else global for a generative model "
         "and us-central1 for an embedding model",
     )
-    p.add_argument("--bucket", default=DEFAULT_BUCKET)
+    p.add_argument("--bucket", default=None)
     sub = p.add_subparsers(dest="cmd", required=True)
 
     pd = sub.add_parser("describe", help="Print what this runner accepts as one JSON object (offline)")

@@ -350,7 +350,7 @@ fn around_follows_links_into_the_interface() {
 fn describe_lists_the_interface_with_the_types_the_principal_reads() {
     // spec: specs/ont/schema-language.md#R35
     let t = installed();
-    let (code, out) = t.run(&["describe"], &json!({}));
+    let (code, out) = t.run(&["describe"], &json!({"domain":"work"}));
     assert_eq!(code, 0, "{out}");
     let result = &out["result"];
     assert_eq!(

@@ -279,7 +279,7 @@ fn reference_properties_now_optional_and_descriptions_cli_and_mcp() {
             .find(|a| a["name"] == "copy_note")
             .unwrap();
         assert_eq!(action["parameters"][1]["description"], "The note to copy.");
-        let described = t.cli(&["describe"], json!({}), NOW);
+        let described = t.cli(&["describe"], json!({"object_type":"note"}), NOW);
         let note = described["result"]["object_types"]
             .as_array()
             .unwrap()
@@ -462,8 +462,24 @@ fn descriptions_keep_mcp_response_and_tool_list_bounds() {
     t.install(s);
     let answer = t.call(true, "list", json!({}), NOW);
     assert_eq!(answer["code"], "response_too_large", "{answer}");
+    // `ont_describe` answers within its own bound (read-sql.md R41): the
+    // index, and the action that alone passes the bound in its index form
+    // with its whole size (R42).
+    // spec: specs/ont/read-sql.md#R42
     let described = t.tool("ont_describe", json!({}), NOW);
-    assert_eq!(described["code"], "response_too_large", "{described}");
+    assert_eq!(described["status"], "ok", "{described}");
+    assert_eq!(described["result"]["form"], "index");
+    let one = t.tool("ont_describe", json!({"action_type":"copy_note"}), NOW);
+    assert_eq!(one["status"], "ok", "{one}");
+    let entry = &one["result"]["action_types"][0];
+    assert_eq!(entry["name"], "copy_note", "{one}");
+    assert!(entry.get("parameters").is_none(), "{entry}");
+    assert!(
+        entry["whole_bytes"].as_u64().unwrap() > ont::describe::MAX_ANSWER_BYTES as u64,
+        "{entry}"
+    );
+    assert_eq!(one["result"]["continuation"], Value::Null);
+    assert!(one.to_string().len() < ont::describe::MAX_ANSWER_BYTES);
     assert!(ont::mcp::tools_list().to_string().len() <= 6500);
     assert!(t.logs().is_empty());
 }
@@ -2523,7 +2539,7 @@ fn present_parameter_presence_and_discovery_cli_and_mcp() {
                 }
             }
             let listed = t.call(mcp, "list", json!({}), NOW);
-            let described = t.cli(&["describe"], json!({}), NOW);
+            let described = t.cli(&["describe"], json!({"action_type":"probe_present"}), NOW);
             for actions in [
                 &listed["result"]["actions"],
                 &described["result"]["action_types"],

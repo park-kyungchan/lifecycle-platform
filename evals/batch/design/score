@@ -1,0 +1,145 @@
+#!/usr/bin/env -S python3 -I -B
+"""The design suite's scorer: the answers of one model and the judge's verdicts on them, read into the briefs each
+model gets right, the agreement of its samples on the construct and the citations that do not resolve.
+
+  score --clone <lifecycle-platform> [--rev origin/main] --answers <results file> --judged <results file>
+        --model <id> [--corpus <reference-docs root>] [--samples <3..9>] [--max-tokens <1024..8000>]
+        [--judge-max-tokens <1024..8000>] [--thinking-level <minimal|low|medium|high>]
+        [--judge-thinking-level <minimal|low|medium|high>]
+        [--record [--store <path>] [--cost-usd <x>]]
+
+Reads both result files in either line form (Message Batches or Vertex predictions), builds the answer and judge
+requests again to know the brief and sample of each key (`--judge-max-tokens` the one given to `judge`, default
+8000, read for a Claude judge only; `--thinking-level` the answers' and `--judge-thinking-level` the judge's, both
+default low, each read for a gemini-* model only), skips thought parts, reads the first line of an answer in the
+canonical ANSWER form, resolves every cited range in the corpus at the commit of ci/corpus-pin.txt, and prints one
+JSON line. With --record it applies one record_eval_run through ONT_BIN (default `ont`). Writes no file. Every
+refusal is {"status":"<code>"} with exit 2 and nothing applied; a refusal of the store is `store_failed`, exit 3.
+Contract: evals/batch/design/README.md.
+"""
+import decimal
+import importlib.machinery
+import importlib.util
+import os
+import re
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def load(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+L = load("batch_lib", os.path.join(HERE, "..", "lib.py"))
+E = load("evals_common", os.path.join(HERE, "..", "evals", "common.py"))
+E.L = L
+D = load("design_common", os.path.join(HERE, "common.py"))
+D.L, D.E = L, E
+
+
+def parse(argv):
+    p = E.Parser(add_help=False, allow_abbrev=False)
+    p.add_argument("--clone", required=True)
+    p.add_argument("--rev", default="origin/main")
+    p.add_argument("--answers", required=True)
+    p.add_argument("--judged", required=True)
+    p.add_argument("--model", required=True)
+    p.add_argument("--corpus", default=D.DEFAULT_CORPUS)
+    p.add_argument("--samples", default="3")
+    p.add_argument("--max-tokens")
+    p.add_argument("--judge-max-tokens")
+    p.add_argument("--thinking-level")
+    p.add_argument("--judge-thinking-level")
+    p.add_argument("--record", action="store_true")
+    p.add_argument("--store")
+    p.add_argument("--cost-usd")
+    a = p.parse_args(argv)
+    if not a.clone or not a.answers or not a.judged or not a.corpus or not a.rev or a.rev.startswith("-") \
+            or a.store == "":
+        raise L.Refuse("usage")
+    if not a.record and (a.store is not None or a.cost_usd is not None):
+        raise L.Refuse("usage")
+    a.samples = E.integer(a.samples, 3, 9)
+    a.cost_micros = 0
+    if a.cost_usd is not None:
+        if not re.fullmatch(r"[0-9]{1,9}(?:\.[0-9]{1,6})?", a.cost_usd):
+            raise L.Refuse("usage")
+        a.cost_micros = int(decimal.Decimal(a.cost_usd) * 1000000)
+    return a
+
+
+def agreement(constructs, samples):
+    named = [n for k, n in constructs.items() if k != "null"]
+    return round(max(named) / samples, 4) if named and samples else 0.0
+
+
+def run(argv):
+    a = parse(argv)
+    clone, answers, judged, corpus_dir, store = E.paths(a.clone, a.answers, a.judged, a.corpus, a.store)
+    fam = D.family(a.model)
+    judge_family = "gemini" if fam == "claude" else "claude"
+    a.max_tokens, a.thinking_level = D.limits(a.model, a.max_tokens, a.thinking_level, D.THINKING_LEVEL)
+    a.judge_max_tokens, a.judge_thinking_level = D.limits(judge_family + "-x", a.judge_max_tokens,
+                                                          a.judge_thinking_level, D.JUDGE_THINKING_LEVEL,
+                                                          D.JUDGE_MAX_TOKENS)
+    repo = D.Repo(clone, a.rev)
+    asked = D.answer_requests(repo, a.model, a.samples, a.max_tokens, a.thinking_level)
+    answer_counts, got = D.results(answers, {r[2] for r in asked})
+    system = repo.text(D.JUDGE_PROMPT)
+    judge_keys = {}
+    for case, s, key, _ in asked:
+        how, text = got.get(key, (None, None))
+        if how == "read":
+            judge_keys[key] = D.judge_key(repo, judge_family, case, key, text, system, a.judge_max_tokens,
+                                          a.judge_thinking_level)
+    judge_counts, verdicts = D.results(judged, set(judge_keys.values()))
+    corpus = D.Corpus(corpus_dir, repo)
+
+    briefs, unresolved, disagreements = {}, [], []
+    stopped = unjudged = 0
+    for case, s, key, _ in asked:
+        entry = briefs.setdefault(case["id"], {"id": case["id"], "samples": 0, "correct": 0, "constructs": {}})
+        entry["samples"] += 1
+        how, text = got.get(key, (None, None))
+        if how in (None, "errored"):
+            stopped += 1
+        parsed = D.answer_line(text) if how == "read" else None
+        construct = parsed["construct"] if parsed else "null"
+        entry["constructs"][construct] = entry["constructs"].get(construct, 0) + 1
+        for cite in parsed["cite"] if parsed else []:
+            if not corpus.resolves(cite):
+                unresolved.append({"brief": case["id"], "sample": s, "cite": cite})
+        if how != "read":
+            continue
+        jhow, jtext = verdicts.get(judge_keys[key], (None, None))
+        v = D.verdict(jtext) if jhow == "read" else None
+        if v is None:
+            unjudged += 1
+            continue
+        if v["points"] >= D.CORRECT_POINTS and not v["failing_choice"]:
+            entry["correct"] += 1
+            if construct != case["construct"]:
+                disagreements.append({"brief": case["id"], "sample": s, "construct": None if construct == "null"
+                                      else construct, "expected": case["construct"]})
+    rows = []
+    for cid in sorted(briefs):
+        e = briefs[cid]
+        e["constructs"] = dict(sorted(e["constructs"].items()))
+        e["agreement"] = agreement(e["constructs"], e["samples"])
+        rows.append(e)
+    report = {"status": "ok", "model": a.model, "commit": repo.commit, "briefs": rows,
+              "correct_briefs": sum(1 for e in rows if 2 * e["correct"] > e["samples"]),
+              "stopped": stopped, "unjudged": unjudged, "unresolved": unresolved,
+              "judge_disagreements": disagreements, "counts": {"answers": answer_counts, "judged": judge_counts}}
+    if a.record:
+        outcome, params = D.record(store, a.model, dict(report, digest=L.sha256(L.canon(report))), a.cost_micros)
+        report["recorded"] = {"outcome": outcome, "parameters": params}
+    return report, 0
+
+
+if __name__ == "__main__":
+    sys.exit(L.main(run))

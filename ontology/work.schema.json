@@ -1,7 +1,7 @@
 {
  "format": "ontology-schema/v1",
  "domain": "work",
- "version": 39,
+ "version": 41,
  "namespace": {
   "instance": "vps://palantirkc",
   "account": "root"
@@ -7172,97 +7172,6 @@
      ]
     },
     {
-     "code": "plan_not_reviewed",
-     "message": "No accepting plan review counts for this unit's plan as it stands: run ap unit review with the intent.",
-     "none": [
-      {
-       "all": [
-        {
-         "exists": "$unit"
-        },
-        {
-         "eq": [
-          "$unit.lane",
-          "objective"
-         ]
-        },
-        {
-         "present": "$intent"
-        },
-        {
-         "none": [
-          {
-           "any": [
-            {
-             "all": [
-              {
-               "present": "$unit.plan_digest"
-              },
-              {
-               "present": "$unit.plan_reviewed"
-              },
-              {
-               "eq": [
-                "$unit.plan_reviewed",
-                "$unit.plan_digest"
-               ]
-              }
-             ]
-            },
-            {
-             "all": [
-              {
-               "none": [
-                {
-                 "present": "$unit.plan_digest"
-                }
-               ]
-              },
-              {
-               "linked": {
-                "from": "$intent",
-                "link": "intent_reviews",
-                "where": {
-                 "all": [
-                  {
-                   "eq": [
-                    "kind",
-                    "plan"
-                   ]
-                  },
-                  {
-                   "eq": [
-                    "status",
-                    "closed"
-                   ]
-                  },
-                  {
-                   "eq": [
-                    "verdict",
-                    "accept"
-                   ]
-                  },
-                  {
-                   "gt": [
-                    "started_at",
-                    "$unit.added_at"
-                   ]
-                  }
-                 ]
-                }
-               }
-              }
-             ]
-            }
-           ]
-          }
-         ]
-        }
-       ]
-      }
-     ]
-    },
-    {
      "code": "page_digest_differs",
      "message": "Give the digest the unit stores, or amend the unit (amend_unit stores the digest of its page).",
      "none": [
@@ -7289,12 +7198,19 @@
     },
     {
      "code": "page_not_reviewed",
-     "message": "Review the page first: a review of kind page of the unit, closed accept, whose head is the page_digest the unit stores.",
+     "message": "Review the page first: a unit without a repository, of class contract or effect, needs a review of kind page of the unit, closed accept, whose head is the page_digest the unit stores.",
      "none": [
       {
        "all": [
         {
          "exists": "$unit"
+        },
+        {
+         "none": [
+          {
+           "present": "$unit.repository"
+          }
+         ]
         },
         {
          "in": [
@@ -15100,7 +15016,7 @@
   },
   "sql_units_owing_use": {
    "kind": "sql",
-   "description": "List merged units whose use is required (non-empty and not prefixed none:) and whose used_at is still unset.",
+   "description": "List merged units whose use is required (non-empty and not prefixed none:), whose used_at is still unset, and whose intent is neither met nor retired (a unit without an intent, or whose intent is not in the store, stays listed).",
    "parameters": {},
    "returns": {
     "array": {
@@ -15114,7 +15030,7 @@
      }
     }
    },
-   "sql": "SELECT u._key AS unit_key, coalesce(json_extract(u.intent, '$.native_key'), '') AS intent_key, u.class AS class, u.use AS use, coalesce(u.merged_commit, '') AS merged_commit, coalesce(u.ended_at, '') AS ended_at FROM object_unit AS u WHERE u.state = 'merged' AND u.use IS NOT NULL AND u.use != '' AND u.use NOT LIKE 'none:%' AND u.used_at IS NULL ORDER BY coalesce(u.ended_at, '') ASC, u._key ASC",
+   "sql": "SELECT u._key AS unit_key, coalesce(json_extract(u.intent, '$.native_key'), '') AS intent_key, u.class AS class, u.use AS use, coalesce(u.merged_commit, '') AS merged_commit, coalesce(u.ended_at, '') AS ended_at FROM object_unit AS u WHERE u.state = 'merged' AND u.use IS NOT NULL AND u.use != '' AND u.use NOT LIKE 'none:%' AND u.used_at IS NULL AND NOT EXISTS (SELECT 1 FROM object_intent AS i WHERE i._key = json_extract(u.intent, '$.native_key') AND i.status IN ('met', 'retired')) ORDER BY coalesce(u.ended_at, '') ASC, u._key ASC",
    "answer_bytes": 65536
   },
   "sql_work_brief": {

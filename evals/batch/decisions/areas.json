@@ -1,0 +1,11 @@
+[
+ {"area": "next_held_owed", "means": "what is next, what is held and what is owed: the order of work, its holds and waits, the uses a merged change still owes"},
+ {"area": "host_placement", "means": "which host or machine runs, builds or keeps the work"},
+ {"area": "account_model_quota", "means": "which account, model or credit pool does the work, and what a quota or pool has left"},
+ {"area": "release_install_use", "means": "whether a change is merged, installed, loaded and used"},
+ {"area": "storage_backup", "means": "where a file, a store or a backup lives, and whether it is kept"},
+ {"area": "review_merge", "means": "whether a page, plan, design or head passes its review and merges"},
+ {"area": "request_routing", "means": "how a request of the user is read and routed to an intent, a unit or set aside, and what it confirms or waives"},
+ {"area": "security_identity", "means": "who may do what: roles, grants, credentials, the owner's word and identity"},
+ {"area": "other", "means": "none of the areas above"}
+]

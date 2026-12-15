@@ -4,11 +4,11 @@ Read only for `High`-risk (`contract`/`effect`/engine/schema/security/deploy/gua
 
 ## 1. High-risk review discipline
 
-For `High`-risk units, fix the contract and executable acceptance up front (`specs/`, `ont schema plan`, `ap unit ready`). Cap review iterations at 3 rounds. Re-review (`ap unit review <key> --again <reason>`) only after amending a page field or when a concrete base fact moved (merged dependency, spec clause, or schema plan). Without `--again`, reviewing an already-accepted digest is refused `already_reviewed`.
+For `High`-risk units, fix the contract and executable acceptance up front (`specs/`, `ont schema plan`, `ap unit ready`). The one review is the cross-family diff review (<=3 rounds). A page look runs only for a `contract`/`effect` unit without a repository and blocks on `check`, `write_set`, `unguarded_effect`. Re-review a page (`--again <reason>`) only after amending it or when a base fact moved. After 3 repairs, a plan look or a unit-less PR review needs `--again` naming a user request said after the newest repair.
 
 ## 2. Design owner consult
 
-Skip separate readings cards for normal work. Escalate to the design owner only on concrete blockers: a `decision needed` blocking finding, `page_cannot_hold`, or a base contradiction. Send one message of at most five questions and record the decision in `notes` via `ap unit amend`.
+Escalate to the design owner only on concrete blockers: a `decision needed` blocking finding (a listed departure that changes what a caller relies on), `page_cannot_hold`, or a base contradiction. Send one message of at most five questions and record the decision in `notes` via `ap unit amend`.
 
 ## 3. Before ready
 

@@ -1,0 +1,25 @@
+[Unit]
+Description=One-minute load series of this host
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-load-series --output /var/lib/agent-platform/measure/load.jsonl
+Slice=agents.slice
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=15%
+TimeoutStartSec=50
+Environment=TZ=UTC
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+NoNewPrivileges=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+ProtectSystem=full

@@ -1,0 +1,409 @@
+#!/usr/bin/env python3
+"""Offline tests of scripts/ap-pg (the host's PostgreSQL with pgvector in the container ap-pg) and of its unit files
+deploy/ap-pg.service, deploy/ap-pg-dump.{service,timer}. No container starts and no host file is read: the script
+runs as a subprocess against a fake `docker` and a fake `systemctl` on PATH that note every argv and stdin, with
+AP_PG_DIR and RUNTIME_DIRECTORY in temporary directories."""
+import base64
+import hashlib
+import hmac
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = REPO_ROOT / "scripts" / "ap-pg"
+DEPLOY = REPO_ROOT / "deploy"
+DIGEST = "sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061"
+loader = importlib.machinery.SourceFileLoader("ap_pg", str(SCRIPT))
+spec = importlib.util.spec_from_loader("ap_pg", loader)
+appg = importlib.util.module_from_spec(spec)
+loader.exec_module(appg)
+
+# The fake docker: notes {"argv", "stdin"} per call in $FAKE_LOG and answers as a running ap-pg would. FAKE_READY
+# (pg_isready's exit), FAKE_PSQL_RC, FAKE_PORT (docker port's lines, "\n"-joined), FAKE_VECTOR (the available version,
+# empty for none) and FAKE_RM_RC change its answers.
+FAKE_DOCKER = r'''#!PYTHON
+import json, os, sys
+argv = sys.argv[1:]
+stdin = ""
+if argv[:2] == ["exec", "-i"]:
+    stdin = sys.stdin.read()
+with open(os.environ["FAKE_LOG"], "a") as fh:
+    fh.write(json.dumps({"prog": "docker", "argv": argv, "stdin": stdin}) + "\n")
+env = os.environ.get
+if argv[:1] == ["exec"]:
+    rest = argv[2:] if argv[1] == "-i" else argv[1:]
+    name, cmd = rest[0], rest[1:]
+    if name != env("FAKE_NAME", "ap-pg"):
+        sys.stderr.write("Error: No such container: %s\n" % name)
+        sys.exit(1)
+    if cmd[0] == "pg_isready":
+        sys.exit(int(env("FAKE_READY", "0")))
+    if cmd[0] == "pg_dump":
+        db = cmd[cmd.index("-d") + 1]
+        sys.stdout.buffer.write(b"PGDMP fake archive of " + db.encode())
+        sys.exit(int(env("FAKE_DUMP_RC", "0")))
+    if cmd[0] == "psql":
+        rc = int(env("FAKE_PSQL_RC", "0"))
+        if rc:
+            sys.stderr.write("ERROR:  fake failure\n")
+            sys.exit(rc)
+        if "pg_available_extensions" in stdin:
+            print("1\t17.12 (Debian 17.12-1.pgdg120+1)\t%s" % env("FAKE_VECTOR", "1.0.0"))
+        elif "FROM pg_database WHERE datallowconn" in stdin:
+            print("corpus\npostgres")
+        elif "FROM pg_extension" in stdin:
+            if env("FAKE_VECTOR", "1.0.0"):
+                print(env("FAKE_VECTOR", "1.0.0"))
+        sys.exit(0)
+    sys.exit(0)
+if argv[:1] == ["port"]:
+    if argv[1] != env("FAKE_NAME", "ap-pg"):
+        sys.exit(1)
+    print(env("FAKE_PORT", "127.0.0.1:5432"))
+    sys.exit(0)
+if argv[:1] == ["rm"]:
+    sys.exit(int(env("FAKE_RM_RC", "0")))
+if argv[:2] == ["container", "inspect"]:
+    sys.exit(1)
+sys.exit(0)
+'''
+
+FAKE_SYSTEMCTL = r'''#!PYTHON
+import json, os, sys
+argv = sys.argv[1:]
+with open(os.environ["FAKE_LOG"], "a") as fh:
+    fh.write(json.dumps({"prog": "systemctl", "argv": argv, "stdin": ""}) + "\n")
+if argv[:1] == ["is-active"]:
+    print("inactive")
+    sys.exit(3)
+if argv[:1] == ["is-enabled"]:
+    print("static" if argv[1].endswith("-dump.service") else os.environ.get("FAKE_ENABLED", "disabled"))
+    sys.exit(1)
+sys.exit(0)
+'''
+
+
+class Bed(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.bin = root / "bin"
+        self.bin.mkdir()
+        for name, body in (("docker", FAKE_DOCKER), ("systemctl", FAKE_SYSTEMCTL)):
+            p = self.bin / name
+            p.write_text(body.replace("PYTHON", sys.executable, 1))
+            p.chmod(0o755)
+        self.pg = root / "var" / "pg"
+        self.run_dir = root / "run"
+        self.log = root / "log.jsonl"
+        self.env = {
+            "PATH": f"{self.bin}:/usr/bin:/bin",
+            "AP_PG_DIR": str(self.pg),
+            "RUNTIME_DIRECTORY": str(self.run_dir),
+            "AP_PG_WAIT": "0",
+            "FAKE_LOG": str(self.log),
+        }
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def ap_pg(self, *args, **env):
+        cp = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), *args], capture_output=True, text=True,
+                            env={**self.env, **env}, timeout=60)
+        lines = cp.stdout.splitlines()
+        self.assertEqual(len(lines), 1, (cp.stdout, cp.stderr))
+        return cp.returncode, json.loads(lines[0]), cp
+
+    def calls(self, prog=None):
+        if not self.log.exists():
+            return []
+        rows = [json.loads(l) for l in self.log.read_text().splitlines()]
+        return [r for r in rows if prog is None or r["prog"] == prog]
+
+    def passwords(self):
+        return json.loads((self.pg / "secrets.json").read_text())
+
+
+class Prepare(Bed):
+    def test_prepare_makes_the_directory_and_the_secrets_file_once(self):
+        code, out, _ = self.ap_pg("prepare")
+        self.assertEqual((code, out["ok"], out["secrets"]), (0, True, "created"))
+        self.assertEqual(stat.S_IMODE(self.pg.stat().st_mode), 0o700)
+        for sub in ("data", "dumps"):
+            self.assertTrue((self.pg / sub).is_dir())
+        path = self.pg / "secrets.json"
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        pw = self.passwords()
+        self.assertEqual(sorted(pw), ["corpus_reader", "corpus_writer", "postgres"])
+        self.assertEqual(len(set(pw.values())), 3)
+        self.assertTrue(all(len(v) >= 32 for v in pw.values()))
+        before = (path.read_bytes(), path.stat().st_ino, path.stat().st_mtime_ns)
+        boot = (self.run_dir / "bootstrap-password").read_text()
+        self.assertNotIn(boot, pw.values())
+        self.assertEqual(stat.S_IMODE((self.run_dir / "bootstrap-password").stat().st_mode), 0o400)
+
+        os.chmod(self.pg, 0o755)
+        code, out, _ = self.ap_pg("prepare")
+        self.assertEqual((code, out["secrets"]), (0, "kept"))
+        self.assertEqual((path.read_bytes(), path.stat().st_ino, path.stat().st_mtime_ns), before)
+        self.assertEqual(stat.S_IMODE(self.pg.stat().st_mode), 0o700)
+        # A fresh throwaway bootstrap at each start, never a password of the secrets file.
+        self.assertNotEqual((self.run_dir / "bootstrap-password").read_text(), boot)
+
+    def test_prepare_never_rewrites_an_invalid_secrets_file(self):
+        self.pg.mkdir(parents=True)
+        (self.pg / "secrets.json").write_text('{"postgres": "x"}')
+        code, out, _ = self.ap_pg("prepare")
+        self.assertEqual((code, out["ok"], out["error"]), (1, False, "secrets_invalid"))
+        self.assertEqual((self.pg / "secrets.json").read_text(), '{"postgres": "x"}')
+
+
+class Roles(Bed):
+    def test_roles_send_verifiers_on_stdin_and_grant_the_reader_now_and_later(self):
+        self.ap_pg("prepare")
+        code, out, _ = self.ap_pg("roles")
+        self.assertEqual((code, out["ok"], out["database"], out["vector"]), (0, True, "corpus", "1.0.0"))
+        psql = [c for c in self.calls("docker") if "psql" in c["argv"]]
+        self.assertEqual([c["argv"][c["argv"].index("-d") + 1] for c in psql], ["postgres", "corpus"])
+        cluster, database = psql[0]["stdin"], psql[1]["stdin"]
+        pw = self.passwords()
+        for user in ("postgres", "corpus_writer", "corpus_reader"):
+            m = re.search(rf"ALTER ROLE {user} [^;]*PASSWORD '(SCRAM-SHA-256\$[^']+)'", cluster)
+            self.assertIsNotNone(m, user)
+            iters, salt, stored, server = re.match(r"SCRAM-SHA-256\$(\d+):([^$]+)\$([^:]+):(.+)$", m.group(1)).groups()
+            salted = hashlib.pbkdf2_hmac("sha256", pw[user].encode(), base64.b64decode(salt), int(iters))
+            client_key = hmac.new(salted, b"Client Key", hashlib.sha256).digest()
+            self.assertEqual(base64.b64decode(stored), hashlib.sha256(client_key).digest(), user)
+            self.assertEqual(base64.b64decode(server), hmac.new(salted, b"Server Key", hashlib.sha256).digest())
+        self.assertIn("CREATE DATABASE corpus", cluster)
+        self.assertIn("\\gexec", cluster)
+        self.assertIn("CREATE EXTENSION IF NOT EXISTS vector;", database)
+        self.assertIn("GRANT SELECT ON ALL TABLES IN SCHEMA public TO corpus_reader;", database)
+        self.assertIn("ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT SELECT ON TABLES TO "
+                      "corpus_reader;", database)
+        self.assertIn("ALTER DEFAULT PRIVILEGES FOR ROLE corpus_writer IN SCHEMA public GRANT SELECT ON TABLES TO "
+                      "corpus_reader;", database)
+        # The throwaway bootstrap is gone once postgres has the password of the secrets file.
+        self.assertFalse((self.run_dir / "bootstrap-password").exists())
+        # Idempotent: a second run answers the same.
+        code, again, _ = self.ap_pg("roles")
+        self.assertEqual((code, again), (0, out))
+
+    def test_roles_wait_for_the_server_and_fail_when_it_never_answers(self):
+        self.ap_pg("prepare")
+        code, out, _ = self.ap_pg("roles", FAKE_READY="2")
+        self.assertEqual((code, out["ok"], out["error"]), (1, False, "not_ready"))
+        self.assertFalse(any("psql" in c["argv"] for c in self.calls("docker")))
+        self.assertTrue((self.run_dir / "bootstrap-password").exists())
+
+    def test_roles_without_the_secrets_file_fail(self):
+        code, out, _ = self.ap_pg("roles")
+        self.assertEqual((code, out["error"]), (1, "secrets_missing"))
+
+    def test_roles_do_not_echo_psql_errors(self):
+        self.ap_pg("prepare")
+        code, out, cp = self.ap_pg("roles", FAKE_PSQL_RC="3")
+        self.assertEqual((code, out["error"], out["detail"]), (1, "psql_failed", "exit status 3"))
+        self.assertEqual(cp.stderr, "")
+
+
+class Probe(Bed):
+    def test_probe_ok_on_loopback_with_vector(self):
+        code, out, _ = self.ap_pg("probe")
+        self.assertEqual(code, 0)
+        self.assertEqual(out, {"ok": True, "version": "17.12", "vector": "1.0.0", "listen": ["127.0.0.1:5432"]})
+        call = [c for c in self.calls("docker") if "psql" in c["argv"]][0]
+        self.assertIn("SELECT 1", call["stdin"])
+
+    def test_probe_fails_on_any_other_published_address(self):
+        for port in ("0.0.0.0:5432", "127.0.0.1:5432\n[::]:5432", "100.64.0.1:5432"):
+            code, out, _ = self.ap_pg("probe", FAKE_PORT=port)
+            self.assertEqual((code, out["ok"]), (1, False), port)
+            self.assertEqual(sorted(out), ["listen", "ok", "vector", "version"])
+
+    def test_probe_fails_without_vector_or_server(self):
+        code, out, _ = self.ap_pg("probe", FAKE_VECTOR="")
+        self.assertEqual((code, out["ok"], out["vector"]), (1, False, None))
+        code, out, _ = self.ap_pg("probe", FAKE_NAME="other")
+        self.assertEqual(out, {"ok": False, "version": None, "vector": None, "listen": []})
+        self.assertEqual(code, 1)
+
+
+class Dump(Bed):
+    def test_dump_writes_every_database_and_keeps_the_newest_three(self):
+        self.ap_pg("prepare")
+        dumps = self.pg / "dumps"
+        old = [f"ap-pg-2020010{d}T034000Z.dump" for d in range(1, 5)]
+        for n in old:
+            (dumps / n).write_bytes(b"old")
+        (dumps / "other.dump").write_bytes(b"not ours")
+        code, out, _ = self.ap_pg("dump")
+        self.assertEqual((code, out["ok"]), (0, True), out)
+        self.assertEqual(out["databases"], ["corpus", "postgres"])
+        name = Path(out["file"]).name
+        self.assertRegex(name, r"^ap-pg-\d{8}T\d{6}Z\.dump$")
+        self.assertEqual(out["removed"], old[:2])
+        self.assertEqual(sorted(os.listdir(dumps)), sorted([*old[2:], name, "other.dump"]))
+        self.assertEqual(stat.S_IMODE((dumps / name).stat().st_mode), 0o600)
+        with tarfile.open(dumps / name) as tar:
+            self.assertEqual(tar.getnames(), ["corpus.dump", "postgres.dump"])
+            self.assertEqual(tar.extractfile("corpus.dump").read(), b"PGDMP fake archive of corpus")
+        dumped = [c["argv"] for c in self.calls("docker") if "pg_dump" in c["argv"]]
+        self.assertEqual(dumped, [["exec", "ap-pg", "pg_dump", "-Fc", "-U", "postgres", "-d", db]
+                                  for db in ("corpus", "postgres")])
+
+    def test_a_failed_dump_leaves_no_file(self):
+        self.ap_pg("prepare")
+        code, out, _ = self.ap_pg("dump", FAKE_DUMP_RC="1")
+        self.assertEqual((code, out["error"]), (1, "pg_dump_failed"))
+        self.assertEqual(os.listdir(self.pg / "dumps"), [])
+
+
+class Undo(Bed):
+    def test_undo_keeps_the_data_directory(self):
+        self.ap_pg("prepare")
+        (self.pg / "data" / "PG_VERSION").write_text("17\n")
+        code, out, _ = self.ap_pg("undo")
+        self.assertEqual((code, out["ok"], out["data"], out["container"]), (0, True, "kept", "removed"))
+        self.assertTrue((self.pg / "data" / "PG_VERSION").exists())
+        self.assertTrue((self.pg / "secrets.json").exists())
+        acts = [c["argv"] for c in self.calls("systemctl") if c["argv"][0] in ("disable", "stop")]
+        self.assertEqual(acts, [["disable", "--now", "ap-pg-dump.timer"], ["stop", "ap-pg-dump.service"],
+                                ["disable", "--now", "ap-pg.service"]])
+        self.assertIn(["rm", "--force", "ap-pg"], [c["argv"] for c in self.calls("docker")])
+        self.assertEqual(out["units"]["ap-pg.service"], {"active": "inactive", "enabled": "disabled"})
+
+    def test_undo_removes_the_data_only_with_confirm(self):
+        self.ap_pg("prepare")
+        code, out, _ = self.ap_pg("undo", "--remove-data")
+        self.assertEqual((code, out["error"]), (2, "usage"))
+        self.assertEqual(self.calls("systemctl"), [])
+        self.assertTrue(self.pg.is_dir())
+        code, out, _ = self.ap_pg("undo", "--remove-data", "--confirm", FAKE_RM_RC="1")
+        self.assertEqual((code, out["data"], out["container"]), (0, "removed", "absent"))
+        self.assertFalse(self.pg.exists())
+
+    def test_undo_of_a_scratch_container_touches_none_of_the_hosts_units(self):
+        code, out, _ = self.ap_pg("undo", AP_PG_CONTAINER="ap-pg-scratch")
+        self.assertEqual(code, 0)
+        named = {c["argv"][-1] for c in self.calls("systemctl")}
+        self.assertEqual(named, {"ap-pg-scratch.service", "ap-pg-scratch-dump.timer", "ap-pg-scratch-dump.service"})
+        self.assertIn(["rm", "--force", "ap-pg-scratch"], [c["argv"] for c in self.calls("docker")])
+
+    def test_undo_fails_when_a_unit_stays_enabled(self):
+        code, out, _ = self.ap_pg("undo", FAKE_ENABLED="enabled")
+        self.assertEqual((code, out["error"]), (1, "unit_running"))
+
+
+class Usage(Bed):
+    def test_usage_exits_2(self):
+        for args in ((), ("start",), ("probe", "--x"), ("undo", "--confirm")):
+            code, out, _ = self.ap_pg(*args)
+            self.assertEqual((code, out["ok"], out["error"]), (2, False, "usage"), args)
+
+
+class Secrets(Bed):
+    def test_no_password_in_argv_or_output(self):
+        outputs = []
+        for args in (("prepare",), ("roles",), ("probe",), ("dump",), ("undo",)):
+            code, _, cp = self.ap_pg(*args)
+            self.assertEqual(code, 0, args)
+            outputs += [cp.stdout, cp.stderr]
+        self.ap_pg("prepare")
+        boot = (self.run_dir / "bootstrap-password").read_text()
+        code, _, cp = self.ap_pg("roles")
+        outputs += [cp.stdout, cp.stderr]
+        secrets_ = [*self.passwords().values(), boot]
+        argv = [" ".join(c["argv"]) for c in self.calls()]
+        stdin = "".join(c["stdin"] for c in self.calls())
+        self.assertTrue(argv and stdin)
+        units = "".join((DEPLOY / n).read_text() for n in ("ap-pg.service", "ap-pg-dump.service", "ap-pg-dump.timer"))
+        for s in secrets_:
+            for a in argv:
+                self.assertNotIn(s, a)
+            for o in outputs:
+                self.assertNotIn(s, o)
+            # Not even psql's stdin: the server is sent verifiers, never a password.
+            self.assertNotIn(s, stdin)
+            self.assertNotIn(s, units)
+        # The only file of AP_PG_DIR that holds a password is the secrets file.
+        for path in self.pg.rglob("*"):
+            if path.is_file() and path.name != "secrets.json":
+                body = path.read_bytes()
+                for s in secrets_:
+                    self.assertNotIn(s.encode(), body, path)
+
+    def test_scram_verifier_has_postgres_form(self):
+        v = appg.scram_verifier("pencil", salt=b"0123456789abcdef", iterations=4096)
+        self.assertRegex(v, r"^SCRAM-SHA-256\$4096:[A-Za-z0-9+/=]+\$[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$")
+        self.assertEqual(v, appg.scram_verifier("pencil", salt=b"0123456789abcdef"))
+        self.assertNotIn("pencil", v)
+
+
+class UnitFiles(unittest.TestCase):
+    R52 = ("NoNewPrivileges=yes", "ProtectKernelModules=yes", "ProtectKernelLogs=yes", "ProtectKernelTunables=yes",
+           "ProtectControlGroups=yes", "ProtectHostname=yes", "LockPersonality=yes", "RestrictRealtime=yes",
+           "RestrictSUIDSGID=yes", "SystemCallArchitectures=native", "ProtectSystem=full")
+
+    def lines(self, name):
+        return (DEPLOY / name).read_text().splitlines()
+
+    def test_the_service_runs_the_pinned_image_on_loopback_with_its_limits(self):
+        lines = self.lines("ap-pg.service")
+        start = [l for l in lines if l.startswith("ExecStart=")]
+        self.assertEqual(len(start), 1)
+        argv = start[0].removeprefix("ExecStart=").split()
+        self.assertEqual(argv[:4], ["/usr/bin/docker", "run", "--rm", "--name"])
+        self.assertIn(f"pgvector/pgvector@{DIGEST}", argv)
+        published = [argv[i + 1] for i, a in enumerate(argv) if a in ("--publish", "-p")]
+        self.assertEqual(published, ["127.0.0.1:5432:5432"])
+        self.assertFalse(any(a in ("--network", "--net", "-P", "--publish-all") for a in argv))
+        for pair in (("--memory", "1g"), ("--cpus", "1"), ("-c", "shared_buffers=256MB"),
+                     ("--volume", "/var/lib/agent-platform/pg/data:/var/lib/postgresql/data")):
+            self.assertIn(pair, list(zip(argv, argv[1:])))
+        self.assertIn("POSTGRES_PASSWORD_FILE=/run/secrets/ap-pg-bootstrap", argv)
+        self.assertFalse(any(a.startswith("POSTGRES_PASSWORD=") for a in argv))
+        self.assertIn("ExecStartPre=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-pg "
+                      "prepare", lines)
+        self.assertIn("ExecStartPost=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/"
+                      "ap-pg roles", lines)
+        self.assertIn("RuntimeDirectory=ap-pg", lines)
+        self.assertIn("WantedBy=multi-user.target", lines)
+        self.assertNotIn("Environment=ONT_ROLE=", "\n".join(lines))
+
+    def test_the_dump_timer_and_service(self):
+        svc, tmr = self.lines("ap-pg-dump.service"), self.lines("ap-pg-dump.timer")
+        self.assertEqual([l for l in svc if l.startswith("ExecStart=")],
+                         ["ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/"
+                          "ap-pg dump"])
+        self.assertIn("Type=oneshot", svc)
+        self.assertNotIn("[Install]", svc)
+        self.assertIn("OnCalendar=*-*-* 03:40:00 UTC", tmr)
+        self.assertIn("Persistent=true", tmr)
+        self.assertIn("WantedBy=timers.target", tmr)
+
+    def test_each_service_carries_the_r52_lines_in_service(self):
+        for name in ("ap-pg.service", "ap-pg-dump.service"):
+            section, service = "", []
+            for l in self.lines(name):
+                if l.startswith("["):
+                    section = l
+                elif section == "[Service]":
+                    service.append(l)
+            for line in self.R52:
+                self.assertEqual(service.count(line), 1, (name, line))
+                self.assertEqual(self.lines(name).count(line), 1, (name, line))
+
+
+if __name__ == "__main__":
+    unittest.main()

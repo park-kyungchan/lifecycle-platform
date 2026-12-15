@@ -734,7 +734,7 @@ impl System for F {
                             + 3600)
                             * 1000;
                         let text = format!(
-                            "4 0.10 16000000\nprograms yes yes yes\negress ap-egress ready 3.12.0\nconfig /invented/pc/.claude\nexpires {expires}\nhead \n"
+                            "4 0.10 16000000\nprograms yes yes yes\negress ap-egress ready 3.12.0\nconfig /invented/pc/.claude\nexpires {expires}\nstages 0\nhead \n"
                         );
                         Some(text.into_bytes())
                     }
@@ -2271,7 +2271,7 @@ fn r13_the_frame() {
         "A page that fixes a schema fixture or a test schema",
         "ont --store <dir>/store schema install <file>",
         "A card line of `## Notes` (unit-write.md R3)",
-        "`interface` 20,000",
+        "`interface` 4,000",
         "at most 20 acceptance checks, each one line of at most 600 bytes",
         "every line of it that begins `blocking`",
         "Each message you send re-reads this whole session",
@@ -2620,7 +2620,7 @@ fn r15_a_claude_repository_writer_asks_for_the_pc_and_runs_here_with_the_reason(
 
 // spec: specs/ap/unit-write.md#R15
 #[test]
-fn r15_no_hosts_no_call_and_an_agy_writer_gives_no_host_while_its_look_asks_once() {
+fn r15_no_hosts_no_call_and_an_agy_writer_asks_for_the_pc_as_its_look_does() {
     // Without `hosts` in the policy: no tailscale call and no host member anywhere.
     let mut f = F::new();
     f.says(&[F::good()]);
@@ -2636,7 +2636,8 @@ fn r15_no_hosts_no_call_and_an_agy_writer_gives_no_host_while_its_look_asks_once
     let look = look_record(&f, &result, 0);
     assert!(look.get("host").is_none() && look.get("host_reason").is_none());
 
-    // An AGY writer with `hosts.pc.stages`: no host for the writer, one ping for its page look.
+    // An AGY writer with `hosts.pc.stages` asks for the PC as a Claude writer does (R79): one
+    // ping for the writer and one for its page look, each failing, each launch kept here.
     let mut f = F::new();
     use_agy(&mut f);
     enable_pc(&f);
@@ -2649,14 +2650,45 @@ fn r15_no_hosts_no_call_and_an_agy_writer_gives_no_host_while_its_look_asks_once
     );
     let record = f.record(1);
     assert_eq!(record["runtime"], "agy");
-    assert!(record.get("host").is_none() && record.get("host_reason").is_none());
-    assert_eq!(pings(&f), 1, "{:?}", f.tailscale);
-    assert_eq!(f.tailscale.len(), 1);
+    assert_eq!(
+        (&record["host"], &record["host_reason"]),
+        (&json!("local"), &json!("pc_unreachable")),
+        "{record}"
+    );
+    assert_eq!(pings(&f), 2, "{:?}", f.tailscale);
+    assert_eq!(f.tailscale.len(), 2);
     let look = look_record(&f, &result, 0);
     assert_eq!(
         (&look["host"], &look["host_reason"]),
         (&json!("local"), &json!("pc_unreachable"))
     );
+}
+
+// spec: specs/ap/unit-write.md#R15
+#[test]
+fn r15_a_codex_writer_and_its_codex_look_ask_for_the_pc_too() {
+    for role in ["writer", "reviewer"] {
+        let mut f = F::new();
+        f.codex_for(role);
+        enable_pc(&f);
+        f.says(&[F::good()]);
+        let (result, status) = f.ok();
+        assert_eq!(
+            (result["end"].as_str(), status),
+            (Some("accept"), 0),
+            "{role} {result}"
+        );
+        // One ping for each launch that asks: the codex one, and the Claude one of the other role.
+        let (writer, look) = (f.record(1), look_record(&f, &result, 0));
+        let codex = if role == "writer" { &writer } else { &look };
+        assert_eq!(codex["runtime"], "codex", "{role}");
+        assert_eq!(
+            (&codex["host"], &codex["host_reason"]),
+            (&json!("local"), &json!("pc_unreachable")),
+            "{role} {codex}"
+        );
+        assert_eq!(pings(&f), 2, "{role} {:?}", f.tailscale);
+    }
 }
 
 // spec: specs/ap/unit-write.md#R15

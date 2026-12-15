@@ -55,7 +55,7 @@ const BWRAP: &str = "/usr/bin/bwrap";
 /// The epoch second of `2026-11-18T00:00:00Z`, the fake store's clock at 0.
 const EPOCH: u64 = 1_794_960_000;
 /// The submission criteria of `ready_unit` in the store's order (`ontology/work.schema.json`).
-const READY_CRITERIA: [&str; 12] = [
+const READY_CRITERIA: [&str; 11] = [
     "unit_not_draft",
     "write_set_missing",
     "acceptance_missing",
@@ -64,7 +64,6 @@ const READY_CRITERIA: [&str; 12] = [
     "intent_not_open_for_units",
     "intent_differs",
     "intent_parameter_required",
-    "plan_not_reviewed",
     "page_digest_differs",
     "page_not_reviewed",
     "deferred",
@@ -388,7 +387,7 @@ impl F {
     fn mode(&self, account: &str, mode: &str) {
         std::fs::write(self.t.join(format!("bin/mode-{account}")), mode).unwrap();
     }
-    /// A file of the reviewer's directory: `verdict`, `digest`, `digest-once`, `none` or `touch`.
+    /// A file of the reviewer's directory: `verdict`, `digest`, `digest-once`, `none`, `body` or `touch`.
     fn answer(&self, name: &str, text: Option<&str>) {
         let path = self.t.join("bin").join(name);
         match text {
@@ -597,8 +596,10 @@ impl F {
                 && r["verdict"] == "accept"
                 && p.get("page_digest").is_some_and(|d| &r["head"] == d)
         });
+        // Version 40: only a unit without a repository needs the page review.
         let class = &u["class"];
-        if (class == "contract" || class == "effect") && !reviewed {
+        let repository = u["repository"].as_str().is_some_and(|r| !r.is_empty());
+        if (class == "contract" || class == "effect") && !repository && !reviewed {
             failed.push("page_not_reviewed");
         }
         failed.extend(self.ready_fails.iter().copied());
@@ -960,7 +961,7 @@ impl System for F {
                         } else {
                             let expires = (EPOCH + self.clock + 3600) * 1000;
                             let out = format!(
-                                "4 {} {}\nprograms yes yes yes\negress ap-egress ready 3.12.0\nconfig /invented/pc/.claude\nexpires {expires}\nhead \n",
+                                "4 {} {}\nprograms yes yes yes\negress ap-egress ready 3.12.0\nconfig /invented/pc/.claude\nexpires {expires}\nstages 0\nhead \n",
                                 self.pc_load, self.pc_mem_kb
                             );
                             ok(out.into_bytes())
@@ -3332,14 +3333,12 @@ fn r23_a_look_that_resumes_runs_the_same_checks_first() {
 #[test]
 fn r24_the_frames_name_the_kinds_of_a_blocking_finding() {
     let page = include_str!("../src/unit/frames/reviewer.md");
-    for name in [
-        "unbuildable",
-        "contradiction",
-        "check",
-        "write_set",
-        "unguarded_effect",
-    ] {
+    for name in ["check", "write_set", "unguarded_effect"] {
         assert!(page.contains(&format!("`blocking {name}:`")), "{name}");
+    }
+    // A page look blocks on no rule the implementer resolves on the code (design 2.2).
+    for name in ["unbuildable", "contradiction"] {
+        assert!(!page.contains(&format!("`blocking {name}:`")), "{name}");
     }
     for name in [
         "unreached_criterion",
@@ -3361,7 +3360,8 @@ fn r24_the_frames_name_the_kinds_of_a_blocking_finding() {
     assert!(page.contains(
         "each numbered point of `interface`, each rule of `invariants` and each acceptance check"
     ));
-    assert!(page.contains("A card line of `## Notes` (unit-write.md R3)"));
+    assert!(!page.contains("card line"));
+    assert!(REPAIR_LOOK.contains("A defect on text that did not change is blocking only when"));
     assert!(REPAIR_LOOK.contains("`missed before:`"));
     assert!(REPAIR_LOOK.contains("`## Again`"));
     assert!(REPAIR_LOOK.contains("where the text changed and where a fact moved"));
@@ -4376,24 +4376,24 @@ fn r28_program_first_the_store_s_criteria_of_ready_unit_refuse_a_look_but_page_n
         (&json!("lead"), &json!("lead"))
     );
     // Another criterion fails: the first in the store's order, every failed code but `page_not_reviewed`.
-    f.ready_fails = vec!["plan_not_reviewed"];
+    f.ready_fails = vec!["deferred"];
     let e = refused_first(&mut f, "u1");
     assert_eq!(
         e,
         (
-            "plan_not_reviewed".into(),
+            "deferred".into(),
             "unit".into(),
-            json!({"failed": ["plan_not_reviewed"]})
+            json!({"failed": ["deferred"]})
         )
     );
-    f.ready_fails = vec!["intent_not_open_for_units", "plan_not_reviewed"];
+    f.ready_fails = vec!["intent_not_open_for_units", "deferred"];
     let e = refused_first(&mut f, "u1");
     assert_eq!(
         e,
         (
             "intent_not_open_for_units".into(),
             "unit".into(),
-            json!({"failed": ["intent_not_open_for_units", "plan_not_reviewed"]})
+            json!({"failed": ["intent_not_open_for_units", "deferred"]})
         )
     );
     // `ap unit ready` refuses the same criterion first.
@@ -4485,7 +4485,7 @@ fn r31_program_first_the_look_of_ap_unit_write_runs_what_it_ran_but_status_129()
     // A draft page without specs, of an intent without a design: the look under `dispatch` is made.
     f.modify("unit", "u1", json!({"specs": []}));
     f.modify("intent", "widgets", json!({"design": null}));
-    f.ready_fails = vec!["plan_not_reviewed"];
+    f.ready_fails = vec!["deferred"];
     let n = NEXT.fetch_add(1, Ordering::SeqCst);
     let r = json!({"request_id": format!("wr{n}"), "agent": "ap-write", "session": "p-u1", "unit": "u1"});
     let (v, _) = execute_as(&mut f, Some(STORE), &r, "dispatch").unwrap();
@@ -5054,16 +5054,46 @@ fn r34_hard_three_round_review_cap_for_pages_and_plans_with_again_override() {
             .contains("## Again\n\nLead approved extra round after architecture pivot\n")
     );
 
-    // 2. Plan reviews (intent subject): 3 closed reviews allowed, 4th refused `review_round_cap`
-    // (field `intent`), overridden with `--again <reason>`.
+    // 2. Plan looks (intent subject): accepts do not count; 3 closed repairs since the newest accept refuse a
+    // new look `review_round_cap` (field `intent`), and `again` passes only by naming a request of the user
+    // said after the newest repair (a changed digest alone does not).
     let mut pf = F::new();
     plan_fixture(&mut pf);
     let me = ["--intent", "widgets", "--session", "lead-1"];
     for _ in 0..3 {
         let v = keyed_ok(&mut pf, &me);
-        assert_eq!(v["kind"], "plan");
+        assert_eq!(
+            (&v["kind"], &v["verdict"]),
+            (&json!("plan"), &json!("accept"))
+        );
         pf.tick(5);
     }
+    let plan_review = |pf: &mut F, key: &str, verdict: &str, closed: &str| {
+        pf.put(
+            "review",
+            key,
+            json!({"kind": "plan", "intent": oid("intent", "widgets"), "status": "closed",
+                "verdict": verdict, "head": "1".repeat(64), "started_at": closed, "closed_at": closed}),
+        );
+    };
+    for (n, at) in [
+        "2030-01-01T01:00:00Z",
+        "2030-01-01T02:00:00Z",
+        "2030-01-01T03:00:00Z",
+    ]
+    .iter()
+    .enumerate()
+    {
+        plan_review(&mut pf, &format!("plan-repair-{n}"), "repair", at);
+    }
+    // A revoked look keeps its verdict and still counts.
+    pf.put(
+        "review",
+        "plan-repair-0",
+        json!({"kind": "plan", "intent": oid("intent", "widgets"), "status": "revoked",
+            "verdict": "repair", "head": "1".repeat(64), "started_at": "2030-01-01T01:00:00Z",
+            "closed_at": "2030-01-01T01:00:00Z"}),
+    );
     let before = spent(&pf);
     let e = keyed(&mut pf, &me).unwrap_err();
     assert_eq!(
@@ -5072,24 +5102,69 @@ fn r34_hard_three_round_review_cap_for_pages_and_plans_with_again_override() {
             ("review_round_cap".into(), "intent".into()),
             None,
             &Some("widgets".to_owned()),
-            &json!({"closed": 3, "limit": 3})
+            &json!({"repairs": 3, "limit": 3, "newest": "2030-01-01T03:00:00Z"})
         )
     );
     assert_eq!(spent(&pf), before);
-    let p4 = keyed_ok(
-        &mut pf,
-        &[
-            "--intent",
-            "widgets",
-            "--session",
-            "lead-1",
-            "--again",
-            "Design updated after feedback",
-        ],
+    // A reason that names no word of the user said after the newest repair is refused `again`.
+    let word = |said: &str, route: Value| {
+        let mut w = json!({"words": "Look at the plan once more.", "kind": "order", "status": "current",
+            "said_at": said});
+        w.as_object_mut()
+            .unwrap()
+            .extend(route.as_object().unwrap().clone());
+        w
+    };
+    let routed = json!({"route": "intent", "intent": oid("intent", "widgets")});
+    pf.put(
+        "request",
+        "rq-old",
+        word("2030-01-01T02:30:00Z", routed.clone()),
     );
+    pf.put(
+        "request",
+        "rq-elsewhere",
+        word(
+            "2030-01-01T04:00:00Z",
+            json!({"route": "subject", "subject": oid("intent", "other")}),
+        ),
+    );
+    pf.put(
+        "request",
+        "rq-new",
+        word(
+            "2030-01-01T04:00:00Z",
+            json!({"route": "subject", "subject": oid("intent", "widgets")}),
+        ),
+    );
+    for (key, why) in [
+        ("rq-old", "said_before_the_newest_repair"),
+        ("rq-elsewhere", "not_routed_here"),
+    ] {
+        let again = [&me[..], &["--again", key]].concat();
+        let e = keyed(&mut pf, &again).unwrap_err();
+        assert_eq!(code(&e), ("review_round_cap".into(), "again".into()));
+        assert_eq!(e.detail["again"], why, "{key}");
+        assert_eq!(spent(&pf), before);
+    }
+    let again = [
+        &me[..],
+        &["--again", "rq-new: the user asked for one more look"],
+    ]
+    .concat();
+    let p4 = keyed_ok(&mut pf, &again);
     assert_eq!(p4["kind"], "plan");
-    assert_eq!(p4["verdict"], "accept");
-    assert!(prompt_of(&pf, &p4).contains("## Again\n\nDesign updated after feedback\n"));
+    assert!(prompt_of(&pf, &p4).contains("## Again\n\nrq-new: the user asked for one more look\n"));
+    // A newer accepting look starts the count again: no cap without `again`.
+    pf.tick(5);
+    plan_review(
+        &mut pf,
+        "plan-accept-late",
+        "accept",
+        "2031-01-01T00:00:00Z",
+    );
+    let v = keyed_ok(&mut pf, &me);
+    assert_eq!(v["kind"], "plan");
 }
 
 // spec: specs/ap/unit-review.md#R35
@@ -5382,11 +5457,14 @@ fn pc_free_gates_runtime_read_only_size_and_unreadable_policy_without_refusal() 
         &json!({"role": "reviewer", "runtime": "claude"}),
         &small
     ));
-    assert!(!ap::unit::pc::free(
-        &f,
-        &json!({"role": "reviewer", "runtime": "agy"}),
-        &small
-    ));
+    // `agy` and `codex` reviewers ask as Claude's do (`specs/ap/run.md` R79).
+    for runtime in ["agy", "codex"] {
+        assert!(ap::unit::pc::free(
+            &f,
+            &json!({"role": "reviewer", "runtime": runtime}),
+            &small
+        ));
+    }
     assert!(!ap::unit::pc::free(
         &f,
         &json!({"role": "reviewer", "resume": {"record": "/x"}}),
@@ -5431,8 +5509,28 @@ fn pc_free_asks_what_the_admission_of_ap_run_accepts() {
     assert!(!asks(json!({})));
     assert!(!asks(json!({"role": "reviewer", "mcp_config": "/x"})));
     assert!(!asks(json!({"role": "reviewer", "expect": {"file": "/x"}})));
-    assert!(!asks(json!({"role": "writer", "runtime": "agy"})));
-    assert!(!asks(json!({"role": "reviewer", "runtime": "codex"})));
+    // `agy` and `codex` reviewers and writers ask too, their implementers and fixers never (R79).
+    for runtime in ["agy", "codex"] {
+        for role in ["reviewer", "writer"] {
+            assert!(
+                asks(json!({"role": role, "runtime": runtime})),
+                "{runtime} {role}"
+            );
+        }
+        for role in ["implementer", "fixer"] {
+            assert!(
+                !asks(json!({"role": role, "runtime": runtime})),
+                "{runtime} {role}"
+            );
+        }
+    }
+    assert!(!asks(
+        json!({"role": "writer", "runtime": "agy", "resume": {"record": "/x"}})
+    ));
+    assert!(!asks(
+        json!({"role": "reviewer", "runtime": "codex", "mcp_config": "/x"})
+    ));
+    assert!(!asks(json!({"role": "reviewer", "runtime": "other"})));
 }
 
 // spec: specs/ap/unit-review.md#R36
@@ -5486,7 +5584,10 @@ fn pc_earlier_report_size_and_cut_finish_and_agy_page_look() {
         "{fin}"
     );
 
-    // 3. A fresh agy page look of a unit with a repository stays local and does not ask for PC.
+    // 3. A fresh agy page look of a unit with a repository asks for the PC (`specs/ap/run.md` R79):
+    // its placement ran, and its launch there is the first attempt of the look. The stand-in PC
+    // answers in Claude's words, which an `agy` look does not read, so the way back (R62) ran it
+    // here once, on its own account.
     let mut af = F::new();
     af.agy_policy(json!({}));
     enable_pc(&af, true);
@@ -5494,6 +5595,262 @@ fn pc_earlier_report_size_and_cut_finish_and_agy_page_look() {
     r["reviewer"] = json!({"runtime": "agy", "model": "gemini-4-neon-high", "effort": "high"});
     let (agy_v, status) = af.ok(&r);
     assert_eq!(status, 0, "{agy_v}");
-    assert!(agy_v.get("host").is_none() && af.tailscale_calls.is_empty());
-    assert_eq!(f_last_run_role(&af), "reviewer");
+    assert!(
+        af.tailscale_calls
+            .iter()
+            .any(|c| c.last().is_some_and(|w| w.contains("ap-stage-probe"))),
+        "{:?}",
+        af.tailscale_calls
+    );
+    let rec = record(agy_v["report"].as_str().unwrap());
+    assert_eq!(rec["runtime"], "agy");
+    assert_eq!(rec["host"], agy_v["host"]);
+    assert_eq!(rec["attempts"][0]["host"], "pc", "{rec}");
+    assert_eq!(rec["attempts"][0]["account"], "pc-stage");
+    // As on the PC for Claude, the run is a verifier's (`ont_role`).
+    assert_eq!(f_last_run_role(&af), "verifier");
+}
+
+// ---- A plan look after a repair look converges (R14, R24) --------------------------------------
+
+const PLAN_REPAIR: &str = include_str!("../src/unit/frames/plan-repair.md");
+
+/// A plan look of `widgets` from the request `r` whose reviewer answers `verdict` and, after the digest, `body`.
+fn plan_look(f: &mut F, with: Option<(&str, Value)>, verdict: &str, body: &str) -> Value {
+    let r = match with {
+        Some((member, value)) => plan_req(f, member, value),
+        None => f.req("intent", "widgets"),
+    };
+    f.answer("verdict", Some(verdict));
+    f.answer("body", Some(body));
+    let (v, status) = f.ok(&r);
+    f.answer("verdict", None);
+    f.answer("body", None);
+    f.tick(5);
+    assert_eq!(status, 0, "{v}");
+    v
+}
+fn plan_req(f: &F, member: &str, value: Value) -> Value {
+    let mut r = f.req("intent", "widgets");
+    r[member] = value;
+    r
+}
+fn marks_applied(f: &F) -> usize {
+    f.actions()
+        .iter()
+        .filter(|a| a.starts_with("mark_"))
+        .count()
+}
+
+// spec: specs/ap/unit-review.md#R14
+// spec: specs/ap/unit-review.md#R24
+#[test]
+fn plan_repair_look_new_blocking_point_on_unchanged_text_closes_accept() {
+    let mut f = F::new();
+    plan_fixture(&mut f);
+    // A first plan look keeps the verdict of its first line, whatever its lines.
+    let first = plan_look(
+        &mut f,
+        None,
+        "repair",
+        "blocking dependency: unit b uses a later unit\nnote: invented\n",
+    );
+    assert_eq!(first["verdict"], "repair", "{first}");
+    assert!(first.get("verdict_read").is_none(), "{first}");
+    assert!(!prompt_of(&f, &first).contains(PLAN_REPAIR));
+    // The look resumed after it judges the earlier point closed and raises new points on the unchanged
+    // plan: they are notes, so it closes `accept` and the plan is marked.
+    let body = "earlier dependency: closed\nearlier note: open: still invented\n\
+        blocking conflict: a new point on unchanged text\n- blocking dependency: another new point\n";
+    let second = plan_look(
+        &mut f,
+        Some(("resume", first["review"].clone())),
+        "repair",
+        body,
+    );
+    assert_eq!(
+        (&second["verdict"], &second["verdict_read"]),
+        (
+            &json!("accept"),
+            &json!({"stated": "repair", "read": "accept"})
+        ),
+        "{second}"
+    );
+    assert_eq!(second["session"], first["session"]);
+    assert_eq!(second["marks"], json!({"applied": 5, "failed": []}));
+    let key = second["review"].as_str().unwrap();
+    assert_eq!(f.get("review", key)["verdict"], "accept");
+    let close = f.bodies("apply", "close_unit_review").pop().unwrap();
+    assert_eq!(close["parameters"]["verdict"], "accept");
+    // Its frame replaces `repair-look.md` and names the earlier repair look.
+    let prompt = prompt_of(&f, &second);
+    let frame = format!(
+        "{PLAN_REVIEWER}\n{PLAN_REPAIR}\nThe earlier repair look: review `{}`.\n\nDigest: ",
+        first["review"].as_str().unwrap()
+    );
+    assert!(prompt.contains(&frame), "{prompt}");
+    assert!(!prompt.contains(REPAIR_LOOK));
+    // After that accept a look is no longer after a repair look: its first line holds.
+    let me = ["--intent", "widgets", "--session", "lead-1"];
+    f.answer("verdict", Some("repair"));
+    f.answer("body", Some("blocking dependency: invented\n"));
+    let third = keyed_ok(&mut f, &me);
+    f.answer("verdict", None);
+    f.answer("body", None);
+    f.tick(5);
+    assert_eq!(third["verdict"], "repair", "{third}");
+    assert!(third.get("verdict_read").is_none() && third.get("marks").is_none());
+    let prompt = prompt_of(&f, &third);
+    assert!(prompt.contains(REPAIR_LOOK) && !prompt.contains(PLAN_REPAIR));
+    // The key form after that repair: the session looked three times, so a new one with the earlier reports;
+    // it converges too, and a first line that agrees gives no `verdict_read`.
+    f.answer(
+        "body",
+        Some("earlier dependency: closed\nnote: a new point\n"),
+    );
+    let fourth = keyed_ok(&mut f, &me);
+    f.answer("body", None);
+    assert_ne!(fourth["session"], first["session"]);
+    assert_eq!(fourth["verdict"], "accept", "{fourth}");
+    assert!(fourth.get("verdict_read").is_none(), "{fourth}");
+    assert_eq!(fourth["marks"], json!({"applied": 5, "failed": []}));
+    let prompt = prompt_of(&f, &fourth);
+    let frame = format!(
+        "{PLAN_REVIEWER}\n{PLAN_REPAIR}\nThe earlier repair look: review `{}`.\n\n## Earlier reports",
+        third["review"].as_str().unwrap()
+    );
+    assert!(prompt.contains(&frame), "{prompt}");
+    // A request form after a repair look without `resume` or `earlier` gives the reviewer no earlier report:
+    // not a plan repair look, its first line holds.
+    let fifth = plan_look(&mut f, None, "repair", "note: x\n");
+    let sixth = plan_look(&mut f, None, "repair", "note: x\n");
+    assert_eq!(
+        (&fifth["verdict"], &sixth["verdict"]),
+        (&json!("repair"), &json!("repair"))
+    );
+    assert!(!prompt_of(&f, &sixth).contains(PLAN_REPAIR));
+    // A page repair look keeps the verdict of its first line.
+    let mut g = F::new();
+    let page = first_look(&mut g, "repair");
+    g.tick(5);
+    g.amend("u1");
+    g.tick(5);
+    g.answer("verdict", Some("repair"));
+    g.answer("body", Some("earlier check: closed\nnote: invented\n"));
+    let (v, _) = g.ok(&resume(&g, &page["review"]));
+    assert_eq!(v["verdict"], "repair", "{v}");
+    assert!(v.get("verdict_read").is_none());
+    let prompt = prompt_of(&g, &v);
+    assert!(prompt.contains(REPAIR_LOOK) && !prompt.contains(PLAN_REPAIR));
+}
+
+// spec: specs/ap/unit-review.md#R14
+#[test]
+fn plan_repair_look_earlier_point_open_closes_repair() {
+    let mut f = F::new();
+    plan_fixture(&mut f);
+    let first = plan_look(
+        &mut f,
+        None,
+        "repair",
+        "blocking unreached_criterion: c2 has no unit\nblocking conflict: c and d\n",
+    );
+    let before = marks_applied(&f);
+    // A fresh session with the earlier report: an earlier point open keeps it `repair`, whatever its first line;
+    // an open line in a list is read the same.
+    let body =
+        "earlier conflict: closed\n- earlier unreached_criterion: open: c2 still has no unit\n";
+    let earlier = Some(("earlier", json!([first["review"]])));
+    let second = plan_look(&mut f, earlier, "accept", body);
+    assert_ne!(second["session"], first["session"]);
+    assert_eq!(
+        (&second["verdict"], &second["verdict_read"]),
+        (
+            &json!("repair"),
+            &json!({"stated": "accept", "read": "repair"})
+        ),
+        "{second}"
+    );
+    assert!(second.get("marks").is_none());
+    assert_eq!(marks_applied(&f), before);
+    assert_eq!(
+        f.get("review", second["review"].as_str().unwrap())["verdict"],
+        "repair"
+    );
+    // Each kind of the plan frame, resumed.
+    for kind in ["dependency", "conflict", "unguarded_effect"] {
+        let mut g = F::new();
+        plan_fixture(&mut g);
+        let first = plan_look(&mut g, None, "repair", "note: x\n");
+        let v = plan_look(
+            &mut g,
+            Some(("resume", first["review"].clone())),
+            "accept",
+            &format!("2. earlier {kind}: open: x\n"),
+        );
+        assert_eq!(v["verdict"], "repair", "{kind}: {v}");
+    }
+    // A look cut after its stage is finished by the same rule: its prompt held the frame.
+    f.answer("body", Some("earlier conflict: open: c and d\n"));
+    f.die_after = Some("close_run");
+    let e = f.refusal(&plan_req(&f, "earlier", json!([second["review"]])));
+    assert_eq!(e.after, Some("start"));
+    (f.dead, f.die_after) = (false, None);
+    f.answer("body", None);
+    let running = f
+        .reviews_of("intent", "widgets")
+        .into_iter()
+        .find(|(_, r)| r["status"] == "running")
+        .unwrap()
+        .0;
+    let (v, status) = f.ok(&plan_req(&f, "finish", json!(running)));
+    assert_eq!(
+        (status, &v["verdict"], &v["verdict_read"]),
+        (
+            0,
+            &json!("repair"),
+            &json!({"stated": "accept", "read": "repair"})
+        ),
+        "{v}"
+    );
+    assert!(v.get("marks").is_none());
+}
+
+// spec: specs/ap/unit-review.md#R14
+// spec: specs/ap/unit-review.md#R24
+#[test]
+fn plan_repair_look_always_blocking_kind_closes_repair() {
+    assert!(
+        PLAN_REPAIR.contains("`earlier <kind>: closed`")
+            && PLAN_REPAIR.contains("`earlier <kind>: open`")
+    );
+    for kind in ["credential", "private_data", "irreversible", "criteria"] {
+        assert!(
+            PLAN_REPAIR.contains(&format!("`blocking {kind}:`")),
+            "{kind}"
+        );
+    }
+    assert!(PLAN_REPAIR.contains("`note:`"));
+    for (kind, verdict) in [
+        ("credential", "accept"),
+        ("private_data", "accept"),
+        ("irreversible", "repair"),
+        ("criteria", "accept"),
+    ] {
+        let mut f = F::new();
+        plan_fixture(&mut f);
+        let first = plan_look(&mut f, None, "repair", "blocking dependency: invented\n");
+        let body =
+            format!("earlier dependency: closed\nblocking {kind}: a new point on unchanged text\n");
+        let v = plan_look(
+            &mut f,
+            Some(("resume", first["review"].clone())),
+            verdict,
+            &body,
+        );
+        assert_eq!(v["verdict"], "repair", "{kind}: {v}");
+        let read = (verdict != "repair").then(|| json!({"stated": verdict, "read": "repair"}));
+        assert_eq!(v.get("verdict_read"), read.as_ref(), "{kind}: {v}");
+        assert!(v.get("marks").is_none(), "{kind}");
+    }
 }

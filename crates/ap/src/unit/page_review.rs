@@ -19,6 +19,17 @@ use std::{
 
 const PLAN_REVIEWER: &str = include_str!("frames/plan-reviewer.md");
 const REPAIR_LOOK: &str = include_str!("frames/repair-look.md");
+/// The frame of a plan look after a repair look, which replaces `repair-look.md` for it (R14, R24).
+const PLAN_REPAIR: &str = include_str!("frames/plan-repair.md");
+/// The kinds of `plan-reviewer.md`: an earlier one of them reported open keeps a plan repair look `repair`.
+const PLAN_KINDS: [&str; 4] = [
+    "unreached_criterion",
+    "dependency",
+    "conflict",
+    "unguarded_effect",
+];
+/// The kinds a new finding of a plan repair look is blocking with (R24).
+const ALWAYS_BLOCKING: [&str; 4] = ["credential", "private_data", "irreversible", "criteria"];
 const EARLIER: &str =
     "## Earlier reports (claims of earlier reviewers; check them, do not trust them)";
 const CYCLE: &str = "These units depend on each other in a cycle:";
@@ -112,6 +123,8 @@ impl Look<'_> {
 /// How a review closes (R14, R19).
 struct Ending {
     verdict: &'static str,
+    /// The verdict of the report's first line, when the close read another one (R14).
+    stated: Option<&'static str>,
     cause: Option<String>,
     report: Option<String>,
     sha: Option<String>,
@@ -760,6 +773,7 @@ fn reviewer_stage(
             .and_then(Value::as_str)
             .map(str::to_owned)
     };
+    let mut filled: Option<Vec<String>> = None;
     if runtime == "agy" {
         // An `agy` look has one account and runs without approval (`specs/ap/run.md` R47).
         stage
@@ -770,6 +784,7 @@ fn reviewer_stage(
             && let Some(paths) = mapped(policy, "agy", &model)?
         {
             stage.insert("account".into(), json!(paths[0]));
+            filled = Some(paths);
         }
     }
     for k in ["model", "effort", "account", "permission_mode"] {
@@ -806,6 +821,11 @@ fn reviewer_stage(
             for a in next.iter().filter_map(Value::as_str) {
                 static_accounts.push(a.to_owned());
             }
+        }
+        if let Some(paths) = filled
+            && static_accounts.len() == 1
+        {
+            static_accounts = paths;
         }
         let requested = SelectedRoute {
             runtime,
@@ -868,9 +888,39 @@ fn look_at(
             ));
         }
     }
-    // Hard 3-round review convergence cap (R34): at most MAX_REVIEW_ROUNDS closed accept/repair
-    // reviews per unit/intent subject unless `again` / `--again <reason>` is explicitly passed.
-    if new.again.is_none() {
+    // The cap of a plan look (R34): after REPAIR_CAP looks with the verdict `repair` (closed or revoked: a revoked
+    // look keeps its verdict and still counts) since the
+    // intent's newest accepting look (or since its first look), a new one needs `again` naming a request of
+    // the user said after the newest of them; a changed digest alone does not pass it.
+    if !look.page {
+        let closed_at = |v: &Value| v["closed_at"].as_str().unwrap_or_default().to_owned();
+        let closed = |v: &Value| v["status"] == "closed";
+        let accepted = (list.iter())
+            .filter(|(_, v)| closed(v) && v["verdict"] == "accept")
+            .map(|(_, v)| closed_at(v))
+            .max();
+        let repairs: Vec<String> = (list.iter())
+            .filter(|(_, v)| v["verdict"] == "repair")
+            .map(|(_, v)| closed_at(v))
+            .filter(|at| accepted.as_ref().is_none_or(|a| at > a))
+            .collect();
+        if repairs.len() >= crate::review::REPAIR_CAP {
+            let newest = repairs.iter().max().cloned().unwrap_or_default();
+            let mut detail = json!({"repairs": repairs.len(), "limit": crate::review::REPAIR_CAP,
+                "newest": newest});
+            let Some(again) = new.again else {
+                return Err(fail("review_round_cap", look.member(), detail));
+            };
+            let why = crate::review::again_refused(s, look.store, again, Some(look.key), &newest)?;
+            if let Some(why) = why {
+                detail["again"] = json!(why);
+                return Err(fail("review_round_cap", "again", detail));
+            }
+        }
+    }
+    // Hard 3-round review convergence cap of a page look (R34): at most MAX_REVIEW_ROUNDS closed
+    // accept/repair reviews per unit unless `again` / `--again <reason>` is explicitly passed.
+    if look.page && new.again.is_none() {
         let closed = list
             .iter()
             .filter(|(_, v)| {
@@ -941,6 +991,13 @@ fn look_at(
         }
         History::Request => (new.resume, new.earlier),
     };
+    // A plan repair look: the newest repair look since the newest accepting one is the look resumed or one
+    // of the earlier reports (R14).
+    let converge_on = newest_repair(&list)
+        .filter(|_| !look.page)
+        .filter(|k| resume == Some(*k) || earlier_keys.contains(k))
+        .map(str::to_owned);
+    let converge = converge_on.is_some();
     let mut resumed = None;
     let mut resumed_rec = None;
     if let Some(k) = resume {
@@ -1075,6 +1132,14 @@ fn look_at(
     }
     if let Some((_, _, wd)) = &resumed {
         remove_tree(wd);
+    }
+    // A plan look after a repair look, given that look by `resume` or `earlier`, converges on its blocking
+    // findings (R14, R24): its frame replaces `repair-look.md`.
+    if let Some(repaired) = converge_on {
+        text.push_str(&format!(
+            "\n{PLAN_REPAIR}\nThe earlier repair look: review `{repaired}`.\n"
+        ));
+    } else if resumed.is_some() {
         text.push('\n');
         text.push_str(REPAIR_LOOK);
     }
@@ -1267,7 +1332,7 @@ fn look_at(
         Err(_) => None,
     };
     remove_tree(&wd);
-    let mut ending = judge(rec.as_ref(), &out, &head, look.actor.session);
+    let mut ending = judge(rec.as_ref(), &out, &head, look.actor.session, converge);
     close(s, look, &review, &mut ending, "close", trace)?;
     let mut a = answer(
         s,
@@ -1351,7 +1416,7 @@ fn started_refusal(s: &mut impl System, look: &Look, head: &str, mut f: Failure)
 }
 /// How the stage's report closes the review (R14): only a report the stage wrote, of the form, naming
 /// `head`, closes `accept` or `repair`.
-fn judge(rec: Option<&Value>, out: &str, head: &str, caller: &str) -> Ending {
+fn judge(rec: Option<&Value>, out: &str, head: &str, caller: &str, converge: bool) -> Ending {
     let session = rec
         .and_then(|r| r["session"].as_str())
         .filter(|t| !t.is_empty() && t.len() <= 200);
@@ -1365,6 +1430,7 @@ fn judge(rec: Option<&Value>, out: &str, head: &str, caller: &str) -> Ending {
     let account = account.filter(|a| a.len() <= 40);
     let abandoned = |cause: &str| Ending {
         verdict: "abandoned",
+        stated: None,
         cause: Some(cause.to_owned()),
         report: None,
         sha: None,
@@ -1398,14 +1464,57 @@ fn judge(rec: Option<&Value>, out: &str, head: &str, caller: &str) -> Ending {
     if runs.next() != Some(head) || runs.next().is_some() {
         return abandoned("report_form");
     }
+    // A plan repair look closes by its lines, not by its first line (R14).
+    let read = match converge {
+        true if text.split('\n').any(holds_repair) => "repair",
+        true => "accept",
+        false => verdict,
+    };
     Ending {
-        verdict,
+        verdict: read,
+        stated: (read != verdict).then_some(verdict),
         cause: None,
         report: Some(out.to_owned()),
         sha,
         session,
         account,
     }
+}
+/// A line of a plan repair look's report that keeps it `repair` (R14): `earlier <kind>: open` of a plan kind,
+/// or `blocking <kind>:` of an always-blocking kind, after the list marks `evals/readout.py` skips.
+fn holds_repair(line: &str) -> bool {
+    let mut l = line.trim_end_matches('\r');
+    loop {
+        let t = l.trim_start_matches([' ', '\t', '-', '*']);
+        let d = t.trim_start_matches(|c: char| c.is_ascii_digit());
+        let t = match d.strip_prefix('.') {
+            Some(rest) if d.len() < t.len() => rest,
+            _ => t,
+        };
+        if t.len() == l.len() {
+            break;
+        }
+        l = t;
+    }
+    PLAN_KINDS
+        .iter()
+        .any(|k| l.starts_with(&format!("earlier {k}: open")))
+        || (ALWAYS_BLOCKING.iter()).any(|k| l.starts_with(&format!("blocking {k}:")))
+}
+/// The newest closed plan look with the verdict `repair` since the newest closed accepting one (or since the
+/// first look): the earlier repair look of a plan repair look (R14).
+fn newest_repair(list: &[Found]) -> Option<&str> {
+    let closed_at = |v: &Value| v["closed_at"].as_str().unwrap_or_default().to_owned();
+    let closed = |v: &Value| v["status"] == "closed";
+    let accepted = (list.iter())
+        .filter(|(_, v)| closed(v) && v["verdict"] == "accept")
+        .map(|(_, v)| closed_at(v))
+        .max();
+    (list.iter())
+        .filter(|(_, v)| closed(v) && v["verdict"] == "repair")
+        .filter(|(_, v)| accepted.as_ref().is_none_or(|a| closed_at(v) > *a))
+        .max_by_key(|(_, v)| closed_at(v))
+        .map(|(k, _)| k.as_str())
 }
 /// `close_unit_review` with request id `<request_id>-<suffix>`; a session the store refuses as a
 /// writer closes `abandoned` with the caller's session (R14, R19).
@@ -1483,6 +1592,13 @@ fn answer(
         "reviews": listing(&list)});
     if let Some(cause) = &e.cause {
         a["cause"] = json!(cause);
+    }
+    // The verdict the close read for a plan repair look, when its first line said another (R14).
+    if let Some(stated) = e
+        .stated
+        .filter(|t| e.verdict != "abandoned" && *t != e.verdict)
+    {
+        a["verdict_read"] = json!({"stated": stated, "read": e.verdict});
     }
     if let Some(host) = rec.and_then(|r| r.get("host")).filter(|v| !v.is_null()) {
         a["host"] = host.clone();
@@ -1596,9 +1712,9 @@ fn ended(
     remove_tree(&look.scratch(key));
     let head = v["head"].as_str().unwrap_or_default();
     let mut ending = match which {
-        "finish" => judge(rec, &out, head, look.actor.session),
+        "finish" => judge(rec, &out, head, look.actor.session, plan_repair(look, &v)),
         _ => {
-            let mut e = judge(None, &out, head, look.actor.session);
+            let mut e = judge(None, &out, head, look.actor.session, false);
             let session = rec
                 .and_then(|r| r["session"].as_str())
                 .filter(|t| !t.is_empty() && t.len() <= 200);
@@ -1623,6 +1739,13 @@ fn ended(
     )?;
     (a["run_closed"], a["unit_not_stopped"]) = (run_closed, not_stopped);
     Ok((a, status))
+}
+/// Whether the review `v` of a plan was a plan repair look: its prompt, as its digest was recorded, holds the
+/// frame `plan-repair.md` (R14, R19).
+fn plan_repair(look: &Look, v: &Value) -> bool {
+    let prompt = v["prompt"].as_str().and_then(|p| std::fs::read(p).ok());
+    let recorded = prompt.filter(|b| v["prompt_sha256"].as_str() == Some(digest(b).as_str()));
+    !look.page && recorded.is_some_and(|b| String::from_utf8_lossy(&b).contains(PLAN_REPAIR))
 }
 /// `close_run` of the stage's own run, with the stage's own request id, when the store's run names this
 /// record (R17): its outcome, the code of its refusal or failure, or null when it was not applied.
@@ -1949,5 +2072,121 @@ mod tests {
             apply_route(&mut stage, &claude, &selected);
             assert_eq!(stage["permission_mode"], "bypassPermissions");
         }
+    }
+
+    // spec: specs/ap/policy.md#R22
+    #[test]
+    fn reviewer_stage_expands_unpinned_agy_accounts_for_quota_fallback() {
+        struct Probe;
+        impl System for Probe {
+            fn call(
+                &mut self,
+                program: &str,
+                argv: &[String],
+                _: &Value,
+                _: u64,
+            ) -> crate::host::Answer {
+                assert_eq!(program, "env");
+                let home = argv
+                    .iter()
+                    .find_map(|arg| arg.strip_prefix("HOME="))
+                    .unwrap();
+                let tag = std::fs::read_to_string(
+                    Path::new(home).join(".gemini").join(crate::run::AGY_TOKEN),
+                )
+                .unwrap();
+                let pct = if tag == "a" { 0.0 } else { 0.66 };
+                let out = json!({"command": {"data": {"groups": [{"name": "Gemini Models", "buckets": [
+                    {"window": "weekly", "remaining_fraction": pct, "disabled": false}
+                ]}]}}});
+                Ok(crate::host::Reply {
+                    success: true,
+                    exit: Some(0),
+                    bytes: vec![],
+                    stdout: out.to_string().into_bytes(),
+                })
+            }
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("ap-reviewer-stage-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (name, tag) in [("a", "a"), ("b", "b")] {
+            let token = dir.join(name).join(".gemini").join(crate::run::AGY_TOKEN);
+            std::fs::create_dir_all(token.parent().unwrap()).unwrap();
+            std::fs::write(&token, tag).unwrap();
+        }
+        let a = dir.join("a").to_string_lossy().into_owned();
+        let b = dir.join("b").to_string_lossy().into_owned();
+        let policy = json!({
+            "models": {"allowed": ["gemini-4-neon-high", "gpt-6.2-sol"], "never": []},
+            "accounts": {"agy": [&a, &b], "codex": ["/codex-a", "/codex-b"]},
+            "quota_routing": {
+                "min_remaining_percent": 15,
+                "tiers": {"large": [
+                    {"runtime": "agy", "model": "gemini-4-neon-high", "effort": "high"},
+                    {"runtime": "codex", "model": "gpt-6.2-sol", "effort": "high"}
+                ]}
+            }
+        });
+        let reviews = Map::new();
+        let avoid_runtimes = ["agy".to_owned()];
+        let avoid = quota::Avoid {
+            runtimes: &avoid_runtimes,
+            family: Some("google"),
+        };
+
+        let unpinned = Map::from_iter([
+            ("runtime".into(), json!("agy")),
+            ("model".into(), json!("gemini-4-neon-high")),
+            ("effort".into(), json!("high")),
+        ]);
+        let stage = reviewer_stage(
+            &mut Probe, None, &policy, &reviews, &unpinned, None, None, &avoid,
+        )
+        .unwrap();
+        assert_eq!(stage["account"], b);
+        assert_eq!(stage["permission_mode"], "bypassPermissions");
+        assert!(!stage.contains_key("next_accounts"));
+
+        let pinned = Map::from_iter([
+            ("runtime".into(), json!("agy")),
+            ("model".into(), json!("gemini-4-neon-high")),
+            ("effort".into(), json!("high")),
+            ("account".into(), json!(a)),
+        ]);
+        let stage = reviewer_stage(
+            &mut Probe, None, &policy, &reviews, &pinned, None, None, &avoid,
+        )
+        .unwrap();
+        assert_eq!(stage["account"], a);
+        assert!(!stage.contains_key("next_accounts"));
+
+        let codex = Map::from_iter([
+            ("runtime".into(), json!("codex")),
+            ("model".into(), json!("gpt-6.2-sol")),
+            ("effort".into(), json!("high")),
+            ("account".into(), json!("/codex-a")),
+            ("permission_mode".into(), json!("bypassPermissions")),
+        ]);
+        let avoid_codex = quota::Avoid {
+            runtimes: &["agy".to_owned(), "codex".to_owned()],
+            family: None,
+        };
+        let stage = reviewer_stage(
+            &mut Probe,
+            None,
+            &policy,
+            &reviews,
+            &codex,
+            None,
+            None,
+            &avoid_codex,
+        )
+        .unwrap();
+        assert_eq!(stage["account"], "/codex-a");
+        assert!(!stage.contains_key("next_accounts"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

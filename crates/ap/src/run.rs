@@ -156,14 +156,7 @@ impl Runtime {
         match self {
             Self::Claude => &[],
             Self::Agy => &["skills", "memory", "integration", "answer_schema"],
-            Self::Codex => &[
-                "skills",
-                "memory",
-                "integration",
-                "answer_schema",
-                "resume",
-                "host",
-            ],
+            Self::Codex => &["skills", "memory", "integration", "answer_schema", "resume"],
         }
     }
     /// The roles this runtime builds: Claude, `agy`, and `codex` run every stage role
@@ -1669,8 +1662,9 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
     // No writer stage without `limits` (R53); no Codex stage without `limits` (R65).
     require!(role != "writer" || limits.is_some() => "invalid_input", "limits");
     require!(runtime != Runtime::Codex || limits.is_some() => "invalid_input", "limits");
-    // A stage on the PC (R57, R78): a Claude reviewer's or writer's, with `limits` of `scratch`
-    // and `read_only` files of at most 1 MiB, and without `resume`, `mcp_config` and `expect.file`.
+    // A stage on the PC (R57, R78, R79, R84): a reviewer's or writer's, or an author's whose work
+    // comes back as one patch, with `limits` of `scratch` and `read_only` files of at most 1 MiB,
+    // and without `resume`, `mcp_config` and `expect.file`.
     if host {
         let regular =
             |p: &String| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() <= 1 << 20);
@@ -1679,7 +1673,9 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
             l.write.is_empty() && l.over.is_empty() && !l.show && paths
         });
         let plain = fits && resume.is_none() && mcp.is_empty() && expect_file.is_none();
-        require!(pc::admitted(runtime, role, plain) => "invalid_input", "host");
+        let admitted =
+            pc::admitted(runtime, role, plain) || pc::author_admitted(runtime, role, plain);
+        require!(admitted => "invalid_input", "host");
     }
     // A typed answer is the Claude CLI's: its answer is the object, not a text with a first line.
     let schema = match r.get("answer_schema") {
@@ -1800,6 +1796,29 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
                 && String::from_utf8_lossy(&inside.bytes).contains("not a git repository");
             require!(not_a_repository => "worktree_unreadable", "cwd");
         }
+    }
+    // An author with `host` (R84): its `cwd` is a Git worktree with nothing to commit, whatever
+    // `continue_dirty` says, so that its patch applies to the commit it was sent and a way back
+    // finds `cwd` as it was.
+    if at_cwd && host && pc::author(role) {
+        let clean = base_env(s, &[]);
+        let inside = git(s, &clean, &cwd, &["rev-parse", "--is-inside-work-tree"])
+            .map_err(|_| error("worktree_unreadable", "cwd"))?;
+        if !(inside.success && inside.stdout == b"true\n") {
+            let not_a_repository = inside.success
+                || String::from_utf8_lossy(&inside.bytes).contains("not a git repository");
+            require!(!not_a_repository => "invalid_input", "host");
+            return Err(error("worktree_unreadable", "cwd"));
+        }
+        let status = git(
+            s,
+            &clean,
+            &cwd,
+            &["status", "--porcelain", "--ignore-submodules=all"],
+        )
+        .map_err(|_| error("worktree_unreadable", "cwd"))?;
+        require!(status.success => "worktree_unreadable", "cwd");
+        require!(status.stdout.is_empty() => "worktree_dirty", "cwd");
     }
     // The reference for `expect.file` is the file before THIS run's launch; only a run that
     // continues the same unfinished stage (same role, earlier state not `ok`) takes the earlier one.
@@ -2739,6 +2758,52 @@ fn write_with(path: &str, bytes: &[u8], mode: Option<u32>) -> Result<(), Failure
 /// The mode of the record, the stream and the error file: readable by their owner alone, asked
 /// for at the creation (`specs/ap/run.md` R11).
 const OWNER_ONLY: u32 = 0o600;
+/// The stream and the error text of a launch on the PC that did not end `ok`, copied from the
+/// call's own open files to `<out>.pc.stream.jsonl` and `<out>.pc.err` (owner-only, created anew)
+/// and named in the last attempt of host `pc` as `evidence`; null when either could not be kept,
+/// and then neither file is left. Nothing here fails the call (`specs/ap/run.md` R83).
+fn keep_pc_evidence(out: &str, (output, errs): &(File, File), record: &mut Value) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let keep = |mut from: &File, to: &str| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(OWNER_ONLY)
+            .open(to)?;
+        from.seek(SeekFrom::Start(0))?;
+        std::io::copy(&mut from, &mut file).map(drop)
+    };
+    let (stream, err) = (format!("{out}.pc.stream.jsonl"), format!("{out}.pc.err"));
+    let mut made = vec![];
+    let mut kept = true;
+    for (from, to) in [(output, &stream), (errs, &err)] {
+        match keep(from, to) {
+            Ok(()) => made.push(to),
+            Err(e) => {
+                // A file this call created and could not fill goes; one it found is not its own.
+                if e.kind() != std::io::ErrorKind::AlreadyExists && Path::new(to).exists() {
+                    made.push(to);
+                }
+                kept = false;
+                break;
+            }
+        }
+    }
+    let evidence = if kept {
+        json!({"stream": stream, "err": err})
+    } else {
+        for path in made {
+            let _ = std::fs::remove_file(path);
+        }
+        Value::Null
+    };
+    if let Some(entry) = record["attempts"]
+        .as_array_mut()
+        .and_then(|a| a.iter_mut().rev().find(|e| e["host"] == "pc"))
+    {
+        entry["evidence"] = evidence;
+    }
+}
 fn write_record(out: &str, record: &Value) -> Result<(), Failure> {
     let mut bytes = serde_json::to_vec_pretty(record).map_err(|_| error("io_error", "record"))?;
     bytes.push(b'\n');
@@ -3378,6 +3443,9 @@ struct Launch<'a> {
     /// Whether the store took the reading of R58's probe (R76); none when no probe was parsed or
     /// the request has no `unit` or `intent`.
     reading: Option<bool>,
+    /// The count of stages in flight the probe found on the PC and the bound of R77 computed from
+    /// it (R63); none when no probe was parsed.
+    host_bound: Option<(u64, u64)>,
 }
 /// One launch on one account, after the launches `earlier` (their entries of `attempts`); with a
 /// `lead` its input holds that text first; it resumes the session `resume` when one is given, else
@@ -3405,6 +3473,7 @@ fn attempt(
         reason,
         agy_resume,
         reading: host_reading,
+        host_bound,
     } = *launch;
     // The continuation is the text of a fresh call; a resumed call's text is a move's; an ask is
     // neither.
@@ -3451,7 +3520,25 @@ fn attempt(
             Some(true) => json!("recorded"),
             Some(false) => json!("not_recorded"),
         };
+        // The PC's count of stages and R77's bound at the probe, whatever was decided (R63).
+        record["host_bound"] = host_bound.map_or(
+            Value::Null,
+            |(stages, bound)| json!({"stages": stages, "bound": bound}),
+        );
         entry["host"] = json!(host);
+        // An author's patch (R84): null until one applied; the reason of the launch on the PC
+        // that the way back followed, carried by its entry.
+        if pc::author(&q.role) {
+            record["patch"] = Value::Null;
+            record["patch_reason"] = earlier
+                .iter()
+                .rev()
+                .find(|e| e["host"] == "pc")
+                .map_or(Value::Null, |e| e["patch_reason"].clone());
+            if pc.is_some() {
+                entry["patch_reason"] = Value::Null;
+            }
+        }
         if let Some(p) = pc {
             entry["egress_lines"] = Value::Null;
             entry["pc_config"] = json!(p.config);
@@ -3498,8 +3585,13 @@ fn attempt(
         record["session"] = json!(session);
     }
     // An `agy` or `codex` stage's home: the record's on a resume, else a new one named by the fresh id.
-    let agy_existing_home = agy_resume.map(|(h, _)| h).or(q.home.as_deref());
+    // A launch on the PC has no home here: its PC-side home is the PC's own (R59, R79).
+    let agy_existing_home = agy_resume
+        .map(|(h, _)| h)
+        .or(q.home.as_deref())
+        .filter(|_| pc.is_none());
     let home = match q.runtime {
+        _ if pc.is_some() => None,
         Runtime::Agy => Some(match agy_existing_home {
             Some(home) => PathBuf::from(home),
             None => Path::new(account).join("homes").join(&session),
@@ -3570,8 +3662,14 @@ fn attempt(
     let mut staged = None;
     let prompt = match pc {
         Some(p) => {
+            // The CLI's own words, no leading `--` (R59, R79): `agy` holds the placeholder of its
+            // prompt, which the PC's side replaces with the payload's CLI input.
             let mut words = vec![];
-            claude_args(q, &mut words, resume, &session);
+            match q.runtime {
+                Runtime::Claude => claude_args(q, &mut words, resume, &session),
+                Runtime::Agy => words = agy_args(q, None, Some(pc::AGY_PROMPT)),
+                Runtime::Codex => words = codex_args(q),
+            }
             match pc::stage(s, q, p, (lead, ask), &session, &words[1..]) {
                 Ok(made) => {
                     let input = made.input.try_clone();
@@ -3722,9 +3820,9 @@ fn attempt(
     let mut env = q.base_env.clone();
     let cli = argv.len();
     match q.runtime {
-        Runtime::Claude if pc.is_some() => {
-            // The words of the PC's side (R59); the launch's environment is the four variables a
-            // `tailscale` child gets, and nothing else of this host.
+        _ if pc.is_some() => {
+            // The words of the PC's side (R59, R79); the launch's environment is the four
+            // variables a `tailscale` child gets, and nothing else of this host.
             if let (Some(p), Some(made)) = (pc, &staged) {
                 argv.push("--".into());
                 argv.extend(pc::launch_words(p, made));
@@ -3910,6 +4008,11 @@ fn attempt(
         let lines = pc::fetch(s, q, p, &made.nonce);
         record["attempts"][earlier.len()]["egress_lines"] = json!(lines);
     }
+    // An author's one patch, fetched once the launch on the PC has ended (R84).
+    let fetched = match (pc, &staged) {
+        (Some(p), Some(made)) if pc::author(&q.role) => Some(pc::take_patch(s, p, &made.nonce)),
+        _ => None,
+    };
     // The writer is stopped: the stream is read to its end, a last line without newline included.
     loop {
         let read = offset;
@@ -3959,6 +4062,19 @@ fn attempt(
         Runtime::Claude => limit_of(seen.limit.as_ref()),
         Runtime::Agy | Runtime::Codex => Value::Null,
     };
+    // The patch of an author whose launch on the PC ended `ok` is applied to `cwd`, or refused with
+    // `cwd` as it was, which R62's way back follows (R84).
+    if let (Some(fetched), Some(made)) = (fetched, &staged)
+        && record["state"] == "ok"
+    {
+        match fetched.and_then(|bytes| pc::apply(s, q, made, &bytes)) {
+            Ok(patch) => record["patch"] = patch,
+            Err(reason) => {
+                record["patch_reason"] = json!(reason);
+                record["attempts"][earlier.len()]["patch_reason"] = json!(reason);
+            }
+        }
+    }
     mirror(&mut record, seen.worked);
     let saved = persist(&q.out, &record);
     (record, seen.worked, saved && kept && !write_failed)
@@ -4422,11 +4538,11 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
         let files = (output, errs);
         // The placement of a look (R58): once per call, after the claim of `out` and before the
         // start of the run object and the first launch.
-        let (placed, reason, host_reading) = match q.host {
-            false => (None, None, None),
+        let (placed, reason, host_reading, host_bound) = match q.host {
+            false => (None, None, None, None),
             true => match pc::place(s, &q) {
-                (pc::Place::Pc(placed), read) => (Some(placed), None, read),
-                (pc::Place::Here(reason), read) => (None, Some(reason), read),
+                (pc::Place::Pc(placed), read, counted) => (Some(placed), None, read, counted),
+                (pc::Place::Here(reason), read, counted) => (None, Some(reason), read, counted),
             },
         };
         if q.target.is_some() {
@@ -4459,6 +4575,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 reason: None,
                 agy_resume: None,
                 reading: host_reading,
+                host_bound,
             };
             began = s.now();
             let (record, _, saved) =
@@ -4466,9 +4583,14 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
             clean &= saved;
             last = record;
             let (lead, left) = asked(&q, &last, s.now().duration_since(began));
-            if let (true, Some(lead), Some(session)) =
-                (saved && !left.is_zero(), lead, last["session"].as_str())
-            {
+            // An author's tree on the PC is placed anew by each launch, so it is never asked
+            // there: its launch either gives its patch or is followed by the way back (R84).
+            let author = pc::author(&q.role);
+            if let (true, Some(lead), Some(session)) = (
+                saved && !left.is_zero() && !author,
+                lead,
+                last["session"].as_str(),
+            ) {
                 let earlier = last["attempts"].as_array().cloned().unwrap_or_default();
                 let launch = Launch {
                     earlier: &earlier,
@@ -4483,6 +4605,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     reason: None,
                     agy_resume: None,
                     reading: host_reading,
+                    host_bound,
                 };
                 let (mut record, _, saved) =
                     attempt(s, &q, &p.account, &files, &launch, &object, &mut renewed);
@@ -4491,7 +4614,20 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 last = record;
                 ask_spent = true;
             }
-            lost = clean && last["state"] != "ok";
+            lost = clean && (last["state"] != "ok" || !last["patch_reason"].is_null());
+            // An author's launch on the PC that ended other than `ok` gives no patch (R84).
+            if lost && author && last["patch_reason"].is_null() {
+                last["patch_reason"] = json!("launch");
+                if let Some(entry) = last["attempts"].as_array_mut().and_then(|a| a.last_mut()) {
+                    entry["patch_reason"] = json!("launch");
+                }
+                clean &= persist(&q.out, &last);
+            }
+            // What the launch on the PC wrote stays readable beside the record, kept before the
+            // launch here empties the stream and the error file (R83).
+            if lost {
+                keep_pc_evidence(&q.out, &files, &mut last);
+            }
         }
         if placed.is_none() || lost {
             // A launch here: the first of the call, or the one launch that follows a launch on
@@ -4525,6 +4661,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     reason,
                     agy_resume: None,
                     reading: host_reading,
+                    host_bound,
                 };
                 began = s.now();
                 let (record, worked, saved) =
@@ -4566,6 +4703,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     reason,
                     agy_resume: Some((&target.home, &target.prompt)),
                     reading: host_reading,
+                    host_bound,
                 };
                 let (mut record, _, saved) = attempt(
                     s,
@@ -4605,6 +4743,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     reason,
                     agy_resume: None,
                     reading: host_reading,
+                    host_bound,
                 };
                 let (mut record, _, saved) =
                     attempt(s, &q, account, &files, &launch, &object, &mut renewed);

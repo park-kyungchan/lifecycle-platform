@@ -9,7 +9,7 @@
         reason = "unit pc-stage is the caller of these items; until it lands only the tests call them"
     )
 )]
-use super::{LOG_DEFAULT, RANGES, names};
+use super::{LOG_DEFAULT, RANGES, Runtime, names_for};
 use crate::host::System;
 use serde_json::{Map, Value};
 use std::{io::Write, path::Path};
@@ -19,15 +19,16 @@ use std::{io::Write, path::Path};
 pub(crate) const PROGRAM: &str = include_str!("../../check/egress.py");
 
 /// The words of the program's `outside` form (R1, R6): the socket it binds, the nonce of its lines,
-/// the role, and the role's names and the refused ranges as `names` and `RANGES` of this host's
-/// proxy hold them, each joined by commas; no name or range is written a second time.
-pub(crate) fn outside(role: &str, socket: &Path, nonce: &str) -> Vec<String> {
+/// the role, and the names of the runtime's stage in that role and the refused ranges as `names_for`
+/// and `RANGES` of this host's proxy hold them, each joined by commas; no name or range is written a
+/// second time.
+pub(crate) fn outside(runtime: Runtime, role: &str, socket: &Path, nonce: &str) -> Vec<String> {
     vec![
         "outside".to_owned(),
         socket.to_string_lossy().into_owned(),
         nonce.to_owned(),
         role.to_owned(),
-        names(role).join(","),
+        names_for(runtime, role).join(","),
         RANGES.join(","),
     ]
 }
@@ -127,7 +128,8 @@ pub(crate) fn take(
 
 #[cfg(test)]
 mod tests {
-    use super::{LOG_DEFAULT, PROGRAM, RANGES, log_path, names, outside, take};
+    use super::super::names;
+    use super::{LOG_DEFAULT, PROGRAM, RANGES, Runtime, log_path, names_for, outside, take};
     use crate::host::{Answer, System, error};
     use serde_json::{Value, json};
     use std::{
@@ -246,7 +248,7 @@ mod tests {
         fn at(dir: Dir, socket: PathBuf, role: &str, ranges: &str, seam: &Value) -> Self {
             let file = dir.join("resolve.json");
             fs::write(&file, seam.to_string()).unwrap();
-            let mut words = outside(role, &socket, "ab");
+            let mut words = outside(Runtime::Claude, role, &socket, "ab");
             words[5] = ranges.to_owned();
             let words: Vec<&str> = words.iter().map(String::as_str).collect();
             let mut child = python(&words)
@@ -737,7 +739,7 @@ mod tests {
                 & 0o777,
             0o600
         );
-        let words = outside("reviewer", &p.socket, "ab");
+        let words = outside(Runtime::Claude, "reviewer", &p.socket, "ab");
         let words: Vec<&str> = words.iter().map(String::as_str).collect();
         let out = finish(python(&words));
         assert_eq!(out.status.code(), Some(2));
@@ -749,7 +751,7 @@ mod tests {
         // A plain file in the way refuses too.
         let dir = Dir::new();
         fs::write(dir.join("s"), b"x").unwrap();
-        let words = outside("reviewer", &dir.join("s"), "ab");
+        let words = outside(Runtime::Claude, "reviewer", &dir.join("s"), "ab");
         let words: Vec<&str> = words.iter().map(String::as_str).collect();
         assert_eq!(finish(python(&words)).status.code(), Some(2));
         assert_eq!(fs::read(dir.join("s")).unwrap(), b"x");
@@ -957,20 +959,20 @@ mod tests {
     #[test]
     fn the_words_of_outside_are_built_from_the_constants_of_this_hosts_proxy() {
         for role in ["implementer", "fixer", "reviewer", "verifier", "writer"] {
-            let words = outside(role, Path::new("/tmp/x/s"), "ab-12");
+            let words = outside(Runtime::Claude, role, Path::new("/tmp/x/s"), "ab-12");
             let (listed, ranges) = (names(role).join(","), RANGES.join(","));
             let expected: Vec<&str> = vec!["outside", "/tmp/x/s", "ab-12", role, &listed, &ranges];
             assert_eq!(words, expected, "{role}");
             assert_eq!(words[5].split(',').count(), 13);
         }
         assert_eq!(
-            outside("verifier", Path::new("/s"), "a")[4]
+            outside(Runtime::Claude, "verifier", Path::new("/s"), "a")[4]
                 .split(',')
                 .count(),
             5
         );
         assert_eq!(
-            outside("writer", Path::new("/s"), "a")[4],
+            outside(Runtime::Claude, "writer", Path::new("/s"), "a")[4],
             "api.anthropic.com"
         );
         // No range is written in the program, and no name but the one its self-check sends (R5).
@@ -981,6 +983,28 @@ mod tests {
             let held = usize::from(*name == "api.anthropic.com");
             assert_eq!(PROGRAM.matches(name).count(), held, "{name}");
         }
+    }
+
+    // spec: specs/ap/pc-egress.md#R6
+    #[test]
+    fn the_words_of_outside_for_agy_and_codex_hold_their_runtimes_model_hosts() {
+        for role in ["reviewer", "writer", "verifier"] {
+            for runtime in [Runtime::Agy, Runtime::Codex] {
+                let words = outside(runtime, role, Path::new("/s"), "a");
+                assert_eq!(words[4], names_for(runtime, role).join(","), "{role}");
+                assert!(!words[4].split(',').any(|n| n == "api.anthropic.com"));
+                assert_eq!(words[3], role);
+            }
+        }
+        let agy = outside(Runtime::Agy, "reviewer", Path::new("/s"), "a");
+        assert!(
+            agy[4]
+                .split(',')
+                .any(|n| n == "daily-cloudcode-pa.googleapis.com")
+        );
+        let codex = outside(Runtime::Codex, "reviewer", Path::new("/s"), "a");
+        assert!(codex[4].split(',').any(|n| n == "api.openai.com"));
+        assert_ne!(agy[4], codex[4]);
     }
 
     struct Env(Vec<(String, String)>);
@@ -1138,7 +1162,7 @@ mod tests {
         assert_eq!(p.record()["reason"], "unresolved");
         // A seam file that cannot be read resolves nothing.
         let dir = Dir::new();
-        let mut words = outside("reviewer", &dir.join("s"), "ab");
+        let mut words = outside(Runtime::Claude, "reviewer", &dir.join("s"), "ab");
         words[5] = String::new();
         let words: Vec<&str> = words.iter().map(String::as_str).collect();
         let mut child = python(&words)

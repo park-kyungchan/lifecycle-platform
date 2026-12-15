@@ -990,7 +990,10 @@ fn schema_check_refuses_bad_source_options_globs_and_transforms() {
     );
     // The new options are described.
     install(&t, &base);
-    let (_, ans) = run(&["--store", &t.store(), "describe"], b"{}");
+    let (_, ans) = run(
+        &["--store", &t.store(), "describe"],
+        br#"{"domain":"work"}"#,
+    );
     assert_eq!(ans["result"]["sources"][0]["options"]["head_lines"], 40);
     assert_eq!(
         ans["result"]["object_types"][1]["properties"][0]["transform"],
@@ -1804,7 +1807,10 @@ fn schema_check_refuses_templates_glob_arrays_and_new_transforms() {
         .remove("from");
     assert!(check(&good).is_empty(), "{:?}", check(&good));
     install(&t, &good);
-    let (_, ans) = run(&["--store", &t.store(), "describe"], b"{}");
+    let (_, ans) = run(
+        &["--store", &t.store(), "describe"],
+        br#"{"domain":"work"}"#,
+    );
     let task = ans["result"]["object_types"]
         .as_array()
         .unwrap()

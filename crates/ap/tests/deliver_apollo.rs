@@ -184,6 +184,7 @@ fn multi_product_plans_and_optional_google_cloud_hook() {
             "ap policy check".to_owned(),
             "ont describe".to_owned(),
             "ap status --brief".to_owned(),
+            "scripts/ap-pg probe".to_owned(),
         ]
     );
     assert!(lp.google_cloud_hook.is_none());
@@ -281,4 +282,28 @@ fn health_gate_and_auto_recall_trigger_rollback_and_auto_suppress() {
     let (err_val, err_exit) = plan_request(b"not-json");
     assert_eq!(err_exit, 2);
     assert_eq!(err_val["code"], "invalid_input");
+}
+
+#[test]
+fn the_health_gate_probes_the_hosts_postgresql_and_recalls_when_it_fails() {
+    let commands = HealthGate::default_commands_for("lifecycle-platform");
+    assert!(commands.contains(&"scripts/ap-pg probe".to_owned()));
+    let probes: Vec<ProbeResult> = commands
+        .iter()
+        .map(|c| ProbeResult {
+            command: c.clone(),
+            exit_code: i32::from(c == "scripts/ap-pg probe"),
+            summary: if c == "scripts/ap-pg probe" {
+                r#"{"ok":false,"version":"17.12","vector":"1.0.0","listen":["0.0.0.0:5432"]}"#
+                    .to_owned()
+            } else {
+                "ok".to_owned()
+            },
+        })
+        .collect();
+    let decision = HealthGate::evaluate("lifecycle-platform", &probes);
+    assert!(decision.recalled);
+    assert_eq!(decision.action, PlanAction::Rollback);
+    assert_eq!(decision.failed_probes.len(), 1);
+    assert!(decision.failed_probes[0].contains("scripts/ap-pg probe"));
 }

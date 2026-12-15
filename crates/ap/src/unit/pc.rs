@@ -1,4 +1,5 @@
-//! Whether a fresh stage asks for the PC (`specs/ap/run.md` R78, `specs/ap/unit-run.md` R45, `specs/ap/unit-review.md` R36).
+//! Whether a fresh stage asks for the PC (`specs/ap/run.md` R78, R84, `specs/ap/unit-run.md` R45, R59,
+//! `specs/ap/unit-review.md` R36).
 use crate::host::System;
 use crate::run::Runtime;
 use serde_json::Value;
@@ -12,6 +13,20 @@ use serde_json::Value;
 /// rather than a refusal. Reachability, load and memory stay with `ap run`'s placement
 /// (`specs/ap/run.md` R58), which may keep the stage here with its reason.
 pub fn free(s: &impl System, req: &Value, files: &[String]) -> bool {
+    asks(s, req, files, crate::run::pc::admitted)
+}
+/// Whether a fresh implementer or fixer round of `ap unit run` asks for the PC (`specs/ap/unit-run.md`
+/// R59): as `free`, with `crate::run::pc::author_admitted`, `ap run`'s admission of an author whose
+/// work comes back as one patch (`specs/ap/run.md` R84), in place of a look's.
+pub fn author(s: &impl System, req: &Value, files: &[String]) -> bool {
+    asks(s, req, files, crate::run::pc::author_admitted)
+}
+fn asks(
+    s: &impl System,
+    req: &Value,
+    files: &[String],
+    admitted: fn(Runtime, &str, bool) -> bool,
+) -> bool {
     if !req["resume"].is_null() {
         return false;
     }
@@ -27,7 +42,5 @@ pub fn free(s: &impl System, req: &Value, files: &[String]) -> bool {
         req["mcp_config"].is_null() && req["expect"]["file"].is_null() && files.iter().all(small);
     let runtime = Runtime::of(req.get("runtime").filter(|v| !v.is_null()));
     pc.stages.is_some()
-        && runtime.is_some_and(|r| {
-            crate::run::pc::admitted(r, req["role"].as_str().unwrap_or_default(), plain)
-        })
+        && runtime.is_some_and(|r| admitted(r, req["role"].as_str().unwrap_or_default(), plain))
 }

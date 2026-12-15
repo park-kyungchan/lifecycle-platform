@@ -41,7 +41,7 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
 #[test]
 fn grants_hold_the_roles_of_the_table() {
     let s = schema();
-    assert_eq!(s["version"], 39);
+    assert_eq!(s["version"], 41);
     let grants = s["grants"].as_array().unwrap();
     assert_eq!(grants.len(), 12);
     // The grant without a role: the reads and derivations of all kept OTs, no actions, and every work function.
@@ -342,7 +342,16 @@ fn every_service_names_its_role() {
             .lines()
             .filter(|l| l.starts_with("Environment=ONT_ROLE="))
             .collect();
-        if matches!(service, "ont-backup" | "ont-serve" | "ap-disk-series") {
+        if matches!(
+            service,
+            "ont-backup"
+                | "ont-serve"
+                | "ap-disk-series"
+                | "ap-load-series"
+                | "ap-pg"
+                | "ap-pg-dump"
+                | "ap-store-archive"
+        ) {
             assert!(lines.is_empty(), "{service}");
             continue;
         }

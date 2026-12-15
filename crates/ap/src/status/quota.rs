@@ -434,6 +434,7 @@ pub(crate) struct RouteCandidate {
 pub(crate) struct QuotaRouting {
     pub min_remaining_percent: f64,
     pub tiers: BTreeMap<String, Vec<RouteCandidate>>,
+    pub capacity: BTreeMap<String, f64>,
 }
 
 /// The route chosen by the zero-token quota-aware selector.
@@ -524,7 +525,7 @@ pub(crate) fn config(policy: &Value) -> Result<Option<QuotaRouting>, Failure> {
     let o = qr
         .as_object()
         .ok_or_else(|| policy_invalid("quota_routing", "is not an object"))?;
-    let known = ["min_remaining_percent", "tiers"];
+    let known = ["min_remaining_percent", "tiers", "capacity"];
     if let Some(k) = o.keys().find(|k| !known.contains(&k.as_str())) {
         return Err(policy_invalid(
             "quota_routing",
@@ -580,9 +581,42 @@ pub(crate) fn config(policy: &Value) -> Result<Option<QuotaRouting>, Failure> {
         }
         tiers.insert(tier_name.clone(), entries);
     }
+    let mut capacity = BTreeMap::new();
+    if let Some(cap_val) = o.get("capacity") {
+        let cap_obj = cap_val
+            .as_object()
+            .ok_or_else(|| policy_invalid("quota_routing.capacity", "is not an object"))?;
+        let listed: std::collections::BTreeSet<&str> = policy["accounts"]
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.values())
+            .filter_map(Value::as_array)
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        for (k, v) in cap_obj {
+            if !listed.contains(k.as_str()) {
+                return Err(policy_invalid(
+                    "quota_routing.capacity",
+                    &format!("lists unknown account {k}"),
+                ));
+            }
+            let c = v
+                .as_f64()
+                .filter(|n| n.is_finite() && *n > 0.0 && *n <= 100.0)
+                .ok_or_else(|| {
+                    policy_invalid(
+                        "quota_routing.capacity",
+                        &format!("has invalid capacity for {k}"),
+                    )
+                })?;
+            capacity.insert(k.clone(), c);
+        }
+    }
     Ok(Some(QuotaRouting {
         min_remaining_percent,
         tiers,
+        capacity,
     }))
 }
 
@@ -843,6 +877,37 @@ fn effort_rank(effort: &str) -> u8 {
     }
 }
 
+fn account_capacity(cfg: &QuotaRouting, account: &str) -> f64 {
+    cfg.capacity.get(account).copied().unwrap_or(1.0)
+}
+
+fn order_route_accounts(
+    cfg: &QuotaRouting,
+    snapshot: &Value,
+    runtime: &str,
+    model: &str,
+    accounts: &[String],
+) -> Vec<String> {
+    let mut ok = Vec::new();
+    let mut unmeasured = Vec::new();
+    let mut short = Vec::new();
+    for account in accounts {
+        match route_remaining(snapshot, runtime, model, account) {
+            Some(remaining) if remaining >= cfg.min_remaining_percent => {
+                ok.push((account.clone(), remaining * account_capacity(cfg, account)));
+            }
+            None => unmeasured.push(account.clone()),
+            Some(_) => short.push(account.clone()),
+        }
+    }
+    ok.sort_by(|a, b| b.1.total_cmp(&a.1));
+    ok.into_iter()
+        .map(|(account, _)| account)
+        .chain(unmeasured)
+        .chain(short)
+        .collect()
+}
+
 /// Keep the requested route while it has quota; only when it is short, pick the eligible candidate and
 /// account with the most quota (`specs/ap/policy.md` R22). Short: the route is barred or not allowed, or
 /// every one of its accounts is measured below `min_remaining_percent`. An account with no measurement is
@@ -886,12 +951,12 @@ fn select_route(
                 .iter()
                 .all(|(_, r)| r.is_some_and(|r| r < cfg.min_remaining_percent));
         if !short {
-            // Enough quota: the requested route, its measured accounts with enough first (most first).
+            // Enough quota: the requested route, its measured accounts with enough first (most capacity first).
             let mut ok: Vec<(String, f64)> = measured
                 .iter()
                 .filter_map(|(a, r)| {
                     r.filter(|r| *r >= cfg.min_remaining_percent)
-                        .map(|r| (a.clone(), r))
+                        .map(|r| (a.clone(), r * account_capacity(cfg, a)))
                 })
                 .collect();
             ok.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -926,13 +991,30 @@ fn select_route(
             if remaining < cfg.min_remaining_percent {
                 continue;
             }
-            if best.as_ref().is_none_or(|(score, ..)| remaining > *score) {
-                best = Some((remaining, candidate, account.clone(), paths.clone()));
+            let score = remaining * account_capacity(cfg, account);
+            if best
+                .as_ref()
+                .is_none_or(|(best_score, ..)| score > *best_score)
+            {
+                best = Some((score, candidate, account.clone(), paths.clone()));
             }
         }
     }
     let Some((_, candidate, best_account, all_paths)) = best else {
-        return requested.clone();
+        return if matches!(requested.runtime.as_str(), "agy" | "codex") {
+            SelectedRoute {
+                accounts: order_route_accounts(
+                    cfg,
+                    snapshot,
+                    &requested.runtime,
+                    &requested.model,
+                    &requested.accounts,
+                ),
+                ..requested.clone()
+            }
+        } else {
+            requested.clone()
+        };
     };
     let requested_effort = requested.effort.as_str();
     let effort = match candidate.runtime.as_str() {
@@ -1473,6 +1555,172 @@ mod tests {
         assert!(err.detail.as_str().unwrap().starts_with("quota_routing"));
     }
 
+    // spec: specs/ap/policy.md#R22
+    #[test]
+    fn quota_routing_capacity_rejects_bad_shapes_and_unknown_accounts() {
+        let valid = sample_quota_policy();
+        let bad_cases = [
+            json!([]),
+            json!(5),
+            json!("five"),
+            json!({"/unknown": 1}),
+            json!({"/agy-a/": 5}),
+            json!({"/agy-a": 0}),
+            json!({"/agy-a": -1}),
+            json!({"/agy-a": 100.1}),
+            json!({"/agy-a": "5"}),
+            json!({"/agy-a": true}),
+        ];
+        for bad in bad_cases {
+            let mut p = valid.clone();
+            p["quota_routing"]["capacity"] = bad.clone();
+            let err = config(&p).unwrap_err();
+            assert_eq!(
+                (err.code, err.field.as_str()),
+                ("policy_invalid", "policy"),
+                "for {bad}"
+            );
+            assert!(
+                err.detail
+                    .as_str()
+                    .unwrap()
+                    .starts_with("quota_routing.capacity"),
+                "unexpected detail '{}' for {bad}",
+                err.detail
+            );
+        }
+    }
+
+    // spec: specs/ap/policy.md#R22
+    #[test]
+    fn select_route_ranks_by_remaining_percent_times_capacity() {
+        let mut policy = sample_quota_policy();
+        policy["models"]["allowed"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("claude-opus-5-5-high"));
+        policy["quota_routing"]["tiers"]["large"] = json!([
+            {"runtime": "agy", "model": "claude-opus-5-5-high", "effort": "high"},
+            {"runtime": "agy", "model": "gemini-4-neon-high", "effort": "high"},
+            {"runtime": "codex", "model": "gpt-6.2-sol", "effort": "high"}
+        ]);
+
+        // Without capacity, b (66.2%) comes before a (41.4%).
+        let cfg_no_cap = config(&policy).unwrap().unwrap();
+        let snap_0730 = json!({"accounts": [
+            {"runtime": "agy", "account": "/agy-a", "windows": [
+                {"pool": "Claude and GPT models", "window": "5h", "remaining_percent": 41.4, "disabled": false},
+                {"pool": "Gemini Models", "window": "5h", "remaining_percent": 0.0, "disabled": false}
+            ]},
+            {"runtime": "agy", "account": "/agy-b", "windows": [
+                {"pool": "Claude and GPT models", "window": "5h", "remaining_percent": 66.2, "disabled": false},
+                {"pool": "Gemini Models", "window": "5h", "remaining_percent": 92.7, "disabled": false}
+            ]},
+            {"runtime": "codex", "account": "/codex-a", "windows": [
+                {"pool": "codex", "window": "primary", "remaining_percent": 33.0}
+            ]},
+            {"runtime": "claude", "account": "/claude-a", "windows": [
+                {"window": "five_hour", "remaining_percent": 0.0}
+            ]}
+        ]});
+        let kept_agy_claude = SelectedRoute {
+            runtime: "agy".into(),
+            model: "claude-opus-5-5-high".into(),
+            effort: "high".into(),
+            accounts: vec!["/agy-a".into(), "/agy-b".into()],
+        };
+        let r_no_cap = select_route(
+            &policy,
+            &cfg_no_cap,
+            &snap_0730,
+            "implementer",
+            &kept_agy_claude,
+            None,
+            |_| false,
+        );
+        assert_eq!(r_no_cap.accounts, vec!["/agy-b", "/agy-a"]);
+
+        // With capacity: a=5, b=1, codex-a=0.8.
+        policy["quota_routing"]["capacity"] = json!({
+            "/agy-a": 5,
+            "/agy-b": 1,
+            "/codex-a": 0.8
+        });
+        let cfg = config(&policy).unwrap().unwrap();
+
+        // 1. Kept agy claude- lists a (41.4*5 = 207) before b (66.2*1 = 66.2).
+        let r_kept = select_route(
+            &policy,
+            &cfg,
+            &snap_0730,
+            "implementer",
+            &kept_agy_claude,
+            None,
+            |_| false,
+        );
+        assert_eq!(r_kept.accounts, vec!["/agy-a", "/agy-b"]);
+
+        // 2. Short static route (opus barred) with only gemini (b 92.7*1) vs codex (33*0.8) picks agy b Gemini.
+        let short_opus = SelectedRoute {
+            runtime: "claude".into(),
+            model: "opus".into(),
+            effort: "high".into(),
+            accounts: vec!["/claude-a".into()],
+        };
+        let r_gemini_over_codex = select_route(
+            &policy,
+            &cfg,
+            &snap_0730,
+            "implementer",
+            &short_opus,
+            None,
+            |c| c.model == "claude-opus-5-5-high",
+        );
+        assert_eq!(r_gemini_over_codex.runtime, "agy");
+        assert_eq!(r_gemini_over_codex.model, "gemini-4-neon-high");
+        assert_eq!(r_gemini_over_codex.accounts, vec!["/agy-b"]);
+
+        // 3. Look 1 fallback: short static route with both agy claude- on a (41.4*5) and agy gemini on b (92.7*1)
+        // picks a, while raw percent would pick b.
+        let r_look1 = select_route(
+            &policy,
+            &cfg,
+            &snap_0730,
+            "implementer",
+            &short_opus,
+            None,
+            |_| false,
+        );
+        assert_eq!(r_look1.runtime, "agy");
+        assert_eq!(r_look1.model, "claude-opus-5-5-high");
+        assert_eq!(r_look1.accounts, vec!["/agy-a"]);
+
+        // 4. Under-floor account is skipped whatever its capacity.
+        let snap_under_floor = json!({"accounts": [
+            {"runtime": "agy", "account": "/agy-a", "windows": [
+                {"pool": "Claude and GPT models", "window": "5h", "remaining_percent": 5.0, "disabled": false},
+                {"pool": "Gemini Models", "window": "5h", "remaining_percent": 0.0, "disabled": false}
+            ]},
+            {"runtime": "agy", "account": "/agy-b", "windows": [
+                {"pool": "Claude and GPT models", "window": "5h", "remaining_percent": 20.0, "disabled": false},
+                {"pool": "Gemini Models", "window": "5h", "remaining_percent": 0.0, "disabled": false}
+            ]},
+            {"runtime": "claude", "account": "/claude-a", "windows": [
+                {"window": "five_hour", "remaining_percent": 0.0}
+            ]}
+        ]});
+        let r_floor = select_route(
+            &policy,
+            &cfg,
+            &snap_under_floor,
+            "implementer",
+            &short_opus,
+            None,
+            |c| c.runtime != "agy",
+        );
+        assert_eq!(r_floor.accounts, vec!["/agy-b"]);
+    }
+
     // spec: specs/ap/policy.md#R5
     // spec: specs/ap/policy.md#R22
     #[test]
@@ -1640,7 +1888,7 @@ mod tests {
         .unwrap();
         let snapshot = |agy: f64| {
             short_snapshot(&[
-                ("agy", "/root/.agy-accounts/c", agy_window(json!(agy))),
+                ("agy", "/root/.agy-accounts/a", agy_window(json!(agy))),
                 (
                     "claude",
                     "/root/.claude",
@@ -1661,7 +1909,7 @@ mod tests {
             runtime: "agy".into(),
             model: "gemini-4-neon-high".into(),
             effort: "high".into(),
-            accounts: vec!["/root/.agy-accounts/c".into()],
+            accounts: vec!["/root/.agy-accounts/a".into()],
         };
         let avoid = ["claude".to_owned()];
         let look = |snapshot: &Value| {
@@ -2325,7 +2573,7 @@ mod tests {
         let cfg = config(&policy).unwrap().unwrap();
         let pool = |name: &str, pct: f64| json!({"pool": name, "window": "5h", "remaining_percent": pct, "disabled": false});
         let snapshot = json!({"accounts": [
-            {"runtime": "agy", "account": "/root/.agy-accounts/c", "windows": [pool("Gemini Models", 3.0), pool("Claude and GPT models", 93.0)]},
+            {"runtime": "agy", "account": "/root/.agy-accounts/a", "windows": [pool("Gemini Models", 3.0), pool("Claude and GPT models", 93.0)]},
             {"runtime": "claude", "account": "/root/.claude", "windows": [{"window": "five_hour", "remaining_percent": 41.0}]},
             {"runtime": "codex", "account": "/root/.codex-template", "windows": [{"pool": "codex", "window": "primary", "remaining_percent": 0.0}]}
         ]});
@@ -2333,7 +2581,7 @@ mod tests {
             runtime: "agy".into(),
             model: "gemini-4-hydrogen-low".into(),
             effort: "low".into(),
-            accounts: vec!["/root/.agy-accounts/c".into()],
+            accounts: vec!["/root/.agy-accounts/a".into()],
         };
         let r = select_route(
             &policy,
@@ -2359,7 +2607,7 @@ mod tests {
         .unwrap();
         let cfg = config(&policy).unwrap().unwrap();
         let snapshot = json!({"accounts": [
-            {"runtime": "agy", "account": "/root/.agy-accounts/c", "windows": [{"pool": "Gemini Models", "window": "5h", "remaining_percent": 12.0, "disabled": false}]},
+            {"runtime": "agy", "account": "/root/.agy-accounts/a", "windows": [{"pool": "Gemini Models", "window": "5h", "remaining_percent": 12.0, "disabled": false}]},
             {"runtime": "claude", "account": "/root/.claude", "windows": [{"window": "five_hour", "remaining_percent": 60.0}]},
             {"runtime": "codex", "account": "/root/.codex-template", "windows": [{"pool": "codex", "window": "primary", "remaining_percent": 0.0}]}
         ]});
@@ -2367,7 +2615,7 @@ mod tests {
             runtime: "agy".into(),
             model: model.into(),
             effort: "high".into(),
-            accounts: vec!["/root/.agy-accounts/c".into()],
+            accounts: vec!["/root/.agy-accounts/a".into()],
         };
         for role in ["implementer", "writer"] {
             let r = select_route(
@@ -2718,5 +2966,145 @@ mod tests {
             account_remaining(&snapshot, "codex", "/codex-a"),
             Some(90.0)
         );
+    }
+
+    // spec: specs/ap/policy.md#R22
+    #[test]
+    fn select_route_orders_accounts_of_a_static_fallback_route() {
+        let mut policy = sample_quota_policy();
+        policy["quota_routing"]["min_remaining_percent"] = json!(15);
+        let cfg = config(&policy).unwrap().unwrap();
+        let snapshot = json!({"accounts": [
+            {"runtime": "agy", "account": "/agy-a", "windows": [
+                {"pool": "Gemini Models", "window": "weekly", "remaining_percent": 0.0, "disabled": false}
+            ]},
+            {"runtime": "agy", "account": "/agy-b", "windows": [
+                {"pool": "Gemini Models", "window": "weekly", "remaining_percent": 66.0, "disabled": false}
+            ]},
+            {"runtime": "codex", "account": "/codex-a", "windows": [
+                {"pool": "codex", "window": "primary", "remaining_percent": 14.0}
+            ]}
+        ]});
+        let requested = SelectedRoute {
+            runtime: "agy".into(),
+            model: "gemini-4-neon-high".into(),
+            effort: "high".into(),
+            accounts: vec!["/agy-a".into(), "/agy-b".into()],
+        };
+        let selected = select_route(
+            &policy,
+            &cfg,
+            &snapshot,
+            "reviewer",
+            &requested,
+            None,
+            |c| c.runtime == "agy",
+        );
+        assert_eq!(
+            selected,
+            SelectedRoute {
+                accounts: vec!["/agy-b".into(), "/agy-a".into()],
+                ..requested.clone()
+            }
+        );
+
+        let empty = json!({"accounts": []});
+        let unmeasured_req = SelectedRoute {
+            accounts: vec!["/agy-b".into(), "/agy-a".into()],
+            ..requested
+        };
+        assert_eq!(
+            select_route(
+                &policy,
+                &cfg,
+                &empty,
+                "reviewer",
+                &unmeasured_req,
+                None,
+                |c| c.runtime == "agy",
+            ),
+            unmeasured_req
+        );
+    }
+
+    // spec: specs/ap/policy.md#R22
+    #[test]
+    fn order_route_accounts_keeps_duplicates_and_applies_only_to_agy_and_codex_fallback() {
+        let mut policy = sample_quota_policy();
+        policy["quota_routing"]["min_remaining_percent"] = json!(15);
+        policy["quota_routing"]["capacity"] = json!({"/agy-a": 1, "/agy-b": 2});
+        let cfg = config(&policy).unwrap().unwrap();
+        let snapshot = json!({"accounts": [
+            {"runtime": "agy", "account": "/agy-a", "windows": [
+                {"pool": "Gemini Models", "window": "weekly", "remaining_percent": 10.0, "disabled": false}
+            ]},
+            {"runtime": "agy", "account": "/agy-b", "windows": [
+                {"pool": "Gemini Models", "window": "weekly", "remaining_percent": 20.0, "disabled": false}
+            ]},
+            {"runtime": "codex", "account": "/codex-a", "windows": [
+                {"pool": "codex", "window": "primary", "remaining_percent": 5.0}
+            ]},
+            {"runtime": "codex", "account": "/codex-b", "windows": [
+                {"pool": "codex", "window": "primary", "remaining_percent": 25.0}
+            ]},
+            {"runtime": "claude", "account": "/claude-a", "windows": [
+                {"window": "five_hour", "remaining_percent": 5.0}
+            ]},
+            {"runtime": "claude", "account": "/claude-b", "windows": [
+                {"window": "five_hour", "remaining_percent": 50.0}
+            ]}
+        ]});
+        let ordered = order_route_accounts(
+            &cfg,
+            &snapshot,
+            "agy",
+            "gemini-4-neon-high",
+            &[
+                "/agy-a".into(),
+                "/agy-u1".into(),
+                "/agy-b".into(),
+                "/agy-a".into(),
+                "/agy-u2".into(),
+                "/agy-b".into(),
+            ],
+        );
+        assert_eq!(
+            ordered,
+            vec!["/agy-b", "/agy-b", "/agy-u1", "/agy-u2", "/agy-a", "/agy-a"]
+        );
+
+        let codex_req = SelectedRoute {
+            runtime: "codex".into(),
+            model: "gpt-6.2-sol".into(),
+            effort: "high".into(),
+            accounts: vec!["/codex-a".into(), "/codex-u".into(), "/codex-b".into()],
+        };
+        let codex_fb = select_route(
+            &policy,
+            &cfg,
+            &snapshot,
+            "reviewer",
+            &codex_req,
+            None,
+            |_| true,
+        );
+        assert_eq!(codex_fb.accounts, vec!["/codex-b", "/codex-u", "/codex-a"]);
+
+        let claude_req = SelectedRoute {
+            runtime: "claude".into(),
+            model: "opus".into(),
+            effort: "high".into(),
+            accounts: vec!["/claude-a".into(), "/claude-b".into()],
+        };
+        let claude_fb = select_route(
+            &policy,
+            &cfg,
+            &snapshot,
+            "reviewer",
+            &claude_req,
+            None,
+            |_| true,
+        );
+        assert_eq!(claude_fb, claude_req);
     }
 }

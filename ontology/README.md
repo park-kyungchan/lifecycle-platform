@@ -976,7 +976,7 @@ names the unit, or names the given intent.
 | --- | --- | --- | --- |
 | `add_unit` | `unit`, `lane`, `class`, `objective`; optional every other page property | a `draft` unit, `rounds` 0, `writers` empty, `added_at` and `amended_at` | lane `objective`: `intent_required`; `intent_not_open_for_units` (the intent is not `confirmed` or `assumed`). Lane `small`: `origin_required`; `origin_not_current`; `small_must_be_plain`; `small_needs_one_repository_and_a_write_set` (no or an empty `repository`, no or an empty `write_set`); `request_has_a_live_unit` (another unit of this origin is not `merged`, `done` or `dropped`). Both: `objective_empty`; `depends_on_itself`; a key used before: `revision_conflict` from the engine |
 | `amend_unit` | `unit`; optional every page property but `lane`, `intent` and `origin` | given members replace their values; `state` `draft`, `amended_at` | `unit_not_amendable` (not `draft`, `ready` or `stopped`); `objective_empty` (given and empty); `small_must_be_plain` (lane `small` and another class given); `depends_on_itself`; a member `lane`, `intent` or `origin`: `invalid_parameter` from the engine |
-| `ready_unit` | `unit`; optional `intent` | `draft` becomes `ready`, `ready_at` | `unit_not_draft`; `write_set_missing` (absent or empty); `acceptance_missing` (absent or empty); `tiers_missing` (no `implementer` or no `verifier`); `dependency_dropped`; `intent_not_open_for_units`; `intent_differs`; `intent_parameter_required`; `plan_not_reviewed` (lane `objective`: no review of kind `plan` of the intent is `closed` with verdict `accept`); `page_not_reviewed` (class `contract` or `effect`: no review of kind `page` of the unit is `closed` with verdict `accept` and STARTED later than `amended_at`) |
+| `ready_unit` | `unit`; optional `intent` | `draft` becomes `ready`, `ready_at` | `unit_not_draft`; `write_set_missing` (absent or empty); `acceptance_missing` (absent or empty); `tiers_missing` (no `implementer` or no `verifier`); `dependency_dropped`; `intent_not_open_for_units`; `intent_differs`; `intent_parameter_required`; `page_digest_differs`; `page_not_reviewed` (version 40: class `contract` or `effect` and no `repository`: no review of kind `page` of the unit is `closed` with verdict `accept` whose `head` is the stored `page_digest`); `deferred`. Version 40 removed `plan_not_reviewed` |
 | `start_unit` | `unit`; optional `intent` | `ready` becomes `running`, `started_at` | `unit_not_ready`; `intent_differs`; `intent_parameter_required`; `intent_not_open_for_units`; `dependency_not_merged` (a unit of `depends_on` is not `merged` or `done`); `held`; `intent_not_confirmed` (class `contract` or `effect` and the intent is not `confirmed`) |
 | `record_head` | `unit`, `head`, `writers`; optional `pull_request`, `rounds`, `delivered_lines` | sets them; `writers` is the whole new list | `unit_not_running` (not `running` or `stopped`) |
 | `stop_unit` | `unit`, `cause`; optional `detail` | `running` becomes `stopped`: `stop_cause`, `stop_detail`, `ended_at` | `unit_not_running`; `cause_empty` |
@@ -2839,3 +2839,88 @@ existing object's values, and `39 40` exits 2 (`unknown_pair`).
 `dispatch` creates a host it does not find with the parameters' declaration and readings, a strictly older
 `observed_at` is refused `older_reading`, and a changed `machine` is refused `declaration_changed`. The last line of
 standard output of the rehearsal is `v39 ont-sql rehearsal: ok`.
+
+## Version 40: ready without looks of a change that will exist as a diff
+Version 39 remains pinned at
+`b832a04446881d1d4dee8ed6731e5126ae9bd964:ontology/work.schema.json`,
+sha256 `338b471eceaf1231968adf2af48724ac5eec0f6fa475920d0382d236267cc10d`.
+Version 40 changes only the submission criteria of `ready_unit`. Why: a unit with a repository is reviewed once, on
+its diff, by the packet review that `accept_unit` asks (`head_not_reviewed`), and a look at its page before the change
+exists repeated that review on a description (the user's acceptance of the schema change, 2026-12-14). Every value type,
+link type, view, source, function, object type, every other action type and every grant reads as on version 39 in
+canonical JSON; only `version` (`40`) and the two criteria below differ.
+
+1. **`plan_not_reviewed` is removed.** No plan review is asked of a unit to be made ready. `plan_digest` and
+   `plan_reviewed` stay stored and `mark_plan_reviewed` still writes them; the design record's review
+   (`design_not_reviewed`, judged by `ap`, `specs/ap/unit.md` R53) is unchanged.
+2. **`page_not_reviewed` is narrowed** to a unit without a repository: its `all` gains `{"none": [{"present":
+   "$unit.repository"}]}` after `exists`. A unit without a repository has no diff and no packet review and ends by
+   `complete_unit`, so its page is the whole change and keeps its look; a unit with a repository is no longer refused
+   for want of one. Its code, message, place and the rest of its condition are as on version 39.
+
+### What the store does not check
+- That a unit with a repository is reviewed: `accept_unit`'s `head_not_reviewed` asks a closed accepting packet review
+  of the head before a merge, as before.
+
+### The migration and the rehearsal
+Migration: none (`ont schema plan` from version 39 is non-breaking: a criterion removed and one narrowed touch no
+head). `ontology/migrate` knows version 40 with an empty step (`HIGHEST = 40`, `40: empty_step`), so delivery migrating
+from 39 to 40 answers ok with zero carried rows, changes no existing object's values, and `40 41` exits 2
+(`unknown_pair`). The old binary with the new schema still refuses a contract unit without a page review by its own
+check (stricter); the new binary with the old schema is refused by the store (stricter): no window of the delivery admits
+more than the end state.
+`ontology/rehearsal.sh` installs `work@40` and holds, against the real engine: a contract unit of an intent with no
+plan review, with a repository and no page review, is made ready; a contract unit without a repository and no page
+review is refused `page_not_reviewed`. The last line of standard output of the rehearsal is `v40 ont-sql rehearsal: ok`.
+
+## Version 41: owed uses of open intents only
+Version 40 remains pinned at
+`13ba44d0a610aed88257e4181b4c1c76432e7de8:ontology/work.schema.json`,
+sha256 `7b3e2e06b2663369e8cd4ead5031d6aac7f80460cb7992a0e26a72b4b3274486`.
+Version 41 changes only the function `sql_units_owing_use`. Why: an owed use of an intent that is met or retired is
+closed by rule, not by a run, so a reader of owed uses asked for the open ones and filtered the rest by hand. Every
+value type, link type, view, source, object type, action type, grant and every other function reads as on version 40
+in canonical JSON; only `version` (`41`) and the function's `sql` and `description` differ.
+
+1. **`sql_units_owing_use` leaves out a unit whose intent is met or retired.** A merged unit with a required `use`
+   and no `used_at` is listed unless an `intent` object whose key is the unit's `intent` reference has the status
+   `met` or `retired` (`NOT EXISTS` over `object_intent`). A unit without an intent, or whose intent is not in the
+   store, stays listed with its `intent_key` as before. Its parameters (none), its returned struct (`unit_key`,
+   `intent_key`, `class`, `use`, `merged_commit`, `ended_at`), its order (`ended_at`, then the unit's key) and its
+   `answer_bytes` are as on version 40.
+2. **Who may call it.** The text now reads the view `object_intent` too; `grants[0]` (no role, scope `{}`) already reads
+   every `work` object type, so every caller that could call it on version 40 still can (engine `specs/ont/fn.md` R40).
+
+### What the store does not check
+- That the uses left out were made: closing them, or recording them, is the Lead's act (`record_use`).
+- `sql_work_brief`'s `units_owing_use` counts per listed intent as before; it lists intents `draft` and `confirmed`.
+
+### The migration and the rehearsal
+Migration: none (`ont schema plan` from version 40 is non-breaking: a function's text changed touches no head).
+`ontology/migrate` knows version 41 with an empty step (`HIGHEST = 41`, `41: empty_step`), so delivery migrating from
+40 to 41 answers ok with zero carried rows, changes no existing object's values, and `41 42` exits 2 (`unknown_pair`).
+`ontology/rehearsal.sh` installs `work@41` and holds, against the real engine: four merged units owing a use, of a
+confirmed intent later closed met, of a confirmed intent later retired, of no intent and of an intent not in the store,
+are listed; after the close and the retirement the first two are no longer listed and the other two are listed as
+before, in the function's order. The last line of standard output of the rehearsal is `v41 ont-sql rehearsal: ok`.
+
+
+
+## Domain corpus
+`ontology/corpus.schema.json` declares the separate `corpus` domain (version 1, in the `work` schema's namespace) for
+public corpus custody and operational decisions (`publication` indexed from `palantir/index/items.jsonl` and
+`anthropic/index/items.jsonl` via the `records` source `publications`, plus Ontology-owned `publication_ruling`,
+`search_release` and `citation`). It declares three SQL functions (`release_gate`, `withdrawn_items` and
+`served_releases`) and six role-scoped actions (`propose_release` and `record_citation` for `corpus_intake`;
+`publish_release`, `rollback_release`, `withdraw_publication` and `restore_publication` for `corpus_steward`), while
+unauthenticated/roleless reads admit all four types and all three functions.
+
+`ci/check-schema-design.py --schema ontology/corpus.schema.json` (run in `./check` `python_steps`) holds the `corpus`
+schema to zero design anti-pattern offenders without a debt list. `ontology/corpus/` holds its `roles.json` (`uid:0`
+holding both roles), `install.sh` (targeting `/var/lib/ontology-platform/ont/corpus` or `$CORPUS_STORE`: `--plan`
+against an empty scratch directory while absent, and `--commit <sha> --accepted-by <request> --plan-sha256 <digest>`
+verifying the plan digest before any write, with `--file` admitted only on a non-default directory), `rehearsal.sh`
+(exercising `roles`, `log`, `gate`, `publish`, `withdraw`, `index` and `install` on a scratch store it removes), and
+`proposal.md` (proposal form v1, parts C to K). Nothing in `ontology/corpus/` is installed by merging or by
+`ap deliver`; the Lead installs it from the merged commit after the user's typed acceptance of `install.sh --plan`'s
+digest.

@@ -391,7 +391,7 @@ pub(crate) fn help(words: &[String]) -> Result<Value, Refusal> {
             });
             if s.command == Describe {
                 usage["notes"] = json!(
-                    "lists views and args for readable object types; --sql-store: about?: string|null; names?: bool|null"
+                    "{} is an index; domain or one scope (object_type, about?, action_type?, function?, view?: string|null) gives whole entries in pages (continuation?: string|null); names?: bool|null"
                 );
             }
             usage

@@ -1,0 +1,65 @@
+#!/usr/bin/env -S python3 -I -B
+"""The design suite's builder: the answer requests of one model for every design brief of evals/ontology-design, each
+sample a request of its own, in the line form of the model's family.
+
+  build --clone <lifecycle-platform> [--rev origin/main] --model <claude-*|gemini-*> --samples <3..9> --out <dir>
+        [--max-tokens <1024..8000>] [--thinking-level <minimal|low|medium|high>]
+
+Reads the index, the briefs, the skill ontology-engineering and the answer prompt from Git's objects at the commit;
+writes <dir>/requests.jsonl and prints one JSON line. A claude-* request carries `--max-tokens` (default 8000); a
+gemini-* request carries `--thinking-level` (default low) instead: its generationConfig is {"maxOutputTokens": 8192,
+"thinkingConfig": {"thinkingLevel": <level>}}, 8192 the cap of scripts/ap-batch-vertex. Calls no model and opens no
+socket; starts no program but git. Every refusal is {"status":"<code>"} with exit 2 and nothing written.
+Contract: evals/batch/design/README.md.
+"""
+import importlib.machinery
+import importlib.util
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def load(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+L = load("batch_lib", os.path.join(HERE, "..", "lib.py"))
+E = load("evals_common", os.path.join(HERE, "..", "evals", "common.py"))
+E.L = L
+D = load("design_common", os.path.join(HERE, "common.py"))
+D.L, D.E = L, E
+
+
+def parse(argv):
+    p = E.Parser(add_help=False, allow_abbrev=False)
+    p.add_argument("--clone", required=True)
+    p.add_argument("--rev", default="origin/main")
+    p.add_argument("--model", required=True)
+    p.add_argument("--samples", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--max-tokens")
+    p.add_argument("--thinking-level")
+    a = p.parse_args(argv)
+    if not a.clone or not a.out or not a.rev or a.rev.startswith("-"):
+        raise L.Refuse("usage")
+    a.samples = E.integer(a.samples, 3, 9)
+    return a
+
+
+def run(argv):
+    a = parse(argv)
+    clone, out = E.paths(a.clone, a.out)
+    a.max_tokens, a.thinking_level = D.limits(a.model, a.max_tokens, a.thinking_level, D.THINKING_LEVEL)
+    repo = D.Repo(clone, a.rev)
+    requests = D.answer_requests(repo, a.model, a.samples, a.max_tokens, a.thinking_level)
+    L.write_files(out, [("requests.jsonl", E.lines_file([r[3] for r in requests]))])
+    return {"status": "ok", "model": a.model, "briefs": len({r[0]["id"] for r in requests}),
+            "requests": len(requests), "commit": repo.commit}, 0
+
+
+if __name__ == "__main__":
+    sys.exit(L.main(run))

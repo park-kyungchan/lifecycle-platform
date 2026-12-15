@@ -1,9 +1,10 @@
 //! A look on the PC (`specs/ap/run.md` R57 to R63): the placement by one ping and one probe, the
 //! launch through `tailscale ssh` of the fixed script `check/stage.sh` with one payload, and the
-//! fetch of the proxy's lines. Everything that reaches the PC is that script, its arguments, the
+//! fetch of the proxy's lines; for an author (R84), the fetch of its one patch and its apply to `cwd`.
+//! Everything that reaches the PC is that script, its arguments, the
 //! probe's and the fetch's texts and the payload; every `tailscale` child gets `PATH`, `HOME`, `USER`
 //! and `LOGNAME` alone.
-use super::{Request, egress::pc as proxy, record_path};
+use super::{Request, Runtime, egress::pc as proxy, record_path};
 use crate::check::{self, Ctx, Pc, Stage, Stages, quote};
 use crate::host::{System, digest, new_session_id};
 use serde_json::{Value, json};
@@ -19,19 +20,32 @@ use std::{
 /// The PC's side of a look, run as `bash -c` (R59, R60).
 const SCRIPT: &str = include_str!("../check/stage.sh");
 /// The probe (R58): the stage account's login environment, then the CPU count, the one-minute load and
-/// `MemAvailable` in kB; whether `PATH` finds `claude`, `bwrap` and a C compiler, the last `yes` only
-/// where the compiler and the file it resolves to are regular files in a directory the look's view
-/// shows (the system's directories and the toolchain of `check.md` R8); what the proxy's `check`
-/// answers (its text is the second argument, sent within the command: nothing is installed); the
-/// Claude configuration directory; the end of the access token, which the third argument (a
-/// `python3 -I` program) reads out of `<directory>/.credentials.json` as one number or `-`. When that
-/// end is a number within now plus the fourth argument (the look's seconds), it first runs the
-/// account's own `claude auth status` (bounded to 30 s, its output and exit discarded), which
-/// refreshes a sign-in near its end, and reads the end again; it prints the last reading. Then the
-/// `HEAD` file of the key's repository, read as text. It runs no Windows program and writes nothing
-/// but what `check` and the account's CLI make.
+/// `MemAvailable` in kB; whether `PATH` finds the stage's CLI (the fifth argument: `claude`, `agy` or
+/// `codex`), `bwrap` and a C compiler, the last `yes` only where the compiler and the file it
+/// resolves to are regular files in a directory the look's view shows (the system's directories and
+/// the toolchain of `check.md` R8); what the proxy's `check` answers (its text is the second
+/// argument, sent within the command: nothing is installed); the CLI's sign-in directory (Claude's
+/// configuration directory, Codex's `CODEX_HOME` or `$HOME/.codex`, `agy`'s
+/// `$HOME/.gemini/antigravity-cli`); the end of the access token, which the third argument (a
+/// `python3 -I` program) reads as one number or `-`: Claude's `<directory>/.credentials.json`, the
+/// `exp` of Codex's `<directory>/auth.json` token, nothing for `agy`. When Claude's end is a number
+/// within now plus the fourth argument (the look's seconds), it first renews the sign-in by one call
+/// of the account's own CLI that renews it (R85: `claude --print --model haiku` of one word, in a
+/// scratch directory under the configuration directory that goes with the session it saved there,
+/// bounded to 30 s, its output and exit discarded), and reads the end again; it prints the last
+/// reading. No other CLI is called. Then
+/// `stages <n>` (R77): the sixth argument, a `python3 -I` program, counts under `timeout 5` the
+/// key locks held in the directory `locks` beside the first argument's `repos`; it takes and
+/// writes nothing that outlasts it. Then the `HEAD` file of the key's repository, read as text. It
+/// runs no Windows program and writes nothing but what `check` makes and what the account's Claude CLI
+/// writes under its configuration directory.
 const PROBE: &str = r#"if [ -r "$HOME/.profile" ]; then . "$HOME/.profile" >/dev/null 2>&1 </dev/null; fi
-cfg=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
+cli=$5
+case $cli in
+  codex) cfg=${CODEX_HOME:-$HOME/.codex}; file=$cfg/auth.json ;;
+  agy) cfg=$HOME/.gemini/antigravity-cli; file= ;;
+  *) cli=claude; cfg=${CLAUDE_CONFIG_DIR:-$HOME/.claude}; file=$cfg/.credentials.json ;;
+esac
 shown() { case $1 in /usr/* | /bin/* | /sbin/* | /lib/* | /lib32/* | /lib64/* | /libx32/* | "${RUSTUP_HOME:-$HOME/.rustup}"/* | "${CARGO_HOME:-$HOME/.cargo}/bin"/*) return 0 ;; esac; return 1; }
 found() {
   local p r
@@ -44,33 +58,99 @@ found() {
   fi
   echo yes
 }
-end() { timeout 10 python3 -I -c "$1" "$cfg/.credentials.json" </dev/null 2>/dev/null | head -n 1; }
+end() { [ -n "$file" ] || { echo -; return; }; timeout 10 python3 -I -c "$1" "$cli" "$file" </dev/null 2>/dev/null | head -n 1; }
 printf '%s %s %s\n' "$(nproc)" "$(cut -d ' ' -f 1 /proc/loadavg)" "$(sed -n 's/^MemAvailable: *\([0-9][0-9]*\) kB$/\1/p' /proc/meminfo 2>/dev/null)"
-printf 'programs %s %s %s\n' "$(found claude)" "$(found bwrap)" "$(found cc)"
+printf 'programs %s %s %s\n' "$(found "$cli")" "$(found bwrap)" "$(found cc)"
 printf 'egress %s\n' "$(timeout 30 python3 -I -c "$2" check </dev/null 2>/dev/null | head -n 1)"
 printf 'config %s\n' "$cfg"
 e=$(end "$3")
 case $4 in '' | *[!0-9]*) ;; *)
   case $e in '' | *[!0-9]*) ;; *)
-    if command -v claude >/dev/null 2>&1 && [ "$e" -le $(( ( $(date +%s) + 10#$4 ) * 1000 )) ] 2>/dev/null; then
-      CLAUDE_CONFIG_DIR="$cfg" timeout 30 claude auth status </dev/null >/dev/null 2>&1
+    if [ "$cli" = claude ] && command -v claude >/dev/null 2>&1 && [ "$e" -le $(( ( $(date +%s) + 10#$4 ) * 1000 )) ] 2>/dev/null; then
+      # The renewal (run.md R85). Not `claude auth status` alone: the installed CLI's `auth status`
+      # leaves a token past its end as it was, while one print call renews it. One word to the
+      # smallest model, in a scratch directory under the configuration directory (removed with the
+      # session the CLI saved for it there), bounded, its output discarded.
+      if d=$(mktemp -d "$cfg/ap-renew.XXXXXXXX" 2>/dev/null); then
+        ( cd -- "$d" && CLAUDE_CONFIG_DIR="$cfg" timeout 30 claude --print --model haiku --strict-mcp-config --disable-slash-commands ok </dev/null >/dev/null 2>&1 )
+        rm -rf -- "$d" "$cfg/projects/$(printf '%s' "$d" | tr -c 'A-Za-z0-9' '-')" 2>/dev/null
+      fi
       e=$(end "$3")
     fi ;;
   esac ;;
 esac
 printf 'expires %s\n' "$e"
+printf 'stages %s\n' "$(timeout 5 python3 -I -c "$6" "$1" </dev/null 2>/dev/null | head -n 1)"
 printf 'head '
 [ -L "$1/HEAD" ] || head -c 80 -- "$1/HEAD" 2>/dev/null
 printf '\n'
 exit 0"#;
-/// The program that reads the access token's end: only the number `claudeAiOauth.expiresAt`, or `-`.
-const EXPIRES: &str = r#"import json, math, sys
+/// The program that reads the access token's end, as one number of milliseconds since the epoch or `-`
+/// and nothing else of the file: for `claude` the number `claudeAiOauth.expiresAt` of its
+/// `.credentials.json`; for `codex` the `exp` (seconds) of the payload of the JWT `tokens.access_token`
+/// of its `auth.json`, times 1000, with no call that renews it.
+const EXPIRES: &str = r#"import base64, json, math, re, sys
+def number(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
 try:
-    v = json.load(open(sys.argv[1]))["claudeAiOauth"]["expiresAt"]
-    ok = isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
-    print(int(v) if ok else "-")
+    if sys.argv[1] == "codex":
+        parts = json.load(open(sys.argv[2]))["tokens"]["access_token"].split(".")
+        if len(parts) != 3 or not all(re.fullmatch(r"[A-Za-z0-9_-]+", p) and len(p) % 4 != 1 for p in parts):
+            raise ValueError
+        def piece(p):
+            return json.loads(base64.b64decode(p.replace("-", "+").replace("_", "/") + "=" * (-len(p) % 4), validate=True))
+        head, body = piece(parts[0]), piece(parts[1])
+        if not isinstance(head, dict) or not isinstance(body, dict):
+            raise ValueError
+        v = body["exp"]
+        print(v * 1000 if isinstance(v, int) and not isinstance(v, bool) else "-")
+    else:
+        v = number(json.load(open(sys.argv[2]))["claudeAiOauth"]["expiresAt"])
+        print(int(v) if v is not None else "-")
 except Exception:
     print("-")
+"#;
+/// The program that counts the stages in flight on the PC (R77): the regular files, not links, directly
+/// in the directory `locks` beside `repos` of its argument (the key's repository), whose name is 16
+/// characters of `0-9a-f` and on which a shared `flock` attempt that does not wait fails. A lock it
+/// gets is released at once; a file it cannot open is counted; a vanished one is not. It prints 0
+/// where `locks` is absent and nothing where `locks` cannot be listed (not a directory, a link,
+/// unreadable), so that the probe is then unreadable (`pc_unreachable`) on purpose.
+const STAGES: &str = r#"import errno, fcntl, os, re, stat, sys
+d = os.path.join(os.path.dirname(os.path.dirname(sys.argv[1])), "locks")
+try:
+    m = os.lstat(d)
+except FileNotFoundError:
+    print(0)
+    sys.exit(0)
+if not stat.S_ISDIR(m.st_mode):
+    sys.exit(1)
+n = 0
+for name in os.listdir(d):
+    if not re.fullmatch(r"[0-9a-f]{16}", name):
+        continue
+    p = os.path.join(d, name)
+    try:
+        if not stat.S_ISREG(os.lstat(p).st_mode):
+            continue
+    except FileNotFoundError:
+        continue
+    try:
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        continue
+    except OSError as e:
+        if e.errno != errno.ELOOP:
+            n += 1
+        continue
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        n += 1
+    finally:
+        os.close(fd)
+print(n)
 "#;
 /// The fetch (R60): waits for the key's lock, which the PC's side holds to its end, and once it holds
 /// it prints the lines file of the launch and removes it; without the lock in time it prints nothing,
@@ -86,15 +166,52 @@ flock -w 25 9 || exit 1
 f=$work/egress/$nonce.lines
 if [ -f "$f" ] && [ ! -L "$f" ]; then cat -- "$f" && rm -f -- "$f" || exit 1; fi
 exit 0"#;
+/// The fetch of an author's patch (R84), after the launch on the PC has ended: waits for the key's
+/// lock, as the fetch of the lines does, and once it holds it prints `patch <bytes>` and the patch
+/// file of the launch, or `too_large <bytes>` without it when it is over the bound (the fourth
+/// argument), or `none` where the PC's side made none; it removes the file. Without the lock in time
+/// it prints nothing, leaves the file and fails.
+const PATCH_FETCH: &str = r#"work=$1 key=$2 nonce=$3 max=$4
+case $key in ????????????????) ;; *) exit 2 ;; esac
+case $key in *[!0-9a-f]*) exit 2 ;; esac
+case $nonce in '' | *[!0-9a-f-]*) exit 2 ;; esac
+case $max in '' | *[!0-9]*) exit 2 ;; esac
+case $work in /*) ;; *) exit 2 ;; esac
+mkdir -p -- "$work/locks" || exit 1
+exec 9>"$work/locks/$key" || exit 1
+flock -w 25 9 || exit 1
+f=$work/egress/$nonce.patch
+if [ -f "$f" ] && [ ! -L "$f" ]; then
+  n=$(wc -c < "$f") || exit 1
+  n=${n//[!0-9]/}
+  if [ "$n" -gt "$max" ]; then
+    printf 'too_large %s\n' "$n"
+  else
+    printf 'patch %s\n' "$n" && cat -- "$f" || exit 1
+  fi
+  rm -f -- "$f"
+else
+  echo none
+fi
+exit 0"#;
+/// The bound of an author's patch (R84): 8 MiB.
+pub(super) const PATCH_MAX: u64 = 8 << 20;
 /// The bound of the probe (R58): 30 s for the proxy's `check`, 10 s for each of two readings of the
-/// token's end, 30 s for `claude auth status` and 10 s for the rest. A refresh past its 30 s is ended
+/// token's end, 30 s for the renewal (R85) and 10 s for the rest, of which the count of stages
+/// (R77) takes at most 5. A renewal past its 30 s is ended
 /// by its own `timeout` and the probe still answers, so a slow refresh is never `pc_unreachable`.
 const PROBE_MS: u64 = 90_000;
-/// What a token must have left for a look to run on the PC (R58): the PC's side refreshes it near its
-/// end during the look (R59).
+/// What a Claude token must have left for a look to run on the PC (R58): the PC's side refreshes it
+/// near its end during the look (R59). A Codex token is not renewed: it must end later than this
+/// beyond the call's bound (R58).
 const SIGN_IN_LEFT_MS: u128 = 300_000;
+/// The bound of each page of the read of the holds on host `pc` (R58): one attempt, as `absent`'s.
+const HOLDS_MS: u64 = 15_000;
 /// The placeholder the PC's side replaces with its proxy socket's path (R59).
 const SOCKET: &str = "/ap-egress.sock";
+/// The word that stands for an `agy` stage's prompt in the CLI's words on the PC (R79): after
+/// `--print`, where the PC's side puts the payload's CLI input.
+pub(super) const AGY_PROMPT: &str = "/ap-prompt";
 
 /// Where a look runs: on the PC, with what the probe found, or here, for this reason (R58).
 pub(super) enum Place {
@@ -163,13 +280,15 @@ struct Found {
     ready: bool,
     config: String,
     expires: Option<u64>,
+    /// The stages in flight on the PC at the probe (R77).
+    stages: u64,
     head: Option<String>,
 }
 fn parse(text: &str) -> Option<Found> {
     let mut lines = text.lines();
     let probe = check::probe_line(lines.next()?)?;
-    let (mut programs, mut ready, mut config, mut expires, mut head) =
-        (None, None, None, None, None);
+    let (mut programs, mut ready, mut config, mut expires, mut stages, mut head) =
+        (None, None, None, None, None, None);
     for line in lines {
         if let Some(rest) = line.strip_prefix("programs ") {
             programs = Some(rest == "yes yes yes");
@@ -179,6 +298,12 @@ fn parse(text: &str) -> Option<Found> {
             config = Some(rest.to_owned());
         } else if let Some(rest) = line.strip_prefix("expires ") {
             expires = Some(rest.parse::<u64>().ok());
+        } else if let Some(rest) = line.strip_prefix("stages ") {
+            stages = Some(
+                (matches!(rest.len(), 1..=4) && rest.bytes().all(|c| c.is_ascii_digit()))
+                    .then(|| rest.parse::<u64>().ok())
+                    .flatten(),
+            );
         } else if let Some(rest) = line.strip_prefix("head ") {
             head = Some(Some(rest.to_owned()).filter(|h| check::is_hex(h)));
         }
@@ -190,26 +315,87 @@ fn parse(text: &str) -> Option<Found> {
         ready: ready?,
         config,
         expires: expires?,
+        stages: stages??,
         head: head?,
     })
 }
-/// The one admission of host `pc` (`specs/ap/run.md` R78): a Claude `reviewer` (`ont_role`
-/// `verifier` or none) or `writer`, whose request is `plain`: `limits` of `scratch` and at most
-/// `read_only` files of at most 1 MiB, and no `resume`, `mcp_config` or `expect.file`.
+/// The admission of host `pc` that the askers of `ap unit` follow (`specs/ap/run.md` R78, R79): a
+/// `reviewer` (`ont_role` `verifier` or none) or `writer` of runtime `claude`, `agy` or `codex`, whose
+/// request is `plain`: `limits` of `scratch` and at most `read_only` files of at most 1 MiB, and no
+/// `resume`, `mcp_config` or `expect.file`. An `implementer` or a `fixer` is `author_admitted`'s, which
+/// `ap run` alone reads, so no asker of `ap unit` asks the PC for an author.
 pub(crate) fn admitted(runtime: super::Runtime, role: &str, plain: bool) -> bool {
-    runtime == super::Runtime::Claude && matches!(role, "reviewer" | "writer") && plain
+    matches!(
+        runtime,
+        super::Runtime::Claude | super::Runtime::Agy | super::Runtime::Codex
+    ) && matches!(role, "reviewer" | "writer")
+        && plain
 }
-/// The placement of a look (R58): once per call, after the claim of `out`. For a request with `unit`
+/// The admission of an author on the PC by `ap run` (R84): an `implementer` or a `fixer` of the
+/// runtimes and under the conditions `admitted` gives a reviewer.
+pub(crate) fn author_admitted(runtime: super::Runtime, role: &str, plain: bool) -> bool {
+    author(role) && admitted(runtime, "reviewer", plain)
+}
+/// Whether a role is an author's, whose work on the PC comes back as one patch (R84).
+pub(super) fn author(role: &str) -> bool {
+    matches!(role, "implementer" | "fixer")
+}
+/// The placement of a look (R58): once per call, after the claim of `out`. Before the ping the
+/// active holds are read once: one on host `pc` keeps the look here (`pc_held`), and so does a read
+/// that fails (`pc_hold_unread`), with nothing sent to the PC (R82). For a request with `unit`
 /// or `intent` whose probe was parsed, the probe's reading is recorded on the host object of the PC
 /// before the decisions (R76), once and without a retry; whether the store took it changes no
 /// decision and is the second member (None when nothing was parsed or the request has no target).
-pub(super) fn place(s: &mut impl System, q: &Request) -> (Place, Option<bool>) {
-    let mut reading = None;
-    let place = decide(s, q, &mut reading);
-    (place, reading)
+/// The third is the count of stages the probe found and the bound R77 computed from it, once the
+/// probe was parsed, whatever was decided (R63).
+pub(super) fn place(s: &mut impl System, q: &Request) -> (Place, Option<bool>, Option<(u64, u64)>) {
+    let (mut reading, mut counted) = (None, None);
+    let place = decide(s, q, &mut reading, &mut counted);
+    (place, reading, counted)
+}
+/// The bound on the PC's stages in flight (R77) from the probe's `reading` and `hosts.pc`, with whether
+/// the memory term is the one below the busy term (`pc_memory_low`). From whole numbers only:
+/// T = `busy_load` x CPUs x 100 rounded; L = (T - `load_x100`) / 100 rounded down, 0 when T is not
+/// above the load; M = `available_mb` / `min_available_mb` rounded down, none when that is 0.
+fn bound_of(reading: &check::Reading, pc: &Pc) -> (u64, bool) {
+    let t = (pc.busy_load * reading.cpus as f64 * 100.0).round() as i128;
+    let load = ((t - i128::from(reading.load_x100)).max(0) / 100) as u64;
+    match reading.available_mb.checked_div(pc.min_available_mb) {
+        Some(memory) => (load.min(memory), memory < load),
+        None => (load, false),
+    }
+}
+/// The filter of the one search of `held`: the active holds, as `ap status` and `ap unit run` read them.
+fn active() -> Value {
+    json!({"all": [{"eq": ["status", "active"]}]})
+}
+/// Whether an active hold names host `pc` as its subject (R58, R82): one search of the active holds of
+/// `store` (the host's own without one), each page one attempt bound to 15 seconds as the store's
+/// other reads of `ap run` (`absent`, `start_run`), a hold of any other subject read and passed over.
+/// None when the search failed or an answer could not be read.
+fn held(s: &mut impl System, store: Option<&str>) -> Option<bool> {
+    let filter = Some(active());
+    let (holds, _) = crate::store::search_pages(
+        s,
+        store,
+        ("hold", filter),
+        crate::store::STATUS_PAGE,
+        HOLDS_MS,
+    )
+    .ok()?;
+    Some(holds.iter().any(|(_, h)| {
+        h["status"] == "active"
+            && h["subject"]["object_type"] == "host"
+            && h["subject"]["native_key"] == "pc"
+    }))
 }
 /// The decisions of `place`, with `reading` set by the recording of R76.
-fn decide(s: &mut impl System, q: &Request, reading: &mut Option<bool>) -> Place {
+fn decide(
+    s: &mut impl System,
+    q: &Request,
+    reading: &mut Option<bool>,
+    counted: &mut Option<(u64, u64)>,
+) -> Place {
     let Some(
         pc @ Pc {
             stages: Some(stages),
@@ -219,6 +405,13 @@ fn decide(s: &mut impl System, q: &Request, reading: &mut Option<bool>) -> Place
     else {
         return Place::Here("no_pc_in_policy");
     };
+    // R58, R82: an active hold on host `pc`, read from the store before the ping, keeps the look
+    // here; a read that fails keeps it here too, so the PC is never used against an unread hold.
+    match held(s, q.store.as_deref()) {
+        Some(false) => {}
+        Some(true) => return Place::Here("pc_held"),
+        None => return Place::Here("pc_hold_unread"),
+    }
     let ping = [
         "ping",
         "--c",
@@ -234,12 +427,14 @@ fn decide(s: &mut impl System, q: &Request, reading: &mut Option<bool>) -> Place
     let key = key_of(&q.cwd);
     let repo = format!("{}/repos/{key}", stages.work);
     let text = format!(
-        "bash -c {} ap-stage-probe {} {} {} {}",
+        "bash -c {} ap-stage-probe {} {} {} {} {} {}",
         quote(PROBE),
         quote(&repo),
         quote(proxy::PROGRAM),
         quote(EXPIRES),
-        quote(&q.timeout.to_string())
+        quote(&q.timeout.to_string()),
+        quote(q.runtime.word()),
+        quote(STAGES)
     );
     let Some(out) = call(s, &["ssh", &stages.ssh, &text], PROBE_MS) else {
         return Place::Here("pc_unreachable");
@@ -250,9 +445,11 @@ fn decide(s: &mut impl System, q: &Request, reading: &mut Option<bool>) -> Place
     // One reading of this host's clock: the reading's time and the sign-in test's now, taken
     // before the write so that a slow write moves neither.
     let wall = s.wall().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let at = crate::watch::utc(wall.as_secs());
+    let r = check::reading_of(&found.probe, found.probe.wsl_mb, &at);
+    let (bound, memory) = bound_of(&r, pc);
+    *counted = Some((found.stages, bound));
     if q.target.is_some() {
-        let at = crate::watch::utc(wall.as_secs());
-        let r = check::reading_of(&found.probe, found.probe.wsl_mb, &at);
         *reading = Some(check::record_host_readings(
             s,
             q.store.as_deref(),
@@ -265,14 +462,24 @@ fn decide(s: &mut impl System, q: &Request, reading: &mut Option<bool>) -> Place
         return Place::Here("pc_not_ready");
     }
     let now = wall.as_millis();
-    if !found
-        .expires
-        .is_some_and(|e| u128::from(e) > now + SIGN_IN_LEFT_MS)
-    {
-        return Place::Here("pc_signed_out");
+    let later_than = |ms: u128| found.expires.is_some_and(|e| u128::from(e) > now + ms);
+    match q.runtime {
+        // Claude's token is refreshed during the look (R59): 300 s left are enough. The end read is
+        // the probe's second reading, after its renewal (R85).
+        Runtime::Claude if !later_than(SIGN_IN_LEFT_MS) => return Place::Here("pc_signed_out"),
+        // Codex's is not renewed: it must outlast the call's bound and 300 s (R58).
+        Runtime::Codex if !later_than(u128::from(q.timeout) * 1000 + SIGN_IN_LEFT_MS) => {
+            return Place::Here("pc_not_ready");
+        }
+        // `agy`'s sign-in is renewed by the PC's side (`run-limits.md` R22): no decision here.
+        Runtime::Claude | Runtime::Codex | Runtime::Agy => {}
     }
     if let Some(reason) = check::placement(pc, &found.probe) {
         return Place::Here(reason);
+    }
+    // R77: the PC's own count of stages in flight, at or over the bound, keeps the look here.
+    if found.stages >= bound {
+        return Place::Here(if memory { "pc_memory_low" } else { "pc_busy" });
     }
     let user = stages.ssh.split_once('@').map_or("", |(u, _)| u);
     Place::Pc(Box::new(Placed {
@@ -290,6 +497,8 @@ pub(super) struct Staged {
     pub(super) input: File,
     pub(super) nonce: String,
     pub(super) words: Vec<String>,
+    /// The commit the worktree's state was sent at, which an author's patch applies to (R84).
+    pub(super) head: String,
     _stage: Stage,
 }
 /// A tar of `members` of `dir` into `file`.
@@ -305,8 +514,12 @@ fn tar(ctx: &Ctx, dir: &Path, file: &Path, members: &[&str]) -> bool {
     check::status_of(ctx, &mut c)
 }
 /// The bytes the CLI reads on its standard input: the prompt, with a `lead` before it, or an ask's
-/// sentence alone (`input` of `run.rs`, as bytes).
+/// sentence alone (`input` of `run.rs`, as bytes). An `agy` stage takes its prompt as one argument:
+/// the bytes are that argument, which the PC's side puts in place of the placeholder (R79).
 fn cli_input(q: &Request, lead: Option<&str>, ask: bool) -> std::io::Result<Vec<u8>> {
+    if q.runtime == Runtime::Agy {
+        return Ok(q.argument.as_bytes().to_vec());
+    }
     let mut bytes = lead.map(|l| l.as_bytes().to_vec()).unwrap_or_default();
     if !ask {
         bytes.extend(fs::read(&q.prompt)?);
@@ -405,7 +618,7 @@ pub(super) fn stage(
     drop(out);
     let input = File::open(&frame).map_err(|_| "stage")?;
     // The words of the PC's shell: each one quoted, since `tailscale ssh` joins them with spaces.
-    let outside = proxy::outside(&q.actor_role, Path::new(SOCKET), &nonce);
+    let outside = proxy::outside(q.runtime, &q.actor_role, Path::new(SOCKET), &nonce);
     let mut words = vec![
         "bash".to_owned(),
         "-c".to_owned(),
@@ -427,6 +640,7 @@ pub(super) fn stage(
         input,
         nonce,
         words,
+        head: tree.head.clone(),
         _stage: guard,
     })
 }
@@ -472,4 +686,129 @@ pub(super) fn limits_member(q: &Request) -> Value {
         }
     }
     limits
+}
+/// The fetch of an author's patch (R84), once the launch on the PC has ended: its bytes, or the reason
+/// it cannot be applied: `pc_patch_too_large` over 8 MiB, `pc_patch_refused` when the fetch failed (no
+/// answer, no lock in time, an answer that cannot be read) or the PC's side made no patch.
+pub(super) fn take_patch(
+    s: &mut impl System,
+    p: &Placed,
+    nonce: &str,
+) -> Result<Vec<u8>, &'static str> {
+    const REFUSED: &str = "pc_patch_refused";
+    let text = format!(
+        "bash -c {} ap-stage-patch {} {} {} {}",
+        quote(PATCH_FETCH),
+        quote(&p.stages.work),
+        quote(&p.key),
+        quote(nonce),
+        quote(&PATCH_MAX.to_string())
+    );
+    let (program, args) = through_env(s, &["ssh", &p.stages.ssh, &text]);
+    let reply = s
+        .call_limit(&program, &args, &Value::Null, 30_000, PATCH_MAX + 64)
+        .map_err(|_| REFUSED)?;
+    if !reply.success {
+        return Err(REFUSED);
+    }
+    let out = reply.stdout;
+    let at = out.iter().position(|b| *b == b'\n').ok_or(REFUSED)?;
+    let head = std::str::from_utf8(&out[..at]).map_err(|_| REFUSED)?;
+    let size = |n: &str| {
+        (!n.is_empty() && n.len() <= 20 && n.bytes().all(|c| c.is_ascii_digit()))
+            .then(|| n.parse::<u64>().ok())
+            .flatten()
+    };
+    if let Some(n) = head.strip_prefix("too_large ").and_then(size) {
+        return Err(if n > PATCH_MAX {
+            "pc_patch_too_large"
+        } else {
+            REFUSED
+        });
+    }
+    let n = head.strip_prefix("patch ").and_then(size).ok_or(REFUSED)?;
+    let bytes = &out[at + 1..];
+    if bytes.len() as u64 != n {
+        return Err(REFUSED);
+    }
+    if n > PATCH_MAX {
+        return Err("pc_patch_too_large");
+    }
+    Ok(bytes.to_vec())
+}
+/// The apply of an author's patch to `cwd` (R84): `cwd` must still be at the commit the launch was
+/// sent and have nothing to commit, and the patch must apply there whole (`git apply --check`); then
+/// it is applied to the working tree alone, so `HEAD` and the index stay as they were. Returns the
+/// record's `patch` (`sha256`, `bytes`, `files`), or `pc_patch_refused` with `cwd` as it was: a
+/// patch that applied in part is undone (the files it named, back to `HEAD`, and the files it made,
+/// removed).
+pub(super) fn apply<I: System>(
+    s: &mut I,
+    q: &Request,
+    staged: &Staged,
+    bytes: &[u8],
+) -> Result<Value, &'static str> {
+    const REFUSED: &str = "pc_patch_refused";
+    if bytes.len() as u64 > PATCH_MAX {
+        return Err("pc_patch_too_large");
+    }
+    let clean = super::base_env(s, &[]);
+    let git = |s: &mut I, words: &[&str]| {
+        super::git(s, &clean, &q.cwd, words)
+            .ok()
+            .filter(|r| r.success)
+            .map(|r| r.stdout)
+    };
+    // `cwd` as the launch left it: the same commit, nothing to commit.
+    let head = git(s, &["rev-parse", "-q", "--verify", "HEAD^{commit}"])
+        .and_then(check::line)
+        .ok_or(REFUSED)?;
+    let status = git(s, &["status", "--porcelain", "--ignore-submodules=all"]).ok_or(REFUSED)?;
+    if head != staged.head || !status.is_empty() {
+        return Err(REFUSED);
+    }
+    let files = bytes
+        .split(|b| *b == b'\n')
+        .filter(|l| l.starts_with(b"diff --git "))
+        .count();
+    let member = json!({"sha256": digest(bytes), "bytes": bytes.len(), "files": files});
+    if files == 0 {
+        return if bytes.is_empty() {
+            Ok(member)
+        } else {
+            Err(REFUSED)
+        };
+    }
+    let dir = Ctx::own().temp_dir().join(format!(
+        "ap-patch.{}",
+        new_session_id(s).map_err(|_| REFUSED)?
+    ));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|_| REFUSED)?;
+    let guard = Stage(dir.clone());
+    let file = dir.join("patch");
+    fs::write(&file, bytes).map_err(|_| REFUSED)?;
+    let file = file.to_str().ok_or(REFUSED)?.to_owned();
+    let words = |check: bool| {
+        let mut w = vec!["apply", "--binary", "--whitespace=nowarn"];
+        if check {
+            w.push("--check");
+        }
+        w.push(file.as_str());
+        w
+    };
+    if git(s, &words(true)).is_none() {
+        return Err(REFUSED);
+    }
+    if git(s, &words(false)).is_none() {
+        // Back to `HEAD` and the clean state read above: a file the patch made is untracked, a
+        // file it changed or removed is tracked.
+        let _ = git(s, &["checkout", "-q", "-f", "HEAD", "--", "."]);
+        let _ = git(s, &["clean", "-q", "-f", "-d"]);
+        return Err(REFUSED);
+    }
+    drop(guard);
+    Ok(member)
 }

@@ -1,0 +1,61 @@
+{
+ "type": "object",
+ "properties": {
+  "key": {
+   "type": "string",
+   "description": "The key of the record, as given."
+  },
+  "decision_type": {
+   "type": "string",
+   "description": "The kind of decision, not this instance: snake_case of at most six words."
+  },
+  "area": {
+   "type": "string",
+   "enum": [
+    "next_held_owed",
+    "host_placement",
+    "account_model_quota",
+    "release_install_use",
+    "storage_backup",
+    "review_merge",
+    "request_routing",
+    "security_identity",
+    "other"
+   ]
+  },
+  "data": {
+   "type": "array",
+   "items": {
+    "type": "string"
+   },
+   "description": "The names of the facts the decision reads."
+  },
+  "logic": {
+   "type": "string",
+   "description": "The rule that decides it, in one line."
+  },
+  "action": {
+   "type": "string",
+   "description": "The name of the action that records the decision, or none."
+  },
+  "security": {
+   "type": "string",
+   "description": "The role or authority that may take the decision."
+  },
+  "fixed_rule": {
+   "type": "boolean",
+   "description": "True when a fixed rule decides it the same way every time."
+  }
+ },
+ "required": [
+  "key",
+  "decision_type",
+  "area",
+  "data",
+  "logic",
+  "action",
+  "security",
+  "fixed_rule"
+ ],
+ "additionalProperties": false
+}

@@ -29,7 +29,7 @@ Palantir's Object Storage v2 architecture (`overview.md:17-33,68-71,94-114`) sep
 | **Object Data Funnel** | Single orchestrated write path ingesting datasources and Action edits into object databases (`overview.md:31,68-71,100`). | **Stage 2:** `ont serve` in-process single-writer serialization queue around mutating HTTP/MCP routes (`action/apply`, future `action/batch`/`schema/install`) while WAL reads execute concurrently. |
 | **Actions & Action Log** | Only sanctioned mutation path; no direct low-level DB edits (`object-storage-v2-breaking-changes.md:22-33`). | All mutations flow through `ont action apply` / `ont serve /v1/action/apply`; agents and `ap` never mutate SQLite files directly. |
 | **Object Set Service (OSS) & Indexing** | Fast filtered reads, aggregations, hybrid execution boundaries (`overview.md:29,46-50`, `oss-limitations.md:76-78`: 100k in-memory boundary before distributed compute). | **Stage 1:** Automatic SQLite partial expression indexes (`idx_ont_<type>_<prop>`) on `heads` created on schema install; **Stage 3:** Cloud SQL PostgreSQL B-tree/GIN/HNSW indexes. |
-| **Materializations (Writeback)** | Optional historical materialization & retention decoupled from live object reads (`object-storage-v2-breaking-changes.md:25,27-33`). | **Stage 1:** 90-day Cold Archive Materialization (`scripts/ap-store-archive`) exporting `history` & `action_log` to `.jsonl.gz` + `.sha256` + GCS/Drive before optional prune + `VACUUM`. |
+| **Materializations (Writeback)** | Optional historical materialization & retention decoupled from live object reads (`object-storage-v2-breaking-changes.md:25,27-33`). | **Stage 1:** Cold Archive Materialization (`scripts/ap-store-archive`, daily timer: `fn_calls` after 7 days, `history` & `action_log` after 30) exporting to `.jsonl.gz` + `.sha256` + an encrypted off-host copy before a verified prune; `VACUUM` optional (`--vacuum`). |
 | **Semantic Search (Embeddings)** | Vector embeddings associated with Ontology objects for nearest-neighbor retrieval (`overview-semantic-search.md:13-17`). | SQLite `corpus-vectors.sqlite` in Stages 1–2; **Stage 3:** `pgvector` (or AlloyDB for PostgreSQL if >10M vectors) co-located with object storage. |
 
 ## 3. Decision: Three-Stage Storage Scaling Plan
@@ -47,11 +47,11 @@ Palantir's Object Storage v2 architecture (`overview.md:17-33,68-71,94-114`) sep
        ON heads(json_extract(fields, '$.<prop>.value'))
        WHERE type='<type>' AND retracted=0;
      ```
-2. **90-Day Cold Archive Materialization (`scripts/ap-store-archive`):**
-   - Exports `history` rows older than 90 days (strictly excluding any `history.sequence` referenced by `heads.sequence` so live heads and foreign keys remain intact), `action_log` rows older than 90 days, and linked `action_edits` rows to gzipped JSONL (`.jsonl.gz`) plus a `.sha256` manifest and JSON summary.
+2. **Cold Archive Materialization (`scripts/ap-store-archive`, section 5):**
+   - Exports `fn_calls` rows older than 7 days (keeping the rows whose text a kept deduplicated row needs), `history` rows older than 30 days (strictly excluding any `history.sequence` referenced by `heads.sequence` so live heads and foreign keys remain intact), `action_log` rows older than 30 days, and linked `action_edits` rows to gzipped JSONL (`.jsonl.gz`) plus a `.sha256` manifest and JSON summary.
    - Default mode is **read-only export** (dry-run/no-prune).
    - Optional `--upload-gcs <bucket>` offloads verified archives to GCS (or 30TB Drive workflow via `ap-drive`).
-   - Pruning deletes archived rows and runs `PRAGMA wal_checkpoint(TRUNCATE); VACUUM;` **only** when `--prune --confirm` are both passed **and** on-disk `.jsonl.gz` decompression + SHA-256 checksum verification succeed **and** `PRAGMA foreign_key_check` passes cleanly. **`heads` is never modified or pruned.**
+   - Pruning deletes archived rows, in transactions of at most 500 rows, **only** when `--prune --confirm` are both passed **and** on-disk `.jsonl.gz` decompression + SHA-256 checksum verification succeed; `PRAGMA foreign_key_check` is read after it, and `PRAGMA wal_checkpoint(TRUNCATE); VACUUM;` run only with `--vacuum`. **`heads` is never modified or pruned.**
 3. **Stage 3 Trigger Telemetry (`scripts/ap-storage-check`):**
    - Inspects domain SQLite files (`/var/lib/ontology-platform/ont/v2/*.sqlite`), `ont --sql-store <store> describe` payload size (`describe_bytes`), and vector corpus (`/var/lib/agent-platform/corpus-vectors.sqlite`) read-only, reporting sizes, `heads`/`history`/`action_log` row counts, `idx_ont_*` counts, vector chunk counts, `describe_bytes`, and Stage 3 trigger status (`status: "ok" | "warn"`, `stage3_triggers: [...]`, `measurement_failed: [...]`), with optional `--record <path>` JSONL time-series append. A failed `describe_bytes` measurement (`ont` exits non-zero, times out, or cannot run) sets `status: "warn"` with `measurement_failed` naming `describe_bytes` and its `cause` (not a Stage 3 trigger). `ap-storage-check.service` passes `--fail-on-measurement-failure`, which exits 1 only when `measurement_failed` is non-empty so `ap watch`'s `services` detector reports `failed ap-storage-check.service`, while a Stage 3 trigger stays `status: "warn"` in stdout and the `--record` line and exits 0 under the unit (`--fail-on-warn` stays available for manual use). Reason: a broken measurement gets a watch finding of its own, which a dismissed or long-standing capacity alarm can never hide (a Stage 3 trigger raises no watch finding: it is seen only in stdout and the `--record` line) (`/root/workspace/external/reference-docs/palantir/docs/foundry/health-checks/checks-reference.md:52-53`, `/root/workspace/external/reference-docs/palantir/docs/foundry/health-checks/watching-checks.md:41`).
 
@@ -83,13 +83,13 @@ To keep Stage 3 migration low-risk and prevent SQLite lock-in across SQL functio
 | **Pagination & determinism** | Explicit `ORDER BY` required with `LIMIT` (`sql_limit_without_order_by`) | Identical `ORDER BY ... LIMIT` semantics | Never rely on implicit rowid/physical scan order. |
 | **Booleans & integers** | `0`/`1` integers in SQLite views | Normalized integer/boolean mapping in view projection | Keep view column projections consistent across backends. |
 
-## 5. 90-Day Cold Archive Materialization Policy
+## 5. Cold Archive Materialization Policy
 
-1. **Retention Window:** Live operational tables (`history`, `action_log`) retain at least **90 days** of full history online in SQLite (`ingested_at` / `submitted_at` >= `now - 90d`).
+1. **Retention Window:** `fn_calls` keeps **7 days** online (`called_at >= now - 7d`), and `history`, `action_log` and `action_edits` keep **30 days** (`ingested_at` / `submitted_at` >= `now - 30d`); older rows are archived and deleted daily by `ap-store-archive.timer` (04:10 UTC, `scripts/ap-store-archive --prune --confirm` on `work.sqlite`, `deploy/README.md` "The store's retention"). An `fn_calls` row whose text a kept row with `answer` NULL repeats (the newest row of that `answer_sha256` whose `answer` is not NULL, and the newest such row before the kept row; `engine/specs/ont/store-sql.md` R16) stays, so every kept deduplicated row resolves its text in the store. The timer writes the SQLite file directly: the one named exception to "mutations through `ont` only" (section 4), as a dedicated archive tool; it deletes in transactions of at most 500 rows with a 5 s busy timeout, and the archive files go off the host encrypted with the remote and recipient of `/etc/agent-platform/backup.json`. `--older-than-days` sets the 30-day window.
 2. **Heads Immutability:** `heads` and any `history` row referenced by `heads.sequence` are **never** archived-and-pruned, guaranteeing every active or retracted object head retains its backing `history` observation and satisfies `PRAGMA foreign_key_check`.
-3. **Materialization Format:** Older rows are materialized as compressed JSON Lines (`*.history.jsonl.gz`, `*.action_log.jsonl.gz`, `*.action_edits.jsonl.gz`) accompanied by a `.sha256` checksum manifest and `.manifest.json` metadata file.
+3. **Materialization Format:** Older rows are materialized as compressed JSON Lines (`*.history.jsonl.gz`, `*.action_log.jsonl.gz`, `*.action_edits.jsonl.gz`, `*.fn_calls.jsonl.gz`; one archived row reads back with `ap-store-archive --read <table>:<key>`) accompanied by a `.sha256` checksum manifest and `.manifest.json` metadata file.
 4. **Offload & Recovery Copy Verification:** Before any destructive `--prune --confirm` run in production, archives are verified by full gzip decompression + JSONL line count + SHA-256 match and offloaded to GCS (`--upload-gcs gs://...`) or 30TB Drive (`scripts/ap-drive offload`).
-5. **Compaction:** After verified pruning commits cleanly, `scripts/ap-store-archive` runs `PRAGMA wal_checkpoint(TRUNCATE);` followed by `VACUUM;` to reclaim disk space.
+5. **Compaction (optional):** Freed pages are reused by later writes, so the daily timer runs no `VACUUM`; compaction is opt-in with `--vacuum`, which after a verified prune that committed cleanly runs `PRAGMA wal_checkpoint(TRUNCATE);` followed by `VACUUM;` to give disk space back (`--prune` alone no longer vacuums).
 
 ## 6. Stage 3 Trigger Thresholds
 
@@ -100,11 +100,11 @@ Migration to **Google Cloud SQL (PostgreSQL 16+) + `pgvector`** (or AlloyDB if >
 | **Active/Total Heads** | `heads >= 50,000` | `scripts/ap-storage-check` (`SELECT COUNT(*) FROM heads`) |
 | **Database Size** | `db_size >= 500 MiB` | `scripts/ap-storage-check` (SQLite file + WAL size per DB) |
 | **Vector Corpus Size** | `vector_chunks >= 150,000` | `scripts/ap-storage-check` (`SELECT COUNT(*) FROM chunks` in `corpus-vectors.sqlite`) |
-| **Describe Payload Size** | `describe_bytes >= 235,930` (90% of 262,144 MCP limit) | `scripts/ap-storage-check` (`echo '{}' \| ont --sql-store <store> describe` stdout bytes) |
+| **Describe Payload Size** | `describe_bytes >= 235,930` (90% of 262,144 MCP limit) | `scripts/ap-storage-check`: the largest domain's whole describe size, the largest `whole_bytes` of the domains in the index `echo '{}' \| ont --sql-store <store> describe` answers (`engine/specs/ont/read-sql.md` R40); every describe answer is bounded at 131,072 bytes and pages (R41), and `describe_answer_bytes` records the bytes of the `{}` answer itself |
 | **Write Contention** | `store_busy >= 5 / week` | `ont serve` / `action_log` refusal telemetry |
 | **Deployment Topology** | `multi_host_active_write = true` | Architectural requirement (active-active writers on >=2 hosts) |
 
-Below all six thresholds, Stages 1 + 2 provide fast indexed reads, serialized conflict-free HTTP writes, bounded disk growth via 90-day cold archiving, and zero added cloud database operational cost.
+Below all six thresholds, Stages 1 + 2 provide fast indexed reads, serialized conflict-free HTTP writes, bounded disk growth via daily cold archiving (7 days of `fn_calls`, 30 days of the logs), and zero added cloud database operational cost.
 
 ## 7. Consequences
 

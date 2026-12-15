@@ -28,23 +28,23 @@
   },
   "accounts": {
     "agy": [
-      "/root/.agy-accounts/c",
+      "/root/.agy-accounts/a",
       "/root/.agy-accounts/b"
     ],
     "agy/implementer": [
-      "/root/.agy-accounts/c",
+      "/root/.agy-accounts/a",
       "/root/.agy-accounts/b"
     ],
     "agy/fixer": [
-      "/root/.agy-accounts/c",
+      "/root/.agy-accounts/a",
       "/root/.agy-accounts/b"
     ],
     "agy/reviewer": [
-      "/root/.agy-accounts/c",
+      "/root/.agy-accounts/a",
       "/root/.agy-accounts/b"
     ],
     "agy/gemini-4-neon-high": [
-      "/root/.agy-accounts/c",
+      "/root/.agy-accounts/a",
       "/root/.agy-accounts/b"
     ],
     "codex": [
@@ -225,6 +225,13 @@
       "monthly_hours": 100
     }
   },
+  "credit_grants": {
+    "claude-max-api-monthly": {
+      "amount": 100,
+      "unit": "USD",
+      "kind": "monthly"
+    }
+  },
   "api": {
     "key_file": "/etc/agent-platform/credentials/anthropic-api-key",
     "stops_usd": {
@@ -273,6 +280,17 @@
         "max_tokens": 8000,
         "max_requests": 300
       }
+    }
+  },
+  "batch": {
+    "vertex": {
+      "models": [
+        "gemini-3-flash-preview",
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-embedding-001"
+      ],
+      "day_cap_usd": 25
     }
   },
   "routing": {
@@ -550,6 +568,12 @@
   },
   "quota_routing": {
     "min_remaining_percent": 15,
+    "capacity": {
+      "/root/.agy-accounts/a": 5,
+      "/root/.agy-accounts/b": 1,
+      "/root/.codex-template": 0.8,
+      "/root/.claude": 5
+    },
     "tiers": {
       "large": [
         {
