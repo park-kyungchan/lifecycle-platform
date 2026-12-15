@@ -3,7 +3,8 @@
 //! stop-and-repair rate), its reader, the live bars (the open or planned findings of the detector `ap-routing`)
 //! and the three tests a unit's tiers meet where `ap unit add`, `amend` and `ready` apply and where the dispatch
 //! pass would start a stage: `tier_not_in_order`, `tier_below_map`, `tier_over_bar` and
-//! `verifier_same_family`.
+//! `verifier_same_family`, and the floors of a Claude-authored unit (`claude_verifiers`, R15):
+//! `effort_below_floor`.
 use crate::host::{Failure, System, fail};
 use crate::status::quota;
 use crate::store::{self, work::values};
@@ -48,7 +49,30 @@ pub struct Routing {
     pub implementer_efforts: Option<Vec<String>>,
     /// `cross_family` (R1, R5): a verifier never on its implementer's runtime; false when absent.
     pub cross_family: bool,
+    /// `claude_verifiers` (R1, R15): the verifier floors of a Claude-authored unit; None when absent.
+    pub claude_verifiers: Option<ClaudeVerifiers>,
+    /// The policy's `units.approval.guarded` patterns, its strings in order (R15); empty when absent. Read here
+    /// only to tell a guarded unit; the reader `units` validates the member.
+    pub guarded: Vec<String>,
 }
+/// One floor of `claude_verifiers` (R15): the lowest verifier tier, as an index into the order, and the lowest
+/// effort of both tiers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Floor {
+    pub verifier: usize,
+    pub effort: String,
+}
+/// The member `routing.claude_verifiers` as read (R1, R15): the floor of a guarded, of a large and of a small unit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeVerifiers {
+    pub guarded: Floor,
+    pub large: Floor,
+    pub small: Floor,
+}
+/// The runtime whose units meet the floors of `claude_verifiers` (R15).
+pub const CLAUDE: &str = "claude";
+/// The paths a unit is guarded by without the policy's list (R15): the engine, the schema and the deployment.
+const GUARDED_ALWAYS: [&str; 3] = ["engine/**", "ontology/**", "deploy/**"];
 
 /// The efforts an `agy` model name may end in after its last `-` (R5).
 const EFFORT_WORDS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -127,7 +151,7 @@ pub fn routing(policy: &Value) -> Result<Option<Routing>, Failure> {
     exactly_and(
         r,
         &["order", "large_lines", "map", "bar"],
-        &["implementer_efforts", "cross_family"],
+        &["implementer_efforts", "cross_family", "claude_verifiers"],
         "routing",
     )?;
     let list = r["order"]
@@ -181,6 +205,18 @@ pub fn routing(policy: &Value) -> Result<Option<Routing>, Failure> {
             .as_bool()
             .ok_or_else(|| invalid("routing.cross_family", "is not true or false"))?,
     };
+    let claude_verifiers = match r.get("claude_verifiers") {
+        None => None,
+        Some(v) => Some(claude_verifiers(&order, v)?),
+    };
+    let guarded = policy
+        .pointer("/units/approval/guarded")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
     Ok(Some(Routing {
         order,
         large_lines,
@@ -188,7 +224,72 @@ pub fn routing(policy: &Value) -> Result<Option<Routing>, Failure> {
         bar,
         implementer_efforts,
         cross_family,
+        claude_verifiers,
+        guarded,
     }))
+}
+
+/// The member `routing.claude_verifiers` (R1): an object of exactly `guarded`, `large` and `small`, each a triple
+/// `[runtime, model, effort]` whose pair is one of the order and whose effort is an effort word.
+fn claude_verifiers(order: &[Pair], v: &Value) -> Result<ClaudeVerifiers, Failure> {
+    const AT: &str = "routing.claude_verifiers";
+    exactly(v, &["guarded", "large", "small"], AT)?;
+    let floor = |size: &str| -> Result<Floor, Failure> {
+        let at = format!("{AT}.{size}");
+        let t = v[size]
+            .as_array()
+            .filter(|l| l.len() == 3)
+            .ok_or_else(|| invalid(&at, "is not a triple [runtime, model, effort]"))?;
+        let verifier = tier_in(order, &json!([t[0], t[1]]), &at)?;
+        let effort = t[2]
+            .as_str()
+            .filter(|e| EFFORT_WORDS.contains(e))
+            .ok_or_else(|| {
+                invalid(
+                    &format!("{at}.2"),
+                    "is not one of low, medium, high, xhigh, max",
+                )
+            })?;
+        Ok(Floor {
+            verifier,
+            effort: effort.to_owned(),
+        })
+    };
+    Ok(ClaudeVerifiers {
+        guarded: floor("guarded")?,
+        large: floor("large")?,
+        small: floor("small")?,
+    })
+}
+
+/// Whether a unit is guarded (R15): a reason of `crate::unit::risk::high_reasons` (the kind `schema`, the class
+/// `effect`, a pattern of the policy's `units.approval.guarded` met, a protected path) or a pattern of its write set
+/// that meets `engine/**`, `ontology/**` or `deploy/**`.
+pub fn guarded(r: &Routing, u: &Value) -> bool {
+    let mut patterns = r.guarded.clone();
+    patterns.extend(GUARDED_ALWAYS.iter().map(|g| (*g).to_owned()));
+    !super::risk::high_reasons(u, &patterns).is_empty()
+}
+
+/// The floor of `claude_verifiers` a unit meets (R15): None without the member or when its implementer's runtime is
+/// not `claude`; else the floor of a guarded unit, of a large one, or of a small one, in that order.
+pub fn claude_floor<'a>(r: &'a Routing, u: &Value, large: bool) -> Option<&'a Floor> {
+    let cv = r.claude_verifiers.as_ref()?;
+    if u["implementer"]["runtime"] != CLAUDE {
+        return None;
+    }
+    Some(if guarded(r, u) {
+        &cv.guarded
+    } else if large {
+        &cv.large
+    } else {
+        &cv.small
+    })
+}
+
+/// The rank of an effort word, None for another text (R15).
+fn effort_rank(e: &str) -> Option<usize> {
+    EFFORT_WORDS.iter().position(|w| *w == e)
 }
 
 /// The member `routing.implementer_efforts` (R1): 1 to 10 texts of 1 to 80 bytes, none twice.
@@ -292,7 +393,8 @@ pub fn judge(r: &Routing, live: &BTreeSet<String>, u: &Value) -> Result<(), Fail
 }
 
 /// The three tests of R5 over a checked unit (`tier_not_in_order`, `tier_below_map`, `tier_over_bar`), the
-/// implementer's before the verifier's; Ok for a unit that is not checked.
+/// implementer's before the verifier's, each tier then meeting the effort floor of a Claude-authored unit
+/// (`effort_below_floor`, R15), whose verifier tier floor replaces the row's; Ok for a unit that is not checked.
 pub fn map_tests(r: &Routing, live: &BTreeSet<String>, u: &Value) -> Result<(), Failure> {
     if !checked(u) {
         return Ok(());
@@ -306,9 +408,12 @@ pub fn map_tests(r: &Routing, live: &BTreeSet<String>, u: &Value) -> Result<(), 
         .as_u64()
         .is_some_and(|n| n >= r.large_lines);
     let lowest = if large { row.large } else { row.small };
+    // A Claude-authored unit: the floor of `claude_verifiers` replaces the row's verifier tier (R15).
+    let floor = claude_floor(r, u, large);
+    let verifier_low = floor.map_or(lowest.verifier, |f| f.verifier);
     for (field, low) in [
         ("implementer", lowest.implementer),
-        ("verifier", lowest.verifier),
+        ("verifier", verifier_low),
     ] {
         let t = &u[field];
         let p: Pair = (
@@ -337,6 +442,17 @@ pub fn map_tests(r: &Routing, live: &BTreeSet<String>, u: &Value) -> Result<(), 
                     "tier_over_bar",
                     "implementer",
                     json!({"finding": key, "lowest": free}),
+                ));
+            }
+        }
+        // The effort floor of R15, after the tier's other tests.
+        if let Some(f) = floor {
+            // An effort of another text ranks None, below every word.
+            if effort_rank(t["effort"].as_str().unwrap_or_default()) < effort_rank(&f.effort) {
+                return Err(fail(
+                    "effort_below_floor",
+                    field,
+                    json!({"lowest": f.effort}),
                 ));
             }
         }
@@ -397,6 +513,7 @@ pub fn wait_text(f: &Failure) -> String {
         "tier_below_map" => "tier below map".into(),
         "effort_not_allowed" => "effort not allowed".into(),
         "verifier_same_family" => "verifier same family".into(),
+        "effort_below_floor" => "effort below floor".into(),
         _ => "tier not in order".into(),
     }
 }
