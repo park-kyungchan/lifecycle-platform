@@ -3,7 +3,7 @@
 //! the corpus and work schemas.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use ont_core::schema::{FunctionKind, MAX_SQL_BYTES, Schema};
-use ont_pg::{TranslatedSql, translate_select};
+use ont_pg::{TranslatedSql, translate_select, translate_select_views};
 use ont_sql::SelectRefusal;
 use serde_json::json;
 use std::path::Path;
@@ -240,6 +240,8 @@ fn refuses_quoted_calls_parenthesized_from_table_and_into() {
         "session_user",
         "localtime",
         "localtimestamp",
+        "user",
+        "SYSTEM_USER",
     ] {
         assert_eq!(
             denied(&format!("SELECT {niladic}")),
@@ -249,6 +251,10 @@ fn refuses_quoted_calls_parenthesized_from_table_and_into() {
     assert_eq!(
         ok(r#"SELECT "current_timestamp", t.current_timestamp FROM object_desk_task AS t"#),
         format!(r#"SELECT "current_timestamp", t.current_timestamp FROM {T} AS t"#)
+    );
+    assert_eq!(
+        ok(r#"SELECT "user", t.user, 'user' FROM object_desk_task AS t"#),
+        format!(r#"SELECT "user", t.user, 'user' FROM {T} AS t"#)
     );
     assert!(prepare_err("SELECT * FROM ()").contains("table"));
 }
@@ -635,4 +641,55 @@ fn rewrites_every_corpus_and_work_function() {
         cost.sql
     );
     assert_eq!(cost.params, ["since", "until"]);
+}
+
+// spec: specs/ont/store-pg.md#R18
+// spec: specs/ont/store-pg.md#R19
+#[test]
+fn keeps_every_like_form_case_insensitive() {
+    let cases = [
+        ("SELECT a LIKE 'x%'", "SELECT a ILIKE 'x%'"),
+        ("SELECT a NOT LIKE 'x%'", "SELECT a NOT ILIKE 'x%'"),
+        (
+            "SELECT a LIKE 'x!%%' ESCAPE '!'",
+            "SELECT a ILIKE 'x!%%' ESCAPE '!'",
+        ),
+        (
+            "SELECT a NOT LIKE 'x!%%' ESCAPE '!'",
+            "SELECT a NOT ILIKE 'x!%%' ESCAPE '!'",
+        ),
+        ("SELECT like('x%', a)", "SELECT (a ILIKE 'x%')"),
+        (
+            "SELECT like('x!%%', a, '!')",
+            "SELECT (a ILIKE 'x!%%' ESCAPE '!')",
+        ),
+    ];
+    for (from, to) in cases {
+        assert_eq!(ok(from), to, "{from}");
+        let outside: String = ok(from).split('\'').step_by(2).collect();
+        assert!(!outside.contains(" LIKE "), "{from}");
+    }
+}
+
+// spec: specs/ont/store-pg.md#R26
+#[test]
+fn names_the_views_a_text_reads() {
+    let order: Vec<String> = Vec::new();
+    let (t, views) = translate_select_views(
+        &desk(),
+        "ont_desk",
+        "SELECT a._key FROM object_desk_task AS a JOIN (SELECT _key FROM object_desk_task) AS b ON a._key = b._key",
+        &order,
+    )
+    .unwrap();
+    assert!(t.sql.starts_with(&format!(
+        "SELECT a._key FROM {T} AS a JOIN (SELECT _key FROM {T}) AS b"
+    )));
+    assert_eq!(views.into_iter().collect::<Vec<_>>(), ["object_desk_task"]);
+    assert!(
+        translate_select_views(&desk(), "ont_desk", "SELECT 1", &order)
+            .unwrap()
+            .1
+            .is_empty()
+    );
 }

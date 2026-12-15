@@ -1,0 +1,587 @@
+//! `ont-pg-corpus sync-and-bench` (`specs/ont/store-pg.md` R30): copy the
+//! domain `corpus` of a SQLite store directory into a PostgreSQL schema,
+//! reconcile both, answer every function of kind sql and the head and
+//! object-view reads on both and compare them, check the reader role's
+//! rights and the derived indexes and statistics, and print one JSON
+//! summary with the median times of each side. Passwords come only from
+//! `--secrets-json` and appear in no argument, output or error.
+use ont_core::schema::{FunctionKind, PropertyType, ScalarType, Schema};
+use ont_pg::ddl::{derived_names, pg_ident, quoted};
+use ont_pg::store::DOMAIN;
+use ont_pg::sync::{Reconciled, copy_domain, reconcile_pg, reconcile_sqlite};
+use ont_pg::{Password, PgConfig, PgConn, PgParam, PgStore, PgStoreConfig};
+use ont_sql::{
+    DomainRead, Head, ObjectViewRow, Refusal, SelectRefusal, SelectRows, SqlCell, StoreBackend,
+};
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Instant;
+
+const USAGE: &str = "usage: ont-pg-corpus sync-and-bench --sqlite-dir <dir> --secrets-json <path> [--schema corpus] [--host 127.0.0.1] [--port 5432] [--database corpus] [--runs 5]";
+const READER_ROLE: &str = "corpus_reader";
+/// The reader must be refused these base tables with SQLSTATE 42501.
+const READER_DENIED: [&str; 3] = ["heads", "history", "action_log"];
+/// The view the reader must read.
+const READER_VIEW: &str = "object_publication";
+/// The keys a page of the reads asks for.
+const PAGE: usize = 1000;
+/// A native key no object has, asked of every reference parameter.
+const ABSENT_KEY: &str = "ont-pg-corpus-absent";
+
+struct Args {
+    sqlite_dir: PathBuf,
+    secrets_json: PathBuf,
+    schema: String,
+    host: String,
+    port: u16,
+    database: String,
+    runs: usize,
+}
+
+fn parse(argv: &[String]) -> Result<Args, String> {
+    let mut it = argv.iter();
+    if it.next().map(String::as_str) != Some("sync-and-bench") {
+        return Err(USAGE.to_string());
+    }
+    let mut args = Args {
+        sqlite_dir: PathBuf::new(),
+        secrets_json: PathBuf::new(),
+        schema: "corpus".to_string(),
+        host: "127.0.0.1".to_string(),
+        port: 5432,
+        database: "corpus".to_string(),
+        runs: 5,
+    };
+    let (mut dir, mut secrets) = (false, false);
+    while let Some(flag) = it.next() {
+        let value = it
+            .next()
+            .ok_or_else(|| format!("{flag} needs a value\n{USAGE}"))?;
+        match flag.as_str() {
+            "--sqlite-dir" => (args.sqlite_dir, dir) = (PathBuf::from(value), true),
+            "--secrets-json" => (args.secrets_json, secrets) = (PathBuf::from(value), true),
+            "--schema" => args.schema = value.clone(),
+            "--host" => args.host = value.clone(),
+            "--port" => args.port = value.parse().map_err(|_| "--port is not a port")?,
+            "--database" => args.database = value.clone(),
+            "--runs" => {
+                args.runs = value
+                    .parse()
+                    .ok()
+                    .filter(|n| (1..=100).contains(n))
+                    .ok_or("--runs is not 1 to 100")?;
+            }
+            _ => return Err(format!("unknown argument {flag}\n{USAGE}")),
+        }
+    }
+    if !dir || !secrets {
+        return Err(USAGE.to_string());
+    }
+    if !ont_core::schema::valid_name(&args.schema) {
+        return Err("--schema is not a schema name".to_string());
+    }
+    Ok(args)
+}
+
+/// The passwords of `postgres` and of the reader from the secrets file;
+/// no error names a password.
+fn secrets(path: &PathBuf) -> Result<(Password, Password), String> {
+    let mut bytes = std::fs::read(path).map_err(|_| "the secrets file is unreadable")?;
+    let parsed: Result<Value, _> = serde_json::from_slice(&bytes);
+    bytes.iter_mut().for_each(|b| *b = 0);
+    let value = parsed.map_err(|_| "the secrets file is not JSON")?;
+    let get = |name: &str| {
+        value
+            .get(name)
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty())
+            .map(Password::new)
+            .ok_or_else(|| format!("the secrets file has no password of {name}"))
+    };
+    Ok((get("postgres")?, get(READER_ROLE)?))
+}
+
+fn ms(start: Instant) -> f64 {
+    (start.elapsed().as_secs_f64() * 1_000_000.0).round() / 1000.0
+}
+
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    match v.len() {
+        0 => 0.0,
+        n if n % 2 == 1 => v[n / 2],
+        n => ((v[n / 2 - 1] + v[n / 2]) / 2.0 * 1000.0).round() / 1000.0,
+    }
+}
+
+fn same_cell(a: &SqlCell, b: &SqlCell) -> bool {
+    match (a, b) {
+        (SqlCell::Real(x), SqlCell::Real(y)) => {
+            x == y || (x - y).abs() <= 1e-9 * x.abs().max(y.abs()).max(1.0)
+        }
+        _ => a == b,
+    }
+}
+
+fn same_rows(a: &Result<SelectRows, SelectRefusal>, b: &Result<SelectRows, SelectRefusal>) -> bool {
+    match (a, b) {
+        (Ok(a), Ok(b)) => {
+            a.columns == b.columns
+                && a.rows.len() == b.rows.len()
+                && a.rows.iter().zip(&b.rows).all(|(x, y)| {
+                    x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same_cell(p, q))
+                })
+        }
+        (Err(a), Err(b)) => std::mem::discriminant(a) == std::mem::discriminant(b),
+        _ => false,
+    }
+}
+
+/// The values asked of one parameter: each live key of a referenced type
+/// and one absent key, else one value of its base.
+fn candidates(
+    schema: &Schema,
+    ty: &PropertyType,
+    lite: &ont_sql::Snapshot,
+) -> Result<Vec<Value>, String> {
+    let base = match ty {
+        PropertyType::Ref(r) => {
+            if !schema.object_types.contains_key(&r.target) {
+                return Ok(Vec::new());
+            }
+            let keys = lite
+                .live_keys(&r.target, usize::MAX)
+                .map_err(|e| format!("live keys of {}: {e}", r.target))?;
+            return Ok(keys
+                .iter()
+                .map(String::as_str)
+                .chain([ABSENT_KEY])
+                .map(|k| json!({"object_type": r.target, "namespace": schema.namespace, "native_key": k}))
+                .collect());
+        }
+        PropertyType::Scalar(s) => Some(*s),
+        PropertyType::ValueType(v) => schema.value_types.get(&v.value_type).map(|d| d.base),
+        _ => None,
+    };
+    Ok(match base {
+        Some(ScalarType::Integer | ScalarType::Timestamp) => vec![json!(0)],
+        Some(ScalarType::Boolean) => vec![json!(false)],
+        Some(ScalarType::String | ScalarType::Date | ScalarType::Decimal) => vec![json!("")],
+        None => Vec::new(),
+    })
+}
+
+/// The argument maps of a function: none when no parameter is required,
+/// then each candidate of each parameter with every other required one at
+/// its first candidate.
+fn argument_sets(
+    schema: &Schema,
+    def: &ont_core::schema::FunctionDef,
+    lite: &ont_sql::Snapshot,
+) -> Result<Vec<BTreeMap<String, Value>>, String> {
+    let mut values = BTreeMap::new();
+    for (name, p) in &def.parameters {
+        values.insert(name.clone(), candidates(schema, &p.ty, lite)?);
+    }
+    let required: Vec<&String> = def
+        .parameters
+        .iter()
+        .filter(|(_, p)| p.required)
+        .map(|(n, _)| n)
+        .collect();
+    let mut sets = Vec::new();
+    if required.is_empty() {
+        sets.push(BTreeMap::new());
+    }
+    for (name, list) in &values {
+        for v in list {
+            let mut set = BTreeMap::new();
+            for other in &required {
+                if *other != name
+                    && let Some(first) = values.get(*other).and_then(|l| l.first())
+                {
+                    set.insert((*other).clone(), first.clone());
+                }
+            }
+            set.insert(name.clone(), v.clone());
+            sets.push(set);
+        }
+    }
+    Ok(sets)
+}
+
+fn side(r: &Reconciled, table: &str) -> u64 {
+    r.tables.get(table).copied().unwrap_or(0)
+}
+
+fn reconcile_json(lite: &Reconciled, pg: &Reconciled) -> (Value, bool) {
+    let mut ok = lite == pg;
+    let tables: Map<String, Value> = lite
+        .tables
+        .keys()
+        .chain(pg.tables.keys())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|t| {
+            let (a, b) = (side(lite, t), side(pg, t));
+            (t.clone(), json!({"sqlite": a, "pg": b, "equal": a == b}))
+        })
+        .collect();
+    let heads: Map<String, Value> = lite
+        .heads
+        .keys()
+        .chain(pg.heads.keys())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|t| {
+            let a = lite.heads.get(t);
+            let b = pg.heads.get(t);
+            let show = |x: Option<&(u64, String)>| {
+                x.map_or(Value::Null, |(n, d)| json!({"count": n, "sha256": d}))
+            };
+            (
+                t.clone(),
+                json!({"sqlite": show(a), "pg": show(b), "equal": a == b}),
+            )
+        })
+        .collect();
+    ok &= lite.history_sha256 == pg.history_sha256;
+    (
+        json!({
+            "tables": tables,
+            "heads": heads,
+            "history_sha256": {"sqlite": lite.history_sha256, "pg": pg.history_sha256, "equal": lite.history_sha256 == pg.history_sha256},
+        }),
+        ok,
+    )
+}
+
+/// The reader's rights: the view answers, each base table is SQLSTATE 42501.
+fn reader_check(args: &Args, password: Password) -> (Value, bool) {
+    let mut config = PgConfig::new(&args.host, args.port, READER_ROLE, &args.database);
+    config.password = Some(password);
+    config.application_name = "ont-pg-corpus".to_string();
+    let mut conn = match PgConn::connect(&config) {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                json!({"role": READER_ROLE, "connect": e.to_string()}),
+                false,
+            );
+        }
+    };
+    let s = quoted(&args.schema);
+    let view = quoted(&pg_ident(READER_VIEW));
+    let mut out = Map::new();
+    out.insert("role".into(), json!(READER_ROLE));
+    let read = conn.query(&format!("SELECT count(*) FROM {s}.{view}"), &[]);
+    let mut ok = read.is_ok();
+    out.insert(
+        READER_VIEW.into(),
+        match read {
+            Ok(_) => json!("ok"),
+            Err(e) => json!(e.sqlstate.unwrap_or_else(|| e.code.to_string())),
+        },
+    );
+    for table in READER_DENIED {
+        let answer = match conn.query(&format!("SELECT 1 FROM {s}.{table} LIMIT 1"), &[]) {
+            Ok(_) => "readable".to_string(),
+            Err(e) => e.sqlstate.unwrap_or_else(|| e.code.to_string()),
+        };
+        ok &= answer == "42501";
+        out.insert(table.into(), json!(answer));
+    }
+    (Value::Object(out), ok)
+}
+
+/// The derived indexes and statistics objects the catalog holds.
+fn derived_check(
+    conn: &mut PgConn,
+    schema: &Schema,
+    pg_schema: &str,
+) -> Result<(Value, bool), String> {
+    let (indexes, stats) = derived_names(schema).map_err(|e| format!("derived names: {e}"))?;
+    let names = |conn: &mut PgConn, sql: &str| -> Result<BTreeSet<String>, String> {
+        let rows = conn
+            .query(sql, &[PgParam::text(pg_schema)])
+            .map_err(|e| format!("catalog: {e}"))?;
+        Ok(rows
+            .rows
+            .iter()
+            .filter_map(|r| r.get(0).map(str::to_string))
+            .collect())
+    };
+    let have_indexes = names(
+        conn,
+        "SELECT c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relkind = 'i' AND c.relname LIKE 'idx\\_ont\\_%'",
+    )?;
+    let have_stats = names(
+        conn,
+        "SELECT x.stxname FROM pg_catalog.pg_statistic_ext x JOIN pg_catalog.pg_namespace n ON n.oid = x.stxnamespace WHERE n.nspname = $1 AND x.stxname LIKE 'stat\\_ont\\_%'",
+    )?;
+    let missing = |want: &[String], have: &BTreeSet<String>| -> Vec<String> {
+        want.iter()
+            .filter(|n| !have.contains(*n))
+            .cloned()
+            .collect()
+    };
+    let (mi, mst) = (
+        missing(&indexes, &have_indexes),
+        missing(&stats, &have_stats),
+    );
+    let ok = mi.is_empty() && mst.is_empty();
+    Ok((
+        json!({
+            "idx_ont": {"expected": indexes.len(), "present": have_indexes.len(), "missing": mi},
+            "stat_ont": {"expected": stats.len(), "present": have_stats.len(), "missing": mst},
+        }),
+        ok,
+    ))
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn load_1m() -> Value {
+    std::fs::read_to_string("/proc/loadavg")
+        .ok()
+        .and_then(|t| {
+            t.split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<f64>().ok())
+        })
+        .map_or(Value::Null, |v| json!(v))
+}
+
+/// Run each function's argument sets on both sides `runs` times: equal
+/// answers on the first run, the median of each side's total time.
+fn bench_functions(
+    schema: &Schema,
+    lite: &ont_sql::Snapshot,
+    pg: &ont_pg::PgSnapshot,
+    runs: usize,
+) -> Result<(Value, bool), String> {
+    let now = now_secs();
+    let mut out = Map::new();
+    let mut ok = true;
+    for (name, def) in &schema.functions {
+        if def.kind != FunctionKind::Sql {
+            continue;
+        }
+        let sets = argument_sets(schema, def, lite)?;
+        let (mut tl, mut tp) = (Vec::new(), Vec::new());
+        let mut mismatches = 0usize;
+        let mut first: Option<String> = None;
+        for run in 0..runs {
+            let start = Instant::now();
+            let a: Vec<_> = sets
+                .iter()
+                .map(|s| lite.run_select(schema, def, s, now))
+                .collect();
+            tl.push(ms(start));
+            let start = Instant::now();
+            let b: Vec<_> = sets
+                .iter()
+                .map(|s| pg.run_select(schema, def, s, now))
+                .collect();
+            tp.push(ms(start));
+            if run == 0 {
+                for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+                    if !same_rows(x, y) {
+                        mismatches += 1;
+                        if first.is_none() {
+                            first = Some(format!(
+                                "arguments {}: sqlite {:?} pg {:?}",
+                                Value::Object(sets[i].clone().into_iter().collect()),
+                                x.as_ref().map(|r| r.rows.len()),
+                                y.as_ref().map(|r| r.rows.len())
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        ok &= mismatches == 0;
+        out.insert(
+            name.clone(),
+            json!({
+                "calls": sets.len(),
+                "equal": mismatches == 0,
+                "mismatches": mismatches,
+                "first_mismatch": first,
+                "sqlite_median_ms": median(tl),
+                "pg_median_ms": median(tp),
+            }),
+        );
+    }
+    Ok((Value::Object(out), ok))
+}
+
+/// `read` on both sides `runs` times: equal answers on the first run and
+/// the median of each side's time.
+fn both<T: PartialEq>(
+    runs: usize,
+    lite: &ont_sql::Snapshot,
+    pg: &ont_pg::PgSnapshot,
+    read: impl Fn(&dyn DomainRead) -> T,
+) -> (bool, f64, f64) {
+    let (mut tl, mut tp) = (Vec::new(), Vec::new());
+    let mut equal = true;
+    for run in 0..runs {
+        let start = Instant::now();
+        let a = read(lite);
+        tl.push(ms(start));
+        let start = Instant::now();
+        let b = read(pg);
+        tp.push(ms(start));
+        if run == 0 {
+            equal = a == b;
+        }
+    }
+    (equal, median(tl), median(tp))
+}
+
+/// `head` of every key of every type, and every page of every
+/// `object_<type>`, on both sides `runs` times.
+fn bench_reads(
+    schema: &Schema,
+    lite: &ont_sql::Snapshot,
+    pg: &ont_pg::PgSnapshot,
+    runs: usize,
+) -> Result<(Value, bool), String> {
+    let mut keys: Vec<(String, String)> = Vec::new();
+    for t in schema.object_types.keys() {
+        let mut after: Option<String> = None;
+        loop {
+            let page = lite
+                .scan_heads(t, after.as_deref(), PAGE)
+                .map_err(|e| format!("scan heads of {t}: {e}"))?;
+            let Some(last) = page.last() else { break };
+            after = Some(last.key.clone());
+            keys.extend(page.iter().map(|h| (t.clone(), h.key.clone())));
+            if page.len() < PAGE {
+                break;
+            }
+        }
+    }
+    let heads = |snap: &dyn DomainRead| -> Vec<Result<Option<Head>, Refusal>> {
+        keys.iter().map(|(t, k)| snap.head(t, k)).collect()
+    };
+    let pages = |snap: &dyn DomainRead| -> Vec<Result<Vec<ObjectViewRow>, Refusal>> {
+        let mut out = Vec::new();
+        for t in schema.object_types.keys() {
+            let mut after: Option<String> = None;
+            loop {
+                let page = snap.object_view_page(t, after.as_deref(), PAGE);
+                let next = match &page {
+                    Ok(rows) if rows.len() == PAGE => rows.last().map(|r| r.key.clone()),
+                    _ => None,
+                };
+                out.push(page);
+                match next {
+                    Some(key) => after = Some(key),
+                    None => break,
+                }
+            }
+        }
+        out
+    };
+    let mut out = Map::new();
+    let (equal, tl, tp) = both(runs, lite, pg, heads);
+    out.insert(
+        "head".to_string(),
+        json!({"calls": keys.len(), "equal": equal, "sqlite_median_ms": tl, "pg_median_ms": tp}),
+    );
+    let mut ok = equal;
+    let (equal, tl, tp) = both(runs, lite, pg, pages);
+    out.insert(
+        "object_view_page".to_string(),
+        json!({"calls": schema.object_types.len(), "equal": equal, "sqlite_median_ms": tl, "pg_median_ms": tp}),
+    );
+    ok &= equal;
+    Ok((Value::Object(out), ok))
+}
+
+fn run(argv: &[String]) -> Result<bool, String> {
+    let args = parse(argv)?;
+    let (postgres, reader) = secrets(&args.secrets_json)?;
+    let lite_store = ont_sql::Store::open_read_only(&args.sqlite_dir)
+        .map_err(|e| format!("cannot open the SQLite store: {e}"))?;
+    let set = lite_store.schema_set();
+    let pin = set
+        .pin(DOMAIN)
+        .cloned()
+        .ok_or("the SQLite store has no domain corpus")?;
+    let schema = set.schema(DOMAIN).cloned().ok_or("no corpus schema")?;
+    let lite = lite_store
+        .snapshot(DOMAIN)
+        .map_err(|e| format!("SQLite snapshot: {e}"))?;
+
+    let mut wire = PgConfig::new(&args.host, args.port, "postgres", &args.database);
+    wire.password = Some(postgres);
+    wire.application_name = "ont-pg-corpus".to_string();
+    let mut conn =
+        PgConn::connect(&wire).map_err(|e| format!("cannot connect to PostgreSQL: {e}"))?;
+    let start = Instant::now();
+    let copied = copy_domain(
+        &mut conn,
+        lite.connection(),
+        &schema,
+        &args.schema,
+        READER_ROLE,
+    )
+    .map_err(|e| format!("copy: {e}"))?;
+    let copy_ms = ms(start);
+    let lite_sums = reconcile_sqlite(lite.connection()).map_err(|e| format!("SQLite sums: {e}"))?;
+    let pg_sums =
+        reconcile_pg(&mut conn, &args.schema).map_err(|e| format!("PostgreSQL sums: {e}"))?;
+    let (sums, sums_ok) = reconcile_json(&lite_sums, &pg_sums);
+
+    let mut config = PgStoreConfig::new(wire);
+    config.pg_schema = args.schema.clone();
+    config.reader_role = READER_ROLE.to_string();
+    let store =
+        PgStore::open(config).map_err(|e| format!("cannot open the PostgreSQL store: {e}"))?;
+    let pin_ok = store.schema_set().pin(DOMAIN) == Some(&pin);
+    let pg = store
+        .snapshot(DOMAIN)
+        .map_err(|e| format!("PostgreSQL snapshot: {e}"))?;
+    let (functions, functions_ok) = bench_functions(&schema, &lite, &pg, args.runs)?;
+    let (reads, reads_ok) = bench_reads(&schema, &lite, &pg, args.runs)?;
+    drop(pg);
+    let (reader_rights, reader_ok) = reader_check(&args, reader);
+    let (derived, derived_ok) = derived_check(&mut conn, &schema, &args.schema)?;
+    let ok = sums_ok && pin_ok && functions_ok && reads_ok && reader_ok && derived_ok;
+    let summary = json!({
+        "ok": ok,
+        "schema": args.schema,
+        "pin": {"domain": pin.domain, "version": pin.version, "sha256": pin.sha256, "equal": pin_ok},
+        "runs": args.runs,
+        "load_1m": load_1m(),
+        "copy": {"ms": copy_ms, "rows": copied},
+        "reconcile": sums,
+        "functions": functions,
+        "reads": reads,
+        "reader": reader_rights,
+        "derived": derived,
+    });
+    println!("{summary}");
+    Ok(ok)
+}
+
+fn main() -> ExitCode {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    match run(&argv) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::from(1),
+        Err(message) => {
+            eprintln!("ont-pg-corpus: {message}");
+            ExitCode::from(2)
+        }
+    }
+}

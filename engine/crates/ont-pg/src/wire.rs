@@ -18,9 +18,16 @@ const SCRAM: &str = "SCRAM-SHA-256";
 
 pub const OID_UNKNOWN: u32 = 0;
 pub const OID_BOOL: u32 = 16;
+pub const OID_BYTEA: u32 = 17;
 pub const OID_INT8: u32 = 20;
+pub const OID_INT2: u32 = 21;
+pub const OID_INT4: u32 = 23;
 pub const OID_TEXT: u32 = 25;
+pub const OID_OID: u32 = 26;
+pub const OID_JSON: u32 = 114;
+pub const OID_FLOAT4: u32 = 700;
 pub const OID_FLOAT8: u32 = 701;
+pub const OID_NUMERIC: u32 = 1700;
 pub const OID_JSONB: u32 = 3802;
 
 /// A password: its bytes are zeroed on drop and never shown by `Debug`.
@@ -200,6 +207,30 @@ impl PgParam {
             value: Some(value.into()),
         }
     }
+    /// A `bytea` in its hex text form (`\x` and two digits a byte).
+    pub fn bytea(bytes: &[u8]) -> Self {
+        let mut text = String::with_capacity(2 + 2 * bytes.len());
+        text.push_str("\\x");
+        for b in bytes {
+            text.push_str(&format!("{b:02x}"));
+        }
+        Self {
+            type_oid: OID_BYTEA,
+            value: Some(text),
+        }
+    }
+}
+
+/// The bytes of a `bytea` in its hex text form (`\x...`); else `None`.
+pub fn bytea_bytes(text: &str) -> Option<Vec<u8>> {
+    let hex = text.strip_prefix("\\x")?.as_bytes();
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    let digit = |c: u8| char::from(c).to_digit(16);
+    hex.chunks(2)
+        .map(|p| u8::try_from(digit(p[0])? * 16 + digit(p[1])?).ok())
+        .collect()
 }
 
 /// A column of a result: its name and type OID.
@@ -307,6 +338,7 @@ pub struct PgConn {
     writer: TcpStream,
     status: u8,
     broken: bool,
+    suspended: bool,
     parameters: Vec<(String, String)>,
 }
 
@@ -349,6 +381,7 @@ impl PgConn {
             writer,
             status: b'I',
             broken: false,
+            suspended: false,
             parameters: Vec::new(),
         };
         conn.startup(config).inspect_err(|_| conn.broken = true)?;
@@ -359,6 +392,11 @@ impl PgConn {
     /// transaction, `E` in a failed transaction.
     pub fn transaction_status(&self) -> u8 {
         self.status
+    }
+
+    /// Whether a socket or protocol failure broke the connection (R8).
+    pub fn is_broken(&self) -> bool {
+        self.broken
     }
 
     /// A run-time parameter the server reported (`server_version`, ...).
@@ -471,6 +509,27 @@ impl PgConn {
     /// One statement with `$1..$n` bound to `params` in text form, by
     /// Parse, Bind, Describe, Execute and Sync (R5).
     pub fn query(&mut self, sql: &str, params: &[PgParam]) -> Result<PgRows, PgError> {
+        self.extended(sql, params, 0).map(|(rows, _)| rows)
+    }
+
+    /// [`Self::query`] whose Execute asks for at most `max_rows` rows (0 is
+    /// no limit); the flag answers whether the server suspended the portal
+    /// with rows left (PortalSuspended), the rest then dropped by Sync.
+    pub fn query_bounded(
+        &mut self,
+        sql: &str,
+        params: &[PgParam],
+        max_rows: u32,
+    ) -> Result<(PgRows, bool), PgError> {
+        self.extended(sql, params, max_rows)
+    }
+
+    fn extended(
+        &mut self,
+        sql: &str,
+        params: &[PgParam],
+        max_rows: u32,
+    ) -> Result<(PgRows, bool), PgError> {
         let n = i16::try_from(params.len()).map_err(|_| PgError::client("too many parameters"))?;
         let mut parse = Vec::new();
         cstr(&mut parse, "")?;
@@ -498,10 +557,14 @@ impl PgConn {
         frame(&mut out, Some(b'P'), &parse)?;
         frame(&mut out, Some(b'B'), &bind)?;
         frame(&mut out, Some(b'D'), b"P\0")?;
-        frame(&mut out, Some(b'E'), &[0, 0, 0, 0, 0])?;
+        let mut execute = vec![0];
+        execute.extend_from_slice(&max_rows.to_be_bytes());
+        frame(&mut out, Some(b'E'), &execute)?;
         frame(&mut out, Some(b'S'), &[])?;
         self.send(&out)?;
-        Ok(self.collect()?.pop().unwrap_or_default())
+        self.suspended = false;
+        let rows = self.collect()?.pop().unwrap_or_default();
+        Ok((rows, std::mem::take(&mut self.suspended)))
     }
 
     /// [`Self::query`]'s count of rows affected.
@@ -564,7 +627,11 @@ impl PgConn {
     ) -> Result<(), PgError> {
         let mut b = Body(body);
         match tag {
-            b'1' | b'2' | b'3' | b'n' | b't' | b's' | b'N' | b'A' | b'K' => {}
+            b'1' | b'2' | b'3' | b'n' | b't' | b'N' | b'A' | b'K' => {}
+            b's' => {
+                self.suspended = true;
+                sets.push(std::mem::take(current));
+            }
             b'S' => {
                 let (k, v) = (b.cstr()?, b.cstr()?);
                 self.parameters.push((k, v));
