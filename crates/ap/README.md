@@ -21,6 +21,7 @@ The contract of each kept verb is its specification under `specs/ap/`; its secti
 | `door` | `ap door <socket>` | `specs/ap/door.md` |
 | `gate` | `ap gate < request.json` | `specs/ap/gate.md`, section "The gate" |
 | `merge` | `ap merge request\|run\|status\|withdraw\|approve` | `specs/ap/merge.md`, section "The merge train" |
+| `wave` | `ap wave brief <wave> [--store <path>] [--text]`, `ap wave plan <wave> <plan-file> [--store <path>] [--session <id>] [--agent <name>] [--dry-run] [--write]` | `specs/ap/wave.md`, section "Waves" |
 | `review` | `ap review <start\|close\|revoke> < request.json` | `specs/ap/review.md`, section "One review" |
 | `unit` (a request on standard input) | `ap unit < request.json` | sections "One unit", "One case" |
 
@@ -195,7 +196,7 @@ A look that the Lead starts (`ap unit review` with `unit`, the claim `lead`) of 
 
 ## The page writer
 
-`ap unit write <key> [--store <path>]`: `specs/ap/unit-write.md`. Unrequired: the Lead writes pages with `add` and `amend` (`interface` at most 4,000 bytes, what a caller observes), a unit with a repository needs no page look before `ready`, and the policy's `work.pages` 0 starts no writer; the verb stays callable until it is removed. Set `writer.runtime` to `agy` to run the writer on its configured AGY account. Its loop never gives `again`: a look refused `already_reviewed` is taken as the verdict of the review it names (`accept` ends the call, `repair` goes back with that review's report); a report goes back as its path, an empty line and its text (the path alone when the text cannot be given); and a report with a line `blocking <kind>:` whose finding has `decision needed:` ends the call `repair` with no further launch, for the Lead to decide (R14).
+`ap unit write <key> [--store <path>]`: `specs/ap/unit-write.md`. Unrequired: the Lead writes pages with `add` and `amend` (`interface` at most 4,000 bytes, what a caller observes), a unit with a repository needs no page look before `ready` and `ap unit write` runs no page look on a unit with a repository (keeping one page look only for repo-less `contract` or `effect` units per `specs/ap/unit.md` R21), and the policy's `work.pages` 0 starts no writer; the verb stays callable until it is removed. Set `writer.runtime` to `agy` to run the writer on its configured AGY account. Its loop never gives `again`: a look refused `already_reviewed` is taken as the verdict of the review it names (`accept` ends the call, `repair` goes back with that review's report); a report goes back as its path, an empty line and its text (the path alone when the text cannot be given); and a report with a line `blocking <kind>:` whose finding has `decision needed:` ends the call `repair` with no further launch, for the Lead to decide (R14).
 
 ## One case
 
@@ -311,3 +312,7 @@ Every apply of `ap` names its role, and the work schema's grants give each role 
 ## The merge train
 
 `ap merge request|run|status|withdraw|approve`: `specs/ap/merge.md`. `request` queues a reviewed pull-request head via `request_merge` and starts `ap-merge.service` best-effort (`worker: started|not_started`); `ap unit run` lands accepted units through this request and waits for the merge to close (`specs/ap/merge.md` R15, `specs/ap/unit-run.md` R30–R31); `run [--once]` holds `/var/lib/agent-platform/merge.lock` (or `AP_MERGE_LOCK`), builds deterministic candidates via `accept::merge_tree_kept` and `git commit-tree` with the `Merge-Attempt` trailer, waits for required checks (`up_to_date` head check or `machine_merge` train branch check), applies `permit_landing`, lands without bypass or force push (with PR base re-sync and GH013 handling in `machine_merge`), reads back the branch before `close_merge`, applies `merge_unit`, starts `ap-deliver.service` best-effort, deletes the train branch, and recovers started merges across restarts; `status [--text]` prints the queue and why its first merge waits; `withdraw` and `approve` withdraw a queued merge or approve a guarded overlap closed `needs_approval`.
+
+## Waves
+
+`ap wave brief <wave> [--store <path>] [--text]` and `ap wave plan <wave> <plan-file> [--store <path>] [--session <id>] [--agent <name>] [--dry-run] [--write]`: `specs/ap/wave.md`. `brief` reads `sql_wave_brief` and `sql_open_questions` (read-only) and prints compact JSON or `--text` lines for exception Lead packets. `plan` enforces VPS Lead authority (refusing stage roles, stage door, and PC principals), adds absent units from the JSON plan as `draft` idempotently via `add_unit` (attaching the wave's intent and integer wave number), readies via `ap unit ready` only drafts whose `depends_on` are all `merged` or `done` and whose `depends_delivered` are installed, flags empty-acceptance drafts as `needs_writer` (invoking `ap unit write` without a page look for repository units when `--write` is given), and prints one JSON summary `{wave, plan_sha256, dry_run, added, existing, readied, waiting_deps, needs_writer, errors}`.
