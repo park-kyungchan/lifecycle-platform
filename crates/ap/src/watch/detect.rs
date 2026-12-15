@@ -22,7 +22,7 @@ pub const APT: &str = "/var/log/apt/history.log";
 /// The checks log (`specs/ap/check.md` R15) and the door's record (`specs/ap/door.md` R6) `pc down`
 /// reads (R30), at these default paths only.
 pub const CHECKS_LOG: &str = "/var/lib/agent-platform/checks.jsonl";
-pub const DOOR_LOG: &str = "/var/lib/agent-platform/door.jsonl";
+pub const LOAD_SERIES: &str = "/var/lib/agent-platform/measure/load.jsonl";
 /// How far back a reading of the PC counts (R30), in seconds.
 const PC_WINDOW: u64 = 3_600;
 /// The units `services` leaves to `delivery` and `records`.
@@ -450,8 +450,9 @@ pub(crate) fn host(
     now: u64,
     prior: Option<&Value>,
     policy: &Result<Option<Value>, String>,
+    runs_cache: &mut Option<Result<Vec<(String, Value, u64)>, String>>,
 ) -> (Reading, Option<i64>) {
-    match host_read(s, now, prior, policy) {
+    match host_read(s, now, prior, policy, runs_cache) {
         Ok((r, busy)) => (Ok(r), busy),
         Err(e) => (Err(e), None),
     }
@@ -461,6 +462,7 @@ fn host_read(
     now: u64,
     prior: Option<&Value>,
     policy: &Result<Option<Value>, String>,
+    runs_cache: &mut Option<Result<Vec<(String, Value, u64)>, String>>,
 ) -> Result<(Read, Option<i64>), String> {
     let mut r = Read::default();
     let mut state = prior.cloned().unwrap_or_else(|| json!({}));
@@ -572,6 +574,7 @@ fn host_read(
     }
     let busy = cpu_over(s, now, prior, policy, &mut r, &mut state)?;
     pc_down(s, now, policy, &mut r)?;
+    pc_flow(s, now, prior, policy, runs_cache, &mut r, &mut state)?;
     r.state = Some(state);
     Ok((r, busy))
 }
@@ -846,6 +849,158 @@ fn pc_down(
             r.signals
                 .push(Signal::new("pc down".into(), "act", &what, evidence));
         }
+    }
+    Ok(())
+}
+
+/// `pc flow port` and `pc flow idle` (R53): tailnet flow from PC nodes in `load.jsonl`.
+fn pc_flow(
+    s: &mut impl System,
+    now: u64,
+    prior: Option<&Value>,
+    policy: &Result<Option<Value>, String>,
+    runs_cache: &mut Option<Result<Vec<(String, Value, u64)>, String>>,
+    r: &mut Read,
+    state: &mut Value,
+) -> Result<(), String> {
+    let Ok(Some(policy)) = policy else {
+        r.unknown.push("pc flow port".into());
+        r.unknown.push("pc flow idle".into());
+        return Ok(());
+    };
+    let pc = &policy["hosts"]["pc"];
+    let mut pc_nodes: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for ssh in [
+        pc["ssh"].as_str(),
+        pc["stages"]["ssh"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some((_, host)) = ssh.split_once('@') {
+            if !host.is_empty() {
+                pc_nodes.insert(host.to_owned());
+            }
+        }
+    }
+    if !pc.is_object() || pc_nodes.is_empty() {
+        r.unknown.push("pc flow port".into());
+        r.unknown.push("pc flow idle".into());
+        return Ok(());
+    }
+    let Some(content) = text(s, LOAD_SERIES)? else {
+        r.unknown.push("pc flow port".into());
+        r.unknown.push("pc flow idle".into());
+        return Ok(());
+    };
+    let prev_at = prior
+        .and_then(|p| p["flow_at"].as_u64())
+        .unwrap_or_else(|| now.saturating_sub(3600));
+    let mut max_at = prev_at;
+    let mut saw_line = false;
+    let mut port_signals: std::collections::BTreeMap<u64, (String, String, u64, u64)> =
+        std::collections::BTreeMap::new();
+    let mut idle_signal: Option<(String, u64, String, u64, u64, u64)> = None;
+
+    for line in content.lines().filter(|l| !l.trim().is_empty()) {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(at_str) = v["at"].as_str() else {
+            continue;
+        };
+        let Some(line_at) = epoch(at_str) else {
+            continue;
+        };
+        if line_at <= prev_at {
+            continue;
+        }
+        if line_at > max_at {
+            max_at = line_at;
+        }
+        saw_line = true;
+        let Some(tailnet) = v["tailnet"].as_array() else {
+            continue;
+        };
+        for entry in tailnet {
+            let Some(peer) = entry["peer"].as_str() else {
+                continue;
+            };
+            if !pc_nodes.contains(peer) {
+                continue;
+            }
+            let sockets = entry["sockets"].as_u64().unwrap_or(0);
+            if sockets == 0 {
+                continue;
+            }
+            let Some(port) = entry["port"].as_u64() else {
+                continue;
+            };
+            let opened_by = entry["opened_by"].as_str().unwrap_or("");
+            let bytes_in = entry["bytes_in"].as_u64().unwrap_or(0);
+            let bytes_out = entry["bytes_out"].as_u64().unwrap_or(0);
+            if opened_by == "peer" && port != 7432 {
+                port_signals.insert(
+                    port,
+                    (peer.to_owned(), at_str.to_owned(), bytes_in, bytes_out),
+                );
+            }
+            let runs = match runs_cache {
+                Some(Ok(r)) => r.as_slice(),
+                Some(Err(e)) => return Err(e.clone()),
+                None => {
+                    *runs_cache = Some(super::accounts::recent_runs(s, now));
+                    match runs_cache.as_ref().unwrap() {
+                        Ok(r) => r.as_slice(),
+                        Err(e) => return Err(e.clone()),
+                    }
+                }
+            };
+            let pc_run_open = runs.iter().any(|(_, fields, started)| {
+                fields["host"].as_str() == Some("pc")
+                    && *started <= line_at
+                    && fields["ended_at"]
+                        .as_str()
+                        .and_then(epoch)
+                        .is_none_or(|ended| line_at < ended)
+            });
+            if !pc_run_open {
+                idle_signal = Some((
+                    peer.to_owned(),
+                    port,
+                    at_str.to_owned(),
+                    sockets,
+                    bytes_in,
+                    bytes_out,
+                ));
+            }
+        }
+    }
+    if !saw_line {
+        r.unknown.push("pc flow port".into());
+        r.unknown.push("pc flow idle".into());
+        return Ok(());
+    }
+    state["flow_at"] = json!(max_at);
+    for (port, (peer, at_str, bytes_in, bytes_out)) in port_signals {
+        let sig = format!("pc flow port {port}");
+        let what = format!(
+            "{sig}: {peer} opened port {port} ({bytes_in} B in, {bytes_out} B out at {at_str})"
+        );
+        let evidence = format!(
+            "peer {peer}, port {port}, at {at_str}, bytes_in {bytes_in}, bytes_out {bytes_out}"
+        );
+        r.signals.push(Signal::new(sig, "act", &what, evidence));
+    }
+    if let Some((peer, port, at_str, sockets, bytes_in, bytes_out)) = idle_signal {
+        let what = format!(
+            "pc flow idle: {peer} had {sockets} socket(s) on port {port} with no pc run at {at_str}"
+        );
+        let evidence = format!(
+            "peer {peer}, port {port}, at {at_str}, bytes_in {bytes_in}, bytes_out {bytes_out}"
+        );
+        r.signals
+            .push(Signal::new("pc flow idle".into(), "info", &what, evidence));
     }
     Ok(())
 }

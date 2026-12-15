@@ -147,6 +147,8 @@ pub fn families(detector: &str) -> Vec<String> {
             "apt",
             "old cli",
             "pc down",
+            "pc flow port",
+            "pc flow idle",
             "cpu over",
         ],
         "records" => &["backup stale", "backup copy stale"],
@@ -480,7 +482,10 @@ fn subject(detector: &str, sig: &Signal) -> Option<Value> {
     if detector != "host" {
         return None;
     }
-    let host = if sig.signature == "pc down" {
+    let host = if sig.signature == "pc down"
+        || sig.signature.starts_with("pc flow port")
+        || sig.signature == "pc flow idle"
+    {
         "pc"
     } else {
         "local"
@@ -686,18 +691,19 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
     let mut readings: Vec<(&str, Reading)> = vec![];
     // The busy share `host` read beside its reading (R12, R17).
     let mut busy: Option<i64> = None;
+    let mut runs_cache: Option<Result<Vec<(String, Value, u64)>, String>> = None;
     for d in PASS_ORDER {
         let reading = match d {
             "delivery" => detect::delivery(s, now, member(d)),
             "login" => login::detect(s, dir),
             "services" => detect::services(s, now),
             "host" => {
-                let (reading, share) = detect::host(s, now, member(d), &policy);
+                let (reading, share) = detect::host(s, now, member(d), &policy, &mut runs_cache);
                 busy = share;
                 reading
             }
             "records" => detect::records(s, now, member(d)),
-            "accounts" => accounts::detect(s, now, &policy),
+            "accounts" => accounts::detect(s, now, &policy, &mut runs_cache),
             "checks" => checks::detect(s, dir, now, &policy),
             "runtimes" => runtimes::detect(s, member(d)),
             "drift" => drift::detect(s, &policy),

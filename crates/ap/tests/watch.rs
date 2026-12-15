@@ -8016,3 +8016,45 @@ fn r11_ap_pg_dump_and_ap_store_archive_are_read_once_installed() {
         );
     }
 }
+
+#[test]
+fn pc_flow_port_and_idle_open_findings_with_pc_subject_watch_md_r53() {
+    let mut f = Fake::new();
+    f.files.insert(
+        "/etc/agent-platform/policy.json".into(),
+        json!({
+            "hosts": {
+                "pc": {
+                    "ssh": "apcheck@ap-checks",
+                    "stages": {"ssh": "apstage@ap-stages"}
+                }
+            }
+        })
+        .to_string(),
+    );
+    f.files.insert(
+        "/var/lib/agent-platform/measure/load.jsonl".into(),
+        json!({
+            "at": "2026-12-15T11:50:00Z",
+            "load1": 0.5,
+            "cpus": 2,
+            "agents_slice": null,
+            "tailnet": [
+                {
+                    "peer": "ap-stages",
+                    "port": 8080,
+                    "opened_by": "peer",
+                    "bytes_in": 123,
+                    "bytes_out": 456,
+                    "sockets": 1,
+                    "new": 1
+                }
+            ]
+        })
+        .to_string(),
+    );
+    let v = f.pass();
+    let opened = v["opened"].as_array().unwrap();
+    assert!(opened.contains(&json!(k("host", "pc flow port 8080"))), "{v}");
+    assert!(opened.contains(&json!(k("host", "pc flow idle"))), "{v}");
+}
