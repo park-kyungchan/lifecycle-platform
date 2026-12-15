@@ -697,11 +697,16 @@ fn r7_the_agy_launch_always_names_the_host_gh_and_git_files() {
     );
     let argv = v["argv"].as_array().unwrap();
     assert_eq!(
-        argv[..3],
-        [json!("agy"), json!("--model"), json!("gemini-4-neon-high")]
+        argv[..4],
+        [
+            json!("agy"),
+            json!("--model"),
+            json!("gemini-4-neon-high"),
+            json!("--prompt-interactive")
+        ]
     );
-    assert_eq!(argv.len(), 4, "the prompt last");
-    let prompt = argv[3].as_str().unwrap();
+    assert_eq!(argv.len(), 5, "the prompt last, after --prompt-interactive");
+    let prompt = argv[4].as_str().unwrap();
     assert_eq!(prompt, v["prompt"]);
     assert!(prompt.contains("execution_lead") && prompt.contains("w-1"));
     assert!(prompt.contains(&format!("`ap wave brief w-1 --text --store {STORE}`")));
@@ -821,7 +826,7 @@ fn r9_the_launch_opens_one_tab_and_runs_the_cli_there() {
     );
     assert!(line.starts_with(&start), "{line}");
     assert!(
-        line.contains(" 'agy' '--model' 'gemini-4-neon-high' '"),
+        line.contains(" 'agy' '--model' 'gemini-4-neon-high' '--prompt-interactive' '"),
         "{line}"
     );
     assert_eq!(lead::command_line(&v), *line);

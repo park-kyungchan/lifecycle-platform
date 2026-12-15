@@ -20,6 +20,8 @@ pub const AGY_ACCOUNT: &str = "/root/.agy-accounts/a";
 /// its account (R7).
 pub const GH_CONFIG_DIR: &str = "/root/.config/gh";
 pub const GIT_CONFIG_GLOBAL: &str = "/root/.gitconfig";
+/// The `agy` flag that runs the first prompt and keeps the session open.
+pub const AGY_PROMPT_FLAG: &str = "--prompt-interactive";
 /// The effort of a Claude Lead whose role names none (R7).
 pub const EFFORT: &str = "high";
 /// The bound of one call of `herdr` (R9).
@@ -266,6 +268,10 @@ pub fn plan(
             env.push(("GH_CONFIG_DIR", GH_CONFIG_DIR.into()));
             env.push(("GIT_CONFIG_GLOBAL", GIT_CONFIG_GLOBAL.into()));
             env.push(("AGY_CLI_DISABLE_AUTO_UPDATE", "true".into()));
+            // `agy` reads a prompt only from `-p`, `-i` or stdin; a bare
+            // positional prompt is refused, so the first prompt goes in
+            // interactively and the session continues.
+            argv.push(AGY_PROMPT_FLAG.into());
         }
     }
     env.push(("AP_SESSION_ID", session.clone()));
