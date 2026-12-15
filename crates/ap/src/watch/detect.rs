@@ -871,12 +871,9 @@ fn pc_flow(
     };
     let pc = &policy["hosts"]["pc"];
     let mut pc_nodes: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for ssh in [
-        pc["ssh"].as_str(),
-        pc["stages"]["ssh"].as_str(),
-    ]
-    .into_iter()
-    .flatten()
+    for ssh in [pc["ssh"].as_str(), pc["stages"]["ssh"].as_str()]
+        .into_iter()
+        .flatten()
     {
         if let Some((_, host)) = ssh.split_once('@') {
             if !host.is_empty() {

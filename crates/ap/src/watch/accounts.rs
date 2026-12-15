@@ -152,7 +152,10 @@ fn record_window(
 
 /// The `run` rows started within 90 days of the pass, by one search of every page (R51), each with
 /// its `started_at` in seconds.
-pub(crate) fn recent_runs(s: &mut impl System, now: u64) -> Result<Vec<(String, Value, u64)>, String> {
+pub(crate) fn recent_runs(
+    s: &mut impl System,
+    now: u64,
+) -> Result<Vec<(String, Value, u64)>, String> {
     let cutoff = now.saturating_sub(RUN_WINDOW);
     let since = utc(cutoff);
     let runs = store::search_bulk(s, None, "run", vec![json!({"ge": ["started_at", since]})])

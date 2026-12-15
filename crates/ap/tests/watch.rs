@@ -8059,6 +8059,9 @@ fn pc_flow_port_and_idle_open_findings_with_pc_subject_watch_md_r53() {
     );
     let v = f.pass();
     let opened = v["opened"].as_array().unwrap();
-    assert!(opened.contains(&json!(k("host", "pc flow port 8080"))), "{v}");
+    assert!(
+        opened.contains(&json!(k("host", "pc flow port 8080"))),
+        "{v}"
+    );
     assert!(opened.contains(&json!(k("host", "pc flow idle"))), "{v}");
 }
