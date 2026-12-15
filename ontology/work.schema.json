@@ -1,7 +1,7 @@
 {
  "format": "ontology-schema/v1",
  "domain": "work",
- "version": 41,
+ "version": 42,
  "namespace": {
   "instance": "vps://palantirkc",
   "account": "root"
@@ -19,6 +19,20 @@
    "enum": [
     "active",
     "lifted"
+   ]
+  },
+  "role_source": {
+   "base": "string",
+   "enum": [
+    "rule",
+    "log"
+   ]
+  },
+  "word_class": {
+   "base": "string",
+   "enum": [
+    "needs_word",
+    "no_word_needed"
    ]
   },
   "utc_time": {
@@ -515,6 +529,19 @@
      },
      "required": false,
      "description": "The owner's word that lifted the hold (version 33)."
+    },
+    "role": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 40,
+     "description": "The role the actor of the lift_hold that lifted it claimed (version 42): written from $actor.role by its rule, or carried by ontology/migrate from the action log."
+    },
+    "role_from": {
+     "type": {
+      "value_type": "role_source"
+     },
+     "required": false,
+     "description": "Where role came from (version 42): rule, written by the action's rule; log, carried by ontology/migrate from the action log, a claim."
     }
    }
   },
@@ -870,6 +897,19 @@
      },
      "required": false,
      "description": "The owner's word for an install a Lead starts (version 33)."
+    },
+    "role": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 40,
+     "description": "The role the actor of start_install claimed (version 42): written from $actor.role by its rule, or carried by ontology/migrate from the action log."
+    },
+    "role_from": {
+     "type": {
+      "value_type": "role_source"
+     },
+     "required": false,
+     "description": "Where role came from (version 42): rule, written by the action's rule; log, carried by ontology/migrate from the action log, a claim."
     }
    }
   },
@@ -3753,7 +3793,9 @@
       "status": "lifted",
       "lift_reason": "$reason",
       "lift_word": "$owner_word",
-      "lifted_at": "$now"
+      "lifted_at": "$now",
+      "role": "$actor.role",
+      "role_from": "rule"
      }
     },
     {
@@ -3761,6 +3803,60 @@
      "set": {
       "status": "used",
       "used_at": "$now"
+     }
+    }
+   ]
+  },
+  "carry_hold_role": {
+   "description": "ontology/migrate only (role deliver): keep on one lifted hold without a role the role the action log keeps for its lift_hold apply, labelled log (a claim).",
+   "parameters": {
+    "hold": {
+     "type": {
+      "ref": "hold"
+     },
+     "required": true
+    },
+    "role": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 40,
+     "description": "The role the action log keeps for the actor of the row's own apply."
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "hold_not_lifted",
+     "message": "Choose an existing hold whose status is lifted.",
+     "all": [
+      {
+       "exists": "$hold"
+      },
+      {
+       "eq": [
+        "$hold.status",
+        "lifted"
+       ]
+      }
+     ]
+    },
+    {
+     "code": "role_kept",
+     "message": "The hold already keeps a role; it is never changed.",
+     "none": [
+      {
+       "present": "$hold.role"
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "modify_object": "hold",
+     "set": {
+      "role": "$role",
+      "role_from": "log"
      }
     }
    ]
@@ -4043,7 +4139,57 @@
       "started_at": "$now",
       "running_in": "$target",
       "host": "$host",
-      "owner_word": "$owner_word"
+      "owner_word": "$owner_word",
+      "role": "$actor.role",
+      "role_from": "rule"
+     }
+    }
+   ]
+  },
+  "carry_install_role": {
+   "description": "ontology/migrate only (role deliver): keep on one install without a role the role the action log keeps for its start_install apply, labelled log (a claim).",
+   "parameters": {
+    "install": {
+     "type": {
+      "ref": "install"
+     },
+     "required": true
+    },
+    "role": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 40,
+     "description": "The role the action log keeps for the actor of the row's own apply."
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "unknown_install",
+     "message": "Choose an existing install attempt.",
+     "all": [
+      {
+       "exists": "$install"
+      }
+     ]
+    },
+    {
+     "code": "role_kept",
+     "message": "The install already keeps a role; it is never changed.",
+     "none": [
+      {
+       "present": "$install.role"
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "modify_object": "install",
+     "set": {
+      "role": "$role",
+      "role_from": "log"
      }
     }
    ]
@@ -15087,7 +15233,7 @@
   },
   "sql_owner_words": {
    "kind": "sql",
-   "description": "Owner's words of a window: granted, used, revoked, and High acts applied in the store with and without a word (version 33).",
+   "description": "Owner's words of a window: granted, used, revoked, and High acts applied in the store with and without a word (version 33); installs and hold lifts by class, word and where their role came from (version 42).",
    "parameters": {
     "since": {
      "type": "string",
@@ -15096,6 +15242,13 @@
     "until": {
      "type": "string",
      "required": true
+    },
+    "class": {
+     "type": {
+      "value_type": "word_class"
+     },
+     "required": false,
+     "description": "Only the installs and hold lifts of this class in installs_by_class and holds_lifted_by_class: needs_word unless the role is deliver, no_word_needed when it is (version 42). The other measures are not narrowed."
     }
    },
    "returns": {
@@ -15107,7 +15260,7 @@
      }
     }
    },
-   "sql": "SELECT 'words' AS measure, w.act_class || '/' || iif(w.status = 'granted' AND EXISTS (SELECT 1 FROM object_install AS i WHERE json_extract(i.owner_word, '$.native_key') = w._key), 'used', w.status) AS key, count(*) AS count FROM object_owner_word AS w WHERE w.granted_at >= :since AND w.granted_at < :until GROUP BY key\nUNION ALL SELECT 'holds_lifted' AS measure, iif(h.lift_word IS NULL, 'without_word', 'with_word') AS key, count(*) AS count FROM object_hold AS h WHERE h.status = 'lifted' AND coalesce(h.lifted_at, h.set_at) >= :since AND coalesce(h.lifted_at, h.set_at) < :until GROUP BY key\nUNION ALL SELECT 'installs_by_word' AS measure, iif(i.owner_word IS NULL, 'without_word', 'with_word') AS key, count(*) AS count FROM object_install AS i WHERE i.started_at >= :since AND i.started_at < :until GROUP BY key\nORDER BY measure ASC, key ASC",
+   "sql": "SELECT 'words' AS measure, w.act_class || '/' || iif(w.status = 'granted' AND EXISTS (SELECT 1 FROM object_install AS i WHERE json_extract(i.owner_word, '$.native_key') = w._key), 'used', w.status) AS key, count(*) AS count FROM object_owner_word AS w WHERE w.granted_at >= :since AND w.granted_at < :until GROUP BY key\nUNION ALL SELECT 'holds_lifted' AS measure, iif(h.lift_word IS NULL, 'without_word', 'with_word') AS key, count(*) AS count FROM object_hold AS h WHERE h.status = 'lifted' AND coalesce(h.lifted_at, h.set_at) >= :since AND coalesce(h.lifted_at, h.set_at) < :until GROUP BY key\nUNION ALL SELECT 'installs_by_word' AS measure, iif(i.owner_word IS NULL, 'without_word', 'with_word') AS key, count(*) AS count FROM object_install AS i WHERE i.started_at >= :since AND i.started_at < :until GROUP BY key\nUNION ALL SELECT 'installs_by_class' AS measure, iif(coalesce(i.role, '') = 'deliver', 'no_word_needed', 'needs_word') || '/' || iif(i.owner_word IS NULL, 'without_word', 'with_word') || '/' || coalesce(i.role_from, 'none') AS key, count(*) AS count FROM object_install AS i WHERE i.started_at >= :since AND i.started_at < :until AND (:class IS NULL OR iif(coalesce(i.role, '') = 'deliver', 'no_word_needed', 'needs_word') = :class) GROUP BY key\nUNION ALL SELECT 'holds_lifted_by_class' AS measure, iif(coalesce(h.role, '') = 'deliver', 'no_word_needed', 'needs_word') || '/' || iif(h.lift_word IS NULL, 'without_word', 'with_word') || '/' || coalesce(h.role_from, 'none') AS key, count(*) AS count FROM object_hold AS h WHERE h.status = 'lifted' AND coalesce(h.lifted_at, h.set_at) >= :since AND coalesce(h.lifted_at, h.set_at) < :until AND (:class IS NULL OR iif(coalesce(h.role, '') = 'deliver', 'no_word_needed', 'needs_word') = :class) GROUP BY key\nORDER BY measure ASC, key ASC",
    "answer_bytes": 65536
   },
   "sql_relevels": {
@@ -15356,6 +15509,8 @@
     "approve_unit",
     "approve_unit_by_policy",
     "assume_intent",
+    "carry_hold_role",
+    "carry_install_role",
     "carry_review",
     "check_criterion",
     "clarify_intent",
@@ -15562,6 +15717,8 @@
    ],
    "derive": [],
    "actions": [
+    "carry_hold_role",
+    "carry_install_role",
     "close_install",
     "mark_merge_installed",
     "record_release_plan",

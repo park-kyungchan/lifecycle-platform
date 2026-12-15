@@ -13,15 +13,16 @@ rows the old actions added in between.
 
 The engine is $ONT_BIN (default `ont`), always with --store; every `action apply` runs with the
 fixed --client migrate and the fixed member role `deliver` in each request, and without ONT_AGENT and ONT_ROLE,
-so the action id derived from a request id is the same whoever runs it. It prints one line of JSON, {"carried": n, "already": m}, and exits
-0 only when every row ended applied or already done.
+so the action id derived from a request id is the same whoever runs it. It prints one line of JSON,
+{"carried": n, "already": m, "without_role": k} (k: the rows of version 42's step whose own apply has no role in the
+action log, left without one), and exits 0 only when every row ended applied or already done.
 """
 import json
 import os
 import subprocess
 import sys
 
-HIGHEST = 41
+HIGHEST = 42
 ONT = os.environ.get('ONT_BIN', 'ont')
 ENV = {k: v for k, v in os.environ.items() if k not in ('ONT_AGENT', 'ONT_ROLE')}
 
@@ -105,11 +106,97 @@ def step_10(store):
             already += 1
         else:
             carried += 1
-    return carried, already, failed
+    return carried, already, failed, 0
+
+
+def found_all(store, object_type, where):
+    """Every id of a type that a search finds, page after page; the count is held against aggregate."""
+    found, continuation = [], None
+    while True:
+        query = {'object_type': object_type, 'where': where}
+        if continuation:
+            query['continuation'] = continuation
+        result = read(store, ['search'], query)
+        if result['basis'].get('qualified') is not True:
+            raise Stop('search not qualified: %s' % json.dumps(result['basis']))
+        found += [o['id'] for o in result['objects']]
+        continuation = result.get('continuation')
+        if not continuation:
+            break
+    counted = sum(g['count'] for g in read(store, ['aggregate'], {'object_type': object_type, 'where': where, 'metrics': ['count']})['groups'])
+    if counted != len(found):
+        raise Stop('search read %d rows of %s, aggregate counts %d' % (len(found), object_type, counted))
+    return found
+
+
+def id_key(ident):
+    """One object's id as one hashable value: its namespace is an object."""
+    return json.dumps([ident['namespace'], ident['native_key']], sort_keys=True)
+
+
+def logged_roles(store, action_type, object_type):
+    """The role the action log keeps for the actor of each applied `action_type`, by the id of the `object_type` its
+    edits name (None for an apply whose actor has no role), and how many rows of it the log withheld."""
+    roles, withheld, continuation = {}, 0, None
+    while True:
+        query = {'action_type': action_type, 'outcome': 'applied', 'limit': 1000}
+        if continuation:
+            query['continuation'] = continuation
+        result = read(store, ['log'], query)
+        withheld += result.get('withheld') or 0
+        for row in result['rows']:
+            role = (row.get('actor') or {}).get('role') or None
+            for edit in row.get('edits') or []:
+                ident = edit['id']
+                if ident['object_type'] == object_type:
+                    roles.setdefault(id_key(ident), role)
+        if result.get('continuation') in (None, continuation):
+            break
+        continuation = result['continuation']
+    return roles, withheld
+
+
+def step_42(store):
+    """Each install and each lifted hold without a role keeps the role the action log keeps for its own start_install
+    or lift_hold apply, applied as `deliver` with role_from `log` (carry_install_role, carry_hold_role); a row whose
+    apply has no logged role (or one over the 40 bytes of `role`) keeps none and is counted. A row that has a role is
+    never changed."""
+    carried = already = failed = without = 0
+    for object_type, action_type, carry, where in (
+            ('install', 'start_install', 'carry_install_role', {'in': ['status', ['running', 'closed']]}),
+            ('hold', 'lift_hold', 'carry_hold_role', {'eq': ['status', 'lifted']})):
+        roles, withheld = logged_roles(store, action_type, object_type)
+        if withheld:
+            print('%s: the log withheld %d rows; their %s rows stay without a role' % (action_type, withheld, object_type), file=sys.stderr)
+        for ident in found_all(store, object_type, where):
+            head = read(store, ['get'], {'id': ident})['objects'][0]['observations'][-1]['fields']
+            fields = {name: value.get('value') for name, value in head.items()}
+            if fields.get('role'):
+                already += int(fields.get('role_from') == 'log')
+                continue
+            role = roles.get(id_key(ident))
+            key = ident['native_key']
+            if role and len(role.encode()) > 40:
+                print('%s %s: the logged role is over 40 bytes; the row stays without a role' % (object_type, key), file=sys.stderr)
+                role = None
+            if not role:
+                without += 1
+                continue
+            code, answer = ont(store, ['action', 'apply'], {'action_type': carry, 'request_id': 'migrate-42-%s-%s' % (object_type, key),
+                                                            'parameters': {object_type: ident, 'role': role}})
+            result = answer.get('result', answer)
+            if code != 0:
+                failed += 1
+                print('%s %s: %s' % (carry, key, json.dumps(answer)[:300]), file=sys.stderr)
+            elif result.get('outcome') == 'already_applied':
+                already += 1
+            else:
+                carried += 1
+    return carried, already, failed, without
 
 
 def empty_step(store):
-    return 0, 0, 0
+    return 0, 0, 0, 0
 
 
 # One step per version: the step of version v carries a store from v - 1 to v.
@@ -117,7 +204,7 @@ STEPS = {1: empty_step, 2: empty_step, 3: empty_step, 4: empty_step, 5: empty_st
          8: empty_step, 9: empty_step, 10: step_10, 11: empty_step, 12: empty_step, 13: empty_step, 14: empty_step,
          15: empty_step, 16: empty_step, 17: empty_step, 18: empty_step, 19: empty_step, 20: empty_step, 21: empty_step, 22: empty_step, 23: empty_step, 24: empty_step,
          25: empty_step, 26: empty_step, 27: empty_step, 28: empty_step, 29: empty_step, 30: empty_step, 31: empty_step, 32: empty_step, 33: empty_step, 34: empty_step, 35: empty_step, 36: empty_step,
-         37: empty_step, 38: empty_step, 39: empty_step, 40: empty_step, 41: empty_step}
+         37: empty_step, 38: empty_step, 39: empty_step, 40: empty_step, 41: empty_step, 42: step_42}
 assert sorted(STEPS) == list(range(1, HIGHEST + 1))
 
 
@@ -133,16 +220,16 @@ def main(argv):
     if after > HIGHEST or before >= after:
         print(json.dumps({'status': 'unknown_pair'}))
         return 2
-    carried = already = failed = 0
+    carried = already = failed = without = 0
     try:
         for version in range(max(before, 0) + 1, after + 1):
-            c, a, f = STEPS[version](store)
-            carried, already, failed = carried + c, already + a, failed + f
+            c, a, f, w = STEPS[version](store)
+            carried, already, failed, without = carried + c, already + a, failed + f, without + w
     except Stop as stop:
         print('migrate: %s' % stop, file=sys.stderr)
-        print(json.dumps({'carried': carried, 'already': already}))
+        print(json.dumps({'carried': carried, 'already': already, 'without_role': without}))
         return 1
-    print(json.dumps({'carried': carried, 'already': already}))
+    print(json.dumps({'carried': carried, 'already': already, 'without_role': without}))
     return 0 if failed == 0 else 1
 
 
