@@ -21,6 +21,7 @@ The contract of each kept verb is its specification under `specs/ap/`; its secti
 | `door` | `ap door <socket>` | `specs/ap/door.md` |
 | `gate` | `ap gate < request.json` | `specs/ap/gate.md`, section "The gate" |
 | `merge` | `ap merge request\|run\|status\|withdraw\|approve` | `specs/ap/merge.md`, section "The merge train" |
+| `wave` | `ap wave <brief\|result> <wave> [--store <path>] [--text]` | `specs/ap/wave.md`, section "One wave" |
 | `review` | `ap review <start\|close\|revoke> < request.json` | `specs/ap/review.md`, section "One review" |
 | `unit` (a request on standard input) | `ap unit < request.json` | sections "One unit", "One case" |
 
@@ -311,3 +312,7 @@ Every apply of `ap` names its role, and the work schema's grants give each role 
 ## The merge train
 
 `ap merge request|run|status|withdraw|approve`: `specs/ap/merge.md`. `request` queues a reviewed pull-request head via `request_merge` and starts `ap-merge.service` best-effort (`worker: started|not_started`); `ap unit run` lands accepted units through this request and waits for the merge to close (`specs/ap/merge.md` R15, `specs/ap/unit-run.md` R30–R31); `run [--once]` holds `/var/lib/agent-platform/merge.lock` (or `AP_MERGE_LOCK`), builds deterministic candidates via `accept::merge_tree_kept` and `git commit-tree` with the `Merge-Attempt` trailer, waits for required checks (`up_to_date` head check or `machine_merge` train branch check), applies `permit_landing`, lands without bypass or force push (with PR base re-sync and GH013 handling in `machine_merge`), reads back the branch before `close_merge`, applies `merge_unit`, starts `ap-deliver.service` best-effort, deletes the train branch, and recovers started merges across restarts; `status [--text]` prints the queue and why its first merge waits; `withdraw` and `approve` withdraw a queued merge or approve a guarded overlap closed `needs_approval`.
+
+## One wave
+
+`ap wave brief <wave> [--store <path>] [--text]` and `ap wave result <wave> [--store <path>] [--text]`: `specs/ap/wave.md`. Strictly read-only wave views backed by `work@42` SQL functions (`sql_wave_brief`, `sql_wave_result`, `sql_open_questions`) and qualified `ont search` reads of the wave's units and routed requests, with zero writes and no finding or lesson scan.

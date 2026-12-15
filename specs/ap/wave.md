@@ -1,0 +1,26 @@
+# One wave: `ap wave brief` and `ap wave result`
+
+Purpose: a Lead starts and closes a wave from one read-only command against the work store, instead of reading prose kickoff files or writing prose results files.
+
+## Requirements
+
+- R1: `ap wave` is a top-level verb with two read-only subcommands: `ap wave brief <wave> [--store <path>] [--text]` and `ap wave result <wave> [--store <path>] [--text]`. `ap --help` lists `wave` with its forms and README heading `"One wave"` (`specs/ap/verbs.md#R1`), and `ap wave --help` prints the usage of both subcommands on standard output and exits 0 (`specs/ap/verbs.md#R2`).
+- R2: Any other argument list under `ap wave` — including a missing or unknown subcommand (such as `plan`, `open`, `take`, `block`, `close`), a missing, empty, option-shaped, control-character, or repeated `<wave>`, an unknown or repeated flag (`--store`, `--text`), or a `--store` value that is missing or not an absolute path — is refused before any call to the store with `{"error":{"code":"usage","field":"args","detail":null}}` on standard error, nothing on standard output, and exit 2.
+- R3: Both subcommands are strictly read-only: they write no files, apply or validate no store actions, and perform no finding or lesson scan and no page tool-name scan. `brief` calls only `ont fn sql_wave_brief`, `ont fn sql_open_questions`, and `ont search` on `unit` and `request`; `result` calls only `ont fn sql_wave_brief` and `ont fn sql_wave_result`.
+- R4: Both `brief` and `result` query `ont fn sql_wave_brief` with `{"wave": "<wave>"}` first. When `sql_wave_brief` returns an empty array, the command makes no further store calls and refuses with `{"error":{"code":"unknown_wave","field":"wave","detail":null}}` on standard error, nothing on standard output, and exit 2.
+- R5: `ap wave brief <wave>` prints one compact JSON object on standard output and exits 0: `{"status":"ok","wave","intent","number","priority","state","design":{"path","heading","digest"},"plan_digest","limits","limits_extra","lead_session","lead_lease_until","units","requests","open_questions"}`. Optional string fields that `sql_wave_brief` returns as empty strings (`plan_digest`, `limits_extra`, `lead_session`, `lead_lease_until`) are emitted as `null`; `open_questions` holds every row returned by `ont fn sql_open_questions` for `{"wave": "<wave>"}`.
+- R6: The `units` array of `ap wave brief` selects every `unit` whose `wave_ref` names `<wave>`, or whose `wave_ref` is absent while `wave` equals the wave's integer `number` and `intent` equals the wave's `intent`. Units are ordered topologically by intra-wave `depends_on` edges with ascending unit key tie-breaking (any remaining cycle members follow in ascending key order). Each element has the fields `{"unit","state","class","kind","pull_request","merged_commit","stop_cause"}`.
+- R7: The `requests` array of `ap wave brief` selects every `request` with `status` `"current"` routed to the wave's intent (`route` `"intent"` with matching `intent`, or `route` `"subject"` with `subject` naming that `intent`) or routed directly to `<wave>` (`route` `"subject"` with `subject` naming that `wave`), ordered by `(said_at, request)` ascending. Each element has the fields `{"request","kind","said_at","words_verified"}`.
+- R8: `ap wave brief <wave> --text` prints a concise deterministic plain-text summary of the same fields (wave identity and state, design path/heading/digest, `plan_digest`, `limits`, optional `limits_extra`, lease, units in order, routed requests, and open questions), replacing control characters in stored text with spaces.
+- R9: `ap wave result <wave>` calls `ont fn sql_wave_brief` and `ont fn sql_wave_result` for `{"wave": "<wave>"}` and prints one compact JSON object on standard output (exit 0): `{"status":"ok","wave","intent","state","opened_at","ended_at","end_reason","summary":{"units","units_merged","units_open","decisions","open_questions"},"rows"}`, where empty `ended_at` or `end_reason` is normalized to `null` and `rows` holds every row returned by `sql_wave_result`. With `--text`, it prints a concise deterministic derived wave result table covering the header, optional `end_reason`, summary counts, and every row (`kind`, `key`, `state`, `at`, `detail`) with control characters scrubbed to spaces.
+- R10: Remote store configuration (`AP_STORE_URL` or policy `store_url`, bypassed by `--store <path>`) routes reads through the remote client transport (`specs/ap/client.md#R1`). Store refusals (unwrapped to the engine error code), unreadable answers (`store_answer_unreadable`), unqualified search pages (`store_answer_unqualified`), and external process or transport errors print `{"error":{"code","field","detail"}}` on standard error and exit 2; a failed write to standard output exits 4.
+
+## Interface
+
+`ap wave brief <wave> [--store <path>] [--text]` and `ap wave result <wave> [--store <path>] [--text]`. Backed by `work@42` SQL functions `sql_wave_brief`, `sql_wave_result`, and `sql_open_questions`, plus qualified `ont search` reads on `unit` and `request`.
+
+## Not included
+
+- Write subcommands (`open`, `take`, `block`, `close`) and `ap wave plan`.
+- Lesson finding scans or page tool-name scans.
+- `ap program` or `ap lead` commands.
