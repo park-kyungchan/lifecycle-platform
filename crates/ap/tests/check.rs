@@ -1367,6 +1367,15 @@ fn r9_the_target_persists_per_worktree_and_one_worktree_waits_for_itself() {
     let out = w.ap(&[&[o.as_str()][..], &mark].concat());
     assert_eq!(lines(&out.stdout), ["none"], "{out:?}");
     // The lock of one worktree held: its call waits to its timeout; another's runs meanwhile.
+    // On `flock -w` timeout, pause past whole-second truncation and small backward host clock
+    // steps so `pc.sh`'s second-granular `[ $(($(date +%s) - start)) -ge "$limit" ]` check
+    // reliably takes `out_of_time` (124) instead of falling through to `pc_lost`.
+    write(
+        &w.p("pc/bin/flock"),
+        "#!/bin/sh\nif [ -x /usr/bin/flock ]; then /usr/bin/flock \"$@\"; else /bin/flock \"$@\"; fi\n\
+         rc=$?\nif [ \"$rc\" -ne 0 ]; then case \" $* \" in *\" -w \"*) sleep 2 ;; esac; fi\nexit \"$rc\"\n",
+        0o755,
+    );
     fs::create_dir_all(w.p("pc/work/locks")).unwrap();
     let held = fs::File::create(w.p(&format!("pc/work/locks/{}", w.key(&w.repo)))).unwrap();
     rustix::fs::flock(&held, rustix::fs::FlockOperation::LockExclusive).unwrap();
