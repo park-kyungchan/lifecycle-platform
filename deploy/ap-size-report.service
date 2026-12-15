@@ -1,0 +1,25 @@
+[Unit]
+Description=Daily ontology store size and agents.slice memory report
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-size-report --store-dir /var/lib/ontology-platform/ont/v2 --load-series /var/lib/agent-platform/measure/load.jsonl --output /var/lib/agent-platform/measure/size-report.jsonl
+Slice=agents.slice
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=15%
+TimeoutStartSec=300
+Environment=TZ=UTC
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+NoNewPrivileges=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+ProtectSystem=full

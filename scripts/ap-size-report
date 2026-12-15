@@ -1,0 +1,487 @@
+#!/usr/bin/env python3
+"""Daily ontology store size and agents.slice memory report (scripts/ap-size-report, specs/ap/measure.md R30).
+
+  python3 -I -B scripts/ap-size-report [--store-dir <dir>] [--load-series <path>]
+      [--output <path>] [--window-days <n>] [--work-backend sqlite|pg] [--print]
+
+Reads every `*.sqlite` domain file in --store-dir strictly read-only (URI `mode=ro`, never writes
+stores) and reads --load-series over the trailing --window-days window. Appends one compact JSON
+line (mode 0600, exclusive lock, fsync, 30/31-day retention like `ap-load-series`) holding:
+  - `at`: UTC time of the report to the second (`YYYY-MM-DDTHH:MM:SSZ`)
+  - `work_backend`: `"sqlite"` or `"pg"`
+  - `domains`: map of domain name -> {
+      `live_heads_by_type`: {type: count of heads with retracted = 0},
+      `table_bytes`: {table_name: bytes from dbstat (table + its indexes)},
+      `fn_p95_ms`: {function: {"count": int, "median_ms": float, "p95_ms": float}},
+      `partition_triggers`: tables with bytes > 5 GiB (H4),
+      `typed_column_triggers`: fired only when work_backend != "sqlite" and
+        (total live heads > 100,000 or any function p95_ms > 100.0), carrying
+        `generated_column_speedup: null` (H5)
+    }
+  - `agents_slice`: {
+      `window_days`, `samples`, `p99_anon_plus_kernel_bytes`, `p99_anon_bytes`, `p99_file_bytes`,
+      `max_high_events`, `high_events_delta`, `recommended_slice_ceiling_bytes`,
+      `memory_max_cap_bytes`: 5368709120,
+      `host_budget_cap_bytes`: 6979321856,
+      `ap_pg_limit_bytes`: 1610612736
+    }
+
+Exits 0 (prints nothing unless --print). On error prints one line `error: ...` to stderr and exits 1.
+"""
+import argparse
+import datetime as dt
+import fcntl
+import json
+import math
+import os
+import sqlite3
+import statistics
+import sys
+import urllib.parse
+from pathlib import Path
+
+DEFAULT_STORE_DIR = "/var/lib/ontology-platform/ont/v2"
+DEFAULT_LOAD_SERIES = "/var/lib/agent-platform/measure/load.jsonl"
+DEFAULT_OUTPUT = "/var/lib/agent-platform/measure/size-report.jsonl"
+DEFAULT_WINDOW_DAYS = 3
+DEFAULT_WORK_BACKEND = "sqlite"
+
+KEEP = dt.timedelta(days=30)
+REWRITE_AFTER = dt.timedelta(days=31)
+AT_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+PARTITION_THRESHOLD_BYTES = 5 * 1024 * 1024 * 1024  # 5 GiB (5368709120)
+TYPED_COLUMN_HEADS_THRESHOLD = 100_000
+TYPED_COLUMN_FN_P95_MS_THRESHOLD = 100.0
+
+SLICE_HEADROOM_BYTES = 512 * 1024 * 1024  # 512 MiB (536870912)
+MEMORY_MAX_CAP_BYTES = 5 * 1024 * 1024 * 1024  # 5 GiB (5368709120)
+AP_PG_LIMIT_BYTES = 1536 * 1024 * 1024  # 1.5 GiB (1610612736)
+HOST_BUDGET_CAP_BYTES = MEMORY_MAX_CAP_BYTES + AP_PG_LIMIT_BYTES  # 6.5 GiB (6979321856)
+
+
+class RewriteError(Exception):
+    pass
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def nearest_rank_percentile(sorted_values: list[int | float], pct: float) -> int | float:
+    """Nearest-rank percentile on a non-empty ascending list."""
+    n = len(sorted_values)
+    idx = max(0, min(n - 1, math.ceil((pct / 100.0) * n) - 1))
+    return sorted_values[idx]
+
+
+def parse_at(line: bytes) -> dt.datetime | None:
+    try:
+        at = json.loads(line)["at"]
+        return dt.datetime.strptime(at, AT_FORMAT).replace(tzinfo=dt.timezone.utc)
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def open_sqlite_ro(path: Path) -> sqlite3.Connection:
+    """Open a SQLite file strictly read-only via URI mode=ro."""
+    encoded = urllib.parse.quote(str(path), safe="/")
+    uri = f"file:{encoded}?mode=ro"
+    return sqlite3.connect(uri, uri=True, timeout=5.0)
+
+
+def read_table_bytes(con: sqlite3.Connection) -> dict[str, int]:
+    """Per-table byte sizes (table + indexes) via dbstat, falling back to 0 if dbstat is absent."""
+    try:
+        rows = con.execute(
+            """
+            SELECT s.tbl_name, COALESCE(SUM(d.pgsize), 0)
+            FROM sqlite_schema s
+            LEFT JOIN dbstat d ON d.name = s.name
+            WHERE s.type IN ('table', 'index') AND s.tbl_name NOT LIKE 'sqlite_%'
+            GROUP BY s.tbl_name
+            ORDER BY s.tbl_name
+            """
+        ).fetchall()
+        return {str(name): int(size) for name, size in rows}
+    except sqlite3.OperationalError as exc:
+        if "dbstat" not in str(exc).lower():
+            raise
+        rows = con.execute(
+            """
+            SELECT DISTINCT tbl_name
+            FROM sqlite_schema
+            WHERE type = 'table' AND tbl_name NOT LIKE 'sqlite_%'
+            ORDER BY tbl_name
+            """
+        ).fetchall()
+        return {str(name): 0 for (name,) in rows}
+
+
+def evaluate_partition_triggers(table_bytes: dict[str, int]) -> list[dict]:
+    triggers: list[dict] = []
+    for table, nbytes in sorted(table_bytes.items()):
+        if nbytes > PARTITION_THRESHOLD_BYTES:
+            triggers.append(
+                {
+                    "table": table,
+                    "bytes": nbytes,
+                    "threshold_bytes": PARTITION_THRESHOLD_BYTES,
+                }
+            )
+    return triggers
+
+
+def evaluate_typed_column_triggers(
+    work_backend: str,
+    live_heads_by_type: dict[str, int],
+    fn_p95_ms: dict[str, dict],
+) -> list[dict]:
+    if work_backend == "sqlite":
+        return []
+    triggers: list[dict] = []
+    total_live_heads = sum(live_heads_by_type.values())
+    if total_live_heads > TYPED_COLUMN_HEADS_THRESHOLD:
+        triggers.append(
+            {
+                "reason": "live_heads",
+                "live_heads": total_live_heads,
+                "threshold": TYPED_COLUMN_HEADS_THRESHOLD,
+                "generated_column_speedup": None,
+            }
+        )
+    for fn_name, stats in sorted(fn_p95_ms.items()):
+        if stats["p95_ms"] > TYPED_COLUMN_FN_P95_MS_THRESHOLD:
+            triggers.append(
+                {
+                    "reason": "fn_p95_ms",
+                    "function": fn_name,
+                    "p95_ms": stats["p95_ms"],
+                    "threshold_ms": TYPED_COLUMN_FN_P95_MS_THRESHOLD,
+                    "generated_column_speedup": None,
+                }
+            )
+    return triggers
+
+
+def inspect_domain(path: Path, work_backend: str) -> dict:
+    con = open_sqlite_ro(path)
+    try:
+        live_rows = con.execute(
+            "SELECT type, COUNT(*) FROM heads WHERE retracted = 0 GROUP BY type ORDER BY type"
+        ).fetchall()
+        live_heads_by_type = {str(t): int(c) for t, c in live_rows}
+
+        table_bytes = read_table_bytes(con)
+
+        fn_rows = con.execute(
+            "SELECT function, elapsed_ms FROM fn_calls WHERE elapsed_ms IS NOT NULL ORDER BY function, elapsed_ms"
+        ).fetchall()
+    finally:
+        con.close()
+
+    by_fn: dict[str, list[float]] = {}
+    for fn_name, elapsed in fn_rows:
+        by_fn.setdefault(str(fn_name), []).append(float(elapsed))
+
+    fn_p95_ms: dict[str, dict] = {}
+    for fn_name in sorted(by_fn):
+        vals = by_fn[fn_name]
+        fn_p95_ms[fn_name] = {
+            "count": len(vals),
+            "median_ms": round(float(statistics.median(vals)), 2),
+            "p95_ms": round(float(nearest_rank_percentile(vals, 95.0)), 2),
+        }
+
+    partition_triggers = evaluate_partition_triggers(table_bytes)
+    typed_column_triggers = evaluate_typed_column_triggers(
+        work_backend, live_heads_by_type, fn_p95_ms
+    )
+
+    return {
+        "live_heads_by_type": live_heads_by_type,
+        "table_bytes": table_bytes,
+        "fn_p95_ms": fn_p95_ms,
+        "partition_triggers": partition_triggers,
+        "typed_column_triggers": typed_column_triggers,
+    }
+
+
+def inspect_store_dir(store_dir: Path, work_backend: str) -> dict[str, dict]:
+    if not store_dir.exists():
+        raise OSError(f"store directory does not exist: {store_dir}")
+    if not store_dir.is_dir():
+        raise OSError(f"store path is not a directory: {store_dir}")
+    domains: dict[str, dict] = {}
+    for path in sorted(store_dir.glob("*.sqlite")):
+        if not path.is_file():
+            continue
+        domains[path.stem] = inspect_domain(path, work_backend)
+    return domains
+
+
+def summarize_agents_slice(load_series_path: Path, now: dt.datetime, window_days: int) -> dict:
+    cutoff = now.astimezone(dt.timezone.utc) - dt.timedelta(days=window_days)
+    anon_plus_kernel_vals: list[int] = []
+    anon_vals: list[int] = []
+    file_vals: list[int] = []
+    high_series: list[tuple[dt.datetime, int, int]] = []
+
+    try:
+        handle = open(load_series_path, "r", encoding="utf-8")
+    except FileNotFoundError:
+        handle = None
+
+    if handle is not None:
+        with handle:
+            for idx, raw in enumerate(handle):
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    row = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                at_raw = row.get("at")
+                if not isinstance(at_raw, str):
+                    continue
+                try:
+                    sample_at = dt.datetime.strptime(at_raw, AT_FORMAT).replace(tzinfo=dt.timezone.utc)
+                except ValueError:
+                    continue
+                if sample_at < cutoff:
+                    continue
+                sl = row.get("agents_slice")
+                if not isinstance(sl, dict):
+                    continue
+                current_b = sl.get("current_bytes")
+                anon_b = sl.get("anon_bytes")
+                file_b = sl.get("file_bytes")
+                high_ev = sl.get("high_events")
+                if not (_is_int(current_b) and _is_int(anon_b) and _is_int(file_b) and _is_int(high_ev)):
+                    continue
+                kernel_b = sl.get("kernel_bytes")
+                if _is_int(kernel_b):
+                    apk = anon_b + kernel_b
+                else:
+                    apk = max(0, current_b - file_b)
+                anon_plus_kernel_vals.append(apk)
+                anon_vals.append(anon_b)
+                file_vals.append(file_b)
+                high_series.append((sample_at, idx, high_ev))
+
+    samples = len(anon_plus_kernel_vals)
+    if samples > 0:
+        anon_plus_kernel_vals.sort()
+        anon_vals.sort()
+        file_vals.sort()
+        high_series.sort(key=lambda item: (item[0], item[1]))
+        p99_apk = int(nearest_rank_percentile(anon_plus_kernel_vals, 99.0))
+        p99_anon = int(nearest_rank_percentile(anon_vals, 99.0))
+        p99_file = int(nearest_rank_percentile(file_vals, 99.0))
+        max_high = max(item[2] for item in high_series)
+        high_delta = max(0, high_series[-1][2] - high_series[0][2])
+        recommended = min(p99_apk + SLICE_HEADROOM_BYTES, MEMORY_MAX_CAP_BYTES)
+    else:
+        p99_apk = None
+        p99_anon = None
+        p99_file = None
+        max_high = None
+        high_delta = None
+        recommended = None
+
+    return {
+        "window_days": window_days,
+        "samples": samples,
+        "p99_anon_plus_kernel_bytes": p99_apk,
+        "p99_anon_bytes": p99_anon,
+        "p99_file_bytes": p99_file,
+        "max_high_events": max_high,
+        "high_events_delta": high_delta,
+        "recommended_slice_ceiling_bytes": recommended,
+        "memory_max_cap_bytes": MEMORY_MAX_CAP_BYTES,
+        "host_budget_cap_bytes": HOST_BUDGET_CAP_BYTES,
+        "ap_pg_limit_bytes": AP_PG_LIMIT_BYTES,
+    }
+
+
+def open_locked(path: str) -> int:
+    """Open path for append under an exclusive lock, creating it 0600 when absent."""
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    while True:
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+            os.fchmod(fd, 0o600)
+        except FileExistsError:
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CLOEXEC)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            if os.fstat(fd).st_ino == os.stat(path).st_ino:
+                return fd
+        except FileNotFoundError:
+            pass
+        except BaseException:
+            os.close(fd)
+            raise
+        os.close(fd)
+
+
+def rewrite_due(path: str, now: dt.datetime) -> bool:
+    """True when the oldest dated line of path is more than REWRITE_AFTER old."""
+    with open(path, "rb") as handle:
+        for line in handle:
+            at = parse_at(line)
+            if at is not None:
+                return now - at > REWRITE_AFTER
+    return False
+
+
+def rewrite(path: str, now: dt.datetime) -> int:
+    """Write lines not older than KEEP to a new 0600 file and rename it over path."""
+    cutoff = now - KEEP
+    directory = os.path.dirname(os.path.abspath(path))
+    tmp = os.path.join(directory, f".{os.path.basename(path)}.{os.getpid()}.tmp")
+    dropped = 0
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as out, open(path, "rb") as src:
+            for line in src:
+                at = parse_at(line)
+                if at is not None and at < cutoff:
+                    dropped += 1
+                    continue
+                out.write(line)
+            out.flush()
+            os.fsync(out.fileno())
+        os.rename(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+    dfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+    return dropped
+
+
+def append(path: str, payload: dict, now: dt.datetime) -> str:
+    """Append one compact JSON line under lock, fsync, and enforce 30/31-day retention."""
+    text = json.dumps(payload, separators=(",", ":"))
+    line = (text + "\n").encode("utf-8")
+    fd = open_locked(path)
+    try:
+        written = os.write(fd, line)
+        if written != len(line):
+            raise OSError(f"short write ({written} of {len(line)} bytes)")
+        os.fsync(fd)
+        if rewrite_due(path, now):
+            try:
+                rewrite(path, now)
+            except OSError as exc:
+                raise RewriteError(exc) from exc
+    finally:
+        os.close(fd)
+    return text
+
+
+def build_report(
+    store_dir: Path,
+    load_series: Path,
+    now: dt.datetime,
+    window_days: int,
+    work_backend: str,
+) -> dict:
+    utc_now = now.astimezone(dt.timezone.utc)
+    domains = inspect_store_dir(store_dir, work_backend)
+    agents_slice = summarize_agents_slice(load_series, utc_now, window_days)
+    return {
+        "at": utc_now.strftime(AT_FORMAT),
+        "work_backend": work_backend,
+        "domains": domains,
+        "agents_slice": agents_slice,
+    }
+
+
+def _err(msg: str) -> int:
+    detail = " ".join(str(msg).splitlines())
+    print(f"error: {detail}", file=sys.stderr)
+    return 1
+
+
+def main(argv: list[str] | None = None, now: dt.datetime | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Append one daily ontology store size and agents.slice memory report."
+    )
+    parser.add_argument(
+        "--store-dir",
+        default=DEFAULT_STORE_DIR,
+        help=f"Directory of ontology *.sqlite domain files (default: {DEFAULT_STORE_DIR})",
+    )
+    parser.add_argument(
+        "--load-series",
+        default=DEFAULT_LOAD_SERIES,
+        help=f"Path to ap-load-series JSONL file (default: {DEFAULT_LOAD_SERIES})",
+    )
+    parser.add_argument(
+        "--output",
+        default=DEFAULT_OUTPUT,
+        help=f"JSONL file to append to (default: {DEFAULT_OUTPUT})",
+    )
+    parser.add_argument(
+        "--window-days",
+        type=int,
+        default=DEFAULT_WINDOW_DAYS,
+        help=f"Trailing window in days for agents.slice p99 (default: {DEFAULT_WINDOW_DAYS})",
+    )
+    parser.add_argument(
+        "--work-backend",
+        choices=("sqlite", "pg"),
+        default=DEFAULT_WORK_BACKEND,
+        help=f"Active work store backend (default: {DEFAULT_WORK_BACKEND})",
+    )
+    parser.add_argument(
+        "--print",
+        dest="do_print",
+        action="store_true",
+        help="Print the compact JSON line to standard output after appending",
+    )
+    args = parser.parse_args(argv)
+
+    if args.window_days < 1:
+        return _err(f"--window-days must be >= 1, got {args.window_days}")
+
+    now_utc = (now or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
+
+    try:
+        report = build_report(
+            Path(args.store_dir),
+            Path(args.load_series),
+            now_utc,
+            args.window_days,
+            args.work_backend,
+        )
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        return _err(f"failed to build size report: {exc}")
+
+    try:
+        line_text = append(args.output, report, now_utc)
+    except RewriteError as exc:
+        return _err(f"failed to rewrite {args.output}: {exc}")
+    except OSError as exc:
+        return _err(f"failed to write {args.output}: {exc}")
+
+    if args.do_print:
+        print(line_text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

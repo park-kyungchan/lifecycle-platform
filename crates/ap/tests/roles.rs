@@ -353,6 +353,7 @@ fn every_service_names_its_role() {
                 | "ont-serve"
                 | "ap-disk-series"
                 | "ap-load-series"
+                | "ap-size-report"
                 | "ap-pg"
                 | "ap-pg-dump"
                 | "ap-store-archive"
