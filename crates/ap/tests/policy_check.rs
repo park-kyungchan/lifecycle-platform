@@ -1169,7 +1169,7 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         for size in ["small", "large"] {
             for role in ["implementer", "verifier"] {
                 let tier = &row[size][role];
-                // Claude only: schema units run implementer and verifier on claude/opus; every other kind runs
+                // Claude only (owner request act-rq-889623a0c573ff82b6c55982a27951dc): schema units run implementer and verifier on claude/opus; every other kind runs
                 // its implementers on claude/sonnet, verified on claude/opus; no row names agy or codex.
                 let lowest = match (kind.as_str(), size, role) {
                     ("schema", _, _) => json!(["claude", "opus"]),
