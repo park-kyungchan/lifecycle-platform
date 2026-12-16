@@ -189,6 +189,9 @@ struct F {
     /// A stand-in PC that answers the ping, the probe and the fetch, and runs the stage: without it
     /// every `tailscale` call fails.
     pc_ready: bool,
+    /// The wall clock the fake host answers (None: the real one); a test that compares a time the
+    /// tool stamps holds it fixed, so that a step of the host's clock cannot move it.
+    wall: Option<std::time::SystemTime>,
 }
 impl F {
     fn new() -> Self {
@@ -248,6 +251,7 @@ impl F {
             argvs: vec![],
             tailscale: vec![],
             pc_ready: false,
+            wall: None,
         };
         let fake_ts = f.t.join("bin/tailscale");
         std::fs::write(&fake_ts, FAKE_TAILSCALE).unwrap();
@@ -891,6 +895,9 @@ impl System for F {
     }
     fn environment(&self) -> Vec<(String, String)> {
         self.env.clone()
+    }
+    fn wall(&self) -> std::time::SystemTime {
+        self.wall.unwrap_or_else(std::time::SystemTime::now)
     }
 }
 fn code(r: &Refusal) -> (String, String) {
@@ -2564,15 +2571,14 @@ fn leftover_close_run_writes_duration_and_page_look_names_writer_author_run() {
     );
     f.alive.insert(SCOPE.into());
     f.says(&[F::good()]);
-    let before_wall = std::time::SystemTime::now()
+    // The host's wall clock at the close is the fake's, held at one second, so that the expected
+    // duration does not depend on a host clock that may step during the run.
+    let wall = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
+    f.wall = Some(std::time::UNIX_EPOCH + Duration::from_secs(wall));
     let (v, _) = f.ok();
-    let after_wall = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
     assert_eq!(v["end"], "accept", "{v}");
     // 1. Leftover `close_run` carries `duration_seconds` computed from record's `start` to close wall time.
     let leftover_rec: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -2585,10 +2591,10 @@ fn leftover_close_run_writes_duration_and_page_look_names_writer_author_run() {
     let dur = close_run9["parameters"]["duration_seconds"]
         .as_u64()
         .expect("duration_seconds integer");
-    assert!(
-        dur >= before_wall.saturating_sub(start_secs)
-            && dur <= after_wall.saturating_sub(start_secs),
-        "duration_seconds {dur} out of expected range"
+    assert_eq!(
+        dur,
+        wall - start_secs,
+        "duration_seconds {dur} is not the close wall time less the record's start"
     );
     // 2. `ap unit write`'s look writes `runtime`, `family`, `author_run` and `author_family`
     //    from the writer stage's run record (`2.amend.json.run.json`).

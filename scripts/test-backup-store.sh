@@ -84,7 +84,7 @@ FAKE
 chmod +x "$fake/ont" "$fake/rclone" "$fakegpg/gpg"
 # the home of the user running the script must stay untouched: HOME is an empty directory, GNUPGHOME names nothing.
 export FAKE_DIR=$t FAKE_LOG=$t/calls.log PATH="$fake:$fakegpg:$PATH" HOME=$t/home GNUPGHOME=$t/home-gnupg-env
-fails=0; ok() { echo "ok   $1"; }; bad() { echo "FAIL $1"; fails=$((fails+1)); }
+fails=0; ok() { echo "ok   $1"; }; bad() { printf 'FAIL: test-backup-store %s\n' "$(printf '%s' "$1" | tr '\n' ' ')"; fails=$((fails+1)); }
 state=$t/state\ dir; store=$t/my\ store.sqlite; echo one > "$store"
 conf() { printf '{"store":"%s","state":"%s"%s}\n' "$store" "$state" "${1:-}" > "$t/c.json"; }
 run() { AP_BACKUP_CONFIG=$t/c.json bash "$script" > "$t/out" 2> "$t/err"; rc=$?; }
@@ -153,15 +153,8 @@ form=$(ls "$t/remote/r/dir" | grep -cE '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite
   && [ "$(rec 'r["deleted"]')" = "['20200101T000000Z-0123456789ab.sqlite', '20200201T000000Z-0123456789ab.sqlite', '20200301T000000Z-0123456789ab.sqlite']" ]; } \
   && ok "pruning: 16 old of the form + 2 foreign (and odd) names: newest 14 stay, only the 3 oldest of the form deleted, foreign kept" || bad "prune rc=$rc form=$form $(cat "$state/last.json")"
 # a keep of 1 keeps only the new file of the form.
-# On the check host (AP_CHECK_HOST=pc) this case is a declared skip, row pc-check-flakes-backup: it fails there by chance
-# (finding lead-work-consolidation-check-host-flakes-20261216); the unit pc-check-flakes removes the row and this skip.
-if [ "${AP_CHECK_HOST:-}" = pc ]; then
-  echo "skip keep 1 (pc)"
-  [ -z "${CHECK_SKIPS:-}" ] || echo pc-check-flakes-backup >> "$CHECK_SKIPS"
-else
-  sleep 1; conf "$R,\"keep\":1"; echo four > "$store"; run
-  { [ "$rc" -eq 0 ] && [ "$(ls "$t/remote/r/dir" | grep -cE '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite(\.gpg)?$')" -eq 1 ] && [ -e "$t/remote/r/dir/notes.txt" ]; } && ok "keep 1 leaves the newest file of the form" || bad "keep 1 rc=$rc"
-fi
+sleep 1; conf "$R,\"keep\":1"; echo four > "$store"; run
+{ [ "$rc" -eq 0 ] && [ "$(ls "$t/remote/r/dir" | grep -cE '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite(\.gpg)?$')" -eq 1 ] && [ -e "$t/remote/r/dir/notes.txt" ]; } && ok "keep 1 leaves the newest file of the form" || bad "keep 1 rc=$rc"
 
 # keep_daily: besides the newest keep=2, the newest file of each of the newest 3 UTC days stays; the rest of the form goes.
 mkdir -p "$t/remote/r/daily"
@@ -175,17 +168,10 @@ left=$(ls "$t/remote/r/daily" | tr '\n' ' ')
   && ok "keep_daily 3 with keep 2: the new file, the newest of 2020-01-05 and of 2020-01-04 stay; 13 older deleted; foreign kept" || bad "keep_daily rc=$rc left=$left"
 conf "$R"
 # a listing of more than 64 KiB after the new name: the name is still found (no SIGPIPE of the match), the run ends 0 and prunes.
-# On the check host (AP_CHECK_HOST=pc) this case is a declared skip, row pc-check-flakes-backup: it fails there by chance
-# (finding lead-work-consolidation-check-host-flakes-20261216); the unit pc-check-flakes removes the row and this skip.
-if [ "${AP_CHECK_HOST:-}" = pc ]; then
-  echo "skip a remote listing over 64 KiB (pc)"
-  [ -z "${CHECK_SKIPS:-}" ] || echo pc-check-flakes-backup >> "$CHECK_SKIPS"
-else
-  conf "$R,\"keep\":2"; echo big > "$store"
-  LSF_EXTRA=4000 run
-  { [ "$rc" -eq 0 ] && [ "$(rec 'r["remote"]')" = copied ] && [ "$(rec 'r["code"]')" = null ] && [ "$(ls "$t/remote/r/dir" | grep -cE '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite(\.gpg)?$')" -le 2 ]; } \
-    && ok "a remote listing over 64 KiB: the name is found, exit 0, pruned" || bad "big listing rc=$rc $(cat "$t/out")"
-fi
+conf "$R,\"keep\":2"; echo big > "$store"
+LSF_EXTRA=4000 run
+{ [ "$rc" -eq 0 ] && [ "$(rec 'r["remote"]')" = copied ] && [ "$(rec 'r["code"]')" = null ] && [ "$(ls "$t/remote/r/dir" | grep -cE '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite(\.gpg)?$')" -le 2 ]; } \
+  && ok "a remote listing over 64 KiB: the name is found, exit 0, pruned" || bad "big listing rc=$rc $(cat "$t/out")"
 
 # pruning over both name forms: the plain copies of the base's script and the encrypted ones, newest keep=3 together.
 rm -rf "$t/remote/r/dir"; mkdir -p "$t/remote/r/dir/subdir"; cd "$t/remote/r/dir"
@@ -306,19 +292,28 @@ AP_BACKUP_CONFIG= bash "$script" > /dev/null 2>&1; [ "$?" -eq 2 ] && ok "an empt
 if [ -z "$realgpg" ]; then
   echo "skip round trip: gpg is not on PATH"
   [ -z "${CHECK_SKIPS:-}" ] || echo backup-round-trip >> "$CHECK_SKIPS"
-elif [ "${AP_CHECK_HOST:-}" = pc ]; then
-  # On the check host (AP_CHECK_HOST=pc) this case is a declared skip, row pc-check-flakes-backup: it fails there by chance
-  # (finding lead-work-consolidation-check-host-flakes-20261216); the unit pc-check-flakes removes the row and this skip.
-  echo "skip round trip (pc)"
-  [ -z "${CHECK_SKIPS:-}" ] || echo pc-check-flakes-backup >> "$CHECK_SKIPS"
 else
   # /tmp when it is writable; else the scratch TMPDIR (a stage's view), where the path may be too long for the socket.
   gh=$(mktemp -d /tmp/bkgpg.XXXXXX 2> /dev/null || mktemp -d "${TMPDIR:-/tmp}/g.XXXXXX"); chmod 700 "$gh"
   g() { "$realgpg" --homedir "$gh" --batch --pinentry-mode loopback --passphrase '' "$@"; }
+  # gpg_said <recipient file>: after a failed round trip, the real gpg's version and what it says to the encryption
+  # backup-store.sh makes (its options, a GnuPG home of its own), run again here; each line begins "  gpg> ".
+  gpg_said() {
+    local home=$t/said-gnupg
+    rm -rf -- "$home" "$t/said.gpg"; mkdir -m 0700 -- "$home"
+    {
+      "$realgpg" --version 2>&1 | head -n 2
+      "$realgpg" --homedir "$home" --batch --no-tty --quiet --encrypt --recipient-file "$1" --output "$t/said.gpg" -- "$store" < /dev/null 2>&1
+      echo "exit $?"
+    } | sed 's/^/  gpg> /'
+    rm -rf -- "$home" "$t/said.gpg"
+  }
   # the longest socket gpg-agent makes in its home is S.gpg-agent.browser; sun_path holds 108 bytes with the NUL, and gpg-agent refuses a path of 107.
   if [ "$((${#gh} + 1 + 19))" -gt 106 ]; then
     bad "round trip: the GnuPG home path is too long for gpg-agent's socket ($((${#gh} + 20)) > 106 bytes): $gh; set a shorter TMPDIR"
-  elif g --quick-generate-key backup-test@example.invalid default default never > /dev/null 2>&1 \
+  # The key pair is made at a fixed past time: one made now is "created in the future" for gpg, which then refuses
+  # it, whenever the clock steps back before the encryption (the check host's clock steps).
+  elif g --faked-system-time 20200101T000000 --quick-generate-key backup-test@example.invalid default default never > /dev/null 2>&1 \
       && g --export > "$t/rt.pub" 2> /dev/null && g --armor --export > "$t/rt.asc" 2> /dev/null && [ -s "$t/rt.pub" ] && [ -s "$t/rt.asc" ]; then
     rm -rf "$state" "$t/remote/r/dir"; mkdir -p "$t/remote/r/dir"; : > "$t/calls.log"; good=1
     for kind in pub asc; do
@@ -329,7 +324,7 @@ else
         && [ "$(head -c 16 "$f" | od -An -v -tx1 | tr -d ' \n')" != 53514c69746520666f726d6174203300 ] \
         && g --output "$t/rt.dec" --decrypt "$f" > /dev/null 2>&1 && cmp -s "$t/rt.dec" "$path" && cmp -s "$t/rt.dec" "$store" \
         && [ "$(sha256sum < "$t/rt.dec" | cut -c1-12)" = "$(sed -E 's/^[0-9]{8}T[0-9]{6}Z-([0-9a-f]{12})\.sqlite\.gpg$/\1/' <<< "$name")" ] \
-        && state_clean && ! grep -q PLAIN_COPIED "$t/calls.log"; } || { good=0; bad "round trip ($kind) rc=$rc name=$name $(cat "$t/out" "$t/err")"; }
+        && state_clean && ! grep -q PLAIN_COPIED "$t/calls.log"; } || { good=0; bad "round trip ($kind) rc=$rc name=$name $(cat "$t/out" "$t/err")"; gpg_said "$t/rt.$kind"; }
       rm -f "$t/rt.dec"
     done
     [ "$good" -eq 1 ] && ok "round trip: the remote file, decrypted with the test's private key, equals the backup byte for byte (binary and armored recipient), its digest begins with the 12 hex of the name, the name ends .sqlite.gpg, the file is not SQLite"

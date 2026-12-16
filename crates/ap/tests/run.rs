@@ -163,6 +163,9 @@ struct Fake {
     /// The units of launches on the PC: `systemctl stop` ends their group as a closed connection
     /// ends the PC's side (a hang-up first, then the kill).
     pc_units: std::collections::BTreeSet<String>,
+    /// The wall clock the fake answers before its shift (None: the real one); a test that compares
+    /// a time the tool stamps holds it fixed, so that a step of the host's clock cannot move it.
+    pinned_wall: Option<std::time::SystemTime>,
 }
 /// The renewal home of an `agy` launch as the call `agy --print /usage` finds it
 /// (`specs/ap/run-limits.md` R21): the modes of the copy, of its directory and of the home, the
@@ -487,6 +490,7 @@ impl Fake {
             way: Arc::new(FakeWay::default()),
             foreign: vec![],
             pc_units: Default::default(),
+            pinned_wall: None,
         }
     }
     /// How far the fake's clocks (`now` and `wall`) stand ahead of the real ones: the seconds the
@@ -838,7 +842,7 @@ impl System for Fake {
         Instant::now() + self.shift()
     }
     fn wall(&self) -> std::time::SystemTime {
-        std::time::SystemTime::now() + self.shift()
+        self.pinned_wall.unwrap_or_else(std::time::SystemTime::now) + self.shift()
     }
     fn policy_file(&self) -> Option<PathBuf> {
         self.policy.clone()
@@ -13887,9 +13891,12 @@ fn pc_r76_each_parsed_probe_of_a_unit_writes_one_reading_with_its_values_and_tim
         if let Some(file) = remove {
             std::fs::remove_file(f.t.join(file)).unwrap();
         }
-        let (r, before) = pc_unit_look(&mut f, "x.md");
+        let (r, _) = pc_unit_look(&mut f, "x.md");
+        // The host's wall clock is the fake's, held at one second, so that the time of the probe
+        // does not depend on a host clock that may step back during the call.
+        let wall = wall_ms() / 1000;
+        f.pinned_wall = Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(wall));
         let (v, status) = f.run(&r).unwrap();
-        let after = wall_ms() / 1000;
         assert_eq!(status, 0, "{v}");
         let host = if reason.is_some() { "local" } else { "pc" };
         assert_eq!(
@@ -13912,12 +13919,9 @@ fn pc_r76_each_parsed_probe_of_a_unit_writes_one_reading_with_its_values_and_tim
             (&p["cpus"], &p["load_x100"], &p["available_mb"]),
             (&json!(6), &json!(37), &json!(7812))
         );
-        // The probe's time on this host's clock, between the call's start and its end.
+        // The probe's time on this host's clock: the one second the fake's clock holds.
         let at = p["observed_at"].as_str().unwrap();
-        assert!(
-            ap::watch::utc(before).as_str() <= at && at <= ap::watch::utc(after).as_str(),
-            "{at}"
-        );
+        assert_eq!(at, ap::watch::utc(wall), "{at}");
     }
 }
 

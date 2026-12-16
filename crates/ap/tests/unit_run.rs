@@ -434,6 +434,12 @@ impl F {
     fn store_now(&mut self) -> String {
         stamp(UNIX_EPOCH + Duration::from_secs(self.store_epoch()))
     }
+    /// The time of a merge's queueing or closing, or of a review's closing: the fake store's
+    /// monotonic clock `merge_seq` seconds ahead (the caller has just advanced `merge_seq`), so
+    /// that a later one never sorts before an earlier one when the host's wall clock steps back.
+    fn seq_stamp(&mut self) -> String {
+        stamp(UNIX_EPOCH + Duration::from_secs(self.store_epoch() + self.merge_seq))
+    }
     fn p(&self, rel: &str) -> String {
         self.t.join(rel).to_string_lossy().into_owned()
     }
@@ -725,7 +731,7 @@ impl F {
             return;
         }
         self.merge_seq += 1;
-        let closed_at = stamp(SystemTime::now() + Duration::from_secs(self.merge_seq));
+        let closed_at = self.seq_stamp();
         let head = m["head"].as_str().unwrap_or_default().to_owned();
         if outcome == "ok" {
             let origin = self.t.join("origin.git");
@@ -1388,7 +1394,7 @@ impl F {
                 }
                 if failed.is_empty() {
                     self.merge_seq += 1;
-                    let closed = stamp(SystemTime::now() + Duration::from_secs(self.merge_seq));
+                    let closed = self.seq_stamp();
                     let mut set = json!({"status": "closed", "closed_at": closed});
                     for m in ["verdict", "report", "report_sha256", "account", "session"] {
                         set[m] = p.get(m).cloned().unwrap_or(Value::Null);
@@ -1557,7 +1563,7 @@ impl F {
                 );
                 if failed.is_empty() {
                     self.merge_seq += 1;
-                    let queued_at = stamp(SystemTime::now() + Duration::from_secs(self.merge_seq));
+                    let queued_at = self.seq_stamp();
                     let mut m = p.clone();
                     m["status"] = json!("queued");
                     m["outcome"] = json!("pending");
@@ -4937,7 +4943,7 @@ fn r31_a_merge_refused_at_the_validate_or_not_made() {
         if matches!(outcome, "needs_approval" | "check_failed") {
             let head = a["head"].as_str().unwrap().to_owned();
             f.merge_seq += 1;
-            let q = stamp(SystemTime::now() + Duration::from_secs(f.merge_seq));
+            let q = f.seq_stamp();
             let key = format!("m-lead-{outcome}");
             f.put(
                 "merge",

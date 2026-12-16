@@ -7,13 +7,18 @@
 # then one step for each bun.lock of the tree fetches its packages into the bun cache (R18).
 work=$1 key=$2 nonce=$3 limit=$4
 shift 4
-start=$(date +%s)
+# Every time of the call's bound is read in whole seconds since the boot (/proc/uptime, now() below):
+# a clock no step of the wall clock moves (the PC's WSL clock steps, back and forth).
+start=
+{ read -r start _ </proc/uptime; } 2>/dev/null
+start=${start%.*}
 # The PC user's own login environment (the toolchain's PATH), quietly.
 if [ -r "$HOME/.profile" ]; then . "$HOME/.profile" >/dev/null 2>&1 </dev/null; fi
 cargo_bin=${CARGO_HOME:-$HOME/.cargo}/bin
 if [ -d "$cargo_bin" ]; then
   case ":${PATH:-}:" in ":$cargo_bin:"*) ;; *) PATH="$cargo_bin${PATH:+:$PATH}"; export PATH ;; esac
 fi
+now() { local u=; { read -r u _ </proc/uptime; } 2>/dev/null; printf '%s\n' "${u%.*}"; }
 set -u
 say() { printf 'check: pc: %s\n' "$1" >&2; }
 case $key in ????????????????) ;; *) say "bad key"; exit 3 ;; esac
@@ -21,6 +26,7 @@ case $key in *[!0-9a-f]*) say "bad key"; exit 3 ;; esac
 case $nonce in '' | *[!0-9a-f-]*) say "bad nonce"; exit 3 ;; esac
 case $limit in '' | *[!0-9]*) say "bad limit"; exit 3 ;; esac
 case $work in /*) ;; *) say "bad work"; exit 3 ;; esac
+case $start in '' | *[!0-9]*) say "clock"; exit 3 ;; esac
 tree=$work/trees/$key repo=$work/repos/$key target=$work/targets/$key home=$work/cargo-home
 in=$work/tmp/$nonce.in tmp=$work/tmp/$nonce
 bun_cache=$work/bun-cache
@@ -51,10 +57,10 @@ cat >/dev/null
 # One call per worktree at a time (R9): the lock of the key, held to the end.
 # The wait counts against the time limit: at its end the status is 124.
 exec 9>"$work/locks/$key" || { say "lock"; exit 3; }
-wait=$((start + limit - $(date +%s)))
+wait=$((start + limit - $(now)))
 [ "$wait" -ge 0 ] || wait=0
 if ! flock -w "$wait" 9; then
-  [ $(($(date +%s) - start)) -ge "$limit" ] || { say "lock"; exit 3; }
+  [ $(($(now) - start)) -ge "$limit" ] || { say "lock"; exit 3; }
   out_of_time
 fi
 touch -- "$work/used/$key"
@@ -147,7 +153,7 @@ step() {
   resolv=()
   r=$(readlink -f /etc/resolv.conf 2>/dev/null) || r=
   case $r in /etc/* | '') ;; /*) [ ! -f "$r" ] || resolv=(--ro-bind "$r" "$r") ;; esac
-  left=$((start + limit - $(date +%s)))
+  left=$((start + limit - $(now)))
   [ "$left" -ge 1 ] || out_of_time
   timeout -k 10 "$left" nice -n 10 bwrap "${ns[@]}" "${view[@]}" ${resolv[@]+"${resolv[@]}"} \
     --ro-bind "$tree" "$tree" --ro-bind "$repo" "$tree/.git" --bind "$rw" "$rw" --remount-ro / \
@@ -155,7 +161,7 @@ step() {
     --unsetenv CARGO_NET_OFFLINE --unsetenv CARGO_TARGET_DIR \
     --chdir /tmp -- "$@" </dev/null >&2
   stepped=$?
-  case $stepped in 124 | 137) [ $(($(date +%s) - start)) -lt "$limit" ] || out_of_time ;; esac
+  case $stepped in 124 | 137) [ $(($(now) - start)) -lt "$limit" ] || out_of_time ;; esac
   return "$stepped"
 }
 fetch() { step "$home" cargo fetch --locked --manifest-path "$1" || { say "fetch"; exit 3; }; }
@@ -214,14 +220,14 @@ fi
 # this script's exit, and ends by itself at the call's deadline or once this script is gone (R10).
 mem() { sed -n 's/^MemAvailable: *\([0-9][0-9]*\) kB$/\1/p' /proc/meminfo 2>/dev/null; }
 low=$in/low first=
-left=$((start + limit - $(date +%s)))
+left=$((start + limit - $(now)))
 if [ "$left" -lt 1 ]; then
   rc=124
 else
   first=$(mem)
   case $first in *[!0-9]*) first= ;; esac
   if [ -n "$first" ]; then
-    setsid bash -c 'low=$3; while sleep 2 && [ "$(date +%s)" -lt "$4" ] && kill -0 "$2" 2>/dev/null; do
+    setsid bash -c 'low=$3; while sleep 2 && read -r u _ </proc/uptime && [ "${u%.*}" -lt "$4" ] && kill -0 "$2" 2>/dev/null; do
         m=$(sed -n "s/^MemAvailable: *\([0-9][0-9]*\) kB\$/\1/p" /proc/meminfo 2>/dev/null)
         case $m in "" | *[!0-9]*) continue ;; esac
         [ "$m" -lt "$low" ] || continue
@@ -239,7 +245,7 @@ else
     --setenv CARGO_NET_OFFLINE true \
     --chdir "$tree" -- "$@" </dev/null
   rc=$?
-  case $rc in 124 | 137) [ $(($(date +%s) - start)) -lt "$limit" ] || rc=124 ;; esac
+  case $rc in 124 | 137) [ $(($(now) - start)) -lt "$limit" ] || rc=124 ;; esac
 fi
 unsample
 # The lowest reading in MB: the sampler's file where it holds a lower number, else the first
