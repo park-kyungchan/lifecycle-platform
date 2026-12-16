@@ -59,19 +59,21 @@ now() { date -u "$1"; }
 
 # prune_names <keep> <keep_daily> <new name>: reads candidate names on stdin (sorted, oldest first) and prints the
 # ones to delete, oldest first: all but the newest `keep`, the newest name of each of the newest `keep_daily` UTC days
-# (the YYYYMMDD of the name) and the new name.
+# (the YYYYMMDD of the name) and the new name. The new name is the newest whatever its stamp: the clock may have
+# stepped back since an earlier run, whose name then sorts after it.
 prune_names() {
   python3 -I -c '
 import re, sys
 keep, daily, new = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
-names = [n for n in sys.stdin.read().split("\n") if n]
+listed = [n for n in sys.stdin.read().split("\n") if n]
+names = [n for n in listed if n != new] + [new]
 stay = set(names[-keep:]) | {new}
 newest = {}
 for n in names:
     newest[re.search(r"([0-9]{8})T[0-9]{6}Z-", n).group(1)] = n
 for day in (sorted(newest)[-daily:] if daily else []):
     stay.add(newest[day])
-for n in names:
+for n in listed:
     if n not in stay:
         print(n)
 ' "$1" "$2" "$3"
