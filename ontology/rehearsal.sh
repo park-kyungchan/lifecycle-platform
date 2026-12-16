@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fast ont-sql v47 schema rehearsal for ontology/work.schema.json.
+# Fast ont-sql v48 schema rehearsal for ontology/work.schema.json.
 # Usage: bash ontology/rehearsal.sh /path/to/ont
 set -euo pipefail
 [[ $# == 1 ]] || { echo 'usage: rehearsal.sh /path/to/ont' >&2; exit 2; }
@@ -75,7 +75,7 @@ def created(res, kind):
     return next(e["id"] for e in res["edits"] if e["id"]["object_type"] == kind and e["change"] == "initial")
 
 
-# 1. Seed roles.json from deploy/roles.json and install work@47 into the fresh ont-sql store.
+# 1. Seed roles.json from deploy/roles.json and install work@48 into the fresh ont-sql store.
 all_roles = sorted(json.loads(ROLES_SRC.read_text(encoding="utf-8"))["principals"]["uid:0"])
 principals = {"uid:0": all_roles}
 if os.geteuid() != 0:
@@ -84,12 +84,12 @@ if os.geteuid() != 0:
 (STORE / "roles.json").chmod(0o644)
 
 schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
-assert schema["version"] == 47, schema["version"]
+assert schema["version"] == 48, schema["version"]
 inst = ok(["schema", "install", str(SCHEMA)])
-assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 47 and (STORE / "work.sqlite").is_file(), inst
+assert inst["result"]["domain"] == "work" and inst["result"]["version"] == 48 and (STORE / "work.sqlite").is_file(), inst
 
 desc = ok(["describe"])
-assert desc["schema"]["work"]["version"] == 47
+assert desc["schema"]["work"]["version"] == 48
 assert len(desc["result"]["object_types"]) == len(schema["object_types"])
 assert len(desc["result"]["action_types"]) == len(schema["action_types"])
 
@@ -901,7 +901,24 @@ apply("lift_hold", "n-lift-unit", {"hold": hold_unit, "reason": "Answered.", "ow
 after = next_units("watch")
 assert (after["n-f"]["decision"], after["n-k"]["constraint"], after["n-k"]["blocker"]) == ("start_now", "write_set_wait", "n-f"), after
 
-# The schema of version 46: this file less the additions of version 47 (section 23), held to the bytes
+# The schema of version 47: this file less the grant of version 48 (section 24), held to the bytes ontology/README.md
+# pins for version 47. Section 23 installs it.
+def before_48(s):
+    b = json.loads(json.dumps(s))
+    b["version"] = 47
+    for g in b["grants"]:
+        if g.get("role") == "dispatch":
+            g["actions"] = [n for n in g["actions"] if n != "ready_unit"]
+    return b
+
+
+schema_47 = before_48(schema)
+SCHEMA_47 = STORE.parent / "work47.schema.json"
+schema_47_text = json.dumps(schema_47, indent=1, ensure_ascii=False) + "\n"
+assert hashlib.sha256(schema_47_text.encode()).hexdigest() == "6553f2634d156d598dfe078edc20bacf88e490359dda2f69e3ceca92da273f7b"
+SCHEMA_47.write_text(schema_47_text, encoding="utf-8")
+
+# The schema of version 46: the schema of version 47 less the additions of version 47 (section 23), held to the bytes
 # ontology/README.md pins for version 46. Section 22 installs it.
 ADDED_47 = (("actions", "record_approval_packet"), ("functions", "sql_wave_exceptions"))
 
@@ -921,7 +938,7 @@ def before_47(s):
     return b
 
 
-schema_46 = before_47(schema)
+schema_46 = before_47(schema_47)
 SCHEMA_46 = STORE.parent / "work46.schema.json"
 schema_46_text = json.dumps(schema_46, indent=1, ensure_ascii=False) + "\n"
 assert hashlib.sha256(schema_46_text.encode()).hexdigest() == "b46affda6036e73384d20b0fd39b6d1c5094f16dd3fc195fa856d684b93549c3"
@@ -1224,23 +1241,22 @@ assert sd_46["unit_key"] == "absent" and sd_46["unit_state"] == "missing", sd_46
 
 # 23. work@47: the approval packet of a unit (approval_packet_at and approval_packet_digest, by record_approval_packet)
 # and sql_wave_exceptions, what in one wave waits for its Lead. Over the store above (version 46), `ont schema plan` of
-# this file adds the two properties, the action, the function, the view and the grants and is not breaking; `ontology/migrate
-# <store> 46 47` carries nothing and 47 48 is refused. A wave of the intent with a stopped unit, a unit an amendment
+# version 47 adds the two properties, the action, the function, the view and the grants and is not breaking; `ontology/migrate
+# <store> 46 47` carries nothing. A wave of the intent with a stopped unit, a unit an amendment
 # took back from a stop, a ready unit on `start failed` and one on a slot, a guarded accepted head without and with a
 # packet, an accepted effect whose head is not guarded and an open question with a due_at: each in its row, the ready
 # one after 30 minutes and the question past its due_at only; a blocked wave lists nothing. waves_of_intent renders
 # the wave of the intent.
-plan_47 = ok(["schema", "plan", str(SCHEMA)])
+plan_47 = ok(["schema", "plan", str(SCHEMA_47)])
 assert plan_47["breaking"] is False and plan_47["uncovered"] == [], plan_47
 assert all(c["breaking"] is False and c["heads"] == 0 for c in plan_47["changes"]), plan_47
 pointers_47 = {c["pointer"] for c in plan_47["changes"]}
 for added in ("/object_types/unit/properties/approval_packet_at", "/object_types/unit/properties/approval_packet_digest",
               "/action_types/record_approval_packet", "/functions/sql_wave_exceptions", "/views/waves_of_intent", "/grants"):
     assert added in pointers_47, (added, plan_47)
-inst_47 = ok(["schema", "install", str(SCHEMA)])["result"]
+inst_47 = ok(["schema", "install", str(SCHEMA_47)])["result"]
 assert inst_47["version"] == 47 and inst_47["breaking"] is False, inst_47
 assert migrate(46, 47)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
-assert migrate(47, 48)[:2] == (2, {"status": "unknown_pair"})
 assert ok(["describe"])["schema"]["work"]["version"] == 47
 
 req_id = created(apply("record_request", "x-req", dict(req_p, words="Rehearse version 47.")), "request")
@@ -1315,5 +1331,39 @@ assert v_waves["rows"] == 1 and "| rehearsal-7 | 7 | running |" in v_waves["mark
 apply("block_wave", "x-block", {"wave": wave_x, "reason": "Waits for the user."})
 assert exceptions("rehearsal-7", NOW + 3600) == []
 
-print("v47 ont-sql rehearsal: ok")
+# 24. work@48: the role dispatch gains ready_unit, so `ap work` readies the drafts of a compiled wave without a Lead
+# (specs/ap/work.md R30); it gains neither add_unit nor approve_unit. Over the store above (version 47), `ont schema plan`
+# of this file changes /grants only and is not breaking; `ontology/migrate <store> 47 48` carries nothing and 48 49 is
+# refused. As dispatch, ready_unit readies a draft of the wave; add_unit and approve_unit are refused not_granted.
+plan_48 = ok(["schema", "plan", str(SCHEMA)])
+assert plan_48["breaking"] is False and plan_48["uncovered"] == [], plan_48
+assert [c["pointer"] for c in plan_48["changes"]] == ["/grants"], plan_48
+assert all(c["breaking"] is False and c["heads"] == 0 for c in plan_48["changes"]), plan_48
+inst_48 = ok(["schema", "install", str(SCHEMA)])["result"]
+assert inst_48["version"] == 48 and inst_48["breaking"] is False, inst_48
+assert migrate(47, 48)[:2] == (0, {"carried": 0, "already": 0, "without_role": 0})
+assert migrate(48, 49)[:2] == (2, {"status": "unknown_pair"})
+assert ok(["describe"])["schema"]["work"]["version"] == 48
+dispatch_grant = next(g for g in schema["grants"] if g.get("role") == "dispatch")
+assert "ready_unit" in dispatch_grant["actions"] and not {"add_unit", "approve_unit"} & set(dispatch_grant["actions"]), dispatch_grant
+
+y_draft = oid("unit", "y-draft")
+apply("add_unit", "y-draft-add", {"unit": y_draft, "lane": "objective", "class": "plain", "intent": intent_x, "objective": "A unit of wave 8.",
+                                  "wave": 8, "repository": "owner/repo", "write_set": ["src/y-draft/**"],
+                                  "acceptance": [{"check": "./check", "kind": "invariant"}], "implementer": tier, "verifier": tier})
+apply("ready_unit", "y-draft-ready", {"unit": y_draft, "intent": intent_x}, role="dispatch")
+assert fields_of(y_draft)["state"] == "ready", fields_of(y_draft)
+if os.geteuid() == 0:
+    for action, rid, params in (
+            ("add_unit", "y-add-dispatch", {"unit": oid("unit", "y-other"), "lane": "small", "class": "plain", "objective": "Not added.",
+                                            "repository": "owner/repo", "write_set": ["src/y-other/**"],
+                                            "acceptance": [{"check": "./check", "kind": "invariant"}], "implementer": tier, "verifier": tier}),
+            ("approve_unit", "y-approve-dispatch", {"unit": y_draft, "head": head_sha})):
+        refused(["action", "apply", "--client", "rehearsal"], "not_granted", now=tick(),
+                body={"action_type": action, "request_id": rid, "agent": "rehearsal", "session": "rehearsal-dispatch",
+                      "role": "dispatch", "parameters": params})
+else:
+    with open(os.environ.get("CHECK_SKIPS") or os.devnull, "a", encoding="utf-8") as skips: skips.write("rehearsal-actor-role\n")
+
+print("v48 ont-sql rehearsal: ok")
 PY

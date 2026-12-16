@@ -41,7 +41,7 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
 #[test]
 fn grants_hold_the_roles_of_the_table() {
     let s = schema();
-    assert_eq!(s["version"], 47);
+    assert_eq!(s["version"], 48);
     let grants = s["grants"].as_array().unwrap();
     assert_eq!(grants.len(), 12);
     // The grant without a role: the reads and derivations of all kept OTs, no actions, and every work function.
@@ -217,6 +217,25 @@ fn grants_hold_the_roles_of_the_table() {
         "withdraw_merge",
     ] {
         assert!(dispatch_actions.contains(&a.to_owned()), "{a}");
+    }
+    // Schema version 48: `dispatch` readies the drafts of a compiled wave (`specs/ap/work.md` R30) and so holds
+    // `ready_unit`, but never adds or approves a unit; `ready_unit` is held by `lead` and `dispatch` alone.
+    assert!(dispatch_actions.contains(&"ready_unit".to_owned()));
+    for a in ["add_unit", "approve_unit"] {
+        assert!(!dispatch_actions.contains(&a.to_owned()), "{a}");
+    }
+    for a in ["add_unit", "ready_unit", "approve_unit"] {
+        let owners: Vec<&str> = held
+            .iter()
+            .filter(|(_, g)| strings(&g["actions"]).iter().any(|x| x == a))
+            .map(|(r, _)| *r)
+            .collect();
+        let want: &[&str] = if a == "ready_unit" {
+            &["dispatch", "lead"]
+        } else {
+            &["lead"]
+        };
+        assert_eq!(owners, want, "{a}");
     }
     assert_eq!(
         held["measure"]["actions"],
@@ -491,7 +510,7 @@ fn every_apply_of_ap_claims_its_role() {
         ("review.rs", &["lead"]),
         ("watch.rs", &["watch"]),
         ("watch/quota_feed.rs", &["watch"]),
-        ("work.rs", &["dispatch", "dispatch"]),
+        ("work.rs", &["dispatch", "dispatch", "dispatch"]),
         ("deliver.rs", &["deliver"]),
         ("measure/checks.rs", &["measure"]),
         ("measure/sessions.rs", &["measure"]),

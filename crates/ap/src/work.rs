@@ -844,6 +844,8 @@ impl Pass {
     }
 
     fn run(&mut self, s: &mut impl System) -> Result<Value, Failure> {
+        // R30: the compiled waves advance first, so a draft readied here may start in this pass.
+        let waves = self.advance(s)?;
         let all = vec![json!({"in": ["state", READ]})];
         let found = store::at(store::search(s, self.store(), "unit", all), "units")?;
         let raw_live = live_units(s, &self.work.prefix)?;
@@ -1071,7 +1073,103 @@ impl Pass {
             answer["pages"] = self.writers(s, &pages)?;
         }
         answer["runs"] = self.orphans(s)?;
+        answer["waves"] = waves;
         Ok(answer)
+    }
+
+    /// The wave-advance step (R30): each wave not `done` with a `plan_digest` (the store's search of the waves
+    /// `planned` or `running`, by key), whose plan file `<units directory>/waves/<wave>.json` is read and its
+    /// SHA-256 compared with the stored `plan_digest`. A wave with a lease ahead readies nothing (`held`); a plan
+    /// file missing, of another digest or unreadable readies nothing and records one stall. Else each draft of the
+    /// wave the plan names, in the plan's order, whose `depends_on` are all `merged` or `done`, whose
+    /// `depends_delivered` are delivered on this host and whose `acceptance` is not empty, is readied by `ap unit
+    /// ready` (the store's `ready_unit`) claiming `dispatch`; a refusal is kept and the pass goes on. The answer's
+    /// member `waves`.
+    fn advance(&mut self, s: &mut impl System) -> Result<Value, Failure> {
+        let all = vec![json!({"in": ["state", ["planned", "running"]]})];
+        let mut seen = store::Seen::default();
+        let found = store::search_seen(s, self.store(), "wave", all, &mut seen);
+        let mut waves = store::at(found, "waves")?;
+        waves.sort_by(|a, b| a.0.cmp(&b.0));
+        let now = seen.now.unwrap_or_else(|| wall_epoch(s.wall()));
+        let (mut readied, mut held, mut stalled, mut refused) = (vec![], vec![], vec![], vec![]);
+        for (wave, w) in &waves {
+            let Some(digest) = w["plan_digest"].as_str().filter(|d| !d.is_empty()) else {
+                continue;
+            };
+            if w["state"] == "done" {
+                continue;
+            }
+            // A wave with a lease ahead is its Lead's (`specs/ap/unit.md` R67): the dispatcher readies none.
+            let until = w["lead_lease_until"].as_str().and_then(crate::watch::epoch);
+            let holder = w["lead_session"].as_str().is_some_and(|h| !h.is_empty());
+            if holder && until.is_some_and(|t| t > now) {
+                held.push(wave.clone());
+                continue;
+            }
+            let plan = match plan_of(&self.root, wave, digest) {
+                Ok(plan) => plan,
+                Err(cause) => {
+                    self.emit_wave_stalled(s, wave, digest, cause);
+                    stalled.push(json!({"wave": wave, "cause": cause}));
+                    continue;
+                }
+            };
+            for key in plan {
+                let u = store::at(store::get(s, self.store(), "unit", &key), "unit")?;
+                let Some(u) = u.filter(|u| u["state"] == "draft" && of_wave(u, wave, w)) else {
+                    continue;
+                };
+                if !u["acceptance"].as_array().is_some_and(|a| !a.is_empty()) {
+                    continue;
+                }
+                let store = self.store.clone();
+                if !crate::wave::deps_satisfied(s, store.as_deref(), &u, &mut self.delivery)? {
+                    continue;
+                }
+                // `ready_unit` claiming `dispatch`, the one action of the grant (`specs/ap/roles.md` R2).
+                let call = object::Call {
+                    op: "ready",
+                    store,
+                    key: None,
+                    role: None,
+                    digest: false,
+                    claim: "dispatch",
+                };
+                let req = json!({"request_id": self.rid(), "agent": "ap-work",
+                    "session": self.session, "unit": key});
+                match object::execute(s, &call, &req) {
+                    Ok(_) => readied.push(key),
+                    Err(e) => refused.push(json!({"wave": wave, "unit": key, "code": e.code})),
+                }
+            }
+        }
+        Ok(json!({"readied": readied, "held": held, "stalled": stalled, "refused": refused}))
+    }
+
+    /// Emit one `wave_stalled` event into `ap orchestrate` (R30), once per wave, cause and digest; as
+    /// `emit_unit_stalled`, a failed emit neither ends nor fails the pass.
+    fn emit_wave_stalled(&self, s: &impl System, wave: &str, digest: &str, cause: &str) {
+        let dir = match variable(s, "AP_ORCHESTRATE_DIR") {
+            Some(d) => d,
+            None if self.store.is_none() => crate::orchestrate::DEFAULT_STATE_DIR.to_owned(),
+            None => return,
+        };
+        let orch = crate::orchestrate::Orchestrator::new(dir);
+        let short = &digest[..digest.len().min(16)];
+        let req = crate::orchestrate::EmitRequest {
+            id: Some(format!("wave_stalled:{wave}:{cause}:{short}")),
+            event_kind: "wave_stalled".to_owned(),
+            session: None,
+            signal_kind: None,
+            payload: json!({
+                "wave": wave,
+                "cause": cause,
+                "plan_digest": digest,
+                "text": format!("wave {wave} readies nothing: {cause}"),
+            }),
+        };
+        let _ = orch.emit_event(&req, s.wall());
     }
 
     /// Emit one `unit_stalled` event into `ap orchestrate`; errors are ignored so emit failures
@@ -1282,6 +1380,10 @@ impl Pass {
         flying: usize,
     ) -> Result<Option<String>, Failure> {
         let is_ready = f["state"] == "ready";
+        // R29: nothing of a blocked wave starts or merges.
+        if wave_state(s, self.store(), f)?.as_deref() == Some("blocked") {
+            return Ok(Some("wave_blocked".into()));
+        }
         let Some(repository) = f["repository"].as_str().filter(|r| !r.is_empty()) else {
             return Ok(Some("no repository".into()));
         };
@@ -1591,6 +1693,93 @@ fn delivered(s: &mut impl System, files: &status::DeliveryFiles, d: &Value) -> b
     let clone = format!("{}/{name}", files.state);
     let words = ["merge-base", "--is-ancestor", commit, tip];
     crate::review::git(s, &clone, &words).is_ok()
+}
+/// The longest plan file of a wave the pass reads (R30), the bound of `ap wave plan`.
+const PLAN_MAX: u64 = LIMIT;
+/// A wave key the plan file may be named by (R30): 1 to 64 bytes of `A-Za-z0-9._-`, not beginning with `.`.
+pub(crate) fn wave_file_key(k: &str) -> bool {
+    (1..=64).contains(&k.len())
+        && !k.starts_with('.')
+        && k.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+}
+/// The plan file of the wave `wave` under the units directory `root` (R30).
+pub(crate) fn plan_path(root: &Path, wave: &str) -> PathBuf {
+    root.join("waves").join(format!("{wave}.json"))
+}
+/// The unit keys of the plan file of `wave`, in the plan's order, once its SHA-256 is `digest` (R30); else the
+/// cause of the stall: `plan_missing` (no regular file, a link, a key of another form), `plan_digest_mismatch`
+/// or `plan_invalid` (not read, over 1 MiB, or no JSON object with a list `units` of objects with a text `unit`).
+fn plan_of(root: &Path, wave: &str, digest: &str) -> Result<Vec<String>, &'static str> {
+    if !wave_file_key(wave) {
+        return Err("plan_missing");
+    }
+    let path = plan_path(root, wave);
+    if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return Err("plan_missing");
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    options
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32);
+    let file = options.open(&path).map_err(|_| "plan_missing")?;
+    let mut bytes = vec![];
+    file.take(PLAN_MAX + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "plan_invalid")?;
+    if bytes.len() as u64 > PLAN_MAX {
+        return Err("plan_invalid");
+    }
+    if crate::host::digest(&bytes) != digest {
+        return Err("plan_digest_mismatch");
+    }
+    let doc: Value = serde_json::from_slice(&bytes).map_err(|_| "plan_invalid")?;
+    let units = doc["units"].as_array().ok_or("plan_invalid")?;
+    units
+        .iter()
+        .map(|b| b["unit"].as_str().map(str::to_owned).ok_or("plan_invalid"))
+        .collect()
+}
+/// Whether the unit `u` belongs to the wave `wave`, read as `w` (R30): its `wave_ref` names it, or it has none
+/// and its integer `wave` and its intent are the wave's.
+fn of_wave(u: &Value, wave: &str, w: &Value) -> bool {
+    match u["wave_ref"]["native_key"].as_str() {
+        Some(k) => k == wave,
+        None => {
+            u["wave"].as_u64().is_some()
+                && u["wave"] == w["number"]
+                && u["intent"]["native_key"].is_string()
+                && u["intent"]["native_key"] == w["intent"]["native_key"]
+        }
+    }
+}
+/// The state of the wave of the unit `u` (R29): the wave its `wave_ref` names, else the wave of its intent
+/// (view `waves_of_intent`) with its integer `wave`; a unit with neither reads nothing. None when it has no wave
+/// object.
+pub(crate) fn wave_state(
+    s: &mut impl System,
+    store: Option<&str>,
+    u: &Value,
+) -> Result<Option<String>, Failure> {
+    let state = |w: Option<Value>| w.and_then(|w| w["state"].as_str().map(str::to_owned));
+    if let Some(key) = u["wave_ref"]["native_key"].as_str() {
+        return Ok(state(store::at(store::get(s, store, "wave", key), "wave")?));
+    }
+    let (Some(number), Some(intent)) = (u["wave"].as_u64(), u["intent"]["native_key"].as_str())
+    else {
+        return Ok(None);
+    };
+    let args = json!({ "intent": intent });
+    let rows = store::at(store::view_rows(s, store, "waves_of_intent", args), "wave")?;
+    for row in rows {
+        let key = row.get("Key").and_then(Value::as_str).unwrap_or_default();
+        let n = row.get("Number").and_then(Value::as_str);
+        if key.is_empty() || n.and_then(|n| n.parse::<u64>().ok()) != Some(number) {
+            continue;
+        }
+        return Ok(state(store::at(store::get(s, store, "wave", key), "wave")?));
+    }
+    Ok(None)
 }
 fn merge_only(f: &Value) -> bool {
     f["class"] == "plain" || (!f["head"].is_null() && f["approved_head"] == f["head"])
