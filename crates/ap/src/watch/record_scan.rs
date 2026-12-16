@@ -1194,7 +1194,9 @@ fn apply(s: &mut impl System, matched: &[(String, String, String)]) -> Result<()
         let finding = id("finding", k);
         let f = found.get(k);
         let mut push = |action: &str, p: Value| {
-            items.push(json!({"action_type": action, "parameters": p}));
+            let n = items.len() + 1;
+            items.push(json!({"action_type": action, "request_id": format!("{n}"),
+                "parameters": p}));
         };
         match f.and_then(|f| f["state"].as_str()) {
             None => push(
