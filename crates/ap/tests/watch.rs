@@ -229,6 +229,8 @@ struct F {
     trunks: Option<BTreeMap<String, String>>,
     /// Whether the search of `trunk` fails.
     trunk_search_fails: bool,
+    /// Whether the pass's one `run` search (`started_at` since a time) fails.
+    run_search_fails: bool,
     /// `env ... agy usage --json` answer.
     agy_quota: Answer,
     /// `codex app-server` `account/rateLimits/read` `result` object; None closes stdout immediately.
@@ -313,6 +315,7 @@ impl F {
             credit_pools: BTreeMap::new(),
             trunks: None,
             trunk_search_fails: false,
+            run_search_fails: false,
             agy_quota: ok("{}"),
             codex_quota: None,
             batches: RefCell::default(),
@@ -740,6 +743,9 @@ impl F {
                     )
                 }
                 Some("run") => {
+                    if self.run_search_fails {
+                        return json_reply(false, &json!({"status": "refused", "code": "busy"}));
+                    }
                     let ge = &input["where"]["all"][0]["ge"];
                     assert_eq!(ge[0], "started_at");
                     let since = ge[1].as_str().and_then(epoch).unwrap();
@@ -8219,4 +8225,68 @@ fn pc_flow_idle_respects_open_and_ended_pc_runs_watch_md_r53() {
     let v2 = f.pass();
     let opened2 = v2["opened"].as_array().unwrap();
     assert!(opened2.contains(&json!(k("host", "pc flow idle"))), "{v2}");
+}
+
+// spec: specs/ap/watch.md#R53
+#[test]
+fn pc_flow_a_failed_run_search_makes_only_pc_flow_idle_unknown_watch_md_r53() {
+    let mut f = F::quiet();
+    f.policy = Some("/etc/agent-platform/policy.json".into());
+    f.files.insert(
+        "/etc/agent-platform/policy.json".into(),
+        json!({
+            "hosts": {
+                "pc": {
+                    "ssh": "apcheck@ap-checks",
+                    "stages": {"ssh": "apstage@ap-stages"}
+                }
+            }
+        })
+        .to_string()
+        .into_bytes(),
+    );
+    // The lines as scripts/ap-load-series writes them: `at` first.
+    let series = |at: &str, port: u64| {
+        format!(
+            r#"{{"at":"{at}","load1":0.5,"cpus":2,"agents_slice":null,"tailnet":[{{"peer":"ap-stages","port":{port},"opened_by":"peer","bytes_in":10,"bytes_out":20,"sockets":1,"new":1}}]}}"#
+        )
+        .into_bytes()
+    };
+    // First pass: no pc run is open, so `pc flow idle` opens.
+    f.files.insert(
+        "/var/lib/agent-platform/measure/load.jsonl".into(),
+        series("2026-11-18T23:55:00Z", 7432),
+    );
+    let v = f.pass();
+    let idle = k("host", "pc flow idle");
+    assert!(
+        v["opened"].as_array().unwrap().contains(&json!(idle)),
+        "{v}"
+    );
+    let first_at = f.state()["host"]["flow_at"].as_u64().unwrap();
+
+    // Second pass: the run search fails while the PC peer has a socket on port 8080.
+    f.run_search_fails = true;
+    let mut lines = series("2026-11-18T23:55:00Z", 7432);
+    lines.push(b'\n');
+    lines.extend(series("2026-11-18T23:56:00Z", 8080));
+    f.files
+        .insert("/var/lib/agent-platform/measure/load.jsonl".into(), lines);
+    f.at(1);
+    let v = f.pass();
+    assert_eq!(v["detectors"]["host"]["state"], "ok", "{v}");
+    assert!(
+        v["opened"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(k("host", "pc flow port 8080"))),
+        "{v}"
+    );
+    // `pc flow idle` is unknown: neither judged anew nor closed as not seen.
+    assert!(
+        !v["closed"].as_array().unwrap().contains(&json!(idle)),
+        "{v}"
+    );
+    assert_eq!(f.finding(&idle)["state"], "open");
+    assert!(f.state()["host"]["flow_at"].as_u64().unwrap() > first_at);
 }

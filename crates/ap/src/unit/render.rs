@@ -56,6 +56,18 @@ pub fn page_text(
     u: &Value,
     role: Option<Role>,
 ) -> Result<(String, Option<String>), Failure> {
+    page_text_packed(s, store, key, u, role, "")
+}
+/// The page of `page_text` with a stage's `packet` (`specs/ap/unit-run.md` R61) between the page and the
+/// role's frame, after an empty line; an empty packet, or no role, leaves the page as `page_text` gives it.
+pub fn page_text_packed(
+    s: &mut impl System,
+    store: Option<&str>,
+    key: &str,
+    u: &Value,
+    role: Option<Role>,
+    packet: &str,
+) -> Result<(String, Option<String>), Failure> {
     let repository = text(u, "repository");
     if repository.is_none() && matches!(role, Some(Role::Implementer | Role::Verifier)) {
         return Err(error("no_frame", "for"));
@@ -80,6 +92,10 @@ pub fn page_text(
         Some(Role::Verifier) => VERIFIER,
         Some(Role::Reviewer) => REVIEWER,
     };
+    if !packet.is_empty() {
+        out.push('\n');
+        out.push_str(packet);
+    }
     out.push('\n');
     out.push_str(frame);
     if role == Some(Role::Verifier) {
