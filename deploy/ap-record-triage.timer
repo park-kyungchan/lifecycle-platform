@@ -1,0 +1,12 @@
+[Unit]
+Description=ap watch --triage-records once after delivery and daily
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
+
+[Timer]
+# `ap deliver`'s `enable --now` of this new timer runs the triage two minutes after it, then daily (R54).
+OnActiveSec=2min
+OnUnitActiveSec=1d
+Unit=ap-record-triage.service
+
+[Install]
+WantedBy=timers.target
