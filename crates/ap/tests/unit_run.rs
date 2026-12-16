@@ -11568,9 +11568,7 @@ impl F {
     }
 }
 
-// spec: specs/ap/unit-run.md#R61
 // spec: specs/ap/run.md#R86
-// spec: specs/ap/unit-run.md#R62
 #[test]
 fn token_ceiling_stops_the_unit_without_retry() {
     let mut f = F::new();
@@ -11605,9 +11603,7 @@ fn token_ceiling_stops_the_unit_without_retry() {
     assert!(f.bodies("start_unit_review").is_empty());
 }
 
-// spec: specs/ap/unit-run.md#R61
 // spec: specs/ap/run.md#R86
-// spec: specs/ap/unit-run.md#R62
 #[test]
 fn token_ceiling_of_a_verifier_abandons_the_review_and_stops_the_unit() {
     let mut f = F::new();

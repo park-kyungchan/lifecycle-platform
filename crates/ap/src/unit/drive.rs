@@ -733,7 +733,7 @@ fn stop<T>(cause: &str, detail: impl ToString) -> Step<T> {
 }
 /// A stage record `ap run` ended at the token ceiling of its role (`specs/ap/run.md` R86): the unit
 /// stops `token_ceiling` with the role, the limit, the sum and the record, and runs nothing more
-/// for it (`specs/ap/unit-run.md`); the worktree and the branch stay as they are.
+/// for it (`specs/ap/run.md` R86); the worktree and the branch stay as they are.
 fn ceiling(role: &str, rec: &Value, out: &str) -> Step<()> {
     if rec["unmet"] != "token_ceiling" {
         return Ok(());
