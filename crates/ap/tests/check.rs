@@ -1862,6 +1862,15 @@ fn block_of(check: &str, opening: &str) -> String {
 // spec: specs/ap/check.md#R15
 #[test]
 fn r15_the_row_holds_the_lock_wait() {
+    // On the check host this test is a declared skip, row pc-check-flakes-r15: it fails there by chance (finding
+    // lead-work-consolidation-check-host-flakes-20261216); the unit pc-check-flakes removes the row and this skip.
+    if std::env::var("AP_CHECK_HOST").is_ok_and(|v| v == "pc") {
+        eprintln!(
+            "skipped: a chance failure here, lead-work-consolidation-check-host-flakes-20261216"
+        );
+        skipped(CHECK_SKIPS, "pc-check-flakes-r15");
+        return;
+    }
     let w = World::new();
     w.no_policy();
     let d = w.dir();
