@@ -22,7 +22,7 @@ use std::{
     time::SystemTime,
 };
 
-const MEMBERS: &str = "repository url state build_lock build_wait_seconds by reason past rollback engine etc checkouts pc cloud";
+const MEMBERS: &str = "repository url state build_lock build_wait_seconds by reason past rollback engine etc checkouts pc pc_stage cloud";
 const TARGET: &str = "/usr/local/bin/ap";
 const ENGINE: &str = "/usr/local/bin/ont";
 const MARKER: &str = "migrate.pending";
@@ -108,7 +108,7 @@ fi
 printf 'RESULT failed readback_failed\n'
 exit 1"#;
 
-/// The optional `pc` or `cloud` member of a delivery request (`specs/ap/deliver.md` R60).
+/// The optional `pc`, `pc_stage` or `cloud` member of a delivery request (`specs/ap/deliver.md` R60).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RemoteTarget {
     pub(crate) host: String,
@@ -119,7 +119,8 @@ pub(crate) struct RemoteTarget {
 /// Parameters for one gated remote engine push (`specs/ap/deliver.md` R62, R63, R69).
 pub(crate) struct RemotePush<'a> {
     pub(crate) target: &'a RemoteTarget,
-    /// `"pc"` or `"cloud"` — selects the unreachable/push_failed code prefix.
+    /// `"pc"` (for `pc` and `pc_stage`) or `"cloud"` — selects the unreachable/push_failed code
+    /// prefix.
     pub(crate) label: &'a str,
     /// Store selector object (`{"store": ...}` or `{}`).
     pub(crate) store_req: &'a Value,
@@ -183,6 +184,8 @@ struct Call<'a> {
     etc_same: bool,
     /// With `pc`: the PC checks account target (R60).
     pc: Option<RemoteTarget>,
+    /// With `pc_stage`: the PC stage account target (R60).
+    pc_stage: Option<RemoteTarget>,
     /// With `cloud`: the cloud checks account target (R60).
     cloud: Option<RemoteTarget>,
     /// What the first installer that failed in the current attempt wrote, its last `KEPT_BYTES`
@@ -241,6 +244,13 @@ pub(crate) fn valid_pc_ssh(s: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
 }
+/// The SSH form of a delivery target (R60): `apcheck@<node>` as `valid_pc_ssh` says, or
+/// `apstage@<node>` (the PC stage account) with the same `<node>`; any other user is refused.
+fn valid_remote_ssh(s: &str) -> bool {
+    valid_pc_ssh(s)
+        || s.strip_prefix("apstage@")
+            .is_some_and(|node| valid_pc_ssh(&format!("apcheck@{node}")))
+}
 /// Absolute path, 2..=400 printable ASCII bytes without space, NUL or `..` components (R60).
 pub(crate) fn valid_pc_bin(s: &str) -> bool {
     s.starts_with('/')
@@ -268,7 +278,7 @@ fn check_remote(v: Option<&Value>, member: &str) -> Result<(), String> {
     if !o
         .get("ssh")
         .and_then(Value::as_str)
-        .is_some_and(valid_pc_ssh)
+        .is_some_and(valid_remote_ssh)
     {
         return Err(format!("{member}.ssh"));
     }
@@ -374,13 +384,17 @@ fn check(r: &Value) -> Result<(), String> {
         Some((k, _)) => Err((*k).to_owned()),
         None => {
             check_remote(r.get("pc"), "pc")?;
+            check_remote(r.get("pc_stage"), "pc_stage")?;
             check_remote(r.get("cloud"), "cloud")?;
-            if let (Some(pc_host), Some(cloud_host)) = (
-                r.pointer("/pc/host").and_then(Value::as_str),
-                r.pointer("/cloud/host").and_then(Value::as_str),
-            ) && pc_host == cloud_host
-            {
-                return Err("cloud.host".to_owned());
+            // The targets' `host` values differ pairwise; the later member names the clash.
+            let host = |m: &str| r.get(m).and_then(|t| t["host"].as_str());
+            let members = ["pc", "pc_stage", "cloud"];
+            for (i, later) in members.iter().enumerate() {
+                if let Some(h) = host(later)
+                    && members[..i].iter().any(|m| host(m) == Some(h))
+                {
+                    return Err(format!("{later}.host"));
+                }
             }
             Ok(())
         }
@@ -2589,6 +2603,9 @@ fn pc_dead(s: &mut impl System, c: &mut Call) -> Step<()> {
     if let Some(pc) = c.pc.as_ref() {
         targets.push(pc);
     }
+    if let Some(stage) = c.pc_stage.as_ref() {
+        targets.push(stage);
+    }
     if let Some(cloud) = c.cloud.as_ref() {
         targets.push(cloud);
     }
@@ -3781,6 +3798,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
         etc: None,
         etc_same: false,
         pc: None,
+        pc_stage: None,
         cloud: None,
         failed: None,
         pair_installed: None,
@@ -3807,6 +3825,14 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
         });
         c.rec["pc"] = Value::Null;
     }
+    if let Some(p) = r.get("pc_stage") {
+        c.pc_stage = Some(RemoteTarget {
+            host: p["host"].as_str().unwrap_or_default().to_owned(),
+            ssh: p["ssh"].as_str().unwrap_or_default().to_owned(),
+            bin: p["bin"].as_str().unwrap_or_default().to_owned(),
+        });
+        c.rec["pc_stage"] = Value::Null;
+    }
     if let Some(cl) = r.get("cloud") {
         c.cloud = Some(RemoteTarget {
             host: cl["host"].as_str().unwrap_or_default().to_owned(),
@@ -3816,6 +3842,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
         c.rec["cloud"] = Value::Null;
     } else if r.get("by").is_none()
         && c.pc.as_ref().is_none_or(|p| p.host != "cloud")
+        && c.pc_stage.as_ref().is_none_or(|p| p.host != "cloud")
         && let Ok(Some(policy)) = crate::work::policy(s)
         && let Ok(Some(hosts)) = crate::check::all_hosts(&policy)
         && let Some(cloud) = hosts.cloud
@@ -3887,6 +3914,13 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
         && let Some(pc) = c.pc.clone()
     {
         c.rec["pc"] = pc_push(s, &mut c, &pc, "pc");
+    }
+    // The stage account takes the same bytes, with its own attempts, limits and record (R62).
+    if ended
+        && r.get("rollback").is_none()
+        && let Some(stage) = c.pc_stage.clone()
+    {
+        c.rec["pc_stage"] = pc_push(s, &mut c, &stage, "pc");
     }
     if ended
         && r.get("rollback").is_none()

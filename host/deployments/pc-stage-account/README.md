@@ -31,7 +31,7 @@ Who acts. Every step on the PC is the user's but M5 and M6, which the Lead runs 
 - **M2**: the tailnet steps T1 and T2 of "The tailnet's rule": the policy file written through the Tailscale API with the OAuth client the user gave the Lead, whose secret no command prints.
 - **M3**: from the VPS, S1, S2, `tailscale ping ap-stages` and `tailscale status`.
 - **M4**: the real run of "The real run".
-- **M5**: at each move of lifecycle-platform's engine pin (`ontology/ENGINE-PIN`), the copy of the VPS's newly installed `/usr/local/bin/ont` to `/home/apstage/.cargo/bin/ont`, exactly as L5 of `deployments/pc-account/README.md` ("What this is") with `apstage@ap-stages` in place of `apcheck@ap-checks`: the same command, its readback and its undo, each written with `apstage@ap-stages`. The readback is `tailscale ssh apstage@ap-stages '. ~/.profile; ont --version'`, which prints `ont 0.1.0 <pin>`.
+- **M5** (until the member `pc_stage` of "The engine and the authors' cargo" is in the host's request; from then on `ap deliver` places the engine and M5 is not run): at each move of lifecycle-platform's engine pin (`ontology/ENGINE-PIN`), the copy of the VPS's newly installed `/usr/local/bin/ont` to `/home/apstage/.cargo/bin/ont`, exactly as L5 of `deployments/pc-account/README.md` ("What this is") with `apstage@ap-stages` in place of `apcheck@ap-checks`: the same command, its readback and its undo, each written with `apstage@ap-stages`. The readback is `tailscale ssh apstage@ap-stages '. ~/.profile; ont --version'`, which prints `ont 0.1.0 <pin>`.
 - **M6**: right after the delivery of a merged commit, `install -D -m 755` its `install-tools.sh` to `/usr/local/lib/agent-platform/pc-stage-install-tools.sh` (its row), then `timeout 600 tailscale ssh apstage@ap-stages bash -s install < /usr/local/lib/agent-platform/pc-stage-install-tools.sh`; the readback (`bash -s readback`) and the undo (`bash -s undo`) the same way. The Lead also runs `bash -s align claude=<v> agy=<v> codex=<v>` the same way, and the readback then shows both hosts' lines equal. No credential and no sudo. The Lead's finding records the install, the readback, and that the `ap watch` drift of the row cleared.
 
 Nothing in this repository installs anything on the PC but M6's `install-tools.sh`, which places bun and gh in apstage's `~/.local/bin` and nothing else. A merge of this README or of the policy changes nothing on the host or on the PC until the Lead runs `scripts/install-etc.sh install <merge>`.
@@ -226,6 +226,27 @@ The Lead's commands on the VPS (M4), after step 6, and what each shows:
 4. `timeout 30 tailscale ssh apstage@ap-stages 'stat -c "%U %a" /home/apstage/.claude/.credentials.json; grep -c drvfs /proc/mounts; sudo -n true; echo $?'` prints `apstage 600`, then `0`, then a non-zero status (and no content of the credentials file).
 
 The first stage on the PC is the real run of unit `pc-stage`, which follows this one. How a stage starts on the PC, where its `CLAUDE_CONFIG_DIR` points, its allow-lists and its view are that unit's, not this README's.
+
+## The engine and the authors' cargo
+
+**Two engine targets.** `ap deliver` (`specs/ap/deliver.md` R60 to R63, R69) pushes the `ont` of the engine tree of the commit it delivers to two accounts on the PC, one after the other, for timer and Lead calls alike: the member `pc` (`apcheck@ap-checks`, bin `/home/apcheck/.cargo/bin/ont`, host `pc`) and the member `pc_stage` (`apstage@ap-stages`, bin `/home/apstage/.cargo/bin/ont`, host `pc-stage`), both in `deploy/deliver.json`. Each takes the same bytes with its own attempts, limits, record (`pc` and `pc_stage` of the call's record), readback and request id (`pc.pc.<engine>.<n>`, `pc.pc-stage.<engine>.<n>`). A target that does not answer is recorded `unreachable` and changes neither the other target nor the VPS's end, code or exit. The SSH user of either member is `apcheck` or `apstage`; `ap` refuses `root` and any other user.
+
+The Lead adds the member once, after delivery installed an `ap` that knows it, from a clean checkout of the merged commit, as root, as `deploy/README.md` ("The PC checks engine") adds `pc`, keeping every other member:
+
+```sh
+python3 -I -c 'import json, sys; r = json.load(open(sys.argv[1])); r["pc_stage"] = json.load(open(sys.argv[2]))["pc_stage"]; open(sys.argv[3], "w").write(json.dumps(r, indent=2) + "\n")' \
+  /etc/agent-platform/deliver.json deploy/deliver.json /etc/agent-platform/deliver.json.new
+ap deliver check < /etc/agent-platform/deliver.json.new &&
+  cp -p /etc/agent-platform/deliver.json /etc/agent-platform/deliver.json.before-pc-stage &&
+  install -m 0644 /etc/agent-platform/deliver.json.new /etc/agent-platform/deliver.json &&
+  rm /etc/agent-platform/deliver.json.new
+```
+
+Readbacks: `grep -qF apstage@ /etc/agent-platform/deliver.json` exits 0; after the next `ap deliver`, the record's `pc` and `pc_stage` each have `result` `installed` (or `same`) and the same `sha256`, and `timeout 30 tailscale ssh <account>@<node> <bin> --version` for each target (`apcheck@ap-checks /home/apcheck/.cargo/bin/ont`, `apstage@ap-stages /home/apstage/.cargo/bin/ont`) prints `ont <version> <engine id>`, the engine tree id the call delivered.
+
+**The authors' cargo.** An implementer or fixer stage on the PC (`specs/ap/run.md` R84) gets its own writable `CARGO_HOME` under its scratch, cargo offline (`CARGO_NET_OFFLINE=true`), and the check account's cargo `registry` and `git` (under `<hosts.pc.work>/cargo-home`) bound read-only into it, each only when it is a directory reached through no link and readable by `apstage`. No credentials file of either account is bound or copied, no writable path is added, and the Git directory stays read-only. A reviewer's and a writer's view are unchanged. Where the registry cannot be read, the stage goes on without it and its standard error holds the line `stage: pc: cargo: the check account's registry cannot be read here; the stage goes on without it`. Readback: the error text of an author's stage on the PC (`<out>.err`, or `<out>.pc.err` of `specs/ap/run.md` R83) does not hold that line. `ap-checks` and `ap-stages` are separate distributions ("What the three distributions share"): the check account's cargo home is read only where its path is visible and readable inside `ap-stages`; making it so is an act on the PC that this README does not take, and until then every author's stage prints the line and its cargo has no registry.
+
+Undo: revert this unit and run `ap deliver`; remove the member `pc_stage` from the host's request the way `deploy/README.md` removes `etc` (a copy kept, `ap deliver check` first). The `ont` already placed in `apstage`'s `~/.cargo/bin` stays as the last delivery left it, with its `.before-<12 hex>` copy beside it.
 
 ## Not closed by this
 

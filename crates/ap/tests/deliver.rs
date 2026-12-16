@@ -387,6 +387,8 @@ struct W {
 #[derive(Clone)]
 enum PcSsh {
     Local,
+    /// `Local` for every login but this one, which answers as an unreachable node (exit 255).
+    LocalExcept(String),
     Script(std::collections::VecDeque<(i32, String)>),
     Hang,
 }
@@ -1581,7 +1583,14 @@ impl System for W {
             assert_eq!(argv[1], "ssh");
             let [stdin, stdout, stderr] = files;
             return match &mut self.pc_ssh {
-                PcSsh::Local => marked("sh")
+                PcSsh::LocalExcept(login) if *login == argv[2] => marked("sh")
+                    .args(["-c", "exit 255"])
+                    .env_clear()
+                    .stdin(stdin)
+                    .stdout(stdout)
+                    .stderr(stderr)
+                    .spawn_marked(),
+                PcSsh::Local | PcSsh::LocalExcept(_) => marked("sh")
                     .args(["-c", &argv[3]])
                     .stdin(stdin)
                     .stdout(stdout)
@@ -8921,6 +8930,194 @@ fn r60_r63_cloud_engine_push_validates_pushes_when_up_and_never_starts_when_stop
             |c| c["parameters"]["install"] == dead_id && c["parameters"]["code"] == "dead_call"
         ),
         "{closes:?}"
+    );
+}
+
+fn stage_target(w: &W) -> Value {
+    json!({"host": "pc-stage", "ssh": "apstage@ap-stages", "bin": w.p("stage-bin/ont")})
+}
+
+// spec: specs/ap/deliver.md#R60
+// spec: specs/ap/deliver.md#R61
+// spec: specs/ap/deliver.md#R62
+// spec: specs/ap/deliver.md#R63
+#[test]
+fn r62_the_pc_push_installs_the_engine_for_both_accounts() {
+    // 1. deploy/deliver.json carries the stage account's target beside `pc` and passes the check.
+    let live: Value = serde_json::from_str(include_str!("../../../deploy/deliver.json")).unwrap();
+    assert_eq!(check_request(&live), (json!({"status": "ok"}), 0));
+    assert_eq!(
+        live["pc_stage"],
+        json!({
+            "host": "pc-stage",
+            "ssh": "apstage@ap-stages",
+            "bin": "/home/apstage/.cargo/bin/ont"
+        })
+    );
+
+    let setup = |w: &mut W| -> String {
+        (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+        let v2 = fake_ont_script(&ec(2));
+        std::fs::write(w.p("ont-bin/ont"), &v2).unwrap();
+        plant_local_ont_installed(w, &ec(2), 2);
+        w.pc = Some(pc_target(w));
+        sha(&v2)
+    };
+
+    // 2. A Lead's call and a timer's call each push the same bytes to both accounts, pc first,
+    //    each with its own attempt, request id, record and readback.
+    for timer in [false, true] {
+        let mut w = W::at_pin();
+        let expected_sha = setup(&mut w);
+        w.pc_ssh = PcSsh::Local;
+        let mut req = if timer { w.timer() } else { w.request() };
+        req["pc_stage"] = stage_target(&w);
+        let (v, exit) = w.run_with(&req);
+        assert_eq!((exit, end(&v)), (0, ("current", "")), "{v}");
+        for (member, host, bin) in [
+            ("pc", "pc", "pc-bin/ont"),
+            ("pc_stage", "pc-stage", "stage-bin/ont"),
+        ] {
+            assert_eq!(v[member]["host"], host, "{v}");
+            assert_eq!(v[member]["target"], w.p(bin), "{v}");
+            assert_eq!(v[member]["result"], "installed", "{v}");
+            assert_eq!(v[member]["to"], ec(2), "{v}");
+            assert_eq!(v[member]["sha256"], expected_sha, "{v}");
+            assert_eq!(sha(&std::fs::read(w.p(bin)).unwrap()), expected_sha);
+        }
+        assert_ne!(v["pc"]["install"], v["pc_stage"]["install"], "{v}");
+        let starts = w.applies("start_install");
+        let got: Vec<(Value, Value)> = starts
+            .iter()
+            .map(|s| (s["request_id"].clone(), s["parameters"]["host"].clone()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (json!(format!("pc.pc.{}.1", ec(2))), oid("host", "pc")),
+                (
+                    json!(format!("pc.pc-stage.{}.1", ec(2))),
+                    oid("host", "pc-stage")
+                ),
+            ],
+            "timer {timer}"
+        );
+        let logins: Vec<&str> = w
+            .calls
+            .iter()
+            .filter(|(p, _, _)| p == "tailscale")
+            .map(|(_, a, _)| a[1].as_str())
+            .collect();
+        assert!(logins.contains(&"apcheck@ap-checks"), "{logins:?}");
+        assert!(logins.contains(&"apstage@ap-stages"), "{logins:?}");
+        let first_stage = logins
+            .iter()
+            .position(|l| *l == "apstage@ap-stages")
+            .unwrap();
+        assert!(
+            logins[first_stage..]
+                .iter()
+                .all(|l| *l == "apstage@ap-stages"),
+            "{logins:?}"
+        );
+    }
+
+    // 3. A stage account that does not answer is `unreachable` alone: `pc` is installed and the
+    //    VPS's end and exit are unchanged.
+    let mut w = W::at_pin();
+    let expected_sha = setup(&mut w);
+    w.pc_ssh = PcSsh::LocalExcept("apstage@ap-stages".into());
+    let mut req = w.request();
+    req["pc_stage"] = stage_target(&w);
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((exit, end(&v)), (0, ("current", "")), "{v}");
+    assert_eq!(v["pc"]["result"], "installed", "{v}");
+    assert_eq!(v["pc"]["sha256"], expected_sha, "{v}");
+    assert_eq!(
+        (
+            &v["pc_stage"]["host"],
+            &v["pc_stage"]["result"],
+            &v["pc_stage"]["code"]
+        ),
+        (
+            &json!("pc-stage"),
+            &json!("unreachable"),
+            &json!("pc_unreachable")
+        ),
+        "{v}"
+    );
+    assert!(!std::path::Path::new(&w.p("stage-bin/ont")).exists());
+
+    // 4. And a PC checks account that does not answer leaves the stage account's push whole.
+    let mut w = W::at_pin();
+    let expected_sha = setup(&mut w);
+    w.pc_ssh = PcSsh::LocalExcept("apcheck@ap-checks".into());
+    let mut req = w.request();
+    req["pc_stage"] = stage_target(&w);
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((exit, end(&v)), (0, ("current", "")), "{v}");
+    assert_eq!(v["pc"]["result"], "unreachable", "{v}");
+    assert_eq!(v["pc_stage"]["result"], "installed", "{v}");
+    assert_eq!(v["pc_stage"]["sha256"], expected_sha, "{v}");
+
+    // 5. Without `pc_stage` the record omits it.
+    let mut w = W::at_pin();
+    setup(&mut w);
+    let (v, _) = w.run();
+    assert!(v.get("pc_stage").is_none(), "{v}");
+}
+
+// spec: specs/ap/deliver.md#R60
+#[test]
+fn r60_an_ssh_user_other_than_apcheck_or_apstage_is_refused() {
+    let w = W::new();
+    // Either account is admitted in either member.
+    for member in ["pc", "pc_stage"] {
+        for login in ["apcheck@node-1", "apstage@node-1"] {
+            let mut r = w.request();
+            r[member] = json!({"host": "h", "ssh": login, "bin": "/a/b"});
+            assert_eq!(
+                check_request(&r),
+                (json!({"status": "ok"}), 0),
+                "{member} {login}"
+            );
+        }
+    }
+    // Any other user, root among them, is refused before any effect.
+    for member in ["pc", "pc_stage"] {
+        for login in [
+            "root@ap-stages",
+            "user@ap-stages",
+            "apstagex@ap-stages",
+            "xapstage@ap-stages",
+            "apcheckx@ap-checks",
+            "apstage@",
+            "apstage@-x",
+            "ap-stages",
+        ] {
+            let mut r = w.request();
+            r[member] = json!({"host": "h", "ssh": login, "bin": "/a/b"});
+            let (v, exit) = check_request(&r);
+            assert_eq!(
+                (exit, &v["code"], &v["detail"]["field"]),
+                (2, &json!("invalid_input"), &json!(format!("{member}.ssh"))),
+                "{member} {login}: {v}"
+            );
+            assert!(v.get(member).is_none(), "{v}");
+            let mut w = W::new();
+            let (v, exit) = w.run_with(&r);
+            assert_eq!((exit, &v["code"]), (2, &json!("invalid_input")), "{v}");
+            assert!(!w.calls.iter().any(|(p, _, _)| p == "tailscale"), "{login}");
+        }
+    }
+    // The stage account's host differs from the PC checks account's.
+    let mut r = w.request();
+    r["pc"] = json!({"host": "pc", "ssh": "apcheck@ap-checks", "bin": "/a/b"});
+    r["pc_stage"] = json!({"host": "pc", "ssh": "apstage@ap-stages", "bin": "/a/c"});
+    let (v, exit) = check_request(&r);
+    assert_eq!(
+        (exit, &v["code"], &v["detail"]["field"]),
+        (2, &json!("invalid_input"), &json!("pc_stage.host"))
     );
 }
 

@@ -1,7 +1,8 @@
 # The PC's side of a stage of `ap run` (specs/ap/run.md R59 to R61, R79, R80, R84), run as `bash -c` through `tailscale ssh`
 # with one payload on standard input: the section `tar <bytes>` (the worktree's state as specs/ap/check.md R7
-# sends it), the section `extra <bytes>` (a tar of the commit of origin/main, each read-only file and the
-# proxy's text), then, to the end, the bytes the CLI reads on its standard input. Arguments: <work> <key>
+# sends it), the section `extra <bytes>` (a tar of the commit of origin/main, each read-only file, the
+# proxy's text and, for an author, the path of the check account's CARGO_HOME), then, to the end, the
+# bytes the CLI reads on its standard input. Arguments: <work> <key>
 # <nonce> <seconds> <cwd> <scratch> <session> <the six words of the proxy's `outside` form, the socket
 # being the placeholder /ap-egress.sock> <n> <n words NAME=value> <the CLI's words: claude, agy or codex first>. The look runs in a
 # sandbox that is an allow-list; the proxy's lines go to <work>/egress/<nonce>.lines and nowhere else.
@@ -197,6 +198,33 @@ if [ -f "$in/extra/ro-paths" ]; then
     readonly_binds+=(--ro-bind "$run/ro/$i" "$p")
     i=$((i + 1))
   done < "$in/extra/ro-paths"
+fi
+
+# An author's cargo (specs/ap/run.md R84): a CARGO_HOME of its own under its scratch, writable, whose
+# `registry` and `git` are those of the check account's CARGO_HOME (the payload's `check-cargo-home`),
+# read-only, each bound only where it is a directory reached through no link that this account can read;
+# cargo runs offline. Nothing else of either account's CARGO_HOME is bound or copied (no credentials
+# file, no config). A registry this account cannot read is left out with one line, and the stage goes
+# on. A reviewer's or a writer's view is unchanged.
+cargo_binds=() cargo_env=()
+if [ "$role" = implementer ] || [ "$role" = fixer ]; then
+  mkdir -m 0700 -- "$run/scratch/cargo" || bad "work directory"
+  cargo_env=(--setenv CARGO_HOME "$scratch/cargo" --setenv CARGO_NET_OFFLINE true)
+  check_home=
+  if [ -f "$in/extra/check-cargo-home" ] && [ ! -L "$in/extra/check-cargo-home" ]; then
+    check_home=$(head -c 4096 -- "$in/extra/check-cargo-home")
+  fi
+  case $check_home in /?*) ;; *) check_home= ;; esac
+  for sub in registry git; do
+    src=$check_home/$sub
+    if [ -n "$check_home" ] && [ "$(readlink -f -- "$src" 2>/dev/null)" = "$src" ] &&
+      [ -d "$src" ] && [ ! -L "$src" ] && [ -r "$src" ] && [ -x "$src" ]; then
+      mkdir -m 0700 -- "$run/scratch/cargo/$sub" || bad "work directory"
+      cargo_binds+=(--ro-bind "$src" "$scratch/cargo/$sub")
+    elif [ "$sub" = registry ]; then
+      say "cargo: the check account's registry cannot be read here; the stage goes on without it"
+    fi
+  done
 fi
 
 # The look's `ap` (R61): the build of `ap check` in the look's own view, and nothing else of `ap`.
@@ -601,6 +629,8 @@ esac
 setenv+=(--setenv PATH "/ap-bin:$PATH"
   --setenv TMPDIR "$scratch/tmp" --setenv CARGO_TARGET_DIR "$scratch/target"
   --setenv HTTPS_PROXY "$proxy" --setenv https_proxy "$proxy" --setenv HTTP_PROXY "$proxy" --setenv http_proxy "$proxy")
+# An author's own CARGO_HOME and offline cargo, after the request's `CARGO_HOME`, so that they win.
+setenv+=(${cargo_env[@]+"${cargo_env[@]}"})
 # Before the CLI the proxy's inside part must say `ready` on the loopback of the look's namespace.
 inner='exec 3< <(exec python3 -I -c "$1" inside "$2" "$3" 2>/dev/null); IFS= read -r line <&3 || exit 97; [ "$line" = ready ] || exit 97; exec 3<&-; shift 3; exec "$@"'
 
@@ -621,7 +651,7 @@ fi
 cat -- "$stdin" | timeout -k 10 "$left" nice -n 10 bwrap "${ns[@]}" "${view[@]}" \
   "$treebind" "$tree" "$cwd" --ro-bind "$repo" "$cwd/.git" \
   ${readonly_binds[@]+"${readonly_binds[@]}"} \
-  --bind "$run/scratch" "$scratch" \
+  --bind "$run/scratch" "$scratch" ${cargo_binds[@]+"${cargo_binds[@]}"} \
   --bind "$home" "$home" ${credentials[@]+"${credentials[@]}"} \
   --ro-bind "$run/sock" /ap-egress --ro-bind "$run/bin" /ap-bin \
   --remount-ro / "${setenv[@]}" --chdir "$cwd" -- \
