@@ -899,11 +899,10 @@ fn pc_flow(
     let mut port_signals: std::collections::BTreeMap<u64, (String, String, u64, u64)> =
         std::collections::BTreeMap::new();
     let mut idle_signal: Option<(String, u64, String, u64, u64, u64)> = None;
+    // A failed `run` search makes only `pc flow idle` unknown; the rest is judged from the lines.
+    let mut runs_failed = false;
 
-    for line in content.lines().filter(|l| !l.trim().is_empty()) {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
+    for v in flow_lines(&content, prev_at, |l| serde_json::from_str::<Value>(l).ok()) {
         let Some(at_str) = v["at"].as_str() else {
             continue;
         };
@@ -943,18 +942,15 @@ fn pc_flow(
                     (peer.to_owned(), at_str.to_owned(), bytes_in, bytes_out),
                 );
             }
-            let runs = match runs_cache {
-                Some(Ok(r)) => r.as_slice(),
-                Some(Err(e)) => return Err(e.clone()),
-                None => {
-                    let res = super::accounts::recent_runs(s, now);
-                    *runs_cache = Some(res);
-                    match runs_cache.as_ref() {
-                        Some(Ok(r)) => r.as_slice(),
-                        Some(Err(e)) => return Err(e.clone()),
-                        None => unreachable!(),
-                    }
-                }
+            if runs_failed {
+                continue;
+            }
+            if runs_cache.is_none() {
+                *runs_cache = Some(super::accounts::recent_runs(s, now));
+            }
+            let Some(Ok(runs)) = runs_cache.as_ref() else {
+                runs_failed = true;
+                continue;
             };
             let pc_run_open = runs.iter().any(|(_, fields, started)| {
                 fields["host"]["native_key"].as_str() == Some("pc")
@@ -992,7 +988,9 @@ fn pc_flow(
         );
         r.signals.push(Signal::new(sig, "act", &what, evidence));
     }
-    if let Some((peer, port, at_str, sockets, bytes_in, bytes_out)) = idle_signal {
+    if runs_failed {
+        r.unknown.push("pc flow idle".into());
+    } else if let Some((peer, port, at_str, sockets, bytes_in, bytes_out)) = idle_signal {
         let what = format!(
             "pc flow idle: {peer} had {sockets} socket(s) on port {port} with no pc run at {at_str}"
         );
@@ -1003,6 +1001,32 @@ fn pc_flow(
             .push(Signal::new("pc flow idle".into(), "info", &what, evidence));
     }
     Ok(())
+}
+
+/// The lines of `load.jsonl` that `pc_flow` judges (R53), each parsed by `parse`: a line whose leading
+/// `{"at":"YYYY-MM-DDTHH:MM:SSZ"` text is dated at or before `after` is skipped without a parse; a
+/// line without that leading text is parsed (and judged by its `at`) as any other.
+fn flow_lines<'a>(
+    content: &'a str,
+    after: u64,
+    parse: impl FnMut(&str) -> Option<Value> + 'a,
+) -> impl Iterator<Item = Value> + 'a {
+    content
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter(move |l| leading_at(l).is_none_or(|t| t > after))
+        .filter_map(parse)
+}
+
+/// The time of a line's leading `{"at":"YYYY-MM-DDTHH:MM:SSZ"` text, as `scripts/ap-load-series`
+/// writes it; None for a line that does not start so.
+fn leading_at(line: &str) -> Option<u64> {
+    let rest = line.strip_prefix("{\"at\":\"")?;
+    let stamp = rest.get(..20)?;
+    if rest.as_bytes().get(20) != Some(&b'"') {
+        return None;
+    }
+    epoch(stamp)
 }
 
 /// `records` (R13): the store's newest backup and the copy off the host.
@@ -1083,4 +1107,41 @@ pub fn credit_expiry(
     now: u64,
 ) -> Vec<super::credit_expiry::CreditExpiryAlert> {
     super::credit_expiry::detect_expiring_pools(pools, now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    // spec: specs/ap/watch.md#R53
+    #[test]
+    fn flow_lines_parses_only_the_lines_dated_after_flow_at() {
+        let flow_at = epoch("2026-11-18T23:55:00Z").unwrap();
+        let content = [
+            r#"{"at":"2026-11-18T23:54:00Z","load1":0.1,"cpus":2,"agents_slice":null,"tailnet":[]}"#,
+            r#"{"at":"2026-11-18T23:55:00Z","load1":0.2,"cpus":2,"agents_slice":null,"tailnet":[]}"#,
+            // Dated before flow_at and not JSON after its leading text: skipped, never parsed.
+            r#"{"at":"2026-11-18T23:50:00Z", not json"#,
+            "",
+            r#"{"at":"2026-11-18T23:56:00Z","load1":0.3,"cpus":2,"agents_slice":null,"tailnet":[]}"#,
+            // No leading `at` text: parsed as before.
+            r#"{"agents_slice":null,"at":"2026-11-18T23:40:00Z","cpus":2,"load1":0.4,"tailnet":[]}"#,
+            "not json",
+            r#"{"at":"2026-11-18 23:57:00","load1":0.5}"#,
+        ]
+        .join("\n");
+        let parses = Cell::new(0);
+        let kept: Vec<Value> = flow_lines(&content, flow_at, |l| {
+            parses.set(parses.get() + 1);
+            serde_json::from_str(l).ok()
+        })
+        .collect();
+        assert_eq!(parses.get(), 4);
+        let loads: Vec<f64> = kept.iter().filter_map(|v| v["load1"].as_f64()).collect();
+        assert_eq!(loads, vec![0.3, 0.4, 0.5]);
+        assert_eq!(leading_at(r#"{"at":"2026-11-18T23:55:00Z""#), Some(flow_at));
+        assert_eq!(leading_at(r#"{"at":"2026-11-18T23:55:00Z"#), None);
+        assert_eq!(leading_at(r#" {"at":"2026-11-18T23:55:00Z","#), None);
+    }
 }

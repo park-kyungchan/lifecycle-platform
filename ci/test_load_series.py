@@ -1,7 +1,9 @@
 """Tests of scripts/ap-load-series and deploy/ap-load-series.{service,timer} (specs/ap/measure.md R28).
 
-Scratch directories only; the host's load is faked through main()'s `host` and `now` parameters, except in the
-command-line tests, which read the real load of the machine running them and write only under a scratch directory.
+Scratch directories only; the host's load and the commands of the `tailnet` member are faked through main()'s
+`host`, `now` and `run_cmd` parameters. The command-line tests read the real load of the machine running them, write
+only under a scratch directory and run with a PATH of one empty scratch directory, so no test runs the real
+`tailscale` or `ss` or reads the host's sockets.
 """
 import datetime as dt
 import importlib.machinery
@@ -38,6 +40,49 @@ def at(t: dt.datetime) -> str:
     return t.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+TS_JSON = json.dumps(
+    {
+        "Peer": {
+            "k1": {"HostName": "ap-stages", "TailscaleIPs": ["100.64.0.2"]},
+            "k2": {"HostName": "ap-checks", "TailscaleIPs": ["fd7a:115c:a1e0::3"]},
+        }
+    }
+)
+LISTEN_OUT = "LISTEN 0 128 100.64.0.1:7432 0.0.0.0:*\n"
+ESTAB_OUT = "\n".join(
+    [
+        "ESTAB 0 0 100.64.0.1:7432 100.64.0.2:41000",
+        "\t cubic bytes_acked:120 bytes_received:45",
+        "ESTAB 0 0 100.64.0.1:7432 100.64.0.2:41001",
+        "\t cubic bytes_acked:80 bytes_received:55",
+        "ESTAB 0 0 [fd7a:115c:a1e0::1]:51000 [fd7a:115c:a1e0::3]:22",
+        "\t cubic bytes_acked:300 bytes_received:100",
+        "ESTAB 0 0 127.0.0.1:7432 127.0.0.1:41002",
+        "\t cubic bytes_acked:999 bytes_received:999",
+    ]
+)
+TAILNET = [
+    {"peer": "ap-checks", "port": 51000, "opened_by": "vps", "bytes_in": 100, "bytes_out": 300, "sockets": 1, "new": 1},
+    {"peer": "ap-stages", "port": 7432, "opened_by": "peer", "bytes_in": 100, "bytes_out": 200, "sockets": 2, "new": 2},
+]
+
+
+def fake_cmd(cmd: list[str], timeout: float = 5.0) -> str:
+    """The answers of `tailscale status --json`, `ss -tlnH` and `ss -tinH` for a host with three tailnet sockets."""
+    if cmd[:2] == ["tailscale", "status"]:
+        return TS_JSON
+    if cmd == ["ss", "-tlnH"]:
+        return LISTEN_OUT
+    if cmd == ["ss", "-tinH"]:
+        return ESTAB_OUT
+    raise AssertionError(f"unexpected cmd: {cmd}")
+
+
+def no_tailnet_cmd(cmd: list[str], timeout: float = 5.0) -> str:
+    """A host without tailscale: every command fails, so the `tailnet` member is null."""
+    raise OSError(f"{cmd[0]} not run in a test")
+
+
 def line(t: dt.datetime, load1: float = 0.5) -> str:
     return json.dumps({"at": at(t), "load1": load1, "cpus": 2}, separators=(",", ":")) + "\n"
 
@@ -51,9 +96,15 @@ class Base(unittest.TestCase):
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def run_main(self, now: dt.datetime = NOW, host=lambda: (0.73, 2), slice_cgroup: Path | None = None) -> int:
+    def run_main(
+        self,
+        now: dt.datetime = NOW,
+        host=lambda: (0.73, 2),
+        slice_cgroup: Path | None = None,
+        run_cmd=no_tailnet_cmd,
+    ) -> int:
         cg = self.slice_cgroup if slice_cgroup is None else slice_cgroup
-        return MOD.main(["--output", str(self.out), "--slice-cgroup", str(cg)], now=now, host=host)
+        return MOD.main(["--output", str(self.out), "--slice-cgroup", str(cg)], now=now, host=host, run_cmd=run_cmd)
 
     def lines(self) -> list[dict]:
         return [json.loads(x) for x in self.out.read_text(encoding="utf-8").splitlines()]
@@ -76,6 +127,20 @@ class TestAppend(Base):
                 {"at": "2026-12-14T12:01:00Z", "load1": 1.9, "cpus": 2, "agents_slice": None},
             ],
         )
+
+    def test_main_writes_the_tailnet_member_from_its_run_cmd(self) -> None:
+        calls: list[list[str]] = []
+
+        def recording_cmd(cmd: list[str], timeout: float = 5.0) -> str:
+            calls.append(list(cmd))
+            return fake_cmd(cmd, timeout)
+
+        self.assertEqual(self.run_main(run_cmd=recording_cmd), 0)
+        (row,) = self.lines()
+        self.assertEqual(row["tailnet"], TAILNET)
+        self.assertEqual(calls, [["tailscale", "status", "--json"], ["ss", "-tlnH"], ["ss", "-tinH"]])
+        state = self.out.parent / ".load.jsonl.tailnet-state.json"
+        self.assertEqual(stat.S_IMODE(state.stat().st_mode), 0o600)
 
     def test_reads_agents_slice_memory_when_cgroup_dir_exists(self) -> None:
         cg = self.tmp / "agents.slice"
@@ -160,8 +225,12 @@ class TestAppend(Base):
 
 class TestCommandLine(Base):
     def cli(self, *args: str) -> subprocess.CompletedProcess:
+        # A PATH of one empty directory: the script finds neither `tailscale` nor `ss`, so its `tailnet` is null.
+        empty_bin = self.tmp / "empty-bin"
+        empty_bin.mkdir(exist_ok=True)
+        env = {"PATH": str(empty_bin), "LANG": "C.UTF-8"}
         return subprocess.run(
-            [sys.executable, "-I", "-B", str(SCRIPT), *args], capture_output=True, text=True, check=False
+            [sys.executable, "-I", "-B", str(SCRIPT), *args], capture_output=True, text=True, check=False, env=env
         )
 
     def test_appends_and_exits_0_with_nothing_on_stdout(self) -> None:
@@ -174,6 +243,7 @@ class TestCommandLine(Base):
         self.assertIsInstance(row["load1"], (int, float))
         self.assertIsInstance(row["cpus"], int)
         self.assertIsNone(row["agents_slice"])
+        self.assertIsNone(row["tailnet"])
 
     def test_existing_malformed_slice_cgroup_is_one_line_on_stderr_and_exit_1(self) -> None:
         cases = [
@@ -320,65 +390,11 @@ class TailnetFlowTests(unittest.TestCase):
     """measure.md#R28: tailnet socket counters in ap-load-series."""
 
     def test_tailnet_aggregates_sockets_and_tracks_new(self) -> None:
-        mod = MOD
-        ts_json = json.dumps(
-            {
-                "Peer": {
-                    "k1": {"HostName": "ap-stages", "TailscaleIPs": ["100.64.0.2"]},
-                    "k2": {"HostName": "ap-checks", "TailscaleIPs": ["fd7a:115c:a1e0::3"]},
-                }
-            }
-        )
-        listen_out = "LISTEN 0 128 100.64.0.1:7432 0.0.0.0:*\n"
-        estab_out = "\n".join(
-            [
-                "ESTAB 0 0 100.64.0.1:7432 100.64.0.2:41000",
-                "\t cubic bytes_acked:120 bytes_received:45",
-                "ESTAB 0 0 100.64.0.1:7432 100.64.0.2:41001",
-                "\t cubic bytes_acked:80 bytes_received:55",
-                "ESTAB 0 0 [fd7a:115c:a1e0::1]:51000 [fd7a:115c:a1e0::3]:22",
-                "\t cubic bytes_acked:300 bytes_received:100",
-                "ESTAB 0 0 127.0.0.1:7432 127.0.0.1:41002",
-                "\t cubic bytes_acked:999 bytes_received:999",
-            ]
-        )
-
-        def fake_cmd(cmd: list[str], timeout: float = 5.0) -> str:
-            if cmd[:2] == ["tailscale", "status"]:
-                return ts_json
-            if cmd == ["ss", "-tlnH"]:
-                return listen_out
-            if cmd == ["ss", "-tinH"]:
-                return estab_out
-            raise AssertionError(f"unexpected cmd: {cmd}")
-
         with tempfile.TemporaryDirectory() as tmp:
             out_path = os.path.join(tmp, "load.jsonl")
-            first = mod.read_tailnet(out_path, run_cmd=fake_cmd)
-            self.assertEqual(
-                first,
-                [
-                    {
-                        "peer": "ap-checks",
-                        "port": 51000,
-                        "opened_by": "vps",
-                        "bytes_in": 100,
-                        "bytes_out": 300,
-                        "sockets": 1,
-                        "new": 1,
-                    },
-                    {
-                        "peer": "ap-stages",
-                        "port": 7432,
-                        "opened_by": "peer",
-                        "bytes_in": 100,
-                        "bytes_out": 200,
-                        "sockets": 2,
-                        "new": 2,
-                    },
-                ],
-            )
-            second = mod.read_tailnet(out_path, run_cmd=fake_cmd)
+            first = MOD.read_tailnet(out_path, run_cmd=fake_cmd)
+            self.assertEqual(first, TAILNET)
+            second = MOD.read_tailnet(out_path, run_cmd=fake_cmd)
             self.assertEqual(second[0]["new"], 0)
             self.assertEqual(second[1]["new"], 0)
 
