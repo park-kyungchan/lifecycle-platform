@@ -51,7 +51,7 @@ out_of_time() {
   exit 0
 }
 mkdir -p -- "$work/trees" "$work/repos" "$work/targets" "$home" "$bun_cache" "$work/locks" "$work/used" "$in" "$tmp" || { say "work directory"; exit 3; }
-tar -x -C "$in" -f - || { say "payload"; exit 3; }
+tar -x --warning=no-timestamp -C "$in" -f - || { say "payload"; exit 3; }
 cat >/dev/null
 
 # One call per worktree at a time (R9): the lock of the key, held to the end.
@@ -98,7 +98,7 @@ if [ -f "$in/head.bundle" ]; then
 fi
 g update-ref --no-deref HEAD "$head" && [ "$(g rev-parse -q --verify HEAD)" = "$head" ] || { say "head"; exit 3; }
 mkdir -p -- "$tree" && find "$tree" -mindepth 1 -maxdepth 1 -print0 | while IFS= read -r -d '' old; do clean "$old"; done
-tar -x -p -C "$tree" -f "$in/tree.tar" || { say "files"; exit 3; }
+tar -x -p --warning=no-timestamp -C "$tree" -f "$in/tree.tar" || { say "files"; exit 3; }
 [ ! -e "$tree/.git" ] && [ ! -L "$tree/.git" ] && mkdir -- "$tree/.git" || { say "files"; exit 3; }
 g update-index -z --index-info < "$in/index-info" || { say "index"; exit 3; }
 g update-index -q --refresh >/dev/null 2>&1
