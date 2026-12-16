@@ -41,7 +41,7 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
 #[test]
 fn grants_hold_the_roles_of_the_table() {
     let s = schema();
-    assert_eq!(s["version"], 44);
+    assert_eq!(s["version"], 45);
     let grants = s["grants"].as_array().unwrap();
     assert_eq!(grants.len(), 12);
     // The grant without a role: the reads and derivations of all kept OTs, no actions, and every work function.
@@ -129,6 +129,8 @@ fn grants_hold_the_roles_of_the_table() {
     assert_eq!(
         held["deliver"]["actions"],
         json!([
+            "carry_hold_role",
+            "carry_install_role",
             "close_install",
             "mark_merge_installed",
             "record_release_plan",

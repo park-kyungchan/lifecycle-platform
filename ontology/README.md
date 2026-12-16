@@ -3104,6 +3104,89 @@ with `export: true` is refused `restricted_property_in_export` and a `log` with 
 `export_forbidden_on_log`. The last line of standard output of the rehearsal is `v44 ont-sql rehearsal: ok`.
 
 
+## Version 45: the role of an act and the class of its word
+Version 44 remains pinned at
+`a45f897ecde5946af5378a62260148c391b1e7fd:ontology/work.schema.json`,
+sha256 `7605ce89e74225b579d99dbb82baf7c798d42de97a3c33eb358f118b28fd7f96`.
+Version 45 lets `sql_owner_words` class every install and every hold lift as needing an owner's word or not. Why: the
+measure of High acts without a word counted every install without a word, those of `ap deliver` (which need none,
+`install_needs_word`) with those of a Lead, so the Lead reading it could not tell an act that skipped its word from one
+that needed none. Every value type, link type, view, source and every object type, action type, function and grant
+not named below reads as on version 44 in canonical JSON; `version` is `45`.
+
+**The rule.** An install and a hold keep the role that applied the act: `start_install` and `lift_hold` write it, by
+their rule, from `$actor.role` (engine `specs/ont/action.md` R120: the role the action log records for the call's
+actor, a claim, R12 and R13). An act **needs a word** (`needs_word`) unless that role is `deliver`; with the role
+`deliver` it needs none (`no_word_needed`). A row without a role needs a word. The rule is the one `install_needs_word`
+judges at apply (role `deliver` passes without a word); it is written here and in no file of `specs/ap`.
+
+**The label.** `role_from` says where the role came from: `rule`, written by the action's rule at the act; `log`,
+carried by `ontology/migrate` from the action log for a row written before this version. A `log` role is a claim: it
+is the role the log keeps for the row's own `start_install` or `lift_hold` apply, as that apply claimed it.
+
+1. **Value types** `role_source` (`rule`, `log`) and `word_class` (`needs_word`, `no_word_needed`).
+2. **Properties**: `install.role` and `hold.role` (`string`, 40 bytes, optional) and `install.role_from` and
+   `hold.role_from` (`role_source`, optional).
+3. **`start_install`** sets `role` to `$actor.role` and `role_from` to `rule` on the install it creates;
+   **`lift_hold`** sets them on the hold it lifts. Their parameters, criteria (`install_needs_word` among them) and
+   every other value they write are as on version 44, and so is who may apply them.
+4. **`carry_install_role(install, role)`** and **`carry_hold_role(hold, role)`** (roles `deliver`, which
+   `ontology/migrate` claims, and `lead`, which holds every action type, `specs/ap/roles.md` R2): set `role` (the
+   parameter, `nonempty_text`, 40 bytes) and `role_from` `log` on one install, or on one hold whose status is
+   `lifted`, that has no role. Criteria: `unknown_install` (the install exists) or `hold_not_lifted` (the hold exists
+   and is lifted), and `role_kept` (the row has no role: a row that has one is never changed). Only
+   `ontology/migrate` applies them. They are two actions, not one: a rule edits the object of a parameter the request
+   supplies (engine `specs/ont/action.md` R108), so one action cannot edit an install or a hold as the call chooses.
+5. **`sql_owner_words`** adds two measures and one optional parameter; its parameters `since` and `until`, its
+   returned struct, its order and every row of its version 33 measures (`words`, `holds_lifted`,
+   `installs_by_word`) are as on version 44:
+   - `installs_by_class`: the installs started in the window (`started_at`, as `installs_by_word`);
+   - `holds_lifted_by_class`: the holds lifted in the window (`coalesce(lifted_at, set_at)`, as `holds_lifted`);
+   each counted by the key `<class>/<word>/<role_from>`: class `needs_word` or `no_word_needed` by the rule above,
+   word `with_word` or `without_word` (`install.owner_word`, `hold.lift_word`), and `role_from` `rule`, `log` or `none`
+   (no role). Every install and every hold lift of the window is in exactly one key; the acts without a word among
+   those that need one are the keys `needs_word/without_word/*`. The optional parameter `class` (`word_class`) keeps,
+   in these two measures only, the rows of that class; absent, every class is counted.
+
+### What the store does not check
+- That a role is true: a role is the actor's claim (engine `specs/ont/action.md` R13), checked against the roles file
+  when the call is made (R112) and kept as claimed; a `log` role is the claim of the logged apply, carried later.
+- Rows the migration could not carry: an install or a lifted hold whose own apply has no role in the action log, or
+  whose log row the log withheld, keeps no role, is classed `needs_word` with `role_from` `none`, and is counted in
+  the migration's `without_role`.
+- An active hold keeps no role until `lift_hold` lifts it; a hold is classed only when lifted.
+
+### The migration and the rehearsal
+`ont schema plan` from version 44 is non-breaking: it names the added value types, the four properties, the two
+actions and the function's parameter, and no change touches a head (`heads` 0). No engine migration (`backfill`) is
+declared: a `backfill` sets one value on every head (engine `specs/ont/schema-plan.md` R1, R9), and each row needs its
+own logged role; a required property would make the plan breaking, which `ap deliver`'s install refuses without an
+accepted plan (`plan_not_accepted`, `specs/ap/deliver.md` R44). The backfill is the data step of `ontology/migrate`:
+`ontology/migrate` knows version 45 (`HIGHEST = 45`, `45: step_45`; versions 42 to 44 keep their empty steps). Its
+touched heads are every install (status `running` or `closed`) and every hold of status `lifted` without a role: the
+rows written before this version. For each, it reads from `ont log` (no role; every page) the role the actor of its own
+`start_install` or `lift_hold` apply claimed (the row whose edits name the install or the hold) and applies
+`carry_install_role` or `carry_hold_role` with it, as every apply of `ontology/migrate`, with `--client migrate` and the
+role `deliver` (request id `migrate-45-<install|hold>-<key>`): it never writes a role from its own `$actor.role` and
+never changes a row that has a role. A row whose apply has no logged role (or one over the 40 bytes of `role`) keeps
+none and is counted. It prints `{"carried": n, "already": m, "without_role": k}` (`already`: rows that keep a `log` role
+already); a second run carries nothing; `45 46` exits 2 (`unknown_pair`). Between the schema install and the migration,
+a row without a role is classed `needs_word/<word>/none`.
+`ontology/rehearsal.sh` installs `work@45` and holds, against the real engine (its section 21, after the sections of
+versions 42 to 44): `lift_hold` as `lead` writes `role` `lead` and `role_from` `rule` on both holds the rehearsal
+lifts; `sql_owner_words` answers `holds_lifted_by_class` with the one key `needs_word/with_word/rule` (count 2) and its
+version 33 rows unchanged, the same with `class` `needs_word` and no class row with `no_word_needed`;
+`carry_hold_role` refuses a hold that keeps a role (`role_kept`) and an active hold (`hold_not_lifted`). The schema of
+version 44 is this file without the additions above; the rehearsal holds its bytes to the sha256 pinned above, and
+section 20 reads the schema of version 43 from it. Then, in a second scratch store at version 44, a hold lifted as
+`lead` keeps no role; `ont schema plan` of version 45 is not breaking, touches no head and names the added members;
+after the install, `ontology/migrate` 44 45 answers `{"carried": 1, "already": 0, "without_role": 0}` and the hold
+keeps `lead` with `role_from` `log`, an active hold stays without a role, a second run answers
+`{"carried": 0, "already": 1, "without_role": 0}`, 45 46 exits 2, and `sql_owner_words` answers
+`needs_word/with_word/log`. No install is started (its target is a file of the host's index); `start_install` writes
+its role by the same rule form. The last line of standard output of the rehearsal is `v45 ont-sql rehearsal: ok`.
+
+
 ## Domain corpus
 `ontology/corpus.schema.json` declares the separate `corpus` domain (version 1, in the `work` schema's namespace) for
 public corpus custody and operational decisions (`publication` indexed from `palantir/index/items.jsonl` and
